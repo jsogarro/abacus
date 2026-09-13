@@ -43,6 +43,12 @@
 !/resources/evidence/companion.excerpt.md
 !/resources/evidence/snapshot.json
 
+# Shared editor recommendations and setup notes; personal VS Code state stays local.
+!/.vscode/
+!/.vscode/extensions.json
+!/docs/
+!/docs/vscode-setup.md
+
 # Shared test suite.
 !/tests/
 !/tests/shared/
