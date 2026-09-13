@@ -4,6 +4,7 @@
 *
 
 !/.gitignore
+!/.gitattributes
 !/README.md
 
 # Pinned notebook/script environment; the dashboard image lives outside this repository.
@@ -12,11 +13,13 @@
 !/.github/
 !/.github/pull_request_template.md
 
-# Canonical notebook and its genuine nbconvert Python export.
+# Data-loading starter notebook. Forecasting exports and builders stay ignored.
 !/notebook/
 !/notebook/Abacus_Unified_STGNN_FINAL.ipynb
-!/notebook/Abacus_Unified_STGNN_FINAL.py
+!/notebook/load_published_data.ipynb
+!/notebook/load_published_data.py
 !/notebook/abacus_alfred.py
+!/notebook/abacus_baselines.py
 !/notebook/abacus_alignment.py
 !/notebook/abacus_diagnostics.py
 !/notebook/abacus_provenance.py
@@ -36,6 +39,7 @@
 # Shared configuration and evidence consumed by validators.
 !/config/
 !/config/alfred_series.json
+!/config/edgar_sources.json
 !/config/macro_data_contract.json
 !/resources/
 !/resources/evidence/
@@ -48,6 +52,7 @@
 !/.vscode/extensions.json
 !/docs/
 !/docs/vscode-setup.md
+!/docs/data-pipeline.md
 
 # Shared test suite.
 !/tests/
@@ -66,6 +71,7 @@
 !/notebook/tests/test_integration.py
 !/notebook/tests/test_series_config.py
 !/notebook/tests/test_temporal.py
+!/notebook/tests/test_baselines.py
 
 # Shared project and typing metadata.
 !/pyproject.toml
@@ -79,10 +85,18 @@
 !/data/**/*.csv
 !/data/README.md
 
+# Evidence documents. The series registry cites lines of these files and the
+# config validator resolves every locator against them, so the pipeline cannot
+# load without them. They are a validation input, not reference material.
+!/research/
+!/research/exogenous_predictors_COMBINED_verified_2026-09-07.md
+!/research/predictor_curation_companion_2026-09-08.md
+
 # Minimal CSV quality gate; other workflows and development tools stay local.
 !/.github/
 !/.github/workflows/
 !/.github/workflows/csv-quality.yml
+!/.github/workflows/shared-tests.yml
 !/ci/
 !/ci/check_csv_quality.py
 !/ci/test_csv_quality.py

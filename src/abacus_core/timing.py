@@ -1,0 +1,582 @@
+"""Pure timing contracts for monthly walk-forward evaluation.
+
+The contracts in this module describe calendar boundaries and explicit row
+membership.  They do not acquire data, fit models, or infer a purge from a
+nominal forecast horizon.  Expanding folds retain the historical Abacus
+position semantics.  Rolling windows are declared, but remain unavailable
+until every fitted consumer has been audited for explicit membership.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import date, datetime
+import hashlib
+import json
+from numbers import Integral
+from typing import Literal, cast
+
+import pandas as pd
+
+__all__: tuple[str, ...] = (
+    "TimingMode",
+    "RollingStatus",
+    "DateLike",
+    "TimingError",
+    "RollingUnavailableError",
+    "TimingPolicy",
+    "FoldWindow",
+    "build_monthly_folds",
+    "eligible_label_positions",
+)
+
+type TimingMode = Literal["expanding", "rolling"]
+type RollingStatus = Literal["pending", "verified"]
+type DateLike = str | date | datetime | pd.Timestamp
+
+_SCHEMA = "abacus-timing-v1"
+_MODES: tuple[TimingMode, ...] = ("expanding", "rolling")
+_ROLLING_STATUSES: tuple[RollingStatus, ...] = ("pending", "verified")
+
+
+class TimingError(ValueError):
+    """Raised when a timing policy, fold, or label boundary is invalid."""
+
+
+class RollingUnavailableError(TimingError):
+    """Raised when a declared rolling policy is asked to execute prematurely."""
+
+
+def _digest(payload: Mapping[str, object]) -> str:
+    encoded = json.dumps(
+        dict(payload),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _text(value: object, label: str) -> str:
+    if type(value) is not str or not isinstance(value, str) or not value.strip():
+        raise TimingError(f"{label} must be a nonempty string")
+    if value != value.strip():
+        raise TimingError(f"{label} must not have surrounding whitespace")
+    return value
+
+
+def _exact_int(value: object, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, Integral):
+        raise TimingError(f"{label} must be an integer")
+    return int(value)
+
+
+def _timestamp(value: object, label: str) -> pd.Timestamp:
+    if not isinstance(value, (str, date, datetime, pd.Timestamp)):
+        raise TimingError(f"{label} must be a valid timestamp")
+    try:
+        parsed = pd.Timestamp(value)
+    except (TypeError, ValueError, OverflowError) as error:
+        raise TimingError(f"{label} must be a valid timestamp") from error
+    if pd.isna(parsed):
+        raise TimingError(f"{label} must be present")
+    if parsed.tzinfo is not None:
+        parsed = parsed.tz_convert("UTC").tz_localize(None)
+    return parsed
+
+
+def _digest_text(value: object, label: str) -> str:
+    text = _text(value, label)
+    if len(text) != 64 or any(character not in "0123456789abcdef" for character in text):
+        raise TimingError(f"{label} must be a lowercase SHA-256 digest")
+    return text
+
+
+def _position_tuple(value: object, label: str, *, allow_empty: bool) -> tuple[int, ...]:
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        raise TimingError(f"{label} must be a sequence of integer positions")
+    result = tuple(_exact_int(item, f"{label} position") for item in value)
+    if not allow_empty and not result:
+        raise TimingError(f"{label} must be nonempty")
+    if any(item < 0 for item in result):
+        raise TimingError(f"{label} positions must be nonnegative")
+    if len(set(result)) != len(result):
+        raise TimingError(f"{label} positions must be unique")
+    if result != tuple(sorted(result)):
+        raise TimingError(f"{label} positions must be strictly increasing")
+    return result
+
+
+def _month_end_tuple(value: object, label: str = "month_ends") -> tuple[pd.Timestamp, ...]:
+    if not isinstance(value, pd.DatetimeIndex):
+        raise TimingError(f"{label} must be a pandas DatetimeIndex")
+    if len(value) == 0:
+        raise TimingError(f"{label} must be nonempty")
+    if value.tz is not None:
+        raise TimingError(f"{label} must be timezone-naive")
+    return _validate_month_end_values(tuple(value), label)
+
+
+def _validate_month_end_values(
+    value: Sequence[object], label: str = "month_ends"
+) -> tuple[pd.Timestamp, ...]:
+    if not value:
+        raise TimingError(f"{label} must be nonempty")
+    result = tuple(_timestamp(item, label) for item in value)
+    if any(item != item.normalize() or item.day != item.days_in_month for item in result):
+        raise TimingError(f"{label} must contain midnight month-end timestamps")
+    if any(left >= right for left, right in zip(result, result[1:])):
+        raise TimingError(f"{label} must be strictly increasing")
+    return result
+
+
+def _timestamp_sequence(value: object, label: str) -> tuple[pd.Timestamp, ...]:
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        raise TimingError(f"{label} must be a sequence of timestamps")
+    return tuple(_timestamp(item, f"{label} value") for item in value)
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class TimingPolicy:
+    """Immutable monthly timing declaration.
+
+    ``rolling_window_years`` is required to be five or ten only for rolling
+    policies.  ``rolling_status`` is carried into identities and metadata;
+    rolling execution remains unavailable in this E1 contract even if a
+    future caller supplies an externally verified status.
+
+    ``stage`` and ``wave_id`` are accepted as keyword aliases for
+    ``stage_id``.  ``rolling_years`` is an alias for
+    ``rolling_window_years`` so serialized state has one canonical spelling.
+    """
+
+    mode: TimingMode
+    rolling_window_years: int | None
+    validation_months: int
+    test_months: int
+    embargo_months: int
+    lookback: int
+    stage_id: str
+    rolling_status: RollingStatus
+
+    def __init__(
+        self,
+        mode: TimingMode = "expanding",
+        rolling_window_years: int | None = None,
+        validation_months: int = 12,
+        test_months: int = 12,
+        embargo_months: int = 5,
+        lookback: int = 0,
+        stage_id: str = "E1",
+        rolling_status: RollingStatus = "pending",
+        *,
+        stage: str | None = None,
+        wave_id: str | None = None,
+        rolling_years: int | None = None,
+    ) -> None:
+        if rolling_window_years is not None and rolling_years is not None:
+            raise TypeError("Provide rolling_window_years or rolling_years, not both")
+        if rolling_years is not None:
+            rolling_window_years = rolling_years
+
+        aliases = tuple(value for value in (stage, wave_id) if value is not None)
+        if aliases and any(value != aliases[0] for value in aliases):
+            raise TypeError("stage and wave_id must agree")
+        if aliases and stage_id != "E1" and stage_id != aliases[0]:
+            raise TypeError("stage_id, stage, and wave_id must agree")
+        if aliases:
+            stage_id = aliases[0]
+
+        object.__setattr__(self, "mode", mode)
+        object.__setattr__(self, "rolling_window_years", rolling_window_years)
+        object.__setattr__(self, "validation_months", validation_months)
+        object.__setattr__(self, "test_months", test_months)
+        object.__setattr__(self, "embargo_months", embargo_months)
+        object.__setattr__(self, "lookback", lookback)
+        object.__setattr__(self, "stage_id", stage_id)
+        object.__setattr__(self, "rolling_status", rolling_status)
+        self.__post_init__()
+
+    def __post_init__(self) -> None:
+        if type(self.mode) is not str or self.mode not in _MODES:
+            raise TimingError("mode must be expanding or rolling")
+        for label, value in (
+            ("validation_months", self.validation_months),
+            ("test_months", self.test_months),
+        ):
+            normalized = _exact_int(value, label)
+            if normalized <= 0:
+                raise TimingError(f"{label} must be positive")
+        embargo = _exact_int(self.embargo_months, "embargo_months")
+        if embargo <= 0:
+            raise TimingError("embargo_months must be nonzero and positive")
+        lookback = _exact_int(self.lookback, "lookback")
+        if lookback < 0:
+            raise TimingError("lookback must be nonnegative")
+        _text(self.stage_id, "stage_id")
+        if type(self.rolling_status) is not str or self.rolling_status not in _ROLLING_STATUSES:
+            raise TimingError("rolling_status must be pending or verified")
+
+        window = self.rolling_window_years
+        if window is not None:
+            window = _exact_int(window, "rolling_window_years")
+            if window not in (5, 10):
+                raise TimingError("rolling_window_years must be 5 or 10")
+        if self.mode == "rolling" and window is None:
+            raise TimingError("rolling policies require a 5 or 10 year window")
+        if self.mode == "expanding" and window is not None:
+            raise TimingError("expanding policies cannot declare a rolling window")
+
+    @property
+    def identity(self) -> str:
+        """Stable SHA-256 identity of the canonical policy declaration."""
+        return _digest(self._identity_payload())
+
+    @property
+    def identity_hash(self) -> str:
+        """Alias for :attr:`identity`."""
+        return self.identity
+
+    @property
+    def policy_identity(self) -> str:
+        """Alias used by fold and export contracts."""
+        return self.identity
+
+    @property
+    def policy_id(self) -> str:
+        """Alias for the stable policy identity."""
+        return self.identity
+
+    @property
+    def stage(self) -> str:
+        """Alias for the canonical stage identifier."""
+        return self.stage_id
+
+    @property
+    def wave_id(self) -> str:
+        """Alias for the canonical stage identifier."""
+        return self.stage_id
+
+    @property
+    def rolling_years(self) -> int | None:
+        """Alias for the canonical rolling window field."""
+        return self.rolling_window_years
+
+    def _identity_payload(self) -> dict[str, object]:
+        return {
+            "schema": _SCHEMA,
+            "calendar_unit": "calendar_months",
+            "mode": self.mode,
+            "rolling_window_years": self.rolling_window_years,
+            "validation_months": self.validation_months,
+            "test_months": self.test_months,
+            "embargo_months": self.embargo_months,
+            "lookback": self.lookback,
+            "stage_id": self.stage_id,
+            "rolling_status": self.rolling_status,
+        }
+
+    def to_dict(self) -> dict[str, str | int | None]:
+        """Return a detached JSON-compatible policy record."""
+        payload = cast(dict[str, str | int | None], self._identity_payload().copy())
+        payload["identity"] = self.identity
+        return payload
+
+    @property
+    def metadata(self) -> dict[str, str | int | None]:
+        """Detached serializable metadata for this policy."""
+        return self.to_dict()
+
+    def to_json(self) -> str:
+        """Return canonical JSON for the policy metadata."""
+        return json.dumps(self.metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+@dataclass(frozen=True, slots=True)
+class FoldWindow:
+    """Immutable fold with explicit row membership and calendar boundaries."""
+
+    train_positions: tuple[int, ...]
+    validation_positions: tuple[int, ...]
+    test_positions: tuple[int, ...]
+    purge_positions: tuple[int, ...] = ()
+    embargo_positions: tuple[int, ...] = ()
+    month_ends: tuple[pd.Timestamp, ...] = ()
+    policy_identity: str = ""
+    fold_id: int = 0
+    train_start: pd.Timestamp = field(init=False)
+    train_end: pd.Timestamp = field(init=False)
+    validation_start: pd.Timestamp = field(init=False)
+    validation_end: pd.Timestamp = field(init=False)
+    test_start: pd.Timestamp = field(init=False)
+    test_end: pd.Timestamp = field(init=False)
+    training_cutoff: pd.Timestamp = field(init=False)
+    validation_cutoff: pd.Timestamp = field(init=False)
+    test_cutoff: pd.Timestamp = field(init=False)
+
+    def __post_init__(self) -> None:
+        train = _position_tuple(self.train_positions, "train", allow_empty=False)
+        validation = _position_tuple(self.validation_positions, "validation", allow_empty=False)
+        test = _position_tuple(self.test_positions, "test", allow_empty=False)
+        purge = _position_tuple(self.purge_positions, "purge", allow_empty=True)
+        embargo = _position_tuple(self.embargo_positions, "embargo", allow_empty=True)
+        if isinstance(self.month_ends, (str, bytes, bytearray)) or not isinstance(self.month_ends, Sequence):
+            raise TimingError("month_ends must be a sequence of timestamps")
+        month_ends = _validate_month_end_values(self.month_ends)
+        identity = _digest_text(self.policy_identity, "policy_identity")
+        fold_id = _exact_int(self.fold_id, "fold_id")
+        if fold_id < 0:
+            raise TimingError("fold_id must be nonnegative")
+
+        object.__setattr__(self, "train_positions", train)
+        object.__setattr__(self, "validation_positions", validation)
+        object.__setattr__(self, "test_positions", test)
+        object.__setattr__(self, "purge_positions", purge)
+        object.__setattr__(self, "embargo_positions", embargo)
+        object.__setattr__(self, "month_ends", month_ends)
+        object.__setattr__(self, "policy_identity", identity)
+        object.__setattr__(self, "fold_id", fold_id)
+
+        groups = {
+            "train": set(train),
+            "validation": set(validation),
+            "test": set(test),
+            "purge": set(purge),
+            "embargo": set(embargo),
+        }
+        names = tuple(groups)
+        for index, left_name in enumerate(names):
+            for right_name in names[index + 1 :]:
+                if groups[left_name] & groups[right_name]:
+                    raise TimingError(f"{left_name} and {right_name} positions overlap")
+
+        maximum = len(month_ends) - 1
+        if any(position > maximum for group in groups.values() for position in group):
+            raise TimingError("fold positions are outside month_ends")
+        if train[-1] >= validation[0]:
+            raise TimingError("train and validation positions overlap or have no gap")
+        if validation[-1] + 1 != test[0]:
+            raise TimingError("validation and test positions must be adjacent")
+
+        expected_gap = tuple(range(train[-1] + 1, validation[0]))
+        declared_gap = tuple(sorted(purge + embargo))
+        if not expected_gap:
+            raise TimingError("a nonzero train-validation gap is required")
+        if declared_gap != expected_gap:
+            raise TimingError("purge and embargo positions must cover the exact gap")
+        if not embargo:
+            raise TimingError("embargo positions must be nonempty")
+
+        object.__setattr__(self, "train_start", month_ends[train[0]])
+        object.__setattr__(self, "train_end", month_ends[train[-1]])
+        object.__setattr__(self, "validation_start", month_ends[validation[0]])
+        object.__setattr__(self, "validation_end", month_ends[validation[-1]])
+        object.__setattr__(self, "test_start", month_ends[test[0]])
+        object.__setattr__(self, "test_end", month_ends[test[-1]])
+        # These cutoffs retain the historical train->validation and
+        # validation->test release-boundary convention.
+        object.__setattr__(self, "training_cutoff", month_ends[validation[0]])
+        object.__setattr__(self, "validation_cutoff", month_ends[test[0]])
+        object.__setattr__(self, "test_cutoff", month_ends[test[-1]])
+
+    @property
+    def test_origins(self) -> tuple[pd.Timestamp, ...]:
+        """The test origin dates in explicit test-position order."""
+        return tuple(self.month_ends[position] for position in self.test_positions)
+
+    @property
+    def timing_policy_identity(self) -> str:
+        """Alias for the policy identity carried by the fold."""
+        return self.policy_identity
+
+    @property
+    def boundary_metadata(self) -> dict[str, str | None]:
+        """Detached date and release-cutoff metadata."""
+        values: dict[str, pd.Timestamp | None] = {
+            "train_start": self.train_start,
+            "train_end": self.train_end,
+            "validation_start": self.validation_start,
+            "validation_end": self.validation_end,
+            "test_start": self.test_start,
+            "test_end": self.test_end,
+            "training_cutoff": self.training_cutoff,
+            "validation_cutoff": self.validation_cutoff,
+            "test_cutoff": self.test_cutoff,
+            "purge_start": self.month_ends[self.purge_positions[0]] if self.purge_positions else None,
+            "purge_end": self.month_ends[self.purge_positions[-1]] if self.purge_positions else None,
+            "embargo_start": self.month_ends[self.embargo_positions[0]],
+            "embargo_end": self.month_ends[self.embargo_positions[-1]],
+        }
+        return {key: value.isoformat() if value is not None else None for key, value in values.items()}
+
+    def _identity_payload(self) -> dict[str, object]:
+        return {
+            "schema": _SCHEMA,
+            "fold_id": self.fold_id,
+            "policy_identity": self.policy_identity,
+            "month_ends": [item.isoformat() for item in self.month_ends],
+            "train_positions": list(self.train_positions),
+            "validation_positions": list(self.validation_positions),
+            "test_positions": list(self.test_positions),
+            "purge_positions": list(self.purge_positions),
+            "embargo_positions": list(self.embargo_positions),
+            "boundaries": self.boundary_metadata,
+        }
+
+    @property
+    def identity(self) -> str:
+        """Stable SHA-256 identity of the complete fold window."""
+        return _digest(self._identity_payload())
+
+    @property
+    def identity_hash(self) -> str:
+        """Alias for :attr:`identity`."""
+        return self.identity
+
+    def to_dict(self) -> dict[str, object]:
+        """Return detached JSON-compatible fold metadata."""
+        payload = self._identity_payload().copy()
+        payload["identity"] = self.identity
+        return payload
+
+    @property
+    def metadata(self) -> dict[str, object]:
+        """Detached serializable metadata for this fold."""
+        return self.to_dict()
+
+    def to_json(self) -> str:
+        """Return canonical JSON for the fold metadata."""
+        return json.dumps(self.metadata, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def _validate_fold_inputs(
+    month_ends: pd.DatetimeIndex,
+    policy: TimingPolicy,
+    n_folds: int,
+    min_train_months: int | None,
+) -> tuple[tuple[pd.Timestamp, ...], int, int]:
+    if not isinstance(policy, TimingPolicy):
+        raise TypeError("policy must be a TimingPolicy")
+    normalized_months = _month_end_tuple(month_ends)
+    folds = _exact_int(n_folds, "n_folds")
+    if folds <= 0:
+        raise TimingError("n_folds must be positive")
+    if min_train_months is None:
+        minimum = max(policy.lookback * 3, len(normalized_months) // 3)
+    else:
+        minimum = _exact_int(min_train_months, "min_train_months")
+        if minimum <= 0:
+            raise TimingError("min_train_months must be positive")
+    return normalized_months, folds, minimum
+
+
+def build_monthly_folds(
+    month_ends: pd.DatetimeIndex,
+    policy: TimingPolicy,
+    *,
+    n_folds: int = 4,
+    min_train_months: int | None = None,
+) -> tuple[FoldWindow, ...]:
+    """Build deterministic monthly folds from an increasing month-end index.
+
+    Expanding folds use the historical layout exactly: a train prefix, a
+    nonzero embargo gap, validation, and adjacent test positions.  The step
+    calculation is the existing ``make_walkforward_folds`` calculation.  A
+    rolling policy is rejected explicitly, regardless of its status, because
+    no fitted-consumer membership proof is part of this contract.
+
+    If the index cannot contain one complete fold, the result is the explicit
+    empty tuple.  No integer horizon is used to infer purge positions.
+    """
+    normalized_months, folds, minimum = _validate_fold_inputs(
+        month_ends, policy, n_folds, min_train_months
+    )
+    if policy.mode == "rolling":
+        raise RollingUnavailableError(
+            "Rolling fold execution is pending explicit fitted-consumer membership verification"
+        )
+
+    n_obs = len(normalized_months)
+    validation = policy.validation_months
+    test = policy.test_months
+    embargo = policy.embargo_months
+    first_test_end = minimum + embargo + validation + test
+    room = n_obs - first_test_end
+    step = max(test, room // max(folds - 1, 1)) if room > 0 else test
+
+    result: list[FoldWindow] = []
+    for fold_id in range(folds):
+        train_end = minimum + fold_id * step
+        validation_start = train_end + embargo
+        validation_end = validation_start + validation
+        test_start = validation_end
+        test_end = test_start + test
+        if test_end > n_obs:
+            break
+        result.append(
+            FoldWindow(
+                train_positions=tuple(range(0, train_end)),
+                validation_positions=tuple(range(validation_start, validation_end)),
+                test_positions=tuple(range(test_start, test_end)),
+                purge_positions=(),
+                embargo_positions=tuple(range(train_end, validation_start)),
+                month_ends=normalized_months,
+                policy_identity=policy.identity,
+                fold_id=fold_id,
+            )
+        )
+    return tuple(result)
+
+
+def eligible_label_positions(
+    candidate_positions: Sequence[int],
+    label_period_starts: Sequence[DateLike],
+    label_period_ends: Sequence[DateLike],
+    known_at: Sequence[DateLike],
+    origin: DateLike,
+    release_cutoff: DateLike,
+) -> tuple[int, ...]:
+    """Return candidate labels eligible for one origin and release cutoff.
+
+    Candidates must be explicitly supplied.  Every candidate interval must be
+    valid, occur strictly after ``origin``, and be separated from the other
+    candidate intervals by a positive date gap.  ``known_at`` is inclusive at
+    ``release_cutoff``.  A late-known label is excluded, while malformed or
+    overlapping candidate intervals are rejected.  The helper never derives a
+    purge from an integer horizon.
+    """
+    positions = _position_tuple(candidate_positions, "candidate", allow_empty=True)
+    starts = _timestamp_sequence(label_period_starts, "label_period_starts")
+    ends = _timestamp_sequence(label_period_ends, "label_period_ends")
+    known = _timestamp_sequence(known_at, "known_at")
+    if not len(starts) == len(ends) == len(known):
+        raise TimingError("label period and known_at sequences must have equal lengths")
+    if any(position >= len(starts) for position in positions):
+        raise TimingError("candidate positions are outside label metadata")
+
+    origin_timestamp = _timestamp(origin, "origin")
+    cutoff_timestamp = _timestamp(release_cutoff, "release_cutoff")
+    intervals: list[tuple[pd.Timestamp, pd.Timestamp, int]] = []
+    for position in positions:
+        start = starts[position]
+        end = ends[position]
+        available = known[position]
+        if start > end:
+            raise TimingError("label period starts must not follow period ends")
+        if start <= origin_timestamp:
+            raise TimingError("candidate labels must start strictly after origin")
+        if available < end:
+            raise TimingError("known_at must be on or after the label period end")
+        intervals.append((start, end, position))
+
+    ordered = sorted(intervals, key=lambda item: (item[0], item[1], item[2]))
+    for previous, current in zip(ordered, ordered[1:]):
+        if current[0] <= previous[1]:
+            raise TimingError("candidate label intervals overlap or touch at a boundary")
+
+    return tuple(
+        position
+        for position in positions
+        if known[position] <= cutoff_timestamp
+    )

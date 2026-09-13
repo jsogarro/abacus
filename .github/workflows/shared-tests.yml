@@ -1,0 +1,49 @@
+name: Shared and notebook tests
+
+# These suites run inside the project's own Docker image, the same image
+# developers use locally, so that "passes locally" and "passes in CI" mean the
+# same thing and the image itself is exercised on every pull request.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+jobs:
+  shared-tests:
+    # Keep this name stable: main's protection rule requires this check.
+    name: abacus-shared-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build the project image
+        run: docker build -t abacus .
+      - name: Record the resolved environment
+        run: |
+          docker run --rm abacus python --version | tee ci-environment.txt
+          docker run --rm abacus python -m pip freeze >> ci-environment.txt
+          docker run --rm abacus python -m pip check
+      - name: Shared package suite
+        run: >-
+          docker run --rm -v "$PWD":/work -w /work abacus
+          python -m unittest discover -s tests/shared
+      - name: Notebook suite
+        if: success() || failure()
+        run: >-
+          docker run --rm -v "$PWD":/work -w /work
+          -e ABACUS_REQUIRE_BASELINES=1 abacus
+          python -m unittest discover -s notebook/tests
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: resolved-test-environment
+          path: ci-environment.txt
