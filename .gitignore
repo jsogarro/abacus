@@ -12,10 +12,13 @@
 !/.github/
 !/.github/pull_request_template.md
 
-# Canonical notebook and its genuine nbconvert Python export.
+# Canonical notebook, its genuine nbconvert Python export, and the authoring
+# helpers the delivery tests execute.
 !/notebook/
 !/notebook/Abacus_Unified_STGNN_FINAL.ipynb
 !/notebook/Abacus_Unified_STGNN_FINAL.py
+!/notebook/_build_final.py
+!/notebook/_snapshot_evidence.py
 !/notebook/abacus_alfred.py
 !/notebook/abacus_alignment.py
 !/notebook/abacus_diagnostics.py
@@ -42,6 +45,10 @@
 !/resources/evidence/combined.excerpt.md
 !/resources/evidence/companion.excerpt.md
 !/resources/evidence/snapshot.json
+
+# Curation companion; the series registry resolves evidence locators against it.
+!/research/
+!/research/predictor_curation_companion_2026-09-08.md
 
 # Shared test suite.
 !/tests/
