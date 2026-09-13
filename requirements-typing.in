@@ -1,0 +1,28 @@
+# Development tools for CPython 3.12.8. Runtime pins remain in requirements-ci.txt.
+# Preserve the existing lock while resolving jointly with runtime dependencies:
+#   tool_constraints=$(mktemp /tmp/abacus-nbconvert-pins.XXXXXX)
+#   cp requirements-typing.lock "$tool_constraints"
+#   joint_lock=$(mktemp /tmp/abacus-nbconvert-joint.XXXXXX)
+#   uv --no-config pip compile requirements-ci.txt requirements-typing.in -c "$tool_constraints" --default-index https://pypi.org/simple --universal --python-version 3.12.8 --only-binary :all: --no-header --no-annotate -o "$joint_lock"
+#   uv --no-config pip compile requirements-typing.in -c "$joint_lock" -c "$tool_constraints" --default-index https://pypi.org/simple --universal --python-version 3.12.8 --only-binary :all: --no-header --no-annotate -o requirements-typing.lock
+# Clear UV_* index/override settings before resolving; --no-config skips config files.
+# For an existing environment, also constrain both resolutions to its installed
+# versions and inspect a binary-only pip dry-run before installing new tools.
+# Stop on conflicts; do not upgrade existing runtime, tool or transitive pins.
+# Fresh environment: PIP_CONFIG_FILE=/dev/null python -m pip --isolated install --index-url https://pypi.org/simple --only-binary :all: -r requirements-ci.txt -r requirements-typing.lock
+# Existing environments install only the reviewed additions after that dry-run.
+# The tool lock does not select a Torch backend; deployment resolves its own runtime.
+-c requirements-ci.txt
+
+mypy==2.3.1
+pydantic==2.13.5
+pydantic-core==2.46.5
+pandas-stubs==2.3.3.260113
+types-requests==2.32.4.20260324
+coverage==7.16.0
+build==1.6.1
+setuptools==84.0.0
+pip==26.2.1
+# Genuine notebook-to-Python export; nbformat is pinned in requirements-ci.txt.
+# IPython magic/shell syntax transformation requires separately provisioned IPython.
+nbconvert==7.17.1

@@ -6,6 +6,12 @@
 !/.gitignore
 !/README.md
 
+# Pinned notebook/script environment; the dashboard image lives outside this repository.
+!/Dockerfile
+!/.dockerignore
+!/.github/
+!/.github/pull_request_template.md
+
 # Canonical notebook and its genuine nbconvert Python export.
 !/notebook/
 !/notebook/Abacus_Unified_STGNN_FINAL.ipynb

@@ -21,14 +21,35 @@ This repository is a curated subset of the working project. Development tooling,
 
 ## Running the project
 
-Local pinned environments are the primary execution story; Colab compatibility is retained in the notebook as an optional convenience, not a requirement. A Docker image providing the exact pinned runtime for the notebook and the test suites is being finalized and will be documented here once its in-container checks pass.
+Docker is the preferred way to run the project: everyone gets the same pinned Python 3.12 runtime regardless of laptop setup. Colab compatibility is retained in the notebook as an optional convenience, not a requirement.
 
-Until then, from the repository root with Python 3.12:
+If you do not have Docker yet, install [Docker Desktop](https://www.docker.com/products/docker-desktop/) ([Mac](https://docs.docker.com/desktop/setup/install/mac-install/) | [Windows](https://docs.docker.com/desktop/setup/install/windows-install/) | [Linux](https://docs.docker.com/desktop/setup/install/linux/)) and start it; `docker version` in a terminal confirms it is running.
+
+Build the environment image once from the repository root, then run commands with the repository mounted:
+
+```bash
+docker build -t abacus .                              # a few minutes, about 2.2 GB
+docker run --rm -v "$PWD":/work abacus                # notebook test suite (default command)
+docker run --rm -v "$PWD":/work abacus python notebook/Abacus_Unified_STGNN_FINAL.py
+```
+
+The image holds the pinned dependencies, not the code. Your checkout is mounted at `/work` at run time, so edits take effect without rebuilding; rebuild only when the pins change. The two run commands work once the `notebook/` directory lands in a later pull request. Until then the image is the environment alone. It covers the notebook and its Python script export, not the dashboard.
+
+The script reads real provider data and expects `FRED_API_KEY` and `SEC_USER_AGENT` in the environment; pass them through with `-e FRED_API_KEY -e SEC_USER_AGENT`. The test suite needs no credentials and no network.
+
+Without Docker, the same pins on a local Python 3.12:
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-ci.txt
+.venv/bin/python -m pip install -r requirements-ci.txt -r requirements-typing.lock
+.venv/bin/python -m pip install -e .
 .venv/bin/python -m unittest discover -s notebook/tests
 ```
 
 Keep credentials and licensed/provider datasets out of Git even in a private repository.
+
+## Contributing
+
+Changes arrive by pull request from a branch, never by direct pushes to `main`. Every pull request follows the template: the context behind the change, what changed, and how it was tested. Ask at least one teammate for a review and merge only after an approval.
+
+Each pull request lands as a single commit. Either keep the branch to one commit, or choose "Squash and merge" so the branch collapses into one commit on `main`. That keeps the history one readable entry per change, which makes a revert a single step.
