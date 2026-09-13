@@ -1,0 +1,16 @@
+# Direct pins observed across local Python 3.9 dashboard / Python 3.12 notebook checks.
+# This is NOT a full transitive lock; CI archives its actual resolved environment.
+streamlit==1.50.0
+plotly==6.9.0
+numpy==2.0.2
+pandas==2.3.3
+torch==2.8.0
+torch-geometric==2.6.1
+scipy==1.13.1
+statsmodels==0.14.6
+networkx==3.2.1
+requests==2.32.5
+# Notebook regeneration dependency; not installed in the local Python 3.9 test env.
+nbformat==5.10.4
+xgboost==3.3.0
+scikit-learn==1.6.1
