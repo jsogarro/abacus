@@ -1,0 +1,77 @@
+# Only the approved shared and delivery files are eligible for new tracking.
+# Ignore rules do not remove existing tracked files from the Git index.
+# Word exports are local Google Drive assets, not repository deliverables.
+*
+
+!/.gitignore
+!/README.md
+
+# Canonical notebook and its genuine nbconvert Python export.
+!/notebook/
+!/notebook/Abacus_Unified_STGNN_FINAL.ipynb
+!/notebook/Abacus_Unified_STGNN_FINAL.py
+!/notebook/abacus_alfred.py
+!/notebook/abacus_alignment.py
+!/notebook/abacus_diagnostics.py
+!/notebook/abacus_provenance.py
+!/notebook/abacus_scaling.py
+!/notebook/abacus_series.py
+!/notebook/abacus_temporal.py
+!/notebook/abacus_timing.py
+!/notebook/abacus_transformations.py
+
+# Shared package implementation and typing metadata.
+!/src/
+!/src/abacus_core/
+!/src/abacus_core/*.py
+!/src/abacus_core/**/*.py
+!/src/abacus_core/py.typed
+
+# Shared configuration and evidence consumed by validators.
+!/config/
+!/config/alfred_series.json
+!/config/macro_data_contract.json
+!/resources/
+!/resources/evidence/
+!/resources/evidence/combined.excerpt.md
+!/resources/evidence/companion.excerpt.md
+!/resources/evidence/snapshot.json
+
+# Shared test suite.
+!/tests/
+!/tests/shared/
+!/tests/shared/*.py
+!/tests/shared/**/*.py
+!/tests/shared/test_timing.py
+
+# Shared notebook tests only; notebook utilities and generated outputs stay local.
+!/notebook/tests/
+!/notebook/tests/test_alfred.py
+!/notebook/tests/test_alignment.py
+!/notebook/tests/test_csv_source.py
+!/notebook/tests/test_csv_consumer_integration.py
+!/notebook/tests/test_delivery_integration.py
+!/notebook/tests/test_integration.py
+!/notebook/tests/test_series_config.py
+!/notebook/tests/test_temporal.py
+
+# Shared project and typing metadata.
+!/pyproject.toml
+!/requirements-ci.txt
+!/requirements-typing.in
+!/requirements-typing.lock
+
+# Traverse data directories while allowing only CSV files and the dictionary.
+!/data/
+!/data/**/
+!/data/**/*.csv
+!/data/README.md
+
+# Minimal CSV quality gate; other workflows and development tools stay local.
+!/.github/
+!/.github/workflows/
+!/.github/workflows/csv-quality.yml
+!/ci/
+!/ci/check_csv_quality.py
+!/ci/test_csv_quality.py
+!/ci/requirements-csv-quality.lock
