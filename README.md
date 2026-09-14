@@ -25,6 +25,18 @@ Docker is the preferred way to run the project: everyone gets the same pinned Py
 
 If you do not have Docker yet, install [Docker Desktop](https://www.docker.com/products/docker-desktop/) ([Mac](https://docs.docker.com/desktop/setup/install/mac-install/) | [Windows](https://docs.docker.com/desktop/setup/install/windows-install/) | [Linux](https://docs.docker.com/desktop/setup/install/linux/)) and start it; `docker version` in a terminal confirms it is running.
 
+### One-command setup
+
+From the directory where you want the checkout, run:
+
+```bash
+bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/jsogarro/abacus/main/scripts/setup.sh | bash'
+```
+
+Prerequisites are Bash, Git, curl, and a running Docker daemon.
+
+The script checks Git and Docker, clones the repository into `./abacus`, verifies the checkout belongs to `jsogarro/abacus`, builds the `abacus` image, and runs its default test command. Run it again from the same directory to reuse that checkout. Running `bash scripts/setup.sh` from an existing Abacus checkout reuses the current checkout; from another Git repository it uses `./abacus` instead. A conflicting non-Git path or another Git repository at that target fails with an actionable error; the script does not install software or start Docker.
+
 Build the environment image once from the repository root, then run commands with the repository mounted:
 
 ```bash
