@@ -27,15 +27,15 @@ If you do not have Docker yet, install [Docker Desktop](https://www.docker.com/p
 
 ### One-command setup
 
-From the directory where you want the checkout, run:
+From the repository root, run:
 
 ```bash
-bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/jsogarro/abacus/main/scripts/setup.sh | bash'
+bash scripts/setup.sh
 ```
 
-Prerequisites are Bash, Git, curl, and a running Docker daemon.
+Prerequisites are Bash, Git, and a running Docker daemon.
 
-The script checks Git and Docker, clones the repository into `./abacus`, verifies the checkout belongs to `jsogarro/abacus`, builds the `abacus` image, and runs its default test command. Run it again from the same directory to reuse that checkout. Running `bash scripts/setup.sh` from an existing Abacus checkout reuses the current checkout; from another Git repository it uses `./abacus` instead. A conflicting non-Git path or another Git repository at that target fails with an actionable error; the script does not install software or start Docker.
+The script checks Git and Docker, verifies the checkout belongs to `jsogarro/abacus`, builds the `abacus` image, and runs its default test command. Reruns are safe: it reuses the current checkout. Run from outside a checkout, it clones the repository into `./abacus` (or a path given as the first argument) before building; a conflicting non-Git path or another Git repository at that target fails with an actionable error. The script does not install software or start Docker. This repository is private, so fetching the script over a raw URL is not an option — run it from your checkout.
 
 Build the environment image once from the repository root, then run commands with the repository mounted:
 
