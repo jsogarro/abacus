@@ -31,4 +31,6 @@ RUN echo /work/src > "$(python -c 'import sysconfig; print(sysconfig.get_paths()
 
 USER 10001:10001
 
+EXPOSE 8888
+
 CMD ["python", "-m", "unittest", "discover", "-s", "notebook/tests"]

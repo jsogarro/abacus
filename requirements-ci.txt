@@ -12,5 +12,6 @@ networkx==3.2.1
 requests==2.32.5
 # Notebook regeneration dependency; not installed in the local Python 3.9 test env.
 nbformat==5.10.4
+jupyterlab==4.4.10
 xgboost==3.3.0
 scikit-learn==1.6.1
