@@ -29,13 +29,10 @@ Build the environment image once from the repository root, then run commands wit
 
 ```bash
 docker build -t abacus .                              # a few minutes, about 2.2 GB
-docker run --rm -v "$PWD":/work abacus                # notebook test suite (default command)
-docker run --rm -v "$PWD":/work abacus python notebook/Abacus_Unified_STGNN_FINAL.py
+docker run --rm -it -p 127.0.0.1:8888:8888 -v "$PWD":/work abacus
 ```
 
-The image holds the pinned dependencies, not the code. Your checkout is mounted at `/work` at run time, so edits take effect without rebuilding; rebuild only when the pins change. The two run commands work once the `notebook/` directory lands in a later pull request. Until then the image is the environment alone. It covers the notebook and its Python script export, not the dashboard.
-
-The script reads real provider data and expects `FRED_API_KEY` and `SEC_USER_AGENT` in the environment; pass them through with `-e FRED_API_KEY -e SEC_USER_AGENT`. The test suite needs no credentials and no network.
+The image holds the pinned dependencies, including JupyterLab, but not the project files. Your checkout is mounted at `/work` at run time, so edits take effect without rebuilding; rebuild only when the pins change. Open the tokenized `http://127.0.0.1:8888/lab` URL printed in the terminal, then open `notebook/Abacus_Unified_STGNN_FINAL.ipynb`. The starter notebook only loads and displays the published CSV snapshot; forecasting work is out of scope.
 
 Without Docker, the same pins on a local Python 3.12:
 

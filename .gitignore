@@ -12,19 +12,9 @@
 !/.github/
 !/.github/pull_request_template.md
 
-# Canonical notebook and its genuine nbconvert Python export.
+# Starter notebook. Forecasting application code stays local and ignored.
 !/notebook/
 !/notebook/Abacus_Unified_STGNN_FINAL.ipynb
-!/notebook/Abacus_Unified_STGNN_FINAL.py
-!/notebook/abacus_alfred.py
-!/notebook/abacus_alignment.py
-!/notebook/abacus_diagnostics.py
-!/notebook/abacus_provenance.py
-!/notebook/abacus_scaling.py
-!/notebook/abacus_series.py
-!/notebook/abacus_temporal.py
-!/notebook/abacus_timing.py
-!/notebook/abacus_transformations.py
 
 # Shared package implementation and typing metadata.
 !/src/
