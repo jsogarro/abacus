@@ -38,6 +38,12 @@ PURPOSES = ("model_v1", "cadence_probes")
 PANEL = ("CPIAUCSL", "UNRATE")
 HEX = re.compile(r"[0-9a-f]{64}")
 NOTEBOOK_LIMIT = 8 * 1024 * 1024
+DERIVED_FILES = frozenset({
+    "derived/master_events.csv",
+    "derived/master_events.manifest.json",
+    "derived/master_features_model-v1-monthly-provisional-v1.csv",
+    "derived/master_features_model-v1-monthly-provisional-v1.manifest.json",
+})
 _SELF = Path(__file__).resolve()
 
 
@@ -240,7 +246,7 @@ def genuine_export(notebook: Path, script: Path) -> dict[str, JSON]:
 
 def child(phase: str, args: list[str], scratch: Path) -> dict[str, JSON]:
     result = subprocess.run([sys.executable, "-I", "-B", str(_SELF), "--_phase", phase, *args],
-        cwd=scratch, env=isolated_environment(scratch), capture_output=True, timeout=180, check=False)
+        cwd=scratch, env=isolated_environment(scratch), capture_output=True, timeout=300, check=False)
     require(result.returncode in (0, 1, 2), "CHILD_FAILED")
     try:
         report = obj(json.loads(result.stdout))
@@ -349,10 +355,11 @@ def load_resources(root: Path, resource_sha256: str) -> Resources:
 class Runtime:
     resources: Resources
     commitments: Mapping[Path, str]
+    project_root: Path
 
-    def validate(self, root: Path) -> dict[str, JSON]:
+    def validate(self, root: Path, *, require_derived: bool = False) -> dict[str, JSON]:
         self.verify_inputs()
-        result = validate_catalog(root, self.resources)
+        result = validate_catalog(root, self.resources, self.project_root, require_derived=require_derived)
         self.verify_inputs()
         return result
 
@@ -383,10 +390,13 @@ def load_runtime(prepared: Prepared) -> Runtime:
     files = tuple(FilePayload(path, read_file(root / path)) for path in SOURCE_RESOURCE_PATHS)
     resource_set = SourceResourceSet.from_files(files)
     commitments.update({root / item.path: sha(item.content) for item in files})
+    policy = root / "config/feature_policy.json"
+    if policy.exists():
+        commitments[policy] = sha(read_file(policy))
     commitments.update({prepared.notebook: prepared.notebook_sha256,
                         prepared.script: prepared.script_sha256})
     resources = load_resources(root, resource_set.resource_sha256)
-    runtime = Runtime(resources, commitments)
+    runtime = Runtime(resources, commitments, root)
     runtime.verify_inputs()
     return runtime
 
@@ -421,10 +431,10 @@ def inventory(root: Path) -> tuple[set[str], list[dict[str, JSON]]]:
             if stat.S_ISLNK(info.st_mode) or not (stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode)):
                 issues.append(outcome("inventory", "entry", "root", "UNSAFE_PATH"))
                 continue
-            known_directory = relative in {"alfred", "_raw", "_raw/alfred", "alfred/.writer"} or any(
+            known_directory = relative in {"alfred", "_raw", "_raw/alfred", "alfred/.writer", "derived"} or any(
                 relative in {f"alfred/{p}", f"alfred/{p}/snapshots"} or
                 re.fullmatch(rf"alfred/{p}/snapshots/[0-9a-f]{{64}}", relative) for p in PURPOSES)
-            known_file = relative == "README.md" or re.fullmatch(r"_raw/alfred/[0-9a-f]{64}\.body", relative) or any(
+            known_file = relative == "README.md" or relative in DERIVED_FILES or re.fullmatch(r"_raw/alfred/[0-9a-f]{64}\.body", relative) or any(
                 relative in {f"alfred/{p}/selection.csv", f"alfred/.writer/{p}.lock"} or
                 re.fullmatch(rf"alfred/{p}/snapshots/[0-9a-f]{{64}}/(manifest|observations|receipts)\.csv", relative)
                 for p in PURPOSES)
@@ -448,6 +458,36 @@ def inventory(root: Path) -> tuple[set[str], list[dict[str, JSON]]]:
     finally:
         os.close(fd)
     return entries, issues
+
+
+def validate_derived(project_root: Path, root: Path, entries: set[str], *, require_derived: bool = False) -> dict[str, JSON] | None:
+    """Validate the exact provisional master pair when it is present."""
+    present = entries & DERIVED_FILES
+    if not present:
+        if "derived" in entries:
+            return outcome("derived", "published", "masters", "DERIVED_INCOMPLETE")
+        if require_derived:
+            return outcome("derived", "published", "masters", "DERIVED_MISSING")
+        return None
+    if present != DERIVED_FILES:
+        return outcome("derived", "published", "masters", "DERIVED_INCOMPLETE")
+
+    from abacus_core import derived, materialize
+    from abacus_core.cache import SnapshotError
+
+    try:
+        materialize.load_published_features(project_root, data_root=root)
+    except derived.DerivedIdentityMismatch:
+        code = "DERIVED_STALE"
+    except derived.PipelineEqualityError:
+        code = "DERIVED_PIPELINE_MISMATCH"
+    except (derived.DerivedIntegrityError, derived.DerivedContractError, SnapshotError):
+        code = "DERIVED_INVALID"
+    except materialize.MaterializationError:
+        code = "DERIVED_INVALID"
+    else:
+        code = "ACCEPTED"
+    return outcome("derived", "published", "masters", code)
 
 
 def snapshot_counts(snapshot: Snapshot) -> dict[str, JSON]:
@@ -483,7 +523,8 @@ def snapshot_counts(snapshot: Snapshot) -> dict[str, JSON]:
     return {"series": counts, "states": cast(dict[str, JSON], states), "bodies": bodies}
 
 
-def validate_catalog(root: Path, resources: Resources) -> dict[str, JSON]:
+def validate_catalog(root: Path, resources: Resources, project_root: Path | None = None, *,
+                     require_derived: bool = False) -> dict[str, JSON]:
     from abacus_core.cache import SnapshotAbsent, SnapshotError, SnapshotExpectations, SnapshotStore
     from abacus_core.contracts import AcquisitionRequestV1
 
@@ -494,6 +535,11 @@ def validate_catalog(root: Path, resources: Resources) -> dict[str, JSON]:
     except (GateError, OSError) as error:
         code = error.code if isinstance(error, GateError) else "UNREADABLE"
         return {"exit": 1, "entries": [outcome("inventory", "entry", "root", code)]}
+    if project_root is None:
+        project_root = _SELF.parent.parent
+    derived_result = validate_derived(project_root, root, entries, require_derived=require_derived)
+    if derived_result is not None:
+        results.append(derived_result)
     store = SnapshotStore(root)
     referenced_bodies: set[str] = set()
     for purpose_name in PURPOSES:
@@ -556,7 +602,10 @@ def phase_main(phase: str, arguments: list[str]) -> dict[str, JSON]:
     require(sha(read_file(notebook)) == prepared.notebook_sha256 and
             sha(read_file(script)) == prepared.script_sha256, "INPUT_CHANGED")
     require(phase == "validate", "INVALID_ARGUMENTS")
-    return load_runtime(prepared).validate(Path(arguments[5]))
+    require(len(arguments) in (6, 7), "INVALID_ARGUMENTS")
+    require(not len(arguments) == 7 or arguments[6] in {"0", "1"}, "INVALID_ARGUMENTS")
+    require_derived = len(arguments) == 7 and arguments[6] == "1"
+    return load_runtime(prepared).validate(Path(arguments[5]), require_derived=require_derived)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -570,13 +619,14 @@ def main(argv: list[str] | None = None) -> int:
             parser = argparse.ArgumentParser(description=__doc__)
             for name in ("notebook", "script", "data-root", "scratch-root"):
                 parser.add_argument("--" + name, required=True)
+            parser.add_argument("--require-derived", action="store_true")
             args = parser.parse_args(arguments)
             notebook, script = absolute(args.notebook), absolute(args.script)
             data_root, scratch = absolute(args.data_root), absolute(args.scratch_root)
             require(not data_root.is_relative_to(scratch) and not scratch.is_relative_to(data_root) and
                     not any(p.is_relative_to(data_root) for p in (notebook, script)), "OVERLAPPING_ROOTS")
             prepared = prepare_delivery(notebook, script, scratch)
-            report = child("validate", [*prepared.arguments(), str(data_root)], prepared.scratch)
+            report = child("validate", [*prepared.arguments(), str(data_root), "1" if args.require_derived else "0"], prepared.scratch)
     except GateError as error:
         report = {"exit": 2, "code": error.code, "role": error.role}
     except (Exception, KeyboardInterrupt):

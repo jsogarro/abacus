@@ -513,7 +513,7 @@ def _finite_event_index(events: pd.DataFrame) -> tuple[
         dict[tuple[str, str], set[_ObservationKey]], set[str]]:
     finite_by_date: dict[tuple[str, str], set[_ObservationKey]] = {}
     finite_series: set[str] = set()
-    for _, row in events.iterrows():
+    for row in events.to_dict(orient="records"):
         event_key = _event_key(row.get("series"), row.get("period_start"), row.get("period_end"))
         finite_series.add(event_key[0])
         raw_date = row.get("raw_date")
@@ -590,6 +590,8 @@ def _withdrawal_times(events: pd.DataFrame, missing: list[RawMissingObservation]
 def _select_alfred_tombstones(snapshot: pd.DataFrame, payload: AlfredTemporalPayload,
                               cutoff: pd.Timestamp, first: bool) -> pd.DataFrame:
     """Apply ALFRED missing versions to an already selected finite snapshot."""
+    snapshot = snapshot.copy(deep=False)
+    snapshot.attrs = {}
     validated = _validated_temporal_payload(
         payload.get("raw_missing_observations"), payload.get("period_policies"),
         payload.get("tombstone_observations"))
@@ -666,6 +668,8 @@ def _state_frame(events: pd.DataFrame, rows: list[dict[str, object]]) -> pd.Data
 def _select_alfred_state(frame: pd.DataFrame, payload: AlfredTemporalPayload,
                          cutoff: pd.Timestamp, first: bool) -> pd.DataFrame:
     """Materialize the latest ALFRED finite or masked state at ``cutoff``."""
+    frame = frame.copy(deep=False)
+    frame.attrs = {}
     validated = _validated_temporal_payload(
         payload.get("raw_missing_observations"), payload.get("period_policies"),
         payload.get("tombstone_observations"))
@@ -714,6 +718,8 @@ def _select_alfred_state(frame: pd.DataFrame, payload: AlfredTemporalPayload,
 def _select_alfred_state_history(frame: pd.DataFrame,
                                  payload: AlfredTemporalPayload) -> pd.DataFrame:
     """Materialize every finite and missing ALFRED version in archive order."""
+    frame = frame.copy(deep=False)
+    frame.attrs = {}
     validated = _validated_temporal_payload(
         payload.get("raw_missing_observations"), payload.get("period_policies"),
         payload.get("tombstone_observations"))

@@ -372,6 +372,25 @@ class DataTests(unittest.TestCase):
         self.assertNotIn(str(self.root), jc(report))
         self.assertEqual(report["accepted"], 1)
 
+    def test_partial_derived_pair_rejects_without_whitelisting(self):
+        Archive().write(self.root)
+        derived = self.root / "derived"
+        derived.mkdir()
+        (derived / "master_events.csv").write_bytes(b"not a published master\n")
+        self.rejected("DERIVED_INCOMPLETE")
+
+    def test_empty_derived_directory_rejects_as_partial_publication(self):
+        Archive().write(self.root)
+        (self.root / "derived").mkdir()
+        self.rejected("DERIVED_INCOMPLETE")
+
+    def test_unknown_derived_csv_rejects_without_loading(self):
+        Archive().write(self.root)
+        derived = self.root / "derived"
+        derived.mkdir()
+        (derived / "unexpected.csv").write_bytes(b"unknown\n")
+        self.rejected("UNKNOWN_CSV")
+
     def test_symlink_and_partial_snapshot_reject(self):
         f = Archive()
         path = f.write(self.root)
@@ -619,12 +638,15 @@ class DeliveryTests(unittest.TestCase):
         self.notebook = self.clone / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
         self.script = self.notebook.with_suffix(".py")
 
-    def run_gate(self, *, cwd=None, extra_environment=None):
+    def run_gate(self, *, cwd=None, extra_environment=None, require_derived=False):
         env = gate.isolated_environment(self.root)
         env.update(extra_environment or {})
-        result = subprocess.run([sys.executable, "-I", "-B", str(self.clone / "ci/check_csv_quality.py"),
+        command = [sys.executable, "-I", "-B", str(self.clone / "ci/check_csv_quality.py"),
             "--notebook", str(self.notebook), "--script", str(self.script), "--data-root", str(self.clone / "data"),
-            "--scratch-root", str(self.root / "run")], cwd=cwd or self.root, env=env, capture_output=True, timeout=180)
+            "--scratch-root", str(self.root / "run")]
+        if require_derived:
+            command.append("--require-derived")
+        result = subprocess.run(command, cwd=cwd or self.root, env=env, capture_output=True, timeout=300)
         return result, json.loads(result.stdout)
 
     def test_actual_allowlist_tree_from_changed_cwd_and_ambient_decoys(self):
@@ -647,6 +669,40 @@ class DeliveryTests(unittest.TestCase):
         result, report = self.run_gate()
         self.assertEqual((result.returncode, report["exit"]), (1, 1))
         self.assertEqual(report["entries"][0]["code"], "DATASET_MISSING")
+
+    def test_require_derived_rejects_source_only_delivery(self):
+        Archive().write(self.clone / "data")
+        result, report = self.run_gate(require_derived=True)
+        self.assertEqual((result.returncode, report["exit"]), (1, 1))
+        self.assertTrue(any(entry["code"] == "DERIVED_MISSING" for entry in report["entries"]), report)
+
+    def test_present_derived_pair_is_replayed_and_corruption_rejected(self):
+        Archive().write(self.clone / "data")
+        derived = self.clone / "data/derived"
+        derived.mkdir()
+        for relative in gate.DERIVED_FILES:
+            (derived / Path(relative).name).write_bytes(b"corrupt\n")
+        result, report = self.run_gate()
+        self.assertEqual((result.returncode, report["exit"]), (1, 1))
+        self.assertTrue(any(entry["code"] == "DERIVED_INVALID" for entry in report["entries"]), report)
+
+    def test_partial_derived_pair_is_rejected_in_child_gate(self):
+        Archive().write(self.clone / "data")
+        derived = self.clone / "data/derived"
+        derived.mkdir()
+        (derived / "master_events.csv").write_bytes(b"partial\n")
+        result, report = self.run_gate()
+        self.assertEqual((result.returncode, report["exit"]), (1, 1))
+        self.assertTrue(any(entry["code"] == "DERIVED_INCOMPLETE" for entry in report["entries"]), report)
+
+    def test_unknown_derived_csv_is_rejected_in_child_gate(self):
+        Archive().write(self.clone / "data")
+        derived = self.clone / "data/derived"
+        derived.mkdir()
+        (derived / "unexpected.csv").write_bytes(b"unknown\n")
+        result, report = self.run_gate()
+        self.assertEqual((result.returncode, report["exit"]), (1, 1))
+        self.assertTrue(any(entry["code"] == "UNKNOWN_CSV" for entry in report["entries"]), report)
 
     def test_mismatched_export_fails_before_recovery(self):
         self.script.write_bytes(self.script.read_bytes() + b"\nraise RuntimeError('MUST_NOT_EXECUTE')\n")

@@ -1,0 +1,42 @@
+{
+  "schema_id": "abacus-dm1-policy-v1",
+  "status": "provisional",
+  "training_approved": false,
+  "purpose": "model_v1",
+  "requested_start": "1990-01-01",
+  "requested_end": "2024-12-31",
+  "origin_start": "1990-01-31T00:00:00Z",
+  "origin_end": "2024-12-31T00:00:00Z",
+  "origin_cadence": "ME",
+  "origin_timezone": "UTC",
+  "feature_policy": {
+    "schema_id": "abacus-feature-policy-v1",
+    "policy_id": "model-v1-monthly-provisional-v1",
+    "series": [
+      {
+        "series": "CPIAUCSL",
+        "units": "Index 1982-1984=100",
+        "adjustment": "Seasonally Adjusted",
+        "native_cadence": "M",
+        "period_policy": "calendar_month",
+        "period_selection": "latest_available",
+        "aggregation_mode": "passthrough",
+        "include_level": true,
+        "include_mom": true,
+        "include_yoy": true
+      },
+      {
+        "series": "UNRATE",
+        "units": "Percent",
+        "adjustment": "Seasonally Adjusted",
+        "native_cadence": "M",
+        "period_policy": "calendar_month",
+        "period_selection": "latest_available",
+        "aggregation_mode": "passthrough",
+        "include_level": true,
+        "include_mom": false,
+        "include_yoy": false
+      }
+    ]
+  }
+}

@@ -456,6 +456,41 @@ class AlfredClientTests(unittest.TestCase):
             result.events, origins, ["CPIAUCSL"], {"CPIAUCSL": "positive_level"}, {"CPIAUCSL": "M"})
         self.assertEqual(features[:, 0, 0].tolist(), [101., 0., 0., 102.])
 
+    def test_sidecar_selectors_bound_attrs_copy_to_callback_not_each_row(self):
+        class CopyProbe:
+            def __init__(self):
+                self.calls = 0
+
+            def __deepcopy__(self, memo):
+                self.calls += 1
+                return self
+
+        events = self.normalize([
+            observation(day=f"2020-{month:02d}-01", start=f"2021-{month:02d}-10",
+                        value=str(100 + month))
+            for month in range(1, 13)
+        ])
+        probe = CopyProbe()
+        source_marker = {"provider": "fixture", "purpose": "selector-regression"}
+        events.attrs["copy_probe"] = probe
+        events.attrs["source_marker"] = source_marker
+        payload = alfred.make_alfred_temporal_sidecar(
+            [], {"CPIAUCSL": "calendar_month"}).payload
+
+        with patch("pandas.core.generic.deepcopy", wraps=copy.deepcopy):
+            history = alfred._select_alfred_state_history(events, payload)
+
+        self.assertEqual(len(history), len(events))
+        self.assertLess(probe.calls, len(events))
+        self.assertEqual(probe.calls, 1)
+        self.assertIs(events.attrs["copy_probe"], probe)
+
+        attached = alfred.attach_alfred_temporal_sidecar(
+            events, [], {"CPIAUCSL": "calendar_month"})
+        selected = temporal.events_asof_state(attached, "2022-01-01")
+        self.assertEqual(attached.attrs["source_marker"], source_marker)
+        self.assertEqual(selected.attrs["source_marker"], source_marker)
+
     def test_terminal_withdrawal_is_an_open_tombstone(self):
         rows = [observation(end="2020-05-09", value="100"),
                 observation(start="2020-05-10", value=None)]

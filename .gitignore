@@ -45,6 +45,7 @@
 !/config/alfred_series.json
 !/config/edgar_sources.json
 !/config/macro_data_contract.json
+!/config/feature_policy.json
 !/resources/
 !/resources/evidence/
 !/resources/evidence/combined.excerpt.md
@@ -85,6 +86,8 @@
 !/data/**/
 !/data/**/*.csv
 !/data/README.md
+!/data/derived/master_events.manifest.json
+!/data/derived/master_features_model-v1-monthly-provisional-v1.manifest.json
 
 # Evidence documents. The series registry cites lines of these files and the
 # config validator resolves every locator against them, so the pipeline cannot

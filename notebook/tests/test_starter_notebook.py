@@ -1,4 +1,4 @@
-"""The data-loading starter runs without the old delivery bootstrap globals."""
+"""The notebook only reads and previews the materialized feature CSV."""
 
 from pathlib import Path
 import subprocess
@@ -27,32 +27,43 @@ class StarterNotebookTest(unittest.TestCase):
                 cwd=directory,
                 capture_output=True,
                 text=True,
-                timeout=60,
+                timeout=30,
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Snapshot:", result.stdout)
-        self.assertIn("CPIAUCSL", result.stdout)
+        self.assertIn("Rows: 420", result.stdout)
+        self.assertIn("Columns: 76", result.stdout)
+        self.assertIn("master_features_model-v1-monthly-provisional-v1.csv", result.stdout)
 
-    def test_fresh_kernel_from_project_and_notebook_directories(self):
+    def test_loader_from_project_and_notebook_directories_matches_csv(self):
         code = r'''
-import csv
+import builtins
 import json
 import sys
 from pathlib import Path
+import pandas as pd
+
+# Notebook loading must never import the materializer or replay source history.
+original_import = builtins.__import__
+def read_only_import(name, *args, **kwargs):
+    if name == "abacus_core" or name.startswith("abacus_core."):
+        raise AssertionError("The notebook must only read its materialized CSV")
+    return original_import(name, *args, **kwargs)
+builtins.__import__ = read_only_import
 
 document = json.loads(Path(sys.argv[1]).read_text())
-assert len(document["cells"]) == 4
+assert len(document["cells"]) == 6
+assert sum(cell["cell_type"] == "code" for cell in document["cells"]) == 5
+assert "".join(document["cells"][-2]["source"]).strip() == "master_features_df.head()"
+assert "".join(document["cells"][-1]["source"]).strip() == "master_features_df.tail()"
 namespace = {"__name__": "__main__", "display": lambda value: None}
 for cell in document["cells"]:
     if cell["cell_type"] == "code":
         exec(compile("".join(cell["source"]), "<starter cell>", "exec"), namespace)
-with namespace["observations_path"].open(newline="") as stream:
-    reader = csv.DictReader(stream)
-    columns = reader.fieldnames
-    rows = list(reader)
-assert rows, "Published snapshot must contain observations"
-assert len(namespace["observations"]) == len(rows)
-assert list(namespace["observations"].columns) == columns
+features = namespace["master_features_df"]
+pd.testing.assert_frame_equal(features, pd.read_csv(namespace["features_path"], float_precision="round_trip"))
+assert features.shape == (420, 76)
+assert features.head().iloc[0]["origin"] == "1990-01-31"
+assert features.tail().iloc[-1]["origin"] == "2024-12-31"
 '''
         for directory in (ROOT, ROOT / "notebook"):
             with self.subTest(directory=directory):
@@ -61,7 +72,7 @@ assert list(namespace["observations"].columns) == columns
                     cwd=directory,
                     capture_output=True,
                     text=True,
-                    timeout=60,
+                    timeout=30,
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

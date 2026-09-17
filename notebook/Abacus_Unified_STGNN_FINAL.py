@@ -1,24 +1,23 @@
 #!/usr/bin/env python
 # coding: utf-8
 
-# # Abacus data-loading starter
+# # Project Abacus — Unified macroeconomic and fiscal-revenue forecasting
 # 
-# Load the published `model_v1` ALFRED snapshot for Step 1.3 exploration. This notebook does not transform data, train models, or run forecasts.
+# Read the already-materialized feature CSV into `master_features_df` and preview its first and last rows. This notebook does not materialize or revalidate the pipeline. Run the materialization/verification commands in the README separately. Data is provisional; qualification is pending and training is not approved.
 
 # In[ ]:
 
 
 from pathlib import Path
-import re
-
 import pandas as pd
 
+FEATURES_CSV = Path('data/derived/master_features_model-v1-monthly-provisional-v1.csv')
 
 def find_project_root(start):
     for candidate in (start.resolve(), *start.resolve().parents):
-        if (candidate / 'data/alfred/model_v1/selection.csv').is_file():
+        if (candidate / FEATURES_CSV).is_file():
             return candidate
-    raise FileNotFoundError('Run this notebook from an Abacus checkout containing the published model_v1 snapshot')
+    raise FileNotFoundError('Feature CSV not found. Run the materialization command in the README, then open this notebook from that checkout.')
 
 
 PROJECT_ROOT = find_project_root(Path(__file__).resolve().parent if '__file__' in globals() else Path.cwd())
@@ -27,22 +26,24 @@ PROJECT_ROOT = find_project_root(Path(__file__).resolve().parent if '__file__' i
 # In[ ]:
 
 
-selection = pd.read_csv(PROJECT_ROOT / 'data/alfred/model_v1/selection.csv')
-if len(selection) != 1:
-    raise ValueError('Expected exactly one selected model_v1 snapshot')
-
-snapshot_id = str(selection.loc[0, 'snapshot_id'])
-if re.fullmatch(r'[0-9a-f]{64}', snapshot_id) is None:
-    raise ValueError('Invalid snapshot_id in selection.csv')
-
-observations_path = PROJECT_ROOT / 'data/alfred/model_v1/snapshots' / snapshot_id / 'observations.csv'
-observations = pd.read_csv(observations_path)
+features_path = PROJECT_ROOT / FEATURES_CSV
+master_features_df = pd.read_csv(features_path, float_precision='round_trip')
 
 
 # In[ ]:
 
 
-print(f'Snapshot: {snapshot_id}')
-print(f'Rows: {len(observations):,}')
-print(observations.head().to_string(index=False))
+print(f'CSV: {features_path.name}')
+print(f'Rows: {len(master_features_df):,}')
+print(f'Columns: {len(master_features_df.columns):,}')
 
+
+# In[ ]:
+
+
+master_features_df.head()
+
+# In[ ]:
+
+
+master_features_df.tail()

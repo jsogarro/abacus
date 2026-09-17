@@ -1,9 +1,12 @@
 # Abacus data dictionary
 
 ALFRED source snapshots preserve native series values, observation dates and
-vintage history. This reference covers all 22 CSV columns (3 selector, 2 manifest,
-6 observation and 11 receipt columns), with the nested contracts defined by
-`abacus_core.contracts` and identities defined by `abacus_core.provenance`.
+vintage history. The source-snapshot reference covers all 22 source CSV columns
+(3 selector, 2 manifest, 6 observation and 11 receipt columns), with the nested
+contracts defined by `abacus_core.contracts` and identities defined by
+`abacus_core.provenance`. The [DM1 derived-master dictionary](#derived-master-artifacts-dm1-provisional-development)
+below documents the separate long event and wide origin shapes emitted by
+`abacus_core.derived`.
 
 These wire contracts describe the format; they do not by themselves attest to
 source qualification. The [offline CSV quality checks](#offline-csv-quality-checks)
@@ -62,8 +65,10 @@ data/alfred/model_v1/snapshots/369d461f91e0794ee56a31a4bc4b0eacf20b211672bb70ec5
 The snapshot contains 2,899 raw observation rows: 2,057 for `CPIAUCSL` and
 842 for `UNRATE`. The state-aware view contains 2,870 finite rows and 29
 explicit `withdrawn` rows for `CPIAUCSL`; no stale value is substituted for a
-withdrawal. The receipt file contains four successful provider receipts, and
-the optional original response bodies remain local under `_raw/alfred/`.
+withdrawal. These 2,899 rows are raw observation/vintage history, not a feature
+frame and not origin rows. The receipt file contains four successful provider
+receipts, and the optional original response bodies remain local under
+`_raw/alfred/`.
 
 Per-series qualification remains `pending` until the historical publication
 timing, earliest usable vintage, accessible history and origin coverage,
@@ -72,9 +77,209 @@ configuration continues to preserve the monthly CPI level, separately labeled
 MoM and YoY transformations, and the existing monthly YoY horizon-1
 development default.
 
+## Derived master artifacts (DM1 provisional development)
+
+`src/abacus_core/derived.py` has two deliberately different output grains. The
+paths below are published provisional development artifacts. The event master
+contains 2,899 rows (2,870 finite and 29 withdrawn); the feature master contains
+420 origins and 76 columns. Exact file hashes and generation provenance are in
+their sidecars, separately from the raw snapshot's identity.
+
+| Published path | Shape and status |
+| --- | --- |
+| `data/derived/master_events.csv` | Long, release/version/state history. One row per validated source event identity; the sidecar is the authority for the final row count. |
+| `data/derived/master_events.manifest.json` | Canonical v2 JSON sidecar for the event CSV. |
+| `data/derived/master_features_model-v1-monthly-provisional-v1.csv` | Wide origin frame. One row for each of the 420 explicit month-end origins from 1990-01-31 through 2024-12-31, retaining rows whose channels are missing. |
+| `data/derived/master_features_model-v1-monthly-provisional-v1.manifest.json` | Canonical v2 JSON sidecar for the feature CSV. |
+
+The versioned policy is `model-v1-monthly-provisional-v1`. Its envelope has
+`status: provisional`, `training_approved: false`, `purpose: model_v1`, and a
+UTC `ME` origin grid. It selects only the pinned ALFRED `model_v1` snapshot's
+`CPIAUCSL` and `UNRATE` declarations, in that order:
+
+| Series | Retained channels | Units / adjustment | Selection |
+| --- | --- | --- | --- |
+| `CPIAUCSL` | `level`, `mom`, `yoy` | Level: `Index 1982-1984=100`; changes: `fraction`; `Seasonally Adjusted` | `latest_available` completed monthly state at each origin |
+| `UNRATE` | `level` | `Percent`; `Seasonally Adjusted` | `latest_available` completed monthly state at each origin |
+
+The policy does not add cadence probes, other registry entries, EDGAR, SPF,
+WRDS or alternative feeds. Scientific qualification, final target/horizon
+approval and model training remain outside this provisional publication.
+
+Across the 420 retained origins, CPI level and UNRATE level each have 419
+available values, CPI MoM has 418, and CPI YoY has 407. The initial unavailable
+history remains missing: respectively 1, 1, 2, and 13 rows. No origin is removed
+and no missing value is imputed.
+
+### Grain and provenance boundaries
+
+| Layer | Grain | What must not be inferred |
+| --- | --- | --- |
+| Source snapshot (`observations.csv`) | Provider observation label × vintage-validity interval, retaining raw scalar tags and missing markers | It is not a feature frame, a simultaneous release table or an origin grid. |
+| `master_events.csv` | Normalized economic interval × `known_at` × version, with source metadata and explicit state | A release/version row is not an origin row; `known_at` is the declared next-day UTC boundary, not a verified publication instant. |
+| `master_features_*.csv` | One wide row per forecast origin | Different series may have different latest economic periods on one origin; they were not released simultaneously. |
+
+Features are reconstructed independently from each source at each origin and
+then placed on that origin row. Never join `master_events` to
+`master_features` by economic month: their grains are release/version history
+and forecast origin, respectively. No labels, scaling, imputation, train/test
+split, graph fitting or forecasting are present in either master.
+
+### `master_events.csv` — stateful v2, 10 columns
+
+The published real DM1 event artifact uses policy ID `master-events-v2` and
+manifest schema `abacus-master-manifest-v2`. Rows are sorted deterministically;
+identical event identities are deduplicated, while conflicting duplicates fail.
+The identity key is `(series, period_start, period_end, known_at, version)`.
+
+| # | Column | Type / nullability | Meaning |
+| --- | --- | --- | --- |
+| 1 | `series` | Text, required | Source series ID. |
+| 2 | `period_start` | Date, required | Inclusive economic interval start. |
+| 3 | `period_end` | Date, required | Inclusive economic interval end. |
+| 4 | `known_at` | UTC timestamp, required | Effective availability under `realtime_start + 1 calendar day at 00:00 UTC`; not a claimed source release timestamp. |
+| 5 | `value` | Nullable finite float | Finite value when `state=finite`; empty when the state is masked. |
+| 6 | `version` | Text, required | Source vintage/version identity. |
+| 7 | `source` | Text, required | Source provider identity, `ALFRED` for this policy. |
+| 8 | `units` | Text, required | Physical source units, such as `Index 1982-1984=100` or `Percent`. |
+| 9 | `adjustment` | Text, required | Source seasonal-adjustment label. |
+| 10 | `state` | Text enum, required | Exactly `finite`, `missing` or `withdrawn`. |
+
+`finite` requires a finite `value`. `missing` and `withdrawn` require an
+empty `value`; they are explicit states, not a permission to fill or revive an
+older finite version. A `withdrawn` row records a later explicit withdrawal of
+a formerly finite observation. The state tag is distinct from the feature
+`missing` boolean below.
+
+### `master_features_model-v1-monthly-provisional-v1.csv` — 76 columns
+
+The fixed columns are `origin` (required calendar-month-end date) and
+`policy_id` (required text, always `model-v1-monthly-provisional-v1`). The
+remaining names are generated as `<SERIES>__<channel>__<field>` from the
+versioned policy. Current channel instances are `CPIAUCSL__level__*`,
+`CPIAUCSL__mom__*`, `CPIAUCSL__yoy__*`, and `UNRATE__level__*`.
+Every implemented suffix is listed here; the same field semantics apply to
+each selected series/channel.
+
+#### Level channel suffixes (14 per selected level)
+
+| Suffix | Type / nullability | Meaning |
+| --- | --- | --- |
+| `source` | Text, required | Source identity for the selected record. |
+| `units` | Text, required | Channel units: native level units. |
+| `adjustment` | Text, required | Source seasonal-adjustment label. |
+| `value` | Nullable finite float | Latest eligible level, or empty when unavailable. |
+| `period_start` | Nullable date | Selected economic interval start. |
+| `period_end` | Nullable date | Selected economic interval end. |
+| `known_at` | Nullable UTC timestamp | Selected version's effective availability. |
+| `version` | Nullable text | Selected source version. |
+| `economic_age_days` | Nullable nonnegative integer | Calendar days from selected period end to the origin. |
+| `release_age_days` | Nullable integer | Days from selected `known_at` to the origin under the UTC convention. |
+| `missing` | Boolean (`1`/`0`) | Whether the level value is unavailable at this origin. |
+| `observed_count` | Required nonnegative integer | Count supplied to the selected alignment result; `latest_available` is one when finite. |
+| `observed_span_days` | Required nonnegative integer | Inclusive span represented by the selected observation(s). |
+| `coverage` | Text, required | Coverage/attrition label; it does not certify complete calendar coverage. |
+
+#### MoM and YoY channel suffixes (23 per selected change)
+
+| Suffix | Type / nullability | Meaning |
+| --- | --- | --- |
+| `source` | Text, required | Source identity for the selected numerator/denominator history. |
+| `units` | Text, required | Always `fraction` for these change channels. |
+| `adjustment` | Text, required | Source seasonal-adjustment label. |
+| `value` | Nullable finite float | Exact fractional change, or empty when an operand is unavailable/invalid. |
+| `period_start` / `period_end` | Nullable date | Derived output interval, normally the numerator interval. |
+| `known_at` | Nullable UTC timestamp | Derived availability when the change is usable; based on the operand availabilities. |
+| `version` | Nullable text | Derived version, retaining the numerator/denominator versions when usable. |
+| `numerator_period_start` / `numerator_period_end` | Nullable date | Exact numerator economic interval. |
+| `numerator_known_at` | Nullable UTC timestamp | Exact numerator availability. |
+| `numerator_version` | Nullable text | Exact numerator version. |
+| `numerator_value` | Nullable finite float | Exact numerator level operand. |
+| `denominator_period_start` / `denominator_period_end` | Nullable date | Exact lagged denominator interval. |
+| `denominator_known_at` | Nullable UTC timestamp | Exact denominator availability when present. |
+| `denominator_version` | Nullable text | Exact denominator version when present. |
+| `denominator_value` | Nullable finite float | Exact denominator level operand when present. |
+| `economic_age_days` | Nullable nonnegative integer | Calendar age of the derived numerator interval at the origin. |
+| `release_age_days` | Nullable integer | Days from derived availability to the origin. |
+| `missing` | Boolean (`1`/`0`) | Whether the change value is unavailable. |
+| `missing_reason` | Nullable text | Shared transformation/state reason, such as `missing_denominator`, `nonpositive_denominator`, `nonpositive_numerator`, `missing_numerator` or a state-specific missing numerator reason. |
+| `coverage` | Text, required | Operand availability/attrition label. |
+
+For CPI changes, `t` is the latest eligible completed CPI month whose state is
+finite at the origin, not automatically the origin month. The exact formulas
+are:
+
+```text
+CPIAUCSL__mom__value = CPI[t] / CPI[t-1 calendar month] - 1
+CPIAUCSL__yoy__value = CPI[t] / CPI[t-12 calendar months] - 1
+```
+
+The result stays a fraction (for example, `0.05`, not `5`). The denominator
+must be the exact calendar-month operand. Its period, version, availability and
+value are retained alongside the numerator. A missing or nonpositive required
+operand produces an explicit missing row; there is no interpolation,
+forward-fill, stale-vintage substitution, imputation or shift to another
+denominator. Origins remain in the frame and attrition is reported through the
+channel's `missing`, `missing_reason` and manifest coverage fields.
+
+### Master manifest sidecars
+
+Both published real artifacts use canonical JSON sidecars with the exact
+`MasterManifestV2` fields below. JSON booleans remain JSON `true`/`false`; the
+CSV boolean fields use `1`/`0` as described above.
+
+| Field | Type / meaning |
+| --- | --- |
+| `schema_id` | Exactly `abacus-master-manifest-v2` for the stateful provisional publication. |
+| `dataset` | `master_events` or `master_features`. |
+| `policy_id` | `master-events-v2` for events, or `model-v1-monthly-provisional-v1` for features. |
+| `derivation_identity` | Nested identity object defined below. |
+| `generated_at_utc` | Explicit UTC generation timestamp; provenance only, never a forecast origin. |
+| `fixture` | `false` for the published real provisional outputs. |
+| `development_status` | Exactly `provisional_development` for the published real outputs. |
+| `training_approved` | `false`; the manifest cannot authorize model training. |
+| `row_count` | Number of CSV data rows, excluding the header. |
+| `column_count` | Number of CSV columns. |
+| `columns` | Ordered column-name list; must equal `column_specs` names. |
+| `column_specs` | Ordered `{name, kind}` object list defining each CSV scalar type. |
+| `file_sha256` | SHA-256 of the exact canonical CSV bytes, including header, quoting and LF endings. |
+| `coverage` | Nonempty per-series/channel attrition records defined below. |
+
+`derivation_identity` is `MasterDerivationIdentityV1`:
+
+| Field | Meaning |
+| --- | --- |
+| `schema_id` | Exactly `abacus-master-derivation-identity-v1`. |
+| `dataset` | Must match the enclosing manifest. |
+| `source_snapshots` | Ordered objects `{source, snapshot_id}`; `snapshot_id` is the 64-hex acquisition identity of the pinned source snapshot. |
+| `policy_id` | Must match the enclosing manifest. |
+| `policy_sha256` | Canonical hash of the typed feature policy; for events, the canonical `{"schema_id":"abacus-master-events-policy-v2","policy_id":"master-events-v2"}` identity. |
+| `config_sha256` | Materializer binding hash over the canonical source configuration identity and full feature-policy envelope. |
+| `code_sha256` | Digest of the loaded Abacus package source used for derivation. |
+| `environment_sha256` | Digest of the runtime identity (Python, NumPy, pandas and Pydantic versions). |
+
+`column_specs[].kind` is one of the implemented typed kinds: `date`, `utc`,
+`text`, `float`, `int`, `bool`, `nullable_date`, `nullable_utc`,
+`nullable_text`, `nullable_float` or `nullable_int`.
+`coverage[]` has exactly `series`, `metric`, `total_rows`, `available_rows` and
+`missing_rows`; `metric` is `events`, `level`, `mom` or `yoy`, and
+`available_rows + missing_rows = total_rows`. The source snapshot's own
+manifest remains the authority for its economic-content, acquisition-artifact,
+resource and receipt hashes; the master sidecar binds that snapshot through
+`source_snapshots[].snapshot_id` and the derivation hashes above.
+For `metric: events`, available rows are `state=finite` and missing rows are
+the explicit `missing` or `withdrawn` states. Feature metrics count origins
+with a false or true channel `missing` flag.
+
+Nullable master CSV cells are quoted empty strings only where the corresponding
+`column_specs` kind is nullable. Required cells cannot be empty; the literal
+text `null` is not a null marker. This is separate from source
+`observations.csv`, where `raw_value_type` is the explicit `str`, `int`,
+`float` or `null` tag and `raw_value` preserves the provider scalar evidence.
+
 ## Encoding and scalar conventions
 
-All four CSV schemas use UTF-8 without a byte-order mark, comma delimiters, LF
+The four source CSV schemas use UTF-8 without a byte-order mark, comma delimiters, LF
 record endings and `QUOTE_ALL`: every header and cell is enclosed in double
 quotes, with embedded double quotes doubled. Headers must match the tables
 below exactly, including order and case. Extra, missing or duplicate columns,

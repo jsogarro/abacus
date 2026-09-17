@@ -25,6 +25,7 @@ set -euo pipefail
 printf '[2/5] Check dependencies and run both test suites\n'
 python -m pip check
 python -c 'import IPython, ipykernel, jupyterlab'
+python -m abacus_core.materialize --project-root /work --check
 python -m unittest discover -s tests/shared
 python -m unittest discover -s notebook/tests
 
@@ -34,7 +35,7 @@ python notebook/Abacus_Unified_STGNN_FINAL.py
 printf '[4/5] Execute every notebook cell in a fresh Python kernel\n'
 python -m nbconvert --to notebook --execute \
     --ExecutePreprocessor.kernel_name=python3 \
-    --ExecutePreprocessor.timeout=120 --ExecutePreprocessor.startup_timeout=60 \
+    --ExecutePreprocessor.timeout=240 --ExecutePreprocessor.startup_timeout=60 \
     --ExecutePreprocessor.allow_errors=False \
     --output=abacus-verified --output-dir=/tmp \
     notebook/Abacus_Unified_STGNN_FINAL.ipynb
@@ -51,7 +52,8 @@ PIP_CONFIG_FILE=/dev/null /tmp/abacus-csv-env/bin/python -I -B -m pip --isolated
 /tmp/abacus-csv-env/bin/python -I -B /work/ci/check_csv_quality.py \
     --notebook /work/notebook/Abacus_Unified_STGNN_FINAL.ipynb \
     --script /work/notebook/Abacus_Unified_STGNN_FINAL.py \
-    --data-root /work/data --scratch-root /tmp/abacus-csv-data
+    --data-root /work/data --scratch-root /tmp/abacus-csv-data \
+    --require-derived
 CHECKS
 
 printf 'PASS: image, test suites, Python export, notebook execution, and CSV validation.\n'

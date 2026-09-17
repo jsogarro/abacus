@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,8 +12,8 @@ from typing import cast
 import pandas as pd
 from pandas.testing import assert_frame_equal
 
-from abacus_core import derived
-from abacus_core.temporal import EVENT_COLUMNS, validate_events
+from abacus_core import alfred, derived
+from abacus_core.temporal import EVENT_COLUMNS, validate_events, validate_tombstone_events
 
 
 CONFIG_SHA256 = "1" * 64
@@ -82,6 +83,42 @@ def feature_policy() -> derived.FeaturePolicyV1:
     )
 
 
+def latest_feature_policy() -> derived.FeaturePolicyV1:
+    policy = feature_policy()
+    return derived.FeaturePolicyV1(
+        policy_id="fixture-latest-v1",
+        series=tuple(
+            item.model_copy(update={"period_selection": "latest_available"})
+            for item in policy.series
+        ),
+    )
+
+
+def stateful_source_snapshot(snapshot_id: str = "b" * 64) -> derived.SourceSnapshotV1:
+    events = alfred.normalize_alfred_observations(
+        "CPI",
+        [
+            {"date": "2020-01-01", "realtime_start": "2020-02-10",
+             "realtime_end": "2020-03-09", "value": 100},
+            {"date": "2020-01-01", "realtime_start": "2020-03-10",
+             "realtime_end": "2020-04-09", "value": "."},
+            {"date": "2020-01-01", "realtime_start": "2020-04-10",
+             "realtime_end": "9999-12-31", "value": 101},
+            {"date": "2020-02-01", "realtime_start": "2020-03-10",
+             "realtime_end": "9999-12-31", "value": 110},
+        ],
+        native_cadence="M",
+        provider_frequency="Monthly",
+        period_policy="calendar_month",
+    )
+    return derived.SourceSnapshotV1(
+        source="fixture-alfred-stateful",
+        snapshot_id=snapshot_id,
+        series=(derived.SourceSeriesV1(series="CPI", units="Index units", adjustment="SA"),),
+        events=events,
+    )
+
+
 ORIGINS = ("2020-03-31", "2020-04-30", "2021-01-31")
 
 
@@ -142,6 +179,69 @@ class PolicyAndEventTests(unittest.TestCase):
         self.assertEqual(first.manifest.dataset, "master_events")
         self.assertEqual(first.manifest.row_count, len(first.frame))
 
+    def test_event_coverage_counts_the_deduplicated_union(self) -> None:
+        first = source_snapshot("a" * 64)
+        second = source_snapshot("b" * 64)
+        artifact = derived.build_master_events(
+            (first, second),
+            config_sha256=CONFIG_SHA256,
+            code_sha256=CODE_SHA256,
+            environment_sha256=ENVIRONMENT_SHA256,
+            generated_at_utc=FIXTURE_TIME,
+        )
+        identity = derived.make_derivation_identity(
+            (first, second),
+            config_sha256=CONFIG_SHA256,
+            code_sha256=CODE_SHA256,
+            environment_sha256=ENVIRONMENT_SHA256,
+            dataset="master_events",
+        )
+        with tempfile.TemporaryDirectory(prefix="abacus-dm1-dedup-events-") as directory:
+            csv_path, manifest_path = derived.write_master_artifact(directory, artifact)
+            loaded = derived.load_master_events(
+                csv_path, manifest_path, expected_identity=identity,
+            )
+
+        self.assertEqual(artifact.manifest.row_count, len(first.events))
+        self.assertEqual(loaded.manifest.coverage, artifact.manifest.coverage)
+
+    def test_stateful_event_roundtrip_preserves_withdrawal_and_replacement(self) -> None:
+        source = stateful_source_snapshot()
+        artifact = derived.build_master_events(
+            (source,),
+            config_sha256=CONFIG_SHA256,
+            code_sha256=CODE_SHA256,
+            environment_sha256=ENVIRONMENT_SHA256,
+            generated_at_utc=FIXTURE_TIME,
+            fixture=False,
+        )
+
+        self.assertEqual(tuple(artifact.frame.columns), derived.MASTER_EVENT_COLUMNS_V2)
+        self.assertEqual(artifact.manifest.schema_id, "abacus-master-manifest-v2")
+        self.assertEqual(artifact.manifest.policy_id, derived.MASTER_EVENTS_POLICY_ID_V2)
+        self.assertEqual(artifact.manifest.development_status, "provisional_development")
+        self.assertFalse(artifact.manifest.fixture)
+        self.assertFalse(artifact.manifest.training_approved)
+        jan = artifact.frame.loc[artifact.frame["period_start"] == "2020-01-01"]
+        self.assertEqual(jan["state"].tolist(), ["finite", "withdrawn", "finite"])
+        self.assertEqual(jan["value"].tolist(), [100.0, None, 101.0])
+
+        identity = derived.make_derivation_identity(
+            (source,),
+            config_sha256=CONFIG_SHA256,
+            code_sha256=CODE_SHA256,
+            environment_sha256=ENVIRONMENT_SHA256,
+            dataset="master_events",
+        )
+        with tempfile.TemporaryDirectory(prefix="abacus-dm1-stateful-") as directory:
+            csv_path, manifest_path = derived.write_master_artifact(directory, artifact)
+            loaded = derived.load_master_events(
+                csv_path, manifest_path, expected_identity=identity,
+            )
+
+        assert_frame_equal(loaded.frame, artifact.frame, check_exact=True)
+        self.assertEqual(loaded.identity.policy_id, derived.MASTER_EVENTS_POLICY_ID_V2)
+
 
 class FeatureDerivationTests(unittest.TestCase):
     def test_per_origin_values_and_exact_change_operands(self) -> None:
@@ -194,6 +294,107 @@ class FeatureDerivationTests(unittest.TestCase):
             before.loc[2, "CPI__yoy__denominator_version"],
             after.loc[2, "CPI__yoy__denominator_version"],
         )
+
+    def test_latest_state_excludes_withdrawn_period_without_resurrecting_old_value(self) -> None:
+        source = stateful_source_snapshot()
+        policy = derived.FeaturePolicyV1(
+            policy_id="fixture-stateful-latest-v1",
+            series=(derived.FeatureSeriesPolicyV1(
+                series="CPI",
+                units="Index units",
+                adjustment="SA",
+                native_cadence="M",
+                period_policy="calendar_month",
+                aggregation_mode="passthrough",
+                period_selection="latest_available",
+                include_level=True,
+                include_mom=True,
+            ),),
+        )
+        result = derived.derive_master_features(
+            (source,), ("2020-03-31", "2020-04-30", "2020-05-31"), policy
+        )
+
+        # February is finite by March 31, but its January denominator is
+        # withdrawn; the old January value must not be revived.
+        self.assertEqual(result.loc[0, "CPI__level__value"], 110.0)
+        self.assertTrue(bool(result.loc[0, "CPI__mom__missing"]))
+        self.assertEqual(result.loc[0, "CPI__mom__missing_reason"], "missing_denominator")
+        # The April replacement restores the exact January denominator and
+        # yields February MoM, with the replacement version in the operands.
+        self.assertEqual(result.loc[1, "CPI__level__value"], 110.0)
+        self.assertAlmostEqual(result.loc[1, "CPI__mom__value"], 110.0 / 101.0 - 1.0)
+        self.assertEqual(result.loc[1, "CPI__mom__denominator_version"], "2020-04-10")
+
+    def test_explicit_state_rows_do_not_revive_withdrawn_denominator(self) -> None:
+        events = validate_tombstone_events(pd.DataFrame([
+            ["CPI", "2020-01-01", "2020-01-31", "2020-02-11", 100.0, "v1", "finite"],
+            ["CPI", "2020-01-01", "2020-01-31", "2020-03-11", None, "v2", "withdrawn"],
+            ["CPI", "2020-02-01", "2020-02-29", "2020-03-11", 110.0, "v3", "finite"],
+        ], columns=[*EVENT_COLUMNS, "state"]))
+        source = derived.SourceSnapshotV1(
+            source="fixture-explicit-state",
+            snapshot_id="e" * 64,
+            series=(derived.SourceSeriesV1(series="CPI", units="Index units", adjustment="SA"),),
+            events=events,
+        )
+        policy = derived.FeaturePolicyV1(
+            policy_id="fixture-explicit-state-v1",
+            series=(derived.FeatureSeriesPolicyV1(
+                series="CPI",
+                units="Index units",
+                adjustment="SA",
+                native_cadence="M",
+                period_policy="calendar_month",
+                aggregation_mode="passthrough",
+                period_selection="latest_available",
+                include_level=True,
+                include_mom=True,
+            ),),
+        )
+
+        result = derived.derive_master_features((source,), ("2020-03-31",), policy)
+
+        self.assertFalse(source.events.attrs)
+        self.assertTrue(bool(result.loc[0, "CPI__mom__missing"]))
+        self.assertEqual(result.loc[0, "CPI__mom__missing_reason"], "missing_denominator")
+
+    def test_release_lag_uses_latest_completed_month_for_change_operands(self) -> None:
+        rows: list[list[object]] = []
+        for index, value in enumerate((100.0, 110.0, 121.0)):
+            start = pd.Timestamp("2020-01-01") + pd.DateOffset(months=index)
+            end = start + pd.offsets.MonthEnd(0)
+            rows.append([
+                "CPI", start, end, end + pd.Timedelta(days=10), value, f"cpi-{index + 1}"
+            ])
+        source = derived.SourceSnapshotV1(
+            source="fixture-release-lag",
+            snapshot_id="c" * 64,
+            series=(derived.SourceSeriesV1(series="CPI", units="Index units", adjustment="SA"),),
+            events=event_frame(rows),
+        )
+        policy = derived.FeaturePolicyV1(
+            policy_id="fixture-release-lag-v1",
+            series=(derived.FeatureSeriesPolicyV1(
+                series="CPI",
+                units="Index units",
+                adjustment="SA",
+                native_cadence="M",
+                period_policy="calendar_month",
+                aggregation_mode="passthrough",
+                period_selection="latest_available",
+                include_level=True,
+                include_mom=True,
+                include_yoy=False,
+            ),),
+        )
+
+        result = derived.derive_master_features((source,), ("2020-03-31",), policy)
+        self.assertEqual(result.loc[0, "CPI__level__period_end"], "2020-02-29")
+        self.assertEqual(result.loc[0, "CPI__level__value"], 110.0)
+        self.assertAlmostEqual(result.loc[0, "CPI__mom__value"], 0.1)
+        self.assertEqual(result.loc[0, "CPI__mom__numerator_period_end"], "2020-02-29")
+        self.assertEqual(result.loc[0, "CPI__mom__denominator_period_end"], "2020-01-31")
 
     def test_verified_loader_pipeline_equality_and_run_hash(self) -> None:
         source = source_snapshot()
@@ -322,6 +523,63 @@ class FeatureDerivationTests(unittest.TestCase):
 
 
 class StrictLoadingTests(unittest.TestCase):
+    @staticmethod
+    def _tamper_coverage(manifest_path: Path) -> None:
+        payload = json.loads(manifest_path.read_bytes())
+        record = payload["coverage"][0]
+        record["available_rows"] = 0
+        record["missing_rows"] = record["total_rows"]
+        manifest_path.write_bytes(
+            json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()
+        )
+
+    def test_event_loader_rejects_tampered_coverage(self) -> None:
+        source = source_snapshot()
+        artifact = derived.build_master_events(
+            (source,),
+            config_sha256=CONFIG_SHA256,
+            code_sha256=CODE_SHA256,
+            environment_sha256=ENVIRONMENT_SHA256,
+            generated_at_utc=FIXTURE_TIME,
+        )
+        identity = derived.make_derivation_identity(
+            (source,),
+            config_sha256=CONFIG_SHA256,
+            code_sha256=CODE_SHA256,
+            environment_sha256=ENVIRONMENT_SHA256,
+            dataset="master_events",
+        )
+        with tempfile.TemporaryDirectory(prefix="abacus-dm1-coverage-events-") as directory:
+            _, manifest_path = derived.write_master_artifact(directory, artifact)
+            self._tamper_coverage(manifest_path)
+            with self.assertRaises(derived.DerivedIntegrityError):
+                derived.load_master_events(
+                    Path(directory) / artifact.csv_name,
+                    manifest_path,
+                    expected_identity=identity,
+                )
+
+    def test_feature_loader_rejects_tampered_coverage(self) -> None:
+        source = source_snapshot()
+        policy = feature_policy()
+        artifact = derived.build_master_features(
+            (source,), ORIGINS, policy,
+            config_sha256=CONFIG_SHA256,
+            code_sha256=CODE_SHA256,
+            environment_sha256=ENVIRONMENT_SHA256,
+            generated_at_utc=FIXTURE_TIME,
+        )
+        with tempfile.TemporaryDirectory(prefix="abacus-dm1-coverage-features-") as directory:
+            csv_path, manifest_path = derived.write_master_artifact(directory, artifact)
+            self._tamper_coverage(manifest_path)
+            with self.assertRaises(derived.DerivedIntegrityError):
+                derived.load_master_features(
+                    csv_path,
+                    manifest_path,
+                    policy=policy,
+                    expected_identity=feature_identity(source),
+                )
+
     def test_event_loader_checks_current_identity_and_sidecar(self) -> None:
         source = source_snapshot()
         artifact = derived.build_master_events(

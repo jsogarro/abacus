@@ -49,4 +49,5 @@ jobs:
           --notebook "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.ipynb"
           --script "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.py"
           --data-root "$GITHUB_WORKSPACE/data"
+          --require-derived
           --scratch-root "$RUNNER_TEMP/abacus-csv-gate-data"
