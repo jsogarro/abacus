@@ -1,7 +1,7 @@
 """Offline CSV gate. Provision requirements-csv-quality.lock before running.
 
 The public CLI requires absolute --notebook, --script, --data-root and
---scratch-root. Scratch must be new; recovery never writes into the checkout.
+--scratch-root. Scratch must be new; validation never writes into the checkout.
 Exit 0 means every entry passed, 1 means invalid/unsupported data, and 2 means
 setup/export failure. Consistency does not establish provider qualification or
 verify undistributed research originals. Acquisition code hashes are archival.
@@ -9,7 +9,6 @@ verify undistributed research originals. Acquisition code hashes are archival.
 from __future__ import annotations
 
 import argparse
-import ast
 import base64
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
@@ -23,16 +22,14 @@ import json
 import os
 from pathlib import Path
 import re
-import runpy
 import stat
 import subprocess
 import sys
 from types import FrameType
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
     from abacus_core.cache import Snapshot
-    from abacus_core.delivery import Delivery, DeliverySession
     from abacus_core.series import SeriesContract, SeriesRegistry
     from abacus_core.types import SelectionPurpose
 
@@ -262,12 +259,12 @@ class Prepared:
     notebook: Path
     script: Path
     scratch: Path
-    recovered: Path
+    project_root: Path
     notebook_sha256: str
     script_sha256: str
 
     def arguments(self) -> list[str]:
-        return [str(self.notebook), str(self.script), str(self.recovered),
+        return [str(self.notebook), str(self.script), str(self.project_root),
                 self.notebook_sha256, self.script_sha256]
 
 
@@ -279,16 +276,9 @@ def prepare_delivery(notebook: Path, script: Path, scratch: Path) -> Prepared:
     require(not scratch.exists() and scratch.parent.is_dir(), "SCRATCH_MUST_BE_NEW")
     scratch.mkdir(mode=0o700)
     report = child("export", [str(notebook), str(script)], scratch)
-    prepared = Prepared(notebook, script, scratch, scratch / "recovered",
+    prepared = Prepared(notebook, script, scratch, _SELF.parent.parent,
                         str(report["notebook_sha256"]), str(report["script_sha256"]))
-    child("materialize", prepared.arguments(), scratch)
     return prepared
-
-
-class DeliveryAPI(Protocol):
-    def parse_notebook(self, data: bytes) -> Delivery: ...
-    def verify_materialization(self, delivery: Delivery, root: Path) -> None: ...
-    def DeliverySession(self) -> DeliverySession: ...
 
 
 @dataclass(frozen=True)
@@ -357,12 +347,18 @@ def load_resources(root: Path, resource_sha256: str) -> Resources:
 
 @dataclass(frozen=True)
 class Runtime:
-    delivery: Delivery
-    session: DeliverySession
     resources: Resources
+    commitments: Mapping[Path, str]
 
     def validate(self, root: Path) -> dict[str, JSON]:
-        return self.session.checked_call(self.delivery, lambda: validate_catalog(root, self.resources))
+        self.verify_inputs()
+        result = validate_catalog(root, self.resources)
+        self.verify_inputs()
+        return result
+
+    def verify_inputs(self) -> None:
+        require(all(sha(read_file(path)) == digest for path, digest in self.commitments.items()),
+                "INPUT_CHANGED")
 
 
 def load_runtime(prepared: Prepared) -> Runtime:
@@ -371,37 +367,28 @@ def load_runtime(prepared: Prepared) -> Runtime:
             sha(read_file(prepared.script)) == prepared.script_sha256, "INPUT_CHANGED")
     require(not any(n == "abacus_core" or n.startswith("abacus_core.") or n.startswith("abacus_")
                     for n in sys.modules), "PRELOADED_CORE")
-    # Bootstrap only the designated literal, then defer all delivery checks to it.
-    notebook = obj(json.loads(notebook_bytes))
-    sources: list[str] = []
-    for item in array(notebook["cells"]):
-        cell = obj(item)
-        if "abacus-delivery-path:src/abacus_core/delivery.py" in array(obj(cell.get("metadata", {})).get("tags", [])):
-            source = cell["source"]
-            sources.append(source if isinstance(source, str) else "".join(cast(list[str], source)))
-    require(len(sources) == 1, "INVALID_NOTEBOOK")
-    tree = ast.parse(sources[0])
-    require(len(tree.body) == 1 and isinstance(tree.body[0], ast.Assign), "INVALID_NOTEBOOK")
-    assignment = cast(ast.Assign, tree.body[0])
-    literal = ast.literal_eval(assignment.value)
-    require(isinstance(literal, str), "INVALID_NOTEBOOK")
-    helper = prepared.recovered / "src/abacus_core/delivery.py"
-    require(read_file(helper) == literal.encode("utf-8"), "RECOVERY_MISMATCH")
-    name = "_csv_quality_delivery_bootstrap"
-    spec = importlib.util.spec_from_file_location(name, helper)
-    require(spec is not None and spec.loader is not None, "RECOVERY_MISMATCH")
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module
-    spec.loader.exec_module(module)
-    api = cast(DeliveryAPI, module)
-    delivery = api.parse_notebook(notebook_bytes)
-    api.verify_materialization(delivery, prepared.recovered)
-    session = api.DeliverySession()
-    session.import_verified(delivery, prepared.recovered, modules=("abacus_core.cache",))
-    resources = load_resources(prepared.recovered, delivery.manifest.resource_sha256)
-    session.verify_current(delivery)
-    return Runtime(delivery, session, resources)
+    # Import the checkout's shared reader, never execute notebook/script cells.
+    root = absolute(str(prepared.project_root))
+    require(root == _SELF.parent.parent, "WRONG_PROJECT_ROOT")
+    package = root / "src/abacus_core"
+    sources = tuple(sorted(package.glob("*.py")))
+    require(bool(sources), "MISSING_CORE")
+    commitments = {path: sha(read_file(path)) for path in sources}
+    sys.path.insert(0, str(root / "src"))
+    from abacus_core.delivery import FilePayload
+    from abacus_core.source_resources import SOURCE_RESOURCE_PATHS, SourceResourceSet
+    from abacus_core import cache
+
+    require(Path(cast(str, cache.__file__)).parent == package, "WRONG_CORE_ORIGIN")
+    files = tuple(FilePayload(path, read_file(root / path)) for path in SOURCE_RESOURCE_PATHS)
+    resource_set = SourceResourceSet.from_files(files)
+    commitments.update({root / item.path: sha(item.content) for item in files})
+    commitments.update({prepared.notebook: prepared.notebook_sha256,
+                        prepared.script: prepared.script_sha256})
+    resources = load_resources(root, resource_set.resource_sha256)
+    runtime = Runtime(resources, commitments)
+    runtime.verify_inputs()
+    return runtime
 
 
 def outcome(dataset: str, entry: str, role: str, code: str) -> dict[str, JSON]:
@@ -564,20 +551,10 @@ def validate_catalog(root: Path, resources: Resources) -> dict[str, JSON]:
 def phase_main(phase: str, arguments: list[str]) -> dict[str, JSON]:
     if phase == "export":
         return {"exit": 0, **genuine_export(Path(arguments[0]), Path(arguments[1]))}
-    notebook, script, recovered = map(Path, arguments[:3])
-    prepared = Prepared(notebook, script, recovered.parent, recovered, arguments[3], arguments[4])
+    notebook, script, project_root = map(Path, arguments[:3])
+    prepared = Prepared(notebook, script, Path.cwd(), project_root, arguments[3], arguments[4])
     require(sha(read_file(notebook)) == prepared.notebook_sha256 and
             sha(read_file(script)) == prepared.script_sha256, "INPUT_CHANGED")
-    if phase == "materialize":
-        sys.argv = [str(script), "--abacus-materialize", str(recovered)]
-        try:
-            runpy.run_path(str(script), run_name="__main__")
-        except SystemExit as error:
-            require(error.code == 0, "MATERIALIZATION_FAILED")
-        else:
-            raise GateError("MATERIALIZER_DID_NOT_EXIT")
-        require(recovered.is_dir(), "MATERIALIZATION_FAILED")
-        return {"exit": 0}
     require(phase == "validate", "INVALID_ARGUMENTS")
     return load_runtime(prepared).validate(Path(arguments[5]))
 

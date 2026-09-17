@@ -13,9 +13,11 @@
 !/.github/
 !/.github/pull_request_template.md
 
-# Data-loading starter notebook. Forecasting exports and builders stay ignored.
+# Data-loading starter, matching Python export, and evidence helper.
 !/notebook/
 !/notebook/Abacus_Unified_STGNN_FINAL.ipynb
+!/notebook/Abacus_Unified_STGNN_FINAL.py
+!/notebook/_snapshot_evidence.py
 !/notebook/load_published_data.ipynb
 !/notebook/load_published_data.py
 !/notebook/abacus_alfred.py
@@ -66,12 +68,9 @@
 !/notebook/tests/test_alfred.py
 !/notebook/tests/test_alignment.py
 !/notebook/tests/test_csv_source.py
-!/notebook/tests/test_csv_consumer_integration.py
-!/notebook/tests/test_delivery_integration.py
-!/notebook/tests/test_integration.py
 !/notebook/tests/test_series_config.py
 !/notebook/tests/test_temporal.py
-!/notebook/tests/test_baselines.py
+!/notebook/tests/test_starter_notebook.py
 
 # Shared project and typing metadata.
 !/pyproject.toml

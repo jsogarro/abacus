@@ -19,11 +19,6 @@ import requests
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "notebook"))
 
-# Bind the canonical delivery before discovery imports compatibility adapters.
-# The integration harness retains this exact session for the scientific tests.
-from test_integration import verified_namespace
-verified_namespace()
-
 import abacus_alfred as alfred
 from abacus_series import load_series_config
 from abacus_temporal import (EVENT_COLUMNS, causal_node_features, events_asof, first_disclosed,

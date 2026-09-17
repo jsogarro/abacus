@@ -40,7 +40,7 @@ jobs:
         if: success() || failure()
         run: >-
           docker run --rm -v "$PWD":/work -w /work
-          -e ABACUS_REQUIRE_BASELINES=1 abacus
+          abacus
           python -m unittest discover -s notebook/tests
       - uses: actions/upload-artifact@v4
         if: always()

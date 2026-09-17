@@ -465,7 +465,7 @@ class DataTests(unittest.TestCase):
 
     def test_origin_code_hash_is_preserved_archival_provenance(self):
         f = Archive()
-        self.assertNotEqual(f.manifest["source_code_sha256"], RUNTIME.delivery.manifest.source_sha256)
+        self.assertNotIn(f.manifest["source_code_sha256"], RUNTIME.commitments.values())
         f.write(self.root)
         before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
         self.assertEqual(self.check()["exit"], 0)
@@ -609,6 +609,9 @@ class DeliveryTests(unittest.TestCase):
         allowed = ["notebook/Abacus_Unified_STGNN_FINAL.ipynb", "notebook/Abacus_Unified_STGNN_FINAL.py", "README.md",
                    "data/README.md", "ci/check_csv_quality.py", "ci/test_csv_quality.py", "ci/requirements-csv-quality.lock",
                    ".github/workflows/csv-quality.yml", ".gitignore"]
+        allowed += [str(path.relative_to(source)) for directory in ("src/abacus_core", "config", "resources/evidence")
+                    for path in (source / directory).rglob("*")
+                    if path.is_file() and path.suffix in (".py", ".json", ".md")]
         for name in allowed:
             target = self.clone / name
             target.parent.mkdir(parents=True, exist_ok=True)
@@ -637,8 +640,8 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual((result.returncode, report["exit"], report["accepted"]), (0, 0, 1))
         self.assertEqual(result.stderr, b"")
         self.assertEqual(before, {str(p.relative_to(self.clone)): sha(p.read_bytes()) for p in self.clone.rglob("*") if p.is_file()})
-        self.assertFalse((self.clone / "src").exists())
-        self.assertFalse((self.clone / "config").exists())
+        self.assertTrue((self.clone / "src/abacus_core/cache.py").is_file())
+        self.assertTrue((self.clone / "config/alfred_series.json").is_file())
 
     def test_missing_actual_data_fails_in_allowlist_tree(self):
         result, report = self.run_gate()
@@ -682,16 +685,21 @@ class DeliveryTests(unittest.TestCase):
                 self.assertEqual(before, {str(p.relative_to(self.root)): p.read_bytes() if p.is_file() else None
                                          for p in self.root.rglob("*")})
 
-    def test_stale_notebook_identities_fail_after_genuine_export(self):
+    def test_modified_evidence_fails_even_with_matching_notebook_export(self):
+        excerpt = self.clone / "resources/evidence/combined.excerpt.md"
+        excerpt.write_bytes(excerpt.read_bytes() + b"\nchanged evidence\n")
+        result, report = self.run_gate()
+        self.assertEqual(result.returncode, 2)
+        self.assertEqual(report["code"], "RESOURCE_COMMITMENT_MISMATCH")
+
+    def test_gate_does_not_execute_notebook_or_export(self):
+        Archive().write(self.clone / "data")
         notebook = json.loads(self.notebook.read_bytes())
-        cell = next(c for c in notebook["cells"] if "abacus-delivery-path:src/abacus_core/cache.py" in c.get("metadata", {}).get("tags", []))
-        source = "".join(cell["source"])
-        cell["source"] = source.replace("Bounded, read-only", "Bounded offline, read-only", 1)
+        notebook["cells"][1]["source"] = "raise RuntimeError('NOTEBOOK_MUST_NOT_EXECUTE')\n"
         self.notebook.write_text(json.dumps(notebook))
         self.render()
         result, report = self.run_gate()
-        self.assertEqual(result.returncode, 2)
-        self.assertNotEqual(report["code"], "EXPORT_MISMATCH")
+        self.assertEqual((result.returncode, report["accepted"]), (0, 1))
 
     def render(self):
         # Actual pinned exporter; the gate independently verifies its output.
@@ -708,15 +716,8 @@ class DeliveryTests(unittest.TestCase):
     def test_compatible_checker_update_replays_unchanged_archival_origin(self):
         Archive().write(self.clone / "data")
         before = {p: p.read_bytes() for p in (self.clone / "data").rglob("*") if p.is_file()}
-        notebook = json.loads(self.notebook.read_bytes())
-        cell = next(c for c in notebook["cells"] if "abacus-delivery-path:src/abacus_core/cache.py" in c.get("metadata", {}).get("tags", []))
-        cell["source"] = "".join(cell["source"]).replace("Bounded, read-only", "Bounded offline, read-only", 1)
-        self.notebook.write_text(json.dumps(notebook))
-        # Accepted delivery refresh changes derived identities only, as data.
-        helper = sys.modules[type(RUNTIME.session).__module__]
-        with gate.OfflineGuard().watching():
-            helper.refresh_notebook_identities(self.notebook, expected_sha256=sha(self.notebook.read_bytes()))
-        self.render()
+        checker = self.clone / "src/abacus_core/cache.py"
+        checker.write_bytes(checker.read_bytes() + b"\n# Compatible reader revision.\n")
         result, report = self.run_gate()
         self.assertEqual((result.returncode, report["exit"]), (0, 0))
         self.assertEqual(before, {p: p.read_bytes() for p in (self.clone / "data").rglob("*") if p.is_file()})

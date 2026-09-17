@@ -33,7 +33,7 @@ Build the environment image once from the repository root, then run commands wit
 docker build -t abacus .                              # rebuild to install JupyterLab
 docker run --rm -it -p 127.0.0.1:8888:8888 -v "$PWD":/work abacus
 docker run --rm -v "$PWD":/work -w /work abacus python -m unittest discover -s tests/shared
-docker run --rm -v "$PWD":/work -w /work -e ABACUS_REQUIRE_BASELINES=1 abacus \
+docker run --rm -v "$PWD":/work -w /work abacus \
     python -m unittest discover -s notebook/tests
 ```
 
@@ -48,6 +48,53 @@ The starter reads the committed local snapshot without credentials or network ac
 Edit `notebook/Abacus_Unified_STGNN_FINAL.ipynb` directly; the notebook owns its cells. VS Code is the recommended editor, and [docs/vscode-setup.md](docs/vscode-setup.md) covers the extensions.
 
 Keep the notebook limited to loading and displaying the published CSV. Clear cell outputs before committing.
+
+Regenerate its Python export after editing:
+
+```bash
+docker run --rm -v "$PWD":/work abacus python -m nbconvert --to python notebook/Abacus_Unified_STGNN_FINAL.ipynb
+docker run --rm -v "$PWD":/work abacus python notebook/Abacus_Unified_STGNN_FINAL.py
+```
+
+`notebook/_snapshot_evidence.py` is an independent evidence-validation helper
+required by the shared tests; it does not run the forecasting application.
+
+The CSV quality gate checks notebook/export parity without executing either
+file. It imports the checked-in `src/abacus_core` reader to validate snapshot
+contents and evidence commitments. Notebook tests cover the data-loading
+starter and data adapters; retired forecasting/bootstrap tests are excluded
+from the repository.
+
+### Older notebook reports missing explicit roots
+
+`ValueError: Set explicit notebook, code, data and output roots before starting`
+comes from the retired forecasting notebook. The current starter has four cells
+and discovers the checkout from its working directory; it needs no `ABACUS_*`
+variables. Restarting the kernel alone does not replace old notebook cells.
+
+If you previously fetched PR #5 before its history was squashed, use a fresh
+checkout to preserve your existing local work. Run these commands from the parent
+directory where you want the new checkout (`abacus-pr5-review` must not exist):
+
+```bash
+git clone --branch pr/step-1-2-ingestion https://github.com/jsogarro/abacus.git abacus-pr5-review
+cd abacus-pr5-review
+docker build -t abacus .
+docker run --rm -it -p 127.0.0.1:8888:8888 -v "$PWD":/work abacus
+```
+
+Stop the previous Jupyter container first if it occupies port 8888. Preserve any
+unsaved work separately, close the old notebook tab, and open
+`notebook/Abacus_Unified_STGNN_FINAL.ipynb` from the new server. Confirm that its
+heading is **Abacus data-loading starter** and it has four cells, then restart
+the kernel and run all cells. Seeing the old bootstrap error again means old
+code is still being executed; check the checkout mounted at `/work`.
+
+Check the starter independently of the legacy delivery tests:
+
+```bash
+docker run --rm -v "$PWD":/work abacus python -m unittest discover -s notebook/tests -p test_starter_notebook.py
+```
 
 Without Docker, the same pins on a local Python 3.12:
 
