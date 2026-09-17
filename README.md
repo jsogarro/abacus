@@ -27,19 +27,58 @@ Docker is the preferred way to run the project: everyone gets the same pinned Py
 
 If you do not have Docker yet, install [Docker Desktop](https://www.docker.com/products/docker-desktop/) ([Mac](https://docs.docker.com/desktop/setup/install/mac-install/) | [Windows](https://docs.docker.com/desktop/setup/install/windows-install/) | [Linux](https://docs.docker.com/desktop/setup/install/linux/)) and start it; `docker version` in a terminal confirms it is running.
 
-Build the environment image once from the repository root, then run commands with the repository mounted:
+### Verify the build locally
+
+From the repository root, run:
 
 ```bash
-docker build -t abacus .                              # rebuild to install JupyterLab
-docker run --rm -it -p 127.0.0.1:8888:8888 -v "$PWD":/work abacus
-docker run --rm -v "$PWD":/work -w /work abacus python -m unittest discover -s tests/shared
-docker run --rm -v "$PWD":/work -w /work abacus \
-    python -m unittest discover -s notebook/tests
+bash scripts/verify-local.sh
 ```
 
-The image holds the pinned dependencies, not the code. Your checkout is mounted at `/work` at run time, so edits take effect without rebuilding; rebuild only when the pins change. Open the tokenized localhost URL printed by JupyterLab, then open `notebook/Abacus_Unified_STGNN_FINAL.ipynb` and run its four cells. No `ABACUS_*` variables are required.
+Requires Bash, a running Docker daemon, and internet access for the image build
+and hash-locked CSV dependencies. Allow roughly 5–15 minutes for a first build;
+cached builds are faster. The script locates the checkout from its own path, so
+it can also be invoked by absolute path from another directory.
 
-Continuous integration runs these same commands inside this same image, so a green run locally and a green run on a pull request mean the same thing.
+The script rebuilds `abacus`, checks dependencies, runs the shared and notebook
+test suites, runs the Python export, executes all notebook cells in a fresh
+Jupyter kernel, and runs the CSV fixtures and production gate. CSV checks use a
+separate virtual environment with the same hash-locked dependencies as CI.
+It stops on the first failure and exits nonzero. Success ends with
+`PASS: image, test suites, Python export, notebook execution, and CSV validation.`
+
+The verification mount is read-only. Executed notebook output and temporary
+environments stay inside the container and are removed when it exits; no outputs
+are saved into the committed starter. The Python preview should show 2,899 rows
+for the current published snapshot. These checks cover data loading, not model
+training or forecasting.
+
+### Open JupyterLab
+
+After verification, launch the server from the repository root:
+
+```bash
+docker run --rm -it -p 127.0.0.1:8888:8888 -v "$PWD":/work abacus \
+    python -m jupyterlab --ip=0.0.0.0 --port=8888 --no-browser --ServerApp.root_dir=/work
+```
+
+Open the tokenized localhost URL printed in the terminal. Open
+`notebook/Abacus_Unified_STGNN_FINAL.ipynb`, confirm it has four cells, then use
+**Restart Kernel and Run All Cells**. This is the complete data-loading workflow.
+Edits are saved through the `/work` mount. No `ABACUS_*` variables are required.
+Stop the server with Ctrl+C and confirm shutdown if prompted.
+
+If `docker run ... abacus` starts tests instead of JupyterLab, the local image
+likely predates the Dockerfile's server default. Rebuild with the verification
+script. Mounting current source files does not update an old image's installed
+packages or default command.
+
+The nbconvert warning `IPython is needed to transform IPython syntax to pure
+Python` is harmless for this starter: its cells contain ordinary Python, without
+IPython magics or shell commands. It can appear in the intentionally minimal CSV
+environment. The main image must include IPython, ipykernel, and JupyterLab;
+the verification script checks these imports and executes a real kernel. Do not
+ignore this warning if you later add IPython-specific syntax.
 
 The starter reads the committed local snapshot without credentials or network access.
 

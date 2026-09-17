@@ -6,6 +6,8 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/scripts/
+!/scripts/verify-local.sh
 
 # Pinned notebook/script environment; the dashboard image lives outside this repository.
 !/Dockerfile
