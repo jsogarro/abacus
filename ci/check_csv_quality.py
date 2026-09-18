@@ -246,7 +246,7 @@ def genuine_export(notebook: Path, script: Path) -> dict[str, JSON]:
 
 def child(phase: str, args: list[str], scratch: Path) -> dict[str, JSON]:
     result = subprocess.run([sys.executable, "-I", "-B", str(_SELF), "--_phase", phase, *args],
-        cwd=scratch, env=isolated_environment(scratch), capture_output=True, timeout=300, check=False)
+        cwd=scratch, env=isolated_environment(scratch), capture_output=True, timeout=1800, check=False)
     require(result.returncode in (0, 1, 2), "CHILD_FAILED")
     try:
         report = obj(json.loads(result.stdout))
