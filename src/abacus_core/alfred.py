@@ -727,8 +727,6 @@ def _select_alfred_state_history(frame: pd.DataFrame,
              "state": "finite"} for _, finite_row in frame.iterrows()]
     finite_by_date, finite_series = _finite_event_index(frame)
     for missing_row in validated["tombstone_observations"]:
-        if missing_row["series"] not in finite_series:
-            continue
         raw_row = _raw_missing_as_raw(missing_row)
         if _missing_event_key(frame, raw_row, validated["period_policies"],
                               finite_by_date, finite_series) is None:

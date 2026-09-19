@@ -46,6 +46,9 @@ _FEATURE_SERIES_KEYS: Final[frozenset[str]] = frozenset({
     "period_selection", "aggregation_mode", "include_level", "include_mom",
     "include_yoy",
 })
+_SOURCE_PREVIEW_FEATURE_SERIES_KEYS: Final[frozenset[str]] = _FEATURE_SERIES_KEYS | {
+    "cross_month_week",
+}
 _EXPECTED_POLICY = {
     "schema_id": "abacus-dm1-policy-v1",
     "status": "provisional",
@@ -61,6 +64,26 @@ _EXPECTED_POLICY = {
 _EXPECTED_CHANNELS = {
     "CPIAUCSL": (True, True, True),
     "UNRATE": (True, False, False),
+}
+_SOURCE_PREVIEW_SCHEMA = "abacus-source-preview-policy-v1"
+_SOURCE_PREVIEW_POLICY_ID = "source-preview-v5-monthly-native-level-v1"
+_SOURCE_PREVIEW_POLICY_KEYS: Final[frozenset[str]] = frozenset({
+    "schema_id", "status", "training_approved", "inference_approved", "purpose",
+    "requested_start", "requested_end", "grid_start", "grid_end", "grid_cadence",
+    "grid_timezone", "feature_policy",
+})
+_EXPECTED_SOURCE_PREVIEW_POLICY = {
+    "schema_id": _SOURCE_PREVIEW_SCHEMA,
+    "status": "provisional",
+    "training_approved": False,
+    "inference_approved": False,
+    "purpose": "source_preview",
+    "requested_start": "1990-01-01",
+    "requested_end": "2025-12-31",
+    "grid_start": "1990-01-31T00:00:00Z",
+    "grid_end": "2025-12-31T00:00:00Z",
+    "grid_cadence": "ME",
+    "grid_timezone": "UTC",
 }
 _REQUEST_REALTIME = ("1776-07-04", "9999-12-31")
 _SOURCE_DIGEST_DOMAIN = b"abacus-core/source-v1\0"
@@ -204,9 +227,79 @@ def _timestamp(value: str | None) -> str:
     return parsed.isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def _source_preview_policy(
+    payload: dict[str, JSONValue], registry: SeriesRegistry, contract: SeriesContract,
+    config_digest: str,
+) -> tuple[dict[str, JSONValue], derived.FeaturePolicyV1, tuple[str, ...]]:
+    if set(payload) != _SOURCE_PREVIEW_POLICY_KEYS:
+        raise MaterializationError("Source preview policy envelope has unknown or missing keys.")
+    for key, expected in _EXPECTED_SOURCE_PREVIEW_POLICY.items():
+        if type(payload.get(key)) is not type(expected) or payload.get(key) != expected:
+            raise MaterializationError("Source preview policy envelope has an unsupported value.")
+    source_request = contract.get("source_request")
+    if contract.get("schema") != "abacus-macro-data-contract-v3" or not isinstance(source_request, dict):
+        raise MaterializationError("Source preview policy requires the v3 source request.")
+    if (
+        source_request.get("purpose") != "model_v1"
+        or source_request.get("observation_start") != payload["requested_start"]
+        or source_request.get("observation_end") != payload["requested_end"]
+        or source_request.get("realtime_start") != _REQUEST_REALTIME[0]
+        or source_request.get("realtime_end") != _REQUEST_REALTIME[1]
+    ):
+        raise MaterializationError("Source preview request does not match the v3 source contract.")
+    feature_payload = payload.get("feature_policy")
+    if not isinstance(feature_payload, dict) or set(feature_payload) != _FEATURE_KEYS:
+        raise MaterializationError("Source preview feature policy is incomplete.")
+    if feature_payload.get("policy_id") != _SOURCE_PREVIEW_POLICY_ID:
+        raise MaterializationError("Source preview feature policy identity is unsupported.")
+    series_payload = feature_payload.get("series")
+    if type(series_payload) is not list or not series_payload:
+        raise MaterializationError("Source preview feature policy series must be a nonempty list.")
+    for raw_item in series_payload:
+        if not isinstance(raw_item, dict) or set(raw_item) != _SOURCE_PREVIEW_FEATURE_SERIES_KEYS:
+            raise MaterializationError("Source preview series metadata is not explicit.")
+    try:
+        validated_feature: dict[str, object] = dict(feature_payload)
+        validated_feature["series"] = tuple(series_payload)
+        policy = derived.FeaturePolicyV1.model_validate(validated_feature)
+    except (TypeError, ValueError):
+        raise MaterializationError("Source preview feature policy is invalid.") from None
+    selected = selected_series(registry, contract, "model_v1")
+    if tuple(item.series for item in policy.series) != tuple(row["id"] for row in selected):
+        raise MaterializationError("Source preview channels do not match selection order.")
+    for item, declaration in zip(policy.series, selected, strict=True):
+        aggregation = declaration["aggregation"]
+        if (
+            item.units != declaration["units"]
+            or item.adjustment != declaration["seasonal_adjustment"]
+            or item.native_cadence != declaration["native_cadence"]
+            or item.period_policy != declaration["period_policy"]
+            or item.aggregation_mode != aggregation["mode"]
+            or item.cross_month_week != aggregation["cross_month_week"]
+            or item.period_selection not in ("origin_month", "latest_available")
+            or (item.include_level, item.include_mom, item.include_yoy) != (True, False, False)
+        ):
+            raise MaterializationError("Source preview policy must use registry-matched native levels only.")
+    if config_digest != canonical_config_digest(registry, contract):
+        raise MaterializationError("Configuration changed while loading source preview policy.")
+    try:
+        start = pd.Timestamp(cast(str, payload["grid_start"]))
+        end = pd.Timestamp(cast(str, payload["grid_end"]))
+        origins = tuple(item.strftime("%Y-%m-%d") for item in pd.date_range(start=start, end=end, freq="ME"))
+    except (TypeError, ValueError, OverflowError):
+        raise MaterializationError("Source preview monthly grid is invalid.") from None
+    if len(origins) != 432 or origins[0] != "1990-01-31" or origins[-1] != "2025-12-31":
+        raise MaterializationError("Source preview grid is not the explicit 432-month grid.")
+    if payload["grid_start"] != origins[0] + "T00:00:00Z" or payload["grid_end"] != origins[-1] + "T00:00:00Z":
+        raise MaterializationError("Source preview grid bounds do not match its grid.")
+    return payload, policy, origins
+
+
 def _strict_policy(project_root: Path, registry: SeriesRegistry, contract: SeriesContract,
                    config_digest: str) -> tuple[dict[str, JSONValue], derived.FeaturePolicyV1, tuple[str, ...]]:
     payload = _read_json(project_root / _POLICY_PATH)
+    if payload.get("schema_id") == _SOURCE_PREVIEW_SCHEMA:
+        return _source_preview_policy(payload, registry, contract, config_digest)
     if set(payload) != _POLICY_KEYS:
         raise MaterializationError("Feature policy envelope has unknown or missing keys.")
     for key, expected in _EXPECTED_POLICY.items():
@@ -368,6 +461,10 @@ def _context(project_root: str | os.PathLike[str], data_root: str | os.PathLike[
     if config_digest != canonical_config_digest(registry_resource, contract_resource):
         raise MaterializationError("Configuration resource bytes changed while loading.")
     envelope, policy, origins = _strict_policy(project, registry, contract, config_digest)
+    if output_root is None and envelope.get("schema_id") == _SOURCE_PREVIEW_SCHEMA:
+        output = _safe_path(data / "derived-v5", "output_root", existing=False)
+    if envelope.get("schema_id") == _SOURCE_PREVIEW_SCHEMA and output == data / "derived":
+        raise MaterializationError("Source preview publication cannot replace legacy derived artifacts.")
     expectations, replay, source, verified_config_digest = _source_snapshot(
         project, data, cast(str, envelope["requested_start"]), cast(str, envelope["requested_end"])
     )

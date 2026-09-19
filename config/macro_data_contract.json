@@ -1,5 +1,5 @@
 {
-  "schema": "abacus-macro-data-contract-v1",
+  "schema": "abacus-macro-data-contract-v3",
   "workflow": {
     "scope": "macro_only",
     "provider": "ALFRED",
@@ -10,9 +10,43 @@
     "synthetic_fallback": false
   },
   "selection": {
-    "model_v1": ["CPIAUCSL", "UNRATE"],
-    "cadence_probes": ["DCOILWTICO", "ICSA", "GDPC1"],
-    "purpose": "Development data integration and coverage; no predictor winner selection or fit authorization."
+    "model_v1": [
+      "CPIAUCNS",
+      "MEDCPIM158SFRBCLE",
+      "TRMMEANCPIM158SFRBCLE",
+      "CORESTICKM159SFRBATL",
+      "PPIACO",
+      "WPUFD49207",
+      "WPUID61",
+      "WPUID62",
+      "IR",
+      "DCOILWTICO",
+      "GASREGW",
+      "DHHNGSP",
+      "PFOODINDEXM",
+      "PALLFNFINDEXM",
+      "UNRATENSA",
+      "PAYNSA",
+      "CEU3000000007",
+      "CEU0500000008",
+      "ICNSA",
+      "IPB50001N",
+      "RSAFSNA",
+      "HOUSTNSA",
+      "PERMITNSA",
+      "CSUSHPINSA",
+      "FEDFUNDS",
+      "GS10",
+      "M2NS",
+      "TOTALNS",
+      "MICH",
+      "NFCI",
+      "CPILFENS",
+      "CPIUFDNS",
+      "CPIENGNS"
+    ],
+    "cadence_probes": [],
+    "purpose": "Native source-level preview; no target labels or model activation."
   },
   "monthly_grid": {
     "cadence": "M",
@@ -30,33 +64,35 @@
     "filter_before_aggregation": true,
     "latest_value_order": "economic_period_end_then_period_start",
     "missing_or_withdrawn": "exclude_or_error_never_substitute_stale_version",
-    "preserve_raw_fields": ["date", "realtime_start", "realtime_end"],
-    "separate_clocks": ["economic_interval", "forecast_origin", "training_cutoff", "source_vintage", "retrieved_at"],
+    "preserve_raw_fields": [
+      "date",
+      "realtime_start",
+      "realtime_end"
+    ],
+    "separate_clocks": [
+      "economic_interval",
+      "forecast_origin",
+      "training_cutoff",
+      "source_vintage",
+      "retrieved_at"
+    ],
     "source_urls": [
       "https://fred.stlouisfed.org/docs/api/fred/realtime_period.html",
       "https://fred.stlouisfed.org/docs/api/fred/series_vintagedates.html"
     ]
   },
   "target_policy": {
-    "source_series": "CPIAUCSL",
+    "schema": "abacus-target-policy-v2",
+    "source_series": "CPIAUCNS",
+    "role": "target_history",
     "cadence": "M",
-    "seasonal_adjustment": "inherit_source",
-    "outputs": [
-      {"id": "CPIAUCSL_level", "transformation": "identity", "lag_months": 0, "units": "Index 1982-1984=100", "formula": "level[t]"},
-      {"id": "CPIAUCSL_mom_fraction", "transformation": "fractional_change", "lag_months": 1, "units": "fraction", "formula": "level[t] / level[t-k] - 1"},
-      {"id": "CPIAUCSL_yoy_fraction", "transformation": "fractional_change", "lag_months": 12, "units": "fraction", "formula": "level[t] / level[t-k] - 1"}
+    "seasonal_adjustment": "Not Seasonally Adjusted",
+    "transformation": "identity",
+    "channels": [
+      "level"
     ],
-    "denominator": "exact_calendar_month_no_fill",
-    "missing_or_zero_denominator": "missing",
-    "derived_availability": "max_operand_known_at",
-    "target_fill": "none",
-    "development_default": {
-      "output_id": "CPIAUCSL_yoy_fraction",
-      "legacy_target_key": "cpi",
-      "task": "F",
-      "horizon": 1,
-      "horizon_unit": "monthly_origin_steps"
-    },
+    "target_outputs": [],
+    "preview_only": true,
     "final_primary_target_approved": false,
     "final_horizon_approved": false,
     "proposal_1Q_resolved": false,
@@ -82,17 +118,101 @@
       "unit": "calendar_days",
       "threshold_status": "provisional_engineering",
       "action": "flag_only",
-      "report_separately": ["economic_period_age", "release_age", "missingness", "aggregation_coverage"]
+      "report_separately": [
+        "economic_period_age",
+        "release_age",
+        "missingness",
+        "aggregation_coverage"
+      ]
     }
   },
   "excluded_inputs": [
-    {"name": "New corporate acquisition, five retailers, Other Corps and corporate filing/staleness extensions", "reason": "Deferred to V4; existing SEC, corporate demonstrations and model experiments retain their current behavior.", "evidence": {"document": "companion", "locator": "## 3. Proposed V1 qualification subset"}},
-    {"name": "WRDS/Compustat", "reason": "Access unavailable and outside this ALFRED workflow; no client or credential requirement.", "evidence": {"document": "combined", "locator": "| D22 "}},
-    {"name": "SPF CPI expectations", "reason": "Separate Philadelphia Fed download, no assumed ALFRED ID; exact forecast field/horizon and archived releases remain unresolved.", "evidence": {"document": "combined", "locator": "| D18 "}},
-    {"name": "ZORI and BLS new-tenant rents", "reason": "Separate products with unresolved original vintages; backfilled observations do not establish historical availability.", "evidence": {"document": "combined", "locator": "| D24 "}},
-    {"name": "NY Fed GSCPI", "reason": "Separate provider route; 1997 backfill predates its 2022 introduction and cannot certify a real-time history.", "evidence": {"document": "combined", "locator": "| D26 "}},
-    {"name": "Merchant cards, scanner/POS, visits, search, satellite and text feeds", "reason": "Exact products, access, publication archives and target mappings remain unresolved; new corporate/alternative-data acquisition is outside the macro subset.", "evidence": {"document": "combined", "locator": "| RF4 "}},
-    {"name": "IREXFDFDS, IRQCGDEF and ISRTC", "reason": "Exact identities remain unverified; related series do not validate these identifiers. They are not registry candidates.", "evidence": {"document": "companion", "locator": "Opens for `IRQCGDEF` and `ISRTC`"}},
-    {"name": "FRED ISM and Wilshire feeds", "reason": "Removed feeds are excluded from the active source registry; hard orders and other market indexes are distinct hypotheses.", "evidence": {"document": "combined", "locator": "| D41 "}}
-  ]
+    {
+      "name": "New corporate acquisition, five retailers, Other Corps and corporate filing/staleness extensions",
+      "reason": "Deferred to V4; existing SEC, corporate demonstrations and model experiments retain their current behavior.",
+      "evidence": {
+        "document": "companion",
+        "locator": "## 3. Proposed V1 qualification subset"
+      }
+    },
+    {
+      "name": "WRDS/Compustat",
+      "reason": "Access unavailable and outside this ALFRED workflow; no client or credential requirement.",
+      "evidence": {
+        "document": "combined",
+        "locator": "| D22 "
+      }
+    },
+    {
+      "name": "SPF CPI expectations",
+      "reason": "Separate Philadelphia Fed download, no assumed ALFRED ID; exact forecast field/horizon and archived releases remain unresolved.",
+      "evidence": {
+        "document": "combined",
+        "locator": "| D18 "
+      }
+    },
+    {
+      "name": "ZORI and BLS new-tenant rents",
+      "reason": "Separate products with unresolved original vintages; backfilled observations do not establish historical availability.",
+      "evidence": {
+        "document": "combined",
+        "locator": "| D24 "
+      }
+    },
+    {
+      "name": "NY Fed GSCPI",
+      "reason": "Separate provider route; 1997 backfill predates its 2022 introduction and cannot certify a real-time history.",
+      "evidence": {
+        "document": "combined",
+        "locator": "| D26 "
+      }
+    },
+    {
+      "name": "Merchant cards, scanner/POS, visits, search, satellite and text feeds",
+      "reason": "Exact products, access, publication archives and target mappings remain unresolved; new corporate/alternative-data acquisition is outside the macro subset.",
+      "evidence": {
+        "document": "combined",
+        "locator": "| RF4 "
+      }
+    },
+    {
+      "name": "IREXFDFDS, IRQCGDEF and ISRTC",
+      "reason": "Exact identities remain unverified; related series do not validate these identifiers. They are not registry candidates.",
+      "evidence": {
+        "document": "companion",
+        "locator": "Opens for `IRQCGDEF` and `ISRTC`"
+      }
+    },
+    {
+      "name": "FRED ISM and Wilshire feeds",
+      "reason": "Removed feeds are excluded from the active source registry; hard orders and other market indexes are distinct hypotheses.",
+      "evidence": {
+        "document": "combined",
+        "locator": "| D41 "
+      }
+    },
+    {
+      "name": "TCU",
+      "reason": "Excluded under the locked V4 rule: the official monthly route is seasonally adjusted and no monthly NSA counterpart was found in the checked catalog; raw Part C row C20 remains preserved for traceability.",
+      "evidence": {
+        "document": "combined",
+        "locator": "| EX-TCU |"
+      }
+    },
+    {
+      "name": "PI",
+      "reason": "Excluded from the source preview: the official monthly route is seasonally adjusted annual rate, no monthly NSA route was found, and no v3 SA exception applies; raw Part C row C22 remains preserved for traceability.",
+      "evidence": {
+        "document": "combined",
+        "locator": "| EX-PI |"
+      }
+    }
+  ],
+  "source_request": {
+    "purpose": "model_v1",
+    "observation_start": "1990-01-01",
+    "observation_end": "2025-12-31",
+    "realtime_start": "1776-07-04",
+    "realtime_end": "9999-12-31"
+  }
 }

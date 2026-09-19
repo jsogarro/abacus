@@ -21,17 +21,6 @@ The supplied inventory is a useful starting list, not an empirically established
 
 **Readiness:** rows supported by D entries or the spot-checks below are candidates for a source probe; unverified IDs and gated products are not implementation inputs. None is approved as point-in-time acquisition-ready yet. This reconciles the inventory without disguising unfinished verification.
 
-## 1. Revenue: disposition of the supplied list's 50 rows
-
-The outcome remains company revenue over its actual fiscal quarter. Aggregate retail sales, PCE, scanner sales, visits and same-store sales are not interchangeable company revenue labels. Disclosed operating variables are a separate endogenous block.
-
-| # | Candidate | Disposition / priority / task | Provider or exact proposed ID | Frequency / access | H (unverified) | Evidence and next qualification |
-| --- | --- | --- | --- | --- | --- | --- |
-<!-- Original source resumes at line 74. -->
-| 50 | Real GDP | Qualify · Reserve F | Supplied ID: FRED `GDPC1` | Q claimed; public route, new exact-series check | 1947 | RF2/RF6 broad activity hypothesis; publication lag/revisions, redundancy and limited fiscal sample. |
-
-Rows with “new exact-series check” are dispositions, not verified acquisitions. Product pricing and dates in the Slack inventory have not been independently re-certified. New identifiers should not inherit verification from a related series in the combined report.
-
 <!-- Original source resumes at line 102. -->
 ## 3. Proposed V1 qualification subset — decision, not implementation claim
 
@@ -47,8 +36,6 @@ The notebook and app are not automatically aligned to this selection. Approval h
 
 These checks supplement the combined report; they are not a full re-verification of all 50 entries:
 
-- **A — PCE:** [PCEC96](https://fred.stlouisfed.org/series/PCEC96) is monthly real PCE in chained dollars at a seasonally adjusted annual rate. It is distinct from nominal `PCE` in D09. Earliest vintage/history claims were not checked.
-- **B — policy rate:** [FEDFUNDS](https://fred.stlouisfed.org/series/FEDFUNDS) is monthly, an average of daily figures; [DFF](https://fred.stlouisfed.org/series/DFF) is daily. Correct row 30 rather than resampling under the wrong identity.
 <!-- Original source resumes at line 120. -->
 - Opens for `IRQCGDEF` and `ISRTC` did not establish their identities. Keep unresolved; failed retrieval is not proof of discontinuation or nonexistence. Likewise, the Slack Redbook discontinuation claim remains unverified.
 

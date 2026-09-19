@@ -31,6 +31,7 @@ from abacus_core.transport import RequestsTransport, ResponseData, TransportErro
 from abacus_core.types import FetchOptions
 
 ROOT = Path(__file__).resolve().parents[2]
+LEGACY_ROOT = ROOT / "resources/history/dm1-v1"
 KEY = "INJECTED-S2-ALFRED-KEY-ONLY"
 NOW = datetime(2026, 9, 12, 17, 30, 45, 123456, timezone.utc)
 
@@ -99,7 +100,7 @@ class JSONResponse:
 class AlfredClientTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.registry, cls.contract = series.load_series_config(ROOT)
+        cls.registry, cls.contract = series.load_series_config(LEGACY_ROOT)
         cls.declarations = {row["id"]: row for row in cls.registry["series"]}
 
     def setUp(self):
@@ -520,7 +521,7 @@ class AlfredClientTests(unittest.TestCase):
                                             units=declaration["units"], seasonal_adjustment=declaration["seasonal_adjustment"]),
                                   page([observation(dates[declaration["native_cadence"]], "2020-04-30")])])
             client, http, key, _ = self.client(responses)
-            result = client.acquire_from_config(ROOT, "2020-01-01", "2020-12-31", purpose,
+            result = client.acquire_from_config(LEGACY_ROOT, "2020-01-01", "2020-12-31", purpose,
                                                  options=FetchOptions(8, 0, 4))
             self.assertEqual(sorted(result.events.series.tolist()), sorted(expected))
             self.assertEqual([a.series_id for a in result.acquisitions], expected)
@@ -531,7 +532,7 @@ class AlfredClientTests(unittest.TestCase):
             key.assert_called_once_with()
 
     def test_supplied_configuration_evidence_has_no_resource_fallback(self):
-        evidence = {name: (ROOT / path).read_text() for name, path in self.registry["evidence_documents"].items()}
+        evidence = {name: (LEGACY_ROOT / path).read_text() for name, path in self.registry["evidence_documents"].items()}
         client, _, _, _ = self.client([metadata(), page(), metadata("UNRATE"), page()])
         with patch.object(Path, "read_text", side_effect=AssertionError("resource fallback")):
             result = client.acquire_configured(self.registry, self.contract, "2020-01-01", "2020-12-31",
@@ -549,7 +550,7 @@ class AlfredClientTests(unittest.TestCase):
     def test_configured_metadata_contradiction_fails_before_observations(self):
         client, http, _, _ = self.client([metadata(units="wrong declared units")])
         with self.assertRaisesRegex(ValueError, "units contradict"):
-            client.acquire_from_config(ROOT, "2020-01-01", "2020-12-31")
+            client.acquire_from_config(LEGACY_ROOT, "2020-01-01", "2020-12-31")
         self.assertEqual(len(http.calls), 1)
 
     def test_configured_parser_failure_detaches_secret_bearing_causes(self):
@@ -558,7 +559,7 @@ class AlfredClientTests(unittest.TestCase):
             "status": "partial", "checked_on": KEY, "verified_fields": ["id"],
             "pending_fields": ["historical_publication_timing"],
         }
-        evidence = {name: (ROOT / path).read_text() for name, path in self.registry["evidence_documents"].items()}
+        evidence = {name: (LEGACY_ROOT / path).read_text() for name, path in self.registry["evidence_documents"].items()}
         client, http, key, _ = self.client([])
         self.assert_safe_error(lambda: client.acquire_configured(registry, self.contract,
             "2020-01-01", "2020-12-31", evidence_documents=evidence), error_type=series.SeriesConfigError)
@@ -570,7 +571,7 @@ class AlfredClientTests(unittest.TestCase):
                            lambda: alfred.build_macro_frame_from_config(root, "2020-01-01", "2020-12-31")):
                 self.assert_safe_error(action, error_type=series.SeriesConfigError)
         with patch.object(series, "load_series_config", side_effect=ValueError(KEY)):
-            self.assert_safe_error(lambda: client.acquire_from_config(ROOT, "2020-01-01", "2020-12-31"),
+            self.assert_safe_error(lambda: client.acquire_from_config(LEGACY_ROOT, "2020-01-01", "2020-12-31"),
                                    error_type=series.SeriesConfigError)
         self.assertEqual(http.calls, [])
         key.assert_not_called()
@@ -625,11 +626,11 @@ class AlfredClientTests(unittest.TestCase):
         self.assertEqual(frame.value.tolist(), [100.])
 
     def test_legacy_and_canonical_configuration_forwarders_keep_public_schema(self):
-        registry, contract = alfred.load_series_config(ROOT)
+        registry, contract = alfred.load_series_config(LEGACY_ROOT)
         self.assertEqual([r["id"] for r in alfred.selected_series(registry, contract)], ["CPIAUCSL", "UNRATE"])
         responses = [metadata(), page(), metadata("UNRATE"), page()]
         with patch.object(alfred, "_read_fred_key", return_value=KEY), patch.object(alfred, "utc_now", return_value=NOW):
-            frame = alfred.build_macro_frame_from_config(ROOT, "2020-01-01", "2020-12-31",
+            frame = alfred.build_macro_frame_from_config(LEGACY_ROOT, "2020-01-01", "2020-12-31",
                 transport=lambda *_: JSONResponse(responses.pop(0)))
         self.assertEqual(frame.series.tolist(), ["CPIAUCSL", "UNRATE"])
         with self.assertRaises(series.SeriesConfigError):

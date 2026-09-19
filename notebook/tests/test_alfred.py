@@ -17,6 +17,7 @@ import pandas as pd
 import requests
 
 ROOT = Path(__file__).resolve().parents[2]
+LEGACY_ROOT = ROOT / "resources/history/dm1-v1"
 sys.path.insert(0, str(ROOT / "notebook"))
 
 import abacus_alfred as alfred
@@ -55,7 +56,7 @@ class AlfredAdapterTests(unittest.TestCase):
                                    side_effect=AssertionError("Unmocked credential read"))
         credentials.start()
         self.addCleanup(credentials.stop)
-        registry, _contract = load_series_config(ROOT)
+        registry, _contract = load_series_config(LEGACY_ROOT)
         self.rows = {row["id"]: row for row in registry["series"]}
 
     def metadata(self, sid):
@@ -97,7 +98,7 @@ class AlfredAdapterTests(unittest.TestCase):
 
         with patch.object(alfred, "_read_fred_key", return_value="fixture"):
             frame = alfred.build_macro_frame_from_config(
-                ROOT, "2020-01-01", "2020-12-31", transport=transport)
+                LEGACY_ROOT, "2020-01-01", "2020-12-31", transport=transport)
         self.assertEqual(frame.series.tolist(), ["CPIAUCSL", "UNRATE"])
         self.assertEqual(calls, [(endpoint, sid) for sid in ("CPIAUCSL", "UNRATE")
                                  for endpoint in ("series", "observations")])
@@ -584,7 +585,7 @@ print("inert import verified")
 
         with patch.object(alfred, "_read_fred_key", return_value="fixture"):
             frame = alfred.build_macro_frame_from_config(
-                ROOT, "2020-01-01", "2020-12-31", purpose="cadence_probes", transport=transport)
+                LEGACY_ROOT, "2020-01-01", "2020-12-31", purpose="cadence_probes", transport=transport)
         self.assertEqual(frame.attrs["frequencies"], {"DCOILWTICO": "D", "ICSA": "W", "GDPC1": "Q"})
         self.assertEqual(frame.attrs["period_policies"], {"DCOILWTICO": "observation_day",
                          "ICSA": "week_ending_saturday", "GDPC1": "calendar_quarter"})

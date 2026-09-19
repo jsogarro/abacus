@@ -36,7 +36,8 @@ def import_checker():
 
 
 gate = import_checker()
-RUNTIME = PREPARED = WORK = None
+RUNTIME = FIXTURE_RUNTIME = PREPARED = WORK = None
+FIXTURE_RESOURCES = None
 SELECTION = ("schema_id", "snapshot_id", "manifest_sha256")
 MANIFEST = ("schema_id", "manifest_json")
 OBSERVATIONS = ("series", "date", "realtime_start", "realtime_end", "raw_value_type", "raw_value")
@@ -164,16 +165,17 @@ class Archive:
         self.economic = {"schema_id": "abacus-economic-content-v1", "provider": "ALFRED", "interval_bounds": "inclusive_dates",
                          "time_scale": "UTC", "series": sorted(metadata, key=lambda r: r["series"]),
                          "observations": sorted(expected, key=jc)}
-        declarations = [next(r for r in RUNTIME.resources.registry["series"] if r["id"] == sid) for sid in self.ids]
+        resources = FIXTURE_RESOURCES if FIXTURE_RESOURCES is not None else RUNTIME.resources
+        declarations = [next(r for r in resources.registry["series"] if r["id"] == sid) for sid in self.ids]
         self.manifest = {"schema_id": "abacus-csv-snapshot-manifest-v1", "archive": {
             "schema_id": "abacus-archive-manifest-v1", "request": copy.deepcopy(self.request),
             "retrieved_at_utc": self.receipts[-1]["retrieved_at_utc"].replace(".000000Z", "Z"),
             "raw_observation_count": len(self.observations), "availability_convention": "alfred_realtime_start_next_day_utc"},
             "source": copy.deepcopy(SOURCE), "declarations": [{"series": d["id"], "declaration_sha256":
             sha(jc({"schema_id": "abacus-declaration-reference-v1", "declaration": d}).encode())} for d in declarations],
-            "config_sha256": sha(json.dumps({"registry": RUNTIME.resources.registry, "contract": RUNTIME.resources.contract},
+            "config_sha256": sha(json.dumps({"registry": resources.registry, "contract": resources.contract},
                 ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()),
-            "resource_sha256": RUNTIME.resources.resource_sha256, "source_code_sha256": "7" * 64,
+            "resource_sha256": resources.resource_sha256, "source_code_sha256": "7" * 64,
             "versions": copy.deepcopy(VERSIONS), "date_provenance": copy.deepcopy(DATES), "series_counts": self.counts,
             "files": {}, "economic_content_sha256": sha(jc(self.economic).encode()), "acquisition_artifact_sha256": self.acquisition()}
 
@@ -228,7 +230,7 @@ class DataTests(unittest.TestCase):
 
     def check(self, root=None):
         with gate.OfflineGuard().watching():
-            return RUNTIME.validate(root or self.root)
+            return FIXTURE_RUNTIME.validate(root or self.root)
 
     def rejected(self, code, *, role=None, root=None):
         report = self.check(root)
@@ -241,11 +243,12 @@ class DataTests(unittest.TestCase):
         from abacus_core.contracts import AcquisitionRequestV1
         fixture = Archive()
         fixture.write(self.root)
+        resources = FIXTURE_RESOURCES if FIXTURE_RESOURCES is not None else RUNTIME.resources
         with gate.OfflineGuard().watching():
             snapshot = SnapshotStore(self.root).read("model_v1", expectations=SnapshotExpectations(
-                request=AcquisitionRequestV1(fixture.request), registry=RUNTIME.resources.registry,
-                contract=RUNTIME.resources.contract, evidence_documents=RUNTIME.resources.documents,
-                resource_sha256=RUNTIME.resources.resource_sha256))
+                request=AcquisitionRequestV1(fixture.request), registry=resources.registry,
+                contract=resources.contract, evidence_documents=resources.documents,
+                resource_sha256=resources.resource_sha256))
         self.assertEqual(snapshot.events.value.tolist(), [2.0, 3.0, 4.5, 5.0])
         self.assertEqual([r["value"] for r in snapshot.raw_observations], [".", "2.00", 3, None, 4.5, "5"])
         self.assertEqual([r["value"] for r in snapshot.raw_missing_observations], [".", None])
@@ -433,7 +436,7 @@ class DataTests(unittest.TestCase):
         f = Archive()
         f.manifest["resource_sha256"] = "8" * 64
         f.write(self.root)
-        self.rejected("INCOMPATIBLE_RESOURCES")
+        self.rejected("UNSUPPORTED_HISTORICAL_RESOURCES")
 
     def test_retained_different_scope_and_present_cadence_probes(self):
         Archive().write(self.root)
@@ -581,6 +584,89 @@ class DataTests(unittest.TestCase):
         self.rejected("UNVERIFIED_OR_ORPHAN_BODY")
 
 
+class V3ResourceAssociationTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="abacus-csv-v3-case-", dir=WORK)
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+
+    def check(self):
+        with gate.OfflineGuard().watching():
+            return RUNTIME.validate(self.root)
+
+    def test_selected_legacy_snapshot_cannot_satisfy_active_resources(self):
+        Archive().write(self.root)
+        report = self.check()
+        self.assertEqual(report["exit"], 1, report)
+        selected = next(entry for entry in report["entries"] if entry["entry"] == "selected")
+        self.assertEqual(selected["code"], "INCOMPATIBLE_RESOURCES", report)
+
+    def test_current_resource_label_cannot_reclassify_legacy_bytes(self):
+        fixture = Archive()
+        fixture.manifest["config_sha256"] = RUNTIME.resources.config_sha256
+        fixture.manifest["resource_sha256"] = RUNTIME.resources.resource_sha256
+        fixture.write(self.root)
+        report = self.check()
+        self.assertEqual(report["exit"], 1, report)
+        self.assertTrue(any(entry["code"] == "INCOMPATIBLE_SCOPE" for entry in report["entries"]), report)
+
+    def test_unknown_legacy_resource_identity_is_unresolved(self):
+        fixture = Archive()
+        fixture.manifest["resource_sha256"] = "9" * 64
+        fixture.write(self.root)
+        report = self.check()
+        self.assertEqual(report["exit"], 1, report)
+        self.assertTrue(any(entry["code"] == "UNRESOLVED_RESOURCES" for entry in report["entries"]), report)
+
+
+class HistoricalDerivedTests(unittest.TestCase):
+    def setUp(self):
+        from abacus_core import derived
+
+        self.project_root = PREPARED.project_root
+        self.data_root = self.project_root / "data"
+        self.resources = RUNTIME.historical_resources
+        self.assertIsNotNone(self.resources)
+        event_manifest = derived._read_manifest(gate.read_file(
+            self.data_root / "derived/master_events.manifest.json"
+        ))
+        self.snapshot_resources = {}
+        for source in event_manifest.derivation_identity.source_snapshots:
+            path = self.data_root / "alfred/model_v1/snapshots" / source.snapshot_id / "manifest.csv"
+            row = next(csv.DictReader(io.StringIO(gate.read_file(path).decode("utf-8"))))
+            payload = json.loads(row["manifest_json"])
+            self.snapshot_resources[source.snapshot_id] = (
+                payload["config_sha256"], payload["resource_sha256"]
+            )
+
+    def test_retained_pair_validates_with_archived_binding(self):
+        self.assertEqual(gate._validate_derived_pair(
+            self.project_root, self.data_root, active=False, resources=self.resources,
+            snapshot_resources=self.snapshot_resources,
+        ), "ACCEPTED")
+
+    def test_retained_pair_rejects_corrupted_binding(self):
+        temporary = tempfile.TemporaryDirectory(prefix="abacus-csv-historical-derived-", dir=WORK)
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        directory = root / "derived"
+        directory.mkdir()
+        for name in (
+            "master_events.csv", "master_events.manifest.json",
+            "master_features_model-v1-monthly-provisional-v1.csv",
+            "master_features_model-v1-monthly-provisional-v1.manifest.json",
+        ):
+            shutil.copyfile(self.data_root / "derived" / name, directory / name)
+        manifest_path = directory / "master_events.manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        manifest["derivation_identity"]["config_sha256"] = "0" * 64
+        manifest_path.write_text(json.dumps(manifest, sort_keys=True, separators=(",", ":")))
+        self.assertEqual(gate._validate_derived_pair(
+            self.project_root, root, active=False, resources=self.resources,
+            snapshot_resources=self.snapshot_resources,
+        ), "DERIVED_STALE")
+
+
 class GuardTests(unittest.TestCase):
     def caught_attempt(self, action, expected):
         guard = gate.OfflineGuard()
@@ -631,10 +717,22 @@ class DeliveryTests(unittest.TestCase):
         allowed += [str(path.relative_to(source)) for directory in ("src/abacus_core", "config", "resources/evidence")
                     for path in (source / directory).rglob("*")
                     if path.is_file() and path.suffix in (".py", ".json", ".md")]
+        history = source / "resources/history/dm1-v1"
+        if history.exists():
+            allowed += [str(path.relative_to(source)) for path in history.rglob("*")
+                        if path.is_file() and path.suffix in (".json", ".md")]
         for name in allowed:
             target = self.clone / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source / name, target)
+        # These delivery tests exercise the independent legacy fixture tree.
+        # Bind the clone's active resource paths to the archived v1 bytes so a
+        # synthetic two-series archive is validated as its declared scope.
+        if history.exists():
+            for resource in gate.resource_set(history).files:
+                target = self.clone / resource.path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(resource.content)
         self.notebook = self.clone / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
         self.script = self.notebook.with_suffix(".py")
 
@@ -678,9 +776,9 @@ class DeliveryTests(unittest.TestCase):
 
     def test_present_derived_pair_is_replayed_and_corruption_rejected(self):
         Archive().write(self.clone / "data")
-        derived = self.clone / "data/derived"
+        derived = self.clone / "data/derived-v5"
         derived.mkdir()
-        for relative in gate.DERIVED_FILES:
+        for relative in gate.ACTIVE_DERIVED_FILES:
             (derived / Path(relative).name).write_bytes(b"corrupt\n")
         result, report = self.run_gate()
         self.assertEqual((result.returncode, report["exit"]), (1, 1))
@@ -780,7 +878,7 @@ class DeliveryTests(unittest.TestCase):
 
 
 def main():
-    global RUNTIME, PREPARED, WORK
+    global RUNTIME, FIXTURE_RUNTIME, PREPARED, WORK, FIXTURE_RESOURCES
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("notebook", "script", "scratch-root"):
         parser.add_argument("--" + name, required=True)
@@ -792,6 +890,10 @@ def main():
         PREPARED = gate.prepare_delivery(gate.absolute(args.notebook), gate.absolute(args.script), WORK / "bootstrap")
         with gate.OfflineGuard().watching():
             RUNTIME = gate.load_runtime(PREPARED)
+        FIXTURE_RESOURCES = RUNTIME.historical_resources or RUNTIME.resources
+        FIXTURE_RUNTIME = gate.Runtime(
+            FIXTURE_RESOURCES, None, RUNTIME.commitments, RUNTIME.project_root,
+        )
     except Exception:
         print('{"exit":2,"code":"TEST_SETUP_FAILED"}')
         return 2

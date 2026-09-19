@@ -1,17 +1,19 @@
 # Abacus data dictionary
 
 ALFRED source snapshots preserve native series values, observation dates and
-vintage history. The source-snapshot reference covers all 22 source CSV columns
-(3 selector, 2 manifest, 6 observation and 11 receipt columns), with the nested
-contracts defined by `abacus_core.contracts` and identities defined by
-`abacus_core.provenance`. The [DM1 derived-master dictionary](#derived-master-artifacts-dm1-provisional-development)
-below documents the separate long event and wide origin shapes emitted by
-`abacus_core.derived`.
+vintage history. The active publication is the provisional
+`source-preview-v5-monthly-native-level-v1` source preview under `data/derived-v5/`.
+It contains 33 native-level source channels on a 432-origin month-end grid.
+The selected source snapshot retains 689,671 raw observations: 686,092 finite
+events and 3,579 missing or withdrawn states. Per-channel availability is
+reported by the manifests and notebook. The notebook reads only the active
+feature CSV.
 
 These wire contracts describe the format; they do not by themselves attest to
 source qualification. The [offline CSV quality checks](#offline-csv-quality-checks)
-below validate supplied snapshots against these contracts. The current local
-snapshot inventory and its validation status are recorded below.
+below validate supplied snapshots and both active and retained artifacts against
+these contracts. A requested observation window does not imply complete vintage
+coverage; missing and withdrawn states remain explicit.
 
 ## File relationships
 
@@ -41,15 +43,62 @@ bytes of `manifest.csv`. That manifest binds the observation and receipt files.
 The optional raw-body location is derived from a digest, never an arbitrary
 path stored in a receipt.
 
-`purpose` is `model_v1` or `cadence_probes`. The `macro_data_contract.json`
-configuration resource selects, in order,
-`CPIAUCSL, UNRATE` for `model_v1` and `DCOILWTICO, ICSA, GDPC1` for
-`cadence_probes`. These are separate panels. A registry entry or a requested
-date range is not evidence of acquired or usable coverage.
+`purpose` is `model_v1` for the active source preview. The current source
+request selects 33 channels in order: 29 retained Part C entries,
+`CPIAUCNS`, and `CPILFENS`, `CPIUFDNS`, and `CPIENGNS`. No cadence-probe panel,
+target output, model node count, or training/inference activation is part of
+this publication. A registry entry or requested date range is not evidence of
+complete acquired or usable coverage.
 
-## Current local model snapshot
+## Active source-preview publication
 
-The current `model_v1` materialization was acquired from ALFRED on 2026-09-13
+The active pair is:
+
+```text
+data/derived-v5/master_events.csv
+data/derived-v5/master_events.manifest.json
+data/derived-v5/master_features_source-preview-v5-monthly-native-level-v1.csv
+data/derived-v5/master_features_source-preview-v5-monthly-native-level-v1.manifest.json
+```
+
+The source request is 1990-01-01 through 2025-12-31 with full ALFRED real-time
+bounds. The feature grid is 432 completed month ends from 1990-01-31 through
+2025-12-31. The feature CSV has 464 columns: `origin`, `policy_id`, and 14
+fields for each of the 33 native level channels. There are no MoM or YoY
+columns in this preview.
+
+Each level channel has these fields:
+
+| Suffix | Meaning |
+| --- | --- |
+| `source`, `units`, `adjustment` | Provider identity and native units/seasonal-adjustment labels. |
+| `value` | The selected native level, nullable when unavailable. |
+| `period_start`, `period_end`, `known_at`, `version` | Economic interval and selected source-vintage provenance. |
+| `economic_age_days`, `release_age_days` | Ages relative to the displayed origin under the declared availability convention. |
+| `missing` | Explicit unavailable-state flag; no stale-vintage substitution or imputation. |
+| `observed_count`, `observed_span_days`, `coverage` | Alignment and source-coverage detail; not a completeness certificate. |
+
+`CPIAUCNS__level__value` is the NSA CPI index-level diagnostic used by the
+notebook. Its native units are `Index 1982-1984=100`; it is not multiplied by
+100 and is not labeled as a percentage. The three Route A channels and the 29
+retained Part C channels keep their own registry-declared native units, including
+seasonal-adjustment exceptions.
+
+The active event sidecar reports the exact source event row count and each
+source's finite/missing/withdrawn event coverage. The active feature sidecar
+reports 432 total origins and the available/missing count for each level channel.
+Use those sidecars as the source of truth rather than inferring complete history
+from the requested dates.
+
+TCU and PI are mechanically excluded under the supplied document's NSA rule;
+their raw Part C rows remain traceable in the contract evidence but are not
+active channels. All active sources remain pending source qualification.
+
+## Historical DM1 snapshot (compatibility only)
+
+The following snapshot and derived files are retained for replay of the older
+DM1 publication. They are not the active notebook input. The snapshot was
+acquired from ALFRED on 2026-09-13
 and replayed successfully through the typed `SnapshotStore` reader. The offline
 CSV gate also passed over the materialized bytes with no exemptions. This is
 engineering acquisition and validation evidence; scientific qualification is
@@ -77,13 +126,14 @@ configuration continues to preserve the monthly CPI level, separately labeled
 MoM and YoY transformations, and the existing monthly YoY horizon-1
 development default.
 
-## Derived master artifacts (DM1 provisional development)
+## Historical DM1 artifacts (compatibility only)
 
 `src/abacus_core/derived.py` has two deliberately different output grains. The
-paths below are published provisional development artifacts. The event master
-contains 2,899 rows (2,870 finite and 29 withdrawn); the feature master contains
-420 origins and 76 columns. Exact file hashes and generation provenance are in
-their sidecars, separately from the raw snapshot's identity.
+historical paths below are retained provisional development artifacts. Their
+event master contains 2,899 rows (2,870 finite and 29 withdrawn), and their
+feature master contains 420 origins and 76 columns. Exact file hashes and
+generation provenance are in their sidecars, separately from the raw snapshot's
+identity.
 
 | Published path | Shape and status |
 | --- | --- |
@@ -151,12 +201,12 @@ older finite version. A `withdrawn` row records a later explicit withdrawal of
 a formerly finite observation. The state tag is distinct from the feature
 `missing` boolean below.
 
-### `master_features_model-v1-monthly-provisional-v1.csv` — 76 columns
+### Historical `master_features_model-v1-monthly-provisional-v1.csv` — 76 columns
 
 The fixed columns are `origin` (required calendar-month-end date) and
 `policy_id` (required text, always `model-v1-monthly-provisional-v1`). The
 remaining names are generated as `<SERIES>__<channel>__<field>` from the
-versioned policy. Current channel instances are `CPIAUCSL__level__*`,
+historical policy. Historical channel instances are `CPIAUCSL__level__*`,
 `CPIAUCSL__mom__*`, `CPIAUCSL__yoy__*`, and `UNRATE__level__*`.
 Every implemented suffix is listed here; the same field semantics apply to
 each selected series/channel.
@@ -600,11 +650,12 @@ not permit storing credentials, sensitive headers or authenticated URLs.
 
 ## Series declarations and physical units
 
-The registry resource is `alfred_series.json`, schema
-`abacus-alfred-series-v1`. Its 38 entries are declarations, not evidence of 38
-acquired datasets. `model_v1` and the cadence probes use the separate subsets
-above. The current macro contract records `qualification.status` as
-`not_acquired` and `metadata_check_is_source_qualification` as `false`.
+The historical registry resource is `alfred_series.json`, schema
+`abacus-alfred-series-v1`. Its 38 entries are historical declarations, not
+evidence of 38 acquired datasets. The historical `model_v1` and cadence-probe
+subsets use the declarations above. The archived macro contract records
+`qualification.status` as `not_acquired` and
+`metadata_check_is_source_qualification` as `false`.
 
 ### Referenced declaration fields
 
@@ -895,12 +946,14 @@ subject to the vintage-history rules above. Reports retain per-series `raw`,
 `(series, date, realtime_start)` keys reject even across pages; different
 `realtime_start` values identify distinct vintages to retain.
 
-The selected `model_v1` snapshot must request `CPIAUCSL, UNRATE` for
-1990-01-01 through 2024-12-31 with the full native vintage scope, and contain
-at least one finite observation per required series. An absent or truly empty
-required store fails with `DATASET_MISSING`; a complete zero-row or all-missing
-required series fails with `ALL_VALUES_MISSING`. This is a minimum presence
-check, not a claim of complete history or forecast eligibility.
+The active `model_v1` snapshot must request the 33 IDs in
+`config/macro_data_contract.json` for 1990-01-01 through 2025-12-31 with the
+full native vintage scope, and contain at least one finite observation per
+required series. An absent or truly empty required store fails with
+`DATASET_MISSING`; a complete zero-row or all-missing required series fails with
+`ALL_VALUES_MISSING`. This is a minimum presence check, not a claim of complete
+history, source qualification, or forecast eligibility. The retained historical
+DM1 snapshot is checked separately against its archived resources.
 
 All retained snapshots and present `cadence_probes` are checked under their own
 requests. Unavailable historical resources fail with

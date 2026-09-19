@@ -13,7 +13,9 @@ import pandas as pd
 from pandas.testing import assert_frame_equal
 
 from abacus_core import alfred, derived
+from abacus_core.cache import Snapshot, SnapshotStore
 from abacus_core.temporal import EVENT_COLUMNS, validate_events, validate_tombstone_events
+from test_csv_snapshots import Fixture, raw
 
 
 CONFIG_SHA256 = "1" * 64
@@ -116,6 +118,43 @@ def stateful_source_snapshot(snapshot_id: str = "b" * 64) -> derived.SourceSnaps
         snapshot_id=snapshot_id,
         series=(derived.SourceSeriesV1(series="CPI", units="Index units", adjustment="SA"),),
         events=events,
+    )
+
+
+def mixed_frequency_sources() -> tuple[derived.SourceSnapshotV1, ...]:
+    monthly = validate_tombstone_events(pd.DataFrame([
+        ["MIXN", "2020-03-01", "2020-03-31", "2020-03-10", None, "n-missing", "missing"],
+        ["MIXM", "2020-02-01", "2020-02-29", "2020-03-01", 110.0, "m-feb", "finite"],
+        ["MIXM", "2020-01-01", "2020-01-31", "2020-04-01", 101.0, "m-jan-v2", "finite"],
+        ["MIXM", "2020-01-01", "2020-01-31", "2020-03-01", None, "m-jan-w", "withdrawn"],
+        ["MIXM", "2020-01-01", "2020-01-31", "2020-02-01", 100.0, "m-jan-v1", "finite"],
+    ], columns=[*EVENT_COLUMNS, "state"]))
+    daily_and_weekly = validate_tombstone_events(pd.DataFrame([
+        ["MIXW", "2020-03-09", "2020-03-09", "2020-03-10", 12.0, "w-2", "finite"],
+        ["MIXD", "2020-03-02", "2020-03-02", "2020-03-03", 2.0, "d-2", "finite"],
+        ["MIXW", "2020-03-02", "2020-03-02", "2020-03-03", 10.0, "w-1", "finite"],
+        ["MIXD", "2020-03-01", "2020-03-01", "2020-03-02", 1.0, "d-1", "finite"],
+        ["MIXD", "2020-03-03", "2020-03-03", "2020-03-04", 3.0, "d-3", "finite"],
+    ], columns=[*EVENT_COLUMNS, "state"]))
+    return (
+        derived.SourceSnapshotV1(
+            source="fixture-mixed-monthly",
+            snapshot_id="c" * 64,
+            series=(
+                derived.SourceSeriesV1(series="MIXN", units="missing", adjustment="NSA"),
+                derived.SourceSeriesV1(series="MIXM", units="index", adjustment="SA"),
+            ),
+            events=monthly,
+        ),
+        derived.SourceSnapshotV1(
+            source="fixture-mixed-daily-weekly",
+            snapshot_id="d" * 64,
+            series=(
+                derived.SourceSeriesV1(series="MIXD", units="daily", adjustment="NSA"),
+                derived.SourceSeriesV1(series="MIXW", units="weekly", adjustment="NSA"),
+            ),
+            events=daily_and_weekly,
+        ),
     )
 
 
@@ -244,6 +283,142 @@ class PolicyAndEventTests(unittest.TestCase):
 
 
 class FeatureDerivationTests(unittest.TestCase):
+    def test_snapshot_state_boundary_preserves_all_missing_series_for_features(self) -> None:
+        fixture = Fixture(source_rows={
+            "CPIAUCSL": [
+                raw("2020-01-01", "2020-02-01", "."),
+                raw("2020-02-01", "2020-03-01", None),
+            ],
+            "UNRATE": [raw("2020-01-01", "2020-02-07", 3.5)],
+        })
+        with tempfile.TemporaryDirectory(prefix="abacus-all-missing-") as directory:
+            root = Path(directory).resolve()
+            fixture.write(root)
+            replay = SnapshotStore(root).read("model_v1", expectations=fixture.expectations())
+            self.assertIsInstance(replay, Snapshot)
+            assert isinstance(replay, Snapshot)
+            events = replay.events_with_state()
+
+        cpi_state = events.loc[events["series"] == "CPIAUCSL"]
+        self.assertEqual(cpi_state["state"].tolist(), ["missing", "missing"])
+        events.attrs.clear()
+        source = derived.SourceSnapshotV1(
+            source="ALFRED",
+            snapshot_id=replay.snapshot_id,
+            series=tuple(
+                derived.SourceSeriesV1(
+                    series=row["id"], units=row["units"], adjustment=row["seasonal_adjustment"]
+                )
+                for row in fixture.declarations
+            ),
+            events=events,
+        )
+        policy = derived.FeaturePolicyV1(
+            policy_id="fixture-all-missing-v1",
+            series=(derived.FeatureSeriesPolicyV1(
+                series="CPIAUCSL",
+                units="Index 1982-1984=100",
+                adjustment="Seasonally Adjusted",
+                native_cadence="M",
+                period_policy="calendar_month",
+                aggregation_mode="passthrough",
+                period_selection="latest_available",
+                include_level=True,
+            ),),
+        )
+
+        result = derived.derive_master_features((source,), ("2020-03-31",), policy)
+
+        self.assertTrue(bool(result.loc[0, "CPIAUCSL__level__missing"]))
+        self.assertIsNone(result.loc[0, "CPIAUCSL__level__value"])
+        self.assertEqual(result.loc[0, "CPIAUCSL__level__period_end"], "2020-02-29")
+        self.assertEqual(result.loc[0, "CPIAUCSL__level__coverage"], "missing_state_missing")
+
+    def test_origin_views_reuse_selection_without_changing_mixed_frequency_values(self) -> None:
+        sources = mixed_frequency_sources()
+        policy = derived.FeaturePolicyV1(
+            policy_id="fixture-mixed-frequency-v1",
+            series=(
+                derived.FeatureSeriesPolicyV1(
+                    series="MIXN",
+                    units="missing",
+                    adjustment="NSA",
+                    native_cadence="M",
+                    period_policy="calendar_month",
+                    aggregation_mode="passthrough",
+                    period_selection="latest_available",
+                    include_level=True,
+                ),
+                derived.FeatureSeriesPolicyV1(
+                    series="MIXM",
+                    units="index",
+                    adjustment="SA",
+                    native_cadence="M",
+                    period_policy="calendar_month",
+                    aggregation_mode="passthrough",
+                    period_selection="latest_available",
+                    include_level=True,
+                    include_mom=True,
+                ),
+                derived.FeatureSeriesPolicyV1(
+                    series="MIXD",
+                    units="daily",
+                    adjustment="NSA",
+                    native_cadence="D",
+                    period_policy="observation_day",
+                    aggregation_mode="mean",
+                    period_selection="origin_month",
+                    include_level=True,
+                ),
+                derived.FeatureSeriesPolicyV1(
+                    series="MIXW",
+                    units="weekly",
+                    adjustment="NSA",
+                    native_cadence="W",
+                    period_policy="monday_point",
+                    aggregation_mode="mean",
+                    cross_month_week="point_date",
+                    period_selection="origin_month",
+                    include_level=True,
+                ),
+            ),
+        )
+        origins = ("2020-02-29", "2020-03-31", "2020-04-30")
+        actual = derived.derive_master_features(sources, origins, policy)
+
+        selected = {
+            item.series: next(source for source in sources if item.series in source.metadata)
+            for item in policy.series
+        }
+        rows: list[dict[str, object]] = []
+        for origin in map(pd.Timestamp, origins):
+            row: dict[str, object] = {"origin": origin.date().isoformat(), "policy_id": policy.policy_id}
+            for item in policy.series:
+                source = selected[item.series]
+                if item.include_level:
+                    values = derived._level_record(source, item, origin)
+                    for name, value in zip(
+                        derived._level_column_names(item.series), values.values(), strict=True
+                    ):
+                        row[name] = value
+                for kind, included in (("mom", item.include_mom), ("yoy", item.include_yoy)):
+                    if included:
+                        values = derived._change_record(source, item, origin, kind)
+                        for name, value in zip(
+                            derived._change_column_names(item.series, kind), values.values(), strict=True
+                        ):
+                            row[name] = value
+            rows.append(row)
+        columns = tuple(item.name for item in derived._feature_column_specs(policy))
+        expected = pd.DataFrame(rows, columns=list(columns), dtype=object)
+        assert_frame_equal(actual, expected, check_exact=True)
+        self.assertTrue(bool(actual.loc[1, "MIXM__mom__missing"]))
+        self.assertAlmostEqual(actual.loc[2, "MIXM__mom__value"], 110.0 / 101.0 - 1.0)
+        self.assertEqual(actual.loc[1, "MIXD__level__value"], 2.0)
+        self.assertEqual(actual.loc[1, "MIXW__level__value"], 11.0)
+        self.assertTrue(bool(actual.loc[1, "MIXN__level__missing"]))
+        self.assertEqual(actual.loc[1, "MIXN__level__coverage"], "missing_state_missing")
+
     def test_per_origin_values_and_exact_change_operands(self) -> None:
         result = derived.derive_master_features((source_snapshot(),), ORIGINS, feature_policy())
 

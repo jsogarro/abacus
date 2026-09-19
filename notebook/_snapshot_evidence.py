@@ -281,7 +281,11 @@ def capture_snapshot(*, source_root: Path) -> EvidenceSnapshot:
         # The central validator has checked every shape and semantic field.
         registry = cast(SeriesRegistry, raw_registry)
         contract = cast(SeriesContract, raw_contract)
-        if len(registry["series"]) != 38:
+        selected_ids = tuple(contract["selection"]["model_v1"])
+        if contract["schema"] == "abacus-macro-data-contract-v3":
+            if len(registry["series"]) != 33 or tuple(row["id"] for row in registry["series"]) != selected_ids:
+                raise SnapshotError("The v3 source-preview snapshot requires its ordered 33-source selection")
+        elif len(registry["series"]) != 38:
             raise SnapshotError("The bounded snapshot requires the complete 38-candidate registry")
         references = [ref for row in registry["series"] for ref in row["evidence"]]
         references.extend(item["evidence"] for item in contract["excluded_inputs"])

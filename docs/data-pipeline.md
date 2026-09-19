@@ -3,10 +3,10 @@
 How a number gets from the provider into a versioned CSV in this repository, what
 is checked along the way, and which assumptions the design rests on.
 
-This describes Step 1.2, point-in-time ingestion, and the current DM1 provisional
-materialization policy. Alignment and transformations are shared, origin-safe
-operations declared in `config/feature_policy.json`; any DM1 masters remain
-provisional development artifacts and are not approved for model training.
+This describes the implemented point-in-time ingestion and the current
+`source-preview-v5-monthly-native-level-v1` materialization policy. The active
+publication is a provisional source-level panel: qualification, target
+construction, training, and inference remain disabled.
 
 ## Why this is not an ordinary ETL
 
@@ -27,7 +27,7 @@ date that value became knowable, and which revision it is.
 
 ```mermaid
 flowchart TD
-    A["config/alfred_series.json<br/>config/macro_data_contract.json<br/>config/feature_policy.json<br/>38-entry registry, explicit V1 selection"] --> B
+    A["config/alfred_series.json<br/>config/macro_data_contract.json<br/>config/feature_policy.json<br/>33-channel source-preview selection"] --> B
 
     B["AlfredClient.acquire_request<br/>bounded retries, full pagination, sanitized errors"] --> C
     B -.->|"HTTPS, read only"| P(("ALFRED<br/>provider"))
@@ -43,8 +43,8 @@ flowchart TD
     G["SnapshotStore.read<br/>verifies content hashes on load"] --> M["master_events.csv<br/>validated full release/version history"]
     G --> I
     I["Per-origin vintage selection<br/>events_asof / first_disclosed"] --> J
-    J["DM1 provisional policy<br/>origin-safe alignment + transformations"]
-    J --> L["master_features_<policy>.csv<br/>offline materialization; provisional, not training-approved"]
+    J["source-preview-v5-monthly-native-level-v1<br/>native levels + declared alignment"]
+    J --> L["data/derived-v5/<br/>master_features_*.csv + manifest"]
 
     H["CSV quality gate<br/>ci/check_csv_quality.py"] --> K
     K["Accept or reject<br/>offline, no credentials"]
@@ -56,11 +56,25 @@ flowchart TD
 
 ## Each stage
 
-**Declaration.** Nothing is fetched that is not declared first. `config/alfred_series.json`
-holds a 38-entry candidate registry; `config/macro_data_contract.json` names the subset
-actually selected for `model_v1`, currently CPIAUCSL and UNRATE. Every entry carries its
-native cadence, units, adjustment, aggregation mode, period boundaries, availability
-convention and qualification status. Entries not selected must record a reason.
+**Declaration.** Nothing is fetched that is not declared first. The active registry
+contains 33 selected source channels for `model_v1`: 29 retained Part C entries,
+`CPIAUCNS`, and `CPILFENS`, `CPIUFDNS`, and `CPIENGNS`. TCU and PI are excluded by
+the explicit NSA rule. Every selected entry carries its native cadence, units,
+adjustment, aggregation mode, period boundaries, availability convention, and
+qualification status. A selected channel is not thereby qualified or activated as a
+model predictor.
+
+The contract validator accepts the legacy `abacus-macro-data-contract-v1` envelope and
+the closed `abacus-macro-data-contract-v2` envelope. V2 adds `publication_lags` with
+month units, a nonempty clock-policy reference and nonnegative exact-integer series
+lags, plus `construction_overlap_pairs` containing known IDs in strict lexical endpoint
+order without self, reversed or duplicate pairs. Empty V2 declarations are valid while
+policy is pending. Both declarations are part of the canonical configuration
+identity. The active source-preview contract is the closed
+`abacus-macro-data-contract-v3` envelope, which adds the explicit source request,
+source-history target policy, and monthly source-preview checks without claiming a
+forecast clock or lag table. Target, training, and inference authorization remain
+closed.
 
 **Acquisition.** `AlfredClient` requests the declared series over the configured window
 with full real-time bounds, so the provider returns the complete revision history rather
@@ -74,9 +88,11 @@ dates, raw vintage metadata and provenance are preserved separately, because the
 normalized event contract cannot express everything the provider sends.
 
 **Validation.** `validate_events` is the gate every event passes. It rejects missing
-timing, nonfinite values, intervals that do not precede their own availability,
+timing, nonfinite values, reversed economic intervals,
 conflicting values recorded at a single availability time, and versions that change a
 value or an availability without being a new version.
+Release availability may precede the end of its reference period. Consumers that
+require completed periods filter those intervals at their requested origin.
 
 **Publication.** `SnapshotWriter` takes an exclusive lock, rechecks that the snapshot is
 genuinely absent, and only then acquires. Publication is atomic: it either produces a
@@ -92,50 +108,43 @@ are rejected explicitly rather than silently recomputed.
 reconstructs what was knowable at a given forecast origin. Changing the origin changes
 which revision is eligible; it never changes the stored history.
 
-**DM1 provisional policy.** `config/feature_policy.json` is the versioned contract for
-the current development materialization. It is `model_v1` data with `status:
-provisional` and `training_approved: false`; scientific qualification, final target and
-horizon approval, and model fitting remain pending. The policy selects only the existing
-ALFRED `model_v1` snapshot's `CPIAUCSL` and `UNRATE` channels. It does not expand the
-declared panel to cadence probes, EDGAR, SPF, WRDS, or other registry candidates.
+**Source-preview policy.** `config/feature_policy.json` is the versioned contract for
+the current data-only materialization. It is `model_v1` source-preview data with
+`status: provisional`, `training_approved: false`, and `inference_approved: false`.
+The target-policy entry preserves `CPIAUCNS` as NSA monthly level history only;
+`target_outputs` is empty and no target transformation is activated.
 
-The origin grid is the 420 completed calendar month ends from 1990-01-31 through
-2024-12-31, at 00:00 UTC (`ME`). At each origin, each source is reconstructed
-independently from versions with `known_at <= origin`. Only complete calendar-month
-intervals are eligible, and `latest_available` chooses the latest eligible economic
-month for that source whose period ends by the origin. Sources may therefore have
-different latest economic periods on the same origin; those periods, release ages,
-economic ages, and coverage fields stay visible rather than being treated as a
+The grid is the 432 completed calendar month ends from 1990-01-31 through
+2025-12-31, at 00:00 UTC (`ME`). At each origin, each source is reconstructed
+independently from versions with `known_at <= origin`. Monthly sources use the
+declared `latest_available` completed period; daily and weekly sources use their
+registry-declared native alignment and aggregation. Sources may therefore have
+different latest economic periods on one origin. Periods, release ages, economic
+ages, source units, and coverage fields stay visible rather than being treated as a
 simultaneous release.
 
-The retained channels are:
+Every selected channel emits one native level only. The 33-channel inventory is
+29 retained Part C entries plus `CPIAUCNS` and the three Route A inputs
+`CPILFENS`, `CPIUFDNS`, and `CPIENGNS`. The three Route A inputs are source
+channels, not a claim about an approved model-node count. Seasonal adjustment and
+units remain the exact registry values; there is no implicit SA/NSA conversion.
 
-- `CPIAUCSL`: level in `Index 1982-1984=100`, plus fractional month-over-month and
-  year-over-year changes. If `t` is the latest eligible CPI month, MoM is
-  `CPI[t] / CPI[t-1] - 1` and YoY is `CPI[t] / CPI[t-12] - 1`. Each denominator is the
-  exact calendar-month operand, not a nearby observation or the origin month by
-  assumption. The numerator and denominator versions, periods, availability, and
-  values are retained.
-- `UNRATE`: seasonally adjusted level in `Percent`; no additional rate-of-rate channel
-  is introduced.
-
-Missing or nonpositive required operands produce an explicit missing output and reason.
-There is no interpolation, forward-fill, latest-vintage substitution, imputation, or
-shift to another denominator. Withdrawn/tombstone states remain in the long event
-history; when a selected as-of state is withdrawn or missing, the pipeline does not
-revive an older finite version. Origins without enough history remain as missing rows,
-with attrition reported rather than silently dropping the origin.
+TCU and PI are mechanically excluded under the supplied document's NSA rule.
+Missing and withdrawn states remain explicit. The pipeline does not interpolate,
+forward-fill, substitute a later vintage, impute, or revive an older finite value
+after a selected as-of state is missing or withdrawn. Origins remain in the frame
+and per-channel attrition is reported.
 
 `master_events.csv` is the validated long union of source release/version events,
 deduplicated only for identical identities and retaining source, series, units,
-adjustment, interval, availability, version, value, and state. The wide file named
-`master_features_model-v1-monthly-provisional-v1.csv` is built independently for each
-origin, then combines uniquely named source/channel columns on the shared `origin` key.
-The two grains are different (release/version versus forecast origin), so they are
-never joined to one another by economic month. The committed provisional masters and
-their sidecars live under `data/derived/`; the [data dictionary](../data/README.md)
-documents their 2,899 event rows and 420 feature origins. The notebook only reads the
-feature CSV with pandas into `master_features_df` and displays its head and tail.
+adjustment, interval, availability, version, value, and state. The active wide file
+`master_features_source-preview-v5-monthly-native-level-v1.csv` is built independently
+for each origin, then combines uniquely named source/channel columns on the shared
+`origin` key. The two grains are different (release/version versus origin), so they
+are never joined to one another by economic month. The active pair and sidecars live
+under `data/derived-v5/`; the [data dictionary](../data/README.md) reports their
+actual event and missingness counts. The notebook only reads the feature CSV with
+pandas into `master_features_df` and displays its head and tail.
 Materialization and source/manifest/pipeline validation run separately through the
 manual materializer CLI, CI gate, or local verification script, never in notebook cells.
 
@@ -187,27 +196,31 @@ pipeline stops. It does not substitute latest-vintage data, does not interpolate
 does not fill. Missing is recorded as missing.
 
 **Withdrawn is distinct from missing.** A value the provider later withdrew is recorded
-as a withdrawal state, not silently dropped and not treated as absent. The current
-dataset carries 29 such states for CPIAUCSL.
+as a withdrawal state, not silently dropped and not treated as absent. The active
+event manifest carries the actual per-source counts; no count is inferred from the
+requested date range.
 
 **Present is not qualified.** A published snapshot means bytes exist and passed
 structural checks. It does not mean the series is scientifically fit for the study.
 Qualification is a separate, later judgment and is currently pending.
 
-## Current source snapshot
+## Coverage and qualification
 
-| Series | Raw rows | Finite | Withdrawn |
-| --- | --- | --- | --- |
-| CPIAUCSL | 2,057 | 2,028 | 29 |
-| UNRATE | 842 | 842 | 0 |
+The active publication report is the source of truth for event counts and feature
+missingness. `master_events.manifest.json` records the total event rows and the
+finite/missing/withdrawn counts for each source. The feature manifest records 432
+total origins and the available/missing count for each of the 33 level channels.
+The requested source window is 1990-01-01 through 2025-12-31 with full real-time
+bounds, but a requested window does not guarantee complete vintage coverage.
 
-Window 1990-01-01 to 2024-12-31, full real-time bounds, four provider responses. The
-production gate accepts this source snapshot with `accepted: 1, failed: 0`; that is a
-structural ingestion result, not scientific qualification or training approval for the
-provisional DM1 materialization.
+Structural acceptance means that the snapshot, resources, manifests, CSV bytes, and
+offline reconstruction agree. It does not establish source qualification, original
+publication timing, source rights, target approval, training approval, or forecast
+eligibility.
 
 ## What is deliberately not here
 
-Fold-dependent scaling, label construction, train/test splits, graph fitting and
-forecasting are downstream of the provisional materialization and remain outside these
-CSV contracts. No forecast, fit or inference runs anywhere in this pipeline.
+Fold-dependent scaling, label construction, forecast lag tables, forecast-clock
+selection, train/test splits, graph fitting, model-node counts, and forecasting are
+downstream of this source preview and remain outside these CSV contracts. No target,
+fit, training, or inference run occurs in this pipeline.

@@ -119,7 +119,7 @@ def _digest(value: str, role: SnapshotRole) -> str:
 class ReadLimits:
     """Per-call ceilings, including optional bodies; no global CSV parser changes."""
 
-    file_bytes: int = 64 * 1024 * 1024
+    file_bytes: int = 128 * 1024 * 1024
     total_bytes: int = 256 * 1024 * 1024
     rows: int = 1_000_000
     directory_entries: int = 4096

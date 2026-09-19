@@ -14,18 +14,20 @@ from datetime import date
 from os import PathLike
 from os.path import normpath
 from pathlib import Path
-from typing import Literal, NoReturn, TypeGuard, TypedDict
+from typing import Literal, NoReturn, NotRequired, TypeGuard, TypedDict
 
 from .types import AvailabilityConvention, Cadence, CompanionPurpose, JSONValue, SelectionPurpose
 
 __all__ = [
     "SeriesConfigError", "canonical_config_digest", "validate_series_config",
     "load_series_config", "selected_series", "ResourceRoot", "SeriesRegistry",
-    "SeriesContract", "SeriesDeclaration", "EvidencePaths", "EvidenceReference",
+    "SeriesContract", "PublicationLagPolicy",
+    "ConstructionOverlapPair", "SeriesDeclaration", "EvidencePaths", "EvidenceReference",
     "PeriodPolicy", "AggregationPolicy", "SeriesMetadata", "SelectionPolicy",
     "CompanionSelectionPolicy", "selected_companion_series",
     "WorkflowPolicy", "MonthlyGridPolicy", "AvailabilityPolicy", "DevelopmentDefault",
-    "TargetOutput", "TargetPolicy", "StalenessPolicy", "QualificationPolicy", "ExcludedInput",
+    "TargetOutput", "TargetPolicy", "SourcePreviewTargetPolicy", "SourceRequestPolicy",
+    "StalenessPolicy", "QualificationPolicy", "ExcludedInput",
 ]
 
 type ResourceRoot = str | PathLike[str]
@@ -176,6 +178,23 @@ class TargetPolicy(TypedDict):
     inference_enabled: Literal[False]
 
 
+class SourcePreviewTargetPolicy(TypedDict):
+    schema: Literal["abacus-target-policy-v2"]
+    source_series: Literal["CPIAUCNS"]
+    role: Literal["target_history"]
+    cadence: Literal["M"]
+    seasonal_adjustment: Literal["Not Seasonally Adjusted"]
+    transformation: Literal["identity"]
+    channels: list[Literal["level"]]
+    target_outputs: list[object]
+    preview_only: Literal[True]
+    final_primary_target_approved: Literal[False]
+    final_horizon_approved: Literal[False]
+    proposal_1Q_resolved: Literal[False]
+    training_enabled: Literal[False]
+    inference_enabled: Literal[False]
+
+
 class StalenessPolicy(TypedDict):
     basis: Literal["economic_period_end"]
     unit: Literal["calendar_days"]
@@ -197,15 +216,36 @@ class ExcludedInput(TypedDict):
     evidence: EvidenceReference
 
 
+class PublicationLagPolicy(TypedDict):
+    unit: Literal["months"]
+    clock_policy: str
+    series: dict[str, int]
+
+
+type ConstructionOverlapPair = list[str]
+
+
+class SourceRequestPolicy(TypedDict):
+    purpose: Literal["model_v1"]
+    observation_start: str
+    observation_end: str
+    realtime_start: Literal["1776-07-04"]
+    realtime_end: Literal["9999-12-31"]
+
+
 class SeriesContract(TypedDict):
-    schema: Literal["abacus-macro-data-contract-v1"]
+    schema: Literal["abacus-macro-data-contract-v1", "abacus-macro-data-contract-v2",
+                    "abacus-macro-data-contract-v3"]
     workflow: WorkflowPolicy
     selection: SelectionPolicy
     monthly_grid: MonthlyGridPolicy
     availability: AvailabilityPolicy
-    target_policy: TargetPolicy
+    target_policy: TargetPolicy | SourcePreviewTargetPolicy
     qualification: QualificationPolicy
     excluded_inputs: list[ExcludedInput]
+    publication_lags: NotRequired[PublicationLagPolicy]
+    construction_overlap_pairs: NotRequired[list[ConstructionOverlapPair]]
+    source_request: NotRequired[SourceRequestPolicy]
 
 
 class SeriesConfigError(ValueError):
@@ -238,6 +278,14 @@ _PERIOD_BY_FREQUENCY = {
 }
 _COVERAGE = "observed_count_and_span_not_assumed_completeness"
 _AVAILABILITY = "alfred_realtime_start_next_day_utc"
+_CONTRACT_V1_FIELDS = frozenset({
+    "schema", "workflow", "selection", "monthly_grid", "availability", "target_policy",
+    "qualification", "excluded_inputs",
+})
+_CONTRACT_V2_FIELDS = _CONTRACT_V1_FIELDS | frozenset({
+    "publication_lags", "construction_overlap_pairs",
+})
+_CONTRACT_V3_FIELDS = _CONTRACT_V1_FIELDS | frozenset({"source_request"})
 
 
 def _require(condition: bool, message: str) -> None:
@@ -468,6 +516,80 @@ def _validate_target(target: object) -> None:
         }, "CPI output")
 
 
+def _validate_source_preview_target(
+    target: object, by_id: Mapping[str, SeriesDeclaration], selected_ids: set[str],
+) -> None:
+    target = _object(target, {
+        "schema", "source_series", "role", "cadence", "seasonal_adjustment",
+        "transformation", "channels", "target_outputs", "preview_only",
+        "final_primary_target_approved", "final_horizon_approved", "training_enabled",
+        "proposal_1Q_resolved", "inference_enabled",
+    }, "target_policy")
+    _fixed(target, {
+        "schema": "abacus-target-policy-v2", "source_series": "CPIAUCNS",
+        "role": "target_history", "cadence": "M",
+        "seasonal_adjustment": "Not Seasonally Adjusted", "transformation": "identity",
+        "channels": ["level"], "target_outputs": [], "preview_only": True,
+        "final_primary_target_approved": False, "final_horizon_approved": False,
+        "proposal_1Q_resolved": False, "training_enabled": False, "inference_enabled": False,
+    }, "target_policy")
+    _require("CPIAUCNS" in selected_ids, "Source preview selection must include CPIAUCNS")
+    declaration = by_id.get("CPIAUCNS")
+    _require(declaration is not None, "Source preview target is absent from the registry")
+    assert declaration is not None
+    _require(
+        declaration["role"] == "target_history"
+        and declaration["native_cadence"] == "M"
+        and declaration["period_policy"] == "calendar_month"
+        and declaration["units"] == "Index 1982-1984=100"
+        and declaration["value_kind"] == "index"
+        and declaration["seasonal_adjustment"] == "Not Seasonally Adjusted"
+        and declaration["transformation"] == "identity",
+        "CPIAUCNS target must preserve its exact monthly NSA index identity",
+    )
+
+
+def _validate_source_request(value: object) -> None:
+    _fixed(value, {
+        "purpose": "model_v1", "observation_start": "1990-01-01",
+        "observation_end": "2025-12-31", "realtime_start": "1776-07-04",
+        "realtime_end": "9999-12-31",
+    }, "source_request")
+
+
+def _validate_publication_lags(value: object, known_ids: set[str]) -> None:
+    declaration = _object(value, {"unit", "clock_policy", "series"}, "publication_lags")
+    _require(declaration["unit"] == "months", "publication_lags.unit: unsupported policy")
+    _text(declaration["clock_policy"], "publication_lags.clock_policy")
+    series = declaration["series"]
+    if not _dictionary(series):
+        raise SeriesConfigError("publication_lags.series: expected an object")
+    for series_id, lag in series.items():
+        _require(series_id in known_ids, "publication_lags.series: unknown series ID")
+        _require(
+            type(lag) is int and lag >= 0,
+            "publication_lags.series: expected a nonnegative exact integer",
+        )
+
+
+def _validate_overlap_pairs(value: object, known_ids: set[str]) -> None:
+    if not _list(value):
+        raise SeriesConfigError("construction_overlap_pairs: expected a list")
+    seen: set[tuple[str, str]] = set()
+    for index, raw_pair in enumerate(value):
+        where = f"construction_overlap_pairs[{index}]"
+        if not _list(raw_pair) or len(raw_pair) != 2:
+            raise SeriesConfigError(f"{where}: expected two series IDs")
+        left = _text(raw_pair[0], f"{where}[0]")
+        right = _text(raw_pair[1], f"{where}[1]")
+        _require(left in known_ids and right in known_ids, f"{where}: unknown series ID")
+        _require(left != right, f"{where}: self-pairs are unsupported")
+        _require(left < right, f"{where}: endpoints must be in strict lexical order")
+        pair = (left, right)
+        _require(pair not in seen, f"{where}: duplicate pair")
+        seen.add(pair)
+
+
 def _validate_config(
     config: tuple[object, object], *, project_root: ResourceRoot | None = None,
     evidence_documents: Mapping[str, str] | None = None,
@@ -493,9 +615,28 @@ def _validate_config(
         if _validate_series(row, documents):
             _require(row["id"] not in by_id, "Duplicate series ID")
             by_id[row["id"]] = row
-    contract = _object(contract, {"schema", "workflow", "selection", "monthly_grid", "availability",
-                       "target_policy", "qualification", "excluded_inputs"}, "contract")
-    _require(contract["schema"] == "abacus-macro-data-contract-v1", "Unsupported contract schema")
+    if not _dictionary(contract):
+        _object(contract, _CONTRACT_V1_FIELDS, "contract")
+        raise AssertionError("unreachable")
+    schema = contract.get("schema")
+    is_v2 = schema == "abacus-macro-data-contract-v2"
+    is_v3 = schema == "abacus-macro-data-contract-v3"
+    contract = _object(
+        contract,
+        _CONTRACT_V2_FIELDS if is_v2 else (_CONTRACT_V3_FIELDS if is_v3 else _CONTRACT_V1_FIELDS),
+        "contract",
+    )
+    if schema not in (
+        "abacus-macro-data-contract-v1", "abacus-macro-data-contract-v2",
+        "abacus-macro-data-contract-v3",
+    ):
+        raise SeriesConfigError("Unsupported contract schema")
+    if is_v2:
+        known_ids = set(by_id)
+        _validate_publication_lags(contract["publication_lags"], known_ids)
+        _validate_overlap_pairs(contract["construction_overlap_pairs"], known_ids)
+    if is_v3:
+        _validate_source_request(contract["source_request"])
     _fixed(contract["workflow"], {
         "scope": "macro_only", "provider": "ALFRED", "revenue_source": "none", "corporate_targets": [],
         "wrds_enabled": False, "latest_vintage_fallback": False, "synthetic_fallback": False,
@@ -508,13 +649,20 @@ def _validate_config(
     _text(selection["purpose"], "selection.purpose")
     selected: dict[str, list[str]] = {}
     for purpose in ("model_v1", "cadence_probes"):
-        selected[purpose] = _strings(selection[purpose], f"selection.{purpose}")
+        selected[purpose] = _strings(
+            selection[purpose], f"selection.{purpose}",
+            nonempty=purpose != "cadence_probes" or not is_v3,
+        )
         _require(set(selected[purpose]) <= set(by_id), "Selected ID is absent from the registry")
     model, probes = set(selected["model_v1"]), set(selected["cadence_probes"])
     _require(not model & probes, "Cadence probes must be separate from model membership")
-    _require("CPIAUCSL" in model, "Model selection must preserve CPIAUCSL")
-    _require({by_id[sid]["native_cadence"] for sid in probes} >= {"D", "W", "Q"},
-             "Cadence probes must include actual selected D/W/Q candidates")
+    if is_v3:
+        _require("CPIAUCNS" in model, "Source preview selection must preserve CPIAUCNS")
+    else:
+        _require("CPIAUCSL" in model, "Model selection must preserve CPIAUCSL")
+    if not is_v3:
+        _require({by_id[sid]["native_cadence"] for sid in probes} >= {"D", "W", "Q"},
+                 "Cadence probes must include actual selected D/W/Q candidates")
     for sid, row in by_id.items():
         if sid in model:
             _require(row["model_deferral_reason"] is None, "Selected model series cannot be marked deferred")
@@ -538,12 +686,15 @@ def _validate_config(
         "source_urls": ["https://fred.stlouisfed.org/docs/api/fred/realtime_period.html",
                         "https://fred.stlouisfed.org/docs/api/fred/series_vintagedates.html"],
     }, "availability")
-    _validate_target(contract["target_policy"])
-    cpi = by_id["CPIAUCSL"]
-    _require(cpi["native_cadence"] == "M" and cpi["period_policy"] == "calendar_month" and
-             cpi["units"] == "Index 1982-1984=100" and cpi["value_kind"] == "index" and
-             cpi["role"] == "target_history" and cpi["seasonal_adjustment"] == "Seasonally Adjusted",
-             "CPI source must preserve its monthly SA index identity")
+    if is_v3:
+        _validate_source_preview_target(contract["target_policy"], by_id, model)
+    else:
+        _validate_target(contract["target_policy"])
+        cpi = by_id["CPIAUCSL"]
+        _require(cpi["native_cadence"] == "M" and cpi["period_policy"] == "calendar_month" and
+                 cpi["units"] == "Index 1982-1984=100" and cpi["value_kind"] == "index" and
+                 cpi["role"] == "target_history" and cpi["seasonal_adjustment"] == "Seasonally Adjusted",
+                 "CPI source must preserve its monthly SA index identity")
     qualification = contract["qualification"]
     qualification = _object(qualification, {"status", "metadata_check_is_source_qualification", "required_gates", "staleness"},
             "qualification")

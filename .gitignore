@@ -88,6 +88,29 @@
 !/data/README.md
 !/data/derived/master_events.manifest.json
 !/data/derived/master_features_model-v1-monthly-provisional-v1.manifest.json
+!/data/derived-v5/
+data/derived-v5/*
+!/data/derived-v5/master_events.csv
+!/data/derived-v5/master_events.manifest.json
+!/data/derived-v5/master_features_source-preview-v5-monthly-native-level-v1.csv
+!/data/derived-v5/master_features_source-preview-v5-monthly-native-level-v1.manifest.json
+
+# Immutable v1 source resources retained for replay. Raw response bodies and
+# all other private history files remain ignored.
+!/resources/history/
+!/resources/history/dm1-v1/
+!/resources/history/dm1-v1/config/
+!/resources/history/dm1-v1/config/alfred_series.json
+!/resources/history/dm1-v1/config/macro_data_contract.json
+!/resources/history/dm1-v1/config/feature_policy.json
+!/resources/history/dm1-v1/resources/
+!/resources/history/dm1-v1/resources/evidence/
+!/resources/history/dm1-v1/resources/evidence/combined.excerpt.md
+!/resources/history/dm1-v1/resources/evidence/companion.excerpt.md
+!/resources/history/dm1-v1/resources/evidence/snapshot.json
+!/resources/history/dm1-v1/research/
+!/resources/history/dm1-v1/research/exogenous_predictors_COMBINED_verified_2026-09-07.md
+!/resources/history/dm1-v1/research/predictor_curation_companion_2026-09-08.md
 
 # Evidence documents. The series registry cites lines of these files and the
 # config validator resolves every locator against them, so the pipeline cannot

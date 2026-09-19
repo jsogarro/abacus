@@ -53,18 +53,16 @@ def load_published_model_v1(project_root: Path, data_root: Path) -> Snapshot:
         for name, relative_path in registry["evidence_documents"].items()
     }
     declarations = selected_series(registry, contract, "model_v1")
-    request = AcquisitionRequestV1(
-        {
-            "provider": "ALFRED",
-            "purpose": "model_v1",
-            "series_ids": [declaration["id"] for declaration in declarations],
-            "observation_start": "1990-01-01",
-            "observation_end": "2024-12-31",
-            "realtime_start": "1776-07-04",
-            "realtime_end": "9999-12-31",
-            "options": {"timeout": 30.0, "retries": 2, "page_limit": 100000},
-        }
-    )
+    source_request = contract.get("source_request")
+    if not isinstance(source_request, dict):
+        raise ValueError("The model_v1 contract has no declared source request.")
+    request_payload = {
+        "provider": "ALFRED",
+        "series_ids": [declaration["id"] for declaration in declarations],
+        "options": {"timeout": 30.0, "retries": 2, "page_limit": 100000},
+        **source_request,
+    }
+    request = AcquisitionRequestV1(request_payload)
     resources = SourceResourceSet.from_files(
         tuple(
             FilePayload(path=path, content=(project_root / path).read_bytes())

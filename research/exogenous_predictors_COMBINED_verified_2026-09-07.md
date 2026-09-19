@@ -554,3 +554,55 @@ September 8 implementation verification: 34 regression tests passed, and the del
 6. Regenerate the canonical notebook through `_build_final.py` after source changes and preserve the new pilot's configuration, provenance and executed artifacts. Keep architecture changes conditional on experimental need. Obtain final team protocol agreement before any confirmatory run.
 
 Synthetic checks establish software execution only. The smoke runner executes plain-Python notebook cells directly in an isolated temporary directory because local Jupyter socket binding is restricted; it is not a Colab or live-data run. This consolidation has not acquired proprietary panels, certified complete historical vintages or demonstrated any real-data accuracy gain. Historical outputs remain preserved and cannot validate the repaired pipeline.
+
+
+## Meeting source dictionary: v3 source preview (2026-09-19)
+
+The following rows are a factual metadata dictionary for the provisional source-level preview. Each exact FRED/ALFRED ID links to its official metadata page. The rows record provider cadence, native units and adjustment, plus the preview aggregation rule. They do not certify historical vintage availability, rights, coverage, or source qualification; those checks remain pending. No row enables target transformations, training, inference, model selection, or forecast-lag claims.
+
+### Selected source channels
+
+| Row | Exact ID / official metadata | Provider | Units | Adjustment | Cadence | Preview period / aggregation | Qualification |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| M01 | [CPIAUCNS](https://fred.stlouisfed.org/series/CPIAUCNS) | U.S. Bureau of Labor Statistics | Index 1982-1984=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M02 | [MEDCPIM158SFRBCLE](https://fred.stlouisfed.org/series/MEDCPIM158SFRBCLE) | Federal Reserve Bank of Cleveland | Percent Change at Annual Rate | Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M03 | [TRMMEANCPIM158SFRBCLE](https://fred.stlouisfed.org/series/TRMMEANCPIM158SFRBCLE) | Federal Reserve Bank of Cleveland | Percent Change at Annual Rate | Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M04 | [CORESTICKM159SFRBATL](https://fred.stlouisfed.org/series/CORESTICKM159SFRBATL) | Federal Reserve Bank of Atlanta | Percent Change from Year Ago | Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M05 | [PPIACO](https://fred.stlouisfed.org/series/PPIACO) | U.S. Bureau of Labor Statistics | Index 1982=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M06 | [WPUFD49207](https://fred.stlouisfed.org/series/WPUFD49207) | U.S. Bureau of Labor Statistics | Index 1982=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M07 | [WPUID61](https://fred.stlouisfed.org/series/WPUID61) | U.S. Bureau of Labor Statistics | Index 1982=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M08 | [WPUID62](https://fred.stlouisfed.org/series/WPUID62) | U.S. Bureau of Labor Statistics | Index 1982=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M09 | [IR](https://fred.stlouisfed.org/series/IR) | U.S. Bureau of Labor Statistics | Index 2000=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M10 | [DCOILWTICO](https://fred.stlouisfed.org/series/DCOILWTICO) | U.S. Energy Information Administration | Dollars per Barrel | Not Seasonally Adjusted | Daily | `observation_day` / `mean` | pending source qualification |
+| M11 | [GASREGW](https://fred.stlouisfed.org/series/GASREGW) | U.S. Energy Information Administration | Dollars per Gallon | Not Seasonally Adjusted | Weekly, Ending Monday | `monday_point` / `mean` / cross-month `point_date` | pending source qualification |
+| M12 | [DHHNGSP](https://fred.stlouisfed.org/series/DHHNGSP) | U.S. Energy Information Administration | Dollars per Million BTU | Not Seasonally Adjusted | Daily | `observation_day` / `mean` | pending source qualification |
+| M13 | [PFOODINDEXM](https://fred.stlouisfed.org/series/PFOODINDEXM) | International Monetary Fund | Index 2016 = 100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M14 | [PALLFNFINDEXM](https://fred.stlouisfed.org/series/PALLFNFINDEXM) | International Monetary Fund | Index 2016 = 100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M15 | [UNRATENSA](https://fred.stlouisfed.org/series/UNRATENSA) | U.S. Bureau of Labor Statistics | Percent | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M16 | [PAYNSA](https://fred.stlouisfed.org/series/PAYNSA) | U.S. Bureau of Labor Statistics | Thousands of Persons | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M17 | [CEU3000000007](https://fred.stlouisfed.org/series/CEU3000000007) | U.S. Bureau of Labor Statistics | Hours | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M18 | [CEU0500000008](https://fred.stlouisfed.org/series/CEU0500000008) | U.S. Bureau of Labor Statistics | Dollars per Hour | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M19 | [ICNSA](https://fred.stlouisfed.org/series/ICNSA) | U.S. Employment and Training Administration | Number | Not Seasonally Adjusted | Weekly, Ending Saturday | `week_ending_saturday` / `mean` / cross-month `end_date` | pending source qualification |
+| M20 | [IPB50001N](https://fred.stlouisfed.org/series/IPB50001N) | Board of Governors of the Federal Reserve System | Index 2017=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M21 | [RSAFSNA](https://fred.stlouisfed.org/series/RSAFSNA) | U.S. Census Bureau | Millions of Dollars | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M22 | [HOUSTNSA](https://fred.stlouisfed.org/series/HOUSTNSA) | U.S. Census Bureau, U.S. Department of Housing and Urban Development | Thousands of Units | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M23 | [PERMITNSA](https://fred.stlouisfed.org/series/PERMITNSA) | U.S. Census Bureau, U.S. Department of Housing and Urban Development | Thousands of Units | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M24 | [CSUSHPINSA](https://fred.stlouisfed.org/series/CSUSHPINSA) | S&P Dow Jones Indices LLC | Index Jan 2000=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M25 | [FEDFUNDS](https://fred.stlouisfed.org/series/FEDFUNDS) | Board of Governors of the Federal Reserve System | Percent | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M26 | [GS10](https://fred.stlouisfed.org/series/GS10) | Board of Governors of the Federal Reserve System | Percent | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M27 | [M2NS](https://fred.stlouisfed.org/series/M2NS) | Board of Governors of the Federal Reserve System | Billions of Dollars | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M28 | [TOTALNS](https://fred.stlouisfed.org/series/TOTALNS) | Board of Governors of the Federal Reserve System | Millions of U.S. Dollars | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M29 | [MICH](https://fred.stlouisfed.org/series/MICH) | University of Michigan | Percent | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M30 | [NFCI](https://fred.stlouisfed.org/series/NFCI) | Federal Reserve Bank of Chicago | Index | Not Seasonally Adjusted | Weekly, Ending Friday | `week_ending_friday` / `last` / cross-month `end_date` | pending source qualification |
+| M31 | [CPILFENS](https://fred.stlouisfed.org/series/CPILFENS) | U.S. Bureau of Labor Statistics | Index 1982-1984=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M32 | [CPIUFDNS](https://fred.stlouisfed.org/series/CPIUFDNS) | U.S. Bureau of Labor Statistics | Index 1982-1984=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M33 | [CPIENGNS](https://fred.stlouisfed.org/series/CPIENGNS) | U.S. Bureau of Labor Statistics | Index 1982-1984=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+
+The first row is the NSA headline CPI history used by the source-preview target envelope. Rows M02–M04 are the three retained SA underlying-inflation exceptions from the supplied meeting registry; the exception is disclosed in the active registry and does not authorize other SA substitutions. Rows M05–M30 follow the retained Part C source order after excluding TCU and PI. Rows M31–M33 are separate Route A decomposition inputs and are not additional Part C candidate nodes.
+
+### Excluded source rows retained for traceability
+
+| Row | Exact ID / official metadata | Provider | Units | Adjustment | Cadence | Disposition |
+| --- | --- | --- | --- | --- | --- | --- |
+| EX-TCU | [TCU](https://fred.stlouisfed.org/series/TCU) | Board of Governors of the Federal Reserve System | Percent | Seasonally Adjusted | Monthly | Excluded under the locked V4 no-monthly-NSA rule; raw Part C C20 is retained in the meeting registry. |
+| EX-PI | [PI](https://fred.stlouisfed.org/series/PI) | U.S. Bureau of Economic Analysis | Billions of Dollars | Seasonally Adjusted Annual Rate | Monthly | Excluded because no monthly NSA route was found and no v3 SA exception applies; raw Part C C22 is retained in the meeting registry. |

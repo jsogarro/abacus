@@ -179,8 +179,7 @@ class EventTests(unittest.TestCase):
         cases = [("series", " ", "Empty series"), ("version", "", "Empty version"),
                  ("known_at", None, "must be present"), ("value", np.nan, "must be present"),
                  ("value", np.inf, "must be finite"),
-                 ("period_start", "2020-02-01", "intervals must precede"),
-                 ("known_at", "2020-01-30", "intervals must precede")]
+                 ("period_start", "2020-02-01", "period start must not follow period end")]
         for field, value, message in cases:
             with self.subTest(field=field, value=value):
                 frame = revisions()
@@ -192,6 +191,33 @@ class EventTests(unittest.TestCase):
         for field in t.EVENT_COLUMNS:
             with self.subTest(missing=field), self.assertRaisesRegex(ValueError, "Missing event fields"):
                 t.validate_events(revisions().drop(columns=field))
+
+    def test_release_clock_may_precede_period_end_but_consumers_wait_for_completion(self):
+        frame = event_frame([[
+            "MICH", "1999-02-01", "1999-02-28", "1999-02-27", 4.2, "1999-02-26"
+        ]])
+        validated = t.validate_events(frame)
+        self.assertEqual(validated.known_at.iloc[0], pd.Timestamp("1999-02-27"))
+        stateful = t.validate_tombstone_events(frame.assign(state="finite"))
+        self.assertEqual(stateful.state.tolist(), ["finite"])
+        self.assertEqual(t.events_asof(frame, "1999-02-27").value.tolist(), [4.2])
+
+        history = t.history_asof(frame, ["1999-02-27", "1999-02-28"],
+                                 ["1999-02-28"], "MICH")
+        np.testing.assert_allclose(history, [[np.nan], [4.2]], equal_nan=True)
+
+        feature_frame = pd.concat([
+            event_frame([["MICH", "1999-01-01", "1999-01-31", "1999-01-31", 5.0, "1999-01-31"]]),
+            frame,
+        ], ignore_index=True)
+        features = t.causal_node_features(
+            feature_frame, ["1999-02-27", "1999-02-28"], ["MICH"], {"MICH": "rate"}, {"MICH": "M"})
+        np.testing.assert_allclose(features[:, 0, 0], [5.0, 4.2])
+
+        spec = {"y": np.array([1.0]), "known_at": ["1999-02-27"],
+                "period_end": ["1999-02-28"]}
+        self.assertEqual(t.available_labels(spec, [0], "1999-02-27").tolist(), [])
+        self.assertEqual(t.available_labels(spec, [0], "1999-02-28").tolist(), [0])
 
     def test_strict_finite_validator_rejects_missing_until_state_view(self):
         masked = event_frame([[
@@ -754,7 +780,6 @@ class CacheTests(unittest.TestCase):
 
     def test_rejects_bad_label_intervals_availability_origins_and_duplicate_identity(self):
         for field, value, message in [("period_start", "2022-01-01", "invalid label interval"),
-                ("known_at", "2020-01-01", "invalid label interval"),
                 ("period_start", "2020-10-31", "forecast origins must precede")]:
             data = cache_fixture()
             spec = data["target_specs"]["revenue"]
@@ -762,6 +787,11 @@ class CacheTests(unittest.TestCase):
             spec[field][p] = np.datetime64(value)
             with self.subTest(field=field), self.assertRaisesRegex(ValueError, message):
                 t.validate_temporal_cache(data)
+        data = cache_fixture()
+        spec = data["target_specs"]["revenue"]
+        p = np.flatnonzero(np.isfinite(spec["y"]))[0]
+        spec["known_at"][p] = np.datetime64("2020-01-01")
+        t.validate_temporal_cache(data)
         data = cache_fixture()
         spec = data["target_specs"]["revenue"]
         p = np.flatnonzero(np.isfinite(spec["y"]))[0]

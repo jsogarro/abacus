@@ -22,6 +22,7 @@ from unittest.mock import patch
 from abacus_core.series import SeriesConfigError, canonical_config_digest, validate_series_config
 
 ROOT = Path(__file__).resolve().parents[2]
+LEGACY_ROOT = ROOT / "resources/history/dm1-v1"
 sys.path.insert(0, str(ROOT / "notebook"))
 import _snapshot_evidence as evidence
 
@@ -50,7 +51,7 @@ def byte_lines(data):
 
 
 def declarations():
-    return tuple(json.loads((ROOT / path).read_bytes()) for path in CONFIG_HASHES)
+    return tuple(json.loads((LEGACY_ROOT / path).read_bytes()) for path in CONFIG_HASHES)
 
 
 def references(registry, contract):
@@ -92,7 +93,7 @@ def write_fixture(root, *, ending="\n", final_newline=True):
     registry, contract = declarations()
     (root / "config").mkdir(parents=True)
     for path in CONFIG_HASHES:
-        (root / path).write_bytes((ROOT / path).read_bytes())
+        (root / path).write_bytes((LEGACY_ROOT / path).read_bytes())
     for name, data in synthetic_sources(registry, contract, ending, final_newline).items():
         path = root / registry["evidence_documents"][name]
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -101,7 +102,7 @@ def write_fixture(root, *, ending="\n", final_newline=True):
 
 
 class CommitmentAssertions:
-    def verify_commitments(self, source_root, snapshot):
+    def verify_commitments(self, source_root, snapshot, *, expected_registry_count=38):
         registry, contract = (json.loads((source_root / path).read_bytes()) for path in CONFIG_HASHES)
         manifest = json.loads(snapshot.resources[-1].data)
         resources = {resource.path: resource.data for resource in snapshot.resources}
@@ -110,7 +111,7 @@ class CommitmentAssertions:
         self.assertEqual(manifest["byte_offsets"], "zero_based_half_open")
         self.assertEqual(manifest["source_lines"], "one_based_str_splitlines")
         self.assertEqual(manifest["locator_spans"], "zero_based_indices_into_document_spans")
-        self.assertEqual(manifest["registry_count"], 38)
+        self.assertEqual(manifest["registry_count"], expected_registry_count)
         self.assertEqual(manifest["exclusion_count"], len(contract["excluded_inputs"]))
         self.assertEqual(manifest["canonical_config_sha256"], canonical_config_digest(registry, contract))
         self.assertEqual([c["path"] for c in manifest["config_files"]], list(CONFIG_HASHES))
@@ -649,23 +650,36 @@ class EvidenceSnapshotTests(CommitmentAssertions, unittest.TestCase):
 
 class RealEvidenceTests(CommitmentAssertions, unittest.TestCase):
     def test_fresh_real_sources_complete_registry_exclusions_and_exact_id_parity(self):
-        before = {path: (ROOT / path).read_bytes() for path in CONFIG_HASHES}
+        before = {path: (LEGACY_ROOT / path).read_bytes() for path in CONFIG_HASHES}
         self.assertEqual({path: sha(data) for path, data in before.items()}, CONFIG_HASHES)
-        candidate = evidence.capture_snapshot(source_root=ROOT)
-        self.verify_commitments(ROOT, candidate)
-        self.assertEqual(evidence.capture_snapshot(source_root=ROOT), candidate)
+        candidate = evidence.capture_snapshot(source_root=LEGACY_ROOT)
+        self.verify_commitments(LEGACY_ROOT, candidate)
+        self.assertEqual(evidence.capture_snapshot(source_root=LEGACY_ROOT), candidate)
         registry, contract = declarations()
         self.assertEqual((len(registry["series"]), len(contract["excluded_inputs"])), (38, 8))
         row = next(row for row in registry["series"] if row["id"] == "UNRATE")
         row.update(id="UNRAT", source_url="https://fred.stlouisfed.org/series/UNRAT")
         contract["selection"]["model_v1"] = ["CPIAUCSL", "UNRAT"]
-        originals = {name: (ROOT / path).read_bytes().decode("utf-8") for name, path in registry["evidence_documents"].items()}
+        originals = {name: (LEGACY_ROOT / path).read_bytes().decode("utf-8") for name, path in registry["evidence_documents"].items()}
         for documents in (originals, candidate.evidence_documents()):
             with self.assertRaisesRegex(SeriesConfigError, "^Evidence does not name the exact series$"):
                 validate_series_config(registry, contract, evidence_documents=documents)
         for item in candidate.inputs:
-            self.assertEqual((ROOT / item.path).read_bytes(), item.data, "Live input drift; do not restore the source")
-        self.assertEqual({path: (ROOT / path).read_bytes() for path in CONFIG_HASHES}, before)
+            self.assertEqual((LEGACY_ROOT / item.path).read_bytes(), item.data,
+                             "Live input drift; do not restore the source")
+        self.assertEqual({path: (LEGACY_ROOT / path).read_bytes() for path in CONFIG_HASHES}, before)
+
+
+class ActiveEvidenceTests(CommitmentAssertions, unittest.TestCase):
+    def test_fresh_active_v3_snapshot_matches_the_published_resources(self):
+        candidate = evidence.recheck_snapshot(source_root=ROOT, resource_root=ROOT)
+        self.verify_commitments(ROOT, candidate, expected_registry_count=33)
+        manifest = json.loads(candidate.resources[-1].data)
+        self.assertEqual(manifest["registry_count"], 33)
+        registry, contract = (json.loads((ROOT / path).read_bytes()) for path in CONFIG_HASHES)
+        self.assertEqual(tuple(row["id"] for row in registry["series"]),
+                         tuple(contract["selection"]["model_v1"]))
+        self.assertEqual(contract["target_policy"]["source_series"], "CPIAUCNS")
 
 
 if __name__ == "__main__":

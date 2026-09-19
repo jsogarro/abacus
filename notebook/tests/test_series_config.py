@@ -8,12 +8,13 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
+LEGACY_ROOT = ROOT / "resources/history/dm1-v1"
 sys.path.insert(0, str(ROOT / "notebook"))
 from abacus_series import (SeriesConfigError, canonical_config_digest, load_series_config as _load_series_config,
                            selected_series, validate_series_config)
 
 
-def load_series_config(project_root=ROOT):
+def load_series_config(project_root=LEGACY_ROOT):
     # These authoring-resource tests use the complete local research explicitly;
     # a recovered adapter's parent contains only the delivered excerpt resources.
     return _load_series_config(project_root)
@@ -21,11 +22,11 @@ def load_series_config(project_root=ROOT):
 
 class SeriesConfigTests(unittest.TestCase):
     def setUp(self):
-        self.registry, self.contract = load_series_config(ROOT)
+        self.registry, self.contract = load_series_config(LEGACY_ROOT)
         self.rows = {row["id"]: row for row in self.registry["series"]}
 
     def validate(self):
-        return validate_series_config(self.registry, self.contract, project_root=ROOT)
+        return validate_series_config(self.registry, self.contract, project_root=LEGACY_ROOT)
 
     def assert_invalid(self, message):
         with self.assertRaisesRegex(SeriesConfigError, message):
@@ -35,12 +36,12 @@ class SeriesConfigTests(unittest.TestCase):
         read_text = Path.read_text
 
         def supplied_text(path, *args, **kwargs):
-            if path == ROOT / "config" / "alfred_series.json":
+            if path == LEGACY_ROOT / "config" / "alfred_series.json":
                 return content
             return read_text(path, *args, **kwargs)
 
         with patch.object(Path, "read_text", supplied_text):
-            return load_series_config(ROOT)
+            return load_series_config(LEGACY_ROOT)
 
     def test_real_files_load_without_credentials_network_or_mutation(self):
         before = copy.deepcopy((self.registry, self.contract))
@@ -212,7 +213,7 @@ class SeriesConfigTests(unittest.TestCase):
                 self.rows["UNRATE"]["evidence"] = refs
                 self.assert_invalid("evidence|Evidence")
         self.rows["UNRATE"]["evidence"] = original
-        for path in ("../outside.md", str(ROOT / "README.md"), "research/missing-source.md"):
+        for path in ("../outside.md", str(LEGACY_ROOT / "README.md"), "research/missing-source.md"):
             self.registry["evidence_documents"]["combined"] = path
             self.assert_invalid("Evidence must resolve|Missing local evidence")
 
@@ -317,7 +318,7 @@ class SeriesConfigTests(unittest.TestCase):
         self.assert_invalid("staleness")
 
     def test_loader_rejects_duplicate_json_keys_and_nonfinite_numbers(self):
-        content = (ROOT / "config" / "alfred_series.json").read_text()
+        content = (LEGACY_ROOT / "config" / "alfred_series.json").read_text()
         duplicate = content.replace('"provider": "ALFRED"', '"provider": "ALFRED", "provider": "FRED"', 1)
         with self.assertRaisesRegex(SeriesConfigError, "duplicate object key"):
             self.load_with_registry_text(duplicate)
@@ -333,7 +334,7 @@ class SeriesConfigTests(unittest.TestCase):
         self.assertNotIn("secret-canary", str(caught.exception))
         with patch.object(Path, "read_text", side_effect=FileNotFoundError):
             with self.assertRaisesRegex(SeriesConfigError, "Cannot read configuration"):
-                load_series_config(ROOT)
+                load_series_config(LEGACY_ROOT)
 
     def test_digest_ignores_formatting_and_key_order_but_covers_both_configs(self):
         digest = canonical_config_digest(self.registry, self.contract)

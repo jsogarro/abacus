@@ -346,16 +346,26 @@ class LabelEligibilityTests(unittest.TestCase):
                         release_cutoff="2020-03-31",
                     )
 
+    def test_incomplete_labels_wait_for_release_cutoff(self) -> None:
+        self.assertEqual(
+            timing.eligible_label_positions(
+                (0,), ("2020-02-01",), ("2020-02-29",), ("2020-02-27",),
+                origin="2020-01-31", release_cutoff="2020-02-27",
+            ),
+            (),
+        )
+        self.assertEqual(
+            timing.eligible_label_positions(
+                (0,), ("2020-02-01",), ("2020-02-29",), ("2020-02-27",),
+                origin="2020-01-31", release_cutoff="2020-02-29",
+            ),
+            (0,),
+        )
+
     def test_invalid_label_intervals_dates_and_metadata_are_rejected(self) -> None:
         with self.assertRaisesRegex(timing.TimingError, "must not follow"):
             timing.eligible_label_positions(
                 (0,), ("2020-02-01",), ("2020-01-31",), ("2020-02-10",),
-                origin="2019-12-31", release_cutoff="2020-03-31",
-            )
-
-        with self.assertRaisesRegex(timing.TimingError, "on or after"):
-            timing.eligible_label_positions(
-                (0,), ("2020-01-01",), ("2020-01-31",), ("2020-01-30",),
                 origin="2019-12-31", release_cutoff="2020-03-31",
             )
 

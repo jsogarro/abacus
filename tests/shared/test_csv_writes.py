@@ -120,6 +120,20 @@ class CsvWriterTests(OfflineTestCase):
             self.assertFalse((actual_root / "alfred/.writer" / (purpose + ".pending")).exists())
             self.assertEqual(SnapshotStore(actual_root).read(purpose, expectations=fixture.expectations()).snapshot_id, result.snapshot_id)
 
+    def test_staged_snapshot_is_released_before_installed_equal_validation(self):
+        original = writer_module.WriterLease._equal
+        retained = []
+
+        def equal(lease, candidate, expected):
+            frame = sys._getframe(1)
+            retained.append(any(isinstance(value, Snapshot) for value in frame.f_locals.values()))
+            return original(lease, candidate, expected)
+
+        with patch.object(writer_module.WriterLease, "_equal", equal):
+            result = self.publish()
+        self.assertIsInstance(result, Snapshot)
+        self.assertEqual(retained, [False])
+
     def test_model_writer_rechecks_with_companion_coordination_present(self):
         fixture = self.fixture
         fixture.write(self.root)

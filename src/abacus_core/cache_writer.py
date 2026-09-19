@@ -568,6 +568,7 @@ class WriterLease:
         verified = SnapshotStore(stage_path, limits=self._store.limits).read(
             self._purpose, expectations=expected, snapshot_id=candidate.snapshot_id)
         assert isinstance(verified, Snapshot)
+        del verified
         destination = _Reader(self._store.root, self._store.limits).entries(relative, "snapshot")
         if destination is not None:
             result = self._equal(candidate, expected)

@@ -47,6 +47,18 @@ class AlignmentPolicyTests(TestCase):
         self.assertTrue(pd.isna(result.loc[2, "value"]))
         self.assertEqual(result.loc[2, "observed_count"], 0)
 
+    def test_within_period_release_is_aligned_when_month_is_complete(self) -> None:
+        frame = events([[
+            "MICH", "1999-02-01", "1999-02-28", "1999-02-27", 4.2, "1999-02-26"
+        ]])
+        result = alignment.align_monthly(
+            frame, ["1999-01-31", "1999-02-28"],
+            {"MICH": policy("MICH", "M", "passthrough", "calendar_month")})
+        self.assertTrue(bool(result.loc[0, "missing"]))
+        self.assertFalse(bool(result.loc[1, "missing"]))
+        self.assertEqual(result.loc[1, "value"], 4.2)
+        self.assertEqual(result.loc[1, "known_at"], pd.Timestamp("1999-02-27"))
+
     def test_quarterly_last_released_carries_only_released_periods_and_ages(self) -> None:
         frame = events([
             ["GDP", "2020-01-01", "2020-03-31", "2020-04-30", 300, "q1"],

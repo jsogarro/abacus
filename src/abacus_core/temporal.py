@@ -311,7 +311,7 @@ def _utc_index(values: PeriodDates) -> pd.DatetimeIndex:
 
 
 def validate_events(events: pd.DataFrame) -> pd.DataFrame:
-    """Return normalized version records; reject absent timing and ambiguous facts."""
+    """Normalize version records; release time is independent of period end."""
     missing = set(EVENT_COLUMNS) - set(events.columns)
     if missing:
         raise ValueError(f"Missing event fields: {sorted(missing)}")
@@ -323,8 +323,8 @@ def validate_events(events: pd.DataFrame) -> pd.DataFrame:
     frame["value"] = pd.to_numeric(frame["value"], errors="raise")
     if not np.isfinite(frame["value"]).all():
         raise ValueError("Event values must be finite")
-    if (frame.period_start > frame.period_end).any() or (frame.known_at < frame.period_end).any():
-        raise ValueError("Observation intervals must precede their availability")
+    if (frame.period_start > frame.period_end).any():
+        raise ValueError("Observation period start must not follow period end")
     for key in ("series", "version"):
         if frame[key].astype(str).str.strip().eq("").any():
             raise ValueError(f"Empty {key}")
@@ -347,7 +347,8 @@ def validate_tombstone_events(events: pd.DataFrame) -> pd.DataFrame:
     validator requires a state column and permits a missing value only when
     that state is ``missing`` or ``withdrawn``.  It is suitable for views that
     expose an ALFRED withdrawal; ordinary six-column inputs still go through
-    the strict validator above.
+    the finite validator above.  Release time remains independent of period
+    completion; consumers that need completed periods filter by ``period_end``.
     """
     missing = set(TOMBSTONE_COLUMNS) - set(events.columns)
     if missing:
@@ -372,8 +373,8 @@ def validate_tombstone_events(events: pd.DataFrame) -> pd.DataFrame:
         raise ValueError("Missing or withdrawn events require a masked value")
     if not np.isfinite(frame.loc[finite_state, "value"]).all():
         raise ValueError("Finite tombstone event values must be finite")
-    if (frame.period_start > frame.period_end).any() or (frame.known_at < frame.period_end).any():
-        raise ValueError("Tombstone observation intervals must precede their availability")
+    if (frame.period_start > frame.period_end).any():
+        raise ValueError("Tombstone period start must not follow period end")
     for key in ("series", "version"):
         if frame[key].astype(str).str.strip().eq("").any():
             raise ValueError(f"Empty {key}")
@@ -400,6 +401,10 @@ def events_asof(events: pd.DataFrame, origin: DateLike, first: bool = False, *,
                 sidecar: TemporalSidecar[object] | None = None,
                 include_tombstones: bool = False) -> pd.DataFrame:
     """One available version per exact observation interval at this origin.
+
+    Availability is selected by ``known_at``; a released row may still belong
+    to an in-progress economic interval.  Completed-period consumers apply
+    their own ``period_end <= origin`` filter.
 
     A sidecar can refine the finite snapshot after the shared availability
     selector has run. Frames without a sidecar retain the legacy finite-only
@@ -518,7 +523,7 @@ def first_disclosed(events: pd.DataFrame) -> pd.DataFrame:
 
 def history_asof(events: pd.DataFrame, origins: Dates, periods: PeriodDates, series: str, *,
                  sidecar: TemporalSidecar[object] | None = None) -> FloatArray:
-    """[origin, observation-period] values using versions actually available then.
+    """[origin, completed observation-period] values using versions available then.
 
     For target histories pass target_spec['history_events'], whose observation periods
     are economic periods, not forecast origins. Missing periods stay NaN.
@@ -530,6 +535,10 @@ def history_asof(events: pd.DataFrame, origins: Dates, periods: PeriodDates, ser
     periods = _utc_index(periods)
     for row, origin in enumerate(origins):
         snapshot = events_asof(frame, origin, sidecar=selected_sidecar)
+        cutoff = pd.Timestamp(origin)
+        if cutoff.tzinfo is not None:
+            cutoff = cutoff.tz_convert("UTC").tz_localize(None)
+        snapshot = snapshot.loc[snapshot.period_end <= cutoff]
         if snapshot.period_end.duplicated().any():
             raise ValueError("Ambiguous intervals share a period end")
         result[row] = snapshot.set_index("period_end").value.reindex(periods).to_numpy()
@@ -648,8 +657,12 @@ def available_labels(spec: TargetSpec, indices: ArrayLike, cutoff: DateLike) -> 
     if "known_at" not in spec:
         raise ValueError("Target availability metadata is required")
     known = pd.to_datetime(np.asarray(spec["known_at"])[positions], utc=True)
-    selected: PositionArray = positions[np.isfinite(np.asarray(spec["y"])[positions]) & known.notna()
-                   & (known <= pd.to_datetime(cutoff, utc=True))]
+    release_cutoff = pd.to_datetime(cutoff, utc=True)
+    eligible = known.notna() & (known <= release_cutoff)
+    if "period_end" in spec:
+        period_end = pd.to_datetime(np.asarray(spec["period_end"])[positions], utc=True)
+        eligible &= period_end.notna() & (period_end <= release_cutoff)
+    selected: PositionArray = positions[np.isfinite(np.asarray(spec["y"])[positions]) & eligible]
     return selected
 
 
@@ -733,9 +746,8 @@ def validate_temporal_cache(data: TemporalCache) -> None:
                 raise ValueError(f"{name}: finite labels require {key}")
         starts = pd.to_datetime(np.asarray(spec["period_start"])[finite])
         ends = pd.to_datetime(np.asarray(spec["period_end"])[finite])
-        known = pd.to_datetime(np.asarray(spec["known_at"])[finite])
-        if (starts > ends).any() or (known < ends).any():
-            raise ValueError(f"{name}: invalid label interval or availability")
+        if (starts > ends).any():
+            raise ValueError(f"{name}: invalid label interval")
         if (index[finite] >= starts).any():
             raise ValueError(f"{name}: forecast origins must precede actual observation intervals")
         if pd.MultiIndex.from_arrays([starts, ends]).has_duplicates:
@@ -789,7 +801,12 @@ def target_from_history(history: pd.DataFrame, origins: Dates, series: str, lead
 def disclosed_history(spec: TargetSpec, origin: DateLike) -> pd.DataFrame:
     """First-disclosed target values usable for conditioning at this origin."""
     frame = events_asof(spec["history_events"], origin, first=True)
-    return frame.loc[frame.series == spec["series"]].sort_values("period_end")
+    cutoff = pd.Timestamp(origin)
+    if cutoff.tzinfo is not None:
+        cutoff = cutoff.tz_convert("UTC").tz_localize(None)
+    return frame.loc[
+        (frame.series == spec["series"]) & (frame.period_end <= cutoff)
+    ].sort_values("period_end")
 
 
 def target_aux(spec: TargetSpec, origin: DateLike, anchor_k: int, n_lags: int) -> FeatureArray:
@@ -846,15 +863,20 @@ def causal_node_features(events: pd.DataFrame, origins: Dates, names: Sequence[s
     for j, name in enumerate(names):
         source = events.loc[events.series == name]
         for i, origin in enumerate(origins):
+            cutoff = pd.Timestamp(origin)
+            if cutoff.tzinfo is not None:
+                cutoff = cutoff.tz_convert("UTC").tz_localize(None)
             if state_aware:
                 snap = events_asof_state(source, origin, sidecar=selected_sidecar)
                 snap = snap.sort_values("period_end")
+                snap = snap.loc[snap.period_end <= cutoff]
                 if snap.empty or snap.state.iloc[-1] != "finite":
                     result[i, j, 4] = 1.
                     continue
                 snap = snap.loc[snap.state == "finite"]
             else:
                 snap = events_asof(source, origin, sidecar=selected_sidecar)
+                snap = snap.loc[snap.period_end <= cutoff]
                 if snap.empty:
                     result[i, j, 4] = 1.
                     continue

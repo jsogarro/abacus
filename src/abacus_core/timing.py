@@ -542,9 +542,10 @@ def eligible_label_positions(
     Candidates must be explicitly supplied.  Every candidate interval must be
     valid, occur strictly after ``origin``, and be separated from the other
     candidate intervals by a positive date gap.  ``known_at`` is inclusive at
-    ``release_cutoff``.  A late-known label is excluded, while malformed or
-    overlapping candidate intervals are rejected.  The helper never derives a
-    purge from an integer horizon.
+    ``release_cutoff``.  A label is eligible only after its economic interval
+    is complete and its release is known.  A late-known or incomplete label is
+    excluded, while malformed or overlapping candidate intervals are rejected.
+    The helper never derives a purge from an integer horizon.
     """
     positions = _position_tuple(candidate_positions, "candidate", allow_empty=True)
     starts = _timestamp_sequence(label_period_starts, "label_period_starts")
@@ -561,13 +562,10 @@ def eligible_label_positions(
     for position in positions:
         start = starts[position]
         end = ends[position]
-        available = known[position]
         if start > end:
             raise TimingError("label period starts must not follow period ends")
         if start <= origin_timestamp:
             raise TimingError("candidate labels must start strictly after origin")
-        if available < end:
-            raise TimingError("known_at must be on or after the label period end")
         intervals.append((start, end, position))
 
     ordered = sorted(intervals, key=lambda item: (item[0], item[1], item[2]))
@@ -578,5 +576,5 @@ def eligible_label_positions(
     return tuple(
         position
         for position in positions
-        if known[position] <= cutoff_timestamp
+        if known[position] <= cutoff_timestamp and ends[position] <= cutoff_timestamp
     )

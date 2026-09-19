@@ -22,6 +22,7 @@ from unittest.mock import patch
 from abacus_core.series import (
     CompanionSelectionPolicy,
     SeriesConfigError,
+    SeriesContract,
     canonical_config_digest,
     load_series_config,
     selected_companion_series,
@@ -30,6 +31,7 @@ from abacus_core.series import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
+LEGACY_ROOT = ROOT / "resources/history/dm1-v1"
 DIGEST = "6a360d041afab1561dcfd25e159ae856f2e1cab1a4df5c7e0ea8b1a1b196c87e"
 CONFIG_HASHES = {
     "alfred_series.json": "fba3b57245545917162f07ed1090f262cc7cf39121c8cf2c650ac207a3d82663",
@@ -38,8 +40,8 @@ CONFIG_HASHES = {
 
 
 def fixture():
-    registry = json.loads((ROOT / "config/alfred_series.json").read_text(encoding="utf-8"))
-    contract = json.loads((ROOT / "config/macro_data_contract.json").read_text(encoding="utf-8"))
+    registry = json.loads((LEGACY_ROOT / "config/alfred_series.json").read_text(encoding="utf-8"))
+    contract = json.loads((LEGACY_ROOT / "config/macro_data_contract.json").read_text(encoding="utf-8"))
     lines = {name: [] for name in registry["evidence_documents"]}
     for row in registry["series"]:
         for reference in row["evidence"]:
@@ -183,6 +185,75 @@ def edit(registry, contract, path, value):
     return pair["registry"], pair["contract"]
 
 
+def v2_contract(contract, *, publication_lags=None, overlap_pairs=None):
+    result = copy.deepcopy(contract)
+    result["schema"] = "abacus-macro-data-contract-v2"
+    result["publication_lags"] = copy.deepcopy(
+        publication_lags if publication_lags is not None else {
+            "unit": "months",
+            "clock_policy": "synthetic monthly release clock",
+            "series": {"CPIAUCSL": 0, "UNRATE": 2},
+        }
+    )
+    result["construction_overlap_pairs"] = copy.deepcopy(
+        overlap_pairs if overlap_pairs is not None else [["CPIAUCSL", "UNRATE"]]
+    )
+    return result
+
+
+def v3_contract(registry, contract):
+    registry = copy.deepcopy(registry)
+    contract = copy.deepcopy(contract)
+    legacy_cpi = next(row for row in registry["series"] if row["id"] == "CPIAUCSL")
+    nsa_cpi = copy.deepcopy(legacy_cpi)
+    nsa_cpi.update(
+        id="CPIAUCNS",
+        title="Consumer Price Index for All Urban Consumers: All Items in U.S. City Average",
+        seasonal_adjustment="Not Seasonally Adjusted",
+        source_url="https://fred.stlouisfed.org/series/CPIAUCNS",
+        model_deferral_reason=None,
+    )
+    legacy_cpi["model_deferral_reason"] = "Legacy SA CPI is retained for the v1 contract only."
+    registry["series"].append(nsa_cpi)
+    documents = fixture()[2]
+    for reference in nsa_cpi["evidence"]:
+        documents[reference["document"]] += (
+            f"\n{reference['locator']} | CPIAUCNS | exact NSA target evidence"
+        )
+    contract.update(
+        schema="abacus-macro-data-contract-v3",
+        selection={
+            "model_v1": ["CPIAUCNS", "UNRATE"],
+            "cadence_probes": [],
+            "purpose": "Native source-level preview; no target labels or model activation.",
+        },
+        target_policy={
+            "schema": "abacus-target-policy-v2",
+            "source_series": "CPIAUCNS",
+            "role": "target_history",
+            "cadence": "M",
+            "seasonal_adjustment": "Not Seasonally Adjusted",
+            "transformation": "identity",
+            "channels": ["level"],
+            "target_outputs": [],
+            "preview_only": True,
+            "final_primary_target_approved": False,
+            "final_horizon_approved": False,
+            "proposal_1Q_resolved": False,
+            "training_enabled": False,
+            "inference_enabled": False,
+        },
+        source_request={
+            "purpose": "model_v1",
+            "observation_start": "1990-01-01",
+            "observation_end": "2025-12-31",
+            "realtime_start": "1776-07-04",
+            "realtime_end": "9999-12-31",
+        },
+    )
+    return registry, contract, documents
+
+
 class SeriesTests(unittest.TestCase):
     def setUp(self):
         self.registry, self.contract, self.documents = fixture()
@@ -205,7 +276,7 @@ class SeriesTests(unittest.TestCase):
 
     def test_real_declarations_preserve_bytes_digest_candidates_and_selection(self):
         for name, digest in CONFIG_HASHES.items():
-            self.assertEqual(hashlib.sha256((ROOT / "config" / name).read_bytes()).hexdigest(), digest)
+            self.assertEqual(hashlib.sha256((LEGACY_ROOT / "config" / name).read_bytes()).hexdigest(), digest)
         self.assertEqual(canonical_config_digest(self.registry, self.contract), DIGEST)
         self.assertIsNone(self.validate())
         self.assertEqual(len(self.registry["series"]), 38)
@@ -217,6 +288,207 @@ class SeriesTests(unittest.TestCase):
                           for r in selected_series(self.registry, self.contract, "cadence_probes")],
                          [("DCOILWTICO", "D", "mean"), ("ICSA", "W", "sum"),
                           ("GDPC1", "Q", "last_released")])
+
+    def test_active_v3_source_preview_is_distinct_and_activation_gates_remain_closed(self):
+        active_registry, active_contract = load_series_config(ROOT)
+        active_ids = [row["id"] for row in active_registry["series"]]
+        self.assertEqual(len(active_ids), 33)
+        self.assertEqual(active_ids, active_contract["selection"]["model_v1"])
+        self.assertEqual(active_contract["selection"]["cadence_probes"], [])
+        self.assertEqual(active_contract["target_policy"]["source_series"], "CPIAUCNS")
+        self.assertEqual(active_ids[0], "CPIAUCNS")
+        self.assertNotIn("CPIAUCSL", active_ids)
+
+        active_policy = json.loads(
+            (ROOT / "config" / "feature_policy.json").read_text(encoding="utf-8")
+        )
+        self.assertFalse(active_policy["training_approved"])
+        self.assertFalse(active_policy["inference_approved"])
+        for flag in (
+            "final_primary_target_approved", "final_horizon_approved", "proposal_1Q_resolved",
+            "training_enabled", "inference_enabled",
+        ):
+            with self.subTest(flag=flag):
+                self.assertFalse(active_contract["target_policy"][flag])
+
+        legacy_cpi = self.rows["CPIAUCSL"]
+        active_cpi = active_registry["series"][0]
+        self.assertNotEqual((legacy_cpi["id"], legacy_cpi["seasonal_adjustment"]),
+                            (active_cpi["id"], active_cpi["seasonal_adjustment"]))
+        self.assertEqual(legacy_cpi["id"], "CPIAUCSL")
+        self.assertEqual(legacy_cpi["seasonal_adjustment"], "Seasonally Adjusted")
+        self.assertEqual(active_cpi["id"], "CPIAUCNS")
+        self.assertEqual(active_cpi["seasonal_adjustment"], "Not Seasonally Adjusted")
+        self.assertNotEqual(canonical_config_digest(active_registry, active_contract), DIGEST)
+
+    def test_exported_series_contract_keeps_legacy_callable_mapping_construction(self):
+        contract = SeriesContract(schema="abacus-macro-data-contract-v1")
+
+        self.assertIs(type(contract), dict)
+        self.assertEqual(contract, {"schema": "abacus-macro-data-contract-v1"})
+
+    def test_v2_declarations_validate_with_registry_reordering_and_without_mutation(self):
+        registry = copy.deepcopy(self.registry)
+        registry["series"].reverse()
+        contract = v2_contract(self.contract)
+        before = copy.deepcopy((registry, contract))
+
+        self.assertIsNone(self.validate(registry, contract))
+        self.assertEqual((registry, contract), before)
+
+        pending = v2_contract(
+            self.contract,
+            publication_lags={
+                "unit": "months",
+                "clock_policy": "pending policy",
+                "series": {},
+            },
+            overlap_pairs=[],
+        )
+        self.assertIsNone(self.validate(contract=pending))
+
+    def test_v2_publication_lags_reject_noncanonical_values(self):
+        cases = [
+            ("unit", "month"),
+            ("clock_policy", " "),
+            ("series", {"UNKNOWN": 1}),
+            ("series", {"CPIAUCSL": True}),
+            ("series", {"CPIAUCSL": 0.0}),
+            ("series", {"CPIAUCSL": -1}),
+        ]
+        for field, value in cases:
+            with self.subTest(field=field, value=value):
+                contract = v2_contract(self.contract)
+                contract["publication_lags"][field] = value
+                with self.assertRaises(SeriesConfigError):
+                    self.validate(contract=contract)
+
+    def test_v2_overlap_pairs_reject_malformed_unknown_self_reversed_and_duplicate_pairs(self):
+        cases = [
+            "not-a-list",
+            ["CPIAUCSL"],
+            [["CPIAUCSL"]],
+            [["CPIAUCSL", "UNRATE", "INDPRO"]],
+            [["CPIAUCSL", 1]],
+            [["CPIAUCSL", "UNKNOWN"]],
+            [["CPIAUCSL", "CPIAUCSL"]],
+            [["UNRATE", "CPIAUCSL"]],
+            [["CPIAUCSL", "UNRATE"], ["UNRATE", "CPIAUCSL"]],
+            [["CPIAUCSL", "UNRATE"], ["CPIAUCSL", "UNRATE"]],
+        ]
+        for pairs in cases:
+            with self.subTest(pairs=pairs):
+                contract = v2_contract(self.contract, overlap_pairs=pairs)
+                with self.assertRaises(SeriesConfigError):
+                    self.validate(contract=contract)
+
+    def test_v2_envelope_is_closed_and_v1_semantics_and_gates_remain_active(self):
+        self.assertIsNone(self.validate())
+
+        v1_with_declarations = copy.deepcopy(self.contract)
+        v1_with_declarations["publication_lags"] = v2_contract(self.contract)["publication_lags"]
+        v1_with_declarations["construction_overlap_pairs"] = []
+        with self.assertRaises(SeriesConfigError):
+            self.validate(contract=v1_with_declarations)
+
+        v2_without_declarations = copy.deepcopy(self.contract)
+        v2_without_declarations["schema"] = "abacus-macro-data-contract-v2"
+        with self.assertRaises(SeriesConfigError):
+            self.validate(contract=v2_without_declarations)
+
+        for field in (
+            "final_primary_target_approved", "final_horizon_approved", "proposal_1Q_resolved",
+            "training_enabled", "inference_enabled",
+        ):
+            with self.subTest(field=field):
+                contract = v2_contract(self.contract)
+                contract["target_policy"][field] = True
+                with self.assertRaises(SeriesConfigError):
+                    self.validate(contract=contract)
+
+    def test_v2_declarations_change_digest_and_round_trip_through_loader(self):
+        contract = v2_contract(self.contract)
+        digest = canonical_config_digest(self.registry, contract)
+        variants = [
+            v2_contract(
+                self.contract,
+                publication_lags={
+                    "unit": "months",
+                    "clock_policy": "different synthetic clock",
+                    "series": {"CPIAUCSL": 0, "UNRATE": 2},
+                },
+            ),
+            v2_contract(
+                self.contract,
+                publication_lags={
+                    "unit": "months",
+                    "clock_policy": "synthetic monthly release clock",
+                    "series": {"CPIAUCSL": 1, "UNRATE": 2},
+                },
+            ),
+            v2_contract(self.contract, overlap_pairs=[["CPIAUCSL", "INDPRO"]]),
+        ]
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.assertNotEqual(canonical_config_digest(self.registry, variant), digest)
+
+        with tempfile.TemporaryDirectory(prefix="abacus-series-v2-") as directory:
+            root = Path(directory)
+            write_resources(root, self.registry, contract)
+            self.assertEqual(
+                load_series_config(root, evidence_documents=self.documents),
+                (self.registry, contract),
+            )
+
+    def test_v3_source_preview_contract_is_closed_and_preserves_exact_nsa_target(self):
+        registry, contract, documents = v3_contract(self.registry, self.contract)
+        before = copy.deepcopy((registry, contract, documents))
+        self.assertIsNone(validate_series_config(registry, contract, evidence_documents=documents))
+        self.assertEqual([row["id"] for row in selected_series(registry, contract)], ["CPIAUCNS", "UNRATE"])
+        self.assertEqual((registry, contract, documents), before)
+        changed = copy.deepcopy(contract)
+        changed["source_request"]["observation_end"] = "2025-12-30"
+        self.assertNotEqual(canonical_config_digest(registry, contract),
+                            canonical_config_digest(registry, changed))
+        no_probes = copy.deepcopy(contract)
+        no_probes["selection"]["cadence_probes"] = []
+        self.assertIsNone(validate_series_config(registry, no_probes, evidence_documents=documents))
+
+    def test_v3_rejects_legacy_target_fields_and_unapproved_request_or_identity_changes(self):
+        registry, contract, documents = v3_contract(self.registry, self.contract)
+        cases = [
+            (("source_request", "observation_end"), "2024-12-31"),
+            (("target_policy", "source_series"), "CPIAUCSL"),
+            (("target_policy", "seasonal_adjustment"), "Seasonally Adjusted"),
+            (("target_policy", "target_outputs"), [{"id": "CPIAUCNS_yoy_fraction"}]),
+            (("target_policy", "training_enabled"), True),
+            (("target_policy", "inference_enabled"), True),
+        ]
+        for path, value in cases:
+            with self.subTest(path=path, value=value):
+                edited = copy.deepcopy(contract)
+                target = edited
+                for component in path[:-1]:
+                    target = target[component]
+                target[path[-1]] = value
+                with self.assertRaises(SeriesConfigError):
+                    validate_series_config(registry, edited, evidence_documents=documents)
+        extra = copy.deepcopy(contract)
+        extra["source_request"]["approved_range"] = True
+        with self.assertRaises(SeriesConfigError):
+            validate_series_config(registry, extra, evidence_documents=documents)
+
+    def test_v1_and_v2_do_not_accept_v3_source_request_fields(self):
+        with self.assertRaises(SeriesConfigError):
+            validate_series_config(
+                self.registry,
+                {**copy.deepcopy(self.contract), "source_request": {}},
+                evidence_documents=self.documents,
+            )
+        v2 = v2_contract(self.contract)
+        v2["source_request"] = {}
+        with self.assertRaises(SeriesConfigError):
+            validate_series_config(self.registry, v2, evidence_documents=self.documents)
 
     def test_validation_digest_and_selection_preserve_values_types_and_aliases(self):
         before = copy.deepcopy((self.registry, self.contract, self.documents))
@@ -519,8 +791,9 @@ class SeriesTests(unittest.TestCase):
         self.assertIs(wrapper.SeriesConfigError, SeriesConfigError)
         self.assertIs(wrapper.canonical_config_digest, canonical_config_digest)
         self.assertIs(wrapper.selected_series, selected_series)
-        self.assertEqual(wrapper.load_series_config(), (self.registry, self.contract))
-        self.assertIsNone(wrapper.validate_series_config(self.registry, self.contract))
+        active = load_series_config(ROOT)
+        self.assertEqual(wrapper.load_series_config(), active)
+        self.assertIsNone(wrapper.validate_series_config(*active, project_root=ROOT))
         with patch.object(Path, "resolve", side_effect=AssertionError("discovery")):
             wrapper.validate_series_config(self.registry, self.contract, evidence_documents=self.documents)
 

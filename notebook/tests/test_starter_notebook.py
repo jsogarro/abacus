@@ -30,9 +30,10 @@ class StarterNotebookTest(unittest.TestCase):
                 timeout=30,
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertIn("Rows: 420", result.stdout)
-        self.assertIn("Columns: 76", result.stdout)
-        self.assertIn("master_features_model-v1-monthly-provisional-v1.csv", result.stdout)
+        self.assertIn("Rows: 432", result.stdout)
+        self.assertIn("Columns: 464", result.stdout)
+        self.assertIn("Source level channels: 33", result.stdout)
+        self.assertIn("master_features_source-preview-v5-monthly-native-level-v1.csv", result.stdout)
 
     def test_loader_from_project_and_notebook_directories_matches_csv(self):
         code = r'''
@@ -51,19 +52,51 @@ def read_only_import(name, *args, **kwargs):
 builtins.__import__ = read_only_import
 
 document = json.loads(Path(sys.argv[1]).read_text())
-assert len(document["cells"]) == 6
-assert sum(cell["cell_type"] == "code" for cell in document["cells"]) == 5
-assert "".join(document["cells"][-2]["source"]).strip() == "master_features_df.head()"
-assert "".join(document["cells"][-1]["source"]).strip() == "master_features_df.tail()"
+cells = document["cells"]
+code_sources = [
+    "".join(cell["source"])
+    for cell in cells
+    if cell["cell_type"] == "code"
+]
+preview_sources = [source.strip() for source in code_sources]
+assert "master_features_df.head()" in preview_sources
+assert "master_features_df.tail()" in preview_sources
+assert any("master_features_df = pd.read_csv(features_path" in source for source in code_sources)
+assert any(
+    "adfuller" in source
+    and "kpss" in source
+    and "CPIAUCNS__level__value" in source
+    for source in code_sources
+)
+assert any(
+    "plt.plot" in source
+    and "CPIAUCNS__level__value" in source
+    and "* 100" not in source
+    for source in code_sources
+)
+assert any(
+    "source-preview feature CSV" in "".join(cell["source"])
+    and "does not materialize or revalidate" in "".join(cell["source"])
+    for cell in cells
+    if cell["cell_type"] == "markdown"
+)
 namespace = {"__name__": "__main__", "display": lambda value: None}
-for cell in document["cells"]:
+for cell in cells:
     if cell["cell_type"] == "code":
         exec(compile("".join(cell["source"]), "<starter cell>", "exec"), namespace)
 features = namespace["master_features_df"]
 pd.testing.assert_frame_equal(features, pd.read_csv(namespace["features_path"], float_precision="round_trip"))
-assert features.shape == (420, 76)
+assert features.shape == (432, 464)
 assert features.head().iloc[0]["origin"] == "1990-01-31"
-assert features.tail().iloc[-1]["origin"] == "2024-12-31"
+assert features.tail().iloc[-1]["origin"] == "2025-12-31"
+assert features["policy_id"].unique().tolist() == ["source-preview-v5-monthly-native-level-v1"]
+level_value_columns = [column for column in features.columns if column.endswith("__level__value")]
+level_missing_columns = [column for column in features.columns if column.endswith("__level__missing")]
+assert len(level_value_columns) == 33
+assert level_missing_columns == [column.replace("__level__value", "__level__missing") for column in level_value_columns]
+assert "CPIAUCNS__level__value" in features.columns
+assert "CPIAUCNS__level__missing" in features.columns
+assert not any("__mom__" in column or "__yoy__" in column for column in features.columns)
 '''
         for directory in (ROOT, ROOT / "notebook"):
             with self.subTest(directory=directory):

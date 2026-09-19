@@ -1095,8 +1095,16 @@ def _origins(values: Sequence[DateLike]) -> tuple[pd.Timestamp, ...]:
 
 
 def _source_frame(
-    source: SourceSnapshotV1, series: str, *, origin: pd.Timestamp
+    source: SourceSnapshotV1,
+    series: str,
+    *,
+    origin: pd.Timestamp,
+    selected_frame: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
+    if selected_frame is not None:
+        return selected_frame.loc[
+            selected_frame["series"].astype(str) == series, list(EVENT_COLUMNS)
+        ].reset_index(drop=True)
     frame = source.events
     if "state" in frame.columns:
         try:
@@ -1290,12 +1298,19 @@ def derive_master_events(sources: Sequence[SourceSnapshotV1]) -> pd.DataFrame:
 
 
 def _latest_completed_state(
-    source: SourceSnapshotV1, series: str, origin: pd.Timestamp
+    source: SourceSnapshotV1,
+    series: str,
+    origin: pd.Timestamp,
+    *,
+    selected_state: pd.DataFrame | None = None,
 ) -> pd.Series[float] | None:
-    try:
-        snapshot = events_asof_state(source.events, origin)
-    except (TypeError, ValueError):
-        raise DerivedContractError("Feature temporal selection failed.") from None
+    if selected_state is None:
+        try:
+            snapshot = events_asof_state(source.events, origin)
+        except (TypeError, ValueError):
+            raise DerivedContractError("Feature temporal selection failed.") from None
+    else:
+        snapshot = selected_state
     candidates = snapshot.loc[
         (snapshot["series"].astype(str) == series)
         & (snapshot["period_end"] <= origin)
@@ -1359,9 +1374,14 @@ def _level_record(
     source: SourceSnapshotV1,
     item: FeatureSeriesPolicyV1,
     origin: pd.Timestamp,
+    *,
+    selected_frame: pd.DataFrame | None = None,
+    selected_state: pd.DataFrame | None = None,
 ) -> dict[str, object]:
     if item.period_selection == "latest_available" and item.native_cadence == "M":
-        latest = _latest_completed_state(source, item.series, origin)
+        latest = _latest_completed_state(
+            source, item.series, origin, selected_state=selected_state
+        )
         if latest is None or str(latest["state"]) != "finite":
             return _missing_level_record(source, item, origin, latest)
         period_start = _period_date(latest["period_start"], "feature period start")
@@ -1383,7 +1403,9 @@ def _level_record(
             observed_span_days=(pd.Timestamp(period_end) - pd.Timestamp(period_start)).days + 1,
             coverage="observed_count_and_span_not_assumed_completeness",
         )
-    frame = _source_frame(source, item.series, origin=origin)
+    frame = _source_frame(
+        source, item.series, origin=origin, selected_frame=selected_frame
+    )
     try:
         aligned = align_monthly(frame, [origin], {item.series: item.alignment()})
     except (TypeError, ValueError):
@@ -1465,8 +1487,13 @@ def _change_record(
     item: FeatureSeriesPolicyV1,
     origin: pd.Timestamp,
     kind: Literal["mom", "yoy"],
+    *,
+    selected_frame: pd.DataFrame | None = None,
+    selected_state: pd.DataFrame | None = None,
 ) -> dict[str, object]:
-    frame = _source_frame(source, item.series, origin=origin)
+    frame = _source_frame(
+        source, item.series, origin=origin, selected_frame=selected_frame
+    )
     transform_policy = TransformationPolicy(
         series=item.series,
         monthly_level=f"{item.series}__level",
@@ -1479,7 +1506,9 @@ def _change_record(
     latest_state: pd.Series[float] | None = None
     target_period_end = origin
     if item.period_selection == "latest_available":
-        latest_state = _latest_completed_state(source, item.series, origin)
+        latest_state = _latest_completed_state(
+            source, item.series, origin, selected_state=selected_state
+        )
         if latest_state is None:
             return _missing_change_record(source, item, origin, kind)
         if str(latest_state["state"]) != "finite":
@@ -1558,26 +1587,72 @@ def _feature_row(
     sources: Sequence[SourceSnapshotV1],
     policy: FeaturePolicyV1,
     origin: pd.Timestamp,
+    *,
+    selected_sources: Mapping[str, SourceSnapshotV1] | None = None,
 ) -> dict[str, object]:
     # The lookup below is by declared series metadata, so no event table is
     # joined to another master table during reconstruction.
-    selected: dict[str, SourceSnapshotV1] = {}
+    selected = selected_sources
+    if selected is None:
+        selected = {}
+        for item in policy.series:
+            matches = [
+                source
+                for source in _validated_sources(sources)
+                if item.series in source.metadata
+            ]
+            if len(matches) != 1:
+                raise DerivedContractError("Feature policy series has no unique source snapshot.")
+            selected[item.series] = matches[0]
+    source_items: dict[tuple[str, str], list[FeatureSeriesPolicyV1]] = {}
     for item in policy.series:
-        matches = [source for source in _validated_sources(sources) if item.series in source.metadata]
-        if len(matches) != 1:
-            raise DerivedContractError("Feature policy series has no unique source snapshot.")
-        selected[item.series] = matches[0]
+        source = selected[item.series]
+        source_items.setdefault((source.source, source.snapshot_id), []).append(item)
+    source_views: dict[
+        tuple[str, str], tuple[pd.DataFrame, pd.DataFrame | None]
+    ] = {}
+    for key, items in source_items.items():
+        source = selected[items[0].series]
+        try:
+            events = source.events
+            needs_state = "state" in events.columns or any(
+                item.period_selection == "latest_available" for item in items
+            )
+            state = events_asof_state(events, origin) if needs_state else None
+        except (TypeError, ValueError):
+            raise DerivedContractError("Feature temporal selection failed.") from None
+        if state is None:
+            selected_frame = events
+        else:
+            selected_frame = state.loc[
+                state["state"].eq("finite"), list(EVENT_COLUMNS)
+            ].copy(deep=True)
+        source_views[key] = (selected_frame, state)
     row: dict[str, object] = {"origin": origin.date().isoformat(), "policy_id": policy.policy_id}
     for item in policy.series:
         source = selected[item.series]
+        selected_frame, selected_state = source_views[(source.source, source.snapshot_id)]
         if item.include_level:
-            values = _level_record(source, item, origin)
+            values = _level_record(
+                source,
+                item,
+                origin,
+                selected_frame=selected_frame,
+                selected_state=selected_state,
+            )
             for name, value in zip(_level_column_names(item.series), values.values(), strict=True):
                 row[name] = value
         for kind, included in (("mom", item.include_mom), ("yoy", item.include_yoy)):
             if included:
                 kind_value = cast(Literal["mom", "yoy"], kind)
-                values = _change_record(source, item, origin, kind_value)
+                values = _change_record(
+                    source,
+                    item,
+                    origin,
+                    kind_value,
+                    selected_frame=selected_frame,
+                    selected_state=selected_state,
+                )
                 for name, value in zip(_change_column_names(item.series, kind_value), values.values(), strict=True):
                     row[name] = value
     return row
@@ -1592,8 +1667,22 @@ def derive_master_features(
 
     if not isinstance(policy, FeaturePolicyV1):
         raise DerivedContractError("Feature policy must be a typed policy.")
+    checked = _validated_sources(sources)
+    selected = _sources_for_policy(checked, policy)
+    selected_sources = {
+        item.series: next(source for source in selected if item.series in source.metadata)
+        for item in policy.series
+    }
     origin_values = _origins(origins)
-    rows = [_feature_row(sources, policy, origin) for origin in origin_values]
+    rows = [
+        _feature_row(
+            checked,
+            policy,
+            origin,
+            selected_sources=selected_sources,
+        )
+        for origin in origin_values
+    ]
     columns = tuple(item.name for item in _feature_column_specs(policy))
     if any(tuple(row) != columns for row in rows):
         raise DerivedContractError("Feature row columns do not match policy.")

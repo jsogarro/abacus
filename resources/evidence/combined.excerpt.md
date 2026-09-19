@@ -36,18 +36,8 @@ For **headline CPI N**, compare released pump prices against the history baselin
 
 | Family | Inventory and classification | Conditional priority and evidence boundary |
 | --- | --- | --- |
-<!-- Original source resumes at line 194. -->
-| RF2 | Category retail sales/goods PCE; category CPI; DPI, wage income/payrolls, claims | P1 small public F demand block; labor variants P2 or substitutes. Category and exposure matching matter; mechanism/aggregate evidence exceeds direct firm-F evidence. R8–R10; D09–D12. |
 <!-- Original source resumes at line 196. -->
 | RF4 | Merchant cards, scanner/POS purchases, mobile visits/device activity, search, satellite parking, external web/app traffic | P1 licensed N cards and matched activity; conditional search comparison; P2 satellite/web. Observed target-quarter activity is N. Product coverage and samples differ; manufacturer data do not cover total retailer revenue. R4–R6/R13; D23/D27–D30/D33–D34/D40. |
-<!-- Original source resumes at line 200. -->
-| CF0 | Own inflation, CPI components, median/trimmed/sticky inflation, learned distributions/weights; calendar/release metadata | Baseline/history, not external. P1 seasonal-naive/AR and a feasible trend/UCSV comparator plus compact lagged components; P2 robust-core history; learned weights reserve and fitted within folds. C4/C8/C11–C12; D01–D02/D56. |
-| CF1 | Pump gasoline, WTI/Brent; optional natural gas/electricity/food commodities | P1 headline N gasoline; test oil separately/incrementally. Medium-horizon/core use lower priority; unqualified other energy/food feeds reserve. C1/C6; D04–D05. |
-| CF2 | Professional SPF/Blue Chip/Livingston; household MICH/SCE; BIE own costs; SoFIE CPI expectations | P1 matched professional F benchmark/input; P2 household/BIE comparison on supported samples. BIE has one-year CPI evaluation despite measuring own costs; SoFIE remains reserve. Survey target/horizon and access differ. I02/I04; D17–D20. |
-<!-- Original source resumes at line 204. -->
-| CF4 | Activity factors/CFNAI; unemployment/gap/duration; payrolls/hours/IP/utilization/starts | P1 one compact F activity/slack alternative; larger factor block P2. Revised NAIRU cannot be interpolated backward. Historical data-rich evidence does not isolate each member. C3–C5; D06–D07/D11/D13/D45/D50. |
-| CF5 | PPI/import prices/dollar; wages/ECI/ULC/Atlanta/Indeed; survey prices; labor vacancies/quits | P2 component/cost comparisons; alternative wages and tightness reserve. Core-PCE/system or foreign evidence is indirect. Unknown series/products excluded from ready registry. C5–C6/C8–C9; D03/D16/D41/D48–D49/D55. |
-| CF6 | GSCPI; BDI/Cass; financial conditions/EBP; yields/policy/breakevens; money/debt | Reserve, with focused GSCPI shorter-sample P2 option. Mechanisms are not forecast ablations; overlapping composites and components are not independent corroboration. C3/C9; D14–D15/D26/D42/D47/D52/D54. |
 <!-- Original source resumes at line 208. -->
 
 ## Appendix C. Original ranking entries mapped
@@ -58,14 +48,9 @@ A and B refer to the earlier revenue and CPI candidate rankings. KR, KC and H re
 | --- | --- | --- | --- |
 | A1 cards | RF4 merged N; public aggregates RF2 conditional | A16 starts | RF3 merged, exposure-specific |
 | A2 search | RF4 retained conditional | A17 analyst revisions | RF5 benchmark/reserve; thesis found, revenue-support claim rejected |
-| A3 DPI | RF2 retained, tier/frequency corrected | A18 SLOOS | RF3 merged, conditional |
-<!-- Original source resumes at line 219. -->
-| A5 payrolls | RF2 merged, P2 alternative | A20 CPI | RF2 merged price block |
 <!-- Original source resumes at line 221. -->
 | A7 satellite | RF4 retained N, Tobin's q attribution corrected | A22 EPU | RF3 reserve |
 | A8 scanner | RF4 retained conditional | A23 mobile visits | RF4 merged N |
-<!-- Original source resumes at line 226. -->
-| A12 claims | RF2 merged P2 alternative | A27 port imports | RF6 reserve |
 <!-- Original source resumes at line 230. -->
 
 | Revenue rank entry | Combined family and disposition | Revenue rank entry | Combined family and disposition |
@@ -76,46 +61,11 @@ A and B refer to the earlier revenue and CPI candidate rankings. KR, KC and H re
 | KR4 search | RF4 retained conditional | KR17 promotions | RF1/RF5 known plans, conditional |
 | KR5 cards | RF4 retained N | KR18 employment/claims | RF2 merged P2 |
 | KR6 device visits | RF4 retained N | KR19 housing | RF3 merged |
-<!-- Original source resumes at line 241. -->
-| KR9 category demand | RF2 retained | KR22 SG&A/investment | RF1 merged operations |
-| KR10 category CPI | RF2 retained | KR23 energy | RF6 exposure-specific |
-| KR11 income | RF2 retained | KR24 peers | RF5 reserve |
 <!-- Original source resumes at line 246. -->
 
-| Original CPI entry | Combined family and disposition | Original CPI entry | Combined family and disposition |
-| --- | --- | --- | --- |
-| B1 surveys/BIE | CF2 split professional P1 and qualified own-cost comparison | B16 ISM prices | CF5 reserve/component test |
-| B2 household surveys | CF2 P2 | B17 Atlanta wages | CF5 reserve |
-| B3 rents | CF3 retained conditional | B18 ULC/ECI/AHE | CF5 merged P2/component |
-| B4 macro factors | CF4 retained P2 | B19 curve | CF6 reserve |
-| B5 crude oil | CF1 retained short-headline | B20 duration slack | CF4 reserve alternative |
-| B6 slack | CF4 retained comparator | B21 commodities | CF1 food reserve; CF5 PPI merged |
-| B7 PPI | CF5 retained conditional, ID corrected | B22 NFCI | CF6 reserve |
-| B8 breakevens | CF6 reserve | B23 search | CF7 reserve; online-price attribution rejected |
-| B9 imports/dollar | CF5 merged | B24 SoFIE | CF2 reserve, short sample |
-| B10 GSCPI | CF6 conditional P2 | B25 news | CF7 reserve |
-| B11 activity | CF4 merged | B26 BDI | CF6 reserve/overlap |
-| B12 online prices | CF7 retained conditional N | B27 Cass | CF6 reserve |
-| B13 EBP | CF6 reserve | B28 Indeed wages | CF5 reserve |
-| B14 money/debt | CF6 reserve | B29 cards | CF7 reserve demand control |
-| B15 scanner | CF7 retained conditional N | CPI gap histories | CF0 baseline/history |
+<!-- Original source resumes at line 264. -->
 
-| CPI/history rank entry | Combined family and disposition | CPI/history rank entry | Combined family and disposition |
-| --- | --- | --- | --- |
-| KC1 gasoline | CF1 retained P1 N | KC15 household expectations | CF2 P2 |
-| KC2 professional expectations | CF2 retained P1 | KC16 yields/policy | CF6 reserve |
-| KC3 crude | CF1 merged | KC17 breakeven | CF6 reserve |
-| KC4 rents | CF3 retained conditional | KC18 food commodities | CF1 reserve |
-| KC5 activity factor | CF4 retained | KC19 IP/utilization | CF4 merged alternatives |
-| KC6 slack | CF4 retained comparator | KC20 tightness | CF5 reserve |
-| KC7 PPI | CF5 retained conditional | KC21 online/scanner/used-car | CF7 split conditional N/reserve |
-| KC8 payrolls/hours | CF4 merged alternatives | KC22 money/financial conditions | CF6 reserve |
-| KC9 wages | CF5 retained component comparison | H1 own inflation | CF0 baseline |
-| KC10 survey prices | CF5 conditional/reserve | H2 components | CF0 history |
-| KC11 supply/GSCPI | CF6 conditional P2 | H3 median/trimmed | CF0 history |
-| KC12 housing/vacancies | CF3 merged | H4 learned weights | CF0 research reserve |
-| KC13 imports | CF5 merged | H5 calendar/release metadata | CF0 baseline controls |
-| KC14 dollar | CF5 merged | CPI gap fiscal/global | CF7 unresolved research reserve |
+<!-- Original source resumes at line 281. -->
 
 ## Appendix D. Canonical citation and data ledgers
 
@@ -129,23 +79,7 @@ K refers to the companion source matrix or release contract of the KR/KC ranking
 
 | ID / mappings | Official citation / identifiers | Verified metadata and disposition; remaining gap |
 | --- | --- | --- |
-| D01 K; A20; B target | [CPIAUCSL](https://fred.stlouisfed.org/series/CPIAUCSL), [CPILFESL](https://fred.stlouisfed.org/series/CPILFESL) | Monthly SA headline and all-items-less-food-energy index levels. Retain targets/lagged history; specify MoM versus YoY. First usable vintage/complete historical calendar not audited. |
-| D02 K; A19; B3 | [CUSR0000SAH1](https://fred.stlouisfed.org/series/CUSR0000SAH1), [CUSR0000SETB01](https://fred.stlouisfed.org/series/CUSR0000SETB01), [CUSR0000SEHA](https://fred.stlouisfed.org/series/CUSR0000SEHA), [CPIAPPSL](https://fred.stlouisfed.org/series/CPIAPPSL), [CUSR0000SEHE](https://fred.stlouisfed.org/series/CUSR0000SEHE), [CUSR0000SAF11](https://fred.stlouisfed.org/series/CUSR0000SAF11) | Monthly SA shelter, gasoline, rent of primary residence, apparel, fuel oil/other fuels, food-at-home respectively. Components released with CPI; require lags for unreleased aggregate prediction. Retail deflators are not firm-level item prices/promotions. |
-| D03 K; B7/B21 | [PPIACO](https://fred.stlouisfed.org/series/PPIACO), [PPIFIS](https://fred.stlouisfed.org/series/PPIFIS), [WPUFD49207](https://fred.stlouisfed.org/series/WPUFD49207), [WPUFD49116](https://fred.stlouisfed.org/series/WPUFD49116), [BLS classification](https://www.bls.gov/ppi/fd-id/ppi-final-demand-intermediate-demand-aggregation-indexes-by-title-and-series-id.htm) | Monthly all commodities, final demand, finished goods, and final demand less foods/energy/trade services. Correct mislabelled third identifier. PPIACO and WPU series NSA; PPIFIS SA. Release ordering and vintage availability unresolved by origin; no generic same-month lead assumed. |
-| D04 K; A6; B5 | [DCOILWTICO](https://fred.stlouisfed.org/series/DCOILWTICO), [MCOILWTICO](https://fred.stlouisfed.org/series/MCOILWTICO), [WTISPLC](https://fred.stlouisfed.org/series/WTISPLC), [DCOILBRENTEU](https://fred.stlouisfed.org/series/DCOILBRENTEU) | Daily WTI/Brent and monthly WTI variants, dollars/barrel. Retain energy candidates; observation date is not release time. Avoid unconditional logs of WTI. Monthly variant definitions must be fixed rather than spliced casually; complete history/vintages not extracted. |
-| D05 K; A6; CPI energy proposal | [GASREGW](https://fred.stlouisfed.org/series/GASREGW), [GASREGM](https://fred.stlouisfed.org/series/GASREGM) | Weekly Monday regular gasoline, dollars/gallon NSA; GASREGM monthly end-of-period. Public candidate; archive publication timing and choose aggregation deliberately. Vintage coverage unknown. |
-<!-- Original source resumes at line 454. -->
-| D07 K; B activity | [CFNAI](https://fred.stlouisfed.org/series/CFNAI) | Monthly Chicago activity index; can be negative. Retain levels/differences, not log/growth transform. Revised composite; origin-vintage support not established. |
-<!-- Original source resumes at line 456. -->
-| D09 K; A3 | [DSPIC96](https://fred.stlouisfed.org/series/DSPIC96), [A067RO1Q156NBEA](https://fred.stlouisfed.org/series/A067RO1Q156NBEA), [PCE](https://fred.stlouisfed.org/series/PCE) | Monthly real DPI (chained 2017 dollars SAAR), quarterly YoY real-DPI change, monthly nominal PCE SAAR. Income is revised, so “available macro” is not first-release history. Annual rates are not monthly totals; no finding that DPI is revision-proof or reliably strongest exogenous predictor. |
-| D10 K; A10 sector analogue | [RSAFS](https://fred.stlouisfed.org/series/RSAFS), [RETAILSMNSA](https://fred.stlouisfed.org/series/RETAILSMNSA), [Census category tables](https://www.census.gov/retail/marts/www/timeseries.html), [archives](https://www.census.gov/retail/data.html) | Monthly advance retail/food-services SA and retailers sales NSA are distinct releases/coverage. Category file discovery verified; precise sector codes, classification bridges, historical original releases and fiscal weights remain unresolved. Aggregate retail is a covariate/analogue, not firm ground truth. |
-| D11 K; A5; B6/B11 | [PAYEMS](https://fred.stlouisfed.org/series/PAYEMS), [USTRADE](https://fred.stlouisfed.org/series/USTRADE), [UNRATE](https://fred.stlouisfed.org/series/UNRATE), [U6RATE](https://fred.stlouisfed.org/series/U6RATE), [CES0500000003](https://fred.stlouisfed.org/series/CES0500000003) | Monthly total nonfarm/retail payrolls, unemployment/U6, private average hourly earnings. USTRADE source CES4200000001. Retain conditional labor block with release-specific revisions/benchmarks; distinct series coverage and vintages not assumed identical. |
-| D12 K; A12 | [ICSA](https://fred.stlouisfed.org/series/ICSA), [IC4WSA](https://fred.stlouisfed.org/series/IC4WSA) | Weekly claims and four-week moving average, SA. Aggregating only released weeks yields partial-quarter features; week-end labels alone are insufficient. History/vintage extraction unresolved. |
-| D13 K; A16; B11 | [INDPRO](https://fred.stlouisfed.org/series/INDPRO), [TCU](https://fred.stlouisfed.org/series/TCU), [HOUST](https://fred.stlouisfed.org/series/HOUST), [HOUST1F](https://fred.stlouisfed.org/series/HOUST1F) | Monthly production index/capacity percent, total/single-family starts SAAR. Revised public data; no contemporaneous lead automatically implied. JCHS LIRA is a separately named A16 adjunct: exact release series/access/vintages not audited, do not retain as ready feed. |
-| D14 K; A13/A30; B14 | [FEDFUNDS](https://fred.stlouisfed.org/series/FEDFUNDS), [M2SL](https://fred.stlouisfed.org/series/M2SL), [M2REAL](https://fred.stlouisfed.org/series/M2REAL), [TOTALSL](https://fred.stlouisfed.org/series/TOTALSL), [REVOLSL](https://fred.stlouisfed.org/series/REVOLSL), [GFDEBTN](https://fred.stlouisfed.org/series/GFDEBTN) | Monthly rate, nominal/real money, total/revolving credit; debt GFDEBTN quarterly. Rate levels/pp changes; money/credit growth conditional. M2REAL embeds a deflator and revisions. Do not describe money/debt ratio as entirely monthly without an availability-aware quarterly join. Exact definitional-break treatment remains open. |
-| D15 K; A15; B8/B19 | [T10Y3M](https://fred.stlouisfed.org/series/T10Y3M), [T10Y2Y](https://fred.stlouisfed.org/series/T10Y2Y), [T10YIE](https://fred.stlouisfed.org/series/T10YIE), [T5YIE](https://fred.stlouisfed.org/series/T5YIE), [T5YIFR](https://fred.stlouisfed.org/series/T5YIFR) | Daily spreads/breakevens, percent. Long tenors and liquidity/risk premia differ from 1–12 month CPI forecasts. Use pre-origin published values and pp changes; negative spreads invalidate unconditional log/growth. Claim “only daily free market expectation” is unjustified exclusivity. |
-| D16 K; B9 | [DTWEXBGS](https://fred.stlouisfed.org/series/DTWEXBGS), [IR](https://fred.stlouisfed.org/series/IR); attempted IREXFDFDS | Daily nominal broad dollar, monthly NSA all-commodity import prices. H.10 observation frequency is not dissemination frequency. `IREXFDFDS` open failed and exact identifier search did not verify it: unresolved, do not implement or silently substitute. |
-| D17 K; A14; B2 | [UMCSENT](https://fred.stlouisfed.org/series/UMCSENT), [MICH](https://fred.stlouisfed.org/series/MICH), [CSCICP03USM665S](https://fred.stlouisfed.org/series/CSCICP03USM665S) | Monthly sentiment, inflation expectation, OECD amplitude-adjusted confidence. UMCSENT explicitly delayed one month on FRED; earlier history points to UMCSENT1 (not separately opened). MICH is not both one-year and five-year series under the same ID. MICH-specific lag/history and NY Fed SCE detailed file/horizon not independently qualified. OECD confidence is not raw Conference Board CCI; CCI license/history unverified. |
+<!-- Original source resumes at line 465. -->
 | D18 K; B1 | [Philadelphia SPF CPI files](https://www.philadelphiafed.org/surveys-and-data/cpi-spf) | Quarterly survey, public CPI files with release/history documentation. Carry from publication, align forecast target/horizon. CPI-specific earliest complete forecast/vintage interval not extracted. Blue Chip exact product/subscription history unresolved; cannot certify all B1 alternatives free. |
 <!-- Original source resumes at line 469. -->
 | D22 K; A10/A29 | [S&P/WRDS](https://wrds-www.wharton.upenn.edu/documents/2180/WRDS_SP_Webinar_Feb_002.pdf) | Official product slides explicitly say North America quarterly income-statement revisions overwrite values; Snapshot retains iterations with effective/thru delivery dates. Retain conditional licensed route; ordinary quarterly + rdq is not PIT. Exact saleq/revtq/invtq/cogsq/oancfy/fiscal-field dictionary and CRSP contract not acquired. Snapshot delivery dates are not first public release timestamps. |
@@ -155,12 +89,6 @@ K refers to the companion source matrix or release contract of the KR/KC ranking
 | D26 K; B10/B26 | [GSCPI](https://www.newyorkfed.org/research/policy/gscpi), [2022 introduction](https://libertystreeteconomics.newyorkfed.org/2022/01/a-new-barometer-of-global-supply-chain-pressures/) | Public monthly composite introduced 2022 with backfilled 1997 history; source components have differing availability/imputation. Retain conditional shorter real-time or labelled retrospective test. Neither public component rights nor full early vintages follow from public composite. |
 <!-- Original source resumes at line 488. -->
 | D41 A24/B16 | [FRED ISM removal](https://news.research.stlouisfed.org/2016/06/institute-for-supply-management-data-to-be-removed-from-fred/), [LEI component description](https://www.conference-board.org/data/bci/index.cfm?id=2160), [AMTMNO](https://fred.stlouisfed.org/series/AMTMNO) | All 22 ISM series removed June 24, 2016; NAPMPI/NAPMPRI failed, no live FRED choice. LEI page verifies monthly ISM new-orders diffusion construct only. AMTMNO monthly manufacturers' hard-dollar orders is different, later data. ISM licensed current/historical products not acquired; predictor efficacy not proven by methodology. |
-<!-- Original source resumes at line 496. -->
-| D49 B18 | [ULCNFB](https://fred.stlouisfed.org/series/ULCNFB), [ECIWAG](https://fred.stlouisfed.org/series/ECIWAG); CES0500000003 in D11 | ULC and private-industry ECI wages are quarterly, AHE monthly. Units/seasonality differ; release-aware carry only. Revisions/complete history not audited. |
-<!-- Original source resumes at line 499. -->
-| D52 B22 | [NFCI](https://fred.stlouisfed.org/series/NFCI), [ANFCI](https://fred.stlouisfed.org/series/ANFCI) | Weekly Chicago financial conditions indexes verified. Exact Chicago citation “National Financial Conditions Index: Frequently Asked Questions” remains unresolved after the attempted URL failed; 2023 date/105 constituents not independently verified here. The exact Atlanta macroblog was subsequently verified in I44: it concerns FCI-G, not NFCI CPI forecast validation. Retain series identity only, not inferred forecasting evidence. |
-<!-- Original source resumes at line 503. -->
-| D56 B gap; K component/history candidates | [MEDCPIM158SFRBCLE](https://fred.stlouisfed.org/series/MEDCPIM158SFRBCLE), [TRMMEANCPIM158SFRBCLE](https://fred.stlouisfed.org/series/TRMMEANCPIM158SFRBCLE), [STICKCPIM157SFRBATL](https://fred.stlouisfed.org/series/STICKCPIM157SFRBATL) | Verified monthly median, 16% trimmed-mean and sticky-price CPI series. Add as CPI-internal history benchmark family, not external variables; chosen units (annualized monthly versus YoY variants) must be read before transformation. Not same as optimized research-only history. |
 <!-- Original source resumes at line 508. -->
 
 
@@ -185,3 +113,54 @@ Use publication-aware fiscal aggregation, retaining released counts, age and mis
 
 The first pilot should have a compact coverage table showing eligible origins and exclusions before fitting. Restrict rent/GSCPI/search extensions to demonstrably supported information histories; prelaunch backfill is not contemporaneous availability. Observe annual CPI seasonal revisions, and preserve genuinely unpublished target months if extending into the October 2025 funding-lapse interval. [BLS seasonal-adjustment FAQ](https://www.bls.gov/cpi/seasonal-adjustment/questions-and-answers.htm).
 
+<!-- Original source resumes at line 559. -->
+## Meeting source dictionary: v3 source preview (2026-09-19)
+
+The following rows are a factual metadata dictionary for the provisional source-level preview. Each exact FRED/ALFRED ID links to its official metadata page. The rows record provider cadence, native units and adjustment, plus the preview aggregation rule. They do not certify historical vintage availability, rights, coverage, or source qualification; those checks remain pending. No row enables target transformations, training, inference, model selection, or forecast-lag claims.
+
+### Selected source channels
+
+| Row | Exact ID / official metadata | Provider | Units | Adjustment | Cadence | Preview period / aggregation | Qualification |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| M01 | [CPIAUCNS](https://fred.stlouisfed.org/series/CPIAUCNS) | U.S. Bureau of Labor Statistics | Index 1982-1984=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M02 | [MEDCPIM158SFRBCLE](https://fred.stlouisfed.org/series/MEDCPIM158SFRBCLE) | Federal Reserve Bank of Cleveland | Percent Change at Annual Rate | Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M03 | [TRMMEANCPIM158SFRBCLE](https://fred.stlouisfed.org/series/TRMMEANCPIM158SFRBCLE) | Federal Reserve Bank of Cleveland | Percent Change at Annual Rate | Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M04 | [CORESTICKM159SFRBATL](https://fred.stlouisfed.org/series/CORESTICKM159SFRBATL) | Federal Reserve Bank of Atlanta | Percent Change from Year Ago | Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M05 | [PPIACO](https://fred.stlouisfed.org/series/PPIACO) | U.S. Bureau of Labor Statistics | Index 1982=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M06 | [WPUFD49207](https://fred.stlouisfed.org/series/WPUFD49207) | U.S. Bureau of Labor Statistics | Index 1982=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M07 | [WPUID61](https://fred.stlouisfed.org/series/WPUID61) | U.S. Bureau of Labor Statistics | Index 1982=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M08 | [WPUID62](https://fred.stlouisfed.org/series/WPUID62) | U.S. Bureau of Labor Statistics | Index 1982=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M09 | [IR](https://fred.stlouisfed.org/series/IR) | U.S. Bureau of Labor Statistics | Index 2000=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M10 | [DCOILWTICO](https://fred.stlouisfed.org/series/DCOILWTICO) | U.S. Energy Information Administration | Dollars per Barrel | Not Seasonally Adjusted | Daily | `observation_day` / `mean` | pending source qualification |
+| M11 | [GASREGW](https://fred.stlouisfed.org/series/GASREGW) | U.S. Energy Information Administration | Dollars per Gallon | Not Seasonally Adjusted | Weekly, Ending Monday | `monday_point` / `mean` / cross-month `point_date` | pending source qualification |
+| M12 | [DHHNGSP](https://fred.stlouisfed.org/series/DHHNGSP) | U.S. Energy Information Administration | Dollars per Million BTU | Not Seasonally Adjusted | Daily | `observation_day` / `mean` | pending source qualification |
+| M13 | [PFOODINDEXM](https://fred.stlouisfed.org/series/PFOODINDEXM) | International Monetary Fund | Index 2016 = 100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M14 | [PALLFNFINDEXM](https://fred.stlouisfed.org/series/PALLFNFINDEXM) | International Monetary Fund | Index 2016 = 100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M15 | [UNRATENSA](https://fred.stlouisfed.org/series/UNRATENSA) | U.S. Bureau of Labor Statistics | Percent | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M16 | [PAYNSA](https://fred.stlouisfed.org/series/PAYNSA) | U.S. Bureau of Labor Statistics | Thousands of Persons | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M17 | [CEU3000000007](https://fred.stlouisfed.org/series/CEU3000000007) | U.S. Bureau of Labor Statistics | Hours | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M18 | [CEU0500000008](https://fred.stlouisfed.org/series/CEU0500000008) | U.S. Bureau of Labor Statistics | Dollars per Hour | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M19 | [ICNSA](https://fred.stlouisfed.org/series/ICNSA) | U.S. Employment and Training Administration | Number | Not Seasonally Adjusted | Weekly, Ending Saturday | `week_ending_saturday` / `mean` / cross-month `end_date` | pending source qualification |
+| M20 | [IPB50001N](https://fred.stlouisfed.org/series/IPB50001N) | Board of Governors of the Federal Reserve System | Index 2017=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M21 | [RSAFSNA](https://fred.stlouisfed.org/series/RSAFSNA) | U.S. Census Bureau | Millions of Dollars | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M22 | [HOUSTNSA](https://fred.stlouisfed.org/series/HOUSTNSA) | U.S. Census Bureau, U.S. Department of Housing and Urban Development | Thousands of Units | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M23 | [PERMITNSA](https://fred.stlouisfed.org/series/PERMITNSA) | U.S. Census Bureau, U.S. Department of Housing and Urban Development | Thousands of Units | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M24 | [CSUSHPINSA](https://fred.stlouisfed.org/series/CSUSHPINSA) | S&P Dow Jones Indices LLC | Index Jan 2000=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M25 | [FEDFUNDS](https://fred.stlouisfed.org/series/FEDFUNDS) | Board of Governors of the Federal Reserve System | Percent | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M26 | [GS10](https://fred.stlouisfed.org/series/GS10) | Board of Governors of the Federal Reserve System | Percent | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M27 | [M2NS](https://fred.stlouisfed.org/series/M2NS) | Board of Governors of the Federal Reserve System | Billions of Dollars | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M28 | [TOTALNS](https://fred.stlouisfed.org/series/TOTALNS) | Board of Governors of the Federal Reserve System | Millions of U.S. Dollars | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M29 | [MICH](https://fred.stlouisfed.org/series/MICH) | University of Michigan | Percent | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M30 | [NFCI](https://fred.stlouisfed.org/series/NFCI) | Federal Reserve Bank of Chicago | Index | Not Seasonally Adjusted | Weekly, Ending Friday | `week_ending_friday` / `last` / cross-month `end_date` | pending source qualification |
+| M31 | [CPILFENS](https://fred.stlouisfed.org/series/CPILFENS) | U.S. Bureau of Labor Statistics | Index 1982-1984=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M32 | [CPIUFDNS](https://fred.stlouisfed.org/series/CPIUFDNS) | U.S. Bureau of Labor Statistics | Index 1982-1984=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+| M33 | [CPIENGNS](https://fred.stlouisfed.org/series/CPIENGNS) | U.S. Bureau of Labor Statistics | Index 1982-1984=100 | Not Seasonally Adjusted | Monthly | `calendar_month` / `passthrough` | pending source qualification |
+
+The first row is the NSA headline CPI history used by the source-preview target envelope. Rows M02–M04 are the three retained SA underlying-inflation exceptions from the supplied meeting registry; the exception is disclosed in the active registry and does not authorize other SA substitutions. Rows M05–M30 follow the retained Part C source order after excluding TCU and PI. Rows M31–M33 are separate Route A decomposition inputs and are not additional Part C candidate nodes.
+
+### Excluded source rows retained for traceability
+
+| Row | Exact ID / official metadata | Provider | Units | Adjustment | Cadence | Disposition |
+| --- | --- | --- | --- | --- | --- | --- |
+| EX-TCU | [TCU](https://fred.stlouisfed.org/series/TCU) | Board of Governors of the Federal Reserve System | Percent | Seasonally Adjusted | Monthly | Excluded under the locked V4 no-monthly-NSA rule; raw Part C C20 is retained in the meeting registry. |
+| EX-PI | [PI](https://fred.stlouisfed.org/series/PI) | U.S. Bureau of Economic Analysis | Billions of Dollars | Seasonally Adjusted Annual Rate | Monthly | Excluded because no monthly NSA route was found and no v3 SA exception applies; raw Part C C22 is retained in the meeting registry. |
