@@ -556,9 +556,19 @@ print("inert import verified")
                 with self.subTest(field=field, value=value), self.assertRaises(ValueError):
                     self.normalize([obs("2020-01-01", "2020-02-10") | {field: value}])
         for row in (obs("9999-12-31", "2020-02-10"), obs("2020-01-01", "9999-12-31"),
-                    obs("2020-01-02", "2020-02-10"), obs("2020-01-01", "2020-01-01")):
+                    obs("2020-01-02", "2020-02-10")):
             with self.subTest(row=row), self.assertRaises(ValueError):
                 self.normalize([row])
+        # Release time is independent of period completion: a value published
+        # inside its own reference month (MICH preliminary estimates) is valid,
+        # and consumers that need completed periods filter on ``period_end``.
+        same_month = self.normalize([obs("2020-01-01", "2020-01-15")])
+        self.assertEqual(len(same_month), 1)
+        # Availability follows the next-day convention on realtime_start.
+        self.assertEqual(same_month.known_at.iloc[0], pd.Timestamp("2020-01-16"))
+        self.assertEqual(same_month.period_end.iloc[0], pd.Timestamp("2020-01-31"))
+        self.assertTrue(events_asof(same_month, "2020-01-15").empty)
+        self.assertEqual(events_asof(same_month, "2020-01-16").value.tolist(), [100.])
 
     def test_http_and_json_failures_have_bounded_attempts_without_fallback(self):
         for status, expected_attempts in ((401, 1), (404, 1), (429, 6), (503, 6)):
