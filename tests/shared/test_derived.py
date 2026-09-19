@@ -786,3 +786,22 @@ class StrictLoadingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SharedStateValidationTest(unittest.TestCase):
+    """Feature reconstruction validates each source's state history once, not per origin."""
+
+    def test_state_validation_count_is_independent_of_origin_count(self) -> None:
+        from unittest import mock
+
+        from abacus_core import temporal
+
+        source = source_snapshot()
+        policy = feature_policy()
+        counts: list[int] = []
+        for origins in (ORIGINS[:1], ORIGINS):
+            real = temporal.validate_tombstone_events
+            with mock.patch.object(derived, "validate_tombstone_events", wraps=real) as spy:
+                derived.derive_master_features((source,), origins, policy)
+            counts.append(spy.call_count)
+        self.assertEqual(counts[0], counts[1])

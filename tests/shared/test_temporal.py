@@ -945,3 +945,27 @@ print("stable", {order!r})
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PreparedStateSelectionTest(unittest.TestCase):
+    """A stateful frame validated once selects identically at every origin."""
+
+    def stateful_history(self):
+        frame = alfred_withdrawal_frame()
+        return t.events_with_state(frame)
+
+    def test_select_state_asof_matches_events_asof_state(self):
+        history = self.stateful_history()
+        prepared = t.validate_tombstone_events(history)
+        for origin in ("2020-02-09", "2020-02-10", "2020-03-09", "2020-03-11", "2020-12-31"):
+            for first in (False, True):
+                with self.subTest(origin=origin, first=first):
+                    expected = t.events_asof_state(history, origin, first)
+                    actual = t.select_state_asof(prepared, origin, first)
+                    assert_frame_equal(actual, expected)
+
+    def test_select_state_asof_does_not_mutate_prepared_frame(self):
+        prepared = t.validate_tombstone_events(self.stateful_history())
+        before = prepared.copy(deep=True)
+        t.select_state_asof(prepared, "2020-03-11")
+        assert_frame_equal(prepared, before)

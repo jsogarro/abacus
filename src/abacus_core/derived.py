@@ -60,6 +60,7 @@ from .temporal import (
     DateLike,
     EVENT_COLUMNS,
     events_asof_state,
+    select_state_asof,
     events_with_state,
     get_temporal_sidecar,
     validate_events,
@@ -1589,9 +1590,12 @@ def _feature_row(
     origin: pd.Timestamp,
     *,
     selected_sources: Mapping[str, SourceSnapshotV1] | None = None,
+    prepared_states: Mapping[tuple[str, str], pd.DataFrame] | None = None,
 ) -> dict[str, object]:
     # The lookup below is by declared series metadata, so no event table is
-    # joined to another master table during reconstruction.
+    # joined to another master table during reconstruction.  ``prepared_states``
+    # holds each source's stateful history validated once by the caller; per
+    # origin selection then runs the shared selector without re-validation.
     selected = selected_sources
     if selected is None:
         selected = {}
@@ -1614,11 +1618,17 @@ def _feature_row(
     for key, items in source_items.items():
         source = selected[items[0].series]
         try:
-            events = source.events
-            needs_state = "state" in events.columns or any(
-                item.period_selection == "latest_available" for item in items
-            )
-            state = events_asof_state(events, origin) if needs_state else None
+            prepared = prepared_states.get(key) if prepared_states is not None else None
+            state: pd.DataFrame | None
+            if prepared is not None:
+                events = prepared
+                state = select_state_asof(prepared, origin)
+            else:
+                events = source.events
+                needs_state = "state" in events.columns or any(
+                    item.period_selection == "latest_available" for item in items
+                )
+                state = events_asof_state(events, origin) if needs_state else None
         except (TypeError, ValueError):
             raise DerivedContractError("Feature temporal selection failed.") from None
         if state is None:
@@ -1674,12 +1684,20 @@ def derive_master_features(
         for item in policy.series
     }
     origin_values = _origins(origins)
+    # Validate each stateful source history once; the snapshot carrier already
+    # normalized it, and ``events`` hands back one defensive copy per source.
+    prepared_states: dict[tuple[str, str], pd.DataFrame] = {}
+    for source in selected:
+        events = source.events
+        if "state" in events.columns:
+            prepared_states[(source.source, source.snapshot_id)] = events
     rows = [
         _feature_row(
             checked,
             policy,
             origin,
             selected_sources=selected_sources,
+            prepared_states=prepared_states,
         )
         for origin in origin_values
     ]

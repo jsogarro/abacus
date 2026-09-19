@@ -392,9 +392,39 @@ def validate_tombstone_events(events: pd.DataFrame) -> pd.DataFrame:
     finite_by_version = frame.loc[finite_state].groupby(version_key, dropna=False).value.nunique()
     if finite_by_version.gt(1).any():
         raise ValueError("A tombstone version cannot change its value")
+    return _normalize_tombstone_frame(frame)
+
+
+def _normalize_tombstone_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    """Canonical row order and duplicate policy shared by every validated view."""
     return frame.drop_duplicates(list(TOMBSTONE_COLUMNS)).sort_values(
         ["series", "period_end", "period_start", "known_at", "version", "state"]
     ).reset_index(drop=True)
+
+
+def _naive_cutoff(origin: DateLike) -> pd.Timestamp:
+    cutoff = pd.Timestamp(origin)
+    if cutoff.tzinfo is not None:
+        cutoff = cutoff.tz_convert("UTC").tz_localize(None)
+    return cutoff
+
+
+def select_state_asof(prepared: pd.DataFrame, origin: DateLike, first: bool = False) -> pd.DataFrame:
+    """Per-origin selection over a frame already validated by ``validate_tombstone_events``.
+
+    Identical result to :func:`events_asof_state` on a stateful frame, without
+    re-validating the whole history at every origin.  Every subset of a
+    validated frame satisfies the validator's uniqueness and value rules, so
+    only the canonical normalization is reapplied.  Callers that hold raw or
+    untrusted input must keep using :func:`events_asof_state`.
+    """
+    cutoff = _naive_cutoff(origin)
+    available = prepared.loc[prepared.known_at <= cutoff]
+    if first:
+        available = available.loc[available["state"].eq("finite")]
+    return _normalize_tombstone_frame(
+        available.drop_duplicates(["series", "period_start", "period_end"],
+                                  keep="first" if first else "last").reset_index(drop=True))
 
 
 def events_asof(events: pd.DataFrame, origin: DateLike, first: bool = False, *,
@@ -453,16 +483,7 @@ def events_asof_state(events: pd.DataFrame, origin: DateLike, first: bool = Fals
     complete state history.
     """
     if "state" in events.columns:
-        frame = validate_tombstone_events(events)
-        cutoff = pd.Timestamp(origin)
-        if cutoff.tzinfo is not None:
-            cutoff = cutoff.tz_convert("UTC").tz_localize(None)
-        available = frame.loc[frame.known_at <= cutoff]
-        if first:
-            available = available.loc[available["state"].eq("finite")]
-        return validate_tombstone_events(
-            available.drop_duplicates(["series", "period_start", "period_end"],
-                                      keep="first" if first else "last").reset_index(drop=True))
+        return select_state_asof(validate_tombstone_events(events), origin, first)
     selected_sidecar = get_temporal_sidecar(events) if sidecar is None else sidecar
     frame = validate_events(events)
     cutoff = pd.Timestamp(origin)
