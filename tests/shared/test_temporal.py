@@ -947,25 +947,77 @@ if __name__ == "__main__":
     unittest.main()
 
 
+
+def tombstone_frame(rows):
+    return pd.DataFrame(rows, columns=t.TOMBSTONE_COLUMNS)
+
+
 class PreparedStateSelectionTest(unittest.TestCase):
-    """A stateful frame validated once selects identically at every origin."""
+    """A stateful frame validated once selects identically at every origin.
 
-    def stateful_history(self):
-        frame = alfred_withdrawal_frame()
-        return t.events_with_state(frame)
+    Expectations are literal rows, not calls to ``events_asof_state`` (whose
+    stateful branch now delegates to the function under test).  The fixture is
+    deliberately out of canonical order, has a tombstone as the earliest
+    disclosure of two periods, and carries two finite versions of one period,
+    so a selector that skips normalization, drops the first-finite filter, or
+    always keeps the last version produces a different frame.
+    """
 
-    def test_select_state_asof_matches_events_asof_state(self):
-        history = self.stateful_history()
-        prepared = t.validate_tombstone_events(history)
-        for origin in ("2020-02-09", "2020-02-10", "2020-03-09", "2020-03-11", "2020-12-31"):
-            for first in (False, True):
-                with self.subTest(origin=origin, first=first):
-                    expected = t.events_asof_state(history, origin, first)
-                    actual = t.select_state_asof(prepared, origin, first)
-                    assert_frame_equal(actual, expected)
+    ROWS = [
+        ["x", "2020-02-01", "2020-02-29", "2020-03-15", 110., "c", "finite"],
+        ["y", "2020-01-01", "2020-01-31", "2020-03-01", 5., "d", "finite"],
+        ["x", "2020-01-01", "2020-01-31", "2020-04-10", 150., "b", "finite"],
+        ["x", "2020-01-01", "2020-01-31", "2020-02-10", np.nan, "w1", "withdrawn"],
+        ["y", "2020-01-01", "2020-01-31", "2020-02-05", np.nan, "m1", "missing"],
+        ["x", "2020-01-01", "2020-01-31", "2020-02-20", 100., "a", "finite"],
+    ]
 
-    def test_select_state_asof_does_not_mutate_prepared_frame(self):
-        prepared = t.validate_tombstone_events(self.stateful_history())
-        before = prepared.copy(deep=True)
-        t.select_state_asof(prepared, "2020-03-11")
-        assert_frame_equal(prepared, before)
+    def setUp(self):
+        self.prepared = t.validate_tombstone_events(tombstone_frame(self.ROWS))
+
+    def expected(self, *versions):
+        rows = [row for row in self.ROWS if row[5] in versions]
+        if not rows:
+            return self.prepared.iloc[0:0].reset_index(drop=True)
+        return t.validate_tombstone_events(tombstone_frame(rows))
+
+    def test_latest_available_state_per_interval(self):
+        cases = {
+            "2020-02-15": ("w1", "m1"),
+            "2020-02-25": ("a", "m1"),
+            "2020-03-20": ("a", "c", "d"),
+            "2020-04-30": ("b", "c", "d"),
+        }
+        for origin, versions in cases.items():
+            with self.subTest(origin=origin):
+                assert_frame_equal(t.select_state_asof(self.prepared, origin),
+                                   self.expected(*versions))
+
+    def test_first_disclosure_keeps_earliest_finite_only(self):
+        cases = {
+            "2020-02-15": (),
+            "2020-02-25": ("a",),
+            "2020-04-30": ("a", "c", "d"),
+        }
+        for origin, versions in cases.items():
+            with self.subTest(origin=origin):
+                assert_frame_equal(t.select_state_asof(self.prepared, origin, first=True),
+                                   self.expected(*versions))
+
+    def test_output_is_canonically_ordered_and_reindexed(self):
+        selected = t.select_state_asof(self.prepared, "2020-04-30")
+        self.assertEqual(selected.index.tolist(), [0, 1, 2])
+        self.assertEqual(list(zip(selected.series, selected.version)),
+                         [("x", "b"), ("x", "c"), ("y", "d")])
+
+    def test_tz_aware_origin_and_no_mutation(self):
+        before = self.prepared.copy(deep=True)
+        aware = t.select_state_asof(self.prepared, pd.Timestamp("2020-02-25", tz="UTC"))
+        assert_frame_equal(aware, self.expected("a", "m1"))
+        assert_frame_equal(self.prepared, before)
+
+    def test_events_asof_state_still_validates_raw_input(self):
+        bad = tombstone_frame(self.ROWS + [
+            ["x", "2020-01-01", "2020-01-31", "2020-02-20", 999., "a", "finite"]])
+        with self.assertRaisesRegex(ValueError, "Conflicting finite values"):
+            t.events_asof_state(bad, "2020-04-30")

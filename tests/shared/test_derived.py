@@ -788,6 +788,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
+
 class SharedStateValidationTest(unittest.TestCase):
     """Feature reconstruction validates each source's state history once, not per origin."""
 
@@ -796,12 +797,23 @@ class SharedStateValidationTest(unittest.TestCase):
 
         from abacus_core import temporal
 
-        source = source_snapshot()
+        base = source_snapshot()
+        # The materializer hands the feature builder an explicit-state history;
+        # a finite-only fixture would never enter the prepared-state path.
+        source = derived.SourceSnapshotV1(
+            source=base.source, snapshot_id=base.snapshot_id, series=base.series,
+            events=base.events.assign(state="finite"),
+        )
         policy = feature_policy()
         counts: list[int] = []
+        real = temporal.validate_tombstone_events
         for origins in (ORIGINS[:1], ORIGINS):
-            real = temporal.validate_tombstone_events
-            with mock.patch.object(derived, "validate_tombstone_events", wraps=real) as spy:
-                derived.derive_master_features((source,), origins, policy)
+            # Patch the temporal module binding, which is what every selector in
+            # temporal.py resolves at call time; patching derived's imported name
+            # would miss re-validation reintroduced inside the selector.
+            with mock.patch.object(temporal, "validate_tombstone_events", wraps=real) as spy:
+                frame = derived.derive_master_features((source,), origins, policy)
+            self.assertEqual(len(frame), len(origins))
             counts.append(spy.call_count)
-        self.assertEqual(counts[0], counts[1])
+        self.assertEqual(counts[0], counts[1], counts)
+        self.assertLessEqual(counts[1], 1)
