@@ -591,8 +591,7 @@ def _withdrawal_times(events: pd.DataFrame, missing: list[RawMissingObservation]
 def _select_alfred_tombstones(snapshot: pd.DataFrame, payload: AlfredTemporalPayload,
                               cutoff: pd.Timestamp, first: bool) -> pd.DataFrame:
     """Apply ALFRED missing versions to an already selected finite snapshot."""
-    snapshot = snapshot.copy(deep=False)
-    snapshot.attrs = {}
+    snapshot, _ = _detach_attrs(snapshot)
     validated = _validated_temporal_payload(
         payload.get("raw_missing_observations"), payload.get("period_policies"),
         payload.get("tombstone_observations"))
@@ -669,8 +668,7 @@ def _state_frame(events: pd.DataFrame, rows: list[dict[str, object]]) -> pd.Data
 def _select_alfred_state(frame: pd.DataFrame, payload: AlfredTemporalPayload,
                          cutoff: pd.Timestamp, first: bool) -> pd.DataFrame:
     """Materialize the latest ALFRED finite or masked state at ``cutoff``."""
-    frame = frame.copy(deep=False)
-    frame.attrs = {}
+    frame, _ = _detach_attrs(frame)
     validated = _validated_temporal_payload(
         payload.get("raw_missing_observations"), payload.get("period_policies"),
         payload.get("tombstone_observations"))

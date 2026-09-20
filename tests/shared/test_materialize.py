@@ -418,6 +418,42 @@ class RecheckByDigestTests(unittest.TestCase):
                         path.write_bytes(original)
                     materialize._recheck(context)
 
+    def test_recheck_rejects_in_place_rewrite_that_restates_identity_digests(self) -> None:
+        """Fresh file commitments with the old identity digests must not pass."""
+        from abacus_core import cache
+
+        with tempfile.TemporaryDirectory(prefix="abacus-recheck-tamper-") as directory:
+            root = Path(directory).resolve()
+            project, package_file = self.temp_project(root)
+            store = project / "data" / "alfred" / "model_v1"
+            snapshot_dir = store / "snapshots" / LEGACY_SNAPSHOT_ID
+            with patch.object(materialize.derived, "__file__", str(package_file)):
+                context = materialize._context(project, project / "data", root / "out")
+                observations = snapshot_dir / "observations.csv"
+                rewritten = observations.read_bytes() + b"\n"
+                observations.write_bytes(rewritten)
+                manifest_path = snapshot_dir / "manifest.csv"
+                row = next(csv.DictReader(StringIO(manifest_path.read_text(encoding="utf-8"))))
+                payload = json.loads(row["manifest_json"])
+                payload["files"]["observations.csv"]["sha256"] = hashlib.sha256(rewritten).hexdigest()
+                payload["files"]["observations.csv"]["byte_count"] = len(rewritten)
+                buffer = StringIO(newline="")
+                writer = csv.writer(buffer, quoting=csv.QUOTE_ALL, lineterminator="\n")
+                writer.writerow(("schema_id", "manifest_json"))
+                writer.writerow((row["schema_id"], json.dumps(payload, sort_keys=True, separators=(",", ":"))))
+                manifest_bytes = buffer.getvalue().encode("utf-8")
+                manifest_path.write_bytes(manifest_bytes)
+                selection = StringIO(newline="")
+                writer = csv.writer(selection, quoting=csv.QUOTE_ALL, lineterminator="\n")
+                writer.writerow(("schema_id", "snapshot_id", "manifest_sha256"))
+                writer.writerow(("abacus-csv-selection-v1", LEGACY_SNAPSHOT_ID, hashlib.sha256(manifest_bytes).hexdigest()))
+                (store / "selection.csv").write_text(selection.getvalue(), encoding="utf-8", newline="")
+                # Consistent on disk: verify_bytes alone would pass this rewrite.
+                self.assertIsInstance(cache.SnapshotStore(project / "data").verify_bytes("model_v1"),
+                                      cache.CsvSnapshotManifestV1)
+                with self.assertRaises(materialize.MaterializationError):
+                    materialize._recheck(context)
+
 
 class SnapshotPassThroughTests(unittest.TestCase):
     """A caller that already replayed the selected snapshot can hand it in."""
@@ -445,6 +481,29 @@ class SnapshotPassThroughTests(unittest.TestCase):
                     PROJECT, context.data_root, output, snapshot=context.replay
                 )
             self.assertTrue(loaded.pipeline_equal)
+
+    def test_supplied_snapshot_must_match_the_requested_window(self) -> None:
+        """Same configuration, different observation window: rejected before any replay."""
+        from abacus_core import cache
+
+        tests = MaterializeTests()
+        with tempfile.TemporaryDirectory(prefix="abacus-window-") as directory:
+            context = tests.context(Path(directory).resolve() / "derived")
+            request = context.replay.manifest.request.to_dict()
+            read_resources = materialize._resources
+            read_config = materialize.load_series_config
+            with patch.object(materialize, "_resources", side_effect=lambda _p: read_resources(LEGACY_ROOT)), patch.object(
+                materialize, "load_series_config",
+                side_effect=lambda _p, *, evidence_documents=None: read_config(LEGACY_ROOT, evidence_documents=evidence_documents),
+            ), patch.object(cache.SnapshotStore, "read", side_effect=AssertionError("snapshot replayed")):
+                accepted = materialize._source_snapshot(
+                    PROJECT, context.data_root, str(request["observation_start"]),
+                    str(request["observation_end"]), replay=context.replay)
+                self.assertIs(accepted[1], context.replay)
+                with self.assertRaisesRegex(materialize.MaterializationError, "does not match"):
+                    materialize._source_snapshot(
+                        PROJECT, context.data_root, str(request["observation_start"]), "2031-12-31",
+                        replay=context.replay)
 
     def test_mismatched_snapshot_is_rejected_before_any_replay(self) -> None:
         from abacus_core import cache

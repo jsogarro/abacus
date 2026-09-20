@@ -1050,6 +1050,8 @@ class AttrsCopyCountTest(unittest.TestCase):
             ("validate_events", t.validate_events, revisions(), 1),
             ("validate_tombstone_events", t.validate_tombstone_events, stateful, 1),
             ("events_with_state", t.events_with_state, alfred_withdrawal_frame(), 3),
+            ("events_asof_state", lambda frame: t.events_asof_state(frame, "2020-03-11"),
+             alfred_withdrawal_frame(), 3),
         )
 
     def test_attrs_are_deep_copied_at_most_once_per_validator(self):

@@ -534,9 +534,13 @@ class SnapshotStore:
         """Confirm the snapshot's bytes still match their commitments, without parsing rows.
 
         The manifest is bound to selection.csv (or addressed by id) and the two
-        data files to the manifest's file commitments, exactly as ``read`` checks
-        them, so a caller that already replayed this snapshot can re-establish
-        that nothing on disk changed in the time it takes to hash three files.
+        data files to the manifest's file commitments, as ``read`` checks them.
+        Unlike ``read`` it does not recompute the identity digests from the rows,
+        does not validate receipts, and does not touch raw bodies: those values
+        are taken from the manifest as stated.  A caller that already replayed
+        this snapshot must therefore also compare the returned manifest to the
+        one it replayed; together that proves the bytes on disk are the bytes
+        that were replayed, in the time it takes to hash three files.
         """
         reader = _Reader(self.root, self.limits)
         located = self._manifest(reader, purpose, snapshot_id)

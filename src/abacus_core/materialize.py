@@ -534,8 +534,13 @@ def _recheck(context: _Context) -> None:
         raise MaterializationError("Source, policy, code, or runtime inputs changed; retry.") from None
     if isinstance(verified, SnapshotAbsent):
         raise MaterializationError("Selected model_v1 source snapshot is absent.")
+    # verify_bytes proves the data files match the on-disk manifest's commitments;
+    # requiring that manifest to equal the replayed one proves the bytes are the
+    # bytes that were replayed, so the identity digests it states cannot be new
+    # claims about different content.
     if (
-        verified.acquisition_artifact_sha256 != context.replay.snapshot_id
+        verified.to_dict() != context.replay.manifest.to_dict()
+        or verified.acquisition_artifact_sha256 != context.replay.snapshot_id
         or verified.economic_content_sha256 != context.replay.economic_content_sha256
         or (verified.config_sha256, verified.resource_sha256)
         != (context.expectations.config_sha256, context.expectations.resource_sha256)
