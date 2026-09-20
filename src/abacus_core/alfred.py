@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Literal, Protocol, TypeGuard, TypedDict, Unpac
 import pandas as pd
 
 from abacus_core.temporal import (
+    _detach_attrs,
     CallableTemporalSidecar as CallableTemporalSidecar,
     DateLike as DateLike, EVENT_COLUMNS as EVENT_COLUMNS,
     TOMBSTONE_COLUMNS as TOMBSTONE_COLUMNS,
@@ -718,8 +719,9 @@ def _select_alfred_state(frame: pd.DataFrame, payload: AlfredTemporalPayload,
 def _select_alfred_state_history(frame: pd.DataFrame,
                                  payload: AlfredTemporalPayload) -> pd.DataFrame:
     """Materialize every finite and missing ALFRED version in archive order."""
-    frame = frame.copy(deep=False)
-    frame.attrs = {}
+    # Work attrs-free: pandas would otherwise deep-copy the raw-observation
+    # payload on every operation below.
+    frame, _ = _detach_attrs(frame)
     validated = _validated_temporal_payload(
         payload.get("raw_missing_observations"), payload.get("period_policies"),
         payload.get("tombstone_observations"))

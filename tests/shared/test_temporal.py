@@ -1021,3 +1021,47 @@ class PreparedStateSelectionTest(unittest.TestCase):
             ["x", "2020-01-01", "2020-01-31", "2020-02-20", 999., "a", "finite"]])
         with self.assertRaisesRegex(ValueError, "Conflicting finite values"):
             t.events_asof_state(bad, "2020-04-30")
+
+
+class _CountingPayload:
+    """A metadata value that counts how often pandas deep-copies it."""
+
+    def __init__(self):
+        self.copies = 0
+
+    def __deepcopy__(self, memo):
+        self.copies += 1
+        return self
+
+
+class AttrsCopyCountTest(unittest.TestCase):
+    """Validators must not pay a metadata deep copy for every pandas step.
+
+    A snapshot frame carries a payload of one dict per raw observation (689,671
+    on the v5 snapshot), and pandas deep-copies ``attrs`` inside ``__finalize__``
+    on almost every operation.  The contract stays: the returned frame carries
+    an independent copy of the caller's metadata, and the caller's frame is
+    unchanged.
+    """
+
+    def cases(self):
+        stateful = tombstone_frame(PreparedStateSelectionTest.ROWS)
+        return (
+            ("validate_events", t.validate_events, revisions(), 1),
+            ("validate_tombstone_events", t.validate_tombstone_events, stateful, 1),
+            ("events_with_state", t.events_with_state, alfred_withdrawal_frame(), 3),
+        )
+
+    def test_attrs_are_deep_copied_at_most_once_per_validator(self):
+        for name, function, frame, bound in self.cases():
+            with self.subTest(function=name):
+                sentinel = _CountingPayload()
+                frame.attrs["payload"] = sentinel
+                frame.attrs["rows"] = [{"value": 1}]
+                result = function(frame)
+                self.assertLessEqual(sentinel.copies, bound, name)
+                self.assertIs(result.attrs["payload"], sentinel)
+                self.assertEqual(result.attrs["rows"], [{"value": 1}])
+                result.attrs["rows"][0]["value"] = 2
+                self.assertEqual(frame.attrs["rows"], [{"value": 1}], "caller metadata must stay isolated")
+                self.assertIn("payload", frame.attrs, "caller frame must keep its metadata")

@@ -310,12 +310,39 @@ def _utc_index(values: PeriodDates) -> pd.DatetimeIndex:
     return pd.DatetimeIndex(pd.to_datetime(pd.Index(values), utc=True)).tz_localize(None)
 
 
+def _detach_attrs(events: pd.DataFrame) -> tuple[pd.DataFrame, dict[Hashable | None, object]]:
+    """Deep-copy the data while leaving ``attrs`` behind.
+
+    pandas deep-copies ``attrs`` inside ``__finalize__`` on almost every
+    operation, so a frame carrying a large metadata payload (one dict per raw
+    observation on a full snapshot) pays that copy at every step of a validator.
+    Validators work on an attrs-free copy and reattach the metadata once, on
+    the frame they return.  The caller's frame is restored before returning.
+    """
+    attrs = events.attrs
+    if not attrs:
+        return events.copy(), {}
+    events.attrs = {}
+    try:
+        frame = events.copy()
+    finally:
+        events.attrs = attrs
+    return frame, attrs
+
+
+def _reattach_attrs(frame: pd.DataFrame, attrs: Mapping[Hashable | None, object]) -> pd.DataFrame:
+    """Give ``frame`` an independent copy of ``attrs`` (one deep copy, not one per step)."""
+    if attrs:
+        frame.attrs = deepcopy(dict(attrs))
+    return frame
+
+
 def validate_events(events: pd.DataFrame) -> pd.DataFrame:
     """Normalize version records; release time is independent of period end."""
     missing = set(EVENT_COLUMNS) - set(events.columns)
     if missing:
         raise ValueError(f"Missing event fields: {sorted(missing)}")
-    frame = events.copy()
+    frame, attrs = _detach_attrs(events)
     for key in ("period_start", "period_end", "known_at"):
         frame[key] = pd.to_datetime(frame[key], utc=True, errors="raise").dt.tz_localize(None)
     if frame[list(EVENT_COLUMNS)].isna().any().any():
@@ -335,9 +362,9 @@ def validate_events(events: pd.DataFrame) -> pd.DataFrame:
     version_key = ["series", "period_start", "period_end", "version"]
     if frame.groupby(version_key)[["value", "known_at"]].nunique().gt(1).any().any():
         raise ValueError("A version cannot change its value or availability")
-    return frame.drop_duplicates(list(EVENT_COLUMNS)).sort_values(
+    return _reattach_attrs(frame.drop_duplicates(list(EVENT_COLUMNS)).sort_values(
         ["series", "period_end", "period_start", "known_at", "version"]
-    ).reset_index(drop=True)
+    ).reset_index(drop=True), attrs)
 
 
 def validate_tombstone_events(events: pd.DataFrame) -> pd.DataFrame:
@@ -353,7 +380,7 @@ def validate_tombstone_events(events: pd.DataFrame) -> pd.DataFrame:
     missing = set(TOMBSTONE_COLUMNS) - set(events.columns)
     if missing:
         raise ValueError(f"Missing tombstone event fields: {sorted(missing)}")
-    frame = events.copy()
+    frame, attrs = _detach_attrs(events)
     for key in ("period_start", "period_end", "known_at"):
         frame[key] = pd.to_datetime(frame[key], utc=True, errors="raise").dt.tz_localize(None)
     identifiers = ["series", "period_start", "period_end", "known_at", "version"]
@@ -392,7 +419,7 @@ def validate_tombstone_events(events: pd.DataFrame) -> pd.DataFrame:
     finite_by_version = frame.loc[finite_state].groupby(version_key, dropna=False).value.nunique()
     if finite_by_version.gt(1).any():
         raise ValueError("A tombstone version cannot change its value")
-    return _normalize_tombstone_frame(frame)
+    return _reattach_attrs(_normalize_tombstone_frame(frame), attrs)
 
 
 def _normalize_tombstone_frame(frame: pd.DataFrame) -> pd.DataFrame:

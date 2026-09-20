@@ -483,7 +483,9 @@ class AlfredClientTests(unittest.TestCase):
 
         self.assertEqual(len(history), len(events))
         self.assertLess(probe.calls, len(events))
-        self.assertEqual(probe.calls, 1)
+        # The selector now works on an attrs-free copy and copies no metadata
+        # at all; the caller reattaches its own copy once on the result.
+        self.assertEqual(probe.calls, 0)
         self.assertIs(events.attrs["copy_probe"], probe)
 
         attached = alfred.attach_alfred_temporal_sidecar(
