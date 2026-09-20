@@ -622,7 +622,7 @@ def _historical_derived_pair(
 
 def _validate_derived_pair(
     project_root: Path, root: Path, *, active: bool, resources: Resources | None,
-    snapshot_resources: Mapping[str, tuple[str, str]],
+    snapshot_resources: Mapping[str, tuple[str, str]], snapshot: Snapshot | None = None,
 ) -> str:
     from abacus_core import derived, materialize
     from abacus_core.cache import SnapshotError
@@ -641,7 +641,7 @@ def _validate_derived_pair(
         # This path checks both manifests, all CSV bytes, and exact direct
         # reconstruction through the current materializer.
         materialize.load_published_features(
-            project_root, data_root=root, output_root=root / "derived-v5"
+            project_root, data_root=root, output_root=root / "derived-v5", snapshot=snapshot
         )
     except derived.DerivedIdentityMismatch:
         return "DERIVED_STALE"
@@ -658,6 +658,7 @@ def validate_derived(
     project_root: Path, root: Path, entries: set[str], resources: Resources,
     historical_resources: Resources | None, historical_error: str | None,
     snapshot_resources: Mapping[str, tuple[str, str]], *, require_derived: bool = False,
+    selected_snapshot: Snapshot | None = None,
 ) -> list[dict[str, JSON]]:
     """Validate the active pair and any retained legacy pair independently."""
     results: list[dict[str, JSON]] = []
@@ -681,7 +682,8 @@ def validate_derived(
         results.append(outcome(
             "derived", "active", "masters",
             _validate_derived_pair(project_root, root, active=True,
-                                    resources=resources, snapshot_resources=snapshot_resources),
+                                    resources=resources, snapshot_resources=snapshot_resources,
+                                    snapshot=selected_snapshot),
         ))
     required = ACTIVE_DERIVED_FILES if resources.schema == "abacus-macro-data-contract-v3" else LEGACY_DERIVED_FILES
     if require_derived and not (required <= entries) and not (
@@ -772,6 +774,7 @@ def validate_catalog(root: Path, resources: Resources, project_root: Path | None
     store = SnapshotStore(root)
     referenced_bodies: set[str] = set()
     snapshot_resources: dict[str, tuple[str, str]] = {}
+    selected_snapshot: Snapshot | None = None
     current_key = (resources.config_sha256, resources.resource_sha256)
     historical_key = (
         None if historical_resources is None else
@@ -825,6 +828,10 @@ def validate_catalog(root: Path, resources: Resources, project_root: Path | None
                     results.append(outcome(purpose, entry, "selection", "DATASET_MISSING"))
                     continue
                 counts = snapshot_counts(snapshot)
+                if purpose == "model_v1" and snapshot_id is None:
+                    # Hand the verified selection to the active-pair check so it is
+                    # not replayed a second time.
+                    selected_snapshot = snapshot
                 snapshot_resources[manifest.acquisition_artifact_sha256] = key
                 empty = purpose == "model_v1" and snapshot_id is None and any(
                     obj(obj(counts["series"])[sid])["finite"] == 0 for sid in bundle.selected_ids)
@@ -842,7 +849,7 @@ def validate_catalog(root: Path, resources: Resources, project_root: Path | None
             results.append(outcome("inventory", "entry", "raw_body", "UNVERIFIED_OR_ORPHAN_BODY"))
     results.extend(validate_derived(
         project_root, root, entries, resources, historical_resources, historical_error,
-        snapshot_resources, require_derived=require_derived,
+        snapshot_resources, require_derived=require_derived, selected_snapshot=selected_snapshot,
     ))
     results.sort(key=lambda r: (str(r["dataset"]), str(r["entry"]), str(r["role"]), str(r["code"])))
     accepted = sum(r["code"] == "ACCEPTED" for r in results)

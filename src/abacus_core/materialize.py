@@ -19,7 +19,7 @@ import pandas as pd
 import pydantic
 
 from . import derived
-from .cache import Snapshot, SnapshotAbsent, SnapshotExpectations, SnapshotStore
+from .cache import Snapshot, SnapshotAbsent, SnapshotError, SnapshotExpectations, SnapshotStore
 from .contracts import AcquisitionRequestV1
 from .delivery import FilePayload, RESOURCE_PATHS
 from .series import SeriesContract, SeriesRegistry, canonical_config_digest, load_series_config, selected_series
@@ -378,7 +378,8 @@ def _resources(project_root: Path) -> tuple[SourceResourceSet, dict[str, str], d
 
 
 def _source_snapshot(project_root: Path, data_root: Path, observation_start: str,
-                     observation_end: str) -> tuple[SnapshotExpectations, Snapshot, derived.SourceSnapshotV1, str]:
+                     observation_end: str, *, replay: Snapshot | None = None,
+                     ) -> tuple[SnapshotExpectations, Snapshot, derived.SourceSnapshotV1, str]:
     resources, evidence, registry_resource, contract_resource = _resources(project_root)
     try:
         registry, contract = load_series_config(project_root, evidence_documents=evidence)
@@ -402,9 +403,19 @@ def _source_snapshot(project_root: Path, data_root: Path, observation_start: str
         evidence_documents=evidence,
         resource_sha256=resources.resource_sha256,
     )
-    replay = SnapshotStore(data_root).read("model_v1", expectations=expectations)
-    if isinstance(replay, SnapshotAbsent):
-        raise MaterializationError("Selected model_v1 source snapshot is absent.")
+    if replay is None:
+        located = SnapshotStore(data_root).read("model_v1", expectations=expectations)
+        if isinstance(located, SnapshotAbsent):
+            raise MaterializationError("Selected model_v1 source snapshot is absent.")
+        replay = located
+    else:
+        # A caller-supplied snapshot was already replayed and verified by the
+        # store; only its binding to this configuration and request is rechecked.
+        manifest = replay.manifest
+        if manifest.request.to_json() != request.to_json() or (
+            manifest.config_sha256, manifest.resource_sha256
+        ) != (expectations.config_sha256, expectations.resource_sha256):
+            raise MaterializationError("Supplied snapshot does not match the configured request.")
     declarations = expectations.declarations
     metadata = tuple(
         derived.SourceSeriesV1(
@@ -445,8 +456,27 @@ class _Context:
     environment_digest: str
 
 
-def _context(project_root: str | os.PathLike[str], data_root: str | os.PathLike[str] | None,
-             output_root: str | os.PathLike[str] | None) -> _Context:
+@dataclass(frozen=True, slots=True)
+class _Inputs:
+    """Everything a materialization depends on except the replayed snapshot."""
+
+    project: Path
+    data: Path
+    output: Path
+    code_digest: str
+    resources: SourceResourceSet
+    evidence: dict[str, str]
+    registry: SeriesRegistry
+    contract: SeriesContract
+    config_digest: str
+    envelope: dict[str, JSONValue]
+    policy: derived.FeaturePolicyV1
+    origins: tuple[str, ...]
+    binding: str
+
+
+def _inputs(project_root: str | os.PathLike[str], data_root: str | os.PathLike[str] | None,
+            output_root: str | os.PathLike[str] | None) -> _Inputs:
     project, data, output = _validate_roots(project_root, data_root, output_root)
     package = _package_root(project)
     code_digest = _source_digest(package)
@@ -465,33 +495,57 @@ def _context(project_root: str | os.PathLike[str], data_root: str | os.PathLike[
         output = _safe_path(data / "derived-v5", "output_root", existing=False)
     if envelope.get("schema_id") == _SOURCE_PREVIEW_SCHEMA and output == data / "derived":
         raise MaterializationError("Source preview publication cannot replace legacy derived artifacts.")
-    expectations, replay, source, verified_config_digest = _source_snapshot(
-        project, data, cast(str, envelope["requested_start"]), cast(str, envelope["requested_end"])
-    )
-    if verified_config_digest != config_digest or expectations.resource_sha256 != resources.resource_sha256:
-        raise MaterializationError("Source inputs changed while loading.")
     binding = _framed_digest(
         _BINDING_DIGEST_DOMAIN,
         [config_digest.encode("ascii"), _canonical(envelope)],
     )
+    return _Inputs(project, data, output, code_digest, resources, evidence, registry, contract,
+                   config_digest, envelope, policy, origins, binding)
+
+
+def _context(project_root: str | os.PathLike[str], data_root: str | os.PathLike[str] | None,
+             output_root: str | os.PathLike[str] | None, *, replay: Snapshot | None = None) -> _Context:
+    inputs = _inputs(project_root, data_root, output_root)
+    expectations, verified_replay, source, verified_config_digest = _source_snapshot(
+        inputs.project, inputs.data, cast(str, inputs.envelope["requested_start"]),
+        cast(str, inputs.envelope["requested_end"]), replay=replay,
+    )
+    if verified_config_digest != inputs.config_digest or expectations.resource_sha256 != inputs.resources.resource_sha256:
+        raise MaterializationError("Source inputs changed while loading.")
     return _Context(
-        project, data, output, envelope, policy, origins, registry, contract, expectations,
-        replay, source, config_digest, binding, code_digest, _environment_digest(),
+        inputs.project, inputs.data, inputs.output, inputs.envelope, inputs.policy, inputs.origins,
+        inputs.registry, inputs.contract, expectations, verified_replay, source, inputs.config_digest,
+        inputs.binding, inputs.code_digest, _environment_digest(),
     )
 
 
 def _recheck(context: _Context) -> None:
-    current = _context(context.project_root, context.data_root, context.output_root)
+    """Confirm nothing the context depends on changed, without replaying the snapshot.
+
+    Code, configuration, policy and environment are re-digested; the selected
+    snapshot's bytes are re-verified against the commitments the original
+    replay already validated, so its identities cannot have changed unless the
+    bytes did.
+    """
+    inputs = _inputs(context.project_root, context.data_root, context.output_root)
+    try:
+        verified = SnapshotStore(inputs.data).verify_bytes("model_v1")
+    except SnapshotError:
+        raise MaterializationError("Source, policy, code, or runtime inputs changed; retry.") from None
+    if isinstance(verified, SnapshotAbsent):
+        raise MaterializationError("Selected model_v1 source snapshot is absent.")
     if (
-        current.replay.snapshot_id != context.replay.snapshot_id
-        or current.replay.economic_content_sha256 != context.replay.economic_content_sha256
-        or current.expectations.resource_sha256 != context.expectations.resource_sha256
-        or current.config_digest != context.config_digest
-        or current.binding_config_digest != context.binding_config_digest
-        or current.code_digest != context.code_digest
-        or current.environment_digest != context.environment_digest
-        or current.policy.model_dump(mode="json") != context.policy.model_dump(mode="json")
-        or current.origins != context.origins
+        verified.acquisition_artifact_sha256 != context.replay.snapshot_id
+        or verified.economic_content_sha256 != context.replay.economic_content_sha256
+        or (verified.config_sha256, verified.resource_sha256)
+        != (context.expectations.config_sha256, context.expectations.resource_sha256)
+        or inputs.resources.resource_sha256 != context.expectations.resource_sha256
+        or inputs.config_digest != context.config_digest
+        or inputs.binding != context.binding_config_digest
+        or inputs.code_digest != context.code_digest
+        or _environment_digest() != context.environment_digest
+        or inputs.policy.model_dump(mode="json") != context.policy.model_dump(mode="json")
+        or inputs.origins != context.origins
     ):
         raise MaterializationError("Source, policy, code, or runtime inputs changed; retry.")
 
@@ -683,9 +737,14 @@ def materialize(project_root: str | os.PathLike[str], data_root: str | os.PathLi
 
 
 def load_published_features(project_root: str | os.PathLike[str], data_root: str | os.PathLike[str] | None = None,
-                            output_root: str | os.PathLike[str] | None = None) -> derived.VerifiedMasterFeatures:
-    """Load both masters, compare events/features to direct derivation, then return features."""
-    context = _context(project_root, data_root, output_root)
+                            output_root: str | os.PathLike[str] | None = None, *,
+                            snapshot: Snapshot | None = None) -> derived.VerifiedMasterFeatures:
+    """Load both masters, compare events/features to direct derivation, then return features.
+
+    ``snapshot`` lets a caller that already replayed and verified the selected
+    source snapshot (the CSV gate does) skip a second replay.
+    """
+    context = _context(project_root, data_root, output_root, replay=snapshot)
     if _existing(context.output_root, context.policy) != "complete":
         raise MaterializationError("Published master artifacts are incomplete.")
     event_identity, feature_identity = _identities(context)

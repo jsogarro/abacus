@@ -877,6 +877,38 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(before, {p: p.read_bytes() for p in (self.clone / "data").rglob("*") if p.is_file()})
 
 
+class SelectedSnapshotPassThroughTests(unittest.TestCase):
+    """The active-pair check receives the catalog's verified selection instead of replaying it."""
+
+    def test_active_pair_check_forwards_the_selected_snapshot(self):
+        from unittest.mock import patch
+        sentinel = object()
+        with patch("abacus_core.materialize.load_published_features", return_value=object()) as loader:
+            code = gate._validate_derived_pair(
+                Path("/nonexistent"), Path("/nonexistent"), active=True, resources=None,
+                snapshot_resources={}, snapshot=sentinel)
+        self.assertEqual(code, "ACCEPTED")
+        self.assertIs(loader.call_args.kwargs["snapshot"], sentinel)
+
+    def test_validate_derived_threads_selection_to_active_pair_only(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        sentinel = object()
+        calls = []
+
+        def fake_pair(project_root, root, *, active, resources, snapshot_resources, snapshot=None):
+            calls.append((active, snapshot))
+            return "ACCEPTED"
+
+        with patch.object(gate, "_validate_derived_pair", side_effect=fake_pair):
+            gate.validate_derived(
+                Path("/nonexistent"), Path("/nonexistent"),
+                set(gate.ACTIVE_DERIVED_FILES) | set(gate.LEGACY_DERIVED_FILES),
+                SimpleNamespace(schema="abacus-macro-data-contract-v3"),
+                None, None, {}, require_derived=True, selected_snapshot=sentinel)
+        self.assertEqual(sorted(calls, key=lambda c: c[0]), [(False, None), (True, sentinel)])
+
+
 def main():
     global RUNTIME, FIXTURE_RUNTIME, PREPARED, WORK, FIXTURE_RESOURCES
     parser = argparse.ArgumentParser(description=__doc__)

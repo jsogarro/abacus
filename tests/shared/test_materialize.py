@@ -88,6 +88,16 @@ def source_preview_inputs() -> tuple[dict, dict, dict, str]:
     return registry, contract, payload, canonical_config_digest(registry, contract)
 
 
+def inputs_for(context: materialize._Context) -> materialize._Inputs:
+    """Pin the recheck's re-derived inputs to a fixture context (legacy resources)."""
+    resources, evidence, _registry, _contract = materialize._resources(LEGACY_ROOT)
+    return materialize._Inputs(
+        context.project_root, context.data_root, context.output_root, context.code_digest,
+        resources, evidence, context.registry, context.contract, context.config_digest,
+        context.policy_envelope, context.policy, context.origins, context.binding_config_digest,
+    )
+
+
 class MaterializeTests(unittest.TestCase):
     def legacy_data(self, root: Path) -> Path:
         snapshot = DATA / "alfred" / "model_v1" / "snapshots" / LEGACY_SNAPSHOT_ID
@@ -133,7 +143,9 @@ class MaterializeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="abacus-materialize-") as directory:
             output = Path(directory).resolve() / "derived"
             context = self.context(output)
-            with patch.object(materialize, "_context", return_value=context), patch(
+            with patch.object(materialize, "_context", return_value=context), patch.object(
+                materialize, "_inputs", return_value=inputs_for(context)
+            ), patch(
                 "abacus_core.alfred._fetch_json", side_effect=AssertionError("network")
             ):
                 result = materialize.materialize(
@@ -157,7 +169,9 @@ class MaterializeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="abacus-materialize-") as directory:
             output = Path(directory).resolve() / "derived"
             context = self.context(output)
-            with patch.object(materialize, "_context", return_value=context):
+            with patch.object(materialize, "_context", return_value=context), patch.object(
+                materialize, "_inputs", return_value=inputs_for(context)
+            ):
                 first = materialize.materialize(
                     PROJECT, context.data_root, output, generated_at_utc="2026-09-17T00:00:00Z"
                 )
@@ -176,7 +190,9 @@ class MaterializeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="abacus-materialize-") as directory:
             output = Path(directory).resolve() / "derived"
             context = self.context(output)
-            with patch.object(materialize, "_context", return_value=context):
+            with patch.object(materialize, "_context", return_value=context), patch.object(
+                materialize, "_inputs", return_value=inputs_for(context)
+            ):
                 materialize.materialize(
                     PROJECT, context.data_root, output, generated_at_utc="2026-09-17T00:00:00Z"
                 )
@@ -204,18 +220,24 @@ class MaterializeTests(unittest.TestCase):
             sentinel = output / "master_events.csv"
             sentinel.write_bytes(b"sentinel")
             context = self.context(output)
-            with patch.object(materialize, "_context", return_value=context):
+            with patch.object(materialize, "_context", return_value=context), patch.object(
+                materialize, "_inputs", return_value=inputs_for(context)
+            ):
                 with self.assertRaises(materialize.MaterializationError):
                     materialize.materialize(PROJECT, context.data_root, output)
             self.assertEqual(sentinel.read_bytes(), b"sentinel")
 
             output = Path(directory).resolve() / "complete"
             context = self.context(output)
-            with patch.object(materialize, "_context", return_value=context):
+            with patch.object(materialize, "_context", return_value=context), patch.object(
+                materialize, "_inputs", return_value=inputs_for(context)
+            ):
                 materialize.materialize(PROJECT, context.data_root, output, generated_at_utc="2026-09-17T00:00:00Z")
             csv_path = output / feature_csv_name(context.policy)
             csv_path.write_bytes(csv_path.read_bytes() + b"\n")
-            with patch.object(materialize, "_context", return_value=context):
+            with patch.object(materialize, "_context", return_value=context), patch.object(
+                materialize, "_inputs", return_value=inputs_for(context)
+            ):
                 with self.assertRaises(DerivedIntegrityError):
                     materialize.load_published_features(PROJECT, context.data_root, output)
 
@@ -356,3 +378,82 @@ class MaterializeTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RecheckByDigestTests(unittest.TestCase):
+    """The pre-publication recheck must not replay the snapshot.
+
+    It compares the bytes on disk against the commitments the loaded context
+    already verified, plus the code, configuration, policy and environment
+    digests.  Replaying 689,671 rows to answer "did anything change" cost
+    seven to ten minutes, three times per materialization.
+    """
+
+    def temp_project(self, root: Path) -> tuple[Path, Path]:
+        project = root / "project"
+        shutil.copytree(PROJECT / "src", project / "src")
+        shutil.copytree(LEGACY_ROOT / "config", project / "config")
+        shutil.copytree(LEGACY_ROOT / "resources", project / "resources")
+        shutil.copytree(LEGACY_ROOT / "research", project / "research")
+        MaterializeTests().legacy_data(project / "data")
+        return project, project / "src" / "abacus_core" / "derived.py"
+
+    def test_recheck_verifies_bytes_without_replaying_the_snapshot(self) -> None:
+        from abacus_core import cache
+
+        with tempfile.TemporaryDirectory(prefix="abacus-recheck-") as directory:
+            root = Path(directory).resolve()
+            project, package_file = self.temp_project(root)
+            snapshot_dir = project / "data" / "alfred" / "model_v1" / "snapshots" / LEGACY_SNAPSHOT_ID
+            with patch.object(materialize.derived, "__file__", str(package_file)):
+                context = materialize._context(project, project / "data", root / "out")
+                with patch.object(cache.SnapshotStore, "read", side_effect=AssertionError("snapshot replayed")):
+                    materialize._recheck(context)
+                    for name in ("observations.csv", "receipts.csv", "manifest.csv"):
+                        path = snapshot_dir / name
+                        original = path.read_bytes()
+                        path.write_bytes(original + b"\n")
+                        with self.subTest(changed=name), self.assertRaises(materialize.MaterializationError):
+                            materialize._recheck(context)
+                        path.write_bytes(original)
+                    materialize._recheck(context)
+
+
+class SnapshotPassThroughTests(unittest.TestCase):
+    """A caller that already replayed the selected snapshot can hand it in."""
+
+    def test_load_published_features_accepts_verified_snapshot_without_replay(self) -> None:
+        from abacus_core import cache
+
+        tests = MaterializeTests()
+        with tempfile.TemporaryDirectory(prefix="abacus-passthrough-") as directory:
+            output = Path(directory).resolve() / "derived"
+            context = tests.context(output)
+            with patch.object(materialize, "_context", return_value=context), patch.object(
+                materialize, "_inputs", return_value=inputs_for(context)
+            ), patch("abacus_core.alfred._fetch_json", side_effect=AssertionError("network")):
+                materialize.materialize(PROJECT, context.data_root, output, generated_at_utc="2026-09-17T00:00:00Z")
+            # Real _context, real _inputs pinned to the legacy resources, no replay allowed.
+            read_resources = materialize._resources
+            with patch.object(materialize, "_inputs", return_value=inputs_for(context)), patch.object(
+                cache.SnapshotStore, "read", side_effect=AssertionError("snapshot replayed")
+            ), patch.object(materialize, "_resources", side_effect=lambda _p: read_resources(LEGACY_ROOT)), patch.object(
+                materialize, "load_series_config",
+                side_effect=lambda _p, *, evidence_documents=None: (context.registry, context.contract),
+            ):
+                loaded = materialize.load_published_features(
+                    PROJECT, context.data_root, output, snapshot=context.replay
+                )
+            self.assertTrue(loaded.pipeline_equal)
+
+    def test_mismatched_snapshot_is_rejected_before_any_replay(self) -> None:
+        from abacus_core import cache
+
+        tests = MaterializeTests()
+        with tempfile.TemporaryDirectory(prefix="abacus-mismatch-") as directory:
+            context = tests.context(Path(directory).resolve() / "derived")
+            # The checkout's own configuration requests 33 series; the legacy replay holds two.
+            with patch.object(cache.SnapshotStore, "read", side_effect=AssertionError("snapshot replayed")):
+                with self.assertRaisesRegex(materialize.MaterializationError, "does not match"):
+                    materialize._source_snapshot(PROJECT, context.data_root, "1990-01-01", "2025-12-31",
+                                                 replay=context.replay)

@@ -529,6 +529,26 @@ class SnapshotStore:
         result = self._manifest(_Reader(self.root, self.limits), purpose, snapshot_id)
         return result if isinstance(result, SnapshotAbsent) else result[1]
 
+    def verify_bytes(self, purpose: SelectionPurpose, *, snapshot_id: str | None = None,
+                     ) -> CsvSnapshotManifestV1 | SnapshotAbsent:
+        """Confirm the snapshot's bytes still match their commitments, without parsing rows.
+
+        The manifest is bound to selection.csv (or addressed by id) and the two
+        data files to the manifest's file commitments, exactly as ``read`` checks
+        them, so a caller that already replayed this snapshot can re-establish
+        that nothing on disk changed in the time it takes to hash three files.
+        """
+        reader = _Reader(self.root, self.limits)
+        located = self._manifest(reader, purpose, snapshot_id)
+        if isinstance(located, SnapshotAbsent):
+            return located
+        directory, manifest = located
+        _committed(reader.required_file((*directory, "observations.csv"), "observations"),
+                   manifest.observations_file, "observations")
+        _committed(reader.required_file((*directory, "receipts.csv"), "receipts"),
+                   manifest.receipts_file, "receipts")
+        return manifest
+
     def read(self, purpose: SelectionPurpose, *, expectations: SnapshotExpectations | None,
              snapshot_id: str | None = None) -> Snapshot | SnapshotAbsent:
         """Verify bytes, scope, receipts and history before returning compatible data.
