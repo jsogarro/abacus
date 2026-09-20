@@ -24,6 +24,7 @@ from unittest.mock import patch
 
 import abacus_core.delivery as d
 from test_foundations import OfflineTestCase
+from _mypy_cache import shared_mypy_cache_dir
 
 
 CORE = ("__init__", "alignment", "alfred", "alfred_types", "cache", "cache_writer", "contracts",
@@ -850,7 +851,7 @@ from abacus_core.delivery import Delivery, DeliveryLimits, DeliverySession, File
             path = self.root / (name + ".py")
             path.write_text(text)
             result = subprocess.run([sys.executable, "-B", "-m", "mypy", "--config-file", str(PROJECT / "pyproject.toml"),
-                                     "--cache-dir", str(self.root / "mypy-cache"), "--no-error-summary", str(path)],
+                                     "--cache-dir", str(shared_mypy_cache_dir()), "--no-error-summary", str(path)],
                                     cwd=self.root, env={"MYPYPATH": str(PROJECT / "src")}, capture_output=True, text=True, timeout=60)
             diagnostics = [line.rsplit("[", 1)[1].rstrip("]") for line in result.stdout.splitlines() if ": error:" in line]
             self.assertEqual(diagnostics, expected_codes, result.stdout + result.stderr)

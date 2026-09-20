@@ -30,6 +30,7 @@ from abacus_core.cache import ReadLimits, Snapshot, SnapshotAbsent, SnapshotErro
 from abacus_core.contracts import AcquisitionRequestV1
 from test_foundations import OfflineTestCase
 from test_series import fixture as config_fixture
+from _mypy_cache import shared_mypy_cache_dir
 
 
 SELECTION = ("schema_id", "snapshot_id", "manifest_sha256")
@@ -927,7 +928,7 @@ def bad(store: SnapshotStore, snapshot: Snapshot) -> None:
                 path = root / f"{name}.py"
                 path.write_text(code)
                 run = subprocess.run([sys.executable, "-B", "-m", "mypy", "--strict", "--no-error-summary", "--no-pretty",
-                    "--cache-dir", str(root / "cache"), "--config-file", str(project / "pyproject.toml"), str(path)],
+                    "--cache-dir", str(shared_mypy_cache_dir()), "--config-file", str(project / "pyproject.toml"), str(path)],
                     cwd=root, env={}, capture_output=True, text=True, timeout=60)
                 self.assertEqual(run.stderr, "")
                 if name == "positive":

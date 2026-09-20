@@ -27,6 +27,7 @@ from abacus_core.cache_writer import SnapshotWriter, SnapshotWriteError, seriali
 import abacus_core.cache_writer as writer_module
 from test_csv_snapshots import Fixture, GOLDENS, source_fixture_rows, raw
 from test_foundations import OfflineTestCase
+from _mypy_cache import shared_mypy_cache_dir
 
 
 def acquired(fixture, *, events=None):
@@ -775,7 +776,7 @@ def bad(writer: SnapshotWriter, lease: WriterLease, encoded: SerializedSnapshot,
                 path = root / f"{name}.py"
                 path.write_text(code)
                 run = subprocess.run([sys.executable, "-B", "-m", "mypy", "--strict", "--no-error-summary", "--no-pretty",
-                    "--cache-dir", str(root / "cache"), "--config-file", str(project / "pyproject.toml"), str(path)],
+                    "--cache-dir", str(shared_mypy_cache_dir()), "--config-file", str(project / "pyproject.toml"), str(path)],
                     cwd=root, env={}, capture_output=True, text=True, timeout=60)
                 self.assertEqual(run.stderr, "")
                 if name == "positive":

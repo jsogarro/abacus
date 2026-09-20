@@ -35,6 +35,7 @@ from abacus_core.provenance import (
 )
 from abacus_core.types import JSONValueError, SeriesId
 from test_foundations import HostileObject, NumericProtocol, OfflineTestCase
+from _mypy_cache import shared_mypy_cache_dir
 
 
 ECONOMIC_BYTES = (
@@ -618,7 +619,7 @@ def bad(receipt: CsvReceiptV1) -> None:
                 path = folder / f"{name}.py"
                 path.write_text(code)
                 process = subprocess.run([sys.executable, "-B", "-m", "mypy", "--strict", "--no-error-summary", "--no-pretty",
-                    "--cache-dir", str(folder / "cache"), "--config-file", str(root / "pyproject.toml"), str(path)],
+                    "--cache-dir", str(shared_mypy_cache_dir()), "--config-file", str(root / "pyproject.toml"), str(path)],
                     cwd=folder, capture_output=True, text=True, timeout=60, env={}, check=False)
                 self.assertEqual(process.stderr, "")
                 if name == "positive":
