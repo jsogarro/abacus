@@ -636,16 +636,17 @@ def _missing_state(events: pd.DataFrame, row: RawMissingObservation,
 
 
 def _state_row(events: pd.DataFrame, row: RawMissingObservation,
-               state: _MissingState) -> dict[str, object]:
+               state: _MissingState, *,
+               templates: Mapping[_ObservationKey, Mapping[str, object]],
+               ) -> dict[str, object]:
     period_start = _pd_date(row["period_start"], "period_start")
     period_end = _pd_date(row["period_end"], "period_end")
     known_at = _missing_known_at(row)
-    template = events.loc[
-        (events.series == row["series"]) &
-        (events.period_start == period_start) &
-        (events.period_end == period_end)]
+    # The tombstone inherits the non-overridden columns of the first finite
+    # row for its interval, indexed once by the caller.
+    template_row = templates.get((row["series"], period_start, period_end))
     data: dict[str, object] = {
-        column: template.iloc[0][column] if not template.empty else None
+        column: template_row[column] if template_row is not None else None
         for column in events.columns if column != "state"
     }
     data.update({
@@ -657,6 +658,17 @@ def _state_row(events: pd.DataFrame, row: RawMissingObservation,
         "realtime_end": row["realtime_end"], "state": state,
     })
     return data
+
+
+def _template_index(frame: pd.DataFrame) -> dict[_ObservationKey, dict[str, object]]:
+    """First finite row per interval, in frame order, for tombstone templates."""
+    templates: dict[_ObservationKey, dict[str, object]] = {}
+    for row in frame.to_dict(orient="records"):
+        record = cast(dict[str, object], row)
+        templates.setdefault(
+            _event_key(record.get("series"), record.get("period_start"), record.get("period_end")),
+            record)
+    return templates
 
 
 def _state_frame(events: pd.DataFrame, rows: list[dict[str, object]]) -> pd.DataFrame:
@@ -684,6 +696,7 @@ def _select_alfred_state(frame: pd.DataFrame, payload: AlfredTemporalPayload,
         return _state_frame(frame, rows)
 
     finite_by_date, finite_series = _finite_event_index(frame)
+    templates = _template_index(frame)
     candidates: dict[_ObservationKey, tuple[pd.Timestamp, dict[str, object]]] = {}
     for data in rows:
         key = _event_key(data.get("series"), data.get("period_start"), data.get("period_end"))
@@ -705,7 +718,7 @@ def _select_alfred_state(frame: pd.DataFrame, payload: AlfredTemporalPayload,
         state = _missing_state(
             frame, missing_row, validated["period_policies"],
             state_explicit=validated["state_explicit"])
-        data = _state_row(frame, missing_row, state)
+        data = _state_row(frame, missing_row, state, templates=templates)
         previous = candidates.get(missing_key)
         if previous is not None and previous[0] == known_at:
             raise ValueError("Conflicting ALFRED state versions")
@@ -723,9 +736,13 @@ def _select_alfred_state_history(frame: pd.DataFrame,
     validated = _validated_temporal_payload(
         payload.get("raw_missing_observations"), payload.get("period_policies"),
         payload.get("tombstone_observations"))
-    rows = [{**{column: finite_row[column] for column in frame.columns if column != "state"},
-             "state": "finite"} for _, finite_row in frame.iterrows()]
+    columns = [column for column in frame.columns if column != "state"]
+    rows = [{**{column: record[column] for column in columns}, "state": "finite"}
+            for record in frame.to_dict(orient="records")]
     finite_by_date, finite_series = _finite_event_index(frame)
+    # Index the first finite row per interval once instead of scanning the
+    # whole frame per tombstone (3,579 scans over 689k rows on the v5 snapshot).
+    templates = _template_index(frame)
     for missing_row in validated["tombstone_observations"]:
         raw_row = _raw_missing_as_raw(missing_row)
         if _missing_event_key(frame, raw_row, validated["period_policies"],
@@ -734,7 +751,8 @@ def _select_alfred_state_history(frame: pd.DataFrame,
         rows.append(_state_row(
             frame, missing_row,
             _missing_state(frame, missing_row, validated["period_policies"],
-                           state_explicit=validated["state_explicit"])))
+                           state_explicit=validated["state_explicit"]),
+            templates=templates))
     return _state_frame(frame, rows)
 
 

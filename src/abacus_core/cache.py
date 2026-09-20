@@ -186,14 +186,19 @@ class Snapshot:
     _events: pd.DataFrame = field(repr=False, compare=False)
     _economic: EconomicContentV1 = field(repr=False)
     _receipts: tuple[ReceiptReferenceV1, ...] = field(repr=False)
+    _state_history: pd.DataFrame | None = field(default=None, repr=False, compare=False)
 
     def __init__(self, manifest: CsvSnapshotManifestV1, events: pd.DataFrame, economic: EconomicContentV1,
                  receipts: tuple[ReceiptReferenceV1, ...]) -> None:
         object.__setattr__(self, "state", "complete_compatible")
         object.__setattr__(self, "_manifest", CsvSnapshotManifestV1(manifest.to_dict()))
         object.__setattr__(self, "_events", deepcopy(events))
-        object.__setattr__(self, "_economic", deepcopy(economic))
+        # EconomicContentV1 is a frozen tree of frozen dataclasses and tuples, so
+        # sharing it is safe; deep-copying 689k observations cost tens of seconds
+        # on construction and again on every access.
+        object.__setattr__(self, "_economic", economic)
         object.__setattr__(self, "_receipts", deepcopy(receipts))
+        object.__setattr__(self, "_state_history", None)
 
     @property
     def manifest(self) -> CsvSnapshotManifestV1:
@@ -221,13 +226,21 @@ class Snapshot:
                         lambda: _temporal.events_asof_state(self.events, origin, first))
 
     def events_with_state(self) -> pd.DataFrame:
-        """Return the complete explicit state history for the cached events."""
-        return _checked("INVALID_OBSERVATIONS", "observations",
-                        lambda: _temporal.events_with_state(self.events))
+        """Return the complete explicit state history for the cached events.
+
+        Built once per snapshot (it is a pure function of the cached events) and
+        handed out as a detached copy on every call.
+        """
+        history = self._state_history
+        if history is None:
+            history = _checked("INVALID_OBSERVATIONS", "observations",
+                               lambda: _temporal.events_with_state(self.events))
+            object.__setattr__(self, "_state_history", history)
+        return deepcopy(history)
 
     @property
     def economic_content(self) -> EconomicContentV1:
-        return deepcopy(self._economic)
+        return self._economic
 
     @property
     def raw_observations(self) -> tuple[RawObservation, ...]:

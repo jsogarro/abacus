@@ -898,6 +898,31 @@ class SnapshotReaderTests(OfflineTestCase):
         self.assertEqual(csv.field_size_limit(), before)
 
 
+    def test_state_history_is_built_once_per_snapshot_and_returned_detached(self):
+        fixture = Fixture("cadence_probes")
+        fixture.write(self.root, body=True)
+        result = self.load(fixture)
+        with patch.object(temporal, "events_with_state", wraps=temporal.events_with_state) as builder:
+            first = result.events_with_state()
+            second = result.events_with_state()
+        self.assertEqual(builder.call_count, 1)
+        pd.testing.assert_frame_equal(first, second)
+        first.loc[first.index[0], "value"] = -1.0
+        self.assertNotEqual(second["value"].iloc[0], -1.0)
+        pd.testing.assert_frame_equal(result.events_with_state(), second)
+
+    def test_immutable_economic_content_is_shared_rather_than_deep_copied(self):
+        fixture = Fixture("cadence_probes")
+        fixture.write(self.root, body=True)
+        result = self.load(fixture)
+        with patch("abacus_core.cache.deepcopy", wraps=copy.deepcopy) as copier:
+            content = result.economic_content
+        self.assertFalse(any(call.args and call.args[0] is result._economic for call in copier.call_args_list))
+        self.assertEqual(content, result.economic_content)
+        with self.assertRaises(FrozenInstanceError):
+            content.observations[0].native_value = 12.
+
+
 class SnapshotTypingTests(OfflineTestCase):
     def test_public_canaries_exact_diagnostics(self):
         positive = '''from typing import assert_type

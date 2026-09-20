@@ -1023,6 +1023,31 @@ class PreparedStateSelectionTest(unittest.TestCase):
             t.events_asof_state(bad, "2020-04-30")
 
 
+class TombstoneTemplateTest(unittest.TestCase):
+    """A tombstone row inherits the per-series metadata of its interval's finite row."""
+
+    TEMPLATE_COLUMNS = ("native_cadence", "provider_frequency", "period_policy", "availability_convention")
+
+    def assert_inherits(self, frame, reference):
+        """Every masked row carries its series' finite metadata from ``reference``."""
+        finite = reference.loc[reference.state.eq("finite")]
+        masked = frame.loc[~frame.state.eq("finite")]
+        self.assertFalse(masked.empty)
+        for _, row in masked.iterrows():
+            same = finite.loc[finite.series == row.series]
+            self.assertFalse(same.empty)
+            for column in self.TEMPLATE_COLUMNS:
+                with self.subTest(column=column, version=row.version):
+                    self.assertIsNotNone(row[column])
+                    self.assertEqual(row[column], same.iloc[0][column])
+
+    def test_state_history_and_asof_state_carry_template_metadata(self):
+        frame = alfred_withdrawal_frame()
+        history = t.events_with_state(frame)
+        self.assert_inherits(history, history)
+        self.assert_inherits(t.events_asof_state(frame, "2020-03-11"), history)
+
+
 class _CountingPayload:
     """A metadata value that counts how often pandas deep-copies it."""
 
