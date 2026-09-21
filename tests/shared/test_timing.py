@@ -107,6 +107,36 @@ class TimingPolicyTests(unittest.TestCase):
                         min_train_months=12,
                     )
 
+    def test_verified_rolling_folds_have_fixed_width_membership(self) -> None:
+        index = month_ends(start="2000-01-31", periods=180)
+        for years in (5, 10):
+            with self.subTest(years=years):
+                declared = policy(
+                    mode="rolling",
+                    rolling_window_years=years,
+                    validation_months=2,
+                    test_months=2,
+                    embargo_months=2,
+                    rolling_status="verified",
+                )
+                folds = timing.build_monthly_folds(
+                    index,
+                    declared,
+                    n_folds=2,
+                    min_train_months=1,
+                )
+                width = years * 12
+                self.assertEqual(len(folds), 2)
+                for fold in folds:
+                    self.assertEqual(len(fold.train_positions), width)
+                    self.assertEqual(
+                        fold.train_positions,
+                        tuple(range(fold.train_positions[-1] - width + 1, fold.train_positions[-1] + 1)),
+                    )
+                    self.assertEqual(len(fold.embargo_positions), 2)
+                    self.assertTrue(set(fold.train_positions).isdisjoint(fold.validation_positions))
+                    self.assertTrue(set(fold.validation_positions).isdisjoint(fold.test_positions))
+
 
 class FoldWindowTests(unittest.TestCase):
     def test_expanding_monthly_folds_have_explicit_nonzero_embargo_and_boundaries(self) -> None:

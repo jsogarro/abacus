@@ -142,9 +142,8 @@ class TimingPolicy:
     """Immutable monthly timing declaration.
 
     ``rolling_window_years`` is required to be five or ten only for rolling
-    policies.  ``rolling_status`` is carried into identities and metadata;
-    rolling execution remains unavailable in this E1 contract even if a
-    future caller supplies an externally verified status.
+    policies.  Rolling execution requires ``rolling_status="verified"`` so
+    every fitted consumer must opt into the explicit fold memberships.
 
     ``stage`` and ``wave_id`` are accepted as keyword aliases for
     ``stage_id``.  ``rolling_years`` is an alias for
@@ -480,11 +479,11 @@ def build_monthly_folds(
 ) -> tuple[FoldWindow, ...]:
     """Build deterministic monthly folds from an increasing month-end index.
 
-    Expanding folds use the historical layout exactly: a train prefix, a
-    nonzero embargo gap, validation, and adjacent test positions.  The step
-    calculation is the existing ``make_walkforward_folds`` calculation.  A
-    rolling policy is rejected explicitly, regardless of its status, because
-    no fitted-consumer membership proof is part of this contract.
+    Expanding folds use a train prefix. Rolling folds use a fixed 60- or
+    120-month training window. Both modes have a nonzero embargo gap,
+    validation, and adjacent test positions. Rolling execution requires a
+    verified policy because fitted consumers must honor the returned
+    memberships explicitly.
 
     If the index cannot contain one complete fold, the result is the explicit
     empty tuple.  No integer horizon is used to infer purge positions.
@@ -492,31 +491,33 @@ def build_monthly_folds(
     normalized_months, folds, minimum = _validate_fold_inputs(
         month_ends, policy, n_folds, min_train_months
     )
-    if policy.mode == "rolling":
+    if policy.mode == "rolling" and policy.rolling_status != "verified":
         raise RollingUnavailableError(
-            "Rolling fold execution is pending explicit fitted-consumer membership verification"
+            "Rolling fold execution requires rolling_status='verified' after fitted-consumer membership verification"
         )
 
     n_obs = len(normalized_months)
     validation = policy.validation_months
     test = policy.test_months
     embargo = policy.embargo_months
-    first_test_end = minimum + embargo + validation + test
+    window = policy.rolling_window_years * 12 if policy.mode == "rolling" else minimum
+    first_test_end = window + embargo + validation + test
     room = n_obs - first_test_end
     step = max(test, room // max(folds - 1, 1)) if room > 0 else test
 
     result: list[FoldWindow] = []
     for fold_id in range(folds):
-        train_end = minimum + fold_id * step
+        train_end = window + fold_id * step
         validation_start = train_end + embargo
         validation_end = validation_start + validation
         test_start = validation_end
         test_end = test_start + test
         if test_end > n_obs:
             break
+        train_start = train_end - window if policy.mode == "rolling" else 0
         result.append(
             FoldWindow(
-                train_positions=tuple(range(0, train_end)),
+                train_positions=tuple(range(train_start, train_end)),
                 validation_positions=tuple(range(validation_start, validation_end)),
                 test_positions=tuple(range(test_start, test_end)),
                 purge_positions=(),
