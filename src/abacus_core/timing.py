@@ -34,7 +34,7 @@ type TimingMode = Literal["expanding", "rolling"]
 type RollingStatus = Literal["pending", "verified"]
 type DateLike = str | date | datetime | pd.Timestamp
 
-_SCHEMA = "abacus-timing-v1"
+_SCHEMA = "abacus-timing-v2"
 _MODES: tuple[TimingMode, ...] = ("expanding", "rolling")
 _ROLLING_STATUSES: tuple[RollingStatus, ...] = ("pending", "verified")
 
@@ -142,7 +142,9 @@ class TimingPolicy:
     """Immutable monthly timing declaration.
 
     ``rolling_window_years`` is required to be five or ten only for rolling
-    policies.  Rolling execution requires ``rolling_status="verified"`` so
+    policies; that field declares the window's total calendar span, and the
+    purge and embargo blocks are declared integers carved out of months
+    inside it.  Rolling execution requires ``rolling_status="verified"`` so
     every fitted consumer must opt into the explicit fold memberships.
 
     ``stage`` and ``wave_id`` are accepted as keyword aliases for
@@ -155,6 +157,7 @@ class TimingPolicy:
     validation_months: int
     test_months: int
     embargo_months: int
+    purge_months: int
     lookback: int
     stage_id: str
     rolling_status: RollingStatus
@@ -169,6 +172,7 @@ class TimingPolicy:
         lookback: int = 0,
         stage_id: str = "E1",
         rolling_status: RollingStatus = "pending",
+        purge_months: int = 0,
         *,
         stage: str | None = None,
         wave_id: str | None = None,
@@ -195,21 +199,24 @@ class TimingPolicy:
         object.__setattr__(self, "lookback", lookback)
         object.__setattr__(self, "stage_id", stage_id)
         object.__setattr__(self, "rolling_status", rolling_status)
+        object.__setattr__(self, "purge_months", purge_months)
         self.__post_init__()
 
     def __post_init__(self) -> None:
         if type(self.mode) is not str or self.mode not in _MODES:
             raise TimingError("mode must be expanding or rolling")
-        for label, value in (
-            ("validation_months", self.validation_months),
-            ("test_months", self.test_months),
-        ):
-            normalized = _exact_int(value, label)
-            if normalized <= 0:
-                raise TimingError(f"{label} must be positive")
+        validation = _exact_int(self.validation_months, "validation_months")
+        if validation < 0:
+            raise TimingError("validation_months must be nonnegative")
+        test = _exact_int(self.test_months, "test_months")
+        if test <= 0:
+            raise TimingError("test_months must be positive")
         embargo = _exact_int(self.embargo_months, "embargo_months")
         if embargo <= 0:
             raise TimingError("embargo_months must be nonzero and positive")
+        purge = _exact_int(self.purge_months, "purge_months")
+        if purge < 0:
+            raise TimingError("purge_months must be nonnegative")
         lookback = _exact_int(self.lookback, "lookback")
         if lookback < 0:
             raise TimingError("lookback must be nonnegative")
@@ -226,6 +233,8 @@ class TimingPolicy:
             raise TimingError("rolling policies require a 5 or 10 year window")
         if self.mode == "expanding" and window is not None:
             raise TimingError("expanding policies cannot declare a rolling window")
+        if self.mode == "rolling" and window is not None and purge + embargo >= window * 12:
+            raise TimingError("purge and embargo must leave at least one training month in the rolling window")
 
     @property
     def identity(self) -> str:
@@ -271,6 +280,7 @@ class TimingPolicy:
             "validation_months": self.validation_months,
             "test_months": self.test_months,
             "embargo_months": self.embargo_months,
+            "purge_months": self.purge_months,
             "lookback": self.lookback,
             "stage_id": self.stage_id,
             "rolling_status": self.rolling_status,

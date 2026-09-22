@@ -26,6 +26,7 @@ def policy(
     validation_months: int = 2,
     test_months: int = 2,
     embargo_months: int = 2,
+    purge_months: int = 0,
     lookback: int = 1,
     stage_id: str = "E1",
     rolling_status: timing.RollingStatus = "pending",
@@ -36,6 +37,7 @@ def policy(
         validation_months=validation_months,
         test_months=test_months,
         embargo_months=embargo_months,
+        purge_months=purge_months,
         lookback=lookback,
         stage_id=stage_id,
         rolling_status=rolling_status,
@@ -136,6 +138,31 @@ class TimingPolicyTests(unittest.TestCase):
                     self.assertEqual(len(fold.embargo_positions), 2)
                     self.assertTrue(set(fold.train_positions).isdisjoint(fold.validation_positions))
                     self.assertTrue(set(fold.validation_positions).isdisjoint(fold.test_positions))
+
+    def test_purge_months_is_declared_nonnegative_and_part_of_identity(self) -> None:
+        base = policy()
+        purged = policy(purge_months=6)
+        self.assertEqual(base.purge_months, 0)
+        self.assertEqual(purged.purge_months, 6)
+        self.assertNotEqual(base.identity, purged.identity)
+        self.assertEqual(purged.to_dict()["purge_months"], 6)
+        self.assertEqual(purged.to_dict()["schema"], "abacus-timing-v2")
+        with self.assertRaisesRegex(timing.TimingError, "purge_months must be nonnegative"):
+            policy(purge_months=-1)
+        with self.assertRaisesRegex(timing.TimingError, "purge_months"):
+            policy(purge_months=True)
+
+    def test_validation_months_zero_is_accepted_and_negative_is_rejected(self) -> None:
+        declared = policy(validation_months=0)
+        self.assertEqual(declared.validation_months, 0)
+        with self.assertRaisesRegex(timing.TimingError, "validation_months must be nonnegative"):
+            policy(validation_months=-1)
+        with self.assertRaisesRegex(timing.TimingError, "test_months must be positive"):
+            policy(test_months=0)
+
+    def test_rolling_gap_must_leave_training_months(self) -> None:
+        with self.assertRaisesRegex(timing.TimingError, "leave at least one training month"):
+            policy(mode="rolling", rolling_window_years=5, purge_months=50, embargo_months=10)
 
 
 class FoldWindowTests(unittest.TestCase):
