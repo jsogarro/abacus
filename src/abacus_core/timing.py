@@ -3,8 +3,9 @@
 The contracts in this module describe calendar boundaries and explicit row
 membership.  They do not acquire data, fit models, or infer a purge from a
 nominal forecast horizon.  Expanding folds retain the historical Abacus
-position semantics.  Rolling windows are declared, but remain unavailable
-until every fitted consumer has been audited for explicit membership.
+position semantics.  Rolling windows carry a fixed-width span with the purge
+and embargo blocks inside it, and only execute once every fitted consumer
+has been audited for explicit membership and the policy is verified.
 """
 from __future__ import annotations
 
@@ -495,11 +496,20 @@ def build_monthly_folds(
 ) -> tuple[FoldWindow, ...]:
     """Build deterministic monthly folds from an increasing month-end index.
 
-    Expanding folds use a train prefix. Rolling folds use a fixed 60- or
-    120-month training window. Both modes have a nonzero embargo gap,
-    validation, and adjacent test positions. Rolling execution requires a
-    verified policy because fitted consumers must honor the returned
-    memberships explicitly.
+    Expanding folds use a train prefix, followed by an optional purge block,
+    a nonzero embargo, and adjacent validation/test positions; the historical
+    prefix layout is otherwise unchanged. Rolling folds carry a fixed 60- or
+    120-month span whose *entire width* is training months plus the purge and
+    embargo carved out of that same span (no validation block is allowed for
+    rolling policies), and step annually by ``test_months`` so every fold's
+    test block picks up immediately where the previous one ended. Rolling
+    execution requires a verified policy because fitted consumers must honor
+    the returned memberships explicitly.
+
+    ``n_folds=None`` builds every fold that fits the index — contiguous test
+    blocks stepping by ``test_months`` — rather than a fixed count spaced to
+    span the index; passing an explicit ``n_folds`` keeps the historical
+    expanding-fold spacing.
 
     If the index cannot contain one complete fold, the result is the explicit
     empty tuple.  No integer horizon is used to infer purge positions.
@@ -515,21 +525,28 @@ def build_monthly_folds(
     n_obs = len(normalized_months)
     validation = policy.validation_months
     test = policy.test_months
+    purge = policy.purge_months
     embargo = policy.embargo_months
-    window = policy.rolling_window_years * 12 if policy.mode == "rolling" else minimum
-    first_test_end = window + embargo + validation + test
-    if n_folds is None:
-        step = test
+    gap = purge + embargo
+    if policy.mode == "rolling":
+        years = policy.rolling_window_years
+        if years is None:
+            raise TimingError("rolling policies require a 5 or 10 year window")
+        span = years * 12                      # the blueprint's fixed-width window
+        window = span - gap                    # training months inside the span
+        step = test                            # annual re-estimation: contiguous test blocks
     else:
+        window = minimum
+        first_test_end = window + gap + validation + test
         room = n_obs - first_test_end
-        step = max(test, room // max(folds - 1, 1)) if room > 0 else test
+        step = (max(test, room // max(folds - 1, 1)) if room > 0 else test) if n_folds is not None else test
 
     result: list[FoldWindow] = []
     for fold_id in range(folds):
         train_end = window + fold_id * step
-        validation_start = train_end + embargo
-        validation_end = validation_start + validation
-        test_start = validation_end
+        embargo_start = train_end + purge
+        validation_start = embargo_start + embargo
+        test_start = validation_start + validation
         test_end = test_start + test
         if test_end > n_obs:
             break
@@ -537,10 +554,10 @@ def build_monthly_folds(
         result.append(
             FoldWindow(
                 train_positions=tuple(range(train_start, train_end)),
-                validation_positions=tuple(range(validation_start, validation_end)),
+                validation_positions=tuple(range(validation_start, test_start)),
                 test_positions=tuple(range(test_start, test_end)),
-                purge_positions=(),
-                embargo_positions=tuple(range(train_end, validation_start)),
+                purge_positions=tuple(range(train_end, embargo_start)),
+                embargo_positions=tuple(range(embargo_start, validation_start)),
                 month_ends=normalized_months,
                 policy_identity=policy.identity,
                 fold_id=fold_id,

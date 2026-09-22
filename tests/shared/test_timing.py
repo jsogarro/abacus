@@ -114,30 +114,53 @@ class TimingPolicyTests(unittest.TestCase):
         for years in (5, 10):
             with self.subTest(years=years):
                 declared = policy(
-                    mode="rolling",
-                    rolling_window_years=years,
-                    validation_months=2,
-                    test_months=2,
-                    embargo_months=2,
-                    rolling_status="verified",
+                    mode="rolling", rolling_window_years=years, validation_months=2,
+                    test_months=2, embargo_months=2, purge_months=1, rolling_status="verified",
                 )
-                folds = timing.build_monthly_folds(
-                    index,
-                    declared,
-                    n_folds=2,
-                    min_train_months=1,
-                )
-                width = years * 12
+                folds = timing.build_monthly_folds(index, declared, n_folds=2, min_train_months=1)
+                span = years * 12
                 self.assertEqual(len(folds), 2)
                 for fold in folds:
-                    self.assertEqual(len(fold.train_positions), width)
+                    self.assertEqual(
+                        len(fold.train_positions) + len(fold.purge_positions) + len(fold.embargo_positions), span
+                    )
+                    self.assertEqual(len(fold.train_positions), span - 3)
                     self.assertEqual(
                         fold.train_positions,
-                        tuple(range(fold.train_positions[-1] - width + 1, fold.train_positions[-1] + 1)),
+                        tuple(range(fold.train_positions[-1] - (span - 3) + 1, fold.train_positions[-1] + 1)),
                     )
+                    self.assertEqual(len(fold.purge_positions), 1)
                     self.assertEqual(len(fold.embargo_positions), 2)
                     self.assertTrue(set(fold.train_positions).isdisjoint(fold.validation_positions))
                     self.assertTrue(set(fold.validation_positions).isdisjoint(fold.test_positions))
+                self.assertEqual(folds[1].test_positions[0], folds[0].test_positions[-1] + 1)
+
+    def test_rolling_folds_reproduce_blueprint_v5_label_counts(self) -> None:
+        """A-3 / PR-3.6: 120-month span, purge h and embargo max(3, h-1) inside it, no validation."""
+        index = month_ends(start="1990-01-31", periods=432)   # 1990-01 .. 2025-12
+        for horizon, expected_labels in ((1, 116), (3, 114), (6, 109), (12, 97)):
+            with self.subTest(horizon=horizon):
+                declared = timing.TimingPolicy(
+                    mode="rolling", rolling_window_years=10, validation_months=0,
+                    test_months=12, embargo_months=max(3, horizon - 1),
+                    purge_months=horizon, rolling_status="verified",
+                )
+                folds = timing.build_monthly_folds(index, declared, n_folds=None, min_train_months=1)
+                self.assertEqual(len(folds), 26)
+                first = folds[0]
+                self.assertEqual(len(first.train_positions), expected_labels)
+                self.assertEqual(len(first.purge_positions), horizon)
+                self.assertEqual(len(first.embargo_positions), max(3, horizon - 1))
+                self.assertEqual(
+                    len(first.train_positions) + len(first.purge_positions) + len(first.embargo_positions), 120
+                )
+                self.assertEqual(first.validation_positions, ())
+                self.assertEqual(first.test_origins[0], pd.Timestamp("2000-01-31"))
+                self.assertEqual(len(first.test_positions), 12)
+                self.assertEqual(folds[-1].test_origins[-1], pd.Timestamp("2025-12-31"))
+                for earlier, later in zip(folds, folds[1:]):
+                    self.assertEqual(later.train_positions[0] - earlier.train_positions[0], 12)
+                    self.assertEqual(later.test_positions[0], earlier.test_positions[-1] + 1)
 
     def test_purge_months_is_declared_nonnegative_and_part_of_identity(self) -> None:
         base = policy()
@@ -256,6 +279,16 @@ class FoldWindowTests(unittest.TestCase):
         self.assertEqual(every[0].train_positions, explicit[0].train_positions)
         with self.assertRaisesRegex(timing.TimingError, "n_folds must be positive"):
             timing.build_monthly_folds(index, declared, n_folds=0, min_train_months=4)
+
+    def test_expanding_folds_with_purge_insert_the_block_before_the_embargo(self) -> None:
+        index = month_ends(periods=18)
+        declared = policy(validation_months=2, test_months=2, embargo_months=2, purge_months=1, lookback=0)
+        folds = timing.build_monthly_folds(index, declared, n_folds=1, min_train_months=4)
+        self.assertEqual(folds[0].train_positions, (0, 1, 2, 3))
+        self.assertEqual(folds[0].purge_positions, (4,))
+        self.assertEqual(folds[0].embargo_positions, (5, 6))
+        self.assertEqual(folds[0].validation_positions, (7, 8))
+        self.assertEqual(folds[0].test_positions, (9, 10))
 
     def test_fold_serialization_is_detached_and_identity_is_stable(self) -> None:
         fold = valid_fold()
