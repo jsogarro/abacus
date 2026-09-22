@@ -316,8 +316,8 @@ class FoldWindow:
     fold_id: int = 0
     train_start: pd.Timestamp = field(init=False)
     train_end: pd.Timestamp = field(init=False)
-    validation_start: pd.Timestamp = field(init=False)
-    validation_end: pd.Timestamp = field(init=False)
+    validation_start: pd.Timestamp | None = field(init=False)
+    validation_end: pd.Timestamp | None = field(init=False)
     test_start: pd.Timestamp = field(init=False)
     test_end: pd.Timestamp = field(init=False)
     training_cutoff: pd.Timestamp = field(init=False)
@@ -326,7 +326,7 @@ class FoldWindow:
 
     def __post_init__(self) -> None:
         train = _position_tuple(self.train_positions, "train", allow_empty=False)
-        validation = _position_tuple(self.validation_positions, "validation", allow_empty=False)
+        validation = _position_tuple(self.validation_positions, "validation", allow_empty=True)
         test = _position_tuple(self.test_positions, "test", allow_empty=False)
         purge = _position_tuple(self.purge_positions, "purge", allow_empty=True)
         embargo = _position_tuple(self.embargo_positions, "embargo", allow_empty=True)
@@ -363,12 +363,15 @@ class FoldWindow:
         maximum = len(month_ends) - 1
         if any(position > maximum for group in groups.values() for position in group):
             raise TimingError("fold positions are outside month_ends")
-        if train[-1] >= validation[0]:
-            raise TimingError("train and validation positions overlap or have no gap")
-        if validation[-1] + 1 != test[0]:
+        boundary = validation[0] if validation else test[0]
+        if train[-1] >= boundary:
+            if validation:
+                raise TimingError("train and validation positions overlap or have no gap")
+            raise TimingError("train positions must precede the validation or test block")
+        if validation and validation[-1] + 1 != test[0]:
             raise TimingError("validation and test positions must be adjacent")
 
-        expected_gap = tuple(range(train[-1] + 1, validation[0]))
+        expected_gap = tuple(range(train[-1] + 1, boundary))
         declared_gap = tuple(sorted(purge + embargo))
         if not expected_gap:
             raise TimingError("a nonzero train-validation gap is required")
@@ -379,13 +382,13 @@ class FoldWindow:
 
         object.__setattr__(self, "train_start", month_ends[train[0]])
         object.__setattr__(self, "train_end", month_ends[train[-1]])
-        object.__setattr__(self, "validation_start", month_ends[validation[0]])
-        object.__setattr__(self, "validation_end", month_ends[validation[-1]])
+        object.__setattr__(self, "validation_start", month_ends[validation[0]] if validation else None)
+        object.__setattr__(self, "validation_end", month_ends[validation[-1]] if validation else None)
         object.__setattr__(self, "test_start", month_ends[test[0]])
         object.__setattr__(self, "test_end", month_ends[test[-1]])
         # These cutoffs retain the historical train->validation and
         # validation->test release-boundary convention.
-        object.__setattr__(self, "training_cutoff", month_ends[validation[0]])
+        object.__setattr__(self, "training_cutoff", month_ends[boundary])
         object.__setattr__(self, "validation_cutoff", month_ends[test[0]])
         object.__setattr__(self, "test_cutoff", month_ends[test[-1]])
 

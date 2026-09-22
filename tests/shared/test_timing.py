@@ -304,6 +304,34 @@ class FoldWindowTests(unittest.TestCase):
                 policy_identity=local_policy.identity,
             )
 
+    def test_fold_without_validation_block_is_valid_and_adjacent_to_test(self) -> None:
+        index = month_ends(periods=12)
+        declared = policy(validation_months=0, embargo_months=2, purge_months=1)
+        fold = timing.FoldWindow(
+            train_positions=(0, 1, 2, 3),
+            validation_positions=(),
+            test_positions=(7, 8),
+            purge_positions=(4,),
+            embargo_positions=(5, 6),
+            month_ends=tuple(index),
+            policy_identity=declared.identity,
+            fold_id=0,
+        )
+        self.assertEqual(fold.validation_positions, ())
+        self.assertIsNone(fold.validation_start)
+        self.assertIsNone(fold.validation_end)
+        self.assertEqual(fold.training_cutoff, index[7])
+        self.assertEqual(fold.validation_cutoff, index[7])
+        self.assertEqual(fold.test_origins, (index[7], index[8]))
+        self.assertEqual(fold.boundary_metadata["validation_start"], None)
+        self.assertEqual(fold.boundary_metadata["purge_start"], index[4].isoformat())
+        with self.assertRaisesRegex(timing.TimingError, "cover the exact gap"):
+            timing.FoldWindow(
+                train_positions=(0, 1, 2, 3), validation_positions=(), test_positions=(7, 8),
+                purge_positions=(), embargo_positions=(5, 6),
+                month_ends=tuple(index), policy_identity=declared.identity, fold_id=0,
+            )
+
     def test_fold_date_inputs_are_validated(self) -> None:
         declared = policy()
         invalid_indexes = (
