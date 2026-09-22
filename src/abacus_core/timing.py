@@ -500,11 +500,14 @@ def build_monthly_folds(
     a nonzero embargo, and adjacent validation/test positions; the historical
     prefix layout is otherwise unchanged. Rolling folds carry a fixed 60- or
     120-month span whose *entire width* is training months plus the purge and
-    embargo carved out of that same span (no validation block is allowed for
-    rolling policies), and step annually by ``test_months`` so every fold's
-    test block picks up immediately where the previous one ended. Rolling
-    execution requires a verified policy because fitted consumers must honor
-    the returned memberships explicitly.
+    embargo carved out of that same span, plus a validation block whenever
+    ``policy.validation_months`` is nonzero — the blueprint's per-horizon
+    configuration sets it to 0, so rolling folds carry no validation block
+    under that configuration, but this function does not itself reject a
+    rolling policy that declares one. Rolling folds step annually by
+    ``test_months`` so every fold's test block picks up immediately where
+    the previous one ended. Rolling execution requires a verified policy
+    because fitted consumers must honor the returned memberships explicitly.
 
     ``n_folds=None`` builds every fold that fits the index — contiguous test
     blocks stepping by ``test_months`` — rather than a fixed count spaced to
