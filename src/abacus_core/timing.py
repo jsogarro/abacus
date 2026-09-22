@@ -465,15 +465,18 @@ class FoldWindow:
 def _validate_fold_inputs(
     month_ends: pd.DatetimeIndex,
     policy: TimingPolicy,
-    n_folds: int,
+    n_folds: int | None,
     min_train_months: int | None,
 ) -> tuple[tuple[pd.Timestamp, ...], int, int]:
     if not isinstance(policy, TimingPolicy):
         raise TypeError("policy must be a TimingPolicy")
     normalized_months = _month_end_tuple(month_ends)
-    folds = _exact_int(n_folds, "n_folds")
-    if folds <= 0:
-        raise TimingError("n_folds must be positive")
+    if n_folds is None:
+        folds = len(normalized_months)
+    else:
+        folds = _exact_int(n_folds, "n_folds")
+        if folds <= 0:
+            raise TimingError("n_folds must be positive")
     if min_train_months is None:
         minimum = max(policy.lookback * 3, len(normalized_months) // 3)
     else:
@@ -487,7 +490,7 @@ def build_monthly_folds(
     month_ends: pd.DatetimeIndex,
     policy: TimingPolicy,
     *,
-    n_folds: int = 4,
+    n_folds: int | None = 4,
     min_train_months: int | None = None,
 ) -> tuple[FoldWindow, ...]:
     """Build deterministic monthly folds from an increasing month-end index.
@@ -515,8 +518,11 @@ def build_monthly_folds(
     embargo = policy.embargo_months
     window = policy.rolling_window_years * 12 if policy.mode == "rolling" else minimum
     first_test_end = window + embargo + validation + test
-    room = n_obs - first_test_end
-    step = max(test, room // max(folds - 1, 1)) if room > 0 else test
+    if n_folds is None:
+        step = test
+    else:
+        room = n_obs - first_test_end
+        step = max(test, room // max(folds - 1, 1)) if room > 0 else test
 
     result: list[FoldWindow] = []
     for fold_id in range(folds):

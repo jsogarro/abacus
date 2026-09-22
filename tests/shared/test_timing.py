@@ -246,6 +246,17 @@ class FoldWindowTests(unittest.TestCase):
         self.assertEqual(folds[0].test_origins, (index[8], index[9]))
         self.assertEqual(folds[1].test_origins, (index[16], index[17]))
 
+    def test_n_folds_none_builds_every_fold_that_fits(self) -> None:
+        index = month_ends(periods=18)
+        declared = policy(validation_months=2, test_months=2, embargo_months=2, lookback=0)
+        explicit = timing.build_monthly_folds(index, declared, n_folds=2, min_train_months=4)
+        every = timing.build_monthly_folds(index, declared, n_folds=None, min_train_months=4)
+        self.assertEqual(len(explicit), 2)
+        self.assertGreaterEqual(len(every), 2)
+        self.assertEqual(every[0].train_positions, explicit[0].train_positions)
+        with self.assertRaisesRegex(timing.TimingError, "n_folds must be positive"):
+            timing.build_monthly_folds(index, declared, n_folds=0, min_train_months=4)
+
     def test_fold_serialization_is_detached_and_identity_is_stable(self) -> None:
         fold = valid_fold()
         first = fold.to_dict()
