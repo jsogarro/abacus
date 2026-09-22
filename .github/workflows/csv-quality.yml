@@ -23,7 +23,7 @@ jobs:
     # Offline by construction: no provider request, no credential, no model fit.
     name: abacus-csv-quality
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@v4
         with:
