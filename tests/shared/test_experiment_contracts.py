@@ -365,11 +365,19 @@ class ForecastTests(unittest.TestCase):
                      "stgnn", "arm1", 42, 2.3, "CPIAUCSL_yoy_fraction")
 
 
+#: Identity inputs in their pinned shapes: a full git object name and two
+#: SHA-256 digests.
+COMMIT = "ea5335f16352aeb4b129715d58cc1dff7666ec98"
+CONFIG_HASH = "c0" * 32
+PREREG_HASH = "ab" * 32
+
+
 class ExperimentRunTests(unittest.TestCase):
     @staticmethod
     def base_run(**overrides: object) -> ExperimentRun:
         arguments: dict[str, object] = dict(
-            run_id="R1", code_commit="ea5335f", config_hash="c0", prereg_hash="p0",
+            run_id="R1", code_commit=COMMIT, config_hash=CONFIG_HASH,
+            prereg_hash=PREREG_HASH,
             seed=1, hyperparameters={"lr": 0.001, "hidden": 16}, arm="arm1",
             timestamp=dt.datetime(2026, 9, 19, 12, 0),
         )
@@ -380,11 +388,11 @@ class ExperimentRunTests(unittest.TestCase):
         baseline = self.base_run().manifest_hash
         for name, value in (
             ("seed", 2),
-            ("config_hash", "c1"),
-            ("code_commit", "deadbeef"),
+            ("config_hash", "c1" * 32),
+            ("code_commit", "9" + COMMIT[1:]),
             ("arm", "arm2"),
             ("hyperparameters", {"lr": 0.01, "hidden": 16}),
-            ("prereg_hash", "p1"),
+            ("prereg_hash", "cd" * 32),
         ):
             with self.subTest(field=name):
                 self.assertNotEqual(self.base_run(**{name: value}).manifest_hash, baseline)
@@ -402,15 +410,51 @@ class ExperimentRunTests(unittest.TestCase):
         second = self.base_run(hyperparameters={"hidden": 16, "lr": 0.001}).manifest_hash
         self.assertEqual(first, second)
 
-    def test_short_commit_rejected(self) -> None:
-        with self.assertRaisesRegex(ContractViolation, "git hash"):
-            self.base_run(code_commit="abc")
+    def test_abbreviated_or_malformed_commit_rejected(self) -> None:
+        """The same commit at two abbreviation lengths would be two runs."""
+        for commit in (
+            "ea5335f",                    # the abbreviation this file used to accept
+            COMMIT[:12],
+            COMMIT[:39],
+            COMMIT + "0",
+            COMMIT.upper(),
+            "g" + COMMIT[1:],             # not hex
+            "",
+            42,
+        ):
+            with self.subTest(commit=repr(commit)):
+                with self.assertRaisesRegex(ContractViolation, "git hash"):
+                    self.base_run(code_commit=commit)
 
-    def test_delimiter_in_a_field_cannot_impersonate_a_field_boundary(self) -> None:
-        """A delimited join let 'c0' + 'p1|xtra' collide with 'c0|p1' + 'xtra'."""
-        first = self.base_run(config_hash="c0", prereg_hash="p1|xtra").manifest_hash
-        second = self.base_run(config_hash="c0|p1", prereg_hash="xtra").manifest_hash
+    def test_full_commit_accepted(self) -> None:
+        self.assertEqual(self.base_run(code_commit=COMMIT).code_commit, COMMIT)
+
+    def test_config_and_prereg_hashes_must_be_sha256_digests(self) -> None:
+        for name in ("config_hash", "prereg_hash"):
+            for value in ("c0", CONFIG_HASH[:63], CONFIG_HASH + "0",
+                          CONFIG_HASH.upper(), "z" * 64, "", None):
+                with self.subTest(field=name, value=repr(value)):
+                    with self.assertRaisesRegex(ContractViolation, "SHA-256 digest"):
+                        self.base_run(**{name: value})
+
+    def test_delimiter_in_a_field_is_rejected_before_it_can_collide(self) -> None:
+        """Jamal's collision: 'c0' + 'p1|xtra' digested the same as 'c0|p1' + 'xtra'.
+
+        Canonical JSON separates fields structurally, so the collision is gone
+        on its own; pinning the digest shape means such a value cannot reach the
+        payload at all. Both inputs are now refused at construction.
+        """
+        for config_hash, prereg_hash in ((CONFIG_HASH, "p1|xtra"), ("c0|p1", PREREG_HASH)):
+            with self.subTest(config_hash=config_hash, prereg_hash=prereg_hash):
+                with self.assertRaisesRegex(ContractViolation, "SHA-256 digest"):
+                    self.base_run(config_hash=config_hash, prereg_hash=prereg_hash)
+
+    def test_arm_carrying_a_delimiter_stays_its_own_field(self) -> None:
+        """`arm` is free text, so it is where a delimiter can still appear."""
+        first = self.base_run(arm="arm1|" + PREREG_HASH).manifest_hash
+        second = self.base_run(arm="arm1").manifest_hash
         self.assertNotEqual(first, second)
+        self.assertEqual(self.base_run(arm="arm1|" + PREREG_HASH).manifest_hash, first)
 
     def test_nested_hyperparameter_order_does_not_change_the_hash(self) -> None:
         """sorted() ordered only the top level; repr kept nested insertion order."""
@@ -463,13 +507,14 @@ class ExperimentRunTests(unittest.TestCase):
 
     def test_frozen_prereg_hash_admits_only_the_matching_run(self) -> None:
         """The rule that goes live at 1.1.6: a run off the pre-registration is not a result."""
-        with patch.object(ExperimentRun, "FROZEN_PREREG_HASH", "p0"):
-            self.assertEqual(self.base_run(prereg_hash="p0").prereg_hash, "p0")
+        other = "cd" * 32
+        with patch.object(ExperimentRun, "FROZEN_PREREG_HASH", PREREG_HASH):
+            self.assertEqual(self.base_run(prereg_hash=PREREG_HASH).prereg_hash, PREREG_HASH)
             with self.assertRaisesRegex(ContractViolation, "frozen pre-registration"):
-                self.base_run(prereg_hash="p1")
-        # Restored by the context manager: an unfrozen run accepts any hash again.
+                self.base_run(prereg_hash=other)
+        # Restored by the context manager: an unfrozen run accepts any digest again.
         self.assertIsNone(ExperimentRun.FROZEN_PREREG_HASH)
-        self.assertEqual(self.base_run(prereg_hash="p1").prereg_hash, "p1")
+        self.assertEqual(self.base_run(prereg_hash=other).prereg_hash, other)
 
 
 if __name__ == "__main__":

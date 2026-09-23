@@ -53,6 +53,7 @@ CALENDAR NOTE
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -86,6 +87,12 @@ FORWARD_LABEL_ESTIMATORS: tuple[str, ...] = ("granger", "correlation")
 #: Identifies what manifest_hash covers, so a later change to the payload shape
 #: is a visible schema change rather than a silent shift in every run's identity.
 RUN_IDENTITY_SCHEMA = "abacus-experiment-run-identity-v1"
+
+#: A full git object name. Pinned to one length because the same commit
+#: abbreviated to seven and to twelve characters would otherwise be two runs.
+_GIT_COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
+#: The shape derived.py already requires of every stored digest.
+_DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 
 
 class ContractViolation(ValueError):
@@ -422,8 +429,20 @@ class ExperimentRun:
     FROZEN_PREREG_HASH: ClassVar[str | None] = None    # set once 1.1.6 is frozen
 
     def __post_init__(self) -> None:
-        if len(self.code_commit) < 7:
-            raise ContractViolation("code_commit must be a full or abbreviated git hash.")
+        # Identity inputs are pinned to one exact shape each. An abbreviated git
+        # hash digests differently at every length, and a field that is not a
+        # digest can carry arbitrary text into the run's identity.
+        if type(self.code_commit) is not str or _GIT_COMMIT_RE.fullmatch(self.code_commit) is None:
+            raise ContractViolation(
+                "code_commit must be the full 40-character lowercase git hash; an "
+                "abbreviated git hash is a different string at every length."
+            )
+        for name in ("config_hash", "prereg_hash"):
+            value = getattr(self, name)
+            if type(value) is not str or _DIGEST_RE.fullmatch(value) is None:
+                raise ContractViolation(
+                    f"{name} must be a lowercase 64-character SHA-256 digest."
+                )
         # Normalized and detached at construction, so mutating the dict that was
         # passed in cannot move manifest_hash afterwards, and so a nested value
         # that has no JSON form fails here rather than inside the digest.
