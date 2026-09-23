@@ -25,15 +25,28 @@ Docker is the preferred way to run the project: everyone gets the same pinned Py
 
 If you do not have Docker yet, install [Docker Desktop](https://www.docker.com/products/docker-desktop/) ([Mac](https://docs.docker.com/desktop/setup/install/mac-install/) | [Windows](https://docs.docker.com/desktop/setup/install/windows-install/) | [Linux](https://docs.docker.com/desktop/setup/install/linux/)) and start it; `docker version` in a terminal confirms it is running.
 
+### One-command setup
+
+From the repository root, run:
+
+```bash
+bash scripts/setup.sh
+```
+
+Prerequisites are Bash, Git, and a running Docker daemon.
+
+The script checks Git and Docker, verifies the checkout belongs to `jsogarro/abacus`, builds the `abacus` image, and runs its default test command. Reruns are safe: it reuses the current checkout. Run from outside a checkout, it clones the repository into `./abacus` (or a path given as the first argument) before building; a conflicting non-Git path or another Git repository at that target fails with an actionable error. The script does not install software or start Docker. This repository is private, so fetching the script over a raw URL is not an option — run it from your checkout.
+
 Build the environment image once from the repository root, then run commands with the repository mounted:
 
 ```bash
 docker build -t abacus .                              # a few minutes, about 2.2 GB
 docker run --rm -v "$PWD":/work abacus                # notebook test suite (default command)
 docker run --rm -v "$PWD":/work abacus python notebook/Abacus_Unified_STGNN_FINAL.py
+docker run --rm -it -p 127.0.0.1:8888:8888 -v "$PWD":/work abacus python -m jupyterlab --ip=0.0.0.0 --port=8888 --no-browser --ServerApp.root_dir=/work
 ```
 
-The image holds the pinned dependencies, not the code. Your checkout is mounted at `/work` at run time, so edits take effect without rebuilding; rebuild only when the pins change. The two run commands work once the `notebook/` directory lands in a later pull request. Until then the image is the environment alone. It covers the notebook and its Python script export, not the dashboard.
+The image holds the pinned dependencies, including JupyterLab, but not the code. Your checkout is mounted at `/work` at run time, so edits take effect without rebuilding; rebuild only when the pins change. The commands that use `notebook/` work once that directory lands in a later pull request. Until then the image is the environment alone. For JupyterLab, open the tokenized `http://127.0.0.1:8888/lab` URL printed in the terminal. The image covers the notebook and its Python script export, not the dashboard.
 
 The script reads real provider data and expects `FRED_API_KEY` and `SEC_USER_AGENT` in the environment; pass them through with `-e FRED_API_KEY -e SEC_USER_AGENT`. The test suite needs no credentials and no network.
 
