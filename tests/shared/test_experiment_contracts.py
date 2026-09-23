@@ -9,6 +9,7 @@ import datetime as dt
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 import pandas as pd
 
 from abacus_core import timing
@@ -276,6 +277,62 @@ class EdgeSetTests(unittest.TestCase):
             EdgeSet(self.fold, [], "pearson", "arm1", 6,
                     self.fold.train_start, self.fold.train_end)
 
+    def test_reversed_construction_overlap_pair_rejected(self) -> None:
+        """The 1.1.4 list is stored in lexical order; Granger runs both directions."""
+        with self.assertRaisesRegex(ContractViolation, "construction-overlap"):
+            EdgeSet(self.fold, [("TCU", "IPB50001N")], "granger", "arm1", 6,
+                    self.fold.train_start, self.eligible, horizon=6,
+                    excluded_pairs=frozenset({("IPB50001N", "TCU")}))
+
+    def test_both_directions_rejected_from_either_stored_order(self) -> None:
+        for stored in (("TCU", "IPB50001N"), ("IPB50001N", "TCU")):
+            for edge in (("TCU", "IPB50001N"), ("IPB50001N", "TCU")):
+                with self.subTest(stored=stored, edge=edge):
+                    with self.assertRaisesRegex(ContractViolation, "construction-overlap"):
+                        EdgeSet(self.fold, [edge], "granger", "arm1", 6,
+                                self.fold.train_start, self.eligible, horizon=6,
+                                excluded_pairs=frozenset({stored}))
+
+    def test_unrelated_pair_still_admitted(self) -> None:
+        """Undirected matching must not start excluding edges it was not given."""
+        edges = EdgeSet(self.fold, [("WTI", "CPIAUCNS")], "granger", "arm1", 6,
+                        self.fold.train_start, self.eligible, horizon=6,
+                        excluded_pairs=frozenset({("IPB50001N", "TCU")}))
+        self.assertEqual(len(edges.edges), 1)
+
+    def test_mutating_the_caller_s_edge_list_cannot_change_the_edge_set(self) -> None:
+        """frozen=True stops rebinding, not mutation of the list behind the field."""
+        supplied = [("WTI", "CPIAUCNS")]
+        edges = EdgeSet(self.fold, supplied, "granger", "arm1", 6,
+                        self.fold.train_start, self.eligible, horizon=6)
+        supplied.append(("WTI", "WTI"))
+        self.assertEqual(len(edges.edges), 1)
+        self.assertNotIn(("WTI", "WTI"), edges.edges)
+
+    def test_mutating_the_caller_s_statistic_dicts_cannot_change_the_edge_set(self) -> None:
+        statistic = {("WTI", "CPIAUCNS"): 4.2}
+        edges = EdgeSet(self.fold, [("WTI", "CPIAUCNS")], "granger", "arm1", 6,
+                        self.fold.train_start, self.eligible, horizon=6,
+                        statistic=statistic)
+        statistic[("WTI", "CPIAUCNS")] = 99.0
+        statistic[("GS10", "CPIAUCNS")] = 1.0
+        self.assertEqual(dict(edges.statistic), {("WTI", "CPIAUCNS"): 4.2})
+
+    def test_normalized_timestamps_are_written_back(self) -> None:
+        """A tz-aware bound must not survive on the object it was validated for."""
+        aware_start = self.fold.train_start.tz_localize("UTC")
+        edges = EdgeSet(self.fold, [], "granger", "arm1", 6,
+                        aware_start, self.eligible, horizon=6)
+        self.assertIsNone(edges.estimation_start.tzinfo)
+        self.assertEqual(edges.estimation_start, self.fold.train_start)
+
+    def test_malformed_edge_entries_rejected(self) -> None:
+        for bad in ([("WTI",)], [("WTI", "CPIAUCNS", "GS10")], ["WTI"], [(1, 2)]):
+            with self.subTest(bad=bad):
+                with self.assertRaisesRegex(ContractViolation, "pairs"):
+                    EdgeSet(self.fold, bad, "none", "arm1", 6,
+                            self.fold.train_start, self.fold.train_end)
+
 
 class ForecastTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -348,6 +405,61 @@ class ExperimentRunTests(unittest.TestCase):
     def test_short_commit_rejected(self) -> None:
         with self.assertRaisesRegex(ContractViolation, "git hash"):
             self.base_run(code_commit="abc")
+
+    def test_delimiter_in_a_field_cannot_impersonate_a_field_boundary(self) -> None:
+        """A delimited join let 'c0' + 'p1|xtra' collide with 'c0|p1' + 'xtra'."""
+        first = self.base_run(config_hash="c0", prereg_hash="p1|xtra").manifest_hash
+        second = self.base_run(config_hash="c0|p1", prereg_hash="xtra").manifest_hash
+        self.assertNotEqual(first, second)
+
+    def test_nested_hyperparameter_order_does_not_change_the_hash(self) -> None:
+        """sorted() ordered only the top level; repr kept nested insertion order."""
+        first = self.base_run(
+            hyperparameters={"model": {"hidden": 16, "dropout": 0.1}, "lr": 0.001}
+        ).manifest_hash
+        second = self.base_run(
+            hyperparameters={"lr": 0.001, "model": {"dropout": 0.1, "hidden": 16}}
+        ).manifest_hash
+        self.assertEqual(first, second)
+
+    def test_equal_numbers_of_different_types_hash_the_same(self) -> None:
+        """16, 16.0 and a numpy int out of pandas are the same hyperparameter."""
+        baseline = self.base_run(hyperparameters={"hidden": 16}).manifest_hash
+        for value in (16.0, np.int64(16), np.float64(16.0)):
+            with self.subTest(value=repr(value)):
+                self.assertEqual(
+                    self.base_run(hyperparameters={"hidden": value}).manifest_hash, baseline
+                )
+        self.assertNotEqual(
+            self.base_run(hyperparameters={"hidden": 16.5}).manifest_hash, baseline
+        )
+
+    def test_nested_values_still_move_the_hash(self) -> None:
+        """Canonicalizing must not flatten away a real difference."""
+        first = self.base_run(hyperparameters={"model": {"hidden": 16}}).manifest_hash
+        second = self.base_run(hyperparameters={"model": {"hidden": 32}}).manifest_hash
+        self.assertNotEqual(first, second)
+
+    def test_mutating_the_caller_s_hyperparameters_cannot_move_the_hash(self) -> None:
+        supplied: dict[str, object] = {"lr": 0.001, "model": {"hidden": 16}}
+        run = self.base_run(hyperparameters=supplied)
+        baseline = run.manifest_hash
+        supplied["lr"] = 0.01
+        nested = supplied["model"]
+        assert isinstance(nested, dict)
+        nested["hidden"] = 32
+        self.assertEqual(run.manifest_hash, baseline)
+
+    def test_nonfinite_and_non_json_hyperparameters_rejected(self) -> None:
+        for value in (float("nan"), float("inf"), object(), {1: "int key"}):
+            with self.subTest(value=repr(value)):
+                with self.assertRaises(ContractViolation):
+                    self.base_run(hyperparameters={"bad": value})
+
+    def test_manifest_hash_is_a_sha256_digest(self) -> None:
+        digest = self.base_run().manifest_hash
+        self.assertEqual(len(digest), 64)
+        self.assertTrue(all(character in "0123456789abcdef" for character in digest))
 
     def test_frozen_prereg_hash_admits_only_the_matching_run(self) -> None:
         """The rule that goes live at 1.1.6: a run off the pre-registration is not a result."""

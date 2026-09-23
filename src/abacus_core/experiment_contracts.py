@@ -52,15 +52,17 @@ CALENDAR NOTE
 """
 from __future__ import annotations
 
-import hashlib
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from numbers import Integral, Real
+from types import MappingProxyType
 from typing import ClassVar
 
 import pandas as pd
 
-from .timing import FoldWindow
+from .timing import FoldWindow, _digest as _canonical_digest
 
 __all__ = (
     "ContractViolation",
@@ -75,14 +77,73 @@ __all__ = (
 )
 
 type DateLike = date | datetime | pd.Timestamp
+type JSONValue = None | bool | int | float | str | list[JSONValue] | dict[str, JSONValue]
 
 #: Estimators whose dependent variable is the forward h-month change. An EdgeSet
 #: built with one of these must declare the horizon its labels were formed at.
 FORWARD_LABEL_ESTIMATORS: tuple[str, ...] = ("granger", "correlation")
 
+#: Identifies what manifest_hash covers, so a later change to the payload shape
+#: is a visible schema change rather than a silent shift in every run's identity.
+RUN_IDENTITY_SCHEMA = "abacus-experiment-run-identity-v1"
+
 
 class ContractViolation(ValueError):
     """Raised when an object would be constructed in an invalid state."""
+
+
+def _json_value(value: object, where: str) -> JSONValue:
+    """Normalize to canonical JSON values, rejecting anything that is not one.
+
+    Numeric normalization is the point: a ``np.int64`` out of pandas, a Python
+    ``int`` and a ``float`` that happens to be integral all describe the same
+    hyperparameter and must digest identically. Non-finite values and objects
+    with no JSON form fail loudly here rather than digesting to whatever their
+    ``repr`` happened to be.
+    """
+    if value is None or isinstance(value, str):
+        return value
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, Real):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ContractViolation(f"{where} must be a finite number")
+        return int(number) if number.is_integer() else number
+    if isinstance(value, Mapping):
+        result: dict[str, JSONValue] = {}
+        for key, item in value.items():
+            if type(key) is not str:
+                raise ContractViolation(f"{where} keys must be strings")
+            result[key] = _json_value(item, f"{where}.{key}")
+        return result
+    if isinstance(value, Sequence) and not isinstance(value, (bytes, bytearray)):
+        return [_json_value(item, f"{where}[]") for item in value]
+    raise ContractViolation(f"{where} must contain only JSON values")
+
+
+def _edge_pairs(value: object, where: str) -> tuple[tuple[str, str], ...]:
+    """Validate a sequence of directed endpoint pairs and detach it from the caller."""
+    if isinstance(value, (str, bytes, bytearray)) or not isinstance(value, Sequence):
+        raise ContractViolation(f"{where} must be a sequence of (source, target) pairs")
+    pairs: list[tuple[str, str]] = []
+    for item in value:
+        if isinstance(item, (str, bytes, bytearray)) or not isinstance(item, Sequence):
+            raise ContractViolation(f"{where} entries must be (source, target) pairs")
+        endpoints = tuple(item)
+        if len(endpoints) != 2 or any(type(name) is not str for name in endpoints):
+            raise ContractViolation(f"{where} entries must be (source, target) pairs")
+        source, target = endpoints
+        pairs.append((str(source), str(target)))
+    return tuple(pairs)
+
+
+def _undirected(pair: tuple[str, str]) -> tuple[str, str]:
+    """Canonical lexical endpoint order, matching the construction-overlap list."""
+    source, target = pair
+    return (source, target) if source <= target else (target, source)
 
 
 def _timestamp(value: DateLike, where: str) -> pd.Timestamp:
@@ -209,8 +270,25 @@ class EdgeSet:
             raise ContractViolation(
                 f"Unknown estimator {self.estimator!r}. Expected one of {self.VALID_ESTIMATORS}."
             )
+
+        # Store what was validated, not the caller's own containers: a frozen
+        # dataclass stops rebinding a field, not mutating the list behind it.
+        # Timestamps are written back for the same reason FoldWindow writes its
+        # boundaries back — a tz-aware origin must not survive normalization.
         start = _timestamp(self.estimation_start, "estimation_start")
         end = _timestamp(self.estimation_end, "estimation_end")
+        object.__setattr__(self, "estimation_start", start)
+        object.__setattr__(self, "estimation_end", end)
+        object.__setattr__(self, "edges", _edge_pairs(self.edges, "edges"))
+        object.__setattr__(self, "statistic", MappingProxyType(dict(self.statistic)))
+        object.__setattr__(self, "p_value", MappingProxyType(dict(self.p_value)))
+        object.__setattr__(
+            self,
+            "excluded_pairs",
+            frozenset(_undirected(pair) for pair in _edge_pairs(
+                tuple(self.excluded_pairs), "excluded_pairs")),
+        )
+
         if start > end:
             raise ContractViolation(
                 f"fold {fold.fold_id}: estimation window ends before it starts."
@@ -245,9 +323,11 @@ class EdgeSet:
                     f"{eligible.date()}. This is leakage."
                 )
 
-        # INVARIANT: no construction-overlap pair survives into the graph.
+        # INVARIANT: no construction-overlap pair survives into the graph, in
+        # either direction. Granger runs both, and the 1.1.4 pair list is stored
+        # in lexical endpoint order, so a directed match would admit the reverse.
         for src, dst in self.edges:
-            if (src, dst) in self.excluded_pairs:
+            if _undirected((src, dst)) in self.excluded_pairs:
                 raise ContractViolation(
                     f"fold {fold.fold_id}: edge {src}->{dst} is a construction-overlap pair "
                     f"and must be excluded from the test family."
@@ -284,6 +364,11 @@ class Forecast:
         horizon = _horizon(self.horizon)
         origin = _timestamp(self.origin, "origin")
         target_date = _timestamp(self.target_date, "target_date")
+        # Written back so the stored fields are the normalized ones: a tz-aware
+        # origin that passed these checks must not stay tz-aware on the object,
+        # where comparing it against the fold's own timestamps would raise.
+        object.__setattr__(self, "origin", origin)
+        object.__setattr__(self, "target_date", target_date)
 
         # INVARIANT: a scored forecast was made at one of its own fold's test origins.
         if origin not in fold.test_origins:
@@ -339,6 +424,14 @@ class ExperimentRun:
     def __post_init__(self) -> None:
         if len(self.code_commit) < 7:
             raise ContractViolation("code_commit must be a full or abbreviated git hash.")
+        # Normalized and detached at construction, so mutating the dict that was
+        # passed in cannot move manifest_hash afterwards, and so a nested value
+        # that has no JSON form fails here rather than inside the digest.
+        hyperparameters = _json_value(dict(self.hyperparameters), "hyperparameters")
+        if not isinstance(hyperparameters, dict):
+            raise ContractViolation("hyperparameters must be a mapping")
+        object.__setattr__(self, "hyperparameters", MappingProxyType(hyperparameters))
+        object.__setattr__(self, "seed", _json_value(self.seed, "seed"))
         # INVARIANT: a run is only admissible against the frozen pre-registration.
         if self.FROZEN_PREREG_HASH and self.prereg_hash != self.FROZEN_PREREG_HASH:
             raise ContractViolation(
@@ -348,12 +441,20 @@ class ExperimentRun:
 
     @property
     def manifest_hash(self) -> str:
-        payload = "|".join([
-            self.code_commit,
-            self.config_hash,
-            self.prereg_hash,
-            str(self.seed),
-            self.arm,
-            repr(sorted(self.hyperparameters.items())),
-        ])
-        return hashlib.sha256(payload.encode()).hexdigest()
+        """INVARIANT 7: SHA-256 over the canonical JSON of the identity inputs.
+
+        The package's own serializer, the one behind every timing and derived
+        identity, rather than a delimited string. It sorts keys at every depth,
+        so a nested hyperparameter dict digests the same in any order, and it
+        separates fields structurally, so no value containing the delimiter can
+        impersonate a different field boundary.
+        """
+        return _canonical_digest({
+            "schema": RUN_IDENTITY_SCHEMA,
+            "code_commit": self.code_commit,
+            "config_hash": self.config_hash,
+            "prereg_hash": self.prereg_hash,
+            "seed": self.seed,
+            "arm": self.arm,
+            "hyperparameters": dict(self.hyperparameters),
+        })
