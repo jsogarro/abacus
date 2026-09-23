@@ -18,11 +18,35 @@ from abacus_core.experiment_contracts import (
     ExperimentRun,
     Forecast,
     assert_embargo_sufficient,
+    assert_purge_matches_horizon,
     last_label_eligible_origin,
     required_embargo_months,
 )
 
 FROZEN = Forecast.FROZEN_TARGET_OBJECT
+
+#: PR-3.6 labels per fold at h = 1 / 3 / 6 / 12, from the 120-month window with
+#: the purge (h) and embargo (max(3, h-1)) carved out of that same span.
+BLUEPRINT_LABELS = {1: 116, 3: 114, 6: 109, 12: 97}
+
+
+def blueprint_folds(horizon: int) -> tuple[timing.FoldWindow, ...]:
+    """Real folds from the fold builder at the blueprint's per-horizon config.
+
+    PR-3.1 window, PR-3.3 annual re-estimation, PR-3.4 purge, PR-3.5 embargo,
+    PR-3.8 no in-fold validation block, over the study period of PR-3.2.
+    """
+    months = pd.date_range("1990-01-31", "2025-12-31", freq="ME")
+    policy = timing.TimingPolicy(
+        mode="rolling",
+        rolling_window_years=10,
+        validation_months=0,
+        test_months=12,
+        embargo_months=max(3, horizon - 1),
+        purge_months=horizon,
+        rolling_status="verified",
+    )
+    return timing.build_monthly_folds(months, policy, n_folds=None, min_train_months=1)
 
 
 def make_fold(
@@ -91,6 +115,91 @@ class EmbargoRuleTests(unittest.TestCase):
     def test_non_foldwindow_rejected(self) -> None:
         with self.assertRaisesRegex(ContractViolation, "FoldWindow"):
             assert_embargo_sufficient(object(), 6)
+
+
+class PurgeRuleTests(unittest.TestCase):
+    def test_purge_shorter_than_horizon_rejected(self) -> None:
+        """A fold purged for the wrong h is well-formed and still wrong."""
+        for horizon in (3, 6, 12):
+            with self.subTest(horizon=horizon):
+                with self.assertRaisesRegex(ContractViolation, "PR-3.4"):
+                    assert_purge_matches_horizon(make_fold(purge_months=2), horizon)
+
+    def test_purge_longer_than_horizon_rejected(self) -> None:
+        """Unlike the embargo, a longer purge is not merely wasteful: it drops
+        training rows PR-3.6's label counts assume are present."""
+        with self.assertRaisesRegex(ContractViolation, "PR-3.4"):
+            assert_purge_matches_horizon(make_fold(purge_months=8), 6)
+
+    def test_purge_equal_to_horizon_accepted(self) -> None:
+        assert_purge_matches_horizon(make_fold(purge_months=6, embargo_months=5), 6)
+
+    def test_non_foldwindow_rejected(self) -> None:
+        with self.assertRaisesRegex(ContractViolation, "FoldWindow"):
+            assert_purge_matches_horizon(object(), 6)
+
+
+class BlueprintFoldTests(unittest.TestCase):
+    """Real folds from build_monthly_folds, not hand-built fixtures.
+
+    The double-purge defect passed every hand-built test because those fixtures
+    were self-consistent. These assert against the geometry the pipeline emits.
+    """
+
+    def test_folds_carry_pr_3_6_label_counts(self) -> None:
+        for horizon, expected in BLUEPRINT_LABELS.items():
+            with self.subTest(horizon=horizon):
+                folds = blueprint_folds(horizon)
+                self.assertEqual(len(folds), 26)
+                self.assertEqual(len(folds[0].train_positions), expected)
+                self.assertEqual(folds[0].test_start, pd.Timestamp("2000-01-31"))
+                self.assertEqual(len(folds[0].validation_positions), 0)
+
+    def test_usable_origins_are_not_purged_twice(self) -> None:
+        """The regression: the purge already sits inside the window, so every
+        training month is label-eligible and train_end is the last origin."""
+        for horizon, expected in BLUEPRINT_LABELS.items():
+            with self.subTest(horizon=horizon):
+                fold = blueprint_folds(horizon)[0]
+                eligible = last_label_eligible_origin(fold, horizon)
+                self.assertEqual(eligible, fold.train_end)
+                usable = [
+                    position for position in fold.train_positions
+                    if fold.month_ends[position] <= eligible
+                ]
+                self.assertEqual(len(usable), expected)
+
+    def test_edges_over_the_full_training_window_accepted(self) -> None:
+        """The estimation window the blueprint prescribes must not be refused."""
+        for horizon in BLUEPRINT_LABELS:
+            with self.subTest(horizon=horizon):
+                fold = blueprint_folds(horizon)[0]
+                edges = EdgeSet(fold, [("WTI", "CPIAUCNS")], "granger", "arm1", 6,
+                                fold.train_start, fold.train_end, horizon=horizon)
+                self.assertEqual(edges.fold_id, fold.fold_id)
+
+    def test_folds_satisfy_the_embargo_and_purge_rules(self) -> None:
+        for horizon in BLUEPRINT_LABELS:
+            with self.subTest(horizon=horizon):
+                fold = blueprint_folds(horizon)[0]
+                assert_embargo_sufficient(fold, horizon)
+                assert_purge_matches_horizon(fold, horizon)
+
+    def test_estimating_into_the_purge_block_still_rejected(self) -> None:
+        """The bound moved; it did not disappear. One month past train_end is
+        the first purged month, and edges may not reach it."""
+        fold = blueprint_folds(6)[0]
+        with self.assertRaisesRegex(ContractViolation, "leakage"):
+            EdgeSet(fold, [], "granger", "arm1", 6, fold.train_start,
+                    fold.train_end + pd.offsets.MonthEnd(1), horizon=6)
+
+    def test_hand_built_fold_without_a_covering_purge_keeps_the_subtraction(self) -> None:
+        """A fold whose purge does not cover h has not had the room removed."""
+        fold = make_fold(purge_months=2, embargo_months=5)
+        self.assertEqual(
+            last_label_eligible_origin(fold, 6),
+            fold.train_end + pd.offsets.MonthEnd(-6),
+        )
 
 
 class EdgeSetTests(unittest.TestCase):

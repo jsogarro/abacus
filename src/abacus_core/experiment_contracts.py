@@ -24,8 +24,9 @@ SCOPE
 INVARIANT COVERAGE MAP — where each of the thirteen lives
      1  naive RW scores MASE 1.000 ............ Phase 6b, not a contract
      2  no future input changes a past output .. Phase 4, CI check
-     3  embargo separates train from test ...... assert_embargo_sufficient, HERE
-                                                 and EdgeSet's label-eligible bound
+     3  embargo separates train from test ...... assert_embargo_sufficient and
+                                                 assert_purge_matches_horizon, HERE,
+                                                 with EdgeSet's label-eligible bound
      4  masked target contributes no gradient .. Phase 4, CI check
      5  synthetic edge recovery ................ Phase 3, harness 2.2.4
      6  determinism on a fresh machine ......... Phase 2, task 2.3.3
@@ -65,6 +66,7 @@ __all__ = (
     "ContractViolation",
     "required_embargo_months",
     "assert_embargo_sufficient",
+    "assert_purge_matches_horizon",
     "last_label_eligible_origin",
     "FORWARD_LABEL_ESTIMATORS",
     "EdgeSet",
@@ -140,15 +142,46 @@ def assert_embargo_sufficient(fold_window: FoldWindow, horizon: int) -> None:
 
 
 def last_label_eligible_origin(fold_window: FoldWindow, horizon: int) -> pd.Timestamp:
-    """The last training origin whose forward h-month label stays inside training.
+    """The last training origin whose forward h-month label stays out of the gap.
 
-    An origin at ``train_end`` forms a label that reads through ``train_end + h``,
-    which lies in the purge and embargo span rather than in the training set. The
-    last origin whose whole label window is training data is therefore ``h`` month
-    ends before ``train_end``.
+    Two fold geometries reach this contract, and the bound differs between them.
+
+    ``build_monthly_folds`` carries the purge inside the window as ``h`` positions
+    immediately after ``train_end`` (PR-3.4), so the training block already stops
+    short of the label window and ``train_end`` is itself the last eligible origin.
+    Subtracting ``h`` again would purge twice and cost ``h`` origins per fold —
+    109 labels at h=6 would fall to 103, contradicting PR-3.6.
+
+    A fold whose purge does not cover the horizon has not had that room removed,
+    so the bound is ``h`` month ends before ``train_end``. Hand-built windows and
+    any policy declaring a shorter purge take that branch.
     """
     fold = _fold(fold_window)
-    return fold.train_end + pd.offsets.MonthEnd(-_horizon(horizon))
+    steps = _horizon(horizon)
+    if len(fold.purge_positions) >= steps:
+        return fold.train_end
+    return fold.train_end + pd.offsets.MonthEnd(-steps)
+
+
+def assert_purge_matches_horizon(fold_window: FoldWindow, horizon: int) -> None:
+    """PR-3.4: the purge is exactly the h months the forward label window needs.
+
+    Sibling to :func:`assert_embargo_sufficient`, and the reason the geometry
+    change in the fold builder did not surface here on its own. ``timing``
+    accepts any nonnegative purge and ties it to no horizon, so a fold can be
+    well-formed and still be purged for the wrong h. A purge shorter than h
+    leaves training labels that read past ``train_end``; a longer one discards
+    training rows PR-3.6's label counts assume are present. Unlike the embargo,
+    where longer is merely wasteful, this one is an equality.
+    """
+    fold = _fold(fold_window)
+    steps = _horizon(horizon)
+    declared = len(fold.purge_positions)
+    if declared != steps:
+        raise ContractViolation(
+            f"fold {fold.fold_id}: purge is {declared}m but PR-3.4 requires exactly "
+            f"h = {steps}m, so the label window stops at train_end."
+        )
 
 
 # -------------------------------------------------------------------------- EdgeSet
