@@ -1,0 +1,294 @@
+"""Acceptance tests for the walk-forward test doubles — Task 2.2.1.
+
+Each double exists to prove something about the harness that will drive it, so each
+test names that something. The two leak doubles are the exception to the "assert the
+failure case" rule only in form: their failure case is the whole point, and both must
+raise ContractViolation rather than quietly producing a graph.
+
+Folds come from build_monthly_folds at the blueprint's per-horizon configuration,
+reusing the helper the contract suite already has, so the doubles are exercised
+against the geometry the pipeline emits rather than a fixture built to suit them.
+"""
+from __future__ import annotations
+
+import math
+import unittest
+
+import pandas as pd
+
+from abacus_core import timing
+from abacus_core.experiment_contracts import ContractViolation, Forecast
+from test_experiment_contracts import BLUEPRINT_LABELS, blueprint_folds
+
+from _mocks import (
+    MockConstantForecaster,
+    MockEdgeEstimator,
+    MockLabelWindowLeakEstimator,
+    MockNoGraphEstimator,
+    MockRandomWalkForecaster,
+    MockSTGNN,
+    MockTestBlockLeakEstimator,
+    SyntheticEconomy,
+    mock_run_manifest,
+    observed,
+)
+
+SERIES = ["target", "driver", "noise_0", "noise_1"]
+
+
+def unpurged_folds(horizon: int = 6) -> tuple[timing.FoldWindow, ...]:
+    """Folds from a policy that declares no purge at all.
+
+    The blueprint carries the purge inside the window, so train_end is already
+    label-safe there. This geometry is what makes the second leak visible.
+    """
+    months = pd.date_range("1990-01-31", "2025-12-31", freq="ME")
+    policy = timing.TimingPolicy(
+        mode="rolling", rolling_window_years=10, validation_months=0, test_months=12,
+        embargo_months=max(3, horizon - 1), purge_months=0, rolling_status="verified",
+    )
+    return timing.build_monthly_folds(months, policy, n_folds=None, min_train_months=1)
+
+
+def series_data(fold: timing.FoldWindow) -> dict[str, list[float]]:
+    """Synthetic values laid out positionally against this fold's month grid."""
+    economy = SyntheticEconomy(n_series=len(SERIES), n_months=len(fold.month_ends))
+    return economy.generate()
+
+
+class ObservationWindowTests(unittest.TestCase):
+    def test_observed_stops_at_the_origin(self) -> None:
+        """The one place a date becomes a slice: nothing after the origin is visible."""
+        fold = blueprint_folds(6)[0]
+        values = list(range(len(fold.month_ends)))
+        origin = fold.test_origins[0]
+        history = observed(fold, [float(value) for value in values], origin)
+        self.assertEqual(len(history), list(fold.month_ends).index(origin) + 1)
+        self.assertEqual(history[-1], float(list(fold.month_ends).index(origin)))
+
+
+class RandomWalkTests(unittest.TestCase):
+    """Invariant 1: this double IS the MASE denominator and must score 1.000."""
+
+    def test_predicts_the_last_observed_value(self) -> None:
+        fold = blueprint_folds(6)[0]
+        data = series_data(fold)
+        origin = fold.test_origins[0]
+        forecast = MockRandomWalkForecaster().fit_predict(fold, origin, None, data)
+        self.assertEqual(forecast.value, observed(fold, data["target"], origin)[-1])
+
+    def test_mase_denominator_is_reproduced_exactly(self) -> None:
+        """Scored against the naive benchmark it defines, the ratio is exactly 1."""
+        fold = blueprint_folds(6)[0]
+        data = series_data(fold)
+        forecaster = MockRandomWalkForecaster()
+        errors, naive = [], []
+        for origin in fold.test_origins[:6]:
+            forecast = forecaster.fit_predict(fold, origin, None, data)
+            position = list(fold.month_ends).index(pd.Timestamp(forecast.target_date))
+            actual = data["target"][position]
+            errors.append(abs(actual - forecast.value))
+            naive.append(abs(actual - observed(fold, data["target"], origin)[-1]))
+        self.assertEqual(sum(errors) / sum(naive), 1.0)
+
+    def test_forecast_is_a_valid_contract_object(self) -> None:
+        fold = blueprint_folds(6)[0]
+        forecast = MockRandomWalkForecaster().fit_predict(
+            fold, fold.test_origins[0], None, series_data(fold))
+        self.assertEqual(forecast.target_object, Forecast.FROZEN_TARGET_OBJECT)
+        self.assertEqual(forecast.fold_id, fold.fold_id)
+
+
+class ConstantForecasterTests(unittest.TestCase):
+    """A plausible-looking wrong answer a working harness must reject."""
+
+    def test_predicts_the_same_number_everywhere(self) -> None:
+        fold = blueprint_folds(6)[0]
+        data = series_data(fold)
+        forecaster = MockConstantForecaster()
+        values = {forecaster.fit_predict(fold, origin, None, data).value
+                  for origin in fold.test_origins}
+        self.assertEqual(values, {2.0})
+
+    def test_is_distinguishable_from_the_random_walk(self) -> None:
+        """If a harness cannot separate these two it cannot score anything."""
+        fold = blueprint_folds(6)[0]
+        data = series_data(fold)
+        origin = fold.test_origins[0]
+        constant = MockConstantForecaster().fit_predict(fold, origin, None, data)
+        walk = MockRandomWalkForecaster().fit_predict(fold, origin, None, data)
+        self.assertNotEqual(constant.value, walk.value)
+
+
+class NoGraphEstimatorTests(unittest.TestCase):
+    """Arm 5: an empty graph is a legal graph, not an error."""
+
+    def test_returns_an_empty_graph_that_constructs(self) -> None:
+        fold = blueprint_folds(6)[0]
+        edges = MockNoGraphEstimator().estimate(fold, SERIES)
+        self.assertEqual(len(edges.edges), 0)
+        self.assertEqual(edges.estimator, "none")
+        self.assertEqual(edges.arm, "arm5")
+
+    def test_needs_no_horizon(self) -> None:
+        """`none` has no forward dependent variable, so it declares no horizon."""
+        fold = blueprint_folds(6)[0]
+        self.assertIsNone(MockNoGraphEstimator().estimate(fold, SERIES).horizon)
+
+
+class EdgeEstimatorTests(unittest.TestCase):
+    def test_estimates_within_the_label_eligible_window(self) -> None:
+        for horizon in BLUEPRINT_LABELS:
+            with self.subTest(horizon=horizon):
+                fold = blueprint_folds(horizon)[0]
+                edges = MockEdgeEstimator(horizon=horizon).estimate(fold, SERIES)
+                self.assertEqual(edges.estimation_start, fold.train_start)
+                self.assertEqual(edges.estimation_end, fold.train_end)
+
+    def test_density_controls_the_graph_size(self) -> None:
+        fold = blueprint_folds(6)[0]
+        empty = MockEdgeEstimator(density=0.0).estimate(fold, SERIES)
+        dense = MockEdgeEstimator(density=1.0).estimate(fold, SERIES)
+        self.assertEqual(len(empty.edges), 0)
+        self.assertEqual(len(dense.edges), len(SERIES) * (len(SERIES) - 1))
+
+    def test_excluded_pairs_never_appear_in_either_direction(self) -> None:
+        fold = blueprint_folds(6)[0]
+        edges = MockEdgeEstimator(density=1.0, excluded_pairs=frozenset({("driver", "target")}))
+        produced = edges.estimate(fold, SERIES).edges
+        self.assertNotIn(("driver", "target"), produced)
+        self.assertNotIn(("target", "driver"), produced)
+
+    def test_is_deterministic_across_instances(self) -> None:
+        """Invariant 6: same inputs, same graph, in a fresh process."""
+        fold = blueprint_folds(6)[0]
+        first = MockEdgeEstimator().estimate(fold, SERIES).edges
+        second = MockEdgeEstimator().estimate(fold, SERIES).edges
+        self.assertEqual(first, second)
+        self.assertEqual(
+            MockEdgeEstimator().estimate(blueprint_folds(6)[1], SERIES).edges,
+            MockEdgeEstimator().estimate(blueprint_folds(6)[1], SERIES).edges,
+        )
+
+
+class LeakTests(unittest.TestCase):
+    """Two distinct leaks, two distinct doubles, both must raise."""
+
+    def test_estimating_into_the_test_block_raises(self) -> None:
+        for horizon in BLUEPRINT_LABELS:
+            with self.subTest(horizon=horizon):
+                fold = blueprint_folds(horizon)[0]
+                with self.assertRaisesRegex(ContractViolation, "leakage"):
+                    MockTestBlockLeakEstimator().estimate(fold, SERIES)
+
+    def test_label_window_running_past_the_training_block_raises(self) -> None:
+        fold = unpurged_folds(6)[0]
+        with self.assertRaisesRegex(ContractViolation, "label-eligible"):
+            MockLabelWindowLeakEstimator(horizon=6).estimate(fold, SERIES)
+
+    def test_the_two_leaks_are_distinct_failures(self) -> None:
+        """The second is legal on a blueprint fold; only the first is unconditional."""
+        blueprint = blueprint_folds(6)[0]
+        MockLabelWindowLeakEstimator(horizon=6).estimate(blueprint, SERIES)
+        with self.assertRaisesRegex(ContractViolation, "leakage"):
+            MockTestBlockLeakEstimator().estimate(blueprint, SERIES)
+
+
+class GraphSensitivityTests(unittest.TestCase):
+    """The known null and the known signal the ablation machinery needs."""
+
+    def _graphs(self, fold: timing.FoldWindow) -> list[object]:
+        return [
+            MockNoGraphEstimator().estimate(fold, SERIES),
+            MockEdgeEstimator(density=0.5, arm="arm1").estimate(fold, SERIES),
+            MockEdgeEstimator(density=1.0, arm="arm3").estimate(fold, SERIES),
+            None,
+        ]
+
+    def test_zero_sensitivity_gives_the_same_answer_across_every_arm(self) -> None:
+        fold = blueprint_folds(6)[0]
+        data = series_data(fold)
+        origin = fold.test_origins[0]
+        model = MockSTGNN(graph_sensitivity=0.0)
+        values = {model.fit_predict(fold, origin, graph, data).value  # type: ignore[arg-type]
+                  for graph in self._graphs(fold)}
+        self.assertEqual(len(values), 1)
+
+    def test_nonzero_sensitivity_moves_with_the_graph(self) -> None:
+        fold = blueprint_folds(6)[0]
+        data = series_data(fold)
+        origin = fold.test_origins[0]
+        model = MockSTGNN(graph_sensitivity=0.5)
+        empty = model.fit_predict(fold, origin, MockNoGraphEstimator().estimate(fold, SERIES), data)
+        dense = model.fit_predict(
+            fold, origin, MockEdgeEstimator(density=1.0).estimate(fold, SERIES), data)
+        self.assertNotEqual(empty.value, dense.value)
+
+    def test_is_deterministic_given_fold_origin_seed_and_graph(self) -> None:
+        fold = blueprint_folds(6)[0]
+        data = series_data(fold)
+        origin = fold.test_origins[0]
+        graph = MockEdgeEstimator(density=0.5).estimate(fold, SERIES)
+        model = MockSTGNN(graph_sensitivity=0.3, noise=0.1)
+        self.assertEqual(
+            model.fit_predict(fold, origin, graph, data, seed=7).value,
+            MockSTGNN(graph_sensitivity=0.3, noise=0.1).fit_predict(
+                fold, origin, graph, data, seed=7).value,
+        )
+
+
+class SyntheticEconomyTests(unittest.TestCase):
+    """Invariant 5 in miniature: one known edge, and it must be the right one."""
+
+    def test_declares_exactly_one_true_edge(self) -> None:
+        economy = SyntheticEconomy()
+        self.assertEqual(economy.true_edges, {("driver", "target")})
+        self.assertIn("driver", economy.series_ids)
+        self.assertEqual(len(economy.series_ids), economy.n_series)
+
+    def test_driver_leads_target_and_not_the_reverse(self) -> None:
+        """The lead is real: target correlates with the driver's past, not its future."""
+        economy = SyntheticEconomy(n_months=360, lead_months=3, signal=0.8)
+        values = economy.generate()
+        driver, target = values["driver"], values["target"]
+        lead = _correlation(driver[:-3], target[3:])
+        lag = _correlation(driver[3:], target[:-3])
+        self.assertGreater(lead, 0.5)
+        self.assertLess(abs(lag), 0.2)
+
+    def test_is_reproducible_from_its_seed(self) -> None:
+        self.assertEqual(SyntheticEconomy().generate(), SyntheticEconomy().generate())
+
+
+class RunManifestTests(unittest.TestCase):
+    def test_manifest_is_a_valid_experiment_run(self) -> None:
+        """ExperimentRun pins its identity shapes, so the doubles must supply real ones."""
+        run = mock_run_manifest(MockSTGNN(graph_sensitivity=0.3), seed=7)
+        self.assertEqual(len(run.code_commit), 40)
+        self.assertEqual(len(run.manifest_hash), 64)
+        self.assertEqual(run.hyperparameters["graph_sensitivity"], 0.3)
+
+    def test_manifest_hash_separates_two_mock_runs(self) -> None:
+        first = mock_run_manifest(MockSTGNN(graph_sensitivity=0.0), seed=1)
+        second = mock_run_manifest(MockSTGNN(graph_sensitivity=0.5), seed=1)
+        self.assertNotEqual(first.manifest_hash, second.manifest_hash)
+
+    def test_manifest_is_reproducible(self) -> None:
+        self.assertEqual(
+            mock_run_manifest(MockConstantForecaster(), seed=3).manifest_hash,
+            mock_run_manifest(MockConstantForecaster(), seed=3).manifest_hash,
+        )
+
+
+def _correlation(left: list[float], right: list[float]) -> float:
+    count = min(len(left), len(right))
+    left, right = left[:count], right[:count]
+    mean_left, mean_right = sum(left) / count, sum(right) / count
+    covariance = sum((a - mean_left) * (b - mean_right) for a, b in zip(left, right))
+    spread_left = math.sqrt(sum((a - mean_left) ** 2 for a in left))
+    spread_right = math.sqrt(sum((b - mean_right) ** 2 for b in right))
+    return covariance / (spread_left * spread_right)
+
+
+if __name__ == "__main__":
+    unittest.main()
