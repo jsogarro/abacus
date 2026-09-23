@@ -59,6 +59,18 @@ This repository is a curated subset of the working project. Development tooling,
 
 ## Running the project
 
+### One-command setup
+
+From the repository root, run:
+
+```bash
+bash scripts/setup.sh
+```
+
+Prerequisites are Bash, Git, and a running Docker daemon.
+
+The script checks Git and Docker, verifies the checkout belongs to `jsogarro/abacus`, builds the `abacus` image, and runs its default test command. Reruns are safe: it reuses the current checkout. Run from outside a checkout, it clones the repository into `./abacus` (or a path given as the first argument) before building; a conflicting non-Git path or another Git repository at that target fails with an actionable error. The script does not install software or start Docker. This repository is private, so fetching the script over a raw URL is not an option — run it from your checkout.
+
 Docker is the preferred way to run the project: everyone gets the same pinned Python 3.12 runtime regardless of laptop setup.
 
 If you do not have Docker yet, install [Docker Desktop](https://www.docker.com/products/docker-desktop/) ([Mac](https://docs.docker.com/desktop/setup/install/mac-install/) | [Windows](https://docs.docker.com/desktop/setup/install/windows-install/) | [Linux](https://docs.docker.com/desktop/setup/install/linux/)) and start it; `docker version` in a terminal confirms it is running.

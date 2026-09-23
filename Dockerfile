@@ -33,4 +33,4 @@ USER 10001:10001
 
 EXPOSE 8888
 
-CMD ["python", "-m", "jupyterlab", "--ip=0.0.0.0", "--port=8888", "--no-browser", "--ServerApp.root_dir=/work"]
+CMD ["python", "-m", "unittest", "discover", "-s", "notebook/tests"]
