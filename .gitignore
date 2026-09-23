@@ -48,6 +48,7 @@
 !/.vscode/extensions.json
 !/docs/
 !/docs/vscode-setup.md
+!/docs/preregistration.md
 
 # Shared test suite.
 !/tests/
