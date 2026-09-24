@@ -1,0 +1,53 @@
+name: CSV quality
+
+# This job deliberately does NOT use the project Docker image. The gate installs
+# ci/requirements-csv-quality.lock with --require-hashes --only-binary=:all: under
+# python -I, in a minimal isolated environment. That isolation is the point: it
+# proves the data checks hold without the project's full dependency surface.
+# Running it inside the project image would silently discard that property.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+
+permissions:
+  contents: read
+
+jobs:
+  csv-quality:
+    # Keep this name stable: main's protection rule requires this check.
+    # Offline by construction: no provider request, no credential, no model fit.
+    name: abacus-csv-quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 65
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12.8"
+      - name: Provision hash-locked CSV and exporter dependencies
+        env:
+          PIP_CONFIG_FILE: /dev/null
+        run: >-
+          python -I -B -m pip --isolated install --index-url https://pypi.org/simple
+          --require-hashes --only-binary=:all: -r ci/requirements-csv-quality.lock
+      - name: Offline CSV contract fixtures
+        run: >-
+          python -I -B "$GITHUB_WORKSPACE/ci/test_csv_quality.py"
+          --notebook "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.ipynb"
+          --script "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.py"
+          --scratch-root "$RUNNER_TEMP/abacus-csv-gate-tests"
+      - name: Offline full CSV inventory gate
+        run: >-
+          python -I -B "$GITHUB_WORKSPACE/ci/check_csv_quality.py"
+          --notebook "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.ipynb"
+          --script "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.py"
+          --data-root "$GITHUB_WORKSPACE/data"
+          --require-derived
+          --scratch-root "$RUNNER_TEMP/abacus-csv-gate-data"

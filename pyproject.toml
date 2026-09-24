@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools==84.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "abacus-core"
+version = "0.1.0"
+description = "Shared data components for Abacus."
+requires-python = ">=3.12"
+dependencies = [
+    "numpy==2.0.2",
+    "pandas==2.3.3",
+]
+
+[project.optional-dependencies]
+validation = ["pydantic==2.13.5"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["abacus_core", "abacus_core.*"]
+namespaces = false
+
+[tool.setuptools.package-data]
+abacus_core = ["py.typed"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["src/abacus_core"]
+strict = true
+disallow_any_explicit = true
+disallow_any_unimported = true
+warn_unused_ignores = true
+warn_unused_configs = true
+show_error_codes = true
+plugins = ["pydantic.mypy"]
+
+[tool.pydantic-mypy]
+init_typed = true
+init_forbid_extra = true
+warn_required_dynamic_aliases = true

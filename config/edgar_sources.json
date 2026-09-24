@@ -1,0 +1,140 @@
+{
+  "schema": "abacus-edgar-sources-v1",
+  "provider": "SEC_EDGAR",
+  "api_origin": "https://data.sec.gov",
+  "companyfacts_endpoint": "/api/xbrl/companyfacts/CIK{cik}.json",
+  "user_agent_env": "SEC_USER_AGENT",
+  "selection": {
+    "status": "pending_team_approval",
+    "ciks": [],
+    "notes": "Team decision pending: approve the exact five-retailer CIK set and entity mappings before any live SEC qualification. These declarations are candidates only."
+  },
+  "concepts": [
+    {
+      "taxonomy": "us-gaap",
+      "concept": "Revenues",
+      "qualification_status": "pending_qualification",
+      "notes": "Candidate primary revenue concept; live form, scope and historical qualification are pending."
+    },
+    {
+      "taxonomy": "us-gaap",
+      "concept": "RevenueFromContractWithCustomerExcludingAssessedTax",
+      "qualification_status": "pending_qualification",
+      "notes": "Candidate alternate revenue concept; live qualification is pending."
+    },
+    {
+      "taxonomy": "us-gaap",
+      "concept": "RevenueFromContractWithCustomerIncludingAssessedTax",
+      "qualification_status": "pending_qualification",
+      "notes": "Candidate alternate revenue concept; live qualification is pending."
+    },
+    {
+      "taxonomy": "us-gaap",
+      "concept": "SalesRevenueNet",
+      "qualification_status": "pending_qualification",
+      "notes": "Candidate alternate revenue concept; live qualification is pending."
+    },
+    {
+      "taxonomy": "us-gaap",
+      "concept": "SalesRevenueGoodsNet",
+      "qualification_status": "pending_qualification",
+      "notes": "Candidate alternate revenue concept; live qualification is pending."
+    }
+  ],
+  "sources": [
+    {
+      "id": "WMT",
+      "cik": "0000104169",
+      "taxonomy": "us-gaap",
+      "concepts": [
+        "Revenues",
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "RevenueFromContractWithCustomerIncludingAssessedTax",
+        "SalesRevenueNet",
+        "SalesRevenueGoodsNet"
+      ],
+      "qualification_status": "pending_qualification",
+      "team_approval_status": "pending",
+      "notes": "Candidate mapping only; exact five-retailer set and CIK approval are pending."
+    },
+    {
+      "id": "TGT",
+      "cik": "0000027419",
+      "taxonomy": "us-gaap",
+      "concepts": [
+        "Revenues",
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "RevenueFromContractWithCustomerIncludingAssessedTax",
+        "SalesRevenueNet",
+        "SalesRevenueGoodsNet"
+      ],
+      "qualification_status": "pending_qualification",
+      "team_approval_status": "pending",
+      "notes": "Candidate mapping only; exact five-retailer set and CIK approval are pending."
+    },
+    {
+      "id": "COST",
+      "cik": "0000909832",
+      "taxonomy": "us-gaap",
+      "concepts": [
+        "Revenues",
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "RevenueFromContractWithCustomerIncludingAssessedTax",
+        "SalesRevenueNet",
+        "SalesRevenueGoodsNet"
+      ],
+      "qualification_status": "pending_qualification",
+      "team_approval_status": "pending",
+      "notes": "Candidate mapping only; exact five-retailer set and CIK approval are pending."
+    },
+    {
+      "id": "HD",
+      "cik": "0000354950",
+      "taxonomy": "us-gaap",
+      "concepts": [
+        "Revenues",
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "RevenueFromContractWithCustomerIncludingAssessedTax",
+        "SalesRevenueNet",
+        "SalesRevenueGoodsNet"
+      ],
+      "qualification_status": "pending_qualification",
+      "team_approval_status": "pending",
+      "notes": "Candidate mapping only; exact five-retailer set and CIK approval are pending."
+    },
+    {
+      "id": "LOW",
+      "cik": "0000060667",
+      "taxonomy": "us-gaap",
+      "concepts": [
+        "Revenues",
+        "RevenueFromContractWithCustomerExcludingAssessedTax",
+        "RevenueFromContractWithCustomerIncludingAssessedTax",
+        "SalesRevenueNet",
+        "SalesRevenueGoodsNet"
+      ],
+      "qualification_status": "pending_qualification",
+      "team_approval_status": "pending",
+      "notes": "Candidate mapping only; exact five-retailer set and CIK approval are pending."
+    }
+  ],
+  "policy": {
+    "unit": "USD",
+    "forms": [
+      "10-Q",
+      "10-Q/A",
+      "10-K",
+      "10-K/A"
+    ],
+    "duration_days": {
+      "min": 70,
+      "max": 110
+    },
+    "availability_convention": "filed_plus_1_day_utc",
+    "page_limit": 100,
+    "max_response_bytes": 16777216,
+    "max_total_bytes": 67108864,
+    "max_facts": 250000,
+    "min_request_interval_seconds": 0.11
+  }
+}

@@ -1,0 +1,1842 @@
+{
+  "schema": "abacus-alfred-series-v1",
+  "evidence_documents": {
+    "combined": "research/exogenous_predictors_COMBINED_verified_2026-09-07.md",
+    "companion": "research/predictor_curation_companion_2026-09-08.md"
+  },
+  "period_policies": {
+    "calendar_month": {
+      "cadence": "M",
+      "observation_label": "month_start",
+      "start": "calendar_month_start",
+      "end": "calendar_month_end",
+      "bounds": "inclusive_dates"
+    },
+    "month_end_sample": {
+      "cadence": "M",
+      "observation_label": "month_start",
+      "start": "calendar_month_end",
+      "end": "calendar_month_end",
+      "bounds": "inclusive_dates"
+    },
+    "calendar_quarter": {
+      "cadence": "Q",
+      "observation_label": "quarter_start",
+      "start": "calendar_quarter_start",
+      "end": "calendar_quarter_end",
+      "bounds": "inclusive_dates"
+    },
+    "observation_day": {
+      "cadence": "D",
+      "observation_label": "observation_day",
+      "start": "observation_date",
+      "end": "observation_date",
+      "bounds": "inclusive_dates"
+    },
+    "week_ending_saturday": {
+      "cadence": "W",
+      "observation_label": "saturday",
+      "start": "observation_date_minus_6_days",
+      "end": "observation_date",
+      "bounds": "inclusive_dates"
+    },
+    "week_ending_friday": {
+      "cadence": "W",
+      "observation_label": "friday",
+      "start": "observation_date_minus_6_days",
+      "end": "observation_date",
+      "bounds": "inclusive_dates"
+    },
+    "monday_point": {
+      "cadence": "W",
+      "observation_label": "monday",
+      "start": "observation_date",
+      "end": "observation_date",
+      "bounds": "inclusive_dates"
+    }
+  },
+  "series": [
+    {
+      "id": "CPIAUCNS",
+      "provider": "ALFRED",
+      "publisher": "U.S. Bureau of Labor Statistics",
+      "title": "Consumer Price Index for All Urban Consumers: All Items in U.S. City Average",
+      "role": "target_history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Index 1982-1984=100",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/CPIAUCNS",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M01 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "MEDCPIM158SFRBCLE",
+      "provider": "ALFRED",
+      "publisher": "Federal Reserve Bank of Cleveland",
+      "title": "Median Consumer Price Index",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Percent Change at Annual Rate",
+      "seasonal_adjustment": "Seasonally Adjusted",
+      "value_kind": "rate",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/MEDCPIM158SFRBCLE",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M02 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains this exact SA underlying-inflation series under the locked three-row v3 SA exception; phase-distortion limits remain disclosed and no NSA substitute is used. Observation, vintage, rights and qualification checks remain pending."
+    },
+    {
+      "id": "TRMMEANCPIM158SFRBCLE",
+      "provider": "ALFRED",
+      "publisher": "Federal Reserve Bank of Cleveland",
+      "title": "16% Trimmed-Mean Consumer Price Index",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Percent Change at Annual Rate",
+      "seasonal_adjustment": "Seasonally Adjusted",
+      "value_kind": "rate",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/TRMMEANCPIM158SFRBCLE",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M03 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains this exact SA underlying-inflation series under the locked three-row v3 SA exception; phase-distortion limits remain disclosed and no NSA substitute is used. Observation, vintage, rights and qualification checks remain pending."
+    },
+    {
+      "id": "CORESTICKM159SFRBATL",
+      "provider": "ALFRED",
+      "publisher": "Federal Reserve Bank of Atlanta",
+      "title": "Sticky Price Consumer Price Index less Food and Energy",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Percent Change from Year Ago",
+      "seasonal_adjustment": "Seasonally Adjusted",
+      "value_kind": "rate",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/CORESTICKM159SFRBATL",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M04 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains this exact SA underlying-inflation series under the locked three-row v3 SA exception; phase-distortion limits remain disclosed and no NSA substitute is used. Observation, vintage, rights and qualification checks remain pending."
+    },
+    {
+      "id": "PPIACO",
+      "provider": "ALFRED",
+      "publisher": "U.S. Bureau of Labor Statistics",
+      "title": "Producer Price Index by Commodity: All Commodities",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Index 1982=100",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/PPIACO",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M05 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "WPUFD49207",
+      "provider": "ALFRED",
+      "publisher": "U.S. Bureau of Labor Statistics",
+      "title": "Producer Price Index by Commodity: Final Demand: Finished Goods",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Index 1982=100",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/WPUFD49207",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M06 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection uses the canonical NSA route WPUFD49207; source-table mapping is retained in the meeting registry. Observation, vintage, rights and qualification checks remain pending."
+    },
+    {
+      "id": "WPUID61",
+      "provider": "ALFRED",
+      "publisher": "U.S. Bureau of Labor Statistics",
+      "title": "Producer Price Index by Commodity: Intermediate Demand by Commodity Type: Processed Goods for Intermediate Demand",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Index 1982=100",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/WPUID61",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M07 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection uses the canonical NSA route WPUID61; source-table mapping is retained in the meeting registry. Observation, vintage, rights and qualification checks remain pending."
+    },
+    {
+      "id": "WPUID62",
+      "provider": "ALFRED",
+      "publisher": "U.S. Bureau of Labor Statistics",
+      "title": "Producer Price Index by Commodity: Intermediate Demand by Commodity Type: Unprocessed Goods for Intermediate Demand",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Index 1982=100",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/WPUID62",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M08 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection uses the canonical NSA route WPUID62; source-table mapping is retained in the meeting registry. Observation, vintage, rights and qualification checks remain pending."
+    },
+    {
+      "id": "IR",
+      "provider": "ALFRED",
+      "publisher": "U.S. Bureau of Labor Statistics",
+      "title": "Import Price Index (End Use): All Commodities",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Index 2000=100",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/IR",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M09 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "DCOILWTICO",
+      "provider": "ALFRED",
+      "publisher": "U.S. Energy Information Administration",
+      "title": "Crude Oil Prices: West Texas Intermediate (WTI) - Cushing, Oklahoma",
+      "role": "history",
+      "native_cadence": "D",
+      "provider_frequency": "Daily",
+      "units": "Dollars per Barrel",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "signed_price",
+      "transformation": "identity",
+      "period_policy": "observation_day",
+      "aggregation": {
+        "mode": "mean",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 45,
+      "source_url": "https://fred.stlouisfed.org/series/DCOILWTICO",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M10 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "GASREGW",
+      "provider": "ALFRED",
+      "publisher": "U.S. Energy Information Administration",
+      "title": "US Regular All Formulations Gas Price",
+      "role": "history",
+      "native_cadence": "W",
+      "provider_frequency": "Weekly, Ending Monday",
+      "units": "Dollars per Gallon",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "signed_price",
+      "transformation": "identity",
+      "period_policy": "monday_point",
+      "aggregation": {
+        "mode": "mean",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "point_date",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 60,
+      "source_url": "https://fred.stlouisfed.org/series/GASREGW",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M11 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "DHHNGSP",
+      "provider": "ALFRED",
+      "publisher": "U.S. Energy Information Administration",
+      "title": "Henry Hub Natural Gas Spot Price",
+      "role": "history",
+      "native_cadence": "D",
+      "provider_frequency": "Daily",
+      "units": "Dollars per Million BTU",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "signed_price",
+      "transformation": "identity",
+      "period_policy": "observation_day",
+      "aggregation": {
+        "mode": "mean",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 45,
+      "source_url": "https://fred.stlouisfed.org/series/DHHNGSP",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M12 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "PFOODINDEXM",
+      "provider": "ALFRED",
+      "publisher": "International Monetary Fund",
+      "title": "Global price of Food index",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Index 2016 = 100",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/PFOODINDEXM",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M13 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "PALLFNFINDEXM",
+      "provider": "ALFRED",
+      "publisher": "International Monetary Fund",
+      "title": "Global Price Index of All Commodities",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Index 2016 = 100",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/PALLFNFINDEXM",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M14 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "UNRATENSA",
+      "provider": "ALFRED",
+      "publisher": "U.S. Bureau of Labor Statistics",
+      "title": "Unemployment Rate",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Percent",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "rate",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/UNRATENSA",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M15 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "PAYNSA",
+      "provider": "ALFRED",
+      "publisher": "U.S. Bureau of Labor Statistics",
+      "title": "All Employees, Total Nonfarm",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Thousands of Persons",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "stock",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/PAYNSA",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M16 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "CEU3000000007",
+      "provider": "ALFRED",
+      "publisher": "U.S. Bureau of Labor Statistics",
+      "title": "Average Weekly Hours of Production and Nonsupervisory Employees, Manufacturing",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Hours",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/CEU3000000007",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M17 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection uses the canonical NSA route CEU3000000007; source-table mapping is retained in the meeting registry. Observation, vintage, rights and qualification checks remain pending."
+    },
+    {
+      "id": "CEU0500000008",
+      "provider": "ALFRED",
+      "publisher": "U.S. Bureau of Labor Statistics",
+      "title": "Average Hourly Earnings of Production and Nonsupervisory Employees, Total Private",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Dollars per Hour",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "price",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/CEU0500000008",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M18 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection uses the canonical NSA route CEU0500000008; source-table mapping is retained in the meeting registry. Observation, vintage, rights and qualification checks remain pending."
+    },
+    {
+      "id": "ICNSA",
+      "provider": "ALFRED",
+      "publisher": "U.S. Employment and Training Administration",
+      "title": "Initial Claims",
+      "role": "history",
+      "native_cadence": "W",
+      "provider_frequency": "Weekly, Ending Saturday",
+      "units": "Number",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "period_flow",
+      "transformation": "identity",
+      "period_policy": "week_ending_saturday",
+      "aggregation": {
+        "mode": "mean",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "end_date",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 60,
+      "source_url": "https://fred.stlouisfed.org/series/ICNSA",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M19 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "IPB50001N",
+      "provider": "ALFRED",
+      "publisher": "Board of Governors of the Federal Reserve System",
+      "title": "Industrial Production: Total Index",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Index 2017=100",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/IPB50001N",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M20 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection uses the canonical NSA route IPB50001N; source-table mapping is retained in the meeting registry. Observation, vintage, rights and qualification checks remain pending."
+    },
+    {
+      "id": "RSAFSNA",
+      "provider": "ALFRED",
+      "publisher": "U.S. Census Bureau",
+      "title": "Advance Retail Sales: Retail Trade and Food Services",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Millions of Dollars",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "period_flow",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/RSAFSNA",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M21 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection uses the canonical NSA route RSAFSNA; source-table mapping is retained in the meeting registry. Observation, vintage, rights and qualification checks remain pending."
+    },
+    {
+      "id": "HOUSTNSA",
+      "provider": "ALFRED",
+      "publisher": "U.S. Census Bureau, U.S. Department of Housing and Urban Development",
+      "title": "New Privately-Owned Housing Units Started: Total Units",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Thousands of Units",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "period_flow",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/HOUSTNSA",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M22 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "PERMITNSA",
+      "provider": "ALFRED",
+      "publisher": "U.S. Census Bureau, U.S. Department of Housing and Urban Development",
+      "title": "New Privately-Owned Housing Units Authorized in Permit-Issuing Places: Total Units",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Thousands of Units",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "period_flow",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/PERMITNSA",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M23 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection uses the canonical NSA route PERMITNSA; source-table mapping is retained in the meeting registry. Observation, vintage, rights and qualification checks remain pending."
+    },
+    {
+      "id": "CSUSHPINSA",
+      "provider": "ALFRED",
+      "publisher": "S&P Dow Jones Indices LLC",
+      "title": "S&P Cotality Case-Shiller U.S. National Home Price Index",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Index Jan 2000=100",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/CSUSHPINSA",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M24 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact NSA monthly three-month moving-average index. The supplied C25 publication-lag claim is source evidence only; no frozen lag declaration or forecast activation is made. Observation, vintage, rights and qualification checks remain pending."
+    },
+    {
+      "id": "FEDFUNDS",
+      "provider": "ALFRED",
+      "publisher": "Board of Governors of the Federal Reserve System",
+      "title": "Federal Funds Effective Rate",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Percent",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "rate",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/FEDFUNDS",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M25 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "GS10",
+      "provider": "ALFRED",
+      "publisher": "Board of Governors of the Federal Reserve System",
+      "title": "Market Yield on U.S. Treasury Securities at 10-Year Constant Maturity, Quoted on an Investment Basis",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Percent",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "rate",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/GS10",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M26 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "M2NS",
+      "provider": "ALFRED",
+      "publisher": "Board of Governors of the Federal Reserve System",
+      "title": "M2",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Billions of Dollars",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "stock",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/M2NS",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M27 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "TOTALNS",
+      "provider": "ALFRED",
+      "publisher": "Board of Governors of the Federal Reserve System",
+      "title": "Total Consumer Credit Owned and Securitized",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Millions of U.S. Dollars",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "stock",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/TOTALNS",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M28 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection uses the canonical NSA route TOTALNS; source-table mapping is retained in the meeting registry. Observation, vintage, rights and qualification checks remain pending."
+    },
+    {
+      "id": "MICH",
+      "provider": "ALFRED",
+      "publisher": "University of Michigan",
+      "title": "University of Michigan: Inflation Expectation",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Percent",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "rate",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/MICH",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M29 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "NFCI",
+      "provider": "ALFRED",
+      "publisher": "Federal Reserve Bank of Chicago",
+      "title": "Chicago Fed National Financial Conditions Index",
+      "role": "history",
+      "native_cadence": "W",
+      "provider_frequency": "Weekly, Ending Friday",
+      "units": "Index",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "week_ending_friday",
+      "aggregation": {
+        "mode": "last",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "end_date",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 60,
+      "source_url": "https://fred.stlouisfed.org/series/NFCI",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M30 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "CPILFENS",
+      "provider": "ALFRED",
+      "publisher": "U.S. Bureau of Labor Statistics",
+      "title": "Consumer Price Index for All Urban Consumers: All Items Less Food and Energy in U.S. City Average",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Index 1982-1984=100",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/CPILFENS",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M31 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "CPIUFDNS",
+      "provider": "ALFRED",
+      "publisher": "U.S. Bureau of Labor Statistics",
+      "title": "Consumer Price Index for All Urban Consumers: Food in U.S. City Average",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Index 1982-1984=100",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/CPIUFDNS",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M32 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    },
+    {
+      "id": "CPIENGNS",
+      "provider": "ALFRED",
+      "publisher": "U.S. Bureau of Labor Statistics",
+      "title": "Consumer Price Index for All Urban Consumers: Energy in U.S. City Average",
+      "role": "history",
+      "native_cadence": "M",
+      "provider_frequency": "Monthly",
+      "units": "Index 1982-1984=100",
+      "seasonal_adjustment": "Not Seasonally Adjusted",
+      "value_kind": "index",
+      "transformation": "identity",
+      "period_policy": "calendar_month",
+      "aggregation": {
+        "mode": "passthrough",
+        "partial_month_policy": "completed_months_only",
+        "cross_month_week": "not_applicable",
+        "coverage": "observed_count_and_span_not_assumed_completeness"
+      },
+      "availability_convention": "alfred_realtime_start_next_day_utc",
+      "staleness_threshold_days": 90,
+      "source_url": "https://fred.stlouisfed.org/series/CPIENGNS",
+      "evidence": [
+        {
+          "document": "combined",
+          "locator": "| M33 |"
+        }
+      ],
+      "metadata": {
+        "status": "partial",
+        "checked_on": "2026-09-19",
+        "verified_fields": [
+          "id",
+          "title",
+          "native_cadence",
+          "units",
+          "seasonal_adjustment"
+        ],
+        "pending_fields": [
+          "economic_interval_semantics",
+          "historical_publication_timing",
+          "observation_history_range",
+          "earliest_usable_vintage",
+          "accessible_history_range",
+          "origin_coverage_and_eligible_labels",
+          "original_and_revised_record_examples",
+          "retrieval_timestamp_and_artifact_hashes",
+          "source_rights_and_redistribution"
+        ]
+      },
+      "qualification_status": "pending_qualification",
+      "model_deferral_reason": null,
+      "notes": "Source-preview selection retains the exact provider metadata identity and native level. Observation, vintage, rights and qualification checks remain pending; no model winner or target transformation is activated."
+    }
+  ]
+}

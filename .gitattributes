@@ -1,0 +1,8 @@
+# Notebooks are JSON and do not diff usefully at this size. GitHub collapses a
+# generated file by default, so reviewers land on the Python export, which is a
+# faithful plain-text rendering of the same cells. Expand the notebook in the
+# pull request view when the JSON itself is what needs inspecting.
+*.ipynb linguist-generated=true
+
+# Keep CSV data files out of language statistics; they are data, not source.
+data/**/*.csv linguist-generated=true

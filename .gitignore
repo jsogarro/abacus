@@ -4,7 +4,10 @@
 *
 
 !/.gitignore
+!/.gitattributes
 !/README.md
+!/scripts/
+!/scripts/verify-local.sh
 
 # Pinned notebook/script environment; the dashboard image lives outside this repository.
 !/Dockerfile
@@ -12,11 +15,15 @@
 !/.github/
 !/.github/pull_request_template.md
 
-# Canonical notebook and its genuine nbconvert Python export.
+# Data-loading starter, matching Python export, and evidence helper.
 !/notebook/
 !/notebook/Abacus_Unified_STGNN_FINAL.ipynb
 !/notebook/Abacus_Unified_STGNN_FINAL.py
+!/notebook/_snapshot_evidence.py
+!/notebook/load_published_data.ipynb
+!/notebook/load_published_data.py
 !/notebook/abacus_alfred.py
+!/notebook/abacus_baselines.py
 !/notebook/abacus_alignment.py
 !/notebook/abacus_diagnostics.py
 !/notebook/abacus_provenance.py
@@ -36,7 +43,9 @@
 # Shared configuration and evidence consumed by validators.
 !/config/
 !/config/alfred_series.json
+!/config/edgar_sources.json
 !/config/macro_data_contract.json
+!/config/feature_policy.json
 !/resources/
 !/resources/evidence/
 !/resources/evidence/combined.excerpt.md
@@ -48,6 +57,7 @@
 !/.vscode/extensions.json
 !/docs/
 !/docs/vscode-setup.md
+!/docs/data-pipeline.md
 !/docs/preregistration.md
 
 # Shared test suite.
@@ -62,11 +72,9 @@
 !/notebook/tests/test_alfred.py
 !/notebook/tests/test_alignment.py
 !/notebook/tests/test_csv_source.py
-!/notebook/tests/test_csv_consumer_integration.py
-!/notebook/tests/test_delivery_integration.py
-!/notebook/tests/test_integration.py
 !/notebook/tests/test_series_config.py
 !/notebook/tests/test_temporal.py
+!/notebook/tests/test_starter_notebook.py
 
 # Shared project and typing metadata.
 !/pyproject.toml
@@ -79,11 +87,44 @@
 !/data/**/
 !/data/**/*.csv
 !/data/README.md
+!/data/derived/master_events.manifest.json
+!/data/derived/master_features_model-v1-monthly-provisional-v1.manifest.json
+!/data/derived-v5/
+data/derived-v5/*
+!/data/derived-v5/master_events.csv
+!/data/derived-v5/master_events.manifest.json
+!/data/derived-v5/master_features_source-preview-v5-monthly-native-level-v1.csv
+!/data/derived-v5/master_features_source-preview-v5-monthly-native-level-v1.manifest.json
+
+# Immutable v1 source resources retained for replay. Raw response bodies and
+# all other private history files remain ignored.
+!/resources/history/
+!/resources/history/dm1-v1/
+!/resources/history/dm1-v1/config/
+!/resources/history/dm1-v1/config/alfred_series.json
+!/resources/history/dm1-v1/config/macro_data_contract.json
+!/resources/history/dm1-v1/config/feature_policy.json
+!/resources/history/dm1-v1/resources/
+!/resources/history/dm1-v1/resources/evidence/
+!/resources/history/dm1-v1/resources/evidence/combined.excerpt.md
+!/resources/history/dm1-v1/resources/evidence/companion.excerpt.md
+!/resources/history/dm1-v1/resources/evidence/snapshot.json
+!/resources/history/dm1-v1/research/
+!/resources/history/dm1-v1/research/exogenous_predictors_COMBINED_verified_2026-09-07.md
+!/resources/history/dm1-v1/research/predictor_curation_companion_2026-09-08.md
+
+# Evidence documents. The series registry cites lines of these files and the
+# config validator resolves every locator against them, so the pipeline cannot
+# load without them. They are a validation input, not reference material.
+!/research/
+!/research/exogenous_predictors_COMBINED_verified_2026-09-07.md
+!/research/predictor_curation_companion_2026-09-08.md
 
 # Minimal CSV quality gate; other workflows and development tools stay local.
 !/.github/
 !/.github/workflows/
 !/.github/workflows/csv-quality.yml
+!/.github/workflows/shared-tests.yml
 !/ci/
 !/ci/check_csv_quality.py
 !/ci/test_csv_quality.py

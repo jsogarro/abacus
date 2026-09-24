@@ -1,29 +1,63 @@
 # Abacus — capstone project
 
-Research on exogenous predictors for retailer revenue and inflation/CPI, and a release-aware forecasting notebook.
+This repository contains the current point-in-time source-preview publication
+and the `Project Abacus — Unified macroeconomic and fiscal-revenue forecasting`
+notebook. The notebook reads a materialized CSV with pandas and previews it; it
+does not acquire data, rebuild the pipeline, train a model, or run forecasts.
 
-**Working research deliverables, not final empirical findings.** The notebook retains `FINAL` in its historical filename but is explicitly not the final validated notebook. Synthetic runs demonstrate software behavior only. Real provider inputs, qualified vintage/availability snapshots, completed real-data reruns and evaluation review remain prerequisites for reportable forecasting claims. See the notebook's opening disclaimer and run guide for the detailed data gaps.
+## Current data delivery
+
+The active publication is the provisional source-level preview:
+
+```text
+data/derived-v5/master_features_source-preview-v5-monthly-native-level-v1.csv
+data/derived-v5/master_features_source-preview-v5-monthly-native-level-v1.manifest.json
+data/derived-v5/master_events.csv
+data/derived-v5/master_events.manifest.json
+```
+
+Its policy ID is `source-preview-v5-monthly-native-level-v1`. The policy
+requests ALFRED observations from 1990-01-01 through 2025-12-31 and places
+available values on 432 month-end origins from 1990-01-31 through 2025-12-31.
+Every selected source contributes its native level with source, units,
+adjustment, period, vintage, age, missingness, and coverage fields.
+
+The 33 source channels are a preview inventory, not a model-node count:
+
+- 29 retained Part C channels;
+- `CPIAUCNS` NSA CPI index-level history; and
+- `CPILFENS`, `CPIUFDNS`, and `CPIENGNS` as the three Route A inputs.
+
+TCU and PI are mechanically excluded under the supplied document's NSA rule.
+The preview does not activate target transformations, forecast labels, training,
+or inference. `training_approved` and `inference_approved` remain false, and
+source qualification remains pending. A requested 1990–2025 window does not
+guarantee complete vintage coverage; the feature manifest and notebook report
+missing rows per channel.
+
+The older two-series artifacts under `data/derived/` are retained unchanged for
+historical compatibility and are not the active notebook input. Their old
+configuration and evidence are retained under `resources/history/dm1-v1/`.
 
 ## Layout
 
-Directories arrive incrementally by pull request; this is the target shape.
-
 ```text
 research/   Predictor literature review (Markdown)
-notebook/   Notebook, generated Python export, builder and tests
+notebook/   Read-only feature-loading notebook and tests
 src/        Typed shared package (contracts, temporal rules, storage, provenance)
-config/     Declared data-source registry and target-policy configuration
-data/       Versioned CSV data store and its data dictionary
+config/     Declared source registry, source contract, and preview policy
+data/       Versioned snapshots, active derived-v5 artifacts, and data dictionary
 ci/         Offline CSV quality gate and its tests
+tests/      Shared package test suite
+docs/       Pipeline documentation and editor setup
 ```
+
+Start with [docs/data-pipeline.md](docs/data-pipeline.md) for the implemented
+flow and [data/README.md](data/README.md) for the CSV and manifest schema.
 
 This repository is a curated subset of the working project. Development tooling, drafts, provider caches, environments and Word exports stay out of Git; Markdown is the repository deliverable for documents.
 
 ## Running the project
-
-Docker is the preferred way to run the project: everyone gets the same pinned Python 3.12 runtime regardless of laptop setup. Colab compatibility is retained in the notebook as an optional convenience, not a requirement.
-
-If you do not have Docker yet, install [Docker Desktop](https://www.docker.com/products/docker-desktop/) ([Mac](https://docs.docker.com/desktop/setup/install/mac-install/) | [Windows](https://docs.docker.com/desktop/setup/install/windows-install/) | [Linux](https://docs.docker.com/desktop/setup/install/linux/)) and start it; `docker version` in a terminal confirms it is running.
 
 ### One-command setup
 
@@ -37,29 +71,122 @@ Prerequisites are Bash, Git, and a running Docker daemon.
 
 The script checks Git and Docker, verifies the checkout belongs to `jsogarro/abacus`, builds the `abacus` image, and runs its default test command. Reruns are safe: it reuses the current checkout. Run from outside a checkout, it clones the repository into `./abacus` (or a path given as the first argument) before building; a conflicting non-Git path or another Git repository at that target fails with an actionable error. The script does not install software or start Docker. This repository is private, so fetching the script over a raw URL is not an option — run it from your checkout.
 
-Build the environment image once from the repository root, then run commands with the repository mounted:
+Docker is the preferred way to run the project: everyone gets the same pinned Python 3.12 runtime regardless of laptop setup.
+
+If you do not have Docker yet, install [Docker Desktop](https://www.docker.com/products/docker-desktop/) ([Mac](https://docs.docker.com/desktop/setup/install/mac-install/) | [Windows](https://docs.docker.com/desktop/setup/install/windows-install/) | [Linux](https://docs.docker.com/desktop/setup/install/linux/)) and start it; `docker version` in a terminal confirms it is running.
+
+### Materialize or check the active publication
+
+Acquisition and source-snapshot publication happen before offline
+materialization. Materialization consumes the selected snapshot and writes a
+coherent event/features pair. Use the pinned image and an explicit output root:
 
 ```bash
-docker build -t abacus .                              # a few minutes, about 2.2 GB
-docker run --rm -v "$PWD":/work abacus                # notebook test suite (default command)
-docker run --rm -v "$PWD":/work abacus python notebook/Abacus_Unified_STGNN_FINAL.py
-docker run --rm -it -p 127.0.0.1:8888:8888 -v "$PWD":/work abacus python -m jupyterlab --ip=0.0.0.0 --port=8888 --no-browser --ServerApp.root_dir=/work
+docker build -t abacus-v5-contract-check .
+docker run --rm --mount "type=bind,source=$PWD,target=/work" -w /work \
+    abacus-v5-contract-check \
+    python -m abacus_core.materialize --project-root /work \
+    --output-root /work/data/derived-v5
 ```
 
-The image holds the pinned dependencies, including JupyterLab, but not the code. Your checkout is mounted at `/work` at run time, so edits take effect without rebuilding; rebuild only when the pins change. The commands that use `notebook/` work once that directory lands in a later pull request. Until then the image is the environment alone. For JupyterLab, open the tokenized `http://127.0.0.1:8888/lab` URL printed in the terminal. The image covers the notebook and its Python script export, not the dashboard.
-
-The script reads real provider data and expects `FRED_API_KEY` and `SEC_USER_AGENT` in the environment; pass them through with `-e FRED_API_KEY -e SEC_USER_AGENT`. The test suite needs no credentials and no network.
-
-Without Docker, the same pins on a local Python 3.12:
+Check an existing publication without changing the checkout:
 
 ```bash
-python3 -m venv .venv
-.venv/bin/python -m pip install -r requirements-ci.txt -r requirements-typing.lock
-.venv/bin/python -m pip install -e .
-.venv/bin/python -m unittest discover -s notebook/tests
+docker run --rm --mount "type=bind,source=$PWD,target=/work,readonly" -w /work \
+    abacus-v5-contract-check \
+    python -m abacus_core.materialize --project-root /work \
+    --output-root /work/data/derived-v5 --check
 ```
 
-Keep credentials and licensed/provider datasets out of Git even in a private repository.
+The checker validates the sidecars, source/resource identities, and direct
+offline reconstruction. It rejects stale, partial, or conflicting outputs;
+the active output must not be repaired by hand. The old `data/derived/` pair is
+checked independently as historical compatibility data.
+
+### Verify the build locally
+
+From the repository root, run:
+
+```bash
+bash scripts/verify-local.sh
+```
+
+Requires Bash, a running Docker daemon, and internet access for the image build
+and hash-locked CSV dependencies. Allow roughly 5–15 minutes for a first build;
+cached builds are faster. The script locates the checkout from its own path, so
+it can also be invoked by absolute path from another directory.
+
+The script rebuilds `abacus`, checks the materialized feature identity, runs the
+shared and notebook test suites, runs the Python export, executes all notebook
+cells in a fresh Jupyter kernel, and runs the CSV fixtures and production gate.
+CSV checks use a separate virtual environment with the same hash-locked
+dependencies as CI.
+It stops on the first failure and exits nonzero. Success ends with
+`PASS: image, test suites, Python export, notebook execution, and CSV validation.`
+
+The verification mount is read-only. Executed notebook output and temporary
+environments stay inside the container and are removed when it exits; no outputs
+are saved into the committed notebook. The active preview has 432 origin rows
+and 464 columns: two identity columns plus 14 fields for each of the 33 native
+level channels. These checks cover data loading, not model training or
+forecasting.
+
+### Open JupyterLab
+
+After verification, launch the server from the repository root:
+
+```bash
+docker run --rm -it -p 127.0.0.1:8888:8888 -v "$PWD":/work abacus-v5-contract-check \
+    python -m jupyterlab --ip=0.0.0.0 --port=8888 --no-browser --ServerApp.root_dir=/work
+```
+
+Open the tokenized localhost URL printed in the terminal. Open
+`notebook/Abacus_Unified_STGNN_FINAL.ipynb`, confirm its heading is **Project
+Abacus — Unified macroeconomic and fiscal-revenue forecasting** and it has 11
+cells, then use **Restart Kernel and Run All Cells**. The head and tail cells
+preview `master_features_df`; the later cells show the native NSA CPI diagnostic
+and plot. This is the complete read-only feature-loading workflow.
+Edits are saved through the `/work` mount. No `ABACUS_*` variables are required.
+Stop the server with Ctrl+C and confirm shutdown if prompted.
+
+If the container starts a command other than JupyterLab, rebuild the pinned image
+and confirm the command being run. Mounting current source files does not update
+an old image's installed packages or default command.
+
+The nbconvert warning `IPython is needed to transform IPython syntax to pure
+Python` is harmless here: the cells contain ordinary Python, without IPython
+magics or shell commands. It can appear in the intentionally minimal CSV
+environment. The main image must include IPython, ipykernel, and JupyterLab;
+the verification script checks these imports and executes a real kernel. Do not
+ignore this warning if you later add IPython-specific syntax.
+
+The notebook reads only the committed feature CSV, without credentials, network
+access, manifest validation, or source-history replay. Use the explicit checks
+above when provenance validation is needed; displaying the CSV is not a validation result.
+
+### Editing the notebook
+
+Edit `notebook/Abacus_Unified_STGNN_FINAL.ipynb` directly; the notebook owns its cells. VS Code is the recommended editor, and [docs/vscode-setup.md](docs/vscode-setup.md) covers the extensions.
+
+Keep the notebook limited to reading and displaying the active materialized
+feature CSV. Clear cell outputs and execution counts before committing.
+
+Regenerate its Python export after editing:
+
+```bash
+docker run --rm --mount "type=bind,source=$PWD,target=/work" -w /work \
+    abacus-v5-contract-check python -m nbconvert --to python notebook/Abacus_Unified_STGNN_FINAL.ipynb
+docker run --rm --mount "type=bind,source=$PWD,target=/work,readonly" -w /work \
+    abacus-v5-contract-check python notebook/Abacus_Unified_STGNN_FINAL.py
+```
+
+`notebook/_snapshot_evidence.py` is an independent evidence-validation helper
+required by the shared tests; it does not run the forecasting application.
+
+The CSV quality gate checks notebook/export parity without executing either
+file. It imports the checked-in `src/abacus_core` reader to validate snapshots,
+derived-master commitments, and evidence commitments. Notebook tests cover the
+read-only feature loader; forecasting/bootstrap code is outside this delivery.
 
 ## Contributing
 
