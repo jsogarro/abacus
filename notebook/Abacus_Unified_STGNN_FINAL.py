@@ -366,12 +366,18 @@ fold_summary
 
 # ## CPIAUCNS target structure
 # 
-# Construct the primary `CPIAUCNS` target from the release-aware event history. The target is one month ahead of each forecast origin and retains economic-period, release, and vintage metadata for leakage checks and purging.
+# PR-2.1 defines the target as the annualized log-difference inflation rate over horizon `h`:
+# 
+# $$\pi^h_{t \to t+h} = \frac{1200}{h}\left[\ln P_{t+h} - \ln P_t\right], \quad P = \text{CPIAUCNS (NSA, per PR-2.2)}$$
+# 
+# `target_from_history` places a label by its interval and copies the supplied `value` unmodified; it does not log, difference, or annualize anything. So the h-month event history is pre-computed here from `first_disclosed` CPI levels, one row per label spanning reference months `t+1` through `t+h` (strictly after the origin), with `value = (1200/h)[ln P_{t+h} - ln P_t]`, then fed to the helper once per horizon. Per PR-2.3/2.5 this is a direct model per horizon, so horizons `{1, 3, 6, 12}` are each built separately; `monthly_targets` in `temporal.py` is the in-repo template this follows.
 
 # In[ ]:
 
 
-from abacus_core.temporal import first_disclosed, target_from_history, validate_events
+import numpy as np
+
+from abacus_core.temporal import EVENT_COLUMNS, first_disclosed, target_from_history, validate_events
 
 TARGET_EVENTS_CSV = PROJECT_ROOT / "data/derived-v5/master_events.csv"
 target_events = pd.read_csv(TARGET_EVENTS_CSV)
@@ -385,31 +391,80 @@ finite_target_events = target_events.loc[
     & target_events["value"].notna(),
     target_event_columns,
 ].copy()
-target_history = validate_events(finite_target_events)
+cpi_level_events = validate_events(finite_target_events)
 
-cpi_target = target_from_history(
-    history=first_disclosed(target_history),
-    origins=month_ends,
-    series="CPIAUCNS",
-    lead=1,
-    frequency="monthly",
-    units="index",
-)
+CPI_HORIZONS = (1, 3, 6, 12)
 
-cpi_target_df = pd.DataFrame({
-    "origin": month_ends,
-    "target_value": cpi_target["y"],
-    "target_period_start": cpi_target["period_start"],
-    "target_period_end": cpi_target["period_end"],
-    "target_known_at": cpi_target["known_at"],
-    "target_version": cpi_target["version"],
-})
-cpi_target_df["target_available"] = cpi_target_df["target_value"].notna()
 
-print(f"Target series: {cpi_target['series']}")
-print(f"Target horizon: {cpi_target['lead']} month")
-print(f"Available target labels: {int(cpi_target_df['target_available'].sum()):,}")
-print(f"Missing target labels: {int((~cpi_target_df['target_available']).sum()):,}")
+def build_cpi_inflation_history(level_events, series, horizon):
+    """pi^h event history: (1200/h)[ln P_(t+h) - ln P_t], spanning months t+1..t+h."""
+    truth = first_disclosed(level_events)
+    truth = truth.loc[truth["series"].eq(series)].set_index("period_end").sort_index()
+
+    rows = []
+    for period_end, row in truth.iterrows():
+        prior_end = period_end - pd.offsets.MonthEnd(horizon)
+        if prior_end not in truth.index:
+            continue
+        prior = truth.loc[prior_end]
+        if row.value <= 0 or prior.value <= 0:
+            continue
+        rows.append({
+            "series": series,
+            "period_start": prior_end + pd.Timedelta(days=1),
+            "period_end": period_end,
+            "known_at": max(row.known_at, prior.known_at),
+            "value": (1200.0 / horizon) * (np.log(row.value) - np.log(prior.value)),
+            "version": f"{row.version}|{prior.version}",
+        })
+    return validate_events(pd.DataFrame(rows, columns=EVENT_COLUMNS))
+
+
+cpi_pi_targets = {}
+cpi_pi_target_frames = {}
+for horizon in CPI_HORIZONS:
+    history = build_cpi_inflation_history(cpi_level_events, "CPIAUCNS", horizon)
+    # Sanity check: every label interval must span exactly `horizon` months.
+    months_spanned = (
+        (history["period_end"].dt.to_period("M") - history["period_start"].dt.to_period("M")).apply(lambda offset: offset.n) + 1
+    )
+    assert (months_spanned == horizon).all(), f"horizon {horizon}: interval width does not match lead"
+
+    target_spec = target_from_history(
+        history=history,
+        origins=month_ends,
+        series="CPIAUCNS",
+        lead=horizon,
+        frequency="monthly",
+        units="annualized_log_percent",
+    )
+    frame = pd.DataFrame({
+        "origin": month_ends,
+        "target_value": target_spec["y"],
+        "target_period_start": target_spec["period_start"],
+        "target_period_end": target_spec["period_end"],
+        "target_known_at": target_spec["known_at"],
+        "target_version": target_spec["version"],
+    })
+    frame["target_available"] = frame["target_value"].notna()
+    cpi_pi_targets[horizon] = target_spec
+    cpi_pi_target_frames[horizon] = frame
+
+# h=1 remains the primary target used by the earlier stationarity checks below.
+cpi_target = cpi_pi_targets[1]
+cpi_target_df = cpi_pi_target_frames[1]
+
+pi_summary = pd.DataFrame([
+    {
+        "horizon_months": horizon,
+        "target_lead": cpi_pi_targets[horizon]["lead"],
+        "available_labels": int(cpi_pi_target_frames[horizon]["target_available"].sum()),
+        "missing_labels": int((~cpi_pi_target_frames[horizon]["target_available"]).sum()),
+    }
+    for horizon in CPI_HORIZONS
+])
+print("pi^h = (1200/h)[ln P_(t+h) - ln P_t], P = CPIAUCNS (NSA)")
+print(pi_summary.to_string(index=False))
 cpi_target_df.head()
 
 
