@@ -475,51 +475,92 @@ cpi_target_df.head()
 # In[ ]:
 
 
+from abacus_core.timing import eligible_label_positions
+
+
+def audit_fold_purge(target_frame, fold):
+    target = target_frame.reset_index(drop=True)
+    evaluation_positions = list(fold.validation_positions) + list(fold.test_positions)
+    evaluation = target.iloc[evaluation_positions].dropna(
+        subset=["target_period_start", "target_period_end", "target_known_at"]
+    )
+    training = target.iloc[list(fold.train_positions)].copy()
+
+    # Shared, tested eligibility semantics instead of a reimplemented boolean mask.
+    available_training = training.loc[training["target_available"]]
+    eligible_candidates = eligible_label_positions(
+        candidate_positions=list(range(len(available_training))),
+        label_period_starts=available_training["target_period_start"].tolist(),
+        label_period_ends=available_training["target_period_end"].tolist(),
+        known_at=available_training["target_known_at"].tolist(),
+        origin=fold.train_start,
+        release_cutoff=fold.training_cutoff,
+    )
+    eligible_index = available_training.index[list(eligible_candidates)]
+
+    if evaluation.empty:
+        purged_index = pd.Index([], dtype=training.index.dtype)
+        evaluation_start = evaluation_end = pd.NaT
+    else:
+        evaluation_start = evaluation["target_period_start"].min()
+        evaluation_end = evaluation["target_period_end"].max()
+        overlaps = (
+            (training["target_period_start"] <= evaluation_end)
+            & (training["target_period_end"] >= evaluation_start)
+        )
+        purged_index = training.index[overlaps]
+
+    retained_index = eligible_index.difference(purged_index)
+    retained = training.loc[retained_index]
+
+    # Verdict is about what is retained, plus a look-ahead check on evaluation labels.
+    retained_released = bool((
+        (retained["target_period_end"] <= fold.training_cutoff)
+        & (retained["target_known_at"] <= fold.training_cutoff)
+    ).all())
+    retained_no_overlap = evaluation.empty or not bool((
+        (retained["target_period_start"] <= evaluation_end)
+        & (retained["target_period_end"] >= evaluation_start)
+    ).any())
+    evaluation_not_leaked = evaluation.empty or bool(
+        (evaluation["target_known_at"] > evaluation["origin"]).all()
+    )
+    passed = retained_released and retained_no_overlap and evaluation_not_leaked
+    return {
+        "training_rows": len(training),
+        "unavailable_or_late_labels": len(available_training) - len(eligible_index),
+        "purged_training_rows": len(purged_index),
+        "purged_training_positions": purged_index.tolist(),
+        "eligible_training_rows": len(retained_index),
+        "retained_released": retained_released,
+        "retained_no_overlap": retained_no_overlap,
+        "evaluation_not_leaked": evaluation_not_leaked,
+        "status": "passed" if passed else "failed",
+    }
+
+
 purge_rows = []
 fold_sets = {"expanding": folds, **rolling_folds}
 for window_name, window_folds in fold_sets.items():
     for fold in window_folds:
-        target = cpi_target_df.reset_index(drop=True)
-        evaluation_positions = list(fold.validation_positions) + list(fold.test_positions)
-        evaluation = target.iloc[evaluation_positions].dropna(
-            subset=["target_period_start", "target_period_end"]
-        )
-        training = target.iloc[list(fold.train_positions)].copy()
-        training["release_eligible"] = (
-            training["target_available"]
-            & (training["target_period_end"] <= fold.training_cutoff)
-            & (training["target_known_at"] <= fold.training_cutoff)
-        )
+        purge_rows.append({"window": window_name, "fold": fold.fold_id, **audit_fold_purge(cpi_target_df, fold)})
 
-        if evaluation.empty:
-            purged_positions = []
-        else:
-            evaluation_start = evaluation["target_period_start"].min()
-            evaluation_end = evaluation["target_period_end"].max()
-            overlaps = (
-                (training["target_period_start"] <= evaluation_end)
-                & (training["target_period_end"] >= evaluation_start)
-            )
-            purged_positions = training.index[overlaps].tolist()
-
-        eligible_positions = training.index[training["release_eligible"]].tolist()
-        usable_positions = [
-            position for position in eligible_positions
-            if position not in purged_positions
-        ]
-        purge_rows.append({
-            "window": window_name,
-            "fold": fold.fold_id,
-            "training_rows": len(training),
-            "unavailable_or_late_labels": int((~training["release_eligible"]).sum()),
-            "purged_training_rows": len(purged_positions),
-            "purged_training_positions": purged_positions,
-            "eligible_training_rows": len(usable_positions),
-            "purging_complete": True,
-            "status": "passed",
-        })
+# Deliberate leak: back-date one evaluation label's known_at before its own origin.
+# This must show "failed" to prove the verdict is falsifiable, not a constant.
+leak_fold = folds[0]
+leaked_target = cpi_target_df.copy()
+leak_position = (list(leak_fold.validation_positions) + list(leak_fold.test_positions))[0]
+leaked_target.loc[leak_position, "target_known_at"] = (
+    leaked_target.loc[leak_position, "origin"] - pd.Timedelta(days=1)
+)
+purge_rows.append({
+    "window": "deliberate_leak_demo",
+    "fold": leak_fold.fold_id,
+    **audit_fold_purge(leaked_target, leak_fold),
+})
 
 purge_audit = pd.DataFrame(purge_rows)
+assert (purge_audit.loc[purge_audit["window"].eq("deliberate_leak_demo"), "status"] == "failed").all()
 purge_audit
 
 
