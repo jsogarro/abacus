@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -53,6 +54,20 @@ def load_document(path: Path) -> dict[str, object]:
 
 def write_document(path: Path, document: object) -> None:
     path.write_text(json.dumps(document, allow_nan=True), encoding="utf-8")
+
+
+def document_digest(document: dict[str, object]) -> str:
+    """Recompute the document digest independently of the module under test."""
+    payload = {name: document[name] for name in document if name != "document_hash"}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                         ensure_ascii=True, allow_nan=False).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def reseal(document: dict[str, object]) -> dict[str, object]:
+    """Restamp the document digest, as a legitimate rewrite of the file would."""
+    document["document_hash"] = document_digest(document)
+    return document
 
 
 def make_record(seed: int = 1) -> SeedRecord:
@@ -168,8 +183,10 @@ class ManifestTests(unittest.TestCase):
             self.assertEqual(write_manifest(run, path, seed_record=record), run.manifest_hash)
             document = load_document(path)
             self.assertEqual(
-                set(document), {"schema", "run", "manifest_hash", "seed_record"}
+                set(document),
+                {"schema", "run", "manifest_hash", "seed_record", "document_hash"},
             )
+            self.assertEqual(document["document_hash"], document_digest(document))
             self.assertEqual(document["schema"], "abacus-run-manifest-v1")
             self.assertEqual(document["manifest_hash"], run.manifest_hash)
             self.assertEqual(document["seed_record"], record.to_dict())
@@ -218,14 +235,18 @@ class ManifestTests(unittest.TestCase):
                         run_object = object_field(document["run"], "run")
                         run_object[field] = value
                         document["run"] = run_object
-                    write_document(path, document)
+                    write_document(path, reseal(document))
                     with self.assertRaisesRegex(RunManifestError, "manifest hash"):
                         read_manifest(path)
 
     def test_timestamp_run_id_and_gpu_hours_do_not_change_identity(self) -> None:
+        run = make_run()
+        other = make_run(
+            run_id="R2", timestamp=dt.datetime(2027, 1, 2, 3, 4, 5), gpu_hours=2.5
+        )
+        self.assertEqual(other.manifest_hash, run.manifest_hash)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "run.json"
-            run = make_run()
             write_manifest(run, path)
             document = load_document(path)
             run_object = object_field(document["run"], "run")
@@ -233,7 +254,7 @@ class ManifestTests(unittest.TestCase):
                 run_id="R2", timestamp="2027-01-02T03:04:05+02:00", gpu_hours=2.5
             )
             document["run"] = run_object
-            write_document(path, document)
+            write_document(path, reseal(document))
             restored = read_manifest(path)
         self.assertEqual(restored.manifest_hash, run.manifest_hash)
         self.assertEqual(restored.run_id, "R2")
@@ -250,9 +271,56 @@ class ManifestTests(unittest.TestCase):
             stored_record["python_version"] = "99.0"
             stored_record["numpy_version"] = "99.0"
             document["seed_record"] = stored_record
-            write_document(path, document)
+            write_document(path, reseal(document))
             self.assertEqual(read_manifest(path).manifest_hash, run.manifest_hash)
             self.assertEqual(load_document(path)["seed_record"], stored_record)
+
+    def test_editing_any_field_outside_run_identity_is_detected(self) -> None:
+        def edit_nested(document: dict[str, object], section: str, **changes: object) -> None:
+            nested = object_field(document[section], section)
+            nested.update(changes)
+            document[section] = nested
+
+        cases: tuple[tuple[str, Callable[[dict[str, object]], None]], ...] = (
+            ("run.run_id", lambda d: edit_nested(d, "run", run_id="FORGED")),
+            ("run.timestamp", lambda d: edit_nested(d, "run", timestamp="1999-01-01T00:00:00")),
+            ("run.gpu_hours", lambda d: edit_nested(d, "run", gpu_hours=99999.0)),
+            ("seed_record.numpy_version",
+             lambda d: edit_nested(d, "seed_record", numpy_version="1.19.0")),
+            ("seed_record.python_version",
+             lambda d: edit_nested(d, "seed_record", python_version="2.7.18")),
+            ("seed_record deleted", lambda d: d.update(seed_record=None)),
+        )
+        for label, edit in cases:
+            with self.subTest(field=label):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "run.json"
+                    write_manifest(make_run(), path, seed_record=make_record())
+                    document = load_document(path)
+                    edit(document)
+                    write_document(path, document)
+                    with self.assertRaisesRegex(RunManifestError, "document hash"):
+                        read_manifest(path)
+
+    def test_document_hash_must_be_present_and_a_digest(self) -> None:
+        for value in (None, "", "zz" * 32, "f" * 63, 1):
+            with self.subTest(value=value):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "run.json"
+                    write_manifest(make_run(), path)
+                    document = load_document(path)
+                    document["document_hash"] = value
+                    write_document(path, document)
+                    with self.assertRaises(RunManifestError):
+                        read_manifest(path)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.json"
+            write_manifest(make_run(), path)
+            document = load_document(path)
+            del document["document_hash"]
+            write_document(path, document)
+            with self.assertRaisesRegex(RunManifestError, "must contain exactly"):
+                read_manifest(path)
 
     def test_seed_record_must_match_and_have_exact_valid_fields(self) -> None:
         record = make_record(2)

@@ -1,4 +1,10 @@
-"""Integrity-checked persistence for reproducible experiment runs."""
+"""Integrity-checked persistence for reproducible experiment runs.
+
+Two digests, because they answer different questions. ``manifest_hash`` is the
+run's identity and changes only when an input changed (PR-19.7).
+``document_hash`` covers every stored field, so editing the recorded NumPy
+version or the timestamp is detected without either becoming part of identity.
+"""
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -32,7 +38,7 @@ __all__ = (
 
 _MANIFEST_SCHEMA = "abacus-run-manifest-v1"
 _MAX_SEED = 2**32 - 1
-_TOP_FIELDS = ("schema", "run", "manifest_hash", "seed_record")
+_TOP_FIELDS = ("schema", "run", "manifest_hash", "seed_record", "document_hash")
 _RUN_FIELDS = (
     "run_id",
     "code_commit",
@@ -49,6 +55,21 @@ _SEED_RECORD_FIELDS = ("seed", "python_hash_seed", "python_version", "numpy_vers
 
 class RunManifestError(ValueError):
     """Raised when a manifest cannot safely be written or read."""
+
+
+def _document_digest(document: Mapping[str, object]) -> str:
+    """Digest every stored field, including the ones run identity excludes.
+
+    ``manifest_hash`` is deliberately insensitive to ``run_id``, ``timestamp``,
+    ``gpu_hours`` and ``seed_record``: none of them is an input, and PR-19.7 binds
+    the hash to inputs only. That leaves those fields, the recorded NumPy and
+    Python versions among them, editable on disk with nothing to notice. This
+    digest covers the whole document so the file is tamper-evident without
+    widening run identity.
+    """
+    return _canonical_digest(
+        {name: document[name] for name in _TOP_FIELDS if name != "document_hash"}
+    )
 
 
 def config_digest(config: Mapping[str, object]) -> str:
@@ -203,22 +224,28 @@ def _manifest_run(run: ExperimentRun) -> tuple[dict[str, object], str]:
 def write_manifest(
     run: ExperimentRun, path: Path, *, seed_record: SeedRecord | None = None
 ) -> str:
-    """Atomically write a versioned manifest and return its run identity digest."""
+    """Write a versioned manifest by durable atomic replacement; return its identity digest.
+
+    The payload is flushed and fsynced before ``os.replace``, so a reader sees
+    either the previous file or this complete one, never a truncated write.
+    """
     if not isinstance(run, ExperimentRun):
         raise RunManifestError("run must be an ExperimentRun")
     if seed_record is not None and not isinstance(seed_record, SeedRecord):
         raise RunManifestError("seed_record must be a SeedRecord or None")
     run_fields, digest = _manifest_run(run)
     record = _seed_record(seed_record, run.seed)
+    document: dict[str, object] = {
+        "schema": _MANIFEST_SCHEMA,
+        "run": run_fields,
+        "manifest_hash": digest,
+        "seed_record": record,
+    }
     try:
+        document["document_hash"] = _document_digest(document)
         contents = (
             json.dumps(
-                {
-                    "schema": _MANIFEST_SCHEMA,
-                    "run": run_fields,
-                    "manifest_hash": digest,
-                    "seed_record": record,
-                },
+                document,
                 sort_keys=True,
                 separators=(",", ":"),
                 ensure_ascii=True,
@@ -241,6 +268,7 @@ def write_manifest(
             temporary_path = Path(temporary.name)
             temporary.write(contents)
             temporary.flush()
+            os.fsync(temporary.fileno())
         os.replace(temporary_path, path)
     except OSError as exc:
         if temporary_path is not None:
@@ -269,6 +297,13 @@ def _decode_manifest(value: object) -> ExperimentRun:
     document = _fields(value, _TOP_FIELDS, "manifest")
     if document["schema"] != _MANIFEST_SCHEMA:
         raise RunManifestError("unsupported manifest schema")
+    stored_document_hash = _string(document["document_hash"], "document_hash")
+    try:
+        recomputed = _document_digest(document)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise RunManifestError(f"document hash could not be recomputed: {exc}") from exc
+    if _DIGEST_RE.fullmatch(stored_document_hash) is None or stored_document_hash != recomputed:
+        raise RunManifestError("stored document hash does not match the stored fields")
     run_fields = _fields(document["run"], _RUN_FIELDS, "run")
     run_id = _string(run_fields["run_id"], "run.run_id")
     code_commit = _string(run_fields["code_commit"], "run.code_commit")
@@ -308,7 +343,7 @@ def _decode_manifest(value: object) -> ExperimentRun:
 
 
 def read_manifest(path: Path) -> ExperimentRun:
-    """Read a manifest, validate its shape, and verify its stored run identity."""
+    """Read a manifest, verifying both its document digest and its run identity."""
     try:
         contents = path.read_bytes()
     except OSError as exc:
