@@ -8,6 +8,7 @@
 !/README.md
 !/scripts/
 !/scripts/verify-local.sh
+!/scripts/run_required_suite.py
 
 # Pinned notebook/script environment; the dashboard image lives outside this repository.
 !/Dockerfile
@@ -67,6 +68,8 @@
 !/tests/shared/*.py
 !/tests/shared/**/*.py
 !/tests/shared/test_timing.py
+!/tests/tooling/
+!/tests/tooling/*.py
 
 # Shared notebook tests only; notebook utilities and generated outputs stay local.
 !/notebook/tests/
