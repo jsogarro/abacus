@@ -52,6 +52,8 @@
 !/resources/evidence/combined.excerpt.md
 !/resources/evidence/companion.excerpt.md
 !/resources/evidence/snapshot.json
+!/resources/determinism/
+!/resources/determinism/*.json
 
 # Shared editor recommendations and setup notes; personal VS Code state stays local.
 !/.vscode/
