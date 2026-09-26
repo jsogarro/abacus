@@ -53,7 +53,10 @@ class RunManifestError(ValueError):
 
 def config_digest(config: Mapping[str, object]) -> str:
     """Hash normalized JSON configuration using the package canonical digest."""
-    normalized = _json_value(dict(config), "config")
+    try:
+        normalized = _json_value(dict(config), "config")
+    except RecursionError as exc:
+        raise ContractViolation("config must not contain recursive values") from exc
     if not isinstance(normalized, dict):
         raise ContractViolation("config must be a mapping")
     return _canonical_digest(normalized)
@@ -179,7 +182,7 @@ def _manifest_run(run: ExperimentRun) -> tuple[dict[str, object], str]:
         )
         digest = normalized_run.manifest_hash
         timestamp = run.timestamp.isoformat()
-    except (ContractViolation, TypeError, ValueError, OverflowError) as exc:
+    except (ContractViolation, TypeError, ValueError, OverflowError, RecursionError) as exc:
         raise RunManifestError(f"Invalid run values: {exc}") from exc
     return (
         {

@@ -85,6 +85,12 @@ class ConfigDigestTests(unittest.TestCase):
                 with self.assertRaises(ContractViolation):
                     config_digest(config)
 
+    def test_recursive_config_is_a_contract_violation(self) -> None:
+        config: dict[str, object] = {}
+        config["self"] = config
+        with self.assertRaisesRegex(ContractViolation, "recursive"):
+            config_digest(config)
+
 
 class CommitResolverTests(unittest.TestCase):
     def test_explicit_commit_precedence_and_empty_env_mapping(self) -> None:
@@ -351,6 +357,19 @@ class ManifestTests(unittest.TestCase):
             self.assertIsInstance(nested, dict)
             nested["value"] = float("nan")
             with self.assertRaises((RunManifestError, ContractViolation, ValueError)):
+                write_manifest(run, path)
+            self.assertEqual(path.read_bytes(), b"previous manifest\n")
+            self.assertEqual(list(Path(directory).glob(".run.json.*.tmp")), [])
+
+    def test_recursive_hyperparameters_are_manifest_errors_before_write(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "run.json"
+            path.write_bytes(b"previous manifest\n")
+            run = make_run()
+            model = run.hyperparameters["model"]
+            self.assertIsInstance(model, dict)
+            model["self"] = model
+            with self.assertRaisesRegex(RunManifestError, "Invalid run values"):
                 write_manifest(run, path)
             self.assertEqual(path.read_bytes(), b"previous manifest\n")
             self.assertEqual(list(Path(directory).glob(".run.json.*.tmp")), [])
