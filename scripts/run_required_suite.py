@@ -1,9 +1,13 @@
 """Run explicit unittest directories with a nonempty, no-skip policy.
 
-One directory runs in-process: ``coverage run .../run_required_suite.py SUITE``
-measures that suite directly. Multiple directories each use a fresh interpreter;
-parent coverage does not measure those children without separate configuration.
-Expected failures also fail required checks. This is not a network guard.
+Every directory runs in a fresh interpreter, so a test that terminates its own
+process cannot make this runner exit zero with no summary. ``--in-process``
+runs one directory here instead, which is what
+``coverage run .../run_required_suite.py --in-process SUITE`` needs to measure a
+suite directly; parent coverage does not measure child interpreters without
+separate configuration. Expected failures also fail required checks, and a
+coroutine test method on a plain ``TestCase`` is an error rather than a success,
+because unittest never awaits it. This is not a network guard.
 """
 
 from __future__ import annotations
@@ -12,6 +16,7 @@ import argparse
 from collections.abc import Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import dataclass, field, replace
+import inspect
 import json
 import os
 from pathlib import Path
@@ -107,6 +112,21 @@ def _check_import_roots(directory: Path) -> None:
         raise ImportError("Suite import roots already loaded: " + ", ".join(occupied))
 
 
+def _unawaited_tests(suite: unittest.TestSuite) -> list[str]:
+    """Report test methods unittest will call without awaiting, which always pass."""
+    unawaited: list[str] = []
+    for test in suite:
+        if isinstance(test, unittest.TestSuite):
+            unawaited.extend(_unawaited_tests(test))
+            continue
+        if isinstance(test, unittest.IsolatedAsyncioTestCase):
+            continue
+        method = getattr(test, getattr(test, "_testMethodName", ""), None)
+        if inspect.iscoroutinefunction(method):
+            unawaited.append(test.id())
+    return unawaited
+
+
 def _run_direct(directory: Path, pattern: str, stream: TextIO) -> SuiteReport:
     if not directory.is_dir():
         return SuiteReport(str(directory), problems=("missing_directory",))
@@ -124,6 +144,9 @@ def _run_direct(directory: Path, pattern: str, stream: TextIO) -> SuiteReport:
                 suite = loader.discover(str(directory), pattern=pattern,
                                         top_level_dir=str(directory))
                 discovered = suite.countTestCases()
+                for identifier in _unawaited_tests(suite):
+                    stream.write(f"UNAWAITED COROUTINE {identifier}\n")
+                    problems.append("unawaited_coroutine")
             except (Exception, SystemExit):
                 discovery_errors += 1
                 problems.append("discovery_exception")
@@ -205,7 +228,7 @@ def _run_child(directory: Path, pattern: str, stream: TextIO) -> SuiteReport:
     try:
         child = subprocess.run(
             [sys.executable, "-B", str(Path(__file__).resolve()),
-             "--pattern", pattern, "--", str(directory)],
+             "--pattern", pattern, "--in-process", "--", str(directory)],
             capture_output=True, text=True, errors="replace", check=False,
         )
     except (OSError, ValueError) as error:
@@ -228,18 +251,22 @@ def _run_child(directory: Path, pattern: str, stream: TextIO) -> SuiteReport:
 
 def run_suites(
     directories: Sequence[str | Path], *, pattern: str = "test*.py",
-    stream: TextIO | None = None,
+    stream: TextIO | None = None, in_process: bool = False,
 ) -> tuple[SuiteReport, ...]:
     """Run every explicit directory, in order, regardless of previous failures.
 
-    Multiple suites run in fresh processes with the caller's environment/cwd.
-    A single suite runs here, restoring environment/path/cwd but retaining
-    imports; occupied suite names fail conservatively on subsequent API calls.
-    This API is synchronous and is not intended for concurrent in-process use.
+    Suites run in fresh processes with the caller's environment/cwd, so a test
+    that calls ``os._exit`` is reported rather than mistaken for success.
+    ``in_process=True`` runs exactly one directory here instead, restoring
+    environment/path/cwd but retaining imports; occupied suite names then fail
+    conservatively on subsequent API calls. This API is synchronous and is not
+    intended for concurrent in-process use.
     """
     paths = tuple(Path(directory).absolute() for directory in directories)
+    if in_process and len(paths) != 1:
+        raise ValueError("in_process runs exactly one directory")
     diagnostics = sys.stderr if stream is None else stream
-    run = _run_direct if len(paths) == 1 else _run_child
+    run = _run_direct if in_process else _run_child
     return tuple(run(path, pattern, diagnostics) for path in paths)
 
 
@@ -257,14 +284,19 @@ def summarize(reports: Sequence[SuiteReport]) -> dict[str, object]:
 class _Arguments(argparse.Namespace):
     directories: list[Path]
     pattern: str
+    in_process: bool
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directories", nargs="+", type=Path, help="Explicit suite directories")
     parser.add_argument("--pattern", default="test*.py", help="Unittest discovery pattern")
+    parser.add_argument("--in-process", action="store_true",
+                        help="Run one directory in this interpreter, for coverage measurement")
     args = parser.parse_args(argv, namespace=_Arguments())
-    reports = run_suites(args.directories, pattern=args.pattern)
+    if args.in_process and len(args.directories) != 1:
+        parser.error("--in-process runs exactly one directory")
+    reports = run_suites(args.directories, pattern=args.pattern, in_process=args.in_process)
     print(json.dumps(summarize(reports), sort_keys=True, separators=(",", ":")))
     return 0 if reports and all(report.passed for report in reports) else 1
 

@@ -47,9 +47,11 @@ class RequiredSuiteTests(unittest.TestCase):
         return directory
 
     def cli(
-        self, *directories: Path, pattern: str | None = None,
+        self, *directories: Path, pattern: str | None = None, in_process: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         arguments = ["--pattern", pattern] if pattern is not None else []
+        if in_process:
+            arguments.append("--in-process")
         return subprocess.run(
             [sys.executable, "-I", "-S", "-B", str(SCRIPT), *arguments,
              *(str(directory) for directory in directories)],
@@ -86,8 +88,15 @@ class RequiredSuiteTests(unittest.TestCase):
         reports = self.reports(summary)
         self.assertEqual(len(reports), 1)
         self.assertEqual(reports[0]["directory"], str(directory))
-        self.assertIsNone(reports[0]["child_exit_code"])
+        self.assertEqual(reports[0]["child_exit_code"], exit_code)
         self.assertEqual(reports[0]["counts"], summary["totals"])
+        return reports[0]
+
+    def in_process(self, directory: Path, exit_code: int = 1) -> dict[str, object]:
+        summary = self.summary(self.cli(directory, in_process=True), exit_code)
+        reports = self.reports(summary)
+        self.assertEqual(len(reports), 1)
+        self.assertIsNone(reports[0]["child_exit_code"])
         return reports[0]
 
     def test_passing_suite_counts_and_json_stdout(self) -> None:
@@ -477,7 +486,7 @@ class RequiredSuiteTests(unittest.TestCase):
                                      "ABACUS_S5_API_DELETE": "preserved"}):
             original_environment = os.environ.copy()
             original_path, original_cwd = sys.path[:], Path.cwd()
-            reports = runner.run_suites([directory], stream=io.StringIO())
+            reports = runner.run_suites([directory], stream=io.StringIO(), in_process=True)
             self.assertEqual(os.environ, original_environment)
             self.assertEqual(sys.path, original_path)
             self.assertEqual(Path.cwd(), original_cwd)
@@ -492,7 +501,7 @@ class RequiredSuiteTests(unittest.TestCase):
         existing_core = ModuleType("required_preloaded_core_canary")
         with patch.dict(sys.modules, {existing_test.__name__: existing_test,
                                       existing_core.__name__: existing_core}):
-            report, = runner.run_suites([directory], stream=io.StringIO())
+            report, = runner.run_suites([directory], stream=io.StringIO(), in_process=True)
             self.assertIs(sys.modules[existing_test.__name__], existing_test)
             self.assertIs(sys.modules[existing_core.__name__], existing_core)
         self.assertFalse(report.passed)
@@ -505,6 +514,53 @@ class RequiredSuiteTests(unittest.TestCase):
         self.assertIs(summary["passed"], False)
         self.assertEqual(summary["exit_code"], 1)
         self.assert_counts(summary["totals"])
+
+    def test_coroutine_test_method_is_not_a_pass(self) -> None:
+        directory = self.suite("coroutine", """
+            import unittest
+            class Cases(unittest.TestCase):
+                async def test_never_awaited(self):
+                    self.fail("unittest calls this without awaiting it")
+        """)
+        report = self.single(directory)
+        self.assertIn("unawaited_coroutine", report["problems"])
+        self.assertIs(report["passed"], False)
+
+    def test_isolated_asyncio_coroutine_is_a_pass(self) -> None:
+        directory = self.suite("asyncio", """
+            import unittest
+            class Cases(unittest.IsolatedAsyncioTestCase):
+                async def test_awaited(self):
+                    self.assertEqual(6 * 7, 42)
+        """)
+        report = self.single(directory, exit_code=0)
+        self.assertEqual(report["problems"], [])
+        self.assert_counts(report["counts"], discovered=1, tests_run=1, successes=1)
+
+    def test_suite_that_terminates_the_interpreter_cannot_pass(self) -> None:
+        directory = self.suite("terminate", """
+            import os
+            import unittest
+            class Cases(unittest.TestCase):
+                def test_a_terminates(self):
+                    os._exit(0)
+                def test_b_unreached(self):
+                    self.fail("must never be reported as a pass")
+        """)
+        summary = self.summary(self.cli(directory), 1)
+        report = self.reports(summary)[0]
+        self.assertEqual(report["child_exit_code"], 0)
+        self.assertIs(report["counts_available"], False)
+        self.assertIn("child_summary_error", report["problems"])
+
+    def test_in_process_flag_runs_here_and_rejects_several_directories(self) -> None:
+        directory = self.suite("inprocess")
+        self.assertEqual(self.in_process(directory, exit_code=0)["directory"], str(directory))
+        process = self.cli(directory, self.suite("second"), in_process=True)
+        self.assertEqual(process.returncode, 2)
+        self.assertIn("--in-process", process.stderr)
+        with self.assertRaises(ValueError):
+            runner.run_suites([directory, directory], stream=io.StringIO(), in_process=True)
 
     def test_cli_requires_an_explicit_suite(self) -> None:
         process = self.cli()
