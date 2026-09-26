@@ -1,5 +1,7 @@
 **PROJECT ABACUS — MASTER BLUEPRINT v5 (LOCKED)**
 
+**Version 1.1 — amended from v1.0 (frozen 2026-09-24T01:23:40Z)**
+
 **PART A · FINAL-CUT PROPOSAL CHANGES (COMPLETE REDLINE)**
 
 **Self-contained.** Every change from the approved proposal. Each entry: change · why necessary · why this approach · why not bloat · Maps to.
@@ -64,15 +66,17 @@ pî_h(t->t+h) = AR/decomposition head (explicit, linear) + g( [ h⁰_CPI ‖ h�
 | Purge | Training origins t ∈ [win_start, win_end − h] |
 | Embargo | E = max(3, h−1) months, applied after the purge boundary |
 | Input lookback | May extend before the window start (inputs, not labels). Standard specification: up to 31 months. Arm 2 FFD lookback is l* months per series (A-6), bounded above by L_max — the 75th percentile of the measured unconstrained l* distribution across FFD-eligible series (A-6.3). L_max is derived from measurement on pre-2000 data, not asserted as a constant, and may exceed 31; it is not open-ended. The l*/d* determination uses each series' own available history back to its observation start (never 2000 or later), not a fixed shared development window. |
-| Reporting | n_eff = T_oos/h reported alongside every significance statistic |
+| Reporting | n_eff = T_oos/h reported per horizon, alongside every significance statistic |
 
 * **Labels per fold:** h = 1 → 116 · h = 3 → 114 · h = 6 → 109 · h = 12 → 97.
 
+* **Test origins:** 312 monthly test origins across 26 folds (2000-01 to 2025-12). The 312 count includes origins whose label is realized after 2025-12 and therefore cannot be scored at that horizon, so the scoreable count and n_eff are reported per horizon: h = 1 → 311 scoreable, n_eff ≈ 311 · h = 3 → 309, n_eff ≈ 103 · h = 6 → 306, n_eff ≈ 51 · h = 12 → 300, n_eff ≈ 25.
+
 **Why necessary.** 120 months roughly doubles Granger residual df versus 60 and roughly doubles effective labels. The horizon ladder resolves the central tension: the relational hypothesis is most plausible at medium horizons but n_eff collapses as T/h — h = 6 anchors, h = 1 supplies power, h = 12 supplies the best-prior descriptive result, h = 3 bridges. The embargo scales because targets are MA(h−1) overlapping by construction; a fixed 3 months is inadequate at h = 6 and h = 12.
 
-**Why annual re-estimation.** Arithmetic: monthly re-estimation is 11.5× the compute (300 origins vs 26 folds) and would consume roughly 475 GPU-hours against a 100–150 budget. Policy institutions re-estimate annually and update data monthly; this mirrors that. Expanding windows are rejected because they break fold-comparability of the graph-stability diagnostic.
+**Why annual re-estimation.** Arithmetic: monthly re-estimation is 12× the compute (312 origins vs 26 folds) and would consume roughly 475 GPU-hours against a 100–150 budget. Policy institutions re-estimate annually and update data monthly; this mirrors that. Expanding windows are rejected because they break fold-comparability of the graph-stability diagnostic.
 
-**Why 1990.** Under a 120-month window, a 2000 start pushes the first origin to 2010-01, yielding 180 origins and n_eff ≈ 15 at h = 12 — insufficient for any inferential claim. A 1990 start yields 300 origins and n_eff ≈ 25. The proposal already contemplates this.
+**Why 1990.** Under a 120-month window, a 2000 start pushes the first origin to 2010-01, yielding 180 origins and n_eff ≈ 15 at h = 12 — insufficient for any inferential claim. A 1990 start yields 312 test origins, of which 300 are scoreable at h = 12 — the final 12 (2025-01 to 2025-12) have labels landing after 2025-12 — giving n_eff ≈ 25 at h = 12. The proposal already contemplates this.
 
 **Not bloat.** Window length and embargo are config integers. The horizon ladder reuses the identical pipeline — Proposal §3.6.4 already specifies that pipeline, edges and baseline panel are reused unchanged at each horizon.
 
@@ -466,7 +470,7 @@ DM + Harvey–Leybourne–Newbold retained for genuinely non-nested comparisons 
 
 **B.1 · Compute budget — final, five arms**
 
-**Run matrix (annual re-estimation, 1990–2025, 26 annual folds, 300 monthly origins):**
+**Run matrix (annual re-estimation, 1990–2025, 26 annual folds, 312 monthly origins):**
 
 | Component | Fits |  |
 | :---- | :---- | :---- |
@@ -824,8 +828,8 @@ The deepened TCN worsening the label ratio argues simultaneously toward the fore
 
 | # | Item | Status | Recommendation |
 | :---- | :---- | :---- | :---- |
-| O-1 | Operational success criterion (PR-1.5) | [MUST BE FINALIZED] — not addressed in the current letter | ST-GNN beats the full benchmark panel, including XGBoost, on median-of-folds MASE at h = 6, with a Giacomini–White test significant at the level set in O-2 and the direction guard satisfied. Confirm whether the criterion is at h = 6 alone or requires h = 6 and h = 1 |
-| O-2 | Significance level (PR-15.6) | [MUST BE FINALIZED] — not addressed in the current letter | 10% for the primary GW test, given n_eff ≈ 50 at h = 6, with the level fixed in advance and n_eff reported alongside |
+| O-1 | Operational success criterion (PR-1.5) | **[RESOLVED — Amendment 1, 2026-09-23, Heera Mathew]** | The ST-GNN beats the full §14 benchmark panel, including XGBoost, on median-of-folds MASE at h = 6, with a Giacomini–White test significant at 10% per PR-16.6 and the §16 direction guard satisfied. **h = 6 is the sole gating horizon.** h = 1, h = 3 and h = 12 continue to run and are reported in full, but do not gate the success declaration: h = 1 remains the statistical-power arm, h = 12 remains descriptive. |
+| O-2 | Significance level (PR-16.6) | **[RESOLVED — Amendment 1, 2026-09-23, Heera Mathew]** | 10% for the primary Giacomini–White test, with n_eff reported alongside every significance statistic. At n_eff ≈ 50 at h = 6 a 5% threshold has low power against realistic forecast improvements, and no more credible alternative was available at the time of freezing. |
 
 **F.1.2 · Verification executions — not decisions, not cancelled**
 
@@ -856,7 +860,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | PR-1.2 | H2: instantiated in V1 as the multi-output vs CPI-only co-primary contrast | [LOCKED] |
 | PR-1.3 | H0: no meaningful out-of-sample difference; any improvement within sampling variation | [LOCKED] |
 | PR-1.4 | RQ3: attention weights interpreted as predictive precedence, never structural causation | [LOCKED] |
-| PR-1.5 | Operational success criterion | [MUST BE FINALIZED] — O-1 |
+| PR-1.5 | Operational success criterion: the ST-GNN beats the full §14 benchmark panel, including XGBoost, on median-of-folds MASE at h = 6, with a Giacomini–White test significant at 10% per PR-16.6 and the §16 direction guard satisfied. h = 6 is the sole gating horizon; h = 1, h = 3 and h = 12 are reported in full but do not gate | [LOCKED — Amendment 1, O-1 resolved] |
 
 **§2 · Target**
 
@@ -1026,7 +1030,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | PR-16.3 | DM + HLN for non-nested comparisons, including ST-GNN vs XGBoost in V1 | [LOCKED] |
 | PR-16.4 | All HAC bandwidths L ≥ h−1 | [LOCKED] |
 | PR-16.5 | Direction guard: a significant difference favouring the baseline is reported as a significant loss | [LOCKED] |
-| PR-16.6 | Significance level | [MUST BE FINALIZED] — O-2 |
+| PR-16.6 | Significance level: 10% for the primary Giacomini–White test, fixed in advance, with n_eff reported alongside every significance statistic | [LOCKED — Amendment 1, O-2 resolved] |
 | PR-16.7 | Holm–Bonferroni and the 90% MCS remain V5-scope | [LOCKED] |
 
 **§17 · Reporting and diagnostics**
@@ -1069,7 +1073,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 
 **§20 · Items requiring a decision before Task 1.2 executes**
 
-* Two, both carried forward from v3 and untouched by the current letter: PR-1.5 (operational success criterion) and PR-16.6 (significance level).
+* Two, both carried forward from v3 and untouched by the current letter: PR-1.5 (operational success criterion) and PR-16.6 (significance level). **Both RESOLVED by Amendment 1 on 2026-09-23 (Heera Mathew); see the amendment log.**
 
 * Eight verification executions, none a decision: V-1 through V-8. V-1 (ALFRED first-vintage sweep) is the only critical-path item and costs roughly half a day.
 
@@ -1228,3 +1232,58 @@ Yamada, H., & Toda, H. Y. (1998). Inference in possibly integrated vector autore
 Wu, Z., Pan, S., Long, G., Jiang, J., & Zhang, C. (2019). Graph WaveNet for deep spatial-temporal graph modeling. IJCAI 2019, 1907–1913. (multi-node supervision precedent; regime caveat noted in A-11)
 
 **END OF BLUEPRINT v5 — LOCKED.**
+
+---
+
+**AMENDMENT LOG**
+
+Amendments are dated and appended. An amendment never edits the text of an
+earlier version; it is recorded here and the resulting document is frozen as a
+new version in `docs/preregistration.FROZEN.md`.
+
+**Amendment 1 — 2026-09-23 · decided by Heera Mathew · recorded in #phase-1-data-engine**
+
+Resolves the three items left open at the v1.0 freeze.
+
+1. **O-2 / PR-16.6 — significance level.** Set to 10% for the primary
+   Giacomini–White test, with n_eff reported alongside every significance
+   statistic. At n_eff ≈ 50 at h = 6, a 5% threshold has low power against
+   realistic forecast improvements, and no more credible alternative was
+   available at the time of freezing.
+
+2. **O-1 / PR-1.5 — operational success criterion.** The ST-GNN beats the full
+   §14 benchmark panel, including XGBoost, on median-of-folds MASE at h = 6,
+   with a Giacomini–White test significant at 10% per PR-16.6 and the §16
+   direction guard satisfied. h = 6 is the sole gating horizon. h = 1, h = 3
+   and h = 12 continue to run and are reported in full but do not gate the
+   success declaration; h = 1 remains the statistical-power arm and h = 12
+   remains descriptive.
+
+3. **Test-origin count.** 312 monthly test origins across 26 folds (2000-01 to
+   2025-12), replacing the earlier 300. 2000-01 through 2025-12 is arithmetically
+   312 — 26 folds × 12-month test blocks — so the 300 was an error rather than a
+   design choice: it was the count scoreable at h = 12 standing where the total
+   origin count belonged, which is why n_eff ≈ 25 sat correctly beside it. The
+   two are now stated separately. The 312 count includes origins whose label is
+   realized after 2025-12 and therefore cannot be scored at that horizon, so the
+   scoreable count and n_eff are reported per horizon: h = 1 → 311 / ≈ 311 ·
+   h = 3 → 309 / ≈ 103 · h = 6 → 306 / ≈ 51 · h = 12 → 300 / ≈ 25.
+
+   Two derived figures follow from the recount: the annual-re-estimation compute
+   ratio moves from 11.5× to 12× (312 ÷ 26), and the "Why 1990" rationale now
+   states 312 origins and 300 scoreable at h = 12 rather than a single 300.
+
+   **Note on direction.** This correction is the blueprint moving to match the
+   code, which is the reverse of the 21 Sep 2026 ruling that the code moves where
+   the two disagree. The ruling is not overturned. It is displaced here only
+   because the code is arithmetically demonstrable and the blueprint figure was
+   an error, not a design choice.
+
+**Amendment 1, correction (a).** §20's O-2 row cited PR-15.6; the register entry
+is PR-16.6. Typographical, no change of meaning. Recorded separately from the
+resolutions above because it is a correction, not a decision. PR-15.6 is a real
+entry ("Seeds: 5"), so the reference resolved to the wrong target rather than to
+nothing; every other `PR-x.y`, `A-n` and `§n` cross-reference in the document was
+checked and resolves correctly.
+
+**No out-of-sample result existed at the time of this amendment.**
