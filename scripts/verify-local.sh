@@ -22,12 +22,12 @@ docker build -t abacus "$repo_root"
 docker run --rm -i --mount "type=bind,source=$repo_root,target=/work,readonly" \
     -w /work abacus bash -se <<'CHECKS'
 set -euo pipefail
-printf '[2/5] Check dependencies and run both test suites\n'
+printf '[2/5] Check dependencies, run required tests, and typecheck\n'
 python -m pip check
 python -c 'import IPython, ipykernel, jupyterlab'
 python -m abacus_core.materialize --project-root /work --check
-python -m unittest discover -s tests/shared
-python -m unittest discover -s notebook/tests
+python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling
+python -m mypy --cache-dir /tmp/abacus-mypy-cache
 
 printf '[3/5] Run the generated Python export\n'
 python notebook/Abacus_Unified_STGNN_FINAL.py

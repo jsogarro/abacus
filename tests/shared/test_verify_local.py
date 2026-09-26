@@ -47,6 +47,13 @@ if [[ "$1" == run ]]; then /bin/cat > "$VERIFY_CHECK_BODY"; fi
         self.assertIn(f"source={self.root},target=/work,readonly", calls[2])
         self.assertNotIn("-p ", calls[2])
         self.assertIn("PASS:", result.stdout)
+        checks = self.body.read_text()
+        runner = "python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling"
+        mypy = "python -m mypy --cache-dir /tmp/abacus-mypy-cache"
+        self.assertIn(runner, checks)
+        self.assertIn(mypy, checks)
+        self.assertLess(checks.index(runner), checks.index(mypy))
+        self.assertNotIn("python -m unittest discover", checks)
         syntax = subprocess.run(["bash", "-n", str(self.body)], capture_output=True, text=True)
         self.assertEqual(syntax.returncode, 0, syntax.stderr)
 

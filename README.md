@@ -117,10 +117,12 @@ cached builds are faster. The script locates the checkout from its own path, so
 it can also be invoked by absolute path from another directory.
 
 The script rebuilds `abacus`, checks the materialized feature identity, runs the
-shared and notebook test suites, runs the Python export, executes all notebook
-cells in a fresh Jupyter kernel, and runs the CSV fixtures and production gate.
-CSV checks use a separate virtual environment with the same hash-locked
-dependencies as CI.
+shared, notebook, and tooling suites through the required-suite runner, typechecks
+the shared package with mypy, runs the Python export, executes all notebook cells
+in a fresh Jupyter kernel, and runs the CSV fixtures and production gate. Each
+suite must discover and pass at least one test; skips and expected failures fail
+the runner. It prints a machine-readable JSON summary. CSV checks use a separate
+virtual environment with the same hash-locked dependencies as CI.
 It stops on the first failure and exits nonzero. Success ends with
 `PASS: image, test suites, Python export, notebook execution, and CSV validation.`
 
