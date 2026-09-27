@@ -105,3 +105,60 @@ Expected output:
 ```
 afd42140da3405b0a99a34cc25b3a2dd7ef6ef766edb6e20806d879ff9e44d32  -
 ```
+
+---
+
+## v1.2
+
+| Field | Value |
+| --- | --- |
+| Version | 1.2 |
+| SHA-256 | `7e42212ffa099b79772b9c952e45abd01f8211486d3158f24fe1fe7a87523e4c` |
+| Commit | `7edd32cbc930507a8dbc4538aaaf6dd901c9bc46` |
+| Frozen at | 2026-09-27T00:06:01Z |
+| Amends | v1.1 |
+
+**Content.** Blueprint v5 Part F.2 as amended by Amendments 1 and 2, both
+recorded in the amendment log at the end of `docs/preregistration.md`.
+
+**What changed from v1.1.** Amendment 2, proposed by Heera Mathew in review of
+#15 on 2026-09-25 and recorded in that pull request's approval comment:
+
+- **PR-19.1** — the naive random-walk MASE invariant is widened from exact
+  equality to *approximately* 1.000, with a tolerance range of 0.8 to 1.3.
+  Status unchanged at [LOCKED]; only the middle cell of the row is replaced.
+
+**No out-of-sample result existed at the time of this amendment.**
+
+### Note on v1.1's commit reference
+
+**v1.1's recorded commit `a2bc830199a0145df2236d383f2b4702868616d0` is orphaned
+from `main`.** #16 was squash-merged, so that commit was not carried across; it
+survives only on the `origin/prereg/amendment-1` branch and will become
+unreachable if that branch is deleted.
+
+**v1.1's digest is unaffected and remains correct.** The commit on `main` that
+carries the v1.1 bytes is `f1cb40f`, and
+
+```
+git show f1cb40f:docs/preregistration.md | shasum -a 256
+```
+
+reproduces `afd42140da3405b0a99a34cc25b3a2dd7ef6ef766edb6e20806d879ff9e44d32`,
+exactly as the v1.1 entry records.
+
+This note is recorded here rather than by editing the v1.1 entry, because
+entries in this ledger are never edited. The v1.1 entry stands as written; this
+is the correction to its commit address, dated and appended.
+
+### Verify this entry
+
+```
+git show 7edd32cbc930507a8dbc4538aaaf6dd901c9bc46:docs/preregistration.md | shasum -a 256
+```
+
+Expected output:
+
+```
+7e42212ffa099b79772b9c952e45abd01f8211486d3158f24fe1fe7a87523e4c  -
+```
