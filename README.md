@@ -193,3 +193,10 @@ read-only feature loader; forecasting/bootstrap code is outside this delivery.
 Changes arrive by pull request from a branch, never by direct pushes to `main`. Every pull request follows the template: the context behind the change, what changed, and how it was tested. Ask at least one teammate for a review and merge only after an approval.
 
 Each pull request lands as a single commit. Either keep the branch to one commit, or choose "Squash and merge" so the branch collapses into one commit on `main`. That keeps the history one readable entry per change, which makes a revert a single step.
+
+## Documentation
+
+[docs/README.md](docs/README.md) indexes the full documentation set: system
+architecture, a per-module code reference, the data contracts, and a
+development how-to, alongside the existing pipeline and pre-registration
+docs.
