@@ -6,8 +6,15 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/AGENTS.md
+!/CLAUDE.md
 !/scripts/
 !/scripts/verify-local.sh
+
+# AI coding agent instructions: AGENTS.md is canonical, these point to it.
+!/.cursor/
+!/.cursor/rules/
+!/.cursor/rules/abacus.mdc
 
 # Pinned notebook/script environment; the dashboard image lives outside this repository.
 !/Dockerfile
