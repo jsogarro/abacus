@@ -231,17 +231,17 @@ all.
 
 **Exit codes**: `0` means every result entry (inventory, snapshot, resource,
 raw-body, and derived-pair alike) was accepted; `1` means at least one entry
-was recorded as rejected — invalid, unsupported, or missing data (inspect the
+was recorded as rejected: invalid, unsupported, or missing data (inspect the
 JSON entry codes and counts); `2` means a setup or export failure (bad paths,
-reused scratch directories, or an exporter mismatch). The real dividing line
-is whether a failure is *recorded as an entry* or *raised*: a check that
-raises a `GateError` instead of appending an outcome propagates past
+reused scratch directories, or an exporter mismatch). The dividing line is
+whether a failure is *recorded as an entry* or *raised*: a check that raises
+a `GateError` instead of appending an outcome propagates past
 `validate_catalog`'s `except SnapshotError` handler and is reported by `main`
 as exit `2` carrying that code. Some of those are data-integrity checks
-rather than setup problems — `snapshot_counts`'s `INVALID_OBSERVATIONS` and
-`STATE_MISMATCH` tombstone-consistency checks among them — so a `2` on its own
-does not mean the data was sound. The gate script's own docstring states the
-plain 0/1/2 split and carries the same imprecision.
+rather than setup problems (`snapshot_counts`'s `INVALID_OBSERVATIONS` and
+`STATE_MISMATCH` tombstone-consistency checks among them), so a `2` on its
+own does not mean the data was sound. The gate script's own docstring states
+the plain 0/1/2 split and carries the same imprecision.
 
 `ci/requirements-csv-quality.lock` pins a 39-package, hash-locked,
 Linux-only closure for CPython 3.12.8: the validation roots (`numpy`,

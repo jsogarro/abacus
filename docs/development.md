@@ -177,11 +177,11 @@ resolved environment (`python --version`, `pip freeze`, `pip check`,
 uploaded as an artifact), then runs `python -m unittest discover -s
 tests/shared` and `python -m unittest discover -s notebook/tests` inside the
 image with the checkout bind-mounted read-write at `/work`. This covers most
-of `verify-local.sh`'s steps 1–2 — it omits step 2's `python -m
+of `verify-local.sh`'s steps 1–2, though it omits step 2's `python -m
 abacus_core.materialize --project-root /work --check` and the
-`IPython`/`ipykernel`/`jupyterlab` import probe — and none of steps 3–5: there
-is currently no CI workflow that executes the notebook or its Python export;
-only `verify-local.sh` does.
+`IPython`/`ipykernel`/`jupyterlab` import probe, and it runs none of steps
+3–5: there is currently no CI workflow that executes the notebook or its
+Python export; only `verify-local.sh` does.
 
 **`csv-quality.yml`** (`abacus-csv-quality`, `ubuntu-24.04`, 65-minute
 timeout) deliberately does not use the project Docker image: its own
