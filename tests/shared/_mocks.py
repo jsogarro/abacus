@@ -44,7 +44,6 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
-import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Protocol
@@ -137,6 +136,28 @@ def observed(fold: FoldWindow, values: Sequence[float], origin: pd.Timestamp) ->
         )
     return [value for position, value in enumerate(values)
             if position < len(fold.month_ends) and fold.month_ends[position] <= cutoff]
+
+
+def graph_signature(edges: EdgeSet | None) -> str:
+    """A structure-sensitive rendering of a graph, stable under edge ordering.
+
+    Edge COUNT is not enough to identify a graph, and for this project it is the
+    one thing the arms deliberately hold equal: Arm 3 is density-matched to Arm 1
+    and Arm 4 is degree-preserving, so all three carry the same number of edges by
+    construction. A lever keyed on count alone returns the same prediction for all
+    three, which makes the matched-arm comparison — the entire ablation — a
+    guaranteed null.
+
+    Direction is preserved, because Granger runs both directions and (a, b) is not
+    (b, a). Sorting makes the signature independent of the order the estimator
+    happened to emit.
+
+    An absent graph and an empty graph are the same thing here: Arm 5 and a
+    zero-edge fallback must not be distinguishable by the model.
+    """
+    if edges is None or not edges.edges:
+        return ""
+    return "|".join(f"{source}>{target}" for source, target in sorted(edges.edges))
 
 
 def _target_date(origin: pd.Timestamp, horizon: int) -> pd.Timestamp:
@@ -351,8 +372,13 @@ class MockSTGNN:
         history = observed(fold, data["target"], origin)
         persistence = history[-1] if history else 0.0
 
-        edge_count = len(edges.edges) if edges is not None else 0
-        graph_term = self.graph_sensitivity * math.tanh(edge_count / 10.0)
+        # Keyed on the edge SET, not its size — see graph_signature. An absent or
+        # empty graph contributes exactly zero, so Arm 5 is the clean baseline.
+        signature = graph_signature(edges)
+        graph_term = (
+            0.0 if not signature
+            else self.graph_sensitivity * (_stable_unit(self.name, signature) - 0.5)
+        )
 
         jitter = 0.0
         if self.noise:

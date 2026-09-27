@@ -241,13 +241,92 @@ class LeakTests(unittest.TestCase):
 class GraphSensitivityTests(unittest.TestCase):
     """The known null and the known signal the ablation machinery needs."""
 
+    #: One Arm 1 graph and a degree-preserving rewiring of it: same edge count,
+    #: same in- and out-degree per node, different edge set. This is the Arm 1 vs
+    #: Arm 4 comparison, pinned as a fixture rather than generated, because a hash
+    #: cannot be guaranteed to separate every possible rewiring.
+    ARM1_EDGES = [("a", "b"), ("b", "c"), ("c", "d"), ("d", "a")]
+    ARM4_EDGES = [("a", "c"), ("c", "b"), ("b", "d"), ("d", "a")]
+
     def _graphs(self, fold: timing.FoldWindow) -> list[object]:
+        """Arm 5, Arm 1, a denser Arm 1, and no graph at all.
+
+        The third entry is NOT labelled arm3: Arm 3 is density-matched to Arm 1 by
+        definition, so a density=1.0 graph cannot stand for it. Labelling it arm3
+        would read as Arm 3 coverage that this list does not provide — the
+        matched-density case is covered by test_a_rewiring_moves_the_prediction.
+        """
         return [
             MockNoGraphEstimator().estimate(fold, SERIES),
             MockEdgeEstimator(density=0.5, arm="arm1").estimate(fold, SERIES),
-            MockEdgeEstimator(density=1.0, arm="arm3").estimate(fold, SERIES),
+            MockEdgeEstimator(density=1.0, arm="arm1").estimate(fold, SERIES),
             None,
         ]
+
+    def _pinned(self, fold: timing.FoldWindow, pairs: list[tuple[str, str]],
+                arm: str) -> object:
+        """An EdgeSet carrying exactly ``pairs``, bypassing the density draw."""
+        from abacus_core.experiment_contracts import EdgeSet
+        from abacus_core.experiment_contracts import last_label_eligible_origin
+        return EdgeSet(
+            fold=fold, edges=pairs, estimator="granger", arm=arm, lag_order=6,
+            estimation_start=fold.train_start,
+            estimation_end=last_label_eligible_origin(fold, 6),
+            horizon=6,
+        )
+
+    def test_a_rewiring_moves_the_prediction(self) -> None:
+        """Arm 1 vs Arm 4: same edge count, same degrees, different structure.
+
+        A count-keyed lever returns the same number for both, which makes the
+        matched-arm comparison a guaranteed null. One pinned fixture, per review.
+        """
+        fold = blueprint_folds(6)[0]
+        data = series_data(fold)
+        origin = fold.test_origins[0]
+        model = MockSTGNN(graph_sensitivity=0.9)
+        arm1 = self._pinned(fold, self.ARM1_EDGES, "arm1")
+        arm4 = self._pinned(fold, self.ARM4_EDGES, "arm4")
+        self.assertEqual(len(self.ARM1_EDGES), len(self.ARM4_EDGES))
+        self.assertNotEqual(
+            model.fit_predict(fold, origin, arm1, data).value,   # type: ignore[arg-type]
+            model.fit_predict(fold, origin, arm4, data).value,   # type: ignore[arg-type]
+        )
+
+    def test_the_fixture_really_is_degree_preserving(self) -> None:
+        """Otherwise the test above is only a different-graphs test."""
+        import collections
+        for index in (0, 1):
+            self.assertEqual(
+                collections.Counter(e[index] for e in self.ARM1_EDGES),
+                collections.Counter(e[index] for e in self.ARM4_EDGES),
+            )
+        self.assertNotEqual(sorted(self.ARM1_EDGES), sorted(self.ARM4_EDGES))
+
+    def test_edge_order_does_not_change_the_prediction(self) -> None:
+        """The signature is over the edge SET; emission order must not matter."""
+        fold = blueprint_folds(6)[0]
+        data = series_data(fold)
+        origin = fold.test_origins[0]
+        model = MockSTGNN(graph_sensitivity=0.9)
+        forward = self._pinned(fold, self.ARM1_EDGES, "arm1")
+        reversed_order = self._pinned(fold, list(reversed(self.ARM1_EDGES)), "arm1")
+        self.assertEqual(
+            model.fit_predict(fold, origin, forward, data).value,          # type: ignore[arg-type]
+            model.fit_predict(fold, origin, reversed_order, data).value,   # type: ignore[arg-type]
+        )
+
+    def test_no_graph_and_an_empty_graph_are_indistinguishable(self) -> None:
+        """Arm 5 and a zero-edge fallback must not be separable by the model."""
+        fold = blueprint_folds(6)[0]
+        data = series_data(fold)
+        origin = fold.test_origins[0]
+        model = MockSTGNN(graph_sensitivity=0.9)
+        empty = MockNoGraphEstimator().estimate(fold, SERIES)
+        self.assertEqual(
+            model.fit_predict(fold, origin, None, data).value,
+            model.fit_predict(fold, origin, empty, data).value,
+        )
 
     def test_zero_sensitivity_gives_the_same_answer_across_every_arm(self) -> None:
         fold = blueprint_folds(6)[0]
