@@ -194,6 +194,44 @@ Changes arrive by pull request from a branch, never by direct pushes to `main`. 
 
 Each pull request lands as a single commit. Either keep the branch to one commit, or choose "Squash and merge" so the branch collapses into one commit on `main`. That keeps the history one readable entry per change, which makes a revert a single step.
 
+## Tracking work
+
+Every task in the Plan A schedule has an issue in this repository, and all of
+them sit on the [Project Abacus — Plan A (V1)][board] board. Issue titles begin
+with the task ID from the plan, so searching `1.1.4` finds the issue for that
+row. The body carries the phase, step, version gate, scope tier, owner,
+reviewer, cycle, both due dates, what the task is blocked by, and the notes
+recorded against it.
+
+The board has five columns. `Planned` holds work not yet started, `In progress`
+and `In review` track active work, `Done` is finished, and `Deferred` holds the
+V2 to V5 rows the plan marks "Not in this plan" so they stay filed without
+crowding the queue. Drag a card when the work moves.
+
+Issues are assigned from the Owner column in the plan. Labels let you filter
+without opening the board: `owner:bonnie` and the other `owner:` labels,
+`phase:2` through `phase:7`, `gate:V1` for the version gate, and
+`critical-path` for the 74 tasks on it.
+
+### Linking a pull request to its issue
+
+Add a closing keyword to the pull request description before the branch merges:
+
+```text
+Closes #38
+```
+
+One keyword per issue if a branch covers several, as in `Closes #32, closes
+#35`. GitHub then shows the pull request under Development on the issue and
+closes that issue when the branch merges, which moves the card to `Done`.
+
+Closing keywords are resolved at merge time, so adding one to a pull request
+that has already merged does nothing. To connect work after the fact, open the
+issue, use the gear beside Development in the right sidebar, and link the pull
+request by number.
+
+[board]: https://github.com/users/jsogarro/projects/1
+
 ## Documentation
 
 [docs/README.md](docs/README.md) indexes the full documentation set: system
