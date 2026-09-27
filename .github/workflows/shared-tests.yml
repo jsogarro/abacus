@@ -11,6 +11,8 @@ on:
       - 'docs/**'
       - 'README.md'
       - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - '.cursor/**'
       - '.github/CODEOWNERS'
       - '.vscode/**'
   push:
@@ -19,6 +21,8 @@ on:
       - 'docs/**'
       - 'README.md'
       - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - '.cursor/**'
       - '.github/CODEOWNERS'
       - '.vscode/**'
   merge_group:
