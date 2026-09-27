@@ -87,19 +87,21 @@ Read this before making changes.
 
 - Never push directly to `main`; every change lands by pull request from a
   branch.
-- **Name the PR after the issue it closes.** Every task in the Plan A
-  schedule has an issue whose title starts with the task ID in brackets, so
-  a PR title repeats that same prefix verbatim:
+- **Name the PR after the task it belongs to.** Every task in the Plan A
+  schedule has an issue whose title starts with the bracketed task ID. A PR
+  for that task carries the same ID in the `Task N.N.N:` prefix the team
+  already uses:
 
   ```
   issue  #112   [2.2.4c] Synthetic Spearman-equivalent validation test case
-  PR            [2.2.4c] Synthetic Spearman-equivalent validation test case
+  PR            Task 2.2.4c: Synthetic Spearman-equivalent validation test case
   ```
 
-  Searching the task ID then returns the issue and its PR together. Use the
-  issue's own wording unless the PR covers only part of it, in which case
-  keep the prefix and describe the part. Work with no issue behind it
-  (tooling, docs, repo chores) uses the scoped form below instead.
+  Searching the task ID returns the issue and its PR together either way, and
+  the prefix reads naturally in `git log`. Keep the issue's own wording and
+  sentence case; if the PR covers only part of the task, keep the prefix and
+  describe the part instead. Work with no task behind it (tooling, docs, repo
+  chores) uses the scoped form below.
 - **Non-issue titles are `<type>(<Scope>): <Title Case Summary>`.** The type
   tag is lowercase, the scope sits in parentheses and is capitalized as the
   thing it names, and the summary is in title case with no trailing period.
@@ -114,10 +116,9 @@ Read this before making changes.
   conjunctions and prepositions stay lowercase unless they open or close the
   title (`the`, `of`, `to`, `and`, `in`, `for`). Scope is optional when there
   is no meaningful one — `docs: Describe the Plan A Board`.
-- **Task-ID titles are the exception: mirror the issue verbatim, including
-  its capitalization.** Issue titles are sentence case, and copying them
-  exactly is what makes a task-ID search return the issue and its PR
-  together. Do not retitle an issue's wording into title case.
+- **Task titles stay sentence case** — they mirror the issue's wording, so
+  title case does not apply to them. Only the scoped `<type>(<Scope>):` form
+  above takes title case.
 - Because `main` is squash-only, the PR title becomes the commit subject on
   `main`, and the squash subject is fixed at merge time — renaming the PR
   afterwards does not rewrite `git log`. Get the title right before merging.
