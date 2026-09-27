@@ -118,6 +118,29 @@ class LeakyTorchStyleForecaster:
                         Forecast.FROZEN_TARGET_OBJECT)
 
 
+class LeakyClassStateEstimator:
+    """The estimator-side counterpart of LeakyClassStateForecaster.
+
+    Every other leaky double here is a forecaster, so the estimator half of the
+    loop's check tuple was unexercised: deleting it left all 25 tests green.
+    An edge estimator is at least as exposed as a model — a Granger screen that
+    memoises lag selections, a BH threshold cached across folds, or a warm
+    covariance estimate all survive a fresh instance the same way.
+    """
+
+    seen_folds: ClassVar[list[int]] = []
+
+    name = "leaky-class-state-estimator"
+    arm = "leaky"
+
+    def estimate(self, fold: FoldWindow, series_ids: Sequence[str],
+                 data: Mapping[str, Sequence[float]] | None = None) -> EdgeSet:
+        type(self).seen_folds.append(fold.fold_id)
+        # The accumulated state even changes the graph, as a real cache would.
+        width = 1 + len(type(self).seen_folds) % 2
+        return MockEdgeEstimator(density=0.3 * width).estimate(fold, series_ids, data)
+
+
 def reuse_factory(instance: object) -> Callable[[], object]:
     """A factory that hands back the same object every time — the caller's mistake."""
     return lambda: instance
@@ -128,6 +151,7 @@ class StateLeakTests(unittest.TestCase):
 
     def setUp(self) -> None:
         LeakyClassStateForecaster.seen_origins = []
+        LeakyClassStateEstimator.seen_folds = []
         self.folds = blueprint_folds(HORIZON)[:3]
         self.data = fold_data(self.folds)
 
@@ -151,6 +175,26 @@ class StateLeakTests(unittest.TestCase):
                 estimator_factory=MockEdgeEstimator,
                 forecaster_factory=reuse_factory(shared),  # type: ignore[arg-type]
             )
+
+    def test_class_level_accumulation_in_the_ESTIMATOR_is_caught(self) -> None:
+        """The estimator half of the check tuple, which nothing else exercises.
+
+        Deleting ("estimator", estimator, baseline_estimator) from the loop left
+        all 25 other tests passing, so the estimator branch was unverified. An
+        edge estimator carrying state across folds is the same leak as a model
+        carrying weights: it has seen k folds of data by the time it estimates
+        fold k+1.
+        """
+        with self.assertRaises(StateLeak) as caught:
+            run_walk_forward(
+                self.folds, SERIES, self.data,
+                estimator_factory=LeakyClassStateEstimator,
+                forecaster_factory=lambda: MockSTGNN(horizon=HORIZON),
+            )
+        message = str(caught.exception)
+        self.assertIn("fold 1", message)
+        self.assertIn("estimator", message)
+        self.assertIn("LeakyClassStateEstimator", message)
 
     def test_a_clean_forecaster_completes(self) -> None:
         """The check is not simply refusing everything."""
