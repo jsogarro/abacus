@@ -108,8 +108,8 @@ added:
 - A dynamically evolving graph. The proposal puts these *"out of scope for
   this iteration"* and assumes *"estimated edges are stable enough over the
   forecast horizon to justify a static graph"* (`abacus_proposal_final.md`,
-  Delimitations; Assumptions). The per-fold construction — the graph
-  estimated from that fold's training window and held fixed within the fold —
+  Delimitations; Assumptions). The per-fold construction (the graph
+  estimated from that fold's training window and held fixed within the fold)
   is the pre-registration's contribution, not the proposal's: the word "fold"
   does not occur in the proposal at all (pre-registration PR-7.10).
 - Double/debiased machine learning and synthetic-data generation: explicitly
@@ -122,7 +122,7 @@ added:
   horizon-matched transformed target (A-6.4, PR-5.6).
 - For the corporate wave: TreeSHAP-attribution edges, implemented and then
   rejected. §2.4 labels the ground *"leakage grounds"* and gives circularity
-  as the mechanism — deriving topology from in-sample attributions and then
+  as the mechanism: deriving topology from in-sample attributions and then
   fitting the network over that topology on the same data
   (`chapter2_literature_review.md` §2.4, "Feature Attribution via SHAP: A
   Considered and Rejected Alternative"). Those edges were always
@@ -207,7 +207,7 @@ What exists in the repository today, with evidence:
   yet. Its integration destination was the `jsogarro/abacus` PR #5 baseline,
   and the checkpoint records that `B1` and every later wave *"await A0
   findings and their individual gates."* The checkpoint does not mention WRDS
-  at all, so it is not evidence about WRDS access one way or the other — but
+  at all, so it is not evidence about WRDS access one way or the other, but
   `config/macro_data_contract.json`, in this repository, is (§6).
 
 ## 4. Target architecture: the CPI wave (pre-registered)
@@ -275,7 +275,7 @@ specification.
   macro→corporate or corporate↔corporate edges.** It never mentions
   macro→corporate edges at all, and its single reference to
   corporate↔corporate edges is A-7's remark that Arm 3 "pulls forward code
-  the proposal already specifies for corporate↔corporate edges at V4" — a
+  the proposal already specifies for corporate↔corporate edges at V4": a
   note about code reuse, not a specification. See §8.4 for what that leaves
   unresolved.
 - **Supervision (A-11, PR-12.1–PR-12.5).** Multi-output (all 30 nodes) versus
@@ -337,8 +337,8 @@ picking a winner.
   Subproblems); the window, the growth transform and the top-decile
   retention are the register's (`ARCHITECTURE_IMPROVEMENTS.md` §3), which
   supplies the parameters the proposal left unspecified. TreeSHAP-attribution
-  edges were implemented, evaluated, and rejected — on leakage grounds, with
-  circularity as the mechanism (§2 above) — a decision documented in
+  edges were implemented, evaluated, and rejected on leakage grounds, with
+  circularity as the mechanism (§2 above), a decision documented in
   `chapter2_literature_review.md` §2.4 and treated as settled.
   The locked proposal was never updated to match: its Subproblems and
   Importance-of-the-Study sections still name XGBoost-SHAP attribution as
@@ -421,9 +421,10 @@ this ALFRED workflow; no client or credential requirement."* That is a
 recorded reason for WRDS being absent from the macro workflow; it is not an
 authorization of SEC EDGAR as the corporate source, which remains simply
 what `config/edgar_sources.json` implements. The same `excluded_inputs`
-block defers the corporate acquisition itself — "New corporate acquisition,
-five retailers, Other Corps and corporate filing/staleness extensions" — to
-V4. This spec records the discrepancy rather than resolving it.
+block defers the corporate acquisition itself to V4, describing it as "New
+corporate acquisition, five retailers, Other Corps and corporate
+filing/staleness extensions". This spec records the discrepancy rather than
+resolving it.
 
 **Target definitions.** Macro target: `CPIAUCNS`, NSA, per A-1. Corporate
 target: *"company revenue over its actual fiscal quarter"*, explicitly not
@@ -495,8 +496,8 @@ gated on the ALFRED first-vintage verification (A-5). Fallback: 2000–2025."
 
 `V-1` has been executed (`verification/v1-alfred-vintages/`, PR #13,
 2026-09-23) and the result is not what A-3 anticipated. Applying PR-3.2's
-rule literally — "study start = max(1990, earliest date at which ≥80% of the
-candidate pool has vintage coverage)" — to the 29 Part C predictors' actual
+rule literally, "study start = max(1990, earliest date at which ≥80% of the
+candidate pool has vintage coverage)", to the 29 Part C predictors' actual
 ALFRED vintage histories selects **2015-02-18**, not 1990
 (`verification/v1-alfred-vintages/report.md`). The reason is a gap between
 two different things a series can be said to have: how far back its
@@ -533,8 +534,8 @@ decision, ahead of any modeling work that assumes a study window.
 
 However it is resolved, the resolution has a prescribed form. The
 pre-registration is frozen, so a change to it is a dated amendment appended
-to `docs/preregistration.FROZEN.md` — "never an edit to the entry above it"
-— and "no result may be reported against a pre-registration whose hash
+to `docs/preregistration.FROZEN.md` ("never an edit to the entry above it"),
+and "no result may be reported against a pre-registration whose hash
 matches no entry in this ledger." PR-3.12 additionally requires that any
 departure from a locked parameter be logged as a dated deviation carrying an
 outcome-independent justification. Recording the study-start decision this
@@ -585,7 +586,7 @@ complete until these run, independent of how §8.1 is resolved.
 The pre-registration's edge-construction overhaul (A-6, A-7) rewrites the
 macro↔macro procedure completely, never mentions macro→corporate edges at
 all, and touches corporate↔corporate edges only in A-7's aside that Arm 3
-reuses code the proposal already specifies for them at V4 — which settles
+reuses code the proposal already specifies for them at V4, which settles
 nothing about how either edge type is to be built. The last written
 specification for those two edge types is the pre-v5
 `ARCHITECTURE_IMPROVEMENTS.md` register (§3) and the
