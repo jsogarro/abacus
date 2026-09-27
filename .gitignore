@@ -14,6 +14,7 @@
 !/.dockerignore
 !/.github/
 !/.github/pull_request_template.md
+!/.github/CODEOWNERS
 
 # Data-loading starter, matching Python export, and evidence helper.
 !/notebook/
