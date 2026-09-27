@@ -19,7 +19,8 @@ from typing import Literal, NoReturn, NotRequired, TypeGuard, TypedDict
 from .types import AvailabilityConvention, Cadence, CompanionPurpose, JSONValue, SelectionPurpose
 
 __all__ = [
-    "SeriesConfigError", "canonical_config_digest", "validate_series_config",
+    "SeriesConfigError", "canonical_config_digest", "is_source_preview_schema",
+    "validate_series_config",
     "load_series_config", "selected_series", "ResourceRoot", "SeriesRegistry",
     "SeriesContract", "PublicationLagPolicy",
     "ConstructionOverlapPair", "SeriesDeclaration", "EvidencePaths", "EvidenceReference",
@@ -235,7 +236,7 @@ class SourceRequestPolicy(TypedDict):
 
 class SeriesContract(TypedDict):
     schema: Literal["abacus-macro-data-contract-v1", "abacus-macro-data-contract-v2",
-                    "abacus-macro-data-contract-v3"]
+                    "abacus-macro-data-contract-v3", "abacus-macro-data-contract-v4"]
     workflow: WorkflowPolicy
     selection: SelectionPolicy
     monthly_grid: MonthlyGridPolicy
@@ -286,6 +287,30 @@ _CONTRACT_V2_FIELDS = _CONTRACT_V1_FIELDS | frozenset({
     "publication_lags", "construction_overlap_pairs",
 })
 _CONTRACT_V3_FIELDS = _CONTRACT_V1_FIELDS | frozenset({"source_request"})
+# V4 is purely additive: the V3 source-preview request together with the V2 lag
+# declarations. Contract versions are append-only, so V3 is never retroactively
+# required to carry the V2 fields and existing V3 declarations keep validating.
+_CONTRACT_V4_FIELDS = _CONTRACT_V2_FIELDS | _CONTRACT_V3_FIELDS
+_CONTRACT_FIELDS = {
+    "abacus-macro-data-contract-v1": _CONTRACT_V1_FIELDS,
+    "abacus-macro-data-contract-v2": _CONTRACT_V2_FIELDS,
+    "abacus-macro-data-contract-v3": _CONTRACT_V3_FIELDS,
+    "abacus-macro-data-contract-v4": _CONTRACT_V4_FIELDS,
+}
+_SOURCE_PREVIEW_SCHEMAS = frozenset({
+    "abacus-macro-data-contract-v3", "abacus-macro-data-contract-v4",
+})
+
+
+def is_source_preview_schema(schema: object) -> bool:
+    """Report whether a contract schema string selects the source-preview mode.
+
+    V3 introduced that mode and V4 keeps every part of it while additionally
+    declaring the V2 publication lags and construction overlap pairs. Downstream
+    source-preview branches must therefore accept both envelopes instead of
+    comparing against a single literal.
+    """
+    return isinstance(schema, str) and schema in _SOURCE_PREVIEW_SCHEMAS
 
 
 def _require(condition: bool, message: str) -> None:
@@ -619,23 +644,16 @@ def _validate_config(
         _object(contract, _CONTRACT_V1_FIELDS, "contract")
         raise AssertionError("unreachable")
     schema = contract.get("schema")
-    is_v2 = schema == "abacus-macro-data-contract-v2"
-    is_v3 = schema == "abacus-macro-data-contract-v3"
-    contract = _object(
-        contract,
-        _CONTRACT_V2_FIELDS if is_v2 else (_CONTRACT_V3_FIELDS if is_v3 else _CONTRACT_V1_FIELDS),
-        "contract",
-    )
-    if schema not in (
-        "abacus-macro-data-contract-v1", "abacus-macro-data-contract-v2",
-        "abacus-macro-data-contract-v3",
-    ):
+    fields = _CONTRACT_FIELDS.get(schema) if isinstance(schema, str) else None
+    contract = _object(contract, _CONTRACT_V1_FIELDS if fields is None else fields, "contract")
+    if fields is None:
         raise SeriesConfigError("Unsupported contract schema")
-    if is_v2:
+    is_preview = is_source_preview_schema(schema)
+    if fields >= _CONTRACT_V2_FIELDS:
         known_ids = set(by_id)
         _validate_publication_lags(contract["publication_lags"], known_ids)
         _validate_overlap_pairs(contract["construction_overlap_pairs"], known_ids)
-    if is_v3:
+    if is_preview:
         _validate_source_request(contract["source_request"])
     _fixed(contract["workflow"], {
         "scope": "macro_only", "provider": "ALFRED", "revenue_source": "none", "corporate_targets": [],
@@ -651,16 +669,16 @@ def _validate_config(
     for purpose in ("model_v1", "cadence_probes"):
         selected[purpose] = _strings(
             selection[purpose], f"selection.{purpose}",
-            nonempty=purpose != "cadence_probes" or not is_v3,
+            nonempty=purpose != "cadence_probes" or not is_preview,
         )
         _require(set(selected[purpose]) <= set(by_id), "Selected ID is absent from the registry")
     model, probes = set(selected["model_v1"]), set(selected["cadence_probes"])
     _require(not model & probes, "Cadence probes must be separate from model membership")
-    if is_v3:
+    if is_preview:
         _require("CPIAUCNS" in model, "Source preview selection must preserve CPIAUCNS")
     else:
         _require("CPIAUCSL" in model, "Model selection must preserve CPIAUCSL")
-    if not is_v3:
+    if not is_preview:
         _require({by_id[sid]["native_cadence"] for sid in probes} >= {"D", "W", "Q"},
                  "Cadence probes must include actual selected D/W/Q candidates")
     for sid, row in by_id.items():
@@ -686,7 +704,7 @@ def _validate_config(
         "source_urls": ["https://fred.stlouisfed.org/docs/api/fred/realtime_period.html",
                         "https://fred.stlouisfed.org/docs/api/fred/series_vintagedates.html"],
     }, "availability")
-    if is_v3:
+    if is_preview:
         _validate_source_preview_target(contract["target_policy"], by_id, model)
     else:
         _validate_target(contract["target_policy"])

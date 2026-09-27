@@ -73,8 +73,12 @@ policy is pending. Both declarations are part of the canonical configuration
 identity. The active source-preview contract is the closed
 `abacus-macro-data-contract-v3` envelope, which adds the explicit source request,
 source-history target policy, and monthly source-preview checks without claiming a
-forecast clock or lag table. Target, training, and inference authorization remain
-closed.
+forecast clock or lag table. The closed `abacus-macro-data-contract-v4` envelope is
+V3 plus the two V2 declarations, and is the version under which a source-preview
+contract may declare publication lags and construction overlap pairs. Versions are
+append-only: V4 exists rather than V3 being redefined, so no published V3
+declaration is retroactively required to carry them. Target, training, and inference
+authorization remain closed.
 
 **Acquisition.** `AlfredClient` requests the declared series over the configured window
 with full real-time bounds, so the provider returns the complete revision history rather

@@ -150,9 +150,9 @@ with a `name`, `reason`, and an `evidence{document, locator}` pointer into the
 `combined`/`companion` research documents.
 
 `ci/check_csv_quality.py` enforces the 33-count and exact-selection-match
-invariant in code: for the active `abacus-macro-data-contract-v3` schema, it
-requires `len(registry["series"]) == 33` and that the selected IDs equal the
-registry's declared order exactly, and separately requires
+invariant in code: for a source-preview schema (`abacus-macro-data-contract-v3`
+or `-v4`), it requires `len(registry["series"]) == 33` and that the selected IDs
+equal the registry's declared order exactly, and separately requires
 `cadence_probes == ()`.
 
 ## What the CSV quality gate enforces

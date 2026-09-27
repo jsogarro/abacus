@@ -50,6 +50,11 @@ ACTIVE_DERIVED_FILES = frozenset({
     "derived-v5/master_features_source-preview-v5-monthly-native-level-v1.manifest.json",
 })
 DERIVED_FILES = LEGACY_DERIVED_FILES | ACTIVE_DERIVED_FILES
+# Restated here, not imported: this gate holds its expectations independently of
+# the code it audits. V4 is V3's source-preview mode plus the V2 lag declarations.
+SOURCE_PREVIEW_SCHEMAS = frozenset({
+    "abacus-macro-data-contract-v3", "abacus-macro-data-contract-v4",
+})
 HISTORICAL_RESOURCE_ROOT = "resources/history/dm1-v1"
 LEGACY_REQUEST = {"observation_start": "1990-01-01", "observation_end": "2024-12-31"}
 _SELF = Path(__file__).resolve()
@@ -407,7 +412,7 @@ def load_resources(
     selected = tuple(contract["selection"]["model_v1"])
     require(digest == snapshot.get("canonical_config_sha256") and len(registry["series"]) == snapshot.get("registry_count") and
             len(contract["excluded_inputs"]) == snapshot.get("exclusion_count"), "INVALID_RESOURCES", "resources")
-    if contract["schema"] == "abacus-macro-data-contract-v3":
+    if contract["schema"] in SOURCE_PREVIEW_SCHEMAS:
         require(len(registry["series"]) == 33 and selected == tuple(row["id"] for row in registry["series"]),
                 "INVALID_RESOURCES", "resources")
         require(tuple(contract["selection"]["cadence_probes"]) == (), "INVALID_RESOURCES", "resources")
@@ -488,7 +493,7 @@ def load_runtime(prepared: Prepared) -> Runtime:
             )
         except Exception:
             historical_error = "UNRESOLVED_RESOURCES"
-    elif resources.schema != "abacus-macro-data-contract-v3":
+    elif resources.schema not in SOURCE_PREVIEW_SCHEMAS:
         # Before the v3 promotion, the checked-in source set is also the
         # historical source set.  Once v3 is active, old bytes must be pinned
         # under the explicit history root and are never inferred from current.
@@ -685,7 +690,7 @@ def validate_derived(
                                     resources=resources, snapshot_resources=snapshot_resources,
                                     snapshot=selected_snapshot),
         ))
-    required = ACTIVE_DERIVED_FILES if resources.schema == "abacus-macro-data-contract-v3" else LEGACY_DERIVED_FILES
+    required = ACTIVE_DERIVED_FILES if resources.schema in SOURCE_PREVIEW_SCHEMAS else LEGACY_DERIVED_FILES
     if require_derived and not (required <= entries) and not (
         (required == ACTIVE_DERIVED_FILES and active_present)
         or (required == LEGACY_DERIVED_FILES and legacy_present)
@@ -735,7 +740,7 @@ def snapshot_counts(snapshot: Snapshot) -> dict[str, JSON]:
 
 def _snapshot_request(resources: Resources, purpose: str, manifest: object, *, selected: bool) -> dict[str, JSON]:
     request = cast(object, getattr(manifest, "request")).to_dict()
-    if resources.schema == "abacus-macro-data-contract-v3":
+    if resources.schema in SOURCE_PREVIEW_SCHEMAS:
         source_request = resources.contract.get("source_request")
         require(purpose == "model_v1" and isinstance(source_request, dict), "INCOMPATIBLE_SCOPE", "manifest")
         request.update(
@@ -799,7 +804,7 @@ def validate_catalog(root: Path, resources: Resources, project_root: Path | None
                 if snapshot_id is None:
                     selected_id = manifest.acquisition_artifact_sha256
                 key = (manifest.config_sha256, manifest.resource_sha256)
-                if snapshot_id is None and resources.schema == "abacus-macro-data-contract-v3" and key != current_key:
+                if snapshot_id is None and resources.schema in SOURCE_PREVIEW_SCHEMAS and key != current_key:
                     code = "INCOMPATIBLE_RESOURCES" if historical_key is not None and key == historical_key else (
                         historical_error or "UNRESOLVED_RESOURCES"
                     )
@@ -812,7 +817,7 @@ def validate_catalog(root: Path, resources: Resources, project_root: Path | None
                 else:
                     unresolved = (
                         "UNRESOLVED_RESOURCES"
-                        if resources.schema == "abacus-macro-data-contract-v3"
+                        if resources.schema in SOURCE_PREVIEW_SCHEMAS
                         else "UNSUPPORTED_HISTORICAL_RESOURCES"
                     )
                     results.append(outcome(purpose, entry, "resources", historical_error or unresolved))
