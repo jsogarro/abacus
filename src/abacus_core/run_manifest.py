@@ -224,7 +224,7 @@ def _manifest_run(run: ExperimentRun) -> tuple[dict[str, object], str]:
 def write_manifest(
     run: ExperimentRun, path: Path, *, seed_record: SeedRecord | None = None
 ) -> str:
-    """Write a versioned manifest by durable atomic replacement; return its identity digest.
+    """Write a versioned manifest by atomic replacement; return its identity digest.
 
     The payload is flushed and fsynced before ``os.replace``, so a reader sees
     either the previous file or this complete one, never a truncated write.
