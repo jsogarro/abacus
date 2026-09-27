@@ -7,8 +7,20 @@ name: Shared and notebook tests
 on:
   pull_request:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'AGENTS.md'
+      - '.github/CODEOWNERS'
+      - '.vscode/**'
   push:
     branches: [main]
+    paths-ignore:
+      - 'docs/**'
+      - 'README.md'
+      - 'AGENTS.md'
+      - '.github/CODEOWNERS'
+      - '.vscode/**'
   merge_group:
     types: [checks_requested]
 
