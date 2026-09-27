@@ -144,3 +144,11 @@ data/derived-v5/*
 !/verification/v1-alfred-vintages/report.md
 !/verification/v1-alfred-vintages/observation_vs_vintage.md
 !/verification/v1-alfred-vintages/observation_vs_vintage.csv
+# Extended sweep: Heera's full 51-predictor + target/surrogate pool.
+!/verification/v1-alfred-vintages/sweep_pool.py
+!/verification/v1-alfred-vintages/classify.py
+!/verification/v1-alfred-vintages/predictors_51.csv
+!/verification/v1-alfred-vintages/targets_surrogates.csv
+!/verification/v1-alfred-vintages/pool_classified.csv
+!/verification/v1-alfred-vintages/pool_classified.md
+!/verification/v1-alfred-vintages/coverage_by_start_date.md
