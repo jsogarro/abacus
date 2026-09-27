@@ -269,98 +269,110 @@ print(
 
 
 # ## Step 2.1 - Temporal slicing and leakage control
-# 
-# The cells below use the repository timing contract to inspect rolling-window declarations, generate supported walk-forward folds, and audit purge and embargo membership.
 
 # In[ ]:
 
 
-from abacus_core.timing import TimingPolicy, build_monthly_folds
+from abacus_core.timing import TimingPolicy, build_monthly_folds, RollingUnavailableError
 
 month_ends = pd.DatetimeIndex(pd.to_datetime(master_features_df["origin"])).drop_duplicates()
 month_ends = month_ends.sort_values()
 
-rolling_policies = {
-    "5-year rolling": TimingPolicy(
-        mode="rolling",
-        rolling_window_years=5,
-        validation_months=12,
-        test_months=12,
-        embargo_months=5,
-        stage_id="2.1.1",
-        rolling_status="verified",
-    ),
-    "10-year rolling": TimingPolicy(
-        mode="rolling",
-        rolling_window_years=10,
-        validation_months=12,
-        test_months=12,
-        embargo_months=5,
-        stage_id="2.1.1",
-        rolling_status="verified",
-    ),
-}
+CPI_HORIZONS = (1, 3, 6, 12)
 
-rolling_folds = {
-    name: build_monthly_folds(
-        month_ends,
-        policy,
-        n_folds=4,
-        min_train_months=policy.rolling_window_years * 12,
-    )
-    for name, policy in rolling_policies.items()
-}
 
-rolling_summary = pd.DataFrame([
-    {
-        "window": name,
-        "fold": fold.fold_id,
-        "train_months": len(fold.train_positions),
-        "train": f"{fold.train_start.date()} to {fold.train_end.date()}",
-        "embargo": f"{fold.boundary_metadata['embargo_start']} to {fold.boundary_metadata['embargo_end']}",
-        "validation": f"{fold.validation_start.date()} to {fold.validation_end.date()}",
-        "test": f"{fold.test_start.date()} to {fold.test_end.date()}",
-        "purge_rows": len(fold.purge_positions),
-    }
-    for name, folds_for_window in rolling_folds.items()
-    for fold in folds_for_window
-])
+def required_purge_and_embargo(horizon):
+    """PR-3.4 purge = h months; PR-3.5 embargo = max(3, h-1) months."""
+    return horizon, max(3, horizon - 1)
 
+
+# PR-3.1 locks the blueprint's fold geometry to a single 120-month rolling
+# window; the 5-year variant is kept for API coverage only, not blueprint
+# conformance. rolling_status stays "pending" in both cases: the timing
+# module docstring and RollingUnavailableError describe "verified" as the
+# outcome of a fitted-consumer membership audit, and nothing in this repo
+# performs or records one yet, so the notebook does not self-declare it.
+rolling_window_years_options = (5, 10)
+
+rolling_folds_by_horizon = {}
+rolling_fold_rows = []
+for horizon in CPI_HORIZONS:
+    purge, embargo = required_purge_and_embargo(horizon)
+    for window_years in rolling_window_years_options:
+        label = f"{window_years}-year rolling"
+        policy = TimingPolicy(
+            mode="rolling",
+            rolling_window_years=window_years,
+            validation_months=0,
+            test_months=12,
+            embargo_months=embargo,
+            purge_months=purge,
+            stage_id="2.1.1",
+            rolling_status="pending",
+        )
+        try:
+            window_folds = build_monthly_folds(
+                month_ends, policy, n_folds=None, min_train_months=1,
+            )
+        except RollingUnavailableError as error:
+            rolling_fold_rows.append({
+                "window": label,
+                "horizon": horizon,
+                "purge_months": purge,
+                "embargo_months": embargo,
+                "status": "pending",
+                "folds": 0,
+                "detail": str(error),
+            })
+            continue
+        rolling_folds_by_horizon[(label, horizon)] = window_folds
+        rolling_fold_rows.append({
+            "window": label,
+            "horizon": horizon,
+            "purge_months": purge,
+            "embargo_months": embargo,
+            "status": "built",
+            "folds": len(window_folds),
+        })
+
+rolling_summary = pd.DataFrame(rolling_fold_rows)
 rolling_summary
 
 
 # In[ ]:
 
 
-expanding_policy = TimingPolicy(
-    mode="expanding",
-    validation_months=12,
-    test_months=12,
-    embargo_months=5,
-    stage_id="2.1.3",
-)
+expanding_folds_by_horizon = {}
+expanding_fold_rows = []
+for horizon in CPI_HORIZONS:
+    purge, embargo = required_purge_and_embargo(horizon)
+    expanding_policy = TimingPolicy(
+        mode="expanding",
+        validation_months=0,
+        test_months=12,
+        embargo_months=embargo,
+        purge_months=purge,
+        stage_id="2.1.3",
+    )
+    window_folds = build_monthly_folds(
+        month_ends, expanding_policy, n_folds=4, min_train_months=60,
+    )
+    expanding_folds_by_horizon[horizon] = window_folds
+    for fold in window_folds:
+        boundary = fold.boundary_metadata
+        expanding_fold_rows.append({
+            "horizon": horizon,
+            "fold": fold.fold_id,
+            "train": f"{boundary['train_start']} to {boundary['train_end']}",
+            "purge": f"{boundary['purge_start']} to {boundary['purge_end']}",
+            "purge_rows": len(fold.purge_positions),
+            "embargo": f"{boundary['embargo_start']} to {boundary['embargo_end']}",
+            "test": f"{boundary['test_start']} to {boundary['test_end']}",
+            "train_validation_overlap": bool(set(fold.train_positions) & set(fold.validation_positions)),
+            "validation_test_overlap": bool(set(fold.validation_positions) & set(fold.test_positions)),
+        })
 
-folds = build_monthly_folds(
-    month_ends,
-    expanding_policy,
-    n_folds=4,
-    min_train_months=60,
-)
-
-fold_summary = pd.DataFrame([
-    {
-        "fold": fold.fold_id,
-        "train": f"{fold.train_start.date()} to {fold.train_end.date()}",
-        "purge_rows": len(fold.purge_positions),
-        "embargo": f"{fold.boundary_metadata['embargo_start']} to {fold.boundary_metadata['embargo_end']}",
-        "validation": f"{fold.validation_start.date()} to {fold.validation_end.date()}",
-        "test": f"{fold.test_start.date()} to {fold.test_end.date()}",
-        "train_validation_overlap": bool(set(fold.train_positions) & set(fold.validation_positions)),
-        "validation_test_overlap": bool(set(fold.validation_positions) & set(fold.test_positions)),
-    }
-    for fold in folds
-])
-
+fold_summary = pd.DataFrame(expanding_fold_rows)
 fold_summary
 
 
@@ -392,8 +404,6 @@ finite_target_events = target_events.loc[
     target_event_columns,
 ].copy()
 cpi_level_events = validate_events(finite_target_events)
-
-CPI_HORIZONS = (1, 3, 6, 12)
 
 
 def build_cpi_inflation_history(level_events, series, horizon):
@@ -470,7 +480,7 @@ cpi_target_df.head()
 
 # ## Task 2.1.2 - CPIAUCNS purging audit
 # 
-# Purging removes training labels whose economic intervals overlap the validation or test target intervals. Target labels that were not yet released by the training cutoff are excluded separately as unavailable; they are not treated as purges.
+# Purging removes training labels whose economic intervals overlap the validation or test target intervals. Target labels that were not yet released by the training cutoff are excluded separately as unavailable; they are not treated as purges. This label-interval check requires pairwise non-overlapping candidates (`eligible_label_positions` rejects overlap as a leakage guard), which only holds for the h=1 CPI target — the h=3/6/12 direct-horizon targets overlap by construction, so they are validated at the fold-position level in Task 2.1.3 instead.
 
 # In[ ]:
 
@@ -513,7 +523,6 @@ def audit_fold_purge(target_frame, fold):
     retained_index = eligible_index.difference(purged_index)
     retained = training.loc[retained_index]
 
-    # Verdict is about what is retained, plus a look-ahead check on evaluation labels.
     retained_released = bool((
         (retained["target_period_end"] <= fold.training_cutoff)
         & (retained["target_known_at"] <= fold.training_cutoff)
@@ -539,15 +548,23 @@ def audit_fold_purge(target_frame, fold):
     }
 
 
+# Scoped to h=1: eligible_label_positions requires pairwise non-overlapping
+# candidate intervals, which only the h=1 CPI target satisfies (h=3/6/12
+# overlap by construction and are covered by the Task 2.1.3 contract check).
 purge_rows = []
-fold_sets = {"expanding": folds, **rolling_folds}
-for window_name, window_folds in fold_sets.items():
+fold_sets_h1 = {"expanding": expanding_folds_by_horizon[1]}
+fold_sets_h1.update({
+    window_name: window_folds
+    for (window_name, horizon), window_folds in rolling_folds_by_horizon.items()
+    if horizon == 1
+})
+for window_name, window_folds in fold_sets_h1.items():
     for fold in window_folds:
         purge_rows.append({"window": window_name, "fold": fold.fold_id, **audit_fold_purge(cpi_target_df, fold)})
 
 # Deliberate leak: back-date one evaluation label's known_at before its own origin.
 # This must show "failed" to prove the verdict is falsifiable, not a constant.
-leak_fold = folds[0]
+leak_fold = expanding_folds_by_horizon[1][0]
 leaked_target = cpi_target_df.copy()
 leak_position = (list(leak_fold.validation_positions) + list(leak_fold.test_positions))[0]
 leaked_target.loc[leak_position, "target_known_at"] = (
@@ -564,37 +581,107 @@ assert (purge_audit.loc[purge_audit["window"].eq("deliberate_leak_demo"), "statu
 purge_audit
 
 
-# ## Task 2.1.3 - Embargo audit
+# ## Task 2.1.3 - Embargo and purge audit
 # 
-# The supported expanding-fold contract places an explicit five-month embargo between training and validation. Validation and test remain adjacent, while train and validation are separated by the embargo gap.
+# `len(embargo_positions) == expanding_policy.embargo_months` only compared a fold to the policy that built it, so it passed by construction, and the fold geometry itself used a flat purge=0/embargo=5 regardless of horizon. Folds are now built per horizon in the two cells above with PR-3.4's purge = h and PR-3.5's embargo = max(3, h-1), so this cell instead calls `assert_embargo_sufficient` and `assert_purge_matches_horizon` from `abacus_core.experiment_contracts` across every horizon in `CPI_HORIZONS`, for every fold set that was actually built — expanding folds, plus any rolling window whose `rolling_status` has been verified (currently none: rolling stays `"pending"` until a real fitted-consumer audit exists, so `RollingUnavailableError` is raised and caught in the rolling-folds cell instead of being silently bypassed). A synthetic fold with a deliberately insufficient embargo is included to prove the check is falsifiable.
 
 # In[ ]:
 
 
-embargo_audit = pd.DataFrame([
-    {
-        "fold": fold.fold_id,
-        "embargo_months": len(fold.embargo_positions),
-        "embargo_start": fold.boundary_metadata["embargo_start"],
-        "embargo_end": fold.boundary_metadata["embargo_end"],
-        "train_embargo_overlap": bool(set(fold.train_positions) & set(fold.embargo_positions)),
-        "embargo_validation_overlap": bool(set(fold.embargo_positions) & set(fold.validation_positions)),
-        "status": "passed" if (
-            len(fold.embargo_positions) == expanding_policy.embargo_months
-            and not (set(fold.train_positions) & set(fold.embargo_positions))
-            and not (set(fold.embargo_positions) & set(fold.validation_positions))
-        ) else "failed",
-    }
-    for fold in folds
-])
+from abacus_core.experiment_contracts import (
+    ContractViolation,
+    assert_embargo_sufficient,
+    assert_purge_matches_horizon,
+    required_embargo_months,
+)
+from abacus_core.timing import FoldWindow
 
+all_fold_sets = {
+    ("expanding", horizon): window_folds
+    for horizon, window_folds in expanding_folds_by_horizon.items()
+}
+all_fold_sets.update(rolling_folds_by_horizon)
+
+embargo_rows = []
+for (window_name, horizon), window_folds in all_fold_sets.items():
+    for fold in window_folds:
+        try:
+            assert_embargo_sufficient(fold, horizon)
+            embargo_status, embargo_failure = "passed", None
+        except ContractViolation as error:
+            embargo_status, embargo_failure = "failed", str(error)
+        try:
+            assert_purge_matches_horizon(fold, horizon)
+            purge_status, purge_failure = "passed", None
+        except ContractViolation as error:
+            purge_status, purge_failure = "failed", str(error)
+        embargo_rows.append({
+            "window": window_name,
+            "fold": fold.fold_id,
+            "horizon": horizon,
+            "embargo_months": len(fold.embargo_positions),
+            "required_embargo_months": required_embargo_months(horizon),
+            "embargo_status": embargo_status,
+            "embargo_failure": embargo_failure,
+            "purge_months": len(fold.purge_positions),
+            "purge_status": purge_status,
+            "purge_failure": purge_failure,
+        })
+
+
+def make_synthetic_fold(embargo_months, purge_months, fold_id=999):
+    """A structurally valid FoldWindow with an explicitly sized embargo/purge, for a falsifiability check."""
+    train_months, test_months = 36, 4
+    gap = purge_months + embargo_months
+    total = train_months + gap + test_months
+    months = tuple(pd.date_range("2000-01-31", periods=total, freq="ME"))
+    train = tuple(range(train_months))
+    purge = tuple(range(train_months, train_months + purge_months))
+    embargo = tuple(range(train_months + purge_months, train_months + gap))
+    test = tuple(range(train_months + gap, total))
+    dummy_policy = TimingPolicy(
+        validation_months=0, test_months=test_months,
+        embargo_months=embargo_months, purge_months=purge_months,
+    )
+    return FoldWindow(
+        train_positions=train, validation_positions=(), test_positions=test,
+        purge_positions=purge, embargo_positions=embargo,
+        month_ends=months, policy_identity=dummy_policy.identity, fold_id=fold_id,
+    )
+
+
+# Deliberate violation: a flat 5-month embargo at h=12, where PR-3.5 requires
+# 11. This must show "failed" to prove the check is falsifiable.
+violation_fold = make_synthetic_fold(embargo_months=5, purge_months=12)
+try:
+    assert_embargo_sufficient(violation_fold, 12)
+    violation_status = "passed"
+except ContractViolation:
+    violation_status = "failed"
+embargo_rows.append({
+    "window": "deliberate_violation_demo",
+    "fold": violation_fold.fold_id,
+    "horizon": 12,
+    "embargo_months": len(violation_fold.embargo_positions),
+    "required_embargo_months": required_embargo_months(12),
+    "embargo_status": violation_status,
+    "embargo_failure": None,
+    "purge_months": len(violation_fold.purge_positions),
+    "purge_status": None,
+    "purge_failure": None,
+})
+
+embargo_audit = pd.DataFrame(embargo_rows)
+assert (embargo_audit.loc[embargo_audit["window"].eq("deliberate_violation_demo"), "embargo_status"] == "failed").all()
+print(embargo_audit["embargo_status"].value_counts().to_string())
+print(embargo_audit["purge_status"].value_counts().to_string())
 embargo_audit
 
 
 # ## Step 2.1 outcomes
 # 
-# - **Rolling-origin generator:** verified 5-year and 10-year policies generate fixed-width training windows of 60 and 120 months. Every fold carries explicit train, embargo, validation, test, and purge memberships.
-# - **Purging:** `CPIAUCNS` target intervals and release dates are now constructed from `master_events.csv`. The audit checks target release eligibility and interval overlap for expanding, 5-year rolling, and 10-year rolling folds. All 12 fold cases pass with zero unavailable/late labels and zero overlapping training labels.
-# - **Embargoing:** expanding and rolling folds use an explicit five-month gap between training and validation. Validation and test windows remain adjacent, and the fold contract rejects overlapping memberships.
+# - **Rolling-origin generator:** both 5-year and 10-year policies now declare PR-3.4/PR-3.5's per-horizon purge (`h`) and embargo (`max(3, h-1)`) with no in-fold validation block (PR-3.8). `rolling_status` stays `"pending"` for both: no grantor in this repo has performed the fitted-consumer membership audit the `timing` module docstring requires, so `build_monthly_folds` raises `RollingUnavailableError` for every rolling policy above rather than the notebook self-declaring `"verified"`. `tests/shared/test_timing.py::test_rolling_folds_reproduce_blueprint_v5_label_counts` is the reference for what a verified 10-year policy produces (116/114/109/97 labels per fold at h=1/3/6/12, 26 folds).
+# - **Purging:** `CPIAUCNS` target intervals and release dates are constructed from `master_events.csv`. The label-interval purge audit (Task 2.1.2) is scoped to h=1, the one horizon whose targets don't overlap by construction; all 4 expanding folds pass with zero unavailable/late labels and zero overlapping training labels, and a deliberate leak is included to prove the verdict is falsifiable.
+# - **Embargoing:** the fold-position contract audit (Task 2.1.3) now runs `assert_embargo_sufficient` and `assert_purge_matches_horizon` at every horizon in `CPI_HORIZONS`, against every fold set actually built (expanding folds here; rolling folds only once a policy is verified). A synthetic fold with a deliberately short embargo is included and correctly fails.
 # 
 # **Integration note:** the notebook computes `eligible_training_rows` and `purged_training_positions`. Model, scaler, graph, and diagnostic consumers must use those positions rather than the raw fold training positions.
