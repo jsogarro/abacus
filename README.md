@@ -54,6 +54,8 @@ docs/       Pipeline documentation and editor setup
 
 Start with [docs/data-pipeline.md](docs/data-pipeline.md) for the implemented
 flow and [data/README.md](data/README.md) for the CSV and manifest schema.
+See [docs/technical-specification.md](docs/technical-specification.md) for what
+the project targets, grounded in the pre-registration and the locked proposal.
 
 This repository is a curated subset of the working project. Development tooling, drafts, provider caches, environments and Word exports stay out of Git; Markdown is the repository deliverable for documents.
 
