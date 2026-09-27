@@ -21,7 +21,7 @@ series ID, never by file include. `src/abacus_core/series.py` checks that
 **`config/alfred_series.json`** is the source registry: `schema`
 (`"abacus-alfred-series-v1"`), `evidence_documents` (maps `combined`/
 `companion` to files under `research/`), `period_policies` (7 named cadence
-rules — `calendar_month`, `month_end_sample`, `calendar_quarter`,
+rules: `calendar_month`, `month_end_sample`, `calendar_quarter`,
 `observation_day`, `week_ending_saturday`, `week_ending_friday`,
 `monday_point`), and `series` (33 entries). Each series entry carries `id,
 provider, publisher, title, role, native_cadence, provider_frequency, units,
@@ -32,7 +32,7 @@ partial_month_policy, cross_month_week, coverage`),
 (`document` + `locator`), `metadata` (`status, checked_on, verified_fields,
 pending_fields`), `qualification_status`, `model_deferral_reason`, and free-
 text `notes`. Every one of the 33 entries carries `qualification_status:
-"pending_qualification"` — this registry is a declaration, not evidence of
+"pending_qualification"`: this registry is a declaration, not evidence of
 qualification.
 
 **`config/macro_data_contract.json`** is the selection/exclusion contract,
@@ -47,7 +47,7 @@ false`), `selection` (`model_v1`: the 33 selected IDs, `cadence_probes: []`),
 `metadata_check_is_source_qualification: false`, 9 `required_gates`),
 `excluded_inputs` (10 entries), and `source_request`. The `selection.model_v1`
 array is the exact same ordered list of IDs as `alfred_series.json`'s
-`series[].id` — this equality is the field `ci/check_csv_quality.py` asserts
+`series[].id`: this equality is the field `ci/check_csv_quality.py` asserts
 (see [What the CSV quality gate enforces](#what-the-csv-quality-gate-enforces)).
 
 **`config/feature_policy.json`** is the active per-channel construction
@@ -64,7 +64,7 @@ of 33 entries. Each entry restates `series, units, adjustment, native_cadence,
 period_policy` (redundant with the registry, kept for construction-time
 self-containment) and adds `period_selection` (`"latest_available"` or
 `"origin_month"`), `aggregation_mode`, `cross_month_week`, and three booleans
-`include_level: true, include_mom: false, include_yoy: false` — every single
+`include_level: true, include_mom: false, include_yoy: false`: every single
 series in the active policy is level-only.
 
 **`config/edgar_sources.json`** declares a five-retailer SEC EDGAR revenue
@@ -86,18 +86,18 @@ carries: `schema_id, dataset` (`"master_features"`), `policy_id`
 (nested, see below), `generated_at_utc, fixture` (`false`),
 `development_status` (`"provisional_development"`), `training_approved`
 (`false`), `row_count` (`432`), `column_count` (`464`), `columns` (ordered
-name list), `column_specs` (ordered `{kind, name}` objects — kinds observed:
+name list), `column_specs` (ordered `{kind, name}` objects; kinds observed:
 `date, text, nullable_float, nullable_date, nullable_utc, nullable_text,
 nullable_int, bool, int`), `file_sha256`, and `coverage` (an array of 33
 `{series, metric: "level", total_rows: 432, available_rows, missing_rows}`
-records — for example `CPIAUCNS` has `available_rows: 431, missing_rows: 1`,
+records, for example `CPIAUCNS` has `available_rows: 431, missing_rows: 1`,
 and `MEDCPIM158SFRBCLE` has `available_rows: 143, missing_rows: 289`).
 
 `data/derived-v5/master_events.manifest.json` has the same top-level shape but
 `dataset: "master_events"`, `policy_id: "master-events-v2"`, `column_count:
 10`, `columns: ["series", "period_start", "period_end", "known_at", "value",
 "version", "source", "units", "adjustment", "state"]`, `row_count: 689671`,
-and `coverage` with `metric: "events"` per series — for example `NFCI` (a
+and `coverage` with `metric: "events"` per series, for example `NFCI` (a
 weekly index with a dense vintage-revision history) has `total_rows: 580691`
 with zero missing, while `DCOILWTICO` has `total_rows: 10172` with
 `missing_rows: 1055`.
@@ -127,7 +127,7 @@ M2NS, TOTALNS, MICH, NFCI, CPILFENS, CPIUFDNS, CPIENGNS`.
 `config/macro_data_contract.json`'s `selection.model_v1` is the identical
 ordered list. That is 29 retained Part C entries (`MEDCPIM158SFRBCLE` through
 `NFCI`), plus `CPIAUCNS` (the target NSA CPI level history), plus the three
-Route A decomposition inputs `CPILFENS`, `CPIUFDNS`, `CPIENGNS` — 29 + 1 + 3
+Route A decomposition inputs `CPILFENS`, `CPIUFDNS`, `CPIENGNS`: 29 + 1 + 3
 = 33, matching `docs/data-pipeline.md` and `data/README.md`.
 
 TCU and PI are excluded by omission, not by a flag: neither ID appears in
@@ -142,10 +142,10 @@ TCU and PI are excluded by omission, not by a flag: neither ID appears in
   SA exception applies; raw Part C row C22 remains preserved for
   traceability."
 
-`excluded_inputs[]` has 10 entries in total — the two above, plus the
+`excluded_inputs[]` has 10 entries in total: the two above, plus the
 corporate/EDGAR deferral, WRDS/Compustat, SPF CPI expectations, ZORI/BLS
 new-tenant rents, the NY Fed GSCPI, merchant-card/scanner/text feeds,
-`IREXFDFDS`/`IRQCGDEF`/`ISRTC`, and removed FRED ISM/Wilshire feeds — each
+`IREXFDFDS`/`IRQCGDEF`/`ISRTC`, and removed FRED ISM/Wilshire feeds, each
 with a `name`, `reason`, and an `evidence{document, locator}` pointer into the
 `combined`/`companion` research documents.
 
@@ -157,9 +157,9 @@ registry's declared order exactly, and separately requires
 
 ## What the CSV quality gate enforces
 
-`ci/check_csv_quality.py` is a two-phase offline gate — `export` (verify the
+`ci/check_csv_quality.py` is a two-phase offline gate: `export` (verify the
 notebook and its `.py` export agree) then `validate` (verify the CSV
-catalog) — each re-executed in an isolated `python -I -B` subprocess.
+catalog), each re-executed in an isolated `python -I -B` subprocess.
 
 **Network, credential, and process denial.** An `OfflineGuard` audits every
 system call the checked code makes and raises immediately on: any socket
@@ -167,7 +167,7 @@ connection or DNS lookup attempt (`FORBIDDEN_NETWORK_ATTEMPT`); any
 subprocess/exec/spawn attempt (`FORBIDDEN_PROCESS_ATTEMPT`); opening a path
 any component of which is `.env` (or begins `.env.`), `.netrc`, `.aws`,
 `.ssh`, `credentials`, or `application_default_credentials.json`
-(`FORBIDDEN_CREDENTIAL_ATTEMPT` — whole path components, not substrings);
+(`FORBIDDEN_CREDENTIAL_ATTEMPT`, whole path components, not substrings);
 importing `torch`, `tensorflow`, `sklearn`, `xgboost`, `lightgbm`, or
 `statsmodels` (`FORBIDDEN_MODEL_ATTEMPT`); importing `requests`, `httpx`,
 `fredapi`, `openai`, `anthropic`, `keyring`, or `dotenv`
@@ -176,7 +176,7 @@ functions, `AlfredClient.*`, `RequestsTransport.get`, or any
 `fit`/`fit_transform`/`partial_fit` method, all checked before the call runs.
 It also monkey-patches environment-variable reads so that reading (not just
 using) any variable matching `API.?KEY|FRED|TOKEN|SECRET|PASSWORD|CREDENTIAL`
-raises `FORBIDDEN_CREDENTIAL_ATTEMPT` — confirming the "offline gate"
+raises `FORBIDDEN_CREDENTIAL_ATTEMPT`, confirming the "offline gate"
 characterization: no credentials or network are needed, and any attempt to
 reach for them is a hard failure, even a caught one.
 
@@ -192,13 +192,13 @@ executed by this gate.
 `macro_data_contract.json`, verifies their bytes against a committed
 `resources/evidence/snapshot.json` (SHA-256 and byte-length checks), verifies
 evidence-document span/locator integrity, computes `canonical_config_digest`
-and checks it against the snapshot's recorded value, and — for the active v3
-schema — asserts the 33-count and selection-match described above.
+and checks it against the snapshot's recorded value, and (for the active v3
+schema) asserts the 33-count and selection-match described above.
 
 **Filesystem inventory.** A bounded, symlink-refusing directory walk
 classifies every path against a fixed allowlist of known directories/files;
-anything else is flagged `UNKNOWN_CSV` (if it ends `.csv`) or `ORPHANED_STORE`
-— no unexpected file silently passes.
+anything else is flagged `UNKNOWN_CSV` (if it ends `.csv`) or `ORPHANED_STORE`.
+No unexpected file silently passes.
 
 **Derived-master reconstruction.** For the active `data/derived-v5/` pair,
 calls `materialize.load_published_features()` to independently rebuild
@@ -208,7 +208,7 @@ against the checked-in CSV/manifest bytes exactly, distinguishing
 `DERIVED_INCOMPLETE`, and `DERIVED_MISSING` as separate failure codes. The
 retained legacy `data/derived/` pair is checked independently but deliberately
 not reconstructed: `_historical_derived_pair` reads it against its own
-recorded manifest identity only, because — as that function states — the
+recorded manifest identity only, because (as that function states) the
 current source, policy, and code must not be used to rebuild archival bytes.
 Its distinct resource-resolution failure code is
 `DERIVED_HISTORICAL_RESOURCES`.
@@ -217,26 +217,26 @@ Its distinct resource-resolution failure code is
 `finite` counts and cross-checks that tombstone `missing`/`withdrawn` state
 counts sum to `raw` (`STATE_MISMATCH` otherwise). It also tallies receipts by
 `local_body_availability`. `data/README.md` documents four values for an
-`http_entity_bytes` receipt — `not_checked`, `available_unverified`,
-`verified`, and `raw_bytes_not_distributed` — plus `not_applicable` for the
+`http_entity_bytes` receipt: `not_checked`, `available_unverified`,
+`verified`, and `raw_bytes_not_distributed`, plus `not_applicable` for the
 `unavailable_legacy_json` and `withheld_sensitive_entity` body kinds, which
 carry no entity digest. `raw_bytes_not_distributed` means an `http_entity_bytes`
 receipt is present with a recorded entity digest, but the optional raw
-response body is not locally checked out — bodies live only under
+response body is not locally checked out. Bodies live only under
 gitignored `data/_raw/alfred/` and are never committed
 ([docs/data-pipeline.md](data-pipeline.md) explains why). This is expected on
 a fresh clone, not a failure: `ci/test_csv_quality.py` asserts specific
 `raw_bytes_not_distributed` counts against fixtures with no local bodies at
 all.
 
-**Exit codes**: `0` means every result entry — inventory, snapshot, resource,
-raw-body, and derived-pair alike — was accepted; `1` means
+**Exit codes**: `0` means every result entry (inventory, snapshot, resource,
+raw-body, and derived-pair alike) was accepted; `1` means
 invalid, unsupported, or missing data (inspect the JSON entry codes and
 counts); `2` means a setup or export failure (bad paths, reused scratch
 directories, or an exporter mismatch).
 
 `ci/requirements-csv-quality.lock` pins a 39-package, hash-locked,
-Linux-only closure for CPython 3.12.8 — the validation roots (`numpy`,
+Linux-only closure for CPython 3.12.8: the validation roots (`numpy`,
 `pandas`, `pydantic`) plus the export roots (`nbconvert`, `nbformat`) and
 their full transitive dependency set. No macOS or
 source-only wheels are provisioned; this lock is meant to run inside the
@@ -249,7 +249,7 @@ developer's Mac.
 `feature_policy.policy_id` field in `config/feature_policy.json`. Decoding
 its hyphenated segments against the file's own content:
 
-- **`source-preview`** matches the envelope's `purpose: "source_preview"` — a
+- **`source-preview`** matches the envelope's `purpose: "source_preview"`: a
   raw-source inventory, not an activated feature/target set.
 - **`v5`** marks this source-preview policy generation, distinct from the
   earlier `model-v1-monthly-provisional-v1` policy that still governs the
@@ -258,17 +258,17 @@ its hyphenated segments against the file's own content:
   `resources/history/dm1-v1/` for that lineage's own config and evidence).
   Those are the only two generations the repository retains; no v2–v4
   artifacts are checked in.
-- **`monthly`** matches `grid_cadence: "ME"` at the envelope level — every
+- **`monthly`** matches `grid_cadence: "ME"` at the envelope level: every
   one of the 432 origins is a completed calendar month end.
-- **`native-level`** — every series entry has `include_level: true,
+- **`native-level`**: every series entry has `include_level: true,
   include_mom: false, include_yoy: false`; there are no MoM or YoY columns in
   this preview (confirmed by `data/README.md` and by the feature manifest's
   464 columns being exactly `origin + policy_id + 33 × 14 level-only suffix
   fields`, with no `__mom__`/`__yoy__` column names present).
 - **`v1`** is a trailing revision marker on this specific "monthly
-  native-level" policy shape. Nothing in the code parses the identifier —
+  native-level" policy shape. Nothing in the code parses the identifier:
   `policy_id` is pinned by hash (`derived._policy_hash`) and matched as a
-  filename literal in `ci/check_csv_quality.py` — so this segment carries no
+  filename literal in `ci/check_csv_quality.py`, so this segment carries no
   machine-checked meaning.
 
 This string is the load-bearing identity threaded through the active

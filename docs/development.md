@@ -16,7 +16,7 @@ checks:
    `jsogarro/abacus` (https, `https://...git`, `git@` SSH, or `ssh://` SSH),
    it uses that checkout directly.
 2. Otherwise, if the target directory (default `./abacus`, or the script's
-   first argument) already exists, it must already be a git repository — if
+   first argument) already exists, it must already be a git repository; if
    not, the script errors `error: <target_dir> exists but is not a Git
    repository` and exits 1.
 3. Otherwise it clones fresh: `git clone
@@ -30,7 +30,7 @@ image tagged `abacus` from the resolved checkout, and runs the image's
 default command with the checkout bind-mounted read-write at `/work`
 (`docker run --rm -v "$repo_dir:/work" abacus`). Because no command override
 is given, this runs the notebook test suite (see
-[The Docker image](#the-docker-image) below) — not JupyterLab — and since
+[The Docker image](#the-docker-image) below), not JupyterLab, and since
 there is no `-p` port-publish flag, a Jupyter server started this way would
 not be reachable from the host. Rerunning the script is safe: the identity
 checks succeed once a valid checkout exists, so it re-validates and rebuilds
@@ -45,7 +45,7 @@ pinned by digest. It sets `PYTHONUNBUFFERED=1`, `PYTHONDONTWRITEBYTECODE=1`,
 library thread pools don't oversubscribe CPU inside a container.
 
 Only `requirements-ci.txt`, `requirements-typing.in`, and
-`requirements-typing.lock` are copied into the image — the source repository
+`requirements-typing.lock` are copied into the image: the source repository
 itself is not baked in; `.dockerignore` excludes everything else from the
 build context. Dependency installation happens in a deliberate order (with a
 comment explaining why): first `torch` is installed alone from PyTorch's CPU
@@ -63,16 +63,16 @@ Rather than baking `src/` into the image or setting `PYTHONPATH` (which
 isolated subprocesses run with `python -I` ignore), the image writes a `.pth`
 file into the interpreter's site-packages directory containing the single
 line `/work/src`. This makes `abacus_core` resolve from whatever checkout is
-bind-mounted at `/work` at container run time — the image expects the repo to
+bind-mounted at `/work` at container run time: the image expects the repo to
 arrive by mount, not by copy.
 
 `EXPOSE 8888` documents the Jupyter port but does not publish it; a `docker
 run` invocation that wants a reachable JupyterLab server must add `-p
 8888:8888` itself. The default `CMD` is `python -m unittest discover -s
-notebook/tests` — running `docker run abacus` with no override runs the
+notebook/tests`, so running `docker run abacus` with no override runs the
 notebook test suite, not a Jupyter server. JupyterLab is installed
 (`jupyterlab==4.4.10` in `requirements-ci.txt`) and can be launched
-explicitly — see [Opening JupyterLab](#opening-jupyterlab) below.
+explicitly (see [Opening JupyterLab](#opening-jupyterlab) below).
 
 ## Running tests
 
@@ -81,26 +81,26 @@ arguments, requires Docker, and runs (`set -euo pipefail`, so it stops at the
 first failure, both in the outer script and again inside the container via
 the heredoc's own `set -euo pipefail`):
 
-1. **Build** — `docker build -t abacus "$repo_root"`, rebuilding the image
+1. **Build**: `docker build -t abacus "$repo_root"`, rebuilding the image
    from the current checkout so any Dockerfile or requirements change is
    picked up.
-2. **Image + test suites** — runs a container with the repository
+2. **Image + test suites**: runs a container with the repository
    bind-mounted **read-only** at `/work` (the checkout is never written to
    during verification). Inside: `pip check`; a sanity import of `IPython`,
    `ipykernel`, `jupyterlab`; `python -m abacus_core.materialize
    --project-root /work --check` (verifies the published `data/derived-v5/`
    pair without writing anything); `python -m unittest discover -s
    tests/shared`; `python -m unittest discover -s notebook/tests`.
-3. **Python export** — runs `notebook/Abacus_Unified_STGNN_FINAL.py`
+3. **Python export**: runs `notebook/Abacus_Unified_STGNN_FINAL.py`
    directly.
-4. **Notebook execution** — executes every cell of
+4. **Notebook execution**: executes every cell of
    `notebook/Abacus_Unified_STGNN_FINAL.ipynb` in a fresh kernel via
    `nbconvert --to notebook --execute` (`--ExecutePreprocessor.timeout=240`,
    `--ExecutePreprocessor.allow_errors=False`, so any cell error fails the
    run), writing the executed notebook to `/tmp/abacus-verified.ipynb`
-   inside the container — nothing is written back into the committed
+   inside the container; nothing is written back into the committed
    notebook.
-5. **CSV fixtures and gate** — creates a separate Python virtual environment
+5. **CSV fixtures and gate**: creates a separate Python virtual environment
    inside the container, installs `ci/requirements-csv-quality.lock` with
    `--require-hashes --only-binary=:all:` under `pip --isolated` (a
    deliberately minimal environment, isolated from the image's main
@@ -109,12 +109,12 @@ the heredoc's own `set -euo pipefail`):
    `python -I -B` with a scratch root under `/tmp`.
 
 A final line prints `PASS: image, test suites, Python export, notebook
-execution, and CSV validation.` — reached only if every step above succeeded.
+execution, and CSV validation.`, reached only if every step above succeeded.
 
 The two test suites together (`tests/shared/` plus `notebook/tests/`) hold 28
 genuine test files (`tests/shared/_mypy_cache.py` is a shared fixture module,
 not a test file itself) and roughly 680 `test_` methods across them. They run
-under the standard-library `unittest discover`, not pytest — there is no
+under the standard-library `unittest discover`, not pytest; there is no
 `[tool.pytest]` section in `pyproject.toml`. `tests/shared/test_verify_local.py`
 independently tests `verify-local.sh`'s own orchestration logic (mount flags,
 failure propagation, argument rejection) by substituting a fake `docker`
@@ -147,7 +147,7 @@ regeneration procedure: it must be resolved jointly with
 joint lock, then re-resolving `.in` against that joint lock) specifically to
 avoid upgrading existing runtime, tool, or transitive pins.
 `requirements-ci.txt` states at its own top that it is the direct-pins file
-for the runtime, not a full transitive lock — the actual resolved environment
+for the runtime, not a full transitive lock; the actual resolved environment
 is instead recorded by CI (see [CI workflows](#ci-workflows) below).
 
 `src/abacus_core/py.typed` is an empty marker file, declared as package data
@@ -171,11 +171,11 @@ uploaded as an artifact), then runs `python -m unittest discover -s
 tests/shared` and `python -m unittest discover -s notebook/tests` inside the
 image with the checkout bind-mounted read-write at `/work`. This mirrors
 `verify-local.sh`'s steps 1–2 but does not run the Python-export execution,
-the notebook execution, or the CSV gate — there is currently no CI workflow
+the notebook execution, or the CSV gate; there is currently no CI workflow
 that executes the notebook or its Python export; only `verify-local.sh` does.
 
 **`csv-quality.yml`** (`abacus-csv-quality`, `ubuntu-24.04`, 65-minute
-timeout) deliberately does not use the project Docker image — its own
+timeout) deliberately does not use the project Docker image: its own
 comment explains that running the CSV/data checks inside the full project
 image "would silently discard" the property of proving they hold without the
 full dependency surface. It installs `ci/requirements-csv-quality.lock` with
@@ -184,7 +184,7 @@ environment on a pinned Python 3.12.8 runner, then runs `ci/test_csv_quality.py`
 and `ci/check_csv_quality.py --data-root ... --require-derived` directly on
 the runner. This is functionally `verify-local.sh`'s step 5, run the same
 way (isolated, hash-locked, `python -I -B`), just on bare metal instead of
-inside a container's `bash -se` — `verify-local.sh` reproduces this
+inside a container's `bash -se`; `verify-local.sh` reproduces this
 workflow's logic locally rather than duplicating it via Docker.
 
 ## Editor setup
@@ -198,7 +198,7 @@ Code offers to install automatically on opening the folder): `ms-python.python`
 `mechatroner.rainbow-csv` (column-coloring and querying for the project's
 wide CSV files). Connecting VS Code to a Jupyter kernel against the project's
 pinned Docker environment is noted as documented separately, once that setup
-lands — it is not covered by `vscode-setup.md` today. Because
+lands. It is not covered by `vscode-setup.md` today. Because
 `extensions.json` cannot pin extension versions, the doc suggests rolling
 back a broken auto-update via the Extensions view's "Install Another
 Version" or `code --install-extension <id>@<version>`.
@@ -216,7 +216,7 @@ docker run --rm -it -p 127.0.0.1:8888:8888 -v "$PWD":/work abacus \
 
 `abacus` is the tag both `scripts/setup.sh` and `scripts/verify-local.sh`
 build. If you followed `README.md`'s build step instead, it tags the same
-image `abacus-v5-contract-check` — substitute that name.
+image `abacus-v5-contract-check`; substitute that name.
 
 Open the tokenized localhost URL printed in the terminal, open
 `notebook/Abacus_Unified_STGNN_FINAL.ipynb`, and use "Restart Kernel and Run
@@ -232,7 +232,7 @@ every pull request: **Context** (why the change is needed, linking the plan,
 discussion, or issue it comes from), **Changes** (what changed, at a level a
 reviewer can follow file by file), and **Testing** (commands run and their
 results, or an explicit statement of why testing doesn't apply). Changes
-arrive by pull request from a branch — never a direct push to `main` — and
+arrive by pull request from a branch, never a direct push to `main`, and
 each pull request lands as a single commit (either kept to one commit on the
 branch, or squash-merged), so a revert is always one step. At least one
 teammate review is required before merge.

@@ -35,38 +35,38 @@ docs/               This documentation
 itself: the notebook's `abacus_*.py` modules import it, the CI gate imports it,
 and `scripts/verify-local.sh` runs its test suite and its materializer CLI
 directly. Nothing in `notebook/`, `ci/`, or `verification/` is imported back into
-`src/abacus_core` — dependencies point one way.
+`src/abacus_core`. Dependencies point one way.
 
 ## The shared package's five layers
 
 `src/abacus_core` has 22 Python modules (about 15,150 lines): the 21 listed
 below plus a docstring-only `__init__.py`. They group into five layers. The
-grouping is thematic rather than a strict dependency ordering — a few modules
+grouping is thematic rather than a strict dependency ordering, though a few modules
 reach upward: `alfred.py` imports `temporal.py` and `series.py`, `edgar.py`
 imports `temporal.py` and `provenance.py`, `contracts.py` imports
 `provenance.py`, `source_resources.py` imports `delivery.py`, and
 `experiment_contracts.py` imports `timing.py`.
 
-1. **Foundations** — `types.py` (JSON-value validation, series-ID and date
+1. **Foundations**: `types.py` (JSON-value validation, series-ID and date
    validators, bounded `FetchOptions`) and `transport.py` (the injectable HTTP
    transport, key-provider, and clock protocols). Pure stdlib; no I/O at import
    time.
-2. **Acquisition** — `alfred_types.py`, `alfred.py` (the ALFRED vintage-aware
+2. **Acquisition**: `alfred_types.py`, `alfred.py` (the ALFRED vintage-aware
    client), `edgar.py` (the SEC EDGAR companyfacts client, currently unused by
-   the active pipeline — see [Corporate revenue is declared but dormant](#corporate-revenue-is-declared-but-dormant)),
+   the active pipeline, see [Corporate revenue is declared but dormant](#corporate-revenue-is-declared-but-dormant)),
    and `source_resources.py` (an in-memory, content-addressed carrier for the
    raw evidence documents a request is bound to).
-3. **Contracts** — `contracts.py` (the acquisition-request and CSV envelope
+3. **Contracts**: `contracts.py` (the acquisition-request and CSV envelope
    validators) and `experiment_contracts.py` (the embargo/purge/leakage
    invariants for the not-yet-built forecasting experiment layer).
-4. **Temporal reconstruction and transformation** — `series.py` (validates the
+4. **Temporal reconstruction and transformation**: `series.py` (validates the
    declared registry/contract pair), `timing.py` (fold/embargo calendar
-   contracts), `temporal.py` (event validation and as-of reconstruction —
+   contracts), `temporal.py` (event validation and as-of reconstruction,
    the module the rest of the pipeline is built around), `alignment.py`
    (places events on the monthly origin grid), `transformations.py` (CPI
    level/MoM/YoY derivation), and `scaling.py` (channel-wise standardization
    for feature tensors, unused by the current CSV-only publication).
-5. **Storage, materialization, provenance, and delivery** — `provenance.py`
+5. **Storage, materialization, provenance, and delivery**: `provenance.py`
    (the three canonical identity hashes), `cache.py` (`SnapshotStore`, replays
    a published snapshot with content-hash verification), `cache_writer.py`
    (`SnapshotWriter`, atomic lease-guarded publication), `materialize.py` (the
@@ -139,7 +139,7 @@ separate hash-locked virtual environment. The CI workflow `csv-quality.yml` runs
 the same gate script directly on the runner (`ci/check_csv_quality.py`); the
 workflow `shared-tests.yml` builds the Docker image and runs both `unittest`
 suites inside it. Neither CI workflow currently executes the notebook itself or
-its Python export — that step exists only in `scripts/verify-local.sh`.
+its Python export; that step exists only in `scripts/verify-local.sh`.
 
 ## The notebook layer is a thin, verified consumer
 
@@ -147,7 +147,7 @@ its Python export — that step exists only in `scripts/verify-local.sh`.
 `abacus_scaling.py`, `abacus_temporal.py`, `abacus_timing.py`, and
 `abacus_transformations.py` are pure re-export shims: each one imports its names
 directly from the matching `src/abacus_core` module and adds no logic. This is a
-deliberate compatibility layer, not a duplicate implementation — a fix to
+deliberate compatibility layer, not a duplicate implementation: a fix to
 `temporal.py` is visible to notebook code through `abacus_temporal.py`
 automatically, and `notebook/tests/test_alignment.py` explicitly imports both
 copies (`notebook_alignment` and `shared_alignment`) and checks they're the same
@@ -159,8 +159,8 @@ Two notebook modules are not pure shims. `notebook/abacus_alfred.py` wraps
 call signatures. `notebook/abacus_series.py` wraps `abacus_core.series` to
 default `project_root` to the notebook's own parent directory when the caller
 omits one. `notebook/abacus_baselines.py` is the one module with real,
-independent logic — fixed-parameter SARIMA and XGBoost baselines for the
-first-disclosed YoY CPI target — but it is not wired into the active notebook
+independent logic, fixed-parameter SARIMA and XGBoost baselines for the
+first-disclosed YoY CPI target, but it is not wired into the active notebook
 and is not covered by any test in `notebook/tests/`.
 
 The notebook itself, `notebook/Abacus_Unified_STGNN_FINAL.ipynb` (exported to
@@ -187,14 +187,14 @@ construction policy (`source-preview-v5-monthly-native-level-v1`) that
 `materialize.py` loads and validates before handing it to `derived.py`, which
 uses it to decide which columns to emit. `config/edgar_sources.json` declares a
 candidate five-retailer revenue registry that nothing in the active pipeline
-reads — see below.
+reads (see below).
 
 `series.py` is the module that enforces the registry and the macro data
 contract stay mutually consistent: it checks the registry's series count, that
 `macro_data_contract`'s `model_v1` selection matches the registry's declared IDs
 exactly, and that every evidence citation actually appears in the referenced
-research document. It does not read `config/feature_policy.json` — that file is
-validated in `materialize.py` — or `config/edgar_sources.json`, which
+research document. It does not read `config/feature_policy.json` (that file is
+validated in `materialize.py`) or `config/edgar_sources.json`, which
 `edgar.load_edgar_registry` owns. `ci/check_csv_quality.py` re-derives the
 registry/contract checks independently against a committed byte-hash snapshot
 (`resources/evidence/snapshot.json`), and re-reads the raw `data/alfred/`
@@ -219,7 +219,7 @@ wired in, not a placeholder stub.
 `tests/shared/` (22 test files) covers `src/abacus_core`; `notebook/tests/`
 (6 test files) covers the notebook layer. Coverage is mapped per-module in
 [docs/module-reference.md](module-reference.md). Two modules in
-`src/abacus_core` — `cache.py` and `cache_writer.py` — have no dedicated
+`src/abacus_core` (`cache.py` and `cache_writer.py`) have no dedicated
 `test_<module>.py` file; they are exercised through
 `tests/shared/test_csv_snapshots.py` and `tests/shared/test_csv_writes.py`,
 which round-trip real snapshot read/write paths. `provenance.py` is split
@@ -246,7 +246,7 @@ legacy pair against its own archived resources, separately from the active
 The `abacus` Docker image (`Dockerfile`, base `python:3.12.8-slim-bookworm`,
 pinned by digest) installs the runtime pins from `requirements-ci.txt` and the
 typing/dev-tool pins from `requirements-typing.lock`, and expects the checkout
-to be bind-mounted at `/work` rather than copied into the image — a `.pth` file
+to be bind-mounted at `/work` rather than copied into the image: a `.pth` file
 pointing at `/work/src` is what makes `abacus_core` importable. Its default
 command runs the notebook test suite (`python -m unittest discover -s
 notebook/tests`), not JupyterLab; JupyterLab is an installed dependency invoked
