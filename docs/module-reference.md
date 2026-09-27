@@ -792,8 +792,8 @@ exactly, so a v3 contract carrying `publication_lags` or
 - An evidence reference is checked only lexically: the locator string must
   literally appear as a substring of some line in the named document; there
   is no semantic verification.
-- Nothing in the declared config can assert acquisition, and two separate
-  fields hold that line. Each registry entry carries its own
+- Nothing in the declared config can assert acquisition; two separate fields
+  enforce that independently. Each registry entry carries its own
   `qualification_status`, constrained to `"not_acquired"`,
   `"pending_qualification"`, or `"excluded"` (`series.py:481`); separately, the
   contract-level `qualification.status` is fixed to `"not_acquired"` with
