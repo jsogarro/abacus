@@ -87,6 +87,31 @@ Read this before making changes.
 
 - Never push directly to `main`; every change lands by pull request from a
   branch.
+- **Name the PR after the issue it closes.** Every task in the Plan A
+  schedule has an issue whose title starts with the task ID in brackets, so
+  a PR title repeats that same prefix verbatim:
+
+  ```
+  issue  #112   [2.2.4c] Synthetic Spearman-equivalent validation test case
+  PR            [2.2.4c] Synthetic Spearman-equivalent validation test case
+  ```
+
+  Searching the task ID then returns the issue and its PR together. Use the
+  issue's own wording unless the PR covers only part of it, in which case
+  keep the prefix and describe the part. Work with no issue behind it
+  (tooling, docs, repo chores) keeps the observed `<type>: <summary>` form —
+  `chore: add CODEOWNERS ...`, `docs: ...`.
+- **Link the PR to its issue with a closing keyword in the body**, in the
+  Context section: `Closes #112`. One keyword per issue when a branch covers
+  several — `Closes #32, closes #35`. GitHub then shows the PR under
+  Development on the issue and moves the board card to `Done` on merge.
+- **The keyword has to be in the body before the merge.** Closing keywords
+  resolve at merge time, so adding `Closes #N` to an already-merged PR does
+  nothing — recovering the link then means attaching it by hand from the
+  gear beside Development in the issue's sidebar. If no issue applies, say so
+  in Context rather than leaving it blank.
+  See the README's `Tracking work` section for the board, labels, and
+  assignee conventions.
 - Squash-merge only — main's ruleset sets `allowed_merge_methods: ["squash"]`
   — and each PR should be one commit (or squash-mergeable into one), so a
   revert is always a single step.
@@ -95,9 +120,9 @@ Read this before making changes.
   still to request at least one teammate review and merge only after
   approval — treat that as an honor-system norm: request review for large or
   risky changes, and it's fine to self-merge small, safe ones.
-- `.github/CODEOWNERS` auto-requests the whole team
-  (`@jsogarro @bonniewng @taowayne2 @HTM3`) on every PR automatically —
-  nothing to do here.
+- `.github/CODEOWNERS` auto-requests the whole team on every PR
+  automatically — nothing to do here. That file is the roster; don't copy the
+  names anywhere else, or the copy will go stale when someone joins.
 - Fill out all three sections of the PR template: **Context**, **Changes**,
   **Testing** (state explicitly if testing doesn't apply, and why).
 - Force-push and branch deletion are blocked on `main` by the ruleset.
