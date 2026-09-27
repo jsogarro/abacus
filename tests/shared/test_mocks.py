@@ -11,6 +11,8 @@ against the geometry the pipeline emits rather than a fixture built to suit them
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import unittest
 
@@ -114,8 +116,23 @@ class RandomWalkTests(unittest.TestCase):
         forecast = MockRandomWalkForecaster().fit_predict(fold, origin, None, data)
         self.assertEqual(forecast.value, observed(fold, data["target"], origin)[-1])
 
-    def test_mase_denominator_is_reproduced_exactly(self) -> None:
-        """Scored against the naive benchmark it defines, the ratio is exactly 1."""
+    def test_scored_against_itself_the_ratio_is_one_by_construction(self) -> None:
+        """This proves the double IS the last-observation benchmark, nothing more.
+
+        Both sides of the ratio reduce to `observed(...)[-1]`, so the two lists
+        hold identical numbers and the ratio is 1.0 by construction rather than
+        by measurement. It would still hold if the MASE denominator were defined
+        over the wrong window or at the wrong step length. It does not exercise
+        in-sample normalisation at all: out-of-sample random-walk MAE need not
+        equal training-window MAE, and on this fold the true ratio is 0.878970.
+
+        The underlying spec conflict — Invariant 1 asserting exactly 1.000
+        against PR-15.1's in-sample-per-fold denominator — is settled by
+        Amendment 2, which widens PR-19.1 to approximately 1.000 with a
+        tolerance range of 0.8 to 1.3. That amendment is open as #18; once it
+        merges, cite the band here and add a test that scores the random walk
+        against the real in-sample denominator and asserts it falls inside it.
+        """
         fold = blueprint_folds(6)[0]
         data = series_data(fold)
         forecaster = MockRandomWalkForecaster()
@@ -347,6 +364,19 @@ class GraphSensitivityTests(unittest.TestCase):
             fold, origin, MockEdgeEstimator(density=1.0).estimate(fold, SERIES), data)
         self.assertNotEqual(empty.value, dense.value)
 
+    def test_two_different_seeds_give_different_values_when_noise_is_on(self) -> None:
+        """The sibling test passes the same seed on both sides, so it cannot see
+        the seed being ignored entirely: dropping `seed` from the jitter draw
+        leaves it green."""
+        fold = blueprint_folds(6)[0]
+        data = series_data(fold)
+        origin = fold.test_origins[0]
+        model = MockSTGNN(graph_sensitivity=0.3, noise=0.1)
+        self.assertNotEqual(
+            model.fit_predict(fold, origin, None, data, seed=7).value,
+            model.fit_predict(fold, origin, None, data, seed=8).value,
+        )
+
     def test_is_deterministic_given_fold_origin_seed_and_graph(self) -> None:
         fold = blueprint_folds(6)[0]
         data = series_data(fold)
@@ -381,6 +411,33 @@ class SyntheticEconomyTests(unittest.TestCase):
 
     def test_is_reproducible_from_its_seed(self) -> None:
         self.assertEqual(SyntheticEconomy().generate(), SyntheticEconomy().generate())
+
+    def test_generated_values_match_a_pinned_digest(self) -> None:
+        """The golden value. This is what catches a per-process salt.
+
+        Comparing two calls inside one process cannot see a hash that is stable
+        *within* a process and salted *between* them — which is exactly what
+        Python's randomized string hashing gives you, and exactly what the
+        "fresh machine" wording in Invariant 6 is about. Swapping `_stable_unit`
+        for a salted `hash()` leaves every same-process equality test green.
+
+        A literal digest fails on the first run under any such change, because
+        the recorded value was produced by a different process than the one
+        checking it. If this test fails after a deliberate change to
+        `SyntheticEconomy` or `_stable_unit`, re-pin it — but confirm the new
+        digest is stable across two separate interpreter invocations first,
+        otherwise you are pinning a salt.
+        """
+        generated = SyntheticEconomy().generate()
+        payload = json.dumps(
+            {name: [repr(value) for value in values]
+             for name, values in sorted(generated.items())},
+            sort_keys=True, separators=(",", ":"),
+        )
+        self.assertEqual(
+            hashlib.sha256(payload.encode()).hexdigest(),
+            "e8994d6e7ccf8aed4bbd6f94c2c353f37aab93a117b8664452432b7903e54e5d",
+        )
 
 
 class RunManifestTests(unittest.TestCase):
