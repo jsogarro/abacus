@@ -1654,8 +1654,13 @@ Invocation: `python -m abacus_core.materialize --project-root PATH
 
 ### Tests
 
-`tests/shared/test_materialize.py` (15 test functions) is the only test file
-that imports `abacus_core.materialize`.
+`tests/shared/test_materialize.py` (15 test functions) is the only file under
+`tests/shared/` that imports `abacus_core.materialize`. One other test file
+reaches the module: `ci/test_csv_quality.py`'s
+`SelectedSnapshotPassThroughTests` patches
+`abacus_core.materialize.load_published_features` to check that the active-pair
+check receives the catalog's already-verified selection instead of replaying
+it.
 
 ---
 

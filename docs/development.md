@@ -156,11 +156,12 @@ avoid upgrading existing runtime, tool, or transitive pins.
 for the runtime, not a full transitive lock; the actual resolved environment
 is instead recorded by CI (see [CI workflows](#ci-workflows) below).
 
-`src/abacus_core/py.typed` is an empty marker file, declared as package data
-in `pyproject.toml` (`[tool.setuptools.package-data]`). Per PEP 561, its
-presence in the installed package tells type checkers that `abacus_core`
-ships inline annotations and should be type-checked when a consumer imports
-it, rather than treated as untyped.
+`src/abacus_core/py.typed` is a marker file holding a single newline,
+declared as package data in `pyproject.toml`
+(`[tool.setuptools.package-data]`). Per PEP 561, its presence in the
+installed package tells type checkers that `abacus_core` ships inline
+annotations and should be type-checked when a consumer imports it, rather
+than treated as untyped.
 
 ## CI workflows
 
@@ -175,10 +176,12 @@ timeout) builds the same `abacus` Docker image developers use locally (via
 resolved environment (`python --version`, `pip freeze`, `pip check`,
 uploaded as an artifact), then runs `python -m unittest discover -s
 tests/shared` and `python -m unittest discover -s notebook/tests` inside the
-image with the checkout bind-mounted read-write at `/work`. This mirrors
-`verify-local.sh`'s steps 1–2 but does not run the Python-export execution,
-the notebook execution, or the CSV gate; there is currently no CI workflow
-that executes the notebook or its Python export; only `verify-local.sh` does.
+image with the checkout bind-mounted read-write at `/work`. This covers most
+of `verify-local.sh`'s steps 1–2 — it omits step 2's `python -m
+abacus_core.materialize --project-root /work --check` and the
+`IPython`/`ipykernel`/`jupyterlab` import probe — and none of steps 3–5: there
+is currently no CI workflow that executes the notebook or its Python export;
+only `verify-local.sh` does.
 
 **`csv-quality.yml`** (`abacus-csv-quality`, `ubuntu-24.04`, 65-minute
 timeout) deliberately does not use the project Docker image: its own
@@ -191,7 +194,8 @@ and `ci/check_csv_quality.py --data-root ... --require-derived` directly on
 the runner. This is functionally `verify-local.sh`'s step 5, run the same
 way (isolated, hash-locked, `python -I -B`), just on bare metal instead of
 inside a container's `bash -se`; `verify-local.sh` reproduces this
-workflow's logic locally rather than duplicating it via Docker.
+workflow's logic locally rather than folding these checks into the image's own
+dependency set.
 
 ## Editor setup
 

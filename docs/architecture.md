@@ -218,13 +218,17 @@ wired in, not a placeholder stub.
 
 `tests/shared/` (22 test files) covers `src/abacus_core`; `notebook/tests/`
 (6 test files) covers the notebook layer. Coverage is mapped per-module in
-[docs/module-reference.md](module-reference.md). Two modules in
-`src/abacus_core` (`cache.py` and `cache_writer.py`) have no dedicated
-`test_<module>.py` file; they are exercised through
-`tests/shared/test_csv_snapshots.py` and `tests/shared/test_csv_writes.py`,
-which round-trip real snapshot read/write paths. `provenance.py` is split
-across two suites: `tests/shared/test_provenance.py` covers the panel and graph
-capture helpers, while the V1 identity-hash projections are unit-tested in
+[docs/module-reference.md](module-reference.md). Six modules in
+`src/abacus_core` have no dedicated `test_<module>.py` file. `cache.py` and
+`cache_writer.py` are exercised through `tests/shared/test_csv_snapshots.py`
+and `tests/shared/test_csv_writes.py`, which round-trip real snapshot
+read/write paths; `types.py` and `transport.py` are covered by
+`tests/shared/test_foundations.py`; `alfred_types.py` is exercised by the
+acquisition and CSV suites (`test_alfred.py`, `test_csv_snapshots.py`,
+`test_csv_writes.py`, `test_csv_contracts.py`); and `__init__.py` is a
+docstring with nothing to test. `provenance.py` is split across two suites:
+`tests/shared/test_provenance.py` covers the panel and graph capture helpers,
+while the V1 identity-hash projections are unit-tested in
 `tests/shared/test_csv_contracts.py`.
 
 `verification/v1-alfred-vintages/` is a standalone, one-off provenance study
