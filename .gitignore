@@ -133,7 +133,8 @@ data/derived-v5/*
 !/.github/workflows/
 !/.github/workflows/csv-quality.yml
 !/.github/workflows/shared-tests.yml
-!/.github/workflows/docs-skip.yml
+!/.github/scripts/
+!/.github/scripts/gate-scope.sh
 !/ci/
 !/ci/check_csv_quality.py
 !/ci/test_csv_quality.py

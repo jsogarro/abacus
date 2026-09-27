@@ -9,20 +9,8 @@ name: CSV quality
 on:
   pull_request:
     branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - 'README.md'
-      - 'AGENTS.md'
-      - '.github/CODEOWNERS'
-      - '.vscode/**'
   push:
     branches: [main]
-    paths-ignore:
-      - 'docs/**'
-      - 'README.md'
-      - 'AGENTS.md'
-      - '.github/CODEOWNERS'
-      - '.vscode/**'
   merge_group:
     types: [checks_requested]
 
@@ -31,7 +19,7 @@ permissions:
 
 jobs:
   csv-quality:
-    # Keep this name stable: main's protection rule requires this check.
+    # Keep this name stable: main's ruleset requires this check by name.
     # Offline by construction: no provider request, no credential, no model fit.
     name: abacus-csv-quality
     runs-on: ubuntu-24.04
@@ -40,22 +28,34 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Decide whether any gate input changed
+        id: scope
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: bash ./.github/scripts/gate-scope.sh >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
+        if: steps.scope.outputs.run == 'true'
         with:
           python-version: "3.12.8"
       - name: Provision hash-locked CSV and exporter dependencies
+        if: steps.scope.outputs.run == 'true'
         env:
           PIP_CONFIG_FILE: /dev/null
         run: >-
           python -I -B -m pip --isolated install --index-url https://pypi.org/simple
           --require-hashes --only-binary=:all: -r ci/requirements-csv-quality.lock
       - name: Offline CSV contract fixtures
+        if: steps.scope.outputs.run == 'true'
         run: >-
           python -I -B "$GITHUB_WORKSPACE/ci/test_csv_quality.py"
           --notebook "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.ipynb"
           --script "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.py"
           --scratch-root "$RUNNER_TEMP/abacus-csv-gate-tests"
       - name: Offline full CSV inventory gate
+        if: steps.scope.outputs.run == 'true'
         run: >-
           python -I -B "$GITHUB_WORKSPACE/ci/check_csv_quality.py"
           --notebook "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.ipynb"
