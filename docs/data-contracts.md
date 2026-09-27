@@ -12,8 +12,11 @@ see [docs/module-reference.md](module-reference.md).
 ## The four config files
 
 `config/` holds four JSON declarations. They cross-reference each other by
-series ID, never by file include, and `src/abacus_core/series.py` is the
-module that checks they stay mutually consistent.
+series ID, never by file include. `src/abacus_core/series.py` checks that
+`alfred_series.json` and `macro_data_contract.json` stay mutually consistent;
+`config/feature_policy.json` is validated separately, in
+`materialize._strict_policy`, and `config/edgar_sources.json` by
+`edgar.load_edgar_registry`.
 
 **`config/alfred_series.json`** is the source registry: `schema`
 (`"abacus-alfred-series-v1"`), `evidence_documents` (maps `combined`/
@@ -100,7 +103,7 @@ with zero missing, while `DCOILWTICO` has `total_rows: 10172` with
 `missing_rows: 1055`.
 
 `derivation_identity` is a `MasterDerivationIdentityV1` (see
-[docs/module-reference.md](module-reference.md#src/abacus_core/derived.py)):
+[docs/module-reference.md](module-reference.md#srcabacus_corederivedpy)):
 `schema_id` (`"abacus-master-derivation-identity-v1"`), `dataset, policy_id,
 policy_sha256, config_sha256, code_sha256, environment_sha256`, and
 `source_snapshots` (here, one entry: `source: "ALFRED"`, `snapshot_id`
@@ -162,8 +165,9 @@ catalog) — each re-executed in an isolated `python -I -B` subprocess.
 system call the checked code makes and raises immediately on: any socket
 connection or DNS lookup attempt (`FORBIDDEN_NETWORK_ATTEMPT`); any
 subprocess/exec/spawn attempt (`FORBIDDEN_PROCESS_ATTEMPT`); opening a path
-containing `.env`, `.netrc`, `.aws`, `.ssh`, `credentials`, or
-`application_default_credentials.json` (`FORBIDDEN_CREDENTIAL_ATTEMPT`);
+any component of which is `.env` (or begins `.env.`), `.netrc`, `.aws`,
+`.ssh`, `credentials`, or `application_default_credentials.json`
+(`FORBIDDEN_CREDENTIAL_ATTEMPT` — whole path components, not substrings);
 importing `torch`, `tensorflow`, `sklearn`, `xgboost`, `lightgbm`, or
 `statsmodels` (`FORBIDDEN_MODEL_ATTEMPT`); importing `requests`, `httpx`,
 `fredapi`, `openai`, `anthropic`, `keyring`, or `dotenv`
@@ -196,21 +200,27 @@ classifies every path against a fixed allowlist of known directories/files;
 anything else is flagged `UNKNOWN_CSV` (if it ends `.csv`) or `ORPHANED_STORE`
 — no unexpected file silently passes.
 
-**Derived-master reconstruction.** For each publication (the active
-`data/derived-v5/` pair and the retained legacy `data/derived/` pair
-independently), calls `materialize.load_published_features()` to
-independently rebuild `master_events`/`master_features` from the pinned
-snapshot and compares against the checked-in CSV/manifest bytes exactly,
-distinguishing `DERIVED_STALE`, `DERIVED_PIPELINE_MISMATCH`,
-`DERIVED_INVALID`, `DERIVED_INCOMPLETE`, and `DERIVED_MISSING` as separate
-failure codes.
+**Derived-master reconstruction.** For the active `data/derived-v5/` pair,
+calls `materialize.load_published_features()` to independently rebuild
+`master_events`/`master_features` from the pinned snapshot and compares
+against the checked-in CSV/manifest bytes exactly, distinguishing
+`DERIVED_STALE`, `DERIVED_PIPELINE_MISMATCH`, `DERIVED_INVALID`,
+`DERIVED_INCOMPLETE`, and `DERIVED_MISSING` as separate failure codes. The
+retained legacy `data/derived/` pair is checked independently but deliberately
+not reconstructed: `_historical_derived_pair` reads it against its own
+recorded manifest identity only, because — as that function states — the
+current source, policy, and code must not be used to rebuild archival bytes.
+Its distinct resource-resolution failure code is
+`DERIVED_HISTORICAL_RESOURCES`.
 
 **Snapshot and body accounting.** Computes per-series `raw`/`missing`/
 `finite` counts and cross-checks that tombstone `missing`/`withdrawn` state
 counts sum to `raw` (`STATE_MISMATCH` otherwise). It also tallies receipts by
-`local_body_availability`, one of four values documented in
-`data/README.md`: `not_checked`, `available_unverified`, `verified`, and
-`raw_bytes_not_distributed`. That last value means an `http_entity_bytes`
+`local_body_availability`. `data/README.md` documents four values for an
+`http_entity_bytes` receipt — `not_checked`, `available_unverified`,
+`verified`, and `raw_bytes_not_distributed` — plus `not_applicable` for the
+`unavailable_legacy_json` and `withheld_sensitive_entity` body kinds, which
+carry no entity digest. `raw_bytes_not_distributed` means an `http_entity_bytes`
 receipt is present with a recorded entity digest, but the optional raw
 response body is not locally checked out — bodies live only under
 gitignored `data/_raw/alfred/` and are never committed
@@ -219,15 +229,16 @@ a fresh clone, not a failure: `ci/test_csv_quality.py` asserts specific
 `raw_bytes_not_distributed` counts against fixtures with no local bodies at
 all.
 
-**Exit codes**: `0` means every inventory entry was accepted; `1` means
+**Exit codes**: `0` means every result entry — inventory, snapshot, resource,
+raw-body, and derived-pair alike — was accepted; `1` means
 invalid, unsupported, or missing data (inspect the JSON entry codes and
 counts); `2` means a setup or export failure (bad paths, reused scratch
 directories, or an exporter mismatch).
 
 `ci/requirements-csv-quality.lock` pins a 39-package, hash-locked,
 Linux-only closure for CPython 3.12.8 — the validation roots (`numpy`,
-`pandas`, `pydantic`, `pydantic-core`) plus the export roots (`nbconvert`,
-`nbformat`) and their full transitive dependency set. No macOS or
+`pandas`, `pydantic`) plus the export roots (`nbconvert`, `nbformat`) and
+their full transitive dependency set. No macOS or
 source-only wheels are provisioned; this lock is meant to run inside the
 Linux CI runner and the Linux-based Docker image, not directly on a
 developer's Mac.
@@ -240,21 +251,25 @@ its hyphenated segments against the file's own content:
 
 - **`source-preview`** matches the envelope's `purpose: "source_preview"` — a
   raw-source inventory, not an activated feature/target set.
-- **`v5`** is the 5th generation of this policy lineage, distinct from the
+- **`v5`** marks this source-preview policy generation, distinct from the
   earlier `model-v1-monthly-provisional-v1` policy that still governs the
   retained two-series (`CPIAUCSL`/`UNRATE`) DM1 publication under
   `data/derived/` (see `data/README.md` and
   `resources/history/dm1-v1/` for that lineage's own config and evidence).
+  Those are the only two generations the repository retains; no v2–v4
+  artifacts are checked in.
 - **`monthly`** matches `grid_cadence: "ME"` at the envelope level — every
   one of the 432 origins is a completed calendar month end.
 - **`native-level`** — every series entry has `include_level: true,
   include_mom: false, include_yoy: false`; there are no MoM or YoY columns in
   this preview (confirmed by `data/README.md` and by the feature manifest's
-  464 columns being exactly `origin + 33 × 14 level-only suffix fields`,
-  with no `__mom__`/`__yoy__` column names present).
-- **`v1`** is version 1 of this specific "monthly native-level" policy shape
-  within the v5 source-preview generation — two independent version counters
-  coexist in the one identifier.
+  464 columns being exactly `origin + policy_id + 33 × 14 level-only suffix
+  fields`, with no `__mom__`/`__yoy__` column names present).
+- **`v1`** is a trailing revision marker on this specific "monthly
+  native-level" policy shape. Nothing in the code parses the identifier —
+  `policy_id` is pinned by hash (`derived._policy_hash`) and matched as a
+  filename literal in `ci/check_csv_quality.py` — so this segment carries no
+  machine-checked meaning.
 
 This string is the load-bearing identity threaded through the active
 pipeline: it is `config/feature_policy.json`'s `feature_policy.policy_id`; it

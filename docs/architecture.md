@@ -39,8 +39,13 @@ directly. Nothing in `notebook/`, `ci/`, or `verification/` is imported back int
 
 ## The shared package's five layers
 
-`src/abacus_core` has 23 modules (about 15,600 lines). They group into five
-layers, each depending only on the layers below it:
+`src/abacus_core` has 22 Python modules (about 15,150 lines): the 21 listed
+below plus a docstring-only `__init__.py`. They group into five layers. The
+grouping is thematic rather than a strict dependency ordering — a few modules
+reach upward: `alfred.py` imports `temporal.py` and `series.py`, `edgar.py`
+imports `temporal.py` and `provenance.py`, `contracts.py` imports
+`provenance.py`, `source_resources.py` imports `delivery.py`, and
+`experiment_contracts.py` imports `timing.py`.
 
 1. **Foundations** — `types.py` (JSON-value validation, series-ID and date
    validators, bounded `FetchOptions`) and `transport.py` (the injectable HTTP
@@ -83,7 +88,7 @@ invariants, and test coverage individually.
 
 ```mermaid
 flowchart TD
-    CFG["config/alfred_series.json<br/>config/macro_data_contract.json<br/>config/feature_policy.json"] --> SER["series.py<br/>validate_series_config"]
+    CFG["config/alfred_series.json<br/>config/macro_data_contract.json"] --> SER["series.py<br/>validate_series_config"]
     SER --> CLIENT
 
     CLIENT["alfred.py: AlfredClient.acquire_request<br/>edgar.py: EdgarClient.acquire (dormant)"] -.->|"HTTPS, read only"| PROVIDER(("ALFRED / EDGAR"))
@@ -97,10 +102,14 @@ flowchart TD
     TEMPORAL --> DERIVED["derived.py<br/>derive_master_events<br/>derive_master_features<br/>(via alignment.py, transformations.py)"]
 
     DERIVED --> MATERIALIZE["materialize.py<br/>python -m abacus_core.materialize"]
+    POL["config/feature_policy.json"] --> MATERIALIZE
+    CFG --> MATERIALIZE
     MATERIALIZE --> OUT["data/derived-v5/<br/>master_features_*.csv + manifest<br/>master_events.csv + manifest"]
 
     OUT --> NB["notebook/Abacus_Unified_STGNN_FINAL.ipynb<br/>pandas.read_csv, head/tail, ADF/KPSS diagnostics"]
     OUT --> GATE["ci/check_csv_quality.py<br/>offline, credential- and network-blocking"]
+    SNAP --> GATE
+    CFG --> GATE
     GATE --> CIRESULT["accept (exit 0) or reject (exit 1/2)"]
 
     style DERIVED fill:#fff3cd,stroke:#856404,color:#856404
@@ -161,9 +170,10 @@ with a plain `pandas.read_csv`, reports row/column counts and per-channel
 missing counts, shows head/tail, and runs ADF/KPSS stationarity diagnostics plus
 one matplotlib plot on the `CPIAUCNS` level column. It does not acquire data,
 validate a manifest, fit a model, or produce a forecast. A second, smaller
-notebook, `notebook/load_published_data.py`, demonstrates loading the raw
-`model_v1` snapshot through `SnapshotStore`/`SnapshotExpectations` directly
-(hash-verified at load time) rather than through the derived CSV.
+notebook, `notebook/load_published_data.ipynb` (4 cells, exported to
+`notebook/load_published_data.py`), demonstrates loading the raw `model_v1`
+snapshot through `SnapshotStore`/`SnapshotExpectations` directly (hash-verified
+at load time) rather than through the derived CSV.
 
 ## Config is the single source of declared scope
 
@@ -174,17 +184,22 @@ declares which of those channels are selected for `model_v1` (all 33, in the
 same order) and which candidate inputs are explicitly excluded, with a reason,
 in `excluded_inputs`; `config/feature_policy.json` declares the per-channel
 construction policy (`source-preview-v5-monthly-native-level-v1`) that
-`derived.py` reads to decide which columns to emit. `config/edgar_sources.json`
-declares a candidate five-retailer revenue registry that nothing in the active
-pipeline reads — see below.
+`materialize.py` loads and validates before handing it to `derived.py`, which
+uses it to decide which columns to emit. `config/edgar_sources.json` declares a
+candidate five-retailer revenue registry that nothing in the active pipeline
+reads — see below.
 
-`series.py` is the module that enforces these three files stay mutually
-consistent: it checks the registry's series count, that `macro_data_contract`'s
-`model_v1` selection matches the registry's declared IDs exactly, and that every
-evidence citation actually appears in the referenced research document.
-`ci/check_csv_quality.py` re-derives the same checks independently against a
-committed byte-hash snapshot (`resources/evidence/snapshot.json`) before it will
-accept a published CSV pair.
+`series.py` is the module that enforces the registry and the macro data
+contract stay mutually consistent: it checks the registry's series count, that
+`macro_data_contract`'s `model_v1` selection matches the registry's declared IDs
+exactly, and that every evidence citation actually appears in the referenced
+research document. It does not read `config/feature_policy.json` — that file is
+validated in `materialize.py` — or `config/edgar_sources.json`, which
+`edgar.load_edgar_registry` owns. `ci/check_csv_quality.py` re-derives the
+registry/contract checks independently against a committed byte-hash snapshot
+(`resources/evidence/snapshot.json`), and re-reads the raw `data/alfred/`
+snapshot through its own `SnapshotStore`, before it will accept a published CSV
+pair.
 
 ## Corporate revenue is declared but dormant
 
@@ -201,18 +216,20 @@ wired in, not a placeholder stub.
 
 ## Tests, verification studies, and provenance history
 
-`tests/shared/` (21 test files) covers `src/abacus_core`; `notebook/tests/`
+`tests/shared/` (22 test files) covers `src/abacus_core`; `notebook/tests/`
 (6 test files) covers the notebook layer. Coverage is mapped per-module in
 [docs/module-reference.md](module-reference.md). Two modules in
-`src/abacus_core` — the V1 identity-hash functions in `provenance.py`, and
-`cache.py`/`cache_writer.py` — have no dedicated `test_<module>.py` file; they
-are exercised indirectly through `tests/shared/test_csv_snapshots.py` and
-`tests/shared/test_csv_writes.py`, which round-trip real snapshot read/write
-paths rather than unit-testing the hash functions in isolation.
+`src/abacus_core` — `cache.py` and `cache_writer.py` — have no dedicated
+`test_<module>.py` file; they are exercised through
+`tests/shared/test_csv_snapshots.py` and `tests/shared/test_csv_writes.py`,
+which round-trip real snapshot read/write paths. `provenance.py` is split
+across two suites: `tests/shared/test_provenance.py` covers the panel and graph
+capture helpers, while the V1 identity-hash projections are unit-tested in
+`tests/shared/test_csv_contracts.py`.
 
 `verification/v1-alfred-vintages/` is a standalone, one-off provenance study
-(its own scripts state they are "throwaway" fetch/analysis tools, not
-pipeline code) that queried ALFRED's `series/vintagedates` and `series/observations`
+(its two fetch scripts state they are "throwaway" tools, not pipeline code)
+that queried ALFRED's `series/vintagedates` and `series/observations`
 endpoints directly to record each candidate series' earliest available vintage
 and first observation date, ahead of building the acquisition client. It is
 evidence supporting a data-source decision, not a dependency of

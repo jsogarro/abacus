@@ -124,7 +124,8 @@ A handful of test files (`test_csv_contracts.py`, `test_csv_snapshots.py`,
 `test_csv_writes.py`, `test_delivery.py`) spawn `mypy --strict` subprocesses
 as typing canaries and share one on-disk incremental cache directory via
 `tests/shared/_mypy_cache.py`, because a cold `mypy --strict` invocation costs
-roughly 13x a warm one against the shared cache.
+roughly 14x a warm one against the shared cache (12.8 s against 0.9 s, per
+that module's own measurement).
 
 ## Typing
 
@@ -209,9 +210,13 @@ explicitly (this overrides the image's default `unittest` command and adds
 the port publish the Dockerfile's `EXPOSE` alone doesn't provide):
 
 ```bash
-docker run --rm -it -p 127.0.0.1:8888:8888 -v "$PWD":/work abacus-v5-contract-check \
+docker run --rm -it -p 127.0.0.1:8888:8888 -v "$PWD":/work abacus \
     python -m jupyterlab --ip=0.0.0.0 --port=8888 --no-browser --ServerApp.root_dir=/work
 ```
+
+`abacus` is the tag both `scripts/setup.sh` and `scripts/verify-local.sh`
+build. If you followed `README.md`'s build step instead, it tags the same
+image `abacus-v5-contract-check` — substitute that name.
 
 Open the tokenized localhost URL printed in the terminal, open
 `notebook/Abacus_Unified_STGNN_FINAL.ipynb`, and use "Restart Kernel and Run

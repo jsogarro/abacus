@@ -1,8 +1,11 @@
 # Module reference
 
-Per-module reference for every file in `src/abacus_core/` and every
-`notebook/abacus_*.py` compatibility module, plus the two notebook exports and
-the evidence-snapshot helper. For how these modules fit together, see
+Per-module reference for all 22 Python modules in `src/abacus_core/` (the
+directory also holds a `py.typed` marker, not documented here) and all ten
+`notebook/abacus_*.py` modules — nine compatibility shims plus
+`abacus_baselines.py`, which has independent logic — along with the two
+notebook exports and the evidence-snapshot helper. For how these modules fit
+together, see
 [docs/architecture.md](architecture.md); for the data contracts they implement,
 see [docs/data-contracts.md](data-contracts.md).
 
@@ -34,8 +37,8 @@ anything that trusts it.
 
 - `as_json_value(value: object) -> JSONValue` — recursively validates and
   detaches a value into a "finite JSON" shape: only `None`, `str`, `bool`,
-  exact `int`, and finite `float` scalars, plus `list`/`dict` containers, with
-  unique string dict keys, cycle detection via an `ancestors` id-set, and a
+  exact `int`, and finite `float` scalars, plus `list`/`dict` containers with
+  exactly-`str` keys, cycle detection via an `ancestors` id-set, and a
   maximum recursion depth of 64. Raises `JSONValueError` for anything else,
   including non-finite floats and cyclic structures.
 - `decode_json(data: str | bytes) -> JSONValue` — decodes text or strict
@@ -126,11 +129,17 @@ client modules, not here.
 
 ### Tests
 
-Exercised via fixtures in `tests/shared/test_diagnostics.py`,
-`tests/shared/test_scaling.py`, `tests/shared/test_csv_snapshots.py`,
-`tests/shared/test_alfred.py`, `tests/shared/test_csv_writes.py`,
-`tests/shared/test_foundations.py`, `tests/shared/test_edgar.py`, and
-`notebook/tests/test_csv_source.py`. No dedicated `test_transport.py`.
+`tests/shared/test_foundations.py` is the de facto dedicated test file: its
+`TransportTests` class covers the protocols, `ResponseData` validation, the
+`requests` adapter's detachment and status handling, and sanitized failure
+classification, and its `ImportBoundaryTests` covers the lazy-`requests`
+`ImportError` path. Also imported directly by `tests/shared/test_alfred.py`,
+`tests/shared/test_edgar.py`, and `notebook/tests/test_csv_source.py`.
+`tests/shared/test_diagnostics.py` and `tests/shared/test_scaling.py` name the
+module only in a forbidden-import set, asserting it is *not* loaded, and
+`tests/shared/test_csv_snapshots.py`/`test_csv_writes.py` patch
+`RequestsTransport` purely as an assert-not-called network guard. There is no
+dedicated `test_transport.py`.
 
 ---
 
@@ -155,7 +164,7 @@ module's stored snapshot.
   original release" truth policy. `to_dict(self) -> dict[str, JSONValue]`.
 - `RequestScope` (frozen dataclass, `init=False`) — `endpoint: str` plus a
   deep-copied private `_params`; `params` property returns a fresh deep copy
-  each access.
+  each access. `to_dict(self) -> dict[str, JSONValue]`.
 - `ResponseReceipt` (frozen dataclass, `init=False`) — one successful HTTP
   response's evidence: `scope, retrieved_at_utc, status_code, body_kind:
   Literal["http_entity_bytes","unavailable_legacy_json","withheld_sensitive_entity"],
@@ -166,17 +175,21 @@ module's stored snapshot.
   ResponseReceipt`, `observation_pages: tuple[ResponseReceipt, ...]`.
 - `AcquisitionResult` (frozen dataclass, `init=False`) — the full acquisition
   snapshot: finite events plus durable evidence. Properties `events,
-  raw_observations, raw_missing_observations, tombstone_events, provenance,
-  receipts` each return a deep copy; `receipts` flattens every acquisition's
-  metadata receipt plus its observation-page receipts into one tuple.
+  raw_observations, raw_missing_observations, tombstone_events, provenance`
+  each return a deep copy. `receipts` flattens every acquisition's metadata
+  receipt plus its observation-page receipts into one tuple of the stored
+  (frozen, self-copying) `ResponseReceipt` objects — it does not deep-copy
+  them. Two public fields are returned as stored: `acquisitions:
+  tuple[SeriesAcquisition, ...]` and `date_provenance: DateProvenance`, the
+  latter always reconstructed as a default `DateProvenance()`.
 
 ### Invariants
 
 - `ResponseReceipt.__init__` raises `ValueError` if `body_kind ==
   "http_entity_bytes"` does not match whether `entity_bytes is not None`.
-- Every public property on `RequestScope`, `ResponseReceipt`, and
-  `AcquisitionResult` returns a `deepcopy` of its stored value — never the live
-  private object.
+- Every public property on `RequestScope` and `ResponseReceipt`, and every
+  `AcquisitionResult` property except `receipts`, returns a `deepcopy` of its
+  stored value rather than the live private object.
 - `AcquisitionResult.__init__` copies the incoming events frame and its
   `.attrs` rather than storing the caller's frame by reference.
 - No credential, transport, or client object is ever stored on
@@ -255,16 +268,19 @@ selection.
 - `build_macro_frame_from_config(project_root, start, end,
   purpose="model_v1", **kwargs) -> pd.DataFrame` — loads validated
   declarations from project config and fetches their full ALFRED history.
-- `class AlfredClient` — the injectable acquisition client. Constructor takes
-  no I/O; HTTP transport, API-key provider, and clock are all optional
-  injected seams, defaulting to `RequestsTransport`, an environment-based
-  `FRED_API_KEY` reader, and `utc_now`.
+- `class AlfredClient` — the injectable acquisition client.
+  `__init__(self, transport=None, key_provider=None, clock=None, *,
+  legacy_transport=None)`: it performs no I/O, but raises `ValueError` if both
+  `transport` and `legacy_transport` are supplied. The seams default to
+  `RequestsTransport`, an environment-based `FRED_API_KEY` reader, and
+  `utc_now`; `legacy_transport` is the positional-callable shape
+  `build_macro_frame` itself uses.
   - `acquire(self, series_ids, start, end, *, declarations=None, as_of=None,
     options=None) -> AcquisitionResult` — the primary entry point: fetches
     metadata + full-vintage observations for each series, normalizes and
     concatenates them, returns an `AcquisitionResult`. `as_of` is explicitly
-    rejected (must be `None`) — snapshotting must be done afterward via
-    `events_asof`.
+    rejected (must be `None`) — snapshotting must be done afterward via the
+    re-exported `events_asof`.
   - `acquire_from_config(self, project_root, start, end,
     purpose="model_v1", *, options=None, evidence_documents=None) ->
     AcquisitionResult` — loads declarations from the checkout's config and
@@ -277,6 +293,13 @@ selection.
     AcquisitionResult` — accepts a typed request envelope; requires the
     request's realtime bounds to be the full archive (`1776-07-04` to
     `9999-12-31`) or raises.
+- Re-exports (explicit `X as X` aliases at the top of the module, so they are
+  importable from here): `EVENT_COLUMNS`, `TOMBSTONE_COLUMNS`, `DateLike`,
+  `TemporalSidecar`, `CallableTemporalSidecar`, `attach_temporal_sidecar`,
+  `events_asof`, `events_asof_state`, `events_asof_with_state`,
+  `events_with_state`, `first_disclosed`, `validate_events`,
+  `validate_tombstone_events` (from `abacus_core.temporal`);
+  `AcquisitionResult` and `ResponseReceipt` (from `abacus_core.alfred_types`).
 - `build_macro_frame(series_ids, start, end, as_of=None, *,
   declarations=None, transport=None, timeout=FRED_TIMEOUT_SECONDS,
   retries=FRED_RETRIES, page_limit=FRED_PAGE_LIMIT, key_provider=None,
@@ -309,20 +332,23 @@ selection.
   separately.
 - Missing/withdrawn observation validity intervals for the same series+date
   must not overlap.
-- `AcquisitionResult` and its properties always return deep copies, so
-  mutating a returned frame/tuple never corrupts the client's internal state.
+- `AcquisitionResult`'s frame, tuple, and dict properties return deep copies,
+  so mutating a returned frame or tuple never corrupts the client's internal
+  state; `receipts` is the exception, returning the stored frozen receipt
+  objects themselves.
 - Pagination cannot detect same-count row substitutions between pages —
   documented as a known limitation, not silently claimed as safe.
 
 ### Tests
 
-`tests/shared/test_alfred.py` is the primary test file. Also exercised
-(directly or via shared fixtures/attrs) by `tests/shared/test_diagnostics.py`,
-`tests/shared/test_evidence_snapshot.py`, `tests/shared/test_scaling.py`,
-`tests/shared/test_csv_snapshots.py`, `tests/shared/test_temporal.py`,
-`tests/shared/test_csv_writes.py`, `tests/shared/test_transformations.py`,
-`tests/shared/test_derived.py`, `tests/shared/test_materialize.py`, and
-`notebook/tests/test_csv_source.py`.
+`tests/shared/test_alfred.py` is the primary test file. Also imported directly
+by `tests/shared/test_temporal.py`, `tests/shared/test_transformations.py`,
+and `tests/shared/test_derived.py`, and reached transitively (through
+`cache.py`/`cache_writer.py`) by `tests/shared/test_csv_snapshots.py`,
+`tests/shared/test_csv_writes.py`, `tests/shared/test_materialize.py`, and
+`notebook/tests/test_csv_source.py`. `tests/shared/test_diagnostics.py`,
+`tests/shared/test_scaling.py`, and `tests/shared/test_evidence_snapshot.py`
+reference the module only to assert it is *not* imported.
 
 ---
 
@@ -334,13 +360,21 @@ fiscal revenue events. It owns the HTTP/rate-limiting/byte-budget mechanics
 and raw-fact extraction, but delegates all quarterly-period selection logic
 (duration filtering, tag priority, accession-as-version) to
 `abacus_core.temporal.fiscal_revenue_events`. It has no hardcoded universe of
-companies, no credential policy of its own, and no fallback behavior — every
-CIK/concept must be explicitly declared by the caller. As noted in
+companies and no fallback behavior — every CIK/concept must be explicitly
+declared by the caller. SEC EDGAR needs no API key; the only identity the
+module owns is the required SEC User-Agent, read from `SEC_USER_AGENT`
+(`EDGAR_USER_AGENT_ENV`) when not injected, and stripped from all persisted
+evidence. As noted in
 [docs/architecture.md](architecture.md#corporate-revenue-is-declared-but-dormant),
 nothing in the active materialization pipeline currently calls this module.
 
 ### Public API
 
+- Module constants and type aliases exported alongside the classes below:
+  `EDGAR_API_ORIGIN`, `EDGAR_COMPANYFACTS_ENDPOINT`, `EDGAR_USER_AGENT_ENV`,
+  `EdgarErrorCode`, `EdgarQualificationStatus`. `EDGAR_DEFAULT_CONCEPTS` (five
+  us-gaap revenue tags) is exported for callers assembling declarations but is
+  never consulted by this module — it is not a fallback.
 - `class EdgarError(ValueError)` — carries a fixed `code: EdgarErrorCode`
   (e.g. `"user_agent_required"`, `"budget_exceeded"`, `"rate_limited"`,
   `"malformed_facts"`, `"no_usable_facts"`). `errors(self) -> list[dict[str,
@@ -386,14 +420,21 @@ nothing in the active materialization pipeline currently calls this module.
   content hash covers raw facts+events (economic identity), so re-fetching
   the same facts from a differently-shaped response yields the same content
   hash but potentially a different artifact hash.
+- `EdgarCsvSnapshot` (frozen dataclass) — the five serialized CSV payloads
+  (`manifest, facts, events, receipts, selection`) plus `snapshot_id` and
+  `economic_content_sha256`, with a `files` property returning the five
+  `(name, bytes)` pairs.
 - `serialize_csv_snapshot(acquisition) -> EdgarCsvSnapshot` — serializes an
   acquisition into five deterministic CSV files (`manifest, facts, events,
   receipts, selection`) with no filesystem paths or live claims embedded.
 - `class EdgarClient`, aliased `CompanyFactsClient` — the acquisition client.
   - `acquire(self, declarations, observation_start, observation_end, *,
-    options=None) -> EdgarAcquisition` — fetches one companyfacts document
-    per declared CIK, extracts configured concepts, and concatenates fiscal
-    revenue events across all declarations. Raises
+    options: EdgarFetchOptions | FetchOptions | None = None) ->
+    EdgarAcquisition` — fetches one companyfacts document per declared CIK,
+    extracts configured concepts, and concatenates fiscal revenue events
+    across all declarations. A shared `abacus_core.types.FetchOptions` is
+    accepted and converted (timeout/retries/page_limit only); any other type
+    raises `EdgarError("configuration")`. Raises
     `EdgarError("no_usable_facts")` if every declaration yields zero
     in-range events. With zero declarations, returns an empty
     `EdgarAcquisition` rather than erroring.
@@ -500,12 +541,17 @@ delegated to `abacus_core.delivery.resource_sha256`.
 ## src/abacus_core/contracts.py
 
 Strict, validation-layer data contracts for two families of envelopes:
-acquisition/archive requests sent to the ALFRED provider, and the four CSV
-row/manifest envelopes that make up a published snapshot (`selection.csv`,
-`manifest.csv`, `observations.csv`, `receipts.csv`). Every envelope validates
-its payload at construction using a private, strict Pydantic model
-(`extra="forbid"`, `strict=True`, `allow_inf_nan=False`, `frozen=True`), then
-exposes only typed read-only properties plus `to_dict()`/`to_json()` — the
+acquisition/archive requests sent to the ALFRED provider, and the three CSV
+row/manifest envelopes for a published snapshot (`manifest.csv`,
+`observations.csv`, `receipts.csv`; the fourth snapshot file,
+`selection.csv`, has no envelope class here — only its column tuple
+`CSV_SELECTION_COLUMNS_V1`). Every envelope validates its payload at
+construction using a private, strict Pydantic model (`extra="forbid"`,
+`strict=True`, `allow_inf_nan=False`, `frozen=True`), then exposes a
+read-only surface: typed properties on the acquisition/archive and manifest
+envelopes, `from_json()`, `to_dict()`/`to_json()`, and per-envelope
+conversions (`CsvObservationV1.to_source()`, `CsvReceiptV1.to_reference()`) —
+the row envelopes expose conversions rather than per-field properties. The
 Pydantic models themselves are never exposed publicly because their raw
 `ValidationError.errors()` output could leak rejected credentials or other
 sensitive input. All public failures collapse into two fixed,
@@ -585,8 +631,10 @@ normalization, event validation, semantic linkage checks, or qualification.
   helpers, so `bool` cannot silently pass as `int` and non-finite floats are
   rejected.
 - `CsvSnapshotManifestV1.to_dict()` uses `by_alias=True` unlike the base
-  envelope's `to_dict()`, because its fields (`observations.csv`,
-  `receipts.csv`) are Python-illegal identifiers stored under a field alias.
+  envelope's `to_dict()`, because its nested `files` model's fields
+  (`observations.csv`, `receipts.csv`) are Python-illegal identifiers stored
+  under field aliases, and `by_alias=True` is what propagates those aliases
+  into the dump.
 
 ### Tests
 
@@ -611,10 +659,11 @@ the object is built rather than three phases downstream. It deliberately does
 not redefine panel construction, fold membership, or wire/CSV formats — those
 belong to `temporal.py`, `timing.py`, and `contracts.py` respectively; this
 module only adds the horizon-aware embargo/purge rules and cross-checks that
-`timing.FoldWindow` deliberately leaves unenforced. Its module docstring
-states it implements invariant items 3, 7, 11, and 12 from the project's
-13-item invariant list; several other invariants are explicitly out of scope
-and enforced elsewhere (item 9 is blocked pending a schema delta). This module
+`timing.FoldWindow` deliberately leaves unenforced. Its module docstring's
+invariant-coverage map marks items 3, 7, and 11 of the project's 13-item
+invariant list as living here; several others are explicitly out of scope and
+enforced elsewhere (item 12 is delegated to `temporal.events_asof`; item 9 is
+blocked pending a schema delta). This module
 is forward-looking infrastructure for a forecasting layer that is not yet
 built on top of the CSV publication described elsewhere in this reference.
 
@@ -643,8 +692,9 @@ built on top of the CSV publication described elsewhere in this reference.
   fold's timezone-naive grid; `estimation_start <= estimation_end`; that the
   estimation window is fully inside `[fold.train_start, fold.train_end]`
   (explicitly documented as leakage otherwise); that any forward-label
-  estimator (`"granger"`, `"correlation"`) declares a `horizon`, and that its
-  estimation window ends no later than `last_label_eligible_origin`; and that
+  estimator (`"granger"`, `"correlation"`) declares a `horizon`; that whenever
+  a `horizon` is declared — by any estimator, not only a forward-label one —
+  the estimation window ends no later than `last_label_eligible_origin`; and that
   no edge (in either direction) matches an entry in `excluded_pairs`, and no
   self-edges exist.
 - `Forecast` (frozen dataclass) — a single scored prediction: `fold, origin,
@@ -703,9 +753,12 @@ It performs no acquisition; validation only checks that the declared registry
 and contract are internally consistent, that referenced evidence text
 actually contains the claimed series ID, and that the closed policy fields
 have not been silently loosened. It supports the legacy
-`abacus-macro-data-contract-v1` envelope, the closed `v2` envelope (adds
+`abacus-macro-data-contract-v1` envelope, the closed `v2` envelope (v1 plus
 `publication_lags` and `construction_overlap_pairs`), and the active closed
-`v3` envelope (adds `source_request` and the source-preview target policy).
+`v3` envelope (v1 plus `source_request`, with the source-preview target
+policy). `v3` is not a superset of `v2`: each schema's field set is matched
+exactly, so a v3 contract carrying `publication_lags` or
+`construction_overlap_pairs` is rejected.
 
 ### Public API
 
@@ -757,7 +810,10 @@ have not been silently loosened. It supports the legacy
 
 ### Tests
 
-`tests/shared/test_series.py`.
+`tests/shared/test_series.py` is the dedicated suite.
+`tests/shared/test_evidence_snapshot.py`, `tests/shared/test_materialize.py`,
+and `tests/shared/test_alfred.py` also import this module, mainly
+`canonical_config_digest` and `validate_series_config`.
 
 ---
 
@@ -783,8 +839,10 @@ fit anything, or infer a purge width from a forecast horizon.
   read-only aliases (`policy_id`, `stage`, `rolling_years`, etc.).
 - `class FoldWindow` — frozen dataclass validated in `__post_init__`:
   train/validation/test/purge/embargo position sets must be pairwise
-  disjoint; train must precede validation (or test if no validation);
-  validation and test positions must be contiguous; the entire gap between
+  disjoint; train must precede validation (or test if no validation); the
+  validation block must end immediately before the test block begins
+  (`validation[-1] + 1 == test[0]`), though neither block's own positions are
+  checked for internal contiguity; the entire gap between
   train and validation/test must equal exactly `purge_positions ∪
   embargo_positions`; `embargo_positions` must be nonempty regardless of
   mode. Derives `train_start/end`, `validation_start/end`, `test_start/end`,
@@ -824,7 +882,8 @@ fit anything, or infer a purge width from a forecast horizon.
 
 ### Tests
 
-`tests/shared/test_timing.py`.
+`tests/shared/test_timing.py`. `tests/shared/test_experiment_contracts.py`
+also imports `abacus_core.timing` to construct real policies and folds.
 
 ---
 
@@ -855,7 +914,8 @@ release, interpolates a target, or restores an old cache.
   value.
 - `select_state_asof(prepared, origin, first=False) -> pd.DataFrame` — fast
   per-origin selection over a frame already run through
-  `validate_tombstone_events`; used externally by `derived.py`.
+  `validate_tombstone_events`. It is importable and is used by `derived.py`,
+  but is deliberately absent from the module's `__all__`.
 - `events_asof(events, origin, first=False, *, sidecar=None,
   include_tombstones=False) -> pd.DataFrame` — selects one available version
   per exact `(series, period_start, period_end)` at `origin`, filtering on
@@ -893,8 +953,8 @@ release, interpolates a target, or restores an old cache.
   - 1` origins earlier for direct multi-horizon forecasting; requires
   `horizon >= 1`.
 - `available_labels(spec, indices, cutoff) -> PositionArray` — filters
-  candidate label positions to those whose `known_at` and (if present)
-  `period_end` are both `<= cutoff`.
+  candidate label positions to those with a finite label whose `known_at` and
+  (if present) `period_end` are both `<= cutoff`.
 - `typed_change(values, kind, periods=1) -> pd.Series[float]` —
   percentage/level change transform for `rate|spread|signed_price` (plain
   diff) or `positive_level` (fractional change); never fills missing months;
@@ -917,7 +977,8 @@ release, interpolates a target, or restores an old cache.
   fewer than `n_lags` values exist (no padding).
 - `fit_positions`, `forecast_ids`, `fit_mase_history` — fold-position and
   MASE-history helpers used by evaluation code; `fit_positions` applies
-  `available_labels` for train, finite-label filtering for test.
+  `available_labels` for the train and val splits, and finite-label filtering
+  alone for test.
 - `causal_node_features(events, origins, names, kinds, frequencies, *,
   sidecar=None) -> FeatureArray` — builds 7 features per node per origin:
   last level, 1-period change, 6-period change, economic age in
@@ -960,12 +1021,14 @@ release, interpolates a target, or restores an old cache.
 
 ### Tests
 
-`tests/shared/test_temporal.py`. `notebook/tests/test_temporal.py` tests a
-separate embedded copy (`notebook/abacus_temporal.py`) loaded via
-`importlib.util`, not this module directly.
-`tests/shared/test_alignment.py`, `tests/shared/test_transformations.py`, and
-`notebook/tests/test_alignment.py` also import `abacus_core.temporal` for
-shared fixtures.
+`tests/shared/test_temporal.py`. `notebook/tests/test_temporal.py` loads
+`notebook/abacus_temporal.py` by path via `importlib.util` rather than
+importing this module directly — but that file is a pure re-export shim, so
+the objects it exercises are this module's own.
+`tests/shared/test_alignment.py`, `tests/shared/test_transformations.py`,
+`tests/shared/test_csv_snapshots.py`, `tests/shared/test_alfred.py`,
+`tests/shared/test_derived.py`, and `notebook/tests/test_alignment.py` also
+import `abacus_core.temporal`.
 
 ---
 
@@ -1009,8 +1072,10 @@ fills, imputes, or uses a later release to repair an earlier origin.
   `cross_month_week` policy (`exclude`, `point_date`, or `end_date`); there
   is no implicit default.
 - A monthly source with more than one candidate event for one origin is an
-  error, not a silent pick of the latest — contrast with quarterly/weekly,
-  which explicitly sort and take the latest.
+  error, not a silent pick of the latest — contrast with quarterly, which
+  sorts and takes the latest, and daily/weekly, which sort and then either
+  take the latest (`mode="last"`) or aggregate every matching row
+  (`mode="mean"`/`"sum"`).
 - The result frame's `coverage` field is always the fixed string
   `"observed_count_and_span_not_assumed_completeness"` — an observed span or
   count is never presented as proof of calendar completeness.
@@ -1061,8 +1126,10 @@ tested but not currently exercised by the published CSV.
   calendar-month bounds implied by `period_start`; otherwise the internal
   monthly-events builder raises — a mis-declared interval is rejected rather
   than coerced.
-- Two events cannot claim the same calendar month, and no two events can
-  share the same `(period_start, period_end)` identity — both raise.
+- Two events cannot claim the same calendar month — that check raises first,
+  which also makes a duplicate `(period_start, period_end)` identity
+  impossible. A second duplicate-identity guard exists in the source but is
+  unreachable behind the month check.
 - Lagged output is marked `missing_reason="missing_denominator"` if no exact
   `lag`-months-prior event exists, `"nonpositive_denominator"` if it exists
   but is `<= 0`, and `"nonpositive_numerator"` if the numerator itself is
@@ -1089,10 +1156,10 @@ supplied explicitly as a list/tuple of row positions — there is no "first N
 rows" or `train_end` convention — and a fitted scaler's parameters are then
 immutable and reusable to transform arbitrary requested rows. The module
 contains no notion of labels, folds, models, rolling windows, or data
-acquisition; it is a standalone numeric contract. Like `scaling.py`'s
-downstream consumers in the (not-yet-built) forecasting layer, this module is
-implemented and tested ahead of use — the CSV publication does not scale any
-feature.
+acquisition; it is a standalone numeric contract. It is implemented and
+tested ahead of use: nothing in `src/abacus_core/` imports it — its only
+non-test consumer is the notebook shim `notebook/abacus_scaling.py` — and the
+CSV publication path does not scale any feature.
 
 ### Public API
 
@@ -1166,9 +1233,11 @@ that define the three canonical identities
 [docs/data-pipeline.md](data-pipeline.md) describes ("economic content,"
 "acquisition artifact," "run identity"); these are consumed by `cache.py` to
 verify a replayed snapshot and by `cache_writer.py` to compute one at publish
-time. Neither group performs storage I/O, network access, or model fitting;
-both groups explicitly state that CSV consistency or a locally verified body
-does not by itself establish authenticity or qualification.
+time. Neither group performs storage I/O, network access, or model fitting.
+The legacy group's docstring states it neither validates finite events nor
+certifies a provenance policy; the V1 group's states that its carrier scalar
+checks do not by themselves establish normalized raw/event linkage, page
+completeness, payload-to-row equality, qualification, or a fit.
 
 ### Public API
 
@@ -1182,8 +1251,11 @@ does not by itself establish authenticity or qualification.
   supplied.
 - `capture_edges(edges, fold, graph_mode, node_names) -> EdgeCapture` —
   captures a supplied relation graph as sorted integer `(source, target,
-  relation)` triples plus per-relation counts and a `topology_hash`; records
-  in `topology_scope` whether the graph was "supplied" or "learned."
+  relation)` triples plus per-relation counts and a `topology_hash`; records a
+  `topology_scope` sentence chosen by `graph_mode` — `"supplied relation
+  graph; learned adjacency varies by forward pass"` when `graph_mode ==
+  "learned"`, otherwise `"graph supplied to training; layer self-loops are
+  implicit"`.
 - Frozen V1 dataclasses: `SourceObservationV1`, `SourceMetadataV1` (with a
   `from_declaration` classmethod), `SourceIdentityV1` (the fixed ALFRED
   provider/endpoint/units/archive-mode tuple), `ReceiptReferenceV1`,
@@ -1202,7 +1274,9 @@ does not by itself establish authenticity or qualification.
 - `acquisition_artifact_projection_v1(artifact) -> dict[str, JSONValue]` /
   `acquisition_artifact_sha256_v1(artifact) -> str` — the "acquisition
   artifact" identity: validates `receipt_id == f"{series}:{role}:{page}"`,
-  exactly one metadata receipt (page 0) per series, and orders receipts by
+  receipt-id uniqueness, and that any `metadata`-role receipt is page 0 — at
+  *most* one per series; requiring one to be present is `cache.py`'s
+  `_validate_receipts`, not this projection. Orders receipts by
   `(request series order, role, page_index)`.
 - `derivation_identity_projection_v1(identity) -> dict[str, JSONValue]` /
   `derivation_identity_sha256_v1(identity) -> str` — the "run identity":
@@ -1224,26 +1298,33 @@ does not by itself establish authenticity or qualification.
   output-type/units/archive-mode/value-semantics tuple — any other source
   identity is rejected. Receipt `status_code`, if present, must be in
   `[200, 300)`.
-- A recursive scan of every string and dict key for credential-shaped
-  substrings (`api_key`, `token`, `authorization`, `password`, `secret`,
-  `cookie`, or an embedded basic-auth `user:pass@` URL) runs at
-  `ReceiptReferenceV1` construction time, so a credential can never be
-  stored in a receipt reference in the first place.
-- All V1 dataclasses are `frozen, slots=True`. `DerivationIdentityV1` only
-  records the four upstream content hashes plus code/environment/config
-  digests — it computes nothing and never references a fit.
+- A recursive scan over both `request` and `payload` runs at
+  `ReceiptReferenceV1` construction time. Strings are matched against a regex
+  for `api_key`/`token`/`access_token`/`authorization`/`password`/`secret`
+  *followed by* `:` or `=`, or an embedded basic-auth `user:pass@` URL. Dict
+  keys are normalized to letters only and rejected on exact match against
+  `{apikey, authorization, proxyauthorization, token, accesstoken, password,
+  secret, cookie, setcookie, headers, requestheaders}`. The module states
+  this is a shape check on already-sanitized evidence, not a guarantee — its
+  own docstring notes it cannot detect an unknown secret embedded in prose.
+- All V1 dataclasses are `frozen, slots=True`. `DerivationIdentityV1` records
+  five upstream content digests (`economic_content`, `transform`, `target`,
+  `timing`, `source_policy`), the ordered panel and UTC origins, and four
+  environment digests (`config`, `resource`, `code`, `environment`) — it
+  computes nothing and never references a fit.
 
 ### Tests
 
 `tests/shared/test_provenance.py` covers only the legacy group (its imports
 are `PanelData, canonical_hash, capture_edges, capture_panel`; none of its
 tests reference the V1 dataclasses or any `*_sha256_v1`/`*_projection_v1`
-function by name). The V1 identity functions have no dedicated unit-test
-file — they are exercised indirectly through `tests/shared/test_csv_snapshots.py`
-(which imports `EconomicContentV1` and `ReceiptReferenceV1` directly) and
-`tests/shared/test_csv_writes.py`, both of which drive the V1 hash functions
-transitively via `SnapshotStore.read` and `serialize_acquisition` round trips
-rather than calling them directly.
+function by name). The V1 identity functions are unit-tested in
+`tests/shared/test_csv_contracts.py`, which imports the V1 dataclasses and
+every projection/hash function directly and is the only file in the suite
+that calls them by name. `tests/shared/test_csv_snapshots.py` (which imports
+`EconomicContentV1` and `ReceiptReferenceV1`) and
+`tests/shared/test_csv_writes.py` additionally drive them transitively, via
+`SnapshotStore.read` and `serialize_acquisition` round trips.
 
 ---
 
@@ -1256,8 +1337,9 @@ transport, and no writer of its own; its only job is to walk the on-disk
 verify that the bytes on disk match the manifest's own commitments and the
 three canonical identities described in
 [docs/data-pipeline.md](data-pipeline.md), and hand back a detached,
-immutable `Snapshot`. An absent purpose directory is the only case that
-returns `SnapshotAbsent`; every other invalid state raises `SnapshotError`.
+immutable `Snapshot`. An absent — or literally empty — purpose directory is
+the only case that returns `SnapshotAbsent`; every other invalid state raises
+`SnapshotError`.
 
 ### Public API
 
@@ -1350,7 +1432,9 @@ returns `SnapshotAbsent`; every other invalid state raises `SnapshotError`.
 actually exercises `cache.py` — it imports `ReadLimits, Snapshot,
 SnapshotAbsent, SnapshotError, SnapshotExpectations, SnapshotStore` directly.
 There is no standalone `test_cache.py`. `tests/shared/test_csv_writes.py`
-also imports the same symbols but only to read back snapshots it has just
+also imports `ReadLimits, Snapshot, SnapshotAbsent, SnapshotError,
+SnapshotStore` (all but `SnapshotExpectations`, which it uses only inside an
+embedded subprocess script), but only to read back snapshots it has just
 written via `cache_writer.py`, borrowing its fixtures from
 `test_csv_snapshots.py`.
 
@@ -1413,8 +1497,9 @@ cleanup or retry.
   only `darwin`/`linux` are supported.
 - Directory publication uses the platform's atomic no-replace rename —
   `renameatx_np` (macOS) or `renameat2` (Linux) — specifically because plain
-  POSIX `rename` can silently overwrite an existing empty directory, and the
-  module docstring states there is "no safe fallback."
+  POSIX `rename` can silently overwrite an existing empty directory. The
+  installing helper's own comment states there is "no safe fallback"; the
+  module docstring adds that unsupported systems fail explicitly.
 - The lock file itself must be a regular file with `st_nlink == 1` and zero
   size at open time; every lease operation re-verifies that the currently
   held file descriptor still points at the same `(dev, ino, nlink)` as the
@@ -1425,10 +1510,11 @@ cleanup or retry.
 - Bodies (raw HTTP payloads) are hard-linked from the pending stage into the
   shared `_raw/alfred/` store rather than copied; if a digest path already
   exists, its bytes must match exactly or `IMMUTABLE_CONFLICT` is raised.
-- A redaction pass rejects any string in receipt request/payload metadata
-  that looks like a local filesystem path (`^/`, `file://`, a Windows drive
-  letter, or `/Users|/home|/private|/tmp`) — layered on top of
-  `provenance.py`'s credential-shape checks.
+- A rejection pass — explicitly not a redaction; original bytes are never
+  rewritten — refuses any string in receipt request/payload metadata that
+  looks like a local filesystem path (`^/`, `file://`, a Windows drive
+  letter, or `/Users/`, `/home/`, `/private/`, `/tmp/` with the trailing
+  slash), layered on top of `provenance.py`'s credential-shape checks.
 - Publication re-verifies its own staged output before installing it: it
   constructs a fresh `SnapshotStore` over the staged path and calls `.read()`
   on it before the atomic rename.
@@ -1464,8 +1550,11 @@ policy, environment, snapshot bytes) has changed since the last check.
 
 ### Public API
 
-- `class MaterializationError(ValueError)` — the single error type raised
-  for every unmet contract in this module.
+- `class MaterializationError(ValueError)` — the error type for this module's
+  own contract failures. Note that `derived.PipelineEqualityError` and other
+  `derived.DerivedError` subclasses raised during pipeline-equality
+  verification are deliberately not wrapped and propagate to the caller as
+  `derived.*` errors.
 - `class MaterializationResult` — frozen dataclass: `output_root: Path,
   events: derived.MasterArtifact, features: derived.MasterArtifact,
   reused: bool = False`; `event_paths`/`feature_paths` properties join the
@@ -1526,8 +1615,11 @@ policy, environment, snapshot bytes) has changed since the last check.
 - The internal recheck routine re-verifies code/config/policy/environment
   digests and the snapshot's on-disk byte commitments via
   `SnapshotStore.verify_bytes` — without a second full `Snapshot` replay —
-  and runs three times along the write path: before trusting a "complete"
-  reuse, before building, and immediately before the atomic swap.
+  and runs three times inside `materialize()`: after loading and
+  pipeline-verifying a "complete" reuse and immediately before returning
+  `reused=True`; after building both masters and before staging; and after
+  re-verifying the staged copy, immediately before the atomic swap.
+  `load_published_features()` runs it once more as its own final step.
 - Published artifacts must be nonfixture, `development_status ==
   "provisional_development"`, and `training_approved is False`, or the
   publication guard raises — blocks accidentally publishing a fixture or an
@@ -1541,11 +1633,10 @@ Invocation: `python -m abacus_core.materialize --project-root PATH
 - `--project-root` (required, `Path`) — the project tree containing `src/`,
   `config/`, `resources/`, and `data/`.
 - `--data-root` (optional, `Path`) — defaults to `<project_root>/data`.
-- `--output-root` (optional, `Path`) — defaults to
-  `<project_root>/data/derived`, except when the active
-  `config/feature_policy.json` is the source-preview schema and no explicit
-  `--output-root` was given, in which case it defaults to
-  `<data_root>/derived-v5` instead.
+- `--output-root` (optional, `Path`) — defaults to `<data_root>/derived`,
+  except when the active `config/feature_policy.json` carries the
+  source-preview schema id and no explicit `--output-root` was given, in
+  which case it defaults to `<data_root>/derived-v5` instead.
 - `--check` (flag, default `False`) — when set, calls
   `load_published_features(...)` instead of `materialize(...)`: this is
   purely a verification run over an already-published pair (load, re-derive,
@@ -1649,9 +1740,11 @@ be used to build a `RunRecordV1` via `record_feature_consumption`.
 - `class FeatureSeriesPolicyV1` / `FeaturePolicyV1` — typed per-series and
   whole-policy source-preview configuration, as consumed from
   `config/feature_policy.json`'s `feature_policy` block.
-- `class MasterDerivationIdentityV1` — `dataset, source_snapshots,
+- `class MasterDerivationIdentityV1` — `schema_id` (pinned to
+  `"abacus-master-derivation-identity-v1"`), `dataset, source_snapshots,
   policy_id, policy_sha256, config_sha256, code_sha256,
-  environment_sha256`.
+  environment_sha256`; a validator rejects duplicate `(source, snapshot_id)`
+  pairs.
 - `class ColumnSpecV1` — `name, kind: ColumnKind`.
 - `class CoverageRecordV1` — `series, metric, total_rows, available_rows,
   missing_rows`, with `available_rows + missing_rows == total_rows` enforced.
@@ -1752,11 +1845,14 @@ be used to build a `RunRecordV1` via `record_feature_consumption`.
 
 ### Tests
 
-`tests/shared/test_materialize.py` is the test file covering this
-module — it imports `DerivedIntegrityError` and `feature_csv_name` directly
-and contains three test classes (`MaterializeTests`, `RecheckByDigestTests`,
-`SnapshotPassThroughTests`; 518 lines total). No other file under
-`tests/shared/` imports from `abacus_core.derived`.
+`tests/shared/test_derived.py` is the dedicated test file — 819 lines, 18
+test functions across `PolicyAndEventTests`, `FeatureDerivationTests`,
+`StrictLoadingTests`, and `SharedStateValidationTest` — and it imports
+`abacus_core.derived` wholesale. `tests/shared/test_materialize.py`
+additionally imports `DerivedIntegrityError` and `feature_csv_name` directly
+while exercising the publication path (three test classes:
+`MaterializeTests`, `RecheckByDigestTests`, `SnapshotPassThroughTests`; 518
+lines).
 
 ---
 
@@ -1771,9 +1867,12 @@ using only the Python standard library, independent of the rest of
 `abacus_core`.
 
 The first responsibility is defining a fixed inventory (`SOURCE_PATHS`,
-`RESOURCE_PATHS`, `INVENTORY`) — 29 source files (mostly
-`src/abacus_core/*.py` and `notebook/abacus_*.py` wrapper modules) plus 5
-resource files (contract configs and evidence excerpts) — and a triple-identity
+`RESOURCE_PATHS`, `INVENTORY`) — 31 source files (18 under
+`src/abacus_core/`, which notably excludes `derived.py`, `materialize.py`,
+`edgar.py`, `experiment_contracts.py`, and `source_resources.py`; 9
+`notebook/abacus_*.py` wrapper modules; plus `pyproject.toml` and the three
+`requirements-*` files) plus 5 resource files (contract configs and evidence
+excerpts) — and a triple-identity
 commitment scheme built from domain-separated, length-framed SHA-256 hashes: a
 `source_sha256` over source file bytes, a `resource_sha256` over resource file
 bytes (also independently exposed via `resource_sha256()`), and an
@@ -1898,8 +1997,9 @@ operation.
   subsequent read-back/fsync could not confirm it — callers are told
   explicitly to reread rather than assume the original file is intact.
 - `DeliverySession` permits loading only once per process lifetime for a
-  given delivery/module set; any previously-imported `abacus_core*`-named
-  module already in `sys.modules` at first load time forces
+  given delivery/module set; any module already in `sys.modules` at first
+  load time whose name is `abacus_core`, starts with `abacus_core.`, or
+  matches one of the nine `notebook/abacus_*.py` wrapper module stems forces
   `RESTART_REQUIRED`.
 
 ### Tests
@@ -2015,9 +2115,10 @@ current `abacus_core` calling convention.
 
 ### Public API
 
-- `_read_fred_key() -> str` — returns the FRED API key, trying
-  `google.colab.userdata.get("FRED_API_KEY")` first, then
-  `os.environ["FRED_API_KEY"]`; raises `RuntimeError` if neither yields a
+- `_read_fred_key() -> str` — returns the FRED API key, first importing
+  `google.colab.userdata` and calling its `get("FRED_API_KEY")` (any
+  exception from that path is swallowed), then falling back to
+  `os.environ.get("FRED_API_KEY")`; raises `RuntimeError` if neither yields a
   key.
 - `acquire_csv_if_absent(store, expectations, *, client_factory,
   source_code_sha256, snapshot_id=None) -> Snapshot` — explicit "read, and
@@ -2026,7 +2127,7 @@ current `abacus_core` calling convention.
   store.
 - `build_macro_frame(series_ids, start, end, as_of=None, *,
   declarations=None, transport=None, timeout=..., retries=..., page_limit=...)
-  -> pd.DataFrame` — thin wrapper over `abacus_core.build_macro_frame`,
+  -> pd.DataFrame` — thin wrapper over `abacus_core.alfred.build_macro_frame`,
   injecting `_read_fred_key` as the `key_provider`.
 - `load_series_config(project_root=None) -> tuple[SeriesRegistry,
   SeriesContract]` — delegates to `abacus_series.load_series_config`.
@@ -2042,7 +2143,10 @@ current `abacus_core` calling convention.
 `notebook/tests/test_csv_source.py` (imports `AlfredClient` from
 `abacus_alfred`, asserts `adapter.__file__` resolves to
 `notebook/abacus_alfred.py`, and exercises `acquire_csv_if_absent` through
-many scenario tests).
+many scenario tests). Also `tests/shared/test_alfred.py`, whose
+`test_notebook_key_convention_uses_only_injected_colab_and_environment`
+imports `abacus_alfred` and drives `_read_fred_key` through both the Colab
+and environment branches.
 
 ## notebook/abacus_alignment.py
 
@@ -2076,12 +2180,15 @@ wired into `notebook/Abacus_Unified_STGNN_FINAL.ipynb`.
 
 ### Public API
 
-- `baseline_design(dataset) -> np.ndarray` — flattens each dataset item's
-  model window plus auxiliary features into one row per sample.
-- `baseline_settings(seed) -> dict` — returns the frozen SARIMA and XGBoost
+Unlike every other module in this reference, this file carries no type
+annotations at all; the return shapes below are described, not declared.
+
+- `baseline_design(dataset)` — flattens each dataset item's model window plus
+  auxiliary features into one row per sample.
+- `baseline_settings(seed)` — returns the frozen SARIMA and XGBoost
   hyperparameter dicts, with `random_state=seed` for XGBoost.
-- `development_baselines(data, fold, spec, datasets, seed) -> tuple[dict,
-  dict]` — fits both baselines against the common train/test split for one
+- `development_baselines(data, fold, spec, datasets, seed)` — fits both
+  baselines against the common train/test split for one
   fold, returning `(predictions, status_output)` dictionaries keyed by
   baseline name; each status entry records fit hashes, convergence/
   dependency/short-sample failure reasons, and per-origin SARIMA rolling-
@@ -2093,7 +2200,9 @@ wired into `notebook/Abacus_Unified_STGNN_FINAL.ipynb`.
 
 ### Tests
 
-None found in `notebook/tests/`.
+None anywhere in the repository. The only references to `abacus_baselines`
+outside this document are the blocked-import sets in
+`tests/shared/test_alfred.py` and `notebook/tests/test_alfred.py`.
 
 ## notebook/abacus_diagnostics.py
 
@@ -2103,7 +2212,10 @@ logic.
 
 ### Tests
 
-None found in `notebook/tests/`.
+None in `notebook/tests/`. Exercised by `tests/shared/test_diagnostics.py`
+(`WrapperAndImportTests`), which imports `abacus_diagnostics` and asserts each
+re-exported object is the same object as in `abacus_core.diagnostics`, plus a
+subprocess import-guard test.
 
 ## notebook/abacus_provenance.py
 
@@ -2112,7 +2224,10 @@ Pure compatibility re-export of `canonical_hash`, `capture_panel`,
 
 ### Tests
 
-None found in `notebook/tests/`.
+None in `notebook/tests/`. Exercised by `tests/shared/test_provenance.py`
+(`ImportCompatibilityTests`), which loads `notebook/abacus_provenance.py` by
+path and checks `__all__`, object identity, and parameter names for all three
+re-exports.
 
 ## notebook/abacus_scaling.py
 
@@ -2124,7 +2239,9 @@ Pure compatibility re-export of `ChannelKind`, `ChannelPolicy`,
 
 ### Tests
 
-None found in `notebook/tests/`.
+None in `notebook/tests/`. Exercised by `tests/shared/test_scaling.py`
+(`WrapperAndImportTests`), which imports `abacus_scaling` and asserts
+`__all__` equality and per-name object identity against `abacus_core.scaling`.
 
 ## notebook/abacus_series.py
 
@@ -2156,7 +2273,10 @@ and the canonical config digest.
 `notebook/tests/test_series_config.py` (imports `SeriesConfigError,
 canonical_config_digest, load_series_config` from `abacus_series`).
 `notebook/tests/test_alfred.py` also imports `load_series_config` from
-`abacus_series` for its own fixture setup.
+`abacus_series` for its own fixture setup. `tests/shared/test_series.py`'s
+`test_legacy_wrapper_uses_canonical_functions_error_class_and_default_root`
+loads this file by path and is the only test of the default-root fallback
+described above.
 
 ## notebook/abacus_temporal.py
 
@@ -2172,10 +2292,11 @@ forecast_ids, fit_mase_history, causal_node_features`. No logic of its own.
 
 ### Tests
 
-`notebook/tests/test_temporal.py` loads the module directly by path via
-`importlib.util`, exercising this embedded copy specifically.
-`notebook/tests/test_alfred.py` also imports several names from
-`abacus_temporal` for its own fixtures.
+`notebook/tests/test_temporal.py` loads this file directly by path via
+`importlib.util` and calls the re-exported functions — so it verifies the
+shim resolves, but the behavior it exercises is `abacus_core.temporal`'s, not
+a separate copy. `notebook/tests/test_alfred.py` also imports several names
+from `abacus_temporal` for its own fixtures.
 
 ## notebook/abacus_timing.py
 
@@ -2185,7 +2306,10 @@ build_monthly_folds, eligible_label_positions` from `abacus_core.timing`.
 
 ### Tests
 
-None found in `notebook/tests/`.
+None in `notebook/tests/`. Exercised by `tests/shared/test_timing.py`, which
+loads this file by path twice — once plainly and once under an
+import/network guard — and asserts `__all__` parity and per-name identity
+against `abacus_core.timing`.
 
 ## notebook/abacus_transformations.py
 
@@ -2197,7 +2321,10 @@ cpi_outputs, transform_cpi, transform_monthly` from
 
 ### Tests
 
-None found in `notebook/tests/`.
+None in `notebook/tests/`. Exercised by
+`tests/shared/test_transformations.py` (`WrapperTests`), which imports
+`abacus_transformations` and asserts object identity and `__all__` parity
+against `abacus_core.transformations`.
 
 ## notebook/\_snapshot_evidence.py
 
@@ -2253,9 +2380,14 @@ fit for use.
   complete identical set already exists, it verifies and returns without
   writing; on any failure partway through, it removes only the files this
   call itself created, leaving concurrent edits or restarts untouched.
-- `main() -> None` — CLI entry point (`python -m notebook._snapshot_evidence
-  {write|check} --source-root ... --resource-root ...`) used by the shared
-  test suite and/or CI to write or check the evidence snapshot.
+- `main() -> None` — CLI entry point (`python notebook/_snapshot_evidence.py
+  {write|check} --source-root ... --resource-root ...`) for writing or
+  checking the evidence snapshot by hand. No test, CI workflow, or script in
+  this repository invokes it — `tests/shared/test_evidence_snapshot.py` calls
+  `capture_snapshot`/`recheck_snapshot`/`publish_snapshot` directly. Note
+  that `notebook/` has no `__init__.py`, so the `python -m
+  notebook._snapshot_evidence` form works only when no installed package
+  named `notebook` shadows the directory.
 
 ### Tests
 
@@ -2314,12 +2446,14 @@ training, parameter fitting, or forecast generation. There is no train/test
 split, no model object instantiated or fit, no forecast output, and no
 import of `abacus_baselines`, `xgboost`, `statsmodels.tsa.statespace`, or any
 graph/ST-GNN code. The notebook's own markdown cell and
-`notebook/tests/test_starter_notebook.py` (which asserts the exported
-script's stdout, shape `(432, 464)`, and the exact
-`adfuller`/`kpss`/`plt.plot` cell contents) both treat the ADF/KPSS/plot
-cells as fixed, non-training diagnostics. So `docs/data-pipeline.md`'s
-phrasing that the notebook "reads only the committed feature CSV... and
-displays its head and tail" is an understatement of what it displays (it
+`notebook/tests/test_starter_notebook.py` (which asserts the exported script
+matches a fresh `nbconvert` export of the `.ipynb`, the script's stdout,
+shape `(432, 464)`, and that some code cell contains
+`adfuller`+`kpss`+`CPIAUCNS__level__value` while another contains `plt.plot`
+on that column) both treat the ADF/KPSS/plot cells as fixed, non-training
+diagnostics. So `docs/data-pipeline.md`'s phrasing that the notebook "only
+reads the feature CSV with pandas into `master_features_df` and displays its
+head and tail" is an understatement of what it displays (it
 also computes diagnostics and plots) but not of what it does
 structurally — there is exactly one data-loading step and no acquisition,
 materialization, training, or forecast code path.
@@ -2370,3 +2504,11 @@ does hash/identity verification at load time — a stronger guarantee than the
 plain `pandas.read_csv` in `Abacus_Unified_STGNN_FINAL.py`. It performs no
 transformation, alignment, fit, or forecasting, consistent with its own
 markdown claim.
+
+### Tests
+
+None. Unlike `Abacus_Unified_STGNN_FINAL.py`, this export is not executed by
+any test and is not covered by the CI notebook/export parity gate
+(`.github/workflows/csv-quality.yml` checks only
+`Abacus_Unified_STGNN_FINAL`), so drift between
+`load_published_data.ipynb` and this export would go undetected.

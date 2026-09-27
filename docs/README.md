@@ -10,9 +10,9 @@ together, then go deeper on whichever part you're changing.
   single source of declared scope, and a data-flow diagram from ALFRED
   acquisition through CSV publication to the notebook and the CI gate.
 - **[module-reference.md](module-reference.md)** — per-module reference for
-  every file in `src/abacus_core/` and every `notebook/abacus_*.py`
-  compatibility module: purpose, public API with signatures, invariants, and
-  which test file actually covers it.
+  all 22 Python modules in `src/abacus_core/` and all ten
+  `notebook/abacus_*.py` modules: purpose, public API with signatures,
+  invariants, and which test file actually covers it.
 - **[data-contracts.md](data-contracts.md)** — the four `config/*.json`
   contracts, the manifest field reference, the 33-channel source inventory
   and its exclusion rules, what `ci/check_csv_quality.py` enforces, and what
