@@ -102,6 +102,12 @@ Read this before making changes.
   sentence case; if the PR covers only part of the task, keep the prefix and
   describe the part instead. Work with no task behind it (tooling, docs, repo
   chores) uses the scoped form below.
+- **A PR spanning a whole step uses `Step N.N:` instead**, as in `Step 2.1:`
+  and `Step 2.3:`. Do not reach for a cycle label (`C3:`) — cycles are a
+  scheduling axis, not a work identifier, and a reader cannot map `C3` to
+  anything without the spreadsheet. When a PR covers a step, name every issue
+  it closes in the body; the title states the scope and the keywords do the
+  linking.
 - **Non-issue titles are `<type>(<Scope>): <Title Case Summary>`.** The type
   tag is lowercase, the scope sits in parentheses and is capitalized as the
   thing it names, and the summary is in title case with no trailing period.
