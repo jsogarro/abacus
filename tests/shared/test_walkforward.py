@@ -359,6 +359,48 @@ class LoopContractTests(unittest.TestCase):
         self.assertEqual(len(run.forecasts), sum(len(f.test_origins) for f in folds))
         self.assertTrue(all(len(r.edges.edges) == 0 for r in run.results))
 
+    def test_the_graph_reaches_the_forecaster(self) -> None:
+        """The loop must pass the EdgeSet through, not drop it.
+
+        At MockEdgeEstimator's default density most folds draw an empty graph —
+        0, 1, 0 and 2 edges on the first four — so `graph_term` is zero almost
+        everywhere and a loop that handed `None` to the forecaster instead of the
+        estimated EdgeSet would satisfy every other test in this file. This runs
+        at a density that produces edges on every fold and requires the result to
+        differ from the Arm 5 run.
+
+        The non-emptiness assertion is not decoration: if the fixture ever
+        degenerates to empty graphs, the comparison below becomes vacuous and
+        this test would pass while proving nothing.
+        """
+        folds = blueprint_folds(HORIZON)[:4]
+        data = fold_data(folds)
+
+        with_graph = run_walk_forward(
+            folds, SERIES, data,
+            estimator_factory=lambda: MockEdgeEstimator(density=0.7),
+            forecaster_factory=lambda: MockSTGNN(horizon=HORIZON, graph_sensitivity=0.9),
+        )
+        for result in with_graph.results:
+            self.assertGreater(len(result.edges.edges), 0,
+                               "fixture degenerated: an empty graph makes this test vacuous")
+
+        no_graph = run_walk_forward(
+            folds, SERIES, data,
+            estimator_factory=MockNoGraphEstimator,
+            forecaster_factory=lambda: MockSTGNN(horizon=HORIZON, graph_sensitivity=0.9),
+        )
+        self.assertEqual(len(with_graph.forecasts), len(no_graph.forecasts))
+        self.assertNotEqual(with_graph.digest(), no_graph.digest())
+        # Every fold's graph is non-empty, so every fold's forecasts must move.
+        for graphed, ungraphed in zip(with_graph.results, no_graph.results):
+            self.assertNotEqual(
+                [f.value for f in graphed.forecasts],
+                [f.value for f in ungraphed.forecasts],
+                f"fold {graphed.fold_id} produced identical forecasts with and "
+                f"without a {len(graphed.edges.edges)}-edge graph",
+            )
+
     def test_edges_are_estimated_once_per_fold(self) -> None:
         folds = blueprint_folds(HORIZON)[:3]
         run = run_walk_forward(
