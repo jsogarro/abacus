@@ -67,6 +67,43 @@ class ObservationWindowTests(unittest.TestCase):
         self.assertEqual(history[-1], float(list(fold.month_ends).index(origin)))
 
 
+    def test_a_short_series_that_still_covers_the_origin_is_accepted(self) -> None:
+        """A series starting late is legitimate; only failing to reach the origin is not."""
+        fold = blueprint_folds(6)[0]
+        origin = fold.test_origins[0]
+        required = sum(1 for end in fold.month_ends if end <= pd.Timestamp(origin))
+        values = [1.0] * required          # exactly reaches the origin, shorter than the grid
+        self.assertLess(len(values), len(fold.month_ends))
+        self.assertEqual(len(observed(fold, values, origin)), required)
+
+    def test_values_that_stop_before_the_origin_are_refused(self) -> None:
+        """Otherwise a stale last observation is returned with no signal."""
+        fold = blueprint_folds(6)[0]
+        origin = fold.test_origins[0]
+        required = sum(1 for end in fold.month_ends if end <= pd.Timestamp(origin))
+        with self.assertRaisesRegex(ValueError, "stops before the origin"):
+            observed(fold, [1.0] * (required - 1), origin)
+
+    def test_a_ten_element_series_against_a_432_month_grid_is_refused(self) -> None:
+        """The case from review: 10 values, 432-month grid, previously silent."""
+        fold = blueprint_folds(6)[0]
+        self.assertEqual(len(fold.month_ends), 432)
+        with self.assertRaises(ValueError):
+            observed(fold, [1.0] * 10, fold.test_origins[0])
+
+    def test_empty_values_are_refused(self) -> None:
+        fold = blueprint_folds(6)[0]
+        with self.assertRaisesRegex(ValueError, "at least one value"):
+            observed(fold, [], fold.test_origins[0])
+
+    def test_an_origin_before_the_series_starts_is_refused(self) -> None:
+        """Distinct from stopping short: nothing in the grid is at or before the origin."""
+        fold = blueprint_folds(6)[0]
+        early = fold.month_ends[0] - pd.offsets.MonthEnd(1)
+        with self.assertRaisesRegex(ValueError, "does not reach this origin"):
+            observed(fold, [1.0] * 10, early)
+
+
 class RandomWalkTests(unittest.TestCase):
     """Invariant 1: this double IS the MASE denominator and must score 1.000."""
 
@@ -178,7 +215,12 @@ class LeakTests(unittest.TestCase):
         for horizon in BLUEPRINT_LABELS:
             with self.subTest(horizon=horizon):
                 fold = blueprint_folds(horizon)[0]
-                with self.assertRaisesRegex(ContractViolation, "leakage"):
+                # "leakage" alone cannot tell the two bounds apart: both messages
+                # end with it, and this double trips both. Match the training-window
+                # wording so the test fails if that specific check is disarmed.
+                with self.assertRaisesRegex(
+                    ContractViolation, "not inside the training window"
+                ):
                     MockTestBlockLeakEstimator().estimate(fold, SERIES)
 
     def test_label_window_running_past_the_training_block_raises(self) -> None:
@@ -190,7 +232,9 @@ class LeakTests(unittest.TestCase):
         """The second is legal on a blueprint fold; only the first is unconditional."""
         blueprint = blueprint_folds(6)[0]
         MockLabelWindowLeakEstimator(horizon=6).estimate(blueprint, SERIES)
-        with self.assertRaisesRegex(ContractViolation, "leakage"):
+        with self.assertRaisesRegex(
+            ContractViolation, "not inside the training window"
+        ):
             MockTestBlockLeakEstimator().estimate(blueprint, SERIES)
 
 

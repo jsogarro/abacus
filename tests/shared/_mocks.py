@@ -110,8 +110,31 @@ def observed(fold: FoldWindow, values: Sequence[float], origin: pd.Timestamp) ->
 
     ``values`` is positional against ``fold.month_ends``, so this is the one place
     that turns a date into a slice. A double that reached past it would be peeking.
+
+    A shorter-than-grid series is legitimate — a series that starts late simply has
+    fewer values — so this does not require equal lengths. What it does require is
+    that the values reach the requested origin. Without that, a prefix ending before
+    the origin returns a stale last observation and the caller gets a number with no
+    signal that the history never arrived: the random walk would forecast that stale
+    value, and MockSTGNN would build a persistence term from it.
     """
     cutoff = pd.Timestamp(origin)
+    if not values:
+        raise ValueError("observed() needs at least one value; got an empty series")
+    covered = sum(1 for position in range(min(len(values), len(fold.month_ends)))
+                  if fold.month_ends[position] <= cutoff)
+    if covered == 0:
+        raise ValueError(
+            f"observed() was asked for origin {cutoff.date()} but the values start "
+            f"after it; the series does not reach this origin"
+        )
+    required = sum(1 for end in fold.month_ends if end <= cutoff)
+    if len(values) < required:
+        raise ValueError(
+            f"observed() was asked for origin {cutoff.date()}, which is month "
+            f"{required} of this fold's grid, but only {len(values)} values were "
+            f"supplied; the series stops before the origin"
+        )
     return [value for position, value in enumerate(values)
             if position < len(fold.month_ends) and fold.month_ends[position] <= cutoff]
 
@@ -150,8 +173,13 @@ class MockEdgeEstimator:
                 if draw < self.density:
                     edges.append((source, target))
                     p_value[(source, target)] = draw * 0.05
-        # Reads only what this fold's own labels are realized within. A leak in the
-        # caller shows up here as a ContractViolation.
+        # This estimator does not read `data` at all — none of the four here do.
+        # The parameter exists to satisfy the EdgeEstimator interface a real
+        # Granger estimator will need. What EdgeSet.__post_init__ validates is the
+        # DECLARED estimation_start/estimation_end against the fold; it cannot tell
+        # whether an estimator actually read future data, only whether the window it
+        # claims is in bounds. Do not tighten the caller believing there is a
+        # read-check here.
         return EdgeSet(
             fold=fold,
             edges=edges,
