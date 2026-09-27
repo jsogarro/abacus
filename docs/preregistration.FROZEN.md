@@ -162,3 +162,30 @@ Expected output:
 ```
 7e42212ffa099b79772b9c952e45abd01f8211486d3158f24fe1fe7a87523e4c  -
 ```
+
+---
+
+## Clarification to v1.2 — 2026-09-27T03:16:17Z
+
+**Commit reachability correction.** The v1.2 note above overstates the effect
+of deleting `origin/prereg/amendment-1`. At this clarification's timestamp,
+both that branch and GitHub's `refs/pull/16/head` point to
+`8b9df77e059434a497c4f23830ce3bfc4c3ce8f3`, which contains the recorded v1.1
+commit `a2bc830199a0145df2236d383f2b4702868616d0`. The branch is therefore not
+its only retaining ref; deleting it does not by itself establish that the
+commit becomes unreachable. The commit is still absent from `main`'s
+ancestry. PR #18 must use a merge commit preserving `7edd32c`, rather than
+a squash or rebase merge, so v1.2 remains verifiable from `main` without
+depending on a separate branch or GitHub pull-request ref.
+
+**Why PR-19.1 changed.** PR-15.1 defines the MASE denominator in-sample per
+fold. A held-out random-walk MAE need not equal that training-window MAE,
+so its MASE need not be exactly 1.000. The
+[review of #12](https://github.com/jsogarro/abacus/pull/12#discussion_r4089081394)
+reported 0.878970 on a synthetic fold. This explains the move away from exact
+equality; the particular 0.8 to 1.3 band is the rule proposed in
+[the approval of #15](https://github.com/jsogarro/abacus/pull/15#pullrequestreview-5320826734).
+
+This clarification corrects the reachability explanation and records the
+amendment's rationale. It leaves `docs/preregistration.md`, its v1.2 hash,
+its cited commit and freeze timestamp, and all existing ledger bytes intact.
