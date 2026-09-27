@@ -120,12 +120,16 @@ independently tests `verify-local.sh`'s own orchestration logic (mount flags,
 failure propagation, argument rejection) by substituting a fake `docker`
 script on `PATH`, without needing a real Docker daemon.
 
-A handful of test files (`test_csv_contracts.py`, `test_csv_snapshots.py`,
-`test_csv_writes.py`, `test_delivery.py`) spawn `mypy --strict` subprocesses
-as typing canaries and share one on-disk incremental cache directory via
-`tests/shared/_mypy_cache.py`, because a cold `mypy --strict` invocation costs
-roughly 14x a warm one against the shared cache (12.8 s against 0.9 s, per
-that module's own measurement).
+A handful of test files spawn mypy subprocesses as typing canaries and share
+one on-disk incremental cache directory via `tests/shared/_mypy_cache.py`,
+because a cold `mypy --strict` invocation costs roughly 14x a warm one against
+the shared cache (12.8 s against 0.9 s, per that module's own measurement).
+Three of the four (`test_csv_contracts.py`, `test_csv_snapshots.py`,
+`test_csv_writes.py`) pass `--strict` explicitly; `test_delivery.py` passes
+only `--config-file pyproject.toml`, which sets `strict = true` anyway.
+`notebook/tests/test_csv_source.py` runs a fifth `--strict` canary but gives it
+a private cache directory under its own temporary root rather than joining the
+shared one.
 
 ## Typing
 
@@ -140,9 +144,11 @@ the `pydantic.mypy` plugin (with `init_typed`, `init_forbid_extra`, and
 pair in the `pip-compile`/`uv pip compile` sense: `.in` lists the direct
 typing/dev-tool packages (`mypy`, `pydantic`, `pydantic-core`, `pandas-stubs`,
 `types-requests`, `coverage`, `build`, `setuptools`, `pip`, `nbconvert`), and
-`.lock` is the fully resolved, hash-pinned output including the full
-transitive closure. The `.in` file's header comments document the exact
-regeneration procedure: it must be resolved jointly with
+`.lock` is the fully resolved output including the full transitive closure,
+pinned to exact versions but not to hashes: unlike
+`ci/requirements-csv-quality.lock`, it carries no `--hash` entries and is not
+installed under `--require-hashes`. The `.in` file's header comments document
+the exact regeneration procedure: it must be resolved jointly with
 `requirements-ci.txt` (using the existing lock as a constraint, producing a
 joint lock, then re-resolving `.in` against that joint lock) specifically to
 avoid upgrading existing runtime, tool, or transitive pins.

@@ -41,8 +41,8 @@ directly. Nothing in `notebook/`, `ci/`, or `verification/` is imported back int
 
 `src/abacus_core` has 22 Python modules (about 15,150 lines): the 21 listed
 below plus a docstring-only `__init__.py`. They group into five layers. The
-grouping is thematic rather than a strict dependency ordering, though a few modules
-reach upward: `alfred.py` imports `temporal.py` and `series.py`, `edgar.py`
+grouping is thematic rather than a strict dependency ordering, though a few
+modules reach upward: `alfred.py` imports `temporal.py` and `series.py`, `edgar.py`
 imports `temporal.py` and `provenance.py`, `contracts.py` imports
 `provenance.py`, `source_resources.py` imports `delivery.py`, and
 `experiment_contracts.py` imports `timing.py`.

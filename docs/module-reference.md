@@ -102,7 +102,8 @@ client modules, not here.
 ### Public API
 
 - `type QueryParams = Mapping[str, str | int]`
-- `class HTTPResponse(Protocol)`: `status_code: int`, `content: bytes`.
+- `class HTTPResponse(Protocol)`: read-only `status_code: int` and
+  `content: bytes` `@property` declarations, not plain attributes.
 - `class HTTPTransport(Protocol)`: `def get(self, url: str, *, params:
   QueryParams, timeout: float) -> HTTPResponse: ...`
 - `class KeyProvider(Protocol)`: `def __call__(self) -> str: ...`
@@ -579,7 +580,8 @@ normalization, event validation, semantic linkage checks, or qualification.
   together with `retrieved_at_utc` (must be an aware UTC ISO timestamp
   matching a strict regex), a nonnegative `raw_observation_count`, and a
   fixed `availability_convention`.
-- `CsvObservationV1(payload: object)` / `.to_source() -> SourceObservationV1`: a typed, decoded `observations.csv` row (series, date, realtime_start/
+- `CsvObservationV1(payload: object)` / `.to_source() -> SourceObservationV1`:
+  a typed, decoded `observations.csv` row (series, date, realtime_start/
   end, raw_value_type, raw_value). Its scalar-tag validator enforces that
   `raw_value_type` exactly matches the Python type of `raw_value`
   (`"null"`/`"str"`/`"int"`/`"float"`) and that `realtime_start <=
@@ -790,11 +792,14 @@ exactly, so a v3 contract carrying `publication_lags` or
 - An evidence reference is checked only lexically: the locator string must
   literally appear as a substring of some line in the named document; there
   is no semantic verification.
-- `qualification_status` can never assert acquisition: the registry-level
-  `qualification.status` is fixed to `"not_acquired"` and
-  `metadata_check_is_source_qualification` is fixed to `False`: passing
-  metadata validation never certifies that a source is scientifically
-  qualified.
+- Nothing in the declared config can assert acquisition, and two separate
+  fields hold that line. Each registry entry carries its own
+  `qualification_status`, constrained to `"not_acquired"`,
+  `"pending_qualification"`, or `"excluded"` (`series.py:481`); separately, the
+  contract-level `qualification.status` is fixed to `"not_acquired"` with
+  `metadata_check_is_source_qualification` fixed to `False`
+  (`series.py:698-702`). Passing metadata validation never certifies that a
+  source is scientifically qualified.
 - For the `v3` (active) contract, the target policy must reference
   `CPIAUCNS` with `channels=["level"]`, `target_outputs=[]`, and
   `preview_only=True`: no target transformation is authorized; the legacy
@@ -810,9 +815,10 @@ exactly, so a v3 contract carrying `publication_lags` or
 ### Tests
 
 `tests/shared/test_series.py` is the dedicated suite.
-`tests/shared/test_evidence_snapshot.py`, `tests/shared/test_materialize.py`,
-and `tests/shared/test_alfred.py` also import this module, mainly
-`canonical_config_digest` and `validate_series_config`.
+`tests/shared/test_evidence_snapshot.py` and `tests/shared/test_materialize.py`
+also import this module, mainly `canonical_config_digest` and
+`validate_series_config`. `tests/shared/test_alfred.py` imports it too, but
+only for `load_series_config` and `SeriesConfigError`.
 
 ---
 
@@ -1668,8 +1674,9 @@ Policy and identity modeling is built on Pydantic strict models:
 `FeatureSeriesPolicyV1`/`FeaturePolicyV1` represent one source-preview series
 channel and the whole ordered policy (series order is explicitly part of the
 identity); the compatibility check enforces that `latest_available` period
-selection requires monthly calendar-month source events and that MoM/YoY
-changes also require monthly calendar-month sources.
+selection requires a monthly source (`native_cadence == "M"` under either a
+`calendar_month` or a `month_end_sample` period policy), and that MoM/YoY
+changes require the stricter `calendar_month` policy specifically.
 `MasterDerivationIdentityV1` and `make_derivation_identity` build the
 versioned identity (source snapshot refs, policy id/hash,
 config/code/environment hashes) that every derived artifact is checked
@@ -1763,7 +1770,8 @@ be used to build a `RunRecordV1` via `record_feature_consumption`.
   derivation_identity, materialization: Literal["verified_file",
   "recomputed"]`; explicitly carries no fold-scaling or label-eligibility
   fields.
-- `feature_csv_name(policy) -> str` / `feature_manifest_name(policy) -> str`: `f"master_features_{policy.policy_id}.csv"` and its `.manifest.json`
+- `feature_csv_name(policy) -> str` / `feature_manifest_name(policy) -> str`:
+  `f"master_features_{policy.policy_id}.csv"` and its `.manifest.json`
   sibling.
 - `make_derivation_identity(sources, policy=None, *, config_sha256,
   code_sha256, environment_sha256, dataset=None) ->
@@ -1786,7 +1794,8 @@ be used to build a `RunRecordV1` via `record_feature_consumption`.
   recompute=None) -> MasterArtifact` and `load_master_features(csv_path,
   manifest_path, *, policy, expected_identity, recompute=None) ->
   VerifiedMasterFeatures`: strict, identity-checked loaders.
-- `assert_features_pipeline_equal(loaded, sources, origins, policy) -> None`: direct-reconstruction equality check; sets the loaded object's internal
+- `assert_features_pipeline_equal(loaded, sources, origins, policy) -> None`:
+  direct-reconstruction equality check; sets the loaded object's internal
   `pipeline_equal` flag as a side effect.
 - `record_feature_consumption(run_id, loaded) -> RunRecordV1`: only
   callable after `pipeline_equal` is `True`.
@@ -1978,10 +1987,12 @@ operation.
   `BUILD_ID` (12 lowercase-hex or the literal placeholder `"__BUILD_ID__"`)
   are normalized before hashing; everything else about ordinary code cells
   enters the execution hash verbatim.
-- `create_delivery`'s docstring notes the caller is responsible for placing
-  payload/manifest/CFG cells in the mandated executable prefix order; the
-  module does not itself enforce cell position, only cell identity and
-  content.
+- The module's own top-level docstring states that extraction "does not bind
+  payload positions relative to ordinary cells" and that integration must
+  enforce a canonical executable prefix (file-table initialization, sorted
+  payload block, manifest, then bootstrap). That obligation sits with the
+  caller: this module enforces cell identity and content, never cell
+  position.
 - `verify_delivery` is required at essentially every consumption boundary
   (`materialize`, `verify_materialization`, `bootstrap_module`,
   `DeliverySession.import_verified`/`verify_current`): a `Delivery`
@@ -2075,10 +2086,10 @@ that imports `abacus_core.diagnostics`.
 # Notebook compatibility modules
 
 The small `notebook/abacus_*.py` files are compatibility re-export shims, not
-independent implementations, for eight of the ten names. Every one of
+independent implementations, for seven of the ten names. Every one of
 `abacus_alignment.py`, `abacus_diagnostics.py`, `abacus_provenance.py`,
-`abacus_scaling.py`, `abacus_series.py`, `abacus_temporal.py`,
-`abacus_timing.py`, and `abacus_transformations.py` imports its public names
+`abacus_scaling.py`, `abacus_temporal.py`, `abacus_timing.py`, and
+`abacus_transformations.py` imports its public names
 directly from the corresponding `abacus_core` submodule and re-exports them,
 often with `as`-aliasing. Their own module docstrings say so explicitly
 ("Compatibility imports for the canonical shared alignment rules",
@@ -2197,9 +2208,10 @@ annotations at all; the return shapes below are described, not declared.
 
 ### Tests
 
-None anywhere in the repository. The only references to `abacus_baselines`
-outside this document are the blocked-import sets in
-`tests/shared/test_alfred.py` and `notebook/tests/test_alfred.py`.
+None anywhere in the repository. Outside this document, the module is named
+only by the blocked-import sets in `tests/shared/test_alfred.py` and
+`notebook/tests/test_alfred.py`, and by the corresponding note in
+[docs/architecture.md](architecture.md).
 
 ## notebook/abacus_diagnostics.py
 
