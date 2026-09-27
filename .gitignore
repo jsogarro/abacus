@@ -144,3 +144,9 @@ data/derived-v5/*
 !/verification/v1-alfred-vintages/report.md
 !/verification/v1-alfred-vintages/observation_vs_vintage.md
 !/verification/v1-alfred-vintages/observation_vs_vintage.csv
+
+# Decision log. Kept in its own block at the end of the file, deliberately
+# clear of the docs/ allowlist block above: #19 and #20 both insert entries
+# there, and a sixth line in that block would conflict with whichever merges
+# second. Please do not consolidate this into the docs/ block.
+!/docs/DECISIONS.md
