@@ -1,16 +1,16 @@
-# Abacus — technical specification
+# Abacus: technical specification
 
 Status: draft, tracking the repository as of the pre-registration v1.1 freeze
 (2026-09-24T04:10:27Z). This document specifies what the Abacus team is
-building. It does not authorize anything by itself — `config/feature_policy.json` and
+building. It does not authorize anything by itself. `config/feature_policy.json` and
 `config/macro_data_contract.json` remain the load-bearing gates
 (`training_approved: false`, `inference_approved: false`,
 `wrds_enabled: false`), and nothing here changes those flags.
 
 Every substantive claim below cites the document or file it comes from. Where
 the frozen pre-registration (`docs/preregistration.md`, ledgered in
-`docs/preregistration.FROZEN.md`) conflicts with an earlier document — the
-proposal, the literature review, or the architecture register — the
+`docs/preregistration.FROZEN.md`) conflicts with an earlier document (the
+proposal, the literature review, or the architecture register), the
 pre-registration wins for anything inside its scope, and the conflict is
 recorded rather than silently resolved. The pre-registration's own scope
 boundary matters here: it governs the macroeconomic CPI-forecasting wave only.
@@ -24,12 +24,12 @@ of its details are already superseded by decisions made for the CPI wave (see
 
 Project Abacus is a Harvard Extension School capstone (team: Nirali Dayal,
 Heera Mathew, Bonnie Ng, Jamal O'Garro, Wayne Tao) that tests whether a
-spatio-temporal graph neural network (ST-GNN) — a causal temporal convolutional
-network (TCN) feeding a relational graph attention network (R-GAT) feeding a
-residual-anchor forecast head, trained as a 5-seed ensemble — produces more
-accurate out-of-sample forecasts than a broad benchmark panel, for two
-targets: monthly U.S. headline CPI (macro) and quarterly retailer revenue
-(corporate). The statement of the problem, as proposed: *"Can a spatio-temporal
+spatio-temporal graph neural network (ST-GNN) produces more accurate
+out-of-sample forecasts than a broad benchmark panel, for two targets: monthly
+U.S. headline CPI (macro) and quarterly retailer revenue (corporate). The
+ST-GNN is a causal temporal convolutional network (TCN) feeding a relational
+graph attention network (R-GAT) feeding a residual-anchor forecast head,
+trained as a 5-seed ensemble. The statement of the problem, as proposed: *"Can a spatio-temporal
 graph neural network that explicitly models the relational structure linking
 macroeconomic indicators and corporate fundamentals produce more accurate
 forecasts of monthly headline CPI and quarterly corporate revenue than strong
@@ -40,7 +40,7 @@ This specification governs two things at once, and keeps them visibly
 separate throughout:
 
 - **The CPI-forecasting wave**, which has a frozen, hashed pre-registration
-  (`docs/preregistration.md`, v1.1 — the freeze ledger describes it as
+  (`docs/preregistration.md`, v1.1: the freeze ledger describes it as
   "Blueprint v5 Part F.2 verbatim", though the committed file is the whole of
   Blueprint v5, Parts A through F, with the `PR-x.y` register at Part F.2)
   governing every
@@ -65,11 +65,11 @@ separate throughout:
   machine-learning baseline (XGBoost), not only a classical econometric one
   (`abacus_proposal_final.md`, H1–H2; superseded in scope and detail for the
   CPI wave by pre-registration §14, PR-14.1–PR-14.5).
-- Derive the graph structure the network reasons over from data — Granger
+- Derive the graph structure the network reasons over from data: Granger
   causality among macro indicators, and (in the corporate design the
   pre-registration does not reach) an out-of-sample-validated Granger split
   for macro→corporate edges and rolling Spearman correlation for
-  corporate↔corporate edges — rather than assuming it a priori. The
+  corporate↔corporate edges, rather than assuming it a priori. The
   data-derived principle and the corporate↔corporate correlation edges are
   the proposal's (`abacus_proposal_final.md`, Subproblems); the
   macro→corporate Granger split is not, and comes from
@@ -86,8 +86,8 @@ separate throughout:
   fundamentals, and (for the CPI wave) a fully specified vintage-masking rule
   (pre-registration A-5, PR-4.1–PR-4.5).
 - Produce an open-source, reusable pipeline whose contribution is
-  methodological — the leakage-controlled, mixed-frequency forecasting
-  pipeline itself — not a claim of state-of-the-art accuracy
+  methodological (the leakage-controlled, mixed-frequency forecasting
+  pipeline itself), not a claim of state-of-the-art accuracy
   (`abacus_proposal_final.md`, Importance of the Study).
 
 **Non-goals**. The first four are the proposal's own delimitations, preserved
@@ -99,7 +99,7 @@ added:
 - A dynamically evolving graph; the graph is estimated per fold from that
   fold's training window and held fixed within the fold
   (`abacus_proposal_final.md`, Delimitations; pre-registration PR-7.10).
-- Double/debiased machine learning and synthetic-data generation — explicitly
+- Double/debiased machine learning and synthetic-data generation: explicitly
   out of scope (`abacus_proposal_final.md`, Delimitations).
 - Sectors outside U.S. retail for the corporate side, and countries outside
   the U.S. for the macro side (`abacus_proposal_final.md`, Delimitations).
@@ -147,8 +147,8 @@ What exists in the repository today, with evidence:
   snapshot-storage, and vintage-selection machinery, with its own test suite
   (`tests/`) and an offline CSV quality gate (`ci/`).
 - **A read-only notebook**, `notebook/Abacus_Unified_STGNN_FINAL.ipynb`, which
-  currently only loads and previews the feature CSV
-  — it does not train, forecast, or validate provenance (`README.md`,
+  currently only loads and previews the feature CSV. It does not train,
+  forecast, or validate provenance (`README.md`,
   "Running the project"). In this repository the notebook owns its cells and
   is edited directly (`README.md`, "Editing the notebook"); there is no
   `notebook/_build_final.py` generator here, so the
@@ -169,7 +169,7 @@ What exists in the repository today, with evidence:
 - **One executed verification gate**, `V-1` (the ALFRED first-vintage
   coverage sweep), committed at `verification/v1-alfred-vintages/` (PR #13,
   2026-09-23). Its result materially complicates the pre-registration's own
-  "why 1990" argument; see §8.1 — this is the most consequential open item in
+  "why 1990" argument; see §8.1. This is the most consequential open item in
   the repository right now, more so than either of the two `§20` decisions the
   team-lead's brief for this document flagged as open, both of which are in
   fact already resolved (§8.2).
@@ -187,11 +187,11 @@ What exists in the repository today, with evidence:
   here for continuity but outside this repository) records that an earlier
   attempt at a read-only baseline, ownership, access and existing-verification
   audit ("A0") was interrupted before producing findings; no baseline exists
-  yet. That audit was scoped to the `jsogarro/abacus` PR #5 baseline — the
+  yet. That audit was scoped to the `jsogarro/abacus` PR #5 baseline. The
   checkpoint does not mention WRDS at all, so it is not evidence about WRDS
   access one way or the other.
 
-## 4. Target architecture — the CPI wave (pre-registered)
+## 4. Target architecture: the CPI wave (pre-registered)
 
 The pre-registration is the authority for every item below; this section
 names the mechanism and cites the section rather than restating the full
@@ -213,7 +213,7 @@ specification.
   and through an explicit linear AR/decomposition head initialized at the
   fold's in-sample OLS solution. Core/food/energy CPI enter only through a
   skip-style bottom-up decomposition path (Route A) with a 3-way exact
-  partition and a learned (not hard-coded) linear recombination layer — they
+  partition and a learned (not hard-coded) linear recombination layer. They
   are not candidate graph nodes and do not count toward `N` (A-4, PR-9.1–
   PR-9.6). The causal TCN's receptive field and the AR head's terms scale by
   horizon per the table in A-4: 13–15 months at h=1, 18–24 at h=3, 24–31 at
@@ -221,7 +221,7 @@ specification.
 - **Node set (A-8, Part C, PR-13.1–PR-13.7).** 30 candidate macro nodes,
   mechanically selected as the global union of every candidate named anywhere
   in the review, filtered only by mechanical criteria (ALFRED-native history,
-  vintage availability, NSA-variant availability or a justified exception) —
+  vintage availability, NSA-variant availability or a justified exception),
   never by literature belief. Ceilings: 32 (CPI-only supervision arm) / 40
   (forecast-all arm). A retained sensitivity arm runs N=20 and N=40 (Arm 1
   only, primary horizon). Note that the pre-registration's unconditional
@@ -234,21 +234,21 @@ specification.
   ElasticNet-plus-Bonferroni design and of the register's implemented
   ADF-prescreen / BIC-lag / BH design (A-6;
   `ARCHITECTURE_IMPROVEMENTS.md` §3, "Edge construction"). The
-  build-validate split is not part of this replacement — it governs
+  build-validate split is not part of this replacement: it governs
   macro→corporate edges only, and is covered in §5 and §8.4. The replacement
   is: a frozen lag order `p=6` (never tuned),
   mandatory Fourier-2 seasonal controls in every equation, an HAC-robust Wald
   test with Newey–West bandwidth `L = max(h−1, 4)`, and Benjamini–Hochberg
   FDR control at `q=0.05` (BY survivor counts reported as a diagnostic only).
   Two fully independent Granger arms run the identical procedure over two
-  different stationarity treatments — Arm 1 frozen ex-ante differencing
+  different stationarity treatments: Arm 1 frozen ex-ante differencing
   (A-6.2), Arm 2 MLDP fractional differencing with a mechanically bounded
-  lookback (A-6.3) — plus three additional statistical controls (correlation-
+  lookback (A-6.3), plus three additional statistical controls (correlation-
   matched, rewired-matched, no-graph), five arms total. A frozen list of
   ~15 construction-overlap pairs (e.g., `TCU`↔`INDPRO`, `T10Y3M`↔`GS10`) is
   excluded from the test family so that definitional arithmetic cannot pass
   as a discovered edge. **The pre-registration is silent on macro→corporate
-  and corporate↔corporate edges entirely** — see §8.4 for what that leaves
+  and corporate↔corporate edges entirely.** See §8.4 for what that leaves
   unresolved.
 - **Supervision (A-11, PR-12.1–PR-12.5).** Multi-output (all 30 nodes) versus
   CPI-only supervision run as a co-primary A/B contrast, not a preferred
@@ -277,25 +277,25 @@ specification.
   reported ratio against Atkeson–Ohanian, directional accuracy defined on
   inflation *acceleration* (never the degenerate YoY-level-sign definition),
   ensemble-mean forecast metrics as primary with per-seed dispersion
-  reported. Giacomini–White (2006) is the primary inference test — not plain
+  reported. Giacomini–White (2006) is the primary inference test, not plain
   Diebold–Mariano, which is invalid here because the AR head makes the
   ST-GNN nest the AR/SARIMA benchmark (Clark & West 2006); DM+HLN is retained
   for genuinely non-nested comparisons (ST-GNN vs. XGBoost, vs. UC-SV if
   built).
-- **Operational success criterion (PR-1.5, resolved by Amendment 1 — see
+- **Operational success criterion (PR-1.5, resolved by Amendment 1; see
   §8.2).** The ST-GNN must beat the full benchmark panel including XGBoost
   on median-of-folds MASE at h=6, with a Giacomini–White test significant at
   10% and the direction guard satisfied. h=6 is the sole gating horizon; h=1,
   h=3, and h=12 are reported in full but do not gate the declaration.
 
-## 5. Target architecture — the corporate-revenue wave (not superseded by v5)
+## 5. Target architecture: the corporate-revenue wave (not superseded by v5)
 
 The pre-registration does not reach this half of the project. What follows is
 the last written specification, from the proposal, Chapter 2 and the
 `ARCHITECTURE_IMPROVEMENTS.md` register, with the
 places where later CPI-wave decisions already imply a change flagged
-explicitly rather than silently carried over. Where those three disagree —
-and on macro→corporate edges they do — this section says so rather than
+explicitly rather than silently carried over. Where those three disagree,
+and on macro→corporate edges they do, this section says so rather than
 picking a winner.
 
 - **Edges.** Macro→corporate edges: Granger-causal candidates selected on the
@@ -305,7 +305,7 @@ picking a winner.
   corporate edges: rolling 20-quarter Spearman correlation on year-over-year
   revenue growth, retaining the top decile of absolute correlation
   (`ARCHITECTURE_IMPROVEMENTS.md` §3). TreeSHAP-attribution edges were
-  implemented, evaluated, and explicitly rejected as circular — a decision
+  implemented, evaluated, and explicitly rejected as circular, a decision
   documented in `chapter2_literature_review.md` §2.4 and treated as settled.
   The locked proposal was never updated to match: its Subproblems and
   Importance-of-the-Study sections still name XGBoost-SHAP attribution as
@@ -313,7 +313,7 @@ picking a winner.
   and the register, not against the proposal text.
   **Open, unresolved as of this writing:** whether the macro→corporate
   build-validate split should be dropped in favor of a full-training-window
-  screen identical to the (now-superseded) macro↔macro procedure — proposed
+  screen identical to the (now-superseded) macro↔macro procedure, proposed
   decision `N4` in `ARCHITECTURE_IMPROVEMENTS.md` §2, never signed off. If
   adopted, `chapter2_literature_review.md` §2.4's "stricter, forecast-oriented
   filter" passage would need rewriting, and the change would need to be
@@ -328,9 +328,9 @@ picking a winner.
   firm-level series should improve corporate revenue forecasts through
   information sharing beyond per-firm univariate models
   (`abacus_proposal_final.md`, H4). The `ARCHITECTURE_IMPROVEMENTS.md`
-  register's proposed reframing — testing incremental rank information
+  register's proposed reframing, testing incremental rank information
   coefficient over the panel's own persistence-driven anchor IC, rather than
-  IC > 0 outright (proposed decision `N2`) — is a reasonable correction given
+  IC > 0 outright (proposed decision `N2`), is a reasonable correction given
   its own pipeline-test evidence (a run_3 panel rank IC of +0.646 that the
   anchor's own cross-sectional persistence may largely account for) but was
   never signed off and is not binding.
@@ -360,7 +360,7 @@ requested window is 1990-01-01 through 2025-12-31; a
 requested window is explicitly not a completeness guarantee
 (`docs/data-pipeline.md`, "Coverage and qualification"; `README.md`).
 
-**Study-start determination (PR-3.2) — verified, and in tension with the
+**Study-start determination (PR-3.2): verified, and in tension with the
 pre-registration's own narrative.** §8.1 covers this in full; it belongs here
 too because it is a data-specification fact, not only a risk: the literal
 application of PR-3.2's rule to the 29 Part C predictors' real ALFRED vintage
@@ -373,20 +373,20 @@ corporate wave is authorized: `companyfacts` endpoint per CIK, forms limited
 to 10-Q/10-Q/A/10-K/10-K/A, a 70–110-day duration filter for quarterly facts,
 and an availability convention of filed-date-plus-one-day UTC. That duration
 filter addresses the "annual facts leaking into quarterly series" bug, but it
-is tighter than the fix the register records for it — a 60–120-day band
-(`ARCHITECTURE_IMPROVEMENTS.md` §4, pipeline-hardening item 2) — and no
+is tighter than the fix the register records for it, a 60–120-day band
+(`ARCHITECTURE_IMPROVEMENTS.md` §4, pipeline-hardening item 2), and no
 document explains the narrowing. None of this is
 active: CIK selection is `pending_team_approval`, every concept is
 `pending_qualification`, and the macro data contract's `wrds_enabled` flag is
 `false`. The original proposal names WRDS/Capital IQ as the intended source
 for corporate fundamentals (`abacus_proposal_final.md`, Problem and Setting);
 the current configuration instead targets SEC EDGAR XBRL directly, and no
-document explains or authorizes that substitution — it is simply what
+document explains or authorizes that substitution. It is simply what
 `config/edgar_sources.json` implements. This spec records the discrepancy
 rather than resolving it.
 
 **Target definitions.** Macro target: `CPIAUCNS`, NSA, per A-1. Corporate
-target: total company revenue for its actual fiscal quarter — explicitly not
+target: total company revenue for its actual fiscal quarter, explicitly not
 aggregate retail sales, PCE, scanner sales, or same-store sales, which are
 not interchangeable with company revenue
 (`research/predictor_curation_companion_2026-09-08.md`, "Revenue: disposition
@@ -424,9 +424,9 @@ loss, never reframed); and the graph credited only if it beats both the
 rewired-matched and no-graph controls (PR-8.3). The operational success
 criterion is gated on h=6 alone (PR-1.5); h=1, h=3, and h=12 are reported but
 non-gating. Thirteen CI invariants (PR-19.1–PR-19.13) are pre-registered as
-machine-checkable correctness properties — for example, a naive random walk
+machine-checkable correctness properties (for example, a naive random walk
 must score exactly MASE=1.000 on every fold, and perturbing any input at
-`t+1` or later must leave the output at `t` bit-identical — and are part of
+`t+1` or later must leave the output at `t` bit-identical) and are part of
 what "correctly implemented," not merely "complete," means for this wave.
 
 **Corporate wave.** No pre-registered acceptance criterion exists yet. The
@@ -445,14 +445,14 @@ threatens, not by document of origin.
 `docs/preregistration.md` argues at length for a 1990 study start (A-3, "Why
 1990"): under a 120-month window, 1990 yields 312 test origins with 300
 scoreable at h=12, versus 180 origins and `n_eff ≈ 15` at h=12 for a 2000
-start — "insufficient for any inferential claim." That argument assumes the
+start: "insufficient for any inferential claim." That argument assumes the
 1990 start is achievable subject only to verification (`V-1`).
 
 `V-1` has been executed (`verification/v1-alfred-vintages/`, PR #13,
-2026-09-23) and the result is not what A-3 anticipated. Applying PR-3.2's rule
-literally — "study start = max(1990, earliest date at which ≥80% of the
-candidate pool has vintage coverage)" — to the 29 Part C predictors' actual
-ALFRED vintage histories selects **2015-02-18**, not 1990
+2026-09-23) and the result is not what A-3 anticipated. PR-3.2's rule is
+literal: "study start = max(1990, earliest date at which ≥80% of the
+candidate pool has vintage coverage)." Applied to the 29 Part C predictors'
+actual ALFRED vintage histories, it selects **2015-02-18**, not 1990
 (`verification/v1-alfred-vintages/report.md`). The reason is a gap between
 two different things a series can be said to have: how far back its
 *economic observations* run (often back to 1913–1990) versus how far back
@@ -479,7 +479,7 @@ window, the fold count, `n_eff` at every horizon, and potentially the entire
 pre-registration as currently written, and it should be the team's next
 decision, ahead of any modeling work that assumes a study window.
 
-### 8.2 The two `§20` decisions — already resolved, not open
+### 8.2 The two `§20` decisions: already resolved, not open
 
 The freeze ledger (`docs/preregistration.FROZEN.md`) records that `O-1`
 (operational success criterion) and `O-2` (significance level) were open at
@@ -506,7 +506,7 @@ The working-tree `docs/preregistration.md` hashes to
 `afd42140da3405b0a99a34cc25b3a2dd7ef6ef766edb6e20806d879ff9e44d32`, matching
 the ledger's v1.1 entry exactly; that check was run for this document.
 
-### 8.3 Verification executions `V-2` through `V-8` — not yet run
+### 8.3 Verification executions `V-2` through `V-8`: not yet run
 
 Only `V-1` has produced a committed artifact in this repository. `V-2`
 through `V-8` (NSA-variant verification for all 30 series; the SA-exception
@@ -518,7 +518,7 @@ remain open per `docs/preregistration.md` F.1.2, which §20 summarises as
 transformation, or edge-family machinery in A-6 through A-12 can be certified
 complete until these run, independent of how §8.1 is resolved.
 
-### 8.4 Macro→corporate and corporate↔corporate edges — outside the freeze
+### 8.4 Macro→corporate and corporate↔corporate edges: outside the freeze
 
 The pre-registration's edge-construction overhaul (A-6, A-7) rewrites the
 macro↔macro procedure completely but never mentions macro→corporate or
@@ -541,21 +541,21 @@ from two models to sixteen"; §6, the four-tier threat model) and frames those
 runs explicitly as pipeline tests, not citable findings (§1). Nothing states
 whether the confirmatory CPI-wave run will report the full 16-model panel
 alongside the six mandatory benchmarks, or only the six. This spec does not
-resolve it, since the pre-registration — the higher authority for the CPI
-wave — is silent on the broader panel rather than contradicting it.
+resolve it, since the pre-registration, the higher authority for the CPI
+wave, is silent on the broader panel rather than contradicting it.
 
 ### 8.6 Proposed decisions `N1`–`N3`, status by item
 
 - **`N1` (h=1 anchor choice):** effectively superseded. The pre-registration's
   AR/decomposition head (A-2, A-4) is a materially different, horizon-scaled
-  construction from the three candidates `N1` was choosing between — keep the
-  Atkeson–Ohanian trailing mean, or switch to a random walk or an AR(4) —
-  and h=1 is now explicitly a non-gating "statistical-power arm" (PR-2.5),
+  construction from the three candidates `N1` was choosing between: keep the
+  Atkeson–Ohanian trailing mean, or switch to a random walk or an AR(4), and
+  h=1 is now explicitly a non-gating "statistical-power arm" (PR-2.5),
   which changes what a weak h=1 floor implies for the project's success
   criterion.
 - **`N2` (anchor-IC null for the corporate panel):** unaddressed by the
   pre-registration (corporate side out of scope) and unresolved on its own
-  terms — no sign-off recorded.
+  terms: no sign-off recorded.
 - **`N3` (median vs. mean seed ensemble):** resolved, in the opposite
   direction `ARCHITECTURE_IMPROVEMENTS.md` recommended. That register's
   evidence (one blown seed dragging a 5-seed mean to 2.32 against a
@@ -599,12 +599,12 @@ unverifiable rather than inventing a schedule.
 
 1. Docker environment and contribution guide (commit `28071aa`).
 2. VS Code extension recommendations (`5141eb3`).
-3. Task 1.1.5 experiment-phase contracts (PR #9, `844def7` — present in this
+3. Task 1.1.5 experiment-phase contracts (PR #9, `844def7`, present in this
    repository's object store but not an ancestor of this branch's `HEAD`) and
    the Task 1.1.6 pre-registration commit (PR #11, `7496f67`, which is an
    ancestor), later amended and re-frozen as described in §8.2.
 4. Environment/Docker setup script (`f2dc249`).
-5. `V-1` ALFRED vintage verification (PR #13, `d93167e`, 2026-09-23) —
+5. `V-1` ALFRED vintage verification (PR #13, `d93167e`, 2026-09-23),
    complete as an execution, but its result reopens a design question (§8.1)
    rather than closing one.
 6. Section 1.2 data pipeline, quality checks, and starter notebook/script
@@ -618,11 +618,11 @@ unverifiable rather than inventing a schedule.
 
 **Named but not verifiable from this repository:** the `ARCHITECTURE_IMPROVEMENTS.md`
 sequencing plan (§9 of that document) describes a five-step order numbered
-0–4 — proposal-text items first, then a re-run of the fixed notebook, then
+0–4: proposal-text items first, then a re-run of the fixed notebook, then
 the already-implemented A–D architecture package (residual anchor head,
 target-lag skip, causal TCN fix, seed ensemble), then history extension and
 regime-conditional evaluation, then the corporate-graph payoff (items F/G)
-gated on WRDS access — but that plan
+gated on WRDS access, but that plan
 predates the v5 pre-registration in most of its specifics (§8.5–8.6 above)
 and its "done" markers describe FRED/SEC pipeline-test runs explicitly
 disclaimed as non-confirmatory (`ARCHITECTURE_IMPROVEMENTS.md` §1). It is
@@ -631,7 +631,7 @@ this repository.
 
 **Immediate next steps implied by the current state, in dependency order:**
 
-1. Resolve the study-start conflict (§8.1) — everything else about the CPI
+1. Resolve the study-start conflict (§8.1): everything else about the CPI
    wave's fold geometry depends on it.
 2. Execute `V-2`–`V-8` (§8.3) to certify the node set, transformation flags,
    and construction-overlap list the architecture code will consume.
