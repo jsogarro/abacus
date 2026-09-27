@@ -1,0 +1,4 @@
+# Every file is owned by the whole team, so all contributors are
+# auto-requested as reviewers on every pull request.
+# (GitHub never requests the PR author, so this is self-adjusting.)
+*	@jsogarro @bonniewng @taowayne2 @HTM3 @Nirali282

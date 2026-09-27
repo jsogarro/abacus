@@ -14,6 +14,7 @@
 !/.dockerignore
 !/.github/
 !/.github/pull_request_template.md
+!/.github/CODEOWNERS
 
 # Data-loading starter, matching Python export, and evidence helper.
 !/notebook/
@@ -60,6 +61,12 @@
 !/docs/data-pipeline.md
 !/docs/preregistration.md
 !/docs/preregistration.FROZEN.md
+!/docs/README.md
+!/docs/architecture.md
+!/docs/module-reference.md
+!/docs/data-contracts.md
+!/docs/development.md
+!/docs/technical-specification.md
 
 # Shared test suite.
 !/tests/
@@ -126,6 +133,7 @@ data/derived-v5/*
 !/.github/workflows/
 !/.github/workflows/csv-quality.yml
 !/.github/workflows/shared-tests.yml
+!/.github/workflows/docs-skip.yml
 !/ci/
 !/ci/check_csv_quality.py
 !/ci/test_csv_quality.py
@@ -152,3 +160,9 @@ data/derived-v5/*
 !/verification/v1-alfred-vintages/pool_classified.csv
 !/verification/v1-alfred-vintages/pool_classified.md
 !/verification/v1-alfred-vintages/coverage_by_start_date.md
+
+# Decision log. Kept in its own block at the end of the file, deliberately
+# clear of the docs/ allowlist block above: #19 and #20 both insert entries
+# there, and a sixth line in that block would conflict with whichever merges
+# second. Please do not consolidate this into the docs/ block.
+!/docs/DECISIONS.md
