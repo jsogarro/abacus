@@ -34,7 +34,7 @@ graph neural network that explicitly models the relational structure linking
 macroeconomic indicators and corporate fundamentals produce more accurate
 forecasts of monthly headline CPI and quarterly corporate revenue than strong
 univariate and machine-learning baselines?"* (`abacus_proposal_final.md`,
-Problem and Setting).
+The Problem and Its Setting).
 
 This specification governs two things at once, and keeps them visibly
 separate throughout:
@@ -60,11 +60,16 @@ separate throughout:
 
 **Goals**, from the proposal's hypotheses and subproblems:
 
-- Forecast monthly headline CPI and quarterly retailer revenue more accurately
-  than a benchmark panel that includes at least one strong nonlinear
-  machine-learning baseline (XGBoost), not only a classical econometric one
-  (`abacus_proposal_final.md`, H1–H2; superseded in scope and detail for the
-  CPI wave by pre-registration §14, PR-14.1–PR-14.5).
+- Forecast monthly headline CPI and quarterly retailer revenue against both a
+  classical econometric baseline and a strong nonlinear machine-learning one.
+  The two hypotheses set different bars: H1 asks for lower walk-forward RMSE
+  and MAE than a univariate SARIMAX baseline, while H2 asks only that the
+  ST-GNN *"match or exceed a tabular XGBoost baseline"*
+  (`abacus_proposal_final.md`, A Priori Hypotheses). For the CPI wave the
+  pre-registration supersedes both in scope and detail, replacing them with a
+  six-model mandatory panel (§14, PR-14.1–PR-14.5) and an operational
+  criterion that requires beating XGBoost outright rather than matching it
+  (PR-1.5).
 - Derive the graph structure the network reasons over from data: Granger
   causality among macro indicators, and (in the corporate design the
   pre-registration does not reach) an out-of-sample-validated Granger split
@@ -85,10 +90,14 @@ separate throughout:
   ALFRED vintages for macro series, filing-date alignment for corporate
   fundamentals, and (for the CPI wave) a fully specified vintage-masking rule
   (pre-registration A-5, PR-4.1–PR-4.5).
-- Produce an open-source, reusable pipeline whose contribution is
-  methodological (the leakage-controlled, mixed-frequency forecasting
-  pipeline itself), not a claim of state-of-the-art accuracy
-  (`abacus_proposal_final.md`, Importance of the Study).
+- Produce a reusable pipeline whose contribution is methodological: in the
+  proposal's own words, *"a leakage-controlled pipeline for relational,
+  mixed-frequency forecasting that other researchers can reuse and extend"*
+  (`abacus_proposal_final.md`, The Importance of the Study). What that
+  section disclaims is novelty of application, not accuracy; it sets no
+  state-of-the-art target anywhere, but neither does it explicitly renounce
+  one. Note also that this repository is private (`README.md`, "Running the
+  project"), so "reusable" is a stated intention, not a current property.
 
 **Non-goals**. The first four are the proposal's own delimitations, preserved
 by every later document; the last three are exclusions the later documents
@@ -96,9 +105,13 @@ added:
 
 - Forecasting stock prices or equity returns. The targets are fundamentals
   (CPI, revenue), not valuations (`abacus_proposal_final.md`, Delimitations).
-- A dynamically evolving graph; the graph is estimated per fold from that
-  fold's training window and held fixed within the fold
-  (`abacus_proposal_final.md`, Delimitations; pre-registration PR-7.10).
+- A dynamically evolving graph. The proposal puts these *"out of scope for
+  this iteration"* and assumes *"estimated edges are stable enough over the
+  forecast horizon to justify a static graph"* (`abacus_proposal_final.md`,
+  Delimitations; Assumptions). The per-fold construction — the graph
+  estimated from that fold's training window and held fixed within the fold —
+  is the pre-registration's contribution, not the proposal's: the word "fold"
+  does not occur in the proposal at all (pre-registration PR-7.10).
 - Double/debiased machine learning and synthetic-data generation: explicitly
   out of scope (`abacus_proposal_final.md`, Delimitations).
 - Sectors outside U.S. retail for the corporate side, and countries outside
@@ -107,8 +120,10 @@ added:
   which the pre-registration withdraws permanently on no-priors grounds
   (A-7, PR-7.9); and Toda–Yamamoto, ruled structurally incompatible with the
   horizon-matched transformed target (A-6.4, PR-5.6).
-- For the corporate wave: TreeSHAP-attribution edges, evaluated and rejected
-  on circularity grounds and documented as such
+- For the corporate wave: TreeSHAP-attribution edges, implemented and then
+  rejected. §2.4 labels the ground *"leakage grounds"* and gives circularity
+  as the mechanism — deriving topology from in-sample attributions and then
+  fitting the network over that topology on the same data
   (`chapter2_literature_review.md` §2.4, "Feature Attribution via SHAP: A
   Considered and Rejected Alternative"). Those edges were always
   macro→corporate, so the rejection bears on the corporate wave, not the CPI
@@ -154,14 +169,16 @@ What exists in the repository today, with evidence:
   `notebook/_build_final.py` generator here, so the
   "all code edits go in `notebook/_build_final.py`" convention recorded in
   `ARCHITECTURE_IMPROVEMENTS.md` §9 describes the pre-capstone working
-  project, not this checkout. The notebook directory also contains fold/timing/
-  transformation/baseline modules (`abacus_alignment.py`,
-  `abacus_baselines.py`, `abacus_temporal.py`, `abacus_transformations.py`,
-  `abacus_timing.py`, `abacus_scaling.py`, `abacus_diagnostics.py`,
-  `abacus_provenance.py`) that implement pieces of the target architecture
-  ahead of full activation; this specification does not attempt to certify
-  their completeness against Part F.2, since that certification is exactly
-  what the outstanding `V-2`–`V-8` verification gates (§8) exist to do.
+  project, not this checkout. The notebook directory also carries a set of
+  `abacus_*.py` modules, but most of them implement nothing of their own:
+  `abacus_alignment.py`, `abacus_temporal.py`, `abacus_transformations.py`,
+  `abacus_timing.py`, `abacus_scaling.py`, `abacus_diagnostics.py` and
+  `abacus_provenance.py` are compatibility re-exports of the corresponding
+  `src/abacus_core` modules, and each says so in its own docstring. Only
+  `abacus_baselines.py` (fixed development baselines) and `abacus_alfred.py`
+  hold standalone code. This specification does not attempt to certify any of
+  it against Part F.2, since that certification is exactly what the
+  outstanding `V-2`–`V-8` verification gates (§8) exist to do.
 - **A frozen pre-registration** for the CPI wave, `docs/preregistration.md`,
   hash-ledgered in `docs/preregistration.FROZEN.md` at v1.1
   (SHA-256 `afd42140da3405b0a99a34cc25b3a2dd7ef6ef766edb6e20806d879ff9e44d32`,
@@ -187,9 +204,11 @@ What exists in the repository today, with evidence:
   here for continuity but outside this repository) records that an earlier
   attempt at a read-only baseline, ownership, access and existing-verification
   audit ("A0") was interrupted before producing findings; no baseline exists
-  yet. That audit was scoped to the `jsogarro/abacus` PR #5 baseline. The
-  checkpoint does not mention WRDS at all, so it is not evidence about WRDS
-  access one way or the other.
+  yet. Its integration destination was the `jsogarro/abacus` PR #5 baseline,
+  and the checkpoint records that `B1` and every later wave *"await A0
+  findings and their individual gates."* The checkpoint does not mention WRDS
+  at all, so it is not evidence about WRDS access one way or the other — but
+  `config/macro_data_contract.json`, in this repository, is (§6).
 
 ## 4. Target architecture: the CPI wave (pre-registered)
 
@@ -226,9 +245,14 @@ specification.
   (forecast-all arm). A retained sensitivity arm runs N=20 and N=40 (Arm 1
   only, primary horizon). Note that the pre-registration's unconditional
   `N = 30` (PR-13.3) and the repository's 29 retained Part C predictors (§3)
-  are not the same count: the published registry already drops `TCU` and
-  `PI`, which is the outcome `V-2` and `V-4` exist to establish formally
-  (§8.3). No document reconciles the two figures.
+  are not the same count, and the arithmetic closes only once a third figure
+  is on the table: Part C's tables enumerate **31** predictor rows, against
+  the count line printed directly beneath them reading "30 candidate nodes
+  (31 with the CPI target)". The published registry is those 31 less `TCU`
+  and `PI`, which `config/macro_data_contract.json` drops under the NSA rule
+  and which is the outcome `V-2` and `V-4` exist to establish formally
+  (§8.3). Nothing reconciles Part C's 31 rows with its own stated 30, and
+  nothing states which of the two `N = 30` is meant to be.
 - **Edge construction (A-6, A-7, A-9, PR-7.1–PR-8.3).** The macro↔macro edge
   procedure is a complete replacement both of the proposal's
   ElasticNet-plus-Bonferroni design and of the register's implemented
@@ -247,8 +271,12 @@ specification.
   matched, rewired-matched, no-graph), five arms total. A frozen list of
   ~15 construction-overlap pairs (e.g., `TCU`↔`INDPRO`, `T10Y3M`↔`GS10`) is
   excluded from the test family so that definitional arithmetic cannot pass
-  as a discovered edge. **The pre-registration is silent on macro→corporate
-  and corporate↔corporate edges entirely.** See §8.4 for what that leaves
+  as a discovered edge. **The pre-registration specifies nothing for
+  macro→corporate or corporate↔corporate edges.** It never mentions
+  macro→corporate edges at all, and its single reference to
+  corporate↔corporate edges is A-7's remark that Arm 3 "pulls forward code
+  the proposal already specifies for corporate↔corporate edges at V4" — a
+  note about code reuse, not a specification. See §8.4 for what that leaves
   unresolved.
 - **Supervision (A-11, PR-12.1–PR-12.5).** Multi-output (all 30 nodes) versus
   CPI-only supervision run as a co-primary A/B contrast, not a preferred
@@ -301,12 +329,17 @@ picking a winner.
 - **Edges.** Macro→corporate edges: Granger-causal candidates selected on the
   early half of each fold's training window under BH-FDR, retained only if
   they revalidate at `p<0.10` on the held-out later half
-  (`ARCHITECTURE_IMPROVEMENTS.md` §3, "Edge construction"). Corporate↔
+  (`ARCHITECTURE_IMPROVEMENTS.md` §3, "Edge construction"; the identical rule
+  appears in `chapter2_literature_review.md` §2.4). Corporate↔
   corporate edges: rolling 20-quarter Spearman correlation on year-over-year
-  revenue growth, retaining the top decile of absolute correlation
-  (`ARCHITECTURE_IMPROVEMENTS.md` §3). TreeSHAP-attribution edges were
-  implemented, evaluated, and explicitly rejected as circular, a decision
-  documented in `chapter2_literature_review.md` §2.4 and treated as settled.
+  revenue growth, retaining the top decile of absolute correlation. The
+  Spearman statistic is the proposal's (`abacus_proposal_final.md`,
+  Subproblems); the window, the growth transform and the top-decile
+  retention are the register's (`ARCHITECTURE_IMPROVEMENTS.md` §3), which
+  supplies the parameters the proposal left unspecified. TreeSHAP-attribution
+  edges were implemented, evaluated, and rejected — on leakage grounds, with
+  circularity as the mechanism (§2 above) — a decision documented in
+  `chapter2_literature_review.md` §2.4 and treated as settled.
   The locked proposal was never updated to match: its Subproblems and
   Importance-of-the-Study sections still name XGBoost-SHAP attribution as
   the macro→corporate edge mechanism, so "settled" holds against Chapter 2
@@ -379,16 +412,23 @@ document explains the narrowing. None of this is
 active: CIK selection is `pending_team_approval`, every concept is
 `pending_qualification`, and the macro data contract's `wrds_enabled` flag is
 `false`. The original proposal names WRDS/Capital IQ as the intended source
-for corporate fundamentals (`abacus_proposal_final.md`, Problem and Setting);
-the current configuration instead targets SEC EDGAR XBRL directly, and no
-document explains or authorizes that substitution. It is simply what
-`config/edgar_sources.json` implements. This spec records the discrepancy
-rather than resolving it.
+for corporate fundamentals (`abacus_proposal_final.md`, The Problem and Its
+Setting); the current configuration instead targets SEC EDGAR XBRL directly.
+One document in this repository does give a reason for half of that
+substitution: `config/macro_data_contract.json` lists `WRDS/Compustat` among
+its `excluded_inputs`, on the ground that *"Access unavailable and outside
+this ALFRED workflow; no client or credential requirement."* That is a
+recorded reason for WRDS being absent from the macro workflow; it is not an
+authorization of SEC EDGAR as the corporate source, which remains simply
+what `config/edgar_sources.json` implements. The same `excluded_inputs`
+block defers the corporate acquisition itself — "New corporate acquisition,
+five retailers, Other Corps and corporate filing/staleness extensions" — to
+V4. This spec records the discrepancy rather than resolving it.
 
 **Target definitions.** Macro target: `CPIAUCNS`, NSA, per A-1. Corporate
-target: total company revenue for its actual fiscal quarter, explicitly not
-aggregate retail sales, PCE, scanner sales, or same-store sales, which are
-not interchangeable with company revenue
+target: *"company revenue over its actual fiscal quarter"*, explicitly not
+aggregate retail sales, PCE, scanner sales, visits, or same-store sales,
+which *"are not interchangeable company revenue labels"*
 (`research/predictor_curation_companion_2026-09-08.md`, "Revenue: disposition
 of the supplied list's 50 rows").
 
@@ -409,7 +449,10 @@ interrupted attempt at a read-only access-and-baseline audit that produced no
 findings. The WRDS pull is therefore gated on: (1) the four
 `ARCHITECTURE_IMPROVEMENTS.md` §2 sign-offs, (2) resolving whether SEC EDGAR
 or WRDS/Capital IQ is the actual corporate source (§6 above), and (3) team
-approval of the CIK set in `config/edgar_sources.json`.
+approval of the CIK set in `config/edgar_sources.json`. It is gated on
+access before any of those: `config/macro_data_contract.json` records
+WRDS/Compustat access as unavailable, and nothing in this repository records
+it having since been obtained.
 
 ## 7. Evaluation and acceptance criteria
 
@@ -446,13 +489,15 @@ threatens, not by document of origin.
 1990"): under a 120-month window, 1990 yields 312 test origins with 300
 scoreable at h=12, versus 180 origins and `n_eff ≈ 15` at h=12 for a 2000
 start: "insufficient for any inferential claim." That argument assumes the
-1990 start is achievable subject only to verification (`V-1`).
+1990 start is achievable subject only to verification (`V-1`), and A-3's
+parameter table names where to land if it is not: "Study period | 1990–2025,
+gated on the ALFRED first-vintage verification (A-5). Fallback: 2000–2025."
 
 `V-1` has been executed (`verification/v1-alfred-vintages/`, PR #13,
-2026-09-23) and the result is not what A-3 anticipated. PR-3.2's rule is
-literal: "study start = max(1990, earliest date at which ≥80% of the
-candidate pool has vintage coverage)." Applied to the 29 Part C predictors'
-actual ALFRED vintage histories, it selects **2015-02-18**, not 1990
+2026-09-23) and the result is not what A-3 anticipated. Applying PR-3.2's
+rule literally — "study start = max(1990, earliest date at which ≥80% of the
+candidate pool has vintage coverage)" — to the 29 Part C predictors' actual
+ALFRED vintage histories selects **2015-02-18**, not 1990
 (`verification/v1-alfred-vintages/report.md`). The reason is a gap between
 two different things a series can be said to have: how far back its
 *economic observations* run (often back to 1913–1990) versus how far back
@@ -464,6 +509,13 @@ vintage available, nothing to fit on) in the first fold's training window at
 every horizon; at a 2000 start, 20–22 of 29 remain masked; only a 2015 start
 clears the pool (`verification/v1-alfred-vintages/observation_vs_vintage.md`,
 "Fold 1 masking by study start").
+
+A-3's pre-registered fallback does not survive the same test. At a 2000
+start the pool reaches 20.7% vintage coverage (6 of 29), nowhere near the
+80% PR-3.2 requires, so the rule as written selects neither the primary
+window nor the fallback the pre-registration provided for exactly this
+outcome (`verification/v1-alfred-vintages/report.md`, "Part C coverage by
+candidate study start").
 
 The commit that produced this finding states plainly: *"Which clock Part C
 means is a blueprint question, not a code one, so this records both columns
@@ -478,6 +530,16 @@ window, the fold count, `n_eff` at every horizon, and potentially the entire
 "why 1990" argument in A-3. This is the standing risk that most threatens the
 pre-registration as currently written, and it should be the team's next
 decision, ahead of any modeling work that assumes a study window.
+
+However it is resolved, the resolution has a prescribed form. The
+pre-registration is frozen, so a change to it is a dated amendment appended
+to `docs/preregistration.FROZEN.md` — "never an edit to the entry above it"
+— and "no result may be reported against a pre-registration whose hash
+matches no entry in this ledger." PR-3.12 additionally requires that any
+departure from a locked parameter be logged as a dated deviation carrying an
+outcome-independent justification. Recording the study-start decision this
+way is not optional bookkeeping; it is the mechanism the whole
+pre-registration exists to provide.
 
 ### 8.2 The two `§20` decisions: already resolved, not open
 
@@ -521,9 +583,12 @@ complete until these run, independent of how §8.1 is resolved.
 ### 8.4 Macro→corporate and corporate↔corporate edges: outside the freeze
 
 The pre-registration's edge-construction overhaul (A-6, A-7) rewrites the
-macro↔macro procedure completely but never mentions macro→corporate or
-corporate↔corporate edges. The last written specification for those two edge
-types is the pre-v5 `ARCHITECTURE_IMPROVEMENTS.md` register (§3) and the
+macro↔macro procedure completely, never mentions macro→corporate edges at
+all, and touches corporate↔corporate edges only in A-7's aside that Arm 3
+reuses code the proposal already specifies for them at V4 — which settles
+nothing about how either edge type is to be built. The last written
+specification for those two edge types is the pre-v5
+`ARCHITECTURE_IMPROVEMENTS.md` register (§3) and the
 locked Chapter 2 literature review (§2.4), and proposed decision `N4` in that
 register (whether to drop the macro→corporate build-validate split in favor
 of a full-window screen) has never been signed off. Whenever the corporate
@@ -670,8 +735,10 @@ this repository.
 | §6 Study-start verification | `verification/v1-alfred-vintages/report.md` | "Result"; "Addendum" |
 | §6 EDGAR mechanics | `config/edgar_sources.json`; `ARCHITECTURE_IMPROVEMENTS.md` | `policy`, `concepts`, `sources`; §4 pipeline-hardening item 2 |
 | §6 WRDS pull gating | `ARCHITECTURE_IMPROVEMENTS.md`; VAULT `blueprint-v5-execution-checkpoint-2026-09-18.md` | §2; whole file |
-| §7 Acceptance criteria | `docs/preregistration.md` | §19 (PR-19.1–PR-19.13); PR-1.5; PR-8.3; PR-16.5 |
-| §8.1 Study-start conflict | `docs/preregistration.md`; `verification/v1-alfred-vintages/` | A-3, PR-3.2; `report.md`, `observation_vs_vintage.md` |
+| §6 Corporate target definition; curation evidence base | `research/predictor_curation_companion_2026-09-08.md`; `research/exogenous_predictors_COMBINED_verified_2026-09-07.md` | §1 "Revenue: disposition of the supplied list's 50 rows"; header and "Readiness" note |
+| §6 WRDS access recorded unavailable | `config/macro_data_contract.json` | `excluded_inputs`, `WRDS/Compustat` entry |
+| §7 Acceptance criteria | `docs/preregistration.md` | §19 (PR-19.1–PR-19.13); PR-1.5; PR-8.3; PR-16.5; PR-16.6; PR-14.5 |
+| §8.1 Study-start conflict | `docs/preregistration.md`; `docs/preregistration.FROZEN.md`; `verification/v1-alfred-vintages/` | A-3 (incl. the 2000–2025 fallback), PR-3.2, PR-3.12; ledger preamble; `report.md`, `observation_vs_vintage.md` |
 | §8.2 `§20` resolution | `docs/preregistration.FROZEN.md`; `docs/preregistration.md` | v1.0/v1.1 entries; §20, amendment log |
 | §8.3 Open verification gates | `docs/preregistration.md` | F.1.2, V-2–V-8 |
 | §8.4 Corporate edges outside the freeze | `ARCHITECTURE_IMPROVEMENTS.md`; `chapter2_literature_review.md` | §2 (N4); §2.4 |
