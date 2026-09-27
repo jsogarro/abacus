@@ -15,15 +15,16 @@ pre-registration wins for anything inside its scope, and the conflict is
 recorded rather than silently resolved. The pre-registration's own scope
 boundary matters here: it governs the macroeconomic CPI-forecasting wave only.
 It does not mention corporate revenue, WRDS, or SEC EDGAR anywhere in its 1,288
-lines, so for the corporate-forecasting half of the project the proposal and
-Chapter 2 literature review remain the only written specification, and several
-of its details are already superseded by decisions made for the CPI wave (see
-§8).
+lines, so for the corporate-forecasting half of the project the proposal, the
+Chapter 2 literature review and the `ARCHITECTURE_IMPROVEMENTS.md` register
+remain the only written specification, and several of its details are already
+superseded by decisions made for the CPI wave (see §8).
 
 ## 1. Purpose and scope
 
 Project Abacus is a Harvard Extension School capstone (team: Nirali Dayal,
-Heera Mathew, Bonnie Ng, Jamal O'Garro, Wayne Tao) that tests whether a
+Heera Mathew, Bonnie Ng, Jamal O'Garro, Wayne Tao;
+`chapter2_literature_review.md`, title block) that tests whether a
 spatio-temporal graph neural network (ST-GNN) produces more accurate
 out-of-sample forecasts than a broad benchmark panel, for two targets: monthly
 U.S. headline CPI (macro) and quarterly retailer revenue (corporate). The
@@ -50,8 +51,10 @@ separate throughout:
   the pre-registration is the authority and this document is not permitted to
   drift from it.
 - **The corporate-revenue wave**, which has no equivalent freeze. Its last
-  written specification is the locked proposal and the Chapter 2 literature
-  review. Its data path is not yet authorized: `config/macro_data_contract.json`
+  written specification is the locked proposal, the Chapter 2 literature
+  review, and the `ARCHITECTURE_IMPROVEMENTS.md` register, which supplies
+  parameters the other two leave open (§5). Its data path is not yet
+  authorized: `config/macro_data_contract.json`
   declares `"wrds_enabled": false`, `"revenue_source": "none"`, and
   `"corporate_targets": []`, and `config/edgar_sources.json` marks its
   candidate CIK set `"pending_team_approval"`.
@@ -99,8 +102,8 @@ separate throughout:
   one. Note also that this repository is private (`README.md`, "Running the
   project"), so "reusable" is a stated intention, not a current property.
 
-**Non-goals**. The first four are the proposal's own delimitations, preserved
-by every later document; the last three are exclusions the later documents
+**Non-goals**. The first four are the proposal's own delimitations, which no
+later document reverses; the last three are exclusions the later documents
 added:
 
 - Forecasting stock prices or equity returns. The targets are fundamentals
@@ -142,10 +145,11 @@ What exists in the repository today, with evidence:
   bounds, `validate_events` rejects malformed or conflicting events,
   `SnapshotWriter` publishes atomically and immutably, and `events_asof`
   reconstructs what was knowable at a given forecast origin. Three separate
-  content hashes (economic content, acquisition artifact, run identity)
-  distinguish "the data changed" from "we re-fetched it" from "the pipeline
-  changed" (`docs/data-pipeline.md`, "The three identities").
-- **One published artifact**: the `source-preview-v5-monthly-native-level-v1`
+  identities, each hashed independently (economic content, acquisition
+  artifact, run identity), distinguish "the data changed" from "we re-fetched
+  it" from "the pipeline changed" (`docs/data-pipeline.md`, "The three
+  identities").
+- **One active published artifact**: the `source-preview-v5-monthly-native-level-v1`
   policy, publishing 33 native-level source channels (29 retained Part C
   predictors, the `CPIAUCNS` target, and the three Route A decomposition
   inputs `CPILFENS`/`CPIUFDNS`/`CPIENGNS`) on a 432-origin monthly grid from
@@ -155,7 +159,10 @@ What exists in the repository today, with evidence:
   (`config/macro_data_contract.json`, exclusions list). This publication is
   explicitly a preview: no target transformation, training, or inference is
   activated, and source qualification is pending
-  (`docs/data-pipeline.md`, "Coverage and qualification").
+  (`docs/data-pipeline.md`, "Coverage and qualification"). An older
+  two-series pair under `data/derived/` is also committed, retained for
+  historical compatibility and not the active input (`README.md`, "Current
+  data delivery").
 - **A shared typed package** (`src/abacus_core`; `README.md`, "Layout", with
   its components named throughout
   `docs/data-pipeline.md`) implementing the acquisition, validation,
@@ -174,11 +181,16 @@ What exists in the repository today, with evidence:
   `abacus_alignment.py`, `abacus_temporal.py`, `abacus_transformations.py`,
   `abacus_timing.py`, `abacus_scaling.py`, `abacus_diagnostics.py` and
   `abacus_provenance.py` are compatibility re-exports of the corresponding
-  `src/abacus_core` modules, and each says so in its own docstring. Only
+  `src/abacus_core` modules, and each says so in its own docstring.
+  `abacus_series.py` is the same kind of module with two thin wrappers added,
+  which supply the legacy default project root. That leaves
   `abacus_baselines.py` (fixed development baselines) and `abacus_alfred.py`
-  hold standalone code. This specification does not attempt to certify any of
-  it against Part F.2, since that certification is exactly what the
-  outstanding `V-2`–`V-8` verification gates (§8) exist to do.
+  (which forwards to the typed client but adds its own key loading and
+  acquisition helpers) as the only two carrying substantial code of their own.
+  This specification does not attempt to certify any of it against Part F.2,
+  and neither does anything else in the repository: the outstanding `V-2`–`V-8`
+  gates (§8.3) verify series identities, NSA variants, transformation
+  parameters and the construction-overlap list, not code.
 - **A frozen pre-registration** for the CPI wave, `docs/preregistration.md`,
   hash-ledgered in `docs/preregistration.FROZEN.md` at v1.1
   (SHA-256 `afd42140da3405b0a99a34cc25b3a2dd7ef6ef766edb6e20806d879ff9e44d32`,
@@ -187,9 +199,9 @@ What exists in the repository today, with evidence:
   coverage sweep), committed at `verification/v1-alfred-vintages/` (PR #13,
   2026-09-23). Its result materially complicates the pre-registration's own
   "why 1990" argument; see §8.1. This is the most consequential open item in
-  the repository right now, more so than either of the two `§20` decisions the
-  team-lead's brief for this document flagged as open, both of which are in
-  fact already resolved (§8.2).
+  the repository right now, more so than either of the two `§20` decisions
+  still sometimes described as open, both of which are in fact already
+  resolved (§8.2).
 - **No corporate-data activation.** `config/edgar_sources.json` declares a
   candidate five-retailer CIK set (Walmart, Target, Costco, Home Depot and
   Lowe's) with `"qualification_status": "pending_qualification"`
@@ -254,9 +266,11 @@ specification.
   (§8.3). Nothing reconciles Part C's 31 rows with its own stated 30, and
   nothing states which of the two `N = 30` is meant to be.
 - **Edge construction (A-6, A-7, A-9, PR-7.1–PR-8.3).** The macro↔macro edge
-  procedure is a complete replacement both of the proposal's
-  ElasticNet-plus-Bonferroni design and of the register's implemented
-  ADF-prescreen / BIC-lag / BH design (A-6;
+  procedure is a complete replacement both of the ElasticNet-prefiltered
+  Granger design the proposal's Subproblems specify (the register describes
+  the pre-lock version of that design as ElasticNet plus Bonferroni at
+  p<0.05, a correction the locked proposal text does not name) and of the
+  register's implemented ADF-prescreen / BIC-lag / BH design (A-6;
   `ARCHITECTURE_IMPROVEMENTS.md` §3, "Edge construction"). The
   build-validate split is not part of this replacement: it governs
   macro→corporate edges only, and is covered in §5 and §8.4. The replacement
@@ -405,10 +419,10 @@ histories selects a study start of **2015-02-18**, not 1990
 corporate wave is authorized: `companyfacts` endpoint per CIK, forms limited
 to 10-Q/10-Q/A/10-K/10-K/A, a 70–110-day duration filter for quarterly facts,
 and an availability convention of filed-date-plus-one-day UTC. That duration
-filter addresses the "annual facts leaking into quarterly series" bug, but it
-is tighter than the fix the register records for it, a 60–120-day band
-(`ARCHITECTURE_IMPROVEMENTS.md` §4, pipeline-hardening item 2), and no
-document explains the narrowing. None of this is
+filter addresses the bug in which 10-K annual facts leaked into quarterly
+revenue series, but it is tighter than the fix the register records for it,
+a 60–120-day band (`ARCHITECTURE_IMPROVEMENTS.md` §4, pipeline-hardening
+item 2), and no document explains the narrowing. None of this is
 active: CIK selection is `pending_team_approval`, every concept is
 `pending_qualification`, and the macro data contract's `wrds_enabled` flag is
 `false`. The original proposal names WRDS/Capital IQ as the intended source
@@ -495,9 +509,10 @@ parameter table names where to land if it is not: "Study period | 1990–2025,
 gated on the ALFRED first-vintage verification (A-5). Fallback: 2000–2025."
 
 `V-1` has been executed (`verification/v1-alfred-vintages/`, PR #13,
-2026-09-23) and the result is not what A-3 anticipated. Applying PR-3.2's
-rule literally, "study start = max(1990, earliest date at which ≥80% of the
-candidate pool has vintage coverage)", to the 29 Part C predictors' actual
+2026-09-23) and the result is not what A-3 anticipated. Applying the
+study-start rule literally, as A-5's table states it ("max(1990, earliest
+date at which ≥80% of the candidate pool has vintage coverage)"; PR-3.2
+registers the same rule in shorthand), to the 29 Part C predictors' actual
 ALFRED vintage histories selects **2015-02-18**, not 1990
 (`verification/v1-alfred-vintages/report.md`). The reason is a gap between
 two different things a series can be said to have: how far back its
@@ -577,9 +592,10 @@ check for the three underlying-inflation series; the TCU NSA drop test; eight
 named series-identity fact-checks; the construction-overlap list freeze; the
 Arm 2 `d*`/`l*`/`L_max` determination; the `DTWEXBGS` linked-history check)
 remain open per `docs/preregistration.md` F.1.2, which §20 summarises as
-"eight verification executions, none a decision: V-1 through V-8". None of the node-set,
-transformation, or edge-family machinery in A-6 through A-12 can be certified
-complete until these run, independent of how §8.1 is resolved.
+"eight verification executions, none a decision: V-1 through V-8". None of
+the node-set, transformation, or edge-family machinery in A-6 through A-12
+can be certified complete until these run, independent of how §8.1 is
+resolved.
 
 ### 8.4 Macro→corporate and corporate↔corporate edges: outside the freeze
 
@@ -736,10 +752,10 @@ this repository.
 | §6 Study-start verification | `verification/v1-alfred-vintages/report.md` | "Result"; "Addendum" |
 | §6 EDGAR mechanics | `config/edgar_sources.json`; `ARCHITECTURE_IMPROVEMENTS.md` | `policy`, `concepts`, `sources`; §4 pipeline-hardening item 2 |
 | §6 WRDS pull gating | `ARCHITECTURE_IMPROVEMENTS.md`; VAULT `blueprint-v5-execution-checkpoint-2026-09-18.md` | §2; whole file |
-| §6 Corporate target definition; curation evidence base | `research/predictor_curation_companion_2026-09-08.md`; `research/exogenous_predictors_COMBINED_verified_2026-09-07.md` | §1 "Revenue: disposition of the supplied list's 50 rows"; header and "Readiness" note |
+| §6 Corporate target definition; curation evidence base | `research/predictor_curation_companion_2026-09-08.md`; `research/exogenous_predictors_COMBINED_verified_2026-09-07.md` | Companion: §1 "Revenue: disposition of the supplied list's 50 rows", plus its header line and "Readiness" note. Combined report: whole document |
 | §6 WRDS access recorded unavailable | `config/macro_data_contract.json` | `excluded_inputs`, `WRDS/Compustat` entry |
 | §7 Acceptance criteria | `docs/preregistration.md` | §19 (PR-19.1–PR-19.13); PR-1.5; PR-8.3; PR-16.5; PR-16.6; PR-14.5 |
-| §8.1 Study-start conflict | `docs/preregistration.md`; `docs/preregistration.FROZEN.md`; `verification/v1-alfred-vintages/` | A-3 (incl. the 2000–2025 fallback), PR-3.2, PR-3.12; ledger preamble; `report.md`, `observation_vs_vintage.md` |
+| §8.1 Study-start conflict | `docs/preregistration.md`; `docs/preregistration.FROZEN.md`; `verification/v1-alfred-vintages/` | A-5 (study-start rule), A-3 (incl. the 2000–2025 fallback), PR-3.2, PR-3.12; ledger preamble and the v1.0 entry's "Verify this entry" note; `report.md`, `observation_vs_vintage.md` |
 | §8.2 `§20` resolution | `docs/preregistration.FROZEN.md`; `docs/preregistration.md` | v1.0/v1.1 entries; §20, amendment log |
 | §8.3 Open verification gates | `docs/preregistration.md` | F.1.2, V-2–V-8 |
 | §8.4 Corporate edges outside the freeze | `ARCHITECTURE_IMPROVEMENTS.md`; `chapter2_literature_review.md` | §2 (N4); §2.4 |
