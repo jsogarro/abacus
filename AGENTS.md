@@ -99,8 +99,20 @@ Read this before making changes.
   Searching the task ID then returns the issue and its PR together. Use the
   issue's own wording unless the PR covers only part of it, in which case
   keep the prefix and describe the part. Work with no issue behind it
-  (tooling, docs, repo chores) keeps the observed `<type>: <summary>` form —
-  `chore: add CODEOWNERS ...`, `docs: ...`.
+  (tooling, docs, repo chores) keeps the `<type>: <summary>` form.
+- **Capitalize the summary; an all-lowercase title is not acceptable.** The
+  `<type>:` tag stays lowercase, the sentence after it opens with a capital,
+  and there is no trailing period:
+
+  ```
+  good   ci: Run the gates only when their inputs change
+  bad    ci: run the gates only when their inputs change
+  ```
+
+  Task-ID titles inherit the issue's own capitalization and already satisfy
+  this. Because `main` is squash-only, the PR title becomes the commit subject
+  on `main` verbatim — a lowercase title is permanent in `git log`, so this is
+  a history convention, not a cosmetic one.
 - **Link the PR to its issue with a closing keyword in the body**, in the
   Context section: `Closes #112`. One keyword per issue when a branch covers
   several — `Closes #32, closes #35`. GitHub then shows the PR under
