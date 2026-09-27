@@ -99,20 +99,28 @@ Read this before making changes.
   Searching the task ID then returns the issue and its PR together. Use the
   issue's own wording unless the PR covers only part of it, in which case
   keep the prefix and describe the part. Work with no issue behind it
-  (tooling, docs, repo chores) keeps the `<type>: <summary>` form.
-- **Capitalize the summary; an all-lowercase title is not acceptable.** The
-  `<type>:` tag stays lowercase, the sentence after it opens with a capital,
-  and there is no trailing period:
+  (tooling, docs, repo chores) uses the scoped form below instead.
+- **Non-issue titles are `<type>(<Scope>): <Title Case Summary>`.** The type
+  tag is lowercase, the scope sits in parentheses and is capitalized as the
+  thing it names, and the summary is in title case with no trailing period.
+  An all-lowercase title is not acceptable:
 
   ```
-  good   ci: Run the gates only when their inputs change
+  good   chore(CI): Run the Gates Only When Their Inputs Change
   bad    ci: run the gates only when their inputs change
   ```
 
-  Task-ID titles inherit the issue's own capitalization and already satisfy
-  this. Because `main` is squash-only, the PR title becomes the commit subject
-  on `main` verbatim — a lowercase title is permanent in `git log`, so this is
-  a history convention, not a cosmetic one.
+  Title case means every principal word is capitalized; short articles,
+  conjunctions and prepositions stay lowercase unless they open or close the
+  title (`the`, `of`, `to`, `and`, `in`, `for`). Scope is optional when there
+  is no meaningful one — `docs: Describe the Plan A Board`.
+- **Task-ID titles are the exception: mirror the issue verbatim, including
+  its capitalization.** Issue titles are sentence case, and copying them
+  exactly is what makes a task-ID search return the issue and its PR
+  together. Do not retitle an issue's wording into title case.
+- Because `main` is squash-only, the PR title becomes the commit subject on
+  `main`, and the squash subject is fixed at merge time — renaming the PR
+  afterwards does not rewrite `git log`. Get the title right before merging.
 - **Link the PR to its issue with a closing keyword in the body**, in the
   Context section: `Closes #112`. One keyword per issue when a branch covers
   several — `Closes #32, closes #35`. GitHub then shows the PR under
