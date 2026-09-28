@@ -755,11 +755,17 @@ and contract are internally consistent, that referenced evidence text
 actually contains the claimed series ID, and that the closed policy fields
 have not been silently loosened. It supports the legacy
 `abacus-macro-data-contract-v1` envelope, the closed `v2` envelope (v1 plus
-`publication_lags` and `construction_overlap_pairs`), and the active closed
-`v3` envelope (v1 plus `source_request`, with the source-preview target
-policy). `v3` is not a superset of `v2`: each schema's field set is matched
-exactly, so a v3 contract carrying `publication_lags` or
-`construction_overlap_pairs` is rejected.
+`publication_lags` and `construction_overlap_pairs`), the active closed `v3`
+envelope (v1 plus `source_request`, with the source-preview target policy), and
+the closed `v4` envelope (v1 plus all three). Each schema's field set is matched
+exactly in both directions, so `v3` is not a superset of `v2` and a v3 contract
+carrying `publication_lags` or `construction_overlap_pairs` is still rejected:
+`v4` is the version under which a source-preview contract declares them. Schema
+versions are append-only, so adding `v4` leaves every existing `v1`/`v2`/`v3`
+declaration validating exactly as before. `is_source_preview_schema(schema)`
+reports whether a schema selects the source-preview mode, which `v3` introduced
+and `v4` retains; downstream source-preview branches call it instead of
+comparing against a single literal.
 
 ### Public API
 
@@ -782,6 +788,10 @@ exactly, so a v3 contract carrying `publication_lags` or
 - `canonical_config_digest(registry, contract) -> str`: SHA-256 over the
   JSON-serialized `{registry, contract}` pair with sorted keys: key order
   and whitespace are irrelevant, but list order is significant.
+- `is_source_preview_schema(schema) -> bool`: reports whether a contract
+  schema string is a source-preview envelope (`v3` or `v4`). Downstream
+  source-preview branches call it so that adding a version does not require
+  finding every literal comparison.
 
 ### Invariants
 
@@ -2383,9 +2393,10 @@ fit for use.
 - `capture_snapshot(*, source_root) -> EvidenceSnapshot`: reads configs and
   source research documents, re-validates via
   `abacus_core.series.validate_series_config`, checks the registry's series
-  count/ordering against the active contract schema (33 for
-  `abacus-macro-data-contract-v3`, else 38), builds the two excerpts and the
-  manifest, and re-checks input identity again before returning.
+  count/ordering against the active contract schema (33 for a source-preview
+  schema, `abacus-macro-data-contract-v3` or `-v4`, else 38), builds the two
+  excerpts and the manifest, and re-checks input identity again before
+  returning.
 - `recheck_snapshot(*, source_root, resource_root) -> EvidenceSnapshot`:
   recaptures a fresh snapshot and asserts it matches what is already
   published on disk, rejecting stale or divergent published resources.

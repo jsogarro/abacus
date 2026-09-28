@@ -22,7 +22,10 @@ from . import derived
 from .cache import Snapshot, SnapshotAbsent, SnapshotError, SnapshotExpectations, SnapshotStore
 from .contracts import AcquisitionRequestV1
 from .delivery import FilePayload, RESOURCE_PATHS
-from .series import SeriesContract, SeriesRegistry, canonical_config_digest, load_series_config, selected_series
+from .series import (
+    SeriesContract, SeriesRegistry, canonical_config_digest, is_source_preview_schema,
+    load_series_config, selected_series,
+)
 from .source_resources import SourceResourceSet
 from .types import JSONValue, decode_json
 
@@ -237,8 +240,8 @@ def _source_preview_policy(
         if type(payload.get(key)) is not type(expected) or payload.get(key) != expected:
             raise MaterializationError("Source preview policy envelope has an unsupported value.")
     source_request = contract.get("source_request")
-    if contract.get("schema") != "abacus-macro-data-contract-v3" or not isinstance(source_request, dict):
-        raise MaterializationError("Source preview policy requires the v3 source request.")
+    if not is_source_preview_schema(contract.get("schema")) or not isinstance(source_request, dict):
+        raise MaterializationError("Source preview policy requires the source-preview request.")
     if (
         source_request.get("purpose") != "model_v1"
         or source_request.get("observation_start") != payload["requested_start"]
@@ -246,7 +249,7 @@ def _source_preview_policy(
         or source_request.get("realtime_start") != _REQUEST_REALTIME[0]
         or source_request.get("realtime_end") != _REQUEST_REALTIME[1]
     ):
-        raise MaterializationError("Source preview request does not match the v3 source contract.")
+        raise MaterializationError("Source preview request does not match the source contract.")
     feature_payload = payload.get("feature_policy")
     if not isinstance(feature_payload, dict) or set(feature_payload) != _FEATURE_KEYS:
         raise MaterializationError("Source preview feature policy is incomplete.")

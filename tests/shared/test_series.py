@@ -254,6 +254,20 @@ def v3_contract(registry, contract):
     return registry, contract, documents
 
 
+def v4_contract(registry, contract):
+    registry, contract, documents = v3_contract(registry, contract)
+    contract.update(
+        schema="abacus-macro-data-contract-v4",
+        publication_lags={
+            "unit": "months",
+            "clock_policy": "synthetic monthly release clock",
+            "series": {"CPIAUCNS": 0, "UNRATE": 2},
+        },
+        construction_overlap_pairs=[["CPIAUCNS", "UNRATE"]],
+    )
+    return registry, contract, documents
+
+
 class SeriesTests(unittest.TestCase):
     def setUp(self):
         self.registry, self.contract, self.documents = fixture()
@@ -381,6 +395,41 @@ class SeriesTests(unittest.TestCase):
                 contract = v2_contract(self.contract, overlap_pairs=pairs)
                 with self.assertRaises(SeriesConfigError):
                     self.validate(contract=contract)
+
+    def test_v4_envelope_joins_the_source_request_to_the_v2_lag_declarations(self):
+        registry, contract, documents = v4_contract(self.registry, self.contract)
+        before = copy.deepcopy((registry, contract))
+
+        self.assertIsNone(self.validate(registry, contract, documents))
+        self.assertEqual((registry, contract), before)
+
+        # Closed in both directions: no predecessor accepts the union, and V4
+        # accepts no predecessor's field set.
+        for schema in ("abacus-macro-data-contract-v1", "abacus-macro-data-contract-v2",
+                       "abacus-macro-data-contract-v3"):
+            demoted = copy.deepcopy(contract)
+            demoted["schema"] = schema
+            with self.assertRaises(SeriesConfigError):
+                self.validate(registry, demoted, documents)
+        for field in ("publication_lags", "construction_overlap_pairs", "source_request"):
+            incomplete = copy.deepcopy(contract)
+            del incomplete[field]
+            with self.assertRaises(SeriesConfigError):
+                self.validate(registry, incomplete, documents)
+
+        # V4 keeps the V3 source-preview allowances, including empty probes, so
+        # the lag and overlap validators are reachable rather than dead.
+        self.assertEqual(contract["selection"]["cadence_probes"], [])
+        unknown = copy.deepcopy(contract)
+        unknown["publication_lags"]["series"] = {"NOT_A_SERIES": 0}
+        with self.assertRaises(SeriesConfigError):
+            self.validate(registry, unknown, documents)
+        for pairs in ([["UNRATE", "CPIAUCNS"]], [["CPIAUCNS", "CPIAUCNS"]],
+                      [["CPIAUCNS", "UNRATE"], ["CPIAUCNS", "UNRATE"]]):
+            disordered = copy.deepcopy(contract)
+            disordered["construction_overlap_pairs"] = pairs
+            with self.assertRaises(SeriesConfigError):
+                self.validate(registry, disordered, documents)
 
     def test_v2_envelope_is_closed_and_v1_semantics_and_gates_remain_active(self):
         self.assertIsNone(self.validate())

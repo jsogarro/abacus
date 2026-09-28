@@ -26,6 +26,7 @@ from abacus_core.series import (
     SeriesContract,
     SeriesRegistry,
     canonical_config_digest,
+    is_source_preview_schema,
     validate_series_config,
 )
 
@@ -282,9 +283,9 @@ def capture_snapshot(*, source_root: Path) -> EvidenceSnapshot:
         registry = cast(SeriesRegistry, raw_registry)
         contract = cast(SeriesContract, raw_contract)
         selected_ids = tuple(contract["selection"]["model_v1"])
-        if contract["schema"] == "abacus-macro-data-contract-v3":
+        if is_source_preview_schema(contract["schema"]):
             if len(registry["series"]) != 33 or tuple(row["id"] for row in registry["series"]) != selected_ids:
-                raise SnapshotError("The v3 source-preview snapshot requires its ordered 33-source selection")
+                raise SnapshotError("The source-preview snapshot requires its ordered 33-source selection")
         elif len(registry["series"]) != 38:
             raise SnapshotError("The bounded snapshot requires the complete 38-candidate registry")
         references = [ref for row in registry["series"] for ref in row["evidence"]]
