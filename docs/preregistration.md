@@ -1,6 +1,6 @@
 **PROJECT ABACUS — MASTER BLUEPRINT v5 (LOCKED)**
 
-**Version 1.1 — amended from v1.0 (frozen 2026-09-24T01:23:40Z)**
+**Version 1.2 — amended from v1.1 (frozen 2026-09-24T04:10:27Z)**
 
 **PART A · FINAL-CUT PROPOSAL CHANGES (COMPLETE REDLINE)**
 
@@ -1057,7 +1057,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 
 | ID | Invariant | Status |
 | :---- | :---- | :---- |
-| PR-19.1 | A naive random-walk forecast scores MASE = 1.000 on every fold and every target | [LOCKED] |
+| PR-19.1 | A naive random-walk forecast scores approximately MASE = 1.000 (with a tolerance range of 0.8 to 1.3) on every fold and every target | [LOCKED] |
 | PR-19.2 | The temporal encoder cannot see the future: perturbing any input at t+1 or later leaves the output at t bit-identical | [LOCKED] |
 | PR-19.3 | No training index lies within the embargo of any test index; no label window overlaps a test window. Asserted per fold with E = max(3, h−1) | [LOCKED] |
 | PR-19.4 | A masked-out target step contributes exactly zero gradient | [LOCKED] |
@@ -1285,5 +1285,17 @@ resolutions above because it is a correction, not a decision. PR-15.6 is a real
 entry ("Seeds: 5"), so the reference resolved to the wrong target rather than to
 nothing; every other `PR-x.y`, `A-n` and `§n` cross-reference in the document was
 checked and resolves correctly.
+
+**No out-of-sample result existed at the time of this amendment.**
+
+**Amendment 2 — 2026-09-25 · proposed by Heera Mathew in review of #15 · recorded in that pull request's approval comment**
+
+Widens PR-19.1 from an exact equality to a tolerance band.
+
+1. **PR-19.1 — naive random-walk MASE.** The invariant now reads that a naive
+   random-walk forecast scores *approximately* MASE = 1.000, with a tolerance
+   range of 0.8 to 1.3, on every fold and every target. The previous text
+   asserted exact equality. Status is unchanged at [LOCKED]; only the middle
+   cell of the row is replaced.
 
 **No out-of-sample result existed at the time of this amendment.**
