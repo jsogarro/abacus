@@ -158,6 +158,7 @@ mom_stationarity_results = pd.Series({
 
 mom_stationarity_results
 
+
 # In[ ]:
 
 
@@ -337,6 +338,7 @@ for horizon in CPI_HORIZONS:
 rolling_summary = pd.DataFrame(rolling_fold_rows)
 rolling_summary
 
+
 # In[ ]:
 
 
@@ -372,6 +374,7 @@ for horizon in CPI_HORIZONS:
 
 fold_summary = pd.DataFrame(expanding_fold_rows)
 fold_summary
+
 
 # ## CPIAUCNS target structure
 # 
@@ -473,6 +476,7 @@ pi_summary = pd.DataFrame([
 print("pi^h = (1200/h)[ln P_(t+h) - ln P_t], P = CPIAUCNS (NSA)")
 print(pi_summary.to_string(index=False))
 cpi_target_df.head()
+
 
 # ## Task 2.1.2 - CPIAUCNS purging audit
 # 
@@ -576,6 +580,7 @@ purge_audit = pd.DataFrame(purge_rows)
 assert (purge_audit.loc[purge_audit["window"].eq("deliberate_leak_demo"), "status"] == "failed").all()
 purge_audit
 
+
 # ## Task 2.1.3 - Embargo and purge audit
 # 
 # `len(embargo_positions) == expanding_policy.embargo_months` only compared a fold to the policy that built it, so it passed by construction, and the fold geometry itself used a flat purge=0/embargo=5 regardless of horizon. Folds are now built per horizon in the two cells above with PR-3.4's purge = h and PR-3.5's embargo = max(3, h-1), so this cell instead calls `assert_embargo_sufficient` and `assert_purge_matches_horizon` from `abacus_core.experiment_contracts` across every horizon in `CPI_HORIZONS`, for every fold set that was actually built — expanding folds, plus any rolling window whose `rolling_status` has been verified (currently none: rolling stays `"pending"` until a real fitted-consumer audit exists, so `RollingUnavailableError` is raised and caught in the rolling-folds cell instead of being silently bypassed). A synthetic fold with a deliberately insufficient embargo is included to prove the check is falsifiable.
@@ -671,6 +676,7 @@ assert (embargo_audit.loc[embargo_audit["window"].eq("deliberate_violation_demo"
 print(embargo_audit["embargo_status"].value_counts().to_string())
 print(embargo_audit["purge_status"].value_counts().to_string())
 embargo_audit
+
 
 # ## Step 2.1 outcomes
 # 
