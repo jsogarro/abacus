@@ -44,9 +44,12 @@ from pathlib import Path
 import pandas as pd
 
 # Notebook loading must never import the materializer or replay source history.
-# Pure contract helpers (timing, temporal) may be imported for the fold audit;
-# acquisition, caching, derivation and materialization modules may not.
-READ_ONLY_CORE_MODULES = {"abacus_core", "abacus_core.timing", "abacus_core.temporal"}
+# Pure contract helpers (timing, temporal, experiment_contracts) may be imported
+# for the fold audit; acquisition, caching, derivation and materialization
+# modules may not.
+READ_ONLY_CORE_MODULES = {
+    "abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts",
+}
 original_import = builtins.__import__
 def read_only_import(name, *args, **kwargs):
     if name.startswith("abacus_core") and name not in READ_ONLY_CORE_MODULES:
