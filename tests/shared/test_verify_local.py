@@ -71,6 +71,36 @@ if [[ "$1" == run ]]; then /bin/cat > "$VERIFY_CHECK_BODY"; fi
         self.assertEqual(result.returncode, 2)
         self.assertFalse(self.log.exists())
 
+    def test_typecheck_runs_after_suite_failure_and_either_failure_stops_export(self):
+        self.assertEqual(self.run_script().returncode, 0)
+        python = self.root / "python"
+        python.write_text('''#!/bin/bash
+echo "$*" >> "$CALLS"
+case "$*" in
+  scripts/run_required_suite.py*) exit "$SUITE_STATUS" ;;
+  "-m mypy "*) exit "$TYPECHECK_STATUS" ;;
+  notebook/Abacus_Unified_STGNN_FINAL.py) exit 23 ;;
+esac
+''')
+        python.chmod(0o755)
+        calls = self.root / "calls"
+        for suite, typecheck in ((1, 0), (0, 1), (1, 1), (0, 0)):
+            with self.subTest(suite=suite, typecheck=typecheck):
+                calls.write_text("")
+                result = subprocess.run(
+                    ["bash", str(self.body)], capture_output=True, text=True, timeout=10,
+                    env={**os.environ, "PATH": f"{self.root}:{os.defpath}",
+                         "CALLS": str(calls), "SUITE_STATUS": str(suite),
+                         "TYPECHECK_STATUS": str(typecheck)},
+                )
+                commands = calls.read_text().splitlines()
+                self.assertEqual(result.returncode, 1 if suite or typecheck else 23)
+                suite_index = next(i for i, c in enumerate(commands)
+                                   if c.startswith("scripts/run_required_suite.py"))
+                self.assertTrue(commands[suite_index + 1].startswith("-m mypy "))
+                self.assertEqual("notebook/Abacus_Unified_STGNN_FINAL.py" in commands,
+                                 not (suite or typecheck))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   shared-tests:
-    # Keep this check name stable for required-status-check configuration.
+    # Keep this name stable: main's ruleset requires this check by name.
     name: abacus-shared-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -25,8 +25,18 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+      - name: Decide whether any gate input changed
+        id: scope
+        env:
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: bash ./.github/scripts/gate-scope.sh >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
+        if: steps.scope.outputs.run == 'true'
       - name: Build the project image
+        if: steps.scope.outputs.run == 'true'
         # Layer cache in the Actions cache: a commit that leaves the Dockerfile
         # and the requirement files untouched restores the image instead of
         # rebuilding it (~108 s measured on 2026-09-19).
@@ -38,21 +48,23 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Record the resolved environment
+        if: steps.scope.outputs.run == 'true'
         run: |
           docker run --rm abacus python --version | tee ci-environment.txt
           docker run --rm abacus python -m pip freeze >> ci-environment.txt
           docker run --rm abacus python -m pip check
       - name: Required suite (shared, notebook, tooling)
+        if: steps.scope.outputs.run == 'true'
         run: >-
           docker run --rm -v "$PWD":/work -w /work abacus
           python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling
-      - name: Typecheck the shared package
-        if: success() || failure()
+      - name: Typecheck the shared package and required-suite runner
+        if: (success() || failure()) && steps.scope.outputs.run == 'true'
         run: >-
           docker run --rm -v "$PWD":/work -w /work abacus
           python -m mypy --cache-dir /tmp/abacus-mypy-cache
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: always() && steps.scope.outputs.run == 'true'
         with:
           name: resolved-test-environment
           path: ci-environment.txt

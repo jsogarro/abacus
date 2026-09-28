@@ -537,6 +537,31 @@ class RequiredSuiteTests(unittest.TestCase):
         self.assertEqual(report["problems"], [])
         self.assert_counts(report["counts"], discovered=1, tests_run=1, successes=1)
 
+    def test_generator_methods_cannot_pass_with_failure_and_pass_controls(self) -> None:
+        for base in ("TestCase", "IsolatedAsyncioTestCase"):
+            for prefix in ("", "async "):
+                with self.subTest(base=base, prefix=prefix):
+                    directory = self.suite(f"generator-{base}-{bool(prefix)}", f"""
+                        import unittest
+                        class Cases(unittest.{base}):
+                            {prefix}def test_never_iterated(self):
+                                self.fail("generator body must not silently pass")
+                                yield 1
+                    """)
+                    for in_process in (False, True):
+                        summary = self.summary(self.cli(directory, in_process=in_process), 1)
+                        report, = self.reports(summary)
+                        self.assertIn("uniterated_generator", report["problems"])
+                        self.assertIs(report["passed"], False)
+        failed = self.suite("ordinary-failure", PASSING.replace("6 * 7, 42", "6 * 7, 0"))
+        passed = self.suite("ordinary-pass")
+        summary = self.summary(self.cli(failed, passed), 1)
+        failure, success = self.reports(summary)
+        self.assert_counts(failure["counts"], discovered=1, tests_run=1, failures=1)
+        self.assertIs(failure["passed"], False)
+        self.assert_counts(success["counts"], discovered=1, tests_run=1, successes=1)
+        self.assertIs(success["passed"], True)
+
     def test_suite_that_terminates_the_interpreter_cannot_pass(self) -> None:
         directory = self.suite("terminate", """
             import os

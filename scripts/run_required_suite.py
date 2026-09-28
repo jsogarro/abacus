@@ -6,8 +6,9 @@ runs one directory here instead, which is what
 ``coverage run .../run_required_suite.py --in-process SUITE`` needs to measure a
 suite directly; parent coverage does not measure child interpreters without
 separate configuration. Expected failures also fail required checks, and a
-coroutine test method on a plain ``TestCase`` is an error rather than a success,
-because unittest never awaits it. This is not a network guard.
+coroutine test method on a plain ``TestCase`` fails the gate because unittest
+never awaits it. Generator and async-generator test methods also fail the gate
+because unittest never iterates them. This is not a network guard.
 """
 
 from __future__ import annotations
@@ -112,19 +113,20 @@ def _check_import_roots(directory: Path) -> None:
         raise ImportError("Suite import roots already loaded: " + ", ".join(occupied))
 
 
-def _unawaited_tests(suite: unittest.TestSuite) -> list[str]:
-    """Report test methods unittest will call without awaiting, which always pass."""
-    unawaited: list[str] = []
+def _unexecuted_tests(suite: unittest.TestSuite) -> list[tuple[str, str]]:
+    """Report methods whose bodies unittest never awaits or iterates."""
+    unexecuted: list[tuple[str, str]] = []
     for test in suite:
         if isinstance(test, unittest.TestSuite):
-            unawaited.extend(_unawaited_tests(test))
-            continue
-        if isinstance(test, unittest.IsolatedAsyncioTestCase):
+            unexecuted.extend(_unexecuted_tests(test))
             continue
         method = getattr(test, getattr(test, "_testMethodName", ""), None)
-        if inspect.iscoroutinefunction(method):
-            unawaited.append(test.id())
-    return unawaited
+        if inspect.isgeneratorfunction(method) or inspect.isasyncgenfunction(method):
+            unexecuted.append((test.id(), "uniterated_generator"))
+        elif (inspect.iscoroutinefunction(method)
+              and not isinstance(test, unittest.IsolatedAsyncioTestCase)):
+            unexecuted.append((test.id(), "unawaited_coroutine"))
+    return unexecuted
 
 
 def _run_direct(directory: Path, pattern: str, stream: TextIO) -> SuiteReport:
@@ -144,9 +146,9 @@ def _run_direct(directory: Path, pattern: str, stream: TextIO) -> SuiteReport:
                 suite = loader.discover(str(directory), pattern=pattern,
                                         top_level_dir=str(directory))
                 discovered = suite.countTestCases()
-                for identifier in _unawaited_tests(suite):
-                    stream.write(f"UNAWAITED COROUTINE {identifier}\n")
-                    problems.append("unawaited_coroutine")
+                for identifier, problem in _unexecuted_tests(suite):
+                    stream.write(f"{problem.upper().replace('_', ' ')} {identifier}\n")
+                    problems.append(problem)
             except (Exception, SystemExit):
                 discovery_errors += 1
                 problems.append("discovery_exception")

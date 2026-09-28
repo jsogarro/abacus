@@ -26,8 +26,13 @@ printf '[2/5] Check dependencies, run required tests, and typecheck\n'
 python -m pip check
 python -c 'import IPython, ipykernel, jupyterlab'
 python -m abacus_core.materialize --project-root /work --check
-python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling
-python -m mypy --cache-dir /tmp/abacus-mypy-cache
+suite_status=0
+python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling || suite_status=$?
+typecheck_status=0
+python -m mypy --cache-dir /tmp/abacus-mypy-cache || typecheck_status=$?
+if (( suite_status != 0 || typecheck_status != 0 )); then
+    exit 1
+fi
 
 printf '[3/5] Run the generated Python export\n'
 python notebook/Abacus_Unified_STGNN_FINAL.py
