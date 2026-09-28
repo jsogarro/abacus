@@ -54,6 +54,8 @@ docs/       Pipeline documentation and editor setup
 
 Start with [docs/data-pipeline.md](docs/data-pipeline.md) for the implemented
 flow and [data/README.md](data/README.md) for the CSV and manifest schema.
+See [docs/technical-specification.md](docs/technical-specification.md) for what
+the project targets, grounded in the pre-registration and the locked proposal.
 
 This repository is a curated subset of the working project. Development tooling, drafts, provider caches, environments and Word exports stay out of Git; Markdown is the repository deliverable for documents.
 
@@ -117,11 +119,14 @@ cached builds are faster. The script locates the checkout from its own path, so
 it can also be invoked by absolute path from another directory.
 
 The script rebuilds `abacus`, checks the materialized feature identity, runs the
-shared and notebook test suites, runs the Python export, executes all notebook
-cells in a fresh Jupyter kernel, and runs the CSV fixtures and production gate.
-CSV checks use a separate virtual environment with the same hash-locked
-dependencies as CI.
-It stops on the first failure and exits nonzero. Success ends with
+shared, notebook, and tooling unittest suites through the required-suite runner, typechecks
+the shared package and required-suite runner with mypy, runs the Python export, executes all notebook cells
+in a fresh Jupyter kernel, and runs the CSV fixtures and production gate. Each
+suite must discover and pass at least one test; skips and expected failures fail
+the runner. It prints a machine-readable JSON summary. CSV checks use a separate
+virtual environment with the same hash-locked dependencies as CI.
+Mypy runs even if a required suite fails; either failure stops subsequent checks
+and exits nonzero. Other checks stop on the first failure. Success ends with
 `PASS: image, test suites, Python export, notebook execution, and CSV validation.`
 
 The verification mount is read-only. Executed notebook output and temporary
@@ -193,6 +198,44 @@ read-only feature loader; forecasting/bootstrap code is outside this delivery.
 Changes arrive by pull request from a branch, never by direct pushes to `main`. Every pull request follows the template: the context behind the change, what changed, and how it was tested. Ask at least one teammate for a review and merge only after an approval.
 
 Each pull request lands as a single commit. Either keep the branch to one commit, or choose "Squash and merge" so the branch collapses into one commit on `main`. That keeps the history one readable entry per change, which makes a revert a single step.
+
+## Tracking work
+
+Every task in the Plan A schedule has an issue in this repository, and all of
+them sit on the [Project Abacus — Plan A (V1)][board] board. Issue titles begin
+with the task ID from the plan, so searching `1.1.4` finds the issue for that
+row. The body carries the phase, step, version gate, scope tier, owner,
+reviewer, cycle, both due dates, what the task is blocked by, and the notes
+recorded against it.
+
+The board has five columns. `Planned` holds work not yet started, `In progress`
+and `In review` track active work, `Done` is finished, and `Deferred` holds the
+V2 to V5 rows the plan marks "Not in this plan" so they stay filed without
+crowding the queue. Drag a card when the work moves.
+
+Issues are assigned from the Owner column in the plan. Labels let you filter
+without opening the board: `owner:bonnie` and the other `owner:` labels,
+`phase:2` through `phase:7`, `gate:V1` for the version gate, and
+`critical-path` for the 74 tasks on it.
+
+### Linking a pull request to its issue
+
+Add a closing keyword to the pull request description before the branch merges:
+
+```text
+Closes #38
+```
+
+One keyword per issue if a branch covers several, as in `Closes #32, closes
+#35`. GitHub then shows the pull request under Development on the issue and
+closes that issue when the branch merges, which moves the card to `Done`.
+
+Closing keywords are resolved at merge time, so adding one to a pull request
+that has already merged does nothing. To connect work after the fact, open the
+issue, use the gear beside Development in the right sidebar, and link the pull
+request by number.
+
+[board]: https://github.com/users/jsogarro/projects/1
 
 ## Documentation
 

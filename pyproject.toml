@@ -25,7 +25,7 @@ abacus_core = ["py.typed"]
 
 [tool.mypy]
 python_version = "3.12"
-files = ["src/abacus_core"]
+files = ["src/abacus_core", "scripts/run_required_suite.py"]
 strict = true
 disallow_any_explicit = true
 disallow_any_unimported = true

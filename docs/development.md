@@ -77,9 +77,9 @@ explicitly (see [Opening JupyterLab](#opening-jupyterlab) below).
 ## Running tests
 
 `scripts/verify-local.sh` is the full local verification path. It takes no
-arguments, requires Docker, and runs (`set -euo pipefail`, so it stops at the
-first failure, both in the outer script and again inside the container via
-the heredoc's own `set -euo pipefail`):
+arguments and requires Docker. Mypy runs even after a required suite fails;
+either failure stops subsequent checks. Other checks stop at the first failure
+under `set -euo pipefail`. It runs:
 
 1. **Build**: `docker build -t abacus "$repo_root"`, rebuilding the image
    from the current checkout so any Dockerfile or requirements change is
@@ -89,8 +89,9 @@ the heredoc's own `set -euo pipefail`):
    during verification). Inside: `pip check`; a sanity import of `IPython`,
    `ipykernel`, `jupyterlab`; `python -m abacus_core.materialize
    --project-root /work --check` (verifies the published `data/derived-v5/`
-   pair without writing anything); `python -m unittest discover -s
-   tests/shared`; `python -m unittest discover -s notebook/tests`.
+   pair without writing anything); `python scripts/run_required_suite.py
+   tests/shared notebook/tests tests/tooling`; `python -m mypy --cache-dir
+   /tmp/abacus-mypy-cache`.
 3. **Python export**: runs `notebook/Abacus_Unified_STGNN_FINAL.py`
    directly.
 4. **Notebook execution**: executes every cell of
@@ -111,10 +112,13 @@ the heredoc's own `set -euo pipefail`):
 A final line prints `PASS: image, test suites, Python export, notebook
 execution, and CSV validation.`, reached only if every step above succeeded.
 
-The two test suites together (`tests/shared/` plus `notebook/tests/`) hold 28
-genuine test files (`tests/shared/_mypy_cache.py` is a shared fixture module,
-not a test file itself) and roughly 680 `test_` methods across them. They run
-under the standard-library `unittest discover`, not pytest; there is no
+The required-suite runner discovers the three suites (`tests/shared/`,
+`notebook/tests/`, and `tests/tooling/`) through standard-library unittest,
+in a separate interpreter per directory. Each suite must discover and pass at
+least one test; skips and expected failures fail the gate. The runner rejects
+unawaited coroutine methods and uniterated generator methods and prints a JSON
+summary. This does not prove that every counted test executed its body.
+There is no
 `[tool.pytest]` section in `pyproject.toml`. `tests/shared/test_verify_local.py`
 independently tests `verify-local.sh`'s own orchestration logic (mount flags,
 failure propagation, argument rejection) by substituting a fake `docker`
@@ -134,8 +138,8 @@ shared one.
 ## Typing
 
 `pyproject.toml` configures mypy under `[tool.mypy]`: `python_version =
-"3.12"`, `files = ["src/abacus_core"]` (scoped to the shared package only,
-not the whole repository), `strict = true`, plus `disallow_any_explicit`,
+"3.12"`, `files = ["src/abacus_core", "scripts/run_required_suite.py"]`
+(the shared package and required-suite runner), `strict = true`, plus `disallow_any_explicit`,
 `disallow_any_unimported`, `warn_unused_ignores`, `warn_unused_configs`, and
 the `pydantic.mypy` plugin (with `init_typed`, `init_forbid_extra`, and
 `warn_required_dynamic_aliases` all enabled under `[tool.pydantic-mypy]`).
@@ -174,9 +178,12 @@ names, so neither job may be renamed casually.
 timeout) builds the same `abacus` Docker image developers use locally (via
 `docker/build-push-action@v6` with GitHub Actions layer caching), records the
 resolved environment (`python --version`, `pip freeze`, `pip check`,
-uploaded as an artifact), then runs `python -m unittest discover -s
-tests/shared` and `python -m unittest discover -s notebook/tests` inside the
-image with the checkout bind-mounted read-write at `/work`. This covers most
+uploaded as an artifact), then runs `python scripts/run_required_suite.py
+tests/shared notebook/tests tests/tooling` and mypy inside the
+image with the checkout bind-mounted read-write at `/work`. Mypy runs even if
+the required suite fails. Both workflows use `.github/scripts/gate-scope.sh`
+to skip expensive steps when only documentation paths change; each required
+job still reports once. This covers most
 of `verify-local.sh`'s steps 1–2, though it omits step 2's `python -m
 abacus_core.materialize --project-root /work --check` and the
 `IPython`/`ipykernel`/`jupyterlab` import probe, and it runs none of steps

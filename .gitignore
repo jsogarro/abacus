@@ -6,8 +6,16 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/AGENTS.md
+!/CLAUDE.md
 !/scripts/
 !/scripts/verify-local.sh
+!/scripts/run_required_suite.py
+
+# AI coding agent instructions: AGENTS.md is canonical, these point to it.
+!/.cursor/
+!/.cursor/rules/
+!/.cursor/rules/abacus.mdc
 
 # Pinned notebook/script environment; the dashboard image lives outside this repository.
 !/Dockerfile
@@ -52,6 +60,9 @@
 !/resources/evidence/combined.excerpt.md
 !/resources/evidence/companion.excerpt.md
 !/resources/evidence/snapshot.json
+!/resources/determinism/
+!/resources/determinism/**/
+!/resources/determinism/**/*.json
 
 # Shared editor recommendations and setup notes; personal VS Code state stays local.
 !/.vscode/
@@ -66,6 +77,7 @@
 !/docs/module-reference.md
 !/docs/data-contracts.md
 !/docs/development.md
+!/docs/technical-specification.md
 
 # Shared test suite.
 !/tests/
@@ -73,6 +85,8 @@
 !/tests/shared/*.py
 !/tests/shared/**/*.py
 !/tests/shared/test_timing.py
+!/tests/tooling/
+!/tests/tooling/*.py
 
 # Shared notebook tests only; notebook utilities and generated outputs stay local.
 !/notebook/tests/
@@ -132,6 +146,8 @@ data/derived-v5/*
 !/.github/workflows/
 !/.github/workflows/csv-quality.yml
 !/.github/workflows/shared-tests.yml
+!/.github/scripts/
+!/.github/scripts/gate-scope.sh
 !/ci/
 !/ci/check_csv_quality.py
 !/ci/test_csv_quality.py

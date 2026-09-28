@@ -1,0 +1,8 @@
+---
+description: Canonical project rules pointer — read AGENTS.md before editing anything in this repo.
+alwaysApply: true
+---
+
+The canonical rules for working in this repository live in `AGENTS.md` at
+the repo root. Read it before making any change — this file does not repeat
+those rules, only points to them.
