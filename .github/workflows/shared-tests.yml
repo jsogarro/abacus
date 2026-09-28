@@ -53,17 +53,16 @@ jobs:
           docker run --rm abacus python --version | tee ci-environment.txt
           docker run --rm abacus python -m pip freeze >> ci-environment.txt
           docker run --rm abacus python -m pip check
-      - name: Shared package suite
+      - name: Required suite (shared, notebook, tooling)
         if: steps.scope.outputs.run == 'true'
         run: >-
           docker run --rm -v "$PWD":/work -w /work abacus
-          python -m unittest discover -s tests/shared
-      - name: Notebook suite
+          python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling
+      - name: Typecheck the shared package and required-suite runner
         if: (success() || failure()) && steps.scope.outputs.run == 'true'
         run: >-
-          docker run --rm -v "$PWD":/work -w /work
-          abacus
-          python -m unittest discover -s notebook/tests
+          docker run --rm -v "$PWD":/work -w /work abacus
+          python -m mypy --cache-dir /tmp/abacus-mypy-cache
       - uses: actions/upload-artifact@v4
         if: always() && steps.scope.outputs.run == 'true'
         with:

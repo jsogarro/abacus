@@ -51,8 +51,9 @@ Read this before making changes.
   main's branch ruleset — do not rename these CI jobs:
   - **`abacus-shared-tests`** builds and runs inside the project's own
     Docker image (the same image developers use locally), then runs
-    `python -m unittest discover -s tests/shared` and
-    `-s notebook/tests`.
+    `python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling`,
+    followed by mypy for the shared package and required-suite runner even if
+    a suite fails.
   - **`abacus-csv-quality`** deliberately runs *outside* the project image,
     in a minimal `python -I` environment provisioned from
     `ci/requirements-csv-quality.lock` with `--require-hashes
@@ -69,10 +70,11 @@ Read this before making changes.
 
   It rebuilds the `abacus` image, then inside a **read-only** mount runs
   `pip check`, an IPython/ipykernel/jupyterlab import sanity check,
-  `python -m abacus_core.materialize --project-root /work --check`, both
-  `unittest` suites, the notebook's Python export, a full notebook execution
+  `python -m abacus_core.materialize --project-root /work --check`, all three
+  required unittest suites and mypy, the notebook's Python export, a full notebook execution
   via `nbconvert --execute`, and finally the CSV fixtures + gate in an
-  isolated hash-locked venv. It stops at the first failure. This is a
+  isolated hash-locked venv. Mypy runs even after a suite failure; either
+  failure stops subsequent checks. Other checks stop at the first failure. This is a
   superset of CI: CI's `shared-tests.yml` skips the `materialize --check`
   step and the import probe, and runs no notebook/export step at all.
 - To run just the CSV gate locally without the full script, install
