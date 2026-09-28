@@ -1,0 +1,175 @@
+# AGENTS.md
+
+Canonical rules for any AI coding agent (or human) working in this
+repository. This file is the single source of truth — `CLAUDE.md` and
+`.cursor/rules/abacus.mdc` both point here rather than duplicating anything.
+Read this before making changes.
+
+## Build & regenerate
+
+- **Edit `notebook/Abacus_Unified_STGNN_FINAL.ipynb` directly.** There is no
+  builder script for it — the notebook owns its cells. Clear cell outputs and
+  execution counts before committing, then regenerate its Python export
+  inside the pinned Docker image:
+
+  ```bash
+  docker run --rm --mount "type=bind,source=$PWD,target=/work" -w /work \
+      abacus-v5-contract-check python -m nbconvert --to python notebook/Abacus_Unified_STGNN_FINAL.ipynb
+  docker run --rm --mount "type=bind,source=$PWD,target=/work,readonly" -w /work \
+      abacus-v5-contract-check python notebook/Abacus_Unified_STGNN_FINAL.py
+  ```
+
+  Export bytes differ depending on whether IPython is importable in the
+  environment doing the conversion, so regenerate inside the project image,
+  never on the bare host. The CSV quality gate checks notebook/export parity
+  and will catch a stale or host-regenerated export.
+
+- **Editing any `src/abacus_core/*.py` file stales the `data/derived-v5/*`
+  manifests.** Every manifest embeds a `code_digest` (a SHA-256 over
+  `src/abacus_core`); `materialize --check` and the CI CSV gate recompute and
+  compare it. Any source edit makes the recorded manifests mismatch, and
+  `materialize` refuses to reuse a stale output ("Existing master artifacts
+  are stale; choose a new output_root to regenerate"). Regenerate into a
+  **fresh** output root — never hand-patch a manifest's recorded hash:
+
+  ```bash
+  docker run --rm --mount "type=bind,source=$PWD,target=/work" -w /work \
+      abacus-v5-contract-check python -m abacus_core.materialize --project-root /work \
+      --output-root /work/data/derived-v5
+  ```
+
+  Check an existing publication without mutating the checkout with `--check`
+  added and a read-only mount.
+
+- Never edit `docs/preregistration.FROZEN.md` — it is an append-only freeze
+  ledger of exact byte snapshots; the whole point is that it never changes
+  retroactively.
+
+## Tests & CI
+
+- Every PR to `main` requires two checks, and their names are pinned into
+  main's branch ruleset — do not rename these CI jobs:
+  - **`abacus-shared-tests`** builds and runs inside the project's own
+    Docker image (the same image developers use locally), then runs
+    `python -m unittest discover -s tests/shared` and
+    `-s notebook/tests`.
+  - **`abacus-csv-quality`** deliberately runs *outside* the project image,
+    in a minimal `python -I` environment provisioned from
+    `ci/requirements-csv-quality.lock` with `--require-hashes
+    --only-binary=:all:`. That isolation is the point — it proves the data
+    checks hold without the project's full dependency surface. Don't fold
+    it into the Dockerfile "for consistency"; that would silently discard
+    what the check is for.
+- Run the full local verification before opening a PR (needs Docker + network
+  for the image build and hash-locked deps):
+
+  ```bash
+  bash scripts/verify-local.sh
+  ```
+
+  It rebuilds the `abacus` image, then inside a **read-only** mount runs
+  `pip check`, an IPython/ipykernel/jupyterlab import sanity check,
+  `python -m abacus_core.materialize --project-root /work --check`, both
+  `unittest` suites, the notebook's Python export, a full notebook execution
+  via `nbconvert --execute`, and finally the CSV fixtures + gate in an
+  isolated hash-locked venv. It stops at the first failure. This is a
+  superset of CI: CI's `shared-tests.yml` skips the `materialize --check`
+  step and the import probe, and runs no notebook/export step at all.
+- To run just the CSV gate locally without the full script, install
+  `ci/requirements-csv-quality.lock` into an isolated venv with
+  `--require-hashes --only-binary=:all:` and run `ci/test_csv_quality.py`
+  then `ci/check_csv_quality.py --data-root data --require-derived` under
+  `python -I -B`, mirroring `csv-quality.yml` exactly.
+- Tests run under stdlib `unittest discover`, not pytest — there is no
+  `[tool.pytest]` section in `pyproject.toml`.
+
+## Git & PR conventions
+
+- Never push directly to `main`; every change lands by pull request from a
+  branch.
+- **Name the PR after the task it belongs to.** Every task in the Plan A
+  schedule has an issue whose title starts with the bracketed task ID. A PR
+  for that task carries the same ID in the `Task N.N.N:` prefix the team
+  already uses:
+
+  ```
+  issue  #112   [2.2.4c] Synthetic Spearman-equivalent validation test case
+  PR            Task 2.2.4c: Synthetic Spearman-equivalent validation test case
+  ```
+
+  Searching the task ID returns the issue and its PR together either way, and
+  the prefix reads naturally in `git log`. Keep the issue's own wording and
+  sentence case; if the PR covers only part of the task, keep the prefix and
+  describe the part instead. Work with no task behind it (tooling, docs, repo
+  chores) uses the scoped form below.
+- **A PR covering several tasks lists them, comma-separated:**
+  `Tasks 2.3.1, 2.3.2, 2.3.3: Required test gate and reproducibility bundle`.
+  Name every issue it closes in the body too — the title states the scope, the
+  closing keywords do the linking. Do not reach for a cycle label (`C3:`):
+  cycles are a scheduling axis, not a work identifier, and no reader can map
+  `C3` to a task without the plan spreadsheet.
+- **Non-issue titles are `<type>(<Scope>): <Title Case Summary>`.** The type
+  tag is lowercase, the scope sits in parentheses and is capitalized as the
+  thing it names, and the summary is in title case with no trailing period.
+  An all-lowercase title is not acceptable:
+
+  ```
+  good   chore(CI): Run the Gates Only When Their Inputs Change
+  bad    ci: run the gates only when their inputs change
+  ```
+
+  Title case means every principal word is capitalized; short articles,
+  conjunctions and prepositions stay lowercase unless they open or close the
+  title (`the`, `of`, `to`, `and`, `in`, `for`). Scope is optional when there
+  is no meaningful one — `docs: Describe the Plan A Board`.
+- **Task titles stay sentence case** — they mirror the issue's wording, so
+  title case does not apply to them. Only the scoped `<type>(<Scope>):` form
+  above takes title case.
+- Because `main` is squash-only, the PR title becomes the commit subject on
+  `main`, and the squash subject is fixed at merge time — renaming the PR
+  afterwards does not rewrite `git log`. Get the title right before merging.
+- **Link the PR to its issue with a closing keyword in the body**, in the
+  Context section: `Closes #112`. One keyword per issue when a branch covers
+  several — `Closes #32, closes #35`. GitHub then shows the PR under
+  Development on the issue and moves the board card to `Done` on merge.
+- **The keyword has to be in the body before the merge.** Closing keywords
+  resolve at merge time, so adding `Closes #N` to an already-merged PR does
+  nothing — recovering the link then means attaching it by hand from the
+  gear beside Development in the issue's sidebar. If no issue applies, say so
+  in Context rather than leaving it blank.
+  See the README's `Tracking work` section for the board, labels, and
+  assignee conventions.
+- Squash-merge only — main's ruleset sets `allowed_merge_methods: ["squash"]`
+  — and each PR should be one commit (or squash-mergeable into one), so a
+  revert is always a single step.
+- Main's ruleset sets `required_approving_review_count: 0`: an approval is
+  **not** technically required to merge. The repo's stated convention is
+  still to request at least one teammate review and merge only after
+  approval — treat that as an honor-system norm: request review for large or
+  risky changes, and it's fine to self-merge small, safe ones.
+- `.github/CODEOWNERS` auto-requests the whole team on every PR
+  automatically — nothing to do here. That file is the roster; don't copy the
+  names anywhere else, or the copy will go stale when someone joins.
+- Fill out all three sections of the PR template: **Context**, **Changes**,
+  **Testing** (state explicitly if testing doesn't apply, and why).
+- Force-push and branch deletion are blocked on `main` by the ruleset.
+- Branch names follow an observed `<type>/<slug>` convention (`docs/`,
+  `chore/`, `harness/`, `prereg/`, `contracts/`, `verify/`, `repro/`, …).
+  It isn't CI-enforced, but match it.
+
+## Things that silently break
+
+- Committing a notebook edit without regenerating its Python export (or
+  regenerating it on the host instead of in the pinned image) passes a
+  visual diff but fails the CSV gate's notebook/export parity check.
+- Editing `src/abacus_core/*.py` invalidates the `code_digest` baked into
+  every `data/derived-v5/*.manifest.json`; `materialize --check` and the CSV
+  gate then fail. The fix is a fresh `--output-root` materialization, never a
+  hand-patched hash.
+- Renaming either CI job (`abacus-csv-quality`, `abacus-shared-tests`) breaks
+  `main`'s required-status-check rule silently — the PR will look green
+  right up until merge is blocked because the expected check never reported.
+- New files are invisible to git here: `.gitignore` is deny-all (`*` on line
+  4) with everything tracked re-admitted by explicit `!/path` negations
+  further down. A new file needs its own negation line (and each parent
+  directory's, for a nested path) or it will never be staged.
