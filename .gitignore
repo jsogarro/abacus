@@ -150,3 +150,11 @@ data/derived-v5/*
 !/verification/v1-alfred-vintages/report.md
 !/verification/v1-alfred-vintages/observation_vs_vintage.md
 !/verification/v1-alfred-vintages/observation_vs_vintage.csv
+
+# Task 2.2.3 contract-coverage audit. Own block at the end, for the same reason
+# the decision-log block below is: appending here avoids the docs/ and
+# verification/ blocks that other branches edit. Do not consolidate.
+!/verification/contract-coverage/
+!/verification/contract-coverage/audit_contract_coverage.py
+!/verification/contract-coverage/coverage.json
+

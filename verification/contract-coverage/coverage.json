@@ -1,0 +1,813 @@
+{
+ "experiment_contracts": [
+  {
+   "fn": "_json_value",
+   "line": 120,
+   "end": 120,
+   "col": 12,
+   "msg": "must be a finite number",
+   "killed_by": [
+    "test_nonfinite_and_non_json_hyperparameters_rejected (value='inf')",
+    "test_nonfinite_and_non_json_hyperparameters_rejected (value='nan')"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_json_value",
+   "line": 126,
+   "end": 126,
+   "col": 16,
+   "msg": "keys must be strings",
+   "killed_by": [
+    "test_nonfinite_and_non_json_hyperparameters_rejected (value=\"{1: 'int key'}\")"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_json_value",
+   "line": 131,
+   "end": 131,
+   "col": 4,
+   "msg": "must contain only JSON values",
+   "killed_by": [
+    "test_nonfinite_and_non_json_hyperparameters_rejected (value='<object object at 0xffffb5457ea0>')"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_edge_pairs",
+   "line": 137,
+   "end": 137,
+   "col": 8,
+   "msg": "must be a sequence of (source, target) pairs",
+   "killed_by": [
+    "test_a_non_sequence_is_rejected",
+    "test_a_string_is_not_a_sequence_of_pairs"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_edge_pairs",
+   "line": 141,
+   "end": 141,
+   "col": 12,
+   "msg": "entries must be (source, target) pairs",
+   "killed_by": [
+    "test_a_string_entry_is_not_a_pair"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_edge_pairs",
+   "line": 144,
+   "end": 144,
+   "col": 12,
+   "msg": "entries must be (source, target) pairs",
+   "killed_by": [
+    "test_malformed_edge_entries_rejected (bad=[('WTI', 'CPIAUCNS', 'GS10')])",
+    "test_malformed_edge_entries_rejected (bad=[('WTI',)])",
+    "test_malformed_edge_entries_rejected (bad=[(1, 2)])"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_timestamp",
+   "line": 161,
+   "end": 161,
+   "col": 8,
+   "msg": "is not a date",
+   "killed_by": [
+    "test_an_unparseable_timestamp_is_rejected"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_timestamp",
+   "line": 163,
+   "end": 163,
+   "col": 8,
+   "msg": "is not a date",
+   "killed_by": [
+    "test_not_a_time_is_rejected"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_horizon",
+   "line": 172,
+   "end": 172,
+   "col": 8,
+   "msg": "horizon must be a positive integer of monthly steps",
+   "killed_by": [
+    "0)",
+    "test_nonpositive_or_inexact_horizon_rejected (horizon='6')",
+    "test_nonpositive_or_inexact_horizon_rejected (horizon=-1)",
+    "test_nonpositive_or_inexact_horizon_rejected (horizon=0)",
+    "test_nonpositive_or_inexact_horizon_rejected (horizon=None)",
+    "test_nonpositive_or_inexact_horizon_rejected (horizon=True)"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_fold",
+   "line": 178,
+   "end": 178,
+   "col": 8,
+   "msg": "fold must be a timing.FoldWindow",
+   "killed_by": [
+    "test_non_foldwindow_rejected"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "assert_embargo_sufficient",
+   "line": 206,
+   "end": 209,
+   "col": 8,
+   "msg": "fold : embargo is m but PR-3.5 requires max(3, h-1) = m at h=.",
+   "killed_by": [
+    "test_short_embargo_rejected (horizon=12, embargo=10)",
+    "test_short_embargo_rejected (horizon=12, embargo=3)",
+    "test_short_embargo_rejected (horizon=5, embargo=3)",
+    "test_short_embargo_rejected (horizon=6, embargo=3)",
+    "test_short_embargo_rejected (horizon=6, embargo=4)"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "assert_purge_matches_horizon",
+   "line": 249,
+   "end": 252,
+   "col": 8,
+   "msg": "fold : purge is m but PR-3.4 requires exactly h = m, so the label window stops at train_",
+   "killed_by": [
+    "test_purge_longer_than_horizon_rejected",
+    "test_purge_shorter_than_horizon_rejected (horizon=12)",
+    "test_purge_shorter_than_horizon_rejected (horizon=3)",
+    "test_purge_shorter_than_horizon_rejected (horizon=6)"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 277,
+   "end": 279,
+   "col": 12,
+   "msg": "Unknown estimator . Expected one of .",
+   "killed_by": [
+    "test_unknown_estimator_rejected"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 300,
+   "end": 302,
+   "col": 12,
+   "msg": "fold : estimation window ends before it starts.",
+   "killed_by": [
+    "test_reversed_estimation_window_rejected"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 306,
+   "end": 310,
+   "col": 12,
+   "msg": "fold : edges estimated over to , which is not inside the training window to . This is le",
+   "killed_by": [
+    "test_edges_estimated_outside_training_window_rejected",
+    "test_estimating_into_the_test_block_raises (horizon=1)",
+    "test_estimating_into_the_test_block_raises (horizon=12)",
+    "test_estimating_into_the_test_block_raises (horizon=3)",
+    "test_estimating_into_the_test_block_raises (horizon=6)",
+    "test_estimation_starting_before_training_window_rejected",
+    "test_the_two_leaks_are_distinct_failures"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 317,
+   "end": 320,
+   "col": 16,
+   "msg": "fold : estimator regresses a forward h-month change, so horizon must be declared.",
+   "killed_by": [
+    "test_forward_label_estimator_must_declare_horizon (estimator='correlation')",
+    "test_forward_label_estimator_must_declare_horizon (estimator='granger')"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 325,
+   "end": 331,
+   "col": 16,
+   "msg": "fold : estimation ends , whose forward -month label reads through , past train_end . The",
+   "killed_by": [
+    "test_declared_horizon_binds_every_estimator",
+    "test_label_window_one_month_past_eligible_rejected",
+    "test_label_window_reaching_past_train_end_rejected",
+    "test_label_window_running_past_the_training_block_raises"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 338,
+   "end": 341,
+   "col": 16,
+   "msg": "fold : edge -> is a construction-overlap pair and must be excluded from the test family.",
+   "killed_by": [
+    "test_both_directions_rejected_from_either_stored_order (stored=('IPB50001N', 'TCU'), edge=('IPB50001N', 'TCU'))",
+    "test_both_directions_rejected_from_either_stored_order (stored=('IPB50001N', 'TCU'), edge=('TCU', 'IPB50001N'))",
+    "test_both_directions_rejected_from_either_stored_order (stored=('TCU', 'IPB50001N'), edge=('IPB50001N', 'TCU'))",
+    "test_both_directions_rejected_from_either_stored_order (stored=('TCU', 'IPB50001N'), edge=('TCU', 'IPB50001N'))",
+    "test_construction_overlap_pair_rejected",
+    "test_reversed_construction_overlap_pair_rejected"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 343,
+   "end": 343,
+   "col": 16,
+   "msg": "fold : self-edge on .",
+   "killed_by": [
+    "test_self_edge_rejected"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 382,
+   "end": 385,
+   "col": 12,
+   "msg": "fold : origin is not one of this fold's test origins.",
+   "killed_by": [
+    "test_origin_outside_this_folds_test_window_rejected"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 390,
+   "end": 393,
+   "col": 12,
+   "msg": "target_date is not origin + m ().",
+   "killed_by": [
+    "test_target_date_must_equal_origin_plus_horizon"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 397,
+   "end": 400,
+   "col": 12,
+   "msg": "target_object does not match the pre-registered definition .",
+   "killed_by": [
+    "test_superseded_target_object_rejected"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 402,
+   "end": 402,
+   "col": 12,
+   "msg": "An unseeded forecast is not reproducible.",
+   "killed_by": [
+    "test_an_unseeded_forecast_is_rejected"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 436,
+   "end": 439,
+   "col": 12,
+   "msg": "code_commit must be the full 40-character lowercase git hash; an abbreviated git hash is",
+   "killed_by": [
+    "test_abbreviated_or_malformed_commit_rejected (commit=\"''\")",
+    "test_abbreviated_or_malformed_commit_rejected (commit=\"'EA5335F16352AEB4B129715D58CC1DFF7666EC98'\")",
+    "test_abbreviated_or_malformed_commit_rejected (commit=\"'ea5335f'\")",
+    "test_abbreviated_or_malformed_commit_rejected (commit=\"'ea5335f16352'\")",
+    "test_abbreviated_or_malformed_commit_rejected (commit=\"'ea5335f16352aeb4b129715d58cc1dff7666ec9'\")",
+    "test_abbreviated_or_malformed_commit_rejected (commit=\"'ea5335f16352aeb4b129715d58cc1dff7666ec980'\")",
+    "test_abbreviated_or_malformed_commit_rejected (commit=\"'ga5335f16352aeb4b129715d58cc1dff7666ec98'\")",
+    "test_abbreviated_or_malformed_commit_rejected (commit='42')"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 443,
+   "end": 445,
+   "col": 16,
+   "msg": "must be a lowercase 64-character SHA-256 digest.",
+   "killed_by": [
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='config_hash', value=\"''\")",
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='config_hash', value=\"'C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0'\")",
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='config_hash', value=\"'c0'\")",
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='config_hash', value=\"'c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c'\")",
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='config_hash', value=\"'c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c00'\")",
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='config_hash', value=\"'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'\")",
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='config_hash', value='None')",
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='prereg_hash', value=\"''\")",
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='prereg_hash', value=\"'C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0C0'\")",
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='prereg_hash', value=\"'c0'\")",
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='prereg_hash', value=\"'c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c'\")",
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='prereg_hash', value=\"'c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c00'\")",
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='prereg_hash', value=\"'zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz'\")",
+    "test_config_and_prereg_hashes_must_be_sha256_digests (field='prereg_hash', value='None')",
+    "test_delimiter_in_a_field_is_rejected_before_it_can_collide (config_hash='c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0c0', prereg_hash='p1|xtra')",
+    "test_delimiter_in_a_field_is_rejected_before_it_can_collide (config_hash='c0|p1', prereg_hash='abababababababababababababababababababababababababababababababab')"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "__post_init__",
+   "line": 451,
+   "end": 451,
+   "col": 12,
+   "msg": "hyperparameters must be a mapping",
+   "killed_by": [],
+   "covered": false
+  },
+  {
+   "fn": "__post_init__",
+   "line": 456,
+   "end": 459,
+   "col": 12,
+   "msg": "prereg_hash does not match the frozen pre-registration. This run is not admissible as a ",
+   "killed_by": [
+    "test_frozen_prereg_hash_admits_only_the_matching_run"
+   ],
+   "covered": true
+  }
+ ],
+ "series": [
+  {
+   "fn": "_require",
+   "line": 293,
+   "end": 293,
+   "col": 8,
+   "msg": "",
+   "killed_by": [
+    " Proposed V1 qualification subset | synthetic exclusion evidence\\nOpens for `IRQCGDEF` and `ISRTC` | synthetic exclusion evidence', 'extra': 'text'})",
+    " Proposed V1 qualification subset | synthetic exclusion evidence\\nOpens for `IRQCGDEF` and `ISRTC` | synthetic exclusion evidence'})",
+    "')",
+    "0)",
+    "0})",
+    "md')",
+    "org/series/UNRATE?api_key=CANARY')",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=0)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=1)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=10)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=11)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=12)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=13)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=14)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=15)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=16)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=17)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=18)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=19)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=2)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=20)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=21)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=22)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=23)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=24)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=25)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=26)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=27)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=28)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=29)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=3)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=30)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=31)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=32)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=33)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=34)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=35)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=36)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=37)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=38)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=39)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=4)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=40)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=41)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=42)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=43)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=44)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=45)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=46)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=47)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=48)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=49)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=5)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=50)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=51)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=52)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=53)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=54)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=55)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=56)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=57)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=58)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=59)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=6)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=60)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=61)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=62)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=63)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=64)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=65)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=66)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=67)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=68)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=69)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=7)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=70)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=71)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=72)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=73)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=74)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=75)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=76)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=77)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=78)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=79)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=8)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=80)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=81)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=82)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=83)",
+    "test_all_84_references_and_all_38_rows_use_central_full_excerpt_validation (reference=9)",
+    "test_companion_purpose_cannot_enter_the_v1_selector",
+    "test_companion_selection_rejects_overlap_duplicates_and_unavailable_ids (series_ids=['CPIAUCNS'])",
+    "test_companion_selection_rejects_overlap_duplicates_and_unavailable_ids (series_ids=['CPIAUCSL'])",
+    "test_companion_selection_rejects_overlap_duplicates_and_unavailable_ids (series_ids=['DCOILWTICO'])",
+    "test_companion_selection_rejects_overlap_duplicates_and_unavailable_ids (series_ids=['INDPRO', 'INDPRO'])",
+    "test_companion_selection_rejects_overlap_duplicates_and_unavailable_ids (series_ids=['UNKNOWN'])",
+    "test_companion_selection_rejects_overlap_duplicates_and_unavailable_ids (series_ids=[])",
+    "test_daily_period_flow_sums_are_valid_but_weekly_point_sums_are_not",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'availability', 'filter_before_aggregation'), value=1)",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'monthly_grid', 'cadence'), value='Q')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'qualification', 'required_gates'), value=['invented'])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'qualification', 'staleness', 'action'), value='impute')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'qualification', 'status'), value='qualified')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'selection', 'cadence_probes'), value=['DCOILWTICO', 'ICSA'])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'selection', 'model_v1'), value=['CPIAUCSL', 'CPIAUCSL'])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'selection', 'model_v1'), value=['CPIAUCSL', 'ICSA'])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'selection', 'model_v1'), value=['CPIAUCSL', 'UNKNOWN'])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'selection', 'model_v1'), value=['UNRATE'])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'selection', 'model_v1'), value=[])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'target_policy', 'denominator'), value='previous_row')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'target_policy', 'development_default', 'horizon'), value=True)",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'target_policy', 'outputs', 1, 'lag_months'), value=True)",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'target_policy', 'training_enabled'), value=0)",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'workflow', 'latest_vintage_fallback'), value=True)",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'workflow', 'wrds_enabled'), value=0)",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'period_policies'), value={})",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'period_policies', 'calendar_month', 'end'), value='previous_row')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'schema'), value='future')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 0, 'seasonal_adjustment'), value='Not Seasonally Adjusted')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'aggregation', 'cross_month_week'), value='exclude')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'aggregation', 'mode'), value='mean')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'availability_convention'), value='observation_date')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'evidence', 0), value={})",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'evidence', 0, 'document'), value='unknown')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'evidence', 0, 'locator'), value='NEVER_PRESENT')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'id'), value='AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'id'), value='unrate')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'metadata', 'checked_on'), value='20260908')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'metadata', 'pending_fields'), value=['invented'])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'metadata', 'pending_fields'), value=[])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'metadata', 'status'), value='pending')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'metadata', 'status'), value='qualified')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'metadata', 'verified_fields'), value=['id'])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'metadata', 'verified_fields'), value=['invented'])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'metadata', 'verified_fields'), value=[])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'model_deferral_reason'), value='deferred')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'provider'), value='FRED')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'provider_frequency'), value='Annual')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'qualification_status'), value='excluded')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'qualification_status'), value='qualified')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'role'), value='corporate')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'seasonal_adjustment'), value='unknown')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'staleness_threshold_days'), value=0)",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'staleness_threshold_days'), value=True)",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'transformation'), value='log')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'value_kind'), value='percent')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 11, 'aggregation', 'cross_month_week'), value='end_date')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 2, 'aggregation', 'mode'), value='sum')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 25, 'aggregation', 'cross_month_week'), value='prorate')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 3, 'aggregation', 'coverage'), value='complete')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 3, 'aggregation', 'cross_month_week'), value='end_date')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 3, 'aggregation', 'partial_month_policy'), value='partial')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 3, 'native_cadence'), value='M')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 3, 'period_policy'), value='monday_point')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 3, 'seasonal_adjustment'), value='Seasonally Adjusted Annual Rate')",
+    "test_duplicate_series_and_exclusions_are_rejected",
+    "test_exact_id_evidence_tokens_reject_prefix_suffix_and_identifier_neighbors (token='1UNRATE')",
+    "test_exact_id_evidence_tokens_reject_prefix_suffix_and_identifier_neighbors (token='UNRAT')",
+    "test_exact_id_evidence_tokens_reject_prefix_suffix_and_identifier_neighbors (token='UNRATE2')",
+    "test_exact_id_evidence_tokens_reject_prefix_suffix_and_identifier_neighbors (token='UNRATES')",
+    "test_exact_id_evidence_tokens_reject_prefix_suffix_and_identifier_neighbors (token='UNRATE_')",
+    "test_exact_id_evidence_tokens_reject_prefix_suffix_and_identifier_neighbors (token='XUNRATE')",
+    "test_exact_id_evidence_tokens_reject_prefix_suffix_and_identifier_neighbors (token='_UNRATE')",
+    "test_exact_id_negative_unrat_cannot_reuse_unrate_lines",
+    "test_fresh_real_sources_complete_registry_exclusions_and_exact_id_parity",
+    "test_loader_json_duplicate_constants_overflow_syntax_encoding_and_shapes",
+    "test_loader_json_duplicate_constants_overflow_syntax_encoding_and_shapes (content=b'{\"schema\": 1, \"schema\": 2}')",
+    "test_missing_and_unknown_fields_and_top_level_shapes",
+    "test_optimized_python_keeps_all_validation_active",
+    "test_pending_nonmodel_metadata_and_native_modes_are_preserved",
+    "test_selected_series_order_unknown_purpose_and_absent_id",
+    "test_supplied_evidence_checks_paths_without_resolving_local_symlinks (path='research')",
+    "test_supplied_evidence_is_authoritative_and_uses_no_filesystem",
+    "test_supplied_evidence_requires_exact_names_and_text (documents=[])",
+    "test_supplied_evidence_requires_exact_names_and_text (documents={'combined': 'text'})",
+    "test_supplied_evidence_requires_exact_names_and_text (documents={})",
+    "test_truncated_selected_id_cannot_reuse_full_id_evidence",
+    "test_v1_and_v2_do_not_accept_v3_source_request_fields",
+    "test_v2_envelope_is_closed_and_v1_semantics_and_gates_remain_active",
+    "test_v2_overlap_pairs_reject_malformed_unknown_self_reversed_and_duplicate_pairs (pairs=[['CPIAUCSL', 'CPIAUCSL']])",
+    "test_v2_overlap_pairs_reject_malformed_unknown_self_reversed_and_duplicate_pairs (pairs=[['CPIAUCSL', 'UNKNOWN']])",
+    "test_v2_overlap_pairs_reject_malformed_unknown_self_reversed_and_duplicate_pairs (pairs=[['CPIAUCSL', 'UNRATE'], ['CPIAUCSL', 'UNRATE']])",
+    "test_v2_overlap_pairs_reject_malformed_unknown_self_reversed_and_duplicate_pairs (pairs=[['CPIAUCSL', 'UNRATE'], ['UNRATE', 'CPIAUCSL']])",
+    "test_v2_overlap_pairs_reject_malformed_unknown_self_reversed_and_duplicate_pairs (pairs=[['UNRATE', 'CPIAUCSL']])",
+    "test_v2_publication_lags_reject_noncanonical_values (field='series', value={'CPIAUCSL': -1})",
+    "test_v2_publication_lags_reject_noncanonical_values (field='series', value={'CPIAUCSL': True})",
+    "test_v2_publication_lags_reject_noncanonical_values (field='series', value={'UNKNOWN': 1})",
+    "test_v2_publication_lags_reject_noncanonical_values (field='unit', value='month')",
+    "test_v3_rejects_legacy_target_fields_and_unapproved_request_or_identity_changes",
+    "test_v3_rejects_legacy_target_fields_and_unapproved_request_or_identity_changes (path=('source_request', 'observation_end'), value='2024-12-31')",
+    "test_v3_rejects_legacy_target_fields_and_unapproved_request_or_identity_changes (path=('target_policy', 'inference_enabled'), value=True)",
+    "test_v3_rejects_legacy_target_fields_and_unapproved_request_or_identity_changes (path=('target_policy', 'seasonal_adjustment'), value='Seasonally Adjusted')",
+    "test_v3_rejects_legacy_target_fields_and_unapproved_request_or_identity_changes (path=('target_policy', 'source_series'), value='CPIAUCSL')",
+    "test_v3_rejects_legacy_target_fields_and_unapproved_request_or_identity_changes (path=('target_policy', 'target_outputs'), value=[{'id': 'CPIAUCNS_yoy_fraction'}])",
+    "test_v3_rejects_legacy_target_fields_and_unapproved_request_or_identity_changes (path=('target_policy', 'training_enabled'), value=True)"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_object",
+   "line": 303,
+   "end": 303,
+   "col": 8,
+   "msg": ":",
+   "killed_by": [
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'evidence_documents'), value=[])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 0), value=[])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'aggregation'), value=[])",
+    "test_loader_json_duplicate_constants_overflow_syntax_encoding_and_shapes",
+    "test_missing_and_unknown_fields_and_top_level_shapes",
+    "test_missing_and_unknown_fields_and_top_level_shapes (invalid=1)",
+    "test_missing_and_unknown_fields_and_top_level_shapes (invalid=None)"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_text",
+   "line": 310,
+   "end": 310,
+   "col": 8,
+   "msg": ": expected nonempty text",
+   "killed_by": [
+    "test_companion_selection_rejects_overlap_duplicates_and_unavailable_ids (series_ids=['INDPRO', 1])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'excluded_inputs', 0, 'name'), value='')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'excluded_inputs', 0, 'reason'), value='')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'selection', 'model_v1'), value=['CPIAUCSL', 1])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'selection', 'purpose'), value=' ')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'evidence_documents', 'combined'), value=4)",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'id'), value=None)",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'publisher'), value='')",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 15, 'model_deferral_reason'), value=None)",
+    "test_v2_publication_lags_reject_noncanonical_values (field='clock_policy', value=' ')"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_strings",
+   "line": 320,
+   "end": 320,
+   "col": 8,
+   "msg": ": expected a list",
+   "killed_by": [
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'selection', 'model_v1'), value=None)"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_read_json",
+   "line": 343,
+   "end": 343,
+   "col": 8,
+   "msg": "JSON: nonfinite numeric constant",
+   "killed_by": [
+    "test_loader_json_duplicate_constants_overflow_syntax_encoding_and_shapes"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "reject_constant",
+   "line": 343,
+   "end": 343,
+   "col": 8,
+   "msg": "JSON: nonfinite numeric constant",
+   "killed_by": [
+    "test_loader_json_duplicate_constants_overflow_syntax_encoding_and_shapes"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_read_json",
+   "line": 350,
+   "end": 350,
+   "col": 8,
+   "msg": "Cannot read configuration file",
+   "killed_by": [
+    "test_loader_json_duplicate_constants_overflow_syntax_encoding_and_shapes",
+    "test_root_cannot_fall_back_to_local_checkout_evidence"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "canonical_config_digest",
+   "line": 359,
+   "end": 359,
+   "col": 8,
+   "msg": "Configuration must be finite JSON data",
+   "killed_by": [
+    "test_digest_order_and_finite_json_errors (kind='float')",
+    "test_digest_order_and_finite_json_errors (kind='list')",
+    "test_digest_order_and_finite_json_errors (kind='object')",
+    "test_digest_order_and_finite_json_errors (kind='set')",
+    "test_loader_json_duplicate_constants_overflow_syntax_encoding_and_shapes",
+    "test_loader_json_duplicate_constants_overflow_syntax_encoding_and_shapes (content=b'{\"x\": 1e999}')"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_evidence_documents",
+   "line": 371,
+   "end": 371,
+   "col": 8,
+   "msg": "An explicit project_root or evidence_documents is required",
+   "killed_by": [
+    "test_installed_arbitrary_cwd_explicit_resources_and_supplied_evidence",
+    "test_supplied_evidence_is_authoritative_and_uses_no_filesystem"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_evidence_documents",
+   "line": 392,
+   "end": 392,
+   "col": 16,
+   "msg": "Missing local evidence document:",
+   "killed_by": [
+    "test_explicit_root_load_and_supplied_documents_without_local_research",
+    "test_local_evidence_path_traversal_symlink_missing_and_invalid_utf8",
+    "test_root_cannot_fall_back_to_local_checkout_evidence"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_validate_series",
+   "line": 459,
+   "end": 459,
+   "col": 8,
+   "msg": "Missing research evidence",
+   "killed_by": [
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'evidence'), value=None)",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'evidence'), value=[])"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_validate_series",
+   "line": 475,
+   "end": 475,
+   "col": 12,
+   "msg": "Invalid metadata check date",
+   "killed_by": [
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series', 1, 'metadata', 'checked_on'), value='2026-02-30')"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_validate_target",
+   "line": 510,
+   "end": 510,
+   "col": 8,
+   "msg": "Three distinct CPI identities are required",
+   "killed_by": [
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'target_policy', 'outputs'), value=None)",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'target_policy', 'outputs'), value=[])"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_validate_publication_lags",
+   "line": 566,
+   "end": 566,
+   "col": 8,
+   "msg": "publication_lags.series: expected an object",
+   "killed_by": [],
+   "covered": false
+  },
+  {
+   "fn": "_validate_overlap_pairs",
+   "line": 577,
+   "end": 577,
+   "col": 8,
+   "msg": "construction_overlap_pairs: expected a list",
+   "killed_by": [],
+   "covered": false
+  },
+  {
+   "fn": "_validate_overlap_pairs",
+   "line": 582,
+   "end": 582,
+   "col": 12,
+   "msg": ": expected two series IDs",
+   "killed_by": [
+    "test_v2_overlap_pairs_reject_malformed_unknown_self_reversed_and_duplicate_pairs (pairs=[['CPIAUCSL', 'UNRATE', 'INDPRO']])",
+    "test_v2_overlap_pairs_reject_malformed_unknown_self_reversed_and_duplicate_pairs (pairs=[['CPIAUCSL']])"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_validate_config",
+   "line": 612,
+   "end": 612,
+   "col": 8,
+   "msg": "Catalog must contain 30\u201350 candidates",
+   "killed_by": [
+    "'}])",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('registry', 'series'), value=None)"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_validate_config",
+   "line": 620,
+   "end": 620,
+   "col": 8,
+   "msg": "unreachable",
+   "killed_by": [],
+   "covered": false
+  },
+  {
+   "fn": "_validate_config",
+   "line": 633,
+   "end": 633,
+   "col": 8,
+   "msg": "Unsupported contract schema",
+   "killed_by": [
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'schema'), value='future')"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "_validate_config",
+   "line": 712,
+   "end": 712,
+   "col": 8,
+   "msg": "Missing excluded-input dispositions",
+   "killed_by": [
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'excluded_inputs'), value=None)",
+    "test_declaration_negatives_have_exact_errors_without_mutation (path=('contract', 'excluded_inputs'), value=[])"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "load_series_config",
+   "line": 748,
+   "end": 748,
+   "col": 8,
+   "msg": "An explicit project_root is required to load configuration",
+   "killed_by": [
+    "test_installed_arbitrary_cwd_explicit_resources_and_supplied_evidence",
+    "test_supplied_evidence_is_authoritative_and_uses_no_filesystem"
+   ],
+   "covered": true
+  },
+  {
+   "fn": "load_series_config",
+   "line": 754,
+   "end": 754,
+   "col": 4,
+   "msg": "Configuration validation must return true or raise",
+   "killed_by": [],
+   "covered": false
+  }
+ ]
+}
