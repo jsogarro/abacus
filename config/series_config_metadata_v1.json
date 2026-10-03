@@ -1,0 +1,1765 @@
+{
+  "arm1_diagnostics": {
+    "CEU0500000008": {
+      "adf_lag": 12,
+      "adf_p": 1.0,
+      "adf_rej": false,
+      "adf_stat": 3.0264107439931354,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.7892020933712849,
+      "n_obs": 119,
+      "proxy_count": 119,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "CEU3000000007": {
+      "adf_lag": 12,
+      "adf_p": 0.47477930741164426,
+      "adf_rej": false,
+      "adf_stat": -1.6160908381247088,
+      "arm1_class": "diff",
+      "kpss_lags": 5,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.250519016025414,
+      "n_obs": 119,
+      "proxy_count": 119,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "CORESTICKM159SFRBATL": {
+      "adf_lag": 12,
+      "adf_p": 0.0036010967115059603,
+      "adf_rej": true,
+      "adf_stat": -3.738659031769838,
+      "arm1_class": "diff",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.5014434491370816,
+      "n_obs": 119,
+      "proxy_count": 119,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "CPIAUCNS": {
+      "adf_lag": 4,
+      "adf_p": 0.005272707225490208,
+      "adf_rej": true,
+      "adf_stat": -3.6265819343177497,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.7960710957476547,
+      "n_obs": 119,
+      "proxy_count": 0,
+      "proxy_share": 0.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "CSUSHPINSA": {
+      "adf_lag": 11,
+      "adf_p": 0.9973753250740602,
+      "adf_rej": false,
+      "adf_stat": 1.4612367221197333,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.596411724231365,
+      "n_obs": 117,
+      "proxy_count": 117,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "DCOILWTICO": {
+      "adf_lag": 1,
+      "adf_p": 0.013056405504671308,
+      "adf_rej": true,
+      "adf_stat": -3.3431512179997385,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.06134287690011682,
+      "kpss_rej": false,
+      "kpss_stat": 0.436684525591729,
+      "n_obs": 119,
+      "proxy_count": 119,
+      "proxy_share": 1.0,
+      "warnings": []
+    },
+    "DHHNGSP": {
+      "adf_lag": null,
+      "adf_p": null,
+      "adf_rej": null,
+      "adf_stat": null,
+      "arm1_class": "dlog",
+      "kpss_lags": null,
+      "kpss_p": null,
+      "kpss_rej": null,
+      "kpss_stat": null,
+      "n_obs": 35,
+      "proxy_count": 35,
+      "proxy_share": 1.0,
+      "warnings": []
+    },
+    "FEDFUNDS": {
+      "adf_lag": 7,
+      "adf_p": 0.017932589507234187,
+      "adf_rej": true,
+      "adf_stat": -3.237148556660073,
+      "arm1_class": "diff",
+      "kpss_lags": 6,
+      "kpss_p": 0.1,
+      "kpss_rej": false,
+      "kpss_stat": 0.2552165007395444,
+      "n_obs": 119,
+      "proxy_count": 0,
+      "proxy_share": 0.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is greater than the p-value returned.\n"
+      ]
+    },
+    "GASREGW": {
+      "adf_lag": 11,
+      "adf_p": 0.025594708406944163,
+      "adf_rej": true,
+      "adf_stat": -3.113157018628762,
+      "arm1_class": "dlog",
+      "kpss_lags": 5,
+      "kpss_p": 0.1,
+      "kpss_rej": false,
+      "kpss_stat": 0.11289117668325378,
+      "n_obs": 112,
+      "proxy_count": 112,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is greater than the p-value returned.\n"
+      ]
+    },
+    "GS10": {
+      "adf_lag": 1,
+      "adf_p": 0.20934360806428975,
+      "adf_rej": false,
+      "adf_stat": -2.1915035763262827,
+      "arm1_class": "diff",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.1311533606752044,
+      "n_obs": 119,
+      "proxy_count": 0,
+      "proxy_share": 0.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "HOUSTNSA": {
+      "adf_lag": 12,
+      "adf_p": 0.5366829938960622,
+      "adf_rej": false,
+      "adf_stat": -1.493583650057713,
+      "arm1_class": "dlog",
+      "kpss_lags": 5,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.1867693837982762,
+      "n_obs": 118,
+      "proxy_count": 118,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "ICNSA": {
+      "adf_lag": 12,
+      "adf_p": 0.6103265648766882,
+      "adf_rej": false,
+      "adf_stat": -1.3407556167656824,
+      "arm1_class": "dlog",
+      "kpss_lags": 5,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.0296615651053977,
+      "n_obs": 119,
+      "proxy_count": 119,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "IPB50001N": {
+      "adf_lag": 12,
+      "adf_p": 0.9743674070004485,
+      "adf_rej": false,
+      "adf_stat": 0.23902542913303249,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.7408476295926545,
+      "n_obs": 118,
+      "proxy_count": 118,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "IR": {
+      "adf_lag": 1,
+      "adf_p": 0.11391583305794717,
+      "adf_rej": false,
+      "adf_stat": -2.50643760444905,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.08709983677811305,
+      "kpss_rej": false,
+      "kpss_stat": 0.37692837867477774,
+      "n_obs": 118,
+      "proxy_count": 118,
+      "proxy_share": 1.0,
+      "warnings": []
+    },
+    "M2NS": {
+      "adf_lag": 12,
+      "adf_p": 0.9951558218962796,
+      "adf_rej": false,
+      "adf_stat": 1.0929291755420838,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.639019754195754,
+      "n_obs": 118,
+      "proxy_count": 0,
+      "proxy_share": 0.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "MEDCPIM158SFRBCLE": {
+      "adf_lag": 6,
+      "adf_p": 0.03664659980723276,
+      "adf_rej": true,
+      "adf_stat": -2.981622863405851,
+      "arm1_class": "diff",
+      "kpss_lags": 5,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.134577025754914,
+      "n_obs": 119,
+      "proxy_count": 119,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "MICH": {
+      "adf_lag": 1,
+      "adf_p": 0.049693331629471295,
+      "adf_rej": true,
+      "adf_stat": -2.8640318275577106,
+      "arm1_class": "diff",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 0.9411803012359227,
+      "n_obs": 119,
+      "proxy_count": 0,
+      "proxy_share": 0.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "NFCI": {
+      "adf_lag": 4,
+      "adf_p": 0.4074258870326563,
+      "adf_rej": false,
+      "adf_stat": -1.746305948054007,
+      "arm1_class": "diff",
+      "kpss_lags": 6,
+      "kpss_p": 0.1,
+      "kpss_rej": false,
+      "kpss_stat": 0.3310425770688641,
+      "n_obs": 119,
+      "proxy_count": 119,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is greater than the p-value returned.\n"
+      ]
+    },
+    "PALLFNFINDEXM": {
+      "adf_lag": 1,
+      "adf_p": 0.4826988977385241,
+      "adf_rej": false,
+      "adf_stat": -1.6017807145264105,
+      "arm1_class": "dlog",
+      "kpss_lags": 5,
+      "kpss_p": 0.1,
+      "kpss_rej": false,
+      "kpss_stat": 0.34457252789768705,
+      "n_obs": 95,
+      "proxy_count": 95,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is greater than the p-value returned.\n"
+      ]
+    },
+    "PAYNSA": {
+      "adf_lag": 12,
+      "adf_p": 0.5583699363375346,
+      "adf_rej": false,
+      "adf_stat": -1.4494157970258217,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.7571791214143226,
+      "n_obs": 119,
+      "proxy_count": 119,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "PERMITNSA": {
+      "adf_lag": 12,
+      "adf_p": 0.4644984456029441,
+      "adf_rej": false,
+      "adf_stat": -1.6357193029394415,
+      "arm1_class": "dlog",
+      "kpss_lags": 5,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.4003352936846873,
+      "n_obs": 118,
+      "proxy_count": 118,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "PFOODINDEXM": {
+      "adf_lag": 1,
+      "adf_p": 0.840909813566721,
+      "adf_rej": false,
+      "adf_stat": -0.7222199669925561,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.058982979615990076,
+      "kpss_rej": false,
+      "kpss_stat": 0.44215948729090304,
+      "n_obs": 107,
+      "proxy_count": 107,
+      "proxy_share": 1.0,
+      "warnings": []
+    },
+    "PPIACO": {
+      "adf_lag": 7,
+      "adf_p": 0.7785308671035422,
+      "adf_rej": false,
+      "adf_stat": -0.9282386290182744,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.5069569742496274,
+      "n_obs": 118,
+      "proxy_count": 0,
+      "proxy_share": 0.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "RSAFSNA": {
+      "adf_lag": 12,
+      "adf_p": 0.7495771204514907,
+      "adf_rej": false,
+      "adf_stat": -1.0100609926573973,
+      "arm1_class": "dlog",
+      "kpss_lags": 5,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.6369054462188988,
+      "n_obs": 94,
+      "proxy_count": 94,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "TOTALNS": {
+      "adf_lag": 12,
+      "adf_p": 0.06998760672019631,
+      "adf_rej": false,
+      "adf_stat": -2.7239328736135007,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.7238865162904737,
+      "n_obs": 118,
+      "proxy_count": 0,
+      "proxy_share": 0.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "TRMMEANCPIM158SFRBCLE": {
+      "adf_lag": 10,
+      "adf_p": 0.018270884349036103,
+      "adf_rej": true,
+      "adf_stat": -3.2307770758505,
+      "arm1_class": "diff",
+      "kpss_lags": 5,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.5475567096899865,
+      "n_obs": 119,
+      "proxy_count": 119,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "UNRATENSA": {
+      "adf_lag": 12,
+      "adf_p": 0.7628188255056774,
+      "adf_rej": false,
+      "adf_stat": -0.9734652195425747,
+      "arm1_class": "diff",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.3074758398444246,
+      "n_obs": 119,
+      "proxy_count": 119,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "WPUFD49207": {
+      "adf_lag": 0,
+      "adf_p": 0.7319867189853375,
+      "adf_rej": false,
+      "adf_stat": -1.0568051359236807,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.720942613588247,
+      "n_obs": 118,
+      "proxy_count": 118,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "WPUID61": {
+      "adf_lag": 8,
+      "adf_p": 0.8406201826331224,
+      "adf_rej": false,
+      "adf_stat": -0.7233055171723608,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.01,
+      "kpss_rej": true,
+      "kpss_stat": 1.4438711283809174,
+      "n_obs": 118,
+      "proxy_count": 118,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is smaller than the p-value returned.\n"
+      ]
+    },
+    "WPUID62": {
+      "adf_lag": 2,
+      "adf_p": 0.11755306242057884,
+      "adf_rej": false,
+      "adf_stat": -2.4915126793553806,
+      "arm1_class": "dlog",
+      "kpss_lags": 6,
+      "kpss_p": 0.1,
+      "kpss_rej": false,
+      "kpss_stat": 0.14705986650953304,
+      "n_obs": 118,
+      "proxy_count": 118,
+      "proxy_share": 1.0,
+      "warnings": [
+        "InterpolationWarning: The test statistic is outside of the range of p-values available in the\nlook-up table. The actual p-value is greater than the p-value returned.\n"
+      ]
+    }
+  },
+  "arm1_route_a": {
+    "CPIENGNS": "route_a_not_a_node",
+    "CPILFENS": "route_a_not_a_node",
+    "CPIUFDNS": "route_a_not_a_node"
+  },
+  "core_sha256": "3bfeabbeb23d637527c2b30300892ad25a0426ada9382f93d64e2176097f76bf",
+  "dated_indicators": {
+    "M2NS": {
+      "date": "2020-05",
+      "status": "PENDING owner decision"
+    }
+  },
+  "decisions_filing": "PR #144",
+  "design_updates": [
+    "DU-001"
+  ],
+  "events_sha256_lf": "9fbafe0ffa809a58694c230e123b53b0cd62342958cd7cd174e211b62a5741a3",
+  "ex_post_lookback_tests": "definition required from owner (D-14)",
+  "frozen_at_utc": null,
+  "partial_reason": "Part A draft assembled 2026-10-01, pending owner review at STOP-A6. arm1_stationarity stays null until Part B. Invariant 9 exceptions are in the core because they change a test. The dry run was not rerun.",
+  "sa_exception_disclosure": "Three candidate series are published seasonally adjusted only. Their inclusion breaks this study's NSA-uniform rule. Fourier controls in every Granger equation address shared deterministic seasonality but do not address the two-sided-filter phase distortion identified by Sims (1974) and Wallis (1974), under which a symmetric seasonal-adjustment filter applied to one member of a pair can induce or suppress apparent lead\u2013lag structure. This residual risk is accepted and disclosed. The direction of the resulting bias is not signable a priori.",
+  "sa_exception_flag": "research/*.md discloses the three underlying-inflation series as retained SA exceptions and does not record a completed search showing that no NSA variant exists. Flagged for the owner. The series stay in the D-05 node set.",
+  "schema": "abacus-series-config-metadata-v1",
+  "series": {
+    "CEU0500000008": {
+      "first_vintage": "2011-03-04",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.004641199571581542,
+        "largest_relative_revision_detail": {
+          "earlier_value": 28.01,
+          "earlier_version": "2023-01-06",
+          "later_value": 28.14,
+          "later_version": "2023-02-03",
+          "period_end": "2022-12-31",
+          "period_start": "2022-12-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 373,
+        "revised_share": 0.8634259259259259,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "CEU3000000007": {
+      "first_vintage": "2011-03-04",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.007772020725388711,
+        "largest_relative_revision_detail": {
+          "earlier_value": 38.6,
+          "earlier_version": "2020-05-08",
+          "later_value": 38.3,
+          "later_version": "2020-06-05",
+          "period_end": "2020-04-30",
+          "period_start": "2020-04-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 140,
+        "revised_share": 0.32407407407407407,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "CORESTICKM159SFRBATL": {
+      "first_vintage": "2014-03-07",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31",
+        "2012-01-31",
+        "2013-01-31",
+        "2014-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.07982009274339585,
+        "largest_relative_revision_detail": {
+          "earlier_value": 1.527009,
+          "earlier_version": "2023-02-14",
+          "later_value": 1.405123,
+          "later_version": "2024-02-13",
+          "period_end": "2021-02-28",
+          "period_start": "2021-02-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 432,
+        "revised_share": 1.0,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "SA_exception",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "CPIAUCNS": {
+      "alfred_source_first_vintage": {
+        "date": "1949-03-24",
+        "label": "informational",
+        "reason": "The events file only holds vintages with data from 1990-01 onward. 1949-03-24 is the ALFRED-source first vintage from earliest_vintages.csv and is informational. The operative first vintage is the events-derived date. Vintage class stays CLEAN. No as-of date in these tasks precedes 1990-02-21.",
+        "source": "verification/v1-alfred-vintages/earliest_vintages.csv"
+      },
+      "first_vintage": "1990-02-21",
+      "first_vintage_basis": "events min known_at minus 1 day",
+      "notes": [
+        "operative first vintage is events-derived 1990-02-21; 1949-03-24 is informational"
+      ],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.0011675423234091572,
+        "largest_relative_revision_detail": {
+          "earlier_value": 171.3,
+          "earlier_version": "2000-06-14",
+          "later_value": 171.5,
+          "later_version": "2000-09-28",
+          "period_end": "2000-05-31",
+          "period_start": "2000-05-01"
+        },
+        "reference_periods": 431,
+        "revised_reference_periods": 12,
+        "revised_share": 0.027842227378190254,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "CLEAN"
+    },
+    "CPIENGNS": {
+      "first_vintage": "1996-12-12",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [],
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.0,
+        "largest_relative_revision_detail": null,
+        "reference_periods": 431,
+        "revised_reference_periods": 0,
+        "revised_share": 0.0,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "CLEAN"
+    },
+    "CPILFENS": {
+      "first_vintage": "1996-12-12",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [],
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.0011068068622026401,
+        "largest_relative_revision_detail": {
+          "earlier_value": 180.7,
+          "earlier_version": "2000-05-16",
+          "later_value": 180.9,
+          "later_version": "2000-09-28",
+          "period_end": "2000-04-30",
+          "period_start": "2000-04-01"
+        },
+        "reference_periods": 431,
+        "revised_reference_periods": 12,
+        "revised_share": 0.027842227378190254,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "CLEAN"
+    },
+    "CPIUFDNS": {
+      "alfred_source_first_vintage": {
+        "date": "1949-03-24",
+        "label": "informational",
+        "reason": "The events file only holds vintages with data from 1990-01 onward. 1949-03-24 is the ALFRED-source first vintage from earliest_vintages.csv and is informational. The operative first vintage is the events-derived date. Vintage class stays CLEAN. No as-of date in these tasks precedes 1990-02-21.",
+        "source": "verification/v1-alfred-vintages/earliest_vintages.csv"
+      },
+      "first_vintage": "1990-02-21",
+      "first_vintage_basis": "events min known_at minus 1 day",
+      "notes": [
+        "operative first vintage is events-derived 1990-02-21; 1949-03-24 is informational"
+      ],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [],
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.0,
+        "largest_relative_revision_detail": null,
+        "reference_periods": 431,
+        "revised_reference_periods": 0,
+        "revised_share": 0.0,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "CLEAN"
+    },
+    "CSUSHPINSA": {
+      "first_vintage": "2014-11-25",
+      "notes": [
+        "flagged for a human call; kept VINTAGE TAINTED"
+      ],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31",
+        "2012-01-31",
+        "2013-01-31",
+        "2014-01-31"
+      ],
+      "publication_lag_months": 3,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.0021884034693222614,
+        "largest_relative_revision_detail": {
+          "earlier_value": 249.04,
+          "earlier_version": "2021-06-29",
+          "later_value": 249.585,
+          "later_version": "2021-07-27",
+          "period_end": "2021-04-30",
+          "period_start": "2021-04-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 430,
+        "revised_share": 0.9953703703703703,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "DCOILWTICO": {
+      "first_vintage": "2011-04-06",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.31640625,
+        "largest_relative_revision_detail": {
+          "earlier_value": 20.48,
+          "earlier_version": "2020-04-01",
+          "later_value": 26.96,
+          "later_version": "2020-04-22",
+          "period_end": "2020-03-18",
+          "period_start": "2020-03-18"
+        },
+        "reference_periods": 9076,
+        "revised_reference_periods": 30,
+        "revised_share": 0.0033054208902600266,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "GREEN"
+    },
+    "DHHNGSP": {
+      "first_vintage": "2014-12-10",
+      "notes": [],
+      "observation_start_on_disk": "1997-01-07",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31",
+        "2012-01-31",
+        "2013-01-31",
+        "2014-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.11585365853658547,
+        "largest_relative_revision_detail": {
+          "earlier_value": 1.64,
+          "earlier_version": "2020-05-28",
+          "later_value": 1.83,
+          "later_version": "2020-06-03",
+          "period_end": "2020-04-07",
+          "period_start": "2020-04-07"
+        },
+        "reference_periods": 7301,
+        "revised_reference_periods": 72,
+        "revised_share": 0.009861662785919737,
+        "zero_base_revision": true
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "GREEN"
+    },
+    "FEDFUNDS": {
+      "first_vintage": "1996-12-03",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.05555555555555561,
+        "largest_relative_revision_detail": {
+          "earlier_value": 0.18,
+          "earlier_version": "2011-01-03",
+          "later_value": 0.19,
+          "later_version": "2011-01-10",
+          "period_end": "2010-12-31",
+          "period_start": "2010-12-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 2,
+        "revised_share": 0.004629629629629629,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "GREEN"
+    },
+    "GASREGW": {
+      "first_vintage": "2009-09-28",
+      "notes": [],
+      "observation_start_on_disk": "1990-08-20",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.0036652412950519274,
+        "largest_relative_revision_detail": {
+          "earlier_value": 3.274,
+          "earlier_version": "2011-12-12",
+          "later_value": 3.286,
+          "later_version": "2011-12-19",
+          "period_end": "2011-12-12",
+          "period_start": "2011-12-12"
+        },
+        "reference_periods": 1840,
+        "revised_reference_periods": 5,
+        "revised_share": 0.002717391304347826,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "GREEN"
+    },
+    "GS10": {
+      "first_vintage": "1996-12-03",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.0,
+        "largest_relative_revision_detail": null,
+        "reference_periods": 432,
+        "revised_reference_periods": 0,
+        "revised_share": 0.0,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "GREEN"
+    },
+    "HOUSTNSA": {
+      "first_vintage": "2011-03-16",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31"
+      ],
+      "publication_lag_months": 2,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.11111111111111102,
+        "largest_relative_revision_detail": {
+          "earlier_value": 68.4,
+          "earlier_version": "2019-03-08",
+          "later_value": 76.0,
+          "later_version": "2019-03-26",
+          "period_end": "2018-12-31",
+          "period_start": "2018-12-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 178,
+        "revised_share": 0.41203703703703703,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "ICNSA": {
+      "first_vintage": "2009-05-28",
+      "notes": [],
+      "observation_start_on_disk": "1989-12-31",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.12703813915453285,
+        "largest_relative_revision_detail": {
+          "earlier_value": 220115.0,
+          "earlier_version": "2023-05-11",
+          "later_value": 192152.0,
+          "later_version": "2024-03-21",
+          "period_end": "2023-04-29",
+          "period_start": "2023-04-23"
+        },
+        "reference_periods": 1878,
+        "revised_reference_periods": 920,
+        "revised_share": 0.4898828541001065,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "IPB50001N": {
+      "first_vintage": "2015-02-18",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31",
+        "2012-01-31",
+        "2013-01-31",
+        "2014-01-31",
+        "2015-01-31"
+      ],
+      "publication_lag_months": 2,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.07803752853833203,
+        "largest_relative_revision_detail": {
+          "earlier_value": 89.0469,
+          "earlier_version": "2020-10-16",
+          "later_value": 82.0979,
+          "later_version": "2021-05-28",
+          "period_end": "2020-04-30",
+          "period_start": "2020-04-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 432,
+        "revised_share": 1.0,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "IR": {
+      "first_vintage": "2010-03-16",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31"
+      ],
+      "publication_lag_months": 2,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.007885304659498167,
+        "largest_relative_revision_detail": {
+          "earlier_value": 139.5,
+          "earlier_version": "2024-01-17",
+          "later_value": 138.4,
+          "later_version": "2024-02-15",
+          "period_end": "2023-12-31",
+          "period_start": "2023-12-01"
+        },
+        "reference_periods": 431,
+        "revised_reference_periods": 185,
+        "revised_share": 0.42923433874709976,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "M2NS": {
+      "first_vintage": "1996-12-12",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [],
+      "publication_lag_months": 2,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.012920541047656282,
+        "largest_relative_revision_detail": {
+          "earlier_value": 8420.7,
+          "earlier_version": "2010-01-14",
+          "later_value": 8529.5,
+          "later_version": "2010-01-21",
+          "period_end": "2009-12-31",
+          "period_start": "2009-12-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 432,
+        "revised_share": 1.0,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "CLEAN"
+    },
+    "MEDCPIM158SFRBCLE": {
+      "first_vintage": "2014-02-19",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31",
+        "2012-01-31",
+        "2013-01-31",
+        "2014-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 3.0000000000000004,
+        "largest_relative_revision_detail": {
+          "earlier_value": 0.1,
+          "earlier_version": "2014-02-19",
+          "later_value": -0.2,
+          "later_version": "2014-02-21",
+          "period_end": "2009-07-31",
+          "period_start": "2009-07-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 431,
+        "revised_share": 0.9976851851851852,
+        "zero_base_revision": true
+      },
+      "seasonal_adjustment": "SA_exception",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "MICH": {
+      "first_vintage": "1999-02-26",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.024390243902439157,
+        "largest_relative_revision_detail": {
+          "earlier_value": 4.1,
+          "earlier_version": "2023-02-24",
+          "later_value": 4.2,
+          "later_version": "2023-09-29",
+          "period_end": "2023-02-28",
+          "period_start": "2023-02-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 4,
+        "revised_share": 0.009259259259259259,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "CLEAN"
+    },
+    "NFCI": {
+      "first_vintage": "2011-05-25",
+      "notes": [
+        "flagged for a human call; kept VINTAGE TAINTED"
+      ],
+      "observation_start_on_disk": "1989-12-30",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 1999.0000000000002,
+        "largest_relative_revision_detail": {
+          "earlier_value": 5e-05,
+          "earlier_version": "2023-05-24",
+          "later_value": 0.1,
+          "later_version": "2023-06-01",
+          "period_end": "1990-04-20",
+          "period_start": "1990-04-14"
+        },
+        "reference_periods": 1878,
+        "revised_reference_periods": 1878,
+        "revised_share": 1.0,
+        "zero_base_revision": true
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "PALLFNFINDEXM": {
+      "first_vintage": "2015-11-06",
+      "notes": [],
+      "observation_start_on_disk": "1992-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31",
+        "2012-01-31",
+        "2013-01-31",
+        "2014-01-31",
+        "2015-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.9310947426277069,
+        "largest_relative_revision_detail": {
+          "earlier_value": 42.924983750093,
+          "earlier_version": "2022-01-24",
+          "later_value": 82.89221044718434,
+          "later_version": "2026-01-22",
+          "period_end": "1998-12-31",
+          "period_start": "1998-12-01"
+        },
+        "reference_periods": 408,
+        "revised_reference_periods": 408,
+        "revised_share": 1.0,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "GREEN"
+    },
+    "PAYNSA": {
+      "first_vintage": "2008-09-23",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.010544602149885072,
+        "largest_relative_revision_detail": {
+          "earlier_value": 131821.0,
+          "earlier_version": "2010-01-08",
+          "later_value": 130431.0,
+          "later_version": "2010-02-05",
+          "period_end": "2009-12-31",
+          "period_start": "2009-12-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 432,
+        "revised_share": 1.0,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "PERMITNSA": {
+      "first_vintage": "2011-03-16",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31"
+      ],
+      "publication_lag_months": 2,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.06138613861386141,
+        "largest_relative_revision_detail": {
+          "earlier_value": 101.0,
+          "earlier_version": "2023-02-24",
+          "later_value": 107.2,
+          "later_version": "2024-05-16",
+          "period_end": "2023-01-31",
+          "period_start": "2023-01-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 430,
+        "revised_share": 0.9953703703703703,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "PFOODINDEXM": {
+      "first_vintage": "2015-11-06",
+      "notes": [],
+      "observation_start_on_disk": "1991-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31",
+        "2012-01-31",
+        "2013-01-31",
+        "2014-01-31",
+        "2015-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.6599792633278448,
+        "largest_relative_revision_detail": {
+          "earlier_value": 62.4713449428598,
+          "earlier_version": "2022-01-24",
+          "later_value": 103.7011371573481,
+          "later_version": "2026-01-22",
+          "period_end": "2002-04-30",
+          "period_start": "2002-04-01"
+        },
+        "reference_periods": 420,
+        "revised_reference_periods": 420,
+        "revised_share": 1.0,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "GREEN"
+    },
+    "PPIACO": {
+      "first_vintage": "1996-12-11",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [],
+      "publication_lag_months": 2,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.013986013986013986,
+        "largest_relative_revision_detail": {
+          "earlier_value": 143.0,
+          "earlier_version": "2004-03-18",
+          "later_value": 141.0,
+          "later_version": "2004-04-05",
+          "period_end": "2004-01-31",
+          "period_start": "2004-01-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 291,
+        "revised_share": 0.6736111111111112,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "CLEAN"
+    },
+    "RSAFSNA": {
+      "first_vintage": "2001-06-13",
+      "notes": [],
+      "observation_start_on_disk": "1992-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31"
+      ],
+      "publication_lag_months": 2,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.04041026245597489,
+        "largest_relative_revision_detail": {
+          "earlier_value": 339295.0,
+          "earlier_version": "2004-09-14",
+          "later_value": 325584.0,
+          "later_version": "2005-03-31",
+          "period_end": "2004-06-30",
+          "period_start": "2004-06-01"
+        },
+        "reference_periods": 408,
+        "revised_reference_periods": 408,
+        "revised_share": 1.0,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "TOTALNS": {
+      "first_vintage": "1996-12-06",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [],
+      "publication_lag_months": 2,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 999.4430300587844,
+        "largest_relative_revision_detail": {
+          "earlier_value": 5098.61567,
+          "earlier_version": "2025-01-08",
+          "later_value": 5100874.51,
+          "later_version": "2025-02-07",
+          "period_end": "2024-11-30",
+          "period_start": "2024-11-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 432,
+        "revised_share": 1.0,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "CLEAN"
+    },
+    "TRMMEANCPIM158SFRBCLE": {
+      "first_vintage": "2014-02-19",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31",
+        "2012-01-31",
+        "2013-01-31",
+        "2014-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 3.386864061497195,
+        "largest_relative_revision_detail": {
+          "earlier_value": -0.0415865666842485,
+          "earlier_version": "2024-02-13",
+          "later_value": 0.0992614814596893,
+          "later_version": "2025-02-12",
+          "period_end": "2020-04-30",
+          "period_start": "2020-04-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 432,
+        "revised_share": 1.0,
+        "zero_base_revision": true
+      },
+      "seasonal_adjustment": "SA_exception",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "UNRATENSA": {
+      "first_vintage": "2011-03-04",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31"
+      ],
+      "publication_lag_months": 1,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.0,
+        "largest_relative_revision_detail": null,
+        "reference_periods": 431,
+        "revised_reference_periods": 0,
+        "revised_share": 0.0,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "WPUFD49207": {
+      "first_vintage": "2015-03-13",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31",
+        "2012-01-31",
+        "2013-01-31",
+        "2014-01-31",
+        "2015-01-31"
+      ],
+      "publication_lag_months": 2,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.005911330049261028,
+        "largest_relative_revision_detail": {
+          "earlier_value": 203.0,
+          "earlier_version": "2020-04-09",
+          "later_value": 201.8,
+          "later_version": "2020-08-11",
+          "period_end": "2020-03-31",
+          "period_start": "2020-03-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 120,
+        "revised_share": 0.2777777777777778,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "WPUID61": {
+      "first_vintage": "2015-03-13",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31",
+        "2012-01-31",
+        "2013-01-31",
+        "2014-01-31",
+        "2015-01-31"
+      ],
+      "publication_lag_months": 2,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.005673027333677124,
+        "largest_relative_revision_detail": {
+          "earlier_value": 193.9,
+          "earlier_version": "2020-11-13",
+          "later_value": 195.0,
+          "later_version": "2021-03-12",
+          "period_end": "2020-10-31",
+          "period_start": "2020-10-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 125,
+        "revised_share": 0.28935185185185186,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    },
+    "WPUID62": {
+      "first_vintage": "2015-03-13",
+      "notes": [],
+      "observation_start_on_disk": "1990-01-01",
+      "proxy_asof": [
+        "1999-12-31",
+        "2000-01-31",
+        "2001-01-31",
+        "2002-01-31",
+        "2003-01-31",
+        "2004-01-31",
+        "2005-01-31",
+        "2006-01-31",
+        "2007-01-31",
+        "2008-01-31",
+        "2009-01-31",
+        "2010-01-31",
+        "2011-01-31",
+        "2012-01-31",
+        "2013-01-31",
+        "2014-01-31",
+        "2015-01-31"
+      ],
+      "publication_lag_months": 2,
+      "revision_disclosure": {
+        "definition": "revised_share = revised reference periods / finite reference periods. largest_relative_revision is the maximum consecutive |v - v_prev| / |v_prev| across versions of one reference period, skipping a zero earlier value. zero_base_revision marks a 0 to non-zero correction, which has no finite relative size.",
+        "largest_relative_revision": 0.08565928777670828,
+        "largest_relative_revision_detail": {
+          "earlier_value": 207.8,
+          "earlier_version": "2021-03-12",
+          "later_value": 225.6,
+          "later_version": "2021-07-14",
+          "period_end": "2021-02-28",
+          "period_start": "2021-02-01"
+        },
+        "reference_periods": 432,
+        "revised_reference_periods": 133,
+        "revised_share": 0.30787037037037035,
+        "zero_base_revision": false
+      },
+      "seasonal_adjustment": "NSA",
+      "vintage_class": "VINTAGE TAINTED"
+    }
+  },
+  "source": {
+    "contract_sha256": "b48eb5f4364676c562a42d0ce612b4492bcd9a385b027a8c937dc5cad10257d7",
+    "events_file_sha256_lf": "9fbafe0ffa809a58694c230e123b53b0cd62342958cd7cd174e211b62a5741a3",
+    "registry_sha256": "f11a891641dbe72e1ba7bed23ed946b210f969f487857242c244db6d7d5ae313"
+  },
+  "status": "part_a_draft",
+  "stop4_resolution": {
+    "date": "2026-10-01",
+    "green_series_unchanged": [
+      "DCOILWTICO",
+      "GASREGW",
+      "DHHNGSP",
+      "FEDFUNDS",
+      "GS10"
+    ],
+    "note": "GREEN remains the Blueprint A-5 / Part C market-quoted class. The 7.5 counts are a disclosure, not an exclusion criterion. No class rule was changed."
+  },
+  "substitutions": [
+    {
+      "blueprint_id": "WPSFD49207",
+      "evidence_locator": "| M06 |",
+      "pool_id": "WPUFD49207"
+    },
+    {
+      "blueprint_id": "PPICRM",
+      "evidence_locator": "| M07 |",
+      "pool_id": "WPUID61"
+    },
+    {
+      "blueprint_id": "AWHMAN",
+      "evidence_locator": "| M17 |",
+      "pool_id": "CEU3000000007"
+    },
+    {
+      "blueprint_id": "AHETPI",
+      "evidence_locator": "| M18 |",
+      "pool_id": "CEU0500000008"
+    },
+    {
+      "blueprint_id": "TOTALSL",
+      "evidence_locator": "| M28 |",
+      "pool_id": "TOTALNS"
+    },
+    {
+      "blueprint_id": "INDPRO",
+      "evidence_locator": "| M20 |",
+      "pool_id": "IPB50001N"
+    },
+    {
+      "blueprint_id": "RSAFS",
+      "evidence_locator": "| M21 |",
+      "pool_id": "RSAFSNA"
+    },
+    {
+      "blueprint_id": "PERMIT",
+      "evidence_locator": "| M23 |",
+      "pool_id": "PERMITNSA"
+    },
+    {
+      "blueprint_id": "HOUST",
+      "evidence_locator": "| M22 |",
+      "pool_id": "HOUSTNSA"
+    },
+    {
+      "blueprint_id": "UNRATE",
+      "evidence_locator": "| M15 |",
+      "pool_id": "UNRATENSA"
+    },
+    {
+      "blueprint_id": "PAYEMS",
+      "evidence_locator": "| M16 |",
+      "pool_id": "PAYNSA"
+    }
+  ],
+  "task": "1.1.4a"
+}
