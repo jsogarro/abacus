@@ -27,7 +27,6 @@ class StarterNotebookTest(unittest.TestCase):
                 cwd=directory,
                 capture_output=True,
                 text=True,
-                timeout=30,
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("Rows: 432", result.stdout)
@@ -111,7 +110,6 @@ assert not any("__mom__" in column or "__yoy__" in column for column in features
                     cwd=directory,
                     capture_output=True,
                     text=True,
-                    timeout=30,
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 

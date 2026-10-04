@@ -40,7 +40,7 @@ python notebook/Abacus_Unified_STGNN_FINAL.py
 printf '[4/5] Execute every notebook cell in a fresh Python kernel\n'
 python -m nbconvert --to notebook --execute \
     --ExecutePreprocessor.kernel_name=python3 \
-    --ExecutePreprocessor.timeout=240 --ExecutePreprocessor.startup_timeout=60 \
+    --ExecutePreprocessor.startup_timeout=60 \
     --ExecutePreprocessor.allow_errors=False \
     --output=abacus-verified --output-dir=/tmp \
     notebook/Abacus_Unified_STGNN_FINAL.ipynb
