@@ -2276,3 +2276,279 @@ print("tested_total", t312_total_tested)
 print("fixedb_keys", sorted((int(n), int(L)) for n, L in FIXEDB_REF))
 print("t312_real_ok")
 
+
+# ## Phase 3 · Step 3.1 · Task 3.1.3 — Benjamini–Hochberg FDR control and Arm 1 EdgeSets
+# 
+# BH at q = 0.05 on the primary p-value. BY is a diagnostic count. Empty survivor sets stay empty.
+# 
+
+# In[ ]:
+
+
+# 3.1.3-defs BH, BY, raw EdgeSets and the Arm 1 estimator
+import numpy as np
+import pandas as pd
+from abacus_core.experiment_contracts import EdgeSet, last_label_eligible_origin
+
+
+def bh_select(p, q=BH_Q):
+    values = np.asarray(p, dtype=float)
+    if values.ndim != 1:
+        raise ValueError("p must be one-dimensional")
+    if np.isnan(values).any():
+        raise ValueError("p contains NaN")
+    m = values.size
+    reject = np.zeros(m, dtype=bool)
+    adjusted = np.ones(m, dtype=float)
+    if m == 0:
+        return reject, adjusted
+    order = np.argsort(values)
+    ranked = values[order]
+    ranks = np.arange(1, m + 1, dtype=float)
+    below = ranked <= (ranks / m) * q
+    reject_sorted = np.zeros(m, dtype=bool)
+    if below.any():
+        reject_sorted[: int(np.max(np.nonzero(below)[0])) + 1] = True
+    raw = ranked * m / ranks
+    adjusted_sorted = np.minimum.accumulate(raw[::-1])[::-1]
+    adjusted_sorted = np.minimum(adjusted_sorted, 1.0)
+    reject[order] = reject_sorted
+    adjusted[order] = adjusted_sorted
+    return reject, adjusted
+
+
+def by_select(p, q=BH_Q):
+    values = np.asarray(p, dtype=float)
+    if values.ndim != 1:
+        raise ValueError("p must be one-dimensional")
+    if np.isnan(values).any():
+        raise ValueError("p contains NaN")
+    m = values.size
+    reject = np.zeros(m, dtype=bool)
+    if m == 0:
+        return reject
+    order = np.argsort(values)
+    ranked = values[order]
+    ranks = np.arange(1, m + 1, dtype=float)
+    penalty = np.sum(1.0 / ranks)
+    below = ranked <= (ranks / m) * q / penalty
+    if below.any():
+        reject_sorted = np.zeros(m, dtype=bool)
+        reject_sorted[: int(np.max(np.nonzero(below)[0])) + 1] = True
+        reject[order] = reject_sorted
+    return reject
+
+
+def raw_arm1_edgeset(results, fold, h, nodes, overlap_pairs):
+    tested = results.loc[results["status"] == "tested"].sort_values(
+        ["cause", "effect"], kind="mergesort",
+    )
+    p_raw = tested["p_raw"].to_numpy(dtype=float)
+    reject, adjusted = bh_select(p_raw, BH_Q)
+    by_reject = by_select(p_raw, BH_Q)
+    f_reject, _f_adjusted = bh_select(tested["p_F"].to_numpy(dtype=float), BH_Q)
+    edges = []
+    statistic = {}
+    p_value = {}
+    q_bh = {}
+    weight = {}
+    binary = {}
+    for row, keep, q_value in zip(tested.itertuples(index=False), reject, adjusted):
+        if not keep:
+            continue
+        pair = (row.cause, row.effect)
+        edges.append(pair)
+        statistic[pair] = float(row.stat_primary)
+        p_value[pair] = float(row.p_raw)
+        q_bh[pair] = float(q_value)
+        weight[pair] = float(-np.log10(q_value))
+        binary[pair] = 1
+    if len(results):
+        reference = str(results["reference"].iloc[0])
+    else:
+        reference = primary_reference(h)
+    record = {
+        "node_set": tuple(nodes),
+        "N": len(nodes),
+        "arm_label": "arm1",
+        "reference": reference,
+        "m_tested": int(len(tested)),
+        "n_bh": int(reject.sum()),
+        "n_by": int(by_reject.sum()),
+        "n_bh_F": int(f_reject.sum()),
+        "q_bh": q_bh,
+        "weight": weight,
+        "binary": binary,
+        "fallback": False,
+    }
+    edgeset = EdgeSet(
+        fold=fold,
+        edges=edges,
+        estimator="granger",
+        arm="arm1",
+        lag_order=GRANGER_P,
+        estimation_start=fold.train_start,
+        estimation_end=last_label_eligible_origin(fold, h),
+        horizon=h,
+        statistic=statistic,
+        p_value=p_value,
+        excluded_pairs=frozenset(tuple(pair) for pair in overlap_pairs),
+    )
+    return edgeset, record
+
+
+class GrangerArm1Estimator:
+    name = "granger-bh-arm1"
+    arm = "arm1"
+
+    def __init__(self, horizon, ref_cache=None, overlap_pairs=()):
+        self.horizon = horizon
+        self.ref_cache = {} if ref_cache is None else ref_cache
+        self.overlap_pairs = overlap_pairs
+
+    def estimate(self, fold, series_ids, data):
+        ids = sorted(series_ids)
+        frame = pd.DataFrame(
+            {series_id: data[series_id] for series_id in ids},
+            index=pd.DatetimeIndex(fold.month_ends).to_period("M"),
+        )
+        results = run_granger_family(
+            frame, frame, fold, self.horizon, ids, self.overlap_pairs, self.ref_cache, cpi_id=None,
+        )
+        return raw_arm1_edgeset(results, fold, self.horizon, ids, self.overlap_pairs)[0]
+
+
+# In[ ]:
+
+
+# 3.1.3-exec demos, then BH over every fold and horizon
+from statsmodels.stats.multitest import multipletests
+from abacus_core.experiment_contracts import ContractViolation
+
+t313_rng = np.random.default_rng(0)
+t313_samples = (
+    t313_rng.random(40),
+    np.array([0.01, 0.01, 0.04, 0.2, 0.2, 0.8]),
+    np.full(15, 0.5),
+)
+for t313_p in t313_samples:
+    t313_rej, t313_q = bh_select(t313_p)
+    t313_sm_rej, t313_sm_q, _, _ = multipletests(t313_p, alpha=BH_Q, method="fdr_bh")
+    if not np.array_equal(t313_rej, t313_sm_rej) or np.max(np.abs(t313_q - t313_sm_q)) > 1e-12:
+        raise AssertionError("STOP-313-BH bh_select disagrees with statsmodels")
+    t313_by = by_select(t313_p)
+    t313_sm_by, _, _, _ = multipletests(t313_p, alpha=BH_Q, method="fdr_by")
+    if not np.array_equal(t313_by, t313_sm_by):
+        raise AssertionError("STOP-313-BH by_select disagrees with statsmodels")
+
+t313_demo_ends = pd.date_range("1990-01-31", periods=240, freq="ME")
+t313_demo_fold = rolling_folds_for_horizon(t313_demo_ends, 1)[0]
+t313_zero_results = pd.DataFrame({
+    "cause": ["a", "b"],
+    "effect": ["b", "a"],
+    "status": ["tested", "tested"],
+    "p_raw": [0.5, 0.5],
+    "p_F": [0.5, 0.5],
+    "stat_primary": [1.0, 1.0],
+    "reference": ["ols", "ols"],
+})
+t313_zero_es, t313_zero_rec = raw_arm1_edgeset(
+    t313_zero_results, t313_demo_fold, 1, ["a", "b"], [],
+)
+assert t313_zero_es.edges == ()
+assert t313_zero_rec["n_bh"] == 0
+
+t313_dir_rng = np.random.default_rng(2)
+t313_x = np.empty(240)
+t313_shock = t313_dir_rng.normal(size=240)
+t313_x[0] = t313_shock[0]
+for t313_i in range(1, 240):
+    t313_x[t313_i] = 0.5 * t313_x[t313_i - 1] + t313_shock[t313_i]
+t313_noise = t313_dir_rng.normal(size=240) * 0.3
+t313_y = np.empty(240)
+t313_y[0] = t313_noise[0]
+for t313_i in range(1, 240):
+    t313_y[t313_i] = 0.9 * t313_x[t313_i - 1] + t313_noise[t313_i]
+t313_dir = pd.DataFrame(
+    {"x": t313_x, "y": t313_y},
+    index=pd.PeriodIndex(t313_demo_ends, freq="M"),
+)
+t313_dir_table = run_granger_family(
+    t313_dir, t313_dir, t313_demo_fold, 1, ["x", "y"], [], {}, cpi_id=None,
+)
+t313_dir_es, _t313_dir_rec = raw_arm1_edgeset(
+    t313_dir_table, t313_demo_fold, 1, ["x", "y"], [],
+)
+assert ("x", "y") in t313_dir_es.edges
+assert ("y", "x") not in t313_dir_es.edges
+
+t313_overlap_raised = False
+try:
+    EdgeSet(
+        fold=t313_demo_fold,
+        edges=[("A", "B")],
+        estimator="granger",
+        arm="arm1",
+        lag_order=GRANGER_P,
+        estimation_start=t313_demo_fold.train_start,
+        estimation_end=last_label_eligible_origin(t313_demo_fold, 1),
+        horizon=1,
+        statistic={("A", "B"): 1.0},
+        p_value={("A", "B"): 0.01},
+        excluded_pairs=frozenset({("A", "B")}),
+    )
+except ContractViolation:
+    t313_overlap_raised = True
+assert t313_overlap_raised
+
+t313_est_rng = np.random.default_rng(3)
+t313_ids = [f"s{i}" for i in range(6)]
+t313_values = {t313_name: t313_est_rng.normal(size=240) for t313_name in t313_ids}
+for t313_h in (1, 6):
+    t313_fold = rolling_folds_for_horizon(t313_demo_ends, t313_h)[0]
+    t313_cache = {}
+    t313_est = GrangerArm1Estimator(t313_h, ref_cache=t313_cache)
+    t313_got = t313_est.estimate(t313_fold, t313_ids, t313_values)
+    assert t313_got.horizon == t313_h
+    assert t313_got.arm == "arm1"
+    assert t313_est.name == "granger-bh-arm1"
+    assert callable(t313_est.estimate)
+    t313_direct_frame = pd.DataFrame(
+        t313_values,
+        index=pd.DatetimeIndex(t313_fold.month_ends).to_period("M"),
+    )
+    t313_direct_table = run_granger_family(
+        t313_direct_frame, t313_direct_frame, t313_fold, t313_h,
+        sorted(t313_ids), (), t313_cache, cpi_id=None,
+    )
+    t313_direct, _t313_direct_rec = raw_arm1_edgeset(
+        t313_direct_table, t313_fold, t313_h, sorted(t313_ids), (),
+    )
+    assert t313_got.edges == t313_direct.edges
+    assert dict(t313_got.statistic) == dict(t313_direct.statistic)
+    assert dict(t313_got.p_value) == dict(t313_direct.p_value)
+print("t313_demos_ok")
+
+# t313-real
+RAW_EDGES = {}
+t313_zero_bh = []
+for t313_fold_id, t313_h in sorted(GRANGER_RESULTS):
+    t313_es, t313_rec = raw_arm1_edgeset(
+        GRANGER_RESULTS[(t313_fold_id, t313_h)],
+        t312_folds[t313_h][t313_fold_id],
+        t313_h,
+        t312_nodes,
+        t312_overlap,
+    )
+    RAW_EDGES[(t313_fold_id, t313_h)] = (t313_es, t313_rec)
+    if t313_rec["n_bh"] == 0:
+        t313_zero_bh.append((t313_fold_id, t313_h))
+    print(
+        f"t313 fold {t313_fold_id} h {t313_h} ref {t313_rec['reference']} "
+        f"m_tested {t313_rec['m_tested']} n_bh {t313_rec['n_bh']} "
+        f"n_by {t313_rec['n_by']} n_bh_F {t313_rec['n_bh_F']}"
+    )
+print("t313_zero_bh", t313_zero_bh)
+assert len(RAW_EDGES) == 104
+print("t313_real_ok")
+
