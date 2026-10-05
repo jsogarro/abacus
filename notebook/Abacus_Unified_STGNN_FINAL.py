@@ -1570,3 +1570,709 @@ print("prewindow_lookback_months_unavailable 31")
 print("invariant_10 pass")
 print("folds", len(FOLD_ASOF), "records", len(records))
 
+
+# ## Phase 3 · Step 3.1 · Task 3.1.2 — Pairwise Granger HAC-robust Wald tests (Arm 1)
+# 
+# Rolling folds and pairwise Granger tests for Arm 1. The primary p-value is OLS F at h = 1 and fixed-b HAC at h = 3, 6 and 12.
+# 
+
+# In[ ]:
+
+
+# 3.1.2-defs rolling folds and Granger HAC-Wald
+import numpy as np
+import pandas as pd
+import statsmodels.api as sm
+from scipy import stats
+from abacus_core.timing import FoldWindow, TimingPolicy
+from abacus_core.experiment_contracts import (
+    assert_embargo_sufficient,
+    assert_purge_matches_horizon,
+    last_label_eligible_origin,
+)
+
+GRANGER_P = 6
+FOURIER_K = 2
+BH_Q = 0.05
+HORIZONS = (1, 3, 6, 12)
+MIN_DF_RESID = 30
+ROLLING_SPAN_MONTHS = 120
+TEST_MONTHS = 12
+ORIGIN_STEP_MONTHS = 1
+FIXEDB_DRAWS = 200_000
+FIXEDB_CHUNK = 10_000
+FIXEDB_SEED_BASE = 2026
+FIXEDB_PINNED_QUANTILES = {
+    (114, 4): (17.592515749366, 25.166326929897, 36.588476576280),
+    (109, 5): (19.105011249876, 27.733580507255, 40.625601271717),
+    (97, 11): (31.851306166507, 48.862231599097, 76.320121390254),
+}
+_CAUSE_COLS = (7, 8, 9, 10, 11, 12)
+
+
+def nw_bandwidth(h):
+    return max(h - 1, 4)
+
+
+def primary_reference(h):
+    if h <= ORIGIN_STEP_MONTHS:
+        return "ols"
+    return "fixedb"
+
+
+def fixedb_reference(n, L):
+    rng = np.random.default_rng(FIXEDB_SEED_BASE + 1000 * L + n)
+    chunks = []
+    for _ in range(FIXEDB_DRAWS // FIXEDB_CHUNK):
+        draws = rng.standard_normal((FIXEDB_CHUNK, n, GRANGER_P))
+        centered = draws - draws.mean(axis=1, keepdims=True)
+        meat = np.einsum("rti,rtj->rij", centered, centered)
+        for lag in range(1, L + 1):
+            gamma = np.einsum("rti,rtj->rij", centered[:, lag:], centered[:, :-lag])
+            weight = 1.0 - lag / (L + 1.0)
+            meat = meat + weight * (gamma + np.transpose(gamma, (0, 2, 1)))
+        omega = meat / n
+        z = np.sqrt(n) * draws.mean(axis=1)
+        solved = np.linalg.solve(omega, z[..., None])[..., 0]
+        chunks.append(np.einsum("ri,ri->r", z, solved))
+    return np.sort(np.concatenate(chunks))
+
+
+def fixedb_pvalue(W, n, L, ref_cache):
+    key = (n, L)
+    if key not in ref_cache:
+        ref_cache[key] = fixedb_reference(n, L)
+    ref = ref_cache[key]
+    return (len(ref) - np.searchsorted(ref, W, side="left") + 1) / (len(ref) + 1)
+
+
+def phase3_policy(h):
+    return TimingPolicy(
+        mode="rolling",
+        rolling_window_years=10,
+        validation_months=0,
+        test_months=TEST_MONTHS,
+        embargo_months=max(3, h - 1),
+        purge_months=h,
+        stage_id="3.1.2",
+        rolling_status="pending",
+    )
+
+
+def rolling_folds_for_horizon(month_ends, h):
+    embargo_months = max(3, h - 1)
+    gap = h + embargo_months
+    window = ROLLING_SPAN_MONTHS - gap
+    identity = phase3_policy(h).identity
+    stamps = tuple(pd.Timestamp(value) for value in month_ends)
+    folds = []
+    fold_id = 0
+    while True:
+        train_end = window + TEST_MONTHS * fold_id
+        purge_end = train_end + h
+        embargo_end = train_end + gap
+        test_end = embargo_end + TEST_MONTHS
+        if test_end > len(stamps):
+            break
+        folds.append(
+            FoldWindow(
+                train_positions=tuple(range(train_end - window, train_end)),
+                validation_positions=(),
+                test_positions=tuple(range(embargo_end, test_end)),
+                purge_positions=tuple(range(train_end, purge_end)),
+                embargo_positions=tuple(range(purge_end, embargo_end)),
+                month_ends=stamps,
+                policy_identity=identity,
+                fold_id=fold_id,
+            )
+        )
+        fold_id += 1
+    return tuple(folds)
+
+
+def fourier2(periods):
+    index = pd.PeriodIndex(periods, freq="M")
+    month = np.asarray(index.month, dtype=float)
+    columns = []
+    for harmonic in range(1, FOURIER_K + 1):
+        angle = 2.0 * np.pi * harmonic * month / 12.0
+        columns.append(np.sin(angle))
+        columns.append(np.cos(angle))
+    return np.column_stack(columns)
+
+
+def one_month_change(rep):
+    return rep.diff(1)
+
+
+def horizon_dependent(d_y, h, scale=1.0):
+    leads = [d_y.shift(-step) for step in range(1, h + 1)]
+    return pd.concat(leads, axis=1).mean(axis=1, skipna=False) * scale
+
+
+def candidate_pairs(nodes, overlap_pairs):
+    blocked = {frozenset(pair) for pair in overlap_pairs}
+    admissible = []
+    excluded = []
+    for cause in sorted(nodes):
+        for effect in sorted(nodes):
+            if cause == effect:
+                continue
+            pair = (cause, effect)
+            if frozenset(pair) in blocked:
+                excluded.append(pair)
+            else:
+                admissible.append(pair)
+    return admissible, excluded
+
+
+def pair_design(d_y, z_x, h, rows, scale):
+    index = pd.PeriodIndex(rows, freq="M")
+    y = horizon_dependent(d_y, h, scale).reindex(index).to_numpy(dtype=float)
+    own = [d_y.shift(lag).reindex(index).to_numpy(dtype=float) for lag in range(GRANGER_P)]
+    cause = [z_x.shift(lag).reindex(index).to_numpy(dtype=float) for lag in range(GRANGER_P)]
+    design = np.column_stack([np.ones(len(index)), *own, *cause, fourier2(index)])
+    if design.shape[1] != 1 + 2 * GRANGER_P + 2 * FOURIER_K:
+        raise AssertionError("design width is not 17")
+    if tuple(range(7, 13)) != _CAUSE_COLS:
+        raise AssertionError("cause columns are not 7..12")
+    finite = np.isfinite(y) & np.isfinite(design).all(axis=1)
+    return y[finite], design[finite], index[finite]
+
+
+def _restriction(n_cols, cause_cols):
+    restriction = np.zeros((len(cause_cols), n_cols))
+    for row, col in enumerate(cause_cols):
+        restriction[row, col] = 1.0
+    return restriction
+
+
+def hac_wald_statsmodels(y, X, cause_cols, L):
+    if len(cause_cols) != GRANGER_P:
+        raise AssertionError("cause restriction is not length 6")
+    fitted = sm.OLS(y, X).fit(
+        cov_type="HAC",
+        cov_kwds={"maxlags": L, "kernel": "bartlett", "use_correction": True},
+    )
+    contrast = fitted.wald_test(_restriction(X.shape[1], cause_cols), use_f=True, scalar=True)
+    stat = float(np.asarray(contrast.statistic).reshape(-1)[0])
+    return {
+        "stat": stat,
+        "wald": GRANGER_P * stat,
+        "p_F": float(np.asarray(contrast.pvalue).reshape(-1)[0]),
+        "df_resid": int(fitted.df_resid),
+        "n_obs": int(fitted.nobs),
+    }
+
+
+def hac_wald_numpy(y, X, cause_cols, L):
+    if len(cause_cols) != GRANGER_P:
+        raise AssertionError("cause restriction is not length 6")
+    n_obs, n_cols = X.shape
+    beta = np.linalg.lstsq(X, y, rcond=None)[0]
+    residual = y - X @ beta
+    scores = X * residual[:, None]
+    meat = scores.T @ scores
+    for lag in range(1, L + 1):
+        gamma = scores[lag:].T @ scores[:-lag]
+        weight = 1.0 - lag / (L + 1.0)
+        meat = meat + weight * (gamma + gamma.T)
+    meat = meat * (n_obs / (n_obs - n_cols))
+    inverse = np.linalg.inv(X.T @ X)
+    covariance = inverse @ meat @ inverse
+    cause = np.asarray(cause_cols)
+    middle = covariance[np.ix_(cause, cause)]
+    wald = float(beta[cause] @ np.linalg.solve(middle, beta[cause]))
+    df_resid = n_obs - n_cols
+    stat = wald / GRANGER_P
+    return {
+        "stat": stat,
+        "wald": wald,
+        "p_F": float(stats.f.sf(stat, GRANGER_P, df_resid)),
+        "df_resid": int(df_resid),
+        "n_obs": int(n_obs),
+    }
+
+
+def ols_f_test(y, X, cause_cols):
+    if len(cause_cols) != GRANGER_P:
+        raise AssertionError("cause restriction is not length 6")
+    fitted = sm.OLS(y, X).fit()
+    contrast = fitted.f_test(_restriction(X.shape[1], cause_cols))
+    return {
+        "stat_ols": float(np.asarray(contrast.fvalue).reshape(-1)[0]),
+        "p_ols": float(np.asarray(contrast.pvalue).reshape(-1)[0]),
+        "df_resid": int(fitted.df_resid),
+        "n_obs": int(fitted.nobs),
+    }
+
+
+def granger_rows(fold, h):
+    bound = last_label_eligible_origin(fold, h)
+    kept = []
+    for position in fold.train_positions:
+        stamp = pd.Timestamp(fold.month_ends[position])
+        if stamp <= bound:
+            kept.append(stamp.to_period("M"))
+    return pd.PeriodIndex(kept, freq="M")
+
+
+def _blank_row(fold_id, h, cause, effect, status):
+    return {
+        "fold_id": fold_id,
+        "h": h,
+        "cause": cause,
+        "effect": effect,
+        "status": status,
+        "n_obs": np.nan,
+        "df_resid": np.nan,
+        "reference": primary_reference(h),
+        "stat_primary": np.nan,
+        "p_raw": np.nan,
+        "stat": np.nan,
+        "wald": np.nan,
+        "p_F": np.nan,
+        "stat_ols": np.nan,
+        "p_ols": np.nan,
+    }
+
+
+def run_granger_family(d, z, fold, h, nodes, overlap_pairs, ref_cache, cpi_id="CPIAUCNS"):
+    rows = granger_rows(fold, h)
+    bound = last_label_eligible_origin(fold, h).to_period("M")
+    assert rows[-1] <= bound
+    admissible, excluded = candidate_pairs(nodes, overlap_pairs)
+    records = []
+    for cause, effect in excluded:
+        records.append(_blank_row(fold.fold_id, h, cause, effect, "overlap"))
+    bandwidth = nw_bandwidth(h)
+    reference = primary_reference(h)
+    for cause, effect in admissible:
+        scale = 1200.0 if cpi_id is not None and effect == cpi_id else 1.0
+        y, design, _kept = pair_design(d[effect], z[cause], h, rows, scale)
+        n_obs, n_cols = design.shape
+        df_resid = n_obs - n_cols
+        if df_resid < MIN_DF_RESID:
+            row = _blank_row(fold.fold_id, h, cause, effect, "insufficient_df")
+            row["n_obs"] = n_obs
+            row["df_resid"] = df_resid
+            records.append(row)
+            continue
+        if np.linalg.matrix_rank(design) < n_cols:
+            row = _blank_row(fold.fold_id, h, cause, effect, "rank_deficient")
+            row["n_obs"] = n_obs
+            row["df_resid"] = df_resid
+            records.append(row)
+            continue
+        hac = hac_wald_statsmodels(y, design, _CAUSE_COLS, bandwidth)
+        ols = ols_f_test(y, design, _CAUSE_COLS)
+        if reference == "ols":
+            stat_primary = ols["stat_ols"]
+            p_raw = ols["p_ols"]
+        else:
+            stat_primary = hac["stat"]
+            p_raw = fixedb_pvalue(hac["wald"], hac["n_obs"], bandwidth, ref_cache)
+        records.append({
+            "fold_id": fold.fold_id,
+            "h": h,
+            "cause": cause,
+            "effect": effect,
+            "status": "tested",
+            "n_obs": hac["n_obs"],
+            "df_resid": hac["df_resid"],
+            "reference": reference,
+            "stat_primary": stat_primary,
+            "p_raw": p_raw,
+            "stat": hac["stat"],
+            "wald": hac["wald"],
+            "p_F": hac["p_F"],
+            "stat_ols": ols["stat_ols"],
+            "p_ols": ols["p_ols"],
+        })
+    table = pd.DataFrame.from_records(records)
+    return table.sort_values(["cause", "effect"], kind="mergesort").reset_index(drop=True)
+
+
+# In[ ]:
+
+
+# 3.1.2-exec fold checks, demos, then the real Granger families
+import types
+
+from abacus_core.experiment_contracts import ContractViolation
+
+t312_nodes = list(nodes)
+assert len(t312_nodes) == 30
+assert t312_nodes[0] == "CPIAUCNS"
+t312_overlap = [tuple(pair) for pair in t311_frozen["construction_overlap_pairs"]]
+assert len(t312_overlap) == 5
+assert t311_flags is not None
+assert t311_policies is not None
+assert t311_first_vintages is not None
+assert t311_events_by_series is not None
+assert len(FOLD_ASOF) == 26
+assert len(month_ends) == 432
+assert set(cpi_pi_target_frames) >= set(HORIZONS)
+
+t312_folds = {h: rolling_folds_for_horizon(month_ends, h) for h in HORIZONS}
+t312_train_counts = {1: 116, 3: 114, 6: 109, 12: 97}
+for t312_h, t312_fold_list in t312_folds.items():
+    assert len(t312_fold_list) == 26
+    for t312_fold in t312_fold_list:
+        assert len(t312_fold.train_positions) == t312_train_counts[t312_h]
+        assert t312_fold.test_start == FOLD_ASOF[t312_fold.fold_id]
+        assert_purge_matches_horizon(t312_fold, t312_h)
+        assert_embargo_sufficient(t312_fold, t312_h)
+    assert t312_fold_list[25].test_end == pd.Timestamp("2025-12-31")
+
+t312_bad_h = 6
+t312_bad_purge = t312_bad_h - 1
+t312_bad_embargo = max(3, t312_bad_h - 1)
+t312_bad_end = 150
+t312_bad_gap = t312_bad_purge + t312_bad_embargo
+t312_bad_fold = FoldWindow(
+    train_positions=tuple(range(t312_bad_end - 80, t312_bad_end)),
+    validation_positions=(),
+    test_positions=tuple(range(t312_bad_end + t312_bad_gap, t312_bad_end + t312_bad_gap + 12)),
+    purge_positions=tuple(range(t312_bad_end, t312_bad_end + t312_bad_purge)),
+    embargo_positions=tuple(range(t312_bad_end + t312_bad_purge, t312_bad_end + t312_bad_gap)),
+    month_ends=tuple(pd.Timestamp(value) for value in month_ends),
+    policy_identity=phase3_policy(t312_bad_h).identity,
+    fold_id=0,
+)
+t312_purge_raised = False
+try:
+    assert_purge_matches_horizon(t312_bad_fold, t312_bad_h)
+except ContractViolation:
+    t312_purge_raised = True
+assert t312_purge_raised
+print("t312_folds_ok")
+
+FIXEDB_REF = {}
+for (t312_n, t312_L), t312_pins in FIXEDB_PINNED_QUANTILES.items():
+    t312_ref = fixedb_reference(t312_n, t312_L)
+    FIXEDB_REF[(t312_n, t312_L)] = t312_ref
+    for t312_q, t312_pinned in zip((0.95, 0.99, 0.999), t312_pins):
+        t312_got = float(t312_ref[int(np.ceil(t312_q * FIXEDB_DRAWS)) - 1])
+        if abs(t312_got - t312_pinned) > 1e-9:
+            raise AssertionError(
+                f"STOP-312-FIXEDB {(t312_n, t312_L)} q {t312_q}: {t312_got} != {t312_pinned}"
+            )
+print("t312_fixedb_pins_ok", sorted(FIXEDB_REF))
+
+assert [nw_bandwidth(t312_h) for t312_h in HORIZONS] == [4, 4, 5, 11]
+assert primary_reference(1) == "ols"
+assert [primary_reference(t312_h) for t312_h in (3, 6, 12)] == ["fixedb", "fixedb", "fixedb"]
+assert primary_reference.__code__.co_argcount == 1
+t312_rule_globals = {"ORIGIN_STEP_MONTHS": 3}
+t312_rule = types.FunctionType(primary_reference.__code__, t312_rule_globals, "primary_reference")
+assert t312_rule(1) == "ols"
+assert t312_rule(3) == "ols"
+assert t312_rule(6) == "fixedb"
+
+t312_fourier = fourier2(pd.period_range("1990-01", periods=36, freq="M"))
+assert t312_fourier.shape == (36, 4)
+assert np.allclose(t312_fourier[0], t312_fourier[12])
+assert np.allclose(t312_fourier[5], t312_fourier[17])
+
+t312_demo_index = pd.PeriodIndex(pd.DatetimeIndex(month_ends), freq="M")
+t312_rng = np.random.default_rng(0)
+t312_shock = t312_rng.normal(size=len(t312_demo_index))
+t312_x = np.empty(len(t312_demo_index))
+t312_x[0] = t312_shock[0]
+for t312_t in range(1, len(t312_x)):
+    t312_x[t312_t] = 0.5 * t312_x[t312_t - 1] + t312_shock[t312_t]
+t312_noise = t312_rng.normal(size=len(t312_demo_index))
+t312_y = np.empty(len(t312_demo_index))
+t312_y[0] = t312_noise[0]
+for t312_t in range(1, len(t312_y)):
+    t312_y[t312_t] = 0.6 * t312_x[t312_t - 1] + t312_noise[t312_t]
+t312_demo = pd.DataFrame({"x": t312_x, "y": t312_y}, index=t312_demo_index)
+t312_planted = run_granger_family(
+    t312_demo, t312_demo, t312_folds[1][0], 1, ["x", "y"], [], {}, cpi_id=None,
+)
+t312_forward = t312_planted.loc[(t312_planted["cause"] == "x") & (t312_planted["effect"] == "y")].iloc[0]
+t312_reverse = t312_planted.loc[(t312_planted["cause"] == "y") & (t312_planted["effect"] == "x")].iloc[0]
+assert t312_forward["p_raw"] < 0.01
+assert t312_reverse["p_raw"] > t312_forward["p_raw"]
+assert t312_forward["p_raw"] == t312_forward["p_ols"]
+assert t312_forward["stat_primary"] == t312_forward["stat_ols"]
+t312_planted_again = run_granger_family(
+    t312_demo, t312_demo, t312_folds[1][0], 1, ["x", "y"], [], {}, cpi_id=None,
+)
+assert t312_planted.equals(t312_planted_again)
+
+t312_h6 = run_granger_family(
+    t312_demo, t312_demo, t312_folds[6][0], 6, ["x", "y"], [], FIXEDB_REF, cpi_id=None,
+)
+t312_h6_forward = t312_h6.loc[(t312_h6["cause"] == "x") & (t312_h6["effect"] == "y")].iloc[0]
+print(
+    "t312_h6_planted",
+    float(t312_h6_forward["p_raw"]),
+    float(t312_h6_forward["p_F"]),
+    float(t312_h6_forward["p_ols"]),
+    float(t312_forward["p_ols"]),
+    float(t312_forward["p_F"]),
+)
+assert t312_h6_forward["reference"] == "fixedb"
+assert t312_h6_forward["p_raw"] == fixedb_pvalue(
+    float(t312_h6_forward["wald"]), int(t312_h6_forward["n_obs"]), nw_bandwidth(6), FIXEDB_REF,
+)
+
+
+def t312_rss_f(y, design, cause_cols):
+    n_obs, n_cols = design.shape
+    beta = np.linalg.lstsq(design, y, rcond=None)[0]
+    rss_u = float(np.sum((y - design @ beta) ** 2))
+    kept_cols = [col for col in range(n_cols) if col not in set(cause_cols)]
+    restricted = design[:, kept_cols]
+    beta_r = np.linalg.lstsq(restricted, y, rcond=None)[0]
+    rss_r = float(np.sum((y - restricted @ beta_r) ** 2))
+    q = len(cause_cols)
+    df_resid = n_obs - n_cols
+    stat = ((rss_r - rss_u) / q) / (rss_u / df_resid)
+    return stat, float(stats.f.sf(stat, q, df_resid))
+
+
+for t312_seed, t312_h in ((10, 1), (11, 6), (12, 12)):
+    t312_case_rng = np.random.default_rng(t312_seed)
+    t312_case_index = pd.period_range("1990-01", periods=140, freq="M")
+    t312_case_y = pd.Series(t312_case_rng.normal(size=140), index=t312_case_index)
+    t312_case_x = pd.Series(t312_case_rng.normal(size=140), index=t312_case_index)
+    t312_case_rows = t312_case_index[8:140 - t312_h]
+    t312_yy, t312_xx, _t312_kept = pair_design(t312_case_y, t312_case_x, t312_h, t312_case_rows, 1.0)
+    t312_sm = hac_wald_statsmodels(t312_yy, t312_xx, _CAUSE_COLS, nw_bandwidth(t312_h))
+    t312_np = hac_wald_numpy(t312_yy, t312_xx, _CAUSE_COLS, nw_bandwidth(t312_h))
+    if not np.isclose(t312_sm["stat"], t312_np["stat"], rtol=1e-8, atol=0.0):
+        raise AssertionError(f"STOP-312-HAC stat h {t312_h}: {t312_sm['stat']} {t312_np['stat']}")
+    if not np.isclose(t312_sm["p_F"], t312_np["p_F"], rtol=1e-8, atol=0.0):
+        raise AssertionError(f"STOP-312-HAC p_F h {t312_h}: {t312_sm['p_F']} {t312_np['p_F']}")
+    t312_ols = ols_f_test(t312_yy, t312_xx, _CAUSE_COLS)
+    t312_rss_stat, t312_rss_p = t312_rss_f(t312_yy, t312_xx, _CAUSE_COLS)
+    if not np.isclose(t312_ols["stat_ols"], t312_rss_stat, rtol=1e-8, atol=0.0):
+        raise AssertionError(f"STOP-312-HAC ols stat h {t312_h}: {t312_ols['stat_ols']} {t312_rss_stat}")
+    if not np.isclose(t312_ols["p_ols"], t312_rss_p, rtol=1e-8, atol=0.0):
+        raise AssertionError(f"STOP-312-HAC ols p h {t312_h}: {t312_ols['p_ols']} {t312_rss_p}")
+
+t312_yy, t312_xx, t312_kept = pair_design(
+    t312_demo["y"], t312_demo["x"], 1, t312_demo.index[10:80], 1.0,
+)
+for t312_lag in range(GRANGER_P):
+    t312_expected = t312_demo["x"].shift(t312_lag).reindex(t312_kept).to_numpy()
+    assert np.allclose(t312_xx[:, 7 + t312_lag], t312_expected)
+
+t312_adm, t312_exc = candidate_pairs(t312_nodes, t312_overlap)
+assert len(t312_adm) == 860
+assert len(t312_exc) == 10
+t312_blocked = {frozenset(pair) for pair in t312_overlap}
+assert all(frozenset(pair) not in t312_blocked for pair in t312_adm)
+assert all(frozenset(pair) in t312_blocked for pair in t312_exc)
+
+t312_ref_109 = fixedb_reference(109, 5)
+assert np.array_equal(FIXEDB_REF[(109, 5)], t312_ref_109)
+t312_q95 = float(t312_ref_109[int(np.ceil(0.95 * FIXEDB_DRAWS)) - 1])
+assert abs(fixedb_pvalue(t312_q95, 109, 5, FIXEDB_REF) - 0.05) < 1e-4
+t312_p_at = [fixedb_pvalue(level, 109, 5, FIXEDB_REF) for level in (1.0, 10.0, 40.0, 100.0)]
+assert all(left >= right for left, right in zip(t312_p_at, t312_p_at[1:]))
+assert fixedb_pvalue(float(t312_ref_109[-1] + 1.0), 109, 5, FIXEDB_REF) == 1 / (FIXEDB_DRAWS + 1)
+t312_fresh = {}
+fixedb_pvalue(1.0, 40, 4, t312_fresh)
+fixedb_pvalue(5.0, 40, 4, t312_fresh)
+assert list(t312_fresh) == [(40, 4)]
+
+t312_flat_index = t312_demo_index
+t312_flat = pd.DataFrame(
+    {"A": np.ones(len(t312_flat_index)), "B": np.linspace(0.0, 1.0, len(t312_flat_index))},
+    index=t312_flat_index,
+)
+t312_rank_table = run_granger_family(
+    t312_flat, t312_flat, t312_folds[1][0], 1, ["A", "B"], [], {}, cpi_id=None,
+)
+t312_ba = t312_rank_table.loc[
+    (t312_rank_table["cause"] == "B") & (t312_rank_table["effect"] == "A")
+].iloc[0]
+assert t312_ba["status"] == "rank_deficient"
+t312_sparse = pd.DataFrame(np.nan, index=t312_flat_index, columns=["A", "B"])
+t312_sparse.iloc[:25] = 1.0
+t312_low_table = run_granger_family(
+    t312_sparse, t312_sparse, t312_folds[1][0], 1, ["A", "B"], [], {}, cpi_id=None,
+)
+assert set(t312_low_table["status"]) == {"insufficient_df"}
+
+t312_short_rows = granger_rows(t312_bad_fold, t312_bad_h)
+t312_short_bound = last_label_eligible_origin(t312_bad_fold, t312_bad_h).to_period("M")
+assert t312_short_rows[-1] == t312_short_bound
+assert t312_short_rows[-1] + t312_bad_h <= t312_bad_fold.train_end.to_period("M")
+t312_saved_rows = granger_rows
+
+
+def t312_rows_past_bound(fold, h):
+    base = t312_saved_rows(fold, h)
+    return base.append(pd.PeriodIndex([base[-1] + 1], freq="M"))
+
+
+granger_rows = t312_rows_past_bound
+t312_tamper_raised = False
+try:
+    run_granger_family(t312_demo, t312_demo, t312_folds[1][0], 1, ["x", "y"], [], {}, cpi_id=None)
+except AssertionError:
+    t312_tamper_raised = True
+finally:
+    granger_rows = t312_saved_rows
+assert t312_tamper_raised
+print("t312_demos_ok")
+
+GRANGER_RESULTS = {}
+t312_z_by_fold = {}
+t312_d_by_fold = {}
+t312_proxy_by_fold = {}
+t312_cpi_compared = {}
+t312_fd_cpi = first_disclosed(cpi_level_events)
+t312_fd_cpi = t312_fd_cpi.loc[t312_fd_cpi["series"].eq("CPIAUCNS")].set_index("period_end").sort_index()
+t312_fd_level = t312_fd_cpi["value"].astype(float)
+t312_fd_level.index = pd.PeriodIndex(t312_fd_level.index, freq="M")
+
+
+def t312_cpi_point(levels, period):
+    if period not in levels.index:
+        return np.nan
+    value = levels.loc[period]
+    if isinstance(value, pd.Series):
+        value = value.iloc[0]
+    return float(value)
+
+
+def t312_cpi_formula(levels, origin, h):
+    start = t312_cpi_point(levels, origin)
+    end = t312_cpi_point(levels, origin + h)
+    if not (np.isfinite(start) and np.isfinite(end) and start > 0.0 and end > 0.0):
+        return np.nan
+    return (1200.0 / h) * (np.log(end) - np.log(start))
+
+
+for t312_fold_id in range(26):
+    t312_asof = t312_folds[1][t312_fold_id].test_start
+    assert all(t312_folds[t312_h][t312_fold_id].test_start == t312_asof for t312_h in HORIZONS)
+    t312_hist, t312_flags = monthly_history_asof(
+        t311_events_by_series, t312_asof, t311_policies, t311_first_vintages, fallback=True,
+    )
+    t312_hist = t312_hist.loc[:t312_asof.to_period("M")]
+    t312_rep = represent_levels(t312_hist, t311_policies)
+    t312_z = apply_arm1(t312_rep, t311_flags)
+    t312_d = one_month_change(t312_rep)
+    t312_z_by_fold[t312_fold_id] = t312_z
+    t312_d_by_fold[t312_fold_id] = t312_d
+    t312_asof_level = t312_hist["CPIAUCNS"].astype(float)
+    t312_proxy_flag = t312_flags.groupby("series")["vintage_proxy"].any()
+    t312_proxy_by_fold[t312_fold_id] = set(t312_proxy_flag.index[t312_proxy_flag.astype(bool)])
+    for t312_h in HORIZONS:
+        t312_cpi = horizon_dependent(t312_d["CPIAUCNS"], t312_h, 1200.0)
+        for t312_origin, t312_dep in t312_cpi.dropna().items():
+            t312_formula = t312_cpi_formula(t312_asof_level, t312_origin, t312_h)
+            if not np.isfinite(t312_formula) or abs(t312_formula - float(t312_dep)) > 1e-9:
+                raise AssertionError(
+                    f"STOP-312-CPI as-of formula fold {t312_fold_id} h {t312_h} origin {t312_origin} "
+                    f"dependent {float(t312_dep)} formula {t312_formula}"
+                )
+        t312_frame = cpi_pi_target_frames[t312_h]
+        t312_target = pd.Series(
+            t312_frame["target_value"].to_numpy(dtype=float),
+            index=pd.PeriodIndex(pd.to_datetime(t312_frame["origin"]), freq="M"),
+        )
+        t312_both = pd.concat(
+            [t312_cpi.rename("dep"), t312_target.rename("target")],
+            axis=1,
+        ).dropna()
+        t312_compared = t312_exact = t312_explained = t312_unexplained = 0
+        for t312_origin, t312_pair in t312_both.iterrows():
+            t312_compared += 1
+            t312_observed = float(t312_pair["dep"]) - float(t312_pair["target"])
+            t312_window = pd.period_range(t312_origin, t312_origin + t312_h, freq="M")
+            t312_identical = True
+            for t312_month in t312_window:
+                t312_a = t312_cpi_point(t312_asof_level, t312_month)
+                t312_b = t312_cpi_point(t312_fd_level, t312_month)
+                if not (np.isfinite(t312_a) and np.isfinite(t312_b) and abs(t312_a - t312_b) <= 1e-9):
+                    t312_identical = False
+                    break
+            if abs(t312_observed) <= 1e-9:
+                t312_exact += 1
+            elif t312_identical:
+                t312_unexplained += 1
+            else:
+                t312_gap = t312_cpi_formula(t312_asof_level, t312_origin, t312_h) - t312_cpi_formula(
+                    t312_fd_level, t312_origin, t312_h,
+                )
+                if np.isfinite(t312_gap) and abs(t312_gap - t312_observed) <= 1e-9:
+                    t312_explained += 1
+                else:
+                    t312_unexplained += 1
+            if t312_unexplained:
+                raise AssertionError(
+                    f"STOP-312-CPI unexplained fold {t312_fold_id} h {t312_h} origin {t312_origin} "
+                    f"diff {t312_observed}"
+                )
+        t312_cpi_compared[(t312_fold_id, t312_h)] = t312_compared
+        print(
+            f"t312_cpi fold {t312_fold_id} h {t312_h} compared {t312_compared} "
+            f"exact_match {t312_exact} explained_revision {t312_explained} "
+            f"unexplained {t312_unexplained}"
+        )
+
+print(
+    "t312_cpi_disclosure 12 revised NSA CPI reference months: "
+    "2000-01 through 2000-08 and 2016-05 through 2016-08. "
+    "Their differences induce the explained target mismatches."
+)
+
+# t312-real-families
+for t312_fold_id in range(26):
+    for t312_h in HORIZONS:
+        GRANGER_RESULTS[(t312_fold_id, t312_h)] = run_granger_family(
+            t312_d_by_fold[t312_fold_id], t312_z_by_fold[t312_fold_id],
+            t312_folds[t312_h][t312_fold_id], t312_h,
+            t312_nodes, t312_overlap, FIXEDB_REF,
+        )
+
+assert len(GRANGER_RESULTS) == 104
+for (t312_fold_id, t312_h), t312_table in GRANGER_RESULTS.items():
+    assert len(t312_table) == 870
+    assert int((t312_table["status"] == "overlap").sum()) == 10
+    t312_tested = t312_table.loc[t312_table["status"] == "tested"]
+    assert (t312_tested["df_resid"] >= MIN_DF_RESID).all()
+    assert np.isfinite(t312_tested[["stat", "stat_ols", "stat_primary"]].to_numpy()).all()
+    for t312_col in ("p_raw", "p_F", "p_ols"):
+        t312_p = t312_tested[t312_col].to_numpy()
+        assert np.isfinite(t312_p).all()
+        assert ((t312_p > 0.0) & (t312_p <= 1.0)).all()
+    assert (t312_table["reference"] == primary_reference(t312_h)).all()
+
+print("t312_summary")
+t312_total_tested = 0
+for t312_fold_id, t312_h in sorted(GRANGER_RESULTS):
+    t312_table = GRANGER_RESULTS[(t312_fold_id, t312_h)]
+    t312_counts = t312_table["status"].value_counts()
+    t312_tested = t312_table.loc[t312_table["status"] == "tested"]
+    t312_total_tested += int(len(t312_tested))
+    if len(t312_tested):
+        t312_df_min = f"{float(t312_tested['df_resid'].min()):.0f}"
+        t312_df_max = f"{float(t312_tested['df_resid'].max()):.0f}"
+        t312_raw = int((t312_tested["p_raw"] < 0.05).sum())
+        t312_pf = int((t312_tested["p_F"] < 0.05).sum())
+    else:
+        t312_df_min = t312_df_max = "na"
+        t312_raw = t312_pf = 0
+    print(
+        f"fold {t312_fold_id} h {t312_h} ref {t312_table['reference'].iloc[0]} "
+        f"tested {int(t312_counts.get('tested', 0))} "
+        f"overlap {int(t312_counts.get('overlap', 0))} "
+        f"insufficient_df {int(t312_counts.get('insufficient_df', 0))} "
+        f"rank_deficient {int(t312_counts.get('rank_deficient', 0))} "
+        f"df {t312_df_min} {t312_df_max} "
+        f"p_raw<0.05 {t312_raw} p_F<0.05 {t312_pf} "
+        f"cpi_n {t312_cpi_compared[(t312_fold_id, t312_h)]}"
+    )
+print("tested_total", t312_total_tested)
+print("fixedb_keys", sorted((int(n), int(L)) for n, L in FIXEDB_REF))
+print("t312_real_ok")
+
