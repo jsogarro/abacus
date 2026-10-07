@@ -334,6 +334,58 @@ class EdgeSetTests(unittest.TestCase):
                             self.fold.train_start, self.fold.train_end)
 
 
+class MalformedInputTests(unittest.TestCase):
+    """Type guards on the values EdgeSet accepts.
+
+    Each is reachable and enforced in source, and none had a test before the
+    2.2.3 coverage audit: disabling any of them left the whole suite green.
+    They are lower risk than the seed guard, since a caller has to pass
+    something structurally wrong rather than merely forget an argument, but
+    they are cheap and they are what stops a malformed value reaching the
+    digest.
+    """
+
+    def setUp(self) -> None:
+        self.fold = make_fold()
+
+    def _edge_set(self, edges: object) -> EdgeSet:
+        return EdgeSet(
+            fold=self.fold, edges=edges, estimator="granger",  # type: ignore[arg-type]
+            arm="arm1", lag_order=6,
+            estimation_start=self.fold.train_start,
+            estimation_end=self.fold.train_end,
+        )
+
+    def test_a_string_is_not_a_sequence_of_pairs(self) -> None:
+        """A string is a Sequence, so the guard has to exclude it explicitly."""
+        with self.assertRaisesRegex(ContractViolation, "sequence of"):
+            self._edge_set("driver,target")
+
+    def test_a_non_sequence_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ContractViolation, "sequence of"):
+            self._edge_set(42)
+
+    def test_a_string_entry_is_not_a_pair(self) -> None:
+        """['ab'] would otherwise unpack as ('a', 'b') — a silent wrong graph."""
+        with self.assertRaisesRegex(ContractViolation, "entries must be"):
+            self._edge_set(["ab"])
+
+    def test_an_unparseable_timestamp_is_rejected(self) -> None:
+        """A value pandas cannot read at all, as opposed to one it reads as NaT."""
+        with self.assertRaisesRegex(ContractViolation, "not a date"):
+            EdgeSet(fold=self.fold, edges=[], estimator="granger", arm="arm1",
+                    lag_order=6, estimation_start=object(),  # type: ignore[arg-type]
+                    estimation_end=self.fold.train_end)
+
+    def test_not_a_time_is_rejected(self) -> None:
+        """pd.Timestamp(NaT) succeeds and returns NaT, so this is a distinct branch."""
+        with self.assertRaisesRegex(ContractViolation, "not a date"):
+            EdgeSet(fold=self.fold, edges=[], estimator="granger", arm="arm1",
+                    lag_order=6,
+                    estimation_start=pd.NaT,  # type: ignore[arg-type]
+                    estimation_end=self.fold.train_end)
+
+
 class ForecastTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fold = make_fold()
@@ -357,6 +409,25 @@ class ForecastTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractViolation, "not origin"):
             Forecast(self.fold, self.origin, 6, self.origin + pd.offsets.MonthEnd(12),
                      "stgnn", "arm1", 42, 2.3, FROZEN)
+
+    def test_an_unseeded_forecast_is_rejected(self) -> None:
+        """seed=None is what a caller forgetting to thread the seed through looks like.
+
+        Not a type guard: every other field here would be wrong by
+        construction, but a missing seed is wrong by omission, and it is the
+        one that Invariant 6 rests on. A forecast whose seed was never recorded
+        cannot be reproduced on a fresh machine, and nothing downstream would
+        notice — the number is still a number.
+        """
+        with self.assertRaisesRegex(ContractViolation, "unseeded"):
+            Forecast(self.fold, self.origin, 6, self.target,
+                     "stgnn", "arm1", None, 2.3, FROZEN)   # type: ignore[arg-type]
+
+    def test_seed_zero_is_accepted(self) -> None:
+        """Zero is a legitimate seed; the guard must test for None, not falsiness."""
+        forecast = Forecast(self.fold, self.origin, 6, self.target,
+                            "stgnn", "arm1", 0, 2.3, FROZEN)
+        self.assertEqual(forecast.seed, 0)
 
     def test_superseded_target_object_rejected(self) -> None:
         """Stops a YoY figure being scored against a cumulative log-change forecast."""
