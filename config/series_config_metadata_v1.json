@@ -520,7 +520,11 @@
     "DU-001"
   ],
   "events_sha256_lf": "9fbafe0ffa809a58694c230e123b53b0cd62342958cd7cd174e211b62a5741a3",
-  "ex_post_lookback_tests": "definition required from owner (D-14)",
+  "ex_post_lookback_tests": [
+    "ExPost:Identify predictors which the Edge analysis tells us function as strong drivers of the forecast - that is the important predictor variables",
+    "ExPost: For #3 - we run a [Vintage - Reported] (essentially a : [ALFRED - FRED]) comparison from the dates AFTER the vintage is clean available (e.g. 2015) to understand if changes are significant or not",
+    "ExPost: We also compare post 2015 MASE and MAEs to pre-2015 to see if any discernible degradation after 2015 (which is the point we have high vintage coverage)"
+  ],
   "frozen_at_utc": "2026-10-02",
   "partial_reason": "Invariant 9 exceptions are in the core because they change a test. The dry run was not rerun.",
   "sa_exception_disclosure": "Three candidate series are published seasonally adjusted only. Their inclusion breaks this study's NSA-uniform rule. Fourier controls in every Granger equation address shared deterministic seasonality but do not address the two-sided-filter phase distortion identified by Sims (1974) and Wallis (1974), under which a symmetric seasonal-adjustment filter applied to one member of a pair can induce or suppress apparent lead\u2013lag structure. This residual risk is accepted and disclosed. The direction of the resulting bias is not signable a priori.",
