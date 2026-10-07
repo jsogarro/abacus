@@ -521,8 +521,8 @@
   ],
   "events_sha256_lf": "9fbafe0ffa809a58694c230e123b53b0cd62342958cd7cd174e211b62a5741a3",
   "ex_post_lookback_tests": "definition required from owner (D-14)",
-  "frozen_at_utc": null,
-  "partial_reason": "Part A draft assembled 2026-10-01, pending owner review at STOP-A6. arm1_stationarity stays null until Part B. Invariant 9 exceptions are in the core because they change a test. The dry run was not rerun.",
+  "frozen_at_utc": "2026-10-02",
+  "partial_reason": "Invariant 9 exceptions are in the core because they change a test. The dry run was not rerun.",
   "sa_exception_disclosure": "Three candidate series are published seasonally adjusted only. Their inclusion breaks this study's NSA-uniform rule. Fourier controls in every Granger equation address shared deterministic seasonality but do not address the two-sided-filter phase distortion identified by Sims (1974) and Wallis (1974), under which a symmetric seasonal-adjustment filter applied to one member of a pair can induce or suppress apparent lead\u2013lag structure. This residual risk is accepted and disclosed. The direction of the resulting bias is not signable a priori.",
   "sa_exception_flag": "research/*.md discloses the three underlying-inflation series as retained SA exceptions and does not record a completed search showing that no NSA variant exists. Flagged for the owner. The series stay in the D-05 node set.",
   "schema": "abacus-series-config-metadata-v1",
@@ -1692,7 +1692,7 @@
     "events_file_sha256_lf": "9fbafe0ffa809a58694c230e123b53b0cd62342958cd7cd174e211b62a5741a3",
     "registry_sha256": "f11a891641dbe72e1ba7bed23ed946b210f969f487857242c244db6d7d5ae313"
   },
-  "status": "part_a_draft",
+  "status": "frozen",
   "stop4_resolution": {
     "date": "2026-10-01",
     "green_series_unchanged": [

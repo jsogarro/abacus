@@ -52,15 +52,16 @@ def main() -> int:
         print(f"STOP-C1 statsmodels {statsmodels.__version__}")
         return 3
 
-    history_ns = load_defs(HERE / "task_1_3_0_frequency_dispatcher.py")
-    flag_ns = load_defs(HERE / "task_1_1_4a_config_freeze.py")
     core_path = CORE_PATH
     meta_path = META_PATH
     core = json.loads(core_path.read_text(encoding="utf-8"))
-    meta = json.loads(meta_path.read_text(encoding="utf-8"))
     if core.get("arm1_stationarity") is not None:
         print("STOP: arm1_stationarity is already set; the freeze is not rerun")
         return 2
+
+    history_ns = load_defs(HERE / "task_1_3_0_frequency_dispatcher.py")
+    flag_ns = load_defs(HERE / "task_1_1_4a_config_freeze.py")
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
 
     nodes = [core["node_set"]["target"], *core["node_set"]["predictors"]]
     registry = json.loads((ROOT / "config" / "alfred_series.json").read_text(encoding="utf-8"))
