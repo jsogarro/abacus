@@ -2878,3 +2878,483 @@ print(t342_diagnostics.to_string(index=False))
 print(t342_findings.to_string(index=False))
 print("t342_real_ok")
 
+
+# ## Phase 3 · Step 3.4 · Task 3.4.1 — Edge validation, leakage, determinism and handoff
+# 
+# Synthetic checks use the primary p-value. The edge cache is rebuilt in memory on each run.
+# 
+
+# In[ ]:
+
+
+# 3.4.1-defs synthetic validation, edge leakage, digest and edge cache
+import hashlib
+import json
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+from abacus_core.experiment_contracts import ContractViolation
+
+
+SYNTHETIC_GATES = {
+    "a": {1: {"xy_min": 0.95, "yx_max": 0.15}, 6: {"xy_min": 0.50, "yx_max": 0.15}},
+    "b": {1: 0.10, 3: 0.10, 6: 0.10, 12: 0.05},
+    "c": 0.08,
+    "d": 0.90,
+    "alpha": 0.05,
+}
+_CAUSE = tuple(range(7, 13))
+
+
+def ar1(rng, n, phi, burn=200):
+    shock = rng.normal(0.0, 1.0, n + burn)
+    series = np.empty(n + burn)
+    series[0] = shock[0]
+    for index in range(1, n + burn):
+        series[index] = phi * series[index - 1] + shock[index]
+    return series[burn:]
+
+
+def _synthetic_frame(values):
+    index = pd.period_range("1990-01", periods=len(values), freq="M")
+    return pd.Series(np.asarray(values, dtype=float), index=index)
+
+
+def synthetic_pair_pvalues(y, x, h, ref_cache):
+    effect = _synthetic_frame(y)
+    cause = _synthetic_frame(x)
+    rows = effect.index[GRANGER_P - 1: len(effect) - h]
+    dependent, design, _kept = pair_design(effect, cause, h, rows, 1.0)
+    ols = ols_f_test(dependent, design, _CAUSE)
+    hac = hac_wald_statsmodels(dependent, design, _CAUSE, nw_bandwidth(h))
+    if primary_reference(h) == "ols":
+        p_raw = ols["p_ols"]
+    else:
+        p_raw = fixedb_pvalue(hac["wald"], int(hac["n_obs"]), nw_bandwidth(h), ref_cache)
+    return float(p_raw), float(hac["p_F"])
+
+
+def recovery_trial(seed, h, ref_cache, b=0.8):
+    rng = np.random.default_rng(seed)
+    x_full = ar1(rng, 122, 0.5)
+    shock = ar1(rng, 120, 0.5)
+    outcome = b * x_full[:-2] + shock
+    cause = x_full[2:]
+    forward = synthetic_pair_pvalues(outcome, cause, h, ref_cache)
+    reverse = synthetic_pair_pvalues(cause, outcome, h, ref_cache)
+    return forward[0], reverse[0], forward[1], reverse[1]
+
+
+def null_size_trial(seed, h, ref_cache, phi=0.7):
+    rng = np.random.default_rng(seed)
+    cause = ar1(rng, 120, phi)
+    effect = ar1(rng, 120, phi)
+    p_raw, p_f = synthetic_pair_pvalues(effect, cause, h, ref_cache)
+    return p_raw < SYNTHETIC_GATES["alpha"], p_f < SYNTHETIC_GATES["alpha"]
+
+
+def bh_fdp_trial(seed, m=900, m1=50):
+    rng = np.random.default_rng(seed)
+    null_count = m - m1
+    nulls = rng.uniform(size=null_count)
+    signals = stats.norm.sf(rng.normal(3.0, 1.0, m1))
+    p_values = np.concatenate([nulls, signals])
+    reject, _adjusted = bh_select(p_values, BH_Q)
+    discoveries = int(reject.sum())
+    false_discoveries = int(reject[:null_count].sum())
+    return false_discoveries / max(discoveries, 1)
+
+
+def synthetic_economy(seed, n=120):
+    rng = np.random.default_rng(seed)
+    series_a = ar1(rng, n + 2, 0.5)
+    series_c = ar1(rng, n + 2, 0.5)
+    series_e = ar1(rng, n, 0.5)
+    shock_b = ar1(rng, n, 0.5)
+    shock_d = ar1(rng, n, 0.5)
+    data = {
+        "A": series_a[2:],
+        "B": 0.8 * series_a[1:-1] + shock_b,
+        "C": series_c[2:],
+        "D": 0.8 * series_c[:-2] + shock_d,
+        "E": series_e,
+    }
+    return data, {("A", "B"), ("C", "D")}
+
+
+def economy_trial(seed, h, ref_cache):
+    data, planted = synthetic_economy(seed)
+    names = sorted(data)
+    pairs = [(cause, effect) for cause in names for effect in names if cause != effect]
+    p_values = np.array([
+        synthetic_pair_pvalues(data[effect], data[cause], h, ref_cache)[0]
+        for cause, effect in pairs
+    ])
+    reject, _adjusted = bh_select(p_values, BH_Q)
+    edges = {pair for pair, keep in zip(pairs, reject) if keep}
+    reverse = {(effect, cause) for cause, effect in planted}
+    return planted <= edges and not (edges & reverse)
+
+
+def _bound_period(month):
+    if isinstance(month, pd.Period):
+        return month
+    return pd.Timestamp(month).to_period("M")
+
+
+def perturb_history_after(hist, month, seed):
+    rng = np.random.default_rng(seed)
+    out = hist.copy()
+    bound = _bound_period(month)
+    if isinstance(out.index, pd.PeriodIndex):
+        mask = out.index > bound
+    else:
+        mask = pd.PeriodIndex(pd.DatetimeIndex(out.index), freq="M") > bound
+    n_rows = int(np.sum(mask))
+    if n_rows:
+        noise = np.exp(rng.normal(size=(n_rows, out.shape[1])))
+        if not np.isfinite(noise).all() or not (noise > 0).all():
+            raise AssertionError("history replacement is not finite and strictly positive")
+        out.loc[mask, :] = noise
+    return out
+
+
+def perturb_events_after(events_by_series, asof, exclude, seed):
+    rng = np.random.default_rng(seed)
+    asof_stamp = pd.Timestamp(asof)
+    if asof_stamp.tzinfo is not None:
+        asof_stamp = asof_stamp.tz_convert("UTC").tz_localize(None)
+    excluded = set(exclude)
+    out = {}
+    for series_id, frame in events_by_series.items():
+        copy = frame.copy()
+        if series_id not in excluded and "known_at" in copy.columns and "value" in copy.columns:
+            known = pd.to_datetime(copy["known_at"])
+            if getattr(known.dt, "tz", None) is not None:
+                known = known.dt.tz_convert("UTC").dt.tz_localize(None)
+            mask = known > asof_stamp
+            n_rows = int(mask.sum())
+            if n_rows:
+                noise = np.exp(rng.normal(size=n_rows))
+                if not np.isfinite(noise).all() or not (noise > 0).all():
+                    raise AssertionError("event replacement is not finite and strictly positive")
+                copy.loc[mask, "value"] = noise
+        out[series_id] = copy
+    return out
+
+
+def build_fold_graphs(events_by_series, fold_id, folds_by_h):
+    asof = folds_by_h[1][fold_id].test_start
+    hist, flags = monthly_history_asof(
+        events_by_series, asof, t311_policies, t311_first_vintages, fallback=True,
+    )
+    hist = hist.loc[:asof.to_period("M")]
+    rep = represent_levels(hist, t311_policies)
+    z = apply_arm1(rep, t311_flags)
+    d = one_month_change(rep)
+    proxy_flag = flags.groupby("series")["vintage_proxy"].any()
+    proxy = set(proxy_flag.index[proxy_flag.astype(bool)])
+    graphs = {}
+    for h in HORIZONS:
+        fold = folds_by_h[h][fold_id]
+        results = run_granger_family(d, z, fold, h, t312_nodes, t312_overlap, FIXEDB_REF)
+        raw, raw_record = raw_arm1_edgeset(results, fold, h, t312_nodes, t312_overlap)
+        edgeset, record = final_arm1_graph(raw, raw_record, z, fold, h, t312_nodes, t312_overlap)
+        graphs[h] = {
+            "results": results,
+            "edgeset": edgeset,
+            "record": record,
+            "z": z,
+            "proxy": proxy,
+        }
+    return graphs
+
+
+def edges_canonical(final_edges):
+    rows = []
+    for fold_id, h in sorted(final_edges):
+        edgeset, record = final_edges[(fold_id, h)]
+        edges = sorted((str(cause), str(effect)) for cause, effect in edgeset.edges)
+        rows.append({
+            "edges": edges,
+            "fallback": bool(record["fallback"]),
+            "fold_id": int(fold_id),
+            "h": int(h),
+        })
+    return json.dumps(rows, sort_keys=True, separators=(",", ":"))
+
+
+def edges_digest(final_edges):
+    return hashlib.sha256(edges_canonical(final_edges).encode("utf-8")).hexdigest()
+
+
+def build_edge_cache(folds_by_h, final_edges, granger_results, overlap_pairs, nodes):
+    cache = {}
+    for fold_id, h in final_edges:
+        edgeset, record = final_edges[(fold_id, h)]
+        family, _excluded = candidate_pairs(nodes, overlap_pairs)
+        cache[(fold_id, h)] = {
+            "fold": folds_by_h[h][fold_id],
+            "edgeset": edgeset,
+            "record": record,
+            "family": family,
+            "results": granger_results[(fold_id, h)],
+        }
+    return cache
+
+
+def edge_cache_get(cache, fold_id, h):
+    return cache[(fold_id, h)]
+
+
+def edge_cache_family(cache, fold_id, h):
+    return edge_cache_get(cache, fold_id, h)["family"]
+
+
+def edge_cache_coverage(cache):
+    rows = []
+    for fold_id, h in sorted(cache):
+        record = cache[(fold_id, h)]["record"]
+        rows.append({
+            "fold_id": int(fold_id),
+            "h": int(h),
+            "N": int(record["N"]),
+            "arm": "arm1",
+        })
+    return pd.DataFrame(rows)
+
+
+def _lexical(pair):
+    left, right = pair
+    return (left, right) if left <= right else (right, left)
+
+
+def assert_no_overlap_anywhere(cache, overlap_pairs):
+    blocked = {_lexical(pair) for pair in overlap_pairs}
+    for (fold_id, h), entry in cache.items():
+        for cause, effect in entry["edgeset"].edges:
+            if _lexical((cause, effect)) in blocked:
+                raise ContractViolation(
+                    f"fold {fold_id} h {h}: edge {cause}->{effect} is a construction-overlap pair"
+                )
+        tested = entry["results"].loc[entry["results"]["status"] == "tested"]
+        for cause, effect in zip(tested["cause"], tested["effect"]):
+            if _lexical((cause, effect)) in blocked:
+                raise ContractViolation(
+                    f"fold {fold_id} h {h}: tested pair {cause}->{effect} is a construction-overlap pair"
+                )
+
+
+# In[ ]:
+
+
+# 3.4.1-exec synthetic acceptance, invariants, leakage, determinism, cache
+
+t341_staging_a = {1: (1.00, 0.07), 6: (0.74, 0.05)}
+t341_staging_b = {1: 0.059, 3: 0.0725, 6: 0.054, 12: 0.035}
+t341_staging_c = 0.0495
+t341_staging_d = 0.96
+
+
+def t341_same_columns(left, right):
+    keys = ["cause", "effect"]
+    a = left.sort_values(keys, kind="mergesort").reset_index(drop=True)
+    b = right.sort_values(keys, kind="mergesort").reset_index(drop=True)
+    if not a[keys].equals(b[keys]):
+        return False
+    for column in ("stat", "p_raw", "p_F"):
+        if not np.array_equal(
+            a[column].to_numpy(dtype=float),
+            b[column].to_numpy(dtype=float),
+            equal_nan=True,
+        ):
+            return False
+    return True
+
+
+# t341-synthetic
+for t341_h in (1, 6):
+    t341_trials = [recovery_trial(t341_seed, t341_h, FIXEDB_REF) for t341_seed in range(100)]
+    t341_xy = float(np.mean([trial[0] < SYNTHETIC_GATES["alpha"] for trial in t341_trials]))
+    t341_yx = float(np.mean([trial[1] < SYNTHETIC_GATES["alpha"] for trial in t341_trials]))
+    t341_f_xy = float(np.mean([trial[2] < SYNTHETIC_GATES["alpha"] for trial in t341_trials]))
+    t341_f_yx = float(np.mean([trial[3] < SYNTHETIC_GATES["alpha"] for trial in t341_trials]))
+    t341_gate = SYNTHETIC_GATES["a"][t341_h]
+    t341_stage = t341_staging_a[t341_h]
+    print(
+        f"t341_a h {t341_h} primary {t341_xy:.2f} {t341_yx:.2f} "
+        f"hacF {t341_f_xy:.2f} {t341_f_yx:.2f} staging {t341_stage[0]:.2f} {t341_stage[1]:.2f} "
+        f"match {round(t341_xy, 2) == t341_stage[0] and round(t341_yx, 2) == t341_stage[1]}"
+    )
+    if not (t341_xy >= t341_gate["xy_min"] and t341_yx <= t341_gate["yx_max"]):
+        raise AssertionError("STOP-341-SYN recovery gate failed")
+
+t341_b_rates = {}
+for t341_h in HORIZONS:
+    t341_nulls = [null_size_trial(t341_seed, t341_h, FIXEDB_REF) for t341_seed in range(2000)]
+    t341_primary = float(np.mean([trial[0] for trial in t341_nulls]))
+    t341_hac = float(np.mean([trial[1] for trial in t341_nulls]))
+    t341_b_rates[t341_h] = (t341_primary, t341_hac)
+    t341_stage = t341_staging_b[t341_h]
+    print(
+        f"t341_b h {t341_h} primary {t341_primary:.4f} hacF {t341_hac:.4f} "
+        f"staging {t341_stage:.4f} match {round(t341_primary, 4) == t341_stage}"
+    )
+    if not (t341_primary <= SYNTHETIC_GATES["b"][t341_h] and t341_primary < t341_hac):
+        raise AssertionError("STOP-341-SYN size gate failed")
+
+t341_fdp = float(np.mean([bh_fdp_trial(t341_seed) for t341_seed in range(200)]))
+print(
+    f"t341_c fdp {t341_fdp:.4f} staging {t341_staging_c:.4f} "
+    f"match {round(t341_fdp, 4) == t341_staging_c}"
+)
+if t341_fdp > SYNTHETIC_GATES["c"]:
+    raise AssertionError("STOP-341-SYN BH gate failed")
+
+t341_success = float(np.mean([economy_trial(t341_seed, 1, FIXEDB_REF) for t341_seed in range(100)]))
+print(
+    f"t341_d success {t341_success:.2f} staging {t341_staging_d:.2f} "
+    f"match {round(t341_success, 2) == t341_staging_d}"
+)
+if t341_success < SYNTHETIC_GATES["d"]:
+    raise AssertionError("STOP-341-SYN economy gate failed")
+print("t341_synthetic_ok")
+
+# t341-invariants
+assert_invariant_10(records)
+t341_flags_digest = flags_digest(t311_flags)
+assert {t341_record["flags_digest"] for t341_record in records} == {t341_flags_digest}
+print("t341_flags_digest", t341_flags_digest)
+
+t341_overlap_cache = build_edge_cache(
+    t312_folds, FINAL_EDGES, GRANGER_RESULTS, t312_overlap, t312_nodes,
+)
+assert_no_overlap_anywhere(t341_overlap_cache, t312_overlap)
+t341_bad_key = (0, 1)
+t341_bad_results = GRANGER_RESULTS[t341_bad_key].copy()
+t341_overlap_cause, t341_overlap_effect = t312_overlap[0]
+t341_tested_index = t341_bad_results.index[t341_bad_results["status"] == "tested"][0]
+t341_bad_results.loc[t341_tested_index, "cause"] = t341_overlap_cause
+t341_bad_results.loc[t341_tested_index, "effect"] = t341_overlap_effect
+t341_bad_cache = dict(t341_overlap_cache)
+t341_bad_entry = dict(t341_overlap_cache[t341_bad_key])
+t341_bad_entry["results"] = t341_bad_results
+t341_bad_cache[t341_bad_key] = t341_bad_entry
+t341_overlap_raised = False
+try:
+    assert_no_overlap_anywhere(t341_bad_cache, t312_overlap)
+except ContractViolation:
+    t341_overlap_raised = True
+assert t341_overlap_raised
+print("t341_invariants_ok")
+
+# t341-leak
+for t341_fold_id in range(26):
+    t341_asof = t312_folds[1][t341_fold_id].test_start
+    t341_hist, t341_flags = monthly_history_asof(
+        t311_events_by_series, t341_asof, t311_policies, t311_first_vintages, fallback=True,
+    )
+    t341_hist = t341_hist.loc[:t341_asof.to_period("M")]
+    t341_base = build_fold_graphs(t311_events_by_series, t341_fold_id, t312_folds)
+    print("t341_proxy", t341_fold_id, sorted(t341_base[1]["proxy"]))
+    for t341_h in HORIZONS:
+        t341_bound = t312_folds[t341_h][t341_fold_id].train_end + pd.offsets.MonthEnd(t341_h)
+        t341_hist_a = perturb_history_after(t341_hist, t341_bound, 341000 + t341_fold_id * 10 + t341_h)
+        t341_rep_a = represent_levels(t341_hist_a, t311_policies)
+        t341_z_a = apply_arm1(t341_rep_a, t311_flags)
+        t341_d_a = one_month_change(t341_rep_a)
+        t341_fold = t312_folds[t341_h][t341_fold_id]
+        t341_results_a = run_granger_family(
+            t341_d_a, t341_z_a, t341_fold, t341_h, t312_nodes, t312_overlap, FIXEDB_REF,
+        )
+        t341_raw_a, t341_raw_rec_a = raw_arm1_edgeset(
+            t341_results_a, t341_fold, t341_h, t312_nodes, t312_overlap,
+        )
+        t341_final_a, t341_rec_a = final_arm1_graph(
+            t341_raw_a, t341_raw_rec_a, t341_z_a, t341_fold, t341_h, t312_nodes, t312_overlap,
+        )
+        t341_base_item = t341_base[t341_h]
+        if not t341_same_columns(t341_base_item["results"], t341_results_a):
+            raise AssertionError(f"STOP-341-LEAK history fold {t341_fold_id} h {t341_h}")
+        if sorted(t341_final_a.edges) != sorted(t341_base_item["edgeset"].edges):
+            raise AssertionError(f"STOP-341-LEAK history edges fold {t341_fold_id} h {t341_h}")
+        if bool(t341_rec_a["fallback"]) != bool(t341_base_item["record"]["fallback"]):
+            raise AssertionError(f"STOP-341-LEAK history fallback fold {t341_fold_id} h {t341_h}")
+    t341_events_b = perturb_events_after(
+        t311_events_by_series, t341_asof, t341_base[1]["proxy"], 441000 + t341_fold_id,
+    )
+    t341_rebuilt_b = build_fold_graphs(t341_events_b, t341_fold_id, t312_folds)
+    for t341_h in HORIZONS:
+        if not t341_same_columns(t341_base[t341_h]["results"], t341_rebuilt_b[t341_h]["results"]):
+            raise AssertionError(f"STOP-341-LEAK events fold {t341_fold_id} h {t341_h}")
+        if sorted(t341_rebuilt_b[t341_h]["edgeset"].edges) != sorted(t341_base[t341_h]["edgeset"].edges):
+            raise AssertionError(f"STOP-341-LEAK events edges fold {t341_fold_id} h {t341_h}")
+        if bool(t341_rebuilt_b[t341_h]["record"]["fallback"]) != bool(t341_base[t341_h]["record"]["fallback"]):
+            raise AssertionError(f"STOP-341-LEAK events fallback fold {t341_fold_id} h {t341_h}")
+print("t341_leak_ok")
+
+# t341-determinism
+t341_second = {}
+for t341_fold_id in range(26):
+    t341_again = build_fold_graphs(t311_events_by_series, t341_fold_id, t312_folds)
+    for t341_h, t341_item in t341_again.items():
+        t341_second[(t341_fold_id, t341_h)] = (t341_item["edgeset"], t341_item["record"])
+t341_digest = edges_digest(FINAL_EDGES)
+t341_second_digest = edges_digest(t341_second)
+print("t341_digest", t341_digest)
+print("t341_second_digest", t341_second_digest)
+if t341_digest != t341_second_digest:
+    raise AssertionError("STOP-341-DET digests differ")
+EDGES_DIGEST = "4b5c3d93af1fd00c9cae78e8ce8dc8d25b5d3c6803ccea269d6a35d0cca0e072"
+assert edges_digest(FINAL_EDGES) == EDGES_DIGEST
+for t341_h in HORIZONS:
+    t341_counts = [len(FINAL_EDGES[(t341_fold_id, t341_h)][0].edges) for t341_fold_id in range(26)]
+    t341_fallbacks = sum(bool(FINAL_EDGES[(t341_fold_id, t341_h)][1]["fallback"]) for t341_fold_id in range(26))
+    print(
+        f"t341_summary h {t341_h} edges {min(t341_counts)} {max(t341_counts)} "
+        f"fallbacks {t341_fallbacks}"
+    )
+t341_tampered = dict(t341_second)
+t341_tamper_es, t341_tamper_rec = t341_tampered[(0, 1)]
+t341_tamper_edges = list(t341_tamper_es.edges)
+if t341_tamper_edges:
+    t341_tamper_edges = t341_tamper_edges[:-1]
+else:
+    t341_tamper_edges = [("CPIAUCNS", "FEDFUNDS")]
+t341_tampered[(0, 1)] = (
+    EdgeSet(
+        fold=t341_tamper_es.fold,
+        edges=t341_tamper_edges,
+        estimator=t341_tamper_es.estimator,
+        arm=t341_tamper_es.arm,
+        lag_order=t341_tamper_es.lag_order,
+        estimation_start=t341_tamper_es.estimation_start,
+        estimation_end=t341_tamper_es.estimation_end,
+        horizon=t341_tamper_es.horizon,
+        statistic={pair: t341_tamper_es.statistic[pair] for pair in t341_tamper_edges if pair in t341_tamper_es.statistic},
+        p_value={pair: t341_tamper_es.p_value[pair] for pair in t341_tamper_edges if pair in t341_tamper_es.p_value},
+        excluded_pairs=t341_tamper_es.excluded_pairs,
+    ),
+    t341_tamper_rec,
+)
+print("t341_tamper_differs", edges_digest(t341_tampered) != t341_second_digest)
+assert edges_digest(t341_tampered) != t341_second_digest
+print("t341_determinism_ok")
+
+# t341-cache
+EDGE_CACHE = build_edge_cache(t312_folds, FINAL_EDGES, GRANGER_RESULTS, t312_overlap, t312_nodes)
+t341_coverage = edge_cache_coverage(EDGE_CACHE)
+print(t341_coverage.to_string(index=False))
+assert len(t341_coverage) == 104
+assert set(t341_coverage["N"]) == {30}
+assert set(t341_coverage["arm"]) == {"arm1"}
+assert set(t341_coverage["h"]) == set(HORIZONS)
+t341_cache_raised = False
+try:
+    edge_cache_get(EDGE_CACHE, 99, 6)
+except KeyError:
+    t341_cache_raised = True
+assert t341_cache_raised
+print("t341_cache_ok")
+
