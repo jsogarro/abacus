@@ -172,3 +172,9 @@ data/derived-v5/*
 # there, and a sixth line in that block would conflict with whichever merges
 # second. Please do not consolidate this into the docs/ block.
 !/docs/DECISIONS.md
+
+# Task 2.2.3 contract-coverage audit. Own block at the end, clear of the docs/
+# and verification/ blocks other branches edit. Do not consolidate.
+!/verification/contract-coverage/
+!/verification/contract-coverage/audit_contract_coverage.py
+!/verification/contract-coverage/coverage.json
