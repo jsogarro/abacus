@@ -12,6 +12,14 @@ A change to the pre-registration after a freeze is a **dated amendment**: a new
 entry appended below, with its own version, hash, commit and timestamp, plus
 what changed and why. It is never an edit to the entry above it.
 
+**Which commit an entry cites.** An active ruleset permits squash merging only,
+so a branch commit cannot survive a merge: squashing rewrites the amendment's
+bytes into a new commit on `main` and leaves the original unreachable from
+`main`'s ancestry. A ledger entry is therefore written **after** the amendment
+merges, and cites **the squash commit on `main`** that carries the bytes — never
+a commit on the amendment's own branch, and never a pull-request ref. The test
+an entry must pass is `git merge-base --is-ancestor <commit> origin/main`.
+
 ---
 
 ## v1.0
@@ -104,4 +112,63 @@ Expected output:
 
 ```
 afd42140da3405b0a99a34cc25b3a2dd7ef6ef766edb6e20806d879ff9e44d32  -
+```
+
+---
+
+## v1.2
+
+| Field | Value |
+| --- | --- |
+| Version | 1.2 |
+| SHA-256 | `7e42212ffa099b79772b9c952e45abd01f8211486d3158f24fe1fe7a87523e4c` |
+| Commit | `3963978a4313f4f5389a2a440c9bcb2310796d6c` |
+| Frozen at | 2026-09-28T15:41:22Z |
+| Amends | v1.1 |
+
+**Content.** Blueprint v5 Part F.2 as amended by Amendments 1 and 2, both
+recorded in the amendment log at the end of `docs/preregistration.md`.
+
+**What changed from v1.1.** Amendment 2 widens PR-19.1 from an exact equality to
+a tolerance band. The invariant now reads that a naive random-walk forecast
+scores *approximately* MASE = 1.000, with a tolerance range of 0.8 to 1.3, on
+every fold and every target.
+
+**Why PR-19.1 changed.** PR-15.1 defines the MASE denominator in-sample per
+fold. A held-out random-walk MAE need not equal that training-window MAE, so its
+MASE need not be exactly 1.000. The
+[review of #12](https://github.com/jsogarro/abacus/pull/12#discussion_r4089081394)
+reported 0.878970 on a synthetic fold. That is what moved the invariant away
+from exact equality; the particular 0.8 to 1.3 band is the rule proposed in
+[the approval of #15](https://github.com/jsogarro/abacus/pull/15#pullrequestreview-5320826734).
+
+**No out-of-sample result existed at the time of this amendment.**
+
+**Commit reachability.** The commit recorded against v1.1 above,
+`a2bc830199a0145df2236d383f2b4702868616d0`, is not in `main`'s ancestry: #16 was
+squash-merged, so the bytes reached `main` as a new commit and the original
+remained only on the amendment branch and GitHub's `refs/pull/16/head`. v1.1's
+verify command therefore reproduces only where that object is still fetchable,
+not from `main` alone. This entry is recorded under the convention stated in the
+preamble — it cites the squash commit on `main` — and so verifies from a fresh
+clone with no branch or pull-request ref. **v1.1's entry is left exactly as
+written**, because the ledger is append-only and a correction belongs in a later
+entry rather than in the one it corrects.
+
+### Verify this entry
+
+```
+git show 3963978a4313f4f5389a2a440c9bcb2310796d6c:docs/preregistration.md | shasum -a 256
+```
+
+Expected output:
+
+```
+7e42212ffa099b79772b9c952e45abd01f8211486d3158f24fe1fe7a87523e4c  -
+```
+
+To confirm the cited commit is reachable from `main` rather than from a branch:
+
+```
+git merge-base --is-ancestor 3963978a4313f4f5389a2a440c9bcb2310796d6c origin/main && echo ok
 ```
