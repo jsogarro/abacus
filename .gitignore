@@ -167,6 +167,16 @@ data/derived-v5/*
 !/verification/v1-alfred-vintages/observation_vs_vintage.md
 !/verification/v1-alfred-vintages/observation_vs_vintage.csv
 
+# Task 1.1.4a and Task 1.3.0: frozen Arm 1 config, one-off checks, parity test.
+!/config/frozen_series_config_v1.json
+!/config/series_config_metadata_v1.json
+!/notebook/oneoff_checks_report.md
+!/notebook/tests/test_notebook_aggregation_parity.py
+!/scripts/task_1_1_4a_oneoff_checks.py
+!/scripts/task_1_1_4a_partB_freeze_arm1.py
+!/scripts/task_1_3_0_frequency_dispatcher.py
+!/scripts/task_1_1_4a_config_freeze.py
+
 # Decision log. Kept in its own block at the end of the file, deliberately
 # clear of the docs/ allowlist block above: #19 and #20 both insert entries
 # there, and a sixth line in that block would conflict with whichever merges
