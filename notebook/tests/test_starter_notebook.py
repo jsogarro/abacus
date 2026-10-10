@@ -45,9 +45,13 @@ import pandas as pd
 # Notebook loading must never import the materializer or replay source history.
 # Pure contract helpers (timing, temporal, experiment_contracts) may be imported
 # for the fold audit; acquisition, caching, derivation and materialization
-# modules may not.
+# modules may not. The Phase 4 model subpackage is listed module by module: it
+# builds tensors from frames the notebook already holds and reads no file, so
+# it cannot acquire, cache, derive or materialize anything.
 READ_ONLY_CORE_MODULES = {
     "abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts",
+    "abacus_core.model", "abacus_core.model.dataset", "abacus_core.model.edges",
+    "abacus_core.model.invariants", "abacus_core.model.tcn", "abacus_core.model.tensors",
 }
 original_import = builtins.__import__
 def read_only_import(name, *args, **kwargs):
