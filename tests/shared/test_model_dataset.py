@@ -1,0 +1,103 @@
+"""Task 4.1.1: window datasets never reach past the origin."""
+import unittest
+
+import numpy as np
+import pandas as pd
+import torch
+from torch.utils.data import DataLoader
+
+from abacus_core.model.dataset import Sample, WindowDataset
+from abacus_core.model.tensors import OBSERVED, VALUE, build_panel_tensor, fit_node_scaler
+
+NODES = ("cpi", "oil", "late")
+MONTHS = 40
+LOOKBACK = 6
+
+
+def panel(offset: float = 0.0):
+    index = pd.period_range("2000-01", periods=MONTHS, freq="M")
+    values = np.arange(MONTHS, dtype=float)[:, None] + np.array([0.0, 100.0, 200.0]) + offset
+    data = pd.DataFrame(values, index=index, columns=list(NODES))
+    data.loc[: index[29], "late"] = np.nan
+    scaler = fit_node_scaler(data, NODES, tuple(range(MONTHS)))
+    scaler = type(scaler)(scaler.node_ids, (0.0, 0.0, 0.0), (1.0, 1.0, 1.0))  # identity: values readable
+    return build_panel_tensor(data, NODES, frozenset(), scaler)
+
+
+def targets() -> torch.Tensor:
+    values = torch.arange(MONTHS, dtype=torch.float32) * 10.0
+    values[35:] = float("nan")
+    return values
+
+
+class WindowDatasetTests(unittest.TestCase):
+    def test_window_ends_at_the_origin_and_never_after(self):
+        dataset = WindowDataset([(panel(), 20)], targets(), LOOKBACK)
+        sample = dataset[0]
+        self.assertEqual(tuple(sample.x.shape), (LOOKBACK, 3, 6))
+        self.assertEqual(sample.x[:, 0, VALUE].tolist(), [15.0, 16.0, 17.0, 18.0, 19.0, 20.0])
+        self.assertEqual(int(sample.origin), 20)
+        self.assertEqual(float(sample.y), 200.0)
+        self.assertTrue(bool(sample.y_mask))
+
+    def test_changing_the_panel_after_the_origin_changes_nothing(self):
+        base = panel()
+        later = panel()
+        later.features[21:] += 999.0
+        a = WindowDataset([(base, 20)], targets(), LOOKBACK)[0]
+        b = WindowDataset([(later, 20)], targets(), LOOKBACK)[0]
+        self.assertTrue(torch.equal(a.x, b.x))
+
+    def test_early_origin_is_left_padded_as_unobserved(self):
+        sample = WindowDataset([(panel(), 2)], targets(), LOOKBACK)[0]
+        self.assertEqual(tuple(sample.x.shape), (LOOKBACK, 3, 6))
+        self.assertEqual(sample.x[:, 0, OBSERVED].tolist(), [0.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        self.assertEqual(sample.x[:, 0, VALUE].tolist(), [0.0, 0.0, 0.0, 0.0, 1.0, 2.0])
+
+    def test_node_with_no_observed_month_in_the_window_is_absent(self):
+        sample = WindowDataset([(panel(), 20)], targets(), LOOKBACK)[0]
+        self.assertEqual(sample.node_present.tolist(), [True, True, False])
+        self.assertTrue(torch.equal(sample.x[:, 2], torch.zeros(LOOKBACK, 6)))
+        present = WindowDataset([(panel(), 32)], targets(), LOOKBACK)[0]
+        self.assertEqual(present.node_present.tolist(), [True, True, True])
+
+    def test_missing_label_is_masked_not_invented(self):
+        sample = WindowDataset([(panel(), 36)], targets(), LOOKBACK)[0]
+        self.assertFalse(bool(sample.y_mask))
+        self.assertEqual(float(sample.y), 0.0)
+
+    def test_each_sample_reads_its_own_panel(self):
+        dataset = WindowDataset([(panel(), 20), (panel(offset=0.5), 21)], targets(), LOOKBACK)
+        self.assertEqual(float(dataset[0].x[-1, 0, VALUE]), 20.0)
+        self.assertEqual(float(dataset[1].x[-1, 0, VALUE]), 21.5)
+
+    def test_default_collate_gives_the_4d_tensor(self):
+        dataset = WindowDataset([(panel(), origin) for origin in range(10, 18)], targets(), LOOKBACK)
+        batch = next(iter(DataLoader(dataset, batch_size=4, shuffle=False)))
+        self.assertIsInstance(batch, Sample)
+        self.assertEqual(tuple(batch.x.shape), (4, LOOKBACK, 3, 6))
+        self.assertEqual(tuple(batch.node_present.shape), (4, 3))
+        self.assertEqual(batch.origin.tolist(), [10, 11, 12, 13])
+
+    def test_rejects_bad_construction(self):
+        with self.assertRaises(ValueError):
+            WindowDataset([(panel(), 20)], targets(), 0)
+        with self.assertRaises(ValueError):
+            WindowDataset([(panel(), MONTHS)], targets(), LOOKBACK)
+        with self.assertRaises(ValueError):
+            WindowDataset([(panel(), -1)], targets(), LOOKBACK)
+        with self.assertRaises(ValueError):
+            WindowDataset([(panel(), 20)], targets()[:-1], LOOKBACK)
+        with self.assertRaises(ValueError):
+            WindowDataset([], targets(), LOOKBACK)
+
+    def test_panels_on_different_month_grids_are_refused(self):
+        """Same length, shifted one month: positions would name different months."""
+        shifted = panel()
+        shifted = type(shifted)(shifted.features, shifted.months.shift(1), shifted.node_ids)
+        with self.assertRaises(ValueError):
+            WindowDataset([(panel(), 20), (shifted, 21)], targets(), LOOKBACK)
+
+
+if __name__ == "__main__":
+    unittest.main()
