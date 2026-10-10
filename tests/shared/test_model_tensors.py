@@ -6,7 +6,7 @@ import pandas as pd
 import torch
 
 from abacus_core.model.tensors import (
-    FEATURE_NAMES, OBSERVED, VALUE, PanelError, build_panel_tensor, fit_node_scaler, fourier2,
+    FEATURE_NAMES, OBSERVED, VALUE, PanelError, PanelTensor, build_panel_tensor, fit_node_scaler, fourier2,
 )
 
 NODES = ("cpi", "oil", "rate")
@@ -46,6 +46,20 @@ class ScalerTests(unittest.TestCase):
         self.assertEqual((scaler.mean[0], scaler.scale[0]), (0.0, 1.0))
         self.assertEqual((scaler.mean[2], scaler.scale[2]), (0.0, 1.0))
 
+    def test_missing_values_in_the_fit_rows_are_excluded_not_read_as_zero(self):
+        index = pd.period_range("2000-01", periods=4, freq="M")
+        data = pd.DataFrame({"cpi": [1.0, np.nan, 3.0, 50.0]}, index=index)
+        scaler = fit_node_scaler(data, ("cpi",), (0, 1, 2))
+        self.assertEqual((scaler.mean, scaler.scale), ((2.0,), (1.0,)))
+
+    def test_rejects_infinite_and_duplicate_input(self):
+        infinite = frame()
+        infinite.iloc[3, 0] = np.inf
+        with self.assertRaises(PanelError):
+            fit_node_scaler(infinite, NODES, tuple(range(12)))
+        with self.assertRaises(PanelError):
+            fit_node_scaler(frame(), ("cpi", "cpi", "oil"), tuple(range(12)))
+
     def test_rejects_bad_positions(self):
         for positions in ((), (0, 0), (-1,), (24,)):
             with self.subTest(positions=positions), self.assertRaises(PanelError):
@@ -83,6 +97,13 @@ class PanelTensorTests(unittest.TestCase):
         self.assertTrue(torch.equal(calendar[:, 0], expected))
         self.assertTrue(torch.equal(calendar[:, 1], expected))
         self.assertTrue(torch.equal(calendar[:, 2], torch.zeros(24, 4)))
+
+    def test_a_panel_tensor_cannot_hold_non_finite_features(self):
+        for bad in (float("nan"), float("inf")):
+            features = self.panel.features.clone()
+            features[0, 0, VALUE] = bad
+            with self.subTest(bad=bad), self.assertRaises(PanelError):
+                PanelTensor(features, self.panel.months, self.panel.node_ids)
 
     def test_rejects_malformed_input(self):
         gap = self.frame.drop(self.frame.index[3])

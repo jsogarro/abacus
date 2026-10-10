@@ -5,10 +5,12 @@ origin, and the label for that origin. The window is cut by position and
 never reaches past the origin, so a sample cannot contain a month the
 forecaster could not have seen; that is structural, not a convention.
 
-Each sample names its own panel. Training origins in a fold share the panel
-built from the fold's as-of history; every test origin brings the panel
-built from its own vintage (PR-3.3), so a later vintage never reaches an
-earlier origin.
+Each sample names its own panel, so every origin, training or test, can
+bring the panel built from the history as known at that origin (PR-3.3,
+PR-19.12). The window slice guarantees no later MONTH is read; passing each
+origin its own panel is what guarantees no later VINTAGE is read, and gives a
+training window the same ragged publication-lag edge a test window has. That
+choice is the caller's: this class cannot see vintage dates.
 """
 from __future__ import annotations
 
@@ -38,7 +40,10 @@ class WindowDataset(Dataset[Sample]):
     """Lookback windows over ``(panel, origin position)`` pairs.
 
     ``targets`` is aligned to the same month grid as every panel:
-    ``targets[t]`` is the label of origin ``t``, NaN where there is none.
+    ``targets[t]`` is the label of origin ``t``, NaN where there is none; a
+    non-finite label is masked. The dataset keeps its own copy of ``targets``.
+    Every panel must carry the same nodes in the same order, because a batch
+    keeps node positions and drops node names.
     Months before the start of the grid are left-padded with zeros and
     ``observed = 0``, so an early origin still yields a full-length window.
     A node with no observed month in the window is absent: all of its
@@ -58,13 +63,16 @@ class WindowDataset(Dataset[Sample]):
         if not items:
             raise ValueError("items must be nonempty")
         grid = items[0][0].months
+        nodes = items[0][0].node_ids
         for panel, origin in items:
             if len(panel.months) != targets.shape[0] or not panel.months.equals(grid):
                 raise ValueError("every panel must share one month grid with the targets")
+            if panel.node_ids != nodes:
+                raise ValueError("every panel must carry the same nodes in the same order")
             if type(origin) is not int or not 0 <= origin < targets.shape[0]:
                 raise ValueError(f"origin {origin!r} is outside the month grid")
         self._items = tuple(items)
-        self._targets = targets.to(torch.float32)
+        self._targets = targets.detach().to(torch.float32, copy=True)
         self._lookback = lookback
 
     def __len__(self) -> int:
@@ -80,7 +88,7 @@ class WindowDataset(Dataset[Sample]):
         present = window[:, :, OBSERVED].bool().any(dim=0)
         window = window * present[None, :, None]
         label = self._targets[origin]
-        has_label = ~torch.isnan(label)
+        has_label = torch.isfinite(label)
         return Sample(
             x=window,
             node_present=present,

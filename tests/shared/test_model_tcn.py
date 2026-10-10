@@ -62,6 +62,27 @@ class ShapeTests(unittest.TestCase):
             swapped = model(x[:, :, [4, 3, 2, 1, 0]])
         self.assertTrue(torch.equal(out[:, :, [4, 3, 2, 1, 0]], swapped))
 
+    def test_left_padding_is_zeros(self):
+        """One convolution on an all-zero input: a padded step equals an unpadded one."""
+        torch.manual_seed(0)
+        model = CausalTCN(in_features=6, horizon=6).eval()
+        for layer in model.layers:
+            with self.subTest(left_pad=layer.left_pad), torch.no_grad():
+                out = layer(torch.zeros(3, layer.conv.in_channels, 40))
+                self.assertTrue(torch.equal(out[:, :, 0], out[:, :, -1]))
+
+    def test_output_passes_through_a_relu(self):
+        torch.manual_seed(0)
+        model = CausalTCN(in_features=6, horizon=1).eval()
+        with torch.no_grad():
+            out = model(torch.randn(8, 15, 5, 6))
+        self.assertGreaterEqual(float(out.min()), 0.0)
+        self.assertTrue(bool((out == 0).any()))
+
+    def test_a_kernel_that_leaves_the_band_is_refused(self):
+        with self.assertRaises(ValueError):
+            CausalTCN(in_features=6, horizon=1, kernel_size=5)     # receptive field 29, band 13-15
+
     def test_rejects_wrong_rank(self):
         with self.assertRaises(ValueError):
             CausalTCN(in_features=6, horizon=1)(torch.randn(4, 15, 6))
