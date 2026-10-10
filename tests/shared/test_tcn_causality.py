@@ -42,6 +42,22 @@ class Invariant2Tests(unittest.TestCase):
         assert_no_future_dependence(model, batch(31, seed=1))
         self.assertTrue(model.training)
 
+    def test_a_causal_module_with_dropout_passes_and_is_left_untouched(self):
+        """Stochastic layers must not read as leaks, and the check has no side effects."""
+        torch.manual_seed(0)
+        model = _CausalWithDropout()
+        before = {name: value.clone() for name, value in model.state_dict().items()}
+        rng = torch.get_rng_state()
+        assert_no_future_dependence(model, batch(22))
+        self.assertTrue(model.training)
+        model.eval()
+        assert_no_future_dependence(model, batch(22))
+        self.assertFalse(model.training)
+        model.train()
+        self.assertTrue(torch.equal(torch.get_rng_state(), rng))
+        after = model.state_dict()
+        self.assertTrue(all(torch.equal(before[name], after[name]) for name in before))
+
     def test_gradient_of_a_past_output_with_respect_to_a_future_input_is_exactly_zero(self):
         torch.manual_seed(0)
         model = CausalTCN(in_features=FEATURES, horizon=6).eval()
@@ -84,7 +100,72 @@ class _LastStepOnly(nn.Module):
         return x[..., :1] + x[:, -1:, :, :1]
 
 
+class _BatchNormOverTime(nn.Module):
+    """Causal in eval mode; in training mode its batch statistics span the whole window."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.norm = nn.BatchNorm1d(FEATURES)
+
+    def forward(self, x):
+        b, t, n, f = x.shape
+        return self.norm(x.reshape(b * t * n, f)).reshape(b, t, n, f)
+
+
+class _FirstStepPeeksOneAhead(nn.Module):
+    def forward(self, x):
+        out = x.clone()
+        out[:, 0] = out[:, 0] + x[:, 1]
+        return out
+
+
+class _PenultimateStepPeeksAtTheLast(nn.Module):
+    def forward(self, x):
+        out = x.clone()
+        out[:, -2] = out[:, -2] + x[:, -1]
+        return out
+
+
+class _LeaksOnlyLargeValues(nn.Module):
+    def forward(self, x):
+        return x + torch.relu(x[:, -1:] - 5.0)
+
+
+class _LeaksOnePartInAMillion(nn.Module):
+    def forward(self, x):
+        return x + 1e-6 * x[:, -1:]
+
+
+class _CausalWithDropout(nn.Module):
+    """Causal, but stochastic in training mode."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.encoder = CausalTCN(in_features=FEATURES, horizon=1)
+        self.drop = nn.Dropout(0.5)
+
+    def forward(self, x):
+        return self.drop(self.encoder(x))
+
+
 class TheCheckCanFailTests(unittest.TestCase):
+    def test_a_leak_that_exists_only_in_training_mode_is_rejected(self):
+        with self.assertRaises(CausalityViolation):
+            assert_no_future_dependence(_BatchNormOverTime(), batch(20))
+
+    def test_narrow_leaks_are_rejected(self):
+        for leaky in (_FirstStepPeeksOneAhead(), _PenultimateStepPeeksAtTheLast(),
+                      _LeaksOnlyLargeValues(), _LeaksOnePartInAMillion()):
+            with self.subTest(module=type(leaky).__name__), self.assertRaises(CausalityViolation):
+                assert_no_future_dependence(leaky, batch(20))
+
+    def test_the_shortest_window_is_checked_not_skipped(self):
+        assert_no_future_dependence(CausalTCN(in_features=FEATURES, horizon=1), batch(2))
+        with self.assertRaises(CausalityViolation):
+            assert_no_future_dependence(_FirstStepPeeksOneAhead(), batch(2))
+        with self.assertRaises(ValueError):
+            assert_no_future_dependence(CausalTCN(in_features=FEATURES, horizon=1), torch.zeros(5))
+
     def test_lookahead_encoders_are_rejected(self):
         for leaky in (_Centred(), _NormalisedOverTime(), _LastStepOnly()):
             with self.subTest(module=type(leaky).__name__):
