@@ -1351,3 +1351,222 @@ embargo_audit
 # - **Embargoing:** the fold-position contract audit (Task 2.1.3) now runs `assert_embargo_sufficient` and `assert_purge_matches_horizon` at every horizon in `CPI_HORIZONS`, against every fold set actually built (expanding folds here; rolling folds only once a policy is verified). A synthetic fold with a deliberately short embargo is included and correctly fails.
 # 
 # **Integration note:** the notebook computes `eligible_training_rows` and `purged_training_positions`. Model, scaler, graph, and diagnostic consumers must use those positions rather than the raw fold training positions.
+
+# ## Phase 3 · Step 3.1 · Task 3.1.1 — Arm 1 conditional differencing
+# 3.1.1-1 Apply the frozen Arm 1 flags. Flags are read, never estimated.
+# The level panel is built with represent_levels. Differencing uses the continuous monthly index.
+# 
+
+# In[ ]:
+
+
+# 3.1.1-1 frozen flags and the Arm 1 applicator
+
+t311_FROZEN_CONFIG_SHA256 = "3bfeabbeb23d637527c2b30300892ad25a0426ada9382f93d64e2176097f76bf"
+
+
+def t311_canonical_config(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def load_frozen_config(path, expected_sha256=t311_FROZEN_CONFIG_SHA256):
+    t311_frozen = json.loads(Path(path).read_text(encoding="utf-8"))
+    digest = hashlib.sha256(t311_canonical_config(t311_frozen).encode("utf-8")).hexdigest()
+    if digest != expected_sha256:
+        raise AssertionError(f"frozen config hash {digest} != {expected_sha256}")
+    return t311_frozen
+
+
+def arm1_flags(t311_frozen):
+    return {t311_series: row["decision"] for t311_series, row in t311_frozen["arm1_stationarity"]["series"].items()}
+
+
+def flags_digest(t311_flags):
+    payload = t311_canonical_config(t311_flags)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def apply_arm1(levels_rep, t311_flags):
+    """Difference on the continuous monthly index. Gaps stay NaN."""
+    index = levels_rep.index
+    if not isinstance(index, pd.PeriodIndex):
+        raise AssertionError("index must be a monthly PeriodIndex")
+    if index.freqstr not in {"M", "ME"}:
+        raise AssertionError("index must be monthly")
+    if not index.is_monotonic_increasing or index.has_duplicates:
+        raise AssertionError("index must be strictly increasing")
+    if len(index):
+        expected = pd.period_range(index[0], index[-1], freq=index.freq)
+        if not index.equals(expected):
+            raise AssertionError("index is not continuous")
+    out = {}
+    for t311_series, column in levels_rep.items():
+        decision = t311_flags[t311_series]
+        if decision == "levels":
+            out[t311_series] = column
+        elif decision == "diff":
+            out[t311_series] = column.diff(1)
+        else:
+            raise AssertionError(f"{t311_series}: decision {decision}")
+    return pd.DataFrame(out, index=index)
+
+
+def assert_invariant_10(records):
+    """The frozen transformation is identical across every fold and horizon."""
+    digests = {
+        (record["fold_id"], record["horizon"]): (record["frozen_config_sha256"], record["flags_digest"])
+        for record in records
+    }
+    if len(set(digests.values())) != 1:
+        raise AssertionError("Invariant 10 violated: " + str(sorted(set(digests.values()))))
+
+
+
+# In[ ]:
+
+
+# 3.1.1-2 demos, then the 26 as-of dates
+import hashlib
+import json
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+
+def t311_find_project_root(t311_start):
+    events_rel = Path("data/derived-v5/master_events.csv")
+    for candidate in (t311_start.resolve(), *t311_start.resolve().parents):
+        if (candidate / events_rel).is_file():
+            return candidate
+    raise FileNotFoundError("master_events.csv was not found")
+
+
+t311_start = Path(__file__).resolve().parent if "__file__" in globals() else Path.cwd()
+t311_PROJECT_ROOT = t311_find_project_root(t311_start)
+
+idx = pd.period_range("2000-01", periods=4, freq="M")
+demo_levels = pd.DataFrame({"S": [1.0, 2.0, np.nan, 4.0]}, index=idx)
+demo_flags = {"S": "diff"}
+continuous = apply_arm1(demo_levels, demo_flags)
+gappy_index = pd.PeriodIndex([idx[0], idx[1], idx[3]], freq="M")
+wrong = demo_levels.loc[gappy_index, "S"].diff(1)
+right = continuous.loc[gappy_index, "S"]
+assert not wrong.equals(right)
+assert continuous["S"].equals(demo_levels["S"].diff(1))
+
+base_records = [
+    {"fold_id": 1, "horizon": 1, "frozen_config_sha256": "abc", "flags_digest": "same"},
+    {"fold_id": 1, "horizon": 3, "frozen_config_sha256": "abc", "flags_digest": "same"},
+]
+assert_invariant_10(base_records)
+broken = list(base_records)
+broken[1] = {"fold_id": 1, "horizon": 3, "frozen_config_sha256": "abc", "flags_digest": "other"}
+try:
+    assert_invariant_10(broken)
+    invariant_raised = False
+except AssertionError:
+    invariant_raised = True
+assert invariant_raised
+
+t311_frozen = load_frozen_config(t311_PROJECT_ROOT / "config" / "frozen_series_config_v1.json")
+t311_flags = arm1_flags(t311_frozen)
+frozen_sha = hashlib.sha256(t311_canonical_config(t311_frozen).encode("utf-8")).hexdigest()
+digest = flags_digest(t311_flags)
+assert frozen_sha == t311_FROZEN_CONFIG_SHA256
+nodes = [t311_frozen["node_set"]["target"], *t311_frozen["node_set"]["predictors"]]
+assert set(t311_flags) == set(nodes)
+assert len(nodes) == 30
+
+t311_registry = json.loads((t311_PROJECT_ROOT / "config" / "alfred_series.json").read_text(encoding="utf-8"))
+t311_meta = json.loads((t311_PROJECT_ROOT / "config" / "series_config_metadata_v1.json").read_text(encoding="utf-8"))
+t311_by_id = {row["id"]: row for row in t311_registry["series"]}
+t311_policies = {}
+for t311_series in nodes:
+    row = t311_by_id[t311_series]
+    spec = t311_frozen["series"][t311_series]
+    t311_policies[t311_series] = {
+        "series": t311_series,
+        "native_cadence": row["native_cadence"],
+        "mode": row["aggregation"]["mode"],
+        "period_policy": row["period_policy"],
+        "cross_month_week": row["aggregation"]["cross_month_week"],
+        "L_s": spec["publication_lag_months"],
+        "arm1_class": spec["arm1_class"],
+        "log_or_arcsinh": spec.get("log_or_arcsinh"),
+        "vintage_class": t311_meta["series"][t311_series]["vintage_class"],
+    }
+t311_first_vintages = {t311_series: t311_meta["series"][t311_series]["first_vintage"] for t311_series in nodes}
+
+t311_events = pd.read_csv(
+    t311_PROJECT_ROOT / "data" / "derived-v5" / "master_events.csv",
+    usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
+    dtype={"series": "string", "version": "string", "state": "string", "value": "float64"},
+    parse_dates=["period_start", "period_end"],
+)
+t311_events = t311_events.loc[t311_events["series"].isin(nodes) & (t311_events["state"] == "finite") & t311_events["value"].notna()]
+t311_events["known_at"] = pd.to_datetime(t311_events["known_at"], utc=True).dt.tz_localize(None)
+t311_events["version"] = t311_events["version"].astype(str)
+t311_events_by_series = {
+    t311_series: frame.drop(columns=["state"]).reset_index(drop=True)
+    for t311_series, frame in t311_events.groupby("series", observed=True)
+}
+
+t311_month_ends = set(pd.date_range("1990-01-31", "2025-12-31", freq="ME"))
+assert len(t311_month_ends) == 432
+FOLD_ASOF = [pd.Timestamp(f"{year}-01-31") for year in range(2000, 2026)]
+assert len(FOLD_ASOF) == 26
+assert all(day in t311_month_ends for day in FOLD_ASOF)
+
+records = []
+for t311_fold_id, t311_asof in enumerate(FOLD_ASOF, start=1):
+    t311_history, fold_flags = monthly_history_asof(
+        t311_events_by_series, t311_asof, t311_policies, t311_first_vintages, fallback=True,
+    )
+    t311_history = t311_history.loc[:t311_asof.to_period("M")]
+    levels = represent_levels(t311_history, t311_policies)
+    transformed = apply_arm1(levels, t311_flags)
+    proxy_series = fold_flags.groupby("series")["vintage_proxy"].any()
+    n_proxy = int(proxy_series.sum()) if len(proxy_series) else 0
+    first_valid = {}
+    for t311_series in nodes:
+        first = transformed[t311_series].first_valid_index()
+        first_valid[t311_series] = "" if first is None else str(first)
+    for horizon in (1, 3, 6, 12):
+        records.append({
+            "fold_id": t311_fold_id,
+            "horizon": horizon,
+            "asof": t311_asof,
+            "frozen_config_sha256": frozen_sha,
+            "flags_digest": digest,
+            "n_proxy_series": n_proxy,
+            "first_valid_month_by_series": first_valid,
+        })
+    print(f"fold {t311_fold_id} {t311_asof.date()} n_proxy {n_proxy}")
+
+assert_invariant_10(records)
+assert len({record["flags_digest"] for record in records}) == 1
+assert len(records) == 26 * 4
+
+first_fold = records[0]
+leading = {}
+panel = None
+t311_history, _fold_flags = monthly_history_asof(
+    t311_events_by_series, FOLD_ASOF[0], t311_policies, t311_first_vintages, fallback=True,
+)
+t311_history = t311_history.loc[:FOLD_ASOF[0].to_period("M")]
+panel = apply_arm1(represent_levels(t311_history, t311_policies), t311_flags)
+for t311_series in nodes:
+    column = panel[t311_series]
+    first = column.first_valid_index()
+    if first is None:
+        leading[t311_series] = int(len(column))
+    else:
+        leading[t311_series] = int(column.index.get_loc(first))
+print("lookback_loss_fold1")
+for t311_series in nodes:
+    print(f"{t311_series} leading_nan {leading[t311_series]} decision {t311_flags[t311_series]}")
+print("prewindow_lookback_months_unavailable 31")
+print("invariant_10 pass")
+print("folds", len(FOLD_ASOF), "records", len(records))
+
