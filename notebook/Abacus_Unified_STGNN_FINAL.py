@@ -3528,8 +3528,13 @@ t423_test_batch = next(iter(DataLoader(t423_test_set, batch_size=len(t423_test_s
 assert tuple(t423_train_batch.x.shape) == (109, 31, 30, len(FEATURE_NAMES))
 assert tuple(t423_test_batch.x.shape) == (12, 31, 30, len(FEATURE_NAMES))
 print("panel/fold contracts pass: train", tuple(t423_train_batch.x.shape), "test", tuple(t423_test_batch.x.shape))
-print("nodes present in every training window", int(t423_train_batch.node_present.all(dim=0).sum()), "of 30;",
-      "in every test window", int(t423_test_batch.node_present.all(dim=0).sum()), "of 30")   # PR-4.4
+# PR-4.4 node presence. Early training origins sit at the start of the 1990 grid,
+# so their windows are mostly left padding and few nodes have any history yet.
+t423_present = t423_train_batch.node_present.sum(dim=1)
+print("nodes present per training window: min", int(t423_present.min()), "median", int(t423_present.median()),
+      "max", int(t423_present.max()), "of 30; windows with all 30 present",
+      int((t423_present == 30).sum()), "of", len(t423_train))
+print("nodes present per test window: min", int(t423_test_batch.node_present.sum(dim=1).min()), "of 30")
 
 # ---- Invariant 2 (PR-19.2) on real tensors, with the same assertion CI runs
 assert_no_future_dependence(t423_encoder, t423_train_batch.x)
@@ -3554,7 +3559,7 @@ assert all(
 with torch.no_grad():
     t423_test_prediction = t423_forward(t423_test_batch)
 assert tuple(t423_test_prediction.shape) == (12,) and bool(torch.isfinite(t423_test_prediction).all())
-print("end-to-end pass: one forward and one backward pass, loss", round(float(t423_loss), 4))
+print("end-to-end pass: one forward and one backward pass, loss", round(t423_loss.item(), 4))
 
 # ---- Invariant 1 (PR-19.1, Amendment 2): the naive random walk scores MASE in [0.8, 1.3]
 # The walk repeats the last h-month change fully visible at the origin: CPI is
