@@ -110,6 +110,8 @@ def fit_node_scaler(
     _monthly_index(frame)
     values = _node_values(frame, node_ids)
     positions = tuple(fit_positions)
+    if any(type(position) is not int for position in positions):
+        raise PanelError("fit_positions must be exact integers")
     if not positions or len(set(positions)) != len(positions):
         raise PanelError("fit_positions must be nonempty and unique")
     if min(positions) < 0 or max(positions) >= values.shape[0]:

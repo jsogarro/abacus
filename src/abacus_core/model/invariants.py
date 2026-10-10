@@ -39,14 +39,17 @@ def assert_no_future_dependence(module: nn.Module, x: Tensor, *, seed: int = 0) 
     generator is pinned before every forward pass so a stochastic layer such
     as dropout draws the same mask each time and does not read as a leak.
 
-    The check works on a deep copy and restores the global generator, so the
-    module's mode, weights and running statistics and the caller's random
-    stream are all left exactly as they were.
+    The check works on a deep copy and restores the CPU generator and every
+    CUDA generator, so the module's mode, weights and running statistics and
+    the caller's random stream are left exactly as they were. Other
+    accelerator backends expose no generator state to save, so on those the
+    caller's stream is reseeded.
     """
     if x.dim() < 2 or x.shape[1] < 2:
         raise ValueError("x needs a time axis of length at least 2 on axis 1")
     probe = copy.deepcopy(module)
     rng_state = torch.get_rng_state()
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
     try:
         with torch.no_grad():
             noise = torch.Generator().manual_seed(seed)
@@ -67,3 +70,5 @@ def assert_no_future_dependence(module: nn.Module, x: Tensor, *, seed: int = 0) 
                         )
     finally:
         torch.set_rng_state(rng_state)
+        if cuda_states is not None:
+            torch.cuda.set_rng_state_all(cuda_states)

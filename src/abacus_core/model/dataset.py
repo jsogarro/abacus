@@ -7,10 +7,17 @@ forecaster could not have seen; that is structural, not a convention.
 
 Each sample names its own panel, so every origin, training or test, can
 bring the panel built from the history as known at that origin (PR-3.3,
-PR-19.12). The window slice guarantees no later MONTH is read; passing each
-origin its own panel is what guarantees no later VINTAGE is read, and gives a
-training window the same ragged publication-lag edge a test window has. That
-choice is the caller's: this class cannot see vintage dates.
+PR-19.12, D-044). The window slice guarantees no later MONTH is read.
+Passing each origin its own panel keeps a later VINTAGE out of the raw
+values and gives a training window the same ragged publication-lag edge a
+test window has. That choice is the caller's: this class cannot see vintage
+dates.
+
+Two things still reach a training sample from after its origin, and both are
+deliberate. The scaler is fitted once per fold, so a training window is
+standardised with statistics from the fold's whole training span. And a
+series DU-001 proxies from its oldest vintage carries that vintage's later
+publication date. Neither reaches past the fold's first test origin.
 """
 from __future__ import annotations
 

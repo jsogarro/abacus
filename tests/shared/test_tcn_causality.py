@@ -8,6 +8,7 @@ never been seen to fail proves nothing, so the same assertion is run against
 encoders that DO look ahead, and must reject every one of them.
 """
 import unittest
+from unittest import mock
 
 import torch
 from torch import nn
@@ -57,6 +58,16 @@ class Invariant2Tests(unittest.TestCase):
         self.assertTrue(torch.equal(torch.get_rng_state(), rng))
         after = model.state_dict()
         self.assertTrue(all(torch.equal(before[name], after[name]) for name in before))
+
+    def test_accelerator_random_state_is_restored_when_cuda_is_present(self):
+        """The check reseeds every generator, so it must put the CUDA ones back too."""
+        saved = [torch.zeros(3)]
+        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+                mock.patch.object(torch.cuda, "get_rng_state_all", return_value=saved) as get_all, \
+                mock.patch.object(torch.cuda, "set_rng_state_all") as set_all:
+            assert_no_future_dependence(CausalTCN(in_features=FEATURES, horizon=1), batch(4))
+        get_all.assert_called_once_with()
+        set_all.assert_called_once_with(saved)
 
     def test_gradient_of_a_past_output_with_respect_to_a_future_input_is_exactly_zero(self):
         torch.manual_seed(0)
