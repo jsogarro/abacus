@@ -2169,7 +2169,8 @@ feature tensor the encoder reads.
   relation=0) -> EdgeIndex`: sorts edges by position so the result does not
   depend on the order the `EdgeSet` listed them in, drops edges touching an
   absent node, and raises `ContractViolation` for an endpoint outside
-  `node_ids`, a duplicate edge, or an `EdgeSet` with no horizon (D-041).
+  `node_ids`, a duplicate edge, an `EdgeSet` with no horizon, a missing
+  weight, or a weight that is not finite and non-negative as float32 (D-041).
 
 ### model/invariants.py — Task 4.2.2
 
@@ -2184,7 +2185,7 @@ feature tensor the encoder reads.
 ### Tests
 
 `tests/shared/test_model_tensors.py` (12 tests), `test_model_dataset.py`
-(14), `test_model_tcn.py` (10), `test_model_edges.py` (7) and `test_tcn_causality.py` (10). The last is the
+(14), `test_model_tcn.py` (10), `test_model_edges.py` (11) and `test_tcn_causality.py` (10). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do

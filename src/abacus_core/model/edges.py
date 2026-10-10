@@ -53,6 +53,26 @@ class EdgeIndex:
     edge_weight: Tensor  # [E] float32
 
 
+def _weight(
+    edgeset: EdgeSet,
+    weights: Mapping[tuple[str, str], float] | None,
+    source: str,
+    target: str,
+) -> float:
+    """One edge's weight as it will be stored: finite and non-negative in float32."""
+    if weights is None:
+        return 1.0
+    if (source, target) not in weights:
+        raise ContractViolation(f"fold {edgeset.fold_id}: edge {source}->{target} has no weight")
+    stored = torch.tensor(float(weights[(source, target)]), dtype=torch.float32)
+    if not bool(torch.isfinite(stored)) or float(stored) < 0.0:
+        raise ContractViolation(
+            f"fold {edgeset.fold_id}: edge {source}->{target} has weight "
+            f"{weights[(source, target)]!r}, which is not finite and non-negative in float32"
+        )
+    return float(stored)
+
+
 def build_edge_index(
     edgeset: EdgeSet,
     node_ids: Sequence[str],
@@ -66,7 +86,9 @@ def build_edge_index(
     Edges are sorted by (source position, target position), so the same
     ``EdgeSet`` always yields the same tensors whatever order it listed its
     edges in. ``weights`` defaults to 1.0 per edge (the binary form); pass
-    the Phase 3 side record's weights for the weighted form. ``present``
+    the Phase 3 side record's weights for the weighted form; every edge
+    must then have one, finite and non-negative once stored as float32
+    (``-log10(q)`` is infinite at q = 0, and that must fail here). ``present``
     marks which nodes exist for this fold: an edge touching an absent node
     is dropped, because an absent node has nothing to send or receive.
     """
@@ -88,8 +110,7 @@ def build_edge_index(
             )
         if not (keep[position[source]] and keep[position[target]]):
             continue
-        weight = 1.0 if weights is None else float(weights[(source, target)])
-        rows.append((position[source], position[target], weight))
+        rows.append((position[source], position[target], _weight(edgeset, weights, source, target)))
     if len({(source, target) for source, target, _ in rows}) != len(rows):
         raise ContractViolation(f"fold {edgeset.fold_id}: duplicate edge")
     rows.sort()
