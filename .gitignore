@@ -188,3 +188,8 @@ data/derived-v5/*
 !/verification/contract-coverage/
 !/verification/contract-coverage/audit_contract_coverage.py
 !/verification/contract-coverage/coverage.json
+
+# Phase 4 model subpackage (Tasks 4.1.x, 4.2.x). Own block at the end, clear of the
+# blocks other branches edit. The *.py files are already admitted by the
+# src/abacus_core/**/*.py rule above; only the directory needs re-admitting.
+!/src/abacus_core/model/

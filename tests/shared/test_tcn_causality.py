@@ -1,0 +1,114 @@
+"""Task 4.2.2 — INVARIANT 2 (PR-19.2): the temporal encoder cannot see the future.
+
+A standing CI check: it sits in tests/shared, so the required
+``abacus-shared-tests`` job runs it on every pull request to main.
+
+The last test class is the reason the first can be trusted. A check that has
+never been seen to fail proves nothing, so the same assertion is run against
+encoders that DO look ahead, and must reject every one of them.
+"""
+import unittest
+
+import torch
+from torch import nn
+
+from abacus_core.model.invariants import CausalityViolation, assert_no_future_dependence
+from abacus_core.model.tcn import DILATIONS_BY_HORIZON, CausalTCN
+from abacus_core.model.tensors import FEATURE_NAMES
+
+FEATURES = len(FEATURE_NAMES)
+
+
+def batch(steps: int, seed: int = 0) -> torch.Tensor:
+    return torch.randn(3, steps, 4, FEATURES, generator=torch.Generator().manual_seed(seed))
+
+
+class Invariant2Tests(unittest.TestCase):
+    def test_every_horizon_is_causal_on_a_window_longer_than_the_receptive_field(self):
+        for horizon in DILATIONS_BY_HORIZON:
+            with self.subTest(horizon=horizon):
+                torch.manual_seed(horizon)
+                model = CausalTCN(in_features=FEATURES, horizon=horizon)
+                assert_no_future_dependence(model, batch(model.receptive_field + 7))
+
+    def test_causal_in_training_mode_weights_too(self):
+        """The check restores the mode it found, and holds after a gradient step."""
+        torch.manual_seed(0)
+        model = CausalTCN(in_features=FEATURES, horizon=6)
+        optimiser = torch.optim.SGD(model.parameters(), lr=0.1)
+        model(batch(31)).sum().backward()
+        optimiser.step()
+        model.train()
+        assert_no_future_dependence(model, batch(31, seed=1))
+        self.assertTrue(model.training)
+
+    def test_gradient_of_a_past_output_with_respect_to_a_future_input_is_exactly_zero(self):
+        torch.manual_seed(0)
+        model = CausalTCN(in_features=FEATURES, horizon=6).eval()
+        x = batch(40).requires_grad_(True)
+        step = 20
+        model(x)[:, step].sum().backward()
+        self.assertTrue(torch.equal(x.grad[:, step + 1:], torch.zeros_like(x.grad[:, step + 1:])))
+        self.assertGreater(float(x.grad[:, : step + 1].abs().sum()), 0.0)
+
+
+class _Centred(nn.Module):
+    """Symmetric padding: every output step sees one step ahead."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.conv = nn.Conv1d(FEATURES, 4, kernel_size=3, padding=1)
+
+    def forward(self, x):
+        b, t, n, f = x.shape
+        out = self.conv(x.permute(0, 2, 3, 1).reshape(b * n, f, t))
+        return out.reshape(b, n, -1, t).permute(0, 3, 1, 2)
+
+
+class _NormalisedOverTime(nn.Module):
+    """A causal encoder followed by a mean over the whole window."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.encoder = CausalTCN(in_features=FEATURES, horizon=1)
+
+    def forward(self, x):
+        out = self.encoder(x)
+        return out - out.mean(dim=1, keepdim=True)
+
+
+class _LastStepOnly(nn.Module):
+    """Leaks only from the final step: catches a check that perturbs too little."""
+
+    def forward(self, x):
+        return x[..., :1] + x[:, -1:, :, :1]
+
+
+class TheCheckCanFailTests(unittest.TestCase):
+    def test_lookahead_encoders_are_rejected(self):
+        for leaky in (_Centred(), _NormalisedOverTime(), _LastStepOnly()):
+            with self.subTest(module=type(leaky).__name__):
+                torch.manual_seed(0)
+                with self.assertRaises(CausalityViolation):
+                    assert_no_future_dependence(leaky, batch(20))
+
+    def test_right_padding_the_real_encoder_is_rejected(self):
+        """Mutate the real encoder: move its padding to the right."""
+        torch.manual_seed(0)
+        model = CausalTCN(in_features=FEATURES, horizon=6)
+        for layer in model.layers:
+            pad = layer.left_pad
+            layer.forward = (
+                lambda x, conv=layer.conv, pad=pad: conv(nn.functional.pad(x, (0, pad)))
+            )
+        with self.assertRaises(CausalityViolation):
+            assert_no_future_dependence(model, batch(40))
+
+    def test_too_short_a_time_axis_is_refused_not_passed(self):
+        model = CausalTCN(in_features=FEATURES, horizon=1)
+        with self.assertRaises(ValueError):
+            assert_no_future_dependence(model, batch(1))
+
+
+if __name__ == "__main__":
+    unittest.main()
