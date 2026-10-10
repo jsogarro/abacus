@@ -2138,8 +2138,11 @@ feature tensor the encoder reads.
   `lookback`. A window ends at its origin and never reaches past it; months
   before the grid are left-padded as unobserved; a node with no observed
   month in the window is absent (D-038); a missing label is masked, not
-  invented. Each sample names its own panel, so a test origin can carry the
-  panel built from its own vintage (PR-3.3).
+  invented, and a non-finite label is masked too. Each sample names its own
+  panel, so every origin, training or test, carries the panel built from the
+  history as known at that origin (PR-3.3, PR-19.12, D-044). All panels must
+  share one month grid and one node order, and the dataset keeps its own copy
+  of the targets.
 
 ### model/tcn.py — Task 4.2.1
 
@@ -2158,14 +2161,16 @@ feature tensor the encoder reads.
 
 - `assert_no_future_dependence(module, x, *, seed=0)`: Invariant 2
   (PR-19.2). For every step `t` it replaces all inputs after `t` with noise
-  and requires the outputs up to `t` to be bit-identical. The standing CI
-  check and the real-data dry run (Task 4.2.3) call this same function.
+  and requires the outputs up to `t` to be bit-identical, in both evaluation
+  and training mode. It works on a deep copy and restores the global random
+  generator, so it has no side effects. The standing CI check and the
+  real-data dry run (Task 4.2.3) call this same function.
 - `class CausalityViolation(AssertionError)`.
 
 ### Tests
 
-`tests/shared/test_model_tensors.py` (9 tests), `test_model_dataset.py` (9),
-`test_model_tcn.py` (7) and `test_tcn_causality.py` (6). The last is the
+`tests/shared/test_model_tensors.py` (12 tests), `test_model_dataset.py`
+(14), `test_model_tcn.py` (10) and `test_tcn_causality.py` (10). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do
