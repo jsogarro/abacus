@@ -2169,8 +2169,8 @@ feature tensor the encoder reads.
 
 ### Tests
 
-`tests/shared/test_model_tensors.py` (12 tests), `test_model_dataset.py`
-(14), `test_model_tcn.py` (10) and `test_tcn_causality.py` (10). The last is the
+`tests/shared/test_model_tensors.py` (13 tests), `test_model_dataset.py`
+(14), `test_model_tcn.py` (10) and `test_tcn_causality.py` (11). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do

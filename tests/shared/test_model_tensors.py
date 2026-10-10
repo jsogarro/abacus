@@ -60,6 +60,12 @@ class ScalerTests(unittest.TestCase):
         with self.assertRaises(PanelError):
             fit_node_scaler(frame(), ("cpi", "cpi", "oil"), tuple(range(12)))
 
+    def test_positions_must_be_exact_integers(self):
+        """0.9 and 1.1 would otherwise be cast to rows 0 and 1, and True to row 1."""
+        for positions in ((0.9, 1.1), (True, False), (1.0, 2.0), ("1", "2")):
+            with self.subTest(positions=positions), self.assertRaises(PanelError):
+                fit_node_scaler(frame(), NODES, positions)
+
     def test_rejects_bad_positions(self):
         for positions in ((), (0, 0), (-1,), (24,)):
             with self.subTest(positions=positions), self.assertRaises(PanelError):
