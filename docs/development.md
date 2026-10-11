@@ -185,7 +185,13 @@ the required suite fails. Both workflows use `.github/scripts/gate-scope.sh`
 to skip expensive steps when only documentation paths change or the pull
 request is a draft (marking it ready for review re-runs the gate); each
 required job still reports once. A new push to a pull request cancels that
-PR's in-flight run. `draft-on-open.yml` converts every pull request opened
+PR's in-flight run. The CSV job goes one step further: `gate-scope.sh`
+also reports whether any input of the full inventory gate changed (`data/`,
+`src/abacus_core/`, `config/`, `resources/`, `ci/`, the CSV workflow and
+`.github/scripts/`). When none did, the job runs
+`check_csv_quality.py --parity-only`, which still checks notebook/export
+parity but does not replay the data, because the inventory verdict cannot
+differ from the one already required on `main`. `draft-on-open.yml` converts every pull request opened
 as ready into a draft and cancels the gate runs its opening started, so CI
 first runs when the author clicks "Ready for review". This covers most
 of `verify-local.sh`'s steps 1–2, though it omits step 2's `python -m
