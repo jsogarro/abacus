@@ -185,7 +185,9 @@ the required suite fails. Both workflows use `.github/scripts/gate-scope.sh`
 to skip expensive steps when only documentation paths change or the pull
 request is a draft (marking it ready for review re-runs the gate); each
 required job still reports once. A new push to a pull request cancels that
-PR's in-flight run. This covers most
+PR's in-flight run. `draft-on-open.yml` converts every pull request opened
+as ready into a draft and cancels the gate runs its opening started, so CI
+first runs when the author clicks "Ready for review". This covers most
 of `verify-local.sh`'s steps 1–2, though it omits step 2's `python -m
 abacus_core.materialize --project-root /work --check` and the
 `IPython`/`ipykernel`/`jupyterlab` import probe, and it runs none of steps
