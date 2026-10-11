@@ -888,13 +888,20 @@ def main(argv: list[str] | None = None) -> int:
             for name in ("notebook", "script", "data-root", "scratch-root"):
                 parser.add_argument("--" + name, required=True)
             parser.add_argument("--require-derived", action="store_true")
+            # CI passes this when no inventory input changed (see gate-scope.sh):
+            # the notebook/export parity check still runs, the data replay does not.
+            parser.add_argument("--parity-only", action="store_true")
             args = parser.parse_args(arguments)
             notebook, script = absolute(args.notebook), absolute(args.script)
             data_root, scratch = absolute(args.data_root), absolute(args.scratch_root)
             require(not data_root.is_relative_to(scratch) and not scratch.is_relative_to(data_root) and
                     not any(p.is_relative_to(data_root) for p in (notebook, script)), "OVERLAPPING_ROOTS")
             prepared = prepare_delivery(notebook, script, scratch)
-            report = child("validate", [*prepared.arguments(), str(data_root), "1" if args.require_derived else "0"], prepared.scratch)
+            if args.parity_only:
+                report = {"exit": 0, "mode": "parity-only", "notebook_sha256": prepared.notebook_sha256,
+                          "script_sha256": prepared.script_sha256}
+            else:
+                report = child("validate", [*prepared.arguments(), str(data_root), "1" if args.require_derived else "0"], prepared.scratch)
     except GateError as error:
         report = {"exit": 2, "code": error.code, "role": error.role}
     except (Exception, KeyboardInterrupt):

@@ -736,7 +736,7 @@ class DeliveryTests(unittest.TestCase):
         self.notebook = self.clone / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
         self.script = self.notebook.with_suffix(".py")
 
-    def run_gate(self, *, cwd=None, extra_environment=None, require_derived=False):
+    def run_gate(self, *, cwd=None, extra_environment=None, require_derived=False, parity_only=False):
         env = gate.isolated_environment(self.root)
         env.update(extra_environment or {})
         command = [sys.executable, "-I", "-B", str(self.clone / "ci/check_csv_quality.py"),
@@ -744,6 +744,8 @@ class DeliveryTests(unittest.TestCase):
             "--scratch-root", str(self.root / "run")]
         if require_derived:
             command.append("--require-derived")
+        if parity_only:
+            command.append("--parity-only")
         result = subprocess.run(command, cwd=cwd or self.root, env=env, capture_output=True, timeout=300)
         return result, json.loads(result.stdout)
 
@@ -801,6 +803,18 @@ class DeliveryTests(unittest.TestCase):
         result, report = self.run_gate()
         self.assertEqual((result.returncode, report["exit"]), (1, 1))
         self.assertTrue(any(entry["code"] == "UNKNOWN_CSV" for entry in report["entries"]), report)
+
+    def test_parity_only_checks_the_export_and_skips_the_data_replay(self):
+        # No data directory exists: a replay would report DATASET_MISSING.
+        result, report = self.run_gate(require_derived=True, parity_only=True)
+        self.assertEqual((result.returncode, report["exit"], report["mode"]), (0, 0, "parity-only"))
+        self.assertNotIn("entries", report)
+        self.assertEqual(report["script_sha256"], sha(self.script.read_bytes()))
+
+    def test_parity_only_still_rejects_a_mismatched_export(self):
+        self.script.write_bytes(self.script.read_bytes() + b"\nraise RuntimeError('MUST_NOT_EXECUTE')\n")
+        result, report = self.run_gate(parity_only=True)
+        self.assertEqual((result.returncode, report["code"]), (2, "EXPORT_MISMATCH"))
 
     def test_mismatched_export_fails_before_recovery(self):
         self.script.write_bytes(self.script.read_bytes() + b"\nraise RuntimeError('MUST_NOT_EXECUTE')\n")
