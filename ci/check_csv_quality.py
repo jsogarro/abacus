@@ -25,7 +25,7 @@ import re
 import stat
 import subprocess
 import sys
-from types import FrameType
+from types import CodeType
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -115,9 +115,9 @@ def read_file(path: Path, limit: int = NOTEBOOK_LIMIT) -> bytes:
 class OfflineGuard:
     """Focused attempt guard, not a sandbox for hostile Python code.
 
-    Audit observations survive caught exceptions. The profile hook observes the
-    canonical provider/key seams before they can run; network and subprocess
-    audit hooks remain active even if Python disables a raising profile hook.
+    Audit observations survive caught exceptions. A sys.monitoring callback
+    observes the canonical provider/key seams before they can run, in every
+    thread; network and subprocess audit hooks are independent of it.
     """
 
     def __init__(self) -> None:
@@ -151,26 +151,53 @@ class OfflineGuard:
             if module in {"requests", "httpx", "fredapi", "openai", "anthropic", "keyring", "dotenv"}:
                 self.deny("FORBIDDEN_PROVIDER_ATTEMPT")
 
-    def profile(self, frame: FrameType, event: str, arg: object) -> None:
-        if event != "call":
-            return
-        module = frame.f_globals.get("__name__", "")
-        name = frame.f_code.co_name
-        if module == "abacus_core.alfred" and (name in {
-            "_read_fred_key", "_key_from", "_fetch_json", "_requests_get", "fred_get_json",
-            "fetch_alfred_events", "fetch_alfred_panel", "acquire", "fetch", "fetch_panel",
-        } or frame.f_code.co_qualname.startswith("AlfredClient.")):
-            self.deny("FORBIDDEN_PROVIDER_ATTEMPT")
-        if module == "abacus_core.transport" and frame.f_code.co_qualname == "RequestsTransport.get":
-            self.deny("FORBIDDEN_PROVIDER_ATTEMPT")
-        if name in {"fit", "fit_transform", "partial_fit"}:
-            self.deny("FORBIDDEN_MODEL_ATTEMPT")
+    _PROVIDER_NAMES = frozenset({
+        "_read_fred_key", "_key_from", "_fetch_json", "_requests_get", "fred_get_json",
+        "fetch_alfred_events", "fetch_alfred_panel", "acquire", "fetch", "fetch_panel",
+    })
+    _MODEL_NAMES = frozenset({"fit", "fit_transform", "partial_fit"})
+
+    def seam(self, module: str, code: CodeType) -> str | None:
+        """The denial code for a call into a provider/key/model seam, else None."""
+        name = code.co_name
+        if module == "abacus_core.alfred" and (
+                name in self._PROVIDER_NAMES or code.co_qualname.startswith("AlfredClient.")):
+            return "FORBIDDEN_PROVIDER_ATTEMPT"
+        if module == "abacus_core.transport" and code.co_qualname == "RequestsTransport.get":
+            return "FORBIDDEN_PROVIDER_ATTEMPT"
+        if name in self._MODEL_NAMES:
+            return "FORBIDDEN_MODEL_ATTEMPT"
+        return None
+
+    def _could_be_seam(self, code: CodeType) -> bool:
+        # Whether any module name could make this code object a seam. The answer
+        # depends on the code object alone, so a False here is permanent.
+        return (code.co_name in self._PROVIDER_NAMES or code.co_name in self._MODEL_NAMES
+                or code.co_qualname.startswith("AlfredClient.")
+                or code.co_qualname == "RequestsTransport.get")
+
+    def started(self, code: CodeType, offset: int) -> object:
+        """sys.monitoring PY_START callback: runs before the function body.
+
+        A per-call Python profile hook made every one of the replay's ~2 billion
+        calls pay for this check. Monitoring lets a code object that can never be
+        a seam switch its own event off after the first call, so only candidate
+        names keep reporting, and those are still checked on every call.
+        """
+        if not self._could_be_seam(code):
+            return sys.monitoring.DISABLE
+        module = sys._getframe(1).f_globals.get("__name__", "")
+        denial = self.seam(module, code)
+        if denial is not None:
+            self.deny(denial)
+        return None
 
     @contextmanager
     def watching(self) -> Iterator[OfflineGuard]:
         environment_type = type(os.environ)
         previous_get = environment_type.__getitem__
-        previous_profile = sys.getprofile()
+        monitoring = sys.monitoring
+        tool = next(i for i in range(6) if monitoring.get_tool(i) is None)
 
         def guarded_get(environment: os._Environ[str], key: str) -> str:
             if re.search(r"(?:API.?KEY|FRED|TOKEN|SECRET|PASSWORD|CREDENTIAL)", key, re.I):
@@ -180,11 +207,17 @@ class OfflineGuard:
         sys.addaudithook(self.audit)
         self.active = True
         setattr(environment_type, "__getitem__", guarded_get)
-        sys.setprofile(self.profile)
+        monitoring.use_tool_id(tool, "abacus-offline-guard")
+        monitoring.register_callback(tool, monitoring.events.PY_START, self.started)
+        # Forget switch-offs left by an earlier guard before this one starts.
+        monitoring.restart_events()
+        monitoring.set_events(tool, monitoring.events.PY_START)
         try:
             yield self
         finally:
-            sys.setprofile(previous_profile)
+            monitoring.set_events(tool, 0)
+            monitoring.register_callback(tool, monitoring.events.PY_START, None)
+            monitoring.free_tool_id(tool)
             setattr(environment_type, "__getitem__", previous_get)
             self.active = False
             if self.attempts:

@@ -699,6 +699,63 @@ class GuardTests(unittest.TestCase):
         self.caught_attempt(fit, "FORBIDDEN_MODEL_ATTEMPT")
         self.assertEqual(called, [])
 
+    def test_seam_is_denied_on_every_call_not_only_the_first(self):
+        # The guard lets ordinary code switch its own event off after one call.
+        # A seam must never do that: each attempt is still observed and denied.
+        called = []
+        def fit():
+            called.append(True)
+        guard = gate.OfflineGuard()
+        with self.assertRaises(gate.GateError):
+            with guard.watching():
+                for _ in range(3):
+                    try:
+                        fit()
+                    except Exception:
+                        pass
+        self.assertEqual(called, [])
+        with self.assertRaises(gate.GateError):
+            with gate.OfflineGuard().watching():
+                try:
+                    fit()
+                except Exception:
+                    pass
+        self.assertEqual(called, [])
+
+    def test_provider_name_outside_the_provider_module_is_allowed(self):
+        # "fetch" is a seam only inside abacus_core.alfred; elsewhere it must run,
+        # repeatedly, and ordinary functions must keep working after switch-off.
+        def fetch():
+            return 1
+        def ordinary():
+            return 2
+        with gate.OfflineGuard().watching():
+            self.assertEqual([fetch(), ordinary(), fetch(), ordinary()], [1, 2, 1, 2])
+
+    def test_seam_in_another_thread_is_denied(self):
+        import threading
+        called = []
+        def fit():
+            called.append(True)
+        def worker():
+            try:
+                fit()
+            except Exception:
+                pass
+        guard = gate.OfflineGuard()
+        with self.assertRaises(gate.GateError) as result:
+            with guard.watching():
+                thread = threading.Thread(target=worker)
+                thread.start()
+                thread.join()
+        self.assertEqual((result.exception.code, called), ("FORBIDDEN_MODEL_ATTEMPT", []))
+
+    def test_guard_releases_its_monitoring_tool(self):
+        before = [sys.monitoring.get_tool(i) for i in range(6)]
+        with gate.OfflineGuard().watching():
+            self.assertIn("abacus-offline-guard", [sys.monitoring.get_tool(i) for i in range(6)])
+        self.assertEqual(before, [sys.monitoring.get_tool(i) for i in range(6)])
+
     def test_caught_subprocess_attempt_still_fails(self):
         self.caught_attempt(lambda: subprocess.run([sys.executable, "-V"], check=True), "FORBIDDEN_PROCESS_ATTEMPT")
 
