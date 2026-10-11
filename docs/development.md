@@ -191,7 +191,12 @@ also reports whether any input of the full inventory gate changed (`data/`,
 `.github/scripts/`). When none did, the job runs
 `check_csv_quality.py --parity-only`, which still checks notebook/export
 parity but does not replay the data, because the inventory verdict cannot
-differ from the one already required on `main`. `draft-on-open.yml` converts every pull request opened
+differ from the one already required on `main`. The shared-tests job
+likewise skips its expensive steps when every changed path is one it never
+reads (`ci/`, `verification/`, the CSV and draft-on-open workflows, the PR
+template, `.gitignore`); the list lives in `gate-scope.sh` as
+`SHARED_UNREAD`, and a new test that reads one of those paths must remove
+it from that list. `draft-on-open.yml` converts every pull request opened
 as ready into a draft and cancels the gate runs its opening started, so CI
 first runs when the author clicks "Ready for review". This covers most
 of `verify-local.sh`'s steps 1–2, though it omits step 2's `python -m

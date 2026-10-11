@@ -12,7 +12,9 @@
 # twice -- once green in four seconds by a no-op while the real gate was still
 # running.
 #
-# Draft pull requests also yield run=false (see the pull_request branch).
+# Draft pull requests also yield run=false (see the pull_request branch), and
+# the shared-tests job yields run=false when every changed path is one it
+# never reads (SHARED_UNREAD).
 #
 # Emits two lines on stdout in GITHUB_OUTPUT format:
 #   run=true|false        whether the gate does any real work
@@ -32,6 +34,14 @@ DOC_ONLY='^(docs/|\.cursor/|\.vscode/|README\.md$|AGENTS\.md$|CLAUDE\.md$|\.gith
 # the last time one of them moved. The notebook and its export are NOT here:
 # their parity check is cheap and runs on every event regardless.
 INVENTORY_INPUTS='^(data/|src/abacus_core/|config/|resources/|ci/|\.github/workflows/csv-quality\.yml$|\.github/scripts/)'
+
+# Paths the shared-tests job never reads. Verified 2026-10-11: no test under
+# tests/ or notebook/tests, nor run_required_suite.py, mypy's file list or the
+# Dockerfile's COPY, references them. The suites resolve only config/, data/,
+# notebook/, research/, resources/, scripts/, src/, pyproject.toml and the
+# requirements files from the project root. gate-scope.sh itself is not here:
+# both jobs depend on it.
+SHARED_UNREAD='^(ci/|verification/|\.github/workflows/(csv-quality|draft-on-open)\.yml$|\.github/pull_request_template\.md$|\.gitignore$)'
 
 emit() { printf 'run=%s\ninventory=%s\n' "$1" "$2"; }
 
@@ -69,7 +79,13 @@ if [ -z "$changed" ]; then
   emit true true; exit 0
 fi
 
-if ! printf '%s\n' "$changed" | grep -qvE "$DOC_ONLY"; then
+# GITHUB_JOB is the job's key in its workflow file.
+unread="$DOC_ONLY"
+if [ "${GITHUB_JOB:-}" = "shared-tests" ]; then
+  unread="$DOC_ONLY|$SHARED_UNREAD"
+fi
+
+if ! printf '%s\n' "$changed" | grep -qvE "$unread"; then
   emit false false
 elif printf '%s\n' "$changed" | grep -qE "$INVENTORY_INPUTS"; then
   emit true true
