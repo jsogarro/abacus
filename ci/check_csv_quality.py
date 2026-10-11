@@ -129,7 +129,10 @@ class OfflineGuard:
         raise GateError(code)
 
     def audit(self, event: str, args: tuple[object, ...]) -> None:
-        if not self.active:
+        # id() raises an audit event, and the replay calls it ~180 million times
+        # (cycle checks, deepcopy memo). No branch below matches it, so leaving
+        # first changes nothing except the cost of those calls.
+        if event == "builtins.id" or not self.active:
             return
         if event in {"socket.connect", "socket.connect_ex", "socket.getaddrinfo",
                      "socket.gethostbyname", "socket.gethostbyaddr", "socket.sendto",
