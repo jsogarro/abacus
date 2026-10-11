@@ -7,6 +7,8 @@ name: Shared and notebook tests
 on:
   pull_request:
     branches: [main]
+    # ready_for_review re-runs the gate when a draft is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   merge_group:
@@ -14,6 +16,12 @@ on:
 
 permissions:
   contents: read
+
+# A new push to a pull request cancels that PR's in-flight run. Runs on main
+# and in the merge queue are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   shared-tests:
@@ -32,6 +40,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: bash ./.github/scripts/gate-scope.sh >> "$GITHUB_OUTPUT"
       - uses: docker/setup-buildx-action@v3
         if: steps.scope.outputs.run == 'true'
