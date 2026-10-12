@@ -2552,3 +2552,329 @@ print("t313_zero_bh", t313_zero_bh)
 assert len(RAW_EDGES) == 104
 print("t313_real_ok")
 
+
+# ## Phase 3 · Step 3.4 · Task 3.4.2 — Empty-graph fallback and fold-wise graph diagnostics (Arm 1)
+# 
+# An empty BH graph is replaced by one lead-lag Spearman in-edge per node. A non-empty BH graph is unchanged. Diagnostics are reported, not gated.
+# 
+
+# In[ ]:
+
+
+# 3.4.2-defs lead-lag Spearman, fallback, final graph and diagnostics
+import numpy as np
+import pandas as pd
+from scipy import stats
+from abacus_core.experiment_contracts import EdgeSet, last_label_eligible_origin
+
+
+SPEARMAN_LAG = 1
+MIN_CORR_OBS = 30
+SA_EXCEPTION_SERIES = ("MEDCPIM158SFRBCLE", "TRMMEANCPIM158SFRBCLE", "CORESTICKM159SFRBATL")
+
+
+def _period_series(values):
+    series = pd.Series(values, dtype=float)
+    if isinstance(series.index, pd.DatetimeIndex):
+        series = series.copy()
+        series.index = series.index.to_period("M")
+    return series
+
+
+def _lexical_pair(left, right):
+    return (left, right) if left <= right else (right, left)
+
+
+def _pair_set(edges):
+    values = edges.edges if isinstance(edges, EdgeSet) else edges
+    return {tuple(edge) for edge in values}
+
+
+def lead_lag_spearman(z_x, z_y, rows, lag=SPEARMAN_LAG):
+    origins = pd.PeriodIndex(rows, freq="M")
+    cause = _period_series(z_x).reindex(origins - lag)
+    effect = _period_series(z_y).reindex(origins)
+    paired = pd.DataFrame({"cause": cause.to_numpy(dtype=float), "effect": effect.to_numpy(dtype=float)}).dropna()
+    n_obs = int(len(paired))
+    if n_obs < MIN_CORR_OBS or paired["cause"].nunique() < 2 or paired["effect"].nunique() < 2:
+        return float("nan"), float("nan"), n_obs
+    rho, p_value = stats.spearmanr(paired["cause"], paired["effect"])
+    return float(rho), float(p_value), n_obs
+
+
+def fallback_edgeset(z, fold, h, nodes, overlap_pairs):
+    rows = granger_rows(fold, h)
+    blocked = {_lexical_pair(left, right) for left, right in overlap_pairs}
+    edges = []
+    statistic = {}
+    p_value = {}
+    weight = {}
+    for effect in nodes:
+        best = None
+        for cause in sorted(nodes):
+            if cause == effect or _lexical_pair(cause, effect) in blocked:
+                continue
+            rho, p_raw, _n_obs = lead_lag_spearman(z[cause], z[effect], rows)
+            if not np.isfinite(rho):
+                continue
+            magnitude = abs(rho)
+            if best is None or magnitude > best[0]:
+                best = (magnitude, cause, rho, p_raw)
+        if best is None:
+            continue
+        pair = (best[1], effect)
+        edges.append(pair)
+        statistic[pair] = float(best[2])
+        p_value[pair] = float(best[3])
+        weight[pair] = float(best[0])
+    record = {
+        "node_set": tuple(nodes),
+        "N": len(tuple(nodes)),
+        "arm_label": "arm1",
+        "reference": "spearman",
+        "m_tested": 0,
+        "n_bh": 0,
+        "n_by": 0,
+        "n_bh_F": 0,
+        "q_bh": {},
+        "weight": weight,
+        "binary": {pair: 1 for pair in edges},
+        "fallback": True,
+    }
+    edgeset = EdgeSet(
+        fold=fold,
+        edges=edges,
+        estimator="correlation",
+        arm="arm1",
+        lag_order=SPEARMAN_LAG,
+        estimation_start=fold.train_start,
+        estimation_end=last_label_eligible_origin(fold, h),
+        horizon=h,
+        statistic=statistic,
+        p_value=p_value,
+        excluded_pairs=frozenset(tuple(pair) for pair in overlap_pairs),
+    )
+    return edgeset, record
+
+
+def final_arm1_graph(raw, raw_record, z, fold, h, nodes, overlap_pairs):
+    if len(raw.edges) >= 1:
+        return raw, raw_record
+    edgeset, record = fallback_edgeset(z, fold, h, nodes, overlap_pairs)
+    record["n_bh"] = int(raw_record["n_bh"])
+    record["n_by"] = int(raw_record["n_by"])
+    record["n_bh_F"] = int(raw_record["n_bh_F"])
+    record["m_tested"] = int(raw_record["m_tested"])
+    record["reference"] = raw_record["reference"]
+    record["node_set"] = tuple(raw_record["node_set"])
+    record["N"] = int(raw_record["N"])
+    return edgeset, record
+
+
+def edge_jaccard(a, b):
+    left = _pair_set(a)
+    right = _pair_set(b)
+    if not left and not right:
+        return 1.0
+    return len(left & right) / len(left | right)
+
+
+def fold_diagnostics(results, final_es, final_record, prev_final_es, nodes, proxy_series):
+    tested = results.loc[results["status"] == "tested"]
+    present = set(tested["cause"]).union(set(tested["effect"]))
+    incoming = {node: 0 for node in nodes}
+    outgoing = {node: 0 for node in nodes}
+    for cause, effect in final_es.edges:
+        outgoing[cause] = outgoing.get(cause, 0) + 1
+        incoming[effect] = incoming.get(effect, 0) + 1
+    n_nodes = len(tuple(nodes))
+    n_isolate = sum(1 for node in nodes if incoming[node] == 0 and outgoing[node] == 0)
+    sa_nodes = set(SA_EXCEPTION_SERIES)
+    n_sa = sum(1 for cause, effect in final_es.edges if cause in sa_nodes or effect in sa_nodes)
+    if prev_final_es is None:
+        jaccard = float("nan")
+    else:
+        jaccard = edge_jaccard(final_es, prev_final_es)
+    return {
+        "fold_id": int(final_es.fold.fold_id),
+        "h": int(final_es.horizon),
+        "candidate_tests": int((results["status"] == "tested").sum()),
+        "n_bh": int(final_record["n_bh"]),
+        "n_by": int(final_record["n_by"]),
+        "in_degree": tuple(incoming[node] for node in nodes),
+        "out_degree": tuple(outgoing[node] for node in nodes),
+        "n_isolate": int(n_isolate),
+        "isolate_fraction": float(n_isolate / n_nodes) if n_nodes else float("nan"),
+        "jaccard": float(jaccard),
+        "fallback": bool(final_record["fallback"]),
+        "n_present": int(len(present)),
+        "n_sa_exception": int(n_sa),
+        "n_proxy": int(len(proxy_series)),
+        "n_bh_F": int(final_record["n_bh_F"]),
+    }
+
+
+def diagnostics_table(rows):
+    columns = (
+        "fold_id", "h", "candidate_tests", "n_bh", "n_by",
+        "in_degree", "out_degree", "n_isolate", "isolate_fraction",
+        "jaccard", "fallback", "n_present", "n_sa_exception", "n_proxy", "n_bh_F",
+    )
+    return pd.DataFrame(list(rows), columns=columns)
+
+
+def expectation_findings(table):
+    columns = ("h", "n_folds", "fallback_rate", "fallback_finding", "folds_outside_isolate_band", "isolate_finding")
+    if table.empty:
+        return pd.DataFrame(columns=columns)
+    found = []
+    for horizon, group in table.groupby("h", sort=True):
+        rate = float(group["fallback"].mean())
+        outside = int(((group["isolate_fraction"] < 0.30) | (group["isolate_fraction"] > 0.60)).sum())
+        if rate < 0.10:
+            fallback_text = "fallback rate is below 10% of folds"
+        else:
+            fallback_text = "fallback rate is 10% of folds or higher"
+        isolate_text = f"{outside} of {len(group)} folds have an isolate fraction outside 30–60%"
+        found.append({
+            "h": int(horizon),
+            "n_folds": int(len(group)),
+            "fallback_rate": rate,
+            "fallback_finding": fallback_text,
+            "folds_outside_isolate_band": outside,
+            "isolate_finding": isolate_text,
+        })
+    return pd.DataFrame(found, columns=columns)
+
+
+# In[ ]:
+
+
+# 3.4.2-exec demos, final graphs, diagnostics table
+
+t342_demo_ends = pd.date_range("1990-01-31", periods=200, freq="ME")
+t342_demo_fold = rolling_folds_for_horizon(t342_demo_ends, 1)[0]
+t342_demo_index = pd.period_range("1990-01", periods=200, freq="M")
+t342_n = len(t342_demo_index)
+t342_a = np.empty(t342_n)
+t342_b = np.empty(t342_n)
+t342_a[0] = 1.0
+t342_b[0] = 2.0
+for t342_i in range(1, t342_n):
+    t342_b[t342_i] = t342_a[t342_i - 1]
+    t342_a[t342_i] = t342_b[t342_i - 1]
+t342_c = np.empty(t342_n)
+t342_c[0] = t342_a[0]
+t342_c[1:] = t342_a[:-1]
+t342_z = pd.DataFrame({"A": t342_a, "B": t342_b, "C": t342_c}, index=t342_demo_index)
+t342_chain, t342_chain_rec = fallback_edgeset(t342_z, t342_demo_fold, 1, ("A", "B", "C"), ())
+t342_chain_into = {effect: cause for cause, effect in t342_chain.edges}
+assert t342_chain_into == {"A": "B", "B": "A", "C": "A"}
+assert len(t342_chain.edges) == 3
+assert t342_chain_rec["fallback"] is True
+assert t342_chain.estimator == "correlation"
+
+t342_tie = pd.DataFrame(index=t342_demo_index)
+t342_tie["B"] = np.arange(t342_n, dtype=float)
+t342_tie["C"] = t342_tie["B"].to_numpy()
+t342_tie["Y"] = t342_tie["B"].shift(1)
+t342_tie_es, _t342_tie_rec = fallback_edgeset(t342_tie, t342_demo_fold, 1, ("B", "C", "Y"), ())
+t342_tie_into = {effect: cause for cause, effect in t342_tie_es.edges}
+assert t342_tie_into["Y"] == "B"
+
+t342_overlap_z = pd.DataFrame(index=t342_demo_index)
+t342_overlap_z["A"] = np.arange(t342_n, dtype=float)
+t342_overlap_z["C"] = t342_overlap_z["A"].to_numpy()
+t342_overlap_z["B"] = t342_overlap_z["A"].shift(1)
+t342_overlap_es, _t342_overlap_rec = fallback_edgeset(
+    t342_overlap_z, t342_demo_fold, 1, ("A", "B", "C"), (("A", "B"),),
+)
+t342_overlap_into = {effect: cause for cause, effect in t342_overlap_es.edges}
+assert t342_overlap_into["B"] == "C"
+assert all(tuple(sorted(edge)) != ("A", "B") for edge in t342_overlap_es.edges)
+
+t342_mut = t342_z.copy()
+t342_after = pd.Timestamp(t342_demo_fold.train_end).to_period("M")
+t342_mut.loc[t342_mut.index > t342_after, :] = 99.0
+t342_same, _t342_same_rec = fallback_edgeset(t342_mut, t342_demo_fold, 1, ("A", "B", "C"), ())
+assert list(t342_same.edges) == list(t342_chain.edges)
+assert dict(t342_same.statistic) == dict(t342_chain.statistic)
+
+assert edge_jaccard([], []) == 1.0
+assert edge_jaccard([("A", "B")], [("A", "B")]) == 1.0
+assert edge_jaccard([("A", "B")], [("C", "D")]) == 0.0
+t342_between = edge_jaccard([("A", "B"), ("B", "C")], [("A", "B")])
+assert 0.0 < t342_between < 1.0
+
+t342_raw = EdgeSet(
+    fold=t342_demo_fold,
+    edges=[("A", "B")],
+    estimator="granger",
+    arm="arm1",
+    lag_order=GRANGER_P,
+    estimation_start=t342_demo_fold.train_start,
+    estimation_end=last_label_eligible_origin(t342_demo_fold, 1),
+    horizon=1,
+    statistic={("A", "B"): 4.0},
+    p_value={("A", "B"): 0.01},
+    excluded_pairs=frozenset(),
+)
+t342_raw_record = {
+    "node_set": ("A", "B", "C"),
+    "N": 3,
+    "arm_label": "arm1",
+    "reference": "ols",
+    "m_tested": 6,
+    "n_bh": 1,
+    "n_by": 1,
+    "n_bh_F": 1,
+    "q_bh": {("A", "B"): 0.01},
+    "weight": {("A", "B"): 2.0},
+    "binary": {("A", "B"): 1},
+    "fallback": False,
+}
+t342_passed, t342_passed_rec = final_arm1_graph(
+    t342_raw, t342_raw_record, t342_z, t342_demo_fold, 1, ("A", "B", "C"), (),
+)
+assert t342_passed is t342_raw
+assert t342_passed_rec is t342_raw_record
+print("t342_demos_ok")
+
+# t342-real
+FINAL_EDGES = {}
+for t342_fold_id, t342_h in sorted(RAW_EDGES):
+    t342_raw_es, t342_raw_rec = RAW_EDGES[(t342_fold_id, t342_h)]
+    FINAL_EDGES[(t342_fold_id, t342_h)] = final_arm1_graph(
+        t342_raw_es,
+        t342_raw_rec,
+        t312_z_by_fold[t342_fold_id],
+        t342_raw_es.fold,
+        t342_h,
+        t342_raw_rec["node_set"],
+        t342_raw_es.excluded_pairs,
+    )
+
+t342_rows = []
+for t342_fold_id, t342_h in sorted(FINAL_EDGES):
+    t342_es, t342_rec = FINAL_EDGES[(t342_fold_id, t342_h)]
+    if t342_fold_id == 0:
+        t342_prev = None
+    else:
+        t342_prev = FINAL_EDGES[(t342_fold_id - 1, t342_h)][0]
+    t342_rows.append(fold_diagnostics(
+        GRANGER_RESULTS[(t342_fold_id, t342_h)],
+        t342_es,
+        t342_rec,
+        t342_prev,
+        t342_rec["node_set"],
+        t312_proxy_by_fold[t342_fold_id],
+    ))
+t342_diagnostics = diagnostics_table(t342_rows)
+t342_findings = expectation_findings(t342_diagnostics)
+assert len(FINAL_EDGES) == 104
+assert len(t342_diagnostics) == 104
+assert t342_diagnostics.loc[t342_diagnostics["fold_id"].eq(0), "jaccard"].isna().all()
+print(t342_diagnostics.to_string(index=False))
+print(t342_findings.to_string(index=False))
+print("t342_real_ok")
+
