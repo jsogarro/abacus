@@ -12,6 +12,8 @@
 # twice -- once green in four seconds by a no-op while the real gate was still
 # running.
 #
+# Draft pull requests also yield run=false (see the pull_request branch).
+#
 # Emits `run=true` or `run=false` on stdout in GITHUB_OUTPUT format.
 # Fails open: anything unexpected yields run=true.
 set -euo pipefail
@@ -24,6 +26,11 @@ DOC_ONLY='^(docs/|\.cursor/|\.vscode/|README\.md$|AGENTS\.md$|CLAUDE\.md$|\.gith
 event="${GITHUB_EVENT_NAME:-}"
 case "$event" in
   pull_request)
+    # Draft PRs cannot merge, so the gate waits for ready_for_review, which
+    # fires a fresh run on the same head SHA and replaces this check result.
+    if [ "${PR_DRAFT:-}" = "true" ]; then
+      echo "run=false"; exit 0
+    fi
     base="${PR_BASE_SHA:-}"; head="${PR_HEAD_SHA:-}"
     ;;
   push)

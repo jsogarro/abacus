@@ -182,8 +182,10 @@ uploaded as an artifact), then runs `python scripts/run_required_suite.py
 tests/shared notebook/tests tests/tooling` and mypy inside the
 image with the checkout bind-mounted read-write at `/work`. Mypy runs even if
 the required suite fails. Both workflows use `.github/scripts/gate-scope.sh`
-to skip expensive steps when only documentation paths change; each required
-job still reports once. This covers most
+to skip expensive steps when only documentation paths change or the pull
+request is a draft (marking it ready for review re-runs the gate); each
+required job still reports once. A new push to a pull request cancels that
+PR's in-flight run. This covers most
 of `verify-local.sh`'s steps 1–2, though it omits step 2's `python -m
 abacus_core.materialize --project-root /work --check` and the
 `IPython`/`ipykernel`/`jupyterlab` import probe, and it runs none of steps
