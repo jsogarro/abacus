@@ -64,7 +64,8 @@ jobs:
           --script "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.py"
           --scratch-root "$RUNNER_TEMP/abacus-csv-gate-tests"
       - name: Offline full CSV inventory gate
-        if: steps.scope.outputs.run == 'true'
+        # Skipped when no inventory input changed; gate-scope.sh lists them.
+        if: steps.scope.outputs.run == 'true' && steps.scope.outputs.inventory == 'true'
         run: >-
           python -I -B "$GITHUB_WORKSPACE/ci/check_csv_quality.py"
           --notebook "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.ipynb"
@@ -72,3 +73,12 @@ jobs:
           --data-root "$GITHUB_WORKSPACE/data"
           --require-derived
           --scratch-root "$RUNNER_TEMP/abacus-csv-gate-data"
+      - name: Notebook and export parity only (no inventory input changed)
+        if: steps.scope.outputs.run == 'true' && steps.scope.outputs.inventory != 'true'
+        run: >-
+          python -I -B "$GITHUB_WORKSPACE/ci/check_csv_quality.py"
+          --notebook "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.ipynb"
+          --script "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.py"
+          --data-root "$GITHUB_WORKSPACE/data"
+          --parity-only
+          --scratch-root "$RUNNER_TEMP/abacus-csv-gate-parity"

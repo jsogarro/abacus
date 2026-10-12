@@ -1,0 +1,46 @@
+name: Draft on open
+
+# Every pull request starts as a draft, so the expensive gates run only once
+# the author marks it "Ready for review" (see gate-scope.sh). A PR opened as a
+# draft is left alone.
+#
+# Converting does not stop the gate runs the "opened" event already started:
+# events caused by GITHUB_TOKEN never trigger new workflow runs, so the
+# converted_to_draft event cannot replace them. This job cancels them instead.
+# If any step fails, the full gates simply run as before.
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened]
+
+permissions:
+  actions: write
+  pull-requests: write
+
+jobs:
+  draft-on-open:
+    if: ${{ !github.event.pull_request.draft }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - name: Convert the pull request to a draft
+        run: |
+          gh pr ready "$PR" --undo
+          gh pr comment "$PR" --body "Converted to a draft so CI waits until this is ready. Click **Ready for review** to run the required checks."
+      - name: Cancel the gate runs started by the open
+        run: |
+          # The gate runs are created alongside this one; wait up to 90 s for both.
+          for _ in $(seq 18); do
+            ids=$(gh run list --commit "$HEAD_SHA" --event pull_request --json databaseId,workflowName,status \
+              --jq '[.[] | select(.workflowName == "CSV quality" or .workflowName == "Shared and notebook tests")
+                         | select(.status != "completed") | .databaseId] | join(" ")')
+            [ "$(wc -w <<< "$ids")" -ge 2 ] && break
+            sleep 5
+          done
+          for id in $ids; do gh run cancel "$id"; done
