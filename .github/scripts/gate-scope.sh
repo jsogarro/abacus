@@ -16,10 +16,11 @@
 # the shared-tests job yields run=false when every changed path is one it
 # never reads (SHARED_UNREAD).
 #
-# Emits two lines on stdout in GITHUB_OUTPUT format:
+# Emits three lines on stdout in GITHUB_OUTPUT format:
 #   run=true|false        whether the gate does any real work
 #   inventory=true|false  whether the full CSV inventory gate must run
-# Fails open: anything unexpected yields run=true and inventory=true.
+#   heavy=true|false      whether the shared job also runs tests/heavy
+# Fails open: anything unexpected yields true for all three.
 set -euo pipefail
 
 # Paths no gate reads. Verified: nothing in tests/, ci/, src/ or notebook/
@@ -41,9 +42,18 @@ INVENTORY_INPUTS='^(data/|src/abacus_core/|config/|resources/|ci/|\.github/workf
 # notebook/, research/, resources/, scripts/, src/, pyproject.toml and the
 # requirements files from the project root. gate-scope.sh itself is not here:
 # both jobs depend on it.
-SHARED_UNREAD='^(ci/|verification/|\.github/workflows/(csv-quality|draft-on-open)\.yml$|\.github/pull_request_template\.md$|\.gitignore$)'
+SHARED_UNREAD='^(ci/|verification/|\.github/workflows/csv-quality\.yml$|\.github/pull_request_template\.md$|\.gitignore$)'
 
-emit() { printf 'run=%s\ninventory=%s\n' "$1" "$2"; }
+# What tests/heavy depends on: the full notebook execution and the 1,000-seed
+# Granger sweeps read the notebook, the shared package, the data and config the
+# notebook loads, and the harness helpers. A pull request touching none of these
+# cannot change their outcome. The heavy suite also runs nightly on main
+# (schedule) and in the merge queue. It does not run on a push to main: that
+# would repeat, at over an hour of runner time, the run the pull request just
+# passed, and the nightly run covers what a squash onto a newer main combines.
+HEAVY_INPUTS='^(notebook/[^/]+$|tests/heavy/|tests/shared/(_synthetic_validation|_mocks|test_phase3_granger_harness)\.py$|src/abacus_core/|data/|config/|resources/|scripts/run_required_suite\.py$|Dockerfile$|\.dockerignore$|requirements[^/]*$|pyproject\.toml$|\.github/workflows/shared-tests\.yml$|\.github/scripts/)'
+
+emit() { printf 'run=%s\ninventory=%s\nheavy=%s\n' "$1" "$2" "${3:-$1}"; }
 
 event="${GITHUB_EVENT_NAME:-}"
 case "$event" in
@@ -85,10 +95,15 @@ if [ "${GITHUB_JOB:-}" = "shared-tests" ]; then
   unread="$DOC_ONLY|$SHARED_UNREAD"
 fi
 
+heavy=false
+if [ "$event" = "pull_request" ] && printf '%s\n' "$changed" | grep -qE "$HEAVY_INPUTS"; then
+  heavy=true
+fi
+
 if ! printf '%s\n' "$changed" | grep -qvE "$unread"; then
-  emit false false
+  emit false false false
 elif printf '%s\n' "$changed" | grep -qE "$INVENTORY_INPUTS"; then
-  emit true true
+  emit true true "$heavy"
 else
-  emit true false
+  emit true false "$heavy"
 fi
