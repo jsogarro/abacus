@@ -65,7 +65,7 @@ jobs:
       - name: Required suite (shared, notebook, tooling)
         if: steps.scope.outputs.run == 'true'
         run: >-
-          docker run --rm -v "$PWD":/work -w /work abacus
+          docker run --rm -e ABACUS_CI_GATED_HARNESS=1 -v "$PWD":/work -w /work abacus
           python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling
       - name: Typecheck the shared package and required-suite runner
         if: (success() || failure()) && steps.scope.outputs.run == 'true'

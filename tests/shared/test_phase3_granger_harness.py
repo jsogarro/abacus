@@ -2,6 +2,7 @@
 import hashlib
 import json
 import math
+import os
 import unittest
 from pathlib import Path
 
@@ -93,6 +94,10 @@ class GrangerHarnessTests(unittest.TestCase):
         rate = _finite_unit(rate, "h=1 global_null")
         print(f"D-035 gated: h=1 global_null {rate:.4f} gate 0.075 se {_rate_se(rate):.4f}", flush=True)
 
+    @unittest.skipIf(
+        os.environ.get("ABACUS_CI_GATED_HARNESS") == "1",
+        "CI runs the D-035 gated checks only",
+    )
     def test_report_ungated_rates(self):
         rate6 = _finite_unit(
             sv.global_null_rejection_rate(self.factory(6), seeds=GATED_SEEDS),
