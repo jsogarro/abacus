@@ -12,10 +12,14 @@
 # twice -- once green in four seconds by a no-op while the real gate was still
 # running.
 #
-# Draft pull requests also yield run=false (see the pull_request branch).
+# Draft pull requests also yield run=false (see the pull_request branch), and
+# the shared-tests job yields run=false when every changed path is one it
+# never reads (SHARED_UNREAD).
 #
-# Emits `run=true` or `run=false` on stdout in GITHUB_OUTPUT format.
-# Fails open: anything unexpected yields run=true.
+# Emits two lines on stdout in GITHUB_OUTPUT format:
+#   run=true|false        whether the gate does any real work
+#   inventory=true|false  whether the full CSV inventory gate must run
+# Fails open: anything unexpected yields run=true and inventory=true.
 set -euo pipefail
 
 # Paths no gate reads. Verified: nothing in tests/, ci/, src/ or notebook/
@@ -23,13 +27,31 @@ set -euo pipefail
 # are inputs to test_evidence_snapshot.py and test_delivery.py.
 DOC_ONLY='^(docs/|\.cursor/|\.vscode/|README\.md$|AGENTS\.md$|CLAUDE\.md$|\.github/CODEOWNERS$)'
 
+# Everything the full CSV inventory verdict is a function of: the data, the
+# shared reader that replays it, the resources and policy it is checked
+# against, and the gate itself. The verdict cannot change while none of these
+# change, and both checks are required on main, so the base was fully verified
+# the last time one of them moved. The notebook and its export are NOT here:
+# their parity check is cheap and runs on every event regardless.
+INVENTORY_INPUTS='^(data/|src/abacus_core/|config/|resources/|ci/|\.github/workflows/csv-quality\.yml$|\.github/scripts/)'
+
+# Paths the shared-tests job never reads. Verified 2026-10-11: no test under
+# tests/ or notebook/tests, nor run_required_suite.py, mypy's file list or the
+# Dockerfile's COPY, references them. The suites resolve only config/, data/,
+# notebook/, research/, resources/, scripts/, src/, pyproject.toml and the
+# requirements files from the project root. gate-scope.sh itself is not here:
+# both jobs depend on it.
+SHARED_UNREAD='^(ci/|verification/|\.github/workflows/(csv-quality|draft-on-open)\.yml$|\.github/pull_request_template\.md$|\.gitignore$)'
+
+emit() { printf 'run=%s\ninventory=%s\n' "$1" "$2"; }
+
 event="${GITHUB_EVENT_NAME:-}"
 case "$event" in
   pull_request)
     # Draft PRs cannot merge, so the gate waits for ready_for_review, which
     # fires a fresh run on the same head SHA and replaces this check result.
     if [ "${PR_DRAFT:-}" = "true" ]; then
-      echo "run=false"; exit 0
+      emit false false; exit 0
     fi
     base="${PR_BASE_SHA:-}"; head="${PR_HEAD_SHA:-}"
     ;;
@@ -40,25 +62,33 @@ case "$event" in
     ;;
   *)
     # merge_group and anything else: no cheap range, do the real work
-    echo "run=true"; exit 0
+    emit true true; exit 0
     ;;
 esac
 
 if [ -z "$base" ] || [ -z "$head" ]; then
-  echo "run=true"; exit 0
+  emit true true; exit 0
 fi
 
 if ! changed=$(git diff --name-only "$base" "$head" 2>/dev/null); then
-  echo "run=true"; exit 0
+  emit true true; exit 0
 fi
 
 # An empty diff is not a licence to skip a required check.
 if [ -z "$changed" ]; then
-  echo "run=true"; exit 0
+  emit true true; exit 0
 fi
 
-if printf '%s\n' "$changed" | grep -qvE "$DOC_ONLY"; then
-  echo "run=true"
+# GITHUB_JOB is the job's key in its workflow file.
+unread="$DOC_ONLY"
+if [ "${GITHUB_JOB:-}" = "shared-tests" ]; then
+  unread="$DOC_ONLY|$SHARED_UNREAD"
+fi
+
+if ! printf '%s\n' "$changed" | grep -qvE "$unread"; then
+  emit false false
+elif printf '%s\n' "$changed" | grep -qE "$INVENTORY_INPUTS"; then
+  emit true true
 else
-  echo "run=false"
+  emit true false
 fi
