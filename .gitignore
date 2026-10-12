@@ -6,6 +6,8 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/LICENSE.txt
+!/CONTRIBUTING.md
 !/AGENTS.md
 !/CLAUDE.md
 !/scripts/
