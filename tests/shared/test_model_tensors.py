@@ -104,6 +104,20 @@ class PanelTensorTests(unittest.TestCase):
         self.assertTrue(torch.equal(calendar[:, 1], expected))
         self.assertTrue(torch.equal(calendar[:, 2], torch.zeros(24, 4)))
 
+    def test_a_panel_tensor_must_match_its_months_and_nodes(self):
+        with self.assertRaises(PanelError):
+            PanelTensor(self.panel.features[:-1], self.panel.months, self.panel.node_ids)
+        with self.assertRaises(PanelError):
+            PanelTensor(self.panel.features, self.panel.months, self.panel.node_ids[:-1])
+
+    def test_empty_input_is_refused_as_a_panel_error(self):
+        with self.assertRaises(PanelError):
+            fit_node_scaler(self.frame, (), tuple(range(12)))
+        with self.assertRaises(PanelError):
+            fit_node_scaler(self.frame.iloc[:0], NODES, (0,))
+        with self.assertRaises(PanelError):
+            build_panel_tensor(self.frame.iloc[:0], NODES, SEASONAL, self.scaler)
+
     def test_a_panel_tensor_cannot_hold_non_finite_features(self):
         for bad in (float("nan"), float("inf")):
             features = self.panel.features.clone()

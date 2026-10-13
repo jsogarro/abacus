@@ -2130,7 +2130,8 @@ feature tensor the encoder reads.
 ### model/dataset.py — Task 4.1.1
 
 - `class Sample(NamedTuple)`: `x` (`[lookback, nodes, features]`),
-  `node_present` (`[nodes]` bool), `y`, `y_mask`, `origin`. The default
+  `node_present` (`[nodes]` bool), `y` and `y_mask` (scalar, or `[targets]`
+  when the dataset was given `[months, targets]` labels, D-049), `origin`. The default
   collate stacks samples into a batched `Sample` whose `x` is the 4D tensor
   `[batch, time, nodes, features]`.
 - `class WindowDataset(Dataset[Sample])`: built from `(panel, origin
@@ -2161,16 +2162,19 @@ feature tensor the encoder reads.
 
 - `assert_no_future_dependence(module, x, *, seed=0)`: Invariant 2
   (PR-19.2). For every step `t` it replaces all inputs after `t` with noise
-  and requires the outputs up to `t` to be bit-identical, in both evaluation
-  and training mode. It works on a deep copy and restores the global random
-  generator, so it has no side effects. The standing CI check and the
-  real-data dry run (Task 4.2.3) call this same function.
+  and requires the outputs up to `t` to be bit-identical. It checks both
+  evaluation and training mode, `RANDOM_STATES` (4) random states per mode
+  and `PERTURBATION_SCALES` (1, 10, 1000) at every step, runs each forward
+  pass on a fresh copy of the module, and compares bits, not values. It is a
+  test, not a proof (D-045). It has no side effects on the caller's module or
+  random stream. The standing CI check and the real-data dry run (Task
+  4.2.3) call this same function.
 - `class CausalityViolation(AssertionError)`.
 
 ### Tests
 
-`tests/shared/test_model_tensors.py` (13 tests), `test_model_dataset.py`
-(14), `test_model_tcn.py` (10) and `test_tcn_causality.py` (11). The last is the
+`tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
+(17), `test_model_tcn.py` (10) and `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do
