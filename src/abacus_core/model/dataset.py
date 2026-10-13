@@ -13,11 +13,15 @@ values and gives a training window the same ragged publication-lag edge a
 test window has. That choice is the caller's: this class cannot see vintage
 dates.
 
-Two things still reach a training sample from after its origin, and both are
+Two things still reach a sample from after its origin, and both are
 deliberate. The scaler is fitted once per fold, so a training window is
-standardised with statistics from the fold's whole training span. And a
-series DU-001 proxies from its oldest vintage carries that vintage's later
-publication date. Neither reaches past the fold's first test origin.
+standardised with statistics from the fold's whole training span; that stops
+at the fold's first test origin. And a series DU-001 proxies from its oldest
+vintage carries that vintage's publication date, which can be years after
+the origin and after the test origins too (PAYNSA's reference month 1999-12,
+used at the 2000-01 origin, was published in 2008). The reference months
+stay at or before the origin; the publication dates do not. PR-19.12
+therefore holds for non-proxied series only.
 """
 from __future__ import annotations
 
@@ -38,17 +42,22 @@ class Sample(NamedTuple):
 
     x: Tensor             # [lookback, nodes, features]; batched [B, T, N, F]
     node_present: Tensor  # [nodes] bool: node has an observed month in the window
-    y: Tensor             # [] label, 0.0 where y_mask is False
-    y_mask: Tensor        # [] bool: the label exists
+    y: Tensor             # [] or [targets] label, 0.0 where y_mask is False
+    y_mask: Tensor        # same shape as y, bool: that label exists
     origin: Tensor        # [] int64 position of the origin on the month grid
 
 
 class WindowDataset(Dataset[Sample]):
     """Lookback windows over ``(panel, origin position)`` pairs.
 
-    ``targets`` is aligned to the same month grid as every panel:
-    ``targets[t]`` is the label of origin ``t``, NaN where there is none; a
-    non-finite label is masked. The dataset keeps its own copy of ``targets``.
+    ``targets`` is aligned to the same month grid as every panel, with months
+    on axis 0. It is either ``[months]``, one label per origin, or
+    ``[months, targets]``, one label per origin and target: the forecast-all
+    arm (A-11, PR-12.2) supervises every node, and each node's label can be
+    missing on its own. ``targets[t]`` is the label, or labels, of origin
+    ``t``; NaN means there is none, and any non-finite label is masked. The
+    order of the target axis is the caller's and is not recorded here. The
+    dataset keeps its own copy of ``targets``.
     Every panel must carry the same nodes in the same order, because a batch
     keeps node positions and drops node names.
     Months before the start of the grid are left-padded with zeros and
@@ -65,8 +74,8 @@ class WindowDataset(Dataset[Sample]):
     ) -> None:
         if type(lookback) is not int or lookback < 1:
             raise ValueError("lookback must be a positive integer")
-        if targets.dim() != 1:
-            raise ValueError("targets must be one-dimensional")
+        if targets.dim() not in (1, 2) or 0 in targets.shape:
+            raise ValueError("targets must be [months] or [months, targets], and nonempty")
         if not items:
             raise ValueError("items must be nonempty")
         grid = items[0][0].months

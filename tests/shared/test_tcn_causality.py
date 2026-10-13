@@ -159,7 +159,105 @@ class _CausalWithDropout(nn.Module):
         return self.drop(self.encoder(x))
 
 
+class _CachesItsFirstAnswer(nn.Module):
+    """Leaks from the last step, then replays that answer on every later call."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.cached = None
+
+    def forward(self, x):
+        if self.cached is None:
+            self.cached = x + x[:, -1:]
+        return self.cached
+
+
+class _CountsItsCalls(nn.Module):
+    """Causal, but its output depends on how many times it has been called."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls = 0
+
+    def forward(self, x):
+        self.calls += 1
+        return x + float(self.calls)
+
+
+class _LeaksOnlyInEvaluationMode(nn.Module):
+    def forward(self, x):
+        return x if self.training else x + x[:, -1:]
+
+
+class _LeaksAboveOneHundred(nn.Module):
+    def forward(self, x):
+        return x + torch.relu(x[:, -1:] - 100.0)
+
+
+class _LeaksThroughHeavyDropout(nn.Module):
+    """One future value reaches the past only when dropout happens to keep it."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.drop = nn.Dropout(0.9)
+
+    def forward(self, x):
+        return x + self.drop(x[:, -1:, :1, :1])
+
+
+class _LeaksUnderSomeRandomStatesOnly(nn.Module):
+    """Leaks when a draw from the global generator is high. Seed 0 draws about 0.50, seed 1 about 0.76."""
+
+    def forward(self, x):
+        return x + (torch.rand(()) > 0.7) * x[:, -1:]
+
+
+class _FlipsTheSignOfZero(nn.Module):
+    """Past outputs are zero, with the sign bit taken from a future input."""
+
+    def forward(self, x):
+        return torch.copysign(torch.zeros_like(x), x[:, -1:])
+
+
+class _LeaksIntoAnEarlierStepOnly(nn.Module):
+    """Step 0 reads step 2 whenever step 1 is zero: invisible at t = 0, visible at t = 1."""
+
+    def forward(self, x):
+        out = x.clone()
+        out[:, 0] = out[:, 0] + (x[:, 1] == 0) * x[:, 2]
+        return out
+
+
 class TheCheckCanFailTests(unittest.TestCase):
+    def test_a_module_that_keeps_state_between_calls_gets_no_help_from_it(self):
+        with self.assertRaises(CausalityViolation):
+            assert_no_future_dependence(_CachesItsFirstAnswer(), batch(8))
+        assert_no_future_dependence(_CountsItsCalls(), batch(8))       # causal: must pass
+
+    def test_a_leak_that_exists_only_in_evaluation_mode_is_rejected(self):
+        leaky = _LeaksOnlyInEvaluationMode()
+        self.assertTrue(leaky.training)
+        with self.assertRaises(CausalityViolation):
+            assert_no_future_dependence(leaky, batch(8))
+
+    def test_leaks_that_need_a_large_value_or_a_lucky_mask_are_rejected(self):
+        for leaky in (_LeaksAboveOneHundred(), _LeaksThroughHeavyDropout(),
+                      _LeaksUnderSomeRandomStatesOnly()):
+            with self.subTest(module=type(leaky).__name__), self.assertRaises(CausalityViolation):
+                assert_no_future_dependence(leaky, batch(8))
+
+    def test_a_sign_bit_is_a_leak(self):
+        """-0.0 == 0.0 numerically. The invariant says bit-identical."""
+        with self.assertRaises(CausalityViolation):
+            assert_no_future_dependence(_FlipsTheSignOfZero(), batch(8))
+
+    def test_an_earlier_step_is_rechecked_at_every_later_step(self):
+        x = batch(8)
+        x[:, 1] = 0.0          # the condition holds until step 1 itself is perturbed
+        x[:, 2] = 0.0          # so the baseline for step 0 carries no leak to lose at t = 0
+        with self.assertRaises(CausalityViolation):
+            assert_no_future_dependence(_LeaksIntoAnEarlierStepOnly(), x)
+
     def test_a_leak_that_exists_only_in_training_mode_is_rejected(self):
         with self.assertRaises(CausalityViolation):
             assert_no_future_dependence(_BatchNormOverTime(), batch(20))

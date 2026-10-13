@@ -63,13 +63,20 @@ class ShapeTests(unittest.TestCase):
         self.assertTrue(torch.equal(out[:, :, [4, 3, 2, 1, 0]], swapped))
 
     def test_left_padding_is_zeros(self):
-        """One convolution on an all-zero input: a padded step equals an unpadded one."""
-        torch.manual_seed(0)
+        """With every weight and bias at 0.5 and an input of ones, a padded tap adds nothing.
+
+        Step 0 has one real tap and the last step has three, so their outputs
+        differ by exactly two taps' worth. Replicate padding would make them equal.
+        """
         model = CausalTCN(in_features=6, horizon=6).eval()
         for layer in model.layers:
+            for parameter in layer.parameters():
+                torch.nn.init.constant_(parameter, 0.5)
+            channels = layer.conv.in_channels
             with self.subTest(left_pad=layer.left_pad), torch.no_grad():
-                out = layer(torch.zeros(3, layer.conv.in_channels, 40))
-                self.assertTrue(torch.equal(out[:, :, 0], out[:, :, -1]))
+                out = layer(torch.ones(3, channels, 40))
+                self.assertTrue(torch.all(out[:, :, 0] == 0.5 * channels * 1 + 0.5))
+                self.assertTrue(torch.all(out[:, :, -1] == 0.5 * channels * 3 + 0.5))
 
     def test_output_passes_through_a_relu(self):
         torch.manual_seed(0)

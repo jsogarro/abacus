@@ -93,6 +93,29 @@ class WindowDatasetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             WindowDataset([(panel(), 20), (reordered, 21)], targets(), LOOKBACK)
 
+    def test_origin_is_an_integer_position(self):
+        sample = WindowDataset([(panel(), 20)], targets(), LOOKBACK)[0]
+        self.assertEqual(sample.origin.dtype, torch.int64)
+
+    def test_one_label_per_target_with_its_own_mask(self):
+        """The forecast-all arm supervises every node, and each label can be missing on its own."""
+        labels = torch.stack([targets(), targets() + 1.0, targets() + 2.0], dim=1)   # [months, 3]
+        labels[20, 1] = float("nan")
+        dataset = WindowDataset([(panel(), 20), (panel(), 21)], labels, LOOKBACK)
+        sample = dataset[0]
+        self.assertEqual(tuple(sample.y.shape), (3,))
+        self.assertEqual(sample.y.tolist(), [200.0, 0.0, 202.0])
+        self.assertEqual(sample.y_mask.tolist(), [True, False, True])
+        batch = next(iter(DataLoader(dataset, batch_size=2, shuffle=False)))
+        self.assertEqual(tuple(batch.y.shape), (2, 3))
+        self.assertEqual(tuple(batch.y_mask.shape), (2, 3))
+        self.assertEqual(batch.y_mask.tolist(), [[True, False, True], [True, True, True]])
+
+    def test_a_single_target_stays_a_scalar(self):
+        sample = WindowDataset([(panel(), 20)], targets(), LOOKBACK)[0]
+        self.assertEqual(tuple(sample.y.shape), ())
+        self.assertEqual(tuple(sample.y_mask.shape), ())
+
     def test_missing_label_is_masked_not_invented(self):
         sample = WindowDataset([(panel(), 36)], targets(), LOOKBACK)[0]
         self.assertFalse(bool(sample.y_mask))
@@ -129,7 +152,11 @@ class WindowDatasetTests(unittest.TestCase):
             with self.subTest(origin=origin), self.assertRaises(ValueError):
                 WindowDataset([(panel(), origin)], targets(), LOOKBACK)
         with self.assertRaises(ValueError):
-            WindowDataset([(panel(), 20)], targets().reshape(1, -1), LOOKBACK)
+            WindowDataset([(panel(), 20)], targets().reshape(1, -1), LOOKBACK)     # months on the wrong axis
+        with self.assertRaises(ValueError):
+            WindowDataset([(panel(), 20)], targets().reshape(MONTHS, 1, 1), LOOKBACK)
+        with self.assertRaises(ValueError):
+            WindowDataset([(panel(), 20)], torch.zeros(MONTHS, 0), LOOKBACK)
 
     def test_panels_on_different_month_grids_are_refused(self):
         """Same length, shifted one month: positions would name different months."""
