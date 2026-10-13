@@ -3364,8 +3364,9 @@ print("t341_cache_ok")
 # Every graph in the Phase 3 edge cache becomes one `EdgeIndex`: `edge_index` of
 # shape `[2, E]` with row 0 the source (cause) and row 1 the target (effect), so
 # messages flow from predictor to predicted (D-027, D-041). The store is keyed by
-# arm × h × fold × N and is rebuilt from whatever the cache holds, so a new arm's
-# graphs enter the store on the next run without a change to the builder.
+# arm × h × fold × N. The Phase 3 cache is keyed by fold and horizon and holds
+# one arm, so a later arm's graphs arrive in a cache of their own: build its
+# store with the same function and merge the two, which the arm in the key allows.
 
 # In[ ]:
 
@@ -3454,7 +3455,8 @@ print("edge_index graphs", len(EDGE_INDEX), "digest", edge_index_digest(EDGE_IND
 # the same ragged publication-lag edge a test window does. One exception is
 # deliberate and counted below: under DU-001 a series whose first archived
 # vintage is later than the origin uses its oldest-vintage proxy, so those values
-# carry a later publication date.
+# carry a later publication date, in some cases years after the fold's test year.
+# Invariant 12 is therefore not asserted here for proxied series.
 
 # In[ ]:
 
@@ -3623,5 +3625,6 @@ print("invariant_1 naive random-walk MASE", round(t423_mase, 4), "(band 0.8 to 1
       "training origins scored", len(t423_train_used), "of", len(t423_train),
       "; origins where a late release pushed the walk back", t423_slipped)
 assert 0.8 <= t423_mase <= 1.3
-print("4.2.3 real-data dry run: PASS")
+print("4.2.3 real-data dry run: PASS (Invariants 1, 2 and 3 on fold", T423_FOLD_ID, "at h =", T423_H,
+      "; Invariant 12 holds for non-proxied series only, see the proxy count above)")
 
