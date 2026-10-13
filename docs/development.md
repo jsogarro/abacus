@@ -182,8 +182,33 @@ uploaded as an artifact), then runs `python scripts/run_required_suite.py
 tests/shared notebook/tests tests/tooling` and mypy inside the
 image with the checkout bind-mounted read-write at `/work`. Mypy runs even if
 the required suite fails. Both workflows use `.github/scripts/gate-scope.sh`
-to skip expensive steps when only documentation paths change; each required
-job still reports once. This covers most
+to skip expensive steps when only documentation paths change or the pull
+request is a draft (marking it ready for review re-runs the gate); each
+required job still reports once. A new push to a pull request cancels that
+PR's in-flight run. The CSV job goes one step further: `gate-scope.sh`
+also reports whether any input of the full inventory gate changed (`data/`,
+`src/abacus_core/`, `config/`, `resources/`, `ci/`, the CSV workflow and
+`.github/scripts/`). When none did, the job runs
+`check_csv_quality.py --parity-only`, which still checks notebook/export
+parity but does not replay the data, because the inventory verdict cannot
+differ from the one already required on `main`. The shared-tests job
+likewise skips its expensive steps when every changed path is one it never
+reads (`ci/`, `verification/`, the CSV workflow, the PR
+template, `.gitignore`); the list lives in `gate-scope.sh` as
+`SHARED_UNREAD`, and a new test that reads one of those paths must remove
+it from that list.
+
+The shared-tests job has two tiers. The fast tier (`tests/shared`,
+`notebook/tests`, `tests/tooling`) runs on every non-draft pull request and
+takes a few minutes. The heavy tier (`tests/heavy`) executes the whole
+notebook once, end to end, and runs the 1,000-seed Granger sweeps; it takes
+over an hour. It runs when a pull request changes one of its inputs
+(`HEAVY_INPUTS` in `gate-scope.sh`: the notebook, `src/abacus_core/`,
+`data/`, `config/`, `resources/`, the harness helpers, the image and the
+shared workflow), nightly on `main`, and in the merge queue, but not on a
+push to `main`. A test belongs in `tests/heavy` when it takes minutes and
+what it proves cannot change unless one of those inputs does. Run it locally
+with `python scripts/run_required_suite.py tests/heavy` inside the image. This covers most
 of `verify-local.sh`'s steps 1–2, though it omits step 2's `python -m
 abacus_core.materialize --project-root /work --check` and the
 `IPython`/`ipykernel`/`jupyterlab` import probe, and it runs none of steps

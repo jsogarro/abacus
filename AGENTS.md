@@ -54,6 +54,11 @@ Read this before making changes.
     `python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling`,
     followed by mypy for the shared package and required-suite runner even if
     a suite fails.
+    When a pull request changes the notebook or anything it reads, the same
+    job also runs the heavy tier, `tests/heavy` (one full notebook execution
+    and the 1,000-seed Granger sweeps, over an hour); that tier also runs
+    nightly on `main`. Do not add a test that executes the whole notebook or
+    sweeps many seeds to the three fast suites.
   - **`abacus-csv-quality`** deliberately runs *outside* the project image,
     in a minimal `python -I` environment provisioned from
     `ci/requirements-csv-quality.lock` with `--require-hashes
@@ -144,6 +149,33 @@ Read this before making changes.
 - Squash-merge only — main's ruleset sets `allowed_merge_methods: ["squash"]`
   — and each PR should be one commit (or squash-mergeable into one), so a
   revert is always a single step.
+- **Merge a PR only when its base is `main`. If the base is anything else,
+  stop, say so, and retarget first.** Stacking PRs for review is fine (a child
+  PR based on its parent's branch keeps the diff readable); merging one while
+  it is still stacked is not. Check before every merge:
+
+  ```bash
+  gh pr view <N> --json baseRefName --jq .baseRefName   # must print: main
+  ```
+
+  A stack lands bottom-up, one PR at a time, each into `main`:
+
+  1. Merge the bottom PR (the one already based on `main`).
+  2. Retarget the next one: `gh pr edit <N> --base main`.
+  3. Merge `origin/main` into its branch and push. The squash gave the
+     parent's work a new commit on `main`, so until `main` is merged in, the
+     child's diff still shows the parent's changes. A merge commit is enough;
+     no force-push.
+  4. Wait for both required checks, then squash-merge. Repeat from step 2.
+
+  Nothing else catches this. Main's ruleset and both required checks apply
+  only to PRs whose base is `main`, so a PR into any other branch merges with
+  no checks, by any merge method, and GitHub shows it as `MERGED` either way.
+  If that base branch's own PR has already merged, the content lands on a
+  dead branch and never reaches `main`. This happened on 1 Oct: #130 and #143
+  merged into `harness/` branches that had already been merged away, both
+  showed `MERGED`, and their files were missing from `main` until #155
+  restored them six days later.
 - Main's ruleset sets `required_approving_review_count: 0`: an approval is
   **not** technically required to merge. The repo's stated convention is
   still to request at least one teammate review and merge only after
@@ -171,6 +203,10 @@ Read this before making changes.
 - Renaming either CI job (`abacus-csv-quality`, `abacus-shared-tests`) breaks
   `main`'s required-status-check rule silently — the PR will look green
   right up until merge is blocked because the expected check never reported.
+- Merging a PR whose base is not `main` shows `MERGED` and can land nowhere.
+  No check runs and no rule applies off `main`; if the base branch has
+  already been merged, the content never reaches `main`. Retarget to `main`
+  first — see the stacked-PR rule under Git & PR conventions.
 - New files are invisible to git here: `.gitignore` is deny-all (`*` on line
   4) with everything tracked re-admitted by explicit `!/path` negations
   further down. A new file needs its own negation line (and each parent

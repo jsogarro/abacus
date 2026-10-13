@@ -9,6 +9,8 @@ name: CSV quality
 on:
   pull_request:
     branches: [main]
+    # ready_for_review re-runs the gate when a draft is marked ready.
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
     branches: [main]
   merge_group:
@@ -16,6 +18,12 @@ on:
 
 permissions:
   contents: read
+
+# A new push to a pull request cancels that PR's in-flight run. Runs on main
+# and in the merge queue are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   csv-quality:
@@ -35,6 +43,7 @@ jobs:
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
         run: bash ./.github/scripts/gate-scope.sh >> "$GITHUB_OUTPUT"
       - uses: actions/setup-python@v5
         if: steps.scope.outputs.run == 'true'
@@ -55,7 +64,8 @@ jobs:
           --script "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.py"
           --scratch-root "$RUNNER_TEMP/abacus-csv-gate-tests"
       - name: Offline full CSV inventory gate
-        if: steps.scope.outputs.run == 'true'
+        # Skipped when no inventory input changed; gate-scope.sh lists them.
+        if: steps.scope.outputs.run == 'true' && steps.scope.outputs.inventory == 'true'
         run: >-
           python -I -B "$GITHUB_WORKSPACE/ci/check_csv_quality.py"
           --notebook "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.ipynb"
@@ -63,3 +73,12 @@ jobs:
           --data-root "$GITHUB_WORKSPACE/data"
           --require-derived
           --scratch-root "$RUNNER_TEMP/abacus-csv-gate-data"
+      - name: Notebook and export parity only (no inventory input changed)
+        if: steps.scope.outputs.run == 'true' && steps.scope.outputs.inventory != 'true'
+        run: >-
+          python -I -B "$GITHUB_WORKSPACE/ci/check_csv_quality.py"
+          --notebook "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.ipynb"
+          --script "$GITHUB_WORKSPACE/notebook/Abacus_Unified_STGNN_FINAL.py"
+          --data-root "$GITHUB_WORKSPACE/data"
+          --parity-only
+          --scratch-root "$RUNNER_TEMP/abacus-csv-gate-parity"

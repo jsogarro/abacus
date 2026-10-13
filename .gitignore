@@ -6,6 +6,8 @@
 !/.gitignore
 !/.gitattributes
 !/README.md
+!/LICENSE.txt
+!/CONTRIBUTING.md
 !/AGENTS.md
 !/CLAUDE.md
 !/scripts/
@@ -85,6 +87,8 @@
 !/tests/shared/*.py
 !/tests/shared/**/*.py
 !/tests/shared/test_timing.py
+!/tests/heavy/
+!/tests/heavy/*.py
 !/tests/tooling/
 !/tests/tooling/*.py
 
