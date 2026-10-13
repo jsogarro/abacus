@@ -1,4 +1,8 @@
-"""Task 3.4.1: the Arm 1 Granger-BH estimator against the 2.2.4 synthetic-validation harness (D-035)."""
+"""Task 3.4.1: the Arm 1 Granger-BH estimator against the 2.2.4 synthetic-validation harness (D-035).
+
+The 1,000-seed sweeps live in tests/heavy/test_phase3_granger_sweeps.py, which
+reuses the helpers defined here.
+"""
 import hashlib
 import json
 import math
@@ -77,49 +81,6 @@ class GrangerHarnessTests(unittest.TestCase):
     def test_invariant_5_h1(self):
         sv.assert_invariant_5(self.factory(1)(), SyntheticEconomy())
         print("D-035 gated: h=1 invariant_5 pass", flush=True)
-
-    def test_fdr_controlled_h1(self):
-        report = sv.assert_fdr_controlled(self.factory(1), seeds=GATED_SEEDS, fdr=self.ns["BH_Q"])
-        mean = _finite_unit(report.mean_fdp, "h=1 mean FDP")
-        print(f"D-035 gated: h=1 mean_fdp {mean:.4f} gate 0.10 se {_fdp_se(report):.4f}", flush=True)
-
-    def test_fdr_controlled_h6(self):
-        report = sv.assert_fdr_controlled(self.factory(6), seeds=GATED_SEEDS, fdr=self.ns["BH_Q"])
-        mean = _finite_unit(report.mean_fdp, "h=6 mean FDP")
-        print(f"D-035 gated: h=6 mean_fdp {mean:.4f} gate 0.10 se {_fdp_se(report):.4f}", flush=True)
-
-    def test_global_null_controlled_h1(self):
-        rate = sv.assert_global_null_controlled(self.factory(1), seeds=GATED_SEEDS, fdr=self.ns["BH_Q"])
-        rate = _finite_unit(rate, "h=1 global_null")
-        print(f"D-035 gated: h=1 global_null {rate:.4f} gate 0.075 se {_rate_se(rate):.4f}", flush=True)
-
-    def test_report_ungated_rates(self):
-        rate6 = _finite_unit(
-            sv.global_null_rejection_rate(self.factory(6), seeds=GATED_SEEDS),
-            "h=6 global_null",
-        )
-        print(f"D-035 reported: h=6 global_null {rate6:.4f} gate 0.075 se {_rate_se(rate6):.4f}", flush=True)
-        for horizon in (3, 12):
-            report = sv.estimate_fdr(self.factory(horizon), seeds=GATED_SEEDS)
-            mean = _finite_unit(report.mean_fdp, f"h={horizon} mean FDP")
-            rate = _finite_unit(
-                sv.global_null_rejection_rate(self.factory(horizon), seeds=GATED_SEEDS),
-                f"h={horizon} global_null",
-            )
-            print(
-                f"D-035 reported: h={horizon} mean_fdp {mean:.4f} gate 0.10 se {_fdp_se(report):.4f}",
-                flush=True,
-            )
-            print(
-                f"D-035 reported: h={horizon} global_null {rate:.4f} gate 0.075 se {_rate_se(rate):.4f}",
-                flush=True,
-            )
-        trials = sv.estimate_fdr(self.factory(6), seeds=GATED_SEEDS).trials
-        passed = _finite_unit(
-            float(np.mean([trial.passes() for trial in trials])),
-            "h=6 pass_rate",
-        )
-        print(f"D-035 reported: h=6 pass_rate {passed:.4f} gate none se {_rate_se(passed):.4f}", flush=True)
 
 
 if __name__ == "__main__":

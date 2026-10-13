@@ -13,6 +13,10 @@ on:
     branches: [main]
   merge_group:
     types: [checks_requested]
+  # Nightly run of both tiers on main, including tests/heavy (see gate-scope.sh).
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -67,6 +71,13 @@ jobs:
         run: >-
           docker run --rm -v "$PWD":/work -w /work abacus
           python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling
+      - name: Heavy suite (full notebook execution, 1,000-seed sweeps)
+        # Over an hour. Runs when a pull request changes one of its inputs,
+        # nightly, and in the merge queue; gate-scope.sh decides.
+        if: steps.scope.outputs.run == 'true' && steps.scope.outputs.heavy == 'true'
+        run: >-
+          docker run --rm -v "$PWD":/work -w /work abacus
+          python scripts/run_required_suite.py tests/heavy
       - name: Typecheck the shared package and required-suite runner
         if: (success() || failure()) && steps.scope.outputs.run == 'true'
         run: >-

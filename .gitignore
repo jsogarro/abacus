@@ -85,6 +85,8 @@
 !/tests/shared/*.py
 !/tests/shared/**/*.py
 !/tests/shared/test_timing.py
+!/tests/heavy/
+!/tests/heavy/*.py
 !/tests/tooling/
 !/tests/tooling/*.py
 
@@ -146,7 +148,6 @@ data/derived-v5/*
 !/.github/workflows/
 !/.github/workflows/csv-quality.yml
 !/.github/workflows/shared-tests.yml
-!/.github/workflows/draft-on-open.yml
 !/.github/scripts/
 !/.github/scripts/gate-scope.sh
 !/ci/
