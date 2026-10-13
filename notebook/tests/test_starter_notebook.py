@@ -13,12 +13,19 @@ NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 # Notebook loading must never import the materializer or replay source history.
 # Pure contract helpers (timing, temporal, experiment_contracts) may be imported
 # for the fold audit; acquisition, caching, derivation and materialization
-# modules may not.
+# modules may not. The Phase 4 model subpackage is listed module by module: it
+# builds tensors from frames the notebook already holds and reads no file, so
+# it cannot acquire, cache, derive or materialize anything. A new module is
+# added here by name, never by prefix.
+READ_ONLY_CORE = (
+    "abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts",
+    "abacus_core.model", "abacus_core.model.dataset", "abacus_core.model.edges",
+    "abacus_core.model.invariants", "abacus_core.model.tcn", "abacus_core.model.tensors",
+)
 IMPORT_GUARD = r'''
 import builtins
-READ_ONLY_CORE_MODULES = {
-    "abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts",
-}
+READ_ONLY_CORE_MODULES = set(%r)
+''' % (READ_ONLY_CORE,) + r'''
 original_import = builtins.__import__
 def read_only_import(name, *args, **kwargs):
     if name.startswith("abacus_core") and name not in READ_ONLY_CORE_MODULES:
@@ -83,7 +90,7 @@ class StarterNotebookTest(unittest.TestCase):
         import ast
         import json
 
-        allowed = {"abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts"}
+        allowed = set(READ_ONLY_CORE)
         cells = json.loads(NOTEBOOK.read_text())["cells"]
         imported = set()
         for cell in cells:
