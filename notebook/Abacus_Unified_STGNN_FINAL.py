@@ -3628,3 +3628,46 @@ assert 0.8 <= t423_mase <= 1.3
 print("4.2.3 real-data dry run: PASS (Invariants 1, 2 and 3 on fold", T423_FOLD_ID, "at h =", T423_H,
       "; Invariant 12 holds for non-proxied series only, see the proxy count above)")
 
+
+# ## Phase 4 · Step 4.2 · Task 4.2.4 — R-GAT on the real macro→macro graph
+# 
+# Two relation-specific graph-attention layers on the causal encoder's output, using
+# fold 0's h = 6 Granger graph from the adjacency store. Edges are binary (D-050),
+# attention is normalised within each relation (D-051), and the graph runs on every
+# time step, so it mixes nodes but never months (D-052). This checks shapes,
+# finiteness and Invariant 2 on real tensors. Nothing is fitted.
+
+# In[ ]:
+
+
+# 4.2.4-run R-GAT stack on fold 0's real h = 6 Granger graph
+from abacus_core.model.rgat import RGAT_LAYERS, RGATStack
+
+t424_graph = EDGE_INDEX[EdgeKey("arm1", T423_H, T423_FOLD_ID, len(t312_nodes))]
+torch.manual_seed(T423_SEED)
+t424_rgat = RGATStack(hidden=HIDDEN_WIDTH)
+with torch.no_grad():
+    t424_h0 = t423_encoder(t423_train_batch.x)
+    t424_out = t424_rgat(t424_h0, t424_graph.edge_index, t424_graph.edge_type, t423_train_batch.node_present)
+assert t424_out.h.shape == t424_h0.shape
+assert len(t424_out.attention) == RGAT_LAYERS
+assert bool(torch.isfinite(t424_out.h).all())
+assert all(bool(torch.isfinite(a).all()) for a in t424_out.attention)
+
+
+class T424Composed(torch.nn.Module):
+    """Encoder then R-GAT on the fold's fixed graph, checked as one module."""
+
+    def __init__(self):
+        super().__init__()
+        self.encoder, self.rgat = t423_encoder, t424_rgat
+
+    def forward(self, x):
+        return self.rgat(self.encoder(x), t424_graph.edge_index, t424_graph.edge_type).h
+
+
+assert_no_future_dependence(T424Composed(), t423_train_batch.x)
+t424_cpi_in = int((t424_graph.edge_index[1] == 0).sum())
+print("4.2.4 R-GAT on fold", T423_FOLD_ID, "at h =", T423_H, ": edges", t424_graph.edge_index.shape[1],
+      "; edges into CPI", t424_cpi_in, "; Invariant 2 PASS on encoder -> R-GAT")
+
