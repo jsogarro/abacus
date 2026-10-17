@@ -3641,14 +3641,16 @@ print("4.2.3 real-data dry run: PASS (Invariants 1, 2 and 3 on fold", T423_FOLD_
 
 
 # 4.2.4-run R-GAT stack on fold 0's real h = 6 Granger graph
-from abacus_core.model.rgat import RGAT_LAYERS, RGATStack
+from abacus_core.model.rgat import RGAT_LAYERS, RGATStack, node_present_by_step
 
 t424_graph = EDGE_INDEX[EdgeKey("arm1", T423_H, T423_FOLD_ID, len(t312_nodes))]
 torch.manual_seed(T423_SEED)
 t424_rgat = RGATStack(hidden=HIDDEN_WIDTH)
 with torch.no_grad():
     t424_h0 = t423_encoder(t423_train_batch.x)
-    t424_out = t424_rgat(t424_h0, t424_graph.edge_index, t424_graph.edge_type, t423_train_batch.node_present)
+    t424_present = node_present_by_step(t423_train_batch.x[..., OBSERVED])   # [B, T, N], D-052
+    t424_out = t424_rgat(t424_h0, t424_graph.edge_index, t424_graph.edge_type, t424_present)
+assert torch.equal(t424_present[:, -1], t423_train_batch.node_present)       # D-038 at the origin
 assert t424_out.h.shape == t424_h0.shape
 assert len(t424_out.attention) == RGAT_LAYERS
 assert bool(torch.isfinite(t424_out.h).all())
@@ -3656,14 +3658,15 @@ assert all(bool(torch.isfinite(a).all()) for a in t424_out.attention)
 
 
 class T424Composed(torch.nn.Module):
-    """Encoder then R-GAT on the fold's fixed graph, checked as one module."""
+    """Encoder then R-GAT on the fold's fixed graph, checked as one module; the mask comes from x."""
 
     def __init__(self):
         super().__init__()
         self.encoder, self.rgat = t423_encoder, t424_rgat
 
     def forward(self, x):
-        return self.rgat(self.encoder(x), t424_graph.edge_index, t424_graph.edge_type).h
+        present = node_present_by_step(x[..., OBSERVED])
+        return self.rgat(self.encoder(x), t424_graph.edge_index, t424_graph.edge_type, present).h
 
 
 assert_no_future_dependence(T424Composed(), t423_train_batch.x)

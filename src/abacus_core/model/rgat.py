@@ -5,7 +5,8 @@ attention vectors per relation, attention normalised over a target's in-edges
 within each relation, messages summed across relations plus a root transform
 (D-051). Edges are binary: ``edge_weight`` is not read (D-050). The layer runs
 on every time step with the fold's fixed graph, so it mixes nodes but never
-time steps (D-052). ``torch_geometric`` is not imported (D-041).
+time steps; ``node_present`` is per step and an edge is live only while both
+of its ends are present (D-052). ``torch_geometric`` is not imported (D-041).
 """
 from __future__ import annotations
 
@@ -24,6 +25,14 @@ NUM_RELATIONS = 1 + max(
     RELATION_MACRO_TO_MACRO, RELATION_MACRO_TO_CORPORATE, RELATION_CORPORATE_TO_CORPORATE
 )
 RGAT_LAYERS = 2  # PR-10.5
+
+
+def node_present_by_step(observed: Tensor) -> Tensor:
+    """``[B, T, N]`` observed flags to ``[B, T, N]`` presence: observed at or before each step.
+
+    At the origin step this is D-038's window rule; earlier steps never read later months (D-052).
+    """
+    return observed.bool().cumsum(dim=1) > 0
 
 
 def _check_graph(edge_index: Tensor, edge_type: Tensor, nodes: int, relations: int) -> None:
@@ -73,7 +82,8 @@ class RelationalGraphAttention(nn.Module):
         self.attn_dst = nn.Parameter(torch.empty(num_relations, out_features))
         self.root = nn.Linear(in_features, out_features)
         self.dropout = nn.Dropout(dropout)
-        nn.init.xavier_uniform_(self.weight)
+        for relation_weight in self.weight:
+            nn.init.xavier_uniform_(relation_weight)   # per W_r: the 3-D fans would shrink each one
         nn.init.xavier_uniform_(self.attn_src)
         nn.init.xavier_uniform_(self.attn_dst)
 
@@ -99,10 +109,11 @@ class RelationalGraphAttention(nn.Module):
             self.negative_slope,
         )                                                                 # [M, E]
         if node_present is not None:
-            if tuple(node_present.shape) != (batch, nodes):
-                raise ValueError("node_present must have shape [batch, nodes]")
-            sends = node_present[:, source].repeat_interleave(time, dim=0)   # [M, E]
-            score = score.masked_fill(~sends, float("-inf"))
+            if tuple(node_present.shape) != (batch, time, nodes):
+                raise ValueError("node_present must have shape [batch, time, nodes]")
+            present = node_present.reshape(batch * time, nodes)              # [M, N], batch-major
+            live = present[:, source] & present[:, target]                    # D-038: both ends present
+            score = score.masked_fill(~live, float("-inf"))
         group = target * self.num_relations + edge_type
         attention = _group_softmax(score, group, nodes * self.num_relations)
         weighted = self.dropout(attention).unsqueeze(-1) * message

@@ -7,8 +7,10 @@ from abacus_core.model.edges import RELATION_MACRO_TO_CORPORATE, RELATION_MACRO_
 from abacus_core.model.invariants import assert_no_future_dependence
 from abacus_core.model.rgat import (
     NUM_RELATIONS, RGAT_LAYERS, RelationalGraphAttention, RGATStack, _group_softmax,
+    node_present_by_step,
 )
 from abacus_core.model.tcn import CausalTCN
+from abacus_core.model.tensors import OBSERVED
 
 
 def graph(pairs, relation=RELATION_MACRO_TO_MACRO):
@@ -46,8 +48,8 @@ class LayerTests(unittest.TestCase):
 
     def test_gradients_are_finite_when_every_source_is_absent(self):
         ei, et = graph([(0, 3), (1, 3)])
-        present = torch.ones(2, 6, dtype=torch.bool)
-        present[:, [0, 1]] = False
+        present = torch.ones(2, 4, 6, dtype=torch.bool)
+        present[..., [0, 1]] = False
         x = self.x.clone().requires_grad_(True)
         out, attention = self.layer(x, ei, et, present)
         (out.sum() + attention.sum()).backward()
@@ -64,8 +66,8 @@ class LayerTests(unittest.TestCase):
 
     def test_isolated_and_fully_masked_targets_are_root_only(self):
         ei, et = graph([(0, 3), (1, 3)])
-        present = torch.ones(2, 6, dtype=torch.bool)
-        present[:, [0, 1]] = False                           # every source of node 3 absent
+        present = torch.ones(2, 4, 6, dtype=torch.bool)
+        present[..., [0, 1]] = False                         # every source of node 3 absent
         out, attention = self.layer(self.x, ei, et, present)
         root = self.layer.root(self.x)
         self.assertFalse(bool(torch.isnan(out).any()))
@@ -82,8 +84,8 @@ class LayerTests(unittest.TestCase):
 
     def test_masked_source_sends_nothing(self):
         ei, et = graph([(0, 3), (1, 3)])
-        present = torch.ones(2, 6, dtype=torch.bool)
-        present[1, 1] = False                                # absent in batch item 1 only
+        present = torch.ones(2, 4, 6, dtype=torch.bool)
+        present[1, :, 1] = False                             # absent in batch item 1 only
         base, _ = self.layer(self.x, ei, et, present)
         moved = self.x.clone()
         moved[:, :, 1] += 100.0
@@ -126,11 +128,91 @@ class LayerTests(unittest.TestCase):
     def test_bad_node_present_is_refused(self):
         ei, et = graph([(0, 3)])
         with self.assertRaises(ValueError):
-            self.layer(self.x, ei, et, torch.ones(2, 5, dtype=torch.bool))
+            self.layer(self.x, ei, et, torch.ones(2, 4, 5, dtype=torch.bool))
+        with self.assertRaises(ValueError):                  # the old window-wide [B, N] form
+            self.layer(self.x, ei, et, torch.ones(2, 6, dtype=torch.bool))
+
+    def test_absent_target_receives_nothing(self):
+        # D-038 drops every edge touching an absent node, the target side included.
+        ei, et = graph([(0, 3), (1, 3)])
+        present = torch.ones(2, 4, 6, dtype=torch.bool)
+        present[0, :, 3] = False
+        out, attention = self.layer(self.x, ei, et, present)
+        torch.testing.assert_close(out[0, :, 3], self.layer.root(self.x)[0, :, 3])
+        self.assertTrue(bool((attention[0] == 0).all()))
+        self.assertTrue(bool((attention[1] > 0).all()))
+
+    def test_mask_applies_step_by_step(self):
+        ei, et = graph([(0, 3), (1, 3)])
+        present = torch.ones(2, 4, 6, dtype=torch.bool)
+        present[:, :2, 1] = False                            # node 1 first observed at step 2
+        _, attention = self.layer(self.x, ei, et, present)
+        self.assertTrue(bool((attention[:, :2, 1] == 0).all()))
+        self.assertTrue(bool((attention[:, 2:, 1] > 0).all()))
+
+    def test_presence_by_step_is_cumulative_and_matches_the_window_rule_at_the_origin(self):
+        observed = torch.tensor([[[0, 0], [1, 0], [0, 0]]], dtype=torch.float32)   # [B=1, T=3, N=2]
+        present = node_present_by_step(observed)
+        self.assertEqual(present.tolist(), [[[False, False], [True, False], [True, False]]])
+        self.assertEqual(present[:, -1].tolist(), observed.bool().any(dim=1).tolist())
+
+    def test_each_relation_is_initialised_as_its_own_matrix(self):
+        # Xavier on the 3-D tensor folds the relation axis into the fans and shrinks every W_r.
+        layer = RelationalGraphAttention(16, 16)
+        bound = (6 / (16 + 16)) ** 0.5
+        for r in range(NUM_RELATIONS):
+            with self.subTest(relation=r):
+                peak = float(layer.weight.detach()[r].abs().max())
+                self.assertGreater(peak, 0.9 * bound)
+                self.assertLessEqual(peak, bound)
+
+    def test_receiver_term_changes_attention(self):
+        ei, et = graph([(0, 3), (1, 3)])
+        _, base = self.layer(self.x, ei, et)
+        with torch.no_grad():
+            self.layer.attn_dst.zero_()
+        _, flat = self.layer(self.x, ei, et)
+        self.assertFalse(torch.allclose(base, flat))
+
+    def test_attention_vectors_belong_to_their_relation(self):
+        ei0, et0 = graph([(0, 3), (1, 3)], RELATION_MACRO_TO_MACRO)
+        ei1, et1 = graph([(0, 3), (1, 3)], RELATION_MACRO_TO_CORPORATE)
+        _, base0 = self.layer(self.x, ei0, et0)
+        _, base1 = self.layer(self.x, ei1, et1)
+        with torch.no_grad():
+            self.layer.attn_src[RELATION_MACRO_TO_CORPORATE].mul_(-5.0)
+        _, out0 = self.layer(self.x, ei0, et0)
+        _, out1 = self.layer(self.x, ei1, et1)
+        torch.testing.assert_close(out0, base0)           # relation 0 does not read relation 1's vector
+        self.assertFalse(torch.allclose(out1, base1))     # relation 1 does
+
+    def test_dropout_is_active_in_training_and_off_in_evaluation(self):
+        ei, et = graph([(0, 3), (1, 3), (2, 3)])
+        layer = RelationalGraphAttention(5, 7, dropout=0.5)
+        layer.eval()
+        first, _ = layer(self.x, ei, et)
+        second, _ = layer(self.x, ei, et)
+        torch.testing.assert_close(first, second)
+        layer.train()
+        torch.manual_seed(1)
+        trained, _ = layer(self.x, ei, et)
+        self.assertFalse(torch.allclose(trained[:, :, 3], first[:, :, 3]))
+
+    def test_returned_attention_is_before_dropout(self):
+        # Task 6a.2.5 persists this tensor; it must be the softmax, not the dropped-out copy.
+        ei, et = graph([(0, 3), (1, 3), (2, 3)])
+        layer = RelationalGraphAttention(5, 7, dropout=0.5).train()
+        torch.manual_seed(1)
+        _, attention = layer(self.x, ei, et)
+        torch.testing.assert_close(attention.sum(-1), torch.ones(2, 4))
 
 
 class _Composed(torch.nn.Module):
-    """TCN then R-GAT on a fixed graph, so the Invariant 2 check sees one module."""
+    """TCN then R-GAT on a fixed graph, so the Invariant 2 check sees one module.
+
+    The presence mask is derived from ``x`` inside the module, so perturbing the
+    future also perturbs the mask, as it would in training.
+    """
 
     def __init__(self, edge_index, edge_type):
         super().__init__()
@@ -140,7 +222,8 @@ class _Composed(torch.nn.Module):
         self.register_buffer("edge_type", edge_type)
 
     def forward(self, x):
-        return self.rgat(self.tcn(x), self.edge_index, self.edge_type).h
+        present = node_present_by_step(x[..., OBSERVED])
+        return self.rgat(self.tcn(x), self.edge_index, self.edge_type, present).h
 
 
 class StackTests(unittest.TestCase):
@@ -157,7 +240,35 @@ class StackTests(unittest.TestCase):
     def test_stack_has_no_future_dependence(self):
         torch.manual_seed(0)
         ei, et = graph([(1, 0), (2, 0), (3, 1), (0, 2)])
-        assert_no_future_dependence(_Composed(ei, et), torch.randn(2, 31, 4, 5))
+        x = torch.randn(2, 31, 4, 5)
+        x[..., OBSERVED] = 1.0
+        x[:, :20, 1, OBSERVED] = 0.0                       # node 1 first observed at step 20
+        x[:, :, 3, OBSERVED] = 0.0                         # node 3 never observed in the window
+        assert_no_future_dependence(_Composed(ei, et), x)
+
+    def test_stack_drops_out_each_layer_input(self):
+        torch.manual_seed(0)
+        stack = RGATStack(hidden=8, dropout=0.5)
+        for layer in stack.layers:
+            layer.dropout.p = 0.0                          # leave only the stack's input dropout
+        ei, et = graph([(0, 1), (2, 1)])
+        x = torch.randn(2, 3, 4, 8)
+        evaluated = stack.eval()(x, ei, et).h
+        trained = stack.train()(x, ei, et).h
+        self.assertFalse(torch.allclose(trained, evaluated))
+
+    def test_elu_sits_between_the_layers_and_not_after_the_last(self):
+        torch.manual_seed(0)
+        stack = RGATStack(hidden=8)
+        ei, et = graph([(0, 1), (2, 1)])
+        x = torch.randn(2, 3, 4, 8)
+        seen = []
+        stack.layers[1].register_forward_pre_hook(lambda _m, args: seen.append(args[0]))
+        out = stack(x, ei, et)
+        first, _ = stack.layers[0](x, ei, et)
+        torch.testing.assert_close(seen[0], torch.nn.functional.elu(first))
+        last, _ = stack.layers[1](seen[0], ei, et)
+        torch.testing.assert_close(out.h, last)            # nothing applied after layer 2
 
     def test_unused_relations_get_no_gradient(self):
         torch.manual_seed(0)
