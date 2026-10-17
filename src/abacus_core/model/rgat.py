@@ -9,6 +9,8 @@ time steps (D-052). ``torch_geometric`` is not imported (D-041).
 """
 from __future__ import annotations
 
+from typing import NamedTuple
+
 import torch
 from torch import Tensor, nn
 from torch.nn import functional
@@ -16,10 +18,12 @@ from torch.nn import functional
 from abacus_core.model.edges import (
     RELATION_CORPORATE_TO_CORPORATE, RELATION_MACRO_TO_CORPORATE, RELATION_MACRO_TO_MACRO,
 )
+from abacus_core.model.tcn import HIDDEN_WIDTH
 
 NUM_RELATIONS = 1 + max(
     RELATION_MACRO_TO_MACRO, RELATION_MACRO_TO_CORPORATE, RELATION_CORPORATE_TO_CORPORATE
 )
+RGAT_LAYERS = 2  # PR-10.5
 
 
 def _check_graph(edge_index: Tensor, edge_type: Tensor, nodes: int, relations: int) -> None:
@@ -104,3 +108,42 @@ class RelationalGraphAttention(nn.Module):
         weighted = self.dropout(attention).unsqueeze(-1) * message
         out = self.root(flat).index_add(1, target, weighted)
         return out.reshape(batch, time, nodes, -1), attention.reshape(batch, time, -1)
+
+
+class RGATOutput(NamedTuple):
+    h: Tensor                        # [B, T, N, hidden] node embeddings after both layers (h²)
+    attention: tuple[Tensor, ...]    # one [B, T, E] per layer, retrievable per PR-10.6
+
+
+class RGATStack(nn.Module):
+    """Two R-GAT layers on the encoder output: ELU between them, none after (D-051)."""
+
+    def __init__(
+        self,
+        hidden: int = HIDDEN_WIDTH,
+        *,
+        dropout: float = 0.0,
+        num_relations: int = NUM_RELATIONS,
+    ) -> None:
+        super().__init__()
+        self.layers = nn.ModuleList(
+            RelationalGraphAttention(hidden, hidden, num_relations=num_relations, dropout=dropout)
+            for _ in range(RGAT_LAYERS)
+        )
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        h0: Tensor,
+        edge_index: Tensor,
+        edge_type: Tensor,
+        node_present: Tensor | None = None,
+    ) -> RGATOutput:
+        h = h0
+        attention: list[Tensor] = []
+        for depth, layer in enumerate(self.layers):
+            h, alpha = layer(self.dropout(h), edge_index, edge_type, node_present)
+            attention.append(alpha)
+            if depth < len(self.layers) - 1:
+                h = functional.elu(h)
+        return RGATOutput(h, tuple(attention))

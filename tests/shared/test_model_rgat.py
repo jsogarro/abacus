@@ -4,7 +4,9 @@ import unittest
 import torch
 
 from abacus_core.model.edges import RELATION_MACRO_TO_CORPORATE, RELATION_MACRO_TO_MACRO
-from abacus_core.model.rgat import NUM_RELATIONS, RelationalGraphAttention
+from abacus_core.model.invariants import assert_no_future_dependence
+from abacus_core.model.rgat import RGAT_LAYERS, NUM_RELATIONS, RelationalGraphAttention, RGATStack
+from abacus_core.model.tcn import CausalTCN
 
 
 def graph(pairs, relation=RELATION_MACRO_TO_MACRO):
@@ -97,6 +99,74 @@ class LayerTests(unittest.TestCase):
         ei, et = graph([(0, 3)])
         with self.assertRaises(ValueError):
             self.layer(self.x, ei, et, torch.ones(2, 5, dtype=torch.bool))
+
+
+class _Composed(torch.nn.Module):
+    """TCN then R-GAT on a fixed graph, so the Invariant 2 check sees one module."""
+
+    def __init__(self, edge_index, edge_type):
+        super().__init__()
+        self.tcn = CausalTCN(in_features=5, horizon=6)
+        self.rgat = RGATStack(hidden=16, dropout=0.1)
+        self.register_buffer("edge_index", edge_index)
+        self.register_buffer("edge_type", edge_type)
+
+    def forward(self, x):
+        return self.rgat(self.tcn(x), self.edge_index, self.edge_type).h
+
+
+class StackTests(unittest.TestCase):
+    def test_two_layers_shapes_and_attention_exposed(self):
+        torch.manual_seed(0)
+        stack = RGATStack(hidden=16)
+        ei, et = graph([(0, 3), (1, 3), (3, 0)])
+        out = stack(torch.randn(2, 4, 6, 16), ei, et)
+        self.assertEqual(RGAT_LAYERS, 2)
+        self.assertEqual(len(stack.layers), 2)
+        self.assertEqual(tuple(out.h.shape), (2, 4, 6, 16))
+        self.assertEqual([tuple(a.shape) for a in out.attention], [(2, 4, 3), (2, 4, 3)])
+
+    def test_stack_has_no_future_dependence(self):
+        torch.manual_seed(0)
+        ei, et = graph([(1, 0), (2, 0), (3, 1), (0, 2)])
+        assert_no_future_dependence(_Composed(ei, et), torch.randn(2, 31, 4, 5))
+
+    def test_unused_relations_get_no_gradient(self):
+        torch.manual_seed(0)
+        stack = RGATStack(hidden=8)
+        ei, et = graph([(0, 1), (2, 1)])
+        stack(torch.randn(2, 3, 4, 8), ei, et).h.sum().backward()
+        for layer in stack.layers:
+            self.assertGreater(float(layer.weight.grad[RELATION_MACRO_TO_MACRO].abs().sum()), 0.0)
+            self.assertEqual(float(layer.weight.grad[1:].abs().sum()), 0.0)
+
+    def test_macro_to_macro_pathway_learns_the_true_edge(self):
+        """Acceptance (only macro to macro is testable at V1): the target copies source 0, not source 1."""
+        torch.manual_seed(0)
+        stack = RGATStack(hidden=8)
+        readout = torch.nn.Linear(8, 1)
+        ei, et = graph([(0, 3), (1, 3)])
+        optimiser = torch.optim.Adam([*stack.parameters(), *readout.parameters()], lr=0.02)
+
+        def sample(n):
+            # Attention is content-based, so iid nodes are indistinguishable: feature 7 marks
+            # node 0, standing in for the node-specific signal a real encoder output carries.
+            x = torch.randn(n, 1, 4, 8)
+            x[..., 7] = 0.0
+            x[:, :, 0, 7] = 1.0
+            return x
+
+        for _ in range(400):
+            x = sample(64)
+            y = x[:, 0, 0, 0]                                      # node 3's label is node 0's feature 0
+            optimiser.zero_grad()
+            loss = torch.nn.functional.mse_loss(readout(stack(x, ei, et).h[:, 0, 3]).squeeze(-1), y)
+            loss.backward()
+            optimiser.step()
+        self.assertLess(loss.item(), 0.05)
+        attention = stack(sample(256), ei, et).attention
+        # The signal may route through either layer; whichever carries it must suppress edge 1 to 3.
+        self.assertGreater(max(float(a[..., 0].mean()) for a in attention), 0.8)
 
 
 if __name__ == "__main__":
