@@ -5,7 +5,9 @@ import torch
 
 from abacus_core.model.edges import RELATION_MACRO_TO_CORPORATE, RELATION_MACRO_TO_MACRO
 from abacus_core.model.invariants import assert_no_future_dependence
-from abacus_core.model.rgat import RGAT_LAYERS, NUM_RELATIONS, RelationalGraphAttention, RGATStack
+from abacus_core.model.rgat import (
+    NUM_RELATIONS, RGAT_LAYERS, RelationalGraphAttention, RGATStack, _group_softmax,
+)
 from abacus_core.model.tcn import CausalTCN
 
 
@@ -33,6 +35,32 @@ class LayerTests(unittest.TestCase):
         _, attention = self.layer(self.x, ei, et)
         torch.testing.assert_close(attention[..., :3].sum(-1), torch.ones(2, 4))
         torch.testing.assert_close(attention[..., 3], torch.ones(2, 4))
+
+    def test_attention_is_normalised_within_each_relation(self):
+        # WIRGAT, not ARGAT (D-051): edges of two relations into one target form two groups.
+        ei0, et0 = graph([(0, 3), (1, 3)], RELATION_MACRO_TO_MACRO)
+        ei1, et1 = graph([(2, 3), (4, 3), (5, 3)], RELATION_MACRO_TO_CORPORATE)
+        _, attention = self.layer(self.x, torch.cat([ei0, ei1], 1), torch.cat([et0, et1]))
+        torch.testing.assert_close(attention[..., :2].sum(-1), torch.ones(2, 4))
+        torch.testing.assert_close(attention[..., 2:].sum(-1), torch.ones(2, 4))
+
+    def test_gradients_are_finite_when_every_source_is_absent(self):
+        ei, et = graph([(0, 3), (1, 3)])
+        present = torch.ones(2, 6, dtype=torch.bool)
+        present[:, [0, 1]] = False
+        x = self.x.clone().requires_grad_(True)
+        out, attention = self.layer(x, ei, et, present)
+        (out.sum() + attention.sum()).backward()
+        self.assertTrue(bool(torch.isfinite(x.grad).all()))
+        for name, parameter in self.layer.named_parameters():
+            with self.subTest(parameter=name):
+                self.assertTrue(bool(torch.isfinite(parameter.grad).all()))
+
+    def test_softmax_buffers_follow_the_input_device(self):
+        # CI has no GPU; the meta device stands in for "not the CPU" (a CUDA input on CPU buffers raises).
+        score = torch.zeros(3, 4, device="meta")
+        group = torch.tensor([0, 0, 1, 1], device="meta")
+        self.assertEqual(_group_softmax(score, group, 2).device.type, "meta")
 
     def test_isolated_and_fully_masked_targets_are_root_only(self):
         ei, et = graph([(0, 3), (1, 3)])
@@ -166,7 +194,7 @@ class StackTests(unittest.TestCase):
         self.assertLess(loss.item(), 0.05)
         attention = stack(sample(256), ei, et).attention
         # The signal may route through either layer; whichever carries it must suppress edge 1 to 3.
-        self.assertGreater(max(float(a[..., 0].mean()) for a in attention), 0.8)
+        self.assertGreater(max(a[..., 0].mean().item() for a in attention), 0.8)
 
 
 if __name__ == "__main__":

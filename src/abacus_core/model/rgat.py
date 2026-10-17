@@ -44,7 +44,7 @@ def _group_softmax(score: Tensor, group: Tensor, groups: int) -> Tensor:
     are all ``-inf`` gets all zeros rather than NaN.
     """
     index = group.expand_as(score)
-    peak = torch.full((score.shape[0], groups), float("-inf"), dtype=score.dtype)
+    peak = torch.full((score.shape[0], groups), float("-inf"), dtype=score.dtype, device=score.device)
     peak = peak.scatter_reduce(1, index, score, reduce="amax", include_self=True)
     peak = torch.where(torch.isinf(peak), torch.zeros_like(peak), peak)
     weight = torch.exp(score - peak.gather(1, index))
