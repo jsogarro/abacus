@@ -2186,10 +2186,31 @@ feature tensor the encoder reads.
   4.2.3) call this same function.
 - `class CausalityViolation(AssertionError)`.
 
+### model/rgat.py — Task 4.2.4
+
+- `NUM_RELATIONS = 3` (the three relation slots in `edges.py`) and
+  `RGAT_LAYERS = 2` (PR-10.5).
+- `class RelationalGraphAttention(nn.Module)`: one relation-specific
+  graph-attention layer in WIRGAT form (D-051). `forward(x, edge_index,
+  edge_type, node_present=None)` maps `[batch, time, nodes, features]` to
+  `[batch, time, nodes, out]` and returns the attention `[batch, time, E]`
+  with it. Attention sums to one over a target's in-edges within each
+  relation; a root transform keeps a node with no live in-edges finite.
+  `edge_weight` is not read (D-050). An absent source (`node_present` False)
+  sends nothing (D-052). It raises `ValueError` for a malformed graph, a node
+  index outside the node axis, or a relation id outside the slots.
+- `class RGATOutput(NamedTuple)`: `h` (`[batch, time, nodes, hidden]`, the
+  node embeddings after both layers) and `attention` (one `[batch, time, E]`
+  per layer, PR-10.6).
+- `class RGATStack(nn.Module)`: two layers, ELU between them, dropout on
+  each layer's input. `forward(h0, edge_index, edge_type, node_present=None)
+  -> RGATOutput`. It mixes nodes, never time steps, so the encoder-then-R-GAT
+  stack passes Invariant 2 (D-052).
+
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
-(17), `test_model_tcn.py` (10), `test_model_edges.py` (11) and `test_tcn_causality.py` (16). The last is the
+(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (13) and `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do
