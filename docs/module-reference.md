@@ -2209,8 +2209,9 @@ feature tensor the encoder reads.
   index outside the node axis, a relation id outside the slots, a graph
   that is not int32 or int64, or a `node_present` that is not bool or has
   the wrong shape. It projects each node once per relation and then
-  gathers per edge, so memory grows with the node count rather than with
-  edges times features.
+  gathers per edge, so no per-edge weight matrix is built. Projection
+  storage grows with nodes times relations; the gathered messages still
+  take storage proportional to edges times output width.
 - `class RGATOutput(NamedTuple)`: `h` (`[batch, time, nodes, hidden]`, the
   node embeddings after both layers), `attention` (one `[batch, time, E]`
   per layer) and `embeddings` (every layer's node embeddings: h¹ after the

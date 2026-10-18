@@ -106,7 +106,7 @@ class RelationalGraphAttention(nn.Module):
         _check_graph(edge_index, edge_type, nodes, self.num_relations)
         source, target = edge_index[0], edge_index[1]
         flat = x.reshape(batch * time, nodes, features)                  # [M, N, F], batch-major
-        # Project each node once per relation, then gather per edge: memory grows with N, not E x F.
+        # Project each node once per relation, then gather per edge; messages are still [M, E, O].
         projected = torch.einsum("mnf,rfo->mrno", flat, self.weight)      # [M, R, N, O]
         sends = (projected * self.attn_src[:, None, :]).sum(-1)           # [M, R, N]
         receives = (projected * self.attn_dst[:, None, :]).sum(-1)
