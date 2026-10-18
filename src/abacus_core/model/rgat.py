@@ -50,8 +50,10 @@ def _group_softmax(score: Tensor, group: Tensor, groups: int) -> Tensor:
     """Softmax of ``score`` [M, E] within each group id in ``group`` [E].
 
     Entries at ``-inf`` (masked sources) get weight 0; a group whose entries
-    are all ``-inf`` gets all zeros rather than NaN.
+    are all ``-inf`` gets all zeros rather than NaN. A ``+inf`` score is
+    clamped to the largest finite value, so it takes its group instead of NaN.
     """
+    score = score.clamp(max=torch.finfo(score.dtype).max)
     index = group.expand_as(score)
     peak = torch.full((score.shape[0], groups), float("-inf"), dtype=score.dtype, device=score.device)
     peak = peak.scatter_reduce(1, index, score, reduce="amax", include_self=True)
@@ -59,7 +61,9 @@ def _group_softmax(score: Tensor, group: Tensor, groups: int) -> Tensor:
     weight = torch.exp(score - peak.gather(1, index))
     total = torch.zeros_like(peak).scatter_add(1, index, weight)
     denominator = total.gather(1, index)
-    return torch.where(denominator > 0, weight / denominator.clamp_min(1e-30), torch.zeros_like(weight))
+    # A live group's peak contributes exp(0) = 1, so its denominator is >= 1; clamping at 1
+    # changes nothing there and keeps an empty group's unused branch finite in any dtype.
+    return torch.where(denominator > 0, weight / denominator.clamp_min(1.0), torch.zeros_like(weight))
 
 
 class RelationalGraphAttention(nn.Module):
@@ -124,6 +128,7 @@ class RelationalGraphAttention(nn.Module):
 class RGATOutput(NamedTuple):
     h: Tensor                        # [B, T, N, hidden] node embeddings after both layers (h²)
     attention: tuple[Tensor, ...]    # one [B, T, E] per layer, retrievable per PR-10.6
+    embeddings: tuple[Tensor, ...]   # every layer's node embeddings (h¹ after the ELU, then h²), PR-10.6
 
 
 class RGATStack(nn.Module):
@@ -152,9 +157,11 @@ class RGATStack(nn.Module):
     ) -> RGATOutput:
         h = h0
         attention: list[Tensor] = []
+        embeddings: list[Tensor] = []
         for depth, layer in enumerate(self.layers):
             h, alpha = layer(self.dropout(h), edge_index, edge_type, node_present)
             attention.append(alpha)
             if depth < len(self.layers) - 1:
                 h = functional.elu(h)
-        return RGATOutput(h, tuple(attention))
+            embeddings.append(h)
+        return RGATOutput(h, tuple(attention), tuple(embeddings))

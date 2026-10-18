@@ -2209,8 +2209,9 @@ feature tensor the encoder reads.
   index outside the node axis, a relation id outside the slots, or a
   `node_present` of the wrong shape.
 - `class RGATOutput(NamedTuple)`: `h` (`[batch, time, nodes, hidden]`, the
-  node embeddings after both layers) and `attention` (one `[batch, time, E]`
-  per layer, PR-10.6).
+  node embeddings after both layers), `attention` (one `[batch, time, E]`
+  per layer) and `embeddings` (every layer's node embeddings: h¹ after the
+  ELU, then h², which is `h`). Both are retrievable per PR-10.6.
 - `class RGATStack(nn.Module)`: two layers, ELU between them, dropout on
   each layer's input. Its one `dropout` value also sets each layer's
   attention dropout, so it acts twice per layer (D-051). `forward(h0, edge_index, edge_type, node_present=None)
@@ -2220,7 +2221,7 @@ feature tensor the encoder reads.
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
-(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (26) and `test_tcn_causality.py` (16). The last is the
+(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (29) and `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do

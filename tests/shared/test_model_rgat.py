@@ -132,6 +132,15 @@ class LayerTests(unittest.TestCase):
         with self.assertRaises(ValueError):                  # the old window-wide [B, N] form
             self.layer(self.x, ei, et, torch.ones(2, 6, dtype=torch.bool))
 
+    def test_a_positive_infinite_score_takes_the_whole_group(self):
+        weight = _group_softmax(torch.tensor([[float("inf"), 0.0, float("-inf")]]), torch.tensor([0, 0, 0]), 1)
+        torch.testing.assert_close(weight, torch.tensor([[1.0, 0.0, 0.0]]))
+
+    def test_half_precision_gradients_are_finite_when_a_group_is_empty(self):
+        score = torch.tensor([[float("-inf"), float("-inf"), 0.5]], dtype=torch.float16, requires_grad=True)
+        _group_softmax(score, torch.tensor([0, 0, 1]), 2).sum().backward()
+        self.assertTrue(bool(torch.isfinite(score.grad).all()))
+
     def test_absent_target_receives_nothing(self):
         # D-038 drops every edge touching an absent node, the target side included.
         ei, et = graph([(0, 3), (1, 3)])
@@ -245,6 +254,18 @@ class StackTests(unittest.TestCase):
         x[:, :20, 1, OBSERVED] = 0.0                       # node 1 first observed at step 20
         x[:, :, 3, OBSERVED] = 0.0                         # node 3 never observed in the window
         assert_no_future_dependence(_Composed(ei, et), x)
+
+    def test_every_layer_embedding_is_exposed(self):
+        # PR-10.6: node embeddings are retrievable, h1 (after the ELU) as well as h2.
+        torch.manual_seed(0)
+        stack = RGATStack(hidden=8).eval()
+        ei, et = graph([(0, 1), (2, 1)])
+        x = torch.randn(2, 3, 4, 8)
+        out = stack(x, ei, et)
+        self.assertEqual(len(out.embeddings), RGAT_LAYERS)
+        first, _ = stack.layers[0](x, ei, et)
+        torch.testing.assert_close(out.embeddings[0], torch.nn.functional.elu(first))
+        self.assertIs(out.embeddings[-1], out.h)
 
     def test_stack_drops_out_each_layer_input(self):
         torch.manual_seed(0)
