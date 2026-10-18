@@ -141,6 +141,54 @@ class LayerTests(unittest.TestCase):
         _group_softmax(score, torch.tensor([0, 0, 1]), 2).sum().backward()
         self.assertTrue(bool(torch.isfinite(score.grad).all()))
 
+    def test_wrong_dtypes_are_refused_with_a_clear_error(self):
+        ei, et = graph([(0, 3), (1, 3)])
+        present = torch.ones(2, 4, 6, dtype=torch.bool)
+        for args in (
+            (ei.float(), et, None),                        # float node indices
+            (ei, et.float(), None),                        # float relation ids
+            (ei, et, present.to(torch.uint8)),             # 0/1 mask that is not bool
+            (ei, et, present.float()),
+        ):
+            with self.subTest(dtypes=[None if a is None else a.dtype for a in args]):
+                with self.assertRaises(ValueError):
+                    self.layer(self.x, *args)
+
+    def test_matches_a_per_edge_reference(self):
+        # The layer written out edge by edge, as WIRGAT states it, with the root term added.
+        torch.manual_seed(3)
+        layer = RelationalGraphAttention(5, 7)
+        ei0, et0 = graph([(0, 3), (1, 3), (2, 4), (3, 4)], RELATION_MACRO_TO_MACRO)
+        ei1, et1 = graph([(5, 3), (0, 4)], RELATION_MACRO_TO_CORPORATE)
+        ei, et = torch.cat([ei0, ei1], 1), torch.cat([et0, et1])
+        present = torch.ones(2, 4, 6, dtype=torch.bool)
+        present[0, :2, 1] = False
+        out, attention = layer(self.x, ei, et, present)
+        with torch.no_grad():
+            expected = layer.root(self.x).clone()
+            expected_attention = torch.zeros_like(attention)
+            for b in range(2):
+                for t in range(4):
+                    for target in range(6):
+                        for r in range(NUM_RELATIONS):
+                            edges = [e for e in range(ei.shape[1])
+                                     if int(ei[1, e]) == target and int(et[e]) == r
+                                     and present[b, t, ei[0, e]] and present[b, t, target]]
+                            if not edges:
+                                continue
+                            w = layer.weight[r]
+                            h_target = self.x[b, t, target] @ w
+                            scores = torch.stack([
+                                torch.nn.functional.leaky_relu(
+                                    (self.x[b, t, ei[0, e]] @ w) @ layer.attn_src[r] + h_target @ layer.attn_dst[r], 0.2)
+                                for e in edges])
+                            alpha = torch.softmax(scores, 0)
+                            for a, e in zip(alpha, edges):
+                                expected[b, t, target] += a * (self.x[b, t, ei[0, e]] @ w)
+                                expected_attention[b, t, e] = a
+        torch.testing.assert_close(out, expected)
+        torch.testing.assert_close(attention, expected_attention)
+
     def test_absent_target_receives_nothing(self):
         # D-038 drops every edge touching an absent node, the target side included.
         ei, et = graph([(0, 3), (1, 3)])

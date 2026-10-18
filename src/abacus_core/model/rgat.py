@@ -36,6 +36,8 @@ def node_present_by_step(observed: Tensor) -> Tensor:
 
 
 def _check_graph(edge_index: Tensor, edge_type: Tensor, nodes: int, relations: int) -> None:
+    if edge_index.dtype not in (torch.int32, torch.int64) or edge_type.dtype not in (torch.int32, torch.int64):
+        raise ValueError("edge_index and edge_type must be integer tensors (int32 or int64)")
     if edge_index.dim() != 2 or edge_index.shape[0] != 2:
         raise ValueError("edge_index must have shape [2, E]")
     if tuple(edge_type.shape) != (edge_index.shape[1],):
@@ -104,15 +106,17 @@ class RelationalGraphAttention(nn.Module):
         _check_graph(edge_index, edge_type, nodes, self.num_relations)
         source, target = edge_index[0], edge_index[1]
         flat = x.reshape(batch * time, nodes, features)                  # [M, N, F], batch-major
-        weight = self.weight[edge_type]                                   # [E, F, O]
-        message = torch.einsum("mef,efo->meo", flat[:, source], weight)   # [M, E, O]
-        receiver = torch.einsum("mef,efo->meo", flat[:, target], weight)
+        # Project each node once per relation, then gather per edge: memory grows with N, not E x F.
+        projected = torch.einsum("mnf,rfo->mrno", flat, self.weight)      # [M, R, N, O]
+        sends = (projected * self.attn_src[:, None, :]).sum(-1)           # [M, R, N]
+        receives = (projected * self.attn_dst[:, None, :]).sum(-1)
+        message = projected[:, edge_type, source]                         # [M, E, O]
         score = functional.leaky_relu(
-            (message * self.attn_src[edge_type]).sum(-1)
-            + (receiver * self.attn_dst[edge_type]).sum(-1),
-            self.negative_slope,
+            sends[:, edge_type, source] + receives[:, edge_type, target], self.negative_slope
         )                                                                 # [M, E]
         if node_present is not None:
+            if node_present.dtype != torch.bool:
+                raise ValueError("node_present must be a bool tensor")
             if tuple(node_present.shape) != (batch, time, nodes):
                 raise ValueError("node_present must have shape [batch, time, nodes]")
             present = node_present.reshape(batch * time, nodes)              # [M, N], batch-major
