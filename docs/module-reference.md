@@ -2096,6 +2096,90 @@ this module stays data-only.
 `tests/shared/test_diagnostics.py` (12 test functions) is the only test file
 that imports `abacus_core.diagnostics`.
 
+## src/abacus_core/model/
+
+The Phase 4 model subpackage. It is a subpackage on purpose (D-036):
+`materialize._source_digest` hashes the top-level `abacus_core/*.py` files
+only, so nothing here can stale the `data/derived-v5` manifests. Every module
+imports `torch` and none imports `torch_geometric`, which ships no type
+information and would fail the package's strict mypy gate.
+
+### model/tensors.py — Task 4.1.2
+
+Turns one as-of history (months × nodes, already transformed) into the
+feature tensor the encoder reads.
+
+- `FEATURE_NAMES = ("value", "observed", "sin_1", "cos_1", "sin_2",
+  "cos_2")`, with `VALUE = 0` and `OBSERVED = 1` as the index constants
+  (D-037).
+- `fourier2(months: pd.PeriodIndex) -> NDArray[np.float64]`: the Fourier-2
+  calendar terms, shape `[time, 4]`.
+- `class NodeScaler`: frozen dataclass, one `mean` and one `scale` per node.
+- `fit_node_scaler(frame, node_ids, fit_positions) -> NodeScaler`: fits on the
+  listed row positions only; an unobserved or constant node gets mean 0 and
+  scale 1.
+- `class PanelTensor`: frozen dataclass with `features` (`[time, nodes, 6]`,
+  float32, finite), `months` and `node_ids`.
+- `build_panel_tensor(frame, node_ids, seasonal_nodes, scaler) ->
+  PanelTensor`: an unobserved month becomes `value = 0`, `observed = 0`;
+  nothing is filled from data.
+- `class PanelError(ValueError)`: raised for a non-monthly or gapped index,
+  infinite values, unknown nodes, or a scaler fitted for a different node
+  order.
+
+### model/dataset.py — Task 4.1.1
+
+- `class Sample(NamedTuple)`: `x` (`[lookback, nodes, features]`),
+  `node_present` (`[nodes]` bool), `y` and `y_mask` (scalar, or `[targets]`
+  when the dataset was given `[months, targets]` labels, D-049), `origin`. The default
+  collate stacks samples into a batched `Sample` whose `x` is the 4D tensor
+  `[batch, time, nodes, features]`.
+- `class WindowDataset(Dataset[Sample])`: built from `(panel, origin
+  position)` pairs, a `targets` tensor on the same month grid, and a
+  `lookback`. A window ends at its origin and never reaches past it; months
+  before the grid are left-padded as unobserved; a node with no observed
+  month in the window is absent (D-038); a missing label is masked, not
+  invented, and a non-finite label is masked too. Each sample names its own
+  panel, so every origin, training or test, carries the panel built from the
+  history as known at that origin (PR-3.3, PR-19.12, D-044). All panels must
+  share one month grid and one node order, and the dataset keeps its own copy
+  of the targets.
+
+### model/tcn.py — Task 4.2.1
+
+- `KERNEL_SIZE = 3`, `HIDDEN_WIDTH = 16`, `RECEPTIVE_FIELD_CAP = 36`.
+- `DILATIONS_BY_HORIZON` and `RECEPTIVE_FIELD_BAND`: the pre-registered
+  dilation set and receptive-field band per horizon (PR-10.4, D-039).
+- `receptive_field(kernel_size, dilations) -> int` and
+  `dilations_for_horizon(horizon) -> tuple[int, ...]`.
+- `class CausalTCN(nn.Module)`: one encoder shared across nodes, `[batch,
+  time, nodes, features]` to `[batch, time, nodes, hidden]`. Every
+  convolution pads on the left only, by `(kernel - 1) * dilation`. The
+  constructor refuses a horizon off the ladder or a receptive field outside
+  its band.
+
+### model/invariants.py — Task 4.2.2
+
+- `assert_no_future_dependence(module, x, *, seed=0)`: Invariant 2
+  (PR-19.2). For every step `t` it replaces all inputs after `t` with noise
+  and requires the outputs up to `t` to be bit-identical. It checks both
+  evaluation and training mode, `RANDOM_STATES` (4) random states per mode
+  and `PERTURBATION_SCALES` (1, 10, 1000) at every step, runs each forward
+  pass on a fresh copy of the module, and compares bits, not values. It is a
+  test, not a proof (D-045). It has no side effects on the caller's module or
+  random stream. The standing CI check and the real-data dry run (Task
+  4.2.3) call this same function.
+- `class CausalityViolation(AssertionError)`.
+
+### Tests
+
+`tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
+(17), `test_model_tcn.py` (10) and `test_tcn_causality.py` (16). The last is the
+Invariant 2 standing check: it sits in `tests/shared`, so the required
+`abacus-shared-tests` job runs it on every pull request to `main`. Its
+`TheCheckCanFailTests` class runs the same assertion against encoders that do
+look ahead and requires each to be rejected.
+
 ---
 
 # Notebook compatibility modules
