@@ -2158,6 +2158,21 @@ feature tensor the encoder reads.
   constructor refuses a horizon off the ladder or a receptive field outside
   its band.
 
+### model/edges.py — Task 4.1.3
+
+- `RELATION_MACRO_TO_MACRO = 0`, with `RELATION_MACRO_TO_CORPORATE = 1` and
+  `RELATION_CORPORATE_TO_CORPORATE = 2` reserved.
+- `class EdgeKey(NamedTuple)`: `arm, horizon, fold_id, n_nodes`.
+- `class EdgeIndex`: frozen dataclass with `key`, `node_ids`, `edge_index`
+  (`[2, E]` int64, row 0 source, row 1 target), `edge_type` (`[E]` int64) and
+  `edge_weight` (`[E]` float32). `E` may be zero.
+- `build_edge_index(edgeset, node_ids, *, weights=None, present=None,
+  relation=0) -> EdgeIndex`: sorts edges by position so the result does not
+  depend on the order the `EdgeSet` listed them in, drops edges touching an
+  absent node, and raises `ContractViolation` for an endpoint outside
+  `node_ids`, a duplicate edge, an `EdgeSet` with no horizon, a missing
+  weight, or a weight that is not finite and non-negative as float32 (D-041).
+
 ### model/invariants.py — Task 4.2.2
 
 - `assert_no_future_dependence(module, x, *, seed=0)`: Invariant 2
@@ -2174,7 +2189,7 @@ feature tensor the encoder reads.
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
-(17), `test_model_tcn.py` (10) and `test_tcn_causality.py` (16). The last is the
+(17), `test_model_tcn.py` (10), `test_model_edges.py` (11) and `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do

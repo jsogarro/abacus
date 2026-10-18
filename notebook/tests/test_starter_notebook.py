@@ -13,17 +13,77 @@ NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 # Notebook loading must never import the materializer or replay source history.
 # Pure contract helpers (timing, temporal, experiment_contracts) may be imported
 # for the fold audit; acquisition, caching, derivation and materialization
-# modules may not.
+# modules may not. The Phase 4 model subpackage is listed module by module: it
+# builds tensors from frames the notebook already holds and reads no file, so
+# it cannot acquire, cache, derive or materialize anything. A new module is
+# added here by name, never by prefix.
+READ_ONLY_CORE = (
+    "abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts",
+    "abacus_core.model", "abacus_core.model.dataset", "abacus_core.model.edges",
+    "abacus_core.model.invariants", "abacus_core.model.tcn", "abacus_core.model.tensors",
+)
+CORE_SOURCE = ROOT / "src"
+
+
+def is_core_module(name):
+    """Whether a dotted name is an abacus_core module or package on disk."""
+    path = CORE_SOURCE.joinpath(*name.split("."))
+    return path.with_suffix(".py").is_file() or (path / "__init__.py").is_file()
+
+
+def forbidden_core_imports(source):
+    """Every abacus_core module a piece of code imports that is not on the list.
+
+    Names are exact. `import abacus_core.x` imports the module abacus_core.x,
+    and `from abacus_core.pkg import x` imports abacus_core.pkg.x as well when
+    x is itself a module, so each has to be on the list in its own right; an
+    allowed parent package does not admit its submodules.
+    """
+    import ast
+
+    imported = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            imported.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
+            imported.add(node.module)
+            imported.update(
+                f"{node.module}.{alias.name}" for alias in node.names
+                if is_core_module(f"{node.module}.{alias.name}")
+            )
+    core = {name for name in imported if name == "abacus_core" or name.startswith("abacus_core.")}
+    return sorted(core - set(READ_ONLY_CORE))
+
+
+# What the guard does not do: it does not follow the imports an allowed
+# module makes for itself. Each listed module was read when it was added; the
+# model modules import torch, numpy, pandas and experiment_contracts only.
 IMPORT_GUARD = r'''
 import builtins
-READ_ONLY_CORE_MODULES = {
-    "abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts",
-}
+import os
+READ_ONLY_CORE_MODULES = set(%r)
+''' % (READ_ONLY_CORE,) + r'''
 original_import = builtins.__import__
-def read_only_import(name, *args, **kwargs):
-    if name.startswith("abacus_core") and name not in READ_ONLY_CORE_MODULES:
-        raise AssertionError("The notebook must only read its materialized CSV")
-    return original_import(name, *args, **kwargs)
+def is_module(name):
+    # Looked up on disk under the parent package, which is already allowed.
+    # importlib.util.find_spec would import through this same hook and recurse.
+    parent_name, _, leaf = name.rpartition(".")
+    parent = original_import(parent_name, None, None, ("__name__",), 0)
+    return any(
+        os.path.isfile(os.path.join(folder, leaf + ".py"))
+        or os.path.isfile(os.path.join(folder, leaf, "__init__.py"))
+        for folder in getattr(parent, "__path__", ())
+    )
+def read_only_import(name, globals=None, locals=None, fromlist=(), level=0):
+    if level == 0 and (name == "abacus_core" or name.startswith("abacus_core.")):
+        # `from abacus_core import derived` arrives here as abacus_core with a
+        # fromlist; the submodule is then loaded without another call, so it
+        # has to be checked now.
+        wanted = [name] + [name + "." + item for item in (fromlist or ())
+                           if name in READ_ONLY_CORE_MODULES and is_module(name + "." + item)]
+        if any(module not in READ_ONLY_CORE_MODULES for module in wanted):
+            raise AssertionError("The notebook must only read its materialized CSV")
+    return original_import(name, globals, locals, fromlist, level)
 builtins.__import__ = read_only_import
 '''
 
@@ -76,31 +136,55 @@ class StarterNotebookTest(unittest.TestCase):
         self.assertIn("Source level channels: 33", result.stdout)
         self.assertIn("master_features_source-preview-v5-monthly-native-level-v1.csv", result.stdout)
 
+    def test_the_static_check_names_exact_modules(self):
+        """A submodule of an allowed package is not allowed because its parent is."""
+        cases = {
+            "import abacus_core.materialize": ["abacus_core.materialize"],
+            "import abacus_core.model.future_module": ["abacus_core.model.future_module"],
+            "from abacus_core import derived": ["abacus_core.derived"],
+            "from abacus_core import timing, materialize": ["abacus_core.materialize"],
+            "from abacus_core.model import edges, tensors": [],
+            "from abacus_core import timing": [],
+            "from abacus_core.timing import TimingPolicy, build_monthly_folds": [],
+            "from abacus_core.model.edges import EdgeKey, build_edge_index": [],
+            "import abacus_core.model.tcn": [],
+            "import pandas as pd": [],
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(forbidden_core_imports(source), expected)
+
+    def test_the_run_time_guard_checks_what_a_from_import_pulls_in(self):
+        """`from abacus_core import derived` names only abacus_core; the submodule still loads."""
+        def run(statement):
+            return subprocess.run(
+                [sys.executable, "-I", "-B", "-c", IMPORT_GUARD + statement],
+                capture_output=True, text=True,
+            )
+        for statement in ("from abacus_core import derived",
+                          "import abacus_core.materialize",
+                          "from abacus_core import timing, materialize"):
+            with self.subTest(statement=statement):
+                result = run(statement)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("must only read its materialized CSV", result.stderr)
+        for statement in ("from abacus_core import timing",
+                          "from abacus_core.timing import TimingPolicy",
+                          "from abacus_core.model.edges import build_edge_index"):
+            with self.subTest(statement=statement):
+                result = run(statement)
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_no_cell_imports_beyond_the_read_only_core(self):
         # The import guard only sees the cells this suite executes. This reads
         # every cell instead, so a forbidden import in a later cell fails here
         # rather than waiting for the full execution in tests/heavy.
-        import ast
         import json
 
-        allowed = {"abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts"}
         cells = json.loads(NOTEBOOK.read_text())["cells"]
-        imported = set()
-        for cell in cells:
-            if cell["cell_type"] != "code":
-                continue
-            for node in ast.walk(ast.parse("".join(cell["source"]))):
-                if isinstance(node, ast.Import):
-                    imported.update(alias.name for alias in node.names)
-                elif isinstance(node, ast.ImportFrom) and node.module and node.level == 0:
-                    imported.add(node.module)
-                    imported.update(f"{node.module}.{alias.name}" for alias in node.names)
-        core = {name for name in imported if name == "abacus_core" or name.startswith("abacus_core.")}
-        # `from abacus_core.timing import X` records abacus_core.timing.X; only
-        # the module part decides whether the import is allowed.
-        forbidden = sorted(name for name in core
-                           if name not in allowed and name.rsplit(".", 1)[0] not in allowed)
-        self.assertEqual(forbidden, [])
+        code = ["".join(cell["source"]) for cell in cells if cell["cell_type"] == "code"]
+        self.assertEqual(sorted({name for source in code for name in forbidden_core_imports(source)}), [])
+        core = [source for source in code if "abacus_core" in source]
         self.assertTrue(core, "expected the notebook to import the read-only core")
 
     def test_loader_from_project_and_notebook_directories_matches_csv(self):
