@@ -43,3 +43,42 @@ def fit_target_scale(targets: Tensor, fit_rows: Sequence[int], mask: Tensor | No
         means.append(float(seen.mean()) if usable else 0.0)
         scales.append(spread if usable else 1.0)
     return TargetScale(torch.tensor(means, dtype=torch.float32), torch.tensor(scales, dtype=torch.float32))
+
+
+def label_mask(y_mask: Tensor, node_present: Tensor, target_nodes: Sequence[int]) -> Tensor:
+    """D-052: a label counts only if it exists and its node is present at the origin."""
+    nodes = list(target_nodes)
+    if y_mask.dim() != 2 or y_mask.shape[1] != len(nodes) or node_present.shape[0] != y_mask.shape[0]:
+        raise ValueError("y_mask must be [B, K] and node_present [B, N] with K = len(target_nodes)")
+    return y_mask & node_present[:, nodes]
+
+
+def masked_mse(pred: Tensor, y: Tensor, mask: Tensor) -> Tensor:
+    """Per-target mean squared error over valid rows, ``[K]``; a target with none gives 0."""
+    if pred.shape != y.shape or pred.shape != mask.shape or pred.dim() != 2:
+        raise ValueError("pred, y and mask must share shape [B, K]")
+    if mask.dtype != torch.bool:
+        raise ValueError("mask must be a bool tensor")
+    # Square outside the where: the unselected branch then receives an exact zero
+    # gradient through a subtraction, never 0 * NaN through a square (PR-19.4).
+    error = torch.where(mask, pred - y, torch.zeros_like(pred))
+    return (error**2).sum(0) / mask.sum(0).clamp_min(1)
+
+
+def supervised_loss(
+    pred: Tensor, y: Tensor, mask: Tensor, scale: TargetScale, *, lam: float, n_aux: int
+) -> Tensor:
+    """L = L_CPI/s_CPI² + λ·(1/N)·Σ_j L_j/s_j², N = n_aux = K − 1 (A-11, PR-12.2/12.3, D-055)."""
+    if not math.isfinite(lam) or lam < 0:
+        raise ValueError("lam must be finite and non-negative")
+    per_target = masked_mse(pred, y, mask)
+    if scale.scale.shape != per_target.shape:
+        raise ValueError("scale must have one entry per target")
+    if n_aux != per_target.shape[0] - 1:
+        raise ValueError("n_aux must equal the number of auxiliary targets (K − 1)")
+    if lam == 0 or n_aux == 0:
+        # Keep the auxiliary columns out of the graph entirely: their gradient is then an exact +0,
+        # bit-identical to the forecast-all loss with every auxiliary mask off (D-045, A-11).
+        return masked_mse(pred[:, :1], y[:, :1], mask[:, :1])[0] / scale.scale[0] ** 2
+    cpi = per_target[0] / scale.scale[0] ** 2
+    return cpi + lam * (per_target[1:] / scale.scale[1:] ** 2).sum() / n_aux
