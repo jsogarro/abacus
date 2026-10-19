@@ -494,6 +494,10 @@ def load_runtime(prepared: Prepared) -> Runtime:
     sources = tuple(sorted(package.glob("*.py")))
     require(bool(sources), "MISSING_CORE")
     commitments = {path: sha(read_file(path)) for path in sources}
+    for relative in ("model/__init__.py", "model/cpi_history.py"):
+        path = package / relative
+        if path.exists():
+            commitments[path] = sha(read_file(path))
     sys.path.insert(0, str(root / "src"))
     from abacus_core import cache
 
@@ -572,7 +576,7 @@ def inventory(root: Path) -> tuple[set[str], list[dict[str, JSON]]]:
             known_directory = relative in {"alfred", "_raw", "_raw/alfred", "alfred/.writer", "derived", "derived-v5"} or any(
                 relative in {f"alfred/{p}", f"alfred/{p}/snapshots"} or
                 re.fullmatch(rf"alfred/{p}/snapshots/[0-9a-f]{{64}}", relative) for p in PURPOSES)
-            known_file = relative == "README.md" or relative in DERIVED_FILES or re.fullmatch(r"_raw/alfred/[0-9a-f]{64}\.body", relative) or any(
+            known_file = relative in {"README.md", "cpi-lookback.json"} or relative in DERIVED_FILES or re.fullmatch(r"_raw/alfred/[0-9a-f]{64}\.body", relative) or any(
                 relative in {f"alfred/{p}/selection.csv", f"alfred/.writer/{p}.lock"} or
                 re.fullmatch(rf"alfred/{p}/snapshots/[0-9a-f]{{64}}/(manifest|observations|receipts)\.csv", relative)
                 for p in PURPOSES)
@@ -812,6 +816,14 @@ def validate_catalog(root: Path, resources: Resources, project_root: Path | None
         return {"exit": 1, "entries": [outcome("inventory", "entry", "root", code)]}
     if project_root is None:
         project_root = _SELF.parent.parent
+    if "cpi-lookback.json" in entries:
+        from abacus_core.model.cpi_history import verify_cpi_lookback_source
+        try:
+            verify_cpi_lookback_source(root / "cpi-lookback.json")
+        except (ValueError, OSError, AssertionError, KeyError, TypeError):
+            results.append(outcome("cpi-lookback", "entry", "root", "INVALID_LOOKBACK"))
+        else:
+            results.append(outcome("cpi-lookback", "entry", "root", "ACCEPTED"))
     store = SnapshotStore(root)
     referenced_bodies: set[str] = set()
     snapshot_resources: dict[str, tuple[str, str]] = {}

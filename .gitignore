@@ -2,6 +2,8 @@
 # Ignore rules do not remove existing tracked files from the Git index.
 # Word exports are local Google Drive assets, not repository deliverables.
 *
+!/data/cpi-lookback.json
+!/src/abacus_core/model/cpi_history.py
 
 !/.gitignore
 !/.gitattributes
@@ -86,6 +88,7 @@
 !/tests/shared/
 !/tests/shared/*.py
 !/tests/shared/**/*.py
+!/tests/shared/test_model_ar_skip.py
 !/tests/shared/test_timing.py
 !/tests/heavy/
 !/tests/heavy/*.py

@@ -3675,14 +3675,313 @@ print("4.2.4 R-GAT on fold", T423_FOLD_ID, "at h =", T423_H, ": edges", t424_gra
       "; edges into CPI", t424_cpi_in, "; Invariant 2 PASS on encoder -> R-GAT")
 
 
+# ## Phase 4 · Task 4.2.4a — AR/skip head
+# The AR head fits the training target minus the training-window CPI mean. The real
+# STGNN adds that mean once and starts its decoder at zero, reproducing the raw-target
+# OLS prediction. The registered V1 defaults are three short lags, a twelve-change
+# sample SD, and AR weight decay at 0.1 times residual weight decay. Every bias has
+# zero decay, and the AR head learns at 0.1 times the residual learning rate.
+# The feature builder requires thirteen consecutive CPI levels as known at each origin.
+# The verified CPI lookback supplies December 1988–December 1989 with their archived
+# release dates, so every registered early training origin retains its input history.
+# Missing levels raise; October 2025 is never imputed. This section checks the OLS
+# initialization and one backward pass without an optimizer step or scored results.
+
+# In[ ]:
+
+
+# 4.2.4a-defs AR/skip integration
+from abacus_core.model.ar_skip import (
+    CPI_NODE, ArOrigin, ArSkipError, ar_feature_names, ar_parameter_groups, build_ar_design,
+    build_ar_features, build_ar_matrix, compose_prediction, cpi_position, fit_ar_head,
+    skip_features,
+)
+
+T424A_H = T423_H
+T424A_FOLD_ID = T423_FOLD_ID
+T424A_SEED = 1          # separate from T423_SEED so this section cannot move earlier RNG checks
+T424A_LAG = int(t311_policies[CPI_NODE]["L_s"])
+from abacus_core.model.cpi_history import load_cpi_lookback
+t424a_lookback = load_cpi_lookback(PROJECT_ROOT / 'data/cpi-lookback.json')
+T424A_CPI_ONLY = {CPI_NODE: pd.concat([t424a_lookback, t311_events_by_series[CPI_NODE]], ignore_index=True)}
+t424a_fold = t312_folds[T424A_H][T424A_FOLD_ID]
+
+
+def t424a_branch_name():
+    """The checked-out branch, for the provenance line. "unknown" in an exported copy."""
+    marker = PROJECT_ROOT / ".git"
+    git_dir = marker
+    if marker.is_file():
+        for line in marker.read_text(encoding="utf-8").splitlines():
+            if line.startswith("gitdir:"):
+                git_dir = (marker.parent / line.split(":", 1)[1].strip()).resolve()
+    head = git_dir / "HEAD"
+    if not head.is_file():
+        return "unknown"
+    return head.read_text(encoding="utf-8").strip().removeprefix("ref: refs/heads/")
+
+
+def t424a_cpi_history(asof, events_by_series=None):
+    """The raw NSA CPI levels known at ``asof``, and each level's actual publication date.
+
+    The AR builder is pure and cannot see vintages, so the caller selects the history
+    (D-044, EX-02) and keeps the publication evidence beside it.
+    """
+    wide, flags = monthly_history_asof(
+        T424A_CPI_ONLY if events_by_series is None else events_by_series,
+        asof, t311_policies, t311_first_vintages, fallback=True,
+    )
+    wide = wide.loc[:asof.to_period("M")]
+    published = flags.loc[flags["series"].eq(CPI_NODE)]
+    return wide[CPI_NODE], published.set_index("ref_month")["last_known_at"]
+
+
+def t424a_published_evidence(vector, origin, last_known_at):
+    """Every level a row reads was published at or before that row's own origin."""
+    unpublished = [
+        str(month) for month in vector.months
+        if pd.isna(last_known_at.get(month, pd.NaT)) or pd.Timestamp(last_known_at[month]) > origin
+    ]
+    assert not unpublished, f"{origin.date()}: levels not published at the origin: {unpublished}"
+    return vector
+
+
+def t424a_row(histories, dates, fold, position, horizon):
+    """One AR row for a fold position, from that origin's own history, evidence checked."""
+    origin = fold.month_ends[position]
+    vector = build_ar_features(
+        histories[position], origin=origin, horizon=horizon, lag_months=T424A_LAG,
+    )
+    return t424a_published_evidence(vector, origin, dates[position])
+
+from abacus_core.model.decoder import MLPDecoder, STGNN
+from abacus_core.model.loss import fit_target_scale
+
+
+# In[ ]:
+
+
+# 4.2.4a-demo synthetic acceptance
+t424a_demo_months = pd.period_range("1990-01", periods=96, freq="M")
+t424a_demo_ends = pd.date_range("1990-01-31", periods=len(t424a_demo_months), freq="ME")
+t424a_demo_levels = pd.Series(100.0 + 0.6 * np.arange(96), index=t424a_demo_months, name=CPI_NODE)
+# A hand-built fold with the registered geometry: 60 training months, purge h, embargo max(3, h-1).
+t424a_demo_fold = FoldWindow(
+    train_positions=tuple(range(60)),
+    validation_positions=(),
+    test_positions=tuple(range(71, 83)),
+    purge_positions=tuple(range(60, 60 + T424A_H)),
+    embargo_positions=tuple(range(60 + T424A_H, 60 + T424A_H + max(3, T424A_H - 1))),
+    month_ends=tuple(pd.Timestamp(value) for value in t424a_demo_ends),
+    policy_identity=phase3_policy(T424A_H).identity,
+    fold_id=0,
+)
+t424a_demo_histories = {
+    t424a_demo_p: t424a_demo_levels.loc[:t424a_demo_months[t424a_demo_p]]
+    for t424a_demo_p in t424a_demo_fold.train_positions
+}
+t424a_demo_design = build_ar_design(
+    t424a_demo_histories,
+    fold=t424a_demo_fold,
+    horizon=T424A_H,
+    labels=np.linspace(-2.0, 2.0, len(t424a_demo_months)),
+    label_known_at=[pd.Timestamp("1990-01-01")] * len(t424a_demo_months),
+    lag_months=T424A_LAG,
+)
+t424a_demo_head, t424a_demo_report = fit_ar_head(t424a_demo_design, target_mean=0.0)
+
+# The skip and the additive composition, with h0 as [B, T, N, H] and batches of every size.
+t424a_demo_nodes = [CPI_NODE] + [f"demo_node_{index}" for index in range(3)]
+torch.manual_seed(T424A_SEED)
+t424a_demo_h0 = torch.randn(4, 5, len(t424a_demo_nodes), HIDDEN_WIDTH)
+t424a_demo_h2 = torch.randn(4, 5, len(t424a_demo_nodes), HIDDEN_WIDTH)
+t424a_demo_step = t424a_demo_h0.shape[1] - 1          # the origin is the last step of a window
+t424a_demo_skip = skip_features(
+    t424a_demo_h0, t424a_demo_h2, node_ids=t424a_demo_nodes, origin=t424a_demo_step,
+)
+assert tuple(t424a_demo_skip.shape) == (4, 2 * HIDDEN_WIDTH)
+assert tuple(skip_features(t424a_demo_h0[:1], t424a_demo_h2[:1], node_ids=t424a_demo_nodes).shape) == (
+    1, 5, 2 * HIDDEN_WIDTH,
+)
+t424a_demo_cpi = cpi_position(t424a_demo_nodes)
+assert torch.equal(t424a_demo_skip[..., :HIDDEN_WIDTH], t424a_demo_h0[:, t424a_demo_step, t424a_demo_cpi, :])
+
+# Zeroing h2 must leave the h0 half of the skip exactly as it was.
+t424a_demo_zero_h2 = skip_features(
+    t424a_demo_h0, torch.zeros_like(t424a_demo_h2), node_ids=t424a_demo_nodes, origin=t424a_demo_step,
+)
+assert torch.equal(t424a_demo_zero_h2[..., :HIDDEN_WIDTH], t424a_demo_skip[..., :HIDDEN_WIDTH])
+assert torch.equal(t424a_demo_zero_h2[..., HIDDEN_WIDTH:], torch.zeros(4, HIDDEN_WIDTH))
+assert torch.equal(
+    skip_features(t424a_demo_h0, t424a_demo_h2, node_ids=t424a_demo_nodes)[:, t424a_demo_step, :],
+    t424a_demo_skip,
+)
+
+# A zero residual must reproduce the OLS-initialised AR prediction exactly.
+t424a_demo_features = torch.from_numpy(t424a_demo_design.matrix).to(torch.float32)
+t424a_demo_ar = t424a_demo_head(t424a_demo_features)
+torch.testing.assert_close(
+    compose_prediction(torch.zeros_like(t424a_demo_ar), t424a_demo_ar), t424a_demo_ar,
+)
+try:
+    compose_prediction(torch.zeros(4, 1), t424a_demo_ar)
+except ArSkipError as t424a_demo_error:
+    t424a_demo_broadcast = str(t424a_demo_error)
+else:
+    raise AssertionError("a [B] + [B, 1] pair must not broadcast")
+try:
+    skip_features(t424a_demo_h0, t424a_demo_h2[:2], node_ids=t424a_demo_nodes)
+except ArSkipError as t424a_demo_shape_error:
+    t424a_demo_shape = str(t424a_demo_shape_error)
+else:
+    raise AssertionError("mismatched h0/h2 shapes must not be concatenated")
+
+# Parameter groups: AR weight 0.1 x residual, AR bias 0 (EX-05).
+t424a_demo_groups = ar_parameter_groups(t424a_demo_head, residual_weight_decay=0.1)
+assert [group.name for group in t424a_demo_groups] == ["residual_weight", "residual_bias", "ar_weight", "ar_bias"]
+assert np.allclose(
+    [group.weight_decay for group in t424a_demo_groups], [0.1, 0.0, 0.1 * 0.1, 0.0],
+), [group.weight_decay for group in t424a_demo_groups]
+print("4.2.4a synthetic acceptance:", t424a_demo_design.summary())
+print("   ", t424a_demo_report.summary())
+print("    skip", tuple(t424a_demo_skip.shape), "| h0 half intact under zero h2 | zero residual reproduces AR")
+print("    refused:", t424a_demo_broadcast, "|", t424a_demo_shape)
+print("    parameter groups:",
+      ", ".join(f"{group.name} weight_decay={group.weight_decay}" for group in t424a_demo_groups))
+
+
+# In[ ]:
+
+
+# 4.2.4a-run real fold AR/skip check
+
+# ---- one as-of history per origin: a training row sees what a test row at its origin sees (D-044)
+t424a_train_positions = list(t424a_fold.train_positions)
+t424a_test_positions = list(t424a_fold.test_positions)
+t424a_histories, t424a_last_known_at = {}, {}
+for t424a_p in t424a_train_positions + t424a_test_positions:
+    t424a_histories[t424a_p], t424a_last_known_at[t424a_p] = t424a_cpi_history(t424a_fold.month_ends[t424a_p])
+
+# ---- every registered training origin has complete, released input history
+t424a_design = build_ar_design(
+    t424a_histories, fold=t424a_fold, horizon=T424A_H, labels=t423_y,
+    label_known_at=t423_known_at, lag_months=T424A_LAG,
+)
+for t424a_fit_row in t424a_design.rows:
+    t424a_vector = t424a_row(
+        t424a_histories, t424a_last_known_at, t424a_fold, t424a_fit_row.position, T424A_H,
+    )
+    assert np.array_equal(t424a_vector.values, t424a_fit_row.features)   # that origin's own history
+t424a_barred = set(t424a_fold.purge_positions) | set(t424a_fold.embargo_positions) | set(t424a_fold.test_positions)
+assert not set(t424a_design.positions) & t424a_barred
+assert not t424a_design.exclusions
+assert len(t424a_design.rows) == len(t424a_train_positions)
+# Use exactly the target scale that the composed STGNN uses.
+t424a_scale = fit_target_scale(t423_targets, list(t423_train))
+t424a_head, t424a_report = fit_ar_head(t424a_design, target_mean=float(t424a_scale.mean[0]))
+torch.manual_seed(T424A_SEED)
+t424a_encoder = CausalTCN(in_features=len(FEATURE_NAMES), horizon=T424A_H)
+t424a_rgat = RGATStack(hidden=HIDDEN_WIDTH)
+t424a_cpi = cpi_position(t312_nodes)
+t424a_model = STGNN(t424a_encoder, t424a_rgat, MLPDecoder(HIDDEN_WIDTH), (t424a_cpi,), t424a_scale)
+t424a_graph = EDGE_INDEX[EdgeKey("arm1", T424A_H, T424A_FOLD_ID, len(t312_nodes))]
+t424a_train_batch = next(iter(DataLoader(t423_train_set, batch_size=len(t423_train_set), shuffle=False)))
+t424a_test_batch = next(iter(DataLoader(t423_test_set, batch_size=len(t423_test_set), shuffle=False)))
+t424a_train_origins = [int(origin) for origin in t424a_train_batch.origin]
+t424a_ar_by_origin = {row.position: row.features for row in t424a_design.rows}
+t424a_eligible = [index for index, origin in enumerate(t424a_train_origins) if origin in t424a_ar_by_origin]
+assert [t424a_train_origins[index] for index in t424a_eligible] == list(t424a_design.positions)
+t424a_ar_train = torch.from_numpy(t424a_design.matrix).to(torch.float32)
+t424a_out_train = t424a_model(
+    t424a_train_batch.x[t424a_eligible], t424a_graph.edge_index, t424a_graph.edge_type,
+    linear_terms=t424a_head(t424a_ar_train),
+)
+# At step zero the real decoder is zero, so the forecast equals raw-target OLS.
+t424a_augmented = np.column_stack([np.ones(len(t424a_design.rows)), t424a_design.matrix])
+t424a_ols = t424a_augmented @ np.linalg.lstsq(t424a_augmented, t424a_design.labels, rcond=None)[0]
+torch.testing.assert_close(t424a_out_train.pred[:, 0], torch.tensor(t424a_ols, dtype=torch.float32))
+assert t424a_train_batch.y_mask[t424a_eligible].all()
+t424a_loss = ((t424a_out_train.pred[:, 0] - t424a_train_batch.y[t424a_eligible]) ** 2).mean()
+t424a_loss.backward()
+assert all(p.grad is not None and bool(torch.isfinite(p.grad).all()) for p in t424a_head.parameters())
+assert all(p.grad is None or bool(torch.isfinite(p.grad).all()) for p in t424a_model.parameters())
+t424a_ar_test = build_ar_matrix(
+    [ArOrigin(position=p, origin=t424a_fold.month_ends[p], history=t424a_histories[p])
+     for p in t424a_test_positions], horizon=T424A_H, lag_months=T424A_LAG,
+)
+assert t424a_ar_test.positions == tuple(t424a_test_positions)
+for offset, p in enumerate(t424a_test_positions):
+    vector = t424a_row(t424a_histories, t424a_last_known_at, t424a_fold, p, T424A_H)
+    assert np.array_equal(vector.values, t424a_ar_test.values[offset])
+with torch.no_grad():
+    t424a_prediction_test = t424a_model(
+        t424a_test_batch.x, t424a_graph.edge_index, t424a_graph.edge_type,
+        linear_terms=t424a_head(torch.from_numpy(t424a_ar_test.values).to(torch.float32)),
+    ).pred[:, 0]
+assert bool(torch.isfinite(t424a_prediction_test).all())
+t424a_groups = ar_parameter_groups(t424a_head, t424a_model, residual_weight_decay=0.1)
+assert [group.weight_decay for group in t424a_groups] == [0.1, 0.0, 0.1 * 0.1, 0.0]
+assert t424a_groups[2].lr < t424a_groups[0].lr
+print("4.2.4a actual STGNN integration:", t424a_report.summary())
+print("   exclusions:", t424a_design.exclusion_reasons(), "| finite test forecasts:", len(t424a_prediction_test))
+
+# ---- late-history rejection and the prospective common scoring set, reported separately.
+# An eligibility audit, not a forecast run: no model is fitted or scored here, and the
+# December 2025 rejection is the owner-approved October 2025 deviation (EX-06, EX-07, DU-004).
+t424a_history_cache, t424a_audit, t424a_rejections = {}, [], []
+for t424a_h in HORIZONS:
+    t424a_targets = cpi_pi_target_frames[t424a_h]["target_value"].to_numpy(dtype=float)
+    t424a_total = t424a_history_excluded = t424a_label_excluded = t424a_both = 0
+    for t424a_h_fold in t312_folds[t424a_h]:
+        for t424a_p in t424a_h_fold.test_positions:
+            t424a_origin = t424a_h_fold.month_ends[t424a_p]
+            t424a_total += 1
+            if t424a_origin not in t424a_history_cache:
+                t424a_history_cache[t424a_origin] = t424a_cpi_history(t424a_origin, T424A_CPI_ONLY)[0]
+            try:
+                build_ar_features(
+                    t424a_history_cache[t424a_origin], origin=t424a_origin, horizon=t424a_h,
+                    lag_months=T424A_LAG,
+                )
+                t424a_history_bad = False
+            except ArSkipError as t424a_rejection:
+                t424a_history_bad = True
+                t424a_rejections.append((str(t424a_origin.date()), t424a_h, str(t424a_rejection)))
+            t424a_label_bad = not np.isfinite(t424a_targets[t424a_p])
+            t424a_history_excluded += int(t424a_history_bad)
+            t424a_label_excluded += int(t424a_label_bad)
+            t424a_both += int(t424a_history_bad and t424a_label_bad)
+    t424a_union = t424a_history_excluded + t424a_label_excluded - t424a_both
+    t424a_audit.append({
+        "h": t424a_h, "scheduled": t424a_total, "history_excluded": t424a_history_excluded,
+        "label_excluded": t424a_label_excluded, "union_excluded": t424a_union,
+        "scoreable": t424a_total - t424a_union,
+    })
+t424a_audit_frame = pd.DataFrame(t424a_audit)
+t424a_rejected_origins = sorted({month for month, _, _ in t424a_rejections})
+# Recomputing these counts is the point; the Stage 2 preflight's prospective values are asserted,
+# never subtracted from the pre-registration's nominal label counts.
+assert t424a_audit_frame["scoreable"].tolist() == [309, 308, 305, 299], (
+    "the prospective common scoring set changed; recompute it for every model and record the "
+    "change in the decision log rather than adjusting this line"
+)
+assert t424a_rejected_origins == ["2025-12-31"], t424a_rejected_origins
+assert [horizon for _, horizon, _ in t424a_rejections] == list(HORIZONS)
+print("\nprospective common scoring eligibility (metadata and handoff only, NOT a forecast run):")
+print(t424a_audit_frame.to_string(index=False))
+print("   late-history rejections:", len(t424a_rejections), "| origins", t424a_rejected_origins)
+print("   December 2025:", t424a_rejections[0][2])
+print("   the same origin set is owed to every model; Task 6b implements and enforces it")
+
+
 # ### Tasks 4.2.5–4.3.2 on fold 0 at h = 6: full stack, real loss, one backward pass
 # 
 # The decoder g reads [h⁰ ‖ h²] for CPI at the origin and starts at zero, so the forecast starts at
 # the training-window mean (D-054). The loss is the masked multi-output loss (D-055). Here K = 1,
 # the CPI-only case, because auxiliary labels are not yet defined (D-056). Every CPI label is present
 # on this fold, so Invariant 4 is checked by switching off every seventh label in a copy of the mask.
-# No model is fitted (D-047); fitting starts at 6a with D-057's defaults. There is no AR head yet
-# (4.2.4a), so this prediction carries no meaning.
+# No model is fitted (D-047); fitting starts at 6a with D-057's defaults. The preceding section checks the actual AR head integration; this section isolates
+# the decoder and masked loss without linear terms.
 
 # In[ ]:
 

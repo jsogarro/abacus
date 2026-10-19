@@ -972,3 +972,21 @@ The fixture command requires tests to run with no failures, errors, skips or
 expected failures. Passing fixtures do not supply production observations or
 replace the separate check of the actual data root. Neither result establishes
 source qualification.
+
+## CPI input lookback
+
+`cpi-lookback.json` contains thirteen CPIAUCNS levels for December 1988 through
+December 1989, fetched from the official FRED/ALFRED API over the full realtime
+archive. Each level has one archived release, dated January 1989 through January
+1990. The bundle retains the exact HTTP response entities, their SHA-256 hashes,
+sanitized request parameters, retrieval timestamps, and normalized events.
+`known_at` is the ALFRED realtime start date plus one day at midnight UTC; it is
+not a verified intraday BLS release timestamp. No oldest-vintage proxy is needed.
+
+`abacus_core.model.cpi_history.load_cpi_lookback` checks the pinned bundle digest
+before returning its events. The offline CSV quality gate also checks the
+requests, response hashes, and equality to the shared ALFRED normalizer.
+The notebook appends these events only to the AR input history and selects
+releases available at each origin before applying the one-month lag. The
+forecast grid remains January 1990–December 2025 (432 months), the original
+source and derived publications are unchanged, and October 2025 remains missing.

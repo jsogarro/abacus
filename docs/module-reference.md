@@ -2222,6 +2222,56 @@ feature tensor the encoder reads.
   -> RGATOutput`. It mixes nodes, never time steps, so the encoder-then-R-GAT
   stack passes Invariant 2 (D-052).
 
+### model/ar_skip.py — Task 4.2.4a
+
+The pure CPI own-history feature builder uses annualised log-percent units,
+thirteen consecutive published levels, and Fourier-2 terms at the forecast origin.
+V1 fixes `N_SHORT_LAGS=3`, `SD_WINDOW=12`, and `AR_WEIGHT_DECAY_SCALE=0.1`.
+Low-level feature options accept 1–12 short lags and 2–12 changes for sample SD;
+these options are not part of the V1 tuning space.
+
+- `ar_feature_names(horizon, *, n_short_lags=3, sd_window=12)` returns short
+  lags, cumulative terms, sample SD, then `sin_1, cos_1, sin_2, cos_2`.
+  `parse_ar_feature_names(names, horizon)` validates and recovers the options.
+  Cumulative terms are c12 for h=1, c3/c12 for h=3, and c6/c12 for h=6/12.
+- `build_ar_features(history, *, origin, horizon, lag_months, ...)` reads only
+  the thirteen-level window ending at the latest admissible published anchor.
+  `build_ar_matrix(origins, *, horizon, lag_months, ...)` applies this to
+  `ArOrigin` entries. Missing or invalid levels raise `ArSkipError`.
+- `build_ar_design(histories, *, fold, horizon, labels, label_known_at,
+  lag_months, ...)` uses eligible training positions only, accepting publication
+  exactly at fold start. `ArDesign.exclusions` records missing history or
+  labels and publication/eligibility exclusions without modifying the fold.
+- `fit_ar_head(design, *, target_mean, device=None)` returns an `ArHead` and
+  `ArFitReport`. Pass the CPI mean from the same training-window `TargetScale`
+  used by `STGNN`: the head fits **y − mean** and goes into `linear_terms`.
+  Explicit `target_mean=0.0` fits standalone raw-target OLS. The float64
+  least-squares solve includes an intercept and uses NumPy's minimum-norm
+  solution. At h=3, c3 is the mean of d0/d1/d2, so the default design is rank
+  deficient by one. The report records rank, coefficients, intercept and SSE.
+  Forward input must match the head's floating dtype/device and column count.
+- `skip_features(h0, h2, *, node_ids, origin=None)` concatenates CPI h0 then
+  h2 without detaching, returning the full sequence or requested origin.
+  `compose_prediction(residual, ar)` adds matching one-dimensional tensors;
+  callers composing a centred head directly must include the target mean.
+- `ar_parameter_groups(ar_head, residual_model=None, *, residual_weight_decay,
+  ar_decay_scale=0.1, lr=LEARNING_RATE)` delegates to `training.param_groups`.
+  Pass a module so parameter names identify all biases. Groups are residual
+  weight, residual bias, AR weight, AR bias, each with its own learning rate.
+  Every bias has zero decay and the head has lower decay and learning rate.
+  `0 <= ar_decay_scale < 1` and positive residual decay are required.
+  `ArParameterGroup.as_kwargs()` produces optimizer-ready dictionaries.
+
+### model/cpi_history.py — CPI input lookback
+
+`load_cpi_lookback(path)` returns thirteen verified CPIAUCNS events for December
+1988–December 1989 from `data/cpi-lookback.json`. It checks the immutable receipt
+bundle's SHA-256 before reading. Append these events to the published CPI input
+history, select `known_at <= origin`, then apply the registered lag. They are
+input lookback only: forecast origins and target labels still use the original
+432-month grid. `verify_cpi_lookback_source(path)` is the offline data-gate check
+that reproduces normalized events from the original HTTP response entities.
+
 ### model/decoder.py — Tasks 4.2.5, 4.2.6
 
 - `class MLPDecoder(nn.Module)`: g(·). `MLPDecoder(hidden, *, dropout=0.0)`
@@ -2316,11 +2366,17 @@ feature tensor the encoder reads.
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (17),
-`test_model_loss.py` (22), `test_model_training.py` (19) and `test_tcn_causality.py` (16). The last is the
+`test_model_ar_skip.py`, `test_model_loss.py` (22), `test_model_training.py` (19) and `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do
-look ahead and requires each to be rejected.
+look ahead and requires each to be rejected. `test_model_ar_skip.py` reads the
+published `data/derived-v5/master_events.csv` and verified CPI lookback to
+check early-fold label counts, development-window history, publication
+boundaries, the December 2025 required-history rejection, and complete
+history at every other scheduled forecast origin. It also checks the real
+STGNN's initial prediction against raw-target OLS and the shared optimizer's
+head learning rates, decay, and parameter membership.
 
 ---
 
