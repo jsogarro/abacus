@@ -18,7 +18,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional
 
-from abacus_core.model.loss import TargetScale
+from abacus_core.model.loss import TargetScale, check_target_scale
 from abacus_core.model.rgat import RGATOutput, RGATStack, node_present_by_step
 from abacus_core.model.tcn import CausalTCN
 from abacus_core.model.tensors import OBSERVED
@@ -71,10 +71,9 @@ class STGNN(nn.Module):
     ) -> None:
         super().__init__()
         nodes = tuple(target_nodes)
-        if not nodes or len(set(nodes)) != len(nodes) or min(nodes) < 0:
-            raise ValueError("target_nodes must be nonempty, unique and non-negative")
-        if scale.mean.shape != (len(nodes),) or scale.scale.shape != (len(nodes),):
-            raise ValueError("scale must have one entry per target")
+        if not nodes or len(set(nodes)) != len(nodes) or any(type(n) is not int or n < 0 for n in nodes):
+            raise ValueError("target_nodes must be nonempty, unique, non-negative integers")
+        check_target_scale(scale, len(nodes))
         self.encoder, self.rgat, self.decoder = encoder, rgat, decoder
         self.zero_graph = zero_graph          # Arm 5 (A-2): h² zeroed for every node
         self.register_buffer("target_index", torch.tensor(nodes, dtype=torch.int64))

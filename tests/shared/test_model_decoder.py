@@ -1,4 +1,5 @@
 """Tasks 4.2.5 and 4.2.6: MLP decoder g and the composed ST-GNN outputs (A-2, PR-10.6, D-054)."""
+import math
 import unittest
 
 import torch
@@ -37,6 +38,17 @@ def randomise_output_layer(m):
     with torch.no_grad():                         # the zero init makes g = 0; tests of g's wiring need it live
         m.decoder.out.weight.normal_()
         m.decoder.out.bias.normal_()
+
+
+class HalfSum(torch.nn.Module):
+    """Stands in for g: sums one half of the decoder input, h0 (first) or h2 (second)."""
+
+    def __init__(self, second):
+        super().__init__()
+        self.second = second
+
+    def forward(self, z):
+        return z[..., H:].sum(-1) if self.second else z[..., :H].sum(-1)
 
 
 class DecoderTests(unittest.TestCase):
@@ -125,8 +137,38 @@ class STGNNTests(unittest.TestCase):
         for left, right in [(a.pred, b.pred), (a.attention[-1], b.attention[-1]), (a.embeddings[-1], b.embeddings[-1])]:
             torch.testing.assert_close(left, right, rtol=0, atol=0)
 
+    def test_decoder_reads_h0_then_h2_at_the_origin(self):           # A-2: g([h0 ‖ h2]) at the last step
+        x, ei = inputs(), graph([(1, 0), (2, 0)])
+        for zero_graph in (False, True):
+            with self.subTest(zero_graph=zero_graph), torch.no_grad():
+                m = model(zero_graph=zero_graph)
+                m.eval()
+                m.decoder = HalfSum(second=False)
+                out = m(x, *ei)
+                torch.testing.assert_close(out.g, out.h0[:, -1].sum(-1))
+                m.decoder = HalfSum(second=True)
+                out = m(x, *ei)
+                expected = torch.zeros(B, N) if zero_graph else out.embeddings[-1][:, -1].sum(-1)
+                torch.testing.assert_close(out.g, expected)
+
+    def test_absent_node_sends_no_message(self):                     # D-052 through the composed model
+        m = model()
+        m.eval()
+        ei = graph([(2, 0)])
+        x = inputs()
+        other = x.clone()
+        other[:, :, 2] = torch.randn(B, T, F)
+        h2 = {}
+        for observed in (0.0, 1.0):
+            for name, panel in (("x", x), ("other", other)):
+                panel[:, :, 2, OBSERVED] = observed
+                with torch.no_grad():
+                    h2[observed, name] = m(panel, *ei).embeddings[-1][:, -1, 0]
+        torch.testing.assert_close(h2[0.0, "x"], h2[0.0, "other"], rtol=0, atol=0)
+        self.assertFalse(torch.equal(h2[1.0, "x"], h2[1.0, "other"]))   # present, node 2 does reach node 0
+
     def test_rejects_bad_target_nodes(self):
-        for bad in [(), (0, 0), (0, N), (-1,)]:
+        for bad in [(), (0, 0), (0, N), (-1,), (0.7, 2), (True, 2)]:
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 model(bad)(inputs(), *graph([(1, 0)]))
 
@@ -134,9 +176,12 @@ class STGNNTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             model()(inputs(), *graph([(1, 0)]), linear_terms=torch.zeros(B, 1))
 
-    def test_rejects_scale_length_mismatch(self):
-        with self.assertRaises(ValueError):
-            model((0, 1), mean=torch.zeros(3), scale=torch.ones(3))
+    def test_rejects_bad_scale(self):
+        bad = [(torch.zeros(3), torch.ones(3)), (torch.zeros(2), torch.ones(3)), (torch.zeros(3), torch.ones(2)),
+               (torch.zeros(2), torch.tensor([1.0, 0.0])), (torch.tensor([0.0, math.nan]), torch.ones(2))]
+        for mean, scale in bad:
+            with self.subTest(mean=mean, scale=scale), self.assertRaises(ValueError):
+                model((0, 1), mean=mean, scale=scale)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ and ``MLPDecoder``, whose own defaults stay 0 like the R-GAT's.
 """
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Sequence
 
 import torch
@@ -25,14 +26,32 @@ LINEAR_HEAD_WEIGHT_DECAY = 1e-2
 EPOCHS = 300
 
 
+def _check_rate(name: str, value: float, *, positive: bool) -> None:
+    # AdamW validates only its own defaults, never per-group overrides, so check here.
+    if not math.isfinite(value) or value < 0 or (positive and value == 0):
+        raise ValueError(f"{name} must be finite and {'positive' if positive else 'non-negative'}")
+
+
 def param_groups(
     model: nn.Module,
     *,
     linear_heads: Sequence[nn.Module] = (),
+    lr: float = LEARNING_RATE,
+    linear_head_lr: float | None = None,
     weight_decay: float = WEIGHT_DECAY,
     linear_head_weight_decay: float = LINEAR_HEAD_WEIGHT_DECAY,
-    linear_head_lr: float | None = None,
 ) -> list[dict[str, object]]:
+    """AdamW groups; every group carries its lr, so the head ordering holds however the optimizer is built.
+
+    A parameter is a bias, and never decays, when its name ends in ``bias``; a linear head
+    must register its intercept under such a name.
+    """
+    if linear_head_lr is None:
+        linear_head_lr = lr * LINEAR_HEAD_LR_RATIO
+    _check_rate("lr", lr, positive=True)
+    _check_rate("linear_head_lr", linear_head_lr, positive=True)
+    _check_rate("weight_decay", weight_decay, positive=False)
+    _check_rate("linear_head_weight_decay", linear_head_weight_decay, positive=False)
     named_head = [(name, p) for head in linear_heads for name, p in head.named_parameters()]
     head_params = [p for _, p in named_head]
     head_ids = {id(p) for p in head_params}
@@ -40,6 +59,8 @@ def param_groups(
         raise ValueError("a linear-head parameter appears twice")
     if head_params and not linear_head_weight_decay < weight_decay:
         raise ValueError("linear heads must decay less than the rest of the model (PR-10.2)")
+    if head_params and not linear_head_lr < lr:
+        raise ValueError("linear heads must learn more slowly than the rest of the model (PR-10.2)")
     decay: list[nn.Parameter] = []
     no_decay: list[nn.Parameter] = []
     for name, parameter in model.named_parameters():
@@ -47,19 +68,16 @@ def param_groups(
             continue                                  # a head registered on the model: head group only
         (no_decay if name.endswith("bias") else decay).append(parameter)
     groups: list[dict[str, object]] = [
-        {"params": decay, "weight_decay": weight_decay},
-        {"params": no_decay, "weight_decay": 0.0},
+        {"params": decay, "weight_decay": weight_decay, "lr": lr},
+        {"params": no_decay, "weight_decay": 0.0, "lr": lr},
     ]
     if head_params:
-        head_groups: list[dict[str, object]] = [
+        groups += [
             {"params": [p for name, p in named_head if not name.endswith("bias")],
-             "weight_decay": linear_head_weight_decay},
-            {"params": [p for name, p in named_head if name.endswith("bias")], "weight_decay": 0.0},
+             "weight_decay": linear_head_weight_decay, "lr": linear_head_lr},
+            {"params": [p for name, p in named_head if name.endswith("bias")],
+             "weight_decay": 0.0, "lr": linear_head_lr},
         ]
-        for group in head_groups:
-            if linear_head_lr is not None:
-                group["lr"] = linear_head_lr
-        groups.extend(head_groups)
     return groups
 
 
@@ -72,12 +90,8 @@ def make_optimizer(
     weight_decay: float = WEIGHT_DECAY,
     linear_head_weight_decay: float = LINEAR_HEAD_WEIGHT_DECAY,
 ) -> torch.optim.AdamW:
-    if linear_head_lr is None:
-        linear_head_lr = lr * LINEAR_HEAD_LR_RATIO
-    if not linear_head_lr < lr:
-        raise ValueError("linear heads must learn more slowly than the rest of the model (PR-10.2)")
-    groups = param_groups(model, linear_heads=linear_heads, weight_decay=weight_decay,
-                          linear_head_weight_decay=linear_head_weight_decay, linear_head_lr=linear_head_lr)
+    groups = param_groups(model, linear_heads=linear_heads, lr=lr, linear_head_lr=linear_head_lr,
+                          weight_decay=weight_decay, linear_head_weight_decay=linear_head_weight_decay)
     return torch.optim.AdamW(groups, lr=lr)
 
 
@@ -87,7 +101,11 @@ def fit_fixed_epochs(
     optimizer: torch.optim.Optimizer,
     epochs: int = EPOCHS,
 ) -> list[float]:
-    """Run exactly ``epochs`` full-batch updates and return the training loss of each."""
+    """Run exactly ``epochs`` full-batch updates and return the training loss of each.
+
+    Modules are left in training mode; call ``eval()`` before predicting. A non-finite
+    loss or gradient raises before the optimizer steps, so the weights are never corrupted.
+    """
     if type(epochs) is not int or epochs < 1:
         raise ValueError("epochs must be a positive integer")
     for module in modules:
@@ -99,6 +117,9 @@ def fit_fixed_epochs(
         if not bool(torch.isfinite(loss)):
             raise FloatingPointError("non-finite training loss")
         torch.autograd.backward(loss)          # typed call; loss.backward() is untyped under mypy strict
+        grads = [p.grad for group in optimizer.param_groups for p in group["params"] if p.grad is not None]
+        if not all(bool(torch.isfinite(grad).all()) for grad in grads):
+            raise FloatingPointError("non-finite training gradient")
         optimizer.step()
         losses.append(float(loss.detach()))
     return losses

@@ -23,20 +23,34 @@ class TargetScaleTests(unittest.TestCase):
         s = fit_target_scale(torch.tensor([[1.0], [math.nan], [3.0]]), [0, 1, 2])
         torch.testing.assert_close(s.mean, torch.tensor([2.0]))
 
-    def test_no_data_or_zero_spread_passes_through(self):
-        s = fit_target_scale(torch.tensor([[math.nan, 5.0], [math.nan, 5.0]]), [0, 1])
-        torch.testing.assert_close(s.mean, torch.tensor([0.0, 0.0]))
+    def test_no_data_gives_zero_mean_and_unit_scale(self):
+        s = fit_target_scale(torch.tensor([[math.nan], [math.nan]]), [0, 1])
+        torch.testing.assert_close(s.mean, torch.tensor([0.0]))
+        torch.testing.assert_close(s.scale, torch.tensor([1.0]))
+
+    def test_zero_spread_keeps_the_observed_mean(self):                # a target's error is measured from its level
+        y = torch.tensor([[5.0, math.nan], [5.0, math.nan], [5.0, 50.0]])
+        s = fit_target_scale(y, [0, 1, 2])
+        torch.testing.assert_close(s.mean, torch.tensor([5.0, 50.0]))
         torch.testing.assert_close(s.scale, torch.tensor([1.0, 1.0]))
+
+    def test_spread_too_small_for_float32_gives_unit_scale(self):
+        s = fit_target_scale(torch.tensor([[1e-50], [2e-50], [3e-50]], dtype=torch.float64), [0, 1, 2])
+        torch.testing.assert_close(s.scale, torch.tensor([1.0]))
 
     def test_one_dimensional_targets(self):
         self.assertEqual(fit_target_scale(torch.tensor([1.0, 2.0]), [0, 1]).mean.shape, (1,))
 
     def test_rejects_bad_rows_and_mask(self):
-        for rows in [[], [0, 0], [-1], [5], [0.0]]:
+        for rows in [[], [0, 0], [-1], [3], [5], [0.0]]:
             with self.subTest(rows=rows), self.assertRaises(ValueError):
                 fit_target_scale(torch.ones(3, 1), rows)
         with self.assertRaises(ValueError):
             fit_target_scale(torch.ones(3, 1), [0], torch.ones(3, 2, dtype=torch.bool))
+        with self.assertRaises(ValueError):
+            fit_target_scale(torch.ones(3, 1), [0], torch.ones(3, 1))
+        with self.assertRaises(ValueError):
+            fit_target_scale(torch.ones(3, 2, 2), [0])
 
 
 def batch():
@@ -58,8 +72,14 @@ class MaskTests(unittest.TestCase):
         torch.testing.assert_close(label_mask(y_mask, present, (0, 2)), expected)
 
     def test_label_mask_shape_errors(self):
-        with self.assertRaises(ValueError):
-            label_mask(torch.ones(2, 2, dtype=torch.bool), torch.ones(3, 3, dtype=torch.bool), (0, 1))
+        present = torch.ones(2, 3, dtype=torch.bool)
+        y_mask = torch.ones(2, 2, dtype=torch.bool)
+        bad = [(y_mask, torch.ones(3, 3, dtype=torch.bool), (0, 1)), (torch.ones(2, dtype=torch.bool), present, (0,)),
+               (y_mask.float(), present, (0, 1)), (y_mask, present.float(), (0, 1)),
+               (y_mask, present, (0, 3)), (y_mask, present, (0, -1)), (y_mask, present, (0, 1.0))]
+        for args in bad:
+            with self.subTest(args=args[2]), self.assertRaises(ValueError):
+                label_mask(*args)
 
 
 class LossTests(unittest.TestCase):
@@ -103,8 +123,28 @@ class LossTests(unittest.TestCase):
         pred, y, mask = batch()
         scale = TargetScale(torch.zeros(3), torch.tensor([7.0, 2.0, 4.0]))
         per = masked_mse(pred, y, mask)
-        expected = per[0] / 49.0 + 0.2 * (per[1] / 4.0 + per[2] / 16.0) / 2   # all standardised; N = 2
+        expected = (per[0] + 0.2 * (per[1] / 4.0 + per[2] / 16.0) / 2) / 49.0   # PR-12.2 over s²_CPI; N = 2
         torch.testing.assert_close(supervised_loss(pred, y, mask, scale, lam=0.2, n_aux=2), expected)
+
+    def test_minimiser_is_the_registered_objectives(self):            # PR-12.2: L_CPI + λ·(1/N)Σ L_j/s_j²
+        # One shared prediction θ, CPI label 0 with s = 2, auxiliary label 1 with s = 1, λ = 0.2:
+        # θ² + 0.2(θ − 1)² is minimised at θ = 1/6, whatever positive constant scales the loss.
+        theta = torch.tensor(1 / 6, dtype=torch.float64, requires_grad=True)
+        pred = torch.stack([theta, theta]).reshape(1, 2)
+        y = torch.tensor([[0.0, 1.0]], dtype=torch.float64)
+        scale = TargetScale(torch.zeros(2, dtype=torch.float64), torch.tensor([2.0, 1.0], dtype=torch.float64))
+        supervised_loss(pred, y, torch.ones(1, 2, dtype=torch.bool), scale, lam=0.2, n_aux=1).backward()
+        self.assertAlmostEqual(float(theta.grad), 0.0, places=12)
+
+    def test_rejects_invalid_scale(self):
+        pred, y, mask = batch()
+        for scale in [torch.tensor([1.0, 0.0, 1.0]), torch.tensor([1.0, -1.0, 1.0]), torch.tensor([1.0, math.nan, 1.0]),
+                      torch.ones(2)]:
+            with self.subTest(scale=scale), self.assertRaises(ValueError):
+                supervised_loss(pred, y, mask, TargetScale(torch.zeros(3), scale), lam=0.2, n_aux=2)
+        with self.assertRaises(ValueError):
+            supervised_loss(pred, y, mask, TargetScale(torch.tensor([0.0, math.inf, 0.0]), torch.ones(3)),
+                            lam=0.2, n_aux=2)
 
     def test_fixed_n_denominator(self):
         pred, y, mask = batch()
@@ -141,6 +181,8 @@ class LossTests(unittest.TestCase):
             supervised_loss(pred, y[:, :2], mask, ONES, lam=0.2, n_aux=2)
         with self.assertRaises(ValueError):
             supervised_loss(pred, y, mask.float(), ONES, lam=0.2, n_aux=2)
+        with self.assertRaises(ValueError):
+            masked_mse(pred, y, mask[:, :2])
         with self.assertRaises(ValueError):
             supervised_loss(pred, y, mask, ONES, lam=0.2, n_aux=29)       # K − 1 must equal N
 

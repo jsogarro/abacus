@@ -2255,23 +2255,32 @@ feature tensor the encoder reads.
 - `class TargetScale(NamedTuple)`: `mean` and `scale`, each `[K]` float32.
 - `fit_target_scale(targets, fit_rows, mask=None) -> TargetScale`: per-target
   mean and population SD over `fit_rows` only, keeping finite values and,
-  when given, `mask`. No data or zero spread gives mean 0 and scale 1, as
-  `fit_node_scaler` does (D-037). `targets` is `[months]` or `[months, K]`.
-  It raises `ValueError` for empty, repeated, non-integer or out-of-range
-  rows, or a mask that is not bool or has the wrong shape.
+  when given, `mask`. A target with no label gets mean 0 and scale 1; one
+  whose labels do not spread (including a single label) keeps its observed
+  mean with scale 1, unlike `fit_node_scaler`'s (0, 1) for features (D-037,
+  D-055). A spread too small for float32 counts as none. `targets` is
+  `[months]` or `[months, K]`. It raises `ValueError` for another rank, for
+  empty, repeated, non-integer or out-of-range rows, or a mask that is not
+  bool or has the wrong shape.
+- `check_target_scale(scale, targets)`: raises `ValueError` unless there is
+  one finite mean and one finite, positive scale per target. `STGNN` and
+  `supervised_loss` both call it.
 - `label_mask(y_mask, node_present, target_nodes) -> Tensor`: `[batch, K]`,
   a label counts only if it exists and its node is present at the origin
-  (D-052).
+  (D-052). It raises `ValueError` for shapes that do not match, non-bool
+  tensors, or a target node that is not an integer inside the panel.
 - `masked_mse(pred, y, mask) -> Tensor`: `[K]` mean squared error per target
   over valid rows; a target with none gives 0. The square is taken outside
   the masking, so a NaN or inf in a masked label or prediction contributes
   exactly zero gradient (PR-19.4).
 - `supervised_loss(pred, y, mask, scale, *, lam, n_aux) -> Tensor`:
-  `L_CPI/s²_CPI + λ·(1/N)·Σ_j L_j/s²_j` with N = `n_aux`, which must equal
-  K − 1 (A-11, PR-12.2, PR-12.3, D-055). λ = 0 or `n_aux` = 0 scores the CPI
+  `(L_CPI + λ·(1/N)·Σ_j L_j/s²_j) / s²_CPI` with N = `n_aux`, which must
+  equal K − 1 (A-11, PR-12.2, PR-12.3, D-055). The bracket is PR-12.2's
+  registered objective, so λ is the preregistered λ; the division by s²_CPI
+  only puts the loss in standardised units. λ = 0 or `n_aux` = 0 scores the CPI
   column alone, bit-identical to λ > 0 with every auxiliary label masked.
   It raises `ValueError` for a negative or non-finite λ, mismatched shapes,
-  a non-bool mask, or a wrong `n_aux`.
+  a non-bool mask, an invalid scale, or a wrong `n_aux`.
 
 ### model/training.py — Task 4.3.2
 
@@ -2279,30 +2288,35 @@ feature tensor the encoder reads.
   `WEIGHT_DECAY = 1e-1`, `LINEAR_HEAD_WEIGHT_DECAY = 1e-2`, `EPOCHS = 300`:
   D-057's frozen starting values. Callers pass `DROPOUT` to both `RGATStack`
   and `MLPDecoder`; their own defaults stay 0.
-- `param_groups(model, *, linear_heads=(), weight_decay, linear_head_weight_decay,
-  linear_head_lr=None) -> list[dict[str, object]]`: model weights at
-  `weight_decay`, every bias at 0, and the listed linear heads' weights at
-  the lower head decay, with the head lr on the whole head when given. A head may be registered
-  on the model; listed heads move to the head group, and every parameter
-  appears exactly once. An unlisted head gets the model's decay and lr. It
-  raises `ValueError` when the head decay is not strictly lower or a head
-  parameter is listed twice.
+- `param_groups(model, *, linear_heads=(), lr, linear_head_lr=None,
+  weight_decay, linear_head_weight_decay) -> list[dict[str, object]]`: model
+  weights at `weight_decay`, every bias at 0, and the listed linear heads'
+  weights at the lower head decay. Every group carries its own lr; the head
+  lr defaults to `lr · LINEAR_HEAD_LR_RATIO`, so the ordering holds however
+  the optimizer is built. A bias is a parameter whose name ends in `bias`; a
+  head must register its intercept under such a name. A head may be
+  registered on the model; listed heads move to the head group, and every
+  parameter appears exactly once. An unlisted head gets the model's decay and
+  lr. It raises `ValueError` for a learning rate that is not finite and
+  positive, a decay that is not finite and non-negative, a head lr or head
+  decay not strictly below the model's (when heads are listed), or a head
+  parameter listed twice (PR-10.2).
 - `make_optimizer(model, *, linear_heads=(), lr, linear_head_lr=None, ...)
-  -> torch.optim.AdamW`: decoupled decay over those groups. The head lr
-  defaults to `lr · LINEAR_HEAD_LR_RATIO`; a head lr not below `lr` raises
-  `ValueError` (PR-10.2).
+  -> torch.optim.AdamW`: AdamW (decoupled weight decay, not an L2 term in
+  the loss) over `param_groups`, with the same arguments and checks.
 - `fit_fixed_epochs(modules, step, optimizer, epochs=EPOCHS) -> list[float]`:
-  puts `modules` in training mode and runs exactly `epochs` full-batch
-  updates of the loss `step()` returns, returning each epoch's training
-  loss. It takes no validation data, so it cannot stop early (PR-3.8). It
-  raises `ValueError` for a non-positive epoch count and
-  `FloatingPointError` for a non-finite loss.
+  puts `modules` in training mode, leaves them there, and runs exactly
+  `epochs` full-batch updates of the loss `step()` returns, returning each
+  epoch's training loss. It takes no validation data, so it cannot stop
+  early (PR-3.8). It raises `ValueError` for an epoch count that is not a
+  positive int, and `FloatingPointError` for a non-finite loss or gradient,
+  before the optimizer steps.
 
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
-(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (15),
-`test_model_loss.py` (18), `test_model_training.py` (13) and `test_tcn_causality.py` (16). The last is the
+(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (17),
+`test_model_loss.py` (22), `test_model_training.py` (19) and `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do

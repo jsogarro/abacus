@@ -12,7 +12,7 @@ from abacus_core.model.rgat import RGATStack
 from abacus_core.model.tcn import CausalTCN
 from abacus_core.model.tensors import OBSERVED
 from abacus_core.model.training import (
-    EPOCHS, LEARNING_RATE, LINEAR_HEAD_LR_RATIO, LINEAR_HEAD_WEIGHT_DECAY, WEIGHT_DECAY, fit_fixed_epochs,
+    DROPOUT, EPOCHS, LEARNING_RATE, LINEAR_HEAD_LR_RATIO, LINEAR_HEAD_WEIGHT_DECAY, WEIGHT_DECAY, fit_fixed_epochs,
     make_optimizer, param_groups,
 )
 
@@ -93,6 +93,33 @@ class ParamGroupTests(unittest.TestCase):
             with self.subTest(head_lr=head_lr), self.assertRaises(ValueError):
                 make_optimizer(m, linear_heads=[head], linear_head_lr=head_lr)
 
+    def test_param_groups_alone_keep_the_head_lr_ratio(self):       # a caller may build AdamW from these groups
+        m, head, _ = setup()
+        for lr in [LEARNING_RATE, 1e-4]:
+            optimizer = torch.optim.AdamW(param_groups(m, linear_heads=[head], lr=lr), lr=lr)
+            lr_by_id = {id(p): g["lr"] for g in optimizer.param_groups for p in g["params"]}
+            self.assertEqual(lr_by_id[id(head.weight)], lr * LINEAR_HEAD_LR_RATIO)
+
+    def test_rejects_invalid_rates_and_decays(self):                # AdamW does not validate group overrides
+        m, head, _ = setup()
+        bad = [{"lr": 0.0}, {"lr": -1e-3}, {"lr": math.nan}, {"lr": math.inf},
+               {"linear_head_lr": 0.0}, {"linear_head_lr": -1e-3}, {"linear_head_lr": math.nan},
+               {"weight_decay": -0.1}, {"weight_decay": math.inf}, {"linear_head_weight_decay": -0.01},
+               {"linear_head_weight_decay": math.nan}]
+        for kwargs in bad:
+            for build in (make_optimizer, param_groups):
+                with self.subTest(kwargs=kwargs, build=build.__name__), self.assertRaises(ValueError):
+                    build(m, linear_heads=[head], **kwargs)
+
+    def test_rejects_duplicate_head_parameter(self):
+        m, head, _ = setup()
+        with self.assertRaises(ValueError):
+            param_groups(m, linear_heads=[head, head])
+
+    def test_frozen_defaults(self):                                  # D-057: a change here is a protocol change
+        self.assertEqual((DROPOUT, LEARNING_RATE, LINEAR_HEAD_LR_RATIO, WEIGHT_DECAY, LINEAR_HEAD_WEIGHT_DECAY, EPOCHS),
+                         (0.1, 3e-3, 0.1, 1e-1, 1e-2, 300))
+
 
 class FixedEpochTests(unittest.TestCase):
     def test_runs_exactly_the_budget(self):
@@ -117,9 +144,30 @@ class FixedEpochTests(unittest.TestCase):
         with self.assertRaises(FloatingPointError):
             fit_fixed_epochs([m], lambda: sum(p.sum() for p in m.parameters()) * math.nan, make_optimizer(m), epochs=1)
 
+    def test_training_reduces_the_loss_and_moves_parameters(self):
+        m, head, step = setup()
+        params = [*m.parameters(), *head.parameters()]
+        before = [p.detach().clone() for p in params]
+        losses = fit_fixed_epochs([m, head], step, make_optimizer(m, linear_heads=[head]), epochs=100)
+        self.assertLess(losses[-1], 0.5 * losses[0])
+        self.assertFalse(torch.equal(head.weight.detach(), before[len(list(m.parameters()))]))
+        self.assertFalse(torch.equal(m.decoder.out.weight.detach(), torch.zeros_like(m.decoder.out.weight)))
+
+    def test_rejects_non_finite_gradient_before_stepping(self):
+        m, _, _ = setup()
+        weight = m.decoder.hidden.weight
+        before = weight.detach().clone()
+
+        def step():                                                     # finite loss, NaN gradient (sqrt at 0)
+            return torch.sqrt(weight.sum() * 0.0)
+
+        with self.assertRaises(FloatingPointError):
+            fit_fixed_epochs([m], step, make_optimizer(m), epochs=1)
+        self.assertTrue(torch.equal(weight.detach(), before))
+
     def test_rejects_bad_epochs(self):
         m, _, step = setup()
-        for epochs in [0, -1]:
+        for epochs in [0, -1, 2.0, True]:
             with self.subTest(epochs=epochs), self.assertRaises(ValueError):
                 fit_fixed_epochs([m], step, make_optimizer(m), epochs=epochs)
 
