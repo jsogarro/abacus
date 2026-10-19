@@ -2277,11 +2277,12 @@ feature tensor the encoder reads.
 
 - `DROPOUT = 0.1`, `LEARNING_RATE = 3e-3`, `LINEAR_HEAD_LR_RATIO = 0.1`,
   `WEIGHT_DECAY = 1e-1`, `LINEAR_HEAD_WEIGHT_DECAY = 1e-2`, `EPOCHS = 300`:
-  D-057's frozen starting values.
+  D-057's frozen starting values. Callers pass `DROPOUT` to both `RGATStack`
+  and `MLPDecoder`; their own defaults stay 0.
 - `param_groups(model, *, linear_heads=(), weight_decay, linear_head_weight_decay,
   linear_head_lr=None) -> list[dict[str, object]]`: model weights at
-  `weight_decay`, biases at 0, and the listed linear heads' parameters at
-  the lower head decay (and head lr when given). A head may be registered
+  `weight_decay`, every bias at 0, and the listed linear heads' weights at
+  the lower head decay, with the head lr on the whole head when given. A head may be registered
   on the model; listed heads move to the head group, and every parameter
   appears exactly once. An unlisted head gets the model's decay and lr. It
   raises `ValueError` when the head decay is not strictly lower or a head

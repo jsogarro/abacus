@@ -55,7 +55,7 @@ class ParamGroupTests(unittest.TestCase):
         self.assertEqual(by_id[id(m.decoder.hidden.weight)], WEIGHT_DECAY)
         self.assertEqual(by_id[id(m.decoder.hidden.bias)], 0.0)
         self.assertEqual(by_id[id(head.weight)], LINEAR_HEAD_WEIGHT_DECAY)
-        self.assertEqual(by_id[id(head.bias)], LINEAR_HEAD_WEIGHT_DECAY)
+        self.assertEqual(by_id[id(head.bias)], 0.0)                     # no bias decays, head or model (D-057)
         self.assertLess(LINEAR_HEAD_WEIGHT_DECAY, WEIGHT_DECAY)
 
     def test_no_linear_heads_is_valid(self):
@@ -75,6 +75,7 @@ class ParamGroupTests(unittest.TestCase):
         ids = [id(p) for g in groups for p in g["params"]]
         self.assertEqual(sorted(ids), sorted(id(p) for p in m.parameters()))
         self.assertEqual(decay_by_id(groups)[id(head.weight)], LINEAR_HEAD_WEIGHT_DECAY)
+        self.assertEqual(decay_by_id(groups)[id(head.bias)], 0.0)
 
     def test_optimizer_groups_and_head_lr_ratio(self):              # the ratio, not a value, is frozen
         m, head, _ = setup()
@@ -84,6 +85,7 @@ class ParamGroupTests(unittest.TestCase):
             lr_by_id = {id(p): g["lr"] for g in optimizer.param_groups for p in g["params"]}
             self.assertEqual(lr_by_id[id(m.decoder.hidden.weight)], lr)
             self.assertEqual(lr_by_id[id(head.weight)], lr * LINEAR_HEAD_LR_RATIO)
+            self.assertEqual(lr_by_id[id(head.bias)], lr * LINEAR_HEAD_LR_RATIO)
 
     def test_rejects_head_lr_not_lower(self):
         m, head, _ = setup()

@@ -1,13 +1,14 @@
 """Task 4.3.2: regularisation and the fixed epoch budget (PR-3.8, PR-10.2, PR-10.5, D-057).
 
-AdamW with decoupled decay: model weights at ``weight_decay``, biases at 0, and the
-linear heads (AR head 4.2.4a, decomposition head 4.2.5a) at a strictly lower decay
-and a lower learning rate, so the OLS start stays the default. A head may live
-inside the model; its parameters are moved to the head group, but only if the caller
-lists it in ``linear_heads`` (an unlisted head gets the model's decay and lr). The loop takes no
-validation data and no loss-driven scheduler, so early stopping is not possible.
-Defaults are D-057's frozen starting values; only lr, width, dropout and λ are
-tuned (D-051).
+AdamW with decoupled decay: model weights at ``weight_decay``, every bias at 0, and
+the linear heads' weights (AR head 4.2.4a, decomposition head 4.2.5a) at a strictly
+lower decay, with the whole head at a lower learning rate, so the OLS start stays the
+default. A head may live inside the model; its parameters move to the head groups only
+if the caller lists it in ``linear_heads`` (an unlisted head gets the model's decay and
+lr). The loop takes no validation data and no loss-driven scheduler, so early stopping
+is not possible. Defaults are D-057's frozen starting values; only lr, width, dropout
+and λ are tuned (D-051). ``DROPOUT`` is the value callers pass to both ``RGATStack``
+and ``MLPDecoder``, whose own defaults stay 0 like the R-GAT's.
 """
 from __future__ import annotations
 
@@ -32,7 +33,8 @@ def param_groups(
     linear_head_weight_decay: float = LINEAR_HEAD_WEIGHT_DECAY,
     linear_head_lr: float | None = None,
 ) -> list[dict[str, object]]:
-    head_params = [p for head in linear_heads for p in head.parameters()]
+    named_head = [(name, p) for head in linear_heads for name, p in head.named_parameters()]
+    head_params = [p for _, p in named_head]
     head_ids = {id(p) for p in head_params}
     if len(head_ids) != len(head_params):
         raise ValueError("a linear-head parameter appears twice")
@@ -49,10 +51,15 @@ def param_groups(
         {"params": no_decay, "weight_decay": 0.0},
     ]
     if head_params:
-        head_group: dict[str, object] = {"params": head_params, "weight_decay": linear_head_weight_decay}
-        if linear_head_lr is not None:
-            head_group["lr"] = linear_head_lr
-        groups.append(head_group)
+        head_groups: list[dict[str, object]] = [
+            {"params": [p for name, p in named_head if not name.endswith("bias")],
+             "weight_decay": linear_head_weight_decay},
+            {"params": [p for name, p in named_head if name.endswith("bias")], "weight_decay": 0.0},
+        ]
+        for group in head_groups:
+            if linear_head_lr is not None:
+                group["lr"] = linear_head_lr
+        groups.extend(head_groups)
     return groups
 
 
