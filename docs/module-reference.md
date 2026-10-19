@@ -2222,10 +2222,86 @@ feature tensor the encoder reads.
   -> RGATOutput`. It mixes nodes, never time steps, so the encoder-then-R-GAT
   stack passes Invariant 2 (D-052).
 
+### model/decoder.py — Tasks 4.2.5, 4.2.6
+
+- `class MLPDecoder(nn.Module)`: g(·). `MLPDecoder(hidden, *, dropout=0.0)`
+  maps `[batch, nodes, 2·hidden]` to `[batch, nodes]` through
+  `2H → H → 1` with ELU and dropout on the hidden layer. It is shared across
+  nodes and outputs standardised units. Its last layer (`out`) starts at
+  zero, so g = 0 at initialisation (D-054). It raises `ValueError` for an
+  input of the wrong width.
+- `class ModelOutput(NamedTuple)`: `pred` (`[batch, K]`, raw units; target 0
+  is the CPI forecast including `linear_terms`), `g` (`[batch, nodes]`),
+  `h0` (`[batch, time, nodes, hidden]`, the encoder output on the skip
+  path), `attention` (one `[batch, time, E]` per R-GAT layer) and
+  `embeddings` (h¹ and h², each `[batch, time, nodes, hidden]`). RQ3 reads
+  the origin step `[:, -1]`; attention columns follow `edge_index` order
+  (PR-10.6). Under Arm 5 `attention` and `embeddings` are empty tuples.
+- `class STGNN(nn.Module)`: `STGNN(encoder, rgat, decoder, target_nodes,
+  scale, *, zero_graph=False)`. `forward(x, edge_index, edge_type,
+  linear_terms=None) -> ModelOutput` runs the encoder, the R-GAT on the
+  per-step presence from `x[..., OBSERVED]`, the `[h⁰ ‖ h²]` concat at the
+  origin step and g, then predicts target k as `μ_k + s_k·g` at node
+  `target_nodes[k]`. Target 0 must be CPI and also adds `linear_terms`
+  (`[batch]`), the seam for the AR head (4.2.4a) and the decomposition head
+  (4.2.5a), which must predict the centred target y − μ_CPI as one joint
+  OLS fit with an intercept (D-054). `zero_graph=True` is Arm 5: h² is zero
+  for every node and the R-GAT is skipped. It raises `ValueError` for empty,
+  repeated or negative `target_nodes`, a target node outside the panel, a
+  `scale` of the wrong length, or `linear_terms` that are not `[batch]`.
+
+### model/loss.py — Task 4.3.1
+
+- `class TargetScale(NamedTuple)`: `mean` and `scale`, each `[K]` float32.
+- `fit_target_scale(targets, fit_rows, mask=None) -> TargetScale`: per-target
+  mean and population SD over `fit_rows` only, keeping finite values and,
+  when given, `mask`. No data or zero spread gives mean 0 and scale 1, as
+  `fit_node_scaler` does (D-037). `targets` is `[months]` or `[months, K]`.
+  It raises `ValueError` for empty, repeated, non-integer or out-of-range
+  rows, or a mask that is not bool or has the wrong shape.
+- `label_mask(y_mask, node_present, target_nodes) -> Tensor`: `[batch, K]`,
+  a label counts only if it exists and its node is present at the origin
+  (D-052).
+- `masked_mse(pred, y, mask) -> Tensor`: `[K]` mean squared error per target
+  over valid rows; a target with none gives 0. The square is taken outside
+  the masking, so a NaN or inf in a masked label or prediction contributes
+  exactly zero gradient (PR-19.4).
+- `supervised_loss(pred, y, mask, scale, *, lam, n_aux) -> Tensor`:
+  `L_CPI/s²_CPI + λ·(1/N)·Σ_j L_j/s²_j` with N = `n_aux`, which must equal
+  K − 1 (A-11, PR-12.2, PR-12.3, D-055). λ = 0 or `n_aux` = 0 scores the CPI
+  column alone, bit-identical to λ > 0 with every auxiliary label masked.
+  It raises `ValueError` for a negative or non-finite λ, mismatched shapes,
+  a non-bool mask, or a wrong `n_aux`.
+
+### model/training.py — Task 4.3.2
+
+- `DROPOUT = 0.1`, `LEARNING_RATE = 3e-3`, `LINEAR_HEAD_LR_RATIO = 0.1`,
+  `WEIGHT_DECAY = 1e-1`, `LINEAR_HEAD_WEIGHT_DECAY = 1e-2`, `EPOCHS = 300`:
+  D-057's frozen starting values.
+- `param_groups(model, *, linear_heads=(), weight_decay, linear_head_weight_decay,
+  linear_head_lr=None) -> list[dict[str, object]]`: model weights at
+  `weight_decay`, biases at 0, and the listed linear heads' parameters at
+  the lower head decay (and head lr when given). A head may be registered
+  on the model; listed heads move to the head group, and every parameter
+  appears exactly once. An unlisted head gets the model's decay and lr. It
+  raises `ValueError` when the head decay is not strictly lower or a head
+  parameter is listed twice.
+- `make_optimizer(model, *, linear_heads=(), lr, linear_head_lr=None, ...)
+  -> torch.optim.AdamW`: decoupled decay over those groups. The head lr
+  defaults to `lr · LINEAR_HEAD_LR_RATIO`; a head lr not below `lr` raises
+  `ValueError` (PR-10.2).
+- `fit_fixed_epochs(modules, step, optimizer, epochs=EPOCHS) -> list[float]`:
+  puts `modules` in training mode and runs exactly `epochs` full-batch
+  updates of the loss `step()` returns, returning each epoch's training
+  loss. It takes no validation data, so it cannot stop early (PR-3.8). It
+  raises `ValueError` for a non-positive epoch count and
+  `FloatingPointError` for a non-finite loss.
+
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
-(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31) and `test_tcn_causality.py` (16). The last is the
+(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (15),
+`test_model_loss.py` (18), `test_model_training.py` (13) and `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do
