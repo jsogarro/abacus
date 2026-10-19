@@ -2186,10 +2186,46 @@ feature tensor the encoder reads.
   4.2.3) call this same function.
 - `class CausalityViolation(AssertionError)`.
 
+### model/rgat.py — Task 4.2.4
+
+- `NUM_RELATIONS = 3` (the three relation slots in `edges.py`) and
+  `RGAT_LAYERS = 2` (PR-10.5).
+- `node_present_by_step(observed) -> Tensor`: `[batch, time, nodes]`
+  observed flags to presence, True from a node's first observed month on.
+  At the origin step it equals the dataset's `node_present` (D-038); earlier
+  steps never read later months (D-052).
+- `class RelationalGraphAttention(nn.Module)`: one relation-specific
+  graph-attention layer in WIRGAT form (D-051). `forward(x, edge_index,
+  edge_type, node_present=None)` maps `[batch, time, nodes, features]` to
+  `[batch, time, nodes, out]` and returns the attention `[batch, time, E]`
+  with it. Attention sums to one over a target's in-edges within each
+  relation; a root transform keeps a node with no live in-edges finite.
+  `edge_weight` is not read (D-050). `node_present` is `[batch, time, nodes]`;
+  an edge is live at a step only while both its source and its target are
+  present, so an absent node neither sends nor receives (D-052). Each
+  relation's weight matrix gets its own Xavier initialisation. `dropout` is
+  applied to the attention weights before they scale the messages; the
+  returned attention is the softmax before dropout. It raises `ValueError` for a malformed graph, a node
+  index outside the node axis, a relation id outside the slots, a graph
+  that is not int32 or int64, or a `node_present` that is not bool or has
+  the wrong shape. It projects each node once per relation and then
+  gathers per edge, so no per-edge weight matrix is built. Projection
+  storage grows with nodes times relations; the gathered messages still
+  take storage proportional to edges times output width.
+- `class RGATOutput(NamedTuple)`: `h` (`[batch, time, nodes, hidden]`, the
+  node embeddings after both layers), `attention` (one `[batch, time, E]`
+  per layer) and `embeddings` (every layer's node embeddings: h¹ after the
+  ELU, then h², which is `h`). Both are retrievable per PR-10.6.
+- `class RGATStack(nn.Module)`: two layers, ELU between them, dropout on
+  each layer's input. Its one `dropout` value also sets each layer's
+  attention dropout, so it acts twice per layer (D-051). `forward(h0, edge_index, edge_type, node_present=None)
+  -> RGATOutput`. It mixes nodes, never time steps, so the encoder-then-R-GAT
+  stack passes Invariant 2 (D-052).
+
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
-(17), `test_model_tcn.py` (10), `test_model_edges.py` (11) and `test_tcn_causality.py` (16). The last is the
+(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31) and `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do
