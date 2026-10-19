@@ -2222,14 +2222,89 @@ feature tensor the encoder reads.
   -> RGATOutput`. It mixes nodes, never time steps, so the encoder-then-R-GAT
   stack passes Invariant 2 (D-052).
 
+### model/ar_skip.py — Task 4.2.4a
+
+The CPI own-history AR term and the own-history skip for Option C,
+`y_hat = a_h(x_AR) + g([h0_CPI || h2_CPI])`. The module is pure: it reads no
+file, cannot materialize, calls no network, and imports only `numpy`, `pandas`,
+`torch` plus `model.tensors`, `timing` and `experiment_contracts`.
+
+- `AR_HORIZONS = (1, 3, 6, 12)`, `ANNUALISATION = 1200.0`,
+  `LEVELS_REQUIRED = 13`, `AR_WEIGHT_DECAY_SCALE = 0.1` and
+  `CPI_NODE = "CPIAUCNS"` (D-054, D-057).
+- `ar_feature_names(horizon)` / `FEATURE_NAMES_BY_HORIZON`: the fixed column
+  order — `d0, d1, d2`, then the horizon's cumulative terms (`c12` at h = 1;
+  `c3, c12` at h = 3; `c6, c12` at h = 6 and h = 12, per A-4), then `sd12`,
+  then `sin_1, cos_1, sin_2, cos_2` (D-054). Nine columns at h = 1, ten
+  otherwise.
+- `build_ar_features(history, *, origin, horizon, lag_months) ->
+  ArFeatureVector`: one row from the raw CPI levels already known at `origin`.
+  Every inflation and volatility value is an annualised log percent;
+  `sd12` is the sample SD (`ddof=1`) of the twelve monthly log changes ending
+  at the anchor, with no `sqrt(12)`. The Fourier terms are the existing
+  helper's, evaluated at the **forecast origin's** calendar month. The anchor
+  is the latest reference month at or before `origin_month − lag_months` that
+  the history actually carries, so a late release moves the anchor back and a
+  history carrying later months cannot leak one in (D-055). A missing,
+  non-positive or non-finite level inside the required thirteen raises
+  `ArSkipError` naming the origin and the missing months; nothing is filled,
+  substituted or carried forward (D-056, DU-004).
+- `class ArOrigin`, `build_ar_matrix(origins, *, horizon, lag_months) ->
+  ArFeatureMatrix`: the forecast-facing path. It has no exclusion path, so an
+  incomplete window raises rather than producing a short row or a zero AR
+  contribution (D-056).
+- `build_ar_design(histories, *, fold, horizon, labels, label_known_at,
+  lag_months) -> ArDesign`: the fold-local fit rows. Positions are the fold's
+  training positions at or before `last_label_eligible_origin` — one purge,
+  never two — intersected with complete own-history windows, finite labels and
+  labels published no later than the fold's first test origin. Each dropped
+  position is reported in `ArDesign.exclusions` with a reason
+  (`no_history_for_origin`, `incomplete_cpi_history`, `label_unavailable`,
+  `label_published_after_fold_start`,
+  `after_last_label_eligible_origin`); the `FoldWindow` is never modified.
+  `ArDesign.matrix`, `.labels`, `.positions`, `.exclusion_reasons()` and
+  `.summary()` expose the result.
+- `class ArHead(nn.Module)` / `fit_ar_head(design, *, device=None) ->
+  (ArHead, ArFitReport)`: a linear layer with a bias, initialised by
+  unregularised least squares with an explicit intercept column in float64
+  (`numpy.linalg.lstsq(..., rcond=None)`) and copied in under `no_grad` with
+  `requires_grad=True` retained (D-058). A rank-deficient design takes
+  NumPy's minimum-norm solution and is reported as rank deficient; no usable
+  row, a non-finite input or a non-finite fit raises. `ArFitReport` records
+  the rows, parameters, rank, intercept, coefficients and residual sum of
+  squares for the execution log.
+- `cpi_position(node_ids)`, `skip_features(h0, h2, *, node_ids, origin=None)`:
+  the CPI node's position in the frozen node order, and `[h0_CPI || h2_CPI]`
+  from two `[batch, time, nodes, hidden]` outputs — `[batch, time, 2H]`, or
+  the origin step as `[batch, 2H]`. Nothing is pooled, detached, overwritten
+  or dropped from the graph, and gradients reach both paths (D-059).
+- `compose_prediction(residual, ar)`: the additive sum, requiring identical
+  `[batch]` shapes, dtype and device so `[batch] + [batch, 1]` cannot
+  broadcast; a zero residual reproduces the AR prediction exactly (D-059).
+- `ar_parameter_groups(ar_head, residual_parameters=(), *,
+  residual_weight_decay) -> tuple[ArParameterGroup, ...]`: three groups —
+  `ar_weight` at `0.1 × residual_weight_decay`, `ar_bias` at `0`, and
+  `residual` at the passed decay. Every trainable parameter appears exactly
+  once; a duplicate, a frozen parameter or a negative/non-finite decay raises.
+  No optimiser, learning rate or search routine is chosen here (D-057).
+
+Who selects the CPI history, and why the caller must: the builder cannot see
+vintages, so the notebook caller selects the as-of history and keeps the
+publication evidence beside it (`last_known_at <= origin`) — see the
+`t424a_*` cells in the core notebook.
+
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
-(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31) and `test_tcn_causality.py` (16). The last is the
+(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31),
+`test_model_ar_skip.py` (73) and `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do
-look ahead and requires each to be rejected.
+look ahead and requires each to be rejected. Two of `test_model_ar_skip.py`'s
+tests read the published `data/derived-v5/master_events.csv`: the December
+2025 required-history rejection and the check that no other scheduled
+forecast origin loses its history on this snapshot.
 
 ---
 
