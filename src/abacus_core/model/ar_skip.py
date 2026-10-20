@@ -43,6 +43,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
+import re
 from types import MappingProxyType
 from typing import NamedTuple, cast
 
@@ -61,6 +62,12 @@ __all__ = (
     "ANNUALISATION",
     "LEVELS_REQUIRED",
     "AR_WEIGHT_DECAY_SCALE",
+    "N_SHORT_LAGS",
+    "SD_WINDOW",
+    "MIN_SHORT_LAGS",
+    "MAX_SHORT_LAGS",
+    "MIN_SD_WINDOW",
+    "MAX_SD_WINDOW",
     "CPI_NODE",
     "FEATURE_NAMES_BY_HORIZON",
     "EXCLUSION_AFTER_LABEL_ELIGIBLE_ORIGIN",
@@ -79,6 +86,7 @@ __all__ = (
     "ArParameterGroup",
     "ArHead",
     "ar_feature_names",
+    "parse_ar_feature_names",
     "build_ar_features",
     "build_ar_matrix",
     "build_ar_design",
@@ -96,9 +104,19 @@ AR_HORIZONS: tuple[int, ...] = (1, 3, 6, 12)
 #: The annualisation factor that turns a monthly log change into an annual rate.
 ANNUALISATION = 1200.0
 #: c12 needs thirteen consecutive levels; sd12 needs the twelve changes they make.
+#: Both tunable parameters below are bounded so this stays the longest window any
+#: setting can require (DU-005).
 LEVELS_REQUIRED = 13
-#: EX-05: the AR weight decay is this multiple of the residual branch's.
+#: Starting value for the AR weight-decay multiplier, eligible for tuning (DU-005).
 AR_WEIGHT_DECAY_SCALE = 0.1
+#: Starting value for the short-lag count, eligible for tuning (DU-005).
+N_SHORT_LAGS = 3
+#: Starting value for the volatility window in monthly changes, eligible for tuning
+#: (DU-005). Bounded so required history never exceeds ``LEVELS_REQUIRED``.
+SD_WINDOW = 12
+#: DU-005's declared bounds, enforced by the argument checks below.
+MIN_SHORT_LAGS, MAX_SHORT_LAGS = 1, 12
+MIN_SD_WINDOW, MAX_SD_WINDOW = 2, 12
 #: The frozen node order puts the target first (node_set.target = CPIAUCNS).
 CPI_NODE = "CPIAUCNS"
 
@@ -134,6 +152,35 @@ def _check_lag(lag_months: object) -> int:
     return lag_months
 
 
+def _check_short_lags(n_short_lags: object) -> int:
+    """DU-005's bound: at least one lag, at most twelve."""
+    if type(n_short_lags) is not int or not MIN_SHORT_LAGS <= n_short_lags <= MAX_SHORT_LAGS:
+        raise ArSkipError(
+            f"n_short_lags {n_short_lags!r} must be an integer in "
+            f"[{MIN_SHORT_LAGS}, {MAX_SHORT_LAGS}] (DU-005)"
+        )
+    return n_short_lags
+
+
+def _check_sd_window(sd_window: object) -> int:
+    """DU-005's bound: at least two changes, at most twelve."""
+    if type(sd_window) is not int or not MIN_SD_WINDOW <= sd_window <= MAX_SD_WINDOW:
+        raise ArSkipError(
+            f"sd_window {sd_window!r} must be an integer in "
+            f"[{MIN_SD_WINDOW}, {MAX_SD_WINDOW}] (DU-005)"
+        )
+    return sd_window
+
+
+def _check_positive_scale(ar_decay_scale: object) -> float:
+    if not isinstance(ar_decay_scale, (int, float)) or isinstance(ar_decay_scale, bool):
+        raise ArSkipError(f"ar_decay_scale {ar_decay_scale!r} must be a number")
+    scale = float(ar_decay_scale)
+    if not np.isfinite(scale) or scale < 0.0:
+        raise ArSkipError(f"ar_decay_scale {ar_decay_scale!r} must be finite and nonnegative")
+    return scale
+
+
 def _month_end(origin: DateLike) -> pd.Timestamp:
     stamp = pd.Timestamp(origin)
     if stamp.tzinfo is not None:
@@ -141,16 +188,78 @@ def _month_end(origin: DateLike) -> pd.Timestamp:
     return stamp
 
 
-def ar_feature_names(horizon: int) -> tuple[str, ...]:
-    """The fixed column order for one horizon (plan §2.1, A-4)."""
+def ar_feature_names(
+    horizon: int,
+    *,
+    n_short_lags: int = N_SHORT_LAGS,
+    sd_window: int = SD_WINDOW,
+) -> tuple[str, ...]:
+    """The column order for one horizon (plan §2.1, A-4; the two tunable terms per DU-005).
+
+    Short-lag names follow the count — ``d0`` … ``d{n-1}`` — and the volatility
+    column is named for its window, ``sd{w}``. With the starting values this is
+    exactly the order A-4 registers: ``d0, d1, d2``, the horizon's cumulative
+    terms, ``sd12``, then Fourier-2.
+    """
     steps = _check_horizon(horizon)
+    lags = _check_short_lags(n_short_lags)
+    window = _check_sd_window(sd_window)
     long_terms = tuple(f"c{lag}" for lag in _LONG_LAGS_BY_HORIZON[steps])
-    return ("d0", "d1", "d2", *long_terms, "sd12", "sin_1", "cos_1", "sin_2", "cos_2")
+    short_terms = tuple(f"d{index}" for index in range(lags))
+    return (*short_terms, *long_terms, f"sd{window}", "sin_1", "cos_1", "sin_2", "cos_2")
 
 
 FEATURE_NAMES_BY_HORIZON: Mapping[int, tuple[str, ...]] = MappingProxyType(
     {horizon: ar_feature_names(horizon) for horizon in AR_HORIZONS}
 )
+"""The documented default column order per horizon, at the starting values.
+
+Not the only admissible order any more (DU-005): the short-lag count and the
+volatility window move, so every object that carries feature names is validated
+by parsing the names against the horizon's registered terms rather than by
+comparing with this map. With the starting values the two agree exactly.
+"""
+
+_SHORT_RE = re.compile(r"d(\d+)\Z")
+_SD_RE = re.compile(r"sd(\d+)\Z")
+_CALENDAR_TERMS = ("sin_1", "cos_1", "sin_2", "cos_2")
+
+
+def parse_ar_feature_names(names: Sequence[str], horizon: int) -> tuple[int, int]:
+    """``(n_short_lags, sd_window)`` for a names tuple, or raise.
+
+    Accepts exactly the orders :func:`ar_feature_names` can produce for this
+    horizon: contiguous short lags from ``d0``, the horizon's registered
+    cumulative terms in their registered order, one ``sd{w}`` with ``w`` inside
+    DU-005's bounds, then the four Fourier terms. A tuple that is not such an
+    order — including one produced for another horizon — is refused.
+    """
+    steps = _check_horizon(horizon)
+    order = tuple(names)
+    expected_tail = _LONG_LAGS_BY_HORIZON[steps]
+    if len(order) < len(_CALENDAR_TERMS) + 1 + len(expected_tail) + MIN_SHORT_LAGS:
+        raise ArSkipError(f"horizon {steps}: {order} is too short to be a feature order")
+    if order[-len(_CALENDAR_TERMS):] != _CALENDAR_TERMS:
+        raise ArSkipError(f"horizon {steps}: {order} must end with the four calendar terms")
+    window_match = _SD_RE.match(order[-len(_CALENDAR_TERMS) - 1])
+    if window_match is None:
+        raise ArSkipError(f"horizon {steps}: {order} must carry one volatility column before the calendar terms")
+    window = _check_sd_window(int(window_match.group(1)))
+    middle = order[-len(_CALENDAR_TERMS) - 1 - len(expected_tail):-len(_CALENDAR_TERMS) - 1]
+    if middle != tuple(f"c{lag}" for lag in expected_tail):
+        raise ArSkipError(
+            f"horizon {steps}: {order} must carry the registered cumulative terms "
+            f"{tuple(f'c{lag}' for lag in expected_tail)} in that order, not {middle}"
+        )
+    short = order[:len(order) - len(_CALENDAR_TERMS) - 1 - len(expected_tail)]
+    parsed = tuple(_SHORT_RE.match(name) for name in short)
+    if any(match is None for match in parsed) or [
+        int(match.group(1)) for match in parsed if match is not None
+    ] != list(range(len(short))):
+        raise ArSkipError(
+            f"horizon {steps}: {order} must start with contiguous short lags d0..d{{n-1}}"
+        )
+    return _check_short_lags(len(short)), window
 
 
 def _checked_history(history: pd.Series[float]) -> pd.Series[float]:
@@ -186,9 +295,7 @@ class ArFeatureVector:
     def __post_init__(self) -> None:
         if len(self.months) != LEVELS_REQUIRED:
             raise ArSkipError(f"a row must name {LEVELS_REQUIRED} reference months")
-        expected = FEATURE_NAMES_BY_HORIZON[self.horizon]
-        if self.names != expected:
-            raise ArSkipError(f"horizon {self.horizon} takes the columns {expected}, not {self.names}")
+        parse_ar_feature_names(self.names, self.horizon)   # validate the order, store nothing
         if self.values.shape != (len(self.names),):
             raise ArSkipError(f"values has shape {self.values.shape}, expected {(len(self.names),)}")
         if not bool(np.isfinite(self.values).all()):
@@ -201,6 +308,8 @@ def build_ar_features(
     origin: DateLike,
     horizon: int,
     lag_months: int,
+    n_short_lags: int = N_SHORT_LAGS,
+    sd_window: int = SD_WINDOW,
 ) -> ArFeatureVector:
     """One AR row from ``history``, the raw levels already known at ``origin``.
 
@@ -210,9 +319,17 @@ def build_ar_features(
     later months cannot leak one into the row. The thirteen levels ending at
     the latest admissible published month must all be present and positive;
     otherwise this raises, naming the origin and the missing months.
+
+    ``n_short_lags`` and ``sd_window`` are the two tunable terms (DU-005). Their
+    starting values, three and twelve, reproduce the registered order exactly;
+    both are bounded so the required window never exceeds the thirteen levels
+    ``c12`` already needs, so the complete-history training set does not change
+    with them.
     """
     steps = _check_horizon(horizon)
     lag = _check_lag(lag_months)
+    lags = _check_short_lags(n_short_lags)
+    window = _check_sd_window(sd_window)
     asof = _month_end(origin)
     checked = _checked_history(history)
     index = pd.PeriodIndex(checked.index)
@@ -239,17 +356,17 @@ def build_ar_features(
         )
 
     log_levels = np.log(levels)
-    changes = ANNUALISATION * np.diff(log_levels)          # the twelve monthly log changes
+    changes = ANNUALISATION * np.diff(log_levels)          # twelve monthly log changes available
     latest = float(log_levels[-1])
     calendar = fourier2(pd.PeriodIndex([asof.to_period("M")], freq="M"))[0]
     row = np.concatenate([
-        np.array([changes[-1], changes[-2], changes[-3]], dtype=np.float64),
+        np.array([changes[-1 - offset] for offset in range(lags)], dtype=np.float64),
         np.array([_LONG_SCALES[lag_] * (latest - float(log_levels[-1 - lag_]))
                   for lag_ in _LONG_LAGS_BY_HORIZON[steps]], dtype=np.float64),
-        np.array([float(changes.std(ddof=1))], dtype=np.float64),
+        np.array([float(changes[-window:].std(ddof=1))], dtype=np.float64),
         calendar,
     ])
-    names = ar_feature_names(steps)
+    names = ar_feature_names(steps, n_short_lags=lags, sd_window=window)
     if row.shape != (len(names),):
         raise ArSkipError(f"built {row.shape[0]} columns for horizon {steps}, expected {len(names)}")
     return ArFeatureVector(
@@ -304,6 +421,8 @@ def build_ar_matrix(
     *,
     horizon: int,
     lag_months: int,
+    n_short_lags: int = N_SHORT_LAGS,
+    sd_window: int = SD_WINDOW,
 ) -> ArFeatureMatrix:
     """The forecast-facing matrix: every requested origin, or an error.
 
@@ -313,7 +432,9 @@ def build_ar_matrix(
     a silently smaller evaluation set.
     """
     steps = _check_horizon(horizon)
-    names = ar_feature_names(steps)
+    lags = _check_short_lags(n_short_lags)
+    window = _check_sd_window(sd_window)
+    names = ar_feature_names(steps, n_short_lags=lags, sd_window=window)
     rows: list[NDArray[np.float64]] = []
     positions: list[int] = []
     stamps: list[pd.Timestamp] = []
@@ -321,6 +442,7 @@ def build_ar_matrix(
     for entry in origins:
         vector = build_ar_features(
             entry.history, origin=entry.origin, horizon=steps, lag_months=lag_months,
+            n_short_lags=lags, sd_window=window,
         )
         positions.append(entry.position)
         stamps.append(vector.origin)
@@ -406,6 +528,8 @@ def build_ar_design(
     labels: Sequence[float],
     label_known_at: Sequence[pd.Timestamp],
     lag_months: int,
+    n_short_lags: int = N_SHORT_LAGS,
+    sd_window: int = SD_WINDOW,
 ) -> ArDesign:
     """The fold-local fit rows: complete history, eligible origin, published label.
 
@@ -420,6 +544,8 @@ def build_ar_design(
     exactly what a test row at the same origin would see.
     """
     steps = _check_horizon(horizon)
+    lags = _check_short_lags(n_short_lags)
+    window = _check_sd_window(sd_window)
     months = pd.PeriodIndex(fold.month_ends, freq="M")
     if len(labels) != len(months) or len(label_known_at) != len(months):
         raise ArSkipError("labels and label_known_at must have one entry per month end")
@@ -448,6 +574,7 @@ def build_ar_design(
         try:
             vector = build_ar_features(
                 history, origin=fold.month_ends[position], horizon=steps, lag_months=lag_months,
+                n_short_lags=lags, sd_window=window,
             )
         except ArSkipError as error:
             exclusions.append(ArExclusion(position, month, EXCLUSION_INCOMPLETE_HISTORY, str(error)))
@@ -467,7 +594,7 @@ def build_ar_design(
 
     return ArDesign(
         horizon=steps,
-        names=ar_feature_names(steps),
+        names=ar_feature_names(steps, n_short_lags=lags, sd_window=window),
         rows=tuple(rows),
         exclusions=tuple(exclusions),
     )
@@ -514,13 +641,23 @@ class ArHead(nn.Module):
     origin (D-049): the output is ``[B]``, not ``[B, targets]``.
     """
 
-    def __init__(self, horizon: int) -> None:
+    def __init__(
+        self,
+        horizon: int,
+        *,
+        n_short_lags: int = N_SHORT_LAGS,
+        sd_window: int = SD_WINDOW,
+    ) -> None:
         super().__init__()
         steps = _check_horizon(horizon)
-        names = ar_feature_names(steps)
+        lags = _check_short_lags(n_short_lags)
+        window = _check_sd_window(sd_window)
+        names = ar_feature_names(steps, n_short_lags=lags, sd_window=window)
         self.horizon = steps
+        self.n_short_lags = lags
+        self.sd_window = window
         self.names = names
-        self.linear = nn.Linear(len(names), 1)
+        self.linear = nn.Linear(len(names), 1)      # width follows the feature names
         self.reset_parameters()
 
     @property
@@ -568,9 +705,7 @@ def fit_ar_head(
     a head.
     """
     steps = _check_horizon(design.horizon)
-    names = ar_feature_names(steps)
-    if design.names != names:
-        raise ArSkipError(f"design columns {design.names} are not the horizon {steps} order {names}")
+    lags, window = parse_ar_feature_names(design.names, steps)
     matrix = design.matrix
     labels = design.labels
     if matrix.shape[0] == 0:
@@ -588,7 +723,7 @@ def fit_ar_head(
     if not bool(np.isfinite(fitted).all()):
         raise ArSkipError("the least-squares fitted values are not finite")
 
-    head = ArHead(steps)
+    head = ArHead(steps, n_short_lags=lags, sd_window=window)
     if device is not None:
         head = head.to(device)
     target = head.linear.weight
@@ -606,7 +741,7 @@ def fit_ar_head(
 
     return head, ArFitReport(
         horizon=steps,
-        names=names,
+        names=design.names,
         positions=design.positions,
         origins=tuple(row.origin for row in design.rows),
         n_rows=matrix.shape[0],
@@ -704,21 +839,27 @@ def ar_parameter_groups(
     residual_parameters: Iterable[nn.Parameter] = (),
     *,
     residual_weight_decay: float,
+    ar_decay_scale: float = AR_WEIGHT_DECAY_SCALE,
 ) -> tuple[ArParameterGroup, ...]:
-    """Decay the AR weight at ``0.1 * residual_weight_decay``, the AR bias at 0.
+    """Decay the AR weight at ``ar_decay_scale * residual_weight_decay``, the AR bias at 0.
 
-    The residual (and every other supplied) parameter keeps the explicitly
-    passed decay. Every trainable parameter appears exactly once: a parameter
-    supplied twice, or supplied alongside the AR head, raises rather than being
-    decayed twice or silently dropped. No optimiser, learning rate or schedule
-    is chosen here — Task 4.3.x owns those, and ``residual_weight_decay = 0``
-    is a valid input.
+    ``ar_decay_scale`` defaults to the documented starting value, ``0.1``, which
+    is eligible for tuning on the development sample (DU-005, and included only
+    if the Phase 6a plan says so); the intercept is exempt from weight decay by
+    the standard ridge convention, so penalising it cannot pull the forecast
+    level toward zero against the OLS initialisation. The residual (and every
+    other supplied) parameter keeps the explicitly passed decay. Every trainable
+    parameter appears exactly once: a parameter supplied twice, or supplied
+    alongside the AR head, raises rather than being decayed twice or silently
+    dropped. No optimiser, learning rate or schedule is chosen here — Task 4.3.x
+    owns those, and ``residual_weight_decay = 0`` is a valid input.
     """
     decay = float(residual_weight_decay)
     if not np.isfinite(decay) or decay < 0.0:
         raise ArSkipError(
             f"residual_weight_decay {residual_weight_decay!r} must be finite and nonnegative"
         )
+    scale = _check_positive_scale(ar_decay_scale)
 
     seen: dict[int, str] = {id(ar_head.weight): "ar_head", id(ar_head.bias): "ar_head"}
     residual: list[nn.Parameter] = []
@@ -736,7 +877,7 @@ def ar_parameter_groups(
         residual.append(parameter)
 
     return (
-        ArParameterGroup("ar_weight", (ar_head.weight,), AR_WEIGHT_DECAY_SCALE * decay),
+        ArParameterGroup("ar_weight", (ar_head.weight,), scale * decay),
         ArParameterGroup("ar_bias", (ar_head.bias,), 0.0),
         ArParameterGroup("residual", tuple(residual), decay),
     )

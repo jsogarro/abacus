@@ -2230,49 +2230,67 @@ file, cannot materialize, calls no network, and imports only `numpy`, `pandas`,
 `torch` plus `model.tensors`, `timing` and `experiment_contracts`.
 
 - `AR_HORIZONS = (1, 3, 6, 12)`, `ANNUALISATION = 1200.0`,
-  `LEVELS_REQUIRED = 13`, `AR_WEIGHT_DECAY_SCALE = 0.1` and
-  `CPI_NODE = "CPIAUCNS"` (D-054, D-057).
-- `ar_feature_names(horizon)` / `FEATURE_NAMES_BY_HORIZON`: the fixed column
-  order — `d0, d1, d2`, then the horizon's cumulative terms (`c12` at h = 1;
-  `c3, c12` at h = 3; `c6, c12` at h = 6 and h = 12, per A-4), then `sd12`,
-  then `sin_1, cos_1, sin_2, cos_2` (D-054). Nine columns at h = 1, ten
-  otherwise.
-- `build_ar_features(history, *, origin, horizon, lag_months) ->
-  ArFeatureVector`: one row from the raw CPI levels already known at `origin`.
-  Every inflation and volatility value is an annualised log percent;
-  `sd12` is the sample SD (`ddof=1`) of the twelve monthly log changes ending
-  at the anchor, with no `sqrt(12)`. The Fourier terms are the existing
-  helper's, evaluated at the **forecast origin's** calendar month. The anchor
-  is the latest reference month at or before `origin_month − lag_months` that
-  the history actually carries, so a late release moves the anchor back and a
-  history carrying later months cannot leak one in (D-055). A missing,
-  non-positive or non-finite level inside the required thirteen raises
-  `ArSkipError` naming the origin and the missing months; nothing is filled,
-  substituted or carried forward (D-056, DU-004).
-- `class ArOrigin`, `build_ar_matrix(origins, *, horizon, lag_months) ->
-  ArFeatureMatrix`: the forecast-facing path. It has no exclusion path, so an
-  incomplete window raises rather than producing a short row or a zero AR
-  contribution (D-056).
+  `LEVELS_REQUIRED = 13`, `CPI_NODE = "CPIAUCNS"`, and the three starting
+  values with their declared bounds: `AR_WEIGHT_DECAY_SCALE = 0.1`,
+  `N_SHORT_LAGS = 3`, `SD_WINDOW = 12`, `MIN_SHORT_LAGS`/`MAX_SHORT_LAGS =
+  1`/`12` and `MIN_SD_WINDOW`/`MAX_SD_WINDOW = 2`/`12` (D-054, D-057, DU-005).
+  The three starting values are tunable — eligible for the Phase 6a search,
+  with inclusion set in that plan — and their defaults reproduce the
+  pre-change behaviour bit-for-bit. The bounds are what keep the required
+  history inside the thirteen levels `c12` already needs, so the
+  complete-history training set does not move with them.
+- `ar_feature_names(horizon, *, n_short_lags=3, sd_window=12)` /
+  `FEATURE_NAMES_BY_HORIZON`: the column order — short lags `d0` … `d{n-1}`,
+  then the horizon's cumulative terms (`c12` at h = 1; `c3, c12` at h = 3;
+  `c6, c12` at h = 6 and h = 12, per A-4), then one volatility column named
+  for its window (`sd12` by default), then `sin_1, cos_1, sin_2, cos_2`
+  (D-054). Nine columns at h = 1 and ten otherwise **at the starting values**;
+  the count follows `n_short_lags`. `FEATURE_NAMES_BY_HORIZON` holds the
+  default order only. `parse_ar_feature_names(names, horizon)` returns the
+  `(n_short_lags, sd_window)` a names tuple encodes, and refuses any order the
+  builder could not have produced for that horizon; the row, design and head
+  validators use it instead of comparing with the map.
+- `build_ar_features(history, *, origin, horizon, lag_months, n_short_lags=3,
+  sd_window=12) -> ArFeatureVector`: one row from the raw CPI levels already
+  known at `origin`. Every inflation and volatility value is an annualised log
+  percent; the volatility column is the sample SD (`ddof=1`) of the
+  `sd_window` monthly log changes ending at the anchor, with no `sqrt(12)`. The
+  Fourier terms are the existing helper's, evaluated at the **forecast
+  origin's** calendar month. The anchor is the latest reference month at or
+  before `origin_month − lag_months` that the history actually carries, so a
+  late release moves the anchor back and a history carrying later months
+  cannot leak one in (D-055). A missing, non-positive or non-finite level
+  inside the required thirteen raises `ArSkipError` naming the origin and the
+  missing months; nothing is filled, substituted or carried forward (D-056,
+  DU-004). A `n_short_lags` or `sd_window` outside DU-005's bounds raises.
+- `class ArOrigin`, `build_ar_matrix(origins, *, horizon, lag_months,
+  n_short_lags=3, sd_window=12) -> ArFeatureMatrix`: the forecast-facing path.
+  It has no exclusion path, so an incomplete window raises rather than
+  producing a short row or a zero AR contribution (D-056).
 - `build_ar_design(histories, *, fold, horizon, labels, label_known_at,
-  lag_months) -> ArDesign`: the fold-local fit rows. Positions are the fold's
-  training positions at or before `last_label_eligible_origin` — one purge,
-  never two — intersected with complete own-history windows, finite labels and
-  labels published no later than the fold's first test origin. Each dropped
-  position is reported in `ArDesign.exclusions` with a reason
-  (`no_history_for_origin`, `incomplete_cpi_history`, `label_unavailable`,
+  lag_months, n_short_lags=3, sd_window=12) -> ArDesign`: the fold-local fit
+  rows. Positions are the fold's training positions at or before
+  `last_label_eligible_origin` — one purge, never two — intersected with
+  complete own-history windows, finite labels and labels published no later
+  than the fold's first test origin. Each dropped position is reported in
+  `ArDesign.exclusions` with a reason (`no_history_for_origin`,
+  `incomplete_cpi_history`, `label_unavailable`,
   `label_published_after_fold_start`,
   `after_last_label_eligible_origin`); the `FoldWindow` is never modified.
   `ArDesign.matrix`, `.labels`, `.positions`, `.exclusion_reasons()` and
   `.summary()` expose the result.
 - `class ArHead(nn.Module)` / `fit_ar_head(design, *, device=None) ->
-  (ArHead, ArFitReport)`: a linear layer with a bias, initialised by
-  unregularised least squares with an explicit intercept column in float64
+  (ArHead, ArFitReport)`: a linear layer with a bias whose width is derived
+  from the feature names, initialised by unregularised least squares with an
+  explicit intercept column in float64
   (`numpy.linalg.lstsq(..., rcond=None)`) and copied in under `no_grad` with
-  `requires_grad=True` retained (D-058). A rank-deficient design takes
-  NumPy's minimum-norm solution and is reported as rank deficient; no usable
-  row, a non-finite input or a non-finite fit raises. `ArFitReport` records
-  the rows, parameters, rank, intercept, coefficients and residual sum of
-  squares for the execution log.
+  `requires_grad=True` retained (D-058). `ArHead(horizon, *, n_short_lags=3,
+  sd_window=12)` builds the head for a given order. A rank-deficient design
+  takes NumPy's minimum-norm solution and is reported as rank deficient — the
+  h = 3 design is rank deficient by one at the starting values, because `c3`
+  is exactly the mean of `d0, d1, d2`; no usable row, a non-finite input or a
+  non-finite fit raises. `ArFitReport` records the rows, parameters, rank,
+  intercept, coefficients and residual sum of squares for the execution log.
 - `cpi_position(node_ids)`, `skip_features(h0, h2, *, node_ids, origin=None)`:
   the CPI node's position in the frozen node order, and `[h0_CPI || h2_CPI]`
   from two `[batch, time, nodes, hidden]` outputs — `[batch, time, 2H]`, or
@@ -2282,11 +2300,14 @@ file, cannot materialize, calls no network, and imports only `numpy`, `pandas`,
   `[batch]` shapes, dtype and device so `[batch] + [batch, 1]` cannot
   broadcast; a zero residual reproduces the AR prediction exactly (D-059).
 - `ar_parameter_groups(ar_head, residual_parameters=(), *,
-  residual_weight_decay) -> tuple[ArParameterGroup, ...]`: three groups —
-  `ar_weight` at `0.1 × residual_weight_decay`, `ar_bias` at `0`, and
-  `residual` at the passed decay. Every trainable parameter appears exactly
-  once; a duplicate, a frozen parameter or a negative/non-finite decay raises.
-  No optimiser, learning rate or search routine is chosen here (D-057).
+  residual_weight_decay, ar_decay_scale=0.1) -> tuple[ArParameterGroup, ...]`:
+  three groups — `ar_weight` at `ar_decay_scale × residual_weight_decay`,
+  `ar_bias` at `0`, and `residual` at the passed decay. The multiplier
+  defaults to the documented starting value and is tunable (D-057, DU-005);
+  the intercept stays exempt from weight decay by the standard ridge
+  convention. Every trainable parameter appears exactly once; a duplicate, a
+  frozen parameter, a negative/non-finite decay or a negative/non-finite scale
+  raises. No optimiser, learning rate or search routine is chosen here.
 
 Who selects the CPI history, and why the caller must: the builder cannot see
 vintages, so the notebook caller selects the as-of history and keeps the
