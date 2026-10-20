@@ -2285,8 +2285,8 @@ feature tensor the encoder reads.
 ### model/training.py — Task 4.3.2
 
 - `DROPOUT = 0.1`, `LEARNING_RATE = 3e-3`, `LINEAR_HEAD_LR_RATIO = 0.1`,
-  `WEIGHT_DECAY = 1e-1`, `LINEAR_HEAD_WEIGHT_DECAY = 1e-2`, `EPOCHS = 300`:
-  D-057's frozen starting values. Callers pass `DROPOUT` to both `RGATStack`
+  `WEIGHT_DECAY = 1e-1`, `LINEAR_HEAD_WEIGHT_DECAY = 1e-2`, `EPOCHS = 20`:
+  D-057's frozen starting values (the epoch budget as revised by D-059). Callers pass `DROPOUT` to both `RGATStack`
   and `MLPDecoder`; their own defaults stay 0.
 - `param_groups(model, *, linear_heads=(), lr, linear_head_lr=None,
   weight_decay, linear_head_weight_decay) -> list[dict[str, object]]`: model

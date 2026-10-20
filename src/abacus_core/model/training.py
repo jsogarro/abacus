@@ -23,7 +23,7 @@ LEARNING_RATE = 3e-3
 LINEAR_HEAD_LR_RATIO = 0.1          # frozen as a ratio so a tuned lr cannot invert PR-10.2's ordering
 WEIGHT_DECAY = 1e-1
 LINEAR_HEAD_WEIGHT_DECAY = 1e-2
-EPOCHS = 300
+EPOCHS = 20                         # D-059: 300 let g interpolate noise and lose to the nested OLS
 
 
 def _check_rate(name: str, value: float, *, positive: bool) -> None:

@@ -118,7 +118,7 @@ class ParamGroupTests(unittest.TestCase):
 
     def test_frozen_defaults(self):                                  # D-057: a change here is a protocol change
         self.assertEqual((DROPOUT, LEARNING_RATE, LINEAR_HEAD_LR_RATIO, WEIGHT_DECAY, LINEAR_HEAD_WEIGHT_DECAY, EPOCHS),
-                         (0.1, 3e-3, 0.1, 1e-1, 1e-2, 300))
+                         (0.1, 3e-3, 0.1, 1e-1, 1e-2, 20))
 
 
 class FixedEpochTests(unittest.TestCase):
