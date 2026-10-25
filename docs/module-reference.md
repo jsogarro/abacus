@@ -2096,6 +2096,232 @@ this module stays data-only.
 `tests/shared/test_diagnostics.py` (12 test functions) is the only test file
 that imports `abacus_core.diagnostics`.
 
+## src/abacus_core/model/
+
+The Phase 4 model subpackage. It is a subpackage on purpose (D-036):
+`materialize._source_digest` hashes the top-level `abacus_core/*.py` files
+only, so nothing here can stale the `data/derived-v5` manifests. Every module
+imports `torch` and none imports `torch_geometric`, which ships no type
+information and would fail the package's strict mypy gate.
+
+### model/tensors.py — Task 4.1.2
+
+Turns one as-of history (months × nodes, already transformed) into the
+feature tensor the encoder reads.
+
+- `FEATURE_NAMES = ("value", "observed", "sin_1", "cos_1", "sin_2",
+  "cos_2")`, with `VALUE = 0` and `OBSERVED = 1` as the index constants
+  (D-037).
+- `fourier2(months: pd.PeriodIndex) -> NDArray[np.float64]`: the Fourier-2
+  calendar terms, shape `[time, 4]`.
+- `class NodeScaler`: frozen dataclass, one `mean` and one `scale` per node.
+- `fit_node_scaler(frame, node_ids, fit_positions) -> NodeScaler`: fits on the
+  listed row positions only; an unobserved or constant node gets mean 0 and
+  scale 1.
+- `class PanelTensor`: frozen dataclass with `features` (`[time, nodes, 6]`,
+  float32, finite), `months` and `node_ids`.
+- `build_panel_tensor(frame, node_ids, seasonal_nodes, scaler) ->
+  PanelTensor`: an unobserved month becomes `value = 0`, `observed = 0`;
+  nothing is filled from data.
+- `class PanelError(ValueError)`: raised for a non-monthly or gapped index,
+  infinite values, unknown nodes, or a scaler fitted for a different node
+  order.
+
+### model/dataset.py — Task 4.1.1
+
+- `class Sample(NamedTuple)`: `x` (`[lookback, nodes, features]`),
+  `node_present` (`[nodes]` bool), `y` and `y_mask` (scalar, or `[targets]`
+  when the dataset was given `[months, targets]` labels, D-049), `origin`. The default
+  collate stacks samples into a batched `Sample` whose `x` is the 4D tensor
+  `[batch, time, nodes, features]`.
+- `class WindowDataset(Dataset[Sample])`: built from `(panel, origin
+  position)` pairs, a `targets` tensor on the same month grid, and a
+  `lookback`. A window ends at its origin and never reaches past it; months
+  before the grid are left-padded as unobserved; a node with no observed
+  month in the window is absent (D-038); a missing label is masked, not
+  invented, and a non-finite label is masked too. Each sample names its own
+  panel, so every origin, training or test, carries the panel built from the
+  history as known at that origin (PR-3.3, PR-19.12, D-044). All panels must
+  share one month grid and one node order, and the dataset keeps its own copy
+  of the targets.
+
+### model/tcn.py — Task 4.2.1
+
+- `KERNEL_SIZE = 3`, `HIDDEN_WIDTH = 16`, `RECEPTIVE_FIELD_CAP = 36`.
+- `DILATIONS_BY_HORIZON` and `RECEPTIVE_FIELD_BAND`: the pre-registered
+  dilation set and receptive-field band per horizon (PR-10.4, D-039).
+- `receptive_field(kernel_size, dilations) -> int` and
+  `dilations_for_horizon(horizon) -> tuple[int, ...]`.
+- `class CausalTCN(nn.Module)`: one encoder shared across nodes, `[batch,
+  time, nodes, features]` to `[batch, time, nodes, hidden]`. Every
+  convolution pads on the left only, by `(kernel - 1) * dilation`. The
+  constructor refuses a horizon off the ladder or a receptive field outside
+  its band.
+
+### model/edges.py — Task 4.1.3
+
+- `RELATION_MACRO_TO_MACRO = 0`, with `RELATION_MACRO_TO_CORPORATE = 1` and
+  `RELATION_CORPORATE_TO_CORPORATE = 2` reserved.
+- `class EdgeKey(NamedTuple)`: `arm, horizon, fold_id, n_nodes`.
+- `class EdgeIndex`: frozen dataclass with `key`, `node_ids`, `edge_index`
+  (`[2, E]` int64, row 0 source, row 1 target), `edge_type` (`[E]` int64) and
+  `edge_weight` (`[E]` float32). `E` may be zero.
+- `build_edge_index(edgeset, node_ids, *, weights=None, present=None,
+  relation=0) -> EdgeIndex`: sorts edges by position so the result does not
+  depend on the order the `EdgeSet` listed them in, drops edges touching an
+  absent node, and raises `ContractViolation` for an endpoint outside
+  `node_ids`, a duplicate edge, an `EdgeSet` with no horizon, a missing
+  weight, or a weight that is not finite and non-negative as float32 (D-041).
+
+### model/invariants.py — Task 4.2.2
+
+- `assert_no_future_dependence(module, x, *, seed=0)`: Invariant 2
+  (PR-19.2). For every step `t` it replaces all inputs after `t` with noise
+  and requires the outputs up to `t` to be bit-identical. It checks both
+  evaluation and training mode, `RANDOM_STATES` (4) random states per mode
+  and `PERTURBATION_SCALES` (1, 10, 1000) at every step, runs each forward
+  pass on a fresh copy of the module, and compares bits, not values. It is a
+  test, not a proof (D-045). It has no side effects on the caller's module or
+  random stream. The standing CI check and the real-data dry run (Task
+  4.2.3) call this same function.
+- `class CausalityViolation(AssertionError)`.
+
+### model/rgat.py — Task 4.2.4
+
+- `NUM_RELATIONS = 3` (the three relation slots in `edges.py`) and
+  `RGAT_LAYERS = 2` (PR-10.5).
+- `node_present_by_step(observed) -> Tensor`: `[batch, time, nodes]`
+  observed flags to presence, True from a node's first observed month on.
+  At the origin step it equals the dataset's `node_present` (D-038); earlier
+  steps never read later months (D-052).
+- `class RelationalGraphAttention(nn.Module)`: one relation-specific
+  graph-attention layer in WIRGAT form (D-051). `forward(x, edge_index,
+  edge_type, node_present=None)` maps `[batch, time, nodes, features]` to
+  `[batch, time, nodes, out]` and returns the attention `[batch, time, E]`
+  with it. Attention sums to one over a target's in-edges within each
+  relation; a root transform keeps a node with no live in-edges finite.
+  `edge_weight` is not read (D-050). `node_present` is `[batch, time, nodes]`;
+  an edge is live at a step only while both its source and its target are
+  present, so an absent node neither sends nor receives (D-052). Each
+  relation's weight matrix gets its own Xavier initialisation. `dropout` is
+  applied to the attention weights before they scale the messages; the
+  returned attention is the softmax before dropout. It raises `ValueError` for a malformed graph, a node
+  index outside the node axis, a relation id outside the slots, a graph
+  that is not int32 or int64, or a `node_present` that is not bool or has
+  the wrong shape. It projects each node once per relation and then
+  gathers per edge, so no per-edge weight matrix is built. Projection
+  storage grows with nodes times relations; the gathered messages still
+  take storage proportional to edges times output width.
+- `class RGATOutput(NamedTuple)`: `h` (`[batch, time, nodes, hidden]`, the
+  node embeddings after both layers), `attention` (one `[batch, time, E]`
+  per layer) and `embeddings` (every layer's node embeddings: h¹ after the
+  ELU, then h², which is `h`). Both are retrievable per PR-10.6.
+- `class RGATStack(nn.Module)`: two layers, ELU between them, dropout on
+  each layer's input. Its one `dropout` value also sets each layer's
+  attention dropout, so it acts twice per layer (D-051). `forward(h0, edge_index, edge_type, node_present=None)
+  -> RGATOutput`. It mixes nodes, never time steps, so the encoder-then-R-GAT
+  stack passes Invariant 2 (D-052).
+
+### model/decoder.py — Tasks 4.2.5, 4.2.6
+
+- `class MLPDecoder(nn.Module)`: g(·). `MLPDecoder(hidden, *, dropout=0.0)`
+  maps `[batch, nodes, 2·hidden]` to `[batch, nodes]` through
+  `2H → H → 1` with ELU and dropout on the hidden layer. It is shared across
+  nodes and outputs standardised units. Its last layer (`out`) starts at
+  zero, so g = 0 at initialisation (D-054). It raises `ValueError` for an
+  input of the wrong width.
+- `class ModelOutput(NamedTuple)`: `pred` (`[batch, K]`, raw units; target 0
+  is the CPI forecast including `linear_terms`), `g` (`[batch, nodes]`),
+  `h0` (`[batch, time, nodes, hidden]`, the encoder output on the skip
+  path), `attention` (one `[batch, time, E]` per R-GAT layer) and
+  `embeddings` (h¹ and h², each `[batch, time, nodes, hidden]`). RQ3 reads
+  the origin step `[:, -1]`; attention columns follow `edge_index` order
+  (PR-10.6). Under Arm 5 `attention` and `embeddings` are empty tuples.
+- `class STGNN(nn.Module)`: `STGNN(encoder, rgat, decoder, target_nodes,
+  scale, *, zero_graph=False)`. `forward(x, edge_index, edge_type,
+  linear_terms=None) -> ModelOutput` runs the encoder, the R-GAT on the
+  per-step presence from `x[..., OBSERVED]`, the `[h⁰ ‖ h²]` concat at the
+  origin step and g, then predicts target k as `μ_k + s_k·g` at node
+  `target_nodes[k]`. Target 0 must be CPI and also adds `linear_terms`
+  (`[batch]`), the seam for the AR head (4.2.4a) and the decomposition head
+  (4.2.5a), which must predict the centred target y − μ_CPI as one joint
+  OLS fit with an intercept (D-054). `zero_graph=True` is Arm 5: h² is zero
+  for every node and the R-GAT is skipped. It raises `ValueError` for empty,
+  repeated or negative `target_nodes`, a target node outside the panel, a
+  `scale` of the wrong length, or `linear_terms` that are not `[batch]`.
+
+### model/loss.py — Task 4.3.1
+
+- `class TargetScale(NamedTuple)`: `mean` and `scale`, each `[K]` float32.
+- `fit_target_scale(targets, fit_rows, mask=None) -> TargetScale`: per-target
+  mean and population SD over `fit_rows` only, keeping finite values and,
+  when given, `mask`. A target with no label gets mean 0 and scale 1; one
+  whose labels do not spread (including a single label) keeps its observed
+  mean with scale 1, unlike `fit_node_scaler`'s (0, 1) for features (D-037,
+  D-055). A spread too small for float32 counts as none. `targets` is
+  `[months]` or `[months, K]`. It raises `ValueError` for another rank, for
+  empty, repeated, non-integer or out-of-range rows, or a mask that is not
+  bool or has the wrong shape.
+- `check_target_scale(scale, targets)`: raises `ValueError` unless there is
+  one finite mean and one finite, positive scale per target. `STGNN` and
+  `supervised_loss` both call it.
+- `label_mask(y_mask, node_present, target_nodes) -> Tensor`: `[batch, K]`,
+  a label counts only if it exists and its node is present at the origin
+  (D-052). It raises `ValueError` for shapes that do not match, non-bool
+  tensors, or a target node that is not an integer inside the panel.
+- `masked_mse(pred, y, mask) -> Tensor`: `[K]` mean squared error per target
+  over valid rows; a target with none gives 0. The square is taken outside
+  the masking, so a NaN or inf in a masked label or prediction contributes
+  exactly zero gradient (PR-19.4).
+- `supervised_loss(pred, y, mask, scale, *, lam, n_aux) -> Tensor`:
+  `(L_CPI + λ·(1/N)·Σ_j L_j/s²_j) / s²_CPI` with N = `n_aux`, which must
+  equal K − 1 (A-11, PR-12.2, PR-12.3, D-055). The bracket is PR-12.2's
+  registered objective, so λ is the preregistered λ; the division by s²_CPI
+  only puts the loss in standardised units. λ = 0 or `n_aux` = 0 scores the CPI
+  column alone, bit-identical to λ > 0 with every auxiliary label masked.
+  It raises `ValueError` for a negative or non-finite λ, mismatched shapes,
+  a non-bool mask, an invalid scale, or a wrong `n_aux`.
+
+### model/training.py — Task 4.3.2
+
+- `DROPOUT = 0.1`, `LEARNING_RATE = 3e-3`, `LINEAR_HEAD_LR_RATIO = 0.1`,
+  `WEIGHT_DECAY = 1e-1`, `LINEAR_HEAD_WEIGHT_DECAY = 1e-2`, `EPOCHS = 20`:
+  D-057's frozen starting values (the epoch budget as revised by D-059). Callers pass `DROPOUT` to both `RGATStack`
+  and `MLPDecoder`; their own defaults stay 0.
+- `param_groups(model, *, linear_heads=(), lr, linear_head_lr=None,
+  weight_decay, linear_head_weight_decay) -> list[dict[str, object]]`: model
+  weights at `weight_decay`, every bias at 0, and the listed linear heads'
+  weights at the lower head decay. Every group carries its own lr; the head
+  lr defaults to `lr · LINEAR_HEAD_LR_RATIO`, so the ordering holds however
+  the optimizer is built. A bias is a parameter whose name ends in `bias`; a
+  head must register its intercept under such a name. A head may be
+  registered on the model; listed heads move to the head group, and every
+  parameter appears exactly once. An unlisted head gets the model's decay and
+  lr. It raises `ValueError` for a learning rate that is not finite and
+  positive, a decay that is not finite and non-negative, a head lr or head
+  decay not strictly below the model's (when heads are listed), or a head
+  parameter listed twice (PR-10.2).
+- `make_optimizer(model, *, linear_heads=(), lr, linear_head_lr=None, ...)
+  -> torch.optim.AdamW`: AdamW (decoupled weight decay, not an L2 term in
+  the loss) over `param_groups`, with the same arguments and checks.
+- `fit_fixed_epochs(modules, step, optimizer, epochs=EPOCHS) -> list[float]`:
+  puts `modules` in training mode, leaves them there, and runs exactly
+  `epochs` full-batch updates of the loss `step()` returns, returning each
+  epoch's training loss. It takes no validation data, so it cannot stop
+  early (PR-3.8). It raises `ValueError` for an epoch count that is not a
+  positive int, and `FloatingPointError` for a non-finite loss or gradient,
+  before the optimizer steps.
+
+### Tests
+
+`tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
+(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (17),
+`test_model_loss.py` (22), `test_model_training.py` (19) and `test_tcn_causality.py` (16). The last is the
+Invariant 2 standing check: it sits in `tests/shared`, so the required
+`abacus-shared-tests` job runs it on every pull request to `main`. Its
+`TheCheckCanFailTests` class runs the same assertion against encoders that do
+look ahead and requires each to be rejected.
+
 ---
 
 # Notebook compatibility modules
