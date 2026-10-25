@@ -124,7 +124,8 @@ def check(root: Path, commit: str) -> list[str]:
         return None if shown.returncode else {n.name for n in code_map.top_level_defs(ast.parse(shown.stdout))}
 
     with tempfile.TemporaryDirectory(prefix="abacus-pre-push-") as tmp:
-        snapshot = subprocess.run(["git", "archive", commit, "--", *SNAPSHOT], cwd=root, check=True, capture_output=True)
+        present = git(root, "ls-tree", "--name-only", commit, "--", *SNAPSHOT).stdout.split()  # an old commit may lack some
+        snapshot = subprocess.run(["git", "archive", commit, "--", *present], cwd=root, check=True, capture_output=True)
         with tarfile.open(fileobj=io.BytesIO(snapshot.stdout)) as tar:
             tar.extractall(tmp, filter="data")
         defs, _ = code_map.definitions(Path(tmp))
