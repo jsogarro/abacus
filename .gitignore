@@ -19,6 +19,11 @@
 !/.cursor/rules/
 !/.cursor/rules/abacus.mdc
 
+# Shared agent skills, one directory per skill (see AGENTS.md "Agent skills").
+!/.claude/
+!/.claude/skills/
+!/.claude/skills/**
+
 # Pinned notebook/script environment; the dashboard image lives outside this repository.
 !/Dockerfile
 !/.dockerignore

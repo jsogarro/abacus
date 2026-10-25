@@ -191,6 +191,21 @@ Read this before making changes.
   `chore/`, `harness/`, `prereg/`, `contracts/`, `verify/`, `repro/`, …).
   It isn't CI-enforced, but match it.
 
+## Agent skills
+
+Shared, task-specific procedures live in `.claude/skills/<name>/SKILL.md`.
+Claude Code loads them automatically; any other agent should read the
+matching `SKILL.md` before doing that task. Current skills:
+
+- `resolving-merge-conflicts`: bring `main` into a conflicting PR branch.
+- `fixing-ci-failures`: diagnose and fix a red `abacus-shared-tests` or
+  `abacus-csv-quality` check.
+
+To add one, create `.claude/skills/<verb-ing-name>/SKILL.md` with `name` and
+`description` frontmatter (the description says *when* to use it), list it
+here, and open a PR like any other change. `.gitignore` already admits
+everything under `.claude/skills/`.
+
 ## Things that silently break
 
 - Committing a notebook edit without regenerating its Python export (or
