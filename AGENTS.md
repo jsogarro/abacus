@@ -197,9 +197,41 @@ Shared, task-specific procedures live in `.claude/skills/<name>/SKILL.md`.
 Claude Code loads them automatically; any other agent should read the
 matching `SKILL.md` before doing that task. Current skills:
 
+- `reviewing-code`: review a change for Python, data-science, statistical
+  and repo-rule problems.
+- `finding-dead-code`: find module code the notebook never reaches.
+- `documenting-code`: keep `docs/` (especially `module-reference.md`) in
+  step with the code.
+- `explaining-code`: explain a change or part of the project, with diagrams.
 - `resolving-merge-conflicts`: bring `main` into a conflicting PR branch.
 - `fixing-ci-failures`: diagnose and fix a red `abacus-shared-tests` or
   `abacus-csv-quality` check.
+
+The deterministic checks these skills rely on live in `scripts/code_map.py`
+(stdlib only, no Docker): `unused`, `docs` and `graph`.
+
+### Before you push
+
+Every push to a PR reruns about 45 minutes of CI, so do these first, in order:
+
+1. Run the `reviewing-code` skill on your own diff (`git diff origin/main...HEAD`)
+   and fix every CRITICAL and HIGH finding.
+2. If you added or changed a module or public function, run the
+   `documenting-code` skill. `python3 scripts/code_map.py docs` must not list
+   your modules or names.
+3. If you added module code, run `python3 scripts/code_map.py unused` and make
+   sure your new definitions are reached from the notebook, or say in the PR
+   why not (for example, wiring happens in a later task).
+4. Run `bash scripts/verify-local.sh`, or say in the PR what you could not run.
+5. Put the review summary and anything left open in the PR's Testing section.
+
+### After review
+
+Read the feedback with `gh pr view <N> --comments` and
+`gh api repos/jsogarro/abacus/pulls/<N>/comments` (inline comments). For each
+comment, fix it, or reply with the reason you didn't. Then repeat "Before you
+push" for the changed code. A red check means following the
+`fixing-ci-failures` skill, not rerunning CI.
 
 To add one, create `.claude/skills/<verb-ing-name>/SKILL.md` with `name` and
 `description` frontmatter (the description says *when* to use it), list it

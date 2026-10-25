@@ -13,6 +13,7 @@
 !/scripts/
 !/scripts/verify-local.sh
 !/scripts/run_required_suite.py
+!/scripts/code_map.py
 
 # AI coding agent instructions: AGENTS.md is canonical, these point to it.
 !/.cursor/
