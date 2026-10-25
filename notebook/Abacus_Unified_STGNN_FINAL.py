@@ -3674,3 +3674,174 @@ t424_cpi_in = int((t424_graph.edge_index[1] == 0).sum())
 print("4.2.4 R-GAT on fold", T423_FOLD_ID, "at h =", T423_H, ": edges", t424_graph.edge_index.shape[1],
       "; edges into CPI", t424_cpi_in, "; Invariant 2 PASS on encoder -> R-GAT")
 
+
+# Benchmark Baselines
+
+# In[ ]:
+
+
+# 5.1.1 Atkeson–Ohanian benchmark
+
+def ao_inflation_target(series, horizon_m):
+    log_p = np.log(series.astype(float))
+    shifted = log_p.shift(-horizon_m)
+    return (1200.0 / horizon_m) * (shifted - log_p)
+
+def ao_benchmark_forecast(series, horizon_m, window_m=12):
+    log_p = np.log(series.astype(float))
+    one_step = 1200.0 * log_p.diff(1)
+    return one_step.rolling(window=window_m, min_periods=window_m).mean()
+
+horizon_m = 12
+
+cpi_series = master_features_df["CPIAUCNS__level__value"].dropna()
+
+ao_target = ao_inflation_target(cpi_series, horizon_m)
+ao_forecast = ao_benchmark_forecast(cpi_series, horizon_m)
+
+ao_df = pd.DataFrame({
+    "origin": master_features_df.loc[cpi_series.index, "origin"],
+    "ao_target_h12": ao_target,
+    "ao_forecast_h12": ao_forecast,
+}).dropna()
+
+print("Atkeson–Ohanian benchmark (h=12)")
+print("Rows:", len(ao_df))
+ao_df.head()
+
+# In[ ]:
+
+
+# 5.1.2 Seasonal-naive benchmark
+
+def seasonal_naive_forecast(series):
+    log_p = np.log(series.astype(float))
+    return (1200.0 / 12.0) * (log_p.shift(12) - log_p)
+
+horizon_m = 12
+
+cpi_series = master_features_df["CPIAUCNS__level__value"].dropna()
+
+seasonal_target = ao_inflation_target(cpi_series, horizon_m)
+seasonal_forecast = seasonal_naive_forecast(cpi_series)
+
+seasonal_df = pd.DataFrame({
+    "origin": master_features_df.loc[cpi_series.index, "origin"],
+    "seasonal_target_h12": seasonal_target,
+    "seasonal_forecast_h12": seasonal_forecast,
+}).dropna()
+
+print("Seasonal-naive benchmark (h=12)")
+print("Rows:", len(seasonal_df))
+seasonal_df.head()
+
+# In[ ]:
+
+
+# 5.1.3 Gasoline–oil bridge regression
+
+def bridge_regression_oil_to_gas(oil_hist, gas_hist, month_index):
+
+    common = month_index.intersection(oil_hist.index).intersection(gas_hist.index)
+
+    y = gas_hist.loc[common].iloc[:, 0].astype(float)
+    x = oil_hist.loc[common].iloc[:, 0].astype(float)
+
+    X = sm.add_constant(x)
+
+    model = sm.OLS(y, X, missing="drop").fit()
+
+    pred = model.predict(
+        sm.add_constant(
+            oil_hist.loc[month_index].iloc[:, 0].astype(float)
+        )
+    )
+
+    return pd.Series(
+        pred,
+        index=month_index,
+        name="gas_bridge_from_oil"
+    )
+
+oil_series_id = "DCOILWTICO"
+gas_series_id = "GASREGW"
+
+asof_bridge = pd.Timestamp("2020-12-31")
+
+bridge_hist, bridge_flags = monthly_history_asof(
+    {
+        oil_series_id: events_by_series[oil_series_id],
+        gas_series_id: events_by_series[gas_series_id],
+    },
+    asof_bridge,
+    policies,
+    first_vintages,
+    fallback=False,
+)
+
+month_index = bridge_hist.index
+
+oil_monthly = bridge_hist[[oil_series_id]]
+gas_monthly = bridge_hist[[gas_series_id]]
+
+gas_bridge = bridge_regression_oil_to_gas(
+    oil_monthly,
+    gas_monthly,
+    month_index,
+)
+
+print("Gasoline–oil bridge regression")
+print("Months:", len(gas_bridge))
+gas_bridge.head()
+
+# In[ ]:
+
+
+# 5.1.4 Matched-horizon random-walk benchmark
+
+def rw_inflation_target(series, horizon_m):
+    return ao_inflation_target(series, horizon_m)
+
+def mase_denominator_rw(series, horizon_m):
+
+    pi_h = ao_inflation_target(series, horizon_m)
+
+    rw_pi_h = pd.Series(
+        0.0,
+        index=pi_h.index
+    )
+
+    return float(
+        (pi_h - rw_pi_h).abs().mean()
+    )
+
+horizon_m = 12
+
+cpi_series = master_features_df["CPIAUCNS__level__value"].dropna()
+
+rw_target_h12 = rw_inflation_target(
+    cpi_series,
+    horizon_m
+)
+
+rw_forecast_h12 = pd.Series(
+    0.0,
+    index=rw_target_h12.index
+)
+
+mase_rw_h12 = mase_denominator_rw(
+    cpi_series,
+    horizon_m
+)
+
+rw_df = pd.DataFrame({
+    "origin": master_features_df.loc[cpi_series.index, "origin"],
+    "rw_target_h12": rw_target_h12,
+    "rw_forecast_h12": rw_forecast_h12,
+})
+
+print("Matched-horizon RW benchmark")
+print("Rows:", len(rw_df))
+print("MASE denominator:", round(mase_rw_h12, 4))
+
+rw_df.head()
