@@ -3674,3 +3674,50 @@ t424_cpi_in = int((t424_graph.edge_index[1] == 0).sum())
 print("4.2.4 R-GAT on fold", T423_FOLD_ID, "at h =", T423_H, ": edges", t424_graph.edge_index.shape[1],
       "; edges into CPI", t424_cpi_in, "; Invariant 2 PASS on encoder -> R-GAT")
 
+
+# ### Tasks 4.2.5–4.3.2 on fold 0 at h = 6: full stack, real loss, one backward pass
+# 
+# The decoder g reads [h⁰ ‖ h²] for CPI at the origin and starts at zero, so the forecast starts at
+# the training-window mean (D-054). The loss is the masked multi-output loss (D-055). Here K = 1,
+# the CPI-only case, because auxiliary labels are not yet defined (D-056). Every CPI label is present
+# on this fold, so Invariant 4 is checked by switching off every seventh label in a copy of the mask.
+# No model is fitted (D-047); fitting starts at 6a with D-057's defaults. There is no AR head yet
+# (4.2.4a), so this prediction carries no meaning.
+
+# In[ ]:
+
+
+# 4.2.5-run: encoder -> R-GAT -> skip concat -> g -> masked loss; Invariant 4 on real data.
+from abacus_core.model.decoder import MLPDecoder, STGNN
+from abacus_core.model.loss import fit_target_scale, label_mask, supervised_loss
+
+t425_cpi = t312_nodes.index("CPIAUCNS")
+t425_scale = fit_target_scale(t423_targets, list(t423_train))          # purged training labels only
+torch.manual_seed(T423_SEED)
+t425_model = STGNN(t423_encoder, t424_rgat, MLPDecoder(HIDDEN_WIDTH), (t425_cpi,), t425_scale)
+t425_model.zero_grad(set_to_none=True)                                  # drop 4.2.3's leftover gradients
+t425_out = t425_model(t423_train_batch.x, t424_graph.edge_index, t424_graph.edge_type)
+t425_y = t423_train_batch.y.reshape(-1, 1)
+t425_mask = label_mask(t423_train_batch.y_mask.reshape(-1, 1), t423_train_batch.node_present, (t425_cpi,))
+assert t425_out.attention[0].shape[-1] == t424_graph.edge_index.shape[1]  # PR-10.6 retrievable
+assert len(t425_out.embeddings) == RGAT_LAYERS
+torch.testing.assert_close(t425_out.pred[:, 0], t425_scale.mean.expand(len(t425_y)))  # g = 0 at init
+
+# Invariant 4 (PR-19.4) needs masked labels to check; every CPI label is present, so mask some.
+t425_probe = t425_mask.clone()
+t425_probe[::7] = False
+t425_pred = t425_out.pred.detach().requires_grad_(True)
+t425_loss = supervised_loss(t425_pred, t425_y, t425_probe, t425_scale, lam=0.2, n_aux=0)
+t425_loss.backward()
+assert int((~t425_probe).sum()) > 0
+assert bool(torch.isfinite(t425_loss))
+assert bool((t425_pred.grad[~t425_probe] == 0).all()) and bool((t425_pred.grad[t425_probe] != 0).all())
+
+# One backward pass through the whole stack with the real mask; no optimiser step (D-047).
+supervised_loss(t425_out.pred, t425_y, t425_mask, t425_scale, lam=0.2, n_aux=0).backward()
+assert t425_model.decoder.out.weight.grad is not None and bool(t425_model.decoder.out.weight.grad.abs().sum() > 0)
+assert all(p.grad is None or bool(torch.isfinite(p.grad).all()) for p in t425_model.parameters())
+print("4.2.5-4.3.2 on fold", T423_FOLD_ID, "at h =", T423_H, ": CPI labels", int(t425_mask.sum()),
+      "; masked for the probe", int((~t425_probe).sum()), "; loss", round(float(t425_loss), 4),
+      "; Invariant 4 PASS")
+
