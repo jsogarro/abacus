@@ -19,6 +19,10 @@ git diff --stat origin/main...HEAD            # your branch
 gh pr diff <N> --name-only                    # or a PR
 ```
 
+For a stacked PR (its base is not `main`; `gh pr view <N> --json baseRefName`),
+review against its base, `git diff origin/<base>...HEAD`, so the parent PR's
+files don't show up as this PR's.
+
 Read every changed file in full, plus the callers of any changed function
 (`git grep -n '<name>'`).
 
@@ -30,10 +34,18 @@ Read every changed file in full, plus the callers of any changed function
 | Tests | `python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling` |
 | Dead code | `python3.12 scripts/code_map.py unused` (see the `finding-dead-code` skill) |
 | Docs gaps | `python3.12 scripts/code_map.py docs` |
-| Stale artifacts | `python -m abacus_core.materialize --project-root /work --check` |
+| Stale artifacts | `python -m abacus_core.materialize --project-root /work --check` (in Docker; outside it, pass the checkout path) |
+| Push gate | `python3.12 scripts/pre_push_check.py` (what the pre-push hook will block) |
 
-Use the Docker commands in the `fixing-ci-failures` skill, step 3. A failing
-check is a finding; quote its output.
+Run mypy, tests and materialize in the project image with the Docker commands
+in the `fixing-ci-failures` skill, step 3. Without Docker, a Python 3.12 venv
+pinned to `requirements-ci.txt` and `requirements-typing.lock` works; say in the
+report which you used.
+
+A failing check is a finding; quote its output. If a test fails in a way that
+looks environmental (`ModuleNotFoundError`, a missing file), run the same test
+on `origin/main` in the same environment: only a failure that main doesn't
+have counts against the change.
 
 ## 3. Checklist
 
@@ -60,6 +72,8 @@ check is a finding; quote its output.
 - No new dependency without updating the hash-locked requirements
 - Functions small enough to test; no dead code or speculative options
 - Tests cover the new behavior, including a failing case and, for data code, a leakage check
+- Each new test can fail: break the code it guards (or picture doing so) and the test must go red. A test that mutates a variable it never reads again, or asserts something true by construction, is a finding
+- The defaults production will run (for example a model's default order) are exercised by at least one test
 
 **Repo rules** (AGENTS.md)
 - Notebook export regenerated in Docker; manifests regenerated, never hand-patched

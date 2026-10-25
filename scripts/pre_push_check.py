@@ -1,8 +1,9 @@
 """Pre-push gate: the deterministic part of AGENTS.md "Before you push".
 
-Run by ``.githooks/pre-push`` (enabled by ``scripts/setup.sh``). It compares
-``HEAD`` with ``origin/main`` and blocks the push, naming the skill that fixes
-each problem, when:
+Run by ``.githooks/pre-push`` (enabled by ``scripts/setup.sh``). For each
+commit being pushed (or ``HEAD`` when run by hand) it compares that commit with
+``origin/main`` and blocks the push, naming the skill that fixes each problem,
+when:
 
 - the branch conflicts with main                      -> resolving-merge-conflicts
 - the notebook changed but its Python export did not  -> fixing-ci-failures
@@ -22,19 +23,27 @@ from __future__ import annotations
 
 import argparse
 import ast
+from collections.abc import Callable
+import io
 from pathlib import Path
 import re
 import subprocess
 import sys
+import tarfile
+import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import code_map  # noqa: E402
 
+BASE = "origin/main"
+SNAPSHOT = ("src", "notebook", "tests", "scripts", "docs/module-reference.md")
 NOTEBOOK_PAIRS = (
     ("notebook/Abacus_Unified_STGNN_FINAL.ipynb", "notebook/Abacus_Unified_STGNN_FINAL.py"),
     ("notebook/load_published_data.ipynb", "notebook/load_published_data.py"),
 )
-REVIEWED_CODE = re.compile(r"\.(py|ipynb)$|^pyproject\.toml$|^requirements[^/]*$")
+REVIEWED_CODE = re.compile(
+    r"\.(py|ipynb|sh)$|^pyproject\.toml$|^requirements[^/]*$|^Dockerfile$|^\.github/|^\.githooks/|^ci/"
+)
 
 
 def evaluate(
@@ -68,68 +77,94 @@ def evaluate(
     return problems
 
 
+def new_items(
+    defs: list[code_map.Definition], changed: set[str], names_before: Callable[[str], set[str] | None],
+) -> tuple[set[str], set[str]]:
+    """``path:name`` definitions and module paths that are new relative to the base.
+
+    ``names_before(path)`` gives the base's top-level names, or None if the file
+    is new there. A renamed module counts as new: its docs heading must move too.
+    """
+    new_definitions: set[str] = set()
+    new_modules: set[str] = set()
+    for path in sorted({d.path for d in defs} & changed):
+        before = names_before(path)
+        if before is None:
+            new_modules.add(path)
+        new_definitions |= {f"{d.path}:{d.name}" for d in defs if d.path == path and d.name not in (before or set())}
+    return new_definitions, new_modules
+
+
+def pushed_commits(lines: list[str]) -> list[str]:
+    """Commits a pre-push hook is asked to push; deletions (an all-zero sha) need no check."""
+    shas = [line.split()[1] for line in lines if len(line.split()) == 4]
+    return list(dict.fromkeys(sha for sha in shas if set(sha) != {"0"}))
+
+
 def git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     return subprocess.run(["git", *args], cwd=root, check=check, capture_output=True, text=True)
 
 
-def review_mark(root: Path) -> Path:
-    tree = git(root, "rev-parse", "HEAD^{tree}").stdout.strip()
+def review_mark(root: Path, commit: str) -> Path:
+    tree = git(root, "rev-parse", f"{commit}^{{tree}}").stdout.strip()
     return root / git(root, "rev-parse", "--git-path", "abacus-reviewed").stdout.strip() / tree
 
 
-def definitions_at(root: Path, ref: str, path: str) -> set[str] | None:
-    shown = git(root, "show", f"{ref}:{path}", check=False)
-    if shown.returncode:
-        return None  # the file is new on this branch
-    tree = ast.parse(shown.stdout)
-    return {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+def check(root: Path, commit: str) -> list[str]:
+    """Problems with pushing ``commit``, judged from that commit, not the working tree."""
+    changed = set(git(root, "diff", "--name-only", f"{BASE}...{commit}").stdout.split())
+    if not changed:
+        return []
+    merge = git(root, "merge-tree", "--write-tree", "--quiet", BASE, commit, check=False)
+    if merge.returncode not in (0, 1):
+        raise SystemExit(f"pre-push: git merge-tree failed: {merge.stderr.strip()}")
+
+    def names_before(path: str) -> set[str] | None:
+        shown = git(root, "show", f"{BASE}:{path}", check=False)
+        return None if shown.returncode else {n.name for n in code_map.top_level_defs(ast.parse(shown.stdout))}
+
+    with tempfile.TemporaryDirectory(prefix="abacus-pre-push-") as tmp:
+        snapshot = subprocess.run(["git", "archive", commit, "--", *SNAPSHOT], cwd=root, check=True, capture_output=True)
+        with tarfile.open(fileobj=io.BytesIO(snapshot.stdout)) as tar:
+            tar.extractall(tmp, filter="data")
+        defs, _ = code_map.definitions(Path(tmp))
+        unused = code_map.unused_report(Path(tmp))
+        missing_modules, undocumented = code_map.docs_report(Path(tmp))
+    new_definitions, new_modules = new_items(defs, changed, names_before)
+    return evaluate(
+        changed,
+        conflicts=merge.returncode == 1,
+        new_definitions=new_definitions,
+        new_modules=new_modules,
+        dead={f"{e['path']}:{e['name']}" for e in unused["dead"]},
+        undocumented={f"{d.path}:{d.name}" for d in undocumented},
+        modules_without_section=set(missing_modules),
+        reviewed=review_mark(root, commit).exists(),
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--base", default="origin/main")
-    parser.add_argument("--no-fetch", action="store_true")
     parser.add_argument("--mark-reviewed", action="store_true", help="record that the reviewing-code skill ran on HEAD's tree")
-    args = parser.parse_args(argv)
+    args, _ = parser.parse_known_args(argv)  # as a hook, git also passes the remote name and URL
     root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").stdout.strip())
 
     if args.mark_reviewed:
-        mark = review_mark(root)
+        mark = review_mark(root, "HEAD")
         mark.parent.mkdir(parents=True, exist_ok=True)
         mark.touch()
         print(f"Marked tree {mark.name} as reviewed.")
         return 0
 
-    if not args.no_fetch and git(root, "fetch", "--quiet", "origin", "main", check=False).returncode:
+    if git(root, "fetch", "--quiet", "origin", "main", check=False).returncode:
         print("pre-push: could not fetch origin/main; comparing with the local copy.", file=sys.stderr)
-    changed = set(git(root, "diff", "--name-only", f"{args.base}...HEAD").stdout.split())
-    if not changed:
-        return 0
-    merge = git(root, "merge-tree", "--write-tree", "--quiet", args.base, "HEAD", check=False)
-    if merge.returncode not in (0, 1):
-        raise SystemExit(f"pre-push: git merge-tree failed: {merge.stderr.strip()}")
-
-    defs, _ = code_map.definitions(root)
-    new_definitions: set[str] = set()
-    new_modules: set[str] = set()
-    for path in sorted({d.path for d in defs} & changed):
-        before = definitions_at(root, args.base, path)
-        if before is None:
-            new_modules.add(path)
-        new_definitions |= {f"{d.path}:{d.name}" for d in defs if d.path == path and d.name not in (before or set())}
-
-    unused = code_map.unused_report(root)
-    docs = code_map.docs_report(root)
-    problems = evaluate(
-        changed,
-        conflicts=merge.returncode == 1,
-        new_definitions=new_definitions,
-        new_modules=new_modules,
-        dead={f"{e['location'].split(':')[0]}:{e['name']}" for e in unused["dead"]},  # type: ignore[union-attr]
-        undocumented={re.sub(r":\d+\s+", ":", line) for line in docs["undocumented_names"]},
-        modules_without_section=set(docs["modules_without_section"]),
-        reviewed=review_mark(root).exists(),
-    )
+    if git(root, "rev-parse", "--verify", "--quiet", BASE, check=False).returncode:
+        print(f"pre-push: cannot find {BASE}. Run `git fetch origin main` and push again.", file=sys.stderr)
+        return 1
+    # As a hook, git lists the refs being pushed on stdin; run by hand, check HEAD.
+    lines = [] if sys.stdin.isatty() else sys.stdin.read().splitlines()
+    commits = pushed_commits(lines) if lines else ["HEAD"]
+    problems = list(dict.fromkeys(p for commit in commits for p in check(root, commit)))
     if problems:
         print("Push blocked. Fix these, commit, and push again (skills in .claude/skills/):", file=sys.stderr)
         print("\n".join(f"  - {p}" for p in problems), file=sys.stderr)

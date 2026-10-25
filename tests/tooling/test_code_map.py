@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import io
-import json
 from contextlib import redirect_stdout
 from pathlib import Path
 import sys
@@ -67,7 +66,7 @@ class CodeMapTests(unittest.TestCase):
         return out.getvalue()
 
     def test_unused_classifies_by_reachability_and_where_named(self) -> None:
-        report = json.loads(self.run_map("unused", "--json"))
+        report = code_map.unused_report(self.root)
         dead = {e["name"]: e["used_in"] for e in report["dead"]}
         unreached = {e["name"]: e["used_in"] for e in report["not_reached_from_notebook"]}
         self.assertEqual(dead, {"dead": [], "exported_only": ["__all__"], "unrelated": []})

@@ -214,8 +214,9 @@ The deterministic checks these skills rely on live in `scripts/code_map.py`
 
 A git pre-push hook enforces this. `scripts/setup.sh` enables it; in an
 existing clone run once: `git config core.hooksPath .githooks`. The hook runs
-`scripts/pre_push_check.py` (Python 3.12+), which compares `HEAD` with
-`origin/main` and blocks the push, naming the skill to use, when:
+`scripts/pre_push_check.py` (Python 3.12+), which compares each commit being
+pushed with `origin/main` (judging the commit itself, not uncommitted files)
+and blocks the push, naming the skill to use, when:
 
 | Problem | Skill |
 |---|---|
@@ -230,7 +231,10 @@ The review check is an attestation: the `reviewing-code` skill ends with
 `python3.12 scripts/pre_push_check.py --mark-reviewed` once no CRITICAL or HIGH
 finding is left, and any later commit clears the mark. Run the gate yourself
 any time with `python3.12 scripts/pre_push_check.py`. Agents must not bypass
-the hook; Claude Code refuses to (`.claude/settings.json`).
+the hook. Claude Code blocks the usual ways (the skip-hooks flag, including
+abbreviations, and pointing `core.hooksPath` elsewhere) through
+`.claude/settings.json`; that is a speed bump, not a security boundary. A
+renamed module counts as new, so move its docs heading with it.
 
 The gate does not run the tests. Also run `bash scripts/verify-local.sh`, or
 say in the PR what you could not run, and put the review summary and anything

@@ -18,8 +18,7 @@ name-based, so every finding is a **lead**: confirm it before acting.
    first (AGENTS.md "Build & regenerate").
 2. Run it (stdlib only, no Docker; Python 3.12+):
    ```bash
-   python3.12 scripts/code_map.py unused          # human-readable
-   python3.12 scripts/code_map.py unused --json   # for further processing
+   python3.12 scripts/code_map.py unused
    ```
    It prints three sections:
    - **Notebook coverage by module**: definitions reached / total.

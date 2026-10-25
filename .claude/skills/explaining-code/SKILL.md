@@ -19,9 +19,14 @@ are Mermaid, which renders in GitHub PRs, issues and Markdown files.
    - A module or area: read it plus `docs/module-reference.md` and `docs/architecture.md`
 2. **Generate the structure diagram.** Don't draw import relationships by hand:
    ```bash
-   python3.12 scripts/code_map.py graph --changed origin/main            # changed modules highlighted
-   python3.12 scripts/code_map.py graph --only abacus_core.model         # one package and its neighbors
+   python3.12 scripts/code_map.py graph --only abacus_core.model --changed origin/main
+   python3.12 scripts/code_map.py --root <other checkout> graph --only abacus_core.benchmarks.sarima_baseline
    ```
+   `--only` takes a package or a single module and keeps the graph readable;
+   without it the whole repo prints over 100 lines. `--root` (another checkout
+   or worktree) goes before the subcommand. The graph shows only imports
+   between Abacus modules and the notebook; add test or third-party edges by
+   hand, drawn dashed, if they matter.
 3. **Hand-draw only what the code map can't show**, and only after reading
    the code that proves it:
    - Data flow through a function or pipeline: `flowchart TD`, one node per real step, labeled with the function name

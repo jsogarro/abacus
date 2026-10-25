@@ -19,7 +19,6 @@ from __future__ import annotations
 import argparse
 import ast
 from dataclasses import dataclass
-import json
 import re
 from pathlib import Path
 import subprocess
@@ -37,21 +36,22 @@ CONSUMER_GLOBS = {
 }
 
 
+DefNode = ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef
+
+
 @dataclass(frozen=True)
 class Definition:
     module: str
     name: str
     path: str
     line: int
-    node: ast.AST
+    node: DefNode
 
 
 def module_name(path: str) -> str:
     """``src/abacus_core/model/tcn.py`` -> ``abacus_core.model.tcn``."""
     parts = Path(path).with_suffix("").parts
-    if parts[0] == "src":
-        parts = parts[1:]
-    elif parts[0] == "notebook":
+    if parts[0] in ("src", "notebook"):
         parts = parts[1:]
     if parts[-1] == "__init__":
         parts = parts[:-1]
@@ -94,14 +94,29 @@ def parse(root: Path, path: str) -> ast.Module:
     return ast.parse((root / path).read_text(encoding="utf-8"), filename=path)
 
 
+def top_level_defs(tree: ast.Module) -> list[DefNode]:
+    return [
+        node for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        and not (node.name.startswith("__") and node.name.endswith("__"))
+    ]
+
+
+def exported(tree: ast.Module) -> tuple[set[str], range]:
+    """The module's ``__all__`` entries and that statement's lines (empty if none)."""
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
+            names = {e.value for e in getattr(node.value, "elts", []) if isinstance(e, ast.Constant) and isinstance(e.value, str)}
+            return names, range(node.lineno, (node.end_lineno or node.lineno) + 1)
+    return set(), range(0)
+
+
 def definitions(root: Path) -> tuple[list[Definition], dict[str, ast.Module]]:
     trees = {path: parse(root, path) for path in files(root, DEFINITION_GLOBS)}
     found = [
         Definition(module_name(path), node.name, path, node.lineno, node)
         for path, tree in trees.items()
-        for node in tree.body
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
-        and not (node.name.startswith("__") and node.name.endswith("__"))
+        for node in top_level_defs(tree)
     ]
     return found, trees
 
@@ -163,36 +178,27 @@ def unused_report(root: Path) -> dict[str, list[dict[str, object]]]:
             report["coverage"].append({"path": path, "reached": sum(d in reached for d in mine), "total": len(mine)})
     for definition in sorted(set(defs) - reached, key=lambda d: (d.path, d.line)):
         word = re.compile(rf"\b{re.escape(definition.name)}\b")
-        own_lines = range(definition.line, (getattr(definition.node, "end_lineno", None) or definition.line) + 1)
-        exported, all_lines = all_names(trees[definition.path], definition.name)
-        used_in: list[str] = []
-        for label, by_path in texts.items():
-            hits = 0
-            for path, text in by_path.items():
-                for number, line in enumerate(text.splitlines(), start=1):
-                    if path == definition.path and (number in own_lines or number in all_lines):
-                        continue
-                    if line.lstrip().startswith(("from ", "import ")):
-                        continue  # a re-export (e.g. a notebook shim) is not a use
-                    hits += len(word.findall(line))
-            if hits:
-                used_in.append(label)
-        if exported:
+        own_lines = range(definition.line, (definition.node.end_lineno or definition.line) + 1)
+        listed, all_lines = exported(trees[definition.path])
+
+        def named_in(by_path: dict[str, str]) -> bool:
+            return any(
+                word.search(line)
+                for path, text in by_path.items()
+                for number, line in enumerate(text.splitlines(), start=1)
+                if not (path == definition.path and (number in own_lines or number in all_lines))
+                and not line.lstrip().startswith(("from ", "import "))  # a re-export (e.g. a notebook shim) is not a use
+            )
+
+        used_in = [label for label, by_path in texts.items() if named_in(by_path)]
+        if definition.name in listed:
             used_in.append("__all__")
-        entry: dict[str, object] = {"location": f"{definition.path}:{definition.line}", "name": definition.name, "used_in": used_in}
+        entry: dict[str, object] = {
+            "location": f"{definition.path}:{definition.line}", "path": definition.path,
+            "name": definition.name, "used_in": used_in,
+        }
         report["not_reached_from_notebook" if [u for u in used_in if u != "__all__"] else "dead"].append(entry)
     return report
-
-
-def all_names(tree: ast.Module, name: str) -> tuple[bool, range]:
-    """Whether ``name`` is listed in the module's ``__all__``, and that statement's lines."""
-    for node in tree.body:
-        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets):
-            listed = isinstance(node.value, (ast.List, ast.Tuple)) and any(
-                isinstance(e, ast.Constant) and e.value == name for e in node.value.elts
-            )
-            return listed, range(node.lineno, (node.end_lineno or node.lineno) + 1)
-    return False, range(0)
 
 
 def changed_paths(root: Path, ref: str) -> set[str]:
@@ -234,7 +240,7 @@ def graph(root: Path, only: str | None, changed: set[str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def docs_report(root: Path) -> dict[str, list[str]]:
+def docs_report(root: Path) -> tuple[list[str], list[Definition]]:
     """Modules with no ``## <path>`` section, and public names missing from theirs.
 
     A module inside a package may share the package's section (``## src/abacus_core/model/``).
@@ -249,31 +255,26 @@ def docs_report(root: Path) -> dict[str, list[str]]:
         elif heading is not None:
             sections[heading] += line + "\n"
     defs, trees = definitions(root)
-    report: dict[str, list[str]] = {"modules_without_section": [], "undocumented_names": []}
+    missing_modules: list[str] = []
+    undocumented: list[Definition] = []
     for path, tree in sorted(trees.items()):
         text = sections.get(path, sections.get(str(Path(path).parent) + "/"))
         if text is None:
-            report["modules_without_section"].append(path)
+            missing_modules.append(path)
             continue
-        listed = {
-            e.value for node in tree.body if isinstance(node, ast.Assign)
-            and any(isinstance(t, ast.Name) and t.id == "__all__" for t in node.targets)
-            and isinstance(node.value, (ast.List, ast.Tuple))
-            for e in node.value.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)
-        }
+        listed, _ = exported(tree)
         for d in (d for d in defs if d.path == path):
             public = d.name in listed if listed else not d.name.startswith("_")
             if public and not re.search(rf"\b{re.escape(d.name)}\b", text):
-                report["undocumented_names"].append(f"{d.path}:{d.line}  {d.name}")
-    return report
+                undocumented.append(d)
+    return missing_modules, undocumented
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1])
     commands = parser.add_subparsers(dest="command", required=True)
-    unused = commands.add_parser("unused", help="definitions the notebook never reaches")
-    unused.add_argument("--json", action="store_true")
+    commands.add_parser("unused", help="definitions the notebook never reaches")
     drawn = commands.add_parser("graph", help="Mermaid module import graph")
     drawn.add_argument("--only", help="keep edges touching this module or package, e.g. abacus_core.model")
     drawn.add_argument("--changed", metavar="REF", help="highlight modules changed since REF, e.g. origin/main")
@@ -281,9 +282,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.command == "docs":
-        for section, entries in docs_report(args.root).items():
-            print(f"## {section}: {len(entries)}")
-            print("\n".join(entries) + ("\n" if entries else ""))
+        missing_modules, undocumented = docs_report(args.root)
+        print(f"## modules_without_section: {len(missing_modules)}")
+        print("".join(f"{path}\n" for path in missing_modules))
+        print(f"## undocumented_names: {len(undocumented)}")
+        print("".join(f"{d.path}:{d.line}  {d.name}\n" for d in undocumented))
         return 0
 
     if args.command == "graph":
@@ -291,9 +294,6 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(graph(args.root, args.only, changed))
         return 0
     report = unused_report(args.root)
-    if args.json:
-        print(json.dumps(report, indent=2, sort_keys=True))
-        return 0
     print("## Notebook coverage by module (definitions reached / total)")
     for row in report["coverage"]:
         print(f"{row['reached']:>4} / {row['total']:<4} {row['path']}")
