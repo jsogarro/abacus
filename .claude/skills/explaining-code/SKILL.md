@@ -19,8 +19,8 @@ are Mermaid, which renders in GitHub PRs, issues and Markdown files.
    - A module or area: read it plus `docs/module-reference.md` and `docs/architecture.md`
 2. **Generate the structure diagram.** Don't draw import relationships by hand:
    ```bash
-   python3 scripts/code_map.py graph --changed origin/main            # changed modules highlighted
-   python3 scripts/code_map.py graph --only abacus_core.model         # one package and its neighbors
+   python3.12 scripts/code_map.py graph --changed origin/main            # changed modules highlighted
+   python3.12 scripts/code_map.py graph --only abacus_core.model         # one package and its neighbors
    ```
 3. **Hand-draw only what the code map can't show**, and only after reading
    the code that proves it:

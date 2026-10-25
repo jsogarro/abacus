@@ -34,7 +34,7 @@ fast-forward. Never rebase and force-push: force pushes are blocked here, and
 | `src/`, `tests/`, `scripts/`, docs | Hand-merge. Keep both sides' intent; read both versions with `git show :2:<path>` and `git show :3:<path>`. |
 | `notebook/*.ipynb` | Never edit markers in the JSON. `git checkout --theirs <nb>`, then re-apply the PR's cell edits (see `git diff origin/main...origin/<headRefName> -- <nb>`). Clear outputs and execution counts. |
 | `notebook/*.py` export | Never hand-merge. Regenerate from the resolved notebook with the Docker `nbconvert` command in AGENTS.md "Build & regenerate". Never on the bare host. |
-| `data/derived-v5/*` (CSVs, `*.manifest.json`) | Never hand-merge, never patch a hash. `git checkout --theirs` them. If the merged `src/abacus_core` differs from `main`'s, follow "Stale manifests" in the `fixing-ci-failures` skill. |
+| `data/derived-v5/*` (CSVs, `*.manifest.json`) | Never hand-merge, never patch a hash. `git checkout --theirs` them. If any merged top-level `src/abacus_core/*.py` differs from `main`'s, follow "Stale manifests" in the `fixing-ci-failures` skill. |
 | `docs/preregistration.FROZEN.md` | Append-only. `git checkout --theirs` it, then append the PR's new entry (from `git show :2:<path>`) after `main`'s bytes. Change no existing line. |
 
 4. Verify before committing:

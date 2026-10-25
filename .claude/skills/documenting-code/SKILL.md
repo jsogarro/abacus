@@ -25,9 +25,9 @@ only through the amendment process it describes.
 
 ## Steps
 
-1. Find the gaps (stdlib only, no Docker):
+1. Find the gaps (stdlib only, no Docker; Python 3.12+):
    ```bash
-   python3 scripts/code_map.py docs
+   python3.12 scripts/code_map.py docs
    ```
    It lists modules with no `## <path>` section in `docs/module-reference.md`
    and public names (from `__all__`, or no leading underscore) that their
@@ -42,10 +42,10 @@ only through the amendment process it describes.
    Keep the module count in the file's opening paragraph accurate.
 3. If the change alters how modules connect, update `docs/architecture.md`.
    Generate the import diagram rather than drawing it:
-   `python3 scripts/code_map.py graph --only <package>`
+   `python3.12 scripts/code_map.py graph --only <package>`
 4. Docstrings: a new public function gets one describing what it returns and
    what it rejects, in the style of its neighbors.
-5. Re-run `python3 scripts/code_map.py docs`; your modules must be gone from
+5. Re-run `python3.12 scripts/code_map.py docs`; your modules must be gone from
    the output. Check that every `path:line` you cited points at the claimed code.
 6. A new file in `docs/` needs a `!/docs/<file>` line in `.gitignore`, or git
    never sees it.

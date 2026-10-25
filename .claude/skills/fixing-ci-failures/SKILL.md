@@ -25,7 +25,7 @@ gh run view <run-id> --log-failed | cut -f3- \
 |---|---|---|
 | shared-tests: `test_python_export_matches...` or `AssertionError: '#!/u[...` | `notebook/*.py` export is stale or was generated on the host | Regenerate with the Docker `nbconvert` command in AGENTS.md "Build & regenerate" |
 | csv-quality: `{"exit":2,"code":"TEST_SETUP_FAILED"}` | The gate could not load the notebook/export. In past runs this came with a stale export, or the notebook imports a package missing from `ci/requirements-csv-quality.lock` | Fix the export first; if it persists, check new imports against the lock |
-| csv-quality: `"code":"DERIVED_INVALID"` | `src/abacus_core` changed, so `data/derived-v5` manifests are stale | "Stale manifests" below |
+| csv-quality: `"code":"DERIVED_INVALID"` | A top-level `src/abacus_core/*.py` changed, so `data/derived-v5` manifests are stale (the digest skips subpackages such as `model/`; `materialize.py` `_source_digest`) | "Stale manifests" below |
 | shared-tests: `Tuples differ: (0, "...unused section...") != (0, '')` | Typing canary tests (`grep -rn '"mypy"' tests notebook/tests`) run mypy with `pyproject.toml` on one throwaway file and require empty output. `warn_unused_configs = true`, so any `[[tool.mypy.overrides]]` for a module that file doesn't import prints "unused section" | Don't add per-module overrides to `pyproject.toml`. Handle the untyped import where it is imported (for example `# type: ignore[import-untyped]` on that line), then confirm both `python -m mypy` and the canary tests pass |
 | shared-tests: any other `FAIL:` / `ERROR:` | A real test failure | Fix the code, not the test |
 | Runner, network, or `pip` download errors before any test runs | Infrastructure | `gh run rerun <run-id> --failed`, once |

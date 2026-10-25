@@ -28,8 +28,8 @@ Read every changed file in full, plus the callers of any changed function
 |---|---|
 | Types | `python -m mypy` in the project image (clean = exit 0, `Success: no issues found`) |
 | Tests | `python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling` |
-| Dead code | `python3 scripts/code_map.py unused` (see the `finding-dead-code` skill) |
-| Docs gaps | `python3 scripts/code_map.py docs` |
+| Dead code | `python3.12 scripts/code_map.py unused` (see the `finding-dead-code` skill) |
+| Docs gaps | `python3.12 scripts/code_map.py docs` |
 | Stale artifacts | `python -m abacus_core.materialize --project-root /work --check` |
 
 Use the Docker commands in the `fixing-ci-failures` skill, step 3. A failing
@@ -75,5 +75,14 @@ Severity: **CRITICAL** (wrong results, leakage, data loss), **HIGH** (a
 broken gate or contract), **MEDIUM** (maintainability, missing test), **LOW**
 (style). Most severe first. If nothing survives verification, say so.
 
-When reviewing your own branch before pushing, fix every CRITICAL and HIGH,
-re-run step 2, then push.
+When reviewing your own branch before pushing: fix every CRITICAL and HIGH,
+commit, re-run step 2, then record the review so the pre-push gate allows the
+push:
+
+```bash
+python3.12 scripts/pre_push_check.py --mark-reviewed   # marks HEAD's tree only
+python3.12 scripts/pre_push_check.py                   # what the hook will check
+```
+
+Never mark a tree you have not reviewed, or one with an open CRITICAL or HIGH.
+Any new commit clears the mark, so review the new changes and mark again.

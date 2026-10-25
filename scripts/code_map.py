@@ -25,6 +25,9 @@ from pathlib import Path
 import subprocess
 import sys
 
+if sys.version_info < (3, 12):  # the source it parses uses 3.12 syntax (``type X = ...``)
+    raise SystemExit("code_map.py needs Python 3.12 or newer, e.g. python3.12 scripts/code_map.py")
+
 NOTEBOOK = "notebook/Abacus_Unified_STGNN_FINAL.py"
 MODULE_REFERENCE = "docs/module-reference.md"
 DEFINITION_GLOBS = ("src/abacus_core/**/*.py", "notebook/abacus_*.py")
@@ -169,6 +172,8 @@ def unused_report(root: Path) -> dict[str, list[dict[str, object]]]:
                 for number, line in enumerate(text.splitlines(), start=1):
                     if path == definition.path and (number in own_lines or number in all_lines):
                         continue
+                    if line.lstrip().startswith(("from ", "import ")):
+                        continue  # a re-export (e.g. a notebook shim) is not a use
                     hits += len(word.findall(line))
             if hits:
                 used_in.append(label)

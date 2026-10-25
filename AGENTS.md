@@ -212,18 +212,29 @@ The deterministic checks these skills rely on live in `scripts/code_map.py`
 
 ### Before you push
 
-Every push to a PR reruns about 45 minutes of CI, so do these first, in order:
+A git pre-push hook enforces this. `scripts/setup.sh` enables it; in an
+existing clone run once: `git config core.hooksPath .githooks`. The hook runs
+`scripts/pre_push_check.py` (Python 3.12+), which compares `HEAD` with
+`origin/main` and blocks the push, naming the skill to use, when:
 
-1. Run the `reviewing-code` skill on your own diff (`git diff origin/main...HEAD`)
-   and fix every CRITICAL and HIGH finding.
-2. If you added or changed a module or public function, run the
-   `documenting-code` skill. `python3 scripts/code_map.py docs` must not list
-   your modules or names.
-3. If you added module code, run `python3 scripts/code_map.py unused` and make
-   sure your new definitions are reached from the notebook, or say in the PR
-   why not (for example, wiring happens in a later task).
-4. Run `bash scripts/verify-local.sh`, or say in the PR what you could not run.
-5. Put the review summary and anything left open in the PR's Testing section.
+| Problem | Skill |
+|---|---|
+| The branch conflicts with `main` | `resolving-merge-conflicts` |
+| The notebook changed but its `.py` export didn't, or a top-level `src/abacus_core/*.py` changed but no `data/derived-v5` manifest did (the two causes of most red CI runs) | `fixing-ci-failures` |
+| A function or class this branch adds is named nowhere else | `finding-dead-code` |
+| A module or public name this branch adds is missing from `docs/module-reference.md` | `documenting-code` |
+| Code changed and this exact tree hasn't been reviewed | `reviewing-code` |
+
+Only what the branch adds can block; older gaps are left to their own PRs.
+The review check is an attestation: the `reviewing-code` skill ends with
+`python3.12 scripts/pre_push_check.py --mark-reviewed` once no CRITICAL or HIGH
+finding is left, and any later commit clears the mark. Run the gate yourself
+any time with `python3.12 scripts/pre_push_check.py`. Agents must not bypass
+the hook; Claude Code refuses to (`.claude/settings.json`).
+
+The gate does not run the tests. Also run `bash scripts/verify-local.sh`, or
+say in the PR what you could not run, and put the review summary and anything
+left open in the PR's Testing section.
 
 ### After review
 
