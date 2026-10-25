@@ -31,7 +31,8 @@ from typing import Protocol
 import numpy as np
 from numpy.typing import NDArray
 import pandas as pd
-from statsmodels.tsa.statespace.sarimax import SARIMAX
+# statsmodels ships no py.typed marker or stubs; scoped to this one import.
+from statsmodels.tsa.statespace.sarimax import SARIMAX  # type: ignore[import-untyped]
 
 from ..experiment_contracts import ContractViolation, Forecast
 from ..timing import FoldWindow
