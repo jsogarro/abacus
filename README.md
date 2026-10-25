@@ -204,10 +204,35 @@ Each pull request lands as a single commit. Either keep the branch to one commit
 We keep a small set of written procedures for AI coding agents in
 `.claude/skills/`, one folder per skill. Claude Code picks them up on its own
 when a request matches a skill's description, and you can also call one by
-name, for example `/reviewing-code`. Cursor, Codex and other agents don't load
-them automatically, but [AGENTS.md](AGENTS.md) lists them and tells those
-agents to read the matching `SKILL.md`. A person can follow a skill by hand
-too; each one is a short checklist with the exact commands.
+name, for example `/reviewing-code`. Cursor also loads skills from
+`.claude/skills/`. Codex and other agents don't, but [AGENTS.md](AGENTS.md)
+lists every skill and tells agents to read the matching `SKILL.md`. A person
+can follow a skill by hand too; each one is a short checklist with the exact
+commands.
+
+### Set up once
+
+The skills load as soon as you pull, but their commands call tools that have
+to be on your machine. Without them a skill still shows up in Claude Code; its
+commands just fail when it runs them.
+
+| Tool | Used for | Install (macOS / Windows / Linux) | Check |
+|---|---|---|---|
+| Python 3.12 or newer | The pre-push check and `scripts/code_map.py`. macOS's built-in `python3` is 3.9, which is too old | `brew install python@3.12` / `winget install Python.Python.3.12` / your package manager or [python.org](https://www.python.org/downloads/) | `python3.12 --version` |
+| GitHub CLI (`gh`), logged in | Reading PRs, diffs, CI logs and review comments | `brew install gh` / `winget install GitHub.cli` / [cli.github.com](https://cli.github.com/), then `gh auth login` | `gh auth status` |
+| git 2.38 or newer | The pre-push check's conflict test (`git merge-tree --write-tree`) | `brew install git` / [git-scm.com](https://git-scm.com/downloads) / your package manager | `git --version` |
+| Docker | Already needed for this repo; the skills use it to regenerate the notebook export and manifests and to run the tests | [Docker Desktop](https://www.docker.com/products/docker-desktop/) | `docker info` |
+
+Then turn on the pre-push check in your clone. Git doesn't let a repository
+switch on its own hooks, so everyone does this once (`scripts/setup.sh` does
+it for new clones):
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The hook is a bash script, so on Windows run git from Git Bash. It hasn't
+been tested on Windows yet.
 
 | Skill | Use it when | What it does |
 |---|---|---|
@@ -231,12 +256,8 @@ python3.12 scripts/code_map.py graph --only abacus_core.model --changed origin/m
 ### The pre-push check
 
 Skills only help if someone runs them, so a git hook checks the mechanical
-parts before anything leaves your machine. `scripts/setup.sh` turns it on. In a
-clone you already have, run this once:
-
-```bash
-git config core.hooksPath .githooks
-```
+parts before anything leaves your machine. It's off until you run the
+`git config` command in "Set up once" above.
 
 On every `git push`, the hook compares each commit you're pushing with
 `origin/main` and stops the push if something is off. The message names the
