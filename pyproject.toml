@@ -34,6 +34,13 @@ warn_unused_configs = true
 show_error_codes = true
 plugins = ["pydantic.mypy"]
 
+# statsmodels ships no py.typed marker and no stub package; SARIMAX (Task
+# 5.1.1) has no typed alternative. Narrowly scoped to statsmodels itself, not
+# a project-wide relaxation.
+[[tool.mypy.overrides]]
+module = "statsmodels.*"
+ignore_missing_imports = true
+
 [tool.pydantic-mypy]
 init_typed = true
 init_forbid_extra = true
