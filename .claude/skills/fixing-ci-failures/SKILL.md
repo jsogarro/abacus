@@ -26,17 +26,20 @@ gh run view <run-id> --log-failed | cut -f3- \
 | shared-tests: `test_python_export_matches...` or `AssertionError: '#!/u[...` | `notebook/*.py` export is stale or was generated on the host | Regenerate with the Docker `nbconvert` command in AGENTS.md "Build & regenerate" |
 | csv-quality: `{"exit":2,"code":"TEST_SETUP_FAILED"}` | The gate could not load the notebook/export. In past runs this came with a stale export, or the notebook imports a package missing from `ci/requirements-csv-quality.lock` | Fix the export first; if it persists, check new imports against the lock |
 | csv-quality: `"code":"DERIVED_INVALID"` | `src/abacus_core` changed, so `data/derived-v5` manifests are stale | "Stale manifests" below |
-| shared-tests: `Tuples differ: (0, "...note: ...") != (0, '')` | mypy printed a note (often an unused `[[tool.mypy.overrides]]` entry in `pyproject.toml`); the tooling test requires empty mypy output | Remove or correct the override so `python -m mypy` prints nothing |
+| shared-tests: `Tuples differ: (0, "...unused section...") != (0, '')` | Typing canary tests (`grep -rn '"mypy"' tests notebook/tests`) run mypy with `pyproject.toml` on one throwaway file and require empty output. `warn_unused_configs = true`, so any `[[tool.mypy.overrides]]` for a module that file doesn't import prints "unused section" | Don't add per-module overrides to `pyproject.toml`. Handle the untyped import where it is imported (for example `# type: ignore[import-untyped]` on that line), then confirm both `python -m mypy` and the canary tests pass |
 | shared-tests: any other `FAIL:` / `ERROR:` | A real test failure | Fix the code, not the test |
 | Runner, network, or `pip` download errors before any test runs | Infrastructure | `gh run rerun <run-id> --failed`, once |
 
 ## 3. Reproduce locally
 
-Run only the failing piece in the project image (`abacus` from
-`bash scripts/verify-local.sh`, or `abacus-v5-contract-check`):
+Run only the failing piece in the project image. `scripts/verify-local.sh`
+builds it as `abacus`; older checkouts have `abacus-v5-contract-check`.
+Use whichever `docker images` lists, and rebuild only if the PR changed the
+`Dockerfile` or its lock files:
 
 ```bash
-IMG=abacus; MNT="type=bind,source=$PWD,target=/work,readonly"
+IMG=$(docker images -q abacus | grep -q . && echo abacus || echo abacus-v5-contract-check)
+MNT="type=bind,source=$PWD,target=/work,readonly"
 docker run --rm --mount "$MNT" -w /work $IMG \
   python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling
 docker run --rm --mount "$MNT" -w /work $IMG python -m mypy
