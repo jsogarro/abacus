@@ -3358,3 +3358,366 @@ except KeyError:
 assert t341_cache_raised
 print("t341_cache_ok")
 
+
+# ## Phase 4 · Step 4.1 · Task 4.1.3 — Phase 3 adjacency as edge_index (arm × h × fold × N)
+# 
+# Every graph in the Phase 3 edge cache becomes one `EdgeIndex`: `edge_index` of
+# shape `[2, E]` with row 0 the source (cause) and row 1 the target (effect), so
+# messages flow from predictor to predicted (D-027, D-041). The store is keyed by
+# arm × h × fold × N. The Phase 3 cache is keyed by fold and horizon and holds
+# one arm, so a later arm's graphs arrive in a cache of their own: build its
+# store with the same function and merge the two, which the arm in the key allows.
+
+# In[ ]:
+
+
+# 4.1.3-defs edge_index store keyed by arm x h x fold x N
+import hashlib
+import json
+
+import torch
+
+from abacus_core.model.edges import EdgeKey, build_edge_index
+
+
+def build_edge_index_store(cache, nodes):
+    """One EdgeIndex per cached graph. Reads only through edge_cache_get (D-033)."""
+    store = {}
+    for fold_id, h in sorted(cache):
+        entry = edge_cache_get(cache, fold_id, h)
+        record = entry["record"]
+        if tuple(record["node_set"]) != tuple(nodes):
+            raise AssertionError(f"fold {fold_id} h={h}: node set differs from the frozen order")
+        built = build_edge_index(entry["edgeset"], nodes, weights=record["weight"])
+        if built.key != EdgeKey(entry["edgeset"].arm, h, fold_id, len(nodes)):
+            raise AssertionError(f"fold {fold_id} h={h}: key {built.key} does not match the cache key")
+        if built.key in store:
+            raise AssertionError(f"duplicate edge_index key {built.key}")
+        store[built.key] = built
+    return store
+
+
+def edge_index_digest(store):
+    """SHA-256 over every tensor and the node order, so any difference shows."""
+    payload = [
+        [list(key), list(built.node_ids), built.edge_index.tolist(), built.edge_type.tolist(),
+         [float(weight).hex() for weight in built.edge_weight.tolist()]]
+        for key, built in sorted(store.items())
+    ]
+    return hashlib.sha256(json.dumps(payload, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+# In[ ]:
+
+
+# 4.1.3-run build and check every cached graph
+EDGE_INDEX = build_edge_index_store(EDGE_CACHE, t312_nodes)
+assert len(EDGE_INDEX) == len(EDGE_CACHE)
+assert sum(key.arm == "arm1" for key in EDGE_INDEX) == 104            # Arm 1: 26 folds x 4 horizons
+assert len(t312_overlap) == 5
+
+t413_overlap = {tuple(sorted(pair)) for pair in t312_overlap}
+t413_rows = []
+for (t413_fold_id, t413_h), t413_entry in sorted(EDGE_CACHE.items()):
+    t413_built = EDGE_INDEX[EdgeKey(t413_entry["edgeset"].arm, t413_h, t413_fold_id, len(t312_nodes))]
+    t413_edges = t413_entry["edgeset"].edges
+    t413_weight = t413_entry["record"]["weight"]
+    t413_pairs = [(t312_nodes[s], t312_nodes[t]) for s, t in t413_built.edge_index.t().tolist()]
+    assert sorted(t413_pairs) == sorted(t413_edges)                    # same edges, source -> target (D-027)
+    assert not any(tuple(sorted(pair)) in t413_overlap for pair in t413_pairs)   # Invariant 11 survives
+    assert bool(torch.isfinite(t413_built.edge_weight).all()) and bool((t413_built.edge_weight >= 0).all())
+    assert t413_built.edge_weight.tolist() == [                        # each weight stayed with its edge
+        float(torch.tensor(t413_weight[pair], dtype=torch.float32)) for pair in t413_pairs
+    ]
+    assert set(t413_built.edge_type.tolist()) <= {0}                   # macro -> macro only in V1
+    t413_rows.append({
+        "fold_id": t413_fold_id, "h": t413_h, "E": len(t413_edges),
+        "fallback": bool(t413_entry["record"]["fallback"]),
+    })
+
+# Determinism (Invariant 6): a second build gives the same tensors, weights included.
+assert edge_index_digest(EDGE_INDEX) == edge_index_digest(build_edge_index_store(EDGE_CACHE, t312_nodes))
+t413_table = pd.DataFrame(t413_rows)
+print(t413_table.groupby("h")["E"].describe()[["min", "50%", "max"]].to_string())
+print("fallback graphs", int(t413_table["fallback"].sum()), "of", len(t413_table))
+print("edge_index graphs", len(EDGE_INDEX), "digest", edge_index_digest(EDGE_INDEX))
+
+
+# ## Phase 4 · Step 4.2 · Task 4.2.3 — Real-data dry run (one fold, h = 6)
+# 
+# Real macro data through one real fold and the causal TCN with a pass-through
+# decoder. It confirms the tensors satisfy the Panel and Fold contracts and that
+# Invariants 1–3 hold on real data. It does not fit a model and says nothing about
+# forecast quality: no R-GAT, no edges, no baselines (Build Plan v10.3, Section 4).
+# 
+# Every origin, training and test alike, reads the panel built from the history
+# as known at that origin (PR-3.3, PR-19.12, D-044), so a training window carries
+# the same ragged publication-lag edge a test window does. One exception is
+# deliberate and counted below: under DU-001 a series whose first archived
+# vintage is later than the origin uses its oldest-vintage proxy, so those values
+# carry a later publication date, in some cases years after the fold's test year.
+# Invariant 12 is therefore not asserted here for proxied series.
+
+# In[ ]:
+
+
+# 4.2.3-run real-data dry run: one real fold, h = 6, causal TCN with a pass-through decoder
+import torch
+from torch.utils.data import DataLoader
+
+from abacus_core.experiment_contracts import (
+    assert_embargo_sufficient, assert_purge_matches_horizon, last_label_eligible_origin,
+)
+from abacus_core.model.dataset import WindowDataset
+from abacus_core.model.invariants import assert_no_future_dependence
+from abacus_core.model.tcn import HIDDEN_WIDTH, CausalTCN
+from abacus_core.model.tensors import FEATURE_NAMES, OBSERVED, build_panel_tensor, fit_node_scaler
+from abacus_core.model.tensors import fourier2 as t423_model_fourier2
+
+T423_H = 6
+T423_FOLD_ID = 0
+T423_SEED = 0
+# Pre-registration Part C.2, "Fourier as node feature?" = No. Every other node,
+# CPI included, carries Fourier-2 node features (PR-6.3, D-042).
+T423_NON_SEASONAL = frozenset({
+    "MEDCPIM158SFRBCLE", "TRMMEANCPIM158SFRBCLE", "CORESTICKM159SFRBATL",
+    "DCOILWTICO", "FEDFUNDS", "GS10", "MICH", "NFCI",
+})
+assert T423_NON_SEASONAL <= set(t312_nodes)
+t423_seasonal = frozenset(t312_nodes) - T423_NON_SEASONAL
+assert len(t423_seasonal) == 22
+assert t312_nodes[0] == "CPIAUCNS"
+
+t423_fold = t312_folds[T423_H][T423_FOLD_ID]
+t423_grid = pd.PeriodIndex(t423_fold.month_ends, freq="M")
+assert np.array_equal(t423_model_fourier2(t423_grid), fourier2(t423_grid))   # one Fourier definition
+
+# ---- Invariant 3 (PR-19.3) on the real fold
+assert_embargo_sufficient(t423_fold, T423_H)
+assert_purge_matches_horizon(t423_fold, T423_H)
+t423_last_origin = last_label_eligible_origin(t423_fold, T423_H)
+t423_train = [p for p in t423_fold.train_positions if t423_fold.month_ends[p] <= t423_last_origin]
+t423_test = list(t423_fold.test_positions)
+assert len(t423_train) == 109                                          # PR-3.6 at h = 6
+assert t423_train == list(t423_fold.train_positions)                   # nothing was filtered away to get there
+assert not set(t423_train) & (set(t423_fold.purge_positions) | set(t423_fold.embargo_positions) | set(t423_test))
+assert max(t423_train) + T423_H < min(t423_fold.embargo_positions)     # no label window reaches the embargo
+assert max(t423_fold.embargo_positions) < min(t423_test)               # the embargo sits wholly before the test block
+print("invariant_3 pass: train origins", len(t423_train), "test origins", len(t423_test))
+
+
+# ---- real panels: every origin reads the history as known at that origin
+def t423_frame(asof):
+    """Transformed history as known at ``asof``, and the series DU-001 proxied to build it."""
+    history, flags = monthly_history_asof(
+        t311_events_by_series, asof, t311_policies, t311_first_vintages, fallback=True,
+    )
+    history = history.loc[:asof.to_period("M")]
+    transformed = apply_arm1(represent_levels(history, t311_policies), t311_flags)
+    proxied = flags.groupby("series")["vintage_proxy"].any() if len(flags) else pd.Series(dtype=bool)
+    return transformed.reindex(t423_grid)[t312_nodes], sorted(proxied.index[proxied.to_numpy(dtype=bool)])
+
+
+# The scaler is part of the fold's fit: training rows of the history as known
+# at the fold's first test origin (D-022), which every test origin may see.
+t423_scaler = fit_node_scaler(t423_frame(t423_fold.test_start)[0], t312_nodes, t423_fold.train_positions)
+t423_panels = {}
+t423_proxied = {}
+for t423_p in t423_train + t423_test:
+    t423_origin_frame, t423_proxied[t423_p] = t423_frame(t423_fold.month_ends[t423_p])
+    t423_panels[t423_p] = build_panel_tensor(t423_origin_frame, t312_nodes, t423_seasonal, t423_scaler)
+for t423_p, t423_panel in t423_panels.items():
+    assert not bool(t423_panel.features[t423_p + 1:, :, OBSERVED].any())   # no month after the origin
+for t423_p in t423_test:
+    assert bool(t423_panels[t423_p].features[:, :, OBSERVED].any())        # and it is not empty
+# The panels really differ by origin: a later origin has seen more months.
+assert (int(t423_panels[t423_test[-1]].features[:, :, OBSERVED].sum())
+        > int(t423_panels[t423_train[0]].features[:, :, OBSERVED].sum()))
+print("panels", len(t423_panels), "one per origin; no panel observes a month after its own origin")
+# Invariant 12 scope. select_versions_asof keeps known_at <= origin for every series
+# that has a vintage by then; DU-001 proxies the rest from their oldest vintage, which
+# is dated later. That is a recorded design update, so it is counted here, not hidden.
+t423_proxy_counts = [len(t423_proxied[p]) for p in t423_train + t423_test]
+print("du001 proxied series per origin: min", min(t423_proxy_counts), "max", max(t423_proxy_counts),
+      "of 30; at the first test origin:", len(t423_proxied[t423_test[0]]))
+
+t423_target_frame = cpi_pi_target_frames[T423_H]
+assert list(pd.DatetimeIndex(t423_target_frame["origin"])) == list(t423_fold.month_ends)
+t423_y = t423_target_frame["target_value"].to_numpy(dtype=float)
+t423_targets = torch.tensor(t423_y)
+assert np.isfinite(t423_y[t423_train]).all() and np.isfinite(t423_y[t423_test]).all()
+t423_known_at = pd.DatetimeIndex(t423_target_frame["target_known_at"])
+# Every training label was published before the fold's first test origin.
+assert bool((t423_known_at[t423_train] <= t423_fold.test_start).all())
+
+torch.manual_seed(T423_SEED)
+t423_encoder = CausalTCN(in_features=len(FEATURE_NAMES), horizon=T423_H)
+t423_lookback = t423_encoder.receptive_field                           # 31 months, the PR-3.7 maximum
+t423_train_set = WindowDataset([(t423_panels[p], p) for p in t423_train], t423_targets, t423_lookback)
+t423_test_set = WindowDataset([(t423_panels[p], p) for p in t423_test], t423_targets, t423_lookback)
+t423_train_batch = next(iter(DataLoader(t423_train_set, batch_size=len(t423_train_set), shuffle=False)))
+t423_test_batch = next(iter(DataLoader(t423_test_set, batch_size=len(t423_test_set), shuffle=False)))
+assert tuple(t423_train_batch.x.shape) == (109, 31, 30, len(FEATURE_NAMES))
+assert tuple(t423_test_batch.x.shape) == (12, 31, 30, len(FEATURE_NAMES))
+assert bool(t423_train_batch.y_mask.all()) and bool(t423_test_batch.y_mask.all())
+assert bool(torch.isfinite(t423_train_batch.x).all()) and bool(torch.isfinite(t423_test_batch.x).all())
+assert bool(t423_test_batch.node_present.any(dim=1).all())
+print("panel/fold contracts pass: train", tuple(t423_train_batch.x.shape), "test", tuple(t423_test_batch.x.shape))
+# PR-4.4 node presence. Early training origins sit at the start of the 1990 grid,
+# so their windows are mostly left padding and few nodes have any history yet.
+t423_present = t423_train_batch.node_present.sum(dim=1)
+print("nodes present per training window: min", int(t423_present.min()), "median", int(t423_present.median()),
+      "max", int(t423_present.max()), "of 30; windows with all 30 present",
+      int((t423_present == 30).sum()), "of", len(t423_train))
+print("nodes present per test window: min", int(t423_test_batch.node_present.sum(dim=1).min()), "of 30")
+
+# ---- Invariant 2 (PR-19.2) on real tensors, with the same assertion CI runs
+assert_no_future_dependence(t423_encoder, t423_train_batch.x)
+assert_no_future_dependence(t423_encoder, t423_test_batch.x)
+print("invariant_2 pass: encoder output is bit-identical under future perturbation")
+
+# ---- pass-through decoder: the CPI node's encoding at the origin, through one linear layer
+t423_readout = torch.nn.Linear(HIDDEN_WIDTH, 1)
+
+
+def t423_forward(batch):
+    return t423_readout(t423_encoder(batch.x)[:, -1, 0]).squeeze(-1)
+
+
+t423_loss = ((t423_forward(t423_train_batch) - t423_train_batch.y) ** 2)[t423_train_batch.y_mask].mean()
+t423_loss.backward()
+assert bool(torch.isfinite(t423_loss))
+assert all(
+    parameter.grad is not None and bool(torch.isfinite(parameter.grad).all())
+    for parameter in t423_encoder.parameters()
+)
+with torch.no_grad():
+    t423_test_prediction = t423_forward(t423_test_batch)
+assert tuple(t423_test_prediction.shape) == (12,) and bool(torch.isfinite(t423_test_prediction).all())
+print("end-to-end pass: one forward and one backward pass, loss", round(t423_loss.item(), 4))
+
+# ---- Invariant 1 (PR-19.1, Amendment 2): the naive random walk scores MASE in [0.8, 1.3]
+# The walk repeats the latest h-month change already PUBLISHED at the origin, by its
+# actual publication date, not by a nominal lag (D-043). A nominal one-month lag is
+# wrong when a release slips: December 1995 CPI came out on 1996-02-02.
+def t423_rw_source(position):
+    """Latest origin q <= position - h whose label was published by this origin."""
+    origin = t423_fold.month_ends[position]
+    for q in range(position - T423_H, -1, -1):
+        if np.isfinite(t423_y[q]) and t423_known_at[q] <= origin:
+            return q
+    return None
+
+
+def t423_rw_abs_errors(positions):
+    pairs = [(p, t423_rw_source(p)) for p in positions]
+    used = [(p, q) for p, q in pairs if q is not None]
+    assert all(t423_known_at[q] <= t423_fold.month_ends[p] for p, q in used)   # nothing unpublished
+    return np.abs(np.array([t423_y[p] - t423_y[q] for p, q in used])), used
+
+
+t423_test_errors, t423_test_used = t423_rw_abs_errors(t423_test)
+t423_train_errors, t423_train_used = t423_rw_abs_errors(t423_train)
+assert len(t423_test_used) == len(t423_test) and len(t423_train_used) >= 90
+t423_mase = float(t423_test_errors.mean() / t423_train_errors.mean())
+t423_slipped = sum(p - q > T423_H + 1 for p, q in t423_train_used + t423_test_used)
+print("invariant_1 naive random-walk MASE", round(t423_mase, 4), "(band 0.8 to 1.3);",
+      "training origins scored", len(t423_train_used), "of", len(t423_train),
+      "; origins where a late release pushed the walk back", t423_slipped)
+assert 0.8 <= t423_mase <= 1.3
+print("4.2.3 real-data dry run: PASS (Invariants 1, 2 and 3 on fold", T423_FOLD_ID, "at h =", T423_H,
+      "; Invariant 12 holds for non-proxied series only, see the proxy count above)")
+
+
+# ## Phase 4 · Step 4.2 · Task 4.2.4 — R-GAT on the real macro→macro graph
+# 
+# Two relation-specific graph-attention layers on the causal encoder's output, using
+# fold 0's h = 6 Granger graph from the adjacency store. Edges are binary (D-050),
+# attention is normalised within each relation (D-051), and the graph runs on every
+# time step, so it mixes nodes but never months (D-052). This checks shapes,
+# finiteness and Invariant 2 on real tensors. Nothing is fitted.
+
+# In[ ]:
+
+
+# 4.2.4-run R-GAT stack on fold 0's real h = 6 Granger graph
+from abacus_core.model.rgat import RGAT_LAYERS, RGATStack, node_present_by_step
+
+t424_graph = EDGE_INDEX[EdgeKey("arm1", T423_H, T423_FOLD_ID, len(t312_nodes))]
+torch.manual_seed(T423_SEED)
+t424_rgat = RGATStack(hidden=HIDDEN_WIDTH)
+with torch.no_grad():
+    t424_h0 = t423_encoder(t423_train_batch.x)
+    t424_present = node_present_by_step(t423_train_batch.x[..., OBSERVED])   # [B, T, N], D-052
+    t424_out = t424_rgat(t424_h0, t424_graph.edge_index, t424_graph.edge_type, t424_present)
+assert torch.equal(t424_present[:, -1], t423_train_batch.node_present)       # D-038 at the origin
+assert t424_out.h.shape == t424_h0.shape
+assert len(t424_out.attention) == RGAT_LAYERS
+assert bool(torch.isfinite(t424_out.h).all())
+assert all(bool(torch.isfinite(a).all()) for a in t424_out.attention)
+
+
+class T424Composed(torch.nn.Module):
+    """Encoder then R-GAT on the fold's fixed graph, checked as one module; the mask comes from x."""
+
+    def __init__(self):
+        super().__init__()
+        self.encoder, self.rgat = t423_encoder, t424_rgat
+
+    def forward(self, x):
+        present = node_present_by_step(x[..., OBSERVED])
+        return self.rgat(self.encoder(x), t424_graph.edge_index, t424_graph.edge_type, present).h
+
+
+assert_no_future_dependence(T424Composed(), t423_train_batch.x)
+t424_cpi_in = int((t424_graph.edge_index[1] == 0).sum())
+print("4.2.4 R-GAT on fold", T423_FOLD_ID, "at h =", T423_H, ": edges", t424_graph.edge_index.shape[1],
+      "; edges into CPI", t424_cpi_in, "; Invariant 2 PASS on encoder -> R-GAT")
+
+
+# ### Tasks 4.2.5–4.3.2 on fold 0 at h = 6: full stack, real loss, one backward pass
+# 
+# The decoder g reads [h⁰ ‖ h²] for CPI at the origin and starts at zero, so the forecast starts at
+# the training-window mean (D-054). The loss is the masked multi-output loss (D-055). Here K = 1,
+# the CPI-only case, because auxiliary labels are not yet defined (D-056). Every CPI label is present
+# on this fold, so Invariant 4 is checked by switching off every seventh label in a copy of the mask.
+# No model is fitted (D-047); fitting starts at 6a with D-057's defaults. There is no AR head yet
+# (4.2.4a), so this prediction carries no meaning.
+
+# In[ ]:
+
+
+# 4.2.5-run: encoder -> R-GAT -> skip concat -> g -> masked loss; Invariant 4 on real data.
+from abacus_core.model.decoder import MLPDecoder, STGNN
+from abacus_core.model.loss import fit_target_scale, label_mask, supervised_loss
+
+t425_cpi = t312_nodes.index("CPIAUCNS")
+t425_scale = fit_target_scale(t423_targets, list(t423_train))          # purged training labels only
+torch.manual_seed(T423_SEED)
+t425_model = STGNN(t423_encoder, t424_rgat, MLPDecoder(HIDDEN_WIDTH), (t425_cpi,), t425_scale)
+t425_model.zero_grad(set_to_none=True)                                  # drop 4.2.3's leftover gradients
+t425_out = t425_model(t423_train_batch.x, t424_graph.edge_index, t424_graph.edge_type)
+t425_y = t423_train_batch.y.reshape(-1, 1)
+t425_mask = label_mask(t423_train_batch.y_mask.reshape(-1, 1), t423_train_batch.node_present, (t425_cpi,))
+assert t425_out.attention[0].shape[-1] == t424_graph.edge_index.shape[1]  # PR-10.6 retrievable
+assert len(t425_out.embeddings) == RGAT_LAYERS
+torch.testing.assert_close(t425_out.pred[:, 0], t425_scale.mean.expand(len(t425_y)))  # g = 0 at init
+
+# Invariant 4 (PR-19.4) needs masked labels to check; every CPI label is present, so mask some.
+t425_probe = t425_mask.clone()
+t425_probe[::7] = False
+t425_pred = t425_out.pred.detach().requires_grad_(True)
+t425_loss = supervised_loss(t425_pred, t425_y, t425_probe, t425_scale, lam=0.2, n_aux=0)
+t425_loss.backward()
+assert int((~t425_probe).sum()) > 0
+assert bool(torch.isfinite(t425_loss))
+assert bool((t425_pred.grad[~t425_probe] == 0).all()) and bool((t425_pred.grad[t425_probe] != 0).all())
+
+# One backward pass through the whole stack with the real mask; no optimiser step (D-047).
+supervised_loss(t425_out.pred, t425_y, t425_mask, t425_scale, lam=0.2, n_aux=0).backward()
+assert t425_model.decoder.out.weight.grad is not None and bool(t425_model.decoder.out.weight.grad.abs().sum() > 0)
+assert all(p.grad is None or bool(torch.isfinite(p.grad).all()) for p in t425_model.parameters())
+print("4.2.5-4.3.2 on fold", T423_FOLD_ID, "at h =", T423_H, ": CPI labels", int(t425_mask.sum()),
+      "; masked for the probe", int((~t425_probe).sum()), "; loss", round(float(t425_loss), 4),
+      "; Invariant 4 PASS")
+
