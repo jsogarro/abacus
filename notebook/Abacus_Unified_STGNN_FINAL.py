@@ -3674,3 +3674,225 @@ t424_cpi_in = int((t424_graph.edge_index[1] == 0).sum())
 print("4.2.4 R-GAT on fold", T423_FOLD_ID, "at h =", T423_H, ": edges", t424_graph.edge_index.shape[1],
       "; edges into CPI", t424_cpi_in, "; Invariant 2 PASS on encoder -> R-GAT")
 
+
+# ### Tasks 4.2.5–4.3.2 on fold 0 at h = 6: full stack, real loss, one backward pass
+# 
+# The decoder g reads [h⁰ ‖ h²] for CPI at the origin and starts at zero, so the forecast starts at
+# the training-window mean (D-054). The loss is the masked multi-output loss (D-055). Here K = 1,
+# the CPI-only case, because auxiliary labels are not yet defined (D-056). Every CPI label is present
+# on this fold, so Invariant 4 is checked by switching off every seventh label in a copy of the mask.
+# No model is fitted (D-047); fitting starts at 6a with D-057's defaults. There is no AR head yet
+# (4.2.4a), so this prediction carries no meaning.
+
+# In[ ]:
+
+
+# 4.2.5-run: encoder -> R-GAT -> skip concat -> g -> masked loss; Invariant 4 on real data.
+from abacus_core.model.decoder import MLPDecoder, STGNN
+from abacus_core.model.loss import fit_target_scale, label_mask, supervised_loss
+
+t425_cpi = t312_nodes.index("CPIAUCNS")
+t425_scale = fit_target_scale(t423_targets, list(t423_train))          # purged training labels only
+torch.manual_seed(T423_SEED)
+t425_model = STGNN(t423_encoder, t424_rgat, MLPDecoder(HIDDEN_WIDTH), (t425_cpi,), t425_scale)
+t425_model.zero_grad(set_to_none=True)                                  # drop 4.2.3's leftover gradients
+t425_out = t425_model(t423_train_batch.x, t424_graph.edge_index, t424_graph.edge_type)
+t425_y = t423_train_batch.y.reshape(-1, 1)
+t425_mask = label_mask(t423_train_batch.y_mask.reshape(-1, 1), t423_train_batch.node_present, (t425_cpi,))
+assert t425_out.attention[0].shape[-1] == t424_graph.edge_index.shape[1]  # PR-10.6 retrievable
+assert len(t425_out.embeddings) == RGAT_LAYERS
+torch.testing.assert_close(t425_out.pred[:, 0], t425_scale.mean.expand(len(t425_y)))  # g = 0 at init
+
+# Invariant 4 (PR-19.4) needs masked labels to check; every CPI label is present, so mask some.
+t425_probe = t425_mask.clone()
+t425_probe[::7] = False
+t425_pred = t425_out.pred.detach().requires_grad_(True)
+t425_loss = supervised_loss(t425_pred, t425_y, t425_probe, t425_scale, lam=0.2, n_aux=0)
+t425_loss.backward()
+assert int((~t425_probe).sum()) > 0
+assert bool(torch.isfinite(t425_loss))
+assert bool((t425_pred.grad[~t425_probe] == 0).all()) and bool((t425_pred.grad[t425_probe] != 0).all())
+
+# One backward pass through the whole stack with the real mask; no optimiser step (D-047).
+supervised_loss(t425_out.pred, t425_y, t425_mask, t425_scale, lam=0.2, n_aux=0).backward()
+assert t425_model.decoder.out.weight.grad is not None and bool(t425_model.decoder.out.weight.grad.abs().sum() > 0)
+assert all(p.grad is None or bool(torch.isfinite(p.grad).all()) for p in t425_model.parameters())
+print("4.2.5-4.3.2 on fold", T423_FOLD_ID, "at h =", T423_H, ": CPI labels", int(t425_mask.sum()),
+      "; masked for the probe", int((~t425_probe).sum()), "; loss", round(float(t425_loss), 4),
+      "; Invariant 4 PASS")
+
+
+# Benchmark Baselines
+
+# In[ ]:
+
+
+# 5.1.1 Atkeson–Ohanian benchmark
+
+def ao_inflation_target(series, horizon_m):
+    log_p = np.log(series.astype(float))
+    shifted = log_p.shift(-horizon_m)
+    return (1200.0 / horizon_m) * (shifted - log_p)
+
+def ao_benchmark_forecast(series, horizon_m, window_m=12):
+    log_p = np.log(series.astype(float))
+    one_step = 1200.0 * log_p.diff(1)
+    return one_step.rolling(window=window_m, min_periods=window_m).mean()
+
+horizon_m = 12
+
+cpi_series = master_features_df["CPIAUCNS__level__value"].dropna()
+
+ao_target = ao_inflation_target(cpi_series, horizon_m)
+ao_forecast = ao_benchmark_forecast(cpi_series, horizon_m)
+
+ao_df = pd.DataFrame({
+    "origin": master_features_df.loc[cpi_series.index, "origin"],
+    "ao_target_h12": ao_target,
+    "ao_forecast_h12": ao_forecast,
+}).dropna()
+
+print("Atkeson–Ohanian benchmark (h=12)")
+print("Rows:", len(ao_df))
+ao_df.head()
+
+
+# In[ ]:
+
+
+# 5.1.2 Seasonal-naive benchmark
+
+def seasonal_naive_forecast(series):
+    log_p = np.log(series.astype(float))
+    return (1200.0 / 12.0) * (log_p.shift(12) - log_p)
+
+horizon_m = 12
+
+cpi_series = master_features_df["CPIAUCNS__level__value"].dropna()
+
+seasonal_target = ao_inflation_target(cpi_series, horizon_m)
+seasonal_forecast = seasonal_naive_forecast(cpi_series)
+
+seasonal_df = pd.DataFrame({
+    "origin": master_features_df.loc[cpi_series.index, "origin"],
+    "seasonal_target_h12": seasonal_target,
+    "seasonal_forecast_h12": seasonal_forecast,
+}).dropna()
+
+print("Seasonal-naive benchmark (h=12)")
+print("Rows:", len(seasonal_df))
+seasonal_df.head()
+
+
+# In[ ]:
+
+
+# 5.1.3 Gasoline–oil bridge regression
+
+def bridge_regression_oil_to_gas(oil_hist, gas_hist, month_index):
+
+    common = month_index.intersection(oil_hist.index).intersection(gas_hist.index)
+
+    y = gas_hist.loc[common].iloc[:, 0].astype(float)
+    x = oil_hist.loc[common].iloc[:, 0].astype(float)
+
+    X = sm.add_constant(x)
+
+    model = sm.OLS(y, X, missing="drop").fit()
+
+    pred = model.predict(
+        sm.add_constant(
+            oil_hist.loc[month_index].iloc[:, 0].astype(float)
+        )
+    )
+
+    return pd.Series(
+        pred,
+        index=month_index,
+        name="gas_bridge_from_oil"
+    )
+
+oil_series_id = "DCOILWTICO"
+gas_series_id = "GASREGW"
+
+asof_bridge = pd.Timestamp("2020-12-31")
+
+bridge_hist, bridge_flags = monthly_history_asof(
+    {
+        oil_series_id: events_by_series[oil_series_id],
+        gas_series_id: events_by_series[gas_series_id],
+    },
+    asof_bridge,
+    policies,
+    first_vintages,
+    fallback=False,
+)
+
+month_index = bridge_hist.index
+
+oil_monthly = bridge_hist[[oil_series_id]]
+gas_monthly = bridge_hist[[gas_series_id]]
+
+gas_bridge = bridge_regression_oil_to_gas(
+    oil_monthly,
+    gas_monthly,
+    month_index,
+)
+
+print("Gasoline–oil bridge regression")
+print("Months:", len(gas_bridge))
+gas_bridge.head()
+
+
+# In[ ]:
+
+
+# 5.1.4 Matched-horizon random-walk benchmark
+
+def rw_inflation_target(series, horizon_m):
+    return ao_inflation_target(series, horizon_m)
+
+def mase_denominator_rw(series, horizon_m):
+
+    pi_h = ao_inflation_target(series, horizon_m)
+
+    rw_pi_h = pd.Series(
+        0.0,
+        index=pi_h.index
+    )
+
+    return float(
+        (pi_h - rw_pi_h).abs().mean()
+    )
+
+horizon_m = 12
+
+cpi_series = master_features_df["CPIAUCNS__level__value"].dropna()
+
+rw_target_h12 = rw_inflation_target(
+    cpi_series,
+    horizon_m
+)
+
+rw_forecast_h12 = pd.Series(
+    0.0,
+    index=rw_target_h12.index
+)
+
+mase_rw_h12 = mase_denominator_rw(
+    cpi_series,
+    horizon_m
+)
+
+rw_df = pd.DataFrame({
+    "origin": master_features_df.loc[cpi_series.index, "origin"],
+    "rw_target_h12": rw_target_h12,
+    "rw_forecast_h12": rw_forecast_h12,
+})
+
+print("Matched-horizon RW benchmark")
+print("Rows:", len(rw_df))
+print("MASE denominator:", round(mase_rw_h12, 4))
+
+rw_df.head()
+
