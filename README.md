@@ -199,6 +199,125 @@ Changes arrive by pull request from a branch, never by direct pushes to `main`. 
 
 Each pull request lands as a single commit. Either keep the branch to one commit, or choose "Squash and merge" so the branch collapses into one commit on `main`. That keeps the history one readable entry per change, which makes a revert a single step.
 
+## Agent skills and the pre-push check
+
+We keep a small set of written procedures for AI coding agents in
+`.claude/skills/`, one folder per skill. Claude Code picks them up on its own
+when a request matches a skill's description, and you can also call one by
+name, for example `/reviewing-code`. Cursor also loads skills from
+`.claude/skills/`. Codex and other agents don't, but [AGENTS.md](AGENTS.md)
+lists every skill and tells agents to read the matching `SKILL.md`. A person
+can follow a skill by hand too; each one is a short checklist with the exact
+commands.
+
+### Set up once
+
+The skills load as soon as you pull, but their commands call tools that have
+to be on your machine. Without them a skill still shows up in Claude Code; its
+commands just fail when it runs them.
+
+| Tool | Used for | Install (macOS / Windows / Linux) | Check |
+|---|---|---|---|
+| Python 3.12 or newer | The pre-push check and `scripts/code_map.py`. macOS's built-in `python3` is 3.9, which is too old | `brew install python@3.12` / `winget install Python.Python.3.12` / your package manager or [python.org](https://www.python.org/downloads/) | `python3.12 --version` |
+| GitHub CLI (`gh`), logged in | Reading PRs, diffs, CI logs and review comments | `brew install gh` / `winget install GitHub.cli` / [cli.github.com](https://cli.github.com/), then `gh auth login` | `gh auth status` |
+| git 2.38 or newer | The pre-push check's conflict test (`git merge-tree --write-tree`) | `brew install git` / [git-scm.com](https://git-scm.com/downloads) / your package manager | `git --version` |
+| Docker | Already needed for this repo; the skills use it to regenerate the notebook export and manifests and to run the tests | [Docker Desktop](https://www.docker.com/products/docker-desktop/) | `docker info` |
+
+Then turn on the pre-push check in your clone. Git doesn't let a repository
+switch on its own hooks, so everyone does this once (`scripts/setup.sh` does
+it for new clones):
+
+```bash
+git config core.hooksPath .githooks
+```
+
+The hook is a bash script, so on Windows run git from Git Bash. It hasn't
+been tested on Windows yet.
+
+| Skill | Use it when | What it does |
+|---|---|---|
+| `reviewing-code` | Reviewing a pull request, or your own branch before pushing | Runs mypy, the test suites and the code map checks, then reads the change against a checklist for forecast leakage, vintages, statistics, Python and the repo's rules. Findings come back ranked CRITICAL to LOW with a file and line for each. |
+| `finding-dead-code` | Asking whether module code is used by the notebook, or before deleting code | Lists every function and class the notebook never reaches, says where else each one is still named, and sorts them into delete, wire in, or keep. |
+| `documenting-code` | Adding or changing a module or public function | Finds modules and public names missing from `docs/module-reference.md` and writes their sections in that file's format, with line citations. |
+| `explaining-code` | Someone asks what a PR does or how part of the pipeline works | Writes a short summary, a Mermaid diagram generated from the imports, and a walkthrough where every claim points at a line of code. |
+| `resolving-merge-conflicts` | A PR shows conflicts or is behind `main` | Merges `main` into the branch (no rebase, no force push) and resolves each file by type: source by hand, the notebook export and data manifests by regenerating them. |
+| `fixing-ci-failures` | `abacus-shared-tests` or `abacus-csv-quality` goes red | Matches the log against the failures this repo has actually had, reproduces the failing step locally, and fixes the cause before pushing once. |
+
+Several skills share one script, `scripts/code_map.py`. It only reads files,
+needs nothing beyond Python 3.12, and prints the same output for the same
+code:
+
+```bash
+python3.12 scripts/code_map.py unused                     # what the notebook never reaches
+python3.12 scripts/code_map.py docs                       # what docs/module-reference.md is missing
+python3.12 scripts/code_map.py graph --only abacus_core.model --changed origin/main   # Mermaid import graph
+```
+
+### The pre-push check
+
+Skills only help if someone runs them, so a git hook checks the mechanical
+parts before anything leaves your machine. It's off until you run the
+`git config` command in "Set up once" above.
+
+On every `git push`, the hook compares each commit you're pushing with
+`origin/main` and stops the push if something is off. The message names the
+skill that fixes it.
+
+```mermaid
+flowchart TD
+    push["git push"] --> hook[".githooks/pre-push runs scripts/pre_push_check.py on each pushed commit"]
+    hook --> c1["Conflicts with main? (warns, does not block)<br/>fix: resolving-merge-conflicts"]
+    hook --> c2["Notebook export or data manifests stale?<br/>fix: fixing-ci-failures"]
+    hook --> c3["New module that nothing uses?<br/>fix: finding-dead-code"]
+    hook --> c4["New module or name missing from the docs?<br/>fix: documenting-code"]
+    hook --> c5["Code changed but not marked reviewed?<br/>fix: reviewing-code"]
+    c1 & c2 & c3 & c4 & c5 --> verdict{"Any problems?"}
+    verdict -- yes --> stop["Push stopped. The message lists every problem and its skill"]
+    verdict -- no --> ok["Push goes through, then CI runs"]
+```
+
+Every check runs on every push, so one message shows everything that needs
+fixing.
+
+Only problems your branch introduces can block you. A gap that was already on
+`main` in a file you happen to touch is left for its own pull request. Dead
+code blocks only when a whole new module is unused; a single unused function
+or class beside used code is a warning.
+
+In a jam, `ABACUS_SKIP_PUSH_GATE=1 git push` skips the check for that one push.
+Run `python3.12 scripts/pre_push_check.py` and fix what it reports before
+asking for review. Agents may not use it.
+
+The review check works on trust. When the `reviewing-code` skill finishes with
+nothing CRITICAL or HIGH left, it records the review with
+`python3.12 scripts/pre_push_check.py --mark-reviewed`. The mark covers that
+exact version of the code, so any new commit needs another look. You can run
+the check yourself at any time with `python3.12 scripts/pre_push_check.py`.
+
+The hook doesn't run the tests, so `bash scripts/verify-local.sh` is still on
+you. It also lives on your machine, which means the required CI checks on
+`main` remain the real gate. Claude Code is set up (`.claude/settings.json`) to
+refuse the usual ways of skipping the hook; that slows a careless agent down
+but won't stop a determined one.
+
+A typical change goes like this:
+
+```mermaid
+flowchart LR
+    write["Write the change"] --> review["reviewing-code, fix CRITICAL and HIGH"]
+    review --> docs["documenting-code if you added modules or public names"]
+    docs --> mark["--mark-reviewed"]
+    mark --> push["git push, checked by the hook"]
+    push --> ci["CI: abacus-shared-tests and abacus-csv-quality"]
+    ci -- red --> fix["fixing-ci-failures"]
+    fix --> review
+    ci -- green --> feedback["Answer review comments, then merge"]
+```
+
+To add a skill, create `.claude/skills/<verb-ing-name>/SKILL.md` with a `name`
+and a `description` that says when to use it, list it in AGENTS.md, and open a
+pull request like any other change.
+
 ## Tracking work
 
 Every task in the Plan A schedule has an issue in this repository, and all of
