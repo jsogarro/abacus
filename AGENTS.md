@@ -49,7 +49,9 @@ Read this before making changes.
 
 - Every PR to `main` requires two checks, and their names are pinned into
   main's branch ruleset — do not rename these CI jobs:
-  - **`abacus-shared-tests`** builds and runs inside the project's own
+  - **`abacus-shared-tests`** first runs `tests/tooling_git` (the pre-push
+    gate against real git repositories) on the runner host, because the image
+    has no git. It then builds and runs inside the project's own
     Docker image (the same image developers use locally), then runs
     `python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling`,
     followed by mypy for the shared package and required-suite runner even if
@@ -82,6 +84,8 @@ Read this before making changes.
   failure stops subsequent checks. Other checks stop at the first failure. This is a
   superset of CI: CI's `shared-tests.yml` skips the `materialize --check`
   step and the import probe, and runs no notebook/export step at all.
+  The one exception is `tests/tooling_git`, which needs git on the host:
+  run `python3.12 scripts/run_required_suite.py tests/tooling_git` yourself.
 - To run just the CSV gate locally without the full script, install
   `ci/requirements-csv-quality.lock` into an isolated venv with
   `--require-hashes --only-binary=:all:` and run `ci/test_csv_quality.py`

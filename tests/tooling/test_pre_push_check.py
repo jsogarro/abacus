@@ -112,7 +112,9 @@ class PrePushHookTests(unittest.TestCase):
         forced = self.run_hook({BYPASS: "1"})
         self.assertEqual(forced.returncode, 0, forced.stderr)
         self.assertIn("skipped", forced.stderr)
-        self.assertNotEqual(self.run_hook({BYPASS: "0"}).returncode, 0)
+        unforced = self.run_hook({BYPASS: "0"})
+        self.assertNotEqual(unforced.returncode, 0)
+        self.assertNotIn("skipped", unforced.stderr)
 
 
 class ClaudeGuardTests(unittest.TestCase):
@@ -132,7 +134,7 @@ class ClaudeGuardTests(unittest.TestCase):
         self.assertEqual(self.guard(f"{BYPASS}=1 git push origin HEAD"), 2)
 
     def test_allows_normal_pushes_and_enabling_the_hooks(self) -> None:
-        for command in ("git push origin HEAD", "git config core.hooksPath .githooks", "ls"):
+        for command in (f"grep {BYPASS} AGENTS.md", "git push origin HEAD", "git config core.hooksPath .githooks", "ls"):
             self.assertEqual(self.guard(command), 0, command)
 
 

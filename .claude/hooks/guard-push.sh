@@ -5,7 +5,7 @@
 # pointing core.hooksPath anywhere but .githooks, and the gate's own bypass
 # (ABACUS_SKIP_PUSH_GATE is for a person in a jam). Not a security boundary.
 call=$(cat)
-if grep -qE -- '--no-ver|ABACUS_SKIP_PUSH_GATE' <<<"$call" \
+if grep -qE -- '--no-ver|ABACUS_SKIP_PUSH_GATE=' <<<"$call" \
     || { grep -q 'core\.hooksPath' <<<"$call" && ! grep -qE 'core\.hooksPath[= ]+\.githooks' <<<"$call"; }; then
     echo "Blocked: this skips the repo's git hooks (the pre-push gate). Fix what the gate reports instead (AGENTS.md, Before you push)." >&2
     exit 2
