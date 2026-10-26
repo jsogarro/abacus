@@ -2275,6 +2275,64 @@ input lookback only: forecast origins and target labels still use the original
 432-month grid. `verify_cpi_lookback_source(path)` is the offline data-gate check
 that reproduces normalized events from the original HTTP response entities.
 
+### model/decomposition.py — Task 4.2.5a
+
+The pure spread feature builder: two columns, the trailing W-month change of
+Energy minus Core and of Food minus Core, in the AR head's annualised
+log-percent units. W is 1, 3, 6, 6 at h = 1, 3, 6, 12, matching `d0`, `c3`, `c6`
+and `c6`. A row needs W + 1 levels per component, never the AR head's thirteen,
+because there is no sample-SD or c12 term. Core, Food and Energy are
+`CPILFENS`, `CPIUFDNS` and `CPIENGNS`, Route A inputs rather than nodes
+(A-4, DU-005).
+
+- `spread_feature_names(horizon)` returns `(spread_energy_w{W},
+  spread_food_w{W})` in that order. `spread_window`, `levels_required` and
+  `matching_ar_term` give W, W + 1 and the AR column the window matches.
+  `parse_spread_feature_names(names, horizon)` validates and recovers W.
+- `build_spread_features(histories, *, origin, horizon, lag_months)` takes the
+  three component histories known at the origin. The anchor is the latest
+  reference month at or before `origin_month - lag_months` that all three
+  carry, so a late release in one component moves the anchor back for all
+  three rather than mixing months across a spread. A gap inside the window
+  raises `DecompositionError`; nothing is filled.
+  `build_spread_matrix(origins, *, horizon, lag_months)` applies this to
+  `SpreadOrigin` entries and has no exclusion path, so a test origin raises.
+- `build_joint_design(ar_design, component_histories, *, lag_months)`
+  intersects an `ArDesign` with the spread rows the same origins can supply.
+  A position with no component history, an incomplete window, or a component
+  anchor differing from that row's AR anchor is dropped and recorded on
+  `JointDesign.exclusions`. The AR design is read, never modified;
+  `ar_rows_dropped` is what the second head costs the fit.
+- `fit_joint_heads(design, *, target_mean, device=None)` returns an `ArHead`,
+  a `DecompHead` and a `JointFitReport`. One float64 least squares on
+  `[1 | AR columns | spread columns]` fits `y − target_mean`, and the
+  solution is split by column: the intercept and the AR block into the
+  `ArHead`, the two spread weights into the `DecompHead`. This is D-054's
+  contract, so at step 0 the two heads sum to the joint OLS fit and g = 0
+  nests the linear benchmark. Rank deficiency takes NumPy's minimum-norm
+  solution and is reported, never regularised.
+- `class DecompHead(nn.Module)`: `nn.Linear(2, 1, bias=False)`. The AR head
+  owns the single intercept, and `model.training.param_groups` classifies a
+  parameter as a bias by name, so a head with no `bias` parameter decays
+  wholly in the linear-head group. Pass both heads:
+  `make_optimizer(model, linear_heads=(ar_head, decomp_head))`.
+  `linear_terms(ar_head, decomp_head, x_ar, x_spread)` is the `[batch]` seam
+  value `STGNN` takes for target 0.
+- `recombination_diagnostic(component_changes, headline_changes, *, horizon,
+  headline_coefficient, food_coefficient, energy_coefficient)` is report only
+  (D-061, PR-3.12). It runs the no-intercept OLS of headline's W-month change
+  on the three components' and inverts DU-005's reparameterisation into
+  implied Core, Food and Energy weights. Nothing asserts the numbers and
+  nothing downstream reads them.
+- The three components carry no `publication_lag_months` in
+  `frozen_series_config_v1.json`; L_s = 1 is CPIAUCNS's frozen lag, and the
+  release-date equality it rests on is asserted in
+  `tests/shared/test_model_decomposition.py` and in the notebook, not assumed
+  (D-060). Core and Energy have no ALFRED vintage before 1996-12-12, so
+  origins before it read DU-001's oldest-vintage proxy; Food is
+  contemporaneous throughout. The proxy and the early exclusions both end
+  inside the development sample.
+
 ### model/decoder.py — Tasks 4.2.5, 4.2.6
 
 - `class MLPDecoder(nn.Module)`: g(·). `MLPDecoder(hidden, *, dropout=0.0)`
@@ -2298,7 +2356,9 @@ that reproduces normalized events from the original HTTP response entities.
   `target_nodes[k]`. Target 0 must be CPI and also adds `linear_terms`
   (`[batch]`), the seam for the AR head (4.2.4a) and the decomposition head
   (4.2.5a), which must predict the centred target y − μ_CPI as one joint
-  OLS fit with an intercept (D-054). `zero_graph=True` is Arm 5: h² is zero
+  OLS fit with an intercept (D-054). The joint design is the AR columns and
+  the two Energy-minus-Core and Food-minus-Core spread columns, not component
+  forecasts; DU-005 supersedes that wording. `zero_graph=True` is Arm 5: h² is zero
   for every node and the R-GAT is skipped. It raises `ValueError` for empty,
   repeated or negative `target_nodes`, a target node outside the panel, a
   `scale` of the wrong length, or `linear_terms` that are not `[batch]`.

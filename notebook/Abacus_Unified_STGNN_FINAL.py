@@ -3924,6 +3924,459 @@ print("   December 2025:", t424a_rejections[0][2])
 print("   the same origin set is owed to every model; Task 6b implements and enforces it")
 
 
+# ## Phase 4 · Task 4.2.5a — CPI decomposition head
+# 
+# Two more columns on the linear part of the forecast: the trailing W-month change of Energy
+# minus Core and of Food minus Core, with W = 1, 3, 6, 6 at h = 1, 3, 6, 12, matching a term the
+# AR head already carries (DU-005). Both heads are fitted in one OLS with a single intercept,
+# which the AR head owns, so at step 0 the forecast is exactly the uncentred joint OLS fit and
+# g = 0 still nests the linear benchmark (D-054).
+# 
+# The three components are Route A inputs, not nodes, so they carry no frozen publication lag.
+# L_s = 1 is taken from CPIAUCNS and the equality it rests on is asserted below, not assumed
+# (D-060). Core and Energy have no ALFRED vintage before 1996-12-12, so origins before it read
+# DU-001's oldest-vintage proxy; Food is contemporaneous throughout. The proxy and the early
+# exclusions both stop inside the development sample, and the audit at the end of this section
+# proves it. This section checks the joint OLS initialisation, one backward pass and the
+# report-only recombination diagnostic. No model is fitted and nothing is scored.
+
+# In[ ]:
+
+
+# 4.2.5a-defs decomposition head integration
+from abacus_core.model.decomposition import (
+    COMPONENT_NODES, CORE_NODE, ENERGY_NODE, FOOD_NODE,
+    DecompHead, DecompositionError, build_joint_design, build_spread_features,
+    build_spread_matrix, fit_joint_heads, linear_terms, matching_ar_term,
+    recombination_diagnostic, spread_feature_names, spread_window, SpreadOrigin,
+)
+
+T425A_H = T424A_H
+T425A_FOLD_ID = T424A_FOLD_ID
+T425A_SEED = 2          # separate from T424A_SEED so this section cannot move earlier RNG checks
+T425A_WINDOW = spread_window(T425A_H)
+
+# ---- L_s for the three components, measured against CPIAUCNS rather than assumed (D-060).
+# They are route_a_not_nodes, so frozen_series_config_v1.json carries no row for them.
+T425A_LAG = int(t311_frozen["series"][CPI_NODE]["publication_lag_months"])
+assert all(series not in t311_frozen["series"] for series in COMPONENT_NODES)
+assert list(t311_frozen["node_set"]["route_a_not_nodes"]) == list(COMPONENT_NODES)
+
+t425a_events = pd.read_csv(
+    t311_PROJECT_ROOT / "data" / "derived-v5" / "master_events.csv",
+    usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
+    dtype={"series": "string", "version": "string", "state": "string", "value": "float64"},
+    parse_dates=["period_start", "period_end"],
+)
+t425a_events = t425a_events.loc[
+    t425a_events["series"].isin([CPI_NODE, *COMPONENT_NODES])
+    & (t425a_events["state"] == "finite")
+    & t425a_events["value"].notna()
+].copy()
+t425a_events["known_at"] = pd.to_datetime(t425a_events["known_at"], utc=True).dt.tz_localize(None)
+t425a_events["version"] = t425a_events["version"].astype(str)
+t425a_events_by_series = {
+    t425a_series: frame.drop(columns=["state"]).reset_index(drop=True)
+    for t425a_series, frame in t425a_events.groupby("series", observed=True)
+}
+
+
+def t425a_first_release(series):
+    """The earliest known_at per reference month, for the lag measurement."""
+    rows = t425a_events_by_series[series]
+    months = pd.PeriodIndex(pd.DatetimeIndex(rows["period_end"]), freq="M")
+    return pd.Series(rows["known_at"].to_numpy(), index=months).groupby(level=0).min()
+
+
+# Every component month that was released on its own date carries CPIAUCNS's release date,
+# so CPIAUCNS's frozen lag is the components' lag. The back-filled block is excluded: Core and
+# Energy reach 1990-01 to 1996-10 only through the 1996-12-13 vintage.
+T425A_PROXY_LAST_MONTH = pd.Period("1996-10", "M")
+t425a_headline_release = t425a_first_release(CPI_NODE)
+t425a_release_audit = {}
+for t425a_series in COMPONENT_NODES:
+    t425a_releases = t425a_first_release(t425a_series)
+    t425a_live = t425a_releases.loc[t425a_releases.index > T425A_PROXY_LAST_MONTH]
+    t425a_shared = t425a_live.index.intersection(t425a_headline_release.index)
+    assert len(t425a_shared) == len(t425a_live), t425a_series
+    assert (t425a_live.loc[t425a_shared] == t425a_headline_release.loc[t425a_shared]).all(), t425a_series
+    t425a_backfilled = t425a_releases.loc[t425a_releases.index <= T425A_PROXY_LAST_MONTH]
+    t425a_release_audit[t425a_series] = {
+        "contemporaneous": int(len(t425a_live)),
+        "back_filled": int((t425a_backfilled == t425a_backfilled.max()).sum())
+        if t425a_series != FOOD_NODE else 0,
+        "first_vintage": str(t311_meta["series"][t425a_series]["first_vintage"]),
+    }
+assert all(entry["contemporaneous"] == 349 for entry in t425a_release_audit.values())
+assert t425a_release_audit[FOOD_NODE]["back_filled"] == 0
+assert t425a_release_audit[CORE_NODE]["back_filled"] == 82
+assert t425a_release_audit[ENERGY_NODE]["back_filled"] == 82
+
+t425a_policies = {
+    t425a_series: {
+        "series": t425a_series,
+        "native_cadence": t311_by_id[t425a_series]["native_cadence"],
+        "mode": t311_by_id[t425a_series]["aggregation"]["mode"],
+        "period_policy": t311_by_id[t425a_series]["period_policy"],
+        "cross_month_week": t311_by_id[t425a_series]["aggregation"]["cross_month_week"],
+        "L_s": T425A_LAG,
+        "vintage_class": t311_meta["series"][t425a_series]["vintage_class"],
+    }
+    for t425a_series in COMPONENT_NODES
+}
+t425a_first_vintages = {
+    t425a_series: t311_meta["series"][t425a_series]["first_vintage"]
+    for t425a_series in COMPONENT_NODES
+}
+
+
+def t425a_component_history(asof):
+    """Core, Food and Energy levels known at ``asof``, with DU-001's proxy flag per series.
+
+    The spread builder is pure and cannot see vintages, so the caller selects the history
+    (D-044, EX-02). ``fallback=True`` is DU-001: before a series' first ALFRED vintage the
+    oldest vintage stands in, restricted to reference months at or before month(asof) - L_s,
+    and the row is tagged rather than masked. Core and Energy take that path before
+    1996-12-13; Food never does.
+    """
+    wide, flags = monthly_history_asof(
+        {series: t425a_events_by_series[series] for series in COMPONENT_NODES},
+        asof, t425a_policies, t425a_first_vintages, fallback=True,
+    )
+    wide = wide.loc[:asof.to_period("M")]
+    proxied = {
+        series: bool(flags.loc[flags["series"].eq(series), "vintage_proxy"].any())
+        for series in COMPONENT_NODES
+    }
+    return {series: wide[series] for series in COMPONENT_NODES}, proxied
+
+
+def t425a_published_evidence(vector, origin, proxied):
+    """What each month a spread row reads is entitled to, per series.
+
+    A series that is not proxied must have published the month at or before the
+    origin. A proxied series has not: DU-001 stands the oldest vintage in before
+    the series' first vintage and tags the row rather than masking it, so the
+    evidence owed is different. For it, the origin must genuinely precede the
+    registered first vintage and every month read must come from that oldest
+    vintage. Both cases must stay within the registered lag bound.
+    """
+    bound = origin.to_period("M") - T425A_LAG
+    for series in COMPONENT_NODES:
+        rows = t425a_events_by_series[series]
+        reference = pd.PeriodIndex(pd.DatetimeIndex(rows["period_end"]), freq="M")
+        oldest = rows["known_at"].min()
+        for month in vector.months:
+            assert month <= bound, f"{origin.date()}: {series} {month} is past the lag bound {bound}"
+            released = rows.loc[reference == month, "known_at"]
+            assert len(released), f"{origin.date()}: {series} has no event for {month}"
+            if proxied[series]:
+                assert origin < pd.Timestamp(t425a_first_vintages[series]), (
+                    f"{origin.date()}: {series} is tagged proxied at or after its first vintage"
+                )
+                assert released.min() == oldest, (
+                    f"{origin.date()}: {series} {month} is not from the oldest vintage"
+                )
+            else:
+                assert bool((released <= origin).any()), (
+                    f"{origin.date()}: {series} {month} was not published by the origin"
+                )
+    return vector
+
+
+# In[ ]:
+
+
+# 4.2.5a-demo synthetic acceptance
+# Three components with exact, distinct constant growth, so every spread is hand-checkable.
+t425a_demo_months = pd.period_range("1990-01", periods=96, freq="M")
+t425a_demo_ends = pd.date_range("1990-01-31", periods=len(t425a_demo_months), freq="ME")
+T425A_DEMO_RATES = {CORE_NODE: 0.004, FOOD_NODE: 0.006, ENERGY_NODE: 0.001}
+t425a_demo_levels = {
+    t425a_series: pd.Series(
+        100.0 * (1.0 + t425a_rate) ** np.arange(96), index=t425a_demo_months, name=t425a_series
+    )
+    for t425a_series, t425a_rate in T425A_DEMO_RATES.items()
+}
+t425a_demo_window = spread_window(T425A_H)
+t425a_demo_vector = build_spread_features(
+    t425a_demo_levels, origin=pd.Timestamp("1994-06-30"), horizon=T425A_H, lag_months=T425A_LAG,
+)
+t425a_demo_expected = np.array([
+    1200.0 * np.log1p(T425A_DEMO_RATES[ENERGY_NODE]) - 1200.0 * np.log1p(T425A_DEMO_RATES[CORE_NODE]),
+    1200.0 * np.log1p(T425A_DEMO_RATES[FOOD_NODE]) - 1200.0 * np.log1p(T425A_DEMO_RATES[CORE_NODE]),
+])
+np.testing.assert_allclose(t425a_demo_vector.values, t425a_demo_expected, atol=1e-9)
+assert t425a_demo_vector.names == spread_feature_names(T425A_H)
+assert len(t425a_demo_vector.months) == t425a_demo_window + 1      # no sd or c12 term: W + 1, never 13
+assert t425a_demo_vector.anchor == pd.Period("1994-05", "M")
+
+# Constant growth makes the spreads constant, which is what the unit check above needs
+# and exactly what a fit must not see: two constant columns beside an intercept are
+# collinear. The joint-fit demo therefore uses components that move, and asserts full
+# rank, so a degenerate demo fails here instead of printing offsetting coefficients.
+t425a_demo_rng = np.random.default_rng(T425A_SEED)        # local, so no global RNG moves
+t425a_demo_steps = {
+    CORE_NODE: 0.0024 + 0.0015 * t425a_demo_rng.standard_normal(96),
+    FOOD_NODE: 0.0030 + 0.0030 * t425a_demo_rng.standard_normal(96),
+    ENERGY_NODE: 0.0015 + 0.0090 * t425a_demo_rng.standard_normal(96),
+}
+t425a_demo_moving = {
+    t425a_series: pd.Series(
+        100.0 * np.exp(np.cumsum(t425a_steps)), index=t425a_demo_months, name=t425a_series
+    )
+    for t425a_series, t425a_steps in t425a_demo_steps.items()
+}
+# Headline is the blend A-4 assumes, so the recombination diagnostic has something to find.
+t425a_demo_cpi = pd.Series(
+    127.0 * np.exp(np.cumsum(
+        0.80 * t425a_demo_steps[CORE_NODE]
+        + 0.13 * t425a_demo_steps[FOOD_NODE]
+        + 0.07 * t425a_demo_steps[ENERGY_NODE]
+    )),
+    index=t425a_demo_months, name=CPI_NODE,
+)
+# The same fold geometry the AR demo uses, so the two halves intersect cleanly.
+t425a_demo_fold = FoldWindow(
+    train_positions=tuple(range(60)),
+    validation_positions=(),
+    test_positions=tuple(range(71, 83)),
+    purge_positions=tuple(range(60, 60 + T425A_H)),
+    embargo_positions=tuple(range(60 + T425A_H, 60 + T425A_H + max(3, T425A_H - 1))),
+    month_ends=tuple(pd.Timestamp(value) for value in t425a_demo_ends),
+    policy_identity=phase3_policy(T425A_H).identity,
+    fold_id=0,
+)
+t425a_demo_ar = build_ar_design(
+    {p: t425a_demo_cpi.loc[:t425a_demo_months[p]] for p in t425a_demo_fold.train_positions},
+    fold=t425a_demo_fold, horizon=T425A_H,
+    labels=t425a_demo_rng.standard_normal(len(t425a_demo_months)),
+    label_known_at=[pd.Timestamp("1990-01-01")] * len(t425a_demo_months),
+    lag_months=T425A_LAG,
+)
+t425a_demo_design = build_joint_design(
+    t425a_demo_ar,
+    {p: {s: v.loc[:t425a_demo_months[p]] for s, v in t425a_demo_moving.items()}
+     for p in t425a_demo_fold.train_positions},
+    lag_months=T425A_LAG,
+)
+t425a_demo_ar_head, t425a_demo_head, t425a_demo_report = fit_joint_heads(
+    t425a_demo_design, target_mean=0.0
+)
+# One intercept, and the decomposition head does not own it.
+assert t425a_demo_head.linear.bias is None
+assert [name for name, _ in t425a_demo_head.named_parameters()] == ["linear.weight"]
+assert not t425a_demo_report.rank_deficient, t425a_demo_report.summary()
+assert t425a_demo_design.ar_rows_dropped == 0
+# The joint fit is the hand-built least squares on the concatenated design.
+t425a_demo_augmented = np.column_stack([
+    np.ones(len(t425a_demo_design.rows)), t425a_demo_design.matrix,
+])
+t425a_demo_solution = np.linalg.lstsq(
+    t425a_demo_augmented, t425a_demo_design.labels, rcond=None
+)[0]
+np.testing.assert_allclose(
+    np.concatenate([[t425a_demo_report.intercept], t425a_demo_report.coefficients]),
+    t425a_demo_solution, atol=1e-10,
+)
+# Dropping either spread column changes the fit, so neither is inert.
+t425a_demo_ar_only = np.linalg.lstsq(
+    np.column_stack([np.ones(len(t425a_demo_design.rows)), t425a_demo_design.ar_matrix]),
+    t425a_demo_design.labels, rcond=None,
+)[0]
+assert not np.allclose(
+    t425a_demo_solution[:len(t425a_demo_ar_only)], t425a_demo_ar_only, rtol=1e-6, atol=1e-6
+)
+print("4.2.5a synthetic acceptance:", t425a_demo_design.summary())
+print("   ", t425a_demo_report.summary())
+
+
+# In[ ]:
+
+
+# 4.2.5a-run real fold joint head, step-0 OLS check, one backward pass, DU-001 audit
+
+# ---- one as-of component history per origin, on the same fold the AR head used
+t425a_fold = t424a_fold
+t425a_positions = list(t425a_fold.train_positions) + list(t425a_fold.test_positions)
+t425a_histories, t425a_proxied = {}, {}
+for t425a_p in t425a_positions:
+    t425a_histories[t425a_p], t425a_proxied[t425a_p] = t425a_component_history(
+        t425a_fold.month_ends[t425a_p]
+    )
+
+t425a_design = build_joint_design(t424a_design, t425a_histories, lag_months=T425A_LAG)
+for t425a_fit_row in t425a_design.rows:
+    t425a_published_evidence(
+        build_spread_features(
+            t425a_histories[t425a_fit_row.position],
+            origin=t425a_fold.month_ends[t425a_fit_row.position],
+            horizon=T425A_H, lag_months=T425A_LAG,
+        ),
+        t425a_fold.month_ends[t425a_fit_row.position],
+        t425a_proxied[t425a_fit_row.position],
+    )
+t425a_barred = set(t425a_fold.purge_positions) | set(t425a_fold.embargo_positions) | set(t425a_fold.test_positions)
+assert not set(t425a_design.positions) & t425a_barred
+assert t425a_design.ar_rows == len(t424a_design.rows)
+# Every row carries the AR row's label and anchor, so the two halves describe the same months.
+t425a_by_position = {row.position: row for row in t424a_design.rows}
+for t425a_fit_row in t425a_design.rows:
+    assert t425a_fit_row.label == t425a_by_position[t425a_fit_row.position].label
+    assert t425a_fit_row.anchor == t425a_by_position[t425a_fit_row.position].anchor
+
+t425a_ar_head, t425a_head, t425a_report = fit_joint_heads(
+    t425a_design, target_mean=float(t424a_scale.mean[0])
+)
+torch.manual_seed(T425A_SEED)
+t425a_model = STGNN(
+    CausalTCN(in_features=len(FEATURE_NAMES), horizon=T425A_H),
+    RGATStack(hidden=HIDDEN_WIDTH),
+    MLPDecoder(HIDDEN_WIDTH),
+    (t424a_cpi,),
+    t424a_scale,
+)
+t425a_graph = EDGE_INDEX[EdgeKey("arm1", T425A_H, T425A_FOLD_ID, len(t312_nodes))]
+t425a_eligible = [
+    index for index, origin in enumerate(t424a_train_origins)
+    if origin in set(t425a_design.positions)
+]
+assert [t424a_train_origins[index] for index in t425a_eligible] == list(t425a_design.positions)
+t425a_x_ar = torch.from_numpy(t425a_design.ar_matrix).to(torch.float32)
+t425a_x_spread = torch.from_numpy(t425a_design.spread_matrix).to(torch.float32)
+t425a_out = t425a_model(
+    t424a_train_batch.x[t425a_eligible], t425a_graph.edge_index, t425a_graph.edge_type,
+    linear_terms=linear_terms(t425a_ar_head, t425a_head, t425a_x_ar, t425a_x_spread),
+)
+# At step zero the real decoder is zero, so the forecast equals the uncentred joint OLS fit.
+t425a_augmented = np.column_stack([np.ones(len(t425a_design.rows)), t425a_design.matrix])
+t425a_ols = t425a_augmented @ np.linalg.lstsq(
+    t425a_augmented, t425a_design.labels, rcond=None
+)[0]
+torch.testing.assert_close(
+    t425a_out.pred[:, 0], torch.tensor(t425a_ols, dtype=torch.float32), rtol=2e-4, atol=2e-4
+)
+# Dropping the spread term moves that prediction, so the second head is doing work.
+assert not torch.allclose(
+    t425a_ar_head(t425a_x_ar),
+    linear_terms(t425a_ar_head, t425a_head, t425a_x_ar, t425a_x_spread),
+    rtol=1e-4, atol=1e-4,
+)
+
+# One backward pass, no optimiser step (D-047).
+t425a_loss = ((t425a_out.pred[:, 0] - t424a_train_batch.y[t425a_eligible]) ** 2).mean()
+t425a_loss.backward()
+assert all(
+    p.grad is not None and bool(torch.isfinite(p.grad).all())
+    for head in (t425a_ar_head, t425a_head) for p in head.parameters()
+)
+assert bool(t425a_head.weight.grad.abs().sum() > 0)
+assert all(p.grad is None or bool(torch.isfinite(p.grad).all()) for p in t425a_model.parameters())
+
+# Both heads reach the linear-head optimizer groups; the spread weights decay, no bias does.
+t425a_groups = param_groups(
+    t425a_model, linear_heads=(t425a_ar_head, t425a_head),
+    weight_decay=0.1, linear_head_weight_decay=0.1 * 0.1,
+)
+assert [group["weight_decay"] for group in t425a_groups] == [0.1, 0.0, 0.1 * 0.1, 0.0]
+assert {id(p) for group in t425a_groups[2:] for p in group["params"]} == {
+    id(t425a_ar_head.weight), id(t425a_ar_head.bias), id(t425a_head.weight)
+}
+assert len(t425a_groups[3]["params"]) == 1                 # the AR intercept, and nothing else
+
+# Test origins take the forecast-facing matrix, which raises rather than dropping a row.
+t425a_spread_test = build_spread_matrix(
+    [SpreadOrigin(position=p, origin=t425a_fold.month_ends[p], histories=t425a_histories[p])
+     for p in t425a_fold.test_positions],
+    horizon=T425A_H, lag_months=T425A_LAG,
+)
+assert t425a_spread_test.positions == tuple(t425a_fold.test_positions)
+with torch.no_grad():
+    t425a_test_prediction = t425a_model(
+        t424a_test_batch.x, t425a_graph.edge_index, t425a_graph.edge_type,
+        linear_terms=linear_terms(
+            t425a_ar_head, t425a_head,
+            torch.from_numpy(t424a_ar_test.values).to(torch.float32),
+            torch.from_numpy(t425a_spread_test.values).to(torch.float32),
+        ),
+    ).pred[:, 0]
+assert bool(torch.isfinite(t425a_test_prediction).all())
+print("4.2.5a actual STGNN integration:", t425a_report.summary())
+
+# ---- report-only recombination diagnostic (D-061, PR-3.12). Registered before Phase 2 runs.
+t425a_cpi_levels = {
+    p: t424a_cpi_history(t425a_fold.month_ends[p])[0] for p in t425a_design.positions
+}
+
+
+def t425a_window_change(levels, anchor, window):
+    """The registered W-month annualised log change at one anchor."""
+    return float((1200.0 / window) * (np.log(levels.loc[anchor]) - np.log(levels.loc[anchor - window])))
+
+
+t425a_component_changes = np.array([
+    [t425a_window_change(t425a_histories[row.position][series], row.anchor, T425A_WINDOW)
+     for series in COMPONENT_NODES]
+    for row in t425a_design.rows
+])
+t425a_headline_changes = np.array([
+    t425a_window_change(t425a_cpi_levels[row.position], row.anchor, T425A_WINDOW)
+    for row in t425a_design.rows
+])
+t425a_match = list(t425a_design.ar_names).index(matching_ar_term(T425A_H))
+t425a_diagnostic = recombination_diagnostic(
+    t425a_component_changes, t425a_headline_changes, horizon=T425A_H,
+    headline_coefficient=t425a_report.ar_coefficients[t425a_match],
+    food_coefficient=t425a_report.spread_coefficients[1],
+    energy_coefficient=t425a_report.spread_coefficients[0],
+)
+print("   ", t425a_diagnostic.summary())
+print("    report only: nothing selects on this, and no locked parameter moves with it")
+
+# ---- DU-001 proxy and exclusion audit across the whole grid (decision 1 of the 4.2.5a brief).
+t425a_grid_cache = {}
+t425a_audit = []
+for t425a_h in HORIZONS:
+    t425a_failures, t425a_proxy_rows = [], []
+    for t425a_origin in t312_folds[t425a_h][0].month_ends:
+        if t425a_origin not in t425a_grid_cache:
+            t425a_grid_cache[t425a_origin] = t425a_component_history(t425a_origin)
+        t425a_known, t425a_flags = t425a_grid_cache[t425a_origin]
+        try:
+            build_spread_features(
+                t425a_known, origin=t425a_origin, horizon=t425a_h, lag_months=T425A_LAG
+            )
+        except DecompositionError:
+            t425a_failures.append(t425a_origin)
+            continue
+        if any(t425a_flags.values()):
+            t425a_proxy_rows.append(t425a_origin)
+    t425a_audit.append({
+        "h": t425a_h,
+        "W": spread_window(t425a_h),
+        "no_window": len(t425a_failures),
+        "first_failure": str(t425a_failures[0].date()) if t425a_failures else "none",
+        "last_failure": str(t425a_failures[-1].date()) if t425a_failures else "none",
+        "test_period_failures": sum(
+            1 for origin in t425a_failures if origin >= pd.Timestamp("2011-01-31")
+        ),
+        "proxied_rows": len(t425a_proxy_rows),
+        "last_proxied": str(t425a_proxy_rows[-1].date()) if t425a_proxy_rows else "none",
+    })
+t425a_audit_frame = pd.DataFrame(t425a_audit)
+# The only test-period origin without a spread row is 2025-12-31, and the AR head rejects it too:
+# reference month 2025-10 is absent for all four series (the recorded invariant-9 exception).
+assert t425a_audit_frame["test_period_failures"].tolist() == [1, 1, 1, 1]
+assert t425a_audit_frame["last_failure"].tolist() == ["2025-12-31"] * 4
+assert t425a_audit_frame["no_window"].tolist() == [3, 5, 8, 8]
+assert t425a_audit_frame["last_proxied"].tolist() == ["1996-11-30"] * 4
+assert t424a_rejected_origins == ["2025-12-31"]        # the AR head's own rejection, from 4.2.4a
+print("\nDU-001 proxy and spread-window audit (metadata only, NOT a forecast run):")
+print(t425a_audit_frame.to_string(index=False))
+print("   every proxied row and every early exclusion falls inside the development sample")
+print("   validation origins 2000-01 to 2010-12: no exclusion at any horizon")
+
+
 # ### Tasks 4.2.5–4.3.2 on fold 0 at h = 6: full stack, real loss, one backward pass
 # 
 # The decoder g reads [h⁰ ‖ h²] for CPI at the origin and starts at zero, so the forecast starts at
