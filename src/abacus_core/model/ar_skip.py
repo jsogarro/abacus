@@ -59,7 +59,6 @@ __all__ = (
     "AR_HORIZONS",
     "ANNUALISATION",
     "LEVELS_REQUIRED",
-    "AR_WEIGHT_DECAY_SCALE",
     "N_SHORT_LAGS",
     "SD_WINDOW",
     "MIN_SHORT_LAGS",
@@ -101,8 +100,6 @@ ANNUALISATION = 1200.0
 #: Both optional feature parameters below are bounded so this stays the longest window any
 #: setting can require.
 LEVELS_REQUIRED = 13
-#: V1 value for the AR weight-decay multiplier, fixed for V1.
-AR_WEIGHT_DECAY_SCALE = 0.1
 #: V1 value for the short-lag count, fixed for V1.
 N_SHORT_LAGS = 3
 #: V1 value for the volatility window in monthly changes, fixed for V1. Bounded so required history never exceeds ``LEVELS_REQUIRED``.

@@ -19,7 +19,7 @@ from torch.utils.data import DataLoader
 from abacus_core.experiment_contracts import last_label_eligible_origin
 from abacus_core.model import ar_skip
 from abacus_core.model.ar_skip import (
-    ANNUALISATION, AR_HORIZONS, AR_WEIGHT_DECAY_SCALE, ArHead, ArOrigin,
+    ANNUALISATION, AR_HORIZONS, ArHead, ArOrigin,
     ArSkipError, build_ar_design, build_ar_features, build_ar_matrix,
     cpi_position, fit_ar_head,
 )
@@ -1020,7 +1020,7 @@ class ParameterGroupTests(unittest.TestCase):
         groups = param_groups(torch.nn.Module(), linear_heads=(head,), lr=0.002)
         head_group = next(group for group in groups if any(p is head.weight for p in group["params"]))
         bias_group = next(group for group in groups if any(p is head.bias for p in group["params"]))
-        self.assertAlmostEqual(head_group["weight_decay"] / groups[0]["weight_decay"], AR_WEIGHT_DECAY_SCALE)
+        self.assertAlmostEqual(head_group["weight_decay"] / groups[0]["weight_decay"], 0.1)
         self.assertEqual(head_group["params"], [head.weight])
         self.assertEqual(bias_group["params"], [head.bias])
         self.assertEqual(head_group["lr"], 0.0002)

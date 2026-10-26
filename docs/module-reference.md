@@ -2226,7 +2226,8 @@ feature tensor the encoder reads.
 
 The pure CPI own-history feature builder uses annualised log-percent units,
 thirteen consecutive published levels, and Fourier-2 terms at the forecast origin.
-V1 fixes `N_SHORT_LAGS=3`, `SD_WINDOW=12`, and `AR_WEIGHT_DECAY_SCALE=0.1`.
+V1 fixes `N_SHORT_LAGS=3`, `SD_WINDOW=12`, and AR weight decay at one tenth of
+the residual model's weight decay through the shared optimizer defaults.
 Low-level feature options accept 1–12 short lags and 2–12 changes for sample SD;
 these options are not part of the V1 tuning space.
 
@@ -2256,9 +2257,9 @@ these options are not part of the V1 tuning space.
   the centred AR prediction through `linear_terms` to CPI's rescaled output.
   Use `model.training.make_optimizer(model, linear_heads=(ar_head,))` for
   the shared optimizer: every bias has zero decay, and linear heads have
-  lower weight decay and learning rate than the residual model. When tuning
-  residual weight decay, pass `linear_head_weight_decay=0.1 * weight_decay`
-  to preserve V1's fixed ratio.
+  lower weight decay and learning rate than the residual model. V1 uses the
+  fixed defaults `WEIGHT_DECAY=0.1` and `LINEAR_HEAD_WEIGHT_DECAY=0.01`;
+  weight decay is not part of the registered tuning space.
 
 ### model/cpi_history.py — CPI input lookback
 
