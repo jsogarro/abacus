@@ -20,14 +20,15 @@ from abacus_core.experiment_contracts import last_label_eligible_origin
 from abacus_core.model import ar_skip
 from abacus_core.model.ar_skip import (
     ANNUALISATION, AR_HORIZONS, AR_WEIGHT_DECAY_SCALE, ArHead, ArOrigin,
-    ArSkipError, ar_parameter_groups, build_ar_design, build_ar_features, build_ar_matrix,
-    compose_prediction, cpi_position, fit_ar_head, skip_features,
+    ArSkipError, build_ar_design, build_ar_features, build_ar_matrix,
+    cpi_position, fit_ar_head,
 )
 from abacus_core.model.dataset import WindowDataset
 from abacus_core.model.cpi_history import load_cpi_lookback, verify_cpi_lookback_source
 from abacus_core.model.invariants import assert_no_future_dependence
 from abacus_core.model.rgat import RGATStack, node_present_by_step
 from abacus_core.model.tcn import CausalTCN
+from abacus_core.model.training import make_optimizer, param_groups
 from abacus_core.model.tensors import FEATURE_NAMES, OBSERVED, build_panel_tensor, fit_node_scaler
 from abacus_core.timing import FoldWindow, TimingPolicy, build_monthly_folds
 
@@ -156,6 +157,22 @@ class FeatureArithmeticTests(unittest.TestCase):
         self.history = monthly_history(self.levels)
         self.origin = pd.Timestamp("2002-12-31")
         self.anchor = pd.Period("2002-11", freq="M")
+
+    def test_timezone_aware_origin_preserves_local_calendar_month(self):
+        for stamp in ("2002-11-30 23:00:00-05:00", "2002-12-01 00:00:00+14:00"):
+            aware = pd.Timestamp(stamp)
+            naive = aware.tz_localize(None)
+            with self.subTest(origin=stamp):
+                expected = build_ar_features(self.history, origin=naive, horizon=6, lag_months=1)
+                actual = build_ar_features(self.history, origin=aware, horizon=6, lag_months=1)
+                self.assertEqual(actual.origin, naive)
+                self.assertEqual(actual.cutoff, naive.to_period("M") - 1)
+                self.assertEqual(actual.anchor, expected.anchor)
+                np.testing.assert_array_equal(actual.values, expected.values)
+
+    def test_missing_origin_is_refused(self):
+        with self.assertRaisesRegex(ArSkipError, "valid timestamp"):
+            build_ar_features(self.history, origin=pd.NaT, horizon=1, lag_months=1)
 
     def expected_columns(self, horizon):
         months = pd.period_range(self.anchor - 12, self.anchor, freq="M")
@@ -724,34 +741,6 @@ class RealFoldTests(unittest.TestCase):
                 self.assertEqual(design.positions, fold.train_positions)
                 self.assertTrue(all(known[position] <= fold.test_start for position in design.positions))
 
-    def test_notebook_history_uses_the_verified_supplement_without_future_releases(self):
-        import ast
-        import json
-        document = json.loads((ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb").read_text())
-        namespace = {"pd": pd, "np": np}
-        for cell in document["cells"]:
-            source = "".join(cell["source"])
-            if cell["cell_type"] == "code" and source.startswith("# 1.3.0-defs"):
-                exec(source, namespace)
-            if cell.get("id") == "t424a-defs":
-                tree = ast.parse(source)
-                selected = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                            and node.name == "t424a_cpi_history"]
-                exec(compile(ast.Module(body=selected, type_ignores=[]), "notebook-history", "exec"), namespace)
-        events = load_cpi_lookback(ROOT / "data/cpi-lookback.json")
-        namespace.update(CPI_NODE=CPI, T424A_CPI_ONLY={CPI: events},
-                         t311_first_vintages={CPI: pd.Timestamp("1949-03-24")},
-                         t311_policies={CPI: {"native_cadence": "M", "mode": "passthrough",
-                                             "cross_month_week": "not_applicable", "L_s": 1,
-                                             "period_policy": "calendar_month"}})
-        history, published = namespace["t424a_cpi_history"](pd.Timestamp("1990-01-31"))
-        self.assertEqual(len(history.dropna()), 13)
-        self.assertTrue((published <= pd.Timestamp("1990-01-31")).all())
-        changed = events.copy()
-        changed.loc[changed["period_end"] == pd.Timestamp("1989-12-31"), "known_at"] = pd.Timestamp("1990-02-01")
-        late, _ = namespace["t424a_cpi_history"](pd.Timestamp("1990-01-31"), {CPI: changed})
-        self.assertNotIn(pd.Period("1989-12", freq="M"), late.dropna().index)
-
     def test_first_origin_has_thirteen_published_levels(self):
         origin = pd.Timestamp("1990-01-31")
         history = asof_history(self.events, origin)
@@ -995,127 +984,12 @@ class TrainabilityTests(unittest.TestCase):
         self.assertEqual(head.weight.dtype, torch.float64)
 
 
-class SkipAndCompositionTests(unittest.TestCase):
-    """The skip concatenation, and the additive composition of the two paths."""
-
-    def setUp(self):
-        self.nodes = tuple(["CPIAUCNS"] + [f"predictor_{index}" for index in range(1, 6)])
-
-    def test_the_widths_and_ordering_of_the_skip(self):
-        for hidden in (16, 32):
-            with self.subTest(hidden=hidden):
-                h0 = torch.randn(4, 7, len(self.nodes), hidden)
-                h2 = torch.randn(4, 7, len(self.nodes), hidden)
-                both = skip_features(h0, h2, node_ids=self.nodes)
-                self.assertEqual(tuple(both.shape), (4, 7, 2 * hidden))
-                torch.testing.assert_close(both[..., :hidden], h0[..., 0, :])
-                torch.testing.assert_close(both[..., hidden:], h2[..., 0, :])
-                origin = skip_features(h0, h2, node_ids=self.nodes, origin=3)
-                self.assertEqual(tuple(origin.shape), (4, 2 * hidden))
-                torch.testing.assert_close(origin, both[:, 3, :])
-
-    def test_a_batch_of_one_works(self):
-        h0 = torch.randn(1, 5, len(self.nodes), 16)
-        h2 = torch.randn(1, 5, len(self.nodes), 16)
-        self.assertEqual(tuple(skip_features(h0, h2, node_ids=self.nodes).shape), (1, 5, 32))
-
-    def test_the_cpi_position_comes_from_the_node_order_not_from_position_zero(self):
-        nodes = tuple(["predictor_a", "CPIAUCNS", "predictor_b"])
-        self.assertEqual(cpi_position(nodes), 1)
-        h0 = torch.randn(2, 3, 3, 4)
-        h2 = torch.randn(2, 3, 3, 4)
-        both = skip_features(h0, h2, node_ids=nodes)
-        torch.testing.assert_close(both[..., :4], h0[..., 1, :])
-        with self.assertRaises(ArSkipError):
-            cpi_position(("predictor_a", "predictor_b"))
-        with self.assertRaises(ArSkipError):
-            cpi_position(("predictor_a", "predictor_a"))
-
-    def test_mismatched_or_invalid_shapes_are_refused(self):
-        good = torch.randn(2, 4, len(self.nodes), 8)
-        cases = {
-            "different shapes": (good, torch.randn(2, 4, len(self.nodes), 9)),
-            "wrong rank": (good, torch.randn(2, 4, len(self.nodes))),
-            "wrong node count": (good, torch.randn(2, 4, len(self.nodes) + 1, 8)),
-            "origin outside the window": (good, good),
-        }
-        for label, (h0, h2) in cases.items():
-            with self.subTest(case=label):
-                with self.assertRaises(ArSkipError):
-                    if label == "origin outside the window":
-                        skip_features(h0, h2, node_ids=self.nodes, origin=4)
-                    else:
-                        skip_features(h0, h2, node_ids=self.nodes)
-        with self.assertRaises(ArSkipError):
-            skip_features(good.to(torch.float64), good, node_ids=self.nodes)
-
-    def test_gradients_reach_both_encoder_paths_through_the_skip(self):
-        h0 = torch.randn(3, 5, len(self.nodes), 8, requires_grad=True)
-        h2 = torch.randn(3, 5, len(self.nodes), 8, requires_grad=True)
-        skip_features(h0, h2, node_ids=self.nodes, origin=4).pow(2).sum().backward()
-        for name, tensor in (("h0", h0), ("h2", h2)):
-            with self.subTest(path=name):
-                self.assertIsNotNone(tensor.grad)
-                self.assertTrue(bool(torch.isfinite(tensor.grad).all()))
-                self.assertGreater(float(tensor.grad.abs().sum()), 0.0)
-        others = torch.cat([h0.grad[..., 1:, :], h2.grad[..., 1:, :]])
-        torch.testing.assert_close(others, torch.zeros_like(others))
-
-    def test_zeroing_h2_leaves_the_h0_skip_intact(self):
-        h0 = torch.randn(2, 6, len(self.nodes), 16)
-        zeros = torch.zeros_like(h0)
-        both = skip_features(h0, zeros, node_ids=self.nodes)
-        torch.testing.assert_close(both[..., :16], h0[..., 0, :])
-        torch.testing.assert_close(both[..., 16:], torch.zeros(2, 6, 16))
-
-    def test_the_head_and_the_skip_can_be_composed_and_the_skip_never_detaches_h0(self):
-        head, _ = fit_ar_head(OlSDesignFactory.linear(6), target_mean=0.0)
-        h0 = torch.randn(2, 5, len(self.nodes), 8, requires_grad=True)
-        h2 = torch.randn(2, 5, len(self.nodes), 8, requires_grad=True)
-        skip = skip_features(h0, h2, node_ids=self.nodes, origin=4)
-        self.assertTrue(skip.requires_grad)
-        self.assertEqual(tuple(skip.shape), (2, 16))
-        self.assertEqual(head.names, ar_skip.ar_feature_names(6))
-
-    def test_a_zero_residual_reproduces_the_ar_prediction(self):
-        head, _ = fit_ar_head(OlSDesignFactory.linear(6), target_mean=0.0)
-        features = torch.randn(5, len(head.names))
-        ar = head(features)
-        zeros = torch.zeros_like(ar)
-        torch.testing.assert_close(compose_prediction(zeros, ar), ar)
-
-    def test_composition_refuses_broadcast_prone_shapes(self):
-        ar = torch.randn(4)
-        cases = {
-            "[B] + [B, 1]": torch.zeros(4, 1),
-            "[B, 1] + [B]": None,
-            "[1] + [B]": torch.zeros(1),
-            "scalar + [B]": torch.zeros(()),
-        }
-        for label, residual in cases.items():
-            with self.subTest(case=label):
-                with self.assertRaises(ArSkipError):
-                    if residual is None:
-                        compose_prediction(torch.zeros(4, 1), ar)
-                    else:
-                        compose_prediction(residual, ar)
-        with self.assertRaises(ArSkipError):
-            compose_prediction(torch.zeros(4), torch.zeros(4, dtype=torch.float64))
-
-    def test_composition_carries_gradients_to_both_paths(self):
-        ar = torch.randn(3, requires_grad=True)
-        residual = torch.randn(3, requires_grad=True)
-        compose_prediction(residual, ar).sum().backward()
-        torch.testing.assert_close(ar.grad, torch.ones(3))
-        torch.testing.assert_close(residual.grad, torch.ones(3))
-
-    def test_the_composition_matches_an_explicit_helper_free_calculation(self):
-        head, report = fit_ar_head(OlSDesignFactory.linear(1, rows=60), target_mean=0.0)
-        features = np.random.default_rng(3).normal(size=(9, len(head.names)))
-        ar = head(torch.from_numpy(features).to(torch.float32)).detach().numpy()
-        expected = (np.asarray(report.coefficients) @ features.T
-                    + report.intercept).astype(np.float32)
-        np.testing.assert_allclose(ar, expected, rtol=1e-5, atol=1e-4)
+class NodeOrderTests(unittest.TestCase):
+    def test_cpi_position_uses_node_order_and_rejects_missing_or_duplicate_nodes(self):
+        self.assertEqual(cpi_position(("predictor_a", CPI, "predictor_b")), 1)
+        for nodes in ((), ("predictor_a", "predictor_b"), (CPI, CPI)):
+            with self.subTest(nodes=nodes), self.assertRaises(ArSkipError):
+                cpi_position(nodes)
 
 
 class OlSDesignFactory:
@@ -1143,53 +1017,38 @@ class OlSDesignFactory:
 class ParameterGroupTests(unittest.TestCase):
     def test_registered_defaults_and_head_membership(self):
         head = ar_skip.ArHead(6)
-        groups = ar_parameter_groups(head, residual_weight_decay=0.4, lr=0.002)
-        by_name = {group.name: group for group in groups}
-        self.assertEqual(AR_WEIGHT_DECAY_SCALE, 0.1)
-        self.assertAlmostEqual(by_name["ar_weight"].weight_decay, 0.04)
-        self.assertEqual(by_name["ar_weight"].parameters, (head.weight,))
-        self.assertEqual(by_name["ar_bias"].parameters, (head.bias,))
-        self.assertEqual(by_name["ar_weight"].lr, 0.0002)
-        self.assertEqual(by_name["ar_bias"].lr, 0.0002)
+        groups = param_groups(torch.nn.Module(), linear_heads=(head,), lr=0.002)
+        head_group = next(group for group in groups if any(p is head.weight for p in group["params"]))
+        bias_group = next(group for group in groups if any(p is head.bias for p in group["params"]))
+        self.assertAlmostEqual(head_group["weight_decay"] / groups[0]["weight_decay"], AR_WEIGHT_DECAY_SCALE)
+        self.assertEqual(head_group["params"], [head.weight])
+        self.assertEqual(bias_group["params"], [head.bias])
+        self.assertEqual(head_group["lr"], 0.0002)
+        self.assertEqual(bias_group["lr"], 0.0002)
+        self.assertEqual(bias_group["weight_decay"], 0.0)
 
     def test_a_head_registered_on_the_residual_model_is_grouped_once(self):
         head = ar_skip.ArHead(6)
         residual = torch.nn.Module()
         residual.add_module("ar", head)
-        groups = ar_parameter_groups(head, residual, residual_weight_decay=0.4)
-        ids = [id(parameter) for group in groups for parameter in group.parameters]
+        groups = param_groups(residual, linear_heads=(head,))
+        ids = [id(parameter) for group in groups for parameter in group["params"]]
         self.assertCountEqual(ids, [id(head.weight), id(head.bias)])
-        by_name = {group.name: group for group in groups}
-        self.assertEqual(by_name["residual_weight"].parameters, ())
-        self.assertEqual(by_name["residual_bias"].parameters, ())
 
-    def test_shared_groups_keep_every_bias_unpenalized_and_head_rates_lower(self):
+    def test_optimizer_keeps_every_bias_unpenalized_and_head_rates_lower(self):
         head = ar_skip.ArHead(6)
         residual = torch.nn.Linear(3, 2)
-        groups = ar_parameter_groups(head, residual, residual_weight_decay=0.4, ar_decay_scale=0.25)
-        by_name = {group.name: group for group in groups}
-        self.assertEqual(by_name["ar_weight"].weight_decay, 0.1)
-        self.assertEqual(by_name["residual_weight"].weight_decay, 0.4)
-        self.assertEqual(by_name["ar_bias"].weight_decay, 0)
-        self.assertEqual(by_name["residual_bias"].weight_decay, 0)
-        self.assertLess(by_name["ar_weight"].lr, by_name["residual_weight"].lr)
-        ids = [id(p) for group in groups for p in group.parameters]
+        optimizer = make_optimizer(residual, linear_heads=(head,), weight_decay=0.4,
+                                   linear_head_weight_decay=0.04)
+        groups = {id(p): group for group in optimizer.param_groups for p in group["params"]}
+        self.assertEqual(groups[id(head.weight)]["weight_decay"], 0.04)
+        self.assertEqual(groups[id(residual.weight)]["weight_decay"], 0.4)
+        self.assertEqual(groups[id(head.bias)]["weight_decay"], 0)
+        self.assertEqual(groups[id(residual.bias)]["weight_decay"], 0)
+        self.assertLess(groups[id(head.weight)]["lr"], groups[id(residual.weight)]["lr"])
+        ids = [id(p) for group in optimizer.param_groups for p in group["params"]]
         self.assertEqual(len(ids), len(set(ids)))
         self.assertEqual(set(ids), {id(p) for m in (head, residual) for p in m.parameters()})
-        optimizer = torch.optim.AdamW([group.as_kwargs() for group in groups])
-        self.assertEqual(len(optimizer.param_groups), 4)
-
-    def test_invalid_decay_scales_and_frozen_parameters_are_refused(self):
-        head = ar_skip.ArHead(6)
-        for scale in (-1, 1, 5, float("nan"), float("inf"), True):
-            with self.subTest(scale=scale), self.assertRaises(ArSkipError):
-                ar_parameter_groups(head, residual_weight_decay=0.1, ar_decay_scale=scale)
-        for decay in (-1, 0, float("nan"), float("inf")):
-            with self.subTest(decay=decay), self.assertRaises(ArSkipError):
-                ar_parameter_groups(head, residual_weight_decay=decay)
-        head.weight.requires_grad_(False)
-        with self.assertRaises(ArSkipError):
-            ar_parameter_groups(head, residual_weight_decay=0.1)
 
 
 class IntegratedHeadTests(unittest.TestCase):
@@ -1221,14 +1080,37 @@ class IntegratedHeadTests(unittest.TestCase):
             with self.assertRaises(ArSkipError):
                 fit_ar_head(OlSDesignFactory.linear(1), target_mean=mean)
 
-    def test_full_sequence_skip_retains_both_gradients(self):
-        h0 = torch.randn(2, 3, 2, 4, requires_grad=True)
-        h2 = torch.randn(2, 3, 2, 4, requires_grad=True)
-        skip_features(h0, h2, node_ids=("other", CPI)).sum().backward()
-        for tensor in (h0, h2):
-            self.assertIsNotNone(tensor.grad)
-            torch.testing.assert_close(tensor.grad[:, :, 1], torch.ones_like(tensor.grad[:, :, 1]))
-            torch.testing.assert_close(tensor.grad[:, :, 0], torch.zeros_like(tensor.grad[:, :, 0]))
+    def test_actual_stgnn_retains_gradients_through_skip_graph_and_ar_paths(self):
+        from abacus_core.model.decoder import MLPDecoder, STGNN
+        from abacus_core.model.loss import TargetScale
+        torch.manual_seed(19)
+        head = ArHead(1)
+        decoder = MLPDecoder(4)
+        # A trained, nonzero decoder lets the loss reach both neural branches.
+        with torch.no_grad():
+            decoder.hidden.weight.fill_(0.1)
+            decoder.hidden.bias.fill_(1.0)
+            decoder.out.weight.fill_(0.2)
+        model = STGNN(CausalTCN(6, horizon=1, hidden=4), RGATStack(4), decoder,
+                      (0,), TargetScale(torch.zeros(1), torch.ones(1)))
+        decoder_inputs = []
+        def retain_input(module, inputs):
+            inputs[0].retain_grad()
+            decoder_inputs.append(inputs[0])
+        handle = decoder.register_forward_pre_hook(retain_input)
+        x = torch.randn(2, 8, 2, 6)
+        x[..., OBSERVED] = 1
+        output = model(x, torch.tensor([[0, 1], [1, 0]]), torch.zeros(2, dtype=torch.int64),
+                       linear_terms=head(torch.ones(2, len(head.names))))
+        handle.remove()
+        output.pred.sum().backward()
+        grad = decoder_inputs[0].grad
+        self.assertIsNotNone(grad)
+        self.assertGreater(float(grad[:, 0, :4].abs().sum()), 0.0)
+        self.assertGreater(float(grad[:, 0, 4:].abs().sum()), 0.0)
+        for module in (model.encoder, model.rgat, head):
+            self.assertTrue(any(p.grad is not None and float(p.grad.abs().sum()) > 0
+                                for p in module.parameters()))
 
 
 class ExistingBehaviourTests(unittest.TestCase):

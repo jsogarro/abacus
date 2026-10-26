@@ -6,9 +6,9 @@ Option C writes one forecast as an explicit AR term plus a network residual:
 
 This module owns the Task 4.2.4a half of that expression — the feature builder
 over an origin's own raw CPI history, the fold-local OLS initialisation, the
-trainable linear head whose intercept is the layer bias (EX-04), the skip
-concatenation and additive composition, and the parameter-group contract that
-decays the AR weight at 0.1x the residual branch (EX-05). The decoder and optimizer live in model.decoder and model.training.
+trainable linear head whose intercept is the layer bias (EX-04). The skip
+concatenation and additive composition live in model.decoder; the optimizer
+groups live in model.training.
 
 UNITS AND COLUMN ORDER ARE FIXED
     Every inflation and volatility column is an annualised log percent,
@@ -43,7 +43,7 @@ from dataclasses import dataclass
 from datetime import date, datetime
 import re
 from types import MappingProxyType
-from typing import NamedTuple, cast
+from typing import cast
 
 import numpy as np
 from numpy.typing import NDArray
@@ -53,7 +53,6 @@ from torch import Tensor, nn
 
 from abacus_core.experiment_contracts import last_label_eligible_origin
 from abacus_core.model.tensors import fourier2
-from abacus_core.model.training import LEARNING_RATE, param_groups
 from abacus_core.timing import FoldWindow
 
 __all__ = (
@@ -82,7 +81,6 @@ __all__ = (
     "ArDesignRow",
     "ArDesign",
     "ArFitReport",
-    "ArParameterGroup",
     "ArHead",
     "ar_feature_names",
     "parse_ar_feature_names",
@@ -91,9 +89,6 @@ __all__ = (
     "build_ar_design",
     "fit_ar_head",
     "cpi_position",
-    "skip_features",
-    "compose_prediction",
-    "ar_parameter_groups",
 )
 
 type DateLike = date | datetime | pd.Timestamp
@@ -170,20 +165,12 @@ def _check_sd_window(sd_window: object) -> int:
     return sd_window
 
 
-def _check_positive_scale(ar_decay_scale: object) -> float:
-    if not isinstance(ar_decay_scale, (int, float)) or isinstance(ar_decay_scale, bool):
-        raise ArSkipError(f"ar_decay_scale {ar_decay_scale!r} must be a number")
-    scale = float(ar_decay_scale)
-    if not np.isfinite(scale) or not 0.0 <= scale < 1.0:
-        raise ArSkipError(f"ar_decay_scale {ar_decay_scale!r} must satisfy 0 <= ar_decay_scale < 1")
-    return scale
-
-
-def _month_end(origin: DateLike) -> pd.Timestamp:
+def _local_origin(origin: DateLike) -> pd.Timestamp:
+    """Keep the origin's local calendar fields; monthly features do not use UTC."""
     stamp = pd.Timestamp(origin)
-    if stamp.tzinfo is not None:
-        stamp = stamp.tz_convert("UTC").tz_localize(None)
-    return stamp
+    if pd.isna(stamp):
+        raise ArSkipError("origin must be a valid timestamp")
+    return stamp.tz_localize(None) if stamp.tzinfo is not None else stamp
 
 
 def ar_feature_names(
@@ -318,6 +305,9 @@ def build_ar_features(
     the latest admissible published month must all be present and positive;
     otherwise this raises, naming the origin and the missing months.
 
+    Timezone-aware origins retain their local calendar month and clock time;
+    timezone information is removed without converting to UTC.
+
     ``n_short_lags`` and ``sd_window`` are optional low-level settings; V1 uses their registered defaults. Their
     starting values, three and twelve, reproduce the registered order exactly;
     both are bounded so the required window never exceeds the thirteen levels
@@ -328,7 +318,7 @@ def build_ar_features(
     lag = _check_lag(lag_months)
     lags = _check_short_lags(n_short_lags)
     window = _check_sd_window(sd_window)
-    asof = _month_end(origin)
+    asof = _local_origin(origin)
     checked = _checked_history(history)
     index = pd.PeriodIndex(checked.index)
     levels_by_month = checked.to_numpy(dtype=np.float64)
@@ -773,108 +763,3 @@ def cpi_position(node_ids: Sequence[str], cpi_node: str = CPI_NODE) -> int:
     if cpi_node not in nodes:
         raise ArSkipError(f"node_ids does not contain the CPI node {cpi_node!r}")
     return nodes.index(cpi_node)
-
-
-def skip_features(
-    h0: Tensor,
-    h2: Tensor,
-    *,
-    node_ids: Sequence[str],
-    origin: int | None = None,
-    cpi_node: str = CPI_NODE,
-) -> Tensor:
-    """``[h0_CPI || h2_CPI]`` from two ``[B, T, N, H]`` encoder outputs.
-
-    ``h0`` comes first, and neither input is detached, pooled across nodes or
-    dropped from the graph. With ``origin`` set, only that step is returned as
-    ``[B, 2H]`` — the forecast the AR term is added to reads the origin step.
-    """
-    nodes = tuple(node_ids)
-    index = cpi_position(nodes, cpi_node)
-    for name, tensor in (("h0", h0), ("h2", h2)):
-        if not isinstance(tensor, Tensor):
-            raise ArSkipError(f"{name} must be a torch tensor")
-        if tensor.dim() != 4:
-            raise ArSkipError(f"{name} must have shape [batch, time, nodes, hidden]")
-        if tensor.shape[2] != len(nodes):
-            raise ArSkipError(f"{name} has {tensor.shape[2]} nodes, but {len(nodes)} were named")
-    if tuple(h0.shape) != tuple(h2.shape):
-        raise ArSkipError(f"h0 {tuple(h0.shape)} and h2 {tuple(h2.shape)} must have the same shape")
-    if h0.device != h2.device:
-        raise ArSkipError(f"h0 is on {h0.device} and h2 on {h2.device}")
-    if h0.dtype != h2.dtype:
-        raise ArSkipError(f"h0 is {h0.dtype} and h2 is {h2.dtype}")
-    if origin is None:
-        return torch.cat([h0[..., index, :], h2[..., index, :]], dim=-1)
-    if type(origin) is not int or not 0 <= origin < h0.shape[1]:
-        raise ArSkipError(f"origin {origin!r} is outside the {h0.shape[1]} time steps")
-    return torch.cat([h0[:, origin, index, :], h2[:, origin, index, :]], dim=-1)
-
-
-def compose_prediction(residual: Tensor, ar: Tensor) -> Tensor:
-    """``residual + ar``, refusing any pair whose shapes could broadcast.
-
-    Both sides must be ``[B]`` and identical in shape, dtype and device, so
-    ``[B] + [B, 1]`` cannot quietly become a ``[B, B]`` outer sum. A zero
-    residual therefore reproduces the AR prediction exactly.
-    """
-    for name, tensor in (("residual", residual), ("ar", ar)):
-        if not isinstance(tensor, Tensor):
-            raise ArSkipError(f"{name} must be a torch tensor")
-        if tensor.dim() != 1:
-            raise ArSkipError(f"{name} must have shape [batch], not {tuple(tensor.shape)}")
-    if tuple(residual.shape) != tuple(ar.shape):
-        raise ArSkipError(f"residual {tuple(residual.shape)} and ar {tuple(ar.shape)} must match exactly")
-    if residual.device != ar.device:
-        raise ArSkipError(f"residual is on {residual.device} and ar on {ar.device}")
-    if residual.dtype != ar.dtype:
-        raise ArSkipError(f"residual is {residual.dtype} and ar is {ar.dtype}")
-    return residual + ar
-
-
-class ArParameterGroup(NamedTuple):
-    """One optimiser group: a name, its parameters and its weight decay."""
-
-    name: str
-    parameters: tuple[nn.Parameter, ...]
-    weight_decay: float
-    lr: float
-
-    def as_kwargs(self) -> dict[str, object]:
-        """The ``{"params": ..., "weight_decay": ...}`` dict an optimiser takes."""
-        return {"params": list(self.parameters), "weight_decay": self.weight_decay, "lr": self.lr}
-
-
-def ar_parameter_groups(
-    ar_head: ArHead,
-    residual_model: nn.Module | None = None,
-    *,
-    residual_weight_decay: float,
-    ar_decay_scale: float = AR_WEIGHT_DECAY_SCALE,
-    lr: float = LEARNING_RATE,
-) -> tuple[ArParameterGroup, ...]:
-    """Delegate to training.param_groups, retaining parameter names and bias rules.
-
-    V1 uses the registered 0.1 decay and learning-rate ratios. The low-level
-    scale argument must remain below one; it is not part of the V1 search.
-    Supply the residual module, not its unnamed parameter iterator, so every
-    residual bias receives zero decay too.
-    """
-    scale = _check_positive_scale(ar_decay_scale)
-    if residual_model is not None and not isinstance(residual_model, nn.Module):
-        raise ArSkipError("residual_model must be an nn.Module")
-    model = residual_model if residual_model is not None else nn.Module()
-    if any(not p.requires_grad for module in (model, ar_head) for p in module.parameters()):
-        raise ArSkipError("only trainable parameters belong in a parameter group")
-    try:
-        groups = param_groups(model, linear_heads=(ar_head,), lr=lr,
-                              weight_decay=residual_weight_decay,
-                              linear_head_weight_decay=scale * residual_weight_decay)
-    except ValueError as exc:
-        raise ArSkipError(str(exc)) from exc
-    names = ("residual_weight", "residual_bias", "ar_weight", "ar_bias")
-    return tuple(
-        ArParameterGroup(name, tuple(cast(list[nn.Parameter], group["params"])),
-                         float(cast(float, group["weight_decay"])), float(cast(float, group["lr"])))
-        for name, group in zip(names, groups, strict=True)
-    )

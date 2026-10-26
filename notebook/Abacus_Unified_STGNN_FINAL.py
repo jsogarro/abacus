@@ -3692,9 +3692,8 @@ print("4.2.4 R-GAT on fold", T423_FOLD_ID, "at h =", T423_H, ": edges", t424_gra
 
 # 4.2.4a-defs AR/skip integration
 from abacus_core.model.ar_skip import (
-    CPI_NODE, ArOrigin, ArSkipError, ar_feature_names, ar_parameter_groups, build_ar_design,
-    build_ar_features, build_ar_matrix, compose_prediction, cpi_position, fit_ar_head,
-    skip_features,
+    CPI_NODE, ArOrigin, ArSkipError, build_ar_design,
+    build_ar_features, build_ar_matrix, cpi_position, fit_ar_head,
 )
 
 T424A_H = T423_H
@@ -3726,10 +3725,12 @@ def t424a_cpi_history(asof, events_by_series=None):
 
     The AR builder is pure and cannot see vintages, so the caller selects the history
     (D-044, EX-02) and keeps the publication evidence beside it.
+    The verified lookback has actual release dates; use those dates rather than
+    the oldest-vintage proxy, including before the registered first vintage.
     """
     wide, flags = monthly_history_asof(
         T424A_CPI_ONLY if events_by_series is None else events_by_series,
-        asof, t311_policies, t311_first_vintages, fallback=True,
+        asof, t311_policies, t311_first_vintages, fallback=False,
     )
     wide = wide.loc[:asof.to_period("M")]
     published = flags.loc[flags["series"].eq(CPI_NODE)]
@@ -3756,6 +3757,7 @@ def t424a_row(histories, dates, fold, position, horizon):
 
 from abacus_core.model.decoder import MLPDecoder, STGNN
 from abacus_core.model.loss import fit_target_scale
+from abacus_core.model.training import param_groups
 
 
 # In[ ]:
@@ -3790,64 +3792,9 @@ t424a_demo_design = build_ar_design(
 )
 t424a_demo_head, t424a_demo_report = fit_ar_head(t424a_demo_design, target_mean=0.0)
 
-# The skip and the additive composition, with h0 as [B, T, N, H] and batches of every size.
-t424a_demo_nodes = [CPI_NODE] + [f"demo_node_{index}" for index in range(3)]
-torch.manual_seed(T424A_SEED)
-t424a_demo_h0 = torch.randn(4, 5, len(t424a_demo_nodes), HIDDEN_WIDTH)
-t424a_demo_h2 = torch.randn(4, 5, len(t424a_demo_nodes), HIDDEN_WIDTH)
-t424a_demo_step = t424a_demo_h0.shape[1] - 1          # the origin is the last step of a window
-t424a_demo_skip = skip_features(
-    t424a_demo_h0, t424a_demo_h2, node_ids=t424a_demo_nodes, origin=t424a_demo_step,
-)
-assert tuple(t424a_demo_skip.shape) == (4, 2 * HIDDEN_WIDTH)
-assert tuple(skip_features(t424a_demo_h0[:1], t424a_demo_h2[:1], node_ids=t424a_demo_nodes).shape) == (
-    1, 5, 2 * HIDDEN_WIDTH,
-)
-t424a_demo_cpi = cpi_position(t424a_demo_nodes)
-assert torch.equal(t424a_demo_skip[..., :HIDDEN_WIDTH], t424a_demo_h0[:, t424a_demo_step, t424a_demo_cpi, :])
-
-# Zeroing h2 must leave the h0 half of the skip exactly as it was.
-t424a_demo_zero_h2 = skip_features(
-    t424a_demo_h0, torch.zeros_like(t424a_demo_h2), node_ids=t424a_demo_nodes, origin=t424a_demo_step,
-)
-assert torch.equal(t424a_demo_zero_h2[..., :HIDDEN_WIDTH], t424a_demo_skip[..., :HIDDEN_WIDTH])
-assert torch.equal(t424a_demo_zero_h2[..., HIDDEN_WIDTH:], torch.zeros(4, HIDDEN_WIDTH))
-assert torch.equal(
-    skip_features(t424a_demo_h0, t424a_demo_h2, node_ids=t424a_demo_nodes)[:, t424a_demo_step, :],
-    t424a_demo_skip,
-)
-
-# A zero residual must reproduce the OLS-initialised AR prediction exactly.
-t424a_demo_features = torch.from_numpy(t424a_demo_design.matrix).to(torch.float32)
-t424a_demo_ar = t424a_demo_head(t424a_demo_features)
-torch.testing.assert_close(
-    compose_prediction(torch.zeros_like(t424a_demo_ar), t424a_demo_ar), t424a_demo_ar,
-)
-try:
-    compose_prediction(torch.zeros(4, 1), t424a_demo_ar)
-except ArSkipError as t424a_demo_error:
-    t424a_demo_broadcast = str(t424a_demo_error)
-else:
-    raise AssertionError("a [B] + [B, 1] pair must not broadcast")
-try:
-    skip_features(t424a_demo_h0, t424a_demo_h2[:2], node_ids=t424a_demo_nodes)
-except ArSkipError as t424a_demo_shape_error:
-    t424a_demo_shape = str(t424a_demo_shape_error)
-else:
-    raise AssertionError("mismatched h0/h2 shapes must not be concatenated")
-
-# Parameter groups: AR weight 0.1 x residual, AR bias 0 (EX-05).
-t424a_demo_groups = ar_parameter_groups(t424a_demo_head, residual_weight_decay=0.1)
-assert [group.name for group in t424a_demo_groups] == ["residual_weight", "residual_bias", "ar_weight", "ar_bias"]
-assert np.allclose(
-    [group.weight_decay for group in t424a_demo_groups], [0.1, 0.0, 0.1 * 0.1, 0.0],
-), [group.weight_decay for group in t424a_demo_groups]
+# Skip concatenation and additive composition are checked on STGNN below.
 print("4.2.4a synthetic acceptance:", t424a_demo_design.summary())
 print("   ", t424a_demo_report.summary())
-print("    skip", tuple(t424a_demo_skip.shape), "| h0 half intact under zero h2 | zero residual reproduces AR")
-print("    refused:", t424a_demo_broadcast, "|", t424a_demo_shape)
-print("    parameter groups:",
-      ", ".join(f"{group.name} weight_decay={group.weight_decay}" for group in t424a_demo_groups))
 
 
 # In[ ]:
@@ -3919,9 +3866,12 @@ with torch.no_grad():
         linear_terms=t424a_head(torch.from_numpy(t424a_ar_test.values).to(torch.float32)),
     ).pred[:, 0]
 assert bool(torch.isfinite(t424a_prediction_test).all())
-t424a_groups = ar_parameter_groups(t424a_head, t424a_model, residual_weight_decay=0.1)
-assert [group.weight_decay for group in t424a_groups] == [0.1, 0.0, 0.1 * 0.1, 0.0]
-assert t424a_groups[2].lr < t424a_groups[0].lr
+t424a_groups = param_groups(
+    t424a_model, linear_heads=(t424a_head,), weight_decay=0.1,
+    linear_head_weight_decay=0.1 * 0.1,
+)
+assert [group["weight_decay"] for group in t424a_groups] == [0.1, 0.0, 0.1 * 0.1, 0.0]
+assert t424a_groups[2]["lr"] < t424a_groups[0]["lr"]
 print("4.2.4a actual STGNN integration:", t424a_report.summary())
 print("   exclusions:", t424a_design.exclusion_reasons(), "| finite test forecasts:", len(t424a_prediction_test))
 

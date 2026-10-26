@@ -2236,6 +2236,8 @@ these options are not part of the V1 tuning space.
   Cumulative terms are c12 for h=1, c3/c12 for h=3, and c6/c12 for h=6/12.
 - `build_ar_features(history, *, origin, horizon, lag_months, ...)` reads only
   the thirteen-level window ending at the latest admissible published anchor.
+  Timezone-aware origins retain their local calendar fields rather than
+  shifting to UTC; missing timestamps raise `ArSkipError`.
   `build_ar_matrix(origins, *, horizon, lag_months, ...)` applies this to
   `ArOrigin` entries. Missing or invalid levels raise `ArSkipError`.
 - `build_ar_design(histories, *, fold, horizon, labels, label_known_at,
@@ -2250,17 +2252,13 @@ these options are not part of the V1 tuning space.
   solution. At h=3, c3 is the mean of d0/d1/d2, so the default design is rank
   deficient by one. The report records rank, coefficients, intercept and SSE.
   Forward input must match the head's floating dtype/device and column count.
-- `skip_features(h0, h2, *, node_ids, origin=None)` concatenates CPI h0 then
-  h2 without detaching, returning the full sequence or requested origin.
-  `compose_prediction(residual, ar)` adds matching one-dimensional tensors;
-  callers composing a centred head directly must include the target mean.
-- `ar_parameter_groups(ar_head, residual_model=None, *, residual_weight_decay,
-  ar_decay_scale=0.1, lr=LEARNING_RATE)` delegates to `training.param_groups`.
-  Pass a module so parameter names identify all biases. Groups are residual
-  weight, residual bias, AR weight, AR bias, each with its own learning rate.
-  Every bias has zero decay and the head has lower decay and learning rate.
-  `0 <= ar_decay_scale < 1` and positive residual decay are required.
-  `ArParameterGroup.as_kwargs()` produces optimizer-ready dictionaries.
+- `STGNN` in `model.decoder` concatenates h0 and h2 at the origin and adds
+  the centred AR prediction through `linear_terms` to CPI's rescaled output.
+  Use `model.training.make_optimizer(model, linear_heads=(ar_head,))` for
+  the shared optimizer: every bias has zero decay, and linear heads have
+  lower weight decay and learning rate than the residual model. When tuning
+  residual weight decay, pass `linear_head_weight_decay=0.1 * weight_decay`
+  to preserve V1's fixed ratio.
 
 ### model/cpi_history.py — CPI input lookback
 
@@ -2268,6 +2266,10 @@ these options are not part of the V1 tuning space.
 1988–December 1989 from `data/cpi-lookback.json`. It checks the immutable receipt
 bundle's SHA-256 before reading. Append these events to the published CPI input
 history, select `known_at <= origin`, then apply the registered lag. They are
+selected in the notebook's AR history with `fallback=False`: their genuine
+release dates remain usable before the main snapshot's registered first vintage,
+without reducing them to the single oldest release. Other notebook histories
+retain their existing fallback policy. These events are
 input lookback only: forecast origins and target labels still use the original
 432-month grid. `verify_cpi_lookback_source(path)` is the offline data-gate check
 that reproduces normalized events from the original HTTP response entities.
@@ -2376,7 +2378,9 @@ check early-fold label counts, development-window history, publication
 boundaries, the December 2025 required-history rejection, and complete
 history at every other scheduled forecast origin. It also checks the real
 STGNN's initial prediction against raw-target OLS and the shared optimizer's
-head learning rates, decay, and parameter membership.
+head learning rates, decay, and parameter membership. `test_ar_notebook_history.py`
+checks the notebook's AR history selector with the registered first vintage,
+including the early-fold training counts and publication boundaries.
 
 ---
 
