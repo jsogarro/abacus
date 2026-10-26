@@ -65,11 +65,16 @@ class CheckTests(unittest.TestCase):
         mark.touch()
         self.assertEqual(self.check(commit), ([], []))
 
-    def test_new_dead_undocumented_unreviewed_code_blocks(self) -> None:
+    def test_unused_helper_warns_but_undocumented_unreviewed_code_blocks(self) -> None:
         problems, warnings = self.check(self.commit({MODULE: "def used(): pass\n\ndef orphan(): pass\n"}))
-        self.assertEqual(warnings, [])
-        for skill in ("finding-dead-code", "documenting-code", "reviewing-code"):
+        self.assertEqual(warnings, [f"New {MODULE}:orphan is named nowhere else -> finding-dead-code"])
+        for skill in ("documenting-code", "reviewing-code"):
             self.assertTrue(any(skill in p for p in problems), (skill, problems))
+        self.assertFalse(any("finding-dead-code" in p for p in problems), problems)
+
+    def test_wholly_unused_new_module_blocks(self) -> None:
+        problems, _ = self.check(self.commit({"src/abacus_core/model/y.py": "def a(): pass\n\ndef b(): pass\n"}))
+        self.assertIn("New module src/abacus_core/model/y.py: nothing names any of its definitions -> finding-dead-code", problems)
 
     def test_conflict_with_main_warns_without_blocking(self) -> None:
         commit = self.commit({"README.md": "branch\n"})

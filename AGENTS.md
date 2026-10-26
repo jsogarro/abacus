@@ -221,7 +221,7 @@ and blocks the push, naming the skill to use, when:
 | Problem | Skill |
 |---|---|
 | The notebook changed but its `.py` export didn't, or a top-level `src/abacus_core/*.py` changed but no `data/derived-v5` manifest did (the two causes of most red CI runs) | `fixing-ci-failures` |
-| A function or class this branch adds is named nowhere else | `finding-dead-code` |
+| A module this branch adds has no definition named anywhere else (one unused function or class beside used code only warns) | `finding-dead-code` |
 | A module or public name this branch adds is missing from `docs/module-reference.md` | `documenting-code` |
 | Code changed and this exact tree hasn't been reviewed | `reviewing-code` |
 
@@ -231,8 +231,10 @@ progress. Only what the branch adds can block; older gaps are left to their own 
 The review check is an attestation: the `reviewing-code` skill ends with
 `python3.12 scripts/pre_push_check.py --mark-reviewed` once no CRITICAL or HIGH
 finding is left, and any later commit clears the mark. Run the gate yourself
-any time with `python3.12 scripts/pre_push_check.py`. Agents must not bypass
-the hook. Claude Code blocks the usual ways (the skip-hooks flag, including
+any time with `python3.12 scripts/pre_push_check.py`. A person in a jam can
+skip it for one push with `ABACUS_SKIP_PUSH_GATE=1 git push`, then fix what the
+gate reports before review. Agents must not bypass the hook, including with
+that variable. Claude Code blocks the usual ways (the skip-hooks flag, including
 abbreviations, and pointing `core.hooksPath` elsewhere) through
 `.claude/settings.json`; that is a speed bump, not a security boundary. A
 renamed module counts as new, so move its docs heading with it.

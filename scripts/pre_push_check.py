@@ -9,7 +9,8 @@ pushes. It blocks the push, naming the skill that fixes each problem, when:
 - the notebook changed but its Python export did not  -> fixing-ci-failures
 - a top-level ``src/abacus_core/*.py`` changed but no derived-v5 manifest did
                                                        -> fixing-ci-failures
-- a function or class added on this branch is named nowhere else -> finding-dead-code
+- a module added on this branch has no definition named anywhere else -> finding-dead-code
+  (a single unused new function or class beside used code only warns)
 - a module or public name added on this branch is missing from
   ``docs/module-reference.md``                         -> documenting-code
 - code changed and this exact tree was never marked reviewed -> reviewing-code
@@ -68,7 +69,13 @@ def evaluate(
         p.startswith("data/derived-v5/") and p.endswith(".manifest.json") for p in changed
     ):
         problems.append("src/abacus_core/*.py changed but no data/derived-v5 manifest did -> fixing-ci-failures (Stale manifests)")
-    problems += [f"New {item} is named nowhere else -> finding-dead-code" for item in sorted(dead & new_definitions)]
+    new_dead = dead & new_definitions
+    dead_modules = {m for m in new_modules if (mine := {d for d in new_definitions if d.startswith(f"{m}:")}) and mine <= new_dead}
+    problems += [f"New module {m}: nothing names any of its definitions -> finding-dead-code" for m in sorted(dead_modules)]
+    warnings += [
+        f"New {item} is named nowhere else -> finding-dead-code"
+        for item in sorted(new_dead) if item.rpartition(":")[0] not in dead_modules
+    ]
     problems += [f"New {item} is not in docs/module-reference.md -> documenting-code" for item in sorted(undocumented & new_definitions)]
     problems += [f"New module {path} has no docs/module-reference.md section -> documenting-code" for path in sorted(modules_without_section & new_modules)]
     if not reviewed and any(REVIEWED_CODE.search(p) for p in changed):

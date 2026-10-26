@@ -268,7 +268,7 @@ flowchart TD
     push["git push"] --> hook[".githooks/pre-push runs scripts/pre_push_check.py on each pushed commit"]
     hook --> c1["Conflicts with main? (warns, does not block)<br/>fix: resolving-merge-conflicts"]
     hook --> c2["Notebook export or data manifests stale?<br/>fix: fixing-ci-failures"]
-    hook --> c3["New code that nothing uses?<br/>fix: finding-dead-code"]
+    hook --> c3["New module that nothing uses?<br/>fix: finding-dead-code"]
     hook --> c4["New module or name missing from the docs?<br/>fix: documenting-code"]
     hook --> c5["Code changed but not marked reviewed?<br/>fix: reviewing-code"]
     c1 & c2 & c3 & c4 & c5 --> verdict{"Any problems?"}
@@ -280,7 +280,13 @@ Every check runs on every push, so one message shows everything that needs
 fixing.
 
 Only problems your branch introduces can block you. A gap that was already on
-`main` in a file you happen to touch is left for its own pull request.
+`main` in a file you happen to touch is left for its own pull request. Dead
+code blocks only when a whole new module is unused; a single unused function
+or class beside used code is a warning.
+
+In a jam, `ABACUS_SKIP_PUSH_GATE=1 git push` skips the check for that one push.
+Run `python3.12 scripts/pre_push_check.py` and fix what it reports before
+asking for review. Agents may not use it.
 
 The review check works on trust. When the `reviewing-code` skill finishes with
 nothing CRITICAL or HIGH left, it records the review with

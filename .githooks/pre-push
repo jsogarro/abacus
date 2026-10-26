@@ -2,6 +2,10 @@
 # Runs the deterministic pre-push gate (scripts/pre_push_check.py). Enabled by
 # scripts/setup.sh via `git config core.hooksPath .githooks`.
 set -euo pipefail
+if [[ "${ABACUS_SKIP_PUSH_GATE:-}" == 1 ]]; then
+    echo "pre-push: gate skipped (ABACUS_SKIP_PUSH_GATE=1). Run python3.12 scripts/pre_push_check.py and fix what it reports before review." >&2
+    exit 0
+fi
 root=$(git rev-parse --show-toplevel)
 for python in python3.13 python3.12 python3; do
     if command -v "$python" >/dev/null 2>&1 \
