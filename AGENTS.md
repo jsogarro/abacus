@@ -24,6 +24,13 @@ Read this before making changes.
   never on the bare host. The CSV quality gate checks notebook/export parity
   and will catch a stale or host-regenerated export.
 
+- **Notebooks call functions, they do not define them.** Any logic a notebook
+  runs lives in a `.py` module under `notebook/` or `src/abacus_core/`, and
+  the notebook imports and calls it. A module whose output a current
+  build-plan task depends on is wired into the notebook in the same PR. A
+  module that is groundwork for a later task may land uncalled, with the
+  follow-up task named in the PR description.
+
 - **Editing any `src/abacus_core/*.py` file stales the `data/derived-v5/*`
   manifests.** Every manifest embeds a `code_digest` (a SHA-256 over
   `src/abacus_core`); `materialize --check` and the CI CSV gate recompute and
@@ -176,6 +183,11 @@ Read this before making changes.
   merged into `harness/` branches that had already been merged away, both
   showed `MERGED`, and their files were missing from `main` until #155
   restored them six days later.
+- **Keeping a branch current: merge `main` into your branch.** Do not rebase
+  a PR branch and do not force-push. `main` is squash-only, so branch history
+  is discarded at merge time and a rebase buys nothing while risking the
+  branch. If `main` has moved and your branch conflicts, run
+  `git merge origin/main` on the branch and resolve there.
 - Main's ruleset sets `required_approving_review_count: 0`: an approval is
   **not** technically required to merge. The repo's stated convention is
   still to request at least one teammate review and merge only after

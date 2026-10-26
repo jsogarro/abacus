@@ -841,7 +841,7 @@ The deepened TCN worsening the label ratio argues simultaneously toward the fore
 | V-4 | TCU NSA check | Task 1.1.4 | TCU inclusion | No NSA variant ⇒ drop TCU |
 | V-5 | Series-level fact checks: IREXFUELS start · WPUSOP1000 status (substitute WPUID62?) · Michigan 5–10yr FRED ID · PERMITNSA start · WPUID61/PPICRM post-2014 restructuring · GOLDAMGBD228NLBM availability · CORESTICKM159SFRBATL · WPSFD49207 start | Task 1.1.4 | Configuration dictionary | Substitute (documented) or drop (documented) per A-8's mechanical rule |
 | V-6 | Construction-overlap list frozen and published | Task 1.1.4 | Edge estimator | Published in the report appendix |
-| V-7 | d* and l* determination, all FFD-eligible series, on pre-2000 data only — each series using its own available history up to 1999-12, not a shared fixed window | Task 1.1.4 | Arm 2 | Three mechanical steps per A-6.3: (i) apply the 84-month pre-2000 history floor — series below it take d = 1 automatically; (ii) run the unconstrained ADF-search (τ = 10⁻⁴) on every series clearing the floor and record natural d* and implied l*; (iii) set L_max = the 75th percentile of that l* distribution, then take d* = min{d ∈ grid : ADF rejects at 5% AND l*(d) ≤ L_max}, falling back to d = 1 if nothing satisfies both. Frozen into the configuration dictionary; d*, l* and cap-binding status reported per series; Arm 2 node availability per fold derived from l* (A-5) |
+| V-7 | d* and l* determination, all FFD-eligible series, on pre-2000 data only — each series using its own available history up to 1999-12, not a shared fixed window | Ablation block, before any Arm 2 run | Arm 2 | Three mechanical steps per A-6.3: (i) apply the 84-month pre-2000 history floor — series below it take d = 1 automatically; (ii) run the unconstrained ADF-search (τ = 10⁻⁴) on every series clearing the floor and record natural d* and implied l*; (iii) set L_max = the 75th percentile of that l* distribution, then take d* = min{d ∈ grid : ADF rejects at 5% AND l*(d) ≤ L_max}, falling back to d = 1 if nothing satisfies both. Frozen into the configuration dictionary; d*, l* and cap-binding status reported per series; Arm 2 node availability per fold derived from l* (A-5) |
 | V-8 | DTWEXBGS H.10 linked-history check | Task 1.1.4 | Stretch table row 45 only | Continuous ⇒ eligible at order 45. Not continuous ⇒ remains excluded |
 
 **F.1.3 · Closed — no further action**
@@ -1307,7 +1307,8 @@ Widens PR-19.1 from an exact equality to a tolerance band.
 Two groups. Items 1 to 5 record the vintage-proxy approach agreed on 2026-09-22
 and ruled on 2026-09-28, and discharge V-1; the evidence is the extended vintage
 classification in pull request #122, which swept and classified 52 of the 56
-candidate rows. Items 6 to 9 are design changes agreed on the 21 October call.
+candidate rows. Items 6 to 9 are design changes agreed on the 21 October
+call. Item 10 re-times V-7 to follow D-046.
 
 1. **PR-3.2 — study start.** The ≥80% pool-coverage rule cannot be satisfied.
    V-1 computed all three defensible readings of A-5's "candidate pool" and none
@@ -1370,8 +1371,10 @@ candidate rows. Items 6 to 9 are design changes agreed on the 21 October call.
 5. **PR-7.4, PR-7.6 and §A — the node count and the Granger family.** The
    reconciled candidate universe is 56: 51 predictors (C-1 to C-30, D-31 to
    D-51) plus 5 rows on the target tab. The earlier figure of 55 counted 4
-   target-tab rows because shelter is the four-way sensitivity arm. Of the 56,
-   four have no FRED ID, so 52 were swept.
+   target-tab rows because shelter was removed from the Task 1.1.4
+   verification checklist when the four-way partition was cancelled (PR-9.3),
+   and remains on the sheet as a fifth row. Of the 56, four have no FRED ID,
+   so 52 were swept.
 
    The node set is 30, as frozen in `config/frozen_series_config_v1.json`: 29
    predictors plus the CPIAUCNS target. PI and TCU are excluded for having no
@@ -1475,5 +1478,16 @@ candidate rows. Items 6 to 9 are design changes agreed on the 21 October call.
    first quarterly build, approved by the owner as D-031 requires, and D-031's
    rule resumes against that new value. The old digest is retained in the
    decision log as the record of the annual-fold design.
+
+10. **V-7 timing.** V-7, the Arm 2 d\*/L_max determination over the
+    FFD-eligible series, was timed to Task 1.1.4. D-046 places the Arm 2
+    build in the ablation block, so V-7 is re-timed to that block, to
+    complete before any Arm 2 run. The data window is unchanged: each
+    series' own available history up to 1999-12, which keeps the
+    determination inside PR-3.9's development sample and isolated from the
+    validation period (2000–2010) and the test period (2011–2025).
+    Under the oldest-vintage proxy in item 2, that history carries later
+    revisions; this is the limitation already recorded there, not a new one.
+    Task 1.1.4 closes without V-7.
 
 **No out-of-sample result existed at the time of this amendment.**
