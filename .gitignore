@@ -105,6 +105,8 @@
 !/tests/heavy/*.py
 !/tests/tooling/
 !/tests/tooling/*.py
+!/tests/tooling_git/
+!/tests/tooling_git/*.py
 
 # Shared notebook tests only; notebook utilities and generated outputs stay local.
 !/notebook/tests/

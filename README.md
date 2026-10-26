@@ -266,7 +266,7 @@ skill that fixes it.
 ```mermaid
 flowchart TD
     push["git push"] --> hook[".githooks/pre-push runs scripts/pre_push_check.py on each pushed commit"]
-    hook --> c1["Conflicts with main?<br/>fix: resolving-merge-conflicts"]
+    hook --> c1["Conflicts with main? (warns, does not block)<br/>fix: resolving-merge-conflicts"]
     hook --> c2["Notebook export or data manifests stale?<br/>fix: fixing-ci-failures"]
     hook --> c3["New code that nothing uses?<br/>fix: finding-dead-code"]
     hook --> c4["New module or name missing from the docs?<br/>fix: documenting-code"]

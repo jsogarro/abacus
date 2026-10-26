@@ -2,10 +2,10 @@
 
 Run by ``.githooks/pre-push`` (enabled by ``scripts/setup.sh``). For each
 commit being pushed (or ``HEAD`` when run by hand) it compares that commit with
-``origin/main`` and blocks the push, naming the skill that fixes each problem,
-when:
+``origin/main``. A conflict with main only warns (-> resolving-merge-conflicts):
+GitHub refuses to merge it anyway, and blocking would stop work-in-progress
+pushes. It blocks the push, naming the skill that fixes each problem, when:
 
-- the branch conflicts with main                      -> resolving-merge-conflicts
 - the notebook changed but its Python export did not  -> fixing-ci-failures
 - a top-level ``src/abacus_core/*.py`` changed but no derived-v5 manifest did
                                                        -> fixing-ci-failures
@@ -55,12 +55,11 @@ def evaluate(
     undocumented: set[str],
     modules_without_section: set[str],
     reviewed: bool,
-) -> list[str]:
-    """Every reason to block, given facts about the branch. ``*definitions``
+) -> tuple[list[str], list[str]]:
+    """Reasons to block and reasons only to warn, given facts about the branch. ``*definitions``
     and the report sets hold ``"path:name"``; module sets hold paths."""
     problems: list[str] = []
-    if conflicts:
-        problems.append("Conflicts with origin/main -> resolving-merge-conflicts")
+    warnings = ["Conflicts with origin/main -> resolving-merge-conflicts"] if conflicts else []
     for notebook, export in NOTEBOOK_PAIRS:
         if notebook in changed and export not in changed:
             problems.append(f"{notebook} changed but {export} did not; regenerate it in Docker -> fixing-ci-failures")
@@ -74,7 +73,7 @@ def evaluate(
     problems += [f"New module {path} has no docs/module-reference.md section -> documenting-code" for path in sorted(modules_without_section & new_modules)]
     if not reviewed and any(REVIEWED_CODE.search(p) for p in changed):
         problems.append("This tree has not been reviewed -> reviewing-code (it ends with --mark-reviewed)")
-    return problems
+    return problems, warnings
 
 
 def new_items(
@@ -110,12 +109,13 @@ def review_mark(root: Path, commit: str) -> Path:
     return root / git(root, "rev-parse", "--git-path", "abacus-reviewed").stdout.strip() / tree
 
 
-def check(root: Path, commit: str) -> list[str]:
-    """Problems with pushing ``commit``, judged from that commit, not the working tree."""
+def check(root: Path, commit: str) -> tuple[list[str], list[str]]:
+    """Problems and warnings for pushing ``commit``, judged from that commit, not the working tree."""
     changed = set(git(root, "diff", "--name-only", f"{BASE}...{commit}").stdout.split())
     if not changed:
-        return []
-    merge = git(root, "merge-tree", "--write-tree", "--quiet", BASE, commit, check=False)
+        return [], []
+    # No --quiet: older git rejects it for merge-tree (exit 129 on 2.48.1), and we support 2.38+.
+    merge = git(root, "merge-tree", "--write-tree", BASE, commit, check=False)
     if merge.returncode not in (0, 1):
         raise SystemExit(f"pre-push: git merge-tree failed: {merge.stderr.strip()}")
 
@@ -165,7 +165,12 @@ def main(argv: list[str] | None = None) -> int:
     # As a hook, git lists the refs being pushed on stdin; run by hand, check HEAD.
     lines = [] if sys.stdin.isatty() else sys.stdin.read().splitlines()
     commits = pushed_commits(lines) if lines else ["HEAD"]
-    problems = list(dict.fromkeys(p for commit in commits for p in check(root, commit)))
+    results = [check(root, commit) for commit in commits]
+    problems = list(dict.fromkeys(p for found, _ in results for p in found))
+    warnings = list(dict.fromkeys(w for _, found in results for w in found))
+    if warnings:
+        print("Warning (push not blocked):", file=sys.stderr)
+        print("\n".join(f"  - {w}" for w in warnings), file=sys.stderr)
     if problems:
         print("Push blocked. Fix these, commit, and push again (skills in .claude/skills/):", file=sys.stderr)
         print("\n".join(f"  - {p}" for p in problems), file=sys.stderr)

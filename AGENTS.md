@@ -220,13 +220,14 @@ and blocks the push, naming the skill to use, when:
 
 | Problem | Skill |
 |---|---|
-| The branch conflicts with `main` | `resolving-merge-conflicts` |
 | The notebook changed but its `.py` export didn't, or a top-level `src/abacus_core/*.py` changed but no `data/derived-v5` manifest did (the two causes of most red CI runs) | `fixing-ci-failures` |
 | A function or class this branch adds is named nowhere else | `finding-dead-code` |
 | A module or public name this branch adds is missing from `docs/module-reference.md` | `documenting-code` |
 | Code changed and this exact tree hasn't been reviewed | `reviewing-code` |
 
-Only what the branch adds can block; older gaps are left to their own PRs.
+A conflict with `main` only warns (use `resolving-merge-conflicts`): GitHub
+refuses to merge a conflicting PR anyway, and you can still push work in
+progress. Only what the branch adds can block; older gaps are left to their own PRs.
 The review check is an attestation: the `reviewing-code` skill ends with
 `python3.12 scripts/pre_push_check.py --mark-reviewed` once no CRITICAL or HIGH
 finding is left, and any later commit clears the mark. Run the gate yourself

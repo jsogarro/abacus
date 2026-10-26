@@ -19,7 +19,8 @@ def decide(changed: set[str], **overrides: object) -> list[str]:
         "conflicts": False, "new_definitions": set(), "new_modules": set(), "dead": set(),
         "undocumented": set(), "modules_without_section": set(), "reviewed": True,
     }
-    return pre_push_check.evaluate(changed, **(facts | overrides))  # type: ignore[arg-type]
+    problems, _ = pre_push_check.evaluate(changed, **(facts | overrides))  # type: ignore[arg-type]
+    return problems
 
 
 class PrePushDecisionTests(unittest.TestCase):
@@ -28,7 +29,6 @@ class PrePushDecisionTests(unittest.TestCase):
 
     def test_each_problem_names_its_skill(self) -> None:
         cases = {
-            "resolving-merge-conflicts": decide({"README.md"}, conflicts=True),
             "fixing-ci-failures": decide({"notebook/Abacus_Unified_STGNN_FINAL.ipynb"}),
             "finding-dead-code": decide({"src/abacus_core/model/x.py"}, new_definitions={"m:f"}, dead={"m:f"}),
             "documenting-code": decide({"src/abacus_core/model/x.py"}, new_modules={"m"}, modules_without_section={"m"}),
@@ -37,6 +37,15 @@ class PrePushDecisionTests(unittest.TestCase):
         for skill, problems in cases.items():
             self.assertEqual(len(problems), 1, skill)
             self.assertIn(skill, problems[0])
+
+    def test_conflict_with_main_warns_but_does_not_block(self) -> None:
+        problems, warnings = pre_push_check.evaluate(
+            {"README.md"}, conflicts=True, new_definitions=set(), new_modules=set(), dead=set(),
+            undocumented=set(), modules_without_section=set(), reviewed=True,
+        )
+        self.assertEqual(problems, [])
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("resolving-merge-conflicts", warnings[0])
 
     def test_only_this_branchs_additions_block(self) -> None:
         # Existing gaps elsewhere in a touched module are left to their own PRs.
