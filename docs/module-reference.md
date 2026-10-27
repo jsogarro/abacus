@@ -2222,6 +2222,96 @@ feature tensor the encoder reads.
   -> RGATOutput`. It mixes nodes, never time steps, so the encoder-then-R-GAT
   stack passes Invariant 2 (D-052).
 
+### model/decoder.py — Tasks 4.2.5, 4.2.6
+
+- `class MLPDecoder(nn.Module)`: g(·). `MLPDecoder(hidden, *, dropout=0.0)`
+  maps `[batch, nodes, 2·hidden]` to `[batch, nodes]` through
+  `2H → H → 1` with ELU and dropout on the hidden layer. It is shared across
+  nodes and outputs standardised units. Its last layer (`out`) starts at
+  zero, so g = 0 at initialisation (D-054). It raises `ValueError` for an
+  input of the wrong width.
+- `class ModelOutput(NamedTuple)`: `pred` (`[batch, K]`, raw units; target 0
+  is the CPI forecast including `linear_terms`), `g` (`[batch, nodes]`),
+  `h0` (`[batch, time, nodes, hidden]`, the encoder output on the skip
+  path), `attention` (one `[batch, time, E]` per R-GAT layer) and
+  `embeddings` (h¹ and h², each `[batch, time, nodes, hidden]`). RQ3 reads
+  the origin step `[:, -1]`; attention columns follow `edge_index` order
+  (PR-10.6). Under Arm 5 `attention` and `embeddings` are empty tuples.
+- `class STGNN(nn.Module)`: `STGNN(encoder, rgat, decoder, target_nodes,
+  scale, *, zero_graph=False)`. `forward(x, edge_index, edge_type,
+  linear_terms=None) -> ModelOutput` runs the encoder, the R-GAT on the
+  per-step presence from `x[..., OBSERVED]`, the `[h⁰ ‖ h²]` concat at the
+  origin step and g, then predicts target k as `μ_k + s_k·g` at node
+  `target_nodes[k]`. Target 0 must be CPI and also adds `linear_terms`
+  (`[batch]`), the seam for the AR head (4.2.4a) and the decomposition head
+  (4.2.5a), which must predict the centred target y − μ_CPI as one joint
+  OLS fit with an intercept (D-054). `zero_graph=True` is Arm 5: h² is zero
+  for every node and the R-GAT is skipped. It raises `ValueError` for empty,
+  repeated or negative `target_nodes`, a target node outside the panel, a
+  `scale` of the wrong length, or `linear_terms` that are not `[batch]`.
+
+### model/loss.py — Task 4.3.1
+
+- `class TargetScale(NamedTuple)`: `mean` and `scale`, each `[K]` float32.
+- `fit_target_scale(targets, fit_rows, mask=None) -> TargetScale`: per-target
+  mean and population SD over `fit_rows` only, keeping finite values and,
+  when given, `mask`. A target with no label gets mean 0 and scale 1; one
+  whose labels do not spread (including a single label) keeps its observed
+  mean with scale 1, unlike `fit_node_scaler`'s (0, 1) for features (D-037,
+  D-055). A spread too small for float32 counts as none. `targets` is
+  `[months]` or `[months, K]`. It raises `ValueError` for another rank, for
+  empty, repeated, non-integer or out-of-range rows, or a mask that is not
+  bool or has the wrong shape.
+- `check_target_scale(scale, targets)`: raises `ValueError` unless there is
+  one finite mean and one finite, positive scale per target. `STGNN` and
+  `supervised_loss` both call it.
+- `label_mask(y_mask, node_present, target_nodes) -> Tensor`: `[batch, K]`,
+  a label counts only if it exists and its node is present at the origin
+  (D-052). It raises `ValueError` for shapes that do not match, non-bool
+  tensors, or a target node that is not an integer inside the panel.
+- `masked_mse(pred, y, mask) -> Tensor`: `[K]` mean squared error per target
+  over valid rows; a target with none gives 0. The square is taken outside
+  the masking, so a NaN or inf in a masked label or prediction contributes
+  exactly zero gradient (PR-19.4).
+- `supervised_loss(pred, y, mask, scale, *, lam, n_aux) -> Tensor`:
+  `(L_CPI + λ·(1/N)·Σ_j L_j/s²_j) / s²_CPI` with N = `n_aux`, which must
+  equal K − 1 (A-11, PR-12.2, PR-12.3, D-055). The bracket is PR-12.2's
+  registered objective, so λ is the preregistered λ; the division by s²_CPI
+  only puts the loss in standardised units. λ = 0 or `n_aux` = 0 scores the CPI
+  column alone, bit-identical to λ > 0 with every auxiliary label masked.
+  It raises `ValueError` for a negative or non-finite λ, mismatched shapes,
+  a non-bool mask, an invalid scale, or a wrong `n_aux`.
+
+### model/training.py — Task 4.3.2
+
+- `DROPOUT = 0.1`, `LEARNING_RATE = 3e-3`, `LINEAR_HEAD_LR_RATIO = 0.1`,
+  `WEIGHT_DECAY = 1e-1`, `LINEAR_HEAD_WEIGHT_DECAY = 1e-2`, `EPOCHS = 20`:
+  D-057's frozen starting values (the epoch budget as revised by D-059). Callers pass `DROPOUT` to both `RGATStack`
+  and `MLPDecoder`; their own defaults stay 0.
+- `param_groups(model, *, linear_heads=(), lr, linear_head_lr=None,
+  weight_decay, linear_head_weight_decay) -> list[dict[str, object]]`: model
+  weights at `weight_decay`, every bias at 0, and the listed linear heads'
+  weights at the lower head decay. Every group carries its own lr; the head
+  lr defaults to `lr · LINEAR_HEAD_LR_RATIO`, so the ordering holds however
+  the optimizer is built. A bias is a parameter whose name ends in `bias`; a
+  head must register its intercept under such a name. A head may be
+  registered on the model; listed heads move to the head group, and every
+  parameter appears exactly once. An unlisted head gets the model's decay and
+  lr. It raises `ValueError` for a learning rate that is not finite and
+  positive, a decay that is not finite and non-negative, a head lr or head
+  decay not strictly below the model's (when heads are listed), or a head
+  parameter listed twice (PR-10.2).
+- `make_optimizer(model, *, linear_heads=(), lr, linear_head_lr=None, ...)
+  -> torch.optim.AdamW`: AdamW (decoupled weight decay, not an L2 term in
+  the loss) over `param_groups`, with the same arguments and checks.
+- `fit_fixed_epochs(modules, step, optimizer, epochs=EPOCHS) -> list[float]`:
+  puts `modules` in training mode, leaves them there, and runs exactly
+  `epochs` full-batch updates of the loss `step()` returns, returning each
+  epoch's training loss. It takes no validation data, so it cannot stop
+  early (PR-3.8). It raises `ValueError` for an epoch count that is not a
+  positive int, and `FloatingPointError` for a non-finite loss or gradient,
+  before the optimizer steps.
+
 ### model/ar_skip.py — Task 4.2.4a
 
 The CPI own-history AR term and the own-history skip for Option C,
@@ -2233,7 +2323,7 @@ file, cannot materialize, calls no network, and imports only `numpy`, `pandas`,
   `LEVELS_REQUIRED = 13`, `CPI_NODE = "CPIAUCNS"`, and the three starting
   values with their declared bounds: `AR_WEIGHT_DECAY_SCALE = 0.1`,
   `N_SHORT_LAGS = 3`, `SD_WINDOW = 12`, `MIN_SHORT_LAGS`/`MAX_SHORT_LAGS =
-  1`/`12` and `MIN_SD_WINDOW`/`MAX_SD_WINDOW = 2`/`12` (D-054, D-057, DU-005).
+  1`/`12` and `MIN_SD_WINDOW`/`MAX_SD_WINDOW = 2`/`12` (D-060, D-063, DU-005).
   The three starting values are tunable — eligible for the Phase 6a search,
   with inclusion set in that plan — and their defaults reproduce the
   pre-change behaviour bit-for-bit. The bounds are what keep the required
@@ -2244,7 +2334,7 @@ file, cannot materialize, calls no network, and imports only `numpy`, `pandas`,
   then the horizon's cumulative terms (`c12` at h = 1; `c3, c12` at h = 3;
   `c6, c12` at h = 6 and h = 12, per A-4), then one volatility column named
   for its window (`sd12` by default), then `sin_1, cos_1, sin_2, cos_2`
-  (D-054). Nine columns at h = 1 and ten otherwise **at the starting values**;
+  (D-060). Nine columns at h = 1 and ten otherwise **at the starting values**;
   the count follows `n_short_lags`. `FEATURE_NAMES_BY_HORIZON` holds the
   default order only. `parse_ar_feature_names(names, horizon)` returns the
   `(n_short_lags, sd_window)` a names tuple encodes, and refuses any order the
@@ -2259,14 +2349,14 @@ file, cannot materialize, calls no network, and imports only `numpy`, `pandas`,
   origin's** calendar month. The anchor is the latest reference month at or
   before `origin_month − lag_months` that the history actually carries, so a
   late release moves the anchor back and a history carrying later months
-  cannot leak one in (D-055). A missing, non-positive or non-finite level
+  cannot leak one in (D-061). A missing, non-positive or non-finite level
   inside the required thirteen raises `ArSkipError` naming the origin and the
-  missing months; nothing is filled, substituted or carried forward (D-056,
+  missing months; nothing is filled, substituted or carried forward (D-062,
   DU-004). A `n_short_lags` or `sd_window` outside DU-005's bounds raises.
 - `class ArOrigin`, `build_ar_matrix(origins, *, horizon, lag_months,
   n_short_lags=3, sd_window=12) -> ArFeatureMatrix`: the forecast-facing path.
   It has no exclusion path, so an incomplete window raises rather than
-  producing a short row or a zero AR contribution (D-056).
+  producing a short row or a zero AR contribution (D-062).
 - `build_ar_design(histories, *, fold, horizon, labels, label_known_at,
   lag_months, n_short_lags=3, sd_window=12) -> ArDesign`: the fold-local fit
   rows. Positions are the fold's training positions at or before
@@ -2284,7 +2374,7 @@ file, cannot materialize, calls no network, and imports only `numpy`, `pandas`,
   from the feature names, initialised by unregularised least squares with an
   explicit intercept column in float64
   (`numpy.linalg.lstsq(..., rcond=None)`) and copied in under `no_grad` with
-  `requires_grad=True` retained (D-058). `ArHead(horizon, *, n_short_lags=3,
+  `requires_grad=True` retained (D-064). `ArHead(horizon, *, n_short_lags=3,
   sd_window=12)` builds the head for a given order. A rank-deficient design
   takes NumPy's minimum-norm solution and is reported as rank deficient — the
   h = 3 design is rank deficient by one at the starting values, because `c3`
@@ -2295,15 +2385,15 @@ file, cannot materialize, calls no network, and imports only `numpy`, `pandas`,
   the CPI node's position in the frozen node order, and `[h0_CPI || h2_CPI]`
   from two `[batch, time, nodes, hidden]` outputs — `[batch, time, 2H]`, or
   the origin step as `[batch, 2H]`. Nothing is pooled, detached, overwritten
-  or dropped from the graph, and gradients reach both paths (D-059).
+  or dropped from the graph, and gradients reach both paths (D-065).
 - `compose_prediction(residual, ar)`: the additive sum, requiring identical
   `[batch]` shapes, dtype and device so `[batch] + [batch, 1]` cannot
-  broadcast; a zero residual reproduces the AR prediction exactly (D-059).
+  broadcast; a zero residual reproduces the AR prediction exactly (D-065).
 - `ar_parameter_groups(ar_head, residual_parameters=(), *,
   residual_weight_decay, ar_decay_scale=0.1) -> tuple[ArParameterGroup, ...]`:
   three groups — `ar_weight` at `ar_decay_scale × residual_weight_decay`,
   `ar_bias` at `0`, and `residual` at the passed decay. The multiplier
-  defaults to the documented starting value and is tunable (D-057, DU-005);
+  defaults to the documented starting value and is tunable (D-063, DU-005);
   the intercept stays exempt from weight decay by the standard ridge
   convention. Every trainable parameter appears exactly once; a duplicate, a
   frozen parameter, a negative/non-finite decay or a negative/non-finite scale
@@ -2317,8 +2407,8 @@ publication evidence beside it (`last_known_at <= origin`) — see the
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
-(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31),
-`test_model_ar_skip.py` (73) and `test_tcn_causality.py` (16). The last is the
+(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (17),
+`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (73) and `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do
