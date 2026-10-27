@@ -2368,7 +2368,9 @@ file, cannot materialize, calls no network, and imports only `numpy`, `pandas`,
   `label_published_after_fold_start`,
   `after_last_label_eligible_origin`); the `FoldWindow` is never modified.
   `ArDesign.matrix`, `.labels`, `.positions`, `.exclusion_reasons()` and
-  `.summary()` expose the result.
+  `.summary()` expose the result. Each row is an `ArDesignRow` (`position`,
+  `origin`, `anchor`, `features`, `label`); each exclusion is an
+  `ArExclusion` (`position`, `month`, `reason`, `detail`).
 - `class ArHead(nn.Module)` / `fit_ar_head(design, *, device=None) ->
   (ArHead, ArFitReport)`: a linear layer with a bias whose width is derived
   from the feature names, initialised by unregularised least squares with an
