@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import unittest
+import unittest.mock
 
 import numpy as np
 import pandas as pd
@@ -177,8 +178,28 @@ class SARIMABenchmarkTests(unittest.TestCase):
             self.assertEqual(forecast.target_date, origin + pd.offsets.MonthEnd(3))
 
     def test_order_is_forwarded_to_the_fitted_model(self) -> None:
-        model_ar = self._fit()
-        model_ma = self._fit(order=(0, 1, 1))
+        """Checked against the unfitted SARIMAX's own spec, not a real optimizer outcome.
+
+        A real fit of (0, 1, 1) sits close enough to the convergence
+        boundary that it converges on some CPU architectures and not
+        others (observed in CI); stubbing `.fit()` makes this purely a
+        parameter-forwarding check, with no optimizer involved at all.
+        """
+        class _StableStub:
+            def __init__(self, model: object) -> None:
+                self.model = model
+                self.mle_retvals: dict[str, object] = {"converged": True}
+                self.arroots = np.array([2.0])
+                self.maroots = np.array([2.0])
+
+        def fake_fit(model_self: object, *args: object, **kwargs: object) -> "_StableStub":
+            return _StableStub(model_self)
+
+        with unittest.mock.patch(
+            "abacus_core.benchmarks.sarima_baseline.SARIMAX.fit", fake_fit,
+        ):
+            model_ar = self._fit()
+            model_ma = self._fit(order=(0, 1, 1))
         self.assertEqual(model_ar.model.model.order, TEST_ORDER)
         self.assertEqual(model_ma.model.model.order, (0, 1, 1))
 
