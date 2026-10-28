@@ -584,6 +584,14 @@ def build_ar_design(
             exclusions.append(ArExclusion(position, month, EXCLUSION_LABEL_UNAVAILABLE))
             continue
         known_at = pd.Timestamp(label_known_at[position])
+        if pd.isna(known_at):
+            # NaT fails closed: `NaT > fold.test_start` is False, so without this the row
+            # would enter the fit with no evidence its label was out before the fold.
+            exclusions.append(ArExclusion(
+                position, month, EXCLUSION_LABEL_UNAVAILABLE,
+                "label has no publication date",
+            ))
+            continue
         if known_at > fold.test_start:
             exclusions.append(ArExclusion(
                 position, month, EXCLUSION_LABEL_UNPUBLISHED,
@@ -710,6 +718,13 @@ def fit_ar_head(
     labels = design.labels
     if matrix.shape[0] == 0:
         raise ArSkipError(f"horizon {steps}: no usable training row to fit the AR head")
+    if matrix.shape[1] != len(design.names):
+        # A hand-built design can carry the right names and the wrong row width; the copy
+        # below would then broadcast one coefficient across every weight without error.
+        raise ArSkipError(
+            f"horizon {steps}: design has {matrix.shape[1]} feature(s) per row but "
+            f"{len(design.names)} column names {design.names}"
+        )
     if not bool(np.isfinite(matrix).all()):
         raise ArSkipError("design has a non-finite feature")
     if not bool(np.isfinite(labels).all()):
