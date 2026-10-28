@@ -6,7 +6,12 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from abacus_core.benchmarks.features import build_pool_feature_table, fourier2
+from abacus_core.alignment import AlignmentPolicy
+from abacus_core.benchmarks.features import (
+    assemble_origin_safe_levels,
+    build_pool_feature_table,
+    fourier2,
+)
 
 
 class FourierTests(unittest.TestCase):
@@ -94,6 +99,64 @@ class BuildPoolFeatureTableTests(unittest.TestCase):
             build_pool_feature_table(self.history, ["A"], lags=0)
         with self.assertRaises(ValueError):
             build_pool_feature_table(self.history, ["A"], lags=-1)
+
+
+class AssembleOriginSafeLevelsTests(unittest.TestCase):
+    """D-044: each origin's row reflects only versions known as of that origin."""
+
+    @staticmethod
+    def _event(month: str, value: float, known_at: str, version: str) -> dict[str, object]:
+        start = pd.Timestamp(f"{month}-01")
+        end = start + pd.offsets.MonthEnd(0)
+        return {
+            "series": "S", "period_start": start, "period_end": end,
+            "known_at": pd.Timestamp(known_at), "value": value, "version": version,
+        }
+
+    def setUp(self) -> None:
+        self.policy = AlignmentPolicy(
+            series="S", native_cadence="M", mode="passthrough", period_policy="calendar_month",
+        )
+        self.events = pd.DataFrame([
+            self._event("2000-01", 100.0, "2000-01-31", "v1"),
+            self._event("2000-01", 101.0, "2000-05-15", "v2"),  # a later revision
+            self._event("2000-02", 102.0, "2000-02-29", "v1"),
+            self._event("2000-03", 103.0, "2000-03-31", "v1"),
+            self._event("2000-04", 104.0, "2000-04-30", "v1"),
+            self._event("2000-05", 105.0, "2000-05-31", "v1"),
+            self._event("2000-06", 106.0, "2000-06-30", "v1"),
+            # 2000-07 has no event at all: unpublished as of its own origin.
+        ])
+
+    def test_a_later_revision_does_not_move_an_earlier_origins_row(self) -> None:
+        origins = pd.date_range("2000-01-31", "2000-06-30", freq="ME")
+        levels = assemble_origin_safe_levels(self.events, origins, {"S": self.policy})
+        self.assertEqual(float(levels.loc[pd.Period("2000-01", "M"), "S"]), 100.0)
+        self.assertEqual(float(levels.loc[pd.Period("2000-05", "M"), "S"]), 105.0)
+
+    def test_an_origins_row_does_not_depend_on_how_far_the_call_extends(self) -> None:
+        short = assemble_origin_safe_levels(
+            self.events, pd.date_range("2000-01-31", "2000-03-31", freq="ME"), {"S": self.policy},
+        )
+        long = assemble_origin_safe_levels(
+            self.events, pd.date_range("2000-01-31", "2000-06-30", freq="ME"), {"S": self.policy},
+        )
+        self.assertEqual(
+            float(short.loc[pd.Period("2000-01", "M"), "S"]),
+            float(long.loc[pd.Period("2000-01", "M"), "S"]),
+        )
+
+    def test_publication_lag_nan_is_preserved(self) -> None:
+        origins = pd.date_range("2000-01-31", "2000-07-31", freq="ME")
+        levels = assemble_origin_safe_levels(self.events, origins, {"S": self.policy})
+        self.assertTrue(pd.isna(levels.loc[pd.Period("2000-07", "M"), "S"]))
+
+    def test_a_downstream_lag_still_reads_the_pre_revision_value(self) -> None:
+        """The leak a shared snapshot would cause: a later lag reading a revision early rows never saw."""
+        origins = pd.date_range("2000-01-31", "2000-06-30", freq="ME")
+        levels = assemble_origin_safe_levels(self.events, origins, {"S": self.policy})
+        table = build_pool_feature_table(levels, ["S"], lags=2)
+        self.assertEqual(float(table.loc[pd.Period("2000-02", "M"), "S__lag1"]), 100.0)
 
 
 if __name__ == "__main__":

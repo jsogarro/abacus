@@ -10,7 +10,7 @@ from abacus_core.benchmarks.xgboost_baseline import (
     DEFAULT_XGBOOST_PARAMS,
     FullPoolXGBoostBenchmark,
 )
-from abacus_core.experiment_contracts import ContractViolation, Forecast
+from abacus_core.experiment_contracts import ContractViolation, Forecast, last_label_eligible_origin
 from abacus_core.timing import FoldWindow, TimingPolicy, build_monthly_folds
 
 HORIZON = 1
@@ -41,6 +41,21 @@ def _build_features_and_target(fold: FoldWindow, seed: int = 0) -> tuple[pd.Data
     )
     target = pd.Series(2.0 * features["A__lag0"].to_numpy() + 0.1 * rng.normal(size=n), index=range(n))
     return features, target
+
+
+def _build_short_purge_fold(horizon: int, purge_months: int) -> FoldWindow:
+    """purge < horizon, so last_label_eligible_origin excludes train_positions' own tail."""
+    month_ends = pd.date_range("2000-01-31", periods=N_MONTHS, freq="ME")
+    policy = TimingPolicy(
+        mode="expanding",
+        validation_months=0,
+        test_months=4,
+        embargo_months=3,
+        purge_months=purge_months,
+        stage_id="test-5.2.1-short-purge",
+    )
+    folds = build_monthly_folds(month_ends, policy, n_folds=1, min_train_months=20)
+    return folds[0]
 
 
 class FullPoolXGBoostBenchmarkTests(unittest.TestCase):
@@ -96,6 +111,47 @@ class FullPoolXGBoostBenchmarkTests(unittest.TestCase):
                 self.fold, HORIZON, self.features, self.target, seed=0,
                 xgb_params={"device": "cuda"},
             )
+        # Spellings a block-list would miss: the allow-list rejects them too.
+        for device in ("gpu", "gpu:0", "GPU", "cuda:0", "sycl"):
+            with self.subTest(device=device), self.assertRaises(ContractViolation):
+                FullPoolXGBoostBenchmark.fit(
+                    self.fold, HORIZON, self.features, self.target, seed=0,
+                    xgb_params={"device": device},
+                )
+
+    def test_fit_rejects_a_seed_override_in_xgb_params(self) -> None:
+        with self.assertRaises(ContractViolation):
+            FullPoolXGBoostBenchmark.fit(
+                self.fold, HORIZON, self.features, self.target, seed=0,
+                xgb_params={"random_state": 5},
+            )
+        with self.assertRaises(ContractViolation):
+            FullPoolXGBoostBenchmark.fit(
+                self.fold, HORIZON, self.features, self.target, seed=0,
+                xgb_params={"seed": 5},
+            )
+
+    def test_fit_excludes_training_rows_whose_label_would_cross_the_purge_gap(self) -> None:
+        """A short purge at a multi-month horizon: the internal `<= bound` filter must do real work."""
+        horizon = 3
+        fold = _build_short_purge_fold(horizon, purge_months=1)
+        self.assertLess(len(fold.purge_positions), horizon)
+        bound = last_label_eligible_origin(fold, horizon)
+        self.assertLess(bound, fold.train_end)
+        excluded_positions = [
+            position for position in fold.train_positions if fold.month_ends[position] > bound
+        ]
+        self.assertTrue(excluded_positions, "fixture does not exercise the eligibility filter")
+
+        features, target = _build_features_and_target(fold)
+        baseline = FullPoolXGBoostBenchmark.fit(fold, horizon, features, target, seed=0)
+        garbage_target = target.copy()
+        garbage_target.iloc[excluded_positions] = 1.0e6
+        perturbed = FullPoolXGBoostBenchmark.fit(fold, horizon, features, garbage_target, seed=0)
+
+        baseline_values = [forecast.value for forecast in baseline.predict(features)]
+        perturbed_values = [forecast.value for forecast in perturbed.predict(features)]
+        self.assertEqual(baseline_values, perturbed_values)
 
     def test_training_never_reads_a_target_outside_the_eligible_window(self) -> None:
         """Perturbing the target only at purge/embargo/test positions changes nothing fitted."""

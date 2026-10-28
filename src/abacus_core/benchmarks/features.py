@@ -16,16 +16,33 @@ MISSING LAGS ARE NEVER FILLED
     reads that as "no information from this lag", which is what it is; this
     module does not impute, forward-fill or zero it, the same no-invention
     rule ``abacus_core.model.tensors`` applies to unobserved months.
+
+``HISTORY`` MUST ALREADY BE ORIGIN-SAFE (D-044)
+    ``build_pool_feature_table`` only shifts columns; it has no notion of
+    when any value in ``history`` was published, so it cannot by itself
+    guarantee D-044 (an origin only sees what was known as of that origin).
+    Passing one shared snapshot's columns in for every row — built once
+    "as of" a single later date and reused for earlier origins too — lets a
+    revision known only by that snapshot's own as-of date leak backward into
+    every earlier row. ``assemble_origin_safe_levels`` below selects each
+    origin's own version independently and is the origin-safe way to build
+    ``history`` when it must span more than one origin's worth of truth; a
+    ``history`` already known to reflect a single as-of date throughout (for
+    example, scoring predictions for one fixed origin) may still be built by
+    hand.
 """
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import numpy as np
 from numpy.typing import NDArray
 import pandas as pd
 
-__all__ = ("DEFAULT_LAGS", "fourier2", "build_pool_feature_table")
+from ..alignment import AlignmentPolicy, align_monthly
+from ..temporal import DateLike
+
+__all__ = ("DEFAULT_LAGS", "fourier2", "build_pool_feature_table", "assemble_origin_safe_levels")
 
 #: Own lags per node. Matches Task 3.1.2's GRANGER_P so the two arms read a
 #: comparably deep history; PR-14.3 does not fix a lag count, so this is a
@@ -55,13 +72,14 @@ def build_pool_feature_table(
 ) -> pd.DataFrame:
     """One row per month in ``history``, one column per ``(node, lag)`` plus 4 calendar columns.
 
-    ``history`` holds one Arm 1-transformed value per node, one column per
-    node, on a continuous monthly ``PeriodIndex`` — the same panel
-    ``apply_arm1``/``represent_levels`` already build upstream in the
-    notebook. Every node in ``node_ids`` contributes ``lags`` columns
-    (its own value at lag 0 through ``lags - 1``); there is no cause/effect
-    distinction and no overlap exclusion, because this is one flat feature
-    table for one model, not a family of pairwise tests.
+    ``history`` holds one value per node, one column per node, on a
+    continuous monthly ``PeriodIndex``. Every node in ``node_ids``
+    contributes ``lags`` columns (its own value at lag 0 through
+    ``lags - 1``); there is no cause/effect distinction and no overlap
+    exclusion, because this is one flat feature table for one model, not a
+    family of pairwise tests. This function only shifts columns it is
+    given — see the module docstring's D-044 note on where ``history``
+    itself must come from.
     """
     nodes = tuple(node_ids)
     if not nodes or len(set(nodes)) != len(nodes):
@@ -87,3 +105,33 @@ def build_pool_feature_table(
     for name, values in zip(("sin_1", "cos_1", "sin_2", "cos_2"), calendar.T):
         columns[name] = pd.Series(values, index=history.index)
     return pd.DataFrame(columns, index=history.index)
+
+
+def assemble_origin_safe_levels(
+    events: pd.DataFrame,
+    origins: Sequence[DateLike],
+    policies: Mapping[str, AlignmentPolicy],
+) -> pd.DataFrame:
+    """Wide monthly levels where each origin's row reflects only versions known by that origin.
+
+    One ``align_monthly`` call across every origin and every policy's
+    series, pivoted wide into the node-column, monthly-``PeriodIndex`` shape
+    ``build_pool_feature_table`` expects. ``align_monthly`` selects each
+    origin's own version independently (D-044): a correction released after
+    one origin cannot move that origin's row, even though the exact same
+    ``events`` freely lets it move a *later* origin's row. That per-origin
+    independence is what a single shared snapshot, reindexed across many
+    origins, does not have — a later revision would appear at every earlier
+    row too, since there would only be one row to read from in the first
+    place.
+
+    This returns raw aligned levels, not an Arm 1 log/diff transform and not
+    a DU-001 vintage-proxy fallback; a caller needing either applies it
+    after this call, since neither changes which version this function
+    picks for a given origin and node.
+    """
+    long_form = align_monthly(events, origins, policies)
+    wide = long_form.pivot(index="origin", columns="series", values="value")
+    wide.index = pd.PeriodIndex(wide.index, freq="M")
+    return wide.sort_index()
+

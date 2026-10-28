@@ -56,14 +56,34 @@ DEFAULT_XGBOOST_PARAMS: dict[str, object] = {
 }
 
 
+#: Allow-listed, not block-listed: a block-list of GPU spellings ("gpu_hist",
+#: "cuda", ...) lets any spelling it does not name through ("gpu:0", "GPU",
+#: "sycl"); only these tree methods and the literal device "cpu" pass.
+_CPU_TREE_METHODS = frozenset({"auto", "exact", "approx", "hist"})
+
+
 def _require_cpu(params: dict[str, object]) -> None:
-    tree_method = params.get("tree_method")
+    tree_method = params.get("tree_method", "auto")
     device = params.get("device", "cpu")
-    gpu_tree_methods = {"gpu_hist"}
-    if tree_method in gpu_tree_methods or str(device).lower().startswith("cuda") or device == "gpu":
+    if tree_method not in _CPU_TREE_METHODS:
         raise ContractViolation(
-            "the V1 XGBoost benchmark is CPU only (A-13); GPU tree methods and "
-            "devices are outside the project's GPU budget"
+            f"the V1 XGBoost benchmark is CPU only (A-13); tree_method {tree_method!r} "
+            f"is not one of {sorted(_CPU_TREE_METHODS)}"
+        )
+    if type(device) is not str or device.strip().lower() != "cpu":
+        raise ContractViolation(
+            f"the V1 XGBoost benchmark is CPU only (A-13); device {device!r} is not 'cpu'"
+        )
+
+
+def _reject_seed_override(params: dict[str, object]) -> None:
+    conflicting = {"random_state", "seed"} & params.keys()
+    if conflicting:
+        raise ContractViolation(
+            f"pass the model's seed via the explicit `seed` argument, not "
+            f"xgb_params={sorted(conflicting)}: a duplicate `random_state` raises a "
+            f"TypeError from XGBRegressor, and a duplicate `seed` would silently "
+            f"disagree with the seed Forecast records"
         )
 
 
@@ -111,6 +131,7 @@ class FullPoolXGBoostBenchmark:
         if xgb_params:
             params.update(xgb_params)
         _require_cpu(params)
+        _reject_seed_override(params)
 
         bound = last_label_eligible_origin(fold, horizon)
         train_positions = np.asarray(
