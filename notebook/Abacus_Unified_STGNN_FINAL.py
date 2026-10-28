@@ -3726,32 +3726,38 @@ print("4.2.5-4.3.2 on fold", T423_FOLD_ID, "at h =", T423_H, ": CPI labels", int
 # 
 # PR-14.1/A-13 require univariate SARIMA and full-pool XGBoost among the benchmark panel every arm, including the ST-GNN above, is compared against on pi^h. Both are scored here on the same 26 rolling folds this notebook already built (`t312_folds`), the same frozen target (`cpi_pi_target_frames`, PR-2.1), and the same purge/embargo geometry (purge = h, embargo = max(3, h-1)) — not a separate, looser evaluation protocol. `abacus_core.benchmarks.sarima_baseline.SARIMABenchmark` and `abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark` do the fitting; every `Forecast` they return still goes through `experiment_contracts.Forecast.__post_init__`, so an origin outside its own fold's test block or a target-object typo would raise here exactly as it would anywhere else in this notebook.
 # 
-# Neither benchmark reads anything past its own training bound. SARIMA fits on `first_disclosed` CPIAUCNS levels (`t312_fd_level`, the same fixed scoring-truth series the disclosure audit above and every pi^h target already use), and `SARIMABenchmark.fit` only ever indexes `fold.train_positions`, which sit on the near side of the purge/embargo gap; `predict()` takes no level argument at all; it reads purely off the fitted state. XGBoost's full 30-node lagged pool (PR-14.3 fixes this feature set; no Arm-1-filtered variant is built) is built from one history snapshot per fold, taken as of that fold's own last test month — the same revision-tolerant convention Task 3.1.2's shared per-fold Granger panel already uses, not a per-origin panel the way the Phase 4 encoder's dry run builds one — and training rows are further bounded by `last_label_eligible_origin`, identical to the Granger screen's own bound.
+# Both benchmarks are origin-safe by construction, not by convention. SARIMA's parameters are fit once per fold on `first_disclosed` CPIAUCNS levels up to `train_end` (the same fixed scoring-truth series the disclosure audit above and every pi^h target already use); its state is then walked forward origin by origin inside the test block, folding in only already-released history strictly before each origin and never the origin's own month, so "monthly information updates" (PR-3.3, PR-14.5) do not require a parameter re-fit. A non-converged or explosive fit raises rather than scoring silently. XGBoost's full 30-node lagged pool (PR-14.3 fixes this feature set; no Arm-1-filtered variant is built) is built from one `monthly_history_asof` snapshot **per origin month**, not one snapshot shared across a fold's whole test block — every lagged feature at a given origin reflects only what was known as of that same origin (D-044, PR-19.12), the identical `fallback=True` call every other panel in this notebook already uses, so the approved DU-001 proxy exception still applies. Training rows are further bounded by `last_label_eligible_origin`, identical to the Granger screen's own bound.
 # 
 
 # In[ ]:
 
 
 # 5.1.1-run SARIMA benchmark: fit and score on every (fold, horizon) in t312_folds
-import warnings
-
 from abacus_core.benchmarks.sarima_baseline import DEFAULT_ORDER, DEFAULT_SEASONAL_ORDER, SARIMABenchmark
-
-warnings.filterwarnings("ignore", category=UserWarning, module="statsmodels")
+from abacus_core.experiment_contracts import ContractViolation
 
 t511_grid = pd.PeriodIndex(month_ends, freq="M")
 t511_cpi_level = t312_fd_level.reindex(t511_grid).reset_index(drop=True)
+t511_known_at_by_month = t312_fd_cpi["known_at"].copy()
+t511_known_at_by_month.index = pd.PeriodIndex(t312_fd_cpi.index, freq="M")
+t511_cpi_known_at = t511_known_at_by_month.reindex(t511_grid).reset_index(drop=True)
 assert len(t511_cpi_level) == len(month_ends)
+assert len(t511_cpi_known_at) == len(month_ends)
 
 SARIMA_FORECASTS = {}
+SARIMA_FIT_FAILURES = {}
 t511_rows = []
 for t511_h in HORIZONS:
     for t511_fold_id, t511_fold in enumerate(t312_folds[t511_h]):
-        t511_model = SARIMABenchmark.fit(
-            t511_fold, t511_h, t511_cpi_level, seed=0,
-            order=DEFAULT_ORDER, seasonal_order=DEFAULT_SEASONAL_ORDER,
-        )
-        t511_forecasts = t511_model.predict()
+        try:
+            t511_model = SARIMABenchmark.fit(
+                t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
+                order=DEFAULT_ORDER, seasonal_order=DEFAULT_SEASONAL_ORDER,
+            )
+            t511_forecasts = t511_model.predict()
+        except ContractViolation as t511_error:
+            SARIMA_FIT_FAILURES[(t511_fold_id, t511_h)] = str(t511_error)
+            continue
         SARIMA_FORECASTS[(t511_fold_id, t511_h)] = t511_forecasts
         assert len(t511_forecasts) == len(t511_fold.test_positions)
         assert all(np.isfinite(f.value) for f in t511_forecasts)
@@ -3772,44 +3778,56 @@ for t511_h in HORIZONS:
         })
 
 SARIMA_SUMMARY = pd.DataFrame(t511_rows)
-assert len(SARIMA_FORECASTS) == 26 * len(HORIZONS)
+assert len(SARIMA_FORECASTS) + len(SARIMA_FIT_FAILURES) == 26 * len(HORIZONS)
 # A fold's whole test block can predate h months before the data ends (pi_summary's
-# missing_labels above), so an unscored fold is expected near the end, not a bug.
+# missing_labels above), so a scored fold with zero available labels is expected
+# near the end, not a bug; a fit failure is tracked separately, above.
 print(SARIMA_SUMMARY.groupby("h")["mae"].describe()[["count", "mean", "min", "max"]].to_string())
-print("sarima_forecasts", len(SARIMA_FORECASTS), "folds_with_no_scored_label",
-
-      int(SARIMA_SUMMARY["n_scored"].eq(0).sum()))
+print("sarima_forecasts", len(SARIMA_FORECASTS), "sarima_fit_failures", len(SARIMA_FIT_FAILURES))
+for t511_key, t511_reason in sorted(SARIMA_FIT_FAILURES.items()):
+    print("  failed fold", t511_key[0], "h", t511_key[1], ":", t511_reason)
 
 
 # ### Task 5.2.1 — Full-pool XGBoost feature table
 # 
-# One history snapshot per fold, taken as of that fold's own last test month (identical across every horizon for a given fold, since `test_start` and the 12-month test block already are, per the assertion above), then reindexed onto the full monthly grid so `build_pool_feature_table`'s lagged columns line up with `fold.month_ends` by position. Training rows are still bounded by `last_label_eligible_origin`, same as Task 3.1.2's Granger screen; the single snapshot only affects how far forward the lag-0 feature at a test row can see within its own fold, which is no further than that row's own month.
+# One `monthly_history_asof` snapshot per origin month, not one snapshot shared across a fold's whole test block. A single shared snapshot taken at a fold's last test month let later releases and revisions leak backward into earlier rows — reproduced independently during review: an origin's own lag-0 feature came back non-missing and changed when a revision disclosed months later was edited, even though nothing about that origin's own information set had changed. Here, every row at origin *t* is built from a `monthly_history_asof(..., t, ...)` call made at *t* itself (the identical `fallback=True` call every other panel in this notebook already uses, so the approved DU-001 proxy exception still applies), so lag *L* at origin *t* is month *t − L* as known at *t* — never as known at some later date. The resulting per-origin table does not depend on which fold or horizon reads it, so it is built once and reused by every `(fold, horizon)` pair below. Training rows are still bounded by `last_label_eligible_origin`, the same bound Task 3.1.2's Granger screen uses.
 # 
 
 # In[ ]:
 
 
-# 5.2.1-defs one feature table per fold, reused across every horizon
-from abacus_core.benchmarks.features import DEFAULT_LAGS, build_pool_feature_table
+# 5.2.1-defs one origin-safe history snapshot per month; reused by every fold and horizon
+from abacus_core.benchmarks.features import DEFAULT_LAGS, fourier2
 from abacus_core.benchmarks.xgboost_baseline import FullPoolXGBoostBenchmark
 
 t521_grid = pd.PeriodIndex(month_ends, freq="M")
-t521_feature_tables = {}
-for t521_fold_id in range(26):
-    assert all(
-        t312_folds[t521_h][t521_fold_id].test_positions == t312_folds[1][t521_fold_id].test_positions
-        for t521_h in HORIZONS
-    )
-    t521_base_fold = t312_folds[1][t521_fold_id]
-    t521_asof = t521_base_fold.month_ends[t521_base_fold.test_positions[-1]]
+t521_origin_z = {}
+for t521_position, t521_origin in enumerate(month_ends):
     t521_hist, _t521_flags = monthly_history_asof(
-        t311_events_by_series, t521_asof, t311_policies, t311_first_vintages, fallback=True,
+        t311_events_by_series, t521_origin, t311_policies, t311_first_vintages, fallback=True,
     )
-    t521_hist = t521_hist.loc[:t521_asof.to_period("M")]
-    t521_z = apply_arm1(represent_levels(t521_hist, t311_policies), t311_flags).reindex(t521_grid)
-    t521_feature_tables[t521_fold_id] = build_pool_feature_table(t521_z, t312_nodes, lags=DEFAULT_LAGS)
-print("feature_tables", len(t521_feature_tables), "columns", t521_feature_tables[0].shape[1])
+    t521_hist = t521_hist.loc[:t521_origin.to_period("M")]
+    t521_origin_z[t521_position] = apply_arm1(represent_levels(t521_hist, t311_policies), t311_flags)
 
+t521_rows = []
+for t521_position in range(len(month_ends)):
+    t521_wanted = [t521_grid[t521_position] - t521_lag for t521_lag in range(DEFAULT_LAGS)]
+    t521_slice = t521_origin_z[t521_position].reindex(index=t521_wanted, columns=t312_nodes)
+    t521_row = {
+        f"{t312_nodes[t521_col]}__lag{t521_lag}": t521_slice.iat[t521_lag, t521_col]
+        for t521_lag in range(DEFAULT_LAGS)
+        for t521_col in range(len(t312_nodes))
+    }
+    t521_row.update(zip(
+        ("sin_1", "cos_1", "sin_2", "cos_2"), fourier2(t521_grid[[t521_position]])[0],
+    ))
+    t521_rows.append(t521_row)
+t521_features = pd.DataFrame(t521_rows, index=t521_grid)
+
+# The leak this replaces: an origin's own lag-0 reads from a frame built as of
+# that same origin, so it is missing exactly when nothing has been released yet.
+assert pd.isna(t521_features.loc[pd.Period("2000-01", freq="M"), "CPIAUCNS__lag0"])
+print("origin_safe_features", t521_features.shape)
 
 
 # In[ ]:
@@ -3822,10 +3840,9 @@ for t522_h in HORIZONS:
     t522_target = cpi_pi_target_frames[t522_h]["target_value"]
     assert len(t522_target) == len(month_ends)
     for t522_fold_id, t522_fold in enumerate(t312_folds[t522_h]):
-        t522_features = t521_feature_tables[t522_fold_id]
-        assert len(t522_features) == len(t522_fold.month_ends)
-        t522_model = FullPoolXGBoostBenchmark.fit(t522_fold, t522_h, t522_features, t522_target, seed=0)
-        t522_forecasts = t522_model.predict(t522_features)
+        assert len(t521_features) == len(t522_fold.month_ends)
+        t522_model = FullPoolXGBoostBenchmark.fit(t522_fold, t522_h, t521_features, t522_target, seed=0)
+        t522_forecasts = t522_model.predict(t521_features)
         XGBOOST_FORECASTS[(t522_fold_id, t522_h)] = t522_forecasts
         assert len(t522_forecasts) == len(t522_fold.test_positions)
         assert all(np.isfinite(f.value) for f in t522_forecasts)
@@ -3873,6 +3890,7 @@ t5_by_horizon = (
     .sort_index()
 )
 assert set(t5_comparison["model_id"]) == {SARIMABenchmark.MODEL_ID, FullPoolXGBoostBenchmark.MODEL_ID}
-assert len(t5_comparison) == 2 * 26 * len(HORIZONS)
+# SARIMA rows are 26 * len(HORIZONS) minus whatever SARIMA_FIT_FAILURES recorded above.
+assert len(t5_comparison) == 2 * 26 * len(HORIZONS) - len(SARIMA_FIT_FAILURES)
 print(t5_by_horizon.to_string())
 
