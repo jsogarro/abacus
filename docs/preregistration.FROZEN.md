@@ -172,3 +172,118 @@ To confirm the cited commit is reachable from `main` rather than from a branch:
 ```
 git merge-base --is-ancestor 3963978a4313f4f5389a2a440c9bcb2310796d6c origin/main && echo ok
 ```
+
+---
+
+## v1.3
+
+| Field | Value |
+| --- | --- |
+| Version | 1.3 |
+| SHA-256 | `28436a0a1d329b5af515f8b0436cc27cb726c4dee399b555503e5f1d16f2988b` |
+| Commit | `d1dbe675e6151a11d63d5d8b48257c258a8e775d` |
+| Frozen at | 2026-10-29T03:11:08Z |
+| Amends | v1.2 |
+
+**Content.** Blueprint v5 Part F.2 as amended by Amendments 1, 2 and 3, all
+recorded in the amendment log at the end of `docs/preregistration.md`.
+
+**What changed from v1.2.** Amendment 3, ten items, decided by the team on the
+21 October call and by Heera Mathew in
+[#144](https://github.com/jsogarro/abacus/pull/144), with the vintage evidence
+in [#122](https://github.com/jsogarro/abacus/pull/122).
+
+1. **PR-3.2, study start.** The ≥80% pool-coverage rule cannot be satisfied
+   under any of the three defensible readings of A-5's candidate pool. The
+   study start stays 1990, coverage becomes a reported measurement rather than
+   a gate, and the ≥80% date under the harshest reading, 2014-11-25, becomes
+   the documented boundary between the proxied era and the genuine
+   point-in-time era. V-1 is discharged.
+2. **PR-4.3 and PR-19.12, masking replaced by the oldest-vintage proxy.** Under
+   DU-001 a revision-prone series whose origin precedes its first ALFRED
+   vintage falls back to its oldest available vintage instead of being masked.
+   Invariant 12 gains a carve-out confined to proxied values, which are logged
+   `vintage_proxy=True`, and five control steps are recorded, two ex ante and
+   three ex post.
+3. **PR-13.3, N = 30 left unamended, deliberately.** The N-sensitivity arm at
+   N = 20 and N = 40 is a sensitivity analysis, not a contingency ladder, so
+   the row stands and the entry records why.
+4. **V-5, two series withdrawn from FRED.** `SPGSCI` and `GOLDAMGBD228NLBM`
+   both return HTTP 400 and are dropped under A-8's mechanical rule. Neither is
+   in the 30-node set, so V1 is unaffected.
+5. **PR-7.4, PR-7.6 and §A, the node count and the Granger family.** N = 30
+   counts the CPI target among the thirty, so the family is 870 ordered pairs
+   less 10 construction-overlap pairs, giving m = 860. The earlier m ≈ 918 is
+   arithmetically impossible at N = 30 and is superseded wherever it appears.
+6. **PR-3.3, PR-18.1 and PR-18.2, quarterly re-estimation.** Re-estimation
+   moves from annual to quarterly, with origins and vintage slicing unchanged
+   at monthly. The run matrix becomes 64 quarterly test folds, 12,800 core OOS
+   fits plus 1,280 N-sensitivity fits for 14,080 in total, and the budget
+   restates to 78.2 / 117.3 / 234.7 / 469.3 GPU-hours at 20 / 30 / 60 / 120
+   seconds per fit.
+7. **PR-3.9, a real validation period.** Tuning moves off sub-windows inside
+   the 1990-1999 development sample and onto a validation period of its own,
+   2000-2009 at 120 monthly origins, under the same 120-month rolling geometry,
+   purge and embargo as the test folds. The test period is 2010-2025 at 192
+   monthly origins and is never touched by tuning or validation. PR-11.1 and
+   A-10 carried the superseded nested walk-forward mechanism and are replaced.
+   The cost is stated rather than hidden: the test period falls from 26 fold
+   years to 16 and n_eff at h = 6 from roughly 51 to roughly 31, which is
+   accepted because Amendment 1 made h = 6 the sole gating horizon and PR-15.5
+   made h = 12 descriptive.
+8. **PR-3.13 and PR-18.5, hyperparameters and the cost of tuning them.** Each
+   phase owner records the hyperparameters that phase exposes in
+   `docs/DECISIONS.md` before that phase's results are seen, and the reduced
+   validation-period matrix, what is reduced and by how much, is recorded
+   before tuning runs.
+9. **`EDGES_DIGEST`.** Item 6 invalidates the pinned hash of the 104 annual
+   (fold, horizon) graphs: quarterly re-estimation produces 256 test graphs
+   over 64 folds, built from different as-of histories. A new digest is
+   computed and pinned after the first quarterly build and D-031's rule resumes
+   against that value. The old digest is retained in the decision log.
+10. **V-7 timing.** The Arm 2 d\*/L_max determination moves from Task 1.1.4 to
+    the ablation block, before any Arm 2 run, following D-046. The data window
+    is unchanged at each series' own history up to 1999-12.
+
+v1.3 also carries consistency edits from Heera Mathew's review that are not
+amendment items: A-5's masking row, study-start row, "Why necessary" and "Why
+masking, not backfilling" paragraphs, and the V-1 gate row each gain a bracket
+naming the row that supersedes them, with original text unchanged; and the Part
+C heading is corrected to 31 candidate rows (N = 30).
+
+**Where the validation and test boundary came from.** Items 6 and 7 were
+reviewed by Heera Mathew in
+[the review of #192](https://github.com/jsogarro/abacus/pull/192#pullrequestreview-5688205937),
+which moved the split from 2000-2010 and 2011-2025 to 2000-2009 and 2010-2025,
+on the grounds that 2000 to 2010 is eleven years of validation rather than ten.
+Every figure derived from those spans moved with them: the origin and fold
+counts, the per-horizon scoreable counts and n_eff, the fits table, the budget,
+and the test-graph count in item 9. The figures above are the post-review ones.
+
+**No out-of-sample result existed at the time of this amendment.**
+
+**Not part of the amendment.** The squash commit cited above also carries two
+`AGENTS.md` repository rules agreed on the 25 October call, which are working
+conventions rather than pre-registered design: every `.py` module built outside
+the notebook is called from the notebook in the same pull request that adds it,
+and a pull-request branch is kept current by merging `main` into it, never by
+rebasing or force-pushing. They change no row of the pre-registration and are
+recorded here only because the same commit contains them.
+
+### Verify this entry
+
+```
+git show d1dbe675e6151a11d63d5d8b48257c258a8e775d:docs/preregistration.md | shasum -a 256
+```
+
+Expected output:
+
+```
+28436a0a1d329b5af515f8b0436cc27cb726c4dee399b555503e5f1d16f2988b  -
+```
+
+To confirm the cited commit is reachable from `main` rather than from a branch:
+
+```
+git merge-base --is-ancestor d1dbe675e6151a11d63d5d8b48257c258a8e775d origin/main && echo ok
+```
