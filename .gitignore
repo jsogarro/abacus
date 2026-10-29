@@ -13,11 +13,25 @@
 !/scripts/
 !/scripts/verify-local.sh
 !/scripts/run_required_suite.py
+!/scripts/code_map.py
+!/scripts/pre_push_check.py
 
 # AI coding agent instructions: AGENTS.md is canonical, these point to it.
 !/.cursor/
 !/.cursor/rules/
 !/.cursor/rules/abacus.mdc
+
+# Shared agent skills, one directory per skill (see AGENTS.md "Agent skills").
+!/.claude/
+!/.claude/skills/
+!/.claude/skills/**
+!/.claude/settings.json
+!/.claude/hooks/
+!/.claude/hooks/*.sh
+
+# Git hooks, enabled by scripts/setup.sh (core.hooksPath).
+!/.githooks/
+!/.githooks/pre-push
 
 # Pinned notebook/script environment; the dashboard image lives outside this repository.
 !/Dockerfile
@@ -91,6 +105,8 @@
 !/tests/heavy/*.py
 !/tests/tooling/
 !/tests/tooling/*.py
+!/tests/tooling_git/
+!/tests/tooling_git/*.py
 
 # Shared notebook tests only; notebook utilities and generated outputs stay local.
 !/notebook/tests/

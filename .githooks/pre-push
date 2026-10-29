@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Runs the deterministic pre-push gate (scripts/pre_push_check.py). Enabled by
+# scripts/setup.sh via `git config core.hooksPath .githooks`.
+set -euo pipefail
+if [[ "${ABACUS_SKIP_PUSH_GATE:-}" == 1 ]]; then
+    echo "pre-push: gate skipped (ABACUS_SKIP_PUSH_GATE=1). Run python3.12 scripts/pre_push_check.py and fix what it reports before review." >&2
+    exit 0
+fi
+root=$(git rev-parse --show-toplevel)
+for python in python3.13 python3.12 python3; do
+    if command -v "$python" >/dev/null 2>&1 \
+        && "$python" -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null; then
+        exec "$python" -B "$root/scripts/pre_push_check.py"
+    fi
+done
+echo "pre-push: Python 3.12 or newer is required (the repo's own minimum); install it and push again." >&2
+exit 1
