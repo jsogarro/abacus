@@ -26,10 +26,8 @@ Read this before making changes.
 
 - **Notebooks call functions, they do not define them.** Any logic a notebook
   runs lives in a `.py` module under `notebook/` or `src/abacus_core/`, and
-  the notebook imports and calls it. A module whose output a current
-  build-plan task depends on is wired into the notebook in the same PR. A
-  module that is groundwork for a later task may land uncalled, with the
-  follow-up task named in the PR description.
+  the notebook imports and calls it. Every `.py` module built outside the
+  notebook is called from the notebook in the same PR that adds it.
 
 - **Editing any `src/abacus_core/*.py` file stales the `data/derived-v5/*`
   manifests.** Every manifest embeds a `code_digest` (a SHA-256 over
