@@ -1425,7 +1425,7 @@ def assert_invariant_10(records):
 # In[ ]:
 
 
-# 3.1.1-2 demos, then the 26 as-of dates
+# 3.1.1-2 demos, then the 104 as-of dates
 import hashlib
 import json
 from pathlib import Path
