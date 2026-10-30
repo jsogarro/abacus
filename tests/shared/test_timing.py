@@ -136,17 +136,18 @@ class TimingPolicyTests(unittest.TestCase):
                 self.assertEqual(folds[1].test_positions[0], folds[0].test_positions[-1] + 1)
 
     def test_rolling_folds_reproduce_blueprint_v5_label_counts(self) -> None:
-        """A-3 / PR-3.6: 120-month span, purge h and embargo max(3, h-1) inside it, no validation."""
+        """A-3 / PR-3.6: 120-month span, purge h and embargo max(3, h-1) inside it, no
+        validation. PR-3.3: the span steps by test_months = 3, giving 104 folds."""
         index = month_ends(start="1990-01-31", periods=432)   # 1990-01 .. 2025-12
         for horizon, expected_labels in ((1, 116), (3, 114), (6, 109), (12, 97)):
             with self.subTest(horizon=horizon):
                 declared = timing.TimingPolicy(
                     mode="rolling", rolling_window_years=10, validation_months=0,
-                    test_months=12, embargo_months=max(3, horizon - 1),
+                    test_months=3, embargo_months=max(3, horizon - 1),
                     purge_months=horizon, rolling_status="verified",
                 )
                 folds = timing.build_monthly_folds(index, declared, n_folds=None, min_train_months=1)
-                self.assertEqual(len(folds), 26)
+                self.assertEqual(len(folds), 104)
                 first = folds[0]
                 self.assertEqual(len(first.train_positions), expected_labels)
                 self.assertEqual(len(first.purge_positions), horizon)
@@ -156,10 +157,10 @@ class TimingPolicyTests(unittest.TestCase):
                 )
                 self.assertEqual(first.validation_positions, ())
                 self.assertEqual(first.test_origins[0], pd.Timestamp("2000-01-31"))
-                self.assertEqual(len(first.test_positions), 12)
+                self.assertEqual(len(first.test_positions), 3)
                 self.assertEqual(folds[-1].test_origins[-1], pd.Timestamp("2025-12-31"))
                 for earlier, later in zip(folds, folds[1:]):
-                    self.assertEqual(later.train_positions[0] - earlier.train_positions[0], 12)
+                    self.assertEqual(later.train_positions[0] - earlier.train_positions[0], 3)
                     self.assertEqual(later.test_positions[0], earlier.test_positions[-1] + 1)
 
     def test_purge_months_is_declared_nonnegative_and_part_of_identity(self) -> None:

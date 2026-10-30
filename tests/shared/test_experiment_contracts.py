@@ -34,7 +34,7 @@ BLUEPRINT_LABELS = {1: 116, 3: 114, 6: 109, 12: 97}
 def blueprint_folds(horizon: int) -> tuple[timing.FoldWindow, ...]:
     """Real folds from the fold builder at the blueprint's per-horizon config.
 
-    PR-3.1 window, PR-3.3 annual re-estimation, PR-3.4 purge, PR-3.5 embargo,
+    PR-3.1 window, PR-3.3 quarterly re-estimation, PR-3.4 purge, PR-3.5 embargo,
     PR-3.8 no in-fold validation block, over the study period of PR-3.2.
     """
     months = pd.date_range("1990-01-31", "2025-12-31", freq="ME")
@@ -42,7 +42,7 @@ def blueprint_folds(horizon: int) -> tuple[timing.FoldWindow, ...]:
         mode="rolling",
         rolling_window_years=10,
         validation_months=0,
-        test_months=12,
+        test_months=3,
         embargo_months=max(3, horizon - 1),
         purge_months=horizon,
         rolling_status="verified",
@@ -151,7 +151,7 @@ class BlueprintFoldTests(unittest.TestCase):
         for horizon, expected in BLUEPRINT_LABELS.items():
             with self.subTest(horizon=horizon):
                 folds = blueprint_folds(horizon)
-                self.assertEqual(len(folds), 26)
+                self.assertEqual(len(folds), 104)
                 self.assertEqual(len(folds[0].train_positions), expected)
                 self.assertEqual(folds[0].test_start, pd.Timestamp("2000-01-31"))
                 self.assertEqual(len(folds[0].validation_positions), 0)
