@@ -355,10 +355,13 @@ benchmark is written against the annual cadence.
 
 Spot-checked against `origin/main` d1dbe67. Sections 3 and 4 confirmed at the
 lines cited for `timing.py:507/540`, `TEST_MONTHS`, `FOLD_ASOF`, the 26-fold
-asserts and `EDGES_DIGEST`. Three locations the sweep missed:
+asserts and `EDGES_DIGEST`. Four locations the sweep missed. The first
+three came from the chat review; the fourth came from the timing build on
+2026-10-30, where it was the only thing that failed a full quarterly run.
 
 | file:line | current | required | spec row | status |
 | :-- | :-- | :-- | :-- | :-- |
 | `tests/shared/_walkforward.py:9` | docstring "Annual re-estimation means each fold is a fresh fit" | "Quarterly re-estimation"; the state-leak reasoning is unchanged | PR-3.3 | verified |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:1349` (markdown) | "116/114/109/97 labels per fold at h=1/3/6/12, 26 folds" | 104 folds (40 validation, 64 test) | PR-18.1 | verified |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:1936` | `t312_bad_fold` test block hard-coded `+ 12` | `+ TEST_MONTHS`, or leave: it is a negative fixture for the purge check and its length does not affect what it tests | none | inferred |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:3355` (`.ipynb:3580`) | `edge_cache_get(EDGE_CACHE, 99, 6)` inside a `try`, asserting it raises `KeyError` | use `len(FOLD_ASOF)` as the fold id. Fold 99 is out of range at 26 folds and in range at 104, so the lookup succeeds and `assert t341_cache_raised` fails | PR-3.3 | verified |
