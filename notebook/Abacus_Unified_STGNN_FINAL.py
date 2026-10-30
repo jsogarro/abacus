@@ -1346,7 +1346,7 @@ embargo_audit
 
 # ## Step 2.1 outcomes
 # 
-# - **Rolling-origin generator:** both 5-year and 10-year policies now declare PR-3.4/PR-3.5's per-horizon purge (`h`) and embargo (`max(3, h-1)`) with no in-fold validation block (PR-3.8). `rolling_status` stays `"pending"` for both: no grantor in this repo has performed the fitted-consumer membership audit the `timing` module docstring requires, so `build_monthly_folds` raises `RollingUnavailableError` for every rolling policy above rather than the notebook self-declaring `"verified"`. `tests/shared/test_timing.py::test_rolling_folds_reproduce_blueprint_v5_label_counts` is the reference for what a verified 10-year policy produces (116/114/109/97 labels per fold at h=1/3/6/12, 26 folds).
+# - **Rolling-origin generator:** both 5-year and 10-year policies now declare PR-3.4/PR-3.5's per-horizon purge (`h`) and embargo (`max(3, h-1)`) with no in-fold validation block (PR-3.8). `rolling_status` stays `"pending"` for both: no grantor in this repo has performed the fitted-consumer membership audit the `timing` module docstring requires, so `build_monthly_folds` raises `RollingUnavailableError` for every rolling policy above rather than the notebook self-declaring `"verified"`. `tests/shared/test_timing.py::test_rolling_folds_reproduce_blueprint_v5_label_counts` is the reference for what a verified 10-year policy produces (116/114/109/97 labels per fold at h=1/3/6/12, 104 folds, 40 validation and 64 test).
 # - **Purging:** `CPIAUCNS` target intervals and release dates are constructed from `master_events.csv`. The label-interval purge audit (Task 2.1.2) is scoped to h=1, the one horizon whose targets don't overlap by construction; all 4 expanding folds pass with zero unavailable/late labels and zero overlapping training labels, and a deliberate leak is included to prove the verdict is falsifiable.
 # - **Embargoing:** the fold-position contract audit (Task 2.1.3) now runs `assert_embargo_sufficient` and `assert_purge_matches_horizon` at every horizon in `CPI_HORIZONS`, against every fold set actually built (expanding folds here; rolling folds only once a policy is verified). A synthetic fold with a deliberately short embargo is included and correctly fails.
 # 
@@ -1514,8 +1514,11 @@ t311_events_by_series = {
 
 t311_month_ends = set(pd.date_range("1990-01-31", "2025-12-31", freq="ME"))
 assert len(t311_month_ends) == 432
-FOLD_ASOF = [pd.Timestamp(f"{year}-01-31") for year in range(2000, 2026)]
-assert len(FOLD_ASOF) == 26
+FOLD_ASOF = [
+    pd.Timestamp(f"{year}-{month:02d}-01") + pd.offsets.MonthEnd(0)
+    for year in range(2000, 2026) for month in (1, 4, 7, 10)
+]
+assert len(FOLD_ASOF) == 104
 assert all(day in t311_month_ends for day in FOLD_ASOF)
 
 records = []
@@ -1546,7 +1549,7 @@ for t311_fold_id, t311_asof in enumerate(FOLD_ASOF, start=1):
 
 assert_invariant_10(records)
 assert len({record["flags_digest"] for record in records}) == 1
-assert len(records) == 26 * 4
+assert len(records) == 104 * 4
 
 first_fold = records[0]
 leading = {}
@@ -1597,7 +1600,7 @@ BH_Q = 0.05
 HORIZONS = (1, 3, 6, 12)
 MIN_DF_RESID = 30
 ROLLING_SPAN_MONTHS = 120
-TEST_MONTHS = 12
+TEST_MONTHS = 3
 ORIGIN_STEP_MONTHS = 1
 FIXEDB_DRAWS = 200_000
 FIXEDB_CHUNK = 10_000
@@ -1910,20 +1913,20 @@ assert t311_flags is not None
 assert t311_policies is not None
 assert t311_first_vintages is not None
 assert t311_events_by_series is not None
-assert len(FOLD_ASOF) == 26
+assert len(FOLD_ASOF) == 104
 assert len(month_ends) == 432
 assert set(cpi_pi_target_frames) >= set(HORIZONS)
 
 t312_folds = {h: rolling_folds_for_horizon(month_ends, h) for h in HORIZONS}
 t312_train_counts = {1: 116, 3: 114, 6: 109, 12: 97}
 for t312_h, t312_fold_list in t312_folds.items():
-    assert len(t312_fold_list) == 26
+    assert len(t312_fold_list) == 104
     for t312_fold in t312_fold_list:
         assert len(t312_fold.train_positions) == t312_train_counts[t312_h]
         assert t312_fold.test_start == FOLD_ASOF[t312_fold.fold_id]
         assert_purge_matches_horizon(t312_fold, t312_h)
         assert_embargo_sufficient(t312_fold, t312_h)
-    assert t312_fold_list[25].test_end == pd.Timestamp("2025-12-31")
+    assert t312_fold_list[103].test_end == pd.Timestamp("2025-12-31")
 
 t312_bad_h = 6
 t312_bad_purge = t312_bad_h - 1
@@ -1933,7 +1936,7 @@ t312_bad_gap = t312_bad_purge + t312_bad_embargo
 t312_bad_fold = FoldWindow(
     train_positions=tuple(range(t312_bad_end - 80, t312_bad_end)),
     validation_positions=(),
-    test_positions=tuple(range(t312_bad_end + t312_bad_gap, t312_bad_end + t312_bad_gap + 12)),
+    test_positions=tuple(range(t312_bad_end + t312_bad_gap, t312_bad_end + t312_bad_gap + TEST_MONTHS)),
     purge_positions=tuple(range(t312_bad_end, t312_bad_end + t312_bad_purge)),
     embargo_positions=tuple(range(t312_bad_end + t312_bad_purge, t312_bad_end + t312_bad_gap)),
     month_ends=tuple(pd.Timestamp(value) for value in month_ends),
@@ -2150,7 +2153,7 @@ def t312_cpi_formula(levels, origin, h):
     return (1200.0 / h) * (np.log(end) - np.log(start))
 
 
-for t312_fold_id in range(26):
+for t312_fold_id in range(len(FOLD_ASOF)):
     t312_asof = t312_folds[1][t312_fold_id].test_start
     assert all(t312_folds[t312_h][t312_fold_id].test_start == t312_asof for t312_h in HORIZONS)
     t312_hist, t312_flags = monthly_history_asof(
@@ -2226,7 +2229,7 @@ print(
 )
 
 # t312-real-families
-for t312_fold_id in range(26):
+for t312_fold_id in range(len(FOLD_ASOF)):
     for t312_h in HORIZONS:
         GRANGER_RESULTS[(t312_fold_id, t312_h)] = run_granger_family(
             t312_d_by_fold[t312_fold_id], t312_z_by_fold[t312_fold_id],
@@ -2234,7 +2237,7 @@ for t312_fold_id in range(26):
             t312_nodes, t312_overlap, FIXEDB_REF,
         )
 
-assert len(GRANGER_RESULTS) == 104
+assert len(GRANGER_RESULTS) == 416
 for (t312_fold_id, t312_h), t312_table in GRANGER_RESULTS.items():
     assert len(t312_table) == 870
     assert int((t312_table["status"] == "overlap").sum()) == 10
@@ -2549,7 +2552,7 @@ for t313_fold_id, t313_h in sorted(GRANGER_RESULTS):
         f"n_by {t313_rec['n_by']} n_bh_F {t313_rec['n_bh_F']}"
     )
 print("t313_zero_bh", t313_zero_bh)
-assert len(RAW_EDGES) == 104
+assert len(RAW_EDGES) == 416
 print("t313_real_ok")
 
 
@@ -2871,8 +2874,8 @@ for t342_fold_id, t342_h in sorted(FINAL_EDGES):
     ))
 t342_diagnostics = diagnostics_table(t342_rows)
 t342_findings = expectation_findings(t342_diagnostics)
-assert len(FINAL_EDGES) == 104
-assert len(t342_diagnostics) == 104
+assert len(FINAL_EDGES) == 416
+assert len(t342_diagnostics) == 416
 assert t342_diagnostics.loc[t342_diagnostics["fold_id"].eq(0), "jaccard"].isna().all()
 print(t342_diagnostics.to_string(index=False))
 print(t342_findings.to_string(index=False))
@@ -3250,7 +3253,7 @@ assert t341_overlap_raised
 print("t341_invariants_ok")
 
 # t341-leak
-for t341_fold_id in range(26):
+for t341_fold_id in range(len(FOLD_ASOF)):
     t341_asof = t312_folds[1][t341_fold_id].test_start
     t341_hist, t341_flags = monthly_history_asof(
         t311_events_by_series, t341_asof, t311_policies, t311_first_vintages, fallback=True,
@@ -3296,7 +3299,7 @@ print("t341_leak_ok")
 
 # t341-determinism
 t341_second = {}
-for t341_fold_id in range(26):
+for t341_fold_id in range(len(FOLD_ASOF)):
     t341_again = build_fold_graphs(t311_events_by_series, t341_fold_id, t312_folds)
     for t341_h, t341_item in t341_again.items():
         t341_second[(t341_fold_id, t341_h)] = (t341_item["edgeset"], t341_item["record"])
@@ -3309,8 +3312,8 @@ if t341_digest != t341_second_digest:
 EDGES_DIGEST = "4b5c3d93af1fd00c9cae78e8ce8dc8d25b5d3c6803ccea269d6a35d0cca0e072"
 assert edges_digest(FINAL_EDGES) == EDGES_DIGEST
 for t341_h in HORIZONS:
-    t341_counts = [len(FINAL_EDGES[(t341_fold_id, t341_h)][0].edges) for t341_fold_id in range(26)]
-    t341_fallbacks = sum(bool(FINAL_EDGES[(t341_fold_id, t341_h)][1]["fallback"]) for t341_fold_id in range(26))
+    t341_counts = [len(FINAL_EDGES[(t341_fold_id, t341_h)][0].edges) for t341_fold_id in range(len(FOLD_ASOF))]
+    t341_fallbacks = sum(bool(FINAL_EDGES[(t341_fold_id, t341_h)][1]["fallback"]) for t341_fold_id in range(len(FOLD_ASOF)))
     print(
         f"t341_summary h {t341_h} edges {min(t341_counts)} {max(t341_counts)} "
         f"fallbacks {t341_fallbacks}"
@@ -3346,13 +3349,13 @@ print("t341_determinism_ok")
 EDGE_CACHE = build_edge_cache(t312_folds, FINAL_EDGES, GRANGER_RESULTS, t312_overlap, t312_nodes)
 t341_coverage = edge_cache_coverage(EDGE_CACHE)
 print(t341_coverage.to_string(index=False))
-assert len(t341_coverage) == 104
+assert len(t341_coverage) == 416
 assert set(t341_coverage["N"]) == {30}
 assert set(t341_coverage["arm"]) == {"arm1"}
 assert set(t341_coverage["h"]) == set(HORIZONS)
 t341_cache_raised = False
 try:
-    edge_cache_get(EDGE_CACHE, 99, 6)
+    edge_cache_get(EDGE_CACHE, len(FOLD_ASOF), 6)
 except KeyError:
     t341_cache_raised = True
 assert t341_cache_raised
@@ -3413,7 +3416,7 @@ def edge_index_digest(store):
 # 4.1.3-run build and check every cached graph
 EDGE_INDEX = build_edge_index_store(EDGE_CACHE, t312_nodes)
 assert len(EDGE_INDEX) == len(EDGE_CACHE)
-assert sum(key.arm == "arm1" for key in EDGE_INDEX) == 104            # Arm 1: 26 folds x 4 horizons
+assert sum(key.arm == "arm1" for key in EDGE_INDEX) == 416            # Arm 1: 104 folds x 4 horizons
 assert len(t312_overlap) == 5
 
 t413_overlap = {tuple(sorted(pair)) for pair in t312_overlap}
