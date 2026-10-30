@@ -3729,31 +3729,91 @@ print("4.2.5-4.3.2 on fold", T423_FOLD_ID, "at h =", T423_H, ": CPI labels", int
 
 # 5.1.1 Atkeson–Ohanian benchmark
 
-def ao_inflation_target(series, horizon_m):
-    log_p = np.log(series.astype(float))
-    shifted = log_p.shift(-horizon_m)
-    return (1200.0 / horizon_m) * (shifted - log_p)
+def published_trailing_forecast(target_frames, origins, window_m):
+    """Repeat the latest published window_m-month inflation label.
 
-def ao_benchmark_forecast(series, horizon_m, window_m=12):
-    log_p = np.log(series.astype(float))
-    one_step = 1200.0 * log_p.diff(1)
-    return one_step.rolling(window=window_m, min_periods=window_m).mean()
+    Uses calendar months and publication dates, following D-043.
+    """
+    history = target_frames[window_m].copy()
+    history["origin"] = pd.to_datetime(history["origin"])
+    history["target_known_at"] = pd.to_datetime(
+        history["target_known_at"]
+    )
+    history = history.sort_values("origin")
 
-horizon_m = 12
+    if history["origin"].duplicated().any():
+        raise ValueError("Duplicate origins in CPI target history")
 
-cpi_series = master_features_df["CPIAUCNS__level__value"].dropna()
+    values = history["target_value"].to_numpy(dtype=float)
+    history_months = history["origin"].dt.to_period("M")
+    rows = []
 
-ao_target = ao_inflation_target(cpi_series, horizon_m)
-ao_forecast = ao_benchmark_forecast(cpi_series, horizon_m)
+    for origin in pd.DatetimeIndex(origins):
+        eligible = (
+            np.isfinite(values)
+            & (history_months <= origin.to_period("M") - window_m)
+            & (history["target_known_at"] <= origin)
+        )
 
-ao_df = pd.DataFrame({
-    "origin": master_features_df.loc[cpi_series.index, "origin"],
-    "ao_target_h12": ao_target,
-    "ao_forecast_h12": ao_forecast,
-}).dropna()
+        available = history.loc[eligible]
+        if available.empty:
+            rows.append((np.nan, pd.NaT, pd.NaT))
+        else:
+            source = available.iloc[-1]
+            rows.append((
+                float(source["target_value"]),
+                source["origin"],
+                source["target_known_at"],
+            ))
 
-print("Atkeson–Ohanian benchmark (h=12)")
-print("Rows:", len(ao_df))
+    return pd.DataFrame(
+        rows,
+        columns=["forecast", "source_origin", "source_known_at"],
+    )
+
+
+ao_frames = {}
+
+for horizon_m in (1, 3, 6, 12):
+    frame = cpi_pi_target_frames[horizon_m].copy()
+
+    # AO always uses a trailing 12-month window, at every horizon.
+    prediction = published_trailing_forecast(
+        cpi_pi_target_frames,
+        frame["origin"],
+        window_m=12,
+    )
+
+    # Assign positionally to preserve the target frame's index.
+    frame["ao_forecast"] = prediction["forecast"].to_numpy()
+    frame["ao_source_origin"] = prediction["source_origin"].to_numpy()
+    frame["ao_source_known_at"] = (
+        prediction["source_known_at"].to_numpy()
+    )
+
+    published = frame["ao_forecast"].notna()
+    assert (
+        frame.loc[published, "ao_source_known_at"]
+        <= pd.to_datetime(frame.loc[published, "origin"])
+    ).all()
+
+    pd.testing.assert_series_equal(
+        frame["target_value"],
+        cpi_pi_target_frames[horizon_m]["target_value"],
+    )
+
+    ao_frames[horizon_m] = frame
+
+ao_df = ao_frames[12].rename(columns={
+    "target_value": "ao_target_h12",
+    "ao_forecast": "ao_forecast_h12",
+})
+
+print("Atkeson–Ohanian benchmark: all four horizons")
+print("Origins retained:", len(ao_df))
+print("Available h=12 forecasts:",
+      ao_df["ao_forecast_h12"].notna().sum())
+
 ao_df.head()
 
 
@@ -3762,26 +3822,117 @@ ao_df.head()
 
 # 5.1.2 Seasonal-naive benchmark
 
-def seasonal_naive_forecast(series):
-    log_p = np.log(series.astype(float))
-    return (1200.0 / 12.0) * (log_p.shift(12) - log_p)
+def seasonal_naive_forecasts(target_frame, ao_anchor):
+    """Repeat the prior-year window relative to published CPI history.
 
-horizon_m = 12
+    Timing convention:
+    Let r be the latest published CPI reference month at the origin.
+    Forecast using inflation over r-12 through r-12+h.
+    At h=12 this is the same published trailing window as AO.
+    """
+    history = target_frame.copy()
+    history["origin"] = pd.to_datetime(history["origin"])
+    history["target_known_at"] = pd.to_datetime(
+        history["target_known_at"]
+    )
+    history["source_month"] = history["origin"].dt.to_period("M")
 
-cpi_series = master_features_df["CPIAUCNS__level__value"].dropna()
+    if history["source_month"].duplicated().any():
+        raise ValueError("Duplicate source months in target frame")
 
-seasonal_target = ao_inflation_target(cpi_series, horizon_m)
-seasonal_forecast = seasonal_naive_forecast(cpi_series)
+    history = history.set_index("source_month")
 
-seasonal_df = pd.DataFrame({
-    "origin": master_features_df.loc[cpi_series.index, "origin"],
-    "seasonal_target_h12": seasonal_target,
-    "seasonal_forecast_h12": seasonal_forecast,
-}).dropna()
+    anchor = ao_anchor.copy()
+    anchor["origin"] = pd.to_datetime(anchor["origin"])
 
-print("Seasonal-naive benchmark (h=12)")
-print("Rows:", len(seasonal_df))
-seasonal_df.head()
+    if anchor["origin"].duplicated().any():
+        raise ValueError("Duplicate AO anchor origins")
+
+    anchor = anchor.set_index("origin")
+    rows = []
+
+    for origin in pd.DatetimeIndex(target_frame["origin"]):
+        forecast = np.nan
+        source_origin = pd.NaT
+        source_known_at = pd.NaT
+
+        # AO's source origin is r-12.
+        source_date = anchor.loc[origin, "ao_source_origin"]
+
+        if pd.notna(source_date):
+            source_month = pd.Timestamp(source_date).to_period("M")
+
+            if source_month in history.index:
+                source = history.loc[source_month]
+
+                if (
+                    np.isfinite(float(source["target_value"]))
+                    and pd.notna(source["target_known_at"])
+                    and source["target_known_at"] <= origin
+                ):
+                    forecast = float(source["target_value"])
+                    source_origin = source["origin"]
+                    source_known_at = source["target_known_at"]
+
+        rows.append((forecast, source_origin, source_known_at))
+
+    return pd.DataFrame(
+        rows,
+        columns=["forecast", "source_origin", "source_known_at"],
+    )
+
+
+seasonal_frames = {}
+
+for horizon_m in (1, 3, 6, 12):
+    frame = cpi_pi_target_frames[horizon_m].copy()
+    prediction = seasonal_naive_forecasts(
+        frame, ao_frames[12]
+    )
+
+    frame["seasonal_forecast"] = prediction["forecast"].to_numpy()
+    frame["seasonal_source_origin"] = (
+        prediction["source_origin"].to_numpy()
+    )
+    frame["seasonal_source_known_at"] = (
+        prediction["source_known_at"].to_numpy()
+    )
+
+    published = frame["seasonal_forecast"].notna()
+    assert published.any(), (
+        f"No seasonal forecasts at h={horizon_m}"
+    )
+    assert (
+        frame.loc[published, "seasonal_source_known_at"]
+        <= pd.to_datetime(frame.loc[published, "origin"])
+    ).all()
+
+    pd.testing.assert_series_equal(
+        frame["target_value"],
+        cpi_pi_target_frames[horizon_m]["target_value"],
+    )
+
+    seasonal_frames[horizon_m] = frame
+
+np.testing.assert_allclose(
+    seasonal_frames[12]["seasonal_forecast"].to_numpy(),
+    ao_frames[12]["ao_forecast"].to_numpy(),
+    equal_nan=True,
+)
+
+seasonal_df = seasonal_frames[12].rename(columns={
+    "target_value": "seasonal_target_h12",
+    "seasonal_forecast": "seasonal_forecast_h12",
+})
+
+print("Seasonal-naive: published-reference-month convention")
+for horizon_m, frame in seasonal_frames.items():
+    print(
+        f"h={horizon_m}: "
+        f"{frame['seasonal_forecast'].notna().sum()} forecasts"
+    )
+
+print("PASS: h=12 matches AO, including missingness")
 
 
 # In[ ]:
@@ -3789,110 +3940,433 @@ seasonal_df.head()
 
 # 5.1.3 Gasoline–oil bridge regression
 
-def bridge_regression_oil_to_gas(oil_hist, gas_hist, month_index):
+BRIDGE_AR_LAGS = (0, 1, 2)
+BRIDGE_MARKET_TRANSFORM = "level"
 
-    common = month_index.intersection(oil_hist.index).intersection(gas_hist.index)
 
-    y = gas_hist.loc[common].iloc[:, 0].astype(float)
-    x = oil_hist.loc[common].iloc[:, 0].astype(float)
+def bridge_origin_design(origin, ar_lags, market_transform):
+    """Build predictors from the history available at this origin."""
+    if market_transform != "level":
+        raise ValueError("This bridge specification uses market levels")
 
-    X = sm.add_constant(x)
-
-    model = sm.OLS(y, X, missing="drop").fit()
-
-    pred = model.predict(
-        sm.add_constant(
-            oil_hist.loc[month_index].iloc[:, 0].astype(float)
+    if (
+        not ar_lags
+        or len(set(ar_lags)) != len(ar_lags)
+        or any(
+            not isinstance(lag, int) or lag < 0
+            for lag in ar_lags
         )
+    ):
+        raise ValueError(
+            "AR lags must be distinct nonnegative integers"
+        )
+
+    origin = pd.Timestamp(origin)
+    origin_month = origin.to_period("M")
+    series_ids = ("CPIAUCNS", "GASREGW", "DCOILWTICO")
+
+    history, flags = monthly_history_asof(
+        {
+            sid: t311_events_by_series[sid]
+            for sid in series_ids
+        },
+        origin,
+        t311_policies,
+        t311_first_vintages,
+        fallback=True,
     )
 
-    return pd.Series(
-        pred,
-        index=month_index,
-        name="gas_bridge_from_oil"
+    # Follow the notebook's disclosed DU-001 proxy convention.
+    proxy_used = (
+        bool(
+            flags["vintage_proxy"]
+            .astype("boolean")
+            .fillna(False)
+            .any()
+        )
+        if len(flags) else False
     )
 
-oil_series_id = "DCOILWTICO"
-gas_series_id = "GASREGW"
+    history = history.loc[:origin_month]
+    row = {"constant": 1.0}
 
-asof_bridge = pd.Timestamp("2020-12-31")
+    if history.empty:
+        for lag in ar_lags:
+            row[f"cpi_change_lag_{lag}"] = np.nan
 
-bridge_hist, bridge_flags = monthly_history_asof(
+        row["GASREGW"] = np.nan
+        row["DCOILWTICO"] = np.nan
+
+        return row, proxy_used
+
+    # Preserve missing calendar months before differencing.
+    monthly_grid = pd.period_range(
+        history.index.min(),
+        origin_month,
+        freq="M",
+    )
+    history = history.reindex(monthly_grid)
+
+    cpi = history["CPIAUCNS"].astype(float)
+
+    if (cpi.dropna() <= 0).any():
+        raise ValueError("CPI levels must be positive")
+
+    monthly_inflation = 1200.0 * np.log(cpi).diff()
+    available_cpi = cpi.dropna()
+
+    if available_cpi.empty:
+        for lag in ar_lags:
+            row[f"cpi_change_lag_{lag}"] = np.nan
+    else:
+        latest_reference_month = available_cpi.index[-1]
+
+        for lag in ar_lags:
+            row[f"cpi_change_lag_{lag}"] = (
+                monthly_inflation.get(
+                    latest_reference_month - lag,
+                    np.nan,
+                )
+            )
+
+    # The history helper already applies each series' publication lag.
+    # Request the permitted reference month, not the current month.
+    # Missing values in that reference month remain missing.
+    for sid in ("GASREGW", "DCOILWTICO"):
+        permitted_month = (
+            origin_month - int(t311_policies[sid]["L_s"])
+        )
+
+        row[sid] = float(
+            history[sid].get(permitted_month, np.nan)
+        )
+
+    return row, proxy_used
+
+
+def bridge_benchmark(
+    target_frames,
+    folds_by_horizon,
+    ar_lags,
+    market_transform,
+):
+    """Fit training-only OLS models and predict held-out origins."""
+    output = {}
+    design_cache = {}
+    proxy_cache = {}
+
+    for horizon_m in (1, 3, 6, 12):
+        target = target_frames[horizon_m].copy()
+        target["origin"] = pd.to_datetime(target["origin"])
+
+        if target["origin"].duplicated().any():
+            raise ValueError("Duplicate target origins")
+
+        target = target.set_index("origin")
+        records = []
+
+        for fold in folds_by_horizon[horizon_m]:
+            grid = pd.DatetimeIndex(fold.month_ends)
+
+            train_origins = grid[
+                list(fold.train_positions)
+            ]
+            test_origins = grid[
+                list(fold.test_positions)
+            ]
+
+            bound = last_label_eligible_origin(
+                fold, horizon_m
+            )
+            train_origins = train_origins[
+                train_origins <= bound
+            ]
+
+            assert (
+                len(train_origins.intersection(test_origins))
+                == 0
+            )
+
+            for origin in train_origins.union(test_origins):
+                if origin not in design_cache:
+                    predictors, proxy_used = (
+                        bridge_origin_design(
+                            origin,
+                            ar_lags,
+                            market_transform,
+                        )
+                    )
+
+                    design_cache[origin] = predictors
+                    proxy_cache[origin] = proxy_used
+
+            train_x = pd.DataFrame(
+                [
+                    design_cache[origin]
+                    for origin in train_origins
+                ],
+                index=train_origins,
+            )
+            train_y = target.reindex(train_origins)
+
+            eligible = (
+                np.isfinite(
+                    train_x.to_numpy(dtype=float)
+                ).all(axis=1)
+                & np.isfinite(
+                    train_y["target_value"].to_numpy(
+                        dtype=float
+                    )
+                )
+                & (
+                    pd.to_datetime(
+                        train_y["target_known_at"]
+                    )
+                    <= fold.test_start
+                ).to_numpy()
+                & (
+                    pd.to_datetime(
+                        train_y["target_period_end"]
+                    )
+                    <= fold.train_end
+                ).to_numpy()
+            )
+
+            x = train_x.loc[eligible].to_numpy(
+                dtype=float
+            )
+            y = train_y.loc[
+                eligible, "target_value"
+            ].to_numpy(dtype=float)
+
+            enough_rows = len(y) > train_x.shape[1]
+
+            full_rank = (
+                enough_rows
+                and np.linalg.matrix_rank(x)
+                == train_x.shape[1]
+            )
+
+            coefficients = (
+                np.linalg.lstsq(x, y, rcond=None)[0]
+                if full_rank else None
+            )
+
+            training_proxy_rows = sum(
+                proxy_cache[origin]
+                for origin in train_x.index[eligible]
+            )
+
+            for origin in test_origins:
+                predictors = np.array(
+                    [
+                        design_cache[origin][column]
+                        for column in train_x.columns
+                    ],
+                    dtype=float,
+                )
+
+                forecast = np.nan
+                status = "insufficient_training"
+
+                if enough_rows and not full_rank:
+                    status = "rank_deficient_training"
+
+                elif full_rank:
+                    status = "missing_predictors"
+
+                    if np.isfinite(predictors).all():
+                        forecast = float(
+                            predictors @ coefficients
+                        )
+                        status = "predicted"
+
+                records.append({
+                    "fold_id": fold.fold_id,
+                    "horizon_m": horizon_m,
+                    "origin": origin,
+                    "target_value": target.loc[
+                        origin, "target_value"
+                    ],
+                    "bridge_forecast": forecast,
+                    "training_rows": len(y),
+                    "training_proxy_rows": (
+                        training_proxy_rows
+                    ),
+                    "predictor_proxy_used": (
+                        proxy_cache[origin]
+                    ),
+                    "status": status,
+                })
+
+        output[horizon_m] = pd.DataFrame(records)
+
+    return output
+
+
+bridge_frames = bridge_benchmark(
+    cpi_pi_target_frames,
+    t312_folds,
+    ar_lags=BRIDGE_AR_LAGS,
+    market_transform=BRIDGE_MARKET_TRANSFORM,
+)
+
+bridge_summary = pd.DataFrame([
     {
-        oil_series_id: events_by_series[oil_series_id],
-        gas_series_id: events_by_series[gas_series_id],
-    },
-    asof_bridge,
-    policies,
-    first_vintages,
-    fallback=False,
-)
+        "horizon_m": horizon_m,
+        "test_origins": len(frame),
+        "forecasts": int(
+            frame["bridge_forecast"].notna().sum()
+        ),
+        "scoreable": int(
+            (
+                frame["bridge_forecast"].notna()
+                & frame["target_value"].notna()
+            ).sum()
+        ),
+        "missing_predictors": int(
+            frame["status"].eq(
+                "missing_predictors"
+            ).sum()
+        ),
+        "training_failures": int(
+            frame["status"].isin([
+                "insufficient_training",
+                "rank_deficient_training",
+            ]).sum()
+        ),
+    }
+    for horizon_m, frame in bridge_frames.items()
+])
 
-month_index = bridge_hist.index
+print("Gasoline–oil bridge: proposed levels specification")
+print(bridge_summary.to_string(index=False))
 
-oil_monthly = bridge_hist[[oil_series_id]]
-gas_monthly = bridge_hist[[gas_series_id]]
-
-gas_bridge = bridge_regression_oil_to_gas(
-    oil_monthly,
-    gas_monthly,
-    month_index,
-)
-
-print("Gasoline–oil bridge regression")
-print("Months:", len(gas_bridge))
-gas_bridge.head()
+bridge_frames[12].head()
 
 
 # In[ ]:
 
 
-# 5.1.4 Matched-horizon random-walk benchmark
+# 5.1.4 Matched-horizon random walk and MASE denominator
 
-def rw_inflation_target(series, horizon_m):
-    return ao_inflation_target(series, horizon_m)
+def mase_denominator_rw(frame, fold, horizon_m):
+    """Mean RW absolute error on eligible training origins only."""
+    origins = pd.DatetimeIndex(frame["origin"])
+    grid = pd.DatetimeIndex(fold.month_ends)
+    train_origins = grid[list(fold.train_positions)]
+    bound = last_label_eligible_origin(fold, horizon_m)
 
-def mase_denominator_rw(series, horizon_m):
+    target = frame["target_value"].to_numpy(dtype=float)
+    forecast = frame["rw_forecast"].to_numpy(dtype=float)
 
-    pi_h = ao_inflation_target(series, horizon_m)
-
-    rw_pi_h = pd.Series(
-        0.0,
-        index=pi_h.index
+    eligible = (
+        origins.isin(train_origins)
+        & (origins <= bound)
+        & np.isfinite(target)
+        & np.isfinite(forecast)
+        & (
+            pd.to_datetime(frame["target_known_at"])
+            <= fold.test_start
+        ).to_numpy()
+        & (
+            pd.to_datetime(frame["target_period_end"])
+            <= fold.train_end
+        ).to_numpy()
     )
 
-    return float(
-        (pi_h - rw_pi_h).abs().mean()
+    errors = np.abs(target[eligible] - forecast[eligible])
+
+    if len(errors) == 0:
+        raise ValueError(
+            f"No eligible RW errors: fold {fold.fold_id}, "
+            f"h={horizon_m}"
+        )
+
+    scale = float(errors.mean())
+
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError(
+            f"Invalid MASE scale: fold {fold.fold_id}, "
+            f"h={horizon_m}"
+        )
+
+    return scale, int(eligible.sum())
+
+
+rw_frames = {}
+mase_rows = []
+
+for horizon_m in (1, 3, 6, 12):
+    frame = cpi_pi_target_frames[horizon_m].copy()
+
+    prediction = published_trailing_forecast(
+        cpi_pi_target_frames,
+        frame["origin"],
+        window_m=horizon_m,
     )
 
-horizon_m = 12
+    frame["rw_forecast"] = prediction["forecast"].to_numpy()
+    frame["rw_source_origin"] = (
+        prediction["source_origin"].to_numpy()
+    )
+    frame["rw_source_known_at"] = (
+        prediction["source_known_at"].to_numpy()
+    )
 
-cpi_series = master_features_df["CPIAUCNS__level__value"].dropna()
+    rw_frames[horizon_m] = frame
 
-rw_target_h12 = rw_inflation_target(
-    cpi_series,
-    horizon_m
+    for fold in t312_folds[horizon_m]:
+        scale, count = mase_denominator_rw(
+            frame, fold, horizon_m
+        )
+
+        # Regression check: changing held-out targets cannot change scale.
+        perturbed = frame.copy()
+        test_origins = pd.DatetimeIndex(fold.month_ends)[
+            list(fold.test_positions)
+        ]
+        held_out = pd.DatetimeIndex(frame["origin"]).isin(
+            test_origins
+        )
+        perturbed.loc[held_out, "target_value"] = 1_000_000.0
+
+        changed_scale, changed_count = mase_denominator_rw(
+            perturbed, fold, horizon_m
+        )
+        assert changed_scale == scale
+        assert changed_count == count
+
+        mase_rows.append({
+            "fold_id": fold.fold_id,
+            "horizon_m": horizon_m,
+            "mase_denominator": scale,
+            "training_errors": count,
+        })
+
+# AO and matched RW must agree at h=12, including missingness.
+np.testing.assert_allclose(
+    rw_frames[12]["rw_forecast"].to_numpy(),
+    ao_frames[12]["ao_forecast"].to_numpy(),
+    equal_nan=True,
 )
 
-rw_forecast_h12 = pd.Series(
-    0.0,
-    index=rw_target_h12.index
-)
+mase_denominators = pd.DataFrame(mase_rows)
 
-mase_rw_h12 = mase_denominator_rw(
-    cpi_series,
-    horizon_m
-)
-
-rw_df = pd.DataFrame({
-    "origin": master_features_df.loc[cpi_series.index, "origin"],
-    "rw_target_h12": rw_target_h12,
-    "rw_forecast_h12": rw_forecast_h12,
+rw_df = rw_frames[12].rename(columns={
+    "target_value": "rw_target_h12",
+    "rw_forecast": "rw_forecast_h12",
 })
 
-print("Matched-horizon RW benchmark")
-print("Rows:", len(rw_df))
-print("MASE denominator:", round(mase_rw_h12, 4))
+print("Matched-horizon RW: all four horizons")
+print("Fold-specific MASE denominators:",
+      len(mase_denominators))
 
-rw_df.head()
+mase_denominators.head()
+
+
+# In[ ]:
+
+
+
 
