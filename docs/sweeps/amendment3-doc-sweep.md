@@ -163,7 +163,7 @@ section 6.
 | file:line | current | required | class | row | status |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | `docs/technical-specification.md:660` | "the response is reactive (seed count, horizon count, or graph-arm count reductions), not a pre-committed contingency ladder" | PR-18.5 now requires the validation reduction to be recorded before tuning runs. The test-matrix statement stands; the tuning one does not | FIX | PR-18.5 | verified |
-| `docs/DECISIONS.md` | no row records any phase's hyperparameter inventory | PR-3.13 requires one per phase, before that phase's results are seen. Phases 3 and 4 have results and no row | FIX, new content | PR-3.13 | verified |
+| `docs/DECISIONS.md` | no row records any phase's hyperparameter inventory | No DECISIONS.md row yet records a per-phase hyperparameter inventory. PR-3.13 postdates Phases 3 and 4; their frozen settings are recorded (D-029). The hyperparameter sweep fills this | FIX, new content | PR-3.13 | verified |
 | `src/abacus_core/model/tcn.py:32` | `HIDDEN_WIDTH = 16  # PR-11.1 starting default` | none. Still the starting default | none | PR-11.1 | verified |
 
 `docs/preregistration.md:304` (A-10) was rewritten by #192. No change.
