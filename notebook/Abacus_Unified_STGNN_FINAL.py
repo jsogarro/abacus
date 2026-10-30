@@ -3459,7 +3459,8 @@ print("edge_index graphs", len(EDGE_INDEX), "digest", edge_index_digest(EDGE_IND
 # deliberate and counted below: under DU-001 a series whose first archived
 # vintage is later than the origin uses its oldest-vintage proxy, so those values
 # carry a later publication date, in some cases years after the fold's test year.
-# Invariant 12 is therefore not asserted here for proxied series.
+# PR-19.12 exempts exactly those values, logged `vintage_proxy=True`, so Invariant
+# 12 holds as written and is asserted for every other series.
 
 # In[ ]:
 
@@ -3629,7 +3630,7 @@ print("invariant_1 naive random-walk MASE", round(t423_mase, 4), "(band 0.8 to 1
       "; origins where a late release pushed the walk back", t423_slipped)
 assert 0.8 <= t423_mase <= 1.3
 print("4.2.3 real-data dry run: PASS (Invariants 1, 2 and 3 on fold", T423_FOLD_ID, "at h =", T423_H,
-      "; Invariant 12 holds for non-proxied series only, see the proxy count above)")
+      "; Invariant 12 holds with PR-19.12's proxy carve-out, see the proxy count above)")
 
 
 # ## Phase 4 · Step 4.2 · Task 4.2.4 — R-GAT on the real macro→macro graph
