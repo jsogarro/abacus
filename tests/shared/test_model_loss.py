@@ -1,4 +1,4 @@
-"""Task 4.3.1: masked multi-output loss and per-target SD standardisation (A-11, PR-12.2/12.3, PR-19.4, D-055)."""
+"""Task 4.3.1: masked multi-output loss and per-target SD standardisation (A-11, PR-12.2/12.3, PR-19.4, D-062)."""
 import math
 import unittest
 
@@ -14,7 +14,7 @@ class TargetScaleTests(unittest.TestCase):
         torch.testing.assert_close(s.mean, torch.tensor([2.0, 20.0]))
         torch.testing.assert_close(s.scale, torch.tensor([1.0, 10.0]))      # population SD, as fit_node_scaler
 
-    def test_honours_mask(self):                                           # D-056: absent-node labels excluded
+    def test_honours_mask(self):                                           # D-063: absent-node labels excluded
         y = torch.tensor([[1.0, 10.0], [3.0, 30.0], [5.0, 50.0]])
         mask = torch.tensor([[True, True], [True, False], [False, True]])
         torch.testing.assert_close(fit_target_scale(y, [0, 1, 2], mask).mean, torch.tensor([2.0, 30.0]))
