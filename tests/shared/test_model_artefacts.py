@@ -1,0 +1,111 @@
+"""Task 6a.2.5: per-fit artefacts (attention, embeddings, forecasts, run manifest) written and read back."""
+import json
+import shutil
+import tempfile
+import unittest
+from pathlib import Path
+
+import numpy as np
+
+from abacus_core.model.artefacts import artefact_dir, iter_fits, read_fit, write_fit
+from abacus_core.model.walkforward import fit_one
+from abacus_core.run_manifest import RunManifestError, config_digest
+from test_model_walkforward import inputs, spec
+
+COMMIT = "a" * 40
+PREREG = "b" * 64
+FITS = {}
+
+
+def fitted(case="cpi_only", seed=0, arm="arm1", fold_id=0):
+    key = (case, seed, arm, fold_id)
+    if key not in FITS:
+        FITS[key] = fit_one(spec(case, seed=seed, arm=arm, fold_id=fold_id), inputs(fold_id=fold_id), epochs=1)
+    return FITS[key]
+
+
+class ArtefactTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.root))
+
+    def write(self, result, root=None):
+        return write_fit(result, root or self.root, code_commit=COMMIT, prereg_hash=PREREG)
+
+    def test_round_trip_is_bit_identical(self):
+        result = fitted()
+        stored = read_fit(self.write(result))
+        self.assertTrue(np.array_equal(stored.arrays["h0"], result.h0.numpy()))
+        for layer, tensor in enumerate(result.attention):
+            self.assertTrue(np.array_equal(stored.arrays[f"attention_{layer}"], tensor.numpy()))
+        for depth, tensor in enumerate(result.embeddings, start=1):
+            self.assertTrue(np.array_equal(stored.arrays[f"embedding_{depth}"], tensor.numpy()))
+        self.assertTrue(np.array_equal(stored.arrays["edge_index"], result.edge_index.numpy()))
+        self.assertEqual([f["value"] for f in stored.record["forecasts"]], [f.value for f in result.forecasts])
+        self.assertEqual(stored.record["losses"], list(result.losses))
+        self.assertEqual(stored.record["node_ids"], list(result.node_ids))
+        self.assertEqual(stored.record["graph_outputs"], "origin_step")
+        self.assertEqual((stored.manifest.seed, stored.manifest.arm), (0, "arm1"))
+        self.assertEqual(dict(stored.manifest.hyperparameters), result.spec.hyperparameters)
+
+    def test_identity_follows_the_inputs(self):                      # Invariant 7
+        first = read_fit(self.write(fitted())).manifest
+        again = read_fit(self.write(fitted(), Path(tempfile.mkdtemp(dir=self.root)))).manifest
+        other_seed = read_fit(self.write(fitted(seed=1))).manifest
+        other_fold = read_fit(self.write(fitted(fold_id=1))).manifest
+        self.assertEqual(first.manifest_hash, again.manifest_hash)
+        self.assertNotEqual(first.manifest_hash, other_seed.manifest_hash)
+        self.assertNotEqual(first.config_hash, other_fold.config_hash)
+        s = fitted().spec
+        self.assertEqual(first.config_hash, config_digest(
+            s.hyperparameters | {"case": s.case, "arm": s.arm, "horizon": s.horizon, "fold_id": s.fold_id}))
+
+    def test_refuses_to_overwrite(self):
+        self.write(fitted())
+        with self.assertRaises(FileExistsError):
+            self.write(fitted())
+
+    def test_unfinished_fit_is_rewritten(self):                      # no manifest means the write never finished
+        result = fitted()
+        target = artefact_dir(self.root, result.spec)
+        target.mkdir(parents=True)
+        (target / "outputs.npz").write_bytes(b"partial")
+        stored = read_fit(self.write(result))
+        self.assertTrue(np.array_equal(stored.arrays["h0"], result.h0.numpy()))
+
+    def test_tampered_manifest_is_rejected(self):
+        path = self.write(fitted()) / "manifest.json"
+        document = json.loads(path.read_text())
+        document["run"]["run_id"] = "edited"
+        path.write_text(json.dumps(document))
+        with self.assertRaisesRegex(RunManifestError, "document hash"):
+            read_fit(path.parent)
+
+    def test_arm5_has_no_graph_outputs(self):                        # D-054
+        stored = read_fit(self.write(fitted(arm="arm5")))
+        self.assertEqual(stored.record["graph_outputs"], "none")
+        self.assertEqual(sorted(stored.arrays), ["edge_index", "edge_type", "h0"])
+
+    def test_layout_and_filters(self):
+        for case in ("cpi_only", "forecast_all"):
+            for seed in (10, 2, 0):                                   # 10 sorts after 2 as a number
+                self.write(fitted(case, seed))
+        self.write(fitted(fold_id=1))
+        self.assertEqual(artefact_dir(self.root, fitted().spec),
+                         self.root / "cpi_only" / "arm1" / "h01" / "fold000" / "seed0")
+        found = list(iter_fits(self.root, case="cpi_only", horizon=1, fold_id=0))
+        self.assertEqual([p.name for p in found], ["seed0", "seed2", "seed10"])
+        self.assertEqual(len(list(iter_fits(self.root))), 7)
+        self.assertEqual(len(list(iter_fits(self.root, fold_id=1))), 1)
+
+    def test_writes_nothing_outside_root(self):
+        parent = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(parent))
+        root = parent / "root"
+        self.write(fitted(), root)
+        self.assertEqual([p.name for p in parent.iterdir()], ["root"])
+        self.assertTrue(all(p.is_relative_to(root) for p in parent.rglob("*") if p != root))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3787,3 +3787,43 @@ for t6a_case in CASES:
     t6a_sd = [e.sd for e in t6a_ensemble if e.case == t6a_case]
     print(t6a_case, ": seed SD of the forecast per origin, min", round(min(t6a_sd), 4), "max", round(max(t6a_sd), 4))
 
+
+# ### Task 6a.2.5 — artefacts for interpretability and run identity
+# 
+# Each fit gets one directory under a caller-supplied root: its forecasts and losses, the encoder
+# output, attention and embeddings at the origin step with the graph they refer to, and a run
+# manifest whose identity covers the code commit, the configuration, the pre-registration and the
+# seed (Invariant 7). 7.2 reads these, so interpretability needs no rerun. Here fold 0's ten fits are
+# written to a temporary root, read back and compared, and the root is deleted; nothing is written
+# under the checkout. The smoke run records a placeholder commit because its manifests are discarded.
+# 
+
+# In[ ]:
+
+
+# 6a.2.5-run: fold 0's fits written to a temporary root, read back bit-identically, then deleted.
+import hashlib
+import shutil
+import tempfile
+
+from abacus_core.model.artefacts import iter_fits, read_fit, write_fit
+
+T6A_PREREG_HASH = hashlib.sha256((PROJECT_ROOT / "docs/preregistration.FROZEN.md").read_bytes()).hexdigest()
+T6A_SMOKE_COMMIT = "0" * 40                                           # 6a.EXE records the real commit
+t6a_root = Path(tempfile.mkdtemp())
+for t6a_result in t6a_results:
+    write_fit(t6a_result, t6a_root, code_commit=T6A_SMOKE_COMMIT, prereg_hash=T6A_PREREG_HASH)
+t6a_paths = list(iter_fits(t6a_root))
+assert len(t6a_paths) == len(t6a_results)
+for t6a_path, t6a_result in zip(t6a_paths, t6a_results):
+    t6a_stored = read_fit(t6a_path)
+    assert (t6a_stored.manifest.seed, t6a_stored.manifest.arm) == (t6a_result.spec.seed, t6a_result.spec.arm)
+    assert np.array_equal(t6a_stored.arrays["h0"], t6a_result.h0.numpy())
+    assert all(np.array_equal(t6a_stored.arrays[f"attention_{i}"], a.numpy()) for i, a in enumerate(t6a_result.attention))
+    assert [f["value"] for f in t6a_stored.record["forecasts"]] == [f.value for f in t6a_result.forecasts]
+t6a_bytes = sum(p.stat().st_size for p in t6a_root.rglob("*") if p.is_file())
+shutil.rmtree(t6a_root)
+print("6a.2.5:", len(t6a_paths), "fits written and read back bit-identically;",
+      round(t6a_bytes / len(t6a_paths) / 1024, 1), "KiB per fit, about",
+      round(t6a_bytes / len(t6a_paths) * len(t6a_matrix) / 2**20), "MiB for this notebook's matrix")
+

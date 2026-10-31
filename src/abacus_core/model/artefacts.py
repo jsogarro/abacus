@@ -1,0 +1,105 @@
+"""Task 6a.2.5: per-fit artefacts for interpretability (7.2) and run identity (Invariant 7).
+
+One directory per fit, ``root/<case>/<arm>/hNN/foldNNN/seedN/``, holding
+``forecasts.json`` (the forecasts, losses, node order and wall time), ``outputs.npz``
+(encoder output, attention and embeddings at the origin step, and the graph they
+refer to) and ``manifest.json`` (the ``run_manifest`` document). The manifest is
+written last, so a directory without one is an unfinished fit and is rewritten;
+a directory with one is never overwritten, and a rerun goes to a new root. Under
+Arm 5 there is no attention or graph embedding (D-054) and ``forecasts.json``
+says ``"graph_outputs": "none"``. Nothing is written outside the caller's root.
+"""
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import NamedTuple
+
+import numpy as np
+from numpy.typing import NDArray
+
+from abacus_core.experiment_contracts import ExperimentRun
+from abacus_core.model.walkforward import FitResult, RunSpec
+from abacus_core.run_manifest import config_digest, read_manifest, write_manifest
+
+MANIFEST = "manifest.json"
+FORECASTS = "forecasts.json"
+OUTPUTS = "outputs.npz"
+
+
+def artefact_dir(root: Path, spec: RunSpec) -> Path:
+    """Where one fit's artefacts live; stable, so 7.2.1 can glob a (case, arm, h, fold) for its seeds."""
+    return root / spec.case / spec.arm / f"h{spec.horizon:02d}" / f"fold{spec.fold_id:03d}" / f"seed{spec.seed}"
+
+
+class PersistedFit(NamedTuple):
+    manifest: ExperimentRun
+    record: dict[str, object]                 # forecasts.json
+    arrays: dict[str, NDArray[np.generic]]    # outputs.npz
+
+
+def write_fit(
+    result: FitResult, root: Path, *, code_commit: str, prereg_hash: str, run_id: str | None = None
+) -> Path:
+    """Write one fit under ``root`` and return its directory; refuse a fit already written."""
+    spec = result.spec
+    target = artefact_dir(root, spec)
+    if (target / MANIFEST).exists():
+        raise FileExistsError(f"{target} already holds a finished fit; write a rerun to a new root")
+    run = ExperimentRun(
+        run_id=run_id or f"{spec.case}-{spec.arm}-h{spec.horizon:02d}-fold{spec.fold_id:03d}-seed{spec.seed}",
+        code_commit=code_commit,
+        config_hash=config_digest(
+            spec.hyperparameters | {"case": spec.case, "arm": spec.arm, "horizon": spec.horizon,
+                                    "fold_id": spec.fold_id}),
+        prereg_hash=prereg_hash,
+        seed=spec.seed,
+        hyperparameters=spec.hyperparameters,
+        arm=spec.arm,
+        timestamp=datetime.now(UTC),
+    )
+    target.mkdir(parents=True, exist_ok=True)
+    arrays = {"h0": result.h0.numpy(), "edge_index": result.edge_index.numpy(), "edge_type": result.edge_type.numpy()}
+    arrays |= {f"attention_{layer}": a.numpy() for layer, a in enumerate(result.attention)}
+    arrays |= {f"embedding_{depth}": e.numpy() for depth, e in enumerate(result.embeddings, start=1)}
+    np.savez_compressed(target / OUTPUTS, **arrays)
+    record = {
+        "model_id": result.forecasts[0].model_id if result.forecasts else None,
+        "forecasts": [{"origin": f.origin.isoformat(), "target_date": f.target_date.isoformat(), "value": f.value}
+                      for f in result.forecasts],
+        "losses": list(result.losses),
+        "node_ids": list(result.node_ids),
+        "graph_outputs": "origin_step" if result.attention else "none",
+        "wall_seconds": result.wall_seconds,
+    }
+    (target / FORECASTS).write_text(json.dumps(record, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+    write_manifest(run, target / MANIFEST, seed_record=result.seed_record)
+    return target
+
+
+def read_fit(path: Path) -> PersistedFit:
+    """Read one fit's directory; the manifest's document and identity hashes are verified."""
+    manifest = read_manifest(path / MANIFEST)
+    record: dict[str, object] = json.loads((path / FORECASTS).read_text(encoding="utf-8"))
+    with np.load(path / OUTPUTS, allow_pickle=False) as stored:
+        arrays: dict[str, NDArray[np.generic]] = {name: stored[name] for name in stored.files}
+    return PersistedFit(manifest, record, arrays)
+
+
+def iter_fits(
+    root: Path, *, case: str | None = None, arm: str | None = None, horizon: int | None = None,
+    fold_id: int | None = None,
+) -> Iterator[Path]:
+    """Finished fit directories under ``root``, filtered, in (case, arm, h, fold, seed) order."""
+    pattern = "/".join([
+        case or "*", arm or "*", "*" if horizon is None else f"h{horizon:02d}",
+        "*" if fold_id is None else f"fold{fold_id:03d}", "seed*", MANIFEST,
+    ])
+
+    def order(path: Path) -> tuple[str, str, int, int, int]:
+        c, a, h, f, s = path.relative_to(root).parts
+        return c, a, int(h[1:]), int(f[4:]), int(s[4:])
+
+    yield from sorted((p.parent for p in root.glob(pattern)), key=order)

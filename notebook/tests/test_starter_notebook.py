@@ -23,6 +23,7 @@ READ_ONLY_CORE = (
     "abacus_core.model.edges", "abacus_core.model.invariants", "abacus_core.model.loss",
     "abacus_core.model.rgat", "abacus_core.model.tcn", "abacus_core.model.tensors",
     "abacus_core.model.training", "abacus_core.model.walkforward", "abacus_core.seeding",
+    "abacus_core.model.artefacts", "abacus_core.run_manifest",
 )
 CORE_SOURCE = ROOT / "src"
 

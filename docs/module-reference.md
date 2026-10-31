@@ -2375,12 +2375,42 @@ sets, because they are process state.
   that another group has, naming it, or holds a seed twice. It returns
   forecasts, not errors; scoring is 6b's.
 
+### model/artefacts.py — Task 6a.2.5
+
+Per-fit artefacts for interpretability (7.2) and run identity (Invariant 7),
+one directory per fit. The manifest is written last: a directory without one
+is an unfinished fit and is rewritten, a directory with one is never
+overwritten. Nothing is written outside the caller's root.
+
+- `MANIFEST = "manifest.json"`, `FORECASTS = "forecasts.json"`,
+  `OUTPUTS = "outputs.npz"`: the three files in a fit's directory.
+- `artefact_dir(root, spec) -> Path`:
+  `root/<case>/<arm>/hNN/foldNNN/seedN`.
+- `PersistedFit(manifest, record, arrays)`: the `ExperimentRun`, the parsed
+  `forecasts.json` and the arrays of `outputs.npz`.
+- `write_fit(result, root, *, code_commit, prereg_hash, run_id=None) ->
+  Path`: writes `outputs.npz` (`h0`, `edge_index`, `edge_type`, and
+  `attention_0`, `attention_1`, `embedding_1`, `embedding_2` at the origin
+  step, none of the last four under Arm 5), `forecasts.json` (origin, target
+  date and value per test origin, losses, node order, wall seconds, and
+  `graph_outputs` as `"origin_step"` or `"none"`), then the
+  `run_manifest.write_manifest` document. Its `config_hash` is
+  `config_digest` over the spec's hyperparameters plus case, arm, horizon and
+  fold, so two fits differ in identity whenever any input does. It raises
+  `FileExistsError` when the directory already holds a manifest.
+- `read_fit(path) -> PersistedFit`: reads one directory; `read_manifest`
+  verifies the manifest's document and identity hashes. Arrays load without
+  pickle.
+- `iter_fits(root, *, case=None, arm=None, horizon=None, fold_id=None)`:
+  finished fit directories, filtered, in (case, arm, horizon, fold, seed)
+  order with numbers compared as numbers.
+
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (17),
-`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_walkforward.py` (24) and
-`test_tcn_causality.py` (16). The last is the
+`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_walkforward.py` (24),
+`test_model_artefacts.py` (8) and `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do
