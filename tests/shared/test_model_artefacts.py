@@ -14,6 +14,8 @@ from abacus_core.model.walkforward import fit_one
 from abacus_core.run_manifest import RunManifestError, config_digest
 from test_model_walkforward import inputs, spec
 
+from test_model_walkforward import setUpModule, tearDownModule  # noqa: F401  one thread, deterministic (PR-19.6)
+
 COMMIT = "a" * 40
 PREREG = "b" * 64
 FITS = {}
@@ -77,12 +79,14 @@ class ArtefactTests(unittest.TestCase):
         with mock.patch("os.fsync", side_effect=record):
             self.write(fitted())
         names = [n for n in synced if isinstance(n, str)]
-        self.assertGreaterEqual(len(synced), 3)
+        self.assertGreaterEqual(len(synced), 5)
         if names:
             payload = [i for i, n in enumerate(names) if OUTPUTS in n or FORECASTS in n]
             manifest = [i for i, n in enumerate(names) if MANIFEST in n]
+            directory = [i for i, n in enumerate(names) if n == "seed0"]   # the renames themselves are durable
             self.assertEqual(len(payload), 2)
-            self.assertLess(max(payload), min(manifest))
+            self.assertTrue(any(max(payload) < i < min(manifest) for i in directory))
+            self.assertGreater(max(directory), max(manifest))
 
     def test_refuses_to_overwrite(self):
         self.write(fitted())
@@ -103,6 +107,26 @@ class ArtefactTests(unittest.TestCase):
         document["run"]["run_id"] = "edited"
         path.write_text(json.dumps(document))
         with self.assertRaisesRegex(RunManifestError, "document hash"):
+            read_fit(path.parent)
+
+    def test_misplaced_fit_is_rejected(self):                        # a copied directory must not read as another fit
+        source = self.write(fitted())
+        slot = self.root / "cpi_only" / "arm1" / "h01" / "fold000" / "seed1"
+        shutil.copytree(source, slot)
+        with self.assertRaisesRegex(ValueError, "does not match its directory"):
+            read_fit(slot)
+        record = json.loads((slot / FORECASTS).read_text())
+        record["identity"]["seed"] = 1                                # forged to fit the slot; the manifest says seed 0
+        (slot / FORECASTS).write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "does not match its directory"):
+            read_fit(slot)
+
+    def test_config_hash_is_recomputed(self):                         # identity is checked, not only its format
+        path = self.write(fitted()) / FORECASTS
+        record = json.loads(path.read_text())
+        record["identity"]["inputs_digest"] = "0" * 64
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "config_hash"):
             read_fit(path.parent)
 
     def test_arm5_has_no_graph_outputs(self):                        # D-054

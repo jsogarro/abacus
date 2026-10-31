@@ -4,10 +4,13 @@ One directory per fit, ``root/<case>/<arm>/hNN/foldNNN/seedN/``, holding
 ``forecasts.json`` (the forecasts, losses, node order and wall time), ``outputs.npz``
 (encoder output, attention and embeddings at the origin step, and the graph they
 refer to) and ``manifest.json`` (the ``run_manifest`` document). Every file is
-written atomically and fsynced, and the manifest last, so a directory without one
+written atomically and fsynced, the directory is fsynced after the payload renames
+and again after the manifest, and the manifest goes last, so a directory without one
 is an unfinished fit and is rewritten; a directory with one is never overwritten,
 and a rerun goes to a new root. The manifest's ``config_hash`` covers the spec and
-the digest of the inputs the fit read; the payload files carry no hash of their own. Under
+the digest of the inputs the fit read. ``forecasts.json`` repeats that identity, and
+``read_fit`` recomputes ``config_hash`` from it and checks it against the directory, so
+a fit copied into another fit's slot is refused. The payload files carry no hash of their own. Under
 Arm 5 there is no attention or graph embedding (D-054) and ``forecasts.json``
 says ``"graph_outputs": "none"``. Nothing is written outside the caller's root.
 """
@@ -17,7 +20,7 @@ import io
 import json
 import os
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple
@@ -32,6 +35,7 @@ from abacus_core.run_manifest import config_digest, read_manifest, write_manifes
 MANIFEST = "manifest.json"
 FORECASTS = "forecasts.json"
 OUTPUTS = "outputs.npz"
+_CONFIG_IDENTITY = ("case", "arm", "horizon", "fold_id", "inputs_digest")
 
 
 def _write_durable(path: Path, contents: bytes) -> None:
@@ -42,6 +46,19 @@ def _write_durable(path: Path, contents: bytes) -> None:
         temporary.flush()
         os.fsync(temporary.fileno())
     os.replace(temporary.name, path)
+
+
+def _fsync_dir(path: Path) -> None:
+    """Make the renames inside ``path`` durable; a file fsync does not cover its directory entry."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def _config_hash(hyperparameters: Mapping[str, object], identity: Mapping[str, object]) -> str:
+    return config_digest(dict(hyperparameters) | {name: identity[name] for name in _CONFIG_IDENTITY})
 
 
 def artefact_dir(root: Path, spec: RunSpec) -> Path:
@@ -61,14 +78,14 @@ def write_fit(
     """Write one fit under ``root`` and return its directory; refuse a fit already written."""
     spec = result.spec
     target = artefact_dir(root, spec)
+    identity = {"case": spec.case, "arm": spec.arm, "horizon": spec.horizon, "fold_id": spec.fold_id,
+                "seed": spec.seed, "inputs_digest": result.inputs_digest}
     if (target / MANIFEST).exists():
         raise FileExistsError(f"{target} already holds a finished fit; write a rerun to a new root")
     run = ExperimentRun(
         run_id=run_id or f"{spec.case}-{spec.arm}-h{spec.horizon:02d}-fold{spec.fold_id:03d}-seed{spec.seed}",
         code_commit=code_commit,
-        config_hash=config_digest(
-            spec.hyperparameters | {"case": spec.case, "arm": spec.arm, "horizon": spec.horizon,
-                                    "fold_id": spec.fold_id, "inputs_digest": result.inputs_digest}),
+        config_hash=_config_hash(spec.hyperparameters, identity),
         prereg_hash=prereg_hash,
         seed=spec.seed,
         hyperparameters=spec.hyperparameters,
@@ -83,6 +100,7 @@ def write_fit(
     np.savez_compressed(buffer, **arrays)
     _write_durable(target / OUTPUTS, buffer.getvalue())
     record = {
+        "identity": identity,
         "model_id": result.forecasts[0].model_id if result.forecasts else None,
         "forecasts": [{"origin": f.origin.isoformat(), "target_date": f.target_date.isoformat(), "value": f.value}
                       for f in result.forecasts],
@@ -92,14 +110,25 @@ def write_fit(
         "wall_seconds": result.wall_seconds,
     }
     _write_durable(target / FORECASTS, (json.dumps(record, sort_keys=True, allow_nan=False) + "\n").encode("utf-8"))
+    _fsync_dir(target)
     write_manifest(run, target / MANIFEST, seed_record=result.seed_record)
+    _fsync_dir(target)
     return target
 
 
 def read_fit(path: Path) -> PersistedFit:
-    """Read one fit's directory; the manifest's document and identity hashes are verified."""
+    """Read one fit's directory, verifying the manifest's hashes, its ``config_hash`` and its place under the root."""
     manifest = read_manifest(path / MANIFEST)
     record: dict[str, object] = json.loads((path / FORECASTS).read_text(encoding="utf-8"))
+    identity = record.get("identity")
+    if not isinstance(identity, dict):
+        raise ValueError(f"{path}: forecasts.json carries no fit identity")
+    if _config_hash(manifest.hyperparameters, identity) != manifest.config_hash:
+        raise ValueError(f"{path}: forecasts.json does not reproduce the manifest's config_hash")
+    expected = (identity["case"], identity["arm"], f"h{identity['horizon']:02d}", f"fold{identity['fold_id']:03d}",
+                f"seed{identity['seed']}")
+    if path.parts[-5:] != expected or (manifest.arm, manifest.seed) != (identity["arm"], identity["seed"]):
+        raise ValueError(f"{path}: the fit does not match its directory {'/'.join(expected)}")
     with np.load(path / OUTPUTS, allow_pickle=False) as stored:
         arrays: dict[str, NDArray[np.generic]] = {name: stored[name] for name in stored.files}
     return PersistedFit(manifest, record, arrays)
