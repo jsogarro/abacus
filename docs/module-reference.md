@@ -81,80 +81,6 @@ anything that trusts it.
   dataclass construction cannot bypass the bounds a Pydantic `BeforeValidator`
   would otherwise enforce.
 
-### model/walkforward.py — Tasks 6a.0.1, 6a.2.1, 6a.2.2, 6a.2.6
-
-The run matrix, the out-of-sample fit loop, the λ contrast and seed
-ensembling. One fit per (case, arm, horizon, fold, seed). The 2.2.2 harness in
-`tests/shared/_walkforward.py` drives mocks per origin; this module fits the
-real model per fold. Bit-identical refits (PR-19.6) also need
-`torch.use_deterministic_algorithms(True)` and one thread, which the caller
-sets, because they are process state; `fit_one` raises `RuntimeError` when
-either is missing or when determinism is set to `warn_only`.
-
-- `CASES = ("cpi_only", "forecast_all")`, `ARMS = ("arm1", …, "arm5")`,
-  `LAMBDA = 0.2` (PR-11.1's starting λ), `ZERO_GRAPH_ARM = "arm5"`,
-  `MODEL_ID = "stgnn"`.
-- `RunSpec(*, horizon, fold_id, arm, case, seed, lam, lr=LEARNING_RATE,
-  hidden=HIDDEN_WIDTH, dropout=DROPOUT, epochs=EPOCHS)`: one fit, frozen and
-  ordered by horizon, fold, then arm, so each (horizon, fold, arm) input is
-  built once per pass. It raises `ValueError` unless `cpi_only` carries
-  λ = 0 and `forecast_all` a finite λ > 0 (PR-12.1), the arm is one of
-  `ARMS`, the horizon is on the ladder, the fold id and seed are
-  non-negative ints, the width and epoch count are positive ints, the lr is
-  finite and positive and the dropout is in [0, 1). `hyperparameters`
-  returns `{lr, hidden, dropout, lam, epochs}`.
-- `enumerate_runs(*, horizons, fold_ids, arms=("arm1",), seeds=SEEDS,
-  cases=CASES, lam=LAMBDA, lr, hidden, dropout, epochs) -> tuple[RunSpec,
-  ...]`:
-  every combination, sorted and unique, both cases on the same (arm, h, fold,
-  seed), so the H2 contrast is paired by construction.
-- `budget_hours(n_fits, seconds_per_fit) -> float`: PR-18.2's ledger.
-- `FoldInputs(fold, horizon, arm, node_ids, train, test, target_nodes,
-  scale, edge_index, edge_type, make_head=None, head_train=None,
-  head_test=None)`: what one (horizon, fold, arm) fit reads. `train` and
-  `test` are full-batch `Sample`s with labels `[B, K]`, CPI first. It raises
-  `ValueError` when a training sample is not at one of the fold's training
-  positions or its label reaches past `last_label_eligible_origin` into the
-  purge gap (PR-3.4), when the
-  test samples are not exactly the fold's test positions in order, or when
-  the head factory and its features are not given together. `make_head` is a
-  factory, so a head trained in one fit never starts the next; it maps a row
-  of head features to the centred CPI term (D-061).
-- `build_fold_inputs(fold, horizon, panels, targets, target_nodes,
-  edge_index, edge_type, *, arm="arm1", make_head=None, head_features=None)
-  -> FoldInputs`: every label-eligible training origin and every test origin,
-  each from its own as-of panel (D-044), with the lookback set by the
-  horizon's receptive field. The target scale is fitted on the training
-  labels D-052's mask admits.
-- `inputs_digest(inputs) -> str`: SHA-256 over everything a fit reads from
-  its inputs: the samples, target scale, graph, target nodes, node order,
-  head features and whether a head is set.
-- `build_model(spec, inputs) -> STGNN`: a fresh encoder, R-GAT, decoder and
-  ST-GNN at the spec's width and dropout; `zero_graph` under Arm 5.
-- `FitResult`: the spec, one `Forecast` per test origin (`model_id
-  "stgnn"`), the per-epoch training losses, `h0`, `attention` and
-  `embeddings` at the origin step (D-061; `()` under Arm 5), the graph's
-  `edge_index` and `edge_type`, `node_ids`, the `inputs_digest`, the
-  `SeedRecord` and the wall time.
-- `fit_one(spec, inputs) -> FitResult`: seeds Python,
-  NumPy and torch with the spec's seed, builds a fresh model and head, trains
-  with `make_optimizer` and `fit_fixed_epochs` on the masked loss at the
-  spec's λ, then forecasts the test origins in eval mode. It takes no
-  validation data (PR-3.8), trains for `spec.epochs`, and raises
-  `ValueError` when the spec's horizon, fold or arm differs from the
-  inputs'.
-- `run_matrix(specs, inputs_for, *, on_result=None) -> tuple[FitResult,
-  ...]`: fits every spec in order, calling `inputs_for((horizon, fold_id,
-  arm))` once per consecutive run of that key and `on_result` after each
-  fit. Serial.
-- `EnsembleForecast` and `ensemble(results, *, seeds=SEEDS) ->
-  tuple[EnsembleForecast, ...]`: the mean of the seeds' forecasts at each (case, arm, horizon, fold,
-  origin), with the per-seed values, their population SD (`ddof = 0`) and
-  their range (PR-15.4). It raises `ValueError`, naming the seed, when a group
-  lacks one of `seeds`, holds a seed outside them, or holds a seed twice, and
-  when `seeds` itself repeats one (PR-15.6). It returns
-  forecasts, not errors; scoring is 6b's.
-
 ### Tests
 
 `tests/shared/test_foundations.py` is the dedicated test file, including a
@@ -2480,6 +2406,80 @@ vintages, so the notebook caller selects the as-of history and keeps the
 publication evidence beside it (`last_known_at <= origin`) — see the
 `t424a_*` cells in the core notebook.
 
+### model/walkforward.py — Tasks 6a.0.1, 6a.2.1, 6a.2.2, 6a.2.6
+
+The run matrix, the out-of-sample fit loop, the λ contrast and seed
+ensembling. One fit per (case, arm, horizon, fold, seed). The 2.2.2 harness in
+`tests/shared/_walkforward.py` drives mocks per origin; this module fits the
+real model per fold. Bit-identical refits (PR-19.6) also need
+`torch.use_deterministic_algorithms(True)` and one thread, which the caller
+sets, because they are process state; `fit_one` raises `RuntimeError` when
+either is missing or when determinism is set to `warn_only`.
+
+- `CASES = ("cpi_only", "forecast_all")`, `ARMS = ("arm1", …, "arm5")`,
+  `LAMBDA = 0.2` (PR-11.1's starting λ), `ZERO_GRAPH_ARM = "arm5"`,
+  `MODEL_ID = "stgnn"`.
+- `RunSpec(*, horizon, fold_id, arm, case, seed, lam, lr=LEARNING_RATE,
+  hidden=HIDDEN_WIDTH, dropout=DROPOUT, epochs=EPOCHS)`: one fit, frozen and
+  ordered by horizon, fold, then arm, so each (horizon, fold, arm) input is
+  built once per pass. It raises `ValueError` unless `cpi_only` carries
+  λ = 0 and `forecast_all` a finite λ > 0 (PR-12.1), the arm is one of
+  `ARMS`, the horizon is on the ladder, the fold id and seed are
+  non-negative ints, the width and epoch count are positive ints, the lr is
+  finite and positive and the dropout is in [0, 1). `hyperparameters`
+  returns `{lr, hidden, dropout, lam, epochs}`.
+- `enumerate_runs(*, horizons, fold_ids, arms=("arm1",), seeds=SEEDS,
+  cases=CASES, lam=LAMBDA, lr, hidden, dropout, epochs) -> tuple[RunSpec,
+  ...]`:
+  every combination, sorted and unique, both cases on the same (arm, h, fold,
+  seed), so the H2 contrast is paired by construction.
+- `budget_hours(n_fits, seconds_per_fit) -> float`: PR-18.2's ledger.
+- `FoldInputs(fold, horizon, arm, node_ids, train, test, target_nodes,
+  scale, edge_index, edge_type, make_head=None, head_train=None,
+  head_test=None)`: what one (horizon, fold, arm) fit reads. `train` and
+  `test` are full-batch `Sample`s with labels `[B, K]`, CPI first. It raises
+  `ValueError` when a training sample is not at one of the fold's training
+  positions or its label reaches past `last_label_eligible_origin` into the
+  purge gap (PR-3.4), when the
+  test samples are not exactly the fold's test positions in order, or when
+  the head factory and its features are not given together. `make_head` is a
+  factory, so a head trained in one fit never starts the next; it maps a row
+  of head features to the centred CPI term (D-061).
+- `build_fold_inputs(fold, horizon, panels, targets, target_nodes,
+  edge_index, edge_type, *, arm="arm1", make_head=None, head_features=None)
+  -> FoldInputs`: every label-eligible training origin and every test origin,
+  each from its own as-of panel (D-044), with the lookback set by the
+  horizon's receptive field. The target scale is fitted on the training
+  labels D-052's mask admits.
+- `inputs_digest(inputs) -> str`: SHA-256 over everything a fit reads from
+  its inputs: the samples, target scale, graph, target nodes, node order,
+  head features and whether a head is set.
+- `build_model(spec, inputs) -> STGNN`: a fresh encoder, R-GAT, decoder and
+  ST-GNN at the spec's width and dropout; `zero_graph` under Arm 5.
+- `FitResult`: the spec, one `Forecast` per test origin (`model_id
+  "stgnn"`), the per-epoch training losses, `h0`, `attention` and
+  `embeddings` at the origin step (D-061; `()` under Arm 5), the graph's
+  `edge_index` and `edge_type`, `node_ids`, the `inputs_digest`, the
+  `SeedRecord` and the wall time.
+- `fit_one(spec, inputs) -> FitResult`: seeds Python,
+  NumPy and torch with the spec's seed, builds a fresh model and head, trains
+  with `make_optimizer` and `fit_fixed_epochs` on the masked loss at the
+  spec's λ, then forecasts the test origins in eval mode. It takes no
+  validation data (PR-3.8), trains for `spec.epochs`, and raises
+  `ValueError` when the spec's horizon, fold or arm differs from the
+  inputs'.
+- `run_matrix(specs, inputs_for, *, on_result=None) -> tuple[FitResult,
+  ...]`: fits every spec in order, calling `inputs_for((horizon, fold_id,
+  arm))` once per consecutive run of that key and `on_result` after each
+  fit. Serial.
+- `EnsembleForecast` and `ensemble(results, *, seeds=SEEDS) ->
+  tuple[EnsembleForecast, ...]`: the mean of the seeds' forecasts at each (case, arm, horizon, fold,
+  origin), with the per-seed values, their population SD (`ddof = 0`) and
+  their range (PR-15.4). It raises `ValueError`, naming the seed, when a group
+  lacks one of `seeds`, holds a seed outside them, or holds a seed twice, and
+  when `seeds` itself repeats one (PR-15.6). It returns
+  forecasts, not errors; scoring is 6b's.
+
 ### model/artefacts.py — Task 6a.2.5
 
 Per-fit artefacts for interpretability (7.2) and run identity (Invariant 7),
@@ -2520,6 +2520,7 @@ outside the caller's root.
 - `iter_fits(root, *, case=None, arm=None, horizon=None, fold_id=None)`:
   finished fit directories, filtered, in (case, arm, horizon, fold, seed)
   order with numbers compared as numbers.
+
 
 ### Tests
 
