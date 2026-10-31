@@ -1,13 +1,15 @@
 """Task 6a.2.5: per-fit artefacts (attention, embeddings, forecasts, run manifest) written and read back."""
 import json
+import os
 import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
-from abacus_core.model.artefacts import artefact_dir, iter_fits, read_fit, write_fit
+from abacus_core.model.artefacts import FORECASTS, MANIFEST, OUTPUTS, artefact_dir, iter_fits, read_fit, write_fit
 from abacus_core.model.walkforward import fit_one
 from abacus_core.run_manifest import RunManifestError, config_digest
 from test_model_walkforward import inputs, spec
@@ -20,7 +22,7 @@ FITS = {}
 def fitted(case="cpi_only", seed=0, arm="arm1", fold_id=0):
     key = (case, seed, arm, fold_id)
     if key not in FITS:
-        FITS[key] = fit_one(spec(case, seed=seed, arm=arm, fold_id=fold_id), inputs(fold_id=fold_id), epochs=1)
+        FITS[key] = fit_one(spec(case, seed=seed, arm=arm, fold_id=fold_id, epochs=1), inputs(fold_id=fold_id, arm=arm))
     return FITS[key]
 
 
@@ -58,7 +60,29 @@ class ArtefactTests(unittest.TestCase):
         self.assertNotEqual(first.config_hash, other_fold.config_hash)
         s = fitted().spec
         self.assertEqual(first.config_hash, config_digest(
-            s.hyperparameters | {"case": s.case, "arm": s.arm, "horizon": s.horizon, "fold_id": s.fold_id}))
+            s.hyperparameters | {"case": s.case, "arm": s.arm, "horizon": s.horizon, "fold_id": s.fold_id,
+                                 "inputs_digest": fitted().inputs_digest}))
+        with_head = fit_one(spec(epochs=1), inputs(head=True))       # same spec, different inputs
+        self.assertNotEqual(read_fit(self.write(with_head, self.root / "head")).manifest.config_hash,
+                            first.config_hash)
+
+    def test_payload_is_durable_before_the_manifest(self):          # the manifest marks a finished fit
+        synced = []
+        real = os.fsync
+
+        def record(fd):
+            synced.append(Path(os.readlink(f"/proc/self/fd/{fd}")).name if os.path.exists("/proc/self/fd") else fd)
+            return real(fd)
+
+        with mock.patch("os.fsync", side_effect=record):
+            self.write(fitted())
+        names = [n for n in synced if isinstance(n, str)]
+        self.assertGreaterEqual(len(synced), 3)
+        if names:
+            payload = [i for i, n in enumerate(names) if OUTPUTS in n or FORECASTS in n]
+            manifest = [i for i, n in enumerate(names) if MANIFEST in n]
+            self.assertEqual(len(payload), 2)
+            self.assertLess(max(payload), min(manifest))
 
     def test_refuses_to_overwrite(self):
         self.write(fitted())
