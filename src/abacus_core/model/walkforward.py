@@ -1,0 +1,343 @@
+"""Tasks 6a.0.1, 6a.2.1, 6a.2.2, 6a.2.6: the run matrix, the OOS fit loop, the λ contrast and seed ensembling.
+
+One fit per (case, arm, horizon, fold, seed). ``cpi_only`` is λ = 0 and ``forecast_all``
+is λ > 0 (PR-12.1); both run on the same folds, graphs and seeds, so the H2 contrast is
+paired by construction. Every fit builds fresh modules from its spec, seeds Python,
+NumPy and torch with the spec's seed (one of ``SEEDS`` in every fold), trains for the
+fixed epoch budget with no validation input (PR-3.8, D-059), and keeps the attention and
+embeddings at the origin step only (D-054). Bit-identical refits (PR-19.6) also need
+``torch.use_deterministic_algorithms(True)`` and one thread; that is process state, so
+the caller sets it. The AR and decomposition heads enter through ``FoldInputs.make_head``,
+a factory, so a trained head never carries into the next fit; this module imports
+neither head. The 2.2.2 harness in ``tests/shared/_walkforward.py`` drives mocks per
+origin; this module fits the real model per fold.
+"""
+from __future__ import annotations
+
+import math
+import time
+from collections import defaultdict
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import NamedTuple
+
+import numpy as np
+import pandas as pd
+import torch
+from torch import Tensor, nn
+from torch.utils.data import DataLoader
+
+from abacus_core.experiment_contracts import Forecast, last_label_eligible_origin
+from abacus_core.model.dataset import Sample, WindowDataset
+from abacus_core.model.decoder import STGNN, MLPDecoder
+from abacus_core.model.loss import TargetScale, fit_target_scale, label_mask, supervised_loss
+from abacus_core.model.rgat import RGATStack
+from abacus_core.model.tcn import DILATIONS_BY_HORIZON, HIDDEN_WIDTH, KERNEL_SIZE, CausalTCN, receptive_field
+from abacus_core.model.tensors import FEATURE_NAMES, PanelTensor
+from abacus_core.model.training import DROPOUT, EPOCHS, LEARNING_RATE, fit_fixed_epochs, make_optimizer
+from abacus_core.seeding import SEEDS, SeedRecord, seed_everything
+from abacus_core.timing import FoldWindow
+
+CASES = ("cpi_only", "forecast_all")
+LAMBDA = 0.2                        # PR-11.1 starting default for the forecast-all case
+ZERO_GRAPH_ARM = "arm5"             # A-2: Arm 5 zeroes h² for every node
+MODEL_ID = "stgnn"
+
+
+@dataclass(frozen=True, order=True, kw_only=True)
+class RunSpec:
+    """One fit. Ordered by horizon then fold, so a fold's inputs are built once per pass."""
+
+    horizon: int
+    fold_id: int
+    case: str
+    arm: str
+    seed: int
+    lam: float
+    lr: float = LEARNING_RATE
+    hidden: int = HIDDEN_WIDTH
+    dropout: float = DROPOUT
+
+    def __post_init__(self) -> None:
+        if self.case not in CASES:
+            raise ValueError(f"case must be one of {CASES}")
+        if type(self.arm) is not str or not self.arm:
+            raise ValueError("arm must be a nonempty string")
+        if self.horizon not in DILATIONS_BY_HORIZON:
+            raise ValueError("horizon must be on the ladder 1, 3, 6, 12")
+        if type(self.fold_id) is not int or self.fold_id < 0:
+            raise ValueError("fold_id must be a non-negative integer")
+        if type(self.seed) is not int or not 0 <= self.seed <= 2**32 - 1:
+            raise ValueError("seed must be an integer in 0..2**32-1")
+        if type(self.hidden) is not int or self.hidden < 1:
+            raise ValueError("hidden must be a positive integer")
+        if not math.isfinite(self.lr) or self.lr <= 0:
+            raise ValueError("lr must be finite and positive")
+        if not 0 <= self.dropout < 1:
+            raise ValueError("dropout must be in [0, 1)")
+        if not math.isfinite(self.lam) or (self.lam != 0 if self.case == "cpi_only" else self.lam <= 0):
+            raise ValueError("cpi_only needs lam = 0 and forecast_all needs a finite lam > 0 (PR-12.1)")
+
+    @property
+    def hyperparameters(self) -> dict[str, float | int]:
+        return {"lr": self.lr, "hidden": self.hidden, "dropout": self.dropout, "lam": self.lam}
+
+
+def enumerate_runs(
+    *,
+    horizons: Iterable[int],
+    fold_ids: Iterable[int],
+    arms: Sequence[str] = ("arm1",),
+    seeds: Sequence[int] = SEEDS,
+    cases: Sequence[str] = CASES,
+    lam: float = LAMBDA,
+    lr: float = LEARNING_RATE,
+    hidden: int = HIDDEN_WIDTH,
+    dropout: float = DROPOUT,
+) -> tuple[RunSpec, ...]:
+    """Every (case, arm, horizon, fold, seed), sorted; cpi_only always carries λ = 0."""
+    folds = tuple(fold_ids)
+    runs = sorted(
+        RunSpec(horizon=h, fold_id=f, case=c, arm=a, seed=s, lam=0.0 if c == "cpi_only" else lam,
+                lr=lr, hidden=hidden, dropout=dropout)
+        for h in horizons for f in folds for c in cases for a in arms for s in seeds
+    )
+    if len(set(runs)) != len(runs):
+        raise ValueError("the run matrix has duplicate fits")
+    return tuple(runs)
+
+
+def budget_hours(n_fits: int, seconds_per_fit: float) -> float:
+    """Compute hours for ``n_fits`` at ``seconds_per_fit`` (PR-18.2's ledger)."""
+    return n_fits * seconds_per_fit / 3600
+
+
+def _positions(sample: Sample) -> list[int]:
+    return [int(p) for p in sample.origin.tolist()]
+
+
+@dataclass(frozen=True)
+class FoldInputs:
+    """Everything one (horizon, fold) fit reads: full-batch train and test samples and the fold's graph.
+
+    ``y`` is ``[B, K]`` with CPI first. ``make_head`` returns a fresh linear head (AR,
+    decomposition, or both summed) mapping ``head_train``/``head_test`` rows to ``[B]``
+    centred CPI terms, trained with the model under D-057's head groups.
+    """
+
+    fold: FoldWindow
+    horizon: int
+    node_ids: tuple[str, ...]
+    train: Sample
+    test: Sample
+    target_nodes: tuple[int, ...]
+    scale: TargetScale
+    edge_index: Tensor
+    edge_type: Tensor
+    make_head: Callable[[], nn.Module] | None = None
+    head_train: Tensor | None = None
+    head_test: Tensor | None = None
+
+    def __post_init__(self) -> None:
+        if not set(_positions(self.train)) <= set(self.fold.train_positions):
+            raise ValueError("a training sample is not at one of the fold's training positions")
+        if _positions(self.test) != list(self.fold.test_positions):
+            raise ValueError("the test samples must be exactly the fold's test positions, in order")
+        for sample in (self.train, self.test):
+            if sample.y.dim() != 2 or sample.y.shape[1] != len(self.target_nodes):
+                raise ValueError("labels must be [B, K] with one column per target node")
+        if (self.make_head is None) != (self.head_train is None) or (self.head_train is None) != (self.head_test is None):
+            raise ValueError("make_head, head_train and head_test go together")
+        if self.head_train is not None and self.head_test is not None and (
+                self.head_train.shape[0] != self.train.x.shape[0] or self.head_test.shape[0] != self.test.x.shape[0]):
+            raise ValueError("head features need one row per sample")
+
+
+def _full_batch(panels: Mapping[int, PanelTensor], positions: Sequence[int], targets: Tensor, lookback: int) -> Sample:
+    dataset = WindowDataset([(panels[p], p) for p in positions], targets, lookback)
+    batch: Sample = next(iter(DataLoader(dataset, batch_size=len(dataset), shuffle=False)))
+    return batch
+
+
+def build_fold_inputs(
+    fold: FoldWindow,
+    horizon: int,
+    panels: Mapping[int, PanelTensor],
+    targets: Tensor,
+    target_nodes: Sequence[int],
+    edge_index: Tensor,
+    edge_type: Tensor,
+    *,
+    make_head: Callable[[], nn.Module] | None = None,
+    head_features: Tensor | None = None,
+) -> FoldInputs:
+    """Full-batch samples for one fold: every label-eligible training origin and every test origin.
+
+    ``panels`` maps each origin position to the panel as known at that origin (D-044);
+    ``targets`` is ``[months]`` or ``[months, K]`` on the same grid, CPI first, NaN where
+    there is no label. The target scale is fitted on the purged training labels that
+    D-052's mask admits. ``head_features`` is ``[months, P]`` on the same grid.
+    """
+    eligible = last_label_eligible_origin(fold, horizon)
+    train = [p for p in fold.train_positions if fold.month_ends[p] <= eligible]
+    test = list(fold.test_positions)
+    table = targets.reshape(targets.shape[0], -1)
+    nodes = tuple(target_nodes)
+    lookback = receptive_field(KERNEL_SIZE, DILATIONS_BY_HORIZON[horizon])
+    train_batch = _full_batch(panels, train, table, lookback)
+    test_batch = _full_batch(panels, test, table, lookback)
+    fit_mask = torch.zeros(table.shape, dtype=torch.bool)
+    fit_mask[train] = label_mask(train_batch.y_mask, train_batch.node_present, nodes)
+    head_train = head_test = None
+    if head_features is not None:
+        head_train, head_test = head_features[train], head_features[test]
+    return FoldInputs(
+        fold=fold, horizon=horizon, node_ids=panels[test[0]].node_ids, train=train_batch, test=test_batch,
+        target_nodes=nodes, scale=fit_target_scale(table, train, fit_mask), edge_index=edge_index,
+        edge_type=edge_type, make_head=make_head, head_train=head_train, head_test=head_test,
+    )
+
+
+def build_model(spec: RunSpec, inputs: FoldInputs) -> STGNN:
+    """A fresh ST-GNN for ``spec``; seed torch first for a reproducible start."""
+    return STGNN(
+        CausalTCN(len(FEATURE_NAMES), spec.horizon, hidden=spec.hidden),
+        RGATStack(spec.hidden, dropout=spec.dropout),
+        MLPDecoder(spec.hidden, dropout=spec.dropout),
+        inputs.target_nodes,
+        inputs.scale,
+        zero_graph=spec.arm == ZERO_GRAPH_ARM,
+    )
+
+
+class FitResult(NamedTuple):
+    spec: RunSpec
+    forecasts: tuple[Forecast, ...]      # one per test origin, CPI in raw units
+    losses: tuple[float, ...]            # training loss per epoch
+    h0: Tensor                           # [n_test, N, H] encoder output at the origin step
+    attention: tuple[Tensor, ...]        # one [n_test, E] per R-GAT layer at the origin step; () under Arm 5
+    embeddings: tuple[Tensor, ...]       # h¹, h² as [n_test, N, H] at the origin step; () under Arm 5
+    edge_index: Tensor                   # [2, E], so attention can be read without the fold's inputs
+    edge_type: Tensor                    # [E]
+    node_ids: tuple[str, ...]
+    seed_record: SeedRecord
+    wall_seconds: float
+
+
+def fit_one(spec: RunSpec, inputs: FoldInputs, *, epochs: int = EPOCHS) -> FitResult:
+    """Fit one fresh model on the fold's training block, then forecast its test origins."""
+    if (spec.horizon, spec.fold_id) != (inputs.horizon, inputs.fold.fold_id):
+        raise ValueError("the spec's horizon and fold do not match the inputs")
+    started = time.perf_counter()
+    _, record = seed_everything(spec.seed)
+    torch.manual_seed(spec.seed)
+    model = build_model(spec, inputs)
+    head = inputs.make_head() if inputs.make_head is not None else None
+    heads = (head,) if head is not None else ()
+
+    def linear_terms(features: Tensor | None) -> Tensor | None:
+        if head is None or features is None:
+            return None
+        terms: Tensor = head(features)
+        return terms.reshape(-1)
+
+    train = inputs.train
+    mask = label_mask(train.y_mask, train.node_present, inputs.target_nodes)
+    n_aux = len(inputs.target_nodes) - 1
+
+    def step() -> Tensor:
+        out = model(train.x, inputs.edge_index, inputs.edge_type, linear_terms(inputs.head_train))
+        return supervised_loss(out.pred, train.y, mask, inputs.scale, lam=spec.lam, n_aux=n_aux)
+
+    optimizer = make_optimizer(model, linear_heads=heads, lr=spec.lr)
+    losses = fit_fixed_epochs([model, *heads], step, optimizer, epochs)
+    for module in (model, *heads):
+        module.eval()
+    with torch.no_grad():
+        out = model(inputs.test.x, inputs.edge_index, inputs.edge_type, linear_terms(inputs.head_test))
+    forecasts = tuple(
+        Forecast(fold=inputs.fold, origin=origin, horizon=spec.horizon,
+                 target_date=origin + pd.offsets.MonthEnd(spec.horizon), model_id=MODEL_ID, arm=spec.arm,
+                 seed=spec.seed, value=float(value), target_object=Forecast.FROZEN_TARGET_OBJECT)
+        for origin, value in zip(inputs.fold.test_origins, out.pred[:, 0].tolist())
+    )
+    return FitResult(
+        spec=spec, forecasts=forecasts, losses=tuple(losses), h0=out.h0[:, -1],
+        attention=tuple(a[:, -1] for a in out.attention), embeddings=tuple(e[:, -1] for e in out.embeddings),
+        edge_index=inputs.edge_index, edge_type=inputs.edge_type, node_ids=inputs.node_ids,
+        seed_record=record, wall_seconds=time.perf_counter() - started,
+    )
+
+
+def run_matrix(
+    specs: Sequence[RunSpec],
+    inputs_for: Callable[[int, int], FoldInputs],
+    *,
+    on_result: Callable[[FitResult], None] | None = None,
+    epochs: int = EPOCHS,
+) -> tuple[FitResult, ...]:
+    """Fit every spec in order; ``inputs_for(horizon, fold_id)`` runs once per consecutive (h, fold) run.
+
+    ``on_result`` sees each result as it lands, which is where persistence (6a.2.5) hooks in.
+    """
+    # ponytail: serial loop; a per-fold multiprocessing pool if the CPU-hours ever matter
+    results: list[FitResult] = []
+    key: tuple[int, int] | None = None
+    inputs: FoldInputs | None = None
+    for spec in specs:
+        if inputs is None or key != (spec.horizon, spec.fold_id):
+            key = (spec.horizon, spec.fold_id)
+            inputs = inputs_for(*key)
+        result = fit_one(spec, inputs, epochs=epochs)
+        if on_result is not None:
+            on_result(result)
+        results.append(result)
+    return tuple(results)
+
+
+@dataclass(frozen=True)
+class EnsembleForecast:
+    """The seed-ensemble forecast at one test origin (PR-15.4); ``sd`` is the population SD over seeds."""
+
+    case: str
+    arm: str
+    horizon: int
+    fold_id: int
+    origin: pd.Timestamp
+    target_date: pd.Timestamp
+    seeds: tuple[int, ...]
+    per_seed: tuple[float, ...]
+    mean: float
+    sd: float
+    spread: float
+
+
+def ensemble(results: Sequence[FitResult]) -> tuple[EnsembleForecast, ...]:
+    """Average the seeds' forecasts at each (case, arm, horizon, fold, origin); scoring is 6b's.
+
+    Every group must hold every seed seen in ``results`` exactly once, so a half-finished
+    run raises instead of becoming a smaller ensemble.
+    """
+    groups: dict[tuple[str, str, int, int, pd.Timestamp], dict[int, Forecast]] = defaultdict(dict)
+    for result in results:
+        for forecast in result.forecasts:
+            key = (result.spec.case, forecast.arm, forecast.horizon, forecast.fold_id, pd.Timestamp(forecast.origin))
+            if forecast.seed in groups[key]:
+                raise ValueError(f"seed {forecast.seed} appears twice at {key}")
+            groups[key][forecast.seed] = forecast
+    expected = sorted({seed for members in groups.values() for seed in members})
+    out: list[EnsembleForecast] = []
+    for key in sorted(groups):
+        members = groups[key]
+        missing = sorted(set(expected) - set(members))
+        if missing:
+            raise ValueError(f"missing seed(s) {missing} at {key}")
+        values = np.array([members[seed].value for seed in expected], dtype=np.float64)
+        case, arm, horizon, fold_id, origin = key
+        out.append(EnsembleForecast(
+            case=case, arm=arm, horizon=horizon, fold_id=fold_id, origin=origin,
+            target_date=pd.Timestamp(members[expected[0]].target_date), seeds=tuple(expected),
+            per_seed=tuple(float(v) for v in values), mean=float(np.mean(values)), sd=float(np.std(values)),
+            spread=float(values.max() - values.min()),
+        ))
+    return tuple(out)

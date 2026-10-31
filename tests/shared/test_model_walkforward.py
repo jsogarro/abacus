@@ -1,0 +1,289 @@
+"""Tasks 6a.0.1, 6a.2.1, 6a.2.2, 6a.2.6: run matrix, OOS execution loop, λ contrast, seed ensembling."""
+import dataclasses
+import inspect
+import math
+import types
+import unittest
+from unittest import mock
+
+import numpy as np
+import pandas as pd
+import torch
+from torch import nn
+
+from _walkforward import state_fingerprint
+from abacus_core.experiment_contracts import Forecast
+from abacus_core.model.tensors import FEATURE_NAMES, OBSERVED, PanelTensor
+from abacus_core.model.walkforward import (
+    CASES, FoldInputs, RunSpec, budget_hours, build_fold_inputs, build_model, enumerate_runs, ensemble, fit_one,
+    run_matrix,
+)
+from abacus_core.seeding import SEEDS
+from abacus_core.timing import FoldWindow, TimingPolicy
+
+NODES = ("CPI", "A", "B", "C")
+EDGES = (torch.tensor([[1, 2, 3], [0, 0, 1]]), torch.zeros(3, dtype=torch.int64))
+SMALL = {"hidden": 4, "lr": 3e-3, "dropout": 0.1}
+
+
+def setUpModule():
+    global _previous
+    _previous = torch.are_deterministic_algorithms_enabled(), torch.get_num_threads()
+    torch.use_deterministic_algorithms(True)
+    torch.set_num_threads(1)
+
+
+def tearDownModule():
+    torch.use_deterministic_algorithms(_previous[0])
+    torch.set_num_threads(_previous[1])
+
+
+def fold(h=1, fold_id=0, train=24, test=3):
+    embargo = max(3, h - 1)
+    gap = h + embargo
+    months = tuple(pd.date_range("2000-01-31", periods=train + gap + test, freq="ME"))
+    policy = TimingPolicy(validation_months=0, test_months=test, embargo_months=embargo, purge_months=h)
+    return FoldWindow(
+        train_positions=tuple(range(train)), validation_positions=(),
+        test_positions=tuple(range(train + gap, len(months))),
+        purge_positions=tuple(range(train, train + h)), embargo_positions=tuple(range(train + h, train + gap)),
+        month_ends=months, policy_identity=policy.identity, fold_id=fold_id,
+    )
+
+
+def inputs(h=1, fold_id=0, *, aux="none", head=False, absent_until=0):
+    """A 4-node synthetic fold. ``aux``: none (K = 1), masked (K = 4, no auxiliary label), labelled (K = 4)."""
+    window = fold(h, fold_id)
+    months = len(window.month_ends)
+    gen = torch.Generator().manual_seed(100 + fold_id)
+    features = torch.randn(months, len(NODES), len(FEATURE_NAMES), generator=gen)
+    features[..., OBSERVED] = 1.0
+    features[:absent_until, 2] = 0.0                                 # node B unobserved before this month
+    panel = PanelTensor(features, pd.PeriodIndex(window.month_ends, freq="M"), NODES)
+    cpi = torch.randn(months, generator=gen)
+    if aux == "none":
+        targets, nodes = cpi, (0,)
+    else:
+        extra = torch.randn(months, 3, generator=gen) if aux == "labelled" else torch.full((months, 3), math.nan)
+        targets, nodes = torch.cat([cpi[:, None], extra], dim=1), (0, 1, 2, 3)
+    kwargs = {}
+    if head:
+        kwargs = {"make_head": lambda: nn.Linear(2, 1), "head_features": torch.randn(months, 2, generator=gen)}
+    return build_fold_inputs(window, h, {p: panel for p in range(months)}, targets, nodes, *EDGES, **kwargs)
+
+
+def spec(case="cpi_only", *, seed=0, h=1, fold_id=0, arm="arm1", **hyper):
+    lam = 0.0 if case == "cpi_only" else 0.2
+    return RunSpec(case=case, arm=arm, horizon=h, fold_id=fold_id, seed=seed, lam=lam, **(SMALL | hyper))
+
+
+def bits(t):
+    return t.detach().contiguous().view(torch.int32)
+
+
+class RunMatrixTests(unittest.TestCase):
+    def test_base_arm1_matrix_under_amendment_3(self):               # #72: 2 cases × 4 h × Arm 1 × 5 seeds × 64 folds
+        runs = enumerate_runs(horizons=(1, 3, 6, 12), fold_ids=range(64), arms=("arm1",))
+        self.assertEqual(len(runs), 2_560)
+        self.assertEqual(len(set(runs)), len(runs))
+        self.assertEqual(list(runs), sorted(runs))
+        self.assertEqual({r.seed for r in runs}, set(SEEDS))
+        self.assertTrue(all(r.lam == 0.0 for r in runs if r.case == "cpi_only"))
+        self.assertTrue(all(r.lam > 0.0 for r in runs if r.case == "forecast_all"))
+
+    def test_core_matrix_matches_pr_18_1(self):                       # 2 × 4 × 5 arms × 5 seeds × 64 folds
+        arms = tuple(f"arm{i}" for i in range(1, 6))
+        self.assertEqual(len(enumerate_runs(horizons=(1, 3, 6, 12), fold_ids=range(64), arms=arms)), 12_800)
+
+    def test_budget_reproduces_pr_18_2(self):                         # 14,080 fits at 20/30/60/120 s per fit
+        hours = [round(budget_hours(14_080, s), 1) for s in (20, 30, 60, 120)]
+        self.assertEqual(hours, [78.2, 117.3, 234.7, 469.3])
+
+    def test_cases_are_paired(self):                                  # #77: same (arm, h, fold, seed) in both cases
+        runs = enumerate_runs(horizons=(1, 6), fold_ids=range(3))
+        key = lambda r: (r.arm, r.horizon, r.fold_id, r.seed)
+        by_case = {c: sorted(key(r) for r in runs if r.case == c) for c in CASES}
+        self.assertEqual(by_case["cpi_only"], by_case["forecast_all"])
+        self.assertEqual(len(by_case["cpi_only"]), len(runs) // 2)
+
+    def test_runs_are_ordered_by_fold_first(self):                    # a fold's inputs are built once
+        runs = enumerate_runs(horizons=(1, 6), fold_ids=range(2))
+        keys = [(r.horizon, r.fold_id) for r in runs]
+        self.assertEqual(keys, sorted(keys))
+
+    def test_spec_validation(self):
+        bad = [
+            dict(case="cpi_only", lam=0.2), dict(case="forecast_all", lam=0.0), dict(case="both"),
+            dict(horizon=2), dict(fold_id=-1), dict(seed=-1), dict(seed=1.0), dict(hidden=0),
+            dict(lr=0.0), dict(dropout=1.0), dict(lam=math.nan, case="forecast_all"),
+        ]
+        base = dict(case="cpi_only", arm="arm1", horizon=1, fold_id=0, seed=0, lam=0.0, **SMALL)
+        for change in bad:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                RunSpec(**(base | change))
+
+
+class FitTests(unittest.TestCase):
+    def test_refit_is_bit_identical_and_seed_matters(self):          # PR-19.6
+        data = inputs()
+        first, again, other = fit_one(spec(), data, epochs=2), fit_one(spec(), data, epochs=2), \
+            fit_one(spec(seed=1), data, epochs=2)
+        self.assertEqual(first.losses, again.losses)
+        self.assertEqual([f.value for f in first.forecasts], [f.value for f in again.forecasts])
+        self.assertTrue(torch.equal(bits(first.h0), bits(again.h0)))
+        self.assertNotEqual([f.value for f in first.forecasts], [f.value for f in other.forecasts])
+
+    def test_fresh_state_per_fit(self):                              # the 2.2.2 rule on the real model
+        data = inputs()
+        torch.manual_seed(0)
+        baseline = state_fingerprint(build_model(spec(), data))
+        fit_one(spec(), data, epochs=2)
+        torch.manual_seed(0)
+        self.assertEqual(state_fingerprint(build_model(spec(), data)), baseline)
+
+    def test_forecasts_follow_the_contract(self):
+        data = inputs(h=6)
+        result = fit_one(spec(h=6, seed=2), data, epochs=2)
+        self.assertEqual(len(result.forecasts), len(data.fold.test_positions))
+        for forecast, origin in zip(result.forecasts, data.fold.test_origins):
+            self.assertIsInstance(forecast, Forecast)
+            self.assertEqual(forecast.origin, origin)
+            self.assertEqual(forecast.target_date, origin + pd.offsets.MonthEnd(6))
+            self.assertEqual((forecast.model_id, forecast.arm, forecast.seed), ("stgnn", "arm1", 2))
+            self.assertTrue(math.isfinite(forecast.value))
+        self.assertEqual(len(result.losses), 2)
+        n_test = len(data.fold.test_positions)
+        self.assertEqual(tuple(result.h0.shape), (n_test, len(NODES), 4))
+        self.assertEqual([tuple(a.shape) for a in result.attention], [(n_test, 3)] * 2)
+        self.assertEqual([tuple(e.shape) for e in result.embeddings], [(n_test, len(NODES), 4)] * 2)
+
+    def test_predicts_in_eval_mode(self):                             # dropout off at the test origins
+        calls, forward = [], nn.Dropout.forward
+
+        def record(module, x):
+            calls.append((torch.is_grad_enabled(), module.training))
+            return forward(module, x)
+
+        with mock.patch.object(nn.Dropout, "forward", autospec=True, side_effect=record):
+            fit_one(spec(), inputs(head=True), epochs=1)
+        self.assertIn((False, False), calls)
+        self.assertNotIn((False, True), calls)
+
+    def test_no_validation_input(self):                              # PR-3.8
+        names = set(inspect.signature(fit_one).parameters) | set(inspect.signature(run_matrix).parameters)
+        self.assertFalse({n for n in names if "valid" in n or "early" in n or "patience" in n})
+
+    def test_cpi_only_equals_forecast_all_with_auxiliary_masked(self):   # #77, D-055, A-11
+        cpi_only = fit_one(spec("cpi_only"), inputs(aux="none"), epochs=3)
+        masked = fit_one(spec("forecast_all"), inputs(aux="masked"), epochs=3)
+        self.assertEqual(cpi_only.losses, masked.losses)
+        self.assertEqual([f.value for f in cpi_only.forecasts], [f.value for f in masked.forecasts])
+        self.assertTrue(torch.equal(bits(cpi_only.h0), bits(masked.h0)))
+
+    def test_forecast_all_with_auxiliary_labels(self):               # K > 1 path
+        labelled = fit_one(spec("forecast_all"), inputs(aux="labelled"), epochs=3)
+        masked = fit_one(spec("forecast_all"), inputs(aux="masked"), epochs=3)
+        self.assertTrue(all(math.isfinite(f.value) for f in labelled.forecasts))
+        self.assertNotEqual(labelled.losses, masked.losses)
+
+    def test_target_scale_skips_absent_nodes(self):                  # D-052: a label counts only if its node is present
+        data = inputs(aux="labelled", absent_until=12)
+        cpi_only = inputs(aux="labelled")
+        rows = [p for p in data.fold.train_positions if p >= 12]
+        gen = torch.Generator().manual_seed(100)
+        torch.randn(len(data.fold.month_ends), len(NODES), len(FEATURE_NAMES), generator=gen)
+        torch.randn(len(data.fold.month_ends), generator=gen)
+        labels = torch.randn(len(data.fold.month_ends), 3, generator=gen)[rows, 1].double()
+        self.assertAlmostEqual(float(data.scale.mean[2]), float(labels.mean()), places=6)
+        self.assertNotAlmostEqual(float(data.scale.mean[2]), float(cpi_only.scale.mean[2]), places=6)
+        self.assertEqual(float(data.scale.mean[1]), float(cpi_only.scale.mean[1]))
+
+    def test_linear_head_is_fresh_and_trained(self):                 # heads enter as factories, never instances
+        data = inputs(head=True)
+        first, again = fit_one(spec(), data, epochs=2), fit_one(spec(), data, epochs=2)
+        self.assertEqual([f.value for f in first.forecasts], [f.value for f in again.forecasts])
+        bare = fit_one(spec(), inputs(), epochs=2)
+        self.assertNotEqual([f.value for f in first.forecasts], [f.value for f in bare.forecasts])
+
+    def test_arm5_returns_no_graph_outputs(self):                    # D-054
+        result = fit_one(spec(arm="arm5"), inputs(), epochs=2)
+        self.assertEqual((result.attention, result.embeddings), ((), ()))
+
+    def test_leak_guard(self):                                      # samples must sit in their own block
+        data = inputs()
+        with self.assertRaises(ValueError):
+            dataclasses.replace(data, test=data.train)
+        with self.assertRaises(ValueError):
+            dataclasses.replace(data, train=data.test)
+
+    def test_spec_must_match_inputs(self):
+        with self.assertRaises(ValueError):
+            fit_one(spec(fold_id=1), inputs(fold_id=0), epochs=1)
+        with self.assertRaises(ValueError):
+            fit_one(spec(h=6), inputs(h=1), epochs=1)
+
+
+class RunLoopTests(unittest.TestCase):
+    def test_inputs_built_once_per_fold_and_results_in_order(self):
+        specs = enumerate_runs(horizons=(1, 6), fold_ids=range(2), seeds=(0, 1), lr=3e-3, hidden=4)
+        calls, seen = [], []
+
+        def inputs_for(h, fold_id):
+            calls.append((h, fold_id))
+            return inputs(h, fold_id)
+
+        results = run_matrix(specs, inputs_for, on_result=lambda r: seen.append(r.spec), epochs=1)
+        self.assertEqual(calls, [(1, 0), (1, 1), (6, 0), (6, 1)])
+        self.assertEqual(seen, list(specs))
+        self.assertEqual([r.spec for r in results], list(specs))
+        self.assertTrue(all(len(r.forecasts) == 3 for r in results))
+
+
+def fake(case, seed, values, *, fold_id=0, arm="arm1"):
+    window = fold(fold_id=fold_id)
+    forecasts = tuple(
+        Forecast(fold=window, origin=o, horizon=1, target_date=o + pd.offsets.MonthEnd(1), model_id="stgnn",
+                 arm=arm, seed=seed, value=v, target_object=Forecast.FROZEN_TARGET_OBJECT)
+        for o, v in zip(window.test_origins, values)
+    )
+    return types.SimpleNamespace(spec=spec(case, seed=seed, fold_id=fold_id, arm=arm), forecasts=forecasts)
+
+
+class EnsembleTests(unittest.TestCase):
+    def test_mean_and_dispersion(self):                              # PR-15.4
+        per_seed = [[0.1, 0.2, 0.3], [0.5, 0.1, 0.2], [0.3, 0.3, 0.3], [0.2, 0.4, 0.6], [0.9, 0.0, 0.1]]
+        results = [fake("cpi_only", s, v) for s, v in reversed(list(zip(SEEDS, per_seed)))]
+        out = ensemble(results)
+        self.assertEqual(len(out), 3)
+        values = np.array(per_seed)
+        for i, row in enumerate(out):
+            self.assertEqual(row.seeds, SEEDS)
+            self.assertEqual(row.per_seed, tuple(values[:, i]))
+            self.assertEqual(row.mean, float(np.mean(values[:, i])))
+            self.assertEqual(row.sd, float(np.std(values[:, i])))
+            self.assertEqual(row.spread, float(values[:, i].max() - values[:, i].min()))
+            self.assertEqual((row.case, row.arm, row.horizon, row.fold_id), ("cpi_only", "arm1", 1, 0))
+
+    def test_missing_seed_raises_and_names_it(self):
+        results = [fake("cpi_only", s, [0.1, 0.2, 0.3]) for s in SEEDS]
+        results += [fake("cpi_only", s, [0.1, 0.2, 0.3], fold_id=1) for s in SEEDS if s != 3]
+        with self.assertRaisesRegex(ValueError, r"\b3\b"):
+            ensemble(results)
+
+    def test_duplicate_seed_raises(self):
+        with self.assertRaises(ValueError):
+            ensemble([fake("cpi_only", 0, [0.1, 0.2, 0.3])] * 2)
+
+    def test_cases_stay_separate(self):
+        results = [fake(c, s, [float(s)] * 3) for c in CASES for s in SEEDS]
+        out = ensemble(results)
+        self.assertEqual(sorted({r.case for r in out}), sorted(CASES))
+        self.assertEqual(len(out), 6)
+
+    def test_returns_ensemble_forecast_not_mean_error(self):         # scoring is 6b; mean first, then error
+        out = ensemble([fake("cpi_only", s, [v] * 3) for s, v in zip(SEEDS, [-1.0, 1.0, -1.0, 1.0, 0.0])])
+        self.assertEqual(out[0].mean, 0.0)                           # |mean − 0| = 0, not mean|e| = 0.8
+
+
+if __name__ == "__main__":
+    unittest.main()
