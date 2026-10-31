@@ -7,7 +7,7 @@ NumPy and torch with the spec's seed (one of ``SEEDS`` in every fold), trains fo
 fixed epoch budget with no validation input (PR-3.8, D-059), and keeps the attention and
 embeddings at the origin step only (D-054). Bit-identical refits (PR-19.6) also need
 ``torch.use_deterministic_algorithms(True)`` and one thread; that is process state, so
-the caller sets it. The AR and decomposition heads enter through ``FoldInputs.make_head``,
+the caller sets it and ``fit_one`` refuses to run without it. The AR and decomposition heads enter through ``FoldInputs.make_head``,
 a factory, so a trained head never carries into the next fit; this module imports
 neither head. The 2.2.2 harness in ``tests/shared/_walkforward.py`` drives mocks per
 origin; this module fits the real model per fold.
@@ -253,6 +253,10 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
     """Fit one fresh model on the fold's training block, then forecast its test origins."""
     if (spec.horizon, spec.fold_id, spec.arm) != (inputs.horizon, inputs.fold.fold_id, inputs.arm):
         raise ValueError("the spec's horizon, fold and arm do not match the inputs")
+    if torch.get_num_threads() != 1:
+        raise RuntimeError("fit_one needs one torch thread; the thread count changes the forecasts (PR-19.6)")
+    if not torch.are_deterministic_algorithms_enabled():
+        raise RuntimeError("fit_one needs torch.use_deterministic_algorithms(True) (PR-19.6)")
     started = time.perf_counter()
     _, record = seed_everything(spec.seed)
     torch.manual_seed(spec.seed)
@@ -336,11 +340,11 @@ class EnsembleForecast:
     spread: float
 
 
-def ensemble(results: Sequence[FitResult]) -> tuple[EnsembleForecast, ...]:
+def ensemble(results: Sequence[FitResult], *, seeds: Sequence[int] = SEEDS) -> tuple[EnsembleForecast, ...]:
     """Average the seeds' forecasts at each (case, arm, horizon, fold, origin); scoring is 6b's.
 
-    Every group must hold every seed seen in ``results`` exactly once, so a half-finished
-    run raises instead of becoming a smaller ensemble.
+    Every group must hold exactly ``seeds``, each once (PR-15.6), so a half-finished run
+    raises instead of becoming a smaller ensemble.
     """
     groups: dict[tuple[str, str, int, int, pd.Timestamp], dict[int, Forecast]] = defaultdict(dict)
     for result in results:
@@ -349,13 +353,14 @@ def ensemble(results: Sequence[FitResult]) -> tuple[EnsembleForecast, ...]:
             if forecast.seed in groups[key]:
                 raise ValueError(f"seed {forecast.seed} appears twice at {key}")
             groups[key][forecast.seed] = forecast
-    expected = sorted({seed for members in groups.values() for seed in members})
+    expected = sorted(seeds)
     out: list[EnsembleForecast] = []
     for key in sorted(groups):
         members = groups[key]
-        missing = sorted(set(expected) - set(members))
-        if missing:
+        if missing := sorted(set(expected) - set(members)):
             raise ValueError(f"missing seed(s) {missing} at {key}")
+        if extra := sorted(set(members) - set(expected)):
+            raise ValueError(f"unexpected seed(s) {extra} at {key}")
         values = np.array([members[seed].value for seed in expected], dtype=np.float64)
         case, arm, horizon, fold_id, origin = key
         out.append(EnsembleForecast(

@@ -233,6 +233,20 @@ class FitTests(unittest.TestCase):
         for variant in (inputs(head=True), inputs(edges=other_graph), inputs(aux="masked"), inputs(absent_until=3)):
             self.assertNotEqual(fit_one(spec(epochs=1), variant).inputs_digest, base)
 
+    def test_requires_deterministic_single_thread(self):             # PR-19.6: threads change the forecasts
+        torch.set_num_threads(2)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "one torch thread"):
+                fit_one(spec(epochs=1), inputs())
+        finally:
+            torch.set_num_threads(1)
+        torch.use_deterministic_algorithms(False)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "deterministic"):
+                fit_one(spec(epochs=1), inputs())
+        finally:
+            torch.use_deterministic_algorithms(True)
+
     def test_spec_must_match_inputs(self):
         with self.assertRaises(ValueError):
             fit_one(spec(fold_id=1, epochs=1), inputs(fold_id=0))
@@ -289,6 +303,14 @@ class EnsembleTests(unittest.TestCase):
         results += [fake("cpi_only", s, [0.1, 0.2, 0.3], fold_id=1) for s in SEEDS if s != 3]
         with self.assertRaisesRegex(ValueError, r"\b3\b"):
             ensemble(results)
+
+    def test_a_seed_missing_everywhere_raises(self):                 # PR-15.6 locks five seeds
+        with self.assertRaisesRegex(ValueError, r"missing seed\(s\) \[4\]"):
+            ensemble([fake("cpi_only", s, [0.1, 0.2, 0.3]) for s in SEEDS[:4]])
+        with self.assertRaisesRegex(ValueError, r"unexpected seed\(s\) \[4\]"):
+            ensemble([fake("cpi_only", s, [0.1, 0.2, 0.3]) for s in SEEDS], seeds=SEEDS[:4])
+        self.assertEqual(ensemble([fake("cpi_only", s, [0.1] * 3) for s in SEEDS[:3]], seeds=SEEDS[:3])[0].seeds,
+                         SEEDS[:3])
 
     def test_duplicate_seed_raises(self):
         with self.assertRaises(ValueError):
