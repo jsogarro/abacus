@@ -175,7 +175,7 @@ class FitTests(unittest.TestCase):
         names = set(inspect.signature(fit_one).parameters) | set(inspect.signature(run_matrix).parameters)
         self.assertFalse({n for n in names if "valid" in n or "early" in n or "patience" in n})
 
-    def test_cpi_only_equals_forecast_all_with_auxiliary_masked(self):   # #77, D-055, A-11
+    def test_cpi_only_equals_forecast_all_with_auxiliary_masked(self):   # #77, D-062, A-11
         cpi_only = fit_one(spec("cpi_only", epochs=3), inputs(aux="none"))
         masked = fit_one(spec("forecast_all", epochs=3), inputs(aux="masked"))
         self.assertEqual(cpi_only.losses, masked.losses)
@@ -207,7 +207,7 @@ class FitTests(unittest.TestCase):
         bare = fit_one(spec(epochs=2), inputs())
         self.assertNotEqual([f.value for f in first.forecasts], [f.value for f in bare.forecasts])
 
-    def test_arm5_returns_no_graph_outputs(self):                    # D-054
+    def test_arm5_returns_no_graph_outputs(self):                    # D-061
         result = fit_one(spec(arm="arm5", epochs=2), inputs(arm="arm5"))
         self.assertEqual((result.attention, result.embeddings), ((), ()))
 

@@ -11,7 +11,7 @@ and a rerun goes to a new root. The manifest's ``config_hash`` covers the spec a
 the digest of the inputs the fit read. ``forecasts.json`` repeats that identity, and
 ``read_fit`` recomputes ``config_hash`` from it and checks it against the directory, so
 a fit copied into another fit's slot is refused. The payload files carry no hash of their own. Under
-Arm 5 there is no attention or graph embedding (D-054) and ``forecasts.json``
+Arm 5 there is no attention or graph embedding (D-061) and ``forecasts.json``
 says ``"graph_outputs": "none"``. Nothing is written outside the caller's root.
 """
 from __future__ import annotations

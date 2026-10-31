@@ -1,4 +1,4 @@
-"""Tasks 4.2.5 and 4.2.6: MLP decoder g and the composed ST-GNN outputs (A-2, PR-10.6, D-054)."""
+"""Tasks 4.2.5 and 4.2.6: MLP decoder g and the composed ST-GNN outputs (A-2, PR-10.6, D-061)."""
 import math
 import unittest
 
@@ -75,7 +75,7 @@ class STGNNTests(unittest.TestCase):
         self.assertEqual(len(out.embeddings), RGAT_LAYERS)
         self.assertEqual(out.embeddings[-1].shape, (B, T, N, H))
 
-    def test_centred_linear_head_reproduces_ols_at_init(self):     # D-054 contract, A-2 nesting
+    def test_centred_linear_head_reproduces_ols_at_init(self):     # D-061 contract, A-2 nesting
         torch.manual_seed(2)
         y = torch.randn(B) + 2.5
         ar_terms, components = torch.randn(B, 1), torch.randn(B, 1) + 2.0     # uncentred, like Route A's

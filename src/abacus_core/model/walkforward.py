@@ -4,8 +4,8 @@ One fit per (case, arm, horizon, fold, seed). ``cpi_only`` is λ = 0 and ``forec
 is λ > 0 (PR-12.1); both run on the same folds, graphs and seeds, so the H2 contrast is
 paired by construction. Every fit builds fresh modules from its spec, seeds Python,
 NumPy and torch with the spec's seed (one of ``SEEDS`` in every fold), trains for the
-fixed epoch budget with no validation input (PR-3.8, D-059), and keeps the attention and
-embeddings at the origin step only (D-054). Bit-identical refits (PR-19.6) also need
+fixed epoch budget with no validation input (PR-3.8, D-066), and keeps the attention and
+embeddings at the origin step only (D-061). Bit-identical refits (PR-19.6) also need
 ``torch.use_deterministic_algorithms(True)`` and one thread; that is process state, so
 the caller sets it and ``fit_one`` refuses to run without it. The AR and decomposition heads enter through ``FoldInputs.make_head``,
 a factory, so a trained head never carries into the next fit; this module imports
@@ -128,7 +128,7 @@ class FoldInputs:
 
     ``y`` is ``[B, K]`` with CPI first. ``make_head`` returns a fresh linear head (AR,
     decomposition, or both summed) mapping ``head_train``/``head_test`` rows to ``[B]``
-    centred CPI terms, trained with the model under D-057's head groups.
+    centred CPI terms, trained with the model under D-064's head groups.
     """
 
     fold: FoldWindow

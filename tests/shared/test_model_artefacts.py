@@ -146,7 +146,7 @@ class ArtefactTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "config_hash"):
             read_fit(path.parent)
 
-    def test_arm5_has_no_graph_outputs(self):                        # D-054
+    def test_arm5_has_no_graph_outputs(self):                        # D-061
         stored = read_fit(self.write(fitted(arm="arm5")))
         self.assertEqual(stored.record["graph_outputs"], "none")
         self.assertEqual(sorted(stored.arrays), ["edge_index", "edge_type", "h0"])
