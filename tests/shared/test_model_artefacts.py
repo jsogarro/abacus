@@ -121,6 +121,23 @@ class ArtefactTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "does not match its directory"):
             read_fit(slot)
 
+    def test_relative_and_linked_paths_read(self):                   # the check uses the resolved path
+        path = self.write(fitted())
+        link = self.root / "latest"
+        link.symlink_to(path)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(path.parent)
+        for alias in (Path("seed0"), Path("../fold000/seed0"), link):
+            self.assertEqual(read_fit(alias).manifest.seed, 0)
+
+    def test_malformed_identity_is_a_value_error(self):
+        path = self.write(fitted()) / FORECASTS
+        record = json.loads(path.read_text())
+        del record["identity"]["seed"]
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "no fit identity"):
+            read_fit(path.parent)
+
     def test_config_hash_is_recomputed(self):                         # identity is checked, not only its format
         path = self.write(fitted()) / FORECASTS
         record = json.loads(path.read_text())

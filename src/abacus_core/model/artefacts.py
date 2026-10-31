@@ -121,13 +121,13 @@ def read_fit(path: Path) -> PersistedFit:
     manifest = read_manifest(path / MANIFEST)
     record: dict[str, object] = json.loads((path / FORECASTS).read_text(encoding="utf-8"))
     identity = record.get("identity")
-    if not isinstance(identity, dict):
+    if not isinstance(identity, dict) or not {*_CONFIG_IDENTITY, "seed"} <= identity.keys():
         raise ValueError(f"{path}: forecasts.json carries no fit identity")
     if _config_hash(manifest.hyperparameters, identity) != manifest.config_hash:
         raise ValueError(f"{path}: forecasts.json does not reproduce the manifest's config_hash")
     expected = (identity["case"], identity["arm"], f"h{identity['horizon']:02d}", f"fold{identity['fold_id']:03d}",
                 f"seed{identity['seed']}")
-    if path.parts[-5:] != expected or (manifest.arm, manifest.seed) != (identity["arm"], identity["seed"]):
+    if path.resolve().parts[-5:] != expected or (manifest.arm, manifest.seed) != (identity["arm"], identity["seed"]):
         raise ValueError(f"{path}: the fit does not match its directory {'/'.join(expected)}")
     with np.load(path / OUTPUTS, allow_pickle=False) as stored:
         arrays: dict[str, NDArray[np.generic]] = {name: stored[name] for name in stored.files}
