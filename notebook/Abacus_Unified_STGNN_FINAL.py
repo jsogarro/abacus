@@ -3765,7 +3765,7 @@ t6a_inputs = build_fold_inputs(t423_fold, T423_H, t423_panels, t423_targets, (t4
                                t424_graph.edge_index, t424_graph.edge_type)
 assert torch.equal(t6a_inputs.train.x, t423_train_batch.x) and torch.equal(t6a_inputs.test.x, t423_test_batch.x)
 t6a_specs = enumerate_runs(horizons=(T423_H,), fold_ids=(T423_FOLD_ID,))
-t6a_results = run_matrix(t6a_specs, {(T423_H, T423_FOLD_ID): t6a_inputs}.__getitem__)
+t6a_results = run_matrix(t6a_specs, {(T423_H, T423_FOLD_ID, "arm1"): t6a_inputs}.__getitem__)
 t6a_refit = fit_one(t6a_specs[0], t6a_inputs)
 torch.use_deterministic_algorithms(t6a_deterministic)
 torch.set_num_threads(t6a_threads)

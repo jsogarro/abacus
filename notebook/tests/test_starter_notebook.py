@@ -57,9 +57,10 @@ def forbidden_core_imports(source):
     return sorted(core - set(READ_ONLY_CORE))
 
 
-# What the guard does not do: it does not follow the imports an allowed
-# module makes for itself. Each listed module was read when it was added; the
-# model modules import torch, numpy, pandas and experiment_contracts only.
+# The static check reads only the notebook's own cells. The run-time guard is
+# installed for the whole tests/heavy run, so it also sees the imports a listed
+# module makes for itself (D-069); test_every_listed_module_loads_under_the_guard
+# checks that here. Relative imports inside abacus_core bypass it.
 IMPORT_GUARD = r'''
 import builtins
 import os

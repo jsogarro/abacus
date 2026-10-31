@@ -23,7 +23,7 @@ from abacus_core.timing import FoldWindow, TimingPolicy
 
 NODES = ("CPI", "A", "B", "C")
 EDGES = (torch.tensor([[1, 2, 3], [0, 0, 1]]), torch.zeros(3, dtype=torch.int64))
-SMALL = {"hidden": 4, "lr": 3e-3, "dropout": 0.1}
+SMALL = {"hidden": 4, "lr": 3e-3, "dropout": 0.1, "epochs": 2}
 
 
 def setUpModule():
@@ -38,22 +38,23 @@ def tearDownModule():
     torch.set_num_threads(_previous[1])
 
 
-def fold(h=1, fold_id=0, train=24, test=3):
+def fold(h=1, fold_id=0, train=24, test=3, purge=None):
     embargo = max(3, h - 1)
-    gap = h + embargo
+    purge = h if purge is None else purge
+    gap = purge + embargo
     months = tuple(pd.date_range("2000-01-31", periods=train + gap + test, freq="ME"))
-    policy = TimingPolicy(validation_months=0, test_months=test, embargo_months=embargo, purge_months=h)
+    policy = TimingPolicy(validation_months=0, test_months=test, embargo_months=embargo, purge_months=purge)
     return FoldWindow(
         train_positions=tuple(range(train)), validation_positions=(),
         test_positions=tuple(range(train + gap, len(months))),
-        purge_positions=tuple(range(train, train + h)), embargo_positions=tuple(range(train + h, train + gap)),
+        purge_positions=tuple(range(train, train + purge)), embargo_positions=tuple(range(train + purge, train + gap)),
         month_ends=months, policy_identity=policy.identity, fold_id=fold_id,
     )
 
 
-def inputs(h=1, fold_id=0, *, aux="none", head=False, absent_until=0):
+def inputs(h=1, fold_id=0, *, aux="none", head=False, absent_until=0, arm="arm1", purge=None, edges=EDGES):
     """A 4-node synthetic fold. ``aux``: none (K = 1), masked (K = 4, no auxiliary label), labelled (K = 4)."""
-    window = fold(h, fold_id)
+    window = fold(h, fold_id, purge=purge)
     months = len(window.month_ends)
     gen = torch.Generator().manual_seed(100 + fold_id)
     features = torch.randn(months, len(NODES), len(FEATURE_NAMES), generator=gen)
@@ -69,7 +70,7 @@ def inputs(h=1, fold_id=0, *, aux="none", head=False, absent_until=0):
     kwargs = {}
     if head:
         kwargs = {"make_head": lambda: nn.Linear(2, 1), "head_features": torch.randn(months, 2, generator=gen)}
-    return build_fold_inputs(window, h, {p: panel for p in range(months)}, targets, nodes, *EDGES, **kwargs)
+    return build_fold_inputs(window, h, {p: panel for p in range(months)}, targets, nodes, *edges, arm=arm, **kwargs)
 
 
 def spec(case="cpi_only", *, seed=0, h=1, fold_id=0, arm="arm1", **hyper):
@@ -116,6 +117,7 @@ class RunMatrixTests(unittest.TestCase):
             dict(case="cpi_only", lam=0.2), dict(case="forecast_all", lam=0.0), dict(case="both"),
             dict(horizon=2), dict(fold_id=-1), dict(seed=-1), dict(seed=1.0), dict(hidden=0),
             dict(lr=0.0), dict(dropout=1.0), dict(lam=math.nan, case="forecast_all"),
+            dict(arm="Arm5"), dict(arm="../escaped"), dict(arm="arm6"), dict(epochs=0), dict(epochs=2.0),
         ]
         base = dict(case="cpi_only", arm="arm1", horizon=1, fold_id=0, seed=0, lam=0.0, **SMALL)
         for change in bad:
@@ -126,8 +128,8 @@ class RunMatrixTests(unittest.TestCase):
 class FitTests(unittest.TestCase):
     def test_refit_is_bit_identical_and_seed_matters(self):          # PR-19.6
         data = inputs()
-        first, again, other = fit_one(spec(), data, epochs=2), fit_one(spec(), data, epochs=2), \
-            fit_one(spec(seed=1), data, epochs=2)
+        first, again, other = fit_one(spec(epochs=2), data), fit_one(spec(epochs=2), data), \
+            fit_one(spec(seed=1, epochs=2), data)
         self.assertEqual(first.losses, again.losses)
         self.assertEqual([f.value for f in first.forecasts], [f.value for f in again.forecasts])
         self.assertTrue(torch.equal(bits(first.h0), bits(again.h0)))
@@ -137,13 +139,13 @@ class FitTests(unittest.TestCase):
         data = inputs()
         torch.manual_seed(0)
         baseline = state_fingerprint(build_model(spec(), data))
-        fit_one(spec(), data, epochs=2)
+        fit_one(spec(epochs=2), data)
         torch.manual_seed(0)
         self.assertEqual(state_fingerprint(build_model(spec(), data)), baseline)
 
     def test_forecasts_follow_the_contract(self):
         data = inputs(h=6)
-        result = fit_one(spec(h=6, seed=2), data, epochs=2)
+        result = fit_one(spec(h=6, seed=2, epochs=2), data)
         self.assertEqual(len(result.forecasts), len(data.fold.test_positions))
         for forecast, origin in zip(result.forecasts, data.fold.test_origins):
             self.assertIsInstance(forecast, Forecast)
@@ -165,7 +167,7 @@ class FitTests(unittest.TestCase):
             return forward(module, x)
 
         with mock.patch.object(nn.Dropout, "forward", autospec=True, side_effect=record):
-            fit_one(spec(), inputs(head=True), epochs=1)
+            fit_one(spec(epochs=1), inputs(head=True))
         self.assertIn((False, False), calls)
         self.assertNotIn((False, True), calls)
 
@@ -174,15 +176,15 @@ class FitTests(unittest.TestCase):
         self.assertFalse({n for n in names if "valid" in n or "early" in n or "patience" in n})
 
     def test_cpi_only_equals_forecast_all_with_auxiliary_masked(self):   # #77, D-055, A-11
-        cpi_only = fit_one(spec("cpi_only"), inputs(aux="none"), epochs=3)
-        masked = fit_one(spec("forecast_all"), inputs(aux="masked"), epochs=3)
+        cpi_only = fit_one(spec("cpi_only", epochs=3), inputs(aux="none"))
+        masked = fit_one(spec("forecast_all", epochs=3), inputs(aux="masked"))
         self.assertEqual(cpi_only.losses, masked.losses)
         self.assertEqual([f.value for f in cpi_only.forecasts], [f.value for f in masked.forecasts])
         self.assertTrue(torch.equal(bits(cpi_only.h0), bits(masked.h0)))
 
     def test_forecast_all_with_auxiliary_labels(self):               # K > 1 path
-        labelled = fit_one(spec("forecast_all"), inputs(aux="labelled"), epochs=3)
-        masked = fit_one(spec("forecast_all"), inputs(aux="masked"), epochs=3)
+        labelled = fit_one(spec("forecast_all", epochs=3), inputs(aux="labelled"))
+        masked = fit_one(spec("forecast_all", epochs=3), inputs(aux="masked"))
         self.assertTrue(all(math.isfinite(f.value) for f in labelled.forecasts))
         self.assertNotEqual(labelled.losses, masked.losses)
 
@@ -200,13 +202,13 @@ class FitTests(unittest.TestCase):
 
     def test_linear_head_is_fresh_and_trained(self):                 # heads enter as factories, never instances
         data = inputs(head=True)
-        first, again = fit_one(spec(), data, epochs=2), fit_one(spec(), data, epochs=2)
+        first, again = fit_one(spec(epochs=2), data), fit_one(spec(epochs=2), data)
         self.assertEqual([f.value for f in first.forecasts], [f.value for f in again.forecasts])
-        bare = fit_one(spec(), inputs(), epochs=2)
+        bare = fit_one(spec(epochs=2), inputs())
         self.assertNotEqual([f.value for f in first.forecasts], [f.value for f in bare.forecasts])
 
     def test_arm5_returns_no_graph_outputs(self):                    # D-054
-        result = fit_one(spec(arm="arm5"), inputs(), epochs=2)
+        result = fit_one(spec(arm="arm5", epochs=2), inputs(arm="arm5"))
         self.assertEqual((result.attention, result.embeddings), ((), ()))
 
     def test_leak_guard(self):                                      # samples must sit in their own block
@@ -216,24 +218,42 @@ class FitTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             dataclasses.replace(data, train=data.test)
 
+    def test_training_labels_stay_out_of_the_gap(self):              # PR-3.4 purge, PR-19.3
+        data = inputs(h=3, purge=1)                                  # purge shorter than h: the filter must act
+        dropped = sorted(set(data.fold.train_positions) - set(data.train.origin.tolist()))
+        self.assertEqual(dropped, list(data.fold.train_positions[-3:]))
+        full = inputs(h=3, purge=3)
+        with self.assertRaises(ValueError):                          # 24 origins, three of whose labels reach the gap
+            dataclasses.replace(data, train=full.train)
+
+    def test_inputs_digest_covers_the_data(self):                    # the run identity names what was fitted
+        base = fit_one(spec(epochs=1), inputs()).inputs_digest
+        self.assertEqual(base, fit_one(spec(epochs=1, seed=1), inputs()).inputs_digest)
+        other_graph = (torch.tensor([[1, 2], [0, 0]]), torch.zeros(2, dtype=torch.int64))
+        for variant in (inputs(head=True), inputs(edges=other_graph), inputs(aux="masked"), inputs(absent_until=3)):
+            self.assertNotEqual(fit_one(spec(epochs=1), variant).inputs_digest, base)
+
     def test_spec_must_match_inputs(self):
         with self.assertRaises(ValueError):
-            fit_one(spec(fold_id=1), inputs(fold_id=0), epochs=1)
+            fit_one(spec(fold_id=1, epochs=1), inputs(fold_id=0))
         with self.assertRaises(ValueError):
-            fit_one(spec(h=6), inputs(h=1), epochs=1)
+            fit_one(spec(h=6, epochs=1), inputs(h=1))
+        with self.assertRaises(ValueError):
+            fit_one(spec(arm="arm2", epochs=1), inputs(arm="arm1"))
 
 
 class RunLoopTests(unittest.TestCase):
     def test_inputs_built_once_per_fold_and_results_in_order(self):
-        specs = enumerate_runs(horizons=(1, 6), fold_ids=range(2), seeds=(0, 1), lr=3e-3, hidden=4)
+        specs = enumerate_runs(horizons=(1, 6), fold_ids=range(2), arms=("arm1", "arm2"), seeds=(0, 1), lr=3e-3,
+                               hidden=4, epochs=1)
         calls, seen = [], []
 
         def inputs_for(key):                                         # a dict's __getitem__ also fits
             calls.append(key)
-            return inputs(*key)
+            return inputs(key[0], key[1], arm=key[2])
 
-        results = run_matrix(specs, inputs_for, on_result=lambda r: seen.append(r.spec), epochs=1)
-        self.assertEqual(calls, [(1, 0), (1, 1), (6, 0), (6, 1)])
+        results = run_matrix(specs, inputs_for, on_result=lambda r: seen.append(r.spec))
+        self.assertEqual(calls, [(h, f, a) for h in (1, 6) for f in (0, 1) for a in ("arm1", "arm2")])
         self.assertEqual(seen, list(specs))
         self.assertEqual([r.spec for r in results], list(specs))
         self.assertTrue(all(len(r.forecasts) == 3 for r in results))

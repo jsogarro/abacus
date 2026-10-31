@@ -14,6 +14,7 @@ origin; this module fits the real model per fold.
 """
 from __future__ import annotations
 
+import hashlib
 import math
 import time
 from collections import defaultdict
@@ -39,6 +40,7 @@ from abacus_core.seeding import SEEDS, SeedRecord, seed_everything
 from abacus_core.timing import FoldWindow
 
 CASES = ("cpi_only", "forecast_all")
+ARMS = ("arm1", "arm2", "arm3", "arm4", "arm5")   # A-2: Arms 1-4 differ by graph (Arm 2 also by features)
 LAMBDA = 0.2                        # PR-11.1 starting default for the forecast-all case
 ZERO_GRAPH_ARM = "arm5"             # A-2: Arm 5 zeroes h² for every node
 MODEL_ID = "stgnn"
@@ -46,23 +48,24 @@ MODEL_ID = "stgnn"
 
 @dataclass(frozen=True, order=True, kw_only=True)
 class RunSpec:
-    """One fit. Ordered by horizon then fold, so a fold's inputs are built once per pass."""
+    """One fit. Ordered by horizon, fold, then arm, so each (horizon, fold, arm) input is built once per pass."""
 
     horizon: int
     fold_id: int
-    case: str
     arm: str
+    case: str
     seed: int
     lam: float
     lr: float = LEARNING_RATE
     hidden: int = HIDDEN_WIDTH
     dropout: float = DROPOUT
+    epochs: int = EPOCHS
 
     def __post_init__(self) -> None:
         if self.case not in CASES:
             raise ValueError(f"case must be one of {CASES}")
-        if type(self.arm) is not str or not self.arm:
-            raise ValueError("arm must be a nonempty string")
+        if self.arm not in ARMS:
+            raise ValueError(f"arm must be one of {ARMS}")
         if self.horizon not in DILATIONS_BY_HORIZON:
             raise ValueError("horizon must be on the ladder 1, 3, 6, 12")
         if type(self.fold_id) is not int or self.fold_id < 0:
@@ -73,6 +76,8 @@ class RunSpec:
             raise ValueError("hidden must be a positive integer")
         if not math.isfinite(self.lr) or self.lr <= 0:
             raise ValueError("lr must be finite and positive")
+        if type(self.epochs) is not int or self.epochs < 1:
+            raise ValueError("epochs must be a positive integer")
         if not 0 <= self.dropout < 1:
             raise ValueError("dropout must be in [0, 1)")
         if not math.isfinite(self.lam) or (self.lam != 0 if self.case == "cpi_only" else self.lam <= 0):
@@ -80,7 +85,7 @@ class RunSpec:
 
     @property
     def hyperparameters(self) -> dict[str, float | int]:
-        return {"lr": self.lr, "hidden": self.hidden, "dropout": self.dropout, "lam": self.lam}
+        return {"lr": self.lr, "hidden": self.hidden, "dropout": self.dropout, "lam": self.lam, "epochs": self.epochs}
 
 
 def enumerate_runs(
@@ -94,12 +99,13 @@ def enumerate_runs(
     lr: float = LEARNING_RATE,
     hidden: int = HIDDEN_WIDTH,
     dropout: float = DROPOUT,
+    epochs: int = EPOCHS,
 ) -> tuple[RunSpec, ...]:
     """Every (case, arm, horizon, fold, seed), sorted; cpi_only always carries λ = 0."""
     folds = tuple(fold_ids)
     runs = sorted(
         RunSpec(horizon=h, fold_id=f, case=c, arm=a, seed=s, lam=0.0 if c == "cpi_only" else lam,
-                lr=lr, hidden=hidden, dropout=dropout)
+                lr=lr, hidden=hidden, dropout=dropout, epochs=epochs)
         for h in horizons for f in folds for c in cases for a in arms for s in seeds
     )
     if len(set(runs)) != len(runs):
@@ -127,6 +133,7 @@ class FoldInputs:
 
     fold: FoldWindow
     horizon: int
+    arm: str
     node_ids: tuple[str, ...]
     train: Sample
     test: Sample
@@ -141,6 +148,9 @@ class FoldInputs:
     def __post_init__(self) -> None:
         if not set(_positions(self.train)) <= set(self.fold.train_positions):
             raise ValueError("a training sample is not at one of the fold's training positions")
+        eligible = last_label_eligible_origin(self.fold, self.horizon)
+        if any(self.fold.month_ends[p] > eligible for p in _positions(self.train)):
+            raise ValueError("a training label reaches into the purge gap (PR-3.4)")
         if _positions(self.test) != list(self.fold.test_positions):
             raise ValueError("the test samples must be exactly the fold's test positions, in order")
         for sample in (self.train, self.test):
@@ -168,6 +178,7 @@ def build_fold_inputs(
     edge_index: Tensor,
     edge_type: Tensor,
     *,
+    arm: str = "arm1",
     make_head: Callable[[], nn.Module] | None = None,
     head_features: Tensor | None = None,
 ) -> FoldInputs:
@@ -175,7 +186,7 @@ def build_fold_inputs(
 
     ``panels`` maps each origin position to the panel as known at that origin (D-044);
     ``targets`` is ``[months]`` or ``[months, K]`` on the same grid, CPI first, NaN where
-    there is no label. The target scale is fitted on the purged training labels that
+    there is no label. ``arm`` names the graph arm the panels and edges belong to. The target scale is fitted on the purged training labels that
     D-052's mask admits. ``head_features`` is ``[months, P]`` on the same grid.
     """
     eligible = last_label_eligible_origin(fold, horizon)
@@ -192,10 +203,23 @@ def build_fold_inputs(
     if head_features is not None:
         head_train, head_test = head_features[train], head_features[test]
     return FoldInputs(
-        fold=fold, horizon=horizon, node_ids=panels[test[0]].node_ids, train=train_batch, test=test_batch,
+        fold=fold, horizon=horizon, arm=arm, node_ids=panels[test[0]].node_ids, train=train_batch, test=test_batch,
         target_nodes=nodes, scale=fit_target_scale(table, train, fit_mask), edge_index=edge_index,
         edge_type=edge_type, make_head=make_head, head_train=head_train, head_test=head_test,
     )
+
+
+def inputs_digest(inputs: FoldInputs) -> str:
+    """SHA-256 over everything a fit reads from its inputs: samples, scale, graph, targets and head."""
+    digest = hashlib.sha256()
+    digest.update(repr((inputs.arm, inputs.horizon, inputs.fold.fold_id, inputs.node_ids, inputs.target_nodes,
+                        inputs.make_head is not None)).encode())
+    tensors = [*inputs.train, *inputs.test, *inputs.scale, inputs.edge_index, inputs.edge_type]
+    tensors += [t for t in (inputs.head_train, inputs.head_test) if t is not None]
+    for tensor in tensors:
+        digest.update(repr((tensor.dtype, tuple(tensor.shape))).encode())
+        digest.update(tensor.detach().contiguous().numpy().tobytes())
+    return digest.hexdigest()
 
 
 def build_model(spec: RunSpec, inputs: FoldInputs) -> STGNN:
@@ -220,14 +244,15 @@ class FitResult(NamedTuple):
     edge_index: Tensor                   # [2, E], so attention can be read without the fold's inputs
     edge_type: Tensor                    # [E]
     node_ids: tuple[str, ...]
+    inputs_digest: str                   # inputs_digest(inputs): the data, graph and head this fit read
     seed_record: SeedRecord
     wall_seconds: float
 
 
-def fit_one(spec: RunSpec, inputs: FoldInputs, *, epochs: int = EPOCHS) -> FitResult:
+def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
     """Fit one fresh model on the fold's training block, then forecast its test origins."""
-    if (spec.horizon, spec.fold_id) != (inputs.horizon, inputs.fold.fold_id):
-        raise ValueError("the spec's horizon and fold do not match the inputs")
+    if (spec.horizon, spec.fold_id, spec.arm) != (inputs.horizon, inputs.fold.fold_id, inputs.arm):
+        raise ValueError("the spec's horizon, fold and arm do not match the inputs")
     started = time.perf_counter()
     _, record = seed_everything(spec.seed)
     torch.manual_seed(spec.seed)
@@ -250,7 +275,7 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, epochs: int = EPOCHS) -> FitRe
         return supervised_loss(out.pred, train.y, mask, inputs.scale, lam=spec.lam, n_aux=n_aux)
 
     optimizer = make_optimizer(model, linear_heads=heads, lr=spec.lr)
-    losses = fit_fixed_epochs([model, *heads], step, optimizer, epochs)
+    losses = fit_fixed_epochs([model, *heads], step, optimizer, spec.epochs)
     for module in (model, *heads):
         module.eval()
     with torch.no_grad():
@@ -265,30 +290,29 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, epochs: int = EPOCHS) -> FitRe
         spec=spec, forecasts=forecasts, losses=tuple(losses), h0=out.h0[:, -1],
         attention=tuple(a[:, -1] for a in out.attention), embeddings=tuple(e[:, -1] for e in out.embeddings),
         edge_index=inputs.edge_index, edge_type=inputs.edge_type, node_ids=inputs.node_ids,
-        seed_record=record, wall_seconds=time.perf_counter() - started,
+        inputs_digest=inputs_digest(inputs), seed_record=record, wall_seconds=time.perf_counter() - started,
     )
 
 
 def run_matrix(
     specs: Sequence[RunSpec],
-    inputs_for: Callable[[tuple[int, int]], FoldInputs],
+    inputs_for: Callable[[tuple[int, int, str]], FoldInputs],
     *,
     on_result: Callable[[FitResult], None] | None = None,
-    epochs: int = EPOCHS,
 ) -> tuple[FitResult, ...]:
-    """Fit every spec in order; ``inputs_for((horizon, fold_id))`` runs once per consecutive (h, fold) run.
+    """Fit every spec in order; ``inputs_for((horizon, fold_id, arm))`` runs once per consecutive run of that key.
 
     ``on_result`` sees each result as it lands, which is where persistence (6a.2.5) hooks in.
     """
     # ponytail: serial loop; a per-fold multiprocessing pool if the CPU-hours ever matter
     results: list[FitResult] = []
-    key: tuple[int, int] | None = None
+    key: tuple[int, int, str] | None = None
     inputs: FoldInputs | None = None
     for spec in specs:
-        if inputs is None or key != (spec.horizon, spec.fold_id):
-            key = (spec.horizon, spec.fold_id)
+        if inputs is None or key != (spec.horizon, spec.fold_id, spec.arm):
+            key = (spec.horizon, spec.fold_id, spec.arm)
             inputs = inputs_for(key)
-        result = fit_one(spec, inputs, epochs=epochs)
+        result = fit_one(spec, inputs)
         if on_result is not None:
             on_result(result)
         results.append(result)
