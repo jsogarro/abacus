@@ -19,10 +19,11 @@ NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 # added here by name, never by prefix.
 READ_ONLY_CORE = (
     "abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts",
-    "abacus_core.model", "abacus_core.model.dataset", "abacus_core.model.decoder",
-    "abacus_core.model.edges", "abacus_core.model.invariants", "abacus_core.model.loss",
-    "abacus_core.model.rgat", "abacus_core.model.tcn", "abacus_core.model.tensors",
-    "abacus_core.model.training", "abacus_core.model.walkforward", "abacus_core.seeding",
+    "abacus_core.model", "abacus_core.model.ar_skip", "abacus_core.model.dataset",
+    "abacus_core.model.decoder", "abacus_core.model.edges", "abacus_core.model.invariants",
+    "abacus_core.model.loss", "abacus_core.model.rgat", "abacus_core.model.tcn",
+    "abacus_core.model.tensors", "abacus_core.model.training", "abacus_core.model.walkforward",
+    "abacus_core.seeding",
 )
 CORE_SOURCE = ROOT / "src"
 
