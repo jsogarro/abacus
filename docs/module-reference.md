@@ -2521,7 +2521,6 @@ outside the caller's root.
   finished fit directories, filtered, in (case, arm, horizon, fold, seed)
   order with numbers compared as numbers.
 
-
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
