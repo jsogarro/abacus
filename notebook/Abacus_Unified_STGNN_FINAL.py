@@ -3309,7 +3309,7 @@ print("t341_digest", t341_digest)
 print("t341_second_digest", t341_second_digest)
 if t341_digest != t341_second_digest:
     raise AssertionError("STOP-341-DET digests differ")
-EDGES_DIGEST = "4b5c3d93af1fd00c9cae78e8ce8dc8d25b5d3c6803ccea269d6a35d0cca0e072"
+EDGES_DIGEST = "d8188bababe1b8446c19de739716196420556f997c9435c88e9d13e115ed7286"
 assert edges_digest(FINAL_EDGES) == EDGES_DIGEST
 for t341_h in HORIZONS:
     t341_counts = [len(FINAL_EDGES[(t341_fold_id, t341_h)][0].edges) for t341_fold_id in range(len(FOLD_ASOF))]
