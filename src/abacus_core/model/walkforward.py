@@ -255,8 +255,8 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
         raise ValueError("the spec's horizon, fold and arm do not match the inputs")
     if torch.get_num_threads() != 1:
         raise RuntimeError("fit_one needs one torch thread; the thread count changes the forecasts (PR-19.6)")
-    if not torch.are_deterministic_algorithms_enabled():
-        raise RuntimeError("fit_one needs torch.use_deterministic_algorithms(True) (PR-19.6)")
+    if not torch.are_deterministic_algorithms_enabled() or torch.is_deterministic_algorithms_warn_only_enabled():
+        raise RuntimeError("fit_one needs torch.use_deterministic_algorithms(True) without warn_only (PR-19.6)")
     started = time.perf_counter()
     _, record = seed_everything(spec.seed)
     torch.manual_seed(spec.seed)
@@ -354,6 +354,8 @@ def ensemble(results: Sequence[FitResult], *, seeds: Sequence[int] = SEEDS) -> t
                 raise ValueError(f"seed {forecast.seed} appears twice at {key}")
             groups[key][forecast.seed] = forecast
     expected = sorted(seeds)
+    if len(set(expected)) != len(expected):
+        raise ValueError(f"seeds {tuple(seeds)} repeats a seed")
     out: list[EnsembleForecast] = []
     for key in sorted(groups):
         members = groups[key]
