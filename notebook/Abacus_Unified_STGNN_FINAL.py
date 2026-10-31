@@ -3562,7 +3562,7 @@ t423_test_set = WindowDataset([(t423_panels[p], p) for p in t423_test], t423_tar
 t423_train_batch = next(iter(DataLoader(t423_train_set, batch_size=len(t423_train_set), shuffle=False)))
 t423_test_batch = next(iter(DataLoader(t423_test_set, batch_size=len(t423_test_set), shuffle=False)))
 assert tuple(t423_train_batch.x.shape) == (109, 31, 30, len(FEATURE_NAMES))
-assert tuple(t423_test_batch.x.shape) == (12, 31, 30, len(FEATURE_NAMES))
+assert tuple(t423_test_batch.x.shape) == (TEST_MONTHS, 31, 30, len(FEATURE_NAMES))
 assert bool(t423_train_batch.y_mask.all()) and bool(t423_test_batch.y_mask.all())
 assert bool(torch.isfinite(t423_train_batch.x).all()) and bool(torch.isfinite(t423_test_batch.x).all())
 assert bool(t423_test_batch.node_present.any(dim=1).all())
@@ -3597,7 +3597,7 @@ assert all(
 )
 with torch.no_grad():
     t423_test_prediction = t423_forward(t423_test_batch)
-assert tuple(t423_test_prediction.shape) == (12,) and bool(torch.isfinite(t423_test_prediction).all())
+assert tuple(t423_test_prediction.shape) == (TEST_MONTHS,) and bool(torch.isfinite(t423_test_prediction).all())
 print("end-to-end pass: one forward and one backward pass, loss", round(t423_loss.item(), 4))
 
 # ---- Invariant 1 (PR-19.1, Amendment 2): the naive random walk scores MASE in [0.8, 1.3]
