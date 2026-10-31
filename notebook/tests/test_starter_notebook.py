@@ -22,7 +22,7 @@ READ_ONLY_CORE = (
     "abacus_core.model", "abacus_core.model.dataset", "abacus_core.model.decoder",
     "abacus_core.model.edges", "abacus_core.model.invariants", "abacus_core.model.loss",
     "abacus_core.model.rgat", "abacus_core.model.tcn", "abacus_core.model.tensors",
-    "abacus_core.model.walkforward",
+    "abacus_core.model.training", "abacus_core.model.walkforward", "abacus_core.seeding",
 )
 CORE_SOURCE = ROOT / "src"
 
@@ -176,6 +176,17 @@ class StarterNotebookTest(unittest.TestCase):
             with self.subTest(statement=statement):
                 result = run(statement)
                 self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_every_listed_module_loads_under_the_guard(self):
+        # The run-time guard sees every import, including the ones a listed
+        # module makes for itself, so a listed module whose own abacus_core
+        # imports are not listed passes the static check and fails only in the
+        # full execution in tests/heavy. Load each one under the guard here.
+        statement = "".join(f"import {name}\n" for name in READ_ONLY_CORE)
+        result = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", IMPORT_GUARD + statement], capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_no_cell_imports_beyond_the_read_only_core(self):
         # The import guard only sees the cells this suite executes. This reads
