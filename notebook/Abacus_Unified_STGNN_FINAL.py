@@ -3721,3 +3721,69 @@ print("4.2.5-4.3.2 on fold", T423_FOLD_ID, "at h =", T423_H, ": CPI labels", int
       "; masked for the probe", int((~t425_probe).sum()), "; loss", round(float(t425_loss), 4),
       "; Invariant 4 PASS")
 
+
+# ## Phase 6a · Step 6a.0/6a.2 · Tasks 6a.0.1, 6a.2.1, 6a.2.2, 6a.2.6 — run matrix and the OOS execution loop (fold 0 smoke)
+# 
+# One fit per (case, arm, horizon, fold, seed). The CPI-only case is λ = 0 and the forecast-all case
+# λ > 0 (PR-12.1), run on the same folds, graphs and seeds, so the H2 contrast is paired by
+# construction. Every fit builds a fresh model, trains for the fixed 20 epochs with no validation
+# input (PR-3.8, D-059) and keeps attention and embeddings at the origin step (D-054). The seed
+# ensemble averages the five seeds' forecasts per origin and reports their dispersion (PR-15.4);
+# scoring is 6b's.
+# 
+# The first cell counts the matrix on this notebook's folds and prints PR-18.2's ledger. The second
+# fits fold 0 at h = 6 for both cases and all five seeds. It is a plumbing check, not a result: the
+# AR head (4.2.4a) is not wired yet, so the forecast is the training mean plus g, and auxiliary
+# labels are not defined (D-056), so both cases run with CPI as the only target and coincide by
+# construction (D-055). The full matrix is run by 6a.EXE, not here.
+# 
+
+# In[ ]:
+
+
+# 6a.0.1-run: the run matrix on this notebook's folds, and the pre-registered compute ledger (PR-18.1, PR-18.2)
+from abacus_core.model.walkforward import CASES, budget_hours, build_fold_inputs, enumerate_runs, ensemble, fit_one, run_matrix
+
+T6A_FOLDS = len(t312_folds[T423_H])
+assert all(len(t312_folds[h]) == T6A_FOLDS for h in HORIZONS)        # one fold count on the whole ladder
+t6a_matrix = enumerate_runs(horizons=HORIZONS, fold_ids=range(T6A_FOLDS))
+assert len(t6a_matrix) == len(CASES) * len(HORIZONS) * 5 * T6A_FOLDS  # 2 cases x 4 h x Arm 1 x 5 seeds x folds
+T6A_PR_18_1_FITS = 14_080                                             # Amendment 3: 64 quarterly test folds, 5 arms
+print("run matrix on this notebook's", T6A_FOLDS, "folds (2 cases x 4 h x Arm 1 x 5 seeds):", len(t6a_matrix), "fits")
+print("PR-18.2 ledger for", T6A_PR_18_1_FITS, "fits, hours at 20/30/60/120 s per fit:",
+      [round(budget_hours(T6A_PR_18_1_FITS, s), 1) for s in (20, 30, 60, 120)])
+
+
+# In[ ]:
+
+
+# 6a.2-run: fold 0 at h = 6, both cases x five seeds, fitted and seed-ensembled; a smoke test, not a result.
+t6a_deterministic, t6a_threads = torch.are_deterministic_algorithms_enabled(), torch.get_num_threads()
+torch.use_deterministic_algorithms(True)                              # PR-19.6: refits are bit-identical
+torch.set_num_threads(1)
+t6a_inputs = build_fold_inputs(t423_fold, T423_H, t423_panels, t423_targets, (t425_cpi,),
+                               t424_graph.edge_index, t424_graph.edge_type)
+assert torch.equal(t6a_inputs.train.x, t423_train_batch.x) and torch.equal(t6a_inputs.test.x, t423_test_batch.x)
+t6a_specs = enumerate_runs(horizons=(T423_H,), fold_ids=(T423_FOLD_ID,))
+t6a_results = run_matrix(t6a_specs, {(T423_H, T423_FOLD_ID): t6a_inputs}.__getitem__)
+t6a_refit = fit_one(t6a_specs[0], t6a_inputs)
+torch.use_deterministic_algorithms(t6a_deterministic)
+torch.set_num_threads(t6a_threads)
+
+assert len(t6a_results) == len(CASES) * 5
+assert all(len(r.forecasts) == len(t423_test) and np.isfinite(r.losses).all() for r in t6a_results)
+assert t6a_refit.losses == t6a_results[0].losses
+assert [f.value for f in t6a_refit.forecasts] == [f.value for f in t6a_results[0].forecasts]
+t6a_by_case = {case: [r for r in t6a_results if r.spec.case == case] for case in CASES}
+assert all(a.losses == b.losses for a, b in zip(*t6a_by_case.values()))   # K = 1: λ has nothing to weight (D-055)
+t6a_ensemble = ensemble(t6a_results)
+assert len(t6a_ensemble) == len(CASES) * len(t423_test)
+t6a_seconds = float(np.mean([r.wall_seconds for r in t6a_results]))
+print("fold", T423_FOLD_ID, "at h =", T423_H, ":", len(t6a_results), "fits,", round(t6a_seconds, 2),
+      "s per fit; seed-0 refit bit-identical; the two cases coincide at K = 1")
+print("CPU-hours at the measured rate: this notebook's matrix", round(budget_hours(len(t6a_matrix), t6a_seconds), 2),
+      "; PR-18.1's", T6A_PR_18_1_FITS, "fits", round(budget_hours(T6A_PR_18_1_FITS, t6a_seconds), 2))
+for t6a_case in CASES:
+    t6a_sd = [e.sd for e in t6a_ensemble if e.case == t6a_case]
+    print(t6a_case, ": seed SD of the forecast per origin, min", round(min(t6a_sd), 4), "max", round(max(t6a_sd), 4))
+

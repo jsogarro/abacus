@@ -271,12 +271,12 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, epochs: int = EPOCHS) -> FitRe
 
 def run_matrix(
     specs: Sequence[RunSpec],
-    inputs_for: Callable[[int, int], FoldInputs],
+    inputs_for: Callable[[tuple[int, int]], FoldInputs],
     *,
     on_result: Callable[[FitResult], None] | None = None,
     epochs: int = EPOCHS,
 ) -> tuple[FitResult, ...]:
-    """Fit every spec in order; ``inputs_for(horizon, fold_id)`` runs once per consecutive (h, fold) run.
+    """Fit every spec in order; ``inputs_for((horizon, fold_id))`` runs once per consecutive (h, fold) run.
 
     ``on_result`` sees each result as it lands, which is where persistence (6a.2.5) hooks in.
     """
@@ -287,7 +287,7 @@ def run_matrix(
     for spec in specs:
         if inputs is None or key != (spec.horizon, spec.fold_id):
             key = (spec.horizon, spec.fold_id)
-            inputs = inputs_for(*key)
+            inputs = inputs_for(key)
         result = fit_one(spec, inputs, epochs=epochs)
         if on_result is not None:
             on_result(result)

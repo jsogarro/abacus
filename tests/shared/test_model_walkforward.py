@@ -228,9 +228,9 @@ class RunLoopTests(unittest.TestCase):
         specs = enumerate_runs(horizons=(1, 6), fold_ids=range(2), seeds=(0, 1), lr=3e-3, hidden=4)
         calls, seen = [], []
 
-        def inputs_for(h, fold_id):
-            calls.append((h, fold_id))
-            return inputs(h, fold_id)
+        def inputs_for(key):                                         # a dict's __getitem__ also fits
+            calls.append(key)
+            return inputs(*key)
 
         results = run_matrix(specs, inputs_for, on_result=lambda r: seen.append(r.spec), epochs=1)
         self.assertEqual(calls, [(1, 0), (1, 1), (6, 0), (6, 1)])
