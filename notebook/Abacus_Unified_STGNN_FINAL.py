@@ -4115,7 +4115,8 @@ print("4.2.5-4.3.2 on fold", T423_FOLD_ID, "at h =", T423_H, ": CPI labels", int
 # 
 # The first cell counts the matrix on this notebook's folds and prints PR-18.2's ledger. The second
 # fits fold 0 at h = 6 for both cases and all five seeds. It is a plumbing check, not a result: the
-# AR head (4.2.4a) is not wired yet, so the forecast is the training mean plus g, and auxiliary
+# AR head (4.2.4a) is not wired yet, so the forecast is the training mean plus g. Wiring it into
+# `STGNN.linear_terms` belongs to the separate 4.2.4a alignment PR against main. Auxiliary
 # labels are not defined (D-063), so both cases run with CPI as the only target and coincide by
 # construction (D-062). The full matrix is run by 6a.EXE, not here.
 # 
