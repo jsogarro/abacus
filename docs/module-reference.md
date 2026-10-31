@@ -2319,7 +2319,8 @@ ensembling. One fit per (case, arm, horizon, fold, seed). The 2.2.2 harness in
 `tests/shared/_walkforward.py` drives mocks per origin; this module fits the
 real model per fold. Bit-identical refits (PR-19.6) also need
 `torch.use_deterministic_algorithms(True)` and one thread, which the caller
-sets, because they are process state.
+sets, because they are process state; `fit_one` raises `RuntimeError` when
+either is missing.
 
 - `CASES = ("cpi_only", "forecast_all")`, `ARMS = ("arm1", …, "arm5")`,
   `LAMBDA = 0.2` (PR-11.1's starting λ), `ZERO_GRAPH_ARM = "arm5"`,
@@ -2377,11 +2378,12 @@ sets, because they are process state.
   ...]`: fits every spec in order, calling `inputs_for((horizon, fold_id,
   arm))` once per consecutive run of that key and `on_result` after each
   fit. Serial.
-- `EnsembleForecast` and `ensemble(results) -> tuple[EnsembleForecast,
-  ...]`: the mean of the seeds' forecasts at each (case, arm, horizon, fold,
+- `EnsembleForecast` and `ensemble(results, *, seeds=SEEDS) ->
+  tuple[EnsembleForecast, ...]`: the mean of the seeds' forecasts at each (case, arm, horizon, fold,
   origin), with the per-seed values, their population SD (`ddof = 0`) and
-  their range (PR-15.4). It raises `ValueError` when a group lacks a seed
-  that another group has, naming it, or holds a seed twice. It returns
+  their range (PR-15.4). It raises `ValueError`, naming the seed, when a group
+  lacks one of `seeds`, holds a seed outside them, or holds a seed twice
+  (PR-15.6). It returns
   forecasts, not errors; scoring is 6b's.
 
 ### model/artefacts.py — Task 6a.2.5
@@ -2422,7 +2424,7 @@ outside the caller's root.
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (17),
-`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_walkforward.py` (26),
+`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_walkforward.py` (28),
 `test_model_artefacts.py` (9) and `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
