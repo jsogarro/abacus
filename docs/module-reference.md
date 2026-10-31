@@ -2320,7 +2320,7 @@ ensembling. One fit per (case, arm, horizon, fold, seed). The 2.2.2 harness in
 real model per fold. Bit-identical refits (PR-19.6) also need
 `torch.use_deterministic_algorithms(True)` and one thread, which the caller
 sets, because they are process state; `fit_one` raises `RuntimeError` when
-either is missing.
+either is missing or when determinism is set to `warn_only`.
 
 - `CASES = ("cpi_only", "forecast_all")`, `ARMS = ("arm1", …, "arm5")`,
   `LAMBDA = 0.2` (PR-11.1's starting λ), `ZERO_GRAPH_ARM = "arm5"`,
@@ -2382,8 +2382,8 @@ either is missing.
   tuple[EnsembleForecast, ...]`: the mean of the seeds' forecasts at each (case, arm, horizon, fold,
   origin), with the per-seed values, their population SD (`ddof = 0`) and
   their range (PR-15.4). It raises `ValueError`, naming the seed, when a group
-  lacks one of `seeds`, holds a seed outside them, or holds a seed twice
-  (PR-15.6). It returns
+  lacks one of `seeds`, holds a seed outside them, or holds a seed twice, and
+  when `seeds` itself repeats one (PR-15.6). It returns
   forecasts, not errors; scoring is 6b's.
 
 ### model/artefacts.py — Task 6a.2.5

@@ -240,12 +240,13 @@ class FitTests(unittest.TestCase):
                 fit_one(spec(epochs=1), inputs())
         finally:
             torch.set_num_threads(1)
-        torch.use_deterministic_algorithms(False)
-        try:
-            with self.assertRaisesRegex(RuntimeError, "deterministic"):
-                fit_one(spec(epochs=1), inputs())
-        finally:
-            torch.use_deterministic_algorithms(True)
+        for mode, warn_only in ((False, False), (True, True)):            # off, or on but only warning
+            torch.use_deterministic_algorithms(mode, warn_only=warn_only)
+            try:
+                with self.assertRaisesRegex(RuntimeError, "deterministic"):
+                    fit_one(spec(epochs=1), inputs())
+            finally:
+                torch.use_deterministic_algorithms(True)
 
     def test_spec_must_match_inputs(self):
         with self.assertRaises(ValueError):
@@ -309,6 +310,8 @@ class EnsembleTests(unittest.TestCase):
             ensemble([fake("cpi_only", s, [0.1, 0.2, 0.3]) for s in SEEDS[:4]])
         with self.assertRaisesRegex(ValueError, r"unexpected seed\(s\) \[4\]"):
             ensemble([fake("cpi_only", s, [0.1, 0.2, 0.3]) for s in SEEDS], seeds=SEEDS[:4])
+        with self.assertRaisesRegex(ValueError, "repeats a seed"):           # would double-weight seed 0
+            ensemble([fake("cpi_only", s, [0.1] * 3) for s in (0, 1)], seeds=(0, 0, 1))
         self.assertEqual(ensemble([fake("cpi_only", s, [0.1] * 3) for s in SEEDS[:3]], seeds=SEEDS[:3])[0].seeds,
                          SEEDS[:3])
 
