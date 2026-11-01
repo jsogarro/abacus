@@ -246,6 +246,44 @@ class FeatureArithmeticTests(unittest.TestCase):
                 with self.assertRaises(ArSkipError):
                     build_ar_features(self.history, origin=self.origin, horizon=horizon, lag_months=1)
 
+    def test_a_non_default_lag_count_and_window_drive_the_row(self):
+        # DU-005's two tunable terms. Hardcoding `changes[-12:]` or the `sd12` name would
+        # pass every other test in this file but fails here.
+        lags, window = 5, 6
+        vector = build_ar_features(
+            self.history, origin=self.origin, horizon=6, lag_months=1,
+            n_short_lags=lags, sd_window=window,
+        )
+        self.assertEqual(vector.names, (
+            "d0", "d1", "d2", "d3", "d4", "c6", "c12", "sd6",
+            "sin_1", "cos_1", "sin_2", "cos_2",
+        ))
+        self.assertEqual(vector.values.shape, (12,))
+
+        months = pd.period_range(self.anchor - 12, self.anchor, freq="M")
+        logs = np.log(self.history.reindex(months).to_numpy(dtype=float))
+        changes = ANNUALISATION * np.diff(logs)
+        # The short-lag columns are the five most recent changes, newest first.
+        np.testing.assert_allclose(
+            vector.values[:lags], changes[::-1][:lags], rtol=1e-12, atol=1e-12,
+        )
+        # The volatility column is the six-change sample SD, not the twelve-change one.
+        sd6 = float(vector.values[vector.names.index("sd6")])
+        self.assertAlmostEqual(sd6, float(changes[-window:].std(ddof=1)), places=12)
+        self.assertNotAlmostEqual(sd6, float(changes.std(ddof=1)), places=6)
+
+    def test_the_short_lag_count_and_window_bounds_are_enforced(self):
+        for lags in (0, 13, -1):
+            with self.subTest(n_short_lags=lags):
+                with self.assertRaises(ArSkipError):
+                    build_ar_features(self.history, origin=self.origin, horizon=6,
+                                      lag_months=1, n_short_lags=lags)
+        for window in (1, 13, 0):
+            with self.subTest(sd_window=window):
+                with self.assertRaises(ArSkipError):
+                    build_ar_features(self.history, origin=self.origin, horizon=6,
+                                      lag_months=1, sd_window=window)
+
 
 class AnchorAndVintageTests(unittest.TestCase):
     """The anchor follows the frozen lag and the actual publication dates."""
@@ -570,6 +608,36 @@ class FitMembershipTests(unittest.TestCase):
         self.assertEqual(design.exclusions[0].position, position)
         self.assertIn(str(self.fold.test_start.date()), design.exclusions[0].detail)
 
+    def test_a_label_with_no_publication_date_is_excluded_not_fitted(self):
+        # NaT fails closed: `NaT > fold.test_start` is False, so without the explicit
+        # check the row would enter the fit with no evidence it was out before the fold.
+        known = self.known_at()
+        position = self.fold.train_positions[5]
+        known[position] = pd.NaT
+        design = build_ar_design(
+            fold_histories(self.fold, self.growing_history),
+            fold=self.fold, horizon=6, labels=self.labels(), label_known_at=known,
+            lag_months=1,
+        )
+        self.assertNotIn(position, design.positions)
+        self.assertEqual(design.exclusion_reasons(), {"label_unavailable": 1})
+        self.assertEqual(design.exclusions[0].position, position)
+        self.assertIn("no publication date", design.exclusions[0].detail)
+
+    def test_a_label_published_exactly_at_the_fold_start_is_kept(self):
+        # D-056 says "no later than" the fold's first test origin, so the boundary is
+        # inclusive. Flipping the comparison to `>=` would fail this test.
+        known = self.known_at()
+        position = self.fold.train_positions[5]
+        known[position] = self.fold.test_start
+        design = build_ar_design(
+            fold_histories(self.fold, self.growing_history),
+            fold=self.fold, horizon=6, labels=self.labels(), label_known_at=known,
+            lag_months=1,
+        )
+        self.assertIn(position, design.positions)
+        self.assertEqual(design.exclusions, ())
+
     def test_a_shorter_declared_purge_excludes_exactly_h_trailing_origins_once(self):
         # Hand-built fold: the declared purge is 2 months at h = 6, so the last
         # eligible origin is h months before train_end. That is one purge, not two.
@@ -801,6 +869,27 @@ class OlsInitialisationTests(unittest.TestCase):
             fit_ar_head(self.design(bad_features, np.ones(3), horizon=horizon))
         with self.assertRaises(ArSkipError):
             fit_ar_head(self.design(matrix, np.array([1.0, np.nan, 1.0]), horizon=horizon))
+
+    def test_a_design_whose_row_width_disagrees_with_its_names_raises(self):
+        # Without the width check, `copy_` would broadcast one coefficient across every
+        # weight and return a different predictor with no error.
+        horizon = 1
+        names = ar_skip.ar_feature_names(horizon)
+        rows = tuple(
+            ar_skip.ArDesignRow(
+                position=index,
+                origin=pd.Timestamp("2000-01-31") + pd.offsets.MonthEnd(index),
+                anchor=pd.Period("2000-01", freq="M") + index,
+                features=np.full(1, 2.0),          # one feature per row, nine names
+                label=float(index),
+            )
+            for index in range(20)
+        )
+        narrow = ar_skip.ArDesign(horizon=horizon, names=names, rows=rows, exclusions=())
+        self.assertEqual(narrow.matrix.shape, (20, 1))
+        with self.assertRaises(ArSkipError) as caught:
+            fit_ar_head(narrow)
+        self.assertIn("column names", str(caught.exception))
 
     def test_a_design_wrongly_labelled_with_another_horizons_columns_raises(self):
         horizon = 6

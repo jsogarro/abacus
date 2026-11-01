@@ -1,4 +1,4 @@
-"""Task 4.3.2: regularisation and the fixed epoch budget (PR-3.8, PR-10.2, PR-10.5, D-057).
+"""Task 4.3.2: regularisation and the fixed epoch budget (PR-3.8, PR-10.2, PR-10.5, D-064).
 
 AdamW with decoupled decay: model weights at ``weight_decay``, every bias at 0, and
 the linear heads' weights (AR head 4.2.4a, decomposition head 4.2.5a) at a strictly
@@ -6,7 +6,7 @@ lower decay, with the whole head at a lower learning rate, so the OLS start stay
 default. A head may live inside the model; its parameters move to the head groups only
 if the caller lists it in ``linear_heads`` (an unlisted head gets the model's decay and
 lr). The loop takes no validation data and no loss-driven scheduler, so early stopping
-is not possible. Defaults are D-057's frozen starting values; only lr, width, dropout
+is not possible. Defaults are D-064's frozen starting values; only lr, width, dropout
 and λ are tuned (D-051). ``DROPOUT`` is the value callers pass to both ``RGATStack``
 and ``MLPDecoder``, whose own defaults stay 0 like the R-GAT's.
 """
@@ -23,7 +23,7 @@ LEARNING_RATE = 3e-3
 LINEAR_HEAD_LR_RATIO = 0.1          # frozen as a ratio so a tuned lr cannot invert PR-10.2's ordering
 WEIGHT_DECAY = 1e-1
 LINEAR_HEAD_WEIGHT_DECAY = 1e-2
-EPOCHS = 20                         # D-059: 300 let g interpolate noise and lose to the nested OLS
+EPOCHS = 20                         # D-066: 300 let g interpolate noise and lose to the nested OLS
 
 
 def _check_rate(name: str, value: float, *, positive: bool) -> None:
