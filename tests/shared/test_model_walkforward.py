@@ -278,6 +278,24 @@ class RunLoopTests(unittest.TestCase):
         self.assertEqual([r.spec for r in results], list(specs))
         self.assertTrue(all(len(r.forecasts) == 3 for r in results))
 
+    def test_workers_match_serial_bit_for_bit(self):                 # PR-19.6 holds across processes
+        specs = enumerate_runs(horizons=(1,), fold_ids=range(2), seeds=(0, 1), hidden=4, epochs=2)
+
+        def inputs_for(key):                                         # a closure: fork inherits it
+            return inputs(key[0], key[1], arm=key[2])
+
+        serial = run_matrix(specs, inputs_for)
+        seen = []
+        parallel = run_matrix(specs, inputs_for, on_result=lambda r: seen.append(r.spec), workers=2)
+        self.assertEqual(seen, list(specs))
+        self.assertEqual([r.spec for r in parallel], list(specs))
+        for a, b in zip(serial, parallel):
+            self.assertEqual(a.losses, b.losses)
+            self.assertEqual([f.value for f in a.forecasts], [f.value for f in b.forecasts])
+            self.assertTrue(torch.equal(bits(a.h0), bits(b.h0)))
+        with self.assertRaises(ValueError):
+            run_matrix(specs, inputs_for, workers=0)
+
 
 def fake(case, seed, values, *, fold_id=0, arm="arm1"):
     window = fold(fold_id=fold_id)

@@ -4170,3 +4170,85 @@ for t6a_case in CASES:
     t6a_sd = [e.sd for e in t6a_ensemble if e.case == t6a_case]
     print(t6a_case, ": seed SD of the forecast per origin, min", round(min(t6a_sd), 4), "max", round(max(t6a_sd), 4))
 
+
+# ### Task 6a.EXE — the full base matrix, timed (#83)
+# 
+# Off by default: CI's runner ceiling (#149) leaves no room for 1,040 fits, so this runs only
+# with `ABACUS_6A_FULL=1`. It fits every (case, horizon, fold, seed) on Arm 1 in
+# `ABACUS_6A_WORKERS` forked processes (default: 6, the fastest on an M1 Pro), one thread each, so the forecasts
+# are bit-identical to a serial run (PR-19.6). The as-of frames depend on the origin only, so
+# each is built once, in parallel, and shared by every fold and horizon. It prints wall time
+# per stage; with `ABACUS_6A_ROOT` set it also writes the timings and the seed-ensemble
+# forecasts there, never under the checkout. The same caveats as the smoke apply: no AR head
+# yet and K = 1, so this times the pipeline and is not a result.
+
+# In[ ]:
+
+
+# 6a.EXE-run: the full base matrix (#83), in parallel and timed; only with ABACUS_6A_FULL=1.
+import json
+import os
+import time
+
+from abacus_core.model.walkforward import map_forked
+
+if os.environ.get("ABACUS_6A_FULL") == "1":
+    T6A_WORKERS = int(os.environ.get("ABACUS_6A_WORKERS", str(min(6, os.cpu_count() or 1))))
+    t6a_clock = {"start": time.perf_counter()}
+    assert all(f.month_ends == tuple(month_ends) for h in HORIZONS for f in t312_folds[h])   # one grid
+    t6a_needed = sorted({p for h in HORIZONS for f in t312_folds[h]
+                         for p in (*f.train_positions, *f.test_positions)})
+    t6a_frames = dict(zip(t6a_needed, map_forked(lambda p: t423_frame(month_ends[p])[0], t6a_needed, T6A_WORKERS)))
+    t6a_clock["frames"] = time.perf_counter()
+    print("6a.EXE frames:", len(t6a_frames), "in", round(t6a_clock["frames"] - t6a_clock["start"]), "s", flush=True)
+
+    def t6a_inputs_for(key):
+        h, fold_id, arm = key
+        fold = t312_folds[h][fold_id]
+        scaler = fit_node_scaler(t6a_frames[fold.test_positions[0]], t312_nodes, fold.train_positions)   # D-022
+        panels = {p: build_panel_tensor(t6a_frames[p], t312_nodes, t423_seasonal, scaler)
+                  for p in (*fold.train_positions, *fold.test_positions)}
+        targets = torch.tensor(cpi_pi_target_frames[h]["target_value"].to_numpy(dtype=float))
+        graph = EDGE_INDEX[EdgeKey(arm, h, fold_id, len(t312_nodes))]
+        return build_fold_inputs(fold, h, panels, targets, (t425_cpi,), graph.edge_index, graph.edge_type, arm=arm)
+
+    t6a_full_specs = t6a_matrix
+    t6a_deterministic, t6a_threads = torch.are_deterministic_algorithms_enabled(), torch.get_num_threads()
+    torch.use_deterministic_algorithms(True)
+    torch.set_num_threads(1)
+    t6a_done = []
+
+    def t6a_progress(result):
+        t6a_done.append(result.wall_seconds)
+        if len(t6a_done) % 104 == 0 or len(t6a_done) == len(t6a_full_specs):
+            print("6a.EXE progress:", len(t6a_done), "of", len(t6a_full_specs), "fits,",
+                  round(time.perf_counter() - t6a_clock["frames"]), "s since the frames; mean fit",
+                  round(float(np.mean(t6a_done)), 2), "s", flush=True)
+
+    t6a_full = run_matrix(t6a_full_specs, t6a_inputs_for, on_result=t6a_progress, workers=T6A_WORKERS)
+    torch.use_deterministic_algorithms(t6a_deterministic)
+    torch.set_num_threads(t6a_threads)
+    t6a_clock["fits"] = time.perf_counter()
+    t6a_full_ensemble = ensemble(t6a_full)
+    assert len(t6a_full) == len(t6a_full_specs)
+    assert all(np.isfinite(r.losses).all() and all(np.isfinite(f.value) for f in r.forecasts) for r in t6a_full)
+    t6a_fit_seconds = [r.wall_seconds for r in t6a_full]
+    t6a_timing = {
+        "fits": len(t6a_full), "workers": T6A_WORKERS, "frames": len(t6a_frames),
+        "frames_wall_s": round(t6a_clock["frames"] - t6a_clock["start"], 1),
+        "fits_wall_s": round(t6a_clock["fits"] - t6a_clock["frames"], 1),
+        "fit_s_mean": round(float(np.mean(t6a_fit_seconds)), 2),
+        "fit_s_max": round(float(np.max(t6a_fit_seconds)), 2),
+        "fit_cpu_hours": round(budget_hours(1, float(np.sum(t6a_fit_seconds))), 2),
+    }
+    print("6a.EXE timing:", json.dumps(t6a_timing))
+    print("6a.EXE:", len(t6a_full_ensemble), "seed-ensemble forecasts over", len(HORIZONS), "horizons x",
+          T6A_FOLDS, "folds x", len(CASES), "cases")
+    if "ABACUS_6A_ROOT" in os.environ:
+        t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
+        t6a_out.mkdir(parents=True, exist_ok=False)
+        (t6a_out / "timing.json").write_text(json.dumps(t6a_timing, indent=2) + "\n")
+        pd.DataFrame([vars(e) for e in t6a_full_ensemble]).to_csv(t6a_out / "ensemble.csv", index=False)
+else:
+    print("6a.EXE: skipped; set ABACUS_6A_FULL=1 to run the full matrix")
+
