@@ -60,7 +60,7 @@ SNAPSHOT_GAP_MONTH = pd.Period("2025-10", "M")
 #: The one grid origin whose window spans that gap at every horizon.
 SNAPSHOT_GAP_ORIGIN = pd.Timestamp("2025-12-31")
 
-WINDOWS = {1: 1, 3: 3, 6: 6, 12: 6}
+WINDOWS = {1: 1, 3: 3, 6: 6, 12: 12}
 
 
 def monthly(values, *, start="2000-01", name=CPI) -> pd.Series:
@@ -181,8 +181,10 @@ class ColumnTests(unittest.TestCase):
             )
             self.assertEqual(levels_required(horizon), window + 1)
 
-    def test_h12_reuses_the_h6_window(self):                       # A-4: c6 at h = 12, not c12
-        self.assertEqual(spread_feature_names(12), spread_feature_names(6))
+    def test_h12_uses_a_twelve_month_window(self):                 # A-4: the cumulative h-month term
+        self.assertEqual(spread_window(12), 12)
+        self.assertEqual(matching_ar_term(12), "c12")
+        self.assertNotEqual(spread_feature_names(12), spread_feature_names(6))
 
     def test_window_matches_a_column_the_ar_head_carries(self):
         for horizon in AR_HORIZONS:
@@ -191,8 +193,9 @@ class ColumnTests(unittest.TestCase):
             expected = int(term[1:]) if term.startswith("c") else 1
             self.assertEqual(spread_window(horizon), expected)
 
-    def test_no_row_needs_the_ar_head_s_thirteen_levels(self):
-        self.assertEqual(max(levels_required(horizon) for horizon in AR_HORIZONS), 7)
+    def test_the_longest_row_needs_the_ar_head_s_thirteen_levels(self):
+        self.assertEqual(max(levels_required(horizon) for horizon in AR_HORIZONS), 13)
+        self.assertEqual(levels_required(12), 13)
 
     def test_rejects_an_unregistered_horizon(self):
         with self.assertRaises(DecompositionError) as caught:

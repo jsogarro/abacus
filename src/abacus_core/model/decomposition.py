@@ -22,10 +22,11 @@ TWO COLUMNS, NOT THREE (DU-006)
 UNITS AND COLUMN ORDER ARE FIXED
     A spread column is a difference of two annualised log percents over the
     same window, ``(1200 / W) * (log P_a - log P_b)`` each, so it is in the AR
-    head's units. ``W`` is 1, 3, 6, 6 at h = 1, 3, 6, 12, matching ``d0``,
-    ``c3``, ``c6`` and ``c6``. Order is Energy first, then Food. There is no
-    volatility term and no ``c12``, so a spread row needs ``W + 1`` levels,
-    never the AR head's thirteen.
+    head's units. ``W`` is h at every horizon, 1, 3, 6 and 12, matching ``d0``,
+    ``c3``, ``c6`` and ``c12``, each the cumulative h-month term the AR head
+    already carries. Order is Energy first, then Food. There is no volatility
+    term, so a spread row needs ``W + 1`` levels: thirteen at h = 12, the same
+    reach as the AR head's own ``c12``.
 
 THE INTERCEPT BELONGS TO THE AR HEAD (D-061, the linear-head seam)
     :class:`DecompHead` has no bias. One intercept is fitted, in the joint
@@ -114,11 +115,11 @@ ENERGY_NODE = "CPIENGNS"
 COMPONENT_NODES: tuple[str, str, str] = (CORE_NODE, FOOD_NODE, ENERGY_NODE)
 
 #: The trailing window per horizon, chosen to match a term the AR head carries.
-SPREAD_WINDOW_BY_HORIZON: Mapping[int, int] = MappingProxyType({1: 1, 3: 3, 6: 6, 12: 6})
+SPREAD_WINDOW_BY_HORIZON: Mapping[int, int] = MappingProxyType({1: 1, 3: 3, 6: 6, 12: 12})
 #: The AR column each horizon's window matches. At h = 1 that is the short lag
 #: ``d0``; there is no ``c1`` column in the AR head.
 MATCHING_AR_TERM_BY_HORIZON: Mapping[int, str] = MappingProxyType(
-    {1: "d0", 3: "c3", 6: "c6", 12: "c6"}
+    {1: "d0", 3: "c3", 6: "c6", 12: "c12"}
 )
 
 EXCLUSION_NO_COMPONENT_HISTORY = "no_component_history_for_origin"

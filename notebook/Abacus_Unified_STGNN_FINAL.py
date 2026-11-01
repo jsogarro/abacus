@@ -4295,7 +4295,7 @@ t425a_demo_expected = np.array([
 ])
 np.testing.assert_allclose(t425a_demo_vector.values, t425a_demo_expected, atol=1e-9)
 assert t425a_demo_vector.names == spread_feature_names(T425A_H)
-assert len(t425a_demo_vector.months) == t425a_demo_window + 1      # no sd or c12 term: W + 1, never 13
+assert len(t425a_demo_vector.months) == t425a_demo_window + 1      # no volatility term: W + 1 levels
 assert t425a_demo_vector.anchor == pd.Period("1994-05", "M")
 
 # Constant growth makes the spreads constant, which is what the unit check above needs

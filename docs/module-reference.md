@@ -2412,9 +2412,10 @@ publication evidence beside it (`last_known_at <= origin`) — see the
 
 The pure spread feature builder: two columns, the trailing W-month change of
 Energy minus Core and of Food minus Core, in the AR head's annualised
-log-percent units. W is 1, 3, 6, 6 at h = 1, 3, 6, 12, matching `d0`, `c3`, `c6`
-and `c6`. A row needs W + 1 levels per component, at most seven, because there
-is no sample-SD or `c12` term. Core, Food and Energy are `CPILFENS`,
+log-percent units. W is h at every horizon, 1, 3, 6 and 12, matching `d0`, `c3`,
+`c6` and `c12`, each the cumulative h-month term the AR head already carries. A
+row needs W + 1 levels per component, so thirteen at h = 12, the same reach the
+AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
 `CPIUFDNS` and `CPIENGNS`, Route A inputs rather than nodes (A-4, DU-006).
 
 - `spread_feature_names(horizon)` returns `(spread_energy_w{W},
