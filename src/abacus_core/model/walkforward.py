@@ -291,8 +291,9 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
         for origin, value in zip(inputs.fold.test_origins, out.pred[:, 0].tolist())
     )
     return FitResult(
-        spec=spec, forecasts=forecasts, losses=tuple(losses), h0=out.h0[:, -1],
-        attention=tuple(a[:, -1] for a in out.attention), embeddings=tuple(e[:, -1] for e in out.embeddings),
+        spec=spec, forecasts=forecasts, losses=tuple(losses), h0=out.h0[:, -1].clone(),   # a view keeps all T steps
+        attention=tuple(a[:, -1].clone() for a in out.attention),
+        embeddings=tuple(e[:, -1].clone() for e in out.embeddings),
         edge_index=inputs.edge_index, edge_type=inputs.edge_type, node_ids=inputs.node_ids,
         inputs_digest=inputs_digest(inputs), seed_record=record, wall_seconds=time.perf_counter() - started,
     )
