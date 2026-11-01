@@ -3874,23 +3874,46 @@ print("xgboost_forecasts", len(XGBOOST_FORECASTS), "folds_with_no_scored_label",
 # 
 # Both benchmarks now produce one `Forecast` per fold's test origin, at every horizon, validated against `experiment_contracts.Forecast`'s own origin/target-object invariants and scored against the same frozen pi^h target every other arm in this notebook is scored against. Per A-15, SARIMA is the nested comparator for the AR head (Giacomini-White); XGBoost is non-nested against the ST-GNN (DM+HLN) — neither test is run here, this cell only checks that both benchmark panels are complete and gives a descriptive MAE by horizon, not a significance verdict.
 # 
+# The cross-model MAE table below is only produced when every `(fold, horizon)` combination either model found scoreable has a *valid* forecast from *both* models. A SARIMA fit failure removes that combination from SARIMA's own summary (it is never silently dropped — it is recorded in `SARIMA_FIT_FAILURES` above), which would otherwise leave the two models' averages computed over different evaluation samples: not a common-fold comparison at all. When coverage is incomplete, the table is replaced with an explicit list of which combinations are missing and why, rather than presenting a partial comparison as if it were the full one. The SARIMA order used here, `(1, 1, 1)(0, 1, 1, 12)`, is a provisional default (D-060); it is not expected to converge on every real fold, and selecting and validating a final order is explicitly out of scope for this notebook section.
+# 
 
 # In[ ]:
 
 
 # 5-summary benchmark-panel MAE by horizon, SARIMA vs full-pool XGBoost
-t5_comparison = pd.concat([
-    SARIMA_SUMMARY.assign(model_id=SARIMABenchmark.MODEL_ID),
-    XGBOOST_SUMMARY.assign(model_id=FullPoolXGBoostBenchmark.MODEL_ID),
-], ignore_index=True)
-t5_by_horizon = (
-    t5_comparison.groupby(["h", "model_id"])["mae"]
-    .mean()
-    .unstack("model_id")
-    .sort_index()
-)
-assert set(t5_comparison["model_id"]) == {SARIMABenchmark.MODEL_ID, FullPoolXGBoostBenchmark.MODEL_ID}
-# SARIMA rows are 26 * len(HORIZONS) minus whatever SARIMA_FIT_FAILURES recorded above.
-assert len(t5_comparison) == 2 * 26 * len(HORIZONS) - len(SARIMA_FIT_FAILURES)
-print(t5_by_horizon.to_string())
+# Required: every (fold, h) either model found scoreable (a target label exists),
+# not just the ones SARIMA happened to converge on -- a fit failure must shrink
+# the comparison's scope, never silently shrink only one side of it.
+t5_sarima_valid = {(row.fold_id, row.h) for row in SARIMA_SUMMARY.itertuples() if row.n_scored > 0}
+t5_xgboost_valid = {(row.fold_id, row.h) for row in XGBOOST_SUMMARY.itertuples() if row.n_scored > 0}
+t5_required_scoreable = t5_sarima_valid | t5_xgboost_valid
+t5_common_valid = t5_sarima_valid & t5_xgboost_valid
+t5_missing = t5_required_scoreable - t5_common_valid
+
+if t5_missing:
+    print(
+        f"t5_comparison INCOMPLETE: {len(t5_missing)} of {len(t5_required_scoreable)} "
+        f"required, scoreable (fold, h) combinations lack a valid forecast from both "
+        f"models (see SARIMA_FIT_FAILURES above); the cross-model MAE table is not "
+        f"produced, since it would average the two models over different evaluation "
+        f"samples rather than a common-fold comparison."
+    )
+    for t5_fold_id, t5_h in sorted(t5_missing):
+        t5_reason = "no SARIMA fit" if (t5_fold_id, t5_h) not in t5_sarima_valid else "no XGBoost score"
+        print("  missing fold", t5_fold_id, "h", t5_h, ":", t5_reason)
+else:
+    t5_comparison = pd.concat([
+        SARIMA_SUMMARY.assign(model_id=SARIMABenchmark.MODEL_ID),
+        XGBOOST_SUMMARY.assign(model_id=FullPoolXGBoostBenchmark.MODEL_ID),
+    ], ignore_index=True)
+    t5_by_horizon = (
+        t5_comparison.groupby(["h", "model_id"])["mae"]
+        .mean()
+        .unstack("model_id")
+        .sort_index()
+    )
+    assert set(t5_comparison["model_id"]) == {SARIMABenchmark.MODEL_ID, FullPoolXGBoostBenchmark.MODEL_ID}
+    assert len(t5_comparison) == 2 * len(t5_required_scoreable)
+    print("t5_comparison complete:", len(t5_required_scoreable), "common scoreable folds")
+    print(t5_by_horizon.to_string())
 
