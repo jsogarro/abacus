@@ -4483,7 +4483,7 @@ with torch.no_grad():
 assert bool(torch.isfinite(t425a_test_prediction).all())
 print("4.2.5a actual STGNN integration:", t425a_report.summary())
 
-# ---- report-only recombination diagnostic (D-069, PR-3.12). Registered before Phase 2 runs.
+# ---- report-only recombination diagnostic (D-069, PR-3.12). Registered before it runs.
 t425a_cpi_levels = {
     p: t424a_cpi_history(t425a_fold.month_ends[p], T424A_CPI_ONLY)[0]
     for p in t425a_design.positions
