@@ -27,13 +27,13 @@ UNITS AND COLUMN ORDER ARE FIXED
     volatility term and no ``c12``, so a spread row needs ``W + 1`` levels,
     never the AR head's thirteen.
 
-THE INTERCEPT BELONGS TO THE AR HEAD (D-054, the linear-head seam)
+THE INTERCEPT BELONGS TO THE AR HEAD (D-061, the linear-head seam)
     :class:`DecompHead` has no bias. One intercept is fitted, in the joint
     least squares, and copied into ``ArHead.bias``. ``model.training``
     classifies a parameter as a bias by its name, so a head with no ``bias``
     parameter lands wholly in the decaying linear-head group, which is correct.
 
-THE ANCHOR IS COMMON TO THE THREE COMPONENTS (EX-02, D-061, the AR anchor rule)
+THE ANCHOR IS COMMON TO THE THREE COMPONENTS (EX-02, D-055, the AR anchor rule)
     With the publication lag ``L_s`` the admissible cutoff is
     ``origin_month - L_s``; the anchor is the latest reference month at or
     before that cutoff carried by all three component histories. A late
@@ -626,7 +626,7 @@ class JointFitReport:
 class DecompHead(nn.Module):
     """The trainable linear decomposition head: one weight per spread column, no bias.
 
-    The AR head owns the single intercept (D-054, the linear-head seam), so this
+    The AR head owns the single intercept (D-061, the linear-head seam), so this
     layer is built with
     ``bias=False``. Initialisation is :func:`fit_joint_heads`, which fits both
     heads in one unregularised least squares in float64. The copied parameters
@@ -682,7 +682,7 @@ def fit_joint_heads(
 ) -> tuple[ArHead, DecompHead, JointFitReport]:
     """Fit ``design.labels - target_mean`` on ``[1 | AR columns | spread columns]``.
 
-    This is D-054's contract (the linear-head seam): one unregularised least
+    This is D-061's contract (the linear-head seam): one unregularised least
     squares, with one intercept, over the rows where both halves are complete,
     so that at step 0 the sum of the two heads is exactly the joint OLS fit and
     g = 0 nests the linear benchmark.
@@ -692,9 +692,9 @@ def fit_joint_heads(
     the labels by a constant shifts only the coefficient on the constant column.
     The default 0.0 fits the raw labels, the convention
     :func:`~abacus_core.model.ar_skip.fit_ar_head` uses. Passing the fold's
-    TargetScale mean gives D-054's centred fit, which is what a run whose
+    TargetScale mean gives D-061's centred fit, which is what a run whose
     decoder adds ``target_mean`` back to every prediction needs (DU-006,
-    D-067).
+    D-068).
 
     The solution is split by column: the intercept and the AR block go into a
     fresh :class:`~abacus_core.model.ar_skip.ArHead`, the two spread weights
@@ -789,7 +789,7 @@ def linear_terms(
 ) -> Tensor:
     """``[B]`` linear part of the forecast: the AR head plus the decomposition head.
 
-    This is what STGNN takes as ``linear_terms`` for target 0 (D-054, the
+    This is what STGNN takes as ``linear_terms`` for target 0 (D-061, the
     linear-head seam). Both
     heads belong in ``model.training.param_groups``' ``linear_heads``.
     """

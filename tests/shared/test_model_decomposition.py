@@ -628,7 +628,7 @@ class JointFitTests(unittest.TestCase):
         """Centring the labels shifts the coefficient on the constant column alone.
 
         That is what lets one call serve both conventions: 0.0 for ar_skip's raw
-        labels, the fold's TargetScale mean for D-054's centred fit.
+        labels, the fold's TargetScale mean for D-061's centred fit.
         """
         _, _, _, design = joint_fixture(6)
         _, _, raw = fit_joint_heads(design)
@@ -736,7 +736,7 @@ class HeadTests(unittest.TestCase):
 
 
 class STGNNSeamTests(unittest.TestCase):
-    """The D-054 contract (the linear-head seam), with the real two heads.
+    """The D-061 contract (the linear-head seam), with the real two heads.
 
     STGNN adds ``target_mean`` back to every prediction (decoder.py:97), so the
     joint fit is given the same mean and the two cancel: step 0 reproduces the
@@ -916,7 +916,7 @@ class SyntheticRecoveryTests(unittest.TestCase):
 
 
 class PublicationLagTests(unittest.TestCase):
-    """L_s = 1 for the three components, by measurement against CPIAUCNS (D-061).
+    """L_s = 1 for the three components, by measurement against CPIAUCNS (D-055).
 
     The frozen table carries a lag for CPIAUCNS only. These tests enforce the
     equality the components' lag is read from, so it is measured rather than

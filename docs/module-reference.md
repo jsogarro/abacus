@@ -2245,10 +2245,10 @@ feature tensor the encoder reads.
   `target_nodes[k]`. Target 0 must be CPI and also adds `linear_terms`
   (`[batch]`), the seam for the AR head (4.2.4a) and the decomposition head
   (4.2.5a), which must predict the centred target y − μ_CPI as one joint
-  OLS fit with an intercept (D-054). That joint design is the AR columns with
+  OLS fit with an intercept (D-061). That joint design is the AR columns with
   the two Energy-minus-Core and Food-minus-Core spread columns, DU-006
-  superseding D-054's component-forecast wording. `zero_graph=True` is Arm 5: h² is zero
-  for every node and the R-GAT is skipped. It raises `ValueError` for empty,
+  reparameterising A-4's component forecasts. `zero_graph=True` is Arm 5: h² is
+  zero for every node and the R-GAT is skipped. It raises `ValueError` for empty,
   repeated or negative `target_nodes`, a target node outside the panel, a
   `scale` of the wrong length, or `linear_terms` that are not `[batch]`.
 
@@ -2448,10 +2448,10 @@ is no sample-SD or `c12` term. Core, Food and Energy are `CPILFENS`,
   solution is split by column: the intercept and the AR block into the
   `ArHead`, the two spread weights into the `DecompHead`. At step 0 the two
   heads sum to the joint OLS fit, so g = 0 nests the linear benchmark
-  (D-054, the linear-head seam). `target_mean` moves the intercept alone,
+  (D-061, the linear-head seam). `target_mean` moves the intercept alone,
   every slope being identical either way: the default `0.0` reproduces
   `ar_skip.fit_ar_head`'s raw-label convention, and the fold's `TargetScale`
-  mean gives D-054's centred fit, which is the one a run whose decoder adds
+  mean gives D-061's centred fit, which is the one a run whose decoder adds
   `target_mean` back needs. Rank deficiency takes NumPy's minimum-norm
   solution and is reported. A design whose matrix is narrower than its
   declared column names raises.
@@ -2459,13 +2459,13 @@ is no sample-SD or `c12` term. Core, Food and Energy are `CPILFENS`,
   owns the single intercept, and `model.training.param_groups` classifies a
   parameter as a bias by name, so a head with no `bias` parameter decays
   wholly in the linear-head group, at the same decay as the AR head's weight
-  (D-063, AR weight decay). Pass both heads:
+  (D-057, AR weight decay). Pass both heads:
   `make_optimizer(model, linear_heads=(ar_head, decomp_head))`.
   `linear_terms(ar_head, decomp_head, x_ar, x_spread)` is the `[batch]` seam
   value `STGNN` takes for target 0.
 - `recombination_diagnostic(component_changes, headline_changes, *, horizon,
   headline_coefficient, food_coefficient, energy_coefficient)` is report only
-  (D-068, PR-3.12). It runs the no-intercept OLS of headline's W-month change
+  (D-069, PR-3.12). It runs the no-intercept OLS of headline's W-month change
   on the three components' and inverts DU-006's reparameterisation into
   implied Core, Food and Energy weights. It returns a
   `RecombinationDiagnostic`: the fit (`horizon`, `window`, `n_rows`, `rank`,
@@ -2477,7 +2477,7 @@ is no sample-SD or `c12` term. Core, Food and Energy are `CPILFENS`,
 - The three components carry no `publication_lag_months` in
   `frozen_series_config_v1.json`; L_s = 1 is CPIAUCNS's frozen lag, and the
   release-date equality it rests on is asserted in
-  `tests/shared/test_model_decomposition.py` and in the notebook (D-067).
+  `tests/shared/test_model_decomposition.py` and in the notebook (D-068).
   Core and Energy have no ALFRED vintage before 1996-12-12, so origins before
   it read DU-001's oldest-vintage proxy; Food is contemporaneous throughout.
   The proxy and the early exclusions both end inside the development sample.

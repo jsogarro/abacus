@@ -4110,16 +4110,16 @@ print("4.2.5-4.3.2 on fold", T423_FOLD_ID, "at h =", T423_H, ": CPI labels", int
 # minus Core and of Food minus Core, with W = 1, 3, 6, 6 at h = 1, 3, 6, 12, matching a term the
 # AR head already carries (DU-006). Both heads are fitted in one OLS with a single intercept,
 # which the AR head owns, so at step 0 the forecast is exactly the uncentred joint OLS fit and
-# g = 0 still nests the linear benchmark (D-054).
+# g = 0 still nests the linear benchmark (D-061).
 # 
 # The fit is given the fold's target mean, the same mean the decoder adds back to every
 # prediction, so the two cancel at step 0. Passing 0.0 instead fits the raw labels, which is
 # `ar_skip.fit_ar_head`'s convention; the choice moves the intercept and leaves every slope
-# (D-067).
+# (D-068).
 # 
 # The three components are Route A inputs rather than nodes, so they carry no frozen
 # publication lag. L_s = 1 is taken from CPIAUCNS and the release-date equality it rests on is
-# asserted below (D-067). Core and Energy have no ALFRED vintage before 1996-12-12, so origins
+# asserted below (D-068). Core and Energy have no ALFRED vintage before 1996-12-12, so origins
 # before it read DU-001's oldest-vintage proxy; Food is contemporaneous throughout. The proxy
 # and the early exclusions both stop inside the development sample, which the audit at the end
 # of this section measures. This section checks the joint OLS initialisation, one backward pass
@@ -4142,7 +4142,7 @@ T425A_FOLD_ID = T424A_FOLD_ID
 T425A_SEED = 2          # separate from T424A_SEED so this section cannot move earlier RNG checks
 T425A_WINDOW = spread_window(T425A_H)
 
-# ---- L_s for the three components, measured against CPIAUCNS rather than assumed (D-067).
+# ---- L_s for the three components, measured against CPIAUCNS rather than assumed (D-068).
 # They are route_a_not_nodes, so frozen_series_config_v1.json carries no row for them.
 T425A_LAG = T424A_LAG
 assert T425A_LAG == int(t311_frozen["series"][CPI_NODE]["publication_lag_months"])
@@ -4461,7 +4461,7 @@ assert bool(t425a_head.weight.grad.abs().sum() > 0)
 assert all(p.grad is None or bool(torch.isfinite(p.grad).all()) for p in t425a_model.parameters())
 
 # The two heads' optimizer grouping is covered in tests/shared/test_model_decomposition.py:
-# model.training is not an admitted notebook import (D-058), so it is checked there, where
+# model.training is not an admitted notebook import (D-065), so it is checked there, where
 # both heads land in the linear-head group and only the AR intercept escapes decay.
 
 # Test origins take the forecast-facing matrix, which raises rather than dropping a row.
@@ -4483,7 +4483,7 @@ with torch.no_grad():
 assert bool(torch.isfinite(t425a_test_prediction).all())
 print("4.2.5a actual STGNN integration:", t425a_report.summary())
 
-# ---- report-only recombination diagnostic (D-068, PR-3.12). Registered before Phase 2 runs.
+# ---- report-only recombination diagnostic (D-069, PR-3.12). Registered before Phase 2 runs.
 t425a_cpi_levels = {
     p: t424a_cpi_history(t425a_fold.month_ends[p], T424A_CPI_ONLY)[0]
     for p in t425a_design.positions
@@ -4557,7 +4557,7 @@ print(t425a_audit_frame.to_string(index=False))
 print("   every proxied row and every early exclusion falls inside the development sample")
 print("   validation origins 2000-01 to 2010-12: no exclusion at any horizon")
 
-# ---- what the spread half costs the AR fit, per horizon, on fold 0 (D-067).
+# ---- what the spread half costs the AR fit, per horizon, on fold 0 (D-068).
 t425a_cpi_cache = {}
 t425a_cost = []
 for t425a_h in HORIZONS:
