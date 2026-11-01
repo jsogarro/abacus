@@ -4539,7 +4539,7 @@ for t425a_h in HORIZONS:
         "first_failure": str(t425a_failures[0].date()) if t425a_failures else "none",
         "last_failure": str(t425a_failures[-1].date()) if t425a_failures else "none",
         "test_period_failures": sum(
-            1 for origin in t425a_failures if origin >= pd.Timestamp("2011-01-31")
+            1 for origin in t425a_failures if origin >= pd.Timestamp("2010-01-31")
         ),
         "proxied_rows": len(t425a_proxy_rows),
         "last_proxied": str(t425a_proxy_rows[-1].date()) if t425a_proxy_rows else "none",
@@ -4549,13 +4549,15 @@ t425a_audit_frame = pd.DataFrame(t425a_audit)
 # reference month 2025-10 is absent for all four series (the recorded invariant-9 exception).
 assert t425a_audit_frame["test_period_failures"].tolist() == [1, 1, 1, 1]
 assert t425a_audit_frame["last_failure"].tolist() == ["2025-12-31"] * 4
-assert t425a_audit_frame["no_window"].tolist() == [3, 5, 8, 8]
+assert t425a_audit_frame["no_window"].tolist() == [3, 5, 8, 14]   # W + 1 levels: 13 at h = 12
 assert t425a_audit_frame["last_proxied"].tolist() == ["1996-11-30"] * 4
 assert t424a_rejected_origins == ["2025-12-31"]        # the AR head's own rejection, from 4.2.4a
 print("\nDU-001 proxy and spread-window audit (metadata only, NOT a forecast run):")
 print(t425a_audit_frame.to_string(index=False))
 print("   every proxied row and every early exclusion falls inside the development sample")
-print("   validation origins 2000-01 to 2010-12: no exclusion at any horizon")
+print("   the spread half costs the AR fit no rows at fold 0 at any horizon:",
+      "both halves need 13 levels at h = 12, and the AR head already excludes those origins")
+print("   validation origins 2000-01 to 2009-12: no exclusion at any horizon")
 
 # ---- what the spread half costs the AR fit, per horizon, on fold 0 (D-068).
 t425a_cpi_cache = {}
