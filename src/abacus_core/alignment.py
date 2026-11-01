@@ -17,7 +17,7 @@ import pandas as pd
 
 from .temporal import DateLike, events_asof, validate_events
 
-__all__ = ["AlignmentError", "AlignmentPolicy", "ALIGNMENT_COLUMNS", "align_monthly"]
+__all__ = ["AlignmentError", "AlignmentPolicy", "ALIGNMENT_COLUMNS", "align_monthly", "align_monthly_asof"]
 
 Cadence = Literal["M", "D", "W", "Q"]
 Mode = Literal["passthrough", "last_released", "last", "mean", "sum"]
@@ -256,6 +256,51 @@ def align_monthly(events: pd.DataFrame, origins: Sequence[DateLike],
         snapshot = events_asof(frame, origin)
         for policy in normalized.values():
             rows.append(_row_for(snapshot, origin, policy))
+    result = pd.DataFrame.from_records(rows, columns=list(ALIGNMENT_COLUMNS))
+    result.attrs = {
+        key: deepcopy(events.attrs[key])
+        for key in ("date_provenance", "raw_observations", "raw_missing_observations",
+                    "frequencies", "period_policies", "provider_frequencies")
+        if key in events.attrs
+    }
+    result.attrs["alignment_coverage"] = _COVERAGE
+    result.attrs["alignment_policy_series"] = list(normalized)
+    return result
+
+
+def align_monthly_asof(events: pd.DataFrame, asof: DateLike, periods: Sequence[DateLike],
+                       policies: Mapping[str, AlignmentPolicy]) -> pd.DataFrame:
+    """Align several economic periods to one shared event-availability cutoff.
+
+    ``align_monthly`` uses each of its origins for two things at once: which
+    economic period to aggregate, and the event-availability cutoff for
+    selecting a version. That conflation is wrong for a lagged-feature table
+    read from a single forecast origin: period *P* (a past month) needs
+    "as known at *asof*" (the forecast origin), not "as known at *P*'s own
+    end" — the latter would freeze *P* to its first release forever, even at
+    a later *asof* that has already seen *P*'s own revision or first
+    disclosure. Here every period shares the one ``events_asof(events, asof)``
+    snapshot, so a value unavailable at its own period's end can still
+    appear once ``asof`` reaches its actual release date, while a correction
+    released after ``asof`` still cannot appear for any period.
+    """
+    if not isinstance(policies, Mapping) or not policies:
+        raise AlignmentError("At least one alignment policy is required")
+    normalized: dict[str, AlignmentPolicy] = {}
+    for key, policy in policies.items():
+        if type(key) is not str or not isinstance(policy, AlignmentPolicy):
+            raise AlignmentError("Policies must map identifiers to AlignmentPolicy values")
+        if key != policy.series or key in normalized:
+            raise AlignmentError("Policy keys must match unique series identifiers")
+        normalized[key] = policy
+    period_grid = _origins(periods)
+    cutoff = _origins([asof])[0]
+    frame = validate_events(events)
+    snapshot = events_asof(frame, cutoff)
+    rows: list[dict[str, object]] = []
+    for period in period_grid:
+        for policy in normalized.values():
+            rows.append(_row_for(snapshot, period, policy))
     result = pd.DataFrame.from_records(rows, columns=list(ALIGNMENT_COLUMNS))
     result.attrs = {
         key: deepcopy(events.attrs[key])
