@@ -13,11 +13,25 @@
 !/scripts/
 !/scripts/verify-local.sh
 !/scripts/run_required_suite.py
+!/scripts/code_map.py
+!/scripts/pre_push_check.py
 
 # AI coding agent instructions: AGENTS.md is canonical, these point to it.
 !/.cursor/
 !/.cursor/rules/
 !/.cursor/rules/abacus.mdc
+
+# Shared agent skills, one directory per skill (see AGENTS.md "Agent skills").
+!/.claude/
+!/.claude/skills/
+!/.claude/skills/**
+!/.claude/settings.json
+!/.claude/hooks/
+!/.claude/hooks/*.sh
+
+# Git hooks, enabled by scripts/setup.sh (core.hooksPath).
+!/.githooks/
+!/.githooks/pre-push
 
 # Pinned notebook/script environment; the dashboard image lives outside this repository.
 !/Dockerfile
@@ -91,11 +105,14 @@
 !/tests/shared/
 !/tests/shared/*.py
 !/tests/shared/**/*.py
+!/tests/shared/test_model_ar_skip.py
 !/tests/shared/test_timing.py
 !/tests/heavy/
 !/tests/heavy/*.py
 !/tests/tooling/
 !/tests/tooling/*.py
+!/tests/tooling_git/
+!/tests/tooling_git/*.py
 
 # Shared notebook tests only; notebook utilities and generated outputs stay local.
 !/notebook/tests/
@@ -175,6 +192,14 @@ data/derived-v5/*
 !/verification/v1-alfred-vintages/report.md
 !/verification/v1-alfred-vintages/observation_vs_vintage.md
 !/verification/v1-alfred-vintages/observation_vs_vintage.csv
+# Extended sweep: Heera's full 51-predictor + target/surrogate pool.
+!/verification/v1-alfred-vintages/sweep_pool.py
+!/verification/v1-alfred-vintages/classify.py
+!/verification/v1-alfred-vintages/predictors_51.csv
+!/verification/v1-alfred-vintages/targets_surrogates.csv
+!/verification/v1-alfred-vintages/pool_classified.csv
+!/verification/v1-alfred-vintages/pool_classified.md
+!/verification/v1-alfred-vintages/coverage_by_start_date.md
 
 # Task 1.1.4a and Task 1.3.0: frozen Arm 1 config, one-off checks, parity test.
 !/config/frozen_series_config_v1.json

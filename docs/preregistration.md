@@ -1,6 +1,6 @@
 **PROJECT ABACUS — MASTER BLUEPRINT v5 (LOCKED)**
 
-**Version 1.2 — amended from v1.1 (frozen 2026-09-24T04:10:27Z)**
+**Version 1.3 — amended from v1.2 (frozen 2026-09-28T15:41:22Z)**
 
 **PART A · FINAL-CUT PROPOSAL CHANGES (COMPLETE REDLINE)**
 
@@ -60,9 +60,9 @@ pî_h(t->t+h) = AR/decomposition head (explicit, linear) + g( [ h⁰_CPI ‖ h�
 | Parameter | Setting |
 | :---- | :---- |
 | Training window | 120 months, rolling, fixed-width (not expanding) |
-| Study period | 1990–2025, gated on the ALFRED first-vintage verification (A-5). Fallback: 2000–2025. |
+| Study period | 1990–2025. |
 | Horizon ladder | h = 6 PRIMARY · h = 3 supporting sub-arm · h = 1 statistical-power arm · h = 12 descriptive-only arm. All four run OOS. |
-| Fold cadence | Annual re-estimation · monthly forecast origins · monthly vintage slicing |
+| Fold cadence | Quarterly re-estimation · monthly forecast origins · monthly vintage slicing |
 | Purge | Training origins t ∈ [win_start, win_end − h] |
 | Embargo | E = max(3, h−1) months, applied after the purge boundary |
 | Input lookback | May extend before the window start (inputs, not labels). Standard specification: up to 31 months. Arm 2 FFD lookback is l* months per series (A-6), bounded above by L_max — the 75th percentile of the measured unconstrained l* distribution across FFD-eligible series (A-6.3). L_max is derived from measurement on pre-2000 data, not asserted as a constant, and may exceed 31; it is not open-ended. The l*/d* determination uses each series' own available history back to its observation start (never 2000 or later), not a fixed shared development window. |
@@ -70,13 +70,13 @@ pî_h(t->t+h) = AR/decomposition head (explicit, linear) + g( [ h⁰_CPI ‖ h�
 
 * **Labels per fold:** h = 1 → 116 · h = 3 → 114 · h = 6 → 109 · h = 12 → 97.
 
-* **Test origins:** 312 monthly test origins across 26 folds (2000-01 to 2025-12). The 312 count includes origins whose label is realized after 2025-12 and therefore cannot be scored at that horizon, so the scoreable count and n_eff are reported per horizon: h = 1 → 311 scoreable, n_eff ≈ 311 · h = 3 → 309, n_eff ≈ 103 · h = 6 → 306, n_eff ≈ 51 · h = 12 → 300, n_eff ≈ 25.
+* **Test origins:** 192 monthly test origins across 64 quarterly test folds (2010-01 to 2025-12). The 192 count includes origins whose label is realized after 2025-12 and therefore cannot be scored at that horizon, so the scoreable count and n_eff are reported per horizon: h = 1 → 191 scoreable, n_eff ≈ 191 · h = 3 → 189, n_eff ≈ 63 · h = 6 → 186, n_eff ≈ 31 · h = 12 → 180, n_eff ≈ 15. The validation period 2000–2009 supplies a further 120 monthly origins, reported separately and never pooled with the test figures.
 
 **Why necessary.** 120 months roughly doubles Granger residual df versus 60 and roughly doubles effective labels. The horizon ladder resolves the central tension: the relational hypothesis is most plausible at medium horizons but n_eff collapses as T/h — h = 6 anchors, h = 1 supplies power, h = 12 supplies the best-prior descriptive result, h = 3 bridges. The embargo scales because targets are MA(h−1) overlapping by construction; a fixed 3 months is inadequate at h = 6 and h = 12.
 
-**Why annual re-estimation.** Arithmetic: monthly re-estimation is 12× the compute (312 origins vs 26 folds) and would consume roughly 475 GPU-hours against a 100–150 budget. Policy institutions re-estimate annually and update data monthly; this mirrors that. Expanding windows are rejected because they break fold-comparability of the graph-stability diagnostic.
+**Why quarterly re-estimation.** Annual re-estimation leaves a fitted model and an estimated graph in service for up to eleven months, and an h = 12 label from the last origin of a fold year is realised twenty-four months after the fit. The forecast is therefore made from a model materially older than the data it is fed, which is not how a forecasting system is operated and which weakens the comparison against the benchmarks the success criterion names. Quarterly shortens the gap to two months. The cost is compute: at 64 quarterly test folds the run matrix is 14,080 fits against 5,720, and the budget holds at or below 30 s per fit. Expanding windows remain rejected because they break fold-comparability of the graph-stability diagnostic. Each quarter's edges are estimated at that quarter's first origin, so the backward leak that D-022 rejects within an annual fold does not arise.
 
-**Why 1990.** Under a 120-month window, a 2000 start pushes the first origin to 2010-01, yielding 180 origins and n_eff ≈ 15 at h = 12 — insufficient for any inferential claim. A 1990 start yields 312 test origins, of which 300 are scoreable at h = 12 — the final 12 (2025-01 to 2025-12) have labels landing after 2025-12 — giving n_eff ≈ 25 at h = 12. The proposal already contemplates this.
+**Why 1990.** Under a 120-month window the first origin cannot precede the study start plus ten years, so a 2000 start would put the first origin at 2010-01, which is the first test origin, and leave no validation period at all. A 1990 start is what makes a validation period possible. The study therefore runs 1990–2025: 1990–1999 supplies the initial training history and the two frozen pre-2000 determinations, 2000–2009 is the validation period at 120 monthly origins, and 2010–2025 is the test period at 192. n_eff at h = 12 falls to roughly 15, below the figure an earlier version of this section called insufficient for inferential claims. That is accepted rather than overlooked: Amendment 1 makes h = 6 the sole gating horizon and PR-15.5 makes the h = 12 arm descriptive rather than inferential, so no claim rests on the count that falls furthest.
 
 **Not bloat.** Window length and embargo are config integers. The horizon ladder reuses the identical pipeline — Proposal §3.6.4 already specifies that pipeline, edges and baseline panel are reused unchanged at each horizon.
 
@@ -126,8 +126,8 @@ They enter through a skip-style bottom-up decomposition path, architecturally id
 | :---- | :---- |
 | Never-revised market prices (WTI, gasoline, natural gas, rates, breakevens, gold) | Use the observation series directly. Hash on first pull so any later restatement is detected rather than silently absorbed. |
 | Revision-prone releases, first-vintage ≤ fold origin | Retrieve the vintage as of the forecast origin. |
-| Revision-prone releases, first-vintage > fold origin | Feature MASKED (absent) for that fold. Never substituted with latest-revision values. Node presence logged per fold. |
-| Study start | max(1990, earliest date at which ≥80% of the candidate pool has vintage coverage) |
+| Revision-prone releases, first-vintage > fold origin | Feature MASKED (absent) for that fold. Never substituted with latest-revision values. Node presence logged per fold. **[Superseded by PR-4.3 under Amendment 3: the oldest-vintage proxy replaces masking.]** |
+| Study start | max(1990, earliest date at which ≥80% of the candidate pool has vintage coverage) **[Superseded by PR-3.2 under Amendment 3: study start = 1990; coverage is a measurement, not a gate.]** |
 
 * **Retrieval mechanics.** One get_series_all_releases call per series returns the full (reference_date × vintage_date) matrix; persist, hash, slice locally at every origin. O(N), not O(F·N) — roughly 30 API calls.
 
@@ -135,9 +135,9 @@ They enter through a skip-style bottom-up decomposition path, architecturally id
 
 * **FFD eligibility floor, Arm 2 only.** An otherwise-FFD-eligible series requires at least 84 months (7 years) of its own observed history strictly before 2000 to enter the d*-search at all. Below that floor the series skips the search entirely and takes d = 1 — identical to Arm 1's treatment. Automatic, no exceptions, no case-by-case override.
 
-**Why necessary.** This supersedes Proposal §3.4.1's "fall back to latest-vintage values" rule, a live leakage channel for any revision-prone release. It is also the gate determining whether the 120-month window with a 1990 start is achievable — ALFRED archives what FRED archived, and coverage is highly series-specific.
+**Why necessary.** This supersedes Proposal §3.4.1's "fall back to latest-vintage values" rule, a live leakage channel for any revision-prone release. It is also the gate determining whether the 120-month window with a 1990 start is achievable — ALFRED archives what FRED archived, and coverage is highly series-specific. **[Superseded by PR-3.2 under Amendment 3: this is no longer a gate.]**
 
-**Why masking, not backfilling.** Backfilling imports exactly the look-ahead the project exists to prevent. Masking is leakage-free, prior-free, and reuses the masked-loss/staleness machinery already built at V1.
+**Why masking, not backfilling.** Backfilling imports exactly the look-ahead the project exists to prevent. Masking is leakage-free, prior-free, and reuses the masked-loss/staleness machinery already built at V1. **[Superseded by PR-4.3 under Amendment 3; see amendment item 2 for the oldest-vintage proxy and its five control steps.]**
 
 **Not bloat.** Reuses existing infrastructure and removes a fallback branch.
 
@@ -158,12 +158,12 @@ H0 : g_0 = ... = g_(p-1) = 0
 | Lag order | p = 6, fixed ex ante, decoupled from h. PERMANENT — never tuned, never searched, not a hyperparameter (A-10). BIC-then-report-F is prohibited: the p-value is not uniform under the null when the lag was chosen on the same data, and BH would control nothing. |
 | Seasonal controls | Fourier-2 (4 terms) in EVERY equation, EVERY pair, EVERY horizon, BOTH arms. PERMANENT — never tuned (A-10). |
 | Test statistic | HAC-robust Wald, Newey–West, bandwidth L = max(h−1, 4). Mandatory: residuals are MA(h−1) by construction and the OLS F over-rejects badly. |
-| Test family | All ordered pairs, minus construction-overlap pairs (A-9), minus CPI components (Route A, A-4). Quarterly candidates tested at p_q = 2 in a separately-labelled low-power sub-family. m ≈ 918 at N = 30. |
+| Test family | All ordered pairs, minus construction-overlap pairs (A-9), minus CPI components (Route A, A-4). Quarterly candidates tested at p_q = 2 in a separately-labelled low-power sub-family. m = 860 at N = 30. |
 | Multiplicity | BH q = 0.05, primary and permanent. No switching rule. BY (Benjamini–Yekutieli) survivor counts reported as a zero-cost standing diagnostic. |
 | Per-fold estimation | Edges re-estimated for every fold from that fold's training window only. |
 | Empty-graph fallback | The proposal's own minimal nearest-neighbour correlation graph, unchanged. Trigger rate reported per fold. |
 
-* Arm 2 runs its own fully independent BH correction pass across the same m ≈ 918 candidate pairs, entirely separate from Arm 1's. Pooling the two arms' p-values into one family would make the arms non-comparable.
+* Arm 2 runs its own fully independent BH correction pass across the same m = 860 candidate pairs, entirely separate from Arm 1's. Pooling the two arms' p-values into one family would make the arms non-comparable.
 
 **A-6.2 · Arm 1 transformation — frozen ex-ante standard differencing**
 
@@ -227,7 +227,7 @@ d* is determined once, on pre-2000 data only — each series using its own avail
 
 **Why L_max is measured rather than asserted.** τ = 10⁻⁴ alone leaves l* unbounded, which for low-d series implies lookback windows of hundreds of months the monthly history does not contain. A single asserted constant in the other direction (l* fixed at 120 for every series) overcorrects: it imposes a 240-month total history requirement — 120 lookback plus the 120-month training window — on every series regardless of its own persistence, which would mask boundary-constrained series out of Arm 2 for the entire study period. Any hand-picked constant (31, 36, 60, 120) is an unmeasured placeholder passed off as derived — the precise failure mode this specification eliminates everywhere else. The joint-constrained search instead lets each series use exactly as much memory as its own measured persistence justifies, capped at a ceiling read off the observed distribution. Committing to the percentile formula before the numbers are seen preserves the same discipline that forbids BIC-then-report-F: the rule is fixed ex ante, and only its arithmetic is completed later. Measuring on each series' own pre-2000 history rather than a shared 120-month block costs nothing in leakage terms — all of it precedes the first OOS origin — and materially improves the reliability of the estimate for long-history series.
 
-**Why the 1990–1999 development boundary, and the deliberate divergence from the Build Plan.** The isolated development sample is 1990–1999 rather than 2000–2015 because, under a 120-month rolling window with annual re-estimation, OOS testing runs continuously from roughly 2000 through 2025; a 2000–2015 sample therefore sits inside the OOS region and overlaps the true test years of roughly 16 of the 26 folds — a soft look-ahead. 1990–1999 achieves complete non-overlap with all 26 folds at zero cost to headline power, since no forecast origin can precede 2000-01 in any case, so that decade was never going to contribute an OOS observation. The considered alternative — validate 1990–2015, test 2015–2025 only — is rejected: it would roughly halve n_eff at h = 12, the scarcest resource in this design, to serve a tuning task that does not need that much data. Note explicitly: the Build Plan's generic Task 6a.1.1 convention specifies "the isolated 2000–2015 sub-sample" as the shared default across all project waves. The CPI wave intentionally overrides that default here, for the fold-structure reasons above. This override is recorded rather than silent, precisely so it does not become a new unreconciled cross-document inconsistency of the kind that produced the original 2000–2015 artefact.
+**Why a real validation period.** The previous design made 1990–1999 an isolated development sample and tuned inside it on sub-windows of two to five years. Those sub-windows do not resemble the ten-year rolling window the test folds use, so the tuning did not transfer: the method tuned was not the method tested. The validation period is therefore 2000–2009, forecast from rolling windows ending before each validation origin, under the same geometry as the test folds. 1990–1999 remains the training history those windows draw on, and keeps the two frozen determinations that must sit on pre-2000 data: the Arm 1 stationarity classification and the Arm 2 d\*/L_max search. The test period is 2010–2025 and is never touched by tuning. The cost is n_eff: the test period falls from 26 fold years to 16, test origins from 312 to 192, and n_eff at h = 6 from roughly 51 to roughly 31. This is accepted because Amendment 1 made h = 6 the sole gating horizon and h = 12 descriptive-only, so the count that falls furthest carries no inferential weight, and because a tuning procedure whose results do not transfer is worth less than the origins it costs.
 
 **Not bloat.** Removes: the per-fold ADF step, the per-fold differencing branch, the BIC lag search, the standalone Johansen diagnostic. Adds: one covariance-estimator swap, four seasonal regressors, one frozen flag list, one outer loop of 20 ADF calls per eligible series.
 
@@ -301,7 +301,7 @@ d* is determined once, on pre-2000 data only — each series using its own avail
 
 | Class | Members | Treatment |
 | :---- | :---- | :---- |
-| Genuine neural-network hyperparameters | λ (multi-output weight), hidden width | Starting defaults λ = 0.2, width = 16. Final operating values set through ordinary hyperparameter tuning during normal model development on the 1990–1999 isolated development sample (the same isolated sample used for the Arm 1 and Arm 2 transformation determinations, A-6.2 / A-6.3). Tuning runs as a nested walk-forward inside that sample, using shorter inner windows than the outer design — roughly 60–84 months train, 12-month validate, rolled forward to yield 2–4 inner train/validate cycles rather than a single static split. Shorter inner windows are used deliberately: a full 120-month inner window would fit barely one cycle inside a 120-month sample. This is proportionate to what is actually being confirmed — two coarse, already-argued defaults, not a blind high-dimensional search. Not a separately named, separately costed pre-registered exercise. No contingency ladder. Note: this boundary intentionally overrides the Build Plan's generic Task 6a.1.1 "2000–2015 sub-sample" default for the CPI wave (A-6.4). |
+| Genuine neural-network hyperparameters | λ (multi-output weight), hidden width | Starting defaults λ = 0.2, width = 16. Final operating values set through ordinary hyperparameter tuning during normal model development on the 2000–2009 validation period (PR-3.9), forecast from rolling windows ending before each validation origin under the same geometry as the test folds. Shorter inner windows are not used. The previous design tuned on sub-windows of 60–84 months inside the 1990–1999 sample because a full 120-month inner window fits barely one cycle in a ten-year block; that constraint disappears once tuning runs on its own period, and a tuning result obtained under a geometry different from the test folds does not transfer. This stays proportionate to what is being confirmed: two coarse, already-argued defaults, not a blind high-dimensional search. Not a separately named, separately costed pre-registered exercise. No contingency ladder beyond PR-18.5's recorded reduction. Note: this boundary intentionally overrides the Build Plan's generic Task 6a.1.1 "2000–2015 sub-sample" default for the CPI wave (A-6.4). |
 | Frozen statistical parameters — NOT hyperparameters, NEVER tuned | p = 6 (Granger lag order); Fourier-2 (seasonal control specification) | Frozen by argument, permanently. Both are inputs to the same hypothesis test whose p-values feed the BH correction. Adaptive selection of either — by any mechanism, including a development-sample search — breaks BH's p-value uniformity assumption, the identical failure mode that invalidates BIC-then-report-F lag selection. |
 
 **Why necessary.** λ and hidden width enter only the loss function and never a reported p-value; searching them is ordinary practice. p and the seasonal specification enter the null distribution of every Granger test in the family; searching them contaminates every p-value BH then operates on. The line is drawn at whether the parameter touches a p-value.
@@ -394,7 +394,7 @@ Change — mandatory, all reported at every horizon, all on identical folds, vin
 | Seed aggregation | Ensemble-mean forecast metrics primary — average the 5 seeds' predictions first, then compute the error once. Per-seed dispersion reported alongside. |
 | n_eff | Reported with every significance statistic, n_eff ≈ T_oos/h |
 
-**Why necessary.** Proposal §3.6.2's directional-accuracy definition is degenerate. The ensemble-mean convention is the honest deployment object. n_eff is the only defence against over-reading an h = 12 result with ~25 effective observations.
+**Why necessary.** Proposal §3.6.2's directional-accuracy definition is degenerate. The ensemble-mean convention is the honest deployment object. n_eff is the only defence against over-reading an h = 12 result with ~15 effective observations.
 
 **Maps to:** Proposal §3.6.2; Build Plan Tasks 6b.1.1, 6b.1.2.
 
@@ -470,21 +470,21 @@ DM + Harvey–Leybourne–Newbold retained for genuinely non-nested comparisons 
 
 **B.1 · Compute budget — final, five arms**
 
-**Run matrix (annual re-estimation, 1990–2025, 26 annual folds, 312 monthly origins):**
+**Run matrix (quarterly re-estimation, 1990–2025, 64 quarterly test folds, 192 monthly test origins):**
 
 | Component | Fits |  |
 | :---- | :---- | :---- |
-| Core OOS: 2 supervision arms × 4 horizons × 5 graph arms × 5 seeds × 26 folds | 5,200 |  |
-| N-sensitivity (N = 20, N = 40; Arm 1 only; primary horizon; 2 supervision arms × 5 seeds × 26 folds) | 520 |  |
+| Core OOS: 2 supervision arms × 4 horizons × 5 graph arms × 5 seeds × 64 folds | 12,800 |  |
+| N-sensitivity (N = 20, N = 40; Arm 1 only; primary horizon; 2 supervision arms × 5 seeds × 64 folds) | 1,280 |  |
 | SA-block sensitivity | 0 — cancelled |  |
-| Development-sample tuning | Not separately itemized — folded into ordinary development effort (A-10) |  |
-| Total OOS fits | 5,720 |  |
-| Assumed s/fit | OOS GPU-hours (5,720 fits) | Verdict vs 100–150 budget |
+| Validation-period tuning | Reduced matrix per PR-18.5, recorded in `docs/DECISIONS.md` before tuning runs. Not included in the totals above |  |
+| Total OOS fits | 14,080 |  |
+| Assumed s/fit | OOS GPU-hours (14,080 fits) | Verdict vs 100–150 budget |
 | --- | --- | --- |
-| 20 s | 31.8 | Comfortable |
-| 30 s | 47.7 | Comfortable |
-| 60 s | 95.3 | Comfortable, reduced margin |
-| 120 s | 190.7 | Over budget |
+| 20 s | 78.2 | Comfortable |
+| 30 s | 117.3 | Inside, little margin — 137.3 of 150 with the 20-hour reserve |
+| 60 s | 234.7 | Over budget |
+| 120 s | 469.3 | Over budget |
 
 * No timing pilot is run. Per-fit time is an unmeasured placeholder. If it becomes a problem once training starts it is addressed reactively; no contingency ladder is pre-registered. The reactive levers, for reference only: seed count (5 → 3), horizon count (drop h = 12 or h = 3 from OOS), graph-arm count (drop Arm 4), hidden-width grid.
 
@@ -555,7 +555,7 @@ The deepened TCN worsening the label ratio argues simultaneously toward the fore
 
 * XGBoost's V1+ presence changes what a null H1 means. If the ST-GNN loses to XGBoost on the full 30-node candidate pool, the proposal's own stated criterion — that the graph adds nothing a well-regularised nonlinear baseline does not already capture — is met directly and in V1, rather than inferred.
 
-**PART C · FINAL CANDIDATE TABLE — 30 NODES**
+**PART C · FINAL CANDIDATE TABLE — 31 CANDIDATE ROWS (N = 30: 29 PREDICTORS PLUS THE CPI TARGET)**
 
 **Target:** CPIAUCNS — annualized forward cumulative h-month log change (A-1).
 
@@ -695,7 +695,7 @@ The deepened TCN worsening the label ratio argues simultaneously toward the fore
 | U. Michigan 1-year expected inflation | MICH | Expectations → wage bargaining and price setting. Ang, Bekaert & Wei's survey-superiority result is established at the 1-year horizon — a near-exact match to the primary target. Household expectations are gasoline-driven ⇒ redundancy vs the energy block is a live question the screen resolves | 1 | Ang, Bekaert & Wei; Faust & Wright | MAJOR upgrade |
 | Chicago Fed National Financial Conditions Index | NFCI | Financial conditions → credit, demand, pricing power. Indirect and slow ⇒ better matched to h=6–12 | 2 | Goulet Coulombe et al. | Upgrade vs h=1–3 |
 
-* **Count:** 30 candidate nodes (31 with the CPI target). Ordered directed pairs = 930, less ~12 construction-overlap-excluded ⇒ m ≈ 918 per Granger arm, each BH-corrected independently.
+* **Count:** 30 candidate nodes, the CPI target among them. Ordered directed pairs = 870, less 10 construction-overlap-excluded ⇒ m = 860 per Granger arm.
 
 * **Arm 2 FFD-eligible:** 20 of 30. The 10 rate-type / index-type series (three underlying-inflation measures, UNRATE, AWHMAN, TCU, FEDFUNDS, GS10, MICH, NFCI) enter Arm 2 identically to Arm 1. The count is unchanged in v5 — eligibility is by economic class, not by the new history floor.
 
@@ -812,7 +812,7 @@ The deepened TCN worsening the label ratio argues simultaneously toward the fore
 
 **Why the ceilings differ.** The arms hit different walls at different N. CPI-only's wall is supervision scarcity — 109 labels against ~4,500 parameters — which auxiliary supervision directly relieves. Forecast-all's wall is representational: aggregating N factor-redundant neighbours into a 16–32-dimensional message converges toward a noisy leading principal component regardless of label count, and monthly U.S. macro panels are well approximated by ~8 factors (McCracken & Ng 2016). Auxiliary supervision partially mitigates even this — reconstructing each node's own dynamics penalises over-smoothed representations — so the gap is positive but second-order.
 
-**Retained sensitivity arm:** N = 20 and N = 40, Arm 1 only, primary horizon, real-data OOS, 520 fits. N = 20 is the informative direction if the screen proves underpowered at N = 30; N = 40 sits at the forecast-all ceiling and above the CPI-only ceiling, which is the point of a ceiling test. Scope does not extend to Arm 2 — Arm 1 is the base-case experiment and the node-count robustness question is specifically about the primary hypothesis test.
+**Retained sensitivity arm:** N = 20 and N = 40, Arm 1 only, primary horizon, real-data OOS, 1,280 fits. N = 20 is the informative direction if the screen proves underpowered at N = 30; N = 40 sits at the forecast-all ceiling and above the CPI-only ceiling, which is the point of a ceiling test. Scope does not extend to Arm 2 — Arm 1 is the base-case experiment and the node-count robustness question is specifically about the primary hypothesis test.
 
 * The N = 50 configuration is documentation only. Part D is the ordered global union, not a run list.
 
@@ -835,13 +835,13 @@ The deepened TCN worsening the label ratio argues simultaneously toward the fore
 
 | # | Gate | Timing | Blocks | Rule |
 | :---- | :---- | :---- | :---- | :---- |
-| V-1 | ALFRED first-vintage coverage sweep, all 30 candidates | Week 1, before Task 1.2.1 at scale | Study start (PR-3.2) | Study start = max(1990, earliest date with ≥80% pool vintage coverage). The one remaining critical-path item. |
+| V-1 | ALFRED first-vintage coverage sweep, all 30 candidates | Week 1, before Task 1.2.1 at scale | Study start (PR-3.2) | Study start = max(1990, earliest date with ≥80% pool vintage coverage). **[Discharged by PR-3.2 under Amendment 3: the sweep ran at #122, the ≥80% rule cannot be satisfied, and the study start is 1990 with coverage reported as a measurement.]** |
 | V-2 | NSA variant verification, all 30 series | Task 1.1.4 | Node set; SA-exception decisions | Any series with no NSA variant and no justified A-12 exception is dropped |
 | V-3 | SA-exception check for MEDCPIM158SFRBCLE, TRMMEANCPIM158SFRBCLE, CORESTICKM159SFRBATL | Task 1.1.4 | Underlying-inflation block | NSA variant exists ⇒ use it. None ⇒ include SA with the two-item disclosure (A-12) |
 | V-4 | TCU NSA check | Task 1.1.4 | TCU inclusion | No NSA variant ⇒ drop TCU |
 | V-5 | Series-level fact checks: IREXFUELS start · WPUSOP1000 status (substitute WPUID62?) · Michigan 5–10yr FRED ID · PERMITNSA start · WPUID61/PPICRM post-2014 restructuring · GOLDAMGBD228NLBM availability · CORESTICKM159SFRBATL · WPSFD49207 start | Task 1.1.4 | Configuration dictionary | Substitute (documented) or drop (documented) per A-8's mechanical rule |
 | V-6 | Construction-overlap list frozen and published | Task 1.1.4 | Edge estimator | Published in the report appendix |
-| V-7 | d* and l* determination, all FFD-eligible series, on pre-2000 data only — each series using its own available history up to 1999-12, not a shared fixed window | Task 1.1.4 | Arm 2 | Three mechanical steps per A-6.3: (i) apply the 84-month pre-2000 history floor — series below it take d = 1 automatically; (ii) run the unconstrained ADF-search (τ = 10⁻⁴) on every series clearing the floor and record natural d* and implied l*; (iii) set L_max = the 75th percentile of that l* distribution, then take d* = min{d ∈ grid : ADF rejects at 5% AND l*(d) ≤ L_max}, falling back to d = 1 if nothing satisfies both. Frozen into the configuration dictionary; d*, l* and cap-binding status reported per series; Arm 2 node availability per fold derived from l* (A-5) |
+| V-7 | d* and l* determination, all FFD-eligible series, on pre-2000 data only — each series using its own available history up to 1999-12, not a shared fixed window | Ablation block, before any Arm 2 run | Arm 2 | Three mechanical steps per A-6.3: (i) apply the 84-month pre-2000 history floor — series below it take d = 1 automatically; (ii) run the unconstrained ADF-search (τ = 10⁻⁴) on every series clearing the floor and record natural d* and implied l*; (iii) set L_max = the 75th percentile of that l* distribution, then take d* = min{d ∈ grid : ADF rejects at 5% AND l*(d) ≤ L_max}, falling back to d = 1 if nothing satisfies both. Frozen into the configuration dictionary; d*, l* and cap-binding status reported per series; Arm 2 node availability per fold derived from l* (A-5) |
 | V-8 | DTWEXBGS H.10 linked-history check | Task 1.1.4 | Stretch table row 45 only | Continuous ⇒ eligible at order 45. Not continuous ⇒ remains excluded |
 
 **F.1.3 · Closed — no further action**
@@ -878,17 +878,18 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | ID | Content | Status |
 | :---- | :---- | :---- |
 | PR-3.1 | Window: 120 months, rolling, fixed-width | [LOCKED] |
-| PR-3.2 | Study start = max(1990, ≥80% pool vintage coverage date) | [VERIFY — V-1] |
-| PR-3.3 | Annual re-estimation · monthly origins · monthly vintage slicing | [LOCKED] |
+| PR-3.2 | Study start = 1990. Pool vintage coverage is computed and reported as a measurement, not a gate; the ≥80% coverage date is the documented boundary between the proxied era and the genuine point-in-time era | [LOCKED — Amendment 3, V-1 discharged] |
+| PR-3.3 | Quarterly re-estimation · monthly origins · monthly vintage slicing | [LOCKED — Amendment 3] |
 | PR-3.4 | Purge: t ∈ [win_start, win_end − h] | [LOCKED] |
 | PR-3.5 | Embargo: E = max(3, h−1) | [LOCKED] |
 | PR-3.6 | Labels/fold: 116 / 114 / 109 / 97 at h = 1/3/6/12 | [LOCKED] |
 | PR-3.7 | Pre-window input lookback permitted. Standard: up to 31 months. Arm 2: l* months per series, bounded above by L_max (PR-5.3). Labels never extend before the window | [LOCKED] |
 | PR-3.8 | No early stopping; fixed epoch budget; no in-fold validation carve-out | [LOCKED] |
-| PR-3.9 | Development sample: 1990–1999, isolated — complete non-overlap with all 26 OOS folds, whose test years run from 2000 onward. Used for: ordinary hyperparameter tuning (λ, width), the frozen Arm 1 stationarity determination, and the frozen Arm 2 d*/L_max determination. Never touched by OOS evaluation. For the Arm 1 and Arm 2 transformation determinations specifically, each series uses its own available history back to its observation start, never touching 2000 or later, rather than being clipped to a shared 1990–1999 window. This boundary intentionally overrides the Build Plan's generic Task 6a.1.1 "2000–2015 sub-sample" default for the CPI wave; the override is recorded, not silent (A-6.4) | [LOCKED] |
+| PR-3.9 | Development sample: 1990–1999, carrying the frozen Arm 1 stationarity determination and the frozen Arm 2 d\*/L_max determination. Validation period: 2000–2009, forecast from rolling windows ending before each validation origin under the same geometry as the test folds, used for hyperparameter tuning. Test period: 2010–2025, never touched by tuning or validation | [LOCKED — Amendment 3] |
 | PR-3.10 | Forecast origin = the day after the CPI release for reference month t−1 | [LOCKED] |
 | PR-3.11 | Frozen publication-lag table L_s; CI Invariant 9 | [LOCKED] |
 | PR-3.12 | Interim-look safeguard: no locked parameter, architecture choice, or edge-construction rule altered because of an interim result; any change logged as a dated deviation with outcome-independent justification | [LOCKED] |
+| PR-3.13 | Hyperparameter identification: for every phase, the owner identifies the hyperparameters that phase exposes and records them in `docs/DECISIONS.md` before that phase's results are seen. The record names the parameter, its frozen or tunable status, and its value or search range. Which parameters exist is pre-registered by this process; what they are tuned to is not | [LOCKED — Amendment 3] |
 
 **§4 · Point-in-time discipline**
 
@@ -896,7 +897,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | :---- | :---- | :---- |
 | PR-4.1 | One get_series_all_releases call per series; persist, hash, slice locally. O(N) | [LOCKED] |
 | PR-4.2 | Never-revised market prices: use observations directly; hash on first pull | [LOCKED] |
-| PR-4.3 | Revision-prone releases with first-vintage > fold origin: MASKED, never backfilled. Supersedes Proposal §3.4.1's fallback-to-latest | [LOCKED] |
+| PR-4.3 | Revision-prone releases with first-vintage > fold origin: fall back to the series' oldest available vintage, restricted to reference months ≤ month(A) − L_s, logged `vintage_proxy=True` with `proxy_vintage=FV_s`. Never masked, never any vintage other than the oldest. Supersedes Proposal §3.4.1's fallback-to-latest. DU-001 supersedes A-5's revision-prone masking rule only; A-5's Arm 2 additional-masking trigger (PR-4.5) stands, subject to D-046 | [LOCKED — Amendment 3, superseded by DU-001] |
 | PR-4.4 | Node presence logged per fold, separately for Arm 1 and Arm 2 | [LOCKED] |
 | PR-4.5 | Arm 2 additional masking: series absent from Arm 2 for any fold whose input window begins before (observation start + l*). Bounded by construction, since l* ≤ L_max (PR-5.3); series failing the 84-month pre-2000 history floor take d = 1 and are treated identically to Arm 1 rather than masked | [LOCKED] |
 
@@ -933,9 +934,9 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | PR-7.1 | Specification: π^h = α + Σβ_ℓπ_{t−ℓ} + Σγ_ℓx_{t−ℓ} + Fourier-2 + ε; H₀: all γ = 0 | [LOCKED] |
 | PR-7.2 | p = 6, fixed ex ante, decoupled from h. PERMANENT — never tuned, not a hyperparameter. BIC-then-report-F prohibited | [LOCKED] |
 | PR-7.3 | HAC-robust Wald, Newey–West, L = max(h−1, 4). Mandatory | [LOCKED] |
-| PR-7.4 | Family: all ordered pairs minus construction-overlap pairs minus CPI components. Quarterly candidates at p_q = 2 in a separately-labelled low-power sub-family. m ≈ 918 at N = 30 | [LOCKED] |
+| PR-7.4 | Family: all ordered pairs minus construction-overlap pairs minus CPI components. Quarterly candidates at p_q = 2 in a separately-labelled low-power sub-family. m = 860 at N = 30 | [LOCKED — Amendment 3] |
 | PR-7.5 | BH q = 0.05, primary and permanent. No switching rule. BY survivor counts reported as a standing diagnostic only | [LOCKED] |
-| PR-7.6 | Arm 2 runs its own fully independent BH pass across the same m ≈ 918 pairs | [LOCKED] |
+| PR-7.6 | Arm 2 runs its own fully independent BH pass across the same m = 860 pairs | [LOCKED — Amendment 3] |
 | PR-7.7 | Construction-overlap rule: flagged pairs excluded from the test family in both Granger arms; both nodes retained. List frozen at Task 1.1.4 and published | [LOCKED / VERIFY — V-6] |
 | PR-7.8 | Empty-graph fallback: the proposal's minimal nearest-neighbour correlation graph, unchanged. Trigger rate reported | [LOCKED] |
 | PR-7.9 | The pipeline-prior edge graph is withdrawn permanently | [LOCKED] |
@@ -975,7 +976,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 
 | ID | Content | Status |
 | :---- | :---- | :---- |
-| PR-11.1 | λ and hidden width are genuine hyperparameters. Starting defaults λ = 0.2, width = 16. Final values set through ordinary hyperparameter tuning on the 1990–1999 isolated development sample — not a separately named, separately costed, separately laddered exercise. Tuning runs as a nested walk-forward inside that sample with shorter inner windows than the outer design: roughly 60–84 months train, 12-month validate, rolled forward for 2–4 inner cycles rather than a single static split | [LOCKED] |
+| PR-11.1 | λ and hidden width are genuine hyperparameters. Starting defaults λ = 0.2, width = 16. Final values set through ordinary hyperparameter tuning on the 2000–2009 validation period (PR-3.9) — not a separately named, separately costed, separately laddered exercise. Tuning uses the same fold geometry as the test period: 120-month rolling windows ending before each validation origin, with the same purge and the same embargo. Inner windows shorter than the outer design are not used, because a tuning result obtained under a different geometry does not transfer | [LOCKED — Amendment 3] |
 | PR-11.2 | p and the seasonal control specification are NOT hyperparameters. Both feed the BH-corrected p-value family; adaptive selection of either breaks BH's uniformity assumption — the identical failure mode that invalidates BIC-then-report-F. p = 6 and Fourier-2 are frozen by argument, permanently | [LOCKED] |
 
 **§12 · Supervision**
@@ -997,7 +998,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | PR-13.3 | N = 30, unconditional. No contingency ladder | [LOCKED] |
 | PR-13.4 | Mechanical reduction rule (vintage >25% missing · no NSA variant without justified exception · overlap degree ≥3 · history <120 months · reverse Part D order) | [LOCKED] |
 | PR-13.5 | Ceilings: 32 (CPI-only) / 40 (forecast-all) | [LOCKED] |
-| PR-13.6 | N-sensitivity: N = 20 and N = 40, Arm 1 only, primary horizon, real-data OOS, 520 fits. Does not extend to Arm 2 | [LOCKED] |
+| PR-13.6 | N-sensitivity: N = 20 and N = 40, Arm 1 only, primary horizon, real-data OOS, 1,280 fits. Does not extend to Arm 2 | [LOCKED — Amendment 3] |
 | PR-13.7 | Operationally excluded, never on belief: GSCPI · Google Trends · ISM Prices Paid · Manheim · PriceStats/BPP · Cavallo–Kryvtsov stockouts · Baltic Dry · Cass Freight · Zillow ZORI · Case-Shiller 20-city | [LOCKED] |
 
 **§14 · Benchmarks**
@@ -1048,10 +1049,11 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 
 | ID | Content | Status |
 | :---- | :---- | :---- |
-| PR-18.1 | Run matrix: 5,200 core OOS + 520 N-sensitivity = 5,720 OOS fits. Benchmarks CPU, outside the GPU budget | [LOCKED] |
-| PR-18.2 | Budget: 31.8 / 47.7 / 95.3 / 190.7 GPU-hours at 20/30/60/120 s per fit | [LOCKED] |
+| PR-18.1 | Run matrix: 64 quarterly test folds. 12,800 core OOS + 1,280 N-sensitivity = 14,080 OOS fits. Validation-period fits are additional and run a reduced matrix per PR-18.5. Benchmarks CPU, outside the GPU budget | [LOCKED — Amendment 3] |
+| PR-18.2 | Budget: 78.2 / 117.3 / 234.7 / 469.3 GPU-hours at 20/30/60/120 s per fit | [LOCKED — Amendment 3] |
 | PR-18.3 | No timing pilot. Per-fit time is an unmeasured placeholder; handled reactively if it becomes a problem. No contingency ladder | [LOCKED] |
 | PR-18.4 | Reserve: 20 GPU-hours | [LOCKED] |
+| PR-18.5 | Validation-period compute: tuning runs a reduced matrix relative to PR-18.1. What is reduced, and by how much, is recorded in `docs/DECISIONS.md` before tuning runs. The reduction is chosen on compute grounds and never on tuning outcomes | [LOCKED — Amendment 3] |
 
 **§19 · CI invariants**
 
@@ -1068,7 +1070,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | PR-19.9 | Invariant 9: at every origin, the last non-missing reference month for each series equals the frozen L_s, confirmed independently by the vintage slice | [LOCKED] |
 | PR-19.10 | Invariant 10: the frozen stationarity/transformation configuration (Arm 1 flags and Arm 2 d* values) is identical across every fold; any per-fold variation raises an error | [LOCKED] |
 | PR-19.11 | Invariant 11: no construction-overlap-flagged pair appears in any fold's Granger test family, in either Granger arm | [LOCKED] |
-| PR-19.12 | Invariant 12: at every origin, no feature value derives from a vintage dated after that origin; masked features are absent, never imputed from a later vintage | [LOCKED] |
+| PR-19.12 | Invariant 12: at every origin, no feature value derives from a vintage dated after that origin, except values proxied under PR-4.3, which come from a post-dated vintage by design, are logged `vintage_proxy=True`, and are listed in the fold output. The exemption is confined to those values; every other feature is checked exactly | [LOCKED — Amendment 3, carve-out stated] |
 | PR-19.13 | Invariant 13: the FFD weight recursion reproduces the exact first difference at d = 1 and the identity at d = 0, asserted numerically at build time | [LOCKED] |
 
 **§20 · Items requiring a decision before Task 1.2 executes**
@@ -1297,5 +1299,195 @@ Widens PR-19.1 from an exact equality to a tolerance band.
    range of 0.8 to 1.3, on every fold and every target. The previous text
    asserted exact equality. Status is unchanged at [LOCKED]; only the middle
    cell of the row is replaced.
+
+**No out-of-sample result existed at the time of this amendment.**
+
+**Amendment 3 — 2026-10-21 · decided by the team on the 21 October call and by Heera Mathew in pull request #144 · recorded in that pull request, in #phase-1-data-engine and in #all-project-abacus**
+
+Two groups. Items 1 to 5 record the vintage-proxy approach agreed on 2026-09-22
+and ruled on 2026-09-28, and discharge V-1; the evidence is the extended vintage
+classification in pull request #122, which swept and classified 52 of the 56
+candidate rows. Items 6 to 9 are design changes agreed on the 21 October
+call. Item 10 re-times V-7 to follow D-046.
+
+1. **PR-3.2 — study start.** The ≥80% pool-coverage rule cannot be satisfied.
+   V-1 computed all three defensible readings of A-5's "candidate pool" and none
+   permits a 1990 start, nor the documented 2000 fallback: coverage at 1990 is
+   9.6%, 12.8% and 34.6% under readings (a), (b) and (c), and at 2000 is 34.6%,
+   38.5% and 53.8%. The ≥80% threshold is first met on 2014-11-25, 2014-03-07
+   and 2013-06-03 respectively, and a 2015 start leaves roughly 130 months
+   against the 432-month index that produces PR-3.6's label counts.
+
+   PR-3.2 is repurposed rather than removed. The study start is 1990. Coverage
+   is still computed and reported, as a measurement. The ≥80% date under
+   reading (a), 2014-11-25, is the documented boundary between the proxied era
+   and the genuine point-in-time era.
+
+2. **PR-4.3 and PR-19.12 — masking replaced by the oldest-vintage proxy.**
+   Under DU-001, a revision-prone series whose fold or origin precedes its first
+   ALFRED vintage falls back to its oldest available vintage rather than being
+   masked. The tainted values enter the dataset and the ex-post control steps
+   assess whether the taint had material impact. This reverses PR-4.3's masking
+   rule and requires a carve-out in Invariant 12, confined to proxied values,
+   which are logged `vintage_proxy=True` and listed per fold. Every other
+   feature is checked exactly as before.
+
+   **The five control steps**, recorded in full because the approach rests on
+   them. Two ex ante, before anything runs: (1) predictors that are market
+   prices are unaffected and pass; (2) of the rest, any whose first vintage
+   begins after 2000 is labelled vintage-tainted. Three ex post, after results:
+   (3) identify which predictors the edge analysis shows as strong drivers;
+   (4) for those only, run an ALFRED-versus-FRED comparison over the clean
+   period from 2015; (5) compare post-2015 MASE and MAE against pre-2015 for
+   discernible degradation. Steps 3 to 5 are lookback tests. No feedback loop
+   is established and no retroactive selection or design change is made on
+   their basis, which is what keeps the approach inside PR-3.12.
+
+   Classification of the 52 swept rows: 13 GREEN, 15 CLEAN, 22 VINTAGE TAINTED,
+   2 UNAVAILABLE. NFCI and CSUSHPINSA are kept tainted: the Chicago Fed
+   re-estimates NFCI across its whole history as inputs are revised, and
+   Case-Shiller revises as late-recorded sales arrive, concentrated in the
+   recent months a forecast origin depends on. Neither is a rebasing, so
+   D-006's reasoning does not reach them.
+
+3. **PR-13.3 — N = 30 left unamended, deliberately.** The row reads "N = 30,
+   unconditional. No contingency ladder", while the design runs an
+   N-sensitivity arm at N = 20 and N = 40. The arm is a sensitivity analysis,
+   not a contingency ladder: N = 30 remains the base case and the success
+   criterion is declared at N = 30. The row stands. This entry records the
+   decision so the apparent conflict is resolved on file.
+
+4. **V-5 — two series withdrawn from FRED.** `SPGSCI` (stretch table row 43)
+   and `GOLDAMGBD228NLBM` (row 44) both return HTTP 400, "the series does not
+   exist". For gold this confirms the availability flag V-5 already carried.
+   Under A-8's mechanical rule a series failing the ALFRED-native filter drops,
+   documented. Both are dropped. Neither is in the 30-node set, so V1 is
+   unaffected, and PR-13.2's reinstatement of gold is not overturned:
+   reinstatement returns a series to the candidate pool, and A-8's filters then
+   decide node membership. Four further rows carry no resolvable FRED ID —
+   D-40, D-49, D-50, D-51 — and are recorded unavailable. All four are optional
+   Part D rows.
+
+5. **PR-7.4, PR-7.6 and §A — the node count and the Granger family.** The
+   reconciled candidate universe is 56: 51 predictors (C-1 to C-30, D-31 to
+   D-51) plus 5 rows on the target tab. The earlier figure of 55 counted 4
+   target-tab rows because shelter was removed from the Task 1.1.4
+   verification checklist when the four-way partition was cancelled (PR-9.3),
+   and remains on the sheet as a fifth row. Of the 56, four have no FRED ID,
+   so 52 were swept.
+
+   The node set is 30, as frozen in `config/frozen_series_config_v1.json`: 29
+   predictors plus the CPIAUCNS target. PI and TCU are excluded for having no
+   monthly NSA route. The three Route A decomposition inputs are not nodes. The
+   29 predictors are 28 Part C rows plus WPUID61, a Part D row.
+
+   **N = 30 counts the CPI target among the thirty.** The family is therefore
+   870 ordered pairs, less 10 for the five construction-overlap pairs, giving
+   **m = 860**, as recorded in D-026 and published in the frozen configuration.
+   §A's "30 candidate nodes (31 with the CPI target), ordered directed pairs =
+   930, less ~12 ⇒ m ≈ 918" is superseded, as is the figure of 918 wherever it
+   appears. PR-7.4 and the §7 test-family row read "m ≈ 918 at N = 30", which
+   is arithmetically impossible: 918 requires 31 nodes. Both are corrected. The
+   sixth pre-registered overlap pair, TCU–INDPRO, is omitted because neither
+   endpoint is in the node set. `docs/technical-specification.md` recorded this
+   contradiction as unresolved and is corrected in the same pull request.
+
+6. **PR-3.3, PR-18.1 and PR-18.2 — quarterly re-estimation.** Annual
+   re-estimation leaves a fitted model and an estimated graph in service for up
+   to eleven months, and an h = 12 label from a fold year's last origin is
+   realised twenty-four months after the fit. The forecast is made from a model
+   materially older than the data it is fed, which is not how a forecasting
+   system is operated and which weakens the comparison against the benchmarks
+   the success criterion names. Re-estimation moves to quarterly. Origins and
+   vintage slicing are unchanged at monthly. Each quarter's edges are estimated
+   at that quarter's first origin, so the backward leak D-022 rejects within an
+   annual fold does not arise.
+
+   The run matrix follows the test period set in item 7: 64 quarterly test
+   folds, 12,800 core OOS fits and 1,280 N-sensitivity fits, 14,080 in total
+   against the previous 5,720. PR-13.6's N-sensitivity count moves from 520
+   fits to 1,280 with the fold count. The budget restates to 78.2 / 117.3 / 234.7 /
+   469.3 GPU-hours at 20 / 30 / 60 / 120 seconds per fit, against the unchanged
+   100–150 budget and 20-hour reserve. No fit has yet been timed on GPU; the
+   four rates remain assumptions, as they were at the v1.0 freeze. Should the
+   measured rate put the matrix outside the budget, the adjustment is made in
+   the sensitivity arms rather than by returning to annual re-estimation.
+
+7. **PR-3.9 — a real validation period.** The previous design made 1990–1999 an
+   isolated development sample and tuned inside it on sub-windows of two to five
+   years. Those sub-windows do not resemble the ten-year rolling window the test
+   folds use, so the tuning did not transfer: the method tuned was not the
+   method tested. The validation period becomes 2000–2009, forecast from rolling
+   windows ending before each validation origin, under the same geometry as the
+   test folds. 1990–1999 remains the training history those windows draw on and
+   keeps the two frozen determinations that must sit on pre-2000 data: the
+   Arm 1 stationarity classification and the Arm 2 d\*/L_max search. The test
+   period is 2010–2025 and is never touched by tuning or validation.
+
+   PR-11.1 and A-10 carried the superseded mechanism explicitly, as a nested
+   walk-forward on 60–84 month inner windows rolled for two to four cycles,
+   and are replaced. Tuning now uses the same 120-month rolling geometry,
+   purge and embargo as the test folds. The shorter inner windows existed
+   because a 120-month window fits barely one cycle inside a ten-year sample,
+   and that constraint goes away once tuning has a period of its own.
+
+   The cost is stated rather than hidden: the test period falls from 26 fold
+   years to 16, test origins from 312 to 192, and n_eff at h = 6 from roughly
+   51 to roughly 31, at h = 12 from roughly 25 to roughly 15. This is accepted
+   because Amendment 1 made h = 6 the sole gating horizon and h = 12
+   descriptive-only, so the count that falls furthest carries no inferential
+   weight, and because a tuning procedure whose results do not transfer is
+   worth less than the origins it costs. O-2's choice of a 10% significance
+   level is unaffected and if anything reinforced: it was set because a 5%
+   threshold has low power at n_eff ≈ 50, and n_eff at h = 6 is now lower
+   still. PR-3.8's bar on an in-fold validation carve-out is unaffected: the
+   validation period is a separate span, not a carve-out inside a fold.
+
+8. **PR-3.13 and PR-18.5 — hyperparameters and the cost of tuning them.** A-10
+   names λ and hidden width as the genuine hyperparameters and freezes p = 6
+   and Fourier-2 permanently, but the list was never claimed exhaustive and the
+   phases built since expose more. What is pre-registered is the process, not
+   the values: for every phase, the owner identifies the hyperparameters that
+   phase exposes and records them in `docs/DECISIONS.md` before that phase's
+   results are seen, naming the parameter, its frozen or tunable status, and
+   its value or search range. Recording which parameters exist before the
+   results are seen is what prevents a parameter being discovered and tuned
+   after the fact, which PR-3.12 forbids. Tuned values are set on the
+   validation period of item 7 and are not pre-registered.
+
+   Tuning on a real validation period costs GPU time the previous design did
+   not spend, and PR-18.1 counts test fits only. Validation therefore runs a
+   reduced matrix, and what is reduced is recorded in `docs/DECISIONS.md`
+   before tuning runs. The reduction is chosen on compute grounds and never on
+   tuning outcomes. Fixing the reduction here would commit to numbers no
+   measurement supports; leaving it unstated would leave the tuning procedure
+   unregistered. Recording the rule and the resulting choice does neither.
+
+9. **`EDGES_DIGEST` — the pinned edge hash is invalidated by item 6.** D-031
+   pins the SHA-256 of the edge lists for all 104 (fold, horizon) graphs, 26
+   annual folds by four horizons, and the notebook asserts it on every run.
+   Quarterly re-estimation produces 256 test graphs over 64 folds, and each
+   graph is built from a different as-of history than its annual predecessor,
+   so neither the count nor the contents survive. The assert will fail on the
+   first quarterly build.
+
+   That failure is a consequence of this amendment, not an Invariant 6 finding.
+   D-031's rule that a digest mismatch "is never handled by re-pinning" governs
+   an unexplained mismatch under an unchanged design, which is what the
+   tripwire exists to catch. A new digest is computed and pinned after the
+   first quarterly build, approved by the owner as D-031 requires, and D-031's
+   rule resumes against that new value. The old digest is retained in the
+   decision log as the record of the annual-fold design.
+
+10. **V-7 timing.** V-7, the Arm 2 d\*/L_max determination over the
+    FFD-eligible series, was timed to Task 1.1.4. D-046 places the Arm 2
+    build in the ablation block, so V-7 is re-timed to that block, to
+    complete before any Arm 2 run. The data window is unchanged: each
+    series' own available history up to 1999-12, which keeps the
+    determination inside PR-3.9's development sample and isolated from the
+    validation period (2000–2009) and the test period (2010–2025).
+    Under the oldest-vintage proxy in item 2, that history carries later
+    revisions; this is the limitation already recorded there, not a new one.
+    Task 1.1.4 closes without V-7.
 
 **No out-of-sample result existed at the time of this amendment.**

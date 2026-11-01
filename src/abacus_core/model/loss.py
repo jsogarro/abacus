@@ -1,4 +1,4 @@
-"""Task 4.3.1: masked multi-output loss, L = (L_CPI + λ·(1/N)·Σ L_j/s_j²) / s_CPI² (A-11, PR-12.2/12.3, D-055).
+"""Task 4.3.1: masked multi-output loss, L = (L_CPI + λ·(1/N)·Σ L_j/s_j²) / s_CPI² (A-11, PR-12.2/12.3, D-062).
 
 Target 0 is CPI; every other target is an auxiliary candidate node. The bracket is
 PR-12.2's registered objective, so λ is the preregistered λ; dividing by s_CPI² only
@@ -90,7 +90,7 @@ def masked_mse(pred: Tensor, y: Tensor, mask: Tensor) -> Tensor:
 def supervised_loss(
     pred: Tensor, y: Tensor, mask: Tensor, scale: TargetScale, *, lam: float, n_aux: int
 ) -> Tensor:
-    """L = (L_CPI + λ·(1/N)·Σ_j L_j/s_j²) / s_CPI², N = n_aux = K − 1 (A-11, PR-12.2/12.3, D-055)."""
+    """L = (L_CPI + λ·(1/N)·Σ_j L_j/s_j²) / s_CPI², N = n_aux = K − 1 (A-11, PR-12.2/12.3, D-062)."""
     if not math.isfinite(lam) or lam < 0:
         raise ValueError("lam must be finite and non-negative")
     per_target = masked_mse(pred, y, mask)

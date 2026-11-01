@@ -1,5 +1,31 @@
 # V-1: earliest ALFRED vintage per candidate series
 
+> **SUPERSEDED — see [pool_classified.md](pool_classified.md) and
+> [coverage_by_start_date.md](coverage_by_start_date.md).**
+>
+> Everything below is the original V-1 sweep: 33 series from
+> `config/alfred_series.json`, coverage measured over the 29 Part C entries,
+> giving a study start of **2015-02-18**. That result is kept as written
+> because it is what was reported at the time, and it is still correct for the
+> pool it measured. Three things have replaced it since:
+>
+> 1. **The pool.** The sweep now covers Heera's full candidate list — 51
+>    predictors (C-1 to D-51) plus the target and surrogates, 52 rows
+>    resolvable to FRED IDs — not the 33 in `config/alfred_series.json`.
+> 2. **D-006.** Heera ruled on 2026-09-19 that the IMF commodity indices are
+>    market prices, because a rebasing is not a restatement. `PFOODINDEXM` and
+>    `PALLFNFINDEXM` are therefore GREEN, not vintage-tainted.
+> 3. **The denominator.** A-5 exempts never-revised market prices from vintage
+>    retrieval but does not say whether they sit inside PR-3.2's "candidate
+>    pool". All three defensible readings are now computed; they give
+>    2014-11-25, 2014-03-07 and 2013-06-03. **None permits a 1990 start, and
+>    none permits the documented 2000-2025 fallback either.**
+>
+> The single figure below — 2015-02-18 against n = 29 — should not be quoted.
+
+---
+
+
 Generated 2026-09-22T22:41:11 · endpoint `series/vintagedates` · raw responses in `raw/`
 
 Pool for coverage: the 29 Part C entries (M02-M30). `CPIAUCNS` is the target and CPILFENS, CPIUFDNS, CPIENGNS are Route A decomposition inputs, fetched but not counted.
