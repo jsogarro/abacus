@@ -485,10 +485,10 @@ class JointDesignTests(unittest.TestCase):
 
 class JointFitTests(unittest.TestCase):
     def test_equals_a_hand_built_lstsq_on_the_concatenated_design(self):
-        """The default target_mean of 0.0 fits the raw labels, as ar_skip.fit_ar_head does."""
+        """target_mean=0.0 fits the raw labels, as ar_skip.fit_ar_head does."""
         for horizon in AR_HORIZONS:
             _, _, _, design = joint_fixture(horizon)
-            _, _, report = fit_joint_heads(design)
+            _, _, report = fit_joint_heads(design, target_mean=0.0)
             augmented = np.column_stack([np.ones(len(design.rows)), design.matrix])
             expected, _, rank, _ = np.linalg.lstsq(augmented, design.labels, rcond=None)
             np.testing.assert_allclose(
@@ -524,7 +524,7 @@ class JointFitTests(unittest.TestCase):
              for p in fold.train_positions},
             lag_months=1,
         )
-        ar_head, decomp_head, report = fit_joint_heads(design)
+        ar_head, decomp_head, report = fit_joint_heads(design, target_mean=0.0)
         self.assertEqual(tuple(ar_head.names), tuple(ar_design.names))
         self.assertEqual(ar_head.n_short_lags, 5)
         self.assertEqual(ar_head.sd_window, 6)
@@ -533,7 +533,7 @@ class JointFitTests(unittest.TestCase):
 
     def test_the_heads_carry_the_split_solution(self):
         _, _, _, design = joint_fixture(6)
-        ar_head, decomp_head, report = fit_joint_heads(design)
+        ar_head, decomp_head, report = fit_joint_heads(design, target_mean=0.0)
         np.testing.assert_allclose(
             ar_head.weight.detach().numpy().ravel(),
             np.array(report.ar_coefficients, dtype=np.float32), rtol=1e-6, atol=1e-6,
@@ -547,7 +547,7 @@ class JointFitTests(unittest.TestCase):
 
     def test_the_two_heads_sum_to_the_joint_fit(self):
         _, _, _, design = joint_fixture(6)
-        ar_head, decomp_head, report = fit_joint_heads(design)
+        ar_head, decomp_head, report = fit_joint_heads(design, target_mean=0.0)
         augmented = np.column_stack([np.ones(len(design.rows)), design.matrix])
         fitted = augmented @ np.concatenate([[report.intercept], report.coefficients])
         predicted = linear_terms(
@@ -562,7 +562,7 @@ class JointFitTests(unittest.TestCase):
     def test_the_joint_fit_differs_from_the_ar_only_fit(self):
         """If it did not, the spread columns would be doing nothing."""
         _, _, ar_design, design = joint_fixture(6)
-        _, _, joint = fit_joint_heads(design)
+        _, _, joint = fit_joint_heads(design, target_mean=0.0)
         _, ar_only = fit_ar_head(ar_design)
         self.assertFalse(
             np.allclose(joint.ar_coefficients, ar_only.coefficients, rtol=1e-6, atol=1e-6)
@@ -584,7 +584,7 @@ class JointFitTests(unittest.TestCase):
             spread_names=design.spread_names, rows=rows, exclusions=design.exclusions,
             ar_rows=design.ar_rows,
         )
-        _, _, report = fit_joint_heads(duplicated)
+        _, _, report = fit_joint_heads(duplicated, target_mean=0.0)
         self.assertTrue(report.rank_deficient)
         self.assertLess(report.rank, report.n_parameters)
         self.assertIn("rank deficient", report.summary())
@@ -597,7 +597,7 @@ class JointFitTests(unittest.TestCase):
             ar_rows=design.ar_rows,
         )
         with self.assertRaises(DecompositionError) as caught:
-            fit_joint_heads(empty)
+            fit_joint_heads(empty, target_mean=0.0)
         self.assertIn("no usable training row", str(caught.exception))
 
     def test_a_design_whose_matrix_is_narrower_than_its_names_raises(self):
@@ -624,7 +624,7 @@ class JointFitTests(unittest.TestCase):
             ar_rows=design.ar_rows,
         )
         with self.assertRaises(DecompositionError) as caught:
-            fit_joint_heads(narrowed)
+            fit_joint_heads(narrowed, target_mean=0.0)
         self.assertIn("but the design holds", str(caught.exception))
 
     def test_a_target_mean_moves_the_intercept_and_leaves_every_slope(self):
@@ -634,7 +634,7 @@ class JointFitTests(unittest.TestCase):
         labels, the fold's TargetScale mean for D-061's centred fit.
         """
         _, _, _, design = joint_fixture(6)
-        _, _, raw = fit_joint_heads(design)
+        _, _, raw = fit_joint_heads(design, target_mean=0.0)
         mean = float(design.labels.mean())
         self.assertGreater(abs(mean), 1e-3)
         _, _, centred = fit_joint_heads(design, target_mean=mean)
@@ -642,6 +642,13 @@ class JointFitTests(unittest.TestCase):
             centred.coefficients, raw.coefficients, rtol=0, atol=1e-10
         )
         self.assertAlmostEqual(centred.intercept, raw.intercept - mean, places=9)
+
+    def test_target_mean_has_no_default(self):
+        """Omitting it is a TypeError, not a silent raw-label fit (D-061)."""
+        _, _, _, design = joint_fixture(6)
+        with self.assertRaises(TypeError) as caught:
+            fit_joint_heads(design)                                    # type: ignore[call-arg]
+        self.assertIn("target_mean", str(caught.exception))
 
     def test_a_nonfinite_target_mean_raises(self):
         _, _, _, design = joint_fixture(6)
@@ -657,7 +664,7 @@ class JointFitTests(unittest.TestCase):
             for row in ar_design.rows[2:]
         }
         design = build_joint_design(ar_design, histories, lag_months=1)
-        _, _, report = fit_joint_heads(design)
+        _, _, report = fit_joint_heads(design, target_mean=0.0)
         self.assertEqual(report.ar_rows_dropped, 2)
         self.assertEqual(dict(report.exclusion_counts), {decomp.EXCLUSION_NO_COMPONENT_HISTORY: 2})
         self.assertIn("ar_rows_lost=2", report.summary())
@@ -697,7 +704,7 @@ class HeadTests(unittest.TestCase):
 
     def test_both_heads_land_in_the_linear_head_groups(self):
         _, _, _, design = joint_fixture(6)
-        ar_head, decomp_head, _ = fit_joint_heads(design)
+        ar_head, decomp_head, _ = fit_joint_heads(design, target_mean=0.0)
         model = torch.nn.Linear(4, 4)
         groups = param_groups(model, linear_heads=[ar_head, decomp_head])
         self.assertEqual(len(groups), 4)
@@ -720,13 +727,13 @@ class HeadTests(unittest.TestCase):
 
     def test_the_copied_parameters_stay_trainable(self):
         _, _, _, design = joint_fixture(6)
-        ar_head, decomp_head, _ = fit_joint_heads(design)
+        ar_head, decomp_head, _ = fit_joint_heads(design, target_mean=0.0)
         for parameter in (ar_head.weight, ar_head.bias, decomp_head.weight):
             self.assertTrue(parameter.requires_grad)
 
     def test_a_backward_pass_reaches_both_heads(self):
         _, _, _, design = joint_fixture(6)
-        ar_head, decomp_head, _ = fit_joint_heads(design)
+        ar_head, decomp_head, _ = fit_joint_heads(design, target_mean=0.0)
         output = linear_terms(
             ar_head, decomp_head,
             torch.from_numpy(design.ar_matrix).float(),
@@ -794,10 +801,42 @@ class STGNNSeamTests(unittest.TestCase):
                     self.seam(design, value), expected, rtol=2e-3, atol=2e-3
                 )
 
+    def test_a_raw_label_fit_against_a_nonzero_decoder_mean_is_wrong(self):
+        """The hazard target_mean exists to prevent, pinned as a failure.
+
+        Fitting at 0.0 while the decoder carries a nonzero TargetScale mean
+        counts the level twice. The step-0 prediction is then the joint OLS fit
+        shifted by that mean, which is why ``target_mean`` has no default.
+        """
+        _, _, _, design = joint_fixture(6, train_months=20)
+        augmented = np.column_stack([np.ones(len(design.rows)), design.matrix])
+        solution, _, _, _ = np.linalg.lstsq(augmented, design.labels, rcond=None)
+        correct = torch.from_numpy(augmented @ solution).float()
+        mean = float(design.labels.mean())
+        self.assertGreater(abs(mean), 1e-3)
+
+        # the decoder's mean is `mean`, but the heads were fitted on raw labels
+        ar_head, decomp_head, _ = fit_joint_heads(design, target_mean=0.0)
+        terms = linear_terms(
+            ar_head, decomp_head,
+            torch.from_numpy(design.ar_matrix).float(),
+            torch.from_numpy(design.spread_matrix).float(),
+        )
+        edge_index = torch.tensor([[1], [0]], dtype=torch.int64)
+        edge_type = torch.zeros(1, dtype=torch.int64)
+        mismatched = self.model(mean)(
+            self.inputs(len(design.rows)), edge_index, edge_type, linear_terms=terms
+        ).pred[:, 0]
+
+        # it is wrong, and wrong by exactly the mean the decoder added back
+        with self.assertRaises(AssertionError):
+            torch.testing.assert_close(mismatched, correct, rtol=2e-3, atol=2e-3)
+        torch.testing.assert_close(mismatched - mean, correct, rtol=2e-3, atol=2e-3)
+
     def test_without_the_decomposition_head_the_seam_is_wrong(self):
         """Dropping the spread term must move the step-0 prediction."""
         _, _, _, design = joint_fixture(6, train_months=20)
-        ar_head, decomp_head, _ = fit_joint_heads(design)
+        ar_head, decomp_head, _ = fit_joint_heads(design, target_mean=0.0)
         ar_only = ar_head(torch.from_numpy(design.ar_matrix).float())
         both = linear_terms(
             ar_head, decomp_head,
@@ -910,7 +949,7 @@ class SyntheticRecoveryTests(unittest.TestCase):
         }
         design = build_joint_design(ar_design, histories, lag_months=1)
         self.assertGreater(len(design.rows), 100)
-        _, _, report = fit_joint_heads(design)
+        _, _, report = fit_joint_heads(design, target_mean=0.0)
         energy_coefficient = report.spread_coefficients[0]
         self.assertLess(
             energy_coefficient, 0.0,

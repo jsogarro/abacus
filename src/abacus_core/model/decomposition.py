@@ -678,7 +678,7 @@ class DecompHead(nn.Module):
 def fit_joint_heads(
     design: JointDesign,
     *,
-    target_mean: float = 0.0,
+    target_mean: float,
     device: torch.device | str | None = None,
 ) -> tuple[ArHead, DecompHead, JointFitReport]:
     """Fit ``design.labels - target_mean`` on ``[1 | AR columns | spread columns]``.
@@ -688,14 +688,19 @@ def fit_joint_heads(
     so that at step 0 the sum of the two heads is exactly the joint OLS fit and
     g = 0 nests the linear benchmark.
 
-    ``target_mean`` chooses which side of the seam carries the level, and moves
-    the intercept alone: every slope is identical either way, because shifting
-    the labels by a constant shifts only the coefficient on the constant column.
-    The default 0.0 fits the raw labels, the convention
-    :func:`~abacus_core.model.ar_skip.fit_ar_head` uses. Passing the fold's
-    TargetScale mean gives D-061's centred fit, which is what a run whose
-    decoder adds ``target_mean`` back to every prediction needs (DU-006,
-    D-068).
+    ``target_mean`` is required and has no default. It moves the intercept
+    alone: every slope is identical either way, because shifting the labels by
+    a constant shifts only the coefficient on the constant column. The caller
+    must pass the fold's ``TargetScale`` mean, because
+    :meth:`~abacus_core.model.decoder.STGNN.forward` adds that mean back to
+    every prediction, so a head fitted on raw labels would carry the level
+    twice and shift the CPI forecast by the training-window mean (D-061, the
+    linear-head seam). Passing 0.0 reproduces
+    :func:`~abacus_core.model.ar_skip.fit_ar_head`'s raw-label convention and
+    is correct only for a fit that never reaches the decoder, such as a
+    standalone diagnostic. There is deliberately no default: the wrong one is
+    silent, and a mismatched pair is pinned by
+    ``test_a_raw_label_fit_against_a_nonzero_decoder_mean_is_wrong``.
 
     The solution is split by column: the intercept and the AR block go into a
     fresh :class:`~abacus_core.model.ar_skip.ArHead`, the two spread weights

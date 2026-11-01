@@ -2443,17 +2443,19 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
   `JointDesignRow` (`position`, `origin`, `anchor`, `ar_features`,
   `spread_features`, `label`); each exclusion is a `SpreadExclusion`
   (`position`, `month`, `reason`, `detail`), mirroring `ar_skip`'s pair.
-- `fit_joint_heads(design, *, target_mean=0.0, device=None)` returns an
+- `fit_joint_heads(design, *, target_mean, device=None)` returns an
   `ArHead`, a `DecompHead` and a `JointFitReport`. One float64 least squares
   on `[1 | AR columns | spread columns]` fits `y − target_mean`, and the
   solution is split by column: the intercept and the AR block into the
   `ArHead`, the two spread weights into the `DecompHead`. At step 0 the two
   heads sum to the joint OLS fit, so g = 0 nests the linear benchmark
-  (D-061, the linear-head seam). `target_mean` moves the intercept alone,
-  every slope being identical either way: the default `0.0` reproduces
-  `ar_skip.fit_ar_head`'s raw-label convention, and the fold's `TargetScale`
-  mean gives D-061's centred fit, which is the one a run whose decoder adds
-  `target_mean` back needs. Rank deficiency takes NumPy's minimum-norm
+  (D-061, the linear-head seam). `target_mean` is required and has no
+  default. It moves the intercept alone, every slope being identical either
+  way, and the caller must pass the fold's `TargetScale` mean because
+  `STGNN.forward` adds that mean back to every prediction; a head fitted on
+  raw labels would carry the level twice. `0.0` reproduces
+  `ar_skip.fit_ar_head`'s raw-label convention and is correct only for a fit
+  that never reaches the decoder. Rank deficiency takes NumPy's minimum-norm
   solution and is reported. A design whose matrix is narrower than its
   declared column names raises.
 - `class DecompHead(nn.Module)`: `nn.Linear(2, 1, bias=False)`. The AR head
