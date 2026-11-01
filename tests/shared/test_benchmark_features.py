@@ -8,7 +8,7 @@ import pandas as pd
 
 from abacus_core.alignment import AlignmentPolicy
 from abacus_core.benchmarks.features import (
-    assemble_origin_safe_levels,
+    build_origin_safe_pool_feature_table,
     build_pool_feature_table,
     fourier2,
 )
@@ -101,8 +101,8 @@ class BuildPoolFeatureTableTests(unittest.TestCase):
             build_pool_feature_table(self.history, ["A"], lags=-1)
 
 
-class AssembleOriginSafeLevelsTests(unittest.TestCase):
-    """D-044: each origin's row reflects only versions known as of that origin."""
+class BuildOriginSafePoolFeatureTableTests(unittest.TestCase):
+    """D-044 for a lagged read: each origin's own row uses only what it knew, for every lag."""
 
     @staticmethod
     def _event(month: str, value: float, known_at: str, version: str) -> dict[str, object]:
@@ -118,45 +118,85 @@ class AssembleOriginSafeLevelsTests(unittest.TestCase):
             series="S", native_cadence="M", mode="passthrough", period_policy="calendar_month",
         )
         self.events = pd.DataFrame([
-            self._event("2000-01", 100.0, "2000-01-31", "v1"),
-            self._event("2000-01", 101.0, "2000-05-15", "v2"),  # a later revision
-            self._event("2000-02", 102.0, "2000-02-29", "v1"),
-            self._event("2000-03", 103.0, "2000-03-31", "v1"),
-            self._event("2000-04", 104.0, "2000-04-30", "v1"),
-            self._event("2000-05", 105.0, "2000-05-31", "v1"),
-            self._event("2000-06", 106.0, "2000-06-30", "v1"),
-            # 2000-07 has no event at all: unpublished as of its own origin.
+            # January is released February 15 -- not at January's own end.
+            self._event("2000-01", 100.0, "2000-02-15", "v1"),
+            self._event("2000-01", 105.0, "2000-09-15", "v1-revised"),  # a later revision
+            self._event("2000-02", 102.0, "2000-03-16", "v1"),
+            self._event("2000-03", 103.0, "2000-04-17", "v1"),
+            self._event("2000-04", 104.0, "2000-05-15", "v1"),
+            self._event("2000-05", 105.5, "2000-06-15", "v1"),
+            self._event("2000-06", 106.0, "2000-07-17", "v1"),
+            # 2000-07 has no event at all: unpublished even at the last origin below.
         ])
 
-    def test_a_later_revision_does_not_move_an_earlier_origins_row(self) -> None:
+    def test_an_origin_before_release_sees_the_period_as_missing(self) -> None:
         origins = pd.date_range("2000-01-31", "2000-06-30", freq="ME")
-        levels = assemble_origin_safe_levels(self.events, origins, {"S": self.policy})
-        self.assertEqual(float(levels.loc[pd.Period("2000-01", "M"), "S"]), 100.0)
-        self.assertEqual(float(levels.loc[pd.Period("2000-05", "M"), "S"]), 105.0)
+        table = build_origin_safe_pool_feature_table(self.events, origins, ["S"], {"S": self.policy}, lags=1)
+        self.assertTrue(pd.isna(table.loc[pd.Period("2000-01", "M"), "S__lag0"]))
+
+    def test_a_lag_becomes_available_once_a_later_origin_has_seen_the_release(self) -> None:
+        """The bug this replaces: January's own release (Feb 15) must reach February's lag1, not stay NaN forever."""
+        origins = pd.date_range("2000-01-31", "2000-06-30", freq="ME")
+        table = build_origin_safe_pool_feature_table(self.events, origins, ["S"], {"S": self.policy}, lags=2)
+        self.assertEqual(float(table.loc[pd.Period("2000-02", "M"), "S__lag1"]), 100.0)
+
+    def test_a_revision_released_after_an_origin_does_not_move_that_origins_row(self) -> None:
+        origins = pd.date_range("2000-01-31", "2000-06-30", freq="ME")
+        table = build_origin_safe_pool_feature_table(self.events, origins, ["S"], {"S": self.policy}, lags=3)
+        # February's lag1 and March's lag2 both read January as known by each
+        # of them (released Feb 15, revised later in September) -- both see
+        # the first release, neither the revision.
+        self.assertEqual(float(table.loc[pd.Period("2000-02", "M"), "S__lag1"]), 100.0)
+        self.assertEqual(float(table.loc[pd.Period("2000-03", "M"), "S__lag2"]), 100.0)
+
+    def test_a_later_origin_does_see_the_revision_once_its_own_asof_passes_it(self) -> None:
+        origins = pd.date_range("2000-01-31", "2000-09-30", freq="ME")
+        # lag7 at the August origin and lag8 at the September origin both read
+        # January; only the September origin's asof (Sep 30) is past the
+        # revision's own release date (Sep 15).
+        table = build_origin_safe_pool_feature_table(self.events, origins, ["S"], {"S": self.policy}, lags=9)
+        self.assertEqual(float(table.loc[pd.Period("2000-08", "M"), "S__lag7"]), 100.0)
+        self.assertEqual(float(table.loc[pd.Period("2000-09", "M"), "S__lag8"]), 105.0)
 
     def test_an_origins_row_does_not_depend_on_how_far_the_call_extends(self) -> None:
-        short = assemble_origin_safe_levels(
-            self.events, pd.date_range("2000-01-31", "2000-03-31", freq="ME"), {"S": self.policy},
+        short = build_origin_safe_pool_feature_table(
+            self.events, pd.date_range("2000-01-31", "2000-03-31", freq="ME"), ["S"], {"S": self.policy}, lags=2,
         )
-        long = assemble_origin_safe_levels(
-            self.events, pd.date_range("2000-01-31", "2000-06-30", freq="ME"), {"S": self.policy},
+        long = build_origin_safe_pool_feature_table(
+            self.events, pd.date_range("2000-01-31", "2000-06-30", freq="ME"), ["S"], {"S": self.policy}, lags=2,
         )
         self.assertEqual(
-            float(short.loc[pd.Period("2000-01", "M"), "S"]),
-            float(long.loc[pd.Period("2000-01", "M"), "S"]),
+            float(short.loc[pd.Period("2000-02", "M"), "S__lag1"]),
+            float(long.loc[pd.Period("2000-02", "M"), "S__lag1"]),
         )
 
     def test_publication_lag_nan_is_preserved(self) -> None:
         origins = pd.date_range("2000-01-31", "2000-07-31", freq="ME")
-        levels = assemble_origin_safe_levels(self.events, origins, {"S": self.policy})
-        self.assertTrue(pd.isna(levels.loc[pd.Period("2000-07", "M"), "S"]))
+        table = build_origin_safe_pool_feature_table(self.events, origins, ["S"], {"S": self.policy}, lags=1)
+        self.assertTrue(pd.isna(table.loc[pd.Period("2000-07", "M"), "S__lag0"]))
 
-    def test_a_downstream_lag_still_reads_the_pre_revision_value(self) -> None:
-        """The leak a shared snapshot would cause: a later lag reading a revision early rows never saw."""
-        origins = pd.date_range("2000-01-31", "2000-06-30", freq="ME")
-        levels = assemble_origin_safe_levels(self.events, origins, {"S": self.policy})
-        table = build_pool_feature_table(levels, ["S"], lags=2)
-        self.assertEqual(float(table.loc[pd.Period("2000-02", "M"), "S__lag1"]), 100.0)
+    def test_calendar_columns_are_present(self) -> None:
+        origins = pd.date_range("2000-01-31", "2000-03-31", freq="ME")
+        table = build_origin_safe_pool_feature_table(self.events, origins, ["S"], {"S": self.policy}, lags=1)
+        for column in ("sin_1", "cos_1", "sin_2", "cos_2"):
+            self.assertIn(column, table.columns)
+
+    def test_rejects_duplicate_or_empty_node_ids(self) -> None:
+        origins = pd.date_range("2000-01-31", "2000-03-31", freq="ME")
+        with self.assertRaises(ValueError):
+            build_origin_safe_pool_feature_table(self.events, origins, [], {"S": self.policy}, lags=1)
+        with self.assertRaises(ValueError):
+            build_origin_safe_pool_feature_table(self.events, origins, ["S", "S"], {"S": self.policy}, lags=1)
+
+    def test_rejects_a_node_missing_from_policies(self) -> None:
+        origins = pd.date_range("2000-01-31", "2000-03-31", freq="ME")
+        with self.assertRaises(ValueError):
+            build_origin_safe_pool_feature_table(self.events, origins, ["S", "T"], {"S": self.policy}, lags=1)
+
+    def test_rejects_a_non_positive_lag_count(self) -> None:
+        origins = pd.date_range("2000-01-31", "2000-03-31", freq="ME")
+        with self.assertRaises(ValueError):
+            build_origin_safe_pool_feature_table(self.events, origins, ["S"], {"S": self.policy}, lags=0)
 
 
 if __name__ == "__main__":
