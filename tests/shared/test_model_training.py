@@ -1,4 +1,4 @@
-"""Task 4.3.2: AdamW groups with lower decay on linear heads, fixed epochs, no early stopping (PR-3.8, PR-10.2, PR-10.5, PR-19.6, D-057)."""
+"""Task 4.3.2: AdamW groups with lower decay on linear heads, fixed epochs, no early stopping (PR-3.8, PR-10.2, PR-10.5, PR-19.6, D-064)."""
 import inspect
 import math
 import unittest
@@ -55,7 +55,7 @@ class ParamGroupTests(unittest.TestCase):
         self.assertEqual(by_id[id(m.decoder.hidden.weight)], WEIGHT_DECAY)
         self.assertEqual(by_id[id(m.decoder.hidden.bias)], 0.0)
         self.assertEqual(by_id[id(head.weight)], LINEAR_HEAD_WEIGHT_DECAY)
-        self.assertEqual(by_id[id(head.bias)], 0.0)                     # no bias decays, head or model (D-057)
+        self.assertEqual(by_id[id(head.bias)], 0.0)                     # no bias decays, head or model (D-064)
         self.assertLess(LINEAR_HEAD_WEIGHT_DECAY, WEIGHT_DECAY)
 
     def test_no_linear_heads_is_valid(self):
@@ -116,7 +116,7 @@ class ParamGroupTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             param_groups(m, linear_heads=[head, head])
 
-    def test_frozen_defaults(self):                                  # D-057: a change here is a protocol change
+    def test_frozen_defaults(self):                                  # D-064: a change here is a protocol change
         self.assertEqual((DROPOUT, LEARNING_RATE, LINEAR_HEAD_LR_RATIO, WEIGHT_DECAY, LINEAR_HEAD_WEIGHT_DECAY, EPOCHS),
                          (0.1, 3e-3, 0.1, 1e-1, 1e-2, 20))
 

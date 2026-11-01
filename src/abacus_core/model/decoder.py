@@ -2,7 +2,7 @@
 
 A-2: forecast = linear heads + g([h⁰ ‖ h²]) read at the origin step. g is shared
 across nodes and outputs standardised units; each target is rescaled by its
-training-window mean and SD (D-054). The last layer starts at zero so the linear
+training-window mean and SD (D-061). The last layer starts at zero so the linear
 heads are the default at step 0. ``linear_terms`` is the seam for the AR head
 (4.2.4a) and the decomposition head (4.2.5a): they predict the centred CPI target
 y − μ_CPI, so the mean is counted once. Attention and embeddings are returned per
@@ -25,7 +25,7 @@ from abacus_core.model.tensors import OBSERVED
 
 
 class MLPDecoder(nn.Module):
-    """g(·): ``[B, N, 2H]`` to ``[B, N]``, zero at initialisation (D-054)."""
+    """g(·): ``[B, N, 2H]`` to ``[B, N]``, zero at initialisation (D-061)."""
 
     def __init__(self, hidden: int, *, dropout: float = 0.0) -> None:
         super().__init__()
@@ -53,7 +53,7 @@ class ModelOutput(NamedTuple):
 
 
 class STGNN(nn.Module):
-    """Encoder, two R-GAT layers, skip concat and g; target 0 must be CPI (D-054)."""
+    """Encoder, two R-GAT layers, skip concat and g; target 0 must be CPI (D-061)."""
 
     target_index: Tensor
     target_mean: Tensor
