@@ -211,6 +211,11 @@ class FitTests(unittest.TestCase):
         result = fit_one(spec(arm="arm5", epochs=2), inputs(arm="arm5"))
         self.assertEqual((result.attention, result.embeddings), ((), ()))
 
+    def test_origin_step_outputs_own_their_memory(self):             # a slice view would keep all T steps alive
+        result = fit_one(spec(epochs=1), inputs())
+        for tensor in (result.h0, *result.attention, *result.embeddings):
+            self.assertEqual(tensor.untyped_storage().nbytes(), tensor.numel() * tensor.element_size())
+
     def test_leak_guard(self):                                      # samples must sit in their own block
         data = inputs()
         with self.assertRaises(ValueError):
