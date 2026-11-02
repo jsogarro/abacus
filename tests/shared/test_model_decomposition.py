@@ -44,8 +44,9 @@ CPI = "CPIAUCNS"
 
 #: The pre-registration's grid: 432 months from 1990-01 to 2025-12.
 MONTH_ENDS = pd.date_range("1990-01-31", periods=432, freq="ME")
-#: PR-3.9's test period. No origin here may depend on a proxied component vintage.
-TEST_PERIOD_START = pd.Timestamp("2011-01-31")
+#: PR-3.9's test period, which Amendment 3 item 7 starts at 2010-01-31.
+#: No origin here may depend on a proxied component vintage.
+TEST_PERIOD_START = pd.Timestamp("2010-01-31")
 #: Measured on this snapshot: Core and Energy carry no vintage before this date.
 #: ALFRED's realtime_start is 1996-12-12 and the events file dates releases a day later.
 COMPONENT_FIRST_VINTAGE = pd.Timestamp("1996-12-12")
@@ -748,7 +749,7 @@ class HeadTests(unittest.TestCase):
 class STGNNSeamTests(unittest.TestCase):
     """The D-061 contract (the linear-head seam), with the real two heads.
 
-    STGNN adds ``target_mean`` back to every prediction (decoder.py:97), so the
+    STGNN adds ``target_mean`` back to every prediction (decoder.py:99), so the
     joint fit is given the same mean and the two cancel: step 0 reproduces the
     uncentred joint OLS fit. The test runs at a zero mean and at the fixture's
     own label mean, pinning that as mean-free.
@@ -1024,7 +1025,7 @@ class PublicationLagTests(unittest.TestCase):
 
 
 class TestPeriodIsolationTests(unittest.TestCase):
-    """No origin from 2011 on depends on a proxied vintage or loses a spread row."""
+    """No origin from 2010 on depends on a proxied vintage or loses a spread row."""
 
     @classmethod
     def setUpClass(cls):
@@ -1046,7 +1047,7 @@ class TestPeriodIsolationTests(unittest.TestCase):
     def test_every_test_period_origin_builds_a_row_at_every_horizon(self):
         """Only the snapshot's own 2025-10 hole stops one, and it stops the AR head too."""
         origins = [end for end in MONTH_ENDS if end >= TEST_PERIOD_START]
-        self.assertEqual(len(origins), 180)
+        self.assertEqual(len(origins), 192)
         for origin in origins[::6] + origins[-2:]:
             histories = {series: self.asof(series, origin) for series in COMPONENT_NODES}
             for horizon in AR_HORIZONS:
