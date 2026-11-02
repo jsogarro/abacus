@@ -1060,7 +1060,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 
 | ID | Invariant | Status |
 | :---- | :---- | :---- |
-| PR-19.1 | A naive random-walk forecast scores approximately MASE = 1.000 (with a tolerance range of 0.8 to 1.3) on every fold and every target | [LOCKED] |
+| PR-19.1 | (a) The MASE scorer, applied to the matched-horizon random walk over each fold's own training window, returns 1.000 to floating-point tolerance on every fold and every horizon. (b) On synthetic data without regime change, the random walk's out-of-sample MASE averages 1.000 within a tolerance fixed by simulation before any real result. (c) Real-data out-of-sample random-walk MASE is reported per fold and not asserted | [LOCKED] |
 | PR-19.2 | The temporal encoder cannot see the future: perturbing any input at t+1 or later leaves the output at t bit-identical | [LOCKED] |
 | PR-19.3 | No training index lies within the embargo of any test index; no label window overlaps a test window. Asserted per fold with E = max(3, h−1) | [LOCKED] |
 | PR-19.4 | A masked-out target step contributes exactly zero gradient | [LOCKED] |
@@ -1535,9 +1535,34 @@ call. Item 10 re-times V-7 to follow D-046.
     is registered before any tuning run, and the scoreable counts feed PR-18.5's
     reduced validation matrix.
 
-12. **PR-19.1 — naive random-walk MASE. PLACEHOLDER, awaiting Heera's ruling.**
-    Reserved. The per-fold band does not hold on the measured validation folds
-    under either cadence, and PR-19.1 is [LOCKED], so the text of this item is
-    Heera's to supply. Nothing is amended until he rules.
+12. **PR-19.1 — naive random-walk MASE, rewritten to test the code rather than
+    the economy.** Amendment 2 replaced exact equality with the 0.8 to 1.3 band
+    when the only measurement available was 0.879, on a synthetic fold. Measured
+    on validation folds only, at h = 6, the band does not hold: the median
+    out-of-sample random-walk MASE is 1.97 under quarterly re-estimation, with 8
+    of 40 folds inside the band, and 2.29 under annual, with 1 of 10. The
+    computation was checked before the band was: numerator and denominator read
+    the same horizon and the same target transform.
 
-**No out-of-sample result existed at the time of this amendment.**
+    The ratio is the random walk's test-window mean absolute error over its own
+    training-window mean absolute error, so it measures how much more volatile a
+    test window was than the window the model trained on. That is a property of
+    the economy, not of the code, and no fixed band separates a scoring bug from
+    a volatile period. The invariant therefore moves onto quantities the code
+    controls, and the middle cell of the row is replaced by:
+
+    (a) The MASE scorer, applied to the matched-horizon random walk over each
+    fold's own training window, returns 1.000 to floating-point tolerance on
+    every fold and every horizon. (b) On synthetic data without regime change,
+    the random walk's out-of-sample MASE averages 1.000 within a tolerance fixed
+    by simulation before any real result. (c) Real-data out-of-sample
+    random-walk MASE is reported per fold and not asserted.
+
+    Status is unchanged at [LOCKED]; only the middle cell of the row is
+    replaced. (a) and (b) are implemented in Task 6b.1.1's MASE scorer. Until
+    that scorer exists, the Task 4.2.3 notebook cell asserts (a) on fold 0 and
+    reports the out-of-sample ratio without asserting it.
+
+    Ruled by Heera Mathew on #NNN.
+
+**No test-period result existed at the time of this amendment, with one disclosed exception:** the decomposition-head comparison of 27 October, which read 2000-2010 and is withdrawn under #198; it bears on none of these items. Item 12's measurements are of the random-walk benchmark on validation folds only, 2000 to 2009, and score no test origin.
