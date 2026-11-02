@@ -180,18 +180,22 @@ git merge-base --is-ancestor 3963978a4313f4f5389a2a440c9bcb2310796d6c origin/mai
 | Field | Value |
 | --- | --- |
 | Version | 1.3 |
-| SHA-256 | `28436a0a1d329b5af515f8b0436cc27cb726c4dee399b555503e5f1d16f2988b` |
-| Commit | `d1dbe675e6151a11d63d5d8b48257c258a8e775d` |
-| Frozen at | 2026-10-29T03:11:08Z |
+| SHA-256 | `7b09a3c5febe9344709c74d4414bb51edaa386e19473c3e3691376669ad25ead` |
+| Commit | `55c33135d8fa4feaf6980d879c7f72500b0aff40` |
+| Frozen at | 2026-11-02T23:31:11Z |
 | Amends | v1.2 |
 
 **Content.** Blueprint v5 Part F.2 as amended by Amendments 1, 2 and 3, all
 recorded in the amendment log at the end of `docs/preregistration.md`.
 
-**What changed from v1.2.** Amendment 3, ten items, decided by the team on the
-21 October call and by Heera Mathew in
+**What changed from v1.2.** Amendment 3, twelve items. Items 1 to 10 were
+decided by the team on the 21 October call and by Heera Mathew in
 [#144](https://github.com/jsogarro/abacus/pull/144), with the vintage evidence
-in [#122](https://github.com/jsogarro/abacus/pull/122).
+in [#122](https://github.com/jsogarro/abacus/pull/122). Items 11 and 12 were
+ruled by Heera Mathew on [#199](https://github.com/jsogarro/abacus/issues/199),
+[#201](https://github.com/jsogarro/abacus/pull/201) and
+[#204](https://github.com/jsogarro/abacus/pull/204), and reached `main` in the
+revision that #204 merged.
 
 1. **PR-3.2, study start.** The ≥80% pool-coverage rule cannot be satisfied
    under any of the three defensible readings of A-5's candidate pool. The
@@ -238,18 +242,68 @@ in [#122](https://github.com/jsogarro/abacus/pull/122).
    before tuning runs.
 9. **`EDGES_DIGEST`.** Item 6 invalidates the pinned hash of the 104 annual
    (fold, horizon) graphs: quarterly re-estimation produces 256 test graphs
-   over 64 folds, built from different as-of histories. A new digest is
+   over 64 test folds, built from different as-of histories. A new digest is
    computed and pinned after the first quarterly build and D-031's rule resumes
    against that value. The old digest is retained in the decision log.
 10. **V-7 timing.** The Arm 2 d\*/L_max determination moves from Task 1.1.4 to
     the ablation block, before any Arm 2 run, following D-046. The data window
     is unchanged at each series' own history up to 1999-12.
+11. **PR-3.9 and PR-3.14, validation forecasts whose labels land in the test
+    period.** A target at origin t and horizon h is realised at t+h (A-1), so a
+    forecast from an origin in the last h months of the validation period has
+    its label realised at or after 2010-01, and tuning would score it against a
+    CPI value drawn from the test period. A validation forecast at horizon h is
+    now scored only if its label is realised on or before 2009-12, trimmed to
+    whole quarters so that no quarterly fold is partly scored. Scoreable
+    validation origins are 117 / 117 / 114 / 108 across 39 / 39 / 38 / 36 folds
+    at h = 1 / 3 / 6 / 12, the last scored quarter being Q3 2009 / Q3 2009 /
+    Q2 2009 / Q4 2008. PR-3.5's embargo is not applied at this boundary:
+    validation folds and test folds are fitted separately on separate windows,
+    and the trim removes the offending forecasts outright rather than buffering
+    them. The fold geometry is unchanged, including the 120-month span, the
+    purge, the in-fold embargo, the quarterly step and the fold-id sequence.
+    Ruled by Heera Mathew on #199 and #201, 2026-10-30, before any tuning run.
+12. **PR-19.1, naive random-walk MASE, rewritten to test the code rather than
+    the economy.** Amendment 2 replaced exact equality with the 0.8 to 1.3 band
+    when the only measurement available was 0.879, on a synthetic fold. Measured
+    on validation folds only, at h = 6, the band does not hold: the median
+    out-of-sample random-walk MASE is 1.97 under quarterly re-estimation, 8 of
+    40 folds inside the band, and 2.29 under annual, 1 of 10. The computation
+    was checked before the band was, numerator and denominator reading the same
+    horizon and the same target transform. The ratio is the random walk's
+    test-window mean absolute error over its own training-window mean absolute
+    error, so it measures how much more volatile a test window was than the
+    window the model trained on. That is a property of the economy, and no fixed
+    band separates a scoring bug from a volatile period. The middle cell of
+    PR-19.1 is therefore replaced by three checks: **(a)** the MASE scorer,
+    applied to the matched-horizon random walk over each fold's own training
+    window, returns 1.000 to floating-point tolerance on every fold and every
+    horizon; **(b)** on synthetic data without regime change, the random walk's
+    out-of-sample MASE averages 1.000 within a tolerance fixed by simulation
+    before any real result; **(c)** real-data out-of-sample random-walk MASE is
+    reported per fold and not asserted. Status is unchanged at [LOCKED] and only
+    the middle cell moves. (a) and (b) are implemented in Task 6b.1.1's MASE
+    scorer; until that scorer exists, the Task 4.2.3 notebook cell asserts (a)
+    on fold 0 and reports the out-of-sample ratio without asserting it. Ruled by
+    Heera Mathew on #204.
 
 v1.3 also carries consistency edits from Heera Mathew's review that are not
 amendment items: A-5's masking row, study-start row, "Why necessary" and "Why
 masking, not backfilling" paragraphs, and the V-1 gate row each gain a bracket
 naming the row that supersedes them, with original text unchanged; and the Part
 C heading is corrected to 31 candidate rows (N = 30).
+
+The revision in #204 carries five more that are likewise not amendment items.
+PR-3.9's row is qualified by PR-3.14, so it no longer overstates itself. A-3
+states the validation fold count the section never gave, 40 quarterly folds at
+ids 0 to 39, and which of them carry scoreable origins at each horizon. B.2 no
+longer says the A-5 verification gates the study-period lock, because PR-3.2
+discharged that gate under item 1. B.1's reactive lever moves from Arm 4 to
+Arm 3, because A-7 credits relational structure only against Arm 4 and Arm 5, so
+neither of those can be a lever. And item 9 records that the 40 validation folds
+carry 160 graphs on the same terms as the test folds' 256, so the digest covers
+all 416 (fold, horizon) graphs under one fold-id sequence, 0 to 103, rather than
+the 256 test subset.
 
 **Where the validation and test boundary came from.** Items 6 and 7 were
 reviewed by Heera Mathew in
@@ -259,31 +313,49 @@ on the grounds that 2000 to 2010 is eleven years of validation rather than ten.
 Every figure derived from those spans moved with them: the origin and fold
 counts, the per-horizon scoreable counts and n_eff, the fits table, the budget,
 and the test-graph count in item 9. The figures above are the post-review ones.
+Item 11 is the remaining consequence of that split, raised on #199 once the
+quarterly fold geometry was built.
 
-**No out-of-sample result existed at the time of this amendment.**
+**The superseded earlier text.** `d1dbe675e6151a11d63d5d8b48257c258a8e775d`
+carried an earlier Amendment 3 text, SHA-256
+`28436a0a1d329b5af515f8b0436cc27cb726c4dee399b555503e5f1d16f2988b`, on `main`
+from 2026-10-29 until #204 merged on 2026-11-02. It was revised before any run
+used it: `FROZEN_PREREG_HASH` was never set, so no `ExperimentRun` ever recorded
+that text's hash, and no fold of the pre-registered run matrix had been fitted.
+This entry supersedes it. The earlier text was never frozen and has no entry of
+its own, so no entry above is edited and the ledger stays append-only.
 
-**Not part of the amendment.** The squash commit cited above also carries two
-`AGENTS.md` repository rules agreed on the 25 October call, which are working
-conventions rather than pre-registered design: every `.py` module built outside
-the notebook is called from the notebook in the same pull request that adds it,
-and a pull-request branch is kept current by merging `main` into it, never by
-rebasing or force-pushing. They change no row of the pre-registration and are
-recorded here only because the same commit contains them.
+**No test-period result existed at the time of this amendment, with one
+disclosed exception:** the decomposition-head comparison of 27 October, which
+read 2000-2010 and is withdrawn under
+[#198](https://github.com/jsogarro/abacus/pull/198). It bears on none of these
+items. Item 12's measurements are of the random-walk benchmark on validation
+folds only, 2000 to 2009, and score no test origin.
+
+**Not part of the amendment.** The superseded commit
+`d1dbe675e6151a11d63d5d8b48257c258a8e775d` also carried two `AGENTS.md`
+repository rules agreed on the 25 October call, which are working conventions
+rather than pre-registered design: every `.py` module built outside the notebook
+is called from the notebook in the same pull request that adds it, and a
+pull-request branch is kept current by merging `main` into it, never by rebasing
+or force-pushing. They change no row of the pre-registration and are recorded
+here only because they arrived with the text this entry supersedes. The commit
+this entry cites touches `docs/preregistration.md` and nothing else.
 
 ### Verify this entry
 
 ```
-git show d1dbe675e6151a11d63d5d8b48257c258a8e775d:docs/preregistration.md | shasum -a 256
+git show 55c33135d8fa4feaf6980d879c7f72500b0aff40:docs/preregistration.md | shasum -a 256
 ```
 
 Expected output:
 
 ```
-28436a0a1d329b5af515f8b0436cc27cb726c4dee399b555503e5f1d16f2988b  -
+7b09a3c5febe9344709c74d4414bb51edaa386e19473c3e3691376669ad25ead  -
 ```
 
 To confirm the cited commit is reachable from `main` rather than from a branch:
 
 ```
-git merge-base --is-ancestor d1dbe675e6151a11d63d5d8b48257c258a8e775d origin/main && echo ok
+git merge-base --is-ancestor 55c33135d8fa4feaf6980d879c7f72500b0aff40 origin/main && echo ok
 ```
