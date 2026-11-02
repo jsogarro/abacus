@@ -14,13 +14,18 @@ origin; this module fits the real model per fold.
 """
 from __future__ import annotations
 
+import gc
 import hashlib
+import itertools
 import math
+import multiprocessing
+import pickle
 import time
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
-from typing import NamedTuple
+from typing import NamedTuple, TypeVar, cast
 
 import numpy as np
 import pandas as pd
@@ -299,28 +304,76 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
     )
 
 
+RunKey = tuple[int, int, str]
+_T = TypeVar("_T")
+_R = TypeVar("_R")
+_forked_fn: Callable[[object], object] | None = None
+
+
+def _call_forked_fn(item: object) -> bytes:
+    if _forked_fn is None:
+        raise RuntimeError("no function was handed to this worker")
+    # Plain pickle bytes: the pool's own pickler would pass tensors through /dev/shm, which
+    # Docker caps at 64 MB by default and which the caller holds for as long as it keeps them.
+    return pickle.dumps(_forked_fn(item))
+
+
+def map_forked(fn: Callable[[_T], _R], items: Iterable[_T], workers: int) -> Iterator[_R]:
+    """``fn(item)`` for every item, in order; ``workers > 1`` runs them in forked processes.
+
+    Fork, not spawn: ``fn`` reaches the workers by inheritance, never by pickling, so it may
+    be a closure, and the notebook's export is not re-run in each worker. Items and results
+    are pickled as plain bytes, never through shared memory. Workers inherit the caller's
+    torch settings.
+    """
+    if type(workers) is not int or workers < 1:
+        raise ValueError("workers must be a positive integer")
+    if workers == 1:
+        yield from map(fn, items)
+        return
+    global _forked_fn
+    _forked_fn = cast(Callable[[object], object], fn)   # set before the workers fork, so they inherit it
+    gc.freeze()   # the collector would otherwise write to, and so copy, every inherited object in every worker
+    try:
+        with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("fork")) as pool:
+            for payload in pool.map(_call_forked_fn, items):
+                yield cast(_R, pickle.loads(payload))
+    finally:
+        gc.unfreeze()
+        _forked_fn = None
+
+
+def _run_key(spec: RunSpec) -> RunKey:
+    return spec.horizon, spec.fold_id, spec.arm
+
+
 def run_matrix(
     specs: Sequence[RunSpec],
-    inputs_for: Callable[[tuple[int, int, str]], FoldInputs],
+    inputs_for: Callable[[RunKey], FoldInputs],
     *,
     on_result: Callable[[FitResult], None] | None = None,
+    workers: int = 1,
 ) -> tuple[FitResult, ...]:
     """Fit every spec in order; ``inputs_for((horizon, fold_id, arm))`` runs once per consecutive run of that key.
 
-    ``on_result`` sees each result as it lands, which is where persistence (6a.2.5) hooks in.
+    Each consecutive (horizon, fold, arm) group is fitted on one inputs object, so both cases
+    of an H2 pair read the same inputs. ``workers > 1`` fits the groups in forked processes,
+    one group per task; every fit is seeded and single-threaded, so the results are
+    bit-identical to ``workers=1`` and come back in spec order (see ``map_forked``). ``on_result``
+    sees each result in spec order as it lands, which is where persistence (6a.2.5) hooks in.
     """
-    # ponytail: serial loop; a per-fold multiprocessing pool if the CPU-hours ever matter
+    groups = [list(group) for _, group in itertools.groupby(specs, key=_run_key)]
+
+    def fit_group(group: list[RunSpec]) -> list[FitResult]:
+        inputs = inputs_for(_run_key(group[0]))
+        return [fit_one(spec, inputs) for spec in group]
+
     results: list[FitResult] = []
-    key: tuple[int, int, str] | None = None
-    inputs: FoldInputs | None = None
-    for spec in specs:
-        if inputs is None or key != (spec.horizon, spec.fold_id, spec.arm):
-            key = (spec.horizon, spec.fold_id, spec.arm)
-            inputs = inputs_for(key)
-        result = fit_one(spec, inputs)
-        if on_result is not None:
-            on_result(result)
-        results.append(result)
+    for batch in map_forked(fit_group, groups, workers):
+        for result in batch:
+            if on_result is not None:
+                on_result(result)
+            results.append(result)
     return tuple(results)
 
 

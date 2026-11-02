@@ -2468,10 +2468,22 @@ either is missing or when determinism is set to `warn_only`.
   validation data (PR-3.8), trains for `spec.epochs`, and raises
   `ValueError` when the spec's horizon, fold or arm differs from the
   inputs'.
-- `run_matrix(specs, inputs_for, *, on_result=None) -> tuple[FitResult,
-  ...]`: fits every spec in order, calling `inputs_for((horizon, fold_id,
-  arm))` once per consecutive run of that key and `on_result` after each
-  fit. Serial.
+- `run_matrix(specs, inputs_for, *, on_result=None, workers=1) ->
+  tuple[FitResult, ...]`: fits every spec in order, calling
+  `inputs_for((horizon, fold_id, arm))` once per consecutive run of that key
+  and `on_result` after each fit. Each such group is fitted on one inputs
+  object, so both cases of an H2 pair read the same inputs. `workers > 1`
+  fits the groups in forked processes through `map_forked`; the results are
+  bit-identical to `workers=1` and arrive in spec order.
+- `map_forked(fn, items, workers) -> Iterator`: `fn(item)` for every item,
+  in order; with `workers > 1` in a fork-context process pool, so `fn` may be
+  a closure and reaches the workers by inheritance rather than by pickling,
+  and the notebook export is not re-run in each worker. Items and results are
+  pickled as plain bytes, never through `/dev/shm` (64 MB under Docker by
+  default). Workers inherit the caller's torch settings. It freezes the
+  garbage collector while the pool runs so the workers do not copy every
+  inherited object, and raises `ValueError` unless `workers` is a positive
+  integer.
 - `EnsembleForecast` and `ensemble(results, *, seeds=SEEDS) ->
   tuple[EnsembleForecast, ...]`: the mean of the seeds' forecasts at each (case, arm, horizon, fold,
   origin), with the per-seed values, their population SD (`ddof = 0`) and
@@ -2526,7 +2538,7 @@ outside the caller's root.
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (17),
 `test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (73),
-`test_model_walkforward.py` (28), `test_model_artefacts.py` (13) and `test_tcn_causality.py` (16). The last is the
+`test_model_walkforward.py` (30), `test_model_artefacts.py` (13) and `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do
