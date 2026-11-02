@@ -1563,6 +1563,6 @@ call. Item 10 re-times V-7 to follow D-046.
     that scorer exists, the Task 4.2.3 notebook cell asserts (a) on fold 0 and
     reports the out-of-sample ratio without asserting it.
 
-    Ruled by Heera Mathew on #NNN.
+    Ruled by Heera Mathew on #204.
 
 **No test-period result existed at the time of this amendment, with one disclosed exception:** the decomposition-head comparison of 27 October, which read 2000-2010 and is withdrawn under #198; it bears on none of these items. Item 12's measurements are of the random-walk benchmark on validation folds only, 2000 to 2009, and score no test origin.
