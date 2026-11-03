@@ -618,7 +618,9 @@ def bad(receipt: CsvReceiptV1) -> None:
             for name, code in (("positive", positive), ("negative", negative)):
                 path = folder / f"{name}.py"
                 path.write_text(code)
+                # This consumer does not exercise every project module override.
                 process = subprocess.run([sys.executable, "-B", "-m", "mypy", "--strict", "--no-error-summary", "--no-pretty",
+                    "--no-warn-unused-configs",
                     "--cache-dir", str(shared_mypy_cache_dir()), "--config-file", str(root / "pyproject.toml"), str(path)],
                     cwd=folder, capture_output=True, text=True, timeout=60, env={}, check=False)
                 self.assertEqual(process.stderr, "")

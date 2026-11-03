@@ -65,7 +65,7 @@
 !/src/abacus_core/**/*.py
 !/src/abacus_core/py.typed
 
-# Task 5.2.1 benchmark panel subpackage. A new subdirectory needs its own
+# Task 5 benchmark panel subpackage. A new subdirectory needs its own
 # admission line; the file-glob patterns above do not reach into a directory
 # git has not already been told to track.
 !/src/abacus_core/benchmarks/
