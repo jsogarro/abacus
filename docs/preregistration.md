@@ -70,7 +70,7 @@ pî_h(t->t+h) = AR/decomposition head (explicit, linear) + g( [ h⁰_CPI ‖ h�
 
 * **Labels per fold:** h = 1 → 116 · h = 3 → 114 · h = 6 → 109 · h = 12 → 97.
 
-* **Test origins:** 192 monthly test origins across 64 quarterly test folds (2010-01 to 2025-12). The 192 count includes origins whose label is realized after 2025-12 and therefore cannot be scored at that horizon, so the scoreable count and n_eff are reported per horizon: h = 1 → 191 scoreable, n_eff ≈ 191 · h = 3 → 189, n_eff ≈ 63 · h = 6 → 186, n_eff ≈ 31 · h = 12 → 180, n_eff ≈ 15. The validation period 2000–2009 supplies a further 120 monthly origins, reported separately and never pooled with the test figures.
+* **Test origins:** 192 monthly test origins across 64 quarterly test folds (2010-01 to 2025-12). The 192 count includes origins whose label is realized after 2025-12 and therefore cannot be scored at that horizon, so the scoreable count and n_eff are reported per horizon: h = 1 → 191 scoreable, n_eff ≈ 191 · h = 3 → 189, n_eff ≈ 63 · h = 6 → 186, n_eff ≈ 31 · h = 12 → 180, n_eff ≈ 15. The validation period 2000–2009 supplies a further 120 monthly origins across 40 quarterly validation folds (fold ids 0 to 39), of which 39 / 39 / 38 / 36 folds carry scoreable origins at h = 1 / 3 / 6 / 12 under PR-3.14, reported separately and never pooled with the test figures.
 
 **Why necessary.** 120 months roughly doubles Granger residual df versus 60 and roughly doubles effective labels. The horizon ladder resolves the central tension: the relational hypothesis is most plausible at medium horizons but n_eff collapses as T/h — h = 6 anchors, h = 1 supplies power, h = 12 supplies the best-prior descriptive result, h = 3 bridges. The embargo scales because targets are MA(h−1) overlapping by construction; a fixed 3 months is inadequate at h = 6 and h = 12.
 
@@ -486,7 +486,7 @@ DM + Harvey–Leybourne–Newbold retained for genuinely non-nested comparisons 
 | 60 s | 234.7 | Over budget |
 | 120 s | 469.3 | Over budget |
 
-* No timing pilot is run. Per-fit time is an unmeasured placeholder. If it becomes a problem once training starts it is addressed reactively; no contingency ladder is pre-registered. The reactive levers, for reference only: seed count (5 → 3), horizon count (drop h = 12 or h = 3 from OOS), graph-arm count (drop Arm 4), hidden-width grid.
+* No timing pilot is run. Per-fit time is an unmeasured placeholder. If it becomes a problem once training starts it is addressed reactively; no contingency ladder is pre-registered. The reactive levers, for reference only: seed count (5 → 3), horizon count (drop h = 12 or h = 3 from OOS), graph-arm count (drop Arm 3; A-7 credits relational structure only against Arm 4 and Arm 5, so neither of those is a lever), hidden-width grid.
 
 * Benchmarks (SARIMA, AO, matched RW, seasonal naive, bridge, XGBoost) are CPU and outside this budget.
 
@@ -500,7 +500,7 @@ DM + Harvey–Leybourne–Newbold retained for genuinely non-nested comparisons 
 | :---- | :---- | :---- |
 | Pool 15 → 30 config entries + quality gates | +8–12 | No |
 | NSA variant sourcing and verification, 30 series | +12–16 | No — must precede Task 1.2.1 |
-| ALFRED first-vintage verification + masking logic (A-5) | +8–12 | YES — gates study-period lock |
+| ALFRED first-vintage verification + masking logic (A-5) | +8–12 | No — PR-3.2 reports pool coverage as a measurement, not a gate, so nothing gates the study-period lock |
 | Frozen-ADF determination, Arm 1 (A-6.2) | +3–4 | No — replaces per-fold ADF |
 | FFD implementation + ADF-search for d*, Arm 2 (A-6.3), incl. 84-month eligibility check and the L_max percentile computation | +5–8 | No — outer loop on existing machinery; the eligibility check and percentile step are cheap additions to it |
 | HAC-robust Wald in the Granger estimator | +2–3 | No |
@@ -885,11 +885,12 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | PR-3.6 | Labels/fold: 116 / 114 / 109 / 97 at h = 1/3/6/12 | [LOCKED] |
 | PR-3.7 | Pre-window input lookback permitted. Standard: up to 31 months. Arm 2: l* months per series, bounded above by L_max (PR-5.3). Labels never extend before the window | [LOCKED] |
 | PR-3.8 | No early stopping; fixed epoch budget; no in-fold validation carve-out | [LOCKED] |
-| PR-3.9 | Development sample: 1990–1999, carrying the frozen Arm 1 stationarity determination and the frozen Arm 2 d\*/L_max determination. Validation period: 2000–2009, forecast from rolling windows ending before each validation origin under the same geometry as the test folds, used for hyperparameter tuning. Test period: 2010–2025, never touched by tuning or validation | [LOCKED — Amendment 3] |
+| PR-3.9 | Development sample: 1990–1999, carrying the frozen Arm 1 stationarity determination and the frozen Arm 2 d\*/L_max determination. Validation period: 2000–2009, forecast from rolling windows ending before each validation origin under the same geometry as the test folds, used for hyperparameter tuning. Test period: 2010–2025, never touched by tuning or validation, subject to the PR-3.14 boundary trim | [LOCKED — Amendment 3] |
 | PR-3.10 | Forecast origin = the day after the CPI release for reference month t−1 | [LOCKED] |
 | PR-3.11 | Frozen publication-lag table L_s; CI Invariant 9 | [LOCKED] |
 | PR-3.12 | Interim-look safeguard: no locked parameter, architecture choice, or edge-construction rule altered because of an interim result; any change logged as a dated deviation with outcome-independent justification | [LOCKED] |
 | PR-3.13 | Hyperparameter identification: for every phase, the owner identifies the hyperparameters that phase exposes and records them in `docs/DECISIONS.md` before that phase's results are seen. The record names the parameter, its frozen or tunable status, and its value or search range. Which parameters exist is pre-registered by this process; what they are tuned to is not | [LOCKED — Amendment 3] |
+| PR-3.14 | Validation/test boundary trim: a validation forecast at horizon h is scored only if its label is realised on or before 2009-12, trimmed to whole quarters. Scoreable validation origins 117 / 117 / 114 / 108 across 39 / 39 / 38 / 36 quarterly folds at h = 1/3/6/12, the last scored quarter being Q3 2009 / Q3 2009 / Q2 2009 / Q4 2008. PR-3.5's embargo is not applied at this boundary. Fold geometry is unchanged | [LOCKED — Amendment 3] |
 
 **§4 · Point-in-time discipline**
 
@@ -1059,7 +1060,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 
 | ID | Invariant | Status |
 | :---- | :---- | :---- |
-| PR-19.1 | A naive random-walk forecast scores approximately MASE = 1.000 (with a tolerance range of 0.8 to 1.3) on every fold and every target | [LOCKED] |
+| PR-19.1 | (a) The MASE scorer, applied to the matched-horizon random walk over each fold's own training window, returns 1.000 to floating-point tolerance on every fold and every horizon. (b) On synthetic data without regime change, the random walk's out-of-sample MASE averages 1.000 within a tolerance fixed by simulation before any real result. (c) Real-data out-of-sample random-walk MASE is reported per fold and not asserted | [LOCKED] |
 | PR-19.2 | The temporal encoder cannot see the future: perturbing any input at t+1 or later leaves the output at t bit-identical | [LOCKED] |
 | PR-19.3 | No training index lies within the embargo of any test index; no label window overlaps a test window. Asserted per fold with E = max(3, h−1) | [LOCKED] |
 | PR-19.4 | A masked-out target step contributes exactly zero gradient | [LOCKED] |
@@ -1466,10 +1467,19 @@ call. Item 10 re-times V-7 to follow D-046.
 9. **`EDGES_DIGEST` — the pinned edge hash is invalidated by item 6.** D-031
    pins the SHA-256 of the edge lists for all 104 (fold, horizon) graphs, 26
    annual folds by four horizons, and the notebook asserts it on every run.
-   Quarterly re-estimation produces 256 test graphs over 64 folds, and each
-   graph is built from a different as-of history than its annual predecessor,
-   so neither the count nor the contents survive. The assert will fail on the
-   first quarterly build.
+   Quarterly re-estimation produces 256 test graphs over 64 test folds, and
+   each graph is built from a different as-of history than its annual
+   predecessor, so neither the count nor the contents survive. The assert will
+   fail on the first quarterly build.
+
+   The 40 quarterly validation folds of item 7 carry graphs on the same terms,
+   160 of them at four horizons, estimated at each quarter's first origin from
+   that quarter's as-of history exactly as a test fold's are. They are part of
+   the determinism claim Invariant 6 makes, so the digest covers all 416
+   (fold, horizon) graphs, 256 test plus 160 validation, and not the test
+   subset. One digest, one fold-id sequence (0 to 103). The compute these
+   graphs cost sits in the PR-18.5 reduced validation matrix and stays outside
+   PR-18.1's totals.
 
    That failure is a consequence of this amendment, not an Invariant 6 finding.
    D-031's rule that a digest mismatch "is never handled by re-pinning" governs
@@ -1490,4 +1500,69 @@ call. Item 10 re-times V-7 to follow D-046.
     revisions; this is the limitation already recorded there, not a new one.
     Task 1.1.4 closes without V-7.
 
-**No out-of-sample result existed at the time of this amendment.**
+11. **PR-3.9 — validation forecasts whose labels land in the test period.**
+    Item 7 made 2000–2009 the validation period and 2010–2025 the test period,
+    and PR-3.9 says the test period is never touched by tuning or validation.
+    That is not true of every validation forecast as the period was drawn. The
+    target at origin t and horizon h is the annualised cumulative log change
+    from t to t+h (A-1), so a forecast from an origin in the last h months of
+    the validation period has its label realised at or after 2010-01, and
+    tuning would score it against a CPI value drawn from the test period.
+
+    The rule: **a validation forecast at horizon h is scored only if its label
+    is realised on or before 2009-12, trimmed to whole quarters.** Trimming at
+    the quarter keeps a quarterly fold from being partly scored, so the stop is
+    a fold boundary at every horizon:
+
+    | h | Last scored quarter | Last origin | Last label | Scoreable origins | Scoreable folds |
+    |---|---|---|---|---|---|
+    | 1 | Q3 2009 | 2009-09 | 2009-10 | 117 | 39 |
+    | 3 | Q3 2009 | 2009-09 | 2009-12 | 117 | 39 |
+    | 6 | Q2 2009 | 2009-06 | 2009-12 | 114 | 38 |
+    | 12 | Q4 2008 | 2008-12 | 2009-12 | 108 | 36 |
+
+    PR-3.5's embargo is not applied at this boundary: no fit spans it, because
+    validation folds and test folds are fitted separately on separate windows,
+    and the trim removes the offending forecasts outright rather than buffering
+    them.
+
+    The fold geometry does not change. The 120-month span, the purge, the
+    in-fold embargo, the quarterly step and the fold-id sequence are untouched,
+    and what changes is which validation forecasts tuning is allowed to score.
+
+    Ruled by Heera Mathew on issue #199 and pull request #201, 2026-10-30.
+    PR-11.1 puts tuning on this period and Task 6a.1.1 executes it, so the trim
+    is registered before any tuning run, and the scoreable counts feed PR-18.5's
+    reduced validation matrix.
+
+12. **PR-19.1 — naive random-walk MASE, rewritten to test the code rather than
+    the economy.** Amendment 2 replaced exact equality with the 0.8 to 1.3 band
+    when the only measurement available was 0.879, on a synthetic fold. Measured
+    on validation folds only, at h = 6, the band does not hold: the median
+    out-of-sample random-walk MASE is 1.97 under quarterly re-estimation, with 8
+    of 40 folds inside the band, and 2.29 under annual, with 1 of 10. The
+    computation was checked before the band was: numerator and denominator read
+    the same horizon and the same target transform.
+
+    The ratio is the random walk's test-window mean absolute error over its own
+    training-window mean absolute error, so it measures how much more volatile a
+    test window was than the window the model trained on. That is a property of
+    the economy, not of the code, and no fixed band separates a scoring bug from
+    a volatile period. The invariant therefore moves onto quantities the code
+    controls, and the middle cell of the row is replaced by:
+
+    (a) The MASE scorer, applied to the matched-horizon random walk over each
+    fold's own training window, returns 1.000 to floating-point tolerance on
+    every fold and every horizon. (b) On synthetic data without regime change,
+    the random walk's out-of-sample MASE averages 1.000 within a tolerance fixed
+    by simulation before any real result. (c) Real-data out-of-sample
+    random-walk MASE is reported per fold and not asserted.
+
+    Status is unchanged at [LOCKED]; only the middle cell of the row is
+    replaced. (a) and (b) are implemented in Task 6b.1.1's MASE scorer. Until
+    that scorer exists, the Task 4.2.3 notebook cell asserts (a) on fold 0 and
+    reports the out-of-sample ratio without asserting it.
+
+    Ruled by Heera Mathew on #204.
+
+**No test-period result existed at the time of this amendment, with one disclosed exception:** the decomposition-head comparison of 27 October, which read 2000-2010 and is withdrawn under #198; it bears on none of these items. Item 12's measurements are of the random-walk benchmark on validation folds only, 2000 to 2009, and score no test origin.

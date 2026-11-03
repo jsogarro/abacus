@@ -5,8 +5,10 @@ across nodes and outputs standardised units; each target is rescaled by its
 training-window mean and SD (D-061). The last layer starts at zero so the linear
 heads are the default at step 0. ``linear_terms`` is the seam for the AR head
 (4.2.4a) and the decomposition head (4.2.5a): they predict the centred CPI target
-y − μ_CPI, so the mean is counted once. Attention and embeddings are returned per
-layer and per step (PR-10.6); RQ3 reads the origin step ``[:, -1]``. Under Arm 5
+y − μ_CPI, so the mean is counted once. Their joint design is the AR columns with
+Energy-minus-Core and Food-minus-Core spread columns (DU-006, which reparameterises
+A-4's component forecasts). Attention and embeddings are returned per layer and
+per step (PR-10.6); RQ3 reads the origin step ``[:, -1]``. Under Arm 5
 (``zero_graph``) the R-GAT is untrained and its outputs are not returned.
 """
 from __future__ import annotations
