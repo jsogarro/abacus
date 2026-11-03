@@ -4597,3 +4597,199 @@ assert int(t425a_h6["ar_rows"].iloc[0]) == len(t424a_design.rows)
 print("\nwhat the spread half costs the AR fit on fold 0 (metadata only, NOT a forecast run):")
 print(t425a_cost_frame.to_string(index=False))
 
+
+# ## Phase 5 · Tasks 5.1.1 and 5.2.1 — The mandatory SARIMA and full-pool XGBoost CPI benchmarks
+# 
+# PR-14.1/A-13 require univariate SARIMA and full-pool XGBoost among the benchmark panel every arm, including the ST-GNN above, is compared against on pi^h. Both are scored here on the same 26 rolling folds this notebook already built (`t312_folds`), the same frozen target (`cpi_pi_target_frames`, PR-2.1), and the same purge/embargo geometry (purge = h, embargo = max(3, h-1)) — not a separate, looser evaluation protocol. `abacus_core.benchmarks.sarima_baseline.SARIMABenchmark` and `abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark` do the fitting; every `Forecast` they return still goes through `experiment_contracts.Forecast.__post_init__`, so an origin outside its own fold's test block or a target-object typo would raise here exactly as it would anywhere else in this notebook.
+# 
+# Both benchmarks are origin-safe by construction, not by convention. SARIMA's parameters are fit once per fold on `first_disclosed` CPIAUCNS levels up to `train_end` (the same fixed scoring-truth series the disclosure audit above and every pi^h target already use); its state is then walked forward origin by origin inside the test block, folding in only already-released history strictly before each origin and never the origin's own month, so "monthly information updates" (PR-3.3, PR-14.5) do not require a parameter re-fit. A non-converged or explosive fit raises rather than scoring silently. XGBoost's full 30-node lagged pool (PR-14.3 fixes this feature set; no Arm-1-filtered variant is built) is built from one `monthly_history_asof` snapshot **per origin month**, not one snapshot shared across a fold's whole test block — every lagged feature at a given origin reflects only what was known as of that same origin (D-044, PR-19.12), the identical `fallback=True` call every other panel in this notebook already uses, so the approved DU-001 proxy exception still applies. Training rows are further bounded by `last_label_eligible_origin`, identical to the Granger screen's own bound.
+# 
+
+# In[ ]:
+
+
+# 5.1.1-run SARIMA benchmark: fit and score on every (fold, horizon) in t312_folds
+from abacus_core.benchmarks.sarima_baseline import DEFAULT_ORDER, DEFAULT_SEASONAL_ORDER, SARIMABenchmark
+from abacus_core.experiment_contracts import ContractViolation
+
+t511_grid = pd.PeriodIndex(month_ends, freq="M")
+t511_cpi_level = t312_fd_level.reindex(t511_grid).reset_index(drop=True)
+t511_known_at_by_month = t312_fd_cpi["known_at"].copy()
+t511_known_at_by_month.index = pd.PeriodIndex(t312_fd_cpi.index, freq="M")
+t511_cpi_known_at = t511_known_at_by_month.reindex(t511_grid).reset_index(drop=True)
+assert len(t511_cpi_level) == len(month_ends)
+assert len(t511_cpi_known_at) == len(month_ends)
+
+SARIMA_FORECASTS = {}
+SARIMA_FIT_FAILURES = {}
+t511_rows = []
+for t511_h in HORIZONS:
+    for t511_fold_id, t511_fold in enumerate(t312_folds[t511_h]):
+        try:
+            t511_model = SARIMABenchmark.fit(
+                t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
+                order=DEFAULT_ORDER, seasonal_order=DEFAULT_SEASONAL_ORDER,
+            )
+            t511_forecasts = t511_model.predict()
+        except ContractViolation as t511_error:
+            SARIMA_FIT_FAILURES[(t511_fold_id, t511_h)] = str(t511_error)
+            continue
+        SARIMA_FORECASTS[(t511_fold_id, t511_h)] = t511_forecasts
+        assert len(t511_forecasts) == len(t511_fold.test_positions)
+        assert all(np.isfinite(f.value) for f in t511_forecasts)
+        assert all(
+            f.model_id == SARIMABenchmark.MODEL_ID and f.arm == SARIMABenchmark.ARM
+            for f in t511_forecasts
+        )
+        t511_frame = cpi_pi_target_frames[t511_h].iloc[list(t511_fold.test_positions)]
+        t511_actual = t511_frame["target_value"].to_numpy(dtype=float)
+        t511_pred = np.array([forecast.value for forecast in t511_forecasts])
+        t511_available = t511_frame["target_available"].to_numpy(dtype=bool) & np.isfinite(t511_actual)
+        t511_abs_error = np.abs(t511_pred[t511_available] - t511_actual[t511_available])
+        t511_rows.append({
+            "h": t511_h,
+            "fold_id": t511_fold_id,
+            "n_scored": int(t511_available.sum()),
+            "mae": float(t511_abs_error.mean()) if t511_available.any() else np.nan,
+        })
+
+SARIMA_SUMMARY = pd.DataFrame(t511_rows)
+assert len(SARIMA_FORECASTS) + len(SARIMA_FIT_FAILURES) == 26 * len(HORIZONS)
+# A fold's whole test block can predate h months before the data ends (pi_summary's
+# missing_labels above), so a scored fold with zero available labels is expected
+# near the end, not a bug; a fit failure is tracked separately, above.
+print(SARIMA_SUMMARY.groupby("h")["mae"].describe()[["count", "mean", "min", "max"]].to_string())
+print("sarima_forecasts", len(SARIMA_FORECASTS), "sarima_fit_failures", len(SARIMA_FIT_FAILURES))
+for t511_key, t511_reason in sorted(SARIMA_FIT_FAILURES.items()):
+    print("  failed fold", t511_key[0], "h", t511_key[1], ":", t511_reason)
+
+
+# ### Task 5.2.1 — Full-pool XGBoost feature table
+# 
+# One `monthly_history_asof` snapshot per origin month, not one snapshot shared across a fold's whole test block. A single shared snapshot taken at a fold's last test month let later releases and revisions leak backward into earlier rows — reproduced independently during review: an origin's own lag-0 feature came back non-missing and changed when a revision disclosed months later was edited, even though nothing about that origin's own information set had changed. Here, every row at origin *t* is built from a `monthly_history_asof(..., t, ...)` call made at *t* itself (the identical `fallback=True` call every other panel in this notebook already uses, so the approved DU-001 proxy exception still applies), so lag *L* at origin *t* is month *t − L* as known at *t* — never as known at some later date. The resulting per-origin table does not depend on which fold or horizon reads it, so it is built once and reused by every `(fold, horizon)` pair below. Training rows are still bounded by `last_label_eligible_origin`, the same bound Task 3.1.2's Granger screen uses.
+# 
+
+# In[ ]:
+
+
+# 5.2.1-defs one origin-safe history snapshot per month; reused by every fold and horizon
+from abacus_core.benchmarks.features import DEFAULT_LAGS, fourier2
+from abacus_core.benchmarks.xgboost_baseline import FullPoolXGBoostBenchmark
+
+t521_grid = pd.PeriodIndex(month_ends, freq="M")
+t521_origin_z = {}
+for t521_position, t521_origin in enumerate(month_ends):
+    t521_hist, _t521_flags = monthly_history_asof(
+        t311_events_by_series, t521_origin, t311_policies, t311_first_vintages, fallback=True,
+    )
+    t521_hist = t521_hist.loc[:t521_origin.to_period("M")]
+    t521_origin_z[t521_position] = apply_arm1(represent_levels(t521_hist, t311_policies), t311_flags)
+
+t521_rows = []
+for t521_position in range(len(month_ends)):
+    t521_wanted = [t521_grid[t521_position] - t521_lag for t521_lag in range(DEFAULT_LAGS)]
+    t521_slice = t521_origin_z[t521_position].reindex(index=t521_wanted, columns=t312_nodes)
+    t521_row = {
+        f"{t312_nodes[t521_col]}__lag{t521_lag}": t521_slice.iat[t521_lag, t521_col]
+        for t521_lag in range(DEFAULT_LAGS)
+        for t521_col in range(len(t312_nodes))
+    }
+    t521_row.update(zip(
+        ("sin_1", "cos_1", "sin_2", "cos_2"), fourier2(t521_grid[[t521_position]])[0],
+    ))
+    t521_rows.append(t521_row)
+t521_features = pd.DataFrame(t521_rows, index=t521_grid)
+
+# The leak this replaces: an origin's own lag-0 reads from a frame built as of
+# that same origin, so it is missing exactly when nothing has been released yet.
+assert pd.isna(t521_features.loc[pd.Period("2000-01", freq="M"), "CPIAUCNS__lag0"])
+print("origin_safe_features", t521_features.shape)
+
+
+# In[ ]:
+
+
+# 5.2.1-run XGBoost benchmark: fit and score on every (fold, horizon) in t312_folds
+XGBOOST_FORECASTS = {}
+t522_rows = []
+for t522_h in HORIZONS:
+    t522_target = cpi_pi_target_frames[t522_h]["target_value"]
+    assert len(t522_target) == len(month_ends)
+    for t522_fold_id, t522_fold in enumerate(t312_folds[t522_h]):
+        assert len(t521_features) == len(t522_fold.month_ends)
+        t522_model = FullPoolXGBoostBenchmark.fit(t522_fold, t522_h, t521_features, t522_target, seed=0)
+        t522_forecasts = t522_model.predict(t521_features)
+        XGBOOST_FORECASTS[(t522_fold_id, t522_h)] = t522_forecasts
+        assert len(t522_forecasts) == len(t522_fold.test_positions)
+        assert all(np.isfinite(f.value) for f in t522_forecasts)
+        assert all(
+            f.model_id == FullPoolXGBoostBenchmark.MODEL_ID and f.arm == FullPoolXGBoostBenchmark.ARM
+            for f in t522_forecasts
+        )
+        t522_frame = cpi_pi_target_frames[t522_h].iloc[list(t522_fold.test_positions)]
+        t522_actual = t522_frame["target_value"].to_numpy(dtype=float)
+        t522_pred = np.array([forecast.value for forecast in t522_forecasts])
+        t522_available = t522_frame["target_available"].to_numpy(dtype=bool) & np.isfinite(t522_actual)
+        t522_abs_error = np.abs(t522_pred[t522_available] - t522_actual[t522_available])
+        t522_rows.append({
+            "h": t522_h,
+            "fold_id": t522_fold_id,
+            "n_scored": int(t522_available.sum()),
+            "mae": float(t522_abs_error.mean()) if t522_available.any() else np.nan,
+        })
+
+XGBOOST_SUMMARY = pd.DataFrame(t522_rows)
+assert len(XGBOOST_FORECASTS) == 26 * len(HORIZONS)
+# Same end-of-sample shortfall as the SARIMA summary above: expected, not a bug.
+print(XGBOOST_SUMMARY.groupby("h")["mae"].describe()[["count", "mean", "min", "max"]].to_string())
+print("xgboost_forecasts", len(XGBOOST_FORECASTS), "folds_with_no_scored_label",
+      int(XGBOOST_SUMMARY["n_scored"].eq(0).sum()))
+
+
+# ## Phase 5 outcomes
+# 
+# Both benchmarks now produce one `Forecast` per fold's test origin, at every horizon, validated against `experiment_contracts.Forecast`'s own origin/target-object invariants and scored against the same frozen pi^h target every other arm in this notebook is scored against. Per A-15, SARIMA is the nested comparator for the AR head (Giacomini-White); XGBoost is non-nested against the ST-GNN (DM+HLN) — neither test is run here, this cell only checks that both benchmark panels are complete and gives a descriptive MAE by horizon, not a significance verdict.
+# 
+# The cross-model MAE table below is only produced when every `(fold, horizon)` combination either model found scoreable has a *valid* forecast from *both* models. A SARIMA fit failure removes that combination from SARIMA's own summary (it is never silently dropped — it is recorded in `SARIMA_FIT_FAILURES` above), which would otherwise leave the two models' averages computed over different evaluation samples: not a common-fold comparison at all. When coverage is incomplete, the table is replaced with an explicit list of which combinations are missing and why, rather than presenting a partial comparison as if it were the full one. The SARIMA order used here, `(1, 1, 1)(0, 1, 1, 12)`, is a provisional default (D-070); it is not expected to converge on every real fold, and selecting and validating a final order is explicitly out of scope for this notebook section.
+# 
+
+# In[ ]:
+
+
+# 5-summary benchmark-panel MAE by horizon, SARIMA vs full-pool XGBoost
+# Required: every (fold, h) either model found scoreable (a target label exists),
+# not just the ones SARIMA happened to converge on -- a fit failure must shrink
+# the comparison's scope, never silently shrink only one side of it.
+t5_sarima_valid = {(row.fold_id, row.h) for row in SARIMA_SUMMARY.itertuples() if row.n_scored > 0}
+t5_xgboost_valid = {(row.fold_id, row.h) for row in XGBOOST_SUMMARY.itertuples() if row.n_scored > 0}
+t5_required_scoreable = t5_sarima_valid | t5_xgboost_valid
+t5_common_valid = t5_sarima_valid & t5_xgboost_valid
+t5_missing = t5_required_scoreable - t5_common_valid
+
+if t5_missing:
+    print(
+        f"t5_comparison INCOMPLETE: {len(t5_missing)} of {len(t5_required_scoreable)} "
+        f"required, scoreable (fold, h) combinations lack a valid forecast from both "
+        f"models (see SARIMA_FIT_FAILURES above); the cross-model MAE table is not "
+        f"produced, since it would average the two models over different evaluation "
+        f"samples rather than a common-fold comparison."
+    )
+    for t5_fold_id, t5_h in sorted(t5_missing):
+        t5_reason = "no SARIMA fit" if (t5_fold_id, t5_h) not in t5_sarima_valid else "no XGBoost score"
+        print("  missing fold", t5_fold_id, "h", t5_h, ":", t5_reason)
+else:
+    t5_comparison = pd.concat([
+        SARIMA_SUMMARY.assign(model_id=SARIMABenchmark.MODEL_ID),
+        XGBOOST_SUMMARY.assign(model_id=FullPoolXGBoostBenchmark.MODEL_ID),
+    ], ignore_index=True)
+    t5_by_horizon = (
+        t5_comparison.groupby(["h", "model_id"])["mae"]
+        .mean()
+        .unstack("model_id")
+        .sort_index()
+    )
+    assert set(t5_comparison["model_id"]) == {SARIMABenchmark.MODEL_ID, FullPoolXGBoostBenchmark.MODEL_ID}
+    assert len(t5_comparison) == 2 * len(t5_required_scoreable)
+    print("t5_comparison complete:", len(t5_required_scoreable), "common scoreable folds")
+    print(t5_by_horizon.to_string())
+
