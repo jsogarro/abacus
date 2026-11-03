@@ -1075,6 +1075,20 @@ fills, imputes, or uses a later release to repair an earlier origin.
   explicit `missing=True` row, not an omitted one. Raises `AlignmentError` if
   more than one monthly event matches a single origin (ambiguous monthly
   identity).
+- `align_monthly_asof(events, asof, periods, policies: Mapping[str,
+  AlignmentPolicy]) -> pd.DataFrame`: decouples "what was known as of a
+  cutoff" from "which economic periods to report" — `align_monthly` ties
+  both to the same `origin` argument, which is correct when a caller needs
+  exactly one period per origin but wrong when one cutoff must answer for
+  several periods (Task 5.2.1's lagged feature tables: lag `L` at origin
+  `O` is period `O - L` as known **at O**, not as known at `O - L`'s own
+  end). Calls `events_asof(frame, asof)` once, shared across every period in
+  `periods`, then dispatches each period through the same per-policy
+  aggregation `align_monthly` uses. `periods` must be sorted ascending (the
+  function raises otherwise, the same requirement `_origins` enforces). A
+  value unavailable at its own period's end becomes usable once a later
+  `asof` reaches its release date, and a correction released after `asof`
+  still cannot appear at any period's row.
 
 ### Invariants
 
@@ -1099,7 +1113,9 @@ fills, imputes, or uses a later release to repair an earlier origin.
 
 `tests/shared/test_alignment.py` and `notebook/tests/test_alignment.py`
 (both import `abacus_core.alignment`, the notebook test aliased as
-`shared_alignment`).
+`shared_alignment`). `test_alignment.py`'s `AlignMonthlyAsofTests` class
+covers `align_monthly_asof`, including the "released lag stops being
+permanently missing" regression Task 5.2.1 found.
 
 ---
 
@@ -2498,6 +2514,104 @@ look ahead and requires each to be rejected. Two of `test_model_ar_skip.py`'s
 tests read the published `data/derived-v5/master_events.csv`: the December
 2025 required-history rejection and the check that no other scheduled
 forecast origin loses its history on this snapshot.
+
+---
+
+## src/abacus_core/benchmarks/
+
+The Task 5 benchmark-panel subpackage (PR-14.1, A-13): full-pool XGBoost
+(Task 5.2.1) and univariate SARIMA (Task 5.1.1). A subpackage for the same
+reason `abacus_core.model` is one (D-036): nothing here reads a file or
+writes derived data, so no module added below can stale a `data/derived-v5`
+manifest.
+
+### benchmarks/features.py — Task 5.2.1
+
+Builds the full 30-node lagged feature pool PR-14.3 locks for the XGBoost
+benchmark: every node's own history, never the subset any arm's Granger
+screen would keep, so the benchmark can't be accidentally handed a
+pre-filtered feature set.
+
+- `DEFAULT_LAGS = 6`: own lags per node (matches Task 3.1.2's `GRANGER_P`); a
+  project default, not a locked value.
+- `fourier2(periods: pd.PeriodIndex) -> NDArray[np.float64]`: the same
+  Fourier-2 calendar terms (`[time, 4]`) Task 3.1.2's Granger control and
+  `abacus_core.model.tensors` use.
+- `build_pool_feature_table(history, node_ids, lags=DEFAULT_LAGS) ->
+  pd.DataFrame`: shifts one already-origin-safe `history` frame into
+  `(node, lag)` columns plus the four calendar columns. It only shifts what
+  it is given; it does not itself guarantee D-044, because one shared
+  `history` snapshot cannot be correct at two different origins that each
+  need a different as-known-at cutoff for the same past month (module
+  docstring).
+- `build_origin_safe_pool_feature_table(events, origins, node_ids, policies,
+  lags=DEFAULT_LAGS) -> pd.DataFrame`: the origin-safe alternative, one row
+  per origin. Calls `abacus_core.alignment.align_monthly_asof` once per
+  origin instead of shifting a shared column, so lag `L` at origin `O` is
+  month `O - L` as known **at O**: a value unavailable at its own period's
+  end becomes usable once a later origin's own as-of reaches its release
+  date, and a correction released after `O` still cannot reach `O`'s own
+  row, for any lag (`src/abacus_core/benchmarks/features.py:118-163`).
+
+### benchmarks/sarima_baseline.py — Task 5.1.1
+
+- `DEFAULT_ORDER = (1, 1, 1)`, `DEFAULT_SEASONAL_ORDER = (0, 1, 1, 12)`: the
+  "airline model" starting point for monthly, NSA price data; an ordinary
+  default, not a locked value (D-068, provisional pending development-sample
+  tuning).
+- `class SARIMABenchmark`: frozen dataclass, `model_id = "sarima_univariate"`.
+  - `fit(fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
+    seasonal_order=DEFAULT_SEASONAL_ORDER) -> SARIMABenchmark`: fits on the
+    fold's training rows only, on the log CPI level, with
+    `enforce_stationarity=True` and `enforce_invertibility=True`.
+    `_assert_fit_is_stable` then raises unless the optimizer's own
+    `mle_retvals["converged"]` is true and every fitted AR/MA root lies
+    strictly outside the unit circle — a finite forecast alone is not
+    accepted as evidence of a valid fit (`sarima_baseline.py:82-96`).
+  - `predict() -> list[Forecast]`: walks the fold's test origins forward one
+    at a time. At each origin, every position whose `cpi_known_at` is at or
+    before that origin, and that has not yet been folded in, is appended to
+    the model's state via `append(..., refit=False)` (real released levels,
+    fixed parameters from `fit`) before `get_forecast` reads that origin's
+    own `ln P_hat_t` and `ln P_hat_(t+h)` off the updated state. The
+    origin's own month is never one of the appended positions, however long
+    ago it was released, so an endpoint is never a mix of a real value and a
+    forecast.
+- A non-converged or explosive fit raises `ContractViolation`; this module
+  does not guess a retry or fallback policy for it (module docstring).
+
+### benchmarks/xgboost_baseline.py — Task 5.2.1
+
+- `DEFAULT_XGBOOST_PARAMS`: CPU-only (`tree_method="hist"`, `device="cpu"`),
+  `max_depth=6`, `n_estimators=500`, `objective="reg:squarederror"`; PR-14.3
+  fixes the feature set, not the hyperparameters.
+- `_require_cpu(params)`: allow-list, not a block-list — only
+  `{"auto", "exact", "approx", "hist"}` and the literal device `"cpu"` pass,
+  so an unrecognized spelling (`"gpu:0"`, `"GPU"`, `"sycl"`) is rejected
+  rather than silently admitted the way a GPU block-list would admit it.
+- `_reject_seed_override(params)`: `xgb_params` carrying `random_state` or
+  `seed` raises `ContractViolation`; the model's seed is passed only via the
+  explicit `seed` argument, since a duplicate `random_state` raises a
+  `TypeError` from `XGBRegressor` and a duplicate `seed` could silently
+  disagree with the seed `Forecast` records.
+- `class FullPoolXGBoostBenchmark`: frozen dataclass, `model_id =
+  "xgboost_full_pool"`.
+  - `fit(fold, horizon, features, target, *, seed=0, xgb_params=None) ->
+    FullPoolXGBoostBenchmark`: trains only on positions at or before
+    `last_label_eligible_origin(fold, horizon)` — the same bound Task
+    3.1.2's Granger screen reads, so the two arms never disagree about
+    which origins are admissible. A training row with a missing or
+    non-finite target is dropped, never invented.
+  - `predict(features) -> list[Forecast]`: one `Forecast` per the fold's
+    test origins; raises if `features` does not carry exactly the columns,
+    in the same order, the model was fit on.
+
+### Tests
+
+`tests/shared/test_alignment.py` (the `align_monthly_asof` cases),
+`tests/shared/test_benchmark_features.py`,
+`tests/shared/test_sarima_baseline.py` (17 tests) and
+`tests/shared/test_xgboost_baseline.py`.
 
 ---
 
