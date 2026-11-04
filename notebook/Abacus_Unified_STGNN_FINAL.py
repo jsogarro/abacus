@@ -4699,7 +4699,7 @@ print("4.2.5b fit membership on", t425b_fits, "fold and horizon pairs: dropped e
 print(pd.DataFrame(t425b_affected).to_string(index=False))
 print("rank, parameters per horizon:", {h: sorted(values) for h, values in t425b_ranks.items()})
 print("test origins recorded and not forecast:", t425b_recorded)
-print("row counts and training statistics only, on folds inside the development sample; nothing is scored")
+print("row counts and training statistics only, on each fold's training rows; nothing is scored")
 
 
 # ## Phase 5 · Tasks 5.1.1 and 5.2.1 — The mandatory SARIMA and full-pool XGBoost CPI benchmarks
