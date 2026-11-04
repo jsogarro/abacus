@@ -2401,11 +2401,15 @@ file, cannot materialize, calls no network, and imports only `numpy`, `pandas`,
   is exactly the mean of `d0, d1, d2`; no usable row, a non-finite input or a
   non-finite fit raises. `ArFitReport` records the rows, parameters, rank,
   intercept, coefficients and residual sum of squares for the execution log.
+- `skip_concat(h0, h2, origin=None)`: `[h0_j || h2_j]` for every node from two
+  `[batch, time, nodes, hidden]` outputs — `[batch, time, nodes, 2H]`, or the
+  origin step as `[batch, nodes, 2H]`. It is the one concatenation, and
+  `STGNN` consumes it for the shared g (D-061, D-073). Nothing is pooled,
+  detached, overwritten or dropped from the graph, and gradients reach both
+  paths (D-059).
 - `cpi_position(node_ids)`, `skip_features(h0, h2, *, node_ids, origin=None)`:
-  the CPI node's position in the frozen node order, and `[h0_CPI || h2_CPI]`
-  from two `[batch, time, nodes, hidden]` outputs — `[batch, time, 2H]`, or
-  the origin step as `[batch, 2H]`. Nothing is pooled, detached, overwritten
-  or dropped from the graph, and gradients reach both paths (D-059).
+  the CPI node's position in the frozen node order, and the CPI slice of
+  `skip_concat` — `[batch, time, 2H]`, or the origin step as `[batch, 2H]`.
 - `compose_prediction(residual, ar)`: the additive sum, requiring identical
   `[batch]` shapes, dtype and device so `[batch] + [batch, 1]` cannot
   broadcast; a zero residual reproduces the AR prediction exactly (D-059).
@@ -2474,6 +2478,20 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
   that never reaches the decoder. Rank deficiency takes NumPy's minimum-norm
   solution and is reported. A design whose matrix is narrower than its
   declared column names raises.
+- `fit_fold_heads(design, targets, fit_mask) -> (ArHead, DecompHead,
+  JointFitReport, TargetScale)` is what a fold's fit calls: the target scale
+  and both heads on `design.positions`, with the scale's mean as `target_mean`
+  (D-060, D-061, D-071). `targets` is `[months]` or `[months, K]`, CPI first;
+  `fit_mask` is D-052's mask, shaped like it. The caller trains the model on
+  the same rows. It raises if the design's labels are not target column 0, or
+  if the mask would drop a joint row.
+- `build_joint_test_rows(design, cpi_histories, component_histories, *, fold,
+  labels, lag_months) -> JointTestRows` builds both heads' rows for every test
+  origin, with the AR terms `design` was built with. `JointTestRows` holds
+  `positions`, `ar_matrix`, `spread_matrix` and `exclusions`. A gap raises at an
+  origin with a finite label, and is recorded as a `SpreadExclusion` where
+  there is no label either (D-056, DU-004, D-072); differing anchors or an
+  absent history always raise. Forecast one value per entry of `positions`.
 - `class DecompHead(nn.Module)`: `nn.Linear(2, 1, bias=False)`. The AR head
   owns the single intercept, and `model.training.param_groups` classifies a
   parameter as a bias by name, so a head with no `bias` parameter decays
@@ -2504,8 +2522,8 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
-(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (17),
-`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (73), `test_model_decomposition.py` (71) and
+(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
+`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (97) and
 `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its

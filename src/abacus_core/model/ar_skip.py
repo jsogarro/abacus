@@ -92,6 +92,7 @@ __all__ = (
     "build_ar_design",
     "fit_ar_head",
     "cpi_position",
+    "skip_concat",
     "skip_features",
     "compose_prediction",
     "ar_parameter_groups",
@@ -780,6 +781,32 @@ def cpi_position(node_ids: Sequence[str], cpi_node: str = CPI_NODE) -> int:
     return nodes.index(cpi_node)
 
 
+def skip_concat(h0: Tensor, h2: Tensor, origin: int | None = None) -> Tensor:
+    """``[h0_j || h2_j]`` for every node j, from two ``[B, T, N, H]`` encoder outputs.
+
+    This is the one concatenation: ``STGNN`` consumes the origin step for its shared
+    g (D-061) and :func:`skip_features` slices the CPI node out of it (D-059). ``h0``
+    comes first, and neither input is detached, pooled across nodes or dropped from
+    the graph. Returns ``[B, T, N, 2H]``, or ``[B, N, 2H]`` with ``origin`` set.
+    """
+    for name, tensor in (("h0", h0), ("h2", h2)):
+        if not isinstance(tensor, Tensor):
+            raise ArSkipError(f"{name} must be a torch tensor")
+        if tensor.dim() != 4:
+            raise ArSkipError(f"{name} must have shape [batch, time, nodes, hidden]")
+    if tuple(h0.shape) != tuple(h2.shape):
+        raise ArSkipError(f"h0 {tuple(h0.shape)} and h2 {tuple(h2.shape)} must have the same shape")
+    if h0.device != h2.device:
+        raise ArSkipError(f"h0 is on {h0.device} and h2 on {h2.device}")
+    if h0.dtype != h2.dtype:
+        raise ArSkipError(f"h0 is {h0.dtype} and h2 is {h2.dtype}")
+    if origin is None:
+        return torch.cat([h0, h2], dim=-1)
+    if type(origin) is not int or not 0 <= origin < h0.shape[1]:
+        raise ArSkipError(f"origin {origin!r} is outside the {h0.shape[1]} time steps")
+    return torch.cat([h0[:, origin], h2[:, origin]], dim=-1)
+
+
 def skip_features(
     h0: Tensor,
     h2: Tensor,
@@ -788,32 +815,17 @@ def skip_features(
     origin: int | None = None,
     cpi_node: str = CPI_NODE,
 ) -> Tensor:
-    """``[h0_CPI || h2_CPI]`` from two ``[B, T, N, H]`` encoder outputs.
+    """``[h0_CPI || h2_CPI]``, the CPI slice of :func:`skip_concat`.
 
-    ``h0`` comes first, and neither input is detached, pooled across nodes or
-    dropped from the graph. With ``origin`` set, only that step is returned as
-    ``[B, 2H]`` — the forecast the AR term is added to reads the origin step.
+    With ``origin`` set, only that step is returned as ``[B, 2H]`` — the forecast
+    the AR term is added to reads the origin step.
     """
     nodes = tuple(node_ids)
     index = cpi_position(nodes, cpi_node)
-    for name, tensor in (("h0", h0), ("h2", h2)):
-        if not isinstance(tensor, Tensor):
-            raise ArSkipError(f"{name} must be a torch tensor")
-        if tensor.dim() != 4:
-            raise ArSkipError(f"{name} must have shape [batch, time, nodes, hidden]")
-        if tensor.shape[2] != len(nodes):
-            raise ArSkipError(f"{name} has {tensor.shape[2]} nodes, but {len(nodes)} were named")
-    if tuple(h0.shape) != tuple(h2.shape):
-        raise ArSkipError(f"h0 {tuple(h0.shape)} and h2 {tuple(h2.shape)} must have the same shape")
-    if h0.device != h2.device:
-        raise ArSkipError(f"h0 is on {h0.device} and h2 on {h2.device}")
-    if h0.dtype != h2.dtype:
-        raise ArSkipError(f"h0 is {h0.dtype} and h2 is {h2.dtype}")
-    if origin is None:
-        return torch.cat([h0[..., index, :], h2[..., index, :]], dim=-1)
-    if type(origin) is not int or not 0 <= origin < h0.shape[1]:
-        raise ArSkipError(f"origin {origin!r} is outside the {h0.shape[1]} time steps")
-    return torch.cat([h0[:, origin, index, :], h2[:, origin, index, :]], dim=-1)
+    joined = skip_concat(h0, h2, origin)
+    if joined.shape[-2] != len(nodes):
+        raise ArSkipError(f"the skip has {joined.shape[-2]} nodes, but {len(nodes)} were named")
+    return joined[..., index, :]
 
 
 def compose_prediction(residual: Tensor, ar: Tensor) -> Tensor:

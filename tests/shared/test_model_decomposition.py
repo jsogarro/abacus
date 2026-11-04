@@ -11,6 +11,7 @@ import unittest
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -18,11 +19,11 @@ import torch
 
 from abacus_core.model import decomposition as decomp
 from abacus_core.model.ar_skip import (
-    ANNUALISATION, AR_HORIZONS, ArHead, ArSkipError,
-    build_ar_design, build_ar_features, fit_ar_head,
+    ANNUALISATION, AR_HORIZONS, ArHead, ArSkipError, EXCLUSION_INCOMPLETE_HISTORY,
+    ar_parameter_groups, build_ar_design, build_ar_features, fit_ar_head,
 )
 from abacus_core.model.decomposition import (
-    COMPONENT_NODES, CORE_NODE, ENERGY_NODE, FOOD_NODE,
+    COMPONENT_NODES, CORE_NODE, ENERGY_NODE, EXCLUSION_INCOMPLETE_COMPONENT_HISTORY, FOOD_NODE,
     DecompHead, DecompositionError, JointDesign,
     build_joint_design, build_spread_features, build_spread_matrix,
     fit_joint_heads, levels_required, linear_terms, matching_ar_term,
@@ -30,11 +31,13 @@ from abacus_core.model.decomposition import (
     SpreadOrigin,
 )
 from abacus_core.model.decoder import MLPDecoder, STGNN
-from abacus_core.model.loss import TargetScale
+from abacus_core.model.loss import TargetScale, fit_target_scale, supervised_loss
 from abacus_core.model.rgat import RGATStack
 from abacus_core.model.tcn import CausalTCN
 from abacus_core.model.tensors import OBSERVED
-from abacus_core.model.training import param_groups
+from abacus_core.model.training import (
+    LINEAR_HEAD_WEIGHT_DECAY, WEIGHT_DECAY, fit_fixed_epochs, make_optimizer, param_groups,
+)
 from abacus_core.timing import FoldWindow
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -138,6 +141,58 @@ def joint_fixture(horizon, *, seed=0, periods=96, train_months=60):
         for position in fold.train_positions
     }
     return cpi, components, ar_design, build_joint_design(ar_design, histories, lag_months=1)
+
+
+def wired_fold(horizon=6, *, seed=0, periods=96, train_months=60, **design_options):
+    """Raw parts of one fold, with position 13 the first origin holding thirteen levels."""
+    months = pd.period_range("1989-01", periods=periods, freq="M")
+    ends = pd.date_range("1989-01-31", periods=periods, freq="ME")
+    fold = synthetic_fold(ends, horizon, train_months=train_months)
+    cpi = noisy(seed, 127.0, 0.0025, 0.0020, periods=periods)
+    components = {
+        CORE_NODE: noisy(seed + 1, 130.0, 0.0024, 0.0015, periods=periods, name=CORE_NODE),
+        FOOD_NODE: noisy(seed + 2, 131.0, 0.0030, 0.0030, periods=periods, name=FOOD_NODE),
+        ENERGY_NODE: noisy(seed + 3, 97.0, 0.0015, 0.0090, periods=periods, name=ENERGY_NODE),
+    }
+    every = range(periods)
+    return SimpleNamespace(
+        horizon=horizon,
+        months=months,
+        fold=fold,
+        cpi=cpi,
+        components=components,
+        labels=2.5 + np.random.default_rng(seed + 9).standard_normal(periods),
+        cpi_histories={p: cpi.loc[:months[p]] for p in every},
+        component_histories={p: {n: s.loc[:months[p]] for n, s in components.items()} for p in every},
+        design_options=design_options,
+    )
+
+
+def wired_design(parts):
+    """The joint design over a fold's parts, built only from what the design builders read."""
+    ar_design = build_ar_design(
+        parts.cpi_histories,
+        fold=parts.fold,
+        horizon=parts.horizon,
+        labels=parts.labels,
+        label_known_at=[pd.Timestamp("1989-01-01")] * len(parts.labels),
+        lag_months=1,
+        **parts.design_options,
+    )
+    return build_joint_design(ar_design, parts.component_histories, lag_months=1)
+
+
+def wired_fit(parts):
+    """``fit_fold_heads`` on the parts, with every finite label admitted by the mask."""
+    targets = torch.from_numpy(parts.labels)
+    return decomp.fit_fold_heads(wired_design(parts), targets, torch.isfinite(targets))
+
+
+def fit_bytes(fit):
+    """Every number a fold's fit produces, for bit-identity checks."""
+    ar_head, decomp_head, report, scale = fit
+    tensors = (ar_head.weight, ar_head.bias, decomp_head.weight, scale.mean, scale.scale)
+    return tuple(t.detach().numpy().tobytes() for t in tensors), report.positions
 
 
 def window_change(series, anchor, window) -> float:
@@ -845,6 +900,384 @@ class STGNNSeamTests(unittest.TestCase):
             torch.from_numpy(design.spread_matrix).float(),
         )
         self.assertFalse(torch.allclose(ar_only, both, rtol=1e-4, atol=1e-4))
+
+
+class FitFoldHeadsTests(unittest.TestCase):
+    """Fit membership (D-061, D-060): the scale and both heads see one row set."""
+
+    def test_the_fixture_has_early_exclusions(self):
+        parts = wired_fold()
+        design = wired_design(parts)
+        self.assertEqual(design.positions, tuple(range(13, 60)))
+
+    def test_the_scale_is_fitted_on_the_joint_rows(self):
+        parts = wired_fold()
+        design = wired_design(parts)
+        targets = torch.from_numpy(parts.labels)
+        mask = torch.isfinite(targets)
+        _, _, _, scale = decomp.fit_fold_heads(design, targets, mask)
+        expected = fit_target_scale(targets, list(design.positions), mask)
+        eligible = fit_target_scale(targets, list(parts.fold.train_positions), mask)
+        self.assertTrue(torch.equal(scale.mean, expected.mean))
+        self.assertTrue(torch.equal(scale.scale, expected.scale))
+        self.assertFalse(torch.equal(scale.mean, eligible.mean))
+        self.assertFalse(torch.equal(scale.scale, eligible.scale))
+
+    def test_the_mask_reaches_the_scale_of_an_auxiliary_target(self):
+        parts = wired_fold()
+        design = wired_design(parts)
+        table = torch.from_numpy(np.column_stack([parts.labels, parts.labels * 3.0]))
+        mask = torch.ones_like(table, dtype=torch.bool)
+        mask[design.positions[0], 1] = False
+        _, _, _, scale = decomp.fit_fold_heads(design, table, mask)
+        expected = fit_target_scale(table, list(design.positions), mask)
+        self.assertTrue(torch.equal(scale.mean, expected.mean))
+        self.assertFalse(torch.equal(scale.mean[1], (scale.mean[0] * 3.0)))
+
+    def test_labels_outside_the_joint_rows_do_not_reach_the_fit(self):         # leakage
+        parts = wired_fold()
+        baseline = fit_bytes(wired_fit(parts))
+        fold = parts.fold
+        excluded = set(fold.train_positions) - set(wired_design(parts).positions)
+        barred = {
+            "excluded": excluded, "purge": set(fold.purge_positions),
+            "embargo": set(fold.embargo_positions), "test": set(fold.test_positions),
+        }
+        for name, positions in barred.items():
+            with self.subTest(block=name):
+                self.assertTrue(positions)
+                changed = wired_fold()
+                changed.labels[sorted(positions)] = 1e6
+                self.assertEqual(fit_bytes(wired_fit(changed)), baseline)
+
+    def test_a_label_on_a_joint_row_does_reach_the_fit(self):                  # the control
+        parts = wired_fold()
+        baseline = fit_bytes(wired_fit(parts))
+        changed = wired_fold()
+        changed.labels[30] += 1.0
+        self.assertNotEqual(fit_bytes(wired_fit(changed)), baseline)
+
+    def test_later_months_and_test_histories_do_not_reach_the_fit(self):       # leakage
+        parts = wired_fold()
+        baseline = fit_bytes(wired_fit(parts))
+        fold = parts.fold
+
+        barred = wired_fold()
+        for position in (*fold.purge_positions, *fold.embargo_positions, *fold.test_positions):
+            barred.cpi_histories[position] = barred.cpi_histories[position] * 7.0
+            barred.component_histories[position] = {
+                name: series * 7.0 for name, series in barred.component_histories[position].items()
+            }
+        self.assertEqual(fit_bytes(wired_fit(barred)), baseline)
+
+        # A row reads months at or before origin_month - 1; the origin month and later are free.
+        later = wired_fold()
+        for position in fold.train_positions:
+            future = parts.months[position:]
+            cpi = parts.cpi.copy()
+            cpi.loc[future] = 1e6
+            later.cpi_histories[position] = cpi
+            later.component_histories[position] = {}
+            for name, series in parts.components.items():
+                changed = series.copy()
+                changed.loc[future] = 1e6
+                later.component_histories[position][name] = changed
+        self.assertEqual(fit_bytes(wired_fit(later)), baseline)
+
+    def test_an_in_window_level_does_reach_the_fit(self):                      # the control
+        parts = wired_fold()
+        baseline = fit_bytes(wired_fit(parts))
+        changed = wired_fold()
+        changed.cpi_histories[30] = changed.cpi_histories[30].copy()
+        changed.cpi_histories[30].iloc[-2] *= 1.01
+        self.assertNotEqual(fit_bytes(wired_fit(changed)), baseline)
+
+    def test_both_heads_are_fitted_together(self):                             # D-061, #198's review
+        parts = wired_fold()
+        design = wired_design(parts)
+        _, _, report, scale = wired_fit(parts)
+        augmented = np.column_stack([np.ones(len(design.rows)), design.matrix])
+        joint = np.linalg.lstsq(augmented, design.labels - float(scale.mean[0]), rcond=None)[0]
+        np.testing.assert_allclose((report.intercept, *report.coefficients), joint, rtol=1e-9, atol=1e-9)
+
+        ar_only = np.column_stack([np.ones(len(design.rows)), design.ar_matrix])
+        centred = design.labels - float(scale.mean[0])
+        ar_solution = np.linalg.lstsq(ar_only, centred, rcond=None)[0]
+        sequential = np.linalg.lstsq(design.spread_matrix, centred - ar_only @ ar_solution, rcond=None)[0]
+        self.assertGreater(float(np.abs(np.array(report.spread_coefficients) - sequential).max()), 1e-3)
+
+    def test_step_zero_is_the_uncentred_joint_ols_with_a_real_scale(self):     # A-2, PR-10.1
+        parts = wired_fold()
+        design = wired_design(parts)
+        ar_head, decomp_head, _, scale = wired_fit(parts)
+        self.assertGreater(float(scale.mean[0]), 1.0)
+        self.assertNotAlmostEqual(float(scale.scale[0]), 1.0, places=3)
+        torch.manual_seed(0)
+        model = STGNN(CausalTCN(6, horizon=1, hidden=4), RGATStack(4), MLPDecoder(4), (0,), scale)
+        rows = len(design.rows)
+        x = torch.randn(rows, 8, 5, 6)
+        x[..., OBSERVED] = 1.0
+        pred = model(
+            x, torch.tensor([[1], [0]]), torch.zeros(1, dtype=torch.int64),
+            linear_terms=linear_terms(
+                ar_head, decomp_head,
+                torch.from_numpy(design.ar_matrix).float(), torch.from_numpy(design.spread_matrix).float(),
+            ),
+        ).pred[:, 0]
+        augmented = np.column_stack([np.ones(rows), design.matrix])
+        ols = augmented @ np.linalg.lstsq(augmented, design.labels, rcond=None)[0]
+        torch.testing.assert_close(pred, torch.from_numpy(ols).float(), rtol=2e-4, atol=2e-4)
+
+    def test_a_misaligned_label_column_is_refused(self):
+        parts = wired_fold()
+        targets = torch.from_numpy(parts.labels).roll(1)
+        with self.assertRaises(DecompositionError) as caught:
+            decomp.fit_fold_heads(wired_design(parts), targets, torch.isfinite(targets))
+        self.assertIn("target column 0", str(caught.exception))
+
+    def test_a_masked_joint_row_is_refused(self):
+        parts = wired_fold()
+        targets = torch.from_numpy(parts.labels)
+        mask = torch.isfinite(targets)
+        mask[30] = False
+        with self.assertRaises(DecompositionError) as caught:
+            decomp.fit_fold_heads(wired_design(parts), targets, mask)
+        self.assertIn("[30]", str(caught.exception))
+
+    def test_a_masked_excluded_row_is_allowed(self):
+        parts = wired_fold()
+        targets = torch.from_numpy(parts.labels)
+        mask = torch.isfinite(targets)
+        mask[:13] = False
+        decomp.fit_fold_heads(wired_design(parts), targets, mask)
+
+    def test_the_design_s_tuned_ar_terms_are_kept(self):                       # DU-005, either outcome
+        parts = wired_fold(n_short_lags=2, sd_window=6)
+        design = wired_design(parts)
+        ar_head, _, report, _ = wired_fit(parts)
+        self.assertEqual(tuple(ar_head.names), design.ar_names)
+        self.assertEqual(report.ar_names, design.ar_names)
+        self.assertIn("sd6", design.ar_names)
+        rows = decomp.build_joint_test_rows(
+            design, parts.cpi_histories, parts.component_histories,
+            fold=parts.fold, labels=parts.labels, lag_months=1,
+        )
+        self.assertEqual(rows.ar_matrix.shape[1], len(design.ar_names))
+        first = rows.positions[0]
+        expected = build_ar_features(
+            parts.cpi_histories[first], origin=parts.fold.month_ends[first], horizon=6, lag_months=1,
+            n_short_lags=2, sd_window=6,
+        )
+        np.testing.assert_array_equal(rows.ar_matrix[0], expected.values)
+
+
+class OptimizerGroupsWiringTests(unittest.TestCase):
+    def test_the_one_builder_agrees_with_the_ar_module_s_grouping(self):       # PR-10.2, D-057, D-064
+        parts = wired_fold()
+        ar_head, decomp_head, _, _ = wired_fit(parts)
+        model = torch.nn.Linear(4, 4)
+        optimizer = make_optimizer(model, linear_heads=[ar_head, decomp_head])
+        decay = {id(p): g["weight_decay"] for g in optimizer.param_groups for p in g["params"]}
+        expected = {g.name: g.weight_decay for g in ar_parameter_groups(ar_head, residual_weight_decay=WEIGHT_DECAY)}
+        self.assertAlmostEqual(decay[id(ar_head.weight)], expected["ar_weight"], places=12)
+        self.assertEqual(decay[id(ar_head.bias)], expected["ar_bias"])
+        self.assertEqual(decay[id(decomp_head.weight)], LINEAR_HEAD_WEIGHT_DECAY)
+        self.assertEqual(decay[id(model.bias)], 0.0)                           # not ar_parameter_groups' residual decay
+        self.assertEqual(decay[id(model.weight)], WEIGHT_DECAY)
+
+
+class JointTestRowsTests(unittest.TestCase):
+    """A test origin is forecast or recorded, never dropped (D-056, DU-004)."""
+
+    def rows(self, parts):
+        return decomp.build_joint_test_rows(
+            wired_design(parts), parts.cpi_histories, parts.component_histories,
+            fold=parts.fold, labels=parts.labels, lag_months=1,
+        )
+
+    def with_cpi_gap(self, parts, position):
+        history = parts.cpi_histories[position]
+        parts.cpi_histories[position] = history.drop(history.index[-3])
+
+    def with_component_gap(self, parts, position):
+        histories = dict(parts.component_histories[position])
+        histories[FOOD_NODE] = histories[FOOD_NODE].drop(histories[FOOD_NODE].index[-3])
+        parts.component_histories[position] = histories
+
+    def test_every_test_origin_when_nothing_is_missing(self):
+        parts = wired_fold()
+        rows = self.rows(parts)
+        self.assertEqual(rows.positions, parts.fold.test_positions)
+        self.assertEqual(rows.exclusions, ())
+        self.assertEqual(rows.ar_matrix.shape, (12, len(ArHead(6).names)))
+        self.assertEqual(rows.spread_matrix.shape, (12, 2))
+
+    def test_an_unlabelled_origin_with_a_complete_row_is_still_forecast(self):
+        parts = wired_fold()
+        parts.labels[list(parts.fold.test_positions)] = np.nan
+        self.assertEqual(self.rows(parts).positions, parts.fold.test_positions)
+
+    def test_a_gap_at_an_unlabelled_origin_is_recorded_and_rows_stay_aligned(self):
+        for name, add_gap, reason in (
+            ("cpi", self.with_cpi_gap, EXCLUSION_INCOMPLETE_HISTORY),
+            ("component", self.with_component_gap, EXCLUSION_INCOMPLETE_COMPONENT_HISTORY),
+        ):
+            with self.subTest(gap=name):
+                parts = wired_fold()
+                gap = parts.fold.test_positions[5]
+                parts.labels[gap] = np.nan
+                add_gap(parts, gap)
+                rows = self.rows(parts)
+                expected = tuple(p for p in parts.fold.test_positions if p != gap)
+                self.assertEqual(rows.positions, expected)
+                self.assertEqual([e.position for e in rows.exclusions], [gap])
+                self.assertEqual(rows.exclusions[0].reason, reason)
+                self.assertEqual(rows.exclusions[0].month, parts.months[gap])
+                self.assertTrue(rows.exclusions[0].detail)
+                for index, position in enumerate(rows.positions):
+                    origin = parts.fold.month_ends[position]
+                    np.testing.assert_array_equal(
+                        rows.ar_matrix[index],
+                        build_ar_features(parts.cpi_histories[position], origin=origin, horizon=6, lag_months=1).values,
+                    )
+                    np.testing.assert_array_equal(
+                        rows.spread_matrix[index],
+                        build_spread_features(
+                            parts.component_histories[position], origin=origin, horizon=6, lag_months=1
+                        ).values,
+                    )
+
+    def test_a_gap_at_a_labelled_origin_raises(self):
+        for add_gap, error in ((self.with_cpi_gap, ArSkipError), (self.with_component_gap, DecompositionError)):
+            with self.subTest(error=error.__name__):
+                parts = wired_fold()
+                add_gap(parts, parts.fold.test_positions[5])
+                with self.assertRaises(error):
+                    self.rows(parts)
+
+    def test_differing_anchors_raise_with_or_without_a_label(self):
+        for labelled in (True, False):
+            with self.subTest(labelled=labelled):
+                parts = wired_fold()
+                position = parts.fold.test_positions[5]
+                histories = dict(parts.component_histories[position])
+                histories[ENERGY_NODE] = histories[ENERGY_NODE].iloc[:-3]
+                parts.component_histories[position] = histories
+                if not labelled:
+                    parts.labels[position] = np.nan
+                with self.assertRaises(DecompositionError) as caught:
+                    self.rows(parts)
+                self.assertIn("anchor", str(caught.exception))
+
+    def test_a_test_origin_with_no_history_raises_with_or_without_a_label(self):
+        for labelled in (True, False):
+            with self.subTest(labelled=labelled):
+                parts = wired_fold()
+                position = parts.fold.test_positions[5]
+                design = wired_design(parts)
+                del parts.cpi_histories[position]
+                if not labelled:
+                    parts.labels[position] = np.nan
+                with self.assertRaises(DecompositionError) as caught:
+                    decomp.build_joint_test_rows(
+                        design, parts.cpi_histories, parts.component_histories,
+                        fold=parts.fold, labels=parts.labels, lag_months=1,
+                    )
+                self.assertIn(str(position), str(caught.exception))
+
+    def test_a_short_label_array_raises(self):
+        parts = wired_fold()
+        with self.assertRaises(DecompositionError):
+            decomp.build_joint_test_rows(
+                wired_design(parts), parts.cpi_histories, parts.component_histories,
+                fold=parts.fold, labels=parts.labels[:-1], lag_months=1,
+            )
+
+    def test_a_missing_component_history_raises_with_or_without_a_label(self):
+        for labelled in (True, False):
+            for node in COMPONENT_NODES:
+                with self.subTest(labelled=labelled, node=node):
+                    parts = wired_fold()
+                    position = parts.fold.test_positions[5]
+                    del parts.component_histories[position][node]
+                    if not labelled:
+                        parts.labels[position] = np.nan
+                    with self.assertRaises(DecompositionError) as caught:
+                        self.rows(parts)
+                    self.assertIn(str(position), str(caught.exception))
+
+
+class TrainedPathTests(unittest.TestCase):
+    """The whole wired path for a few updates: both heads and g learn together."""
+
+    NODES, STEPS, FEATURES = 5, 8, 6
+
+    def train(self, target_nodes, *, epochs=2):
+        parts = wired_fold()
+        design = wired_design(parts)
+        rows = list(design.positions)
+        labels = torch.from_numpy(parts.labels)
+        table = labels.reshape(-1, 1)
+        if len(target_nodes) > 1:                  # auxiliaries exist but every one is masked
+            auxiliary = torch.full((labels.shape[0], len(target_nodes) - 1), float("nan"), dtype=torch.float64)
+            table = torch.cat([table, auxiliary], dim=1)
+        mask = torch.isfinite(table)
+        ar_head, decomp_head, _, scale = decomp.fit_fold_heads(design, table, mask)
+        torch.manual_seed(0)
+        model = STGNN(
+            CausalTCN(self.FEATURES, horizon=1, hidden=4), RGATStack(4), MLPDecoder(4),
+            target_nodes, scale,
+        )
+        generator = torch.Generator().manual_seed(1)
+        x = torch.randn(len(rows), self.STEPS, self.NODES, self.FEATURES, generator=generator)
+        x[..., OBSERVED] = 1.0
+        edge_index, edge_type = torch.tensor([[1, 2], [0, 0]]), torch.zeros(2, dtype=torch.int64)
+        x_ar = torch.from_numpy(design.ar_matrix).float()
+        x_spread = torch.from_numpy(design.spread_matrix).float()
+        y = torch.nan_to_num(table[rows]).float()
+        y_mask = mask[rows]
+
+        def step():
+            out = model(x, edge_index, edge_type, linear_terms(ar_head, decomp_head, x_ar, x_spread))
+            return supervised_loss(out.pred, y, y_mask, scale, lam=0.2, n_aux=len(target_nodes) - 1)
+
+        heads = (ar_head, decomp_head)
+        before = [p.detach().clone() for head in heads for p in head.parameters()]
+        optimizer = make_optimizer(model, linear_heads=heads)
+        losses = fit_fixed_epochs([model, *heads], step, optimizer, epochs=epochs)
+        after = list(p for head in heads for p in head.parameters())
+        return SimpleNamespace(
+            losses=losses, before=before, after=after, model=model, ar_head=ar_head, decomp_head=decomp_head,
+        )
+
+    def test_both_heads_and_g_receive_gradients_and_move(self):
+        result = self.train((0,))
+        self.assertTrue(all(np.isfinite(result.losses)))
+        for name, parameter in (
+            ("ar weight", result.ar_head.weight),
+            ("ar bias", result.ar_head.bias),
+            ("spread weight", result.decomp_head.weight),
+            ("g out", result.model.decoder.out.weight),
+        ):
+            with self.subTest(parameter=name):
+                self.assertIsNotNone(parameter.grad)
+                self.assertGreater(float(parameter.grad.abs().sum()), 0.0)
+        for start, end in zip(result.before, result.after):
+            self.assertFalse(torch.equal(start, end.detach()))
+
+    def test_masked_auxiliaries_match_cpi_only(self):                          # D-062 with heads attached
+        # Bitwise only for the first update. Once g is nonzero, a float32 sum over [B, K] and
+        # over [B, 1] can round differently in the last bit, so later updates agree to rounding.
+        cpi_only = self.train((0,), epochs=1)
+        forecast_all = self.train((0, 2, 4), epochs=1)
+        self.assertEqual(cpi_only.losses, forecast_all.losses)
+        for left, right in zip(cpi_only.after, forecast_all.after):
+            self.assertTrue(torch.equal(left, right))
+        cpi_only = self.train((0,), epochs=5)
+        forecast_all = self.train((0, 2, 4), epochs=5)
+        np.testing.assert_allclose(cpi_only.losses, forecast_all.losses, rtol=1e-5, atol=0)
+        for left, right in zip(cpi_only.after, forecast_all.after):
+            torch.testing.assert_close(left.detach(), right.detach(), rtol=1e-4, atol=1e-5)
 
 
 class RecombinationDiagnosticTests(unittest.TestCase):
