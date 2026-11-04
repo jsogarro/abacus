@@ -1206,6 +1206,36 @@ class JointTestRowsTests(unittest.TestCase):
                         self.rows(parts)
                     self.assertIn(str(position), str(caught.exception))
 
+    def test_malformed_supplied_histories_raise_with_or_without_a_label(self):
+        for labelled in (True, False):
+            for source, error in (("cpi", ArSkipError), ("component", DecompositionError)):
+                for defect in ("duplicate", "reversed", "wrong_type", "infinite", "zero", "negative"):
+                    with self.subTest(labelled=labelled, source=source, defect=defect):
+                        parts = wired_fold()
+                        design = wired_design(parts)
+                        position = parts.fold.test_positions[5]
+                        if not labelled:
+                            parts.labels[position] = np.nan
+                        history = (parts.cpi_histories[position] if source == "cpi"
+                                   else parts.component_histories[position][FOOD_NODE]).copy()
+                        if defect == "duplicate":
+                            history = pd.concat([history, history.iloc[-1:]])
+                        elif defect == "reversed":
+                            history = history.iloc[::-1]
+                        elif defect == "wrong_type":
+                            history = None
+                        else:
+                            history.iloc[-3] = {"infinite": np.inf, "zero": 0.0, "negative": -1.0}[defect]
+                        if source == "cpi":
+                            parts.cpi_histories[position] = history
+                        else:
+                            parts.component_histories[position][FOOD_NODE] = history
+                        with self.assertRaises(error):
+                            decomp.build_joint_test_rows(
+                                design, parts.cpi_histories, parts.component_histories,
+                                fold=parts.fold, labels=parts.labels, lag_months=1,
+                            )
+
 
 class TrainedPathTests(unittest.TestCase):
     """The whole wired path for a few updates: both heads and g learn together."""

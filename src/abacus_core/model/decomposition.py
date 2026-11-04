@@ -68,8 +68,8 @@ import torch
 from torch import Tensor, nn
 
 from abacus_core.model.ar_skip import (
-    ANNUALISATION, AR_HORIZONS, EXCLUSION_INCOMPLETE_HISTORY, ArDesign, ArHead, ArSkipError,
-    build_ar_features, parse_ar_feature_names,
+    ANNUALISATION, AR_HORIZONS, EXCLUSION_INCOMPLETE_HISTORY, ArDesign, ArHead,
+    _IncompleteArHistory, build_ar_features, parse_ar_feature_names,
 )
 from abacus_core.model.loss import TargetScale, fit_target_scale
 from abacus_core.timing import FoldWindow
@@ -138,6 +138,10 @@ _SPREAD_RE = re.compile(r"spread_(energy|food)_w(\d+)\Z")
 
 class DecompositionError(ValueError):
     """Raised when a spread row, joint design or joint fit cannot be built."""
+
+
+class _IncompleteComponentHistory(DecompositionError):
+    """Required monthly observations are absent from otherwise usable component histories."""
 
 
 def _check_horizon(horizon: object) -> int:
@@ -301,7 +305,7 @@ def build_spread_features(
         present = index[~np.isnan(values) & (index <= cutoff)]
         admissible = present if admissible is None else admissible.intersection(present)
     if admissible is None or len(admissible) == 0:
-        raise DecompositionError(
+        raise _IncompleteComponentHistory(
             f"origin {asof.date()}: no reference month at or before {cutoff} is published "
             f"for all of {list(COMPONENT_NODES)}"
         )
@@ -313,7 +317,7 @@ def build_spread_features(
         levels = history.reindex(pd.PeriodIndex(months, freq="M")).to_numpy(dtype=np.float64)
         gaps = [str(month) for month, value in zip(months, levels.tolist()) if pd.isna(value)]
         if gaps:
-            raise DecompositionError(
+            raise _IncompleteComponentHistory(
                 f"origin {asof.date()}: {series} history for anchor {anchor} is missing {gaps}"
             )
         if not bool(np.isfinite(levels).all()) or bool((levels <= 0.0).any()):
@@ -839,8 +843,9 @@ def build_joint_test_rows(
     A missing required month raises at a test origin with a finite label (D-056). Where
     there is no label either, nothing can be scored at that horizon (DU-004), so the
     origin is recorded and not forecast. ``labels`` is read for finiteness only, here,
-    and no value reaches a row. Differing anchors, or no history supplied at all, always
-    raise: they are the caller's error and not a gap in the data.
+    and no value reaches a row. Only missing-observation errors are excluded; errors
+    reporting malformed histories or invalid levels propagate. Differing anchors or
+    no history supplied at all always raise.
     """
     steps = _check_horizon(design.horizon)
     lag = _check_lag(lag_months)
@@ -871,7 +876,7 @@ def build_joint_test_rows(
             spread_vector = build_spread_features(
                 component_histories[position], origin=origin, horizon=steps, lag_months=lag
             )
-        except (ArSkipError, DecompositionError) as error:
+        except (_IncompleteArHistory, _IncompleteComponentHistory) as error:
             if np.isfinite(float(labels[position])):
                 raise
             exclusions.append(SpreadExclusion(position, months[position], reason, str(error)))

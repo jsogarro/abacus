@@ -141,6 +141,10 @@ class ArSkipError(ValueError):
     """Raised when an AR feature row, design or skip tensor cannot be built."""
 
 
+class _IncompleteArHistory(ArSkipError):
+    """Required monthly observations are absent from an otherwise usable history."""
+
+
 def _check_horizon(horizon: object) -> int:
     if type(horizon) is not int or horizon not in AR_HORIZONS:
         raise ArSkipError(f"horizon {horizon!r} is not one of {AR_HORIZONS}")
@@ -339,7 +343,7 @@ def build_ar_features(
     cutoff = asof.to_period("M") - lag
     admissible = index[~np.isnan(levels_by_month) & (index <= cutoff)]
     if len(admissible) == 0:
-        raise ArSkipError(
+        raise _IncompleteArHistory(
             f"origin {asof.date()}: no admissible published reference month at or before {cutoff}"
         )
     anchor = admissible[-1]
@@ -347,7 +351,7 @@ def build_ar_features(
     levels = checked.reindex(pd.PeriodIndex(months, freq="M")).to_numpy(dtype=np.float64)
     missing = [str(month) for month, value in zip(months, levels.tolist()) if pd.isna(value)]
     if missing:
-        raise ArSkipError(
+        raise _IncompleteArHistory(
             f"origin {asof.date()}: required CPI history for anchor {anchor} is missing {missing}"
         )
     if not bool(np.isfinite(levels).all()) or bool((levels <= 0.0).any()):
