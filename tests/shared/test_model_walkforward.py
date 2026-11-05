@@ -262,9 +262,37 @@ class FitTests(unittest.TestCase):
 
     def test_digest_names_the_initial_head_coefficients(self):
         base = inputs(head=True)
-        digests = {w: fit_one(spec(epochs=1), self.with_coefficients(base, w)).inputs_digest for w in (0.5, 0.5, 0.25)}
-        self.assertEqual(len(digests), 2)                            # 0.5 twice collapses; 0.25 differs
-        self.assertNotEqual(digests[0.5], digests[0.25])
+        half, again, quarter = (fit_one(spec(epochs=1), self.with_coefficients(base, w)).inputs_digest
+                                for w in (0.5, 0.5, 0.25))
+        self.assertEqual(half, again)
+        self.assertNotEqual(half, quarter)
+
+    def test_digest_is_of_the_weights_before_any_update(self):
+        data = self.with_coefficients(inputs(head=True), 0.5)
+        result = fit_one(spec(epochs=2), data)
+        self.assertEqual(result.inputs_digest, inputs_digest(data, initial_head_state=data.make_head().state_dict()))
+
+    def test_digest_covers_every_state_field(self):
+        data = self.with_coefficients(inputs(head=True), 0.5)
+        state = data.make_head().state_dict()
+        base = inputs_digest(data, initial_head_state=state)
+        exclusion = SpreadExclusion(position=0, month=pd.Period("2000-01"), reason="r", detail="a")
+        flagged = dataclasses.replace(data, test_exclusions=(exclusion,))
+        self.assertNotEqual(
+            inputs_digest(flagged, initial_head_state=state),
+            inputs_digest(dataclasses.replace(flagged, test_exclusions=(dataclasses.replace(exclusion, detail="b"),)),
+                          initial_head_state=state))
+        variants = {
+            "dtype": {k: v.double() for k, v in state.items()},
+            "key": {"renamed." + k: v for k, v in state.items()},
+            "shape": {**state, "weight": state["weight"].reshape(2, 1)},
+        }
+        for name, variant in variants.items():
+            self.assertNotEqual(inputs_digest(data, initial_head_state=variant), base, name)
+        wide = {"weight": torch.arange(6.0).reshape(2, 3).t(), "bias": torch.zeros(1)}      # a non-contiguous view
+        copied = {**wide, "weight": wide["weight"].contiguous()}
+        self.assertFalse(wide["weight"].is_contiguous())
+        self.assertEqual(inputs_digest(data, initial_head_state=wide), inputs_digest(data, initial_head_state=copied))
 
     def test_same_template_refits_reproduce_digest_and_forecasts(self):
         data = self.with_coefficients(inputs(head=True), 0.5)

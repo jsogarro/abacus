@@ -346,7 +346,7 @@ def inputs_digest(inputs: FoldInputs, *, initial_head_state: Mapping[str, Tensor
     digest.update(repr([(e.position, str(e.month), e.reason, e.detail) for e in inputs.test_exclusions]).encode())
     for name, value in sorted((initial_head_state or {}).items()):
         digest.update(repr((name, value.dtype, tuple(value.shape))).encode())
-        digest.update(value.detach().cpu().contiguous().numpy().tobytes())
+        digest.update(value.detach().cpu().numpy().tobytes())
     tensors = [*inputs.train, *inputs.test, *inputs.scale, inputs.edge_index, inputs.edge_type]
     tensors += [t for t in (inputs.head_train, inputs.head_test) if t is not None]
     for tensor in tensors:
@@ -433,7 +433,8 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
         attention=tuple(a[:, -1].clone() for a in out.attention),
         embeddings=tuple(e[:, -1].clone() for e in out.embeddings),
         edge_index=inputs.edge_index, edge_type=inputs.edge_type, node_ids=inputs.node_ids,
-        inputs_digest=inputs_digest(inputs, initial_head_state=initial_head_state), seed_record=record, wall_seconds=time.perf_counter() - started,
+        inputs_digest=inputs_digest(inputs, initial_head_state=initial_head_state), seed_record=record,
+        wall_seconds=time.perf_counter() - started,
         test_exclusions=inputs.test_exclusions,
     )
 
