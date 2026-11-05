@@ -6,20 +6,22 @@ real-data dry run (Task 4.2.3) on real tensors, so both prove the same thing.
 from __future__ import annotations
 
 import copy
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from typing import cast
 
 import pandas as pd
 import torch
 from torch import Tensor, nn
 
-from ..experiment_contracts import ContractViolation
+from ..experiment_contracts import ContractViolation, EdgeSet
 
 __all__ = (
+    "CONSTRUCTION_OVERLAP_PAIRS",
     "PERTURBATION_SCALES",
     "RANDOM_STATES",
     "CausalityViolation",
     "assert_no_future_dependence",
+    "assert_no_overlap_anywhere",
     "assert_publication_lags",
 )
 
@@ -35,6 +37,16 @@ PERTURBATION_SCALES: tuple[float, ...] = (1.0, 10.0, 1000.0)
 #: How many random states each mode is checked under. A stochastic layer can
 #: hide a leak under one mask and show it under another.
 RANDOM_STATES = 4
+
+
+#: The five frozen construction-overlap pairs (PR-19.11), undirected, in stored lexical order.
+CONSTRUCTION_OVERLAP_PAIRS: tuple[tuple[str, str], ...] = (
+    ("CORESTICKM159SFRBATL", "MEDCPIM158SFRBCLE"),
+    ("CORESTICKM159SFRBATL", "TRMMEANCPIM158SFRBCLE"),
+    ("HOUSTNSA", "PERMITNSA"),
+    ("MEDCPIM158SFRBCLE", "TRMMEANCPIM158SFRBCLE"),
+    ("PALLFNFINDEXM", "PFOODINDEXM"),
+)
 
 
 def _forward(module: nn.Module, x: Tensor, training: bool, seed: int) -> Tensor:
@@ -165,3 +177,36 @@ def assert_publication_lags(
             )
         used.add(key)
     return frozenset(used)
+
+
+def _lexical(pair: tuple[str, str]) -> tuple[str, str]:
+    left, right = pair
+    return (left, right) if left <= right else (right, left)
+
+
+def assert_no_overlap_anywhere(
+    cache: Mapping[tuple[int, int], Mapping[str, object]],
+    overlap_pairs: Iterable[tuple[str, str]],
+) -> None:
+    """INVARIANT 11 (PR-19.11): no construction-overlap pair in any entry's family, graph or tests.
+
+    Matching is undirected. Rows marked ``overlap`` in the results table are
+    diagnostic records of a blocked pair, not tested pairs, so they pass.
+    """
+    blocked = {_lexical(pair) for pair in overlap_pairs}
+    for (fold_id, h), entry in cache.items():
+        edgeset = cast(EdgeSet, entry["edgeset"])
+        results = cast(pd.DataFrame, entry["results"])
+        tested = results.loc[results["status"] == "tested"]
+        collections: tuple[tuple[str, Iterable[tuple[str, str]]], ...] = (
+            ("family", cast(Iterable[tuple[str, str]], entry["family"])),
+            ("graph edge", edgeset.edges),
+            ("tested row", zip(tested["cause"], tested["effect"])),
+        )
+        for name, pairs in collections:
+            for cause, effect in pairs:
+                if _lexical((cause, effect)) in blocked:
+                    raise ContractViolation(
+                        f"fold {fold_id} h {h} arm {edgeset.arm}: {name} {cause}->{effect} "
+                        "is a construction-overlap pair"
+                    )
