@@ -1,0 +1,305 @@
+"""Tests for the Task 5.1.1 univariate SARIMA CPI benchmark."""
+from __future__ import annotations
+
+import unittest
+import unittest.mock
+
+import numpy as np
+import pandas as pd
+
+from abacus_core.benchmarks.sarima_baseline import SARIMABenchmark, _assert_fit_is_stable
+from abacus_core.experiment_contracts import ContractViolation, Forecast
+from abacus_core.timing import FoldWindow, TimingPolicy, build_monthly_folds
+
+HORIZON = 1
+N_MONTHS = 200
+#: Order/seasonal_order pair the tests fit with: d=1 removes the fixture's
+#: deterministic trend before the AR term, so the fitted root sits well
+#: outside the unit circle instead of approximating the trend with a
+#: near-unit AR coefficient (which (1, 0, 0) on a trending series does).
+TEST_ORDER: tuple[int, int, int] = (1, 1, 0)
+TEST_SEASONAL_ORDER: tuple[int, int, int, int] = (0, 0, 0, 0)
+#: A typical CPI publication lag: a month's value becomes available to the
+#: state walk partway through the following-following month, not instantly.
+RELEASE_LAG_DAYS = 45
+
+
+def _build_fold(horizon: int = HORIZON) -> FoldWindow:
+    month_ends = pd.date_range("2000-01-31", periods=N_MONTHS, freq="ME")
+    policy = TimingPolicy(
+        mode="expanding",
+        validation_months=0,
+        test_months=6,
+        embargo_months=3,
+        purge_months=horizon,
+        stage_id="test-5.1.1",
+    )
+    folds = build_monthly_folds(month_ends, policy, n_folds=1, min_train_months=120)
+    return folds[0]
+
+
+def _build_cpi_level(fold: FoldWindow, seed: int = 0) -> pd.Series[float]:
+    """A smooth, strictly positive synthetic 'price level' with mild seasonality.
+
+    The noise term is i.i.d., not cumulative: an AR(1) fit after first
+    differencing the deterministic trend should find a damped, comfortably
+    stable root, not one sitting on the unit circle.
+    """
+    rng = np.random.default_rng(seed)
+    n = len(fold.month_ends)
+    month = np.arange(n)
+    seasonal = 0.3 * np.sin(2 * np.pi * month / 12.0)
+    trend = 0.15 * month
+    noise = rng.normal(scale=0.05, size=n)
+    level = 100.0 * np.exp((trend + seasonal + noise) / 100.0)
+    return pd.Series(level, index=range(n))
+
+
+def _build_cpi_known_at(fold: FoldWindow, lag_days: int = RELEASE_LAG_DAYS) -> pd.Series[pd.Timestamp]:
+    """Each position's own release timestamp: its month end plus a fixed publication lag."""
+    known_at = [month_end + pd.Timedelta(days=lag_days) for month_end in fold.month_ends]
+    return pd.Series(known_at, index=range(len(fold.month_ends)))
+
+
+class SARIMABenchmarkTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fold = _build_fold()
+        self.cpi_level = _build_cpi_level(self.fold)
+        self.cpi_known_at = _build_cpi_known_at(self.fold)
+
+    def _fit(self, fold: FoldWindow | None = None, cpi_level: pd.Series[float] | None = None,
+             cpi_known_at: pd.Series[pd.Timestamp] | None = None, **kwargs: object) -> SARIMABenchmark:
+        params: dict[str, object] = {"seed": 0, "order": TEST_ORDER, "seasonal_order": TEST_SEASONAL_ORDER}
+        params.update(kwargs)
+        return SARIMABenchmark.fit(
+            fold if fold is not None else self.fold,
+            HORIZON,
+            cpi_level if cpi_level is not None else self.cpi_level,
+            cpi_known_at if cpi_known_at is not None else self.cpi_known_at,
+            **params,  # type: ignore[arg-type]
+        )
+
+    def test_fit_and_predict_round_trip(self) -> None:
+        model = self._fit()
+        forecasts = model.predict()
+        self.assertEqual(len(forecasts), len(self.fold.test_positions))
+        for forecast, origin in zip(forecasts, self.fold.test_origins):
+            self.assertIsInstance(forecast, Forecast)
+            self.assertEqual(forecast.origin, origin)
+            self.assertEqual(forecast.target_date, origin + pd.offsets.MonthEnd(HORIZON))
+            self.assertEqual(forecast.model_id, SARIMABenchmark.MODEL_ID)
+            self.assertEqual(forecast.arm, SARIMABenchmark.ARM)
+            self.assertEqual(forecast.seed, 0)
+            self.assertEqual(forecast.target_object, Forecast.FROZEN_TARGET_OBJECT)
+            self.assertTrue(np.isfinite(forecast.value))
+
+    def test_fit_rejects_a_row_count_mismatch(self) -> None:
+        with self.assertRaises(ContractViolation):
+            self._fit(cpi_level=self.cpi_level.iloc[:-1])
+        with self.assertRaises(ContractViolation):
+            self._fit(cpi_known_at=self.cpi_known_at.iloc[:-1])
+
+    def test_fit_rejects_non_positive_training_values(self) -> None:
+        bad_level = self.cpi_level.copy()
+        bad_level.iloc[self.fold.train_positions[0]] = -1.0
+        with self.assertRaises(ContractViolation):
+            self._fit(cpi_level=bad_level)
+
+    def test_fit_rejects_non_finite_training_values(self) -> None:
+        bad_level = self.cpi_level.copy()
+        bad_level.iloc[self.fold.train_positions[-1]] = np.nan
+        with self.assertRaises(ContractViolation):
+            self._fit(cpi_level=bad_level)
+
+    def test_fit_never_reads_training_values_outside_train_positions(self) -> None:
+        """Perturbing the level only after train_end changes nothing about the fitted parameters."""
+        model_a = self._fit()
+        garbage_level = self.cpi_level.copy()
+        train_end_position = self.fold.train_positions[-1]
+        garbage_level.iloc[train_end_position + 1:] = 1.0e6
+        model_b = self._fit(cpi_level=garbage_level)
+        self.assertEqual(list(model_a.model.params), list(model_b.model.params))
+
+    def test_predict_folds_in_released_history_before_each_origin(self) -> None:
+        """Perturbing an already-released, pre-origin position moves that origin's forecast."""
+        model_a = self._fit()
+        values_a = [f.value for f in model_a.predict()]
+
+        perturbed_level = self.cpi_level.copy()
+        # The position right after train_end: released well before every test origin
+        # at a 45-day lag, since origins are a purge+embargo gap plus 1+ months away.
+        released_position = self.fold.train_positions[-1] + 1
+        self.assertLessEqual(
+            self.cpi_known_at.iloc[released_position], self.fold.test_origins[0],
+        )
+        perturbed_level.iloc[released_position] *= 1.5
+        model_b = self._fit(cpi_level=perturbed_level)
+        values_b = [f.value for f in model_b.predict()]
+        self.assertNotEqual(values_a, values_b)
+
+    def test_predict_ignores_a_position_not_yet_released_at_an_origin(self) -> None:
+        """A position released after an origin does not move that origin's forecast."""
+        model_a = self._fit()
+        first_origin = self.fold.test_origins[0]
+        first_origin_position = self.fold.test_positions[0]
+
+        late_known_at = self.cpi_known_at.copy()
+        # Move this position's own release to just after the first test origin.
+        late_known_at.iloc[first_origin_position - 1] = first_origin + pd.Timedelta(days=1)
+        model_b = self._fit(cpi_known_at=late_known_at)
+        self.assertEqual(
+            [f.value for f in model_a.predict()][0], [f.value for f in model_b.predict()][0],
+        )
+
+    def test_the_origins_own_month_is_never_substituted_for_the_forecast(self) -> None:
+        """Mutating origin p's own value never moves forecast p itself.
+
+        A later origin may legitimately fold an earlier test origin's
+        now-released value into its own state once it has one; this checks
+        only the mutated position's own forecast, never a later one.
+        """
+        baseline = [f.value for f in self._fit().predict()]
+        for index, position in enumerate(self.fold.test_positions):
+            mutated_level = self.cpi_level.copy()
+            mutated_level.iloc[position] *= 2.0
+            forecasts = self._fit(cpi_level=mutated_level).predict()
+            self.assertEqual(forecasts[index].value, baseline[index])
+
+    def test_multi_month_horizon(self) -> None:
+        fold = _build_fold(horizon=3)
+        cpi_level = _build_cpi_level(fold)
+        cpi_known_at = _build_cpi_known_at(fold)
+        model = SARIMABenchmark.fit(
+            fold, 3, cpi_level, cpi_known_at, seed=0, order=TEST_ORDER, seasonal_order=TEST_SEASONAL_ORDER,
+        )
+        forecasts = model.predict()
+        self.assertEqual(len(forecasts), len(fold.test_positions))
+        for forecast, origin in zip(forecasts, fold.test_origins):
+            self.assertEqual(forecast.target_date, origin + pd.offsets.MonthEnd(3))
+
+    def test_order_is_forwarded_to_the_fitted_model(self) -> None:
+        """Checked against the unfitted SARIMAX's own spec, not a real optimizer outcome.
+
+        A real fit of (0, 1, 1) sits close enough to the convergence
+        boundary that it converges on some CPU architectures and not
+        others (observed in CI); stubbing `.fit()` makes this purely a
+        parameter-forwarding check, with no optimizer involved at all.
+        """
+        class _StableStub:
+            def __init__(self, model: object) -> None:
+                self.model = model
+                self.mle_retvals: dict[str, object] = {"converged": True}
+                self.arroots = np.array([2.0])
+                self.maroots = np.array([2.0])
+
+        def fake_fit(model_self: object, *args: object, **kwargs: object) -> "_StableStub":
+            return _StableStub(model_self)
+
+        with unittest.mock.patch(
+            "abacus_core.benchmarks.sarima_baseline.SARIMAX.fit", fake_fit,
+        ):
+            model_ar = self._fit()
+            model_ma = self._fit(order=(0, 1, 1))
+        self.assertEqual(model_ar.model.model.order, TEST_ORDER)
+        self.assertEqual(model_ma.model.model.order, (0, 1, 1))
+
+    def test_default_order_fits_stably_on_a_real_shaped_series(self) -> None:
+        """The airline default is never exercised by the other tests above; check it fits at all."""
+        model = SARIMABenchmark.fit(
+            self.fold, HORIZON, self.cpi_level, self.cpi_known_at, seed=0,
+        )
+        forecasts = model.predict()
+        self.assertEqual(len(forecasts), len(self.fold.test_positions))
+        self.assertTrue(all(np.isfinite(f.value) for f in forecasts))
+
+
+class AnnualizationFormulaTests(unittest.TestCase):
+    """A fake model with an exactly known, perfectly linear log-level path.
+
+    ``true_level(p + h) - true_level(p) == slope * h`` for any ``p``, so the
+    expected pi^h is computable by hand regardless of how many times
+    ``predict`` has walked ``append`` forward by the time it reads a given
+    origin — this exercises the real walk-forward and indexing, not a
+    hand-rolled reimplementation of it, while still pinning down the exact
+    number. Deleting the ``1200.0 /`` scale factor fails every case here.
+    """
+
+    class _LinearFakeFitted:
+        def __init__(self, base: float, slope: float, anchor: int) -> None:
+            self.base, self.slope, self.anchor = base, slope, anchor
+            self.mle_retvals: dict[str, object] = {"converged": True}
+            self.arroots: np.ndarray = np.array([])
+            self.maroots: np.ndarray = np.array([])
+
+        def _level(self, position: int) -> float:
+            return self.base + self.slope * position
+
+        def get_forecast(self, steps: int) -> object:
+            class _Result:
+                pass
+            result = _Result()
+            result.predicted_mean = np.array(  # type: ignore[attr-defined]
+                [self._level(self.anchor + 1 + offset) for offset in range(steps)]
+            )
+            return result
+
+        def append(self, endog: np.ndarray, *, refit: bool) -> "AnnualizationFormulaTests._LinearFakeFitted":
+            return AnnualizationFormulaTests._LinearFakeFitted(self.base, self.slope, self.anchor + len(endog))
+
+    def test_pi_h_is_1200_over_h_times_slope_times_h_on_every_horizon(self) -> None:
+        for horizon in (1, 3, 6, 12):
+            fold = _build_fold(horizon=horizon)
+            n = len(fold.month_ends)
+            slope = 0.002  # a fixed monthly log-growth rate
+            base = 4.0
+            cpi_level = pd.Series(np.exp([base + slope * p for p in range(n)]), index=range(n))
+            cpi_known_at = _build_cpi_known_at(fold)
+            train_end_position = fold.train_positions[-1]
+            fake = self._LinearFakeFitted(base, slope, anchor=train_end_position)
+            model = SARIMABenchmark(
+                fold=fold, horizon=horizon, model=fake,
+                cpi_level=cpi_level.to_numpy(dtype=float),
+                cpi_known_at=tuple(pd.Timestamp(value) for value in cpi_known_at),
+                seed=0,
+            )
+            expected = (1200.0 / horizon) * (slope * horizon)
+            for forecast in model.predict():
+                self.assertAlmostEqual(forecast.value, expected, places=8)
+
+
+class AssertFitIsStableTests(unittest.TestCase):
+    """Unit tests for the convergence/root check directly: deterministic, no optimizer flakiness."""
+
+    class _FakeFitted:
+        def __init__(self, converged: bool, arroots: list[complex], maroots: list[complex]) -> None:
+            self.mle_retvals = {"converged": converged}
+            self.arroots = np.asarray(arroots)
+            self.maroots = np.asarray(maroots)
+
+    def test_rejects_a_non_converged_fit(self) -> None:
+        fake = self._FakeFitted(converged=False, arroots=[2.0], maroots=[])
+        with self.assertRaises(ContractViolation):
+            _assert_fit_is_stable(fake, _build_fold(), HORIZON)
+
+    def test_rejects_an_ar_root_inside_the_unit_circle(self) -> None:
+        fake = self._FakeFitted(converged=True, arroots=[0.5], maroots=[])
+        with self.assertRaises(ContractViolation):
+            _assert_fit_is_stable(fake, _build_fold(), HORIZON)
+
+    def test_rejects_an_ma_root_on_the_unit_circle(self) -> None:
+        fake = self._FakeFitted(converged=True, arroots=[2.0], maroots=[1.0 + 0.0j])
+        with self.assertRaises(ContractViolation):
+            _assert_fit_is_stable(fake, _build_fold(), HORIZON)
+
+    def test_accepts_a_converged_stable_invertible_fit(self) -> None:
+        fake = self._FakeFitted(converged=True, arroots=[2.0], maroots=[1.5])
+        _assert_fit_is_stable(fake, _build_fold(), HORIZON)  # must not raise
+
+    def test_accepts_empty_root_arrays(self) -> None:
+        """order=(0, d, 0) has no AR/MA roots at all; an empty array is vacuously stable."""
+        fake = self._FakeFitted(converged=True, arroots=[], maroots=[])
+        _assert_fit_is_stable(fake, _build_fold(), HORIZON)  # must not raise
+
+
+if __name__ == "__main__":
+    unittest.main()

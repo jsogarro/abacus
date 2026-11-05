@@ -13,17 +13,21 @@ NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 # Notebook loading must never import the materializer or replay source history.
 # Pure contract helpers (timing, temporal, experiment_contracts) may be imported
 # for the fold audit; acquisition, caching, derivation and materialization
-# modules may not. The Phase 4 model subpackage is listed module by module: it
-# builds tensors from frames the notebook already holds and reads no file, so
-# it cannot acquire, cache, derive or materialize anything. A new module is
-# added here by name, never by prefix.
+# modules may not. The Phase 4 model subpackage and the Phase 5 benchmarks
+# subpackage are each listed module by module: both fit on tensors or frames
+# the notebook already holds and read no file, so neither can acquire, cache,
+# derive or materialize anything. A new module is added here by name, never
+# by prefix.
 READ_ONLY_CORE = (
     "abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts",
     "abacus_core.model", "abacus_core.model.ar_skip", "abacus_core.model.dataset",
-    "abacus_core.model.decoder", "abacus_core.model.edges", "abacus_core.model.invariants",
+    "abacus_core.model.decomposition", "abacus_core.model.decoder",
+    "abacus_core.model.edges", "abacus_core.model.invariants",
     "abacus_core.model.loss", "abacus_core.model.rgat", "abacus_core.model.tcn",
     "abacus_core.model.tensors", "abacus_core.model.training", "abacus_core.model.walkforward",
     "abacus_core.seeding",
+    "abacus_core.benchmarks.features", "abacus_core.benchmarks.sarima_baseline",
+    "abacus_core.benchmarks.xgboost_baseline",
 )
 CORE_SOURCE = ROOT / "src"
 
@@ -60,7 +64,7 @@ def forbidden_core_imports(source):
 
 # The static check reads only the notebook's own cells. The run-time guard is
 # installed for the whole tests/heavy run, so it also sees the imports a listed
-# module makes for itself (D-069); test_every_listed_module_loads_under_the_guard
+# module makes for itself (D-075); test_every_listed_module_loads_under_the_guard
 # checks that here. Relative imports inside abacus_core bypass it.
 IMPORT_GUARD = r'''
 import builtins
