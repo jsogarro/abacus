@@ -10,9 +10,12 @@ import math
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
+import pandas as pd
+
 from abacus_core.model.tcn import DILATIONS_BY_HORIZON, HIDDEN_WIDTH
 from abacus_core.model.training import DROPOUT, EPOCHS, LEARNING_RATE
 from abacus_core.seeding import SEEDS
+from abacus_core.timing import FoldWindow
 
 CASES = ("cpi_only", "forecast_all")
 ARMS = ("arm1", "arm2", "arm3", "arm4", "arm5")   # A-2: Arms 1-4 differ by graph (Arm 2 also by features)
@@ -89,3 +92,48 @@ def enumerate_runs(
 def budget_hours(n_fits: int, seconds_per_fit: float) -> float:
     """Compute hours for ``n_fits`` at ``seconds_per_fit`` (PR-18.2's ledger)."""
     return n_fits * seconds_per_fit / 3600
+
+
+_VALIDATION_START = pd.Timestamp("2000-01-01")   # PR-3.9: validation block 2000-01..2009-12
+_TEST_START = pd.Timestamp("2010-01-01")         # PR-3.9: test block 2010-01..2025-12
+_STUDY_END = pd.Timestamp("2025-12-31")
+_QUARTER_STARTS = (1, 4, 7, 10)
+
+
+def _blocks(folds: Sequence[FoldWindow]) -> list[tuple[int, pd.DatetimeIndex]]:
+    """(fold_id, forecast-origin month ends) sorted by fold id; duplicate ids raise."""
+    ids = [f.fold_id for f in folds]
+    if len(set(ids)) != len(ids):
+        raise ValueError("fold ids must be unique")
+    return [(f.fold_id, pd.DatetimeIndex([f.month_ends[p] for p in f.test_positions]))
+            for f in sorted(folds, key=lambda f: f.fold_id)]
+
+
+def test_fold_ids(folds: Sequence[FoldWindow]) -> tuple[int, ...]:
+    """Original ids of the folds whose whole forecast block lies in 2010-01..2025-12 (PR-3.9)."""
+    out = []
+    for fold_id, months in _blocks(folds):
+        if months[-1] < _TEST_START:
+            continue
+        if months[0] < _TEST_START or months[-1] > _STUDY_END:
+            raise ValueError(f"fold {fold_id} straddles the 2010-01 or 2025-12 boundary")
+        out.append(fold_id)
+    return tuple(out)
+
+
+def scored_validation_fold_ids(folds: Sequence[FoldWindow], horizon: int) -> tuple[int, ...]:
+    """Original ids of whole-quarter 2000-2009 blocks whose last label is observed by 2009-12-31 (PR-3.14)."""
+    if horizon not in DILATIONS_BY_HORIZON:
+        raise ValueError("horizon must be on the ladder 1, 3, 6, 12")
+    out = []
+    for fold_id, months in _blocks(folds):
+        if months[-1] < _VALIDATION_START or months[0] >= _TEST_START:
+            continue
+        if months[0] < _VALIDATION_START or months[-1] >= _TEST_START:
+            raise ValueError(f"fold {fold_id} straddles the 2000-01 or 2010-01 boundary")
+        steps = months.to_period("M").asi8
+        if len(months) != 3 or months[0].month not in _QUARTER_STARTS or (steps[1:] - steps[:-1] != 1).any():
+            raise ValueError(f"fold {fold_id} is not a whole calendar quarter; validation needs quarterly geometry")
+        if months[-1] + pd.offsets.MonthEnd(horizon) <= _TEST_START - pd.Timedelta(days=1):
+            out.append(fold_id)
+    return tuple(out)
