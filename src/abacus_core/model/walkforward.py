@@ -43,89 +43,18 @@ from abacus_core.model.decomposition import (
 )
 from abacus_core.model.loss import TargetScale, fit_target_scale, label_mask, supervised_loss
 from abacus_core.model.rgat import RGATStack
-from abacus_core.model.tcn import DILATIONS_BY_HORIZON, HIDDEN_WIDTH, KERNEL_SIZE, CausalTCN, receptive_field
+from abacus_core.model.run_specs import (
+    ARMS as ARMS, CASES as CASES, LAMBDA as LAMBDA, RunSpec as RunSpec, budget_hours as budget_hours,
+    enumerate_runs as enumerate_runs,
+)
+from abacus_core.model.tcn import DILATIONS_BY_HORIZON, KERNEL_SIZE, CausalTCN, receptive_field
 from abacus_core.model.tensors import FEATURE_NAMES, PanelTensor
-from abacus_core.model.training import DROPOUT, EPOCHS, LEARNING_RATE, fit_fixed_epochs, make_optimizer
+from abacus_core.model.training import fit_fixed_epochs, make_optimizer
 from abacus_core.seeding import SEEDS, SeedRecord, seed_everything
 from abacus_core.timing import FoldWindow
 
-CASES = ("cpi_only", "forecast_all")
-ARMS = ("arm1", "arm2", "arm3", "arm4", "arm5")   # A-2: Arms 1-4 differ by graph (Arm 2 also by features)
-LAMBDA = 0.2                        # PR-11.1 starting default for the forecast-all case
 ZERO_GRAPH_ARM = "arm5"             # A-2: Arm 5 zeroes h² for every node
 MODEL_ID = "stgnn"
-
-
-@dataclass(frozen=True, order=True, kw_only=True)
-class RunSpec:
-    """One fit. Ordered by horizon, fold, then arm, so each (horizon, fold, arm) input is built once per pass."""
-
-    horizon: int
-    fold_id: int
-    arm: str
-    case: str
-    seed: int
-    lam: float
-    lr: float = LEARNING_RATE
-    hidden: int = HIDDEN_WIDTH
-    dropout: float = DROPOUT
-    epochs: int = EPOCHS
-
-    def __post_init__(self) -> None:
-        if self.case not in CASES:
-            raise ValueError(f"case must be one of {CASES}")
-        if self.arm not in ARMS:
-            raise ValueError(f"arm must be one of {ARMS}")
-        if self.horizon not in DILATIONS_BY_HORIZON:
-            raise ValueError("horizon must be on the ladder 1, 3, 6, 12")
-        if type(self.fold_id) is not int or self.fold_id < 0:
-            raise ValueError("fold_id must be a non-negative integer")
-        if type(self.seed) is not int or not 0 <= self.seed <= 2**32 - 1:
-            raise ValueError("seed must be an integer in 0..2**32-1")
-        if type(self.hidden) is not int or self.hidden < 1:
-            raise ValueError("hidden must be a positive integer")
-        if not math.isfinite(self.lr) or self.lr <= 0:
-            raise ValueError("lr must be finite and positive")
-        if type(self.epochs) is not int or self.epochs < 1:
-            raise ValueError("epochs must be a positive integer")
-        if not 0 <= self.dropout < 1:
-            raise ValueError("dropout must be in [0, 1)")
-        if not math.isfinite(self.lam) or (self.lam != 0 if self.case == "cpi_only" else self.lam <= 0):
-            raise ValueError("cpi_only needs lam = 0 and forecast_all needs a finite lam > 0 (PR-12.1)")
-
-    @property
-    def hyperparameters(self) -> dict[str, float | int]:
-        return {"lr": self.lr, "hidden": self.hidden, "dropout": self.dropout, "lam": self.lam, "epochs": self.epochs}
-
-
-def enumerate_runs(
-    *,
-    horizons: Iterable[int],
-    fold_ids: Iterable[int],
-    arms: Sequence[str] = ("arm1",),
-    seeds: Sequence[int] = SEEDS,
-    cases: Sequence[str] = CASES,
-    lam: float = LAMBDA,
-    lr: float = LEARNING_RATE,
-    hidden: int = HIDDEN_WIDTH,
-    dropout: float = DROPOUT,
-    epochs: int = EPOCHS,
-) -> tuple[RunSpec, ...]:
-    """Every (case, arm, horizon, fold, seed), sorted; cpi_only always carries λ = 0."""
-    folds = tuple(fold_ids)
-    runs = sorted(
-        RunSpec(horizon=h, fold_id=f, case=c, arm=a, seed=s, lam=0.0 if c == "cpi_only" else lam,
-                lr=lr, hidden=hidden, dropout=dropout, epochs=epochs)
-        for h in horizons for f in folds for c in cases for a in arms for s in seeds
-    )
-    if len(set(runs)) != len(runs):
-        raise ValueError("the run matrix has duplicate fits")
-    return tuple(runs)
-
-
-def budget_hours(n_fits: int, seconds_per_fit: float) -> float:
-    """Compute hours for ``n_fits`` at ``seconds_per_fit`` (PR-18.2's ledger)."""
-    return n_fits * seconds_per_fit / 3600
 
 
 def _positions(sample: Sample) -> list[int]:

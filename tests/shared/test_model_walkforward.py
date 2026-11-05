@@ -20,8 +20,11 @@ from abacus_core.model.decomposition import SpreadExclusion
 from abacus_core.model.loss import supervised_loss
 from abacus_core.model.training import fit_fixed_epochs, make_optimizer
 from abacus_core.model.tensors import FEATURE_NAMES, OBSERVED, PanelTensor
+from test_model_run_specs import folds_for
+from abacus_core.model import run_specs, walkforward
+from abacus_core.model.run_specs import scored_validation_fold_ids, test_fold_ids
 from abacus_core.model.walkforward import (
-    CASES, FoldInputs, RunSpec, budget_hours, build_fold_inputs, build_joint_fold_inputs, build_model, enumerate_runs,
+    CASES, FoldInputs, RunSpec, build_fold_inputs, build_joint_fold_inputs, build_model, enumerate_runs,
     ensemble, fit_one, inputs_digest, run_matrix,
 )
 from abacus_core.seeding import SEEDS
@@ -94,47 +97,23 @@ def bits(t):
     return t.detach().contiguous().view(torch.int32)
 
 
-class RunMatrixTests(unittest.TestCase):
-    def test_base_arm1_matrix_under_amendment_3(self):               # #72: 2 cases × 4 h × Arm 1 × 5 seeds × 64 folds
-        runs = enumerate_runs(horizons=(1, 3, 6, 12), fold_ids=range(64), arms=("arm1",))
-        self.assertEqual(len(runs), 2_560)
-        self.assertEqual(len(set(runs)), len(runs))
-        self.assertEqual(list(runs), sorted(runs))
-        self.assertEqual({r.seed for r in runs}, set(SEEDS))
-        self.assertTrue(all(r.lam == 0.0 for r in runs if r.case == "cpi_only"))
-        self.assertTrue(all(r.lam > 0.0 for r in runs if r.case == "forecast_all"))
+class RunSpecImportTests(unittest.TestCase):
+    def test_old_imports_are_the_run_specs_objects(self):
+        for name in ("CASES", "ARMS", "LAMBDA", "RunSpec", "enumerate_runs", "budget_hours"):
+            with self.subTest(name=name):
+                self.assertIs(getattr(walkforward, name), getattr(run_specs, name))
+        self.assertEqual(walkforward.ZERO_GRAPH_ARM, "arm5")
+        self.assertEqual(walkforward.MODEL_ID, "stgnn")
 
-    def test_core_matrix_matches_pr_18_1(self):                       # 2 × 4 × 5 arms × 5 seeds × 64 folds
-        arms = tuple(f"arm{i}" for i in range(1, 6))
-        self.assertEqual(len(enumerate_runs(horizons=(1, 3, 6, 12), fold_ids=range(64), arms=arms)), 12_800)
-
-    def test_budget_reproduces_pr_18_2(self):                         # 14,080 fits at 20/30/60/120 s per fit
-        hours = [round(budget_hours(14_080, s), 1) for s in (20, 30, 60, 120)]
-        self.assertEqual(hours, [78.2, 117.3, 234.7, 469.3])
-
-    def test_cases_are_paired(self):                                  # #77: same (arm, h, fold, seed) in both cases
-        runs = enumerate_runs(horizons=(1, 6), fold_ids=range(3))
-        key = lambda r: (r.arm, r.horizon, r.fold_id, r.seed)
-        by_case = {c: sorted(key(r) for r in runs if r.case == c) for c in CASES}
-        self.assertEqual(by_case["cpi_only"], by_case["forecast_all"])
-        self.assertEqual(len(by_case["cpi_only"]), len(runs) // 2)
-
-    def test_runs_are_ordered_by_fold_first(self):                    # a fold's inputs are built once
-        runs = enumerate_runs(horizons=(1, 6), fold_ids=range(2))
-        keys = [(r.horizon, r.fold_id) for r in runs]
-        self.assertEqual(keys, sorted(keys))
-
-    def test_spec_validation(self):
-        bad = [
-            dict(case="cpi_only", lam=0.2), dict(case="forecast_all", lam=0.0), dict(case="both"),
-            dict(horizon=2), dict(fold_id=-1), dict(seed=-1), dict(seed=1.0), dict(hidden=0),
-            dict(lr=0.0), dict(dropout=1.0), dict(lam=math.nan, case="forecast_all"),
-            dict(arm="Arm5"), dict(arm="../escaped"), dict(arm="arm6"), dict(epochs=0), dict(epochs=2.0),
-        ]
-        base = dict(case="cpi_only", arm="arm1", horizon=1, fold_id=0, seed=0, lam=0.0, **SMALL)
-        for change in bad:
-            with self.subTest(change=change), self.assertRaises(ValueError):
-                RunSpec(**(base | change))
+    def test_oos_specs_selected_by_test_fold_ids_hold_no_validation_id(self):
+        for h in (1, 3, 6, 12):
+            with self.subTest(h=h):
+                folds = folds_for(h)
+                validation = set(scored_validation_fold_ids(folds, h))
+                specs = enumerate_runs(horizons=(h,), fold_ids=test_fold_ids(folds))
+                self.assertTrue(validation)
+                self.assertFalse({s.fold_id for s in specs} & validation)
+                self.assertEqual({s.fold_id for s in specs}, set(test_fold_ids(folds)))
 
 
 class FitTests(unittest.TestCase):
@@ -399,7 +378,6 @@ class MembershipTests(unittest.TestCase):
             "unordered test": dict(test_positions=test[::-1]),
             "test outside block": dict(test_positions=[test[0], test[1], test[2] + 1]),
             "undeclared drop": dict(test_positions=kept),
-            "empty test": dict(test_positions=[], test_exclusions=tuple(excluded(window, p) for p in test)),
             "overlap": dict(test_positions=test, nan_cpi=(test[0],), test_exclusions=(excluded(window, test[0]),)),
             "labelled exclusion": dict(test_positions=kept, test_exclusions=(excluded(window, middle),)),
             "unlabelled train row": dict(train_positions=[0, 1, 2], nan_cpi=(1,)),
@@ -412,6 +390,8 @@ class MembershipTests(unittest.TestCase):
         for name, change in bad.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 inputs(**change)
+        with self.assertRaisesRegex(ValueError, "every test origin is excluded"):
+            inputs(test_positions=[], test_exclusions=tuple(excluded(window, p) for p in test))
 
     def test_exclusion_finiteness_reads_the_cpi_column_only(self):   # K > 1
         window = fold(h=1)
@@ -558,7 +538,7 @@ class JointAdapterTests(unittest.TestCase):
     """``build_joint_fold_inputs`` on main's joint fixture: h = 6, joint rows 13..59, twelve test origins."""
 
     def joint(self, *, aux="none", absent=None, absent_nodes=(), parts=None, horizon=None, edit_design=None,
-              edit_rows=None):
+              edit_rows=None, edit_targets=None):
         parts = parts or wired_fold()
         design = wired_design(parts)
         rows = decomp.build_joint_test_rows(
@@ -580,6 +560,8 @@ class JointAdapterTests(unittest.TestCase):
         else:
             extra = torch.randn(months, 3, generator=gen) if aux == "labelled" else torch.full((months, 3), math.nan)
             targets, nodes = torch.cat([cpi[:, None], extra], dim=1), (0, 1, 2, 3)
+        if edit_targets:
+            targets = edit_targets(targets)
         panels = {p: panel for p in range(months)}
         data = build_joint_fold_inputs(
             parts.fold, horizon or parts.horizon, panels, targets, nodes, *EDGES, design=design, test_rows=rows)
@@ -747,15 +729,25 @@ class JointAdapterTests(unittest.TestCase):
             self.joint(horizon=3)
 
     def test_labelled_auxiliaries_at_absent_nodes_stay_out_of_the_loss(self):   # D-052
-        for nodes in ((1, 2, 3), (2,)):
-            with self.subTest(absent=nodes):
-                labelled = fit_one(spec("forecast_all", h=6, epochs=3), self.joint(aux="labelled", absent_nodes=nodes).data)
-                masked = fit_one(spec("forecast_all", h=6, epochs=3), self.joint(aux="masked", absent_nodes=nodes).data)
-                present = fit_one(spec("forecast_all", h=6, epochs=3), self.joint(aux="labelled").data)
-                if nodes == (1, 2, 3):
-                    self.assertEqual(labelled.losses, masked.losses)
-                    self.assertEqual([f.value for f in labelled.forecasts], [f.value for f in masked.forecasts])
-                self.assertNotEqual(labelled.losses, present.losses)
+        def same(a, b):
+            self.assertEqual(a.losses, b.losses)
+            self.assertEqual([f.value for f in a.forecasts], [f.value for f in b.forecasts])
+            self.assertTrue(torch.equal(bits(a.h0), bits(b.h0)))
+
+        def fit(**kw):
+            return fit_one(spec("forecast_all", h=6, epochs=3), self.joint(**kw).data)
+
+        present = fit(aux="labelled")
+        same(fit(aux="labelled", absent_nodes=(1, 2, 3)), fit(aux="masked", absent_nodes=(1, 2, 3)))
+        self.assertNotEqual(fit(aux="labelled", absent_nodes=(1, 2, 3)).losses, present.losses)
+
+        def rewrite_node_2(targets):                                    # node 2 sits in column 2 of the target table
+            targets = targets.clone()
+            targets[:, 2] = targets[:, 2] * -3.0 + 5.0
+            return targets
+        one_absent = fit(aux="labelled", absent_nodes=(2,))
+        same(one_absent, fit(aux="labelled", absent_nodes=(2,), edit_targets=rewrite_node_2))   # its labels are inert
+        self.assertNotEqual(one_absent.losses, present.losses)
 
     def test_labelled_auxiliaries_are_inert_under_cpi_only_and_masked_ones_equal_k1(self):
         k1 = fit_one(spec("cpi_only", h=6, epochs=3), self.joint().data)
