@@ -2639,31 +2639,62 @@ either is missing or when determinism is set to `warn_only`.
 - `budget_hours(n_fits, seconds_per_fit) -> float`: PR-18.2's ledger.
 - `FoldInputs(fold, horizon, arm, node_ids, train, test, target_nodes,
   scale, edge_index, edge_type, make_head=None, head_train=None,
-  head_test=None)`: what one (horizon, fold, arm) fit reads. `train` and
-  `test` are full-batch `Sample`s with labels `[B, K]`, CPI first. It raises
-  `ValueError` when a training sample is not at one of the fold's training
-  positions or its label reaches past `last_label_eligible_origin` into the
-  purge gap (PR-3.4), when the
-  test samples are not exactly the fold's test positions in order, or when
-  the head factory and its features are not given together. `make_head` is a
+  head_test=None, test_exclusions=(), head_report=None)`: what one (horizon,
+  fold, arm) fit reads. `train` and `test` are full-batch `Sample`s with
+  labels `[B, K]`, CPI first. `test_exclusions` are the `SpreadExclusion`s
+  for test origins that are declared and not forecast; `head_report` is the
+  joint OLS fit's `JointFitReport` (D-058), `None` when no joint head was
+  fitted. It raises `ValueError` when a training sample is not at one of the
+  fold's training positions or its label reaches past
+  `last_label_eligible_origin` into the purge gap (PR-3.4), when the test
+  samples and exclusions do not partition the fold's test block, or when the
+  head factory and its features are not given together. `make_head` is a
   factory, so a head trained in one fit never starts the next; it maps a row
   of head features to the centred CPI term (D-061).
 - `build_fold_inputs(fold, horizon, panels, targets, target_nodes,
-  edge_index, edge_type, *, arm="arm1", make_head=None, head_features=None)
-  -> FoldInputs`: every label-eligible training origin and every test origin,
-  each from its own as-of panel (D-044), with the lookback set by the
-  horizon's receptive field. The target scale is fitted on the training
-  labels D-052's mask admits.
-- `inputs_digest(inputs) -> str`: SHA-256 over everything a fit reads from
-  its inputs: the samples, target scale, graph, target nodes, node order,
-  head features and whether a head is set.
+  edge_index, edge_type, *, arm="arm1", make_head=None, head_features=None,
+  train_positions=None, test_positions=None, test_exclusions=(), scale=None)
+  -> FoldInputs`: by default every label-eligible training origin and every
+  test origin, each from its own as-of panel (D-044), with the lookback set
+  by the horizon's receptive field. `train_positions` selects a nonempty,
+  ordered subset of the training origins; `test_positions` and
+  `test_exclusions` must partition the fold's test block, and an exclusion
+  may not name an origin whose CPI label is finite. The target scale is
+  fitted on the training labels D-052's mask admits; a `scale` passed in
+  must equal it and is never an override.
+- `build_joint_fold_inputs(fold, horizon, panels, targets, target_nodes,
+  edge_index, edge_type, *, design, test_rows, arm="arm1") -> FoldInputs`:
+  fold inputs on a `JointDesign`'s rows, forecasting `test_rows.positions`
+  and recording `test_rows.exclusions`. One `fit_fold_heads` call on D-052's
+  mask supplies the target scale and both heads; `make_head` deep-copies the
+  fitted template, so no fit starts from another's trained weights, and
+  `head_report` carries the fit's rank record (rank deficiency is reported,
+  not refused). It raises `ValueError` when the design was built for another
+  horizon, when the test rows lack the design's columns, or when they do not
+  have one row per forecast position. It cannot detect test rows built for
+  another horizon or lag of the same width, or shuffled rows.
+- `build_joint_fold_inputs_from_histories(fold, horizon, panels,
+  target_frames, target_nodes, edge_index, edge_type, *, cpi_histories,
+  component_histories, lag_months, arm="arm1") -> FoldInputs`: builds the AR
+  design, the joint design and the test rows from one `horizon` and
+  `lag_months`, with labels and publication dates from
+  `target_frames[horizon]` (`target_value`, `target_known_at`), then calls
+  `build_joint_fold_inputs`. A horizon with no target frame raises.
+- `inputs_digest(inputs, *, initial_head_state=None) -> str`: SHA-256 over
+  everything a fit reads from its inputs: the samples, target scale, graph,
+  target nodes, node order, head features, the test exclusions, whether a
+  head is set and the head's initial state dict. Inputs with a head factory
+  require `initial_head_state`; inputs without one refuse it. Hashing never
+  calls the factory.
 - `build_model(spec, inputs) -> STGNN`: a fresh encoder, R-GAT, decoder and
   ST-GNN at the spec's width and dropout; `zero_graph` under Arm 5.
 - `FitResult`: the spec, one `Forecast` per test origin (`model_id
   "stgnn"`), the per-epoch training losses, `h0`, `attention` and
   `embeddings` at the origin step (D-061; `()` under Arm 5), the graph's
   `edge_index` and `edge_type`, `node_ids`, the `inputs_digest`, the
-  `SeedRecord` and the wall time.
+  `SeedRecord`, the wall time, the `test_exclusions` (declared test origins
+  with no forecast) and the `head_report` copied from the inputs (not part of
+  the digest).
 - `fit_one(spec, inputs) -> FitResult`: seeds Python,
   NumPy and torch with the spec's seed, builds a fresh model and head, trains
   with `make_optimizer` and `fit_fixed_epochs` on the masked loss at the
@@ -2699,8 +2730,8 @@ either is missing or when determinism is set to `warn_only`.
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
-`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
-`test_model_walkforward.py` (30) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
+`test_model_walkforward.py` (56) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
