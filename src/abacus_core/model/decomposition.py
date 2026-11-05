@@ -421,7 +421,7 @@ def build_spread_matrix(
 
 @dataclass(frozen=True)
 class SpreadExclusion:
-    """One AR-eligible training origin the joint fit may not use, and why."""
+    """One origin left out of a fold's rows, and why: training or test."""
 
     position: int
     month: pd.Period
@@ -458,6 +458,7 @@ class JointDesign:
     rows: tuple[JointDesignRow, ...]
     exclusions: tuple[SpreadExclusion, ...]
     ar_rows: int
+    lag_months: int
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -584,6 +585,7 @@ def build_joint_design(
         rows=tuple(rows),
         exclusions=tuple(exclusions),
         ar_rows=len(ar_design.rows),
+        lag_months=lag,
     )
 
 
@@ -836,22 +838,25 @@ def build_joint_test_rows(
     *,
     fold: FoldWindow,
     labels: Sequence[float],
-    lag_months: int,
 ) -> JointTestRows:
-    """Both heads' rows for every test origin, with the AR terms ``design`` was built with.
+    """Both heads' rows for every test origin, with the AR terms and lag of ``design``.
 
     A missing required month raises at a test origin with a finite label (D-056). Where
     there is no label either, nothing can be scored at that horizon (DU-004), so the
     origin is recorded and not forecast. ``labels`` is read for finiteness only, here,
     and no value reaches a row. Only missing-observation errors are excluded; errors
-    reporting malformed histories or invalid levels propagate. Differing anchors or
-    no history supplied at all always raise.
+    reporting malformed histories or invalid levels propagate, from the CPI and the
+    component builder alike, though each builder stops at its own first error. Differing
+    anchors or no history supplied at all always raise.
     """
     steps = _check_horizon(design.horizon)
-    lag = _check_lag(lag_months)
+    lag = _check_lag(design.lag_months)
     short_lags, sd_window = parse_ar_feature_names(design.ar_names, steps)
     if len(labels) != len(fold.month_ends):
         raise DecompositionError("labels must have one entry per month end")
+    foreign = sorted(set(design.positions) - set(fold.train_positions))
+    if foreign:
+        raise DecompositionError(f"design positions {foreign} are not in this fold's training rows")
     absent = [
         p for p in fold.test_positions
         if p not in cpi_histories or p not in component_histories
@@ -866,20 +871,26 @@ def build_joint_test_rows(
     exclusions: list[SpreadExclusion] = []
     for position in fold.test_positions:
         origin = fold.month_ends[position]
-        reason = EXCLUSION_INCOMPLETE_HISTORY
+        ar_vector = spread_vector = None
+        missing: list[tuple[str, Exception]] = []
         try:
             ar_vector = build_ar_features(
                 cpi_histories[position], origin=origin, horizon=steps, lag_months=lag,
                 n_short_lags=short_lags, sd_window=sd_window,
             )
-            reason = EXCLUSION_INCOMPLETE_COMPONENT_HISTORY
+        except _IncompleteArHistory as error:
+            missing.append((EXCLUSION_INCOMPLETE_HISTORY, error))
+        try:
             spread_vector = build_spread_features(
                 component_histories[position], origin=origin, horizon=steps, lag_months=lag
             )
-        except (_IncompleteArHistory, _IncompleteComponentHistory) as error:
+        except _IncompleteComponentHistory as error:
+            missing.append((EXCLUSION_INCOMPLETE_COMPONENT_HISTORY, error))
+        if ar_vector is None or spread_vector is None:
+            reason, first = missing[0]
             if np.isfinite(float(labels[position])):
-                raise
-            exclusions.append(SpreadExclusion(position, months[position], reason, str(error)))
+                raise first
+            exclusions.append(SpreadExclusion(position, months[position], reason, str(first)))
             continue
         if spread_vector.anchor != ar_vector.anchor:
             raise DecompositionError(

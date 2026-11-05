@@ -2486,12 +2486,13 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
   the same rows. It raises if the design's labels are not target column 0, or
   if the mask would drop a joint row.
 - `build_joint_test_rows(design, cpi_histories, component_histories, *, fold,
-  labels, lag_months) -> JointTestRows` builds both heads' rows for every test
-  origin, with the AR terms `design` was built with. `JointTestRows` holds
+  labels) -> JointTestRows` builds both heads' rows for every test origin, with
+  the AR terms and lag `design` was built with. `JointTestRows` holds
   `positions`, `ar_matrix`, `spread_matrix` and `exclusions`. A gap raises at an
   origin with a finite label, and is recorded as a `SpreadExclusion` where
-  there is no label either (D-056, DU-004, D-072); differing anchors or an
-  absent history always raise. Forecast one value per entry of `positions`.
+  there is no label either (D-056, DU-004, D-072); differing anchors, an absent
+  history or a design with rows outside `fold.train_positions` always raise.
+  Forecast one value per entry of `positions`.
 - `class DecompHead(nn.Module)`: `nn.Linear(2, 1, bias=False)`. The AR head
   owns the single intercept, and `model.training.param_groups` classifies a
   parameter as a bias by name, so a head with no `bias` parameter decays

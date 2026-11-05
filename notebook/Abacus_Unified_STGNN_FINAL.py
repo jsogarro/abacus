@@ -4679,7 +4679,7 @@ for t425b_h in HORIZONS:
             })
         t425b_test = build_joint_test_rows(
             t425b_joint, t425b_cpi, t425b_components,
-            fold=t425b_fold, labels=t425b_labels, lag_months=T425A_LAG,
+            fold=t425b_fold, labels=t425b_labels,
         )
         assert sorted((*t425b_test.positions, *(e.position for e in t425b_test.exclusions))) == list(
             t425b_fold.test_positions
