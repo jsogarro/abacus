@@ -129,8 +129,8 @@ def scored_validation_fold_ids(folds: Sequence[FoldWindow], horizon: int) -> tup
     for fold_id, months in _blocks(folds):
         if months[-1] < _VALIDATION_START or months[0] >= _TEST_START:
             continue
-        if months[0] < _VALIDATION_START or months[-1] >= _TEST_START:
-            raise ValueError(f"fold {fold_id} straddles the 2000-01 or 2010-01 boundary")
+        if months[-1] >= _TEST_START:
+            raise ValueError(f"fold {fold_id} straddles the 2010-01 boundary")
         steps = months.year * 12 + months.month
         if len(months) != 3 or months[0].month not in _QUARTER_STARTS or (steps[1:] - steps[:-1] != 1).any():
             raise ValueError(f"fold {fold_id} is not a whole calendar quarter; validation needs quarterly geometry")

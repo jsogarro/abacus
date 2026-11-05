@@ -153,14 +153,12 @@ class FoldSelectorTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             test_fold_ids(build_monthly_folds(long, policy, n_folds=None, min_train_months=1))
 
-
     def test_blocks_are_sorted_by_fold_id(self):
         folds = folds_for(1)
         self.assertEqual(scored_validation_fold_ids(folds[::-1], 1), scored_validation_fold_ids(folds, 1))
         self.assertEqual(test_fold_ids(folds[::-1]), tuple(range(40, 104)))
 
     def test_quarter_must_start_in_jan_apr_jul_or_oct(self):
-        self.assertRaises(ValueError, scored_validation_fold_ids, (block_fold(0, (121, 122, 123)),), 1)
         with self.assertRaises(ValueError):
             scored_validation_fold_ids((block_fold(0, (121, 122, 123)),), 1)                          # Feb-Apr 2000
 
