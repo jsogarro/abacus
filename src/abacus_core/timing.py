@@ -15,7 +15,7 @@ from datetime import date, datetime
 import hashlib
 import json
 from numbers import Integral
-from typing import Literal, cast
+from typing import Final, Literal, cast
 
 import pandas as pd
 
@@ -29,6 +29,9 @@ __all__: tuple[str, ...] = (
     "FoldWindow",
     "build_monthly_folds",
     "eligible_label_positions",
+    "VALIDATION_LABEL_BOUND",
+    "ValidationTrim",
+    "scoreable_validation_origins",
 )
 
 type TimingMode = Literal["expanding", "rolling"]
@@ -617,4 +620,107 @@ def eligible_label_positions(
         position
         for position in positions
         if known[position] <= cutoff_timestamp and ends[position] <= cutoff_timestamp
+    )
+
+
+VALIDATION_LABEL_BOUND: Final = "2009-12"
+
+
+@dataclass(frozen=True)
+class ValidationTrim:
+    """PR-3.14's scoreable validation forecasts at one horizon."""
+
+    horizon: int
+    label_bound: pd.Period
+    fold_ids: tuple[int, ...]
+    positions: tuple[int, ...]
+    origins: tuple[pd.Timestamp, ...]
+    last_scored_quarter: pd.Period | None
+    last_label: pd.Period | None
+
+    def __post_init__(self) -> None:
+        if len(self.positions) != len(self.origins):
+            raise TimingError("positions and origins must have one entry per scored forecast")
+        if bool(self.fold_ids) != bool(self.positions):
+            raise TimingError("scored folds and scored origins must be empty together")
+        if bool(self.positions) != (self.last_scored_quarter is not None):
+            raise TimingError("a nonempty trim must name its last scored quarter")
+        if (self.last_scored_quarter is None) != (self.last_label is None):
+            raise TimingError("the last scored quarter and the last label must be set together")
+
+
+def scoreable_validation_origins(
+    folds: Sequence[FoldWindow],
+    horizon: int,
+    *,
+    label_bound: DateLike = VALIDATION_LABEL_BOUND,
+) -> ValidationTrim:
+    """Return PR-3.14's scoreable validation forecasts, trimmed to whole quarters.
+
+    A validation forecast at ``horizon`` is scored only if its label is realised
+    on or before ``label_bound``.  The target at origin ``t`` is the cumulative
+    change from ``t`` to ``t + horizon`` (A-1), so the label month is the origin
+    month plus the horizon.  The trim then drops any calendar quarter that is
+    not scoreable in full, so tuning never scores part of a quarter.
+
+    Fold geometry is untouched.  This reads folds and returns positions; it
+    builds no fold and alters none.  PR-3.5's embargo is not applied at this
+    boundary, because validation and test folds are fitted on separate windows
+    and the trim removes the offending forecasts outright.
+
+    Selection is the bound's work alone, so a sequence may hold validation and
+    test folds together: a fold whose origins all postdate the bound by more
+    than the horizon carries no scoreable forecast and is left out.
+
+    A fold with origins on both sides of the stop is refused.  Amendment 3's
+    quarterly folds are calendar-quarter aligned, which is what makes the
+    quarter trim and the fold boundary the same cut, and a straddling fold means
+    the geometry is not what the trim was registered against.
+    """
+    months = _exact_int(horizon, "horizon")
+    if months <= 0:
+        raise TimingError("horizon must be positive")
+    if isinstance(folds, (str, bytes, bytearray)) or not isinstance(folds, Sequence):
+        raise TimingError("folds must be a sequence of FoldWindow")
+    windows = tuple(folds)
+    if any(not isinstance(window, FoldWindow) for window in windows):
+        raise TimingError("folds must be a sequence of FoldWindow")
+    if len({window.month_ends for window in windows}) > 1:
+        raise TimingError("every fold must index the same month_ends grid")
+    identifiers = [window.fold_id for window in windows]
+    if len(set(identifiers)) != len(identifiers):
+        raise TimingError("fold_ids must be unique")
+    bound = pd.Period(_timestamp(label_bound, "label_bound"), freq="M")
+
+    def scoreable(quarter: pd.Period) -> bool:
+        return cast(pd.Period, pd.Period(quarter.end_time, freq="M") + months) <= bound
+
+    scored: list[tuple[int, int, pd.Timestamp]] = []
+    quarters: set[pd.Period] = set()
+    for window in windows:
+        origins = {position: window.month_ends[position] for position in window.test_positions}
+        kept = {pd.Period(origin, freq="M").asfreq("Q") for origin in origins.values()}
+        keep = {quarter for quarter in kept if scoreable(quarter)}
+        if keep and keep != kept:
+            raise TimingError(
+                f"fold {window.fold_id} has origins on both sides of the {bound} "
+                f"label boundary at horizon {months}"
+            )
+        if not keep:
+            continue
+        quarters |= keep
+        scored.extend((position, window.fold_id, origin) for position, origin in origins.items())
+
+    scored.sort()
+    if len({position for position, _, _ in scored}) != len(scored):
+        raise TimingError("folds must not share a test position")
+    last = max(quarters) if quarters else None
+    return ValidationTrim(
+        horizon=months,
+        label_bound=bound,
+        fold_ids=tuple(sorted({fold_id for _, fold_id, _ in scored})),
+        positions=tuple(position for position, _, _ in scored),
+        origins=tuple(origin for _, _, origin in scored),
+        last_scored_quarter=last,
+        last_label=None if last is None else cast(pd.Period, pd.Period(last.end_time, freq="M") + months),
     )

@@ -1587,7 +1587,7 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 from scipy import stats
-from abacus_core.timing import FoldWindow, TimingPolicy
+from abacus_core.timing import FoldWindow, TimingPolicy, scoreable_validation_origins
 from abacus_core.experiment_contracts import (
     assert_embargo_sufficient,
     assert_purge_matches_horizon,
@@ -1927,6 +1927,23 @@ for t312_h, t312_fold_list in t312_folds.items():
         assert_purge_matches_horizon(t312_fold, t312_h)
         assert_embargo_sufficient(t312_fold, t312_h)
     assert t312_fold_list[103].test_end == pd.Timestamp("2025-12-31")
+
+# ---- PR-3.14: the validation/test boundary trim, ruled on #199 and #201, 2026-10-30
+# A validation forecast at h is scored only if its label is realised on or before
+# 2009-12, trimmed to whole quarters so that no quarter is ever partly scored. The fold
+# geometry is untouched: this records which validation forecasts tuning may score. Task
+# 6a.1.1 does the scoring and PR-18.5's reduced matrix is sized from these counts.
+t312_trim = {t312_h: scoreable_validation_origins(t312_folds[t312_h], t312_h) for t312_h in HORIZONS}
+assert {h: len(t.positions) for h, t in t312_trim.items()} == {1: 117, 3: 117, 6: 114, 12: 108}
+assert {h: len(t.fold_ids) for h, t in t312_trim.items()} == {1: 39, 3: 39, 6: 38, 12: 36}
+assert {h: str(t.last_scored_quarter) for h, t in t312_trim.items()} == {
+    1: "2009Q3", 3: "2009Q3", 6: "2009Q2", 12: "2008Q4"}
+assert {h: str(t.last_label) for h, t in t312_trim.items()} == {
+    1: "2009-10", 3: "2009-12", 6: "2009-12", 12: "2009-12"}
+for t312_h, t312_t in t312_trim.items():
+    assert t312_t.fold_ids == tuple(range(len(t312_t.fold_ids)))        # the stop is a fold boundary
+    assert max(t312_t.origins) < pd.Timestamp("2010-01-01")             # no label comes from test
+print("t312_pr314_trim_ok", {h: (len(t.positions), len(t.fold_ids)) for h, t in t312_trim.items()})
 
 t312_bad_h = 6
 t312_bad_purge = t312_bad_h - 1
