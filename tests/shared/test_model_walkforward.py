@@ -283,7 +283,7 @@ class FitTests(unittest.TestCase):
         detailed = dataclasses.replace(flagged, test_exclusions=(dataclasses.replace(excluded(window, middle), detail="x"),))
         self.assertNotEqual(inputs_digest(flagged), inputs_digest(detailed))
         variants = {
-            "dtype": {k: v.double() for k, v in state.items()},
+            "dtype": {k: v.view(torch.int32) for k, v in state.items()},      # same bytes, another dtype
             "key": {"renamed." + k: v for k, v in state.items()},
             "shape": {**state, "weight": state["weight"].reshape(2, 1)},
         }
