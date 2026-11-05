@@ -24,7 +24,7 @@ from test_model_run_specs import folds_for
 from abacus_core.model import run_specs, walkforward
 from abacus_core.model.run_specs import scored_validation_fold_ids, test_fold_ids
 from abacus_core.model.walkforward import (
-    CASES, FoldInputs, RunSpec, build_fold_inputs, build_joint_fold_inputs, build_joint_fold_inputs_from_histories,
+    CASES, RunSpec, build_fold_inputs, build_joint_fold_inputs, build_joint_fold_inputs_from_histories,
     build_model, enumerate_runs,
     ensemble, fit_one, inputs_digest, run_matrix,
 )
@@ -792,6 +792,8 @@ class JointAdapterTests(unittest.TestCase):
         present = fit(aux="labelled")
         same(fit(aux="labelled", absent_nodes=(1, 2, 3)), fit(aux="masked", absent_nodes=(1, 2, 3)))
         self.assertNotEqual(fit(aux="labelled", absent_nodes=(1, 2, 3)).losses, present.losses)
+        k1 = fit_one(spec("cpi_only", h=6, epochs=3), self.joint(absent_nodes=(1, 2, 3)).data)
+        same(fit(aux="labelled", absent_nodes=(1, 2, 3)), k1)           # nothing but CPI is left to fit
 
         def rewrite_node_2(targets):                                    # node 2 sits in column 2 of the target table
             targets = targets.clone()
