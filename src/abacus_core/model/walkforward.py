@@ -140,6 +140,8 @@ def _check_test_partition(fold: FoldWindow, positions: Sequence[int], exclusions
         raise ValueError("test exclusions must be unique and inside the test block")
     if set(chosen) & set(dropped) or set(chosen) | set(dropped) != set(block):
         raise ValueError("test positions plus declared exclusions must partition the fold's test block")
+    if dropped != sorted(dropped):
+        raise ValueError("test exclusions must be ordered by position")
     for exclusion in exclusions:
         if exclusion.month != fold.month_ends[exclusion.position].to_period("M"):
             raise ValueError(f"exclusion at position {exclusion.position} names the wrong month")
@@ -231,8 +233,10 @@ def build_fold_inputs(
         chosen = list(train_positions)
         if not chosen or chosen != [p for p in train if p in set(chosen)]:
             raise ValueError("train positions must be nonempty, unique, ordered and label-eligible in the training block")
+        if not bool(torch.isfinite(targets.reshape(targets.shape[0], -1)[chosen, 0]).all()):
+            raise ValueError("a selected training row has no finite CPI label")   # D-071: joint rows carry one
         train = chosen
-    exclusions = tuple(test_exclusions)
+    exclusions = tuple(sorted(test_exclusions, key=lambda e: e.position))
     test = list(test_positions) if test_positions is not None else [
         p for p in fold.test_positions if p not in {e.position for e in exclusions}]
     _check_test_partition(fold, test, exclusions)

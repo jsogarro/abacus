@@ -280,7 +280,10 @@ class MembershipTests(unittest.TestCase):
         self.assertTrue(torch.equal(subset.edge_index, full.edge_index))
         self.assertTrue(torch.equal(subset.test.x, full.test.x))
         self.assertFalse(torch.equal(subset.scale.mean, full.scale.mean))
-        self.assertEqual(float(subset.scale.mean[0]), float(inputs(train_positions=chosen).scale.mean[0]))
+        expected = torch.tensor(  # the CPI column of inputs(): same generator, first draws after the features
+            [float(v) for v in full.train.y[4:, 0]], dtype=torch.float64)
+        self.assertAlmostEqual(float(subset.scale.mean[0]), float(expected.mean()), places=6)
+        self.assertTrue(torch.equal(subset.train.y, full.train.y[4:]))
 
     def test_middle_test_exclusion_preserves_origins(self):
         window = fold(h=1, test=4)
@@ -310,8 +313,9 @@ class MembershipTests(unittest.TestCase):
             "test outside block": dict(test_positions=[test[0], test[1], test[2] + 1]),
             "undeclared drop": dict(test_positions=kept),
             "empty test": dict(test_positions=[], test_exclusions=tuple(excluded(window, p) for p in test)),
-            "overlap": dict(test_exclusions=(excluded(window, test[0]),)),
+            "overlap": dict(test_positions=test, nan_cpi=(test[0],), test_exclusions=(excluded(window, test[0]),)),
             "labelled exclusion": dict(test_positions=kept, test_exclusions=(excluded(window, middle),)),
+            "unlabelled train row": dict(train_positions=[0, 1, 2], nan_cpi=(1,)),
             "wrong month": dict(test_positions=kept, nan_cpi=(middle,), test_exclusions=(
                 SpreadExclusion(position=middle, month=window.month_ends[middle].to_period("M") + 1, reason="r"),)),
             "duplicate exclusion": dict(test_positions=kept, nan_cpi=(middle,), test_exclusions=(
@@ -321,6 +325,45 @@ class MembershipTests(unittest.TestCase):
         for name, change in bad.items():
             with self.subTest(name), self.assertRaises(ValueError):
                 inputs(**change)
+
+    def test_exclusion_finiteness_reads_the_cpi_column_only(self):   # K > 1
+        window = fold(h=1)
+        middle = window.test_positions[1]
+        kept = [p for p in window.test_positions if p != middle]
+        data = inputs(aux="labelled", nan_cpi=(middle,), test_positions=kept,
+                      test_exclusions=(excluded(window, middle),))     # auxiliaries finite there, CPI not
+        self.assertEqual(data.test.origin.tolist(), kept)
+        with self.assertRaises(ValueError):
+            inputs(aux="labelled", test_positions=kept, test_exclusions=(excluded(window, middle),))
+        with self.assertRaises(ValueError):
+            inputs(aux="masked", test_positions=kept, test_exclusions=(excluded(window, middle),))
+
+    def test_exclusions_are_stored_in_position_order(self):
+        window = fold(h=1)
+        a, b = window.test_positions[0], window.test_positions[2]
+        data = inputs(nan_cpi=(a, b), test_positions=[window.test_positions[1]],
+                      test_exclusions=(excluded(window, b), excluded(window, a)))
+        self.assertEqual([e.position for e in data.test_exclusions], [a, b])
+        with self.assertRaises(ValueError):
+            dataclasses.replace(data, test_exclusions=data.test_exclusions[::-1])
+
+    def test_prediction_count_is_checked(self):
+        real = build_model
+
+        def short(spec, data):
+            model = real(spec, data)
+            forward = model.forward
+
+            def drop_when_scoring(*args, **kwargs):
+                out = forward(*args, **kwargs)
+                return out if model.training else out._replace(pred=out.pred[:-1])
+
+            model.forward = drop_when_scoring
+            return model
+
+        with mock.patch("abacus_core.model.walkforward.build_model", short), \
+                self.assertRaisesRegex(RuntimeError, "number of predictions"):
+            fit_one(spec(epochs=1), inputs())
 
     def test_structural_check_without_labels(self):                   # __post_init__ sees positions, not labels
         window = fold(h=1)
