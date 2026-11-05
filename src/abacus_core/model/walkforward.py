@@ -37,9 +37,10 @@ from torch.utils.data import DataLoader
 from abacus_core.experiment_contracts import Forecast, last_label_eligible_origin
 from abacus_core.model.dataset import Sample, WindowDataset
 from abacus_core.model.decoder import STGNN, MLPDecoder
-from abacus_core.model.ar_skip import ArHead
+from abacus_core.model.ar_skip import ArHead, build_ar_design
 from abacus_core.model.decomposition import (
-    DecompHead, JointDesign, JointFitReport, JointTestRows, SpreadExclusion, fit_fold_heads, linear_terms as joint_linear_terms,
+    DecompHead, JointDesign, JointFitReport, JointTestRows, SpreadExclusion, build_joint_design, build_joint_test_rows,
+    fit_fold_heads, linear_terms as joint_linear_terms,
 )
 from abacus_core.model.loss import TargetScale, fit_target_scale, label_mask, supervised_loss
 from abacus_core.model.rgat import RGATStack
@@ -267,6 +268,39 @@ def build_joint_fold_inputs(
         make_head=lambda: copy.deepcopy(template), head_features=grid, scale=scale,
     )
     return replace(inputs, head_report=report)
+
+
+def build_joint_fold_inputs_from_histories(
+    fold: FoldWindow,
+    horizon: int,
+    panels: Mapping[int, PanelTensor],
+    targets: Tensor,
+    target_nodes: Sequence[int],
+    edge_index: Tensor,
+    edge_type: Tensor,
+    *,
+    cpi_histories: Mapping[int, pd.Series[float]],
+    component_histories: Mapping[int, Mapping[str, pd.Series[float]]],
+    labels: Sequence[float],
+    label_known_at: Sequence[pd.Timestamp],
+    lag_months: int,
+    arm: str = "arm1",
+) -> FoldInputs:
+    """The AR design, joint design and test rows for one (fold, horizon), then ``build_joint_fold_inputs``.
+
+    The three builders and the adapter take this call's one ``horizon`` and one ``lag_months``, so a
+    design and test rows for different horizons or lags cannot be paired. ``labels`` and
+    ``label_known_at`` are that horizon's CPI target table.
+    """
+    ar_design = build_ar_design(
+        cpi_histories, fold=fold, horizon=horizon, labels=labels, label_known_at=label_known_at,
+        lag_months=lag_months)
+    design = build_joint_design(ar_design, component_histories, lag_months=lag_months)
+    test_rows = build_joint_test_rows(
+        design, cpi_histories, component_histories, fold=fold, labels=labels, lag_months=lag_months)
+    return build_joint_fold_inputs(
+        fold, horizon, panels, targets, target_nodes, edge_index, edge_type,
+        design=design, test_rows=test_rows, arm=arm)
 
 
 def inputs_digest(inputs: FoldInputs, *, initial_head_state: Mapping[str, Tensor] | None = None) -> str:

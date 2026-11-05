@@ -24,7 +24,8 @@ from test_model_run_specs import folds_for
 from abacus_core.model import run_specs, walkforward
 from abacus_core.model.run_specs import scored_validation_fold_ids, test_fold_ids
 from abacus_core.model.walkforward import (
-    CASES, FoldInputs, RunSpec, build_fold_inputs, build_joint_fold_inputs, build_model, enumerate_runs,
+    CASES, FoldInputs, RunSpec, build_fold_inputs, build_joint_fold_inputs, build_joint_fold_inputs_from_histories,
+    build_model, enumerate_runs,
     ensemble, fit_one, inputs_digest, run_matrix,
 )
 from abacus_core.seeding import SEEDS
@@ -566,6 +567,24 @@ class JointAdapterTests(unittest.TestCase):
         data = build_joint_fold_inputs(
             parts.fold, horizon or parts.horizon, panels, targets, nodes, *EDGES, design=design, test_rows=rows)
         return SimpleNamespace(parts=parts, design=design, rows=rows, data=data, targets=targets, panels=panels)
+
+    def test_history_adapter_builds_the_same_inputs_from_one_fold_and_horizon(self):
+        case = self.joint()
+        parts = case.parts
+        data = build_joint_fold_inputs_from_histories(
+            parts.fold, parts.horizon, case.panels, case.targets, (0,), *EDGES,
+            cpi_histories=parts.cpi_histories, component_histories=parts.component_histories,
+            labels=parts.labels, label_known_at=[pd.Timestamp("1989-01-01")] * len(parts.labels), lag_months=1)
+        self.assertEqual(data.horizon, parts.horizon)
+        self.assertEqual(data.train.origin.tolist(), list(case.design.positions))
+        self.assertEqual(data.test.origin.tolist(), list(case.rows.positions))
+        self.assertTrue(torch.equal(data.head_train, case.data.head_train))
+        self.assertTrue(torch.equal(data.head_test, case.data.head_test))
+        self.assertTrue(torch.equal(data.scale.mean, case.data.scale.mean))
+        self.assertIsNotNone(data.head_report)
+        self.assertEqual(
+            [n for n in inspect.signature(build_joint_fold_inputs_from_histories).parameters if "horizon" in n],
+            ["horizon"])                      # one horizon argument, so design and rows cannot disagree
 
     def test_scale_and_step_zero_prediction_are_the_joint_ols_contract(self):
         case = self.joint()

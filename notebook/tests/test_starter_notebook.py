@@ -337,5 +337,101 @@ class RunMatrixCellTest(unittest.TestCase):
         self.assertEqual(list(matrix), sorted(matrix))
 
 
+SMOKE_CELL_ID, EXE_CELL_ID = "t6a2-run", "t6a-exe-run"
+HELPER = "build_joint_fold_inputs_from_histories"
+HEADLESS_AND_DESIGN_BUILDERS = {
+    "build_fold_inputs", "build_ar_design", "build_joint_design", "build_joint_test_rows", "build_joint_fold_inputs",
+}
+
+
+def cell_source(cell_id):
+    import json
+
+    cells = {cell.get("id"): cell for cell in json.loads(NOTEBOOK.read_text())["cells"]}
+    return "".join(cells[cell_id]["source"])
+
+
+def called_names(source):
+    import ast
+
+    return {node.func.id for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+
+
+def run_exe_cell(environment, namespace=None):
+    import os
+    from unittest import mock
+
+    namespace = {"t6a_matrix": (), "t6a_validation_matrix": None, **(namespace or {})}
+    with mock.patch.dict(os.environ, environment, clear=True), contextlib.redirect_stdout(io.StringIO()) as printed:
+        exec(compile(cell_source(EXE_CELL_ID), EXE_CELL_ID, "exec"), namespace)
+    return printed.getvalue()
+
+
+class JointExecutionCellsTest(unittest.TestCase):
+    def test_both_cells_build_inputs_through_the_one_fold_and_horizon_helper(self):
+        for cell_id, pair in ((SMOKE_CELL_ID, ("t423_fold", "T423_H")), (EXE_CELL_ID, ("fold", "h"))):
+            with self.subTest(cell=cell_id):
+                import ast
+
+                source = cell_source(cell_id)
+                self.assertIn(HELPER, called_names(source))
+                self.assertEqual(called_names(source) & HEADLESS_AND_DESIGN_BUILDERS, set())
+                calls = [n for n in ast.walk(ast.parse(source))
+                         if isinstance(n, ast.Call) and getattr(n.func, "id", "") == HELPER]
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(tuple(arg.id for arg in calls[0].args[:2]), pair)   # one fold, one horizon, by construction
+                lag = {kw.value.id for kw in calls[0].keywords if kw.arg == "lag_months"}
+                self.assertEqual(lag, {"T425A_LAG"})                                  # one lag constant
+
+    def test_every_called_dependency_is_imported_in_its_own_cell(self):
+        import ast
+
+        for cell_id in (SMOKE_CELL_ID, EXE_CELL_ID):
+            with self.subTest(cell=cell_id):
+                tree = ast.parse(cell_source(cell_id))
+                imported = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
+                needed = called_names(cell_source(cell_id)) & {
+                    HELPER, "ensemble", "fit_one", "run_matrix", "map_forked", "RunSpec"}
+                self.assertLessEqual(needed, imported)
+
+    def test_oos_selection_comes_from_the_specs_and_counts_from_retained_positions(self):
+        exe, smoke = cell_source(EXE_CELL_ID), cell_source(SMOKE_CELL_ID)
+        for source in (exe, smoke):
+            self.assertNotIn("range(len(", source)
+            self.assertNotIn(".test_origins", source)
+        self.assertIn("t312_folds[h][fold_id]", exe)
+        self.assertIn("t6a_retained", exe)
+        self.assertIn("t6a_inputs.test.origin", smoke)
+
+    def test_smoke_reports_the_rank_of_each_joint_start(self):
+        smoke = cell_source(SMOKE_CELL_ID)
+        self.assertIn("head_report.rank < ", smoke)
+        self.assertIn("RANK-DEFICIENT", smoke)
+
+    def test_full_execution_is_off_by_default(self):
+        printed = run_exe_cell({})
+        self.assertIn("skipped", printed)
+        self.assertIn("skipped", run_exe_cell({"ABACUS_6A_PERIOD": "validation"}))
+
+    def test_unknown_period_raises(self):
+        with self.assertRaisesRegex(ValueError, "ABACUS_6A_PERIOD"):
+            run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "oos"})
+
+    def test_validation_without_the_201_matrix_raises_and_names_it(self):
+        with self.assertRaisesRegex(RuntimeError, "#201"):
+            run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation"})
+
+    def test_a_validation_matrix_alone_is_not_approval(self):
+        with self.assertRaisesRegex(RuntimeError, "approved selection"):
+            run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation"},
+                         {"t6a_validation_matrix": ("candidate",)})
+
+    def test_the_static_check_rejects_a_restored_headless_builder(self):
+        restored = "t6a_inputs = build_fold_inputs(fold, h, panels, targets, (0,), ei, et)"
+        self.assertIn("build_fold_inputs", called_names(restored) & HEADLESS_AND_DESIGN_BUILDERS)
+        self.assertIn("range(len(", "for i in range(len(folds)):")
+
+
 if __name__ == "__main__":
     unittest.main()
