@@ -7,9 +7,10 @@ whole explicit term in
 
 This module owns the Task 4.2.5a half: the two spread columns, the joint OLS
 initialisation of both linear heads, and the trainable head that carries the
-spread weights. The AR columns, their feature builder and their head come from
-``model.ar_skip`` unchanged. The skip concatenation lives in ``model.decoder``
-and the optimizer groups in ``model.training``.
+spread weights, plus the per-fold wiring: :func:`fit_fold_heads` and
+:func:`build_joint_test_rows`. The AR columns, their feature builder and their
+head come from ``model.ar_skip`` unchanged. The skip concatenation lives in
+``model.ar_skip`` and the optimizer groups in ``model.training``.
 
 TWO COLUMNS, NOT THREE (DU-006)
     The literal three-component design is near-collinear with the AR head's
@@ -67,8 +68,11 @@ import torch
 from torch import Tensor, nn
 
 from abacus_core.model.ar_skip import (
-    ANNUALISATION, AR_HORIZONS, ArDesign, ArHead, parse_ar_feature_names,
+    ANNUALISATION, AR_HORIZONS, EXCLUSION_INCOMPLETE_HISTORY, ArDesign, ArHead,
+    _IncompleteArHistory, build_ar_features, parse_ar_feature_names,
 )
+from abacus_core.model.loss import TargetScale, fit_target_scale
+from abacus_core.timing import FoldWindow
 
 __all__ = (
     "CORE_NODE",
@@ -89,6 +93,7 @@ __all__ = (
     "JointDesignRow",
     "JointDesign",
     "JointFitReport",
+    "JointTestRows",
     "RecombinationDiagnostic",
     "DecompHead",
     "spread_window",
@@ -99,7 +104,9 @@ __all__ = (
     "build_spread_features",
     "build_spread_matrix",
     "build_joint_design",
+    "build_joint_test_rows",
     "fit_joint_heads",
+    "fit_fold_heads",
     "linear_terms",
     "recombination_diagnostic",
 )
@@ -131,6 +138,10 @@ _SPREAD_RE = re.compile(r"spread_(energy|food)_w(\d+)\Z")
 
 class DecompositionError(ValueError):
     """Raised when a spread row, joint design or joint fit cannot be built."""
+
+
+class _IncompleteComponentHistory(DecompositionError):
+    """Required monthly observations are absent from otherwise usable component histories."""
 
 
 def _check_horizon(horizon: object) -> int:
@@ -294,7 +305,7 @@ def build_spread_features(
         present = index[~np.isnan(values) & (index <= cutoff)]
         admissible = present if admissible is None else admissible.intersection(present)
     if admissible is None or len(admissible) == 0:
-        raise DecompositionError(
+        raise _IncompleteComponentHistory(
             f"origin {asof.date()}: no reference month at or before {cutoff} is published "
             f"for all of {list(COMPONENT_NODES)}"
         )
@@ -306,7 +317,7 @@ def build_spread_features(
         levels = history.reindex(pd.PeriodIndex(months, freq="M")).to_numpy(dtype=np.float64)
         gaps = [str(month) for month, value in zip(months, levels.tolist()) if pd.isna(value)]
         if gaps:
-            raise DecompositionError(
+            raise _IncompleteComponentHistory(
                 f"origin {asof.date()}: {series} history for anchor {anchor} is missing {gaps}"
             )
         if not bool(np.isfinite(levels).all()) or bool((levels <= 0.0).any()):
@@ -778,6 +789,112 @@ def fit_joint_heads(
         ar_rows_dropped=design.ar_rows_dropped,
     )
     return ar_head, decomp_head, report
+
+
+def fit_fold_heads(
+    design: JointDesign, targets: Tensor, fit_mask: Tensor
+) -> tuple[ArHead, DecompHead, JointFitReport, TargetScale]:
+    """The fold's fit membership: the target scale and both heads on ``design.positions``.
+
+    D-061 puts the joint OLS on the same rows and mask as the target scale, and D-060
+    takes EX-09's excluded origins out of the whole model, so the caller trains on these
+    rows too. ``targets`` is ``[months]`` or ``[months, K]`` on the month grid, CPI first;
+    ``fit_mask`` is D-052's mask, shaped like it. The scale is fitted first because its
+    mean is the ``target_mean`` the decoder adds back. Raises if the design's labels are
+    not target column 0, or if D-052's mask would drop a row the OLS uses, since the two
+    fits would then differ.
+    """
+    rows = list(design.positions)
+    scale = fit_target_scale(targets, rows, fit_mask)
+    column = targets.reshape(targets.shape[0], -1)[rows, 0]
+    if not torch.equal(column, torch.from_numpy(design.labels).to(column)):
+        raise DecompositionError("the design's labels are not target column 0 at its own rows")
+    admitted = fit_mask.reshape(targets.shape[0], -1)[rows, 0].tolist()
+    masked = [row for row, kept in zip(rows, admitted) if not kept]
+    if masked:
+        raise DecompositionError(
+            f"positions {masked} are in the joint fit but masked for the target scale"
+        )
+    ar_head, decomp_head, report = fit_joint_heads(design, target_mean=float(scale.mean[0]))
+    return ar_head, decomp_head, report, scale
+
+
+@dataclass(frozen=True)
+class JointTestRows:
+    """A fold's forecast-facing rows, and the test origins recorded instead of forecast."""
+
+    positions: tuple[int, ...]
+    ar_matrix: NDArray[np.float64]
+    spread_matrix: NDArray[np.float64]
+    exclusions: tuple[SpreadExclusion, ...]
+
+
+def build_joint_test_rows(
+    design: JointDesign,
+    cpi_histories: Mapping[int, pd.Series[float]],
+    component_histories: Mapping[int, Mapping[str, pd.Series[float]]],
+    *,
+    fold: FoldWindow,
+    labels: Sequence[float],
+    lag_months: int,
+) -> JointTestRows:
+    """Both heads' rows for every test origin, with the AR terms ``design`` was built with.
+
+    A missing required month raises at a test origin with a finite label (D-056). Where
+    there is no label either, nothing can be scored at that horizon (DU-004), so the
+    origin is recorded and not forecast. ``labels`` is read for finiteness only, here,
+    and no value reaches a row. Only missing-observation errors are excluded; errors
+    reporting malformed histories or invalid levels propagate. Differing anchors or
+    no history supplied at all always raise.
+    """
+    steps = _check_horizon(design.horizon)
+    lag = _check_lag(lag_months)
+    short_lags, sd_window = parse_ar_feature_names(design.ar_names, steps)
+    if len(labels) != len(fold.month_ends):
+        raise DecompositionError("labels must have one entry per month end")
+    absent = [
+        p for p in fold.test_positions
+        if p not in cpi_histories or p not in component_histories
+        or any(node not in component_histories[p] for node in COMPONENT_NODES)
+    ]
+    if absent:
+        raise DecompositionError(f"test positions {absent} have no history")
+    months = pd.PeriodIndex(fold.month_ends, freq="M")
+    positions: list[int] = []
+    ar_rows: list[NDArray[np.float64]] = []
+    spread_rows: list[NDArray[np.float64]] = []
+    exclusions: list[SpreadExclusion] = []
+    for position in fold.test_positions:
+        origin = fold.month_ends[position]
+        reason = EXCLUSION_INCOMPLETE_HISTORY
+        try:
+            ar_vector = build_ar_features(
+                cpi_histories[position], origin=origin, horizon=steps, lag_months=lag,
+                n_short_lags=short_lags, sd_window=sd_window,
+            )
+            reason = EXCLUSION_INCOMPLETE_COMPONENT_HISTORY
+            spread_vector = build_spread_features(
+                component_histories[position], origin=origin, horizon=steps, lag_months=lag
+            )
+        except (_IncompleteArHistory, _IncompleteComponentHistory) as error:
+            if np.isfinite(float(labels[position])):
+                raise
+            exclusions.append(SpreadExclusion(position, months[position], reason, str(error)))
+            continue
+        if spread_vector.anchor != ar_vector.anchor:
+            raise DecompositionError(
+                f"origin {origin.date()}: components anchor {spread_vector.anchor}, "
+                f"AR anchor {ar_vector.anchor}"
+            )
+        positions.append(position)
+        ar_rows.append(ar_vector.values)
+        spread_rows.append(spread_vector.values)
+    return JointTestRows(
+        positions=tuple(positions),
+        ar_matrix=np.array(ar_rows, dtype=np.float64).reshape(-1, len(design.ar_names)),
+        spread_matrix=np.array(spread_rows, dtype=np.float64).reshape(-1, len(design.spread_names)),
+        exclusions=tuple(exclusions),
+    )
 
 
 def _copy_row(parameter: nn.Parameter, values: NDArray[np.float64]) -> None:

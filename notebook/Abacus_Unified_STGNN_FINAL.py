@@ -4063,8 +4063,9 @@ print("   the same origin set is owed to every model; Task 6b implements and enf
 # the training-window mean (D-061). The loss is the masked multi-output loss (D-062). Here K = 1,
 # the CPI-only case, because auxiliary labels are not yet defined (D-063). Every CPI label is present
 # on this fold, so Invariant 4 is checked by switching off every seventh label in a copy of the mask.
-# No model is fitted (D-047); fitting starts at 6a with D-064's defaults. The AR head (4.2.4a,
-# previous section) is not wired into `linear_terms` yet, so this prediction carries no meaning.
+# No model is fitted (D-047); fitting starts at 6a with D-064's defaults. This cell checks the
+# plumbing without `linear_terms`, so this prediction carries no meaning; the heads are attached in
+# 4.2.5a's section and their fit rows are audited in 4.2.5b's.
 
 # In[ ]:
 
@@ -4107,7 +4108,7 @@ print("4.2.5-4.3.2 on fold", T423_FOLD_ID, "at h =", T423_H, ": CPI labels", int
 # ## Phase 4 · Step 4.2 · Task 4.2.5a — CPI decomposition head (Food and Energy spreads on Core)
 # 
 # Two more columns on the linear part of the forecast: the trailing W-month change of Energy
-# minus Core and of Food minus Core, with W = 1, 3, 6, 6 at h = 1, 3, 6, 12, matching a term the
+# minus Core and of Food minus Core, with W = 1, 3, 6, 12 at h = 1, 3, 6, 12, matching a term the
 # AR head already carries (DU-006). Both heads are fitted in one OLS with a single intercept,
 # which the AR head owns, so at step 0 the forecast is exactly the uncentred joint OLS fit and
 # g = 0 still nests the linear benchmark (D-061).
@@ -4132,8 +4133,8 @@ print("4.2.5-4.3.2 on fold", T423_FOLD_ID, "at h =", T423_H, ": CPI labels", int
 # 4.2.5a-defs decomposition head integration
 from abacus_core.model.decomposition import (
     COMPONENT_NODES, CORE_NODE, ENERGY_NODE, FOOD_NODE,
-    DecompHead, DecompositionError, build_joint_design, build_spread_features,
-    build_spread_matrix, fit_joint_heads, linear_terms, matching_ar_term,
+    DecompHead, DecompositionError, build_joint_design, build_joint_test_rows, build_spread_features,
+    build_spread_matrix, fit_fold_heads, fit_joint_heads, linear_terms, matching_ar_term,
     recombination_diagnostic, spread_feature_names, spread_window, SpreadOrigin,
 )
 
@@ -4412,16 +4413,22 @@ for t425a_fit_row in t425a_design.rows:
     assert t425a_fit_row.label == t425a_by_position[t425a_fit_row.position].label
     assert t425a_fit_row.anchor == t425a_by_position[t425a_fit_row.position].anchor
 
-t425a_ar_head, t425a_head, t425a_report = fit_joint_heads(
-    t425a_design, target_mean=float(t425_scale.mean[0])
+# Fit membership: the target scale and both heads on the joint rows and D-052's mask (D-060, D-061).
+t425a_fit_mask = torch.zeros_like(t423_targets, dtype=torch.bool)
+t425a_fit_mask[t424a_train_origins] = label_mask(
+    t424a_train_batch.y_mask.reshape(-1, 1), t424a_train_batch.node_present, (t424a_cpi,)
+)[:, 0]
+t425a_ar_head, t425a_head, t425a_report, t425a_scale = fit_fold_heads(
+    t425a_design, t423_targets, t425a_fit_mask
 )
+assert t425a_report.positions == t425a_design.positions
 torch.manual_seed(T425A_SEED)
 t425a_model = STGNN(
     CausalTCN(in_features=len(FEATURE_NAMES), horizon=T425A_H),
     RGATStack(hidden=HIDDEN_WIDTH),
     MLPDecoder(HIDDEN_WIDTH),
     (t424a_cpi,),
-    t425_scale,
+    t425a_scale,
 )
 t425a_graph = EDGE_INDEX[EdgeKey("arm1", T425A_H, T425A_FOLD_ID, len(t312_nodes))]
 t425a_eligible = [
@@ -4596,6 +4603,103 @@ assert int(t425a_h6["ar_rows_dropped"].iloc[0]) == t425a_design.ar_rows_dropped
 assert int(t425a_h6["ar_rows"].iloc[0]) == len(t424a_design.rows)
 print("\nwhat the spread half costs the AR fit on fold 0 (metadata only, NOT a forecast run):")
 print(t425a_cost_frame.to_string(index=False))
+
+
+# ## Phase 4 · Step 4.2 · Task 4.2.5b — Fit membership and EX-09 on every fold and horizon
+# 
+# The whole model trains on the origins where both linear heads are complete: the target scale and
+# the joint OLS read those rows and D-052's mask, and the loss runs over them (D-060, D-061, D-071).
+# The node scaler and the Granger edges stay on the fold's training positions, and the fold itself
+# is not modified. A test origin with no complete row raises if it has a finite label; with no label
+# either it is recorded and not forecast (D-072). `STGNN` reads its skip from `ar_skip.skip_concat`,
+# of which `skip_features` is the CPI slice (D-073).
+# 
+# This section audits row counts on every fold. It fits the joint OLS, which has no seed, and nothing
+# else; nothing is scored. CPI's presence for D-052's mask is read from its as-of levels here, since
+# a panel for every origin is 6a's cost; the real mask is used on fold 0 in 4.2.5a's section.
+# 
+
+# In[ ]:
+
+
+# 4.2.5b-run fit membership and EX-09 on every fold and horizon: row counts only, nothing scored
+from abacus_core.model.ar_skip import EXCLUSION_INCOMPLETE_HISTORY, LEVELS_REQUIRED
+from abacus_core.model.tcn import DILATIONS_BY_HORIZON, KERNEL_SIZE, receptive_field
+
+# An origin is dropped exactly when its thirteen levels would start before the grid does.
+T425B_FIRST_COMPLETE = LEVELS_REQUIRED - 1 + T425A_LAG
+assert T425B_FIRST_COMPLETE == 13
+
+# ---- one as-of history per grid position, built once (D-044)
+t425b_grid = t312_folds[T423_H][0].month_ends
+t425b_cpi, t425b_components = {}, {}
+for t425b_p, t425b_origin in enumerate(t425b_grid):
+    if t425b_origin not in t425a_cpi_cache:
+        t425a_cpi_cache[t425b_origin] = t424a_cpi_history(t425b_origin, T424A_CPI_ONLY)[0]
+    if t425b_origin not in t425a_grid_cache:
+        t425a_grid_cache[t425b_origin] = t425a_component_history(t425b_origin)
+    t425b_cpi[t425b_p] = t425a_cpi_cache[t425b_origin]
+    t425b_components[t425b_p] = t425a_grid_cache[t425b_origin][0]
+
+t425b_months = pd.PeriodIndex(t425b_grid, freq="M")
+t425b_affected, t425b_recorded, t425b_ranks, t425b_fits = [], [], {}, 0
+for t425b_h in HORIZONS:
+    t425b_frame = cpi_pi_target_frames[t425b_h]
+    t425b_labels = t425b_frame["target_value"].to_numpy(dtype=float)
+    t425b_targets = torch.tensor(t425b_labels)
+    t425b_lookback = receptive_field(KERNEL_SIZE, DILATIONS_BY_HORIZON[t425b_h])
+    t425b_mask = torch.tensor([
+        bool(t425b_cpi[p].loc[t425b_months[p] - t425b_lookback + 1:t425b_months[p]].notna().any())
+        for p in range(len(t425b_grid))
+    ]) & torch.isfinite(t425b_targets)
+    for t425b_fold in t312_folds[t425b_h]:
+        t425b_ar = build_ar_design(
+            t425b_cpi, fold=t425b_fold, horizon=t425b_h, labels=t425b_labels,
+            label_known_at=pd.DatetimeIndex(t425b_frame["target_known_at"]), lag_months=T425A_LAG,
+        )
+        t425b_joint = build_joint_design(t425b_ar, t425b_components, lag_months=T425A_LAG)
+        t425b_train = list(t425b_fold.train_positions)
+        assert t425b_joint.exclusions == ()                        # the spread half costs no row
+        assert {e.reason for e in t425b_ar.exclusions} <= {EXCLUSION_INCOMPLETE_HISTORY}
+        assert set(t425b_train) - set(t425b_joint.positions) == {
+            p for p in t425b_train if p < T425B_FIRST_COMPLETE
+        }
+        _, _, t425b_report, t425b_scale = fit_fold_heads(t425b_joint, t425b_targets, t425b_mask)
+        t425b_fits += 1
+        t425b_ranks.setdefault(t425b_h, set()).add((t425b_report.rank, t425b_report.n_parameters))
+        if len(t425b_joint.positions) < len(t425b_train):
+            t425b_affected.append({
+                "h": t425b_h,
+                "fold": t425b_fold.fold_id,
+                "train_positions": len(t425b_train),
+                "fit_rows": len(t425b_joint.positions),
+                "excluded": t425b_ar.exclusion_reasons()[EXCLUSION_INCOMPLETE_HISTORY],
+                "target_mean": round(float(t425b_scale.mean[0]), 3),
+                "target_sd": round(float(t425b_scale.scale[0]), 3),
+            })
+        t425b_test = build_joint_test_rows(
+            t425b_joint, t425b_cpi, t425b_components,
+            fold=t425b_fold, labels=t425b_labels, lag_months=T425A_LAG,
+        )
+        assert sorted((*t425b_test.positions, *(e.position for e in t425b_test.exclusions))) == list(
+            t425b_fold.test_positions
+        )
+        for t425b_exclusion in t425b_test.exclusions:
+            assert not np.isfinite(t425b_labels[t425b_exclusion.position])
+            t425b_recorded.append((t425b_h, t425b_fold.fold_id, str(t425b_exclusion.month), t425b_exclusion.reason))
+
+# DU-004: the only test origin not forecast is 2025-12, once per horizon, in the last fold.
+assert [(h, month, reason) for h, _, month, reason in t425b_recorded] == [
+    (h, "2025-12", EXCLUSION_INCOMPLETE_HISTORY) for h in HORIZONS
+]
+assert all(fold == t312_folds[h][-1].fold_id for h, fold, _, _ in t425b_recorded)
+assert t425b_affected and all(row["excluded"] > 0 for row in t425b_affected)
+print("4.2.5b fit membership on", t425b_fits, "fold and horizon pairs: dropped exactly when position <",
+      T425B_FIRST_COMPLETE)
+print(pd.DataFrame(t425b_affected).to_string(index=False))
+print("rank, parameters per horizon:", {h: sorted(values) for h, values in t425b_ranks.items()})
+print("test origins recorded and not forecast:", t425b_recorded)
+print("row counts and training statistics only, on each fold's training rows; nothing is scored")
 
 
 # ## Phase 5 · Tasks 5.1.1 and 5.2.1 — The mandatory SARIMA and full-pool XGBoost CPI benchmarks

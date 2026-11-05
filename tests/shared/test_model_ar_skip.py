@@ -1007,6 +1007,38 @@ class SkipAndCompositionTests(unittest.TestCase):
         with self.assertRaises(ArSkipError):
             cpi_position(("predictor_a", "predictor_a"))
 
+    def test_skip_features_is_the_cpi_slice_of_the_all_node_concat(self):
+        h0, h2 = torch.randn(2, 4, len(self.nodes), 8), torch.randn(2, 4, len(self.nodes), 8)
+        index = cpi_position(self.nodes)
+        for origin in (None, 3):
+            with self.subTest(origin=origin):
+                joined = ar_skip.skip_concat(h0, h2, origin=origin)
+                self.assertTrue(torch.equal(
+                    skip_features(h0, h2, node_ids=self.nodes, origin=origin), joined[..., index, :]
+                ))
+        self.assertEqual(tuple(ar_skip.skip_concat(h0, h2).shape), (2, 4, len(self.nodes), 16))
+        self.assertEqual(tuple(ar_skip.skip_concat(h0, h2, origin=3).shape), (2, len(self.nodes), 16))
+        self.assertTrue(torch.equal(ar_skip.skip_concat(h0, h2, origin=3)[..., :8], h0[:, 3]))   # h0 first
+
+    def test_skip_concat_refuses_what_skip_features_refuses(self):
+        good = torch.randn(2, 4, 3, 8)
+        cases = {
+            "not a tensor": (good.numpy(), good, None),
+            "wrong rank": (good, good[0], None),
+            "different shapes": (good, torch.randn(2, 4, 3, 9), None),
+            "different dtypes": (good.to(torch.float64), good, None),
+            "origin outside": (good, good, 4),
+            "origin not an int": (good, good, 1.0),
+        }
+        for label, (h0, h2, origin) in cases.items():
+            with self.subTest(case=label), self.assertRaises(ArSkipError):
+                ar_skip.skip_concat(h0, h2, origin=origin)
+
+    def test_skip_features_refuses_two_tensors_with_the_wrong_node_count(self):
+        wrong = torch.randn(2, 4, len(self.nodes) + 1, 8)
+        with self.assertRaisesRegex(ArSkipError, "were named"):
+            skip_features(wrong, wrong, node_ids=self.nodes)
+
     def test_mismatched_or_invalid_shapes_are_refused(self):
         good = torch.randn(2, 4, len(self.nodes), 8)
         cases = {
