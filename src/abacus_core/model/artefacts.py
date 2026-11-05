@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 import numpy as np
+import pandas as pd
 from numpy.typing import NDArray
 
 from abacus_core.experiment_contracts import ExperimentRun
@@ -104,7 +105,7 @@ def write_fit(
         "model_id": result.forecasts[0].model_id if result.forecasts else None,
         "forecasts": [{"origin": f.origin.isoformat(), "target_date": f.target_date.isoformat(), "value": f.value}
                       for f in result.forecasts],
-        "exclusions": [{"position": e.position, "month": str(e.month), "reason": e.reason, "detail": e.detail}
+        "exclusions": [{"position": int(e.position), "month": str(e.month), "reason": e.reason, "detail": e.detail}
                        for e in result.test_exclusions],
         "losses": list(result.losses),
         "node_ids": list(result.node_ids),
@@ -131,10 +132,36 @@ def read_fit(path: Path) -> PersistedFit:
                 f"seed{identity['seed']}")
     if path.resolve().parts[-5:] != expected or (manifest.arm, manifest.seed) != (identity["arm"], identity["seed"]):
         raise ValueError(f"{path}: the fit does not match its directory {'/'.join(expected)}")
-    record.setdefault("exclusions", [])                               # records written before the field read as none
+    record["exclusions"] = _checked_exclusions(path, record)
     with np.load(path / OUTPUTS, allow_pickle=False) as stored:
         arrays: dict[str, NDArray[np.generic]] = {name: stored[name] for name in stored.files}
     return PersistedFit(manifest, record, arrays)
+
+
+def _checked_exclusions(path: Path, record: Mapping[str, object]) -> list[dict[str, object]]:
+    """The stored exclusions, structurally checked; a record written before the field has none."""
+    found = record.get("exclusions", [])
+    if not isinstance(found, list):
+        raise ValueError(f"{path}: exclusions is not a list")
+    origin_months = {str(f["origin"])[:7] for f in record["forecasts"]}   # type: ignore[attr-defined]
+    last = -1
+    for entry in found:
+        if not (isinstance(entry, dict) and entry.keys() == {"position", "month", "reason", "detail"}):
+            raise ValueError(f"{path}: exclusions: an entry lacks exactly position, month, reason and detail")
+        position, month, reason, detail = (entry[k] for k in ("position", "month", "reason", "detail"))
+        if not (type(position) is int and isinstance(month, str) and isinstance(reason, str)
+                and isinstance(detail, str) and reason):
+            raise ValueError(f"{path}: exclusions: an entry has the wrong field types")
+        if position <= last:
+            raise ValueError(f"{path}: exclusions are not in ascending position order without repeats")
+        last = position
+        try:
+            pd.Period(month, freq="M")
+        except ValueError as error:
+            raise ValueError(f"{path}: exclusions: month {month!r} is not a month") from error
+        if month in origin_months:
+            raise ValueError(f"{path}: exclusions: month {month} also holds a forecast origin")
+    return found
 
 
 def iter_fits(
@@ -144,7 +171,7 @@ def iter_fits(
     """Finished fit directories under ``root``, filtered, in (case, arm, h, fold, seed) order."""
     pattern = "/".join([
         case or "*", arm or "*", "*" if horizon is None else f"h{horizon:02d}",
-        "*" if fold_id is None else f"fold{fold_id:03d}", "seed*", MANIFEST,
+        "*" if fold_id is None else f"fold{fold_id:03d}", "seed[0-9]*", MANIFEST,
     ])
 
     def order(path: Path) -> tuple[str, str, int, int, int]:

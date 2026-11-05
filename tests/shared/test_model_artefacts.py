@@ -31,13 +31,14 @@ def fitted(case="cpi_only", seed=0, arm="arm1", fold_id=0):
 
 
 def gapped_fit():
-    """A fit whose middle test origin is declared excluded: forecasts at origins 0 and 2 of the block only."""
-    window = fold(h=1, test=4)
-    middle = window.test_positions[1]
-    kept = [p for p in window.test_positions if p != middle]
-    data = inputs(test=4, nan_cpi=(middle,), test_positions=kept,
-                  test_exclusions=(dataclasses.replace(excluded(window, middle), detail="2025-10 level absent"),))
-    return window, middle, kept, fit_one(spec(epochs=1), data)
+    """A fit with two non-adjacent declared exclusions, the first test origin and the third."""
+    window = fold(h=1, test=5)
+    gaps = [window.test_positions[0], window.test_positions[2]]
+    kept = [p for p in window.test_positions if p not in gaps]
+    data = inputs(test=5, nan_cpi=tuple(gaps), test_positions=kept,
+                  test_exclusions=(dataclasses.replace(excluded(window, gaps[0]), detail="2025-10 level absent"),
+                                   excluded(window, gaps[1], reason="other")))
+    return window, gaps, kept, fit_one(spec(epochs=1), data)
 
 
 def headed_fit(weight):
@@ -169,14 +170,16 @@ class ArtefactTests(unittest.TestCase):
             read_fit(path.parent)
 
     def test_exclusions_and_gapped_origins_round_trip(self):         # no forecast is invented for an excluded origin
-        window, middle, kept, result = gapped_fit()
+        window, gaps, kept, result = gapped_fit()
         record = read_fit(self.write(result)).record
         self.assertEqual([f["origin"] for f in record["forecasts"]],
                          [window.month_ends[p].isoformat() for p in kept])
         self.assertEqual(len(record["forecasts"]), len(kept))
-        self.assertEqual(record["exclusions"], [{
-            "position": middle, "month": str(window.month_ends[middle].to_period("M")),
-            "reason": "missing_history", "detail": "2025-10 level absent"}])
+        self.assertEqual(record["exclusions"], [
+            {"position": gaps[0], "month": str(window.month_ends[gaps[0]].to_period("M")),
+             "reason": "missing_history", "detail": "2025-10 level absent"},
+            {"position": gaps[1], "month": str(window.month_ends[gaps[1]].to_period("M")),
+             "reason": "other", "detail": ""}])
         self.assertEqual(read_fit(self.write(fitted(), self.root / "plain")).record["exclusions"], [])
 
     def test_record_without_exclusions_reads_as_none(self):          # historical records carry no such field
@@ -186,7 +189,46 @@ class ArtefactTests(unittest.TestCase):
         path.write_text(json.dumps(record))
         self.assertEqual(read_fit(path.parent).record["exclusions"], [])
 
-    def test_initial_head_coefficients_reach_the_manifest(self):     # I4: same spec and features, different OLS start
+    def test_malformed_exclusions_are_rejected(self):
+        window, gaps, kept, result = gapped_fit()
+        good = [{"position": gaps[0], "month": str(window.month_ends[gaps[0]].to_period("M")),
+                 "reason": "r", "detail": ""}]
+        origin_month = str(window.month_ends[kept[0]].to_period("M"))
+        cases = {
+            "not a list": "oops", "null": None, "not a mapping": ["x"],
+            "wrong keys": [{"position": 1}],
+            "wrong types": [{"position": "x", "month": 5, "reason": 1, "detail": None}],
+            "bool position": [good[0] | {"position": True}],
+            "empty reason": [good[0] | {"reason": ""}],
+            "bad month": [good[0] | {"month": "1999-13"}],
+            "unordered": [good[0] | {"position": 10**6}, good[0]],
+            "duplicate": good + good,
+            "month of a forecast": [good[0] | {"month": origin_month}],
+        }
+        for name, bad in cases.items():
+            with self.subTest(name):
+                path = self.write(result, Path(tempfile.mkdtemp(dir=self.root))) / FORECASTS
+                record = json.loads(path.read_text())
+                record["exclusions"] = bad
+                path.write_text(json.dumps(record))
+                with self.assertRaisesRegex(ValueError, "exclusions"):
+                    read_fit(path.parent)
+
+    def test_numpy_integer_exclusion_position_is_written(self):
+        window, gaps, kept, result = gapped_fit()
+        numpy_typed = result._replace(test_exclusions=tuple(
+            dataclasses.replace(e, position=np.int64(e.position)) for e in result.test_exclusions))
+        record = read_fit(self.write(numpy_typed)).record
+        self.assertEqual([e["position"] for e in record["exclusions"]], gaps)
+
+    def test_stray_seed_directory_does_not_hide_fits(self):
+        path = self.write(fitted())
+        stray = path.parent / "seedX"
+        stray.mkdir()
+        (stray / MANIFEST).write_text("{}")
+        self.assertEqual(list(iter_fits(self.root)), [path])
+
+    def test_initial_head_coefficients_reach_the_manifest(self):     # same spec and features, different initial OLS coefficients
         half, quarter = (read_fit(self.write(headed_fit(w), self.root / str(w))).manifest for w in (0.5, 0.25))
         self.assertNotEqual(half.config_hash, quarter.config_hash)
         self.assertEqual(half.hyperparameters, quarter.hyperparameters)

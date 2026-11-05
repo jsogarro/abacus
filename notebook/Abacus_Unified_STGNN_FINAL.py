@@ -4853,7 +4853,7 @@ for t6a_case in CASES:
 # In[ ]:
 
 
-# 6a.2.5-run: fold 0's fits written to a temporary root, read back bit-identically, then deleted.
+# 6a.2.5-run: fold 0's fits written to a temporary root and read back; encoder output, attention, forecasts, origins and exclusions compared; root deleted.
 import hashlib
 import shutil
 import tempfile
@@ -4863,24 +4863,26 @@ from abacus_core.model.artefacts import artefact_dir, iter_fits, read_fit, write
 T6A_PREREG_HASH = hashlib.sha256((PROJECT_ROOT / "docs/preregistration.FROZEN.md").read_bytes()).hexdigest()
 T6A_SMOKE_COMMIT = "0" * 40                                           # 6a.EXE records the real commit
 t6a_root = Path(tempfile.mkdtemp())
-for t6a_result in t6a_results:
-    write_fit(t6a_result, t6a_root, code_commit=T6A_SMOKE_COMMIT, prereg_hash=T6A_PREREG_HASH)
-t6a_paths = list(iter_fits(t6a_root))
-assert len(t6a_paths) == len(t6a_results)
-assert {*t6a_paths} == {artefact_dir(t6a_root, r.spec) for r in t6a_results}
-for t6a_result in t6a_results:
-    t6a_stored = read_fit(artefact_dir(t6a_root, t6a_result.spec))
-    assert (t6a_stored.manifest.seed, t6a_stored.manifest.arm) == (t6a_result.spec.seed, t6a_result.spec.arm)
-    assert np.array_equal(t6a_stored.arrays["h0"], t6a_result.h0.numpy())
-    assert all(np.array_equal(t6a_stored.arrays[f"attention_{i}"], a.numpy()) for i, a in enumerate(t6a_result.attention))
-    assert [f["value"] for f in t6a_stored.record["forecasts"]] == [f.value for f in t6a_result.forecasts]
-    assert [f["origin"] for f in t6a_stored.record["forecasts"]] == [month_ends[p].isoformat() for p in t6a_test_pos]
-    assert [(e["position"], e["month"], e["reason"], e["detail"]) for e in t6a_stored.record["exclusions"]] == [
-        (e.position, str(e.month), e.reason, e.detail) for e in t6a_inputs.test_exclusions]
-t6a_bytes = sum(p.stat().st_size for p in t6a_root.rglob("*") if p.is_file())
-shutil.rmtree(t6a_root)
-print("6a.2.5:", len(t6a_paths), "fits written and read back bit-identically, with", len(t6a_test_pos),
-      "retained origins and", len(t6a_inputs.test_exclusions), "declared exclusions each;",
+try:
+    for t6a_result in t6a_results:
+        write_fit(t6a_result, t6a_root, code_commit=T6A_SMOKE_COMMIT, prereg_hash=T6A_PREREG_HASH)
+    t6a_paths = list(iter_fits(t6a_root))
+    assert len(t6a_paths) == len(t6a_results)
+    assert {*t6a_paths} == {artefact_dir(t6a_root, r.spec) for r in t6a_results}
+    for t6a_result in t6a_results:
+        t6a_stored = read_fit(artefact_dir(t6a_root, t6a_result.spec))
+        assert (t6a_stored.manifest.seed, t6a_stored.manifest.arm) == (t6a_result.spec.seed, t6a_result.spec.arm)
+        assert np.array_equal(t6a_stored.arrays["h0"], t6a_result.h0.numpy())
+        assert all(np.array_equal(t6a_stored.arrays[f"attention_{i}"], a.numpy()) for i, a in enumerate(t6a_result.attention))
+        assert [f["value"] for f in t6a_stored.record["forecasts"]] == [f.value for f in t6a_result.forecasts]
+        assert [f["origin"] for f in t6a_stored.record["forecasts"]] == [month_ends[p].isoformat() for p in t6a_test_pos]
+        assert [(e["position"], e["month"], e["reason"], e["detail"]) for e in t6a_stored.record["exclusions"]] == [
+            (e.position, str(e.month), e.reason, e.detail) for e in t6a_inputs.test_exclusions]
+    t6a_bytes = sum(p.stat().st_size for p in t6a_root.rglob("*") if p.is_file())
+finally:
+    shutil.rmtree(t6a_root)
+print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder output, attention, forecasts, origins and",
+      "exclusions;", len(t6a_test_pos), "retained origins and", len(t6a_inputs.test_exclusions), "declared exclusions each;",
       round(t6a_bytes / len(t6a_paths) / 1024, 1), "KiB per fit, about",
       round(t6a_bytes / len(t6a_paths) * len(t6a_matrix) / 2**20), "MiB for this notebook's matrix")
 
