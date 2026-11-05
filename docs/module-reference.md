@@ -2745,7 +2745,9 @@ outside the caller's root.
   Path`: writes `outputs.npz` (`h0`, `edge_index`, `edge_type`, and
   `attention_0`, `attention_1`, `embedding_1`, `embedding_2` at the origin
   step, none of the last four under Arm 5), `forecasts.json` (origin, target
-  date and value per test origin, losses, node order, wall seconds,
+  date and value per retained test origin, `exclusions` (the fit's declared
+  test exclusions, each with `position`, `month`, `reason` and `detail`; a
+  forecast is never written for one), losses, node order, wall seconds,
   `graph_outputs` as `"origin_step"` or `"none"`, and an `identity` of case,
   arm, horizon, fold, seed and `inputs_digest`), then the
   `run_manifest.write_manifest` document. Its `config_hash` is
@@ -2762,7 +2764,8 @@ outside the caller's root.
   manifest's arm and seed (the path is resolved first, so a relative or
   linked path works), raising `ValueError` on a missing identity or any
   mismatch, so a fit
-  copied into another fit's slot is refused. Arrays load without pickle.
+  copied into another fit's slot is refused. A `forecasts.json` without
+  `exclusions` reads as an empty list. Arrays load without pickle.
 - `iter_fits(root, *, case=None, arm=None, horizon=None, fold_id=None)`:
   finished fit directories, filtered, in (case, arm, horizon, fold, seed)
   order with numbers compared as numbers.
@@ -2772,7 +2775,7 @@ outside the caller's root.
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
-`test_model_walkforward.py` (56), `test_model_artefacts.py` (13) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_walkforward.py` (56), `test_model_artefacts.py` (17) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
