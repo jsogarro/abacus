@@ -36,6 +36,7 @@ from torch.utils.data import DataLoader
 from abacus_core.experiment_contracts import Forecast, last_label_eligible_origin
 from abacus_core.model.dataset import Sample, WindowDataset
 from abacus_core.model.decoder import STGNN, MLPDecoder
+from abacus_core.model.decomposition import SpreadExclusion
 from abacus_core.model.loss import TargetScale, fit_target_scale, label_mask, supervised_loss
 from abacus_core.model.rgat import RGATStack
 from abacus_core.model.tcn import DILATIONS_BY_HORIZON, HIDDEN_WIDTH, KERNEL_SIZE, CausalTCN, receptive_field
@@ -127,6 +128,23 @@ def _positions(sample: Sample) -> list[int]:
     return [int(p) for p in sample.origin.tolist()]
 
 
+def _check_test_partition(fold: FoldWindow, positions: Sequence[int], exclusions: Sequence[SpreadExclusion]) -> None:
+    """Forecast positions plus declared exclusions must partition the fold's test block, in fold order."""
+    block = list(fold.test_positions)
+    chosen, dropped = list(positions), [e.position for e in exclusions]
+    if not chosen:
+        raise ValueError("every test origin is excluded; a fit with no forecasts is not supported")
+    if chosen != [p for p in block if p in set(chosen)]:
+        raise ValueError("test positions must be unique, inside the test block and ordered as the fold")
+    if len(set(dropped)) != len(dropped) or not set(dropped) <= set(block):
+        raise ValueError("test exclusions must be unique and inside the test block")
+    if set(chosen) & set(dropped) or set(chosen) | set(dropped) != set(block):
+        raise ValueError("test positions plus declared exclusions must partition the fold's test block")
+    for exclusion in exclusions:
+        if exclusion.month != fold.month_ends[exclusion.position].to_period("M"):
+            raise ValueError(f"exclusion at position {exclusion.position} names the wrong month")
+
+
 @dataclass(frozen=True)
 class FoldInputs:
     """Everything one (horizon, fold) fit reads: full-batch train and test samples and the fold's graph.
@@ -149,15 +167,20 @@ class FoldInputs:
     make_head: Callable[[], nn.Module] | None = None
     head_train: Tensor | None = None
     head_test: Tensor | None = None
+    test_exclusions: tuple[SpreadExclusion, ...] = ()
 
     def __post_init__(self) -> None:
-        if not set(_positions(self.train)) <= set(self.fold.train_positions):
+        train_positions = _positions(self.train)
+        if not train_positions:
+            raise ValueError("there are no training samples")
+        if not set(train_positions) <= set(self.fold.train_positions):
             raise ValueError("a training sample is not at one of the fold's training positions")
+        if train_positions != [p for p in self.fold.train_positions if p in set(train_positions)]:
+            raise ValueError("training samples must be unique and ordered as the fold")
         eligible = last_label_eligible_origin(self.fold, self.horizon)
         if any(self.fold.month_ends[p] > eligible for p in _positions(self.train)):
             raise ValueError("a training label reaches into the purge gap (PR-3.4)")
-        if _positions(self.test) != list(self.fold.test_positions):
-            raise ValueError("the test samples must be exactly the fold's test positions, in order")
+        _check_test_partition(self.fold, _positions(self.test), self.test_exclusions)
         for sample in (self.train, self.test):
             if sample.y.dim() != 2 or sample.y.shape[1] != len(self.target_nodes):
                 raise ValueError("labels must be [B, K] with one column per target node")
@@ -186,8 +209,16 @@ def build_fold_inputs(
     arm: str = "arm1",
     make_head: Callable[[], nn.Module] | None = None,
     head_features: Tensor | None = None,
+    train_positions: Sequence[int] | None = None,
+    test_positions: Sequence[int] | None = None,
+    test_exclusions: Sequence[SpreadExclusion] = (),
 ) -> FoldInputs:
     """Full-batch samples for one fold: every label-eligible training origin and every test origin.
+
+    ``train_positions`` selects a nonempty, ordered subset of those training origins (the
+    joint design's rows). ``test_positions`` plus ``test_exclusions`` must partition the
+    fold's test block; by default the test positions are the block minus the exclusions. An
+    exclusion may not name an origin whose CPI label is finite.
 
     ``panels`` maps each origin position to the panel as known at that origin (D-044);
     ``targets`` is ``[months]`` or ``[months, K]`` on the same grid, CPI first, NaN where
@@ -196,8 +227,18 @@ def build_fold_inputs(
     """
     eligible = last_label_eligible_origin(fold, horizon)
     train = [p for p in fold.train_positions if fold.month_ends[p] <= eligible]
-    test = list(fold.test_positions)
+    if train_positions is not None:
+        chosen = list(train_positions)
+        if not chosen or chosen != [p for p in train if p in set(chosen)]:
+            raise ValueError("train positions must be nonempty, unique, ordered and label-eligible in the training block")
+        train = chosen
+    exclusions = tuple(test_exclusions)
+    test = list(test_positions) if test_positions is not None else [
+        p for p in fold.test_positions if p not in {e.position for e in exclusions}]
+    _check_test_partition(fold, test, exclusions)
     table = targets.reshape(targets.shape[0], -1)
+    if any(bool(torch.isfinite(table[e.position, 0])) for e in exclusions):
+        raise ValueError("a declared test exclusion has a finite CPI label")
     nodes = tuple(target_nodes)
     lookback = receptive_field(KERNEL_SIZE, DILATIONS_BY_HORIZON[horizon])
     train_batch = _full_batch(panels, train, table, lookback)
@@ -211,6 +252,7 @@ def build_fold_inputs(
         fold=fold, horizon=horizon, arm=arm, node_ids=panels[test[0]].node_ids, train=train_batch, test=test_batch,
         target_nodes=nodes, scale=fit_target_scale(table, train, fit_mask), edge_index=edge_index,
         edge_type=edge_type, make_head=make_head, head_train=head_train, head_test=head_test,
+        test_exclusions=exclusions,
     )
 
 
@@ -252,6 +294,7 @@ class FitResult(NamedTuple):
     inputs_digest: str                   # inputs_digest(inputs): the data, graph and head this fit read
     seed_record: SeedRecord
     wall_seconds: float
+    test_exclusions: tuple[SpreadExclusion, ...] = ()   # declared test origins not forecast
 
 
 def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
@@ -289,11 +332,14 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
         module.eval()
     with torch.no_grad():
         out = model(inputs.test.x, inputs.edge_index, inputs.edge_type, linear_terms(inputs.head_test))
+    positions = _positions(inputs.test)
+    if out.pred.shape[0] != len(positions):
+        raise RuntimeError("the model returned a different number of predictions than test samples")
     forecasts = tuple(
         Forecast(fold=inputs.fold, origin=origin, horizon=spec.horizon,
                  target_date=origin + pd.offsets.MonthEnd(spec.horizon), model_id=MODEL_ID, arm=spec.arm,
                  seed=spec.seed, value=float(value), target_object=Forecast.FROZEN_TARGET_OBJECT)
-        for origin, value in zip(inputs.fold.test_origins, out.pred[:, 0].tolist())
+        for origin, value in ((inputs.fold.month_ends[p], v) for p, v in zip(positions, out.pred[:, 0].tolist()))
     )
     return FitResult(
         spec=spec, forecasts=forecasts, losses=tuple(losses), h0=out.h0[:, -1].clone(),   # a view keeps all T steps
@@ -301,6 +347,7 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
         embeddings=tuple(e[:, -1].clone() for e in out.embeddings),
         edge_index=inputs.edge_index, edge_type=inputs.edge_type, node_ids=inputs.node_ids,
         inputs_digest=inputs_digest(inputs), seed_record=record, wall_seconds=time.perf_counter() - started,
+        test_exclusions=inputs.test_exclusions,
     )
 
 

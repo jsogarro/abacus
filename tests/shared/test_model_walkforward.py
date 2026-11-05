@@ -13,6 +13,7 @@ from torch import nn
 
 from _walkforward import state_fingerprint
 from abacus_core.experiment_contracts import Forecast
+from abacus_core.model.decomposition import SpreadExclusion
 from abacus_core.model.tensors import FEATURE_NAMES, OBSERVED, PanelTensor
 from abacus_core.model.walkforward import (
     CASES, FoldInputs, RunSpec, budget_hours, build_fold_inputs, build_model, enumerate_runs, ensemble, fit_one,
@@ -52,9 +53,10 @@ def fold(h=1, fold_id=0, train=24, test=3, purge=None):
     )
 
 
-def inputs(h=1, fold_id=0, *, aux="none", head=False, absent_until=0, arm="arm1", purge=None, edges=EDGES):
+def inputs(h=1, fold_id=0, *, aux="none", head=False, absent_until=0, arm="arm1", purge=None, edges=EDGES,
+           test=3, nan_cpi=(), **membership):
     """A 4-node synthetic fold. ``aux``: none (K = 1), masked (K = 4, no auxiliary label), labelled (K = 4)."""
-    window = fold(h, fold_id, purge=purge)
+    window = fold(h, fold_id, test=test, purge=purge)
     months = len(window.month_ends)
     gen = torch.Generator().manual_seed(100 + fold_id)
     features = torch.randn(months, len(NODES), len(FEATURE_NAMES), generator=gen)
@@ -62,15 +64,20 @@ def inputs(h=1, fold_id=0, *, aux="none", head=False, absent_until=0, arm="arm1"
     features[:absent_until, 2] = 0.0                                 # node B unobserved before this month
     panel = PanelTensor(features, pd.PeriodIndex(window.month_ends, freq="M"), NODES)
     cpi = torch.randn(months, generator=gen)
+    cpi[list(nan_cpi)] = math.nan
     if aux == "none":
         targets, nodes = cpi, (0,)
     else:
         extra = torch.randn(months, 3, generator=gen) if aux == "labelled" else torch.full((months, 3), math.nan)
         targets, nodes = torch.cat([cpi[:, None], extra], dim=1), (0, 1, 2, 3)
-    kwargs = {}
+    kwargs = dict(membership)
     if head:
         kwargs = {"make_head": lambda: nn.Linear(2, 1), "head_features": torch.randn(months, 2, generator=gen)}
     return build_fold_inputs(window, h, {p: panel for p in range(months)}, targets, nodes, *edges, arm=arm, **kwargs)
+
+
+def excluded(window, position, reason="missing_history"):
+    return SpreadExclusion(position=position, month=window.month_ends[position].to_period("M"), reason=reason)
 
 
 def spec(case="cpi_only", *, seed=0, h=1, fold_id=0, arm="arm1", **hyper):
@@ -260,6 +267,70 @@ class FitTests(unittest.TestCase):
             fit_one(spec(h=6, epochs=1), inputs(h=1))
         with self.assertRaises(ValueError):
             fit_one(spec(arm="arm2", epochs=1), inputs(arm="arm1"))
+
+
+class MembershipTests(unittest.TestCase):
+    def test_joint_train_membership(self):                           # early joint-row exclusions leave fold, graph, nodes alone
+        full = inputs()
+        chosen = full.train.origin.tolist()[4:]
+        subset = inputs(train_positions=chosen)
+        self.assertEqual(subset.train.origin.tolist(), chosen)
+        self.assertEqual(subset.fold, full.fold)
+        self.assertEqual(subset.node_ids, full.node_ids)
+        self.assertTrue(torch.equal(subset.edge_index, full.edge_index))
+        self.assertTrue(torch.equal(subset.test.x, full.test.x))
+        self.assertFalse(torch.equal(subset.scale.mean, full.scale.mean))
+        self.assertEqual(float(subset.scale.mean[0]), float(inputs(train_positions=chosen).scale.mean[0]))
+
+    def test_middle_test_exclusion_preserves_origins(self):
+        window = fold(h=1, test=4)
+        middle = window.test_positions[1]
+        kept = [p for p in window.test_positions if p != middle]
+        data = inputs(test=4, nan_cpi=(middle,), test_positions=kept, test_exclusions=(excluded(window, middle),))
+        self.assertEqual(data.test.origin.tolist(), kept)
+        self.assertEqual(data.test_exclusions, (excluded(window, middle),))
+        result = fit_one(spec(epochs=1), data)
+        self.assertEqual([f.origin for f in result.forecasts], [window.month_ends[p] for p in kept])
+        self.assertEqual([f.target_date for f in result.forecasts], [window.month_ends[p] + pd.offsets.MonthEnd(1) for p in kept])
+        self.assertEqual(result.test_exclusions, data.test_exclusions)
+
+    def test_invalid_membership_is_rejected(self):
+        window = fold(h=1)
+        train, test = list(window.train_positions), list(window.test_positions)
+        middle = test[1]
+        kept = [p for p in test if p != middle]
+        bad = {
+            "duplicate train": dict(train_positions=[0, 0, 1, 2]),
+            "unordered train": dict(train_positions=[3, 2, 1]),
+            "train outside block": dict(train_positions=[0, 1, test[0]]),
+            "train in purge gap": dict(train_positions=[0, 1, train[-1] + 1]),
+            "empty train": dict(train_positions=[]),
+            "duplicate test": dict(test_positions=[test[0], test[0], test[1], test[2]]),
+            "unordered test": dict(test_positions=test[::-1]),
+            "test outside block": dict(test_positions=[test[0], test[1], test[2] + 1]),
+            "undeclared drop": dict(test_positions=kept),
+            "empty test": dict(test_positions=[], test_exclusions=tuple(excluded(window, p) for p in test)),
+            "overlap": dict(test_exclusions=(excluded(window, test[0]),)),
+            "labelled exclusion": dict(test_positions=kept, test_exclusions=(excluded(window, middle),)),
+            "wrong month": dict(test_positions=kept, nan_cpi=(middle,), test_exclusions=(
+                SpreadExclusion(position=middle, month=window.month_ends[middle].to_period("M") + 1, reason="r"),)),
+            "duplicate exclusion": dict(test_positions=kept, nan_cpi=(middle,), test_exclusions=(
+                excluded(window, middle), excluded(window, middle))),
+            "exclusion outside block": dict(test_positions=test, test_exclusions=(excluded(window, 0),)),
+        }
+        for name, change in bad.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                inputs(**change)
+
+    def test_structural_check_without_labels(self):                   # __post_init__ sees positions, not labels
+        window = fold(h=1)
+        middle = window.test_positions[1]
+        kept = [p for p in window.test_positions if p != middle]
+        data = inputs(nan_cpi=(middle,), test_positions=kept, test_exclusions=(excluded(window, middle),))
+        with self.assertRaises(ValueError):
+            dataclasses.replace(data, test_exclusions=())
+        with self.assertRaises(ValueError):
+            dataclasses.replace(data, test_exclusions=(excluded(window, window.test_positions[0]),))
 
 
 class RunLoopTests(unittest.TestCase):
