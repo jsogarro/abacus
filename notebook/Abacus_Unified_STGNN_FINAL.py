@@ -3660,9 +3660,13 @@ t423_test_errors, t423_test_used = t423_rw_abs_errors(t423_test)
 t423_train_errors, t423_train_used = t423_rw_abs_errors(t423_train)
 assert len(t423_test_used) == len(t423_test) and len(t423_train_used) >= 90
 # (a) PR-15.1's in-sample-per-fold denominator, scored against the walk that defines it.
-# The two sides reach it by different routes, the scale from the error array and the
-# numerator from the walk's forecasts against their labels, so a horizon slip, a window
-# slip or a wrong source origin breaks the identity rather than cancelling out.
+# What this pins is the scorer's arithmetic: measured 2026-11-04, the identity breaks on a
+# label read from the source origin, on a dropped absolute value, on a sum in place of the
+# mean, and on a forecast that returns its own label. Both sides score the same origin
+# pairs, so the walk's choice of source origin cancels and is checked instead by the
+# published-source assert in t423_rw_abs_errors; (c) below reports what the walk scores
+# out of sample. An inverted ratio is invisible at 1.000 and no identity pinned there can
+# see it; Task 6b.1.1's scorer carries (b), whose synthetic mean is not 1 by construction.
 t423_rw_scale = float(t423_train_errors.mean())
 t423_invariant_1 = t423_mase_score(t423_rw_forecasts(t423_train_used), t423_train_used,
                                    t423_rw_scale)
