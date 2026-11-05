@@ -4792,12 +4792,9 @@ from abacus_core.model.walkforward import build_joint_fold_inputs_from_histories
 t6a_deterministic, t6a_threads = torch.are_deterministic_algorithms_enabled(), torch.get_num_threads()
 torch.use_deterministic_algorithms(True)                              # PR-19.6: refits are bit-identical
 torch.set_num_threads(1)
-t6a_frame = cpi_pi_target_frames[T423_H]
 t6a_inputs = build_joint_fold_inputs_from_histories(
-    t423_fold, T423_H, t423_panels, t423_targets, (t425_cpi,), t424_graph.edge_index, t424_graph.edge_type,
-    cpi_histories=t425b_cpi, component_histories=t425b_components,
-    labels=t6a_frame["target_value"].to_numpy(dtype=float),
-    label_known_at=pd.DatetimeIndex(t6a_frame["target_known_at"]), lag_months=T425A_LAG,
+    t423_fold, T423_H, t423_panels, cpi_pi_target_frames, (t425_cpi,), t424_graph.edge_index, t424_graph.edge_type,
+    cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG,
 )
 # The selected rows are a subset of the fold's origins; their features are the unfiltered batches' rows.
 t6a_train_pos = [int(p) for p in t6a_inputs.train.origin]
@@ -4805,6 +4802,10 @@ t6a_test_pos = [int(p) for p in t6a_inputs.test.origin]
 assert t6a_train_pos == [p for p in t423_train if p in set(t6a_train_pos)]
 assert torch.equal(t6a_inputs.train.x, t423_train_batch.x[[t423_train.index(p) for p in t6a_train_pos]])
 assert torch.equal(t6a_inputs.test.x, t423_test_batch.x[[t423_test.index(p) for p in t6a_test_pos]])
+t6a_train_pick, t6a_test_pick = [t423_train.index(p) for p in t6a_train_pos], [t423_test.index(p) for p in t6a_test_pos]
+assert torch.equal(t6a_inputs.train.y, t423_train_batch.y[t6a_train_pick])     # the helper's labels are 4.2.3's
+assert torch.equal(t6a_inputs.test.y, t423_test_batch.y[t6a_test_pick])
+assert torch.equal(t6a_inputs.test.y_mask, t423_test_batch.y_mask[t6a_test_pick])
 assert len(t6a_test_pos) + len(t6a_inputs.test_exclusions) == len(t423_test) and t6a_test_pos
 t6a_specs = enumerate_runs(horizons=(T423_H,), fold_ids=(T423_FOLD_ID,))
 t6a_results = run_matrix(t6a_specs, {(T423_H, T423_FOLD_ID, "arm1"): t6a_inputs}.__getitem__)
@@ -4838,12 +4839,13 @@ for t6a_case in CASES:
 
 # ### Task 6a.EXE — the full base matrix, timed (#83)
 # 
-# Off by default: CI's runner ceiling (#149) leaves no room for 1,040 fits, so this runs only
-# with `ABACUS_6A_FULL=1`. `ABACUS_6A_PERIOD` picks the folds: `test` (default) is the H2 test
+# Off by default: CI's runner ceiling (#149) leaves no room for the full matrix, so this runs only
+# with `ABACUS_6A_FULL=1`. `ABACUS_6A_PERIOD` picks the folds: `test` (default) is the test
 # matrix; `validation` needs the quarterly validation matrix from #201, raises while it is
 # unavailable, and runs only an approved selection of its specs, read from the JSON list of
 # run specs at `ABACUS_6A_APPROVED_SELECTION`; the candidate matrix alone is not approval, and
-# any other period raises. It fits every selected (case, horizon, fold, seed) on Arm 1 in
+# an empty, duplicated, out-of-matrix or seed-incomplete selection
+# raises before any fit, and any other period raises. It fits every selected (case, horizon, fold, seed) on Arm 1 in
 # `ABACUS_6A_WORKERS` forked processes (default: 6, the fastest on an M1 Pro), one thread each, so the forecasts
 # are bit-identical to a serial run (PR-19.6). The as-of frames depend on the origin only, so
 # only the selected folds' are built, each once, in parallel, and shared. Every fit has the joint
@@ -4873,10 +4875,19 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             raise RuntimeError("validation folds are unavailable until #201 provides the quarterly geometry")
         if "ABACUS_6A_APPROVED_SELECTION" not in os.environ:
             raise RuntimeError("validation needs an approved selection: set ABACUS_6A_APPROVED_SELECTION")
-        t6a_full_specs = tuple(sorted(
-            RunSpec(**row) for row in json.loads(Path(os.environ["ABACUS_6A_APPROVED_SELECTION"]).read_text())
-        ))
-        assert t6a_full_specs and set(t6a_full_specs) <= set(t6a_validation_matrix)
+        t6a_approved = [RunSpec(**row) for row in json.loads(Path(os.environ["ABACUS_6A_APPROVED_SELECTION"]).read_text())]
+        if not t6a_approved:
+            raise ValueError("the approved selection is empty")
+        if len(set(t6a_approved)) != len(t6a_approved):
+            raise ValueError("the approved selection repeats a spec")
+        if not set(t6a_approved) <= set(t6a_validation_matrix):
+            raise ValueError("the approved selection holds a spec outside the validation matrix")
+        t6a_expected, t6a_seen = {(case, seed) for case in CASES for seed in SEEDS}, {}
+        for t6a_spec in t6a_approved:
+            t6a_seen.setdefault((t6a_spec.horizon, t6a_spec.fold_id, t6a_spec.arm), set()).add((t6a_spec.case, t6a_spec.seed))
+        if any(group != t6a_expected for group in t6a_seen.values()):
+            raise ValueError("every selected fold needs both cases and all five seeds")
+        t6a_full_specs = tuple(sorted(t6a_approved))
     else:
         raise ValueError(f"ABACUS_6A_PERIOD must be 'test' or 'validation', not {T6A_PERIOD!r}")
     t6a_clock = {"start": time.perf_counter()}
@@ -4894,13 +4905,10 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         scaler = fit_node_scaler(t6a_frames[fold.test_positions[0]], t312_nodes, fold.train_positions)   # D-022
         panels = {p: build_panel_tensor(t6a_frames[p], t312_nodes, t423_seasonal, scaler)
                   for p in (*fold.train_positions, *fold.test_positions)}
-        frame = cpi_pi_target_frames[h]
         graph = EDGE_INDEX[EdgeKey(arm, h, fold_id, len(t312_nodes))]
         return build_joint_fold_inputs_from_histories(
-            fold, h, panels, torch.tensor(frame["target_value"].to_numpy(dtype=float)), (t425_cpi,),
-            graph.edge_index, graph.edge_type, cpi_histories=t425b_cpi, component_histories=t425b_components,
-            labels=frame["target_value"].to_numpy(dtype=float),
-            label_known_at=pd.DatetimeIndex(frame["target_known_at"]), lag_months=T425A_LAG, arm=arm,
+            fold, h, panels, cpi_pi_target_frames, (t425_cpi,), graph.edge_index, graph.edge_type,
+            cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG, arm=arm,
         )
 
     t6a_deterministic, t6a_threads = torch.are_deterministic_algorithms_enabled(), torch.get_num_threads()
@@ -4910,7 +4918,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
 
     def t6a_progress(result):
         t6a_done.append(result.wall_seconds)
-        if len(t6a_done) % 104 == 0 or len(t6a_done) == len(t6a_full_specs):
+        if len(t6a_done) % max(1, len(t6a_full_specs) // 10) == 0 or len(t6a_done) == len(t6a_full_specs):
             print("6a.EXE progress:", len(t6a_done), "of", len(t6a_full_specs), "fits,",
                   round(time.perf_counter() - t6a_clock["frames"]), "s since the frames; mean fit",
                   round(float(np.mean(t6a_done)), 2), "s", flush=True)

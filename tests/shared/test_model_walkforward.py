@@ -568,23 +568,47 @@ class JointAdapterTests(unittest.TestCase):
             parts.fold, horizon or parts.horizon, panels, targets, nodes, *EDGES, design=design, test_rows=rows)
         return SimpleNamespace(parts=parts, design=design, rows=rows, data=data, targets=targets, panels=panels)
 
+    def frames(self, parts, horizons=None):
+        frame = pd.DataFrame({"target_value": parts.labels,
+                              "target_known_at": [pd.Timestamp("1989-01-01")] * len(parts.labels)})
+        return {h: frame for h in (horizons or (parts.horizon,))}
+
+    def from_histories(self, case, frames=None, horizon=None):
+        parts = case.parts
+        return build_joint_fold_inputs_from_histories(
+            parts.fold, horizon or parts.horizon, case.panels, frames or self.frames(parts), (0,), *EDGES,
+            cpi_histories=parts.cpi_histories, component_histories=parts.component_histories, lag_months=1)
+
     def test_history_adapter_builds_the_same_inputs_from_one_fold_and_horizon(self):
         case = self.joint()
-        parts = case.parts
-        data = build_joint_fold_inputs_from_histories(
-            parts.fold, parts.horizon, case.panels, case.targets, (0,), *EDGES,
-            cpi_histories=parts.cpi_histories, component_histories=parts.component_histories,
-            labels=parts.labels, label_known_at=[pd.Timestamp("1989-01-01")] * len(parts.labels), lag_months=1)
-        self.assertEqual(data.horizon, parts.horizon)
+        data = self.from_histories(case)
+        self.assertEqual(data.horizon, case.parts.horizon)
         self.assertEqual(data.train.origin.tolist(), list(case.design.positions))
         self.assertEqual(data.test.origin.tolist(), list(case.rows.positions))
         self.assertTrue(torch.equal(data.head_train, case.data.head_train))
         self.assertTrue(torch.equal(data.head_test, case.data.head_test))
         self.assertTrue(torch.equal(data.scale.mean, case.data.scale.mean))
         self.assertIsNotNone(data.head_report)
-        self.assertEqual(
-            [n for n in inspect.signature(build_joint_fold_inputs_from_histories).parameters if "horizon" in n],
-            ["horizon"])                      # one horizon argument, so design and rows cannot disagree
+
+    def test_history_adapter_reads_the_frame_of_its_own_horizon(self):
+        case = self.joint(parts=wired_fold(3))                         # a horizon other than 6, so a pinned frame differs
+        horizon = case.parts.horizon
+        good = self.frames(case.parts)[horizon]
+        other = good.assign(target_value=case.parts.labels + 5.0)
+        self.assertTrue(torch.equal(self.from_histories(case, {horizon: good, 6: other}).train.y, case.data.train.y))
+        with self.assertRaisesRegex(ValueError, "no target frame for horizon 3"):
+            self.from_histories(case, {6: other})
+
+    def test_headed_fits_cross_a_forked_worker_like_serial_ones(self):
+        case = self.joint()
+        specs = [spec(c, seed=s, h=6, epochs=2) for c in CASES for s in SEEDS[:2]]
+        serial = run_matrix(specs, lambda key: case.data)
+        forked = run_matrix(specs, lambda key: case.data, workers=2)
+        for a, b in zip(serial, forked):
+            self.assertEqual([f.value for f in a.forecasts], [f.value for f in b.forecasts])
+            self.assertEqual(a.inputs_digest, b.inputs_digest)
+            self.assertEqual(a.head_report, b.head_report)
+            self.assertEqual(a.losses, b.losses)
 
     def test_scale_and_step_zero_prediction_are_the_joint_ols_contract(self):
         case = self.joint()

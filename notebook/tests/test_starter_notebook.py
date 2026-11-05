@@ -352,17 +352,24 @@ def cell_source(cell_id):
 
 
 def called_names(source):
+    """Every called name, bare or as an attribute (``wf.build_fold_inputs``)."""
     import ast
 
-    return {node.func.id for node in ast.walk(ast.parse(source))
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)}
+    names = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Call):
+            names.add(node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", ""))
+    return names
 
 
 def run_exe_cell(environment, namespace=None):
     import os
     from unittest import mock
 
-    namespace = {"t6a_matrix": (), "t6a_validation_matrix": None, **(namespace or {})}
+    from abacus_core.model.run_specs import CASES
+    from abacus_core.seeding import SEEDS
+
+    namespace = {"Path": Path, "CASES": CASES, "SEEDS": SEEDS, "t6a_matrix": (), "t6a_validation_matrix": None, **(namespace or {})}
     with mock.patch.dict(os.environ, environment, clear=True), contextlib.redirect_stdout(io.StringIO()) as printed:
         exec(compile(cell_source(EXE_CELL_ID), EXE_CELL_ID, "exec"), namespace)
     return printed.getvalue()
@@ -370,19 +377,24 @@ def run_exe_cell(environment, namespace=None):
 
 class JointExecutionCellsTest(unittest.TestCase):
     def test_both_cells_build_inputs_through_the_one_fold_and_horizon_helper(self):
+        import ast
+
         for cell_id, pair in ((SMOKE_CELL_ID, ("t423_fold", "T423_H")), (EXE_CELL_ID, ("fold", "h"))):
             with self.subTest(cell=cell_id):
-                import ast
-
                 source = cell_source(cell_id)
+                tree = ast.parse(source)
                 self.assertIn(HELPER, called_names(source))
                 self.assertEqual(called_names(source) & HEADLESS_AND_DESIGN_BUILDERS, set())
-                calls = [n for n in ast.walk(ast.parse(source))
-                         if isinstance(n, ast.Call) and getattr(n.func, "id", "") == HELPER]
+                calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == HELPER]
                 self.assertEqual(len(calls), 1)
-                self.assertEqual(tuple(arg.id for arg in calls[0].args[:2]), pair)   # one fold, one horizon, by construction
-                lag = {kw.value.id for kw in calls[0].keywords if kw.arg == "lag_months"}
-                self.assertEqual(lag, {"T425A_LAG"})                                  # one lag constant
+                args = calls[0].args
+                self.assertEqual(tuple(arg.id for arg in args[:2]), pair)             # one fold, one horizon
+                self.assertEqual(args[3].id, "cpi_pi_target_frames")                   # the whole mapping; the helper indexes it
+                self.assertEqual({kw.value.id for kw in calls[0].keywords if kw.arg == "lag_months"}, {"T425A_LAG"})
+                self.assertEqual({kw.arg for kw in calls[0].keywords} & {"labels", "label_known_at", "targets"}, set())
+                subscripted = {n.value.id for n in ast.walk(tree)
+                               if isinstance(n, ast.Subscript) and isinstance(n.value, ast.Name)}
+                self.assertNotIn("cpi_pi_target_frames", subscripted)                 # no cell picks a horizon's frame itself
 
     def test_every_called_dependency_is_imported_in_its_own_cell(self):
         import ast
@@ -396,13 +408,28 @@ class JointExecutionCellsTest(unittest.TestCase):
                 self.assertLessEqual(needed, imported)
 
     def test_oos_selection_comes_from_the_specs_and_counts_from_retained_positions(self):
+        import ast
+
         exe, smoke = cell_source(EXE_CELL_ID), cell_source(SMOKE_CELL_ID)
         for source in (exe, smoke):
             self.assertNotIn("range(len(", source)
             self.assertNotIn(".test_origins", source)
-        self.assertIn("t312_folds[h][fold_id]", exe)
         self.assertIn("t6a_retained", exe)
         self.assertIn("t6a_inputs.test.origin", smoke)
+        needed = [n for n in ast.walk(ast.parse(exe)) if isinstance(n, ast.Assign)
+                  and any(getattr(t, "id", "") == "t6a_needed" for t in n.targets)]
+        self.assertEqual(len(needed), 1)                                              # frames only for the selected folds
+        names = {n.id for n in ast.walk(needed[0].value) if isinstance(n, ast.Name)}
+        self.assertIn("t6a_folds", names)
+        self.assertNotIn("HORIZONS", names)
+        self.assertLessEqual({"t6a_train_pick", "t6a_test_pick"}, {
+            t.id for n in ast.walk(ast.parse(smoke)) if isinstance(n, ast.Assign)
+            for tuple_ in n.targets for t in getattr(tuple_, "elts", [tuple_]) if isinstance(t, ast.Name)})
+        for line in ("t423_train_batch.x[[t423_train.index(p) for p in t6a_train_pos]]",
+                     "t423_test_batch.x[[t423_test.index(p) for p in t6a_test_pos]]",
+                     "t423_train_batch.y[t6a_train_pick]"):
+            self.assertIn(line, smoke)
+        self.assertNotIn("torch.equal(t6a_inputs.train.x, t423_train_batch.x)", smoke)
 
     def test_smoke_reports_the_rank_of_each_joint_start(self):
         smoke = cell_source(SMOKE_CELL_ID)
@@ -427,10 +454,33 @@ class JointExecutionCellsTest(unittest.TestCase):
             run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation"},
                          {"t6a_validation_matrix": ("candidate",)})
 
-    def test_the_static_check_rejects_a_restored_headless_builder(self):
-        restored = "t6a_inputs = build_fold_inputs(fold, h, panels, targets, (0,), ei, et)"
-        self.assertIn("build_fold_inputs", called_names(restored) & HEADLESS_AND_DESIGN_BUILDERS)
-        self.assertIn("range(len(", "for i in range(len(folds)):")
+    def gate(self, rows, matrix=None):
+        import dataclasses
+        import json
+        import os
+
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = matrix or tuple(sorted(enumerate_runs(horizons=(1,), fold_ids=(0, 1))))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "selection.json"
+            path.write_text(json.dumps([dataclasses.asdict(r) for r in rows(matrix)]))
+            return run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation",
+                                 "ABACUS_6A_APPROVED_SELECTION": str(path)}, {"t6a_validation_matrix": matrix})
+
+    def test_a_bad_validation_selection_raises_before_any_fit(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        outside = tuple(enumerate_runs(horizons=(1,), fold_ids=(20,)))
+        cases = {
+            "the approved selection is empty": lambda m: [],
+            "repeats a spec": lambda m: [*m[:5], m[0]],
+            "outside the validation matrix": lambda m: outside,
+            "both cases and all five seeds": lambda m: [s for s in m if s.fold_id == 0 and s.seed != 4],
+        }
+        for message, rows in cases.items():
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                self.gate(rows)
 
 
 if __name__ == "__main__":

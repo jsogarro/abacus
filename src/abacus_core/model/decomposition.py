@@ -785,7 +785,7 @@ def fit_joint_heads(
         ar_coefficients=tuple(float(value) for value in solution[1:split]),
         spread_coefficients=tuple(float(value) for value in solution[split:]),
         residual_sum_of_squares=float(((fitted - labels) ** 2).sum()),
-        exclusion_counts=MappingProxyType(design.exclusion_reasons()),
+        exclusion_counts=dict(design.exclusion_reasons()),
         ar_rows_dropped=design.ar_rows_dropped,
     )
     return ar_head, decomp_head, report

@@ -274,32 +274,37 @@ def build_joint_fold_inputs_from_histories(
     fold: FoldWindow,
     horizon: int,
     panels: Mapping[int, PanelTensor],
-    targets: Tensor,
+    target_frames: Mapping[int, pd.DataFrame],
     target_nodes: Sequence[int],
     edge_index: Tensor,
     edge_type: Tensor,
     *,
     cpi_histories: Mapping[int, pd.Series[float]],
     component_histories: Mapping[int, Mapping[str, pd.Series[float]]],
-    labels: Sequence[float],
-    label_known_at: Sequence[pd.Timestamp],
     lag_months: int,
     arm: str = "arm1",
 ) -> FoldInputs:
     """The AR design, joint design and test rows for one (fold, horizon), then ``build_joint_fold_inputs``.
 
-    The three builders and the adapter take this call's one ``horizon`` and one ``lag_months``, so a
-    design and test rows for different horizons or lags cannot be paired. ``labels`` and
-    ``label_known_at`` are that horizon's CPI target table.
+    ``target_frames`` maps each horizon to its CPI target table (``target_value``,
+    ``target_known_at``). The labels, their publication dates and the target tensor all come from
+    ``target_frames[horizon]``, and the three builders take this call's one ``horizon`` and
+    ``lag_months``, so no caller can pair one horizon's design with another's labels or rows. A
+    horizon missing from ``target_frames`` raises.
     """
+    if horizon not in target_frames:
+        raise ValueError(f"there is no target frame for horizon {horizon}")
+    frame = target_frames[horizon]
+    values = frame["target_value"].to_numpy(dtype=float)
+    labels = values.tolist()
     ar_design = build_ar_design(
-        cpi_histories, fold=fold, horizon=horizon, labels=labels, label_known_at=label_known_at,
-        lag_months=lag_months)
+        cpi_histories, fold=fold, horizon=horizon, labels=labels,
+        label_known_at=list(pd.DatetimeIndex(frame["target_known_at"])), lag_months=lag_months)
     design = build_joint_design(ar_design, component_histories, lag_months=lag_months)
     test_rows = build_joint_test_rows(
         design, cpi_histories, component_histories, fold=fold, labels=labels, lag_months=lag_months)
     return build_joint_fold_inputs(
-        fold, horizon, panels, targets, target_nodes, edge_index, edge_type,
+        fold, horizon, panels, torch.tensor(values), target_nodes, edge_index, edge_type,
         design=design, test_rows=test_rows, arm=arm)
 
 
