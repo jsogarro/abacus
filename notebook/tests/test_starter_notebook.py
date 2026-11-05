@@ -7,8 +7,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 import pandas as pd
+import torch
 
 from abacus_core.timing import TimingPolicy, build_monthly_folds
 
@@ -453,6 +455,23 @@ class JointExecutionCellsTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "approved selection"):
             run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation"},
                          {"t6a_validation_matrix": ("candidate",)})
+
+    def test_the_smoke_cell_label_comparisons_hold_across_the_y_shapes(self):
+        import re
+
+        lines = [line for line in cell_source(SMOKE_CELL_ID).splitlines()
+                 if re.match(r"assert torch\.equal\(t6a_inputs\.(train|test)\.y", line)]
+        self.assertEqual(len(lines), 3)
+        y = torch.arange(5.0)
+        batch = SimpleNamespace(y=y, y_mask=y > 0)
+        inputs = SimpleNamespace(train=SimpleNamespace(y=y[[1, 3]][:, None]),
+                                 test=SimpleNamespace(y=y[[1, 3]][:, None], y_mask=(y > 0)[[1, 3]][:, None]))
+        namespace = {"torch": torch, "t6a_inputs": inputs, "t423_train_batch": batch, "t423_test_batch": batch,
+                     "t6a_train_pick": [1, 3], "t6a_test_pick": [1, 3]}
+        for line in lines:
+            exec(line, namespace)                                     # the cell's comparison holds on [B, 1] against [B]
+            with self.assertRaises(AssertionError):
+                exec(line.replace("[:, 0]", ""), dict(namespace))     # the unsliced comparison is False on shape alone
 
     def gate(self, rows, matrix=None):
         import dataclasses

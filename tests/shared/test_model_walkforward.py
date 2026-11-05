@@ -599,6 +599,15 @@ class JointAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no target frame for horizon 3"):
             self.from_histories(case, {6: other})
 
+    def test_helper_labels_are_columns_of_a_two_dimensional_y(self):
+        case = self.joint()
+        data, labels = case.data, case.targets                       # labels: the 1-D table a batch is built from
+        picks = list(case.design.positions)
+        self.assertEqual(tuple(data.train.y.shape), (len(picks), 1))
+        self.assertFalse(torch.equal(data.train.y, labels[picks]))   # the shape alone differs
+        self.assertTrue(torch.equal(data.train.y[:, 0], labels[picks]))
+        self.assertTrue(torch.equal(data.test.y_mask[:, 0], torch.isfinite(labels[list(case.rows.positions)])))
+
     def test_headed_fits_cross_a_forked_worker_like_serial_ones(self):
         case = self.joint()
         specs = [spec(c, seed=s, h=6, epochs=2) for c in CASES for s in SEEDS[:2]]

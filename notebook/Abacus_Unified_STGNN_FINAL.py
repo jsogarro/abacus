@@ -4803,9 +4803,9 @@ assert t6a_train_pos == [p for p in t423_train if p in set(t6a_train_pos)]
 assert torch.equal(t6a_inputs.train.x, t423_train_batch.x[[t423_train.index(p) for p in t6a_train_pos]])
 assert torch.equal(t6a_inputs.test.x, t423_test_batch.x[[t423_test.index(p) for p in t6a_test_pos]])
 t6a_train_pick, t6a_test_pick = [t423_train.index(p) for p in t6a_train_pos], [t423_test.index(p) for p in t6a_test_pos]
-assert torch.equal(t6a_inputs.train.y, t423_train_batch.y[t6a_train_pick])     # the helper's labels are 4.2.3's
-assert torch.equal(t6a_inputs.test.y, t423_test_batch.y[t6a_test_pick])
-assert torch.equal(t6a_inputs.test.y_mask, t423_test_batch.y_mask[t6a_test_pick])
+assert torch.equal(t6a_inputs.train.y[:, 0], t423_train_batch.y[t6a_train_pick])     # the helper's labels are 4.2.3's
+assert torch.equal(t6a_inputs.test.y[:, 0], t423_test_batch.y[t6a_test_pick])
+assert torch.equal(t6a_inputs.test.y_mask[:, 0], t423_test_batch.y_mask[t6a_test_pick])
 assert len(t6a_test_pos) + len(t6a_inputs.test_exclusions) == len(t423_test) and t6a_test_pos
 t6a_specs = enumerate_runs(horizons=(T423_H,), fold_ids=(T423_FOLD_ID,))
 t6a_results = run_matrix(t6a_specs, {(T423_H, T423_FOLD_ID, "arm1"): t6a_inputs}.__getitem__)
