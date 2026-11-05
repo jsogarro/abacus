@@ -1,4 +1,5 @@
 """Task 6a.2.5: per-fit artefacts (attention, embeddings, forecasts, run manifest) written and read back."""
+import dataclasses
 import json
 import os
 import shutil
@@ -8,11 +9,12 @@ from pathlib import Path
 from unittest import mock
 
 import numpy as np
+from torch import nn
 
 from abacus_core.model.artefacts import FORECASTS, MANIFEST, OUTPUTS, artefact_dir, iter_fits, read_fit, write_fit
 from abacus_core.model.walkforward import fit_one
 from abacus_core.run_manifest import RunManifestError, config_digest
-from test_model_walkforward import inputs, spec
+from test_model_walkforward import excluded, fold, inputs, spec
 
 from test_model_walkforward import setUpModule, tearDownModule  # noqa: F401  one thread, deterministic (PR-19.6)
 
@@ -26,6 +28,26 @@ def fitted(case="cpi_only", seed=0, arm="arm1", fold_id=0):
     if key not in FITS:
         FITS[key] = fit_one(spec(case, seed=seed, arm=arm, fold_id=fold_id, epochs=1), inputs(fold_id=fold_id, arm=arm))
     return FITS[key]
+
+
+def gapped_fit():
+    """A fit whose middle test origin is declared excluded: forecasts at origins 0 and 2 of the block only."""
+    window = fold(h=1, test=4)
+    middle = window.test_positions[1]
+    kept = [p for p in window.test_positions if p != middle]
+    data = inputs(test=4, nan_cpi=(middle,), test_positions=kept,
+                  test_exclusions=(dataclasses.replace(excluded(window, middle), detail="2025-10 level absent"),))
+    return window, middle, kept, fit_one(spec(epochs=1), data)
+
+
+def headed_fit(weight):
+    data = inputs(head=True)
+
+    def make():
+        head = nn.Linear(2, 1)
+        head.weight.data.fill_(weight), head.bias.data.fill_(0.0)
+        return head
+    return fit_one(spec(epochs=1), dataclasses.replace(data, make_head=make))
 
 
 class ArtefactTests(unittest.TestCase):
@@ -145,6 +167,36 @@ class ArtefactTests(unittest.TestCase):
         path.write_text(json.dumps(record))
         with self.assertRaisesRegex(ValueError, "config_hash"):
             read_fit(path.parent)
+
+    def test_exclusions_and_gapped_origins_round_trip(self):         # no forecast is invented for an excluded origin
+        window, middle, kept, result = gapped_fit()
+        record = read_fit(self.write(result)).record
+        self.assertEqual([f["origin"] for f in record["forecasts"]],
+                         [window.month_ends[p].isoformat() for p in kept])
+        self.assertEqual(len(record["forecasts"]), len(kept))
+        self.assertEqual(record["exclusions"], [{
+            "position": middle, "month": str(window.month_ends[middle].to_period("M")),
+            "reason": "missing_history", "detail": "2025-10 level absent"}])
+        self.assertEqual(read_fit(self.write(fitted(), self.root / "plain")).record["exclusions"], [])
+
+    def test_record_without_exclusions_reads_as_none(self):          # historical records carry no such field
+        path = self.write(fitted()) / FORECASTS
+        record = json.loads(path.read_text())
+        del record["exclusions"]
+        path.write_text(json.dumps(record))
+        self.assertEqual(read_fit(path.parent).record["exclusions"], [])
+
+    def test_initial_head_coefficients_reach_the_manifest(self):     # I4: same spec and features, different OLS start
+        half, quarter = (read_fit(self.write(headed_fit(w), self.root / str(w))).manifest for w in (0.5, 0.25))
+        self.assertNotEqual(half.config_hash, quarter.config_hash)
+        self.assertEqual(half.hyperparameters, quarter.hyperparameters)
+
+    def test_fit_copied_into_another_fold_slot_is_rejected(self):
+        source = self.write(fitted())
+        slot = self.root / "cpi_only" / "arm1" / "h01" / "fold001" / "seed0"
+        shutil.copytree(source, slot)
+        with self.assertRaisesRegex(ValueError, "does not match its directory"):
+            read_fit(slot)
 
     def test_arm5_has_no_graph_outputs(self):                        # D-061
         stored = read_fit(self.write(fitted(arm="arm5")))

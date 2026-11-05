@@ -1,9 +1,9 @@
 """Task 6a.2.5: per-fit artefacts for interpretability (7.2) and run identity (Invariant 7).
 
 One directory per fit, ``root/<case>/<arm>/hNN/foldNNN/seedN/``, holding
-``forecasts.json`` (the forecasts, losses, node order and wall time), ``outputs.npz``
-(encoder output, attention and embeddings at the origin step, and the graph they
-refer to) and ``manifest.json`` (the ``run_manifest`` document). Every file is
+``forecasts.json`` (the forecasts, the declared test exclusions, losses, node order and
+wall time), ``outputs.npz`` (encoder output, attention and embeddings at the origin step,
+and the graph they refer to) and ``manifest.json`` (the ``run_manifest`` document). Every file is
 written atomically and fsynced, the directory is fsynced after the payload renames
 and again after the manifest, and the manifest goes last, so a directory without one
 is an unfinished fit and is rewritten; a directory with one is never overwritten,
@@ -104,6 +104,8 @@ def write_fit(
         "model_id": result.forecasts[0].model_id if result.forecasts else None,
         "forecasts": [{"origin": f.origin.isoformat(), "target_date": f.target_date.isoformat(), "value": f.value}
                       for f in result.forecasts],
+        "exclusions": [{"position": e.position, "month": str(e.month), "reason": e.reason, "detail": e.detail}
+                       for e in result.test_exclusions],
         "losses": list(result.losses),
         "node_ids": list(result.node_ids),
         "graph_outputs": "origin_step" if result.attention else "none",
@@ -129,6 +131,7 @@ def read_fit(path: Path) -> PersistedFit:
                 f"seed{identity['seed']}")
     if path.resolve().parts[-5:] != expected or (manifest.arm, manifest.seed) != (identity["arm"], identity["seed"]):
         raise ValueError(f"{path}: the fit does not match its directory {'/'.join(expected)}")
+    record.setdefault("exclusions", [])                               # records written before the field read as none
     with np.load(path / OUTPUTS, allow_pickle=False) as stored:
         arrays: dict[str, NDArray[np.generic]] = {name: stored[name] for name in stored.files}
     return PersistedFit(manifest, record, arrays)
