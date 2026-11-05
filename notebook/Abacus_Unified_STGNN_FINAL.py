@@ -4890,6 +4890,9 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         t6a_full_specs = tuple(sorted(t6a_approved))
     else:
         raise ValueError(f"ABACUS_6A_PERIOD must be 'test' or 'validation', not {T6A_PERIOD!r}")
+    if "ABACUS_6A_ROOT" in os.environ:                                # an existing root fails now, not after the fits
+        t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
+        t6a_out.mkdir(parents=True, exist_ok=False)
     t6a_clock = {"start": time.perf_counter()}
     assert all(f.month_ends == tuple(month_ends) for h in HORIZONS for f in t312_folds[h])   # one grid
     t6a_folds = sorted({(s.horizon, s.fold_id) for s in t6a_full_specs})
@@ -4933,6 +4936,10 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     t6a_retained = sum(len(r.forecasts) for r in t6a_full if r.spec.seed == SEEDS[0])   # counted from the retained positions
     assert len(t6a_full_ensemble) == t6a_retained
     t6a_fit_seconds = [r.wall_seconds for r in t6a_full]
+    t6a_deficient = [r for r in t6a_full if r.head_report is not None and r.head_report.rank < r.head_report.n_parameters]
+    for t6a_fit in t6a_deficient:                                     # D-058: a rank-deficient start is reported, not hidden
+        print("RANK-DEFICIENT joint OLS start:", t6a_fit.spec.horizon, t6a_fit.spec.fold_id, t6a_fit.spec.case,
+              "seed", t6a_fit.spec.seed, t6a_fit.head_report)
     t6a_timing = {
         "period": T6A_PERIOD, "fits": len(t6a_full), "workers": T6A_WORKERS, "frames": len(t6a_frames),
         "frames_wall_s": round(t6a_clock["frames"] - t6a_clock["start"], 1),
@@ -4940,13 +4947,14 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         "fit_s_mean": round(float(np.mean(t6a_fit_seconds)), 2),
         "fit_s_max": round(float(np.max(t6a_fit_seconds)), 2),
         "fit_cpu_hours": round(budget_hours(1, float(np.sum(t6a_fit_seconds))), 2),
+        "test_exclusions": sum(len(r.test_exclusions) for r in t6a_full if (r.spec.case, r.spec.seed) == (CASES[0], SEEDS[0])),
+        "rank_deficient": [{"horizon": h, "fold_id": fold_id, "arm": arm}
+                           for h, fold_id, arm in sorted({(r.spec.horizon, r.spec.fold_id, r.spec.arm) for r in t6a_deficient})],
     }
     print("6a.EXE timing:", json.dumps(t6a_timing))
     print("6a.EXE:", len(t6a_full_ensemble), "seed-ensemble forecasts over", len(t6a_folds), "horizon-fold pairs x",
           len(CASES), "cases")
     if "ABACUS_6A_ROOT" in os.environ:
-        t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
-        t6a_out.mkdir(parents=True, exist_ok=False)
         (t6a_out / "timing.json").write_text(json.dumps(t6a_timing, indent=2) + "\n")
         pd.DataFrame([vars(e) for e in t6a_full_ensemble]).to_csv(t6a_out / "ensemble.csv", index=False)
 else:

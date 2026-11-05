@@ -16,6 +16,7 @@ from _walkforward import state_fingerprint
 from test_model_decomposition import wired_design, wired_fold
 from abacus_core.experiment_contracts import Forecast
 from abacus_core.model import decomposition as decomp
+from abacus_core.model.ar_skip import build_ar_design
 from abacus_core.model.decomposition import SpreadExclusion
 from abacus_core.model.loss import supervised_loss
 from abacus_core.model.training import fit_fixed_epochs, make_optimizer
@@ -573,11 +574,11 @@ class JointAdapterTests(unittest.TestCase):
                               "target_known_at": [pd.Timestamp("1989-01-01")] * len(parts.labels)})
         return {h: frame for h in (horizons or (parts.horizon,))}
 
-    def from_histories(self, case, frames=None, horizon=None):
+    def from_histories(self, case, frames=None, horizon=None, lag_months=1):
         parts = case.parts
         return build_joint_fold_inputs_from_histories(
             parts.fold, horizon or parts.horizon, case.panels, frames or self.frames(parts), (0,), *EDGES,
-            cpi_histories=parts.cpi_histories, component_histories=parts.component_histories, lag_months=1)
+            cpi_histories=parts.cpi_histories, component_histories=parts.component_histories, lag_months=lag_months)
 
     def test_history_adapter_builds_the_same_inputs_from_one_fold_and_horizon(self):
         case = self.joint()
@@ -598,6 +599,35 @@ class JointAdapterTests(unittest.TestCase):
         self.assertTrue(torch.equal(self.from_histories(case, {horizon: good, 6: other}).train.y, case.data.train.y))
         with self.assertRaisesRegex(ValueError, "no target frame for horizon 3"):
             self.from_histories(case, {6: other})
+
+    def test_history_adapter_drops_a_training_row_whose_label_is_published_after_the_fold_starts(self):
+        case = self.joint()
+        late = case.design.positions[-1]
+        frame = self.frames(case.parts)[case.parts.horizon].copy()
+        frame.loc[late, "target_known_at"] = case.parts.fold.test_start + pd.Timedelta(days=1)
+        data = self.from_histories(case, {case.parts.horizon: frame})
+        self.assertEqual(data.train.origin.tolist(), list(case.design.positions)[:-1])
+        self.assertNotIn(late, data.train.origin.tolist())
+
+    def test_history_adapter_builds_test_rows_at_the_lag_it_is_given(self):
+        parts = wired_fold()
+        case = self.joint(parts=parts)
+        design = decomp.build_joint_design(
+            build_ar_design(
+                parts.cpi_histories, fold=parts.fold, horizon=parts.horizon, labels=parts.labels.tolist(),
+                label_known_at=[pd.Timestamp("1989-01-01")] * len(parts.labels), lag_months=2),
+            parts.component_histories, lag_months=2)
+        rows = decomp.build_joint_test_rows(
+            design, parts.cpi_histories, parts.component_histories, fold=parts.fold, labels=parts.labels, lag_months=2)
+        lag_one = decomp.build_joint_test_rows(
+            design, parts.cpi_histories, parts.component_histories, fold=parts.fold, labels=parts.labels, lag_months=1)
+        self.assertFalse(torch.equal(torch.as_tensor(rows.ar_matrix), torch.as_tensor(lag_one.ar_matrix)))   # the lag changes the row
+        data = self.from_histories(case, lag_months=2)
+        expected = build_joint_fold_inputs(
+            parts.fold, parts.horizon, case.panels, torch.from_numpy(parts.labels).float(), (0,), *EDGES,
+            design=design, test_rows=rows)
+        self.assertTrue(torch.equal(data.head_test, expected.head_test))
+        self.assertTrue(torch.equal(data.head_train, expected.head_train))
 
     def test_helper_labels_are_columns_of_a_two_dimensional_y(self):
         case = self.joint()

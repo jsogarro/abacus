@@ -469,9 +469,9 @@ class JointExecutionCellsTest(unittest.TestCase):
         namespace = {"torch": torch, "t6a_inputs": inputs, "t423_train_batch": batch, "t423_test_batch": batch,
                      "t6a_train_pick": [1, 3], "t6a_test_pick": [1, 3]}
         for line in lines:
-            exec(line, namespace)                                     # the cell's comparison holds on [B, 1] against [B]
-            with self.assertRaises(AssertionError):
-                exec(line.replace("[:, 0]", ""), dict(namespace))     # the unsliced comparison is False on shape alone
+            comparison = line.removeprefix("assert ")                 # evaluated, so the check also holds under python -O
+            self.assertTrue(eval(comparison, namespace))              # the cell's comparison holds on [B, 1] against [B]
+            self.assertFalse(eval(comparison.replace("[:, 0]", ""), dict(namespace)))   # unsliced, it is False on shape alone
 
     def gate(self, rows, matrix=None):
         import dataclasses
@@ -486,6 +486,154 @@ class JointExecutionCellsTest(unittest.TestCase):
             path.write_text(json.dumps([dataclasses.asdict(r) for r in rows(matrix)]))
             return run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation",
                                  "ABACUS_6A_APPROVED_SELECTION": str(path)}, {"t6a_validation_matrix": matrix})
+
+    def drive(self, environment, matrix, validation_matrix=None, *, report=(3, 3), exclusions=()):
+        """Run the real EXE cell on stubs; return what it asked the helper, scaler, panels and frames for."""
+        import os
+        from collections import namedtuple
+        from types import SimpleNamespace
+        from unittest import mock
+
+        import numpy as np
+
+        from abacus_core.model import run_specs, walkforward
+        from abacus_core.seeding import SEEDS
+
+        month_ends = tuple(f"m{p}" for p in range(30))
+
+        def fold(fold_id, train, test):
+            return SimpleNamespace(fold_id=fold_id, month_ends=month_ends, train_positions=train, test_positions=test)
+
+        folds = {6: [fold(0, (0, 1, 2, 3), (12, 13)), fold(1, (0, 1, 2, 3, 4), (13, 14))],
+                 12: [fold(0, (0, 1, 2), (14, 15)), fold(1, (0, 1, 2, 3), (16, 17))]}
+        seen = self.seen = SimpleNamespace(frames=[], scalers=[], panels=[], built=[], specs=None)
+        EdgeKey = namedtuple("EdgeKey", "arm horizon fold_id n_nodes")
+        nodes, seasonal = ("n0", "n1"), "seasonal"
+
+        def frame(month_end):
+            seen.frames.append(month_end)
+            return (("frame", month_end),)
+
+        def scaler(table, node_ids, positions):
+            seen.scalers.append((table, node_ids, tuple(positions)))
+            return ("scaler", table, tuple(positions))
+
+        def panel(table, node_ids, seasonal_, scaler_):
+            seen.panels.append((table, scaler_))
+            return ("panel", table, scaler_)
+
+        def helper(fold_, horizon, panels, target_frames, target_nodes, edge_index, edge_type, **kwargs):
+            seen.built.append(SimpleNamespace(fold=fold_, horizon=horizon, panels=panels, target_frames=target_frames,
+                                              edges=(edge_index, edge_type), arm=kwargs["arm"], kwargs=kwargs))
+            return SimpleNamespace()
+
+        def run(specs, inputs_for, *, on_result=None, workers=1):
+            seen.specs = tuple(specs)
+            keys = list(dict.fromkeys((s.horizon, s.fold_id, s.arm) for s in specs))
+            seen.keys = keys
+            for key in keys:
+                inputs_for(key)
+            head_report = SimpleNamespace(rank=report[0], n_parameters=report[1])
+            return tuple(SimpleNamespace(spec=s, wall_seconds=1.0, losses=(0.5,), forecasts=(SimpleNamespace(value=1.0),) * 2,
+                                         test_exclusions=exclusions, head_report=head_report) for s in specs)
+
+        def ensemble(results):
+            return [SimpleNamespace(case=r.spec.case, value=f.value) for r in results if r.spec.seed == SEEDS[0]
+                    for f in r.forecasts]
+
+        namespace = {
+            "np": np, "pd": pd, "torch": torch, "budget_hours": run_specs.budget_hours, "HORIZONS": (6, 12),
+            "T423_H": 6, "month_ends": month_ends, "t312_folds": folds, "t312_nodes": nodes, "t423_seasonal": seasonal,
+            "t423_frame": frame, "fit_node_scaler": scaler, "build_panel_tensor": panel, "EdgeKey": EdgeKey,
+            "EDGE_INDEX": {EdgeKey("arm1", h, f, len(nodes)): SimpleNamespace(edge_index=("ei", h, f), edge_type=("et", h, f))
+                           for h in (6, 12) for f in (0, 1)},
+            "cpi_pi_target_frames": {}, "t425_cpi": 0, "t425b_cpi": {}, "t425b_components": {}, "T425A_LAG": 1,
+            "t6a_matrix": matrix, "t6a_validation_matrix": validation_matrix,
+        }
+        with mock.patch.object(walkforward, "build_joint_fold_inputs_from_histories", helper), \
+                mock.patch.object(walkforward, "run_matrix", run), mock.patch.object(walkforward, "ensemble", ensemble):
+            printed = run_exe_cell({"ABACUS_6A_WORKERS": "1", **environment}, namespace)
+        return seen, folds, namespace, printed
+
+    def check_the_calls(self, seen, folds, namespace, specs):
+        keys = sorted({(s.horizon, s.fold_id, s.arm) for s in specs})
+        self.assertEqual(seen.specs, tuple(specs))
+        self.assertEqual(seen.keys, sorted(seen.keys))
+        self.assertEqual(sorted(seen.keys), keys)
+        positions = sorted({p for h, f, _ in keys for p in (*folds[h][f].train_positions, *folds[h][f].test_positions)})
+        self.assertEqual(sorted(seen.frames), sorted(f"m{p}" for p in positions))           # frames only for the selected folds
+        self.assertEqual(len(seen.built), len(keys))
+        for call, (h, fold_id, arm) in zip(seen.built, keys):
+            fold = folds[h][fold_id]
+            self.assertIs(call.fold, fold)                                                  # this horizon's fold
+            self.assertEqual(call.horizon, h)
+            self.assertEqual(call.arm, arm)
+            self.assertEqual(call.edges, (("ei", h, fold_id), ("et", h, fold_id)))          # this horizon's graph
+            frames = {p: ("frame", f"m{p}") for p in (*fold.train_positions, *fold.test_positions)}
+            scaler = ("scaler", frames[fold.test_positions[0]], fold.train_positions)       # one vintage, fitted on train only
+            self.assertEqual(call.panels, {p: ("panel", frames[p], scaler) for p in frames})   # each panel from its own frame
+        self.assertEqual([s[0] for s in seen.scalers], [("frame", f"m{folds[h][f].test_positions[0]}") for h, f, _ in keys])
+        self.assertEqual([s[2] for s in seen.scalers], [folds[h][f].train_positions for h, f, _ in keys])
+
+    def test_a_valid_validation_selection_runs_only_itself_on_each_horizons_own_inputs(self):
+        import dataclasses
+        import json
+
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(sorted(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1))))
+        selection = enumerate_runs(horizons=(6, 12), fold_ids=(1,))[::-1] + enumerate_runs(horizons=(6,), fold_ids=(0,))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "selection.json"
+            path.write_text(json.dumps([dataclasses.asdict(r) for r in selection]))
+            seen, folds, namespace, printed = self.drive(
+                {"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation", "ABACUS_6A_APPROVED_SELECTION": str(path)},
+                matrix, matrix)
+        self.assertEqual(seen.specs, tuple(sorted(selection)))
+        self.assertNotEqual(seen.specs, matrix)
+        self.assertEqual({s.horizon for s in seen.specs}, {6, 12})
+        self.check_the_calls(seen, folds, namespace, tuple(sorted(selection)))
+        self.assertIn('"period": "validation"', printed)
+
+    def test_the_test_period_runs_the_test_matrix_on_each_horizons_own_inputs(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
+        seen, folds, namespace, printed = self.drive({"ABACUS_6A_FULL": "1"}, matrix)
+        self.check_the_calls(seen, folds, namespace, matrix)
+        self.assertIn('"period": "test"', printed)
+
+    def test_an_existing_output_root_fails_before_any_frame_is_built(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaises(FileExistsError):
+                self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_ROOT": directory}, matrix)
+        self.assertEqual(self.seen.frames, [])
+        self.assertIsNone(self.seen.specs)
+
+    def test_the_run_reports_exclusions_and_rank_deficient_folds(self):
+        import json
+
+        from abacus_core.model.run_specs import CASES, enumerate_runs
+        from abacus_core.seeding import SEEDS
+
+        matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0,)))
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "run"
+            _, _, _, printed = self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_ROOT": str(out)}, matrix,
+                                          report=(2, 3), exclusions=("one", "two"))
+            timing = json.loads((out / "timing.json").read_text())
+            self.assertEqual(sorted(p.name for p in out.iterdir()), ["ensemble.csv", "timing.json"])
+            self.assertEqual(pd.read_csv(out / "ensemble.csv").columns.tolist(), ["case", "value"])   # the stub's own columns
+        self.assertEqual(timing["test_exclusions"], 2 * 2)                       # per horizon-fold pair, once per case-seed
+        self.assertEqual(timing["rank_deficient"], [{"horizon": 6, "fold_id": 0, "arm": "arm1"},
+                                                    {"horizon": 12, "fold_id": 0, "arm": "arm1"}])
+        self.assertEqual(printed.count("RANK-DEFICIENT joint OLS start:"), len(matrix))
+        clean = self.drive({"ABACUS_6A_FULL": "1"}, matrix)[3]
+        self.assertNotIn("RANK-DEFICIENT", clean)
+        self.assertIn('"rank_deficient": []', clean)
 
     def test_a_bad_validation_selection_raises_before_any_fit(self):
         from abacus_core.model.run_specs import enumerate_runs

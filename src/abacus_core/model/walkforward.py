@@ -289,8 +289,9 @@ def build_joint_fold_inputs_from_histories(
     ``target_frames`` maps each horizon to its CPI target table (``target_value``,
     ``target_known_at``). The labels, their publication dates and the target tensor all come from
     ``target_frames[horizon]``, and the three builders take this call's one ``horizon`` and
-    ``lag_months``, so no caller can pair one horizon's design with another's labels or rows. A
-    horizon missing from ``target_frames`` raises.
+    ``lag_months``, so the design, labels and rows cannot disagree on either. A horizon missing from
+    ``target_frames`` raises. A ``FoldWindow`` carries no horizon, so the caller must pass the fold built
+    for ``horizon``; a fold of another horizon is accepted and fitted with the wrong purge and embargo.
     """
     if horizon not in target_frames:
         raise ValueError(f"there is no target frame for horizon {horizon}")
