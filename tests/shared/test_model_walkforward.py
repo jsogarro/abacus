@@ -554,24 +554,25 @@ class EnsembleTests(unittest.TestCase):
         self.assertEqual(out[0].mean, 0.0)                           # |mean − 0| = 0, not mean|e| = 0.8
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class JointAdapterTests(unittest.TestCase):
     """``build_joint_fold_inputs`` on main's joint fixture: h = 6, joint rows 13..59, twelve test origins."""
 
-    def joint(self, *, aux="none", absent=None, parts=None, **membership):
+    def joint(self, *, aux="none", absent=None, absent_nodes=(), parts=None, horizon=None, edit_design=None,
+              edit_rows=None):
         parts = parts or wired_fold()
         design = wired_design(parts)
         rows = decomp.build_joint_test_rows(
             design, parts.cpi_histories, parts.component_histories, fold=parts.fold, labels=parts.labels, lag_months=1)
+        design = edit_design(design) if edit_design else design
+        rows = edit_rows(rows) if edit_rows else rows
         months = len(parts.fold.month_ends)
         gen = torch.Generator().manual_seed(7)
         features = torch.randn(months, len(NODES), len(FEATURE_NAMES), generator=gen)
         features[..., OBSERVED] = 1.0
         for position in absent or ():                                  # CPI unobserved through this origin's whole window
             features[:position + 1, 0, OBSERVED] = 0.0
+        for node in absent_nodes:
+            features[:, node, OBSERVED] = 0.0
         panel = PanelTensor(features, pd.PeriodIndex(parts.fold.month_ends, freq="M"), NODES)
         cpi = torch.from_numpy(parts.labels).float()
         if aux == "none":
@@ -579,10 +580,10 @@ class JointAdapterTests(unittest.TestCase):
         else:
             extra = torch.randn(months, 3, generator=gen) if aux == "labelled" else torch.full((months, 3), math.nan)
             targets, nodes = torch.cat([cpi[:, None], extra], dim=1), (0, 1, 2, 3)
+        panels = {p: panel for p in range(months)}
         data = build_joint_fold_inputs(
-            parts.fold, parts.horizon, {p: panel for p in range(months)}, targets, nodes, *EDGES,
-            design=design, test_rows=rows, **membership)
-        return SimpleNamespace(parts=parts, design=design, rows=rows, data=data, targets=targets)
+            parts.fold, horizon or parts.horizon, panels, targets, nodes, *EDGES, design=design, test_rows=rows)
+        return SimpleNamespace(parts=parts, design=design, rows=rows, data=data, targets=targets, panels=panels)
 
     def test_scale_and_step_zero_prediction_are_the_joint_ols_contract(self):
         case = self.joint()
@@ -607,8 +608,9 @@ class JointAdapterTests(unittest.TestCase):
         data = case.data
         self.assertTrue(torch.isfinite(data.head_train).all() and torch.isfinite(data.head_test).all())
         self.assertEqual(tuple(data.head_train.shape), (len(case.design.positions), len(case.design.names)))
-        self.assertTrue(torch.equal(data.head_train[:, :len(case.design.ar_names)],
-                                    torch.from_numpy(case.design.ar_matrix).float()))
+        self.assertTrue(torch.equal(data.head_train, torch.from_numpy(case.design.matrix).float()))
+        self.assertTrue(torch.equal(data.head_test, torch.from_numpy(
+            np.hstack([case.rows.ar_matrix, case.rows.spread_matrix])).float()))
 
     def train(self, case, epochs=2):
         data = case.data
@@ -688,13 +690,72 @@ class JointAdapterTests(unittest.TestCase):
 
     def test_a_supplied_scale_must_match_the_selected_rows(self):
         case = self.joint()
-        wrong = case.data.scale._replace(mean=case.data.scale.mean + 1)
-        window = case.parts.fold
-        with self.assertRaises(ValueError):
-            build_fold_inputs(window, 6, {p: PanelTensor(torch.zeros(len(window.month_ends), len(NODES), len(FEATURE_NAMES)),
-                                                         pd.PeriodIndex(window.month_ends, freq="M"), NODES)
-                                          for p in range(len(window.month_ends))},
-                              case.targets, (0,), *EDGES, train_positions=list(case.design.positions), scale=wrong)
+        window, good = case.parts.fold, case.data.scale
+
+        def build(scale):
+            return build_fold_inputs(window, 6, case.panels, case.targets, (0,), *EDGES,
+                                     train_positions=list(case.design.positions), scale=scale)
+
+        self.assertTrue(torch.equal(build(good).scale.mean, good.mean))                   # control: the right scale passes
+        for name, wrong in (("mean", good._replace(mean=good.mean + 1)), ("scale", good._replace(scale=good.scale * 2))):
+            with self.subTest(differs=name), self.assertRaisesRegex(ValueError, "supplied target scale"):
+                build(wrong)
+
+    def test_the_head_report_is_carried_and_reports_rank_deficiency(self):      # D-058
+        case = self.joint()
+        report = case.data.head_report
+        self.assertEqual((report.rank, report.n_parameters, report.positions),
+                         (len(case.design.names) + 1, len(case.design.names) + 1, case.design.positions))
+        self.assertFalse(report.rank_deficient)
+        self.assertIs(fit_one(spec(h=6, epochs=1), case.data).head_report, report)
+        self.assertIsNone(inputs().head_report)
+        self.assertIsNone(fit_one(spec(epochs=1), inputs()).head_report)
+
+        def duplicate_spreads(design):
+            rows = tuple(dataclasses.replace(r, spread_features=np.repeat(r.spread_features[:1], 2)) for r in design.rows)
+            return dataclasses.replace(design, rows=rows)
+
+        deficient = self.joint(edit_design=duplicate_spreads).data.head_report
+        self.assertTrue(deficient.rank_deficient)
+        self.assertEqual((deficient.rank, deficient.n_parameters), (len(case.design.names), len(case.design.names) + 1))
+
+    def test_the_ols_is_fitted_once_per_fold(self):
+        with mock.patch("abacus_core.model.walkforward.fit_fold_heads", wraps=decomp.fit_fold_heads) as spy:
+            case = self.joint()
+            case.data.make_head()
+            fit_one(spec(h=6, epochs=1), case.data)
+        self.assertEqual(spy.call_count, 1)
+
+    def test_mismatched_test_rows_are_rejected(self):
+        def trim(rows):
+            return dataclasses.replace(rows, ar_matrix=rows.ar_matrix[:, :-1])
+
+        def trim_spread(rows):
+            return dataclasses.replace(rows, spread_matrix=rows.spread_matrix[:, :-1])
+
+        def one_row(rows):                                           # would broadcast to every position
+            return dataclasses.replace(rows, ar_matrix=rows.ar_matrix[:1], spread_matrix=rows.spread_matrix[:1])
+
+        def short_ar(rows):
+            return dataclasses.replace(rows, ar_matrix=rows.ar_matrix[:-1])
+
+        for name, edit, message in (("ar width", trim, "design's columns"), ("spread width", trim_spread, "design's columns"),
+                                    ("one row", one_row, "one feature row"), ("short ar", short_ar, "one feature row")):
+            with self.subTest(case=name), self.assertRaisesRegex(ValueError, message):
+                self.joint(edit_rows=edit)
+        with self.assertRaisesRegex(ValueError, "different horizon"):
+            self.joint(horizon=3)
+
+    def test_labelled_auxiliaries_at_absent_nodes_stay_out_of_the_loss(self):   # D-052
+        for nodes in ((1, 2, 3), (2,)):
+            with self.subTest(absent=nodes):
+                labelled = fit_one(spec("forecast_all", h=6, epochs=3), self.joint(aux="labelled", absent_nodes=nodes).data)
+                masked = fit_one(spec("forecast_all", h=6, epochs=3), self.joint(aux="masked", absent_nodes=nodes).data)
+                present = fit_one(spec("forecast_all", h=6, epochs=3), self.joint(aux="labelled").data)
+                if nodes == (1, 2, 3):
+                    self.assertEqual(labelled.losses, masked.losses)
+                    self.assertEqual([f.value for f in labelled.forecasts], [f.value for f in masked.forecasts])
+                self.assertNotEqual(labelled.losses, present.losses)
 
     def test_labelled_auxiliaries_are_inert_under_cpi_only_and_masked_ones_equal_k1(self):
         k1 = fit_one(spec("cpi_only", h=6, epochs=3), self.joint().data)
@@ -708,3 +769,7 @@ class JointAdapterTests(unittest.TestCase):
         self.assertNotEqual(forecast_all.losses, k1.losses)
         with self.assertRaises(ValueError):
             RunSpec(case="cpi_only", arm="arm1", horizon=6, fold_id=0, seed=0, lam=0.2, **SMALL)
+
+
+if __name__ == "__main__":
+    unittest.main()

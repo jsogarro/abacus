@@ -25,7 +25,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import NamedTuple, TypeVar, cast
 
 import numpy as np
@@ -39,7 +39,7 @@ from abacus_core.model.dataset import Sample, WindowDataset
 from abacus_core.model.decoder import STGNN, MLPDecoder
 from abacus_core.model.ar_skip import ArHead
 from abacus_core.model.decomposition import (
-    DecompHead, JointDesign, JointTestRows, SpreadExclusion, fit_fold_heads, linear_terms as joint_linear_terms,
+    DecompHead, JointDesign, JointFitReport, JointTestRows, SpreadExclusion, fit_fold_heads, linear_terms as joint_linear_terms,
 )
 from abacus_core.model.loss import TargetScale, fit_target_scale, label_mask, supervised_loss
 from abacus_core.model.rgat import RGATStack
@@ -174,6 +174,7 @@ class FoldInputs:
     head_train: Tensor | None = None
     head_test: Tensor | None = None
     test_exclusions: tuple[SpreadExclusion, ...] = ()
+    head_report: JointFitReport | None = None    # the joint OLS fit's rank record (D-058); None for headless inputs
 
     def __post_init__(self) -> None:
         train_positions = _positions(self.train)
@@ -308,28 +309,35 @@ def build_joint_fold_inputs(
     The training set is ``design.positions`` and the forecasts are ``test_rows.positions``, with
     ``test_rows.exclusions`` recorded. The scale and both heads come from one ``fit_fold_heads`` call
     on D-052's mask over the selected batches. ``make_head`` deep-copies the untrained OLS template,
-    so no fit sees another's trained weights. Histories and OLS are the caller's and ``decomposition``'s.
+    so no fit sees another's trained weights. ``head_report`` carries that fit's rank and column count
+    (D-058); a rank-deficient design is reported, not refused. Histories and OLS are the caller's and
+    ``decomposition``'s. The test rows carry no horizon or lag, so a matrix built for another horizon or
+    lag of the same width, or with its rows shuffled, cannot be detected here; only the row count is checked.
     """
     if design.horizon != horizon:
         raise ValueError("the joint design was built for a different horizon")
     if test_rows.ar_matrix.shape[1] != len(design.ar_names) or test_rows.spread_matrix.shape[1] != len(design.spread_names):
         raise ValueError("the test rows do not have the design's columns")
+    n_test = len(test_rows.positions)
+    if test_rows.ar_matrix.shape[0] != n_test or test_rows.spread_matrix.shape[0] != n_test:
+        raise ValueError("the test rows need exactly one feature row per forecast position")
     rows, test = list(design.positions), list(test_rows.positions)
     draft = build_fold_inputs(
         fold, horizon, panels, targets, target_nodes, edge_index, edge_type, arm=arm, train_positions=rows,
         test_positions=test, test_exclusions=test_rows.exclusions)
     table = targets.reshape(targets.shape[0], -1)
-    ar_head, decomp_head, _, scale = fit_fold_heads(design, table, _fit_mask(table, rows, draft.train, draft.target_nodes))
+    ar_head, decomp_head, report, scale = fit_fold_heads(design, table, _fit_mask(table, rows, draft.train, draft.target_nodes))
     template = _JointLinearHead(ar_head, decomp_head)
-    grid = torch.full((table.shape[0], len(design.names)), math.nan)    # NaN off the selected rows, so a misplaced row shows
+    grid = torch.full((table.shape[0], len(design.names)), math.nan)    # NaN off the selected rows, so an unwritten row shows
     for positions, ar, spread in ((rows, design.ar_matrix, design.spread_matrix),
                                   (test, test_rows.ar_matrix, test_rows.spread_matrix)):
         grid[positions] = torch.from_numpy(np.hstack([ar, spread])).float()
-    return build_fold_inputs(
+    inputs = build_fold_inputs(
         fold, horizon, panels, targets, target_nodes, edge_index, edge_type, arm=arm, train_positions=rows,
         test_positions=test, test_exclusions=test_rows.exclusions,
         make_head=lambda: copy.deepcopy(template), head_features=grid, scale=scale,
     )
+    return replace(inputs, head_report=report)
 
 
 def inputs_digest(inputs: FoldInputs, *, initial_head_state: Mapping[str, Tensor] | None = None) -> str:
@@ -381,6 +389,7 @@ class FitResult(NamedTuple):
     seed_record: SeedRecord
     wall_seconds: float
     test_exclusions: tuple[SpreadExclusion, ...] = ()   # declared test origins not forecast
+    head_report: JointFitReport | None = None           # the joint OLS start's rank and column count; not in the digest
 
 
 def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
@@ -435,7 +444,7 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
         edge_index=inputs.edge_index, edge_type=inputs.edge_type, node_ids=inputs.node_ids,
         inputs_digest=inputs_digest(inputs, initial_head_state=initial_head_state), seed_record=record,
         wall_seconds=time.perf_counter() - started,
-        test_exclusions=inputs.test_exclusions,
+        test_exclusions=inputs.test_exclusions, head_report=inputs.head_report,
     )
 
 
