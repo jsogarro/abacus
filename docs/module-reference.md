@@ -2330,6 +2330,58 @@ feature tensor the encoder reads.
   positive int, and `FloatingPointError` for a non-finite loss or gradient,
   before the optimizer steps.
 
+### model/run_specs.py — Task 6a.0.1
+
+The out-of-sample run matrix: one `RunSpec` per (case, arm, horizon, fold,
+seed). The module enumerates and counts; it fits nothing, reads no file and
+does not import `torch`, so enumeration is device-neutral and identical on any
+machine. It imports `tcn`, `training`, `seeding`, `timing` and `pandas`.
+
+- `CASES = ("cpi_only", "forecast_all")`, `ARMS = ("arm1", ..., "arm5")` and
+  `LAMBDA = 0.2`: `cpi_only` is λ = 0 and `forecast_all` is λ > 0 (PR-12.1),
+  run on the same folds, graphs and seeds so the H2 contrast is paired.
+  `LAMBDA` is the starting value for the forecast-all case (PR-11.1).
+- `RunSpec`: a frozen, keyword-only, ordered dataclass with `horizon`,
+  `fold_id`, `arm`, `case`, `seed`, `lam` and the defaulted `lr`, `hidden`,
+  `dropout`, `epochs` (from `training` and `tcn`). Instances order by horizon,
+  fold, then arm, so each (horizon, fold, arm) input is built once per pass.
+  Construction raises `ValueError` for an unknown case or arm, a horizon off
+  the 1, 3, 6, 12 ladder, a `fold_id` that is not a non-negative int, a seed
+  outside `0..2**32-1`, a non-positive `hidden` or `epochs`, a `lr` that is not
+  finite and positive, a `dropout` outside `[0, 1)`, or a `lam` that breaks the
+  case rule (`cpi_only` needs exactly 0, `forecast_all` a finite value above 0).
+  `hyperparameters` returns `{"lr", "hidden", "dropout", "lam", "epochs"}`.
+- `enumerate_runs(*, horizons, fold_ids, arms=("arm1",), seeds=SEEDS,
+  cases=CASES, lam=LAMBDA, lr=..., hidden=..., dropout=..., epochs=...) ->
+  tuple[RunSpec, ...]`: the sorted product of cases, arms, horizons, folds and
+  seeds. `cpi_only` always carries λ = 0. It raises `ValueError` if the
+  product holds a duplicate fit, for example a repeated fold id.
+- `budget_hours(n_fits, seconds_per_fit) -> float`: `n_fits * seconds_per_fit
+  / 3600`, the arithmetic of PR-18.2's ledger. It is a conversion of a
+  caller-supplied rate; the module holds no measured per-fit time.
+- `test_fold_ids(folds) -> tuple[int, ...]`: the original `fold_id`s of the
+  `FoldWindow`s whose whole forecast block lies in 2010-01 to 2025-12 (PR-3.9).
+  Blocks that end before 2010-01 are skipped. It raises `ValueError` for a
+  block that straddles 2010-01 or 2025-12, and for duplicate fold ids.
+- `scored_validation_fold_ids(folds, horizon) -> tuple[int, ...]`: the original
+  ids of 2000-2009 forecast blocks whose last label is observed by 2009-12-31
+  (PR-3.14). Only whole calendar quarters qualify: three consecutive months
+  starting in January, April, July or October. A validation-period block of any
+  other shape raises `ValueError`, as does one that straddles 2010-01 or a
+  horizon off the ladder. Annual geometry therefore has no scored validation
+  folds to enumerate, and the notebook reports validation as unavailable
+  there rather than passing a reduced set.
+
+The notebook cell `6a.0.1-run` calls these functions on each horizon's own
+folds (`t312_folds[h]`), because the horizons do not share validation ids. It
+defines `t6a_quarterly` (`TEST_MONTHS == 3`), `t6a_test_ids`, `T6A_FOLDS` (the
+test-fold count, asserted equal across horizons), `t6a_matrix` (the Arm 1 test
+matrix, sorted) and `T6A_PR_18_1_FITS = 14_080`. With quarterly folds it also
+defines `t6a_validation_matrix`, the unreduced candidate set; with annual
+folds `t6a_validation_matrix` is `None` and the cell prints that validation is
+unavailable. It prints the test and validation counts and `budget_hours` at
+20, 30, 60 and 120 seconds per fit. It executes no model.
+
 ### model/ar_skip.py — Task 4.2.4a
 
 The CPI own-history AR term and the own-history skip for Option C,
