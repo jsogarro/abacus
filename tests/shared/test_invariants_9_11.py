@@ -46,6 +46,10 @@ class PublicationLagTests(unittest.TestCase):
             history(late), ORIGIN, LAGS, {("B", STAMP): ("2020-01", "2020-02")}
         )
         self.assertEqual(used, frozenset({("B", STAMP)}))
+        extra = {("B", STAMP): ("2020-01", "2020-02"), ("B", "2020-05-31"): ("2020-02", "2020-03"),
+                 ("Z", STAMP): ("2020-02", "2020-03")}
+        self.assertEqual(assert_publication_lags(history(late), ORIGIN, LAGS, extra),
+                         frozenset({("B", STAMP)}))
 
     def test_late_reference_raises(self) -> None:
         """A matching frozen record must not excuse a look-ahead: only the lag check can refuse it."""
