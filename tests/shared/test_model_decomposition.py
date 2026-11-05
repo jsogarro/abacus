@@ -1228,6 +1228,47 @@ class JointTestRowsTests(unittest.TestCase):
             )
         self.assertIn(str(outside), str(caught.exception))
 
+    def test_a_foreign_position_in_neither_window_raises(self):
+        parts = wired_fold()
+        design = wired_design(parts)
+        outside = len(parts.fold.month_ends) + 5
+        foreign = replace(design, rows=(*design.rows, replace(design.rows[-1], position=outside)))
+        with self.assertRaises(DecompositionError) as caught:
+            decomp.build_joint_test_rows(
+                foreign, parts.cpi_histories, parts.component_histories,
+                fold=parts.fold, labels=parts.labels,
+            )
+        self.assertIn(str(outside), str(caught.exception))
+
+    def test_gaps_in_both_histories_at_a_labelled_origin_raise_the_cpi_error(self):
+        parts = wired_fold()
+        position = parts.fold.test_positions[5]
+        self.with_cpi_gap(parts, position)
+        self.with_component_gap(parts, position)
+        with self.assertRaises(decomp._IncompleteArHistory):
+            self.rows(parts)
+
+    def test_a_stated_lag_must_match_the_design(self):
+        parts = wired_fold()
+        design = wired_design(parts, lag_months=2)
+        stated = decomp.build_joint_test_rows(
+            design, parts.cpi_histories, parts.component_histories,
+            fold=parts.fold, labels=parts.labels, lag_months=2,
+        )
+        omitted = decomp.build_joint_test_rows(
+            design, parts.cpi_histories, parts.component_histories,
+            fold=parts.fold, labels=parts.labels,
+        )
+        np.testing.assert_array_equal(stated.ar_matrix, omitted.ar_matrix)
+        np.testing.assert_array_equal(stated.spread_matrix, omitted.spread_matrix)
+        with self.assertRaises(DecompositionError) as caught:
+            decomp.build_joint_test_rows(
+                design, parts.cpi_histories, parts.component_histories,
+                fold=parts.fold, labels=parts.labels, lag_months=1,
+            )
+        self.assertIn("1", str(caught.exception))
+        self.assertIn("2", str(caught.exception))
+
     def test_differing_anchors_raise_with_or_without_a_label(self):
         for labelled in (True, False):
             with self.subTest(labelled=labelled):

@@ -449,6 +449,8 @@ class JointDesign:
     dropped. The AR design's own exclusions are unchanged and stay on it;
     :attr:`ar_rows` records how many rows were available to intersect, so
     ``ar_rows - len(rows)`` is what the decomposition head costs the fit.
+    ``lag_months`` is the lag both history builders used; test rows are built with
+    the same value.
     """
 
     horizon: int
@@ -838,8 +840,13 @@ def build_joint_test_rows(
     *,
     fold: FoldWindow,
     labels: Sequence[float],
+    lag_months: int | None = None,
 ) -> JointTestRows:
     """Both heads' rows for every test origin, with the AR terms and lag of ``design``.
+
+    ``lag_months`` is optional and only checked: the rows always use ``design.lag_months``,
+    and a stated value that differs from it raises. Raises if a design position is outside
+    the fold's training rows.
 
     A missing required month raises at a test origin with a finite label (D-056). Where
     there is no label either, nothing can be scored at that horizon (DU-004), so the
@@ -851,12 +858,18 @@ def build_joint_test_rows(
     """
     steps = _check_horizon(design.horizon)
     lag = _check_lag(design.lag_months)
+    if lag_months is not None and lag_months != lag:
+        raise DecompositionError(
+            f"lag_months {lag_months} differs from the design's lag_months {lag}"
+        )
     short_lags, sd_window = parse_ar_feature_names(design.ar_names, steps)
     if len(labels) != len(fold.month_ends):
         raise DecompositionError("labels must have one entry per month end")
-    foreign = sorted(set(design.positions) - set(fold.train_positions))
-    if foreign:
-        raise DecompositionError(f"design positions {foreign} are not in this fold's training rows")
+    outside_training = sorted(set(design.positions) - set(fold.train_positions))
+    if outside_training:
+        raise DecompositionError(
+            f"design positions {outside_training} are not in fold.train_positions"
+        )
     absent = [
         p for p in fold.test_positions
         if p not in cpi_histories or p not in component_histories

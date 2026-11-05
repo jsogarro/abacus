@@ -2461,7 +2461,8 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
   `JointDesign.exclusions`. The AR design is read, never modified;
   `ar_rows_dropped` is what the second head costs the fit. Each row is a
   `JointDesignRow` (`position`, `origin`, `anchor`, `ar_features`,
-  `spread_features`, `label`); each exclusion is a `SpreadExclusion`
+  `spread_features`, `label`); `JointDesign.lag_months` is the lag both history
+  builders used and the one `build_joint_test_rows` reads; each exclusion is a `SpreadExclusion`
   (`position`, `month`, `reason`, `detail`), mirroring `ar_skip`'s pair.
 - `fit_joint_heads(design, *, target_mean, device=None)` returns an
   `ArHead`, a `DecompHead` and a `JointFitReport`. One float64 least squares
@@ -2486,8 +2487,9 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
   the same rows. It raises if the design's labels are not target column 0, or
   if the mask would drop a joint row.
 - `build_joint_test_rows(design, cpi_histories, component_histories, *, fold,
-  labels) -> JointTestRows` builds both heads' rows for every test origin, with
-  the AR terms and lag `design` was built with. `JointTestRows` holds
+  labels, lag_months=None) -> JointTestRows` builds both heads' rows for every test origin, with
+  the AR terms and lag `design` was built with. `lag_months` is optional and only
+  checked: a value differing from `design.lag_months` raises. `JointTestRows` holds
   `positions`, `ar_matrix`, `spread_matrix` and `exclusions`. A gap raises at an
   origin with a finite label, and is recorded as a `SpreadExclusion` where
   there is no label either (D-056, DU-004, D-072); differing anchors, an absent
@@ -2524,7 +2526,7 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
-`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98) and
+`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (107) and
 `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
