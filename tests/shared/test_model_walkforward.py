@@ -276,12 +276,12 @@ class FitTests(unittest.TestCase):
         data = self.with_coefficients(inputs(head=True), 0.5)
         state = data.make_head().state_dict()
         base = inputs_digest(data, initial_head_state=state)
-        exclusion = SpreadExclusion(position=0, month=pd.Period("2000-01"), reason="r", detail="a")
-        flagged = dataclasses.replace(data, test_exclusions=(exclusion,))
-        self.assertNotEqual(
-            inputs_digest(flagged, initial_head_state=state),
-            inputs_digest(dataclasses.replace(flagged, test_exclusions=(dataclasses.replace(exclusion, detail="b"),)),
-                          initial_head_state=state))
+        window = fold(h=1, test=4)
+        middle = window.test_positions[1]
+        kept = [p for p in window.test_positions if p != middle]
+        flagged = inputs(test=4, nan_cpi=(middle,), test_positions=kept, test_exclusions=(excluded(window, middle),))
+        detailed = dataclasses.replace(flagged, test_exclusions=(dataclasses.replace(excluded(window, middle), detail="x"),))
+        self.assertNotEqual(inputs_digest(flagged), inputs_digest(detailed))
         variants = {
             "dtype": {k: v.double() for k, v in state.items()},
             "key": {"renamed." + k: v for k, v in state.items()},
