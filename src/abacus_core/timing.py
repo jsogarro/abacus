@@ -694,7 +694,7 @@ def scoreable_validation_origins(
     bound = pd.Period(_timestamp(label_bound, "label_bound"), freq="M")
 
     def scoreable(quarter: pd.Period) -> bool:
-        return cast(pd.Period, pd.Period(quarter.end_time, freq="M") + months) <= bound
+        return pd.Period(quarter.end_time, freq="M") + months <= bound
 
     scored: list[tuple[int, int, pd.Timestamp]] = []
     quarters: set[pd.Period] = set()
@@ -723,5 +723,5 @@ def scoreable_validation_origins(
         positions=tuple(position for position, _, _ in scored),
         origins=tuple(origin for _, _, origin in scored),
         last_scored_quarter=last,
-        last_label=None if last is None else cast(pd.Period, pd.Period(last.end_time, freq="M") + months),
+        last_label=None if last is None else pd.Period(last.end_time, freq="M") + months,
     )
