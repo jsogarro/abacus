@@ -8,12 +8,13 @@ fixed epoch budget with no validation input (PR-3.8, D-066), and keeps the atten
 embeddings at the origin step only (D-061). Bit-identical refits (PR-19.6) also need
 ``torch.use_deterministic_algorithms(True)`` and one thread; that is process state, so
 the caller sets it and ``fit_one`` refuses to run without it. The AR and decomposition heads enter through ``FoldInputs.make_head``,
-a factory, so a trained head never carries into the next fit; this module imports
-neither head. The 2.2.2 harness in ``tests/shared/_walkforward.py`` drives mocks per
+a factory, so a trained head never carries into the next fit; only ``build_joint_fold_inputs``
+knows the two heads, and ``fit_one`` sees one module. The 2.2.2 harness in ``tests/shared/_walkforward.py`` drives mocks per
 origin; this module fits the real model per fold.
 """
 from __future__ import annotations
 
+import copy
 import gc
 import hashlib
 import itertools
@@ -24,7 +25,7 @@ import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import NamedTuple, TypeVar, cast
 
 import numpy as np
@@ -36,95 +37,48 @@ from torch.utils.data import DataLoader
 from abacus_core.experiment_contracts import Forecast, last_label_eligible_origin
 from abacus_core.model.dataset import Sample, WindowDataset
 from abacus_core.model.decoder import STGNN, MLPDecoder
+from abacus_core.model.ar_skip import ArHead, build_ar_design
+from abacus_core.model.decomposition import (
+    DecompHead, JointDesign, JointFitReport, JointTestRows, SpreadExclusion, build_joint_design, build_joint_test_rows,
+    fit_fold_heads, linear_terms as joint_linear_terms,
+)
 from abacus_core.model.loss import TargetScale, fit_target_scale, label_mask, supervised_loss
 from abacus_core.model.rgat import RGATStack
-from abacus_core.model.tcn import DILATIONS_BY_HORIZON, HIDDEN_WIDTH, KERNEL_SIZE, CausalTCN, receptive_field
+from abacus_core.model.run_specs import (
+    ARMS as ARMS, CASES as CASES, LAMBDA as LAMBDA, RunSpec as RunSpec, budget_hours as budget_hours,
+    enumerate_runs as enumerate_runs,
+)
+from abacus_core.model.tcn import DILATIONS_BY_HORIZON, KERNEL_SIZE, CausalTCN, receptive_field
 from abacus_core.model.tensors import FEATURE_NAMES, PanelTensor
-from abacus_core.model.training import DROPOUT, EPOCHS, LEARNING_RATE, fit_fixed_epochs, make_optimizer
+from abacus_core.model.training import fit_fixed_epochs, make_optimizer
 from abacus_core.seeding import SEEDS, SeedRecord, seed_everything
 from abacus_core.timing import FoldWindow
 
-CASES = ("cpi_only", "forecast_all")
-ARMS = ("arm1", "arm2", "arm3", "arm4", "arm5")   # A-2: Arms 1-4 differ by graph (Arm 2 also by features)
-LAMBDA = 0.2                        # PR-11.1 starting default for the forecast-all case
 ZERO_GRAPH_ARM = "arm5"             # A-2: Arm 5 zeroes h² for every node
 MODEL_ID = "stgnn"
 
 
-@dataclass(frozen=True, order=True, kw_only=True)
-class RunSpec:
-    """One fit. Ordered by horizon, fold, then arm, so each (horizon, fold, arm) input is built once per pass."""
-
-    horizon: int
-    fold_id: int
-    arm: str
-    case: str
-    seed: int
-    lam: float
-    lr: float = LEARNING_RATE
-    hidden: int = HIDDEN_WIDTH
-    dropout: float = DROPOUT
-    epochs: int = EPOCHS
-
-    def __post_init__(self) -> None:
-        if self.case not in CASES:
-            raise ValueError(f"case must be one of {CASES}")
-        if self.arm not in ARMS:
-            raise ValueError(f"arm must be one of {ARMS}")
-        if self.horizon not in DILATIONS_BY_HORIZON:
-            raise ValueError("horizon must be on the ladder 1, 3, 6, 12")
-        if type(self.fold_id) is not int or self.fold_id < 0:
-            raise ValueError("fold_id must be a non-negative integer")
-        if type(self.seed) is not int or not 0 <= self.seed <= 2**32 - 1:
-            raise ValueError("seed must be an integer in 0..2**32-1")
-        if type(self.hidden) is not int or self.hidden < 1:
-            raise ValueError("hidden must be a positive integer")
-        if not math.isfinite(self.lr) or self.lr <= 0:
-            raise ValueError("lr must be finite and positive")
-        if type(self.epochs) is not int or self.epochs < 1:
-            raise ValueError("epochs must be a positive integer")
-        if not 0 <= self.dropout < 1:
-            raise ValueError("dropout must be in [0, 1)")
-        if not math.isfinite(self.lam) or (self.lam != 0 if self.case == "cpi_only" else self.lam <= 0):
-            raise ValueError("cpi_only needs lam = 0 and forecast_all needs a finite lam > 0 (PR-12.1)")
-
-    @property
-    def hyperparameters(self) -> dict[str, float | int]:
-        return {"lr": self.lr, "hidden": self.hidden, "dropout": self.dropout, "lam": self.lam, "epochs": self.epochs}
-
-
-def enumerate_runs(
-    *,
-    horizons: Iterable[int],
-    fold_ids: Iterable[int],
-    arms: Sequence[str] = ("arm1",),
-    seeds: Sequence[int] = SEEDS,
-    cases: Sequence[str] = CASES,
-    lam: float = LAMBDA,
-    lr: float = LEARNING_RATE,
-    hidden: int = HIDDEN_WIDTH,
-    dropout: float = DROPOUT,
-    epochs: int = EPOCHS,
-) -> tuple[RunSpec, ...]:
-    """Every (case, arm, horizon, fold, seed), sorted; cpi_only always carries λ = 0."""
-    folds = tuple(fold_ids)
-    runs = sorted(
-        RunSpec(horizon=h, fold_id=f, case=c, arm=a, seed=s, lam=0.0 if c == "cpi_only" else lam,
-                lr=lr, hidden=hidden, dropout=dropout, epochs=epochs)
-        for h in horizons for f in folds for c in cases for a in arms for s in seeds
-    )
-    if len(set(runs)) != len(runs):
-        raise ValueError("the run matrix has duplicate fits")
-    return tuple(runs)
-
-
-def budget_hours(n_fits: int, seconds_per_fit: float) -> float:
-    """Compute hours for ``n_fits`` at ``seconds_per_fit`` (PR-18.2's ledger)."""
-    return n_fits * seconds_per_fit / 3600
-
-
 def _positions(sample: Sample) -> list[int]:
     return [int(p) for p in sample.origin.tolist()]
+
+
+def _check_test_partition(fold: FoldWindow, positions: Sequence[int], exclusions: Sequence[SpreadExclusion]) -> None:
+    """Forecast positions plus declared exclusions must partition the fold's test block, in fold order."""
+    block = list(fold.test_positions)
+    chosen, dropped = list(positions), [e.position for e in exclusions]
+    if not chosen:
+        raise ValueError("every test origin is excluded; a fit with no forecasts is not supported")
+    if chosen != [p for p in block if p in set(chosen)]:
+        raise ValueError("test positions must be unique, inside the test block and ordered as the fold")
+    if len(set(dropped)) != len(dropped) or not set(dropped) <= set(block):
+        raise ValueError("test exclusions must be unique and inside the test block")
+    if set(chosen) & set(dropped) or set(chosen) | set(dropped) != set(block):
+        raise ValueError("test positions plus declared exclusions must partition the fold's test block")
+    if dropped != sorted(dropped):
+        raise ValueError("test exclusions must be ordered by position")
+    for exclusion in exclusions:
+        if exclusion.month != fold.month_ends[exclusion.position].to_period("M"):
+            raise ValueError(f"exclusion at position {exclusion.position} names the wrong month")
 
 
 @dataclass(frozen=True)
@@ -149,15 +103,21 @@ class FoldInputs:
     make_head: Callable[[], nn.Module] | None = None
     head_train: Tensor | None = None
     head_test: Tensor | None = None
+    test_exclusions: tuple[SpreadExclusion, ...] = ()
+    head_report: JointFitReport | None = None    # the joint OLS fit's rank record (D-058); None for headless inputs
 
     def __post_init__(self) -> None:
-        if not set(_positions(self.train)) <= set(self.fold.train_positions):
+        train_positions = _positions(self.train)
+        if not train_positions:
+            raise ValueError("there are no training samples")
+        if not set(train_positions) <= set(self.fold.train_positions):
             raise ValueError("a training sample is not at one of the fold's training positions")
+        if train_positions != [p for p in self.fold.train_positions if p in set(train_positions)]:
+            raise ValueError("training samples must be unique and ordered as the fold")
         eligible = last_label_eligible_origin(self.fold, self.horizon)
         if any(self.fold.month_ends[p] > eligible for p in _positions(self.train)):
             raise ValueError("a training label reaches into the purge gap (PR-3.4)")
-        if _positions(self.test) != list(self.fold.test_positions):
-            raise ValueError("the test samples must be exactly the fold's test positions, in order")
+        _check_test_partition(self.fold, _positions(self.test), self.test_exclusions)
         for sample in (self.train, self.test):
             if sample.y.dim() != 2 or sample.y.shape[1] != len(self.target_nodes):
                 raise ValueError("labels must be [B, K] with one column per target node")
@@ -174,6 +134,13 @@ def _full_batch(panels: Mapping[int, PanelTensor], positions: Sequence[int], tar
     return batch
 
 
+def _fit_mask(table: Tensor, rows: Sequence[int], batch: Sample, nodes: Sequence[int]) -> Tensor:
+    """D-052's mask on the month grid: a label counts at the selected rows only if it exists and its node is present."""
+    mask = torch.zeros(table.shape, dtype=torch.bool)
+    mask[list(rows)] = label_mask(batch.y_mask, batch.node_present, nodes)
+    return mask
+
+
 def build_fold_inputs(
     fold: FoldWindow,
     horizon: int,
@@ -186,8 +153,18 @@ def build_fold_inputs(
     arm: str = "arm1",
     make_head: Callable[[], nn.Module] | None = None,
     head_features: Tensor | None = None,
+    train_positions: Sequence[int] | None = None,
+    test_positions: Sequence[int] | None = None,
+    test_exclusions: Sequence[SpreadExclusion] = (),
+    scale: TargetScale | None = None,
 ) -> FoldInputs:
     """Full-batch samples for one fold: every label-eligible training origin and every test origin.
+
+    ``train_positions`` selects a nonempty, ordered subset of those training origins (the
+    joint design's rows). ``test_positions`` plus ``test_exclusions`` must partition the
+    fold's test block; by default the test positions are the block minus the exclusions. An
+    exclusion may not name an origin whose CPI label is finite. ``scale``, when given, must
+    equal the scale computed from the selected rows and D-052's mask; it is never an override.
 
     ``panels`` maps each origin position to the panel as known at that origin (D-044);
     ``targets`` is ``[months]`` or ``[months, K]`` on the same grid, CPI first, NaN where
@@ -196,29 +173,157 @@ def build_fold_inputs(
     """
     eligible = last_label_eligible_origin(fold, horizon)
     train = [p for p in fold.train_positions if fold.month_ends[p] <= eligible]
-    test = list(fold.test_positions)
+    if train_positions is not None:
+        chosen = list(train_positions)
+        if not chosen or chosen != [p for p in train if p in set(chosen)]:
+            raise ValueError("train positions must be nonempty, unique, ordered and label-eligible in the training block")
+        if not bool(torch.isfinite(targets.reshape(targets.shape[0], -1)[chosen, 0]).all()):
+            raise ValueError("a selected training row has no finite CPI label")   # D-071: joint rows carry one
+        train = chosen
+    exclusions = tuple(sorted(test_exclusions, key=lambda e: e.position))
+    test = list(test_positions) if test_positions is not None else [
+        p for p in fold.test_positions if p not in {e.position for e in exclusions}]
+    _check_test_partition(fold, test, exclusions)
     table = targets.reshape(targets.shape[0], -1)
+    if any(bool(torch.isfinite(table[e.position, 0])) for e in exclusions):
+        raise ValueError("a declared test exclusion has a finite CPI label")
     nodes = tuple(target_nodes)
     lookback = receptive_field(KERNEL_SIZE, DILATIONS_BY_HORIZON[horizon])
     train_batch = _full_batch(panels, train, table, lookback)
     test_batch = _full_batch(panels, test, table, lookback)
-    fit_mask = torch.zeros(table.shape, dtype=torch.bool)
-    fit_mask[train] = label_mask(train_batch.y_mask, train_batch.node_present, nodes)
+    computed = fit_target_scale(table, train, _fit_mask(table, train, train_batch, nodes))
+    if scale is not None and not (torch.equal(scale.mean, computed.mean) and torch.equal(scale.scale, computed.scale)):
+        raise ValueError("the supplied target scale is not the selected rows' scale under D-052's mask")
     head_train = head_test = None
     if head_features is not None:
         head_train, head_test = head_features[train], head_features[test]
     return FoldInputs(
         fold=fold, horizon=horizon, arm=arm, node_ids=panels[test[0]].node_ids, train=train_batch, test=test_batch,
-        target_nodes=nodes, scale=fit_target_scale(table, train, fit_mask), edge_index=edge_index,
+        target_nodes=nodes, scale=computed, edge_index=edge_index,
         edge_type=edge_type, make_head=make_head, head_train=head_train, head_test=head_test,
+        test_exclusions=exclusions,
     )
 
 
-def inputs_digest(inputs: FoldInputs) -> str:
-    """SHA-256 over everything a fit reads from its inputs: samples, scale, graph, targets and head."""
+class _JointLinearHead(nn.Module):
+    """The AR head and the decomposition head behind one ``[B, ar + spread]`` feature matrix.
+
+    Both heads are registered children, so ``make_optimizer(..., linear_heads=(head,))`` puts every
+    parameter in the head groups; nested intercepts keep names ending in ``bias``.
+    """
+
+    def __init__(self, ar_head: ArHead, decomp_head: DecompHead) -> None:
+        super().__init__()
+        self.ar_head, self.decomp_head = ar_head, decomp_head
+
+    def forward(self, features: Tensor) -> Tensor:
+        split = len(self.ar_head.names)
+        return joint_linear_terms(self.ar_head, self.decomp_head, features[:, :split], features[:, split:])
+
+
+def build_joint_fold_inputs(
+    fold: FoldWindow,
+    horizon: int,
+    panels: Mapping[int, PanelTensor],
+    targets: Tensor,
+    target_nodes: Sequence[int],
+    edge_index: Tensor,
+    edge_type: Tensor,
+    *,
+    design: JointDesign,
+    test_rows: JointTestRows,
+    arm: str = "arm1",
+) -> FoldInputs:
+    """Fold inputs on the joint design's rows, with fresh joint OLS heads and their target scale.
+
+    The training set is ``design.positions`` and the forecasts are ``test_rows.positions``, with
+    ``test_rows.exclusions`` recorded. The scale and both heads come from one ``fit_fold_heads`` call
+    on D-052's mask over the selected batches. ``make_head`` deep-copies the untrained OLS template,
+    so no fit sees another's trained weights. ``head_report`` carries that fit's rank and column count
+    (D-058); a rank-deficient design is reported, not refused. Histories and OLS are the caller's and
+    ``decomposition``'s. The test rows carry no horizon or lag, so a matrix built for another horizon or
+    lag of the same width, or with its rows shuffled, cannot be detected here; only the row count is checked.
+    """
+    if design.horizon != horizon:
+        raise ValueError("the joint design was built for a different horizon")
+    if test_rows.ar_matrix.shape[1] != len(design.ar_names) or test_rows.spread_matrix.shape[1] != len(design.spread_names):
+        raise ValueError("the test rows do not have the design's columns")
+    n_test = len(test_rows.positions)
+    if test_rows.ar_matrix.shape[0] != n_test or test_rows.spread_matrix.shape[0] != n_test:
+        raise ValueError("the test rows need exactly one feature row per forecast position")
+    rows, test = list(design.positions), list(test_rows.positions)
+    draft = build_fold_inputs(
+        fold, horizon, panels, targets, target_nodes, edge_index, edge_type, arm=arm, train_positions=rows,
+        test_positions=test, test_exclusions=test_rows.exclusions)
+    table = targets.reshape(targets.shape[0], -1)
+    ar_head, decomp_head, report, scale = fit_fold_heads(design, table, _fit_mask(table, rows, draft.train, draft.target_nodes))
+    template = _JointLinearHead(ar_head, decomp_head)
+    grid = torch.full((table.shape[0], len(design.names)), math.nan)    # NaN off the selected rows, so an unwritten row shows
+    for positions, ar, spread in ((rows, design.ar_matrix, design.spread_matrix),
+                                  (test, test_rows.ar_matrix, test_rows.spread_matrix)):
+        grid[positions] = torch.from_numpy(np.hstack([ar, spread])).float()
+    inputs = build_fold_inputs(
+        fold, horizon, panels, targets, target_nodes, edge_index, edge_type, arm=arm, train_positions=rows,
+        test_positions=test, test_exclusions=test_rows.exclusions,
+        make_head=lambda: copy.deepcopy(template), head_features=grid, scale=scale,
+    )
+    return replace(inputs, head_report=report)
+
+
+def build_joint_fold_inputs_from_histories(
+    fold: FoldWindow,
+    horizon: int,
+    panels: Mapping[int, PanelTensor],
+    target_frames: Mapping[int, pd.DataFrame],
+    target_nodes: Sequence[int],
+    edge_index: Tensor,
+    edge_type: Tensor,
+    *,
+    cpi_histories: Mapping[int, pd.Series[float]],
+    component_histories: Mapping[int, Mapping[str, pd.Series[float]]],
+    lag_months: int,
+    arm: str = "arm1",
+) -> FoldInputs:
+    """The AR design, joint design and test rows for one (fold, horizon), then ``build_joint_fold_inputs``.
+
+    ``target_frames`` maps each horizon to its CPI target table (``target_value``,
+    ``target_known_at``). The labels, their publication dates and the target tensor all come from
+    ``target_frames[horizon]``, and the three builders take this call's one ``horizon`` and
+    ``lag_months``, so the design, labels and rows cannot disagree on either. A horizon missing from
+    ``target_frames`` raises. A ``FoldWindow`` carries no horizon, so the caller must pass the fold built
+    for ``horizon``; a fold of another horizon is accepted and fitted with the wrong purge and embargo.
+    """
+    if horizon not in target_frames:
+        raise ValueError(f"there is no target frame for horizon {horizon}")
+    frame = target_frames[horizon]
+    values = frame["target_value"].to_numpy(dtype=float)
+    labels = values.tolist()
+    ar_design = build_ar_design(
+        cpi_histories, fold=fold, horizon=horizon, labels=labels,
+        label_known_at=list(pd.DatetimeIndex(frame["target_known_at"])), lag_months=lag_months)
+    design = build_joint_design(ar_design, component_histories, lag_months=lag_months)
+    test_rows = build_joint_test_rows(
+        design, cpi_histories, component_histories, fold=fold, labels=labels, lag_months=lag_months)
+    return build_joint_fold_inputs(
+        fold, horizon, panels, torch.tensor(values), target_nodes, edge_index, edge_type,
+        design=design, test_rows=test_rows, arm=arm)
+
+
+def inputs_digest(inputs: FoldInputs, *, initial_head_state: Mapping[str, Tensor] | None = None) -> str:
+    """SHA-256 over everything a fit reads from its inputs: samples, scale, graph, targets, head and exclusions.
+
+    ``initial_head_state`` is the head's state dict before any optimisation: headed inputs need it and
+    headless inputs refuse it, so a caller cannot leave the coefficients out. Hashing never calls the head factory.
+    """
+    if (inputs.make_head is None) != (initial_head_state is None):
+        raise ValueError("initial head state goes with a head factory, and only with one")
     digest = hashlib.sha256()
     digest.update(repr((inputs.arm, inputs.horizon, inputs.fold.fold_id, inputs.node_ids, inputs.target_nodes,
                         inputs.make_head is not None)).encode())
+    digest.update(repr([(e.position, str(e.month), e.reason, e.detail) for e in inputs.test_exclusions]).encode())
+    for name, value in sorted((initial_head_state or {}).items()):
+        digest.update(repr((name, value.dtype, tuple(value.shape))).encode())
+        digest.update(value.detach().cpu().numpy().tobytes())
     tensors = [*inputs.train, *inputs.test, *inputs.scale, inputs.edge_index, inputs.edge_type]
     tensors += [t for t in (inputs.head_train, inputs.head_test) if t is not None]
     for tensor in tensors:
@@ -252,6 +357,8 @@ class FitResult(NamedTuple):
     inputs_digest: str                   # inputs_digest(inputs): the data, graph and head this fit read
     seed_record: SeedRecord
     wall_seconds: float
+    test_exclusions: tuple[SpreadExclusion, ...] = ()   # declared test origins not forecast
+    head_report: JointFitReport | None = None           # the joint OLS start's rank and column count; not in the digest
 
 
 def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
@@ -268,6 +375,7 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
     model = build_model(spec, inputs)
     head = inputs.make_head() if inputs.make_head is not None else None
     heads = (head,) if head is not None else ()
+    initial_head_state = {k: v.detach().clone() for k, v in head.state_dict().items()} if head is not None else None
 
     def linear_terms(features: Tensor | None) -> Tensor | None:
         if head is None or features is None:
@@ -289,18 +397,23 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
         module.eval()
     with torch.no_grad():
         out = model(inputs.test.x, inputs.edge_index, inputs.edge_type, linear_terms(inputs.head_test))
+    positions = _positions(inputs.test)
+    if out.pred.shape[0] != len(positions):
+        raise RuntimeError("the model returned a different number of predictions than test samples")
     forecasts = tuple(
         Forecast(fold=inputs.fold, origin=origin, horizon=spec.horizon,
                  target_date=origin + pd.offsets.MonthEnd(spec.horizon), model_id=MODEL_ID, arm=spec.arm,
                  seed=spec.seed, value=float(value), target_object=Forecast.FROZEN_TARGET_OBJECT)
-        for origin, value in zip(inputs.fold.test_origins, out.pred[:, 0].tolist())
+        for origin, value in ((inputs.fold.month_ends[p], v) for p, v in zip(positions, out.pred[:, 0].tolist()))
     )
     return FitResult(
         spec=spec, forecasts=forecasts, losses=tuple(losses), h0=out.h0[:, -1].clone(),   # a view keeps all T steps
         attention=tuple(a[:, -1].clone() for a in out.attention),
         embeddings=tuple(e[:, -1].clone() for e in out.embeddings),
         edge_index=inputs.edge_index, edge_type=inputs.edge_type, node_ids=inputs.node_ids,
-        inputs_digest=inputs_digest(inputs), seed_record=record, wall_seconds=time.perf_counter() - started,
+        inputs_digest=inputs_digest(inputs, initial_head_state=initial_head_state), seed_record=record,
+        wall_seconds=time.perf_counter() - started,
+        test_exclusions=inputs.test_exclusions, head_report=inputs.head_report,
     )
 
 
