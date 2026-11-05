@@ -1,7 +1,8 @@
 # Quarterly re-estimation: implementation sweep of origin/main
 
-Read-only sweep. Nothing in this file has been applied. For Heera's
-cross-check before anyone implements Amendment 3 item 6.
+Sweep of `origin/main` as it stood on 2026-10-28, kept as the implementation
+record. It was read-only until #201; the `status` column now says which rows
+that branch applied. For Heera's cross-check of Amendment 3 item 6.
 
 - `origin/main` = `d1dbe675e6151a11d63d5d8b48257c258a8e775d`
 - Committed 2026-10-28 20:11:08 -0700 (2026-10-29T03:11:08Z)
@@ -170,7 +171,7 @@ are given for both: `.py` first, `.ipynb` in parentheses.
 | :-- | :-- | :-- | :-- | :-- |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:1600` (`.ipynb:1782`) | `TEST_MONTHS = 12` | `TEST_MONTHS = 3` | PR-3.3 | verified |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:1517` (`.ipynb:1690`) | `FOLD_ASOF = [pd.Timestamp(f"{year}-01-31") for year in range(2000, 2026)]` | 104 quarter-start anchors: Jan/Apr/Jul/Oct month-ends, 2000-01 to 2025-10 | PR-3.3, PR-3.9 | verified |
-| `notebook/Abacus_Unified_STGNN_FINAL.py:1518` (`.ipynb:1691`) | `assert len(FOLD_ASOF) == 26` | `== 104`, or `== 64` if `FOLD_ASOF` is narrowed to test folds | PR-18.1 | verified |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:1518` (`.ipynb:1691`) | `assert len(FOLD_ASOF) == 26` | `== 104`. Item 9 settles this: one fold-id sequence 0 to 103, so `FOLD_ASOF` is not narrowed to the 64 test folds | PR-18.1 | verified, applied #201 |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:1522` (`.ipynb:1695`) | `for t311_fold_id, t311_asof in enumerate(FOLD_ASOF, start=1)` | unchanged in form, iterates 104 anchors | PR-3.3 | verified |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:1555-1557` (`.ipynb:1728-1730`) | history built at `FOLD_ASOF[0]` | unchanged mechanically; `FOLD_ASOF[0]` stays 2000-01-31 | item 6 | verified |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:1671` (`.ipynb:1853`) | `train_end = window + TEST_MONTHS * fold_id` | correct once `TEST_MONTHS = 3`; no edit | PR-3.3 | verified |
@@ -181,12 +182,12 @@ are given for both: `.py` first, `.ipynb` in parentheses.
 | `notebook/Abacus_Unified_STGNN_FINAL.py:1923` (`.ipynb:2109`) | `assert t312_fold.test_start == FOLD_ASOF[t312_fold.fold_id]` | unchanged in form; depends on the new `FOLD_ASOF` | PR-3.3 | verified |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:1926` (`.ipynb:2112`) | `assert t312_fold_list[25].test_end == pd.Timestamp("2025-12-31")` | `t312_fold_list[103]` | PR-3.3 | verified |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:1918` (`.ipynb:2104`) | `t312_train_counts = {1: 116, 3: 114, 6: 109, 12: 97}` | unchanged. The window, purge and embargo are untouched, so labels per fold do not move | PR-3.6 | verified |
-| `notebook/Abacus_Unified_STGNN_FINAL.py:2237` (`.ipynb:2423`) | `assert len(GRANGER_RESULTS) == 104` | `== 416` over all folds, or `== 256` if Granger runs on test folds only | item 9 | verified count, open on scope |
-| `notebook/Abacus_Unified_STGNN_FINAL.py:2552` (`.ipynb:2751`) | `assert len(RAW_EDGES) == 104` | same as above | item 9 | verified count, open on scope |
-| `notebook/Abacus_Unified_STGNN_FINAL.py:2874-2875` (`.ipynb:3086-3087`) | `assert len(FINAL_EDGES) == 104` and `len(t342_diagnostics) == 104` | same as above | item 9 | verified count, open on scope |
-| `notebook/Abacus_Unified_STGNN_FINAL.py:3349` (`.ipynb:3574`) | `assert len(t341_coverage) == 104` | same as above | item 9 | verified count, open on scope |
-| `notebook/Abacus_Unified_STGNN_FINAL.py:3416` (`.ipynb:3655`) | `assert sum(key.arm == "arm1" for key in EDGE_INDEX) == 104  # Arm 1: 26 folds x 4 horizons` | `== 256  # Arm 1: 64 folds x 4 horizons`, plus validation graphs if they are built | item 9 | verified |
-| `notebook/Abacus_Unified_STGNN_FINAL.py:3309` (`.ipynb:3534`) | `EDGES_DIGEST = "4b5c3d93af1fd00c9cae78e8ce8dc8d25b5d3c6803ccea269d6a35d0cca0e072"` | recomputed after the first quarterly build, approved by Heera before pinning. Old value moves to `docs/DECISIONS.md` | item 9, D-031 | verified |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:2237` (`.ipynb:2423`) | `assert len(GRANGER_RESULTS) == 104` | `== 416`. Item 9 settles the scope: 256 test graphs plus 160 validation graphs, one digest, one fold-id sequence | item 9 | verified, applied #201 |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:2552` (`.ipynb:2751`) | `assert len(RAW_EDGES) == 104` | `== 416`, same as above | item 9 | verified, applied #201 |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:2874-2875` (`.ipynb:3086-3087`) | `assert len(FINAL_EDGES) == 104` and `len(t342_diagnostics) == 104` | both `== 416`, same as above | item 9 | verified, applied #201 |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:3349` (`.ipynb:3574`) | `assert len(t341_coverage) == 104` | `== 416`, same as above | item 9 | verified, applied #201 |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:3416` (`.ipynb:3655`) | `assert sum(key.arm == "arm1" for key in EDGE_INDEX) == 104  # Arm 1: 26 folds x 4 horizons` | `== 416  # Arm 1: 104 folds x 4 horizons`. Validation graphs are built and the digest covers them | item 9 | verified, applied #201 |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:3309` (`.ipynb:3534`) | `EDGES_DIGEST = "4b5c3d93af1fd00c9cae78e8ce8dc8d25b5d3c6803ccea269d6a35d0cca0e072"` | recomputed after the first quarterly build, approved by Heera before pinning. Old value moves to `docs/DECISIONS.md` | item 9, D-031 | verified; #201 pins `d8188bababe1b8446c19de739716196420556f997c9435c88e9d13e115ed7286` and the old value is now in D-031. Heera's approval is open |
 | `src/abacus_core/timing.py:540` | `step = test  # annual re-estimation: contiguous test blocks` | comment only: "quarterly re-estimation". The code is already generic | PR-3.3 | verified |
 | `src/abacus_core/timing.py:507` | docstring: `Rolling folds step annually by ``test_months``` | "step by `test_months`" | PR-3.3 | verified |
 | `src/abacus_core/model/dataset.py:21-22` | docstring example citing "PAYNSA's reference month 1999-12, used at the 2000-01 origin" | no change needed. 2000-01 is now a validation origin, and the example is about vintage lag, not fold role | none | inferred |
@@ -249,7 +250,7 @@ length or a period boundary. Verified by grep over `config/`.
 | `docs/DECISIONS.md:87` (D-022) | "each fold's edges use the as-of history at the fold's first test origin (the January month-end)" | "the quarter's first origin", which is a Jan/Apr/Jul/Oct month-end | item 6 | verified |
 | `docs/DECISIONS.md:85` (D-020) | "Phase 3 builds its rolling folds by hand from the pre-registered geometry" | restate the geometry it builds by hand, since that geometry has changed | PR-3.3 | verified |
 | `docs/DECISIONS.md:113` (D-047) | "fold 0 (training 1990-01 to 1999-01, test year 2000) at h = 6" | fold 0 is now a quarterly validation fold covering 2000-01 to 2000-03. The dry run is already merged, so this is a historical record; decide whether to annotate or leave | item 7 | verified |
-| `docs/DECISIONS.md:135` (DU-003) | overlap rule keyed on `ORIGIN_STEP_MONTHS = 1` | unchanged. Origins stay monthly | PR-3.3 | verified |
+| `docs/DECISIONS.md:150` (DU-003) | overlap rule keyed on `ORIGIN_STEP_MONTHS = 1` | unchanged. Origins stay monthly | PR-3.3 | verified; cited `:135` until #190's renumbering moved the DU rows to `:148`-`:153` |
 | `docs/technical-specification.md:504-512` | `### 8.1 The study-start / vintage-coverage conflict (unresolved, highest impact)` and the 312-origin argument | resolved by amendment item 1. The section states an open conflict that is closed | PR-3.2 | verified |
 | `docs/technical-specification.md:544-548` | "Resolving it changes the study window, the fold count, `n_eff` at every horizon" | same section, same fix | PR-3.2 | verified |
 | `docs/technical-specification.md:580-584` | "**312 monthly test origins across 26 folds (2000-01 to 2025-12)**" and `h=1 → 311/≈311, h=3 → 309/≈103, h=6 → 306/≈51, h=12 → 300/≈25` | 192 test origins across 64 quarterly folds, 2010-01 to 2025-12, with `h=1 → 191/≈191, h=3 → 189/≈63, h=6 → 186/≈31, h=12 → 180/≈15` | item 7 | verified |
@@ -365,3 +366,28 @@ three came from the chat review; the fourth came from the timing build on
 | `notebook/Abacus_Unified_STGNN_FINAL.py:1349` (markdown) | "116/114/109/97 labels per fold at h=1/3/6/12, 26 folds" | 104 folds (40 validation, 64 test) | PR-18.1 | verified |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:1936` | `t312_bad_fold` test block hard-coded `+ 12` | `+ TEST_MONTHS`, or leave: it is a negative fixture for the purge check and its length does not affect what it tests | none | inferred |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:3355` (`.ipynb:3580`) | `edge_cache_get(EDGE_CACHE, 99, 6)` inside a `try`, asserting it raises `KeyError` | use `len(FOLD_ASOF)` as the fold id. Fold 99 is out of range at 26 folds and in range at 104, so the lookup succeeds and `assert t341_cache_raised` fails | PR-3.3 | verified |
+
+---
+
+## 11. Review additions (pull request #201, 2026-11-04)
+
+Jamal's adversarial review of #201 and a second grep over the whole branch.
+Every row here is applied on `tasks/Amend3_quarterly_switch`. The sweep missed
+all of them: it searched for fold counts and `TEST_MONTHS`, and these are loop
+bounds, batch shapes, prose and docstrings that carry the cadence without
+naming it.
+
+| file:line | current on `origin/main` d1dbe67 | required | spec row | status |
+| :-- | :-- | :-- | :-- | :-- |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:2153`, `:2229`, `:3253`, `:3299` | four `for ... in range(26):` loops over folds | `range(len(FOLD_ASOF))` | PR-3.3 | J1, applied #201 |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:1549` | `assert len(records) == 26 * 4` | `len(FOLD_ASOF) * 4` | PR-3.3 | J1, applied #201 |
+| `tests/shared/test_timing.py:162` | `later.train_positions[0] - earlier.train_positions[0] == 12` | `3` | PR-3.3 | J1, applied #201 |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:3562`, `:3597` | 4.2.3 test-batch shape asserts pinned `(12, ...)` | `(TEST_MONTHS, ...)` | PR-3.3 | J2a, applied #201 |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:3630` | `assert 0.8 <= t423_mase <= 1.3` | Amendment 3 item 12's PR-19.1 (a) asserted on fold 0, with (c) printed and not asserted. The band fails at 1.3862 under the quarterly geometry | item 12 | applied #201 |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:4603` (markdown, `:4740` after #194 and #188) | "Both are scored here on the same 26 rolling folds this notebook already built" | drop the count: "the same rolling folds this notebook already built, one per entry in `FOLD_ASOF`" | PR-3.3 | applied #201 |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:4657`, `:4742` (`:4794`, `:4879` after the merge) | `len(SARIMA_FORECASTS) + len(SARIMA_FIT_FAILURES) == 26 * len(HORIZONS)` and `len(XGBOOST_FORECASTS) == 26 * len(HORIZONS)` | `len(FOLD_ASOF) * len(HORIZONS)`. Both landed after this sweep, in #194 and #188, and both fail outright at 104 folds | PR-3.3 | applied #201 |
+| `tests/shared/test_model_ar_skip.py:127-147`, `:714-786` | `real_folds()` builds `test_months=12` and `RealFoldTests` pins 26 folds, `folds[25]`, 12-origin test blocks and a `(12, 10)` matrix, under a docstring claiming "the pre-registration's 26 rolling folds per horizon" | `test_months=3`, 104 folds, `folds[103]`, 3-origin blocks, `(3, 10)`. The last fold's block is 2025-10 to 2025-12, so the December refusal leaves two origins standing rather than eleven. Landed in #190, after this sweep. It builds its own folds, so it would not have failed CI; it would have gone on asserting a geometry the pre-registration no longer has | PR-3.3 | applied #201 |
+| `src/abacus_core/benchmarks/sarima_baseline.py:7-8` | docstring quoting PR-3.3 as "annual parameter re-estimation" | PR-3.3 no longer contains that phrase. Fitting once per fold is what the row requires at either cadence, so the behaviour is unchanged and only the quotation moves. Landed in #194, after this sweep | PR-3.3 | applied #201 |
+| `src/abacus_core/timing.py:507`, `:540` | docstring "Rolling folds step annually by ``test_months``" and comment `# annual re-estimation` | the step is whatever the policy declares; the code was already generic | PR-3.3 | applied #201 |
+| nothing on main | no code enforces PR-3.14's validation/test boundary trim | `timing.scoreable_validation_origins`, with 117 / 117 / 114 / 108 origins over 39 / 39 / 38 / 36 folds asserted in `tests/shared/test_timing.py` and in the notebook | PR-3.14 | applied #201 |
+| `src/abacus_core/experiment_contracts.py:429` | `FROZEN_PREREG_HASH = None  # set once 1.1.6 is frozen` | the v1.3 digest from the freeze ledger, now that #200 has receipted it | PR-19.7 | applied #201 |

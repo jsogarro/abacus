@@ -94,7 +94,8 @@ quarterly-switch-sweep section 6.
 | `src/abacus_core/model/tensors.py:17` | "Nothing is carried forward, interpolated or read from a later vintage (PR-19.12)." | add the DU-001 exception, or cite the carve-out | FIX | PR-19.12 | verified |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:3459` (`.ipynb:3703`) | "Invariant 12 is therefore not asserted here for proxied series." | same reword as `dataset.py` | FIX | PR-19.12 | verified |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:3629` (`.ipynb:3878`) | printed line "Invariant 12 holds for non-proxied series only" | same reword | FIX | PR-19.12 | verified |
-| `docs/DECISIONS.md:133` (DU-001) | "it supersedes PR-4.3 and Blueprint A-5. PR-4.3 will be amended." | PR-4.3 was amended, 2026-10-21, Amendment 3 item 2 | ANNOTATE | PR-4.3 | verified |
+| `docs/DECISIONS.md:148` (DU-001) | "it supersedes PR-4.3 and Blueprint A-5. PR-4.3 will be amended." | PR-4.3 was amended, 2026-10-21, Amendment 3 item 2 | ANNOTATE | PR-4.3 | verified; cited `:133` when swept, now `:148` after #190's renumbering |
+| `docs/DECISIONS.md:106` (D-044) | the same clause a second time: "DU-001 superseded it for the whole pipeline and says PR-4.3 will be amended, which has not happened yet" | same annotation. The sweep found only the DU-001 copy | ANNOTATE | PR-4.3 | verified, applied #201 |
 
 `docs/preregistration.md:129` and `:140` already carry the bracket. No change.
 `docs/DECISIONS.md:103` (D-038) already reads "under DU-001". No change.
@@ -149,8 +150,8 @@ section 4; `tests/shared/_walkforward.py:9` and
 | file:line | current | required | class | row | status |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | `docs/preregistration.md:224` | "Freezing on the development sample rather than the full span mirrors the isolation the Build Plan already applies to hyperparameter tuning (Task 6a.1.1)" | tuning no longer sits in 1990-1999, so the analogy no longer holds. The isolation argument for the stationarity freeze stands on its own | FIX | PR-3.9 | verified |
-| `docs/DECISIONS.md:122` (D-057) | "an empirical question for the dev-sample tuning and the Phase 6 benchmark comparison" | tuning runs on the 2000-2009 validation period. Dated 2026-10-19, two days before the call | ANNOTATE | PR-3.9 | verified |
-| `docs/DECISIONS.md:124` (D-059) | "the dev-sample lr grid (PR-3.9, PR-11.1) must span from 3e-5 ... up to 1e-2" | same. The grid itself is unaffected; the period it runs on is not the dev sample | ANNOTATE | PR-3.9 | verified |
+| `docs/DECISIONS.md:129` (D-064) | "an empirical question for the dev-sample tuning and the Phase 6 benchmark comparison" | tuning runs on the 2000-2009 validation period. Dated 2026-10-19, two days before the call | ANNOTATE | PR-3.9 | verified; this row cited `:122` (D-057) when swept. #190 renumbered: `:122` is now a different decision (AR weight decay, EX-05) and this text sits at `:129` (D-064) |
+| `docs/DECISIONS.md:131` (D-066) | "the dev-sample lr grid (PR-3.9, PR-11.1) must span from 3e-5 ... up to 1e-2" | same. The grid itself is unaffected; the period it runs on is not the dev sample | ANNOTATE | PR-3.9 | verified; cited `:124` (D-059) when swept, now `:131` (D-066) |
 | `notebook/oneoff_checks_report.md:153-181` | §8.4 table, `origins_checked` 312 for full-history series | none. A dated measurement over the 2000-2025 origin grid, not a fold or test-origin count | none | PR-3.9 | verified |
 
 `docs/preregistration.md:79`, `:170`, `:230`, `:304` and `:888` were rewritten
@@ -163,7 +164,7 @@ section 6.
 | file:line | current | required | class | row | status |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | `docs/technical-specification.md:660` | "the response is reactive (seed count, horizon count, or graph-arm count reductions), not a pre-committed contingency ladder" | PR-18.5 now requires the validation reduction to be recorded before tuning runs. The test-matrix statement stands; the tuning one does not | FIX | PR-18.5 | verified |
-| `docs/DECISIONS.md` | no row records any phase's hyperparameter inventory | No DECISIONS.md row yet records a per-phase hyperparameter inventory. PR-3.13 postdates Phases 3 and 4. Their frozen settings are recorded: Phase 3 in D-029, Phase 4 in the regularisation and epoch-budget rows (D-057 and D-059 on main today; renumbered when #197 lands). The hyperparameter sweep fills the gap | FIX, new content | PR-3.13 | verified |
+| `docs/DECISIONS.md` | no row records any phase's hyperparameter inventory | No DECISIONS.md row yet records a per-phase hyperparameter inventory. PR-3.13 postdates Phases 3 and 4. Their frozen settings are recorded: Phase 3 in D-029, Phase 4 in the regularisation and epoch-budget rows (D-064 and D-066 on main since #190's renumbering; they were D-057 and D-059 when this was swept). The hyperparameter sweep fills the gap | FIX, new content | PR-3.13 | verified |
 | `src/abacus_core/model/tcn.py:32` | `HIDDEN_WIDTH = 16  # PR-11.1 starting default` | none. Still the starting default | none | PR-11.1 | verified |
 
 `docs/preregistration.md:304` (A-10) was rewritten by #192. No change.
