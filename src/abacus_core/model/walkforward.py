@@ -8,12 +8,13 @@ fixed epoch budget with no validation input (PR-3.8, D-066), and keeps the atten
 embeddings at the origin step only (D-061). Bit-identical refits (PR-19.6) also need
 ``torch.use_deterministic_algorithms(True)`` and one thread; that is process state, so
 the caller sets it and ``fit_one`` refuses to run without it. The AR and decomposition heads enter through ``FoldInputs.make_head``,
-a factory, so a trained head never carries into the next fit; this module imports
-neither head. The 2.2.2 harness in ``tests/shared/_walkforward.py`` drives mocks per
+a factory, so a trained head never carries into the next fit; only ``build_joint_fold_inputs``
+knows the two heads, and ``fit_one`` sees one module. The 2.2.2 harness in ``tests/shared/_walkforward.py`` drives mocks per
 origin; this module fits the real model per fold.
 """
 from __future__ import annotations
 
+import copy
 import gc
 import hashlib
 import itertools
@@ -36,7 +37,10 @@ from torch.utils.data import DataLoader
 from abacus_core.experiment_contracts import Forecast, last_label_eligible_origin
 from abacus_core.model.dataset import Sample, WindowDataset
 from abacus_core.model.decoder import STGNN, MLPDecoder
-from abacus_core.model.decomposition import SpreadExclusion
+from abacus_core.model.ar_skip import ArHead
+from abacus_core.model.decomposition import (
+    DecompHead, JointDesign, JointTestRows, SpreadExclusion, fit_fold_heads, linear_terms as joint_linear_terms,
+)
 from abacus_core.model.loss import TargetScale, fit_target_scale, label_mask, supervised_loss
 from abacus_core.model.rgat import RGATStack
 from abacus_core.model.tcn import DILATIONS_BY_HORIZON, HIDDEN_WIDTH, KERNEL_SIZE, CausalTCN, receptive_field
@@ -199,6 +203,13 @@ def _full_batch(panels: Mapping[int, PanelTensor], positions: Sequence[int], tar
     return batch
 
 
+def _fit_mask(table: Tensor, rows: Sequence[int], batch: Sample, nodes: Sequence[int]) -> Tensor:
+    """D-052's mask on the month grid: a label counts at the selected rows only if it exists and its node is present."""
+    mask = torch.zeros(table.shape, dtype=torch.bool)
+    mask[list(rows)] = label_mask(batch.y_mask, batch.node_present, nodes)
+    return mask
+
+
 def build_fold_inputs(
     fold: FoldWindow,
     horizon: int,
@@ -214,13 +225,15 @@ def build_fold_inputs(
     train_positions: Sequence[int] | None = None,
     test_positions: Sequence[int] | None = None,
     test_exclusions: Sequence[SpreadExclusion] = (),
+    scale: TargetScale | None = None,
 ) -> FoldInputs:
     """Full-batch samples for one fold: every label-eligible training origin and every test origin.
 
     ``train_positions`` selects a nonempty, ordered subset of those training origins (the
     joint design's rows). ``test_positions`` plus ``test_exclusions`` must partition the
     fold's test block; by default the test positions are the block minus the exclusions. An
-    exclusion may not name an origin whose CPI label is finite.
+    exclusion may not name an origin whose CPI label is finite. ``scale``, when given, must
+    equal the scale computed from the selected rows and D-052's mask; it is never an override.
 
     ``panels`` maps each origin position to the panel as known at that origin (D-044);
     ``targets`` is ``[months]`` or ``[months, K]`` on the same grid, CPI first, NaN where
@@ -247,16 +260,75 @@ def build_fold_inputs(
     lookback = receptive_field(KERNEL_SIZE, DILATIONS_BY_HORIZON[horizon])
     train_batch = _full_batch(panels, train, table, lookback)
     test_batch = _full_batch(panels, test, table, lookback)
-    fit_mask = torch.zeros(table.shape, dtype=torch.bool)
-    fit_mask[train] = label_mask(train_batch.y_mask, train_batch.node_present, nodes)
+    computed = fit_target_scale(table, train, _fit_mask(table, train, train_batch, nodes))
+    if scale is not None and not (torch.equal(scale.mean, computed.mean) and torch.equal(scale.scale, computed.scale)):
+        raise ValueError("the supplied target scale is not the selected rows' scale under D-052's mask")
     head_train = head_test = None
     if head_features is not None:
         head_train, head_test = head_features[train], head_features[test]
     return FoldInputs(
         fold=fold, horizon=horizon, arm=arm, node_ids=panels[test[0]].node_ids, train=train_batch, test=test_batch,
-        target_nodes=nodes, scale=fit_target_scale(table, train, fit_mask), edge_index=edge_index,
+        target_nodes=nodes, scale=computed, edge_index=edge_index,
         edge_type=edge_type, make_head=make_head, head_train=head_train, head_test=head_test,
         test_exclusions=exclusions,
+    )
+
+
+class _JointLinearHead(nn.Module):
+    """The AR head and the decomposition head behind one ``[B, ar + spread]`` feature matrix.
+
+    Both heads are registered children, so ``make_optimizer(..., linear_heads=(head,))`` puts every
+    parameter in the head groups; nested intercepts keep names ending in ``bias``.
+    """
+
+    def __init__(self, ar_head: ArHead, decomp_head: DecompHead) -> None:
+        super().__init__()
+        self.ar_head, self.decomp_head = ar_head, decomp_head
+
+    def forward(self, features: Tensor) -> Tensor:
+        split = len(self.ar_head.names)
+        return joint_linear_terms(self.ar_head, self.decomp_head, features[:, :split], features[:, split:])
+
+
+def build_joint_fold_inputs(
+    fold: FoldWindow,
+    horizon: int,
+    panels: Mapping[int, PanelTensor],
+    targets: Tensor,
+    target_nodes: Sequence[int],
+    edge_index: Tensor,
+    edge_type: Tensor,
+    *,
+    design: JointDesign,
+    test_rows: JointTestRows,
+    arm: str = "arm1",
+) -> FoldInputs:
+    """Fold inputs on the joint design's rows, with fresh joint OLS heads and their target scale.
+
+    The training set is ``design.positions`` and the forecasts are ``test_rows.positions``, with
+    ``test_rows.exclusions`` recorded. The scale and both heads come from one ``fit_fold_heads`` call
+    on D-052's mask over the selected batches. ``make_head`` deep-copies the untrained OLS template,
+    so no fit sees another's trained weights. Histories and OLS are the caller's and ``decomposition``'s.
+    """
+    if design.horizon != horizon:
+        raise ValueError("the joint design was built for a different horizon")
+    if test_rows.ar_matrix.shape[1] != len(design.ar_names) or test_rows.spread_matrix.shape[1] != len(design.spread_names):
+        raise ValueError("the test rows do not have the design's columns")
+    rows, test = list(design.positions), list(test_rows.positions)
+    draft = build_fold_inputs(
+        fold, horizon, panels, targets, target_nodes, edge_index, edge_type, arm=arm, train_positions=rows,
+        test_positions=test, test_exclusions=test_rows.exclusions)
+    table = targets.reshape(targets.shape[0], -1)
+    ar_head, decomp_head, _, scale = fit_fold_heads(design, table, _fit_mask(table, rows, draft.train, draft.target_nodes))
+    template = _JointLinearHead(ar_head, decomp_head)
+    grid = torch.full((table.shape[0], len(design.names)), math.nan)    # NaN off the selected rows, so a misplaced row shows
+    for positions, ar, spread in ((rows, design.ar_matrix, design.spread_matrix),
+                                  (test, test_rows.ar_matrix, test_rows.spread_matrix)):
+        grid[positions] = torch.from_numpy(np.hstack([ar, spread])).float()
+    return build_fold_inputs(
+        fold, horizon, panels, targets, target_nodes, edge_index, edge_type, arm=arm, train_positions=rows,
+        test_positions=test, test_exclusions=test_rows.exclusions,
+        make_head=lambda: copy.deepcopy(template), head_features=grid, scale=scale,
     )
 
 
