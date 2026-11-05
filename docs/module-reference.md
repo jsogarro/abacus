@@ -2371,8 +2371,8 @@ neither.
 ### model/run_specs.py — Task 6a.0.1
 
 The out-of-sample run matrix: one `RunSpec` per (case, arm, horizon, fold,
-seed). The module enumerates and counts; it fits nothing, reads no file and
-does not import `torch`, so enumeration is device-neutral and identical on any
+seed). The module enumerates and counts; it fits nothing, reads no file,
+creates no tensors and selects no device, so enumeration is identical on any
 machine. It imports `tcn`, `training`, `seeding`, `timing` and `pandas`.
 
 - `CASES = ("cpi_only", "forecast_all")`, `ARMS = ("arm1", ..., "arm5")` and
@@ -2613,8 +2613,8 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
-`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98) and
-`test_tcn_causality.py` (16), plus `test_invariants_9_11.py`, which covers the
+`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98) and
+`test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
