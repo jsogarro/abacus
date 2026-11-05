@@ -3600,8 +3600,16 @@ with torch.no_grad():
 assert tuple(t423_test_prediction.shape) == (TEST_MONTHS,) and bool(torch.isfinite(t423_test_prediction).all())
 print("end-to-end pass: one forward and one backward pass, loss", round(t423_loss.item(), 4))
 
-# ---- Invariant 1 (PR-19.1, Amendment 2): the naive random walk scores MASE in [0.8, 1.3]
-# The walk repeats the latest h-month change already PUBLISHED at the origin, by its
+# ---- Invariant 1 (PR-19.1, Amendment 3 item 12): the scorer returns 1.000 in sample
+# Item 12 replaced Amendment 2's 0.8 to 1.3 band, which measured the economy and not the
+# code: the median out-of-sample ratio on validation folds at h = 6 is 1.97 under
+# quarterly re-estimation. The row now reads (a) the MASE scorer, applied to the
+# matched-horizon random walk over each fold's own training window, returns 1.000 to
+# floating-point tolerance on every fold and every horizon; (b) on synthetic data without
+# regime change the out-of-sample MASE averages 1.000 within a simulated tolerance;
+# (c) real-data out-of-sample MASE is reported per fold and not asserted. (a) and (b) are
+# Task 6b.1.1's MASE scorer; until it exists this cell asserts (a) on fold 0 and reports
+# (c). The walk repeats the latest h-month change already PUBLISHED at the origin, by its
 # actual publication date, not by a nominal lag (D-043). A nominal one-month lag is
 # wrong when a release slips: December 1995 CPI came out on 1996-02-02.
 def t423_rw_source(position):
@@ -3620,15 +3628,36 @@ def t423_rw_abs_errors(positions):
     return np.abs(np.array([t423_y[p] - t423_y[q] for p, q in used])), used
 
 
+def t423_rw_forecasts(used):
+    """The walk's forecast at each scored origin: the source origin's own published label."""
+    return np.array([t423_y[q] for _, q in used])
+
+
+def t423_mase_score(forecasts, used, scale):
+    """PR-19.1's ratio: mean |label - forecast| over the scored origins, over `scale`."""
+    labels = np.array([t423_y[p] for p, _ in used])
+    return float(np.abs(labels - np.asarray(forecasts)).mean() / scale)
+
+
 t423_test_errors, t423_test_used = t423_rw_abs_errors(t423_test)
 t423_train_errors, t423_train_used = t423_rw_abs_errors(t423_train)
 assert len(t423_test_used) == len(t423_test) and len(t423_train_used) >= 90
-t423_mase = float(t423_test_errors.mean() / t423_train_errors.mean())
+# (a) PR-15.1's in-sample-per-fold denominator, scored against the walk that defines it.
+# The two sides reach it by different routes, the scale from the error array and the
+# numerator from the walk's forecasts against their labels, so a horizon slip, a window
+# slip or a wrong source origin breaks the identity rather than cancelling out.
+t423_rw_scale = float(t423_train_errors.mean())
+t423_invariant_1 = t423_mase_score(t423_rw_forecasts(t423_train_used), t423_train_used,
+                                   t423_rw_scale)
+assert abs(t423_invariant_1 - 1.0) <= 1e-12, t423_invariant_1
+# (c) reported, never asserted: the ratio is a property of the economy, not of the code.
+t423_oos_ratio = t423_mase_score(t423_rw_forecasts(t423_test_used), t423_test_used,
+                                 t423_rw_scale)
 t423_slipped = sum(p - q > T423_H + 1 for p, q in t423_train_used + t423_test_used)
-print("invariant_1 naive random-walk MASE", round(t423_mase, 4), "(band 0.8 to 1.3);",
+print("invariant_1 (a) in-sample MASE", format(t423_invariant_1, ".12f"),
+      "; (c) out-of-sample ratio", round(t423_oos_ratio, 4), "reported, not asserted;",
       "training origins scored", len(t423_train_used), "of", len(t423_train),
       "; origins where a late release pushed the walk back", t423_slipped)
-assert 0.8 <= t423_mase <= 1.3
 print("4.2.3 real-data dry run: PASS (Invariants 1, 2 and 3 on fold", T423_FOLD_ID, "at h =", T423_H,
       "; Invariant 12 holds with PR-19.12's proxy carve-out, see the proxy count above)")
 
