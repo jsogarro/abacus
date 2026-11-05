@@ -196,10 +196,6 @@ class OverlapGuardTests(unittest.TestCase):
             assert_no_overlap_anywhere(cache, PAIRS)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 NOTEBOOK = Path(__file__).resolve().parents[2] / "notebook" / "Abacus_Unified_STGNN_FINAL.ipynb"
 CELL_ID = "inv911-run"
 MONTH_ENDS = pd.date_range("1990-01-31", "2025-12-31", freq="ME")
@@ -225,19 +221,23 @@ class WiringTests(unittest.TestCase):
         test_months: int = 12,
         positions: dict[int, list[types.SimpleNamespace]] | None = None,
         observed: object = None,
+        nodes: list[str] | None = None,
+        source: str | None = None,
     ) -> dict[str, object]:
         """Execute the cell. ``observed(origin_stamp, exceptions)`` is what the stand-in lag assertion returns."""
         node_set = self.frozen["node_set"]
-        nodes = [node_set["target"], *node_set["predictors"]]
+        nodes = nodes if nodes is not None else [node_set["target"], *node_set["predictors"]]
         slices: list[pd.Timestamp] = []
+        seen_lags: list[dict[str, int]] = []
 
         def slice_history(*args: object, **kwargs: object) -> tuple[pd.DataFrame, None]:
             slices.append(pd.Timestamp(str(args[1])))
-            return pd.DataFrame(1.0, index=pd.period_range("2019-01", "2020-04", freq="M"), columns=nodes), None
+            return pd.DataFrame(1.0, index=pd.period_range("2019-01", "2020-04", freq="M"), columns=[node_set["target"], *node_set["predictors"]]), None
 
         def lag_assertion(history: pd.DataFrame, origin: pd.Timestamp, lags: dict[str, int],
                           exceptions: dict[tuple[str, str], tuple[str, str]]) -> frozenset[tuple[str, str]]:
             stamp = origin.strftime("%Y-%m-%d")
+            seen_lags.append(lags)
             if observed is not None:
                 return observed(stamp, exceptions)  # type: ignore[operator, no-any-return]
             return frozenset(key for key in exceptions if key[1] == stamp)
@@ -253,8 +253,9 @@ class WiringTests(unittest.TestCase):
             "EDGE_CACHE": edge_cache,
         }
         with mock.patch.object(invariants, "assert_publication_lags", lag_assertion):
-            exec(compile(self.source, CELL_ID, "exec"), namespace)
+            exec(compile(source or self.source, CELL_ID, "exec"), namespace)
         namespace["slices"], namespace["guard"], namespace["cache"] = slices, overlap_guard, edge_cache
+        namespace["seen_lags"] = seen_lags
         return namespace
 
     def test_both_cadences_check_the_same_312_origins_once_each(self) -> None:
@@ -293,3 +294,45 @@ class WiringTests(unittest.TestCase):
         records[-1] = dict(records[0])
         with self.assertRaises(AssertionError):
             self.run_cell()
+
+    def test_every_origin_is_checked_against_all_30_frozen_lags(self) -> None:
+        ns = self.run_cell()
+        frozen = {name: spec["publication_lag_months"] for name, spec in FROZEN["series"].items()}
+        self.assertEqual(len(ns["seen_lags"]), 312)  # type: ignore[arg-type]
+        self.assertEqual(len(frozen), 30)
+        for lags in ns["seen_lags"]:  # type: ignore[attr-defined]
+            self.assertEqual(lags, frozen)
+
+    def test_a_short_exception_record_list_is_rejected(self) -> None:
+        self.frozen["invariant9"]["exceptions"].pop()
+        with self.assertRaises(AssertionError):
+            self.run_cell()
+
+    def test_node_list_missing_a_node_is_rejected(self) -> None:
+        node_set = self.frozen["node_set"]
+        with self.assertRaises(AssertionError):
+            self.run_cell(nodes=[node_set["target"], *node_set["predictors"]][:-1])
+
+    def test_a_shuffled_origin_sequence_is_rejected(self) -> None:
+        groups = folds(12)
+        groups[1][0], groups[1][1] = groups[1][1], groups[1][0]
+        with self.assertRaises(AssertionError):
+            self.run_cell(positions=groups)
+
+    def test_the_notebook_imports_the_guard_and_defines_none(self) -> None:
+        import ast
+
+        cells = {c.get("id"): "".join(c["source"]) for c in json.loads(NOTEBOOK.read_text())["cells"]
+                 if c["cell_type"] == "code"}
+        imports = [n for n in ast.walk(ast.parse(cells["t341-defs"])) if isinstance(n, ast.ImportFrom)]
+        self.assertTrue(any(
+            n.module == "abacus_core.model.invariants"
+            and "assert_no_overlap_anywhere" in [a.name for a in n.names] for n in imports
+        ))
+        for cell_id, source in cells.items():
+            defined = [n.name for n in ast.walk(ast.parse(source)) if isinstance(n, ast.FunctionDef)]
+            self.assertNotIn("assert_no_overlap_anywhere", defined, cell_id)
+
+
+if __name__ == "__main__":
+    unittest.main()
