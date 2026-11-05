@@ -6,17 +6,17 @@ import unittest
 import pandas as pd
 
 from abacus_core.model.run_specs import (
-    CASES, RunSpec, budget_hours, enumerate_runs, scored_validation_fold_ids,
+    CASES, RunSpec, budget_hours, enumerate_runs, scored_validation_fold_ids, test_fold_ids,
 )
-from abacus_core.model.run_specs import test_fold_ids as select_test_fold_ids  # alias: a test_* name is collected by pytest
 from abacus_core.seeding import SEEDS
-from abacus_core.timing import TimingPolicy, build_monthly_folds
+from abacus_core.timing import FoldWindow, TimingPolicy, build_monthly_folds
 
 SMALL = {"hidden": 4, "lr": 3e-3, "dropout": 0.1, "epochs": 2}
 
 
 class RunMatrixTests(unittest.TestCase):
-    def test_base_arm1_matrix_under_amendment_3(self):               # #72: 2 cases × 4 h × Arm 1 × 5 seeds × 64 folds
+    def test_base_arm1_matrix_under_amendment_3(self):
+        # #72: 2 cases × 4 h × Arm 1 × 5 seeds × 64 folds
         runs = enumerate_runs(horizons=(1, 3, 6, 12), fold_ids=range(64), arms=("arm1",))
         self.assertEqual(len(runs), 2_560)
         self.assertEqual(len(set(runs)), len(runs))
@@ -75,12 +75,12 @@ class FoldSelectorTests(unittest.TestCase):
     def test_quarterly_test_ids_keep_their_original_numbers(self):
         for h in (1, 3, 6, 12):
             with self.subTest(h=h):
-                ids = select_test_fold_ids(folds_for(h))
+                ids = test_fold_ids(folds_for(h))
                 self.assertEqual(ids, tuple(range(40, 104)))
                 self.assertEqual(len(enumerate_runs(horizons=(h,), fold_ids=ids)), 2 * 5 * 64)
 
     def test_annual_test_ids(self):
-        ids = select_test_fold_ids(folds_for(1, test_months=12))
+        ids = test_fold_ids(folds_for(1, test_months=12))
         self.assertEqual(ids, tuple(range(10, 26)))
         self.assertEqual(len(enumerate_runs(horizons=(1, 3, 6, 12), fold_ids=ids)), 640)
 
@@ -93,14 +93,15 @@ class FoldSelectorTests(unittest.TestCase):
                 self.assertEqual(set(eligible), set(range(40)) - excluded)
                 self.assertEqual(eligible, tuple(sorted(eligible)))
                 self.assertEqual(len(eligible), 40 - len(excluded))
-                self.assertEqual(set(range(40)) | set(select_test_fold_ids(folds)), {f.fold_id for f in folds})
+                self.assertEqual(set(range(40)) | set(test_fold_ids(folds)), {f.fold_id for f in folds})
 
     def test_whole_quarter_boundary_is_inclusive(self):       # h=3: Q3 2009 labels end 2009-12-31
         self.assertIn(38, scored_validation_fold_ids(folds_for(3), 3))
         self.assertNotIn(39, scored_validation_fold_ids(folds_for(3), 3))
         self.assertIn(38, scored_validation_fold_ids(folds_for(1), 1))
 
-    def test_last_origin_not_first_decides_eligibility(self):  # h=1: Q4 2009 starts Oct, so its first label stays in 2009
+    def test_last_origin_not_first_decides_eligibility(self):
+        # h=1: Q4 2009 starts Oct, so its first label stays in 2009
         folds = folds_for(1)
         q4 = folds[39]
         self.assertEqual(q4.month_ends[q4.test_positions[0]], pd.Timestamp("2009-10-31"))
@@ -108,7 +109,7 @@ class FoldSelectorTests(unittest.TestCase):
         self.assertNotIn(39, scored_validation_fold_ids(folds, 1))
 
     def test_empty_input(self):
-        self.assertEqual(select_test_fold_ids(()), ())
+        self.assertEqual(test_fold_ids(()), ())
         self.assertEqual(scored_validation_fold_ids((), 3), ())
 
     def test_unsupported_horizon_raises_even_when_empty(self):
@@ -120,7 +121,7 @@ class FoldSelectorTests(unittest.TestCase):
         folds = folds_for(1)
         dup = folds + (dataclasses.replace(folds[5]),)
         with self.assertRaises(ValueError):
-            select_test_fold_ids(dup)
+            test_fold_ids(dup)
         with self.assertRaises(ValueError):
             scored_validation_fold_ids(dup, 1)
 
@@ -130,7 +131,7 @@ class FoldSelectorTests(unittest.TestCase):
                     <= f.month_ends[f.test_positions[-1]]]
         self.assertTrue(straddle, "fixture must contain a block crossing 2010")
         with self.assertRaises(ValueError):
-            select_test_fold_ids(crossing)
+            test_fold_ids(crossing)
         with self.assertRaises(ValueError):
             scored_validation_fold_ids(crossing, 1)
 
@@ -150,7 +151,40 @@ class FoldSelectorTests(unittest.TestCase):
         policy = TimingPolicy(mode="rolling", rolling_window_years=10, validation_months=0, test_months=3,
                               embargo_months=3, purge_months=1, rolling_status="verified")
         with self.assertRaises(ValueError):
-            select_test_fold_ids(build_monthly_folds(long, policy, n_folds=None, min_train_months=1))
+            test_fold_ids(build_monthly_folds(long, policy, n_folds=None, min_train_months=1))
+
+
+    def test_blocks_are_sorted_by_fold_id(self):
+        folds = folds_for(1)
+        self.assertEqual(scored_validation_fold_ids(folds[::-1], 1), scored_validation_fold_ids(folds, 1))
+        self.assertEqual(test_fold_ids(folds[::-1]), tuple(range(40, 104)))
+
+    def test_quarter_must_start_in_jan_apr_jul_or_oct(self):
+        self.assertRaises(ValueError, scored_validation_fold_ids, (block_fold(0, (121, 122, 123)),), 1)
+        with self.assertRaises(ValueError):
+            scored_validation_fold_ids((block_fold(0, (121, 122, 123)),), 1)                          # Feb-Apr 2000
+
+    def test_quarter_must_be_contiguous(self):
+        with self.assertRaises(ValueError):
+            scored_validation_fold_ids((block_fold(0, (120, 121, 123)),), 1)
+
+    def test_2000_boundary(self):
+        self.assertEqual(scored_validation_fold_ids((block_fold(0, (120, 121, 122)),), 1), (0,))     # Jan-Mar 2000
+        before = block_fold(1, (117, 118, 119))                                                     # Oct-Dec 1999
+        self.assertEqual(scored_validation_fold_ids((before,), 1), ())
+        with self.assertRaises(ValueError):
+            scored_validation_fold_ids((block_fold(2, (119, 120, 121)),), 1)
+
+
+def block_fold(fold_id, test_positions):
+    """A fold on the shared month index whose forecast block is exactly ``test_positions`` (purge 1, embargo 3)."""
+    start = test_positions[0]
+    policy = TimingPolicy(validation_months=0, test_months=len(test_positions), embargo_months=3, purge_months=1)
+    return FoldWindow(
+        train_positions=tuple(range(start - 4)), validation_positions=(), test_positions=tuple(test_positions),
+        purge_positions=(start - 4,), embargo_positions=(start - 3, start - 2, start - 1),
+        month_ends=tuple(MONTHS), policy_identity=policy.identity, fold_id=fold_id,
+    )
 
 
 if __name__ == "__main__":
