@@ -181,6 +181,16 @@ All locations are quarterly-switch-sweep section 3
 section 6 (`docs/DECISIONS.md:96`, D-031). No further prose on origin/main
 states the digest or the 104 graph count. Verified by grep.
 
+## 11a. Errata found while applying the sweep, not caused by any amendment
+
+These are wrong on `origin/main` independently of Amendment 3. Logged, not
+fixed: `docs/preregistration.md` is frozen at v1.3 and a correction needs an
+amendment of its own.
+
+| file:line | current | the fact | class | status |
+| :-- | :-- | :-- | :-- | :-- |
+| `docs/preregistration.md:294` (A-9, "Not bloat") | "A frozen list of ~15 pairs and one set-membership check" | `config/frozen_series_config_v1.json` carries exactly 5 `construction_overlap_pairs`, and the notebook asserts `len(t312_overlap) == 5`. The argument the sentence makes (a small frozen list, one membership check) is unaffected by the count | LOG ONLY | verified 2026-11-04 (#201). Not an erratum worth a v1.4 on its own; fold it in if a v1.4 happens for other reasons |
+
 ## 12. Item 10: V-7 timing
 
 | file:line | current | required | class | row | status |
