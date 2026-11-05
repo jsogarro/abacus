@@ -4737,7 +4737,7 @@ print("row counts and training statistics only, on each fold's training rows; no
 
 # ## Phase 5 · Tasks 5.1.1 and 5.2.1 — The mandatory SARIMA and full-pool XGBoost CPI benchmarks
 # 
-# PR-14.1/A-13 require univariate SARIMA and full-pool XGBoost among the benchmark panel every arm, including the ST-GNN above, is compared against on pi^h. Both are scored here on the same 26 rolling folds this notebook already built (`t312_folds`), the same frozen target (`cpi_pi_target_frames`, PR-2.1), and the same purge/embargo geometry (purge = h, embargo = max(3, h-1)) — not a separate, looser evaluation protocol. `abacus_core.benchmarks.sarima_baseline.SARIMABenchmark` and `abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark` do the fitting; every `Forecast` they return still goes through `experiment_contracts.Forecast.__post_init__`, so an origin outside its own fold's test block or a target-object typo would raise here exactly as it would anywhere else in this notebook.
+# PR-14.1/A-13 require univariate SARIMA and full-pool XGBoost among the benchmark panel every arm, including the ST-GNN above, is compared against on pi^h. Both are scored here on the same rolling folds this notebook already built (`t312_folds`), one per entry in `FOLD_ASOF`, the same frozen target (`cpi_pi_target_frames`, PR-2.1), and the same purge/embargo geometry (purge = h, embargo = max(3, h-1)) — not a separate, looser evaluation protocol. `abacus_core.benchmarks.sarima_baseline.SARIMABenchmark` and `abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark` do the fitting; every `Forecast` they return still goes through `experiment_contracts.Forecast.__post_init__`, so an origin outside its own fold's test block or a target-object typo would raise here exactly as it would anywhere else in this notebook.
 # 
 # Both benchmarks are origin-safe by construction, not by convention. SARIMA's parameters are fit once per fold on `first_disclosed` CPIAUCNS levels up to `train_end` (the same fixed scoring-truth series the disclosure audit above and every pi^h target already use); its state is then walked forward origin by origin inside the test block, folding in only already-released history strictly before each origin and never the origin's own month, so "monthly information updates" (PR-3.3, PR-14.5) do not require a parameter re-fit. A non-converged or explosive fit raises rather than scoring silently. XGBoost's full 30-node lagged pool (PR-14.3 fixes this feature set; no Arm-1-filtered variant is built) is built from one `monthly_history_asof` snapshot **per origin month**, not one snapshot shared across a fold's whole test block — every lagged feature at a given origin reflects only what was known as of that same origin (D-044, PR-19.12), the identical `fallback=True` call every other panel in this notebook already uses, so the approved DU-001 proxy exception still applies. Training rows are further bounded by `last_label_eligible_origin`, identical to the Granger screen's own bound.
 # 
@@ -4791,7 +4791,7 @@ for t511_h in HORIZONS:
         })
 
 SARIMA_SUMMARY = pd.DataFrame(t511_rows)
-assert len(SARIMA_FORECASTS) + len(SARIMA_FIT_FAILURES) == 26 * len(HORIZONS)
+assert len(SARIMA_FORECASTS) + len(SARIMA_FIT_FAILURES) == len(FOLD_ASOF) * len(HORIZONS)
 # A fold's whole test block can predate h months before the data ends (pi_summary's
 # missing_labels above), so a scored fold with zero available labels is expected
 # near the end, not a bug; a fit failure is tracked separately, above.
@@ -4876,7 +4876,7 @@ for t522_h in HORIZONS:
         })
 
 XGBOOST_SUMMARY = pd.DataFrame(t522_rows)
-assert len(XGBOOST_FORECASTS) == 26 * len(HORIZONS)
+assert len(XGBOOST_FORECASTS) == len(FOLD_ASOF) * len(HORIZONS)
 # Same end-of-sample shortfall as the SARIMA summary above: expected, not a bug.
 print(XGBOOST_SUMMARY.groupby("h")["mae"].describe()[["count", "mean", "min", "max"]].to_string())
 print("xgboost_forecasts", len(XGBOOST_FORECASTS), "folds_with_no_scored_label",
