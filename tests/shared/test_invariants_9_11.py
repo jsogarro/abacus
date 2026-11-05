@@ -4,14 +4,18 @@ Every test asserts the refusal. A guard that only passes on good input is decora
 """
 from __future__ import annotations
 
+import copy
 import json
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 import pandas as pd
 
 from abacus_core import timing
+from abacus_core.model import invariants
 from abacus_core.experiment_contracts import ContractViolation, EdgeSet
 from abacus_core.model.invariants import (
     CONSTRUCTION_OVERLAP_PAIRS,
@@ -194,3 +198,98 @@ class OverlapGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+NOTEBOOK = Path(__file__).resolve().parents[2] / "notebook" / "Abacus_Unified_STGNN_FINAL.ipynb"
+CELL_ID = "inv911-run"
+MONTH_ENDS = pd.date_range("1990-01-31", "2025-12-31", freq="ME")
+
+
+def folds(test_months: int) -> dict[int, list[types.SimpleNamespace]]:
+    """Fold groupings of the scheduled 2000-01..2025-12 positions, as the notebook's FoldWindows hold them."""
+    first, total = 120, 312
+    blocks = [range(first + i, first + i + test_months) for i in range(0, total, test_months)]
+    return {1: [types.SimpleNamespace(test_positions=tuple(block)) for block in blocks]}
+
+
+class WiringTests(unittest.TestCase):
+    """Runs only the inv911-run cell, with the lag assertion and the history slice stood in."""
+
+    def setUp(self) -> None:
+        self.frozen = copy.deepcopy(FROZEN)
+        cells = {cell.get("id"): cell for cell in json.loads(NOTEBOOK.read_text())["cells"]}
+        self.source = "".join(cells[CELL_ID]["source"])
+
+    def run_cell(
+        self,
+        test_months: int = 12,
+        positions: dict[int, list[types.SimpleNamespace]] | None = None,
+        observed: object = None,
+    ) -> dict[str, object]:
+        """Execute the cell. ``observed(origin_stamp, exceptions)`` is what the stand-in lag assertion returns."""
+        node_set = self.frozen["node_set"]
+        nodes = [node_set["target"], *node_set["predictors"]]
+        slices: list[pd.Timestamp] = []
+
+        def slice_history(*args: object, **kwargs: object) -> tuple[pd.DataFrame, None]:
+            slices.append(pd.Timestamp(str(args[1])))
+            return pd.DataFrame(1.0, index=pd.period_range("2019-01", "2020-04", freq="M"), columns=nodes), None
+
+        def lag_assertion(history: pd.DataFrame, origin: pd.Timestamp, lags: dict[str, int],
+                          exceptions: dict[tuple[str, str], tuple[str, str]]) -> frozenset[tuple[str, str]]:
+            stamp = origin.strftime("%Y-%m-%d")
+            if observed is not None:
+                return observed(stamp, exceptions)  # type: ignore[operator, no-any-return]
+            return frozenset(key for key in exceptions if key[1] == stamp)
+
+        overlap_guard = mock.Mock()
+        edge_cache = {(0, 1): object()}
+        namespace: dict[str, object] = {
+            "pd": pd, "t311_frozen": self.frozen, "t312_nodes": nodes,
+            "t312_overlap": [tuple(pair) for pair in FROZEN["construction_overlap_pairs"]],
+            "t312_folds": positions or folds(test_months), "month_ends": MONTH_ENDS,
+            "t311_events_by_series": object(), "t311_policies": object(), "t311_first_vintages": object(),
+            "monthly_history_asof": slice_history, "assert_no_overlap_anywhere": overlap_guard,
+            "EDGE_CACHE": edge_cache,
+        }
+        with mock.patch.object(invariants, "assert_publication_lags", lag_assertion):
+            exec(compile(self.source, CELL_ID, "exec"), namespace)
+        namespace["slices"], namespace["guard"], namespace["cache"] = slices, overlap_guard, edge_cache
+        return namespace
+
+    def test_both_cadences_check_the_same_312_origins_once_each(self) -> None:
+        for months in (12, 3):
+            with self.subTest(test_months=months):
+                ns = self.run_cell(months)
+                self.assertEqual(pd.DatetimeIndex(ns["slices"]).tolist(),  # type: ignore[call-overload]
+                                 pd.date_range("2000-01-31", "2025-12-31", freq="ME").tolist())
+                self.assertEqual(len(ns["inv911_used"]), 106)  # type: ignore[arg-type]
+                ns["guard"].assert_called_once_with(ns["cache"], ns["t312_overlap"])  # type: ignore[attr-defined]
+
+    def test_skipped_origin_replaced_by_a_duplicate_is_rejected(self) -> None:
+        groups = folds(12)
+        positions = list(groups[1][3].test_positions)
+        positions[5] = positions[4]
+        groups[1][3] = types.SimpleNamespace(test_positions=tuple(positions))
+        with self.assertRaises(AssertionError):
+            self.run_cell(positions=groups)
+
+    def test_a_missing_non_exception_lag_is_rejected(self) -> None:
+        with_exception = {record["series"] for record in self.frozen["invariant9"]["exceptions"]}
+        quiet = next(series for series in self.frozen["series"] if series not in with_exception)
+        del self.frozen["series"][quiet]
+        with self.assertRaises(AssertionError):
+            self.run_cell()
+
+    def test_an_incomplete_observed_exception_set_is_rejected(self) -> None:
+        dropped = self.frozen["invariant9"]["exceptions"][0]
+        def observed(stamp: str, exceptions: dict[tuple[str, str], tuple[str, str]]) -> frozenset[tuple[str, str]]:
+            return frozenset(k for k in exceptions if k[1] == stamp and k != (dropped["series"], dropped["origin"]))
+        with self.assertRaises(AssertionError):
+            self.run_cell(observed=observed)
+
+    def test_a_duplicate_exception_record_is_rejected(self) -> None:
+        records = self.frozen["invariant9"]["exceptions"]
+        records[-1] = dict(records[0])
+        with self.assertRaises(AssertionError):
+            self.run_cell()
