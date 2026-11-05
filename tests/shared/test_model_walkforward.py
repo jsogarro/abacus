@@ -22,7 +22,7 @@ from abacus_core.model.training import fit_fixed_epochs, make_optimizer
 from abacus_core.model.tensors import FEATURE_NAMES, OBSERVED, PanelTensor
 from abacus_core.model.walkforward import (
     CASES, FoldInputs, RunSpec, budget_hours, build_fold_inputs, build_joint_fold_inputs, build_model, enumerate_runs,
-    ensemble, fit_one, run_matrix,
+    ensemble, fit_one, inputs_digest, run_matrix,
 )
 from abacus_core.seeding import SEEDS
 from abacus_core.timing import FoldWindow, TimingPolicy
@@ -249,6 +249,60 @@ class FitTests(unittest.TestCase):
         other_graph = (torch.tensor([[1, 2], [0, 0]]), torch.zeros(2, dtype=torch.int64))
         for variant in (inputs(head=True), inputs(edges=other_graph), inputs(aux="masked"), inputs(absent_until=3)):
             self.assertNotEqual(fit_one(spec(epochs=1), variant).inputs_digest, base)
+
+    @staticmethod
+    def with_coefficients(data, weight, calls=None):                 # same features, a deterministic head start
+        def make():
+            if calls is not None:
+                calls.append(1)
+            head = nn.Linear(2, 1)
+            head.weight.data.fill_(weight), head.bias.data.fill_(0.0)
+            return head
+        return dataclasses.replace(data, make_head=make)
+
+    def test_digest_names_the_initial_head_coefficients(self):
+        base = inputs(head=True)
+        digests = {w: fit_one(spec(epochs=1), self.with_coefficients(base, w)).inputs_digest for w in (0.5, 0.5, 0.25)}
+        self.assertEqual(len(digests), 2)                            # 0.5 twice collapses; 0.25 differs
+        self.assertNotEqual(digests[0.5], digests[0.25])
+
+    def test_same_template_refits_reproduce_digest_and_forecasts(self):
+        data = self.with_coefficients(inputs(head=True), 0.5)
+        template = data.make_head()
+        before = [p.detach().clone() for p in template.parameters()]
+        first, second = fit_one(spec(epochs=2), data), fit_one(spec(epochs=2), data)
+        self.assertEqual(first.inputs_digest, second.inputs_digest)
+        self.assertEqual([f.value for f in first.forecasts], [f.value for f in second.forecasts])
+        self.assertTrue(all(torch.equal(a, b) for a, b in zip(before, data.make_head().parameters())))
+
+    def test_hashing_neither_calls_the_factory_nor_moves_the_rng(self):
+        calls: list[int] = []
+        data = self.with_coefficients(inputs(head=True), 0.5, calls)
+        state = data.make_head().state_dict()
+        calls.clear()
+        rng = torch.get_rng_state()
+        inputs_digest(data, initial_head_state=state)
+        self.assertEqual(calls, [])
+        self.assertTrue(torch.equal(rng, torch.get_rng_state()))
+        real = fit_one(spec(epochs=2), data)
+        self.assertEqual(calls, [1])                                 # the factory runs once per fit
+        with mock.patch("abacus_core.model.walkforward.inputs_digest", return_value="x"):
+            unhashed = fit_one(spec(epochs=2), data)
+        self.assertEqual([f.value for f in real.forecasts], [f.value for f in unhashed.forecasts])
+
+    def test_digest_covers_exclusions_and_demands_head_state(self):
+        window = fold(h=1, test=4)
+        middle = window.test_positions[1]
+        kept = [p for p in window.test_positions if p != middle]
+        data = inputs(test=4, nan_cpi=(middle,), test_positions=kept, test_exclusions=(excluded(window, middle),))
+        changed = dataclasses.replace(data, test_exclusions=(excluded(window, middle, reason="other"),))
+        self.assertNotEqual(inputs_digest(data), inputs_digest(changed))
+        self.assertEqual(inputs_digest(data), inputs_digest(data))
+        headed = inputs(head=True)
+        with self.assertRaisesRegex(ValueError, "initial head state"):
+            inputs_digest(headed)
+        with self.assertRaisesRegex(ValueError, "initial head state"):
+            inputs_digest(inputs(), initial_head_state=headed.make_head().state_dict())
 
     def test_requires_deterministic_single_thread(self):             # PR-19.6: threads change the forecasts
         torch.set_num_threads(2)

@@ -332,11 +332,21 @@ def build_joint_fold_inputs(
     )
 
 
-def inputs_digest(inputs: FoldInputs) -> str:
-    """SHA-256 over everything a fit reads from its inputs: samples, scale, graph, targets and head."""
+def inputs_digest(inputs: FoldInputs, *, initial_head_state: Mapping[str, Tensor] | None = None) -> str:
+    """SHA-256 over everything a fit reads from its inputs: samples, scale, graph, targets, head and exclusions.
+
+    ``initial_head_state`` is the head's state dict before any optimisation: headed inputs need it and
+    headless inputs refuse it, so a caller cannot leave the coefficients out. Hashing never calls the head factory.
+    """
+    if (inputs.make_head is None) != (initial_head_state is None):
+        raise ValueError("initial head state goes with a head factory, and only with one")
     digest = hashlib.sha256()
     digest.update(repr((inputs.arm, inputs.horizon, inputs.fold.fold_id, inputs.node_ids, inputs.target_nodes,
                         inputs.make_head is not None)).encode())
+    digest.update(repr([(e.position, str(e.month), e.reason, e.detail) for e in inputs.test_exclusions]).encode())
+    for name, value in sorted((initial_head_state or {}).items()):
+        digest.update(repr((name, value.dtype, tuple(value.shape))).encode())
+        digest.update(value.detach().cpu().contiguous().numpy().tobytes())
     tensors = [*inputs.train, *inputs.test, *inputs.scale, inputs.edge_index, inputs.edge_type]
     tensors += [t for t in (inputs.head_train, inputs.head_test) if t is not None]
     for tensor in tensors:
@@ -387,6 +397,7 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
     model = build_model(spec, inputs)
     head = inputs.make_head() if inputs.make_head is not None else None
     heads = (head,) if head is not None else ()
+    initial_head_state = {k: v.detach().clone() for k, v in head.state_dict().items()} if head is not None else None
 
     def linear_terms(features: Tensor | None) -> Tensor | None:
         if head is None or features is None:
@@ -422,7 +433,7 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
         attention=tuple(a[:, -1].clone() for a in out.attention),
         embeddings=tuple(e[:, -1].clone() for e in out.embeddings),
         edge_index=inputs.edge_index, edge_type=inputs.edge_type, node_ids=inputs.node_ids,
-        inputs_digest=inputs_digest(inputs), seed_record=record, wall_seconds=time.perf_counter() - started,
+        inputs_digest=inputs_digest(inputs, initial_head_state=initial_head_state), seed_record=record, wall_seconds=time.perf_counter() - started,
         test_exclusions=inputs.test_exclusions,
     )
 
