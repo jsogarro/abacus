@@ -507,9 +507,10 @@ def build_monthly_folds(
     ``policy.validation_months`` is nonzero — the blueprint's per-horizon
     configuration sets it to 0, so rolling folds carry no validation block
     under that configuration, but this function does not itself reject a
-    rolling policy that declares one. Rolling folds step annually by
-    ``test_months`` so every fold's test block picks up immediately where
-    the previous one ended. Rolling execution requires a verified policy
+    rolling policy that declares one. Rolling folds step by ``test_months``
+    so every fold's test block picks up immediately where the previous one
+    ended; the step is whatever the policy declares, and nothing here is
+    specific to a yearly cadence. Rolling execution requires a verified policy
     because fitted consumers must honor the returned memberships explicitly.
 
     ``n_folds=None`` builds every fold that fits the index — contiguous test
@@ -540,7 +541,7 @@ def build_monthly_folds(
             raise TimingError("rolling policies require a 5 or 10 year window")
         span = years * 12                      # the blueprint's fixed-width window
         window = span - gap                    # training months inside the span
-        step = test                            # annual re-estimation: contiguous test blocks
+        step = test                            # re-estimation cadence: contiguous test blocks
     else:
         window = minimum
         first_test_end = window + gap + validation + test
