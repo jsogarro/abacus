@@ -71,8 +71,8 @@ hits listed below.
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | `docs/technical-specification.md:417-420` | "the literal application of PR-3.2's rule to the 29 Part C predictors' real ALFRED vintage histories selects a study start of **2015-02-18**, not 1990" | PR-3.2 no longer sets study start by coverage. Study start is 1990 and 2014-11-25 is the proxied / point-in-time boundary | FIX | PR-3.2 | verified |
 | `docs/technical-specification.md:198-203` | "One executed verification gate, `V-1` ... This is the most consequential open item in the repository right now" | V-1 is discharged, line 838 | FIX | V-1 | verified |
-| `docs/technical-specification.md:514-542` | the §8.1 argument: "No subsequent document in this repository ... leaves the choice open" | A subsequent document does resolve it. Amendment 3 item 1 | FIX | PR-3.2 | verified |
-| `docs/technical-specification.md:719-720` | "1. Resolve the study-start conflict (§8.1): everything else about the CPI wave's fold geometry depends on it" | first next step is discharged | FIX | PR-3.2 | verified |
+| `docs/technical-specification.md:514-542` | the §8.1 argument: "No subsequent document in this repository ... leaves the choice open" | A subsequent document does resolve it. Amendment 3 item 1 | FIX | PR-3.2 | verified, applied #201 |
+| `docs/technical-specification.md:719-720` | "1. Resolve the study-start conflict (§8.1): everything else about the CPI wave's fold geometry depends on it" | first next step is discharged | FIX | PR-3.2 | verified, applied #201 |
 | `docs/technical-specification.md:761` | traceability row "§8.1 Study-start conflict" | retarget at the amendment | FIX | PR-3.2 | verified |
 | `verification/v1-alfred-vintages/report.md:3-9` | SUPERSEDED banner listing three things that replaced the 2015-02-18 result | add a fourth: PR-3.2 discharged V-1 under Amendment 3 item 1 | ANNOTATE | PR-3.2 | verified |
 
@@ -89,7 +89,7 @@ quarterly-switch-sweep section 6.
 | `docs/technical-specification.md:401-402` | "revision-prone releases whose first vintage postdates the fold origin are masked, never backfilled" | proxied from the oldest vintage, logged `vintage_proxy=True` | FIX | PR-4.3 | verified |
 | `docs/technical-specification.md:94` | "a fully specified vintage-masking rule (pre-registration A-5, PR-4.1–PR-4.5)" | vintage-proxy rule; A-5's revision-prone masking is superseded, PR-4.5 stands | FIX | PR-4.3 | verified |
 | `docs/technical-specification.md:526-530` | "at a 1990 start, 23–24 of the 29 Part C predictors would be masked (PR-4.3: no vintage, no feature)" | under DU-001 none is masked for want of a vintage; they are proxied | FIX | PR-4.3 | verified |
-| `docs/technical-specification.md:754` | traceability row "§6 Vintage masking supersedes the fallback" | the fallback is reinstated in a restricted form | FIX | PR-4.3 | verified |
+| `docs/technical-specification.md:754` | traceability row "§6 Vintage masking supersedes the fallback" | the fallback is reinstated in a restricted form | FIX | PR-4.3 | verified, applied #201 |
 | `src/abacus_core/model/dataset.py:24-25` | "The reference months stay at or before the origin; the publication dates do not. PR-19.12 therefore holds for non-proxied series only." | PR-19.12 now carries the carve-out, so the invariant holds with proxied values exempted by the row itself, not broken | FIX | PR-19.12 | verified |
 | `src/abacus_core/model/tensors.py:17` | "Nothing is carried forward, interpolated or read from a later vintage (PR-19.12)." | add the DU-001 exception, or cite the carve-out | FIX | PR-19.12 | verified |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:3459` (`.ipynb:3703`) | "Invariant 12 is therefore not asserted here for proxied series." | same reword as `dataset.py` | FIX | PR-19.12 | verified |
@@ -125,7 +125,7 @@ is unchanged by design, per the log.
 | file:line | current | required | class | row | status |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | `docs/technical-specification.md:289` | "A frozen list of ~15 construction-overlap pairs (e.g., `TCU`↔`INDPRO`, `T10Y3M`↔`GS10`)" | 5 pairs, frozen in `config/frozen_series_config_v1.json`. TCU-INDPRO is omitted because neither endpoint is a node | FIX | PR-7.4 | verified |
-| `docs/DECISIONS.md:78` (D-013) | "The vintage check documents all 55 candidates — Part C's 30, Part D's 21, and 4 target/surrogate channels" | the reconciled universe is 56, of which 52 were swept. Dated 2026-09-24 | ANNOTATE | PR-7.4 | verified |
+| `docs/DECISIONS.md:78` (D-013) | "The vintage check documents all 55 candidates — Part C's 30, Part D's 21, and 4 target/surrogate channels" | the reconciled universe is 56, of which 52 were swept. Dated 2026-09-24 | ANNOTATE | PR-7.4 | verified, applied #201 |
 | `docs/DECISIONS.md:91` (D-026) | "Full coverage is 860: 30 nodes give 870 ordered pairs, minus 10 for the 5 overlap pairs" | none. Already the amended figure | none | PR-7.4 | verified |
 
 The figure 918 appears nowhere on origin/main outside the amendment log.
@@ -135,7 +135,7 @@ Verified by grep over every `.md`, `.py`, `.ipynb` and `.json`.
 
 | file:line | current | required | class | row | status |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| `notebook/Abacus_Unified_STGNN_FINAL.py:3458` (`.ipynb:3702`) | "in some cases years after the fold's test year" | "the fold's test quarter" | FIX | PR-3.3 | verified |
+| `notebook/Abacus_Unified_STGNN_FINAL.py:3458` (`.ipynb:3702`) | "in some cases years after the fold's test year" | "the fold's test quarter" | FIX | PR-3.3 | verified, applied #201 |
 | `src/abacus_core/timing.py:508` | "so every fold's test block picks up immediately where" | none. Cadence-neutral | none | PR-3.3 | verified |
 | `notebook/Abacus_Unified_STGNN_FINAL.py:3521` (`.ipynb:3771`) | "the history as known at the fold's first test origin (D-022)" | none. Correct under quarterly; the stale text is inside D-022 itself | none | PR-3.3 | verified |
 
@@ -163,7 +163,7 @@ section 6.
 
 | file:line | current | required | class | row | status |
 | :-- | :-- | :-- | :-- | :-- | :-- |
-| `docs/technical-specification.md:660` | "the response is reactive (seed count, horizon count, or graph-arm count reductions), not a pre-committed contingency ladder" | PR-18.5 now requires the validation reduction to be recorded before tuning runs. The test-matrix statement stands; the tuning one does not | FIX | PR-18.5 | verified |
+| `docs/technical-specification.md:660` | "the response is reactive (seed count, horizon count, or graph-arm count reductions), not a pre-committed contingency ladder" | PR-18.5 now requires the validation reduction to be recorded before tuning runs. The test-matrix statement stands; the tuning one does not | FIX | PR-18.5 | verified, applied #201 |
 | `docs/DECISIONS.md` | no row records any phase's hyperparameter inventory | No DECISIONS.md row yet records a per-phase hyperparameter inventory. PR-3.13 postdates Phases 3 and 4. Their frozen settings are recorded: Phase 3 in D-029, Phase 4 in the regularisation and epoch-budget rows (D-064 and D-066 on main since #190's renumbering; they were D-057 and D-059 when this was swept). The hyperparameter sweep fills the gap | FIX, new content | PR-3.13 | verified |
 | `src/abacus_core/model/tcn.py:32` | `HIDDEN_WIDTH = 16  # PR-11.1 starting default` | none. Still the starting default | none | PR-11.1 | verified |
 
@@ -190,13 +190,16 @@ amendment of its own.
 | file:line | current | the fact | class | status |
 | :-- | :-- | :-- | :-- | :-- |
 | `docs/preregistration.md:294` (A-9, "Not bloat") | "A frozen list of ~15 pairs and one set-membership check" | `config/frozen_series_config_v1.json` carries exactly 5 `construction_overlap_pairs`, and the notebook asserts `len(t312_overlap) == 5`. The argument the sentence makes (a small frozen list, one membership check) is unaffected by the count | LOG ONLY | verified 2026-11-04 (#201). Not an erratum worth a v1.4 on its own; fold it in if a v1.4 happens for other reasons |
+| `docs/preregistration.md:224` | "Freezing on the development sample rather than the full span mirrors the isolation the Build Plan already applies to hyperparameter tuning (Task 6a.1.1)" | tuning sits in 2000-2009 now, so the analogy does not hold. The isolation argument for the stationarity freeze stands on its own | LOG ONLY | verified 2026-11-04 (#201). The sweep classed this FIX, which cannot be done: v1.3 is frozen and editing the file would break the ledger's hash and `FROZEN_PREREG_HASH`. Candidate for a v1.4 |
+| `docs/preregistration.md:728-729` | stretch table rows 43 and 44, `SPGSCI†` and `GOLDAMGBD228NLBM† — verify availability` | both return HTTP 400 and are dropped under A-8 | LOG ONLY | verified 2026-11-04 (#201). Classed ANNOTATE, same obstacle: the file is frozen. Candidate for a v1.4 |
+| `docs/preregistration.md:842` (V-5) | "GOLDAMGBD228NLBM availability" listed as a pending fact check | discharged: dropped | LOG ONLY | verified 2026-11-04 (#201). Same obstacle. Candidate for a v1.4 |
 
 ## 12. Item 10: V-7 timing
 
 | file:line | current | required | class | row | status |
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | `docs/technical-specification.md:590-598` | "§8.3 Verification executions `V-2` through `V-8`: not yet run ... remain open" | V-7 is re-timed to the ablation block, not Task 1.1.4. The section lists all seven under one timing | FIX | V-7 | verified |
-| `docs/technical-specification.md:721` | "2. Execute `V-2`–`V-8` (§8.3) to certify the node set, transformation flags, and construction-overlap list" | V-7 is not a next step; it precedes the Arm 2 run | FIX | V-7 | verified |
+| `docs/technical-specification.md:721` | "2. Execute `V-2`–`V-8` (§8.3) to certify the node set, transformation flags, and construction-overlap list" | V-7 is not a next step; it precedes the Arm 2 run | FIX | V-7 | verified, applied #201 |
 
 `docs/preregistration.md:844` already reads "Ablation block, before any Arm 2
 run". No change. Nothing in `src/`, `tests/` or the notebook names V-7.

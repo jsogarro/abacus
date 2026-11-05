@@ -3475,7 +3475,7 @@ print("edge_index graphs", len(EDGE_INDEX), "digest", edge_index_digest(EDGE_IND
 # the same ragged publication-lag edge a test window does. One exception is
 # deliberate and counted below: under DU-001 a series whose first archived
 # vintage is later than the origin uses its oldest-vintage proxy, so those values
-# carry a later publication date, in some cases years after the fold's test year.
+# carry a later publication date, in some cases years after the fold's test quarter.
 # PR-19.12 exempts exactly those values, logged `vintage_proxy=True`, so Invariant
 # 12 holds as written and is asserted for every other series.
 
