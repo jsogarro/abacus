@@ -172,6 +172,26 @@ class LossTests(unittest.TestCase):
             masked_mse(pred[:, :1], y[:, :1], mask[:, :1])[0] / 9.0,
         )
 
+    def test_cpi_term_bits_do_not_depend_on_auxiliary_width(self):     # float32 .sum(0) rounds a wide matrix differently
+        g = torch.Generator().manual_seed(0)
+        y = torch.randn(24, 4, generator=g)
+        pred = torch.randn(24, 4, generator=g)
+        mask = torch.ones(24, 4, dtype=torch.bool)
+        self.assertNotEqual(                                            # the fixture really exposes the layout difference
+            float(masked_mse(pred, y, mask)[0]), float(masked_mse(pred[:, :1], y[:, :1], mask[:, :1])[0]))
+        scale = TargetScale(torch.zeros(4), torch.ones(4))
+        off = mask.clone()
+        off[:, 1:] = False
+        bits, grads = [], []
+        for lam, m in [(0.0, mask), (0.2, off)]:
+            p = pred.clone().requires_grad_(True)
+            loss = supervised_loss(p, y, m, scale, lam=lam, n_aux=3)
+            loss.backward()
+            bits.append(loss.detach().view(torch.int32))
+            grads.append(p.grad.view(torch.int32))
+        self.assertTrue(torch.equal(bits[0], bits[1]))
+        self.assertTrue(torch.equal(grads[0], grads[1]))
+
     def test_rejects_bad_lambda_shapes_and_n_aux(self):
         pred, y, mask = batch()
         for lam in [-0.1, math.nan, math.inf]:

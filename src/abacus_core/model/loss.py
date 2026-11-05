@@ -97,9 +97,12 @@ def supervised_loss(
     check_target_scale(scale, per_target.shape[0])
     if n_aux != per_target.shape[0] - 1:
         raise ValueError("n_aux must equal the number of auxiliary targets (K − 1)")
+    # The CPI term is always reduced over its own column: a float32 sum over a wider matrix can round
+    # differently, and the paired arms must agree bit for bit (D-045, A-11).
+    cpi = masked_mse(pred[:, :1], y[:, :1], mask[:, :1])[0]
     if lam == 0 or n_aux == 0:
         # Keep the auxiliary columns out of the graph entirely: their gradient is then an exact +0,
-        # bit-identical to the forecast-all loss with every auxiliary mask off (D-045, A-11).
-        return masked_mse(pred[:, :1], y[:, :1], mask[:, :1])[0] / scale.scale[0] ** 2
+        # bit-identical to the forecast-all loss with every auxiliary mask off.
+        return cpi / scale.scale[0] ** 2
     auxiliary = (per_target[1:] / scale.scale[1:] ** 2).sum() / n_aux
-    return (per_target[0] + lam * auxiliary) / scale.scale[0] ** 2
+    return (cpi + lam * auxiliary) / scale.scale[0] ** 2
