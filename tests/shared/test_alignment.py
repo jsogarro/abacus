@@ -155,6 +155,53 @@ class AlignmentPolicyTests(TestCase):
         self.assertNotEqual(current.loc[0, "value"], mutated.loc[0, "value"])
 
 
+class AlignMonthlyAsofTests(TestCase):
+    """D-044 for a lagged-feature read: one forecast origin, several past periods."""
+
+    def test_a_period_becomes_available_once_asof_reaches_its_release_date(self) -> None:
+        # January's value is released February 15 -- not at January's own end.
+        frame = events([
+            ["CPI", "2020-01-01", "2020-01-31", "2020-02-15", 100., "jan"],
+        ])
+        cpi_policy = {"CPI": policy("CPI", "M", "passthrough", "calendar_month")}
+        at_january_end = alignment.align_monthly_asof(
+            frame, "2020-01-31", ["2020-01-31"], cpi_policy)
+        self.assertTrue(bool(at_january_end.loc[0, "missing"]))
+
+        at_february_end = alignment.align_monthly_asof(
+            frame, "2020-02-29", ["2020-01-31"], cpi_policy)
+        self.assertFalse(bool(at_february_end.loc[0, "missing"]))
+        self.assertEqual(at_february_end.loc[0, "value"], 100.)
+
+    def test_a_revision_released_after_asof_does_not_appear_at_any_period(self) -> None:
+        frame = events([
+            ["CPI", "2020-01-01", "2020-01-31", "2020-02-15", 100., "jan"],
+            ["CPI", "2020-01-01", "2020-01-31", "2020-09-15", 105., "jan-revised"],
+        ])
+        cpi_policy = {"CPI": policy("CPI", "M", "passthrough", "calendar_month")}
+        result = alignment.align_monthly_asof(frame, "2020-02-29", ["2020-01-31"], cpi_policy)
+        self.assertEqual(result.loc[0, "value"], 100.)  # not the September revision
+
+    def test_one_asof_reads_several_periods_in_one_call(self) -> None:
+        frame = events([
+            ["CPI", "2020-01-01", "2020-01-31", "2020-02-15", 100., "jan"],
+            ["CPI", "2020-02-01", "2020-02-29", "2020-03-16", 101., "feb"],
+        ])
+        cpi_policy = {"CPI": policy("CPI", "M", "passthrough", "calendar_month")}
+        result = alignment.align_monthly_asof(
+            frame, "2020-03-31", ["2020-01-31", "2020-02-29", "2020-03-31"], cpi_policy)
+        self.assertEqual(result["value"].tolist()[:2], [100., 101.])
+        self.assertTrue(bool(result.loc[2, "missing"]))  # March itself: not released by March 31
+
+    def test_rejects_the_same_validation_failures_as_align_monthly(self) -> None:
+        frame = events([["CPI", "2020-01-01", "2020-01-31", "2020-02-15", 100., "jan"]])
+        cpi_policy = {"CPI": policy("CPI", "M", "passthrough", "calendar_month")}
+        with self.assertRaisesRegex(alignment.AlignmentError, "unique and increasing"):
+            alignment.align_monthly_asof(frame, "2020-02-29", ["2020-01-31", "2020-01-31"], cpi_policy)
+        with self.assertRaisesRegex(alignment.AlignmentError, "policy"):
+            alignment.align_monthly_asof(frame, "2020-02-29", ["2020-01-31"], {})
+
+
 if __name__ == "__main__":
     import unittest
 

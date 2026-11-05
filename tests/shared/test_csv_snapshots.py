@@ -952,7 +952,9 @@ def bad(store: SnapshotStore, snapshot: Snapshot) -> None:
             for name, code in (("positive", positive), ("negative", negative)):
                 path = root / f"{name}.py"
                 path.write_text(code)
+                # This consumer does not exercise every project module override.
                 run = subprocess.run([sys.executable, "-B", "-m", "mypy", "--strict", "--no-error-summary", "--no-pretty",
+                    "--no-warn-unused-configs",
                     "--cache-dir", str(shared_mypy_cache_dir()), "--config-file", str(project / "pyproject.toml"), str(path)],
                     cwd=root, env={}, capture_output=True, text=True, timeout=60)
                 self.assertEqual(run.stderr, "")

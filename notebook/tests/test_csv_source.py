@@ -762,7 +762,9 @@ def bad(store: SnapshotStore, expected: SnapshotExpectations, factory: Callable[
             for name, code in (("positive", positive), ("negative", negative)):
                 path = root / (name + '.py')
                 path.write_text(code)
+                # This consumer does not exercise every project module override.
                 result = subprocess.run([sys.executable, '-I', '-B', '-m', 'mypy', '--strict',
+                    '--no-warn-unused-configs',
                     '--no-error-summary', '--no-pretty', '--config-file', str(ROOT / 'pyproject.toml'),
                     '--cache-dir', str(root / 'cache'), str(path)], cwd=root,
                     env={'MYPYPATH': os.pathsep.join(str(ROOT / p) for p in ('src', 'notebook'))},

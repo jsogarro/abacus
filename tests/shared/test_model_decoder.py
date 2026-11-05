@@ -1,6 +1,7 @@
-"""Tasks 4.2.5 and 4.2.6: MLP decoder g and the composed ST-GNN outputs (A-2, PR-10.6, D-054)."""
+"""Tasks 4.2.5 and 4.2.6: MLP decoder g and the composed ST-GNN outputs (A-2, PR-10.6, D-061)."""
 import math
 import unittest
+from unittest import mock
 
 import torch
 
@@ -75,7 +76,7 @@ class STGNNTests(unittest.TestCase):
         self.assertEqual(len(out.embeddings), RGAT_LAYERS)
         self.assertEqual(out.embeddings[-1].shape, (B, T, N, H))
 
-    def test_centred_linear_head_reproduces_ols_at_init(self):     # D-054 contract, A-2 nesting
+    def test_centred_linear_head_reproduces_ols_at_init(self):     # D-061 contract, A-2 nesting
         torch.manual_seed(2)
         y = torch.randn(B) + 2.5
         ar_terms, components = torch.randn(B, 1), torch.randn(B, 1) + 2.0     # uncentred, like Route A's
@@ -150,6 +151,33 @@ class STGNNTests(unittest.TestCase):
                 out = m(x, *ei)
                 expected = torch.zeros(B, N) if zero_graph else out.embeddings[-1][:, -1].sum(-1)
                 torch.testing.assert_close(out.g, expected)
+
+    def test_forward_consumes_the_shared_skip_concat(self):          # D-059, D-061: one concat, one set of checks
+        for zero_graph in (False, True):
+            with self.subTest(zero_graph=zero_graph), \
+                    mock.patch("abacus_core.model.decoder.skip_concat", side_effect=RuntimeError("consumed")):
+                with self.assertRaisesRegex(RuntimeError, "consumed"):
+                    model(zero_graph=zero_graph)(inputs(), *graph([(1, 0)]))
+
+    def test_the_decoder_input_is_bitwise_the_all_node_origin_concat(self):
+        seen = []
+
+        class Recorder(torch.nn.Module):
+            def forward(self, z):
+                seen.append(z)
+                return z.sum(-1)
+
+        x, ei = inputs(), graph([(1, 0), (2, 0)])
+        for zero_graph in (False, True):
+            with self.subTest(zero_graph=zero_graph), torch.no_grad():
+                seen.clear()
+                m = model(zero_graph=zero_graph)
+                m.eval()
+                m.decoder = Recorder()
+                out = m(x, *ei)
+                h2 = torch.zeros(B, N, H) if zero_graph else out.embeddings[-1][:, -1]
+                self.assertTrue(torch.equal(seen[0], torch.cat([out.h0[:, -1], h2], dim=-1)))
+                self.assertEqual(seen[0].shape, (B, N, 2 * H))
 
     def test_absent_node_sends_no_message(self):                     # D-052 through the composed model
         m = model()
