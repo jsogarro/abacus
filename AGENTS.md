@@ -24,6 +24,11 @@ Read this before making changes.
   never on the bare host. The CSV quality gate checks notebook/export parity
   and will catch a stale or host-regenerated export.
 
+- **Notebooks call functions, they do not define them.** Any logic a notebook
+  runs lives in a `.py` module under `notebook/` or `src/abacus_core/`, and
+  the notebook imports and calls it. Every `.py` module built outside the
+  notebook is called from the notebook in the same PR that adds it.
+
 - **Editing any `src/abacus_core/*.py` file stales the `data/derived-v5/*`
   manifests.** Every manifest embeds a `code_digest` (a SHA-256 over
   `src/abacus_core`); `materialize --check` and the CI CSV gate recompute and
@@ -49,7 +54,9 @@ Read this before making changes.
 
 - Every PR to `main` requires two checks, and their names are pinned into
   main's branch ruleset — do not rename these CI jobs:
-  - **`abacus-shared-tests`** builds and runs inside the project's own
+  - **`abacus-shared-tests`** first runs `tests/tooling_git` (the pre-push
+    gate against real git repositories) on the runner host, because the image
+    has no git. It then builds and runs inside the project's own
     Docker image (the same image developers use locally), then runs
     `python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling`,
     followed by mypy for the shared package and required-suite runner even if
@@ -82,6 +89,8 @@ Read this before making changes.
   failure stops subsequent checks. Other checks stop at the first failure. This is a
   superset of CI: CI's `shared-tests.yml` skips the `materialize --check`
   step and the import probe, and runs no notebook/export step at all.
+  The one exception is `tests/tooling_git`, which needs git on the host:
+  run `python3.12 scripts/run_required_suite.py tests/tooling_git` yourself.
 - To run just the CSV gate locally without the full script, install
   `ci/requirements-csv-quality.lock` into an isolated venv with
   `--require-hashes --only-binary=:all:` and run `ci/test_csv_quality.py`
@@ -176,6 +185,11 @@ Read this before making changes.
   merged into `harness/` branches that had already been merged away, both
   showed `MERGED`, and their files were missing from `main` until #155
   restored them six days later.
+- **Keeping a branch current: merge `main` into your branch.** Do not rebase
+  a PR branch and do not force-push. `main` is squash-only, so branch history
+  is discarded at merge time and a rebase buys nothing while risking the
+  branch. If `main` has moved and your branch conflicts, run
+  `git merge origin/main` on the branch and resolve there.
 - Main's ruleset sets `required_approving_review_count: 0`: an approval is
   **not** technically required to merge. The repo's stated convention is
   still to request at least one teammate review and merge only after
@@ -190,6 +204,71 @@ Read this before making changes.
 - Branch names follow an observed `<type>/<slug>` convention (`docs/`,
   `chore/`, `harness/`, `prereg/`, `contracts/`, `verify/`, `repro/`, …).
   It isn't CI-enforced, but match it.
+
+## Agent skills
+
+Shared, task-specific procedures live in `.claude/skills/<name>/SKILL.md`.
+Claude Code loads them automatically; any other agent should read the
+matching `SKILL.md` before doing that task. Current skills:
+
+- `reviewing-code`: review a change for Python, data-science, statistical
+  and repo-rule problems.
+- `finding-dead-code`: find module code the notebook never reaches.
+- `documenting-code`: keep `docs/` (especially `module-reference.md`) in
+  step with the code.
+- `explaining-code`: explain a change or part of the project, with diagrams.
+- `resolving-merge-conflicts`: bring `main` into a conflicting PR branch.
+- `fixing-ci-failures`: diagnose and fix a red `abacus-shared-tests` or
+  `abacus-csv-quality` check.
+
+The deterministic checks these skills rely on live in `scripts/code_map.py`
+(stdlib only, no Docker): `unused`, `docs` and `graph`.
+
+### Before you push
+
+A git pre-push hook enforces this. `scripts/setup.sh` enables it; in an
+existing clone run once: `git config core.hooksPath .githooks`. The hook runs
+`scripts/pre_push_check.py` (Python 3.12+), which compares each commit being
+pushed with `origin/main` (judging the commit itself, not uncommitted files)
+and blocks the push, naming the skill to use, when:
+
+| Problem | Skill |
+|---|---|
+| The notebook changed but its `.py` export didn't, or a top-level `src/abacus_core/*.py` changed but no `data/derived-v5` manifest did (the two causes of most red CI runs) | `fixing-ci-failures` |
+| A module this branch adds has no definition named anywhere else (one unused function or class beside used code only warns) | `finding-dead-code` |
+| A module or public name this branch adds is missing from `docs/module-reference.md` | `documenting-code` |
+| Code changed and this exact tree hasn't been reviewed | `reviewing-code` |
+
+A conflict with `main` only warns (use `resolving-merge-conflicts`): GitHub
+refuses to merge a conflicting PR anyway, and you can still push work in
+progress. Only what the branch adds can block; older gaps are left to their own PRs.
+The review check is an attestation: the `reviewing-code` skill ends with
+`python3.12 scripts/pre_push_check.py --mark-reviewed` once no CRITICAL or HIGH
+finding is left, and any later commit clears the mark. Run the gate yourself
+any time with `python3.12 scripts/pre_push_check.py`. A person in a jam can
+skip it for one push with `ABACUS_SKIP_PUSH_GATE=1 git push`, then fix what the
+gate reports before review. Agents must not bypass the hook, including with
+that variable. Claude Code blocks the usual ways (the skip-hooks flag, including
+abbreviations, and pointing `core.hooksPath` elsewhere) through
+`.claude/settings.json`; that is a speed bump, not a security boundary. A
+renamed module counts as new, so move its docs heading with it.
+
+The gate does not run the tests. Also run `bash scripts/verify-local.sh`, or
+say in the PR what you could not run, and put the review summary and anything
+left open in the PR's Testing section.
+
+### After review
+
+Read the feedback with `gh pr view <N> --comments` and
+`gh api repos/jsogarro/abacus/pulls/<N>/comments` (inline comments). For each
+comment, fix it, or reply with the reason you didn't. Then repeat "Before you
+push" for the changed code. A red check means following the
+`fixing-ci-failures` skill, not rerunning CI.
+
+To add one, create `.claude/skills/<verb-ing-name>/SKILL.md` with `name` and
+`description` frontmatter (the description says *when* to use it), list it
+here, and open a PR like any other change. `.gitignore` already admits
+everything under `.claude/skills/`.
 
 ## Things that silently break
 

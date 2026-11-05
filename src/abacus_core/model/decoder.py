@@ -1,13 +1,15 @@
 """Tasks 4.2.5 and 4.2.6: MLP decoder g(·) and the composed ST-GNN forward pass.
 
-A-2: forecast = linear heads + g([h⁰ ‖ h²]) read at the origin step. g is shared
-across nodes and outputs standardised units; each target is rescaled by its
-training-window mean and SD (D-054). The last layer starts at zero so the linear
-heads are the default at step 0. ``linear_terms`` is the seam for the AR head
-(4.2.4a) and the decomposition head (4.2.5a): they predict the centred CPI target
-y − μ_CPI, so the mean is counted once. Attention and embeddings are returned per
-layer and per step (PR-10.6); RQ3 reads the origin step ``[:, -1]``. Under Arm 5
-(``zero_graph``) the R-GAT is untrained and its outputs are not returned.
+A-2: forecast = linear heads + g([h⁰ ‖ h²]) read at the origin step, through
+``ar_skip.skip_concat``. g is shared across nodes and outputs standardised units;
+each target is rescaled by its training-window mean and SD (D-061). The last layer
+starts at zero so the linear heads are the default at step 0. ``linear_terms`` is
+the seam for the AR head (4.2.4a) and the decomposition head (4.2.5a): they predict
+the centred CPI target y − μ_CPI, so the mean is counted once. Their joint design is
+the AR columns with Energy-minus-Core and Food-minus-Core spread columns (DU-006,
+which reparameterises A-4's component forecasts). Attention and embeddings are
+returned per layer and per step (PR-10.6); RQ3 reads the origin step ``[:, -1]``.
+Under Arm 5 (``zero_graph``) the R-GAT is untrained and its outputs are not returned.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ import torch
 from torch import Tensor, nn
 from torch.nn import functional
 
+from abacus_core.model.ar_skip import skip_concat
 from abacus_core.model.loss import TargetScale, check_target_scale
 from abacus_core.model.rgat import RGATOutput, RGATStack, node_present_by_step
 from abacus_core.model.tcn import CausalTCN
@@ -25,7 +28,7 @@ from abacus_core.model.tensors import OBSERVED
 
 
 class MLPDecoder(nn.Module):
-    """g(·): ``[B, N, 2H]`` to ``[B, N]``, zero at initialisation (D-054)."""
+    """g(·): ``[B, N, 2H]`` to ``[B, N]``, zero at initialisation (D-061)."""
 
     def __init__(self, hidden: int, *, dropout: float = 0.0) -> None:
         super().__init__()
@@ -53,7 +56,7 @@ class ModelOutput(NamedTuple):
 
 
 class STGNN(nn.Module):
-    """Encoder, two R-GAT layers, skip concat and g; target 0 must be CPI (D-054)."""
+    """Encoder, two R-GAT layers, skip concat and g; target 0 must be CPI (D-061)."""
 
     target_index: Tensor
     target_mean: Tensor
@@ -89,11 +92,11 @@ class STGNN(nn.Module):
         graph: RGATOutput | None
         if self.zero_graph:                   # Arm 5: skip the R-GAT; h² is zero for every node
             graph = None
-            h2 = torch.zeros_like(h0[:, -1])
+            h2 = torch.zeros_like(h0)
         else:
             graph = self.rgat(h0, edge_index, edge_type, node_present_by_step(x[..., OBSERVED]))
-            h2 = graph.h[:, -1]
-        g = self.decoder(torch.cat([h0[:, -1], h2], dim=-1))
+            h2 = graph.h
+        g = self.decoder(skip_concat(h0, h2, h0.shape[1] - 1))
         pred = self.target_mean + self.target_scale * g[:, self.target_index]
         if linear_terms is not None:
             if tuple(linear_terms.shape) != (x.shape[0],):

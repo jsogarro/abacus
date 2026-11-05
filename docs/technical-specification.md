@@ -263,8 +263,11 @@ specification.
   (31 with the CPI target)". The published registry is those 31 less `TCU`
   and `PI`, which `config/macro_data_contract.json` drops under the NSA rule
   and which is the outcome `V-2` and `V-4` exist to establish formally
-  (§8.3). Nothing reconciles Part C's 31 rows with its own stated 30, and
-  nothing states which of the two `N = 30` is meant to be.
+  (§8.3). Amendment 3 settles this: N = 30 counts the CPI
+  target among the thirty, the published registry is 29 predictors plus the
+  target, and the Granger family is m = 860. Part C's 31 enumerated rows less
+  `TCU` and `PI` under the NSA rule give the 29, which
+  `config/frozen_series_config_v1.json` freezes.
 - **Edge construction (A-6, A-7, A-9, PR-7.1–PR-8.3).** The macro↔macro edge
   procedure is a complete replacement both of the ElasticNet-prefiltered
   Granger design the proposal's Subproblems specify (the register describes

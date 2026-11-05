@@ -51,6 +51,10 @@ fi
 
 repo_dir=$(cd "$repo_dir" && pwd)
 
+# Pre-push gate (scripts/pre_push_check.py); see AGENTS.md "Before you push".
+git -C "$repo_dir" config core.hooksPath .githooks
+printf 'Enabled the pre-push gate (core.hooksPath=.githooks).\n'
+
 if ! docker info >/dev/null 2>&1; then
     printf 'error: Docker is installed but its daemon is unavailable; start Docker and retry\n' >&2
     exit 1

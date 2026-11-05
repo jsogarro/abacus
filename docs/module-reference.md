@@ -1075,6 +1075,20 @@ fills, imputes, or uses a later release to repair an earlier origin.
   explicit `missing=True` row, not an omitted one. Raises `AlignmentError` if
   more than one monthly event matches a single origin (ambiguous monthly
   identity).
+- `align_monthly_asof(events, asof, periods, policies: Mapping[str,
+  AlignmentPolicy]) -> pd.DataFrame`: decouples "what was known as of a
+  cutoff" from "which economic periods to report" — `align_monthly` ties
+  both to the same `origin` argument, which is correct when a caller needs
+  exactly one period per origin but wrong when one cutoff must answer for
+  several periods (Task 5.2.1's lagged feature tables: lag `L` at origin
+  `O` is period `O - L` as known **at O**, not as known at `O - L`'s own
+  end). Calls `events_asof(frame, asof)` once, shared across every period in
+  `periods`, then dispatches each period through the same per-policy
+  aggregation `align_monthly` uses. `periods` must be sorted ascending (the
+  function raises otherwise, the same requirement `_origins` enforces). A
+  value unavailable at its own period's end becomes usable once a later
+  `asof` reaches its release date, and a correction released after `asof`
+  still cannot appear at any period's row.
 
 ### Invariants
 
@@ -1099,7 +1113,9 @@ fills, imputes, or uses a later release to repair an earlier origin.
 
 `tests/shared/test_alignment.py` and `notebook/tests/test_alignment.py`
 (both import `abacus_core.alignment`, the notebook test aliased as
-`shared_alignment`).
+`shared_alignment`). `test_alignment.py`'s `AlignMonthlyAsofTests` class
+covers `align_monthly_asof`, including the "released lag stops being
+permanently missing" regression Task 5.2.1 found.
 
 ---
 
@@ -2228,7 +2244,7 @@ feature tensor the encoder reads.
   maps `[batch, nodes, 2·hidden]` to `[batch, nodes]` through
   `2H → H → 1` with ELU and dropout on the hidden layer. It is shared across
   nodes and outputs standardised units. Its last layer (`out`) starts at
-  zero, so g = 0 at initialisation (D-054). It raises `ValueError` for an
+  zero, so g = 0 at initialisation (D-061). It raises `ValueError` for an
   input of the wrong width.
 - `class ModelOutput(NamedTuple)`: `pred` (`[batch, K]`, raw units; target 0
   is the CPI forecast including `linear_terms`), `g` (`[batch, nodes]`),
@@ -2245,8 +2261,10 @@ feature tensor the encoder reads.
   `target_nodes[k]`. Target 0 must be CPI and also adds `linear_terms`
   (`[batch]`), the seam for the AR head (4.2.4a) and the decomposition head
   (4.2.5a), which must predict the centred target y − μ_CPI as one joint
-  OLS fit with an intercept (D-054). `zero_graph=True` is Arm 5: h² is zero
-  for every node and the R-GAT is skipped. It raises `ValueError` for empty,
+  OLS fit with an intercept (D-061). That joint design is the AR columns with
+  the two Energy-minus-Core and Food-minus-Core spread columns, DU-006
+  reparameterising A-4's component forecasts. `zero_graph=True` is Arm 5: h² is
+  zero for every node and the R-GAT is skipped. It raises `ValueError` for empty,
   repeated or negative `target_nodes`, a target node outside the panel, a
   `scale` of the wrong length, or `linear_terms` that are not `[batch]`.
 
@@ -2258,7 +2276,7 @@ feature tensor the encoder reads.
   when given, `mask`. A target with no label gets mean 0 and scale 1; one
   whose labels do not spread (including a single label) keeps its observed
   mean with scale 1, unlike `fit_node_scaler`'s (0, 1) for features (D-037,
-  D-055). A spread too small for float32 counts as none. `targets` is
+  D-062). A spread too small for float32 counts as none. `targets` is
   `[months]` or `[months, K]`. It raises `ValueError` for another rank, for
   empty, repeated, non-integer or out-of-range rows, or a mask that is not
   bool or has the wrong shape.
@@ -2275,7 +2293,7 @@ feature tensor the encoder reads.
   exactly zero gradient (PR-19.4).
 - `supervised_loss(pred, y, mask, scale, *, lam, n_aux) -> Tensor`:
   `(L_CPI + λ·(1/N)·Σ_j L_j/s²_j) / s²_CPI` with N = `n_aux`, which must
-  equal K − 1 (A-11, PR-12.2, PR-12.3, D-055). The bracket is PR-12.2's
+  equal K − 1 (A-11, PR-12.2, PR-12.3, D-062). The bracket is PR-12.2's
   registered objective, so λ is the preregistered λ; the division by s²_CPI
   only puts the loss in standardised units. λ = 0 or `n_aux` = 0 scores the CPI
   column alone, bit-identical to λ > 0 with every auxiliary label masked.
@@ -2286,7 +2304,7 @@ feature tensor the encoder reads.
 
 - `DROPOUT = 0.1`, `LEARNING_RATE = 3e-3`, `LINEAR_HEAD_LR_RATIO = 0.1`,
   `WEIGHT_DECAY = 1e-1`, `LINEAR_HEAD_WEIGHT_DECAY = 1e-2`, `EPOCHS = 20`:
-  D-057's frozen starting values (the epoch budget as revised by D-059). Callers pass `DROPOUT` to both `RGATStack`
+  D-064's frozen starting values (the epoch budget as revised by D-066). Callers pass `DROPOUT` to both `RGATStack`
   and `MLPDecoder`; their own defaults stay 0.
 - `param_groups(model, *, linear_heads=(), lr, linear_head_lr=None,
   weight_decay, linear_head_weight_decay) -> list[dict[str, object]]`: model
@@ -2312,15 +2330,306 @@ feature tensor the encoder reads.
   positive int, and `FloatingPointError` for a non-finite loss or gradient,
   before the optimizer steps.
 
+### model/ar_skip.py — Task 4.2.4a
+
+The CPI own-history AR term and the own-history skip for Option C,
+`y_hat = a_h(x_AR) + g([h0_CPI || h2_CPI])`. The module is pure: it reads no
+file, cannot materialize, calls no network, and imports only `numpy`, `pandas`,
+`torch` plus `model.tensors`, `timing` and `experiment_contracts`.
+
+- `AR_HORIZONS = (1, 3, 6, 12)`, `ANNUALISATION = 1200.0`,
+  `LEVELS_REQUIRED = 13`, `CPI_NODE = "CPIAUCNS"`, and the three starting
+  values with their declared bounds: `AR_WEIGHT_DECAY_SCALE = 0.1`,
+  `N_SHORT_LAGS = 3`, `SD_WINDOW = 12`, `MIN_SHORT_LAGS`/`MAX_SHORT_LAGS =
+  1`/`12` and `MIN_SD_WINDOW`/`MAX_SD_WINDOW = 2`/`12` (D-054, D-057, DU-005).
+  The three starting values are tunable — eligible for the Phase 6a search,
+  with inclusion set in that plan — and their defaults reproduce the
+  pre-change behaviour bit-for-bit. The bounds are what keep the required
+  history inside the thirteen levels `c12` already needs, so the
+  complete-history training set does not move with them.
+- `ar_feature_names(horizon, *, n_short_lags=3, sd_window=12)` /
+  `FEATURE_NAMES_BY_HORIZON`: the column order — short lags `d0` … `d{n-1}`,
+  then the horizon's cumulative terms (`c12` at h = 1; `c3, c12` at h = 3;
+  `c6, c12` at h = 6 and h = 12, per A-4), then one volatility column named
+  for its window (`sd12` by default), then `sin_1, cos_1, sin_2, cos_2`
+  (D-054). Nine columns at h = 1 and ten otherwise **at the starting values**;
+  the count follows `n_short_lags`. `FEATURE_NAMES_BY_HORIZON` holds the
+  default order only. `parse_ar_feature_names(names, horizon)` returns the
+  `(n_short_lags, sd_window)` a names tuple encodes, and refuses any order the
+  builder could not have produced for that horizon; the row, design and head
+  validators use it instead of comparing with the map.
+- `build_ar_features(history, *, origin, horizon, lag_months, n_short_lags=3,
+  sd_window=12) -> ArFeatureVector`: one row from the raw CPI levels already
+  known at `origin`. Every inflation and volatility value is an annualised log
+  percent; the volatility column is the sample SD (`ddof=1`) of the
+  `sd_window` monthly log changes ending at the anchor, with no `sqrt(12)`. The
+  Fourier terms are the existing helper's, evaluated at the **forecast
+  origin's** calendar month. The anchor is the latest reference month at or
+  before `origin_month − lag_months` that the history actually carries, so a
+  late release moves the anchor back and a history carrying later months
+  cannot leak one in (D-055). A missing, non-positive or non-finite level
+  inside the required thirteen raises `ArSkipError` naming the origin and the
+  missing months; nothing is filled, substituted or carried forward (D-056,
+  DU-004). A `n_short_lags` or `sd_window` outside DU-005's bounds raises.
+- `class ArOrigin`, `build_ar_matrix(origins, *, horizon, lag_months,
+  n_short_lags=3, sd_window=12) -> ArFeatureMatrix`: the forecast-facing path.
+  It has no exclusion path, so an incomplete window raises rather than
+  producing a short row or a zero AR contribution (D-056).
+- `build_ar_design(histories, *, fold, horizon, labels, label_known_at,
+  lag_months, n_short_lags=3, sd_window=12) -> ArDesign`: the fold-local fit
+  rows. Positions are the fold's training positions at or before
+  `last_label_eligible_origin` — one purge, never two — intersected with
+  complete own-history windows, finite labels and labels published no later
+  than the fold's first test origin. Each dropped position is reported in
+  `ArDesign.exclusions` with a reason (`no_history_for_origin`,
+  `incomplete_cpi_history`, `label_unavailable`,
+  `label_published_after_fold_start`,
+  `after_last_label_eligible_origin`); the `FoldWindow` is never modified.
+  `ArDesign.matrix`, `.labels`, `.positions`, `.exclusion_reasons()` and
+  `.summary()` expose the result. Each row is an `ArDesignRow` (`position`,
+  `origin`, `anchor`, `features`, `label`); each exclusion is an
+  `ArExclusion` (`position`, `month`, `reason`, `detail`).
+- `class ArHead(nn.Module)` / `fit_ar_head(design, *, device=None) ->
+  (ArHead, ArFitReport)`: a linear layer with a bias whose width is derived
+  from the feature names, initialised by unregularised least squares with an
+  explicit intercept column in float64
+  (`numpy.linalg.lstsq(..., rcond=None)`) and copied in under `no_grad` with
+  `requires_grad=True` retained (D-058). `ArHead(horizon, *, n_short_lags=3,
+  sd_window=12)` builds the head for a given order. A rank-deficient design
+  takes NumPy's minimum-norm solution and is reported as rank deficient — the
+  h = 3 design is rank deficient by one at the starting values, because `c3`
+  is exactly the mean of `d0, d1, d2`; no usable row, a non-finite input or a
+  non-finite fit raises. `ArFitReport` records the rows, parameters, rank,
+  intercept, coefficients and residual sum of squares for the execution log.
+- `skip_concat(h0, h2, origin=None)`: `[h0_j || h2_j]` for every node from two
+  `[batch, time, nodes, hidden]` outputs — `[batch, time, nodes, 2H]`, or the
+  origin step as `[batch, nodes, 2H]`. It is the one concatenation, and
+  `STGNN` consumes it for the shared g (D-061, D-073). Nothing is pooled,
+  detached, overwritten or dropped from the graph, and gradients reach both
+  paths (D-059).
+- `cpi_position(node_ids)`, `skip_features(h0, h2, *, node_ids, origin=None)`:
+  the CPI node's position in the frozen node order, and the CPI slice of
+  `skip_concat` — `[batch, time, 2H]`, or the origin step as `[batch, 2H]`.
+- `compose_prediction(residual, ar)`: the additive sum, requiring identical
+  `[batch]` shapes, dtype and device so `[batch] + [batch, 1]` cannot
+  broadcast; a zero residual reproduces the AR prediction exactly (D-059).
+- `ar_parameter_groups(ar_head, residual_parameters=(), *,
+  residual_weight_decay, ar_decay_scale=0.1) -> tuple[ArParameterGroup, ...]`:
+  three groups — `ar_weight` at `ar_decay_scale × residual_weight_decay`,
+  `ar_bias` at `0`, and `residual` at the passed decay. The multiplier
+  defaults to the documented starting value and is tunable (D-057, DU-005);
+  the intercept stays exempt from weight decay by the standard ridge
+  convention. Every trainable parameter appears exactly once; a duplicate, a
+  frozen parameter, a negative/non-finite decay or a negative/non-finite scale
+  raises. No optimiser, learning rate or search routine is chosen here.
+
+Who selects the CPI history, and why the caller must: the builder cannot see
+vintages, so the notebook caller selects the as-of history and keeps the
+publication evidence beside it (`last_known_at <= origin`) — see the
+`t424a_*` cells in the core notebook.
+
+### model/decomposition.py — Task 4.2.5a
+
+The pure spread feature builder: two columns, the trailing W-month change of
+Energy minus Core and of Food minus Core, in the AR head's annualised
+log-percent units. W is h at every horizon, 1, 3, 6 and 12, matching `d0`, `c3`,
+`c6` and `c12`, each the cumulative h-month term the AR head already carries. A
+row needs W + 1 levels per component, so thirteen at h = 12, the same reach the
+AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
+`CPIUFDNS` and `CPIENGNS`, Route A inputs rather than nodes (A-4, DU-006).
+
+- `spread_feature_names(horizon)` returns `(spread_energy_w{W},
+  spread_food_w{W})` in that order. `spread_window`, `levels_required` and
+  `matching_ar_term` give W, W + 1 and the AR column the window matches.
+  `parse_spread_feature_names(names, horizon)` validates and recovers W.
+- `build_spread_features(histories, *, origin, horizon, lag_months)` takes the
+  three component histories known at the origin. The anchor is the latest
+  reference month at or before `origin_month − lag_months` that all three
+  carry, so a late release in one component moves the anchor back for all
+  three rather than mixing months across a spread. A gap inside the window
+  raises `DecompositionError`; nothing is filled. The result is a
+  `SpreadFeatureVector` (`origin`, `horizon`, `window`, `cutoff`, `anchor`,
+  `months`, `names`, `values`).
+  `build_spread_matrix(origins, *, horizon, lag_months)` applies this to
+  `SpreadOrigin` entries and has no exclusion path, so a test origin raises;
+  it returns a `SpreadFeatureMatrix` (`horizon`, `window`, `names`,
+  `positions`, `origins`, `anchors`, `values`).
+- `build_joint_design(ar_design, component_histories, *, lag_months)`
+  intersects an `ArDesign` with the spread rows the same origins can supply.
+  A position with no component history, an incomplete window, or a component
+  anchor differing from that row's AR anchor is dropped and recorded on
+  `JointDesign.exclusions`. The AR design is read, never modified;
+  `ar_rows_dropped` is what the second head costs the fit. Each row is a
+  `JointDesignRow` (`position`, `origin`, `anchor`, `ar_features`,
+  `spread_features`, `label`); each exclusion is a `SpreadExclusion`
+  (`position`, `month`, `reason`, `detail`), mirroring `ar_skip`'s pair.
+- `fit_joint_heads(design, *, target_mean, device=None)` returns an
+  `ArHead`, a `DecompHead` and a `JointFitReport`. One float64 least squares
+  on `[1 | AR columns | spread columns]` fits `y − target_mean`, and the
+  solution is split by column: the intercept and the AR block into the
+  `ArHead`, the two spread weights into the `DecompHead`. At step 0 the two
+  heads sum to the joint OLS fit, so g = 0 nests the linear benchmark
+  (D-061, the linear-head seam). `target_mean` is required and has no
+  default. It moves the intercept alone, every slope being identical either
+  way, and the caller must pass the fold's `TargetScale` mean because
+  `STGNN.forward` adds that mean back to every prediction; a head fitted on
+  raw labels would carry the level twice. `0.0` reproduces
+  `ar_skip.fit_ar_head`'s raw-label convention and is correct only for a fit
+  that never reaches the decoder. Rank deficiency takes NumPy's minimum-norm
+  solution and is reported. A design whose matrix is narrower than its
+  declared column names raises.
+- `fit_fold_heads(design, targets, fit_mask) -> (ArHead, DecompHead,
+  JointFitReport, TargetScale)` is what a fold's fit calls: the target scale
+  and both heads on `design.positions`, with the scale's mean as `target_mean`
+  (D-060, D-061, D-071). `targets` is `[months]` or `[months, K]`, CPI first;
+  `fit_mask` is D-052's mask, shaped like it. The caller trains the model on
+  the same rows. It raises if the design's labels are not target column 0, or
+  if the mask would drop a joint row.
+- `build_joint_test_rows(design, cpi_histories, component_histories, *, fold,
+  labels, lag_months) -> JointTestRows` builds both heads' rows for every test
+  origin, with the AR terms `design` was built with. `JointTestRows` holds
+  `positions`, `ar_matrix`, `spread_matrix` and `exclusions`. A gap raises at an
+  origin with a finite label, and is recorded as a `SpreadExclusion` where
+  there is no label either (D-056, DU-004, D-072); differing anchors or an
+  absent history always raise. Forecast one value per entry of `positions`.
+- `class DecompHead(nn.Module)`: `nn.Linear(2, 1, bias=False)`. The AR head
+  owns the single intercept, and `model.training.param_groups` classifies a
+  parameter as a bias by name, so a head with no `bias` parameter decays
+  wholly in the linear-head group, at the same decay as the AR head's weight
+  (D-057, AR weight decay). Pass both heads:
+  `make_optimizer(model, linear_heads=(ar_head, decomp_head))`.
+  `linear_terms(ar_head, decomp_head, x_ar, x_spread)` is the `[batch]` seam
+  value `STGNN` takes for target 0.
+- `recombination_diagnostic(component_changes, headline_changes, *, horizon,
+  headline_coefficient, food_coefficient, energy_coefficient)` is report only
+  (D-069, PR-3.12). It runs the no-intercept OLS of headline's W-month change
+  on the three components' and inverts DU-006's reparameterisation into
+  implied Core, Food and Energy weights. It returns a
+  `RecombinationDiagnostic`: the fit (`horizon`, `window`, `n_rows`, `rank`,
+  `rank_deficient`, `residual_sum_of_squares`), the three blend coefficients
+  (`alpha`, `beta`, `gamma`), the coefficients it was given
+  (`headline_coefficient`, `food_coefficient`, `energy_coefficient`) and the
+  implied weights (`core_weight`, `food_weight`, `energy_weight`). Nothing
+  asserts the numbers and nothing downstream reads them.
+- The three components carry no `publication_lag_months` in
+  `frozen_series_config_v1.json`; L_s = 1 is CPIAUCNS's frozen lag, and the
+  release-date equality it rests on is asserted in
+  `tests/shared/test_model_decomposition.py` and in the notebook (D-068).
+  Core and Energy have no ALFRED vintage before 1996-12-12, so origins before
+  it read DU-001's oldest-vintage proxy; Food is contemporaneous throughout.
+  The proxy and the early exclusions both end inside the development sample.
+
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
-(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (17),
-`test_model_loss.py` (22), `test_model_training.py` (19) and `test_tcn_causality.py` (16). The last is the
+(17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
+`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98) and
+`test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do
-look ahead and requires each to be rejected.
+look ahead and requires each to be rejected. Two of `test_model_ar_skip.py`'s
+tests read the published `data/derived-v5/master_events.csv`: the December
+2025 required-history rejection and the check that no other scheduled
+forecast origin loses its history on this snapshot.
+
+---
+
+## src/abacus_core/benchmarks/
+
+The Task 5 benchmark-panel subpackage (PR-14.1, A-13): full-pool XGBoost
+(Task 5.2.1) and univariate SARIMA (Task 5.1.1). A subpackage for the same
+reason `abacus_core.model` is one (D-036): nothing here reads a file or
+writes derived data, so no module added below can stale a `data/derived-v5`
+manifest.
+
+### benchmarks/features.py — Task 5.2.1
+
+Builds the full 30-node lagged feature pool PR-14.3 locks for the XGBoost
+benchmark: every node's own history, never the subset any arm's Granger
+screen would keep, so the benchmark can't be accidentally handed a
+pre-filtered feature set.
+
+- `DEFAULT_LAGS = 6`: own lags per node (matches Task 3.1.2's `GRANGER_P`); a
+  project default, not a locked value.
+- `fourier2(periods: pd.PeriodIndex) -> NDArray[np.float64]`: the same
+  Fourier-2 calendar terms (`[time, 4]`) Task 3.1.2's Granger control and
+  `abacus_core.model.tensors` use.
+- `build_pool_feature_table(history, node_ids, lags=DEFAULT_LAGS) ->
+  pd.DataFrame`: shifts one already-origin-safe `history` frame into
+  `(node, lag)` columns plus the four calendar columns. It only shifts what
+  it is given; it does not itself guarantee D-044, because one shared
+  `history` snapshot cannot be correct at two different origins that each
+  need a different as-known-at cutoff for the same past month (module
+  docstring).
+- `build_origin_safe_pool_feature_table(events, origins, node_ids, policies,
+  lags=DEFAULT_LAGS) -> pd.DataFrame`: the origin-safe alternative, one row
+  per origin. Calls `abacus_core.alignment.align_monthly_asof` once per
+  origin instead of shifting a shared column, so lag `L` at origin `O` is
+  month `O - L` as known **at O**: a value unavailable at its own period's
+  end becomes usable once a later origin's own as-of reaches its release
+  date, and a correction released after `O` still cannot reach `O`'s own
+  row, for any lag (`src/abacus_core/benchmarks/features.py:118-163`).
+
+### benchmarks/sarima_baseline.py — Task 5.1.1
+
+- `DEFAULT_ORDER = (1, 1, 1)`, `DEFAULT_SEASONAL_ORDER = (0, 1, 1, 12)`: the
+  "airline model" starting point for monthly, NSA price data; an ordinary
+  default, not a locked value (D-068, provisional pending development-sample
+  tuning).
+- `class SARIMABenchmark`: frozen dataclass, `model_id = "sarima_univariate"`.
+  - `fit(fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
+    seasonal_order=DEFAULT_SEASONAL_ORDER) -> SARIMABenchmark`: fits on the
+    fold's training rows only, on the log CPI level, with
+    `enforce_stationarity=True` and `enforce_invertibility=True`.
+    `_assert_fit_is_stable` then raises unless the optimizer's own
+    `mle_retvals["converged"]` is true and every fitted AR/MA root lies
+    strictly outside the unit circle — a finite forecast alone is not
+    accepted as evidence of a valid fit (`sarima_baseline.py:82-96`).
+  - `predict() -> list[Forecast]`: walks the fold's test origins forward one
+    at a time. At each origin, every position whose `cpi_known_at` is at or
+    before that origin, and that has not yet been folded in, is appended to
+    the model's state via `append(..., refit=False)` (real released levels,
+    fixed parameters from `fit`) before `get_forecast` reads that origin's
+    own `ln P_hat_t` and `ln P_hat_(t+h)` off the updated state. The
+    origin's own month is never one of the appended positions, however long
+    ago it was released, so an endpoint is never a mix of a real value and a
+    forecast.
+- A non-converged or explosive fit raises `ContractViolation`; this module
+  does not guess a retry or fallback policy for it (module docstring).
+
+### benchmarks/xgboost_baseline.py — Task 5.2.1
+
+- `DEFAULT_XGBOOST_PARAMS`: CPU-only (`tree_method="hist"`, `device="cpu"`),
+  `max_depth=6`, `n_estimators=500`, `objective="reg:squarederror"`; PR-14.3
+  fixes the feature set, not the hyperparameters.
+- `_require_cpu(params)`: allow-list, not a block-list — only
+  `{"auto", "exact", "approx", "hist"}` and the literal device `"cpu"` pass,
+  so an unrecognized spelling (`"gpu:0"`, `"GPU"`, `"sycl"`) is rejected
+  rather than silently admitted the way a GPU block-list would admit it.
+- `_reject_seed_override(params)`: `xgb_params` carrying `random_state` or
+  `seed` raises `ContractViolation`; the model's seed is passed only via the
+  explicit `seed` argument, since a duplicate `random_state` raises a
+  `TypeError` from `XGBRegressor` and a duplicate `seed` could silently
+  disagree with the seed `Forecast` records.
+- `class FullPoolXGBoostBenchmark`: frozen dataclass, `model_id =
+  "xgboost_full_pool"`.
+  - `fit(fold, horizon, features, target, *, seed=0, xgb_params=None) ->
+    FullPoolXGBoostBenchmark`: trains only on positions at or before
+    `last_label_eligible_origin(fold, horizon)` — the same bound Task
+    3.1.2's Granger screen reads, so the two arms never disagree about
+    which origins are admissible. A training row with a missing or
+    non-finite target is dropped, never invented.
+  - `predict(features) -> list[Forecast]`: one `Forecast` per the fold's
+    test origins; raises if `features` does not carry exactly the columns,
+    in the same order, the model was fit on.
+
+### Tests
+
+`tests/shared/test_alignment.py` (the `align_monthly_asof` cases),
+`tests/shared/test_benchmark_features.py`,
+`tests/shared/test_sarima_baseline.py` (17 tests) and
+`tests/shared/test_xgboost_baseline.py`.
 
 ---
 
