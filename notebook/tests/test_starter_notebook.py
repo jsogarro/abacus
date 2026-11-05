@@ -1,10 +1,16 @@
 """The notebook only reads and previews the materialized feature CSV."""
 
+import contextlib
+import io
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
 import unittest
+
+import pandas as pd
+
+from abacus_core.timing import TimingPolicy, build_monthly_folds
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -23,8 +29,9 @@ READ_ONLY_CORE = (
     "abacus_core.model", "abacus_core.model.ar_skip", "abacus_core.model.dataset",
     "abacus_core.model.decomposition", "abacus_core.model.decoder",
     "abacus_core.model.edges", "abacus_core.model.invariants",
-    "abacus_core.model.loss", "abacus_core.model.rgat", "abacus_core.model.tcn",
-    "abacus_core.model.tensors", "abacus_core.model.training", "abacus_core.model.walkforward",
+    "abacus_core.model.loss", "abacus_core.model.rgat", "abacus_core.model.run_specs",
+    "abacus_core.model.tcn", "abacus_core.model.tensors", "abacus_core.model.training",
+    "abacus_core.model.walkforward",
     "abacus_core.seeding",
     "abacus_core.benchmarks.features", "abacus_core.benchmarks.sarima_baseline",
     "abacus_core.benchmarks.xgboost_baseline",
@@ -64,8 +71,8 @@ def forbidden_core_imports(source):
 
 # The static check reads only the notebook's own cells. The run-time guard is
 # installed for the whole tests/heavy run, so it also sees the imports a listed
-# module makes for itself (D-075); test_every_listed_module_loads_under_the_guard
-# checks that here. Relative imports inside abacus_core bypass it.
+# module makes for itself; test_every_listed_module_loads_under_the_guard checks
+# that here. Relative imports inside abacus_core bypass it.
 IMPORT_GUARD = r'''
 import builtins
 import os
@@ -184,10 +191,9 @@ class StarterNotebookTest(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_every_listed_module_loads_under_the_guard(self):
-        # The run-time guard sees every import, including the ones a listed
-        # module makes for itself, so a listed module whose own abacus_core
-        # imports are not listed passes the static check and fails only in the
-        # full execution in tests/heavy. Load each one under the guard here.
+        # A listed module whose own abacus_core imports are not listed passes the
+        # static check and fails only in the full execution in tests/heavy. Load
+        # each one under the guard here.
         statement = "".join(f"import {name}\n" for name in READ_ONLY_CORE)
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-c", IMPORT_GUARD + statement], capture_output=True, text=True,
@@ -274,6 +280,61 @@ assert not any("__mom__" in column or "__yoy__" in column for column in features
                     text=True,
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
+H2_CELL_ID = "6a-0-1-run"
+H2_MONTHS = pd.date_range("1990-01-31", "2025-12-31", freq="ME")
+
+
+def h2_folds(test_months):
+    """Synthetic rolling folds on the shared 1990-2025 grid, one tuple per horizon."""
+    def policy(h):
+        return TimingPolicy(mode="rolling", rolling_window_years=10, validation_months=0, test_months=test_months,
+                            embargo_months=max(3, h - 1), purge_months=h, rolling_status="verified")
+    return {h: build_monthly_folds(H2_MONTHS, policy(h), n_folds=None, min_train_months=1) for h in (1, 3, 6, 12)}
+
+
+def run_h2_cell(test_months):
+    """Execute only the H2 count cell against synthetic folds; no earlier cell runs."""
+    import json
+
+    cells = {cell.get("id"): cell for cell in json.loads(NOTEBOOK.read_text())["cells"]}
+    source = "".join(cells[H2_CELL_ID]["source"])
+    namespace = {"t312_folds": h2_folds(test_months), "HORIZONS": (1, 3, 6, 12), "TEST_MONTHS": test_months}
+    with contextlib.redirect_stdout(io.StringIO()) as printed:
+        exec(compile(source, H2_CELL_ID, "exec"), namespace)
+    return namespace, printed.getvalue()
+
+
+class RunMatrixCellTest(unittest.TestCase):
+    def test_annual_folds_give_the_640_fit_test_diagnostic_and_no_validation_matrix(self):
+        namespace, printed = run_h2_cell(12)
+        self.assertEqual(namespace["T6A_FOLDS"], 16)
+        self.assertEqual(len(namespace["t6a_matrix"]), 640)
+        self.assertIsNone(namespace["t6a_validation_matrix"])
+        self.assertIn("unavailable on annual folds", printed)
+
+    def test_quarterly_folds_give_the_registered_counts(self):
+        namespace, _ = run_h2_cell(3)
+        self.assertEqual(namespace["T6A_FOLDS"], 64)
+        self.assertEqual(len(namespace["t6a_matrix"]), 2_560)
+        self.assertEqual(len(namespace["t6a_validation_matrix"]), 1_520)
+        self.assertEqual(namespace["T6A_PR_18_1_FITS"], 14_080)
+
+    def test_test_ids_are_original_ids_and_never_validation_ids(self):
+        for months, expected in ((12, range(10, 26)), (3, range(40, 104))):
+            with self.subTest(test_months=months):
+                namespace, _ = run_h2_cell(months)
+                self.assertEqual({spec.fold_id for spec in namespace["t6a_matrix"]}, set(expected))
+        validation_ids = {spec.fold_id for spec in run_h2_cell(3)[0]["t6a_validation_matrix"]}
+        self.assertTrue(validation_ids.isdisjoint(range(40, 104)))
+        self.assertTrue(validation_ids <= set(range(40)))
+
+    def test_validation_ids_differ_by_horizon(self):
+        matrix = run_h2_cell(3)[0]["t6a_validation_matrix"]
+        counts = {h: len({s.fold_id for s in matrix if s.horizon == h}) for h in (1, 3, 6, 12)}
+        self.assertEqual(counts, {1: 39, 3: 39, 6: 38, 12: 36})
+        self.assertEqual(list(matrix), sorted(matrix))
 
 
 if __name__ == "__main__":
