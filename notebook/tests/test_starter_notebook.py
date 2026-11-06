@@ -10,7 +10,7 @@ import unittest
 
 import pandas as pd
 
-from abacus_core.timing import TimingPolicy, build_monthly_folds
+from abacus_core.timing import TimingPolicy, build_monthly_folds, scoreable_validation_origins
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -293,44 +293,37 @@ def h2_folds(test_months):
     return {h: build_monthly_folds(H2_MONTHS, policy(h), n_folds=None, min_train_months=1) for h in (1, 3, 6, 12)}
 
 
-def run_h2_cell(test_months):
-    """Execute only the H2 count cell against synthetic folds; no earlier cell runs."""
+def run_h2_cell():
+    """Execute only the H2 count cell against synthetic folds and their PR-3.14 trim; no earlier cell runs."""
     import json
 
     cells = {cell.get("id"): cell for cell in json.loads(NOTEBOOK.read_text())["cells"]}
     source = "".join(cells[H2_CELL_ID]["source"])
-    namespace = {"t312_folds": h2_folds(test_months), "HORIZONS": (1, 3, 6, 12), "TEST_MONTHS": test_months}
+    folds = h2_folds(3)
+    namespace = {"t312_folds": folds, "t312_trim": {h: scoreable_validation_origins(f, h) for h, f in folds.items()},
+                 "HORIZONS": (1, 3, 6, 12), "TEST_MONTHS": 3}
     with contextlib.redirect_stdout(io.StringIO()) as printed:
         exec(compile(source, H2_CELL_ID, "exec"), namespace)
     return namespace, printed.getvalue()
 
 
 class RunMatrixCellTest(unittest.TestCase):
-    def test_annual_folds_give_the_640_fit_test_diagnostic_and_no_validation_matrix(self):
-        namespace, printed = run_h2_cell(12)
-        self.assertEqual(namespace["T6A_FOLDS"], 16)
-        self.assertEqual(len(namespace["t6a_matrix"]), 640)
-        self.assertIsNone(namespace["t6a_validation_matrix"])
-        self.assertIn("unavailable on annual folds", printed)
-
     def test_quarterly_folds_give_the_registered_counts(self):
-        namespace, _ = run_h2_cell(3)
+        namespace, _ = run_h2_cell()
         self.assertEqual(namespace["T6A_FOLDS"], 64)
         self.assertEqual(len(namespace["t6a_matrix"]), 2_560)
         self.assertEqual(len(namespace["t6a_validation_matrix"]), 1_520)
         self.assertEqual(namespace["T6A_PR_18_1_FITS"], 14_080)
 
     def test_test_ids_are_original_ids_and_never_validation_ids(self):
-        for months, expected in ((12, range(10, 26)), (3, range(40, 104))):
-            with self.subTest(test_months=months):
-                namespace, _ = run_h2_cell(months)
-                self.assertEqual({spec.fold_id for spec in namespace["t6a_matrix"]}, set(expected))
-        validation_ids = {spec.fold_id for spec in run_h2_cell(3)[0]["t6a_validation_matrix"]}
+        namespace, _ = run_h2_cell()
+        self.assertEqual({spec.fold_id for spec in namespace["t6a_matrix"]}, set(range(40, 104)))
+        validation_ids = {spec.fold_id for spec in namespace["t6a_validation_matrix"]}
         self.assertTrue(validation_ids.isdisjoint(range(40, 104)))
         self.assertTrue(validation_ids <= set(range(40)))
 
     def test_validation_ids_differ_by_horizon(self):
-        matrix = run_h2_cell(3)[0]["t6a_validation_matrix"]
+        matrix = run_h2_cell()[0]["t6a_validation_matrix"]
         counts = {h: len({s.fold_id for s in matrix if s.horizon == h}) for h in (1, 3, 6, 12)}
         self.assertEqual(counts, {1: 39, 3: 39, 6: 38, 12: 36})
         self.assertEqual(list(matrix), sorted(matrix))
