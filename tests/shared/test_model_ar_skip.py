@@ -125,11 +125,15 @@ def cpi_level_events() -> pd.DataFrame:
 
 @lru_cache(maxsize=1)
 def real_folds() -> dict[int, tuple[FoldWindow, ...]]:
-    """The pre-registration's 26 rolling folds per horizon, from shared-core timing.
+    """The pre-registration's 104 rolling folds per horizon, from shared-core timing.
 
     Rebuilt here rather than imported from the notebook because the notebook's
     builder is its own; the assertions below pin the one property the AR work
-    depends on (the same 12-month test blocks on the same grid).
+    depends on (the same quarterly test blocks on the same grid). Amendment 3
+    item 6 moved the re-estimation cadence from annual to quarterly, so
+    ``test_months`` is 3 and the grid carries 104 folds rather than 26. The span,
+    the purge and the embargo are untouched, so the training-label counts and
+    every fold-0 figure below are unchanged.
     """
     folds = {}
     for horizon in AR_HORIZONS:
@@ -137,7 +141,7 @@ def real_folds() -> dict[int, tuple[FoldWindow, ...]]:
             mode="rolling",
             rolling_window_years=10,
             validation_months=0,
-            test_months=12,
+            test_months=3,
             embargo_months=max(3, horizon - 1),
             purge_months=horizon,
             stage_id="3.1.2",
@@ -710,11 +714,11 @@ class RealFoldTests(unittest.TestCase):
     def test_the_rebuilt_folds_match_the_registered_geometry(self):
         for horizon, folds in self.folds.items():
             with self.subTest(horizon=horizon):
-                self.assertEqual(len(folds), 26)
+                self.assertEqual(len(folds), 104)
                 self.assertEqual(len(folds[0].train_positions), FOLD0_LABEL_ELIGIBLE[horizon])
                 self.assertEqual(folds[0].test_start, pd.Timestamp("2000-01-31"))
-                self.assertEqual(folds[25].test_end, pd.Timestamp("2025-12-31"))
-                self.assertEqual(len(folds[0].test_positions), 12)
+                self.assertEqual(folds[103].test_end, pd.Timestamp("2025-12-31"))
+                self.assertEqual(len(folds[0].test_positions), 3)
 
     def test_fold_zero_loses_exactly_the_thirteen_early_origins(self):
         for horizon, folds in self.folds.items():
@@ -753,15 +757,17 @@ class RealFoldTests(unittest.TestCase):
             for position in fold.test_positions
         ]
         matrix = build_ar_matrix(entries, horizon=6, lag_months=1)
-        self.assertEqual(matrix.values.shape, (12, 10))
+        self.assertEqual(matrix.values.shape, (3, 10))
         self.assertEqual(matrix.positions, fold.test_positions)
         self.assertTrue(np.isfinite(matrix.values).all())
 
-    def test_the_december_2025_test_origin_is_refused_and_the_other_eleven_stand(self):
+    def test_the_december_2025_test_origin_is_refused_and_the_other_two_stand(self):
         # October 2025 is a permanent gap, so the last fold's last test origin cannot be
-        # forecast. It must be refused loudly, and the other eleven origins of that fold
-        # must still be usable, because the exclusion is shared by every model.
-        fold = self.folds[6][25]
+        # forecast. It must be refused loudly, and the other origins of that fold must
+        # still be usable, because the exclusion is shared by every model. Under
+        # Amendment 3's quarterly cadence the last fold is 103 and its test block is
+        # 2025-10 to 2025-12, so two origins stand rather than eleven.
+        fold = self.folds[6][103]
         self.assertEqual(fold.test_end, pd.Timestamp("2025-12-31"))
         last = fold.test_positions[-1]
         self.assertEqual(fold.month_ends[last], pd.Timestamp("2025-12-31"))
@@ -776,7 +782,7 @@ class RealFoldTests(unittest.TestCase):
         self.assertIn("2025-12-31", str(caught.exception))
 
         without_last = build_ar_matrix(entries[:-1], horizon=6, lag_months=1)
-        self.assertEqual(without_last.values.shape, (11, 10))
+        self.assertEqual(without_last.values.shape, (2, 10))
         self.assertEqual(without_last.positions, fold.test_positions[:-1])
         # The 2025-11 origin's nominal cutoff month is the missing October, so its
         # anchor legitimately falls back to 2025-09 and its window is complete.
