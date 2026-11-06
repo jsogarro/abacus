@@ -2461,9 +2461,10 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
   `JointDesign.exclusions`. The AR design is read, never modified;
   `ar_rows_dropped` is what the second head costs the fit. Each row is a
   `JointDesignRow` (`position`, `origin`, `anchor`, `ar_features`,
-  `spread_features`, `label`); `JointDesign.lag_months` is the lag both history
-  builders used and the one `build_joint_test_rows` reads; each exclusion is a `SpreadExclusion`
+  `spread_features`, `label`); each exclusion is a `SpreadExclusion`
   (`position`, `month`, `reason`, `detail`), mirroring `ar_skip`'s pair.
+  `JointDesign.lag_months` is the lag both history builders used, and the
+  one `build_joint_test_rows` reads.
 - `fit_joint_heads(design, *, target_mean, device=None)` returns an
   `ArHead`, a `DecompHead` and a `JointFitReport`. One float64 least squares
   on `[1 | AR columns | spread columns]` fits `y − target_mean`, and the
