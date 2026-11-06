@@ -11,6 +11,7 @@ from unittest import mock
 import numpy as np
 from torch import nn
 
+from abacus_core.experiment_contracts import ExperimentRun
 from abacus_core.model.artefacts import FORECASTS, MANIFEST, OUTPUTS, artefact_dir, iter_fits, read_fit, write_fit
 from abacus_core.model.walkforward import fit_one
 from abacus_core.run_manifest import RunManifestError, config_digest
@@ -19,7 +20,7 @@ from test_model_walkforward import excluded, fold, inputs, spec
 from test_model_walkforward import setUpModule, tearDownModule  # noqa: F401  one thread, deterministic (PR-19.6)
 
 COMMIT = "a" * 40
-PREREG = "b" * 64
+PREREG = ExperimentRun.FROZEN_PREREG_HASH or "b" * 64
 FITS = {}
 
 
