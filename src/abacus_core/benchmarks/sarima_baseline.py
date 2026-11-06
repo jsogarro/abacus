@@ -5,7 +5,12 @@ classical baseline." Mandatory at every horizon, on the same OOS folds,
 vintages and target object as every other benchmark (A-13). The model's
 PARAMETERS are fit once per fold, on the log CPI level up to the fold's
 training cutoff, and never re-estimated inside the test block (PR-3.3's
-"annual parameter re-estimation"). Its STATE is a different matter: at each
+re-estimation cadence, which Amendment 3 item 6 moved from annual to
+quarterly; "annual parameter re-estimation" is no longer PR-3.3's wording and
+the row now reads "Quarterly re-estimation, monthly origins, monthly vintage
+slicing"). Fitting once per fold and holding the parameters across the fold's
+test block is what the row requires at either cadence, so nothing here moves.
+Its STATE is a different matter: at each
 test origin, ``predict`` first folds in whatever released CPI history has
 accumulated since the last origin — real values, not forecasts — before
 reading that origin's own pair of forecast points off the model's current

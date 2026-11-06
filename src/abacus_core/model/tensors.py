@@ -14,7 +14,9 @@ MISSING VALUES ARE NEVER FILLED FROM DATA
     An unobserved month carries value 0.0 and observed 0.0. Zero is the
     training mean after standardisation, so it adds no information; the flag
     tells the encoder which zeros are real. Nothing is carried forward,
-    interpolated or read from a later vintage (PR-19.12).
+    interpolated or read from a later vintage, apart from the values PR-4.3
+    proxies from their oldest vintage, which PR-19.12 exempts by name and
+    logs ``vintage_proxy=True``.
 
 SCALING IS FITTED ON EXPLICIT ROWS ONLY
     ``fit_node_scaler`` takes the row positions it may read and nothing else,

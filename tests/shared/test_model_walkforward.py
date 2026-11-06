@@ -23,13 +23,14 @@ from abacus_core.model.training import fit_fixed_epochs, make_optimizer
 from abacus_core.model.tensors import FEATURE_NAMES, OBSERVED, PanelTensor
 from test_model_run_specs import folds_for
 from abacus_core.model import run_specs, walkforward
-from abacus_core.model.run_specs import scored_validation_fold_ids, test_fold_ids
+from abacus_core.model.run_specs import test_fold_ids
 from abacus_core.model.walkforward import (
     CASES, RunSpec, build_fold_inputs, build_joint_fold_inputs, build_joint_fold_inputs_from_histories,
     build_model, enumerate_runs,
     ensemble, fit_one, inputs_digest, run_matrix,
 )
 from abacus_core.seeding import SEEDS
+from abacus_core.timing import scoreable_validation_origins
 from abacus_core.timing import FoldWindow, TimingPolicy
 
 NODES = ("CPI", "A", "B", "C")
@@ -111,7 +112,7 @@ class RunSpecImportTests(unittest.TestCase):
         for h in (1, 3, 6, 12):
             with self.subTest(h=h):
                 folds = folds_for(h)
-                validation = set(scored_validation_fold_ids(folds, h))
+                validation = set(scoreable_validation_origins(folds, h).fold_ids)
                 specs = enumerate_runs(horizons=(h,), fold_ids=test_fold_ids(folds))
                 self.assertTrue(validation)
                 self.assertFalse({s.fold_id for s in specs} & validation)
