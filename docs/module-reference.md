@@ -2389,23 +2389,16 @@ machine. It imports `tcn`, `training`, `seeding`, `timing` and `pandas`.
   `FoldWindow`s whose whole forecast block lies in 2010-01 to 2025-12 (PR-3.9).
   Blocks that end before 2010-01 are skipped. It raises `ValueError` for a
   block that straddles 2010-01 or 2025-12, and for duplicate fold ids.
-- `scored_validation_fold_ids(folds, horizon) -> tuple[int, ...]`: the original
-  ids of 2000-2009 forecast blocks whose last label is observed by 2009-12-31
-  (PR-3.14). Only whole calendar quarters qualify: three consecutive months
-  starting in January, April, July or October. A validation-period block of any
-  other shape raises `ValueError`, as does one that straddles 2010-01 or a
-  horizon off the ladder. Annual geometry therefore has no scored validation
-  folds to enumerate, and the notebook reports validation as unavailable
-  there rather than passing a reduced set.
+- The scored validation folds come from `timing.scoreable_validation_origins`
+  (PR-3.14), which the notebook builds once as `t312_trim`; Task 6a.0.1's cell
+  enumerates its `fold_ids`. This module keeps no second copy of the trim.
 
 The notebook cell `6a-0-1-run` calls these functions on each horizon's own
-folds (`t312_folds[h]`), because the horizons do not share validation ids. It
-defines `t6a_quarterly` (`TEST_MONTHS == 3`), `t6a_test_ids`, `T6A_FOLDS` (the
-test-fold count, asserted equal across horizons), `t6a_matrix` (the Arm 1 test
-matrix, sorted) and `T6A_PR_18_1_FITS = 14_080`. With quarterly folds it also
-defines `t6a_validation_matrix`, the unreduced candidate set; with annual
-folds `t6a_validation_matrix` is `None` and the cell prints that validation is
-unavailable. It prints the test and validation counts and `budget_hours` at
+folds (`t312_folds[h]` and `t312_trim[h]`), because the horizons do not share
+validation ids. It defines `t6a_test_ids`, `T6A_FOLDS` (the test-fold count,
+asserted equal across horizons), `t6a_matrix` (the Arm 1 test matrix, sorted),
+`t6a_validation_matrix` (the unreduced Arm 1 validation candidates, sorted)
+and `T6A_PR_18_1_FITS = 14_080`. It prints the test and validation counts and `budget_hours` at
 20, 30, 60 and 120 seconds per fit. It executes no model.
 
 ### model/ar_skip.py — Task 4.2.4a

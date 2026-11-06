@@ -94,10 +94,8 @@ def budget_hours(n_fits: int, seconds_per_fit: float) -> float:
     return n_fits * seconds_per_fit / 3600
 
 
-_VALIDATION_START = pd.Timestamp("2000-01-01")   # PR-3.9: validation block 2000-01..2009-12
 _TEST_START = pd.Timestamp("2010-01-01")         # PR-3.9: test block 2010-01..2025-12
 _STUDY_END = pd.Timestamp("2025-12-31")
-_QUARTER_STARTS = (1, 4, 7, 10)
 
 
 def _blocks(folds: Sequence[FoldWindow]) -> list[tuple[int, pd.DatetimeIndex]]:
@@ -120,20 +118,3 @@ def test_fold_ids(folds: Sequence[FoldWindow]) -> tuple[int, ...]:
         out.append(fold_id)
     return tuple(out)
 
-
-def scored_validation_fold_ids(folds: Sequence[FoldWindow], horizon: int) -> tuple[int, ...]:
-    """Original ids of whole-quarter 2000-2009 blocks whose last label is observed by 2009-12-31 (PR-3.14)."""
-    if horizon not in DILATIONS_BY_HORIZON:
-        raise ValueError("horizon must be on the ladder 1, 3, 6, 12")
-    out = []
-    for fold_id, months in _blocks(folds):
-        if months[-1] < _VALIDATION_START or months[0] >= _TEST_START:
-            continue
-        if months[-1] >= _TEST_START:
-            raise ValueError(f"fold {fold_id} straddles the 2010-01 boundary")
-        steps = months.year * 12 + months.month
-        if len(months) != 3 or months[0].month not in _QUARTER_STARTS or (steps[1:] - steps[:-1] != 1).any():
-            raise ValueError(f"fold {fold_id} is not a whole calendar quarter; validation needs quarterly geometry")
-        if months[-1] + pd.offsets.MonthEnd(horizon) <= _TEST_START - pd.Timedelta(days=1):
-            out.append(fold_id)
-    return tuple(out)

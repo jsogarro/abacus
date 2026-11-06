@@ -4760,36 +4760,29 @@ print("row counts and training statistics only, on each fold's training rows; no
 # 
 # One fit per (case, arm, horizon, fold, seed); the CPI-only case is λ = 0 and the forecast-all case
 # λ > 0 (PR-12.1), on the same folds and seeds, so the H2 contrast is paired. The cell below only counts:
-# it enumerates the test matrix from each horizon's own folds and, where the folds are quarterly, the
-# unreduced validation candidates, then prints PR-18.2's ledger. Nothing is fitted. With annual folds the
-# test count is a diagnostic and validation is unavailable (`t6a_validation_matrix` is `None`); the
-# registered quarterly counts apply once the folds are quarterly.
+# it enumerates the test matrix from each horizon's own folds and the unreduced validation candidates
+# from PR-3.14's trim (`t312_trim`), then prints PR-18.2's ledger. Nothing is fitted. D-079 records a
+# measured per-fit time for planning; the ledger below is unchanged by it.
 
 # In[ ]:
 
 
 # 6a.0.1-run: the run matrix on this notebook's folds and the pre-registered compute ledger (PR-18.1, PR-18.2)
-from abacus_core.model.run_specs import CASES, budget_hours, enumerate_runs, scored_validation_fold_ids, test_fold_ids
+from abacus_core.model.run_specs import CASES, budget_hours, enumerate_runs, test_fold_ids
 from abacus_core.seeding import SEEDS
 
-t6a_quarterly = TEST_MONTHS == 3                                      # annual blocks hold no whole-quarter validation block
 t6a_test_ids = {h: test_fold_ids(t312_folds[h]) for h in HORIZONS}    # original ids, 2010-01..2025-12 blocks only
 T6A_FOLDS = len(t6a_test_ids[HORIZONS[0]])
 assert all(len(ids) == T6A_FOLDS for ids in t6a_test_ids.values())    # one test fold count on the whole ladder
 t6a_matrix = tuple(sorted(spec for h in HORIZONS for spec in enumerate_runs(horizons=(h,), fold_ids=t6a_test_ids[h])))
 assert len(t6a_matrix) == len(CASES) * len(HORIZONS) * len(SEEDS) * T6A_FOLDS   # 2 cases x 4 h x Arm 1 x 5 seeds x folds
-if t6a_quarterly:
-    t6a_validation_matrix = tuple(sorted(
-        spec for h in HORIZONS
-        for spec in enumerate_runs(horizons=(h,), fold_ids=scored_validation_fold_ids(t312_folds[h], h))
-    ))
-    assert (T6A_FOLDS, len(t6a_matrix), len(t6a_validation_matrix)) == (64, 2_560, 1_520)
-else:
-    t6a_validation_matrix = None                                      # no executable validation matrix on annual folds
-    assert (T6A_FOLDS, len(t6a_matrix)) == (16, 640)
+t6a_validation_matrix = tuple(sorted(                                # PR-3.14's trim, built once in 3.1.2 as t312_trim
+    spec for h in HORIZONS for spec in enumerate_runs(horizons=(h,), fold_ids=t312_trim[h].fold_ids)
+))
+assert (T6A_FOLDS, len(t6a_matrix), len(t6a_validation_matrix)) == (64, 2_560, 1_520)
 T6A_PR_18_1_FITS = 14_080                                             # 12,800 core + 1,280 N sensitivity
 print("test matrix on this notebook's", T6A_FOLDS, "test folds (2 cases x 4 h x Arm 1 x 5 seeds):", len(t6a_matrix), "fits")
-print("validation matrix:", "unavailable on annual folds" if t6a_validation_matrix is None else len(t6a_validation_matrix))
+print("validation matrix (unreduced, Arm 1):", len(t6a_validation_matrix), "fits")
 print("PR-18.2 ledger for", T6A_PR_18_1_FITS, "fits, hours at 20/30/60/120 s per fit:",
       [round(budget_hours(T6A_PR_18_1_FITS, s), 1) for s in (20, 30, 60, 120)])
 
