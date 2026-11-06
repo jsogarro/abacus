@@ -199,8 +199,11 @@ class ArtefactTests(unittest.TestCase):
             "wrong keys": [{"position": 1}],
             "wrong types": [{"position": "x", "month": 5, "reason": 1, "detail": None}],
             "bool position": [good[0] | {"position": True}],
-            "empty reason": [good[0] | {"reason": ""}],
+            "non-string reason": [good[0] | {"reason": 1}],
             "bad month": [good[0] | {"month": "1999-13"}],
+            "day in month": [good[0] | {"month": "2002-06-15"}],
+            "short month": [good[0] | {"month": "2002-6"}],
+            "quarter": [good[0] | {"month": "2002Q2"}],
             "unordered": [good[0] | {"position": 10**6}, good[0]],
             "duplicate": good + good,
             "month of a forecast": [good[0] | {"month": origin_month}],
@@ -214,6 +217,22 @@ class ArtefactTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "exclusions"):
                     read_fit(path.parent)
 
+    def test_every_written_exclusion_reads_back(self):                # an empty reason is a valid string
+        window, gaps, kept, result = gapped_fit()
+        blank = result._replace(test_exclusions=tuple(dataclasses.replace(e, reason="") for e in result.test_exclusions))
+        record = read_fit(self.write(blank)).record
+        self.assertEqual([e["reason"] for e in record["exclusions"]], ["", ""])
+
+    def test_writer_refuses_exclusion_fields_the_reader_would_refuse(self):
+        window, gaps, kept, result = gapped_fit()
+        for field in ("reason", "detail"):
+            with self.subTest(field):
+                bad = result._replace(test_exclusions=tuple(
+                    dataclasses.replace(e, **{field: None}) for e in result.test_exclusions))
+                with self.assertRaisesRegex(ValueError, "exclusion"):
+                    self.write(bad)
+                self.assertFalse(artefact_dir(self.root, result.spec).exists())     # nothing written
+
     def test_numpy_integer_exclusion_position_is_written(self):
         window, gaps, kept, result = gapped_fit()
         numpy_typed = result._replace(test_exclusions=tuple(
@@ -226,6 +245,9 @@ class ArtefactTests(unittest.TestCase):
         stray = path.parent / "seedX"
         stray.mkdir()
         (stray / MANIFEST).write_text("{}")
+        for name in ("seed1x", "seed1.bak", "seed1_old"):
+            (path.parent / name).mkdir()
+            (path.parent / name / MANIFEST).write_text("{}")
         self.assertEqual(list(iter_fits(self.root)), [path])
 
     def test_initial_head_coefficients_reach_the_manifest(self):     # same spec and features, different initial OLS coefficients

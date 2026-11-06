@@ -19,6 +19,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import re
 import tempfile
 from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
@@ -79,6 +80,8 @@ def write_fit(
     """Write one fit under ``root`` and return its directory; refuse a fit already written."""
     spec = result.spec
     target = artefact_dir(root, spec)
+    if not all(isinstance(e.reason, str) and isinstance(e.detail, str) for e in result.test_exclusions):
+        raise ValueError("a test exclusion needs a string reason and detail")
     identity = {"case": spec.case, "arm": spec.arm, "horizon": spec.horizon, "fold_id": spec.fold_id,
                 "seed": spec.seed, "inputs_digest": result.inputs_digest}
     if (target / MANIFEST).exists():
@@ -150,15 +153,17 @@ def _checked_exclusions(path: Path, record: Mapping[str, object]) -> list[dict[s
             raise ValueError(f"{path}: exclusions: an entry lacks exactly position, month, reason and detail")
         position, month, reason, detail = (entry[k] for k in ("position", "month", "reason", "detail"))
         if not (type(position) is int and isinstance(month, str) and isinstance(reason, str)
-                and isinstance(detail, str) and reason):
+                and isinstance(detail, str)):
             raise ValueError(f"{path}: exclusions: an entry has the wrong field types")
         if position <= last:
             raise ValueError(f"{path}: exclusions are not in ascending position order without repeats")
         last = position
         try:
-            pd.Period(month, freq="M")
+            canonical = str(pd.Period(month, freq="M"))
         except ValueError as error:
             raise ValueError(f"{path}: exclusions: month {month!r} is not a month") from error
+        if canonical != month:
+            raise ValueError(f"{path}: exclusions: month {month!r} is not written YYYY-MM")
         if month in origin_months:
             raise ValueError(f"{path}: exclusions: month {month} also holds a forecast origin")
     return found
@@ -171,11 +176,11 @@ def iter_fits(
     """Finished fit directories under ``root``, filtered, in (case, arm, h, fold, seed) order."""
     pattern = "/".join([
         case or "*", arm or "*", "*" if horizon is None else f"h{horizon:02d}",
-        "*" if fold_id is None else f"fold{fold_id:03d}", "seed[0-9]*", MANIFEST,
+        "*" if fold_id is None else f"fold{fold_id:03d}", "seed*", MANIFEST,
     ])
 
     def order(path: Path) -> tuple[str, str, int, int, int]:
         c, a, h, f, s = path.relative_to(root).parts
         return c, a, int(h[1:]), int(f[4:]), int(s[4:])
 
-    yield from sorted((p.parent for p in root.glob(pattern)), key=order)
+    yield from sorted((p.parent for p in root.glob(pattern) if re.fullmatch(r"seed\d+", p.parent.name)), key=order)
