@@ -187,12 +187,19 @@ These are wrong on `origin/main` independently of Amendment 3. Logged, not
 fixed: `docs/preregistration.md` is frozen at v1.3 and a correction needs an
 amendment of its own.
 
+**Ruled 2026-11-05 by Heera** ([#201 comment](https://github.com/jsogarro/abacus/pull/201#issuecomment-6670806614)):
+no separate v1.4 for these four. None is load-bearing, and a v1.4 would change
+the pre-registration hash and the freeze ledger for no analytical effect while
+invalidating every manifest written under v1.3. All four are folded into the
+next substantive amendment, Amendment 4. The rows below are relabelled
+accordingly; `docs/preregistration.FROZEN.md` stays untouched.
+
 | file:line | current | the fact | class | status |
 | :-- | :-- | :-- | :-- | :-- |
-| `docs/preregistration.md:294` (A-9, "Not bloat") | "A frozen list of ~15 pairs and one set-membership check" | `config/frozen_series_config_v1.json` carries exactly 5 `construction_overlap_pairs`, and the notebook asserts `len(t312_overlap) == 5`. The argument the sentence makes (a small frozen list, one membership check) is unaffected by the count | LOG ONLY | verified 2026-11-04 (#201). Not an erratum worth a v1.4 on its own; fold it in if a v1.4 happens for other reasons |
-| `docs/preregistration.md:224` | "Freezing on the development sample rather than the full span mirrors the isolation the Build Plan already applies to hyperparameter tuning (Task 6a.1.1)" | tuning sits in 2000-2009 now, so the analogy does not hold. The isolation argument for the stationarity freeze stands on its own | LOG ONLY | verified 2026-11-04 (#201). The sweep classed this FIX, which cannot be done: v1.3 is frozen and editing the file would break the ledger's hash and `FROZEN_PREREG_HASH`. Candidate for a v1.4 |
-| `docs/preregistration.md:728-729` | stretch table rows 43 and 44, `SPGSCI†` and `GOLDAMGBD228NLBM† — verify availability` | both return HTTP 400 and are dropped under A-8 | LOG ONLY | verified 2026-11-04 (#201). Classed ANNOTATE, same obstacle: the file is frozen. Candidate for a v1.4 |
-| `docs/preregistration.md:842` (V-5) | "GOLDAMGBD228NLBM availability" listed as a pending fact check | discharged: dropped | LOG ONLY | verified 2026-11-04 (#201). Same obstacle. Candidate for a v1.4 |
+| `docs/preregistration.md:294` (A-9, "Not bloat") | "A frozen list of ~15 pairs and one set-membership check" | `config/frozen_series_config_v1.json` carries exactly 5 `construction_overlap_pairs`, and the notebook asserts `len(t312_overlap) == 5`. The argument the sentence makes (a small frozen list, one membership check) is unaffected by the count | LOG ONLY | verified 2026-11-04 (#201). Not an erratum worth an amendment on its own; folded into Amendment 4 (Heera, 2026-11-05) |
+| `docs/preregistration.md:224` | "Freezing on the development sample rather than the full span mirrors the isolation the Build Plan already applies to hyperparameter tuning (Task 6a.1.1)" | tuning sits in 2000-2009 now, so the analogy does not hold. The isolation argument for the stationarity freeze stands on its own | LOG ONLY | verified 2026-11-04 (#201). The sweep classed this FIX, which cannot be done: v1.3 is frozen and editing the file would break the ledger's hash and `FROZEN_PREREG_HASH`. Folded into Amendment 4 (Heera, 2026-11-05) |
+| `docs/preregistration.md:728-729` | stretch table rows 43 and 44, `SPGSCI†` and `GOLDAMGBD228NLBM† — verify availability` | both return HTTP 400 and are dropped under A-8 | LOG ONLY | verified 2026-11-04 (#201). Classed ANNOTATE, same obstacle: the file is frozen. Folded into Amendment 4 (Heera, 2026-11-05) |
+| `docs/preregistration.md:842` (V-5) | "GOLDAMGBD228NLBM availability" listed as a pending fact check | discharged: dropped | LOG ONLY | verified 2026-11-04 (#201). Same obstacle. Folded into Amendment 4 (Heera, 2026-11-05) |
 
 ## 12. Item 10: V-7 timing
 

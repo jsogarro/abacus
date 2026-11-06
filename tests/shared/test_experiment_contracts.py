@@ -6,6 +6,7 @@ input is decoration; the value is entirely in what it refuses to construct.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 from pathlib import Path
 import re
 import unittest
@@ -610,6 +611,24 @@ class ExperimentRunTests(unittest.TestCase):
         self.assertIsNotNone(recorded)
         assert recorded is not None
         self.assertEqual(ExperimentRun.FROZEN_PREREG_HASH, recorded.group(1))
+
+    def test_the_lock_fingerprints_the_preregistration_file_as_it_sits_on_disk(self) -> None:
+        """The pin and the ledger agreeing says nothing about the file they describe.
+
+        Every other check here reads the pin or the ledger's v1.3 row, never the
+        bytes the pin fingerprints. Jamal reported on #201 that appending one
+        byte to ``docs/preregistration.md`` left this module and
+        ``test_run_manifest`` green, while changing one hex digit of the pin was
+        caught.
+        """
+        prereg = Path(__file__).resolve().parents[2] / "docs" / "preregistration.md"
+        self.assertTrue(prereg.is_file(), f"the pre-registration is missing at {prereg}")
+        self.assertEqual(
+            hashlib.sha256(prereg.read_bytes()).hexdigest(),
+            ExperimentRun.FROZEN_PREREG_HASH,
+            "docs/preregistration.md no longer hashes to the v1.3 lock; v1.3 is frozen, "
+            "so a changed file is the finding, never a re-pinned hash",
+        )
 
 
 if __name__ == "__main__":
