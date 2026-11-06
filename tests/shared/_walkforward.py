@@ -6,7 +6,7 @@ every test origin the fold declares. No real model is involved; the point is to
 exercise the loop, not the components.
 
 THE STATE-LEAK CHECK IS THE REASON THIS EXISTS
-    Annual re-estimation means each fold is a fresh fit. A model that carries
+    Quarterly re-estimation means each fold is a fresh fit. A model that carries
     weights, optimiser momentum, or cached normalisation statistics from fold k
     into fold k+1 has seen k folds' worth of data at the point it forecasts
     fold k+1, which is leakage that no embargo or purge can catch — the

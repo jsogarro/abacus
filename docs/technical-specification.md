@@ -1,7 +1,9 @@
 # Abacus: technical specification
 
-Status: draft, tracking the repository as of the pre-registration v1.1 freeze
-(2026-09-24T04:10:27Z). This document specifies what the Abacus team is
+Status: draft, tracking the repository as of the pre-registration v1.3 freeze
+(2026-11-02T23:31:11Z, Amendment 3, receipted in the ledger on #200).
+Amendments 2 and 3 landed after the v1.1 pass below and this document has been
+brought forward item by item; where a passage still argues from v1.1 it says so. This document specifies what the Abacus team is
 building. It does not authorize anything by itself. `config/feature_policy.json` and
 `config/macro_data_contract.json` remain the load-bearing gates
 (`training_approved: false`, `inference_approved: false`,
@@ -14,7 +16,7 @@ proposal, the literature review, or the architecture register), the
 pre-registration wins for anything inside its scope, and the conflict is
 recorded rather than silently resolved. The pre-registration's own scope
 boundary matters here: it governs the macroeconomic CPI-forecasting wave only.
-It does not mention corporate revenue, WRDS, or SEC EDGAR anywhere in its 1,288
+It does not mention corporate revenue, WRDS, or SEC EDGAR anywhere in its 1,569
 lines, so for the corporate-forecasting half of the project the proposal, the
 Chapter 2 literature review and the `ARCHITECTURE_IMPROVEMENTS.md` register
 remain the only written specification, and several of its details are already
@@ -192,9 +194,11 @@ What exists in the repository today, with evidence:
   gates (§8.3) verify series identities, NSA variants, transformation
   parameters and the construction-overlap list, not code.
 - **A frozen pre-registration** for the CPI wave, `docs/preregistration.md`,
-  hash-ledgered in `docs/preregistration.FROZEN.md` at v1.1
-  (SHA-256 `afd42140da3405b0a99a34cc25b3a2dd7ef6ef766edb6e20806d879ff9e44d32`,
-  frozen 2026-09-24T04:10:27Z, amending v1.0).
+  hash-ledgered in `docs/preregistration.FROZEN.md` at v1.3
+  (SHA-256 `7b09a3c5febe9344709c74d4414bb51edaa386e19473c3e3691376669ad25ead`,
+  frozen 2026-11-02T23:31:11Z, amending v1.2, commit `55c3313` on `main`).
+  `ExperimentRun.FROZEN_PREREG_HASH` now carries that digest, so a run citing
+  any other pre-registration is refused as inadmissible (PR-19.7).
 - **One executed verification gate**, `V-1` (the ALFRED first-vintage
   coverage sweep), committed at `verification/v1-alfred-vintages/` (PR #13,
   2026-09-23). Its result materially complicates the pre-registration's own
@@ -475,8 +479,9 @@ it having since been obtained.
 ## 7. Evaluation and acceptance criteria
 
 **CPI wave.** "Done," for the confirmatory run, means: the full benchmark
-panel (§4, A-13) evaluated on the identical 26 rolling folds, vintages, and
-target object as the ST-GNN; median-of-folds MASE computed against the
+panel (§4, A-13) evaluated on the identical rolling folds, vintages, and
+target object as the ST-GNN, which Amendment 3 item 6 makes 104 quarterly folds
+per horizon, of which the 64 with test blocks in 2010-2025 are scored; median-of-folds MASE computed against the
 matched-horizon random-walk denominator; a Giacomini–White test at the
 pre-registered 10% significance level with `n_eff` reported alongside every
 significance statistic (PR-16.6, resolved by Amendment 1); the direction
@@ -538,8 +543,11 @@ candidate study start").
 
 The commit that produced this finding states plainly: *"Which clock Part C
 means is a blueprint question, not a code one, so this records both columns
-and leaves the choice open."* No subsequent document in this repository
-resolves it. This is a decision the pre-registration itself designates a
+and leaves the choice open."* A subsequent document does resolve it: Amendment
+3 item 1 repurposes PR-3.2 from a gate into a measurement. The study start
+stays 1990 and the ≥80% coverage date, 2014-11-25 on the all-52 denominator,
+becomes the proxied/point-in-time boundary instead of selecting the window.
+The argument below is kept because it is why the amendment was needed. This is a decision the pre-registration itself designates a
 verification gate (`V-1`, not a `§20` decision item), but its literal result
 now surfaces a real design choice that `A-5`/`A-3` did not anticipate:
 whether "vintage coverage" means genuine archived revision history back to
@@ -577,15 +585,24 @@ v1.0 freeze state, not the current document.
 
 Amendment 1 closed a third item the v1.0 entry did not list as a §20
 decision, and it matters for §7's fold arithmetic: the test-origin count was
-corrected from 300 to **312 monthly test origins across 26 folds (2000-01 to
-2025-12)**, with the scoreable count and `n_eff` now stated per horizon
+corrected from 300 to 312 monthly test origins across 26 annual folds (2000-01
+to 2025-12), with the scoreable count and `n_eff` stated per horizon
 (h=1 → 311/≈311, h=3 → 309/≈103, h=6 → 306/≈51, h=12 → 300/≈25) rather than
-conflated. The amendment log also records a typographical correction (a):
+conflated. Amendment 3 then moved both the cadence and the period: the count is
+now **192 monthly test origins across 64 quarterly test folds (2010-01 to
+2025-12)**, scoreable and `n_eff` per horizon h=1 → 191/≈191, h=3 → 189/≈63,
+h=6 → 186/≈31, h=12 → 180/≈15. The validation period 2000-2009 supplies a
+further 120 origins over 40 quarterly folds, fold ids 0 to 39, of which
+117 / 117 / 114 / 108 across 39 / 39 / 38 / 36 folds are scoreable at
+h = 1 / 3 / 6 / 12 under PR-3.14's whole-quarter boundary trim. Validation
+figures are reported separately and never pooled with the test figures. The amendment log also records a typographical correction (a):
 §20's `O-2` row had cited `PR-15.6` ("Seeds: 5") instead of `PR-16.6`.
 
 The working-tree `docs/preregistration.md` hashes to
-`afd42140da3405b0a99a34cc25b3a2dd7ef6ef766edb6e20806d879ff9e44d32`, matching
-the ledger's v1.1 entry exactly; that check was run for this document.
+`7b09a3c5febe9344709c74d4414bb51edaa386e19473c3e3691376669ad25ead`, matching
+the ledger's v1.3 entry exactly; that check was run for this document on
+2026-11-04. The v1.3 entry cites commit `55c3313`, which is an ancestor of
+`origin/main`.
 
 ### 8.3 Verification executions `V-2` through `V-8`: not yet run
 
@@ -655,9 +672,12 @@ wave, is silent on the broader panel rather than contradicting it.
 The pre-registered run matrix is 5,720 OOS fits (5,200 core + 520
 N-sensitivity), budgeted at 31.8–190.7 GPU-hours depending on an
 **unmeasured** per-fit time assumption of 20–120 seconds (B.1, PR-18.1–
-PR-18.3). No timing pilot is pre-registered; if per-fit time exceeds budget,
-the response is reactive (seed count, horizon count, or graph-arm count
-reductions), not a pre-committed contingency ladder. This is a disclosed,
+PR-18.3). No timing pilot is pre-registered; if per-fit time exceeds budget, the
+response for the **test** matrix is reactive (seed count, horizon count, or
+graph-arm count reductions), not a pre-committed contingency ladder. That is no
+longer true of tuning: Amendment 3's PR-18.5 requires the reduced validation
+matrix to be recorded before any tuning run, so the validation half does have a
+pre-committed ladder. The matrix itself is open with Heera. This is a disclosed,
 accepted risk in the pre-registration itself, carried here because it bears
 on the milestone sequencing in §9.
 
@@ -716,10 +736,12 @@ this repository.
 
 **Immediate next steps implied by the current state, in dependency order:**
 
-1. Resolve the study-start conflict (§8.1): everything else about the CPI
-   wave's fold geometry depends on it.
-2. Execute `V-2`–`V-8` (§8.3) to certify the node set, transformation flags,
-   and construction-overlap list the architecture code will consume.
+1. Resolve the study-start conflict (§8.1). Discharged by Amendment 3 item 1,
+   2026-10-29; kept in place so the sequence still reads in order.
+2. Execute `V-2`–`V-6` and `V-8` (§8.3) to certify the node set,
+   transformation flags, and construction-overlap list the architecture code
+   will consume. `V-7` is not a next step: Amendment 3 item 10 re-times it to
+   follow D-046, so it precedes the Arm 2 run rather than this sequence.
 3. Sign off the four pre-WRDS decisions in `ARCHITECTURE_IMPROVEMENTS.md` §2,
    resolve the WRDS-vs-EDGAR source question (§6), and obtain team approval
    of the CIK set before any corporate-side acquisition.
@@ -751,7 +773,7 @@ this repository.
 | §4 Success criterion | `docs/preregistration.md` | PR-1.5; Amendment 1 |
 | §5 Corporate edges/loss/H4 | `ARCHITECTURE_IMPROVEMENTS.md`; `abacus_proposal_final.md`; `chapter2_literature_review.md` | §2, §3; "Subproblems"; §2.3, §2.4 |
 | §6 ALFRED mechanics | `docs/data-pipeline.md`; `config/alfred_series.json` | Whole document; whole file |
-| §6 Vintage masking supersedes the fallback | `docs/preregistration.md`; `ARCHITECTURE_IMPROVEMENTS.md` | A-5, PR-4.1, PR-4.3; §3 "Vintages: from limitation to method" |
+| §6 Vintage masking, with the fallback reinstated in restricted form | `docs/preregistration.md`; `ARCHITECTURE_IMPROVEMENTS.md` | A-5, PR-4.1, PR-4.3 as amended 2026-10-21 (Amendment 3 item 2), PR-19.12's proxy carve-out, DU-001; §3 "Vintages: from limitation to method" |
 | §6 Study-start verification | `verification/v1-alfred-vintages/report.md` | "Result"; "Addendum" |
 | §6 EDGAR mechanics | `config/edgar_sources.json`; `ARCHITECTURE_IMPROVEMENTS.md` | `policy`, `concepts`, `sources`; §4 pipeline-hardening item 2 |
 | §6 WRDS pull gating | `ARCHITECTURE_IMPROVEMENTS.md`; VAULT `blueprint-v5-execution-checkpoint-2026-09-18.md` | §2; whole file |

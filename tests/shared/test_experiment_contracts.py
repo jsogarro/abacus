@@ -6,6 +6,8 @@ input is decoration; the value is entirely in what it refuses to construct.
 from __future__ import annotations
 
 import datetime as dt
+from pathlib import Path
+import re
 import unittest
 from unittest.mock import patch
 
@@ -34,7 +36,7 @@ BLUEPRINT_LABELS = {1: 116, 3: 114, 6: 109, 12: 97}
 def blueprint_folds(horizon: int) -> tuple[timing.FoldWindow, ...]:
     """Real folds from the fold builder at the blueprint's per-horizon config.
 
-    PR-3.1 window, PR-3.3 annual re-estimation, PR-3.4 purge, PR-3.5 embargo,
+    PR-3.1 window, PR-3.3 quarterly re-estimation, PR-3.4 purge, PR-3.5 embargo,
     PR-3.8 no in-fold validation block, over the study period of PR-3.2.
     """
     months = pd.date_range("1990-01-31", "2025-12-31", freq="ME")
@@ -42,7 +44,7 @@ def blueprint_folds(horizon: int) -> tuple[timing.FoldWindow, ...]:
         mode="rolling",
         rolling_window_years=10,
         validation_months=0,
-        test_months=12,
+        test_months=3,
         embargo_months=max(3, horizon - 1),
         purge_months=horizon,
         rolling_status="verified",
@@ -151,7 +153,7 @@ class BlueprintFoldTests(unittest.TestCase):
         for horizon, expected in BLUEPRINT_LABELS.items():
             with self.subTest(horizon=horizon):
                 folds = blueprint_folds(horizon)
-                self.assertEqual(len(folds), 26)
+                self.assertEqual(len(folds), 104)
                 self.assertEqual(len(folds[0].train_positions), expected)
                 self.assertEqual(folds[0].test_start, pd.Timestamp("2000-01-31"))
                 self.assertEqual(len(folds[0].validation_positions), 0)
@@ -440,7 +442,10 @@ class ForecastTests(unittest.TestCase):
 #: SHA-256 digests.
 COMMIT = "ea5335f16352aeb4b129715d58cc1dff7666ec98"
 CONFIG_HASH = "c0" * 32
-PREREG_HASH = "ab" * 32
+#: The live lock, so a fixture run is admissible. PR-19.7 refuses any other digest
+#: once the pre-registration is frozen; `"ab" * 32` is the shape to fall back to if
+#: the lock is ever cleared.
+PREREG_HASH = ExperimentRun.FROZEN_PREREG_HASH or "ab" * 32
 
 
 class ExperimentRunTests(unittest.TestCase):
@@ -463,10 +468,15 @@ class ExperimentRunTests(unittest.TestCase):
             ("code_commit", "9" + COMMIT[1:]),
             ("arm", "arm2"),
             ("hyperparameters", {"lr": 0.01, "hidden": 16}),
-            ("prereg_hash", "cd" * 32),
         ):
             with self.subTest(field=name):
                 self.assertNotEqual(self.base_run(**{name: value}).manifest_hash, baseline)
+        # prereg_hash is an identity input like the rest, but the live lock refuses any
+        # digest but the frozen one, so the only way to vary it is with the lock cleared.
+        with self.subTest(field="prereg_hash"), patch.object(
+            ExperimentRun, "FROZEN_PREREG_HASH", None
+        ):
+            self.assertNotEqual(self.base_run(prereg_hash="cd" * 32).manifest_hash, baseline)
 
     def test_manifest_hash_stable_when_nothing_changes(self) -> None:
         """'iff' cuts both ways — a rerun of the same config reproduces the hash."""
@@ -577,15 +587,29 @@ class ExperimentRunTests(unittest.TestCase):
         self.assertTrue(all(character in "0123456789abcdef" for character in digest))
 
     def test_frozen_prereg_hash_admits_only_the_matching_run(self) -> None:
-        """The rule that goes live at 1.1.6: a run off the pre-registration is not a result."""
+        """Live since v1.3 was receipted: a run off the pre-registration is not a result."""
         other = "cd" * 32
-        with patch.object(ExperimentRun, "FROZEN_PREREG_HASH", PREREG_HASH):
-            self.assertEqual(self.base_run(prereg_hash=PREREG_HASH).prereg_hash, PREREG_HASH)
-            with self.assertRaisesRegex(ContractViolation, "frozen pre-registration"):
-                self.base_run(prereg_hash=other)
-        # Restored by the context manager: an unfrozen run accepts any digest again.
-        self.assertIsNone(ExperimentRun.FROZEN_PREREG_HASH)
-        self.assertEqual(self.base_run(prereg_hash=other).prereg_hash, other)
+        self.assertEqual(ExperimentRun.FROZEN_PREREG_HASH, PREREG_HASH)
+        self.assertEqual(self.base_run(prereg_hash=PREREG_HASH).prereg_hash, PREREG_HASH)
+        with self.assertRaisesRegex(ContractViolation, "frozen pre-registration"):
+            self.base_run(prereg_hash=other)
+        # The guard reads the class attribute rather than a literal, so clearing it admits
+        # any digest again. That is what the fixtures above fall back to.
+        with patch.object(ExperimentRun, "FROZEN_PREREG_HASH", None):
+            self.assertEqual(self.base_run(prereg_hash=other).prereg_hash, other)
+
+    def test_the_lock_carries_the_digest_the_freeze_ledger_records_for_v1_3(self) -> None:
+        """The lock and the ledger must not drift. The ledger is the authority."""
+        ledger = Path(__file__).resolve().parents[2] / "docs" / "preregistration.FROZEN.md"
+        self.assertTrue(ledger.is_file(), f"the freeze ledger is missing at {ledger}")
+        text = ledger.read_text(encoding="utf-8")
+        self.assertIn("## v1.3", text, "the ledger carries no v1.3 entry")
+        recorded = re.search(
+            r"\|\s*SHA-256\s*\|\s*`([0-9a-f]{64})`\s*\|", text.split("## v1.3", 1)[1]
+        )
+        self.assertIsNotNone(recorded)
+        assert recorded is not None
+        self.assertEqual(ExperimentRun.FROZEN_PREREG_HASH, recorded.group(1))
 
 
 if __name__ == "__main__":
