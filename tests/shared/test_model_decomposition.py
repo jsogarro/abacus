@@ -1216,6 +1216,23 @@ class JointTestRowsTests(unittest.TestCase):
             build_spread_features(parts.component_histories[position], origin=origin, horizon=6, lag_months=2).values,
         )
 
+    def test_an_ar_design_joined_at_another_lag_raises(self):
+        parts = wired_fold()
+        ar_design = build_ar_design(
+            parts.cpi_histories,
+            fold=parts.fold,
+            horizon=parts.horizon,
+            labels=parts.labels,
+            label_known_at=[pd.Timestamp("1989-01-01")] * len(parts.labels),
+            lag_months=2,
+            **parts.design_options,
+        )
+        self.assertEqual(ar_design.lag_months, 2)
+        with self.assertRaises(DecompositionError) as caught:
+            build_joint_design(ar_design, parts.component_histories, lag_months=1)
+        self.assertIn("1", str(caught.exception))
+        self.assertIn("2", str(caught.exception))
+
     def test_a_design_from_another_fold_raises(self):
         parts = wired_fold()
         design = wired_design(parts)
@@ -1418,8 +1435,8 @@ class TrainedPathTests(unittest.TestCase):
             self.assertFalse(torch.equal(start, end.detach()))
 
     def test_masked_auxiliaries_match_cpi_only(self):                          # D-062 with heads attached
-        # Weights stay bitwise equal at every update. Only the reported loss can differ, in
-        # the last bit, because a float32 sum over [B, K] and over [B, 1] may round differently.
+        # Weights of the two heads stay bitwise equal after 1, 5 and 20 updates. Only the
+        # reported loss can differ, in the last bit, because a float32 sum over [B, K] and over [B, 1] may round differently.
         for epochs in (1, 5, 20):
             with self.subTest(epochs=epochs):
                 cpi_only = self.train((0,), epochs=epochs)

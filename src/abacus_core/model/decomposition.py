@@ -533,10 +533,15 @@ def build_joint_design(
     design's rows, labels and exclusions are read, never modified.
 
     The horizon, the column names and the labels all come from ``ar_design``,
-    so the two halves cannot disagree about which fold they describe.
+    so the two halves cannot disagree about which fold they describe. ``lag_months`` must
+    equal the lag ``ar_design`` was built with, so both halves use the same lag.
     """
     steps = _check_horizon(ar_design.horizon)
     lag = _check_lag(lag_months)
+    if ar_design.lag_months != lag:
+        raise DecompositionError(
+            f"lag_months {lag} differs from the AR design's lag_months {ar_design.lag_months}"
+        )
     window = spread_window(steps)
     rows: list[JointDesignRow] = []
     exclusions: list[SpreadExclusion] = []
@@ -854,7 +859,7 @@ def build_joint_test_rows(
     and no value reaches a row. Only missing-observation errors are excluded; errors
     reporting malformed histories or invalid levels propagate, from the CPI and the
     component builder alike, though each builder stops at its own first error. Differing
-    anchors or no history supplied at all always raise.
+    anchors raise when both feature builders succeed; no history supplied at all always raises.
     """
     steps = _check_horizon(design.horizon)
     lag = _check_lag(design.lag_months)

@@ -2386,7 +2386,8 @@ file, cannot materialize, calls no network, and imports only `numpy`, `pandas`,
   `label_published_after_fold_start`,
   `after_last_label_eligible_origin`); the `FoldWindow` is never modified.
   `ArDesign.matrix`, `.labels`, `.positions`, `.exclusion_reasons()` and
-  `.summary()` expose the result. Each row is an `ArDesignRow` (`position`,
+  `.summary()` expose the result, and `ArDesign.lag_months` records the lag its rows
+  were built with. Each row is an `ArDesignRow` (`position`,
   `origin`, `anchor`, `features`, `label`); each exclusion is an
   `ArExclusion` (`position`, `month`, `reason`, `detail`).
 - `class ArHead(nn.Module)` / `fit_ar_head(design, *, device=None) ->
@@ -2458,7 +2459,8 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
   intersects an `ArDesign` with the spread rows the same origins can supply.
   A position with no component history, an incomplete window, or a component
   anchor differing from that row's AR anchor is dropped and recorded on
-  `JointDesign.exclusions`. The AR design is read, never modified;
+  `JointDesign.exclusions`. It raises when `lag_months` differs from
+  `ar_design.lag_months`. The AR design is read, never modified;
   `ar_rows_dropped` is what the second head costs the fit. Each row is a
   `JointDesignRow` (`position`, `origin`, `anchor`, `ar_features`,
   `spread_features`, `label`); each exclusion is a `SpreadExclusion`
@@ -2493,8 +2495,9 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
   checked: a value differing from `design.lag_months` raises. `JointTestRows` holds
   `positions`, `ar_matrix`, `spread_matrix` and `exclusions`. A gap raises at an
   origin with a finite label, and is recorded as a `SpreadExclusion` where
-  there is no label either (D-056, DU-004, D-072); differing anchors, an absent
-  history or a design with rows outside `fold.train_positions` always raise.
+  there is no label either (D-056, DU-004, D-072); differing anchors raise when both
+  feature builders succeed; an absent history or a design with rows outside
+  `fold.train_positions` always raises.
   Forecast one value per entry of `positions`.
 - `class DecompHead(nn.Module)`: `nn.Linear(2, 1, bias=False)`. The AR head
   owns the single intercept, and `model.training.param_groups` classifies a
@@ -2527,7 +2530,7 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
-`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (107) and
+`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (108) and
 `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its

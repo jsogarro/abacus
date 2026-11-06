@@ -798,7 +798,7 @@ class OlsInitialisationTests(unittest.TestCase):
             )
             for index in range(len(labels))
         )
-        return ar_skip.ArDesign(horizon=horizon, names=names, rows=rows, exclusions=())
+        return ar_skip.ArDesign(horizon=horizon, names=names, rows=rows, exclusions=(), lag_months=1)
 
     def test_exact_linear_data_is_recovered_and_the_head_matches_it(self):
         horizon = 6
@@ -859,7 +859,7 @@ class OlsInitialisationTests(unittest.TestCase):
     def test_an_empty_or_invalid_design_raises(self):
         horizon = 6
         empty = ar_skip.ArDesign(horizon=horizon, names=ar_skip.ar_feature_names(horizon),
-                                 rows=(), exclusions=())
+                                 rows=(), exclusions=(), lag_months=1)
         with self.assertRaises(ArSkipError):
             fit_ar_head(empty)
         matrix = np.zeros((3, len(ar_skip.ar_feature_names(horizon))))
@@ -885,7 +885,7 @@ class OlsInitialisationTests(unittest.TestCase):
             )
             for index in range(20)
         )
-        narrow = ar_skip.ArDesign(horizon=horizon, names=names, rows=rows, exclusions=())
+        narrow = ar_skip.ArDesign(horizon=horizon, names=names, rows=rows, exclusions=(), lag_months=1)
         self.assertEqual(narrow.matrix.shape, (20, 1))
         with self.assertRaises(ArSkipError) as caught:
             fit_ar_head(narrow)
@@ -896,7 +896,7 @@ class OlsInitialisationTests(unittest.TestCase):
         matrix = np.zeros((3, 10))
         design = self.design(matrix, np.ones(3), horizon=horizon)
         wrong = ar_skip.ArDesign(horizon=horizon, names=("d0",) * 10, rows=design.rows,
-                                 exclusions=())
+                                 exclusions=(), lag_months=1)
         with self.assertRaises(ArSkipError):
             fit_ar_head(wrong)
 
@@ -920,7 +920,7 @@ class TrainabilityTests(unittest.TestCase):
             for index in range(rows)
         )
         return ar_skip.ArDesign(horizon=horizon, names=ar_skip.ar_feature_names(horizon),
-                                rows=entries, exclusions=())
+                                rows=entries, exclusions=(), lag_months=1)
 
     def test_parameters_are_trainable_and_receive_finite_gradients(self):
         head, _ = fit_ar_head(self.design(6))
@@ -1145,7 +1145,7 @@ class OlSDesignFactory:
             for index in range(rows)
         )
         return ar_skip.ArDesign(horizon=horizon, names=ar_skip.ar_feature_names(horizon),
-                                rows=entries, exclusions=())
+                                rows=entries, exclusions=(), lag_months=1)
 
 
 class ParameterGroupTests(unittest.TestCase):
