@@ -1,13 +1,15 @@
 """Explicit command modes for the tuning package.
 
-Task 6a.1.1 ships one usable command: ``plan``.  It reports the active record's
-digest, cells and rounds and the fit budget each approved record implies, without
-acquiring data, fitting anything or reading a stored outcome.  ``run-validation``
-and the rest arrive with the stages that can actually execute them; a command
-that cannot run must refuse rather than print a stand-in result.
+Task 6a.1.1 shipped ``plan``: it reports the active record's digest, cells and
+rounds and the fit budget each approved record implies, without acquiring data,
+fitting anything or reading a stored outcome.  Task 6a.1.2 adds ``registry``,
+which prints the literal approved candidate tables and their canonical digest.
+``run-validation`` and the rest arrive with the stages that can actually execute
+them; a command that cannot run must refuse rather than print a stand-in result.
 
 Importing this module has no side effects: nothing is read, printed or fitted
-until ``main`` is called.
+until ``main`` is called.  The registry is imported inside its command so the
+``plan`` path keeps the lighter import surface.
 """
 from __future__ import annotations
 
@@ -24,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m abacus_core.tuning",
         description=(
-            "Inspect the approved hyperparameter search plan. "
+            "Inspect the approved hyperparameter search plan and registry. "
             "No command in this stage fits a model or reads a stored outcome."
         ),
     )
@@ -35,6 +37,14 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Print the active search plan's digest, cells, rounds and readiness, then the "
             "fit count implied by each approved record.  Computed from the records only."
+        ),
+    )
+    commands.add_parser(
+        "registry",
+        help="print the literal approved candidate tables and their canonical digest",
+        description=(
+            "Print the transcribed A/N/F/G/B/S/X tables and the fixed controls, then the "
+            "SHA-256 of their canonical JSON.  Computed from the tables only."
         ),
     )
     return parser
@@ -70,10 +80,21 @@ def _run_plan_command() -> int:
     return 0
 
 
+def _run_registry_command() -> int:
+    from .registry import registry_digest, render
+
+    print(render())
+    print()
+    print(f"registry digest: {registry_digest()}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     arguments = parser.parse_args(list(argv) if argv is not None else sys.argv[1:])
     if arguments.command == "plan":
         return _run_plan_command()
+    if arguments.command == "registry":
+        return _run_registry_command()
     parser.error(f"unknown command {arguments.command!r}")
     return 2
