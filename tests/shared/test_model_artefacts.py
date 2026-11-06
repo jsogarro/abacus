@@ -200,6 +200,7 @@ class ArtefactTests(unittest.TestCase):
             "wrong types": [{"position": "x", "month": 5, "reason": 1, "detail": None}],
             "bool position": [good[0] | {"position": True}],
             "non-string reason": [good[0] | {"reason": 1}],
+            "non-string detail": [good[0] | {"detail": None}],
             "bad month": [good[0] | {"month": "1999-13"}],
             "day in month": [good[0] | {"month": "2002-06-15"}],
             "short month": [good[0] | {"month": "2002-6"}],
@@ -245,9 +246,13 @@ class ArtefactTests(unittest.TestCase):
         stray = path.parent / "seedX"
         stray.mkdir()
         (stray / MANIFEST).write_text("{}")
-        for name in ("seed1x", "seed1.bak", "seed1_old"):
+        for name in ("seed", "seed1x", "seed1.bak", "seed1_old", "seed\u0663"):
             (path.parent / name).mkdir()
             (path.parent / name / MANIFEST).write_text("{}")
+        for stray in ("h01.bak/fold000/seed0", "h01/fold000.old/seed0", "h\u0661\u0661/fold000/seed0",
+                      "h01/fold\u0660\u0660\u0660/seed0"):
+            (path.parent.parent.parent / stray).mkdir(parents=True)
+            (path.parent.parent.parent / stray / MANIFEST).write_text("{}")
         self.assertEqual(list(iter_fits(self.root)), [path])
 
     def test_initial_head_coefficients_reach_the_manifest(self):     # same spec and features, different initial OLS coefficients

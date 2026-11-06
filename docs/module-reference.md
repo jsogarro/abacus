@@ -2756,7 +2756,8 @@ outside the caller's root.
   changes with the spec or the data, graph or head the fit read. The
   payload files carry no hash of their own; the manifest's tamper check
   covers the manifest. It raises `FileExistsError` when the directory
-  already holds a manifest.
+  already holds a manifest. It raises `ValueError`, before
+  writing anything, for a test exclusion whose reason or detail is not a string.
 - `read_fit(path) -> PersistedFit`: reads one directory; `read_manifest`
   verifies the manifest's document and identity hashes, and `read_fit`
   recomputes `config_hash` from the hyperparameters and `forecasts.json`'s
@@ -2772,8 +2773,9 @@ outside the caller's root.
   position-to-month correspondence needs the fold and is not checked. Arrays load without pickle.
 - `iter_fits(root, *, case=None, arm=None, horizon=None, fold_id=None)`:
   finished fit directories, filtered, in (case, arm, horizon, fold, seed)
-  order with numbers compared as numbers. A directory that is not
-  `seed` followed by digits alone is not a fit and is ignored.
+  order with numbers compared as numbers. A directory is a fit only when its
+  last three components are `h`, `fold` and `seed` each followed by ASCII
+  digits alone; any other is ignored.
 
 ### Tests
 

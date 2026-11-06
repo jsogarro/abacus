@@ -183,4 +183,7 @@ def iter_fits(
         c, a, h, f, s = path.relative_to(root).parts
         return c, a, int(h[1:]), int(f[4:]), int(s[4:])
 
-    yield from sorted((p.parent for p in root.glob(pattern) if re.fullmatch(r"seed\d+", p.parent.name)), key=order)
+    def is_fit(path: Path) -> bool:
+        return re.fullmatch(r"h[0-9]+/fold[0-9]+/seed[0-9]+", "/".join(path.relative_to(root).parts[2:5])) is not None
+
+    yield from sorted((p.parent for p in root.glob(pattern) if is_fit(p.parent)), key=order)
