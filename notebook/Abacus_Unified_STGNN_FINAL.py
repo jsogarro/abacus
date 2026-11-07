@@ -4949,6 +4949,10 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # per stage; with `ABACUS_6A_ROOT` set it also writes the timings and the seed-ensemble
 # forecasts there, never under the checkout. K = 1 plumbing only: this times the pipeline and is not
 # a result, and real K > 1 stays blocked by D-063.
+# 
+# `ABACUS_6A_DEVICE` (default `cpu`) may be `cuda`: each forked worker then fits on the GPU, with cuBLAS, TF32 and cuDNN
+# set for deterministic refits and the parent never initialising CUDA. It raises if CUDA is unavailable, and
+# unless every fit ran on the GPU and recorded positive device memory. A CPU run and a CUDA run are compared, not equated (D-080).
 
 # In[ ]:
 
@@ -4959,11 +4963,16 @@ import os
 import time
 
 from abacus_core.model.run_specs import RunSpec
-from abacus_core.model.walkforward import build_joint_fold_inputs_from_histories, ensemble, map_forked, run_matrix
+from abacus_core.model.walkforward import (
+    build_joint_fold_inputs_from_histories, cuda_determinism, device_timing, ensemble, map_forked, run_matrix,
+)
 
 if os.environ.get("ABACUS_6A_FULL") == "1":
     T6A_WORKERS = int(os.environ.get("ABACUS_6A_WORKERS", str(min(6, os.cpu_count() or 1))))
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
+    T6A_DEVICE = os.environ.get("ABACUS_6A_DEVICE", "cpu")
+    with cuda_determinism(T6A_DEVICE):                                # an unknown or unavailable device fails before any work
+        pass
     if T6A_PERIOD == "test":
         t6a_full_specs = t6a_matrix
     elif T6A_PERIOD == "validation":
@@ -5022,7 +5031,9 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                   round(time.perf_counter() - t6a_clock["frames"]), "s since the frames; mean fit",
                   round(float(np.mean(t6a_done)), 2), "s", flush=True)
 
-    t6a_full = run_matrix(t6a_full_specs, t6a_inputs_for, on_result=t6a_progress, workers=T6A_WORKERS)
+    with cuda_determinism(T6A_DEVICE):                                # cuBLAS, TF32 and cuDNN settings, set before the fork
+        t6a_full = run_matrix(t6a_full_specs, t6a_inputs_for, on_result=t6a_progress, workers=T6A_WORKERS,
+                              device=T6A_DEVICE)
     torch.use_deterministic_algorithms(t6a_deterministic)
     torch.set_num_threads(t6a_threads)
     t6a_clock["fits"] = time.perf_counter()
@@ -5043,6 +5054,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         "fit_s_mean": round(float(np.mean(t6a_fit_seconds)), 2),
         "fit_s_max": round(float(np.max(t6a_fit_seconds)), 2),
         "fit_cpu_hours": round(budget_hours(1, float(np.sum(t6a_fit_seconds))), 2),
+        **device_timing(t6a_full, T6A_DEVICE),                        # raises unless every fit ran on the device, with GPU memory used
         "test_exclusions": sum(len(r.test_exclusions) for r in t6a_full if (r.spec.case, r.spec.seed) == (CASES[0], SEEDS[0])),
         "rank_deficient": [{"horizon": h, "fold_id": fold_id, "arm": arm}
                            for h, fold_id, arm in sorted({(r.spec.horizon, r.spec.fold_id, r.spec.arm) for r in t6a_deficient})],

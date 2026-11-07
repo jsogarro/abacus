@@ -2223,7 +2223,9 @@ feature tensor the encoder reads.
   and `PERTURBATION_SCALES` (1, 10, 1000) at every step, runs each forward
   pass on a fresh copy of the module, and compares bits, not values. It is a
   test, not a proof (D-045). It has no side effects on the caller's module or
-  random stream. The standing CI check and the real-data dry run (Task
+  random stream; it saves and restores the CUDA generators only once CUDA is
+  initialised, so calling it never initialises CUDA in a process that must stay
+  fork-safe (D-080). The standing CI check and the real-data dry run (Task
   4.2.3) call this same function.
 - `class CausalityViolation(AssertionError)`.
 - `assert_publication_lags(history, origin, lags, exceptions) ->
@@ -2640,7 +2642,24 @@ either is missing or when determinism is set to `warn_only`.
 
 - `CASES = ("cpi_only", "forecast_all")`, `ARMS = ("arm1", …, "arm5")`,
   `LAMBDA = 0.2` (PR-11.1's starting λ), `ZERO_GRAPH_ARM = "arm5"`,
-  `MODEL_ID = "stgnn"`.
+  `MODEL_ID = "stgnn"`, `DEVICES = ("cpu", "cuda")`,
+  `CUBLAS_CONFIGS = (":4096:8", ":16:8")`.
+- `check_device(device) -> None`: raises `ValueError` unless `device` is
+  `"cpu"` or `"cuda"` (so `"cuda:0"` and `"CUDA"` are refused).
+- `require_cuda_ready() -> None`: raises `RuntimeError` unless CUDA is
+  available, `CUBLAS_WORKSPACE_CONFIG` is one of `CUBLAS_CONFIGS`, TF32 is off
+  for matmul and cuDNN, and `cudnn.benchmark` is off (D-080).
+- `cuda_determinism(device)`: a context manager. For `"cuda"` it sets
+  `CUBLAS_WORKSPACE_CONFIG=:4096:8` and `PYTORCH_NVML_BASED_CUDA_CHECK=1`, turns
+  TF32 and `cudnn.benchmark` off and `cudnn.deterministic` on, calls
+  `require_cuda_ready`, and puts every setting back on exit; for `"cpu"` it does
+  nothing. Use it before forking.
+- `device_timing(results, device) -> dict`: the device fields of a timing
+  record. It raises `RuntimeError` unless every result ran on `device` and,
+  for `"cuda"`, recorded positive `peak_device_bytes`. CPU gives `device` and
+  `fit_gpu_hours` 0; CUDA adds `gpu_name`, `peak_device_mib_max` and
+  `fit_gpu_hours`. Call it after the fits, because reading the GPU's name
+  initialises CUDA in this process.
 - `RunSpec(*, horizon, fold_id, arm, case, seed, lam, lr=LEARNING_RATE,
   hidden=HIDDEN_WIDTH, dropout=DROPOUT, epochs=EPOCHS)`: one fit, frozen and
   ordered by horizon, fold, then arm, so each (horizon, fold, arm) input is
@@ -2711,24 +2730,33 @@ either is missing or when determinism is set to `warn_only`.
   "stgnn"`), the per-epoch training losses, `h0`, `attention` and
   `embeddings` at the origin step (D-061; `()` under Arm 5), the graph's
   `edge_index` and `edge_type`, `node_ids`, the `inputs_digest`, the
-  `SeedRecord`, the wall time, the `test_exclusions` (declared test origins
+  `SeedRecord`, the wall time, `device` (default `"cpu"`) and
+  `peak_device_bytes` (default 0; the CUDA peak allocation of a `cuda` fit),
+  the `test_exclusions` (declared test origins
   with no forecast) and the `head_report` copied from the inputs (not part of
   the digest).
-- `fit_one(spec, inputs) -> FitResult`: seeds Python,
-  NumPy and torch with the spec's seed, builds a fresh model and head, trains
+- `fit_one(spec, inputs, *, device="cpu") -> FitResult`: seeds Python,
+  NumPy and torch with the spec's seed, builds a fresh model and head on the
+  CPU, moves them and per-fit copies of the samples, graph, head features and
+  target scale to `device` (`inputs` stay on the CPU), trains
   with `make_optimizer` and `fit_fixed_epochs` on the masked loss at the
   spec's λ, then forecasts the test origins in eval mode. It takes no
   validation data (PR-3.8), trains for `spec.epochs`, and raises
   `ValueError` when the spec's horizon, fold or arm differs from the
-  inputs'.
-- `run_matrix(specs, inputs_for, *, on_result=None, workers=1) ->
+  inputs' or `device` is not in `DEVICES`. `h0`, attention and embeddings come
+  back as CPU copies. A `cuda` fit first calls `require_cuda_ready`, checks
+  that the model and head parameters are on the GPU, synchronises before it
+  stops the clock and raises `RuntimeError` unless the peak allocation
+  (`max_memory_allocated`) is positive (D-080).
+- `run_matrix(specs, inputs_for, *, on_result=None, workers=1, device="cpu") ->
   tuple[FitResult, ...]`: fits every spec in order, calling
   `inputs_for((horizon, fold_id, arm))` once per consecutive run of that key
   and `on_result` after each fit. Each such group is fitted on one inputs
   object, so both cases of an H2 pair read the same inputs. `workers > 1`
   fits the groups in forked processes through `map_forked`; the results are
-  bit-identical to `workers=1` and arrive in spec order.
-- `map_forked(fn, items, workers) -> Iterator`: `fn(item)` for every item,
+  bit-identical to `workers=1` and arrive in spec order. `device` goes to every
+  `fit_one` and to `map_forked`.
+- `map_forked(fn, items, workers, *, device="cpu") -> Iterator`: `fn(item)` for every item,
   in order; with `workers > 1` in a fork-context process pool, so `fn` may be
   a closure and reaches the workers by inheritance rather than by pickling,
   and the notebook export is not re-run in each worker. Items and results are
@@ -2736,7 +2764,9 @@ either is missing or when determinism is set to `warn_only`.
   default). Workers inherit the caller's torch settings. It freezes the
   garbage collector while the pool runs so the workers do not copy every
   inherited object, and raises `ValueError` unless `workers` is a positive
-  integer.
+  integer and `device` is in `DEVICES`. With `device="cuda"` and `workers > 1`
+  it raises `RuntimeError` before forking if the parent has initialised CUDA,
+  because a forked child cannot use its parent's context.
 - `EnsembleForecast` and `ensemble(results, *, seeds=SEEDS) ->
   tuple[EnsembleForecast, ...]`: the mean of the seeds' forecasts at each (case, arm, horizon, fold,
   origin), with the per-seed values, their population SD (`ddof = 0`) and
@@ -2773,11 +2803,16 @@ outside the caller's root.
   test exclusions, each with `position`, `month`, `reason` and `detail`; a
   forecast is never written for one), losses, node order, wall seconds,
   `graph_outputs` as `"origin_step"` or `"none"`, and an `identity` of case,
-  arm, horizon, fold, seed and `inputs_digest`), then the
+  arm, horizon, fold, seed, `inputs_digest` and `device`), then the
   `run_manifest.write_manifest` document. Its `config_hash` is
   `config_digest` over the spec's hyperparameters (epochs included) plus
-  case, arm, horizon, fold and the fit's `inputs_digest`, so the identity
-  changes with the spec or the data, graph or head the fit read. The
+  case, arm, horizon, fold, the fit's `inputs_digest` and its `device`, so the
+  identity changes with the spec, the device or the data, graph or head the fit
+  read. The manifest's `gpu_hours` is the fit's wall time over 3600 for a
+  `cuda` fit and 0 for a CPU one; the GPU's name is not recorded here (the
+  manifest has no field outside the hash for it), the notebook's `timing.json`
+  carries it. A fit written before `device` joined the identity raises
+  `ValueError` on `read_fit`. The
   payload files carry no hash of their own; the manifest's tamper check
   covers the manifest. It raises `FileExistsError` when the directory
   already holds a manifest. It raises `ValueError`, before
@@ -2806,7 +2841,7 @@ outside the caller's root.
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
-`test_model_walkforward.py` (56), `test_model_artefacts.py` (23) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_walkforward.py` (56), `test_model_device.py` (19), `test_model_artefacts.py` (23) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its

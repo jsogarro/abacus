@@ -107,6 +107,8 @@
 !/tests/shared/**/*.py
 !/tests/shared/test_model_ar_skip.py
 !/tests/shared/test_timing.py
+!/tests/gpu/
+!/tests/gpu/*.py
 !/tests/heavy/
 !/tests/heavy/*.py
 !/tests/tooling/

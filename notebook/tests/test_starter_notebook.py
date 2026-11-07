@@ -521,15 +521,15 @@ class JointExecutionCellsTest(unittest.TestCase):
                                               edges=(edge_index, edge_type), arm=kwargs["arm"], kwargs=kwargs))
             return SimpleNamespace()
 
-        def run(specs, inputs_for, *, on_result=None, workers=1):
-            seen.specs = tuple(specs)
+        def run(specs, inputs_for, *, on_result=None, workers=1, device="cpu"):
+            seen.specs, seen.device = tuple(specs), device
             keys = list(dict.fromkeys((s.horizon, s.fold_id, s.arm) for s in specs))
             seen.keys = keys
             for key in keys:
                 inputs_for(key)
             head_report = SimpleNamespace(rank=report[0], n_parameters=report[1])
             return tuple(SimpleNamespace(spec=s, wall_seconds=1.0, losses=(0.5,), forecasts=(SimpleNamespace(value=1.0),) * 2,
-                                         test_exclusions=exclusions, head_report=head_report) for s in specs)
+                                         test_exclusions=exclusions, head_report=head_report, device=device, peak_device_bytes=0) for s in specs)
 
         def ensemble(results):
             return [SimpleNamespace(case=r.spec.case, value=f.value) for r in results if r.spec.seed == SEEDS[0]
@@ -625,9 +625,23 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertEqual(timing["rank_deficient"], [{"horizon": 6, "fold_id": 0, "arm": "arm1"},
                                                     {"horizon": 12, "fold_id": 0, "arm": "arm1"}])
         self.assertEqual(printed.count("RANK-DEFICIENT joint OLS start:"), len(matrix))
+        self.assertEqual((timing["device"], timing["fit_gpu_hours"]), ("cpu", 0.0))
         clean = self.drive({"ABACUS_6A_FULL": "1"}, matrix)[3]
         self.assertNotIn("RANK-DEFICIENT", clean)
         self.assertIn('"rank_deficient": []', clean)
+
+    def test_the_device_comes_from_the_environment_and_a_bad_one_raises_before_any_fit(self):
+        from unittest import mock
+
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        self.assertEqual(self.drive({"ABACUS_6A_FULL": "1"}, matrix)[0].device, "cpu")
+        with self.assertRaisesRegex(ValueError, "device"):
+            self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "tpu"}, matrix)
+        with mock.patch("torch.cuda.is_available", return_value=False), \
+                self.assertRaisesRegex(RuntimeError, "CUDA is not available"):
+            self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "cuda"}, matrix)
 
     def test_a_bad_validation_selection_raises_before_any_fit(self):
         from abacus_core.model.run_specs import enumerate_runs

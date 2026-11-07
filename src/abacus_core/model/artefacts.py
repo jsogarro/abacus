@@ -7,8 +7,10 @@ and the graph they refer to) and ``manifest.json`` (the ``run_manifest`` documen
 written atomically and fsynced, the directory is fsynced after the payload renames
 and again after the manifest, and the manifest goes last, so a directory without one
 is an unfinished fit and is rewritten; a directory with one is never overwritten,
-and a rerun goes to a new root. The manifest's ``config_hash`` covers the spec and
-the digest of the inputs the fit read. ``forecasts.json`` repeats that identity, and
+and a rerun goes to a new root. The manifest's ``config_hash`` covers the spec, the
+digest of the inputs the fit read and the device it ran on (a CPU and a GPU fit are compared, not equated),
+and its ``gpu_hours`` is the wall time of a cuda fit. The GPU's name and driver are not recorded here: the
+manifest has no field outside the hash for them, so the run's ``timing.json`` carries the name. ``forecasts.json`` repeats that identity, and
 ``read_fit`` recomputes ``config_hash`` from it and checks it against the directory, so
 a fit copied into another fit's slot is refused. The payload files carry no hash of their own. Under
 Arm 5 there is no attention or graph embedding (D-061) and ``forecasts.json``
@@ -38,7 +40,7 @@ from abacus_core.run_manifest import config_digest, read_manifest, write_manifes
 MANIFEST = "manifest.json"
 FORECASTS = "forecasts.json"
 OUTPUTS = "outputs.npz"
-_CONFIG_IDENTITY = ("case", "arm", "horizon", "fold_id", "inputs_digest")
+_CONFIG_IDENTITY = ("case", "arm", "horizon", "fold_id", "inputs_digest", "device")
 
 
 def _write_durable(path: Path, contents: bytes) -> None:
@@ -89,7 +91,7 @@ def write_fit(
     if not all(isinstance(e.reason, str) and isinstance(e.detail, str) for e in result.test_exclusions):
         raise ValueError("a test exclusion needs a string reason and detail")
     identity = {"case": spec.case, "arm": spec.arm, "horizon": spec.horizon, "fold_id": spec.fold_id,
-                "seed": spec.seed, "inputs_digest": result.inputs_digest}
+                "seed": spec.seed, "inputs_digest": result.inputs_digest, "device": result.device}
     if (target / MANIFEST).exists():
         raise FileExistsError(f"{target} already holds a finished fit; write a rerun to a new root")
     run = ExperimentRun(
@@ -101,6 +103,7 @@ def write_fit(
         hyperparameters=spec.hyperparameters,
         arm=spec.arm,
         timestamp=datetime.now(UTC),
+        gpu_hours=result.wall_seconds / 3600 if result.device == "cuda" else 0.0,
     )
     target.mkdir(parents=True, exist_ok=True)
     arrays = {"h0": result.h0.numpy(), "edge_index": result.edge_index.numpy(), "edge_type": result.edge_type.numpy()}

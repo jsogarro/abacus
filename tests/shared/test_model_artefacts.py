@@ -96,7 +96,7 @@ class ArtefactTests(unittest.TestCase):
         s = fitted().spec
         self.assertEqual(first.config_hash, config_digest(
             s.hyperparameters | {"case": s.case, "arm": s.arm, "horizon": s.horizon, "fold_id": s.fold_id,
-                                 "inputs_digest": fitted().inputs_digest}))
+                                 "inputs_digest": fitted().inputs_digest, "device": "cpu"}))
         with_head = fit_one(spec(epochs=1), inputs(head=True))       # same spec, different inputs
         self.assertNotEqual(read_fit(self.write(with_head, self.root / "head")).manifest.config_hash,
                             first.config_hash)

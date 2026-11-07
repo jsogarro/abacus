@@ -1,0 +1,124 @@
+"""The CUDA fit path on a real GPU: determinism, proof of use and agreement with the CPU (D-080).
+
+Not part of the required suites: it needs a CUDA device, so every test skips without one. Run it on
+the GPU box with ``python -m unittest discover tests/gpu``; the benchmark's preflight is meant to run it
+and refuse to start if it fails. It reuses the synthetic fold builders of ``tests/shared``.
+"""
+import contextlib
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shared"))
+
+from abacus_core.model import walkforward  # noqa: E402
+from abacus_core.model.walkforward import cuda_determinism, fit_one, map_forked, run_matrix  # noqa: E402
+from test_model_walkforward import bits, inputs, spec  # noqa: E402
+
+CUDA = torch.cuda.is_available()
+# ponytail: 1e-4 x target scale is the plan's guess for the CPU-vs-CUDA bound, to be measured on the first GPU run.
+CPU_CUDA_BOUND = 1e-4
+
+_WORKER_SCRIPT = """
+import json, sys, torch
+sys.path[:0] = json.loads(sys.argv[2])
+from abacus_core.model.walkforward import cuda_determinism, run_matrix
+from test_model_walkforward import inputs, spec
+torch.use_deterministic_algorithms(True)
+torch.set_num_threads(1)
+specs = [spec(seed=s, epochs=3) for s in (0, 1, 2)] + [spec(seed=0, fold_id=1, epochs=3)]
+with cuda_determinism("cuda"):
+    results = run_matrix(specs, lambda key: inputs(key[0], key[1], arm=key[2]), workers=int(sys.argv[1]), device="cuda")
+print(json.dumps([[r.losses, [f.value for f in r.forecasts], r.h0.view(torch.int32).flatten().tolist(),
+                   r.device, r.peak_device_bytes > 0] for r in results]))
+"""
+
+
+def setUpModule():
+    global _previous, _stack
+    _previous = torch.are_deterministic_algorithms_enabled(), torch.get_num_threads()
+    torch.use_deterministic_algorithms(True)
+    torch.set_num_threads(1)
+    _stack = contextlib.ExitStack()
+    if CUDA:
+        _stack.enter_context(cuda_determinism("cuda"))
+
+
+def tearDownModule():
+    _stack.close()
+    torch.use_deterministic_algorithms(_previous[0])
+    torch.set_num_threads(_previous[1])
+
+
+@unittest.skipUnless(CUDA, "needs a CUDA device")
+class CudaFitTests(unittest.TestCase):
+    def test_a_fit_runs_on_the_gpu_and_returns_cpu_tensors(self):
+        seen = []
+        real = walkforward.build_model
+
+        def spy(*args, **kwargs):
+            seen.append(model := real(*args, **kwargs))
+            return model
+
+        with mock.patch.object(walkforward, "build_model", spy):
+            result = fit_one(spec(epochs=2), inputs(head=True), device="cuda")
+        self.assertEqual((result.device, result.h0.device.type), ("cuda", "cpu"))
+        self.assertGreater(result.peak_device_bytes, 0)
+        self.assertTrue(all(p.device.type == "cuda" for p in seen[0].parameters()))
+        self.assertTrue(all(e.device.type == "cpu" for e in (*result.attention, *result.embeddings)))
+        self.assertTrue(all(torch.isfinite(torch.tensor(f.value)) for f in result.forecasts))
+
+    def test_reruns_are_bit_identical(self):                          # PR-19.6 on one GPU, driver and torch
+        data = inputs()
+        first, again = (fit_one(spec(epochs=3), data, device="cuda") for _ in range(2))
+        self.assertEqual(first.losses, again.losses)
+        self.assertEqual([f.value for f in first.forecasts], [f.value for f in again.forecasts])
+        self.assertTrue(torch.equal(bits(first.h0), bits(again.h0)))
+
+    def test_the_run_identity_is_the_same_inputs_digest_as_cpu(self):
+        data = inputs(head=True)
+        self.assertEqual(fit_one(spec(epochs=1), data).inputs_digest,
+                         fit_one(spec(epochs=1), data, device="cuda").inputs_digest)
+
+    def test_cpu_and_cuda_agree_within_the_bound_without_dropout(self):
+        data = inputs()
+        on_cpu = fit_one(spec(epochs=3, dropout=0.0), data)
+        on_gpu = fit_one(spec(epochs=3, dropout=0.0), data, device="cuda")
+        bound = CPU_CUDA_BOUND * float(data.scale.scale[0])
+        gaps = [abs(a.value - b.value) for a, b in zip(on_cpu.forecasts, on_gpu.forecasts)]
+        self.assertLessEqual(max(gaps), bound, f"max |dforecast| {max(gaps):.3g} against bound {bound:.3g}")
+
+    def test_the_parent_that_has_used_cuda_cannot_fork_cuda_workers(self):
+        fit_one(spec(epochs=1), inputs(), device="cuda")             # initialises CUDA here
+        self.assertTrue(torch.cuda.is_initialized())
+        with self.assertRaisesRegex(RuntimeError, "initialised CUDA"):
+            list(map_forked(lambda x: x, [1, 2], 2, device="cuda"))
+        with self.assertRaisesRegex(RuntimeError, "initialised CUDA"):
+            run_matrix([spec(epochs=1), spec(seed=1, epochs=1)], lambda key: inputs(), workers=2, device="cuda")
+
+
+@unittest.skipUnless(CUDA, "needs a CUDA device")
+class ForkedWorkerTests(unittest.TestCase):
+    """Each run is a fresh interpreter: the in-process tests above leave CUDA initialised, which forbids forking."""
+
+    def run_workers(self, workers):
+        done = subprocess.run(
+            [sys.executable, "-c", _WORKER_SCRIPT, str(workers), json.dumps(sys.path)],
+            capture_output=True, text=True, env=os.environ | {"PYTHONHASHSEED": "0"}, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        return json.loads(done.stdout.strip().splitlines()[-1])
+
+    def test_two_forked_workers_equal_one_bit_for_bit_and_ran_on_the_gpu(self):
+        serial, parallel = self.run_workers(1), self.run_workers(2)
+        self.assertEqual(serial, parallel)
+        self.assertTrue(all(row[3] == "cuda" and row[4] for row in parallel))
+
+
+if __name__ == "__main__":
+    unittest.main()

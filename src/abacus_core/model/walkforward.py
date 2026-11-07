@@ -20,11 +20,13 @@ import hashlib
 import itertools
 import math
 import multiprocessing
+import os
 import pickle
 import time
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import NamedTuple, TypeVar, cast
 
@@ -56,6 +58,55 @@ from abacus_core.timing import FoldWindow
 
 ZERO_GRAPH_ARM = "arm5"             # A-2: Arm 5 zeroes h² for every node
 MODEL_ID = "stgnn"
+DEVICES = ("cpu", "cuda")
+CUBLAS_CONFIGS = (":4096:8", ":16:8")   # the two workspace settings cuBLAS documents as deterministic
+
+
+def check_device(device: str) -> None:
+    if device not in DEVICES:
+        raise ValueError(f"device must be one of {DEVICES}, not {device!r}")
+
+
+def require_cuda_ready() -> None:
+    """Refuse a CUDA fit unless a GPU is visible and the process is set up for bit-identical refits (PR-19.6)."""
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available; run on device='cpu' or on a GPU box")
+    if os.environ.get("CUBLAS_WORKSPACE_CONFIG") not in CUBLAS_CONFIGS:
+        raise RuntimeError(f"CUBLAS_WORKSPACE_CONFIG must be one of {CUBLAS_CONFIGS}; cuBLAS is otherwise non-deterministic")
+    if torch.backends.cuda.matmul.allow_tf32 or torch.backends.cudnn.allow_tf32:
+        raise RuntimeError("TF32 must be off for matmul and cuDNN; it changes the forecasts")
+    if torch.backends.cudnn.benchmark:
+        raise RuntimeError("cudnn.benchmark must be off; autotuning picks kernels by timing")
+
+
+@contextmanager
+def cuda_determinism(device: str) -> Iterator[None]:
+    """Set the process up for CUDA fits, then put every setting back; a no-op for ``cpu``.
+
+    Call it before any fork. ``PYTORCH_NVML_BASED_CUDA_CHECK`` makes ``torch.cuda.is_available`` ask NVML,
+    so the parent never creates a CUDA context its forked workers could not use.
+    """
+    check_device(device)
+    if device == "cpu":
+        yield
+        return
+    names = ("CUBLAS_WORKSPACE_CONFIG", "PYTORCH_NVML_BASED_CUDA_CHECK")
+    saved_env = {name: os.environ.get(name) for name in names}
+    cudnn, matmul = torch.backends.cudnn, torch.backends.cuda.matmul
+    saved_flags = (matmul.allow_tf32, cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic)
+    os.environ["CUBLAS_WORKSPACE_CONFIG"], os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = ":4096:8", "1"
+    try:
+        matmul.allow_tf32 = cudnn.allow_tf32 = cudnn.benchmark = False
+        cudnn.deterministic = True
+        require_cuda_ready()
+        yield
+    finally:
+        matmul.allow_tf32, cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic = saved_flags
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def _positions(sample: Sample) -> list[int]:
@@ -357,18 +408,36 @@ class FitResult(NamedTuple):
     inputs_digest: str                   # inputs_digest(inputs): the data, graph and head this fit read
     seed_record: SeedRecord
     wall_seconds: float
+    device: str = "cpu"                                 # where the fit ran; part of the run identity
+    peak_device_bytes: int = 0                          # torch.cuda.max_memory_allocated() for a cuda fit; 0 on cpu
     test_exclusions: tuple[SpreadExclusion, ...] = ()   # declared test origins not forecast
     head_report: JointFitReport | None = None           # the joint OLS start's rank and column count; not in the digest
 
 
-def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
-    """Fit one fresh model on the fold's training block, then forecast its test origins."""
+def _on(sample: Sample, device: torch.device) -> Sample:
+    return Sample(*(t.to(device) for t in sample))
+
+
+def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu") -> FitResult:
+    """Fit one fresh model on the fold's training block, then forecast its test origins.
+
+    The model and head are built on the CPU so every device starts from the same initial weights,
+    then moved; ``inputs`` stay on the CPU (``inputs_digest`` reads them there) and the fit works on
+    per-fit copies. A ``cuda`` fit refuses to run unless ``require_cuda_ready`` holds, checks that the
+    parameters really sit on the GPU, and records the peak allocation, which must be positive.
+    """
+    check_device(device)
     if (spec.horizon, spec.fold_id, spec.arm) != (inputs.horizon, inputs.fold.fold_id, inputs.arm):
         raise ValueError("the spec's horizon, fold and arm do not match the inputs")
     if torch.get_num_threads() != 1:
         raise RuntimeError("fit_one needs one torch thread; the thread count changes the forecasts (PR-19.6)")
     if not torch.are_deterministic_algorithms_enabled() or torch.is_deterministic_algorithms_warn_only_enabled():
         raise RuntimeError("fit_one needs torch.use_deterministic_algorithms(True) without warn_only (PR-19.6)")
+    target = torch.device(device)
+    on_cuda = target.type == "cuda"
+    if on_cuda:
+        require_cuda_ready()
+        torch.cuda.reset_peak_memory_stats()
     started = time.perf_counter()
     _, record = seed_everything(spec.seed)
     torch.manual_seed(spec.seed)
@@ -376,6 +445,14 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
     head = inputs.make_head() if inputs.make_head is not None else None
     heads = (head,) if head is not None else ()
     initial_head_state = {k: v.detach().clone() for k, v in head.state_dict().items()} if head is not None else None
+    for module in (model, *heads):
+        module.to(target)
+    if on_cuda and not all(p.device.type == "cuda" for module in (model, *heads) for p in module.parameters()):
+        raise RuntimeError("a model or head parameter is not on the GPU")
+    edge_index, edge_type = inputs.edge_index.to(target), inputs.edge_type.to(target)
+    scale = TargetScale(*(t.to(target) for t in inputs.scale))
+    head_train = inputs.head_train.to(target) if inputs.head_train is not None else None
+    head_test = inputs.head_test.to(target) if inputs.head_test is not None else None
 
     def linear_terms(features: Tensor | None) -> Tensor | None:
         if head is None or features is None:
@@ -383,20 +460,20 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
         terms: Tensor = head(features)
         return terms.reshape(-1)
 
-    train = inputs.train
+    train, test = _on(inputs.train, target), _on(inputs.test, target)
     mask = label_mask(train.y_mask, train.node_present, inputs.target_nodes)
     n_aux = len(inputs.target_nodes) - 1
 
     def step() -> Tensor:
-        out = model(train.x, inputs.edge_index, inputs.edge_type, linear_terms(inputs.head_train))
-        return supervised_loss(out.pred, train.y, mask, inputs.scale, lam=spec.lam, n_aux=n_aux)
+        out = model(train.x, edge_index, edge_type, linear_terms(head_train))
+        return supervised_loss(out.pred, train.y, mask, scale, lam=spec.lam, n_aux=n_aux)
 
     optimizer = make_optimizer(model, linear_heads=heads, lr=spec.lr)
     losses = fit_fixed_epochs([model, *heads], step, optimizer, spec.epochs)
     for module in (model, *heads):
         module.eval()
     with torch.no_grad():
-        out = model(inputs.test.x, inputs.edge_index, inputs.edge_type, linear_terms(inputs.head_test))
+        out = model(test.x, edge_index, edge_type, linear_terms(head_test))
     positions = _positions(inputs.test)
     if out.pred.shape[0] != len(positions):
         raise RuntimeError("the model returned a different number of predictions than test samples")
@@ -406,13 +483,20 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
                  seed=spec.seed, value=float(value), target_object=Forecast.FROZEN_TARGET_OBJECT)
         for origin, value in ((inputs.fold.month_ends[p], v) for p, v in zip(positions, out.pred[:, 0].tolist()))
     )
+    peak = 0
+    if on_cuda:
+        torch.cuda.synchronize()                 # the clock must not stop while kernels are still queued
+        peak = int(torch.cuda.max_memory_allocated())
+        if peak <= 0:
+            raise RuntimeError("a CUDA fit allocated no device memory; it did not run on the GPU")
     return FitResult(
-        spec=spec, forecasts=forecasts, losses=tuple(losses), h0=out.h0[:, -1].clone(),   # a view keeps all T steps
-        attention=tuple(a[:, -1].clone() for a in out.attention),
-        embeddings=tuple(e[:, -1].clone() for e in out.embeddings),
+        spec=spec, forecasts=forecasts, losses=tuple(losses),
+        h0=out.h0[:, -1].clone().cpu(),   # a view keeps all T steps
+        attention=tuple(a[:, -1].clone().cpu() for a in out.attention),
+        embeddings=tuple(e[:, -1].clone().cpu() for e in out.embeddings),
         edge_index=inputs.edge_index, edge_type=inputs.edge_type, node_ids=inputs.node_ids,
         inputs_digest=inputs_digest(inputs, initial_head_state=initial_head_state), seed_record=record,
-        wall_seconds=time.perf_counter() - started,
+        wall_seconds=time.perf_counter() - started, device=device, peak_device_bytes=peak,
         test_exclusions=inputs.test_exclusions, head_report=inputs.head_report,
     )
 
@@ -431,16 +515,20 @@ def _call_forked_fn(item: object) -> bytes:
     return pickle.dumps(_forked_fn(item))
 
 
-def map_forked(fn: Callable[[_T], _R], items: Iterable[_T], workers: int) -> Iterator[_R]:
+def map_forked(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *, device: str = "cpu") -> Iterator[_R]:
     """``fn(item)`` for every item, in order; ``workers > 1`` runs them in forked processes.
 
     Fork, not spawn: ``fn`` reaches the workers by inheritance, never by pickling, so it may
     be a closure, and the notebook's export is not re-run in each worker. Items and results
     are pickled as plain bytes, never through shared memory. Workers inherit the caller's
-    torch settings.
+    torch settings. With ``device="cuda"`` and ``workers > 1`` the parent must not have initialised
+    CUDA, because a forked child cannot use a context its parent created; this raises before forking.
     """
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
+    check_device(device)
+    if device == "cuda" and workers > 1 and torch.cuda.is_initialized():  # type: ignore[no-untyped-call]  # torch ships it untyped
+        raise RuntimeError("the parent process has initialised CUDA, so forked workers cannot use the GPU")
     if workers == 1:
         yield from map(fn, items)
         return
@@ -466,6 +554,7 @@ def run_matrix(
     *,
     on_result: Callable[[FitResult], None] | None = None,
     workers: int = 1,
+    device: str = "cpu",
 ) -> tuple[FitResult, ...]:
     """Fit every spec in order; ``inputs_for((horizon, fold_id, arm))`` runs once per consecutive run of that key.
 
@@ -474,20 +563,42 @@ def run_matrix(
     one group per task; every fit is seeded and single-threaded, so the results are
     bit-identical to ``workers=1`` and come back in spec order (see ``map_forked``). ``on_result``
     sees each result in spec order as it lands, which is where persistence (6a.2.5) hooks in.
+    ``device`` is passed to every fit; see ``fit_one`` and ``map_forked``.
     """
     groups = [list(group) for _, group in itertools.groupby(specs, key=_run_key)]
 
     def fit_group(group: list[RunSpec]) -> list[FitResult]:
         inputs = inputs_for(_run_key(group[0]))
-        return [fit_one(spec, inputs) for spec in group]
+        return [fit_one(spec, inputs, device=device) for spec in group]
 
     results: list[FitResult] = []
-    for batch in map_forked(fit_group, groups, workers):
+    for batch in map_forked(fit_group, groups, workers, device=device):
         for result in batch:
             if on_result is not None:
                 on_result(result)
             results.append(result)
     return tuple(results)
+
+
+def device_timing(results: Sequence[FitResult], device: str) -> dict[str, object]:
+    """The device fields of a run's timing record; raises unless every fit ran on ``device``.
+
+    A cuda run must also have recorded positive peak device memory in every fit. Call it after the
+    fits: reading the GPU's name initialises CUDA in this process.
+    """
+    check_device(device)
+    for result in results:
+        if result.device != device:
+            raise RuntimeError(f"a fit ran on {result.device!r}, not the requested {device!r}")
+    if device == "cpu":
+        return {"device": "cpu", "fit_gpu_hours": 0.0}
+    if not results or any(r.peak_device_bytes <= 0 for r in results):
+        raise RuntimeError("a CUDA fit recorded no peak device memory")
+    return {
+        "device": "cuda", "gpu_name": torch.cuda.get_device_name(0),
+        "peak_device_mib_max": round(max(r.peak_device_bytes for r in results) / 2**20, 1),
+        "fit_gpu_hours": round(budget_hours(1, sum(r.wall_seconds for r in results)), 2),
+    }
 
 
 @dataclass(frozen=True)
