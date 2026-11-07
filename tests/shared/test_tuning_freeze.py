@@ -16,7 +16,8 @@ import tempfile
 import unittest
 from contextlib import redirect_stdout
 
-from abacus_core.tuning import cli
+from abacus_core.experiment_contracts import ContractViolation
+from abacus_core.tuning import cli, search
 from abacus_core.tuning.freeze import (
     APPROVED_LAMBDAS,
     FALLBACK_RULE,
@@ -49,6 +50,7 @@ from abacus_core.tuning.freeze import (
 )
 from abacus_core.tuning.protocol import (
     OOS_SEEDS,
+    SUPERVISIONS,
     VALIDATION_SEEDS,
     Cell,
     SearchPlan,
@@ -58,8 +60,10 @@ from abacus_core.tuning.registry import (
     BASELINE_HEAD_ID,
     BASELINE_NEURAL_ID,
     CPI_ONLY_LOSS_WEIGHT,
+    DF_FLOORS,
     FIXED_CONSTANTS,
     FORECAST_ALL_BASE_LOSS_WEIGHT,
+    FORECAST_ALL_PROFILES,
     HEAD_PROFILES,
     NEURAL_PROFILES,
     registry_digest,
@@ -565,7 +569,7 @@ class CandidateIdDecodingTest(unittest.TestCase):
     """The two legal id forms must decode to the settings they name."""
 
     def test_an_initial_profile_and_its_composite_decode_to_the_same_settings(self) -> None:
-        initial = decode_candidate_id("I-A4-N9", supervision="cpi_only")
+        initial = decode_candidate_id("I-N9", supervision="cpi_only")
         composite = decode_candidate_id("C-A4-N9-G30", supervision="cpi_only")
         self.assertEqual(initial.settings(), composite.settings())
         self.assertEqual(initial.head.candidate_id, BASELINE_HEAD_ID)
@@ -599,9 +603,67 @@ class CandidateIdDecodingTest(unittest.TestCase):
             "C-A4-N99-G30",
             "C-A4-N9-G25",
             "I-broken",
+            "I-A4-N9",
+            "I-N9-G30",
         ):
             with self.subTest(candidate_id=candidate_id), self.assertRaises(FreezeViolation):
                 decode_candidate_id(candidate_id, supervision="cpi_only")
+
+    def test_an_initial_profile_id_names_no_head_and_no_floor(self) -> None:
+        # The staged search emits I-<profile>; I-<head>-<profile> was never a
+        # candidate id, and the refusal has to say which form is accepted.
+        with self.assertRaises(FreezeViolation) as caught:
+            decode_candidate_id("I-A4-N9", supervision="cpi_only")
+        self.assertIn("I-<profile>", str(caught.exception))
+        self.assertIn("I-N9", str(caught.exception))
+
+
+class CandidateIdAgreementTest(unittest.TestCase):
+    """The search generates the ids the freeze must accept: one grammar, one decode."""
+
+    def _registered_ids(self) -> list[tuple[str, str]]:
+        cases: list[tuple[str, str]] = []
+        for supervision in SUPERVISIONS:
+            profiles = list(NEURAL_PROFILES)
+            if supervision == "forecast_all":
+                profiles.extend(FORECAST_ALL_PROFILES)
+            for row in profiles:
+                cases.append((f"I-{row.candidate_id}", supervision))
+                for head in HEAD_PROFILES:
+                    for floor in DF_FLOORS:
+                        cases.append(
+                            (
+                                f"C-{head.candidate_id}-{row.candidate_id}-G{floor:02d}",
+                                supervision,
+                            )
+                        )
+        return cases
+
+    def test_the_search_and_the_freeze_decode_every_registered_id_identically(self) -> None:
+        cases = self._registered_ids()
+        # 2 arms x 12 N rows x (1 initial + 6 heads x 3 floors) = 456, plus
+        # forecast-all's 6 F rows x 19 = 114.
+        self.assertEqual(len(cases), 570)
+        for candidate_id, supervision in cases:
+            with self.subTest(candidate_id=candidate_id, supervision=supervision):
+                staged = search.decode_candidate_id(candidate_id, supervision)
+                frozen = decode_candidate_id(candidate_id, supervision=supervision)
+                self.assertEqual(staged.head_id, frozen.head.candidate_id)
+                self.assertEqual(staged.base_neural_id, frozen.neural.candidate_id)
+                self.assertEqual(staged.lambda_weight, frozen.lambda_weight)
+                self.assertEqual(staged.df_floor, frozen.df_floor)
+                self.assertEqual(
+                    staged.stage,
+                    "initial_profiles" if candidate_id.startswith("I-") else "cross_block",
+                )
+
+    def test_the_search_and_the_freeze_refuse_the_same_spellings(self) -> None:
+        for candidate_id in ("I-A4-N9", "I-N9-G30", "C-A4-N9", "I-N99", "C-A9-N9-G30"):
+            with self.subTest(candidate_id=candidate_id):
+                with self.assertRaises(FreezeViolation):
+                    decode_candidate_id(candidate_id, supervision="cpi_only")
+                with self.assertRaises(ContractViolation):
+                    search.decode_candidate_id(candidate_id, "cpi_only")
 
 
 class DecodedWinnerTest(unittest.TestCase):
@@ -626,22 +688,74 @@ class DecodedWinnerTest(unittest.TestCase):
         self.assertIn("selected configuration", check.reasons[0])
 
     def test_an_initial_profile_winner_naming_the_same_settings_passes(self) -> None:
-        # No id-string comparison: I-A4-N9 and C-A4-N9-G30 are one configuration.
+        # No id-string comparison: I-N9 and C-A4-N9-G30 are one configuration.
         record = synthetic_test_freeze()
         challenged = replace(
             record,
             cells=tuple(
-                with_winner(item, (("I-A4-N9", 0.001), ("C-A4-N9-G30", 0.9)))
+                with_winner(item, (("I-N9", 0.001), ("C-A4-N9-G30", 0.9)))
                 for item in record.cells
             ),
         )
         for item in challenged.cells:
-            self.assertEqual(item.selected_candidate_id, "I-A4-N9")
+            self.assertEqual(item.selected_candidate_id, "I-N9")
             self.assertNotEqual(
                 item.selected_candidate_id, item.selected.composite_id
             )
         check = check_freeze(challenged, full_context(challenged))
         self.assertTrue(check.ok, check.reasons)
+
+    def test_a_real_staged_search_winner_freezes(self) -> None:
+        """The ids ``run_staged_search`` returns are the ids the freeze must accept.
+
+        ``test_tuning_staged.UnionSelectionTest`` pins that an initial profile can
+        be the union's minimum and that the winner keeps its ``I-`` id, so a
+        freeze that only understood ``I-<head>-<profile>`` refused the search's
+        own winner.
+        """
+        record = synthetic_test_freeze()
+        cpi_cell = next(
+            item.cell for item in record.cells if item.cell.supervision == "cpi_only"
+        )
+        cpi_winner = with_winner(
+            cell_of(record, cpi_cell), (("I-N9", 0.001), ("C-A4-N9-G30", 0.9))
+        )
+        self.assertEqual(cpi_winner.selected_candidate_id, "I-N9")
+        self.assertEqual(
+            decode_candidate_id("I-N9", supervision="cpi_only").settings(),
+            cpi_winner.selected.settings(),
+        )
+        cpi_record = replace_cell(record, cpi_winner)
+        cpi_check = check_freeze(cpi_record, full_context(cpi_record))
+        self.assertTrue(cpi_check.ok, cpi_check.reasons)
+
+        forecast_cell = forecast_all_cell(record)
+        forecast_winner = with_winner(
+            cell_of(record, forecast_cell), (("I-F15", 0.001), ("C-A4-N9-G30", 0.9))
+        )
+        forecast_winner = replace(
+            forecast_winner,
+            selected=replace(forecast_winner.selected, lambda_weight=0.1),
+        )
+        self.assertEqual(forecast_winner.selected_candidate_id, "I-F15")
+        self.assertEqual(
+            decode_candidate_id("I-F15", supervision="forecast_all").settings(),
+            forecast_winner.selected.settings(),
+        )
+        forecast_record = replace_cell(record, forecast_winner)
+        forecast_check = check_freeze(forecast_record, full_context(forecast_record))
+        self.assertTrue(forecast_check.ok, forecast_check.reasons)
+
+    def test_the_old_i_head_profile_spelling_cannot_be_frozen(self) -> None:
+        record = synthetic_test_freeze()
+        item = cell_of(record, all_cells()[0])
+        challenged = with_winner(item, (("I-A4-N9", 0.001), ("C-A4-N9-G30", 0.9)))
+        tampered = replace_cell(record, challenged)
+        check = check_freeze(tampered, full_context(tampered))
+        self.assertFalse(check.ok)
+        self.assertTrue(
+            any("I-<profile>" in reason for reason in check.reasons), check.reasons
+        )
 
     def test_a_winner_at_another_df_floor_is_rejected(self) -> None:
         record = synthetic_test_freeze()

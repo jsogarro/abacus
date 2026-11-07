@@ -48,12 +48,12 @@ from numpy.typing import NDArray
 
 from ..experiment_contracts import ContractViolation
 from ..timing import FoldWindow, ValidationTrim
+from .candidate_ids import INITIAL_PROFILE_ID, profile_lambda
+from .candidate_ids import base_neural_id as base_neural_row_id
 from .registry import (
     BASELINE_HEAD_ID,
     BASELINE_NEURAL_ID,
-    CPI_ONLY_LOSS_WEIGHT,
     DF_FLOORS,
-    FORECAST_ALL_BASE_LOSS_WEIGHT,
     FORECAST_ALL_PROFILES,
     HEAD_PROFILES,
     INITIAL_DF_FLOOR,
@@ -747,45 +747,10 @@ def run_plan(
 
 #: ``H-<head>``: one A.7.1 head screened with the decoder held at zero.
 _HEAD_SCREEN_ID: Final = re.compile(r"\AH-(A[0-9]+)\Z")
-#: ``I-<profile>``: one A.11.1 initial neural profile at the retained A4 head and
-#: df floor 30, carrying the arm's lambda or the forecast-all row's own lambda.
-_INITIAL_PROFILE_ID: Final = re.compile(r"\AI-([NF][0-9]+)\Z")
 #: ``C-<head>-<profile>-G<floor>``: one complete cross-block pipeline configuration.
 _CROSS_BLOCK_ID: Final = re.compile(r"\AC-(A[0-9]+)-([NF][0-9]+)-G([0-9]+)\Z")
 
 _HEAD_IDS: Final = frozenset(row.candidate_id for row in HEAD_PROFILES)
-_NEURAL_IDS: Final = frozenset(row.candidate_id for row in NEURAL_PROFILES)
-_FORECAST_ALL_IDS: Final = frozenset(row.candidate_id for row in FORECAST_ALL_PROFILES)
-_FORECAST_ALL_LAMBDAS: Final = {
-    row.candidate_id: row.lambda_weight for row in FORECAST_ALL_PROFILES
-}
-_FORECAST_ALL_BASES: Final = {
-    row.candidate_id: row.base_neural_id for row in FORECAST_ALL_PROFILES
-}
-
-
-def _profile_lambda(profile_id: str, supervision: Supervision) -> float:
-    """The loss weight one profile row is evaluated at inside one arm.
-
-    An ``N`` row is the arm's baseline weight — lambda 0 for CPI-only, 0.2 for
-    forecast-all — because the same twelve rows are run in both arms.  An ``F``
-    row carries its own lambda and exists only in the forecast-all arm, where the
-    weight is the thing being added.
-    """
-    if profile_id in _FORECAST_ALL_IDS:
-        if supervision != "forecast_all":
-            raise ContractViolation(
-                f"forecast-all addition {profile_id!r} belongs to the forecast-all arm only"
-            )
-        return _FORECAST_ALL_LAMBDAS[profile_id]
-    if profile_id not in _NEURAL_IDS:
-        raise ContractViolation(f"{profile_id!r} is not an approved neural profile")
-    return CPI_ONLY_LOSS_WEIGHT if supervision == "cpi_only" else FORECAST_ALL_BASE_LOSS_WEIGHT
-
-
-def _base_neural_id(profile_id: str) -> str:
-    """The N row behind a profile id; an F row is an N row at another lambda."""
-    return _FORECAST_ALL_BASES.get(profile_id, profile_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -864,16 +829,16 @@ def decode_candidate_id(candidate_id: str, supervision: Supervision) -> Candidat
             lambda_weight=None,
             df_floor=None,
         )
-    initial_match = _INITIAL_PROFILE_ID.fullmatch(candidate_id)
+    initial_match = INITIAL_PROFILE_ID.fullmatch(candidate_id)
     if initial_match is not None:
-        profile_id = initial_match.group(1)
+        profile_id = initial_match.group("neural")
         return CandidateSettings(
             candidate_id=candidate_id,
             stage="initial_profiles",
             head_id=BASELINE_HEAD_ID,
             neural_id=profile_id,
-            base_neural_id=_base_neural_id(profile_id),
-            lambda_weight=_profile_lambda(profile_id, supervision),
+            base_neural_id=base_neural_row_id(profile_id),
+            lambda_weight=profile_lambda(profile_id, supervision),
             df_floor=INITIAL_DF_FLOOR,
         )
     cross_match = _CROSS_BLOCK_ID.fullmatch(candidate_id)
@@ -886,8 +851,8 @@ def decode_candidate_id(candidate_id: str, supervision: Supervision) -> Candidat
             stage="cross_block",
             head_id=head_id,
             neural_id=profile_id,
-            base_neural_id=_base_neural_id(profile_id),
-            lambda_weight=_profile_lambda(profile_id, supervision),
+            base_neural_id=base_neural_row_id(profile_id),
+            lambda_weight=profile_lambda(profile_id, supervision),
             df_floor=int(floor_text),
         )
     raise ContractViolation(

@@ -2902,6 +2902,25 @@ knows which candidate is the default, so neither can prefer it.
   by the preassigned candidate id. No one-standard-error rule, no near-tie
   tolerance, no complexity index and no default preference.
 
+### tuning/candidate_ids.py — Tasks 6a.1.1, 6a.1.3
+
+The staged candidate-id grammar and the profile-lambda rule, in one place
+because two modules decode the same ids: the staged search generates them and
+the freeze has to accept the id the search actually returned. Two literals
+drift, and a search winner the freeze cannot parse is a freeze that refuses a
+legal selection — which is what happened when the search emitted `I-N9` and the
+freeze expected `I-A4-N9`.
+
+- `INITIAL_PROFILE_ID`: `\AI-(?P<neural>[NF][0-9]+)\Z` — an initial profile is
+  `I-<profile>` (`I-N9`, `I-F15`) and never `I-<head>-<profile>`, because the
+  initial-profile stage evaluates every A.11.1 row at the baseline A4 head and
+  df floor 30, so the id chooses neither.
+- `profile_lambda(profile_id, supervision) -> float`: an `N` row runs at the
+  arm's baseline weight (0 CPI-only, 0.2 forecast-all); an `F` row carries its
+  own lambda and is refused outside the forecast-all arm.
+- `base_neural_id(profile_id) -> str`: the `N` row behind a profile id, since an
+  `F` row is an `N` row at another lambda.
+
 ### tuning/search.py — Task 6a.1.1
 
 The one execution path for the three approved records. `run_plan` reads the
@@ -2960,7 +2979,9 @@ synthetic runner and later with the real fold fit.
   `decode_candidate_id(candidate_id, supervision) -> CandidateSettings`: the id
   grammar `H-<head>`, `I-<profile>`, `C-<head>-<profile>-G<floor>`. An `N` row's
   lambda is the arm's baseline weight, an `F` row's is its own, and an `F` row
-  is refused outside the forecast-all arm. A head-screen id is not a pipeline
+  is refused outside the forecast-all arm. The `I-` and `C-` grammars and that
+  lambda rule come from `tuning.candidate_ids`, so the search and the freeze
+  cannot disagree about them. A head-screen id is not a pipeline
   configuration (`is_pipeline_configuration` is False); the other two forms are.
 - `class CandidateTrace(candidate_id, stage, loss, complete, eligible)`,
   `class StageOutcome(name, new_configurations, reused_configurations,
@@ -3171,9 +3192,12 @@ is claimed. That is why verification takes an external context.
   selection, folds, seeds, origins, mase_reference, graph, results_digest,
   evidence_digest)`: one selected cell, with the evaluated candidate union it
   was chosen from. The decoder resolves both legal id forms — a composite
-  (`C-A4-N9-G30`) and an initial profile (`I-A4-N9`) — into the same four
+  (`C-A4-N9-G30`) and an initial profile (`I-N9`) — into the same four
   settings, taking the lambda an id does not spell out from the cell's
-  supervision and the initial floor from the registry.
+  supervision and the initial floor from the registry. The initial-profile
+  grammar and that lambda rule are `tuning.candidate_ids`', not a second copy:
+  an initial profile names no head and no floor, so `I-A4-N9` is refused with a
+  message naming `I-<profile>`.
 - `class BenchmarkFreeze(benchmark_id, horizon, status, candidate_id, detail,
   results_digest)`, `class PlanIdentity(name, digest)` and `class
   FreezeRecord(freeze_id, plan, registry_digest, policy, cells, benchmarks,
@@ -3243,7 +3267,7 @@ imported inside their commands so `plan` keeps the lighter import surface.
 (18), `test_tuning_search.py` (24), `test_tuning_staged.py` (19),
 `test_tuning_registry.py` (47), `test_tuning_graph.py` (32),
 `test_tuning_providers.py` (16), `test_tuning_benchmarks.py` (48) and
-`test_tuning_freeze.py` (76) — 314 tests.
+`test_tuning_freeze.py` (81) — 319 tests.
 The search suite runs the baseline and both de-escalation records through the
 same `run_plan` and requires the fit counts the record implies rather than a
 literal; the staged suite drives `run_staged_search` with a synthetic runner and

@@ -50,6 +50,7 @@ from typing import Final, Literal, cast
 
 from ..experiment_contracts import ContractViolation
 from ..types import JSONValue, decode_json
+from .candidate_ids import INITIAL_PROFILE_ID, base_neural_id, profile_lambda
 from .protocol import (
     FIRST_TEST_FOLD_ID,
     HORIZONS,
@@ -978,9 +979,10 @@ class DecodedCandidate:
 
     A freeze must be able to say "the winner is the configuration that was
     selected" without comparing id strings, because two legal id forms name the
-    same configuration: an initial profile (``I-A4-N9``) and a composite
+    same configuration: an initial profile (``I-N9``) and a composite
     (``C-A4-N9-G30``) both mean head A4, neural row N9, lambda 0 or the
-    forecast-all base weight, and df floor 30.
+    forecast-all base weight, and df floor 30.  An initial profile names no head
+    and no floor because the initial-profile stage fixes both.
     """
 
     head: HeadProfile
@@ -1018,39 +1020,42 @@ class DecodedCandidate:
 _COMPOSITE_CANDIDATE: Final = re.compile(
     r"\AC-(?P<head>[A-Z][A-Z0-9]*[0-9])-(?P<neural>[A-Z][A-Z0-9]*[0-9])-G(?P<floor>[0-9]{2})\Z"
 )
-_INITIAL_CANDIDATE: Final = re.compile(
-    r"\AI-(?P<head>[A-Z][A-Z0-9]*[0-9])-(?P<neural>[A-Z][A-Z0-9]*[0-9])\Z"
-)
 
 
 def decode_candidate_id(candidate_id: str, *, supervision: Supervision) -> DecodedCandidate:
     """Decode a ``C-…`` or ``I-…`` candidate id into the settings it names.
 
+    The two legal forms are the composite ``C-<head>-<profile>-G<floor>`` and the
+    initial profile ``I-<profile>`` — the grammar the staged search emits and
+    ``tuning.candidate_ids`` owns.  An initial profile names no head and no
+    floor: the initial-profile stage evaluates every A.11.1 row at the baseline
+    A4 head and df floor 30, so ``I-N9`` and ``I-F15`` are candidates and
+    ``I-A4-N9`` is not.
+
     The lambda an id does not spell out comes from ``supervision``: the twelve
     A.11.1 neural rows run at the forecast-all base weight, or at the CPI-only
     weight in a CPI-only cell.  The six forecast-all additions (``F13``…``F18``)
-    name their own lambda.  An initial profile carries no floor, so it uses the
-    registered initial floor.  Anything that does not resolve to an approved row
-    is refused rather than guessed at.
+    name their own lambda and exist in the forecast-all arm only.  Anything that
+    does not resolve to an approved row is refused rather than guessed at.
     """
     if not isinstance(candidate_id, str):
         raise FreezeViolation("a candidate id must be a string")
     if supervision not in SUPERVISIONS:
         raise FreezeViolation(f"candidate supervision must be one of {SUPERVISIONS}")
     composite = _COMPOSITE_CANDIDATE.fullmatch(candidate_id)
-    initial = _INITIAL_CANDIDATE.fullmatch(candidate_id)
+    initial = INITIAL_PROFILE_ID.fullmatch(candidate_id)
     if composite is not None:
         floor = int(composite.group("floor"))
         head_id = composite.group("head")
         neural_id = composite.group("neural")
     elif initial is not None:
         floor = INITIAL_DF_FLOOR
-        head_id = initial.group("head")
+        head_id = BASELINE_HEAD_ID
         neural_id = initial.group("neural")
     else:
         raise FreezeViolation(
-            f"candidate id {candidate_id!r} is neither C-<head>-<neural>-G<floor> nor "
-            "I-<head>-<neural>"
+            f"candidate id {candidate_id!r} is neither C-<head>-<profile>-G<floor> nor "
+            "I-<profile> (an initial profile names no head and no floor: 'I-N9', 'I-F15')"
         )
     if floor not in DF_FLOORS:
         raise FreezeViolation(
@@ -1063,26 +1068,16 @@ def decode_candidate_id(candidate_id: str, *, supervision: Supervision) -> Decod
             f"candidate id {candidate_id!r} names head {head_id!r}, which is not an "
             f"approved A.7.1 row ({[row.candidate_id for row in HEAD_PROFILES]})"
         )
-    base_lambda = (
-        CPI_ONLY_LOSS_WEIGHT if supervision == "cpi_only" else FORECAST_ALL_BASE_LOSS_WEIGHT
-    )
-    neural = next((row for row in NEURAL_PROFILES if row.candidate_id == neural_id), None)
-    if neural is not None:
-        weight = base_lambda
-    else:
-        addition = next(
-            (row for row in FORECAST_ALL_PROFILES if row.candidate_id == neural_id), None
-        )
-        if addition is None:
-            raise FreezeViolation(
-                f"candidate id {candidate_id!r} names neural {neural_id!r}, which is not an "
-                f"approved A.11.1 row ({[row.candidate_id for row in NEURAL_PROFILES]} or "
-                f"{[row.candidate_id for row in FORECAST_ALL_PROFILES]})"
-            )
-        neural = next(
-            row for row in NEURAL_PROFILES if row.candidate_id == addition.base_neural_id
-        )
-        weight = addition.lambda_weight
+    try:
+        weight = profile_lambda(neural_id, supervision)
+        base_id = base_neural_id(neural_id)
+    except ContractViolation as error:
+        raise FreezeViolation(
+            f"candidate id {candidate_id!r} names neural {neural_id!r}, which is not an "
+            f"approved A.11.1 row ({[row.candidate_id for row in NEURAL_PROFILES]} or "
+            f"{[row.candidate_id for row in FORECAST_ALL_PROFILES]})"
+        ) from error
+    neural = next(row for row in NEURAL_PROFILES if row.candidate_id == base_id)
     return DecodedCandidate(head=head, neural=neural, lambda_weight=weight, df_floor=floor)
 
 
@@ -2098,7 +2093,7 @@ _SYNTHETIC_LOSSES: Final[tuple[tuple[str, float], ...]] = (
     ("C-A4-N3-G20", 0.012345),
     ("C-A4-N9-G15", 0.017891),
     ("C-A4-N9-G30", 0.010123),
-    ("I-A4-N9", 0.02),
+    ("I-N9", 0.02),
 )
 
 
