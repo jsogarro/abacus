@@ -45,6 +45,62 @@ class VastSetupGitTests(unittest.TestCase):
 
                 self.assertEqual(result.returncode, 0, result.stderr)
 
+    def _make_repository(self, directory: str, origin: str = "https://github.com/jsogarro/abacus.git") -> tuple[Path, str]:
+        repository = Path(directory)
+        git = lambda *args: subprocess.run(  # noqa: E731
+            ["git", "-C", str(repository), *args], check=True, capture_output=True, text=True
+        )
+        git("init", "--quiet")
+        git("config", "user.email", "fixture@example.test")
+        git("config", "user.name", "Fixture")
+        git("remote", "add", "origin", origin)
+        (repository / "README.md").write_text("fixture\n", encoding="utf-8")
+        git("add", "README.md")
+        git("commit", "-qm", "fixture")
+        return repository, git("rev-parse", "HEAD").stdout.strip()
+
+    def test_source_checkout_accepts_clean_matching_head(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repository, sha = self._make_repository(temporary_directory)
+
+            result = run_shell('check_source_checkout "$1" "$2"', str(repository), sha)
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_source_checkout_rejects_dirty_or_untracked_tree(self) -> None:
+        for change in ("tracked", "untracked"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary_directory:
+                repository, sha = self._make_repository(temporary_directory)
+                target = repository / ("README.md" if change == "tracked" else "new.txt")
+                target.write_text("dirty\n", encoding="utf-8")
+
+                result = run_shell('check_source_checkout "$1" "$2"', str(repository), sha)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("uncommitted or untracked changes", result.stderr)
+
+    def test_source_checkout_rejects_head_that_differs_from_source_sha(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            repository, _ = self._make_repository(temporary_directory)
+
+            result = run_shell('check_source_checkout "$1" "$2"', str(repository), "f" * 40)
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("checkout HEAD does not match source_sha", result.stderr)
+
+    def test_origin_rejects_foreign_repository(self) -> None:
+        for origin in (
+            "https://github.com/someone-else/abacus.git",
+            "https://github.com/jsogarro/abacus-fork.git",
+        ):
+            with self.subTest(origin=origin), tempfile.TemporaryDirectory() as temporary_directory:
+                repository, sha = self._make_repository(temporary_directory, origin)
+
+                result = run_shell('check_source_checkout "$1" "$2"', str(repository), sha)
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("origin is not the Abacus repository", result.stderr)
+
     def test_rerun_preserves_output_and_source_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             temporary_root = Path(temporary_directory)

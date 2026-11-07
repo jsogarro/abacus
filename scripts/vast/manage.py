@@ -7,7 +7,7 @@ import argparse
 import base64
 import binascii
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 import fcntl
 import hashlib
@@ -39,6 +39,10 @@ MAX_POLL_INTERVAL_SECONDS = 60
 MAX_INSTANCE_ID = 10**20 - 1
 DURATION_FILTER_SCALE = 10**12
 HOURLY_FILTER_SCALE = 10**8
+MAX_HOURLY_USD_CEILING = 5.0
+MAX_RUNTIME_HOURS_CEILING = 72
+MAX_TOTAL_USD_CEILING = 100.0
+SHOW_INSTANCE_ATTEMPTS = 3
 DEFAULT_LOCK_PATH = DEFAULT_STATE.with_name("vast-account.lock")
 OPENSSH_FINGERPRINT = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
 
@@ -186,6 +190,14 @@ def validate_config(config: object) -> dict[str, Any]:
         _positive_number(rental.get("max_hourly_usd"), "rental.max_hourly_usd", errors)
         _positive_number(rental.get("max_total_usd"), "rental.max_total_usd", errors)
         _positive_number(rental.get("max_runtime_hours"), "rental.max_runtime_hours", errors)
+        for field, ceiling in (
+            ("max_hourly_usd", MAX_HOURLY_USD_CEILING),
+            ("max_runtime_hours", MAX_RUNTIME_HOURS_CEILING),
+            ("max_total_usd", MAX_TOTAL_USD_CEILING),
+        ):
+            value = rental.get(field)
+            if _is_number(value) and value > ceiling:
+                errors.append(f"rental.{field} must not exceed {ceiling}")
 
     requirements = config.get("requirements")
     _check_keys(
@@ -1048,6 +1060,53 @@ def _status(instance: dict[str, Any]) -> str | None:
     return normalized
 
 
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _billing_warning(instance_id: object) -> str:
+    return (
+        f"instance {instance_id} may still be billing; run `manage.py stop` or "
+        "`manage.py destroy` to end charges"
+    )
+
+
+def _stamp_runtime(state: dict[str, Any], config: dict[str, Any], now: datetime, *, created: bool) -> None:
+    if created:
+        state["created_at"] = now.isoformat()
+    state["runtime_deadline"] = (
+        now + timedelta(hours=float(config["rental"]["max_runtime_hours"]))
+    ).isoformat()
+
+
+def _cost_visibility(state: dict[str, Any], now: datetime) -> dict[str, Any]:
+    """Elapsed hours and estimated spend from recorded state; None when unknown."""
+    elapsed = spend = None
+    try:
+        elapsed = round((now - datetime.fromisoformat(state["created_at"])).total_seconds() / 3600, 4)
+    except (KeyError, TypeError, ValueError):
+        pass
+    offer = state.get("selected_offer") or {}
+    hourly = offer.get("dph_total_usd_per_hour")
+    if elapsed is not None and _is_number(hourly):
+        spend = round(elapsed * hourly, 2)
+    warnings = []
+    try:
+        if now > datetime.fromisoformat(state["runtime_deadline"]):
+            warnings.append("runtime deadline exceeded; stop the instance")
+    except (KeyError, TypeError, ValueError):
+        pass
+    max_total = offer.get("configured_max_total_usd")
+    if spend is not None and _is_number(max_total) and spend > max_total:
+        warnings.append("estimated spend exceeds configured max_total_usd; stop the instance")
+    return {
+        "elapsed_hours": elapsed,
+        "estimated_spend_usd": spend,
+        "runtime_deadline": state.get("runtime_deadline"),
+        "warning": "; ".join(warnings) or None,
+    }
+
+
 def _wait_until_ready(
     binary: str,
     state_path: Path,
@@ -1060,26 +1119,62 @@ def _wait_until_ready(
     sleeper: Any,
     monotonic: Any,
 ) -> None:
+    try:
+        _poll_until_ready(
+            binary, state_path, state,
+            timeout_seconds=timeout_seconds,
+            poll_interval_seconds=poll_interval_seconds,
+            allow_stopped_transition=allow_stopped_transition,
+            runner=runner, sleeper=sleeper, monotonic=monotonic,
+        )
+    except KeyboardInterrupt:
+        state["status"] = "provisioning"
+        _write_state(state_path, state)
+        print(
+            f"interrupted while waiting; state retained; {_billing_warning(state.get('instance_id'))}",
+            file=sys.stderr,
+        )
+        raise
+
+
+def _poll_until_ready(
+    binary: str,
+    state_path: Path,
+    state: dict[str, Any],
+    *,
+    timeout_seconds: int,
+    poll_interval_seconds: int,
+    allow_stopped_transition: bool,
+    runner: Any,
+    sleeper: Any,
+    monotonic: Any,
+) -> None:
     instance_id = state.get("instance_id")
     if not isinstance(instance_id, int):
         raise PlanError("instance identity is not available for readiness polling")
+    warning = _billing_warning(instance_id)
     deadline = monotonic() + timeout_seconds
     last_status: str | None = None
     while True:
-        try:
-            instance = _show_instance(binary, instance_id, runner=runner)
-        except PlanError as error:
-            state["status"] = "provisioning"
-            state["last_actual_status"] = last_status
-            _write_state(state_path, state)
-            raise PlanError(
-                f"instance {instance_id} is recorded, but readiness could not be checked; state retained"
-            ) from error
+        for attempt in range(SHOW_INSTANCE_ATTEMPTS):
+            try:
+                instance = _show_instance(binary, instance_id, runner=runner)
+                break
+            except PlanError as error:
+                if attempt == SHOW_INSTANCE_ATTEMPTS - 1:
+                    state["status"] = "provisioning"
+                    state["last_actual_status"] = last_status
+                    _write_state(state_path, state)
+                    raise PlanError(
+                        f"instance {instance_id} is recorded, but readiness could not be checked; "
+                        f"state retained; {warning}"
+                    ) from error
+                sleeper(poll_interval_seconds)
         if not _known_state_resource_matches(instance, state):
             state["status"] = "readiness_failed"
             state["last_actual_status"] = None
             _write_state(state_path, state)
-            raise PlanError("instance identity does not match private lifecycle state")
+            raise PlanError(f"instance identity does not match private lifecycle state; {warning}")
         last_status = _status(instance)
         state["last_actual_status"] = last_status
         if last_status == "running":
@@ -1092,13 +1187,15 @@ def _wait_until_ready(
             state["status"] = "readiness_failed"
             _write_state(state_path, state)
             raise PlanError(
-                f"instance {instance_id} reached terminal status {last_status}; state retained for recovery"
+                f"instance {instance_id} reached terminal status {last_status}; "
+                f"state retained for recovery; {warning}"
             )
         if monotonic() >= deadline:
             state["status"] = "readiness_timeout"
             _write_state(state_path, state)
             raise PlanError(
-                f"instance {instance_id} did not become ready before the bounded timeout; state retained"
+                f"instance {instance_id} did not become ready before the bounded timeout; "
+                f"state retained; {warning}"
             )
         remaining = max(0.0, deadline - monotonic())
         sleeper(min(poll_interval_seconds, remaining))
@@ -1143,6 +1240,7 @@ def run_create(
     poll_interval_seconds: int = 10,
     sleeper: Any = time.sleep,
     monotonic: Any = time.monotonic,
+    clock: Any = _utc_now,
 ) -> dict[str, Any]:
     """Create at most one matching resource, retaining identity across uncertainty."""
     if acknowledge_manual_runtime is not True:
@@ -1176,6 +1274,7 @@ def run_create(
             poll_interval_seconds=poll_interval_seconds,
             sleeper=sleeper,
             monotonic=monotonic,
+            clock=clock,
         )
 
 
@@ -1211,6 +1310,7 @@ def _run_create_locked(
     poll_interval_seconds: int,
     sleeper: Any,
     monotonic: Any,
+    clock: Any,
 ) -> dict[str, Any]:
     _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
     state = _load_state(state_path)
@@ -1379,6 +1479,7 @@ def _run_create_locked(
         if recovered_id is not None:
             state["instance_id"] = recovered_id
             state["status"] = "provisioning"
+            _stamp_runtime(state, config, clock(), created=True)
             _write_state(state_path, state)
             _wait_until_ready(
                 binary, state_path, state,
@@ -1419,7 +1520,14 @@ def _run_create_locked(
     state["instance_id"] = created_id
     state["status"] = "provisioning"
     state["candidate_instance_ids"] = [created_id]
-    _write_state(state_path, state)
+    _stamp_runtime(state, config, clock(), created=True)
+    try:
+        _write_state(state_path, state)
+    except PlanError as error:
+        raise PlanError(
+            f"instance {created_id} (label {config['label']}) was created but its state could not "
+            f"be written; record this ID; {_billing_warning(created_id)}"
+        ) from error
     _wait_until_ready(
         binary, state_path, state,
         timeout_seconds=readiness_timeout_seconds,
@@ -1469,6 +1577,7 @@ def run_status(
     state_file: Path = DEFAULT_STATE,
     binary: str = "vastai",
     runner: Any = subprocess.run,
+    clock: Any = _utc_now,
 ) -> dict[str, Any]:
     """Report live status and rate for only the recorded instance."""
     path = _validated_state_path(state_file)
@@ -1484,6 +1593,7 @@ def run_status(
             "actual_status": _status(instance),
             "listed_hourly_usd": _num(instance, "dph_total"),
             "requirements_match": _known_state_resource_matches(instance, state),
+            "cost_visibility": _cost_visibility(state, clock()),
             "billing_note": _manual_runtime_note(),
         }
 
@@ -1500,6 +1610,7 @@ def run_start(
     poll_interval_seconds: int = 10,
     sleeper: Any = time.sleep,
     monotonic: Any = time.monotonic,
+    clock: Any = _utc_now,
 ) -> dict[str, Any]:
     """Start the recorded stopped instance after live cost checks."""
     if acknowledge_manual_runtime is not True:
@@ -1541,6 +1652,7 @@ def run_start(
                 "action": "already_running",
                 "instance_id": instance_id,
                 "actual_status": actual_status,
+                "cost_visibility": _cost_visibility(state, clock()),
                 "billing_note": _manual_runtime_note(),
             }
 
@@ -1565,6 +1677,7 @@ def run_start(
         if active_total > max_total:
             raise PlanError("current instance active-runtime estimate exceeds the configured total cap; start was not attempted")
 
+        _stamp_runtime(state, config, clock(), created=False)
         state["status"] = "start_requested"
         state["last_actual_status"] = actual_status
         _write_state(path, state)
@@ -1590,6 +1703,7 @@ def run_start(
                     "action": "start_reconciled_after_cli_error",
                     "instance_id": instance_id,
                     "actual_status": after_status,
+                    "cost_visibility": _cost_visibility(state, clock()),
                     "billing_note": _manual_runtime_note(),
                 }
             state["status"] = "start_uncertain"
@@ -1611,6 +1725,7 @@ def run_start(
             "action": "start",
             "instance_id": instance_id,
             "actual_status": state["last_actual_status"],
+            "cost_visibility": _cost_visibility(state, clock()),
             "billing_note": _manual_runtime_note(),
         }
 

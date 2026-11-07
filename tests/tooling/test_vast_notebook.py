@@ -60,6 +60,87 @@ class VastNotebookTests(unittest.TestCase):
         with self.assertRaisesRegex(MODULE.NotebookError, "exactly one"):
             MODULE.runtime_for(self.root)
 
+    def test_rejects_ports_outside_unprivileged_range(self) -> None:
+        for port in (0, 1023, 65536):
+            with self.subTest(port=port), mock.patch.object(MODULE.subprocess, "run") as run:
+                with self.assertRaisesRegex(MODULE.NotebookError, "port must be between"):
+                    MODULE.docker_command(self.root, port)
+                run.assert_not_called()
+
+    def test_rejects_shared_current_that_is_not_the_pinned_release(self) -> None:
+        other = self.root / "releases" / "other"
+        other.mkdir()
+        (other / ".abacus-source-sha").write_text(self.sha + "\n", encoding="utf-8")
+        (self.root / "shared" / "current").unlink()
+        (self.root / "shared" / "current").symlink_to(other, target_is_directory=True)
+        with self.assertRaisesRegex(MODULE.NotebookError, "not the pinned release"):
+            MODULE.runtime_for(self.root)
+
+    def test_container_drops_privileges(self) -> None:
+        with mock.patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, self.image_id + "\n", "")):
+            command = MODULE.docker_command(self.root, 8888)
+        self.assertEqual(command[command.index("--security-opt") + 1], "no-new-privileges")
+        self.assertEqual(command[command.index("--cap-drop") + 1], "ALL")
+        self.assertLess(command.index("--cap-drop"), command.index("abacus-gpu:test"))
+
+    def test_execute_command_runs_notebook_headless_into_outputs(self) -> None:
+        with mock.patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, self.image_id + "\n", "")):
+            command = MODULE.execute_command(self.root, "run-1")
+        self.assertNotIn("--publish", command)
+        self.assertEqual(command[command.index("--cap-drop") + 1], "ALL")
+        self.assertIn(f"type=bind,source={(self.root / 'releases' / self.sha).resolve()},target=/work,readonly", command)
+        tail = command[command.index("abacus-gpu:test") + 1:]
+        self.assertEqual(tail[:3], ["python", "-m", "nbconvert"])
+        self.assertIn("--execute", tail)
+        self.assertIn("--ExecutePreprocessor.allow_errors=False", tail)
+        self.assertIn("--output-dir=/outputs/run-1", tail)
+        self.assertEqual(tail[-1], "notebook/Abacus_Unified_STGNN_FINAL.ipynb")
+
+    def test_execute_rejects_unsafe_run_names(self) -> None:
+        for name in ("", "../x", "a/b", ".hidden"):
+            with self.subTest(name=name), mock.patch.object(MODULE.subprocess, "run") as run:
+                with self.assertRaisesRegex(MODULE.NotebookError, "run name"):
+                    MODULE.execute_command(self.root, name)
+                run.assert_not_called()
+
+    def test_timed_execute_writes_timing_record(self) -> None:
+        clock = iter([100.0, 165.5])
+        results = [
+            subprocess.CompletedProcess([], 0, self.image_id + "\n", ""),  # image inspect
+            subprocess.CompletedProcess([], 0, "NVIDIA GeForce RTX 5090\n", ""),  # nvidia-smi
+            subprocess.CompletedProcess([], 0, "", ""),  # notebook run
+        ]
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=results):
+            code = MODULE.timed_execute(self.root, "run-1", monotonic=lambda: next(clock))
+        self.assertEqual(code, 0)
+        record = json.loads((self.root / "outputs" / "run-1" / "timing.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["wall_seconds"], 65.5)
+        self.assertEqual(record["exit_code"], 0)
+        self.assertEqual(record["source_sha"], self.sha)
+        self.assertEqual(record["runtime_image_id"], self.image_id)
+        self.assertEqual(record["gpus"], ["NVIDIA GeForce RTX 5090"])
+
+    def test_timed_execute_records_failure_exit_code(self) -> None:
+        clock = iter([0.0, 1.0])
+        results = [
+            subprocess.CompletedProcess([], 0, self.image_id + "\n", ""),
+            subprocess.CompletedProcess([], 9, "", ""),
+            subprocess.CompletedProcess([], 3, "", ""),
+        ]
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=results):
+            code = MODULE.timed_execute(self.root, "run-2", monotonic=lambda: next(clock))
+        self.assertEqual(code, 3)
+        record = json.loads((self.root / "outputs" / "run-2" / "timing.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["exit_code"], 3)
+        self.assertEqual(record["gpus"], [])
+
+    def test_timed_execute_refuses_existing_run_directory(self) -> None:
+        (self.root / "outputs" / "run-1").mkdir()
+        with mock.patch.object(MODULE.subprocess, "run") as run:
+            with self.assertRaisesRegex(MODULE.NotebookError, "already exists"):
+                MODULE.timed_execute(self.root, "run-1")
+            run.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

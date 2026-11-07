@@ -38,15 +38,22 @@ checks succeed once a valid checkout exists, so it re-validates and rebuilds
 
 ## Vast GPU VM
 
-The Vast tooling pins the official CLI to v1.11.0. Install it in the
-operator's Python environment from the [official Vast CLI package](https://github.com/vast-ai/vast-cli),
-then check that `vastai --version` reports the configured version:
+The Vast tooling pins the [official Vast CLI](https://github.com/vast-ai/vast-cli)
+to v1.11.0. Install it with one command; it creates the ignored virtualenv
+`.venv-vast/` from the hash-locked `infra/vast/requirements-operator.lock`
+(binary wheels only), checks the installed version, and prints the export
+line to add to your shell:
 
 ```bash
-python3.12 -m pip install --user "vastai==1.11.0"
-export VASTAI_BIN="$(python3.12 -m site --user-base)/bin/vastai"
-"$VASTAI_BIN" --version
+bash scripts/vast/session.sh install
+export VASTAI_BIN="$PWD/.venv-vast/bin/vastai"
 ```
+
+The CLI is operator tooling only, so it is not in `requirements-ci.txt` or
+the project image. To change its version, edit
+`infra/vast/requirements-operator.in` and `PINNED_CLI_VERSION` in
+`scripts/vast/manage.py` together, then regenerate the lock with the `uv pip
+compile` command recorded in its header.
 
 On first setup, configure and verify the CLI account key:
 
@@ -65,9 +72,9 @@ directory is not on `PATH`.
 
 The versioned `infra/vast/instance.example.json` is the shared team default.
 It selects the recommended Ubuntu 22.04 VM template observed on 7 November
-2026, a 130 GB disk, one RTX 5090, a $1/hour offer ceiling, a four-hour
+2026, a 130 GB disk, one RTX 5090, a $1/hour offer ceiling, a six-hour
 initial session, and a $100 overall planning budget. At the hourly ceiling,
-the first active session estimates at most $4 before bandwidth or retained
+the first active session estimates at most $6 before bandwidth or retained
 storage. Offer availability and prices must be checked again before renting.
 
 Copy this shared default into the ignored, operator-specific config. Register
@@ -102,7 +109,12 @@ python3 scripts/vast/manage.py create --config infra/vast/instance.json \
 pre-action checks; they are not provider-enforced limits or an automatic stop.
 The $100 value does not cap the account balance or cumulative charges. The
 operator must stop the instance manually, monitor actual spend, and destroy it
-after preserving outputs to end retained-storage charges.
+after preserving outputs to end retained-storage charges. `status` and `start`
+report `cost_visibility`: hours since create, estimated spend at the recorded
+hourly rate (an overestimate after a stop, since stopped time is counted), and
+a warning once the runtime deadline or `max_total_usd` estimate is passed.
+Validation refuses `max_hourly_usd` above $5, `max_runtime_hours` above 72,
+and `max_total_usd` above $100 for a single run.
 
 Run setup from a clean Abacus checkout at the configured source commit on the
 VM. Transfer the ignored `infra/vast/instance.json` config to that checkout
@@ -143,13 +155,38 @@ ssh -i "$HOME/.ssh/abacus_vast_ed25519" -p <mapped-ssh-port> \
     -N -L 127.0.0.1:8888:127.0.0.1:8888 <vm-user>@<vm-host>
 ```
 
-Open the tokenized `http://127.0.0.1:8888/lab?...` URL printed by the VM
-Jupyter process in a local browser. Its kernel runs on the VM with the pinned
+**Recommended: connect local VS Code to this server.** With the tunnel open,
+open `notebook/Abacus_Unified_STGNN_FINAL.ipynb` in VS Code (Jupyter extension
+`ms-toolsai.jupyter`), choose **Select Kernel → Existing Jupyter Server**, and
+paste the tokenized `http://127.0.0.1:8888/...` URL printed on the VM. The
+notebook file stays in your local checkout, so cell edits save and commit as
+usual, while cells execute on the VM GPU. Paths inside cells resolve on the
+VM (`/work` read-only, `/outputs` writable). The kernel imports
+`src/abacus_core` and `notebook/*.py` from the staged commit, so a module edit
+takes effect only after you commit and push it, set `source_sha` to that
+commit, transfer it, and rerun `setup.sh`; a cached runtime image makes that a
+few minutes.
+
+Alternatively, open the same URL in a local browser. Its kernel runs on the VM with the pinned
 GPU runtime; the browser runs locally. Open
 `notebook/Abacus_Unified_STGNN_FINAL.ipynb` there. The staged source is
 read-only, so save experimental outputs under `/outputs` and edit committed
 notebook source in the local repository. This connection proves a remote
 kernel can start; an actual Abacus fit still needs its separate GPU-use test.
+
+To time a full headless run instead, execute every notebook cell in the same
+pinned runtime from an SSH session on the VM:
+
+```bash
+python3 scripts/vast/serve_notebook.py --root "$HOME/abacus" \
+    --execute "run-$(date -u +%Y%m%dT%H%M%SZ)"
+```
+
+The executed notebook and `timing.json` land in `$HOME/abacus/outputs/<run>/`.
+`timing.json` records the source commit, runtime image ID, GPU names,
+UTC start time, wall-clock seconds (including container start), and the exit
+code; a failing cell gives a non-zero exit code. The run name must not already
+exist. Copy the run directory off the VM before destroying the instance.
 
 The helper is operated by the VM account that built the Docker image. It is
 not a per-teammate launcher: sharing one Jupyter token would share one server

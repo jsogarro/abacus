@@ -184,7 +184,14 @@ class VastPreflightTests(unittest.TestCase):
     def _write_probe(self, value: dict[str, object]) -> None:
         self.probe_file.write_text(json.dumps(value), encoding="utf-8")
 
-    def _run(self, *, inventory: str | None = None, docker_status: str = "0") -> subprocess.CompletedProcess[str]:
+    def _run(
+        self,
+        *,
+        inventory: str | None = None,
+        docker_status: str = "0",
+        image_id: str = IMAGE_ID,
+        root: Path | None = None,
+    ) -> subprocess.CompletedProcess[str]:
         environment = os.environ.copy()
         selected_inventory = inventory or f"{GPU_NAME}, {DRIVER}"
         selected_gpu = selected_inventory.split(",", maxsplit=1)[0].strip()
@@ -194,7 +201,7 @@ class VastPreflightTests(unittest.TestCase):
                 "FAKE_GPU_INVENTORY": selected_inventory,
                 "FAKE_GPU_COMPUTE": f"{selected_gpu}, 12.0",
                 "FAKE_DOCKER_LOG": str(self.docker_log),
-                "FAKE_RUNTIME_IMAGE_ID": IMAGE_ID,
+                "FAKE_RUNTIME_IMAGE_ID": image_id,
                 "FAKE_PROBE_FILE": str(self.probe_file),
                 "FAKE_EXPECTED_MOUNT": f"source={self.release.resolve()},target=/work,readonly",
                 "FAKE_DOCKER_RUN_STATUS": docker_status,
@@ -206,7 +213,7 @@ class VastPreflightTests(unittest.TestCase):
                 "bash",
                 str(PREFLIGHT),
                 "--root",
-                str(self.root),
+                str(root or self.root),
                 "--config",
                 str(self.config_path),
             ],
@@ -322,6 +329,37 @@ class VastPreflightTests(unittest.TestCase):
         self.assertEqual(evidence["cuda_runtime"]["operation_status"], "not_run")
         calls = self.docker_log.read_text().splitlines() if self.docker_log.exists() else []
         self.assertFalse(any(call.startswith("run ") for call in calls))
+
+    def test_runtime_image_id_mismatch_fails_before_running_container(self) -> None:
+        result = self._run(image_id="sha256:" + "e" * 64)
+
+        self.assertNotEqual(result.returncode, 0)
+        _, evidence = self._evidence(result)
+        self.assertIn("runtime_image_id_mismatch", json.dumps(evidence))
+        self.assertEqual(evidence["cuda_runtime"]["status"], "not_run")
+        self.assertEqual(self.docker_log.read_text().splitlines(), ["image inspect"])
+
+    def test_invalid_private_config_is_rejected_before_any_probe(self) -> None:
+        config = json.loads(self.config_path.read_text(encoding="utf-8"))
+        config["schema_version"] = 2
+        self.config_path.write_text(json.dumps(config), encoding="utf-8")
+
+        result = self._run()
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("private instance config is invalid", result.stderr)
+        self.assertFalse(self.docker_log.exists())
+        self.assertEqual(list((self.root / "provenance").glob("gpu-preflight-*.json")), [])
+
+    def test_symlinked_data_root_is_rejected(self) -> None:
+        linked_root = self.temporary / "linked-abacus"
+        linked_root.symlink_to(self.root, target_is_directory=True)
+
+        result = self._run(root=linked_root)
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("missing or is a symbolic link", result.stderr)
+        self.assertFalse(self.docker_log.exists())
 
 
 if __name__ == "__main__":

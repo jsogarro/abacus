@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import base64
+from contextlib import redirect_stderr
+from datetime import datetime, timedelta, timezone
 import importlib.util
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -207,6 +210,34 @@ class ConfigTests(unittest.TestCase):
         config["rental"]["max_hourly_usd"] = None  # type: ignore[index]
         with self.assertRaisesRegex(vast_manage.PlanError, "max_hourly_usd"):
             vast_manage.validate_config(config)
+
+    def test_hourly_and_runtime_ceilings_are_enforced(self) -> None:
+        config = valid_config()
+        config["rental"]["max_hourly_usd"] = vast_manage.MAX_HOURLY_USD_CEILING + 0.01  # type: ignore[index]
+        with self.assertRaisesRegex(vast_manage.PlanError, "max_hourly_usd must not exceed"):
+            vast_manage.validate_config(config)
+        config = valid_config()
+        config["rental"]["max_runtime_hours"] = vast_manage.MAX_RUNTIME_HOURS_CEILING + 1  # type: ignore[index]
+        with self.assertRaisesRegex(vast_manage.PlanError, "max_runtime_hours must not exceed"):
+            vast_manage.validate_config(config)
+        config = valid_config()
+        config["rental"]["max_hourly_usd"] = vast_manage.MAX_HOURLY_USD_CEILING  # type: ignore[index]
+        config["rental"]["max_runtime_hours"] = 20  # type: ignore[index]
+        config["rental"]["max_total_usd"] = vast_manage.MAX_TOTAL_USD_CEILING  # type: ignore[index]
+        vast_manage.validate_config(config)
+
+    def test_single_run_total_is_capped_at_100_usd(self) -> None:
+        self.assertEqual(vast_manage.MAX_TOTAL_USD_CEILING, 100.0)
+        config = valid_config()
+        config["rental"]["max_total_usd"] = 100.01  # type: ignore[index]
+        with self.assertRaisesRegex(vast_manage.PlanError, "max_total_usd must not exceed"):
+            vast_manage.validate_config(config)
+
+    def test_shared_example_rental_limits_are_within_ceilings(self) -> None:
+        example = json.loads((ROOT / "infra/vast/instance.example.json").read_text())
+        with self.assertRaises(vast_manage.PlanError) as error:
+            vast_manage.validate_config(example)
+        self.assertNotIn("rental", str(error.exception))
 
     def test_invalid_gpu_and_non_vm_offer_requirements_are_rejected(self) -> None:
         config = valid_config()
@@ -1201,6 +1232,165 @@ class LifecycleTests(unittest.TestCase):
     def test_state_file_inside_git_worktree_is_rejected(self) -> None:
         with self.assertRaisesRegex(vast_manage.PlanError, "outside every Git worktree"):
             vast_manage._validated_state_path(ROOT / "private-state.json")
+
+    # --- post-create cost visibility and failure messaging ---
+
+    T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    def ready_state(self, **extra: object) -> dict[str, object]:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        state.update(extra)
+        vast_manage._write_state(self.state_file, state)
+        return state
+
+    def test_create_records_created_at_and_runtime_deadline(self) -> None:
+        self.create(
+            self.config, 912345, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0,
+        )
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["created_at"], self.T0.isoformat())
+        self.assertEqual(state["runtime_deadline"], (self.T0 + timedelta(hours=12)).isoformat())
+
+    def test_status_reports_elapsed_spend_and_no_warning_within_limits(self) -> None:
+        self.ready_state(created_at=self.T0.isoformat(),
+                         runtime_deadline=(self.T0 + timedelta(hours=12)).isoformat())
+        result = vast_manage.run_status(
+            self.config, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0 + timedelta(hours=6),
+        )
+        cost = result["cost_visibility"]
+        self.assertEqual(cost["elapsed_hours"], 6.0)
+        self.assertEqual(cost["estimated_spend_usd"], 7.5)
+        self.assertIsNone(cost["warning"])
+
+    def test_status_warns_after_deadline_and_after_total_estimate(self) -> None:
+        self.ready_state(created_at=self.T0.isoformat(),
+                         runtime_deadline=(self.T0 + timedelta(hours=12)).isoformat())
+        late = vast_manage.run_status(
+            self.config, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0 + timedelta(hours=13),
+        )
+        self.assertIn("runtime deadline", late["cost_visibility"]["warning"])
+        over = vast_manage.run_status(
+            self.config, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0 + timedelta(hours=41),
+        )
+        self.assertIn("max_total_usd", over["cost_visibility"]["warning"])
+
+    def test_status_loads_old_state_without_timestamps(self) -> None:
+        self.ready_state()
+        result = vast_manage.run_status(
+            self.config, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0,
+        )
+        self.assertIsNone(result["cost_visibility"]["elapsed_hours"])
+        self.assertIsNone(result["cost_visibility"]["estimated_spend_usd"])
+
+    def test_start_sets_fresh_deadline_and_reports_cost(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
+        state["instance_id"] = 771122
+        state["created_at"] = self.T0.isoformat()
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        now = self.T0 + timedelta(hours=2)
+        result = vast_manage.run_start(
+            self.config, acknowledge_manual_runtime=True,
+            confirm_remaining_budget_reviewed=True,
+            state_file=self.state_file, runner=cli, clock=lambda: now,
+        )
+        saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["runtime_deadline"], (now + timedelta(hours=12)).isoformat())
+        self.assertEqual(result["cost_visibility"]["elapsed_hours"], 2.0)
+
+    def test_readiness_failures_say_instance_may_still_be_billing(self) -> None:
+        cli = FakeVastCli(detail_statuses={771122: ["exited"]})
+        with self.assertRaises(vast_manage.PlanError) as error:
+            self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        message = str(error.exception)
+        self.assertIn("may still be billing", message)
+        self.assertIn("manage.py stop", message)
+        self.assertIn("manage.py destroy", message)
+
+    def test_transient_show_instance_error_is_retried(self) -> None:
+        cli = FakeVastCli()
+        failures = [2]
+
+        def runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[1:3] == ["show", "instance"] and failures[0]:
+                failures[0] -= 1
+                return subprocess.CompletedProcess(command, 1, "", "flaky")
+            return cli(command, **kwargs)
+
+        sleeps: list[float] = []
+        result = self.create(
+            self.config, 912345, state_file=self.state_file, runner=runner,
+            sleeper=sleeps.append,
+        )
+        self.assertEqual(result["action"], "created")
+        self.assertEqual(len(sleeps), 2)
+
+    def test_persistent_show_instance_error_gives_up_after_three_with_billing_warning(self) -> None:
+        cli = FakeVastCli()
+        attempts = [0]
+
+        def runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[1:3] == ["show", "instance"]:
+                attempts[0] += 1
+                return subprocess.CompletedProcess(command, 1, "", "down")
+            return cli(command, **kwargs)
+
+        with self.assertRaisesRegex(vast_manage.PlanError, "may still be billing"):
+            self.create(
+                self.config, 912345, state_file=self.state_file, runner=runner,
+                sleeper=lambda seconds: None,
+            )
+        self.assertEqual(attempts[0], 3)
+        self.assertEqual(json.loads(self.state_file.read_text())["instance_id"], 771122)
+
+    def test_keyboard_interrupt_while_polling_saves_state_and_warns(self) -> None:
+        cli = FakeVastCli()
+
+        def runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[1:3] == ["show", "instance"]:
+                raise KeyboardInterrupt
+            return cli(command, **kwargs)
+
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(KeyboardInterrupt):
+            self.create(self.config, 912345, state_file=self.state_file, runner=runner)
+        self.assertIn("771122", stderr.getvalue())
+        self.assertIn("may still be billing", stderr.getvalue())
+        self.assertEqual(json.loads(self.state_file.read_text())["instance_id"], 771122)
+
+    def test_state_write_failure_after_create_names_instance_and_label(self) -> None:
+        original = vast_manage._write_state
+
+        def failing(path: Path, state: dict[str, object]) -> None:
+            if state.get("instance_id") == 771122:
+                raise vast_manage.PlanError("private lifecycle state could not be written atomically")
+            original(path, state)
+
+        vast_manage._write_state = failing
+        self.addCleanup(setattr, vast_manage, "_write_state", original)
+        with self.assertRaises(vast_manage.PlanError) as error:
+            self.create(self.config, 912345, state_file=self.state_file, runner=FakeVastCli())
+        self.assertIn("771122", str(error.exception))
+        self.assertIn("abacus-gpu", str(error.exception))
+
+    def test_interrupt_at_create_call_leaves_creating_state_on_disk(self) -> None:
+        cli = FakeVastCli()
+
+        def runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[1:3] == ["create", "instance"]:
+                raise KeyboardInterrupt
+            return cli(command, **kwargs)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.create(self.config, 912345, state_file=self.state_file, runner=runner)
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "creating")
 
 
 if __name__ == "__main__":

@@ -32,6 +32,16 @@ def ssh_ed25519(comment: str) -> str:
     return f"ssh-ed25519 {base64.b64encode(blob).decode('ascii')} {comment}"
 
 
+def ssh_rsa(bits: int) -> str:
+    def mpint(value: int) -> bytes:
+        raw = value.to_bytes((value.bit_length() + 8) // 8, "big")
+        return len(raw).to_bytes(4, "big") + raw
+
+    algorithm = b"ssh-rsa"
+    blob = len(algorithm).to_bytes(4, "big") + algorithm + mpint(65537) + mpint((1 << (bits - 1)) | 1)
+    return f"ssh-rsa {base64.b64encode(blob).decode('ascii')} rsa-{bits}"
+
+
 OPERATOR_KEY = ssh_ed25519("operator")
 ALICE_KEY = ssh_ed25519("alice")
 ALICE_OLD_KEY = ssh_ed25519("alice-old")
@@ -96,6 +106,19 @@ class ConfigTests(unittest.TestCase):
         for key in ("-----BEGIN OPENSSH PRIVATE KEY-----", "ssh-ed25519 not-base64", "ssh-rsa " + base64.b64encode(b"x").decode()):
             with self.subTest(key=key), self.assertRaises(vast_access.AccessError):
                 vast_access.validate_public_key(key, "test key")
+
+    def test_rsa_keys_below_2048_bits_are_rejected(self) -> None:
+        with self.assertRaisesRegex(vast_access.AccessError, "2048"):
+            vast_access.validate_public_key(ssh_rsa(1024), "test key")
+        key = ssh_rsa(2048)
+        self.assertEqual(vast_access.validate_public_key(key, "test key"), " ".join(key.split()[:2]))
+
+    def test_system_accounts_are_rejected_as_members(self) -> None:
+        for name in ("root", "daemon"):
+            config = raw_config()
+            config["members"][0]["username"] = name  # type: ignore[index]
+            with self.subTest(name=name), self.assertRaisesRegex(vast_access.AccessError, "safe non-system"):
+                vast_access.validate_config(config)
 
     def test_unsafe_or_duplicate_users_and_keys_are_rejected(self) -> None:
         invalid_user = raw_config()
@@ -349,6 +372,51 @@ class SSHContractTests(unittest.TestCase):
             self.assertEqual(payload["operator"]["username"], "abacus-operator")
             self.assertIn('"applied": true', stdout.getvalue())
 
+    def test_root_ssh_user_is_rejected(self) -> None:
+        config = dict(self.config)
+        config["connection"] = {**self.config["connection"], "ssh_user": "root"}
+        with self.assertRaisesRegex(vast_access.AccessError, "non-root"):
+            vast_access.build_ssh_command(config)
+
+    def test_apply_step_gets_longer_timeout_and_partial_apply_message(self) -> None:
+        seen: list[object] = []
+
+        def timeout(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            seen.append(kwargs["timeout"])
+            raise subprocess.TimeoutExpired("ssh", kwargs["timeout"])  # type: ignore[arg-type]
+
+        self.assertGreater(vast_access.APPLY_TIMEOUT_SECONDS, vast_access.COMMAND_TIMEOUT_SECONDS)
+        with self.assertRaisesRegex(vast_access.AccessError, "partially applied.*re-run") as error:
+            vast_access.run_remote(self.config, {"mode": "apply"}, runner=timeout)
+        self.assertEqual(seen, [vast_access.APPLY_TIMEOUT_SECONDS])
+        self.assertIn("timed out", str(error.exception))
+
+        with self.assertRaises(vast_access.AccessError) as snapshot_error:
+            vast_access.run_remote(self.config, {"mode": "snapshot"}, runner=timeout)
+        self.assertEqual(seen[-1], vast_access.COMMAND_TIMEOUT_SECONDS)
+        self.assertNotIn("partially", str(snapshot_error.exception))
+
+    def test_apply_failing_to_converge_exits_with_status_2(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            config_path = Path(temporary_directory) / "team.json"
+            config_value = raw_config()
+            config_value["connection"]["identity_file"] = self.config["connection"]["identity_file"]  # type: ignore[index]
+            config_value["connection"]["known_hosts_file"] = self.config["connection"]["known_hosts_file"]  # type: ignore[index]
+            config_path.write_text(json.dumps(config_value), encoding="utf-8")
+            replies = iter(json.dumps({"schema_version": 1, "accounts": {}}) for _ in range(2))
+
+            def runner(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+                return subprocess.CompletedProcess(command, 0, next(replies), "")
+
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                status = vast_access.main(
+                    ["--config", str(config_path), "--apply", "--confirm-host", "192.0.2.10"],
+                    runner=runner,
+                )
+            self.assertEqual(status, 2)
+            self.assertIn("without satisfying", stderr.getvalue())
+
     def test_timeout_and_remote_failure_are_sanitized(self) -> None:
         def timeout(*_: object, **__: object) -> subprocess.CompletedProcess[str]:
             raise subprocess.TimeoutExpired("ssh", vast_access.COMMAND_TIMEOUT_SECONDS)
@@ -377,6 +445,55 @@ class SSHContractTests(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), {"schema_version": 1, "accounts": {}})
+
+
+class RemoteApplyTests(unittest.TestCase):
+    def namespace(self, existing: set[str]) -> dict[str, object]:
+        namespace: dict[str, object] = {}
+        exec(vast_access.REMOTE_CORE, namespace)
+        namespace["account"] = lambda name: object() if name in existing else None
+        namespace["ensure_account"] = lambda _name: None
+        namespace["set_account_enabled"] = lambda _name: None
+        namespace["disable_account"] = lambda _name: None
+        namespace["save_state"] = lambda _state, _fd: None
+        namespace["snapshot"] = lambda _state, _requested: {"schema_version": 1, "accounts": {}}
+        self.blocks: list[tuple[str, bool]] = []
+        namespace["set_block"] = lambda name, _b, _e, _keys, append_existing=False: self.blocks.append((name, append_existing))
+        return namespace
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "operator": {"username": "abacus-operator", "public_key": OPERATOR_KEY},
+            "members": [{"username": "alice", "public_key": ALICE_KEY, "enabled": True}],
+        }
+
+    def test_apply_refuses_existing_account_missing_from_ledger(self) -> None:
+        namespace = self.namespace({"alice"})
+        state = {"operator_username": "abacus-operator", "managed_members": []}
+        with self.assertRaisesRegex(ValueError, "untracked account"):
+            namespace["apply"](self.payload(), state, 0)  # type: ignore[operator]
+        self.assertEqual(self.blocks, [])
+
+    def test_apply_retains_operator_recovery_keys_and_replaces_member_keys(self) -> None:
+        namespace = self.namespace(set())
+        state: dict[str, object] = {}
+        namespace["apply"](self.payload(), state, 0)  # type: ignore[operator]
+        self.assertEqual(self.blocks, [("abacus-operator", True), ("alice", False)])
+        self.assertEqual(state["managed_members"], ["alice"])
+
+    def test_secure_home_makes_home_root_owned_without_a_writable_window(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            info = SimpleNamespace(pw_dir=temporary_directory, pw_uid=os.getuid())
+            namespace: dict[str, object] = {}
+            exec(vast_access.REMOTE_CORE, namespace)
+            manager = mock.Mock()
+            with mock.patch("os.fchown", manager.fchown), mock.patch("os.fchmod", manager.fchmod):
+                fd = namespace["secure_home"](info)  # type: ignore[operator]
+            os.close(fd)
+            self.assertEqual(
+                manager.mock_calls,
+                [mock.call.fchmod(fd, 0o555), mock.call.fchown(fd, 0, 0), mock.call.fchmod(fd, 0o755)],
+            )
 
 
 class RemoteSecurityTests(unittest.TestCase):

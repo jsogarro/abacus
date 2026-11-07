@@ -185,6 +185,27 @@ docker run --rm --mount "type=bind,source=$PWD,target=/work,readonly" -w /work \
     abacus-v5-contract-check python notebook/Abacus_Unified_STGNN_FINAL.py
 ```
 
+### Run the notebook on a GPU
+
+The team rents a Vast GPU VM through `scripts/vast/`; see
+[docs/development.md](docs/development.md#vast-gpu-vm) for renting, setup,
+costs, and teardown. The recommended workflow keeps VS Code on your own
+computer and runs the cells on the VM:
+
+1. On the VM, start Jupyter in the pinned GPU runtime:
+   `python3 scripts/vast/serve_notebook.py --root "$HOME/abacus" --port 8888`
+   and copy the `http://127.0.0.1:8888/lab?token=...` URL it prints.
+2. On your computer, open the tunnel:
+   `ssh -i ~/.ssh/abacus_vast_ed25519 -p <port> -N -L 127.0.0.1:8888:127.0.0.1:8888 <user>@<host>`.
+3. In VS Code, open the notebook, choose **Select Kernel → Existing Jupyter
+   Server**, and paste the URL.
+
+The notebook file stays local and is committed as usual. The kernel imports
+`src/abacus_core` and `notebook/*.py` from the VM's pinned commit, not your
+local edits: to run a module change on the GPU, commit and push it, then
+restage it on the VM. A headless timed run is
+`serve_notebook.py --execute <run-name>`.
+
 `notebook/_snapshot_evidence.py` is an independent evidence-validation helper
 required by the shared tests; it does not run the forecasting application.
 

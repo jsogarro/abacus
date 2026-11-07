@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Serve the staged Abacus notebook on the VM through a localhost-only port."""
+"""Serve the staged Abacus notebook on VM localhost, or run it headless and time it."""
 
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 
 SOURCE_SHA = re.compile(r"[a-fA-F0-9]{40}|[a-fA-F0-9]{64}")
@@ -54,9 +56,11 @@ def runtime_for(root: Path) -> tuple[Path, str, str]:
     return shared.resolve(), name, image_id
 
 
-def docker_command(root: Path, port: int) -> list[str]:
-    if port < 1024 or port > 65535:
-        raise NotebookError("port must be between 1024 and 65535")
+NOTEBOOK = "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
+RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+
+
+def _container_prefix(root: Path) -> tuple[list[str], str, str]:
     source, image, expected_id = runtime_for(root)
     inspected = subprocess.run(
         ["docker", "image", "inspect", "--format", "{{.Id}}", image],
@@ -64,22 +68,83 @@ def docker_command(root: Path, port: int) -> list[str]:
     )
     if inspected.returncode != 0 or inspected.stdout.strip() != expected_id:
         raise NotebookError("GPU runtime image does not match pinned provenance")
-    return [
-        "docker", "run", "--rm", "--gpus", "all", "--user", f"{os.getuid()}:{os.getgid()}",
-        "--env", "HOME=/tmp", "--publish", f"127.0.0.1:{port}:8888",
+    prefix = [
+        "docker", "run", "--rm", "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
+        "--gpus", "all", "--user", f"{os.getuid()}:{os.getgid()}", "--env", "HOME=/tmp",
         "--mount", f"type=bind,source={source},target=/work,readonly",
         "--mount", f"type=bind,source={root / 'outputs'},target=/outputs",
-        "--workdir", "/work", image, "python", "-m", "jupyterlab",
+        "--workdir", "/work",
+    ]
+    return prefix, image, expected_id
+
+
+def docker_command(root: Path, port: int) -> list[str]:
+    if port < 1024 or port > 65535:
+        raise NotebookError("port must be between 1024 and 65535")
+    prefix, image, _ = _container_prefix(root)
+    return [
+        *prefix, "--publish", f"127.0.0.1:{port}:8888", image, "python", "-m", "jupyterlab",
         "--ip=0.0.0.0", "--port=8888", "--no-browser", "--ServerApp.root_dir=/work",
     ]
+
+
+def execute_command(root: Path, run_name: str) -> list[str]:
+    if not RUN_NAME.fullmatch(run_name):
+        raise NotebookError("run name must be 1-64 letters, digits, dots, underscores, or hyphens")
+    prefix, image, _ = _container_prefix(root)
+    return [
+        *prefix, image, "python", "-m", "nbconvert", "--to", "notebook", "--execute",
+        "--ExecutePreprocessor.kernel_name=python3",
+        "--ExecutePreprocessor.startup_timeout=60",
+        "--ExecutePreprocessor.allow_errors=False",
+        f"--output-dir=/outputs/{run_name}", NOTEBOOK,
+    ]
+
+
+def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic) -> int:
+    """Run the notebook headless and write outputs/<run>/timing.json."""
+    run_dir = root / "outputs" / run_name
+    if run_dir.exists():
+        raise NotebookError(f"run directory already exists: {run_dir}")
+    command = execute_command(root, run_name)
+    source = runtime_for(root)
+    gpus = subprocess.run(
+        ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
+        check=False, capture_output=True, text=True, timeout=30,
+    )
+    run_dir.mkdir()
+    started_at = datetime.now(timezone.utc).isoformat()
+    start = monotonic()
+    exit_code = subprocess.run(command, check=False).returncode
+    wall = round(monotonic() - start, 3)
+    record = {
+        "notebook": NOTEBOOK,
+        "source_sha": source[0].name,
+        "runtime_image": source[1],
+        "runtime_image_id": source[2],
+        "gpus": [line.strip() for line in gpus.stdout.splitlines() if line.strip()] if gpus.returncode == 0 else [],
+        "started_at": started_at,
+        "wall_seconds": wall,
+        "exit_code": exit_code,
+    }
+    (run_dir / "timing.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
+    return exit_code
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.home() / "abacus")
     parser.add_argument("--port", type=int, default=8888)
+    parser.add_argument(
+        "--execute", metavar="RUN_NAME",
+        help="run the notebook headless into outputs/RUN_NAME and record timing.json",
+    )
     args = parser.parse_args()
     try:
+        if args.execute:
+            code = timed_execute(args.root.expanduser().resolve(), args.execute)
+            print(f"timing written to outputs/{args.execute}/timing.json (exit {code})", flush=True)
+            return code
         command = docker_command(args.root.expanduser().resolve(), args.port)
         print(f"JupyterLab will listen on VM localhost:{args.port}; open an SSH tunnel from your laptop.", flush=True)
         return subprocess.run(command, check=False).returncode

@@ -793,7 +793,7 @@ main() {
         fail "runtime is pinned for Linux x86_64; host architecture is $(uname -m)"
         return 1
     fi
-    if (( EUID == 0 )); then
+    if [[ "$(id -u)" == "0" ]]; then
         fail "run setup as the unprivileged operator account; it does not install host packages or drivers"
         return 1
     fi

@@ -85,6 +85,8 @@
 !/infra/vast/team.example.json
 !/infra/vast/requirements-gpu.in
 !/infra/vast/requirements-gpu.lock
+!/infra/vast/requirements-operator.in
+!/infra/vast/requirements-operator.lock
 !/resources/
 !/resources/evidence/
 !/resources/evidence/combined.excerpt.md

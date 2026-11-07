@@ -18,6 +18,9 @@ from typing import Any, Callable
 
 DEFAULT_CONFIG = Path("infra/vast/team.json")
 COMMAND_TIMEOUT_SECONDS = 30
+APPLY_TIMEOUT_SECONDS = 300
+MIN_RSA_BITS = 2048
+PARTIAL_APPLY_HINT = "; the remote may be partially applied, so re-run --apply to converge"
 USERNAME = re.compile(r"^[a-z_][a-z0-9_-]{0,31}$")
 HOSTNAME = re.compile(r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(?:\.(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?))*\.?$")
 KEY_TYPES = {
@@ -96,6 +99,8 @@ def validate_public_key(value: object, field: str) -> str:
     elif parts[0] == "ssh-rsa":
         if len(fields) != 3 or not fields[1] or not fields[2]:
             raise AccessError(f"{field} contains invalid RSA key data")
+        if int.from_bytes(fields[2], "big").bit_length() < MIN_RSA_BITS:
+            raise AccessError(f"{field} RSA key must be at least {MIN_RSA_BITS} bits")
     elif parts[0].startswith("ecdsa-"):
         curve = parts[0].split("-")[2].split("@")[0]
         point_length = {"nistp256": 65, "nistp384": 97, "nistp521": 133}.get(curve)
@@ -691,23 +696,25 @@ def run_remote(
     config: dict[str, Any], payload: dict[str, Any], *, runner: Callable[..., Any] = subprocess.run
 ) -> dict[str, Any]:
     command = build_ssh_command(config)
+    applying = payload.get("mode") == "apply"
+    hint = PARTIAL_APPLY_HINT if applying else ""
     try:
         result = runner(
             command,
             input=json.dumps(payload, sort_keys=True),
             capture_output=True,
             text=True,
-            timeout=COMMAND_TIMEOUT_SECONDS,
+            timeout=APPLY_TIMEOUT_SECONDS if applying else COMMAND_TIMEOUT_SECONDS,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as error:
-        raise AccessError("SSH access synchronization failed or timed out") from error
+        raise AccessError("SSH access synchronization failed or timed out" + hint) from error
     if result.returncode != 0:
-        raise AccessError("SSH access synchronization failed; inspect host reachability and permissions")
+        raise AccessError("SSH access synchronization failed; inspect host reachability and permissions" + hint)
     try:
         output = json.loads(result.stdout, object_pairs_hook=_reject_duplicate_keys)
     except (json.JSONDecodeError, AccessError) as error:
-        raise AccessError("remote access helper returned malformed JSON") from error
+        raise AccessError("remote access helper returned malformed JSON" + hint) from error
     if not isinstance(output, dict):
         raise AccessError("remote access helper returned an invalid result")
     output["host"] = config["connection"]["host"]

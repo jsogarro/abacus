@@ -36,7 +36,7 @@ class VastSetupTests(unittest.TestCase):
             "type": "on-demand",
             "max_hourly_usd": 1.0,
             "max_total_usd": 100.0,
-            "max_runtime_hours": 4,
+            "max_runtime_hours": 6,
         })
         self.assertEqual(config["operator_ssh_key_fingerprint"], None)
         self.assertEqual(config["source_sha"], None)
@@ -470,6 +470,91 @@ class VastSetupTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn("unexpected manifest", result.stderr)
             self.assertEqual((root / "shared" / "current").resolve(), old_release.resolve())
+
+    def _run_main_with_shims(self, *, machine: str, uid: str) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            bin_directory = Path(temporary_directory) / "bin"
+            bin_directory.mkdir()
+            for name, output in (("uname", machine), ("id", uid)):
+                shim = bin_directory / name
+                shim.write_text(f"#!/bin/sh\nprintf '%s\\n' {output!r}\n", encoding="utf-8")
+                shim.chmod(0o755)
+            environment = os.environ.copy()
+            environment["PATH"] = f"{bin_directory}:{environment['PATH']}"
+            return run_shell(
+                'resolve_private_config() { RESOLVED_CONFIG_PATH=/dev/null; RESOLVED_CONFIG_RELATIVE=x; }; '
+                'read_pinned_python_base() { printf "base\\n"; }; '
+                'check_os_release_file() { return 0; }; '
+                'main --root "$1/data"',
+                temporary_directory,
+                env=environment,
+            )
+
+    def test_main_refuses_non_x86_64_hosts(self) -> None:
+        result = self._run_main_with_shims(machine="aarch64", uid="1000")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pinned for Linux x86_64; host architecture is aarch64", result.stderr)
+
+    def test_main_refuses_to_run_as_root(self) -> None:
+        result = self._run_main_with_shims(machine="x86_64", uid="0")
+
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("run setup as the unprivileged operator account", result.stderr)
+
+    def test_existing_writable_source_snapshot_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source_sha = "a" * 40
+            release = root / "releases" / source_sha
+            release.mkdir(parents=True)
+            (release / ".abacus-source-sha").write_text(source_sha, encoding="utf-8")
+            release.chmod(0o755)
+
+            result = run_shell(
+                'stage_source_snapshot "$1" "$2" "$3"', str(root / "unused-repo"), str(root), source_sha
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("existing source snapshot is writable", result.stderr)
+
+    def test_existing_runtime_image_with_foreign_provenance_labels_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            bin_directory = root / "bin"
+            bin_directory.mkdir()
+            log_file = root / "docker-calls.txt"
+            fake_docker = bin_directory / "docker"
+            fake_docker.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> {str(log_file)!r}\n"
+                "if [ \"$1\" = image ] && [ \"$2\" = inspect ]; then\n"
+                "  printf 'someone-else|x|y\\n'; exit 0\n"
+                "fi\n"
+                "exit 2\n",
+                encoding="utf-8",
+            )
+            fake_docker.chmod(0o755)
+            environment = os.environ.copy()
+            environment["PATH"] = f"{bin_directory}:{environment['PATH']}"
+            lock = root / "requirements-gpu.lock"
+            lock.write_text("torch==2.8.0+cu128\n", encoding="utf-8")
+
+            result = run_shell(
+                'trap \'rm -rf "$BUILD_CONTEXT"\' EXIT; '
+                'build_runtime_image "$@"',
+                str(root),
+                str(lock),
+                "a" * 40,
+                "b" * 64,
+                "python:3.12.8-slim-bookworm@sha256:" + "c" * 64,
+                str(root),
+                env=environment,
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("different provenance labels", result.stderr)
+            self.assertNotIn("build ", log_file.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":
