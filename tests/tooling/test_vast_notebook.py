@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 from pathlib import Path
@@ -164,6 +165,70 @@ class VastNotebookTests(unittest.TestCase):
             with self.assertRaisesRegex(MODULE.NotebookError, "already exists"):
                 MODULE.timed_execute(self.root, "run-1")
             run.assert_not_called()
+
+    def test_containers_pin_deterministic_cuda_env(self) -> None:
+        with mock.patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, self.image_id + "\n", "")):
+            for command in (MODULE.docker_command(self.root, 8888), MODULE.execute_command(self.root, "run-1")):
+                envs = [command[i + 1] for i, part in enumerate(command) if part == "--env"]
+                self.assertIn("CUBLAS_WORKSPACE_CONFIG=:4096:8", envs)
+                self.assertIn("PYTORCH_NVML_BASED_CUDA_CHECK=1", envs)
+
+    def _timed(self, name: str, popen, run_code: int = 0, affinity=None):
+        results = [
+            subprocess.CompletedProcess([], 0, self.image_id + "\n", ""),
+            subprocess.CompletedProcess([], 0, "GPU\n", ""),
+            run_code if isinstance(run_code, BaseException) else subprocess.CompletedProcess([], run_code, "", ""),
+        ]
+        clock = iter([0.0, 1.0])
+        patches = [mock.patch.object(MODULE.subprocess, "run", side_effect=results),
+                   mock.patch.object(MODULE.subprocess, "Popen", popen)]
+        if affinity is not None:
+            patches.append(mock.patch.object(MODULE.os, "sched_getaffinity", create=True, return_value=affinity))
+        with contextlib.ExitStack() as stack:
+            for patch in patches:
+                stack.enter_context(patch)
+            try:
+                MODULE.timed_execute(self.root, name, monotonic=lambda: next(clock))
+            except BaseException:
+                if not isinstance(run_code, BaseException):
+                    raise
+        path = self.root / "outputs" / name / "timing.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def test_timed_execute_samples_gpu_and_records_stats(self) -> None:
+        sampler = mock.MagicMock()
+        created = {}
+
+        def popen(command, **kwargs):
+            created["command"] = command
+            kwargs["stdout"].write("10, 1000\n90, 4096\n50, 2048\n")
+            kwargs["stdout"].flush()
+            return sampler
+
+        record = self._timed("run-4", popen, affinity={0, 1, 2})
+        self.assertEqual(created["command"][0], "nvidia-smi")
+        self.assertIn("-lms", created["command"])
+        self.assertTrue((self.root / "outputs" / "run-4" / "nvidia-smi.csv").is_file())
+        sampler.terminate.assert_called_once()
+        sampler.wait.assert_called()
+        self.assertEqual(record["gpu_util_mean"], 50.0)
+        self.assertEqual(record["gpu_util_max"], 90)
+        self.assertEqual(record["gpu_mem_used_mib_max"], 4096)
+        self.assertEqual(record["cpu_count"], 3)
+
+    def test_timed_execute_records_missing_sampler_and_still_runs(self) -> None:
+        record = self._timed("run-5", mock.Mock(side_effect=FileNotFoundError("nvidia-smi")))
+        self.assertEqual(record["exit_code"], 0)
+        self.assertIsNone(record["gpu_util_mean"])
+        self.assertIsNone(record["gpu_util_max"])
+        self.assertIsNone(record["gpu_mem_used_mib_max"])
+        self.assertIn("nvidia-smi", record["gpu_sampler_error"])
+
+    def test_timed_execute_stops_sampler_when_run_raises(self) -> None:
+        sampler = mock.MagicMock()
+        self._timed("run-6", lambda command, **kw: sampler, run_code=OSError("docker gone"))
+        sampler.terminate.assert_called_once()
+        sampler.wait.assert_called()
 
 
 if __name__ == "__main__":

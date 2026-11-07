@@ -217,6 +217,9 @@ main() {
     local evidence_path=""
     local runtime_code=""
     local source_snapshot=""
+    local gpu_tier_status="not_run"
+    local gpu_tier_output=""
+    local evidence_runtime_status=""
 
     while (( $# > 0 )); do
         argument="$1"
@@ -396,10 +399,31 @@ PYTHON
         fi
     fi
 
+    if [[ "$runtime_status" == "passed" ]]; then
+        if [[ -d "$source_snapshot/tests/gpu" ]]; then
+            if gpu_tier_output="$(docker run --rm --pull=never --network none --gpus all \
+                --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL \
+                --env HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1 \
+                --env CUBLAS_WORKSPACE_CONFIG=:4096:8 --env PYTORCH_NVML_BASED_CUDA_CHECK=1 \
+                --mount "type=bind,source=$source_snapshot,target=/work,readonly" \
+                --workdir /work "$RUNTIME_IMAGE" python -m unittest discover -s tests/gpu -t . 2>&1)" \
+                && [[ "$gpu_tier_output" =~ Ran\ ([0-9]+)\ test ]] && (( BASH_REMATCH[1] > 0 )); then
+                gpu_tier_status="passed"
+            else
+                gpu_tier_status="failed"
+                append_failure "gpu_tests_failed"
+            fi
+        else
+            gpu_tier_status="skipped"
+        fi
+    fi
+    evidence_runtime_status="$runtime_status"
+    [[ "$gpu_tier_status" != "failed" ]] || evidence_runtime_status="failed"
+
     timestamp="$(date -u '+%Y%m%dT%H%M%SZ')"
     evidence_path="$root/provenance/gpu-preflight-${SOURCE_SHA:0:12}-${timestamp}-$$.json"
     if ! write_evidence "$evidence_path" "$host_arch" "$host_status" "$inventory" \
-        "$host_compute" "$runtime_status" "$probe_output" "$failure_text"; then
+        "$host_compute" "$evidence_runtime_status" "$probe_output" "$failure_text"; then
         fail "could not write sanitized preflight evidence"; return 1
     fi
 
@@ -413,8 +437,13 @@ PYTHON
     else
         printf 'CUDA runtime: NOT RUN (a prerequisite failed).\n'
     fi
+    case "$gpu_tier_status" in
+        passed) printf 'GPU test tier: PASS (tests/gpu ran in the pinned runtime).\n' ;;
+        failed) printf 'GPU test tier: FAIL (tests/gpu failed or ran zero tests).\n' ;;
+        skipped) printf 'GPU test tier: SKIPPED (no tests/gpu in the staged source).\n' ;;
+    esac
     printf 'Abacus fit/device use: NOT TESTED.\nSanitized evidence: %s\n' "$evidence_path"
-    if [[ "$host_status" != "passed" || "$host_arch" != "x86_64" || "$runtime_status" != "passed" ]]; then
+    if [[ "$host_status" != "passed" || "$host_arch" != "x86_64" || "$evidence_runtime_status" != "passed" ]]; then
         fail "GPU environment preflight failed; review failure_codes in the evidence file"; return 1
     fi
     printf 'GPU environment preflight passed; this does not establish Abacus fit/device support.\n'

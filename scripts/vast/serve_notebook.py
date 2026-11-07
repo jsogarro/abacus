@@ -77,6 +77,7 @@ def _container_prefix(root: Path) -> tuple[list[str], str, str]:
     prefix = [
         "docker", "run", "--rm", "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
         "--gpus", "all", "--user", f"{os.getuid()}:{os.getgid()}", "--env", "HOME=/tmp",
+        "--env", "CUBLAS_WORKSPACE_CONFIG=:4096:8", "--env", "PYTORCH_NVML_BASED_CUDA_CHECK=1",
         "--mount", f"type=bind,source={source},target=/work,readonly",
         "--mount", f"type=bind,source={root / 'outputs'},target=/outputs",
         "--workdir", "/work",
@@ -108,6 +109,32 @@ def execute_command(root: Path, run_name: str) -> list[str]:
     ]
 
 
+SAMPLER_COMMAND = [
+    "nvidia-smi", "--query-gpu=utilization.gpu,memory.used", "--format=csv,noheader,nounits", "-lms", "1000",
+]
+
+
+def sampler_stats(path: Path) -> dict[str, float | int | None]:
+    util: list[int] = []
+    memory: list[int] = []
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        lines = []
+    for line in lines:
+        try:
+            u, m = (int(part) for part in line.split(","))
+        except ValueError:
+            continue  # partial last line or an [N/A] reading
+        util.append(u)
+        memory.append(m)
+    return {
+        "gpu_util_mean": round(sum(util) / len(util), 3) if util else None,
+        "gpu_util_max": max(util) if util else None,
+        "gpu_mem_used_mib_max": max(memory) if memory else None,
+    }
+
+
 def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic) -> int:
     """Run the notebook headless and write outputs/<run>/timing.json."""
     run_dir = root / "outputs" / run_name
@@ -122,7 +149,24 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic) -> int
     run_dir.mkdir()
     started_at = datetime.now(timezone.utc).isoformat()
     start = monotonic()
-    exit_code = subprocess.run(command, check=False).returncode
+    csv_path = run_dir / "nvidia-smi.csv"
+    sampler = None
+    sampler_error = None
+    with csv_path.open("w", encoding="utf-8") as sink:
+        try:
+            sampler = subprocess.Popen(SAMPLER_COMMAND, stdout=sink, stderr=subprocess.DEVNULL)
+        except OSError as error:
+            sampler_error = f"nvidia-smi sampler did not start: {error}"
+        try:
+            exit_code = subprocess.run(command, check=False).returncode
+        finally:
+            if sampler is not None:
+                sampler.terminate()
+                try:
+                    sampler.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    sampler.kill()
+                    sampler.wait()
     wall = round(monotonic() - start, 3)
     record = {
         "notebook": NOTEBOOK,
@@ -134,6 +178,9 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic) -> int
         "started_at": started_at,
         "wall_seconds": wall,
         "exit_code": exit_code,
+        "cpu_count": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count(),
+        **sampler_stats(csv_path),
+        "gpu_sampler_error": sampler_error,
     }
     (run_dir / "timing.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return exit_code

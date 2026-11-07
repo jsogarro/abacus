@@ -169,6 +169,12 @@ class VastPreflightTests(unittest.TestCase):
             "  case \" $* \" in *' --network none '* ) ;; *) exit 92 ;; esac\n"
             "  case \" $* \" in *' --gpus all '* ) ;; *) exit 93 ;; esac\n"
             "  case \" $* \" in *\"$FAKE_EXPECTED_MOUNT\"* ) ;; *) exit 94 ;; esac\n"
+            "  case \" $* \" in *' unittest '* )\n"
+            "    case \" $* \" in *' --read-only '* ) ;; *) exit 95 ;; esac\n"
+            "    printf 'gpu-tier\\n' >> \"$FAKE_DOCKER_LOG\"\n"
+            "    printf '%s\\n' \"$FAKE_GPU_TIER_OUTPUT\" >&2\n"
+            "    exit \"${FAKE_GPU_TIER_STATUS:-0}\" ;;\n"
+            "  esac\n"
             "  printf 'run\\n' >> \"$FAKE_DOCKER_LOG\"\n"
             "  cat \"$FAKE_PROBE_FILE\"\n"
             "  exit \"${FAKE_DOCKER_RUN_STATUS:-0}\"\n"
@@ -191,6 +197,7 @@ class VastPreflightTests(unittest.TestCase):
         docker_status: str = "0",
         image_id: str = IMAGE_ID,
         root: Path | None = None,
+        gpu_tier: tuple[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         environment = os.environ.copy()
         selected_inventory = inventory or f"{GPU_NAME}, {DRIVER}"
@@ -205,6 +212,8 @@ class VastPreflightTests(unittest.TestCase):
                 "FAKE_PROBE_FILE": str(self.probe_file),
                 "FAKE_EXPECTED_MOUNT": f"source={self.release.resolve()},target=/work,readonly",
                 "FAKE_DOCKER_RUN_STATUS": docker_status,
+                "FAKE_GPU_TIER_STATUS": gpu_tier[0] if gpu_tier else "0",
+                "FAKE_GPU_TIER_OUTPUT": gpu_tier[1] if gpu_tier else "Ran 3 tests in 0.1s\n\nOK",
                 "GPU_PREFLIGHT_SECRET_SENTINEL": "never-record-this-value",
             }
         )
@@ -256,6 +265,34 @@ class VastPreflightTests(unittest.TestCase):
         self.assertEqual(docker_calls, ["image inspect", "run"])
         self.assertNotIn("vastai", "\n".join(docker_calls))
         self.assertNotIn("ssh ", "\n".join(docker_calls))
+
+    def test_gpu_tier_absent_prints_notice_and_passes(self) -> None:
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("GPU test tier: SKIPPED", result.stdout)
+        self.assertNotIn("gpu-tier", self.docker_log.read_text().splitlines())
+
+    def test_gpu_tier_runs_in_pinned_image_when_present(self) -> None:
+        (self.release / "tests" / "gpu").mkdir(parents=True)
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("GPU test tier: PASS", result.stdout)
+        self.assertEqual(self.docker_log.read_text().splitlines(), ["image inspect", "run", "gpu-tier"])
+
+    def test_gpu_tier_failure_fails_preflight(self) -> None:
+        (self.release / "tests" / "gpu").mkdir(parents=True)
+        result = self._run(gpu_tier=("1", "Ran 3 tests in 0.1s\n\nFAILED (failures=1)"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("GPU test tier: FAIL", result.stdout)
+        _, evidence = self._evidence(result)
+        self.assertEqual(evidence["readiness_status"], "failed")
+        self.assertIn("gpu_tests_failed", evidence["failure_codes"])
+
+    def test_gpu_tier_zero_tests_fails_preflight(self) -> None:
+        (self.release / "tests" / "gpu").mkdir(parents=True)
+        result = self._run(gpu_tier=("0", "Ran 0 tests in 0.0s\n\nNO TESTS RAN"))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("GPU test tier: FAIL", result.stdout)
 
     def test_embedded_cuda_probe_is_valid_python_without_running_a_gpu(self) -> None:
         extracted = subprocess.run(
