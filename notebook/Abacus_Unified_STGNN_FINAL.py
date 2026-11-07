@@ -1549,7 +1549,7 @@ for t311_fold_id, t311_asof in enumerate(FOLD_ASOF, start=1):
 
 assert_invariant_10(records)
 assert len({record["flags_digest"] for record in records}) == 1
-assert len(records) == 104 * 4
+assert len(records) == len(FOLD_ASOF) * 4
 
 first_fold = records[0]
 leading = {}
@@ -3656,7 +3656,7 @@ def t423_mase_score(forecasts, used, scale):
     return float(np.abs(labels - np.asarray(forecasts)).mean() / scale)
 
 
-t423_test_errors, t423_test_used = t423_rw_abs_errors(t423_test)
+_, t423_test_used = t423_rw_abs_errors(t423_test)
 t423_train_errors, t423_train_used = t423_rw_abs_errors(t423_train)
 assert len(t423_test_used) == len(t423_test) and len(t423_train_used) >= 90
 # (a) PR-15.1's in-sample-per-fold denominator, scored against the walk that defines it.
