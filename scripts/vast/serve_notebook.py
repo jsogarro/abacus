@@ -58,6 +58,12 @@ def runtime_for(root: Path) -> tuple[Path, str, str]:
 
 NOTEBOOK = "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+FORWARDED_PREFIX = "ABACUS_6A_"
+
+
+def forwarded_settings() -> dict[str, str]:
+    """The notebook's ABACUS_6A_* run switches; nothing else reaches the container."""
+    return {k: v for k, v in sorted(os.environ.items()) if k.startswith(FORWARDED_PREFIX)}
 
 
 def _container_prefix(root: Path) -> tuple[list[str], str, str]:
@@ -92,8 +98,9 @@ def execute_command(root: Path, run_name: str) -> list[str]:
     if not RUN_NAME.fullmatch(run_name):
         raise NotebookError("run name must be 1-64 letters, digits, dots, underscores, or hyphens")
     prefix, image, _ = _container_prefix(root)
+    settings = [arg for k, v in forwarded_settings().items() for arg in ("--env", f"{k}={v}")]
     return [
-        *prefix, image, "python", "-m", "nbconvert", "--to", "notebook", "--execute",
+        *prefix, *settings, image, "python", "-m", "nbconvert", "--to", "notebook", "--execute",
         "--ExecutePreprocessor.kernel_name=python3",
         "--ExecutePreprocessor.startup_timeout=60",
         "--ExecutePreprocessor.allow_errors=False",
@@ -122,6 +129,7 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic) -> int
         "source_sha": source[0].name,
         "runtime_image": source[1],
         "runtime_image_id": source[2],
+        "settings": forwarded_settings(),
         "gpus": [line.strip() for line in gpus.stdout.splitlines() if line.strip()] if gpus.returncode == 0 else [],
         "started_at": started_at,
         "wall_seconds": wall,

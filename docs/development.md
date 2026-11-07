@@ -182,6 +182,14 @@ python3 scripts/vast/serve_notebook.py --root "$HOME/abacus" \
     --execute "run-$(date -u +%Y%m%dT%H%M%SZ)"
 ```
 
+Only `ABACUS_6A_*` variables set in that shell reach the container, so a
+full-matrix run is, for example,
+`ABACUS_6A_FULL=1 ABACUS_6A_WORKERS=30 python3 scripts/vast/serve_notebook.py ... --execute <run>`.
+The Task 6a fit loop runs on CPU worker processes (one thread each), so its
+wall time scales with the VM's vCPUs, not its GPU; size `ABACUS_6A_WORKERS`
+a little below the vCPU count. The forwarded settings are recorded in
+`timing.json`.
+
 The executed notebook and `timing.json` land in `$HOME/abacus/outputs/<run>/`.
 `timing.json` records the source commit, runtime image ID, GPU names,
 UTC start time, wall-clock seconds (including container start), and the exit

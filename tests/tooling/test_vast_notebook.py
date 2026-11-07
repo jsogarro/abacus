@@ -96,6 +96,30 @@ class VastNotebookTests(unittest.TestCase):
         self.assertIn("--output-dir=/outputs/run-1", tail)
         self.assertEqual(tail[-1], "notebook/Abacus_Unified_STGNN_FINAL.ipynb")
 
+    def test_execute_forwards_only_abacus_6a_settings(self) -> None:
+        settings = {"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation", "FRED_API_KEY": "secret", "PATH": "/x"}
+        with mock.patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, self.image_id + "\n", "")), \
+                mock.patch.dict(MODULE.os.environ, settings, clear=True):
+            command = MODULE.execute_command(self.root, "run-1")
+        envs = [command[i + 1] for i, part in enumerate(command) if part == "--env"]
+        self.assertIn("ABACUS_6A_FULL=1", envs)
+        self.assertIn("ABACUS_6A_PERIOD=validation", envs)
+        self.assertFalse([e for e in envs if e.startswith(("FRED_API_KEY", "PATH="))])
+        self.assertLess(command.index("ABACUS_6A_FULL=1"), command.index("abacus-gpu:test"))
+
+    def test_timed_execute_records_forwarded_settings(self) -> None:
+        clock = iter([0.0, 2.0])
+        results = [
+            subprocess.CompletedProcess([], 0, self.image_id + "\n", ""),
+            subprocess.CompletedProcess([], 0, "GPU\n", ""),
+            subprocess.CompletedProcess([], 0, "", ""),
+        ]
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=results), \
+                mock.patch.dict(MODULE.os.environ, {"ABACUS_6A_FULL": "1"}, clear=True):
+            MODULE.timed_execute(self.root, "run-3", monotonic=lambda: next(clock))
+        record = json.loads((self.root / "outputs" / "run-3" / "timing.json").read_text(encoding="utf-8"))
+        self.assertEqual(record["settings"], {"ABACUS_6A_FULL": "1"})
+
     def test_execute_rejects_unsafe_run_names(self) -> None:
         for name in ("", "../x", "a/b", ".hidden"):
             with self.subTest(name=name), mock.patch.object(MODULE.subprocess, "run") as run:
