@@ -816,10 +816,18 @@ class MaseReference:
 class GraphProvenance:
     """Candidate, raw and final graph digests for the chosen floor.
 
-    Spec A.3.3 asks for one publication per floor.  The three digests are
-    recorded separately so a record cannot collapse them into a single default
-    that pretends every floor produced the same graph; ``check_freeze`` refuses
-    one final digest declared under two different floors.
+    Spec A.3.3 asks for one publication per floor, so every cell carries its own
+    block with the floor that produced it, and ``CellFreeze`` refuses a block
+    whose floor is not the selected configuration's floor.  The three digests
+    are recorded separately so a record cannot collapse them into a single
+    default that pretends every floor produced the same graph.
+
+    Identical ``final_digest`` values across two floors are *not* a defect: spec
+    A.3.3 fixes the digest to the graph rather than to the floor, so two floors
+    that both fall back to the lag-1 Spearman graph — or whose extra admitted
+    pairs do not survive BH — legitimately publish the same graph.  The same
+    horizon's two supervision arms are tuned independently and share one graph,
+    so this is reachable in a correct freeze and is therefore not refused.
     """
 
     df_floor: int
@@ -1558,7 +1566,6 @@ def _check_cell(
     item: CellFreeze,
     expected: ExpectedContext,
     reasons: list[str],
-    finals_by_floor: dict[int, set[str]],
 ) -> None:
     """Verify one cell's selected configuration, seeds, origins and evidence."""
     cell_id = item.cell.cell_id
@@ -1656,8 +1663,6 @@ def _check_cell(
             f"eligible pooled MSE, which is {reproduced!r}"
         )
 
-    finals_by_floor.setdefault(item.graph.df_floor, set()).add(item.graph.final_digest)
-
 
 def check_freeze(record: FreezeRecord, expected: ExpectedContext) -> FreezeCheck:
     """Verify ``record`` against an independently supplied approved context.
@@ -1697,20 +1702,8 @@ def check_freeze(record: FreezeRecord, expected: ExpectedContext) -> FreezeCheck
     if extra:
         reasons.append(f"the freeze records cells this plan does not tune {extra}")
 
-    finals_by_floor: dict[int, set[str]] = {}
     for item in record.cells:
-        _check_cell(item, expected, reasons, finals_by_floor)
-
-    publications: dict[str, set[int]] = {}
-    for floor, digests in finals_by_floor.items():
-        for digest in digests:
-            publications.setdefault(digest, set()).add(floor)
-    for digest, floors in publications.items():
-        if len(floors) > 1:
-            reasons.append(
-                f"final graph digest {digest} is declared for floors {sorted(floors)}; each "
-                "floor needs its own publication"
-            )
+        _check_cell(item, expected, reasons)
 
     for entry in record.benchmarks:
         if entry.benchmark_id == "bridge" and entry.status == "selected":

@@ -396,15 +396,23 @@ class IndependentVerificationTest(unittest.TestCase):
         self.assertFalse(check.ok)
         self.assertIn("df floor 20 is not in the approved floors", " ".join(check.reasons))
 
-    def test_one_final_graph_under_two_floors_is_rejected(self) -> None:
+    def test_the_same_final_graph_at_two_floors_is_accepted(self) -> None:
+        # Spec A.3.3 fixes the final-graph digest to the graph, not the floor, so
+        # two floors that both fall back (or whose extra admitted pairs do not
+        # survive BH) publish the same graph.  The two supervision arms of one
+        # horizon share one graph and are tuned independently, so they can reach
+        # different floors with identical final digests in a correct freeze.
         record = synthetic_test_freeze()
         first, second = all_cells()[0], all_cells()[1]
+        self.assertEqual(first.horizon, second.horizon)
+        self.assertNotEqual(first.supervision, second.supervision)
         source = cell_of(record, first)
-        moved = with_floor(cell_of(record, second), 20, final_digest=source.graph.final_digest)
-        tampered = replace_cell(replace_cell(record, with_floor(source, 30)), moved)
-        check = check_freeze(tampered, ExpectedContext.approved())
-        self.assertFalse(check.ok)
-        self.assertIn("each floor needs its own publication", " ".join(check.reasons))
+        shared = with_floor(cell_of(record, second), 20, final_digest=source.graph.final_digest)
+        legitimate = replace_cell(replace_cell(record, with_floor(source, 30)), shared)
+
+        check = check_freeze(legitimate, full_context(legitimate))
+        self.assertTrue(check.ok, check.reasons)
+        self.assertEqual(check.reasons, ())
 
     def test_a_head_row_whose_values_do_not_match_its_id_is_rejected(self) -> None:
         record = synthetic_test_freeze()
