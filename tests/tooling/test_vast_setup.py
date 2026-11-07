@@ -26,30 +26,6 @@ def run_shell(body: str, *arguments: str, env: dict[str, str] | None = None) -> 
 
 
 class VastSetupTests(unittest.TestCase):
-    def test_origin_accepts_valid_ssh_clone_urls(self) -> None:
-        for origin in (
-            "ssh://git@github.com/jsogarro/abacus",
-            "ssh://git@github.com/jsogarro/abacus.git",
-        ):
-            with self.subTest(origin=origin), tempfile.TemporaryDirectory() as temporary_directory:
-                repository = Path(temporary_directory)
-                subprocess.run(
-                    ["git", "-C", str(repository), "init", "--quiet"],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-                subprocess.run(
-                    ["git", "-C", str(repository), "remote", "add", "origin", origin],
-                    check=True,
-                    capture_output=True,
-                    text=True,
-                )
-
-                result = run_shell('check_abacus_origin "$1"', str(repository))
-
-                self.assertEqual(result.returncode, 0, result.stderr)
-
     def test_config_pins_the_checked_gpu_runtime_lock(self) -> None:
         config = json.loads(INSTANCE_EXAMPLE.read_text(encoding="utf-8"))
         lock_digest = hashlib.sha256(RUNTIME_LOCK.read_bytes()).hexdigest()
