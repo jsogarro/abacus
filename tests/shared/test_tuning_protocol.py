@@ -316,7 +316,7 @@ class ScoringMembershipTest(unittest.TestCase):
     """PR-3.14's whole-quarter trim, and only it, decides the scored origins."""
 
     #: horizons -> scored validation origins (the registered counts).
-    REGISTERED = {1: 117, 6: 114, 12: 108}
+    REGISTERED = {1: 117, 3: 117, 6: 114, 12: 108}
 
     def test_the_registered_counts_come_from_the_timing_trim(self) -> None:
         for horizon, expected in self.REGISTERED.items():
