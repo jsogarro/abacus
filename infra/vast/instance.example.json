@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "label": "abacus-gpu",
+  "vast_cli_version": "1.11.0",
+  "operator_ssh_key_fingerprint": null,
+  "template": {
+    "name": "Ubuntu 22.04 VM",
+    "image": "docker.io/vastai/kvm",
+    "hash": "2c18cabd8f2f0525c2ff8446f5d4e063",
+    "image_digest": null,
+    "disk_gb": 130
+  },
+  "rental": {
+    "type": "on-demand",
+    "max_hourly_usd": 1.0,
+    "max_total_usd": 100.0,
+    "max_runtime_hours": 4
+  },
+  "requirements": {
+    "gpu_name": "RTX_5090",
+    "num_gpus": 1,
+    "gpu_ram_mb": 32000,
+    "cpu_ram_mb": 64000,
+    "cpu_cores_effective": 8,
+    "vms_enabled": true,
+    "verified": true,
+    "rentable": true
+  },
+  "source_sha": null,
+  "runtime_name": "abacus-gpu-runtime",
+  "runtime_lock_sha256": "886bd720a31876503fe07a098a4bcf4d32b3fca5d9e6d0007dbeddea9d032e0c"
+}

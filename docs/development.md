@@ -36,6 +36,172 @@ not be reachable from the host. Rerunning the script is safe: the identity
 checks succeed once a valid checkout exists, so it re-validates and rebuilds
 (fast, via Docker's build cache) rather than re-cloning.
 
+## Vast GPU VM
+
+The Vast tooling pins the official CLI to v1.11.0. Install it in the
+operator's Python environment from the [official Vast CLI package](https://github.com/vast-ai/vast-cli),
+then check that `vastai --version` reports the configured version:
+
+```bash
+python3.12 -m pip install --user "vastai==1.11.0"
+export VASTAI_BIN="$(python3.12 -m site --user-base)/bin/vastai"
+"$VASTAI_BIN" --version
+```
+
+On first setup, configure and verify the CLI account key:
+
+```bash
+"$VASTAI_BIN" set api-key
+"$VASTAI_BIN" show user
+```
+
+Enter the key at the CLI prompt. Vast stores it in the operator's local CLI
+configuration; it is not stored in the Abacus instance or team config. Keep
+`VASTAI_BIN` set in the shell used for the commands below; the management
+script uses it to find the pinned CLI even when Python's user scripts
+directory is not on `PATH`.
+
+### Provision an instance
+
+The versioned `infra/vast/instance.example.json` is the shared team default.
+It selects the recommended Ubuntu 22.04 VM template observed on 7 November
+2026, a 130 GB disk, one RTX 5090, a $1/hour offer ceiling, a four-hour
+initial session, and a $100 overall planning budget. At the hourly ceiling,
+the first active session estimates at most $4 before bandwidth or retained
+storage. Offer availability and prices must be checked again before renting.
+
+Copy this shared default into the ignored, operator-specific config. Register
+your public SSH key in Vast and set its fingerprint in
+`operator_ssh_key_fingerprint`. Set `source_sha` to the full commit you will
+check out on the VM; that commit must contain these setup scripts. The commit
+cannot be baked into its own versioned config, so each operator records it in
+the ignored copy. Confirm the selected template hash and image identity at
+planning time. The template name alone does not provide an immutable image
+identity. The API key and SSH private key stay on the operator's machine.
+
+The example's 32,000 MB GPU RAM and 64,000 MB system RAM minimums represent
+nominal 32 GB VRAM and 64 GB system RAM. Vast may report usable capacity below
+32,768 MB and 65,536 MB for hardware advertised at those sizes. The plan
+checks advertised offer capacity; check the actual VM allocation after create.
+
+```bash
+cp infra/vast/instance.example.json infra/vast/instance.json
+python3 scripts/vast/manage.py validate --config infra/vast/instance.json
+python3 scripts/vast/manage.py plan --config infra/vast/instance.json
+```
+
+Review the plan's offer ID, resources, price, and runtime estimate. Only after
+reviewing the exact offer, create the instance with its ID from the plan:
+
+```bash
+python3 scripts/vast/manage.py create --config infra/vast/instance.json \
+    --offer-id <offer-id> --acknowledge-manual-runtime
+```
+
+`create` rents a paid instance. The configured runtime and total values are
+pre-action checks; they are not provider-enforced limits or an automatic stop.
+The $100 value does not cap the account balance or cumulative charges. The
+operator must stop the instance manually, monitor actual spend, and destroy it
+after preserving outputs to end retained-storage charges.
+
+Run setup from a clean Abacus checkout at the configured source commit on the
+VM. Transfer the ignored `infra/vast/instance.json` config to that checkout
+over a protected channel, then prepare and check the runtime:
+
+```bash
+bash scripts/vast/setup.sh --root "$HOME/abacus"
+bash scripts/vast/preflight.sh --root "$HOME/abacus"
+```
+
+Setup stages the source read-only and preserves `$HOME/abacus/outputs` across
+reruns. The preflight checks host GPU and driver visibility, verifies the
+runtime image against its provenance, and runs a small float32 matrix multiply
+with networking disabled and source mounted read-only. It writes sanitized
+evidence under `$HOME/abacus/provenance/gpu-preflight-*.json`, including host
+architecture, GPU name and driver, compute capability, and pinned Torch/CUDA
+versions. It does not record environment variables or credentials. A passing
+preflight confirms CUDA execution inside the runtime; it does not show that an
+Abacus fit uses the GPU. This setup has no supported Abacus training launcher,
+so do not treat preflight success as a model run or GPU timing.
+
+### Open the VM notebook from a local computer
+
+After VM setup and preflight, the operator can start JupyterLab in the pinned
+GPU runtime from an SSH session on the VM. The helper verifies the staged
+source and image provenance, mounts source read-only and `/outputs` writable,
+and publishes Jupyter only on VM localhost. Keep this SSH session open:
+
+```bash
+python3 scripts/vast/serve_notebook.py --root "$HOME/abacus" --port 8888
+```
+
+On the local Mac, use the VM host and mapped SSH port shown in the Vast
+console. The operator's private key stays local:
+
+```bash
+ssh -i "$HOME/.ssh/abacus_vast_ed25519" -p <mapped-ssh-port> \
+    -N -L 127.0.0.1:8888:127.0.0.1:8888 <vm-user>@<vm-host>
+```
+
+Open the tokenized `http://127.0.0.1:8888/lab?...` URL printed by the VM
+Jupyter process in a local browser. Its kernel runs on the VM with the pinned
+GPU runtime; the browser runs locally. Open
+`notebook/Abacus_Unified_STGNN_FINAL.ipynb` there. The staged source is
+read-only, so save experimental outputs under `/outputs` and edit committed
+notebook source in the local repository. This connection proves a remote
+kernel can start; an actual Abacus fit still needs its separate GPU-use test.
+
+The helper is operated by the VM account that built the Docker image. It is
+not a per-teammate launcher: sharing one Jupyter token would share one server
+and its output access. Team members need a separate managed runtime and output
+path before using their own notebook server.
+
+### Add or remove team keys
+
+Copy the team example to its ignored operator-specific file. Add each
+teammate's own public key; keep private keys on their owners' computers. Set
+the connection host and port, a non-root SSH account with non-interactive sudo
+access, the operator's local SSH identity and known-hosts file, and the remote
+launcher/output paths.
+
+```bash
+cp infra/vast/team.example.json infra/vast/team.json
+python3 scripts/vast/sync_access.py --config infra/vast/team.json
+```
+
+The default command reads the live host state and prints the access changes,
+member SSH commands, and configured paths. Review that output, then apply it
+by confirming the exact configured host:
+
+```bash
+python3 scripts/vast/sync_access.py --config infra/vast/team.json \
+    --apply --confirm-host <configured-host>
+```
+
+The access tool preserves the operator recovery key and unmanaged keys.
+Disabled or removed members cannot start new SSH sessions; existing sessions
+are not terminated. The tool reports `paths.launcher` and `paths.outputs`, but
+does not create those paths or provide a training launcher. Managed user
+homes are root-owned; keep writable outputs in the configured separate output
+directory.
+
+### Stop, recover, and preserve output
+
+Stop the recorded instance while retaining its disk, then confirm its status:
+
+```bash
+python3 scripts/vast/manage.py stop --config infra/vast/instance.json
+python3 scripts/vast/manage.py status --config infra/vast/instance.json
+```
+
+If a create or lifecycle operation has an uncertain result, use
+`python3 scripts/vast/manage.py reconcile --config infra/vast/instance.json`
+and inspect the account before confirming an absent resource. Stopped disks
+continue to incur storage charges until destruction. Copy results that must
+survive instance removal to durable storage and verify the copy first; destroy
+permanently removes the instance's local outputs and requires a separate
+data-loss acknowledgement.
+
 ## The Docker image
 
 `Dockerfile` is a single-stage build from `python:3.12.8-slim-bookworm`,
