@@ -6,13 +6,25 @@ seed subset, ``finalists_per_cell`` and the halving rule from the active
 single full-fidelity round and scenario 2's three-round ladder traverse the same
 statements, so a de-escalation is a record swap rather than a second code path.
 
+Two layers, one fitter
+----------------------
+``run_plan`` is the fold/seed fitter and nothing else: it fits whatever ids the
+caller passes and selects from the last round's survivors.  The DU-007 sequence
+lives *above* it in ``run_staged_search``: that orchestrator builds the head,
+initial-profile and cross-block candidate sets from the registry, screens the six
+heads once per horizon with the decoder held at zero, shares that screen across
+both supervision arms, reuses the two initial-profile fits the cross-block
+re-evaluates, and selects from the union of every complete configuration it
+evaluated rather than from the last stage.  The staged path therefore changes no
+plan digest and no fit-count arithmetic.
+
 What is deliberately absent
 ---------------------------
-No candidate table, no head screen implementation, no graph adapter and no fold
-fit.  ``plan_stage_sequence`` returns the search's stage names and retention
-rules as *data*; the approved rows that populate them arrive with the Stage 3a
-registry.  The runner is injected, so the orchestration is exercised here with a
-cheap deterministic synthetic runner and later with the real fold fit.
+No graph adapter and no fold fit.  ``plan_stage_sequence`` returns the search's
+stage names and retention rules as *data*; the approved rows that populate them
+come from the Stage 3a registry.  The runner is injected, so the orchestration is
+exercised here with a cheap deterministic synthetic runner and later with the real
+fold fit.
 
 Resume semantics
 ----------------
@@ -28,6 +40,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import re
 from typing import Final, Literal, Protocol
 
 import numpy as np
@@ -35,11 +48,24 @@ from numpy.typing import NDArray
 
 from ..experiment_contracts import ContractViolation
 from ..timing import FoldWindow, ValidationTrim
+from .registry import (
+    BASELINE_HEAD_ID,
+    BASELINE_NEURAL_ID,
+    CPI_ONLY_LOSS_WEIGHT,
+    DF_FLOORS,
+    FORECAST_ALL_BASE_LOSS_WEIGHT,
+    FORECAST_ALL_PROFILES,
+    HEAD_PROFILES,
+    INITIAL_DF_FLOOR,
+    NEURAL_PROFILES,
+    registry_digest,
+)
 from .protocol import (
     FIRST_TEST_FOLD_ID,
     VALIDATION_SEEDS,
     Cell,
     SearchPlan,
+    Supervision,
     ensure_validation_boundary,
     retained_count,
     round_fold_ids,
@@ -53,7 +79,10 @@ __all__: tuple[str, ...] = (
     "UNRESOLVED_REGISTRY_DIGEST",
     "UNRESOLVED_CODE_DIGEST",
     "ResultRecord",
+    "HeadScreenRecord",
     "FoldRunner",
+    "HeadScreenRunner",
+    "StagedRunner",
     "ResultKey",
     "ResultCache",
     "StageName",
@@ -65,6 +94,13 @@ __all__: tuple[str, ...] = (
     "CellSelection",
     "PlanRun",
     "run_plan",
+    "CandidateSettings",
+    "CandidateTrace",
+    "StageOutcome",
+    "StagedCellSelection",
+    "StagedSearchRun",
+    "decode_candidate_id",
+    "run_staged_search",
 )
 
 #: What a result key covers, so a change to the key shape is a visible schema
@@ -113,6 +149,58 @@ class ResultRecord:
             raise ContractViolation("result arrays must be one-dimensional")
 
 
+@dataclass(frozen=True, eq=False, slots=True)
+class HeadScreenRecord:
+    """One head profile's deterministic screen at one horizon.
+
+    The head screen is not a neural fit: the decoder is held at zero and the
+    screen is evaluated once per horizon, never per seed, so it costs no fold
+    fit and produces no ``ResultRecord``.  The arrays are per fold, in
+    ``fold_ids`` order, and aligned to that fold's forecast positions — the same
+    alignment ``ResultRecord`` uses — so the orchestrator can intersect them with
+    the registered scoring membership instead of trusting the runner's origin set.
+    """
+
+    horizon: int
+    head_id: str
+    fold_ids: tuple[int, ...]
+    predictions: tuple[NDArray[np.float64], ...]
+    labels: tuple[NDArray[np.float64], ...]
+    masks: tuple[NDArray[np.bool_], ...]
+    complete: bool = True
+
+    def __post_init__(self) -> None:
+        if isinstance(self.horizon, bool) or not isinstance(self.horizon, int):
+            raise ContractViolation("a head screen record must name its horizon")
+        if not isinstance(self.head_id, str) or not self.head_id.strip():
+            raise ContractViolation("a head screen record must name its head profile")
+        if not self.fold_ids:
+            raise ContractViolation("a head screen record must name the folds it covers")
+        ensure_validation_boundary(self.fold_ids)
+        if len(set(self.fold_ids)) != len(self.fold_ids):
+            raise ContractViolation("a head screen record repeats a fold id")
+        if not (len(self.fold_ids) == len(self.predictions) == len(self.labels) == len(self.masks)):
+            raise ContractViolation(
+                "a head screen record must carry one prediction, label and mask vector per fold"
+            )
+        for fold_id, prediction, label, mask in zip(
+            self.fold_ids, self.predictions, self.labels, self.masks, strict=True
+        ):
+            if prediction.shape != label.shape or prediction.shape != mask.shape:
+                raise ContractViolation(
+                    f"head screen fold {fold_id} must be origin-aligned; got "
+                    f"{prediction.shape}, {label.shape} and {mask.shape}"
+                )
+            if prediction.ndim != 1:
+                raise ContractViolation("head screen arrays must be one-dimensional")
+            if mask.dtype != np.bool_:
+                raise ContractViolation(
+                    f"head screen fold {fold_id} mask must be boolean; got dtype {mask.dtype}"
+                )
+        if not isinstance(self.complete, bool):
+            raise ContractViolation("head screen complete flag must be a bool")
+
+
 class FoldRunner(Protocol):
     """Injected fit/predict seam: one candidate, one seed, one fold subset.
 
@@ -141,6 +229,25 @@ class FoldRunner(Protocol):
     ) -> ResultRecord:
         """Fit one candidate/seed/fold combination and return its forecasts."""
         ...
+
+
+class HeadScreenRunner(Protocol):
+    """Injected deterministic head-screen seam, once per horizon and head.
+
+    ``run_head_screen`` evaluates one A.7.1 head profile with the decoder held at
+    zero: no seed ensemble and no neural fit, so a screen is a screening
+    measurement rather than a complete pipeline configuration.  It takes a
+    horizon and not a cell, which is what lets one screen serve both supervision
+    arms of that horizon.
+    """
+
+    def run_head_screen(self, horizon: int, head_id: str) -> HeadScreenRecord:
+        """Screen one head profile at ``horizon`` with the decoder identically zero."""
+        ...
+
+
+class StagedRunner(FoldRunner, HeadScreenRunner, Protocol):
+    """What ``run_staged_search`` needs: the fold fitter plus the head screen."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -626,5 +733,634 @@ def run_plan(
         plan_digest=plan.digest,
         stages=plan_stage_sequence(),
         rounds=tuple(outcomes),
+        selections=tuple(selections),
+    )
+
+
+# ---- The DU-007 staged search, above run_plan ------------------------------
+#
+# ``run_plan`` fits and pools whatever ids it is handed; it knows nothing about
+# which ids belong together, which one is the baseline, or what a cross-block is.
+# This section owns that: it builds the candidate sets from the registry, calls
+# ``run_plan`` for every fit, and selects from the union of everything evaluated
+# instead of from the last stage's survivors.
+
+#: ``H-<head>``: one A.7.1 head screened with the decoder held at zero.
+_HEAD_SCREEN_ID: Final = re.compile(r"\AH-(A[0-9]+)\Z")
+#: ``I-<profile>``: one A.11.1 initial neural profile at the retained A4 head and
+#: df floor 30, carrying the arm's lambda or the forecast-all row's own lambda.
+_INITIAL_PROFILE_ID: Final = re.compile(r"\AI-([NF][0-9]+)\Z")
+#: ``C-<head>-<profile>-G<floor>``: one complete cross-block pipeline configuration.
+_CROSS_BLOCK_ID: Final = re.compile(r"\AC-(A[0-9]+)-([NF][0-9]+)-G([0-9]+)\Z")
+
+_HEAD_IDS: Final = frozenset(row.candidate_id for row in HEAD_PROFILES)
+_NEURAL_IDS: Final = frozenset(row.candidate_id for row in NEURAL_PROFILES)
+_FORECAST_ALL_IDS: Final = frozenset(row.candidate_id for row in FORECAST_ALL_PROFILES)
+_FORECAST_ALL_LAMBDAS: Final = {
+    row.candidate_id: row.lambda_weight for row in FORECAST_ALL_PROFILES
+}
+_FORECAST_ALL_BASES: Final = {
+    row.candidate_id: row.base_neural_id for row in FORECAST_ALL_PROFILES
+}
+
+
+def _profile_lambda(profile_id: str, supervision: Supervision) -> float:
+    """The loss weight one profile row is evaluated at inside one arm.
+
+    An ``N`` row is the arm's baseline weight — lambda 0 for CPI-only, 0.2 for
+    forecast-all — because the same twelve rows are run in both arms.  An ``F``
+    row carries its own lambda and exists only in the forecast-all arm, where the
+    weight is the thing being added.
+    """
+    if profile_id in _FORECAST_ALL_IDS:
+        if supervision != "forecast_all":
+            raise ContractViolation(
+                f"forecast-all addition {profile_id!r} belongs to the forecast-all arm only"
+            )
+        return _FORECAST_ALL_LAMBDAS[profile_id]
+    if profile_id not in _NEURAL_IDS:
+        raise ContractViolation(f"{profile_id!r} is not an approved neural profile")
+    return CPI_ONLY_LOSS_WEIGHT if supervision == "cpi_only" else FORECAST_ALL_BASE_LOSS_WEIGHT
+
+
+def _base_neural_id(profile_id: str) -> str:
+    """The N row behind a profile id; an F row is an N row at another lambda."""
+    return _FORECAST_ALL_BASES.get(profile_id, profile_id)
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateSettings:
+    """What one staged candidate id decodes to.
+
+    A ``head_screen`` id names a screening measurement, so its neural profile and
+    df floor are ``None`` and ``is_pipeline_configuration`` is False: the screen
+    chooses which heads continue, it is not itself a tunable configuration.  An
+    ``initial_profiles`` or ``cross_block`` id names the complete pipeline the
+    registry defines.
+    """
+
+    candidate_id: str
+    stage: StageName
+    head_id: str
+    neural_id: str | None
+    base_neural_id: str | None
+    lambda_weight: float | None
+    df_floor: int | None
+
+    def __post_init__(self) -> None:
+        if self.stage not in ("head_screen", "initial_profiles", "cross_block"):
+            raise ContractViolation(f"unknown stage {self.stage!r} for {self.candidate_id!r}")
+        if self.head_id not in _HEAD_IDS:
+            raise ContractViolation(f"{self.head_id!r} is not an approved head profile")
+        if self.stage == "head_screen":
+            if self.neural_id is not None or self.df_floor is not None:
+                raise ContractViolation("a head screen names no neural profile and no df floor")
+        elif self.neural_id is None or self.df_floor is None or self.lambda_weight is None:
+            raise ContractViolation(
+                f"{self.candidate_id!r} must decode to a neural profile, a lambda and a df floor"
+            )
+        if self.df_floor is not None and self.df_floor not in DF_FLOORS:
+            raise ContractViolation(f"df floor {self.df_floor} is not one of {DF_FLOORS}")
+
+    @property
+    def is_pipeline_configuration(self) -> bool:
+        """True when this id names a complete head + neural profile + df floor."""
+        return self.neural_id is not None and self.df_floor is not None
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "candidate_id": self.candidate_id,
+            "stage": self.stage,
+            "head_id": self.head_id,
+            "neural_id": self.neural_id,
+            "base_neural_id": self.base_neural_id,
+            "lambda": self.lambda_weight,
+            "df_floor": self.df_floor,
+            "pipeline_configuration": self.is_pipeline_configuration,
+        }
+
+
+def decode_candidate_id(candidate_id: str, supervision: Supervision) -> CandidateSettings:
+    """Decode one staged candidate id into the settings it names.
+
+    The id is the only thing a runner receives, so decoding is a pure function of
+    the id plus the arm: an ``N`` row's lambda is the arm's baseline weight, an
+    ``F`` row's lambda is its own.  An id that does not parse, or that names an
+    unapproved row, is refused rather than guessed at.
+    """
+    if not isinstance(candidate_id, str) or not candidate_id.strip():
+        raise ContractViolation("a staged candidate id must be a nonempty string")
+    head_match = _HEAD_SCREEN_ID.fullmatch(candidate_id)
+    if head_match is not None:
+        head_id = head_match.group(1)
+        if head_id not in _HEAD_IDS:
+            raise ContractViolation(f"{head_id!r} is not an approved head profile")
+        return CandidateSettings(
+            candidate_id=candidate_id,
+            stage="head_screen",
+            head_id=head_id,
+            neural_id=None,
+            base_neural_id=None,
+            lambda_weight=None,
+            df_floor=None,
+        )
+    initial_match = _INITIAL_PROFILE_ID.fullmatch(candidate_id)
+    if initial_match is not None:
+        profile_id = initial_match.group(1)
+        return CandidateSettings(
+            candidate_id=candidate_id,
+            stage="initial_profiles",
+            head_id=BASELINE_HEAD_ID,
+            neural_id=profile_id,
+            base_neural_id=_base_neural_id(profile_id),
+            lambda_weight=_profile_lambda(profile_id, supervision),
+            df_floor=INITIAL_DF_FLOOR,
+        )
+    cross_match = _CROSS_BLOCK_ID.fullmatch(candidate_id)
+    if cross_match is not None:
+        head_id, profile_id, floor_text = cross_match.groups()
+        if head_id not in _HEAD_IDS:
+            raise ContractViolation(f"{head_id!r} is not an approved head profile")
+        return CandidateSettings(
+            candidate_id=candidate_id,
+            stage="cross_block",
+            head_id=head_id,
+            neural_id=profile_id,
+            base_neural_id=_base_neural_id(profile_id),
+            lambda_weight=_profile_lambda(profile_id, supervision),
+            df_floor=int(floor_text),
+        )
+    raise ContractViolation(
+        f"{candidate_id!r} is not a staged candidate id "
+        "(expected H-<head>, I-<profile> or C-<head>-<profile>-G<floor>)"
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class CandidateTrace:
+    """One evaluated candidate: its loss, its completeness and where it came from."""
+
+    candidate_id: str
+    stage: StageName
+    loss: float
+    complete: bool
+    eligible: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "candidate_id": self.candidate_id,
+            "stage": self.stage,
+            "loss": self.loss,
+            "complete": self.complete,
+            "eligible": self.eligible,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StageOutcome:
+    """What one stage did: configurations, fits and what it retained.
+
+    ``new_fits`` and ``reused_fits`` are the fold/seed counts ``run_plan`` itself
+    reported, so the head screen's zero and the cross-block's ten-per-cell are
+    observable rather than asserted.
+    """
+
+    name: StageName
+    new_configurations: tuple[tuple[Cell, int], ...]
+    reused_configurations: tuple[tuple[Cell, int], ...]
+    new_fits: int
+    reused_fits: int
+    retained: tuple[tuple[Cell, tuple[str, ...]], ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "name": self.name,
+            "new_configurations": {
+                cell.cell_id: count for cell, count in self.new_configurations
+            },
+            "reused_configurations": {
+                cell.cell_id: count for cell, count in self.reused_configurations
+            },
+            "new_fits": self.new_fits,
+            "reused_fits": self.reused_fits,
+            "retained": {cell.cell_id: list(ids) for cell, ids in self.retained},
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StagedCellSelection:
+    """One cell's staged outcome: its winner, its decoded settings and every candidate."""
+
+    cell: Cell
+    candidate_id: str
+    settings: CandidateSettings
+    loss: float
+    retained_heads: tuple[str, ...]
+    retained_profiles: tuple[str, ...]
+    trace: tuple[CandidateTrace, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "cell_id": self.cell.cell_id,
+            "candidate_id": self.candidate_id,
+            "settings": self.settings.to_dict(),
+            "loss": self.loss,
+            "retained_heads": list(self.retained_heads),
+            "retained_profiles": list(self.retained_profiles),
+            "trace": [item.to_dict() for item in self.trace],
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class StagedSearchRun:
+    """The whole staged run, small enough to print and to assert on."""
+
+    plan_digest: str
+    registry_digest: str
+    stages: tuple[StageSpec, ...]
+    head_screen_evaluations: int
+    stage_outcomes: tuple[StageOutcome, ...]
+    selections: tuple[StagedCellSelection, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "plan_digest": self.plan_digest,
+            "registry_digest": self.registry_digest,
+            "stages": [stage.to_dict() for stage in self.stages],
+            "head_screen_evaluations": self.head_screen_evaluations,
+            "stage_outcomes": [outcome.to_dict() for outcome in self.stage_outcomes],
+            "selections": [selection.to_dict() for selection in self.selections],
+        }
+
+
+class _RecordingRunner:
+    """Pass-through wrapper that keeps every ``ResultRecord`` a stage produced.
+
+    ``run_plan`` owns the fitting and the reuse; the orchestrator needs each
+    candidate's pooled loss, so it reads back the records the fitter was given
+    instead of fitting anything itself.
+    """
+
+    def __init__(self, runner: FoldRunner) -> None:
+        self._runner = runner
+        self.records: dict[tuple[Cell, str, int, int], ResultRecord] = {}
+
+    def fold_windows(self, horizon: int) -> tuple[FoldWindow, ...]:
+        return tuple(self._runner.fold_windows(horizon))
+
+    def run(
+        self,
+        cell: Cell,
+        config_id: str,
+        seed: int,
+        folds: tuple[int, ...],
+    ) -> ResultRecord:
+        record = self._runner.run(cell, config_id, seed, folds)
+        for fold_id in folds:
+            self.records[(cell, config_id, seed, fold_id)] = record
+        return record
+
+
+def _retain_baseline_plus_best(
+    evaluations: Mapping[str, Evaluation],
+    baseline_id: str,
+    keep: int,
+) -> tuple[str, ...]:
+    """The baseline id plus the lowest-MSE others, with the baseline first.
+
+    The baseline is retained before any loss is looked at, so a cheaper competitor
+    cannot displace it (spec A.7.1, A.11.1).  Ordering the rest by
+    ``(incomplete, loss, id)`` keeps the retention deterministic.
+    """
+    if baseline_id not in evaluations:
+        raise ContractViolation(f"the retention baseline {baseline_id!r} was never evaluated")
+    ordered = sorted(
+        evaluations.values(),
+        key=lambda item: (0 if item.complete else 1, item.loss, item.candidate_id),
+    )
+    retained: list[str] = [baseline_id]
+    for item in ordered:
+        if len(retained) >= keep:
+            break
+        if item.candidate_id != baseline_id:
+            retained.append(item.candidate_id)
+    return tuple(retained)
+
+
+def _score_head_screen(
+    record: HeadScreenRecord,
+    horizon: int,
+    masks: Mapping[int, tuple[bool, ...]],
+) -> Evaluation:
+    """Pool one head screen over the registered scoring membership at ``horizon``.
+
+    The same ``pooled_ensemble_mse`` estimator is applied, with the screen's one
+    deterministic forecast as a single-seed "ensemble": the screen is not a second
+    metric, and it scores exactly the origins the pipeline candidates score.
+    """
+    candidate_id = f"H-{record.head_id}"
+    if record.horizon != horizon:
+        raise ContractViolation(
+            f"the runner screened h={record.horizon}, the orchestrator asked for h={horizon}"
+        )
+    if not record.complete:
+        return Evaluation(candidate_id=candidate_id, loss=math.inf, complete=False)
+    predictions: list[NDArray[np.float64]] = []
+    labels: list[NDArray[np.float64]] = []
+    scored: list[NDArray[np.bool_]] = []
+    for fold_id, prediction, label, mask in zip(
+        record.fold_ids, record.predictions, record.labels, record.masks, strict=True
+    ):
+        allowed = masks.get(fold_id)
+        if allowed is None:
+            continue
+        if mask.shape[0] != len(allowed):
+            raise ContractViolation(
+                f"head screen fold {fold_id} has {mask.shape[0]} origins but the scoring "
+                f"membership names {len(allowed)}"
+            )
+        predictions.append(prediction)
+        labels.append(label)
+        scored.append(mask & np.asarray(allowed, dtype=np.bool_))
+    if not predictions:
+        raise ContractViolation(f"the head screen at h={horizon} covers no scored fold")
+    loss = pooled_ensemble_mse(
+        {0: np.concatenate(predictions)},
+        np.concatenate(labels),
+        np.concatenate(scored),
+        expected_seeds=(0,),
+    )
+    return Evaluation(candidate_id=candidate_id, loss=loss, complete=True)
+
+
+def _pool_candidate(
+    records: Mapping[tuple[Cell, str, int, int], ResultRecord],
+    cell: Cell,
+    config_id: str,
+    seeds: tuple[int, ...],
+    folds: tuple[int, ...],
+    membership: Mapping[int, tuple[bool, ...]],
+) -> Evaluation:
+    """Pool one candidate's recorded fits for this cell and fidelity round."""
+    wanted = set(folds)
+    selected = [
+        record
+        for (record_cell, record_config, _seed, fold_id), record in records.items()
+        if record_cell == cell and record_config == config_id and fold_id in wanted
+    ]
+    complete = bool(selected) and all(record.complete for record in selected)
+    return _evaluate(selected, config_id, seeds, complete, membership=membership)
+
+
+def _initial_profile_ids(supervision: Supervision) -> tuple[str, ...]:
+    """The initial neural profiles one arm evaluates at the retained A4 and floor 30.
+
+    Twelve ``N`` rows in both arms; forecast-all adds the six ``F`` rows at their
+    own lambdas, which is the 12 + 6 = 18 of spec A.11.1.
+    """
+    ids = [f"I-{row.candidate_id}" for row in NEURAL_PROFILES]
+    if supervision == "forecast_all":
+        ids.extend(f"I-{row.candidate_id}" for row in FORECAST_ALL_PROFILES)
+    return tuple(ids)
+
+
+def run_staged_search(
+    plan: SearchPlan,
+    runner: StagedRunner,
+    *,
+    require_active: bool = True,
+    cross_block: Sequence[Sequence[str]] | None = None,
+) -> StagedSearchRun:
+    """Execute the DU-007 staged search for every cell of ``plan``.
+
+    Per cell the sequence is: screen the six A.7.1 heads once per horizon with the
+    decoder at zero and share that screen across both arms; evaluate the arm's
+    initial neural profiles at the retained A4 and df floor 30 and retain N9 plus
+    the best other; run the 2 x 2 x 3 cross-block, reusing the two fits the
+    profile stage already produced; then select the minimum pooled ensemble MSE
+    over the union of every complete configuration evaluated in the cell, with
+    exact ties broken by the lowest candidate id.
+
+    The two reused cross-block combinations are the A4 / df-floor-30 points the
+    profile stage already fitted, so they enter the union under their
+    ``I-<profile>`` ids and the cross-block contributes its ten new ids.  One fit
+    is therefore never two candidates, and the union is a union of
+    *configurations* rather than of id spellings.
+
+    ``run_plan`` does every fold/seed fit and reports every fit count, so this
+    function changes no plan digest and no budget arithmetic.  ``cross_block``
+    exists only to be refused: the orchestrator builds the cross-block from the
+    registry and the retained sets, because a caller-supplied list could name
+    initial profiles that were never evaluated at the reused combinations.
+
+    A head-screen row is recorded in the trace and scored with the same estimator,
+    but it is not a complete pipeline configuration — no neural profile and no df
+    floor — so it is ineligible for selection.
+    """
+    if cross_block is not None:
+        raise ContractViolation(
+            "run_staged_search builds the cross-block itself from the registry and the "
+            "retained sets; a caller-supplied cross-block list is refused"
+        )
+    if require_active:
+        plan.require_active()
+    else:
+        plan.validate()
+    stages = plan_stage_sequence()
+    head_stage, profile_stage, _ = stages
+    geometry = _scoring_geometry(plan, runner)
+    scoring = {
+        horizon: scoring_fold_masks(membership, windows)
+        for horizon, (windows, membership) in geometry.items()
+    }
+    horizons = tuple(sorted({cell.horizon for cell in plan.cells}))
+    seeds = plan.rounds[-1].seeds
+    folds = round_fold_ids(plan.rounds[-1])
+
+    # ---- a. head screen: six profiles, once per horizon, shared across arms
+    head_evaluations: dict[int, dict[str, Evaluation]] = {}
+    for horizon in horizons:
+        scored: dict[str, Evaluation] = {}
+        for row in HEAD_PROFILES:
+            record = runner.run_head_screen(horizon, row.candidate_id)
+            evaluation = _score_head_screen(record, horizon, scoring[horizon])
+            scored[evaluation.candidate_id] = evaluation
+        head_evaluations[horizon] = scored
+    retained_heads = {
+        horizon: _retain_baseline_plus_best(
+            head_evaluations[horizon],
+            f"H-{BASELINE_HEAD_ID}",
+            head_stage.retention.keep,
+        )
+        for horizon in horizons
+    }
+
+    # ---- b. initial profiles at the retained A4 and df floor 30
+    initial_ids = {cell: _initial_profile_ids(cell.supervision) for cell in plan.cells}
+    profile_runner = _RecordingRunner(runner)
+    profile_run = run_plan(plan, profile_runner, initial_ids, require_active=require_active)
+    initial_evaluations: dict[Cell, dict[str, Evaluation]] = {}
+    for cell in plan.cells:
+        initial_evaluations[cell] = {
+            config_id: _pool_candidate(
+                profile_runner.records,
+                cell,
+                config_id,
+                seeds,
+                folds,
+                scoring[cell.horizon],
+            )
+            for config_id in initial_ids[cell]
+        }
+    retained_profiles = {
+        cell: _retain_baseline_plus_best(
+            initial_evaluations[cell],
+            f"I-{BASELINE_NEURAL_ID}",
+            profile_stage.retention.keep,
+        )
+        for cell in plan.cells
+    }
+
+    # ---- c. the bounded cross-block, reusing the two profile-stage fits
+    cross_new: dict[Cell, tuple[str, ...]] = {}
+    cross_reused: dict[Cell, tuple[str, ...]] = {}
+    for cell in plan.cells:
+        heads = retained_heads[cell.horizon]
+        profiles = retained_profiles[cell]
+        if len(heads) != plan.cross_block.head_specs:
+            raise ContractViolation(
+                f"{cell.cell_id}: the record defines {plan.cross_block.head_specs} retained "
+                f"heads but {len(heads)} survived the screen"
+            )
+        if len(profiles) != plan.cross_block.neural_profiles:
+            raise ContractViolation(
+                f"{cell.cell_id}: the record defines {plan.cross_block.neural_profiles} retained "
+                f"neural profiles but {len(profiles)} survived the screen"
+            )
+        new: list[str] = []
+        reused: list[str] = []
+        for retained_head in heads:
+            head_id = decode_candidate_id(retained_head, cell.supervision).head_id
+            for profile_id in profiles:
+                body = decode_candidate_id(profile_id, cell.supervision).neural_id
+                for floor in plan.cross_block.df_floors:
+                    candidate_id = f"C-{head_id}-{body}-G{floor}"
+                    if head_id == BASELINE_HEAD_ID and floor == INITIAL_DF_FLOOR:
+                        if f"I-{body}" not in initial_evaluations[cell]:
+                            raise ContractViolation(
+                                f"{cell.cell_id}: {candidate_id!r} would reuse the initial-profile "
+                                f"fit I-{body}, which the profile stage never evaluated"
+                            )
+                        reused.append(candidate_id)
+                    else:
+                        new.append(candidate_id)
+        if len(reused) != plan.cross_block.reused_combinations:
+            raise ContractViolation(
+                f"{cell.cell_id}: the record reuses {plan.cross_block.reused_combinations} "
+                f"combinations but {len(reused)} are already evaluated"
+            )
+        cross_new[cell] = tuple(new)
+        cross_reused[cell] = tuple(reused)
+    unfilled = [cell.cell_id for cell in plan.cells if not cross_new[cell]]
+    if unfilled:
+        raise ContractViolation(
+            f"the cross-block leaves {unfilled} with no new combination to fit"
+        )
+
+    cross_runner = _RecordingRunner(runner)
+    cross_run = run_plan(plan, cross_runner, cross_new, require_active=require_active)
+    cross_evaluations: dict[Cell, dict[str, Evaluation]] = {}
+    for cell in plan.cells:
+        cross_evaluations[cell] = {
+            config_id: _pool_candidate(
+                cross_runner.records,
+                cell,
+                config_id,
+                seeds,
+                folds,
+                scoring[cell.horizon],
+            )
+            for config_id in cross_new[cell]
+        }
+
+    # ---- d/e. selection over the union of everything evaluated in the cell
+    selections: list[StagedCellSelection] = []
+    for cell in plan.cells:
+        trace: list[CandidateTrace] = []
+        for _, evaluation in sorted(head_evaluations[cell.horizon].items()):
+            trace.append(
+                CandidateTrace(
+                    candidate_id=evaluation.candidate_id,
+                    stage="head_screen",
+                    loss=evaluation.loss,
+                    complete=evaluation.complete,
+                    eligible=False,
+                )
+            )
+        stage_pools: tuple[tuple[StageName, Mapping[str, Evaluation]], ...] = (
+            ("initial_profiles", initial_evaluations[cell]),
+            ("cross_block", cross_evaluations[cell]),
+        )
+        for stage_name, pool in stage_pools:
+            for candidate_id, evaluation in sorted(pool.items()):
+                trace.append(
+                    CandidateTrace(
+                        candidate_id=candidate_id,
+                        stage=stage_name,
+                        loss=evaluation.loss,
+                        complete=evaluation.complete,
+                        eligible=evaluation.complete,
+                    )
+                )
+        eligible = tuple(
+            Evaluation(item.candidate_id, item.loss, item.complete)
+            for item in trace
+            if item.eligible
+        )
+        winner = select_min_mse(eligible)
+        chosen = next(item for item in trace if item.candidate_id == winner)
+        selections.append(
+            StagedCellSelection(
+                cell=cell,
+                candidate_id=winner,
+                settings=decode_candidate_id(winner, cell.supervision),
+                loss=chosen.loss,
+                retained_heads=retained_heads[cell.horizon],
+                retained_profiles=retained_profiles[cell],
+                trace=tuple(trace),
+            )
+        )
+
+    head_outcome = StageOutcome(
+        name="head_screen",
+        new_configurations=tuple((cell, len(HEAD_PROFILES)) for cell in plan.cells),
+        reused_configurations=tuple((cell, 0) for cell in plan.cells),
+        new_fits=0,
+        reused_fits=0,
+        retained=tuple((cell, retained_heads[cell.horizon]) for cell in plan.cells),
+    )
+    profile_outcome = StageOutcome(
+        name="initial_profiles",
+        new_configurations=tuple((cell, len(initial_ids[cell])) for cell in plan.cells),
+        reused_configurations=tuple((cell, 0) for cell in plan.cells),
+        new_fits=sum(round_.new_fits for round_ in profile_run.rounds),
+        reused_fits=sum(round_.reused_fits for round_ in profile_run.rounds),
+        retained=tuple((cell, retained_profiles[cell]) for cell in plan.cells),
+    )
+    cross_outcome = StageOutcome(
+        name="cross_block",
+        new_configurations=tuple((cell, len(cross_new[cell])) for cell in plan.cells),
+        reused_configurations=tuple((cell, len(cross_reused[cell])) for cell in plan.cells),
+        new_fits=sum(round_.new_fits for round_ in cross_run.rounds),
+        reused_fits=sum(round_.reused_fits for round_ in cross_run.rounds),
+        retained=(),
+    )
+
+    return StagedSearchRun(
+        plan_digest=plan.digest,
+        registry_digest=registry_digest(),
+        stages=stages,
+        head_screen_evaluations=len(HEAD_PROFILES) * len(horizons),
+        stage_outcomes=(head_outcome, profile_outcome, cross_outcome),
         selections=tuple(selections),
     )

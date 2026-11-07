@@ -7,8 +7,11 @@ which prints the literal approved candidate tables and their canonical digest.
 Task 6a.1.3 adds ``check-freeze``, which loads a freeze document and verifies it
 against the approved registry, policy and plan — plus, when ``--expect`` supplies
 them, the data-dependent manifests, origin geometry and scoring masks.
-``run-validation`` and the rest arrive with the stages that can actually execute
-them; a command that cannot run must refuse rather than print a stand-in result.
+``run-validation`` invokes the staged search's entry point and fails closed: the
+canonical folds, panels and histories do not exist in this checkout, so the
+command reports the blocking readiness reasons and exits non-zero rather than
+fitting anything.  A command that cannot run must refuse rather than print a
+stand-in result.
 
 Importing this module has no side effects: nothing is read, printed or fitted
 until ``main`` is called.  The registry and freeze modules are imported inside
@@ -79,6 +82,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--require-real",
         action="store_true",
         help="also apply the real gate, which refuses a test-only or incomplete freeze",
+    )
+    commands.add_parser(
+        "run-validation",
+        help="refuse the staged validation run until its canonical inputs exist",
+        description=(
+            "Attempt the DU-007 staged validation run.  The canonical folds, panels and "
+            "histories do not exist in this checkout, so the command reports the blocking "
+            "readiness reasons and exits non-zero without fitting anything."
+        ),
     )
     return parser
 
@@ -220,6 +232,31 @@ def _run_check_freeze_command(path: str, expect_path: str | None, require_real: 
     return 0
 
 
+def _run_validation_command() -> int:
+    """Refuse the staged validation run: its prerequisites do not exist here.
+
+    ``RealDataProvider`` raises ``ReadinessError`` for the canonical folds, panels
+    and histories, so this command fails closed.  It never builds a runner, never
+    calls ``run_staged_search`` and never substitutes a stand-in result.
+    """
+    from .providers import ReadinessError, canonical_provider, provider_readiness
+
+    readiness = provider_readiness(None)
+    try:
+        canonical_provider()
+    except ReadinessError as error:
+        refusal = str(error)
+    else:
+        refusal = "the staged fold fitter is not implemented in this stage"
+    print("run-validation: refused")
+    print(f"readiness: {readiness.state}")
+    for reason in readiness.reasons:
+        print(f"  blocked: {reason}")
+    print(f"error: {refusal}")
+    print("fits performed: 0")
+    return 1
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     arguments = parser.parse_args(list(argv) if argv is not None else sys.argv[1:])
@@ -231,5 +268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_check_freeze_command(
             arguments.path, arguments.expect, arguments.require_real
         )
+    if arguments.command == "run-validation":
+        return _run_validation_command()
     parser.error(f"unknown command {arguments.command!r}")
     return 2

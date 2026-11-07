@@ -2908,10 +2908,12 @@ The one execution path for the three approved records. `run_plan` reads the
 rounds, the round's fold and seed subset, the finalist count and the halving
 rule from the active `SearchPlan` and does not know which record it is
 running, so the baseline's single full-fidelity round and a three-round ladder
-traverse the same statements. No candidate table, head-screen implementation,
-graph adapter or fold fit lives here: the runner is injected, so the
-orchestration is exercised with a cheap deterministic synthetic runner and
-later with the real fold fit.
+traverse the same statements. `run_staged_search` sits above it and owns the
+DU-007 sequence — head screen, initial profiles, cross-block, union selection —
+while `run_plan` stays the only fold/seed fitter. No candidate *table* and no
+graph adapter live here: the tables come from `tuning.registry` and the runner
+is injected, so the orchestration is exercised with a cheap deterministic
+synthetic runner and later with the real fold fit.
 
 - `class ResultRecord(cell, config_id, seed, folds, predictions, labels, mask,
   complete)`: one fit's origin-aligned output.
@@ -2947,6 +2949,38 @@ later with the real fold fit.
   `require_active=True` is the real entry point; `False` still validates the
   record's digest and exists for synthetic verification of the three-round path
   only — it authorises no result and no run.
+- `class HeadScreenRecord(horizon, head_id, fold_ids, predictions, labels,
+  masks, complete)` and `class HeadScreenRunner(Protocol)`
+  (`run_head_screen(horizon, head_id)`): the deterministic A.7.1 screen, with
+  the decoder held at zero. It takes a horizon and not a cell, which is what
+  lets one screen serve both supervision arms; `class StagedRunner(FoldRunner,
+  HeadScreenRunner, Protocol)` is what the staged orchestrator needs.
+- `class CandidateSettings(candidate_id, stage, head_id, neural_id,
+  base_neural_id, lambda_weight, df_floor)` and
+  `decode_candidate_id(candidate_id, supervision) -> CandidateSettings`: the id
+  grammar `H-<head>`, `I-<profile>`, `C-<head>-<profile>-G<floor>`. An `N` row's
+  lambda is the arm's baseline weight, an `F` row's is its own, and an `F` row
+  is refused outside the forecast-all arm. A head-screen id is not a pipeline
+  configuration (`is_pipeline_configuration` is False); the other two forms are.
+- `class CandidateTrace(candidate_id, stage, loss, complete, eligible)`,
+  `class StageOutcome(name, new_configurations, reused_configurations,
+  new_fits, reused_fits, retained)`, `class StagedCellSelection(cell,
+  candidate_id, settings, loss, retained_heads, retained_profiles, trace)` and
+  `class StagedSearchRun(plan_digest, registry_digest, stages,
+  head_screen_evaluations, stage_outcomes, selections)`.
+- `run_staged_search(plan, runner, *, require_active=True, cross_block=None) ->
+  StagedSearchRun`: the DU-007 sequence *above* `run_plan`, which stays the only
+  fold/seed fitter. Per cell it screens the six heads once per horizon, shares
+  that screen across both arms, evaluates 12 (CPI-only) or 18 (forecast-all)
+  initial profiles at the retained A4 and df floor 30, retains A4 and N9 plus
+  the best other regardless of score, then runs the 2 x 2 x 3 cross-block,
+  reusing the two A4 / floor-30 fits the profile stage already produced. The two
+  reused combinations enter the union under their `I-<profile>` ids, so one fit
+  is never two candidates. Selection is `select_min_mse` over the union of every
+  complete configuration evaluated in the cell — not the last stage's survivors
+  — and a head-screen row is recorded but ineligible because it names no neural
+  profile and no df floor. `cross_block` exists only to be refused: a
+  caller-supplied list could name initial profiles that were never evaluated.
 
 ### tuning/providers.py — Tasks 6a.1.1, 6a.1.2
 
@@ -3189,30 +3223,40 @@ result. Importing the module has no side effects — nothing is read, printed or
 fitted until `main` is called — and the registry and freeze modules are
 imported inside their commands so `plan` keeps the lighter import surface.
 
-- `build_parser() -> argparse.ArgumentParser`: `plan`, `registry` and
-  `check-freeze PATH [--expect FILE] [--require-real]`.
+- `build_parser() -> argparse.ArgumentParser`: `plan`, `registry`,
+  `check-freeze PATH [--expect FILE] [--require-real]` and `run-validation`.
 - `main(argv=None) -> int`: dispatch and exit status. `plan` prints the active
   record's name, digest, readiness, cells, rounds, cross block, inherited cells
   and the fit budget of all three approved records; `registry` prints the
   literal tables and `registry_digest()`; `check-freeze` loads a document,
   builds the approved context (plus `--expect`'s manifests, geometry and
   masks), prints the check and returns 1 on a contradiction or, with
-  `--require-real`, on a refusal from `require_frozen`.
+  `--require-real`, on a refusal from `require_frozen`. `run-validation` fails
+  closed: `canonical_provider()` raises `ReadinessError` because the canonical
+  folds, panels and histories do not exist in this checkout, so the command
+  prints the blocking reasons and `fits performed: 0` and returns 1. It builds
+  no runner and calls neither `run_plan` nor `run_staged_search`.
 
 ### Tests
 
 `tests/shared/test_tuning_protocol.py` (34 tests), `test_tuning_selection.py`
-(18), `test_tuning_search.py` (24), `test_tuning_registry.py` (47),
-`test_tuning_graph.py` (32), `test_tuning_providers.py` (16),
-`test_tuning_benchmarks.py` (48) and `test_tuning_freeze.py` (76) — 295 tests.
+(18), `test_tuning_search.py` (24), `test_tuning_staged.py` (19),
+`test_tuning_registry.py` (47), `test_tuning_graph.py` (32),
+`test_tuning_providers.py` (16), `test_tuning_benchmarks.py` (48) and
+`test_tuning_freeze.py` (76) — 314 tests.
 The search suite runs the baseline and both de-escalation records through the
 same `run_plan` and requires the fit counts the record implies rather than a
-literal; the registry suite verifies every approved vector and proves a
-one-field mutation moves the digest; the freeze suite covers the round trip, a
-one-byte tamper, a rehashed wrong policy rejected against an external
-expectation, wrong seed roles, missing origins, wrong graph/floor/cell, the
-test-only artefact and post-freeze retuning. None of them fits the real data:
-the data is the synthetic provider's and says so.
+literal; the staged suite drives `run_staged_search` with a synthetic runner and
+pins the DU-007 sequence — one shared head screen per horizon, A4 and N9
+retained against a cheaper competitor, ten new cross-block fits per cell with
+the two A4 / floor-30 fits reused, and a winner chosen from the union (an
+initial profile can beat every cross-block candidate); the registry suite
+verifies every approved vector and proves a one-field mutation moves the
+digest; the freeze suite covers the round trip, a one-byte tamper, a rehashed
+wrong policy rejected against an external expectation, wrong seed roles,
+missing origins, wrong graph/floor/cell, the test-only artefact and post-freeze
+retuning. None of them fits the real data: the data is the synthetic provider's
+and says so.
 
 ---
 
