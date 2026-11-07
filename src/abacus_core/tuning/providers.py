@@ -152,6 +152,8 @@ class CanonicalInputs:
     label_bound: DateLike = VALIDATION_LABEL_BOUND
     endpoint_known_at: pd.DataFrame | None = None
     proxy_nodes: tuple[str, ...] = ()
+    proxy_first_vintage: Mapping[str, DateLike] | None = None
+    proxy_oldest_levels: pd.DataFrame | None = None
 
     def __post_init__(self) -> None:
         if not self.folds:
@@ -184,6 +186,18 @@ class CanonicalInputs:
             raise ReadinessError("label_known_at must have one entry per month of levels")
         if type(self.lag_months) is not int or self.lag_months < 0:
             raise ReadinessError("lag_months must be a nonnegative integer")
+        unknown_proxy = [node for node in self.proxy_nodes if node not in self.node_ids]
+        if unknown_proxy:
+            raise ReadinessError(f"proxy_nodes names unknown nodes {unknown_proxy}")
+        if self.proxy_nodes:
+            if self.proxy_first_vintage is None or self.proxy_oldest_levels is None:
+                raise ReadinessError(
+                    "a DU-001 proxy needs proxy_first_vintage and proxy_oldest_levels: the "
+                    "oldest vintage is admitted by date and verified by value"
+                )
+            absent = [node for node in self.proxy_nodes if node not in self.proxy_first_vintage]
+            if absent:
+                raise ReadinessError(f"proxy_first_vintage has no first vintage for {absent}")
 
     @property
     def cpi_node(self) -> str:
@@ -257,6 +271,8 @@ class RealDataProvider:
             endpoint_known_at=self._inputs.endpoint_known_at,
             label_known_by=fold.test_start if self._inputs.endpoint_known_at is not None else None,
             proxy_nodes=self._inputs.proxy_nodes,
+            proxy_first_vintage=self._inputs.proxy_first_vintage,
+            proxy_oldest_levels=self._inputs.proxy_oldest_levels,
         )
 
     def fold_inputs(self, horizon: int, fold_id: int) -> FoldInputs:
@@ -420,6 +436,7 @@ class SyntheticProvider:
         self._horizons = tuple(horizons)
         self._node_ids = SYNTHETIC_NODES
         self._target_nodes = tuple(range(len(SYNTHETIC_NODES)))
+        proxied = tuple(proxy_nodes)
         self._inputs = CanonicalInputs(
             folds=folds,
             panels=panels,
@@ -445,7 +462,15 @@ class SyntheticProvider:
                 for horizon, fold_set in folds.items()
                 for fold in fold_set
             },
-            proxy_nodes=tuple(proxy_nodes),
+            proxy_nodes=proxied,
+            # The synthetic bundle has no vintage structure, so the oldest vintage is
+            # the representation itself and the first vintage is the last month.
+            proxy_first_vintage=(
+                {node: month_ends[-1] for node in proxied} if proxied else None
+            ),
+            proxy_oldest_levels=(
+                representation.loc[:, list(proxied)] if proxied else None
+            ),
         )
         self._provider = RealDataProvider(self._inputs)
 

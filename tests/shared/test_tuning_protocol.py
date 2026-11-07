@@ -7,6 +7,7 @@ import unittest
 
 import pandas as pd
 
+from abacus_core import timing
 from abacus_core.experiment_contracts import ContractViolation
 from abacus_core.tuning import protocol
 from abacus_core.tuning.protocol import (
@@ -28,6 +29,8 @@ from abacus_core.tuning.protocol import (
     plan_readiness,
     retained_count,
     round_fold_ids,
+    scoring_fold_masks,
+    scoring_membership,
 )
 
 # Pinned digests.  A change to any field of an approved record, or to the
@@ -291,6 +294,97 @@ class FoldSubsetTest(unittest.TestCase):
         self.assertEqual(VALIDATION_SEEDS, (0, 1, 2))
         self.assertEqual(OOS_SEEDS, (0, 1, 2, 3, 4))
         self.assertNotEqual(VALIDATION_SEEDS, OOS_SEEDS)
+
+
+def quarterly_folds(horizon: int, test_months: int = 3) -> tuple[timing.FoldWindow, ...]:
+    """Amendment 3's registered rolling geometry on the notebook's own grid."""
+    declared = timing.TimingPolicy(
+        mode="rolling",
+        rolling_window_years=10,
+        validation_months=0,
+        test_months=test_months,
+        embargo_months=max(3, horizon - 1),
+        purge_months=horizon,
+        stage_id="3.1.2",
+        rolling_status="verified",
+    )
+    index = pd.date_range("1990-01-31", periods=432, freq="ME")       # 1990-01 .. 2025-12
+    return timing.build_monthly_folds(index, declared, n_folds=None, min_train_months=1)
+
+
+class ScoringMembershipTest(unittest.TestCase):
+    """PR-3.14's whole-quarter trim, and only it, decides the scored origins."""
+
+    #: horizons -> scored validation origins (the registered counts).
+    REGISTERED = {1: 117, 6: 114, 12: 108}
+
+    def test_the_registered_counts_come_from_the_timing_trim(self) -> None:
+        for horizon, expected in self.REGISTERED.items():
+            with self.subTest(horizon=horizon):
+                folds = quarterly_folds(horizon)
+                membership = scoring_membership(folds, horizon)
+                self.assertEqual(len(membership.positions), expected)
+                self.assertEqual(len(membership.origins), expected)
+                self.assertEqual(
+                    membership, timing.scoreable_validation_origins(folds, horizon)
+                )
+
+    def test_h1_drops_the_whole_of_2009q4_rather_than_two_late_origins(self) -> None:
+        """The discriminating case: a per-origin label-endpoint cutoff keeps 119.
+
+        At h = 1 the labels of 2009-10 and 2009-11 are 2009-11 and 2009-12, both
+        inside the 2009-12 bound, so an origin-by-origin rule scores them.  The
+        registered rule trims whole quarters, so 2009Q4 goes entirely and the
+        membership ends at 2009-09 with 117 origins.
+        """
+        membership = scoring_membership(quarterly_folds(1), 1)
+        months = [str(pd.Period(origin, freq="M")) for origin in membership.origins]
+        self.assertEqual([month for month in ("2009-10", "2009-11") if month in months], [])
+        self.assertEqual(months[-1], "2009-09")
+        self.assertEqual(len(months), 117)
+        self.assertEqual(len(months) + 2, 119)      # what a per-origin cutoff would keep
+
+    def test_no_test_fold_and_no_post_bound_origin_enters_the_membership(self) -> None:
+        for horizon in self.REGISTERED:
+            with self.subTest(horizon=horizon):
+                membership = scoring_membership(quarterly_folds(horizon), horizon)
+                self.assertTrue(
+                    all(fold_id < FIRST_TEST_FOLD_ID for fold_id in membership.fold_ids)
+                )
+                self.assertLess(max(membership.origins), pd.Timestamp("2010-01-01"))
+
+    def test_a_membership_that_would_score_a_test_fold_is_refused(self) -> None:
+        with self.assertRaisesRegex(ContractViolation, "in the test period"):
+            scoring_membership(quarterly_folds(1), 1, label_bound="2010-12")
+
+    def test_a_straddling_fold_is_refused_by_the_timing_rule(self) -> None:
+        with self.assertRaisesRegex(ContractViolation, "origins on both sides"):
+            scoring_membership(quarterly_folds(1, test_months=2), 1)
+
+    def test_the_fold_masks_cover_exactly_the_membership(self) -> None:
+        folds = quarterly_folds(1)
+        membership = scoring_membership(folds, 1)
+        masks = scoring_fold_masks(membership, folds)
+        self.assertEqual(tuple(sorted(masks)), membership.fold_ids)
+        self.assertNotIn(39, masks)                       # 2009Q4 is not scoreable at h = 1
+        self.assertEqual(sum(sum(mask) for mask in masks.values()), 117)
+        self.assertTrue(all(all(mask) for mask in masks.values()))
+        self.assertEqual(masks[0], (True, True, True))
+
+    def test_the_fold_geometry_is_not_altered(self) -> None:
+        folds = quarterly_folds(6)
+        before = [
+            (fold.fold_id, fold.train_positions, fold.test_positions, fold.purge_positions,
+             fold.embargo_positions, fold.policy_identity)
+            for fold in folds
+        ]
+        scoring_membership(folds, 6)
+        after = [
+            (fold.fold_id, fold.train_positions, fold.test_positions, fold.purge_positions,
+             fold.embargo_positions, fold.policy_identity)
+            for fold in folds
+        ]
+        self.assertEqual(before, after)
 
 
 class ValidationBoundaryTest(unittest.TestCase):

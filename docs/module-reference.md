@@ -2559,20 +2559,29 @@ no fold.
 
 - `build_auxiliary_labels(levels, *, horizon, target_node, auxiliary_nodes,
   label_bound=VALIDATION_LABEL_BOUND, endpoint_known_at=None,
-  label_known_by=None, proxy_nodes=()) -> AuxiliaryLabels`: `levels` is the
+  label_known_by=None, proxy_nodes=(), proxy_first_vintage=None,
+  proxy_oldest_levels=None) -> AuxiliaryLabels`: `levels` is the
   representation on the month grid. `label_bound` is the validation boundary,
   so an endpoint the validation period has not reached is dropped, not
   computed and hidden. `endpoint_known_at` supplies the publication dates and
   a missing one fails closed (NaT is never "published"). `label_known_by` is
   the training-label as-of vintage, the caller's choice, so the module cannot
-  silently read a later one. `proxy_nodes` names the DU-001 oldest-vintage
-  proxies, which are admitted by tag rather than by an ordinary publication
-  claim.
+  silently read a later one. `proxy_nodes` names series that may use DU-001's
+  oldest-vintage fallback, which is date-bounded rather than a permanent tag: a
+  series is proxied at an origin only while that origin's month-end as-of date
+  precedes the series' first vintage `FV_s`, and from `FV_s` onward the ordinary
+  publication rule applies again, so an unpublished value is masked. The caller
+  supplies `FV_s` in `proxy_first_vintage` and the oldest vintage's values in
+  `proxy_oldest_levels`; an admitted proxy must equal that value, and a proxy
+  claim the inputs cannot verify raises instead of being admitted. CPI is not
+  special-cased — it may be proxied on the same terms.
 - `class AuxiliaryLabels`: `horizon`, `target_node`, `auxiliary_nodes`,
   `labels` and four independent masks — `endpoint_mask` (endpoint on the
   grid, finite, at or before `label_bound`), `presence_mask` (D-052 node
   presence at the origin), `publication_mask` (both endpoints published
-  inside the caller's information set) and `proxy_mask`.
+  inside the caller's information set) and `proxy_mask` (DU-001's date-bounded
+  oldest-vintage fallback). `fit_mask` is
+  `endpoint & presence & (publication | proxy)`.
 - `class AuxiliaryLabelError(ValueError)`: raised for an unapproved horizon,
   an unknown or repeated node, a target that is also auxiliary, or a
   `levels` frame that is not a monthly grid.
@@ -2803,6 +2812,19 @@ budget is data rather than control flow: no module may hardcode 24,000, 40,
   test-period fold id (≥ 40) and any label endpoint after
   `VALIDATION_LABEL_BOUND` before it is exposed, rather than computing it and
   masking it later.
+- `scoring_membership(folds, horizon, *, label_bound=VALIDATION_LABEL_BOUND) ->
+  timing.ValidationTrim`: PR-3.14's *whole-quarter* trim and nothing else — it
+  delegates to `timing.scoreable_validation_origins`, then validates the answer
+  against the geometry it was given (every scored position is a supplied fold's
+  forecast origin, every scored origin is that grid month's end, no scored fold
+  is a test fold). It is the set of origins that may enter
+  `pooled_ensemble_mse`, so at h = 1 it holds 117 origins ending 2009-09 and not
+  the 119 a per-origin label-endpoint cutoff would keep.
+- `scoring_fold_masks(membership, folds) -> dict[int, tuple[bool, ...]]`: that
+  membership as one boolean mask per scored fold, aligned to the fold's
+  `test_positions` order. A fold the trim leaves out has no key, so it is never
+  scored; a scored fold's mask is what a runner's own mask is intersected with.
+  Fold geometry is read, never altered.
 
 ### tuning/registry.py — Task 6a.1.2
 
@@ -2878,10 +2900,12 @@ later with the real fold fit.
 
 - `class ResultRecord(cell, config_id, seed, folds, predictions, labels, mask,
   complete)`: one fit's origin-aligned output.
-- `class FoldRunner(Protocol)`: the injected `run(cell, config_id, seed,
-  folds) -> ResultRecord` seam, called once per fold so a later fidelity round
-  can reuse an earlier fit. A raised failure stops the run rather than being
-  converted into a score.
+- `class FoldRunner(Protocol)`: the injected `fold_windows(horizon)` geometry
+  and the `run(cell, config_id, seed, folds) -> ResultRecord` seam, called once
+  per fold so a later fidelity round can reuse an earlier fit. A raised failure
+  stops the run rather than being converted into a score. The engine derives
+  scoring membership from `fold_windows`, so a runner cannot choose its own
+  scored origins.
 - `class ResultKey(policy_digest, registry_digest, code_digest, cell,
   config_id, seed, fold_id)` and `class ResultCache`: every fit-relevant input
   of one result. A repeated key is reused only when all of them match, so a
@@ -2901,9 +2925,13 @@ later with the real fold fit.
 - `run_plan(plan, runner, configs, *, require_active=True) -> PlanRun`: runs
   every round in order, reusing cached fits by exact key, applies the halving
   rule per cell, and runs `select_min_mse` once per cell over that cell's
-  finalists. `require_active=True` is the real entry point; `False` still
-  validates the record's digest and exists for synthetic verification of the
-  three-round path only — it authorises no result and no run.
+  finalists. Scoring membership is PR-3.14's whole-quarter trim, computed once
+  per horizon from the runner's geometry and shared by every candidate and
+  round: a fit still happens for every fold the round names, but only origins
+  in `scoring_membership` reach `pooled_ensemble_mse`.
+  `require_active=True` is the real entry point; `False` still validates the
+  record's digest and exists for synthetic verification of the three-round path
+  only — it authorises no result and no run.
 
 ### tuning/providers.py — Tasks 6a.1.1, 6a.1.2
 
@@ -2920,7 +2948,9 @@ owns the step from "the canonical as-of histories and folds" to that bundle.
   Arm 1 would supply them — folds per horizon, per-origin panels and
   histories, the representation `levels`, the node order, the target
   positions, `lag_months`, `label_known_at`, per-`(horizon, fold)` graphs,
-  `label_bound`, `endpoint_known_at` and `proxy_nodes`.
+  `label_bound`, `endpoint_known_at`, `proxy_nodes` and DU-001's proxy
+  metadata (`proxy_first_vintage` and `proxy_oldest_levels`). A proxy node
+  without both is refused here, before any label table is built.
 - `class RealDataProvider` and `canonical_provider(inputs=None)`: builds the
   panels through `model.tensors.build_panel_tensor` and the labels through
   `model.aux_labels.build_auxiliary_labels`. It cannot *acquire* the inputs,

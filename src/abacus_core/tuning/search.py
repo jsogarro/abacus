@@ -34,6 +34,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from ..experiment_contracts import ContractViolation
+from ..timing import FoldWindow, ValidationTrim
 from .protocol import (
     FIRST_TEST_FOLD_ID,
     VALIDATION_SEEDS,
@@ -42,6 +43,8 @@ from .protocol import (
     ensure_validation_boundary,
     retained_count,
     round_fold_ids,
+    scoring_fold_masks,
+    scoring_membership,
 )
 from .selection import Evaluation, pooled_ensemble_mse, select_min_mse
 
@@ -118,7 +121,16 @@ class FoldRunner(Protocol):
     return origin-aligned predictions, the shared labels and the shared scoring
     mask; it may raise, and a raised failure stops the run rather than being
     converted into a score.
+
+    ``fold_windows`` is the geometry the runner's arrays are aligned to.  The
+    engine derives the scoring membership from it, so the origins that enter
+    ``pooled_ensemble_mse`` are PR-3.14's registered whole-quarter trim and not a
+    per-origin label-endpoint cutoff chosen by the runner.
     """
+
+    def fold_windows(self, horizon: int) -> tuple[FoldWindow, ...]:
+        """The validation fold geometry at ``horizon``, in fold-id order."""
+        ...
 
     def run(
         self,
@@ -419,15 +431,44 @@ def _evaluate(
     config_id: str,
     seeds: tuple[int, ...],
     complete: bool,
+    *,
+    membership: Mapping[int, tuple[bool, ...]],
 ) -> Evaluation:
+    """Pool one candidate's records over the scoring membership only.
+
+    ``membership`` maps a scored fold id to a mask over that fold's forecast
+    positions.  A fold the registered trim leaves out has no entry, so its records
+    never reach ``pooled_ensemble_mse``; a scored fold keeps only the origins the
+    mask admits.  Dropping a difficult origin is therefore impossible for a
+    candidate, because the membership is one object shared by every candidate.
+    """
     if not complete:
         return Evaluation(candidate_id=config_id, loss=math.inf, complete=False)
-    by_seed: dict[int, list[ResultRecord]] = {seed: [] for seed in seeds}
+    by_seed: dict[int, list[tuple[ResultRecord, NDArray[np.bool_]]]] = {
+        seed: [] for seed in seeds
+    }
     for record in records:
-        by_seed[record.seed].append(record)
+        if len(record.folds) != 1:
+            raise ContractViolation(
+                f"result record covers folds {record.folds}; one record is one fold"
+            )
+        allowed = membership.get(record.folds[0])
+        if allowed is None:
+            continue
+        if record.mask.shape[0] != len(allowed):
+            raise ContractViolation(
+                f"fold {record.folds[0]} has {record.mask.shape[0]} origins but the scoring "
+                f"membership names {len(allowed)}"
+            )
+        scored = record.mask & np.asarray(allowed, dtype=np.bool_)
+        by_seed[record.seed].append((record, scored))
     reference = by_seed[seeds[0]]
-    labels = np.concatenate([record.labels for record in reference])
-    mask = np.concatenate([record.mask for record in reference])
+    if not reference:
+        raise ContractViolation(
+            f"candidate {config_id!r} has no scored fold inside the scoring membership"
+        )
+    labels = np.concatenate([record.labels for record, _ in reference])
+    mask = np.concatenate([scored for _, scored in reference])
     predictions: dict[int, NDArray[np.float64]] = {}
     for seed in seeds:
         items = by_seed[seed]
@@ -436,14 +477,32 @@ def _evaluate(
                 f"candidate {config_id!r} has {len(items)} folds at seed {seed} but "
                 f"{len(reference)} at seed {seeds[0]}"
             )
-        for item, base in zip(items, reference, strict=True):
+        for (item, _), (base, _) in zip(items, reference, strict=True):
             if not np.array_equal(item.labels, base.labels) or not np.array_equal(item.mask, base.mask):
                 raise ContractViolation(
                     f"seed {seed} scores a different origin set than seed {seeds[0]}"
                 )
-        predictions[seed] = np.concatenate([record.predictions for record in items])
+        predictions[seed] = np.concatenate([record.predictions for record, _ in items])
     loss = pooled_ensemble_mse(predictions, labels, mask, expected_seeds=seeds)
     return Evaluation(candidate_id=config_id, loss=loss, complete=True)
+
+
+def _scoring_geometry(
+    plan: SearchPlan,
+    runner: FoldRunner,
+) -> dict[int, tuple[tuple[FoldWindow, ...], ValidationTrim]]:
+    """The runner's fold geometry and the registered scoring trim, per horizon.
+
+    Both are derived once per horizon and shared by every candidate of every
+    round, so no candidate and no round can choose its own scored origins.
+    """
+    geometry: dict[int, tuple[tuple[FoldWindow, ...], ValidationTrim]] = {}
+    for horizon in sorted({cell.horizon for cell in plan.cells}):
+        windows = tuple(runner.fold_windows(horizon))
+        if not windows:
+            raise ContractViolation(f"the runner supplies no fold geometry at h={horizon}")
+        geometry[horizon] = (windows, scoring_membership(windows, horizon))
+    return geometry
 
 
 def run_plan(
@@ -460,6 +519,11 @@ def run_plan(
     a nested ladder costs unique fits rather than the sum of its rounds.  The
     minimum-MSE selector runs once per cell, over that cell's finalists only.
 
+    Scoring membership is PR-3.14's whole-quarter trim, computed once per horizon
+    from the runner's own fold geometry and shared by every candidate and round.
+    A fit is still computed for every fold the round names; what the trim decides
+    is which origins enter ``pooled_ensemble_mse``.
+
     ``require_active`` is True for every real entry point, so an inactive
     de-escalation record is refused until the human gate of spec Section 12
     activates it.  Setting it False still validates the record's digest and is
@@ -471,6 +535,11 @@ def run_plan(
     else:
         plan.validate()
     active = _initial_configs(plan, configs)
+    geometry = _scoring_geometry(plan, runner)
+    scoring = {
+        horizon: scoring_fold_masks(membership, windows)
+        for horizon, (windows, membership) in geometry.items()
+    }
     evaluated: dict[Cell, tuple[str, ...]] = {cell: active[cell] for cell in plan.cells}
     cache = ResultCache()
     outcomes: list[RoundOutcome] = []
@@ -484,6 +553,13 @@ def run_plan(
         new_fits = 0
         reused_fits = 0
         for cell in plan.cells:
+            windows, _ = geometry[cell.horizon]
+            known = {window.fold_id for window in windows}
+            unknown = [fold_id for fold_id in folds if fold_id not in known]
+            if unknown:
+                raise ContractViolation(
+                    f"h={cell.horizon}: the runner supplies no fold geometry for ids {unknown}"
+                )
             rankings: list[Evaluation] = []
             for config_id in active[cell]:
                 records: list[ResultRecord] = []
@@ -501,7 +577,15 @@ def run_plan(
                             reused_fits += 1
                         records.append(record)
                         complete = complete and record.complete
-                rankings.append(_evaluate(records, config_id, round_.seeds, complete))
+                rankings.append(
+                    _evaluate(
+                        records,
+                        config_id,
+                        round_.seeds,
+                        complete,
+                        membership=scoring[cell.horizon],
+                    )
+                )
             ordered = sorted(
                 rankings,
                 key=lambda item: (0 if item.complete else 1, item.loss, item.candidate_id),

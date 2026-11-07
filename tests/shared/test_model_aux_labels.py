@@ -168,25 +168,6 @@ class PublicationTests(unittest.TestCase):
         self.assertFalse(bool(labels.publication_mask[2, 1]))
         self.assertFalse(bool(labels.fit_mask[2, 1]))
 
-    def test_a_du001_proxy_is_admitted_by_its_tag_not_by_a_publication_claim(self):
-        dates = published()
-        dates.loc[MONTHS[4]:, "PAYNSA"] = pd.Timestamp("2010-01-31")
-        labels = build_auxiliary_labels(
-            levels_table(),
-            horizon=3,
-            target_node="CPIAUCNS",
-            auxiliary_nodes=("PAYNSA",),
-            endpoint_known_at=dates,
-            label_known_by="2005-01-31",
-            proxy_nodes=("PAYNSA",),
-        )
-        self.assertTrue(bool(labels.proxy_mask[:, 1].all()))
-        self.assertFalse(bool(labels.proxy_mask[:, 0].any()))
-        # The tag is recorded, and it is the tag — not the dates — that admits the row.
-        self.assertFalse(bool(labels.publication_mask[1, 1]))
-        self.assertTrue(bool(labels.fit_mask[1, 1]))
-        self.assertTrue(bool(torch.isfinite(labels.labels[1, 1])))
-
     def test_dates_without_an_information_set_are_refused(self):
         with self.assertRaises(AuxiliaryLabelError):
             build_auxiliary_labels(
@@ -204,6 +185,83 @@ class PublicationTests(unittest.TestCase):
                 auxiliary_nodes=("PAYNSA",),
                 label_known_by="2005-01-31",
             )
+
+
+class ProxyTests(unittest.TestCase):
+    """DU-001: the oldest vintage, only while the origin precedes the first vintage."""
+
+    FIRST_VINTAGE = pd.Timestamp("2000-07-31")
+
+    def unpublished_dates(self) -> pd.DataFrame:
+        """Neither node is published inside the 2005 information set used below."""
+        dates = published()
+        dates["PAYNSA"] = pd.Timestamp("2010-01-31")
+        dates["CPIAUCNS"] = pd.Timestamp("2010-01-31")
+        return dates
+
+    def build(self, **changes: object):
+        arguments: dict[str, object] = {
+            "horizon": 1,
+            "target_node": "CPIAUCNS",
+            "auxiliary_nodes": ("PAYNSA",),
+            "endpoint_known_at": self.unpublished_dates(),
+            "label_known_by": "2005-01-31",
+            "proxy_nodes": ("PAYNSA",),
+            "proxy_first_vintage": {"PAYNSA": self.FIRST_VINTAGE},
+            "proxy_oldest_levels": levels_table(),
+        }
+        arguments.update(changes)
+        return build_auxiliary_labels(levels_table(), **arguments)  # type: ignore[arg-type]
+
+    def test_a_series_is_proxied_before_its_first_vintage_and_not_after(self):
+        labels = self.build()
+        # 2000-01 .. 2000-06 precede the 2000-07-31 vintage; 2000-07 onward does not.
+        self.assertTrue(bool(labels.proxy_mask[:6, 1].all()))
+        self.assertFalse(bool(labels.proxy_mask[6:, 1].any()))
+        self.assertFalse(bool(labels.proxy_mask[:, 0].any()))
+        # The proxy — not a publication claim — is what admits the early rows.
+        self.assertFalse(bool(labels.publication_mask[0, 1]))
+        self.assertTrue(bool(labels.fit_mask[0, 1]))
+        self.assertTrue(bool(torch.isfinite(labels.labels[0, 1])))
+
+    def test_after_the_first_vintage_an_unpublished_value_is_masked(self):
+        labels = self.build()
+        # Origin 2000-08 is past the vintage and PAYNSA is unpublished there.
+        self.assertFalse(bool(labels.proxy_mask[7, 1]))
+        self.assertFalse(bool(labels.publication_mask[7, 1]))
+        self.assertFalse(bool(labels.fit_mask[7, 1]))
+        self.assertTrue(bool(torch.isnan(labels.labels[7, 1])))
+
+    def test_cpi_can_be_proxied_before_its_first_vintage(self):
+        labels = self.build(
+            proxy_nodes=("CPIAUCNS",),
+            proxy_first_vintage={"CPIAUCNS": self.FIRST_VINTAGE},
+        )
+        self.assertTrue(bool(labels.proxy_mask[:6, 0].all()))
+        self.assertFalse(bool(labels.proxy_mask[6:, 0].any()))
+        self.assertFalse(bool(labels.proxy_mask[:, 1].any()))
+        self.assertFalse(bool(labels.publication_mask[0, 0]))
+        self.assertTrue(bool(labels.fit_mask[0, 0]))
+
+    def test_a_proxy_claim_that_is_not_the_oldest_vintage_raises(self):
+        latest = levels_table()
+        latest.loc[:, "PAYNSA"] = latest.loc[:, "PAYNSA"] + 1.0     # a later revision
+        with self.assertRaisesRegex(AuxiliaryLabelError, "is not the oldest vintage"):
+            self.build(proxy_oldest_levels=latest)
+
+    def test_a_proxy_without_metadata_is_refused_rather_than_admitted(self):
+        for missing in ({"proxy_first_vintage": None}, {"proxy_oldest_levels": None}):
+            with self.subTest(missing=missing):
+                with self.assertRaises(AuxiliaryLabelError):
+                    self.build(**missing)
+
+    def test_a_proxy_vintage_naming_the_wrong_nodes_is_refused(self):
+        with self.assertRaisesRegex(AuxiliaryLabelError, "must name exactly the proxy nodes"):
+            self.build(proxy_first_vintage={"CPIAUCNS": self.FIRST_VINTAGE})
+
+    def test_a_proxy_node_outside_the_table_is_refused(self):
+        with self.assertRaisesRegex(AuxiliaryLabelError, "is not a target of this table"):
+            self.build(proxy_nodes=("UNRATE",))
 
 
 class ContractTests(unittest.TestCase):

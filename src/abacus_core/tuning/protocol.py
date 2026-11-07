@@ -29,7 +29,7 @@ field produces a new digest and therefore a refusal rather than a silent run.
 """
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
 import hashlib
@@ -39,7 +39,14 @@ from typing import Final, Literal
 import pandas as pd
 
 from ..experiment_contracts import ContractViolation
-from ..timing import VALIDATION_LABEL_BOUND
+from ..timing import (
+    VALIDATION_LABEL_BOUND,
+    DateLike,
+    FoldWindow,
+    TimingError,
+    ValidationTrim,
+    scoreable_validation_origins,
+)
 
 __all__: tuple[str, ...] = (
     "PLAN_SCHEMA",
@@ -64,6 +71,8 @@ __all__: tuple[str, ...] = (
     "Readiness",
     "plan_readiness",
     "ensure_validation_boundary",
+    "scoring_membership",
+    "scoring_fold_masks",
 )
 
 type Supervision = Literal["cpi_only", "forecast_all"]
@@ -594,6 +603,99 @@ def ensure_validation_boundary(
             raise ContractViolation(
                 f"label endpoint {period} falls after the validation label bound {bound}"
             )
+
+
+def scoring_membership(
+    folds: Sequence[FoldWindow],
+    horizon: int,
+    *,
+    label_bound: DateLike = VALIDATION_LABEL_BOUND,
+) -> ValidationTrim:
+    """The validation origins that may enter ``pooled_ensemble_mse`` at ``horizon``.
+
+    PR-3.14's registered rule and nothing else: ``timing`` owns the arithmetic and
+    this function only delegates to it and checks the answer against the geometry
+    it was given.  The trim is a *whole-quarter* cut, so a horizon-1 fold whose
+    last quarter is not scoreable in full contributes no origin at all rather than
+    keeping the individual origins whose labels happen to fall inside the bound.
+    That distinction is worth two origins at h = 1 (117 scored, not 119).
+
+    Fold geometry is read, never altered.  The result is validated here because a
+    caller downstream trusts it as the scoring membership: every scored position
+    must be one of the supplied folds' validation forecast origins, every scored
+    origin must be that grid month's end, and no scored fold may be a test fold.
+    """
+    windows = tuple(folds)
+    try:
+        membership = scoreable_validation_origins(windows, horizon, label_bound=label_bound)
+    except TimingError as error:
+        raise ContractViolation(str(error)) from error
+    if membership.horizon != horizon:
+        raise ContractViolation(
+            f"scoring membership is at horizon {membership.horizon}, asked for {horizon}"
+        )
+    for fold_id in membership.fold_ids:
+        if fold_id < 0 or fold_id >= FIRST_TEST_FOLD_ID:
+            raise ContractViolation(
+                f"fold id {fold_id} is in the test period; tuning may not score fold ids "
+                f">= {FIRST_TEST_FOLD_ID}"
+            )
+    forecast_positions = {position for window in windows for position in window.test_positions}
+    grid = windows[0].month_ends if windows else ()
+    previous = -1
+    for position, origin in zip(membership.positions, membership.origins, strict=True):
+        if position <= previous:
+            raise ContractViolation("scoring membership positions must be strictly increasing")
+        previous = position
+        if position not in forecast_positions:
+            raise ContractViolation(
+                f"scoring membership position {position} is not a validation forecast origin"
+            )
+        if grid[position] != origin:
+            raise ContractViolation(
+                f"scoring membership origin {origin} is not the grid month end at {position}"
+            )
+    return membership
+
+
+def scoring_fold_masks(
+    membership: ValidationTrim,
+    folds: Sequence[FoldWindow],
+) -> dict[int, tuple[bool, ...]]:
+    """Per-fold boolean masks over each fold's test positions, from the membership.
+
+    The keys are exactly ``membership.fold_ids``; a fold the trim leaves out has
+    no key and is therefore never scored.  Each mask is aligned to that fold's
+    ``test_positions`` order, which is the order a fold's result arrays carry, so
+    a caller can intersect it with a runner's mask without re-deriving positions.
+    """
+    windows = tuple(folds)
+    by_id = {window.fold_id: window for window in windows}
+    owners: dict[int, int] = {}
+    for window in windows:
+        for position in window.test_positions:
+            if position in owners:
+                raise ContractViolation(
+                    f"fold {window.fold_id} shares forecast position {position} with "
+                    f"fold {owners[position]}"
+                )
+            owners[position] = window.fold_id
+    masks: dict[int, list[bool]] = {}
+    for scored_fold in membership.fold_ids:
+        scored_window = by_id.get(scored_fold)
+        if scored_window is None:
+            raise ContractViolation(
+                f"scoring membership names fold {scored_fold}, which the supplied geometry lacks"
+            )
+        masks[scored_fold] = [False] * len(scored_window.test_positions)
+    for position in membership.positions:
+        owner = owners.get(position)
+        if owner is None or owner not in masks:
+            raise ContractViolation(
+                f"scoring membership position {position} belongs to no scored fold"
+            )
+        masks[owner][by_id[owner].test_positions.index(position)] = True
+    return {fold_id: tuple(mask) for fold_id, mask in masks.items()}
 
 
 #: Digests of the three approved records, pinned as literals so a silent edit to

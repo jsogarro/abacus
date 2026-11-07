@@ -36,10 +36,15 @@ know which one did:
     read from the supplied ``endpoint_known_at`` dates.  A missing date fails
     closed: NaT is never "published".
 
-The DU-001 oldest-vintage proxy is the one allowed exception.  A node listed in
-``proxy_nodes`` carries a ``proxy_mask`` tag and is admitted by that tag rather
-than by an ordinary publication claim — D.1 is explicit that a proxy's old
-reference month does not make it ordinarily eligible.
+The DU-001 oldest-vintage proxy is the one allowed exception, and it is bounded
+by date rather than by a tag.  A series listed in ``proxy_nodes`` is admitted as
+a proxy at an origin only while that origin's as-of date precedes the series'
+first archived vintage ``FV_s``; from ``FV_s`` onward the ordinary publication
+rule applies again, so an unpublished value is masked.  The admitted value must
+be the oldest vintage itself — the caller supplies it and the module verifies it
+— because "the latest level with the mask switched off" is exactly what DU-001
+forbids.  CPI is the target node and is proxied on the same terms as any other
+series.
 
 Purity
 ------
@@ -50,7 +55,7 @@ no scaler, no fold.  The training-label as-of vintage is the caller's choice
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Final
@@ -124,7 +129,14 @@ class AuxiliaryLabels:
 
     @property
     def fit_mask(self) -> Tensor:
-        """D.1 + D.052: endpoint available, node present, and published or proxy-tagged."""
+        """D.1 + D.052 + DU-001: endpoint available, node present, and published or proxied.
+
+        ``publication_mask`` is the ordinary claim (both endpoints published inside
+        the caller's information set); ``proxy_mask`` is DU-001's date-bounded
+        oldest-vintage fallback, already False from the series' first vintage
+        onward.  An admitted cell is therefore either published or a verified
+        proxy, never merely unpublished with a tag attached.
+        """
         return self.endpoint_mask & self.presence_mask & (self.publication_mask | self.proxy_mask)
 
     @property
@@ -205,6 +217,8 @@ def build_auxiliary_labels(
     endpoint_known_at: pd.DataFrame | None = None,
     label_known_by: DateLike | None = None,
     proxy_nodes: Sequence[str] = (),
+    proxy_first_vintage: Mapping[str, DateLike] | None = None,
+    proxy_oldest_levels: pd.DataFrame | None = None,
 ) -> AuxiliaryLabels:
     """Build D.1's label table for one horizon.
 
@@ -222,9 +236,18 @@ def build_auxiliary_labels(
     been published by then.  Supply both or neither; supplying one alone is a
     caller error rather than a silent "everything is published".
 
-    ``proxy_nodes`` names the DU-001 oldest-vintage proxies.  Their columns are
-    tagged in ``proxy_mask`` and admitted by that tag; the tag is the record and
-    is not an ordinary publication claim.
+    ``proxy_nodes`` names series that may use DU-001's oldest-vintage fallback.
+    DU-001 is narrower than a permanent tag: a series is proxied at an origin
+    only while that origin's as-of date — the end of the origin month, the date
+    at which the origin's own information set is complete — precedes the
+    series' first archived vintage ``FV_s``.  From ``FV_s`` onward the ordinary
+    publication rule applies again, so an unpublished value is masked rather
+    than admitted.  The caller therefore supplies ``proxy_first_vintage``
+    (``FV_s`` per node) and ``proxy_oldest_levels`` (that vintage's values on the
+    same month grid): an admitted proxy must *be* the oldest vintage, and a
+    claim the inputs cannot verify raises instead of being admitted silently.
+    CPI is not excluded — it is the target node and may be proxied on exactly
+    the same terms as any other series.
     """
     steps = _check_horizon(horizon)
     months = _monthly_index(levels, "levels")
@@ -272,11 +295,14 @@ def build_auxiliary_labels(
     elif label_known_by is not None:
         raise AuxiliaryLabelError("label_known_by requires endpoint_known_at")
 
-    proxy = np.zeros((count, columns), dtype=bool)
-    for node in proxy_nodes:
-        if node not in nodes:
-            raise AuxiliaryLabelError(f"proxy node {node!r} is not a target of this table")
-        proxy[:, nodes.index(node)] = True
+    proxy = _proxy_mask(
+        months,
+        nodes,
+        values,
+        proxy_nodes=proxy_nodes,
+        proxy_first_vintage=proxy_first_vintage,
+        proxy_oldest_levels=proxy_oldest_levels,
+    )
 
     admitted = endpoint & presence & (publication | proxy)
     labels = np.where(admitted, labels, np.nan)
@@ -290,3 +316,73 @@ def build_auxiliary_labels(
         presence_mask=torch.from_numpy(presence),
         proxy_mask=torch.from_numpy(proxy),
     )
+
+
+def _proxy_mask(
+    months: pd.PeriodIndex,
+    nodes: tuple[str, ...],
+    values: NDArray[np.float64],
+    *,
+    proxy_nodes: Sequence[str],
+    proxy_first_vintage: Mapping[str, DateLike] | None,
+    proxy_oldest_levels: pd.DataFrame | None,
+) -> NDArray[np.bool_]:
+    """DU-001's date-bounded oldest-vintage admission, one cell per (origin, node).
+
+    A cell is proxied only when the origin's as-of date precedes the series'
+    first vintage, so the mask genuinely varies by origin and stops at ``FV_s``
+    rather than tagging the whole column.  Every admitted cell is checked against
+    the supplied oldest vintage: admitting the latest revision with the mask
+    switched off is exactly what DU-001 forbids.
+    """
+    count, columns = values.shape
+    proxy = np.zeros((count, columns), dtype=bool)
+    requested = tuple(proxy_nodes)
+    if not requested:
+        return proxy
+    for node in requested:
+        if node not in nodes:
+            raise AuxiliaryLabelError(f"proxy node {node!r} is not a target of this table")
+    if len(set(requested)) != len(requested):
+        raise AuxiliaryLabelError("proxy nodes must be unique")
+    if proxy_first_vintage is None:
+        raise AuxiliaryLabelError(
+            "a DU-001 proxy needs the series' first vintage (proxy_first_vintage); "
+            "a proxy cannot be admitted without the date that bounds it"
+        )
+    if proxy_oldest_levels is None:
+        raise AuxiliaryLabelError(
+            "a DU-001 proxy needs the oldest vintage's values (proxy_oldest_levels); "
+            "a proxy cannot be admitted without verifying the value it admits"
+        )
+    missing = [node for node in requested if node not in proxy_first_vintage]
+    extra = [node for node in proxy_first_vintage if node not in set(requested)]
+    if missing or extra:
+        raise AuxiliaryLabelError(
+            f"proxy_first_vintage must name exactly the proxy nodes; missing {missing}, "
+            f"unexpected {extra}"
+        )
+    oldest = _matrix(proxy_oldest_levels, requested, "proxy_oldest_levels")
+    if not isinstance(proxy_oldest_levels.index, pd.PeriodIndex) or not (
+        proxy_oldest_levels.index.equals(months)
+    ):
+        raise AuxiliaryLabelError("proxy_oldest_levels must share the levels month grid")
+
+    as_of = np.asarray([month.end_time for month in months], dtype="datetime64[ns]")
+    for node in requested:
+        column = nodes.index(node)
+        first_vintage = np.datetime64(_timestamp(proxy_first_vintage[node], "proxy_first_vintage"), "ns")
+        window = as_of < first_vintage
+        admitted = window & np.isfinite(values[:, column])
+        if not bool(admitted.any()):
+            continue
+        oldest_column = oldest[:, requested.index(node)]
+        if not bool(np.array_equal(values[admitted, column], oldest_column[admitted])):
+            offending = int(np.flatnonzero(admitted & (values[:, column] != oldest_column))[0])
+            raise AuxiliaryLabelError(
+                f"proxy node {node!r} is not the oldest vintage at {months[offending]}: "
+                f"the supplied level {values[offending, column]!r} differs from the oldest "
+                f"vintage value {oldest_column[offending]!r}"
+            )
+        proxy[admitted, column] = True
+    return proxy

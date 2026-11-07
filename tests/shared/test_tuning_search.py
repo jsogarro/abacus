@@ -14,7 +14,9 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
 import numpy as np
+import pandas as pd
 
+from abacus_core import timing
 from abacus_core.experiment_contracts import ContractViolation
 from abacus_core.tuning import cli
 from abacus_core.tuning.protocol import (
@@ -33,7 +35,29 @@ from abacus_core.tuning.search import (
     run_plan,
 )
 
-ORIGINS_PER_FOLD = 2
+#: The registered quarterly geometry (Amendment 3), cached per horizon because
+#: building 104 folds four times per test is pure overhead.
+_GEOMETRY: dict[int, tuple[timing.FoldWindow, ...]] = {}
+
+
+def quarterly_geometry(horizon: int) -> tuple[timing.FoldWindow, ...]:
+    """Amendment 3's registered rolling geometry, the one PR-3.14 was frozen against."""
+    cached = _GEOMETRY.get(horizon)
+    if cached is None:
+        declared = timing.TimingPolicy(
+            mode="rolling",
+            rolling_window_years=10,
+            validation_months=0,
+            test_months=3,
+            embargo_months=max(3, horizon - 1),
+            purge_months=horizon,
+            stage_id="3.1.2",
+            rolling_status="verified",
+        )
+        index = pd.date_range("1990-01-31", periods=432, freq="ME")   # 1990-01 .. 2025-12
+        cached = timing.build_monthly_folds(index, declared, n_folds=None, min_train_months=1)
+        _GEOMETRY[horizon] = cached
+    return cached
 
 
 def config_values(count: int) -> dict[str, float]:
@@ -50,11 +74,16 @@ class SyntheticRunner:
         *,
         incomplete: frozenset[str] = frozenset(),
         misalign: str | None = None,
+        poison_folds: frozenset[int] = frozenset(),
     ) -> None:
         self.values = values
         self.incomplete = incomplete
         self.misalign = misalign
+        self.poison_folds = poison_folds
         self.calls: list[tuple[str, str, int, tuple[int, ...]]] = []
+
+    def fold_windows(self, horizon: int) -> tuple[timing.FoldWindow, ...]:
+        return quarterly_geometry(horizon)
 
     def run(
         self,
@@ -64,9 +93,12 @@ class SyntheticRunner:
         folds: tuple[int, ...],
     ) -> ResultRecord:
         self.calls.append((cell.cell_id, config_id, seed, folds))
-        forecast = np.full(ORIGINS_PER_FOLD, self.values[config_id], dtype=np.float64)
-        labels = np.zeros(ORIGINS_PER_FOLD, dtype=np.float64)
-        mask = np.ones(ORIGINS_PER_FOLD, dtype=bool)
+        window = {item.fold_id: item for item in self.fold_windows(cell.horizon)}[folds[0]]
+        count = len(window.test_positions)
+        value = np.inf if folds[0] in self.poison_folds else self.values[config_id]
+        forecast = np.full(count, value, dtype=np.float64)
+        labels = np.zeros(count, dtype=np.float64)
+        mask = np.ones(count, dtype=bool)
         returned_cell = Cell(horizon=1, supervision="cpi_only") if self.misalign == "cell" else cell
         returned_config = "c99" if self.misalign == "config" else config_id
         return ResultRecord(
@@ -115,6 +147,22 @@ class BaselineDriverTest(unittest.TestCase):
         plan = SearchPlan.baseline()
         run = run_plan(plan, SyntheticRunner(config_values(1)), configs_for(plan, 1))
         self.assertEqual(run.stages, plan_stage_sequence())
+
+    def test_scoring_stops_at_the_registered_whole_quarter_trim(self) -> None:
+        """Fold 39 is not scoreable at any horizon, so its non-finite forecast is never pooled.
+
+        The fits still happen — the trim decides scoring membership, not the fit
+        budget — so a run that scores fold 39 would raise on the infinite value
+        instead of selecting c00 with loss 0.
+        """
+        plan = SearchPlan.baseline()
+        runner = SyntheticRunner(config_values(2), poison_folds=frozenset({39}))
+        run = run_plan(plan, runner, configs_for(plan, 2))
+
+        for selection in run.selections:
+            self.assertEqual(selection.candidate_id, "c00")
+            self.assertAlmostEqual(selection.loss, 0.0)
+        self.assertEqual(run.rounds[0].new_fits, 2 * 3 * 40 * len(plan.cells))
 
 
 class ScenarioDriverTest(unittest.TestCase):
