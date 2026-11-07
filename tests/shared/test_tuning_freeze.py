@@ -37,6 +37,7 @@ from abacus_core.tuning.freeze import (
     SelectedConfig,
     SelectionTrace,
     check_freeze,
+    decode_candidate_id,
     load_frozen,
     oos_config,
     record_from_document,
@@ -56,7 +57,9 @@ from abacus_core.tuning.protocol import (
 from abacus_core.tuning.registry import (
     BASELINE_HEAD_ID,
     BASELINE_NEURAL_ID,
+    CPI_ONLY_LOSS_WEIGHT,
     FIXED_CONSTANTS,
+    FORECAST_ALL_BASE_LOSS_WEIGHT,
     HEAD_PROFILES,
     NEURAL_PROFILES,
     registry_digest,
@@ -93,7 +96,13 @@ def cell_of(record: FreezeRecord, cell: Cell) -> CellFreeze:
 
 
 def with_floor(item: CellFreeze, floor: int, *, final_digest: str | None = None) -> CellFreeze:
-    """The same cell freeze, consistently re-published at another approved floor."""
+    """The selected floor and graph provenance, re-published at another approved floor.
+
+    This moves only the configuration and the graph; the winning candidate id
+    still names the old floor, so a caller that wants a *consistent* record must
+    re-publish the winner too (``with_winner``), because the freeze checks that
+    the winner decodes to the selected settings.
+    """
     selected = replace(item.selected, df_floor=floor)
     graph = replace(
         item.graph,
@@ -108,6 +117,22 @@ def replace_cell(record: FreezeRecord, item: CellFreeze) -> FreezeRecord:
         record,
         cells=tuple(item if other.cell == item.cell else other for other in record.cells),
     )
+
+
+def with_winner(item: CellFreeze, losses: tuple[tuple[str, float], ...]) -> CellFreeze:
+    """The same cell freeze with a different evaluated union, and its minimum as winner."""
+    evaluations = tuple(Evaluation(candidate_id=name, loss=loss) for name, loss in losses)
+    winner = select_min_mse(evaluations)
+    return replace(
+        item,
+        selected_candidate_id=winner,
+        candidate_ids=tuple(sorted(name for name, _ in losses)),
+        selection=SelectionTrace(evaluations=evaluations, winner=winner),
+    )
+
+
+def forecast_all_cell(record: FreezeRecord) -> Cell:
+    return next(item.cell for item in record.cells if item.cell.supervision == "forecast_all")
 
 
 class TempDirTestCase(unittest.TestCase):
@@ -407,8 +432,11 @@ class IndependentVerificationTest(unittest.TestCase):
         self.assertEqual(first.horizon, second.horizon)
         self.assertNotEqual(first.supervision, second.supervision)
         source = cell_of(record, first)
-        shared = with_floor(cell_of(record, second), 20, final_digest=source.graph.final_digest)
-        legitimate = replace_cell(replace_cell(record, with_floor(source, 30)), shared)
+        moved = with_floor(cell_of(record, second), 20, final_digest=source.graph.final_digest)
+        # The winning id has to follow the floor: the freeze now requires it to
+        # decode to the selected configuration, which is at floor 20 here.
+        shared = with_winner(moved, (("C-A4-N9-G20", 0.001), ("C-A4-N3-G15", 0.9)))
+        legitimate = replace_cell(record, shared)
 
         check = check_freeze(legitimate, full_context(legitimate))
         self.assertTrue(check.ok, check.reasons)
@@ -531,6 +559,129 @@ class SelectionReproductionTest(unittest.TestCase):
         with self.assertRaises(FreezeViolation) as caught:
             replace(item, graph=replace(item.graph, df_floor=20))
         self.assertIn("graph provenance floor", str(caught.exception))
+
+
+class CandidateIdDecodingTest(unittest.TestCase):
+    """The two legal id forms must decode to the settings they name."""
+
+    def test_an_initial_profile_and_its_composite_decode_to_the_same_settings(self) -> None:
+        initial = decode_candidate_id("I-A4-N9", supervision="cpi_only")
+        composite = decode_candidate_id("C-A4-N9-G30", supervision="cpi_only")
+        self.assertEqual(initial.settings(), composite.settings())
+        self.assertEqual(initial.head.candidate_id, BASELINE_HEAD_ID)
+        self.assertEqual(initial.neural.candidate_id, BASELINE_NEURAL_ID)
+        self.assertEqual(initial.df_floor, 30)
+        self.assertEqual(initial.lambda_weight, CPI_ONLY_LOSS_WEIGHT)
+        self.assertEqual(composite.to_dict(), initial.to_dict())
+
+    def test_the_supervision_supplies_the_lambda_the_id_does_not_name(self) -> None:
+        cpi_only = decode_candidate_id("C-A4-N9-G30", supervision="cpi_only")
+        forecast_all = decode_candidate_id("C-A4-N9-G30", supervision="forecast_all")
+        self.assertEqual(cpi_only.lambda_weight, CPI_ONLY_LOSS_WEIGHT)
+        self.assertEqual(forecast_all.lambda_weight, FORECAST_ALL_BASE_LOSS_WEIGHT)
+        self.assertNotEqual(cpi_only.settings(), forecast_all.settings())
+
+    def test_a_forecast_all_addition_names_its_own_lambda_and_base_row(self) -> None:
+        addition = decode_candidate_id("C-A4-F15-G30", supervision="forecast_all")
+        self.assertEqual(addition.neural.candidate_id, BASELINE_NEURAL_ID)
+        self.assertEqual(addition.lambda_weight, 0.1)
+        self.assertNotEqual(
+            addition.settings(),
+            decode_candidate_id("C-A4-N9-G30", supervision="forecast_all").settings(),
+        )
+
+    def test_a_malformed_or_unapproved_id_is_refused(self) -> None:
+        for candidate_id in (
+            "",
+            "C-A4-N9",
+            "A4-N9-G30",
+            "C-A9-N9-G30",
+            "C-A4-N99-G30",
+            "C-A4-N9-G25",
+            "I-broken",
+        ):
+            with self.subTest(candidate_id=candidate_id), self.assertRaises(FreezeViolation):
+                decode_candidate_id(candidate_id, supervision="cpi_only")
+
+
+class DecodedWinnerTest(unittest.TestCase):
+    """The freeze must lock the winning configuration, compared by decoded settings."""
+
+    def test_the_reviewer_reproduction_is_rejected(self) -> None:
+        # Selected A4/N9/floor 30; the trace's minimum is A4/N3/floor 20.
+        record = synthetic_test_freeze()
+        item = cell_of(record, all_cells()[0])
+        self.assertEqual(item.selected.composite_id, "C-A4-N9-G30")
+        challenged = with_winner(
+            item, (("C-A4-N3-G20", 0.001), ("C-A4-N9-G30", 0.9))
+        )
+        self.assertEqual(challenged.selected_candidate_id, "C-A4-N3-G20")
+        tampered = replace_cell(record, challenged)
+        check = check_freeze(tampered, full_context(tampered))
+        self.assertFalse(check.ok)
+        # The winner/selected disagreement is the only contradiction in the record.
+        self.assertEqual(len(check.reasons), 1, check.reasons)
+        self.assertIn("C-A4-N3-G20", check.reasons[0])
+        self.assertIn("decodes to", check.reasons[0])
+        self.assertIn("selected configuration", check.reasons[0])
+
+    def test_an_initial_profile_winner_naming_the_same_settings_passes(self) -> None:
+        # No id-string comparison: I-A4-N9 and C-A4-N9-G30 are one configuration.
+        record = synthetic_test_freeze()
+        challenged = replace(
+            record,
+            cells=tuple(
+                with_winner(item, (("I-A4-N9", 0.001), ("C-A4-N9-G30", 0.9)))
+                for item in record.cells
+            ),
+        )
+        for item in challenged.cells:
+            self.assertEqual(item.selected_candidate_id, "I-A4-N9")
+            self.assertNotEqual(
+                item.selected_candidate_id, item.selected.composite_id
+            )
+        check = check_freeze(challenged, full_context(challenged))
+        self.assertTrue(check.ok, check.reasons)
+
+    def test_a_winner_at_another_df_floor_is_rejected(self) -> None:
+        record = synthetic_test_freeze()
+        item = cell_of(record, all_cells()[0])
+        challenged = with_winner(
+            item, (("C-A4-N9-G15", 0.001), ("C-A4-N9-G30", 0.9))
+        )
+        tampered = replace_cell(record, challenged)
+        check = check_freeze(tampered, full_context(tampered))
+        self.assertFalse(check.ok)
+        self.assertEqual(len(check.reasons), 1, check.reasons)
+        self.assertIn("decodes to", check.reasons[0])
+        self.assertIn("'df_floor': 15", check.reasons[0])
+
+    def test_a_winner_at_another_lambda_is_rejected(self) -> None:
+        record = synthetic_test_freeze()
+        cell = forecast_all_cell(record)
+        item = cell_of(record, cell)
+        self.assertEqual(item.selected.lambda_weight, FORECAST_ALL_BASE_LOSS_WEIGHT)
+        # F15 is N9 at lambda 0.1, not the selected forecast-all base weight.
+        challenged = with_winner(
+            item, (("C-A4-F15-G30", 0.001), ("C-A4-N9-G30", 0.9))
+        )
+        tampered = replace_cell(record, challenged)
+        check = check_freeze(tampered, full_context(tampered))
+        self.assertFalse(check.ok)
+        self.assertEqual(len(check.reasons), 1, check.reasons)
+        self.assertIn("decodes to", check.reasons[0])
+        self.assertIn("'lambda': 0.1", check.reasons[0])
+
+    def test_the_gate_refuses_the_same_disagreement(self) -> None:
+        record = synthetic_test_freeze()
+        challenged = with_winner(
+            cell_of(record, all_cells()[0]),
+            (("C-A4-N3-G20", 0.001), ("C-A4-N9-G30", 0.9)),
+        )
+        tampered = replace(replace_cell(record, challenged), test_only=False)
+        with self.assertRaises(FreezeViolation) as caught:
+            require_frozen(tampered, full_context(tampered))
+        self.assertIn("C-A4-N3-G20", str(caught.exception))
 
 
 class GuardTest(unittest.TestCase):

@@ -2595,7 +2595,15 @@ modules define them. D-061 and #207 D-071 put the target scale, both linear
 heads and the trained rows on one membership, `JointDesign.positions`, so the
 OLS start and the gradient path cannot disagree about which origins the fold
 owns. No early stopping, no validation data, no scheduler, no gradient
-clipping and no test-origin scoring: the caller scores.
+clipping and no scoring: the caller scores.
+
+The registered objective is pooled CPI MSE on the fold's validation origins, so
+after fitting the module builds the fold's held-out rows with
+`decomposition.build_joint_test_rows` and runs the fitted encoder, R-GAT, skip
+path, decoder and heads over them. Those arrays are `test_predictions`; the
+training-row arrays are `train_predictions` and may not be scored. No fitted
+network, head or module is returned, so one candidate can never be warm-started
+from another (spec 2.5).
 
 - `APPROVED_HEADS`, `APPROVED_LEARNING_RATES`, `APPROVED_WIDTHS`,
   `APPROVED_DROPOUTS`, `APPROVED_EPOCHS`, `APPROVED_LAMBDAS` and
@@ -2610,15 +2618,22 @@ clipping and no test-origin scoring: the caller scores.
 - `class FoldInputs`: `fold`, `horizon`, `lag_months`, `panels` (per grid
   position), `cpi_histories`, `component_histories`, `labels`,
   `label_known_at`, `targets`, `fit_mask`, `target_nodes` and `graph` — the
-  whole bundle, which is why `tuning.providers` exists to assemble it.
+  whole bundle, which is why `tuning.providers` exists to assemble it. The
+  panels and the two history maps must cover the fold's **test** positions as
+  well as its training ones, because the held-out rows are built from them; a
+  bundle that omits one raises `FoldFitError`.
 - `lookback_windows(panels, positions, lookback) -> Tensor`: the causal
   window tensor for the given grid positions, left-padded and never reaching
   past an origin.
 - `fit_one_fold(inputs, *, head, neural, lam, seed) -> FitResult`: the joint
   OLS start, both heads, the encoder, the R-GAT and the decoder, then
-  `fit_fixed_epochs`. `FitResult` carries `predictions`,
-  `step_zero_predictions` (the state before the first optimiser step, which
-  the tests compare with an independently computed least squares),
+  `fit_fixed_epochs`. `FitResult` carries the held-out side — `test_positions`,
+  `test_origins`, `test_predictions` (the only scorable array),
+  `test_step_zero_predictions`, `test_labels` and `test_exclusions` — and the
+  training side as `train_positions`, `train_origins`, `train_predictions`,
+  `train_step_zero_predictions`, `train_labels` and `train_mask`, where the
+  step-zero arrays are the state before the first optimiser step that the tests
+  compare with an independently computed least squares. It also carries
   `target_scale`, `losses`, `ar_rows`, `joint_rows`, the two exclusion maps,
   `rank` and `rank_deficient`.
 - `class FoldFitError(ValueError)`.
@@ -2628,7 +2643,7 @@ clipping and no test-origin scoring: the caller scores.
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
-`test_model_aux_labels.py` (17), `test_model_fold_fit.py` (14) and
+`test_model_aux_labels.py` (17), `test_model_fold_fit.py` (20) and
 `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
@@ -2950,7 +2965,9 @@ owns the step from "the canonical as-of histories and folds" to that bundle.
   positions, `lag_months`, `label_known_at`, per-`(horizon, fold)` graphs,
   `label_bound`, `endpoint_known_at`, `proxy_nodes` and DU-001's proxy
   metadata (`proxy_first_vintage` and `proxy_oldest_levels`). A proxy node
-  without both is refused here, before any label table is built.
+  without both is refused here, before any label table is built. The panels
+  and histories must carry an entry for every origin a fold touches, training
+  and test alike.
 - `class RealDataProvider` and `canonical_provider(inputs=None)`: builds the
   panels through `model.tensors.build_panel_tensor` and the labels through
   `model.aux_labels.build_auxiliary_labels`. It cannot *acquire* the inputs,
@@ -2958,6 +2975,9 @@ owns the step from "the canonical as-of histories and folds" to that bundle.
   `CANONICAL_PREREQUISITES` (the PR #201 fold path, the as-of histories, the
   Arm-1 representation and the 30-node panel construction) rather than
   returning an empty provider, an empty fold list or a zero head.
+  `fold_inputs` likewise refuses a fold whose **test** origins have no as-of
+  panel or no complete CPI/component history: the held-out rows cannot be
+  built without them, and a fold that cannot be scored is not a fold.
   `provider_readiness(inputs)` reports the same state as data.
 - `class SyntheticProvider(periods=84, train_months=36, seed=0, horizons=(1,),
   seasonal_nodes=…, proxy_nodes=())`: a tests-only provider that manufactures
@@ -3109,11 +3129,17 @@ is claimed. That is why verification takes an external context.
   digest)` and `class GraphProvenance(df_floor, candidate_digest, raw_digest,
   final_digest, fallback_used, fallback_rule, fallback_min_observations)`: the
   scoring reference identity and the graph's provenance.
-- `class SelectedConfig(head, neural, lambda_weight, df_floor)`,
-  `class SelectionTrace(evaluations, winner)` and `class CellFreeze(cell,
-  selected_candidate_id, selected, candidate_ids, selection, folds, seeds,
-  origins, mase_reference, graph, results_digest, evidence_digest)`: one
-  selected cell, with the evaluated candidate union it was chosen from.
+- `class SelectedConfig(head, neural, lambda_weight, df_floor)` with
+  `composite_id` and `settings()`, `class DecodedCandidate(head, neural,
+  lambda_weight, df_floor)` with `decode_candidate_id(candidate_id, *,
+  supervision)`, `class SelectionTrace(evaluations, winner)` and
+  `class CellFreeze(cell, selected_candidate_id, selected, candidate_ids,
+  selection, folds, seeds, origins, mase_reference, graph, results_digest,
+  evidence_digest)`: one selected cell, with the evaluated candidate union it
+  was chosen from. The decoder resolves both legal id forms — a composite
+  (`C-A4-N9-G30`) and an initial profile (`I-A4-N9`) — into the same four
+  settings, taking the lambda an id does not spell out from the cell's
+  supervision and the initial floor from the registry.
 - `class BenchmarkFreeze(benchmark_id, horizon, status, candidate_id, detail,
   results_digest)`, `class PlanIdentity(name, digest)` and `class
   FreezeRecord(freeze_id, plan, registry_digest, policy, cells, benchmarks,
@@ -3131,7 +3157,11 @@ is claimed. That is why verification takes an external context.
   authorises_real_execution)` and `check_freeze(record, expected)`:
   `ok` means "no contradiction was found"; `unverified` names expectations the
   caller did not supply, and `authorises_real_execution` is the separate
-  answer to whether the gate would pass.
+  answer to whether the gate would pass. Besides re-deriving the minimum-MSE
+  winner, the check decodes the winner's id and requires its settings to equal
+  `selected`, so a freeze cannot lock a configuration the selection did not
+  choose — and an `I-…` winner naming the same configuration as a `C-…` id is
+  accepted rather than rejected on the id string.
 - `require_frozen(record, expected)`, `require_test_graph_access(record,
   expected)` and `require_no_retuning(record, expected, cells)`: the real
   gates. `require_frozen` refuses a test-only artefact, an incomplete result
@@ -3171,10 +3201,10 @@ imported inside their commands so `plan` keeps the lighter import surface.
 
 ### Tests
 
-`tests/shared/test_tuning_protocol.py` (27 tests), `test_tuning_selection.py`
-(18), `test_tuning_search.py` (23), `test_tuning_registry.py` (47),
-`test_tuning_graph.py` (32), `test_tuning_providers.py` (13),
-`test_tuning_benchmarks.py` (48) and `test_tuning_freeze.py` (67) — 275 tests.
+`tests/shared/test_tuning_protocol.py` (34 tests), `test_tuning_selection.py`
+(18), `test_tuning_search.py` (24), `test_tuning_registry.py` (47),
+`test_tuning_graph.py` (32), `test_tuning_providers.py` (16),
+`test_tuning_benchmarks.py` (48) and `test_tuning_freeze.py` (76) — 295 tests.
 The search suite runs the baseline and both de-escalation records through the
 same `run_plan` and requires the fit counts the record implies rather than a
 literal; the registry suite verifies every approved vector and proves a

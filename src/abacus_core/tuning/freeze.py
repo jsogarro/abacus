@@ -97,6 +97,8 @@ __all__: tuple[str, ...] = (
     "MaseReference",
     "GraphProvenance",
     "SelectedConfig",
+    "DecodedCandidate",
+    "decode_candidate_id",
     "SelectionTrace",
     "CellFreeze",
     "BenchmarkStatus",
@@ -918,6 +920,10 @@ class SelectedConfig:
         """The registered cross-block id for this exact combination."""
         return f"C-{self.head.candidate_id}-{self.neural.candidate_id}-G{self.df_floor:02d}"
 
+    def settings(self) -> tuple[HeadProfile, NeuralProfile, float, int]:
+        """The four tuned settings, in the form a candidate id decodes into."""
+        return (self.head, self.neural, self.lambda_weight, self.df_floor)
+
     def to_dict(self) -> dict[str, object]:
         return {
             "head": self.head.to_dict(),
@@ -964,6 +970,120 @@ class SelectedConfig:
             lambda_weight=_number(table["lambda"], f"{where}.lambda"),
             df_floor=_integer(table["df_floor"], f"{where}.df_floor"),
         )
+
+
+@dataclass(frozen=True, slots=True)
+class DecodedCandidate:
+    """A candidate id resolved into the exact settings it names.
+
+    A freeze must be able to say "the winner is the configuration that was
+    selected" without comparing id strings, because two legal id forms name the
+    same configuration: an initial profile (``I-A4-N9``) and a composite
+    (``C-A4-N9-G30``) both mean head A4, neural row N9, lambda 0 or the
+    forecast-all base weight, and df floor 30.
+    """
+
+    head: HeadProfile
+    neural: NeuralProfile
+    lambda_weight: float
+    df_floor: int
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.head, HeadProfile):
+            raise FreezeViolation("a decoded candidate needs a registry HeadProfile row")
+        if not isinstance(self.neural, NeuralProfile):
+            raise FreezeViolation("a decoded candidate needs a registry NeuralProfile row")
+        if _require_finite_float("decoded lambda", self.lambda_weight) not in APPROVED_LAMBDAS:
+            raise FreezeViolation(
+                f"decoded lambda {self.lambda_weight!r} is not one of {sorted(APPROVED_LAMBDAS)}"
+            )
+        if _require_positive_int("decoded df_floor", self.df_floor) not in DF_FLOORS:
+            raise FreezeViolation(
+                f"decoded df floor {self.df_floor!r} is not one of {DF_FLOORS}"
+            )
+
+    def settings(self) -> tuple[HeadProfile, NeuralProfile, float, int]:
+        """The four tuned settings, comparable with :meth:`SelectedConfig.settings`."""
+        return (self.head, self.neural, self.lambda_weight, self.df_floor)
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "head": self.head.to_dict(),
+            "neural": self.neural.to_dict(),
+            "lambda": self.lambda_weight,
+            "df_floor": self.df_floor,
+        }
+
+
+_COMPOSITE_CANDIDATE: Final = re.compile(
+    r"\AC-(?P<head>[A-Z][A-Z0-9]*[0-9])-(?P<neural>[A-Z][A-Z0-9]*[0-9])-G(?P<floor>[0-9]{2})\Z"
+)
+_INITIAL_CANDIDATE: Final = re.compile(
+    r"\AI-(?P<head>[A-Z][A-Z0-9]*[0-9])-(?P<neural>[A-Z][A-Z0-9]*[0-9])\Z"
+)
+
+
+def decode_candidate_id(candidate_id: str, *, supervision: Supervision) -> DecodedCandidate:
+    """Decode a ``C-…`` or ``I-…`` candidate id into the settings it names.
+
+    The lambda an id does not spell out comes from ``supervision``: the twelve
+    A.11.1 neural rows run at the forecast-all base weight, or at the CPI-only
+    weight in a CPI-only cell.  The six forecast-all additions (``F13``…``F18``)
+    name their own lambda.  An initial profile carries no floor, so it uses the
+    registered initial floor.  Anything that does not resolve to an approved row
+    is refused rather than guessed at.
+    """
+    if not isinstance(candidate_id, str):
+        raise FreezeViolation("a candidate id must be a string")
+    if supervision not in SUPERVISIONS:
+        raise FreezeViolation(f"candidate supervision must be one of {SUPERVISIONS}")
+    composite = _COMPOSITE_CANDIDATE.fullmatch(candidate_id)
+    initial = _INITIAL_CANDIDATE.fullmatch(candidate_id)
+    if composite is not None:
+        floor = int(composite.group("floor"))
+        head_id = composite.group("head")
+        neural_id = composite.group("neural")
+    elif initial is not None:
+        floor = INITIAL_DF_FLOOR
+        head_id = initial.group("head")
+        neural_id = initial.group("neural")
+    else:
+        raise FreezeViolation(
+            f"candidate id {candidate_id!r} is neither C-<head>-<neural>-G<floor> nor "
+            "I-<head>-<neural>"
+        )
+    if floor not in DF_FLOORS:
+        raise FreezeViolation(
+            f"candidate id {candidate_id!r} names df floor {floor}, which is not one of "
+            f"{list(DF_FLOORS)}"
+        )
+    head = next((row for row in HEAD_PROFILES if row.candidate_id == head_id), None)
+    if head is None:
+        raise FreezeViolation(
+            f"candidate id {candidate_id!r} names head {head_id!r}, which is not an "
+            f"approved A.7.1 row ({[row.candidate_id for row in HEAD_PROFILES]})"
+        )
+    base_lambda = (
+        CPI_ONLY_LOSS_WEIGHT if supervision == "cpi_only" else FORECAST_ALL_BASE_LOSS_WEIGHT
+    )
+    neural = next((row for row in NEURAL_PROFILES if row.candidate_id == neural_id), None)
+    if neural is not None:
+        weight = base_lambda
+    else:
+        addition = next(
+            (row for row in FORECAST_ALL_PROFILES if row.candidate_id == neural_id), None
+        )
+        if addition is None:
+            raise FreezeViolation(
+                f"candidate id {candidate_id!r} names neural {neural_id!r}, which is not an "
+                f"approved A.11.1 row ({[row.candidate_id for row in NEURAL_PROFILES]} or "
+                f"{[row.candidate_id for row in FORECAST_ALL_PROFILES]})"
+            )
+        neural = next(
+            row for row in NEURAL_PROFILES if row.candidate_id == addition.base_neural_id
+        )
+        weight = addition.lambda_weight
+    return DecodedCandidate(head=head, neural=neural, lambda_weight=weight, df_floor=floor)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1663,15 +1783,39 @@ def _check_cell(
             f"eligible pooled MSE, which is {reproduced!r}"
         )
 
+    # The winner's id must name the configuration the freeze locks, compared by
+    # decoded settings: an initial-profile id and a composite id that name the
+    # same head, neural row, lambda and floor are the same configuration, so an
+    # id-string comparison would falsely reject a legal winner.
+    try:
+        decoded = decode_candidate_id(
+            item.selected_candidate_id, supervision=item.cell.supervision
+        )
+    except FreezeViolation as error:
+        reasons.append(
+            f"{cell_id}: the recorded winner {item.selected_candidate_id!r} cannot be decoded "
+            f"into approved settings: {error}"
+        )
+    else:
+        if decoded.settings() != item.selected.settings():
+            reasons.append(
+                f"{cell_id}: the recorded winner {item.selected_candidate_id!r} decodes to "
+                f"{decoded.to_dict()} but the selected configuration is "
+                f"{item.selected.to_dict()}"
+            )
+
 
 def check_freeze(record: FreezeRecord, expected: ExpectedContext) -> FreezeCheck:
     """Verify ``record`` against an independently supplied approved context.
 
     The record's own hash is checked first, then every scientific field is
     compared with ``expected`` rather than with the copy stored in the record, so
-    a wrong setting that was rehashed to look self-consistent still fails.
-    Expectations the caller did not supply are reported in ``unverified`` and
-    block ``authorises_real_execution``; they are never assumed to match.
+    a wrong setting that was rehashed to look self-consistent still fails.  The
+    recorded winner's id is decoded into its settings and required to equal the
+    selected configuration, so a freeze cannot lock a configuration the
+    selection did not choose.  Expectations the caller did not supply are
+    reported in ``unverified`` and block ``authorises_real_execution``; they are
+    never assumed to match.
     """
     if not isinstance(record, FreezeRecord):
         raise FreezeViolation("check_freeze needs a FreezeRecord")
@@ -1888,6 +2032,10 @@ def oos_config(
     the N = 20/40 sensitivity inherits the Arm-1 h = 6 configuration; nothing is
     retuned and every variant is fitted anew.  The five OOS seeds are the
     registered OOS set, never the validation set.
+
+    ``selected`` is what is inherited, and it is safe to inherit because
+    ``check_freeze`` now proves the recorded winner decodes to exactly those
+    settings — the configuration handed to OOS is the one the search chose.
 
     ``allow_test_only`` exists only so a synthetic record can be inspected in a
     test or a demo; the default refuses it, and a real caller also passes

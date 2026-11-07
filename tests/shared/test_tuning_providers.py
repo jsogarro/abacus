@@ -44,8 +44,10 @@ class SyntheticProviderTests(unittest.TestCase):
         self.assertEqual(inputs.target_nodes[0], 0)
         self.assertEqual(synthetic.node_ids[0], "CPIAUCNS")
         result = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
-        self.assertTrue(np.isfinite(result.predictions).all())
-        self.assertGreater(len(result.positions), 0)
+        self.assertTrue(np.isfinite(result.train_predictions).all())
+        self.assertTrue(np.isfinite(result.test_predictions).all())
+        self.assertGreater(len(result.train_positions), 0)
+        self.assertEqual(result.test_positions, inputs.fold.test_positions)
 
     def test_the_folds_are_horizon_specific_and_validation_only(self):
         synthetic = SyntheticProvider(horizons=(1, 6))
@@ -73,6 +75,55 @@ class SyntheticProviderTests(unittest.TestCase):
     def test_a_missing_graph_is_a_readiness_failure(self):
         synthetic = provider()
         partial = replace(synthetic.canonical_inputs, graphs={})
+        with self.assertRaises(ReadinessError):
+            RealDataProvider(partial).fold_inputs(1, 0)
+
+    def test_a_missing_test_origin_panel_is_a_readiness_failure(self):
+        synthetic = provider()
+        inputs = synthetic.canonical_inputs
+        held_out = synthetic.fold(1, 0).test_positions[0]
+        partial = replace(
+            inputs, panels={p: v for p, v in inputs.panels.items() if p != held_out}
+        )
+        readiness = provider_readiness(partial)
+        self.assertEqual(readiness.state, "blocked")
+        self.assertTrue(any("test positions" in reason for reason in readiness.reasons))
+        with self.assertRaises(ReadinessError) as raised:
+            RealDataProvider(partial).fold_inputs(1, 0)
+        message = str(raised.exception)
+        self.assertIn("test positions", message)
+        self.assertIn(str(held_out), message)
+
+    def test_a_missing_test_origin_history_is_a_readiness_failure(self):
+        synthetic = provider()
+        inputs = synthetic.canonical_inputs
+        held_out = synthetic.fold(1, 0).test_positions[0]
+        partial = replace(
+            inputs,
+            cpi_histories={
+                p: v for p, v in inputs.cpi_histories.items() if p != held_out
+            },
+        )
+        with self.assertRaises(ReadinessError) as raised:
+            RealDataProvider(partial).fold_inputs(1, 0)
+        message = str(raised.exception)
+        self.assertIn("test positions", message)
+        self.assertIn(str(held_out), message)
+        self.assertEqual(provider_readiness(partial).state, "blocked")
+
+    def test_a_partial_test_origin_component_history_is_a_readiness_failure(self):
+        synthetic = provider()
+        inputs = synthetic.canonical_inputs
+        held_out = synthetic.fold(1, 0).test_positions[-1]
+        incomplete = dict(inputs.component_histories[held_out])
+        incomplete.pop(next(iter(incomplete)))
+        partial = replace(
+            inputs,
+            component_histories={
+                **inputs.component_histories,
+                held_out: incomplete,
+            },
+        )
         with self.assertRaises(ReadinessError):
             RealDataProvider(partial).fold_inputs(1, 0)
 

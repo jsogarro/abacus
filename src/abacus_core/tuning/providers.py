@@ -15,6 +15,9 @@ per-origin as-of level histories, the adopted level representation, the
 publication dates, the DU-001 proxy tags and the per-``(horizon, fold)`` graph,
 it builds the panels through :func:`~abacus_core.model.tensors.build_panel_tensor`
 and the labels through :func:`~abacus_core.model.aux_labels.build_auxiliary_labels`.
+The panels and histories must cover every origin a fold touches, training and
+test alike: a fold's held-out rows are built from the same as-of inputs, so a
+provider that supplies training origins only is refused.
 
 What it cannot do is *acquire* those inputs.  The canonical quarterly fold path
 (PR #201), the as-of monthly histories and the Arm-1 representation are
@@ -124,7 +127,14 @@ class DataProvider(FoldProvider, Protocol):
         ...
 
     def fold_inputs(self, horizon: int, fold_id: int) -> FoldInputs:
-        """The complete fit bundle, or a raised failure — never a partial one."""
+        """The complete fit bundle, or a raised failure — never a partial one.
+
+        The bundle must cover the fold's **test** origins as well as its
+        training ones: an as-of panel and a CPI/component history per test
+        position, since the held-out rows the registered objective scores are
+        built from them.  A provider that supplies training inputs only is
+        refused rather than allowed to report an unscorable fold.
+        """
         ...
 
 
@@ -135,8 +145,11 @@ class CanonicalInputs:
     ``folds`` is keyed by horizon because the geometry is.  ``panels`` and the
     two history mappings are keyed by grid position: each origin carries the
     panel and the levels known *at that origin*, which is what keeps a later
-    vintage out of a raw feature (D-044).  ``levels`` is the adopted level
-    representation ``r`` on the whole month grid, used for the labels only.
+    vintage out of a raw feature (D-044).  An entry is needed for every origin a
+    fold touches — training **and** test — because the held-out rows
+    :func:`~abacus_core.model.decomposition.build_joint_test_rows` builds read
+    the same as-of inputs.  ``levels`` is the adopted level representation ``r``
+    on the whole month grid, used for the labels only.
     """
 
     folds: Mapping[int, tuple[FoldWindow, ...]]
@@ -289,6 +302,29 @@ class RealDataProvider:
             raise ReadinessError(
                 f"fold {fold_id} h={steps}: no as-of panel for training positions {absent}"
             )
+        no_test_panel = [
+            position for position in fold.test_positions
+            if position not in self._inputs.panels
+        ]
+        if no_test_panel:
+            raise ReadinessError(
+                f"fold {fold_id} h={steps}: no as-of panel for test positions "
+                f"{no_test_panel}; the held-out origins cannot be scored without one"
+            )
+        no_test_history = [
+            position for position in fold.test_positions
+            if position not in self._inputs.cpi_histories
+            or position not in self._inputs.component_histories
+            or any(
+                node not in self._inputs.component_histories[position]
+                for node in COMPONENT_NODES
+            )
+        ]
+        if no_test_history:
+            raise ReadinessError(
+                f"fold {fold_id} h={steps}: no complete CPI/component history for test "
+                f"positions {no_test_history}; the held-out rows cannot be built without one"
+            )
         table = self.labels(steps, fold)
         cpi = table.labels[:, 0].to(torch.float64).numpy()
         return FoldInputs(
@@ -335,6 +371,28 @@ def provider_readiness(inputs: CanonicalInputs | None) -> Readiness:
             if absent:
                 reasons.append(
                     f"h={horizon} fold {fold.fold_id} has no as-of panel at positions {absent}"
+                )
+            absent_test = [
+                position for position in fold.test_positions if position not in inputs.panels
+            ]
+            if absent_test:
+                reasons.append(
+                    f"h={horizon} fold {fold.fold_id} has no as-of panel at test positions "
+                    f"{absent_test}"
+                )
+            absent_history = [
+                position for position in fold.test_positions
+                if position not in inputs.cpi_histories
+                or position not in inputs.component_histories
+                or any(
+                    node not in inputs.component_histories[position]
+                    for node in COMPONENT_NODES
+                )
+            ]
+            if absent_history:
+                reasons.append(
+                    f"h={horizon} fold {fold.fold_id} has no complete test-origin history at "
+                    f"positions {absent_history}"
                 )
     if reasons:
         return Readiness(state="blocked", reasons=tuple(reasons))

@@ -21,18 +21,35 @@ Zero-decoder identity
 ---------------------
 ``MLPDecoder`` starts with its output layer at zero, so at step 0 ``g = 0`` and
 ``STGNN`` returns ``target_mean + linear_terms`` for CPI — exactly the joint OLS
-prediction the heads were initialised with.  ``FitResult.step_zero_predictions``
-records that state before the first optimiser step, and the test suite compares
-it with an independently computed least-squares fit.  The identity is the
-reason the neural model nests the linear benchmark rather than replacing it.
+prediction the heads were initialised with.  ``FitResult.train_step_zero_predictions``
+and ``FitResult.test_step_zero_predictions`` record that state on both row sets
+before the first optimiser step, and the test suite compares each with an
+independently computed least-squares fit.  The identity is the reason the neural
+model nests the linear benchmark rather than replacing it.
+
+Held-out rows, and why only they are scorable
+---------------------------------------------
+The registered objective is pooled CPI MSE on the fold's validation origins —
+the test origins — so a fit that reported only training-row output would select
+in sample.  After fitting, ``fit_one_fold`` builds the fold's held-out rows with
+:func:`~abacus_core.model.decomposition.build_joint_test_rows`, using the same
+AR columns the heads were fitted with, and runs the fitted encoder, R-GAT, skip
+path, decoder and linear heads over them.  Those arrays are
+``FitResult.test_predictions`` (and ``test_step_zero_predictions``), aligned to
+``FitResult.test_positions``.
+
+``train_predictions`` and ``train_step_zero_predictions`` describe the rows the
+fit trained on.  Neither may enter ``pooled_ensemble_mse``: they are diagnostics
+of the fit, not a forecast.
 
 What is deliberately absent
 ---------------------------
 No early stopping, no validation data, no scheduler, no gradient clipping and no
 fold-specific budget: ``fit_fixed_epochs`` runs exactly ``epochs`` full-batch
-updates and returns their losses.  No test-origin scoring happens here either —
-the caller scores; this module fits and reports the training-side predictions
-with their provenance.
+updates and returns their losses.  Nothing is scored here either — the caller
+scores — and no fitted network, head or module is returned, so one candidate can
+never be warm-started from another (spec 2.5).  Only arrays and provenance leave
+this module.
 """
 
 from __future__ import annotations
@@ -51,7 +68,14 @@ from torch import Tensor
 from ..seeding import seed_everything
 from ..timing import FoldWindow
 from .ar_skip import AR_HORIZONS, ArDesign, build_ar_design
-from .decomposition import JointDesign, build_joint_design, fit_fold_heads, linear_terms
+from .decomposition import (
+    COMPONENT_NODES,
+    JointDesign,
+    build_joint_design,
+    build_joint_test_rows,
+    fit_fold_heads,
+    linear_terms,
+)
 from .decoder import MLPDecoder, ModelOutput, STGNN
 from .loss import TargetScale, supervised_loss
 from .rgat import RGATStack
@@ -176,11 +200,18 @@ class FoldGraph:
 class FoldInputs:
     """Everything one fold's fit reads, assembled by a provider.
 
-    ``panels`` holds the as-of panel for each training origin (D-044): every
-    origin carries the panel built from the history known at that origin, so a
-    later vintage cannot enter a raw feature.  ``labels`` and ``label_known_at``
-    are the CPI design labels and their publication dates on the fold's month
-    grid; ``targets`` and ``fit_mask`` are the whole label table, CPI first.
+    ``panels`` holds the as-of panel for each origin the fold touches (D-044):
+    every origin carries the panel built from the history known at that origin,
+    so a later vintage cannot enter a raw feature.  The fold's **test** origins
+    need one too, because the held-out rows
+    :func:`~abacus_core.model.decomposition.build_joint_test_rows` builds read
+    the same as-of panels; a bundle that supplies training panels only cannot
+    produce a scorable forecast.  ``cpi_histories`` and ``component_histories``
+    likewise carry an entry per position, training and test alike.
+
+    ``labels`` and ``label_known_at`` are the CPI design labels and their
+    publication dates on the fold's month grid; ``targets`` and ``fit_mask`` are
+    the whole label table, CPI first.
     """
 
     fold: FoldWindow
@@ -214,17 +245,56 @@ class FoldInputs:
             raise FoldFitError("target_nodes must be non-negative integers")
         if not self.fold.train_positions:
             raise FoldFitError("the fold has no training positions")
+        if not self.fold.test_positions:
+            raise FoldFitError(
+                "the fold has no test positions; a fold fit reports the held-out origins "
+                "the objective scores"
+            )
+        without_panel = [p for p in self.fold.test_positions if p not in self.panels]
+        if without_panel:
+            raise FoldFitError(
+                f"test positions {without_panel} have no as-of panel; the held-out rows "
+                "cannot be built without one"
+            )
+        without_cpi = [p for p in self.fold.test_positions if p not in self.cpi_histories]
+        if without_cpi:
+            raise FoldFitError(
+                f"test positions {without_cpi} have no CPI history; the held-out AR terms "
+                "cannot be built without one"
+            )
+        without_components = [
+            p
+            for p in self.fold.test_positions
+            if p not in self.component_histories
+            or any(node not in self.component_histories[p] for node in COMPONENT_NODES)
+        ]
+        if without_components:
+            raise FoldFitError(
+                f"test positions {without_components} have no complete component history; "
+                "the held-out spread terms cannot be built without one"
+            )
 
 
 @dataclass(frozen=True, slots=True, eq=False)
 class FitResult:
     """One fold fit: origin-indexed predictions plus the provenance of the fit.
 
-    ``predictions`` is the trained model's output on the fit rows, in raw label
-    units, one row per ``positions`` entry and one column per target (CPI
-    first).  ``step_zero_predictions`` is the same tensor before the first
-    optimiser step, which is the joint OLS start.  Nothing here is a score: the
-    caller owns the scoring mask and the test origins.
+    ``test_predictions`` is the fitted model's output on the fold's **held-out
+    test origins**, in raw label units, one row per ``test_positions`` entry and
+    one column per target (CPI first).  It is the only scorable array here: the
+    registered objective is pooled CPI MSE on those origins, so
+    ``pooled_ensemble_mse`` takes ``test_predictions`` and never
+    ``train_predictions``.
+
+    ``train_predictions`` is the same model's output on the rows it trained on.
+    It is a diagnostic of the fit, not a forecast, and it may not be scored —
+    doing so would select in sample.  ``train_step_zero_predictions`` and
+    ``test_step_zero_predictions`` are the same two row sets before the first
+    optimiser step, which is the joint OLS start.
+
+    No fitted network, head or module is carried: every field is an array, a
+    plain value or provenance.  A live module could be reused as a warm start,
+    which spec 2.5 forbids.
     """
 
     fold_id: int
@@ -234,12 +304,18 @@ class FitResult:
     neural: NeuralSpec
     lam: float
     df_floor: int
-    positions: tuple[int, ...]
-    origins: tuple[pd.Timestamp, ...]
-    predictions: NDArray[np.float64]
-    step_zero_predictions: NDArray[np.float64]
-    labels: NDArray[np.float64]
-    mask: NDArray[np.bool_]
+    train_positions: tuple[int, ...]
+    train_origins: tuple[pd.Timestamp, ...]
+    train_predictions: NDArray[np.float64]
+    train_step_zero_predictions: NDArray[np.float64]
+    train_labels: NDArray[np.float64]
+    train_mask: NDArray[np.bool_]
+    test_positions: tuple[int, ...]
+    test_origins: tuple[pd.Timestamp, ...]
+    test_predictions: NDArray[np.float64]
+    test_step_zero_predictions: NDArray[np.float64]
+    test_labels: NDArray[np.float64]
+    test_exclusions: Mapping[str, int]
     target_scale: TargetScale
     losses: tuple[float, ...]
     ar_rows: int
@@ -264,7 +340,9 @@ class FitResult:
             "neural": self.neural.to_dict(),
             "lambda": self.lam,
             "df_floor": self.df_floor,
-            "rows": len(self.positions),
+            "train_rows": len(self.train_positions),
+            "test_rows": len(self.test_positions),
+            "test_exclusions": dict(self.test_exclusions),
             "ar_rows": self.ar_rows,
             "joint_rows": self.joint_rows,
             "ar_exclusions": dict(self.ar_exclusions),
@@ -357,6 +435,10 @@ def fit_one_fold(
     the model entry point (spec 2.4).  Heads, model and optimiser are built
     fresh on every call, so nothing trained survives into the next candidate or
     seed.
+
+    The returned ``test_predictions`` are the fitted model's output on this
+    fold's held-out test origins — one call covers one fold, never several, and
+    never the concatenated scored origin set across folds.
     """
     weight = _check_lambda(lam)
     _check_seed(seed)
@@ -372,6 +454,22 @@ def fit_one_fold(
             raise FoldFitError(f"position {position} has no as-of panel")
         _grid(panel, inputs.fold)
 
+    test_rows = build_joint_test_rows(
+        design,
+        inputs.cpi_histories,
+        inputs.component_histories,
+        fold=inputs.fold,
+        labels=inputs.labels,
+        lag_months=inputs.lag_months,
+    )
+    if not test_rows.positions:
+        raise FoldFitError(
+            f"fold {inputs.fold.fold_id} h={horizon}: no held-out test row to score"
+        )
+    for position in test_rows.positions:
+        panel = inputs.panels[position]
+        _grid(panel, inputs.fold)
+
     seed_everything(seed)
     torch.manual_seed(seed)
 
@@ -385,6 +483,10 @@ def fit_one_fold(
     y = torch.nan_to_num(inputs.targets[rows]).to(torch.float32)
     mask = inputs.fit_mask[rows]
 
+    x_test = lookback_windows(inputs.panels, list(test_rows.positions), lookback)
+    x_ar_test = torch.from_numpy(test_rows.ar_matrix).to(torch.float32)
+    x_spread_test = torch.from_numpy(test_rows.spread_matrix).to(torch.float32)
+
     model = STGNN(
         CausalTCN(int(x.shape[3]), horizon=horizon, hidden=neural.width),
         RGATStack(neural.width, dropout=neural.shared_dropout),
@@ -395,22 +497,34 @@ def fit_one_fold(
     heads = (ar_head, decomp_head)
     optimizer = make_optimizer(model, linear_heads=heads, lr=neural.learning_rate)
 
-    def predict() -> Tensor:
+    def predict(windows: Tensor, ar_features: Tensor, spread_features: Tensor) -> Tensor:
         out: ModelOutput = model(
-            x, inputs.graph.edge_index, inputs.graph.edge_type,
-            linear_terms(ar_head, decomp_head, x_ar, x_spread),
+            windows, inputs.graph.edge_index, inputs.graph.edge_type,
+            linear_terms(ar_head, decomp_head, ar_features, spread_features),
         )
         return out.pred
+
+    def snapshot(windows: Tensor, ar_features: Tensor, spread_features: Tensor) -> NDArray[np.float64]:
+        values: NDArray[np.float64] = (
+            predict(windows, ar_features, spread_features)
+            .detach()
+            .to(torch.float64)
+            .numpy()
+            .copy()
+        )
+        return values
 
     model.eval()
     ar_head.eval()
     decomp_head.eval()
     with torch.no_grad():
-        step_zero = predict().detach().to(torch.float64).numpy().copy()
+        train_step_zero = snapshot(x, x_ar, x_spread)
+        test_step_zero = snapshot(x_test, x_ar_test, x_spread_test)
 
     def step() -> Tensor:
         return supervised_loss(
-            predict(), y, mask, scale, lam=weight, n_aux=len(inputs.target_nodes) - 1
+            predict(x, x_ar, x_spread), y, mask, scale, lam=weight,
+            n_aux=len(inputs.target_nodes) - 1,
         )
 
     losses = fit_fixed_epochs([model, *heads], step, optimizer, epochs=neural.epochs)
@@ -419,7 +533,12 @@ def fit_one_fold(
     ar_head.eval()
     decomp_head.eval()
     with torch.no_grad():
-        fitted = predict().detach().to(torch.float64).numpy().copy()
+        train_fitted = snapshot(x, x_ar, x_spread)
+        test_fitted = snapshot(x_test, x_ar_test, x_spread_test)
+
+    test_exclusions: dict[str, int] = {}
+    for exclusion in test_rows.exclusions:
+        test_exclusions[exclusion.reason] = test_exclusions.get(exclusion.reason, 0) + 1
 
     return FitResult(
         fold_id=inputs.fold.fold_id,
@@ -429,12 +548,20 @@ def fit_one_fold(
         neural=neural,
         lam=weight,
         df_floor=inputs.graph.df_floor,
-        positions=design.positions,
-        origins=tuple(row.origin for row in design.rows),
-        predictions=fitted,
-        step_zero_predictions=step_zero,
-        labels=design.labels.copy(),
-        mask=mask.numpy().copy(),
+        train_positions=design.positions,
+        train_origins=tuple(row.origin for row in design.rows),
+        train_predictions=train_fitted,
+        train_step_zero_predictions=train_step_zero,
+        train_labels=design.labels.copy(),
+        train_mask=mask.numpy().copy(),
+        test_positions=test_rows.positions,
+        test_origins=tuple(inputs.fold.month_ends[position] for position in test_rows.positions),
+        test_predictions=test_fitted,
+        test_step_zero_predictions=test_step_zero,
+        test_labels=np.array(
+            [inputs.labels[position] for position in test_rows.positions], dtype=np.float64
+        ),
+        test_exclusions=MappingProxyType(test_exclusions),
         target_scale=TargetScale(scale.mean.clone(), scale.scale.clone()),
         losses=tuple(losses),
         ar_rows=design.ar_rows,

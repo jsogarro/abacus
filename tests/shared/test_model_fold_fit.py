@@ -11,6 +11,8 @@ Expectations come from D.1/D.061 and A.11.1, not from the module under test.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import fields, replace
 import unittest
 
 import numpy as np
@@ -18,7 +20,7 @@ import pandas as pd
 import torch
 
 from abacus_core.model.ar_skip import build_ar_design
-from abacus_core.model.decomposition import build_joint_design
+from abacus_core.model.decomposition import build_joint_design, build_joint_test_rows
 from abacus_core.model.fold_fit import (
     APPROVED_DF_FLOORS,
     APPROVED_DROPOUTS,
@@ -53,8 +55,8 @@ def provider() -> SyntheticProvider:
     return SyntheticProvider()
 
 
-def ols_prediction(inputs, head: HeadSpec) -> np.ndarray:
-    """The joint least squares on ``[1 | AR | spread]``, computed outside the model."""
+def joint_design(inputs, head: HeadSpec):
+    """The fold's training-row design, built outside the model under test."""
     ar_design = build_ar_design(
         inputs.cpi_histories,
         fold=inputs.fold,
@@ -65,16 +67,53 @@ def ols_prediction(inputs, head: HeadSpec) -> np.ndarray:
         n_short_lags=head.short_lag_count,
         sd_window=head.volatility_window,
     )
-    design = build_joint_design(
+    return build_joint_design(
         ar_design, inputs.component_histories, lag_months=inputs.lag_months
     )
-    augmented = np.column_stack(
-        [np.ones(len(design.rows)), design.ar_matrix, design.spread_matrix]
-    )
+
+
+def _augmented(ar_matrix: np.ndarray, spread_matrix: np.ndarray) -> np.ndarray:
+    return np.column_stack([np.ones(ar_matrix.shape[0]), ar_matrix, spread_matrix])
+
+
+def ols_prediction(inputs, head: HeadSpec) -> np.ndarray:
+    """The joint least squares on ``[1 | AR | spread]``, computed outside the model."""
+    design = joint_design(inputs, head)
+    augmented = _augmented(design.ar_matrix, design.spread_matrix)
     solution, _residuals, _rank, _singular = np.linalg.lstsq(
         augmented, design.labels, rcond=None
     )
     return np.asarray(augmented @ solution, dtype=np.float64)
+
+
+def ols_test_prediction(inputs, head: HeadSpec) -> np.ndarray:
+    """The same fitted coefficients applied to the fold's held-out rows."""
+    design = joint_design(inputs, head)
+    augmented = _augmented(design.ar_matrix, design.spread_matrix)
+    solution, _residuals, _rank, _singular = np.linalg.lstsq(
+        augmented, design.labels, rcond=None
+    )
+    test = build_joint_test_rows(
+        design,
+        inputs.cpi_histories,
+        inputs.component_histories,
+        fold=inputs.fold,
+        labels=inputs.labels,
+        lag_months=inputs.lag_months,
+    )
+    held_out = _augmented(test.ar_matrix, test.spread_matrix)
+    return np.asarray(held_out @ solution, dtype=np.float64)
+
+
+def contains_module(value: object) -> bool:
+    """Whether ``value`` is, or nests, a live ``torch.nn.Module``."""
+    if isinstance(value, torch.nn.Module):
+        return True
+    if isinstance(value, (tuple, list)):
+        return any(contains_module(item) for item in value)
+    if isinstance(value, Mapping):
+        return any(contains_module(item) for item in value.values())
+    return False
 
 
 class StepZeroIdentityTests(unittest.TestCase):
@@ -82,9 +121,20 @@ class StepZeroIdentityTests(unittest.TestCase):
         inputs = provider().fold_inputs(1, 0)
         result = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
         expected = ols_prediction(inputs, HEAD)
-        self.assertEqual(result.step_zero_predictions.shape, (len(result.positions), 6))
+        self.assertEqual(result.train_step_zero_predictions.shape, (len(result.train_positions), 6))
         np.testing.assert_allclose(
-            result.step_zero_predictions[:, 0], expected, rtol=1e-5, atol=1e-5
+            result.train_step_zero_predictions[:, 0], expected, rtol=1e-5, atol=1e-5
+        )
+
+    def test_the_zero_decoder_identity_also_holds_on_the_held_out_rows(self):
+        inputs = provider().fold_inputs(1, 0)
+        result = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
+        expected = ols_test_prediction(inputs, HEAD)
+        self.assertEqual(
+            result.test_step_zero_predictions.shape, (len(result.test_positions), 6)
+        )
+        np.testing.assert_allclose(
+            result.test_step_zero_predictions[:, 0], expected, rtol=1e-5, atol=1e-5
         )
 
     def test_the_linear_start_is_not_the_training_end(self):
@@ -92,8 +142,79 @@ class StepZeroIdentityTests(unittest.TestCase):
         result = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
         # Twenty epochs of AdamW must move the fit: the identity is the start, not the result.
         self.assertFalse(
-            np.allclose(result.predictions[:, 0], result.step_zero_predictions[:, 0], atol=1e-9)
+            np.allclose(
+                result.train_predictions[:, 0],
+                result.train_step_zero_predictions[:, 0],
+                atol=1e-9,
+            )
         )
+
+
+class HeldOutRowTests(unittest.TestCase):
+    def test_the_fit_reports_the_fold_s_held_out_test_origins(self):
+        inputs = provider().fold_inputs(1, 0)
+        result = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
+        self.assertEqual(result.test_positions, inputs.fold.test_positions)
+        self.assertEqual(result.test_predictions.shape, (len(result.test_positions), 6))
+        self.assertEqual(result.test_step_zero_predictions.shape, result.test_predictions.shape)
+        self.assertTrue(np.isfinite(result.test_predictions).all())
+        self.assertEqual(
+            result.test_origins,
+            tuple(inputs.fold.month_ends[position] for position in result.test_positions),
+        )
+        np.testing.assert_array_equal(
+            result.test_labels,
+            np.array([inputs.labels[p] for p in result.test_positions], dtype=np.float64),
+        )
+
+    def test_the_scorable_predictions_are_not_the_training_rows(self):
+        inputs = provider().fold_inputs(1, 0)
+        result = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
+        self.assertEqual(set(result.test_positions) & set(result.train_positions), set())
+        self.assertNotEqual(result.test_predictions.shape, result.train_predictions.shape)
+        self.assertFalse(np.shares_memory(result.test_predictions, result.train_predictions))
+        # A truncation of the training output would not be the held-out forecast.
+        truncated = result.train_predictions[: len(result.test_positions)]
+        self.assertFalse(
+            np.allclose(truncated[:, 0], result.test_predictions[:, 0], atol=1e-9)
+        )
+        # Nor is the held-out forecast still the OLS start: the network moved there too.
+        self.assertFalse(
+            np.allclose(
+                result.test_predictions[:, 0],
+                result.test_step_zero_predictions[:, 0],
+                atol=1e-9,
+            )
+        )
+
+    def test_no_live_module_is_returned(self):
+        inputs = provider().fold_inputs(1, 0)
+        result = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
+        for field in fields(result):
+            with self.subTest(field=field.name):
+                self.assertFalse(contains_module(getattr(result, field.name)))
+        self.assertFalse(hasattr(result, "model"))
+        self.assertFalse(hasattr(result, "network"))
+
+    def test_a_bundle_without_a_test_origin_panel_is_refused(self):
+        inputs = provider().fold_inputs(1, 0)
+        held_out = inputs.fold.test_positions[0]
+        with self.assertRaises(FoldFitError):
+            replace(
+                inputs,
+                panels={p: v for p, v in inputs.panels.items() if p != held_out},
+            )
+
+    def test_a_bundle_without_a_test_origin_history_is_refused(self):
+        inputs = provider().fold_inputs(1, 0)
+        held_out = inputs.fold.test_positions[0]
+        with self.assertRaises(FoldFitError):
+            replace(
+                inputs,
+                cpi_histories={
+                    p: v for p, v in inputs.cpi_histories.items() if p != held_out
+                },
+            )
 
 
 class EpochBudgetTests(unittest.TestCase):
@@ -106,7 +227,7 @@ class EpochBudgetTests(unittest.TestCase):
                 self.assertEqual(len(result.losses), epochs)
                 self.assertTrue(all(np.isfinite(result.losses)))
                 self.assertEqual(result.epochs, epochs)
-                self.assertTrue(np.isfinite(result.predictions).all())
+                self.assertTrue(np.isfinite(result.train_predictions).all())
 
 
 class ApprovedConfigurationTests(unittest.TestCase):
@@ -159,9 +280,9 @@ class SeedTests(unittest.TestCase):
         first = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
         second = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=1)
         # Deliberately no assertion that the two differ: the spec allows either outcome.
-        self.assertEqual(first.predictions.shape, second.predictions.shape)
-        self.assertTrue(np.isfinite(first.predictions).all())
-        self.assertTrue(np.isfinite(second.predictions).all())
+        self.assertEqual(first.train_predictions.shape, second.train_predictions.shape)
+        self.assertTrue(np.isfinite(first.train_predictions).all())
+        self.assertTrue(np.isfinite(second.train_predictions).all())
         self.assertEqual((first.seed, second.seed), (0, 1))
         self.assertIsNot(first, second)
 
@@ -176,25 +297,27 @@ class NoLeakedStateTests(unittest.TestCase):
         inputs = provider().fold_inputs(1, 0)
         first = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
         second = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
-        np.testing.assert_array_equal(first.predictions, second.predictions)
-        self.assertFalse(np.shares_memory(first.predictions, second.predictions))
-        self.assertFalse(np.shares_memory(first.step_zero_predictions, second.step_zero_predictions))
+        np.testing.assert_array_equal(first.train_predictions, second.train_predictions)
+        self.assertFalse(np.shares_memory(first.train_predictions, second.train_predictions))
+        np.testing.assert_array_equal(first.test_predictions, second.test_predictions)
+        self.assertFalse(np.shares_memory(first.test_predictions, second.test_predictions))
+        self.assertFalse(np.shares_memory(first.train_step_zero_predictions, second.train_step_zero_predictions))
         self.assertNotEqual(
             first.target_scale.mean.data_ptr(), second.target_scale.mean.data_ptr()
         )
         # Mutating one result cannot reach the other, so nothing trained is shared.
-        before = second.predictions.copy()
-        first.predictions[:] = 0.0
-        np.testing.assert_array_equal(second.predictions, before)
+        before = second.train_predictions.copy()
+        first.train_predictions[:] = 0.0
+        np.testing.assert_array_equal(second.train_predictions, before)
 
     def test_a_second_fit_starts_from_a_fresh_head(self):
         inputs = provider().fold_inputs(1, 0)
         first = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
         second = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
         # The step-zero state is the OLS start again, not the first fit's trained output.
-        np.testing.assert_array_equal(first.step_zero_predictions, second.step_zero_predictions)
+        np.testing.assert_array_equal(first.train_step_zero_predictions, second.train_step_zero_predictions)
         self.assertFalse(
-            np.allclose(first.step_zero_predictions, first.predictions, atol=1e-9)
+            np.allclose(first.train_step_zero_predictions, first.train_predictions, atol=1e-9)
         )
 
 
