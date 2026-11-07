@@ -4901,13 +4901,12 @@ for t6a_case in CASES:
 
 
 # 6a.2.5-run: fold 0's fits written to a temporary root and read back; encoder output, attention, forecasts, origins and exclusions compared; root deleted.
-import hashlib
 import shutil
 import tempfile
 
-from abacus_core.model.artefacts import artefact_dir, iter_fits, read_fit, write_fit
+from abacus_core.model.artefacts import artefact_dir, iter_fits, prereg_digest, read_fit, write_fit
 
-T6A_PREREG_HASH = hashlib.sha256((PROJECT_ROOT / "docs/preregistration.FROZEN.md").read_bytes()).hexdigest()
+T6A_PREREG_HASH = prereg_digest(PROJECT_ROOT)                         # the digest ExperimentRun admits (PR-19.7)
 T6A_SMOKE_COMMIT = "0" * 40                                           # 6a.EXE records the real commit
 t6a_root = Path(tempfile.mkdtemp())
 try:

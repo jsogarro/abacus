@@ -2758,6 +2758,11 @@ outside the caller's root.
   `OUTPUTS = "outputs.npz"`: the three files in a fit's directory.
 - `artefact_dir(root, spec) -> Path`:
   `root/<case>/<arm>/hNN/foldNNN/seedN`.
+- `prereg_digest(project_root) -> str`: the SHA-256 of
+  `docs/preregistration.md` as checked out, the `prereg_hash` the notebook
+  passes to `write_fit`. `ExperimentRun` refuses any other digest while
+  `FROZEN_PREREG_HASH` is set, so a fit written off the frozen
+  pre-registration raises before anything is written.
 - `PersistedFit(manifest, record, arrays)`: the `ExperimentRun`, the parsed
   `forecasts.json` and the arrays of `outputs.npz`.
 - `write_fit(result, root, *, code_commit, prereg_hash, run_id=None) ->
@@ -2801,7 +2806,7 @@ outside the caller's root.
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
-`test_model_walkforward.py` (56), `test_model_artefacts.py` (22) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_walkforward.py` (56), `test_model_artefacts.py` (23) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its

@@ -12,7 +12,8 @@ import numpy as np
 from torch import nn
 
 from abacus_core.experiment_contracts import ExperimentRun
-from abacus_core.model.artefacts import FORECASTS, MANIFEST, OUTPUTS, artefact_dir, iter_fits, read_fit, write_fit
+from abacus_core.model.artefacts import (FORECASTS, MANIFEST, OUTPUTS, artefact_dir, iter_fits, prereg_digest, read_fit,
+                                         write_fit)
 from abacus_core.model.walkforward import fit_one
 from abacus_core.run_manifest import RunManifestError, config_digest
 from test_model_walkforward import excluded, fold, inputs, spec
@@ -56,6 +57,14 @@ class ArtefactTests(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: shutil.rmtree(self.root))
+
+    def test_prereg_digest_is_the_one_the_run_contract_admits(self):
+        """The notebook stamps every manifest with this digest, so ExperimentRun's lock must admit it (PR-19.7)."""
+        digest = prereg_digest(Path(__file__).resolve().parents[2])
+        self.assertIsNotNone(ExperimentRun.FROZEN_PREREG_HASH)
+        self.assertEqual(digest, ExperimentRun.FROZEN_PREREG_HASH)
+        self.assertEqual(read_fit(write_fit(fitted(), self.root, code_commit=COMMIT, prereg_hash=digest)).manifest.prereg_hash,
+                         digest)
 
     def write(self, result, root=None):
         return write_fit(result, root or self.root, code_commit=COMMIT, prereg_hash=PREREG)

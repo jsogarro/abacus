@@ -16,6 +16,7 @@ says ``"graph_outputs": "none"``. Nothing is written outside the caller's root.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -61,6 +62,11 @@ def _fsync_dir(path: Path) -> None:
 
 def _config_hash(hyperparameters: Mapping[str, object], identity: Mapping[str, object]) -> str:
     return config_digest(dict(hyperparameters) | {name: identity[name] for name in _CONFIG_IDENTITY})
+
+
+def prereg_digest(project_root: Path) -> str:
+    """SHA-256 of the pre-registration as checked out, the ``prereg_hash`` a fit's manifest carries."""
+    return hashlib.sha256((project_root / "docs/preregistration.md").read_bytes()).hexdigest()
 
 
 def artefact_dir(root: Path, spec: RunSpec) -> Path:
