@@ -1,0 +1,491 @@
+"""Task 6a.1.1 / 6a.1.2 (build plan 4.2): the typed data, fold and label boundary.
+
+Why a boundary at all
+---------------------
+``fit_one_fold`` reads one bundle — :class:`~abacus_core.model.fold_fit.FoldInputs`
+— and the search engine reads one runner.  Neither may reach for data itself, so
+something has to own the step from "the canonical as-of histories and folds" to
+"that bundle".  This module is that seam, and it is a Protocol rather than an
+import of a notebook.
+
+What is real and what is not
+----------------------------
+``RealDataProvider`` **implements** the contract: given the canonical folds, the
+per-origin as-of level histories, the adopted level representation, the
+publication dates, the DU-001 proxy tags and the per-``(horizon, fold)`` graph,
+it builds the panels through :func:`~abacus_core.model.tensors.build_panel_tensor`
+and the labels through :func:`~abacus_core.model.aux_labels.build_auxiliary_labels`.
+
+What it cannot do is *acquire* those inputs.  The canonical quarterly fold path
+(PR #201), the as-of monthly histories and the Arm-1 representation are
+notebook-owned; no module in ``src`` produces them.  So
+:func:`canonical_provider` refuses with :class:`ReadinessError` naming the
+missing prerequisite instead of returning an empty provider, an empty fold list
+or a zero head.  A synthetic fixture is available for arithmetic and wiring
+tests and says so in its own name — it is not the adopted data path.
+
+No I/O
+------
+Nothing here reads a file, fetches data or materialises derived artefacts.  The
+caller supplies already-selected as-of histories, which is the rule the whole
+``abacus_core.model`` package follows.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import date, datetime
+import hashlib
+from typing import Final, Protocol
+
+import numpy as np
+from numpy.typing import NDArray
+import pandas as pd
+import torch
+
+from ..model.ar_skip import AR_HORIZONS
+from ..model.aux_labels import AuxiliaryLabels, build_auxiliary_labels
+from ..model.decomposition import COMPONENT_NODES
+from ..model.fold_fit import FoldGraph, FoldInputs
+from ..model.tensors import PanelTensor, build_panel_tensor, fit_node_scaler
+from ..timing import VALIDATION_LABEL_BOUND, FoldWindow
+from .protocol import FIRST_TEST_FOLD_ID, Readiness
+
+__all__: tuple[str, ...] = (
+    "PROVIDER_SCHEMA",
+    "ReadinessError",
+    "CANONICAL_PREREQUISITES",
+    "SYNTHETIC_NODES",
+    "SYNTHETIC_LOG_NODES",
+    "CanonicalInputs",
+    "FoldProvider",
+    "DataProvider",
+    "RealDataProvider",
+    "SyntheticProvider",
+    "canonical_provider",
+    "provider_readiness",
+)
+
+#: Identifies what a provider's reported provenance covers, so a later change to
+#: the bundle is a visible schema change rather than a silent shift.
+PROVIDER_SCHEMA: Final = "abacus-tuning-data-provider-v1"
+
+type DateLike = date | datetime | pd.Timestamp | pd.Period | str
+
+
+class ReadinessError(RuntimeError):
+    """A prerequisite of the real data path is absent from this checkout."""
+
+
+#: Build plan 4.2 / Stage 3c: what the real inputs still need.  Each entry names
+#: a prerequisite, not a workaround: none of them may be replaced by a stand-in.
+CANONICAL_PREREQUISITES: Final[tuple[str, ...]] = (
+    "PR #201 canonical quarterly fold path: the validation FoldWindow of each of the 40 quarterly folds",
+    "the as-of monthly CPI and component level histories per forecast origin (D-044 vintage selection)",
+    "the adopted Arm-1 level representation per node, with its publication dates and DU-001 proxy tags",
+    "the adopted 30-node panel construction (representation, seasonal flags and the per-fold node scaler)",
+)
+
+
+class FoldProvider(Protocol):
+    """The folds one provider can supply, per horizon.
+
+    A fold's purge is exactly ``h`` months and its embargo is at least
+    ``max(3, h - 1)``, so the geometry is horizon-specific: the same provider
+    answers a different fold set at h = 1 and at h = 12.
+    """
+
+    @property
+    def horizons(self) -> tuple[int, ...]:
+        """The horizons this provider has folds for."""
+        ...
+
+    def fold_ids(self, horizon: int) -> tuple[int, ...]:
+        """The validation fold ids available at ``horizon``."""
+        ...
+
+    def fold(self, horizon: int, fold_id: int) -> FoldWindow:
+        """One validation fold, or raise rather than return a stand-in."""
+        ...
+
+
+class DataProvider(FoldProvider, Protocol):
+    """Everything ``fit_one_fold`` needs, keyed by ``(horizon, fold)``."""
+
+    @property
+    def node_ids(self) -> tuple[str, ...]:
+        """The frozen node order of every panel this provider builds."""
+        ...
+
+    @property
+    def target_nodes(self) -> tuple[int, ...]:
+        """Target positions, CPI first; ``len(target_nodes) - 1`` is D.062's ``n_aux``."""
+        ...
+
+    def fold_inputs(self, horizon: int, fold_id: int) -> FoldInputs:
+        """The complete fit bundle, or a raised failure — never a partial one."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class CanonicalInputs:
+    """The real data path's inputs, exactly as PR #201 and Arm 1 would supply them.
+
+    ``folds`` is keyed by horizon because the geometry is.  ``panels`` and the
+    two history mappings are keyed by grid position: each origin carries the
+    panel and the levels known *at that origin*, which is what keeps a later
+    vintage out of a raw feature (D-044).  ``levels`` is the adopted level
+    representation ``r`` on the whole month grid, used for the labels only.
+    """
+
+    folds: Mapping[int, tuple[FoldWindow, ...]]
+    panels: Mapping[int, PanelTensor]
+    cpi_histories: Mapping[int, pd.Series[float]]
+    component_histories: Mapping[int, Mapping[str, pd.Series[float]]]
+    levels: pd.DataFrame
+    node_ids: tuple[str, ...]
+    target_nodes: tuple[int, ...]
+    lag_months: int
+    label_known_at: tuple[pd.Timestamp, ...]
+    graphs: Mapping[tuple[int, int], FoldGraph]
+    label_bound: DateLike = VALIDATION_LABEL_BOUND
+    endpoint_known_at: pd.DataFrame | None = None
+    proxy_nodes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.folds:
+            raise ReadinessError("canonical inputs name no horizon's folds")
+        unknown = sorted(set(self.folds) - set(AR_HORIZONS))
+        if unknown:
+            raise ReadinessError(f"canonical inputs name unapproved horizons {unknown}")
+        for horizon, folds in self.folds.items():
+            if not folds:
+                raise ReadinessError(f"canonical inputs carry no fold at h={horizon}")
+            for fold in folds:
+                if not isinstance(fold, FoldWindow):
+                    raise ReadinessError("every fold must be a timing.FoldWindow")
+                if fold.fold_id >= FIRST_TEST_FOLD_ID:
+                    raise ReadinessError(
+                        f"fold {fold.fold_id} is not a validation fold; tuning may not read it"
+                    )
+        if not self.node_ids or len(set(self.node_ids)) != len(self.node_ids):
+            raise ReadinessError("node_ids must be nonempty and unique")
+        if not self.target_nodes or len(set(self.target_nodes)) != len(self.target_nodes):
+            raise ReadinessError("target_nodes must be nonempty and unique")
+        if any(not 0 <= node < len(self.node_ids) for node in self.target_nodes):
+            raise ReadinessError("target_nodes must index node_ids")
+        missing = [node for node in self.node_ids if node not in self.levels.columns]
+        if missing:
+            raise ReadinessError(f"levels has no column for nodes {missing}")
+        if not isinstance(self.levels.index, pd.PeriodIndex) or self.levels.index.freqstr != "M":
+            raise ReadinessError("levels must be indexed by a monthly PeriodIndex")
+        if len(self.label_known_at) != len(self.levels):
+            raise ReadinessError("label_known_at must have one entry per month of levels")
+        if type(self.lag_months) is not int or self.lag_months < 0:
+            raise ReadinessError("lag_months must be a nonnegative integer")
+
+    @property
+    def cpi_node(self) -> str:
+        """The CPI node, which must be the first target (D.061)."""
+        return self.node_ids[self.target_nodes[0]]
+
+    @property
+    def auxiliary_nodes(self) -> tuple[str, ...]:
+        """Every target after CPI, in target order."""
+        return tuple(self.node_ids[node] for node in self.target_nodes[1:])
+
+
+def _check_horizon(horizon: object, available: Sequence[int]) -> int:
+    if type(horizon) is not int or horizon not in AR_HORIZONS:
+        raise ReadinessError(f"horizon {horizon!r} is not one of {AR_HORIZONS}")
+    if horizon not in available:
+        raise ReadinessError(f"no fold geometry is available at horizon {horizon}")
+    return horizon
+
+
+class RealDataProvider:
+    """The real provider contract over already-acquired canonical inputs.
+
+    Every method either returns the canonical object or raises; none of them
+    falls back to an empty panel, an empty label table or a zero head.
+    """
+
+    def __init__(self, inputs: CanonicalInputs) -> None:
+        self._inputs = inputs
+
+    @property
+    def inputs(self) -> CanonicalInputs:
+        """The canonical bundle this provider reads."""
+        return self._inputs
+
+    @property
+    def horizons(self) -> tuple[int, ...]:
+        return tuple(sorted(self._inputs.folds))
+
+    @property
+    def node_ids(self) -> tuple[str, ...]:
+        return self._inputs.node_ids
+
+    @property
+    def target_nodes(self) -> tuple[int, ...]:
+        return self._inputs.target_nodes
+
+    def fold_ids(self, horizon: int) -> tuple[int, ...]:
+        steps = _check_horizon(horizon, self.horizons)
+        return tuple(fold.fold_id for fold in self._inputs.folds[steps])
+
+    def fold(self, horizon: int, fold_id: int) -> FoldWindow:
+        steps = _check_horizon(horizon, self.horizons)
+        for fold in self._inputs.folds[steps]:
+            if fold.fold_id == fold_id:
+                return fold
+        raise ReadinessError(
+            f"no validation fold {fold_id} at horizon {steps}; "
+            f"available: {self.fold_ids(steps)}"
+        )
+
+    def labels(self, horizon: int, fold: FoldWindow) -> AuxiliaryLabels:
+        """The approved label table, published as of the fold's first forecast origin."""
+        steps = _check_horizon(horizon, self.horizons)
+        return build_auxiliary_labels(
+            self._inputs.levels,
+            horizon=steps,
+            target_node=self._inputs.cpi_node,
+            auxiliary_nodes=self._inputs.auxiliary_nodes,
+            label_bound=self._inputs.label_bound,
+            endpoint_known_at=self._inputs.endpoint_known_at,
+            label_known_by=fold.test_start if self._inputs.endpoint_known_at is not None else None,
+            proxy_nodes=self._inputs.proxy_nodes,
+        )
+
+    def fold_inputs(self, horizon: int, fold_id: int) -> FoldInputs:
+        steps = _check_horizon(horizon, self.horizons)
+        fold = self.fold(steps, fold_id)
+        graph = self._inputs.graphs.get((steps, fold_id))
+        if graph is None:
+            raise ReadinessError(
+                f"no graph for horizon {steps} fold {fold_id}: "
+                "the df-floor graph of that fold has not been built"
+            )
+        absent = [position for position in fold.train_positions if position not in self._inputs.panels]
+        if absent:
+            raise ReadinessError(
+                f"fold {fold_id} h={steps}: no as-of panel for training positions {absent}"
+            )
+        table = self.labels(steps, fold)
+        cpi = table.labels[:, 0].to(torch.float64).numpy()
+        return FoldInputs(
+            fold=fold,
+            horizon=steps,
+            lag_months=self._inputs.lag_months,
+            panels=self._inputs.panels,
+            cpi_histories=self._inputs.cpi_histories,
+            component_histories=self._inputs.component_histories,
+            labels=tuple(float(value) for value in cpi),
+            label_known_at=self._inputs.label_known_at,
+            targets=table.labels,
+            fit_mask=table.fit_mask,
+            target_nodes=self._inputs.target_nodes,
+            graph=graph,
+        )
+
+
+def canonical_provider(inputs: CanonicalInputs | None = None) -> DataProvider:
+    """The real provider for canonical inputs, or a refusal naming what is missing.
+
+    There is no in-``src`` source for those inputs, so a call with no argument
+    cannot succeed.  It raises instead of returning an empty provider: a
+    provider that silently produces no data is the failure mode the build plan
+    forbids.
+    """
+    if inputs is None:
+        raise ReadinessError(
+            "canonical data and fold inputs are unavailable: " + "; ".join(CANONICAL_PREREQUISITES)
+        )
+    return RealDataProvider(inputs)
+
+
+def provider_readiness(inputs: CanonicalInputs | None) -> Readiness:
+    """Whether a real provider can be built now, with every blocking reason stated."""
+    if inputs is None:
+        return Readiness(state="blocked", reasons=CANONICAL_PREREQUISITES)
+    reasons: list[str] = []
+    for horizon, folds in inputs.folds.items():
+        for fold in folds:
+            if (horizon, fold.fold_id) not in inputs.graphs:
+                reasons.append(f"h={horizon} fold {fold.fold_id} has no df-floor graph")
+            absent = [position for position in fold.train_positions if position not in inputs.panels]
+            if absent:
+                reasons.append(
+                    f"h={horizon} fold {fold.fold_id} has no as-of panel at positions {absent}"
+                )
+    if reasons:
+        return Readiness(state="blocked", reasons=tuple(reasons))
+    return Readiness(state="ready")
+
+
+#: The synthetic node order: CPI first, then the three Route-A components, then
+#: two rate nodes that exist only to give the label table a non-log-class column.
+SYNTHETIC_NODES: Final[tuple[str, ...]] = (
+    "CPIAUCNS",
+    "CPILFENS",
+    "CPIUFDNS",
+    "CPIENGNS",
+    "PAYNSA",
+    "UNRATE",
+)
+#: Nodes whose level representation is a log (D.1: "log for the log-class series").
+SYNTHETIC_LOG_NODES: Final[frozenset[str]] = frozenset(
+    {"CPIAUCNS", "CPILFENS", "CPIUFDNS", "CPIENGNS"}
+)
+
+
+def _synthetic_graph() -> FoldGraph:
+    """A fixed chain over the synthetic nodes at the initial approved df floor."""
+    nodes = len(SYNTHETIC_NODES)
+    sources = list(range(nodes))
+    targets = [(node + 1) % nodes for node in range(nodes)]
+    return FoldGraph(
+        edge_index=torch.tensor([sources, targets], dtype=torch.int64),
+        edge_type=torch.zeros(nodes, dtype=torch.int64),
+        df_floor=30,
+    )
+
+
+def _synthetic_fold(
+    month_ends: tuple[pd.Timestamp, ...], horizon: int, train_months: int
+) -> FoldWindow:
+    embargo = max(3, horizon - 1)
+    train = tuple(range(train_months))
+    purge = tuple(range(train_months, train_months + horizon))
+    after_purge = train_months + horizon
+    embargo_positions = tuple(range(after_purge, after_purge + embargo))
+    test_start = after_purge + embargo
+    return FoldWindow(
+        train_positions=train,
+        validation_positions=(),
+        test_positions=tuple(range(test_start, test_start + 6)),
+        purge_positions=purge,
+        embargo_positions=embargo_positions,
+        month_ends=month_ends,
+        policy_identity=hashlib.sha256(f"synthetic-provider h={horizon}".encode()).hexdigest(),
+        fold_id=0,
+    )
+
+
+class SyntheticProvider:
+    """A tiny synthetic provider, for tests only.  It is not the adopted data path.
+
+    It manufactures a :class:`CanonicalInputs` bundle and delegates to
+    :class:`RealDataProvider`, so the synthetic and real paths share one
+    assembly: the arithmetic under test is the arithmetic that will run.  The
+    series are exponential random walks with a fixed seed and no vintage
+    structure — clearly labelled as synthetic, never a claim about the data.
+    """
+
+    def __init__(
+        self,
+        *,
+        periods: int = 84,
+        train_months: int = 36,
+        seed: int = 0,
+        horizons: Sequence[int] = (1,),
+        seasonal_nodes: Sequence[str] = ("CPIAUCNS", "CPILFENS", "CPIUFDNS", "CPIENGNS"),
+        proxy_nodes: Sequence[str] = (),
+    ) -> None:
+        if type(periods) is not int or periods < 24:
+            raise ReadinessError("periods must be an integer of at least 24 months")
+        if type(train_months) is not int or train_months < 13:
+            raise ReadinessError("train_months must be an integer of at least 13")
+        if any(horizon not in AR_HORIZONS for horizon in horizons):
+            raise ReadinessError(f"horizons must come from {AR_HORIZONS}")
+        months = pd.period_range("2000-01", periods=periods, freq="M")
+        ends = pd.date_range("2000-01-31", periods=periods, freq="ME")
+        month_ends = tuple(pd.Timestamp(value) for value in ends)
+        folds = {
+            horizon: (_synthetic_fold(month_ends, horizon, train_months),)
+            for horizon in horizons
+        }
+        levels = self._series(months, seed)
+        representation = levels.copy()
+        for node in SYNTHETIC_LOG_NODES & set(levels.columns):
+            representation[node] = np.log(levels[node])
+        scaler = fit_node_scaler(levels, SYNTHETIC_NODES, tuple(range(train_months)))
+        panels = {}
+        for position in range(periods):
+            asof = levels.copy()
+            asof.loc[months[position] + 1:] = np.nan
+            panels[position] = build_panel_tensor(asof, SYNTHETIC_NODES, seasonal_nodes, scaler)
+        self._horizons = tuple(horizons)
+        self._node_ids = SYNTHETIC_NODES
+        self._target_nodes = tuple(range(len(SYNTHETIC_NODES)))
+        self._inputs = CanonicalInputs(
+            folds=folds,
+            panels=panels,
+            cpi_histories={
+                position: levels["CPIAUCNS"].loc[: months[position]]
+                for position in range(periods)
+            },
+            component_histories={
+                position: {
+                    node: levels[node].loc[: months[position]] for node in COMPONENT_NODES
+                }
+                for position in range(periods)
+            },
+            levels=representation,
+            node_ids=SYNTHETIC_NODES,
+            target_nodes=self._target_nodes,
+            lag_months=1,
+            label_known_at=tuple(
+                pd.Timestamp(value) + pd.offsets.MonthEnd(2) for value in month_ends
+            ),
+            graphs={
+                (horizon, fold.fold_id): _synthetic_graph()
+                for horizon, fold_set in folds.items()
+                for fold in fold_set
+            },
+            proxy_nodes=tuple(proxy_nodes),
+        )
+        self._provider = RealDataProvider(self._inputs)
+
+    @staticmethod
+    def _series(months: pd.PeriodIndex, seed: int) -> pd.DataFrame:
+        rng = np.random.default_rng(seed)
+        drifts = {"CPIAUCNS": 0.0022, "CPILFENS": 0.0020, "CPIUFDNS": 0.0028,
+                  "CPIENGNS": 0.0016, "PAYNSA": 0.0025, "UNRATE": -0.0005}
+        noise = {"CPIAUCNS": 0.0018, "CPILFENS": 0.0013, "CPIUFDNS": 0.0026,
+                 "CPIENGNS": 0.0080, "PAYNSA": 0.0040, "UNRATE": 0.0300}
+        base = {"CPIAUCNS": 127.0, "CPILFENS": 130.0, "CPIUFDNS": 131.0,
+                "CPIENGNS": 97.0, "PAYNSA": 3.0e4, "UNRATE": 5.5}
+        columns: dict[str, NDArray[np.float64]] = {}
+        for node in SYNTHETIC_NODES:
+            steps = drifts[node] + noise[node] * rng.standard_normal(len(months))
+            columns[node] = base[node] * np.exp(np.cumsum(steps))
+        return pd.DataFrame(columns, index=months)
+
+    @property
+    def canonical_inputs(self) -> CanonicalInputs:
+        """The manufactured bundle, so a test can drive ``RealDataProvider`` directly."""
+        return self._inputs
+
+    @property
+    def horizons(self) -> tuple[int, ...]:
+        return self._horizons
+
+    @property
+    def node_ids(self) -> tuple[str, ...]:
+        return self._node_ids
+
+    @property
+    def target_nodes(self) -> tuple[int, ...]:
+        return self._target_nodes
+
+    def fold_ids(self, horizon: int) -> tuple[int, ...]:
+        return self._provider.fold_ids(horizon)
+
+    def fold(self, horizon: int, fold_id: int) -> FoldWindow:
+        return self._provider.fold(horizon, fold_id)
+
+    def fold_inputs(self, horizon: int, fold_id: int) -> FoldInputs:
+        return self._provider.fold_inputs(horizon, fold_id)

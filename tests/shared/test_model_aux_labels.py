@@ -1,0 +1,270 @@
+"""Task 6a.1.1 (spec D.1): the approved auxiliary labels and their masks.
+
+Every expected value is written from D.1's definition — ``(r[t+h] - r[t]) / h``
+for a non-CPI node and the frozen ``1200``-scaled annualised change for CPI —
+and from hand arithmetic on a two-node table, not from the module under test.
+"""
+
+from __future__ import annotations
+
+import unittest
+
+import numpy as np
+import pandas as pd
+import torch
+
+from abacus_core.model.aux_labels import (
+    ANNUALISED_TARGET_SCALE,
+    AuxiliaryLabelError,
+    build_auxiliary_labels,
+)
+
+MONTHS = pd.period_range("2000-01", periods=12, freq="M")
+
+
+def levels_table(cpi=None, pay=None) -> pd.DataFrame:
+    """Two nodes on a monthly grid: a log-class CPI and a raw rate index."""
+    cpi_values = np.arange(12, dtype=float) * 0.01 if cpi is None else np.asarray(cpi, float)
+    pay_values = 100.0 + np.arange(12, dtype=float) if pay is None else np.asarray(pay, float)
+    return pd.DataFrame({"CPIAUCNS": cpi_values, "PAYNSA": pay_values}, index=MONTHS)
+
+
+def published(months=MONTHS) -> pd.DataFrame:
+    """Every node published on the first of the month after its reference month."""
+    stamp = [pd.Timestamp(month.end_time) for month in months]
+    return pd.DataFrame(
+        {
+            "CPIAUCNS": stamp,
+            "PAYNSA": stamp,
+        },
+        index=months,
+    )
+
+
+class HandComputationTests(unittest.TestCase):
+    def test_auxiliary_change_is_the_horizon_average_of_the_level_representation(self):
+        table = levels_table()
+        labels = build_auxiliary_labels(
+            table, horizon=3, target_node="CPIAUCNS", auxiliary_nodes=("PAYNSA",)
+        )
+        # r = 100, 101, 102, 103, ... so (r[3] - r[0]) / 3 is exactly 1.0.
+        self.assertAlmostEqual(float(labels.labels[0, 1]), (103.0 - 100.0) / 3.0, places=6)
+        self.assertAlmostEqual(float(labels.labels[2, 1]), (105.0 - 102.0) / 3.0, places=6)
+
+    def test_cpi_column_keeps_the_frozen_1200_scaled_target(self):
+        table = levels_table()
+        labels = build_auxiliary_labels(
+            table, horizon=6, target_node="CPIAUCNS", auxiliary_nodes=("PAYNSA",)
+        )
+        # The CPI representation is already a log, so the label is 1200 * (r[6] - r[0]) / 6.
+        expected = ANNUALISED_TARGET_SCALE * (0.06 - 0.00) / 6.0
+        self.assertAlmostEqual(float(labels.labels[0, 0]), expected, places=5)
+        self.assertAlmostEqual(ANNUALISED_TARGET_SCALE, 1200.0)
+
+    def test_the_same_change_scales_by_1200_on_the_cpi_column_only(self):
+        identical = pd.DataFrame(
+            {"CPIAUCNS": np.arange(12, dtype=float) * 0.01,
+             "PAYNSA": np.arange(12, dtype=float) * 0.01},
+            index=MONTHS,
+        )
+        labels = build_auxiliary_labels(
+            identical, horizon=3, target_node="CPIAUCNS", auxiliary_nodes=("PAYNSA",)
+        )
+        torch.testing.assert_close(
+            labels.labels[:9, 0], labels.labels[:9, 1] * ANNUALISED_TARGET_SCALE,
+            rtol=1e-6, atol=1e-5,
+        )
+
+    def test_the_two_columns_use_different_scales_on_the_same_change(self):
+        table = pd.DataFrame(
+            {"CPIAUCNS": np.full(12, 0.02), "PAYNSA": np.full(12, 7.0)}, index=MONTHS
+        )
+        table.loc[MONTHS[3]:, "CPIAUCNS"] = 0.05
+        table.loc[MONTHS[3]:, "PAYNSA"] = 10.0
+        labels = build_auxiliary_labels(
+            table, horizon=3, target_node="CPIAUCNS", auxiliary_nodes=("PAYNSA",)
+        )
+        self.assertAlmostEqual(float(labels.labels[0, 0]), 1200.0 * (0.05 - 0.02) / 3.0, places=4)
+        self.assertAlmostEqual(float(labels.labels[0, 1]), (10.0 - 7.0) / 3.0, places=6)
+
+
+class EndpointMaskTests(unittest.TestCase):
+    def test_endpoint_beyond_the_label_bound_is_dropped(self):
+        labels = build_auxiliary_labels(
+            levels_table(),
+            horizon=3,
+            target_node="CPIAUCNS",
+            auxiliary_nodes=("PAYNSA",),
+            label_bound="2000-06",
+        )
+        # Origin 2000-03 has endpoint 2000-06, which is the bound: kept.
+        self.assertTrue(bool(labels.endpoint_mask[2].all()))
+        # Origin 2000-04 has endpoint 2000-07: beyond the bound, so dropped.
+        self.assertFalse(bool(labels.endpoint_mask[3].any()))
+        self.assertTrue(bool(torch.isnan(labels.labels[3]).all()))
+
+    def test_endpoint_past_the_grid_is_dropped(self):
+        labels = build_auxiliary_labels(
+            levels_table(), horizon=3, target_node="CPIAUCNS", auxiliary_nodes=("PAYNSA",)
+        )
+        # Twelve months and h = 3 give nine complete labels, the last at position 8.
+        self.assertEqual(int(labels.endpoint_mask[:, 0].sum()), 9)
+        self.assertFalse(bool(labels.endpoint_mask[9:].any()))
+        self.assertTrue(bool(torch.isnan(labels.labels[9:]).all()))
+
+    def test_a_missing_origin_level_is_node_absence_not_a_zero(self):
+        table = levels_table()
+        table.loc[MONTHS[2], "PAYNSA"] = np.nan
+        labels = build_auxiliary_labels(
+            table, horizon=1, target_node="CPIAUCNS", auxiliary_nodes=("PAYNSA",)
+        )
+        self.assertFalse(bool(labels.presence_mask[2, 1]))
+        self.assertTrue(bool(torch.isnan(labels.labels[2, 1])))
+        self.assertFalse(bool(labels.fit_mask[2, 1]))
+        # CPI is untouched at the same origin.
+        self.assertTrue(bool(labels.fit_mask[2, 0]))
+
+    def test_a_missing_endpoint_level_drops_the_label(self):
+        table = levels_table()
+        table.loc[MONTHS[5], "PAYNSA"] = np.nan
+        labels = build_auxiliary_labels(
+            table, horizon=3, target_node="CPIAUCNS", auxiliary_nodes=("PAYNSA",)
+        )
+        # Origin 2 has endpoint 5: unavailable. Origin 3 has endpoint 6: fine.
+        self.assertFalse(bool(labels.endpoint_mask[2, 1]))
+        self.assertTrue(bool(labels.endpoint_mask[3, 1]))
+
+
+class PublicationTests(unittest.TestCase):
+    def test_an_endpoint_published_after_the_information_set_is_masked(self):
+        dates = published()
+        dates.loc[MONTHS[4]:, "PAYNSA"] = pd.Timestamp("2010-01-31")
+        labels = build_auxiliary_labels(
+            levels_table(),
+            horizon=3,
+            target_node="CPIAUCNS",
+            auxiliary_nodes=("PAYNSA",),
+            endpoint_known_at=dates,
+            label_known_by="2005-01-31",
+        )
+        # Origin 1 needs the level at 2000-05, published in 2010: not eligible.
+        self.assertFalse(bool(labels.publication_mask[1, 1]))
+        self.assertFalse(bool(labels.fit_mask[1, 1]))
+        self.assertTrue(bool(torch.isnan(labels.labels[1, 1])))
+        # Origin 0 needs 2000-01 and 2000-04, both published inside the set.
+        self.assertTrue(bool(labels.fit_mask[0, 1]))
+
+    def test_a_missing_publication_date_fails_closed(self):
+        dates = published()
+        dates.loc[MONTHS[2], "PAYNSA"] = pd.NaT
+        labels = build_auxiliary_labels(
+            levels_table(),
+            horizon=1,
+            target_node="CPIAUCNS",
+            auxiliary_nodes=("PAYNSA",),
+            endpoint_known_at=dates,
+            label_known_by="2005-01-31",
+        )
+        self.assertFalse(bool(labels.publication_mask[2, 1]))
+        self.assertFalse(bool(labels.fit_mask[2, 1]))
+
+    def test_a_du001_proxy_is_admitted_by_its_tag_not_by_a_publication_claim(self):
+        dates = published()
+        dates.loc[MONTHS[4]:, "PAYNSA"] = pd.Timestamp("2010-01-31")
+        labels = build_auxiliary_labels(
+            levels_table(),
+            horizon=3,
+            target_node="CPIAUCNS",
+            auxiliary_nodes=("PAYNSA",),
+            endpoint_known_at=dates,
+            label_known_by="2005-01-31",
+            proxy_nodes=("PAYNSA",),
+        )
+        self.assertTrue(bool(labels.proxy_mask[:, 1].all()))
+        self.assertFalse(bool(labels.proxy_mask[:, 0].any()))
+        # The tag is recorded, and it is the tag — not the dates — that admits the row.
+        self.assertFalse(bool(labels.publication_mask[1, 1]))
+        self.assertTrue(bool(labels.fit_mask[1, 1]))
+        self.assertTrue(bool(torch.isfinite(labels.labels[1, 1])))
+
+    def test_dates_without_an_information_set_are_refused(self):
+        with self.assertRaises(AuxiliaryLabelError):
+            build_auxiliary_labels(
+                levels_table(),
+                horizon=3,
+                target_node="CPIAUCNS",
+                auxiliary_nodes=("PAYNSA",),
+                endpoint_known_at=published(),
+            )
+        with self.assertRaises(AuxiliaryLabelError):
+            build_auxiliary_labels(
+                levels_table(),
+                horizon=3,
+                target_node="CPIAUCNS",
+                auxiliary_nodes=("PAYNSA",),
+                label_known_by="2005-01-31",
+            )
+
+
+class ContractTests(unittest.TestCase):
+    def test_an_unapproved_horizon_is_refused(self):
+        with self.assertRaises(AuxiliaryLabelError):
+            build_auxiliary_labels(
+                levels_table(), horizon=2, target_node="CPIAUCNS", auxiliary_nodes=("PAYNSA",)
+            )
+
+    def test_the_target_cannot_also_be_an_auxiliary_node(self):
+        with self.assertRaises(AuxiliaryLabelError):
+            build_auxiliary_labels(
+                levels_table(),
+                horizon=1,
+                target_node="CPIAUCNS",
+                auxiliary_nodes=("CPIAUCNS",),
+            )
+
+    def test_duplicate_and_missing_nodes_are_refused(self):
+        with self.assertRaises(AuxiliaryLabelError):
+            build_auxiliary_labels(
+                levels_table(),
+                horizon=1,
+                target_node="CPIAUCNS",
+                auxiliary_nodes=("PAYNSA", "PAYNSA"),
+            )
+        with self.assertRaises(AuxiliaryLabelError):
+            build_auxiliary_labels(
+                levels_table(),
+                horizon=1,
+                target_node="CPIAUCNS",
+                auxiliary_nodes=("UNRATE",),
+            )
+
+    def test_the_column_order_is_cpi_then_the_auxiliary_nodes(self):
+        labels = build_auxiliary_labels(
+            levels_table(), horizon=1, target_node="CPIAUCNS", auxiliary_nodes=("PAYNSA",)
+        )
+        self.assertEqual(labels.node_ids, ("CPIAUCNS", "PAYNSA"))
+        self.assertEqual(labels.columns, 2)
+        self.assertEqual(tuple(labels.labels.shape), (12, 2))
+
+
+class CausalityTests(unittest.TestCase):
+    def test_a_later_level_never_changes_an_earlier_label(self):
+        base = levels_table()
+        perturbed = base.copy()
+        perturbed.loc[MONTHS[6]:, "PAYNSA"] = perturbed.loc[MONTHS[6]:, "PAYNSA"] + 1000.0
+        perturbed.loc[MONTHS[6]:, "CPIAUCNS"] = perturbed.loc[MONTHS[6]:, "CPIAUCNS"] + 5.0
+        before = build_auxiliary_labels(
+            base, horizon=3, target_node="CPIAUCNS", auxiliary_nodes=("PAYNSA",)
+        )
+        after = build_auxiliary_labels(
+            perturbed, horizon=3, target_node="CPIAUCNS", auxiliary_nodes=("PAYNSA",)
+        )
+        # Origin 2 has endpoint 5, so nothing from month 6 onward may reach it.
+        torch.testing.assert_close(before.labels[2], after.labels[2], rtol=0, atol=0)
+        self.assertEqual(before.endpoint_mask[2].tolist(), after.endpoint_mask[2].tolist())
+        # Origin 3 has endpoint 6, so it does move: the mask is what changes, not the origin.
+        self.assertFalse(bool(torch.equal(before.labels[3], after.labels[3])))
+
+
+if __name__ == "__main__":
+    unittest.main()
