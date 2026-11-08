@@ -355,6 +355,7 @@ PYTHON
         else
             runtime_code="$(runtime_probe_code)"
             if probe_output="$(docker run --rm --pull=never --network none --gpus all \
+                "${SANDBOX_RUN[@]}" \
                 --mount "type=bind,source=$source_snapshot,target=/work,readonly" \
                 --workdir /work "$RUNTIME_IMAGE" python -c "$runtime_code" \
                 "$TORCH_VERSION" "$CUDA_RUNTIME_VERSION" "$GPU_NAME" "$GPU_COUNT" 2>/dev/null)"; then
@@ -404,8 +405,7 @@ PYTHON
             # Run as the operator: setup.sh stages the source 0750, which a root
             # container without capabilities cannot read.
             if gpu_tier_output="$(docker run --rm --pull=never --network none --gpus all \
-                --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL \
-                --env HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1 \
+                "${SANDBOX_RUN[@]}" --env PYTHONDONTWRITEBYTECODE=1 \
                 --env CUBLAS_WORKSPACE_CONFIG=:4096:8 --env PYTORCH_NVML_BASED_CUDA_CHECK=1 \
                 --mount "type=bind,source=$source_snapshot,target=/work,readonly" \
                 --workdir /work "$RUNTIME_IMAGE" python -m unittest discover -s tests/gpu 2>&1)" \

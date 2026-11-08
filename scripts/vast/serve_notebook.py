@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -66,7 +67,7 @@ def forwarded_settings() -> dict[str, str]:
     return {k: v for k, v in sorted(os.environ.items()) if k.startswith(FORWARDED_PREFIX)}
 
 
-def _container_prefix(root: Path) -> tuple[list[str], str, str]:
+def _container_prefix(root: Path) -> tuple[list[str], str]:
     source, image, expected_id = runtime_for(root)
     inspected = subprocess.run(
         ["docker", "image", "inspect", "--format", "{{.Id}}", image],
@@ -78,17 +79,19 @@ def _container_prefix(root: Path) -> tuple[list[str], str, str]:
         "docker", "run", "--rm", "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
         "--gpus", "all", "--user", f"{os.getuid()}:{os.getgid()}", "--env", "HOME=/tmp",
         "--env", "CUBLAS_WORKSPACE_CONFIG=:4096:8", "--env", "PYTORCH_NVML_BASED_CUDA_CHECK=1",
+        # HOME is /tmp, so a read-only root with a tmpfs /tmp is enough for Jupyter and the kernel.
+        "--read-only", "--tmpfs", "/tmp",
         "--mount", f"type=bind,source={source},target=/work,readonly",
         "--mount", f"type=bind,source={root / 'outputs'},target=/outputs",
         "--workdir", "/work",
     ]
-    return prefix, image, expected_id
+    return prefix, image
 
 
 def docker_command(root: Path, port: int) -> list[str]:
     if port < 1024 or port > 65535:
         raise NotebookError("port must be between 1024 and 65535")
-    prefix, image, _ = _container_prefix(root)
+    prefix, image = _container_prefix(root)
     return [
         *prefix, "--publish", f"127.0.0.1:{port}:8888", image, "python", "-m", "jupyterlab",
         "--ip=0.0.0.0", "--port=8888", "--no-browser", "--ServerApp.root_dir=/work",
@@ -98,10 +101,13 @@ def docker_command(root: Path, port: int) -> list[str]:
 def execute_command(root: Path, run_name: str) -> list[str]:
     if not RUN_NAME.fullmatch(run_name):
         raise NotebookError("run name must be 1-64 letters, digits, dots, underscores, or hyphens")
-    prefix, image, _ = _container_prefix(root)
+    prefix, image = _container_prefix(root)
     settings = [arg for k, v in forwarded_settings().items() for arg in ("--env", f"{k}={v}")]
+    # The notebook reads only the staged source, so the headless run gets no network. Jupyter keeps
+    # the default bridge: its port is published through it. The name lets a deadline `docker stop` it.
     return [
-        *prefix, *settings, image, "python", "scripts/vast/execute_notebook.py", NOTEBOOK,
+        *prefix, "--network", "none", "--name", f"abacus-run-{run_name}", *settings,
+        image, "python", "scripts/vast/execute_notebook.py", NOTEBOOK,
         f"/outputs/{run_name}/{Path(NOTEBOOK).name}", f"/outputs/{run_name}/notebook.log",
     ]
 
@@ -132,8 +138,29 @@ def sampler_stats(path: Path) -> dict[str, float | int | None]:
     }
 
 
-def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic) -> int:
-    """Run the notebook headless and write outputs/<run>/timing.json."""
+# The staged config the session helper copies next to the source on the VM.
+CONFIG_PATH = Path(__file__).resolve().parents[2] / "infra" / "vast" / "instance.json"
+
+
+def configured_max_hours() -> float | None:
+    """rental.max_runtime_hours from the staged config; None when it is absent or unusable."""
+    try:
+        hours = float(json.loads(CONFIG_PATH.read_text(encoding="utf-8"))["rental"]["max_runtime_hours"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return hours if math.isfinite(hours) and hours > 0 else None
+
+
+TIMEOUT_EXIT_CODE = 124  # as timeout(1)
+STOP_GRACE_SECONDS = 60  # SIGTERM to the notebook runner, which saves the notebook before it exits
+
+
+def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic, max_hours: float | None = None) -> int:
+    """Run the notebook headless and write outputs/<run>/timing.json.
+
+    With max_hours, a run still going after that long is stopped with SIGTERM (the runner saves the
+    notebook as far as it got) and recorded as timed out with exit code 124.
+    """
     run_dir = root / "outputs" / run_name
     if run_dir.exists():
         raise NotebookError(f"run directory already exists: {run_dir}")
@@ -158,6 +185,8 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic) -> int
     csv_path = run_dir / "nvidia-smi.csv"
     sampler = None
     sampler_error = None
+    timed_out = False
+    stop_failed = False
     with csv_path.open("w", encoding="utf-8") as sink:
         try:
             sampler = subprocess.Popen(SAMPLER_COMMAND, stdout=sink, stderr=subprocess.DEVNULL)
@@ -165,7 +194,24 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic) -> int
             sampler_error = f"nvidia-smi sampler did not start: {error}"
         try:
             with (run_dir / "run.log").open("w", encoding="utf-8") as run_log:  # kernel and container output
-                exit_code = subprocess.run(command, check=False, stdout=run_log, stderr=subprocess.STDOUT).returncode
+                try:
+                    exit_code = subprocess.run(
+                        command, check=False, stdout=run_log, stderr=subprocess.STDOUT,
+                        timeout=None if max_hours is None else max_hours * 3600,
+                    ).returncode
+                except subprocess.TimeoutExpired:
+                    # Killing the docker client leaves the --rm container running, so stop it by name.
+                    timed_out, exit_code = True, TIMEOUT_EXIT_CODE
+                    try:
+                        stop_failed = subprocess.run(
+                            ["docker", "stop", "--time", str(STOP_GRACE_SECONDS), f"abacus-run-{run_name}"],
+                            check=False, capture_output=True, text=True, timeout=STOP_GRACE_SECONDS + 60,
+                        ).returncode != 0
+                    except subprocess.TimeoutExpired:
+                        stop_failed = True
+                    if stop_failed:
+                        print(f"warning: docker stop abacus-run-{run_name} failed; the GPU container may still "
+                              "be running: check `docker ps`", file=sys.stderr)
         finally:
             if sampler is not None:
                 sampler.terminate()
@@ -186,12 +232,25 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic) -> int
         "started_at": started_at,
         "wall_seconds": wall,
         "exit_code": exit_code,
+        "max_hours": max_hours,
+        "timed_out": timed_out,
+        "stop_failed": stop_failed,
         "cpu_count": len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count(),
         **sampler_stats(csv_path),
         "gpu_sampler_error": sampler_error,
     }
     (run_dir / "timing.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")
     return exit_code
+
+
+def positive_hours(value: str) -> float:
+    try:
+        hours = float(value)
+    except ValueError:
+        hours = math.nan
+    if not (math.isfinite(hours) and hours > 0):
+        raise argparse.ArgumentTypeError(f"hours must be a positive number, not {value!r}")
+    return hours
 
 
 def main() -> int:
@@ -202,10 +261,21 @@ def main() -> int:
         "--execute", metavar="RUN_NAME",
         help="run the notebook headless into outputs/RUN_NAME and record timing.json",
     )
+    parser.add_argument(
+        "--max-hours", type=positive_hours, metavar="HOURS",
+        default=os.environ.get("ABACUS_RUN_MAX_HOURS") or None,  # argparse applies type= to string defaults
+        help="with --execute: stop the run after this many hours (default: ABACUS_RUN_MAX_HOURS, else the "
+             "staged config's rental.max_runtime_hours); set it to the runtime you have left, because "
+             "nothing else ends a hung run. JupyterLab has no limit",
+    )
     args = parser.parse_args()
     try:
         if args.execute:
-            code = timed_execute(args.root.expanduser().resolve(), args.execute)
+            max_hours = args.max_hours or configured_max_hours()
+            if max_hours is None:
+                print(f"warning: no time limit: pass --max-hours, or stage {CONFIG_PATH} with rental.max_runtime_hours; "
+                      "a hung cell will bill until you stop the box", file=sys.stderr)
+            code = timed_execute(args.root.expanduser().resolve(), args.execute, max_hours=max_hours)
             print(f"timing written to outputs/{args.execute}/timing.json (exit {code})", flush=True)
             return code
         command = docker_command(args.root.expanduser().resolve(), args.port)

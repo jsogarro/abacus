@@ -1,9 +1,8 @@
 from __future__ import annotations
 
 import base64
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
-import importlib.util
 import io
 import json
 from pathlib import Path
@@ -12,14 +11,14 @@ import sys
 import stat
 import tempfile
 import unittest
+from unittest import mock
+
+from _vast_helpers import load_script
 
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE_PATH = ROOT / "scripts/vast/manage.py"
-SPEC = importlib.util.spec_from_file_location("vast_manage", MODULE_PATH)
-assert SPEC is not None and SPEC.loader is not None
-vast_manage = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(vast_manage)
+vast_manage = load_script(MODULE_PATH, "vast_manage")
 REAL_DEFAULT_STATE = vast_manage.DEFAULT_STATE
 REAL_DEFAULT_LOCK_PATH = vast_manage.DEFAULT_LOCK_PATH
 TEST_SSH_KEY = "ssh-ed25519 " + base64.b64encode(b"fixture-public-key-blob").decode("ascii")
@@ -440,6 +439,23 @@ class ReadOnlyPlanTests(unittest.TestCase):
                 valid_instance(template_hash_id="different-template-hash"), identity
             )
         )
+
+    def test_a_recorded_image_digest_must_match_the_instance(self) -> None:
+        digest = "sha256:" + "c" * 64
+        config_value = valid_config()
+        config_value["template"]["image_digest"] = digest  # type: ignore[index]
+        config = vast_manage.validate_config(config_value)
+        identity = vast_manage._resource_identity(config)
+        state = vast_manage._state_for_create(config, valid_offer(), instance=valid_instance(image_digest=digest))
+        self.assertEqual(identity["image_digest"], digest)
+        for instance, expected in (
+            (valid_instance(image_digest=digest), True),
+            (valid_instance(image_digest="sha256:" + "d" * 64), False),
+            (valid_instance(), False),  # a digest was pinned and the instance reports none
+        ):
+            with self.subTest(reported=instance.get("image_digest")):
+                self.assertIs(vast_manage._resource_matches(instance, identity), expected)
+                self.assertIs(vast_manage._known_state_identity_matches(instance, state), expected)
 
     def test_version_mismatch_stops_before_offer_search(self) -> None:
         calls: list[list[str]] = []
@@ -921,6 +937,7 @@ class LifecycleTests(unittest.TestCase):
     def test_start_waits_through_stopped_and_loading_statuses(self) -> None:
         state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
         state["instance_id"] = 771122
+        state["created_at"] = vast_manage._utc_now().isoformat()  # a known, tiny prior spend
         vast_manage._write_state(self.state_file, state)
         cli = FakeVastCli(start_detail_statuses=["stopped", "loading", "running"])
         cli.last_inventory = [valid_instance(actual_status="stopped")]
@@ -986,6 +1003,7 @@ class LifecycleTests(unittest.TestCase):
     def test_start_checks_live_cost_then_starts_exact_stopped_instance(self) -> None:
         state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
         state["instance_id"] = 771122
+        state["created_at"] = vast_manage._utc_now().isoformat()  # a known, tiny prior spend
         state["last_actual_status"] = "stopped"
         vast_manage._write_state(self.state_file, state)
         cli = FakeVastCli()
@@ -1041,6 +1059,7 @@ class LifecycleTests(unittest.TestCase):
         instance = valid_instance(actual_status="stopped")
         state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
         state["instance_id"] = 771122
+        state["created_at"] = vast_manage._utc_now().isoformat()  # a known, tiny prior spend
         vast_manage._write_state(self.state_file, state)
         cli = FakeVastCli(inventories=[[instance]], start_failures=1)
         cli.last_inventory = [instance]
@@ -1333,6 +1352,99 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(saved["runtime_deadline"], (now + timedelta(hours=12)).isoformat())
         self.assertEqual(result["cost_visibility"]["elapsed_hours"], 2.0)
 
+    def _stopped_since(self, created_at: object) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
+        state["instance_id"] = 771122
+        if created_at is not None:
+            state["created_at"] = created_at.isoformat()  # type: ignore[attr-defined]
+        vast_manage._write_state(self.state_file, state)
+
+    def _start(self, hours_after_create: float, cli: FakeVastCli) -> dict[str, object]:
+        return vast_manage.run_start(
+            self.config, acknowledge_manual_runtime=True, confirm_remaining_budget_reviewed=True,
+            state_file=self.state_file, runner=cli,
+            clock=lambda: self.T0 + timedelta(hours=hours_after_create),
+        )
+
+    def test_start_refuses_when_prior_spend_plus_this_start_would_break_the_total_cap(self) -> None:
+        # $1.25/h, 12 h per start, $50 cap: 30 h of prior spend is $37.50, and 37.50 + 15 > 50.
+        self._stopped_since(self.T0)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        with self.assertRaisesRegex(vast_manage.PlanError, "cumulative"):
+            self._start(30, cli)
+        self.assertFalse(any(call[1:3] == ["start", "instance"] for call in cli.calls))
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "stopped")
+
+    def test_start_allows_a_restart_that_exactly_fits_the_remaining_budget(self) -> None:
+        # 28 h prior = $35.00; 35.00 + 15.00 = 50.00, which is not over the cap.
+        self._stopped_since(self.T0)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        self.assertEqual(self._start(28, cli)["action"], "start")
+
+    def test_start_refuses_when_prior_spend_is_unknown(self) -> None:
+        self._stopped_since(None)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        with self.assertRaisesRegex(vast_manage.PlanError, "prior spend is unknown"):
+            self._start(1, cli)
+        self.assertFalse(any(call[1:3] == ["start", "instance"] for call in cli.calls))
+
+    def test_create_starts_the_running_clock(self) -> None:
+        self.create(self.config, 912345, state_file=self.state_file, runner=FakeVastCli(), clock=lambda: self.T0)
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["running_since"], self.T0.isoformat())
+        self.assertEqual(state["running_hours"], 0.0)
+
+    def test_stop_banks_the_hours_the_box_ran(self) -> None:
+        self.ready_state(created_at=self.T0.isoformat(), running_since=self.T0.isoformat(), running_hours=0.5)
+        vast_manage.run_stop(
+            self.config, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0 + timedelta(hours=1),
+        )
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["running_hours"], 1.5)
+        self.assertIsNone(state["running_since"])
+
+    def test_reconcile_to_stopped_banks_the_hours_the_box_ran(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stop_requested")
+        state.update(instance_id=771122, created_at=self.T0.isoformat(),
+                     running_since=self.T0.isoformat(), running_hours=0.0)
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli(inventories=[[valid_instance(771122, actual_status="exited")]],
+                          detail_statuses={771122: ["exited", "exited"]})
+        vast_manage.run_reconcile(
+            self.config, state_file=self.state_file, runner=cli,
+            clock=lambda: self.T0 + timedelta(hours=2),
+        )
+        saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["running_hours"], 2.0)
+        self.assertIsNone(saved["running_since"])
+
+    def test_a_box_stopped_for_two_days_after_one_hour_can_still_start_to_fetch_outputs(self) -> None:
+        # Stopped hours bill storage, not the GPU: 1 h x $1.25 + 47 h of disk is about $3, far below the
+        # $50 cap. Charging the stopped hours at the GPU rate stranded the outputs on the disk.
+        self._stopped_since(self.T0)
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        state.update(running_hours=1.0, running_since=None)
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        self.assertEqual(self._start(48, cli)["action"], "start")
+        restarted = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(restarted["running_since"], (self.T0 + timedelta(hours=48)).isoformat())
+
+    def test_refusal_says_how_to_reach_the_outputs(self) -> None:
+        self._stopped_since(self.T0)
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        state.update(running_hours=30.0, running_since=None)  # 30 h x $1.25 = $37.50 already run
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        with self.assertRaisesRegex(vast_manage.PlanError, "max_total_usd.*outputs"):
+            self._start(31, cli)
+
     def test_start_accepts_the_exited_status_vast_reports_for_a_stopped_vm(self) -> None:
         # A stopped Vast VM reports actual_status "exited"; that left start refusing and
         # the stop recorded as stop_requested, which then blocked start as unresolved.
@@ -1438,6 +1550,204 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             self.create(self.config, 912345, state_file=self.state_file, runner=runner)
         self.assertEqual(json.loads(self.state_file.read_text())["status"], "creating")
+
+
+REAL_RUN = {name: getattr(vast_manage, f"run_{name}") for name in ("create", "start")}
+
+
+class MainCommandLineTests(unittest.TestCase):
+    """main() for every command: what it accepts, what it refuses, and what it hands to run_*."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.config = Path(temporary.name) / "instance.json"
+        self.config.write_text(json.dumps(valid_config()), encoding="utf-8")
+        # Tests that let the real run_create / run_start answer must never reach the real ~/.abacus.
+        for name, value in (("DEFAULT_STATE", self.config.parent / "state.json"),
+                            ("DEFAULT_LOCK_PATH", self.config.parent / "account.lock")):
+            patcher = mock.patch.object(vast_manage, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.calls: dict[str, dict[str, object]] = {}
+        for name in ("plan", "create", "status", "start", "stop", "destroy", "reconcile"):
+            patcher = mock.patch.object(vast_manage, f"run_{name}", side_effect=self._record(name))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _record(self, name: str):
+        def run(*args: object, **kwargs: object) -> dict[str, object]:
+            self.calls[name] = {"args": args[1:], **kwargs}
+            return {"action": name}
+        return run
+
+    def main(self, *argv: str, unpatched: bool = False) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = vast_manage.main(list(argv))
+            except SystemExit as exit_:  # argparse refusals
+                code = exit_.code
+        return code, out.getvalue(), err.getvalue()
+
+    def cmd(self, command: str, *flags: str) -> tuple[int, str, str]:
+        return self.main(command, "--config", str(self.config), *flags)
+
+    ACK = "--acknowledge-manual-runtime"
+    BUDGET = "--confirm-remaining-budget-reviewed"
+
+    def assertRefused(self, command: str, *flags: str, mentioning: str | None = None) -> None:
+        code, out, err = self.cmd(command, *flags)
+        self.assertEqual(code, 2, (command, flags, err))
+        self.assertEqual(out, "")
+        self.assertEqual(self.calls, {}, (command, flags))
+        if mentioning:
+            self.assertIn(mentioning, err)
+
+    def test_validate_prints_confirmation_and_calls_nothing(self) -> None:
+        code, out, _ = self.cmd("validate")
+        self.assertEqual(code, 0)
+        self.assertIn(f"Configuration is complete and valid: {self.config}", out)
+        self.assertEqual(self.calls, {})
+
+    def test_every_command_prints_its_result_as_json(self) -> None:
+        for command, flags in (
+            ("plan", ()), ("status", ()), ("stop", ()),
+            ("create", ("--offer-id", "5", self.ACK)),
+            ("start", (self.ACK, self.BUDGET)),
+            ("destroy", ("--instance-id", "7", "--ack-data-loss")),
+            ("reconcile", ()),
+        ):
+            with self.subTest(command=command):
+                code, out, _ = self.cmd(command, *flags)
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out), {"action": command})
+
+    def test_vastai_bin_reaches_every_run_function(self) -> None:
+        for command, flags in (
+            ("plan", ()), ("status", ()), ("stop", ()), ("reconcile", ()),
+            ("create", ("--offer-id", "5", self.ACK)), ("start", (self.ACK, self.BUDGET)),
+            ("destroy", ("--instance-id", "7")),
+        ):
+            with self.subTest(command=command):
+                self.calls.clear()
+                self.assertEqual(self.cmd(command, "--vastai-bin", "/x/vastai", *flags)[0], 0)
+                self.assertEqual(self.calls[command]["binary"], "/x/vastai")
+
+    def test_create_passes_offer_ack_and_polling_bounds(self) -> None:
+        self.cmd("create", "--offer-id", "5", self.ACK, "--readiness-timeout-seconds", "300", "--poll-interval-seconds", "3")
+        call = self.calls["create"]
+        self.assertEqual(call["args"], (5,))
+        self.assertIs(call["acknowledge_manual_runtime"], True)
+        self.assertEqual((call["readiness_timeout_seconds"], call["poll_interval_seconds"]), (300, 3))
+
+    def test_create_polling_defaults(self) -> None:
+        self.cmd("create", "--offer-id", "5", self.ACK)
+        self.assertEqual(
+            (self.calls["create"]["readiness_timeout_seconds"], self.calls["create"]["poll_interval_seconds"]), (1200, 10)
+        )
+
+    def test_start_passes_both_acknowledgements(self) -> None:
+        self.cmd("start", self.ACK, self.BUDGET, "--readiness-timeout-seconds", "60")
+        call = self.calls["start"]
+        self.assertIs(call["acknowledge_manual_runtime"], True)
+        self.assertIs(call["confirm_remaining_budget_reviewed"], True)
+        self.assertEqual(call["readiness_timeout_seconds"], 60)
+
+    def test_destroy_passes_the_id_and_the_data_loss_flag(self) -> None:
+        self.cmd("destroy", "--instance-id", "7", "--ack-data-loss")
+        self.assertEqual(self.calls["destroy"]["args"], (7,))
+        self.assertIs(self.calls["destroy"]["acknowledge_data_loss"], True)
+        self.calls.clear()
+        self.cmd("destroy", "--instance-id", "7")
+        self.assertIs(self.calls["destroy"]["acknowledge_data_loss"], False)
+
+    def test_reconcile_passes_its_confirmations(self) -> None:
+        self.cmd("reconcile", "--confirm-no-instance-and-no-pending-create-after-review", "yes-reviewed",
+                 "--confirm-instance-absent-after-review", "9")
+        call = self.calls["reconcile"]
+        self.assertEqual(call["confirm_no_instance_and_no_pending_create_after_review"], "yes-reviewed")
+        self.assertEqual(call["confirm_instance_absent_after_review"], 9)
+
+    def test_flags_that_belong_to_another_command_are_refused(self) -> None:
+        offer, instance, data_loss = ("--offer-id", "5"), ("--instance-id", "7"), ("--ack-data-loss",)
+        review = ("--confirm-instance-absent-after-review", "9")
+        refused = {
+            "validate": [offer, instance, data_loss, (self.ACK,), (self.BUDGET,), review],
+            "plan": [offer, instance, data_loss, (self.ACK,), (self.BUDGET,)],
+            "status": [offer, instance, data_loss, (self.ACK,), (self.BUDGET,), review],
+            "stop": [offer, instance, data_loss, (self.ACK,), (self.BUDGET,), review],
+            "create": [(*offer, self.ACK, *instance), (*offer, self.ACK, *data_loss), (*offer, self.ACK, self.BUDGET),
+                       (*offer, self.ACK, *review)],
+            "start": [(self.ACK, self.BUDGET, *offer), (self.ACK, self.BUDGET, *instance),
+                      (self.ACK, self.BUDGET, *data_loss), (self.ACK, self.BUDGET, *review)],
+            "destroy": [(*instance, *offer), (*instance, self.ACK), (*instance, self.BUDGET), (*instance, *review)],
+            "reconcile": [offer, instance, data_loss, (self.ACK,), (self.BUDGET,)],
+        }
+        for command, variants in refused.items():
+            for flags in variants:
+                with self.subTest(command=command, flags=flags):
+                    self.assertRefused(command, *flags)
+
+    def test_abbreviated_flags_are_refused(self) -> None:
+        # A prefix of an acknowledgement must not count as the acknowledgement.
+        for command, flags in (
+            ("create", ("--offer-id", "5", "--ack")),
+            ("create", ("--offer", "5", self.ACK)),
+            ("create", ("--offer-id", "5", self.ACK, "--readiness", "60")),
+            ("create", ("--offer-id", "5", self.ACK, "--poll", "3")),
+            ("start", ("--ack", self.BUDGET)),
+            ("start", (self.ACK, "--confirm")),
+            ("destroy", ("--instance", "7")),
+            ("destroy", ("--instance-id", "7", "--ack")),
+            ("reconcile", ("--confirm-instance", "9")),
+            ("plan", ("--conf", str(self.config))),
+        ):
+            with self.subTest(command=command, flags=flags):
+                self.assertRefused(command, *flags)
+
+    def test_create_and_destroy_require_their_ids(self) -> None:
+        self.assertRefused("create", self.ACK, mentioning="--offer-id")
+        self.assertRefused("destroy", "--ack-data-loss", mentioning="--instance-id")
+
+    def test_create_and_start_refuse_without_their_acknowledgements(self) -> None:
+        # Real run_create / run_start answer here, so these pin what the user is told.
+        for command, flags, mentioning in (
+            ("create", ("--offer-id", "5"), "--acknowledge-manual-runtime"),
+            ("start", (), "--acknowledge-manual-runtime"),
+            ("start", (self.ACK,), "--confirm-remaining-budget-reviewed"),
+            ("start", (self.BUDGET,), "--acknowledge-manual-runtime"),
+        ):
+            with self.subTest(command=command, flags=flags), \
+                    mock.patch.object(vast_manage, f"run_{command}", REAL_RUN[command]):
+                code, out, err = self.cmd(command, "--vastai-bin", "/nonexistent/vastai", *flags)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn(mentioning, err)
+
+    def test_command_line_tests_never_point_at_the_real_home(self) -> None:
+        for path in (vast_manage.DEFAULT_STATE, vast_manage.DEFAULT_LOCK_PATH):
+            self.assertTrue(path.is_relative_to(self.config.parent), path)
+
+    def test_ids_must_be_positive_integers(self) -> None:
+        for flags in (("--offer-id", "0"), ("--offer-id", "-3"), ("--offer-id", "x")):
+            with self.subTest(flags=flags):
+                self.assertRefused("create", self.ACK, *flags)
+        self.assertRefused("destroy", "--instance-id", "0")
+
+    def test_unknown_command_and_missing_command_are_refused(self) -> None:
+        self.assertEqual(self.main("launch")[0], 2)
+        self.assertEqual(self.main()[0], 2)
+
+    def test_a_missing_config_is_refused_with_exit_2(self) -> None:
+        code, out, err = self.main("status", "--config", str(self.config.parent / "absent.json"))
+        self.assertEqual((code, out), (2, ""))
+        self.assertTrue(err.strip())
+
+    def test_a_plan_error_from_a_run_function_is_printed_with_exit_2(self) -> None:
+        with mock.patch.object(vast_manage, "run_status", side_effect=vast_manage.PlanError("no instance recorded")):
+            code, out, err = self.cmd("status")
+        self.assertEqual((code, out, err), (2, "", "no instance recorded\n"))
 
 
 if __name__ == "__main__":

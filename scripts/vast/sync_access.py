@@ -296,17 +296,23 @@ OPEN_DIRECTORY = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NO
 OPEN_READONLY = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
 OPEN_CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
-def merge_block(text, begin, end, keys, append_existing=False):
-    lines = text.splitlines()
+def block_bounds(lines, begin, end):
+    """(first, last) line index of the one managed block, or None when it is absent."""
     starts = [i for i, line in enumerate(lines) if line == begin]
     ends = [i for i, line in enumerate(lines) if line == end]
     if len(starts) != len(ends) or len(starts) > 1 or (starts and starts[0] >= ends[0]):
         raise ValueError("managed authorized_keys block is malformed")
-    if starts:
-        old = lines[starts[0] + 1:ends[0]]
+    return (starts[0], ends[0]) if starts else None
+
+def merge_block(text, begin, end, keys, append_existing=False):
+    lines = text.splitlines()
+    bounds = block_bounds(lines, begin, end)
+    if bounds:
+        first, last = bounds
+        old = lines[first + 1:last]
         if append_existing:
             keys = list(dict.fromkeys(old + list(keys)))
-        lines = lines[:starts[0]] + [begin] + list(keys) + [end] + lines[ends[0] + 1:]
+        lines = lines[:first] + [begin] + list(keys) + [end] + lines[last + 1:]
     else:
         if append_existing:
             keys = list(dict.fromkeys(keys))
@@ -414,6 +420,43 @@ def open_ssh_directory(info, secure=False, create=False):
         os.close(home_fd)
         raise
 
+def read_capped(fd, limit=None):
+    chunks = []
+    size = 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return b"".join(chunks)
+        size += len(chunk)
+        if limit is not None and size > limit:
+            raise ValueError("file exceeds the supported size")
+        chunks.append(chunk)
+
+def atomic_write(directory_fd, prefix, name, data, mode):
+    temporary_name = prefix + str(os.getpid()) + "." + secrets.token_hex(8)
+    fd = os.open(temporary_name, OPEN_CREATE, 0o600, dir_fd=directory_fd)
+    try:
+        os.fchown(fd, ROOT_UID, ROOT_UID)
+        os.fchmod(fd, mode)
+        offset = 0
+        while offset < len(data):
+            written = os.write(fd, data[offset:])
+            if written <= 0:
+                raise OSError("write made no progress")
+            offset += written
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(temporary_name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        os.fsync(directory_fd)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(temporary_name, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+
 def read_authorized_keys(info, ssh_fd):
     try:
         fd = os.open("authorized_keys", OPEN_READONLY, dir_fd=ssh_fd)
@@ -428,45 +471,12 @@ def read_authorized_keys(info, ssh_fd):
             or stat.S_IMODE(file_stat.st_mode) & 0o022
         ):
             raise ValueError("authorized_keys is not a safe regular file")
-        chunks = []
-        size = 0
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > 1048576:
-                raise ValueError("authorized_keys exceeds the supported size")
-            chunks.append(chunk)
-        return b"".join(chunks).decode("utf-8")
+        return read_capped(fd, 1048576).decode("utf-8")
     finally:
         os.close(fd)
 
 def publish_authorized_keys(ssh_fd, content):
-    temporary_name = ".authorized_keys." + str(os.getpid()) + "." + secrets.token_hex(8)
-    fd = os.open(temporary_name, OPEN_CREATE, 0o600, dir_fd=ssh_fd)
-    try:
-        os.fchown(fd, ROOT_UID, ROOT_UID)
-        os.fchmod(fd, 0o644)
-        data = content.encode("utf-8")
-        offset = 0
-        while offset < len(data):
-            written = os.write(fd, data[offset:])
-            if written <= 0:
-                raise OSError("authorized_keys write made no progress")
-            offset += written
-        os.fsync(fd)
-        os.close(fd)
-        fd = None
-        os.replace(temporary_name, "authorized_keys", src_dir_fd=ssh_fd, dst_dir_fd=ssh_fd)
-        os.fsync(ssh_fd)
-    finally:
-        if fd is not None:
-            os.close(fd)
-        try:
-            os.unlink(temporary_name, dir_fd=ssh_fd)
-        except FileNotFoundError:
-            pass
+    atomic_write(ssh_fd, ".authorized_keys.", "authorized_keys", content.encode("utf-8"), 0o644)
 
 def set_account_enabled(username):
     run(["usermod", "--expiredate", "", "--shell", "/bin/bash", "--unlock", username])
@@ -487,11 +497,8 @@ def marked_keys(username, begin, end):
         os.close(ssh_fd)
         os.close(home_fd)
     lines = text.splitlines()
-    starts = [i for i, line in enumerate(lines) if line == begin]
-    ends = [i for i, line in enumerate(lines) if line == end]
-    if len(starts) != len(ends) or len(starts) > 1 or (starts and starts[0] >= ends[0]):
-        raise ValueError("managed authorized_keys block is malformed")
-    return lines[starts[0] + 1:ends[0]] if starts else []
+    bounds = block_bounds(lines, begin, end)
+    return lines[bounds[0] + 1:bounds[1]] if bounds else []
 
 def set_block(username, begin, end, keys, append_existing=False):
     info = ensure_account(username)
@@ -551,13 +558,7 @@ def load_state(directory_fd):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077:
             raise ValueError("managed access state permissions are unsafe")
-        chunks = []
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        state = json.loads(b"".join(chunks).decode("utf-8"))
+        state = json.loads(read_capped(fd).decode("utf-8"))
     finally:
         os.close(fd)
     if not isinstance(state, dict):
@@ -571,30 +572,7 @@ def load_state(directory_fd):
     return state
 
 def save_state(state, directory_fd):
-    temporary_name = ".team-access." + str(os.getpid()) + "." + secrets.token_hex(8)
-    fd = os.open(temporary_name, OPEN_CREATE, 0o600, dir_fd=directory_fd)
-    try:
-        os.fchown(fd, ROOT_UID, ROOT_UID)
-        os.fchmod(fd, 0o600)
-        data = (json.dumps(state, sort_keys=True) + "\n").encode("utf-8")
-        offset = 0
-        while offset < len(data):
-            written = os.write(fd, data[offset:])
-            if written <= 0:
-                raise OSError("managed access state write made no progress")
-            offset += written
-        os.fsync(fd)
-        os.close(fd)
-        fd = None
-        os.replace(temporary_name, STATE_NAME, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-        os.fsync(directory_fd)
-    finally:
-        if fd is not None:
-            os.close(fd)
-        try:
-            os.unlink(temporary_name, dir_fd=directory_fd)
-        except FileNotFoundError:
-            pass
+    atomic_write(directory_fd, ".team-access.", STATE_NAME, (json.dumps(state, sort_keys=True) + "\n").encode("utf-8"), 0o600)
 
 def apply(payload, state, directory_fd):
     operator = payload["operator"]
@@ -670,10 +648,9 @@ def build_ssh_command(config: dict[str, Any]) -> list[str]:
         raise AccessError("connection.host is required")
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise AccessError("connection.port is required")
-    if ssh_user != "root":
-        validate_username(ssh_user, "connection.ssh_user")
     if ssh_user == "root":
         raise AccessError("connection.ssh_user must be a non-root account with preconfigured sudo access")
+    validate_username(ssh_user, "connection.ssh_user")
     if not isinstance(identity, str) or not Path(identity).expanduser().is_file():
         raise AccessError("connection.identity_file must name an existing private key file")
     if not isinstance(known_hosts, str) or not Path(known_hosts).expanduser().is_file():
@@ -725,6 +702,14 @@ def load_team_config(path: Path) -> dict[str, Any]:
     return validate_config(_read_json(path))
 
 
+def _snapshot_request(config: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "mode": "snapshot",
+        "operator_username": config["operator"]["username"],
+        "member_usernames": [item["username"] for item in config["members"]],
+    }
+
+
 def main(argv: list[str] | None = None, *, runner: Callable[..., Any] = subprocess.run) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -740,12 +725,7 @@ def main(argv: list[str] | None = None, *, runner: Callable[..., Any] = subproce
                 raise AccessError("--apply requires --confirm-host to exactly match the configured host")
             if args.snapshot is not None:
                 raise AccessError("--snapshot cannot be used with --apply; live state must be checked")
-            requested = {
-                "mode": "snapshot",
-                "operator_username": config["operator"]["username"],
-                "member_usernames": [item["username"] for item in config["members"]],
-            }
-            snapshot = validate_snapshot(run_remote(config, requested, runner=runner), host)
+            snapshot = validate_snapshot(run_remote(config, _snapshot_request(config), runner=runner), host)
             plan = build_plan(config, snapshot)
             print(json.dumps(plan, indent=2, sort_keys=True))
             payload = {"mode": "apply", "operator": config["operator"], "members": config["members"]}
@@ -762,12 +742,7 @@ def main(argv: list[str] | None = None, *, runner: Callable[..., Any] = subproce
             else:
                 if not isinstance(host, str):
                     raise AccessError("connection.host is required for a live preview")
-                payload = {
-                    "mode": "snapshot",
-                    "operator_username": config["operator"]["username"],
-                    "member_usernames": [item["username"] for item in config["members"]],
-                }
-                snapshot_value = run_remote(config, payload, runner=runner)
+                snapshot_value = run_remote(config, _snapshot_request(config), runner=runner)
             print(json.dumps(build_plan(config, snapshot_value), indent=2, sort_keys=True))
     except AccessError as error:
         print(str(error), file=sys.stderr)

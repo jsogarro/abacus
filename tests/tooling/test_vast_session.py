@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import unittest
 
+from _vast_helpers import stub
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SESSION = ROOT / "scripts/vast/session.sh"
@@ -119,12 +121,6 @@ PLAN = {
 }
 
 
-def stub(directory: Path, name: str, body: str) -> None:
-    path = directory / name
-    path.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8")
-    path.chmod(0o755)
-
-
 class SessionLifecycleHarness(unittest.TestCase):
     """Run session.sh up/down/costs against PATH stubs and a temporary HOME."""
 
@@ -159,6 +155,7 @@ case "$1" in
   status) [[ -f "{fake}/status.json" ]] || {{ echo 'no reconciled private instance identity is available' >&2; exit 2; }}
           cat "{fake}/status.json" ;;
   create) echo '{{"action": "create", "instance_id": 123}}' ;;
+  start) [[ -f "{fake}/start_fails" ]] && {{ echo 'start failed' >&2; exit 1; }}; echo '{{"action": "start"}}' ;;
   *) echo '{{"action": "'"$1"'"}}' ;;
 esac""")
         stub(self.bin, "vastai", log + "\necho ssh://root@203.0.113.7:2222")
@@ -182,6 +179,7 @@ if [[ "$*" == *"python3 -"* ]]; then
   name="$(basename "$(echo "${@: -1}" | tr -d '"')")"
   exec python3 "%(f)s/summary.py" "%(f)s/remote/$name"
 fi
+if [[ "$*" == *" true" && -f "%(f)s/ssh_hang" ]]; then /bin/sleep 30; fi
 if [[ "$*" == *" true" && -s "%(f)s/ssh_fail" ]]; then
   n=$(cat "%(f)s/ssh_fail"); echo $((n-1)) > "%(f)s/ssh_fail"; [[ $n -gt 0 ]] && exit 255
 fi
@@ -195,11 +193,11 @@ if [[ "$*" == *"abacus/outputs/"* ]]; then
 fi
 exit 0""" % {"f": fake})
 
-    def set_status(self, actual: str, hourly: float = 0.55, spend: float = 1.1) -> None:
+    def set_status(self, actual: str, hourly: float = 0.55, spend: float = 1.1, warning: str | None = None) -> None:
         (self.fake / "status.json").write_text(json.dumps({
             "action": "status", "instance_id": 123, "label": "abacus-gpu", "actual_status": actual,
             "listed_hourly_usd": hourly,
-            "cost_visibility": {"elapsed_hours": 2.0, "estimated_spend_usd": spend, "warning": None},
+            "cost_visibility": {"elapsed_hours": 2.0, "estimated_spend_usd": spend, "warning": warning},
         }), encoding="utf-8")
 
     def write_state(self, status: str, instance_id: int | None = 123) -> None:
@@ -274,6 +272,7 @@ class SessionUpTests(SessionLifecycleHarness):
             'setup.sh --root "$HOME/abacus"' in p.read_text(encoding="utf-8") for p in self.fake.glob("stdin.*")
         ))
         self.assertIn("-N -L", result.stdout)
+        self.assertIn("JupyterLab has no time limit", result.stdout)
         self.assertIn("serve_notebook.py", result.stdout)
 
     def test_prints_cost_and_caps_before_create_and_never_the_config(self) -> None:
@@ -327,7 +326,7 @@ class SessionUpTests(SessionLifecycleHarness):
     def test_stopped_instance_is_started_with_acknowledgements(self) -> None:
         self.write_state("stopped")
         self.set_status("stopped")
-        result = self.session("up", "--yes")
+        result = self.session("up", "--yes", "--budget-reviewed")
         self.assertEqual(result.returncode, 0, result.stderr)
         start = self.called("manage start")[0]
         self.assertIn("--acknowledge-manual-runtime", start)
@@ -335,11 +334,98 @@ class SessionUpTests(SessionLifecycleHarness):
         self.assertEqual(self.called("manage create"), [])
         self.assertIn("0.55", result.stdout)
 
+    def test_yes_alone_never_confirms_the_budget_review_for_a_restart(self) -> None:
+        self.write_state("stopped")
+        self.set_status("stopped", spend=37.5)
+        result = self.session("up", "--yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.called("manage start"), [])
+        self.assertIn("62.5", result.stdout)  # remaining under max_total_usd, shown before asking
+        self.assertIn("--budget-reviewed", result.stderr)
+
+    def test_interactive_budget_review_passes_the_flag_only_after_a_yes(self) -> None:
+        self.write_state("stopped")
+        self.set_status("stopped", spend=37.5)
+        declined = self.session("up", stdin="y\nn\n")
+        self.assertNotEqual(declined.returncode, 0)
+        self.assertEqual(self.called("manage start"), [])
+        accepted = self.session("up", stdin="y\ny\n")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertIn("--confirm-remaining-budget-reviewed", self.called("manage start")[0])
+        self.assertIn("62.5", accepted.stdout)
+
     def test_stop_requested_state_is_reconciled_before_start(self) -> None:
         self.write_state("stop_requested")
         self.set_status("stopped")
-        self.session("up", "--yes")
+        self.session("up", "--yes", "--budget-reviewed")
         self.assertOrder("manage reconcile", "manage start")
+
+    def test_reusing_a_running_box_past_its_deadline_needs_a_review(self) -> None:
+        self.write_state("ready")
+        self.set_status("running", warning="runtime deadline exceeded; stop the instance")
+        refused = self.session("up", "--yes")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("runtime deadline exceeded", refused.stdout + refused.stderr)
+        self.assertEqual(self.called("scp"), [])
+        allowed = self.session("up", "--yes", "--budget-reviewed")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertTrue(self.called("scp"))
+
+    def test_failure_after_the_rent_names_the_billing_instance_and_how_to_end_it(self) -> None:
+        (self.fake / "ssh_fail").write_text("99", encoding="utf-8")
+        result = self.session("up", "--yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Instance 123 may still be billing", result.stderr)
+        self.assertIn("session.sh down", result.stderr)
+        self.assertIn("--destroy --no-outputs", result.stderr)
+
+    def test_failed_restart_names_the_box(self) -> None:
+        self.write_state("stopped")
+        self.set_status("stopped")
+        (self.fake / "start_fails").touch()
+        result = self.session("up", "--yes", "--budget-reviewed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Instance 123 may still be billing", result.stderr)
+
+    def test_failure_after_reusing_a_running_box_names_it(self) -> None:
+        self.write_state("ready")
+        (self.fake / "ssh_fail").write_text("99", encoding="utf-8")
+        result = self.session("up", "--yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Instance 123 may still be billing", result.stderr)
+
+    def test_signals_after_the_rent_still_name_the_billing_box(self) -> None:
+        import signal, time
+        (self.fake / "ssh_hang").touch()
+        for sig, code in ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)):
+            with self.subTest(signal=sig.name):
+                self.log.write_text("", encoding="utf-8")
+                env = {
+                    "PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.home),
+                    "ABACUS_VAST_MANAGE": str(self.bin / "manage"), "ABACUS_VAST_CONFIG": str(self.config),
+                    "ABACUS_VAST_OUTPUTS": str(self.outputs), "ABACUS_VAST_SSH_INTERVAL": "0",
+                    "ABACUS_VAST_SSH_ATTEMPTS": "3", "VASTAI_BIN": str(self.bin / "vastai"),
+                }
+                proc = subprocess.Popen(["bash", str(SESSION), "up", "--yes"], env=env, text=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline and not any(" true" in c for c in self.called("ssh")):
+                    time.sleep(0.05)
+                self.assertTrue(any(" true" in c for c in self.called("ssh")), "never reached the SSH wait")
+                os.killpg(proc.pid, sig)
+                _, stderr = proc.communicate(timeout=20)
+                self.assertEqual(proc.returncode, code)
+                self.assertIn("Instance 123 may still be billing", stderr)
+
+    def test_failure_before_any_rent_does_not_claim_a_billing_instance(self) -> None:
+        result = self.session("up", "--yes", "--offer-id", "999")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("still billing", result.stderr)
+
+    def test_successful_up_prints_no_billing_warning(self) -> None:
+        result = self.session("up", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("still billing", result.stderr)
 
     def test_unresolved_create_is_not_repeated(self) -> None:
         self.write_state("create_uncertain", instance_id=None)

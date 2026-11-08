@@ -17,6 +17,13 @@ readonly CUDA_RUNTIME_VERSION="12.8"
 readonly TORCH_INDEX_URL="https://download.pytorch.org/whl/cu128"
 readonly PYPI_INDEX_URL="https://pypi.org/simple"
 
+# Flags for every container that imports the staged source: unprivileged, read-only, no capabilities.
+# They run as the operator because the source is staged 0750, which a capability-free root cannot read.
+readonly SANDBOX_RUN=(
+    --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL
+    --env HOME=/tmp
+)
+
 BUILD_CONTEXT=""
 SETUP_LOCK_DIR=""
 SETUP_MANIFEST_PATH=""
@@ -68,33 +75,22 @@ check_os_release_file() {
 version_is_at_least() {
     local actual="$1"
     local minimum="$2"
-    local actual_parts=()
-    local minimum_parts=()
-    local index=0
-    local actual_part=0
-    local minimum_part=0
 
     if [[ ! "$actual" =~ ^[0-9]+(\.[0-9]+){1,2}$ || ! "$minimum" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
         return 2
     fi
-
-    IFS='.' read -r -a actual_parts <<< "$actual"
-    IFS='.' read -r -a minimum_parts <<< "$minimum"
-    for index in 0 1 2; do
-        actual_part="${actual_parts[$index]:-0}"
-        minimum_part="${minimum_parts[$index]:-0}"
-        actual_part=$((10#$actual_part))
-        minimum_part=$((10#$minimum_part))
-        if (( actual_part > minimum_part )); then
-            return 0
-        fi
-        if (( actual_part < minimum_part )); then
-            return 1
-        fi
-    done
-    return 0
+    # A missing third part on the actual counts as 0, so 570.26 and 570.26.0 are equal.
+    [[ "$actual" == *.*.* ]] || actual+=.0
+    [[ "$(printf '%s\n%s\n' "$minimum" "$actual" | sort -V | head -n 1)" == "$minimum" ]]
 }
 
+trim() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    printf '%s' "${value%"${value##*[![:space:]]}"}"
+}
+
+# Sets MATCHED_GPU_NAME (first row) and MATCHED_DRIVER_VERSION (last row) for setup's manifest.
 check_nvidia_inventory() {
     local expected_gpu="$1"
     local expected_count="$2"
@@ -107,6 +103,9 @@ check_nvidia_inventory() {
     local total_count=0
     local normalized_expected="${expected_gpu//_/ }"
 
+    MATCHED_GPU_NAME=""
+    MATCHED_DRIVER_VERSION=""
+
     if [[ ! "$expected_count" =~ ^[1-9][0-9]*$ ]]; then
         fail "configured GPU count is invalid"
         return 1
@@ -114,10 +113,8 @@ check_nvidia_inventory() {
 
     while IFS=',' read -r gpu_name driver_version extra; do
         [[ -n "$gpu_name" || -n "$driver_version" ]] || continue
-        gpu_name="${gpu_name#"${gpu_name%%[![:space:]]*}"}"
-        gpu_name="${gpu_name%"${gpu_name##*[![:space:]]}"}"
-        driver_version="${driver_version#"${driver_version%%[![:space:]]*}"}"
-        driver_version="${driver_version%"${driver_version##*[![:space:]]}"}"
+        gpu_name="$(trim "$gpu_name")"
+        driver_version="$(trim "$driver_version")"
         if [[ -n "$extra" || -z "$gpu_name" || -z "$driver_version" ]]; then
             fail "nvidia-smi returned malformed GPU inventory"
             return 1
@@ -127,6 +124,8 @@ check_nvidia_inventory() {
             return 1
         fi
         total_count=$((total_count + 1))
+        MATCHED_GPU_NAME="${MATCHED_GPU_NAME:-$gpu_name}"
+        MATCHED_DRIVER_VERSION="$driver_version"
         if [[ "$(printf '%s' "$gpu_name" | tr '[:upper:]' '[:lower:]')" == *"$(printf '%s' "$normalized_expected" | tr '[:upper:]' '[:lower:]')"* ]]; then
             matching_count=$((matching_count + 1))
             if ! version_is_at_least "$driver_version" "$minimum_driver"; then
@@ -423,7 +422,7 @@ run_runtime_probe() {
     local probe_code=""
 
     probe_code="$(runtime_probe_code)"
-    docker run --rm --network none \
+    docker run --rm --network none "${SANDBOX_RUN[@]}" \
         --mount "type=bind,source=$source_snapshot,target=/work,readonly" \
         --workdir /work "$image_tag" \
         python -c "$probe_code" "$TORCH_VERSION" "$CUDA_RUNTIME_VERSION" 3.12.8 \
@@ -443,9 +442,11 @@ build_runtime_image() {
     local runtime_probe=""
     local image_id=""
 
-    BUILD_CONTEXT="$(mktemp -d "$root/.runtime-build.XXXXXX")"
-    cp "$lock_file" "$BUILD_CONTEXT/requirements-gpu.lock"
-    render_runtime_dockerfile "$BUILD_CONTEXT/Dockerfile" "$base_image"
+    # Callers run this as `build_runtime_image ... || return 1`, which turns `set -e` off in here,
+    # so every step reports its own failure.
+    BUILD_CONTEXT="$(mktemp -d "$root/.runtime-build.XXXXXX")" || { fail "could not create a build context under $root"; return 1; }
+    cp "$lock_file" "$BUILD_CONTEXT/requirements-gpu.lock" || { fail "could not copy the runtime lock into the build context"; return 1; }
+    render_runtime_dockerfile "$BUILD_CONTEXT/Dockerfile" "$base_image" || { fail "could not write the runtime Dockerfile"; return 1; }
 
     if image_metadata="$(docker image inspect --format '{{index .Config.Labels "io.abacus.source-sha"}}|{{index .Config.Labels "io.abacus.runtime-lock-sha256"}}|{{index .Config.Labels "io.abacus.python-base"}}' "$image_tag" 2>/dev/null)"; then
         if [[ "$image_metadata" != "$expected_labels" ]]; then
@@ -459,7 +460,7 @@ build_runtime_image() {
             --label "io.abacus.source-sha=$source_sha" \
             --label "io.abacus.runtime-lock-sha256=$lock_sha256" \
             --label "io.abacus.python-base=$base_image" \
-            "$BUILD_CONTEXT"
+            "$BUILD_CONTEXT" || { fail "docker build failed for $image_tag"; return 1; }
     fi
 
     runtime_probe="$(run_runtime_probe "$image_tag" "$source_snapshot")" || {
@@ -473,8 +474,8 @@ build_runtime_image() {
         return 1
     fi
 
-    rm -f "$BUILD_CONTEXT/Dockerfile" "$BUILD_CONTEXT/requirements-gpu.lock"
-    rmdir "$BUILD_CONTEXT"
+    rm -f "$BUILD_CONTEXT/Dockerfile" "$BUILD_CONTEXT/requirements-gpu.lock" || { fail "could not clean the build context"; return 1; }
+    rmdir "$BUILD_CONTEXT" || { fail "could not remove the build context $BUILD_CONTEXT"; return 1; }
     BUILD_CONTEXT=""
     GPU_IMAGE_TAG="$image_tag"
     GPU_IMAGE_ID="$image_id"
@@ -565,6 +566,22 @@ ensure_base_image() {
     }
 }
 
+# A rebuilt image (after `docker image prune`, say) has a new id. Leaving the manifest of the lost
+# image would make setup fail and serve_notebook see two pinned images, so move it aside, not delete it.
+supersede_stale_runtime_manifests() {
+    local root="$1" source_sha="$2" lock_sha256="$3" image_id="$4"
+    local path="" recorded="" stamp=""
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    for path in "$root/provenance/runtime-${source_sha}-${lock_sha256:0:12}-"*.json; do
+        [[ -f "$path" && ! -L "$path" ]] || continue
+        recorded="$(sed -n 's/^  "runtime_image_id": "\(.*\)",$/\1/p' "$path")"
+        [[ "$recorded" != "$image_id" ]] || continue
+        mkdir -p "$root/provenance/superseded" || { fail "could not create $root/provenance/superseded"; return 1; }
+        mv "$path" "$root/provenance/superseded/${path##*/}.$stamp" || { fail "could not move aside $path"; return 1; }
+        printf 'note: runtime provenance %s superseded: the image id changed from %s to %s\n' "${path##*/}" "$recorded" "$image_id" >&2
+    done
+}
+
 write_runtime_manifest() {
     local root="$1"
     local source_sha="$2"
@@ -610,13 +627,14 @@ write_runtime_manifest() {
 }
 JSON
 )
-    if [[ -e "$manifest_path" || -L "$manifest_path" ]]; then
-        if [[ -L "$manifest_path" || ! -f "$manifest_path" ]] || [[ "$(<"$manifest_path")" != "$content" ]]; then
-            fail "runtime provenance already exists with different contents: $manifest_path"
-            return 1
-        fi
+    if [[ -f "$manifest_path" && ! -L "$manifest_path" && "$(<"$manifest_path")" == "$content" ]]; then
         printf '%s\n' "$manifest_path"
         return 0
+    fi
+    supersede_stale_runtime_manifests "$root" "$source_sha" "$lock_sha256" "$image_id" || return 1
+    if [[ -e "$manifest_path" || -L "$manifest_path" ]]; then
+        fail "runtime provenance already exists for this image with different contents: $manifest_path; inspect it, and if the image is the one you verified, move it into $root/provenance/superseded/ and rerun setup"
+        return 1
     fi
 
     temporary_path="$(mktemp "$root/provenance/.runtime.XXXXXX")" || {
@@ -741,8 +759,6 @@ main() {
     local base_image=""
     local config_relative=""
     local nvidia_inventory=""
-    local driver_version=""
-    local matching_gpu_name=""
     local lock_file="$REPO_ROOT/infra/vast/requirements-gpu.lock"
     local lock_line=""
     local lock_sha256=""
@@ -826,12 +842,6 @@ main() {
         return 1
     }
     check_nvidia_inventory "$GPU_NAME" "$GPU_COUNT" "$CUDA_128_MIN_DRIVER" "$nvidia_inventory" || return 1
-    matching_gpu_name="${nvidia_inventory%%,*}"
-    matching_gpu_name="${matching_gpu_name#"${matching_gpu_name%%[![:space:]]*}"}"
-    matching_gpu_name="${matching_gpu_name%"${matching_gpu_name##*[![:space:]]}"}"
-    driver_version="${nvidia_inventory##*,}"
-    driver_version="${driver_version#"${driver_version%%[![:space:]]*}"}"
-    driver_version="${driver_version%"${driver_version##*[![:space:]]}"}"
 
     ensure_base_image "$base_image" || return 1
     load_validated_config "$RESOLVED_REPO_ROOT" "$config_relative" "$base_image" || return 1
@@ -840,20 +850,15 @@ main() {
         return 1
     fi
 
-    if [[ -L "$root" ]]; then
-        fail "Abacus data root must not be a symbolic link: $root"
-        return 1
-    fi
-    mkdir -p "$root"
+    ensure_layout "$root" || return 1
     setup_lock_dir="$root/.abacus-setup.lock"
     if ! mkdir "$setup_lock_dir" 2>/dev/null; then
         fail "another setup may be running or a previous setup left a lock; inspect before removing: $setup_lock_dir"
         return 1
     fi
     SETUP_LOCK_DIR="$setup_lock_dir"
-    ensure_layout "$root" || return 1
     release_directory="$(stage_source_snapshot "$REPO_ROOT" "$root" "$SOURCE_SHA")" || return 1
-    complete_runtime_setup "$root" "$lock_file" "$SOURCE_SHA" "$lock_sha256" "$base_image" "$release_directory" "$matching_gpu_name" "$driver_version" "$RUNTIME_NAME" || return 1
+    complete_runtime_setup "$root" "$lock_file" "$SOURCE_SHA" "$lock_sha256" "$base_image" "$release_directory" "$MATCHED_GPU_NAME" "$MATCHED_DRIVER_VERSION" "$RUNTIME_NAME" || return 1
 
     printf 'Abacus setup complete.\n'
     printf 'Shared read-only source: %s\n' "$root/shared/current"

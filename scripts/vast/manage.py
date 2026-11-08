@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 import fcntl
+import functools
 import hashlib
 import json
 import math
@@ -53,6 +54,10 @@ KNOWN_INSTANCE_STATUSES = {
     "rebooting", "unknown", "offline", "destroyed", "unavail",
 }
 TERMINAL_INSTANCE_STATUSES = {"stopped", "exited", "unknown", "offline", "destroyed", "unavail"}
+UNRESOLVED_STATUSES = {
+    "start_requested", "start_uncertain", "stop_requested", "stop_uncertain",
+    "destroy_requested", "destroy_uncertain",
+}
 STATE_STATUSES = {
     "creating", "create_uncertain", "provisioning", "ready", "readiness_failed",
     "readiness_timeout", "stop_requested", "stop_uncertain", "stopped",
@@ -234,17 +239,21 @@ def validate_config(config: object) -> dict[str, Any]:
     return config
 
 
-def _reject_nonfinite_json(value: str) -> None:
-    raise PlanError(f"invalid non-finite JSON number: {value}")
+def _strict_json(text: str, what: str, *, unique_keys: bool = True) -> Any:
+    """json.loads that refuses NaN/Infinity and, unless unique_keys is False, duplicate object keys."""
 
+    def nonfinite(value: str) -> None:
+        raise PlanError(f"{what} contains a non-finite JSON value: {value}")
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise PlanError("config contains a duplicate JSON object key")
-        result[key] = value
-    return result
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise PlanError(f"{what} contains a duplicate JSON object key")
+            result[key] = value
+        return result
+
+    return json.loads(text, parse_constant=nonfinite, object_pairs_hook=unique if unique_keys else None)
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -253,11 +262,7 @@ def load_config(path: Path) -> dict[str, Any]:
     except (OSError, UnicodeDecodeError) as error:
         raise PlanError(f"cannot read a valid UTF-8 config file: {path}") from error
     try:
-        parsed = json.loads(
-            content,
-            parse_constant=_reject_nonfinite_json,
-            object_pairs_hook=_reject_duplicate_json_keys,
-        )
+        parsed = _strict_json(content, "config")
     except PlanError:
         raise
     except (ValueError, RecursionError) as error:
@@ -310,7 +315,7 @@ def _public_key_fingerprint(public_key: str) -> str | None:
 
 def _parse_registered_ssh_keys(output: str) -> set[str]:
     try:
-        payload: object = json.loads(output, parse_constant=_reject_nonfinite_json)
+        payload: object = _strict_json(output, "Vast CLI output", unique_keys=False)
     except (json.JSONDecodeError, PlanError, ValueError, RecursionError) as error:
         raise PlanError("Vast CLI returned malformed JSON for registered SSH keys") from error
     if isinstance(payload, dict) and isinstance(payload.get("ssh_keys"), list):
@@ -381,7 +386,7 @@ def _offer_query(config: dict[str, Any]) -> str:
 
 def _parse_offers(output: str) -> list[dict[str, Any]]:
     try:
-        payload: object = json.loads(output, parse_constant=_reject_nonfinite_json)
+        payload: object = _strict_json(output, "Vast CLI output", unique_keys=False)
     except (json.JSONDecodeError, PlanError) as error:
         raise PlanError("Vast CLI returned malformed JSON for the offer search") from error
     offers: object
@@ -444,10 +449,6 @@ def _offer_matches(offer: dict[str, Any], config: dict[str, Any]) -> bool:
     return True
 
 
-def _optional_rate(offer: dict[str, Any], key: str) -> float | None:
-    return _num(offer, key)
-
-
 def build_plan(config: dict[str, Any], offers: list[dict[str, Any]]) -> dict[str, Any]:
     """Build a sanitized plan from locally validated config and raw search data."""
     template = config["template"]
@@ -461,9 +462,9 @@ def build_plan(config: dict[str, Any], offers: list[dict[str, Any]]) -> dict[str
         active_period_estimate = hourly * runtime_hours
         if not math.isfinite(active_period_estimate):
             raise PlanError("computed active-period cost exceeds the supported numeric range")
-        storage_rate = _optional_rate(offer, "storage_cost")
-        upload_rate = _optional_rate(offer, "inet_up_cost")
-        download_rate = _optional_rate(offer, "inet_down_cost")
+        storage_rate = _num(offer, "storage_cost")
+        upload_rate = _num(offer, "inet_up_cost")
+        download_rate = _num(offer, "inet_down_cost")
         # The CLI search uses --storage for the requested allocation, and
         # dph_total is the resulting total hourly offer price. Bandwidth is
         # usage-based; storage also continues while stopped until destruction.
@@ -556,17 +557,7 @@ def run_plan(
     runner: Any = subprocess.run,
 ) -> dict[str, Any]:
     _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
-    query = _offer_query(config)
-    command = [
-        "search", "offers", query,
-        "--type", "on-demand",
-        "--order", "dph_total",
-        "--limit", str(MAX_RESULTS),
-        "--storage", str(config["template"]["disk_gb"]),
-        "--raw",
-    ]
-    output = _run_cli(binary, command, runner=runner)
-    return build_plan(config, _parse_offers(output))
+    return build_plan(config, _search_offers(config, binary, runner))
 
 
 def _validated_state_path(path: Path) -> Path:
@@ -655,30 +646,13 @@ def _state_lock(state_path: Path):
             os.close(descriptor)
 
 
-def _reject_nonfinite_state(value: str) -> None:
-    raise PlanError("private lifecycle state contains a non-finite JSON value")
-
-
-def _reject_duplicate_state_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise PlanError("private lifecycle state contains a duplicate JSON key")
-        result[key] = value
-    return result
-
-
 def _load_state(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     if path.is_symlink() or not path.is_file():
         raise PlanError("private lifecycle state must be a regular file")
     try:
-        payload = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_nonfinite_state,
-            object_pairs_hook=_reject_duplicate_state_keys,
-        )
+        payload = _strict_json(path.read_text(encoding="utf-8"), "private lifecycle state")
     except PlanError:
         raise
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as error:
@@ -782,7 +756,7 @@ def _positive_id(value: object) -> int | None:
 
 def _parse_instance_list(output: str) -> list[dict[str, Any]]:
     try:
-        payload: object = json.loads(output, parse_constant=_reject_nonfinite_json)
+        payload: object = _strict_json(output, "Vast CLI output", unique_keys=False)
     except (json.JSONDecodeError, PlanError, ValueError, RecursionError) as error:
         raise PlanError("Vast CLI returned malformed JSON for the instance inventory") from error
     if isinstance(payload, dict) and isinstance(payload.get("instances"), list):
@@ -821,7 +795,7 @@ def _parse_single_instance(output: str) -> dict[str, Any]:
 
 def _parse_created_id(output: str) -> int | None:
     try:
-        payload: object = json.loads(output, parse_constant=_reject_nonfinite_json)
+        payload: object = _strict_json(output, "Vast CLI output", unique_keys=False)
     except (json.JSONDecodeError, PlanError, ValueError, RecursionError):
         return None
     if not isinstance(payload, dict):
@@ -877,26 +851,25 @@ def _image_matches(observed: object, configured: object) -> bool:
     return observed == configured or (untagged and observed.startswith(configured + ":"))
 
 
-def _resource_matches(instance: dict[str, Any], identity: dict[str, Any]) -> bool:
-    """Match inventory resources only when label and advertised allocation agree."""
-    if instance.get("label") != identity["label"]:
-        return False
+def _image_identity_matches(instance: dict[str, Any], identity: dict[str, Any]) -> bool:
+    """Match the immutable template and image identity."""
     # The pinned Vast CLI's raw instance objects preserve API names.
     template_hash = instance.get("template_hash_id")
     image = instance.get("image_uuid")
-    image_digest = instance.get("image_digest")
     if template_hash is not None:
-        if template_hash != identity["template_hash"]:
+        if template_hash != identity.get("template_hash"):
             return False
-    elif not _image_matches(image, identity["image"]):
+    elif not _image_matches(image, identity.get("image")):
         return False
-    if image is not None and not _image_matches(image, identity["image"]):
+    if image is not None and not _image_matches(image, identity.get("image")):
         return False
-    if identity.get("image_digest") is not None and image_digest != identity["image_digest"]:
-        return False
+    return identity.get("image_digest") is None or instance.get("image_digest") == identity["image_digest"]
+
+
+def _requirements_met(instance: dict[str, Any], identity: dict[str, Any]) -> bool:
+    """The advertised GPU, GPU count, and resource minimums the config asked for."""
     requirements = identity["requirements"]
-    gpu_name = str(instance.get("gpu_name", "")).replace(" ", "_")
-    if gpu_name != requirements["gpu_name"]:
+    if str(instance.get("gpu_name", "")).replace(" ", "_") != requirements["gpu_name"]:
         return False
     exact_checks = (("num_gpus", requirements["num_gpus"]),)
     minimum_checks = (
@@ -916,6 +889,15 @@ def _resource_matches(instance: dict[str, Any], identity: dict[str, Any]) -> boo
     return True
 
 
+def _resource_matches(instance: dict[str, Any], identity: dict[str, Any]) -> bool:
+    """Match inventory resources only when label and advertised allocation agree."""
+    return (
+        instance.get("label") == identity["label"]
+        and _image_identity_matches(instance, identity)
+        and _requirements_met(instance, identity)
+    )
+
+
 def _known_state_identity_matches(
     instance: dict[str, Any], state: dict[str, Any],
 ) -> bool:
@@ -923,49 +905,14 @@ def _known_state_identity_matches(
     if _instance_id(instance) != state.get("instance_id") or instance.get("label") != state.get("label"):
         return False
     identity = state.get("identity")
-    if not isinstance(identity, dict):
-        return False
-    template_hash = instance.get("template_hash_id")
-    image = instance.get("image_uuid")
-    image_digest = instance.get("image_digest")
-    if template_hash is not None:
-        if template_hash != identity.get("template_hash"):
-            return False
-    elif not _image_matches(image, identity.get("image")):
-        return False
-    if image is not None and not _image_matches(image, identity.get("image")):
-        return False
-    if identity.get("image_digest") is not None and image_digest != identity.get("image_digest"):
-        return False
-
-    return True
+    return isinstance(identity, dict) and _image_identity_matches(instance, identity)
 
 
 def _known_state_resource_matches(
     instance: dict[str, Any], state: dict[str, Any],
 ) -> bool:
     """Verify that the recorded VM also meets its requested resource minimums."""
-    if not _known_state_identity_matches(instance, state):
-        return False
-    identity = state["identity"]
-    requirements = identity["requirements"]
-    if "gpu_name" not in instance or str(instance["gpu_name"]).replace(" ", "_") != requirements["gpu_name"]:
-        return False
-    checks = (
-        ("num_gpus", requirements["num_gpus"], True),
-        ("gpu_ram", requirements["gpu_ram_mb"], False),
-        ("cpu_ram", requirements["cpu_ram_mb"], False),
-        ("cpu_cores_effective", requirements["cpu_cores_effective"], False),
-        ("disk_space", identity["disk_gb"], False),
-    )
-    for field, expected, exact in checks:
-        observed = _num(instance, field)
-        if field not in instance or observed is None:
-            return False
-        matches = observed == float(expected) if exact else observed >= float(expected)
-        if not matches:
-            return False
-    return True
+    return _known_state_identity_matches(instance, state) and _requirements_met(instance, state["identity"])
 
 
 def _label_instances(instances: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:
@@ -976,19 +923,22 @@ def _label_instances(instances: list[dict[str, Any]], label: str) -> list[dict[s
     ]
 
 
-def _offer_for_create(
-    config: dict[str, Any], offer_id: int, *, binary: str, runner: Any,
-) -> dict[str, Any]:
-    query = _offer_query(config)
+def _search_offers(config: dict[str, Any], binary: str, runner: Any) -> list[dict[str, Any]]:
     command = [
-        "search", "offers", query,
+        "search", "offers", _offer_query(config),
         "--type", "on-demand",
         "--order", "dph_total",
         "--limit", str(MAX_RESULTS),
         "--storage", str(config["template"]["disk_gb"]),
         "--raw",
     ]
-    offers = _parse_offers(_run_cli(binary, command, runner=runner))
+    return _parse_offers(_run_cli(binary, command, runner=runner))
+
+
+def _offer_for_create(
+    config: dict[str, Any], offer_id: int, *, binary: str, runner: Any,
+) -> dict[str, Any]:
+    offers = _search_offers(config, binary, runner)
     selected = [offer for offer in offers if _positive_id(offer.get("id")) == offer_id]
     if len(selected) != 1 or not _offer_matches(selected[0], config):
         raise PlanError("selected offer is no longer present within the configured resource and hourly caps")
@@ -1024,9 +974,9 @@ def _state_for_create(
             "active_runtime_usd_estimate": round(
                 float(hourly or 0.0) * float(rental["max_runtime_hours"]), 2
             ),
-            "storage_usd_per_gb_month": _optional_rate(offer, "storage_cost"),
-            "upload_usd_per_gb": _optional_rate(offer, "inet_up_cost"),
-            "download_usd_per_gb": _optional_rate(offer, "inet_down_cost"),
+            "storage_usd_per_gb_month": _num(offer, "storage_cost"),
+            "upload_usd_per_gb": _num(offer, "inet_up_cost"),
+            "download_usd_per_gb": _num(offer, "inet_down_cost"),
             "configured_max_runtime_hours": rental["max_runtime_hours"],
             "configured_max_total_usd": rental["max_total_usd"],
         }
@@ -1088,6 +1038,56 @@ def _stamp_runtime(state: dict[str, Any], config: dict[str, Any], now: datetime,
     state["runtime_deadline"] = (
         now + timedelta(hours=float(config["rental"]["max_runtime_hours"]))
     ).isoformat()
+    # The GPU bills only while running, so remember when this running interval began.
+    state["running_since"] = now.isoformat()
+    if created:
+        state["running_hours"] = 0.0
+
+
+def _bank_running_hours(state: dict[str, Any], now: datetime) -> None:
+    """Fold the finished running interval into running_hours once the box is confirmed stopped."""
+    since = state.get("running_since")
+    if since is None or state.get("status") != "stopped":
+        return
+    try:
+        ran = max(0.0, (now - datetime.fromisoformat(since)).total_seconds() / 3600)
+    except (TypeError, ValueError):
+        return  # keep running_since: counting from it overestimates, which errs safe
+    state["running_hours"] = round(float(state.get("running_hours") or 0.0) + ran, 4)
+    state["running_since"] = None
+
+
+STOPPED_STORAGE_USD_PER_GB_MONTH = 0.20  # Vast's usual disk rate when the offer does not state one
+HOURS_PER_MONTH = 730
+
+
+def _estimated_spend(state: dict[str, Any], offer: dict[str, Any], now: datetime, elapsed: float, hourly: float) -> float:
+    """Running hours at the GPU rate plus stopped hours at the disk rate.
+
+    A state from before running time was tracked has no running_hours, so every hour since create
+    is charged at the GPU rate, which only overestimates.
+    """
+    if "running_hours" not in state:
+        return elapsed * hourly
+    running = float(state.get("running_hours") or 0.0)
+    try:
+        running += max(0.0, (now - datetime.fromisoformat(state["running_since"])).total_seconds() / 3600)
+    except (KeyError, TypeError, ValueError):
+        pass  # not running now
+    stopped = max(0.0, elapsed - running)
+    disk_gb = (state.get("identity") or {}).get("disk_gb")
+    rate = offer.get("storage_usd_per_gb_month")
+    disk_hourly = (rate if _is_number(rate) else STOPPED_STORAGE_USD_PER_GB_MONTH) * (
+        disk_gb if _is_number(disk_gb) else 130) / HOURS_PER_MONTH
+    return running * hourly + stopped * disk_hourly
+
+
+def _settle_running_clock(state: dict[str, Any], now: datetime) -> None:
+    """After reconcile: bank a stopped box's hours, or start counting a box found running."""
+    _bank_running_hours(state, now)
+    if state.get("status") == "ready" and "running_hours" in state and state.get("running_since") is None:
+        state["running_since"] = now.isoformat()  # start time unknown: counting from now undercounts, so note it
+        state["running_clock_note"] = "running time before reconcile was not tracked"
 
 
 def _cost_visibility(state: dict[str, Any], now: datetime) -> dict[str, Any]:
@@ -1100,7 +1100,7 @@ def _cost_visibility(state: dict[str, Any], now: datetime) -> dict[str, Any]:
     offer = state.get("selected_offer") or {}
     hourly = offer.get("dph_total_usd_per_hour")
     if elapsed is not None and _is_number(hourly):
-        spend = round(elapsed * hourly, 2)
+        spend = round(_estimated_spend(state, offer, now, elapsed, hourly), 2)
     warnings = []
     try:
         if now > datetime.fromisoformat(state["runtime_deadline"]):
@@ -1118,6 +1118,13 @@ def _cost_visibility(state: dict[str, Any], now: datetime) -> dict[str, Any]:
     }
 
 
+def _check_polling(timeout_seconds: int, poll_interval_seconds: int) -> None:
+    if not 1 <= timeout_seconds <= MAX_READINESS_TIMEOUT_SECONDS:
+        raise PlanError(f"readiness timeout must be between 1 and {MAX_READINESS_TIMEOUT_SECONDS} seconds")
+    if not 1 <= poll_interval_seconds <= MAX_POLL_INTERVAL_SECONDS:
+        raise PlanError(f"poll interval must be between 1 and {MAX_POLL_INTERVAL_SECONDS} seconds")
+
+
 def _wait_until_ready(
     binary: str,
     state_path: Path,
@@ -1131,13 +1138,56 @@ def _wait_until_ready(
     monotonic: Any,
 ) -> None:
     try:
-        _poll_until_ready(
-            binary, state_path, state,
-            timeout_seconds=timeout_seconds,
-            poll_interval_seconds=poll_interval_seconds,
-            allow_stopped_transition=allow_stopped_transition,
-            runner=runner, sleeper=sleeper, monotonic=monotonic,
-        )
+        instance_id = state.get("instance_id")
+        if not isinstance(instance_id, int):
+            raise PlanError("instance identity is not available for readiness polling")
+        warning = _billing_warning(instance_id)
+        deadline = monotonic() + timeout_seconds
+        last_status: str | None = None
+        while True:
+            for attempt in range(SHOW_INSTANCE_ATTEMPTS):
+                try:
+                    instance = _show_instance(binary, instance_id, runner=runner)
+                    break
+                except PlanError as error:
+                    if attempt == SHOW_INSTANCE_ATTEMPTS - 1:
+                        state["status"] = "provisioning"
+                        state["last_actual_status"] = last_status
+                        _write_state(state_path, state)
+                        raise PlanError(
+                            f"instance {instance_id} is recorded, but readiness could not be checked; "
+                            f"state retained; {warning}"
+                        ) from error
+                    sleeper(poll_interval_seconds)
+            if not _known_state_resource_matches(instance, state):
+                state["status"] = "readiness_failed"
+                state["last_actual_status"] = None
+                _write_state(state_path, state)
+                raise PlanError(f"instance identity does not match private lifecycle state; {warning}")
+            last_status = _status(instance)
+            state["last_actual_status"] = last_status
+            if last_status == "running":
+                state["status"] = "ready"
+                _write_state(state_path, state)
+                return
+            if last_status in TERMINAL_INSTANCE_STATUSES and not (
+                allow_stopped_transition and last_status == "stopped"
+            ):
+                state["status"] = "readiness_failed"
+                _write_state(state_path, state)
+                raise PlanError(
+                    f"instance {instance_id} reached terminal status {last_status}; "
+                    f"state retained for recovery; {warning}"
+                )
+            if monotonic() >= deadline:
+                state["status"] = "readiness_timeout"
+                _write_state(state_path, state)
+                raise PlanError(
+                    f"instance {instance_id} did not become ready before the bounded timeout; "
+                    f"state retained; {warning}"
+                )
+            remaining = max(0.0, deadline - monotonic())
+            sleeper(min(poll_interval_seconds, remaining))
     except KeyboardInterrupt:
         state["status"] = "provisioning"
         _write_state(state_path, state)
@@ -1146,70 +1196,6 @@ def _wait_until_ready(
             file=sys.stderr,
         )
         raise
-
-
-def _poll_until_ready(
-    binary: str,
-    state_path: Path,
-    state: dict[str, Any],
-    *,
-    timeout_seconds: int,
-    poll_interval_seconds: int,
-    allow_stopped_transition: bool,
-    runner: Any,
-    sleeper: Any,
-    monotonic: Any,
-) -> None:
-    instance_id = state.get("instance_id")
-    if not isinstance(instance_id, int):
-        raise PlanError("instance identity is not available for readiness polling")
-    warning = _billing_warning(instance_id)
-    deadline = monotonic() + timeout_seconds
-    last_status: str | None = None
-    while True:
-        for attempt in range(SHOW_INSTANCE_ATTEMPTS):
-            try:
-                instance = _show_instance(binary, instance_id, runner=runner)
-                break
-            except PlanError as error:
-                if attempt == SHOW_INSTANCE_ATTEMPTS - 1:
-                    state["status"] = "provisioning"
-                    state["last_actual_status"] = last_status
-                    _write_state(state_path, state)
-                    raise PlanError(
-                        f"instance {instance_id} is recorded, but readiness could not be checked; "
-                        f"state retained; {warning}"
-                    ) from error
-                sleeper(poll_interval_seconds)
-        if not _known_state_resource_matches(instance, state):
-            state["status"] = "readiness_failed"
-            state["last_actual_status"] = None
-            _write_state(state_path, state)
-            raise PlanError(f"instance identity does not match private lifecycle state; {warning}")
-        last_status = _status(instance)
-        state["last_actual_status"] = last_status
-        if last_status == "running":
-            state["status"] = "ready"
-            _write_state(state_path, state)
-            return
-        if last_status in TERMINAL_INSTANCE_STATUSES and not (
-            allow_stopped_transition and last_status == "stopped"
-        ):
-            state["status"] = "readiness_failed"
-            _write_state(state_path, state)
-            raise PlanError(
-                f"instance {instance_id} reached terminal status {last_status}; "
-                f"state retained for recovery; {warning}"
-            )
-        if monotonic() >= deadline:
-            state["status"] = "readiness_timeout"
-            _write_state(state_path, state)
-            raise PlanError(
-                f"instance {instance_id} did not become ready before the bounded timeout; "
-                f"state retained; {warning}"
-            )
-        remaining = max(0.0, deadline - monotonic())
-        sleeper(min(poll_interval_seconds, remaining))
 
 
 def _state_result(state: dict[str, Any], *, action: str, created: bool) -> dict[str, Any]:
@@ -1262,10 +1248,7 @@ def run_create(
         )
     if _positive_id(offer_id) is None:
         raise PlanError("offer ID must be a positive integer")
-    if not 1 <= readiness_timeout_seconds <= MAX_READINESS_TIMEOUT_SECONDS:
-        raise PlanError(f"readiness timeout must be between 1 and {MAX_READINESS_TIMEOUT_SECONDS} seconds")
-    if not 1 <= poll_interval_seconds <= MAX_POLL_INTERVAL_SECONDS:
-        raise PlanError(f"poll interval must be between 1 and {MAX_POLL_INTERVAL_SECONDS} seconds")
+    _check_polling(readiness_timeout_seconds, poll_interval_seconds)
     requested_state = state_file.expanduser().resolve(strict=False)
     account_state = DEFAULT_STATE.expanduser().resolve(strict=False)
     if requested_state != account_state:
@@ -1323,6 +1306,11 @@ def _run_create_locked(
     monotonic: Any,
     clock: Any,
 ) -> dict[str, Any]:
+    wait = functools.partial(
+        _wait_until_ready, binary, state_path,
+        timeout_seconds=readiness_timeout_seconds, poll_interval_seconds=poll_interval_seconds,
+        runner=runner, sleeper=sleeper, monotonic=monotonic,
+    )
     _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
     state = _load_state(state_path)
     retired_state = None
@@ -1364,10 +1352,7 @@ def _run_create_locked(
                 raise PlanError("recorded instance ID no longer matches private lifecycle identity")
             if labeled and any(_instance_id(item) != state["instance_id"] for item in labeled):
                 raise PlanError("multiple live resources carry the configured label; refusing to create")
-            if state["status"] in {
-                "start_requested", "start_uncertain", "stop_requested", "stop_uncertain",
-                "destroy_requested", "destroy_uncertain",
-            }:
+            if state["status"] in UNRESOLVED_STATUSES:
                 raise PlanError(
                     "a lifecycle outcome is unresolved; run the separate reconcile command before create"
                 )
@@ -1380,14 +1365,10 @@ def _run_create_locked(
             if current_status == "stopped":
                 state["status"] = "stopped"
                 state["last_actual_status"] = "stopped"
+                _bank_running_hours(state, clock())
                 _write_state(state_path, state)
                 return _state_result(state, action="already_stopped", created=False)
-            _wait_until_ready(
-                binary, state_path, state,
-                timeout_seconds=readiness_timeout_seconds,
-                poll_interval_seconds=poll_interval_seconds,
-                runner=runner, sleeper=sleeper, monotonic=monotonic,
-            )
+            wait(state)
             return _state_result(state, action="reconciled", created=False)
         elif state["status"] != "destroyed":
             state["status"] = "missing"
@@ -1404,12 +1385,7 @@ def _run_create_locked(
             state["status"] = "provisioning"
             state["candidate_instance_ids"] = [state["instance_id"]]
             _write_state(state_path, state)
-            _wait_until_ready(
-                binary, state_path, state,
-                timeout_seconds=readiness_timeout_seconds,
-                poll_interval_seconds=poll_interval_seconds,
-                runner=runner, sleeper=sleeper, monotonic=monotonic,
-            )
+            wait(state)
             return _state_result(state, action="reconciled_after_uncertain_create", created=False)
         candidate_ids = sorted(
             instance_id for item in labeled if (instance_id := _instance_id(item)) is not None
@@ -1442,12 +1418,7 @@ def _run_create_locked(
             config, None, status="inventory_reconciled", instance=labeled[0]
         )
         _write_state(state_path, state)
-        _wait_until_ready(
-            binary, state_path, state,
-            timeout_seconds=readiness_timeout_seconds,
-            poll_interval_seconds=poll_interval_seconds,
-            runner=runner, sleeper=sleeper, monotonic=monotonic,
-        )
+        wait(state)
         return _state_result(state, action="reconciled", created=False)
 
     if state is not None and state.get("instance_id") is None and state.get("status") != "resolved_absent":
@@ -1492,12 +1463,7 @@ def _run_create_locked(
             state["status"] = "provisioning"
             _stamp_runtime(state, config, clock(), created=True)
             _write_state(state_path, state)
-            _wait_until_ready(
-                binary, state_path, state,
-                timeout_seconds=readiness_timeout_seconds,
-                poll_interval_seconds=poll_interval_seconds,
-                runner=runner, sleeper=sleeper, monotonic=monotonic,
-            )
+            wait(state)
             return _state_result(state, action="reconciled_after_uncertain_create", created=False)
         if state["candidate_instance_ids"]:
             raise PlanError(
@@ -1539,12 +1505,7 @@ def _run_create_locked(
             f"instance {created_id} (label {config['label']}) was created but its state could not "
             f"be written; record this ID; {_billing_warning(created_id)}"
         ) from error
-    _wait_until_ready(
-        binary, state_path, state,
-        timeout_seconds=readiness_timeout_seconds,
-        poll_interval_seconds=poll_interval_seconds,
-        runner=runner, sleeper=sleeper, monotonic=monotonic,
-    )
+    wait(state)
     return _state_result(state, action="created", created=True)
 
 
@@ -1577,7 +1538,8 @@ def _resolve_state_instance(
 def _manual_runtime_note() -> str:
     return (
         "There is no automatic stop or provider-enforced spend cap. Runtime and total values are "
-        "pre-action estimates; prior running intervals are not subtracted. Runtime overrun, transfer, "
+        "pre-action estimates; start refuses when the estimated spend so far (counted from create, so it errs high) "
+        "plus its own worst case would pass the total cap. Runtime overrun, transfer, "
         "and post-stop storage can increase actual charges."
     )
 
@@ -1627,18 +1589,15 @@ def run_start(
     if acknowledge_manual_runtime is not True:
         raise PlanError(
             "start requires explicit --acknowledge-manual-runtime: there is no automatic stop or "
-            "provider-enforced spend cap, prior running intervals are not subtracted, and transfer "
-            "plus post-stop storage are not included"
+            "provider-enforced spend cap, the cumulative check uses an estimate rather than the provider's bill, "
+            "and transfer plus post-stop storage are not included"
         )
     if confirm_remaining_budget_reviewed is not True:
         raise PlanError(
-            "start requires --confirm-remaining-budget-reviewed: prior running time and charges "
-            "are not tracked or subtracted; review remaining spend before each restart"
+            "start requires --confirm-remaining-budget-reviewed: the total cap is checked "
+            "against an estimate, not your Vast bill; review remaining spend before each restart"
         )
-    if not 1 <= readiness_timeout_seconds <= MAX_READINESS_TIMEOUT_SECONDS:
-        raise PlanError(f"readiness timeout must be between 1 and {MAX_READINESS_TIMEOUT_SECONDS} seconds")
-    if not 1 <= poll_interval_seconds <= MAX_POLL_INTERVAL_SECONDS:
-        raise PlanError(f"poll interval must be between 1 and {MAX_POLL_INTERVAL_SECONDS} seconds")
+    _check_polling(readiness_timeout_seconds, poll_interval_seconds)
     path = _validated_state_path(state_file)
     with _state_lock(path):
         _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
@@ -1649,10 +1608,7 @@ def run_start(
         instance_id = state["instance_id"]
         actual_status = _status(instance)
 
-        if state["status"] in {
-            "start_requested", "start_uncertain", "stop_requested", "stop_uncertain",
-            "destroy_requested", "destroy_uncertain",
-        }:
+        if state["status"] in UNRESOLVED_STATUSES:
             raise PlanError("a lifecycle outcome is unresolved; run the separate reconcile command before start")
 
         if actual_status == "running":
@@ -1687,6 +1643,20 @@ def run_start(
             raise PlanError("current instance hourly price exceeds the configured hourly cap; start was not attempted")
         if active_total > max_total:
             raise PlanError("current instance active-runtime estimate exceeds the configured total cap; start was not attempted")
+        # The estimate counts every hour since create (stopped time too), so it errs high.
+        prior_spend = _cost_visibility(state, clock())["estimated_spend_usd"]
+        if prior_spend is None:
+            raise PlanError(
+                "prior spend is unknown (the recorded state has no usable create time or rate), so the "
+                "cumulative cap cannot be checked; start was not attempted"
+            )
+        if Decimal(str(prior_spend)) + active_total > max_total:
+            raise PlanError(
+                f"cumulative spend estimate ${prior_spend:.2f} plus this start's worst case "
+                f"${active_total:.2f} exceeds the configured total cap ${max_total}; start was not attempted. "
+                "Outputs on the stopped disk stay out of reach until it starts: raise max_total_usd (never "
+                "above 100) once your Vast bill shows the real spend, or destroy the instance and lose the outputs"
+            )
 
         _stamp_runtime(state, config, clock(), created=False)
         state["status"] = "start_requested"
@@ -1747,6 +1717,7 @@ def run_stop(
     state_file: Path = DEFAULT_STATE,
     binary: str = "vastai",
     runner: Any = subprocess.run,
+    clock: Any = _utc_now,
 ) -> dict[str, Any]:
     """Stop only the privately recorded resource and explain continuing storage charges."""
     path = _validated_state_path(state_file)
@@ -1756,10 +1727,7 @@ def run_stop(
             config, path, binary=binary, runner=runner, require_resource_match=False
         )
         instance_id = state["instance_id"]
-        if state["status"] in {
-            "start_requested", "start_uncertain", "stop_requested", "stop_uncertain",
-            "destroy_requested", "destroy_uncertain",
-        }:
+        if state["status"] in UNRESOLVED_STATUSES:
             raise PlanError("a lifecycle outcome is unresolved; run the separate reconcile command before stop")
         before_status = _status(instance)
         if before_status in {"destroyed", "unavail"}:
@@ -1767,6 +1735,7 @@ def run_stop(
         if before_status == "stopped":
             state["status"] = "stopped"
             state["last_actual_status"] = before_status
+            _bank_running_hours(state, clock())
             _write_state(path, state)
             return {
                 "action": "stop",
@@ -1797,6 +1766,7 @@ def run_stop(
             after_status = _status(after)
             state["last_actual_status"] = after_status
             state["status"] = "stopped" if after_status == "stopped" else "stop_uncertain"
+            _bank_running_hours(state, clock())
             _write_state(path, state)
             if after_status != "stopped":
                 raise PlanError(
@@ -1814,6 +1784,7 @@ def run_stop(
             else:
                 state["status"] = "stopped" if after_status == "stopped" else "stop_requested"
             state["last_actual_status"] = after_status
+            _bank_running_hours(state, clock())
             _write_state(path, state)
         if state.get("status") != "stopped":
             raise PlanError(
@@ -1929,6 +1900,7 @@ def run_reconcile(
     state_file: Path = DEFAULT_STATE,
     binary: str = "vastai",
     runner: Any = subprocess.run,
+    clock: Any = _utc_now,
 ) -> dict[str, Any]:
     """Review unresolved lifecycle identity without issuing create or destroy."""
     path = _validated_state_path(state_file)
@@ -1967,6 +1939,7 @@ def run_reconcile(
                     state["status"] = "stopped"
                 else:
                     state["status"] = "provisioning"
+                _settle_running_clock(state, clock())
                 state["reconciliation"] = {
                     "checked_at": checked_at,
                     "inventory_instance_count": len(inventory),
@@ -2061,6 +2034,7 @@ def run_reconcile(
                 "stopped" if state["last_actual_status"] == "stopped" else "provisioning"
             )
             state["reconciliation"]["recorded_instance_present"] = True
+            _settle_running_clock(state, clock())
             _write_state(path, state)
             return {
                 "action": "reconcile",
@@ -2120,184 +2094,108 @@ def _positive_id_argument(value: str) -> int:
 
 
 def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "command", choices=("validate", "plan", "create", "status", "start", "stop", "destroy", "reconcile")
+    def parent(*flags: tuple[tuple[str, ...], dict[str, Any]]) -> argparse.ArgumentParser:
+        holder = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+        for names, options in flags:
+            holder.add_argument(*names, **options)
+        return holder
+
+    common = parent(
+        (("--config",), {"type": Path, "default": DEFAULT_CONFIG}),
+        (("--vastai-bin",), {"default": os.environ.get("VASTAI_BIN", "vastai")}),
     )
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--vastai-bin", default=os.environ.get("VASTAI_BIN", "vastai"))
-    parser.add_argument("--offer-id", type=_positive_id_argument)
-    parser.add_argument("--instance-id", type=_positive_id_argument)
-    parser.add_argument("--ack-data-loss", action="store_true")
-    parser.add_argument(
-        "--acknowledge-manual-runtime",
-        action="store_true",
-        help=(
-            "required for create/start: accept that runtime/total limits are pre-action checks; "
-            "there is no automatic stop or provider-enforced spend cap, and transfer plus post-stop "
-            "storage are not included; start estimates do not subtract prior running intervals"
+    polling = parent(
+        (("--readiness-timeout-seconds",), {
+            "type": int, "default": 1200, "help": f"readiness polling bound (1-{MAX_READINESS_TIMEOUT_SECONDS})"}),
+        (("--poll-interval-seconds",), {
+            "type": int, "default": 10, "help": f"readiness polling interval (1-{MAX_POLL_INTERVAL_SECONDS})"}),
+    )
+    acknowledged = parent((("--acknowledge-manual-runtime",), {
+        "action": "store_true",
+        "help": (
+            "required: accept that runtime/total limits are pre-action checks; there is no automatic "
+            "stop or provider-enforced spend cap, and transfer plus post-stop storage are not included; "
+            "start checks estimated spend so far plus its own worst case against the total cap"
         ),
-    )
-    parser.add_argument(
+    }))
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("validate", "plan", "status", "stop"):
+        commands.add_parser(name, parents=[common], allow_abbrev=False)
+    create = commands.add_parser("create", parents=[common, polling, acknowledged], allow_abbrev=False)
+    create.add_argument("--offer-id", type=_positive_id_argument, required=True)
+    start = commands.add_parser("start", parents=[common, polling, acknowledged], allow_abbrev=False)
+    start.add_argument(
         "--confirm-remaining-budget-reviewed",
         action="store_true",
         help=(
-            "required for start: confirm that remaining spend was reviewed; prior runtime and "
-            "charges are not tracked or subtracted from the per-start estimate"
+            "required: confirm that remaining spend was reviewed; the cap check "
+            "uses estimated spend since create, not your Vast bill"
         ),
     )
-    parser.add_argument(
+    destroy = commands.add_parser("destroy", parents=[common], allow_abbrev=False)
+    destroy.add_argument("--instance-id", type=_positive_id_argument, required=True)
+    destroy.add_argument("--ack-data-loss", action="store_true")
+    reconcile = commands.add_parser("reconcile", parents=[common], allow_abbrev=False)
+    reconcile.add_argument(
         "--confirm-no-instance-and-no-pending-create-after-review",
         help=(
-            "on reconcile only, confirm the Vast account UI shows no live instance or pending "
+            "confirm the Vast account UI shows no live instance or pending "
             "create request with the configured label"
         ),
     )
-    parser.add_argument(
+    reconcile.add_argument(
         "--confirm-instance-absent-after-review",
         type=_positive_id_argument,
-        help="on reconcile only, confirm account review found no resource with this exact recorded ID",
-    )
-    parser.add_argument(
-        "--readiness-timeout-seconds",
-        type=int,
-        default=1200,
-        help=f"create/start readiness polling bound (1-{MAX_READINESS_TIMEOUT_SECONDS})",
-    )
-    parser.add_argument(
-        "--poll-interval-seconds",
-        type=int,
-        default=10,
-        help=f"create/start readiness polling interval (1-{MAX_POLL_INTERVAL_SECONDS})",
+        help="confirm account review found no resource with this exact recorded ID",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
+    binary = args.vastai_bin
     try:
         config = load_config(args.config)
         if args.command == "validate":
-            if (
-                args.offer_id is not None or args.instance_id is not None or args.ack_data_loss
-                or args.acknowledge_manual_runtime
-                or args.confirm_remaining_budget_reviewed
-                or args.confirm_no_instance_and_no_pending_create_after_review
-                or args.confirm_instance_absent_after_review
-            ):
-                raise PlanError("lifecycle arguments are not valid with validate")
             print(f"Configuration is complete and valid: {args.config}")
             return 0
         if args.command == "plan":
-            if (
-                args.offer_id is not None or args.instance_id is not None or args.ack_data_loss
-                or args.acknowledge_manual_runtime
-                or args.confirm_remaining_budget_reviewed
-            ):
-                raise PlanError("lifecycle arguments are not valid with plan")
-            plan = run_plan(config, binary=args.vastai_bin)
+            plan = run_plan(config, binary=binary)
         elif args.command == "create":
-            if args.offer_id is None:
-                raise PlanError("create requires --offer-id")
-            if not args.acknowledge_manual_runtime:
-                raise PlanError(
-                    "create requires --acknowledge-manual-runtime because runtime and total values "
-                    "are pre-create checks only; there is no automatic stop or provider-enforced "
-                    "spend cap, and transfer plus post-stop storage are not included"
-                )
-            if args.instance_id is not None or args.ack_data_loss:
-                raise PlanError("destroy arguments are not valid with create")
-            if (
-                args.confirm_no_instance_and_no_pending_create_after_review
-                or args.confirm_instance_absent_after_review
-                or args.confirm_remaining_budget_reviewed
-            ):
-                raise PlanError("start and reconcile confirmation flags are not valid with create")
             plan = run_create(
                 config,
                 args.offer_id,
-                acknowledge_manual_runtime=True,
-                binary=args.vastai_bin,
+                acknowledge_manual_runtime=args.acknowledge_manual_runtime,
+                binary=binary,
                 readiness_timeout_seconds=args.readiness_timeout_seconds,
                 poll_interval_seconds=args.poll_interval_seconds,
             )
         elif args.command == "status":
-            if (
-                args.offer_id is not None or args.instance_id is not None or args.ack_data_loss
-                or args.acknowledge_manual_runtime
-                or args.confirm_remaining_budget_reviewed
-                or args.confirm_no_instance_and_no_pending_create_after_review
-                or args.confirm_instance_absent_after_review
-            ):
-                raise PlanError("status accepts only the recorded private instance identity")
-            plan = run_status(config, binary=args.vastai_bin)
+            plan = run_status(config, binary=binary)
         elif args.command == "start":
-            if not args.acknowledge_manual_runtime:
-                raise PlanError(
-                    "start requires --acknowledge-manual-runtime because runtime and total values are "
-                    "pre-start checks only; there is no automatic stop or provider-enforced spend "
-                    "cap, prior running intervals are not subtracted, and transfer plus post-stop "
-                    "storage are not included"
-                )
-            if not args.confirm_remaining_budget_reviewed:
-                raise PlanError(
-                    "start requires --confirm-remaining-budget-reviewed because prior runtime and "
-                    "charges are not tracked or subtracted from the per-start estimate"
-                )
-            if (
-                args.offer_id is not None or args.instance_id is not None or args.ack_data_loss
-                or args.confirm_no_instance_and_no_pending_create_after_review
-                or args.confirm_instance_absent_after_review
-            ):
-                raise PlanError("start accepts only the recorded private instance identity")
             plan = run_start(
                 config,
-                acknowledge_manual_runtime=True,
-                confirm_remaining_budget_reviewed=True,
-                binary=args.vastai_bin,
+                acknowledge_manual_runtime=args.acknowledge_manual_runtime,
+                confirm_remaining_budget_reviewed=args.confirm_remaining_budget_reviewed,
+                binary=binary,
                 readiness_timeout_seconds=args.readiness_timeout_seconds,
                 poll_interval_seconds=args.poll_interval_seconds,
             )
         elif args.command == "stop":
-            if (
-                args.offer_id is not None or args.instance_id is not None or args.ack_data_loss
-                or args.acknowledge_manual_runtime
-                or args.confirm_remaining_budget_reviewed
-                or args.confirm_no_instance_and_no_pending_create_after_review
-                or args.confirm_instance_absent_after_review
-            ):
-                raise PlanError("stop accepts only the recorded private instance identity")
-            plan = run_stop(config, binary=args.vastai_bin)
+            plan = run_stop(config, binary=binary)
         elif args.command == "destroy":
-            if args.instance_id is None:
-                raise PlanError("destroy requires --instance-id")
-            if (
-                args.offer_id is not None
-                or args.confirm_no_instance_and_no_pending_create_after_review
-                or args.confirm_instance_absent_after_review or args.acknowledge_manual_runtime
-                or args.confirm_remaining_budget_reviewed
-            ):
-                raise PlanError("create and reconcile arguments are not valid with destroy")
             plan = run_destroy(
-                config,
-                args.instance_id,
-                acknowledge_data_loss=args.ack_data_loss,
-                binary=args.vastai_bin,
+                config, args.instance_id, acknowledge_data_loss=args.ack_data_loss, binary=binary
             )
         else:
-            if (
-                args.offer_id is not None or args.instance_id is not None or args.ack_data_loss
-                or args.acknowledge_manual_runtime
-                or args.confirm_remaining_budget_reviewed
-            ):
-                raise PlanError("create and destroy arguments are not valid with reconcile")
             plan = run_reconcile(
                 config,
                 confirm_no_instance_and_no_pending_create_after_review=(
                     args.confirm_no_instance_and_no_pending_create_after_review
                 ),
                 confirm_instance_absent_after_review=args.confirm_instance_absent_after_review,
-                binary=args.vastai_bin,
+                binary=binary,
             )
     except PlanError as error:
         print(str(error), file=sys.stderr)

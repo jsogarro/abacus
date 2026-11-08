@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 
@@ -31,6 +32,7 @@ def execute(source: Path, output: Path, log_path: Path) -> int:
     nb = nbformat.read(source, as_version=4)
     code_cells = [i for i, cell in enumerate(nb.cells) if cell.cell_type == "code"]
     total, started = len(code_cells), {}
+    in_flight: list[int] = []  # the cell the kernel is running, if any
 
     def save() -> None:
         partial = output.with_name(output.name + ".partial")
@@ -41,15 +43,25 @@ def execute(source: Path, output: Path, log_path: Path) -> int:
         return f"cell {code_cells.index(index) + 1}/{total}"
 
     def on_start(cell, cell_index: int) -> None:
+        # nbclient installs its own SIGTERM handler while the kernel runs and restores SIG_DFL when it
+        # exits, replacing ours, so claim SIGTERM again once the kernel is up.
+        signal.signal(signal.SIGTERM, on_sigterm)
         if cell.cell_type != "code":  # nbclient calls the hooks for markdown cells too
             return
+        skipped = "empty" if not cell.source.strip() else (
+            "tagged skip-execution" if "skip-execution" in cell.metadata.get("tags", []) else "")
+        if skipped:  # nbclient calls this hook for cells it then never runs, so there is no end line
+            log.info("%s skipped (%s)", label(cell_index), skipped)
+            return
         started[cell_index] = time.monotonic()
+        in_flight[:] = [cell_index]
         first = next((line for line in cell.source.splitlines() if line.strip()), "")
         log.info("%s start: %s", label(cell_index), first[:120])
 
     def on_executed(cell, cell_index: int, execute_reply) -> None:
         if cell.cell_type != "code":
             return
+        in_flight.clear()
         seconds = time.monotonic() - started.get(cell_index, time.monotonic())
         status = "ok" if execute_reply["content"]["status"] == "ok" else "FAILED"
         log.info("%s %s %.1f s", label(cell_index), status, seconds)
@@ -60,6 +72,15 @@ def execute(source: Path, output: Path, log_path: Path) -> int:
         resources={"metadata": {"path": str(source.resolve().parent)}},  # the kernel's cwd, as under nbconvert
         on_cell_start=on_start, on_cell_executed=on_executed,
     )
+    def on_sigterm(signum, frame) -> None:
+        # `docker stop`. Raising SystemExit here would unwind through nbclient's kernel cleanup, which
+        # fails on a half-torn-down client, so save what the kernel has produced and leave directly.
+        save()
+        log.error("received SIGTERM; saved the notebook as far as it got and stopped")
+        logging.shutdown()
+        os._exit(128 + signum)
+
+    previous_handler = signal.signal(signal.SIGTERM, on_sigterm)
     log.info("executing %s -> %s", source, output)
     try:
         client.execute()
@@ -67,13 +88,16 @@ def execute(source: Path, output: Path, log_path: Path) -> int:
         log.error("run stopped:\n%s", error)
         return 1
     except Exception:
-        log.exception("run stopped outside a cell")
+        # A kernel that dies mid-cell raises from the wait for that cell's reply.
+        where = label(in_flight[0]) if in_flight else "outside a cell"
+        log.exception("run stopped %s", f"inside {where}" if in_flight else where)
         return 1
     else:
         log.info("run finished")
         return 0
     finally:
         save()
+        signal.signal(signal.SIGTERM, previous_handler)
         for logger in loggers:
             logger.removeHandler(handler)
         handler.close()

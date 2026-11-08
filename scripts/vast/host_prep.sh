@@ -20,6 +20,9 @@ readonly DOCKER_DAEMON_JSON="${HOST_PREP_DOCKER_DAEMON_JSON:-/etc/docker/daemon.
 readonly OS_RELEASE="${HOST_PREP_OS_RELEASE:-/etc/os-release}"
 readonly ROOT_AUTHORIZED_KEYS="${HOST_PREP_ROOT_AUTHORIZED_KEYS:-/root/.ssh/authorized_keys}"
 readonly HOME_BASE="${HOST_PREP_HOME_BASE:-/home}"
+readonly APT_LOCK_TIMEOUT="${HOST_PREP_LOCK_TIMEOUT:-300}"
+readonly APT_LOCK_POLL="${HOST_PREP_LOCK_POLL:-5}"
+readonly APT_LOCKS=(/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock)
 
 usage() {
     cat <<'USAGE'
@@ -31,7 +34,10 @@ setup.sh and preflight.sh need, and installs and configures the pinned NVIDIA
 Container Toolkit. Safe to rerun: a prepared host installs nothing and keeps
 Docker running. It never installs
 GPU drivers or Docker; those come from the VM image. It turns off automatic
-upgrades and holds the installed NVIDIA and kernel packages.
+upgrades and holds the installed NVIDIA driver packages and the running
+kernel's packages. The NVIDIA Container Toolkit is pinned at install but not
+held. To take security updates on a long-lived box, release the holds:
+  apt-mark unhold $(apt-mark showhold)    # then apt-get upgrade, then reboot
 
 From a local checkout:
   ssh -p <port> root@<host> 'bash -s -- --operator abacus' < scripts/vast/host_prep.sh
@@ -97,15 +103,53 @@ configure_docker_runtime() {
 
 # Ubuntu's unattended-upgrade once replaced the NVIDIA driver under a running box,
 # so the loaded kernel module no longer matched the library and every GPU call failed
-# until a reboot. Stop automatic upgrades and hold the installed driver and kernel.
+# until a reboot. Stop automatic upgrades, including one already running, which keeps
+# the dpkg lock and would otherwise fail the installs below.
+stop_automatic_upgrades() {
+    local unit=""
+    for unit in apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service; do
+        systemctl disable --now "$unit" || printf 'warning: could not disable %s (absent on this image?)\n' "$unit" >&2
+    done
+    systemctl stop apt-daily.service apt-daily-upgrade.service || true
+}
+
+wait_for_dpkg_lock() {
+    local waited=0
+    command -v fuser >/dev/null 2>&1 || return 0
+    while fuser "${APT_LOCKS[@]}" >/dev/null 2>&1; do
+        (( waited < APT_LOCK_TIMEOUT )) || {
+            fail "dpkg lock still held after ${APT_LOCK_TIMEOUT}s; wait for the running apt or dpkg process, then rerun"
+            return 1
+        }
+        sleep "$APT_LOCK_POLL"
+        waited=$((waited + APT_LOCK_POLL))
+    done
+}
+
+# Hold the NVIDIA driver packages (everything matching *nvidia* except the container
+# toolkit, which stays upgradeable by hand) and the running kernel's packages, so the
+# loaded module and its library cannot drift apart. Other installed kernels are not held.
 freeze_driver_and_kernel() {
-    local held=()
-    systemctl disable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service
+    local held=() state="" package="" kernel="" current=""
+    kernel="$(uname -r)"
+    wait_for_dpkg_lock || return 1
     while IFS=' ' read -r state package; do
-        [[ "$state" == "ii" ]] && held+=("$package")
-    done < <(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' '*nvidia*' 'linux-image-*' 'linux-headers-*' 'linux-modules-*' 2>/dev/null || true)
-    (( ${#held[@]} > 0 )) && apt-mark hold "${held[@]}" >/dev/null
-    return 0
+        [[ "$state" == "ii" || "$state" == "hi" ]] || continue  # hi: installed and already held
+        case "$package" in
+            nvidia-container-*|libnvidia-container*) continue ;;
+        esac
+        held+=("$package")
+    done < <(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' '*nvidia*' \
+        "linux-image-$kernel" "linux-headers-$kernel" "linux-modules-$kernel" "linux-modules-extra-$kernel" 2>/dev/null || true)
+    if (( ${#held[@]} == 0 )); then
+        printf 'warning: no apt-managed NVIDIA driver or kernel package found to hold\n' >&2
+        return 0
+    fi
+    apt-mark hold "${held[@]}" >/dev/null
+    current="$(apt-mark showhold)"
+    for package in "${held[@]}"; do
+        grep -qx -- "$package" <<< "$current" || { fail "apt-mark did not hold $package"; return 1; }
+    done
 }
 
 main() {
@@ -137,6 +181,8 @@ main() {
         }
     done
 
+    stop_automatic_upgrades
+    wait_for_dpkg_lock || return 1
     while IFS= read -r line; do
         [[ -n "$line" ]] && packages+=("$line")
     done < <(missing_host_packages)
@@ -149,11 +195,11 @@ main() {
         just_installed="yes"
     fi
     if (( ${#packages[@]} > 0 )); then
-        DEBIAN_FRONTEND=noninteractive apt-get update
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+        DEBIAN_FRONTEND=noninteractive apt-get update -o "DPkg::Lock::Timeout=$APT_LOCK_TIMEOUT"
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends -o "DPkg::Lock::Timeout=$APT_LOCK_TIMEOUT" "${packages[@]}"
     fi
 
-    freeze_driver_and_kernel
+    freeze_driver_and_kernel || return 1
     configure_docker_runtime "$just_installed"
     nvidia-container-cli info >/dev/null
     docker info --format '{{json .Runtimes}}' | grep -q '"nvidia"' || {
