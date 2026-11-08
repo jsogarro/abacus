@@ -138,22 +138,19 @@ state_field() {
     jget "$1" < "$STATE_FILE"
 }
 
-confirm() {
+# ask ANSWERED PROMPT: succeeds when ANSWERED is 1 (a flag already said yes) or the user types yes.
+ask() {
     local reply=""
-    if [[ "$YES" == 1 ]]; then return 0; fi
-    printf '%s [y/N] ' "$1" >&2
+    if [[ "$1" == 1 ]]; then return 0; fi
+    printf '%s [y/N] ' "$2" >&2
     read -r reply || true
     [[ "$reply" == y || "$reply" == Y || "$reply" == yes ]]
 }
 
-# Like confirm, but --yes cannot answer it: only --budget-reviewed or a typed yes can.
-confirm_budget() {
-    local reply=""
-    if [[ "$BUDGET_REVIEWED" == 1 ]]; then return 0; fi
-    printf '%s [y/N] ' "$1" >&2
-    read -r reply || true
-    [[ "$reply" == y || "$reply" == Y || "$reply" == yes ]]
-}
+confirm() { ask "$YES" "$1"; }
+
+# --yes cannot answer this one: only --budget-reviewed or a typed yes can.
+confirm_budget() { ask "$BUDGET_REVIEWED" "$1"; }
 
 print_caps() {
     printf 'Caps (instance.json): $%s/h, $%s total, %s h max runtime.\n' \
