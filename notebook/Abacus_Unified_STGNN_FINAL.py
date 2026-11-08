@@ -4953,9 +4953,6 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # `ABACUS_6A_DEVICE` (default `cpu`) may be `cuda`: each forked worker then fits on the GPU, with cuBLAS, TF32 and cuDNN
 # set for deterministic refits and the parent never initialising CUDA. It raises if CUDA is unavailable, and
 # unless every fit ran on the GPU and recorded positive device memory. A CPU run and a CUDA run are compared, not equated (D-080).
-# 
-# `ABACUS_6A_ARMS` (comma-separated arm numbers such as `1` or `1,5`; unset runs every arm) keeps only those arms, both cases of each, to time part of the matrix first.
-# An empty, repeated, unknown or absent arm raises before any fit. The timing record lists the `arms` run and sets `arm_subset`, so a partial run is never mistaken for the complete matrix.
 
 # In[ ]:
 
@@ -4965,7 +4962,7 @@ import json
 import os
 import time
 
-from abacus_core.model.run_specs import RunSpec, select_arms
+from abacus_core.model.run_specs import RunSpec
 from abacus_core.model.walkforward import (
     build_joint_fold_inputs_from_histories, cuda_determinism, device_timing, ensemble, map_forked, run_matrix,
 )
@@ -4998,7 +4995,6 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         t6a_full_specs = tuple(sorted(t6a_approved))
     else:
         raise ValueError(f"ABACUS_6A_PERIOD must be 'test' or 'validation', not {T6A_PERIOD!r}")
-    t6a_full_specs = select_arms(t6a_full_specs, os.environ.get("ABACUS_6A_ARMS"))   # unset keeps every arm
     if "ABACUS_6A_ROOT" in os.environ:                                # an existing root fails now, not after the fits
         t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
         t6a_out.mkdir(parents=True, exist_ok=False)
@@ -5052,7 +5048,6 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         print("RANK-DEFICIENT joint OLS start:", t6a_fit.spec.horizon, t6a_fit.spec.fold_id, t6a_fit.spec.case,
               "seed", t6a_fit.spec.seed, t6a_fit.head_report)
     t6a_timing = {
-        "arms": sorted({s.arm for s in t6a_full_specs}), "arm_subset": "ABACUS_6A_ARMS" in os.environ,
         "period": T6A_PERIOD, "fits": len(t6a_full), "workers": T6A_WORKERS, "frames": len(t6a_frames),
         "frames_wall_s": round(t6a_clock["frames"] - t6a_clock["start"], 1),
         "fits_wall_s": round(t6a_clock["fits"] - t6a_clock["frames"], 1),

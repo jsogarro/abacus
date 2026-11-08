@@ -89,26 +89,6 @@ def enumerate_runs(
     return tuple(runs)
 
 
-def select_arms(specs: Sequence[RunSpec], value: str | None) -> tuple[RunSpec, ...]:
-    """Keep the specs of the arms named in ``value`` (``ABACUS_6A_ARMS``: "1" or "1,5"); ``None`` keeps all.
-
-    Both cases of a selected arm stay. An empty, duplicate, unknown or malformed arm number raises, and so
-    does an arm that ``specs`` holds no run for, so a subset never silently shrinks to nothing.
-    """
-    if value is None:
-        return tuple(specs)
-    parts = [part.strip() for part in value.split(",")]
-    names = [f"arm{part}" for part in parts]
-    if any(not (part.isascii() and part.isdecimal()) or name not in ARMS for part, name in zip(parts, names)):
-        raise ValueError(f"ABACUS_6A_ARMS must be comma-separated arm numbers from 1 to {len(ARMS)}, not {value!r}")
-    if len(set(names)) != len(names):
-        raise ValueError(f"ABACUS_6A_ARMS repeats an arm: {value!r}")
-    absent = sorted(set(names) - {spec.arm for spec in specs})
-    if absent:
-        raise ValueError(f"ABACUS_6A_ARMS selects {absent}, which this matrix has no runs for")
-    return tuple(spec for spec in specs if spec.arm in names)
-
-
 def budget_hours(n_fits: int, seconds_per_fit: float) -> float:
     """Compute hours for ``n_fits`` at ``seconds_per_fit`` (PR-18.2's ledger)."""
     return n_fits * seconds_per_fit / 3600
