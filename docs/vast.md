@@ -28,9 +28,13 @@ Docker with GPU access.
 Vast charges against prepaid credit on the account. Our tooling also keeps its
 own estimate and refuses to rent or start a box that would break the caps in
 `infra/vast/instance.json` (`max_hourly_usd`, `max_runtime_hours`,
-`max_total_usd`, never above $100 per run). Those caps are checks before an
+`max_total_usd`, never above $100 per run). Starting a stopped box counts the
+estimated spend so far against `max_total_usd`, not just that start, and
+restarting or reusing a box past its limits asks you to confirm the budget
+review (`--yes` does not answer it). The caps are still checks before an
 action, not an automatic shutdown, so watch `session.sh costs` during long
-runs.
+runs. A headless run takes `--max-hours` (or `ABACUS_RUN_MAX_HOURS`) to stop a
+hung notebook; nothing else ends one.
 
 ## Stopping gives the GPU away
 
@@ -84,6 +88,11 @@ flowchart LR
    `vast-outputs/<run-name>/` and checks the file count and size before it
    stops the box. Add `--destroy` at the end of the day if you will not reuse
    the box.
+
+Host prep also turns off automatic upgrades and holds the NVIDIA driver and
+kernel, because an unattended upgrade once broke the GPU mid-session. That
+suits a rental of hours or a day; for a longer-lived box, release the holds to
+take security updates (see development.md).
 
 The box runs the commit you staged, not your local edits. To try a change on
 the GPU, commit it and stage that commit.

@@ -56,7 +56,12 @@ bash scripts/vast/session.sh down --run <name>   # copy outputs back and verify,
 ```
 
 `up` prints the offer, price and caps before it rents and asks; `--yes` skips
-only that question, so show the user those figures first. `down` never stops or
+only that question, so show the user those figures first. Restarting a stopped
+box, or reusing a running one past its deadline or spend estimate, additionally
+asks the user to confirm the remaining budget; `--yes` does not answer it. Pass
+`--budget-reviewed` only after you have shown the user the budget left and they
+agreed. If `up` fails after renting, it prints the instance ID and how to stop or
+destroy it; relay that to the user at once, since the box bills until then. `down` never stops or
 destroys before the copy is verified; `--destroy` needs `--run <name>` or
 `--no-outputs`. Use the manual procedure below when a step fails midway or you
 need a different path.
@@ -98,7 +103,10 @@ need a different path.
        --execute "run-$(date -u +%Y%m%dT%H%M%SZ)" > "$HOME/run.log" 2>&1 < /dev/null &
      ```
 
-     Only `ABACUS_6A_*` variables reach the container.
+     Only `ABACUS_6A_*` variables reach the container. Add `--max-hours <h>` (or
+     `ABACUS_RUN_MAX_HOURS`) set to the runtime the caps leave, so a hung cell
+     is stopped (SIGTERM, notebook saved, `timing.json` has `timed_out: true`)
+     instead of billing until someone notices.
 9. **Monitor.** `nvidia-smi` for GPU utilization, `tail -f ~/abacus/outputs/<run>/notebook.log`
    for the cell in progress (`run.log` beside it has the container output), and
    `status` for spend. The run is finished when `outputs/<run>/timing.json`
@@ -121,11 +129,19 @@ need a different path.
 - Vast's `cuda-12.9.1-auto` VM image ships without the NVIDIA Container Toolkit;
   `host_prep.sh` fixes that. Without it `docker run --gpus all` fails.
 - A stopped VM reports `exited`. After `stop`, run `reconcile` once before `start`.
-  `start` also needs `--acknowledge-manual-runtime --confirm-remaining-budget-reviewed`.
+  `start` also needs `--acknowledge-manual-runtime --confirm-remaining-budget-reviewed`,
+  and refuses unless estimated spend so far plus this start's worst case fits
+  under `max_total_usd` (the estimate counts stopped time, so it errs high).
 - `manage.py` state lives in `~/.abacus/vast/` on the operator's machine. Deleting
   it orphans a running box; check the Vast console if state and reality disagree.
 - Passphrase-protected SSH keys need `ssh-add`; otherwise calls hang or fail.
 - Stopped boxes still bill storage until destroyed.
+- `host_prep.sh` stops automatic upgrades and holds the NVIDIA driver and the
+  running kernel (not the container toolkit). Fine for a day; for a longer-lived
+  box, `apt-mark unhold $(apt-mark showhold)`, upgrade, and reboot.
+- If `setup.sh` rebuilds the runtime image (after `docker image prune`), it moves
+  the old runtime manifest to `~/abacus/provenance/superseded/`. Do not delete
+  manifests by hand.
 - A stopped box does not hold its GPU. If `start` says "Required resources are
   currently unavailable, state change queued", someone else rented the GPU and the
   box stays stopped until they release it. You cannot SSH in or copy files while

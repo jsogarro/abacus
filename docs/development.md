@@ -92,6 +92,15 @@ GitHub credentials reach the VM) with `instance.json` at mode 600, and runs
 SSH and notebook tunnel commands. Rerunning it reuses a running or stopped box
 instead of renting another.
 
+Restarting a stopped box, or reusing a running one that is past its runtime
+deadline or `max_total_usd` estimate, first prints the budget left and asks you
+to confirm you reviewed it. `--yes` never answers that question, because the
+review is the only place a person sees the spend so far; pass
+`--budget-reviewed` to state, for an unattended run, that you did. If `up`
+fails after it rented or resumed a box, the last thing it prints is the
+instance ID and the commands that stop or destroy it, because the box bills
+until one of them runs.
+
 `down --run <name>` copies `~/abacus/outputs/<name>/` from the VM to
 `vast-outputs/<name>/` (git-ignored), checks the file count and total size
 against the VM, and only then stops the box. Without `--run` it just stops.
@@ -149,7 +158,12 @@ after preserving outputs to end retained-storage charges. `status` and `start`
 report `cost_visibility`: hours since create, estimated spend at the recorded
 hourly rate (an overestimate after a stop, since stopped time is counted), and
 a warning once the runtime deadline or `max_total_usd` estimate is passed.
-Validation refuses `max_hourly_usd` above $5, `max_runtime_hours` above 72,
+`start` is cumulative: it refuses unless the estimated spend so far plus this
+start's worst case (hourly price times `max_runtime_hours`) fits under
+`max_total_usd`, and refuses when the recorded state cannot say what was spent.
+The estimate counts every hour since create, stopped time included, so it errs
+high; raise `max_total_usd` (never above $100) only after checking the Vast
+bill. Validation refuses `max_hourly_usd` above $5, `max_runtime_hours` above 72,
 and `max_total_usd` above $100 for a single run.
 
 A fresh VM logs you in as root. Prepare the host once from your local checkout
@@ -165,6 +179,25 @@ NVIDIA Container Toolkit, restarting Docker after a fresh install. Vast's
 `cuda-12.9.1-auto` VM image configures Docker's `nvidia` runtime but ships
 without the toolkit, so `docker run --gpus all` fails until this runs. Rerunning
 it on a prepared host installs nothing. It never installs drivers or Docker.
+
+It also stops automatic upgrades (the apt timers and `unattended-upgrades`,
+including a run already in flight) and holds the installed NVIDIA driver
+packages and the running kernel's packages, then checks `apt-mark showhold`
+lists them. An unattended upgrade once replaced the driver under a running box,
+so the loaded module no longer matched its library and every GPU call failed
+until a reboot. The NVIDIA Container Toolkit is pinned to one version at install
+but deliberately not held, so its security fixes stay installable by hand. With
+upgrades off and the driver and kernel held, apt delivers no security fixes for
+them: that is acceptable for a rental of hours or a day, not for a box kept for
+weeks. To take updates, release the holds and reboot afterwards:
+
+```bash
+sudo apt-mark unhold $(apt-mark showhold)
+sudo apt-get update && sudo apt-get upgrade
+sudo reboot
+```
+
+Host prep waits up to 5 minutes for the dpkg lock before it installs anything.
 If your SSH key has a passphrase, load it with `ssh-add` first. Log in as
 `abacus` for every later step.
 
@@ -178,7 +211,13 @@ bash scripts/vast/preflight.sh --root "$HOME/abacus"
 ```
 
 Setup stages the source read-only and preserves `$HOME/abacus/outputs` across
-reruns. The preflight checks host GPU and driver visibility, verifies the
+reruns. If the runtime image is lost (`docker image prune`, say) and setup
+rebuilds it for the same source, the new image has a new ID: setup moves the
+old runtime manifest into `$HOME/abacus/provenance/superseded/` with a
+timestamp (not deleted) and records the new one, so `serve_notebook.py` still
+sees exactly one pinned image. A manifest for the same image ID whose contents
+differ is never rewritten: setup stops and says to inspect it and move it into
+`superseded/` yourself. The preflight checks host GPU and driver visibility, verifies the
 runtime image against its provenance, and runs a small float32 matrix multiply
 with networking disabled and source mounted read-only. It writes sanitized
 evidence under `$HOME/abacus/provenance/gpu-preflight-*.json`, including host
@@ -233,6 +272,21 @@ pinned runtime from an SSH session on the VM:
 python3 scripts/vast/serve_notebook.py --root "$HOME/abacus" \
     --execute "run-$(date -u +%Y%m%dT%H%M%SZ)"
 ```
+
+A hung cell would otherwise bill until someone notices. `--max-hours <h>` (or
+`ABACUS_RUN_MAX_HOURS`, no limit when unset) stops the run after that long: the
+container gets SIGTERM, the runner saves the notebook as far as it got, and
+`timing.json` records `timed_out: true` and exit code 124. Set it to the
+runtime you have left. `execute_notebook.py` also saves on SIGTERM, so a plain
+`docker stop` keeps the partial notebook.
+
+Both containers drop all capabilities, forbid privilege escalation, run as your
+user with a read-only root filesystem and a tmpfs `/tmp` (`HOME` is `/tmp`), and
+mount the source read-only. The headless run also has no network: the notebook
+reads only the staged source. JupyterLab keeps Docker's default bridge network,
+because its port is published through it, and has a writable `/outputs`. There
+is no memory or process limit, so an out-of-memory kernel can still take the
+VM's memory.
 
 Only `ABACUS_6A_*` variables set in that shell reach the container, so a
 full-matrix run is, for example,
