@@ -15,6 +15,7 @@ import hashlib
 import math
 import os
 import platform
+import time
 from collections.abc import Callable, Iterable, Mapping
 from importlib.metadata import version
 from typing import TypeVar
@@ -33,10 +34,12 @@ Ref = npt.NDArray[np.float64]
 
 CGROUP_DIR = "/sys/fs/cgroup"
 HEADROOM_BYTES = 4 * 2**30
-# ponytail: one budget for every fan-out (the leak task, which copies every event frame, is the
-# largest); a per-stage budget only if a small-RAM box needs one. Private growth of one forked
-# worker, not its RSS, which counts the pages it shares with the parent.
-GRAPH_TASK_PEAK_BYTES = 3 * 2**30
+# ponytail: one budget for every fan-out; a per-stage budget only if a small-RAM box needs one.
+# Measured 2026-11-08 in the project image (arm64, forked workers, /proc/self/smaps_rollup
+# Private_Clean + Private_Dirty, peak minus at-fork): the two largest fixed-b builds 169 MiB, one
+# fold's families 56 MiB, one E-LEAK fold 86 MiB. 256 MiB is 1.5x the largest. Private growth, not
+# RSS, which counts the pages a worker shares with the parent.
+GRAPH_TASK_PEAK_BYTES = 256 * 2**20
 THREAD_ENV = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
 TABLE_COLUMNS = (
     "fold_id", "h", "cause", "effect", "status", "n_obs", "df_resid", "reference",
@@ -242,3 +245,10 @@ def environment_record() -> dict[str, object]:
 def pass2_plan(n_folds: int, workers: int) -> tuple[list[int], int]:
     """G5: the second build runs the folds in reverse order at half the workers (never the same count when W > 1)."""
     return list(reversed(range(n_folds))), max(1, workers // 2)
+
+
+def graph_wall(stage: str, started: float) -> float:
+    """Print the seconds since ``started`` for ``stage`` and return the clock for the next stage."""
+    now = time.perf_counter()
+    print(f"graph_wall stage={stage} seconds={now - started:.1f}")
+    return now
