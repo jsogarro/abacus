@@ -41,11 +41,15 @@ def execute(source: Path, output: Path, log_path: Path) -> int:
         return f"cell {code_cells.index(index) + 1}/{total}"
 
     def on_start(cell, cell_index: int) -> None:
+        if cell.cell_type != "code":  # nbclient calls the hooks for markdown cells too
+            return
         started[cell_index] = time.monotonic()
         first = next((line for line in cell.source.splitlines() if line.strip()), "")
         log.info("%s start: %s", label(cell_index), first[:120])
 
     def on_executed(cell, cell_index: int, execute_reply) -> None:
+        if cell.cell_type != "code":
+            return
         seconds = time.monotonic() - started.get(cell_index, time.monotonic())
         status = "ok" if execute_reply["content"]["status"] == "ok" else "FAILED"
         log.info("%s %s %.1f s", label(cell_index), status, seconds)
