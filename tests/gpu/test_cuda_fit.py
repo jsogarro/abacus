@@ -43,6 +43,9 @@ if sys.argv[3] == "production":                 # the shape the run fits: 30 nod
 else:
     specs = [spec(seed=s, epochs=3) for s in (0, 1, 2)] + [spec(seed=0, fold_id=1, epochs=3)]
     make = lambda key: inputs(key[0], key[1], arm=key[2])
+if sys.argv[4:] == ["cpu-fit-first"]:           # the notebook fits on the CPU in its own process before 6a.EXE
+    from abacus_core.model.walkforward import fit_one
+    fit_one(spec(epochs=2), inputs())
 with cuda_determinism("cuda"):
     results = run_matrix(specs, make, workers=int(sys.argv[1]), device="cuda")
 device_timing(results, "cuda", wall_seconds=1.0)
@@ -172,9 +175,9 @@ class CudaFitTests(unittest.TestCase):
 class ForkedWorkerTests(unittest.TestCase):
     """Each run is a fresh interpreter: the in-process tests above leave CUDA initialised, which forbids forking."""
 
-    def run_workers(self, workers, shape="toy"):
+    def run_workers(self, workers, shape="toy", *extra):
         done = subprocess.run(
-            [sys.executable, "-c", _WORKER_SCRIPT, str(workers), json.dumps(sys.path), shape],
+            [sys.executable, "-c", _WORKER_SCRIPT, str(workers), json.dumps(sys.path), shape, *extra],
             capture_output=True, text=True, env=os.environ | {"PYTHONHASHSEED": "0"}, check=False)
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         return json.loads(done.stdout.strip().splitlines()[-1])
@@ -193,6 +196,11 @@ class ForkedWorkerTests(unittest.TestCase):
                               env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)})
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         self.assertEqual(done.stdout.strip().splitlines()[-1], "False")
+
+    def test_a_cpu_fit_in_the_parent_does_not_stop_forked_cuda_workers(self):   # the 2026-11-08 full-run failure
+        serial, parallel = self.run_workers(1)["fits"], self.run_workers(2, "toy", "cpu-fit-first")
+        self.assertEqual(serial, parallel["fits"])
+        self.assertTrue(all(row[4] == "cuda" for row in parallel["fits"]))
 
     def test_the_parent_of_forked_workers_never_initialises_cuda(self):   # D-080: the NVML check and the fork guard
         self.assertFalse(self.run_workers(2)["parent_initialised_cuda"])

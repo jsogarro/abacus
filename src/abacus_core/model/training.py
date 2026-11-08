@@ -13,7 +13,9 @@ and ``MLPDecoder``, whose own defaults stay 0 like the R-GAT's.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Sequence
+import os
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 
 import torch
 from torch import Tensor, nn
@@ -95,6 +97,32 @@ def make_optimizer(
     return torch.optim.AdamW(groups, lr=lr)
 
 
+@contextmanager
+def _gpu_hidden_from_cpu_steps(optimizer: torch.optim.Optimizer) -> Iterator[None]:
+    """While a CPU-only optimizer steps, make ``torch.cuda.is_available()`` false without touching the driver.
+
+    ``Optimizer.step`` asks ``torch.cuda.is_current_stream_capturing()`` whenever CUDA is available, and on a
+    GPU box that creates a CUDA context in the caller even for CPU tensors. A process holding one cannot hand
+    the GPU to forked workers, so a CPU fit in the notebook's own process used to break every later forked
+    CUDA fit. NVML's availability check honours an empty ``CUDA_VISIBLE_DEVICES`` without initialising CUDA.
+    """
+    on_cpu = all(p.device.type == "cpu" for group in optimizer.param_groups for p in group["params"])
+    if not on_cpu or torch.cuda.is_initialized():  # type: ignore[no-untyped-call]  # torch ships it untyped
+        yield
+        return
+    names = ("CUDA_VISIBLE_DEVICES", "PYTORCH_NVML_BASED_CUDA_CHECK")
+    saved = {name: os.environ.get(name) for name in names}
+    os.environ["CUDA_VISIBLE_DEVICES"], os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = "", "1"
+    try:
+        yield
+    finally:
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
+
+
 def fit_fixed_epochs(
     modules: Sequence[nn.Module],
     step: Callable[[], Tensor],
@@ -120,6 +148,7 @@ def fit_fixed_epochs(
         grads = [p.grad for group in optimizer.param_groups for p in group["params"] if p.grad is not None]
         if not all(bool(torch.isfinite(grad).all()) for grad in grads):
             raise FloatingPointError("non-finite training gradient")
-        optimizer.step()
+        with _gpu_hidden_from_cpu_steps(optimizer):
+            optimizer.step()
         losses.append(float(loss.detach()))
     return losses
