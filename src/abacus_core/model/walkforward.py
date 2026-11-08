@@ -24,12 +24,16 @@ import math
 import multiprocessing
 import os
 import pickle
+import subprocess
 import sys
+import threading
 import time
+import traceback
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from typing import NamedTuple, TypeVar, cast
 
@@ -71,7 +75,7 @@ def check_device(device: str) -> None:
 
 
 def _driver_version() -> str | None:
-    """The NVIDIA driver version from NVML, or None when ``pynvml`` or the driver cannot be read."""
+    """The NVIDIA driver version from NVML, else from ``nvidia-smi``, else None (neither could be read)."""
     try:
         nvml = importlib.import_module("pynvml")
         nvml.nvmlInit()
@@ -79,9 +83,15 @@ def _driver_version() -> str | None:
             version = nvml.nvmlSystemGetDriverVersion()
         finally:
             nvml.nvmlShutdown()
-    except Exception:   # best effort: None records that the driver was not readable, and the fit goes on
+        return version.decode() if isinstance(version, bytes) else str(version)
+    except Exception:   # best effort: fall through to nvidia-smi, then to None, and the fit goes on
+        pass
+    try:
+        done = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                              capture_output=True, text=True, check=True, timeout=30)
+        return done.stdout.strip().splitlines()[0].strip() or None
+    except Exception:
         return None
-    return version.decode() if isinstance(version, bytes) else str(version)
 
 
 def device_class(device: str) -> dict[str, str | None]:
@@ -127,6 +137,8 @@ def cuda_preflight(device: str) -> None:
 
     try:
         sums = list(_map_spawned(_cuda_probe, [0, 1], 2))
+    except WorkerSetupError as error:
+        raise RuntimeError(f"a spawned worker could not start: {error}") from error
     except Exception as error:
         raise RuntimeError(f"a spawned worker could not run a CUDA kernel: {error}") from error
     if sums != [2.0, 2.0]:
@@ -570,23 +582,77 @@ _R = TypeVar("_R")
 _forked_fn: Callable[[object], object] | None = None
 
 
+class WorkerError(RuntimeError):
+    """A worker's exception that could not be re-raised as itself; carries its type name, message and traceback."""
+
+
+class WorkerSetupError(RuntimeError):
+    """A spawned worker refused to start because its settings differ from the parent's."""
+
+
+def _outcome(call: Callable[[], object]) -> bytes:
+    """Run ``call`` in a worker and return plain pickle bytes: its result, or the exception it raised.
+
+    The pool's own exception pickling rebuilds ``type(error)(*error.args)``, which fails for an exception whose
+    ``__init__`` takes other arguments and double-wraps one that adds a prefix. So the exception travels only if it
+    round-trips to an equal one; otherwise it travels as its type name, message and traceback.
+    """
+    try:
+        return pickle.dumps((True, call()))
+    except Exception as error:
+        text = traceback.format_exc()
+        try:
+            same = pickle.loads(pickle.dumps(error))
+            carried = same if type(same) is type(error) and str(same) == str(error) else None
+        except Exception:
+            carried = None
+        return pickle.dumps((False, carried, f"{type(error).__qualname__}: {error}", text))
+
+
+def _unwrap(payload: bytes) -> object:
+    ok, value, *failure = pickle.loads(payload)
+    if ok:
+        return value
+    if value is not None:
+        raise value
+    raise WorkerError(f"{failure[0]}\n{failure[1]}")
+
+
 def _call_forked_fn(item: object) -> bytes:
     if _forked_fn is None:
         raise RuntimeError("no function was handed to this worker")
+    # A child that forks after the parent started torch's OpenMP team hangs in its first threaded op.
+    torch.set_num_threads(1)
     # Plain pickle bytes: the pool's own pickler would pass tensors through /dev/shm, which
     # Docker caps at 64 MB by default and which the caller holds for as long as it keeps them.
-    return pickle.dumps(_forked_fn(item))
+    return _outcome(lambda: _forked_fn(item))
 
 
-def map_forked(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *, device: str = "cpu") -> Iterator[_R]:
+def _stop_pool(pool: ProcessPoolExecutor, *, abort: bool) -> None:
+    """Shut a pool down; on ``abort`` cancel what is queued and terminate the workers that are still running."""
+    if not abort:
+        pool.shutdown(wait=True)
+        return
+    workers = list(getattr(pool, "_processes", {}).values())   # ponytail: private attribute; the public API cannot kill a running task
+    pool.shutdown(wait=False, cancel_futures=True)
+    for process in workers:
+        process.terminate()
+    for process in workers:
+        process.join(timeout=30)
+
+
+def map_forked(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *, device: str = "cpu") -> Generator[_R, None, None]:
     """``fn(item)`` for every item, in order; ``workers > 1`` runs them in forked processes.
 
     Fork, not spawn: ``fn`` reaches the workers by inheritance, never by pickling, so it may
     be a closure, and the notebook's export is not re-run in each worker. Items and results
     are pickled as plain bytes, never through shared memory. Workers inherit the caller's
-    torch settings. ``device="cuda"`` with ``workers > 1`` raises: once the parent has run any CPU
+    torch settings except the thread count, which is 1 (an inherited OpenMP team would hang a child
+    that used torch). A worker's exception re-raises here as itself, or as a ``WorkerError`` that keeps its
+    type name, message and traceback. ``device="cuda"`` with ``workers > 1`` raises: once the parent has run any CPU
     backward, the autograd engine has queried CUDA and a forked child cannot initialise it, and torch
-    does not report that, so CUDA workers are spawned by ``run_matrix`` instead (D-083).
+    does not report that, so CUDA workers are spawned by ``run_matrix`` instead (D-083). Closing the iterator,
+    or an error, terminates the workers.
     """
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
@@ -599,16 +665,26 @@ def map_forked(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *, dev
     global _forked_fn
     _forked_fn = cast(Callable[[object], object], fn)   # set before the workers fork, so they inherit it
     gc.freeze()   # the collector would otherwise write to, and so copy, every inherited object in every worker
+    pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("fork"))
+    finished = False
     try:
-        with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("fork")) as pool:
-            for payload in pool.map(_call_forked_fn, items):
-                yield cast(_R, pickle.loads(payload))
+        for payload in pool.map(_call_forked_fn, items):
+            yield cast(_R, _unwrap(payload))
+        finished = True
     finally:
+        _stop_pool(pool, abort=not finished)
         gc.unfreeze()
         _forked_fn = None
 
 
+# PYTHONHASHSEED is compared as set-or-unset only: when the parent leaves it unset, a spawned worker draws its own
+# hash secret (a forked one shares the parent's). No fit reads str-hash order (its sets hold ints), so this is
+# recorded here, not enforced.
 SPAWN_ENV = ("CUBLAS_WORKSPACE_CONFIG", "PYTORCH_NVML_BASED_CUDA_CHECK", "PYTHONHASHSEED")
+PARENT_WATCH_SECONDS = 1.0
+# One spawned task is one (horizon, fold, arm) group: up to 10 fits, about 1 s each on a GPU and 8 s on a CPU.
+# An hour is over 300x a GPU group and 40x a CPU one, so only a wedged fit reaches it.
+GROUP_TIMEOUT_SECONDS = 3600.0
 
 
 @dataclass(frozen=True)
@@ -660,31 +736,83 @@ def _spawn_reruns_main() -> bool:
     return getattr(main, "__file__", None) is not None
 
 
+_init_error: str | None = None
+
+
+def _exit_with_parent(parent_pid: int) -> None:
+    while True:
+        time.sleep(PARENT_WATCH_SECONDS)
+        if os.getppid() != parent_pid:   # the parent is gone and this process was re-parented
+            os._exit(1)
+
+
+def _start_spawned_worker(settings: _WorkerSettings, parent_pid: int) -> None:
+    """Pool initializer: die with the parent, then adopt its settings.
+
+    A refusal is kept and raised from the first task as ``WorkerSetupError``, because an initializer that raises
+    reaches the parent only as an anonymous ``BrokenProcessPool``. The watcher is a thread, so a worker stuck
+    inside a call that holds the GIL for good outlives its parent; the group timeout stops those.
+    """
+    global _init_error
+    threading.Thread(target=_exit_with_parent, args=(parent_pid,), daemon=True).start()
+    try:
+        _init_spawned_worker(settings)
+    except Exception as error:
+        _init_error = str(error)
+
+
 def _call_spawned(fn: Callable[[object], object], payload: bytes) -> bytes:
-    return pickle.dumps(fn(pickle.loads(payload)))
+    def run() -> object:
+        if _init_error is not None:
+            raise WorkerSetupError(_init_error)
+        return fn(pickle.loads(payload))
+
+    return _outcome(run)
 
 
-def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int) -> Iterator[_R]:
+def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
+                 group_timeout: float | None = GROUP_TIMEOUT_SECONDS,
+                 describe: Callable[[_T], str] | None = None) -> Generator[_R, None, None]:
     """``fn(item)`` for every item, in order, in ``workers`` spawned processes; ``fn`` must be top-level.
 
     Items are pickled as plain bytes in the parent and results as plain bytes in the worker, never
     through the pool's shared memory (D-076). At most ``2 * workers`` items are in flight, so a lazy
     ``items`` is built only as fast as the workers take it. Each worker starts with the caller's torch
-    settings (``_init_spawned_worker``).
+    settings (``_init_spawned_worker``) and exits if the parent dies. Waiting longer than ``group_timeout``
+    seconds for the next result raises ``RuntimeError``, as does a dead pool; both name the item
+    ``describe`` gives for the one being waited on. An error, or closing this iterator, cancels the queued
+    items and terminates the workers, so none outlives the call.
     """
     if _spawn_reruns_main():
         raise RuntimeError("spawned workers would re-run __main__ (a script run as `python file.py`); "
-                           "run it from a notebook kernel, `python -c` or `python -m` instead")
+                           "run it from a notebook kernel, `python -c` or `python -m pkg` instead")
     context = multiprocessing.get_context("spawn")
-    pending: deque[Future[bytes]] = deque()
-    with ProcessPoolExecutor(workers, mp_context=context, initializer=_init_spawned_worker,
-                             initargs=(_worker_settings(),)) as pool:
+    pending: deque[tuple[Future[bytes], _T]] = deque()
+    pool = ProcessPoolExecutor(workers, mp_context=context, initializer=_start_spawned_worker,
+                               initargs=(_worker_settings(), os.getpid()))
+
+    def head() -> _R:
+        future, item = pending.popleft()
+        label = describe(item) if describe is not None else "the next item"
+        try:
+            payload = future.result(timeout=group_timeout)
+        except TimeoutError as error:
+            raise RuntimeError(f"{label} did not finish within {group_timeout:g} s; the workers were stopped") from error
+        except BrokenProcessPool as error:
+            raise RuntimeError(f"a worker died while the parent waited for {label} (killed, or out of memory?)") from error
+        return cast(_R, _unwrap(payload))
+
+    finished = False
+    try:
         for item in items:
-            pending.append(pool.submit(_call_spawned, cast(Callable[[object], object], fn), pickle.dumps(item)))
+            pending.append((pool.submit(_call_spawned, cast(Callable[[object], object], fn), pickle.dumps(item)), item))
             if len(pending) == 2 * workers:
-                yield cast(_R, pickle.loads(pending.popleft().result()))
+                yield head()
         while pending:
-            yield cast(_R, pickle.loads(pending.popleft().result()))
+            yield head()
+        finished = True
+    finally:
+        _stop_pool(pool, abort=not finished)
 
 
 def _run_key(spec: RunSpec) -> RunKey:
@@ -703,6 +831,7 @@ def run_matrix(
     on_result: Callable[[FitResult], None] | None = None,
     workers: int = 1,
     device: str = "cpu",
+    group_timeout: float | None = GROUP_TIMEOUT_SECONDS,
     _start_method: str | None = None,
 ) -> tuple[FitResult, ...]:
     """Fit every spec in order; ``inputs_for((horizon, fold_id, arm))`` runs once per consecutive run of that key.
@@ -715,7 +844,9 @@ def run_matrix(
     ``device`` is passed to every fit; see ``fit_one``. CPU workers are forked (``map_forked``), and
     ``inputs_for`` runs in them. CUDA workers are spawned (D-083): ``inputs_for`` stays in the parent,
     which builds each group's inputs as the workers take them and prints the total time it spent
-    there. ``_start_method="spawn"`` takes that path on the CPU, for tests.
+    there. A spawned group that runs longer than ``group_timeout`` seconds (default ``GROUP_TIMEOUT_SECONDS``,
+    far above a real group) stops the run, and an error in ``on_result`` or ``inputs_for`` stops the workers
+    before it propagates. ``_start_method="spawn"`` takes that path on the CPU, for tests.
     """
     check_device(device)
     if type(workers) is not int or workers < 1:
@@ -736,14 +867,19 @@ def run_matrix(
             building[0] += time.perf_counter() - started
             yield group, inputs, device
 
-    batches = _map_spawned(_fit_group_spawned, work(), workers) if spawn else map_forked(
-        fit_group, groups, workers, device=device)
+    def name(work_item: tuple[list[RunSpec], FoldInputs, str]) -> str:
+        spec = work_item[0][0]
+        return f"horizon {spec.horizon} fold {spec.fold_id} arm {spec.arm}"
+
+    batches = _map_spawned(_fit_group_spawned, work(), workers, group_timeout=group_timeout, describe=name) if spawn \
+        else map_forked(fit_group, groups, workers, device=device)
     results: list[FitResult] = []
-    for batch in batches:
-        for result in batch:
-            if on_result is not None:
-                on_result(result)
-            results.append(result)
+    with closing(batches):   # an error below must stop the workers now, not when a kept traceback lets go of this frame
+        for batch in batches:
+            for result in batch:
+                if on_result is not None:
+                    on_result(result)
+                results.append(result)
     if spawn:
         print(f"run_matrix inputs_for groups={len(groups)} seconds={building[0]:.1f}", flush=True)
     return tuple(results)

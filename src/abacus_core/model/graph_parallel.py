@@ -40,6 +40,8 @@ HEADROOM_BYTES = 4 * 2**30
 # fold's families 56 MiB, one E-LEAK fold 86 MiB. 256 MiB is 1.5x the largest. Private growth, not
 # RSS, which counts the pages a worker shares with the parent.
 GRAPH_TASK_PEAK_BYTES = 256 * 2**20
+# ponytail: an estimate, not a measurement (no GPU here to measure a CUDA context); measure on the box and replace.
+FIT_WORKER_BYTES = 2 * 2**30
 THREAD_ENV = ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS")
 TABLE_COLUMNS = (
     "fold_id", "h", "cause", "effect", "status", "n_obs", "df_resid", "reference",
@@ -91,6 +93,31 @@ def _available_bytes(meminfo: str, cgroup_dir: str) -> int | None:
     return min(found) if found else None
 
 
+def _positive_int_env(env: Mapping[str, str], name: str) -> int | None:
+    raw = env.get(name)
+    if raw is None:
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+    return value
+
+
+def _cap_by_ram(wanted: int, per_worker: int, label: str, meminfo: str, cgroup_dir: str) -> int:
+    """``wanted``, or fewer workers if the available memory (less headroom) cannot hold them; never below 1."""
+    available = _available_bytes(meminfo, cgroup_dir)
+    if available is None:
+        return wanted
+    capped = max(1, (available - HEADROOM_BYTES) // per_worker)
+    if capped < wanted:
+        print(f"{label} capped {wanted}->{capped} by RAM")
+        return capped
+    return wanted
+
+
 def graph_workers(environ: Mapping[str, str] | None = None, meminfo: str = "/proc/meminfo",
                   cgroup_dir: str = CGROUP_DIR) -> int:
     """Worker count: ``ABACUS_GRAPH_WORKERS`` or usable CPUs - 1, capped by memory, never below 1.
@@ -98,24 +125,20 @@ def graph_workers(environ: Mapping[str, str] | None = None, meminfo: str = "/pro
     A positive integer in the environment, else ``ValueError``. The cap is printed, never silent.
     """
     env = os.environ if environ is None else environ
-    raw = env.get("ABACUS_GRAPH_WORKERS")
-    if raw is None:
-        wanted = max(1, usable_cpus(cgroup_dir) - 1)
-    else:
-        try:
-            wanted = int(raw)
-        except ValueError:
-            wanted = 0
-        if wanted < 1:
-            raise ValueError(f"ABACUS_GRAPH_WORKERS must be a positive integer, got {raw!r}")
-    available = _available_bytes(meminfo, cgroup_dir)
-    if available is None:
-        return wanted
-    capped = max(1, (available - HEADROOM_BYTES) // GRAPH_TASK_PEAK_BYTES)
-    if capped < wanted:
-        print(f"graph_workers capped {wanted}->{capped} by RAM")
-        return capped
-    return wanted
+    wanted = _positive_int_env(env, "ABACUS_GRAPH_WORKERS") or max(1, usable_cpus(cgroup_dir) - 1)
+    return _cap_by_ram(wanted, GRAPH_TASK_PEAK_BYTES, "graph_workers", meminfo, cgroup_dir)
+
+
+def fit_workers(environ: Mapping[str, str] | None = None, meminfo: str = "/proc/meminfo",
+                cgroup_dir: str = CGROUP_DIR) -> int:
+    """6a.EXE fit workers: ``ABACUS_6A_WORKERS`` or min(6, usable CPUs), capped by memory, never below 1.
+
+    Each fit worker holds its own torch (about 270 MiB on a CPU) and, for a spawned CUDA worker, a CUDA
+    context, plus the inputs of the groups in flight. The cap is printed, never silent.
+    """
+    env = os.environ if environ is None else environ
+    wanted = _positive_int_env(env, "ABACUS_6A_WORKERS") or min(6, usable_cpus(cgroup_dir))
+    return _cap_by_ram(wanted, FIT_WORKER_BYTES, "fit_workers", meminfo, cgroup_dir)
 
 
 def assert_single_thread() -> None:

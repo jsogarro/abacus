@@ -110,6 +110,37 @@ class WorkerCountTests(unittest.TestCase):
             meminfo = write(directory, "meminfo", "MemAvailable: 1024 kB\n")
             self.assertEqual(self.workers({"ABACUS_GRAPH_WORKERS": "8"}, str(meminfo))[0], 1)
 
+    def fit_workers(self, environ=None, meminfo=None, cgroup=None):
+        with tempfile.TemporaryDirectory() as empty:
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                value = gp.fit_workers(
+                    environ or {}, meminfo or str(Path(empty) / "no-meminfo"), cgroup or str(Path(empty) / "no-cgroup"))
+        return value, out.getvalue()
+
+    def test_fit_workers_default_to_six_but_never_above_the_usable_cpus(self):
+        with mock.patch.object(gp.os, "sched_getaffinity", return_value=set(range(61)), create=True):
+            self.assertEqual(self.fit_workers()[0], 6)
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch.object(gp.os, "sched_getaffinity", return_value=set(range(8)), create=True):
+            write(directory, "cpu.max", "200000 100000\n")                       # a container limited to 2 CPUs
+            self.assertEqual(self.fit_workers(cgroup=directory)[0], 2)
+
+    def test_fit_workers_read_abacus_6a_workers_and_refuse_a_bad_value(self):
+        self.assertEqual(self.fit_workers({"ABACUS_6A_WORKERS": "3"})[0], 3)
+        for bad in ("0", "-1", "x", ""):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "ABACUS_6A_WORKERS"):
+                self.fit_workers({"ABACUS_6A_WORKERS": bad})
+
+    def test_fit_workers_are_capped_by_ram_at_a_fit_workers_own_budget_and_say_so(self):
+        with tempfile.TemporaryDirectory() as directory:
+            meminfo = write(directory, "meminfo", f"MemAvailable: {10 * 2**20} kB\n")
+            expected = (10 * 2**30 - gp.HEADROOM_BYTES) // gp.FIT_WORKER_BYTES
+            self.assertGreater(gp.FIT_WORKER_BYTES, gp.GRAPH_TASK_PEAK_BYTES)
+            value, text = self.fit_workers({"ABACUS_6A_WORKERS": "100"}, str(meminfo))
+            self.assertEqual(value, expected)
+            self.assertIn(f"fit_workers capped 100->{expected} by RAM", text)
+
     def test_pass2_plan_runs_the_folds_reversed_at_a_different_worker_count(self):
         self.assertEqual(gp.pass2_plan(5, 60), ([4, 3, 2, 1, 0], 30))
         for workers in (2, 3, 9, 60):
@@ -630,6 +661,15 @@ class NotebookCellTests(unittest.TestCase):
         for needle in ('print("FIXEDB_DIGEST", FIXEDB_DIGEST)', 'print("TABLES_DIGEST", TABLES_DIGEST)',
                        'print("environment_record", json.dumps(environment_record(), sort_keys=True))'):
             self.assertIn(needle, cell)
+
+    def test_the_6a_exe_cell_sizes_its_workers_by_ram_and_restores_its_pins_even_on_failure(self):   # #215 review
+        cell = cell_source("# 6a.EXE-run")
+        self.assertIn("T6A_WORKERS = fit_workers()", cell)
+        run = cell.index("run_matrix(t6a_full_specs")
+        self.assertLess(cell.index("try:", cell.index("torch.set_num_threads(1)")), run)
+        restore = cell.index("torch.use_deterministic_algorithms(t6a_deterministic)")
+        self.assertLess(cell.rindex("finally:", 0, restore), restore)
+        self.assertGreater(cell.rindex("finally:", 0, restore), run)
 
     def test_the_heavy_run_forks_two_workers(self):
         text = (Path(__file__).resolve().parents[1] / "heavy" / "test_notebook_full_run.py").read_text()

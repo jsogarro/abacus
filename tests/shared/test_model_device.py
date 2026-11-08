@@ -11,6 +11,7 @@ import pickle
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
@@ -234,6 +235,189 @@ class SpawnedWorkerTests(unittest.TestCase):
         self.assertEqual(walkforward._worker_settings(), settings)
 
 
+_POOL_SCRIPT = """
+import json, multiprocessing, os, sys, time, torch
+sys.path[:0] = json.loads(sys.argv[1])
+import _spawn_probe as probe
+from abacus_core.model import walkforward
+"""
+
+
+def run_pool_script(body: str, *, env: dict[str, str] | None = None, timeout: float = 240) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([sys.executable, "-c", _POOL_SCRIPT + body, json.dumps(sys.path)], capture_output=True, text=True,
+                          check=False, timeout=timeout, env={**os.environ, **(env or {})})
+
+
+def alive(pid: int) -> bool:
+    """Running, not exited: an orphan re-parented to an init that never reaps stays a zombie, which is dead."""
+    try:
+        os.kill(pid, 0)
+        state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return state != "Z"
+
+
+def wait_dead(pids: list[int], seconds: float) -> list[int]:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and any(alive(p) for p in pids):
+        time.sleep(0.2)
+    return [p for p in pids if alive(p)]
+
+
+class SpawnPoolTests(unittest.TestCase):
+    """What a spawned pool is, and how it ends (#215 review: H1, H2, H3, M1, M2, M3)."""
+
+    def test_workers_are_spawned_processes_that_carry_the_parents_thread_count(self):   # H3: fork reports "fork"
+        done = run_pool_script("""
+torch.set_num_threads(3)
+rows = list(walkforward._map_spawned(probe.where, [0, 1, 2, 3], 2))
+print(json.dumps({"parent": os.getpid(), "rows": rows}))
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual({row[0] for row in out["rows"]}, {"spawn"})
+        self.assertTrue(all(row[1] != out["parent"] for row in out["rows"]))
+        self.assertEqual({row[2] for row in out["rows"]}, {3})                      # M4: set_num_threads in the initializer
+
+    def test_an_error_in_the_head_group_stops_the_pool_without_waiting_for_the_rest(self):   # H1
+        with tempfile.TemporaryDirectory() as log:
+            started = time.monotonic()
+            done = run_pool_script("""
+try:
+    list(walkforward._map_spawned(probe.hold, [0, 1, 2, 3], 2))
+except RuntimeError as error:
+    print("raised", error)
+""", env={"SPAWN_PROBE_LOG": log, "SPAWN_PROBE_SLEEP": "40"})
+            elapsed = time.monotonic() - started
+            self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+            self.assertIn("raised the head fails", done.stdout)
+            self.assertLess(elapsed, 30, "the parent waited for the other in-flight groups")
+            pids = [int(p.stem) for p in Path(log).glob("*.pid")]
+            self.assertTrue(pids)
+            self.assertEqual(wait_dead(pids, 10), [])
+
+    def test_closing_the_result_iterator_stops_the_workers(self):                   # H1: generator.close()
+        with tempfile.TemporaryDirectory() as log:
+            done = run_pool_script("""
+batches = walkforward._map_spawned(probe.where_then_hold, [0, 1, 2, 3], 2)
+next(batches)
+started = time.monotonic()
+batches.close()
+print("closed in", time.monotonic() - started)
+""", env={"SPAWN_PROBE_LOG": log, "SPAWN_PROBE_SLEEP": "40"})
+            self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+            self.assertLess(float(done.stdout.split("closed in")[1]), 20, "close waited for the in-flight groups")
+            self.assertEqual(wait_dead([int(p.stem) for p in Path(log).glob("*.pid")], 10), [])
+
+    def test_a_consumer_that_raises_leaves_no_worker_alive_even_while_the_traceback_is_kept(self):   # H1
+        done = run_pool_script("""
+from test_model_walkforward import inputs, spec
+torch.use_deterministic_algorithms(True)
+torch.set_num_threads(1)
+def boom(result):
+    raise OSError("disk full")
+kept = None
+try:
+    walkforward.run_matrix([spec(epochs=1), spec(seed=1, fold_id=1, epochs=1), spec(seed=2, fold_id=2, epochs=1)],
+                           lambda key: inputs(key[0], key[1]), workers=2, on_result=boom, _start_method="spawn")
+except OSError as error:
+    kept = error                                       # the traceback holds run_matrix's frame
+deadline = time.monotonic() + 10
+while multiprocessing.active_children() and time.monotonic() < deadline:
+    time.sleep(0.2)
+print(json.dumps(len(multiprocessing.active_children())))
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        self.assertEqual(json.loads(done.stdout.strip().splitlines()[-1]), 0)
+
+    def test_workers_die_when_the_parent_is_killed(self):                           # H2
+        with tempfile.TemporaryDirectory() as log:
+            run_pool_script("""
+import signal, threading
+def consume():
+    list(walkforward._map_spawned(probe.where_then_hold, [1, 2, 3, 4], 2))
+threading.Thread(target=consume, daemon=True).start()
+while len(list(__import__("pathlib").Path(os.environ["SPAWN_PROBE_LOG"]).glob("*.pid"))) < 2:
+    time.sleep(0.2)
+os.kill(os.getpid(), signal.SIGKILL)
+""", env={"SPAWN_PROBE_LOG": log, "SPAWN_PROBE_SLEEP": "120"})
+            pids = [int(p.stem) for p in Path(log).glob("*.pid")]
+            self.assertGreaterEqual(len(pids), 2)
+            self.assertEqual(wait_dead(pids, 30), [], "orphaned workers outlived the parent")
+
+    def test_a_group_over_its_timeout_stops_the_pool_and_names_the_group(self):    # H2
+        with tempfile.TemporaryDirectory() as log:
+            done = run_pool_script("""
+try:
+    list(walkforward._map_spawned(probe.where_then_hold, [1, 2], 2, group_timeout=4, describe=lambda item: f"group {item}"))
+except RuntimeError as error:
+    print("raised", error)
+""", env={"SPAWN_PROBE_LOG": log, "SPAWN_PROBE_SLEEP": "120"})
+            self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+            self.assertRegex(done.stdout, r"raised group 1 .*within 4 s")
+            self.assertEqual(wait_dead([int(p.stem) for p in Path(log).glob("*.pid")], 10), [])
+
+    def test_a_killed_worker_names_the_group_the_parent_was_waiting_for(self):     # L5
+        done = run_pool_script("""
+try:
+    list(walkforward._map_spawned(probe.die, [7, 8], 2, describe=lambda item: f"group {item}"))
+except RuntimeError as error:
+    print("raised", error)
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        self.assertRegex(done.stdout, r"raised .*group 7")
+
+    def test_the_default_group_timeout_is_far_above_a_real_fit(self):              # H2: about 1 s on a GPU, 8 s on a CPU
+        self.assertGreaterEqual(walkforward.GROUP_TIMEOUT_SECONDS, 600)
+
+    def test_a_worker_exception_arrives_as_itself_or_as_a_faithful_wrapper(self):  # M1
+        done = run_pool_script("""
+rows = {}
+for name, runner in (("spawn", lambda: list(walkforward._map_spawned(probe.raise_for, [item, 99], 2))),
+                     ("fork", lambda: list(walkforward.map_forked(probe.raise_for, [item, 99], 2)))):
+    for item in (0, 1, 2):
+        try:
+            runner()
+        except Exception as error:
+            rows[f"{name}{item}"] = [type(error).__name__, str(error)]
+print(json.dumps(rows))
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        rows = json.loads(done.stdout.strip().splitlines()[-1])
+        for name in ("spawn", "fork"):
+            self.assertEqual(rows[f"{name}0"][0], "WorkerError")
+            self.assertIn("TwoArgError: snapshot CSV (master)", rows[f"{name}0"][1])
+            self.assertEqual(rows[f"{name}1"][0], "WorkerError")
+            self.assertIn("PrefixedError: delivery: late", rows[f"{name}1"][1])
+            self.assertNotIn("delivery: delivery", rows[f"{name}1"][1])
+            self.assertEqual(rows[f"{name}2"], ["ValueError", "plain"])              # an ordinary exception is itself
+
+    def test_a_spawn_initializer_failure_is_a_setup_error_not_a_dead_pool(self):    # M2
+        done = run_pool_script("""
+import dataclasses
+real = walkforward._worker_settings
+walkforward._worker_settings = lambda: dataclasses.replace(real(), env={**real().env, "PYTHONHASHSEED": "zzz"})
+try:
+    list(walkforward._map_spawned(probe.where, [0, 1], 2))
+except Exception as error:
+    print("raised", type(error).__name__, error)
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        self.assertRegex(done.stdout, r"raised WorkerSetupError .*PYTHONHASHSEED")
+
+    def test_a_forked_child_may_use_torch_after_the_parent_ran_a_threaded_op(self):   # M3: it used to hang
+        done = run_pool_script("""
+torch.set_num_threads(4)
+torch.ones(300, 300) @ torch.ones(300, 300)             # starts the OpenMP team in the parent
+print(json.dumps(list(walkforward.map_forked(lambda i: float((torch.ones(300, 300) @ torch.ones(300, 300)).sum()) + i, [0, 1], 2))))
+""", timeout=90)
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        self.assertEqual(json.loads(done.stdout.strip().splitlines()[-1]), [27000000.0, 27000001.0])
+
+
 class PreflightTests(unittest.TestCase):
     def test_cpu_runs_nothing(self):
         with mock.patch.object(walkforward, "_map_spawned") as spawned:
@@ -255,9 +439,31 @@ class PreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "wrong sum"):
                 cuda_preflight("cuda")
 
+    def test_a_worker_that_could_not_start_is_not_blamed_on_the_gpu(self):          # M2
+        with mock.patch.object(walkforward, "_map_spawned", side_effect=walkforward.WorkerSetupError("PYTHONHASHSEED differs")):
+            with self.assertRaisesRegex(RuntimeError, "could not start.*PYTHONHASHSEED differs") as raised:
+                cuda_preflight("cuda")
+        self.assertNotIn("CUDA kernel", str(raised.exception))
+
     def test_an_unknown_device_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "device"):
             cuda_preflight("tpu")
+
+
+class DriverVersionTests(unittest.TestCase):
+    def test_nvml_is_read_first_then_nvidia_smi_and_never_a_guess(self):            # the null driver in device_class
+        nvml = mock.Mock()
+        nvml.nvmlSystemGetDriverVersion.return_value = b"580.1"
+        with mock.patch.object(walkforward.importlib, "import_module", return_value=nvml):
+            self.assertEqual(walkforward._driver_version(), "580.1")
+        smi = subprocess.CompletedProcess([], 0, stdout="580.178.04\n", stderr="")
+        with mock.patch.object(walkforward.importlib, "import_module", side_effect=ImportError), \
+                mock.patch.object(walkforward.subprocess, "run", return_value=smi) as run:
+            self.assertEqual(walkforward._driver_version(), "580.178.04")
+        self.assertIn("nvidia-smi", run.call_args.args[0][0])
+        with mock.patch.object(walkforward.importlib, "import_module", side_effect=ImportError), \
+                mock.patch.object(walkforward.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertIsNone(walkforward._driver_version())
 
 
 class CudaDeterminismTests(unittest.TestCase):

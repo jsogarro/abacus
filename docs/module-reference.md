@@ -2660,13 +2660,14 @@ either is missing or when determinism is set to `warn_only`.
 - `cuda_preflight(device) -> None`: for `"cuda"`, runs one real kernel
   (`torch.ones(2, device="cuda").sum()`) in two spawned workers (the
   top-level `_cuda_probe`, D-083), before any other stage, and raises `RuntimeError` naming the
-  worker failure or a wrong sum; a no-op for `"cpu"`. `is_initialized` sees
+  worker failure or a wrong sum (a worker that could not start, a `WorkerSetupError`, is
+  reported as a failed start, not as a failed kernel); a no-op for `"cpu"`. `is_initialized` sees
   only torch's own lazy init and `require_cuda_ready` shows only that NVML
   counts a GPU, so neither shows that a worker can run a kernel.
 - `device_class(device) -> dict[str, str | None]`: what a fit ran on, recorded
   with every fit and never hashed. CPU gives `device` and `torch`; CUDA adds
   `gpu_name`, `cuda` (`torch.version.cuda`) and `driver` (NVML through
-  `pynvml` when importable, else `None`). A CUDA class initialises CUDA in the
+  `pynvml` when importable, else `nvidia-smi`, else `None`). A CUDA class initialises CUDA in the
   calling process, so `fit_one` takes it in its own worker.
 - `device_timing(results, device, *, wall_seconds) -> dict`: the device fields
   of a timing record. It raises `RuntimeError` unless every result ran on
@@ -2768,7 +2769,8 @@ either is missing or when determinism is set to `warn_only`.
   that the model and head parameters are on the GPU, synchronises before it
   stops the clock and raises `RuntimeError` unless the peak allocation
   (`max_memory_allocated`) is positive (D-080).
-- `run_matrix(specs, inputs_for, *, on_result=None, workers=1, device="cpu") ->
+- `run_matrix(specs, inputs_for, *, on_result=None, workers=1, device="cpu",
+  group_timeout=GROUP_TIMEOUT_SECONDS) ->
   tuple[FitResult, ...]`: fits every spec in order, calling
   `inputs_for((horizon, fold_id, arm))` once per consecutive run of that key
   and `on_result` after each fit. Each such group is fitted on one inputs
@@ -2788,14 +2790,25 @@ either is missing or when determinism is set to `warn_only`.
   from the parent's. The spawn path raises `RuntimeError` before starting any
   worker when `__main__` is a script spawn would re-run in every worker
   (`python file.py`, as `verify-local.sh` runs the export); a kernel,
-  `python -c` and `python -m` are accepted. A `_start_method="spawn"` keyword
-  takes the spawn path on the CPU, for tests.
+  `python -c` and `python -m pkg` (a package's `__main__`) are accepted; `python -m some_module`
+  is refused like a script. A spawned group that runs over `group_timeout` seconds
+  (`GROUP_TIMEOUT_SECONDS`, 3600: a group is about 10 s on a GPU and 80 s on a CPU) stops the
+  run with a `RuntimeError` naming the horizon, fold and arm, as does a dead pool. An error, a
+  failing `on_result` or `inputs_for`, or closing the iterator cancels the queued groups and
+  terminates the workers; a worker also exits when its parent dies. A worker's exception
+  re-raises as itself, or as a `WorkerError` with its type name, message and traceback when it
+  cannot round-trip through pickle. A `_start_method="spawn"` keyword takes the spawn path on
+  the CPU, for tests.
+- `WorkerError(RuntimeError)`: a worker's exception that could not be re-raised as itself.
+  `WorkerSetupError(RuntimeError)`: a spawned worker whose settings differ from the parent's.
 - `map_forked(fn, items, workers, *, device="cpu") -> Iterator`: `fn(item)` for every item,
   in order; with `workers > 1` in a fork-context process pool, so `fn` may be
   a closure and reaches the workers by inheritance rather than by pickling,
   and the notebook export is not re-run in each worker. Items and results are
   pickled as plain bytes, never through `/dev/shm` (64 MB under Docker by
-  default). Workers inherit the caller's torch settings. It freezes the
+  default). Workers inherit the caller's torch settings except the thread count, which is 1 (a
+  child that inherited a started OpenMP team would hang in its first threaded op). Exceptions
+  arrive as in `run_matrix`; an error or closing the iterator terminates the workers. It freezes the
   garbage collector while the pool runs so the workers do not copy every
   inherited object, and raises `ValueError` unless `workers` is a positive
   integer and `device` is in `DEVICES`. With `device="cuda"` and `workers > 1`
@@ -2831,6 +2844,10 @@ mypy and docs gates cover it, and the notebook's import guard admits it by name.
   (4 GiB), over `GRAPH_TASK_PEAK_BYTES` (private growth of one worker, not RSS). A
   cap is printed (`graph_workers capped N->M by RAM`), never silent; the result is
   never below 1. An unreadable `/proc/meminfo` means no cap.
+- `fit_workers(environ=None, meminfo="/proc/meminfo", cgroup_dir=...) -> int`: the 6a.EXE
+  worker count. `ABACUS_6A_WORKERS` (a positive integer, else `ValueError`), default
+  `min(6, usable_cpus())`, capped by memory as `graph_workers` is, at `FIT_WORKER_BYTES` (2 GiB,
+  an estimate) a worker; the cap is printed (`fit_workers capped N->M by RAM`).
 - `assert_single_thread() -> None`: raises `AssertionError` unless every
   `threadpool_info()` pool reports one thread (G1).
 - `parallel_map(fn, items, workers) -> list`: `fn` over `items` in input order,

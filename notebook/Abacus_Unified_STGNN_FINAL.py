@@ -5109,7 +5109,7 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # run specs at `ABACUS_6A_APPROVED_SELECTION`; the candidate matrix alone is not approval, and
 # an empty, duplicated, out-of-matrix or seed-incomplete selection
 # raises before any fit, and any other period raises. It fits every selected (case, horizon, fold, seed) on Arm 1 in
-# `ABACUS_6A_WORKERS` worker processes (default: 6, the fastest on an M1 Pro), one thread each, so the forecasts
+# `ABACUS_6A_WORKERS` worker processes (default: 6, the fastest on an M1 Pro, fewer when the CPU limit or the available RAM allows fewer; the cap is printed), one thread each, so the forecasts
 # are bit-identical to a serial run (PR-19.6). The as-of frames depend on the origin only, so
 # only the selected folds' are built, each once, in parallel, and shared. Every fit has the joint
 # heads attached and forecasts the fold's retained test positions. It prints wall time
@@ -5128,8 +5128,10 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # 6a.EXE-run: the selected base matrix (#83), in parallel and timed; only with ABACUS_6A_FULL=1.
 import json
 import os
+import pickle
 import time
 
+from abacus_core.model.graph_parallel import fit_workers
 from abacus_core.model.run_specs import RunSpec
 from abacus_core.model.walkforward import (
     build_joint_fold_inputs_from_histories, cuda_determinism, cuda_preflight, device_timing, ensemble, map_forked,
@@ -5137,7 +5139,7 @@ from abacus_core.model.walkforward import (
 )
 
 if os.environ.get("ABACUS_6A_FULL") == "1":
-    T6A_WORKERS = int(os.environ.get("ABACUS_6A_WORKERS", str(min(6, os.cpu_count() or 1))))
+    T6A_WORKERS = fit_workers()
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
     T6A_DEVICE = os.environ.get("ABACUS_6A_DEVICE", "cpu")
     with cuda_determinism(T6A_DEVICE):                                # an unknown or unavailable device fails before any work
@@ -5188,6 +5190,10 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG, arm=arm,
         )
 
+    if "ABACUS_6A_FOLD_DUMP" in os.environ:                          # one real fold for tests/gpu's CPU-vs-CUDA check (DU-008)
+        t6a_first = t6a_full_specs[0]
+        Path(os.environ["ABACUS_6A_FOLD_DUMP"]).write_bytes(
+            pickle.dumps((t6a_first, t6a_inputs_for((t6a_first.horizon, t6a_first.fold_id, t6a_first.arm)))))
     t6a_deterministic, t6a_threads = torch.are_deterministic_algorithms_enabled(), torch.get_num_threads()
     torch.use_deterministic_algorithms(True)
     torch.set_num_threads(1)
@@ -5200,11 +5206,13 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                   round(time.perf_counter() - t6a_clock["frames"]), "s since the frames; mean fit",
                   round(float(np.mean(t6a_done)), 2), "s", flush=True)
 
-    with cuda_determinism(T6A_DEVICE):                                # cuBLAS, TF32 and cuDNN settings, set before the workers start
-        t6a_full = run_matrix(t6a_full_specs, t6a_inputs_for, on_result=t6a_progress, workers=T6A_WORKERS,
-                              device=T6A_DEVICE)
-    torch.use_deterministic_algorithms(t6a_deterministic)
-    torch.set_num_threads(t6a_threads)
+    try:
+        with cuda_determinism(T6A_DEVICE):                            # cuBLAS, TF32 and cuDNN settings, set before the workers start
+            t6a_full = run_matrix(t6a_full_specs, t6a_inputs_for, on_result=t6a_progress, workers=T6A_WORKERS,
+                                  device=T6A_DEVICE)
+    finally:                                                          # a failed run must not leave the kernel pinned
+        torch.use_deterministic_algorithms(t6a_deterministic)
+        torch.set_num_threads(t6a_threads)
     t6a_clock["fits"] = time.perf_counter()
     t6a_full_ensemble = ensemble(t6a_full)
     assert len(t6a_full) == len(t6a_full_specs)

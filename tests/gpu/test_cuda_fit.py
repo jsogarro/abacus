@@ -9,6 +9,7 @@ import dataclasses
 import functools
 import json
 import os
+import pickle
 import subprocess
 import sys
 import unittest
@@ -162,6 +163,18 @@ class CudaFitTests(unittest.TestCase):
         gaps = [abs(a.value - b.value) for a, b in zip(on_cpu.forecasts, on_gpu.forecasts)]
         self.assertEqual(len(gaps), len(on_cpu.forecasts))
         self.assertLessEqual(max(gaps), bound, f"max |dforecast| {max(gaps):.3g} against bound {bound:.3g}")
+
+    @unittest.skipUnless(os.environ.get("ABACUS_REAL_FOLD"), "set ABACUS_REAL_FOLD to a file written by the 6a.EXE cell (ABACUS_6A_FOLD_DUMP)")
+    def test_cpu_and_cuda_agree_within_the_bound_on_a_real_fold_without_dropout(self):
+        """DU-008 (b) on the first fold the 6a.EXE cell fits, with the real inputs and the real spec, dropout set to 0."""
+        run, data = pickle.loads(Path(os.environ["ABACUS_REAL_FOLD"]).read_bytes())   # a file this repo's own cell wrote
+        run = dataclasses.replace(run, dropout=0.0)
+        on_cpu, on_gpu = fit_one(run, data), fit_one(run, data, device="cuda")
+        bound = CPU_CUDA_BOUND * float(data.scale.scale[0])
+        gaps = [abs(a.value - b.value) for a, b in zip(on_cpu.forecasts, on_gpu.forecasts)]
+        self.assertEqual(len(gaps), len(on_cpu.forecasts))
+        self.assertGreater(len(gaps), 0)
+        self.assertLessEqual(max(gaps), bound, f"max |dforecast| {max(gaps):.3g} against bound {bound:.3g} (ratio {max(gaps) / bound:.3g})")
 
     def test_a_parent_that_has_used_cuda_still_runs_spawned_cuda_workers(self):   # D-083: spawn, never fork
         fit_one(spec(epochs=1), inputs(), device="cuda")             # initialises CUDA here

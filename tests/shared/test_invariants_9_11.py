@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -226,6 +228,7 @@ class WiringTests(unittest.TestCase):
         nodes: list[str] | None = None,
         source: str | None = None,
         workers: int = 1,
+        pid_log: Path | None = None,
     ) -> dict[str, object]:
         """Execute the cell. ``observed(origin_stamp, exceptions)`` is what the stand-in lag assertion returns."""
         node_set = self.frozen["node_set"]
@@ -241,6 +244,9 @@ class WiringTests(unittest.TestCase):
                           exceptions: dict[tuple[str, str], tuple[str, str]]) -> frozenset[tuple[str, str]]:
             stamp = origin.strftime("%Y-%m-%d")
             seen_lags.append(lags)
+            if pid_log is not None:
+                with pid_log.open("a") as handle:
+                    handle.write(f"{os.getpid()}\n")
             if observed is not None:
                 return observed(stamp, exceptions)  # type: ignore[operator, no-any-return]
             return frozenset(key for key in exceptions if key[1] == stamp)
@@ -280,6 +286,16 @@ class WiringTests(unittest.TestCase):
         forked = self.run_cell(workers=2)["inv911_used"]
         self.assertEqual(forked, serial)
         self.assertEqual(len(forked), 106)  # type: ignore[arg-type]
+
+    def test_workers_above_one_run_the_check_in_other_processes(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            for workers, expected_here in ((1, True), (2, False)):
+                with self.subTest(workers=workers):
+                    log = Path(folder) / f"pids-{workers}"
+                    self.run_cell(workers=workers, pid_log=log)
+                    pids = {int(line) for line in log.read_text().split()}
+                    self.assertEqual(os.getpid() in pids, expected_here)
+                    self.assertTrue(pids)
 
     def test_an_incomplete_exception_set_is_rejected_by_forked_workers(self) -> None:
         dropped = self.frozen["invariant9"]["exceptions"][0]
