@@ -373,6 +373,30 @@ except RuntimeError as error:
     def test_the_default_group_timeout_is_far_above_a_real_fit(self):              # H2: about 1 s on a GPU, 8 s on a CPU
         self.assertGreaterEqual(walkforward.GROUP_TIMEOUT_SECONDS, 600)
 
+    def test_only_plain_bytes_cross_to_and_from_a_spawned_worker(self):             # D-076: no /dev/shm tensors, no fds
+        done = run_pool_script("""
+import pickle
+from concurrent.futures import ProcessPoolExecutor
+sent, received = [], []
+submit, unwrap = ProcessPoolExecutor.submit, walkforward._unwrap
+def spy_submit(self, fn, *args):
+    sent.append(type(args[-1]).__name__)             # (fn, payload): the item is the last argument
+    return submit(self, fn, *args)
+def spy_unwrap(payload):
+    received.append(type(payload).__name__)
+    return unwrap(payload)
+ProcessPoolExecutor.submit, walkforward._unwrap = spy_submit, spy_unwrap
+rows = list(walkforward._map_spawned(probe.where, [torch.ones(3), torch.ones(3)], 2))
+direct = walkforward._call_spawned(probe.where, pickle.dumps(0))
+print(json.dumps({"sent": sent, "received": received, "direct": type(direct).__name__, "n": len(rows)}))
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["sent"], ["bytes", "bytes"])            # the tensor items were pickled to bytes first
+        self.assertEqual(out["received"], ["bytes", "bytes"])
+        self.assertEqual(out["direct"], "bytes")
+        self.assertEqual(out["n"], 2)
+
     def test_a_worker_exception_arrives_as_itself_or_as_a_faithful_wrapper(self):  # M1
         done = run_pool_script("""
 rows = {}
