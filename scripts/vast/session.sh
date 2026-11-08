@@ -106,7 +106,7 @@ cleanup() {
     if (( status != 0 )) && [[ -n "$BILLING_INSTANCE" ]]; then
         cat >&2 <<NOTICE
 
-Instance $BILLING_INSTANCE is still billing. Rerun "scripts/vast/session.sh up" to resume, or end the charges:
+Instance $BILLING_INSTANCE may still be billing. Rerun "scripts/vast/session.sh up" to resume, or end the charges:
   scripts/vast/session.sh down                          stop it (disk kept, storage still billed)
   scripts/vast/session.sh down --destroy --no-outputs   destroy it and its disk
 NOTICE
@@ -345,8 +345,8 @@ up() {
     elif [[ -z "$INSTANCE_ID" ]]; then
         die "a create is unresolved ($state_status) with no instance id; run manage.py reconcile first"
     else
+        BILLING_INSTANCE="$INSTANCE_ID"  # before the restart: a failed or uncertain start may still bill
         resume_existing "$state_status"
-        BILLING_INSTANCE="$INSTANCE_ID"
     fi
     resolve_ssh "$INSTANCE_ID"
     wait_for_ssh
@@ -429,7 +429,11 @@ down() {
     print_costs
 }
 
+# bash skips the EXIT trap's $? for a signal death, so turn signals into exits that carry a status.
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 129' HUP
+trap 'exit 143' TERM
 
 case "${1:-}" in
     install) install_cli ;;

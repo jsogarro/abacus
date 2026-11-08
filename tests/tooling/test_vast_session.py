@@ -159,6 +159,7 @@ case "$1" in
   status) [[ -f "{fake}/status.json" ]] || {{ echo 'no reconciled private instance identity is available' >&2; exit 2; }}
           cat "{fake}/status.json" ;;
   create) echo '{{"action": "create", "instance_id": 123}}' ;;
+  start) [[ -f "{fake}/start_fails" ]] && {{ echo 'start failed' >&2; exit 1; }}; echo '{{"action": "start"}}' ;;
   *) echo '{{"action": "'"$1"'"}}' ;;
 esac""")
         stub(self.bin, "vastai", log + "\necho ssh://root@203.0.113.7:2222")
@@ -182,6 +183,7 @@ if [[ "$*" == *"python3 -"* ]]; then
   name="$(basename "$(echo "${@: -1}" | tr -d '"')")"
   exec python3 "%(f)s/summary.py" "%(f)s/remote/$name"
 fi
+if [[ "$*" == *" true" && -f "%(f)s/ssh_hang" ]]; then /bin/sleep 30; fi
 if [[ "$*" == *" true" && -s "%(f)s/ssh_fail" ]]; then
   n=$(cat "%(f)s/ssh_fail"); echo $((n-1)) > "%(f)s/ssh_fail"; [[ $n -gt 0 ]] && exit 255
 fi
@@ -376,9 +378,47 @@ class SessionUpTests(SessionLifecycleHarness):
         (self.fake / "ssh_fail").write_text("99", encoding="utf-8")
         result = self.session("up", "--yes")
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Instance 123 is still billing", result.stderr)
+        self.assertIn("Instance 123 may still be billing", result.stderr)
         self.assertIn("session.sh down", result.stderr)
         self.assertIn("--destroy --no-outputs", result.stderr)
+
+    def test_failed_restart_names_the_box(self) -> None:
+        self.write_state("stopped")
+        self.set_status("stopped")
+        (self.fake / "start_fails").touch()
+        result = self.session("up", "--yes", "--budget-reviewed")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Instance 123 may still be billing", result.stderr)
+
+    def test_failure_after_reusing_a_running_box_names_it(self) -> None:
+        self.write_state("ready")
+        (self.fake / "ssh_fail").write_text("99", encoding="utf-8")
+        result = self.session("up", "--yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Instance 123 may still be billing", result.stderr)
+
+    def test_signals_after_the_rent_still_name_the_billing_box(self) -> None:
+        import signal, time
+        (self.fake / "ssh_hang").touch()
+        for sig, code in ((signal.SIGTERM, 143), (signal.SIGINT, 130), (signal.SIGHUP, 129)):
+            with self.subTest(signal=sig.name):
+                self.log.write_text("", encoding="utf-8")
+                env = {
+                    "PATH": f"{self.bin}:{os.environ['PATH']}", "HOME": str(self.home),
+                    "ABACUS_VAST_MANAGE": str(self.bin / "manage"), "ABACUS_VAST_CONFIG": str(self.config),
+                    "ABACUS_VAST_OUTPUTS": str(self.outputs), "ABACUS_VAST_SSH_INTERVAL": "0",
+                    "ABACUS_VAST_SSH_ATTEMPTS": "3", "VASTAI_BIN": str(self.bin / "vastai"),
+                }
+                proc = subprocess.Popen(["bash", str(SESSION), "up", "--yes"], env=env, text=True,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                deadline = time.monotonic() + 20
+                while time.monotonic() < deadline and not any(" true" in c for c in self.called("ssh")):
+                    time.sleep(0.05)
+                self.assertTrue(any(" true" in c for c in self.called("ssh")), "never reached the SSH wait")
+                os.killpg(proc.pid, sig)
+                _, stderr = proc.communicate(timeout=20)
+                self.assertEqual(proc.returncode, code)
+                self.assertIn("Instance 123 may still be billing", stderr)
 
     def test_failure_before_any_rent_does_not_claim_a_billing_instance(self) -> None:
         result = self.session("up", "--yes", "--offer-id", "999")
