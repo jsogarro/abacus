@@ -56,6 +56,17 @@ class VastSetupTests(unittest.TestCase):
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("expected Ubuntu 22.04", rejected.stderr)
 
+    def test_version_comparison_treats_missing_parts_as_zero(self) -> None:
+        for actual, minimum, expected in (
+            ("570.26", "570.26", 0), ("570.26.0", "570.26", 0), ("570.26", "570.26.0", 0),
+            ("570.26.1", "570.26", 0), ("570.25.9", "570.26", 1), ("571.0", "570.26", 0),
+            ("570.9", "570.26", 1), ("1000.1", "999.99.99", 0), ("570", "570.26", 2),
+            ("570.26", "x.y", 2),
+        ):
+            with self.subTest(actual=actual, minimum=minimum):
+                result = run_shell('version_is_at_least "$1" "$2"', actual, minimum)
+                self.assertEqual(result.returncode, expected, result.stderr)
+
     def test_gpu_gate_checks_card_count_and_cuda_128_driver_floor(self) -> None:
         accepted = run_shell(
             'check_nvidia_inventory RTX_5090 1 570.26 "$1"',

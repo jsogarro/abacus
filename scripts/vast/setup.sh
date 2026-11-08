@@ -68,31 +68,14 @@ check_os_release_file() {
 version_is_at_least() {
     local actual="$1"
     local minimum="$2"
-    local actual_parts=()
-    local minimum_parts=()
-    local index=0
-    local actual_part=0
-    local minimum_part=0
 
     if [[ ! "$actual" =~ ^[0-9]+(\.[0-9]+){1,2}$ || ! "$minimum" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
         return 2
     fi
-
-    IFS='.' read -r -a actual_parts <<< "$actual"
-    IFS='.' read -r -a minimum_parts <<< "$minimum"
-    for index in 0 1 2; do
-        actual_part="${actual_parts[$index]:-0}"
-        minimum_part="${minimum_parts[$index]:-0}"
-        actual_part=$((10#$actual_part))
-        minimum_part=$((10#$minimum_part))
-        if (( actual_part > minimum_part )); then
-            return 0
-        fi
-        if (( actual_part < minimum_part )); then
-            return 1
-        fi
-    done
-    return 0
+    # A missing third part counts as 0, so 570.26 and 570.26.0 are equal.
+    [[ "$actual" == *.*.* ]] || actual+=.0
+    [[ "$minimum" == *.*.* ]] || minimum+=.0
+    [[ "$(printf '%s\n%s\n' "$minimum" "$actual" | sort -V | head -n 1)" == "$minimum" ]]
 }
 
 check_nvidia_inventory() {
