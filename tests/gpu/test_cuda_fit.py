@@ -163,18 +163,21 @@ class CudaFitTests(unittest.TestCase):
         self.assertEqual(len(gaps), len(on_cpu.forecasts))
         self.assertLessEqual(max(gaps), bound, f"max |dforecast| {max(gaps):.3g} against bound {bound:.3g}")
 
-    def test_the_parent_that_has_used_cuda_cannot_fork_cuda_workers(self):
+    def test_a_parent_that_has_used_cuda_still_runs_spawned_cuda_workers(self):   # D-083: spawn, never fork
         fit_one(spec(epochs=1), inputs(), device="cuda")             # initialises CUDA here
         self.assertTrue(torch.cuda.is_initialized())
-        with self.assertRaisesRegex(RuntimeError, "initialised CUDA"):
+        with self.assertRaisesRegex(RuntimeError, "run_matrix.*spawn"):
             list(map_forked(lambda x: x, [1, 2], 2, device="cuda"))
-        with self.assertRaisesRegex(RuntimeError, "initialised CUDA"):
-            run_matrix([spec(epochs=1), spec(seed=1, epochs=1)], lambda key: inputs(), workers=2, device="cuda")
+        specs = [spec(epochs=1), spec(seed=1, epochs=1), spec(fold_id=1, epochs=1)]
+        serial, spawned = (run_matrix(specs, lambda key: inputs(key[0], key[1]), workers=w, device="cuda") for w in (1, 2))
+        for a, b in zip(serial, spawned):
+            self.assertEqual((a.losses, [f.value for f in a.forecasts]), (b.losses, [f.value for f in b.forecasts]))
+            self.assertTrue(torch.equal(bits(a.h0), bits(b.h0)))
 
 
 @unittest.skipUnless(CUDA, "needs a CUDA device")
-class ForkedWorkerTests(unittest.TestCase):
-    """Each run is a fresh interpreter: the in-process tests above leave CUDA initialised, which forbids forking."""
+class SpawnedWorkerTests(unittest.TestCase):
+    """Each run is a fresh interpreter, so the parent's CUDA state is the run's own, not left by the tests above."""
 
     def run_workers(self, workers, shape="toy", *extra):
         done = subprocess.run(
@@ -183,16 +186,16 @@ class ForkedWorkerTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         return json.loads(done.stdout.strip().splitlines()[-1])
 
-    def test_two_forked_workers_equal_one_bit_for_bit_and_ran_on_the_gpu(self):
+    def test_two_spawned_workers_equal_one_bit_for_bit_and_ran_on_the_gpu(self):
         serial, parallel = self.run_workers(1)["fits"], self.run_workers(2)
         self.assertEqual(serial, parallel["fits"])
         self.assertTrue(all(row[4] == "cuda" and row[5] for row in parallel["fits"]))
 
-    def test_two_forked_workers_equal_one_bit_for_bit_at_the_run_shape(self):
+    def test_two_spawned_workers_equal_one_bit_for_bit_at_the_run_shape(self):
         serial, parallel = self.run_workers(1, "production")["fits"], self.run_workers(2, "production")["fits"]
         self.assertEqual(serial, parallel)
 
-    def test_the_kernel_preflight_runs_in_forked_workers_and_leaves_the_parent_uninitialised(self):
+    def test_the_kernel_preflight_runs_in_spawned_workers_and_leaves_the_parent_uninitialised(self):
         done = subprocess.run([sys.executable, "-c", _PREFLIGHT_SCRIPT], capture_output=True, text=True, check=False,
                               env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)})
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
@@ -203,7 +206,7 @@ class ForkedWorkerTests(unittest.TestCase):
         self.assertEqual(serial, parallel["fits"])
         self.assertTrue(all(row[4] == "cuda" for row in parallel["fits"]))
 
-    def test_the_parent_of_forked_workers_never_initialises_cuda(self):   # D-080: the NVML check and the fork guard
+    def test_the_parent_of_spawned_workers_never_initialises_cuda(self):   # D-080: the NVML check
         self.assertFalse(self.run_workers(2)["parent_initialised_cuda"])
 
 

@@ -24,10 +24,11 @@ import math
 import multiprocessing
 import os
 import pickle
+import sys
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import NamedTuple, TypeVar, cast
@@ -107,8 +108,12 @@ def require_cuda_ready() -> None:
         raise RuntimeError("cudnn.benchmark must be off; autotuning picks kernels by timing")
 
 
+def _cuda_probe(_: int) -> float:
+    return float(torch.ones(2, device="cuda").sum())
+
+
 def cuda_preflight(device: str) -> None:
-    """Run one real CUDA kernel in two forked workers, so an unusable GPU fails before any work (D-080).
+    """Run one real CUDA kernel in two spawned workers, so an unusable GPU fails before any work (D-080, D-083).
 
     ``torch.cuda.is_initialized`` is true only after torch's own lazy init, so it misses a context that
     ``cuInit`` created behind it (an NVML fallback, an earlier ``device_count`` call), and ``require_cuda_ready``
@@ -120,23 +125,21 @@ def cuda_preflight(device: str) -> None:
     if device == "cpu":
         return
 
-    def probe(_: int) -> float:
-        return float(torch.ones(2, device="cuda").sum())
-
     try:
-        sums = list(map_forked(probe, [0, 1], 2, device="cuda"))
+        sums = list(_map_spawned(_cuda_probe, [0, 1], 2))
     except Exception as error:
-        raise RuntimeError(f"a forked worker could not run a CUDA kernel: {error}") from error
+        raise RuntimeError(f"a spawned worker could not run a CUDA kernel: {error}") from error
     if sums != [2.0, 2.0]:
-        raise RuntimeError(f"a forked CUDA worker computed the wrong sum: {sums}")
+        raise RuntimeError(f"a spawned CUDA worker computed the wrong sum: {sums}")
 
 
 @contextmanager
 def cuda_determinism(device: str) -> Iterator[None]:
     """Set the process up for CUDA fits, then put every setting back; a no-op for ``cpu``.
 
-    Call it before any fork. ``PYTORCH_NVML_BASED_CUDA_CHECK`` is meant to make ``torch.cuda.is_available``
-    ask NVML, so the parent creates no CUDA context its forked workers could not use; ``tests/gpu`` checks that.
+    Call it before starting workers: spawned workers inherit the environment it sets, and
+    ``_init_spawned_worker`` copies the flags. ``PYTORCH_NVML_BASED_CUDA_CHECK`` makes ``torch.cuda.is_available``
+    ask NVML, so the parent creates no CUDA context of its own; ``tests/gpu`` checks that.
     """
     check_device(device)
     if device == "cpu":
@@ -581,14 +584,15 @@ def map_forked(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *, dev
     Fork, not spawn: ``fn`` reaches the workers by inheritance, never by pickling, so it may
     be a closure, and the notebook's export is not re-run in each worker. Items and results
     are pickled as plain bytes, never through shared memory. Workers inherit the caller's
-    torch settings. With ``device="cuda"`` and ``workers > 1`` the parent must not have initialised
-    CUDA, because a forked child cannot use a context its parent created; this raises before forking.
+    torch settings. ``device="cuda"`` with ``workers > 1`` raises: once the parent has run any CPU
+    backward, the autograd engine has queried CUDA and a forked child cannot initialise it, and torch
+    does not report that, so CUDA workers are spawned by ``run_matrix`` instead (D-083).
     """
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
     check_device(device)
-    if device == "cuda" and workers > 1 and torch.cuda.is_initialized():  # type: ignore[no-untyped-call]  # torch ships it untyped
-        raise RuntimeError("the parent process has initialised CUDA, so forked workers cannot use the GPU")
+    if device == "cuda" and workers > 1:
+        raise RuntimeError("forked workers cannot use CUDA; run_matrix starts CUDA workers with spawn (D-083)")
     if workers == 1:
         yield from map(fn, items)
         return
@@ -604,8 +608,92 @@ def map_forked(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *, dev
         _forked_fn = None
 
 
+SPAWN_ENV = ("CUBLAS_WORKSPACE_CONFIG", "PYTORCH_NVML_BASED_CUDA_CHECK", "PYTHONHASHSEED")
+
+
+@dataclass(frozen=True)
+class _WorkerSettings:
+    """The process state a fit reads, which a spawned worker does not inherit (``env`` it does, and checks)."""
+
+    deterministic: tuple[bool, bool]            # use_deterministic_algorithms, warn_only
+    threads: int
+    matmul_precision: str
+    matmul_tf32: bool
+    cudnn: tuple[bool, bool, bool]              # allow_tf32, benchmark, deterministic
+    env: dict[str, str | None]
+
+
+def _worker_settings() -> _WorkerSettings:
+    cudnn = torch.backends.cudnn
+    return _WorkerSettings(
+        deterministic=(torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled()),
+        threads=torch.get_num_threads(), matmul_precision=torch.get_float32_matmul_precision(),
+        matmul_tf32=torch.backends.cuda.matmul.allow_tf32, cudnn=(cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic),
+        env={name: os.environ.get(name) for name in SPAWN_ENV})
+
+
+def _init_spawned_worker(settings: _WorkerSettings) -> None:
+    """Set every flag a fit reads to the parent's value, then refuse to run if anything still differs."""
+    torch.use_deterministic_algorithms(settings.deterministic[0], warn_only=settings.deterministic[1])
+    torch.set_num_threads(settings.threads)
+    torch.set_float32_matmul_precision(settings.matmul_precision)
+    torch.backends.cuda.matmul.allow_tf32 = settings.matmul_tf32
+    cudnn = torch.backends.cudnn
+    cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic = settings.cudnn
+    for name in SPAWN_ENV:
+        if os.environ.get(name) != settings.env[name]:
+            raise RuntimeError(f"a spawned worker sees {name}={os.environ.get(name)!r}, the parent {settings.env[name]!r}")
+    if _worker_settings() != settings:
+        raise RuntimeError("a spawned worker's torch settings differ from the parent's")
+
+
+def _spawn_reruns_main() -> bool:
+    """Whether a spawned child would re-run ``__main__``, as ``multiprocessing.spawn`` decides it.
+
+    A script run as ``python file.py`` (the notebook export under ``verify-local.sh``) is re-run in
+    every worker; a kernel, ``python -c`` and ``python -m pkg`` (a ``__main__`` submodule) are not.
+    """
+    main = sys.modules["__main__"]
+    name = getattr(getattr(main, "__spec__", None), "name", None)
+    if name is not None:
+        return not (name == "__main__" or name.endswith(".__main__"))
+    return getattr(main, "__file__", None) is not None
+
+
+def _call_spawned(fn: Callable[[object], object], payload: bytes) -> bytes:
+    return pickle.dumps(fn(pickle.loads(payload)))
+
+
+def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int) -> Iterator[_R]:
+    """``fn(item)`` for every item, in order, in ``workers`` spawned processes; ``fn`` must be top-level.
+
+    Items are pickled as plain bytes in the parent and results as plain bytes in the worker, never
+    through the pool's shared memory (D-076). At most ``2 * workers`` items are in flight, so a lazy
+    ``items`` is built only as fast as the workers take it. Each worker starts with the caller's torch
+    settings (``_init_spawned_worker``).
+    """
+    if _spawn_reruns_main():
+        raise RuntimeError("spawned workers would re-run __main__ (a script run as `python file.py`); "
+                           "run it from a notebook kernel, `python -c` or `python -m` instead")
+    context = multiprocessing.get_context("spawn")
+    pending: deque[Future[bytes]] = deque()
+    with ProcessPoolExecutor(workers, mp_context=context, initializer=_init_spawned_worker,
+                             initargs=(_worker_settings(),)) as pool:
+        for item in items:
+            pending.append(pool.submit(_call_spawned, cast(Callable[[object], object], fn), pickle.dumps(item)))
+            if len(pending) == 2 * workers:
+                yield cast(_R, pickle.loads(pending.popleft().result()))
+        while pending:
+            yield cast(_R, pickle.loads(pending.popleft().result()))
+
+
 def _run_key(spec: RunSpec) -> RunKey:
     return spec.horizon, spec.fold_id, spec.arm
+
+
+def _fit_group_spawned(work: tuple[list[RunSpec], FoldInputs, str]) -> list[FitResult]:
+    group, inputs, device = work
+    return [fit_one(spec, inputs, device=device) for spec in group]
 
 
 def run_matrix(
@@ -615,28 +703,49 @@ def run_matrix(
     on_result: Callable[[FitResult], None] | None = None,
     workers: int = 1,
     device: str = "cpu",
+    _start_method: str | None = None,
 ) -> tuple[FitResult, ...]:
     """Fit every spec in order; ``inputs_for((horizon, fold_id, arm))`` runs once per consecutive run of that key.
 
     Each consecutive (horizon, fold, arm) group is fitted on one inputs object, so both cases
-    of an H2 pair read the same inputs. ``workers > 1`` fits the groups in forked processes,
+    of an H2 pair read the same inputs. ``workers > 1`` fits the groups in worker processes,
     one group per task; every fit is seeded and single-threaded, so the results are
-    bit-identical to ``workers=1`` and come back in spec order (see ``map_forked``). ``on_result``
+    bit-identical to ``workers=1`` and come back in spec order. ``on_result``
     sees each result in spec order as it lands, which is where persistence (6a.2.5) hooks in.
-    ``device`` is passed to every fit; see ``fit_one`` and ``map_forked``.
+    ``device`` is passed to every fit; see ``fit_one``. CPU workers are forked (``map_forked``), and
+    ``inputs_for`` runs in them. CUDA workers are spawned (D-083): ``inputs_for`` stays in the parent,
+    which builds each group's inputs as the workers take them and prints the total time it spent
+    there. ``_start_method="spawn"`` takes that path on the CPU, for tests.
     """
+    check_device(device)
+    if type(workers) is not int or workers < 1:
+        raise ValueError("workers must be a positive integer")
     groups = [list(group) for _, group in itertools.groupby(specs, key=_run_key)]
+    spawn = workers > 1 and (_start_method == "spawn" or device == "cuda")
 
     def fit_group(group: list[RunSpec]) -> list[FitResult]:
         inputs = inputs_for(_run_key(group[0]))
         return [fit_one(spec, inputs, device=device) for spec in group]
 
+    building = [0.0]
+
+    def work() -> Iterator[tuple[list[RunSpec], FoldInputs, str]]:
+        for group in groups:
+            started = time.perf_counter()
+            inputs = inputs_for(_run_key(group[0]))
+            building[0] += time.perf_counter() - started
+            yield group, inputs, device
+
+    batches = _map_spawned(_fit_group_spawned, work(), workers) if spawn else map_forked(
+        fit_group, groups, workers, device=device)
     results: list[FitResult] = []
-    for batch in map_forked(fit_group, groups, workers, device=device):
+    for batch in batches:
         for result in batch:
             if on_result is not None:
                 on_result(result)
             results.append(result)
+    if spawn:
+        print(f"run_matrix inputs_for groups={len(groups)} seconds={building[0]:.1f}", flush=True)
     return tuple(results)
 
 

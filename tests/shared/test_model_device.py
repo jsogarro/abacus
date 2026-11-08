@@ -4,9 +4,14 @@ The CUDA happy path needs a GPU and runs in ``tests/gpu``; here ``torch.cuda`` i
 tests pin what is refused and what is left untouched, not what a GPU computes.
 """
 import contextlib
+import dataclasses
 import json
 import os
+import pickle
+import subprocess
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -137,37 +142,116 @@ class CudaRefusalTests(unittest.TestCase):
 
 
 class ForkGuardTests(unittest.TestCase):
-    def test_a_parent_that_initialised_cuda_cannot_fork_cuda_workers(self):
-        with mock.patch.object(torch.cuda, "is_initialized", return_value=True):
-            with self.assertRaisesRegex(RuntimeError, "initialised CUDA"):
-                list(map_forked(lambda x: x, [1, 2], 2, device="cuda"))
-            self.assertEqual(list(map_forked(lambda x: x, [1, 2], 2)), [1, 2])             # CPU workers are unaffected
-            self.assertEqual(list(map_forked(lambda x: x, [1, 2], 1, device="cuda")), [1, 2])   # no fork, no hazard
+    def test_map_forked_refuses_cuda_workers_and_leaves_cpu_workers_alone(self):   # #215: run_matrix spawns them
+        with self.assertRaisesRegex(RuntimeError, "run_matrix.*spawn"):
+            list(map_forked(lambda x: x, [1, 2], 2, device="cuda"))
+        self.assertEqual(list(map_forked(lambda x: x, [1, 2], 2)), [1, 2])             # CPU workers are unaffected
+        self.assertEqual(list(map_forked(lambda x: x, [1, 2], 1, device="cuda")), [1, 2])   # no fork, no hazard
 
-    def test_run_matrix_applies_the_guard_before_any_fit(self):
-        with mock.patch.object(torch.cuda, "is_initialized", return_value=True), cuda_present(), \
-                backend_flags(), mock.patch.dict(os.environ, READY), mock.patch.object(walkforward, "fit_one") as fit:
-            with self.assertRaisesRegex(RuntimeError, "initialised CUDA"):
-                run_matrix([spec(epochs=1), spec(seed=1, epochs=1)], lambda key: inputs(), workers=2, device="cuda")
-        fit.assert_not_called()
+
+_SPAWN_SCRIPT = """
+import json, sys, torch
+sys.path[:0] = json.loads(sys.argv[1])
+from abacus_core.model.walkforward import run_matrix
+from test_model_walkforward import CASES, JointAdapterTests, bits, inputs, spec
+torch.use_deterministic_algorithms(True)
+torch.set_num_threads(1)
+joint = JointAdapterTests().joint().data                 # the real joint AR + decomposition head
+specs = [spec(c, seed=s, h=6, epochs=2) for c in CASES for s in (0, 1)]
+specs += [spec(seed=0, fold_id=f, epochs=2) for f in range(5)]
+built, at_result = [], []
+
+def inputs_for(key):                                     # a closure: it must stay in the parent
+    built.append(key)
+    return joint if key[0] == 6 else inputs(key[0], key[1], arm=key[2])
+
+def rows(results):
+    return [[r.losses, [f.value for f in r.forecasts], bits(r.h0).flatten().tolist(),
+             [bits(a).flatten().tolist() for a in r.attention], r.inputs_digest, r.seed_record.to_dict(),
+             r.head_report is not None] for r in results]
+
+serial = run_matrix(specs, inputs_for)
+built.clear()
+spawned = run_matrix(specs, inputs_for, workers=2, _start_method="spawn",
+                     on_result=lambda r: at_result.append((r.spec, len(built))))
+print(json.dumps({"serial": rows(serial), "spawned": rows(spawned), "order": [s == r[0] for s, r in zip(specs, at_result)],
+                  "built_at_result": [n for _, n in at_result], "groups": [list(k) for k in built]}))
+"""
+
+
+class SpawnedWorkerTests(unittest.TestCase):
+    """The start method CUDA workers use (#215), run for real on the CPU so no GPU is needed."""
+
+    def test_a_spawn_pool_matches_one_worker_bit_for_bit_with_a_closure_and_the_joint_head(self):
+        done = subprocess.run([sys.executable, "-c", _SPAWN_SCRIPT, json.dumps(sys.path)], capture_output=True,
+                              text=True, check=False)
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["serial"], out["spawned"])
+        self.assertTrue(any(row[6] for row in out["spawned"]))                 # the joint head crossed
+        self.assertEqual(len(out["order"]), 9)
+        self.assertTrue(all(out["order"]))                                     # on_result in spec order
+        self.assertEqual(len(out["groups"]), 6)                                # inputs_for once per group, in the parent
+        # At most 2 x workers groups in flight: the g-th group's results land before group g + 4 is built.
+        groups_of = [0] * 4 + [1, 2, 3, 4, 5]
+        self.assertTrue(all(n <= g + 4 for n, g in zip(out["built_at_result"], groups_of)), out["built_at_result"])
+        self.assertIn("run_matrix inputs_for groups=6 seconds=", done.stdout)
+
+    def test_the_spawn_path_refuses_a_main_script_it_would_re_run_in_every_worker(self):
+        script = types.ModuleType("__main__")
+        script.__file__, script.__spec__ = "/work/notebook/Abacus_Unified_STGNN_FINAL.py", None
+        called = []
+        with mock.patch.dict(sys.modules, {"__main__": script}):
+            for device, start in (("cpu", "spawn"), ("cuda", None)):
+                with self.subTest(device=device), self.assertRaisesRegex(RuntimeError, "re-run.*__main__"):
+                    run_matrix([spec(epochs=1), spec(seed=1, fold_id=1, epochs=1)], lambda key: called.append(key),
+                               workers=2, device=device, _start_method=start)
+        self.assertEqual(called, [])
+
+    def test_only_a_main_that_spawn_would_re_run_is_refused(self):
+        def main(file=None, spec_name=None):
+            module = types.ModuleType("__main__")
+            module.__spec__ = types.SimpleNamespace(name=spec_name) if spec_name else None
+            if file:
+                module.__file__ = file
+            return module
+
+        for module, refused in ((main(), False),                                          # python -c, a kernel
+                                (main("/usr/lib/unittest/__main__.py", "unittest.__main__"), False),
+                                (main("/work/script.py"), True),
+                                (main("/work/tool.py", "tool"), True)):
+            with self.subTest(file=getattr(module, "__file__", None)), mock.patch.dict(sys.modules, {"__main__": module}):
+                self.assertEqual(walkforward._spawn_reruns_main(), refused)
+
+    def test_a_spawned_worker_refuses_settings_or_environment_unlike_the_parent(self):
+        settings = walkforward._worker_settings()
+        self.assertEqual(settings.deterministic, (True, False))
+        self.assertEqual(settings.threads, 1)
+        walkforward._init_spawned_worker(settings)                                # this process matches itself
+        for name in walkforward.SPAWN_ENV:
+            with self.subTest(name=name), self.assertRaisesRegex(RuntimeError, name):
+                walkforward._init_spawned_worker(dataclasses.replace(settings, env={**settings.env, name: "other"}))
+        self.assertEqual(walkforward._worker_settings(), settings)
 
 
 class PreflightTests(unittest.TestCase):
     def test_cpu_runs_nothing(self):
-        with mock.patch.object(walkforward, "map_forked") as forked:
+        with mock.patch.object(walkforward, "_map_spawned") as spawned:
             cuda_preflight("cpu")
-        forked.assert_not_called()
+        spawned.assert_not_called()
 
-    def test_cuda_runs_one_kernel_in_two_forked_workers(self):
-        with mock.patch.object(walkforward, "map_forked", return_value=iter([2.0, 2.0])) as forked:
+    def test_cuda_runs_one_kernel_in_two_spawned_workers(self):
+        with mock.patch.object(walkforward, "_map_spawned", return_value=iter([2.0, 2.0])) as spawned:
             cuda_preflight("cuda")
-        self.assertEqual((forked.call_args.args[2], forked.call_args.kwargs["device"]), (2, "cuda"))
+        fn, items, workers = spawned.call_args.args
+        self.assertEqual((fn, list(items), workers), (walkforward._cuda_probe, [0, 1], 2))
+        self.assertIs(pickle.loads(pickle.dumps(fn)), walkforward._cuda_probe)   # top-level, so spawn can send it
 
     def test_a_worker_that_cannot_run_a_kernel_is_named_and_a_wrong_sum_is_refused(self):
-        with mock.patch.object(walkforward, "map_forked", side_effect=RuntimeError("initialization error")):
+        with mock.patch.object(walkforward, "_map_spawned", side_effect=RuntimeError("initialization error")):
             with self.assertRaisesRegex(RuntimeError, "could not run a CUDA kernel.*initialization error"):
                 cuda_preflight("cuda")
-        with mock.patch.object(walkforward, "map_forked", return_value=iter([2.0, 3.0])):
+        with mock.patch.object(walkforward, "_map_spawned", return_value=iter([2.0, 3.0])):
             with self.assertRaisesRegex(RuntimeError, "wrong sum"):
                 cuda_preflight("cuda")
 
