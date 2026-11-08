@@ -1,4 +1,4 @@
-# Proposals: Granger power options and an ST-GNN explainer
+# Proposals: Granger power options, an ST-GNN explainer, and a faster notebook build
 
 **Status: non-binding.** Nothing here changes the pre-registration. This file
 proposes options for the team to discuss, and it explains how the model works
@@ -20,6 +20,7 @@ this document, rather than copied from a source, is marked "arithmetic".
 - [Prerequisites](#prerequisites)
 - [Part 1: Improving Granger power in Arm 1](#part-1-improving-granger-power-in-arm-1)
 - [Part 2: The ST-GNN and how this study uses it](#part-2-the-st-gnn-and-how-this-study-uses-it)
+- [Part 3: Move the expensive data build out of the notebook](#part-3-move-the-expensive-data-build-out-of-the-notebook)
 - [Where to look next](#where-to-look-next)
 
 ## Prerequisites
@@ -555,6 +556,89 @@ useful signal, or the screen may be too weak to supply it, or the network may
 be unable to exploit it with so few labels (D-034, D-066). The first reading is
 the one the study wants to test. Part 1's options 1 and 2 are meant to let a
 reader tell the readings apart; they do not remove the others.
+
+## Part 3: Move the expensive data build out of the notebook
+
+**Status: proposal for team discussion.** It would supersede D-033, so it needs
+the team's sign-off (D-033's owner is Heera). It changes no pre-registered
+rule, threshold or analysis choice: the same functions compute the same
+values from the same frozen inputs; only where the results are kept changes.
+
+### The problem
+
+Every notebook run rebuilds the Arm 1 graph and its inputs from the two
+derived-v5 CSVs, in one Python process on one CPU core. On the first full
+Task 6a run on a rented RTX 5090 (64 CPU cores), the notebook was still in
+this setup more than an hour after it started, with one core at 100%, the
+other 63 idle and the GPU at 0% (measured, 2026-11-08; the run is still
+going, and its per-cell timings will replace this paragraph). The fits it
+was waiting for are fast on the GPU: on the `tests/gpu` production-shape
+fixture (30 nodes, 400 edges, hidden 16, 20 epochs), one RTX 5090 fitted
+about 10,000 fits an hour with 2 to 4 workers (measured, synthetic data,
+not the registered matrix). At that rate the Arm 1
+test-period matrix, 2,560 fits (2 cases x 4 horizons x 5 seeds x 64
+quarterly test folds), takes about 15 minutes (arithmetic). So the GPU
+spends most of a run waiting for the CPU. The heavy CI tier, which executes
+the whole notebook, pays the same cost on every run.
+
+### Why it is built this way
+
+D-033 keeps the edge cache in memory and rebuilds it on every run. It
+rejected a persisted cache because "the computation is small, and a new data
+folder would need gate and manifest work." At the scale of the full run it
+is not small: the Granger family alone is 860 pairs per (fold, h) (D-026),
+or about 358,000 HAC-Wald regressions over 104 folds and four horizons
+(arithmetic). `docs/architecture.md` still describes the notebook as a thin
+consumer of the derived CSVs, which is the design this proposal returns to.
+
+### The proposal
+
+Move each data-preparation step that meets all four of these rules into the
+materialization harness, and save its output as a derived file with a
+manifest, the same pattern as `data/derived-v5`:
+
+1. **Deterministic.** The same inputs, config and code give byte-identical
+   output.
+2. **Frozen inputs only.** It reads the derived-v5 CSVs, the frozen series
+   config and the pre-registered fold geometry, never a fitted model or a run
+   setting (device, workers, seed).
+3. **Leakage unchanged.** Each per-fold output is computed from that fold's
+   training positions only, exactly as now.
+4. **Checkable.** Its manifest records the input digests and the code digest,
+   and `materialize --check` recomputes and compares it.
+
+Likely candidates, to be confirmed by the measured cell timings:
+
+| Step | Saved output |
+|---|---|
+| As-of histories (Task 1.3.0) | per-fold as-of frames |
+| Arm 1 conditional differencing (Task 3.1.1) | per-fold transformed panel |
+| Granger HAC-Wald tests (Task 3.1.2) | per (fold, h) test table |
+| BH FDR and EdgeSets (Task 3.1.3; the D-033 cache) | per (fold, h) EdgeSet and candidate family |
+| Task 6a input frames | possibly, if the files stay a reasonable size |
+
+The notebook keeps the audits (they then check the loaded files), the
+model-stack demonstrations and every fit. `edge_cache_get` keeps its rule of
+raising on a missing entry. The builders live in top-level `src/abacus_core`
+modules so the code digest covers them (D-036 leaves the model subpackage
+out of it), and the Granger loop runs in parallel inside the harness.
+
+### How it would land
+
+As its own pull request, stacked on the CUDA port (#215), in this order:
+measure every notebook cell; write a decision row superseding D-033 that
+cites the timings; add the builders with tests first (each saved file must
+equal the in-notebook result, and a perturbed training row must fail
+`materialize --check`); regenerate `data/derived-v5` into a fresh output
+root and the notebook export in the project image; run
+`scripts/verify-local.sh`; then time the notebook again on CI and on the GPU
+box.
+
+### Open questions
+
+- How large the saved 6a frames would be, and whether to keep them in the
+  notebook but build them in parallel instead.
+- How far the CSV quality gate should cover the new file types.
 
 ## Where to look next
 
