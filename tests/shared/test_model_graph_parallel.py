@@ -18,6 +18,7 @@ import pandas as pd
 from threadpoolctl import threadpool_info, threadpool_limits
 
 from abacus_core.model import graph_parallel as gp
+from test_phase3_granger_harness import NOTEBOOK, load_notebook_defs
 
 
 def fake_reference(n, L):
@@ -260,6 +261,374 @@ class EnvironmentRecordTests(unittest.TestCase):
                 self.assertIn(field, pool)
         self.assertEqual(set(record["thread_env"]), {"OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"})
         self.assertEqual(record["numpy"], np.__version__)
+
+
+DEFS_341 = (
+    "# 3.4.2-defs lead-lag Spearman, fallback, final graph and diagnostics",
+    "# 3.4.1-defs synthetic validation, edge leakage, digest and edge cache",
+)
+NODES = ["CPIAUCNS", "A", "B", "C", "D", "E"]
+OVERLAP = [("C", "E")]
+HORIZONS = (1, 6)
+N_FOLDS = 3
+RECORDED_EDGES_DIGEST = "d8188bababe1b8446c19de739716196420556f997c9435c88e9d13e115ed7286"
+
+
+def cell_source(marker):
+    document = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
+    found = ["".join(c["source"]) for c in document["cells"] if c["cell_type"] == "code"
+             and "".join(c["source"]).startswith(marker)]
+    assert len(found) == 1, marker
+    return found[0]
+
+
+def make_events():
+    rng = np.random.default_rng(7)
+    ends = pd.date_range("1990-01-31", periods=129, freq="ME")
+    growth = {name: rng.normal(0.002, 0.01, len(ends)) for name in NODES}
+    growth["B"] = 0.9 * np.roll(growth["A"], 1) + rng.normal(0.0, 0.004, len(ends))
+    events = {}
+    for name in NODES:
+        events[name] = pd.DataFrame({
+            "period_end": pd.PeriodIndex(ends, freq="M"),
+            "value": np.exp(np.cumsum(growth[name])),
+            "known_at": ends + pd.Timedelta(days=10),
+        })
+    return ends, events
+
+
+def stub_history(events, asof, policies, first_vintages, fallback=True):
+    columns = {}
+    for name, frame in events.items():
+        columns[name] = frame.loc[pd.to_datetime(frame["known_at"]) <= asof].set_index("period_end")["value"]
+    flags = pd.DataFrame({"series": NODES, "vintage_proxy": [name == "D" for name in NODES]})
+    return pd.DataFrame(columns).sort_index(), flags
+
+
+def leaky_history(events, asof, policies, first_vintages, fallback=True):
+    """Rescales the history by a function of events not yet known: the leak E-LEAK exists to catch."""
+    hist, flags = stub_history(events, asof, policies, first_vintages, fallback)
+    future = float(events["A"].loc[pd.to_datetime(events["A"]["known_at"]) > asof, "value"].sum())
+    hist["A"] = hist["A"] * np.linspace(1.0, 1.0 + 0.05 * np.tanh(future), len(hist))
+    return hist, flags
+
+
+def make_ns():
+    ns = load_notebook_defs(DEFS_341)
+    ns["FIXEDB_DRAWS"], ns["FIXEDB_CHUNK"] = 2000, 1000
+    ns["HORIZONS"] = HORIZONS
+    ends, events = make_events()
+    ns.update(
+        monthly_history_asof=stub_history, represent_levels=lambda hist, policies: np.log(hist),
+        month_ends=ends, t311_events_by_series=events,
+        t311_policies=None, t311_first_vintages=None, t311_flags={name: "levels" for name in NODES},
+        t312_nodes=NODES, t312_overlap=OVERLAP,
+        t312_folds={h: ns["rolling_folds_for_horizon"](ends, h) for h in HORIZONS},
+    )
+    fd_level = events["CPIAUCNS"].set_index("period_end")["value"].astype(float)
+    ns["t312_fd_level"] = fd_level
+    frames = {}
+    for h in HORIZONS:
+        origins = [p for p in fd_level.index if np.isfinite(ns["t312_cpi_formula"](fd_level, p, h))]
+        frames[h] = pd.DataFrame({
+            "origin": [p.to_timestamp() for p in origins],
+            "target_value": [ns["t312_cpi_formula"](fd_level, p, h) for p in origins],
+        })
+    ns["cpi_pi_target_frames"] = frames
+    assert len(ns["t312_folds"][1]) == N_FOLDS
+    return ns
+
+
+def run_pass_one(ns, workers):
+    """The notebook's 3.1.2 stages on the fixture: inputs, discovery, fixed-b build, families."""
+    inputs = gp.parallel_map(ns["t312_fold_inputs"], range(N_FOLDS), workers)
+    ns["t312_z_by_fold"] = {i: item[0] for i, item in enumerate(inputs)}
+    ns["t312_d_by_fold"] = {i: item[1] for i, item in enumerate(inputs)}
+    order = [(f, h) for f in range(N_FOLDS) for h in HORIZONS]
+    found = gp.parallel_map(ns["t312_family_keys"], order, workers)
+    ns["FIXEDB_REF"] = gp.build_fixedb_refs(set().union(*found), ns["fixedb_reference"], workers, {})
+    results = dict(zip(order, gp.parallel_map(ns["t312_family"], order, workers), strict=True))
+    return inputs, results
+
+
+def edges_of(ns, results, inputs):
+    out = {}
+    for fold_id in range(N_FOLDS):
+        families = ({h: results[(fold_id, h)] for h in HORIZONS}, inputs[fold_id][0], inputs[fold_id][2])
+        for h, item in ns["fold_graphs"](families, fold_id, ns["t312_folds"]).items():
+            out[(fold_id, h)] = (item["edgeset"], item["record"])
+    return out
+
+
+class NotebookParallelTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ns = make_ns()
+        cls.inputs1, cls.results1 = run_pass_one(cls.ns, 1)
+        cls.refs1 = cls.ns["FIXEDB_REF"]
+        cls.inputs3, cls.results3 = run_pass_one(cls.ns, 3)
+        cls.refs3 = cls.ns["FIXEDB_REF"]
+
+    def setUp(self):
+        self.ns["FIXEDB_REF"] = self.refs3
+
+    def quiet(self, fn, *args):
+        with contextlib.redirect_stdout(io.StringIO()):
+            return fn(*args)
+
+    def test_workers_one_and_three_give_identical_inputs_tables_and_digests(self):
+        ns = self.ns
+        for left, right in zip(self.inputs1, self.inputs3, strict=True):
+            pd.testing.assert_frame_equal(left[0], right[0], check_exact=True)
+            pd.testing.assert_frame_equal(left[1], right[1], check_exact=True)
+            self.assertEqual(left[2:], right[2:])
+        self.assertEqual(list(self.results1), list(self.results3))
+        for key in self.results1:
+            pd.testing.assert_frame_equal(self.results1[key], self.results3[key], check_exact=True)
+        self.assertEqual(gp.tables_digest(self.results1), gp.tables_digest(self.results3))
+        self.assertEqual(gp.fixedb_digest(self.refs1), gp.fixedb_digest(self.refs3))
+        edges1, edges3 = edges_of(ns, self.results1, self.inputs1), edges_of(ns, self.results3, self.inputs3)
+        self.assertEqual(ns["edges_digest"](edges1), ns["edges_digest"](edges3))
+        self.assertTrue(any(len(es.edges) for es, _record in edges3.values()), "the fixture finds no edge at all")
+
+    def test_forked_build_equals_the_original_serial_loop_with_a_plain_dict(self):
+        ns = self.ns
+        cache = {}
+        for (fold_id, h), parallel in self.results3.items():
+            serial = ns["run_granger_family"](
+                self.inputs3[fold_id][1], self.inputs3[fold_id][0], ns["t312_folds"][h][fold_id], h,
+                NODES, OVERLAP, cache)
+            pd.testing.assert_frame_equal(serial, parallel, check_exact=True)
+        self.assertEqual(set(cache), set(self.refs3))        # discovery found exactly the keys serial code builds
+        self.assertEqual(gp.fixedb_digest(cache), gp.fixedb_digest(self.refs3))
+        self.assertTrue(all(np.array_equal(cache[key], self.refs3[key]) for key in cache))
+
+    def test_a_missing_fixed_b_key_raises_in_a_worker_naming_the_key(self):
+        ns = self.ns
+        dropped = sorted(self.refs3)[-1]
+        ns["FIXEDB_REF"] = gp.build_fixedb_refs(set(self.refs3) - {dropped}, ns["fixedb_reference"], 2, {})
+        keys = [(f, h) for f in range(N_FOLDS) for h in HORIZONS]
+        with self.assertRaisesRegex(KeyError, r"fixed-b key \(%d, %d\)" % dropped):
+            gp.parallel_map(ns["t312_family"], keys, 2)
+
+    def test_pin_check_passes_on_the_pinned_quantiles_and_stops_on_a_changed_one(self):
+        ns = self.ns
+        key = (30, 3)
+        ref = ns["fixedb_reference"](*key)
+        ns["FIXEDB_PINNED_QUANTILES"] = {key: tuple(
+            float(ref[int(np.ceil(q * ns["FIXEDB_DRAWS"])) - 1]) for q in (0.95, 0.99, 0.999))}
+        ns["assert_fixedb_pins"]({key: ref})
+        with self.assertRaisesRegex(AssertionError, "STOP-312-FIXEDB"):
+            ns["assert_fixedb_pins"]({key: ref + 1e-6})
+
+    def test_cpi_stop_comes_from_the_fold_that_fails_and_names_it(self):
+        ns = self.ns
+        saved = ns["cpi_pi_target_frames"]
+        bumped = {}
+        for h, frame in saved.items():
+            frame = frame.copy()
+            late = frame["origin"] >= pd.Timestamp("2000-03-01")     # only fold 2's as-of history reaches these
+            frame.loc[late, "target_value"] += 0.5
+            bumped[h] = frame
+        ns["cpi_pi_target_frames"] = bumped
+        try:
+            for workers in (1, 3):
+                with self.subTest(workers=workers), self.assertRaisesRegex(AssertionError, "STOP-312-CPI unexplained fold 2 "):
+                    gp.parallel_map(ns["t312_fold_inputs"], range(N_FOLDS), workers)
+        finally:
+            ns["cpi_pi_target_frames"] = saved
+
+    def test_fold_inputs_report_the_cpi_comparison_and_the_proxy_series(self):
+        _z, _d, proxy, lines, compared = self.inputs3[0]
+        self.assertEqual(proxy, {"D"})
+        self.assertEqual(len(lines), len(HORIZONS))
+        self.assertTrue(lines[0].startswith("t312_cpi fold 0 h 1 compared "))
+        self.assertTrue(all(compared[h] > 0 for h in HORIZONS))
+
+    def test_leak_fold_returns_the_proxy_and_stops_on_a_history_leak(self):
+        ns = self.ns
+        self.assertEqual(ns["t341_leak_fold"](1), ["D"])
+        real = ns["run_granger_family"]
+
+        def leaky(d, z, fold, h, nodes, overlap, ref_cache, cpi_id="CPIAUCNS"):
+            table = real(d, z, fold, h, nodes, overlap, ref_cache, cpi_id)
+            table["stat"] = table["stat"] + float(d["A"].iloc[-1])       # reads the last row, past every bound
+            return table
+
+        ns["run_granger_family"] = leaky
+        try:
+            with self.assertRaisesRegex(AssertionError, r"STOP-341-LEAK history fold 1 h 1"):
+                gp.parallel_map(ns["t341_leak_fold"], range(N_FOLDS)[1:], 2)
+        finally:
+            ns["run_granger_family"] = real
+
+    def test_leak_fold_stops_on_an_events_leak(self):
+        ns = self.ns
+        ns["monthly_history_asof"] = leaky_history
+        try:
+            with self.assertRaisesRegex(AssertionError, r"STOP-341-LEAK events fold 1 h \d"):
+                ns["t341_leak_fold"](1)
+        finally:
+            ns["monthly_history_asof"] = stub_history
+
+    def test_a_missing_key_in_the_leak_stage_is_a_leak_stop_naming_the_key(self):
+        ns = self.ns
+        ns["FIXEDB_REF"] = gp.FrozenRefs()
+        with self.assertRaisesRegex(AssertionError, r"STOP-341-LEAK fold 1 base: fixed-b key \(\d+, \d+\) not precomputed"):
+            ns["t341_leak_fold"](1)
+
+    def second_pass(self, workers=6):
+        ids, w2 = gp.pass2_plan(N_FOLDS, workers)
+        return self.ns["t341_second_build"](ids, w2)
+
+    def test_second_build_reversed_at_other_workers_equals_the_first_on_both_digests(self):
+        ns = self.ns
+        edges1 = edges_of(ns, self.results3, self.inputs3)
+        edges2, tables2 = self.second_pass(3)
+        self.assertEqual(ns["edges_digest"](edges1), ns["edges_digest"](edges2))
+        self.assertEqual(gp.tables_digest(self.results3), gp.tables_digest(tables2))
+        self.quiet(ns["t341_assert_same_build"], edges1, self.results3, edges2, tables2)
+
+    def tampered(self, mutate):
+        ns = self.ns
+        results = {key: table.copy() for key, table in self.results3.items()}
+        mutate(results)
+        return results, edges_of(ns, results, self.inputs3)
+
+    def test_a_p_value_moved_across_the_bh_line_fails_both_digests_and_the_comparison(self):
+        ns = self.ns
+        edges2, tables2 = self.second_pass()
+
+        def across(results):
+            table = results[(1, 6)]
+            tested = table.index[table["status"] == "tested"]
+            p = table.loc[tested, "p_raw"].to_numpy(dtype=float)
+            reject, _adjusted = ns["bh_select"](p)
+            smallest = int(np.argmin(p))
+            table.at[tested[smallest], "p_raw"] = 1.0 if reject[smallest] else 1e-12
+
+        results, edges = self.tampered(across)
+        self.assertNotEqual(ns["edges_digest"](edges), ns["edges_digest"](edges2))
+        self.assertNotEqual(gp.tables_digest(results), gp.tables_digest(tables2))
+        with self.assertRaisesRegex(AssertionError, "STOP-341-DET digests differ"):
+            self.quiet(ns["t341_assert_same_build"], edges, results, edges2, tables2)
+
+    def test_one_ulp_in_a_p_value_away_from_the_cutoff_moves_only_the_tables_digest(self):
+        ns = self.ns
+        edges2, tables2 = self.second_pass()
+
+        def one_ulp(results):
+            table = results[(1, 6)]
+            tested = table.index[table["status"] == "tested"]
+            largest = tested[int(np.argmax(table.loc[tested, "p_raw"].to_numpy(dtype=float)))]
+            table.at[largest, "p_raw"] = float(np.nextafter(table.at[largest, "p_raw"], 0.0))
+
+        results, edges = self.tampered(one_ulp)
+        self.assertEqual(ns["edges_digest"](edges), ns["edges_digest"](edges2))
+        self.assertNotEqual(gp.tables_digest(results), gp.tables_digest(tables2))
+        with self.assertRaisesRegex(AssertionError, "STOP-341-DET tables_digest differs"):
+            self.quiet(ns["t341_assert_same_build"], edges, results, edges2, tables2)
+
+    def test_second_build_stops_with_a_determinism_stop_on_a_missing_key(self):
+        ns = self.ns
+        ns["FIXEDB_REF"] = gp.FrozenRefs()
+        with self.assertRaisesRegex(AssertionError, r"STOP-341-DET second build: fixed-b key"):
+            ns["t341_second_build"]([2, 1, 0], 2)
+
+    def test_the_in_process_control_passes_and_catches_a_one_ulp_difference(self):
+        ns = self.ns
+        ns["t341_serial_control"](self.results3, (0, 1, 2))
+        results = {key: table.copy() for key, table in self.results3.items()}
+        table = results[(2, 6)]
+        row = table.index[table["status"] == "tested"][0]
+        table.at[row, "p_ols"] = float(np.nextafter(table.at[row, "p_ols"], 2.0))
+        with self.assertRaisesRegex(AssertionError, "STOP-341-DET in-process rebuild"):
+            ns["t341_serial_control"](results, (0, 1, 2))
+
+    def with_full_horizons(self):
+        self.ns["HORIZONS"] = (1, 3, 6, 12)           # the synthetic stage runs the registered ladder
+        self.addCleanup(self.ns.__setitem__, "HORIZONS", HORIZONS)
+
+    def test_synthetic_discovery_covers_every_trial_kind_and_chunks_are_worker_independent(self):
+        ns = self.ns
+        self.with_full_horizons()
+        refs = gp.build_fixedb_refs(ns["synthetic_keys"](), ns["fixedb_reference"], 1, {})
+        self.assertEqual({L for _n, L in refs}, {4, 5, 11})            # h = 3, 6, 12 each have a bandwidth
+        ns["FIXEDB_REF"] = refs
+        tasks = [("recovery", 6, 0, 3), ("null", 3, 0, 3), ("null", 6, 0, 3), ("null", 12, 0, 3),
+                 ("null", 1, 0, 3), ("economy", 1, 0, 2), ("fdp", 0, 0, 3)]
+        serial = gp.parallel_map(ns["synthetic_chunk"], tasks, 1)
+        self.assertEqual(serial, gp.parallel_map(ns["synthetic_chunk"], tasks, 3))
+        self.assertEqual(serial[0], [ns["recovery_trial"](seed, 6, refs) for seed in range(3)])
+        self.assertEqual(serial[6], [ns["bh_fdp_trial"](seed) for seed in range(3)])
+
+    def test_synthetic_tasks_cover_the_registered_seed_counts_in_seed_order(self):
+        ns = self.ns
+        self.with_full_horizons()
+        tasks = ns["synthetic_tasks"]()
+        outputs = [list(range(lo, hi)) for _kind, _h, lo, hi in tasks]
+        trials = ns["synthetic_trials"](tasks, outputs)
+        self.assertEqual(sorted(trials), sorted(
+            [("recovery", 1), ("recovery", 6), ("fdp", 0), ("economy", 1)] + [("null", h) for h in (1, 3, 6, 12)]))
+        self.assertEqual(trials[("recovery", 6)], list(range(100)))
+        self.assertEqual(trials[("fdp", 0)], list(range(200)))
+        self.assertEqual(trials[("economy", 1)], list(range(100)))
+        for h in (1, 3, 6, 12):
+            self.assertEqual(trials[("null", h)], list(range(2000)))
+        with self.assertRaises(ValueError):
+            ns["synthetic_trials"](tasks, outputs[1:])
+
+
+class NotebookCellTests(unittest.TestCase):
+    def test_pass_two_is_the_reversed_plan_at_the_planned_worker_count(self):
+        cell = cell_source("# 3.4.1-exec")
+        self.assertIn("t341_pass2_ids, t341_pass2_workers = pass2_plan(len(FOLD_ASOF), GRAPH_WORKERS)", cell)
+        self.assertIn('print(f"t341_pass2 order=reversed workers={t341_pass2_workers}")', cell)
+        self.assertIn("t341_second_build(t341_pass2_ids, t341_pass2_workers)", cell)
+        self.assertIn("t341_assert_same_build(FINAL_EDGES, GRANGER_RESULTS, t341_second, t341_second_tables)", cell)
+
+    def test_the_pinned_edges_digest_is_unchanged_and_still_asserted(self):
+        cell = cell_source("# 3.4.1-exec")
+        self.assertIn(f'EDGES_DIGEST = "{RECORDED_EDGES_DIGEST}"', cell)
+        self.assertIn("assert edges_digest(FINAL_EDGES) == EDGES_DIGEST", cell)
+
+    def test_the_stage_pins_one_thread_in_the_parent_before_any_fan_out_and_joins_its_pool(self):
+        first = cell_source("# 3.1.2-exec")
+        self.assertLess(first.index("threadpool_limits(1)"), first.index("parallel_map("))
+        self.assertLess(first.index("assert_single_thread()"), first.index("parallel_map("))
+        last = cell_source("# 3.4.1-exec")
+        self.assertIn("assert not multiprocessing.active_children()", last)
+        self.assertIn("t312_threads.restore_original_limits()", last)
+        self.assertLess(last.index("assert not multiprocessing.active_children()"),
+                        last.index("t312_threads.restore_original_limits()"))
+
+    def test_the_pins_are_checked_again_after_the_build_and_the_assembly_cannot_truncate(self):
+        cell = cell_source("# 3.1.2-exec")
+        self.assertEqual(cell.count("assert_fixedb_pins(FIXEDB_REF)"), 2)
+        self.assertIn("zip(t312_family_order, parallel_map(t312_family, t312_family_order, GRAPH_WORKERS), strict=True)", cell)
+        self.assertIn("verify=FIXEDB_PINNED_QUANTILES", cell)
+
+    def test_the_digests_and_the_environment_are_printed_beside_the_edges_digest(self):
+        cell = cell_source("# 3.4.1-exec")
+        for needle in ('print("FIXEDB_DIGEST", FIXEDB_DIGEST)', 'print("TABLES_DIGEST", TABLES_DIGEST)',
+                       'print("environment_record", json.dumps(environment_record(), sort_keys=True))'):
+            self.assertIn(needle, cell)
+
+    def test_the_heavy_run_forks_two_workers(self):
+        text = (Path(__file__).resolve().parents[1] / "heavy" / "test_notebook_full_run.py").read_text()
+        self.assertIn('"ABACUS_GRAPH_WORKERS": "2"', text)
+
+    def test_the_stage_is_timed_per_fan_out(self):
+        text = cell_source("# 3.1.2-exec") + cell_source("# 3.4.1-exec") + cell_source("# inv911-run")
+        for stage in ("asof", "discovery", "fixedb", "families", "synthetic", "leak", "pass2", "inv911"):
+            self.assertIn(f'graph_wall("{stage}"', text)
+
+    def test_graph_wall_prints_the_stage_and_returns_a_later_clock(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            clock = gp.graph_wall("asof", 0.0)
+        self.assertRegex(out.getvalue(), r"^graph_wall stage=asof seconds=\d+\.\d\n$")
+        self.assertGreater(clock, 0.0)
 
 
 if __name__ == "__main__":

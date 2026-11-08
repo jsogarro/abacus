@@ -1587,6 +1587,7 @@ import numpy as np
 import pandas as pd
 import statsmodels.api as sm
 from scipy import stats
+from abacus_core.model.graph_parallel import KeyRecorder, parallel_map
 from abacus_core.timing import FoldWindow, TimingPolicy, scoreable_validation_origins
 from abacus_core.experiment_contracts import (
     assert_embargo_sufficient,
@@ -1896,6 +1897,110 @@ def run_granger_family(d, z, fold, h, nodes, overlap_pairs, ref_cache, cpi_id="C
     return table.sort_values(["cause", "effect"], kind="mergesort").reset_index(drop=True)
 
 
+def assert_fixedb_pins(refs):
+    for (n, L), pins in FIXEDB_PINNED_QUANTILES.items():
+        ref = refs[(n, L)]
+        for q, pinned in zip((0.95, 0.99, 0.999), pins):
+            got = float(ref[int(np.ceil(q * FIXEDB_DRAWS)) - 1])
+            if abs(got - pinned) > 1e-9:
+                raise AssertionError(f"STOP-312-FIXEDB {(n, L)} q {q}: {got} != {pinned}")
+
+
+def t312_cpi_point(levels, period):
+    if period not in levels.index:
+        return np.nan
+    value = levels.loc[period]
+    if isinstance(value, pd.Series):
+        value = value.iloc[0]
+    return float(value)
+
+
+def t312_cpi_formula(levels, origin, h):
+    start = t312_cpi_point(levels, origin)
+    end = t312_cpi_point(levels, origin + h)
+    if not (np.isfinite(start) and np.isfinite(end) and start > 0.0 and end > 0.0):
+        return np.nan
+    return (1200.0 / h) * (np.log(end) - np.log(start))
+
+
+def t312_fold_inputs(fold_id):
+    asof = t312_folds[1][fold_id].test_start
+    assert all(t312_folds[h][fold_id].test_start == asof for h in HORIZONS)
+    hist, flags = monthly_history_asof(
+        t311_events_by_series, asof, t311_policies, t311_first_vintages, fallback=True,
+    )
+    hist = hist.loc[:asof.to_period("M")]
+    rep = represent_levels(hist, t311_policies)
+    z = apply_arm1(rep, t311_flags)
+    d = one_month_change(rep)
+    asof_level = hist["CPIAUCNS"].astype(float)
+    proxy_flag = flags.groupby("series")["vintage_proxy"].any()
+    proxy = set(proxy_flag.index[proxy_flag.astype(bool)])
+    lines = []
+    compared_by_h = {}
+    for h in HORIZONS:
+        cpi = horizon_dependent(d["CPIAUCNS"], h, 1200.0)
+        for origin, dep in cpi.dropna().items():
+            formula = t312_cpi_formula(asof_level, origin, h)
+            if not np.isfinite(formula) or abs(formula - float(dep)) > 1e-9:
+                raise AssertionError(
+                    f"STOP-312-CPI as-of formula fold {fold_id} h {h} origin {origin} "
+                    f"dependent {float(dep)} formula {formula}"
+                )
+        frame = cpi_pi_target_frames[h]
+        target = pd.Series(
+            frame["target_value"].to_numpy(dtype=float),
+            index=pd.PeriodIndex(pd.to_datetime(frame["origin"]), freq="M"),
+        )
+        both = pd.concat([cpi.rename("dep"), target.rename("target")], axis=1).dropna()
+        compared = exact = explained = unexplained = 0
+        for origin, pair in both.iterrows():
+            compared += 1
+            observed = float(pair["dep"]) - float(pair["target"])
+            window = pd.period_range(origin, origin + h, freq="M")
+            identical = True
+            for month in window:
+                a = t312_cpi_point(asof_level, month)
+                b = t312_cpi_point(t312_fd_level, month)
+                if not (np.isfinite(a) and np.isfinite(b) and abs(a - b) <= 1e-9):
+                    identical = False
+                    break
+            if abs(observed) <= 1e-9:
+                exact += 1
+            elif identical:
+                unexplained += 1
+            else:
+                gap = t312_cpi_formula(asof_level, origin, h) - t312_cpi_formula(t312_fd_level, origin, h)
+                if np.isfinite(gap) and abs(gap - observed) <= 1e-9:
+                    explained += 1
+                else:
+                    unexplained += 1
+            if unexplained:
+                raise AssertionError(
+                    f"STOP-312-CPI unexplained fold {fold_id} h {h} origin {origin} diff {observed}"
+                )
+        compared_by_h[h] = compared
+        lines.append(
+            f"t312_cpi fold {fold_id} h {h} compared {compared} "
+            f"exact_match {exact} explained_revision {explained} unexplained {unexplained}"
+        )
+    return z, d, proxy, lines, compared_by_h
+
+
+def t312_family(key, ref_cache=None):
+    fold_id, h = key
+    return run_granger_family(
+        t312_d_by_fold[fold_id], t312_z_by_fold[fold_id], t312_folds[h][fold_id], h,
+        t312_nodes, t312_overlap, FIXEDB_REF if ref_cache is None else ref_cache,
+    )
+
+
+def t312_family_keys(key):
+    recorder = KeyRecorder()
+    t312_family(key, recorder)
+    return recorder.keys
+
+
 # In[ ]:
 
 
@@ -1904,6 +2009,21 @@ import types
 
 from abacus_core.experiment_contracts import ContractViolation
 from abacus_core.model.invariants import CONSTRUCTION_OVERLAP_PAIRS
+import time
+
+from threadpoolctl import threadpool_limits
+
+from abacus_core.model.graph_parallel import (
+    assert_single_thread, build_fixedb_refs, graph_wall, graph_workers, parallel_map,
+)
+
+# D-082: the graph build forks workers. One BLAS/OpenMP thread everywhere, process-wide; the workers
+# inherit it. It is lifted again at the end of 3.4.1.
+t312_threads = threadpool_limits(1)
+assert_single_thread()
+GRAPH_WORKERS = graph_workers()
+print("graph_workers", GRAPH_WORKERS)
+t312_clock = time.perf_counter()
 
 t312_nodes = list(nodes)
 assert len(t312_nodes) == 30
@@ -1969,16 +2089,8 @@ except ContractViolation:
 assert t312_purge_raised
 print("t312_folds_ok")
 
-FIXEDB_REF = {}
-for (t312_n, t312_L), t312_pins in FIXEDB_PINNED_QUANTILES.items():
-    t312_ref = fixedb_reference(t312_n, t312_L)
-    FIXEDB_REF[(t312_n, t312_L)] = t312_ref
-    for t312_q, t312_pinned in zip((0.95, 0.99, 0.999), t312_pins):
-        t312_got = float(t312_ref[int(np.ceil(t312_q * FIXEDB_DRAWS)) - 1])
-        if abs(t312_got - t312_pinned) > 1e-9:
-            raise AssertionError(
-                f"STOP-312-FIXEDB {(t312_n, t312_L)} q {t312_q}: {t312_got} != {t312_pinned}"
-            )
+FIXEDB_REF = {key: fixedb_reference(*key) for key in FIXEDB_PINNED_QUANTILES}
+assert_fixedb_pins(FIXEDB_REF)
 print("t312_fixedb_pins_ok", sorted(FIXEDB_REF))
 
 assert [nw_bandwidth(t312_h) for t312_h in HORIZONS] == [4, 4, 5, 11]
@@ -2143,7 +2255,6 @@ finally:
 assert t312_tamper_raised
 print("t312_demos_ok")
 
-GRANGER_RESULTS = {}
 t312_z_by_fold = {}
 t312_d_by_fold = {}
 t312_proxy_by_fold = {}
@@ -2153,92 +2264,13 @@ t312_fd_cpi = t312_fd_cpi.loc[t312_fd_cpi["series"].eq("CPIAUCNS")].set_index("p
 t312_fd_level = t312_fd_cpi["value"].astype(float)
 t312_fd_level.index = pd.PeriodIndex(t312_fd_level.index, freq="M")
 
-
-def t312_cpi_point(levels, period):
-    if period not in levels.index:
-        return np.nan
-    value = levels.loc[period]
-    if isinstance(value, pd.Series):
-        value = value.iloc[0]
-    return float(value)
-
-
-def t312_cpi_formula(levels, origin, h):
-    start = t312_cpi_point(levels, origin)
-    end = t312_cpi_point(levels, origin + h)
-    if not (np.isfinite(start) and np.isfinite(end) and start > 0.0 and end > 0.0):
-        return np.nan
-    return (1200.0 / h) * (np.log(end) - np.log(start))
-
-
-for t312_fold_id in range(len(FOLD_ASOF)):
-    t312_asof = t312_folds[1][t312_fold_id].test_start
-    assert all(t312_folds[t312_h][t312_fold_id].test_start == t312_asof for t312_h in HORIZONS)
-    t312_hist, t312_flags = monthly_history_asof(
-        t311_events_by_series, t312_asof, t311_policies, t311_first_vintages, fallback=True,
-    )
-    t312_hist = t312_hist.loc[:t312_asof.to_period("M")]
-    t312_rep = represent_levels(t312_hist, t311_policies)
-    t312_z = apply_arm1(t312_rep, t311_flags)
-    t312_d = one_month_change(t312_rep)
-    t312_z_by_fold[t312_fold_id] = t312_z
-    t312_d_by_fold[t312_fold_id] = t312_d
-    t312_asof_level = t312_hist["CPIAUCNS"].astype(float)
-    t312_proxy_flag = t312_flags.groupby("series")["vintage_proxy"].any()
-    t312_proxy_by_fold[t312_fold_id] = set(t312_proxy_flag.index[t312_proxy_flag.astype(bool)])
-    for t312_h in HORIZONS:
-        t312_cpi = horizon_dependent(t312_d["CPIAUCNS"], t312_h, 1200.0)
-        for t312_origin, t312_dep in t312_cpi.dropna().items():
-            t312_formula = t312_cpi_formula(t312_asof_level, t312_origin, t312_h)
-            if not np.isfinite(t312_formula) or abs(t312_formula - float(t312_dep)) > 1e-9:
-                raise AssertionError(
-                    f"STOP-312-CPI as-of formula fold {t312_fold_id} h {t312_h} origin {t312_origin} "
-                    f"dependent {float(t312_dep)} formula {t312_formula}"
-                )
-        t312_frame = cpi_pi_target_frames[t312_h]
-        t312_target = pd.Series(
-            t312_frame["target_value"].to_numpy(dtype=float),
-            index=pd.PeriodIndex(pd.to_datetime(t312_frame["origin"]), freq="M"),
-        )
-        t312_both = pd.concat(
-            [t312_cpi.rename("dep"), t312_target.rename("target")],
-            axis=1,
-        ).dropna()
-        t312_compared = t312_exact = t312_explained = t312_unexplained = 0
-        for t312_origin, t312_pair in t312_both.iterrows():
-            t312_compared += 1
-            t312_observed = float(t312_pair["dep"]) - float(t312_pair["target"])
-            t312_window = pd.period_range(t312_origin, t312_origin + t312_h, freq="M")
-            t312_identical = True
-            for t312_month in t312_window:
-                t312_a = t312_cpi_point(t312_asof_level, t312_month)
-                t312_b = t312_cpi_point(t312_fd_level, t312_month)
-                if not (np.isfinite(t312_a) and np.isfinite(t312_b) and abs(t312_a - t312_b) <= 1e-9):
-                    t312_identical = False
-                    break
-            if abs(t312_observed) <= 1e-9:
-                t312_exact += 1
-            elif t312_identical:
-                t312_unexplained += 1
-            else:
-                t312_gap = t312_cpi_formula(t312_asof_level, t312_origin, t312_h) - t312_cpi_formula(
-                    t312_fd_level, t312_origin, t312_h,
-                )
-                if np.isfinite(t312_gap) and abs(t312_gap - t312_observed) <= 1e-9:
-                    t312_explained += 1
-                else:
-                    t312_unexplained += 1
-            if t312_unexplained:
-                raise AssertionError(
-                    f"STOP-312-CPI unexplained fold {t312_fold_id} h {t312_h} origin {t312_origin} "
-                    f"diff {t312_observed}"
-                )
-        t312_cpi_compared[(t312_fold_id, t312_h)] = t312_compared
-        print(
-            f"t312_cpi fold {t312_fold_id} h {t312_h} compared {t312_compared} "
-            f"exact_match {t312_exact} explained_revision {t312_explained} "
-            f"unexplained {t312_unexplained}"
-        )
+for t312_fold_id, t312_item in enumerate(parallel_map(t312_fold_inputs, range(len(FOLD_ASOF)), GRAPH_WORKERS)):
+    t312_z_by_fold[t312_fold_id], t312_d_by_fold[t312_fold_id], t312_proxy_by_fold[t312_fold_id] = t312_item[:3]
+    for t312_line in t312_item[3]:
+        print(t312_line)
+    for t312_h, t312_n in t312_item[4].items():
+        t312_cpi_compared[(t312_fold_id, t312_h)] = t312_n
+t312_clock = graph_wall("asof", t312_clock)
 
 print(
     "t312_cpi_disclosure 12 revised NSA CPI reference months: "
@@ -2247,13 +2279,18 @@ print(
 )
 
 # t312-real-families
-for t312_fold_id in range(len(FOLD_ASOF)):
-    for t312_h in HORIZONS:
-        GRANGER_RESULTS[(t312_fold_id, t312_h)] = run_granger_family(
-            t312_d_by_fold[t312_fold_id], t312_z_by_fold[t312_fold_id],
-            t312_folds[t312_h][t312_fold_id], t312_h,
-            t312_nodes, t312_overlap, FIXEDB_REF,
-        )
+t312_family_order = [(t312_fold_id, t312_h) for t312_fold_id in range(len(FOLD_ASOF)) for t312_h in HORIZONS]
+t312_found = parallel_map(t312_family_keys, t312_family_order, GRAPH_WORKERS)
+t312_clock = graph_wall("discovery", t312_clock)
+FIXEDB_REF = build_fixedb_refs(
+    set().union(*t312_found), fixedb_reference, GRAPH_WORKERS, FIXEDB_REF, verify=FIXEDB_PINNED_QUANTILES,
+)
+assert_fixedb_pins(FIXEDB_REF)
+t312_clock = graph_wall("fixedb", t312_clock)
+GRANGER_RESULTS = dict(
+    zip(t312_family_order, parallel_map(t312_family, t312_family_order, GRAPH_WORKERS), strict=True)
+)
+t312_clock = graph_wall("families", t312_clock)
 
 assert len(GRANGER_RESULTS) == 416
 for (t312_fold_id, t312_h), t312_table in GRANGER_RESULTS.items():
@@ -2909,6 +2946,7 @@ print("t342_real_ok")
 
 
 # 3.4.1-defs synthetic validation, edge leakage, digest and edge cache
+import contextlib
 import hashlib
 import json
 
@@ -2916,6 +2954,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 from abacus_core.experiment_contracts import ContractViolation
+from abacus_core.model.graph_parallel import KeyRecorder, parallel_map, tables_digest
 from abacus_core.model.invariants import assert_no_overlap_anywhere
 
 
@@ -3066,7 +3105,23 @@ def perturb_events_after(events_by_series, asof, exclude, seed):
     return out
 
 
-def build_fold_graphs(events_by_series, fold_id, folds_by_h):
+def t341_same_columns(left, right):
+    keys = ["cause", "effect"]
+    a = left.sort_values(keys, kind="mergesort").reset_index(drop=True)
+    b = right.sort_values(keys, kind="mergesort").reset_index(drop=True)
+    if not a[keys].equals(b[keys]):
+        return False
+    for column in ("stat", "p_raw", "p_F"):
+        if not np.array_equal(
+            a[column].to_numpy(dtype=float),
+            b[column].to_numpy(dtype=float),
+            equal_nan=True,
+        ):
+            return False
+    return True
+
+
+def fold_families(events_by_series, fold_id, folds_by_h):
     asof = folds_by_h[1][fold_id].test_start
     hist, flags = monthly_history_asof(
         events_by_series, asof, t311_policies, t311_first_vintages, fallback=True,
@@ -3077,10 +3132,19 @@ def build_fold_graphs(events_by_series, fold_id, folds_by_h):
     d = one_month_change(rep)
     proxy_flag = flags.groupby("series")["vintage_proxy"].any()
     proxy = set(proxy_flag.index[proxy_flag.astype(bool)])
+    results_by_h = {
+        h: run_granger_family(d, z, folds_by_h[h][fold_id], h, t312_nodes, t312_overlap, FIXEDB_REF)
+        for h in HORIZONS
+    }
+    return results_by_h, z, proxy
+
+
+def fold_graphs(families, fold_id, folds_by_h):
+    results_by_h, z, proxy = families
     graphs = {}
     for h in HORIZONS:
         fold = folds_by_h[h][fold_id]
-        results = run_granger_family(d, z, fold, h, t312_nodes, t312_overlap, FIXEDB_REF)
+        results = results_by_h[h]
         raw, raw_record = raw_arm1_edgeset(results, fold, h, t312_nodes, t312_overlap)
         edgeset, record = final_arm1_graph(raw, raw_record, z, fold, h, t312_nodes, t312_overlap)
         graphs[h] = {
@@ -3091,6 +3155,134 @@ def build_fold_graphs(events_by_series, fold_id, folds_by_h):
             "proxy": proxy,
         }
     return graphs
+
+
+def build_fold_graphs(events_by_series, fold_id, folds_by_h):
+    return fold_graphs(fold_families(events_by_series, fold_id, folds_by_h), fold_id, folds_by_h)
+
+
+@contextlib.contextmanager
+def stop_on_fixedb_miss(stop, where):
+    try:
+        yield
+    except KeyError as exc:
+        text = str(exc.args[0]) if exc.args else ""
+        if not text.startswith("fixed-b key"):
+            raise
+        raise AssertionError(f"{stop} {where}: {text}") from None
+
+
+def t341_leak_fold(fold_id):
+    asof = t312_folds[1][fold_id].test_start
+    hist, _flags = monthly_history_asof(
+        t311_events_by_series, asof, t311_policies, t311_first_vintages, fallback=True,
+    )
+    hist = hist.loc[:asof.to_period("M")]
+    with stop_on_fixedb_miss("STOP-341-LEAK", f"fold {fold_id} base"):
+        base = build_fold_graphs(t311_events_by_series, fold_id, t312_folds)
+    for h in HORIZONS:
+        bound = t312_folds[h][fold_id].train_end + pd.offsets.MonthEnd(h)
+        hist_a = perturb_history_after(hist, bound, 341000 + fold_id * 10 + h)
+        rep_a = represent_levels(hist_a, t311_policies)
+        z_a = apply_arm1(rep_a, t311_flags)
+        d_a = one_month_change(rep_a)
+        fold = t312_folds[h][fold_id]
+        with stop_on_fixedb_miss("STOP-341-LEAK", f"history fold {fold_id} h {h}"):
+            results_a = run_granger_family(d_a, z_a, fold, h, t312_nodes, t312_overlap, FIXEDB_REF)
+        raw_a, raw_rec_a = raw_arm1_edgeset(results_a, fold, h, t312_nodes, t312_overlap)
+        final_a, rec_a = final_arm1_graph(raw_a, raw_rec_a, z_a, fold, h, t312_nodes, t312_overlap)
+        base_item = base[h]
+        if not t341_same_columns(base_item["results"], results_a):
+            raise AssertionError(f"STOP-341-LEAK history fold {fold_id} h {h}")
+        if sorted(final_a.edges) != sorted(base_item["edgeset"].edges):
+            raise AssertionError(f"STOP-341-LEAK history edges fold {fold_id} h {h}")
+        if bool(rec_a["fallback"]) != bool(base_item["record"]["fallback"]):
+            raise AssertionError(f"STOP-341-LEAK history fallback fold {fold_id} h {h}")
+    events_b = perturb_events_after(t311_events_by_series, asof, base[1]["proxy"], 441000 + fold_id)
+    with stop_on_fixedb_miss("STOP-341-LEAK", f"events fold {fold_id}"):
+        rebuilt_b = build_fold_graphs(events_b, fold_id, t312_folds)
+    for h in HORIZONS:
+        if not t341_same_columns(base[h]["results"], rebuilt_b[h]["results"]):
+            raise AssertionError(f"STOP-341-LEAK events fold {fold_id} h {h}")
+        if sorted(rebuilt_b[h]["edgeset"].edges) != sorted(base[h]["edgeset"].edges):
+            raise AssertionError(f"STOP-341-LEAK events edges fold {fold_id} h {h}")
+        if bool(rebuilt_b[h]["record"]["fallback"]) != bool(base[h]["record"]["fallback"]):
+            raise AssertionError(f"STOP-341-LEAK events fallback fold {fold_id} h {h}")
+    return sorted(base[1]["proxy"])
+
+
+def t341_second_build(fold_ids, workers):
+    def families(fold_id):
+        return fold_families(t311_events_by_series, fold_id, t312_folds)
+
+    with stop_on_fixedb_miss("STOP-341-DET", "second build"):
+        built = parallel_map(families, fold_ids, workers)
+    edges = {}
+    tables = {}
+    for fold_id, family in zip(fold_ids, built, strict=True):
+        for h, item in fold_graphs(family, fold_id, t312_folds).items():
+            edges[(fold_id, h)] = (item["edgeset"], item["record"])
+            tables[(fold_id, h)] = item["results"]
+    return edges, tables
+
+
+def t341_assert_same_build(edges_1, tables_1, edges_2, tables_2):
+    digest_1, digest_2 = edges_digest(edges_1), edges_digest(edges_2)
+    print("t341_digest", digest_1)
+    print("t341_second_digest", digest_2)
+    if digest_1 != digest_2:
+        raise AssertionError("STOP-341-DET digests differ")
+    tables_1_digest, tables_2_digest = tables_digest(tables_1), tables_digest(tables_2)
+    print("t341_tables_digest", tables_1_digest)
+    print("t341_second_tables_digest", tables_2_digest)
+    if tables_1_digest != tables_2_digest:
+        raise AssertionError("STOP-341-DET tables_digest differs")
+
+
+def t341_serial_control(results, fold_ids):
+    keys = [(fold_id, h) for fold_id in fold_ids for h in HORIZONS]
+    redone = dict(zip(keys, parallel_map(t312_family, keys, 1), strict=True))
+    if tables_digest(redone) != tables_digest({key: results[key] for key in keys}):
+        raise AssertionError(f"STOP-341-DET in-process rebuild of folds {list(fold_ids)} differs from the workers'")
+
+
+def synthetic_keys():
+    recorder = KeyRecorder()
+    for h in (1, 6):
+        recovery_trial(0, h, recorder)
+    for h in HORIZONS:
+        null_size_trial(0, h, recorder)
+    economy_trial(0, 1, recorder)
+    return recorder.keys
+
+
+def synthetic_tasks(chunk=100):
+    tasks = [("recovery", h, lo, lo + chunk) for h in (1, 6) for lo in range(0, 100, chunk)]
+    tasks += [("null", h, lo, lo + chunk) for h in HORIZONS for lo in range(0, 2000, chunk)]
+    tasks += [("fdp", 0, lo, lo + chunk) for lo in range(0, 200, chunk)]
+    tasks += [("economy", 1, lo, lo + chunk) for lo in range(0, 100, chunk)]
+    return tasks
+
+
+def synthetic_chunk(task):
+    kind, h, lo, hi = task
+    seeds = range(lo, hi)
+    if kind == "recovery":
+        return [recovery_trial(seed, h, FIXEDB_REF) for seed in seeds]
+    if kind == "null":
+        return [null_size_trial(seed, h, FIXEDB_REF) for seed in seeds]
+    if kind == "economy":
+        return [economy_trial(seed, h, FIXEDB_REF) for seed in seeds]
+    if kind == "fdp":
+        return [bh_fdp_trial(seed) for seed in seeds]
+    raise ValueError(f"unknown synthetic task kind {kind!r}")
+
+
+def synthetic_trials(tasks, outputs):
+    trials = {}
+    for (kind, h, _lo, _hi), output in zip(tasks, outputs, strict=True):
+        trials.setdefault((kind, h), []).extend(output)
+    return trials
 
 
 def edges_canonical(final_edges):
@@ -3151,6 +3343,14 @@ def edge_cache_coverage(cache):
 
 
 # 3.4.1-exec synthetic acceptance, invariants, leakage, determinism, cache
+import multiprocessing
+import time
+
+from abacus_core.model.graph_parallel import (
+    build_fixedb_refs, environment_record, fixedb_digest, graph_wall, parallel_map, pass2_plan, tables_digest,
+)
+
+t341_clock = time.perf_counter()
 
 t341_staging_a = {1: (1.00, 0.07), 6: (0.74, 0.05)}
 t341_staging_b = {1: 0.059, 3: 0.0725, 6: 0.054, 12: 0.035}
@@ -3158,25 +3358,14 @@ t341_staging_c = 0.0495
 t341_staging_d = 0.96
 
 
-def t341_same_columns(left, right):
-    keys = ["cause", "effect"]
-    a = left.sort_values(keys, kind="mergesort").reset_index(drop=True)
-    b = right.sort_values(keys, kind="mergesort").reset_index(drop=True)
-    if not a[keys].equals(b[keys]):
-        return False
-    for column in ("stat", "p_raw", "p_F"):
-        if not np.array_equal(
-            a[column].to_numpy(dtype=float),
-            b[column].to_numpy(dtype=float),
-            equal_nan=True,
-        ):
-            return False
-    return True
-
-
 # t341-synthetic
+FIXEDB_REF = build_fixedb_refs(synthetic_keys(), fixedb_reference, GRAPH_WORKERS, FIXEDB_REF)
+t341_tasks = synthetic_tasks()
+with stop_on_fixedb_miss("STOP-341-SYN", "synthetic stage"):
+    t341_trials_by = synthetic_trials(t341_tasks, parallel_map(synthetic_chunk, t341_tasks, GRAPH_WORKERS))
+t341_clock = graph_wall("synthetic", t341_clock)
 for t341_h in (1, 6):
-    t341_trials = [recovery_trial(t341_seed, t341_h, FIXEDB_REF) for t341_seed in range(100)]
+    t341_trials = t341_trials_by[("recovery", t341_h)]
     t341_xy = float(np.mean([trial[0] < SYNTHETIC_GATES["alpha"] for trial in t341_trials]))
     t341_yx = float(np.mean([trial[1] < SYNTHETIC_GATES["alpha"] for trial in t341_trials]))
     t341_f_xy = float(np.mean([trial[2] < SYNTHETIC_GATES["alpha"] for trial in t341_trials]))
@@ -3193,7 +3382,7 @@ for t341_h in (1, 6):
 
 t341_b_rates = {}
 for t341_h in HORIZONS:
-    t341_nulls = [null_size_trial(t341_seed, t341_h, FIXEDB_REF) for t341_seed in range(2000)]
+    t341_nulls = t341_trials_by[("null", t341_h)]
     t341_primary = float(np.mean([trial[0] for trial in t341_nulls]))
     t341_hac = float(np.mean([trial[1] for trial in t341_nulls]))
     t341_b_rates[t341_h] = (t341_primary, t341_hac)
@@ -3205,7 +3394,7 @@ for t341_h in HORIZONS:
     if not (t341_primary <= SYNTHETIC_GATES["b"][t341_h] and t341_primary < t341_hac):
         raise AssertionError("STOP-341-SYN size gate failed")
 
-t341_fdp = float(np.mean([bh_fdp_trial(t341_seed) for t341_seed in range(200)]))
+t341_fdp = float(np.mean(t341_trials_by[("fdp", 0)]))
 print(
     f"t341_c fdp {t341_fdp:.4f} staging {t341_staging_c:.4f} "
     f"match {round(t341_fdp, 4) == t341_staging_c}"
@@ -3213,7 +3402,7 @@ print(
 if t341_fdp > SYNTHETIC_GATES["c"]:
     raise AssertionError("STOP-341-SYN BH gate failed")
 
-t341_success = float(np.mean([economy_trial(t341_seed, 1, FIXEDB_REF) for t341_seed in range(100)]))
+t341_success = float(np.mean(t341_trials_by[("economy", 1)]))
 print(
     f"t341_d success {t341_success:.2f} staging {t341_staging_d:.2f} "
     f"match {round(t341_success, 2) == t341_staging_d}"
@@ -3251,62 +3440,20 @@ assert t341_overlap_raised
 print("t341_invariants_ok")
 
 # t341-leak
-for t341_fold_id in range(len(FOLD_ASOF)):
-    t341_asof = t312_folds[1][t341_fold_id].test_start
-    t341_hist, t341_flags = monthly_history_asof(
-        t311_events_by_series, t341_asof, t311_policies, t311_first_vintages, fallback=True,
-    )
-    t341_hist = t341_hist.loc[:t341_asof.to_period("M")]
-    t341_base = build_fold_graphs(t311_events_by_series, t341_fold_id, t312_folds)
-    print("t341_proxy", t341_fold_id, sorted(t341_base[1]["proxy"]))
-    for t341_h in HORIZONS:
-        t341_bound = t312_folds[t341_h][t341_fold_id].train_end + pd.offsets.MonthEnd(t341_h)
-        t341_hist_a = perturb_history_after(t341_hist, t341_bound, 341000 + t341_fold_id * 10 + t341_h)
-        t341_rep_a = represent_levels(t341_hist_a, t311_policies)
-        t341_z_a = apply_arm1(t341_rep_a, t311_flags)
-        t341_d_a = one_month_change(t341_rep_a)
-        t341_fold = t312_folds[t341_h][t341_fold_id]
-        t341_results_a = run_granger_family(
-            t341_d_a, t341_z_a, t341_fold, t341_h, t312_nodes, t312_overlap, FIXEDB_REF,
-        )
-        t341_raw_a, t341_raw_rec_a = raw_arm1_edgeset(
-            t341_results_a, t341_fold, t341_h, t312_nodes, t312_overlap,
-        )
-        t341_final_a, t341_rec_a = final_arm1_graph(
-            t341_raw_a, t341_raw_rec_a, t341_z_a, t341_fold, t341_h, t312_nodes, t312_overlap,
-        )
-        t341_base_item = t341_base[t341_h]
-        if not t341_same_columns(t341_base_item["results"], t341_results_a):
-            raise AssertionError(f"STOP-341-LEAK history fold {t341_fold_id} h {t341_h}")
-        if sorted(t341_final_a.edges) != sorted(t341_base_item["edgeset"].edges):
-            raise AssertionError(f"STOP-341-LEAK history edges fold {t341_fold_id} h {t341_h}")
-        if bool(t341_rec_a["fallback"]) != bool(t341_base_item["record"]["fallback"]):
-            raise AssertionError(f"STOP-341-LEAK history fallback fold {t341_fold_id} h {t341_h}")
-    t341_events_b = perturb_events_after(
-        t311_events_by_series, t341_asof, t341_base[1]["proxy"], 441000 + t341_fold_id,
-    )
-    t341_rebuilt_b = build_fold_graphs(t341_events_b, t341_fold_id, t312_folds)
-    for t341_h in HORIZONS:
-        if not t341_same_columns(t341_base[t341_h]["results"], t341_rebuilt_b[t341_h]["results"]):
-            raise AssertionError(f"STOP-341-LEAK events fold {t341_fold_id} h {t341_h}")
-        if sorted(t341_rebuilt_b[t341_h]["edgeset"].edges) != sorted(t341_base[t341_h]["edgeset"].edges):
-            raise AssertionError(f"STOP-341-LEAK events edges fold {t341_fold_id} h {t341_h}")
-        if bool(t341_rebuilt_b[t341_h]["record"]["fallback"]) != bool(t341_base[t341_h]["record"]["fallback"]):
-            raise AssertionError(f"STOP-341-LEAK events fallback fold {t341_fold_id} h {t341_h}")
+for t341_fold_id, t341_proxy in enumerate(parallel_map(t341_leak_fold, range(len(FOLD_ASOF)), GRAPH_WORKERS)):
+    print("t341_proxy", t341_fold_id, t341_proxy)
+t341_clock = graph_wall("leak", t341_clock)
 print("t341_leak_ok")
 
 # t341-determinism
-t341_second = {}
-for t341_fold_id in range(len(FOLD_ASOF)):
-    t341_again = build_fold_graphs(t311_events_by_series, t341_fold_id, t312_folds)
-    for t341_h, t341_item in t341_again.items():
-        t341_second[(t341_fold_id, t341_h)] = (t341_item["edgeset"], t341_item["record"])
+t341_pass2_ids, t341_pass2_workers = pass2_plan(len(FOLD_ASOF), GRAPH_WORKERS)
+print(f"t341_pass2 order=reversed workers={t341_pass2_workers}")
+t341_second, t341_second_tables = t341_second_build(t341_pass2_ids, t341_pass2_workers)
+t341_assert_same_build(FINAL_EDGES, GRANGER_RESULTS, t341_second, t341_second_tables)
 t341_digest = edges_digest(FINAL_EDGES)
 t341_second_digest = edges_digest(t341_second)
-print("t341_digest", t341_digest)
-print("t341_second_digest", t341_second_digest)
-if t341_digest != t341_second_digest:
-    raise AssertionError("STOP-341-DET digests differ")
+t341_clock = graph_wall("pass2", t341_clock)
+t341_serial_control(GRANGER_RESULTS, (0, len(FOLD_ASOF) // 2, len(FOLD_ASOF) - 1))
 EDGES_DIGEST = "d8188bababe1b8446c19de739716196420556f997c9435c88e9d13e115ed7286"
 assert edges_digest(FINAL_EDGES) == EDGES_DIGEST
 for t341_h in HORIZONS:
@@ -3359,11 +3506,23 @@ except KeyError:
 assert t341_cache_raised
 print("t341_cache_ok")
 
+# D-082 diagnostics: printed beside the pinned EDGES_DIGEST, never pinned themselves
+FIXEDB_DIGEST = fixedb_digest(FIXEDB_REF)
+TABLES_DIGEST = tables_digest(GRANGER_RESULTS)
+print("FIXEDB_DIGEST", FIXEDB_DIGEST)
+print("TABLES_DIGEST", TABLES_DIGEST)
+print("environment_record", json.dumps(environment_record(), sort_keys=True))
+assert not multiprocessing.active_children()
+t312_threads.restore_original_limits()
+
 
 # In[ ]:
 
 
 # inv911-run publication lags and construction overlap, checked before any model is built
+import time
+
+from abacus_core.model.graph_parallel import graph_wall, parallel_map
 from abacus_core.model.invariants import assert_publication_lags
 
 inv911_nodes = {t311_frozen["node_set"]["target"], *t311_frozen["node_set"]["predictors"]}
@@ -3385,17 +3544,20 @@ assert len(inv911_exceptions) == len(inv911_records)
 
 assert_no_overlap_anywhere(EDGE_CACHE, t312_overlap)
 
-inv911_origins = []
-inv911_used = set()
-for inv911_fold in t312_folds[1]:
-    for inv911_pos in inv911_fold.test_positions:
-        inv911_origin = pd.Timestamp(month_ends[inv911_pos])
-        inv911_history, _ = monthly_history_asof(
-            t311_events_by_series, inv911_origin, t311_policies, t311_first_vintages, fallback=True,
-        )
-        assert set(inv911_lags) <= set(inv911_history.columns)
-        inv911_used |= assert_publication_lags(inv911_history, inv911_origin, inv911_lags, inv911_exceptions)
-        inv911_origins.append(inv911_origin)
+inv911_clock = time.perf_counter()
+inv911_origins = [pd.Timestamp(month_ends[inv911_pos]) for inv911_fold in t312_folds[1] for inv911_pos in inv911_fold.test_positions]
+
+
+def inv911_check(inv911_origin):
+    inv911_history, _ = monthly_history_asof(
+        t311_events_by_series, inv911_origin, t311_policies, t311_first_vintages, fallback=True,
+    )
+    assert set(inv911_lags) <= set(inv911_history.columns)
+    return assert_publication_lags(inv911_history, inv911_origin, inv911_lags, inv911_exceptions)
+
+
+inv911_used = set().union(*parallel_map(inv911_check, inv911_origins, GRAPH_WORKERS))
+graph_wall("inv911", inv911_clock)
 
 assert pd.DatetimeIndex(inv911_origins).equals(pd.date_range("2000-01-31", "2025-12-31", freq="ME"))
 inv911_stamps = {inv911_o.strftime("%Y-%m-%d") for inv911_o in inv911_origins}

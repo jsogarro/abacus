@@ -250,7 +250,7 @@ class WiringTests(unittest.TestCase):
             "t312_folds": positions or folds(test_months), "month_ends": MONTH_ENDS,
             "t311_events_by_series": object(), "t311_policies": object(), "t311_first_vintages": object(),
             "monthly_history_asof": slice_history, "assert_no_overlap_anywhere": overlap_guard,
-            "EDGE_CACHE": edge_cache,
+            "EDGE_CACHE": edge_cache, "GRAPH_WORKERS": 1,
         }
         with mock.patch.object(invariants, "assert_publication_lags", lag_assertion):
             exec(compile(source or self.source, CELL_ID, "exec"), namespace)
