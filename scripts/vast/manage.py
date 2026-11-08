@@ -54,6 +54,10 @@ KNOWN_INSTANCE_STATUSES = {
     "rebooting", "unknown", "offline", "destroyed", "unavail",
 }
 TERMINAL_INSTANCE_STATUSES = {"stopped", "exited", "unknown", "offline", "destroyed", "unavail"}
+UNRESOLVED_STATUSES = {
+    "start_requested", "start_uncertain", "stop_requested", "stop_uncertain",
+    "destroy_requested", "destroy_uncertain",
+}
 STATE_STATUSES = {
     "creating", "create_uncertain", "provisioning", "ready", "readiness_failed",
     "readiness_timeout", "stop_requested", "stop_uncertain", "stopped",
@@ -1114,6 +1118,13 @@ def _cost_visibility(state: dict[str, Any], now: datetime) -> dict[str, Any]:
     }
 
 
+def _check_polling(timeout_seconds: int, poll_interval_seconds: int) -> None:
+    if not 1 <= timeout_seconds <= MAX_READINESS_TIMEOUT_SECONDS:
+        raise PlanError(f"readiness timeout must be between 1 and {MAX_READINESS_TIMEOUT_SECONDS} seconds")
+    if not 1 <= poll_interval_seconds <= MAX_POLL_INTERVAL_SECONDS:
+        raise PlanError(f"poll interval must be between 1 and {MAX_POLL_INTERVAL_SECONDS} seconds")
+
+
 def _wait_until_ready(
     binary: str,
     state_path: Path,
@@ -1237,10 +1248,7 @@ def run_create(
         )
     if _positive_id(offer_id) is None:
         raise PlanError("offer ID must be a positive integer")
-    if not 1 <= readiness_timeout_seconds <= MAX_READINESS_TIMEOUT_SECONDS:
-        raise PlanError(f"readiness timeout must be between 1 and {MAX_READINESS_TIMEOUT_SECONDS} seconds")
-    if not 1 <= poll_interval_seconds <= MAX_POLL_INTERVAL_SECONDS:
-        raise PlanError(f"poll interval must be between 1 and {MAX_POLL_INTERVAL_SECONDS} seconds")
+    _check_polling(readiness_timeout_seconds, poll_interval_seconds)
     requested_state = state_file.expanduser().resolve(strict=False)
     account_state = DEFAULT_STATE.expanduser().resolve(strict=False)
     if requested_state != account_state:
@@ -1344,10 +1352,7 @@ def _run_create_locked(
                 raise PlanError("recorded instance ID no longer matches private lifecycle identity")
             if labeled and any(_instance_id(item) != state["instance_id"] for item in labeled):
                 raise PlanError("multiple live resources carry the configured label; refusing to create")
-            if state["status"] in {
-                "start_requested", "start_uncertain", "stop_requested", "stop_uncertain",
-                "destroy_requested", "destroy_uncertain",
-            }:
+            if state["status"] in UNRESOLVED_STATUSES:
                 raise PlanError(
                     "a lifecycle outcome is unresolved; run the separate reconcile command before create"
                 )
@@ -1592,10 +1597,7 @@ def run_start(
             "start requires --confirm-remaining-budget-reviewed: the total cap is checked "
             "against an estimate, not your Vast bill; review remaining spend before each restart"
         )
-    if not 1 <= readiness_timeout_seconds <= MAX_READINESS_TIMEOUT_SECONDS:
-        raise PlanError(f"readiness timeout must be between 1 and {MAX_READINESS_TIMEOUT_SECONDS} seconds")
-    if not 1 <= poll_interval_seconds <= MAX_POLL_INTERVAL_SECONDS:
-        raise PlanError(f"poll interval must be between 1 and {MAX_POLL_INTERVAL_SECONDS} seconds")
+    _check_polling(readiness_timeout_seconds, poll_interval_seconds)
     path = _validated_state_path(state_file)
     with _state_lock(path):
         _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
@@ -1606,10 +1608,7 @@ def run_start(
         instance_id = state["instance_id"]
         actual_status = _status(instance)
 
-        if state["status"] in {
-            "start_requested", "start_uncertain", "stop_requested", "stop_uncertain",
-            "destroy_requested", "destroy_uncertain",
-        }:
+        if state["status"] in UNRESOLVED_STATUSES:
             raise PlanError("a lifecycle outcome is unresolved; run the separate reconcile command before start")
 
         if actual_status == "running":
@@ -1728,10 +1727,7 @@ def run_stop(
             config, path, binary=binary, runner=runner, require_resource_match=False
         )
         instance_id = state["instance_id"]
-        if state["status"] in {
-            "start_requested", "start_uncertain", "stop_requested", "stop_uncertain",
-            "destroy_requested", "destroy_uncertain",
-        }:
+        if state["status"] in UNRESOLVED_STATUSES:
             raise PlanError("a lifecycle outcome is unresolved; run the separate reconcile command before stop")
         before_status = _status(instance)
         if before_status in {"destroyed", "unavail"}:
