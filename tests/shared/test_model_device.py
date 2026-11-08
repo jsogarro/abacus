@@ -463,11 +463,20 @@ class PreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "wrong sum"):
                 cuda_preflight("cuda")
 
-    def test_a_worker_that_could_not_start_is_not_blamed_on_the_gpu(self):          # M2
-        with mock.patch.object(walkforward, "_map_spawned", side_effect=walkforward.WorkerSetupError("PYTHONHASHSEED differs")):
-            with self.assertRaisesRegex(RuntimeError, "could not start.*PYTHONHASHSEED differs") as raised:
-                cuda_preflight("cuda")
-        self.assertNotIn("CUDA kernel", str(raised.exception))
+    def test_a_real_spawn_pool_that_refuses_its_settings_is_not_blamed_on_the_gpu(self):   # M2, no GPU needed
+        # The refusal happens before the probe runs, so a CPU box reaches the same path a GPU box would.
+        done = run_pool_script("""
+import dataclasses
+real = walkforward._worker_settings
+walkforward._worker_settings = lambda: dataclasses.replace(real(), env={**real().env, "PYTHONHASHSEED": "zzz"})
+try:
+    walkforward.cuda_preflight("cuda")
+except RuntimeError as error:
+    print("raised", error)
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        self.assertRegex(done.stdout, r"raised a spawned worker could not start: .*PYTHONHASHSEED")
+        self.assertNotIn("CUDA kernel", done.stdout)
 
     def test_an_unknown_device_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "device"):
