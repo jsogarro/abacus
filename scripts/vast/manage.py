@@ -877,26 +877,25 @@ def _image_matches(observed: object, configured: object) -> bool:
     return observed == configured or (untagged and observed.startswith(configured + ":"))
 
 
-def _resource_matches(instance: dict[str, Any], identity: dict[str, Any]) -> bool:
-    """Match inventory resources only when label and advertised allocation agree."""
-    if instance.get("label") != identity["label"]:
-        return False
+def _image_identity_matches(instance: dict[str, Any], identity: dict[str, Any]) -> bool:
+    """Match the immutable template and image identity."""
     # The pinned Vast CLI's raw instance objects preserve API names.
     template_hash = instance.get("template_hash_id")
     image = instance.get("image_uuid")
-    image_digest = instance.get("image_digest")
     if template_hash is not None:
-        if template_hash != identity["template_hash"]:
+        if template_hash != identity.get("template_hash"):
             return False
-    elif not _image_matches(image, identity["image"]):
+    elif not _image_matches(image, identity.get("image")):
         return False
-    if image is not None and not _image_matches(image, identity["image"]):
+    if image is not None and not _image_matches(image, identity.get("image")):
         return False
-    if identity.get("image_digest") is not None and image_digest != identity["image_digest"]:
-        return False
+    return identity.get("image_digest") is None or instance.get("image_digest") == identity["image_digest"]
+
+
+def _requirements_met(instance: dict[str, Any], identity: dict[str, Any]) -> bool:
+    """The advertised GPU, GPU count, and resource minimums the config asked for."""
     requirements = identity["requirements"]
-    gpu_name = str(instance.get("gpu_name", "")).replace(" ", "_")
-    if gpu_name != requirements["gpu_name"]:
+    if str(instance.get("gpu_name", "")).replace(" ", "_") != requirements["gpu_name"]:
         return False
     exact_checks = (("num_gpus", requirements["num_gpus"]),)
     minimum_checks = (
@@ -916,6 +915,15 @@ def _resource_matches(instance: dict[str, Any], identity: dict[str, Any]) -> boo
     return True
 
 
+def _resource_matches(instance: dict[str, Any], identity: dict[str, Any]) -> bool:
+    """Match inventory resources only when label and advertised allocation agree."""
+    return (
+        instance.get("label") == identity["label"]
+        and _image_identity_matches(instance, identity)
+        and _requirements_met(instance, identity)
+    )
+
+
 def _known_state_identity_matches(
     instance: dict[str, Any], state: dict[str, Any],
 ) -> bool:
@@ -923,49 +931,14 @@ def _known_state_identity_matches(
     if _instance_id(instance) != state.get("instance_id") or instance.get("label") != state.get("label"):
         return False
     identity = state.get("identity")
-    if not isinstance(identity, dict):
-        return False
-    template_hash = instance.get("template_hash_id")
-    image = instance.get("image_uuid")
-    image_digest = instance.get("image_digest")
-    if template_hash is not None:
-        if template_hash != identity.get("template_hash"):
-            return False
-    elif not _image_matches(image, identity.get("image")):
-        return False
-    if image is not None and not _image_matches(image, identity.get("image")):
-        return False
-    if identity.get("image_digest") is not None and image_digest != identity.get("image_digest"):
-        return False
-
-    return True
+    return isinstance(identity, dict) and _image_identity_matches(instance, identity)
 
 
 def _known_state_resource_matches(
     instance: dict[str, Any], state: dict[str, Any],
 ) -> bool:
     """Verify that the recorded VM also meets its requested resource minimums."""
-    if not _known_state_identity_matches(instance, state):
-        return False
-    identity = state["identity"]
-    requirements = identity["requirements"]
-    if "gpu_name" not in instance or str(instance["gpu_name"]).replace(" ", "_") != requirements["gpu_name"]:
-        return False
-    checks = (
-        ("num_gpus", requirements["num_gpus"], True),
-        ("gpu_ram", requirements["gpu_ram_mb"], False),
-        ("cpu_ram", requirements["cpu_ram_mb"], False),
-        ("cpu_cores_effective", requirements["cpu_cores_effective"], False),
-        ("disk_space", identity["disk_gb"], False),
-    )
-    for field, expected, exact in checks:
-        observed = _num(instance, field)
-        if field not in instance or observed is None:
-            return False
-        matches = observed == float(expected) if exact else observed >= float(expected)
-        if not matches:
-            return False
-    return True
+    return _known_state_identity_matches(instance, state) and _requirements_met(instance, state["identity"])
 
 
 def _label_instances(instances: list[dict[str, Any]], label: str) -> list[dict[str, Any]]:
