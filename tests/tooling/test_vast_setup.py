@@ -329,18 +329,7 @@ class VastSetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             (root / "provenance").mkdir()
-            arguments = (
-                str(root),
-                "a" * 40,
-                "b" * 64,
-                "python:3.12.8-slim-bookworm@sha256:" + "c" * 64,
-                "NVIDIA GeForce RTX 5090",
-                "570.26.03",
-                "abacus-gpu:fixture",
-                "sha256:" + "d" * 64,
-                "abacus-gpu-runtime",
-                "3.12.8|2.8.0+cu128|12.8|/work/src/abacus_core/__init__.py",
-            )
+            arguments = self._manifest_arguments(root)
             result = run_shell(
                 'first=$(write_runtime_manifest "$@"); '
                 'second=$(write_runtime_manifest "$@"); '
@@ -480,18 +469,7 @@ class VastSetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             (root / "provenance").mkdir()
-            arguments = (
-                str(root),
-                "a" * 40,
-                "b" * 64,
-                "python:3.12.8-slim-bookworm@sha256:" + "c" * 64,
-                "NVIDIA GeForce RTX 5090",
-                "570.26.03",
-                "abacus-gpu:fixture",
-                "sha256:" + "d" * 64,
-                "abacus-gpu-runtime",
-                "3.12.8|2.8.0+cu128|12.8|/work/src/abacus_core/__init__.py",
-            )
+            arguments = self._manifest_arguments(root)
 
             result = run_shell(
                 'mktemp() { return 1; }; '
@@ -508,18 +486,7 @@ class VastSetupTests(unittest.TestCase):
             root = Path(temporary_directory)
             provenance = root / "provenance"
             provenance.mkdir()
-            arguments = (
-                str(root),
-                "a" * 40,
-                "b" * 64,
-                "python:3.12.8-slim-bookworm@sha256:" + "c" * 64,
-                "NVIDIA GeForce RTX 5090",
-                "570.26.03",
-                "abacus-gpu:fixture",
-                "sha256:" + "d" * 64,
-                "abacus-gpu-runtime",
-                "3.12.8|2.8.0+cu128|12.8|/work/src/abacus_core/__init__.py",
-            )
+            arguments = self._manifest_arguments(root)
 
             result = run_shell(
                 'mktemp() { local path="${1/XXXXXX/blocked}"; '
@@ -537,18 +504,7 @@ class VastSetupTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
             (root / "provenance").mkdir()
-            arguments = (
-                str(root),
-                "a" * 40,
-                "b" * 64,
-                "python:3.12.8-slim-bookworm@sha256:" + "c" * 64,
-                "NVIDIA GeForce RTX 5090",
-                "570.26.03",
-                "abacus-gpu:fixture",
-                "sha256:" + "d" * 64,
-                "abacus-gpu-runtime",
-                "3.12.8|2.8.0+cu128|12.8|/work/src/abacus_core/__init__.py",
-            )
+            arguments = self._manifest_arguments(root)
 
             result = run_shell(
                 'mv() { return 1; }; '
