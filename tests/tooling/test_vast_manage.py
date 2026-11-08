@@ -921,6 +921,7 @@ class LifecycleTests(unittest.TestCase):
     def test_start_waits_through_stopped_and_loading_statuses(self) -> None:
         state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
         state["instance_id"] = 771122
+        state["created_at"] = vast_manage._utc_now().isoformat()  # a known, tiny prior spend
         vast_manage._write_state(self.state_file, state)
         cli = FakeVastCli(start_detail_statuses=["stopped", "loading", "running"])
         cli.last_inventory = [valid_instance(actual_status="stopped")]
@@ -986,6 +987,7 @@ class LifecycleTests(unittest.TestCase):
     def test_start_checks_live_cost_then_starts_exact_stopped_instance(self) -> None:
         state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
         state["instance_id"] = 771122
+        state["created_at"] = vast_manage._utc_now().isoformat()  # a known, tiny prior spend
         state["last_actual_status"] = "stopped"
         vast_manage._write_state(self.state_file, state)
         cli = FakeVastCli()
@@ -1041,6 +1043,7 @@ class LifecycleTests(unittest.TestCase):
         instance = valid_instance(actual_status="stopped")
         state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
         state["instance_id"] = 771122
+        state["created_at"] = vast_manage._utc_now().isoformat()  # a known, tiny prior spend
         vast_manage._write_state(self.state_file, state)
         cli = FakeVastCli(inventories=[[instance]], start_failures=1)
         cli.last_inventory = [instance]
@@ -1332,6 +1335,45 @@ class LifecycleTests(unittest.TestCase):
         saved = json.loads(self.state_file.read_text(encoding="utf-8"))
         self.assertEqual(saved["runtime_deadline"], (now + timedelta(hours=12)).isoformat())
         self.assertEqual(result["cost_visibility"]["elapsed_hours"], 2.0)
+
+    def _stopped_since(self, created_at: object) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
+        state["instance_id"] = 771122
+        if created_at is not None:
+            state["created_at"] = created_at.isoformat()  # type: ignore[attr-defined]
+        vast_manage._write_state(self.state_file, state)
+
+    def _start(self, hours_after_create: float, cli: FakeVastCli) -> dict[str, object]:
+        return vast_manage.run_start(
+            self.config, acknowledge_manual_runtime=True, confirm_remaining_budget_reviewed=True,
+            state_file=self.state_file, runner=cli,
+            clock=lambda: self.T0 + timedelta(hours=hours_after_create),
+        )
+
+    def test_start_refuses_when_prior_spend_plus_this_start_would_break_the_total_cap(self) -> None:
+        # $1.25/h, 12 h per start, $50 cap: 30 h of prior spend is $37.50, and 37.50 + 15 > 50.
+        self._stopped_since(self.T0)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        with self.assertRaisesRegex(vast_manage.PlanError, "cumulative"):
+            self._start(30, cli)
+        self.assertFalse(any(call[1:3] == ["start", "instance"] for call in cli.calls))
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "stopped")
+
+    def test_start_allows_a_restart_that_exactly_fits_the_remaining_budget(self) -> None:
+        # 28 h prior = $35.00; 35.00 + 15.00 = 50.00, which is not over the cap.
+        self._stopped_since(self.T0)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        self.assertEqual(self._start(28, cli)["action"], "start")
+
+    def test_start_refuses_when_prior_spend_is_unknown(self) -> None:
+        self._stopped_since(None)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        with self.assertRaisesRegex(vast_manage.PlanError, "prior spend is unknown"):
+            self._start(1, cli)
+        self.assertFalse(any(call[1:3] == ["start", "instance"] for call in cli.calls))
 
     def test_start_accepts_the_exited_status_vast_reports_for_a_stopped_vm(self) -> None:
         # A stopped Vast VM reports actual_status "exited"; that left start refusing and

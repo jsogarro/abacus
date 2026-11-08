@@ -1577,7 +1577,8 @@ def _resolve_state_instance(
 def _manual_runtime_note() -> str:
     return (
         "There is no automatic stop or provider-enforced spend cap. Runtime and total values are "
-        "pre-action estimates; prior running intervals are not subtracted. Runtime overrun, transfer, "
+        "pre-action estimates; start refuses when the estimated spend so far (counted from create, so it errs high) "
+        "plus its own worst case would pass the total cap. Runtime overrun, transfer, "
         "and post-stop storage can increase actual charges."
     )
 
@@ -1627,13 +1628,13 @@ def run_start(
     if acknowledge_manual_runtime is not True:
         raise PlanError(
             "start requires explicit --acknowledge-manual-runtime: there is no automatic stop or "
-            "provider-enforced spend cap, prior running intervals are not subtracted, and transfer "
-            "plus post-stop storage are not included"
+            "provider-enforced spend cap, the cumulative check uses an estimate rather than the provider's bill, "
+            "and transfer plus post-stop storage are not included"
         )
     if confirm_remaining_budget_reviewed is not True:
         raise PlanError(
-            "start requires --confirm-remaining-budget-reviewed: prior running time and charges "
-            "are not tracked or subtracted; review remaining spend before each restart"
+            "start requires --confirm-remaining-budget-reviewed: the total cap is checked "
+            "against an estimate, not your Vast bill; review remaining spend before each restart"
         )
     if not 1 <= readiness_timeout_seconds <= MAX_READINESS_TIMEOUT_SECONDS:
         raise PlanError(f"readiness timeout must be between 1 and {MAX_READINESS_TIMEOUT_SECONDS} seconds")
@@ -1687,6 +1688,18 @@ def run_start(
             raise PlanError("current instance hourly price exceeds the configured hourly cap; start was not attempted")
         if active_total > max_total:
             raise PlanError("current instance active-runtime estimate exceeds the configured total cap; start was not attempted")
+        # The estimate counts every hour since create (stopped time too), so it errs high.
+        prior_spend = _cost_visibility(state, clock())["estimated_spend_usd"]
+        if prior_spend is None:
+            raise PlanError(
+                "prior spend is unknown (the recorded state has no usable create time or rate), so the "
+                "cumulative cap cannot be checked; start was not attempted"
+            )
+        if Decimal(str(prior_spend)) + active_total > max_total:
+            raise PlanError(
+                f"cumulative spend estimate ${prior_spend:.2f} plus this start's worst case "
+                f"${active_total:.2f} exceeds the configured total cap ${max_total}; start was not attempted"
+            )
 
         _stamp_runtime(state, config, clock(), created=False)
         state["status"] = "start_requested"
@@ -2135,15 +2148,15 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
         help=(
             "required for create/start: accept that runtime/total limits are pre-action checks; "
             "there is no automatic stop or provider-enforced spend cap, and transfer plus post-stop "
-            "storage are not included; start estimates do not subtract prior running intervals"
+            "storage are not included; start checks estimated spend so far plus its own worst case against the total cap"
         ),
     )
     parser.add_argument(
         "--confirm-remaining-budget-reviewed",
         action="store_true",
         help=(
-            "required for start: confirm that remaining spend was reviewed; prior runtime and "
-            "charges are not tracked or subtracted from the per-start estimate"
+            "required for start: confirm that remaining spend was reviewed; the cap check "
+            "uses estimated spend since create, not your Vast bill"
         ),
     )
     parser.add_argument(
@@ -2236,13 +2249,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise PlanError(
                     "start requires --acknowledge-manual-runtime because runtime and total values are "
                     "pre-start checks only; there is no automatic stop or provider-enforced spend "
-                    "cap, prior running intervals are not subtracted, and transfer plus post-stop "
+                    "cap, the cumulative check uses an estimate rather than the provider's bill, and transfer plus post-stop "
                     "storage are not included"
                 )
             if not args.confirm_remaining_budget_reviewed:
                 raise PlanError(
-                    "start requires --confirm-remaining-budget-reviewed because prior runtime and "
-                    "charges are not tracked or subtracted from the per-start estimate"
+                    "start requires --confirm-remaining-budget-reviewed because the cap check "
+                    "uses estimated spend since create, not your Vast bill"
                 )
             if (
                 args.offer_id is not None or args.instance_id is not None or args.ack_data_loss
