@@ -50,6 +50,18 @@ class ExecuteNotebookTests(unittest.TestCase):
         self.assertRegex(log, r"cell 2/2 ok [0-9.]+ s")
         self.assertIn("shell.execute_reply", saved.cells[1].metadata["execution"])  # per-cell end time for ranking
 
+    def test_markdown_cells_are_skipped_and_code_cells_numbered_among_themselves(self) -> None:
+        source = self.dir / "mixed.ipynb"
+        cells = [nbformat.v4.new_markdown_cell("# intro"), nbformat.v4.new_code_cell("x = 1"),
+                 nbformat.v4.new_markdown_cell("text"), nbformat.v4.new_code_cell("y = x + 1")]
+        nbformat.write(nbformat.v4.new_notebook(cells=cells), source)
+        output, log = self.dir / "out" / "mixed.ipynb", self.dir / "out" / "notebook.log"
+        output.parent.mkdir()
+        self.assertEqual(MODULE.execute(source, output, log), 0)
+        text = log.read_text(encoding="utf-8")
+        self.assertRegex(text, r"cell 1/2 ok [0-9.]+ s")
+        self.assertRegex(text, r"cell 2/2 ok [0-9.]+ s")
+
     def test_notebook_is_saved_after_every_cell(self) -> None:
         output = self.dir / "out" / "in.ipynb"
         code, _, _ = self._run(f"import pathlib; assert not pathlib.Path({str(output)!r}).exists()",
