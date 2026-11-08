@@ -42,7 +42,23 @@ work is copied back. Never leave it running to "come back later".
   token; teammates cannot write to their root-owned homes, so results go in the
   configured output directory. Tell teammates when the box will be stopped.
 
-## Procedure
+## Fast path (own box)
+
+After `install`, the API key, and a filled `infra/vast/instance.json`:
+
+```bash
+bash scripts/vast/session.sh up                  # plan, confirm, create/start, prepare, stage source_sha, setup, preflight
+bash scripts/vast/session.sh costs               # status, spend, caps, budget left
+bash scripts/vast/session.sh down --run <name>   # copy outputs back and verify, then stop
+```
+
+`up` prints the offer, price and caps before it rents and asks; `--yes` skips
+only that question, so show the user those figures first. `down` never stops or
+destroys before the copy is verified; `--destroy` needs `--run <name>` or
+`--no-outputs`. Use the manual procedure below when a step fails midway or you
+need a different path.
+
+## Procedure (manual reference)
 
 1. **Install the CLI.** `bash scripts/vast/session.sh install`, then export
    `VASTAI_BIN="$PWD/.venv-vast/bin/vastai"`. Check the account key once with

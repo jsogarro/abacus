@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
 import re
@@ -92,6 +93,370 @@ class SessionInstallTests(unittest.TestCase):
         result = subprocess.run(["bash", str(SESSION), "bogus"], capture_output=True, text=True, check=False)
         self.assertEqual(result.returncode, 2)
         self.assertIn("Usage:", result.stderr)
+
+
+SHA = "2af343bd96cb8b7a237542b9fa7a186e3643f74f"
+OTHER_FINGERPRINT = "SHA256:ConfigFingerprintMustNeverBePrintedAbc12345"
+
+PLAN = {
+    "caps": {"max_hourly_usd": 1.25, "max_total_usd": 100.0, "max_runtime_hours": 6},
+    "offers": [
+        {
+            "offer_id": 111, "gpu": {"name": "RTX_5090", "count": 1},
+            "host_capacity": {"effective_vcpus": 16},
+            "rates": {"total_offer_usd_per_hour_for_requested_storage": 2.0},
+            "cost_projection": {"active_period_total_usd_at_max_runtime": 12.0},
+            "active_period_estimate_within_caps": False,
+        },
+        {
+            "offer_id": 222, "gpu": {"name": "RTX_5090", "count": 1},
+            "host_capacity": {"effective_vcpus": 12},
+            "rates": {"total_offer_usd_per_hour_for_requested_storage": 0.55},
+            "cost_projection": {"active_period_total_usd_at_max_runtime": 3.3},
+            "active_period_estimate_within_caps": True,
+        },
+    ],
+}
+
+
+def stub(directory: Path, name: str, body: str) -> None:
+    path = directory / name
+    path.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8")
+    path.chmod(0o755)
+
+
+class SessionLifecycleHarness(unittest.TestCase):
+    """Run session.sh up/down/costs against PATH stubs and a temporary HOME."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.tmp = Path(temporary.name)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.fake = self.tmp / "fake"
+        self.fake.mkdir()
+        self.home = self.tmp / "home"
+        (self.home / ".abacus/vast").mkdir(parents=True)
+        self.outputs = self.tmp / "vast-outputs"
+        self.log = self.tmp / "calls.log"
+        self.log.touch()
+        self.config = self.tmp / "instance.json"
+        self.config.write_text(
+            json.dumps({
+                "source_sha": SHA, "operator_ssh_key_fingerprint": OTHER_FINGERPRINT,
+                "rental": {"max_hourly_usd": 1.25, "max_total_usd": 100.0, "max_runtime_hours": 6},
+            }),
+            encoding="utf-8",
+        )
+        (self.fake / "plan.json").write_text(json.dumps(PLAN), encoding="utf-8")
+        self.set_status("running", hourly=0.55)
+        log = f'echo "${{0##*/}} $*" >> "{self.log}"'
+        fake = self.fake
+        stub(self.bin, "manage", log + f"""
+case "$1" in
+  plan) cat "{fake}/plan.json" ;;
+  status) [[ -f "{fake}/status.json" ]] || {{ echo 'no reconciled private instance identity is available' >&2; exit 2; }}
+          cat "{fake}/status.json" ;;
+  create) echo '{{"action": "create", "instance_id": 123}}' ;;
+  *) echo '{{"action": "'"$1"'"}}' ;;
+esac""")
+        stub(self.bin, "vastai", log + "\necho ssh://root@203.0.113.7:2222")
+        stub(self.bin, "git", log + """
+[[ "$*" == *"cat-file -e"* && -f "%s/no_commit" ]] && exit 1
+exit 0""" % fake)
+        stub(self.bin, "sleep", "exit 0")
+        summary = (
+            "import os,sys\n"
+            "n=b=0\n"
+            "for r,_,fs in os.walk(sys.argv[-1]):\n"
+            "    for f in fs:\n"
+            "        n+=1; b+=os.path.getsize(os.path.join(r,f))\n"
+            "print(n,b)\n"
+        )
+        (fake / "summary.py").write_text(summary, encoding="utf-8")
+        stub(self.bin, "ssh", log + r"""
+inp="%(f)s/stdin.$$.$RANDOM"; cat > "$inp" 2>/dev/null || true
+if [[ "$*" == *"python3 -"* ]]; then
+  rm -f "$inp"
+  name="$(basename "$(echo "${@: -1}" | tr -d '"')")"
+  exec python3 "%(f)s/summary.py" "%(f)s/remote/$name"
+fi
+if [[ "$*" == *" true" && -s "%(f)s/ssh_fail" ]]; then
+  n=$(cat "%(f)s/ssh_fail"); echo $((n-1)) > "%(f)s/ssh_fail"; [[ $n -gt 0 ]] && exit 255
+fi
+exit 0""" % {"f": fake})
+        stub(self.bin, "scp", log + r"""
+dest="${@: -1}"
+if [[ "$*" == *"abacus/outputs/"* ]]; then
+  name="$(echo "$*" | sed 's/.*abacus.outputs.\([^ ]*\) .*/\1/')"
+  cp -R "%(f)s/remote/$name" "$dest/"
+  [[ -f "%(f)s/scp_drop" ]] && find "$dest/$name" -type f | head -1 | xargs rm -f
+fi
+exit 0""" % {"f": fake})
+
+    def set_status(self, actual: str, hourly: float = 0.55, spend: float = 1.1) -> None:
+        (self.fake / "status.json").write_text(json.dumps({
+            "action": "status", "instance_id": 123, "label": "abacus-gpu", "actual_status": actual,
+            "listed_hourly_usd": hourly,
+            "cost_visibility": {"elapsed_hours": 2.0, "estimated_spend_usd": spend, "warning": None},
+        }), encoding="utf-8")
+
+    def write_state(self, status: str, instance_id: int | None = 123) -> None:
+        (self.home / ".abacus/vast/vast-instance.json").write_text(
+            json.dumps({"status": status, "instance_id": instance_id}), encoding="utf-8"
+        )
+
+    def remote_run(self, name: str, files: dict[str, str]) -> None:
+        for relative, text in files.items():
+            target = self.fake / "remote" / name / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text, encoding="utf-8")
+
+    def session(self, *arguments: str, stdin: str = "") -> subprocess.CompletedProcess[str]:
+        env = {
+            "PATH": f"{self.bin}:{os.environ['PATH']}",
+            "HOME": str(self.home),
+            "ABACUS_VAST_MANAGE": str(self.bin / "manage"),
+            "ABACUS_VAST_CONFIG": str(self.config),
+            "ABACUS_VAST_OUTPUTS": str(self.outputs),
+            "ABACUS_VAST_SSH_INTERVAL": "0",
+            "ABACUS_VAST_SSH_ATTEMPTS": "3",
+            "VASTAI_BIN": str(self.bin / "vastai"),
+        }
+        return subprocess.run(
+            ["bash", str(SESSION), *arguments], input=stdin, capture_output=True, text=True, env=env, check=False
+        )
+
+    def calls(self) -> list[str]:
+        return self.log.read_text(encoding="utf-8").splitlines()
+
+    def called(self, prefix: str) -> list[str]:
+        return [line for line in self.calls() if line.startswith(prefix)]
+
+    def assertOrder(self, *needles: str) -> None:
+        position = -1
+        for needle in needles:
+            later = [i for i, line in enumerate(self.calls()) if needle in line and i > position]
+            self.assertTrue(later, f"{needle!r} missing or out of order in {self.calls()}")
+            position = later[0]
+
+
+class SessionUpTests(SessionLifecycleHarness):
+    def test_fresh_box_runs_the_whole_chain_in_order(self) -> None:
+        result = self.session("up", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertOrder(
+            "manage plan", "manage create", "vastai ssh-url 123", "ssh -o", "scp ", "ssh -o",
+        )
+        create = self.called("manage create")[0]
+        self.assertIn("--offer-id 222", create)
+        self.assertIn("--acknowledge-manual-runtime", create)
+        self.assertIn("--config " + str(self.config), create)
+        prep = [c for c in self.calls() if "root@203.0.113.7" in c and "--operator" in c][0]
+        self.assertIn("-p 2222", prep)
+        self.assertIn("bash -s -- --operator abacus", prep)
+        self.assertTrue(any(
+            "set -euo pipefail" in p.read_text(encoding="utf-8") or "#!/usr/bin/env bash" in p.read_text(encoding="utf-8")
+            for p in self.fake.glob("stdin.*")
+        ))
+        self.assertTrue(any(
+            "abacus@203.0.113.7" in c and "-P 2222" in c and ".bundle" in c for c in self.called("scp")
+        ))
+        self.assertTrue(any("instance.json" in c for c in self.called("scp")))
+        remote = "\n".join(p.read_text(encoding="utf-8") for p in self.fake.glob("stdin.*"))
+        self.assertTrue(any(
+            "abacus@203.0.113.7" in c and SHA in c and "https://github.com/jsogarro/abacus.git" in c
+            for c in self.called("ssh")
+        ))
+        self.assertIn("rm -f", remote)
+        self.assertTrue(any(
+            'setup.sh --root "$HOME/abacus"' in p.read_text(encoding="utf-8") for p in self.fake.glob("stdin.*")
+        ))
+        self.assertIn("-N -L", result.stdout)
+        self.assertIn("serve_notebook.py", result.stdout)
+
+    def test_prints_cost_and_caps_before_create_and_never_the_config(self) -> None:
+        result = self.session("up", "--yes")
+        self.assertIn("0.55", result.stdout)
+        self.assertIn("1.25", result.stdout)
+        self.assertIn("100", result.stdout)
+        self.assertNotIn(OTHER_FINGERPRINT, result.stdout + result.stderr)
+
+    def test_declining_the_prompt_creates_nothing(self) -> None:
+        result = self.session("up", stdin="n\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.called("manage create"), [])
+
+    def test_accepting_the_prompt_creates(self) -> None:
+        result = self.session("up", stdin="y\n")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.called("manage create")), 1)
+
+    def test_explicit_offer_id_is_used(self) -> None:
+        self.session("up", "--yes", "--offer-id", "111")
+        self.assertIn("--offer-id 111", self.called("manage create")[0])
+
+    def test_unknown_offer_id_is_refused_before_paying(self) -> None:
+        result = self.session("up", "--yes", "--offer-id", "999")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.called("manage create"), [])
+
+    def test_missing_source_commit_is_refused_before_paying(self) -> None:
+        (self.fake / "no_commit").touch()
+        result = self.session("up", "--yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(SHA, result.stderr)
+        self.assertEqual(self.called("manage create"), [])
+
+    def test_malformed_source_sha_is_refused(self) -> None:
+        self.config.write_text(json.dumps({"source_sha": "abc; reboot", "rental": {}}), encoding="utf-8")
+        result = self.session("up", "--yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual([c for c in self.calls() if not c.startswith("git ")], [])
+
+    def test_running_instance_is_reused_not_recreated(self) -> None:
+        self.write_state("ready")
+        result = self.session("up", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.called("manage create"), [])
+        self.assertEqual(self.called("manage plan"), [])
+        self.assertEqual(self.called("manage start"), [])
+        self.assertTrue(self.called("scp"))
+
+    def test_stopped_instance_is_started_with_acknowledgements(self) -> None:
+        self.write_state("stopped")
+        self.set_status("stopped")
+        result = self.session("up", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        start = self.called("manage start")[0]
+        self.assertIn("--acknowledge-manual-runtime", start)
+        self.assertIn("--confirm-remaining-budget-reviewed", start)
+        self.assertEqual(self.called("manage create"), [])
+        self.assertIn("0.55", result.stdout)
+
+    def test_stop_requested_state_is_reconciled_before_start(self) -> None:
+        self.write_state("stop_requested")
+        self.set_status("stopped")
+        self.session("up", "--yes")
+        self.assertOrder("manage reconcile", "manage start")
+
+    def test_unresolved_create_is_not_repeated(self) -> None:
+        self.write_state("create_uncertain", instance_id=None)
+        result = self.session("up", "--yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("reconcile", result.stderr)
+        self.assertEqual(self.called("manage create"), [])
+
+    def test_waits_for_ssh_then_continues(self) -> None:
+        self.write_state("ready")
+        (self.fake / "ssh_fail").write_text("2", encoding="utf-8")
+        result = self.session("up", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len([c for c in self.called("ssh") if c.endswith(" true")]), 3)
+
+    def test_gives_up_when_ssh_never_comes_up(self) -> None:
+        self.write_state("ready")
+        (self.fake / "ssh_fail").write_text("99", encoding="utf-8")
+        result = self.session("up", "--yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.called("scp"), [])
+
+
+class SessionDownTests(SessionLifecycleHarness):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_state("ready")
+        self.remote_run("run-1", {"timing.json": "{}", "nb/out.ipynb": "x" * 50})
+
+    def test_plain_down_stops_and_prints_status(self) -> None:
+        result = self.session("down")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.called("manage stop")), 1)
+        self.assertEqual(self.called("manage destroy"), [])
+        self.assertEqual(self.called("scp"), [])
+        self.assertTrue(self.called("manage status"))
+        self.assertIn("storage", result.stdout.lower())
+
+    def test_run_is_copied_and_verified_before_stop(self) -> None:
+        result = self.session("down", "--run", "run-1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.outputs / "run-1/timing.json").is_file())
+        self.assertOrder("scp ", "manage stop")
+
+    def test_size_mismatch_blocks_everything_destructive(self) -> None:
+        (self.fake / "scp_drop").touch()
+        result = self.session("down", "--destroy", "--run", "run-1", "--yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.called("manage stop"), [])
+        self.assertEqual(self.called("manage destroy"), [])
+
+    def test_destroy_needs_outputs_or_explicit_nothing_to_keep(self) -> None:
+        result = self.session("down", "--destroy", "--yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.called("manage destroy"), [])
+        self.assertEqual(self.called("manage stop"), [])
+
+    def test_destroy_after_verified_outputs(self) -> None:
+        result = self.session("down", "--destroy", "--run", "run-1", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        destroy = self.called("manage destroy")[0]
+        self.assertIn("--instance-id 123", destroy)
+        self.assertIn("--ack-data-loss", destroy)
+        self.assertOrder("scp ", "manage destroy")
+
+    def test_destroy_with_nothing_to_keep(self) -> None:
+        result = self.session("down", "--destroy", "--no-outputs", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(self.called("manage destroy")), 1)
+        self.assertEqual(self.called("scp"), [])
+
+    def test_destroy_prompt_declined_destroys_nothing(self) -> None:
+        result = self.session("down", "--destroy", "--no-outputs", stdin="n\n")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.called("manage destroy"), [])
+
+    def test_stopped_box_cannot_be_copied_from(self) -> None:
+        self.set_status("stopped")
+        result = self.session("down", "--run", "run-1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("up", result.stderr)
+        self.assertEqual(self.called("scp"), [])
+
+    def test_unsafe_run_name_is_refused(self) -> None:
+        for name in ("../x", "a b", "-r", "a;b"):
+            result = self.session("down", "--run", name)
+            self.assertNotEqual(result.returncode, 0, name)
+        self.assertEqual(self.called("scp"), [])
+
+    def test_existing_local_copy_is_not_overwritten(self) -> None:
+        (self.outputs / "run-1").mkdir(parents=True)
+        result = self.session("down", "--run", "run-1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.called("manage stop"), [])
+
+    def test_empty_remote_run_is_refused(self) -> None:
+        (self.fake / "remote/empty").mkdir(parents=True)
+        result = self.session("down", "--run", "empty")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.called("manage stop"), [])
+
+
+class SessionCostsTests(SessionLifecycleHarness):
+    def test_summarises_spend_caps_and_remaining_budget(self) -> None:
+        self.write_state("ready")
+        self.set_status("running", hourly=0.55, spend=1.1)
+        result = self.session("costs")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for expected in ("123", "running", "2.0", "1.1", "0.55", "1.25", "100", "98.9"):
+            self.assertIn(expected, result.stdout)
+        self.assertIn("storage", result.stdout.lower())
+
+    def test_reports_when_no_instance_is_recorded(self) -> None:
+        (self.fake / "status.json").unlink()
+        result = self.session("costs")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("no reconciled private instance", result.stderr)
 
 
 if __name__ == "__main__":

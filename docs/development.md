@@ -68,6 +68,40 @@ configuration; it is not stored in the Abacus instance or team config. Keep
 script uses it to find the pinned CLI even when Python's user scripts
 directory is not on `PATH`.
 
+### Quick start: your own box in three commands
+
+After the one-time setup above (CLI installed, API key set, and
+`infra/vast/instance.json` filled in with your SSH key fingerprint and
+`source_sha`), run these from your checkout. `source_sha` must be a commit your
+checkout has; `up` refuses otherwise, before renting anything.
+
+```bash
+bash scripts/vast/session.sh up                  # rent, prepare, stage the exact source, set up, preflight
+bash scripts/vast/session.sh costs               # spend so far against your caps
+bash scripts/vast/session.sh down --run <name>   # copy a run back, verify it, then stop
+```
+
+`up` runs `manage.py plan`, prints the cheapest offer inside your caps with its
+hourly price and the configured caps, and asks before it rents. `--yes` skips
+only that question, and `--offer-id <id>` picks a different offer from the
+plan. It then creates the VM (or starts your recorded stopped one, running
+`reconcile` first when a stop is unconfirmed), waits for SSH, runs
+`host_prep.sh` as root, sends the exact `source_sha` as a git bundle (no
+GitHub credentials reach the VM) with `instance.json` at mode 600, and runs
+`setup.sh` and `preflight.sh` as the `abacus` account. It ends by printing the
+SSH and notebook tunnel commands. Rerunning it reuses a running or stopped box
+instead of renting another.
+
+`down --run <name>` copies `~/abacus/outputs/<name>/` from the VM to
+`vast-outputs/<name>/` (git-ignored), checks the file count and total size
+against the VM, and only then stops the box. Without `--run` it just stops.
+A stopped box still bills for its disk; `down --destroy --run <name>` (or
+`--destroy --no-outputs` when there is nothing to keep) deletes it after a
+confirmation prompt and ends all charges. `--yes` skips only prompts, never
+the output check. `costs` shows hours, estimated spend, your caps and what is
+left under `max_total_usd`. The steps below are what these commands run, kept
+as the reference and as the fallback when one fails midway.
+
 ### Provision an instance
 
 The versioned `infra/vast/instance.example.json` is the shared team default.
