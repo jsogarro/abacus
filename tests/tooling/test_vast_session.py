@@ -276,6 +276,7 @@ class SessionUpTests(SessionLifecycleHarness):
             'setup.sh --root "$HOME/abacus"' in p.read_text(encoding="utf-8") for p in self.fake.glob("stdin.*")
         ))
         self.assertIn("-N -L", result.stdout)
+        self.assertIn("JupyterLab has no time limit", result.stdout)
         self.assertIn("serve_notebook.py", result.stdout)
 
     def test_prints_cost_and_caps_before_create_and_never_the_config(self) -> None:

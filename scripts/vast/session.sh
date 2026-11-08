@@ -366,6 +366,8 @@ Notebook: on the VM run  python3 scripts/vast/serve_notebook.py --root "\$HOME/a
 Tunnel (on your computer, second terminal):
           ssh -p $PORT -N -L 127.0.0.1:8888:127.0.0.1:8888 $OPERATOR@$HOST
 Then point VS Code at the tokenized http://127.0.0.1:8888/ URL the VM prints.
+JupyterLab has no time limit: stop the box when you are done. A headless --execute run stops itself
+after rental.max_runtime_hours (override with --max-hours).
 When done: scripts/vast/session.sh down --run <name>
 EOF
 }

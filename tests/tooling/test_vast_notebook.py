@@ -310,6 +310,27 @@ class VastNotebookTests(unittest.TestCase):
         stop = calls[4].args[0]
         self.assertEqual(stop[:2], ["docker", "stop"])  # SIGTERM first, so the notebook saves
         self.assertEqual(stop[-1], "abacus-run-run-8")
+        self.assertFalse(record["stop_failed"])
+
+    def test_a_failed_docker_stop_is_recorded_and_still_writes_timing(self) -> None:
+        expired = subprocess.TimeoutExpired(["docker", "run"], 3600)
+        for stop_result in (subprocess.CompletedProcess([], 1, "", "no such container"),
+                            subprocess.TimeoutExpired(["docker", "stop"], 120)):
+            with self.subTest(stop=type(stop_result).__name__):
+                name = f"run-stop-{type(stop_result).__name__}"
+                results = [
+                    subprocess.CompletedProcess([], 0, self.image_id + "\n", ""),
+                    subprocess.CompletedProcess([], 0, "GPU\n", ""),
+                    subprocess.CompletedProcess([], 0, "570.86.15\n", ""),
+                    expired, stop_result,
+                ]
+                with mock.patch.object(MODULE.subprocess, "run", side_effect=results), \
+                        mock.patch.object(MODULE.subprocess, "Popen", mock.MagicMock()):
+                    code = MODULE.timed_execute(self.root, name, monotonic=iter([0.0, 7200.0]).__next__, max_hours=1.0)
+                record = json.loads((self.root / "outputs" / name / "timing.json").read_text(encoding="utf-8"))
+                self.assertEqual(code, 124)
+                self.assertTrue(record["timed_out"])
+                self.assertTrue(record["stop_failed"])
 
     def test_a_run_inside_its_deadline_is_not_marked_timed_out(self) -> None:
         code, record, calls = self._timed_with_deadline("run-9", 1.0, subprocess.CompletedProcess([], 0, "", ""))
@@ -331,6 +352,7 @@ class VastNotebookTests(unittest.TestCase):
             (["--execute", "r"], {"ABACUS_RUN_MAX_HOURS": "4"}, 4.0),
             (["--execute", "r"], {}, None),
         ):
+            self.patch_config(None)
             with self.subTest(argv=argv, env=env), \
                     mock.patch.object(MODULE.sys, "argv", ["serve_notebook.py", *argv]), \
                     mock.patch.dict(MODULE.os.environ, env, clear=False), \
@@ -346,6 +368,46 @@ class VastNotebookTests(unittest.TestCase):
                 MODULE.main()
             timed.assert_not_called()
             timed.assert_not_called()
+
+    def patch_config(self, max_runtime_hours: float | None, *, present: bool = True) -> None:
+        path = self.root / "instance.json"
+        path.unlink(missing_ok=True)
+        if present and max_runtime_hours is not None:
+            path.write_text(json.dumps({"rental": {"max_runtime_hours": max_runtime_hours}}), encoding="utf-8")
+        patcher = mock.patch.object(MODULE, "CONFIG_PATH", path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _main_execute(self, *extra: str, env: dict[str, str] | None = None) -> tuple[object, str]:
+        with mock.patch.object(MODULE.sys, "argv", ["serve_notebook.py", "--execute", "r", *extra]), \
+                mock.patch.dict(MODULE.os.environ, env or {}), \
+                mock.patch.object(MODULE, "timed_execute", return_value=0) as timed, \
+                contextlib.redirect_stderr(__import__("io").StringIO()) as err:
+            MODULE.os.environ.pop("ABACUS_RUN_MAX_HOURS", None) if not env else None
+            MODULE.main()
+        return timed.call_args.kwargs.get("max_hours"), err.getvalue()
+
+    def test_headless_run_defaults_to_the_configs_max_runtime_hours(self) -> None:
+        self.patch_config(6)
+        self.assertEqual(self._main_execute()[0], 6.0)
+
+    def test_flag_and_env_override_the_config_limit(self) -> None:
+        self.patch_config(6)
+        self.assertEqual(self._main_execute("--max-hours", "2")[0], 2.0)
+        self.assertEqual(self._main_execute(env={"ABACUS_RUN_MAX_HOURS": "3"})[0], 3.0)
+
+    def test_headless_run_without_a_readable_config_warns_that_it_has_no_limit(self) -> None:
+        self.patch_config(None, present=False)
+        hours, err = self._main_execute()
+        self.assertIsNone(hours)
+        self.assertIn("no time limit", err)
+
+    def test_a_config_without_a_usable_limit_is_treated_as_missing(self) -> None:
+        self.patch_config(0)
+        (self.root / "instance.json").write_text('{"rental": {"max_runtime_hours": "x"}}', encoding="utf-8")
+        hours, err = self._main_execute()
+        self.assertIsNone(hours)
+        self.assertIn("no time limit", err)
 
     def test_a_bad_deadline_in_the_environment_is_a_usage_error_not_a_traceback(self) -> None:
         with mock.patch.object(MODULE.sys, "argv", ["serve_notebook.py", "--execute", "r"]), \
