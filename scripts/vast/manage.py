@@ -445,10 +445,6 @@ def _offer_matches(offer: dict[str, Any], config: dict[str, Any]) -> bool:
     return True
 
 
-def _optional_rate(offer: dict[str, Any], key: str) -> float | None:
-    return _num(offer, key)
-
-
 def build_plan(config: dict[str, Any], offers: list[dict[str, Any]]) -> dict[str, Any]:
     """Build a sanitized plan from locally validated config and raw search data."""
     template = config["template"]
@@ -462,9 +458,9 @@ def build_plan(config: dict[str, Any], offers: list[dict[str, Any]]) -> dict[str
         active_period_estimate = hourly * runtime_hours
         if not math.isfinite(active_period_estimate):
             raise PlanError("computed active-period cost exceeds the supported numeric range")
-        storage_rate = _optional_rate(offer, "storage_cost")
-        upload_rate = _optional_rate(offer, "inet_up_cost")
-        download_rate = _optional_rate(offer, "inet_down_cost")
+        storage_rate = _num(offer, "storage_cost")
+        upload_rate = _num(offer, "inet_up_cost")
+        download_rate = _num(offer, "inet_down_cost")
         # The CLI search uses --storage for the requested allocation, and
         # dph_total is the resulting total hourly offer price. Bandwidth is
         # usage-based; storage also continues while stopped until destruction.
@@ -557,17 +553,7 @@ def run_plan(
     runner: Any = subprocess.run,
 ) -> dict[str, Any]:
     _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
-    query = _offer_query(config)
-    command = [
-        "search", "offers", query,
-        "--type", "on-demand",
-        "--order", "dph_total",
-        "--limit", str(MAX_RESULTS),
-        "--storage", str(config["template"]["disk_gb"]),
-        "--raw",
-    ]
-    output = _run_cli(binary, command, runner=runner)
-    return build_plan(config, _parse_offers(output))
+    return build_plan(config, _search_offers(config, binary, runner))
 
 
 def _validated_state_path(path: Path) -> Path:
@@ -933,19 +919,22 @@ def _label_instances(instances: list[dict[str, Any]], label: str) -> list[dict[s
     ]
 
 
-def _offer_for_create(
-    config: dict[str, Any], offer_id: int, *, binary: str, runner: Any,
-) -> dict[str, Any]:
-    query = _offer_query(config)
+def _search_offers(config: dict[str, Any], binary: str, runner: Any) -> list[dict[str, Any]]:
     command = [
-        "search", "offers", query,
+        "search", "offers", _offer_query(config),
         "--type", "on-demand",
         "--order", "dph_total",
         "--limit", str(MAX_RESULTS),
         "--storage", str(config["template"]["disk_gb"]),
         "--raw",
     ]
-    offers = _parse_offers(_run_cli(binary, command, runner=runner))
+    return _parse_offers(_run_cli(binary, command, runner=runner))
+
+
+def _offer_for_create(
+    config: dict[str, Any], offer_id: int, *, binary: str, runner: Any,
+) -> dict[str, Any]:
+    offers = _search_offers(config, binary, runner)
     selected = [offer for offer in offers if _positive_id(offer.get("id")) == offer_id]
     if len(selected) != 1 or not _offer_matches(selected[0], config):
         raise PlanError("selected offer is no longer present within the configured resource and hourly caps")
@@ -981,9 +970,9 @@ def _state_for_create(
             "active_runtime_usd_estimate": round(
                 float(hourly or 0.0) * float(rental["max_runtime_hours"]), 2
             ),
-            "storage_usd_per_gb_month": _optional_rate(offer, "storage_cost"),
-            "upload_usd_per_gb": _optional_rate(offer, "inet_up_cost"),
-            "download_usd_per_gb": _optional_rate(offer, "inet_down_cost"),
+            "storage_usd_per_gb_month": _num(offer, "storage_cost"),
+            "upload_usd_per_gb": _num(offer, "inet_up_cost"),
+            "download_usd_per_gb": _num(offer, "inet_down_cost"),
             "configured_max_runtime_hours": rental["max_runtime_hours"],
             "configured_max_total_usd": rental["max_total_usd"],
         }
