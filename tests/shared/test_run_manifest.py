@@ -26,7 +26,10 @@ from abacus_core.run_manifest import (
 
 COMMIT = "ea5335f16352aeb4b129715d58cc1dff7666ec98"
 CONFIG_HASH = "c0" * 32
-PREREG_HASH = "ab" * 32
+#: The live lock, so a fixture run is admissible. PR-19.7 refuses any other digest
+#: once the pre-registration is frozen; `"ab" * 32` is the shape to fall back to if
+#: the lock is ever cleared.
+PREREG_HASH = ExperimentRun.FROZEN_PREREG_HASH or "ab" * 32
 
 
 def make_run(**changes: object) -> ExperimentRun:

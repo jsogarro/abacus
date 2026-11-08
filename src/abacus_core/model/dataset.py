@@ -20,8 +20,9 @@ at the fold's first test origin. And a series DU-001 proxies from its oldest
 vintage carries that vintage's publication date, which can be years after
 the origin and after the test origins too (PAYNSA's reference month 1999-12,
 used at the 2000-01 origin, was published in 2008). The reference months
-stay at or before the origin; the publication dates do not. PR-19.12
-therefore holds for non-proxied series only.
+stay at or before the origin; the publication dates do not. PR-19.12 exempts
+exactly those proxied values, logs them ``vintage_proxy=True`` and checks
+every other feature as before (Amendment 3 item 2).
 """
 from __future__ import annotations
 
