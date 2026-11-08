@@ -351,6 +351,80 @@ class VastSetupTests(unittest.TestCase):
             )
             self.assertEqual(manifest["gpu_device_probe"], "deferred_to_preflight")
 
+    def _manifest_arguments(self, root: Path, *, driver: str = "570.26.03", image_id: str = "d") -> tuple[str, ...]:
+        return (
+            str(root), "a" * 40, "b" * 64, "python:3.12.8-slim-bookworm@sha256:" + "c" * 64,
+            "NVIDIA GeForce RTX 5090", driver, "abacus-gpu:fixture", "sha256:" + image_id * 64,
+            "abacus-gpu-runtime", "3.12.8|2.8.0+cu128|12.8|/work/src/abacus_core/__init__.py",
+        )
+
+    def _write_manifest(self, root: Path, **kwargs: str) -> subprocess.CompletedProcess[str]:
+        return run_shell('write_runtime_manifest "$@"', *self._manifest_arguments(root, **kwargs))
+
+    def _live_manifests(self, root: Path) -> dict[str, str]:
+        return {
+            path.name: json.loads(path.read_text(encoding="utf-8"))["runtime_image_id"]
+            for path in (root / "provenance").glob("runtime-*.json")
+        }
+
+    def test_rebuilt_image_for_the_same_source_supersedes_the_old_manifest(self) -> None:
+        # `docker image prune` loses the image; the rebuild has a new id. That used to fail
+        # setup with "already exists with different contents" and leave a hand-delete as the fix.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "provenance").mkdir()
+            self.assertEqual(self._write_manifest(root).returncode, 0)
+
+            rebuilt = self._write_manifest(root, image_id="e")
+
+            self.assertEqual(rebuilt.returncode, 0, rebuilt.stderr)
+            self.assertEqual(list(self._live_manifests(root).values()), ["sha256:" + "e" * 64])
+            archived = list((root / "provenance" / "superseded").glob("runtime-*.json.*"))
+            self.assertEqual(len(archived), 1)
+            self.assertIn("sha256:" + "d" * 64, archived[0].read_text(encoding="utf-8"))
+            self.assertIn("superseded", rebuilt.stderr)
+
+    def test_rebuild_plus_driver_change_leaves_exactly_one_pinned_image(self) -> None:
+        # Two manifests with two image ids make serve_notebook refuse to run at all.
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "provenance").mkdir()
+            self._write_manifest(root, driver="570.26.03")
+
+            result = self._write_manifest(root, driver="575.51.03", image_id="e")
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(list(self._live_manifests(root).values()), ["sha256:" + "e" * 64])
+
+    def test_driver_change_without_a_rebuild_keeps_both_manifests(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "provenance").mkdir()
+            self._write_manifest(root, driver="570.26.03")
+
+            result = self._write_manifest(root, driver="575.51.03")
+
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(len(self._live_manifests(root)), 2)
+            self.assertEqual(len(set(self._live_manifests(root).values())), 1)
+            self.assertFalse((root / "provenance" / "superseded").exists())
+
+    def test_same_image_with_a_different_manifest_still_fails_with_recovery_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            (root / "provenance").mkdir()
+            self._write_manifest(root)
+            path = next((root / "provenance").glob("runtime-*.json"))
+            path.write_text(path.read_text(encoding="utf-8").replace("2.8.0+cu128", "2.7.0+cu126"), encoding="utf-8")
+
+            result = self._write_manifest(root)
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("different contents", result.stderr)
+            self.assertIn(str(path), result.stderr)
+            self.assertIn("superseded", result.stderr)  # where to move it, then rerun setup
+            self.assertIn("2.7.0+cu126", path.read_text(encoding="utf-8"))  # never rewritten in place
+
     def test_runtime_manifest_fails_when_temporary_file_cannot_be_created(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)

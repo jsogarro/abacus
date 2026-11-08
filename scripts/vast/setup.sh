@@ -565,6 +565,22 @@ ensure_base_image() {
     }
 }
 
+# A rebuilt image (after `docker image prune`, say) has a new id. Leaving the manifest of the lost
+# image would make setup fail and serve_notebook see two pinned images, so move it aside, not delete it.
+supersede_stale_runtime_manifests() {
+    local root="$1" source_sha="$2" lock_sha256="$3" image_id="$4"
+    local path="" recorded="" stamp=""
+    stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+    for path in "$root/provenance/runtime-${source_sha}-${lock_sha256:0:12}-"*.json; do
+        [[ -f "$path" && ! -L "$path" ]] || continue
+        recorded="$(sed -n 's/^  "runtime_image_id": "\(.*\)",$/\1/p' "$path")"
+        [[ "$recorded" != "$image_id" ]] || continue
+        mkdir -p "$root/provenance/superseded" || { fail "could not create $root/provenance/superseded"; return 1; }
+        mv "$path" "$root/provenance/superseded/${path##*/}.$stamp" || { fail "could not move aside $path"; return 1; }
+        printf 'note: runtime provenance %s superseded: the image id changed from %s to %s\n' "${path##*/}" "$recorded" "$image_id" >&2
+    done
+}
+
 write_runtime_manifest() {
     local root="$1"
     local source_sha="$2"
@@ -610,13 +626,14 @@ write_runtime_manifest() {
 }
 JSON
 )
-    if [[ -e "$manifest_path" || -L "$manifest_path" ]]; then
-        if [[ -L "$manifest_path" || ! -f "$manifest_path" ]] || [[ "$(<"$manifest_path")" != "$content" ]]; then
-            fail "runtime provenance already exists with different contents: $manifest_path"
-            return 1
-        fi
+    if [[ -f "$manifest_path" && ! -L "$manifest_path" && "$(<"$manifest_path")" == "$content" ]]; then
         printf '%s\n' "$manifest_path"
         return 0
+    fi
+    supersede_stale_runtime_manifests "$root" "$source_sha" "$lock_sha256" "$image_id" || return 1
+    if [[ -e "$manifest_path" || -L "$manifest_path" ]]; then
+        fail "runtime provenance already exists for this image with different contents: $manifest_path; inspect it, and if the image is the one you verified, move it into $root/provenance/superseded/ and rerun setup"
+        return 1
     fi
 
     temporary_path="$(mktemp "$root/provenance/.runtime.XXXXXX")" || {
