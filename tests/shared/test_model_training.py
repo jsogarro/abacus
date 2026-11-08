@@ -1,9 +1,7 @@
 """Task 4.3.2: AdamW groups with lower decay on linear heads, fixed epochs, no early stopping (PR-3.8, PR-10.2, PR-10.5, PR-19.6, D-064)."""
 import inspect
 import math
-import os
 import unittest
-from unittest import mock
 
 import torch
 from torch import nn
@@ -166,22 +164,6 @@ class FixedEpochTests(unittest.TestCase):
         with self.assertRaises(FloatingPointError):
             fit_fixed_epochs([m], step, make_optimizer(m), epochs=1)
         self.assertTrue(torch.equal(weight.detach(), before))
-
-    def test_a_cpu_fit_never_asks_the_driver_whether_a_stream_is_capturing(self):
-        # AdamW.step's CUDA-graph check calls torch.cuda.is_current_stream_capturing() whenever
-        # is_available() is true. On a GPU box that creates a CUDA context in the caller, and a
-        # process holding one cannot fork CUDA workers (the 2026-11-08 full-run failure). A CPU fit
-        # must hide the GPU from that check and put the environment back afterwards.
-        m, head, step = setup()
-        visible = lambda: os.environ.get("CUDA_VISIBLE_DEVICES") != ""      # NVML's view of CUDA_VISIBLE_DEVICES
-        before = dict(os.environ)
-        with mock.patch("torch.backends.cuda.is_built", return_value=True), \
-                mock.patch("torch.cuda.is_available", side_effect=visible), \
-                mock.patch("torch.cuda.is_current_stream_capturing",
-                           side_effect=AssertionError("a CPU fit touched the CUDA driver")) as capturing:
-            fit_fixed_epochs([m, head], step, make_optimizer(m, linear_heads=[head]), epochs=2)
-        capturing.assert_not_called()
-        self.assertEqual(dict(os.environ), before)
 
     def test_rejects_bad_epochs(self):
         m, _, step = setup()

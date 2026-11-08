@@ -197,7 +197,7 @@ class ForkedWorkerTests(unittest.TestCase):
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         self.assertEqual(done.stdout.strip().splitlines()[-1], "False")
 
-    def test_a_cpu_fit_in_the_parent_does_not_stop_forked_cuda_workers(self):   # the 2026-11-08 full-run failure
+    def test_a_cpu_fit_in_the_parent_does_not_stop_spawned_cuda_workers(self):   # the 2026-11-08 full-run failure (#215)
         serial, parallel = self.run_workers(1)["fits"], self.run_workers(2, "toy", "cpu-fit-first")
         self.assertEqual(serial, parallel["fits"])
         self.assertTrue(all(row[4] == "cuda" for row in parallel["fits"]))
