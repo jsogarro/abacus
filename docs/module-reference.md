@@ -2883,7 +2883,7 @@ the benchmark preflight is meant to run it first. It proves what the mocked
 `test_model_device.py` cannot: the model is on the GPU, the peak is this fit's
 and positive, a model or head left on the CPU is refused, the clock waits for the kernels, a rerun is bit-identical, two
 forked workers equal one, the parent stays uninitialised, and CPU and CUDA
-agree within DU-007's bound with dropout 0. Its determinism, worker and CPU-agreement
+agree within DU-008's bound with dropout 0. Its determinism, worker and CPU-agreement
 tests run at the shape the run fits (`tests/gpu/_production.py`: 30 nodes, 400
 edges over every relation, about 100 training origins, hidden 16, 20 epochs,
 linear head on), because the toy fold of `tests/shared` has too few scatter

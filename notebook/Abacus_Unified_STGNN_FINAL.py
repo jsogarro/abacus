@@ -4952,7 +4952,7 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # 
 # `ABACUS_6A_DEVICE` (default `cpu`) may be `cuda`: each forked worker then fits on the GPU, with cuBLAS, TF32 and cuDNN
 # set for deterministic refits and the parent not meant to initialise CUDA. Before any other work it runs one real kernel in two forked workers and raises if CUDA is unavailable or cannot run one, and
-# unless every fit ran on the GPU, in one device class, and recorded positive device memory. A CPU run and a CUDA run are compared within a stated tolerance, not equated (D-080, DU-007).
+# unless every fit ran on the GPU, in one device class, and recorded positive device memory. A CPU run and a CUDA run are compared within a stated tolerance, not equated (D-080, DU-008).
 # `timing.json` records the device class and `gpu_hours`, the stage's wall clock for one GPU; `fit_hours` sums the fits' own seconds and counts workers that share a GPU once each.
 
 # In[ ]:

@@ -129,7 +129,7 @@ CUDA fit path on a real GPU and every test skips without one, so it passes
 trivially on a laptop and in CI. Run it on the GPU box with
 `python -m unittest discover -s tests/gpu`; the Vast preflight is meant to run
 it before any benchmark or registered run and to refuse to start if it fails.
-Its CPU-versus-CUDA bound is DU-007's.
+Its CPU-versus-CUDA bound is DU-008's.
 
 A handful of test files spawn mypy subprocesses as typing canaries and share
 one on-disk incremental cache directory via `tests/shared/_mypy_cache.py`,

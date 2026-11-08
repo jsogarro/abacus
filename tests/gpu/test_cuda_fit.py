@@ -24,7 +24,7 @@ from abacus_core.model.walkforward import cuda_determinism, fit_one, map_forked,
 from test_model_walkforward import bits, inputs, spec  # noqa: E402
 
 CUDA = torch.cuda.is_available()
-# DU-007 (docs/DECISIONS.md): with dropout 0 and the same seed and inputs, max |forecast_cpu - forecast_cuda|
+# DU-008 (docs/DECISIONS.md): with dropout 0 and the same seed and inputs, max |forecast_cpu - forecast_cuda|
 # <= 1e-4 x the target's training scale, per forecast. Declared before any GPU result; a miss is a finding
 # reported to the owner, and this constant is never raised to fit the data.
 CPU_CUDA_BOUND = 1e-4
@@ -150,7 +150,7 @@ class CudaFitTests(unittest.TestCase):
                          fit_one(spec(epochs=1), data, device="cuda").inputs_digest)
 
     def test_cpu_and_cuda_agree_within_the_bound_without_dropout(self):
-        """DU-007 (b) at the run's shape: 20 epochs, hidden 16, 30 nodes, the linear head on."""
+        """DU-008 (b) at the run's shape: 20 epochs, hidden 16, 30 nodes, the linear head on."""
         data = production_inputs()
         on_cpu = fit_one(production_spec(dropout=0.0), data)
         on_gpu = fit_one(production_spec(dropout=0.0), data, device="cuda")
