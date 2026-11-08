@@ -312,6 +312,13 @@ class VastSetupTests(unittest.TestCase):
                 f"type=bind,source={source_snapshot},target=/work,readonly",
             )
             self.assertEqual(arguments[arguments.index("--workdir") + 1], "/work")
+            # The probe imports code from the staged source, so it runs unprivileged and read-only.
+            self.assertEqual(arguments[arguments.index("--cap-drop") + 1], "ALL")
+            self.assertEqual(arguments[arguments.index("--security-opt") + 1], "no-new-privileges")
+            self.assertIn("--read-only", arguments)
+            self.assertEqual(arguments[arguments.index("--tmpfs") + 1], "/tmp")
+            self.assertEqual(arguments[arguments.index("--user") + 1], f"{os.getuid()}:{os.getgid()}")
+            self.assertIn("HOME=/tmp", arguments)
             probe_code = arguments[arguments.index("-c") + 1]
             self.assertIn("import abacus_core", probe_code)
             self.assertIn("import abacus_core.materialize", probe_code)
@@ -424,6 +431,50 @@ class VastSetupTests(unittest.TestCase):
             self.assertIn(str(path), result.stderr)
             self.assertIn("superseded", result.stderr)  # where to move it, then rerun setup
             self.assertIn("2.7.0+cu126", path.read_text(encoding="utf-8"))  # never rewritten in place
+
+    def _build_in_errexit_free_context(self, root: Path, lock_file: Path, docker_body: str) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        # setup.sh calls build_runtime_image as `... || return 1`, where `set -e` is off, so each
+        # step inside must report its own failure instead of relying on errexit.
+        bin_directory = root / "bin"
+        bin_directory.mkdir()
+        log = root / "docker.log"
+        fake = bin_directory / "docker"
+        fake.write_text(f'#!/bin/sh\nprintf \'%s\\n\' "$*" >> "{log}"\n{docker_body}\n', encoding="utf-8")
+        fake.chmod(0o755)
+        (root / "release").mkdir()
+        environment = {**os.environ, "PATH": f"{bin_directory}:{os.environ['PATH']}"}
+        result = run_shell(
+            'if build_runtime_image "$@"; then echo REPORTED_SUCCESS; fi',
+            str(root), str(lock_file), "a" * 40, "b" * 64,
+            "python:3.12.8-slim-bookworm@sha256:" + "c" * 64, str(root / "release"),
+            env=environment,
+        )
+        return result, log.read_text(encoding="utf-8").splitlines() if log.exists() else []
+
+    def test_a_failed_docker_build_is_reported_as_a_build_failure_and_nothing_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            lock_file = root / "requirements-gpu.lock"
+            lock_file.write_text("torch==2.8.0\n", encoding="utf-8")
+
+            result, calls = self._build_in_errexit_free_context(
+                root, lock_file, '[ "$1" = image ] && exit 1\n[ "$1" = build ] && exit 1\nexit 0'
+            )
+
+            self.assertNotIn("REPORTED_SUCCESS", result.stdout)
+            self.assertIn("docker build failed", result.stderr)
+            self.assertNotIn("probe", result.stderr)  # not misreported as a failed probe
+            self.assertFalse([call for call in calls if call.startswith("run")], calls)
+
+    def test_a_missing_lock_file_stops_the_build_before_docker_is_called(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+
+            result, calls = self._build_in_errexit_free_context(root, root / "absent.lock", "exit 0")
+
+            self.assertNotIn("REPORTED_SUCCESS", result.stdout)
+            self.assertIn("could not copy the runtime lock", result.stderr)
+            self.assertEqual(calls, [])
 
     def test_runtime_manifest_fails_when_temporary_file_cannot_be_created(self) -> None:
         with tempfile.TemporaryDirectory() as temporary_directory:

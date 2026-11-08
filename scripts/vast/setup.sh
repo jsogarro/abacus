@@ -423,7 +423,11 @@ run_runtime_probe() {
     local probe_code=""
 
     probe_code="$(runtime_probe_code)"
+    # Unprivileged and read-only: the probe imports code from the staged source. It runs as the
+    # operator because setup.sh stages that source 0750, which a capability-free root cannot read.
     docker run --rm --network none \
+        --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL \
+        --env HOME=/tmp \
         --mount "type=bind,source=$source_snapshot,target=/work,readonly" \
         --workdir /work "$image_tag" \
         python -c "$probe_code" "$TORCH_VERSION" "$CUDA_RUNTIME_VERSION" 3.12.8 \
@@ -443,9 +447,11 @@ build_runtime_image() {
     local runtime_probe=""
     local image_id=""
 
-    BUILD_CONTEXT="$(mktemp -d "$root/.runtime-build.XXXXXX")"
-    cp "$lock_file" "$BUILD_CONTEXT/requirements-gpu.lock"
-    render_runtime_dockerfile "$BUILD_CONTEXT/Dockerfile" "$base_image"
+    # Callers run this as `build_runtime_image ... || return 1`, which turns `set -e` off in here,
+    # so every step reports its own failure.
+    BUILD_CONTEXT="$(mktemp -d "$root/.runtime-build.XXXXXX")" || { fail "could not create a build context under $root"; return 1; }
+    cp "$lock_file" "$BUILD_CONTEXT/requirements-gpu.lock" || { fail "could not copy the runtime lock into the build context"; return 1; }
+    render_runtime_dockerfile "$BUILD_CONTEXT/Dockerfile" "$base_image" || { fail "could not write the runtime Dockerfile"; return 1; }
 
     if image_metadata="$(docker image inspect --format '{{index .Config.Labels "io.abacus.source-sha"}}|{{index .Config.Labels "io.abacus.runtime-lock-sha256"}}|{{index .Config.Labels "io.abacus.python-base"}}' "$image_tag" 2>/dev/null)"; then
         if [[ "$image_metadata" != "$expected_labels" ]]; then
@@ -459,7 +465,7 @@ build_runtime_image() {
             --label "io.abacus.source-sha=$source_sha" \
             --label "io.abacus.runtime-lock-sha256=$lock_sha256" \
             --label "io.abacus.python-base=$base_image" \
-            "$BUILD_CONTEXT"
+            "$BUILD_CONTEXT" || { fail "docker build failed for $image_tag"; return 1; }
     fi
 
     runtime_probe="$(run_runtime_probe "$image_tag" "$source_snapshot")" || {
@@ -473,8 +479,8 @@ build_runtime_image() {
         return 1
     fi
 
-    rm -f "$BUILD_CONTEXT/Dockerfile" "$BUILD_CONTEXT/requirements-gpu.lock"
-    rmdir "$BUILD_CONTEXT"
+    rm -f "$BUILD_CONTEXT/Dockerfile" "$BUILD_CONTEXT/requirements-gpu.lock" || { fail "could not clean the build context"; return 1; }
+    rmdir "$BUILD_CONTEXT" || { fail "could not remove the build context $BUILD_CONTEXT"; return 1; }
     BUILD_CONTEXT=""
     GPU_IMAGE_TAG="$image_tag"
     GPU_IMAGE_ID="$image_id"

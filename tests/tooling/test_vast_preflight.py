@@ -176,6 +176,7 @@ class VastPreflightTests(unittest.TestCase):
             "    printf '%s\\n' \"$FAKE_GPU_TIER_OUTPUT\" >&2\n"
             "    exit \"${FAKE_GPU_TIER_STATUS:-0}\" ;;\n"
             "  esac\n"
+            "  printf '%s\\n' \"$*\" > \"$FAKE_DOCKER_LOG.probe-args\"\n"
             "  printf 'run\\n' >> \"$FAKE_DOCKER_LOG\"\n"
             "  cat \"$FAKE_PROBE_FILE\"\n"
             "  exit \"${FAKE_DOCKER_RUN_STATUS:-0}\"\n"
@@ -291,6 +292,16 @@ class VastPreflightTests(unittest.TestCase):
         self.assertIn(f"{os.getuid()}:{os.getgid()}", arguments)
         self.assertEqual(arguments[arguments.index(f"{os.getuid()}:{os.getgid()}") - 1], "--user")
         self.assertEqual(arguments[-4:], ["unittest", "discover", "-s", "tests/gpu"])
+
+    def test_cuda_probe_runs_unprivileged_with_a_read_only_root(self) -> None:
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        arguments = Path(f"{self.docker_log}.probe-args").read_text(encoding="utf-8").split()
+        for flag, value in (("--cap-drop", "ALL"), ("--security-opt", "no-new-privileges"),
+                            ("--tmpfs", "/tmp"), ("--user", f"{os.getuid()}:{os.getgid()}")):
+            self.assertEqual(arguments[arguments.index(flag) + 1], value, flag)
+        self.assertIn("--read-only", arguments)
+        self.assertIn("HOME=/tmp", arguments)
 
     def test_gpu_tier_failure_fails_preflight(self) -> None:
         (self.release / "tests" / "gpu").mkdir(parents=True)

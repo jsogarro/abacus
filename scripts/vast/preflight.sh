@@ -355,6 +355,8 @@ PYTHON
         else
             runtime_code="$(runtime_probe_code)"
             if probe_output="$(docker run --rm --pull=never --network none --gpus all \
+                --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL \
+                --env HOME=/tmp \
                 --mount "type=bind,source=$source_snapshot,target=/work,readonly" \
                 --workdir /work "$RUNTIME_IMAGE" python -c "$runtime_code" \
                 "$TORCH_VERSION" "$CUDA_RUNTIME_VERSION" "$GPU_NAME" "$GPU_COUNT" 2>/dev/null)"; then
