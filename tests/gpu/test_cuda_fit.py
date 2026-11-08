@@ -5,6 +5,7 @@ the GPU box with ``python -m unittest discover tests/gpu``; the benchmark's pref
 and refuse to start if it fails. It reuses the synthetic fold builders of ``tests/shared``.
 """
 import contextlib
+import dataclasses
 import json
 import os
 import subprocess
@@ -17,6 +18,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shared"))
 
+from _production import production_inputs, production_spec  # noqa: E402
 from abacus_core.model import walkforward  # noqa: E402
 from abacus_core.model.walkforward import cuda_determinism, fit_one, map_forked, run_matrix  # noqa: E402
 from test_model_walkforward import bits, inputs, spec  # noqa: E402
@@ -32,15 +34,30 @@ import json, sys, torch
 sys.path[:0] = json.loads(sys.argv[2])
 from abacus_core.model.walkforward import cuda_determinism, device_timing, run_matrix
 from test_model_walkforward import inputs, spec
+from _production import production_inputs, production_spec
 torch.use_deterministic_algorithms(True)
 torch.set_num_threads(1)
-specs = [spec(seed=s, epochs=3) for s in (0, 1, 2)] + [spec(seed=0, fold_id=1, epochs=3)]
+if sys.argv[3] == "production":                 # the shape the run fits: 30 nodes, 400 edges, hidden 16, 20 epochs, head on
+    specs = [production_spec(seed=s) for s in (0, 1)]
+    make = lambda key: production_inputs()
+else:
+    specs = [spec(seed=s, epochs=3) for s in (0, 1, 2)] + [spec(seed=0, fold_id=1, epochs=3)]
+    make = lambda key: inputs(key[0], key[1], arm=key[2])
 with cuda_determinism("cuda"):
-    results = run_matrix(specs, lambda key: inputs(key[0], key[1], arm=key[2]), workers=int(sys.argv[1]), device="cuda")
+    results = run_matrix(specs, make, workers=int(sys.argv[1]), device="cuda")
 device_timing(results, "cuda", wall_seconds=1.0)
 print(json.dumps({"fits": [[r.losses, [f.value for f in r.forecasts], r.h0.view(torch.int32).flatten().tolist(),
+                            [a.view(torch.int32).flatten().tolist() for a in r.attention],
                             r.device, r.peak_device_bytes > 0] for r in results],
                   "parent_initialised_cuda": torch.cuda.is_initialized()}))
+"""
+
+_PREFLIGHT_SCRIPT = """
+import sys, torch
+from abacus_core.model.walkforward import cuda_determinism, cuda_preflight
+with cuda_determinism("cuda"):
+    cuda_preflight("cuda")
+print(torch.cuda.is_initialized())
 """
 
 
@@ -103,6 +120,23 @@ class CudaFitTests(unittest.TestCase):
             fit_one(spec(epochs=1), inputs(), device="cuda")
         sync.assert_called()
 
+    def test_a_head_left_on_the_cpu_is_refused(self):                      # kills: the check covering only the model
+        class StuckHead(torch.nn.Linear):
+            def to(self, *args, **kwargs):
+                return self
+
+        data = dataclasses.replace(production_inputs(), make_head=lambda: StuckHead(2, 1))
+        with self.assertRaisesRegex(RuntimeError, "not on the GPU"):
+            fit_one(production_spec(), data, device="cuda")
+
+    def test_a_production_shape_rerun_is_bit_identical(self):         # PR-19.6 at 30 nodes, 400 edges, hidden 16, 20 epochs, head on
+        data = production_inputs()
+        first, again = (fit_one(production_spec(), data, device="cuda") for _ in range(2))
+        self.assertEqual(first.losses, again.losses)
+        self.assertEqual([f.value for f in first.forecasts], [f.value for f in again.forecasts])
+        for a, b in zip((first.h0, *first.attention, *first.embeddings), (again.h0, *again.attention, *again.embeddings)):
+            self.assertTrue(torch.equal(bits(a), bits(b)))
+
     def test_reruns_are_bit_identical(self):                          # PR-19.6 on one GPU, driver and torch
         data = inputs()
         first, again = (fit_one(spec(epochs=3), data, device="cuda") for _ in range(2))
@@ -116,11 +150,13 @@ class CudaFitTests(unittest.TestCase):
                          fit_one(spec(epochs=1), data, device="cuda").inputs_digest)
 
     def test_cpu_and_cuda_agree_within_the_bound_without_dropout(self):
-        data = inputs()
-        on_cpu = fit_one(spec(epochs=3, dropout=0.0), data)
-        on_gpu = fit_one(spec(epochs=3, dropout=0.0), data, device="cuda")
+        """DU-007 (b) at the run's shape: 20 epochs, hidden 16, 30 nodes, the linear head on."""
+        data = production_inputs()
+        on_cpu = fit_one(production_spec(dropout=0.0), data)
+        on_gpu = fit_one(production_spec(dropout=0.0), data, device="cuda")
         bound = CPU_CUDA_BOUND * float(data.scale.scale[0])
         gaps = [abs(a.value - b.value) for a, b in zip(on_cpu.forecasts, on_gpu.forecasts)]
+        self.assertEqual(len(gaps), len(on_cpu.forecasts))
         self.assertLessEqual(max(gaps), bound, f"max |dforecast| {max(gaps):.3g} against bound {bound:.3g}")
 
     def test_the_parent_that_has_used_cuda_cannot_fork_cuda_workers(self):
@@ -136,9 +172,9 @@ class CudaFitTests(unittest.TestCase):
 class ForkedWorkerTests(unittest.TestCase):
     """Each run is a fresh interpreter: the in-process tests above leave CUDA initialised, which forbids forking."""
 
-    def run_workers(self, workers):
+    def run_workers(self, workers, shape="toy"):
         done = subprocess.run(
-            [sys.executable, "-c", _WORKER_SCRIPT, str(workers), json.dumps(sys.path)],
+            [sys.executable, "-c", _WORKER_SCRIPT, str(workers), json.dumps(sys.path), shape],
             capture_output=True, text=True, env=os.environ | {"PYTHONHASHSEED": "0"}, check=False)
         self.assertEqual(done.returncode, 0, done.stderr[-2000:])
         return json.loads(done.stdout.strip().splitlines()[-1])
@@ -146,7 +182,17 @@ class ForkedWorkerTests(unittest.TestCase):
     def test_two_forked_workers_equal_one_bit_for_bit_and_ran_on_the_gpu(self):
         serial, parallel = self.run_workers(1)["fits"], self.run_workers(2)
         self.assertEqual(serial, parallel["fits"])
-        self.assertTrue(all(row[3] == "cuda" and row[4] for row in parallel["fits"]))
+        self.assertTrue(all(row[4] == "cuda" and row[5] for row in parallel["fits"]))
+
+    def test_two_forked_workers_equal_one_bit_for_bit_at_the_run_shape(self):
+        serial, parallel = self.run_workers(1, "production")["fits"], self.run_workers(2, "production")["fits"]
+        self.assertEqual(serial, parallel)
+
+    def test_the_kernel_preflight_runs_in_forked_workers_and_leaves_the_parent_uninitialised(self):
+        done = subprocess.run([sys.executable, "-c", _PREFLIGHT_SCRIPT], capture_output=True, text=True, check=False,
+                              env=os.environ | {"PYTHONPATH": os.pathsep.join(sys.path)})
+        self.assertEqual(done.returncode, 0, done.stderr[-2000:])
+        self.assertEqual(done.stdout.strip().splitlines()[-1], "False")
 
     def test_the_parent_of_forked_workers_never_initialises_cuda(self):   # D-080: the NVML check and the fork guard
         self.assertFalse(self.run_workers(2)["parent_initialised_cuda"])

@@ -2652,8 +2652,16 @@ either is missing or when determinism is set to `warn_only`.
 - `cuda_determinism(device)`: a context manager. For `"cuda"` it sets
   `CUBLAS_WORKSPACE_CONFIG=:4096:8` and `PYTORCH_NVML_BASED_CUDA_CHECK=1`, turns
   TF32 and `cudnn.benchmark` off and `cudnn.deterministic` on, calls
-  `require_cuda_ready`, and puts every setting back on exit; for `"cpu"` it does
+  `require_cuda_ready`, and puts every setting back on exit (the float32
+  matmul precision is saved and restored as such, because `allow_tf32` would
+  round `"medium"` up to `"high"`); for `"cpu"` it does
   nothing. Use it before forking.
+- `cuda_preflight(device) -> None`: for `"cuda"`, runs one real kernel
+  (`torch.ones(2, device="cuda").sum()`) in two forked workers through
+  `map_forked`, before any other stage, and raises `RuntimeError` naming the
+  worker failure or a wrong sum; a no-op for `"cpu"`. `is_initialized` sees
+  only torch's own lazy init and `require_cuda_ready` shows only that NVML
+  counts a GPU, so neither shows that a worker can run a kernel.
 - `device_class(device) -> dict[str, str | None]`: what a fit ran on, recorded
   with every fit and never hashed. CPU gives `device` and `torch`; CUDA adds
   `gpu_name`, `cuda` (`torch.version.cuda`) and `driver` (NVML through
@@ -2858,7 +2866,7 @@ outside the caller's root.
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
-`test_model_walkforward.py` (58), `test_model_device.py` (32), `test_model_artefacts.py` (23) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_walkforward.py` (58), `test_model_device.py` (37), `test_model_artefacts.py` (23) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
@@ -2868,14 +2876,20 @@ tests read the published `data/derived-v5/master_events.csv`: the December
 2025 required-history rejection and the check that no other scheduled
 forecast origin loses its history on this snapshot.
 
-`tests/gpu/test_cuda_fit.py` (12 tests) is the CUDA tier: it needs a CUDA
+`tests/gpu/test_cuda_fit.py` (16 tests) is the CUDA tier: it needs a CUDA
 device, skips every test without one, and is in no required suite and no CI
 job. It runs on the GPU box (`python -m unittest discover -s tests/gpu`), where
 the benchmark preflight is meant to run it first. It proves what the mocked
 `test_model_device.py` cannot: the model is on the GPU, the peak is this fit's
-and positive, the clock waits for the kernels, a rerun is bit-identical, two
+and positive, a model or head left on the CPU is refused, the clock waits for the kernels, a rerun is bit-identical, two
 forked workers equal one, the parent stays uninitialised, and CPU and CUDA
-agree within DU-007's bound with dropout 0.
+agree within DU-007's bound with dropout 0. Its determinism, worker and CPU-agreement
+tests run at the shape the run fits (`tests/gpu/_production.py`: 30 nodes, 400
+edges over every relation, about 100 training origins, hidden 16, 20 epochs,
+linear head on), because the toy fold of `tests/shared` has too few scatter
+collisions and too narrow matmuls to show a size-dependent difference. A
+fit's `wall_seconds` excludes CUDA context creation but includes a worker's
+first-fit library load, so a worker-count sweep should compare median fit times.
 
 ---
 

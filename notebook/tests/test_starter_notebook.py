@@ -481,7 +481,7 @@ class JointExecutionCellsTest(unittest.TestCase):
             return run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation",
                                  "ABACUS_6A_APPROVED_SELECTION": str(path)}, {"t6a_validation_matrix": matrix})
 
-    def drive(self, environment, matrix, validation_matrix=None, *, report=(3, 3), exclusions=()):
+    def drive(self, environment, matrix, validation_matrix=None, *, report=(3, 3), exclusions=(), preflight_error=None):
         """Run the real EXE cell on stubs; return what it asked the helper, scaler, panels and frames for."""
         import os
         from collections import namedtuple
@@ -500,7 +500,8 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         folds = {6: [fold(0, (0, 1, 2, 3), (12, 13)), fold(1, (0, 1, 2, 3, 4), (13, 14))],
                  12: [fold(0, (0, 1, 2), (14, 15)), fold(1, (0, 1, 2, 3), (16, 17))]}
-        seen = self.seen = SimpleNamespace(frames=[], scalers=[], panels=[], built=[], specs=None)
+        seen = self.seen = SimpleNamespace(frames=[], scalers=[], panels=[], built=[], specs=None, preflight=[],
+                                           preflight_error=preflight_error)
         EdgeKey = namedtuple("EdgeKey", "arm horizon fold_id n_nodes")
         nodes, seasonal = ("n0", "n1"), "seasonal"
 
@@ -533,6 +534,11 @@ class JointExecutionCellsTest(unittest.TestCase):
                                          peak_device_bytes=int(device == "cuda"), device_class={"device": device, "torch": "t"})
                          for s in specs)
 
+        def preflight(device):
+            seen.preflight.append((device, len(seen.frames)))
+            if seen.preflight_error:
+                raise RuntimeError(seen.preflight_error)
+
         def ensemble(results):
             return [SimpleNamespace(case=r.spec.case, value=f.value) for r in results if r.spec.seed == SEEDS[0]
                     for f in r.forecasts]
@@ -547,7 +553,8 @@ class JointExecutionCellsTest(unittest.TestCase):
             "t6a_matrix": matrix, "t6a_validation_matrix": validation_matrix,
         }
         with mock.patch.object(walkforward, "build_joint_fold_inputs_from_histories", helper), \
-                mock.patch.object(walkforward, "run_matrix", run), mock.patch.object(walkforward, "ensemble", ensemble):
+                mock.patch.object(walkforward, "run_matrix", run), mock.patch.object(walkforward, "ensemble", ensemble), \
+                mock.patch.object(walkforward, "cuda_preflight", preflight):
             printed = run_exe_cell({"ABACUS_6A_WORKERS": "1", **environment}, namespace)
         return seen, folds, namespace, printed
 
@@ -647,6 +654,19 @@ class JointExecutionCellsTest(unittest.TestCase):
         with mock.patch("torch.cuda.is_available", return_value=False), \
                 self.assertRaisesRegex(RuntimeError, "CUDA is not available"):
             self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "cuda"}, matrix)
+        self.assertEqual((self.seen.frames, self.seen.specs), ([], None))
+
+    def test_the_kernel_preflight_runs_before_any_frame_and_a_failure_stops_the_run(self):
+        from unittest import mock
+
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        with mock.patch("torch.cuda.is_available", return_value=True):
+            seen = self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "cuda"}, matrix)[0]
+            self.assertEqual(seen.preflight, [("cuda", 0)])                      # asked for cuda, before the first frame
+            with self.assertRaisesRegex(RuntimeError, "no kernel"):
+                self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "cuda"}, matrix, preflight_error="no kernel")
         self.assertEqual((self.seen.frames, self.seen.specs), ([], None))
 
     def test_a_cuda_run_fits_on_cuda_inside_the_determinism_settings_and_reports_that_device(self):

@@ -4951,7 +4951,7 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # a result, and real K > 1 stays blocked by D-063.
 # 
 # `ABACUS_6A_DEVICE` (default `cpu`) may be `cuda`: each forked worker then fits on the GPU, with cuBLAS, TF32 and cuDNN
-# set for deterministic refits and the parent not meant to initialise CUDA. It raises if CUDA is unavailable, and
+# set for deterministic refits and the parent not meant to initialise CUDA. Before any other work it runs one real kernel in two forked workers and raises if CUDA is unavailable or cannot run one, and
 # unless every fit ran on the GPU, in one device class, and recorded positive device memory. A CPU run and a CUDA run are compared within a stated tolerance, not equated (D-080, DU-007).
 # `timing.json` records the device class and `gpu_hours`, the stage's wall clock for one GPU; `fit_hours` sums the fits' own seconds and counts workers that share a GPU once each.
 
@@ -4965,7 +4965,8 @@ import time
 
 from abacus_core.model.run_specs import RunSpec
 from abacus_core.model.walkforward import (
-    build_joint_fold_inputs_from_histories, cuda_determinism, device_timing, ensemble, map_forked, run_matrix,
+    build_joint_fold_inputs_from_histories, cuda_determinism, cuda_preflight, device_timing, ensemble, map_forked,
+    run_matrix,
 )
 
 if os.environ.get("ABACUS_6A_FULL") == "1":
@@ -4973,7 +4974,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
     T6A_DEVICE = os.environ.get("ABACUS_6A_DEVICE", "cpu")
     with cuda_determinism(T6A_DEVICE):                                # an unknown or unavailable device fails before any work
-        pass
+        cuda_preflight(T6A_DEVICE)                                    # and so does a GPU that cannot run a kernel in a forked worker
     if T6A_PERIOD == "test":
         t6a_full_specs = t6a_matrix
     elif T6A_PERIOD == "validation":

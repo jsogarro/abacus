@@ -106,6 +106,30 @@ def require_cuda_ready() -> None:
         raise RuntimeError("cudnn.benchmark must be off; autotuning picks kernels by timing")
 
 
+def cuda_preflight(device: str) -> None:
+    """Run one real CUDA kernel in two forked workers, so an unusable GPU fails before any work (D-080).
+
+    ``torch.cuda.is_initialized`` is true only after torch's own lazy init, so it misses a context that
+    ``cuInit`` created behind it (an NVML fallback, an earlier ``device_count`` call), and ``require_cuda_ready``
+    shows only that a GPU is counted: neither shows that a worker can run a kernel (a driver older than the
+    wheel's CUDA, a wheel without kernels for this GPU). Call it inside ``cuda_determinism``, before any
+    other stage. A no-op for ``cpu``.
+    """
+    check_device(device)
+    if device == "cpu":
+        return
+
+    def probe(_: int) -> float:
+        return float(torch.ones(2, device="cuda").sum())
+
+    try:
+        sums = list(map_forked(probe, [0, 1], 2, device="cuda"))
+    except Exception as error:
+        raise RuntimeError(f"a forked worker could not run a CUDA kernel: {error}") from error
+    if sums != [2.0, 2.0]:
+        raise RuntimeError(f"a forked CUDA worker computed the wrong sum: {sums}")
+
+
 @contextmanager
 def cuda_determinism(device: str) -> Iterator[None]:
     """Set the process up for CUDA fits, then put every setting back; a no-op for ``cpu``.
@@ -120,7 +144,8 @@ def cuda_determinism(device: str) -> Iterator[None]:
     names = ("CUBLAS_WORKSPACE_CONFIG", "PYTORCH_NVML_BASED_CUDA_CHECK")
     saved_env = {name: os.environ.get(name) for name in names}
     cudnn, matmul = torch.backends.cudnn, torch.backends.cuda.matmul
-    saved_flags = (matmul.allow_tf32, cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic)
+    saved_flags = (cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic)
+    saved_precision = torch.get_float32_matmul_precision()   # allow_tf32 would round "medium" up to "high"
     os.environ["CUBLAS_WORKSPACE_CONFIG"], os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = ":4096:8", "1"
     try:
         matmul.allow_tf32 = cudnn.allow_tf32 = cudnn.benchmark = False
@@ -128,7 +153,8 @@ def cuda_determinism(device: str) -> Iterator[None]:
         require_cuda_ready()
         yield
     finally:
-        matmul.allow_tf32, cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic = saved_flags
+        cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic = saved_flags
+        torch.set_float32_matmul_precision(saved_precision)
         for name, value in saved_env.items():
             if value is None:
                 os.environ.pop(name, None)
@@ -453,6 +479,9 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu") -> FitRes
     then moved; ``inputs`` stay on the CPU (``inputs_digest`` reads them there) and the fit works on
     per-fit copies. A ``cuda`` fit refuses to run unless ``require_cuda_ready`` holds, checks that the
     parameters really sit on the GPU, and records the peak allocation, which must be positive.
+    ``wall_seconds`` starts after CUDA's context is created (``reset_peak_memory_stats`` triggers it), so
+    it excludes that one-off cost but includes a worker's first-fit cuBLAS and cuDNN load; a k-sweep should read
+    the median fit time, not the mean.
     """
     check_device(device)
     if (spec.horizon, spec.fold_id, spec.arm) != (inputs.horizon, inputs.fold.fold_id, inputs.arm):

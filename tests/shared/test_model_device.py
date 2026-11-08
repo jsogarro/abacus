@@ -16,7 +16,7 @@ import torch
 from abacus_core.model import walkforward
 from abacus_core.model.artefacts import prereg_digest, read_fit, write_fit
 from abacus_core.model.walkforward import (
-    FitResult, cuda_determinism, device_timing, fit_one, map_forked, run_matrix,
+    FitResult, cuda_determinism, cuda_preflight, device_timing, fit_one, map_forked, run_matrix,
 )
 from test_model_walkforward import bits, inputs, spec
 from test_model_walkforward import setUpModule, tearDownModule  # noqa: F401  one thread, deterministic (PR-19.6)
@@ -152,7 +152,43 @@ class ForkGuardTests(unittest.TestCase):
         fit.assert_not_called()
 
 
+class PreflightTests(unittest.TestCase):
+    def test_cpu_runs_nothing(self):
+        with mock.patch.object(walkforward, "map_forked") as forked:
+            cuda_preflight("cpu")
+        forked.assert_not_called()
+
+    def test_cuda_runs_one_kernel_in_two_forked_workers(self):
+        with mock.patch.object(walkforward, "map_forked", return_value=iter([2.0, 2.0])) as forked:
+            cuda_preflight("cuda")
+        self.assertEqual((forked.call_args.args[2], forked.call_args.kwargs["device"]), (2, "cuda"))
+
+    def test_a_worker_that_cannot_run_a_kernel_is_named_and_a_wrong_sum_is_refused(self):
+        with mock.patch.object(walkforward, "map_forked", side_effect=RuntimeError("initialization error")):
+            with self.assertRaisesRegex(RuntimeError, "could not run a CUDA kernel.*initialization error"):
+                cuda_preflight("cuda")
+        with mock.patch.object(walkforward, "map_forked", return_value=iter([2.0, 3.0])):
+            with self.assertRaisesRegex(RuntimeError, "wrong sum"):
+                cuda_preflight("cuda")
+
+    def test_an_unknown_device_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "device"):
+            cuda_preflight("tpu")
+
+
 class CudaDeterminismTests(unittest.TestCase):
+    def test_the_float32_matmul_precision_is_restored_not_rounded_up_to_high(self):
+        saved = torch.get_float32_matmul_precision()
+        torch.set_float32_matmul_precision("medium")
+        try:
+            with cuda_present(), mock.patch.dict(os.environ, {}):
+                with cuda_determinism("cuda"):
+                    self.assertEqual(torch.get_float32_matmul_precision(), "highest")
+                self.assertEqual(torch.get_float32_matmul_precision(), "medium")
+        finally:
+            torch.set_float32_matmul_precision(saved)
+
+
     def test_cpu_changes_nothing(self):
         before = dict(os.environ)
         with cuda_determinism("cpu"):
