@@ -113,6 +113,7 @@ class VastNotebookTests(unittest.TestCase):
         results = [
             subprocess.CompletedProcess([], 0, self.image_id + "\n", ""),
             subprocess.CompletedProcess([], 0, "GPU\n", ""),
+            subprocess.CompletedProcess([], 0, "570.86.15\n", ""),
             subprocess.CompletedProcess([], 0, "", ""),
         ]
         with mock.patch.object(MODULE.subprocess, "run", side_effect=results), \
@@ -133,6 +134,7 @@ class VastNotebookTests(unittest.TestCase):
         results = [
             subprocess.CompletedProcess([], 0, self.image_id + "\n", ""),  # image inspect
             subprocess.CompletedProcess([], 0, "NVIDIA GeForce RTX 5090\n", ""),  # nvidia-smi
+            subprocess.CompletedProcess([], 0, "570.86.15\n575.0\n", ""),  # driver version
             subprocess.CompletedProcess([], 0, "", ""),  # notebook run
         ]
         with mock.patch.object(MODULE.subprocess, "run", side_effect=results):
@@ -144,11 +146,13 @@ class VastNotebookTests(unittest.TestCase):
         self.assertEqual(record["source_sha"], self.sha)
         self.assertEqual(record["runtime_image_id"], self.image_id)
         self.assertEqual(record["gpus"], ["NVIDIA GeForce RTX 5090"])
+        self.assertEqual(record.get("gpu_driver"), "570.86.15")
 
     def test_timed_execute_records_failure_exit_code(self) -> None:
         clock = iter([0.0, 1.0])
         results = [
             subprocess.CompletedProcess([], 0, self.image_id + "\n", ""),
+            subprocess.CompletedProcess([], 9, "", ""),
             subprocess.CompletedProcess([], 9, "", ""),
             subprocess.CompletedProcess([], 3, "", ""),
         ]
@@ -158,6 +162,22 @@ class VastNotebookTests(unittest.TestCase):
         record = json.loads((self.root / "outputs" / "run-2" / "timing.json").read_text(encoding="utf-8"))
         self.assertEqual(record["exit_code"], 3)
         self.assertEqual(record["gpus"], [])
+        self.assertIn("gpu_driver", record)
+        self.assertIsNone(record["gpu_driver"])
+
+    def test_timed_execute_survives_missing_driver_query(self) -> None:
+        results = [
+            subprocess.CompletedProcess([], 0, self.image_id + "\n", ""),
+            subprocess.CompletedProcess([], 0, "GPU\n", ""),
+            FileNotFoundError("nvidia-smi"),
+            subprocess.CompletedProcess([], 0, "", ""),
+        ]
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=results):
+            code = MODULE.timed_execute(self.root, "run-7", monotonic=iter([0.0, 1.0]).__next__)
+        self.assertEqual(code, 0)
+        record = json.loads((self.root / "outputs" / "run-7" / "timing.json").read_text(encoding="utf-8"))
+        self.assertIn("gpu_driver", record)
+        self.assertIsNone(record["gpu_driver"])
 
     def test_timed_execute_refuses_existing_run_directory(self) -> None:
         (self.root / "outputs" / "run-1").mkdir()
@@ -177,6 +197,7 @@ class VastNotebookTests(unittest.TestCase):
         results = [
             subprocess.CompletedProcess([], 0, self.image_id + "\n", ""),
             subprocess.CompletedProcess([], 0, "GPU\n", ""),
+            subprocess.CompletedProcess([], 0, "570.86.15\n", ""),
             run_code if isinstance(run_code, BaseException) else subprocess.CompletedProcess([], run_code, "", ""),
         ]
         clock = iter([0.0, 1.0])

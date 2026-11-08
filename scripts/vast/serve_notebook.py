@@ -146,6 +146,15 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic) -> int
         ["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"],
         check=False, capture_output=True, text=True, timeout=30,
     )
+    try:
+        driver = subprocess.run(
+            ["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+            check=False, capture_output=True, text=True, timeout=30,
+        )
+        driver_lines = driver.stdout.splitlines() if driver.returncode == 0 else []
+        gpu_driver = driver_lines[0].strip() or None if driver_lines else None
+    except (OSError, subprocess.SubprocessError):
+        gpu_driver = None
     run_dir.mkdir()
     started_at = datetime.now(timezone.utc).isoformat()
     start = monotonic()
@@ -175,6 +184,7 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic) -> int
         "runtime_image_id": source[2],
         "settings": forwarded_settings(),
         "gpus": [line.strip() for line in gpus.stdout.splitlines() if line.strip()] if gpus.returncode == 0 else [],
+        "gpu_driver": gpu_driver,
         "started_at": started_at,
         "wall_seconds": wall,
         "exit_code": exit_code,

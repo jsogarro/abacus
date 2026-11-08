@@ -191,9 +191,9 @@ a little below the vCPU count. The forwarded settings are recorded in
 `timing.json`.
 
 The executed notebook and `timing.json` land in `$HOME/abacus/outputs/<run>/`.
-`timing.json` records the source commit, runtime image ID, GPU names,
-UTC start time, wall-clock seconds (including container start), and the exit
-code; a failing cell gives a non-zero exit code. During the run a background
+`timing.json` records the source commit, runtime image ID, GPU names, GPU
+driver version (null if unavailable), UTC start time, wall-clock seconds
+(including container start), and the exit code; a failing cell gives a non-zero exit code. During the run a background
 `nvidia-smi` sampler writes `nvidia-smi.csv` (1 s interval) next to it, and
 `timing.json` adds `gpu_util_mean`, `gpu_util_max`, `gpu_mem_used_mib_max`
 (null without samples), `gpu_sampler_error`, and `cpu_count`; the container
