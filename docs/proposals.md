@@ -1,0 +1,568 @@
+# Proposals: Granger power options and an ST-GNN explainer
+
+**Status: non-binding.** Nothing here changes the pre-registration. This file
+proposes options for the team to discuss, and it explains how the model works
+so everyone can follow the discussion. `docs/preregistration.md` and
+`docs/preregistration.FROZEN.md` are untouched. Where an option would depart
+from a locked rule, it says so and is labelled exploratory or future work.
+
+Sources of truth, in order: the code under `src/abacus_core/model/`,
+`docs/DECISIONS.md`, then `docs/preregistration.md`. Where the
+pre-registration's plan text and the code or DECISIONS disagree, the code and
+DECISIONS win. For example, the family size is 860 pairs (D-026), and D-071
+re-derives fit-row counts after Amendment 3 moved folds to quarterly
+re-estimation (PR-3.3). Every factual claim cites a decision ID, a
+pre-registration row, or `file:line`. A number that is arithmetic done for
+this document, rather than copied from a source, is marked "arithmetic".
+
+## Contents
+
+- [Prerequisites](#prerequisites)
+- [Part 1: Improving Granger power in Arm 1](#part-1-improving-granger-power-in-arm-1)
+- [Part 2: The ST-GNN and how this study uses it](#part-2-the-st-gnn-and-how-this-study-uses-it)
+- [Where to look next](#where-to-look-next)
+
+## Prerequisites
+
+Short definitions of the terms both parts rely on. Each is defined here,
+before its first use.
+
+**Time series and differencing.** A time series is one quantity measured
+every month, such as the CPI price index. A *level* is the raw value. A
+*difference* is this month minus last month. Differencing removes slow trends
+so that a series fluctuates around a stable mean (it becomes *stationary*).
+Arm 1 keeps each series in levels or differences it once, by a rule fixed in
+advance on 1990 to 1999 data (A-6.2). A log difference is approximately a
+percentage change.
+
+**The target.** The forecast target is annualised CPI inflation over the next
+h months, written π^h and defined as (1200/h)·[ln P(t+h) − ln P(t)] where P is
+the CPIAUCNS price index (PR-2.1). The study forecasts at h = 1, 3, 6 and 12
+months, with a separate model per horizon (PR-2.3). h = 6 is the one horizon
+that gates the success criterion (PR-1.5, PR-2.5).
+
+**OLS (ordinary least squares).** The standard way to fit a straight-line
+(linear) relationship by minimising squared errors. Many things below are
+"OLS fits": the Granger test regression, the starting point of the model's
+linear heads, and the benchmark the neural network must not do worse than.
+
+**Granger causality.** Series X "Granger-causes" series Y if X's past values
+improve a forecast of Y beyond what Y's own past already gives. It measures
+predictive precedence, not mechanism (PR-1.4). The test fits Y on its own
+lags plus X's lags and asks whether all of X's coefficients are zero. Here
+the regression uses 6 lags (p = 6, frozen by A-6.1 and A-10), four seasonal
+terms (Fourier-2) and a constant. That is 1 + 6 + 6 + 4 = 17 regressors, and
+the null hypothesis sets the 6 cause coefficients to zero (D-034, D-023).
+
+**HAC and fixed-b.** When the forecast horizon h is more than one month,
+consecutive target windows overlap, so regression errors are correlated.
+A *HAC* (heteroskedasticity and autocorrelation consistent) covariance
+estimator corrects the standard errors for that. With many regressors and
+about 100 rows, the HAC estimate is itself noisy, and the usual F reference
+distribution then rejects far too often (D-034). *Fixed-b* is a
+corrected reference distribution that accounts for this noise. The primary
+p-value is plain OLS F at h = 1 and fixed-b at h = 3, 6, 12 (D-024, DU-003).
+
+**Power, size and minimum detectable effect.** *Size* is how often a test
+falsely rejects a true null. *Power* is how often it correctly rejects a false
+one. The *minimum detectable effect* (MDE) is the smallest true effect the
+test finds with a chosen probability. A test with low power returns "no edge"
+for real relationships.
+
+**BH and FDR.** Testing many pairs at once produces false positives by
+chance. The Benjamini-Hochberg (BH) procedure takes all p-values in a *family*
+and keeps those that control the expected false discovery rate (FDR), the
+share of kept edges that are false, at a stated level q. Arm 1 uses q = 0.05
+on one family per (fold, horizon) (D-026). BH's guarantee holds only if the
+p-values are valid, which is why the lag order is frozen rather than chosen
+from the data (A-6.1).
+
+**Graph, node, edge.** A graph is a set of nodes joined by edges. Here each of
+the 30 series is a node (CPI plus 29 predictors) and an edge from X to Y means
+"X passed the Granger screen for predicting Y". Edges point from cause to
+effect (D-027, D-041).
+
+**TCN (temporal convolutional network).** A neural network that reads a
+series with sliding filters. In a *causal* TCN each output at month t uses
+only months up to t. *Dilation* spaces the filter taps apart so the network
+sees further back with few layers.
+
+**Attention.** A way for a node to weight its incoming messages. The network
+learns a score for each incoming edge and normalises the scores to sum to one,
+so a node listens more to some neighbours than others.
+
+**Walk-forward evaluation.** Fit on a window of past data, forecast the months
+just after it, then roll the window forward and repeat. It mimics real use,
+where the future is never available. *Purge* and *embargo* drop training
+months whose labels overlap, or sit next to, the test months, so no future
+information reaches the fit (PR-3.4, PR-3.5).
+
+**Fold, arm, label.** A *fold* is one walk-forward round: a training window
+and the test months after it. An *arm* is one experimental variant of the
+model; the study has five, which differ in how the graph is built (Part 2
+lists them). A *label* is the realised value a training row is scored
+against, here the realised π^h for that row's origin. An *origin* is the
+month a forecast is made from.
+
+**AR (autoregressive) and linear heads.** An AR model forecasts a series from
+its own past values. The model's *linear heads* are OLS-fitted linear terms
+(AR terms plus two extra columns) added to the network's output, so the
+network only has to learn what they miss.
+
+**R-GAT and RQ3.** An R-GAT is a relational graph attention network: graph
+attention (see above) with separate weights for each type of edge. RQ3 is the
+research question that reads the learned attention weights as predictive
+precedence, never as structural causation (PR-1.4).
+
+**Vintage and point-in-time.** Macro series are revised after first release.
+A *vintage* is the version of a series as published on a given date.
+*Point-in-time* data means a forecast made on a date uses only the vintage
+available then.
+
+**MASE.** Mean absolute scaled error: forecast error divided by the error of
+a simple random-walk forecast, so 1.0 means "no better than the random walk"
+and lower is better (A-14, whose denominator is the in-sample error of a
+matched-horizon random walk).
+
+**Pre-registration.** The team's locked plan (`docs/preregistration.md`),
+frozen before results exist. Rows are cited as A-n (amendment items) or
+PR-n.m (the numbered table). Decision-log rows are D-nnn, and deviations from
+the plan are DU-nnn.
+
+## Part 1: Improving Granger power in Arm 1
+
+### The problem
+
+Arm 1 builds a separate graph for each fold and horizon from Granger tests on
+that fold's training window only (A-6.1). Per D-034, each test runs on about
+97 to 116 training rows with 17 regressors, 6 lags, and a family of 860 pairs
+corrected by BH at q = 0.05. The 860 is 30 nodes giving 870 ordered pairs,
+minus 10 for the five construction-overlap pairs (D-026, A-9). D-034 records
+the consequence in its own words: the Arm 1 graphs are sparse at h = 6 and
+nearly Granger-empty at h = 12.
+
+The evidence behind that statement, from D-034 (synthetic data, so the real
+numbers depend on how many true edges exist and how strong they are):
+
+- With the primary fixed-b reference, detection of a planted edge with
+  coefficient 0.4 is 57% at h = 3, 22% at h = 6 and 4% at h = 12. At
+  coefficient 0.8 it is 100%, 71% and 12%.
+- At h = 1 the primary test is plain OLS F, and detection at coefficient 0.4
+  is 86.5%.
+- The pre-registered statistic with its F reference (HAC F) detects more
+  (73, 40 and 27% at coefficient 0.4) but is badly oversized: at a nominal 5%
+  it rejects 10.2 to 14.8% at h = 3, 7.6 to 12.6% at h = 6 and 10.2 to 15.6%
+  at h = 12.
+- When an empty graph results, A-6.1 substitutes the nearest-neighbour
+  correlation graph. D-034 warns the fallback rate may exceed the expected
+  under 10% of folds, and D-032 says it is reported as a finding.
+
+D-066 adds a second, separate limit. In a synthetic fold of real size
+(109 labels), the network recovered at most about 3% of a signal that OLS on
+the true regressor turns into an 86% loss reduction. D-066 draws the
+conclusion that a null result for the graph contribution is expected from low
+power and is not evidence that the graph carries no signal. Its noise setup
+is also described there as pessimistic, because real inputs are persistent
+and correlated.
+
+### Why power matters
+
+The study credits relational structure only if the Arm 1 graph beats both
+Arm 4 (rewired, same degree sequence) and Arm 5 (no graph) (A-7, PR-8.3).
+Arms 3 and 4 are matched to Arm 1's edge count and degree sequence (A-7,
+PR-8.1), so a sparse Arm 1 makes all three graph arms sparse together.
+The reasoning that follows is this document's, not a measured result.
+If Arm 1 finds few or no edges because the test lacks power, the three graph
+arms differ little from "no graph" by construction. The comparison then
+cannot tell "no useful relationships" from "relationships the screen could
+not see". Reporting power next to the results is what turns a null into
+something the reader can interpret. The pre-registration itself calls the
+screen underpowered at N = 30 and h = 6 when it explains why XGBoost is not
+given the Arm 1 neighbour set (A-13).
+
+More edges is not automatically better. A false edge sends a neighbour's
+noise into the node's message, and D-034 shows the cost of oversized tests:
+with HAC F p-values in a synthetic family of 860 tests, BH at q = 0.05 had a
+realised false-discovery rate of 44 to 92%, against a nominal 5%. A change
+that adds edges by loosening the test, instead of by adding information,
+trades a power problem for a noise problem.
+
+### Options, ranked
+
+The ranking weighs expected benefit against cost and against the distance from
+the locked design. "Pre-registration status" says what the team would need to
+do.
+
+| # | Option | Power gain | Cost | Pre-registration status |
+|---|---|---|---|---|
+| 1 | Report the DU-002 F-reference sensitivity | Moderate at h = 3 and 6; more edges but oversized | Low: p-values already stored | Already pre-registered (DU-002) |
+| 2 | Report a power analysis (MDE per horizon) | None to the graph; makes a null interpretable | Low | Adds a report, changes no rule; record in DECISIONS first |
+| 3 | Test only X to CPI (29 tests) | Large for CPI in-edges | Medium: new graph definition, arms 3 and 4 redefined | Contradicts D-023's all-pairs family; exploratory only |
+| 4 | Fewer lags or controls | Moderate, not measured | Medium: new simulation | Contradicts A-6.1, A-10, PR-7.2, PR-11.2; exploratory only |
+| 5 | More training rows per fold | Largest expected, not measured | High | Conflicts with PR-3.1 and D-067; exploratory or future work |
+
+#### Option 1: report the existing F-reference sensitivity
+
+DU-002 already pre-registers "Arm 1, F-reference sensitivity". It repeats
+Arm 1 with p-values from the HAC F reference at every horizon. Phase 3 stores
+both p-value columns for every tested pair and the per-(fold, h) BH survivor
+count under F, so the sensitivity graphs can be built without re-running any
+test (DU-002, D-024).
+
+- Gain: at coefficient 0.4, detection moves from 57 to 73% (h = 3), 22 to 40%
+  (h = 6) and 4 to 27% (h = 12). At coefficient 0.8 it moves from 71 to 90%
+  (h = 6) and 12 to 56% (h = 12). These are D-034's figures.
+- Catch: part of that gain is over-rejection, not information. The same
+  reference is oversized under the null (see above) and BH on it had a
+  realised false-discovery rate of 44 to 92% in the 860-test synthetic family
+  (D-034). Read the extra edges as a sensitivity bound, not a better graph.
+- Rules DU-002 sets: results are reported whatever they show, never used to
+  choose between the two references or to replace the primary graphs, and no
+  other rule may change because of them. Any proposal that uses this
+  sensitivity to switch the primary reference would break that rule.
+
+#### Option 2: report a power analysis next to the results
+
+Alongside each horizon's graph, report how large an edge the test could have
+found. D-034 already gives two points on the power curve per horizon for the
+primary test (coefficients 0.4 and 0.8) and one at h = 1. By itself that
+brackets the MDE once the team fixes a target power level. For example, at a
+target above 71% the MDE at h = 6 exceeds 0.8, and at a target above 57% and
+below 100% the h = 3 MDE lies between 0.4 and 0.8 (assuming power rises with
+the coefficient). A finer curve needs a small extra simulation, which
+would be new work.
+
+- Gain: no extra edges, but a reader can see which null results the test
+  could never have settled. It also supports honest wording of the
+  Granger-based claims around RQ3.
+- Caveat: D-034's coefficients are in the synthetic generator's units
+  (independent AR(1) pairs, 4,000 seeds each), not real effect sizes. The
+  team would need to fix a target power level before reporting an MDE.
+- Status: it adds a report and changes no locked rule. Record it in
+  `docs/DECISIONS.md` before any real-data Granger result is read, so it
+  cannot look chosen after the fact (PR-3.12 spirit).
+
+#### Option 3: test only X to CPI (exploratory)
+
+Test only the 29 pairs that point into CPI, instead of 860. The config lists
+29 predictors plus the CPIAUCNS target, and none of the five overlap pairs
+involves CPI, so the family would be 29 tests
+(`config/frozen_series_config_v1.json`, keys `node_set` and
+`construction_overlap_pairs`).
+
+- Gain: BH's cutoff for the smallest p-value is q/m, so going from m = 860 to
+  m = 29 relaxes it by a factor of 860/29, about 30 (arithmetic). Edges into
+  CPI are the ones the CPI forecast reads most directly. D-051 notes that CPI
+  attention is informative only where CPI has two or more in-edges, and that
+  fold 0 at h = 6 has 3.
+- Cost: the graph becomes a star into CPI, which drops every other edge among
+  the 29 predictors that the two R-GAT layers could route through. Arms 3 and
+  4 are defined from Arm 1's edge count and degree sequence (A-7), so they
+  would need redefining too.
+- Status: D-023 explicitly rejected this, because it leaves the pre-registered
+  all-pairs family undefined. Treat it as an exploratory analysis reported
+  separately, never as the Arm 1 graph, and log it as a deviation if it were
+  ever proposed as more.
+
+#### Option 4: fewer lags or controls (exploratory)
+
+D-034 attributes the oversizing to estimating the HAC covariance with many
+regressors, not only to serial correlation. A smaller regression (fewer cause
+lags, or fewer seasonal terms) estimates that covariance with less noise, so
+the direction of the gain is supported. Its size is not measured in any
+source, so "moderate" here is a judgement.
+
+- Cost: a new simulation per candidate specification.
+- Status: p = 6 and Fourier-2 are frozen permanently, because choosing either
+  adaptively breaks BH's uniformity assumption (A-6.1, A-10, PR-7.2,
+  PR-11.2). The pre-registration bars BIC-then-report-F by name. A fixed,
+  smaller specification chosen before seeing any real-data p-value would avoid
+  the data-driven-selection problem, but it would still be a deviation from a
+  locked row. Exploratory only.
+
+#### Option 5: more training rows per fold (exploratory or future work)
+
+Power rises with sample size, so the most direct fix is more rows. There are
+two ways to get them, and both have costs the record already documents.
+
+- Longer history: the study starts in 1990 and D-067 decided to keep it
+  pristine, with no pre-1990 CPI observations acquired. D-067 records that
+  adding the thirteen earlier CPI months would restore the registered
+  116 / 114 / 109 / 97 training counts at h = 1 / 3 / 6 / 12. That is a few
+  rows, not a step change.
+- Pooling across folds: this multiplies rows but mixes training windows that
+  the purge and embargo keep apart (PR-3.4, PR-3.5), and it weakens the
+  walk-forward leakage guarantees, so it needs its own leakage argument and
+  checks.
+- Status: it conflicts with the fixed 120-month window (PR-3.1) and with
+  D-067. Present it as exploratory or future work only.
+
+### Recommendation and honest caveat
+
+Adopt options 1 and 2. Both are cheap, both stay inside the pre-registration,
+and together they let a reader judge how much of a null result is "no signal"
+and how much is "no power". List options 3, 4 and 5 as exploratory or future
+work, each labelled as a deviation if it were ever used for a headline result.
+
+The caveat is a judgement, not a measurement: it is not established that more
+Granger power would change the outcome. Better edges only help if the model
+can use them, and D-066 reports that at this sample size the network recovered
+at most about 3% of a signal OLS would exploit, on a deliberately pessimistic
+synthetic design. A more powerful screen could therefore leave the headline
+comparison unchanged. The sources contain no run that separates the two
+effects, so the team should treat the expected benefit of options 3 to 5 as
+unknown.
+
+## Part 2: The ST-GNN and how this study uses it
+
+This part is for teammates who want to understand the model without reading
+the code first. Every statement below was checked against the code under
+`src/abacus_core/model/` and the cited DECISIONS rows.
+
+### The idea in plain terms
+
+A *spatio-temporal graph neural network* (ST-GNN) forecasts a set of
+related series by combining two ideas.
+
+- **Time** is handled by a temporal encoder. Here a causal TCN turns each
+  series' last few years into a short vector summarising that series' recent
+  behaviour.
+- **Space** (who relates to whom) is handled by a graph. Each series is a
+  node, the estimated graph says which nodes may send messages to which, and
+  a graph attention layer lets each node update its summary using its
+  neighbours' summaries.
+
+In this study the nodes are the 30 series (CPI plus 29 predictors, D-026),
+the edges are the ones the statistical screen estimated for the current fold,
+and the question is whether letting neighbours inform the CPI forecast helps
+beyond CPI's own history. That question is the primary hypothesis (PR-1.1),
+and the five arms below isolate it.
+
+### The pipeline
+
+```mermaid
+flowchart TD
+    PANEL["Point-in-time panel at the origin<br/>30 nodes, 6 features each"] --> TCN
+    TCN["Causal TCN, one set of weights for all nodes<br/>tcn.py: CausalTCN"] --> H0["h0: [B, T, N, 16]<br/>each node's own temporal summary"]
+    GRAPH["Fold graph, edges cause to effect<br/>Arm 1: Granger-BH survivors"] --> RGAT
+    H0 --> RGAT["Two relation-specific graph attention layers<br/>rgat.py: RGATStack"]
+    RGAT --> H2["h2: [B, T, N, 16]<br/>summary after neighbours' messages"]
+    H0 --> SKIP["Skip concatenation at the origin step<br/>ar_skip.py: skip_concat<br/>[h0 then h2], width 32 per node"]
+    H2 --> SKIP
+    SKIP --> G["Shared decoder g: 32 to 16 to 1<br/>last layer starts at zero<br/>decoder.py: MLPDecoder"]
+    G --> SCALE["mu + s * g for the CPI entry"]
+    LIN["Linear heads: AR terms and Food/Energy spreads<br/>jointly fitted by OLS on the fold"] --> SUM(("+"))
+    SCALE --> SUM
+    SUM --> OUT["Forecast of CPI inflation over the next h months"]
+```
+
+Walking through it, left to right and top to bottom:
+
+1. **Inputs (node features).** For each node and month the encoder reads six
+   features, in this order: `value`, `observed`, `sin_1`, `cos_1`, `sin_2`,
+   `cos_2` (D-037; `tensors.py:49`). `value` is the node's transformed series
+   standardised with mean and spread fitted on the fold's training rows only.
+   A month not yet observed carries value 0 and `observed` 0, so nothing is
+   forward-filled. The four sine and cosine terms encode the calendar month.
+2. **Temporal encoder, h0.** The TCN applies causal dilated convolutions with
+   kernel size 3 and a ReLU after each layer (`tcn.py:31`, `tcn.py:111`).
+   Padding is on the left only, so the output at month t cannot see later
+   months (`tcn.py:70-74`). One set of weights is shared across nodes
+   (`tcn.py:109`). The dilation set depends on the horizon: (1, 2, 4) at
+   h = 1, (1, 2, 4, 4) at h = 3, and (1, 2, 4, 8) at h = 6 and 12
+   (`tcn.py:37-42`). With kernel 3, the receptive field is 1 + 2·sum of
+   dilations, which is 15, 23, 31 and 31 months (arithmetic from
+   `tcn.py:receptive_field`), inside the registered bands (PR-10.4,
+   `tcn.py:45-50`). Hidden width is 16 (`tcn.py:32`, PR-11.1).
+3. **Graph attention, h1 and h2.** There are two layers (`rgat.py:27`,
+   PR-10.5). In each layer, a node's new state is a transform of its own
+   previous state plus attention-weighted messages from the nodes with edges
+   into it (`rgat.py:127-128`, D-051). Attention is normalised over a node's
+   incoming edges, with one weight matrix and one attention vector pair per
+   relation. Only relation 0 (macro to macro) has edges in V1, and the other
+   two slots are reserved (D-051, `edges.py:31-33`). Edges are used as binary
+   present/absent; the stored edge weights are not read (D-050). The layers
+   run at every time step with the fold's fixed graph, and an edge is live
+   only while both of its ends are present (D-052, `rgat.py:123`). There is
+   an ELU nonlinearity between the layers and none after the second
+   (`rgat.py:169`). The state after layer 1 is h1 and after layer 2 is h2.
+4. **Skip concatenation (D-059, D-073).** The decoder reads both h0 and h2,
+   concatenated with h0 first, at the origin step (`ar_skip.py:788-811`).
+   Neither is detached or overwritten, so the node keeps its own temporal
+   summary even if the graph adds nothing.
+5. **Shared decoder g (D-061).** One small network, 32 inputs to 16 hidden
+   units (ELU, dropout) to one output, is applied to every node
+   (`decoder.py:30-45`). Its last layer is initialised to zero
+   (`decoder.py:39-40`), so at the start of training g outputs 0 and the
+   forecast is just the linear heads. The graph must earn any contribution
+   during training (A-2, D-061). Target k is rescaled as
+   `mu_k + s_k * g` using the training-window mean and spread
+   (`decoder.py:100`).
+6. **Linear heads (D-058, D-061, D-068, DU-006).** The CPI forecast adds
+   explicit linear terms to g. The AR head uses CPI's own history: recent
+   monthly changes `d0..d2`, cumulative changes (`c3`, `c6`, `c12` as the
+   horizon requires), a 12-month volatility term `sd12`, and Fourier-2
+   (`ar_skip.py:204-214`, D-054, DU-005). The decomposition head adds two
+   columns, Energy minus Core and Food minus Core spreads (DU-006). Both
+   heads are fitted together by one OLS with an intercept on the fold's
+   training rows and copied in as the starting weights, so at step 0 the
+   forecast equals the joint OLS fit, and "g equal to zero" reproduces the
+   linear benchmark (D-061; `decomposition.py:689`). They are added to the
+   CPI entry only (`decoder.py:101-104`).
+
+Fit membership and eligibility matter for what "training rows" means:
+origins that lack thirteen consecutive months of CPI history are excluded from
+the whole model's training, not just the AR fit (D-060, D-071). In the first
+folds that leaves 96 to 108 rows at h = 6, as D-071 records.
+
+### Training
+
+Training is deliberately simple and short, because the sample is small.
+
+- Optimiser: AdamW with learning rate 3e-3, weight decay 0.1 for the main
+  weights, a lower decay of 0.01 for the linear heads, no decay on biases, and
+  a head learning rate one tenth of the main rate (`training.py:21-25`,
+  D-064). Dropout is 0.1.
+- Budget: 20 full-batch epochs, with no early stopping and no validation
+  carve-out inside a fold (`training.py:26`, PR-3.8, D-066). D-064 first set
+  300 epochs. D-066 replaced it after a synthetic fold of real size showed
+  that 300 epochs let g fit noise, giving an out-of-sample error 1.52 times
+  that of the nested OLS on pure-noise inputs, while 20 epochs gave 1.014.
+- Tuned parameters: learning rate, hidden width (16 or 32), dropout and
+  λ, on the 2000 to 2009 validation period (D-051, D-066, PR-11.1). The
+  learning-rate grid must reach down to 3e-5, where g stays at zero and
+  Arm 1 equals the AR benchmark, so tuning can choose "no graph benefit"
+  itself (D-066).
+- Scale of the problem: about 109 labels per fold at h = 6 against roughly
+  4,200 to 5,000 shared parameters at width 16, a labels-to-parameters ratio
+  of about 0.024 for the CPI-only case (PR-3.6, pre-registration Part B.3).
+  This is why training stays short and the linear heads carry the baseline.
+
+### The two supervision cases (Hypothesis 2)
+
+H2 is instantiated as a co-primary contrast between two training losses
+(PR-1.2, PR-12.1, A-11). Both are run, both are reported, and neither is
+designated primary in advance.
+
+- **CPI-only** (λ = 0): the loss scores CPI forecasts only.
+- **Forecast-all** (λ > 0): the loss adds the other nodes' own forecasts as
+  auxiliary targets, each standardised by its training-window spread, with
+  weight λ (starting value 0.2; PR-12.2, PR-12.3, PR-11.1).
+
+D-062 builds both from one loss function, a "mask-bit flip". With λ = 0, or a
+single target, the loss scores the CPI column alone, and that case is
+bit-identical to the forecast-all loss with every auxiliary mask off
+(`loss.py:100-102`). The two cases therefore differ only in whether the
+auxiliary labels are on. One caution from D-063: the auxiliary labels
+themselves are not yet constructed. The model and loss are generic over
+several targets and tested on synthetic ones, and the notebook currently runs
+the CPI-only case. What each auxiliary label is, and which vintage it reads,
+must be decided before any forecast-all run.
+
+### The five arms
+
+All five arms use the same network code and the same training recipe. They
+differ in which graph, if any, the R-GAT receives (A-7, PR-8.1).
+
+```mermaid
+flowchart LR
+    subgraph shared["Same network, same recipe, same folds, same seeds"]
+        direction TB
+        A1["Arm 1: Granger-BH edges<br/>standard differencing"]
+        A2["Arm 2: Granger-BH edges<br/>fractional differencing (A-6.3)"]
+        A3["Arm 3: correlation edges<br/>count matched to Arm 1"]
+        A4["Arm 4: rewired edges<br/>Arm 1's degree sequence"]
+        A5["Arm 5: no graph<br/>R-GAT skipped, h2 set to zero"]
+    end
+    A1 --> RULE{"Credit relational structure only if<br/>Arm 1 beats Arm 4 and Arm 5<br/>(A-7, PR-8.3)"}
+    A4 --> RULE
+    A5 --> RULE
+```
+
+- Arm 1 is the primary hypothesis. Arm 2 repeats it with fractionally
+  differenced series and its own independent BH pass (A-6.1, A-6.3). Arm 3
+  isolates whether the Granger estimator is the bottleneck, with an edge count
+  matched to Arm 1. Arm 4 asks whether estimated structure beats matched-density
+  noise. Arm 5 asks whether any relational structure helps at all (A-7).
+- **Arm 5 in code:** `STGNN(..., zero_graph=True)` skips the R-GAT and sets h2
+  to zeros for every node, so the decoder sees `[h0, 0]`
+  (`decoder.py:93-95`, D-061). It records no attention or embeddings, and
+  nothing downstream reads Arm 5 attention (D-061).
+- **Crediting rule:** the estimated graph is credited only if Arm 1 beats both
+  Arm 4 and Arm 5 (A-7, PR-8.3). Beating only the benchmarks is not enough
+  to claim the graph helps.
+- A forecast from Arm 1 where the Granger screen finds nothing uses the
+  nearest-neighbour fallback graph (A-6.1), which is a reason the power
+  question in Part 1 matters to every arm.
+
+### Walk-forward evaluation and point-in-time data
+
+```mermaid
+flowchart TD
+    FOLD["One quarterly test fold<br/>120-month rolling training window<br/>purge and embargo applied (PR-3.1, 3.4, 3.5)"] --> EDGES["Estimate this fold's graphs<br/>from the training window only (A-6.1)"]
+    EDGES --> TRAIN["Train each arm, each supervision case, each horizon<br/>5 seeds (seeding.py:12)"]
+    TRAIN --> ORIGINS["Forecast the fold's 3 monthly origins<br/>each from data known at that origin"]
+    ORIGINS --> ENS["Average the 5 seeds' predictions first,<br/>then score once (A-14, PR-15.4)"]
+    ENS --> METRICS["MASE, ratio vs Atkeson-Ohanian,<br/>Giacomini-White tests (A-14, A-15)"]
+```
+
+- **Folds and cadence.** Models are re-estimated quarterly and forecast
+  monthly: 64 quarterly test folds covering 192 monthly test origins over
+  2010 to 2025 (PR-3.3, PR-3.9, pre-registration Part B.1). The window is 120
+  months, rolling and fixed width (PR-3.1). Validation is 2000 to 2009 and the
+  development sample is 1990 to 1999 (PR-3.9).
+- **Separate training per arm.** The core run matrix is 2 supervision cases ×
+  4 horizons × 5 graph arms × 5 seeds × 64 folds, which is 12,800 fits
+  (pre-registration Part B.1). Each arm trains separately, on identical folds
+  and with seeds 0 to 4 (`seeding.py:12`).
+- **Seed averaging.** The headline metric averages the five seeds' predictions
+  first and then computes the error once, with per-seed spread reported
+  alongside (A-14, PR-15.4).
+- **Point-in-time data.** An origin may use only what was published by that
+  date. Training origins follow the same rule as test origins, each cut from
+  the history known at that origin (D-044, PR-19.12). A publication-lag table
+  fixes the last visible month for each series (PR-3.11). **Invariant 9**
+  checks that at every origin the last non-missing reference month equals
+  that frozen lag (PR-19.9); late releases appear as recorded shortfalls in
+  the `invariant9` block of `config/frozen_series_config_v1.json`, not as a
+  tolerance. A revision-prone series whose first vintage is later than the
+  origin falls back to its oldest vintage and is flagged `vintage_proxy=True`
+  (DU-001, PR-19.12). A node with no observed month in the window is absent
+  for that sample (D-038).
+- **No future leakage in the network.** An automated test replaces every input
+  after step t with noise and requires the outputs up to t to be bit-identical
+  (Invariant 2; D-045, D-052).
+
+### Where the benchmarks fit
+
+The ST-GNN is judged against a mandatory panel on identical folds, vintages
+and target (A-13): the matched-horizon random walk, the Atkeson-Ohanian
+12-month benchmark, a seasonal naive forecast, a gasoline-oil bridge
+regression, SARIMA, and one XGBoost configuration over the full 30-node
+lagged pool (`src/abacus_core/benchmarks/sarima_baseline.py`,
+`src/abacus_core/benchmarks/xgboost_baseline.py`). XGBoost is the
+operational bar because it is given every node's lags with no Granger
+screening, which is why a graph-filtered XGBoost variant was dropped (A-13).
+The success criterion is that the ST-GNN beats the full panel on
+median-of-folds MASE at h = 6, with a Giacomini-White test significant at
+10% (PR-1.5). Separately, D-066's "nested OLS" is the floor the network must
+not fall below: when g stays at zero, the forecast is the AR benchmark.
+
+### What this means for reading results
+
+Two things can make Arm 1 look no better than Arm 5. The graph may carry no
+useful signal, or the screen may be too weak to supply it, or the network may
+be unable to exploit it with so few labels (D-034, D-066). The first reading is
+the one the study wants to test. Part 1's options 1 and 2 are meant to let a
+reader tell the readings apart; they do not remove the others.
+
+## Where to look next
+
+- `docs/DECISIONS.md`: D-023 to D-035 for the Granger test, D-037 to D-074
+  for the model.
+- `docs/preregistration.md`: A-2, A-6, A-7, A-11, A-13, A-14 and the PR-n.m
+  tables.
+- `docs/architecture.md` and `docs/module-reference.md`: how the modules fit
+  together and their public APIs.
+- `src/abacus_core/model/`: `tcn.py`, `rgat.py`, `decoder.py`, `loss.py`,
+  `training.py`, `ar_skip.py`, `decomposition.py`.

@@ -227,3 +227,7 @@ data/derived-v5/*
 # blocks other branches edit. The *.py files are already admitted by the
 # src/abacus_core/**/*.py rule above; only the directory needs re-admitting.
 !/src/abacus_core/model/
+
+# Non-binding proposals document. Own block at the end, clear of the docs/
+# allowlist block other branches edit. Do not consolidate.
+!/docs/proposals.md

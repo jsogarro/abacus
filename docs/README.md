@@ -21,6 +21,10 @@ together, then go deeper on whichever part you're changing.
   `scripts/setup.sh`, the Docker image, running tests with
   `scripts/verify-local.sh`, typing configuration, the two CI workflows, and
   contribution conventions.
+- **[proposals.md](proposals.md)**: non-binding proposals for the team to
+  discuss: options for raising the power of the Arm 1 Granger screen, and a
+  plain-language explainer of the ST-GNN and how this study uses it. Changes
+  nothing pre-registered.
 
 ## Existing documentation
 
