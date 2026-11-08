@@ -195,11 +195,11 @@ if [[ "$*" == *"abacus/outputs/"* ]]; then
 fi
 exit 0""" % {"f": fake})
 
-    def set_status(self, actual: str, hourly: float = 0.55, spend: float = 1.1) -> None:
+    def set_status(self, actual: str, hourly: float = 0.55, spend: float = 1.1, warning: str | None = None) -> None:
         (self.fake / "status.json").write_text(json.dumps({
             "action": "status", "instance_id": 123, "label": "abacus-gpu", "actual_status": actual,
             "listed_hourly_usd": hourly,
-            "cost_visibility": {"elapsed_hours": 2.0, "estimated_spend_usd": spend, "warning": None},
+            "cost_visibility": {"elapsed_hours": 2.0, "estimated_spend_usd": spend, "warning": warning},
         }), encoding="utf-8")
 
     def write_state(self, status: str, instance_id: int | None = 123) -> None:
@@ -327,7 +327,7 @@ class SessionUpTests(SessionLifecycleHarness):
     def test_stopped_instance_is_started_with_acknowledgements(self) -> None:
         self.write_state("stopped")
         self.set_status("stopped")
-        result = self.session("up", "--yes")
+        result = self.session("up", "--yes", "--budget-reviewed")
         self.assertEqual(result.returncode, 0, result.stderr)
         start = self.called("manage start")[0]
         self.assertIn("--acknowledge-manual-runtime", start)
@@ -335,11 +335,60 @@ class SessionUpTests(SessionLifecycleHarness):
         self.assertEqual(self.called("manage create"), [])
         self.assertIn("0.55", result.stdout)
 
+    def test_yes_alone_never_confirms_the_budget_review_for_a_restart(self) -> None:
+        self.write_state("stopped")
+        self.set_status("stopped", spend=37.5)
+        result = self.session("up", "--yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.called("manage start"), [])
+        self.assertIn("62.5", result.stdout)  # remaining under max_total_usd, shown before asking
+        self.assertIn("--budget-reviewed", result.stderr)
+
+    def test_interactive_budget_review_passes_the_flag_only_after_a_yes(self) -> None:
+        self.write_state("stopped")
+        self.set_status("stopped", spend=37.5)
+        declined = self.session("up", stdin="y\nn\n")
+        self.assertNotEqual(declined.returncode, 0)
+        self.assertEqual(self.called("manage start"), [])
+        accepted = self.session("up", stdin="y\ny\n")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertIn("--confirm-remaining-budget-reviewed", self.called("manage start")[0])
+        self.assertIn("62.5", accepted.stdout)
+
     def test_stop_requested_state_is_reconciled_before_start(self) -> None:
         self.write_state("stop_requested")
         self.set_status("stopped")
-        self.session("up", "--yes")
+        self.session("up", "--yes", "--budget-reviewed")
         self.assertOrder("manage reconcile", "manage start")
+
+    def test_reusing_a_running_box_past_its_deadline_needs_a_review(self) -> None:
+        self.write_state("ready")
+        self.set_status("running", warning="runtime deadline exceeded; stop the instance")
+        refused = self.session("up", "--yes")
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("runtime deadline exceeded", refused.stdout + refused.stderr)
+        self.assertEqual(self.called("scp"), [])
+        allowed = self.session("up", "--yes", "--budget-reviewed")
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        self.assertTrue(self.called("scp"))
+
+    def test_failure_after_the_rent_names_the_billing_instance_and_how_to_end_it(self) -> None:
+        (self.fake / "ssh_fail").write_text("99", encoding="utf-8")
+        result = self.session("up", "--yes")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Instance 123 is still billing", result.stderr)
+        self.assertIn("session.sh down", result.stderr)
+        self.assertIn("--destroy --no-outputs", result.stderr)
+
+    def test_failure_before_any_rent_does_not_claim_a_billing_instance(self) -> None:
+        result = self.session("up", "--yes", "--offer-id", "999")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("still billing", result.stderr)
+
+    def test_successful_up_prints_no_billing_warning(self) -> None:
+        result = self.session("up", "--yes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("still billing", result.stderr)
 
     def test_unresolved_create_is_not_repeated(self) -> None:
         self.write_state("create_uncertain", instance_id=None)

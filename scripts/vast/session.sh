@@ -27,6 +27,8 @@ for r,_,fs in os.walk(sys.argv[-1]):
 print(n,b)'
 
 YES=0
+BUDGET_REVIEWED=0
+BILLING_INSTANCE=""
 HOST=""
 PORT=""
 INSTANCE_ID=""
@@ -38,7 +40,7 @@ if [[ -n "${ABACUS_VAST_SSH_KEY:-}" ]]; then SSH_OPTS+=(-i "$ABACUS_VAST_SSH_KEY
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/vast/session.sh install
-       scripts/vast/session.sh up [--offer-id ID] [--yes]
+       scripts/vast/session.sh up [--offer-id ID] [--yes] [--budget-reviewed]
        scripts/vast/session.sh down [--destroy] [--run NAME | --no-outputs] [--yes]
        scripts/vast/session.sh costs
 
@@ -50,6 +52,10 @@ Usage: scripts/vast/session.sh install
             source_sha from infra/vast/instance.json, and run setup and
             preflight. Prints the offer, hourly price and your configured caps
             first and asks to continue; --yes skips only that question.
+            Restarting a stopped box, or reusing one past its runtime deadline or
+            spend cap, also shows the budget left and asks you to confirm you
+            reviewed it. --yes never answers that; pass --budget-reviewed to
+            state, for an unattended run, that you reviewed it.
   down      Stop the VM (disk kept, storage still billed). --run NAME first
             copies ~/abacus/outputs/NAME from the VM to vast-outputs/NAME and
             checks file count and size. --destroy deletes the VM instead and
@@ -94,8 +100,17 @@ install_cli() {
 }
 
 cleanup() {
+    local status=$?
     if [[ -n "$WORK_DIR" ]]; then rm -rf "$WORK_DIR"; fi
     git -C "$REPO_ROOT" update-ref -d "$STAGE_REF" >/dev/null 2>&1 || true
+    if (( status != 0 )) && [[ -n "$BILLING_INSTANCE" ]]; then
+        cat >&2 <<NOTICE
+
+Instance $BILLING_INSTANCE is still billing. Rerun "scripts/vast/session.sh up" to resume, or end the charges:
+  scripts/vast/session.sh down                          stop it (disk kept, storage still billed)
+  scripts/vast/session.sh down --destroy --no-outputs   destroy it and its disk
+NOTICE
+    fi
 }
 
 manage() {
@@ -126,6 +141,15 @@ state_field() {
 confirm() {
     local reply=""
     if [[ "$YES" == 1 ]]; then return 0; fi
+    printf '%s [y/N] ' "$1" >&2
+    read -r reply || true
+    [[ "$reply" == y || "$reply" == Y || "$reply" == yes ]]
+}
+
+# Like confirm, but --yes cannot answer it: only --budget-reviewed or a typed yes can.
+confirm_budget() {
+    local reply=""
+    if [[ "$BUDGET_REVIEWED" == 1 ]]; then return 0; fi
     printf '%s [y/N] ' "$1" >&2
     read -r reply || true
     [[ "$reply" == y || "$reply" == Y || "$reply" == yes ]]
@@ -162,6 +186,23 @@ if v.get("warning"):
     print("WARNING: %s" % v["warning"])
 print("Reminder: a stopped box still bills for storage until destroyed; nothing stops it automatically.")
 ' "$status_json" "$CONFIG"
+}
+
+# Budget left under max_total_usd, and the most this start could add, from `manage.py status`.
+print_budget() {
+    python3 -c '
+import json, sys
+s = json.loads(sys.argv[1])
+c = json.load(open(sys.argv[2]))["rental"]
+spend = (s.get("cost_visibility") or {}).get("estimated_spend_usd")
+rate = s.get("listed_hourly_usd")
+total = c["max_total_usd"]
+worst = None if rate is None else rate * c["max_runtime_hours"]
+money = lambda x: "unknown" if x is None else "$%.2f" % x
+print("Budget remaining: %s of %s (estimated spend so far %s; an overestimate, stopped time counts)" % (
+    money(None if spend is None else total - spend), money(total), money(spend)))
+print("This start can add up to %s (%s h at the listed rate)." % (money(worst), c["max_runtime_hours"]))
+' "$1" "$CONFIG"
 }
 
 resolve_ssh() {
@@ -213,10 +254,11 @@ for o in json.loads(sys.argv[1])["offers"]:
         || die "manage.py create failed; if the result is uncertain run manage.py reconcile"
     INSTANCE_ID="$(printf '%s' "$created" | jget instance_id)"
     [[ -n "$INSTANCE_ID" ]] || die "create returned no instance id; run manage.py reconcile"
+    BILLING_INSTANCE="$INSTANCE_ID"
 }
 
 resume_existing() {
-    local state_status="$1" status_json actual
+    local state_status="$1" status_json actual warning
     case "$state_status" in
         stop_requested)
             manage reconcile >/dev/null || die "reconcile failed" ;;
@@ -227,13 +269,22 @@ resume_existing() {
     actual="$(printf '%s' "$status_json" | jget actual_status)"
     case "$actual" in
         running)
-            printf 'Instance %s is already running; reusing it.\n' "$INSTANCE_ID" ;;
+            printf 'Instance %s is already running; reusing it.\n' "$INSTANCE_ID"
+            warning="$(printf '%s' "$status_json" | jget cost_visibility.warning)"
+            if [[ -n "$warning" ]]; then
+                printf 'WARNING: %s\n' "$warning"
+                print_budget "$status_json"
+                confirm_budget "Keep using instance $INSTANCE_ID anyway?" \
+                    || die "aborted: $warning. Stop it with 'session.sh down', or pass --budget-reviewed to keep using it"
+            fi ;;
         stopped)
-            printf 'Instance %s is stopped. Starting it bills $%s/h again; spend so far is about $%s.\n' \
-                "$INSTANCE_ID" "$(printf '%s' "$status_json" | jget listed_hourly_usd)" \
-                "$(printf '%s' "$status_json" | jget cost_visibility.estimated_spend_usd)"
+            printf 'Instance %s is stopped. Starting it bills $%s/h again.\n' \
+                "$INSTANCE_ID" "$(printf '%s' "$status_json" | jget listed_hourly_usd)"
+            print_budget "$status_json"
             print_caps
             confirm "Start instance $INSTANCE_ID now?" || die "aborted; the instance stays stopped"
+            confirm_budget "I have reviewed the remaining budget above. Start now?" \
+                || die "aborted; the instance stays stopped. --yes does not confirm the budget review: answer y, or pass --budget-reviewed"
             manage start --acknowledge-manual-runtime --confirm-remaining-budget-reviewed >/dev/null \
                 || die "manage.py start failed; see above" ;;
         *)
@@ -272,6 +323,7 @@ up() {
     while (( $# )); do
         case "$1" in
             --yes) YES=1 ;;
+            --budget-reviewed) BUDGET_REVIEWED=1 ;;
             --offer-id)
                 [[ "${2:-}" =~ ^[0-9]+$ ]] || die "--offer-id needs a number"
                 OFFER_ID="$2"
@@ -294,6 +346,7 @@ up() {
         die "a create is unresolved ($state_status) with no instance id; run manage.py reconcile first"
     else
         resume_existing "$state_status"
+        BILLING_INSTANCE="$INSTANCE_ID"
     fi
     resolve_ssh "$INSTANCE_ID"
     wait_for_ssh
