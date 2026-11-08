@@ -26,7 +26,9 @@ from typing import Any, Sequence
 
 PINNED_CLI_VERSION = "1.11.0"
 DEFAULT_CONFIG = Path("infra/vast/instance.json")
-DEFAULT_STATE = Path.home() / ".local" / "state" / "abacus" / "vast-instance.json"
+# Directly under $HOME, in a directory this tool creates 0700: ~/.local is not
+# guaranteed private on every teammate's machine.
+DEFAULT_STATE = Path.home() / ".abacus" / "vast" / "vast-instance.json"
 FORBIDDEN_KEY = re.compile(r"(?:api[_-]?key|token|private[_-]?key|password|secret)", re.I)
 HEX_SHA1_OR_SHA256 = re.compile(r"^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$")
 SHA256 = re.compile(r"^[0-9a-fA-F]{64}$")
