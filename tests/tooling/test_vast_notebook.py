@@ -98,13 +98,16 @@ class VastNotebookTests(unittest.TestCase):
         self.assertEqual(tail[-1], "notebook/Abacus_Unified_STGNN_FINAL.ipynb")
 
     def test_execute_forwards_only_abacus_6a_settings(self) -> None:
-        settings = {"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation", "FRED_API_KEY": "secret", "PATH": "/x"}
+        settings = {"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation",
+                    "ABACUS_6A_ROOT": "/tmp/wrong", "FRED_API_KEY": "secret", "PATH": "/x"}
         with mock.patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, self.image_id + "\n", "")), \
                 mock.patch.dict(MODULE.os.environ, settings, clear=True):
             command = MODULE.execute_command(self.root, "run-1")
         envs = [command[i + 1] for i, part in enumerate(command) if part == "--env"]
         self.assertIn("ABACUS_6A_FULL=1", envs)
         self.assertIn("ABACUS_6A_PERIOD=validation", envs)
+        self.assertIn("ABACUS_6A_ROOT=/outputs/run-1/six_a", envs)
+        self.assertNotIn("ABACUS_6A_ROOT=/tmp/wrong", envs)
         self.assertFalse([e for e in envs if e.startswith(("FRED_API_KEY", "PATH="))])
         self.assertLess(command.index("ABACUS_6A_FULL=1"), command.index("abacus-gpu:test"))
 
@@ -120,7 +123,33 @@ class VastNotebookTests(unittest.TestCase):
                 mock.patch.dict(MODULE.os.environ, {"ABACUS_6A_FULL": "1"}, clear=True):
             MODULE.timed_execute(self.root, "run-3", monotonic=lambda: next(clock))
         record = json.loads((self.root / "outputs" / "run-3" / "timing.json").read_text(encoding="utf-8"))
-        self.assertEqual(record["settings"], {"ABACUS_6A_FULL": "1"})
+        self.assertEqual(record["settings"], {"ABACUS_6A_FULL": "1", "ABACUS_6A_ROOT": "/outputs/run-3/six_a"})
+
+    def test_headless_run_preserves_fit_timing_separately_from_wrapper_timing(self) -> None:
+        calls = 0
+
+        def run(command, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 4:
+                envs = [command[i + 1] for i, part in enumerate(command) if part == "--env"]
+                self.assertIn("ABACUS_6A_ROOT=/outputs/run-8/six_a", envs)
+                fit_dir = self.root / "outputs" / "run-8" / "six_a"
+                fit_dir.mkdir()
+                (fit_dir / "timing.json").write_text('{"run_scope":"timing_subset"}\n', encoding="utf-8")
+            return subprocess.CompletedProcess(command, 0,
+                                               self.image_id + "\n" if calls == 1 else "GPU\n" if calls == 2 else
+                                               "570.86.15\n" if calls == 3 else "", "")
+
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=run), \
+                mock.patch.dict(MODULE.os.environ, {"ABACUS_6A_FULL": "1", "ABACUS_6A_TIMING_HORIZON": "1",
+                                                   "ABACUS_6A_TIMING_FOLDS": "40,41,42,43"}, clear=True):
+            self.assertEqual(MODULE.timed_execute(self.root, "run-8", monotonic=iter([0.0, 1.0]).__next__), 0)
+        fit = json.loads((self.root / "outputs" / "run-8" / "six_a" / "timing.json").read_text())
+        wrapper = json.loads((self.root / "outputs" / "run-8" / "timing.json").read_text())
+        self.assertEqual(fit["run_scope"], "timing_subset")
+        self.assertEqual(wrapper["exit_code"], 0)
+        self.assertEqual(wrapper["settings"]["ABACUS_6A_TIMING_FOLDS"], "40,41,42,43")
 
     def test_execute_rejects_unsafe_run_names(self) -> None:
         for name in ("", "../x", "a/b", ".hidden"):

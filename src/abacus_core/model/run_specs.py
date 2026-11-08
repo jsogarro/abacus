@@ -89,6 +89,39 @@ def enumerate_runs(
     return tuple(runs)
 
 
+def select_timing_subset(
+    specs: Sequence[RunSpec], *, period: str, horizon: str | None, fold_ids: str | None,
+) -> tuple[RunSpec, ...]:
+    """Select complete test-period horizon/fold groups for an explicitly partial timing run.
+
+    With neither selector set, retain the registered matrix. A partial selection
+    is limited to four folds and never changes case, arm, or seed membership.
+    """
+    if horizon is None and fold_ids is None:
+        return tuple(specs)
+    if period != "test":
+        raise ValueError("the timing subset is allowed only for the test period")
+    if horizon is None or fold_ids is None:
+        raise ValueError("the timing subset needs both horizon and fold IDs")
+    if not horizon.isascii() or not horizon.isdecimal():
+        raise ValueError("the timing horizon must be a decimal integer")
+    selected_horizon = int(horizon)
+    if str(selected_horizon) != horizon or selected_horizon not in DILATIONS_BY_HORIZON:
+        raise ValueError("the timing horizon must be on the registered ladder")
+    parts = fold_ids.split(",")
+    if not 1 <= len(parts) <= 4 or any(not p.isascii() or not p.isdecimal() for p in parts):
+        raise ValueError("the timing subset needs one to four comma-separated fold IDs")
+    selected_folds = tuple(int(p) for p in parts)
+    if any(str(fold_id) != part for fold_id, part in zip(selected_folds, parts)):
+        raise ValueError("timing fold IDs must use canonical decimal notation")
+    if len(set(selected_folds)) != len(selected_folds):
+        raise ValueError("the timing subset repeats a fold ID")
+    available = {(s.horizon, s.fold_id) for s in specs}
+    if any((selected_horizon, fold_id) not in available for fold_id in selected_folds):
+        raise ValueError("the timing subset names a horizon/fold outside the test matrix")
+    return tuple(s for s in specs if s.horizon == selected_horizon and s.fold_id in selected_folds)
+
+
 def budget_hours(n_fits: int, seconds_per_fit: float) -> float:
     """Compute hours for ``n_fits`` at ``seconds_per_fit`` (PR-18.2's ledger)."""
     return n_fits * seconds_per_fit / 3600

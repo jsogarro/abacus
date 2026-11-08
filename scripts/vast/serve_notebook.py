@@ -66,6 +66,11 @@ def forwarded_settings() -> dict[str, str]:
     return {k: v for k, v in sorted(os.environ.items()) if k.startswith(FORWARDED_PREFIX)}
 
 
+def execution_settings(run_name: str) -> dict[str, str]:
+    """Pin the fit outputs beneath this run; never accept an operator-supplied output root."""
+    return forwarded_settings() | {"ABACUS_6A_ROOT": f"/outputs/{run_name}/six_a"}
+
+
 def _container_prefix(root: Path) -> tuple[list[str], str, str]:
     source, image, expected_id = runtime_for(root)
     inspected = subprocess.run(
@@ -99,7 +104,7 @@ def execute_command(root: Path, run_name: str) -> list[str]:
     if not RUN_NAME.fullmatch(run_name):
         raise NotebookError("run name must be 1-64 letters, digits, dots, underscores, or hyphens")
     prefix, image, _ = _container_prefix(root)
-    settings = [arg for k, v in forwarded_settings().items() for arg in ("--env", f"{k}={v}")]
+    settings = [arg for k, v in execution_settings(run_name).items() for arg in ("--env", f"{k}={v}")]
     return [
         *prefix, *settings, image, "python", "-m", "nbconvert", "--to", "notebook", "--execute",
         "--ExecutePreprocessor.kernel_name=python3",
@@ -182,7 +187,7 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic) -> int
         "source_sha": source[0].name,
         "runtime_image": source[1],
         "runtime_image_id": source[2],
-        "settings": forwarded_settings(),
+        "settings": execution_settings(run_name),
         "gpus": [line.strip() for line in gpus.stdout.splitlines() if line.strip()] if gpus.returncode == 0 else [],
         "gpu_driver": gpu_driver,
         "started_at": started_at,

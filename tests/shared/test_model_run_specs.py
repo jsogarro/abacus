@@ -6,7 +6,7 @@ import unittest
 import pandas as pd
 
 from abacus_core.model.run_specs import (
-    CASES, RunSpec, budget_hours, enumerate_runs, test_fold_ids,
+    CASES, RunSpec, budget_hours, enumerate_runs, select_timing_subset, test_fold_ids,
 )
 from abacus_core.seeding import SEEDS
 from abacus_core.timing import TimingPolicy, build_monthly_folds, scoreable_validation_origins
@@ -15,6 +15,26 @@ SMALL = {"hidden": 4, "lr": 3e-3, "dropout": 0.1, "epochs": 2}
 
 
 class RunMatrixTests(unittest.TestCase):
+    def test_timing_subset_keeps_complete_pairs_and_the_full_default(self):
+        runs = enumerate_runs(horizons=(1, 3), fold_ids=(40, 41, 42, 43, 44))
+        self.assertEqual(select_timing_subset(runs, period="test", horizon=None, fold_ids=None), runs)
+        selected = select_timing_subset(runs, period="test", horizon="1", fold_ids="40,41,42,43")
+        self.assertEqual(len(selected), 4 * 2 * len(SEEDS))
+        self.assertEqual({(s.horizon, s.fold_id) for s in selected}, {(1, f) for f in range(40, 44)})
+        self.assertEqual(selected, tuple(s for s in runs if s.horizon == 1 and s.fold_id < 44))
+
+    def test_timing_subset_rejects_incomplete_or_unregistered_selection(self):
+        runs = enumerate_runs(horizons=(1,), fold_ids=(40, 41, 42, 43, 44))
+        bad = [
+            ("test", None, "40"), ("test", "1", None), ("validation", "1", "40"),
+            ("test", "3", "40"), ("test", "1", "39"), ("test", "1", "40,40"),
+            ("test", "1", "40,41,42,43,44"), ("test", "1", ""),
+            ("test", "1", "40, 41"), ("test", "01", "40"), ("test", "1", "040"),
+        ]
+        for period, horizon, folds in bad:
+            with self.subTest(period=period, horizon=horizon, folds=folds), self.assertRaises(ValueError):
+                select_timing_subset(runs, period=period, horizon=horizon, fold_ids=folds)
+
     def test_base_arm1_matrix_under_amendment_3(self):
         # #72: 2 cases × 4 h × Arm 1 × 5 seeds × 64 folds
         runs = enumerate_runs(horizons=(1, 3, 6, 12), fold_ids=range(64), arms=("arm1",))

@@ -4949,6 +4949,10 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # per stage; with `ABACUS_6A_ROOT` set it also writes the timings and the seed-ensemble
 # forecasts there, never under the checkout. K = 1 plumbing only: this times the pipeline and is not
 # a result, and real K > 1 stays blocked by D-063.
+# For a bounded, explicitly partial test-period timing run, set both `ABACUS_6A_TIMING_HORIZON`
+# and `ABACUS_6A_TIMING_FOLDS` (one to four comma-separated original fold IDs). This keeps
+# both cases and all seeds for each selected fold, and `timing.json` labels the result as a
+# timing subset. Unset both variables for the registered full test matrix.
 # 
 # `ABACUS_6A_DEVICE` (default `cpu`) may be `cuda`: each forked worker then fits on the GPU, with cuBLAS, TF32 and cuDNN
 # set for deterministic refits and the parent not meant to initialise CUDA. Before any other work it runs one real kernel in two forked workers and raises if CUDA is unavailable or cannot run one, and
@@ -4963,7 +4967,7 @@ import json
 import os
 import time
 
-from abacus_core.model.run_specs import RunSpec
+from abacus_core.model.run_specs import RunSpec, select_timing_subset
 from abacus_core.model.walkforward import (
     build_joint_fold_inputs_from_histories, cuda_determinism, cuda_preflight, device_timing, ensemble, map_forked,
     run_matrix,
@@ -4997,6 +5001,11 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         t6a_full_specs = tuple(sorted(t6a_approved))
     else:
         raise ValueError(f"ABACUS_6A_PERIOD must be 'test' or 'validation', not {T6A_PERIOD!r}")
+    t6a_timing_subset = any(name in os.environ for name in ("ABACUS_6A_TIMING_HORIZON", "ABACUS_6A_TIMING_FOLDS"))
+    t6a_full_specs = select_timing_subset(
+        t6a_full_specs, period=T6A_PERIOD, horizon=os.environ.get("ABACUS_6A_TIMING_HORIZON"),
+        fold_ids=os.environ.get("ABACUS_6A_TIMING_FOLDS"),
+    )
     if "ABACUS_6A_ROOT" in os.environ:                                # an existing root fails now, not after the fits
         t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
         t6a_out.mkdir(parents=True, exist_ok=False)
@@ -5050,7 +5059,12 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         print("RANK-DEFICIENT joint OLS start:", t6a_fit.spec.horizon, t6a_fit.spec.fold_id, t6a_fit.spec.case,
               "seed", t6a_fit.spec.seed, t6a_fit.head_report)
     t6a_timing = {
-        "period": T6A_PERIOD, "fits": len(t6a_full), "workers": T6A_WORKERS, "frames": len(t6a_frames),
+        "period": T6A_PERIOD, "run_scope": ("timing_subset" if t6a_timing_subset else
+            "registered_full_test_matrix" if T6A_PERIOD == "test" else "approved_validation_selection"),
+        "selected_horizons": sorted({s.horizon for s in t6a_full_specs}),
+        "selected_folds": {str(h): sorted({s.fold_id for s in t6a_full_specs if s.horizon == h})
+                           for h in sorted({s.horizon for s in t6a_full_specs})},
+        "fits": len(t6a_full), "workers": T6A_WORKERS, "frames": len(t6a_frames),
         "frames_wall_s": round(t6a_clock["frames"] - t6a_clock["start"], 1),
         "fits_wall_s": round(t6a_clock["fits"] - t6a_clock["frames"], 1),
         "fit_s_mean": round(float(np.mean(t6a_fit_seconds)), 2),

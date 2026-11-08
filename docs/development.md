@@ -201,13 +201,23 @@ python3 scripts/vast/serve_notebook.py --root "$HOME/abacus" \
 Only `ABACUS_6A_*` variables set in that shell reach the container, so a
 full-matrix run is, for example,
 `ABACUS_6A_FULL=1 ABACUS_6A_WORKERS=30 python3 scripts/vast/serve_notebook.py ... --execute <run>`.
-The Task 6a fit loop runs on CPU worker processes (one thread each), so its
-wall time scales with the VM's vCPUs, not its GPU; size `ABACUS_6A_WORKERS`
-a little below the vCPU count. The forwarded settings are recorded in
+For a bounded test-period timing comparison, set
+`ABACUS_6A_FULL=1 ABACUS_6A_PERIOD=test ABACUS_6A_TIMING_HORIZON=1
+ABACUS_6A_TIMING_FOLDS=40,41,42,43` and vary `ABACUS_6A_DEVICE=cpu|cuda`
+and `ABACUS_6A_WORKERS` on separate runs. Both timing selectors are required;
+each chosen fold keeps both cases and all seeds. The selector accepts at most
+four original test fold IDs and rejects missing or invalid IDs before fitting.
+The model writes `outputs/<run>/six_a/timing.json`, labels such a run
+`timing_subset`, and lists its selected horizon and folds. The headless wrapper
+writes its own `outputs/<run>/timing.json` with source, settings, and GPU
+sampling; the two records do not overwrite one another. Unset both selectors
+for the full test matrix. Worker count is a
+benchmark setting: measure CPU and CUDA throughput on the same box before
+choosing a full-run configuration. The forwarded settings are recorded in
 `timing.json`.
 
-The executed notebook and `timing.json` land in `$HOME/abacus/outputs/<run>/`.
-`timing.json` records the source commit, runtime image ID, GPU names, GPU
+The executed notebook and wrapper `timing.json` land in `$HOME/abacus/outputs/<run>/`.
+The wrapper record includes the source commit, runtime image ID, GPU names, GPU
 driver version (null if unavailable), UTC start time, wall-clock seconds
 (including container start), and the exit code; a failing cell gives a non-zero exit code. During the run a background
 `nvidia-smi` sampler writes `nvidia-smi.csv` (1 s interval) next to it, and
