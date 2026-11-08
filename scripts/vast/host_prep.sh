@@ -30,7 +30,8 @@ operator account (docker group, root's SSH keys), installs the host commands
 setup.sh and preflight.sh need, and installs and configures the pinned NVIDIA
 Container Toolkit. Safe to rerun: a prepared host installs nothing and keeps
 Docker running. It never installs
-GPU drivers or Docker; those come from the VM image.
+GPU drivers or Docker; those come from the VM image. It turns off automatic
+upgrades and holds the installed NVIDIA and kernel packages.
 
 From a local checkout:
   ssh -p <port> root@<host> 'bash -s -- --operator abacus' < scripts/vast/host_prep.sh
@@ -94,6 +95,19 @@ configure_docker_runtime() {
     fi
 }
 
+# Ubuntu's unattended-upgrade once replaced the NVIDIA driver under a running box,
+# so the loaded kernel module no longer matched the library and every GPU call failed
+# until a reboot. Stop automatic upgrades and hold the installed driver and kernel.
+freeze_driver_and_kernel() {
+    local held=()
+    systemctl disable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service
+    while IFS=' ' read -r state package; do
+        [[ "$state" == "ii" ]] && held+=("$package")
+    done < <(dpkg-query -W -f='${db:Status-Abbrev} ${Package}\n' '*nvidia*' 'linux-image-*' 'linux-headers-*' 'linux-modules-*' 2>/dev/null || true)
+    (( ${#held[@]} > 0 )) && apt-mark hold "${held[@]}" >/dev/null
+    return 0
+}
+
 main() {
     local operator=""
     local packages=()
@@ -139,6 +153,7 @@ main() {
         DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
     fi
 
+    freeze_driver_and_kernel
     configure_docker_runtime "$just_installed"
     nvidia-container-cli info >/dev/null
     docker info --format '{{json .Runtimes}}' | grep -q '"nvidia"' || {

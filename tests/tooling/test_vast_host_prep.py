@@ -44,6 +44,9 @@ class HostPrepHarness:
         for name in ("git", "python3", "tar", "awk", "sha256sum"):
             write_stub(self.bin, name, log)
         write_stub(self.bin, "docker", log + '\n[[ "$1" == "info" ]] && echo \'{"nvidia":{},"runc":{}}\'')
+        write_stub(self.bin, "apt-mark", log)
+        # One installed driver and kernel package each, and one listed but not installed.
+        write_stub(self.bin, "dpkg-query", log + "\nprintf 'ii nvidia-driver-580-server\\nun nvidia-utils\\nii linux-image-6.8.0-1-generic\\n'")
         write_stub(self.bin, "cksum", 'exec /usr/bin/cksum "$@"')
         write_stub(self.bin, "grep", 'exec /usr/bin/grep "$@"')
 
@@ -204,3 +207,37 @@ class VastHostPrepTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HostPrepUpgradeTests(unittest.TestCase):
+    """Ubuntu's unattended-upgrade replaced the loaded NVIDIA driver mid-session (2026-11-08)."""
+
+    def setUp(self) -> None:
+        self._temporary = tempfile.TemporaryDirectory()
+        self.harness = HostPrepHarness(Path(self._temporary.name), toolkit_installed=True)
+        self.harness.add_nvidia_source()
+
+    def tearDown(self) -> None:
+        self._temporary.cleanup()
+
+    def test_stops_automatic_upgrades_and_holds_the_installed_driver_and_kernel(self) -> None:
+        result = self.harness.run("--operator", "abacus")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = self.harness.calls()
+        self.assertIn("systemctl disable --now apt-daily.timer apt-daily-upgrade.timer unattended-upgrades.service", calls)
+        self.assertIn("apt-mark hold nvidia-driver-580-server linux-image-6.8.0-1-generic", calls)
+
+    def test_holds_only_after_the_toolkit_install(self) -> None:
+        fresh = Path(self._temporary.name) / "fresh"
+        fresh.mkdir()
+        harness = HostPrepHarness(fresh)
+        harness.add_nvidia_source()
+
+        result = harness.run("--operator", "abacus")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        calls = harness.calls()
+        install = next(i for i, call in enumerate(calls) if call.startswith("apt-get install"))
+        hold = next(i for i, call in enumerate(calls) if call.startswith("apt-mark hold"))
+        self.assertLess(install, hold, calls)
