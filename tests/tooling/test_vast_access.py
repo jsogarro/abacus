@@ -569,7 +569,7 @@ class RemoteSecurityTests(unittest.TestCase):
         self.assertNotIn("os.chown(", vast_access.REMOTE_CORE)
         self.assertNotIn("os.chmod(", vast_access.REMOTE_CORE)
         self.assertIn(
-            'os.replace(temporary_name, "authorized_keys", src_dir_fd=ssh_fd, dst_dir_fd=ssh_fd)',
+            "os.replace(temporary_name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)",
             vast_access.REMOTE_CORE,
         )
 

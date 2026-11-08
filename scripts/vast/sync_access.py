@@ -414,6 +414,43 @@ def open_ssh_directory(info, secure=False, create=False):
         os.close(home_fd)
         raise
 
+def read_capped(fd, limit=None):
+    chunks = []
+    size = 0
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            return b"".join(chunks)
+        size += len(chunk)
+        if limit is not None and size > limit:
+            raise ValueError("file exceeds the supported size")
+        chunks.append(chunk)
+
+def atomic_write(directory_fd, prefix, name, data, mode):
+    temporary_name = prefix + str(os.getpid()) + "." + secrets.token_hex(8)
+    fd = os.open(temporary_name, OPEN_CREATE, 0o600, dir_fd=directory_fd)
+    try:
+        os.fchown(fd, ROOT_UID, ROOT_UID)
+        os.fchmod(fd, mode)
+        offset = 0
+        while offset < len(data):
+            written = os.write(fd, data[offset:])
+            if written <= 0:
+                raise OSError("write made no progress")
+            offset += written
+        os.fsync(fd)
+        os.close(fd)
+        fd = None
+        os.replace(temporary_name, name, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+        os.fsync(directory_fd)
+    finally:
+        if fd is not None:
+            os.close(fd)
+        try:
+            os.unlink(temporary_name, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+
 def read_authorized_keys(info, ssh_fd):
     try:
         fd = os.open("authorized_keys", OPEN_READONLY, dir_fd=ssh_fd)
@@ -428,45 +465,12 @@ def read_authorized_keys(info, ssh_fd):
             or stat.S_IMODE(file_stat.st_mode) & 0o022
         ):
             raise ValueError("authorized_keys is not a safe regular file")
-        chunks = []
-        size = 0
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > 1048576:
-                raise ValueError("authorized_keys exceeds the supported size")
-            chunks.append(chunk)
-        return b"".join(chunks).decode("utf-8")
+        return read_capped(fd, 1048576).decode("utf-8")
     finally:
         os.close(fd)
 
 def publish_authorized_keys(ssh_fd, content):
-    temporary_name = ".authorized_keys." + str(os.getpid()) + "." + secrets.token_hex(8)
-    fd = os.open(temporary_name, OPEN_CREATE, 0o600, dir_fd=ssh_fd)
-    try:
-        os.fchown(fd, ROOT_UID, ROOT_UID)
-        os.fchmod(fd, 0o644)
-        data = content.encode("utf-8")
-        offset = 0
-        while offset < len(data):
-            written = os.write(fd, data[offset:])
-            if written <= 0:
-                raise OSError("authorized_keys write made no progress")
-            offset += written
-        os.fsync(fd)
-        os.close(fd)
-        fd = None
-        os.replace(temporary_name, "authorized_keys", src_dir_fd=ssh_fd, dst_dir_fd=ssh_fd)
-        os.fsync(ssh_fd)
-    finally:
-        if fd is not None:
-            os.close(fd)
-        try:
-            os.unlink(temporary_name, dir_fd=ssh_fd)
-        except FileNotFoundError:
-            pass
+    atomic_write(ssh_fd, ".authorized_keys.", "authorized_keys", content.encode("utf-8"), 0o644)
 
 def set_account_enabled(username):
     run(["usermod", "--expiredate", "", "--shell", "/bin/bash", "--unlock", username])
@@ -551,13 +555,7 @@ def load_state(directory_fd):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_uid != ROOT_UID or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077:
             raise ValueError("managed access state permissions are unsafe")
-        chunks = []
-        while True:
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                break
-            chunks.append(chunk)
-        state = json.loads(b"".join(chunks).decode("utf-8"))
+        state = json.loads(read_capped(fd).decode("utf-8"))
     finally:
         os.close(fd)
     if not isinstance(state, dict):
@@ -571,30 +569,7 @@ def load_state(directory_fd):
     return state
 
 def save_state(state, directory_fd):
-    temporary_name = ".team-access." + str(os.getpid()) + "." + secrets.token_hex(8)
-    fd = os.open(temporary_name, OPEN_CREATE, 0o600, dir_fd=directory_fd)
-    try:
-        os.fchown(fd, ROOT_UID, ROOT_UID)
-        os.fchmod(fd, 0o600)
-        data = (json.dumps(state, sort_keys=True) + "\n").encode("utf-8")
-        offset = 0
-        while offset < len(data):
-            written = os.write(fd, data[offset:])
-            if written <= 0:
-                raise OSError("managed access state write made no progress")
-            offset += written
-        os.fsync(fd)
-        os.close(fd)
-        fd = None
-        os.replace(temporary_name, STATE_NAME, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
-        os.fsync(directory_fd)
-    finally:
-        if fd is not None:
-            os.close(fd)
-        try:
-            os.unlink(temporary_name, dir_fd=directory_fd)
-        except FileNotFoundError:
-            pass
+    atomic_write(directory_fd, ".team-access.", STATE_NAME, (json.dumps(state, sort_keys=True) + "\n").encode("utf-8"), 0o600)
 
 def apply(payload, state, directory_fd):
     operator = payload["operator"]
