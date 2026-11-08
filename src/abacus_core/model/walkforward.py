@@ -628,6 +628,17 @@ def _call_forked_fn(item: object) -> bytes:
     return _outcome(lambda: _forked_fn(item))
 
 
+def _exit_with_parent(parent_pid: int) -> None:
+    while True:
+        time.sleep(PARENT_WATCH_SECONDS)
+        if os.getppid() != parent_pid:   # the parent is gone and this process was re-parented
+            os._exit(1)
+
+
+def _start_forked_worker(parent_pid: int) -> None:
+    threading.Thread(target=_exit_with_parent, args=(parent_pid,), daemon=True).start()
+
+
 def _stop_pool(pool: ProcessPoolExecutor, *, abort: bool) -> None:
     """Shut a pool down; on ``abort`` cancel what is queued and terminate the workers that are still running."""
     if not abort:
@@ -652,7 +663,7 @@ def map_forked(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *, dev
     type name, message and traceback. ``device="cuda"`` with ``workers > 1`` raises: once the parent has run any CPU
     backward, the autograd engine has queried CUDA and a forked child cannot initialise it, and torch
     does not report that, so CUDA workers are spawned by ``run_matrix`` instead (D-083). Closing the iterator,
-    or an error, terminates the workers.
+    or an error, terminates the workers, and a worker exits if the parent dies.
     """
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
@@ -665,7 +676,8 @@ def map_forked(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *, dev
     global _forked_fn
     _forked_fn = cast(Callable[[object], object], fn)   # set before the workers fork, so they inherit it
     gc.freeze()   # the collector would otherwise write to, and so copy, every inherited object in every worker
-    pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("fork"))
+    pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("fork"),
+                               initializer=_start_forked_worker, initargs=(os.getpid(),))
     finished = False
     try:
         for payload in pool.map(_call_forked_fn, items):
@@ -737,13 +749,6 @@ def _spawn_reruns_main() -> bool:
 
 
 _init_error: str | None = None
-
-
-def _exit_with_parent(parent_pid: int) -> None:
-    while True:
-        time.sleep(PARENT_WATCH_SECONDS)
-        if os.getppid() != parent_pid:   # the parent is gone and this process was re-parented
-            os._exit(1)
 
 
 def _start_spawned_worker(settings: _WorkerSettings, parent_pid: int) -> None:
