@@ -1088,6 +1088,56 @@ def _stamp_runtime(state: dict[str, Any], config: dict[str, Any], now: datetime,
     state["runtime_deadline"] = (
         now + timedelta(hours=float(config["rental"]["max_runtime_hours"]))
     ).isoformat()
+    # The GPU bills only while running, so remember when this running interval began.
+    state["running_since"] = now.isoformat()
+    if created:
+        state["running_hours"] = 0.0
+
+
+def _bank_running_hours(state: dict[str, Any], now: datetime) -> None:
+    """Fold the finished running interval into running_hours once the box is confirmed stopped."""
+    since = state.get("running_since")
+    if since is None or state.get("status") != "stopped":
+        return
+    try:
+        ran = max(0.0, (now - datetime.fromisoformat(since)).total_seconds() / 3600)
+    except (TypeError, ValueError):
+        return  # keep running_since: counting from it overestimates, which errs safe
+    state["running_hours"] = round(float(state.get("running_hours") or 0.0) + ran, 4)
+    state["running_since"] = None
+
+
+STOPPED_STORAGE_USD_PER_GB_MONTH = 0.20  # Vast's usual disk rate when the offer does not state one
+HOURS_PER_MONTH = 730
+
+
+def _estimated_spend(state: dict[str, Any], offer: dict[str, Any], now: datetime, elapsed: float, hourly: float) -> float:
+    """Running hours at the GPU rate plus stopped hours at the disk rate.
+
+    A state from before running time was tracked has no running_hours, so every hour since create
+    is charged at the GPU rate, which only overestimates.
+    """
+    if "running_hours" not in state:
+        return elapsed * hourly
+    running = float(state.get("running_hours") or 0.0)
+    try:
+        running += max(0.0, (now - datetime.fromisoformat(state["running_since"])).total_seconds() / 3600)
+    except (KeyError, TypeError, ValueError):
+        pass  # not running now
+    stopped = max(0.0, elapsed - running)
+    disk_gb = (state.get("identity") or {}).get("disk_gb")
+    rate = offer.get("storage_usd_per_gb_month")
+    disk_hourly = (rate if _is_number(rate) else STOPPED_STORAGE_USD_PER_GB_MONTH) * (
+        disk_gb if _is_number(disk_gb) else 130) / HOURS_PER_MONTH
+    return running * hourly + stopped * disk_hourly
+
+
+def _settle_running_clock(state: dict[str, Any], now: datetime) -> None:
+    """After reconcile: bank a stopped box's hours, or start counting a box found running."""
+    _bank_running_hours(state, now)
+    if state.get("status") == "ready" and "running_hours" in state and state.get("running_since") is None:
+        state["running_since"] = now.isoformat()  # start time unknown: counting from now undercounts, so note it
+        state["running_clock_note"] = "running time before reconcile was not tracked"
 
 
 def _cost_visibility(state: dict[str, Any], now: datetime) -> dict[str, Any]:
@@ -1100,7 +1150,7 @@ def _cost_visibility(state: dict[str, Any], now: datetime) -> dict[str, Any]:
     offer = state.get("selected_offer") or {}
     hourly = offer.get("dph_total_usd_per_hour")
     if elapsed is not None and _is_number(hourly):
-        spend = round(elapsed * hourly, 2)
+        spend = round(_estimated_spend(state, offer, now, elapsed, hourly), 2)
     warnings = []
     try:
         if now > datetime.fromisoformat(state["runtime_deadline"]):
@@ -1380,6 +1430,7 @@ def _run_create_locked(
             if current_status == "stopped":
                 state["status"] = "stopped"
                 state["last_actual_status"] = "stopped"
+                _bank_running_hours(state, clock())
                 _write_state(state_path, state)
                 return _state_result(state, action="already_stopped", created=False)
             _wait_until_ready(
@@ -1698,7 +1749,9 @@ def run_start(
         if Decimal(str(prior_spend)) + active_total > max_total:
             raise PlanError(
                 f"cumulative spend estimate ${prior_spend:.2f} plus this start's worst case "
-                f"${active_total:.2f} exceeds the configured total cap ${max_total}; start was not attempted"
+                f"${active_total:.2f} exceeds the configured total cap ${max_total}; start was not attempted. "
+                "Outputs on the stopped disk stay out of reach until it starts: raise max_total_usd (never "
+                "above 100) once your Vast bill shows the real spend, or destroy the instance and lose the outputs"
             )
 
         _stamp_runtime(state, config, clock(), created=False)
@@ -1760,6 +1813,7 @@ def run_stop(
     state_file: Path = DEFAULT_STATE,
     binary: str = "vastai",
     runner: Any = subprocess.run,
+    clock: Any = _utc_now,
 ) -> dict[str, Any]:
     """Stop only the privately recorded resource and explain continuing storage charges."""
     path = _validated_state_path(state_file)
@@ -1780,6 +1834,7 @@ def run_stop(
         if before_status == "stopped":
             state["status"] = "stopped"
             state["last_actual_status"] = before_status
+            _bank_running_hours(state, clock())
             _write_state(path, state)
             return {
                 "action": "stop",
@@ -1810,6 +1865,7 @@ def run_stop(
             after_status = _status(after)
             state["last_actual_status"] = after_status
             state["status"] = "stopped" if after_status == "stopped" else "stop_uncertain"
+            _bank_running_hours(state, clock())
             _write_state(path, state)
             if after_status != "stopped":
                 raise PlanError(
@@ -1827,6 +1883,7 @@ def run_stop(
             else:
                 state["status"] = "stopped" if after_status == "stopped" else "stop_requested"
             state["last_actual_status"] = after_status
+            _bank_running_hours(state, clock())
             _write_state(path, state)
         if state.get("status") != "stopped":
             raise PlanError(
@@ -1942,6 +1999,7 @@ def run_reconcile(
     state_file: Path = DEFAULT_STATE,
     binary: str = "vastai",
     runner: Any = subprocess.run,
+    clock: Any = _utc_now,
 ) -> dict[str, Any]:
     """Review unresolved lifecycle identity without issuing create or destroy."""
     path = _validated_state_path(state_file)
@@ -1980,6 +2038,7 @@ def run_reconcile(
                     state["status"] = "stopped"
                 else:
                     state["status"] = "provisioning"
+                _settle_running_clock(state, clock())
                 state["reconciliation"] = {
                     "checked_at": checked_at,
                     "inventory_instance_count": len(inventory),
@@ -2074,6 +2133,7 @@ def run_reconcile(
                 "stopped" if state["last_actual_status"] == "stopped" else "provisioning"
             )
             state["reconciliation"]["recorded_instance_present"] = True
+            _settle_running_clock(state, clock())
             _write_state(path, state)
             return {
                 "action": "reconcile",

@@ -1375,6 +1375,60 @@ class LifecycleTests(unittest.TestCase):
             self._start(1, cli)
         self.assertFalse(any(call[1:3] == ["start", "instance"] for call in cli.calls))
 
+    def test_create_starts_the_running_clock(self) -> None:
+        self.create(self.config, 912345, state_file=self.state_file, runner=FakeVastCli(), clock=lambda: self.T0)
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["running_since"], self.T0.isoformat())
+        self.assertEqual(state["running_hours"], 0.0)
+
+    def test_stop_banks_the_hours_the_box_ran(self) -> None:
+        self.ready_state(created_at=self.T0.isoformat(), running_since=self.T0.isoformat(), running_hours=0.5)
+        vast_manage.run_stop(
+            self.config, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0 + timedelta(hours=1),
+        )
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["running_hours"], 1.5)
+        self.assertIsNone(state["running_since"])
+
+    def test_reconcile_to_stopped_banks_the_hours_the_box_ran(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stop_requested")
+        state.update(instance_id=771122, created_at=self.T0.isoformat(),
+                     running_since=self.T0.isoformat(), running_hours=0.0)
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli(inventories=[[valid_instance(771122, actual_status="exited")]],
+                          detail_statuses={771122: ["exited", "exited"]})
+        vast_manage.run_reconcile(
+            self.config, state_file=self.state_file, runner=cli,
+            clock=lambda: self.T0 + timedelta(hours=2),
+        )
+        saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["running_hours"], 2.0)
+        self.assertIsNone(saved["running_since"])
+
+    def test_a_box_stopped_for_two_days_after_one_hour_can_still_start_to_fetch_outputs(self) -> None:
+        # Stopped hours bill storage, not the GPU: 1 h x $1.25 + 47 h of disk is about $3, far below the
+        # $50 cap. Charging the stopped hours at the GPU rate stranded the outputs on the disk.
+        self._stopped_since(self.T0)
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        state.update(running_hours=1.0, running_since=None)
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        self.assertEqual(self._start(48, cli)["action"], "start")
+        restarted = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(restarted["running_since"], (self.T0 + timedelta(hours=48)).isoformat())
+
+    def test_refusal_says_how_to_reach_the_outputs(self) -> None:
+        self._stopped_since(self.T0)
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        state.update(running_hours=30.0, running_since=None)  # 30 h x $1.25 = $37.50 already run
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        with self.assertRaisesRegex(vast_manage.PlanError, "max_total_usd.*outputs"):
+            self._start(31, cli)
+
     def test_start_accepts_the_exited_status_vast_reports_for_a_stopped_vm(self) -> None:
         # A stopped Vast VM reports actual_status "exited"; that left start refusing and
         # the stop recorded as stop_requested, which then blocked start as unresolved.
