@@ -2794,6 +2794,65 @@ either is missing or when determinism is set to `warn_only`.
   when `seeds` itself repeats one (PR-15.6). It returns
   forecasts, not errors; scoring is 6b's.
 
+### model/graph_parallel.py — Tasks 3.1.2, 3.4.1 (D-082)
+
+The Arm 1 Granger graphs are built in forked worker processes. This module is the
+machinery; the notebook's cells 3.1.2, 3.4.1 and `inv911-run` call it, and
+`EDGES_DIGEST` is asserted unchanged. Every regression, every fixed-b reference
+and every BH pass still runs whole in one process; the fan-out only changes which
+process does it and in what order the results arrive (always input order).
+`EdgeSet` cannot be pickled, so workers return tables, frames and plain data and
+the parent builds every `EdgeSet`. It lives under `model/` because that keeps the
+`data/derived-v5` manifests valid (`code_digest` globs top-level `*.py` only), the
+mypy and docs gates cover it, and the notebook's import guard admits it by name.
+
+- `usable_cpus(cgroup_dir="/sys/fs/cgroup") -> int`: the affinity mask (else
+  `os.cpu_count()`), lowered to a cgroup `cpu.max` quota when that is smaller.
+- `graph_workers(environ=None, meminfo="/proc/meminfo", cgroup_dir=...) -> int`:
+  `ABACUS_GRAPH_WORKERS` (a positive integer, else `ValueError`), default
+  `max(1, usable_cpus() - 1)`, then capped by memory: the smaller of `MemAvailable`
+  and the container's remaining `memory.max - memory.current`, minus `HEADROOM_BYTES`
+  (4 GiB), over `GRAPH_TASK_PEAK_BYTES` (private growth of one worker, not RSS). A
+  cap is printed (`graph_workers capped N->M by RAM`), never silent; the result is
+  never below 1. An unreadable `/proc/meminfo` means no cap.
+- `assert_single_thread() -> None`: raises `AssertionError` unless every
+  `threadpool_info()` pool reports one thread (G1).
+- `parallel_map(fn, items, workers) -> list`: `fn` over `items` in input order,
+  through `walkforward.map_forked` (fork; results as plain pickle). Each call runs
+  under `threadpool_limits(1)` and `assert_single_thread()`. A worker's exception
+  re-raises in the parent at that item, in input order (G3).
+- `KeyRecorder`: a discovery `ref_cache` that claims every key and records the
+  `(n, L)` pairs it is asked for (as plain ints) in `.keys`.
+- `FrozenRefs(dict)`: the read-only fixed-b map (G2). Membership is always true, so
+  a miss goes to `__missing__` and raises `KeyError("fixed-b key (n, L) not
+  precomputed")` before anything is computed; `__setitem__` raises the same.
+- `build_fixedb_refs(keys, reference_fn, workers, existing, verify=()) -> FrozenRefs`:
+  `existing` plus every missing key, built in workers (largest `n * (L + 1)`
+  first) and stored in sorted key order. Keys in `verify` must be in `existing`;
+  they are rebuilt in workers and compared with `np.array_equal`, else
+  `STOP-312-FIXEDB`.
+- `fixedb_digest(refs) -> str`, `tables_digest(results) -> str`: SHA-256
+  diagnostics (G4), printed and never pinned. The first hashes the sorted keys and
+  each reference's bytes. The second hashes every column of every Granger table in
+  key then row order, numbers by `float.hex`; it raises `ValueError` for a table
+  whose columns are not `TABLE_COLUMNS`. Pass 1 and pass 2 of one run must match
+  on it (a check stricter than D-031's, which compares edges only).
+- `environment_record() -> dict`: Python, NumPy, SciPy, statsmodels and pandas
+  versions, the machine, the thread environment variables, `cpu.max`, the usable
+  CPU count and every thread pool's `internal_api`, `architecture`, `version`,
+  `filepath` and `num_threads` (G6).
+- `pass2_plan(n_folds, workers) -> (fold_ids, workers)`: D-031's second build runs
+  the folds reversed at `max(1, workers // 2)` workers (G5).
+- `graph_wall(stage, started) -> float`: prints `graph_wall stage=... seconds=...`
+  and returns the clock for the next stage.
+- Constants: `CGROUP_DIR`, `HEADROOM_BYTES`, `GRAPH_TASK_PEAK_BYTES`, `THREAD_ENV`,
+  `TABLE_COLUMNS`.
+
+Tests: `tests/shared/test_model_graph_parallel.py`. Its notebook class runs the
+notebook's own definitions on a six-node synthetic economy with workers 1 and 3
+and requires identical tables, edges and digests, and equality with the original
+serial loop over a plain dict.
+
 ### model/artefacts.py — Task 6a.2.5
 
 Per-fit artefacts for interpretability (7.2) and run identity (Invariant 7),
@@ -2866,7 +2925,7 @@ outside the caller's root.
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
-`test_model_walkforward.py` (58), `test_model_device.py` (37), `test_model_artefacts.py` (23) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_walkforward.py` (58), `test_model_device.py` (37), `test_model_graph_parallel.py` (45), `test_model_artefacts.py` (23) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
