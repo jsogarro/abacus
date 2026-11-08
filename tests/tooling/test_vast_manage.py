@@ -1563,6 +1563,12 @@ class MainCommandLineTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.config = Path(temporary.name) / "instance.json"
         self.config.write_text(json.dumps(valid_config()), encoding="utf-8")
+        # Tests that let the real run_create / run_start answer must never reach the real ~/.abacus.
+        for name, value in (("DEFAULT_STATE", self.config.parent / "state.json"),
+                            ("DEFAULT_LOCK_PATH", self.config.parent / "account.lock")):
+            patcher = mock.patch.object(vast_manage, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         self.calls: dict[str, dict[str, object]] = {}
         for name in ("plan", "create", "status", "start", "stop", "destroy", "reconcile"):
             patcher = mock.patch.object(vast_manage, f"run_{name}", side_effect=self._record(name))
@@ -1718,6 +1724,10 @@ class MainCommandLineTests(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertEqual(out, "")
                 self.assertIn(mentioning, err)
+
+    def test_command_line_tests_never_point_at_the_real_home(self) -> None:
+        for path in (vast_manage.DEFAULT_STATE, vast_manage.DEFAULT_LOCK_PATH):
+            self.assertTrue(path.is_relative_to(self.config.parent), path)
 
     def test_ids_must_be_positive_integers(self) -> None:
         for flags in (("--offer-id", "0"), ("--offer-id", "-3"), ("--offer-id", "x")):
