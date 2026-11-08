@@ -539,8 +539,8 @@ class JointExecutionCellsTest(unittest.TestCase):
             "np": np, "pd": pd, "torch": torch, "budget_hours": run_specs.budget_hours, "HORIZONS": (6, 12),
             "T423_H": 6, "month_ends": month_ends, "t312_folds": folds, "t312_nodes": nodes, "t423_seasonal": seasonal,
             "t423_frame": frame, "fit_node_scaler": scaler, "build_panel_tensor": panel, "EdgeKey": EdgeKey,
-            "EDGE_INDEX": {EdgeKey("arm1", h, f, len(nodes)): SimpleNamespace(edge_index=("ei", h, f), edge_type=("et", h, f))
-                           for h in (6, 12) for f in (0, 1)},
+            "EDGE_INDEX": {EdgeKey(arm, h, f, len(nodes)): SimpleNamespace(edge_index=("ei", h, f), edge_type=("et", h, f))
+                           for arm in ("arm1", "arm5") for h in (6, 12) for f in (0, 1)},
             "cpi_pi_target_frames": {}, "t425_cpi": 0, "t425b_cpi": {}, "t425b_components": {}, "T425A_LAG": 1,
             "t6a_matrix": matrix, "t6a_validation_matrix": validation_matrix,
         }
@@ -642,6 +642,33 @@ class JointExecutionCellsTest(unittest.TestCase):
         with mock.patch("torch.cuda.is_available", return_value=False), \
                 self.assertRaisesRegex(RuntimeError, "CUDA is not available"):
             self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "cuda"}, matrix)
+
+    def test_the_arm_subset_comes_from_the_environment_and_is_labelled_in_the_timing(self):
+        import json
+        import re
+
+        from abacus_core.model.run_specs import CASES, enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,), arms=("arm1", "arm5")))
+        seen, _, _, printed = self.drive({"ABACUS_6A_FULL": "1"}, matrix)
+        timing = json.loads(re.search(r"6a\.EXE timing: (.*)", printed).group(1))
+        self.assertEqual((seen.specs, timing["arms"], timing["arm_subset"]), (matrix, ["arm1", "arm5"], False))
+        seen, _, _, printed = self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_ARMS": "1"}, matrix)
+        timing = json.loads(re.search(r"6a\.EXE timing: (.*)", printed).group(1))
+        self.assertEqual({s.arm for s in seen.specs}, {"arm1"})
+        self.assertEqual({s.case for s in seen.specs}, set(CASES))
+        self.assertEqual(seen.specs, tuple(s for s in matrix if s.arm == "arm1"))
+        self.assertEqual((timing["arms"], timing["arm_subset"], timing["fits"]), (["arm1"], True, len(seen.specs)))
+
+    def test_a_bad_arm_subset_raises_before_any_frame_is_built(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        for value in ("", "1,1", "7", "arm1", "5"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "ABACUS_6A_ARMS"):
+                self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_ARMS": value}, matrix)
+            self.assertEqual(self.seen.frames, [])
+            self.assertIsNone(self.seen.specs)
 
     def test_a_bad_validation_selection_raises_before_any_fit(self):
         from abacus_core.model.run_specs import enumerate_runs

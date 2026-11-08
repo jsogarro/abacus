@@ -6,7 +6,7 @@ import unittest
 import pandas as pd
 
 from abacus_core.model.run_specs import (
-    CASES, RunSpec, budget_hours, enumerate_runs, test_fold_ids,
+    CASES, RunSpec, budget_hours, enumerate_runs, select_arms, test_fold_ids,
 )
 from abacus_core.seeding import SEEDS
 from abacus_core.timing import TimingPolicy, build_monthly_folds, scoreable_validation_origins
@@ -121,6 +121,30 @@ class FoldSelectorTests(unittest.TestCase):
     def test_blocks_are_sorted_by_fold_id(self):
         folds = folds_for(1)
         self.assertEqual(test_fold_ids(folds[::-1]), tuple(range(40, 104)))
+
+
+class SelectArmsTests(unittest.TestCase):
+    ALL = enumerate_runs(horizons=(6,), fold_ids=(0, 1), arms=("arm1", "arm2", "arm5"))
+
+    def test_unset_keeps_every_spec(self):
+        self.assertEqual(select_arms(self.ALL, None), self.ALL)
+
+    def test_a_subset_keeps_both_cases_of_each_selected_arm_only(self):
+        for text, arms in (("1", {"arm1"}), ("1,5", {"arm1", "arm5"}), (" 5 , 1 ", {"arm1", "arm5"})):
+            with self.subTest(text=text):
+                chosen = select_arms(self.ALL, text)
+                self.assertEqual({r.arm for r in chosen}, arms)
+                self.assertEqual({r.case for r in chosen}, set(CASES))
+                self.assertEqual(chosen, tuple(r for r in self.ALL if r.arm in arms))
+
+    def test_bad_values_raise(self):
+        for text in ("", " ", "1,", ",1", "1,,2", "0", "6", "arm1", "x", "1,1", "1.5", "-1", "+1", "01"):
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, "ABACUS_6A_ARMS"):
+                select_arms(self.ALL, text)
+
+    def test_an_arm_the_matrix_lacks_raises(self):
+        with self.assertRaisesRegex(ValueError, "ABACUS_6A_ARMS.*arm3"):
+            select_arms(self.ALL, "1,3")
 
 
 if __name__ == "__main__":

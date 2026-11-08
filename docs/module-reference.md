@@ -2422,6 +2422,11 @@ machine. It imports `tcn`, `training`, `seeding`, `timing` and `pandas`.
   tuple[RunSpec, ...]`: the sorted product of cases, arms, horizons, folds and
   seeds. `cpi_only` always carries λ = 0. It raises `ValueError` if the
   product holds a duplicate fit, for example a repeated fold id.
+- `select_arms(specs, value) -> tuple[RunSpec, ...]`: the specs of the arms
+  named in `value`, the `ABACUS_6A_ARMS` text (`"1"` or `"1,5"`, arm numbers
+  1 to 5), in their given order; both cases of a selected arm stay. `None`
+  returns every spec. It raises `ValueError` for an empty, repeated, unknown or
+  non-numeric arm, and for an arm `specs` holds no run for.
 - `budget_hours(n_fits, seconds_per_fit) -> float`: `n_fits * seconds_per_fit
   / 3600`, the arithmetic of PR-18.2's ledger. It is a conversion of a
   caller-supplied rate; the module holds no measured per-fit time.
