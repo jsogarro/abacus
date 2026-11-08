@@ -172,6 +172,7 @@ class VastPreflightTests(unittest.TestCase):
             "  case \" $* \" in *' unittest '* )\n"
             "    case \" $* \" in *' --read-only '* ) ;; *) exit 95 ;; esac\n"
             "    printf 'gpu-tier\\n' >> \"$FAKE_DOCKER_LOG\"\n"
+            "    printf '%s\\n' \"$*\" > \"$FAKE_DOCKER_LOG.gpu-args\"\n"
             "    printf '%s\\n' \"$FAKE_GPU_TIER_OUTPUT\" >&2\n"
             "    exit \"${FAKE_GPU_TIER_STATUS:-0}\" ;;\n"
             "  esac\n"
@@ -278,6 +279,18 @@ class VastPreflightTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("GPU test tier: PASS", result.stdout)
         self.assertEqual(self.docker_log.read_text().splitlines(), ["image inspect", "run", "gpu-tier"])
+
+    def test_gpu_tier_runs_as_the_operator_so_it_can_read_the_private_snapshot(self) -> None:
+        # setup.sh stages the source 0750 for the operator; a capability-free root
+        # container cannot open it, and Python 3.12 rejects `-t .` for a directory
+        # with no __init__.py. Both made a real RTX 5090 run report no tests.
+        (self.release / "tests" / "gpu").mkdir(parents=True)
+        result = self._run()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        arguments = Path(f"{self.docker_log}.gpu-args").read_text(encoding="utf-8").split()
+        self.assertIn(f"{os.getuid()}:{os.getgid()}", arguments)
+        self.assertEqual(arguments[arguments.index(f"{os.getuid()}:{os.getgid()}") - 1], "--user")
+        self.assertEqual(arguments[-4:], ["unittest", "discover", "-s", "tests/gpu"])
 
     def test_gpu_tier_failure_fails_preflight(self) -> None:
         (self.release / "tests" / "gpu").mkdir(parents=True)

@@ -869,6 +869,14 @@ def _resource_identity(config: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _image_matches(observed: object, configured: object) -> bool:
+    """Match the configured image, or the tag Vast resolves for an untagged one."""
+    if not isinstance(observed, str) or not isinstance(configured, str):
+        return False
+    untagged = ":" not in configured.rsplit("/", 1)[-1] and "@" not in configured
+    return observed == configured or (untagged and observed.startswith(configured + ":"))
+
+
 def _resource_matches(instance: dict[str, Any], identity: dict[str, Any]) -> bool:
     """Match inventory resources only when label and advertised allocation agree."""
     if instance.get("label") != identity["label"]:
@@ -880,9 +888,9 @@ def _resource_matches(instance: dict[str, Any], identity: dict[str, Any]) -> boo
     if template_hash is not None:
         if template_hash != identity["template_hash"]:
             return False
-    elif image is None or image != identity["image"]:
+    elif not _image_matches(image, identity["image"]):
         return False
-    if image is not None and image != identity["image"]:
+    if image is not None and not _image_matches(image, identity["image"]):
         return False
     if identity.get("image_digest") is not None and image_digest != identity["image_digest"]:
         return False
@@ -923,9 +931,9 @@ def _known_state_identity_matches(
     if template_hash is not None:
         if template_hash != identity.get("template_hash"):
             return False
-    elif image is None or image != identity.get("image"):
+    elif not _image_matches(image, identity.get("image")):
         return False
-    if image is not None and image != identity.get("image"):
+    if image is not None and not _image_matches(image, identity.get("image")):
         return False
     if identity.get("image_digest") is not None and image_digest != identity.get("image_digest"):
         return False

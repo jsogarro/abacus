@@ -401,12 +401,14 @@ PYTHON
 
     if [[ "$runtime_status" == "passed" ]]; then
         if [[ -d "$source_snapshot/tests/gpu" ]]; then
+            # Run as the operator: setup.sh stages the source 0750, which a root
+            # container without capabilities cannot read.
             if gpu_tier_output="$(docker run --rm --pull=never --network none --gpus all \
-                --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL \
+                --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL \
                 --env HOME=/tmp --env PYTHONDONTWRITEBYTECODE=1 \
                 --env CUBLAS_WORKSPACE_CONFIG=:4096:8 --env PYTORCH_NVML_BASED_CUDA_CHECK=1 \
                 --mount "type=bind,source=$source_snapshot,target=/work,readonly" \
-                --workdir /work "$RUNTIME_IMAGE" python -m unittest discover -s tests/gpu -t . 2>&1)" \
+                --workdir /work "$RUNTIME_IMAGE" python -m unittest discover -s tests/gpu 2>&1)" \
                 && [[ "$gpu_tier_output" =~ Ran\ ([0-9]+)\ test ]] && (( BASH_REMATCH[1] > 0 )); then
                 gpu_tier_status="passed"
             else
