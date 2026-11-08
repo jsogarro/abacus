@@ -1067,7 +1067,8 @@ def _status(instance: dict[str, Any]) -> str | None:
         return None
     if normalized not in KNOWN_INSTANCE_STATUSES:
         raise PlanError("Vast CLI returned an unsupported instance status")
-    return normalized
+    # A stopped Vast VM reports "exited"; read it as stopped so stop, reconcile and start agree.
+    return "stopped" if normalized == "exited" else normalized
 
 
 def _utc_now() -> datetime:

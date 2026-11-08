@@ -1333,6 +1333,25 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(saved["runtime_deadline"], (now + timedelta(hours=12)).isoformat())
         self.assertEqual(result["cost_visibility"]["elapsed_hours"], 2.0)
 
+    def test_start_accepts_the_exited_status_vast_reports_for_a_stopped_vm(self) -> None:
+        # A stopped Vast VM reports actual_status "exited"; that left start refusing and
+        # the stop recorded as stop_requested, which then blocked start as unresolved.
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stop_requested")
+        state["instance_id"] = 771122
+        state["created_at"] = self.T0.isoformat()
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli(inventories=[[valid_instance(771122, actual_status="exited")]],
+                          detail_statuses={771122: ["exited", "exited"]})
+        reconciled = vast_manage.run_reconcile(self.config, state_file=self.state_file, runner=cli)
+        self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8"))["status"], "stopped", reconciled)
+        result = vast_manage.run_start(
+            self.config, acknowledge_manual_runtime=True,
+            confirm_remaining_budget_reviewed=True,
+            state_file=self.state_file, runner=cli, clock=lambda: self.T0,
+        )
+        self.assertIn(771122, cli.started_instances)
+        self.assertEqual(result["instance_id"], 771122)
+
     def test_readiness_failures_say_instance_may_still_be_billing(self) -> None:
         cli = FakeVastCli(detail_statuses={771122: ["exited"]})
         with self.assertRaises(vast_manage.PlanError) as error:
