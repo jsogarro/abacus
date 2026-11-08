@@ -240,7 +240,13 @@ wall time scales with the VM's vCPUs, not its GPU; size `ABACUS_6A_WORKERS`
 a little below the vCPU count. The forwarded settings are recorded in
 `timing.json`.
 
-The executed notebook and `timing.json` land in `$HOME/abacus/outputs/<run>/`.
+Everything a run produces lands in `$HOME/abacus/outputs/<run>/`, even when a
+cell fails or the kernel dies: the executed notebook (saved after every cell,
+with each cell's start and end time in its `metadata.execution`),
+`notebook.log` (one line when each cell starts and ends, with its duration, and
+the full traceback on failure; `tail -f` it to watch progress), `run.log` (the
+container's own output, including kernel messages), `nvidia-smi.csv` and
+`timing.json`.
 `timing.json` records the source commit, runtime image ID, GPU names, GPU
 driver version (null if unavailable), UTC start time, wall-clock seconds
 (including container start), and the exit code; a failing cell gives a non-zero exit code. During the run a background

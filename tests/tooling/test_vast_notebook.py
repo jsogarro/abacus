@@ -91,11 +91,10 @@ class VastNotebookTests(unittest.TestCase):
         self.assertEqual(command[command.index("--cap-drop") + 1], "ALL")
         self.assertIn(f"type=bind,source={(self.root / 'releases' / self.sha).resolve()},target=/work,readonly", command)
         tail = command[command.index("abacus-gpu:test") + 1:]
-        self.assertEqual(tail[:3], ["python", "-m", "nbconvert"])
-        self.assertIn("--execute", tail)
-        self.assertIn("--ExecutePreprocessor.allow_errors=False", tail)
-        self.assertIn("--output-dir=/outputs/run-1", tail)
-        self.assertEqual(tail[-1], "notebook/Abacus_Unified_STGNN_FINAL.ipynb")
+        self.assertEqual(tail, [
+            "python", "scripts/vast/execute_notebook.py", "notebook/Abacus_Unified_STGNN_FINAL.ipynb",
+            "/outputs/run-1/Abacus_Unified_STGNN_FINAL.ipynb", "/outputs/run-1/notebook.log",
+        ])
 
     def test_execute_forwards_only_abacus_6a_settings(self) -> None:
         settings = {"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation", "FRED_API_KEY": "secret", "PATH": "/x"}
@@ -147,6 +146,19 @@ class VastNotebookTests(unittest.TestCase):
         self.assertEqual(record["runtime_image_id"], self.image_id)
         self.assertEqual(record["gpus"], ["NVIDIA GeForce RTX 5090"])
         self.assertEqual(record.get("gpu_driver"), "570.86.15")
+
+    def test_timed_execute_keeps_container_output_in_the_run_directory(self) -> None:
+        results = [
+            subprocess.CompletedProcess([], 0, self.image_id + "\n", ""),
+            subprocess.CompletedProcess([], 0, "GPU\n", ""),
+            subprocess.CompletedProcess([], 0, "580\n", ""),
+            subprocess.CompletedProcess([], 1, "", ""),
+        ]
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=results) as run:
+            MODULE.timed_execute(self.root, "run-9", monotonic=iter([0.0, 1.0]).__next__)
+        kwargs = run.call_args_list[-1].kwargs
+        self.assertEqual(Path(kwargs["stdout"].name), self.root / "outputs" / "run-9" / "run.log")
+        self.assertIs(kwargs["stderr"], subprocess.STDOUT)
 
     def test_timed_execute_records_failure_exit_code(self) -> None:
         clock = iter([0.0, 1.0])

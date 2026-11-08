@@ -96,12 +96,13 @@ need a different path.
      ```
 
      Only `ABACUS_6A_*` variables reach the container.
-9. **Monitor.** `nvidia-smi` for GPU utilization, `tail "$HOME/run.log"`, and
+9. **Monitor.** `nvidia-smi` for GPU utilization, `tail -f ~/abacus/outputs/<run>/notebook.log`
+   for the cell in progress (`run.log` beside it has the container output), and
    `status` for spend. The run is finished when `outputs/<run>/timing.json`
    exists; check its exit code is 0. Also read `gpu_util_mean`: near zero means
    the fits did not use the GPU, so do not report GPU timings from that run.
 10. **Retrieve and verify.** `rsync -a` or `scp -r` `~/abacus/outputs/<run>/` to your
-    machine. Confirm the executed notebook and `timing.json` are present and
+    machine. Confirm the executed notebook, `notebook.log`, `run.log` and `timing.json` are present and
     the sizes match before you stop or destroy anything.
 11. **Stop or destroy.**
     - `manage.py stop`, then `reconcile` once (see gotchas) when you will reuse the

@@ -101,11 +101,8 @@ def execute_command(root: Path, run_name: str) -> list[str]:
     prefix, image, _ = _container_prefix(root)
     settings = [arg for k, v in forwarded_settings().items() for arg in ("--env", f"{k}={v}")]
     return [
-        *prefix, *settings, image, "python", "-m", "nbconvert", "--to", "notebook", "--execute",
-        "--ExecutePreprocessor.kernel_name=python3",
-        "--ExecutePreprocessor.startup_timeout=60",
-        "--ExecutePreprocessor.allow_errors=False",
-        f"--output-dir=/outputs/{run_name}", NOTEBOOK,
+        *prefix, *settings, image, "python", "scripts/vast/execute_notebook.py", NOTEBOOK,
+        f"/outputs/{run_name}/{Path(NOTEBOOK).name}", f"/outputs/{run_name}/notebook.log",
     ]
 
 
@@ -167,7 +164,8 @@ def timed_execute(root: Path, run_name: str, *, monotonic=time.monotonic) -> int
         except OSError as error:
             sampler_error = f"nvidia-smi sampler did not start: {error}"
         try:
-            exit_code = subprocess.run(command, check=False).returncode
+            with (run_dir / "run.log").open("w", encoding="utf-8") as run_log:  # kernel and container output
+                exit_code = subprocess.run(command, check=False, stdout=run_log, stderr=subprocess.STDOUT).returncode
         finally:
             if sampler is not None:
                 sampler.terminate()
