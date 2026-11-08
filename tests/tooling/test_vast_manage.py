@@ -20,6 +20,8 @@ SPEC = importlib.util.spec_from_file_location("vast_manage", MODULE_PATH)
 assert SPEC is not None and SPEC.loader is not None
 vast_manage = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(vast_manage)
+REAL_DEFAULT_STATE = vast_manage.DEFAULT_STATE
+REAL_DEFAULT_LOCK_PATH = vast_manage.DEFAULT_LOCK_PATH
 TEST_SSH_KEY = "ssh-ed25519 " + base64.b64encode(b"fixture-public-key-blob").decode("ascii")
 
 
@@ -1228,6 +1230,18 @@ class LifecycleTests(unittest.TestCase):
         state_path.chmod(0o644)
         with self.assertRaisesRegex(vast_manage.PlanError, "mode 0600"):
             vast_manage._validated_state_path(state_path)
+
+    def test_default_state_works_when_dot_local_is_world_writable(self) -> None:
+        # Teammates' ~/.local is not guaranteed private (here it was 0777), so the
+        # default state must live in a directory the tool creates itself under $HOME.
+        home = Path(self.temporary_directory.name) / "home"
+        home.mkdir(mode=0o750)
+        (home / ".local" / "state").mkdir(parents=True)
+        (home / ".local").chmod(0o777)
+        for default in (REAL_DEFAULT_STATE, REAL_DEFAULT_LOCK_PATH):
+            relocated = home / default.relative_to(Path.home())
+            vast_manage._validated_state_path(relocated)
+            self.assertEqual(stat.S_IMODE(relocated.parent.stat().st_mode), 0o700)
 
     def test_state_file_inside_git_worktree_is_rejected(self) -> None:
         with self.assertRaisesRegex(vast_manage.PlanError, "outside every Git worktree"):

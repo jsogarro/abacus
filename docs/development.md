@@ -105,7 +105,7 @@ python3 scripts/vast/manage.py create --config infra/vast/instance.json \
     --offer-id <offer-id> --acknowledge-manual-runtime
 ```
 
-`create` rents a paid instance. The configured runtime and total values are
+`create` rents a paid instance. `manage.py` keeps the instance ID and billing clock in `~/.abacus/vast/`, a directory it creates with owner-only permissions, and refuses to use one that other users can write to. The configured runtime and total values are
 pre-action checks; they are not provider-enforced limits or an automatic stop.
 The $100 value does not cap the account balance or cumulative charges. The
 operator must stop the instance manually, monitor actual spend, and destroy it
