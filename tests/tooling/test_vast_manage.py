@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import base64
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
 import importlib.util
 import io
@@ -12,6 +12,7 @@ import sys
 import stat
 import tempfile
 import unittest
+from unittest import mock
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1534,6 +1535,177 @@ class LifecycleTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             self.create(self.config, 912345, state_file=self.state_file, runner=runner)
         self.assertEqual(json.loads(self.state_file.read_text())["status"], "creating")
+
+
+REAL_RUN = {name: getattr(vast_manage, f"run_{name}") for name in ("create", "start")}
+
+
+class MainCommandLineTests(unittest.TestCase):
+    """main() for every command: what it accepts, what it refuses, and what it hands to run_*."""
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.config = Path(temporary.name) / "instance.json"
+        self.config.write_text(json.dumps(valid_config()), encoding="utf-8")
+        self.calls: dict[str, dict[str, object]] = {}
+        for name in ("plan", "create", "status", "start", "stop", "destroy", "reconcile"):
+            patcher = mock.patch.object(vast_manage, f"run_{name}", side_effect=self._record(name))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _record(self, name: str):
+        def run(*args: object, **kwargs: object) -> dict[str, object]:
+            self.calls[name] = {"args": args[1:], **kwargs}
+            return {"action": name}
+        return run
+
+    def main(self, *argv: str, unpatched: bool = False) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            try:
+                code = vast_manage.main(list(argv))
+            except SystemExit as exit_:  # argparse refusals
+                code = exit_.code
+        return code, out.getvalue(), err.getvalue()
+
+    def cmd(self, command: str, *flags: str) -> tuple[int, str, str]:
+        return self.main(command, "--config", str(self.config), *flags)
+
+    ACK = "--acknowledge-manual-runtime"
+    BUDGET = "--confirm-remaining-budget-reviewed"
+
+    def assertRefused(self, command: str, *flags: str, mentioning: str | None = None) -> None:
+        code, out, err = self.cmd(command, *flags)
+        self.assertEqual(code, 2, (command, flags, err))
+        self.assertEqual(out, "")
+        self.assertEqual(self.calls, {}, (command, flags))
+        if mentioning:
+            self.assertIn(mentioning, err)
+
+    def test_validate_prints_confirmation_and_calls_nothing(self) -> None:
+        code, out, _ = self.cmd("validate")
+        self.assertEqual(code, 0)
+        self.assertIn(f"Configuration is complete and valid: {self.config}", out)
+        self.assertEqual(self.calls, {})
+
+    def test_every_command_prints_its_result_as_json(self) -> None:
+        for command, flags in (
+            ("plan", ()), ("status", ()), ("stop", ()),
+            ("create", ("--offer-id", "5", self.ACK)),
+            ("start", (self.ACK, self.BUDGET)),
+            ("destroy", ("--instance-id", "7", "--ack-data-loss")),
+            ("reconcile", ()),
+        ):
+            with self.subTest(command=command):
+                code, out, _ = self.cmd(command, *flags)
+                self.assertEqual(code, 0)
+                self.assertEqual(json.loads(out), {"action": command})
+
+    def test_vastai_bin_reaches_every_run_function(self) -> None:
+        for command, flags in (
+            ("plan", ()), ("status", ()), ("stop", ()), ("reconcile", ()),
+            ("create", ("--offer-id", "5", self.ACK)), ("start", (self.ACK, self.BUDGET)),
+            ("destroy", ("--instance-id", "7")),
+        ):
+            with self.subTest(command=command):
+                self.calls.clear()
+                self.assertEqual(self.cmd(command, "--vastai-bin", "/x/vastai", *flags)[0], 0)
+                self.assertEqual(self.calls[command]["binary"], "/x/vastai")
+
+    def test_create_passes_offer_ack_and_polling_bounds(self) -> None:
+        self.cmd("create", "--offer-id", "5", self.ACK, "--readiness-timeout-seconds", "300", "--poll-interval-seconds", "3")
+        call = self.calls["create"]
+        self.assertEqual(call["args"], (5,))
+        self.assertIs(call["acknowledge_manual_runtime"], True)
+        self.assertEqual((call["readiness_timeout_seconds"], call["poll_interval_seconds"]), (300, 3))
+
+    def test_create_polling_defaults(self) -> None:
+        self.cmd("create", "--offer-id", "5", self.ACK)
+        self.assertEqual(
+            (self.calls["create"]["readiness_timeout_seconds"], self.calls["create"]["poll_interval_seconds"]), (1200, 10)
+        )
+
+    def test_start_passes_both_acknowledgements(self) -> None:
+        self.cmd("start", self.ACK, self.BUDGET, "--readiness-timeout-seconds", "60")
+        call = self.calls["start"]
+        self.assertIs(call["acknowledge_manual_runtime"], True)
+        self.assertIs(call["confirm_remaining_budget_reviewed"], True)
+        self.assertEqual(call["readiness_timeout_seconds"], 60)
+
+    def test_destroy_passes_the_id_and_the_data_loss_flag(self) -> None:
+        self.cmd("destroy", "--instance-id", "7", "--ack-data-loss")
+        self.assertEqual(self.calls["destroy"]["args"], (7,))
+        self.assertIs(self.calls["destroy"]["acknowledge_data_loss"], True)
+        self.calls.clear()
+        self.cmd("destroy", "--instance-id", "7")
+        self.assertIs(self.calls["destroy"]["acknowledge_data_loss"], False)
+
+    def test_reconcile_passes_its_confirmations(self) -> None:
+        self.cmd("reconcile", "--confirm-no-instance-and-no-pending-create-after-review", "yes-reviewed",
+                 "--confirm-instance-absent-after-review", "9")
+        call = self.calls["reconcile"]
+        self.assertEqual(call["confirm_no_instance_and_no_pending_create_after_review"], "yes-reviewed")
+        self.assertEqual(call["confirm_instance_absent_after_review"], 9)
+
+    def test_flags_that_belong_to_another_command_are_refused(self) -> None:
+        offer, instance, data_loss = ("--offer-id", "5"), ("--instance-id", "7"), ("--ack-data-loss",)
+        review = ("--confirm-instance-absent-after-review", "9")
+        refused = {
+            "validate": [offer, instance, data_loss, (self.ACK,), (self.BUDGET,), review],
+            "plan": [offer, instance, data_loss, (self.ACK,), (self.BUDGET,)],
+            "status": [offer, instance, data_loss, (self.ACK,), (self.BUDGET,), review],
+            "stop": [offer, instance, data_loss, (self.ACK,), (self.BUDGET,), review],
+            "create": [(*offer, self.ACK, *instance), (*offer, self.ACK, *data_loss), (*offer, self.ACK, self.BUDGET),
+                       (*offer, self.ACK, *review)],
+            "start": [(self.ACK, self.BUDGET, *offer), (self.ACK, self.BUDGET, *instance),
+                      (self.ACK, self.BUDGET, *data_loss), (self.ACK, self.BUDGET, *review)],
+            "destroy": [(*instance, *offer), (*instance, self.ACK), (*instance, self.BUDGET), (*instance, *review)],
+            "reconcile": [offer, instance, data_loss, (self.ACK,), (self.BUDGET,)],
+        }
+        for command, variants in refused.items():
+            for flags in variants:
+                with self.subTest(command=command, flags=flags):
+                    self.assertRefused(command, *flags)
+
+    def test_create_and_destroy_require_their_ids(self) -> None:
+        self.assertRefused("create", self.ACK, mentioning="--offer-id")
+        self.assertRefused("destroy", "--ack-data-loss", mentioning="--instance-id")
+
+    def test_create_and_start_refuse_without_their_acknowledgements(self) -> None:
+        # Real run_create / run_start answer here, so these pin what the user is told.
+        for command, flags, mentioning in (
+            ("create", ("--offer-id", "5"), "--acknowledge-manual-runtime"),
+            ("start", (), "--acknowledge-manual-runtime"),
+            ("start", (self.ACK,), "--confirm-remaining-budget-reviewed"),
+            ("start", (self.BUDGET,), "--acknowledge-manual-runtime"),
+        ):
+            with self.subTest(command=command, flags=flags), \
+                    mock.patch.object(vast_manage, f"run_{command}", REAL_RUN[command]):
+                code, out, err = self.cmd(command, "--vastai-bin", "/nonexistent/vastai", *flags)
+                self.assertEqual(code, 2)
+                self.assertEqual(out, "")
+                self.assertIn(mentioning, err)
+
+    def test_ids_must_be_positive_integers(self) -> None:
+        for flags in (("--offer-id", "0"), ("--offer-id", "-3"), ("--offer-id", "x")):
+            with self.subTest(flags=flags):
+                self.assertRefused("create", self.ACK, *flags)
+        self.assertRefused("destroy", "--instance-id", "0")
+
+    def test_unknown_command_and_missing_command_are_refused(self) -> None:
+        self.assertEqual(self.main("launch")[0], 2)
+        self.assertEqual(self.main()[0], 2)
+
+    def test_a_missing_config_is_refused_with_exit_2(self) -> None:
+        code, out, err = self.main("status", "--config", str(self.config.parent / "absent.json"))
+        self.assertEqual((code, out), (2, ""))
+        self.assertTrue(err.strip())
+
+    def test_a_plan_error_from_a_run_function_is_printed_with_exit_2(self) -> None:
+        with mock.patch.object(vast_manage, "run_status", side_effect=vast_manage.PlanError("no instance recorded")):
+            code, out, err = self.cmd("status")
+        self.assertEqual((code, out, err), (2, "", "no instance recorded\n"))
 
 
 if __name__ == "__main__":
