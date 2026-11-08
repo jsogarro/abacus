@@ -26,8 +26,11 @@ while it is up. Before each one:
    stop and not a cap on the account.
 3. Proceed only inside those caps. If the plan or an offer breaks one, stop and ask.
 
-During long runs, recheck `status` every so often and stop the box as soon as the
-work is copied back. Never leave it running to "come back later".
+Keep the box running for the whole working session, including between runs and
+between turns. Stopping releases the GPU to other renters, and `start` then waits
+until that GPU is free again, which can be hours or never. Stop or destroy only at
+the end of the day, after the work is copied back. Recheck `status` during long
+runs so the spend stays inside the caps.
 
 ## Two modes
 
@@ -104,9 +107,10 @@ need a different path.
 10. **Retrieve and verify.** `rsync -a` or `scp -r` `~/abacus/outputs/<run>/` to your
     machine. Confirm the executed notebook, `notebook.log`, `run.log` and `timing.json` are present and
     the sizes match before you stop or destroy anything.
-11. **Stop or destroy.**
+11. **Stop or destroy, at the end of the day only.** Between runs, leave the box up.
     - `manage.py stop`, then `reconcile` once (see gotchas) when you will reuse the
-      box. A stopped box still bills for its disk.
+      box tomorrow. A stopped box still bills for its disk and may not get its GPU
+      back (see gotchas).
     - `manage.py destroy --instance-id <id> --ack-data-loss` when finished (`status` prints the ID). This deletes everything
       on the VM and ends storage billing; only do it after step 10.
 12. **Confirm.** Run `manage.py status` and report the final state and estimated
@@ -122,6 +126,12 @@ need a different path.
   it orphans a running box; check the Vast console if state and reality disagree.
 - Passphrase-protected SSH keys need `ssh-add`; otherwise calls hang or fail.
 - Stopped boxes still bill storage until destroyed.
+- A stopped box does not hold its GPU. If `start` says "Required resources are
+  currently unavailable, state change queued", someone else rented the GPU and the
+  box stays stopped until they release it. You cannot SSH in or copy files while
+  it is stopped. Check `vastai search offers machine_id=<id>`; if it returns
+  nothing, ask the user, then destroy the box and rent a new offer with
+  `session.sh up --offer-id <id>`. Anything not already copied back is lost.
 - The notebook's setup before the fit cell is single-threaded and takes 30+
   minutes while the GPU sits idle. That wait is expected, not a stuck run.
   The GPU fits themselves are fast: about 10,000 fits per hour on the synthetic

@@ -95,7 +95,9 @@ instead of renting another.
 `down --run <name>` copies `~/abacus/outputs/<name>/` from the VM to
 `vast-outputs/<name>/` (git-ignored), checks the file count and total size
 against the VM, and only then stops the box. Without `--run` it just stops.
-A stopped box still bills for its disk; `down --destroy --run <name>` (or
+Run `down` at the end of the day, not between runs: stopping releases the GPU
+to other renters, and `start` waits until it is free again, which can take
+hours or never happen. A stopped box still bills for its disk; `down --destroy --run <name>` (or
 `--destroy --no-outputs` when there is nothing to keep) deletes it after a
 confirmation prompt and ends all charges. `--yes` skips only prompts, never
 the output check. `costs` shows hours, estimated spend, your caps and what is
@@ -305,7 +307,15 @@ python3 scripts/vast/manage.py status --config infra/vast/instance.json
 If a create or lifecycle operation has an uncertain result, use
 `python3 scripts/vast/manage.py reconcile --config infra/vast/instance.json`
 and inspect the account before confirming an absent resource. Stopped disks
-continue to incur storage charges until destruction. Copy results that must
+continue to incur storage charges until destruction.
+
+A stopped instance keeps its disk but not its GPU. If `start` reports
+"Required resources are currently unavailable, state change queued", another
+renter holds the GPU and the instance stays stopped until they release it;
+SSH and file copies are unavailable meanwhile. When
+`vastai search offers machine_id=<id>` returns no offer, destroy the instance
+and rent a new one with `session.sh up --offer-id <id>`. Keep the instance
+running through a working session so this cannot happen mid-task. Copy results that must
 survive instance removal to durable storage and verify the copy first; destroy
 permanently removes the instance's local outputs and requires a separate
 data-loss acknowledgement.
