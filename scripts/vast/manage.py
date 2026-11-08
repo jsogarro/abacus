@@ -10,6 +10,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, ROUND_CEILING
 import fcntl
+import functools
 import hashlib
 import json
 import math
@@ -1154,13 +1155,56 @@ def _wait_until_ready(
     monotonic: Any,
 ) -> None:
     try:
-        _poll_until_ready(
-            binary, state_path, state,
-            timeout_seconds=timeout_seconds,
-            poll_interval_seconds=poll_interval_seconds,
-            allow_stopped_transition=allow_stopped_transition,
-            runner=runner, sleeper=sleeper, monotonic=monotonic,
-        )
+        instance_id = state.get("instance_id")
+        if not isinstance(instance_id, int):
+            raise PlanError("instance identity is not available for readiness polling")
+        warning = _billing_warning(instance_id)
+        deadline = monotonic() + timeout_seconds
+        last_status: str | None = None
+        while True:
+            for attempt in range(SHOW_INSTANCE_ATTEMPTS):
+                try:
+                    instance = _show_instance(binary, instance_id, runner=runner)
+                    break
+                except PlanError as error:
+                    if attempt == SHOW_INSTANCE_ATTEMPTS - 1:
+                        state["status"] = "provisioning"
+                        state["last_actual_status"] = last_status
+                        _write_state(state_path, state)
+                        raise PlanError(
+                            f"instance {instance_id} is recorded, but readiness could not be checked; "
+                            f"state retained; {warning}"
+                        ) from error
+                    sleeper(poll_interval_seconds)
+            if not _known_state_resource_matches(instance, state):
+                state["status"] = "readiness_failed"
+                state["last_actual_status"] = None
+                _write_state(state_path, state)
+                raise PlanError(f"instance identity does not match private lifecycle state; {warning}")
+            last_status = _status(instance)
+            state["last_actual_status"] = last_status
+            if last_status == "running":
+                state["status"] = "ready"
+                _write_state(state_path, state)
+                return
+            if last_status in TERMINAL_INSTANCE_STATUSES and not (
+                allow_stopped_transition and last_status == "stopped"
+            ):
+                state["status"] = "readiness_failed"
+                _write_state(state_path, state)
+                raise PlanError(
+                    f"instance {instance_id} reached terminal status {last_status}; "
+                    f"state retained for recovery; {warning}"
+                )
+            if monotonic() >= deadline:
+                state["status"] = "readiness_timeout"
+                _write_state(state_path, state)
+                raise PlanError(
+                    f"instance {instance_id} did not become ready before the bounded timeout; "
+                    f"state retained; {warning}"
+                )
+            remaining = max(0.0, deadline - monotonic())
+            sleeper(min(poll_interval_seconds, remaining))
     except KeyboardInterrupt:
         state["status"] = "provisioning"
         _write_state(state_path, state)
@@ -1169,70 +1213,6 @@ def _wait_until_ready(
             file=sys.stderr,
         )
         raise
-
-
-def _poll_until_ready(
-    binary: str,
-    state_path: Path,
-    state: dict[str, Any],
-    *,
-    timeout_seconds: int,
-    poll_interval_seconds: int,
-    allow_stopped_transition: bool,
-    runner: Any,
-    sleeper: Any,
-    monotonic: Any,
-) -> None:
-    instance_id = state.get("instance_id")
-    if not isinstance(instance_id, int):
-        raise PlanError("instance identity is not available for readiness polling")
-    warning = _billing_warning(instance_id)
-    deadline = monotonic() + timeout_seconds
-    last_status: str | None = None
-    while True:
-        for attempt in range(SHOW_INSTANCE_ATTEMPTS):
-            try:
-                instance = _show_instance(binary, instance_id, runner=runner)
-                break
-            except PlanError as error:
-                if attempt == SHOW_INSTANCE_ATTEMPTS - 1:
-                    state["status"] = "provisioning"
-                    state["last_actual_status"] = last_status
-                    _write_state(state_path, state)
-                    raise PlanError(
-                        f"instance {instance_id} is recorded, but readiness could not be checked; "
-                        f"state retained; {warning}"
-                    ) from error
-                sleeper(poll_interval_seconds)
-        if not _known_state_resource_matches(instance, state):
-            state["status"] = "readiness_failed"
-            state["last_actual_status"] = None
-            _write_state(state_path, state)
-            raise PlanError(f"instance identity does not match private lifecycle state; {warning}")
-        last_status = _status(instance)
-        state["last_actual_status"] = last_status
-        if last_status == "running":
-            state["status"] = "ready"
-            _write_state(state_path, state)
-            return
-        if last_status in TERMINAL_INSTANCE_STATUSES and not (
-            allow_stopped_transition and last_status == "stopped"
-        ):
-            state["status"] = "readiness_failed"
-            _write_state(state_path, state)
-            raise PlanError(
-                f"instance {instance_id} reached terminal status {last_status}; "
-                f"state retained for recovery; {warning}"
-            )
-        if monotonic() >= deadline:
-            state["status"] = "readiness_timeout"
-            _write_state(state_path, state)
-            raise PlanError(
-                f"instance {instance_id} did not become ready before the bounded timeout; "
-                f"state retained; {warning}"
-            )
-        remaining = max(0.0, deadline - monotonic())
-        sleeper(min(poll_interval_seconds, remaining))
 
 
 def _state_result(state: dict[str, Any], *, action: str, created: bool) -> dict[str, Any]:
@@ -1346,6 +1326,11 @@ def _run_create_locked(
     monotonic: Any,
     clock: Any,
 ) -> dict[str, Any]:
+    wait = functools.partial(
+        _wait_until_ready, binary, state_path,
+        timeout_seconds=readiness_timeout_seconds, poll_interval_seconds=poll_interval_seconds,
+        runner=runner, sleeper=sleeper, monotonic=monotonic,
+    )
     _verify_cli_version(binary, config["vast_cli_version"], runner=runner)
     state = _load_state(state_path)
     retired_state = None
@@ -1406,12 +1391,7 @@ def _run_create_locked(
                 _bank_running_hours(state, clock())
                 _write_state(state_path, state)
                 return _state_result(state, action="already_stopped", created=False)
-            _wait_until_ready(
-                binary, state_path, state,
-                timeout_seconds=readiness_timeout_seconds,
-                poll_interval_seconds=poll_interval_seconds,
-                runner=runner, sleeper=sleeper, monotonic=monotonic,
-            )
+            wait(state)
             return _state_result(state, action="reconciled", created=False)
         elif state["status"] != "destroyed":
             state["status"] = "missing"
@@ -1428,12 +1408,7 @@ def _run_create_locked(
             state["status"] = "provisioning"
             state["candidate_instance_ids"] = [state["instance_id"]]
             _write_state(state_path, state)
-            _wait_until_ready(
-                binary, state_path, state,
-                timeout_seconds=readiness_timeout_seconds,
-                poll_interval_seconds=poll_interval_seconds,
-                runner=runner, sleeper=sleeper, monotonic=monotonic,
-            )
+            wait(state)
             return _state_result(state, action="reconciled_after_uncertain_create", created=False)
         candidate_ids = sorted(
             instance_id for item in labeled if (instance_id := _instance_id(item)) is not None
@@ -1466,12 +1441,7 @@ def _run_create_locked(
             config, None, status="inventory_reconciled", instance=labeled[0]
         )
         _write_state(state_path, state)
-        _wait_until_ready(
-            binary, state_path, state,
-            timeout_seconds=readiness_timeout_seconds,
-            poll_interval_seconds=poll_interval_seconds,
-            runner=runner, sleeper=sleeper, monotonic=monotonic,
-        )
+        wait(state)
         return _state_result(state, action="reconciled", created=False)
 
     if state is not None and state.get("instance_id") is None and state.get("status") != "resolved_absent":
@@ -1516,12 +1486,7 @@ def _run_create_locked(
             state["status"] = "provisioning"
             _stamp_runtime(state, config, clock(), created=True)
             _write_state(state_path, state)
-            _wait_until_ready(
-                binary, state_path, state,
-                timeout_seconds=readiness_timeout_seconds,
-                poll_interval_seconds=poll_interval_seconds,
-                runner=runner, sleeper=sleeper, monotonic=monotonic,
-            )
+            wait(state)
             return _state_result(state, action="reconciled_after_uncertain_create", created=False)
         if state["candidate_instance_ids"]:
             raise PlanError(
@@ -1563,12 +1528,7 @@ def _run_create_locked(
             f"instance {created_id} (label {config['label']}) was created but its state could not "
             f"be written; record this ID; {_billing_warning(created_id)}"
         ) from error
-    _wait_until_ready(
-        binary, state_path, state,
-        timeout_seconds=readiness_timeout_seconds,
-        poll_interval_seconds=poll_interval_seconds,
-        runner=runner, sleeper=sleeper, monotonic=monotonic,
-    )
+    wait(state)
     return _state_result(state, action="created", created=True)
 
 
