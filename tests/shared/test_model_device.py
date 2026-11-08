@@ -370,6 +370,36 @@ except RuntimeError as error:
         self.assertEqual(done.returncode, 0, done.stderr[-3000:])
         self.assertRegex(done.stdout, r"raised .*group 7")
 
+    def test_a_worker_that_dies_while_the_parent_builds_the_next_inputs_is_named(self):   # final review: submit raised bare
+        done = run_pool_script("""
+def lazy():
+    yield 7
+    yield 8
+    time.sleep(8)                                       # the parent is building inputs while the first two workers die
+    yield 9
+try:
+    list(walkforward._map_spawned(probe.die, lazy(), 2, describe=lambda item: f"group {item}"))
+except Exception as error:
+    print("raised", type(error).__name__, error)
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        self.assertRegex(done.stdout, r"raised RuntimeError .*group 7")
+
+    def test_forked_workers_die_when_the_parent_is_killed(self):                    # final review: only spawned ones did
+        with tempfile.TemporaryDirectory() as log:
+            run_pool_script("""
+import signal, threading
+def consume():
+    list(walkforward.map_forked(probe.where_then_hold, [1, 2, 3, 4], 2))
+threading.Thread(target=consume, daemon=True).start()
+while len(list(__import__("pathlib").Path(os.environ["SPAWN_PROBE_LOG"]).glob("*.pid"))) < 2:
+    time.sleep(0.2)
+os.kill(os.getpid(), signal.SIGKILL)
+""", env={"SPAWN_PROBE_LOG": log, "SPAWN_PROBE_SLEEP": "120"}, timeout=60)
+            pids = [int(p.stem) for p in Path(log).glob("*.pid")]
+            self.assertGreaterEqual(len(pids), 2)
+            self.assertEqual(wait_dead(pids, 30), [], "orphaned forked workers outlived the parent")
+
     def test_the_default_group_timeout_is_far_above_a_real_fit(self):              # H2: about 1 s on a GPU, 8 s on a CPU
         self.assertGreaterEqual(walkforward.GROUP_TIMEOUT_SECONDS, 600)
 

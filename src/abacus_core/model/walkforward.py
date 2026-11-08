@@ -805,7 +805,13 @@ def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
     finished = False
     try:
         for item in items:
-            pending.append((pool.submit(_call_spawned, cast(Callable[[object], object], fn), pickle.dumps(item)), item))
+            try:
+                future = pool.submit(_call_spawned, cast(Callable[[object], object], fn), pickle.dumps(item))
+            except BrokenProcessPool as error:   # a worker died while the parent was building this item
+                oldest = describe(pending[0][1]) if pending and describe is not None else "the items in flight"
+                raise RuntimeError(f"a worker died while the parent built the next item (killed, or out of memory?); "
+                                   f"the oldest group in flight is {oldest}") from error
+            pending.append((future, item))
             if len(pending) == 2 * workers:
                 yield head()
         while pending:
