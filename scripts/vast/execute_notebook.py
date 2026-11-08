@@ -43,8 +43,8 @@ def execute(source: Path, output: Path, log_path: Path) -> int:
         return f"cell {code_cells.index(index) + 1}/{total}"
 
     def on_start(cell, cell_index: int) -> None:
-        # jupyter_client swaps SIGTERM for a no-op while it launches the kernel and then restores
-        # SIG_DFL, not ours, so claim it again once the kernel is up.
+        # nbclient installs its own SIGTERM handler while the kernel runs and restores SIG_DFL when it
+        # exits, replacing ours, so claim SIGTERM again once the kernel is up.
         signal.signal(signal.SIGTERM, on_sigterm)
         if cell.cell_type != "code":  # nbclient calls the hooks for markdown cells too
             return
@@ -75,8 +75,8 @@ def execute(source: Path, output: Path, log_path: Path) -> int:
     def on_sigterm(signum, frame) -> None:
         # `docker stop`. Raising SystemExit here would unwind through nbclient's kernel cleanup, which
         # fails on a half-torn-down client, so save what the kernel has produced and leave directly.
-        log.error("received SIGTERM; saved the notebook as far as it got and stopped")
         save()
+        log.error("received SIGTERM; saved the notebook as far as it got and stopped")
         logging.shutdown()
         os._exit(128 + signum)
 

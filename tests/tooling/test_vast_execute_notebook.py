@@ -122,7 +122,15 @@ class ExecuteNotebookTests(unittest.TestCase):
 
     def test_sigterm_from_docker_stop_saves_the_notebook_as_far_as_it_got(self) -> None:
         source = self.dir / "slow.ipynb"
-        cells = [nbformat.v4.new_code_cell("print('first done')"), nbformat.v4.new_code_cell("import time; time.sleep(120)")]
+        marker = self.dir / "partial.flag"
+        cells = [
+            nbformat.v4.new_code_cell("print('first done')"),
+            # Output of the cell still running when SIGTERM arrives exists only in memory, so only the
+            # handler's own save() can put it in the notebook.
+            nbformat.v4.new_code_cell(
+                f"import pathlib, time\nprint('partial', flush=True)\ntime.sleep(2)\n"
+                f"pathlib.Path({str(marker)!r}).touch()\ntime.sleep(120)"),
+        ]
         nbformat.write(nbformat.v4.new_notebook(cells=cells), source)
         output, log = self.dir / "out" / "slow.ipynb", self.dir / "out" / "notebook.log"
         output.parent.mkdir()
@@ -132,13 +140,15 @@ class ExecuteNotebookTests(unittest.TestCase):
         )
         self.addCleanup(runner.kill)
         deadline = time.monotonic() + 90
-        while time.monotonic() < deadline and "cell 2/2 start" not in (log.read_text() if log.exists() else ""):
+        while time.monotonic() < deadline and not marker.exists():
             time.sleep(0.2)
-        self.assertIn("cell 2/2 start", log.read_text(encoding="utf-8"))
+        self.assertTrue(marker.exists())
+        time.sleep(1)  # let nbclient record the partial output it was sent
         runner.send_signal(signal.SIGTERM)
         self.assertEqual(runner.wait(timeout=60), 128 + signal.SIGTERM)
         saved = nbformat.read(output, as_version=4)
         self.assertEqual(saved.cells[0].outputs[0]["text"], "first done\n")
+        self.assertEqual(saved.cells[1].outputs[0]["text"], "partial\n")
         self.assertIn("SIGTERM", log.read_text(encoding="utf-8"))
 
 
