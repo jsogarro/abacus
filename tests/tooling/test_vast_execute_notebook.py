@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import importlib.util
 from pathlib import Path
 import signal
 import subprocess
@@ -10,11 +9,10 @@ import time
 import unittest
 from unittest import mock
 
+from _vast_helpers import load_script
+
 SCRIPT = Path(__file__).resolve().parents[2] / "scripts/vast/execute_notebook.py"
-SPEC = importlib.util.spec_from_file_location("vast_execute_notebook", SCRIPT)
-assert SPEC and SPEC.loader
-MODULE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(MODULE)
+MODULE = load_script(SCRIPT, "vast_execute_notebook")
 
 try:
     import nbformat

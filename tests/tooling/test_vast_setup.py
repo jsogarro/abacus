@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import hashlib
+from functools import partial
 import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+
+from _vast_helpers import run_shell as shell_run
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -15,14 +18,7 @@ RUNTIME_LOCK = ROOT / "infra/vast/requirements-gpu.lock"
 INSTANCE_EXAMPLE = ROOT / "infra/vast/instance.example.json"
 
 
-def run_shell(body: str, *arguments: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["bash", "-c", 'source "$1"; shift; ' + body, "vast-setup-test", str(SETUP_SCRIPT), *arguments],
-        check=False,
-        capture_output=True,
-        text=True,
-        env=env,
-    )
+run_shell = partial(shell_run, SETUP_SCRIPT)
 
 
 class VastSetupTests(unittest.TestCase):

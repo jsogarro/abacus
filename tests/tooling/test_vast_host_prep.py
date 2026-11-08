@@ -6,15 +6,11 @@ import subprocess
 import tempfile
 import unittest
 
+from _vast_helpers import stub as write_stub
+
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST_PREP_SCRIPT = ROOT / "scripts/vast/host_prep.sh"
-
-
-def write_stub(directory: Path, name: str, body: str) -> None:
-    stub = directory / name
-    stub.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8")
-    stub.chmod(0o755)
 
 
 class HostPrepHarness:

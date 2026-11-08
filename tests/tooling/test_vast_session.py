@@ -8,6 +8,8 @@ import subprocess
 import tempfile
 import unittest
 
+from _vast_helpers import stub
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SESSION = ROOT / "scripts/vast/session.sh"
@@ -117,12 +119,6 @@ PLAN = {
         },
     ],
 }
-
-
-def stub(directory: Path, name: str, body: str) -> None:
-    path = directory / name
-    path.write_text("#!/bin/bash\n" + body + "\n", encoding="utf-8")
-    path.chmod(0o755)
 
 
 class SessionLifecycleHarness(unittest.TestCase):

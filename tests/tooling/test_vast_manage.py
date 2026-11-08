@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
-import importlib.util
 import io
 import json
 from pathlib import Path
@@ -14,13 +13,12 @@ import tempfile
 import unittest
 from unittest import mock
 
+from _vast_helpers import load_script
+
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE_PATH = ROOT / "scripts/vast/manage.py"
-SPEC = importlib.util.spec_from_file_location("vast_manage", MODULE_PATH)
-assert SPEC is not None and SPEC.loader is not None
-vast_manage = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(vast_manage)
+vast_manage = load_script(MODULE_PATH, "vast_manage")
 REAL_DEFAULT_STATE = vast_manage.DEFAULT_STATE
 REAL_DEFAULT_LOCK_PATH = vast_manage.DEFAULT_LOCK_PATH
 TEST_SSH_KEY = "ssh-ed25519 " + base64.b64encode(b"fixture-public-key-blob").decode("ascii")

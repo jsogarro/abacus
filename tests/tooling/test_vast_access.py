@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import importlib.util
 import hashlib
 import io
 import json
@@ -16,13 +15,12 @@ from types import SimpleNamespace
 import unittest
 from unittest import mock
 
+from _vast_helpers import load_script
+
 
 ROOT = Path(__file__).resolve().parents[2]
 MODULE_PATH = ROOT / "scripts/vast/sync_access.py"
-SPEC = importlib.util.spec_from_file_location("vast_sync_access", MODULE_PATH)
-assert SPEC is not None and SPEC.loader is not None
-vast_access = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(vast_access)
+vast_access = load_script(MODULE_PATH, "vast_sync_access")
 
 
 def ssh_ed25519(comment: str) -> str:
