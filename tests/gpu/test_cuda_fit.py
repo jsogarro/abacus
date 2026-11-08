@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "shared"))
 
 from _production import production_inputs, production_spec  # noqa: E402
 from abacus_core.model import walkforward  # noqa: E402
-from abacus_core.model.walkforward import cuda_determinism, fit_one, map_forked, run_matrix  # noqa: E402
+from abacus_core.model.walkforward import cuda_determinism, fit_one  # noqa: E402
 from test_model_walkforward import bits, inputs, spec  # noqa: E402
 
 CUDA = torch.cuda.is_available()
@@ -45,6 +45,16 @@ if sys.argv[3] == "production":                 # the shape the run fits: 30 nod
 else:
     specs = [spec(seed=s, epochs=3) for s in (0, 1, 2)] + [spec(seed=0, fold_id=1, epochs=3)]
     make = lambda key: inputs(key[0], key[1], arm=key[2])
+fork_refused = False
+if sys.argv[4:] == ["cuda-fit-first"]:          # a parent that has used CUDA: fork is refused, spawn still works (D-083)
+    from abacus_core.model.walkforward import fit_one, map_forked
+    with cuda_determinism("cuda"):
+        fit_one(spec(epochs=1), inputs(), device="cuda")
+    assert torch.cuda.is_initialized()
+    try:
+        list(map_forked(lambda x: x, [1, 2], 2, device="cuda"))
+    except RuntimeError as error:
+        fork_refused = "run_matrix" in str(error) and "spawn" in str(error)
 if sys.argv[4:] == ["cpu-fit-first"]:           # the notebook fits on the CPU in its own process before 6a.EXE
     from abacus_core.model.walkforward import fit_one
     fit_one(spec(epochs=2), inputs())
@@ -54,7 +64,7 @@ device_timing(results, "cuda", wall_seconds=1.0)
 print(json.dumps({"fits": [[r.losses, [f.value for f in r.forecasts], r.h0.view(torch.int32).flatten().tolist(),
                             [a.view(torch.int32).flatten().tolist() for a in r.attention],
                             r.device, r.peak_device_bytes > 0] for r in results],
-                  "parent_initialised_cuda": torch.cuda.is_initialized()}))
+                  "parent_initialised_cuda": torch.cuda.is_initialized(), "fork_refused": fork_refused}))
 """
 
 _PREFLIGHT_SCRIPT = """
@@ -176,17 +186,6 @@ class CudaFitTests(unittest.TestCase):
         self.assertGreater(len(gaps), 0)
         self.assertLessEqual(max(gaps), bound, f"max |dforecast| {max(gaps):.3g} against bound {bound:.3g} (ratio {max(gaps) / bound:.3g})")
 
-    def test_a_parent_that_has_used_cuda_still_runs_spawned_cuda_workers(self):   # D-083: spawn, never fork
-        fit_one(spec(epochs=1), inputs(), device="cuda")             # initialises CUDA here
-        self.assertTrue(torch.cuda.is_initialized())
-        with self.assertRaisesRegex(RuntimeError, "run_matrix.*spawn"):
-            list(map_forked(lambda x: x, [1, 2], 2, device="cuda"))
-        specs = [spec(epochs=1), spec(seed=1, epochs=1), spec(fold_id=1, epochs=1)]
-        serial, spawned = (run_matrix(specs, lambda key: inputs(key[0], key[1]), workers=w, device="cuda") for w in (1, 2))
-        for a, b in zip(serial, spawned):
-            self.assertEqual((a.losses, [f.value for f in a.forecasts]), (b.losses, [f.value for f in b.forecasts]))
-            self.assertTrue(torch.equal(bits(a.h0), bits(b.h0)))
-
 
 @unittest.skipUnless(CUDA, "needs a CUDA device")
 class SpawnedWorkerTests(unittest.TestCase):
@@ -218,6 +217,13 @@ class SpawnedWorkerTests(unittest.TestCase):
         serial, parallel = self.run_workers(1)["fits"], self.run_workers(2, "toy", "cpu-fit-first")
         self.assertEqual(serial, parallel["fits"])
         self.assertTrue(all(row[4] == "cuda" for row in parallel["fits"]))
+
+    def test_a_parent_that_has_used_cuda_still_runs_spawned_cuda_workers(self):   # D-083: spawn, never fork
+        serial, spawned = self.run_workers(1, "toy", "cuda-fit-first"), self.run_workers(2, "toy", "cuda-fit-first")
+        self.assertTrue(spawned["parent_initialised_cuda"])                       # the premise: this parent did use CUDA
+        self.assertTrue(spawned["fork_refused"])
+        self.assertEqual(serial["fits"], spawned["fits"])                         # losses, forecasts, h0 and attention, bit for bit
+        self.assertTrue(all(row[4] == "cuda" and row[5] for row in spawned["fits"]))
 
     def test_the_parent_of_spawned_workers_never_initialises_cuda(self):   # D-080: the NVML check
         self.assertFalse(self.run_workers(2)["parent_initialised_cuda"])
