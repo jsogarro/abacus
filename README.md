@@ -187,7 +187,8 @@ docker run --rm --mount "type=bind,source=$PWD,target=/work,readonly" -w /work \
 
 ### Run the notebook on a GPU
 
-The team rents a Vast GPU VM through `scripts/vast/`; see
+The team rents a Vast GPU VM through `scripts/vast/`. New to Vast? Read
+[docs/vast.md](docs/vast.md) first. See
 [docs/development.md](docs/development.md#vast-gpu-vm) for renting, setup,
 costs, and teardown. The recommended workflow keeps VS Code on your own
 computer and runs the cells on the VM:
