@@ -2655,10 +2655,11 @@ either is missing or when determinism is set to `warn_only`.
   `require_cuda_ready`, and puts every setting back on exit (the float32
   matmul precision is saved and restored as such, because `allow_tf32` would
   round `"medium"` up to `"high"`); for `"cpu"` it does
-  nothing. Use it before forking.
+  nothing. Use it before starting workers: spawned workers inherit its
+  environment and copy its flags.
 - `cuda_preflight(device) -> None`: for `"cuda"`, runs one real kernel
-  (`torch.ones(2, device="cuda").sum()`) in two forked workers through
-  `map_forked`, before any other stage, and raises `RuntimeError` naming the
+  (`torch.ones(2, device="cuda").sum()`) in two spawned workers (the
+  top-level `_cuda_probe`, D-083), before any other stage, and raises `RuntimeError` naming the
   worker failure or a wrong sum; a no-op for `"cpu"`. `is_initialized` sees
   only torch's own lazy init and `require_cuda_ready` shows only that NVML
   counts a GPU, so neither shows that a worker can run a kernel.
@@ -2666,7 +2667,7 @@ either is missing or when determinism is set to `warn_only`.
   with every fit and never hashed. CPU gives `device` and `torch`; CUDA adds
   `gpu_name`, `cuda` (`torch.version.cuda`) and `driver` (NVML through
   `pynvml` when importable, else `None`). A CUDA class initialises CUDA in the
-  calling process, so `fit_one` takes it in its own forked worker.
+  calling process, so `fit_one` takes it in its own worker.
 - `device_timing(results, device, *, wall_seconds) -> dict`: the device fields
   of a timing record. It raises `RuntimeError` unless every result ran on
   `device` in one device class and, for `"cuda"`, recorded positive
@@ -2772,9 +2773,23 @@ either is missing or when determinism is set to `warn_only`.
   `inputs_for((horizon, fold_id, arm))` once per consecutive run of that key
   and `on_result` after each fit. Each such group is fitted on one inputs
   object, so both cases of an H2 pair read the same inputs. `workers > 1`
-  fits the groups in forked processes through `map_forked`; the results are
-  bit-identical to `workers=1` and arrive in spec order. `device` goes to every
-  `fit_one` and to `map_forked`.
+  fits the groups in worker processes; the results are bit-identical to
+  `workers=1` and arrive in spec order. `device` goes to every `fit_one`. On
+  the CPU the workers are forked through `map_forked` and `inputs_for` runs in
+  them. On CUDA they are spawned (D-083): `inputs_for` stays in the parent
+  (so it may be a closure), which builds each group's `FoldInputs` as the
+  workers take them, with at most `2 * workers` groups in flight, sends them
+  to the top-level `_fit_group_spawned` as plain pickle bytes, and prints
+  `run_matrix inputs_for groups=G seconds=S`, its total time in `inputs_for`.
+  Each spawned worker starts by setting the parent's deterministic-algorithms
+  (and `warn_only`), thread count, float32 matmul precision, TF32 and cuDNN
+  flags, and raises `RuntimeError` if any of them, or `CUBLAS_WORKSPACE_CONFIG`,
+  `PYTORCH_NVML_BASED_CUDA_CHECK` or `PYTHONHASHSEED` (`SPAWN_ENV`), differs
+  from the parent's. The spawn path raises `RuntimeError` before starting any
+  worker when `__main__` is a script spawn would re-run in every worker
+  (`python file.py`, as `verify-local.sh` runs the export); a kernel,
+  `python -c` and `python -m` are accepted. A `_start_method="spawn"` keyword
+  takes the spawn path on the CPU, for tests.
 - `map_forked(fn, items, workers, *, device="cpu") -> Iterator`: `fn(item)` for every item,
   in order; with `workers > 1` in a fork-context process pool, so `fn` may be
   a closure and reaches the workers by inheritance rather than by pickling,
@@ -2784,8 +2799,9 @@ either is missing or when determinism is set to `warn_only`.
   garbage collector while the pool runs so the workers do not copy every
   inherited object, and raises `ValueError` unless `workers` is a positive
   integer and `device` is in `DEVICES`. With `device="cuda"` and `workers > 1`
-  it raises `RuntimeError` before forking if the parent has initialised CUDA,
-  because a forked child cannot use its parent's context.
+  it raises `RuntimeError` before forking: once the parent has run any CPU
+  backward, the autograd engine has queried CUDA, a forked child cannot
+  initialise it, and torch does not report it (D-083).
 - `EnsembleForecast` and `ensemble(results, *, seeds=SEEDS) ->
   tuple[EnsembleForecast, ...]`: the mean of the seeds' forecasts at each (case, arm, horizon, fold,
   origin), with the per-seed values, their population SD (`ddof = 0`) and
@@ -2925,7 +2941,7 @@ outside the caller's root.
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
-`test_model_walkforward.py` (58), `test_model_device.py` (37), `test_model_graph_parallel.py` (45), `test_model_artefacts.py` (23) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_walkforward.py` (59), `test_model_device.py` (40), `test_model_graph_parallel.py` (45), `test_model_artefacts.py` (23) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
@@ -2935,13 +2951,14 @@ tests read the published `data/derived-v5/master_events.csv`: the December
 2025 required-history rejection and the check that no other scheduled
 forecast origin loses its history on this snapshot.
 
-`tests/gpu/test_cuda_fit.py` (16 tests) is the CUDA tier: it needs a CUDA
+`tests/gpu/test_cuda_fit.py` (17 tests) is the CUDA tier: it needs a CUDA
 device, skips every test without one, and is in no required suite and no CI
 job. It runs on the GPU box (`python -m unittest discover -s tests/gpu`), where
 the benchmark preflight is meant to run it first. It proves what the mocked
 `test_model_device.py` cannot: the model is on the GPU, the peak is this fit's
 and positive, a model or head left on the CPU is refused, the clock waits for the kernels, a rerun is bit-identical, two
-forked workers equal one, the parent stays uninitialised, and CPU and CUDA
+spawned workers equal one (also after a CPU fit in the parent, and in a parent
+that has itself used CUDA), the parent stays uninitialised, and CPU and CUDA
 agree within DU-008's bound with dropout 0. Its determinism, worker and CPU-agreement
 tests run at the shape the run fits (`tests/gpu/_production.py`: 30 nodes, 400
 edges over every relation, about 100 training origins, hidden 16, 20 epochs,

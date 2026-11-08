@@ -5109,7 +5109,7 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # run specs at `ABACUS_6A_APPROVED_SELECTION`; the candidate matrix alone is not approval, and
 # an empty, duplicated, out-of-matrix or seed-incomplete selection
 # raises before any fit, and any other period raises. It fits every selected (case, horizon, fold, seed) on Arm 1 in
-# `ABACUS_6A_WORKERS` forked processes (default: 6, the fastest on an M1 Pro), one thread each, so the forecasts
+# `ABACUS_6A_WORKERS` worker processes (default: 6, the fastest on an M1 Pro), one thread each, so the forecasts
 # are bit-identical to a serial run (PR-19.6). The as-of frames depend on the origin only, so
 # only the selected folds' are built, each once, in parallel, and shared. Every fit has the joint
 # heads attached and forecasts the fold's retained test positions. It prints wall time
@@ -5117,8 +5117,8 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # forecasts there, never under the checkout. K = 1 plumbing only: this times the pipeline and is not
 # a result, and real K > 1 stays blocked by D-063.
 # 
-# `ABACUS_6A_DEVICE` (default `cpu`) may be `cuda`: each forked worker then fits on the GPU, with cuBLAS, TF32 and cuDNN
-# set for deterministic refits and the parent not meant to initialise CUDA. Before any other work it runs one real kernel in two forked workers and raises if CUDA is unavailable or cannot run one, and
+# `ABACUS_6A_DEVICE` (default `cpu`) may be `cuda`: the workers are then spawned, not forked, and each fits on the GPU, with cuBLAS, TF32 and cuDNN
+# set for deterministic refits; this cell builds every fit's inputs and the workers only fit (D-083). Before any other work it runs one real kernel in two spawned workers and raises if CUDA is unavailable or cannot run one, and
 # unless every fit ran on the GPU, in one device class, and recorded positive device memory. A CPU run and a CUDA run are compared within a stated tolerance, not equated (D-080, DU-008).
 # `timing.json` records the device class and `gpu_hours`, the stage's wall clock for one GPU; `fit_hours` sums the fits' own seconds and counts workers that share a GPU once each.
 
@@ -5141,7 +5141,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
     T6A_DEVICE = os.environ.get("ABACUS_6A_DEVICE", "cpu")
     with cuda_determinism(T6A_DEVICE):                                # an unknown or unavailable device fails before any work
-        cuda_preflight(T6A_DEVICE)                                    # and so does a GPU that cannot run a kernel in a forked worker
+        cuda_preflight(T6A_DEVICE)                                    # and so does a GPU that cannot run a kernel in a spawned worker
     if T6A_PERIOD == "test":
         t6a_full_specs = t6a_matrix
     elif T6A_PERIOD == "validation":
@@ -5200,7 +5200,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                   round(time.perf_counter() - t6a_clock["frames"]), "s since the frames; mean fit",
                   round(float(np.mean(t6a_done)), 2), "s", flush=True)
 
-    with cuda_determinism(T6A_DEVICE):                                # cuBLAS, TF32 and cuDNN settings, set before the fork
+    with cuda_determinism(T6A_DEVICE):                                # cuBLAS, TF32 and cuDNN settings, set before the workers start
         t6a_full = run_matrix(t6a_full_specs, t6a_inputs_for, on_result=t6a_progress, workers=T6A_WORKERS,
                               device=T6A_DEVICE)
     torch.use_deterministic_algorithms(t6a_deterministic)
