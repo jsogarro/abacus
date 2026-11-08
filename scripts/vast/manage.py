@@ -2193,184 +2193,108 @@ def _positive_id_argument(value: str) -> int:
 
 
 def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "command", choices=("validate", "plan", "create", "status", "start", "stop", "destroy", "reconcile")
+    def parent(*flags: tuple[tuple[str, ...], dict[str, Any]]) -> argparse.ArgumentParser:
+        holder = argparse.ArgumentParser(add_help=False)
+        for names, options in flags:
+            holder.add_argument(*names, **options)
+        return holder
+
+    common = parent(
+        (("--config",), {"type": Path, "default": DEFAULT_CONFIG}),
+        (("--vastai-bin",), {"default": os.environ.get("VASTAI_BIN", "vastai")}),
     )
-    parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
-    parser.add_argument("--vastai-bin", default=os.environ.get("VASTAI_BIN", "vastai"))
-    parser.add_argument("--offer-id", type=_positive_id_argument)
-    parser.add_argument("--instance-id", type=_positive_id_argument)
-    parser.add_argument("--ack-data-loss", action="store_true")
-    parser.add_argument(
-        "--acknowledge-manual-runtime",
-        action="store_true",
-        help=(
-            "required for create/start: accept that runtime/total limits are pre-action checks; "
-            "there is no automatic stop or provider-enforced spend cap, and transfer plus post-stop "
-            "storage are not included; start checks estimated spend so far plus its own worst case against the total cap"
+    polling = parent(
+        (("--readiness-timeout-seconds",), {
+            "type": int, "default": 1200, "help": f"readiness polling bound (1-{MAX_READINESS_TIMEOUT_SECONDS})"}),
+        (("--poll-interval-seconds",), {
+            "type": int, "default": 10, "help": f"readiness polling interval (1-{MAX_POLL_INTERVAL_SECONDS})"}),
+    )
+    acknowledged = parent((("--acknowledge-manual-runtime",), {
+        "action": "store_true",
+        "help": (
+            "required: accept that runtime/total limits are pre-action checks; there is no automatic "
+            "stop or provider-enforced spend cap, and transfer plus post-stop storage are not included; "
+            "start checks estimated spend so far plus its own worst case against the total cap"
         ),
-    )
-    parser.add_argument(
+    }))
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for name in ("validate", "plan", "status", "stop"):
+        commands.add_parser(name, parents=[common])
+    create = commands.add_parser("create", parents=[common, polling, acknowledged])
+    create.add_argument("--offer-id", type=_positive_id_argument, required=True)
+    start = commands.add_parser("start", parents=[common, polling, acknowledged])
+    start.add_argument(
         "--confirm-remaining-budget-reviewed",
         action="store_true",
         help=(
-            "required for start: confirm that remaining spend was reviewed; the cap check "
+            "required: confirm that remaining spend was reviewed; the cap check "
             "uses estimated spend since create, not your Vast bill"
         ),
     )
-    parser.add_argument(
+    destroy = commands.add_parser("destroy", parents=[common])
+    destroy.add_argument("--instance-id", type=_positive_id_argument, required=True)
+    destroy.add_argument("--ack-data-loss", action="store_true")
+    reconcile = commands.add_parser("reconcile", parents=[common])
+    reconcile.add_argument(
         "--confirm-no-instance-and-no-pending-create-after-review",
         help=(
-            "on reconcile only, confirm the Vast account UI shows no live instance or pending "
+            "confirm the Vast account UI shows no live instance or pending "
             "create request with the configured label"
         ),
     )
-    parser.add_argument(
+    reconcile.add_argument(
         "--confirm-instance-absent-after-review",
         type=_positive_id_argument,
-        help="on reconcile only, confirm account review found no resource with this exact recorded ID",
-    )
-    parser.add_argument(
-        "--readiness-timeout-seconds",
-        type=int,
-        default=1200,
-        help=f"create/start readiness polling bound (1-{MAX_READINESS_TIMEOUT_SECONDS})",
-    )
-    parser.add_argument(
-        "--poll-interval-seconds",
-        type=int,
-        default=10,
-        help=f"create/start readiness polling interval (1-{MAX_POLL_INTERVAL_SECONDS})",
+        help="confirm account review found no resource with this exact recorded ID",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parse_args(sys.argv[1:] if argv is None else argv)
+    binary = args.vastai_bin
     try:
         config = load_config(args.config)
         if args.command == "validate":
-            if (
-                args.offer_id is not None or args.instance_id is not None or args.ack_data_loss
-                or args.acknowledge_manual_runtime
-                or args.confirm_remaining_budget_reviewed
-                or args.confirm_no_instance_and_no_pending_create_after_review
-                or args.confirm_instance_absent_after_review
-            ):
-                raise PlanError("lifecycle arguments are not valid with validate")
             print(f"Configuration is complete and valid: {args.config}")
             return 0
         if args.command == "plan":
-            if (
-                args.offer_id is not None or args.instance_id is not None or args.ack_data_loss
-                or args.acknowledge_manual_runtime
-                or args.confirm_remaining_budget_reviewed
-            ):
-                raise PlanError("lifecycle arguments are not valid with plan")
-            plan = run_plan(config, binary=args.vastai_bin)
+            plan = run_plan(config, binary=binary)
         elif args.command == "create":
-            if args.offer_id is None:
-                raise PlanError("create requires --offer-id")
-            if not args.acknowledge_manual_runtime:
-                raise PlanError(
-                    "create requires --acknowledge-manual-runtime because runtime and total values "
-                    "are pre-create checks only; there is no automatic stop or provider-enforced "
-                    "spend cap, and transfer plus post-stop storage are not included"
-                )
-            if args.instance_id is not None or args.ack_data_loss:
-                raise PlanError("destroy arguments are not valid with create")
-            if (
-                args.confirm_no_instance_and_no_pending_create_after_review
-                or args.confirm_instance_absent_after_review
-                or args.confirm_remaining_budget_reviewed
-            ):
-                raise PlanError("start and reconcile confirmation flags are not valid with create")
             plan = run_create(
                 config,
                 args.offer_id,
-                acknowledge_manual_runtime=True,
-                binary=args.vastai_bin,
+                acknowledge_manual_runtime=args.acknowledge_manual_runtime,
+                binary=binary,
                 readiness_timeout_seconds=args.readiness_timeout_seconds,
                 poll_interval_seconds=args.poll_interval_seconds,
             )
         elif args.command == "status":
-            if (
-                args.offer_id is not None or args.instance_id is not None or args.ack_data_loss
-                or args.acknowledge_manual_runtime
-                or args.confirm_remaining_budget_reviewed
-                or args.confirm_no_instance_and_no_pending_create_after_review
-                or args.confirm_instance_absent_after_review
-            ):
-                raise PlanError("status accepts only the recorded private instance identity")
-            plan = run_status(config, binary=args.vastai_bin)
+            plan = run_status(config, binary=binary)
         elif args.command == "start":
-            if not args.acknowledge_manual_runtime:
-                raise PlanError(
-                    "start requires --acknowledge-manual-runtime because runtime and total values are "
-                    "pre-start checks only; there is no automatic stop or provider-enforced spend "
-                    "cap, the cumulative check uses an estimate rather than the provider's bill, and transfer plus post-stop "
-                    "storage are not included"
-                )
-            if not args.confirm_remaining_budget_reviewed:
-                raise PlanError(
-                    "start requires --confirm-remaining-budget-reviewed because the cap check "
-                    "uses estimated spend since create, not your Vast bill"
-                )
-            if (
-                args.offer_id is not None or args.instance_id is not None or args.ack_data_loss
-                or args.confirm_no_instance_and_no_pending_create_after_review
-                or args.confirm_instance_absent_after_review
-            ):
-                raise PlanError("start accepts only the recorded private instance identity")
             plan = run_start(
                 config,
-                acknowledge_manual_runtime=True,
-                confirm_remaining_budget_reviewed=True,
-                binary=args.vastai_bin,
+                acknowledge_manual_runtime=args.acknowledge_manual_runtime,
+                confirm_remaining_budget_reviewed=args.confirm_remaining_budget_reviewed,
+                binary=binary,
                 readiness_timeout_seconds=args.readiness_timeout_seconds,
                 poll_interval_seconds=args.poll_interval_seconds,
             )
         elif args.command == "stop":
-            if (
-                args.offer_id is not None or args.instance_id is not None or args.ack_data_loss
-                or args.acknowledge_manual_runtime
-                or args.confirm_remaining_budget_reviewed
-                or args.confirm_no_instance_and_no_pending_create_after_review
-                or args.confirm_instance_absent_after_review
-            ):
-                raise PlanError("stop accepts only the recorded private instance identity")
-            plan = run_stop(config, binary=args.vastai_bin)
+            plan = run_stop(config, binary=binary)
         elif args.command == "destroy":
-            if args.instance_id is None:
-                raise PlanError("destroy requires --instance-id")
-            if (
-                args.offer_id is not None
-                or args.confirm_no_instance_and_no_pending_create_after_review
-                or args.confirm_instance_absent_after_review or args.acknowledge_manual_runtime
-                or args.confirm_remaining_budget_reviewed
-            ):
-                raise PlanError("create and reconcile arguments are not valid with destroy")
             plan = run_destroy(
-                config,
-                args.instance_id,
-                acknowledge_data_loss=args.ack_data_loss,
-                binary=args.vastai_bin,
+                config, args.instance_id, acknowledge_data_loss=args.ack_data_loss, binary=binary
             )
         else:
-            if (
-                args.offer_id is not None or args.instance_id is not None or args.ack_data_loss
-                or args.acknowledge_manual_runtime
-                or args.confirm_remaining_budget_reviewed
-            ):
-                raise PlanError("create and destroy arguments are not valid with reconcile")
             plan = run_reconcile(
                 config,
                 confirm_no_instance_and_no_pending_create_after_review=(
                     args.confirm_no_instance_and_no_pending_create_after_review
                 ),
                 confirm_instance_absent_after_review=args.confirm_instance_absent_after_review,
-                binary=args.vastai_bin,
+                binary=binary,
             )
     except PlanError as error:
         print(str(error), file=sys.stderr)
