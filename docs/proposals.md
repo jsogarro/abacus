@@ -574,8 +574,12 @@ other 63 idle and the GPU at 0% (measured, 2026-11-08; the run is still
 going, and its per-cell timings will replace this paragraph). The fits it
 was waiting for are fast on the GPU: on the `tests/gpu` production-shape
 fixture (30 nodes, 400 edges, hidden 16, 20 epochs), one RTX 5090 fitted
-about 10,000 fits an hour with 2 to 4 workers (measured, synthetic data,
-not the registered matrix). At that rate the Arm 1
+about 10,000 fits an hour, and the rate barely moved with the number of
+workers: about 9,800 an hour with one worker and 10,100 to 10,400 with two
+to eight, after a warm-up of 2 to 3 seconds per worker process (measured,
+synthetic data, one run per setting, not the registered matrix). The
+fixture is heavier than a real fit (22.5 s of CPU per fit against the 11.1 s
+D-079 measured at h = 6), so the real rate is probably no lower. At that rate the Arm 1
 test-period matrix, 2,560 fits (2 cases x 4 horizons x 5 seeds x 64
 quarterly test folds), takes about 15 minutes (arithmetic). So the GPU
 spends most of a run waiting for the CPU. The heavy CI tier, which executes
@@ -622,6 +626,53 @@ model-stack demonstrations and every fit. `edge_cache_get` keeps its rule of
 raising on a missing entry. The builders live in top-level `src/abacus_core`
 modules so the code digest covers them (D-036 leaves the model subpackage
 out of it), and the Granger loop runs in parallel inside the harness.
+
+### What it would change for tuning
+
+Draft #213 sizes the hyperparameter search (24,000, 11,760 and 5,880 fits
+for its three grids) and runs it from the package CLI, not the notebook. Its
+real provider refuses to run until the as-of histories and the Arm 1
+representation with publication dates exist as package inputs, which is
+what this proposal would save. Setup does not depend on λ or the hidden
+width, so a loop over configurations in one session would pay it once.
+Heera described the search on #208 as a serial run, one configuration at a
+time; if each configuration started a fresh process, each would pay the
+setup again. How much of the setup a validation-only run needs is not yet
+known. For scale, D-079 measured about 1.4 hours of non-fit time in its CPU
+run (8.1 h total against 6.7 h of fitting, arithmetic); the GPU run's setup
+total will replace that figure when it finishes.
+
+### Invariant 9 moves with the as-of histories
+
+Bonnie pointed out that the publication-lag rule (Invariant 9: the last
+visible month of each series is the frozen lag `L_s` before the as-of date)
+is enforced only on the notebook's path. The rule is implemented twice
+today: in the notebook's Task 1.3.0 cells and again in
+`scripts/task_1_3_0_frequency_dispatcher.py` (`truncate_to_lag`), with `L_s`
+read from `publication_lag_months` in both Task 1.1.4a freeze scripts. The
+package's as-of path has no lag field: `AlignmentPolicy` and `events_asof`
+filter on `known_at` only, and `experiment_contracts.py` lists Invariant 9
+as BLOCKED. (`ar_skip.py` and #213 do take a `lag_months` argument, for
+other purposes.)
+
+Moving the as-of histories into the harness should move the rule with them,
+as one package function that replaces both copies rather than adding a
+third. Could it reuse #209's `assert_publication_lags`, which already
+honours the D-015 exceptions (PR-19.9)? The port would add two tests first:
+a deliberate break (two synthetic series, `L_s = 2`, one value past the last
+visible month must fail) and a check that a shortfall not listed in D-015
+also fails.
+
+### The Phase 3 graphs become a one-time build
+
+D-031 builds all 416 final graphs twice in one run and requires identical
+digests. `EDGES_DIGEST` is already pinned in the notebook (#201) and its
+approval is open with Heera; what this proposal needs from that is the
+owner's approval of the quarterly digest, not a new pin (D-031 never handles
+a mismatch by re-pinning). With the edge files saved and checked against
+their manifest, the build becomes one-time for every later run. The check
+stays honest: `materialize --check` still recomputes the files (rule 4
+above), and D-031's build-twice check moves into the harness with them.
 
 ### How it would land
 
