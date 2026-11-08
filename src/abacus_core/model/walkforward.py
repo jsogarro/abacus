@@ -614,7 +614,7 @@ def _unwrap(payload: bytes) -> object:
     if ok:
         return value
     if value is not None:
-        raise value
+        raise value from WorkerError(failure[1])   # the worker-side stack, which the exception itself does not carry
     raise WorkerError(f"{failure[0]}\n{failure[1]}")
 
 

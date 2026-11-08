@@ -436,7 +436,7 @@ for name, runner in (("spawn", lambda: list(walkforward._map_spawned(probe.raise
         try:
             runner()
         except Exception as error:
-            rows[f"{name}{item}"] = [type(error).__name__, str(error)]
+            rows[f"{name}{item}"] = [type(error).__name__, str(error), str(error.__cause__)]
 print(json.dumps(rows))
 """)
         self.assertEqual(done.returncode, 0, done.stderr[-3000:])
@@ -447,7 +447,8 @@ print(json.dumps(rows))
             self.assertEqual(rows[f"{name}1"][0], "WorkerError")
             self.assertIn("PrefixedError: delivery: late", rows[f"{name}1"][1])
             self.assertNotIn("delivery: delivery", rows[f"{name}1"][1])
-            self.assertEqual(rows[f"{name}2"], ["ValueError", "plain"])              # an ordinary exception is itself
+            self.assertEqual(rows[f"{name}2"][:2], ["ValueError", "plain"])          # an ordinary exception is itself
+            self.assertIn("in raise_for", rows[f"{name}2"][2])                       # and keeps the worker's traceback as its cause
 
     def test_a_spawn_initializer_failure_is_a_setup_error_not_a_dead_pool(self):    # M2
         done = run_pool_script("""
