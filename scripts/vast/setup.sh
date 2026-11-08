@@ -79,9 +79,8 @@ version_is_at_least() {
     if [[ ! "$actual" =~ ^[0-9]+(\.[0-9]+){1,2}$ || ! "$minimum" =~ ^[0-9]+(\.[0-9]+){1,2}$ ]]; then
         return 2
     fi
-    # A missing third part counts as 0, so 570.26 and 570.26.0 are equal.
+    # A missing third part on the actual counts as 0, so 570.26 and 570.26.0 are equal.
     [[ "$actual" == *.*.* ]] || actual+=.0
-    [[ "$minimum" == *.*.* ]] || minimum+=.0
     [[ "$(printf '%s\n%s\n' "$minimum" "$actual" | sort -V | head -n 1)" == "$minimum" ]]
 }
 
