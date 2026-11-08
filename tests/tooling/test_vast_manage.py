@@ -440,6 +440,23 @@ class ReadOnlyPlanTests(unittest.TestCase):
             )
         )
 
+    def test_a_recorded_image_digest_must_match_the_instance(self) -> None:
+        digest = "sha256:" + "c" * 64
+        config_value = valid_config()
+        config_value["template"]["image_digest"] = digest  # type: ignore[index]
+        config = vast_manage.validate_config(config_value)
+        identity = vast_manage._resource_identity(config)
+        state = vast_manage._state_for_create(config, valid_offer(), instance=valid_instance(image_digest=digest))
+        self.assertEqual(identity["image_digest"], digest)
+        for instance, expected in (
+            (valid_instance(image_digest=digest), True),
+            (valid_instance(image_digest="sha256:" + "d" * 64), False),
+            (valid_instance(), False),  # a digest was pinned and the instance reports none
+        ):
+            with self.subTest(reported=instance.get("image_digest")):
+                self.assertIs(vast_manage._resource_matches(instance, identity), expected)
+                self.assertIs(vast_manage._known_state_identity_matches(instance, state), expected)
+
     def test_version_mismatch_stops_before_offer_search(self) -> None:
         calls: list[list[str]] = []
 
