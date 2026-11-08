@@ -263,6 +263,99 @@ class VastNotebookTests(unittest.TestCase):
         sampler.terminate.assert_called_once()
         sampler.wait.assert_called()
 
+    def test_both_containers_run_with_a_read_only_root_and_a_tmpfs_tmp(self) -> None:
+        with mock.patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, self.image_id + "\n", "")):
+            for command in (MODULE.docker_command(self.root, 8888), MODULE.execute_command(self.root, "run-1")):
+                self.assertIn("--read-only", command)
+                self.assertEqual(command[command.index("--tmpfs") + 1], "/tmp")
+                self.assertLess(command.index("--read-only"), command.index("abacus-gpu:test"))
+
+    def test_headless_run_has_no_network_but_jupyter_keeps_the_bridge_for_its_published_port(self) -> None:
+        with mock.patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, self.image_id + "\n", "")):
+            execute = MODULE.execute_command(self.root, "run-1")
+            jupyter = MODULE.docker_command(self.root, 8888)
+        self.assertEqual(execute[execute.index("--network") + 1], "none")
+        self.assertNotIn("--network", jupyter)
+        self.assertIn("127.0.0.1:8888:8888", jupyter)
+
+    def test_headless_container_is_named_so_a_deadline_can_stop_it(self) -> None:
+        with mock.patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, self.image_id + "\n", "")):
+            command = MODULE.execute_command(self.root, "run-1")
+        self.assertEqual(command[command.index("--name") + 1], "abacus-run-run-1")
+
+    def _timed_with_deadline(self, name: str, max_hours: float | None, run_result):
+        results = [
+            subprocess.CompletedProcess([], 0, self.image_id + "\n", ""),
+            subprocess.CompletedProcess([], 0, "GPU\n", ""),
+            subprocess.CompletedProcess([], 0, "570.86.15\n", ""),
+            run_result,
+            subprocess.CompletedProcess([], 0, "", ""),  # docker stop, when the deadline fires
+        ]
+        with mock.patch.object(MODULE.subprocess, "run", side_effect=results) as run, \
+                mock.patch.object(MODULE.subprocess, "Popen", mock.MagicMock()):
+            code = MODULE.timed_execute(self.root, name, monotonic=iter([0.0, 7200.0]).__next__, max_hours=max_hours)
+        record = json.loads((self.root / "outputs" / name / "timing.json").read_text(encoding="utf-8"))
+        return code, record, run.call_args_list
+
+    def test_a_run_past_its_deadline_is_stopped_gracefully_and_recorded(self) -> None:
+        expired = subprocess.TimeoutExpired(["docker", "run"], 3600)
+
+        code, record, calls = self._timed_with_deadline("run-8", 1.0, expired)
+
+        self.assertEqual(code, 124)
+        self.assertTrue(record["timed_out"])
+        self.assertEqual(record["max_hours"], 1.0)
+        self.assertEqual(record["exit_code"], 124)
+        self.assertEqual(calls[3].kwargs["timeout"], 3600.0)
+        stop = calls[4].args[0]
+        self.assertEqual(stop[:2], ["docker", "stop"])  # SIGTERM first, so the notebook saves
+        self.assertEqual(stop[-1], "abacus-run-run-8")
+
+    def test_a_run_inside_its_deadline_is_not_marked_timed_out(self) -> None:
+        code, record, calls = self._timed_with_deadline("run-9", 1.0, subprocess.CompletedProcess([], 0, "", ""))
+
+        self.assertEqual(code, 0)
+        self.assertFalse(record["timed_out"])
+        self.assertEqual(len(calls), 4)  # no docker stop
+
+    def test_without_a_deadline_the_run_has_no_timeout(self) -> None:
+        _, record, calls = self._timed_with_deadline("run-10", None, subprocess.CompletedProcess([], 0, "", ""))
+
+        self.assertIsNone(calls[3].kwargs.get("timeout"))
+        self.assertIsNone(record["max_hours"])
+        self.assertFalse(record["timed_out"])
+
+    def test_max_hours_flag_and_env_reach_the_run_and_must_be_positive(self) -> None:
+        for argv, env, expected in (
+            (["--execute", "r", "--max-hours", "2.5"], {}, 2.5),
+            (["--execute", "r"], {"ABACUS_RUN_MAX_HOURS": "4"}, 4.0),
+            (["--execute", "r"], {}, None),
+        ):
+            with self.subTest(argv=argv, env=env), \
+                    mock.patch.object(MODULE.sys, "argv", ["serve_notebook.py", *argv]), \
+                    mock.patch.dict(MODULE.os.environ, env, clear=False), \
+                    mock.patch.object(MODULE, "timed_execute", return_value=0) as timed:
+                MODULE.os.environ.pop("ABACUS_RUN_MAX_HOURS", None) if not env else None
+                self.assertEqual(MODULE.main(), 0)
+                self.assertEqual(timed.call_args.kwargs.get("max_hours"), expected)
+        for bad in ("0", "-1", "abc", "nan"):
+            with self.subTest(bad=bad), \
+                    mock.patch.object(MODULE.sys, "argv", ["serve_notebook.py", "--execute", "r", "--max-hours", bad]), \
+                    mock.patch.object(MODULE, "timed_execute") as timed, \
+                    self.assertRaises(SystemExit):
+                MODULE.main()
+            timed.assert_not_called()
+            timed.assert_not_called()
+
+    def test_a_bad_deadline_in_the_environment_is_a_usage_error_not_a_traceback(self) -> None:
+        with mock.patch.object(MODULE.sys, "argv", ["serve_notebook.py", "--execute", "r"]), \
+                mock.patch.dict(MODULE.os.environ, {"ABACUS_RUN_MAX_HOURS": "soon"}), \
+                mock.patch.object(MODULE, "timed_execute") as timed, \
+                self.assertRaises(SystemExit) as raised:
+            MODULE.main()
+        self.assertEqual(raised.exception.code, 2)
+        timed.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
