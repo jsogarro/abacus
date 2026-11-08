@@ -2422,6 +2422,13 @@ machine. It imports `tcn`, `training`, `seeding`, `timing` and `pandas`.
   tuple[RunSpec, ...]`: the sorted product of cases, arms, horizons, folds and
   seeds. `cpi_only` always carries λ = 0. It raises `ValueError` if the
   product holds a duplicate fit, for example a repeated fold id.
+- `select_timing_subset(specs, *, period, horizon, fold_ids) -> tuple[RunSpec, ...]`:
+  keeps the full matrix when both selectors are absent. For a test-period
+  timing run, it keeps every spec in one registered horizon and one to four
+  existing fold IDs; it never drops a case, arm, or seed within those folds.
+  It raises `ValueError` for a partial, malformed, duplicate, unregistered, or
+  non-test selection, so a bounded timing result cannot silently become a
+  registered full run.
 - `budget_hours(n_fits, seconds_per_fit) -> float`: `n_fits * seconds_per_fit
   / 3600`, the arithmetic of PR-18.2's ledger. It is a conversion of a
   caller-supplied rate; the module holds no measured per-fit time.
