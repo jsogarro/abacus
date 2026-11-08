@@ -41,6 +41,11 @@ plugins = ["pydantic.mypy"]
 module = "statsmodels.*"
 ignore_missing_imports = true
 
+# threadpoolctl 3.7.0 ships no py.typed marker either (D-082). Same narrow scope.
+[[tool.mypy.overrides]]
+module = "threadpoolctl"
+ignore_missing_imports = true
+
 [tool.pydantic-mypy]
 init_typed = true
 init_forbid_extra = true
