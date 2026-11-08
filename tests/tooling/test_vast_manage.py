@@ -1,0 +1,1444 @@
+from __future__ import annotations
+
+import base64
+from contextlib import redirect_stderr
+from datetime import datetime, timedelta, timezone
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import sys
+import stat
+import tempfile
+import unittest
+
+
+ROOT = Path(__file__).resolve().parents[2]
+MODULE_PATH = ROOT / "scripts/vast/manage.py"
+SPEC = importlib.util.spec_from_file_location("vast_manage", MODULE_PATH)
+assert SPEC is not None and SPEC.loader is not None
+vast_manage = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(vast_manage)
+REAL_DEFAULT_STATE = vast_manage.DEFAULT_STATE
+REAL_DEFAULT_LOCK_PATH = vast_manage.DEFAULT_LOCK_PATH
+TEST_SSH_KEY = "ssh-ed25519 " + base64.b64encode(b"fixture-public-key-blob").decode("ascii")
+
+
+def valid_config() -> dict[str, object]:
+    return {
+        "schema_version": 1,
+        "label": "abacus-gpu",
+        "vast_cli_version": "1.11.0",
+        "operator_ssh_key_fingerprint": vast_manage._public_key_fingerprint(TEST_SSH_KEY),
+        "template": {
+            "name": "Ubuntu 22.04 VM",
+            "image": "docker.io/vastai/kvm",
+            "hash": "template-hash-123",
+            "image_digest": None,
+            "disk_gb": 130,
+        },
+        "rental": {
+            "type": "on-demand",
+            "max_hourly_usd": 2.0,
+            "max_total_usd": 50.0,
+            "max_runtime_hours": 12,
+        },
+        "requirements": {
+            "gpu_name": "RTX_5090",
+            "num_gpus": 1,
+            "gpu_ram_mb": 32000,
+            "cpu_ram_mb": 64000,
+            "cpu_cores_effective": 8,
+            "vms_enabled": True,
+            "verified": True,
+            "rentable": True,
+        },
+        "source_sha": "a" * 40,
+        "runtime_name": "abacus-gpu-runtime",
+        "runtime_lock_sha256": "b" * 64,
+    }
+
+
+def valid_offer(**overrides: object) -> dict[str, object]:
+    offer: dict[str, object] = {
+        "id": 912345,
+        "gpu_name": "RTX 5090",
+        "num_gpus": 1,
+        "gpu_ram": 32768,
+        "cpu_ram": 65536,
+        "cpu_cores_effective": 8,
+        "disk_space": 256,
+        "dph_total": 1.25,
+        "duration": 86400,
+        "vms_enabled": True,
+        "verified": True,
+        "rentable": True,
+        "is_bid": False,
+        "storage_cost": 0.12,
+        "inet_up_cost": 0.004,
+        "inet_down_cost": 0.003,
+        "public_ipaddr": "198.51.100.20",
+        "hostname": "private-host.example",
+    }
+    offer.update(overrides)
+    return offer
+
+
+def valid_instance(instance_id: int = 771122, **overrides: object) -> dict[str, object]:
+    instance: dict[str, object] = {
+        "id": instance_id,
+        "label": "abacus-gpu",
+        "template_hash_id": "template-hash-123",
+        "image_uuid": "docker.io/vastai/kvm",
+        "gpu_name": "RTX 5090",
+        "num_gpus": 1,
+        "gpu_ram": 32768,
+        "cpu_ram": 65536,
+        "cpu_cores_effective": 8,
+        "disk_space": 130,
+        "actual_status": "running",
+        "dph_total": 1.25,
+    }
+    instance.update(overrides)
+    return instance
+
+
+class FakeVastCli:
+    """Route mocked CLI calls by documented command shape, with no account access."""
+
+    def __init__(
+        self,
+        *,
+        inventories: list[list[dict[str, object]]] | None = None,
+        offers: list[dict[str, object]] | None = None,
+        create_failures: int = 0,
+        start_failures: int = 0,
+        destroy_failures: int = 0,
+        create_output: dict[str, object] | None = None,
+        detail_statuses: dict[int, list[str | None]] | None = None,
+        start_detail_statuses: list[str | None] | None = None,
+        ssh_keys: list[dict[str, object]] | None = None,
+        stop_verification_fails: bool = False,
+    ) -> None:
+        self.inventories = list(inventories or [[]])
+        self.last_inventory: list[dict[str, object]] = []
+        self.offers = offers or [valid_offer()]
+        self.create_failures = create_failures
+        self.start_failures = start_failures
+        self.destroy_failures = destroy_failures
+        self.create_output = create_output or {"success": True, "new_contract": 771122}
+        self.detail_statuses = detail_statuses or {}
+        self.start_detail_statuses = list(start_detail_statuses or [])
+        self.ssh_keys = ssh_keys if ssh_keys is not None else [
+            {"id": 1, "key": TEST_SSH_KEY, "deleted_at": None}
+        ]
+        self.stop_verification_fails = stop_verification_fails
+        self.stop_was_called = False
+        self.stopped_instances: set[int] = set()
+        self.started_instances: set[int] = set()
+        self.calls: list[list[str]] = []
+
+    def __call__(self, command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        self.calls.append(command)
+        if kwargs != {
+            "capture_output": True,
+            "text": True,
+            "timeout": vast_manage.COMMAND_TIMEOUT_SECONDS,
+            "check": False,
+        }:
+            raise AssertionError(f"unexpected subprocess options: {kwargs}")
+        args = command[1:]
+        if args == ["--version"]:
+            return subprocess.CompletedProcess(command, 0, "vastai 1.11.0\n", "")
+        if args == ["show", "ssh-keys", "--raw"]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(self.ssh_keys), "")
+        if args == ["show", "instances", "--raw"]:
+            if self.inventories:
+                self.last_inventory = self.inventories.pop(0)
+            return subprocess.CompletedProcess(command, 0, json.dumps(self.last_inventory), "")
+        if len(args) == 4 and args[:2] == ["show", "instance"] and args[3] == "--raw":
+            if self.stop_was_called and self.stop_verification_fails:
+                return subprocess.CompletedProcess(command, 1, "", "unavailable")
+            instance_id = int(args[2])
+            instance = next(
+                (dict(item) for item in self.last_inventory if item.get("id") == instance_id),
+                valid_instance(instance_id),
+            )
+            statuses = self.detail_statuses.get(instance_id, [])
+            if statuses:
+                instance["actual_status"] = statuses.pop(0)
+            if instance_id in self.stopped_instances:
+                instance["actual_status"] = "stopped"
+            if instance_id in self.started_instances:
+                instance["actual_status"] = (
+                    self.start_detail_statuses.pop(0)
+                    if self.start_detail_statuses else "running"
+                )
+            return subprocess.CompletedProcess(command, 0, json.dumps(instance), "")
+        if args[:2] == ["search", "offers"]:
+            return subprocess.CompletedProcess(command, 0, json.dumps(self.offers), "")
+        if args[:2] == ["create", "instance"]:
+            if self.create_failures:
+                self.create_failures -= 1
+                raise subprocess.TimeoutExpired(command, vast_manage.COMMAND_TIMEOUT_SECONDS)
+            return subprocess.CompletedProcess(command, 0, json.dumps(self.create_output), "")
+        if args[:2] == ["stop", "instance"]:
+            self.stop_was_called = True
+            self.stopped_instances.add(int(args[2]))
+            return subprocess.CompletedProcess(command, 0, '{"success": true}', "")
+        if args[:2] == ["start", "instance"]:
+            if self.start_failures:
+                self.start_failures -= 1
+                return subprocess.CompletedProcess(command, 17, "", "unavailable")
+            self.started_instances.add(int(args[2]))
+            return subprocess.CompletedProcess(command, 0, '{"success": true}', "")
+        if args[:2] == ["destroy", "instance"]:
+            if self.destroy_failures:
+                self.destroy_failures -= 1
+                raise subprocess.TimeoutExpired(command, vast_manage.COMMAND_TIMEOUT_SECONDS)
+            return subprocess.CompletedProcess(command, 0, '{"success": true}', "")
+        raise AssertionError(f"unexpected Vast CLI command: {command}")
+
+
+class ConfigTests(unittest.TestCase):
+    def test_shared_example_fails_closed_until_operator_sets_key_and_source(self) -> None:
+        example = json.loads((ROOT / "infra/vast/instance.example.json").read_text())
+        with self.assertRaisesRegex(vast_manage.PlanError, "operator_ssh_key_fingerprint"):
+            vast_manage.validate_config(example)
+
+    def test_missing_and_malformed_limits_are_rejected(self) -> None:
+        config = valid_config()
+        config["rental"]["max_hourly_usd"] = None  # type: ignore[index]
+        with self.assertRaisesRegex(vast_manage.PlanError, "max_hourly_usd"):
+            vast_manage.validate_config(config)
+
+    def test_hourly_and_runtime_ceilings_are_enforced(self) -> None:
+        config = valid_config()
+        config["rental"]["max_hourly_usd"] = vast_manage.MAX_HOURLY_USD_CEILING + 0.01  # type: ignore[index]
+        with self.assertRaisesRegex(vast_manage.PlanError, "max_hourly_usd must not exceed"):
+            vast_manage.validate_config(config)
+        config = valid_config()
+        config["rental"]["max_runtime_hours"] = vast_manage.MAX_RUNTIME_HOURS_CEILING + 1  # type: ignore[index]
+        with self.assertRaisesRegex(vast_manage.PlanError, "max_runtime_hours must not exceed"):
+            vast_manage.validate_config(config)
+        config = valid_config()
+        config["rental"]["max_hourly_usd"] = vast_manage.MAX_HOURLY_USD_CEILING  # type: ignore[index]
+        config["rental"]["max_runtime_hours"] = 20  # type: ignore[index]
+        config["rental"]["max_total_usd"] = vast_manage.MAX_TOTAL_USD_CEILING  # type: ignore[index]
+        vast_manage.validate_config(config)
+
+    def test_single_run_total_is_capped_at_100_usd(self) -> None:
+        self.assertEqual(vast_manage.MAX_TOTAL_USD_CEILING, 100.0)
+        config = valid_config()
+        config["rental"]["max_total_usd"] = 100.01  # type: ignore[index]
+        with self.assertRaisesRegex(vast_manage.PlanError, "max_total_usd must not exceed"):
+            vast_manage.validate_config(config)
+
+    def test_shared_example_rental_limits_are_within_ceilings(self) -> None:
+        example = json.loads((ROOT / "infra/vast/instance.example.json").read_text())
+        with self.assertRaises(vast_manage.PlanError) as error:
+            vast_manage.validate_config(example)
+        self.assertNotIn("rental", str(error.exception))
+
+    def test_invalid_gpu_and_non_vm_offer_requirements_are_rejected(self) -> None:
+        config = valid_config()
+        config["requirements"]["gpu_name"] = "RTX_5090; create instance"  # type: ignore[index]
+        config["requirements"]["vms_enabled"] = False  # type: ignore[index]
+        with self.assertRaises(vast_manage.PlanError) as error:
+            vast_manage.validate_config(config)
+        self.assertIn("gpu_name", str(error.exception))
+        self.assertIn("vms_enabled must be true", str(error.exception))
+
+    def test_unknown_secret_fields_are_rejected(self) -> None:
+        config = valid_config()
+        config["api_key"] = "should-not-be-stored"
+        with self.assertRaisesRegex(vast_manage.PlanError, "secret-like fields"):
+            vast_manage.validate_config(config)
+
+    def test_missing_optional_image_digest_is_reported_as_null(self) -> None:
+        config_value = valid_config()
+        del config_value["template"]["image_digest"]  # type: ignore[index]
+        plan = vast_manage.build_plan(vast_manage.validate_config(config_value), [])
+        self.assertIsNone(plan["template"]["image_digest"])
+
+    def test_invalid_template_disk_and_nonfinite_budget_are_rejected(self) -> None:
+        config = valid_config()
+        config["template"]["disk_gb"] = 129  # type: ignore[index]
+        config["rental"]["max_total_usd"] = float("inf")  # type: ignore[index]
+        with self.assertRaises(vast_manage.PlanError) as error:
+            vast_manage.validate_config(config)
+        self.assertIn("at least 130 GB", str(error.exception))
+        self.assertIn("finite number", str(error.exception))
+
+    def test_unrepresentable_resource_integer_is_rejected(self) -> None:
+        config = valid_config()
+        config["requirements"]["gpu_ram_mb"] = 10**400  # type: ignore[index]
+        with self.assertRaisesRegex(vast_manage.PlanError, "positive finite integer"):
+            vast_manage.validate_config(config)
+
+    def test_config_rejects_duplicate_keys_and_invalid_utf8(self) -> None:
+        content = json.dumps(valid_config()).replace(
+            '"max_hourly_usd": 2.0',
+            '"max_hourly_usd": 0.5, "max_hourly_usd": 2.0',
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "instance.json"
+            path.write_text(content, encoding="utf-8")
+            with self.assertRaisesRegex(vast_manage.PlanError, "duplicate JSON object key"):
+                vast_manage.load_config(path)
+
+            path.write_bytes(b"\xff\xfe")
+            with self.assertRaisesRegex(vast_manage.PlanError, "valid UTF-8"):
+                vast_manage.load_config(path)
+
+    def test_config_wraps_oversized_json_integer_error(self) -> None:
+        digit_limit = sys.get_int_max_str_digits()
+        if digit_limit == 0:
+            self.skipTest("Python integer string conversion limit is disabled")
+        digits = "9" * (digit_limit + 1)
+        content = json.dumps(valid_config()).replace(
+            '"max_hourly_usd": 2.0', f'"max_hourly_usd": {digits}'
+        )
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "instance.json"
+            path.write_text(content, encoding="utf-8")
+            with self.assertRaisesRegex(vast_manage.PlanError, "not valid finite JSON"):
+                vast_manage.load_config(path)
+
+    def test_state_status_must_be_a_string(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            path = Path(temporary_directory) / "state.json"
+            state = vast_manage._state_for_create(
+                vast_manage.validate_config(valid_config()), valid_offer()
+            )
+            state["status"] = []
+            vast_manage._write_state(path, state)
+            with self.assertRaisesRegex(vast_manage.PlanError, "unknown operation status"):
+                vast_manage._load_state(path)
+
+    def test_decimal_id_parser_rejects_unbounded_values(self) -> None:
+        self.assertIsNone(vast_manage._positive_id("9" * 4301))
+        self.assertIsNone(vast_manage._positive_id(10**20))
+        self.assertIsNotNone(vast_manage._positive_id(10**19))
+
+
+class ReadOnlyPlanTests(unittest.TestCase):
+    def test_nominal_32gb_64gb_example_matches_reported_vast_capacity(self) -> None:
+        example = json.loads(
+            (ROOT / "infra/vast/instance.example.json").read_text(encoding="utf-8")
+        )
+        requirements = example["requirements"]
+        self.assertEqual(requirements["gpu_ram_mb"], 32000)
+        self.assertEqual(requirements["cpu_ram_mb"], 64000)
+
+        config = vast_manage.validate_config(valid_config())
+        self.assertEqual(config["requirements"]["gpu_ram_mb"], requirements["gpu_ram_mb"])
+        self.assertEqual(config["requirements"]["cpu_ram_mb"], requirements["cpu_ram_mb"])
+        reported_offer = valid_offer(
+            id=59190598,
+            gpu_ram=32607,
+            cpu_ram=64275,
+            dph_total=0.7440740740740741,
+            verified=None,
+            verification="verified",
+        )
+        offers = [
+            reported_offer,
+            valid_offer(id=59190599, gpu_ram=31999, cpu_ram=64275),
+            valid_offer(id=59190600, gpu_ram=32607, cpu_ram=63999),
+        ]
+        plan = vast_manage.build_plan(config, offers)
+        self.assertEqual([offer["offer_id"] for offer in plan["offers"]], [59190598])
+
+    def test_plan_formats_units_and_never_prints_host_address(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        payload = vast_manage.build_plan(config, [valid_offer()])
+        rendered = json.dumps(payload)
+        self.assertTrue(payload["read_only"])
+        self.assertEqual(payload["template"]["hash"], "template-hash-123")
+        self.assertEqual(payload["offers"][0]["host_capacity"]["gpu_ram_mb"], 32768)
+        self.assertEqual(payload["offers"][0]["host_capacity"]["disk_capacity_gb"], 256)
+        self.assertEqual(
+            payload["offers"][0]["rates"]["total_offer_usd_per_hour_for_requested_storage"],
+            1.25,
+        )
+        self.assertEqual(payload["offers"][0]["rates"]["storage_usd_per_gb_month"], 0.12)
+        self.assertEqual(payload["offers"][0]["rates"]["upload_usd_per_gb"], 0.004)
+        self.assertEqual(
+            payload["offers"][0]["cost_projection"]["active_period_total_usd_at_max_runtime"],
+            15.0,
+        )
+        self.assertEqual(
+            payload["offers"][0]["cost_projection"]["all_in_total_cap_status"],
+            "unknown_until_transfer_and_storage_retention_are_bounded",
+        )
+        self.assertFalse(payload["offers"][0]["cost_projection"]["post_stop_storage_bounded"])
+        self.assertNotIn("198.51.100.20", rendered)
+        self.assertNotIn("private-host.example", rendered)
+
+    def test_over_budget_offer_is_not_eligible(self) -> None:
+        config = valid_config()
+        config["rental"]["max_total_usd"] = 10.0  # type: ignore[index]
+        plan = vast_manage.build_plan(vast_manage.validate_config(config), [valid_offer()])
+        self.assertFalse(plan["offers"][0]["active_period_estimate_within_caps"])
+
+    def test_incompatible_vm_gpu_or_duration_offers_are_filtered(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        offers = [
+            valid_offer(vms_enabled=False),
+            valid_offer(gpu_ram=24576),
+            valid_offer(duration=3600),
+            valid_offer(is_bid=True),
+            valid_offer(id=998877),
+        ]
+        plan = vast_manage.build_plan(config, offers)
+        self.assertEqual([offer["offer_id"] for offer in plan["offers"]], [998877])
+
+    def test_inventory_resource_matching_checks_image_when_template_hash_is_missing(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        identity = vast_manage._resource_identity(config)
+        self.assertFalse(
+            vast_manage._resource_matches(
+                valid_instance(template_hash_id=None, image_uuid="different/image"), identity
+            )
+        )
+        self.assertTrue(
+            vast_manage._resource_matches(
+                valid_instance(template_hash_id=None, image_uuid="docker.io/vastai/kvm"), identity
+            )
+        )
+
+    def test_identity_accepts_the_tag_vast_resolves_for_an_untagged_image(self) -> None:
+        # Live Vast reports the template's image with the tag it resolved
+        # (observed 2026-11-08: docker.io/vastai/kvm:cuda-12.9.1-auto).
+        config = vast_manage.validate_config(valid_config())
+        identity = vast_manage._resource_identity(config)
+        state = {"instance_id": 4242, "label": identity["label"], "identity": identity}
+        tagged = valid_instance(id=4242, image_uuid="docker.io/vastai/kvm:cuda-12.9.1-auto")
+        self.assertTrue(vast_manage._resource_matches(tagged, identity))
+        self.assertTrue(vast_manage._known_state_identity_matches(tagged, state))
+        for other in ("docker.io/vastai/kvm-evil", "docker.io/vastai/kvm-evil:tag", "different/image:tag"):
+            impostor = valid_instance(id=4242, image_uuid=other)
+            self.assertFalse(vast_manage._resource_matches(impostor, identity), other)
+            self.assertFalse(vast_manage._known_state_identity_matches(impostor, state), other)
+
+    def test_provider_instance_fields_match_saved_template_and_image_identity(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        identity = vast_manage._resource_identity(config)
+        instance = valid_instance()
+        state = vast_manage._state_for_create(config, valid_offer(), instance=instance)
+        parsed = vast_manage._parse_instance_list(
+            json.dumps({"instances": [instance], "total_instances": 1})
+        )
+
+        self.assertEqual(parsed, [instance])
+        self.assertTrue(vast_manage._resource_matches(parsed[0], identity))
+        self.assertTrue(vast_manage._known_state_resource_matches(parsed[0], state))
+        self.assertFalse(
+            vast_manage._resource_matches(
+                valid_instance(template_hash_id="different-template-hash"), identity
+            )
+        )
+
+    def test_version_mismatch_stops_before_offer_search(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0, "vastai 1.10.0\n", "")
+
+        config = vast_manage.validate_config(valid_config())
+        with self.assertRaisesRegex(vast_manage.PlanError, "exactly 1.11.0"):
+            vast_manage.run_plan(config, runner=runner)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0][1:], ["--version"])
+
+    def test_plan_uses_raw_on_demand_storage_query_and_no_mutating_command(self) -> None:
+        calls: list[list[str]] = []
+        replies = iter((
+            subprocess.CompletedProcess(["vastai", "--version"], 0, "vastai 1.11.0\n", ""),
+            subprocess.CompletedProcess(
+                ["vastai", "search", "offers"], 0, json.dumps([valid_offer()]), ""
+            ),
+        ))
+
+        def runner(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            calls.append(command)
+            return next(replies)
+
+        config = vast_manage.validate_config(valid_config())
+        plan = vast_manage.run_plan(config, runner=runner)
+        self.assertEqual(len(plan["offers"]), 1)
+        self.assertEqual(calls[0][1:], ["--version"])
+        search = calls[1]
+        self.assertEqual(search[1:3], ["search", "offers"])
+        self.assertIn("gpu_ram>=32.000", search[3])
+        self.assertIn("cpu_ram>=64.000", search[3])
+        self.assertIn("vms_enabled=true", search[3])
+        self.assertIn("duration>=0.500000000000", search[3])
+        self.assertIn("--type", search)
+        self.assertIn("on-demand", search)
+        self.assertEqual(search[search.index("--storage") + 1], "130")
+        self.assertIn("--raw", search)
+        self.assertFalse(any(token in {"create", "stop", "destroy"} for token in search))
+
+    def test_query_rounding_keeps_exact_caps_for_local_validation(self) -> None:
+        config_value = valid_config()
+        config_value["rental"]["max_runtime_hours"] = 1.0  # type: ignore[index]
+        config_value["rental"]["max_hourly_usd"] = 1.000000001  # type: ignore[index]
+        config = vast_manage.validate_config(config_value)
+        calls: list[list[str]] = []
+        replies = iter((
+            subprocess.CompletedProcess(["vastai", "--version"], 0, "vastai 1.11.0\n", ""),
+            subprocess.CompletedProcess(
+                ["vastai", "search", "offers"],
+                0,
+                json.dumps([valid_offer(duration=3600, dph_total=1.000000001)]),
+                "",
+            ),
+        ))
+
+        def runner(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            calls.append(command)
+            return next(replies)
+
+        plan = vast_manage.run_plan(config, runner=runner)
+        query = calls[1][3]
+        self.assertIn("duration>=0.041666666666", query)
+        self.assertIn("dph_total<=1.00000001", query)
+        self.assertEqual([offer["offer_id"] for offer in plan["offers"]], [912345])
+
+    def test_local_offer_filter_rejects_price_above_exact_cap(self) -> None:
+        config_value = valid_config()
+        config_value["rental"]["max_hourly_usd"] = 1.000000001  # type: ignore[index]
+        config = vast_manage.validate_config(config_value)
+        plan = vast_manage.build_plan(config, [valid_offer(dph_total=1.000000002)])
+        self.assertEqual(plan["offers"], [])
+
+    def test_local_offer_filter_rejects_negative_prices(self) -> None:
+        config = vast_manage.validate_config(valid_config())
+        offers = [
+            valid_offer(dph_total=-1.0),
+            valid_offer(storage_cost=-0.1),
+            valid_offer(inet_up_cost=-0.1),
+            valid_offer(inet_down_cost=-0.1),
+        ]
+        plan = vast_manage.build_plan(config, offers)
+        self.assertEqual(plan["offers"], [])
+
+    def test_malformed_json_and_cli_failures_are_sanitized(self) -> None:
+        calls = 0
+
+        def malformed(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            nonlocal calls
+            calls += 1
+            stdout = "vastai 1.11.0" if calls == 1 else "not-json"
+            return subprocess.CompletedProcess(command, 0, stdout, "")
+
+        config = vast_manage.validate_config(valid_config())
+        with self.assertRaisesRegex(vast_manage.PlanError, "malformed JSON"):
+            vast_manage.run_plan(config, runner=malformed)
+
+        def failed(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(command, 17, "", "api_key=do-not-print")
+
+        with self.assertRaises(vast_manage.PlanError) as error:
+            vast_manage.run_plan(config, runner=failed)
+        self.assertNotIn("do-not-print", str(error.exception))
+
+
+class LifecycleTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary_directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary_directory.cleanup)
+        self.state_file = Path(self.temporary_directory.name) / "private" / "vast-instance.json"
+        original_state_path = vast_manage.DEFAULT_STATE
+        vast_manage.DEFAULT_STATE = self.state_file
+        self.addCleanup(setattr, vast_manage, "DEFAULT_STATE", original_state_path)
+        original_lock_path = vast_manage.DEFAULT_LOCK_PATH
+        vast_manage.DEFAULT_LOCK_PATH = Path(self.temporary_directory.name) / "private" / "vast-account.lock"
+        self.addCleanup(setattr, vast_manage, "DEFAULT_LOCK_PATH", original_lock_path)
+        self.config = vast_manage.validate_config(valid_config())
+
+    def create(self, config: dict[str, object], offer_id: int, **kwargs: object) -> dict[str, object]:
+        return vast_manage.run_create(
+            config,
+            offer_id,
+            acknowledge_manual_runtime=True,
+            **kwargs,
+        )
+
+    def test_create_rechecks_selected_offer_and_total_cap_before_mutation(self) -> None:
+        config_value = valid_config()
+        config_value["rental"]["max_total_usd"] = 10.0  # type: ignore[index]
+        config = vast_manage.validate_config(config_value)
+        cli = FakeVastCli()
+        with self.assertRaisesRegex(vast_manage.PlanError, "total cap"):
+            self.create(config, 912345, state_file=self.state_file, runner=cli)
+        self.assertFalse(any(call[1:3] == ["create", "instance"] for call in cli.calls))
+        self.assertFalse(self.state_file.exists())
+
+    def test_create_uses_pinned_cli_raw_args_and_private_atomic_state(self) -> None:
+        cli = FakeVastCli()
+        result = self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        self.assertEqual(result["action"], "created")
+        self.assertEqual(result["instance_id"], 771122)
+        self.assertEqual(result["actual_status"], "running")
+        create_call = next(call for call in cli.calls if call[1:3] == ["create", "instance"])
+        self.assertEqual(create_call[3], "912345")
+        self.assertEqual(create_call[create_call.index("--template_hash") + 1], "template-hash-123")
+        self.assertEqual(create_call[create_call.index("--disk") + 1], "130")
+        self.assertEqual(create_call[create_call.index("--label") + 1], "abacus-gpu")
+        self.assertIn("--cancel-unavail", create_call)
+        self.assertEqual(create_call[-1], "--raw")
+        self.assertTrue(all(isinstance(call, list) for call in cli.calls))
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "ready")
+        self.assertEqual(state["instance_id"], 771122)
+        self.assertEqual(state["selected_offer"]["offer_id"], 912345)
+        self.assertEqual(state["provenance"]["source_sha"], "a" * 40)
+        self.assertFalse(result["cost_control"]["runtime_limit_is_automatically_enforced"])
+        self.assertIn("manually", result["billing_note"])
+        self.assertEqual(stat.S_IMODE(self.state_file.stat().st_mode), 0o600)
+        lock_file = vast_manage.DEFAULT_LOCK_PATH
+        self.assertEqual(stat.S_IMODE(lock_file.stat().st_mode), 0o600)
+
+    def test_create_requires_explicit_acknowledgement_of_manual_runtime(self) -> None:
+        cli = FakeVastCli()
+        with self.assertRaisesRegex(vast_manage.PlanError, "acknowledge-manual-runtime"):
+            vast_manage.run_create(
+                self.config, 912345, state_file=self.state_file, runner=cli
+            )
+        self.assertEqual(cli.calls, [])
+
+    def test_create_rejects_alternate_state_path_to_prevent_duplicate_rentals(self) -> None:
+        cli = FakeVastCli()
+        alternate = self.state_file.with_name("alternate-state.json")
+        with self.assertRaisesRegex(vast_manage.PlanError, "account-wide default state file"):
+            self.create(self.config, 912345, state_file=alternate, runner=cli)
+        self.assertEqual(cli.calls, [])
+        self.assertFalse(alternate.parent.exists())
+
+    def test_create_requires_exact_operator_ssh_key_registered(self) -> None:
+        cli = FakeVastCli(ssh_keys=[])
+        with self.assertRaisesRegex(vast_manage.PlanError, "operator SSH key is not registered"):
+            self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        self.assertFalse(any(call[1:3] == ["search", "offers"] for call in cli.calls))
+        self.assertFalse(any(call[1:3] == ["create", "instance"] for call in cli.calls))
+
+    def test_repeated_create_reconciles_existing_resource_without_duplicate(self) -> None:
+        cli = FakeVastCli()
+        first = self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        cli.inventories.append([valid_instance()])
+        second = self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        self.assertEqual(first["instance_id"], second["instance_id"])
+        self.assertEqual(second["action"], "reconciled")
+        self.assertEqual(sum(call[1:3] == ["create", "instance"] for call in cli.calls), 1)
+
+    def test_pending_create_rejects_config_identity_drift(self) -> None:
+        state = vast_manage._state_for_create(
+            self.config, valid_offer(), status="create_uncertain"
+        )
+        vast_manage._write_state(self.state_file, state)
+        changed_value = valid_config()
+        changed_value["template"]["hash"] = "different-template-hash"  # type: ignore[index]
+        changed_config = vast_manage.validate_config(changed_value)
+        cli = FakeVastCli(inventories=[[valid_instance(template_hash_id="different-template-hash")]])
+        with self.assertRaisesRegex(vast_manage.PlanError, "differ from the persisted lifecycle identity"):
+            self.create(changed_config, 912345, state_file=self.state_file, runner=cli)
+        self.assertFalse(any(call[1:3] == ["create", "instance"] for call in cli.calls))
+
+    def test_unresolved_state_rejects_changed_label(self) -> None:
+        state = vast_manage._state_for_create(
+            self.config, valid_offer(), status="create_uncertain"
+        )
+        vast_manage._write_state(self.state_file, state)
+        changed_value = valid_config()
+        changed_value["label"] = "abacus-gpu-next"
+        changed_config = vast_manage.validate_config(changed_value)
+        cli = FakeVastCli()
+
+        with self.assertRaisesRegex(vast_manage.PlanError, "different configured label"):
+            self.create(changed_config, 912345, state_file=self.state_file, runner=cli)
+        self.assertFalse(any(call[1:3] == ["create", "instance"] for call in cli.calls))
+
+    def test_confirmed_destroy_allows_create_with_new_label(self) -> None:
+        destroyed_instance = valid_instance(actual_status="destroyed")
+        state = vast_manage._state_for_create(
+            self.config,
+            valid_offer(),
+            status="destroyed",
+            instance=destroyed_instance,
+        )
+        vast_manage._write_state(self.state_file, state)
+
+        changed_value = valid_config()
+        changed_value["label"] = "abacus-gpu-next"
+        changed_config = vast_manage.validate_config(changed_value)
+        cli = FakeVastCli(
+            create_output={"success": True, "new_contract": 771123},
+        )
+
+        def runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            result = cli(command, **kwargs)
+            if command[1:3] == ["create", "instance"]:
+                cli.last_inventory = [
+                    valid_instance(771123, label="abacus-gpu-next", actual_status="running")
+                ]
+            return result
+
+        result = self.create(
+            changed_config,
+            912345,
+            state_file=self.state_file,
+            runner=runner,
+        )
+
+        self.assertTrue(result["created"])
+        self.assertEqual(result["instance_id"], 771123)
+        self.assertEqual(json.loads(self.state_file.read_text())["label"], "abacus-gpu-next")
+
+    def test_destroyed_state_blocks_new_label_while_old_label_is_live(self) -> None:
+        state = vast_manage._state_for_create(
+            self.config,
+            valid_offer(),
+            status="destroyed",
+            instance=valid_instance(actual_status="destroyed"),
+        )
+        vast_manage._write_state(self.state_file, state)
+        changed_value = valid_config()
+        changed_value["label"] = "abacus-gpu-next"
+        changed_config = vast_manage.validate_config(changed_value)
+        cli = FakeVastCli(inventories=[[valid_instance(actual_status="running")]])
+
+        with self.assertRaisesRegex(vast_manage.PlanError, "previously destroyed label still has live resources"):
+            self.create(changed_config, 912345, state_file=self.state_file, runner=cli)
+        self.assertFalse(any(call[1:3] == ["create", "instance"] for call in cli.calls))
+
+    def test_repeated_create_preserves_stopped_status_for_explicit_restart(self) -> None:
+        cli = FakeVastCli()
+        self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        cli.inventories.append([valid_instance(actual_status="stopped")])
+        result = self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        self.assertEqual(result["action"], "already_stopped")
+        self.assertEqual(result["actual_status"], "stopped")
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "stopped")
+        self.assertEqual(sum(call[1:3] == ["create", "instance"] for call in cli.calls), 1)
+
+    def test_preexisting_matching_resource_is_adopted_without_offer_search(self) -> None:
+        cli = FakeVastCli(inventories=[[valid_instance()]])
+        result = self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        self.assertEqual(result["action"], "reconciled")
+        self.assertFalse(any(call[1:3] == ["search", "offers"] for call in cli.calls))
+        self.assertFalse(any(call[1:3] == ["create", "instance"] for call in cli.calls))
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertIsNone(state["selected_offer"])
+        self.assertEqual(state["provenance"]["status"], "unknown_for_preexisting_resource")
+
+    def test_create_timeout_adopts_inventory_match_without_retry(self) -> None:
+        instance = valid_instance()
+        cli = FakeVastCli(inventories=[[], [instance]], create_failures=1)
+        result = self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        self.assertEqual(result["action"], "reconciled_after_uncertain_create")
+        self.assertEqual(result["instance_id"], 771122)
+        self.assertEqual(sum(call[1:3] == ["create", "instance"] for call in cli.calls), 1)
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "ready")
+
+    def test_ambiguous_timeout_keeps_all_candidate_identities(self) -> None:
+        cli = FakeVastCli(
+            inventories=[[], [valid_instance(771122), valid_instance(772233)]],
+            create_failures=1,
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "771122, 772233"):
+            self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "create_uncertain")
+        self.assertEqual(state["candidate_instance_ids"], [771122, 772233])
+        self.assertEqual(sum(call[1:3] == ["create", "instance"] for call in cli.calls), 1)
+
+    def test_uncertain_create_requires_separate_reviewed_reconcile_before_retry(self) -> None:
+        cli = FakeVastCli(inventories=[[], []], create_failures=1)
+        with self.assertRaisesRegex(vast_manage.PlanError, "no matching label"):
+            self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "create_uncertain")
+        self.assertEqual(state["candidate_instance_ids"], [])
+
+        with self.assertRaisesRegex(vast_manage.PlanError, "remains blocked"):
+            self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        self.assertEqual(sum(call[1:3] == ["create", "instance"] for call in cli.calls), 1)
+
+        with self.assertRaisesRegex(vast_manage.PlanError, "Review the account UI"):
+            vast_manage.run_reconcile(self.config, state_file=self.state_file, runner=cli)
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "create_uncertain")
+        self.assertEqual(state["reconciliation"]["label_match_count"], 0)
+
+        reviewed = vast_manage.run_reconcile(
+            self.config,
+            confirm_no_instance_and_no_pending_create_after_review="abacus-gpu",
+            state_file=self.state_file,
+            runner=cli,
+        )
+        self.assertEqual(reviewed["resolution"], "operator_confirmed_no_matching_instance")
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "resolved_absent")
+        self.assertTrue(
+            state["reconciliation"]["operator_confirmed_absent_after_authoritative_review"]
+        )
+
+        created = self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        self.assertTrue(created["created"])
+        final_state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(final_state["status"], "ready")
+        self.assertTrue(final_state["prior_resolution"]["operator_confirmed_absent_after_authoritative_review"])
+        self.assertEqual(sum(call[1:3] == ["create", "instance"] for call in cli.calls), 2)
+
+    def test_readiness_timeout_retains_instance_id_for_recovery(self) -> None:
+        cli = FakeVastCli(detail_statuses={771122: ["loading", "loading"]})
+        now = [0.0]
+
+        def monotonic() -> float:
+            return now[0]
+
+        def sleeper(seconds: float) -> None:
+            now[0] += seconds
+
+        with self.assertRaisesRegex(vast_manage.PlanError, "bounded timeout"):
+            self.create(
+                self.config,
+                912345,
+                state_file=self.state_file,
+                runner=cli,
+                readiness_timeout_seconds=1,
+                poll_interval_seconds=1,
+                monotonic=monotonic,
+                sleeper=sleeper,
+            )
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "readiness_timeout")
+        self.assertEqual(state["instance_id"], 771122)
+
+    def test_stop_uses_recorded_identity_and_reports_storage_billing(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli()
+        result = vast_manage.run_stop(self.config, state_file=self.state_file, runner=cli)
+        self.assertEqual(result["action"], "stop")
+        self.assertEqual(result["actual_status"], "stopped")
+        self.assertIn("storage charges continue", result["billing_note"])
+        stop_call = next(call for call in cli.calls if call[1:3] == ["stop", "instance"])
+        self.assertEqual(stop_call[3], "771122")
+        self.assertEqual(stop_call[-1], "--raw")
+
+    def test_stop_verification_failure_is_reported_as_uncertain(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli(stop_verification_fails=True)
+        with self.assertRaisesRegex(vast_manage.PlanError, "could not be confirmed"):
+            vast_manage.run_stop(self.config, state_file=self.state_file, runner=cli)
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "stop_uncertain")
+
+    def test_status_reports_only_recorded_instance_fields(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped", hostname="private-host")]
+
+        result = vast_manage.run_status(self.config, state_file=self.state_file, runner=cli)
+
+        self.assertEqual(result["actual_status"], "stopped")
+        self.assertEqual(result["listed_hourly_usd"], 1.25)
+        self.assertNotIn("hostname", result)
+        self.assertFalse(any(call[1:3] == ["start", "instance"] for call in cli.calls))
+
+    def test_underallocated_recorded_instance_can_be_stopped_or_destroyed(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        undersized = valid_instance(cpu_ram=63999, actual_status="running")
+        cli = FakeVastCli(inventories=[[]])
+        cli.last_inventory = [undersized]
+
+        status = vast_manage.run_status(self.config, state_file=self.state_file, runner=cli)
+        self.assertFalse(status["requirements_match"])
+        with self.assertRaisesRegex(vast_manage.PlanError, "does not meet the configured resource requirements"):
+            vast_manage.run_start(
+                self.config,
+                acknowledge_manual_runtime=True,
+                confirm_remaining_budget_reviewed=True,
+                state_file=self.state_file,
+                runner=cli,
+            )
+        stopped = vast_manage.run_stop(self.config, state_file=self.state_file, runner=cli)
+        self.assertEqual(stopped["actual_status"], "stopped")
+        self.assertTrue(any(call[1:3] == ["stop", "instance"] for call in cli.calls))
+
+        state["status"] = "stopped"
+        vast_manage._write_state(self.state_file, state)
+        cli.last_inventory = [valid_instance(cpu_ram=64000, actual_status="stopped")]
+        destroyed = vast_manage.run_destroy(
+            self.config,
+            771122,
+            acknowledge_data_loss=True,
+            state_file=self.state_file,
+            runner=cli,
+        )
+        self.assertTrue(destroyed["destroyed"])
+        self.assertTrue(any(call[1:3] == ["destroy", "instance"] for call in cli.calls))
+
+    def test_missing_allocation_evidence_does_not_count_as_requirements_match(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        identity_only = {
+            "id": 771122,
+            "label": "abacus-gpu",
+            "template_hash_id": "template-hash-123",
+            "actual_status": "stopped",
+            "dph_total": 1.25,
+        }
+        cli = FakeVastCli()
+        cli.last_inventory = [identity_only]
+
+        status = vast_manage.run_status(self.config, state_file=self.state_file, runner=cli)
+        self.assertFalse(status["requirements_match"])
+        with self.assertRaisesRegex(vast_manage.PlanError, "does not meet the configured resource requirements"):
+            vast_manage.run_start(
+                self.config,
+                acknowledge_manual_runtime=True,
+                confirm_remaining_budget_reviewed=True,
+                state_file=self.state_file,
+                runner=cli,
+            )
+        self.assertFalse(any(call[1:3] == ["start", "instance"] for call in cli.calls))
+
+    def test_start_waits_through_stopped_and_loading_statuses(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli(start_detail_statuses=["stopped", "loading", "running"])
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        now = [0]
+
+        def monotonic() -> int:
+            return now[0]
+
+        def sleeper(seconds: float) -> None:
+            now[0] += int(seconds)
+
+        result = vast_manage.run_start(
+            self.config,
+            acknowledge_manual_runtime=True,
+            confirm_remaining_budget_reviewed=True,
+            state_file=self.state_file,
+            runner=cli,
+            monotonic=monotonic,
+            sleeper=sleeper,
+        )
+
+        self.assertEqual(result["actual_status"], "running")
+        self.assertEqual(now[0], 20)
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "ready")
+
+    def test_start_rejects_config_identity_drift_but_stop_remains_available(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        changed_value = valid_config()
+        changed_value["requirements"]["cpu_ram_mb"] = 131072  # type: ignore[index]
+        changed_config = vast_manage.validate_config(changed_value)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="running")]
+
+        with self.assertRaisesRegex(vast_manage.PlanError, "differ from the persisted lifecycle identity"):
+            vast_manage.run_start(
+                changed_config,
+                acknowledge_manual_runtime=True,
+                confirm_remaining_budget_reviewed=True,
+                state_file=self.state_file,
+                runner=cli,
+            )
+        self.assertFalse(any(call[1:3] == ["start", "instance"] for call in cli.calls))
+
+        stopped = vast_manage.run_stop(changed_config, state_file=self.state_file, runner=cli)
+        self.assertEqual(stopped["actual_status"], "stopped")
+        self.assertTrue(any(call[1:3] == ["stop", "instance"] for call in cli.calls))
+
+    def test_start_requires_manual_runtime_acknowledgement(self) -> None:
+        cli = FakeVastCli()
+        with self.assertRaisesRegex(vast_manage.PlanError, "acknowledge-manual-runtime"):
+            vast_manage.run_start(self.config, state_file=self.state_file, runner=cli)
+        with self.assertRaisesRegex(vast_manage.PlanError, "confirm-remaining-budget-reviewed"):
+            vast_manage.run_start(
+                self.config,
+                acknowledge_manual_runtime=True,
+                state_file=self.state_file,
+                runner=cli,
+            )
+        self.assertEqual(cli.calls, [])
+
+    def test_start_checks_live_cost_then_starts_exact_stopped_instance(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
+        state["instance_id"] = 771122
+        state["last_actual_status"] = "stopped"
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+
+        result = vast_manage.run_start(
+            self.config,
+            acknowledge_manual_runtime=True,
+            confirm_remaining_budget_reviewed=True,
+            state_file=self.state_file,
+            runner=cli,
+        )
+
+        self.assertEqual(result["action"], "start")
+        self.assertEqual(result["actual_status"], "running")
+        start_call = next(call for call in cli.calls if call[1:3] == ["start", "instance"])
+        self.assertEqual(start_call[3], "771122")
+        self.assertEqual(start_call[-1], "--raw")
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "ready")
+
+    def test_start_refuses_when_live_rate_or_active_total_exceeds_configured_cap(self) -> None:
+        config_value = valid_config()
+        config_value["rental"]["max_total_usd"] = 10.0  # type: ignore[index]
+        config = vast_manage.validate_config(config_value)
+        state = vast_manage._state_for_create(config, valid_offer(), status="stopped")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+
+        with self.assertRaisesRegex(vast_manage.PlanError, "active-runtime estimate"):
+            vast_manage.run_start(
+                config,
+                acknowledge_manual_runtime=True,
+                confirm_remaining_budget_reviewed=True,
+                state_file=self.state_file,
+                runner=cli,
+            )
+        self.assertFalse(any(call[1:3] == ["start", "instance"] for call in cli.calls))
+
+        cli.last_inventory = [valid_instance(actual_status="stopped", dph_total=2.5)]
+        with self.assertRaisesRegex(vast_manage.PlanError, "hourly price exceeds"):
+            vast_manage.run_start(
+                self.config,
+                acknowledge_manual_runtime=True,
+                confirm_remaining_budget_reviewed=True,
+                state_file=self.state_file,
+                runner=cli,
+            )
+        self.assertFalse(any(call[1:3] == ["start", "instance"] for call in cli.calls))
+
+    def test_uncertain_start_requires_reconcile_before_retry(self) -> None:
+        instance = valid_instance(actual_status="stopped")
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli(inventories=[[instance]], start_failures=1)
+        cli.last_inventory = [instance]
+
+        with self.assertRaisesRegex(vast_manage.PlanError, "run reconcile before retrying"):
+            vast_manage.run_start(
+                self.config,
+                acknowledge_manual_runtime=True,
+                confirm_remaining_budget_reviewed=True,
+                state_file=self.state_file,
+                runner=cli,
+            )
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "start_uncertain")
+        with self.assertRaisesRegex(vast_manage.PlanError, "before create"):
+            self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "start_uncertain")
+        cli.last_inventory = [valid_instance(actual_status="running")]
+        with self.assertRaisesRegex(vast_manage.PlanError, "run the separate reconcile command"):
+            vast_manage.run_start(
+                self.config,
+                acknowledge_manual_runtime=True,
+                confirm_remaining_budget_reviewed=True,
+                state_file=self.state_file,
+                runner=cli,
+            )
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "start_uncertain")
+        self.assertEqual(sum(call[1:3] == ["start", "instance"] for call in cli.calls), 1)
+
+        cli.inventories = [[instance]]
+        result = vast_manage.run_reconcile(self.config, state_file=self.state_file, runner=cli)
+        self.assertEqual(result["actual_status"], "stopped")
+        cli.last_inventory = [instance]
+        restarted = vast_manage.run_start(
+            self.config,
+            acknowledge_manual_runtime=True,
+            confirm_remaining_budget_reviewed=True,
+            state_file=self.state_file,
+            runner=cli,
+        )
+        self.assertEqual(restarted["actual_status"], "running")
+        self.assertEqual(sum(call[1:3] == ["start", "instance"] for call in cli.calls), 2)
+
+    def test_other_lifecycle_actions_cannot_clear_uncertain_destroy(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="destroy_uncertain")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="running")]
+
+        with self.assertRaisesRegex(vast_manage.PlanError, "lifecycle outcome is unresolved"):
+            vast_manage.run_start(
+                self.config,
+                acknowledge_manual_runtime=True,
+                confirm_remaining_budget_reviewed=True,
+                state_file=self.state_file,
+                runner=cli,
+            )
+        with self.assertRaisesRegex(vast_manage.PlanError, "lifecycle outcome is unresolved"):
+            vast_manage.run_stop(self.config, state_file=self.state_file, runner=cli)
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "destroy_uncertain")
+        self.assertFalse(any(call[1:3] == ["start", "instance"] for call in cli.calls))
+        self.assertFalse(any(call[1:3] == ["stop", "instance"] for call in cli.calls))
+
+        pending_start = vast_manage._state_for_create(
+            self.config, valid_offer(), status="start_uncertain"
+        )
+        pending_start["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, pending_start)
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        with self.assertRaisesRegex(vast_manage.PlanError, "lifecycle outcome is unresolved"):
+            vast_manage.run_stop(self.config, state_file=self.state_file, runner=cli)
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "start_uncertain")
+        self.assertFalse(any(call[1:3] == ["stop", "instance"] for call in cli.calls))
+
+    def test_reconcile_resolves_destroyed_instance_without_allowing_repeat_destroy(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="destroy_uncertain")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli(inventories=[[valid_instance(actual_status="destroyed")]])
+
+        result = vast_manage.run_reconcile(self.config, state_file=self.state_file, runner=cli)
+
+        self.assertEqual(result["resolution"], "recorded_instance_destroyed")
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "destroyed")
+        with self.assertRaisesRegex(vast_manage.PlanError, "records that the instance was destroyed"):
+            vast_manage.run_destroy(
+                self.config,
+                771122,
+                acknowledge_data_loss=True,
+                state_file=self.state_file,
+                runner=cli,
+            )
+        self.assertFalse(any(call[1:3] == ["destroy", "instance"] for call in cli.calls))
+
+    def test_destroy_requires_acknowledgement_exact_identity_and_confirms_absence(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli(inventories=[[]])
+        with self.assertRaisesRegex(vast_manage.PlanError, "acknowledgement"):
+            vast_manage.run_destroy(
+                self.config, 771122, acknowledge_data_loss=False,
+                state_file=self.state_file, runner=cli,
+            )
+        with self.assertRaisesRegex(vast_manage.PlanError, "exactly match"):
+            vast_manage.run_destroy(
+                self.config, 771123, acknowledge_data_loss=True,
+                state_file=self.state_file, runner=cli,
+            )
+        self.assertFalse(any(call[1:3] == ["destroy", "instance"] for call in cli.calls))
+
+        result = vast_manage.run_destroy(
+            self.config, 771122, acknowledge_data_loss=True,
+            state_file=self.state_file, runner=cli,
+        )
+        self.assertTrue(result["destroyed"])
+        destroy_call = next(call for call in cli.calls if call[1:3] == ["destroy", "instance"])
+        self.assertEqual(destroy_call[3:5], ["771122", "-y"])
+        self.assertEqual(destroy_call[-1], "--raw")
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "destroyed")
+
+    def test_uncertain_destroy_stays_blocked_until_separate_reviewed_reconcile(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli(inventories=[[]], destroy_failures=1)
+        with self.assertRaisesRegex(vast_manage.PlanError, "state remains blocked"):
+            vast_manage.run_destroy(
+                self.config, 771122, acknowledge_data_loss=True,
+                state_file=self.state_file, runner=cli,
+            )
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "destroy_uncertain")
+        self.assertEqual(state["instance_id"], 771122)
+        self.assertFalse(any(call[1:3] == ["create", "instance"] for call in cli.calls))
+
+        with self.assertRaisesRegex(vast_manage.PlanError, "confirm-instance-absent-after-review"):
+            vast_manage.run_reconcile(self.config, state_file=self.state_file, runner=cli)
+        result = vast_manage.run_reconcile(
+            self.config,
+            confirm_instance_absent_after_review=771122,
+            state_file=self.state_file,
+            runner=cli,
+        )
+        self.assertEqual(result["resolution"], "operator_confirmed_recorded_instance_absent")
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "resolved_absent")
+        self.assertEqual(state["resolved_previous_instance_id"], 771122)
+
+    def test_uncertain_destroy_cannot_repeat_until_reconciled(self) -> None:
+        instance = valid_instance()
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli(
+            inventories=[[instance], [instance], []],
+            destroy_failures=1,
+        )
+        with self.assertRaisesRegex(vast_manage.PlanError, "destroy result is uncertain"):
+            vast_manage.run_destroy(
+                self.config, 771122, acknowledge_data_loss=True,
+                state_file=self.state_file, runner=cli,
+            )
+        with self.assertRaisesRegex(vast_manage.PlanError, "separate reconcile command"):
+            vast_manage.run_destroy(
+                self.config, 771122, acknowledge_data_loss=True,
+                state_file=self.state_file, runner=cli,
+            )
+        self.assertEqual(sum(call[1:3] == ["destroy", "instance"] for call in cli.calls), 1)
+
+        reconciliation = vast_manage.run_reconcile(
+            self.config, state_file=self.state_file, runner=cli
+        )
+        self.assertEqual(reconciliation["resolution"], "recorded_instance_present")
+        result = vast_manage.run_destroy(
+            self.config, 771122, acknowledge_data_loss=True,
+            state_file=self.state_file, runner=cli,
+        )
+        self.assertTrue(result["destroyed"])
+        self.assertEqual(sum(call[1:3] == ["destroy", "instance"] for call in cli.calls), 2)
+
+    def test_state_lock_rejects_concurrent_lifecycle_operation(self) -> None:
+        first_path = vast_manage._validated_state_path(self.state_file)
+        second_path = Path(self.temporary_directory.name) / "other" / "state.json"
+        with vast_manage._state_lock(first_path):
+            with self.assertRaisesRegex(vast_manage.PlanError, "another lifecycle operation"):
+                with vast_manage._state_lock(second_path):
+                    self.fail("second lifecycle lock must not be acquired")
+
+    def test_state_paths_reject_shared_writable_parent_and_permissive_file(self) -> None:
+        shared = Path(self.temporary_directory.name) / "shared"
+        shared.mkdir()
+        shared.chmod(0o777)
+        with self.assertRaisesRegex(vast_manage.PlanError, "group/world-writable"):
+            vast_manage._validated_state_path(shared / "state.json")
+
+        private = Path(self.temporary_directory.name) / "private-existing"
+        private.mkdir(mode=0o700)
+        state_path = private / "state.json"
+        state_path.write_text("{}", encoding="utf-8")
+        state_path.chmod(0o644)
+        with self.assertRaisesRegex(vast_manage.PlanError, "mode 0600"):
+            vast_manage._validated_state_path(state_path)
+
+    def test_default_state_works_when_dot_local_is_world_writable(self) -> None:
+        # Teammates' ~/.local is not guaranteed private (here it was 0777), so the
+        # default state must live in a directory the tool creates itself under $HOME.
+        home = Path(self.temporary_directory.name) / "home"
+        home.mkdir(mode=0o750)
+        (home / ".local" / "state").mkdir(parents=True)
+        (home / ".local").chmod(0o777)
+        for default in (REAL_DEFAULT_STATE, REAL_DEFAULT_LOCK_PATH):
+            relocated = home / default.relative_to(Path.home())
+            vast_manage._validated_state_path(relocated)
+            self.assertEqual(stat.S_IMODE(relocated.parent.stat().st_mode), 0o700)
+
+    def test_state_file_inside_git_worktree_is_rejected(self) -> None:
+        with self.assertRaisesRegex(vast_manage.PlanError, "outside every Git worktree"):
+            vast_manage._validated_state_path(ROOT / "private-state.json")
+
+    # --- post-create cost visibility and failure messaging ---
+
+    T0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+
+    def ready_state(self, **extra: object) -> dict[str, object]:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="ready")
+        state["instance_id"] = 771122
+        state.update(extra)
+        vast_manage._write_state(self.state_file, state)
+        return state
+
+    def test_create_records_created_at_and_runtime_deadline(self) -> None:
+        self.create(
+            self.config, 912345, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0,
+        )
+        state = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(state["created_at"], self.T0.isoformat())
+        self.assertEqual(state["runtime_deadline"], (self.T0 + timedelta(hours=12)).isoformat())
+
+    def test_status_reports_elapsed_spend_and_no_warning_within_limits(self) -> None:
+        self.ready_state(created_at=self.T0.isoformat(),
+                         runtime_deadline=(self.T0 + timedelta(hours=12)).isoformat())
+        result = vast_manage.run_status(
+            self.config, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0 + timedelta(hours=6),
+        )
+        cost = result["cost_visibility"]
+        self.assertEqual(cost["elapsed_hours"], 6.0)
+        self.assertEqual(cost["estimated_spend_usd"], 7.5)
+        self.assertIsNone(cost["warning"])
+
+    def test_status_warns_after_deadline_and_after_total_estimate(self) -> None:
+        self.ready_state(created_at=self.T0.isoformat(),
+                         runtime_deadline=(self.T0 + timedelta(hours=12)).isoformat())
+        late = vast_manage.run_status(
+            self.config, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0 + timedelta(hours=13),
+        )
+        self.assertIn("runtime deadline", late["cost_visibility"]["warning"])
+        over = vast_manage.run_status(
+            self.config, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0 + timedelta(hours=41),
+        )
+        self.assertIn("max_total_usd", over["cost_visibility"]["warning"])
+
+    def test_status_loads_old_state_without_timestamps(self) -> None:
+        self.ready_state()
+        result = vast_manage.run_status(
+            self.config, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0,
+        )
+        self.assertIsNone(result["cost_visibility"]["elapsed_hours"])
+        self.assertIsNone(result["cost_visibility"]["estimated_spend_usd"])
+
+    def test_start_sets_fresh_deadline_and_reports_cost(self) -> None:
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stopped")
+        state["instance_id"] = 771122
+        state["created_at"] = self.T0.isoformat()
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli()
+        cli.last_inventory = [valid_instance(actual_status="stopped")]
+        now = self.T0 + timedelta(hours=2)
+        result = vast_manage.run_start(
+            self.config, acknowledge_manual_runtime=True,
+            confirm_remaining_budget_reviewed=True,
+            state_file=self.state_file, runner=cli, clock=lambda: now,
+        )
+        saved = json.loads(self.state_file.read_text(encoding="utf-8"))
+        self.assertEqual(saved["runtime_deadline"], (now + timedelta(hours=12)).isoformat())
+        self.assertEqual(result["cost_visibility"]["elapsed_hours"], 2.0)
+
+    def test_start_accepts_the_exited_status_vast_reports_for_a_stopped_vm(self) -> None:
+        # A stopped Vast VM reports actual_status "exited"; that left start refusing and
+        # the stop recorded as stop_requested, which then blocked start as unresolved.
+        state = vast_manage._state_for_create(self.config, valid_offer(), status="stop_requested")
+        state["instance_id"] = 771122
+        state["created_at"] = self.T0.isoformat()
+        vast_manage._write_state(self.state_file, state)
+        cli = FakeVastCli(inventories=[[valid_instance(771122, actual_status="exited")]],
+                          detail_statuses={771122: ["exited", "exited"]})
+        reconciled = vast_manage.run_reconcile(self.config, state_file=self.state_file, runner=cli)
+        self.assertEqual(json.loads(self.state_file.read_text(encoding="utf-8"))["status"], "stopped", reconciled)
+        result = vast_manage.run_start(
+            self.config, acknowledge_manual_runtime=True,
+            confirm_remaining_budget_reviewed=True,
+            state_file=self.state_file, runner=cli, clock=lambda: self.T0,
+        )
+        self.assertIn(771122, cli.started_instances)
+        self.assertEqual(result["instance_id"], 771122)
+
+    def test_readiness_failures_say_instance_may_still_be_billing(self) -> None:
+        cli = FakeVastCli(detail_statuses={771122: ["exited"]})
+        with self.assertRaises(vast_manage.PlanError) as error:
+            self.create(self.config, 912345, state_file=self.state_file, runner=cli)
+        message = str(error.exception)
+        self.assertIn("may still be billing", message)
+        self.assertIn("manage.py stop", message)
+        self.assertIn("manage.py destroy", message)
+
+    def test_transient_show_instance_error_is_retried(self) -> None:
+        cli = FakeVastCli()
+        failures = [2]
+
+        def runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[1:3] == ["show", "instance"] and failures[0]:
+                failures[0] -= 1
+                return subprocess.CompletedProcess(command, 1, "", "flaky")
+            return cli(command, **kwargs)
+
+        sleeps: list[float] = []
+        result = self.create(
+            self.config, 912345, state_file=self.state_file, runner=runner,
+            sleeper=sleeps.append,
+        )
+        self.assertEqual(result["action"], "created")
+        self.assertEqual(len(sleeps), 2)
+
+    def test_persistent_show_instance_error_gives_up_after_three_with_billing_warning(self) -> None:
+        cli = FakeVastCli()
+        attempts = [0]
+
+        def runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[1:3] == ["show", "instance"]:
+                attempts[0] += 1
+                return subprocess.CompletedProcess(command, 1, "", "down")
+            return cli(command, **kwargs)
+
+        with self.assertRaisesRegex(vast_manage.PlanError, "may still be billing"):
+            self.create(
+                self.config, 912345, state_file=self.state_file, runner=runner,
+                sleeper=lambda seconds: None,
+            )
+        self.assertEqual(attempts[0], 3)
+        self.assertEqual(json.loads(self.state_file.read_text())["instance_id"], 771122)
+
+    def test_keyboard_interrupt_while_polling_saves_state_and_warns(self) -> None:
+        cli = FakeVastCli()
+
+        def runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[1:3] == ["show", "instance"]:
+                raise KeyboardInterrupt
+            return cli(command, **kwargs)
+
+        stderr = io.StringIO()
+        with redirect_stderr(stderr), self.assertRaises(KeyboardInterrupt):
+            self.create(self.config, 912345, state_file=self.state_file, runner=runner)
+        self.assertIn("771122", stderr.getvalue())
+        self.assertIn("may still be billing", stderr.getvalue())
+        self.assertEqual(json.loads(self.state_file.read_text())["instance_id"], 771122)
+
+    def test_state_write_failure_after_create_names_instance_and_label(self) -> None:
+        original = vast_manage._write_state
+
+        def failing(path: Path, state: dict[str, object]) -> None:
+            if state.get("instance_id") == 771122:
+                raise vast_manage.PlanError("private lifecycle state could not be written atomically")
+            original(path, state)
+
+        vast_manage._write_state = failing
+        self.addCleanup(setattr, vast_manage, "_write_state", original)
+        with self.assertRaises(vast_manage.PlanError) as error:
+            self.create(self.config, 912345, state_file=self.state_file, runner=FakeVastCli())
+        self.assertIn("771122", str(error.exception))
+        self.assertIn("abacus-gpu", str(error.exception))
+
+    def test_interrupt_at_create_call_leaves_creating_state_on_disk(self) -> None:
+        cli = FakeVastCli()
+
+        def runner(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            if command[1:3] == ["create", "instance"]:
+                raise KeyboardInterrupt
+            return cli(command, **kwargs)
+
+        with self.assertRaises(KeyboardInterrupt):
+            self.create(self.config, 912345, state_file=self.state_file, runner=runner)
+        self.assertEqual(json.loads(self.state_file.read_text())["status"], "creating")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,387 @@
+#!/usr/bin/env bash
+# Operator helpers for the Vast GPU VM, run on the operator's computer.
+set -euo pipefail
+
+readonly SESSION_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly REPO_ROOT="$(cd "$SESSION_DIR/../.." && pwd)"
+readonly OPERATOR_LOCK="$REPO_ROOT/infra/vast/requirements-operator.lock"
+readonly CONFIG="${ABACUS_VAST_CONFIG:-$REPO_ROOT/infra/vast/instance.json}"
+readonly OPERATOR="${ABACUS_VAST_OPERATOR:-abacus}"
+readonly SAFE_ACCOUNT='^[a-z_][a-z0-9_-]{0,31}$'
+readonly FULL_SHA='^([0-9a-f]{40}|[0-9a-f]{64})$'
+readonly OUTPUTS_DIR="${ABACUS_VAST_OUTPUTS:-$REPO_ROOT/vast-outputs}"
+readonly STATE_FILE="$HOME/.abacus/vast/vast-instance.json"
+readonly SSH_ATTEMPTS="${ABACUS_VAST_SSH_ATTEMPTS:-60}"
+readonly SSH_INTERVAL="${ABACUS_VAST_SSH_INTERVAL:-5}"
+readonly ORIGIN_URL="https://github.com/jsogarro/abacus.git"
+readonly STAGE_REF="refs/abacus-vast/stage"
+readonly SAFE_RUN_NAME='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
+# Prints "<regular files> <total bytes>" for a directory; runs here and on the VM.
+readonly SUMMARY_PY='import os,sys
+n=b=0
+for r,_,fs in os.walk(sys.argv[-1]):
+    for f in fs:
+        p=os.path.join(r,f)
+        if os.path.isfile(p) and not os.path.islink(p):
+            n+=1; b+=os.path.getsize(p)
+print(n,b)'
+
+YES=0
+HOST=""
+PORT=""
+INSTANCE_ID=""
+OFFER_ID=""
+WORK_DIR=""
+SSH_OPTS=(-o StrictHostKeyChecking=accept-new -o BatchMode=yes -o ConnectTimeout=10)
+if [[ -n "${ABACUS_VAST_SSH_KEY:-}" ]]; then SSH_OPTS+=(-i "$ABACUS_VAST_SSH_KEY"); fi
+
+usage() {
+    cat >&2 <<'EOF'
+Usage: scripts/vast/session.sh install
+       scripts/vast/session.sh up [--offer-id ID] [--yes]
+       scripts/vast/session.sh down [--destroy] [--run NAME | --no-outputs] [--yes]
+       scripts/vast/session.sh costs
+
+  install   Install the pinned Vast CLI into a private virtualenv
+            (default .venv-vast/; override with ABACUS_VAST_VENV) from the
+            hash-locked infra/vast/requirements-operator.lock, then print the
+            VASTAI_BIN export for manage.py.
+  up        Rent (or restart) your VM, prepare the host, stage the exact
+            source_sha from infra/vast/instance.json, and run setup and
+            preflight. Prints the offer, hourly price and your configured caps
+            first and asks to continue; --yes skips only that question.
+  down      Stop the VM (disk kept, storage still billed). --run NAME first
+            copies ~/abacus/outputs/NAME from the VM to vast-outputs/NAME and
+            checks file count and size. --destroy deletes the VM instead and
+            needs --run NAME or --no-outputs (nothing worth keeping).
+  costs     Show the instance, status, hours, estimated spend, your caps and
+            the budget left under max_total_usd.
+
+Environment: ABACUS_VAST_CONFIG (default infra/vast/instance.json),
+ABACUS_VAST_OPERATOR (VM account, default abacus), ABACUS_VAST_OUTPUTS
+(default vast-outputs/), ABACUS_VAST_SSH_KEY (identity file; otherwise your
+ssh-agent), VASTAI_BIN.
+EOF
+}
+
+die() {
+    printf 'error: %s\n' "$1" >&2
+    exit 1
+}
+
+pinned_version() {
+    sed -n 's/^PINNED_CLI_VERSION = "\(.*\)"$/\1/p' "$SESSION_DIR/manage.py"
+}
+
+install_cli() {
+    local python="${ABACUS_VAST_PYTHON:-python3.12}"
+    local venv="${ABACUS_VAST_VENV:-$REPO_ROOT/.venv-vast}"
+    local expected actual
+    expected="$(pinned_version)"
+    command -v "$python" >/dev/null 2>&1 || {
+        printf 'error: %s is required; set ABACUS_VAST_PYTHON to a Python 3.12 interpreter\n' "$python" >&2
+        return 1
+    }
+    "$python" -m venv "$venv"
+    "$venv/bin/python" -m pip install --quiet --disable-pip-version-check --require-hashes --only-binary=:all: -r "$OPERATOR_LOCK"
+    actual="$("$venv/bin/vastai" --version)"
+    if [[ "$actual" != "$expected" ]]; then
+        printf 'error: expected vastai %s, installed %s\n' "$expected" "$actual" >&2
+        return 1
+    fi
+    printf 'Installed vastai %s. Add this to your shell, then run "$VASTAI_BIN" set api-key once:\n' "$actual"
+    printf 'export VASTAI_BIN="%s/bin/vastai"\n' "$venv"
+}
+
+cleanup() {
+    if [[ -n "$WORK_DIR" ]]; then rm -rf "$WORK_DIR"; fi
+    git -C "$REPO_ROOT" update-ref -d "$STAGE_REF" >/dev/null 2>&1 || true
+}
+
+manage() {
+    local command="$1"
+    shift
+    if [[ -n "${ABACUS_VAST_MANAGE:-}" ]]; then
+        "$ABACUS_VAST_MANAGE" "$command" --config "$CONFIG" "$@"
+    else
+        python3 "$SESSION_DIR/manage.py" "$command" --config "$CONFIG" "$@"
+    fi
+}
+
+# jget a.b.c < json  ->  the value, or nothing when absent or null.
+jget() {
+    python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+for k in sys.argv[1].split("."):
+    d = d.get(k) if isinstance(d, dict) else None
+print("" if d is None else d)' "$1"
+}
+
+state_field() {
+    [[ -f "$STATE_FILE" ]] || return 0
+    jget "$1" < "$STATE_FILE"
+}
+
+confirm() {
+    local reply=""
+    if [[ "$YES" == 1 ]]; then return 0; fi
+    printf '%s [y/N] ' "$1" >&2
+    read -r reply || true
+    [[ "$reply" == y || "$reply" == Y || "$reply" == yes ]]
+}
+
+print_caps() {
+    printf 'Caps (instance.json): $%s/h, $%s total, %s h max runtime.\n' \
+        "$(jget rental.max_hourly_usd < "$CONFIG")" "$(jget rental.max_total_usd < "$CONFIG")" \
+        "$(jget rental.max_runtime_hours < "$CONFIG")"
+    printf 'They are pre-action checks: nothing stops the VM for you, and a stopped VM still bills for its disk.\n'
+}
+
+# Summary of `manage.py status` against the configured caps.
+print_costs() {
+    local status_json
+    status_json="$(manage status)" || return 1
+    python3 -c '
+import json, sys
+s = json.loads(sys.argv[1])
+c = json.load(open(sys.argv[2]))["rental"]
+v = s.get("cost_visibility") or {}
+spend = v.get("estimated_spend_usd")
+hours = v.get("elapsed_hours")
+rate = s.get("listed_hourly_usd")
+total = c["max_total_usd"]
+money = lambda x: "unknown" if x is None else "$%.2f" % x
+print("Instance:           %s (%s)" % (s.get("instance_id"), s.get("actual_status")))
+print("Hours since create: %s" % ("unknown" if hours is None else "%.2f" % hours))
+print("Hourly rate:        %s/h" % money(rate))
+print("Estimated spend:    %s (an overestimate after a stop: stopped time counts)" % money(spend))
+print("Caps:               $%.2f/h, %s total, %s h max runtime" % (c["max_hourly_usd"], money(total), c["max_runtime_hours"]))
+print("Budget remaining:   %s under max_total_usd" % money(None if spend is None else total - spend))
+if v.get("warning"):
+    print("WARNING: %s" % v["warning"])
+print("Reminder: a stopped box still bills for storage until destroyed; nothing stops it automatically.")
+' "$status_json" "$CONFIG"
+}
+
+resolve_ssh() {
+    local url hostport
+    url="$("${VASTAI_BIN:-vastai}" ssh-url "$1" | head -n 1)" || die "vastai ssh-url failed for instance $1"
+    hostport="$(printf '%s' "$url" | sed -n 's#^ssh://[^@]*@\([A-Za-z0-9.-]*:[0-9]*\).*#\1#p')"
+    [[ -n "$hostport" ]] || die "could not read host and port from: $url"
+    HOST="${hostport%:*}"
+    PORT="${hostport##*:}"
+}
+
+ssh_as() {
+    local who="$1"
+    shift
+    ssh "${SSH_OPTS[@]}" -p "$PORT" "$who@$HOST" "$@"
+}
+
+wait_for_ssh() {
+    local attempt=1
+    while (( attempt <= SSH_ATTEMPTS )); do
+        if ssh "${SSH_OPTS[@]}" -p "$PORT" "root@$HOST" true >/dev/null 2>&1 < /dev/null; then return 0; fi
+        sleep "$SSH_INTERVAL"
+        attempt=$((attempt + 1))
+    done
+    die "SSH to root@$HOST:$PORT never came up. If your key has a passphrase, run ssh-add first."
+}
+
+rent_new() {
+    local plan line id gpu vcpus hourly total created
+    plan="$(manage plan)" || die "manage.py plan failed"
+    line="$(python3 -c '
+import json, sys
+want = sys.argv[2]
+for o in json.loads(sys.argv[1])["offers"]:
+    ok = str(o["offer_id"]) == want if want else o["active_period_estimate_within_caps"]
+    if ok:
+        print("\t".join(str(x) for x in (
+            o["offer_id"], "%s x%s" % (o["gpu"]["name"], o["gpu"]["count"]),
+            o["host_capacity"]["effective_vcpus"],
+            o["rates"]["total_offer_usd_per_hour_for_requested_storage"],
+            o["cost_projection"]["active_period_total_usd_at_max_runtime"])))
+        break' "$plan" "$OFFER_ID")"
+    [[ -n "$line" ]] || die "no offer${OFFER_ID:+ $OFFER_ID} inside your caps in the plan; nothing was rented"
+    IFS=$'\t' read -r id gpu vcpus hourly total <<< "$line"
+    printf 'Offer %s: %s, %s vCPUs, $%s/h, about $%s for a full max-runtime session.\n' "$id" "$gpu" "$vcpus" "$hourly" "$total"
+    print_caps
+    confirm "Rent offer $id now?" || die "aborted; nothing was rented"
+    created="$(manage create --offer-id "$id" --acknowledge-manual-runtime)" \
+        || die "manage.py create failed; if the result is uncertain run manage.py reconcile"
+    INSTANCE_ID="$(printf '%s' "$created" | jget instance_id)"
+    [[ -n "$INSTANCE_ID" ]] || die "create returned no instance id; run manage.py reconcile"
+}
+
+resume_existing() {
+    local state_status="$1" status_json actual
+    case "$state_status" in
+        stop_requested)
+            manage reconcile >/dev/null || die "reconcile failed" ;;
+        start_requested|start_uncertain|stop_uncertain|destroy_requested|destroy_uncertain|create_uncertain|creating)
+            die "a lifecycle outcome is unresolved ($state_status); review it, then run manage.py reconcile" ;;
+    esac
+    status_json="$(manage status)" || die "manage.py status failed"
+    actual="$(printf '%s' "$status_json" | jget actual_status)"
+    case "$actual" in
+        running)
+            printf 'Instance %s is already running; reusing it.\n' "$INSTANCE_ID" ;;
+        stopped)
+            printf 'Instance %s is stopped. Starting it bills $%s/h again; spend so far is about $%s.\n' \
+                "$INSTANCE_ID" "$(printf '%s' "$status_json" | jget listed_hourly_usd)" \
+                "$(printf '%s' "$status_json" | jget cost_visibility.estimated_spend_usd)"
+            print_caps
+            confirm "Start instance $INSTANCE_ID now?" || die "aborted; the instance stays stopped"
+            manage start --acknowledge-manual-runtime --confirm-remaining-budget-reviewed >/dev/null \
+                || die "manage.py start failed; see above" ;;
+        *)
+            die "instance $INSTANCE_ID is $actual; wait, or inspect it with manage.py status/reconcile" ;;
+    esac
+}
+
+# Send the exact source_sha as a git bundle (no GitHub credentials reach the VM).
+stage_source() {
+    local sha="$1"
+    WORK_DIR="$(mktemp -d)"
+    git -C "$REPO_ROOT" update-ref "$STAGE_REF" "$sha"
+    git -C "$REPO_ROOT" bundle create "$WORK_DIR/abacus-src.bundle" "$STAGE_REF" >/dev/null 2>&1 \
+        || die "could not bundle $sha"
+    install -m 600 "$CONFIG" "$WORK_DIR/abacus-instance.json"
+    scp "${SSH_OPTS[@]}" -P "$PORT" "$WORK_DIR/abacus-src.bundle" "$WORK_DIR/abacus-instance.json" "$OPERATOR@$HOST:" >/dev/null \
+        || die "scp to $OPERATOR@$HOST failed"
+    ssh_as "$OPERATOR" bash -s -- "$sha" "$ORIGIN_URL" <<'REMOTE' || die "staging the source on the VM failed"
+set -euo pipefail
+sha=$1
+origin=$2
+src=$HOME/abacus-src
+trap 'rm -f "$HOME/abacus-src.bundle" "$HOME/abacus-instance.json"' EXIT
+[ -d "$src/.git" ] || git init -q "$src"
+git -C "$src" fetch -q "$HOME/abacus-src.bundle" '+refs/abacus-vast/stage:refs/abacus-vast/stage'
+git -C "$src" checkout -q -f --detach "$sha"
+git -C "$src" remote remove origin 2>/dev/null || true
+git -C "$src" remote add origin "$origin"
+mkdir -p "$src/infra/vast"
+install -m 600 "$HOME/abacus-instance.json" "$src/infra/vast/instance.json"
+REMOTE
+}
+
+up() {
+    local sha state_status
+    while (( $# )); do
+        case "$1" in
+            --yes) YES=1 ;;
+            --offer-id)
+                [[ "${2:-}" =~ ^[0-9]+$ ]] || die "--offer-id needs a number"
+                OFFER_ID="$2"
+                shift ;;
+            *) usage; exit 2 ;;
+        esac
+        shift
+    done
+    [[ -f "$CONFIG" ]] || die "missing $CONFIG; copy infra/vast/instance.example.json and fill it in"
+    [[ "$OPERATOR" =~ $SAFE_ACCOUNT && "$OPERATOR" != root ]] || die "ABACUS_VAST_OPERATOR must be a lowercase non-root account name"
+    sha="$(jget source_sha < "$CONFIG")"
+    [[ "$sha" =~ $FULL_SHA ]] || die "source_sha in $CONFIG must be a full lowercase commit hash"
+    git -C "$REPO_ROOT" cat-file -e "$sha^{commit}" 2>/dev/null \
+        || die "this checkout does not have source_sha $sha; fetch it (or fix source_sha) before renting"
+    state_status="$(state_field status)"
+    INSTANCE_ID="$(state_field instance_id)"
+    if [[ -z "$state_status" || "$state_status" == destroyed ]]; then
+        rent_new
+    elif [[ -z "$INSTANCE_ID" ]]; then
+        die "a create is unresolved ($state_status) with no instance id; run manage.py reconcile first"
+    else
+        resume_existing "$state_status"
+    fi
+    resolve_ssh "$INSTANCE_ID"
+    wait_for_ssh
+    ssh_as root "bash -s -- --operator $OPERATOR" < "$SESSION_DIR/host_prep.sh" || die "host_prep.sh failed"
+    stage_source "$sha"
+    ssh_as "$OPERATOR" bash -s <<'REMOTE' || die "setup or preflight failed on the VM"
+set -euo pipefail
+cd "$HOME/abacus-src"
+bash scripts/vast/setup.sh --root "$HOME/abacus"
+bash scripts/vast/preflight.sh --root "$HOME/abacus"
+REMOTE
+    cat <<EOF
+
+Box is ready: instance $INSTANCE_ID at $HOST:$PORT.
+SSH:      ssh -p $PORT $OPERATOR@$HOST
+Notebook: on the VM run  python3 scripts/vast/serve_notebook.py --root "\$HOME/abacus" --port 8888
+Tunnel (on your computer, second terminal):
+          ssh -p $PORT -N -L 127.0.0.1:8888:127.0.0.1:8888 $OPERATOR@$HOST
+Then point VS Code at the tokenized http://127.0.0.1:8888/ URL the VM prints.
+When done: scripts/vast/session.sh down --run <name>
+EOF
+}
+
+fetch_outputs() {
+    local run="$1" remote local_summary actual
+    [[ ! -e "$OUTPUTS_DIR/$run" ]] || die "$OUTPUTS_DIR/$run already exists; move it or pick another --run"
+    actual="$(manage status | jget actual_status)" || die "manage.py status failed"
+    [[ "$actual" == running ]] || die "the instance is $actual, so its outputs cannot be copied; run 'session.sh up' first"
+    resolve_ssh "$INSTANCE_ID"
+    wait_for_ssh
+    remote="$(ssh_as "$OPERATOR" 'python3 - "$HOME/abacus/outputs/'"$run"'"' <<< "$SUMMARY_PY")" \
+        || die "could not inspect outputs/$run on the VM"
+    [[ "${remote%% *}" != 0 ]] || die "outputs/$run on the VM has no files; nothing was copied or stopped"
+    mkdir -p "$OUTPUTS_DIR"
+    scp -r "${SSH_OPTS[@]}" -P "$PORT" "$OPERATOR@$HOST:abacus/outputs/$run" "$OUTPUTS_DIR/" >/dev/null \
+        || die "copying outputs/$run failed; the VM was left as it is"
+    local_summary="$(python3 -c "$SUMMARY_PY" "$OUTPUTS_DIR/$run")"
+    if [[ "$local_summary" != "$remote" ]]; then
+        rm -rf "${OUTPUTS_DIR:?}/$run"
+        die "copy mismatch for $run (VM: $remote files/bytes, local: $local_summary); nothing was stopped or destroyed"
+    fi
+    printf 'Copied %s to %s: %s files, %s bytes, verified against the VM.\n' \
+        "$run" "$OUTPUTS_DIR/$run" "${remote%% *}" "${remote##* }"
+}
+
+down() {
+    local destroy=0 run="" nothing=0
+    while (( $# )); do
+        case "$1" in
+            --yes) YES=1 ;;
+            --destroy) destroy=1 ;;
+            --no-outputs) nothing=1 ;;
+            --run)
+                [[ -n "${2:-}" ]] || die "--run needs a name"
+                run="$2"
+                shift ;;
+            *) usage; exit 2 ;;
+        esac
+        shift
+    done
+    [[ -z "$run" || "$run" =~ $SAFE_RUN_NAME ]] || die "--run name must match $SAFE_RUN_NAME"
+    [[ -z "$run" || "$nothing" == 0 ]] || die "use either --run NAME or --no-outputs, not both"
+    if (( destroy )) && [[ -z "$run" && "$nothing" == 0 ]]; then
+        die "--destroy deletes the VM's disk; pass --run NAME to keep a run, or --no-outputs if there is nothing to keep"
+    fi
+    INSTANCE_ID="$(state_field instance_id)"
+    [[ -n "$INSTANCE_ID" ]] || die "no recorded instance in $STATE_FILE"
+    if [[ -n "$run" ]]; then fetch_outputs "$run"; fi
+    if (( destroy )); then
+        print_costs || true
+        confirm "Destroy instance $INSTANCE_ID and everything on its disk?" || die "aborted; nothing was destroyed"
+        manage destroy --instance-id "$INSTANCE_ID" --ack-data-loss >/dev/null || die "manage.py destroy failed; see above"
+        printf 'Instance %s destroyed; billing ended.\n' "$INSTANCE_ID"
+        return 0
+    fi
+    manage stop >/dev/null || true
+    if [[ "$(state_field status)" != stopped ]]; then
+        manage reconcile >/dev/null || die "could not confirm the stop; check the Vast console for instance $INSTANCE_ID"
+    fi
+    print_costs
+}
+
+trap cleanup EXIT
+
+case "${1:-}" in
+    install) install_cli ;;
+    up) shift; up "$@" ;;
+    down) shift; down "$@" ;;
+    costs) print_costs ;;
+    *) usage; exit 2 ;;
+esac

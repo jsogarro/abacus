@@ -15,6 +15,9 @@
 !/scripts/run_required_suite.py
 !/scripts/code_map.py
 !/scripts/pre_push_check.py
+!/scripts/vast/
+!/scripts/vast/*.py
+!/scripts/vast/*.sh
 
 # AI coding agent instructions: AGENTS.md is canonical, these point to it.
 !/.cursor/
@@ -76,6 +79,14 @@
 !/config/edgar_sources.json
 !/config/macro_data_contract.json
 !/config/feature_policy.json
+!/infra/
+!/infra/vast/
+!/infra/vast/instance.example.json
+!/infra/vast/team.example.json
+!/infra/vast/requirements-gpu.in
+!/infra/vast/requirements-gpu.lock
+!/infra/vast/requirements-operator.in
+!/infra/vast/requirements-operator.lock
 !/resources/
 !/resources/evidence/
 !/resources/evidence/combined.excerpt.md
@@ -98,6 +109,7 @@
 !/docs/module-reference.md
 !/docs/data-contracts.md
 !/docs/development.md
+!/docs/vast.md
 !/docs/technical-specification.md
 
 # Shared test suite.
