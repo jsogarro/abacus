@@ -4951,8 +4951,9 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # a result, and real K > 1 stays blocked by D-063.
 # 
 # `ABACUS_6A_DEVICE` (default `cpu`) may be `cuda`: each forked worker then fits on the GPU, with cuBLAS, TF32 and cuDNN
-# set for deterministic refits and the parent never initialising CUDA. It raises if CUDA is unavailable, and
-# unless every fit ran on the GPU and recorded positive device memory. A CPU run and a CUDA run are compared, not equated (D-080).
+# set for deterministic refits and the parent not meant to initialise CUDA. It raises if CUDA is unavailable, and
+# unless every fit ran on the GPU, in one device class, and recorded positive device memory. A CPU run and a CUDA run are compared within a stated tolerance, not equated (D-080, DU-007).
+# `timing.json` records the device class and `gpu_hours`, the stage's wall clock for one GPU; `fit_hours` sums the fits' own seconds and counts workers that share a GPU once each.
 
 # In[ ]:
 
@@ -5053,8 +5054,8 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         "fits_wall_s": round(t6a_clock["fits"] - t6a_clock["frames"], 1),
         "fit_s_mean": round(float(np.mean(t6a_fit_seconds)), 2),
         "fit_s_max": round(float(np.max(t6a_fit_seconds)), 2),
-        "fit_cpu_hours": round(budget_hours(1, float(np.sum(t6a_fit_seconds))), 2),
-        **device_timing(t6a_full, T6A_DEVICE),                        # raises unless every fit ran on the device, with GPU memory used
+        "fit_hours": round(budget_hours(1, float(np.sum(t6a_fit_seconds))), 2),
+        **device_timing(t6a_full, T6A_DEVICE, wall_seconds=t6a_clock["fits"] - t6a_clock["frames"]),   # raises unless every fit ran on the device
         "test_exclusions": sum(len(r.test_exclusions) for r in t6a_full if (r.spec.case, r.spec.seed) == (CASES[0], SEEDS[0])),
         "rank_deficient": [{"horizon": h, "fold_id": fold_id, "arm": arm}
                            for h, fold_id, arm in sorted({(r.spec.horizon, r.spec.fold_id, r.spec.arm) for r in t6a_deficient})],

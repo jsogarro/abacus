@@ -522,14 +522,16 @@ class JointExecutionCellsTest(unittest.TestCase):
             return SimpleNamespace()
 
         def run(specs, inputs_for, *, on_result=None, workers=1, device="cpu"):
-            seen.specs, seen.device = tuple(specs), device
+            seen.specs, seen.device, seen.cublas = tuple(specs), device, os.environ.get("CUBLAS_WORKSPACE_CONFIG")
             keys = list(dict.fromkeys((s.horizon, s.fold_id, s.arm) for s in specs))
             seen.keys = keys
             for key in keys:
                 inputs_for(key)
             head_report = SimpleNamespace(rank=report[0], n_parameters=report[1])
-            return tuple(SimpleNamespace(spec=s, wall_seconds=1.0, losses=(0.5,), forecasts=(SimpleNamespace(value=1.0),) * 2,
-                                         test_exclusions=exclusions, head_report=head_report, device=device, peak_device_bytes=0) for s in specs)
+            return tuple(SimpleNamespace(spec=s, wall_seconds=3600.0, losses=(0.5,), forecasts=(SimpleNamespace(value=1.0),) * 2,
+                                         test_exclusions=exclusions, head_report=head_report, device=device,
+                                         peak_device_bytes=int(device == "cuda"), device_class={"device": device, "torch": "t"})
+                         for s in specs)
 
         def ensemble(results):
             return [SimpleNamespace(case=r.spec.case, value=f.value) for r in results if r.spec.seed == SEEDS[0]
@@ -625,7 +627,9 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertEqual(timing["rank_deficient"], [{"horizon": 6, "fold_id": 0, "arm": "arm1"},
                                                     {"horizon": 12, "fold_id": 0, "arm": "arm1"}])
         self.assertEqual(printed.count("RANK-DEFICIENT joint OLS start:"), len(matrix))
-        self.assertEqual((timing["device"], timing["fit_gpu_hours"]), ("cpu", 0.0))
+        self.assertEqual((timing["device"], timing["gpu_hours"], timing["device_class"]["device"]), ("cpu", 0.0, "cpu"))
+        self.assertIn("fit_hours", timing)
+        self.assertNotIn("fit_cpu_hours", timing)                                # the label was wrong on a CUDA run
         clean = self.drive({"ABACUS_6A_FULL": "1"}, matrix)[3]
         self.assertNotIn("RANK-DEFICIENT", clean)
         self.assertIn('"rank_deficient": []', clean)
@@ -639,9 +643,28 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertEqual(self.drive({"ABACUS_6A_FULL": "1"}, matrix)[0].device, "cpu")
         with self.assertRaisesRegex(ValueError, "device"):
             self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "tpu"}, matrix)
+        self.assertEqual(self.seen.frames, [])                                   # no frame was built first
         with mock.patch("torch.cuda.is_available", return_value=False), \
                 self.assertRaisesRegex(RuntimeError, "CUDA is not available"):
             self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "cuda"}, matrix)
+        self.assertEqual((self.seen.frames, self.seen.specs), ([], None))
+
+    def test_a_cuda_run_fits_on_cuda_inside_the_determinism_settings_and_reports_that_device(self):
+        import json
+        from unittest import mock
+
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        with mock.patch("torch.cuda.is_available", return_value=True):
+            seen, _, _, printed = self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "cuda"}, matrix)
+        timing = json.loads(printed.split("6a.EXE timing: ")[1].splitlines()[0])
+        self.assertEqual(seen.device, "cuda")                                    # run_matrix got the device
+        self.assertEqual(seen.cublas, ":4096:8")                                 # and ran inside cuda_determinism
+        self.assertEqual((timing["device"], timing["device_class"]["device"]), ("cuda", "cuda"))   # device_timing got it too
+        self.assertGreater(timing["fit_hours"], 1.0)                             # the fits' own seconds, summed
+        self.assertEqual(timing["gpu_hours"], 0.0)                               # the rented basis is the stage's wall clock, here ~0
+        self.assertNotIn("fit_cpu_hours", timing)
 
     def test_a_bad_validation_selection_raises_before_any_fit(self):
         from abacus_core.model.run_specs import enumerate_runs

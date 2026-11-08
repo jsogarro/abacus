@@ -4,6 +4,7 @@ The CUDA happy path needs a GPU and runs in ``tests/gpu``; here ``torch.cuda`` i
 tests pin what is refused and what is left untouched, not what a GPU computes.
 """
 import contextlib
+import json
 import os
 import tempfile
 import unittest
@@ -62,6 +63,45 @@ class CpuDefaultTests(unittest.TestCase):
         with mock.patch.object(walkforward, "fit_one", wraps=fit_one) as fit:
             run_matrix([spec(epochs=1)], lambda key: inputs(), device="cpu")
         self.assertEqual(fit.call_args.kwargs["device"], "cpu")
+
+    def test_run_matrix_forwards_a_non_default_device_to_every_fit(self):
+        with mock.patch.object(walkforward, "fit_one", return_value=object()) as fit:
+            run_matrix([spec(epochs=1), spec(seed=1, epochs=1)], lambda key: inputs(), device="cuda")
+        self.assertEqual([call.kwargs["device"] for call in fit.call_args_list], ["cuda", "cuda"])
+
+    def test_map_forked_rejects_an_unknown_device_even_with_one_worker(self):
+        with self.assertRaisesRegex(ValueError, "device"):
+            list(map_forked(lambda x: x, [1], 1, device="tpu"))
+
+    def test_a_cpu_fit_records_its_device_class(self):
+        result = fit_one(spec(epochs=1), inputs())
+        self.assertEqual(result.device_class, {"device": "cpu", "torch": torch.__version__})
+
+
+class DeviceClassTests(unittest.TestCase):
+    def test_a_cuda_class_names_the_gpu_cuda_torch_and_driver(self):
+        with mock.patch.object(torch.cuda, "get_device_name", return_value="RTX 5090"), \
+                mock.patch.object(torch.version, "cuda", "12.8"), \
+                mock.patch.object(walkforward, "_driver_version", return_value="570.86"):
+            self.assertEqual(walkforward.device_class("cuda"), {
+                "device": "cuda", "gpu_name": "RTX 5090", "cuda": "12.8", "torch": torch.__version__, "driver": "570.86"})
+
+    def test_the_driver_comes_from_nvml_and_is_none_when_nvml_is_missing(self):
+        class Nvml:
+            calls = []
+            nvmlInit = staticmethod(lambda: Nvml.calls.append("init"))
+            nvmlSystemGetDriverVersion = staticmethod(lambda: b"570.86")
+            nvmlShutdown = staticmethod(lambda: Nvml.calls.append("shutdown"))
+
+        with mock.patch.object(walkforward.importlib, "import_module", return_value=Nvml):
+            self.assertEqual(walkforward._driver_version(), "570.86")
+        self.assertEqual(Nvml.calls, ["init", "shutdown"])
+        with mock.patch.object(walkforward.importlib, "import_module", side_effect=ImportError):
+            self.assertIsNone(walkforward._driver_version())
+
+    def test_an_unknown_device_has_no_class(self):
+        with self.assertRaisesRegex(ValueError, "device"):
+            walkforward.device_class("tpu")
 
 
 class CudaRefusalTests(unittest.TestCase):
@@ -155,35 +195,103 @@ class CudaDeterminismTests(unittest.TestCase):
 
 
 class DeviceTimingTests(unittest.TestCase):
-    def fits(self, device, peak, wall=1800.0):
+    def fits(self, device, peak, wall=1800.0, **extra):
         base = fit_one(spec(epochs=1), inputs())
-        return [base._replace(device=device, peak_device_bytes=peak, wall_seconds=wall)] * 2
+        cls = {"device": "cpu", "torch": "t"} if device == "cpu" else {
+            "device": "cuda", "gpu_name": "RTX 5090", "cuda": "12.8", "torch": "t", "driver": "570.86"}
+        return [base._replace(device=device, peak_device_bytes=peak, wall_seconds=wall,
+                              device_class=cls | extra)] * 2
 
-    def test_cpu_timing_names_the_device_and_charges_no_gpu_time(self):
-        self.assertEqual(device_timing(self.fits("cpu", 0), "cpu"), {"device": "cpu", "fit_gpu_hours": 0.0})
+    def test_cpu_timing_names_the_device_class_and_charges_no_gpu_time(self):
+        self.assertEqual(device_timing(self.fits("cpu", 0), "cpu", wall_seconds=3600.0),
+                         {"device": "cpu", "device_class": {"device": "cpu", "torch": "t"}, "gpu_hours": 0.0})
 
-    def test_cuda_timing_reports_the_gpu_and_the_peak(self):
-        with mock.patch.object(torch.cuda, "get_device_name", return_value="RTX 5090"):
-            timing = device_timing(self.fits("cuda", 3 * 2**20), "cuda")
-        self.assertEqual(timing, {"device": "cuda", "gpu_name": "RTX 5090", "peak_device_mib_max": 3.0,
-                                  "fit_gpu_hours": 1.0})
+    def test_cuda_gpu_hours_are_the_run_wall_clock_not_the_sum_of_fit_times(self):
+        timing = device_timing(self.fits("cuda", 3 * 2**20), "cuda", wall_seconds=5400.0)   # two 1800 s fits ran together
+        self.assertEqual(timing, {
+            "device": "cuda", "peak_device_mib_max": 3.0, "gpu_hours": 1.5,
+            "device_class": {"device": "cuda", "gpu_name": "RTX 5090", "cuda": "12.8", "torch": "t", "driver": "570.86"}})
 
     def test_a_result_from_another_device_or_without_gpu_memory_is_refused(self):
         with self.assertRaisesRegex(RuntimeError, "ran on 'cpu'"):
-            device_timing(self.fits("cpu", 0), "cuda")
+            device_timing(self.fits("cpu", 0), "cuda", wall_seconds=1.0)
         with self.assertRaisesRegex(RuntimeError, "peak device memory"):
-            device_timing(self.fits("cuda", 0), "cuda")
+            device_timing(self.fits("cuda", 0), "cuda", wall_seconds=1.0)
         with self.assertRaisesRegex(RuntimeError, "ran on 'cuda'"):
-            device_timing(self.fits("cuda", 1), "cpu")
+            device_timing(self.fits("cuda", 1), "cpu", wall_seconds=1.0)
+
+    def test_an_empty_cuda_run_is_refused_and_an_unknown_device_is_a_value_error(self):
+        with self.assertRaisesRegex(RuntimeError, "peak device memory"):
+            device_timing([], "cuda", wall_seconds=1.0)
+        with self.assertRaisesRegex(ValueError, "device"):
+            device_timing([], "tpu", wall_seconds=1.0)
+
+    def test_fits_from_two_device_classes_are_refused(self):
+        mixed = [self.fits("cuda", 1)[0], self.fits("cuda", 1, driver="575.0")[0]]
+        with self.assertRaisesRegex(RuntimeError, "device class"):
+            device_timing(mixed, "cuda", wall_seconds=1.0)
 
 
 class ArtefactDeviceTests(unittest.TestCase):
+    def test_the_device_class_is_recorded_outside_the_config_hash(self):
+        cpu = fit_one(spec(epochs=1), inputs())
+        other = cpu._replace(device_class=cpu.device_class | {"torch": "9.9"})
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
+            first, second = read_fit(self.write(cpu, a)), read_fit(self.write(other, b))
+        self.assertEqual(first.record["device_class"], cpu.device_class)
+        self.assertEqual(second.record["device_class"]["torch"], "9.9")
+        self.assertEqual(first.manifest.config_hash, second.manifest.config_hash)
+
+    def test_one_root_holds_one_device_class(self):
+        cpu = fit_one(spec(epochs=1), inputs())
+        same_class = fit_one(spec(seed=1, epochs=1), inputs())
+        newer_torch = fit_one(spec(seed=2, epochs=1), inputs())._replace(
+            device_class=cpu.device_class | {"torch": "9.9"})
+        on_gpu = fit_one(spec(seed=3, epochs=1), inputs())._replace(
+            device="cuda", peak_device_bytes=1, device_class={"device": "cuda", "gpu_name": "X", "cuda": "12", "torch": "t", "driver": None})
+        with tempfile.TemporaryDirectory() as root:
+            self.write(cpu, root)
+            self.write(same_class, root)
+            for other in (newer_torch, on_gpu):
+                with self.subTest(other=other.device_class), self.assertRaisesRegex(ValueError, "device class"):
+                    self.write(other, root)
+            self.assertFalse((Path(root) / "cpi_only" / "arm1" / "h01" / "fold000" / "seed3").exists())
+
+    def test_a_fit_without_a_device_class_naming_its_device_is_refused(self):
+        for bad in (None, {"device": "cuda", "torch": "t"}):
+            with self.subTest(device_class=bad), tempfile.TemporaryDirectory() as root, \
+                    self.assertRaisesRegex(ValueError, "device class"):
+                self.write(fit_one(spec(epochs=1), inputs())._replace(device_class=bad), root)
+
+    def test_a_fit_written_before_device_joined_the_identity_says_so(self):
+        cpu = fit_one(spec(epochs=1), inputs())
+        with tempfile.TemporaryDirectory() as root:
+            path = self.write(cpu, root)
+            record = json.loads((path / "forecasts.json").read_text())
+            del record["identity"]["device"]
+            (path / "forecasts.json").write_text(json.dumps(record))
+            with self.assertRaisesRegex(ValueError, "missing field `device`.*refit"):
+                read_fit(path)
+
+    def test_a_record_without_a_matching_device_class_is_refused(self):
+        cpu = fit_one(spec(epochs=1), inputs())
+        with tempfile.TemporaryDirectory() as root:
+            path = self.write(cpu, root)
+            good = json.loads((path / "forecasts.json").read_text())
+            for bad in (None, {"device": "cuda"}):
+                with self.subTest(device_class=bad):
+                    record = dict(good)
+                    record.pop("device_class") if bad is None else record.update(device_class=bad)
+                    (path / "forecasts.json").write_text(json.dumps(record))
+                    with self.assertRaisesRegex(ValueError, "device_class"):
+                        read_fit(path)
+
     def write(self, result, root):
         return write_fit(result, Path(root), code_commit="0" * 40, prereg_hash=prereg_digest(Path(__file__).parents[2]))
 
     def test_device_is_part_of_the_run_identity(self):
         cpu = fit_one(spec(epochs=1), inputs())
-        gpu = cpu._replace(device="cuda", peak_device_bytes=1)
+        gpu = cpu._replace(device="cuda", peak_device_bytes=1, device_class={"device": "cuda", "gpu_name": "X", "cuda": "12", "torch": "t", "driver": None})
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
             cpu_fit, gpu_fit = read_fit(self.write(cpu, a)), read_fit(self.write(gpu, b))
         self.assertEqual(cpu_fit.record["identity"]["device"], "cpu")
@@ -194,7 +302,7 @@ class ArtefactDeviceTests(unittest.TestCase):
         cpu = fit_one(spec(epochs=1), inputs())
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
             on_cpu = read_fit(self.write(cpu._replace(wall_seconds=7200.0), a)).manifest.gpu_hours
-            on_gpu = read_fit(self.write(cpu._replace(device="cuda", peak_device_bytes=1, wall_seconds=7200.0), b)).manifest.gpu_hours
+            on_gpu = read_fit(self.write(cpu._replace(device="cuda", peak_device_bytes=1, wall_seconds=7200.0, device_class={"device": "cuda", "gpu_name": "X", "cuda": "12", "torch": "t", "driver": None}), b)).manifest.gpu_hours
         self.assertEqual((on_cpu, on_gpu), (0.0, 2.0))
 
     def test_a_tampered_device_no_longer_reproduces_the_config_hash(self):
@@ -203,7 +311,7 @@ class ArtefactDeviceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             path = self.write(cpu, root)
             record = json.loads((path / "forecasts.json").read_text())
-            record["identity"]["device"] = "cuda"
+            record["identity"]["device"] = record["device_class"]["device"] = "cuda"
             (path / "forecasts.json").write_text(json.dumps(record))
             with self.assertRaisesRegex(ValueError, "config_hash"):
                 read_fit(path)

@@ -8,9 +8,12 @@ written atomically and fsynced, the directory is fsynced after the payload renam
 and again after the manifest, and the manifest goes last, so a directory without one
 is an unfinished fit and is rewritten; a directory with one is never overwritten,
 and a rerun goes to a new root. The manifest's ``config_hash`` covers the spec, the
-digest of the inputs the fit read and the device it ran on (a CPU and a GPU fit are compared, not equated),
-and its ``gpu_hours`` is the wall time of a cuda fit. The GPU's name and driver are not recorded here: the
-manifest has no field outside the hash for them, so the run's ``timing.json`` carries the name. ``forecasts.json`` repeats that identity, and
+digest of the inputs the fit read and the device it ran on. The device class (GPU name, CUDA, torch and driver
+versions) is recorded in ``forecasts.json`` outside every hash, and the first fit written to a root pins it in
+``device_class.json``: a later fit from another class is refused, so one root is one device class (D-080).
+The manifest's ``gpu_hours`` is the fit's own wall time over 3600 for a cuda fit: device-hours of that fit,
+which overstates rented hours when workers share a GPU, so budgeting reads the run-level ``gpu_hours`` in
+``timing.json`` instead. ``forecasts.json`` repeats that identity, and
 ``read_fit`` recomputes ``config_hash`` from it and checks it against the directory, so
 a fit copied into another fit's slot is refused. The payload files carry no hash of their own. Under
 Arm 5 there is no attention or graph embedding (D-061) and ``forecasts.json``
@@ -40,6 +43,7 @@ from abacus_core.run_manifest import config_digest, read_manifest, write_manifes
 MANIFEST = "manifest.json"
 FORECASTS = "forecasts.json"
 OUTPUTS = "outputs.npz"
+DEVICE_CLASS = "device_class.json"
 _CONFIG_IDENTITY = ("case", "arm", "horizon", "fold_id", "inputs_digest", "device")
 
 
@@ -66,6 +70,18 @@ def _config_hash(hyperparameters: Mapping[str, object], identity: Mapping[str, o
     return config_digest(dict(hyperparameters) | {name: identity[name] for name in _CONFIG_IDENTITY})
 
 
+def _claim_root(root: Path, device_class: Mapping[str, str | None]) -> None:
+    """Pin ``root`` to one device class on its first fit and refuse a fit from any other (D-080)."""
+    root.mkdir(parents=True, exist_ok=True)
+    claimed = root / DEVICE_CLASS
+    wanted = json.dumps(device_class, sort_keys=True) + "\n"
+    if not claimed.exists():
+        _write_durable(claimed, wanted.encode("utf-8"))
+    elif claimed.read_text(encoding="utf-8") != wanted:
+        raise ValueError(f"{root} holds fits from another device class ({claimed.read_text(encoding='utf-8').strip()}); "
+                         f"this fit ran on {wanted.strip()}. One registered run is one device class; use a new root")
+
+
 def prereg_digest(project_root: Path) -> str:
     """SHA-256 of the pre-registration as checked out, the ``prereg_hash`` a fit's manifest carries."""
     return hashlib.sha256((project_root / "docs/preregistration.md").read_bytes()).hexdigest()
@@ -90,6 +106,8 @@ def write_fit(
     target = artefact_dir(root, spec)
     if not all(isinstance(e.reason, str) and isinstance(e.detail, str) for e in result.test_exclusions):
         raise ValueError("a test exclusion needs a string reason and detail")
+    if not isinstance(result.device_class, dict) or result.device_class.get("device") != result.device:
+        raise ValueError("a fit needs a device class that names the device it ran on")
     identity = {"case": spec.case, "arm": spec.arm, "horizon": spec.horizon, "fold_id": spec.fold_id,
                 "seed": spec.seed, "inputs_digest": result.inputs_digest, "device": result.device}
     if (target / MANIFEST).exists():
@@ -105,6 +123,7 @@ def write_fit(
         timestamp=datetime.now(UTC),
         gpu_hours=result.wall_seconds / 3600 if result.device == "cuda" else 0.0,
     )
+    _claim_root(root, result.device_class)
     target.mkdir(parents=True, exist_ok=True)
     arrays = {"h0": result.h0.numpy(), "edge_index": result.edge_index.numpy(), "edge_type": result.edge_type.numpy()}
     arrays |= {f"attention_{layer}": a.numpy() for layer, a in enumerate(result.attention)}
@@ -114,6 +133,7 @@ def write_fit(
     _write_durable(target / OUTPUTS, buffer.getvalue())
     record = {
         "identity": identity,
+        "device_class": result.device_class,
         "model_id": result.forecasts[0].model_id if result.forecasts else None,
         "forecasts": [{"origin": f.origin.isoformat(), "target_date": f.target_date.isoformat(), "value": f.value}
                       for f in result.forecasts],
@@ -136,8 +156,17 @@ def read_fit(path: Path) -> PersistedFit:
     manifest = read_manifest(path / MANIFEST)
     record: dict[str, object] = json.loads((path / FORECASTS).read_text(encoding="utf-8"))
     identity = record.get("identity")
-    if not isinstance(identity, dict) or not {*_CONFIG_IDENTITY, "seed"} <= identity.keys():
+    if not isinstance(identity, dict):
         raise ValueError(f"{path}: forecasts.json carries no fit identity")
+    missing = {*_CONFIG_IDENTITY, "seed"} - identity.keys()
+    if missing == {"device"}:
+        raise ValueError(f"{path}: forecasts.json is missing field `device`; the fit was written before the device "
+                         "joined the fit identity (D-080); refit it")
+    if missing:
+        raise ValueError(f"{path}: forecasts.json carries no fit identity (missing {sorted(missing)})")
+    recorded = record.get("device_class")
+    if not isinstance(recorded, dict) or recorded.get("device") != identity["device"]:
+        raise ValueError(f"{path}: forecasts.json is missing a device_class that matches the identity's device; refit it")
     if _config_hash(manifest.hyperparameters, identity) != manifest.config_hash:
         raise ValueError(f"{path}: forecasts.json does not reproduce the manifest's config_hash")
     expected = (identity["case"], identity["arm"], f"h{identity['horizon']:02d}", f"fold{identity['fold_id']:03d}",

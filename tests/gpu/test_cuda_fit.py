@@ -22,21 +22,25 @@ from abacus_core.model.walkforward import cuda_determinism, fit_one, map_forked,
 from test_model_walkforward import bits, inputs, spec  # noqa: E402
 
 CUDA = torch.cuda.is_available()
-# ponytail: 1e-4 x target scale is the plan's guess for the CPU-vs-CUDA bound, to be measured on the first GPU run.
+# DU-007 (docs/DECISIONS.md): with dropout 0 and the same seed and inputs, max |forecast_cpu - forecast_cuda|
+# <= 1e-4 x the target's training scale, per forecast. Declared before any GPU result; a miss is a finding
+# reported to the owner, and this constant is never raised to fit the data.
 CPU_CUDA_BOUND = 1e-4
 
 _WORKER_SCRIPT = """
 import json, sys, torch
 sys.path[:0] = json.loads(sys.argv[2])
-from abacus_core.model.walkforward import cuda_determinism, run_matrix
+from abacus_core.model.walkforward import cuda_determinism, device_timing, run_matrix
 from test_model_walkforward import inputs, spec
 torch.use_deterministic_algorithms(True)
 torch.set_num_threads(1)
 specs = [spec(seed=s, epochs=3) for s in (0, 1, 2)] + [spec(seed=0, fold_id=1, epochs=3)]
 with cuda_determinism("cuda"):
     results = run_matrix(specs, lambda key: inputs(key[0], key[1], arm=key[2]), workers=int(sys.argv[1]), device="cuda")
-print(json.dumps([[r.losses, [f.value for f in r.forecasts], r.h0.view(torch.int32).flatten().tolist(),
-                   r.device, r.peak_device_bytes > 0] for r in results]))
+device_timing(results, "cuda", wall_seconds=1.0)
+print(json.dumps({"fits": [[r.losses, [f.value for f in r.forecasts], r.h0.view(torch.int32).flatten().tolist(),
+                            r.device, r.peak_device_bytes > 0] for r in results],
+                  "parent_initialised_cuda": torch.cuda.is_initialized()}))
 """
 
 
@@ -73,6 +77,31 @@ class CudaFitTests(unittest.TestCase):
         self.assertTrue(all(p.device.type == "cuda" for p in seen[0].parameters()))
         self.assertTrue(all(e.device.type == "cpu" for e in (*result.attention, *result.embeddings)))
         self.assertTrue(all(torch.isfinite(torch.tensor(f.value)) for f in result.forecasts))
+
+    def test_the_device_class_names_this_gpu_cuda_and_torch(self):
+        result = fit_one(spec(epochs=1), inputs(), device="cuda")
+        self.assertEqual(result.device_class["gpu_name"], torch.cuda.get_device_name(0))
+        self.assertEqual((result.device_class["cuda"], result.device_class["torch"]),
+                         (torch.version.cuda, torch.__version__))
+
+    def test_the_peak_is_this_fits_not_an_earlier_allocation(self):        # kills: reset_peak_memory_stats dropped
+        torch.empty(32 * 2**20, dtype=torch.float32, device="cuda")        # 128 MiB, freed at once
+        self.assertLess(fit_one(spec(epochs=1), inputs(), device="cuda").peak_device_bytes, 128 * 2**20)
+
+    def test_a_model_left_on_the_cpu_is_refused(self):                     # kills: parameters-on-GPU check dropped
+        with mock.patch.object(torch.nn.Module, "to", lambda self, *args, **kwargs: self):
+            with self.assertRaisesRegex(RuntimeError, "not on the GPU"):
+                fit_one(spec(epochs=1), inputs(), device="cuda")
+
+    def test_a_fit_that_allocated_no_device_memory_is_refused(self):       # kills: peak > 0 check dropped
+        with mock.patch.object(torch.cuda, "max_memory_allocated", return_value=0):
+            with self.assertRaisesRegex(RuntimeError, "allocated no device memory"):
+                fit_one(spec(epochs=1), inputs(), device="cuda")
+
+    def test_the_clock_waits_for_the_queued_kernels(self):                 # kills: synchronize dropped
+        with mock.patch.object(torch.cuda, "synchronize", wraps=torch.cuda.synchronize) as sync:
+            fit_one(spec(epochs=1), inputs(), device="cuda")
+        sync.assert_called()
 
     def test_reruns_are_bit_identical(self):                          # PR-19.6 on one GPU, driver and torch
         data = inputs()
@@ -115,9 +144,12 @@ class ForkedWorkerTests(unittest.TestCase):
         return json.loads(done.stdout.strip().splitlines()[-1])
 
     def test_two_forked_workers_equal_one_bit_for_bit_and_ran_on_the_gpu(self):
-        serial, parallel = self.run_workers(1), self.run_workers(2)
-        self.assertEqual(serial, parallel)
-        self.assertTrue(all(row[3] == "cuda" and row[4] for row in parallel))
+        serial, parallel = self.run_workers(1)["fits"], self.run_workers(2)
+        self.assertEqual(serial, parallel["fits"])
+        self.assertTrue(all(row[3] == "cuda" and row[4] for row in parallel["fits"]))
+
+    def test_the_parent_of_forked_workers_never_initialises_cuda(self):   # D-080: the NVML check and the fork guard
+        self.assertFalse(self.run_workers(2)["parent_initialised_cuda"])
 
 
 if __name__ == "__main__":

@@ -124,6 +124,13 @@ independently tests `verify-local.sh`'s own orchestration logic (mount flags,
 failure propagation, argument rejection) by substituting a fake `docker`
 script on `PATH`, without needing a real Docker daemon.
 
+`tests/gpu` is a fourth directory that none of the above runs: it exercises the
+CUDA fit path on a real GPU and every test skips without one, so it passes
+trivially on a laptop and in CI. Run it on the GPU box with
+`python -m unittest discover -s tests/gpu`; the Vast preflight is meant to run
+it before any benchmark or registered run and to refuse to start if it fails.
+Its CPU-versus-CUDA bound is DU-007's.
+
 A handful of test files spawn mypy subprocesses as typing canaries and share
 one on-disk incremental cache directory via `tests/shared/_mypy_cache.py`,
 because a cold `mypy --strict` invocation costs roughly 14x a warm one against

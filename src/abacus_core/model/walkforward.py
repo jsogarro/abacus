@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import gc
 import hashlib
+import importlib
 import itertools
 import math
 import multiprocessing
@@ -67,6 +68,32 @@ def check_device(device: str) -> None:
         raise ValueError(f"device must be one of {DEVICES}, not {device!r}")
 
 
+def _driver_version() -> str | None:
+    """The NVIDIA driver version from NVML, or None when ``pynvml`` or the driver cannot be read."""
+    try:
+        nvml = importlib.import_module("pynvml")
+        nvml.nvmlInit()
+        try:
+            version = nvml.nvmlSystemGetDriverVersion()
+        finally:
+            nvml.nvmlShutdown()
+    except Exception:   # best effort: None records that the driver was not readable, and the fit goes on
+        return None
+    return version.decode() if isinstance(version, bytes) else str(version)
+
+
+def device_class(device: str) -> dict[str, str | None]:
+    """What a fit ran on: recorded with every fit, outside any hash, so a root mixing hardware shows (D-080).
+
+    A ``cuda`` class initialises CUDA in the calling process, so a fit calls it in its own worker.
+    """
+    check_device(device)
+    if device == "cpu":
+        return {"device": "cpu", "torch": torch.__version__}
+    return {"device": "cuda", "gpu_name": torch.cuda.get_device_name(0), "cuda": torch.version.cuda,
+            "torch": torch.__version__, "driver": _driver_version()}
+
+
 def require_cuda_ready() -> None:
     """Refuse a CUDA fit unless a GPU is visible and the process is set up for bit-identical refits (PR-19.6)."""
     if not torch.cuda.is_available():
@@ -83,8 +110,8 @@ def require_cuda_ready() -> None:
 def cuda_determinism(device: str) -> Iterator[None]:
     """Set the process up for CUDA fits, then put every setting back; a no-op for ``cpu``.
 
-    Call it before any fork. ``PYTORCH_NVML_BASED_CUDA_CHECK`` makes ``torch.cuda.is_available`` ask NVML,
-    so the parent never creates a CUDA context its forked workers could not use.
+    Call it before any fork. ``PYTORCH_NVML_BASED_CUDA_CHECK`` is meant to make ``torch.cuda.is_available``
+    ask NVML, so the parent creates no CUDA context its forked workers could not use; ``tests/gpu`` checks that.
     """
     check_device(device)
     if device == "cpu":
@@ -410,6 +437,7 @@ class FitResult(NamedTuple):
     wall_seconds: float
     device: str = "cpu"                                 # where the fit ran; part of the run identity
     peak_device_bytes: int = 0                          # torch.cuda.max_memory_allocated() for a cuda fit; 0 on cpu
+    device_class: dict[str, str | None] | None = None   # what the fit ran on; recorded, never hashed
     test_exclusions: tuple[SpreadExclusion, ...] = ()   # declared test origins not forecast
     head_report: JointFitReport | None = None           # the joint OLS start's rank and column count; not in the digest
 
@@ -497,6 +525,7 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu") -> FitRes
         edge_index=inputs.edge_index, edge_type=inputs.edge_type, node_ids=inputs.node_ids,
         inputs_digest=inputs_digest(inputs, initial_head_state=initial_head_state), seed_record=record,
         wall_seconds=time.perf_counter() - started, device=device, peak_device_bytes=peak,
+        device_class=device_class(device),
         test_exclusions=inputs.test_exclusions, head_report=inputs.head_report,
     )
 
@@ -580,25 +609,30 @@ def run_matrix(
     return tuple(results)
 
 
-def device_timing(results: Sequence[FitResult], device: str) -> dict[str, object]:
-    """The device fields of a run's timing record; raises unless every fit ran on ``device``.
+def device_timing(results: Sequence[FitResult], device: str, *, wall_seconds: float) -> dict[str, object]:
+    """The device fields of a run's timing record; raises unless every fit ran on ``device`` in one device class.
 
-    A cuda run must also have recorded positive peak device memory in every fit. Call it after the
-    fits: reading the GPU's name initialises CUDA in this process.
+    ``gpu_hours`` is the rented-GPU basis for PR-18.2 and PR-18.4: ``wall_seconds``, the run's own
+    wall clock for the fit stage, over 3600, for one GPU, and 0 on CPU. It is not the sum of the fits'
+    ``wall_seconds``, which counts k workers sharing a GPU k times. A cuda run must also have recorded
+    positive peak device memory in every fit. The class comes from the fits, so the parent never initialises CUDA.
     """
     check_device(device)
     for result in results:
         if result.device != device:
             raise RuntimeError(f"a fit ran on {result.device!r}, not the requested {device!r}")
-    if device == "cpu":
-        return {"device": "cpu", "fit_gpu_hours": 0.0}
-    if not results or any(r.peak_device_bytes <= 0 for r in results):
+    if device == "cuda" and (not results or any(r.peak_device_bytes <= 0 for r in results)):
         raise RuntimeError("a CUDA fit recorded no peak device memory")
-    return {
-        "device": "cuda", "gpu_name": torch.cuda.get_device_name(0),
-        "peak_device_mib_max": round(max(r.peak_device_bytes for r in results) / 2**20, 1),
-        "fit_gpu_hours": round(budget_hours(1, sum(r.wall_seconds for r in results)), 2),
-    }
+    classes = {tuple(sorted((r.device_class or {}).items(), key=lambda item: item[0])) for r in results}
+    if len(classes) > 1:
+        raise RuntimeError(f"the fits ran on {len(classes)} device classes; one registered run is one device class")
+    timing: dict[str, object] = {"device": device, "device_class": dict(classes.pop()) if classes else {"device": device}}
+    if device == "cuda":
+        timing["peak_device_mib_max"] = round(max(r.peak_device_bytes for r in results) / 2**20, 1)
+        timing["gpu_hours"] = round(wall_seconds / 3600, 2)
+    else:
+        timing["gpu_hours"] = 0.0
+    return timing
 
 
 @dataclass(frozen=True)

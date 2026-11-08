@@ -2654,12 +2654,21 @@ either is missing or when determinism is set to `warn_only`.
   TF32 and `cudnn.benchmark` off and `cudnn.deterministic` on, calls
   `require_cuda_ready`, and puts every setting back on exit; for `"cpu"` it does
   nothing. Use it before forking.
-- `device_timing(results, device) -> dict`: the device fields of a timing
-  record. It raises `RuntimeError` unless every result ran on `device` and,
-  for `"cuda"`, recorded positive `peak_device_bytes`. CPU gives `device` and
-  `fit_gpu_hours` 0; CUDA adds `gpu_name`, `peak_device_mib_max` and
-  `fit_gpu_hours`. Call it after the fits, because reading the GPU's name
-  initialises CUDA in this process.
+- `device_class(device) -> dict[str, str | None]`: what a fit ran on, recorded
+  with every fit and never hashed. CPU gives `device` and `torch`; CUDA adds
+  `gpu_name`, `cuda` (`torch.version.cuda`) and `driver` (NVML through
+  `pynvml` when importable, else `None`). A CUDA class initialises CUDA in the
+  calling process, so `fit_one` takes it in its own forked worker.
+- `device_timing(results, device, *, wall_seconds) -> dict`: the device fields
+  of a timing record. It raises `RuntimeError` unless every result ran on
+  `device` in one device class and, for `"cuda"`, recorded positive
+  `peak_device_bytes` (an empty CUDA run is refused). It returns `device`,
+  `device_class` and `gpu_hours`: `wall_seconds / 3600` for CUDA, 0 for CPU.
+  `wall_seconds` is the run's own wall clock for the fit stage, which is the
+  rented-GPU basis for PR-18.2 and PR-18.4; summing the fits' `wall_seconds`
+  would count k workers sharing a GPU k times. CUDA adds
+  `peak_device_mib_max`. It reads the class from the fits, so the parent never
+  initialises CUDA.
 - `RunSpec(*, horizon, fold_id, arm, case, seed, lam, lr=LEARNING_RATE,
   hidden=HIDDEN_WIDTH, dropout=DROPOUT, epochs=EPOCHS)`: one fit, frozen and
   ordered by horizon, fold, then arm, so each (horizon, fold, arm) input is
@@ -2732,6 +2741,8 @@ either is missing or when determinism is set to `warn_only`.
   `edge_index` and `edge_type`, `node_ids`, the `inputs_digest`, the
   `SeedRecord`, the wall time, `device` (default `"cpu"`) and
   `peak_device_bytes` (default 0; the CUDA peak allocation of a `cuda` fit),
+  `device_class` (what the fit ran on, from `device_class`; `None` only on a
+  hand-built result, which `write_fit` refuses),
   the `test_exclusions` (declared test origins
   with no forecast) and the `head_report` copied from the inputs (not part of
   the digest).
@@ -2803,16 +2814,22 @@ outside the caller's root.
   test exclusions, each with `position`, `month`, `reason` and `detail`; a
   forecast is never written for one), losses, node order, wall seconds,
   `graph_outputs` as `"origin_step"` or `"none"`, and an `identity` of case,
-  arm, horizon, fold, seed, `inputs_digest` and `device`), then the
+  arm, horizon, fold, seed, `inputs_digest` and `device`) and a `device_class`
+  (outside every hash), then the
   `run_manifest.write_manifest` document. Its `config_hash` is
   `config_digest` over the spec's hyperparameters (epochs included) plus
   case, arm, horizon, fold, the fit's `inputs_digest` and its `device`, so the
   identity changes with the spec, the device or the data, graph or head the fit
-  read. The manifest's `gpu_hours` is the fit's wall time over 3600 for a
-  `cuda` fit and 0 for a CPU one; the GPU's name is not recorded here (the
-  manifest has no field outside the hash for it), the notebook's `timing.json`
-  carries it. A fit written before `device` joined the identity raises
-  `ValueError` on `read_fit`. The
+  read. The manifest's `gpu_hours` is that fit's wall time over 3600 for a
+  `cuda` fit and 0 for a CPU one: device-hours of one fit, which overstates
+  rented hours when workers share a GPU, so the budget basis is the run-level
+  `gpu_hours` in `timing.json`. The first fit written to a root pins its
+  device class in `device_class.json` and a later fit from another class
+  raises `ValueError` before anything is written (one root is one device
+  class, D-080); a result with no device class that names its device is refused
+  the same way. A fit written before `device` joined the identity raises
+  `ValueError` on `read_fit` saying the field is missing and the fit must be
+  refit; so does a record with no `device_class` matching the identity. The
   payload files carry no hash of their own; the manifest's tamper check
   covers the manifest. It raises `FileExistsError` when the directory
   already holds a manifest. It raises `ValueError`, before
@@ -2841,7 +2858,7 @@ outside the caller's root.
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
-`test_model_walkforward.py` (56), `test_model_device.py` (19), `test_model_artefacts.py` (23) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_walkforward.py` (58), `test_model_device.py` (32), `test_model_artefacts.py` (23) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
@@ -2850,6 +2867,15 @@ look ahead and requires each to be rejected. Two of `test_model_ar_skip.py`'s
 tests read the published `data/derived-v5/master_events.csv`: the December
 2025 required-history rejection and the check that no other scheduled
 forecast origin loses its history on this snapshot.
+
+`tests/gpu/test_cuda_fit.py` (12 tests) is the CUDA tier: it needs a CUDA
+device, skips every test without one, and is in no required suite and no CI
+job. It runs on the GPU box (`python -m unittest discover -s tests/gpu`), where
+the benchmark preflight is meant to run it first. It proves what the mocked
+`test_model_device.py` cannot: the model is on the GPU, the peak is this fit's
+and positive, the clock waits for the kernels, a rerun is bit-identical, two
+forked workers equal one, the parent stays uninitialised, and CPU and CUDA
+agree within DU-007's bound with dropout 0.
 
 ---
 
