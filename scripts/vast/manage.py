@@ -235,17 +235,21 @@ def validate_config(config: object) -> dict[str, Any]:
     return config
 
 
-def _reject_nonfinite_json(value: str) -> None:
-    raise PlanError(f"invalid non-finite JSON number: {value}")
+def _strict_json(text: str, what: str, *, unique_keys: bool = True) -> Any:
+    """json.loads that refuses NaN/Infinity and, unless unique_keys is False, duplicate object keys."""
 
+    def nonfinite(value: str) -> None:
+        raise PlanError(f"{what} contains a non-finite JSON value: {value}")
 
-def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise PlanError("config contains a duplicate JSON object key")
-        result[key] = value
-    return result
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        result: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in result:
+                raise PlanError(f"{what} contains a duplicate JSON object key")
+            result[key] = value
+        return result
+
+    return json.loads(text, parse_constant=nonfinite, object_pairs_hook=unique if unique_keys else None)
 
 
 def load_config(path: Path) -> dict[str, Any]:
@@ -254,11 +258,7 @@ def load_config(path: Path) -> dict[str, Any]:
     except (OSError, UnicodeDecodeError) as error:
         raise PlanError(f"cannot read a valid UTF-8 config file: {path}") from error
     try:
-        parsed = json.loads(
-            content,
-            parse_constant=_reject_nonfinite_json,
-            object_pairs_hook=_reject_duplicate_json_keys,
-        )
+        parsed = _strict_json(content, "config")
     except PlanError:
         raise
     except (ValueError, RecursionError) as error:
@@ -311,7 +311,7 @@ def _public_key_fingerprint(public_key: str) -> str | None:
 
 def _parse_registered_ssh_keys(output: str) -> set[str]:
     try:
-        payload: object = json.loads(output, parse_constant=_reject_nonfinite_json)
+        payload: object = _strict_json(output, "Vast CLI output", unique_keys=False)
     except (json.JSONDecodeError, PlanError, ValueError, RecursionError) as error:
         raise PlanError("Vast CLI returned malformed JSON for registered SSH keys") from error
     if isinstance(payload, dict) and isinstance(payload.get("ssh_keys"), list):
@@ -382,7 +382,7 @@ def _offer_query(config: dict[str, Any]) -> str:
 
 def _parse_offers(output: str) -> list[dict[str, Any]]:
     try:
-        payload: object = json.loads(output, parse_constant=_reject_nonfinite_json)
+        payload: object = _strict_json(output, "Vast CLI output", unique_keys=False)
     except (json.JSONDecodeError, PlanError) as error:
         raise PlanError("Vast CLI returned malformed JSON for the offer search") from error
     offers: object
@@ -656,30 +656,13 @@ def _state_lock(state_path: Path):
             os.close(descriptor)
 
 
-def _reject_nonfinite_state(value: str) -> None:
-    raise PlanError("private lifecycle state contains a non-finite JSON value")
-
-
-def _reject_duplicate_state_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise PlanError("private lifecycle state contains a duplicate JSON key")
-        result[key] = value
-    return result
-
-
 def _load_state(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     if path.is_symlink() or not path.is_file():
         raise PlanError("private lifecycle state must be a regular file")
     try:
-        payload = json.loads(
-            path.read_text(encoding="utf-8"),
-            parse_constant=_reject_nonfinite_state,
-            object_pairs_hook=_reject_duplicate_state_keys,
-        )
+        payload = _strict_json(path.read_text(encoding="utf-8"), "private lifecycle state")
     except PlanError:
         raise
     except (OSError, UnicodeDecodeError, ValueError, RecursionError) as error:
@@ -783,7 +766,7 @@ def _positive_id(value: object) -> int | None:
 
 def _parse_instance_list(output: str) -> list[dict[str, Any]]:
     try:
-        payload: object = json.loads(output, parse_constant=_reject_nonfinite_json)
+        payload: object = _strict_json(output, "Vast CLI output", unique_keys=False)
     except (json.JSONDecodeError, PlanError, ValueError, RecursionError) as error:
         raise PlanError("Vast CLI returned malformed JSON for the instance inventory") from error
     if isinstance(payload, dict) and isinstance(payload.get("instances"), list):
@@ -822,7 +805,7 @@ def _parse_single_instance(output: str) -> dict[str, Any]:
 
 def _parse_created_id(output: str) -> int | None:
     try:
-        payload: object = json.loads(output, parse_constant=_reject_nonfinite_json)
+        payload: object = _strict_json(output, "Vast CLI output", unique_keys=False)
     except (json.JSONDecodeError, PlanError, ValueError, RecursionError):
         return None
     if not isinstance(payload, dict):
