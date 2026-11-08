@@ -116,6 +116,22 @@ a warning once the runtime deadline or `max_total_usd` estimate is passed.
 Validation refuses `max_hourly_usd` above $5, `max_runtime_hours` above 72,
 and `max_total_usd` above $100 for a single run.
 
+A fresh VM logs you in as root. Prepare the host once from your local checkout
+before anything else:
+
+```bash
+ssh -p <port> root@<host> 'bash -s -- --operator abacus' < scripts/vast/host_prep.sh
+```
+
+It creates the unprivileged `abacus` account (docker group, root's SSH keys),
+installs the host commands setup and preflight call, and installs the pinned
+NVIDIA Container Toolkit, restarting Docker after a fresh install. Vast's
+`cuda-12.9.1-auto` VM image configures Docker's `nvidia` runtime but ships
+without the toolkit, so `docker run --gpus all` fails until this runs. Rerunning
+it on a prepared host installs nothing. It never installs drivers or Docker.
+If your SSH key has a passphrase, load it with `ssh-add` first. Log in as
+`abacus` for every later step.
+
 Run setup from a clean Abacus checkout at the configured source commit on the
 VM. Transfer the ignored `infra/vast/instance.json` config to that checkout
 over a protected channel, then prepare and check the runtime:
@@ -198,7 +214,7 @@ driver version (null if unavailable), UTC start time, wall-clock seconds
 `timing.json` adds `gpu_util_mean`, `gpu_util_max`, `gpu_mem_used_mib_max`
 (null without samples), `gpu_sampler_error`, and `cpu_count`; the container
 also sets `CUBLAS_WORKSPACE_CONFIG=:4096:8` and `PYTORCH_NVML_BASED_CUDA_CHECK=1`.
-`preflight.sh` additionally runs `python -m unittest discover -s tests/gpu -t .`
+`preflight.sh` additionally runs `python -m unittest discover -s tests/gpu` as the operator account
 in the pinned runtime when the staged source has `tests/gpu`, and fails if
 it fails or runs zero tests. The run name must not already
 exist. Copy the run directory off the VM before destroying the instance.

@@ -1,0 +1,154 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+umask 022
+
+# The NVIDIA Container Toolkit lets Docker hand the GPU to a container. Vast's
+# Ubuntu 22.04 VM template configures Docker's nvidia runtime and NVIDIA's apt
+# source, but its cuda-12.9.1-auto image (Oct 2026) ships without the toolkit
+# packages, so `docker run --gpus all` fails. Pin the version that source offers.
+readonly TOOLKIT_VERSION="1.18.0-1"
+readonly TOOLKIT_PACKAGES=(
+    "nvidia-container-toolkit=$TOOLKIT_VERSION"
+    "nvidia-container-toolkit-base=$TOOLKIT_VERSION"
+    "libnvidia-container-tools=$TOOLKIT_VERSION"
+    "libnvidia-container1=$TOOLKIT_VERSION"
+)
+
+readonly APT_SOURCES="${HOST_PREP_APT_SOURCES:-/etc/apt/sources.list.d}"
+readonly DOCKER_DAEMON_JSON="${HOST_PREP_DOCKER_DAEMON_JSON:-/etc/docker/daemon.json}"
+readonly OS_RELEASE="${HOST_PREP_OS_RELEASE:-/etc/os-release}"
+readonly ROOT_AUTHORIZED_KEYS="${HOST_PREP_ROOT_AUTHORIZED_KEYS:-/root/.ssh/authorized_keys}"
+readonly HOME_BASE="${HOST_PREP_HOME_BASE:-/home}"
+
+usage() {
+    cat <<'USAGE'
+Usage: scripts/vast/host_prep.sh --operator NAME
+
+Run once as root on a fresh Vast VM, before setup.sh. Creates the unprivileged
+operator account (docker group, root's SSH keys), installs the host commands
+setup.sh and preflight.sh need, and installs and configures the pinned NVIDIA
+Container Toolkit. Safe to rerun: a prepared host installs nothing and keeps
+Docker running. It never installs
+GPU drivers or Docker; those come from the VM image.
+
+From a local checkout:
+  ssh -p <port> root@<host> 'bash -s -- --operator abacus' < scripts/vast/host_prep.sh
+USAGE
+}
+
+fail() {
+    printf 'error: %s\n' "$1" >&2
+    return 1
+}
+
+check_platform() {
+    local key="" value="" os_id="" os_version=""
+    [[ -r "$OS_RELEASE" ]] || { fail "cannot read $OS_RELEASE"; return 1; }
+    while IFS='=' read -r key value; do
+        value="${value%\"}"
+        value="${value#\"}"
+        case "$key" in
+            ID) os_id="$value" ;;
+            VERSION_ID) os_version="$value" ;;
+        esac
+    done < "$OS_RELEASE"
+    if [[ "$os_id" != "ubuntu" || "$os_version" != "22.04" || "$(uname -m)" != "x86_64" ]]; then
+        fail "expected Ubuntu 22.04 on x86_64; found ${os_id:-unknown} ${os_version:-unknown} $(uname -m)"
+        return 1
+    fi
+}
+
+# Host commands setup.sh and preflight.sh call, with the package providing each.
+missing_host_packages() {
+    local entry=""
+    for entry in git:git python3:python3 tar:tar awk:gawk sha256sum:coreutils; do
+        command -v "${entry%%:*}" >/dev/null 2>&1 || printf '%s\n' "${entry#*:}"
+    done
+}
+
+ensure_operator() {
+    local name="$1"
+    local ssh_dir="$HOME_BASE/$name/.ssh"
+    getent passwd "$name" >/dev/null || useradd --create-home --shell /bin/bash "$name"
+    usermod --append --groups docker "$name"
+    if [[ ! -s "$ssh_dir/authorized_keys" ]]; then
+        install -d -m 700 -o "$name" -g "$name" "$ssh_dir"
+        install -m 600 -o "$name" -g "$name" "$ROOT_AUTHORIZED_KEYS" "$ssh_dir/authorized_keys"
+    fi
+}
+
+toolkit_installed() {
+    command -v nvidia-ctk >/dev/null 2>&1 && command -v nvidia-container-runtime >/dev/null 2>&1
+}
+
+# Docker detects runtimes only when it starts, so restart after a fresh install
+# even when daemon.json already named the runtime (as Vast's image does).
+configure_docker_runtime() {
+    local just_installed="$1" before="" after=""
+    before="$(cksum "$DOCKER_DAEMON_JSON" 2>/dev/null || true)"
+    nvidia-ctk runtime configure --runtime=docker
+    after="$(cksum "$DOCKER_DAEMON_JSON")"
+    if [[ "$just_installed" == "yes" || "$before" != "$after" ]]; then
+        systemctl restart docker
+    fi
+}
+
+main() {
+    local operator=""
+    local packages=()
+    local just_installed="no"
+    while (( $# > 0 )); do
+        case "$1" in
+            --operator)
+                (( $# >= 2 )) || { fail "--operator requires a name"; return 2; }
+                operator="$2"
+                shift 2
+                ;;
+            -h|--help) usage; return 0 ;;
+            *) fail "unknown argument: $1"; return 2 ;;
+        esac
+    done
+    if [[ ! "$operator" =~ ^[a-z_][a-z0-9_-]{0,31}$ || "$operator" == "root" ]]; then
+        fail "--operator must be a lowercase non-root account name"
+        return 2
+    fi
+    [[ "$(id -u)" == "0" ]] || { fail "run host prep as root; setup.sh then runs as the operator"; return 1; }
+    check_platform || return 1
+    local required=""
+    for required in docker nvidia-smi; do
+        command -v "$required" >/dev/null 2>&1 || {
+            fail "$required is missing; it comes from the Vast VM image, so rent a VM template that provides it"
+            return 1
+        }
+    done
+
+    while IFS= read -r line; do
+        [[ -n "$line" ]] && packages+=("$line")
+    done < <(missing_host_packages)
+    if ! toolkit_installed; then
+        grep -rqs "libnvidia-container" "$APT_SOURCES" || {
+            fail "NVIDIA container toolkit apt source not found in $APT_SOURCES"
+            return 1
+        }
+        packages+=("${TOOLKIT_PACKAGES[@]}")
+        just_installed="yes"
+    fi
+    if (( ${#packages[@]} > 0 )); then
+        DEBIAN_FRONTEND=noninteractive apt-get update
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+    fi
+
+    configure_docker_runtime "$just_installed"
+    nvidia-container-cli info >/dev/null
+    docker info --format '{{json .Runtimes}}' | grep -q '"nvidia"' || {
+        fail "Docker does not list the nvidia runtime after configuration"
+        return 1
+    }
+    ensure_operator "$operator"
+    printf 'host prep complete: operator %s, NVIDIA Container Toolkit %s\n' "$operator" "$TOOLKIT_VERSION"
+}
+
+if [[ "${BASH_SOURCE[0]:-$0}" == "$0" ]]; then
+    main "$@"
+fi
