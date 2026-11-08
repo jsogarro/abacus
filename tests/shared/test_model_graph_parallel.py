@@ -5,9 +5,11 @@ notebook's own definitions on a small synthetic economy: one run in-process, one
 workers, and the tables, digests and EdgeSets must be identical.
 """
 import contextlib
+import copy
 import io
 import json
 import os
+import pickle
 import tempfile
 import unittest
 from pathlib import Path
@@ -189,6 +191,21 @@ class KeyAndRefTests(unittest.TestCase):
         gp.build_fixedb_refs([], fake_reference, 2, {(5, 2): good}, verify=[(5, 2)])
         with self.assertRaisesRegex(AssertionError, r"STOP-312-FIXEDB.*\(6, 2\)"):
             gp.build_fixedb_refs([], fake_reference, 2, {(6, 2): wrong}, verify=[(6, 2)])
+
+    def test_copies_and_pickles_keep_every_reference_and_stay_frozen(self):
+        refs = gp.build_fixedb_refs([(9, 3), (4, 2)], fake_reference, 1, {})
+        for clone in (copy.copy(refs), copy.deepcopy(refs), pickle.loads(pickle.dumps(refs))):
+            self.assertIsInstance(clone, gp.FrozenRefs)
+            self.assertEqual(list(clone), list(refs))
+            self.assertTrue(all(np.array_equal(clone[key], refs[key]) for key in refs))
+            with self.assertRaisesRegex(KeyError, r"\(1, 1\) not precomputed"):
+                clone[(1, 1)] = fake_reference(1, 1)
+
+    def test_get_of_a_missing_key_raises_instead_of_returning_none(self):
+        refs = gp.build_fixedb_refs([(9, 3)], fake_reference, 1, {})
+        self.assertTrue(np.array_equal(refs.get((9, 3)), fake_reference(9, 3)))
+        with self.assertRaisesRegex(KeyError, r"\(8, 8\) not precomputed"):
+            refs.get((8, 8))
 
     def test_a_missing_key_raises_at_once_and_a_set_raises(self):
         refs = gp.build_fixedb_refs([(9, 3)], fake_reference, 1, {})

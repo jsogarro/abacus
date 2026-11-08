@@ -165,6 +165,12 @@ class FrozenRefs(dict[Key, Ref]):
     def __setitem__(self, key: Key, value: Ref) -> None:
         raise KeyError(f"fixed-b key {key} not precomputed")
 
+    def get(self, key: Key, default: object = None) -> Ref:
+        return self[key]
+
+    def __reduce__(self) -> tuple[type[FrozenRefs], tuple[dict[Key, Ref]]]:
+        return FrozenRefs, (dict(self),)
+
 
 def build_fixedb_refs(keys: Iterable[Key], reference_fn: Callable[[int, int], Ref], workers: int,
                       existing: Mapping[Key, Ref], verify: Iterable[Key] = ()) -> FrozenRefs:

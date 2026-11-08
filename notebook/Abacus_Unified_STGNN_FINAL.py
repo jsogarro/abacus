@@ -3519,11 +3519,26 @@ t312_threads.restore_original_limits()
 # In[ ]:
 
 
+# inv911-defs one origin's publication-lag check, the task body inv911-run fans out
+from abacus_core.model.invariants import assert_publication_lags
+
+
+def inv911_check(inv911_origin):
+    """The exceptions observed at one origin; reads inv911_lags and inv911_exceptions set by inv911-run."""
+    inv911_history, _ = monthly_history_asof(
+        t311_events_by_series, inv911_origin, t311_policies, t311_first_vintages, fallback=True,
+    )
+    assert set(inv911_lags) <= set(inv911_history.columns)
+    return assert_publication_lags(inv911_history, inv911_origin, inv911_lags, inv911_exceptions)
+
+
+# In[ ]:
+
+
 # inv911-run publication lags and construction overlap, checked before any model is built
 import time
 
 from abacus_core.model.graph_parallel import graph_wall, parallel_map
-from abacus_core.model.invariants import assert_publication_lags
 
 inv911_nodes = {t311_frozen["node_set"]["target"], *t311_frozen["node_set"]["predictors"]}
 inv911_lags = {
@@ -3546,16 +3561,6 @@ assert_no_overlap_anywhere(EDGE_CACHE, t312_overlap)
 
 inv911_clock = time.perf_counter()
 inv911_origins = [pd.Timestamp(month_ends[inv911_pos]) for inv911_fold in t312_folds[1] for inv911_pos in inv911_fold.test_positions]
-
-
-def inv911_check(inv911_origin):
-    inv911_history, _ = monthly_history_asof(
-        t311_events_by_series, inv911_origin, t311_policies, t311_first_vintages, fallback=True,
-    )
-    assert set(inv911_lags) <= set(inv911_history.columns)
-    return assert_publication_lags(inv911_history, inv911_origin, inv911_lags, inv911_exceptions)
-
-
 inv911_used = set().union(*parallel_map(inv911_check, inv911_origins, GRAPH_WORKERS))
 graph_wall("inv911", inv911_clock)
 

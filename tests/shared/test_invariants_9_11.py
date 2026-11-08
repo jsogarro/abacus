@@ -198,6 +198,7 @@ class OverlapGuardTests(unittest.TestCase):
 
 NOTEBOOK = Path(__file__).resolve().parents[2] / "notebook" / "Abacus_Unified_STGNN_FINAL.ipynb"
 CELL_ID = "inv911-run"
+DEFS_ID = "inv911-defs"
 MONTH_ENDS = pd.date_range("1990-01-31", "2025-12-31", freq="ME")
 
 
@@ -215,6 +216,7 @@ class WiringTests(unittest.TestCase):
         self.frozen = copy.deepcopy(FROZEN)
         cells = {cell.get("id"): cell for cell in json.loads(NOTEBOOK.read_text())["cells"]}
         self.source = "".join(cells[CELL_ID]["source"])
+        self.defs = "".join(cells[DEFS_ID]["source"])
 
     def run_cell(
         self,
@@ -223,6 +225,7 @@ class WiringTests(unittest.TestCase):
         observed: object = None,
         nodes: list[str] | None = None,
         source: str | None = None,
+        workers: int = 1,
     ) -> dict[str, object]:
         """Execute the cell. ``observed(origin_stamp, exceptions)`` is what the stand-in lag assertion returns."""
         node_set = self.frozen["node_set"]
@@ -250,9 +253,10 @@ class WiringTests(unittest.TestCase):
             "t312_folds": positions or folds(test_months), "month_ends": MONTH_ENDS,
             "t311_events_by_series": object(), "t311_policies": object(), "t311_first_vintages": object(),
             "monthly_history_asof": slice_history, "assert_no_overlap_anywhere": overlap_guard,
-            "EDGE_CACHE": edge_cache, "GRAPH_WORKERS": 1,
+            "EDGE_CACHE": edge_cache, "GRAPH_WORKERS": workers,
         }
         with mock.patch.object(invariants, "assert_publication_lags", lag_assertion):
+            exec(compile(self.defs, DEFS_ID, "exec"), namespace)
             exec(compile(source or self.source, CELL_ID, "exec"), namespace)
         namespace["slices"], namespace["guard"], namespace["cache"] = slices, overlap_guard, edge_cache
         namespace["seen_lags"] = seen_lags
@@ -266,6 +270,23 @@ class WiringTests(unittest.TestCase):
                                  pd.date_range("2000-01-31", "2025-12-31", freq="ME").tolist())
                 self.assertEqual(len(ns["inv911_used"]), 106)  # type: ignore[arg-type]
                 ns["guard"].assert_called_once_with(ns["cache"], ns["t312_overlap"])  # type: ignore[attr-defined]
+
+    def test_the_run_cell_calls_the_check_and_does_not_define_it(self) -> None:
+        self.assertNotIn("def ", self.source)
+        self.assertIn("def inv911_check(", self.defs)
+
+    def test_two_forked_workers_give_the_one_worker_result(self) -> None:
+        serial = self.run_cell()["inv911_used"]
+        forked = self.run_cell(workers=2)["inv911_used"]
+        self.assertEqual(forked, serial)
+        self.assertEqual(len(forked), 106)  # type: ignore[arg-type]
+
+    def test_an_incomplete_exception_set_is_rejected_by_forked_workers(self) -> None:
+        dropped = self.frozen["invariant9"]["exceptions"][0]
+        def observed(stamp: str, exceptions: dict[tuple[str, str], tuple[str, str]]) -> frozenset[tuple[str, str]]:
+            return frozenset(k for k in exceptions if k[1] == stamp and k != (dropped["series"], dropped["origin"]))
+        with self.assertRaises(AssertionError):
+            self.run_cell(observed=observed, workers=2)
 
     def test_skipped_origin_replaced_by_a_duplicate_is_rejected(self) -> None:
         groups = folds(12)
