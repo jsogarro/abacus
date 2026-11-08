@@ -52,6 +52,15 @@ class VastSetupTests(unittest.TestCase):
             self.assertNotEqual(rejected.returncode, 0)
             self.assertIn("expected Ubuntu 22.04", rejected.stderr)
 
+    def test_inventory_check_reports_the_trimmed_gpu_name_and_driver_for_the_manifest(self) -> None:
+        inventory = "  NVIDIA GeForce RTX 5090 , 570.26.03 \nNVIDIA GeForce RTX 5090, 570.26.03"
+        result = run_shell(
+            'check_nvidia_inventory RTX_5090 2 570.26 "$1" && printf "[%s][%s]" "$MATCHED_GPU_NAME" "$MATCHED_DRIVER_VERSION"',
+            inventory,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "[NVIDIA GeForce RTX 5090][570.26.03]")
+
     def test_version_comparison_treats_missing_parts_as_zero(self) -> None:
         for actual, minimum, expected in (
             ("570.26", "570.26", 0), ("570.26.0", "570.26", 0), ("570.26", "570.26.0", 0),

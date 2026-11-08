@@ -78,6 +78,13 @@ version_is_at_least() {
     [[ "$(printf '%s\n%s\n' "$minimum" "$actual" | sort -V | head -n 1)" == "$minimum" ]]
 }
 
+trim() {
+    local value="$1"
+    value="${value#"${value%%[![:space:]]*}"}"
+    printf '%s' "${value%"${value##*[![:space:]]}"}"
+}
+
+# Sets MATCHED_GPU_NAME (first row) and MATCHED_DRIVER_VERSION (last row) for setup's manifest.
 check_nvidia_inventory() {
     local expected_gpu="$1"
     local expected_count="$2"
@@ -90,6 +97,9 @@ check_nvidia_inventory() {
     local total_count=0
     local normalized_expected="${expected_gpu//_/ }"
 
+    MATCHED_GPU_NAME=""
+    MATCHED_DRIVER_VERSION=""
+
     if [[ ! "$expected_count" =~ ^[1-9][0-9]*$ ]]; then
         fail "configured GPU count is invalid"
         return 1
@@ -97,10 +107,8 @@ check_nvidia_inventory() {
 
     while IFS=',' read -r gpu_name driver_version extra; do
         [[ -n "$gpu_name" || -n "$driver_version" ]] || continue
-        gpu_name="${gpu_name#"${gpu_name%%[![:space:]]*}"}"
-        gpu_name="${gpu_name%"${gpu_name##*[![:space:]]}"}"
-        driver_version="${driver_version#"${driver_version%%[![:space:]]*}"}"
-        driver_version="${driver_version%"${driver_version##*[![:space:]]}"}"
+        gpu_name="$(trim "$gpu_name")"
+        driver_version="$(trim "$driver_version")"
         if [[ -n "$extra" || -z "$gpu_name" || -z "$driver_version" ]]; then
             fail "nvidia-smi returned malformed GPU inventory"
             return 1
@@ -110,6 +118,8 @@ check_nvidia_inventory() {
             return 1
         fi
         total_count=$((total_count + 1))
+        MATCHED_GPU_NAME="${MATCHED_GPU_NAME:-$gpu_name}"
+        MATCHED_DRIVER_VERSION="$driver_version"
         if [[ "$(printf '%s' "$gpu_name" | tr '[:upper:]' '[:lower:]')" == *"$(printf '%s' "$normalized_expected" | tr '[:upper:]' '[:lower:]')"* ]]; then
             matching_count=$((matching_count + 1))
             if ! version_is_at_least "$driver_version" "$minimum_driver"; then
@@ -747,8 +757,6 @@ main() {
     local base_image=""
     local config_relative=""
     local nvidia_inventory=""
-    local driver_version=""
-    local matching_gpu_name=""
     local lock_file="$REPO_ROOT/infra/vast/requirements-gpu.lock"
     local lock_line=""
     local lock_sha256=""
@@ -832,12 +840,6 @@ main() {
         return 1
     }
     check_nvidia_inventory "$GPU_NAME" "$GPU_COUNT" "$CUDA_128_MIN_DRIVER" "$nvidia_inventory" || return 1
-    matching_gpu_name="${nvidia_inventory%%,*}"
-    matching_gpu_name="${matching_gpu_name#"${matching_gpu_name%%[![:space:]]*}"}"
-    matching_gpu_name="${matching_gpu_name%"${matching_gpu_name##*[![:space:]]}"}"
-    driver_version="${nvidia_inventory##*,}"
-    driver_version="${driver_version#"${driver_version%%[![:space:]]*}"}"
-    driver_version="${driver_version%"${driver_version##*[![:space:]]}"}"
 
     ensure_base_image "$base_image" || return 1
     load_validated_config "$RESOLVED_REPO_ROOT" "$config_relative" "$base_image" || return 1
@@ -846,20 +848,15 @@ main() {
         return 1
     fi
 
-    if [[ -L "$root" ]]; then
-        fail "Abacus data root must not be a symbolic link: $root"
-        return 1
-    fi
-    mkdir -p "$root"
+    ensure_layout "$root" || return 1
     setup_lock_dir="$root/.abacus-setup.lock"
     if ! mkdir "$setup_lock_dir" 2>/dev/null; then
         fail "another setup may be running or a previous setup left a lock; inspect before removing: $setup_lock_dir"
         return 1
     fi
     SETUP_LOCK_DIR="$setup_lock_dir"
-    ensure_layout "$root" || return 1
     release_directory="$(stage_source_snapshot "$REPO_ROOT" "$root" "$SOURCE_SHA")" || return 1
-    complete_runtime_setup "$root" "$lock_file" "$SOURCE_SHA" "$lock_sha256" "$base_image" "$release_directory" "$matching_gpu_name" "$driver_version" "$RUNTIME_NAME" || return 1
+    complete_runtime_setup "$root" "$lock_file" "$SOURCE_SHA" "$lock_sha256" "$base_image" "$release_directory" "$MATCHED_GPU_NAME" "$MATCHED_DRIVER_VERSION" "$RUNTIME_NAME" || return 1
 
     printf 'Abacus setup complete.\n'
     printf 'Shared read-only source: %s\n' "$root/shared/current"
