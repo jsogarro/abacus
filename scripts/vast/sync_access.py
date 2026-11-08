@@ -296,17 +296,23 @@ OPEN_DIRECTORY = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NO
 OPEN_READONLY = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0)
 OPEN_CREATE = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
 
-def merge_block(text, begin, end, keys, append_existing=False):
-    lines = text.splitlines()
+def block_bounds(lines, begin, end):
+    """(first, last) line index of the one managed block, or None when it is absent."""
     starts = [i for i, line in enumerate(lines) if line == begin]
     ends = [i for i, line in enumerate(lines) if line == end]
     if len(starts) != len(ends) or len(starts) > 1 or (starts and starts[0] >= ends[0]):
         raise ValueError("managed authorized_keys block is malformed")
-    if starts:
-        old = lines[starts[0] + 1:ends[0]]
+    return (starts[0], ends[0]) if starts else None
+
+def merge_block(text, begin, end, keys, append_existing=False):
+    lines = text.splitlines()
+    bounds = block_bounds(lines, begin, end)
+    if bounds:
+        first, last = bounds
+        old = lines[first + 1:last]
         if append_existing:
             keys = list(dict.fromkeys(old + list(keys)))
-        lines = lines[:starts[0]] + [begin] + list(keys) + [end] + lines[ends[0] + 1:]
+        lines = lines[:first] + [begin] + list(keys) + [end] + lines[last + 1:]
     else:
         if append_existing:
             keys = list(dict.fromkeys(keys))
@@ -491,11 +497,8 @@ def marked_keys(username, begin, end):
         os.close(ssh_fd)
         os.close(home_fd)
     lines = text.splitlines()
-    starts = [i for i, line in enumerate(lines) if line == begin]
-    ends = [i for i, line in enumerate(lines) if line == end]
-    if len(starts) != len(ends) or len(starts) > 1 or (starts and starts[0] >= ends[0]):
-        raise ValueError("managed authorized_keys block is malformed")
-    return lines[starts[0] + 1:ends[0]] if starts else []
+    bounds = block_bounds(lines, begin, end)
+    return lines[bounds[0] + 1:bounds[1]] if bounds else []
 
 def set_block(username, begin, end, keys, append_existing=False):
     info = ensure_account(username)
@@ -645,10 +648,9 @@ def build_ssh_command(config: dict[str, Any]) -> list[str]:
         raise AccessError("connection.host is required")
     if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
         raise AccessError("connection.port is required")
-    if ssh_user != "root":
-        validate_username(ssh_user, "connection.ssh_user")
     if ssh_user == "root":
         raise AccessError("connection.ssh_user must be a non-root account with preconfigured sudo access")
+    validate_username(ssh_user, "connection.ssh_user")
     if not isinstance(identity, str) or not Path(identity).expanduser().is_file():
         raise AccessError("connection.identity_file must name an existing private key file")
     if not isinstance(known_hosts, str) or not Path(known_hosts).expanduser().is_file():
@@ -700,6 +702,14 @@ def load_team_config(path: Path) -> dict[str, Any]:
     return validate_config(_read_json(path))
 
 
+def _snapshot_request(config: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "mode": "snapshot",
+        "operator_username": config["operator"]["username"],
+        "member_usernames": [item["username"] for item in config["members"]],
+    }
+
+
 def main(argv: list[str] | None = None, *, runner: Callable[..., Any] = subprocess.run) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -715,12 +725,7 @@ def main(argv: list[str] | None = None, *, runner: Callable[..., Any] = subproce
                 raise AccessError("--apply requires --confirm-host to exactly match the configured host")
             if args.snapshot is not None:
                 raise AccessError("--snapshot cannot be used with --apply; live state must be checked")
-            requested = {
-                "mode": "snapshot",
-                "operator_username": config["operator"]["username"],
-                "member_usernames": [item["username"] for item in config["members"]],
-            }
-            snapshot = validate_snapshot(run_remote(config, requested, runner=runner), host)
+            snapshot = validate_snapshot(run_remote(config, _snapshot_request(config), runner=runner), host)
             plan = build_plan(config, snapshot)
             print(json.dumps(plan, indent=2, sort_keys=True))
             payload = {"mode": "apply", "operator": config["operator"], "members": config["members"]}
@@ -737,12 +742,7 @@ def main(argv: list[str] | None = None, *, runner: Callable[..., Any] = subproce
             else:
                 if not isinstance(host, str):
                     raise AccessError("connection.host is required for a live preview")
-                payload = {
-                    "mode": "snapshot",
-                    "operator_username": config["operator"]["username"],
-                    "member_usernames": [item["username"] for item in config["members"]],
-                }
-                snapshot_value = run_remote(config, payload, runner=runner)
+                snapshot_value = run_remote(config, _snapshot_request(config), runner=runner)
             print(json.dumps(build_plan(config, snapshot_value), indent=2, sort_keys=True))
     except AccessError as error:
         print(str(error), file=sys.stderr)
