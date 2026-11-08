@@ -103,8 +103,9 @@ need a different path.
        --execute "run-$(date -u +%Y%m%dT%H%M%SZ)" > "$HOME/run.log" 2>&1 < /dev/null &
      ```
 
-     Only `ABACUS_6A_*` variables reach the container. Add `--max-hours <h>` (or
-     `ABACUS_RUN_MAX_HOURS`) set to the runtime the caps leave, so a hung cell
+     Only `ABACUS_6A_*` variables reach the container. A headless run stops
+     itself after the config's `max_runtime_hours`; pass `--max-hours <h>` (or
+     `ABACUS_RUN_MAX_HOURS`) for the runtime the caps actually leave, so a hung cell
      is stopped (SIGTERM, notebook saved, `timing.json` has `timed_out: true`)
      instead of billing until someone notices.
 9. **Monitor.** `nvidia-smi` for GPU utilization, `tail -f ~/abacus/outputs/<run>/notebook.log`
@@ -131,7 +132,7 @@ need a different path.
 - A stopped VM reports `exited`. After `stop`, run `reconcile` once before `start`.
   `start` also needs `--acknowledge-manual-runtime --confirm-remaining-budget-reviewed`,
   and refuses unless estimated spend so far plus this start's worst case fits
-  under `max_total_usd` (the estimate counts stopped time, so it errs high).
+  under `max_total_usd` (running hours count at the GPU rate and stopped hours at the disk rate).
 - `manage.py` state lives in `~/.abacus/vast/` on the operator's machine. Deleting
   it orphans a running box; check the Vast console if state and reality disagree.
 - Passphrase-protected SSH keys need `ssh-add`; otherwise calls hang or fail.

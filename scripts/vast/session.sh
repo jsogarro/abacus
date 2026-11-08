@@ -179,7 +179,7 @@ money = lambda x: "unknown" if x is None else "$%.2f" % x
 print("Instance:           %s (%s)" % (s.get("instance_id"), s.get("actual_status")))
 print("Hours since create: %s" % ("unknown" if hours is None else "%.2f" % hours))
 print("Hourly rate:        %s/h" % money(rate))
-print("Estimated spend:    %s (an overestimate after a stop: stopped time counts)" % money(spend))
+print("Estimated spend:    %s (GPU rate while running, disk rate while stopped)" % money(spend))
 print("Caps:               $%.2f/h, %s total, %s h max runtime" % (c["max_hourly_usd"], money(total), c["max_runtime_hours"]))
 print("Budget remaining:   %s under max_total_usd" % money(None if spend is None else total - spend))
 if v.get("warning"):
@@ -199,7 +199,7 @@ rate = s.get("listed_hourly_usd")
 total = c["max_total_usd"]
 worst = None if rate is None else rate * c["max_runtime_hours"]
 money = lambda x: "unknown" if x is None else "$%.2f" % x
-print("Budget remaining: %s of %s (estimated spend so far %s; an overestimate, stopped time counts)" % (
+print("Budget remaining: %s of %s (estimated spend so far %s: GPU rate while running, disk rate while stopped)" % (
     money(None if spend is None else total - spend), money(total), money(spend)))
 print("This start can add up to %s (%s h at the listed rate)." % (money(worst), c["max_runtime_hours"]))
 ' "$1" "$CONFIG"

@@ -156,14 +156,20 @@ The $100 value does not cap the account balance or cumulative charges. The
 operator must stop the instance manually, monitor actual spend, and destroy it
 after preserving outputs to end retained-storage charges. `status` and `start`
 report `cost_visibility`: hours since create, estimated spend at the recorded
-hourly rate (an overestimate after a stop, since stopped time is counted), and
+hourly rate for the hours the box ran plus the disk rate for the hours it was
+stopped (a state from before running time was tracked charges every hour at the
+GPU rate), and
 a warning once the runtime deadline or `max_total_usd` estimate is passed.
 `start` is cumulative: it refuses unless the estimated spend so far plus this
 start's worst case (hourly price times `max_runtime_hours`) fits under
 `max_total_usd`, and refuses when the recorded state cannot say what was spent.
-The estimate counts every hour since create, stopped time included, so it errs
-high; raise `max_total_usd` (never above $100) only after checking the Vast
-bill. Validation refuses `max_hourly_usd` above $5, `max_runtime_hours` above 72,
+Running time is banked when `stop` or `reconcile` confirms the box stopped; if
+that was never confirmed, the open interval keeps counting at the GPU rate, which
+errs high. A box that ran an hour and then sat stopped for two days therefore
+costs about an hour of GPU plus its disk in the estimate and can still start to
+hand back its outputs. When the budget is genuinely used up, `start` says so:
+raise `max_total_usd` (never above $100) only after checking the Vast bill, or
+destroy the box and lose what is on it. Validation refuses `max_hourly_usd` above $5, `max_runtime_hours` above 72,
 and `max_total_usd` above $100 for a single run.
 
 A fresh VM logs you in as root. Prepare the host once from your local checkout
@@ -274,7 +280,10 @@ python3 scripts/vast/serve_notebook.py --root "$HOME/abacus" \
 ```
 
 A hung cell would otherwise bill until someone notices. `--max-hours <h>` (or
-`ABACUS_RUN_MAX_HOURS`, no limit when unset) stops the run after that long: the
+`ABACUS_RUN_MAX_HOURS`) stops the run after that long, and when neither is given
+a headless run defaults to `rental.max_runtime_hours` from the staged
+`infra/vast/instance.json` (with a warning and no limit if that file is missing).
+Interactive JupyterLab has no limit at all, so stop the box when you finish. The
 container gets SIGTERM, the runner saves the notebook as far as it got, and
 `timing.json` records `timed_out: true` and exit code 124. Set it to the
 runtime you have left. `execute_notebook.py` also saves on SIGTERM, so a plain

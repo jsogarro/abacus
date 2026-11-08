@@ -134,7 +134,7 @@ freeze_driver_and_kernel() {
     kernel="$(uname -r)"
     wait_for_dpkg_lock || return 1
     while IFS=' ' read -r state package; do
-        [[ "$state" == "ii" ]] || continue
+        [[ "$state" == "ii" || "$state" == "hi" ]] || continue  # hi: installed and already held
         case "$package" in
             nvidia-container-*|libnvidia-container*) continue ;;
         esac

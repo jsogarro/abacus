@@ -96,7 +96,13 @@ exit 0''',
             self.bin,
             "dpkg-query",
             log
-            + "\nprintf 'ii  nvidia-driver-580-server\\nun  nvidia-utils\\nii  nvidia-container-toolkit\\n"
+            + f"""
+if {flag("already-held")}; then
+  printf 'hi  nvidia-driver-580-server\\nhi  linux-image-6.8.0-1-generic\\nii  nvidia-container-toolkit\\n'
+  exit 0
+fi
+"""
+            + "printf 'ii  nvidia-driver-580-server\\nun  nvidia-utils\\nii  nvidia-container-toolkit\\n"
             "ii  libnvidia-container1\\nii  nvidia-container-toolkit-base\\nii  libnvidia-container-tools\\n"
             "ii  linux-image-6.8.0-1-generic\\n'",
         )
@@ -311,6 +317,17 @@ class HostPrepUpgradeTests(unittest.TestCase):
         self.assertEqual(hold, "apt-mark hold nvidia-driver-580-server linux-image-6.8.0-1-generic")
         for toolkit in ("nvidia-container-toolkit", "libnvidia-container"):
             self.assertNotIn(toolkit, hold)
+
+    def test_a_rerun_on_a_held_host_keeps_the_holds_without_warning(self) -> None:
+        # dpkg reports a held package as `hi`, not `ii`, so a rerun used to find nothing to hold.
+        self.harness.flag("already-held")
+        self.harness.holds.write_text("nvidia-driver-580-server\nlinux-image-6.8.0-1-generic\n", encoding="utf-8")
+
+        result = self.harness.run("--operator", "abacus")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("no apt-managed", result.stderr)
+        self.assertIn("apt-mark hold nvidia-driver-580-server linux-image-6.8.0-1-generic", self.harness.calls())
 
     def test_confirms_the_holds_with_showhold(self) -> None:
         self.harness.run("--operator", "abacus")

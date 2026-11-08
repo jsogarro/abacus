@@ -33,8 +33,8 @@ estimated spend so far against `max_total_usd`, not just that start, and
 restarting or reusing a box past its limits asks you to confirm the budget
 review (`--yes` does not answer it). The caps are still checks before an
 action, not an automatic shutdown, so watch `session.sh costs` during long
-runs. A headless run takes `--max-hours` (or `ABACUS_RUN_MAX_HOURS`) to stop a
-hung notebook; nothing else ends one.
+runs. A headless run stops itself after `max_runtime_hours` (or `--max-hours`);
+JupyterLab has no limit, and nothing else ends a hung notebook.
 
 ## Stopping gives the GPU away
 

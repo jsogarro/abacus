@@ -325,8 +325,10 @@ class VastNotebookTests(unittest.TestCase):
                     expired, stop_result,
                 ]
                 with mock.patch.object(MODULE.subprocess, "run", side_effect=results), \
-                        mock.patch.object(MODULE.subprocess, "Popen", mock.MagicMock()):
+                        mock.patch.object(MODULE.subprocess, "Popen", mock.MagicMock()), \
+                        contextlib.redirect_stderr(__import__("io").StringIO()) as err:
                     code = MODULE.timed_execute(self.root, name, monotonic=iter([0.0, 7200.0]).__next__, max_hours=1.0)
+                self.assertIn("docker ps", err.getvalue())
                 record = json.loads((self.root / "outputs" / name / "timing.json").read_text(encoding="utf-8"))
                 self.assertEqual(code, 124)
                 self.assertTrue(record["timed_out"])
