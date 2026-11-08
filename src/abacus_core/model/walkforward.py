@@ -15,6 +15,7 @@ origin; this module fits the real model per fold.
 from __future__ import annotations
 
 import copy
+import functools
 import gc
 import hashlib
 import importlib
@@ -343,7 +344,8 @@ def build_joint_fold_inputs(
     The training set is ``design.positions`` and the forecasts are ``test_rows.positions``, with
     ``test_rows.exclusions`` recorded. The scale and both heads come from one ``fit_fold_heads`` call
     on D-052's mask over the selected batches. ``make_head`` deep-copies the untrained OLS template,
-    so no fit sees another's trained weights. ``head_report`` carries that fit's rank and column count
+    so no fit sees another's trained weights; it is a ``functools.partial``, not a closure, so the inputs
+    pickle for a spawned worker. ``head_report`` carries that fit's rank and column count
     (D-058); a rank-deficient design is reported, not refused. Histories and OLS are the caller's and
     ``decomposition``'s. The test rows carry no horizon or lag, so a matrix built for another horizon or
     lag of the same width, or with its rows shuffled, cannot be detected here; only the row count is checked.
@@ -369,7 +371,7 @@ def build_joint_fold_inputs(
     inputs = build_fold_inputs(
         fold, horizon, panels, targets, target_nodes, edge_index, edge_type, arm=arm, train_positions=rows,
         test_positions=test, test_exclusions=test_rows.exclusions,
-        make_head=lambda: copy.deepcopy(template), head_features=grid, scale=scale,
+        make_head=functools.partial(copy.deepcopy, template), head_features=grid, scale=scale,
     )
     return replace(inputs, head_report=report)
 

@@ -4,6 +4,7 @@ The toy fold of ``tests/shared`` (4 nodes, 3 edges, hidden 4) has too few scatte
 matmuls to show a size-dependent nondeterminism or float-order drift, which are what the GPU tier exists to catch.
 Values are random, so it checks the numerics of the kernels, not the model's accuracy.
 """
+import functools
 import sys
 from pathlib import Path
 
@@ -34,7 +35,7 @@ def production_inputs(*, head: bool = True) -> FoldInputs:
     source = torch.randint(0, N_NODES, (N_EDGES,), generator=gen)
     destination = (source + 1 + torch.randint(0, N_NODES - 1, (N_EDGES,), generator=gen)) % N_NODES   # no self-loops
     edge_type = torch.randint(0, NUM_RELATIONS, (N_EDGES,), generator=gen)
-    extra = {"make_head": lambda: nn.Linear(2, 1), "head_features": torch.randn(months, 2, generator=gen)} if head else {}
+    extra = {"make_head": functools.partial(nn.Linear, 2, 1), "head_features": torch.randn(months, 2, generator=gen)} if head else {}
     return build_fold_inputs(window, HORIZON, {p: panel for p in range(months)}, target, (0,),
                              torch.stack([source, destination]), edge_type, **extra)
 

@@ -6,6 +6,7 @@ and refuse to start if it fails. It reuses the synthetic fold builders of ``test
 """
 import contextlib
 import dataclasses
+import functools
 import json
 import os
 import subprocess
@@ -128,7 +129,7 @@ class CudaFitTests(unittest.TestCase):
             def to(self, *args, **kwargs):
                 return self
 
-        data = dataclasses.replace(production_inputs(), make_head=lambda: StuckHead(2, 1))
+        data = dataclasses.replace(production_inputs(), make_head=functools.partial(StuckHead, 2, 1))
         with self.assertRaisesRegex(RuntimeError, "not on the GPU"):
             fit_one(production_spec(), data, device="cuda")
 

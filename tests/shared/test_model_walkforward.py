@@ -1,7 +1,9 @@
 """Tasks 6a.0.1, 6a.2.1, 6a.2.2, 6a.2.6: run matrix, OOS execution loop, λ contrast, seed ensembling."""
 import dataclasses
+import functools
 import inspect
 import math
+import pickle
 import types
 import unittest
 from types import SimpleNamespace
@@ -83,7 +85,7 @@ def inputs(h=1, fold_id=0, *, aux="none", head=False, absent_until=0, arm="arm1"
         targets, nodes = torch.cat([cpi[:, None], extra], dim=1), (0, 1, 2, 3)
     kwargs = dict(membership)
     if head:
-        kwargs = {"make_head": lambda: nn.Linear(2, 1), "head_features": torch.randn(months, 2, generator=gen)}
+        kwargs = {"make_head": functools.partial(nn.Linear, 2, 1), "head_features": torch.randn(months, 2, generator=gen)}
     return build_fold_inputs(window, h, {p: panel for p in range(months)}, targets, nodes, *edges, arm=arm, **kwargs)
 
 
@@ -638,6 +640,14 @@ class JointAdapterTests(unittest.TestCase):
         self.assertFalse(torch.equal(data.train.y, labels[picks]))   # the shape alone differs
         self.assertTrue(torch.equal(data.train.y[:, 0], labels[picks]))
         self.assertTrue(torch.equal(data.test.y_mask[:, 0], torch.isfinite(labels[list(case.rows.positions)])))
+
+    def test_joint_inputs_survive_a_pickle_round_trip(self):        # a spawned CUDA worker receives them as bytes
+        data = self.joint().data
+        again = pickle.loads(pickle.dumps(data))
+        self.assertEqual(inputs_digest(again, initial_head_state=again.make_head().state_dict()),
+                         inputs_digest(data, initial_head_state=data.make_head().state_dict()))
+        self.assertEqual([f.value for f in fit_one(spec(h=6, epochs=1), again).forecasts],
+                         [f.value for f in fit_one(spec(h=6, epochs=1), data).forecasts])
 
     def test_headed_fits_cross_a_forked_worker_like_serial_ones(self):
         case = self.joint()
