@@ -67,7 +67,7 @@ def forwarded_settings() -> dict[str, str]:
     return {k: v for k, v in sorted(os.environ.items()) if k.startswith(FORWARDED_PREFIX)}
 
 
-def _container_prefix(root: Path) -> tuple[list[str], str, str]:
+def _container_prefix(root: Path) -> tuple[list[str], str]:
     source, image, expected_id = runtime_for(root)
     inspected = subprocess.run(
         ["docker", "image", "inspect", "--format", "{{.Id}}", image],
@@ -85,13 +85,13 @@ def _container_prefix(root: Path) -> tuple[list[str], str, str]:
         "--mount", f"type=bind,source={root / 'outputs'},target=/outputs",
         "--workdir", "/work",
     ]
-    return prefix, image, expected_id
+    return prefix, image
 
 
 def docker_command(root: Path, port: int) -> list[str]:
     if port < 1024 or port > 65535:
         raise NotebookError("port must be between 1024 and 65535")
-    prefix, image, _ = _container_prefix(root)
+    prefix, image = _container_prefix(root)
     return [
         *prefix, "--publish", f"127.0.0.1:{port}:8888", image, "python", "-m", "jupyterlab",
         "--ip=0.0.0.0", "--port=8888", "--no-browser", "--ServerApp.root_dir=/work",
@@ -101,7 +101,7 @@ def docker_command(root: Path, port: int) -> list[str]:
 def execute_command(root: Path, run_name: str) -> list[str]:
     if not RUN_NAME.fullmatch(run_name):
         raise NotebookError("run name must be 1-64 letters, digits, dots, underscores, or hyphens")
-    prefix, image, _ = _container_prefix(root)
+    prefix, image = _container_prefix(root)
     settings = [arg for k, v in forwarded_settings().items() for arg in ("--env", f"{k}={v}")]
     # The notebook reads only the staged source, so the headless run gets no network. Jupyter keeps
     # the default bridge: its port is published through it. The name lets a deadline `docker stop` it.

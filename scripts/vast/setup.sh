@@ -17,6 +17,13 @@ readonly CUDA_RUNTIME_VERSION="12.8"
 readonly TORCH_INDEX_URL="https://download.pytorch.org/whl/cu128"
 readonly PYPI_INDEX_URL="https://pypi.org/simple"
 
+# Flags for every container that imports the staged source: unprivileged, read-only, no capabilities.
+# They run as the operator because the source is staged 0750, which a capability-free root cannot read.
+readonly SANDBOX_RUN=(
+    --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL
+    --env HOME=/tmp
+)
+
 BUILD_CONTEXT=""
 SETUP_LOCK_DIR=""
 SETUP_MANIFEST_PATH=""
@@ -416,11 +423,7 @@ run_runtime_probe() {
     local probe_code=""
 
     probe_code="$(runtime_probe_code)"
-    # Unprivileged and read-only: the probe imports code from the staged source. It runs as the
-    # operator because setup.sh stages that source 0750, which a capability-free root cannot read.
-    docker run --rm --network none \
-        --user "$(id -u):$(id -g)" --read-only --tmpfs /tmp --security-opt no-new-privileges --cap-drop ALL \
-        --env HOME=/tmp \
+    docker run --rm --network none "${SANDBOX_RUN[@]}" \
         --mount "type=bind,source=$source_snapshot,target=/work,readonly" \
         --workdir /work "$image_tag" \
         python -c "$probe_code" "$TORCH_VERSION" "$CUDA_RUNTIME_VERSION" 3.12.8 \
