@@ -1666,6 +1666,23 @@ class MainCommandLineTests(unittest.TestCase):
                 with self.subTest(command=command, flags=flags):
                     self.assertRefused(command, *flags)
 
+    def test_abbreviated_flags_are_refused(self) -> None:
+        # A prefix of an acknowledgement must not count as the acknowledgement.
+        for command, flags in (
+            ("create", ("--offer-id", "5", "--ack")),
+            ("create", ("--offer", "5", self.ACK)),
+            ("create", ("--offer-id", "5", self.ACK, "--readiness", "60")),
+            ("create", ("--offer-id", "5", self.ACK, "--poll", "3")),
+            ("start", ("--ack", self.BUDGET)),
+            ("start", (self.ACK, "--confirm")),
+            ("destroy", ("--instance", "7")),
+            ("destroy", ("--instance-id", "7", "--ack")),
+            ("reconcile", ("--confirm-instance", "9")),
+            ("plan", ("--conf", str(self.config))),
+        ):
+            with self.subTest(command=command, flags=flags):
+                self.assertRefused(command, *flags)
+
     def test_create_and_destroy_require_their_ids(self) -> None:
         self.assertRefused("create", self.ACK, mentioning="--offer-id")
         self.assertRefused("destroy", "--ack-data-loss", mentioning="--instance-id")

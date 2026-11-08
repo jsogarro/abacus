@@ -2095,7 +2095,7 @@ def _positive_id_argument(value: str) -> int:
 
 def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
     def parent(*flags: tuple[tuple[str, ...], dict[str, Any]]) -> argparse.ArgumentParser:
-        holder = argparse.ArgumentParser(add_help=False)
+        holder = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
         for names, options in flags:
             holder.add_argument(*names, **options)
         return holder
@@ -2118,13 +2118,13 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
             "start checks estimated spend so far plus its own worst case against the total cap"
         ),
     }))
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("validate", "plan", "status", "stop"):
-        commands.add_parser(name, parents=[common])
-    create = commands.add_parser("create", parents=[common, polling, acknowledged])
+        commands.add_parser(name, parents=[common], allow_abbrev=False)
+    create = commands.add_parser("create", parents=[common, polling, acknowledged], allow_abbrev=False)
     create.add_argument("--offer-id", type=_positive_id_argument, required=True)
-    start = commands.add_parser("start", parents=[common, polling, acknowledged])
+    start = commands.add_parser("start", parents=[common, polling, acknowledged], allow_abbrev=False)
     start.add_argument(
         "--confirm-remaining-budget-reviewed",
         action="store_true",
@@ -2133,10 +2133,10 @@ def _parse_args(argv: Sequence[str]) -> argparse.Namespace:
             "uses estimated spend since create, not your Vast bill"
         ),
     )
-    destroy = commands.add_parser("destroy", parents=[common])
+    destroy = commands.add_parser("destroy", parents=[common], allow_abbrev=False)
     destroy.add_argument("--instance-id", type=_positive_id_argument, required=True)
     destroy.add_argument("--ack-data-loss", action="store_true")
-    reconcile = commands.add_parser("reconcile", parents=[common])
+    reconcile = commands.add_parser("reconcile", parents=[common], allow_abbrev=False)
     reconcile.add_argument(
         "--confirm-no-instance-and-no-pending-create-after-review",
         help=(
