@@ -409,6 +409,20 @@ class ReadOnlyPlanTests(unittest.TestCase):
             )
         )
 
+    def test_identity_accepts_the_tag_vast_resolves_for_an_untagged_image(self) -> None:
+        # Live Vast reports the template's image with the tag it resolved
+        # (observed 2026-11-08: docker.io/vastai/kvm:cuda-12.9.1-auto).
+        config = vast_manage.validate_config(valid_config())
+        identity = vast_manage._resource_identity(config)
+        state = {"instance_id": 4242, "label": identity["label"], "identity": identity}
+        tagged = valid_instance(id=4242, image_uuid="docker.io/vastai/kvm:cuda-12.9.1-auto")
+        self.assertTrue(vast_manage._resource_matches(tagged, identity))
+        self.assertTrue(vast_manage._known_state_identity_matches(tagged, state))
+        for other in ("docker.io/vastai/kvm-evil", "docker.io/vastai/kvm-evil:tag", "different/image:tag"):
+            impostor = valid_instance(id=4242, image_uuid=other)
+            self.assertFalse(vast_manage._resource_matches(impostor, identity), other)
+            self.assertFalse(vast_manage._known_state_identity_matches(impostor, state), other)
+
     def test_provider_instance_fields_match_saved_template_and_image_identity(self) -> None:
         config = vast_manage.validate_config(valid_config())
         identity = vast_manage._resource_identity(config)
