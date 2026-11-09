@@ -606,6 +606,23 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.check_the_calls(seen, folds, namespace, matrix)
         self.assertIn('"period": "test"', printed)
 
+    def test_a_timing_run_can_raise_epochs_and_width_and_times_each_case(self):
+        import dataclasses
+        import json
+
+        from abacus_core.model.run_specs import CASES, enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
+        seen, _, _, printed = self.drive(
+            {"ABACUS_6A_FULL": "1", "ABACUS_6A_EPOCHS": "40", "ABACUS_6A_HIDDEN": "32"}, matrix)
+        self.assertEqual(seen.specs, tuple(dataclasses.replace(s, epochs=40, hidden=32) for s in matrix))
+        timing = json.loads(printed.split("6a.EXE timing: ")[1].splitlines()[0])
+        self.assertEqual(sorted(timing["fit_s_mean_by_case"]), sorted(CASES))
+        self.assertEqual((timing["epochs"], timing["hidden"]), ([40], [32]))
+        with self.assertRaisesRegex(ValueError, "approved selection"):
+            run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation", "ABACUS_6A_EPOCHS": "40"},
+                         {"t6a_validation_matrix": matrix})
+
     def test_an_existing_output_root_fails_before_any_frame_is_built(self):
         from abacus_core.model.run_specs import enumerate_runs
 
