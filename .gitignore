@@ -229,3 +229,8 @@ data/derived-v5/*
 # blocks other branches edit. The *.py files are already admitted by the
 # src/abacus_core/**/*.py rule above; only the directory needs re-admitting.
 !/src/abacus_core/model/
+
+# 6a Arm 1 GPU timing runs: executed notebooks and their outputs, kept so the
+# timing figures can be checked rather than trusted. Own block at the end.
+!/verification/6a-gpu-timing/
+!/verification/6a-gpu-timing/**
