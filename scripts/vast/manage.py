@@ -1101,15 +1101,17 @@ def _cost_visibility(state: dict[str, Any], now: datetime) -> dict[str, Any]:
     hourly = offer.get("dph_total_usd_per_hour")
     if elapsed is not None and _is_number(hourly):
         spend = round(_estimated_spend(state, offer, now, elapsed, hourly), 2)
+    stopped = state.get("status") == "stopped"   # past the deadline no longer matters; only storage bills
     warnings = []
     try:
-        if now > datetime.fromisoformat(state["runtime_deadline"]):
+        if not stopped and now > datetime.fromisoformat(state["runtime_deadline"]):
             warnings.append("runtime deadline exceeded; stop the instance")
     except (KeyError, TypeError, ValueError):
         pass
     max_total = offer.get("configured_max_total_usd")
     if spend is not None and _is_number(max_total) and spend > max_total:
-        warnings.append("estimated spend exceeds configured max_total_usd; stop the instance")
+        warnings.append("estimated spend exceeds configured max_total_usd; "
+                        + ("destroy the instance once its outputs are copied" if stopped else "stop the instance"))
     return {
         "elapsed_hours": elapsed,
         "estimated_spend_usd": spend,
