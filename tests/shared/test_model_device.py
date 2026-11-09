@@ -370,8 +370,62 @@ except RuntimeError as error:
         self.assertEqual(done.returncode, 0, done.stderr[-3000:])
         self.assertRegex(done.stdout, r"raised .*group 7")
 
+    def test_a_worker_that_dies_while_the_parent_builds_the_next_inputs_is_named(self):   # final review: submit raised bare
+        done = run_pool_script("""
+def lazy():
+    yield 7
+    yield 8
+    time.sleep(8)                                       # the parent is building inputs while the first two workers die
+    yield 9
+try:
+    list(walkforward._map_spawned(probe.die, lazy(), 2, describe=lambda item: f"group {item}"))
+except Exception as error:
+    print("raised", type(error).__name__, error)
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        self.assertRegex(done.stdout, r"raised RuntimeError .*group 7")
+
+    def test_forked_workers_die_when_the_parent_is_killed(self):                    # final review: only spawned ones did
+        with tempfile.TemporaryDirectory() as log:
+            run_pool_script("""
+import signal, threading
+def consume():
+    list(walkforward.map_forked(probe.where_then_hold, [1, 2, 3, 4], 2))
+threading.Thread(target=consume, daemon=True).start()
+while len(list(__import__("pathlib").Path(os.environ["SPAWN_PROBE_LOG"]).glob("*.pid"))) < 2:
+    time.sleep(0.2)
+os.kill(os.getpid(), signal.SIGKILL)
+""", env={"SPAWN_PROBE_LOG": log, "SPAWN_PROBE_SLEEP": "120"}, timeout=60)
+            pids = [int(p.stem) for p in Path(log).glob("*.pid")]
+            self.assertGreaterEqual(len(pids), 2)
+            self.assertEqual(wait_dead(pids, 30), [], "orphaned forked workers outlived the parent")
+
     def test_the_default_group_timeout_is_far_above_a_real_fit(self):              # H2: about 1 s on a GPU, 8 s on a CPU
         self.assertGreaterEqual(walkforward.GROUP_TIMEOUT_SECONDS, 600)
+
+    def test_only_plain_bytes_cross_to_and_from_a_spawned_worker(self):             # D-076: no /dev/shm tensors, no fds
+        done = run_pool_script("""
+import pickle
+from concurrent.futures import ProcessPoolExecutor
+sent, received = [], []
+submit, unwrap = ProcessPoolExecutor.submit, walkforward._unwrap
+def spy_submit(self, fn, *args):
+    sent.append(type(args[-1]).__name__)             # (fn, payload): the item is the last argument
+    return submit(self, fn, *args)
+def spy_unwrap(payload):
+    received.append(type(payload).__name__)
+    return unwrap(payload)
+ProcessPoolExecutor.submit, walkforward._unwrap = spy_submit, spy_unwrap
+rows = list(walkforward._map_spawned(probe.where, [torch.ones(3), torch.ones(3)], 2))
+direct = walkforward._call_spawned(probe.where, pickle.dumps(0))
+print(json.dumps({"sent": sent, "received": received, "direct": type(direct).__name__, "n": len(rows)}))
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["sent"], ["bytes", "bytes"])            # the tensor items were pickled to bytes first
+        self.assertEqual(out["received"], ["bytes", "bytes"])
+        self.assertEqual(out["direct"], "bytes")
+        self.assertEqual(out["n"], 2)
 
     def test_a_worker_exception_arrives_as_itself_or_as_a_faithful_wrapper(self):  # M1
         done = run_pool_script("""
@@ -382,7 +436,7 @@ for name, runner in (("spawn", lambda: list(walkforward._map_spawned(probe.raise
         try:
             runner()
         except Exception as error:
-            rows[f"{name}{item}"] = [type(error).__name__, str(error)]
+            rows[f"{name}{item}"] = [type(error).__name__, str(error), str(error.__cause__)]
 print(json.dumps(rows))
 """)
         self.assertEqual(done.returncode, 0, done.stderr[-3000:])
@@ -393,7 +447,8 @@ print(json.dumps(rows))
             self.assertEqual(rows[f"{name}1"][0], "WorkerError")
             self.assertIn("PrefixedError: delivery: late", rows[f"{name}1"][1])
             self.assertNotIn("delivery: delivery", rows[f"{name}1"][1])
-            self.assertEqual(rows[f"{name}2"], ["ValueError", "plain"])              # an ordinary exception is itself
+            self.assertEqual(rows[f"{name}2"][:2], ["ValueError", "plain"])          # an ordinary exception is itself
+            self.assertIn("in raise_for", rows[f"{name}2"][2])                       # and keeps the worker's traceback as its cause
 
     def test_a_spawn_initializer_failure_is_a_setup_error_not_a_dead_pool(self):    # M2
         done = run_pool_script("""
@@ -439,11 +494,20 @@ class PreflightTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "wrong sum"):
                 cuda_preflight("cuda")
 
-    def test_a_worker_that_could_not_start_is_not_blamed_on_the_gpu(self):          # M2
-        with mock.patch.object(walkforward, "_map_spawned", side_effect=walkforward.WorkerSetupError("PYTHONHASHSEED differs")):
-            with self.assertRaisesRegex(RuntimeError, "could not start.*PYTHONHASHSEED differs") as raised:
-                cuda_preflight("cuda")
-        self.assertNotIn("CUDA kernel", str(raised.exception))
+    def test_a_real_spawn_pool_that_refuses_its_settings_is_not_blamed_on_the_gpu(self):   # M2, no GPU needed
+        # The refusal happens before the probe runs, so a CPU box reaches the same path a GPU box would.
+        done = run_pool_script("""
+import dataclasses
+real = walkforward._worker_settings
+walkforward._worker_settings = lambda: dataclasses.replace(real(), env={**real().env, "PYTHONHASHSEED": "zzz"})
+try:
+    walkforward.cuda_preflight("cuda")
+except RuntimeError as error:
+    print("raised", error)
+""")
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        self.assertRegex(done.stdout, r"raised a spawned worker could not start: .*PYTHONHASHSEED")
+        self.assertNotIn("CUDA kernel", done.stdout)
 
     def test_an_unknown_device_is_rejected(self):
         with self.assertRaisesRegex(ValueError, "device"):
