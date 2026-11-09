@@ -1326,6 +1326,21 @@ class LifecycleTests(unittest.TestCase):
         )
         self.assertIn("max_total_usd", over["cost_visibility"]["warning"])
 
+    def test_a_stopped_box_past_its_deadline_is_not_told_to_stop(self) -> None:
+        self.ready_state(status="stopped", created_at=self.T0.isoformat(),
+                         runtime_deadline=(self.T0 + timedelta(hours=12)).isoformat())
+        late = vast_manage.run_status(
+            self.config, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0 + timedelta(hours=13),
+        )
+        self.assertIsNone(late["cost_visibility"]["warning"])
+        over = vast_manage.run_status(
+            self.config, state_file=self.state_file, runner=FakeVastCli(),
+            clock=lambda: self.T0 + timedelta(hours=41),
+        )
+        self.assertIn("max_total_usd", over["cost_visibility"]["warning"])
+        self.assertNotIn("stop the instance", over["cost_visibility"]["warning"])
+
     def test_status_loads_old_state_without_timestamps(self) -> None:
         self.ready_state()
         result = vast_manage.run_status(
