@@ -5126,6 +5126,7 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 
 
 # 6a.EXE-run: the selected base matrix (#83), in parallel and timed; only with ABACUS_6A_FULL=1.
+import dataclasses
 import json
 import os
 import pickle
@@ -5142,6 +5143,10 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     T6A_WORKERS = fit_workers()
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
     T6A_DEVICE = os.environ.get("ABACUS_6A_DEVICE", "cpu")
+    T6A_OVERRIDES = {k: int(os.environ[f"ABACUS_6A_{k.upper()}"]) for k in ("epochs", "hidden")
+                     if f"ABACUS_6A_{k.upper()}" in os.environ}  # a timing run's worst case, e.g. DU-007's 40 epochs, width 32
+    if T6A_OVERRIDES and T6A_PERIOD != "test":
+        raise ValueError("ABACUS_6A_EPOCHS and ABACUS_6A_HIDDEN would change an approved selection; use them on the test period only")
     with cuda_determinism(T6A_DEVICE):                                # an unknown or unavailable device fails before any work
         cuda_preflight(T6A_DEVICE)                                    # and so does a GPU that cannot run a kernel in a spawned worker
     if T6A_PERIOD == "test":
@@ -5166,6 +5171,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         t6a_full_specs = tuple(sorted(t6a_approved))
     else:
         raise ValueError(f"ABACUS_6A_PERIOD must be 'test' or 'validation', not {T6A_PERIOD!r}")
+    t6a_full_specs = tuple(dataclasses.replace(s, **T6A_OVERRIDES) for s in t6a_full_specs)
     if "ABACUS_6A_ROOT" in os.environ:                                # an existing root fails now, not after the fits
         t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
         t6a_out.mkdir(parents=True, exist_ok=False)
@@ -5231,6 +5237,9 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         "fit_s_mean": round(float(np.mean(t6a_fit_seconds)), 2),
         "fit_s_max": round(float(np.max(t6a_fit_seconds)), 2),
         "fit_hours": round(budget_hours(1, float(np.sum(t6a_fit_seconds))), 2),
+        "fit_s_mean_by_case": {c: round(float(np.mean([r.wall_seconds for r in t6a_full if r.spec.case == c])), 2)
+                               for c in sorted({r.spec.case for r in t6a_full})},
+        "epochs": sorted({s.epochs for s in t6a_full_specs}), "hidden": sorted({s.hidden for s in t6a_full_specs}),
         **device_timing(t6a_full, T6A_DEVICE, wall_seconds=t6a_clock["fits"] - t6a_clock["frames"]),   # raises unless every fit ran on the device
         "test_exclusions": sum(len(r.test_exclusions) for r in t6a_full if (r.spec.case, r.spec.seed) == (CASES[0], SEEDS[0])),
         "rank_deficient": [{"horizon": h, "fold_id": fold_id, "arm": arm}
