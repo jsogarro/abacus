@@ -220,6 +220,8 @@ matching `SKILL.md` before doing that task. Current skills:
 - `resolving-merge-conflicts`: bring `main` into a conflicting PR branch.
 - `fixing-ci-failures`: diagnose and fix a red `abacus-shared-tests` or
   `abacus-csv-quality` check.
+- `running-on-vast`: rent, prepare, and run on a Vast GPU VM, fetch the
+  outputs, and stop or destroy the box.
 
 The deterministic checks these skills rely on live in `scripts/code_map.py`
 (stdlib only, no Docker): `unused`, `docs` and `graph`.
