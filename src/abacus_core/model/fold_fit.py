@@ -17,6 +17,13 @@ first and then both heads on those rows, and refuses a design row the fit mask
 would drop.  The neural fit then trains on the same rows, so the OLS start and
 the gradient path cannot disagree about which origins the fold owns.
 
+That membership is D-052's mask, not the label table's presence alone: a row is
+trained on a target only when the label exists **and** the target's node is
+present at the origin, ``fit_mask & node_present``.  A node absent from every
+panel would otherwise contribute all of its labels and shift the fitted target
+mean.  The intersected mask drives the target scale, both heads and the loss, so
+there is one mask in the fit and not three.
+
 Zero-decoder identity
 ---------------------
 ``MLPDecoder`` starts with its output layer at zero, so at step 0 ``g = 0`` and
@@ -77,7 +84,7 @@ from .decomposition import (
     linear_terms,
 )
 from .decoder import MLPDecoder, ModelOutput, STGNN
-from .loss import TargetScale, supervised_loss
+from .loss import TargetScale, label_mask, supervised_loss
 from .rgat import RGATStack
 from .tcn import KERNEL_SIZE, CausalTCN, dilations_for_horizon, receptive_field
 from .tensors import OBSERVED, PanelTensor
@@ -212,6 +219,19 @@ class FoldInputs:
     ``labels`` and ``label_known_at`` are the CPI design labels and their
     publication dates on the fold's month grid; ``targets`` and ``fit_mask`` are
     the whole label table, CPI first.
+
+    ``scoring_labels`` is a **separate** column: the realised CPI target at each
+    origin, bounded by the label bound and *not* by the fold's publication
+    cutoff.  The training table is publication-masked as of the fold's first
+    forecast origin, so every held-out endpoint is NaN in it; scoring against
+    that column would leave the registered objective with nothing to score.  The
+    training columns stay masked, and the held-out rows read ``scoring_labels``.
+
+    ``node_present`` is D-052's presence flag on the fold's month grid, one
+    column per panel node: whether that node is observed at the origin month on
+    the origin's own as-of panel.  The loss mask is ``fit_mask & node_present``
+    at the target nodes, so a node absent from the panel contributes no training
+    label even when its level exists in the label table.
     """
 
     fold: FoldWindow
@@ -221,9 +241,11 @@ class FoldInputs:
     cpi_histories: Mapping[int, pd.Series[float]]
     component_histories: Mapping[int, Mapping[str, pd.Series[float]]]
     labels: tuple[float, ...]
+    scoring_labels: tuple[float, ...]
     label_known_at: tuple[pd.Timestamp, ...]
     targets: Tensor
     fit_mask: Tensor
+    node_present: Tensor
     target_nodes: tuple[int, ...]
     graph: FoldGraph
 
@@ -235,14 +257,24 @@ class FoldInputs:
         months = len(self.fold.month_ends)
         if len(self.labels) != months or len(self.label_known_at) != months:
             raise FoldFitError("labels and label_known_at must have one entry per month end")
+        if len(self.scoring_labels) != months:
+            raise FoldFitError("scoring_labels must have one entry per month end")
         if self.targets.dim() != 2 or self.targets.shape[0] != months:
             raise FoldFitError("targets must be [months, targets] on the fold's grid")
         if self.fit_mask.dtype != torch.bool or self.fit_mask.shape != self.targets.shape:
             raise FoldFitError("fit_mask must be a bool tensor shaped like targets")
+        if (
+            self.node_present.dtype != torch.bool
+            or self.node_present.dim() != 2
+            or self.node_present.shape[0] != months
+        ):
+            raise FoldFitError("node_present must be a bool tensor [months, nodes]")
         if len(self.target_nodes) != self.targets.shape[1]:
             raise FoldFitError("target_nodes must name one node per target column")
         if any(type(node) is not int or node < 0 for node in self.target_nodes):
             raise FoldFitError("target_nodes must be non-negative integers")
+        if self.target_nodes and max(self.target_nodes) >= self.node_present.shape[1]:
+            raise FoldFitError("target_nodes must index node_present's node axis")
         if not self.fold.train_positions:
             raise FoldFitError("the fold has no training positions")
         if not self.fold.test_positions:
@@ -459,7 +491,7 @@ def fit_one_fold(
         inputs.cpi_histories,
         inputs.component_histories,
         fold=inputs.fold,
-        labels=inputs.labels,
+        labels=inputs.scoring_labels,
         lag_months=inputs.lag_months,
     )
     if not test_rows.positions:
@@ -473,15 +505,22 @@ def fit_one_fold(
     seed_everything(seed)
     torch.manual_seed(seed)
 
-    ar_head, decomp_head, report, scale = fit_fold_heads(design, inputs.targets, inputs.fit_mask)
-
     rows = list(design.positions)
+    # D-052: a label counts only where it exists AND its node is present at the
+    # origin, so a node absent from the panel contributes no training label.  The
+    # same intersected mask drives the target scale, the heads and the loss.
+    train_mask = inputs.fit_mask.clone()
+    train_mask[rows] = label_mask(
+        inputs.fit_mask[rows], inputs.node_present[rows], inputs.target_nodes
+    )
+    ar_head, decomp_head, report, scale = fit_fold_heads(design, inputs.targets, train_mask)
+
     lookback = receptive_field(KERNEL_SIZE, dilations_for_horizon(horizon))
     x = lookback_windows(inputs.panels, rows, lookback)
     x_ar = torch.from_numpy(design.ar_matrix).to(torch.float32)
     x_spread = torch.from_numpy(design.spread_matrix).to(torch.float32)
     y = torch.nan_to_num(inputs.targets[rows]).to(torch.float32)
-    mask = inputs.fit_mask[rows]
+    mask = train_mask[rows]
 
     x_test = lookback_windows(inputs.panels, list(test_rows.positions), lookback)
     x_ar_test = torch.from_numpy(test_rows.ar_matrix).to(torch.float32)
@@ -559,7 +598,8 @@ def fit_one_fold(
         test_predictions=test_fitted,
         test_step_zero_predictions=test_step_zero,
         test_labels=np.array(
-            [inputs.labels[position] for position in test_rows.positions], dtype=np.float64
+            [inputs.scoring_labels[position] for position in test_rows.positions],
+            dtype=np.float64,
         ),
         test_exclusions=MappingProxyType(test_exclusions),
         target_scale=TargetScale(scale.mean.clone(), scale.scale.clone()),

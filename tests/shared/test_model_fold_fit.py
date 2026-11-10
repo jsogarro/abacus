@@ -37,7 +37,7 @@ from abacus_core.model.fold_fit import (
     lookback_windows,
 )
 from abacus_core.model.tensors import PanelTensor
-from abacus_core.tuning.providers import SyntheticProvider
+from abacus_core.tuning.providers import RealDataProvider, SyntheticProvider
 from abacus_core.tuning.registry import (
     CPI_ONLY_LOSS_WEIGHT,
     DF_FLOORS,
@@ -215,6 +215,55 @@ class HeldOutRowTests(unittest.TestCase):
                     p: v for p, v in inputs.cpi_histories.items() if p != held_out
                 },
             )
+
+
+class NodeAbsenceTests(unittest.TestCase):
+    """D-052: the loss mask is ``fit_mask & node_present``, not the label table alone.
+
+    The defect was that ``fit_mask`` used ``np.isfinite(values)`` — the label
+    levels exist — and never asked whether the node was present in the origin's
+    input window.  A node absent from every panel therefore contributed all of
+    its training labels and shifted the fitted target mean.
+    """
+
+    ABSENT_NODE = 1        # CPILFENS, an auxiliary target and panel node
+
+    def bundle_without(self, node_index: int):
+        """The synthetic bundle with one node's features and observed flags zeroed."""
+        synthetic = provider()
+        canonical = synthetic.canonical_inputs
+        panels = {}
+        for position, panel in canonical.panels.items():
+            features = panel.features.clone()
+            features[:, node_index, :] = 0.0     # value, observed and calendar terms
+            panels[position] = PanelTensor(features, panel.months, panel.node_ids)
+        return RealDataProvider(replace(canonical, panels=panels)).fold_inputs(1, 0)
+
+    def test_an_absent_node_contributes_no_training_label(self):
+        present = provider().fold_inputs(1, 0)
+        absent = self.bundle_without(self.ABSENT_NODE)
+        # Only presence changed: the labels and the label table are identical.
+        torch.testing.assert_close(absent.targets, present.targets, rtol=0, atol=0, equal_nan=True)
+        self.assertEqual(absent.fit_mask.tolist(), present.fit_mask.tolist())
+        self.assertFalse(bool(absent.node_present[:, self.ABSENT_NODE].any()))
+        self.assertTrue(
+            bool(present.node_present[list(present.fold.train_positions), self.ABSENT_NODE].all())
+        )
+
+        absent_fit = fit_one_fold(absent, head=HEAD, neural=NEURAL, lam=0.2, seed=0)
+        present_fit = fit_one_fold(present, head=HEAD, neural=NEURAL, lam=0.2, seed=0)
+        self.assertEqual(int(absent_fit.train_mask[:, self.ABSENT_NODE].sum()), 0)
+        self.assertGreater(int(present_fit.train_mask[:, self.ABSENT_NODE].sum()), 0)
+        # The absent node's labels no longer set its target mean; the CPI mean and
+        # scale, which no absence touched, are bit-identical between the two runs.
+        self.assertEqual(float(absent_fit.target_scale.mean[self.ABSENT_NODE]), 0.0)
+        self.assertNotEqual(float(present_fit.target_scale.mean[self.ABSENT_NODE]), 0.0)
+        self.assertEqual(
+            float(absent_fit.target_scale.mean[0]), float(present_fit.target_scale.mean[0])
+        )
+        self.assertEqual(
+            float(absent_fit.target_scale.scale[0]), float(present_fit.target_scale.scale[0])
+        )
 
 
 class EpochBudgetTests(unittest.TestCase):

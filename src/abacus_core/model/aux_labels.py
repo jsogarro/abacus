@@ -38,13 +38,25 @@ know which one did:
 
 The DU-001 oldest-vintage proxy is the one allowed exception, and it is bounded
 by date rather than by a tag.  A series listed in ``proxy_nodes`` is admitted as
-a proxy at an origin only while that origin's as-of date precedes the series'
-first archived vintage ``FV_s``; from ``FV_s`` onward the ordinary publication
-rule applies again, so an unpublished value is masked.  The admitted value must
-be the oldest vintage itself — the caller supplies it and the module verifies it
-— because "the latest level with the mask switched off" is exactly what DU-001
+a proxy at a month only while that month's as-of date precedes the series' first
+archived vintage ``FV_s``; from ``FV_s`` onward the ordinary publication rule
+applies again, so an unpublished value is masked.  The admitted value must be
+the oldest vintage itself — the caller supplies it and the module verifies it —
+because "the latest level with the mask switched off" is exactly what DU-001
 forbids.  CPI is the target node and is proxied on the same terms as any other
 series.
+
+Each endpoint is admitted on its own terms, because the label reads two months::
+
+    origin_ok   = origin published by the cutoff   | origin is a verified proxy
+    endpoint_ok = endpoint published by the cutoff | endpoint is a verified proxy
+    admitted    = endpoint & presence & origin_ok & endpoint_ok
+
+A single flag computed on the origin row cannot stand in for both: the origin's
+proxy says nothing about ``t + h``, so a pre-vintage origin would be trained on a
+later revision of the endpoint.  The two checks are therefore separate, and the
+mixed case is legitimate — an origin that only the proxy can supply beside an
+endpoint the publication cutoff already covers.
 
 Purity
 ------
@@ -101,9 +113,12 @@ class AuxiliaryLabels:
     auxiliary_nodes: tuple[str, ...]
     labels: Tensor              # [months, 1 + K] float32; NaN where fit_mask is False
     endpoint_mask: Tensor       # [months, 1 + K] bool
-    publication_mask: Tensor    # [months, 1 + K] bool
+    publication_mask: Tensor    # [months, 1 + K] bool; origin AND endpoint published
+    origin_publication_mask: Tensor    # [months, 1 + K] bool; the origin month only
+    endpoint_publication_mask: Tensor  # [months, 1 + K] bool; the t + h month only
     presence_mask: Tensor       # [months, 1 + K] bool
-    proxy_mask: Tensor          # [months, 1 + K] bool
+    proxy_mask: Tensor          # [months, 1 + K] bool; the ORIGIN's proxy
+    endpoint_proxy_mask: Tensor  # [months, 1 + K] bool; the t + h endpoint's proxy
 
     def __post_init__(self) -> None:
         columns = 1 + len(self.auxiliary_nodes)
@@ -115,10 +130,25 @@ class AuxiliaryLabels:
             raise AuxiliaryLabelError("the target node cannot also be an auxiliary node")
         if self.labels.dim() != 2 or self.labels.shape[1] != columns:
             raise AuxiliaryLabelError(f"labels must be [months, {columns}]")
-        for name in ("endpoint_mask", "publication_mask", "presence_mask", "proxy_mask"):
+        for name in (
+            "endpoint_mask",
+            "publication_mask",
+            "origin_publication_mask",
+            "endpoint_publication_mask",
+            "presence_mask",
+            "proxy_mask",
+            "endpoint_proxy_mask",
+        ):
             mask = getattr(self, name)
             if mask.dtype != torch.bool or mask.shape != self.labels.shape:
                 raise AuxiliaryLabelError(f"{name} must be a bool tensor shaped like labels")
+        if not bool(
+            torch.equal(
+                self.publication_mask,
+                self.origin_publication_mask & self.endpoint_publication_mask,
+            )
+        ):
+            raise AuxiliaryLabelError("publication_mask must be both endpoints published")
         if bool(torch.isnan(self.labels[self.fit_mask]).any()):
             raise AuxiliaryLabelError("an admitted label is NaN")
 
@@ -129,15 +159,20 @@ class AuxiliaryLabels:
 
     @property
     def fit_mask(self) -> Tensor:
-        """D.1 + D.052 + DU-001: endpoint available, node present, and published or proxied.
+        """D.1 + D.052 + DU-001: endpoint available, node present, both endpoints admitted.
 
-        ``publication_mask`` is the ordinary claim (both endpoints published inside
-        the caller's information set); ``proxy_mask`` is DU-001's date-bounded
-        oldest-vintage fallback, already False from the series' first vintage
-        onward.  An admitted cell is therefore either published or a verified
-        proxy, never merely unpublished with a tag attached.
+        Each endpoint is admitted on its own: ``origin_publication_mask |
+        proxy_mask`` for the origin and ``endpoint_publication_mask |
+        endpoint_proxy_mask`` for ``t + h``.  ``publication_mask`` is their
+        conjunction — the ordinary claim that both endpoints were published — and
+        the two proxies are DU-001's date-bounded, value-verified oldest-vintage
+        fallback for each endpoint separately.  A proxied origin therefore cannot
+        carry an endpoint that is merely unpublished, while an origin the proxy
+        supplies beside an already-published endpoint is admitted.
         """
-        return self.endpoint_mask & self.presence_mask & (self.publication_mask | self.proxy_mask)
+        origin_ok = self.origin_publication_mask | self.proxy_mask
+        endpoint_ok = self.endpoint_publication_mask | self.endpoint_proxy_mask
+        return self.endpoint_mask & self.presence_mask & origin_ok & endpoint_ok
 
     @property
     def columns(self) -> int:
@@ -237,17 +272,19 @@ def build_auxiliary_labels(
     caller error rather than a silent "everything is published".
 
     ``proxy_nodes`` names series that may use DU-001's oldest-vintage fallback.
-    DU-001 is narrower than a permanent tag: a series is proxied at an origin
-    only while that origin's as-of date — the end of the origin month, the date
-    at which the origin's own information set is complete — precedes the
-    series' first archived vintage ``FV_s``.  From ``FV_s`` onward the ordinary
-    publication rule applies again, so an unpublished value is masked rather
-    than admitted.  The caller therefore supplies ``proxy_first_vintage``
-    (``FV_s`` per node) and ``proxy_oldest_levels`` (that vintage's values on the
-    same month grid): an admitted proxy must *be* the oldest vintage, and a
-    claim the inputs cannot verify raises instead of being admitted silently.
-    CPI is not excluded — it is the target node and may be proxied on exactly
-    the same terms as any other series.
+    DU-001 is narrower than a permanent tag: a series is proxied at a month only
+    while that month's as-of date — the end of the month, the date at which the
+    month's own information set is complete — precedes the series' first archived
+    vintage ``FV_s``.  From ``FV_s`` onward the ordinary publication rule applies
+    again, so an unpublished value is masked rather than admitted.  The caller
+    therefore supplies ``proxy_first_vintage`` (``FV_s`` per node) and
+    ``proxy_oldest_levels`` (that vintage's values on the same month grid): an
+    admitted proxy must *be* the oldest vintage, and a claim the inputs cannot
+    verify raises instead of being admitted silently.  Each endpoint of the label
+    is admitted on its own, so the origin's proxy never stands in for the
+    endpoint's publication and the endpoint's proxy never stands in for the
+    origin's.  CPI is not excluded — it is the target node and may be proxied on
+    exactly the same terms as any other series.
     """
     steps = _check_horizon(horizon)
     months = _monthly_index(levels, "levels")
@@ -281,7 +318,8 @@ def build_auxiliary_labels(
     endpoint &= np.asarray(endpoint_month <= bound, dtype=bool)[:, None]
 
     presence = np.isfinite(values)
-    publication = np.ones((count, columns), dtype=bool)
+    origin_known = np.ones((count, columns), dtype=bool)
+    endpoint_known = np.ones((count, columns), dtype=bool)
     if endpoint_known_at is not None:
         if label_known_by is None:
             raise AuxiliaryLabelError("endpoint_known_at requires label_known_by")
@@ -291,9 +329,9 @@ def build_auxiliary_labels(
         endpoint_known = np.zeros((count, columns), dtype=bool)
         if count > steps:
             endpoint_known[: count - steps] = known[steps:] <= cutoff
-        publication = origin_known & endpoint_known
     elif label_known_by is not None:
         raise AuxiliaryLabelError("label_known_by requires endpoint_known_at")
+    publication = origin_known & endpoint_known
 
     proxy = _proxy_mask(
         months,
@@ -303,8 +341,11 @@ def build_auxiliary_labels(
         proxy_first_vintage=proxy_first_vintage,
         proxy_oldest_levels=proxy_oldest_levels,
     )
+    endpoint_proxy = _shift_to_endpoint(proxy, steps)
 
-    admitted = endpoint & presence & (publication | proxy)
+    origin_ok = origin_known | proxy
+    endpoint_ok = endpoint_known | endpoint_proxy
+    admitted = endpoint & presence & origin_ok & endpoint_ok
     labels = np.where(admitted, labels, np.nan)
     return AuxiliaryLabels(
         horizon=steps,
@@ -313,9 +354,26 @@ def build_auxiliary_labels(
         labels=torch.from_numpy(labels).to(torch.float32),
         endpoint_mask=torch.from_numpy(endpoint),
         publication_mask=torch.from_numpy(publication),
+        origin_publication_mask=torch.from_numpy(origin_known),
+        endpoint_publication_mask=torch.from_numpy(endpoint_known),
         presence_mask=torch.from_numpy(presence),
         proxy_mask=torch.from_numpy(proxy),
+        endpoint_proxy_mask=torch.from_numpy(endpoint_proxy),
     )
+
+
+def _shift_to_endpoint(mask: NDArray[np.bool_], steps: int) -> NDArray[np.bool_]:
+    """Move a per-month mask to the origin rows whose ``t + steps`` endpoint it describes.
+
+    A cell at ``t + steps`` becomes the cell at origin ``t``; the last ``steps``
+    origins have no endpoint on the grid and stay False, which is the same rule
+    ``endpoint_mask`` applies.
+    """
+    count = mask.shape[0]
+    shifted = np.zeros_like(mask)
+    if count > steps:
+        shifted[: count - steps] = mask[steps:]
+    return shifted
 
 
 def _proxy_mask(
@@ -327,13 +385,19 @@ def _proxy_mask(
     proxy_first_vintage: Mapping[str, DateLike] | None,
     proxy_oldest_levels: pd.DataFrame | None,
 ) -> NDArray[np.bool_]:
-    """DU-001's date-bounded oldest-vintage admission, one cell per (origin, node).
+    """DU-001's date-bounded oldest-vintage admission, one cell per (month, node).
 
-    A cell is proxied only when the origin's as-of date precedes the series'
-    first vintage, so the mask genuinely varies by origin and stops at ``FV_s``
+    A cell is proxied only when that month's as-of date precedes the series'
+    first vintage, so the mask genuinely varies by month and stops at ``FV_s``
     rather than tagging the whole column.  Every admitted cell is checked against
     the supplied oldest vintage: admitting the latest revision with the mask
     switched off is exactly what DU-001 forbids.
+
+    The same mask serves both endpoints of a label: applied to the origin months
+    it is ``proxy_mask``, and shifted by ``h`` it is ``endpoint_proxy_mask``, so
+    the endpoint's claim carries the identical date window *and* the identical
+    value-equality verification.  A date window alone would leave the leak open
+    through the endpoint branch.
     """
     count, columns = values.shape
     proxy = np.zeros((count, columns), dtype=bool)

@@ -264,6 +264,80 @@ class ProxyTests(unittest.TestCase):
             self.build(proxy_nodes=("UNRATE",))
 
 
+class PerEndpointAdmissionTests(unittest.TestCase):
+    """D.1 admits each endpoint of ``values[t + h] - values[t]`` on its own.
+
+    The label reads two months, so one flag on the origin cannot stand for both:
+    a pre-vintage origin must not carry an endpoint that is merely unpublished,
+    while a proxied origin beside an already-published endpoint is legitimate.
+    """
+
+    FIRST_VINTAGE = pd.Timestamp("2000-07-31")
+    CUTOFF = "2005-01-31"
+
+    def unpublished(self) -> pd.DataFrame:
+        """Neither node is published inside the 2005 information set."""
+        dates = published()
+        dates["PAYNSA"] = pd.Timestamp("2010-01-31")
+        dates["CPIAUCNS"] = pd.Timestamp("2010-01-31")
+        return dates
+
+    def build(self, levels: pd.DataFrame, dates: pd.DataFrame, *, horizon: int = 1):
+        return build_auxiliary_labels(
+            levels,
+            horizon=horizon,
+            target_node="CPIAUCNS",
+            auxiliary_nodes=("PAYNSA",),
+            endpoint_known_at=dates,
+            label_known_by=self.CUTOFF,
+            proxy_nodes=("PAYNSA",),
+            proxy_first_vintage={"PAYNSA": self.FIRST_VINTAGE},
+            proxy_oldest_levels=levels_table(),
+        )
+
+    def test_a_proxied_origin_cannot_carry_a_later_revision_of_the_endpoint(self):
+        """The reviewer's leak: June before the July vintage, July revised after the cutoff."""
+        levels = levels_table()
+        levels.loc[MONTHS[6], "PAYNSA"] = levels.loc[MONTHS[6], "PAYNSA"] + 5.0   # a revision
+        labels = self.build(levels, self.unpublished())
+        # The origin (2000-06) is before the first vintage and is the oldest vintage.
+        self.assertTrue(bool(labels.proxy_mask[5, 1]))
+        # The endpoint (2000-07) is neither published nor the oldest vintage.
+        self.assertFalse(bool(labels.endpoint_publication_mask[5, 1]))
+        self.assertFalse(bool(labels.endpoint_proxy_mask[5, 1]))
+        self.assertFalse(bool(labels.publication_mask[5, 1]))
+        self.assertFalse(bool(labels.fit_mask[5, 1]))
+        self.assertTrue(bool(torch.isnan(labels.labels[5, 1])))
+
+    def test_a_proxied_origin_beside_a_published_endpoint_is_admitted(self):
+        """The mixed case: the origin needs the proxy, the endpoint the cutoff covers."""
+        dates = self.unpublished()
+        dates.loc[MONTHS[6], "PAYNSA"] = pd.Timestamp("2000-08-31")
+        labels = self.build(levels_table(), dates)
+        self.assertTrue(bool(labels.proxy_mask[5, 1]))
+        self.assertFalse(bool(labels.origin_publication_mask[5, 1]))
+        self.assertTrue(bool(labels.endpoint_publication_mask[5, 1]))
+        # Not both published, so the combined claim is False — and the label is still admitted.
+        self.assertFalse(bool(labels.publication_mask[5, 1]))
+        self.assertTrue(bool(labels.fit_mask[5, 1]))
+        self.assertAlmostEqual(float(labels.labels[5, 1]), (106.0 - 105.0) / 1.0, places=6)
+
+    def test_both_endpoints_before_the_first_vintage_are_admitted_as_proxies(self):
+        labels = self.build(levels_table(), self.unpublished())
+        # Origin 2000-02 has endpoint 2000-03: both precede the 2000-07 vintage.
+        self.assertTrue(bool(labels.proxy_mask[1, 1]))
+        self.assertTrue(bool(labels.endpoint_proxy_mask[1, 1]))
+        self.assertFalse(bool(labels.publication_mask[1, 1]))
+        self.assertTrue(bool(labels.fit_mask[1, 1]))
+        self.assertAlmostEqual(float(labels.labels[1, 1]), (103.0 - 102.0) / 1.0, places=6)
+
+    def test_an_endpoint_proxy_that_is_not_the_oldest_vintage_raises(self):
+        levels = levels_table()
+        levels.loc[MONTHS[2], "PAYNSA"] = levels.loc[MONTHS[2], "PAYNSA"] + 7.0
+        with self.assertRaisesRegex(AuxiliaryLabelError, "is not the oldest vintage"):
+            self.build(levels, self.unpublished())
+
+
 class ContractTests(unittest.TestCase):
     def test_an_unapproved_horizon_is_refused(self):
         with self.assertRaises(AuxiliaryLabelError):

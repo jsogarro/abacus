@@ -14,6 +14,7 @@ from dataclasses import replace
 import unittest
 
 import numpy as np
+import pandas as pd
 import torch
 
 from abacus_core.experiment_contracts import ContractViolation
@@ -126,6 +127,82 @@ class SyntheticProviderTests(unittest.TestCase):
         )
         with self.assertRaises(ReadinessError):
             RealDataProvider(partial).fold_inputs(1, 0)
+
+
+class ScoringLabelTests(unittest.TestCase):
+    """The held-out rows are scored against the realised target, not the masked table.
+
+    ``FoldInputs.labels`` and ``targets`` are masked as of the fold's first
+    forecast origin, so every held-out endpoint — every endpoint after that
+    cutoff — is NaN in them.  A scoring column read from that table would leave
+    ``test_labels`` entirely NaN while the fit still returned finite
+    predictions, which is the defect these tests pin.
+    """
+
+    def inputs_with_publication_dates(self):
+        synthetic = provider()
+        canonical = synthetic.canonical_inputs
+        months = canonical.levels.index
+        ends = [pd.Timestamp(month.end_time) for month in months]
+        # Every node is published two months after its reference month, so the
+        # training cutoffs cover the training endpoints and none of the held-out ones.
+        dates = pd.DataFrame(
+            {node: [end + pd.offsets.MonthEnd(2) for end in ends] for node in canonical.node_ids},
+            index=months,
+        )
+        published_inputs = replace(canonical, endpoint_known_at=dates)
+        fold = synthetic.fold(1, 0)
+        return synthetic, RealDataProvider(published_inputs).fold_inputs(1, 0), fold
+
+    def test_the_training_column_stays_publication_masked(self):
+        _synthetic, inputs, fold = self.inputs_with_publication_dates()
+        held_out = list(fold.test_positions)
+        self.assertFalse(bool(inputs.fit_mask[held_out, 0].any()))
+        self.assertTrue(bool(torch.isnan(inputs.targets[held_out, 0]).all()))
+        self.assertTrue(bool(torch.isnan(torch.tensor(inputs.labels)[held_out]).all()))
+
+    def test_the_scoring_column_is_the_realised_target_at_the_held_out_origins(self):
+        synthetic, inputs, fold = self.inputs_with_publication_dates()
+        levels = synthetic.canonical_inputs.levels
+        scoring = np.array(inputs.scoring_labels, dtype=np.float64)
+        held_out = list(fold.test_positions)
+        self.assertTrue(np.isfinite(scoring[held_out]).all())
+        expected = [
+            1200.0 * (levels["CPIAUCNS"].iloc[position + 1] - levels["CPIAUCNS"].iloc[position])
+            for position in held_out
+        ]
+        np.testing.assert_allclose(scoring[held_out], expected, rtol=1e-5, atol=1e-4)
+
+    def test_the_fit_reports_finite_held_out_labels_from_the_scoring_column(self):
+        _synthetic, inputs, fold = self.inputs_with_publication_dates()
+        result = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
+        self.assertEqual(len(result.test_labels), len(fold.test_positions))
+        self.assertTrue(np.isfinite(result.test_labels).all())
+        np.testing.assert_allclose(
+            result.test_labels,
+            np.array([inputs.scoring_labels[p] for p in result.test_positions]),
+            rtol=0,
+            atol=0,
+        )
+
+    def test_a_fold_with_no_realised_held_out_label_is_refused(self):
+        synthetic = provider()
+        canonical = synthetic.canonical_inputs
+        months = canonical.levels.index
+        ends = [pd.Timestamp(month.end_time) for month in months]
+        # Published only in 2010: nothing is realised inside the label bound.
+        dates = pd.DataFrame(
+            {node: [pd.Timestamp("2010-01-31")] * len(months) for node in canonical.node_ids},
+            index=months,
+        )
+        truncated = replace(
+            canonical,
+            endpoint_known_at=dates,
+            label_bound=months[40].end_time,
+        )
+        with self.assertRaises(ReadinessError) as raised:
+            RealDataProvider(truncated).fold_inputs(1, 0)
+        self.assertIn("realised CPI label", str(raised.exception))
 
 
 class RealProviderTests(unittest.TestCase):

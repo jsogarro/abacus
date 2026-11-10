@@ -35,7 +35,7 @@ candidate, seed or fold is a different key rather than a silently reused number.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 import hashlib
 import json
@@ -324,6 +324,9 @@ class ResultCache:
 
 type StageName = Literal["head_screen", "initial_profiles", "cross_block"]
 type RetentionKind = Literal["baseline_plus_best_other", "full_cartesian"]
+#: The run's shared scoring-label table, keyed by ``(horizon, fold id)``: the one
+#: label array every candidate is scored against at those origins.
+type LabelReference = MutableMapping[tuple[int, int], NDArray[np.float64]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -540,40 +543,63 @@ def _evaluate(
     complete: bool,
     *,
     membership: Mapping[int, tuple[bool, ...]],
+    horizon: int,
+    label_reference: LabelReference,
 ) -> Evaluation:
     """Pool one candidate's records over the scoring membership only.
 
     ``membership`` maps a scored fold id to a mask over that fold's forecast
-    positions.  A fold the registered trim leaves out has no entry, so its records
-    never reach ``pooled_ensemble_mse``; a scored fold keeps only the origins the
-    mask admits.  Dropping a difficult origin is therefore impossible for a
-    candidate, because the membership is one object shared by every candidate.
+    positions and is the **only** source of the scored origin set: ``scored`` is
+    the membership itself and never the membership intersected with a record's
+    own mask.  Intersecting them would let a candidate switch off a
+    membership-true origin and win on the easier remainder, so the membership is
+    applied as given and a record that does not cover it is refused instead —
+    see the fail-closed rule below.
+
+    Fail closed: a record whose mask is False anywhere the membership is True
+    has not scored the registered origins.  That candidate is reported
+    incomplete (``loss=inf``) rather than being scored on a subset, and
+    ``select_min_mse`` never selects an incomplete configuration.
+
+    ``label_reference`` is the run's shared scoring-label table, keyed by
+    ``(horizon, fold id)``.  The membership decides *which* folds and origins are
+    scored; the reference decides *which labels* they are scored against, and it
+    is recorded once per fold and then required of every record, so two
+    candidates cannot each be internally consistent while scoring different label
+    arrays for the same origins.
     """
     if not complete:
         return Evaluation(candidate_id=config_id, loss=math.inf, complete=False)
     by_seed: dict[int, list[tuple[ResultRecord, NDArray[np.bool_]]]] = {
         seed: [] for seed in seeds
     }
+    covered = True
     for record in records:
         if len(record.folds) != 1:
             raise ContractViolation(
                 f"result record covers folds {record.folds}; one record is one fold"
             )
-        allowed = membership.get(record.folds[0])
+        fold_id = record.folds[0]
+        allowed = membership.get(fold_id)
         if allowed is None:
             continue
         if record.mask.shape[0] != len(allowed):
             raise ContractViolation(
-                f"fold {record.folds[0]} has {record.mask.shape[0]} origins but the scoring "
+                f"fold {fold_id} has {record.mask.shape[0]} origins but the scoring "
                 f"membership names {len(allowed)}"
             )
-        scored = record.mask & np.asarray(allowed, dtype=np.bool_)
+        scored = np.asarray(allowed, dtype=np.bool_)
+        _check_shared_labels(record.labels, horizon, fold_id, label_reference, config_id)
+        if not bool(record.mask[scored].all()):
+            covered = False
         by_seed[record.seed].append((record, scored))
     reference = by_seed[seeds[0]]
     if not reference:
         raise ContractViolation(
             f"candidate {config_id!r} has no scored fold inside the scoring membership"
         )
+    if not covered:
+        return Evaluation(candidate_id=config_id, loss=math.inf, complete=False)
     labels = np.concatenate([record.labels for record, _ in reference])
     mask = np.concatenate([scored for _, scored in reference])
     predictions: dict[int, NDArray[np.float64]] = {}
@@ -592,6 +618,35 @@ def _evaluate(
         predictions[seed] = np.concatenate([record.predictions for record, _ in items])
     loss = pooled_ensemble_mse(predictions, labels, mask, expected_seeds=seeds)
     return Evaluation(candidate_id=config_id, loss=loss, complete=True)
+
+
+def _check_shared_labels(
+    labels: NDArray[np.float64],
+    horizon: int,
+    fold_id: int,
+    reference: LabelReference,
+    candidate_id: str,
+) -> None:
+    """Fix or verify one fold's scoring labels against the run's shared reference.
+
+    The membership fixes *which* folds are scored; this table fixes the labels
+    those folds are scored against, so the two cannot be chosen together by one
+    candidate.  The first record seen for a fold writes the labels into the
+    reference and every later record must reproduce them exactly, which is what
+    stops two candidates from each being internally consistent while scoring
+    different label arrays for the same origins.
+    """
+    key = (horizon, fold_id)
+    known = reference.get(key)
+    if known is None:
+        reference[key] = np.array(labels, dtype=np.float64, copy=True)
+        return
+    if known.shape != labels.shape or not np.array_equal(known, labels):
+        raise ContractViolation(
+            f"candidate {candidate_id!r} scores h={horizon} fold {fold_id} against labels "
+            "that differ from the shared scoring reference; every candidate must score the "
+            "same realised labels at the same origins"
+        )
 
 
 def _scoring_geometry(
@@ -618,6 +673,7 @@ def run_plan(
     configs: Mapping[Cell, Sequence[str]],
     *,
     require_active: bool = True,
+    label_reference: LabelReference | None = None,
 ) -> PlanRun:
     """Execute one approved plan record over the supplied per-cell candidates.
 
@@ -630,6 +686,11 @@ def run_plan(
     from the runner's own fold geometry and shared by every candidate and round.
     A fit is still computed for every fold the round names; what the trim decides
     is which origins enter ``pooled_ensemble_mse``.
+
+    ``label_reference`` is the run's shared scoring-label table.  Passing one in
+    makes several ``run_plan`` calls — the staged path's profile and cross-block
+    stages, say — agree on the labels as well as on the origins; omitting it
+    creates a fresh table for this call.
 
     ``require_active`` is True for every real entry point, so an inactive
     de-escalation record is refused until the human gate of spec Section 12
@@ -647,6 +708,7 @@ def run_plan(
         horizon: scoring_fold_masks(membership, windows)
         for horizon, (windows, membership) in geometry.items()
     }
+    labels_shared: LabelReference = {} if label_reference is None else label_reference
     evaluated: dict[Cell, tuple[str, ...]] = {cell: active[cell] for cell in plan.cells}
     cache = ResultCache()
     outcomes: list[RoundOutcome] = []
@@ -691,6 +753,8 @@ def run_plan(
                         round_.seeds,
                         complete,
                         membership=scoring[cell.horizon],
+                        horizon=cell.horizon,
+                        label_reference=labels_shared,
                     )
                 )
             ordered = sorted(
@@ -1016,12 +1080,19 @@ def _score_head_screen(
     record: HeadScreenRecord,
     horizon: int,
     masks: Mapping[int, tuple[bool, ...]],
+    label_reference: LabelReference,
 ) -> Evaluation:
     """Pool one head screen over the registered scoring membership at ``horizon``.
 
     The same ``pooled_ensemble_mse`` estimator is applied, with the screen's one
     deterministic forecast as a single-seed "ensemble": the screen is not a second
     metric, and it scores exactly the origins the pipeline candidates score.
+
+    The scored set is the membership alone, and a screen whose mask does not
+    cover it is reported incomplete rather than scored on the easier remainder —
+    the same fail-closed rule :func:`_evaluate` applies.  The screen's labels are
+    recorded in the run's shared reference, so a screen and a pipeline candidate
+    cannot score different label arrays for the same origins.
     """
     candidate_id = f"H-{record.head_id}"
     if record.horizon != horizon:
@@ -1033,6 +1104,7 @@ def _score_head_screen(
     predictions: list[NDArray[np.float64]] = []
     labels: list[NDArray[np.float64]] = []
     scored: list[NDArray[np.bool_]] = []
+    covered = True
     for fold_id, prediction, label, mask in zip(
         record.fold_ids, record.predictions, record.labels, record.masks, strict=True
     ):
@@ -1044,11 +1116,17 @@ def _score_head_screen(
                 f"head screen fold {fold_id} has {mask.shape[0]} origins but the scoring "
                 f"membership names {len(allowed)}"
             )
+        membership_mask = np.asarray(allowed, dtype=np.bool_)
+        _check_shared_labels(label, horizon, fold_id, label_reference, candidate_id)
+        if not bool(mask[membership_mask].all()):
+            covered = False
         predictions.append(prediction)
         labels.append(label)
-        scored.append(mask & np.asarray(allowed, dtype=np.bool_))
+        scored.append(membership_mask)
     if not predictions:
         raise ContractViolation(f"the head screen at h={horizon} covers no scored fold")
+    if not covered:
+        return Evaluation(candidate_id=candidate_id, loss=math.inf, complete=False)
     loss = pooled_ensemble_mse(
         {0: np.concatenate(predictions)},
         np.concatenate(labels),
@@ -1065,6 +1143,7 @@ def _pool_candidate(
     seeds: tuple[int, ...],
     folds: tuple[int, ...],
     membership: Mapping[int, tuple[bool, ...]],
+    label_reference: LabelReference,
 ) -> Evaluation:
     """Pool one candidate's recorded fits for this cell and fidelity round."""
     wanted = set(folds)
@@ -1074,7 +1153,15 @@ def _pool_candidate(
         if record_cell == cell and record_config == config_id and fold_id in wanted
     ]
     complete = bool(selected) and all(record.complete for record in selected)
-    return _evaluate(selected, config_id, seeds, complete, membership=membership)
+    return _evaluate(
+        selected,
+        config_id,
+        seeds,
+        complete,
+        membership=membership,
+        horizon=cell.horizon,
+        label_reference=label_reference,
+    )
 
 
 def _initial_profile_ids(supervision: Supervision) -> tuple[str, ...]:
@@ -1141,6 +1228,10 @@ def run_staged_search(
     horizons = tuple(sorted({cell.horizon for cell in plan.cells}))
     seeds = plan.rounds[-1].seeds
     folds = round_fold_ids(plan.rounds[-1])
+    # One shared scoring-label table for the whole run: the head screens, the
+    # profile stage and the cross-block must all be scored against the same
+    # realised labels, not merely against the same origins.
+    label_reference: LabelReference = {}
 
     # ---- a. head screen: six profiles, once per horizon, shared across arms
     head_evaluations: dict[int, dict[str, Evaluation]] = {}
@@ -1148,7 +1239,9 @@ def run_staged_search(
         scored: dict[str, Evaluation] = {}
         for row in HEAD_PROFILES:
             record = runner.run_head_screen(horizon, row.candidate_id)
-            evaluation = _score_head_screen(record, horizon, scoring[horizon])
+            evaluation = _score_head_screen(
+                record, horizon, scoring[horizon], label_reference
+            )
             scored[evaluation.candidate_id] = evaluation
         head_evaluations[horizon] = scored
     retained_heads = {
@@ -1163,7 +1256,13 @@ def run_staged_search(
     # ---- b. initial profiles at the retained A4 and df floor 30
     initial_ids = {cell: _initial_profile_ids(cell.supervision) for cell in plan.cells}
     profile_runner = _RecordingRunner(runner)
-    profile_run = run_plan(plan, profile_runner, initial_ids, require_active=require_active)
+    profile_run = run_plan(
+        plan,
+        profile_runner,
+        initial_ids,
+        require_active=require_active,
+        label_reference=label_reference,
+    )
     initial_evaluations: dict[Cell, dict[str, Evaluation]] = {}
     for cell in plan.cells:
         initial_evaluations[cell] = {
@@ -1174,6 +1273,7 @@ def run_staged_search(
                 seeds,
                 folds,
                 scoring[cell.horizon],
+                label_reference,
             )
             for config_id in initial_ids[cell]
         }
@@ -1233,7 +1333,13 @@ def run_staged_search(
         )
 
     cross_runner = _RecordingRunner(runner)
-    cross_run = run_plan(plan, cross_runner, cross_new, require_active=require_active)
+    cross_run = run_plan(
+        plan,
+        cross_runner,
+        cross_new,
+        require_active=require_active,
+        label_reference=label_reference,
+    )
     cross_evaluations: dict[Cell, dict[str, Evaluation]] = {}
     for cell in plan.cells:
         cross_evaluations[cell] = {
@@ -1244,6 +1350,7 @@ def run_staged_search(
                 seeds,
                 folds,
                 scoring[cell.horizon],
+                label_reference,
             )
             for config_id in cross_new[cell]
         }

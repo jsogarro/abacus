@@ -2574,14 +2574,20 @@ no fold.
   supplies `FV_s` in `proxy_first_vintage` and the oldest vintage's values in
   `proxy_oldest_levels`; an admitted proxy must equal that value, and a proxy
   claim the inputs cannot verify raises instead of being admitted. CPI is not
-  special-cased — it may be proxied on the same terms.
+  special-cased — it may be proxied on the same terms. Each endpoint of the
+  label is admitted on its own: the origin's proxy never stands in for the
+  endpoint's publication, and the endpoint's proxy never stands in for the
+  origin's, so a pre-`FV_s` origin cannot be trained on a later revision of
+  `t + h`.
 - `class AuxiliaryLabels`: `horizon`, `target_node`, `auxiliary_nodes`,
-  `labels` and four independent masks — `endpoint_mask` (endpoint on the
-  grid, finite, at or before `label_bound`), `presence_mask` (D-052 node
-  presence at the origin), `publication_mask` (both endpoints published
-  inside the caller's information set) and `proxy_mask` (DU-001's date-bounded
-  oldest-vintage fallback). `fit_mask` is
-  `endpoint & presence & (publication | proxy)`.
+  `labels` and the reason masks — `endpoint_mask` (endpoint on the grid,
+  finite, at or before `label_bound`), `presence_mask` (D-052 node presence at
+  the origin), `origin_publication_mask` and `endpoint_publication_mask` (each
+  month published inside the caller's information set), their conjunction
+  `publication_mask`, and the two DU-001 date-bounded oldest-vintage fallbacks
+  `proxy_mask` (the origin) and `endpoint_proxy_mask` (`t + h`). `fit_mask` is
+  `endpoint & presence & (origin_publication | proxy) &
+  (endpoint_publication | endpoint_proxy)`.
 - `class AuxiliaryLabelError(ValueError)`: raised for an unapproved horizon,
   an unknown or repeated node, a target that is also auxiliary, or a
   `levels` frame that is not a monthly grid.
@@ -2617,11 +2623,20 @@ from another (spec 2.5).
   fold)` graph the fit reads, with the floor that produced it.
 - `class FoldInputs`: `fold`, `horizon`, `lag_months`, `panels` (per grid
   position), `cpi_histories`, `component_histories`, `labels`,
-  `label_known_at`, `targets`, `fit_mask`, `target_nodes` and `graph` — the
-  whole bundle, which is why `tuning.providers` exists to assemble it. The
-  panels and the two history maps must cover the fold's **test** positions as
-  well as its training ones, because the held-out rows are built from them; a
-  bundle that omits one raises `FoldFitError`.
+  `scoring_labels`, `label_known_at`, `targets`, `fit_mask`, `node_present`,
+  `target_nodes` and `graph` — the whole bundle, which is why
+  `tuning.providers` exists to assemble it. The panels and the two history
+  maps must cover the fold's **test** positions as well as its training ones,
+  because the held-out rows are built from them; a bundle that omits one raises
+  `FoldFitError`. `labels`/`targets`/`fit_mask` are the publication-masked
+  training table, while `scoring_labels` is the realised CPI target at each
+  origin, bounded by `label_bound` and by no publication cutoff: every held-out
+  endpoint is NaN in the training table, so the scoring path reads the separate
+  column instead. `node_present` is D-052 presence on the month grid, one
+  column per panel node, and the loss mask is
+  `fit_mask & node_present` at `target_nodes` — the same intersected mask fits
+  the target scale, both heads and the loss, so a node absent from the panel
+  contributes no training label.
 - `lookback_windows(panels, positions, lookback) -> Tensor`: the causal
   window tensor for the given grid positions, left-padded and never reaching
   past an origin.
@@ -2643,7 +2658,7 @@ from another (spec 2.5).
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
-`test_model_aux_labels.py` (17), `test_model_fold_fit.py` (20) and
+`test_model_aux_labels.py` (27), `test_model_fold_fit.py` (21) and
 `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
@@ -2958,16 +2973,24 @@ synthetic runner and later with the real fold fit.
 - `class RoundOutcome(index, folds, seeds, configs_per_cell, new_fits,
   reused_fits)`, `class CellSelection(cell, candidate_id, loss, finalists,
   evaluated)` and `class PlanRun(plan_digest, stages, rounds, selections)`.
-- `run_plan(plan, runner, configs, *, require_active=True) -> PlanRun`: runs
-  every round in order, reusing cached fits by exact key, applies the halving
-  rule per cell, and runs `select_min_mse` once per cell over that cell's
-  finalists. Scoring membership is PR-3.14's whole-quarter trim, computed once
-  per horizon from the runner's geometry and shared by every candidate and
-  round: a fit still happens for every fold the round names, but only origins
-  in `scoring_membership` reach `pooled_ensemble_mse`.
-  `require_active=True` is the real entry point; `False` still validates the
-  record's digest and exists for synthetic verification of the three-round path
-  only — it authorises no result and no run.
+- `run_plan(plan, runner, configs, *, require_active=True, label_reference=None)
+  -> PlanRun`: runs every round in order, reusing cached fits by exact key,
+  applies the halving rule per cell, and runs `select_min_mse` once per cell
+  over that cell's finalists. Scoring membership is PR-3.14's whole-quarter
+  trim, computed once per horizon from the runner's geometry and shared by
+  every candidate and round: a fit still happens for every fold the round
+  names, but only origins in `scoring_membership` reach
+  `pooled_ensemble_mse`, and the scored set is that membership **alone** — never
+  intersected with a candidate's own mask. A record whose mask is False
+  anywhere the membership is True is reported incomplete (`loss=inf`) and
+  `select_min_mse` never selects it, so a candidate cannot drop a difficult
+  origin and win on the remainder. `label_reference` is the run's shared
+  scoring-label table (`type LabelReference`, keyed by `(horizon, fold id)`):
+  one record fixes each fold's labels and every later record must reproduce
+  them, so two candidates cannot each be internally consistent while scoring
+  different label arrays. `require_active=True` is the real entry point; `False`
+  still validates the record's digest and exists for synthetic verification of
+  the three-round path only — it authorises no result and no run.
 - `class HeadScreenRecord(horizon, head_id, fold_ids, predictions, labels,
   masks, complete)` and `class HeadScreenRunner(Protocol)`
   (`run_head_screen(horizon, head_id)`): the deterministic A.7.1 screen, with
@@ -3000,8 +3023,11 @@ synthetic runner and later with the real fold fit.
   is never two candidates. Selection is `select_min_mse` over the union of every
   complete configuration evaluated in the cell — not the last stage's survivors
   — and a head-screen row is recorded but ineligible because it names no neural
-  profile and no df floor. `cross_block` exists only to be refused: a
-  caller-supplied list could name initial profiles that were never evaluated.
+  profile and no df floor. The screens are scored on the membership alone and
+  against the run's shared label reference, so a screen and a pipeline candidate
+  cannot score different label arrays for the same origins. `cross_block` exists
+  only to be refused: a caller-supplied list could name initial profiles that
+  were never evaluated.
 
 ### tuning/providers.py — Tasks 6a.1.1, 6a.1.2
 
@@ -3033,6 +3059,12 @@ owns the step from "the canonical as-of histories and folds" to that bundle.
   `fold_inputs` likewise refuses a fold whose **test** origins have no as-of
   panel or no complete CPI/component history: the held-out rows cannot be
   built without them, and a fold that cannot be scored is not a fold.
+  `labels(horizon, fold)` is the publication-masked training table;
+  `scoring_labels(horizon, fold)` is the separate scoring column — the realised
+  target bounded by `label_bound` alone — and `fold_inputs` raises
+  `ReadinessError` rather than fabricating it when no held-out origin has a
+  realised CPI label. `node_present` comes from each origin's own as-of panel,
+  so D-052 presence cannot leak a later vintage.
   `provider_readiness(inputs)` reports the same state as data.
 - `class SyntheticProvider(periods=84, train_months=36, seed=0, horizons=(1,),
   seasonal_nodes=…, proxy_nodes=())`: a tests-only provider that manufactures
@@ -3264,9 +3296,9 @@ imported inside their commands so `plan` keeps the lighter import surface.
 ### Tests
 
 `tests/shared/test_tuning_protocol.py` (34 tests), `test_tuning_selection.py`
-(18), `test_tuning_search.py` (24), `test_tuning_staged.py` (19),
+(18), `test_tuning_search.py` (30), `test_tuning_staged.py` (19),
 `test_tuning_registry.py` (47), `test_tuning_graph.py` (32),
-`test_tuning_providers.py` (16), `test_tuning_benchmarks.py` (48) and
+`test_tuning_providers.py` (20), `test_tuning_benchmarks.py` (48) and
 `test_tuning_freeze.py` (81) — 319 tests.
 The search suite runs the baseline and both de-escalation records through the
 same `run_plan` and requires the fit counts the record implies rather than a

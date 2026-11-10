@@ -51,7 +51,7 @@ from ..model.ar_skip import AR_HORIZONS
 from ..model.aux_labels import AuxiliaryLabels, build_auxiliary_labels
 from ..model.decomposition import COMPONENT_NODES
 from ..model.fold_fit import FoldGraph, FoldInputs
-from ..model.tensors import PanelTensor, build_panel_tensor, fit_node_scaler
+from ..model.tensors import OBSERVED, PanelTensor, build_panel_tensor, fit_node_scaler
 from ..timing import VALIDATION_LABEL_BOUND, FoldWindow
 from .protocol import FIRST_TEST_FOLD_ID, Readiness
 
@@ -288,6 +288,59 @@ class RealDataProvider:
             proxy_oldest_levels=self._inputs.proxy_oldest_levels,
         )
 
+    def scoring_labels(self, horizon: int, fold: FoldWindow) -> AuxiliaryLabels:
+        """The realised label table, bounded by the label bound and by nothing else.
+
+        The training table :meth:`labels` is masked as of ``fold.test_start``, so
+        every held-out endpoint — every endpoint after that cutoff — is NaN in
+        it.  Scoring against it would compare finite forecasts with an all-NaN
+        label vector.  This column is the realised target at each origin instead:
+        no publication cutoff and no proxy, only ``label_bound``.  It is the
+        *scoring* column, never a training input.
+        """
+        steps = _check_horizon(horizon, self.horizons)
+        if not self._inputs.folds.get(steps):
+            raise ReadinessError(f"no fold geometry is available at horizon {steps}")
+        return build_auxiliary_labels(
+            self._inputs.levels,
+            horizon=steps,
+            target_node=self._inputs.cpi_node,
+            auxiliary_nodes=self._inputs.auxiliary_nodes,
+            label_bound=self._inputs.label_bound,
+        )
+
+    def _node_presence(self, fold: FoldWindow) -> torch.Tensor:
+        """D-052 presence on the fold's month grid: the origin month's observed flag.
+
+        Each origin reads its own as-of panel, so presence cannot leak a later
+        vintage any more than the panel can.  A node absent from the origin's
+        window is necessarily unobserved at the origin month, so this is at least
+        as strict as the window test the encoder applies; a label-bearing cell
+        always has its origin level observed, so in practice the two agree.
+        """
+        months = len(fold.month_ends)
+        nodes = len(self._inputs.node_ids)
+        present = torch.zeros((months, nodes), dtype=torch.bool)
+        for position in sorted({*fold.train_positions, *fold.test_positions}):
+            panel = self._inputs.panels.get(position)
+            if panel is None:
+                raise ReadinessError(
+                    f"fold {fold.fold_id}: no as-of panel at position {position}, so D-052 "
+                    "presence cannot be established"
+                )
+            if panel.node_ids != self._inputs.node_ids:
+                raise ReadinessError(
+                    f"fold {fold.fold_id}: the panel at position {position} carries nodes "
+                    "in a different order than node_ids"
+                )
+            if not 0 <= position < len(panel.months):
+                raise ReadinessError(
+                    f"fold {fold.fold_id}: position {position} is outside the panel grid, so "
+                    "D-052 presence cannot be established"
+                )
+            present[position] = panel.features[position, :, OBSERVED].bool()
+        return present
+
     def fold_inputs(self, horizon: int, fold_id: int) -> FoldInputs:
         steps = _check_horizon(horizon, self.horizons)
         fold = self.fold(steps, fold_id)
@@ -326,7 +379,19 @@ class RealDataProvider:
                 f"positions {no_test_history}; the held-out rows cannot be built without one"
             )
         table = self.labels(steps, fold)
+        scoring = self.scoring_labels(steps, fold)
         cpi = table.labels[:, 0].to(torch.float64).numpy()
+        held_out = scoring.labels[:, 0].to(torch.float64).numpy()
+        realised = [
+            position for position in fold.test_positions
+            if np.isfinite(held_out[position])
+        ]
+        if not realised:
+            raise ReadinessError(
+                f"fold {fold_id} h={steps}: no realised CPI label at any held-out origin "
+                f"{list(fold.test_positions)}; the fold cannot be scored and a fabricated "
+                "scoring column is refused"
+            )
         return FoldInputs(
             fold=fold,
             horizon=steps,
@@ -335,9 +400,11 @@ class RealDataProvider:
             cpi_histories=self._inputs.cpi_histories,
             component_histories=self._inputs.component_histories,
             labels=tuple(float(value) for value in cpi),
+            scoring_labels=tuple(float(value) for value in held_out),
             label_known_at=self._inputs.label_known_at,
             targets=table.labels,
             fit_mask=table.fit_mask,
+            node_present=self._node_presence(fold),
             target_nodes=self._inputs.target_nodes,
             graph=graph,
         )

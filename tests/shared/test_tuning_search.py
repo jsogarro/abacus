@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import io
+import math
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 
@@ -18,7 +19,7 @@ import pandas as pd
 
 from abacus_core import timing
 from abacus_core.experiment_contracts import ContractViolation
-from abacus_core.tuning import cli
+from abacus_core.tuning import cli, search
 from abacus_core.tuning.protocol import (
     Cell,
     SearchPlan,
@@ -28,6 +29,7 @@ from abacus_core.tuning.protocol import (
 )
 from abacus_core.tuning.search import (
     RESULT_KEY_SCHEMA,
+    HeadScreenRecord,
     ResultCache,
     ResultKey,
     ResultRecord,
@@ -298,6 +300,130 @@ class RefusalTest(unittest.TestCase):
                 SyntheticRunner(config_values(2), misalign="config"),
                 configs_for(plan, 2),
                 require_active=False,
+            )
+
+
+class PerOriginRunner:
+    """A deterministic runner whose forecast, labels and mask are chosen per candidate.
+
+    Unlike :class:`SyntheticRunner` a candidate can score a *different* origin set
+    or a different label array, which is exactly what the fail-closed rules must
+    refuse.
+    """
+
+    def __init__(
+        self,
+        forecasts: dict[str, list[float]],
+        *,
+        labels: dict[str, list[float]] | None = None,
+        masks: dict[str, list[bool]] | None = None,
+    ) -> None:
+        self.forecasts = {key: np.asarray(value, dtype=np.float64) for key, value in forecasts.items()}
+        self.labels = {
+            key: np.asarray(value, dtype=np.float64) for key, value in (labels or {}).items()
+        }
+        self.masks = {
+            key: np.asarray(value, dtype=np.bool_) for key, value in (masks or {}).items()
+        }
+        self.calls: list[tuple[str, str, int, tuple[int, ...]]] = []
+
+    def fold_windows(self, horizon: int) -> tuple[timing.FoldWindow, ...]:
+        return quarterly_geometry(horizon)
+
+    def run(
+        self,
+        cell: Cell,
+        config_id: str,
+        seed: int,
+        folds: tuple[int, ...],
+    ) -> ResultRecord:
+        self.calls.append((cell.cell_id, config_id, seed, folds))
+        window = {item.fold_id: item for item in self.fold_windows(cell.horizon)}[folds[0]]
+        count = len(window.test_positions)
+        return ResultRecord(
+            cell=cell,
+            config_id=config_id,
+            seed=seed,
+            folds=folds,
+            predictions=np.resize(self.forecasts[config_id], count),
+            labels=np.resize(self.labels.get(config_id, np.zeros(3)), count),
+            mask=np.resize(self.masks.get(config_id, np.ones(3, dtype=bool)), count),
+            complete=True,
+        )
+
+
+class FailClosedSelectionTests(unittest.TestCase):
+    """The scored origins are the shared membership alone; a partial mask fails closed."""
+
+    def test_a_candidate_cannot_win_by_masking_a_difficult_origin(self) -> None:
+        plan = SearchPlan.baseline()
+        runner = PerOriginRunner(
+            {"c00": [1.0, 1.0, 1.0], "c01": [0.0, 100.0, 100.0]},
+            masks={"c01": [True, False, False]},
+        )
+        run = run_plan(plan, runner, configs_for(plan, 2))
+
+        for selection in run.selections:
+            # c01's masked MSE would be 0; unmasked it is 6666.67.  It is refused as
+            # incomplete instead of being scored on the two easy origins.
+            self.assertEqual(selection.candidate_id, "c00")
+            self.assertAlmostEqual(selection.loss, 1.0)
+            self.assertIn("c01", selection.finalists)
+
+    def test_a_mask_that_is_a_strict_subset_of_the_membership_is_incomplete(self) -> None:
+        plan = SearchPlan.baseline()
+        runner = PerOriginRunner({"c00": [0.0, 0.0, 0.0]}, masks={"c00": [True, True, False]})
+        with self.assertRaises(ContractViolation):
+            run_plan(plan, runner, configs_for(plan, 1))
+
+    def test_two_candidates_cannot_score_different_label_arrays(self) -> None:
+        plan = SearchPlan.baseline()
+        runner = PerOriginRunner(
+            {"c00": [0.0, 0.0, 0.0], "c01": [0.0, 0.0, 0.0]},
+            labels={"c00": [0.0, 0.0, 0.0], "c01": [9.0, 9.0, 9.0]},
+        )
+        with self.assertRaisesRegex(ContractViolation, "shared scoring reference"):
+            run_plan(plan, runner, configs_for(plan, 2))
+
+
+class HeadScreenFailClosedTests(unittest.TestCase):
+    """The head screen applies the same membership-only rule as the fold evaluator."""
+
+    def record(self, mask: list[bool], labels: list[float] | None = None) -> HeadScreenRecord:
+        return HeadScreenRecord(
+            horizon=1,
+            head_id="A4",
+            fold_ids=(0,),
+            predictions=(np.array([0.0, 0.0, 0.0]),),
+            labels=(np.asarray(labels or [0.0, 0.0, 0.0], dtype=np.float64),),
+            masks=(np.asarray(mask, dtype=bool),),
+        )
+
+    def test_a_screen_that_does_not_cover_the_membership_is_incomplete(self) -> None:
+        evaluation = search._score_head_screen(  # noqa: SLF001 - the unit under test
+            self.record([True, True, False]), 1, {0: (True, True, True)}, {}
+        )
+        self.assertFalse(evaluation.complete)
+        self.assertEqual(evaluation.loss, math.inf)
+
+    def test_a_covering_screen_is_scored_on_the_membership(self) -> None:
+        evaluation = search._score_head_screen(  # noqa: SLF001 - the unit under test
+            self.record([True, True, True]), 1, {0: (True, True, True)}, {}
+        )
+        self.assertTrue(evaluation.complete)
+        self.assertAlmostEqual(evaluation.loss, 0.0)
+
+    def test_a_screen_with_a_different_label_array_is_refused(self) -> None:
+        reference: dict[tuple[int, int], np.ndarray] = {}
+        search._score_head_screen(  # noqa: SLF001 - the unit under test
+            self.record([True, True, True]), 1, {0: (True, True, True)}, reference
+        )
+        with self.assertRaisesRegex(ContractViolation, "shared scoring reference"):
+            search._score_head_screen(  # noqa: SLF001 - the unit under test
+                self.record([True, True, True], labels=[1.0, 1.0, 1.0]),
+                1,
+                {0: (True, True, True)},
+                reference,
             )
 
 
