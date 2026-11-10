@@ -2740,7 +2740,7 @@ from another (spec 2.5).
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
-`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_run_specs.py` (15),
+`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_run_specs.py` (23),
 `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
 `test_model_aux_labels.py` (27), `test_model_fold_fit.py` (21) and
 `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
