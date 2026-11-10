@@ -1549,7 +1549,7 @@ for t311_fold_id, t311_asof in enumerate(FOLD_ASOF, start=1):
 
 assert_invariant_10(records)
 assert len({record["flags_digest"] for record in records}) == 1
-assert len(records) == 104 * 4
+assert len(records) == len(FOLD_ASOF) * 4
 
 first_fold = records[0]
 leading = {}
@@ -3656,7 +3656,7 @@ def t423_mase_score(forecasts, used, scale):
     return float(np.abs(labels - np.asarray(forecasts)).mean() / scale)
 
 
-t423_test_errors, t423_test_used = t423_rw_abs_errors(t423_test)
+_, t423_test_used = t423_rw_abs_errors(t423_test)
 t423_train_errors, t423_train_used = t423_rw_abs_errors(t423_train)
 assert len(t423_test_used) == len(t423_test) and len(t423_train_used) >= 90
 # (a) PR-15.1's in-sample-per-fold denominator, scored against the walk that defines it.
@@ -4522,7 +4522,7 @@ assert bool(t425a_head.weight.grad.abs().sum() > 0)
 assert all(p.grad is None or bool(torch.isfinite(p.grad).all()) for p in t425a_model.parameters())
 
 # The two heads' optimizer grouping is covered in tests/shared/test_model_decomposition.py:
-# model.training is not an admitted notebook import (D-065), so it is checked there, where
+# the notebook does not import make_optimizer from model.training, so it is checked there, where
 # both heads land in the linear-head group and only the AR intercept escapes decay.
 
 # Test origins take the forecast-facing matrix, which raises rather than dropping a row.
@@ -5570,6 +5570,37 @@ print("PASS: h=12 RW matches AO, including missingness")
 print("PASS: AO and RW differ below h=12")
 
 mase_denominators.head()
+
+
+# ### Task 6a.0.1 — The run matrix on this notebook's folds
+# 
+# One fit per (case, arm, horizon, fold, seed); the CPI-only case is λ = 0 and the forecast-all case
+# λ > 0 (PR-12.1), on the same folds and seeds, so the H2 contrast is paired. The cell below only counts:
+# it enumerates the test matrix from each horizon's own folds and the unreduced validation candidates
+# from PR-3.14's trim (`t312_trim`), then prints PR-18.2's ledger. Nothing is fitted. D-079 records a
+# measured per-fit time for planning; the ledger below is unchanged by it.
+
+# In[ ]:
+
+
+# 6a.0.1-run: the run matrix on this notebook's folds and the pre-registered compute ledger (PR-18.1, PR-18.2)
+from abacus_core.model.run_specs import CASES, budget_hours, enumerate_runs, test_fold_ids
+from abacus_core.seeding import SEEDS
+
+t6a_test_ids = {h: test_fold_ids(t312_folds[h]) for h in HORIZONS}    # original ids, 2010-01..2025-12 blocks only
+T6A_FOLDS = len(t6a_test_ids[HORIZONS[0]])
+assert all(len(ids) == T6A_FOLDS for ids in t6a_test_ids.values())    # one test fold count on the whole ladder
+t6a_matrix = tuple(sorted(spec for h in HORIZONS for spec in enumerate_runs(horizons=(h,), fold_ids=t6a_test_ids[h])))
+assert len(t6a_matrix) == len(CASES) * len(HORIZONS) * len(SEEDS) * T6A_FOLDS   # 2 cases x 4 h x Arm 1 x 5 seeds x folds
+t6a_validation_matrix = tuple(sorted(                                # PR-3.14's trim, built once in 3.1.2 as t312_trim
+    spec for h in HORIZONS for spec in enumerate_runs(horizons=(h,), fold_ids=t312_trim[h].fold_ids)
+))
+assert (T6A_FOLDS, len(t6a_matrix), len(t6a_validation_matrix)) == (64, 2_560, 1_520)
+T6A_PR_18_1_FITS = 14_080                                             # 12,800 core + 1,280 N sensitivity
+print("test matrix on this notebook's", T6A_FOLDS, "test folds (2 cases x 4 h x Arm 1 x 5 seeds):", len(t6a_matrix), "fits")
+print("validation matrix (unreduced, Arm 1):", len(t6a_validation_matrix), "fits")
+print("PR-18.2 ledger for", T6A_PR_18_1_FITS, "fits, hours at 20/30/60/120 s per fit:",
+      [round(budget_hours(T6A_PR_18_1_FITS, s), 1) for s in (20, 30, 60, 120)])
 
 
 # ## Phase 5 · Tasks 5.1.1 and 5.2.1 — The mandatory SARIMA and full-pool XGBoost CPI benchmarks

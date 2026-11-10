@@ -2356,6 +2356,51 @@ feature tensor the encoder reads.
   positive int, and `FloatingPointError` for a non-finite loss or gradient,
   before the optimizer steps.
 
+### model/run_specs.py — Task 6a.0.1
+
+The out-of-sample run matrix: one `RunSpec` per (case, arm, horizon, fold,
+seed). The module enumerates and counts; it fits nothing, reads no file,
+creates no tensors and selects no device, so enumeration is identical on any
+machine. It imports `tcn`, `training`, `seeding`, `timing` and `pandas`.
+
+- `CASES = ("cpi_only", "forecast_all")`, `ARMS = ("arm1", ..., "arm5")` and
+  `LAMBDA = 0.2`: `cpi_only` is λ = 0 and `forecast_all` is λ > 0 (PR-12.1),
+  run on the same folds, graphs and seeds so the H2 contrast is paired.
+  `LAMBDA` is the starting value for the forecast-all case (PR-11.1).
+- `RunSpec`: a frozen, keyword-only, ordered dataclass with `horizon`,
+  `fold_id`, `arm`, `case`, `seed`, `lam` and the defaulted `lr`, `hidden`,
+  `dropout`, `epochs` (from `training` and `tcn`). Instances order by horizon,
+  fold, then arm, so each (horizon, fold, arm) input is built once per pass.
+  Construction raises `ValueError` for an unknown case or arm, a horizon off
+  the 1, 3, 6, 12 ladder, a `fold_id` that is not a non-negative int, a seed
+  outside `0..2**32-1`, a non-positive `hidden` or `epochs`, a `lr` that is not
+  finite and positive, a `dropout` outside `[0, 1)`, or a `lam` that breaks the
+  case rule (`cpi_only` needs exactly 0, `forecast_all` a finite value above 0).
+  `hyperparameters` returns `{"lr", "hidden", "dropout", "lam", "epochs"}`.
+- `enumerate_runs(*, horizons, fold_ids, arms=("arm1",), seeds=SEEDS,
+  cases=CASES, lam=LAMBDA, lr=..., hidden=..., dropout=..., epochs=...) ->
+  tuple[RunSpec, ...]`: the sorted product of cases, arms, horizons, folds and
+  seeds. `cpi_only` always carries λ = 0. It raises `ValueError` if the
+  product holds a duplicate fit, for example a repeated fold id.
+- `budget_hours(n_fits, seconds_per_fit) -> float`: `n_fits * seconds_per_fit
+  / 3600`, the arithmetic of PR-18.2's ledger. It is a conversion of a
+  caller-supplied rate; the module holds no measured per-fit time.
+- `test_fold_ids(folds) -> tuple[int, ...]`: the original `fold_id`s of the
+  `FoldWindow`s whose whole forecast block lies in 2010-01 to 2025-12 (PR-3.9).
+  Blocks that end before 2010-01 are skipped. It raises `ValueError` for a
+  block that straddles 2010-01 or 2025-12, and for duplicate fold ids.
+- The scored validation folds come from `timing.scoreable_validation_origins`
+  (PR-3.14), which the notebook builds once as `t312_trim`; Task 6a.0.1's cell
+  enumerates its `fold_ids`. This module keeps no second copy of the trim.
+
+The notebook cell `6a-0-1-run` calls these functions on each horizon's own
+folds (`t312_folds[h]` and `t312_trim[h]`), because the horizons do not share
+validation ids. It defines `t6a_test_ids`, `T6A_FOLDS` (the test-fold count,
+asserted equal across horizons), `t6a_matrix` (the Arm 1 test matrix, sorted),
+`t6a_validation_matrix` (the unreduced Arm 1 validation candidates, sorted)
+and `T6A_PR_18_1_FITS = 14_080`. It prints the test and validation counts and `budget_hours` at
+20, 30, 60 and 120 seconds per fit. It executes no model.
+
 ### model/ar_skip.py — Task 4.2.4a
 
 The CPI own-history AR term and the own-history skip for Option C,
@@ -2549,7 +2594,7 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
-`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98) and
+`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98) and
 `test_tcn_causality.py` (16). The last is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
