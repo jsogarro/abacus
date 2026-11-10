@@ -5119,7 +5119,7 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # 
 # `ABACUS_6A_DEVICE` (default `cpu`) may be `cuda`: the workers are then spawned, not forked, and each fits on the GPU, with cuBLAS, TF32 and cuDNN
 # set for deterministic refits; this cell builds every fit's inputs and the workers only fit (D-083). Before any other work it runs one real kernel in two spawned workers and raises if CUDA is unavailable or cannot run one, and
-# unless every fit ran on the GPU, in one device class, and recorded positive device memory. A CPU run and a CUDA run are compared within a stated tolerance, not equated (D-080, DU-008).
+# unless every fit ran on the GPU, in one device class, and recorded positive device memory. The registered run is CUDA-only; CPU and CUDA forecasts are not compared (D-080, DU-008).
 # `timing.json` records the device class and `gpu_hours`, the stage's wall clock for one GPU; `fit_hours` sums the fits' own seconds and counts workers that share a GPU once each.
 
 # In[ ]:
@@ -5196,7 +5196,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG, arm=arm,
         )
 
-    if "ABACUS_6A_FOLD_DUMP" in os.environ:                          # one real fold for tests/gpu's CPU-vs-CUDA check (DU-008)
+    if "ABACUS_6A_FOLD_DUMP" in os.environ:                          # one real fold for verification/6a-cpu-cuda-drift (DU-008)
         t6a_first = t6a_full_specs[0]
         Path(os.environ["ABACUS_6A_FOLD_DUMP"]).write_bytes(
             pickle.dumps((t6a_first, t6a_inputs_for((t6a_first.horizon, t6a_first.fold_id, t6a_first.arm)))))

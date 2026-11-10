@@ -1,4 +1,4 @@
-"""The CUDA fit path on a real GPU: determinism, proof of use and agreement with the CPU (D-080).
+"""The CUDA fit path on a real GPU: determinism and proof of use (D-080, DU-008).
 
 Not part of the required suites: it needs a CUDA device, so every test skips without one. Run it on
 the GPU box with ``python -m unittest discover tests/gpu``; the benchmark's preflight is meant to run it
@@ -9,7 +9,6 @@ import dataclasses
 import functools
 import json
 import os
-import pickle
 import subprocess
 import sys
 import unittest
@@ -26,10 +25,6 @@ from abacus_core.model.walkforward import cuda_determinism, fit_one  # noqa: E40
 from test_model_walkforward import bits, inputs, spec  # noqa: E402
 
 CUDA = torch.cuda.is_available()
-# DU-008 (docs/DECISIONS.md): with dropout 0 and the same seed and inputs, max |forecast_cpu - forecast_cuda|
-# <= 1e-4 x the target's training scale, per forecast. Declared before any GPU result; a miss is a finding
-# reported to the owner, and this constant is never raised to fit the data.
-CPU_CUDA_BOUND = 1e-4
 
 _WORKER_SCRIPT = """
 import json, sys, torch
@@ -163,28 +158,6 @@ class CudaFitTests(unittest.TestCase):
         data = inputs(head=True)
         self.assertEqual(fit_one(spec(epochs=1), data).inputs_digest,
                          fit_one(spec(epochs=1), data, device="cuda").inputs_digest)
-
-    def test_cpu_and_cuda_agree_within_the_bound_without_dropout(self):
-        """DU-008 (b) at the run's shape: 20 epochs, hidden 16, 30 nodes, the linear head on."""
-        data = production_inputs()
-        on_cpu = fit_one(production_spec(dropout=0.0), data)
-        on_gpu = fit_one(production_spec(dropout=0.0), data, device="cuda")
-        bound = CPU_CUDA_BOUND * float(data.scale.scale[0])
-        gaps = [abs(a.value - b.value) for a, b in zip(on_cpu.forecasts, on_gpu.forecasts)]
-        self.assertEqual(len(gaps), len(on_cpu.forecasts))
-        self.assertLessEqual(max(gaps), bound, f"max |dforecast| {max(gaps):.3g} against bound {bound:.3g}")
-
-    @unittest.skipUnless(os.environ.get("ABACUS_REAL_FOLD"), "set ABACUS_REAL_FOLD to a file written by the 6a.EXE cell (ABACUS_6A_FOLD_DUMP)")
-    def test_cpu_and_cuda_agree_within_the_bound_on_a_real_fold_without_dropout(self):
-        """DU-008 (b) on the first fold the 6a.EXE cell fits, with the real inputs and the real spec, dropout set to 0."""
-        run, data = pickle.loads(Path(os.environ["ABACUS_REAL_FOLD"]).read_bytes())   # a file this repo's own cell wrote
-        run = dataclasses.replace(run, dropout=0.0)
-        on_cpu, on_gpu = fit_one(run, data), fit_one(run, data, device="cuda")
-        bound = CPU_CUDA_BOUND * float(data.scale.scale[0])
-        gaps = [abs(a.value - b.value) for a, b in zip(on_cpu.forecasts, on_gpu.forecasts)]
-        self.assertEqual(len(gaps), len(on_cpu.forecasts))
-        self.assertGreater(len(gaps), 0)
-        self.assertLessEqual(max(gaps), bound, f"max |dforecast| {max(gaps):.3g} against bound {bound:.3g} (ratio {max(gaps) / bound:.3g})")
 
 
 @unittest.skipUnless(CUDA, "needs a CUDA device")
