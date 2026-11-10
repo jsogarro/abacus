@@ -5767,3 +5767,92 @@ else:
     print("t5_comparison complete:", len(t5_required_scoreable), "common scoreable folds")
     print(t5_by_horizon.to_string())
 
+
+# ## Phase 6a · Task 6a.2.4 — The baseline harness: six mandatory benchmarks on identical folds
+# 
+# A-13 requires six mandatory benchmarks reported at every horizon, on identical folds, vintages and target object: the matched-horizon random walk, Atkeson–Ohanian, seasonal naive, the gasoline–oil bridge regression, SARIMA and full-pool XGBoost. The first four are Tasks 5.1.3–5.1.6's cells above; SARIMA and XGBoost are Tasks 5.1.1 and 5.2.1. `abacus_core.benchmarks.harness` fits nothing — it takes each benchmark's own forecasts, adapted below into one `(fold_id, h, origin, target_value, forecast)` shape, and computes the common scoreable `(fold_id, h)` set every benchmark shares (so one benchmark's gap never silently shrinks only its own average) and the A-14 metric table: MASE against the matched-RW denominator (mean and median across folds), a separate ratio against Atkeson–Ohanian, RMSE, MAE, directional accuracy on inflation acceleration, and n_eff.
+# 
+
+# In[ ]:
+
+
+# 6a.2.4-adapt each benchmark's own forecasts into the harness's (fold_id, h, origin, target_value, forecast) shape
+from abacus_core.benchmarks.harness import comparison_table, describe_missing
+
+
+def t6a24_fold_frame(origin_frames, value_column, folds_by_horizon):
+    """One row per (fold_id, h, origin) test position, read from an origin-indexed benchmark frame."""
+    rows = []
+    for h, folds in folds_by_horizon.items():
+        indexed = origin_frames[h].set_index("origin")
+        for fold in folds:
+            for position in fold.test_positions:
+                origin = fold.month_ends[position]
+                row = indexed.loc[origin]
+                rows.append({
+                    "fold_id": fold.fold_id, "h": h, "origin": origin,
+                    "target_value": float(row["target_value"]) if pd.notna(row["target_value"]) else np.nan,
+                    "forecast": float(row[value_column]) if pd.notna(row[value_column]) else np.nan,
+                })
+    frame = pd.DataFrame(rows, columns=["fold_id", "h", "origin", "target_value", "forecast"])
+    frame["fold_id"] = frame["fold_id"].astype(int)
+    frame["h"] = frame["h"].astype(int)
+    return frame
+
+
+def t6a24_forecast_dict_frame(forecasts_by_key):
+    """One row per test origin, read from a {(fold_id, h): (Forecast, ...)} mapping (SARIMA, XGBoost)."""
+    rows = []
+    for (fold_id, h), forecasts in forecasts_by_key.items():
+        indexed = cpi_pi_target_frames[h].set_index("origin")
+        for forecast in forecasts:
+            target_row = indexed.loc[forecast.origin]
+            rows.append({
+                "fold_id": fold_id, "h": h, "origin": forecast.origin,
+                "target_value": float(target_row["target_value"]) if pd.notna(target_row["target_value"]) else np.nan,
+                "forecast": float(forecast.value),
+            })
+    frame = pd.DataFrame(rows, columns=["fold_id", "h", "origin", "target_value", "forecast"])
+    frame["fold_id"] = frame["fold_id"].astype(int)
+    frame["h"] = frame["h"].astype(int)
+    return frame
+
+
+t6a24_bridge = pd.concat(bridge_frames.values(), ignore_index=True).rename(
+    columns={"horizon_m": "h", "bridge_forecast": "forecast"},
+)[["fold_id", "h", "origin", "target_value", "forecast"]].copy()
+t6a24_bridge["fold_id"] = t6a24_bridge["fold_id"].astype(int)
+t6a24_bridge["h"] = t6a24_bridge["h"].astype(int)
+
+t6a24_frames = {
+    "matched_rw": t6a24_fold_frame(rw_frames, "rw_forecast", t312_folds),
+    "atkeson_ohanian": t6a24_fold_frame(ao_frames, "ao_forecast", t312_folds),
+    "seasonal_naive": t6a24_fold_frame(seasonal_frames, "seasonal_forecast", t312_folds),
+    "bridge_regression": t6a24_bridge,
+    SARIMABenchmark.MODEL_ID: t6a24_forecast_dict_frame(SARIMA_FORECASTS),
+    FullPoolXGBoostBenchmark.MODEL_ID: t6a24_forecast_dict_frame(XGBOOST_FORECASTS),
+}
+for t6a24_model_id, t6a24_frame in t6a24_frames.items():
+    print(t6a24_model_id, "rows:", len(t6a24_frame))
+
+
+# In[ ]:
+
+
+# 6a.2.4-run the common-fold cross-benchmark comparison
+t6a24_prior_actuals = {
+    t6a24_h: cpi_pi_target_frames[t6a24_h].set_index("origin")["target_value"]
+    for t6a24_h in HORIZONS
+}
+
+t6a24_table, t6a24_common, t6a24_missing = comparison_table(
+    t6a24_frames, mase_denominators=mase_denominators, ao_model_id="atkeson_ohanian",
+    prior_actuals=t6a24_prior_actuals,
+)
+
+assert len(t6a24_common) > 0, "no (fold_id, h) combination is scoreable by every one of the six benchmarks"
+print("6a.2.4 common scoreable (fold_id, h) combinations:", len(t6a24_common))
+for t6a24_line in describe_missing(t6a24_missing):
+    print(" ", t6a24_line)
+print(t6a24_table.round(4).to_string(index=False))
+

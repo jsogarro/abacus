@@ -1,0 +1,228 @@
+"""Task 6a.2.4: tests for the cross-benchmark harness (src/abacus_core/benchmarks/harness.py)."""
+from __future__ import annotations
+
+import unittest
+
+import numpy as np
+import pandas as pd
+
+from abacus_core.benchmarks.harness import (
+    BENCHMARK_FRAME_COLUMNS, comparison_table, common_scoreable, describe_missing, summarize,
+    validate_benchmark_frame,
+)
+
+
+def _frame(rows):
+    frame = pd.DataFrame(rows, columns=list(BENCHMARK_FRAME_COLUMNS))
+    frame["fold_id"] = frame["fold_id"].astype(int)
+    frame["h"] = frame["h"].astype(int)
+    frame["origin"] = pd.to_datetime(frame["origin"])
+    return frame
+
+
+class ValidateBenchmarkFrameTests(unittest.TestCase):
+    def test_missing_column_raises(self):
+        frame = _frame([{"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 1.0, "forecast": 1.0}])
+        frame = frame.drop(columns=["forecast"])
+        with self.assertRaisesRegex(ValueError, "missing columns"):
+            validate_benchmark_frame(frame, model_id="m")
+
+    def test_non_integer_fold_id_raises(self):
+        frame = _frame([{"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 1.0, "forecast": 1.0}])
+        frame["fold_id"] = frame["fold_id"].astype(float)
+        with self.assertRaisesRegex(ValueError, "fold_id must be integer"):
+            validate_benchmark_frame(frame, model_id="m")
+
+    def test_non_datetime_origin_raises(self):
+        frame = _frame([{"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 1.0, "forecast": 1.0}])
+        frame["origin"] = frame["origin"].astype(str)
+        with self.assertRaisesRegex(ValueError, "origin must be a datetime"):
+            validate_benchmark_frame(frame, model_id="m")
+
+    def test_duplicate_rows_raise(self):
+        frame = _frame([
+            {"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 1.0, "forecast": 1.0},
+            {"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 2.0, "forecast": 2.0},
+        ])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            validate_benchmark_frame(frame, model_id="m")
+
+
+class SummarizeTests(unittest.TestCase):
+    def test_counts_only_finite_forecast_and_target(self):
+        frame = _frame([
+            {"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 1.0, "forecast": 2.0},
+            {"fold_id": 0, "h": 1, "origin": "2000-02-29", "target_value": np.nan, "forecast": 2.0},
+            {"fold_id": 0, "h": 1, "origin": "2000-03-31", "target_value": 1.0, "forecast": np.nan},
+        ])
+        summary = summarize(frame, model_id="m")
+        self.assertEqual(len(summary), 1)
+        row = summary.iloc[0]
+        self.assertEqual(row["fold_id"], 0)
+        self.assertEqual(row["h"], 1)
+        self.assertEqual(row["n_scored"], 1)
+        self.assertAlmostEqual(row["mae"], 1.0)
+        self.assertAlmostEqual(row["rmse"], 1.0)
+
+    def test_zero_scored_fold_is_a_row_not_absent(self):
+        frame = _frame([{"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": np.nan, "forecast": 1.0}])
+        summary = summarize(frame, model_id="m")
+        self.assertEqual(len(summary), 1)
+        self.assertEqual(summary.iloc[0]["n_scored"], 0)
+        self.assertTrue(np.isnan(summary.iloc[0]["mae"]))
+
+    def test_known_answer_mae_and_rmse(self):
+        frame = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 5.0},
+            {"fold_id": 0, "h": 6, "origin": "2000-02-29", "target_value": 2.0, "forecast": 1.0},
+        ])
+        summary = summarize(frame, model_id="m")
+        # errors are +3 and -1: mae = 2.0, rmse = sqrt((9+1)/2) = sqrt(5)
+        self.assertAlmostEqual(summary.iloc[0]["mae"], 2.0)
+        self.assertAlmostEqual(summary.iloc[0]["rmse"], float(np.sqrt(5.0)))
+
+
+class CommonScoreableTests(unittest.TestCase):
+    def test_union_intersection_and_missing(self):
+        a = pd.DataFrame({"fold_id": [0, 1], "h": [6, 6], "n_scored": [5, 0]})
+        b = pd.DataFrame({"fold_id": [0, 1], "h": [6, 6], "n_scored": [5, 5]})
+        common, missing = common_scoreable({"a": a, "b": b})
+        self.assertEqual(common, {(0, 6)})
+        self.assertEqual(missing["a"], {(1, 6)})
+        self.assertEqual(missing["b"], set())
+
+    def test_empty_summaries_mapping_raises(self):
+        with self.assertRaisesRegex(ValueError, "nonempty"):
+            common_scoreable({})
+
+    def test_describe_missing_is_sorted(self):
+        lines = describe_missing({"b": {(2, 6)}, "a": {(0, 1), (1, 1)}})
+        self.assertEqual(lines, [
+            "fold 0 h 1: no a score",
+            "fold 1 h 1: no a score",
+            "fold 2 h 6: no b score",
+        ])
+
+
+class ComparisonTableTests(unittest.TestCase):
+    def setUp(self):
+        # Two folds, one horizon (h=6). AO is the reference model. "m" tracks AO exactly on
+        # fold 0 and is off by a constant 1.0 on fold 1 so ratio_vs_ao and MASE differ by fold.
+        self.ao = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 2.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 3.0, "forecast": 3.0},
+        ])
+        self.m = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 2.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 3.0, "forecast": 4.0},
+        ])
+        self.mase_denominators = pd.DataFrame({
+            "fold_id": [0, 1], "horizon_m": [6, 6], "mase_denominator": [2.0, 1.0],
+        })
+
+    def test_ao_model_id_must_be_present(self):
+        with self.assertRaisesRegex(ValueError, "ao_model_id"):
+            comparison_table({"m": self.m}, mase_denominators=self.mase_denominators, ao_model_id="missing")
+
+    def test_mae_rmse_mase_and_ratio(self):
+        table, common, missing = comparison_table(
+            {"ao": self.ao, "m": self.m}, mase_denominators=self.mase_denominators, ao_model_id="ao",
+        )
+        self.assertEqual(common, {(0, 6), (1, 6)})
+        self.assertEqual(missing, {"ao": set(), "m": set()})
+
+        ao_row = table.loc[table["model_id"] == "ao"].iloc[0]
+        self.assertAlmostEqual(ao_row["mae"], 0.0)
+
+        m_row = table.loc[table["model_id"] == "m"].iloc[0]
+        # m's errors: fold 0 -> 0.0, fold 1 -> 1.0; mae = 0.5
+        self.assertAlmostEqual(m_row["mae"], 0.5)
+        self.assertAlmostEqual(m_row["rmse"], float(np.sqrt(0.5)))
+        # per-fold MASE: fold 0 -> 0/2 = 0, fold 1 -> 1/1 = 1; mean 0.5, median 0.5
+        self.assertAlmostEqual(m_row["mase_mean"], 0.5)
+        self.assertAlmostEqual(m_row["mase_median"], 0.5)
+        # ao's own mae is 0 at this horizon, so the ratio is only meaningful for ao != 0;
+        # re-derive with a nonzero ao to check the division itself below.
+        self.assertEqual(int(m_row["n_scored"]), 2)
+        self.assertAlmostEqual(m_row["n_eff"], 2 / 6)
+
+    def test_ratio_vs_ao_with_nonzero_ao_error(self):
+        ao = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 3.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 3.0, "forecast": 5.0},
+        ])
+        m = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 4.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 3.0, "forecast": 7.0},
+        ])
+        table, _, _ = comparison_table(
+            {"ao": ao, "m": m}, mase_denominators=self.mase_denominators, ao_model_id="ao",
+        )
+        # ao's mae at h=6 is mean(1, 2) = 1.5; m's mae is mean(2, 4) = 3.0; ratio = 2.0
+        m_row = table.loc[table["model_id"] == "m"].iloc[0]
+        self.assertAlmostEqual(m_row["ratio_vs_ao"], 2.0)
+
+    def test_missing_fold_excludes_it_from_every_model(self):
+        # "m" has no row for fold 1, so the common set should drop to fold 0 only, and
+        # "ao"'s own aggregate must also be restricted to fold 0 (not silently kept at 2 folds).
+        m = _frame([{"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 2.0}])
+        table, common, missing = comparison_table(
+            {"ao": self.ao, "m": m}, mase_denominators=self.mase_denominators, ao_model_id="ao",
+        )
+        self.assertEqual(common, {(0, 6)})
+        self.assertEqual(missing["m"], {(1, 6)})
+        ao_row = table.loc[table["model_id"] == "ao"].iloc[0]
+        self.assertEqual(int(ao_row["n_scored"]), 1)
+
+    def test_no_common_combinations_returns_empty_table(self):
+        m = _frame([{"fold_id": 9, "h": 6, "origin": "2005-01-31", "target_value": 1.0, "forecast": 1.0}])
+        table, common, missing = comparison_table(
+            {"ao": self.ao, "m": m}, mase_denominators=self.mase_denominators, ao_model_id="ao",
+        )
+        self.assertEqual(len(table), 0)
+        self.assertEqual(common, set())
+
+    def test_directional_accuracy_known_answer(self):
+        # h = 1: at origin t, the prior same-horizon actual is read at t - 1 month.
+        prior_actuals = {1: pd.Series(
+            {pd.Timestamp("1999-12-31"): 1.0, pd.Timestamp("2000-01-31"): 2.0},
+        )}
+        ao = _frame([
+            {"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 3.0, "forecast": 3.0},
+            {"fold_id": 0, "h": 1, "origin": "2000-02-29", "target_value": 1.0, "forecast": 1.0},
+        ])
+        # Row 1: prior=1.0, actual=3.0 (accelerating, +); forecast=4.0 also accelerating (+) -> hit.
+        # Row 2: prior=2.0, actual=1.0 (decelerating, -); forecast=4.0 would be accelerating (+) -> miss.
+        m = _frame([
+            {"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 3.0, "forecast": 4.0},
+            {"fold_id": 0, "h": 1, "origin": "2000-02-29", "target_value": 1.0, "forecast": 4.0},
+        ])
+        mase_denominators = pd.DataFrame({"fold_id": [0], "horizon_m": [1], "mase_denominator": [1.0]})
+        table, _, _ = comparison_table(
+            {"ao": ao, "m": m}, mase_denominators=mase_denominators, ao_model_id="ao",
+            prior_actuals=prior_actuals,
+        )
+        m_row = table.loc[table["model_id"] == "m"].iloc[0]
+        self.assertAlmostEqual(m_row["directional_accuracy"], 0.5)
+
+    def test_tied_actual_acceleration_is_excluded_not_a_miss(self):
+        prior_actuals = {1: pd.Series({pd.Timestamp("1999-12-31"): 2.0})}
+        ao = _frame([{"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 2.0, "forecast": 2.0}])
+        m = _frame([{"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 2.0, "forecast": 5.0}])
+        mase_denominators = pd.DataFrame({"fold_id": [0], "horizon_m": [1], "mase_denominator": [1.0]})
+        table, _, _ = comparison_table(
+            {"ao": ao, "m": m}, mase_denominators=mase_denominators, ao_model_id="ao",
+            prior_actuals=prior_actuals,
+        )
+        m_row = table.loc[table["model_id"] == "m"].iloc[0]
+        self.assertTrue(np.isnan(m_row["directional_accuracy"]))
+
+    def test_directional_accuracy_is_nan_without_prior_actuals(self):
+        table, _, _ = comparison_table(
+            {"ao": self.ao, "m": self.m}, mase_denominators=self.mase_denominators, ao_model_id="ao",
+        )
+        self.assertTrue(table["directional_accuracy"].isna().all())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2657,6 +2657,63 @@ pre-filtered feature set.
 `tests/shared/test_sarima_baseline.py` (17 tests) and
 `tests/shared/test_xgboost_baseline.py`.
 
+### benchmarks/harness.py — Task 6a.2.4
+
+A-13's six-benchmark panel, combined: the matched-horizon RW, Atkeson-Ohanian,
+seasonal naive, the gasoline-oil bridge regression, SARIMA and full-pool
+XGBoost. This module fits nothing; it reads each benchmark's own already-
+computed forecasts, adapted by the caller into one
+`(fold_id, h, origin, target_value, forecast)` shape, and does the
+cross-model work.
+
+- `BENCHMARK_FRAME_COLUMNS`: the five columns every adapted frame must carry.
+- `validate_benchmark_frame(frame, *, model_id) -> None`: raises on a missing
+  column, a non-integer `fold_id`/`h`, a non-datetime `origin`, or a
+  duplicate `(fold_id, h, origin)` row.
+- `summarize(frame, *, model_id) -> pd.DataFrame`: per `(fold_id, h)`,
+  `n_scored` (both `forecast` and `target_value` finite), `mae` and `rmse`. A
+  combination with zero scored origins is still a row (`n_scored = 0`, NaN
+  errors), never an absent one, so `common_scoreable` sees every combination
+  a benchmark was ever asked about.
+- `common_scoreable(summaries) -> (common, missing)`: the `(fold_id, h)` set
+  every model's own summary scores (`n_scored > 0`), and what each model is
+  missing from the union — the "no SARIMA fit" / "no XGBoost score"
+  accounting Task 5's two-benchmark comparison already does, generalised to
+  however many benchmarks are passed in.
+- `comparison_table(frames, *, mase_denominators, ao_model_id,
+  prior_actuals=None) -> (table, common, missing)`: the A-14 metric table
+  (MAE, RMSE, MASE mean and median across folds against the matched-RW
+  `mase_denominators`, a ratio against `ao_model_id`, directional accuracy on
+  inflation acceleration when `prior_actuals` is given, and
+  `n_eff = n_scored / h`), restricted to `common` so one benchmark's gap
+  never silently shrinks only its own average. Directional accuracy excludes
+  a row whose actual acceleration is exactly zero (there is no sign to get
+  right) rather than counting it as a hit or a miss, and is the
+  **acceleration** `sign(pi^h_t - pi^h_{t-h})`, never the degenerate
+  YoY-level sign A-14 explicitly rejects.
+- `describe_missing(missing) -> list[str]`: one sorted line per missing
+  `(fold_id, h, model_id)` combination, for the same incomplete-coverage
+  report the two-benchmark comparison prints today.
+
+The bridge, SARIMA and XGBoost benchmarks are now also dev-sample tuned
+(DU-007), selecting one configuration per horizon before OOS; the bridge and
+XGBoost candidate registries are fixed, and SARIMA's own tuning mechanism is
+still pending (Auto-ARIMA vs. the proposed per-fold AICc search). None of this
+changes `harness.py`: a `frame` for `model_id="SARIMABenchmark.MODEL_ID"` (or
+any other benchmark) is whichever single configuration tuning selects and
+freezes for that horizon, adapted the same way a fixed default would be — the
+module is agnostic to how a frame's forecasts were produced.
+
+### Tests
+
+`tests/shared/test_benchmark_harness.py`: validation errors, `summarize`'s
+known-answer MAE/RMSE and its zero-scored-row behaviour, `common_scoreable`'s
+union/intersection/missing accounting, and `comparison_table`'s MASE
+mean/median, ratio-vs-AO, the missing-fold exclusion applying to every
+model's own aggregate (not just the model that is missing it), and
+directional accuracy's acceleration definition including the tied-actual
+exclusion.
+
 ---
 
 # Notebook compatibility modules
