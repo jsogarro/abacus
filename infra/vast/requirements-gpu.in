@@ -1,0 +1,3 @@
+# The offline materialization command imports Pydantic in addition to the
+# packages in requirements-ci.txt.
+pydantic==2.13.5
