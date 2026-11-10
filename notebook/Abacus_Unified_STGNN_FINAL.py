@@ -1903,12 +1903,13 @@ def run_granger_family(d, z, fold, h, nodes, overlap_pairs, ref_cache, cpi_id="C
 import types
 
 from abacus_core.experiment_contracts import ContractViolation
+from abacus_core.model.invariants import CONSTRUCTION_OVERLAP_PAIRS
 
 t312_nodes = list(nodes)
 assert len(t312_nodes) == 30
 assert t312_nodes[0] == "CPIAUCNS"
 t312_overlap = [tuple(pair) for pair in t311_frozen["construction_overlap_pairs"]]
-assert len(t312_overlap) == 5
+assert tuple(t312_overlap) == CONSTRUCTION_OVERLAP_PAIRS
 assert t311_flags is not None
 assert t311_policies is not None
 assert t311_first_vintages is not None
@@ -2915,6 +2916,7 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 from abacus_core.experiment_contracts import ContractViolation
+from abacus_core.model.invariants import assert_no_overlap_anywhere
 
 
 SYNTHETIC_GATES = {
@@ -3145,27 +3147,6 @@ def edge_cache_coverage(cache):
     return pd.DataFrame(rows)
 
 
-def _lexical(pair):
-    left, right = pair
-    return (left, right) if left <= right else (right, left)
-
-
-def assert_no_overlap_anywhere(cache, overlap_pairs):
-    blocked = {_lexical(pair) for pair in overlap_pairs}
-    for (fold_id, h), entry in cache.items():
-        for cause, effect in entry["edgeset"].edges:
-            if _lexical((cause, effect)) in blocked:
-                raise ContractViolation(
-                    f"fold {fold_id} h {h}: edge {cause}->{effect} is a construction-overlap pair"
-                )
-        tested = entry["results"].loc[entry["results"]["status"] == "tested"]
-        for cause, effect in zip(tested["cause"], tested["effect"]):
-            if _lexical((cause, effect)) in blocked:
-                raise ContractViolation(
-                    f"fold {fold_id} h {h}: tested pair {cause}->{effect} is a construction-overlap pair"
-                )
-
-
 # In[ ]:
 
 
@@ -3377,6 +3358,50 @@ except KeyError:
     t341_cache_raised = True
 assert t341_cache_raised
 print("t341_cache_ok")
+
+
+# In[ ]:
+
+
+# inv911-run publication lags and construction overlap, checked before any model is built
+from abacus_core.model.invariants import assert_publication_lags
+
+inv911_nodes = {t311_frozen["node_set"]["target"], *t311_frozen["node_set"]["predictors"]}
+inv911_lags = {
+    inv911_series: int(inv911_spec["publication_lag_months"])
+    for inv911_series, inv911_spec in t311_frozen["series"].items()
+}
+assert len(inv911_nodes) == 30
+assert set(inv911_lags) == set(t312_nodes) == inv911_nodes
+
+inv911_frozen = t311_frozen["invariant9"]
+inv911_records = inv911_frozen["exceptions"]
+assert len(inv911_records) == inv911_frozen["exception_count"] == 106
+inv911_exceptions = {
+    (inv911_rec["series"], inv911_rec["origin"]): (inv911_rec["last_ref"], inv911_rec["expected"])
+    for inv911_rec in inv911_records
+}
+assert len(inv911_exceptions) == len(inv911_records)
+
+assert_no_overlap_anywhere(EDGE_CACHE, t312_overlap)
+
+inv911_origins = []
+inv911_used = set()
+for inv911_fold in t312_folds[1]:
+    for inv911_pos in inv911_fold.test_positions:
+        inv911_origin = pd.Timestamp(month_ends[inv911_pos])
+        inv911_history, _ = monthly_history_asof(
+            t311_events_by_series, inv911_origin, t311_policies, t311_first_vintages, fallback=True,
+        )
+        assert set(inv911_lags) <= set(inv911_history.columns)
+        inv911_used |= assert_publication_lags(inv911_history, inv911_origin, inv911_lags, inv911_exceptions)
+        inv911_origins.append(inv911_origin)
+
+assert pd.DatetimeIndex(inv911_origins).equals(pd.date_range("2000-01-31", "2025-12-31", freq="ME"))
+inv911_stamps = {inv911_o.strftime("%Y-%m-%d") for inv911_o in inv911_origins}
+inv911_expected = {inv911_key for inv911_key in inv911_exceptions if inv911_key[1] in inv911_stamps}
+assert inv911_used == inv911_expected
+print("inv911_ok", len(inv911_origins), len(inv911_used))
 
 
 # ## Phase 4 · Step 4.1 · Task 4.1.3 — Phase 3 adjacency as edge_index (arm × h × fold × N)

@@ -735,9 +735,8 @@ built on top of the CSV publication described elsewhere in this reference.
 - `ExperimentRun.manifest_hash` changes if and only if one of its declared
   identity inputs changes; it uses the canonical digest serializer used
   throughout the package, not a naive string join.
-- Invariant 9 ("last visible month == frozen lag") is explicitly blocked in
-  this module pending a `publication_lag_months` schema delta; it is not
-  enforced anywhere in this file.
+- Invariant 9 ("last visible month == frozen lag") is not enforced in this
+  module; `model/invariants.py` holds `assert_publication_lags`.
 
 ### Tests
 
@@ -2227,6 +2226,45 @@ feature tensor the encoder reads.
   random stream. The standing CI check and the real-data dry run (Task
   4.2.3) call this same function.
 - `class CausalityViolation(AssertionError)`.
+- `assert_publication_lags(history, origin, lags, exceptions) ->
+  frozenset[tuple[str, str]]`: Invariant 9 (PR-19.9). For each series in
+  `lags`, the last non-missing reference month of the monthly as-of slice
+  `history` (a `PeriodIndex` frame) must equal the origin month minus that
+  series' frozen lag. It compares months, not values. A later month always
+  raises `ContractViolation` (look-ahead). An earlier month passes only when
+  `exceptions` holds the exact `(series, 'YYYY-MM-DD' origin)` key with the
+  matching `(last_ref, expected)` months; an unlisted shortfall, a record
+  that disagrees on either month, a record for a series that is on lag, a
+  column missing from `history`, a series with no observed value, and a
+  non-`PeriodIndex` index all raise. An exception never authorises an
+  all-missing series. It returns the exception keys this origin used and does
+  not modify `history`. The check holds the rule exactly; it is not a
+  tolerance.
+- `CONSTRUCTION_OVERLAP_PAIRS`: the five frozen construction-overlap pairs
+  (PR-19.11), undirected, in stored lexical order: CORESTICKM159SFRBATL with
+  MEDCPIM158SFRBCLE, CORESTICKM159SFRBATL with TRMMEANCPIM158SFRBCLE, HOUSTNSA
+  with PERMITNSA, MEDCPIM158SFRBCLE with TRMMEANCPIM158SFRBCLE, and
+  PALLFNFINDEXM with PFOODINDEXM.
+- `assert_no_overlap_anywhere(cache, overlap_pairs)`: Invariant 11
+  (PR-19.11). `cache` maps `(fold_id, h)` to an entry holding `family`,
+  `edgeset` and `results`. For every entry it raises `ContractViolation` if
+  an overlap pair appears in the candidate `family`, in the graph's edges, or
+  in a results row whose `status` is `tested`, in either direction; the
+  message names fold, horizon, arm and the collection. Results rows marked
+  `overlap` are diagnostic records of a blocked pair and pass. The guard
+  checks the arm each `EdgeSet` carries but takes one cache per call.
+
+The notebook cell `inv911-run` runs both checks before any model is built. It
+calls `assert_no_overlap_anywhere(EDGE_CACHE, t312_overlap)` for Arm 1, the
+only arm the current edge cache holds. An Arm 2 cache is a separate object,
+so Arm 2 is covered only once the notebook calls the same function on that
+cache; nothing does so yet. The lag check runs on the full scheduled origin
+grid, every test origin of `t312_folds[1]` (the 312 month-ends from 2000-01 to
+2025-12), against all 30 frozen series lags and the 106 frozen `invariant9`
+exception records. It requires that grid to equal that month-end range in
+order, and that the exception keys the checks used equal the frozen records
+whose origin is on the grid. The notebook imports both functions and defines
+neither.
 
 ### model/rgat.py — Task 4.2.4
 
@@ -2595,7 +2633,8 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (22), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98) and
-`test_tcn_causality.py` (16). The last is the
+`test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do
