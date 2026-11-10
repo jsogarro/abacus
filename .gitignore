@@ -234,3 +234,7 @@ data/derived-v5/*
 # timing figures can be checked rather than trusted. Own block at the end.
 !/verification/6a-gpu-timing/
 !/verification/6a-gpu-timing/**
+
+# DU-008 CPU-versus-CUDA drift on the real fold, script kept with its outputs.
+!/verification/6a-cpu-cuda-drift/
+!/verification/6a-cpu-cuda-drift/**

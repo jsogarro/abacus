@@ -1,0 +1,35 @@
+test_a_fit_runs_on_the_gpu_and_returns_cpu_tensors (test_cuda_fit.CudaFitTests.test_a_fit_runs_on_the_gpu_and_returns_cpu_tensors) ... ok
+test_a_fit_that_allocated_no_device_memory_is_refused (test_cuda_fit.CudaFitTests.test_a_fit_that_allocated_no_device_memory_is_refused) ... ok
+test_a_head_left_on_the_cpu_is_refused (test_cuda_fit.CudaFitTests.test_a_head_left_on_the_cpu_is_refused) ... ok
+test_a_model_left_on_the_cpu_is_refused (test_cuda_fit.CudaFitTests.test_a_model_left_on_the_cpu_is_refused) ... ok
+test_a_production_shape_rerun_is_bit_identical (test_cuda_fit.CudaFitTests.test_a_production_shape_rerun_is_bit_identical) ... ok
+test_cpu_and_cuda_agree_within_the_bound_on_a_real_fold_without_dropout (test_cuda_fit.CudaFitTests.test_cpu_and_cuda_agree_within_the_bound_on_a_real_fold_without_dropout)
+DU-008 (b) on the first fold the 6a.EXE cell fits, with the real inputs and the real spec, dropout set to 0. ... FAIL
+test_cpu_and_cuda_agree_within_the_bound_without_dropout (test_cuda_fit.CudaFitTests.test_cpu_and_cuda_agree_within_the_bound_without_dropout)
+DU-008 (b) at the run's shape: 20 epochs, hidden 16, 30 nodes, the linear head on. ... ok
+test_reruns_are_bit_identical (test_cuda_fit.CudaFitTests.test_reruns_are_bit_identical) ... ok
+test_the_clock_waits_for_the_queued_kernels (test_cuda_fit.CudaFitTests.test_the_clock_waits_for_the_queued_kernels) ... ok
+test_the_device_class_names_this_gpu_cuda_and_torch (test_cuda_fit.CudaFitTests.test_the_device_class_names_this_gpu_cuda_and_torch) ... ok
+test_the_peak_is_this_fits_not_an_earlier_allocation (test_cuda_fit.CudaFitTests.test_the_peak_is_this_fits_not_an_earlier_allocation) ... ok
+test_the_run_identity_is_the_same_inputs_digest_as_cpu (test_cuda_fit.CudaFitTests.test_the_run_identity_is_the_same_inputs_digest_as_cpu) ... ok
+test_a_cpu_fit_in_the_parent_does_not_stop_spawned_cuda_workers (test_cuda_fit.SpawnedWorkerTests.test_a_cpu_fit_in_the_parent_does_not_stop_spawned_cuda_workers) ... ok
+test_a_parent_that_has_used_cuda_still_runs_spawned_cuda_workers (test_cuda_fit.SpawnedWorkerTests.test_a_parent_that_has_used_cuda_still_runs_spawned_cuda_workers) ... ok
+test_the_kernel_preflight_runs_in_spawned_workers_and_leaves_the_parent_uninitialised (test_cuda_fit.SpawnedWorkerTests.test_the_kernel_preflight_runs_in_spawned_workers_and_leaves_the_parent_uninitialised) ... ok
+test_the_parent_of_spawned_workers_never_initialises_cuda (test_cuda_fit.SpawnedWorkerTests.test_the_parent_of_spawned_workers_never_initialises_cuda) ... ok
+test_two_spawned_workers_equal_one_bit_for_bit_and_ran_on_the_gpu (test_cuda_fit.SpawnedWorkerTests.test_two_spawned_workers_equal_one_bit_for_bit_and_ran_on_the_gpu) ... ok
+test_two_spawned_workers_equal_one_bit_for_bit_at_the_run_shape (test_cuda_fit.SpawnedWorkerTests.test_two_spawned_workers_equal_one_bit_for_bit_at_the_run_shape) ... ok
+
+======================================================================
+FAIL: test_cpu_and_cuda_agree_within_the_bound_on_a_real_fold_without_dropout (test_cuda_fit.CudaFitTests.test_cpu_and_cuda_agree_within_the_bound_on_a_real_fold_without_dropout)
+DU-008 (b) on the first fold the 6a.EXE cell fits, with the real inputs and the real spec, dropout set to 0.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/work/tests/gpu/test_cuda_fit.py", line 187, in test_cpu_and_cuda_agree_within_the_bound_on_a_real_fold_without_dropout
+    self.assertLessEqual(max(gaps), bound, f"max |dforecast| {max(gaps):.3g} against bound {bound:.3g} (ratio {max(gaps) / bound:.3g})")
+AssertionError: 0.0927114486694336 not less than or equal to 0.00053467698097229 : max |dforecast| 0.0927 against bound 0.000535 (ratio 173)
+
+----------------------------------------------------------------------
+Ran 18 tests in 122.184s
+
+FAILED (failures=1)
+gpu tier rc=1
