@@ -37,8 +37,8 @@ with cuda_determinism("cuda"):
             mean_gap = max(abs(a - b) for a, b in zip(means["cpu"], means["cuda"]))
             rows.append({"epochs": epochs, "dropout": dropout, "max_cpu_cuda_gap": gap, "bound": 1e-4 * scale,
                          "ratio_to_bound": gap / (1e-4 * scale), "seed_spread": spread,
-                         "max_gap_of_5_seed_means": mean_gap, "forecasts": by_seed})
-            print(json.dumps({k: v for k, v in rows[-1].items() if k != "forecasts"}), flush=True)
+                         "max_gap_of_5_seed_means": mean_gap})     # test-period forecasts are not kept
+            print(json.dumps(rows[-1]), flush=True)
     same = forecasts(run, "cuda") == forecasts(run, "cuda")      # registered spec, dropout on
 
 device = torch.cuda.get_device_name(0)

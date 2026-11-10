@@ -3,7 +3,8 @@
 `drift.py` fits the fold the 6a.EXE cell dumps (`ABACUS_6A_FOLD_DUMP`; Arm 1, `cpi_only`,
 horizon 1, fold 40, three test forecasts, hidden 16, target scale 5.35) on the CPU and on CUDA.
 It covers seeds 0 to 4, at 1, 2, 5, 10, 20 and 40 epochs, with dropout 0 and with the registered
-dropout of 0.1. `drift.json` holds every forecast and `drift.log` the summary rows.
+dropout of 0.1. `drift.json` and `drift.log` hold the summary rows. The fold is in the test period, so its
+forecasts are not kept.
 `gpu-tier.log` is `tests/gpu` on the same fold. The fold file itself is not kept here.
 
 It ran on one RTX 5090 with torch 2.8.0+cu128, from `d1f6f83` in image
