@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "connection": {
+    "host": null,
+    "port": null,
+    "ssh_user": null,
+    "identity_file": null,
+    "known_hosts_file": null
+  },
+  "operator": {
+    "username": null,
+    "public_key": null
+  },
+  "members": [],
+  "paths": {
+    "launcher": null,
+    "outputs": null
+  }
+}
