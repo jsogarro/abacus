@@ -576,6 +576,29 @@ inside a container's `bash -se`; `verify-local.sh` reproduces this
 workflow's logic locally rather than folding these checks into the image's own
 dependency set.
 
+## Cloud GPU box
+
+No instance has been rented yet, so every field below is unfilled. Replace
+each placeholder when an instance exists.
+
+| Field | Value |
+|---|---|
+| Instance type | `<TODO: instance type>` |
+| Connection command | `<TODO: connection command>` |
+| Workdir | `<TODO: workdir>` |
+| Output location | `<TODO: output location>` |
+| Billing and shutdown owner | `<TODO: billing and shutdown owner>` |
+| Data retention | `<TODO: data retention>` |
+
+Facts that hold regardless of the instance:
+
+- The pinned image installs CPU-only Torch, so it does not use a GPU as built.
+- Ordinary Vast instances are containers with no Docker-in-Docker (see
+  [Vast.ai: manage instances](https://docs.vast.ai/guides/instances/manage-instances)),
+  so the project image cannot be run inside one with `docker run`.
+- Each person gets their own authorized access. No private keys go in the
+  repository or in chat.
+
 ## Editor setup
 
 [docs/vscode-setup.md](vscode-setup.md) recommends VS Code because it opens
