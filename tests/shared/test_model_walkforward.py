@@ -666,7 +666,10 @@ class JointAdapterTests(unittest.TestCase):
             expected = scale.mean[0] + decomp.linear_terms(
                 ar_head, decomp_head, torch.from_numpy(case.rows.ar_matrix).float(),
                 torch.from_numpy(case.rows.spread_matrix).float())
-        self.assertTrue(torch.equal(out.pred[:, 0], expected))
+        # The two paths feed nn.Linear different layouts (a column slice versus contiguous
+        # matrices), and some x86 kernels round those differently, so allow a few float32 ulps.
+        bound = 8 * torch.finfo(torch.float32).eps * expected.abs().max().item()
+        torch.testing.assert_close(out.pred[:, 0], expected, rtol=0, atol=bound)
 
     def test_misplaced_or_unselected_rows_are_not_fed_to_the_heads(self):
         case = self.joint()
