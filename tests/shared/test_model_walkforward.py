@@ -129,6 +129,12 @@ class FitTests(unittest.TestCase):
         self.assertTrue(torch.equal(bits(first.h0), bits(again.h0)))
         self.assertNotEqual([f.value for f in first.forecasts], [f.value for f in other.forecasts])
 
+    def test_headless_inputs_refuse_a_tuned_head(self):               # no AR head ran, so none may be recorded
+        for change in (dict(short_lag_count=6), dict(volatility_window=6)):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "no AR head"):
+                fit_one(spec(epochs=1, **change), inputs())
+        fit_one(spec(epochs=1), inputs())                               # today's defaults still fit headless
+
     def test_fresh_state_per_fit(self):                              # the 2.2.2 rule on the real model
         data = inputs()
         torch.manual_seed(0)
@@ -600,6 +606,22 @@ class JointAdapterTests(unittest.TestCase):
         self.assertEqual(fit_one(spec(h=6, df_floor=15), data).spec.df_floor, 15)
         with self.assertRaisesRegex(ValueError, "df floor"):
             fit_one(spec(h=6), data)
+
+    def test_fit_uses_spec_volatility_window(self):                    # the window is checked, not only the lags
+        case = self.joint()
+        data = self.from_histories(case, sd_window=6)
+        self.assertEqual(data.make_head().ar_head.sd_window, 6)
+        self.assertEqual(fit_one(spec(h=6, volatility_window=6), data).spec.volatility_window, 6)
+        with self.assertRaisesRegex(ValueError, "head"):
+            fit_one(spec(h=6), data)
+
+    def test_df_floor_is_validated_and_hashed(self):                    # the floor is part of what the fit read
+        data = self.joint().data
+        with self.assertRaises(ValueError):
+            dataclasses.replace(data, df_floor=25)
+        state = data.make_head().state_dict()
+        self.assertNotEqual(inputs_digest(data, initial_head_state=state),
+                            inputs_digest(dataclasses.replace(data, df_floor=15), initial_head_state=state))
 
     def test_history_adapter_builds_the_same_inputs_from_one_fold_and_horizon(self):
         case = self.joint()

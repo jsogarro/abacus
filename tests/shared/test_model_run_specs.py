@@ -72,8 +72,14 @@ class RunMatrixTests(unittest.TestCase):
 
     def test_rejects_short_lags_outside_ladder(self):                  # DU-005's bounds
         for change in (dict(short_lag_count=0), dict(short_lag_count=13), dict(short_lag_count=3.0),
-                       dict(volatility_window=1), dict(volatility_window=13)):
+                       dict(volatility_window=1), dict(volatility_window=13), dict(volatility_window=6.0)):
             with self.subTest(change=change), self.assertRaises(ValueError):
+                self.base(**change)
+
+    def test_head_bounds_are_inclusive(self):                          # DU-005: lags 1..12, window 2..12
+        for change in (dict(short_lag_count=1), dict(short_lag_count=12),
+                       dict(volatility_window=2), dict(volatility_window=12)):
+            with self.subTest(change=change):
                 self.base(**change)
 
     def test_hyperparameters_include_head_and_floor(self):
