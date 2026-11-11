@@ -87,7 +87,8 @@ def write_fit(
     """Write one fit under ``root`` and return its directory; refuse a fit already written.
 
     ``freeze_digest`` names the tuning freeze the fit ran under, or ``None`` outside one; it is part of
-    ``config_hash``, so a fit copied from another freeze does not read back.
+    ``config_hash``, so fits from different freezes never share one. ``read_fit`` does not know which
+    freeze a caller expects; checking ``record["identity"]["freeze_digest"]`` against it is the caller's job.
     """
     spec = result.spec
     target = artefact_dir(root, spec)

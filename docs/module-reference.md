@@ -2798,7 +2798,9 @@ outside the caller's root.
   case, arm, horizon, fold, the fit's `inputs_digest` and `freeze_digest`, so the identity
   changes with the spec, the data, graph or head the fit read, or the tuning
   freeze it ran under. `freeze_digest` is required and keyword-only: a fit
-  outside any freeze passes `None`, written as `null`. The
+  outside any freeze passes `None`, written as `null`. `read_fit` does not
+  check the freeze; a caller that expects one compares
+  `record["identity"]["freeze_digest"]` itself. The
   payload files carry no hash of their own; the manifest's tamper check
   covers the manifest. It raises `FileExistsError` when the directory
   already holds a manifest. It raises `ValueError`, before
