@@ -2716,9 +2716,12 @@ from another (spec 2.5).
   origin, bounded by `label_bound` and by no publication cutoff: every held-out
   endpoint is NaN in the training table, so the scoring path reads the separate
   column instead. `node_present` is D-052 presence on the month grid, one
-  column per panel node, and the loss mask is
+  column per panel node: whether the node is observed at or before the origin
+  step of the lookback window the encoder reads (the origin step of
+  `node_present_by_step`, i.e. `observed.any()` across that window), not merely
+  at the origin month. The loss mask is
   `fit_mask & node_present` at `target_nodes` — the same intersected mask fits
-  the target scale, both heads and the loss, so a node absent from the panel
+  the target scale, both heads and the loss, so a node the model cannot see
   contributes no training label.
 - `lookback_windows(panels, positions, lookback) -> Tensor`: the causal
   window tensor for the given grid positions, left-padded and never reaching

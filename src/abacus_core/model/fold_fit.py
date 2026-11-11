@@ -228,10 +228,12 @@ class FoldInputs:
     training columns stay masked, and the held-out rows read ``scoring_labels``.
 
     ``node_present`` is D-052's presence flag on the fold's month grid, one
-    column per panel node: whether that node is observed at the origin month on
-    the origin's own as-of panel.  The loss mask is ``fit_mask & node_present``
-    at the target nodes, so a node absent from the panel contributes no training
-    label even when its level exists in the label table.
+    column per panel node: whether that node is observed at or before the origin
+    step of the lookback window the encoder reads (``node_present_by_step``),
+    which is ``observed.any()`` across that window.  The loss mask is
+    ``fit_mask & node_present`` at the target nodes, so a node the model cannot
+    see contributes no training label even when its level exists in the label
+    table.
     """
 
     fold: FoldWindow

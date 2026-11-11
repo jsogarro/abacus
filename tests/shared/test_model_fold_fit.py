@@ -265,6 +265,44 @@ class NodeAbsenceTests(unittest.TestCase):
             float(absent_fit.target_scale.scale[0]), float(present_fit.target_scale.scale[0])
         )
 
+    def test_presence_is_the_origin_step_of_the_lookback_window(self):
+        """D-052: observed at or before the origin step, not at the origin month.
+
+        The encoder's flag is the origin step of ``node_present_by_step``, which is
+        ``observed.any()`` across the lookback window.  A node observed earlier in
+        the window but missing at the origin month is still present to the model,
+        so its label must stay in the loss; the origin-month-only flag would drop
+        it.  The two flags differ exactly here.
+        """
+        inputs = provider().fold_inputs(1, 0)
+        lookback = 31                                  # h = 1 receptive field
+        position = inputs.fold.train_positions[-1]
+
+        panels = dict(inputs.panels)
+        panel = panels[position]
+        features = panel.features.clone()
+        origin_month = position
+        # Node observed earlier in the window, absent at the origin month only.
+        features[origin_month, self.ABSENT_NODE, :] = 0.0
+        self.assertTrue(bool(features[origin_month - 1, self.ABSENT_NODE, 3]))
+        panels[position] = PanelTensor(features, panel.months, panel.node_ids)
+
+        changed = replace(inputs, panels=panels)
+        window = lookback_windows(panels, [position], lookback)[0]
+        window_present = bool(window[:, self.ABSENT_NODE, 3].any())
+        origin_month_observed = bool(features[origin_month, self.ABSENT_NODE, 3])
+        self.assertTrue(window_present)
+        self.assertFalse(origin_month_observed)
+
+        provider_with_panels = RealDataProvider(
+            replace(provider().canonical_inputs, panels=panels)
+        )
+        present = provider_with_panels.fold_inputs(1, 0)
+        self.assertTrue(bool(present.node_present[position, self.ABSENT_NODE]))
+
+        result = fit_one_fold(changed, head=HEAD, neural=NEURAL, lam=0.2, seed=0)
+        self.assertGreater(int(result.train_mask[:, self.ABSENT_NODE].sum()), 0)
+
 
 class EpochBudgetTests(unittest.TestCase):
     def test_twenty_and_forty_epochs_both_complete(self):

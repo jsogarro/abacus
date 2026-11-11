@@ -52,6 +52,7 @@ from ..model.aux_labels import AuxiliaryLabels, build_auxiliary_labels
 from ..model.decomposition import COMPONENT_NODES
 from ..model.fold_fit import FoldGraph, FoldInputs
 from ..model.tensors import OBSERVED, PanelTensor, build_panel_tensor, fit_node_scaler
+from ..model.tcn import KERNEL_SIZE, dilations_for_horizon, receptive_field
 from ..timing import VALIDATION_LABEL_BOUND, FoldWindow
 from .protocol import FIRST_TEST_FOLD_ID, Readiness
 
@@ -309,17 +310,22 @@ class RealDataProvider:
             label_bound=self._inputs.label_bound,
         )
 
-    def _node_presence(self, fold: FoldWindow) -> torch.Tensor:
-        """D-052 presence on the fold's month grid: the origin month's observed flag.
+    def _node_presence(self, fold: FoldWindow, horizon: int) -> torch.Tensor:
+        """D-052 presence on the fold's month grid: observed at or before the origin step.
+
+        The encoder's flag is the origin step of ``node_present_by_step`` over the
+        lookback window, which is ``observed.any()`` across the window: a node seen
+        anywhere in the window is present even when the origin month itself is
+        missing.  Using the origin month alone would drop a node the model can
+        still read, and would raise inside ``fit_fold_heads`` whenever CPI is
+        observed earlier in the window but not at the origin.
 
         Each origin reads its own as-of panel, so presence cannot leak a later
-        vintage any more than the panel can.  A node absent from the origin's
-        window is necessarily unobserved at the origin month, so this is at least
-        as strict as the window test the encoder applies; a label-bearing cell
-        always has its origin level observed, so in practice the two agree.
+        vintage any more than the panel can.
         """
         months = len(fold.month_ends)
         nodes = len(self._inputs.node_ids)
+        lookback = receptive_field(KERNEL_SIZE, dilations_for_horizon(horizon))
         present = torch.zeros((months, nodes), dtype=torch.bool)
         for position in sorted({*fold.train_positions, *fold.test_positions}):
             panel = self._inputs.panels.get(position)
@@ -338,7 +344,9 @@ class RealDataProvider:
                     f"fold {fold.fold_id}: position {position} is outside the panel grid, so "
                     "D-052 presence cannot be established"
                 )
-            present[position] = panel.features[position, :, OBSERVED].bool()
+            start = max(position - lookback + 1, 0)
+            window = panel.features[start: position + 1]
+            present[position] = window[:, :, OBSERVED].bool().any(dim=0)
         return present
 
     def fold_inputs(self, horizon: int, fold_id: int) -> FoldInputs:
@@ -404,7 +412,7 @@ class RealDataProvider:
             label_known_at=self._inputs.label_known_at,
             targets=table.labels,
             fit_mask=table.fit_mask,
-            node_present=self._node_presence(fold),
+            node_present=self._node_presence(fold, steps),
             target_nodes=self._inputs.target_nodes,
             graph=graph,
         )
