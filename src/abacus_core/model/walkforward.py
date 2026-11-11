@@ -388,10 +388,11 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
     model = build_model(spec, inputs)
     head = inputs.make_head() if inputs.make_head is not None else None
     wanted = (spec.short_lag_count, spec.volatility_window)
-    if isinstance(head, _JointLinearHead):
-        if (head.ar_head.n_short_lags, head.ar_head.sd_window) != wanted:
+    ar_head = head.ar_head if isinstance(head, _JointLinearHead) else head
+    if isinstance(ar_head, ArHead):
+        if (ar_head.n_short_lags, ar_head.sd_window) != wanted:
             raise ValueError(f"the spec's AR head {wanted} is not the inputs' head "
-                             f"({head.ar_head.n_short_lags}, {head.ar_head.sd_window})")
+                             f"({ar_head.n_short_lags}, {ar_head.sd_window})")
     elif wanted != (N_SHORT_LAGS, SD_WINDOW):
         holder = f"the inputs' {type(head).__name__}" if head is not None else "the headless inputs"
         raise ValueError(f"the spec asks for AR head {wanted} but {holder} has no AR head")
