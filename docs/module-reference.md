@@ -2675,7 +2675,9 @@ either is missing or when determinism is set to `warn_only`.
   labels `[B, K]`, CPI first. `test_exclusions` are the `SpreadExclusion`s
   for test origins that are declared and not forecast; `head_report` is the
   joint OLS fit's `JointFitReport` (D-058), `None` when no joint head was
-  fitted. `df_floor` records the residual-df floor the graph was screened at.
+  fitted. `df_floor` is the caller's statement of the residual-df floor the
+  graph was screened at; it must be one of `DF_FLOORS` and is part of
+  `inputs_digest`, but nothing checks the edges against it.
   It raises `ValueError` when a training sample is not at one of the
   fold's training positions or its label reaches past
   `last_label_eligible_origin` into the purge gap (PR-3.4), when the test
@@ -2716,7 +2718,7 @@ either is missing or when determinism is set to `warn_only`.
   columns and `df_floor` is recorded on the inputs. A horizon with no target frame raises.
 - `inputs_digest(inputs, *, initial_head_state=None) -> str`: SHA-256 over
   everything a fit reads from its inputs: the samples, target scale, graph,
-  target nodes, node order, head features, the test exclusions, whether a
+  target nodes, node order, head features, the test exclusions, the df floor, whether a
   head is set and the head's initial state dict. Inputs with a head factory
   require `initial_head_state`; inputs without one refuse it. Hashing never
   calls the factory.
@@ -2735,8 +2737,9 @@ either is missing or when determinism is set to `warn_only`.
   spec's λ, then forecasts the test origins in eval mode. It takes no
   validation data (PR-3.8), trains for `spec.epochs`, and raises
   `ValueError` when the spec's horizon, fold, arm or `df_floor` differs from
-  the inputs', or when a joint head's short-lag count or volatility window
-  differs from the spec's. A spec cannot silently run another head or graph.
+  the inputs', when a joint head's short-lag count or volatility window
+  differs from the spec's, or when the spec asks for a non-default head and the
+  inputs have no AR head.
 - `run_matrix(specs, inputs_for, *, on_result=None, workers=1) ->
   tuple[FitResult, ...]`: fits every spec in order, calling
   `inputs_for((horizon, fold_id, arm))` once per consecutive run of that key

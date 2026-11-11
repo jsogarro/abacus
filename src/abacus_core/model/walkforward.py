@@ -45,8 +45,8 @@ from abacus_core.model.decomposition import (
 from abacus_core.model.loss import TargetScale, fit_target_scale, label_mask, supervised_loss
 from abacus_core.model.rgat import RGATStack
 from abacus_core.model.run_specs import (
-    ARMS as ARMS, CASES as CASES, DF_FLOOR, LAMBDA as LAMBDA, RunSpec as RunSpec, budget_hours as budget_hours,
-    enumerate_runs as enumerate_runs,
+    ARMS as ARMS, CASES as CASES, DF_FLOOR, DF_FLOORS, LAMBDA as LAMBDA, RunSpec as RunSpec,
+    budget_hours as budget_hours, enumerate_runs as enumerate_runs,
 )
 from abacus_core.model.tcn import DILATIONS_BY_HORIZON, KERNEL_SIZE, CausalTCN, receptive_field
 from abacus_core.model.tensors import FEATURE_NAMES, PanelTensor
@@ -105,9 +105,11 @@ class FoldInputs:
     head_test: Tensor | None = None
     test_exclusions: tuple[SpreadExclusion, ...] = ()
     head_report: JointFitReport | None = None    # the joint OLS fit's rank record (D-058); None for headless inputs
-    df_floor: int = DF_FLOOR                     # the residual-df floor the graph was screened at; fit_one matches the spec
+    df_floor: int = DF_FLOOR                     # the caller's statement of the graph's residual-df floor; hashed, matched to the spec
 
     def __post_init__(self) -> None:
+        if type(self.df_floor) is not int or self.df_floor not in DF_FLOORS:
+            raise ValueError(f"df_floor must be one of {DF_FLOORS}")
         train_positions = _positions(self.train)
         if not train_positions:
             raise ValueError("there are no training samples")
@@ -328,7 +330,7 @@ def inputs_digest(inputs: FoldInputs, *, initial_head_state: Mapping[str, Tensor
         raise ValueError("initial head state goes with a head factory, and only with one")
     digest = hashlib.sha256()
     digest.update(repr((inputs.arm, inputs.horizon, inputs.fold.fold_id, inputs.node_ids, inputs.target_nodes,
-                        inputs.make_head is not None)).encode())
+                        inputs.make_head is not None, inputs.df_floor)).encode())
     digest.update(repr([(e.position, str(e.month), e.reason, e.detail) for e in inputs.test_exclusions]).encode())
     for name, value in sorted((initial_head_state or {}).items()):
         digest.update(repr((name, value.dtype, tuple(value.shape))).encode())
@@ -385,10 +387,13 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
     torch.manual_seed(spec.seed)
     model = build_model(spec, inputs)
     head = inputs.make_head() if inputs.make_head is not None else None
-    if isinstance(head, _JointLinearHead) and (head.ar_head.n_short_lags, head.ar_head.sd_window) != (
-            spec.short_lag_count, spec.volatility_window):
-        raise ValueError(f"the spec's AR head ({spec.short_lag_count}, {spec.volatility_window}) is not the inputs' head "
-                         f"({head.ar_head.n_short_lags}, {head.ar_head.sd_window})")
+    wanted = (spec.short_lag_count, spec.volatility_window)
+    if isinstance(head, _JointLinearHead):
+        if (head.ar_head.n_short_lags, head.ar_head.sd_window) != wanted:
+            raise ValueError(f"the spec's AR head {wanted} is not the inputs' head "
+                             f"({head.ar_head.n_short_lags}, {head.ar_head.sd_window})")
+    elif wanted != (N_SHORT_LAGS, SD_WINDOW):
+        raise ValueError(f"the spec asks for AR head {wanted} but the inputs have no AR head")
     heads = (head,) if head is not None else ()
     initial_head_state = {k: v.detach().clone() for k, v in head.state_dict().items()} if head is not None else None
 
