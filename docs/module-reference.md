@@ -2739,7 +2739,7 @@ either is missing or when determinism is set to `warn_only`.
   `ValueError` when the spec's horizon, fold, arm or `df_floor` differs from
   the inputs', when a joint head's short-lag count or volatility window
   differs from the spec's, or when the spec asks for a non-default head and the
-  inputs have no AR head.
+  inputs have no head or a head that is not a joint AR head.
 - `run_matrix(specs, inputs_for, *, on_result=None, workers=1) ->
   tuple[FitResult, ...]`: fits every spec in order, calling
   `inputs_for((horizon, fold_id, arm))` once per consecutive run of that key
@@ -2761,7 +2761,9 @@ either is missing or when determinism is set to `warn_only`.
   origin), with the per-seed values, their population SD (`ddof = 0`) and
   their range (PR-15.4). It raises `ValueError`, naming the seed, when a group
   lacks one of `seeds`, holds a seed outside them, or holds a seed twice, and
-  when `seeds` itself repeats one (PR-15.6). It returns
+  when `seeds` itself repeats one (PR-15.6). It also raises when a group's seeds
+  were fit with different `hyperparameters`, so a tuned head or floor is never
+  averaged with another configuration. It returns
   forecasts, not errors; scoring is 6b's.
 
 ### Tests
