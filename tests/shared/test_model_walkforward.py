@@ -635,6 +635,18 @@ class JointAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"is not the inputs' head \(6, 6\)"):
             fit_one(spec(h=6, epochs=1, short_lag_count=6), data)
 
+    def test_a_wrapped_ar_head_is_found_and_checked(self):            # any module holding an ArHead, at any depth
+        class Wrapper(nn.Module):
+            def __init__(self, *heads):
+                super().__init__()
+                self.inner = nn.ModuleList(heads)
+        one = lambda: Wrapper(ArHead(6, n_short_lags=6, sd_window=6))
+        with self.assertRaisesRegex(ValueError, r"is not the inputs' head \(6, 6\)"):
+            fit_one(spec(h=6, epochs=1), dataclasses.replace(self.joint().data, make_head=one))
+        two = lambda: Wrapper(ArHead(6), ArHead(6))
+        with self.assertRaisesRegex(ValueError, "2 AR heads"):
+            fit_one(spec(h=6, epochs=1), dataclasses.replace(self.joint().data, make_head=two))
+
     def test_df_floor_is_validated_and_hashed(self):                    # the floor is part of what the fit read
         data = self.joint().data
         with self.assertRaises(ValueError):
