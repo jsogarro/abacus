@@ -16,7 +16,7 @@ from _walkforward import state_fingerprint
 from test_model_decomposition import wired_design, wired_fold
 from abacus_core.experiment_contracts import Forecast
 from abacus_core.model import decomposition as decomp
-from abacus_core.model.ar_skip import build_ar_design
+from abacus_core.model.ar_skip import ArHead, build_ar_design
 from abacus_core.model.decomposition import SpreadExclusion
 from abacus_core.model.loss import supervised_loss
 from abacus_core.model.training import fit_fixed_epochs, make_optimizer
@@ -626,6 +626,13 @@ class JointAdapterTests(unittest.TestCase):
     def test_a_non_joint_head_refuses_a_tuned_head_and_names_itself(self):  # a head exists, but not an AR one
         data = dataclasses.replace(self.joint().data, make_head=lambda: nn.Linear(1, 1))
         with self.assertRaisesRegex(ValueError, "Linear has no AR head"):
+            fit_one(spec(h=6, epochs=1, short_lag_count=6), data)
+
+    def test_a_standalone_ar_head_is_checked_like_a_joint_one(self):   # build_fold_inputs takes any head
+        data = dataclasses.replace(self.joint().data, make_head=lambda: ArHead(6, n_short_lags=6, sd_window=6))
+        with self.assertRaisesRegex(ValueError, r"is not the inputs' head \(6, 6\)"):
+            fit_one(spec(h=6, epochs=1), data)
+        with self.assertRaisesRegex(ValueError, r"is not the inputs' head \(6, 6\)"):
             fit_one(spec(h=6, epochs=1, short_lag_count=6), data)
 
     def test_df_floor_is_validated_and_hashed(self):                    # the floor is part of what the fit read

@@ -2737,9 +2737,10 @@ either is missing or when determinism is set to `warn_only`.
   spec's λ, then forecasts the test origins in eval mode. It takes no
   validation data (PR-3.8), trains for `spec.epochs`, and raises
   `ValueError` when the spec's horizon, fold, arm or `df_floor` differs from
-  the inputs', when a joint head's short-lag count or volatility window
-  differs from the spec's, or when the spec asks for a non-default head and the
-  inputs have no head or a head that is not a joint AR head.
+  the inputs', when the AR head's short-lag count or volatility window (a
+  standalone `ArHead` or the AR part of a joint head) differs from the spec's,
+  or when the spec asks for a non-default head and the inputs have no head or a
+  head that carries no AR head.
 - `run_matrix(specs, inputs_for, *, on_result=None, workers=1) ->
   tuple[FitResult, ...]`: fits every spec in order, calling
   `inputs_for((horizon, fold_id, arm))` once per consecutive run of that key
