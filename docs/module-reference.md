@@ -2738,8 +2738,8 @@ either is missing or when determinism is set to `warn_only`.
   validation data (PR-3.8), trains for `spec.epochs`, and raises
   `ValueError` when the spec's horizon, fold, arm or `df_floor` differs from
   the inputs', when the `ArHead` found anywhere inside the inputs' head (alone,
-  in a joint head, or in any wrapper) has a short-lag count or volatility window
-  other than the spec's, when the head holds more than one `ArHead`, or when the
+  in a joint head, or in any wrapper) was built for another horizon or has a
+  short-lag count or volatility window other than the spec's, when the head holds more than one `ArHead`, or when the
   spec asks for a non-default head and the inputs' head holds none.
 - `run_matrix(specs, inputs_for, *, on_result=None, workers=1) ->
   tuple[FitResult, ...]`: fits every spec in order, calling

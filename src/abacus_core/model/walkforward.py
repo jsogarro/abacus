@@ -393,6 +393,8 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
         raise ValueError(f"the inputs' head holds {len(ar_heads)} AR heads; the spec names one")
     if ar_heads:
         ar_head = ar_heads[0]
+        if ar_head.horizon != spec.horizon:
+            raise ValueError(f"the inputs' AR head was built for horizon {ar_head.horizon}, not {spec.horizon}")
         if (ar_head.n_short_lags, ar_head.sd_window) != wanted:
             raise ValueError(f"the spec's AR head {wanted} is not the inputs' head "
                              f"({ar_head.n_short_lags}, {ar_head.sd_window})")

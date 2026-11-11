@@ -635,6 +635,11 @@ class JointAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, r"is not the inputs' head \(6, 6\)"):
             fit_one(spec(h=6, epochs=1, short_lag_count=6), data)
 
+    def test_an_ar_head_built_for_another_horizon_is_refused(self):  # same column count, different lags
+        data = dataclasses.replace(self.joint().data, make_head=lambda: ArHead(3))
+        with self.assertRaisesRegex(ValueError, "built for horizon 3, not 6"):
+            fit_one(spec(h=6, epochs=1), data)
+
     def test_a_wrapped_ar_head_is_found_and_checked(self):            # any module holding an ArHead, at any depth
         class Wrapper(nn.Module):
             def __init__(self, *heads):
