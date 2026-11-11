@@ -5727,7 +5727,8 @@ T6A_SMOKE_COMMIT = "0" * 40                                           # 6a.EXE r
 t6a_root = Path(tempfile.mkdtemp())
 try:
     for t6a_result in t6a_results:
-        write_fit(t6a_result, t6a_root, code_commit=T6A_SMOKE_COMMIT, prereg_hash=T6A_PREREG_HASH)
+        write_fit(t6a_result, t6a_root, code_commit=T6A_SMOKE_COMMIT, prereg_hash=T6A_PREREG_HASH,
+                  freeze_digest=None)   # the smoke fit runs outside any tuning freeze
     t6a_paths = list(iter_fits(t6a_root))
     assert len(t6a_paths) == len(t6a_results)
     assert {*t6a_paths} == {artefact_dir(t6a_root, r.spec) for r in t6a_results}

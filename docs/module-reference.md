@@ -2765,19 +2765,21 @@ outside the caller's root.
   pre-registration raises before anything is written.
 - `PersistedFit(manifest, record, arrays)`: the `ExperimentRun`, the parsed
   `forecasts.json` and the arrays of `outputs.npz`.
-- `write_fit(result, root, *, code_commit, prereg_hash, run_id=None) ->
-  Path`: writes `outputs.npz` (`h0`, `edge_index`, `edge_type`, and
+- `write_fit(result, root, *, code_commit, prereg_hash, freeze_digest,
+  run_id=None) -> Path`: writes `outputs.npz` (`h0`, `edge_index`, `edge_type`, and
   `attention_0`, `attention_1`, `embedding_1`, `embedding_2` at the origin
   step, none of the last four under Arm 5), `forecasts.json` (origin, target
   date and value per retained test origin, `exclusions` (the fit's declared
   test exclusions, each with `position`, `month`, `reason` and `detail`; a
   forecast is never written for one), losses, node order, wall seconds,
   `graph_outputs` as `"origin_step"` or `"none"`, and an `identity` of case,
-  arm, horizon, fold, seed and `inputs_digest`), then the
+  arm, horizon, fold, seed, `inputs_digest` and `freeze_digest`), then the
   `run_manifest.write_manifest` document. Its `config_hash` is
   `config_digest` over the spec's hyperparameters (epochs included) plus
-  case, arm, horizon, fold and the fit's `inputs_digest`, so the identity
-  changes with the spec or the data, graph or head the fit read. The
+  case, arm, horizon, fold, the fit's `inputs_digest` and `freeze_digest`, so the identity
+  changes with the spec, the data, graph or head the fit read, or the tuning
+  freeze it ran under. `freeze_digest` is required and keyword-only: a fit
+  outside any freeze passes `None`, written as `null`. The
   payload files carry no hash of their own; the manifest's tamper check
   covers the manifest. It raises `FileExistsError` when the directory
   already holds a manifest. It raises `ValueError`, before

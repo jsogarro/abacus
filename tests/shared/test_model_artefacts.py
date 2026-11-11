@@ -22,6 +22,7 @@ from test_model_walkforward import setUpModule, tearDownModule  # noqa: F401  on
 
 COMMIT = "a" * 40
 PREREG = ExperimentRun.FROZEN_PREREG_HASH or "b" * 64
+FREEZE = "c" * 64
 FITS = {}
 
 
@@ -63,11 +64,13 @@ class ArtefactTests(unittest.TestCase):
         digest = prereg_digest(Path(__file__).resolve().parents[2])
         self.assertIsNotNone(ExperimentRun.FROZEN_PREREG_HASH)
         self.assertEqual(digest, ExperimentRun.FROZEN_PREREG_HASH)
-        self.assertEqual(read_fit(write_fit(fitted(), self.root, code_commit=COMMIT, prereg_hash=digest)).manifest.prereg_hash,
+        self.assertEqual(read_fit(write_fit(fitted(), self.root, code_commit=COMMIT, prereg_hash=digest,
+                                           freeze_digest=None)).manifest.prereg_hash,
                          digest)
 
-    def write(self, result, root=None):
-        return write_fit(result, root or self.root, code_commit=COMMIT, prereg_hash=PREREG)
+    def write(self, result, root=None, freeze_digest=None):
+        return write_fit(result, root or self.root, code_commit=COMMIT, prereg_hash=PREREG,
+                         freeze_digest=freeze_digest)
 
     def test_round_trip_is_bit_identical(self):
         result = fitted()
@@ -96,7 +99,7 @@ class ArtefactTests(unittest.TestCase):
         s = fitted().spec
         self.assertEqual(first.config_hash, config_digest(
             s.hyperparameters | {"case": s.case, "arm": s.arm, "horizon": s.horizon, "fold_id": s.fold_id,
-                                 "inputs_digest": fitted().inputs_digest}))
+                                 "inputs_digest": fitted().inputs_digest, "freeze_digest": None}))
         with_head = fit_one(spec(epochs=1), inputs(head=True))       # same spec, different inputs
         self.assertNotEqual(read_fit(self.write(with_head, self.root / "head")).manifest.config_hash,
                             first.config_hash)
@@ -178,6 +181,32 @@ class ArtefactTests(unittest.TestCase):
         path.write_text(json.dumps(record))
         with self.assertRaisesRegex(ValueError, "config_hash"):
             read_fit(path.parent)
+
+    def test_freeze_digest_round_trips(self):
+        stored = read_fit(self.write(fitted(), freeze_digest=FREEZE))
+        self.assertEqual(stored.record["identity"]["freeze_digest"], FREEZE)
+
+    def test_fit_without_freeze_round_trips(self):                    # smoke cell and pre-freeze runs
+        path = self.write(fitted())
+        self.assertIsNone(json.loads((path / FORECASTS).read_text())["identity"]["freeze_digest"])
+        self.assertIsNone(read_fit(path).record["identity"]["freeze_digest"])
+
+    def test_config_hash_changes_with_freeze_digest(self):
+        hashes = {read_fit(self.write(fitted(), self.root / name, freeze_digest=digest)).manifest.config_hash
+                  for name, digest in (("none", None), ("one", FREEZE), ("two", "d" * 64))}
+        self.assertEqual(len(hashes), 3)
+
+    def test_read_refuses_fit_from_another_freeze(self):              # same spec, copied between freezes
+        path = self.write(fitted(), freeze_digest=FREEZE) / FORECASTS
+        record = json.loads(path.read_text())
+        record["identity"]["freeze_digest"] = "d" * 64
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "config_hash"):
+            read_fit(path.parent)
+
+    def test_write_requires_freeze_digest_argument(self):             # every caller decides whether a freeze applies
+        with self.assertRaises(TypeError):
+            write_fit(fitted(), self.root, code_commit=COMMIT, prereg_hash=PREREG)  # type: ignore[call-arg]
 
     def test_exclusions_and_gapped_origins_round_trip(self):         # no forecast is invented for an excluded origin
         window, gaps, kept, result = gapped_fit()

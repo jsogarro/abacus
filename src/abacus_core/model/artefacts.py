@@ -38,7 +38,7 @@ from abacus_core.run_manifest import config_digest, read_manifest, write_manifes
 MANIFEST = "manifest.json"
 FORECASTS = "forecasts.json"
 OUTPUTS = "outputs.npz"
-_CONFIG_IDENTITY = ("case", "arm", "horizon", "fold_id", "inputs_digest")
+_CONFIG_IDENTITY = ("case", "arm", "horizon", "fold_id", "inputs_digest", "freeze_digest")
 
 
 def _write_durable(path: Path, contents: bytes) -> None:
@@ -81,15 +81,20 @@ class PersistedFit(NamedTuple):
 
 
 def write_fit(
-    result: FitResult, root: Path, *, code_commit: str, prereg_hash: str, run_id: str | None = None
+    result: FitResult, root: Path, *, code_commit: str, prereg_hash: str, freeze_digest: str | None,
+    run_id: str | None = None,
 ) -> Path:
-    """Write one fit under ``root`` and return its directory; refuse a fit already written."""
+    """Write one fit under ``root`` and return its directory; refuse a fit already written.
+
+    ``freeze_digest`` names the tuning freeze the fit ran under, or ``None`` outside one; it is part of
+    ``config_hash``, so a fit copied from another freeze does not read back.
+    """
     spec = result.spec
     target = artefact_dir(root, spec)
     if not all(isinstance(e.reason, str) and isinstance(e.detail, str) for e in result.test_exclusions):
         raise ValueError("a test exclusion needs a string reason and detail")
     identity = {"case": spec.case, "arm": spec.arm, "horizon": spec.horizon, "fold_id": spec.fold_id,
-                "seed": spec.seed, "inputs_digest": result.inputs_digest}
+                "seed": spec.seed, "inputs_digest": result.inputs_digest, "freeze_digest": freeze_digest}
     if (target / MANIFEST).exists():
         raise FileExistsError(f"{target} already holds a finished fit; write a rerun to a new root")
     run = ExperimentRun(
