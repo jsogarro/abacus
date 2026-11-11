@@ -204,6 +204,20 @@ class ArtefactTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "config_hash"):
             read_fit(path.parent)
 
+    def test_malformed_freeze_digest_is_refused_before_writing(self):  # a SHA-256 hex digest or None, nothing else
+        for bad in ("", "not-a-digest", "C" * 64, "c" * 63, 5, True, ["c" * 64]):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.write(fitted(), self.root / "bad", freeze_digest=bad)
+        self.assertFalse((self.root / "bad").exists())
+
+    def test_fit_written_before_freeze_digest_is_refused(self):        # older identities are not comparable
+        path = self.write(fitted()) / FORECASTS
+        record = json.loads(path.read_text())
+        del record["identity"]["freeze_digest"]
+        path.write_text(json.dumps(record))
+        with self.assertRaisesRegex(ValueError, "no fit identity"):
+            read_fit(path.parent)
+
     def test_write_requires_freeze_digest_argument(self):             # every caller decides whether a freeze applies
         with self.assertRaises(TypeError):
             write_fit(fitted(), self.root, code_commit=COMMIT, prereg_hash=PREREG)  # type: ignore[call-arg]

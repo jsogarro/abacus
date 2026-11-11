@@ -2799,7 +2799,8 @@ outside the caller's root.
   payload files carry no hash of their own; the manifest's tamper check
   covers the manifest. It raises `FileExistsError` when the directory
   already holds a manifest. It raises `ValueError`, before
-  writing anything, for a test exclusion whose reason or detail is not a string.
+  writing anything, for a test exclusion whose reason or detail is not a string, or a
+  `freeze_digest` that is neither `None` nor a lowercase SHA-256 hex digest.
 - `read_fit(path) -> PersistedFit`: reads one directory; `read_manifest`
   verifies the manifest's document and identity hashes, and `read_fit`
   recomputes `config_hash` from the hyperparameters and `forecasts.json`'s

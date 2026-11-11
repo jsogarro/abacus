@@ -93,6 +93,8 @@ def write_fit(
     target = artefact_dir(root, spec)
     if not all(isinstance(e.reason, str) and isinstance(e.detail, str) for e in result.test_exclusions):
         raise ValueError("a test exclusion needs a string reason and detail")
+    if freeze_digest is not None and (type(freeze_digest) is not str or not re.fullmatch(r"[0-9a-f]{64}", freeze_digest)):
+        raise ValueError(f"freeze_digest must be a lowercase SHA-256 hex digest or None, got {freeze_digest!r}")
     identity = {"case": spec.case, "arm": spec.arm, "horizon": spec.horizon, "fold_id": spec.fold_id,
                 "seed": spec.seed, "inputs_digest": result.inputs_digest, "freeze_digest": freeze_digest}
     if (target / MANIFEST).exists():
