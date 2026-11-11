@@ -37,7 +37,7 @@ from torch.utils.data import DataLoader
 from abacus_core.experiment_contracts import Forecast, last_label_eligible_origin
 from abacus_core.model.dataset import Sample, WindowDataset
 from abacus_core.model.decoder import STGNN, MLPDecoder
-from abacus_core.model.ar_skip import ArHead, build_ar_design
+from abacus_core.model.ar_skip import N_SHORT_LAGS, SD_WINDOW, ArHead, build_ar_design
 from abacus_core.model.decomposition import (
     DecompHead, JointDesign, JointFitReport, JointTestRows, SpreadExclusion, build_joint_design, build_joint_test_rows,
     fit_fold_heads, linear_terms as joint_linear_terms,
@@ -45,7 +45,7 @@ from abacus_core.model.decomposition import (
 from abacus_core.model.loss import TargetScale, fit_target_scale, label_mask, supervised_loss
 from abacus_core.model.rgat import RGATStack
 from abacus_core.model.run_specs import (
-    ARMS as ARMS, CASES as CASES, LAMBDA as LAMBDA, RunSpec as RunSpec, budget_hours as budget_hours,
+    ARMS as ARMS, CASES as CASES, DF_FLOOR, LAMBDA as LAMBDA, RunSpec as RunSpec, budget_hours as budget_hours,
     enumerate_runs as enumerate_runs,
 )
 from abacus_core.model.tcn import DILATIONS_BY_HORIZON, KERNEL_SIZE, CausalTCN, receptive_field
@@ -105,6 +105,7 @@ class FoldInputs:
     head_test: Tensor | None = None
     test_exclusions: tuple[SpreadExclusion, ...] = ()
     head_report: JointFitReport | None = None    # the joint OLS fit's rank record (D-058); None for headless inputs
+    df_floor: int = DF_FLOOR                     # the residual-df floor the graph was screened at; fit_one matches the spec
 
     def __post_init__(self) -> None:
         train_positions = _positions(self.train)
@@ -233,6 +234,7 @@ def build_joint_fold_inputs(
     design: JointDesign,
     test_rows: JointTestRows,
     arm: str = "arm1",
+    df_floor: int = DF_FLOOR,
 ) -> FoldInputs:
     """Fold inputs on the joint design's rows, with fresh joint OLS heads and their target scale.
 
@@ -267,7 +269,7 @@ def build_joint_fold_inputs(
         test_positions=test, test_exclusions=test_rows.exclusions,
         make_head=lambda: copy.deepcopy(template), head_features=grid, scale=scale,
     )
-    return replace(inputs, head_report=report)
+    return replace(inputs, head_report=report, df_floor=df_floor)
 
 
 def build_joint_fold_inputs_from_histories(
@@ -283,8 +285,14 @@ def build_joint_fold_inputs_from_histories(
     component_histories: Mapping[int, Mapping[str, pd.Series[float]]],
     lag_months: int,
     arm: str = "arm1",
+    n_short_lags: int = N_SHORT_LAGS,
+    sd_window: int = SD_WINDOW,
+    df_floor: int = DF_FLOOR,
 ) -> FoldInputs:
     """The AR design, joint design and test rows for one (fold, horizon), then ``build_joint_fold_inputs``.
+
+    ``n_short_lags`` and ``sd_window`` set the AR head's columns; ``df_floor`` records the floor the
+    caller's graph was screened at. ``fit_one`` refuses a spec whose head or floor differs.
 
     ``target_frames`` maps each horizon to its CPI target table (``target_value``,
     ``target_known_at``). The labels, their publication dates and the target tensor all come from
@@ -300,13 +308,14 @@ def build_joint_fold_inputs_from_histories(
     labels = values.tolist()
     ar_design = build_ar_design(
         cpi_histories, fold=fold, horizon=horizon, labels=labels,
-        label_known_at=list(pd.DatetimeIndex(frame["target_known_at"])), lag_months=lag_months)
+        label_known_at=list(pd.DatetimeIndex(frame["target_known_at"])), lag_months=lag_months,
+        n_short_lags=n_short_lags, sd_window=sd_window)
     design = build_joint_design(ar_design, component_histories, lag_months=lag_months)
     test_rows = build_joint_test_rows(
         design, cpi_histories, component_histories, fold=fold, labels=labels, lag_months=lag_months)
     return build_joint_fold_inputs(
         fold, horizon, panels, torch.tensor(values), target_nodes, edge_index, edge_type,
-        design=design, test_rows=test_rows, arm=arm)
+        design=design, test_rows=test_rows, arm=arm, df_floor=df_floor)
 
 
 def inputs_digest(inputs: FoldInputs, *, initial_head_state: Mapping[str, Tensor] | None = None) -> str:
@@ -365,6 +374,8 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
     """Fit one fresh model on the fold's training block, then forecast its test origins."""
     if (spec.horizon, spec.fold_id, spec.arm) != (inputs.horizon, inputs.fold.fold_id, inputs.arm):
         raise ValueError("the spec's horizon, fold and arm do not match the inputs")
+    if spec.df_floor != inputs.df_floor:
+        raise ValueError(f"the spec's df floor {spec.df_floor} is not the floor {inputs.df_floor} the graph was screened at")
     if torch.get_num_threads() != 1:
         raise RuntimeError("fit_one needs one torch thread; the thread count changes the forecasts (PR-19.6)")
     if not torch.are_deterministic_algorithms_enabled() or torch.is_deterministic_algorithms_warn_only_enabled():
@@ -374,6 +385,10 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
     torch.manual_seed(spec.seed)
     model = build_model(spec, inputs)
     head = inputs.make_head() if inputs.make_head is not None else None
+    if isinstance(head, _JointLinearHead) and (head.ar_head.n_short_lags, head.ar_head.sd_window) != (
+            spec.short_lag_count, spec.volatility_window):
+        raise ValueError(f"the spec's AR head ({spec.short_lag_count}, {spec.volatility_window}) is not the inputs' head "
+                         f"({head.ar_head.n_short_lags}, {head.ar_head.sd_window})")
     heads = (head,) if head is not None else ()
     initial_head_state = {k: v.detach().clone() for k, v in head.state_dict().items()} if head is not None else None
 

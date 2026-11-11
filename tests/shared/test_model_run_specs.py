@@ -6,7 +6,7 @@ import unittest
 import pandas as pd
 
 from abacus_core.model.run_specs import (
-    CASES, RunSpec, budget_hours, enumerate_runs, test_fold_ids,
+    CASES, DF_FLOOR, DF_FLOORS, RunSpec, budget_hours, enumerate_runs, test_fold_ids,
 )
 from abacus_core.seeding import SEEDS
 from abacus_core.timing import TimingPolicy, build_monthly_folds, scoreable_validation_origins
@@ -56,6 +56,34 @@ class RunMatrixTests(unittest.TestCase):
         for change in bad:
             with self.subTest(change=change), self.assertRaises(ValueError):
                 RunSpec(**(base | change))
+
+    def base(self, **change):
+        return RunSpec(**(dict(case="cpi_only", arm="arm1", horizon=1, fold_id=0, seed=0, lam=0.0) | change))
+
+    def test_default_spec_carries_todays_head_and_floor(self):        # A4 and the 3.1.2 floor
+        s = self.base()
+        self.assertEqual((s.short_lag_count, s.volatility_window, s.df_floor), (3, 12, 30))
+        self.assertEqual((DF_FLOOR, DF_FLOORS), (30, (15, 20, 30)))
+
+    def test_rejects_unapproved_df_floor(self):                       # spec A.3: 15, 20 or 30 only
+        for floor in (25, 30.0, True):
+            with self.subTest(floor=floor), self.assertRaises(ValueError):
+                self.base(df_floor=floor)
+
+    def test_rejects_short_lags_outside_ladder(self):                  # DU-005's bounds
+        for change in (dict(short_lag_count=0), dict(short_lag_count=13), dict(short_lag_count=3.0),
+                       dict(volatility_window=1), dict(volatility_window=13)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.base(**change)
+
+    def test_hyperparameters_include_head_and_floor(self):
+        s = self.base(short_lag_count=6, volatility_window=6, df_floor=15)
+        self.assertEqual({k: s.hyperparameters[k] for k in ("short_lag_count", "volatility_window", "df_floor")},
+                         {"short_lag_count": 6, "volatility_window": 6, "df_floor": 15})
+
+    def test_enumerate_runs_passes_head_and_floor(self):
+        runs = enumerate_runs(horizons=(1,), fold_ids=(0,), short_lag_count=6, volatility_window=6, df_floor=20)
+        self.assertEqual({(r.short_lag_count, r.volatility_window, r.df_floor) for r in runs}, {(6, 6, 20)})
 
     def test_duplicate_fold_ids_raise(self):
         with self.assertRaises(ValueError):

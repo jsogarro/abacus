@@ -575,11 +575,31 @@ class JointAdapterTests(unittest.TestCase):
                               "target_known_at": [pd.Timestamp("1989-01-01")] * len(parts.labels)})
         return {h: frame for h in (horizons or (parts.horizon,))}
 
-    def from_histories(self, case, frames=None, horizon=None, lag_months=1):
+    def from_histories(self, case, frames=None, horizon=None, lag_months=1, **head):
         parts = case.parts
         return build_joint_fold_inputs_from_histories(
             parts.fold, horizon or parts.horizon, case.panels, frames or self.frames(parts), (0,), *EDGES,
-            cpi_histories=parts.cpi_histories, component_histories=parts.component_histories, lag_months=lag_months)
+            cpi_histories=parts.cpi_histories, component_histories=parts.component_histories, lag_months=lag_months,
+            **head)
+
+    def test_fit_uses_spec_head(self):                                 # a frozen A6 head is fitted, not A4
+        case = self.joint()
+        data = self.from_histories(case, n_short_lags=6)
+        head = data.make_head()
+        self.assertEqual(head.ar_head.n_short_lags, 6)
+        self.assertEqual(sum(n.startswith("d") and n[1:].isdigit() for n in head.ar_head.names), 6)
+        self.assertEqual(fit_one(spec(h=6, short_lag_count=6), data).spec.short_lag_count, 6)
+        with self.assertRaisesRegex(ValueError, "head"):
+            fit_one(spec(h=6), data)                                   # the A4 default would silently run A6's inputs
+
+    def test_fit_uses_spec_df_floor(self):                             # the graph's floor must be the spec's
+        case = self.joint()
+        data = self.from_histories(case, df_floor=15)
+        self.assertEqual(data.df_floor, 15)
+        self.assertEqual(case.data.df_floor, 30)
+        self.assertEqual(fit_one(spec(h=6, df_floor=15), data).spec.df_floor, 15)
+        with self.assertRaisesRegex(ValueError, "df floor"):
+            fit_one(spec(h=6), data)
 
     def test_history_adapter_builds_the_same_inputs_from_one_fold_and_horizon(self):
         case = self.joint()
