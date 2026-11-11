@@ -532,6 +532,14 @@ class EnsembleTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ensemble([fake("cpi_only", 0, [0.1, 0.2, 0.3])] * 2)
 
+    def test_seeds_fit_under_different_configurations_are_not_averaged(self):  # a tuned head or floor is a new model
+        for change in (dict(df_floor=15), dict(short_lag_count=6), dict(epochs=3)):
+            results = [fake("cpi_only", s, [0.1] * 3) for s in SEEDS[1:]]
+            odd = fake("cpi_only", SEEDS[0], [0.1] * 3)
+            odd.spec = spec("cpi_only", seed=SEEDS[0], **change)
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "different hyperparameters"):
+                ensemble([odd, *results])
+
     def test_cases_stay_separate(self):
         results = [fake(c, s, [float(s)] * 3) for c in CASES for s in SEEDS]
         out = ensemble(results)
@@ -615,10 +623,17 @@ class JointAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "head"):
             fit_one(spec(h=6), data)
 
+    def test_a_non_joint_head_refuses_a_tuned_head_and_names_itself(self):  # a head exists, but not an AR one
+        data = dataclasses.replace(self.joint().data, make_head=lambda: nn.Linear(1, 1))
+        with self.assertRaisesRegex(ValueError, "Linear has no AR head"):
+            fit_one(spec(h=6, epochs=1, short_lag_count=6), data)
+
     def test_df_floor_is_validated_and_hashed(self):                    # the floor is part of what the fit read
         data = self.joint().data
         with self.assertRaises(ValueError):
             dataclasses.replace(data, df_floor=25)
+        with self.assertRaises(ValueError):                             # 30.0 == 30, but a float is not a floor
+            dataclasses.replace(data, df_floor=30.0)
         state = data.make_head().state_dict()
         self.assertNotEqual(inputs_digest(data, initial_head_state=state),
                             inputs_digest(dataclasses.replace(data, df_floor=15), initial_head_state=state))

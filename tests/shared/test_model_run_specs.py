@@ -71,8 +71,8 @@ class RunMatrixTests(unittest.TestCase):
                 self.base(df_floor=floor)
 
     def test_rejects_short_lags_outside_ladder(self):                  # DU-005's bounds
-        for change in (dict(short_lag_count=0), dict(short_lag_count=13), dict(short_lag_count=3.0),
-                       dict(volatility_window=1), dict(volatility_window=13), dict(volatility_window=6.0)):
+        for change in (dict(short_lag_count=0), dict(short_lag_count=13), dict(short_lag_count=3.0), dict(short_lag_count=True),
+                       dict(volatility_window=1), dict(volatility_window=13), dict(volatility_window=6.0), dict(volatility_window=True)):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.base(**change)
 

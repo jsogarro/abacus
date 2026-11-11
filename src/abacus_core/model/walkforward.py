@@ -393,7 +393,8 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
             raise ValueError(f"the spec's AR head {wanted} is not the inputs' head "
                              f"({head.ar_head.n_short_lags}, {head.ar_head.sd_window})")
     elif wanted != (N_SHORT_LAGS, SD_WINDOW):
-        raise ValueError(f"the spec asks for AR head {wanted} but the inputs have no AR head")
+        holder = f"the inputs' {type(head).__name__}" if head is not None else "the headless inputs"
+        raise ValueError(f"the spec asks for AR head {wanted} but {holder} has no AR head")
     heads = (head,) if head is not None else ()
     initial_head_state = {k: v.detach().clone() for k, v in head.state_dict().items()} if head is not None else None
 
@@ -531,12 +532,17 @@ def ensemble(results: Sequence[FitResult], *, seeds: Sequence[int] = SEEDS) -> t
     """Average the seeds' forecasts at each (case, arm, horizon, fold, origin); scoring is 6b's.
 
     Every group must hold exactly ``seeds``, each once (PR-15.6), so a half-finished run
-    raises instead of becoming a smaller ensemble.
+    raises instead of becoming a smaller ensemble, and its seeds must share one set of
+    hyperparameters, so a tuned head or floor is never averaged with another.
     """
     groups: dict[tuple[str, str, int, int, pd.Timestamp], dict[int, Forecast]] = defaultdict(dict)
+    configs: dict[tuple[str, str, int, int, pd.Timestamp], dict[str, float | int]] = {}
     for result in results:
         for forecast in result.forecasts:
             key = (result.spec.case, forecast.arm, forecast.horizon, forecast.fold_id, pd.Timestamp(forecast.origin))
+            if configs.setdefault(key, result.spec.hyperparameters) != result.spec.hyperparameters:
+                raise ValueError(f"seeds at {key} were fit with different hyperparameters: "
+                                 f"{configs[key]} and {result.spec.hyperparameters}")
             if forecast.seed in groups[key]:
                 raise ValueError(f"seed {forecast.seed} appears twice at {key}")
             groups[key][forecast.seed] = forecast
