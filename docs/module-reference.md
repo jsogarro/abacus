@@ -2405,18 +2405,26 @@ machine. It imports `tcn`, `training`, `seeding`, `timing` and `pandas`.
   `LAMBDA = 0.2`: `cpi_only` is λ = 0 and `forecast_all` is λ > 0 (PR-12.1),
   run on the same folds, graphs and seeds so the H2 contrast is paired.
   `LAMBDA` is the starting value for the forecast-all case (PR-11.1).
+- `DF_FLOORS = (15, 20, 30)` and `DF_FLOOR = 30`: the residual-df floors a
+  graph may be screened at (spec A.3), and the one the published graph used
+  (3.1.2's `MIN_DF_RESID`).
 - `RunSpec`: a frozen, keyword-only, ordered dataclass with `horizon`,
   `fold_id`, `arm`, `case`, `seed`, `lam` and the defaulted `lr`, `hidden`,
-  `dropout`, `epochs` (from `training` and `tcn`). Instances order by horizon,
+  `dropout`, `epochs` (from `training` and `tcn`), then the AR head
+  `short_lag_count`, `volatility_window` (from `ar_skip`, DU-005) and
+  `df_floor` (`DF_FLOOR`). Instances order by horizon,
   fold, then arm, so each (horizon, fold, arm) input is built once per pass.
   Construction raises `ValueError` for an unknown case or arm, a horizon off
   the 1, 3, 6, 12 ladder, a `fold_id` that is not a non-negative int, a seed
   outside `0..2**32-1`, a non-positive `hidden` or `epochs`, a `lr` that is not
   finite and positive, a `dropout` outside `[0, 1)`, or a `lam` that breaks the
-  case rule (`cpi_only` needs exactly 0, `forecast_all` a finite value above 0).
-  `hyperparameters` returns `{"lr", "hidden", "dropout", "lam", "epochs"}`.
+  case rule (`cpi_only` needs exactly 0, `forecast_all` a finite value above 0),
+  a short-lag count or volatility window outside `ar_skip`'s DU-005 bounds, or
+  a `df_floor` not in `DF_FLOORS`. `hyperparameters` returns `{"lr", "hidden",
+  "dropout", "lam", "epochs", "short_lag_count", "volatility_window", "df_floor"}`.
 - `enumerate_runs(*, horizons, fold_ids, arms=("arm1",), seeds=SEEDS,
-  cases=CASES, lam=LAMBDA, lr=..., hidden=..., dropout=..., epochs=...) ->
+  cases=CASES, lam=LAMBDA, lr=..., hidden=..., dropout=..., epochs=...,
+  short_lag_count=..., volatility_window=..., df_floor=DF_FLOOR) ->
   tuple[RunSpec, ...]`: the sorted product of cases, arms, horizons, folds and
   seeds. `cpi_only` always carries λ = 0. It raises `ValueError` if the
   product holds a duplicate fit, for example a repeated fold id.
@@ -2642,28 +2650,33 @@ either is missing or when determinism is set to `warn_only`.
   `LAMBDA = 0.2` (PR-11.1's starting λ), `ZERO_GRAPH_ARM = "arm5"`,
   `MODEL_ID = "stgnn"`.
 - `RunSpec(*, horizon, fold_id, arm, case, seed, lam, lr=LEARNING_RATE,
-  hidden=HIDDEN_WIDTH, dropout=DROPOUT, epochs=EPOCHS)`: one fit, frozen and
+  hidden=HIDDEN_WIDTH, dropout=DROPOUT, epochs=EPOCHS, short_lag_count=N_SHORT_LAGS,
+  volatility_window=SD_WINDOW, df_floor=DF_FLOOR)`: one fit, frozen and
   ordered by horizon, fold, then arm, so each (horizon, fold, arm) input is
   built once per pass. It raises `ValueError` unless `cpi_only` carries
   λ = 0 and `forecast_all` a finite λ > 0 (PR-12.1), the arm is one of
   `ARMS`, the horizon is on the ladder, the fold id and seed are
   non-negative ints, the width and epoch count are positive ints, the lr is
-  finite and positive and the dropout is in [0, 1). `hyperparameters`
-  returns `{lr, hidden, dropout, lam, epochs}`.
+  finite and positive, the dropout is in [0, 1), the AR head is within
+  DU-005's bounds and the floor is one of `DF_FLOORS`. `hyperparameters`
+  returns `{lr, hidden, dropout, lam, epochs, short_lag_count,
+  volatility_window, df_floor}`.
 - `enumerate_runs(*, horizons, fold_ids, arms=("arm1",), seeds=SEEDS,
-  cases=CASES, lam=LAMBDA, lr, hidden, dropout, epochs) -> tuple[RunSpec,
+  cases=CASES, lam=LAMBDA, lr, hidden, dropout, epochs, short_lag_count,
+  volatility_window, df_floor) -> tuple[RunSpec,
   ...]`:
   every combination, sorted and unique, both cases on the same (arm, h, fold,
   seed), so the H2 contrast is paired by construction.
 - `budget_hours(n_fits, seconds_per_fit) -> float`: PR-18.2's ledger.
 - `FoldInputs(fold, horizon, arm, node_ids, train, test, target_nodes,
   scale, edge_index, edge_type, make_head=None, head_train=None,
-  head_test=None, test_exclusions=(), head_report=None)`: what one (horizon,
+  head_test=None, test_exclusions=(), head_report=None, df_floor=DF_FLOOR)`: what one (horizon,
   fold, arm) fit reads. `train` and `test` are full-batch `Sample`s with
   labels `[B, K]`, CPI first. `test_exclusions` are the `SpreadExclusion`s
   for test origins that are declared and not forecast; `head_report` is the
   joint OLS fit's `JointFitReport` (D-058), `None` when no joint head was
-  fitted. It raises `ValueError` when a training sample is not at one of the
+  fitted. `df_floor` records the residual-df floor the graph was screened at.
+  It raises `ValueError` when a training sample is not at one of the
   fold's training positions or its label reaches past
   `last_label_eligible_origin` into the purge gap (PR-3.4), when the test
   samples and exclusions do not partition the fold's test block, or when the
@@ -2682,7 +2695,7 @@ either is missing or when determinism is set to `warn_only`.
   fitted on the training labels D-052's mask admits; a `scale` passed in
   must equal it and is never an override.
 - `build_joint_fold_inputs(fold, horizon, panels, targets, target_nodes,
-  edge_index, edge_type, *, design, test_rows, arm="arm1") -> FoldInputs`:
+  edge_index, edge_type, *, design, test_rows, arm="arm1", df_floor=DF_FLOOR) -> FoldInputs`:
   fold inputs on a `JointDesign`'s rows, forecasting `test_rows.positions`
   and recording `test_rows.exclusions`. One `fit_fold_heads` call on D-052's
   mask supplies the target scale and both heads; `make_head` deep-copies the
@@ -2694,11 +2707,13 @@ either is missing or when determinism is set to `warn_only`.
   another horizon or lag of the same width, or shuffled rows.
 - `build_joint_fold_inputs_from_histories(fold, horizon, panels,
   target_frames, target_nodes, edge_index, edge_type, *, cpi_histories,
-  component_histories, lag_months, arm="arm1") -> FoldInputs`: builds the AR
+  component_histories, lag_months, arm="arm1", n_short_lags=N_SHORT_LAGS,
+  sd_window=SD_WINDOW, df_floor=DF_FLOOR) -> FoldInputs`: builds the AR
   design, the joint design and the test rows from one `horizon` and
   `lag_months`, with labels and publication dates from
   `target_frames[horizon]` (`target_value`, `target_known_at`), then calls
-  `build_joint_fold_inputs`. A horizon with no target frame raises.
+  `build_joint_fold_inputs`. `n_short_lags` and `sd_window` set the AR head's
+  columns and `df_floor` is recorded on the inputs. A horizon with no target frame raises.
 - `inputs_digest(inputs, *, initial_head_state=None) -> str`: SHA-256 over
   everything a fit reads from its inputs: the samples, target scale, graph,
   target nodes, node order, head features, the test exclusions, whether a
@@ -2719,8 +2734,9 @@ either is missing or when determinism is set to `warn_only`.
   with `make_optimizer` and `fit_fixed_epochs` on the masked loss at the
   spec's λ, then forecasts the test origins in eval mode. It takes no
   validation data (PR-3.8), trains for `spec.epochs`, and raises
-  `ValueError` when the spec's horizon, fold or arm differs from the
-  inputs'.
+  `ValueError` when the spec's horizon, fold, arm or `df_floor` differs from
+  the inputs', or when a joint head's short-lag count or volatility window
+  differs from the spec's. A spec cannot silently run another head or graph.
 - `run_matrix(specs, inputs_for, *, on_result=None, workers=1) ->
   tuple[FitResult, ...]`: fits every spec in order, calling
   `inputs_for((horizon, fold_id, arm))` once per consecutive run of that key

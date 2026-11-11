@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 import pandas as pd
 
+from abacus_core.model.ar_skip import MAX_SD_WINDOW, MAX_SHORT_LAGS, MIN_SD_WINDOW, MIN_SHORT_LAGS, N_SHORT_LAGS, SD_WINDOW
 from abacus_core.model.tcn import DILATIONS_BY_HORIZON, HIDDEN_WIDTH
 from abacus_core.model.training import DROPOUT, EPOCHS, LEARNING_RATE
 from abacus_core.seeding import SEEDS
@@ -20,6 +21,8 @@ from abacus_core.timing import FoldWindow
 CASES = ("cpi_only", "forecast_all")
 ARMS = ("arm1", "arm2", "arm3", "arm4", "arm5")   # A-2: Arms 1-4 differ by graph (Arm 2 also by features)
 LAMBDA = 0.2                        # PR-11.1 starting default for the forecast-all case
+DF_FLOORS = (15, 20, 30)            # spec A.3: the residual-df floors a graph may be screened at
+DF_FLOOR = 30                       # the floor the published graph used (3.1.2's MIN_DF_RESID)
 
 
 @dataclass(frozen=True, order=True, kw_only=True)
@@ -36,6 +39,9 @@ class RunSpec:
     hidden: int = HIDDEN_WIDTH
     dropout: float = DROPOUT
     epochs: int = EPOCHS
+    short_lag_count: int = N_SHORT_LAGS     # the AR head (DU-005); the fold inputs must match
+    volatility_window: int = SD_WINDOW
+    df_floor: int = DF_FLOOR                # the floor the fold's graph was screened at
 
     def __post_init__(self) -> None:
         if self.case not in CASES:
@@ -58,10 +64,18 @@ class RunSpec:
             raise ValueError("dropout must be in [0, 1)")
         if not math.isfinite(self.lam) or (self.lam != 0 if self.case == "cpi_only" else self.lam <= 0):
             raise ValueError("cpi_only needs lam = 0 and forecast_all needs a finite lam > 0 (PR-12.1)")
+        if type(self.short_lag_count) is not int or not MIN_SHORT_LAGS <= self.short_lag_count <= MAX_SHORT_LAGS:
+            raise ValueError(f"short_lag_count must be an integer in [{MIN_SHORT_LAGS}, {MAX_SHORT_LAGS}] (DU-005)")
+        if type(self.volatility_window) is not int or not MIN_SD_WINDOW <= self.volatility_window <= MAX_SD_WINDOW:
+            raise ValueError(f"volatility_window must be an integer in [{MIN_SD_WINDOW}, {MAX_SD_WINDOW}] (DU-005)")
+        if type(self.df_floor) is not int or self.df_floor not in DF_FLOORS:
+            raise ValueError(f"df_floor must be one of {DF_FLOORS}")
 
     @property
     def hyperparameters(self) -> dict[str, float | int]:
-        return {"lr": self.lr, "hidden": self.hidden, "dropout": self.dropout, "lam": self.lam, "epochs": self.epochs}
+        return {"lr": self.lr, "hidden": self.hidden, "dropout": self.dropout, "lam": self.lam, "epochs": self.epochs,
+                "short_lag_count": self.short_lag_count, "volatility_window": self.volatility_window,
+                "df_floor": self.df_floor}
 
 
 def enumerate_runs(
@@ -76,12 +90,16 @@ def enumerate_runs(
     hidden: int = HIDDEN_WIDTH,
     dropout: float = DROPOUT,
     epochs: int = EPOCHS,
+    short_lag_count: int = N_SHORT_LAGS,
+    volatility_window: int = SD_WINDOW,
+    df_floor: int = DF_FLOOR,
 ) -> tuple[RunSpec, ...]:
     """Every (case, arm, horizon, fold, seed), sorted; cpi_only always carries λ = 0."""
     folds = tuple(fold_ids)
     runs = sorted(
         RunSpec(horizon=h, fold_id=f, case=c, arm=a, seed=s, lam=0.0 if c == "cpi_only" else lam,
-                lr=lr, hidden=hidden, dropout=dropout, epochs=epochs)
+                lr=lr, hidden=hidden, dropout=dropout, epochs=epochs, short_lag_count=short_lag_count,
+                volatility_window=volatility_window, df_floor=df_floor)
         for h in horizons for f in folds for c in cases for a in arms for s in seeds
     )
     if len(set(runs)) != len(runs):
