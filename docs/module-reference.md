@@ -2408,6 +2408,8 @@ machine. It imports `tcn`, `training`, `seeding`, `timing` and `pandas`.
 - `DF_FLOORS = (15, 20, 30)` and `DF_FLOOR = 30`: the residual-df floors a
   graph may be screened at (spec A.3), and the one the published graph used
   (3.1.2's `MIN_DF_RESID`).
+- `VALIDATION_SEEDS = (0, 1, 2)`: the seeds validation fits (DU-007); the
+  out-of-sample matrix fits all of `seeding.SEEDS`.
 - `RunSpec`: a frozen, keyword-only, ordered dataclass with `horizon`,
   `fold_id`, `arm`, `case`, `seed`, `lam` and the defaulted `lr`, `hidden`,
   `dropout`, `epochs` (from `training` and `tcn`), then the AR head
