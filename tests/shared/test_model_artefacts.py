@@ -508,14 +508,20 @@ class PanelTests(unittest.TestCase):
             self.write(panel(fold_id=huge), REFERENCE.assign(fold_id=np.array([2**64 - 1, 1], dtype=np.uint64)))
         with self.assertRaisesRegex(ValueError, "h must be"):
             self.write(panel(h=[-6] * 4), REFERENCE.assign(h=[-6, -6]))
+        for column, bad in (("fold_id", [0, -1]), ("h", [6, -6])):            # the reference alone, panel valid
+            with self.subTest(column=column), self.assertRaisesRegex(ValueError, f"{column} must be"):
+                self.write(reference=REFERENCE.assign(**{column: bad}))
 
     def test_bytes_that_parse_the_same_are_still_refused(self):       # the files must be the canonical bytes
         for name, edit in (("nul", lambda t: t.replace("stgnn,", "stgnn\x00DIFFERENT,", 1)),
                            ("reordered", lambda t: "\n".join([t.split("\n")[0], *t.split("\n")[1:-1][::-1], ""]))):
-            path = self.write(name=name)
-            (path / "panel.csv").write_bytes(edit((path / "panel.csv").read_text()).encode())
-            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "panel.csv"):
-                read_panel(path, freeze_digest=None)
+            for file in ("panel.csv", "mase_reference.csv"):
+                path = self.write(name=f"{name}-{file[:5]}")
+                (path / file).write_bytes(edit((path / file).read_text().replace("0,6,", "0\x00X,6,", 1)
+                                                if name == "nul" and file != "panel.csv" else (path / file).read_text())
+                                           .encode())
+                with self.subTest(name=name, file=file), self.assertRaisesRegex(ValueError, file):
+                    read_panel(path, freeze_digest=None)
 
     def test_every_manifest_digest_and_the_row_count_are_checked(self):
         for key, value in (("rows", 3), ("mask_digest", "0" * 64), ("target_digest", "0" * 64),
@@ -571,6 +577,9 @@ class PanelTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "2010-03-31"):
             panel_from_ensemble([forecast("2010-03-31", 2.0)], targets, model_id="stgnn", config_id="e" * 64)
         doubled = {6: pd.concat([targets[6], targets[6].iloc[:1].assign(target_value=99.0)])}
+        respelled = {6: pd.DataFrame({"origin": ["2010-1-31", "2010-01-31"], "target_value": [2.5, 99.0]})}
+        with self.assertRaisesRegex(ValueError, "repeats"):                    # the same date, spelled twice
+            panel_from_ensemble([forecast("2010-01-31", 2.0)], respelled, model_id="stgnn", config_id="e" * 64)
         with self.assertRaisesRegex(ValueError, "repeats"):
             panel_from_ensemble([forecast("2010-01-31", 2.0)], doubled, model_id="stgnn", config_id="e" * 64)
 

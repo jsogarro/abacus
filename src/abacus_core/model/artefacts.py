@@ -244,9 +244,12 @@ def panel_from_ensemble(
     forecasts: Sequence[EnsembleForecast], target_frames: Mapping[int, pd.DataFrame], *, model_id: str, config_id: str,
 ) -> pd.DataFrame:
     """One panel row per seed-ensemble forecast: its target from ``target_frames[h]``, scored when both are finite."""
-    if any(frame["origin"].duplicated().any() for frame in target_frames.values()):
-        raise ValueError("a target frame repeats an origin")
-    targets = {h: dict(zip(pd.to_datetime(frame["origin"]), frame["target_value"])) for h, frame in target_frames.items()}
+    targets = {}
+    for h, frame in target_frames.items():
+        origins = pd.to_datetime(frame["origin"])                        # dup-checked as dates, not as spellings
+        if origins.duplicated().any():
+            raise ValueError(f"the target frame for h = {h} repeats an origin")
+        targets[h] = dict(zip(origins, frame["target_value"]))
     rows = []
     for f in forecasts:
         origin = pd.Timestamp(f.origin)
