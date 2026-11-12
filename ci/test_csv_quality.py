@@ -997,8 +997,13 @@ def main():
         FIXTURE_RUNTIME = gate.Runtime(
             FIXTURE_RESOURCES, None, RUNTIME.commitments, RUNTIME.project_root,
         )
-    except Exception:
-        print('{"exit":2,"code":"TEST_SETUP_FAILED"}')
+    except Exception as error:
+        print(json.dumps({
+            "exit": 2,
+            "code": "TEST_SETUP_FAILED",
+            "detail": getattr(error, "code", type(error).__name__),
+            "role": getattr(error, "role", "setup"),
+        }, sort_keys=True))
         return 2
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])
     result = unittest.TextTestRunner(verbosity=2).run(suite)
