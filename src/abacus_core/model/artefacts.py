@@ -262,6 +262,25 @@ def panel_from_ensemble(
     return pd.DataFrame(rows, columns=PANEL_COLUMNS)
 
 
+def panel_from_benchmark(frame: pd.DataFrame, *, model_id: str, case: str, arm: str, config_id: str) -> pd.DataFrame:
+    """Panel rows for one benchmark's ``(fold_id, h, origin, target_value, forecast)`` frame, scored when both are finite.
+
+    The frame is the 6a.2.4 harness shape; columns beyond those five are dropped, so a benchmark joins the
+    ST-GNN in one panel without either module importing the other.
+    """
+    columns = ("fold_id", "h", "origin", "target_value", "forecast")
+    missing = [c for c in columns if c not in frame.columns]
+    if missing:
+        raise ValueError(f"{model_id}: benchmark frame is missing columns {missing}")
+    rows = frame.loc[:, list(columns)].assign(origin=pd.to_datetime(frame["origin"]))   # dup-checked as dates
+    if rows.duplicated(["fold_id", "h", "origin"]).any():
+        raise ValueError(f"{model_id}: benchmark frame repeats a (fold_id, h, origin)")
+    target, forecast = rows["target_value"].to_numpy(dtype=float), rows["forecast"].to_numpy(dtype=float)
+    rows = rows.assign(model_id=model_id, case=case, arm=arm, config_id=config_id,
+                       scored=np.isfinite(target) & np.isfinite(forecast))
+    return rows.loc[:, list(PANEL_COLUMNS)].reset_index(drop=True)
+
+
 def _exact_columns(frame: pd.DataFrame, columns: tuple[str, ...], what: str) -> None:
     missing, extra = sorted(set(columns) - set(frame.columns)), sorted(set(frame.columns) - set(columns))
     if missing or extra or len(frame.columns) != len(columns):

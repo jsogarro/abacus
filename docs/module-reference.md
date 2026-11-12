@@ -2847,6 +2847,12 @@ The scored panel is the run-level record 6b scores, one directory
   `target_frames[h]` by origin and its forecast the ensemble mean; `scored` is
   true when both are finite. An origin the target frame lacks, or a target
   frame that repeats an origin, raises `ValueError`.
+- `panel_from_benchmark(frame, *, model_id, case, arm, config_id) ->
+  pd.DataFrame`: panel rows for one benchmark's `(fold_id, h, origin,
+  target_value, forecast)` frame, the 6a.2.4 harness shape; other columns are
+  dropped and `scored` is true when the target and forecast are both finite.
+  A missing column, or a frame that repeats a (fold, h, origin) once origins
+  are parsed as dates, raises `ValueError`.
 - `write_panel(panel, mase_reference, root, *, name, period, code_commit,
   freeze_digest) -> Path`: checks everything before writing, raising
   `ValueError` for columns other than exactly the declared ones, a non-boolean

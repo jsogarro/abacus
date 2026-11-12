@@ -14,7 +14,7 @@ from torch import nn
 
 from abacus_core.experiment_contracts import ExperimentRun
 from abacus_core.model.artefacts import (FORECASTS, MANIFEST, OUTPUTS, PANEL_COLUMNS, artefact_dir, iter_fits,
-                                         panel_from_ensemble, prereg_digest, read_fit, read_panel, write_fit, write_panel)
+                                         panel_from_benchmark, panel_from_ensemble, prereg_digest, read_fit, read_panel, write_fit, write_panel)
 from abacus_core.model.walkforward import EnsembleForecast
 from abacus_core.model.walkforward import fit_one
 from abacus_core.run_manifest import RunManifestError, config_digest
@@ -583,6 +583,27 @@ class PanelTests(unittest.TestCase):
             panel_from_ensemble([forecast("2010-01-31", 2.0)], respelled, model_id="stgnn", config_id="e" * 64)
         with self.assertRaisesRegex(ValueError, "repeats"):
             panel_from_ensemble([forecast("2010-01-31", 2.0)], doubled, model_id="stgnn", config_id="e" * 64)
+
+    def test_panel_from_benchmark_shares_the_panel(self):
+        # the 6a.2.4 harness frame: (fold_id, h, origin, target_value, forecast), extra columns allowed
+        bench = pd.DataFrame({"fold_id": [0, 0, 1], "h": [6, 6, 6],
+                              "origin": pd.to_datetime(["2010-01-31", "2010-02-28", "2010-03-31"]),
+                              "target_value": [1.5, 2.5, 3.5], "forecast": [1.4, np.nan, 3.6], "note": ["", "", ""]})
+        frame = panel_from_benchmark(bench, model_id="rw", case="cpi_only", arm="arm1", config_id="rw-h6")
+        self.assertEqual(tuple(frame.columns), PANEL_COLUMNS)
+        self.assertEqual(frame["scored"].tolist(), [True, False, True])        # a missing forecast is unscored
+        self.assertEqual(set(frame["model_id"]), {"rw"})
+        stgnn = panel()
+        stored = read_panel(self.write(pd.concat([stgnn, frame.iloc[[0, 2]].assign(
+            origin=stgnn["origin"].iloc[[0, 2]].to_numpy(), target_value=stgnn["target_value"].iloc[[0, 2]].to_numpy())]),
+            name="shared"), freeze_digest=None)
+        self.assertEqual(set(stored.panel["model_id"]), {"stgnn", "rw"})      # one panel, one set of digests
+        with self.assertRaisesRegex(ValueError, "forecast"):
+            panel_from_benchmark(bench.drop(columns="forecast"), model_id="rw", case="cpi_only", arm="arm1",
+                                 config_id="rw-h6")
+        respelled = bench.assign(origin=["2010-1-31", "2010-01-31", "2010-03-31"])
+        with self.assertRaisesRegex(ValueError, "repeats"):                    # the same date, spelled twice
+            panel_from_benchmark(respelled, model_id="rw", case="cpi_only", arm="arm1", config_id="rw-h6")
 
     def test_mask_digest_moves_with_the_mask_only(self):
         base = read_panel(self.write(), freeze_digest=None).manifest
