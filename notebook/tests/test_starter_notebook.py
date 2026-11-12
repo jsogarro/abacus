@@ -659,6 +659,8 @@ class JointExecutionCellsTest(unittest.TestCase):
             "outside the validation matrix ": lambda m: seed_3,                    # seed 3 is never a validation fit
             "the cpi_only case and all three validation seeds": lambda m: [s for s in m if s.fold_id == 0
                                                                            and s.case == "cpi_only" and s.seed != 2],
+            "the cpi_only case and all three validation seeds ": lambda m: [   # one fold complete, one not
+                s for s in m if s.case == "cpi_only" and (s.fold_id == 0 or s.seed != 2)],
         }
         for message, rows in cases.items():
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message.strip()):
