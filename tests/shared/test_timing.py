@@ -622,10 +622,6 @@ print("timing wrapper import: inert")
         self.assertIn("timing wrapper import: inert", result.stdout)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 def quarterly_folds(horizon: int, test_months: int = 3) -> tuple[timing.FoldWindow, ...]:
     """Amendment 3's registered rolling geometry on the notebook's own grid."""
     declared = timing.TimingPolicy(
@@ -789,3 +785,7 @@ class ValidationBoundaryTrimTests(unittest.TestCase):
                 positions=(1,), origins=(pd.Timestamp("2000-01-31"),),
                 last_scored_quarter=quarter, last_label=None,
             )
+
+
+if __name__ == "__main__":
+    unittest.main()
