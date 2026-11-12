@@ -315,8 +315,13 @@ class RunMatrixCellTest(unittest.TestCase):
         namespace, _ = run_h2_cell()
         self.assertEqual(namespace["T6A_FOLDS"], 64)
         self.assertEqual(len(namespace["t6a_matrix"]), 2_560)
-        self.assertEqual(len(namespace["t6a_validation_matrix"]), 1_520)
+        self.assertEqual(len(namespace["t6a_validation_matrix"]), 152 * 2 * 3)   # DU-007: three validation seeds
         self.assertEqual(namespace["T6A_PR_18_1_FITS"], 14_080)
+
+    def test_validation_matrix_uses_validation_seeds(self):
+        namespace, _ = run_h2_cell()
+        self.assertEqual({s.seed for s in namespace["t6a_validation_matrix"]}, {0, 1, 2})
+        self.assertEqual({s.seed for s in namespace["t6a_matrix"]}, {0, 1, 2, 3, 4})
 
     def test_test_ids_are_original_ids_and_never_validation_ids(self):
         namespace, _ = run_h2_cell()
@@ -473,7 +478,7 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         from abacus_core.model.run_specs import enumerate_runs
 
-        matrix = matrix or tuple(sorted(enumerate_runs(horizons=(1,), fold_ids=(0, 1))))
+        matrix = matrix or tuple(sorted(enumerate_runs(horizons=(1,), fold_ids=(0, 1), seeds=(0, 1, 2))))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "selection.json"
             path.write_text(json.dumps([dataclasses.asdict(r) for r in rows(matrix)]))
@@ -530,7 +535,8 @@ class JointExecutionCellsTest(unittest.TestCase):
             return tuple(SimpleNamespace(spec=s, wall_seconds=1.0, losses=(0.5,), forecasts=(SimpleNamespace(value=1.0),) * 2,
                                          test_exclusions=exclusions, head_report=head_report) for s in specs)
 
-        def ensemble(results):
+        def ensemble(results, *, seeds):
+            seen.ensemble_seeds = seeds
             return [SimpleNamespace(case=r.spec.case, value=f.value) for r in results if r.spec.seed == SEEDS[0]
                     for f in r.forecasts]
 
@@ -574,8 +580,9 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         from abacus_core.model.run_specs import enumerate_runs
 
-        matrix = tuple(sorted(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1))))
-        selection = enumerate_runs(horizons=(6, 12), fold_ids=(1,))[::-1] + enumerate_runs(horizons=(6,), fold_ids=(0,))
+        matrix = tuple(sorted(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1), seeds=(0, 1, 2))))
+        pick = {"seeds": (0, 1, 2), "cases": ("cpi_only",)}
+        selection = enumerate_runs(horizons=(6, 12), fold_ids=(1,), **pick)[::-1] + enumerate_runs(horizons=(6,), fold_ids=(0,), **pick)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "selection.json"
             path.write_text(json.dumps([dataclasses.asdict(r) for r in selection]))
@@ -586,6 +593,7 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertNotEqual(seen.specs, matrix)
         self.assertEqual({s.horizon for s in seen.specs}, {6, 12})
         self.check_the_calls(seen, folds, namespace, tuple(sorted(selection)))
+        self.assertEqual(seen.ensemble_seeds, (0, 1, 2))                         # the seed set validation fitted
         self.assertIn('"period": "validation"', printed)
 
     def test_the_test_period_runs_the_test_matrix_on_each_horizons_own_inputs(self):
@@ -593,8 +601,18 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
         seen, folds, namespace, printed = self.drive({"ABACUS_6A_FULL": "1"}, matrix)
-        self.check_the_calls(seen, folds, namespace, matrix)
+        self.check_the_calls(seen, folds, namespace, tuple(s for s in matrix if s.case == "cpi_only"))
+        self.assertEqual(seen.ensemble_seeds, (0, 1, 2, 3, 4))
         self.assertIn('"period": "test"', printed)
+
+    def test_exe_runs_cpi_only_while_targets_are_cpi_only(self):       # #77, D-063: forecast_all would copy cpi_only
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
+        seen = self.drive({"ABACUS_6A_FULL": "1"}, matrix)[0]
+        self.assertEqual({s.case for s in seen.specs}, {"cpi_only"})
+        self.assertEqual(len(seen.specs), len(matrix) // 2)
+        self.assertIn('T6A_CASES = ("cpi_only",)', cell_source(EXE_CELL_ID))
 
     def test_an_existing_output_root_fails_before_any_frame_is_built(self):
         from abacus_core.model.run_specs import enumerate_runs
@@ -623,7 +641,7 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertEqual(timing["test_exclusions"], 2 * 2)                       # per horizon-fold pair, once per case-seed
         self.assertEqual(timing["rank_deficient"], [{"horizon": 6, "fold_id": 0, "arm": "arm1"},
                                                     {"horizon": 12, "fold_id": 0, "arm": "arm1"}])
-        self.assertEqual(printed.count("RANK-DEFICIENT joint OLS start:"), len(matrix))
+        self.assertEqual(printed.count("RANK-DEFICIENT joint OLS start:"), len(matrix) // 2)   # cpi_only fits only
         clean = self.drive({"ABACUS_6A_FULL": "1"}, matrix)[3]
         self.assertNotIn("RANK-DEFICIENT", clean)
         self.assertIn('"rank_deficient": []', clean)
@@ -631,15 +649,19 @@ class JointExecutionCellsTest(unittest.TestCase):
     def test_a_bad_validation_selection_raises_before_any_fit(self):
         from abacus_core.model.run_specs import enumerate_runs
 
-        outside = tuple(enumerate_runs(horizons=(1,), fold_ids=(20,)))
+        outside = tuple(enumerate_runs(horizons=(1,), fold_ids=(20,), cases=("cpi_only",)))
+        seed_3 = tuple(enumerate_runs(horizons=(1,), fold_ids=(0,), cases=("cpi_only",)))     # seeds 0-4
         cases = {
             "the approved selection is empty": lambda m: [],
-            "repeats a spec": lambda m: [*m[:5], m[0]],
+            "repeats a spec": lambda m: [*m[:3], m[0]],
+            "forecast_all": lambda m: [s for s in m if s.fold_id == 0],
             "outside the validation matrix": lambda m: outside,
-            "both cases and all five seeds": lambda m: [s for s in m if s.fold_id == 0 and s.seed != 4],
+            "outside the validation matrix ": lambda m: seed_3,                    # seed 3 is never a validation fit
+            "the cpi_only case and all three validation seeds": lambda m: [s for s in m if s.fold_id == 0
+                                                                           and s.case == "cpi_only" and s.seed != 2],
         }
         for message, rows in cases.items():
-            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message.strip()):
                 self.gate(rows)
 
 

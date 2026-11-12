@@ -5609,7 +5609,7 @@ mase_denominators.head()
 
 
 # 6a.0.1-run: the run matrix on this notebook's folds and the pre-registered compute ledger (PR-18.1, PR-18.2)
-from abacus_core.model.run_specs import CASES, budget_hours, enumerate_runs, test_fold_ids
+from abacus_core.model.run_specs import CASES, VALIDATION_SEEDS, budget_hours, enumerate_runs, test_fold_ids
 from abacus_core.seeding import SEEDS
 
 t6a_test_ids = {h: test_fold_ids(t312_folds[h]) for h in HORIZONS}    # original ids, 2010-01..2025-12 blocks only
@@ -5618,12 +5618,12 @@ assert all(len(ids) == T6A_FOLDS for ids in t6a_test_ids.values())    # one test
 t6a_matrix = tuple(sorted(spec for h in HORIZONS for spec in enumerate_runs(horizons=(h,), fold_ids=t6a_test_ids[h])))
 assert len(t6a_matrix) == len(CASES) * len(HORIZONS) * len(SEEDS) * T6A_FOLDS   # 2 cases x 4 h x Arm 1 x 5 seeds x folds
 t6a_validation_matrix = tuple(sorted(                                # PR-3.14's trim, built once in 3.1.2 as t312_trim
-    spec for h in HORIZONS for spec in enumerate_runs(horizons=(h,), fold_ids=t312_trim[h].fold_ids)
-))
-assert (T6A_FOLDS, len(t6a_matrix), len(t6a_validation_matrix)) == (64, 2_560, 1_520)
+    spec for h in HORIZONS for spec in enumerate_runs(horizons=(h,), fold_ids=t312_trim[h].fold_ids, seeds=VALIDATION_SEEDS)
+))                                                                    # DU-007: validation fits seeds 0/1/2, the test matrix all five
+assert (T6A_FOLDS, len(t6a_matrix), len(t6a_validation_matrix)) == (64, 2_560, 912)
 T6A_PR_18_1_FITS = 14_080                                             # 12,800 core + 1,280 N sensitivity
 print("test matrix on this notebook's", T6A_FOLDS, "test folds (2 cases x 4 h x Arm 1 x 5 seeds):", len(t6a_matrix), "fits")
-print("validation matrix (unreduced, Arm 1):", len(t6a_validation_matrix), "fits")
+print("validation matrix (unreduced, Arm 1, default configuration, seeds 0/1/2):", len(t6a_validation_matrix), "fits")
 print("PR-18.2 ledger for", T6A_PR_18_1_FITS, "fits, hours at 20/30/60/120 s per fit:",
       [round(budget_hours(T6A_PR_18_1_FITS, s), 1) for s in (20, 30, 60, 120)])
 
@@ -5707,8 +5707,12 @@ for t6a_case in CASES:
 # matrix; `validation` needs the quarterly validation matrix from #201, raises while it is
 # unavailable, and runs only an approved selection of its specs, read from the JSON list of
 # run specs at `ABACUS_6A_APPROVED_SELECTION`; the candidate matrix alone is not approval, and
-# an empty, duplicated, out-of-matrix or seed-incomplete selection
-# raises before any fit, and any other period raises. It fits every selected (case, horizon, fold, seed) on Arm 1 in
+# an empty, duplicated, out-of-matrix or seed-incomplete selection, or one holding a `forecast_all` spec,
+# raises before any fit, and any other period raises. Validation fits seeds 0, 1 and 2 and the test
+# period all five (DU-007); the validation matrix holds the default configuration only, and tuned
+# candidates reach it once the tuning freeze is wired in. Only the `cpi_only` case runs (`T6A_CASES`):
+# until auxiliary labels are defined under #77 (D-063), `forecast_all` would only repeat `cpi_only`, so
+# `ensemble.csv` carries no `forecast_all` column. It fits every selected (horizon, fold, seed) on Arm 1 in
 # `ABACUS_6A_WORKERS` forked processes (default: 6, the fastest on an M1 Pro), one thread each, so the forecasts
 # are bit-identical to a serial run (PR-19.6). The as-of frames depend on the origin only, so
 # only the selected folds' are built, each once, in parallel, and shared. Every fit has the joint
@@ -5725,14 +5729,15 @@ import json
 import os
 import time
 
-from abacus_core.model.run_specs import RunSpec
+from abacus_core.model.run_specs import VALIDATION_SEEDS, RunSpec
 from abacus_core.model.walkforward import build_joint_fold_inputs_from_histories, ensemble, map_forked, run_matrix
 
+T6A_CASES = ("cpi_only",)                                             # forecast_all waits on auxiliary labels (#77, D-063)
 if os.environ.get("ABACUS_6A_FULL") == "1":
     T6A_WORKERS = int(os.environ.get("ABACUS_6A_WORKERS", str(min(6, os.cpu_count() or 1))))
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
     if T6A_PERIOD == "test":
-        t6a_full_specs = t6a_matrix
+        t6a_full_specs = tuple(s for s in t6a_matrix if s.case in T6A_CASES)
     elif T6A_PERIOD == "validation":
         if t6a_validation_matrix is None:
             raise RuntimeError("validation folds are unavailable until #201 provides the quarterly geometry")
@@ -5743,13 +5748,15 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             raise ValueError("the approved selection is empty")
         if len(set(t6a_approved)) != len(t6a_approved):
             raise ValueError("the approved selection repeats a spec")
+        if any(s.case not in T6A_CASES for s in t6a_approved):
+            raise ValueError("the approved selection holds a forecast_all spec; it waits on auxiliary labels (#77)")
         if not set(t6a_approved) <= set(t6a_validation_matrix):
             raise ValueError("the approved selection holds a spec outside the validation matrix")
-        t6a_expected, t6a_seen = {(case, seed) for case in CASES for seed in SEEDS}, {}
+        t6a_expected, t6a_seen = {(case, seed) for case in T6A_CASES for seed in VALIDATION_SEEDS}, {}
         for t6a_spec in t6a_approved:
             t6a_seen.setdefault((t6a_spec.horizon, t6a_spec.fold_id, t6a_spec.arm), set()).add((t6a_spec.case, t6a_spec.seed))
         if any(group != t6a_expected for group in t6a_seen.values()):
-            raise ValueError("every selected fold needs both cases and all five seeds")
+            raise ValueError("every selected fold needs the cpi_only case and all three validation seeds")
         t6a_full_specs = tuple(sorted(t6a_approved))
     else:
         raise ValueError(f"ABACUS_6A_PERIOD must be 'test' or 'validation', not {T6A_PERIOD!r}")
@@ -5793,7 +5800,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     torch.use_deterministic_algorithms(t6a_deterministic)
     torch.set_num_threads(t6a_threads)
     t6a_clock["fits"] = time.perf_counter()
-    t6a_full_ensemble = ensemble(t6a_full)
+    t6a_full_ensemble = ensemble(t6a_full, seeds=VALIDATION_SEEDS if T6A_PERIOD == "validation" else SEEDS)
     assert len(t6a_full) == len(t6a_full_specs)
     assert all(np.isfinite(r.losses).all() and all(np.isfinite(f.value) for f in r.forecasts) for r in t6a_full)
     t6a_retained = sum(len(r.forecasts) for r in t6a_full if r.spec.seed == SEEDS[0])   # counted from the retained positions
@@ -5816,7 +5823,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     }
     print("6a.EXE timing:", json.dumps(t6a_timing))
     print("6a.EXE:", len(t6a_full_ensemble), "seed-ensemble forecasts over", len(t6a_folds), "horizon-fold pairs x",
-          len(CASES), "cases")
+          len(T6A_CASES), "case")
     if "ABACUS_6A_ROOT" in os.environ:
         (t6a_out / "timing.json").write_text(json.dumps(t6a_timing, indent=2) + "\n")
         pd.DataFrame([vars(e) for e in t6a_full_ensemble]).to_csv(t6a_out / "ensemble.csv", index=False)

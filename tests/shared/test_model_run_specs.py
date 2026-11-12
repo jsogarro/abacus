@@ -6,7 +6,7 @@ import unittest
 import pandas as pd
 
 from abacus_core.model.run_specs import (
-    CASES, DF_FLOOR, DF_FLOORS, RunSpec, budget_hours, enumerate_runs, test_fold_ids,
+    CASES, DF_FLOOR, DF_FLOORS, VALIDATION_SEEDS, RunSpec, budget_hours, enumerate_runs, test_fold_ids,
 )
 from abacus_core.seeding import SEEDS
 from abacus_core.timing import TimingPolicy, build_monthly_folds, scoreable_validation_origins
@@ -24,6 +24,10 @@ class RunMatrixTests(unittest.TestCase):
         self.assertEqual({r.seed for r in runs}, set(SEEDS))
         self.assertTrue(all(r.lam == 0.0 for r in runs if r.case == "cpi_only"))
         self.assertTrue(all(r.lam > 0.0 for r in runs if r.case == "forecast_all"))
+
+    def test_validation_seeds_are_the_first_three_oos_seeds(self):     # DU-007: validation 0/1/2, OOS 0-4
+        self.assertEqual(VALIDATION_SEEDS, (0, 1, 2))
+        self.assertLess(set(VALIDATION_SEEDS), set(SEEDS))
 
     def test_core_matrix_matches_pr_18_1(self):                       # 2 × 4 × 5 arms × 5 seeds × 64 folds
         arms = tuple(f"arm{i}" for i in range(1, 6))

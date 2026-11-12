@@ -2,7 +2,8 @@
 
 ``cpi_only`` is λ = 0 and ``forecast_all`` is λ > 0 (PR-12.1); both run on the same
 folds, graphs and seeds, so the H2 contrast is paired by construction. Model defaults
-come from ``tcn`` and ``training`` and the seeds from ``seeding``; nothing here fits.
+come from ``tcn`` and ``training`` and the seeds from ``seeding`` (validation fits the first
+three, ``VALIDATION_SEEDS``); nothing here fits.
 """
 from __future__ import annotations
 
@@ -23,6 +24,7 @@ ARMS = ("arm1", "arm2", "arm3", "arm4", "arm5")   # A-2: Arms 1-4 differ by grap
 LAMBDA = 0.2                        # PR-11.1 starting default for the forecast-all case
 DF_FLOORS = (15, 20, 30)            # spec A.3: the residual-df floors a graph may be screened at
 DF_FLOOR = 30                       # the floor the published graph used (3.1.2's MIN_DF_RESID)
+VALIDATION_SEEDS: tuple[int, ...] = (0, 1, 2)   # DU-007: validation fits three seeds; out-of-sample fits all of SEEDS
 
 
 @dataclass(frozen=True, order=True, kw_only=True)
