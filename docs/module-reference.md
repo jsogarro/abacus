@@ -2850,9 +2850,10 @@ The scored panel is the run-level record 6b scores, one directory
 - `write_panel(panel, mase_reference, root, *, name, period, code_commit,
   freeze_digest) -> Path`: checks everything before writing, raising
   `ValueError` for columns other than exactly the declared ones, a non-boolean
-  `scored`, a `fold_id` or `h` that is not an integer column (no cast
-  truncates 0.9 to 0), an empty or non-string model, case, arm or
-  configuration, an origin that is not a timezone-naive date with no time of
+  `scored`, a `fold_id` or `h` that is not an integer column in
+  `0..2**31-1` (no cast truncates 0.9 to 0 or wraps a uint64), a model,
+  case, arm or configuration that is not a token of letters, digits, `_`,
+  `.`, `:` or `-`, an origin that is not a timezone-naive date with no time of
   day, a repeated (model, case, arm, fold, h, origin) key, two targets for
   one (h, origin), a scored row whose target or forecast is not finite, a
   scored (fold, h) without exactly one finite positive MASE scale, a name that
@@ -2868,7 +2869,8 @@ The scored panel is the run-level record 6b scores, one directory
   required and keyword-only, and a panel from another freeze raises
   `ValueError`. It reads the CSVs back exactly (`float_precision=
   "round_trip"`), reruns `write_panel`'s checks on the files and on the
-  manifest's period, commit and freeze, and recomputes every digest, raising
+  manifest's period, commit and freeze, requires each CSV to be byte for
+  byte the canonical form, and recomputes every digest, raising
   `ValueError` on any mismatch. The digests detect a changed or damaged file;
   they are not a signature, so they do not stop a deliberate rewrite of the
   files together with the manifest.
@@ -2878,7 +2880,7 @@ The scored panel is the run-level record 6b scores, one directory
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
-`test_model_walkforward.py` (56), `test_model_artefacts.py` (50) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_walkforward.py` (56), `test_model_artefacts.py` (54) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its

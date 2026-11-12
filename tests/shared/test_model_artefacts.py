@@ -497,6 +497,36 @@ class PanelTests(unittest.TestCase):
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 read_panel(path, freeze_digest=None)
 
+    def test_labels_are_plain_tokens(self):                           # no byte the CSV parser could drop or split
+        for bad in ("a\x00b", "a,b", 'a"b', "a\nb", "a b"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "model_id"):
+                self.write(panel(model_id=bad), name="labels")
+
+    def test_keys_stay_in_range(self):
+        huge = np.array([2**64 - 1] * 4, dtype=np.uint64)
+        with self.assertRaisesRegex(ValueError, "fold_id must be"):
+            self.write(panel(fold_id=huge), REFERENCE.assign(fold_id=np.array([2**64 - 1, 1], dtype=np.uint64)))
+        with self.assertRaisesRegex(ValueError, "h must be"):
+            self.write(panel(h=[-6] * 4), REFERENCE.assign(h=[-6, -6]))
+
+    def test_bytes_that_parse_the_same_are_still_refused(self):       # the files must be the canonical bytes
+        for name, edit in (("nul", lambda t: t.replace("stgnn,", "stgnn\x00DIFFERENT,", 1)),
+                           ("reordered", lambda t: "\n".join([t.split("\n")[0], *t.split("\n")[1:-1][::-1], ""]))):
+            path = self.write(name=name)
+            (path / "panel.csv").write_bytes(edit((path / "panel.csv").read_text()).encode())
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "panel.csv"):
+                read_panel(path, freeze_digest=None)
+
+    def test_every_manifest_digest_and_the_row_count_are_checked(self):
+        for key, value in (("rows", 3), ("mask_digest", "0" * 64), ("target_digest", "0" * 64),
+                           ("panel_digest", "0" * 64), ("mase_reference_digest", "0" * 64)):
+            path = self.write(name=key.replace("_", "-"))
+            manifest = json.loads((path / "panel_manifest.json").read_text())
+            manifest[key] = value
+            (path / "panel_manifest.json").write_text(json.dumps(manifest))
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
+                read_panel(path, freeze_digest=None)
+
     def test_edited_panel_is_refused(self):
         path = self.write()
         text = (path / "panel.csv").read_text()

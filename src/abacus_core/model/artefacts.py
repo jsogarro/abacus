@@ -291,11 +291,12 @@ def _checked_panel(panel: pd.DataFrame, reference: pd.DataFrame) -> tuple[pd.Dat
     if panel["scored"].dtype != bool:
         raise ValueError("scored must be boolean")
     for frame, column in ((panel, "fold_id"), (panel, "h"), (reference, "fold_id"), (reference, "h")):
-        if not pd.api.types.is_integer_dtype(frame[column]):       # a cast would truncate 0.9 to 0
-            raise ValueError(f"{column} must be an integer column")
-    for column in ("model_id", "case", "arm", "config_id"):
-        if not all(isinstance(value, str) and value for value in panel[column]):
-            raise ValueError(f"{column} must hold non-empty strings")
+        if not (pd.api.types.is_integer_dtype(frame[column])         # a cast would truncate 0.9 to 0
+                and frame[column].between(0, 2**31 - 1).all()):          # or wrap a uint64 to -1
+            raise ValueError(f"{column} must be an integer column in 0..2**31-1")
+    for column in ("model_id", "case", "arm", "config_id"):              # no byte the CSV parser could drop or split
+        if not all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9_.:-]+", value) for value in panel[column]):
+            raise ValueError(f"{column} must hold non-empty tokens of letters, digits, '_', '.', ':' or '-'")
     if not all(isinstance(o, pd.Timestamp) and o.tz is None and o == o.normalize() for o in panel["origin"]):
         raise ValueError("every origin must be a timezone-naive date with no time of day")   # the CSV keeps the date only
     panel = panel.astype(_PANEL_DTYPES).assign(origin=pd.to_datetime(panel["origin"]))
@@ -371,6 +372,10 @@ def read_panel(path: Path, *, freeze_digest: str | None) -> StoredPanel:
     reference = pd.read_csv(path / MASE_REFERENCE, dtype=_REFERENCE_DTYPES, keep_default_na=False,
                             na_values={"scale": [""]}, float_precision="round_trip")
     panel, reference = _checked_panel(panel, reference)
+    for name, frame, columns, sort in ((PANEL, panel, PANEL_COLUMNS, _PANEL_KEY),
+                                       (MASE_REFERENCE, reference, MASE_REFERENCE_COLUMNS, ("fold_id", "h"))):
+        if (path / name).read_bytes() != _canonical_csv(frame, columns, sort):   # bytes the parser hid count too
+            raise ValueError(f"{path}: {name} is not in the canonical form write_panel writes")
     if len(panel) != manifest["rows"]:
         raise ValueError(f"{path}: the panel has {len(panel)} rows, the manifest {manifest['rows']}")
     for key, digest in _panel_digests(panel, reference).items():
