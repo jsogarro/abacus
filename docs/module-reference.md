@@ -2803,22 +2803,22 @@ outside the caller's root.
   case, arm, horizon, fold, the fit's `inputs_digest` and `freeze_digest`, so the identity
   changes with the spec, the data, graph or head the fit read, or the tuning
   freeze it ran under. `freeze_digest` is required and keyword-only: a fit
-  outside any freeze passes `None`, written as `null`. `read_fit` does not
-  check the freeze; a caller that expects one compares
-  `record["identity"]["freeze_digest"]` itself. The
+  outside any freeze passes `None`, written as `null`. The
   payload files carry no hash of their own; the manifest's tamper check
   covers the manifest. It raises `FileExistsError` when the directory
   already holds a manifest. It raises `ValueError`, before
   writing anything, for a test exclusion whose reason or detail is not a string, or a
   `freeze_digest` that is neither `None` nor a lowercase SHA-256 hex digest.
-- `read_fit(path) -> PersistedFit`: reads one directory; `read_manifest`
+- `read_fit(path, *, freeze_digest) -> PersistedFit`: reads one directory; `read_manifest`
   verifies the manifest's document and identity hashes, and `read_fit`
   recomputes `config_hash` from the hyperparameters and `forecasts.json`'s
   identity and checks that identity against the directory path and the
   manifest's arm and seed (the path is resolved first, so a relative or
   linked path works), raising `ValueError` on a missing identity or any
   mismatch, so a fit
-  copied into another fit's slot is refused. A `forecasts.json` without
+  copied into another fit's slot is refused. `freeze_digest` is required and
+  keyword-only: the caller names the freeze it expects (`None` outside any),
+  and a fit whose stored freeze differs raises `ValueError`. A `forecasts.json` without
   `exclusions` reads as an empty list; a present field is checked for shape
   (a list of entries with exactly `position`, `month`, `reason` and `detail`,
   ascending unique integer positions, a string reason, a month written `YYYY-MM` that

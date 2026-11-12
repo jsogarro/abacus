@@ -5733,7 +5733,7 @@ try:
     assert len(t6a_paths) == len(t6a_results)
     assert {*t6a_paths} == {artefact_dir(t6a_root, r.spec) for r in t6a_results}
     for t6a_result in t6a_results:
-        t6a_stored = read_fit(artefact_dir(t6a_root, t6a_result.spec))
+        t6a_stored = read_fit(artefact_dir(t6a_root, t6a_result.spec), freeze_digest=None)
         assert (t6a_stored.manifest.seed, t6a_stored.manifest.arm) == (t6a_result.spec.seed, t6a_result.spec.arm)
         assert np.array_equal(t6a_stored.arrays["h0"], t6a_result.h0.numpy())
         assert all(np.array_equal(t6a_stored.arrays[f"attention_{i}"], a.numpy()) for i, a in enumerate(t6a_result.attention))

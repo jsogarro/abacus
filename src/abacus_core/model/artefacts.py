@@ -10,7 +10,8 @@ is an unfinished fit and is rewritten; a directory with one is never overwritten
 and a rerun goes to a new root. The manifest's ``config_hash`` covers the spec and
 the digest of the inputs the fit read. ``forecasts.json`` repeats that identity, and
 ``read_fit`` recomputes ``config_hash`` from it and checks it against the directory, so
-a fit copied into another fit's slot is refused. The payload files carry no hash of their own. Under
+a fit copied into another fit's slot is refused; its caller names the freeze it expects, and a fit
+from another freeze is refused. The payload files carry no hash of their own. Under
 Arm 5 there is no attention or graph embedding (D-061) and ``forecasts.json``
 says ``"graph_outputs": "none"``. Nothing is written outside the caller's root.
 """
@@ -87,8 +88,8 @@ def write_fit(
     """Write one fit under ``root`` and return its directory; refuse a fit already written.
 
     ``freeze_digest`` names the tuning freeze the fit ran under, or ``None`` outside one; it is part of
-    ``config_hash``, so fits from different freezes never share one. ``read_fit`` does not know which
-    freeze a caller expects; checking ``record["identity"]["freeze_digest"]`` against it is the caller's job.
+    ``config_hash``, so fits from different freezes never share one, and ``read_fit`` refuses a fit from
+    a freeze other than the one its caller names.
     """
     spec = result.spec
     target = artefact_dir(root, spec)
@@ -136,8 +137,9 @@ def write_fit(
     return target
 
 
-def read_fit(path: Path) -> PersistedFit:
-    """Read one fit's directory, verifying the manifest's hashes, its ``config_hash`` and its place under the root."""
+def read_fit(path: Path, *, freeze_digest: str | None) -> PersistedFit:
+    """Read one fit's directory, verifying the manifest's hashes, its ``config_hash``, its place under the root
+    and that it ran under ``freeze_digest`` (``None`` reads only a fit written outside any freeze)."""
     manifest = read_manifest(path / MANIFEST)
     record: dict[str, object] = json.loads((path / FORECASTS).read_text(encoding="utf-8"))
     identity = record.get("identity")
@@ -145,6 +147,8 @@ def read_fit(path: Path) -> PersistedFit:
         raise ValueError(f"{path}: forecasts.json carries no fit identity")
     if _config_hash(manifest.hyperparameters, identity) != manifest.config_hash:
         raise ValueError(f"{path}: forecasts.json does not reproduce the manifest's config_hash")
+    if identity["freeze_digest"] != freeze_digest:
+        raise ValueError(f"{path}: the fit ran under freeze {identity['freeze_digest']}, not {freeze_digest}")
     expected = (identity["case"], identity["arm"], f"h{identity['horizon']:02d}", f"fold{identity['fold_id']:03d}",
                 f"seed{identity['seed']}")
     if path.resolve().parts[-5:] != expected or (manifest.arm, manifest.seed) != (identity["arm"], identity["seed"]):

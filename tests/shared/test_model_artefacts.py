@@ -65,7 +65,7 @@ class ArtefactTests(unittest.TestCase):
         self.assertIsNotNone(ExperimentRun.FROZEN_PREREG_HASH)
         self.assertEqual(digest, ExperimentRun.FROZEN_PREREG_HASH)
         self.assertEqual(read_fit(write_fit(fitted(), self.root, code_commit=COMMIT, prereg_hash=digest,
-                                           freeze_digest=None)).manifest.prereg_hash,
+                                           freeze_digest=None), freeze_digest=None).manifest.prereg_hash,
                          digest)
 
     def write(self, result, root=None, freeze_digest=None):
@@ -74,7 +74,7 @@ class ArtefactTests(unittest.TestCase):
 
     def test_round_trip_is_bit_identical(self):
         result = fitted()
-        stored = read_fit(self.write(result))
+        stored = read_fit(self.write(result), freeze_digest=None)
         self.assertTrue(np.array_equal(stored.arrays["h0"], result.h0.numpy()))
         for layer, tensor in enumerate(result.attention):
             self.assertTrue(np.array_equal(stored.arrays[f"attention_{layer}"], tensor.numpy()))
@@ -89,10 +89,10 @@ class ArtefactTests(unittest.TestCase):
         self.assertEqual(dict(stored.manifest.hyperparameters), result.spec.hyperparameters)
 
     def test_identity_follows_the_inputs(self):                      # Invariant 7
-        first = read_fit(self.write(fitted())).manifest
-        again = read_fit(self.write(fitted(), Path(tempfile.mkdtemp(dir=self.root)))).manifest
-        other_seed = read_fit(self.write(fitted(seed=1))).manifest
-        other_fold = read_fit(self.write(fitted(fold_id=1))).manifest
+        first = read_fit(self.write(fitted()), freeze_digest=None).manifest
+        again = read_fit(self.write(fitted(), Path(tempfile.mkdtemp(dir=self.root))), freeze_digest=None).manifest
+        other_seed = read_fit(self.write(fitted(seed=1)), freeze_digest=None).manifest
+        other_fold = read_fit(self.write(fitted(fold_id=1)), freeze_digest=None).manifest
         self.assertEqual(first.manifest_hash, again.manifest_hash)
         self.assertNotEqual(first.manifest_hash, other_seed.manifest_hash)
         self.assertNotEqual(first.config_hash, other_fold.config_hash)
@@ -101,7 +101,7 @@ class ArtefactTests(unittest.TestCase):
             s.hyperparameters | {"case": s.case, "arm": s.arm, "horizon": s.horizon, "fold_id": s.fold_id,
                                  "inputs_digest": fitted().inputs_digest, "freeze_digest": None}))
         with_head = fit_one(spec(epochs=1), inputs(head=True))       # same spec, different inputs
-        self.assertNotEqual(read_fit(self.write(with_head, self.root / "head")).manifest.config_hash,
+        self.assertNotEqual(read_fit(self.write(with_head, self.root / "head"), freeze_digest=None).manifest.config_hash,
                             first.config_hash)
 
     def test_payload_is_durable_before_the_manifest(self):          # the manifest marks a finished fit
@@ -134,7 +134,7 @@ class ArtefactTests(unittest.TestCase):
         target = artefact_dir(self.root, result.spec)
         target.mkdir(parents=True)
         (target / "outputs.npz").write_bytes(b"partial")
-        stored = read_fit(self.write(result))
+        stored = read_fit(self.write(result), freeze_digest=None)
         self.assertTrue(np.array_equal(stored.arrays["h0"], result.h0.numpy()))
 
     def test_tampered_manifest_is_rejected(self):
@@ -143,19 +143,19 @@ class ArtefactTests(unittest.TestCase):
         document["run"]["run_id"] = "edited"
         path.write_text(json.dumps(document))
         with self.assertRaisesRegex(RunManifestError, "document hash"):
-            read_fit(path.parent)
+            read_fit(path.parent, freeze_digest=None)
 
     def test_misplaced_fit_is_rejected(self):                        # a copied directory must not read as another fit
         source = self.write(fitted())
         slot = self.root / "cpi_only" / "arm1" / "h01" / "fold000" / "seed1"
         shutil.copytree(source, slot)
         with self.assertRaisesRegex(ValueError, "does not match its directory"):
-            read_fit(slot)
+            read_fit(slot, freeze_digest=None)
         record = json.loads((slot / FORECASTS).read_text())
         record["identity"]["seed"] = 1                                # forged to fit the slot; the manifest says seed 0
         (slot / FORECASTS).write_text(json.dumps(record))
         with self.assertRaisesRegex(ValueError, "does not match its directory"):
-            read_fit(slot)
+            read_fit(slot, freeze_digest=None)
 
     def test_relative_and_linked_paths_read(self):                   # the check uses the resolved path
         path = self.write(fitted())
@@ -164,7 +164,7 @@ class ArtefactTests(unittest.TestCase):
         self.addCleanup(os.chdir, os.getcwd())
         os.chdir(path.parent)
         for alias in (Path("seed0"), Path("../fold000/seed0"), link):
-            self.assertEqual(read_fit(alias).manifest.seed, 0)
+            self.assertEqual(read_fit(alias, freeze_digest=None).manifest.seed, 0)
 
     def test_malformed_identity_is_a_value_error(self):
         path = self.write(fitted()) / FORECASTS
@@ -172,7 +172,7 @@ class ArtefactTests(unittest.TestCase):
         del record["identity"]["seed"]
         path.write_text(json.dumps(record))
         with self.assertRaisesRegex(ValueError, "no fit identity"):
-            read_fit(path.parent)
+            read_fit(path.parent, freeze_digest=None)
 
     def test_config_hash_is_recomputed(self):                         # identity is checked, not only its format
         path = self.write(fitted()) / FORECASTS
@@ -180,19 +180,19 @@ class ArtefactTests(unittest.TestCase):
         record["identity"]["inputs_digest"] = "0" * 64
         path.write_text(json.dumps(record))
         with self.assertRaisesRegex(ValueError, "config_hash"):
-            read_fit(path.parent)
+            read_fit(path.parent, freeze_digest=None)
 
     def test_freeze_digest_round_trips(self):
-        stored = read_fit(self.write(fitted(), freeze_digest=FREEZE))
+        stored = read_fit(self.write(fitted(), freeze_digest=FREEZE), freeze_digest=FREEZE)
         self.assertEqual(stored.record["identity"]["freeze_digest"], FREEZE)
 
     def test_fit_without_freeze_round_trips(self):                    # smoke cell and pre-freeze runs
         path = self.write(fitted())
         self.assertIsNone(json.loads((path / FORECASTS).read_text())["identity"]["freeze_digest"])
-        self.assertIsNone(read_fit(path).record["identity"]["freeze_digest"])
+        self.assertIsNone(read_fit(path, freeze_digest=None).record["identity"]["freeze_digest"])
 
     def test_config_hash_changes_with_freeze_digest(self):
-        hashes = {read_fit(self.write(fitted(), self.root / name, freeze_digest=digest)).manifest.config_hash
+        hashes = {read_fit(self.write(fitted(), self.root / name, freeze_digest=digest), freeze_digest=digest).manifest.config_hash
                   for name, digest in (("none", None), ("one", FREEZE), ("two", "d" * 64))}
         self.assertEqual(len(hashes), 3)
 
@@ -202,7 +202,27 @@ class ArtefactTests(unittest.TestCase):
         record["identity"]["freeze_digest"] = "d" * 64
         path.write_text(json.dumps(record))
         with self.assertRaisesRegex(ValueError, "config_hash"):
-            read_fit(path.parent)
+            read_fit(path.parent, freeze_digest=FREEZE)
+
+    def test_read_fit_requires_the_expected_freeze(self):             # no silent pass for a caller who names none
+        path = self.write(fitted())
+        with self.assertRaises(TypeError):
+            read_fit(path)  # type: ignore[call-arg]
+
+    def test_read_fit_refuses_another_freeze(self):
+        path = self.write(fitted(), freeze_digest=FREEZE)
+        with self.assertRaisesRegex(ValueError, "ran under freeze"):
+            read_fit(path, freeze_digest="b" * 64)
+
+    def test_unfrozen_fit_is_refused_by_a_frozen_reader(self):
+        path = self.write(fitted())
+        with self.assertRaisesRegex(ValueError, "ran under freeze None"):
+            read_fit(path, freeze_digest=FREEZE)
+
+    def test_frozen_fit_is_refused_by_an_unfrozen_reader(self):
+        path = self.write(fitted(), freeze_digest=FREEZE)
+        with self.assertRaisesRegex(ValueError, "ran under freeze"):
+            read_fit(path, freeze_digest=None)
 
     def test_malformed_freeze_digest_is_refused_before_writing(self):  # a SHA-256 hex digest or None, nothing else
         for bad in ("", "not-a-digest", "C" * 64, "c" * 63, 5, True, ["c" * 64]):
@@ -216,7 +236,7 @@ class ArtefactTests(unittest.TestCase):
         del record["identity"]["freeze_digest"]
         path.write_text(json.dumps(record))
         with self.assertRaisesRegex(ValueError, "no fit identity"):
-            read_fit(path.parent)
+            read_fit(path.parent, freeze_digest=None)
 
     def test_write_requires_freeze_digest_argument(self):             # every caller decides whether a freeze applies
         with self.assertRaises(TypeError):
@@ -224,7 +244,7 @@ class ArtefactTests(unittest.TestCase):
 
     def test_exclusions_and_gapped_origins_round_trip(self):         # no forecast is invented for an excluded origin
         window, gaps, kept, result = gapped_fit()
-        record = read_fit(self.write(result)).record
+        record = read_fit(self.write(result), freeze_digest=None).record
         self.assertEqual([f["origin"] for f in record["forecasts"]],
                          [window.month_ends[p].isoformat() for p in kept])
         self.assertEqual(len(record["forecasts"]), len(kept))
@@ -233,14 +253,14 @@ class ArtefactTests(unittest.TestCase):
              "reason": "missing_history", "detail": "2025-10 level absent"},
             {"position": gaps[1], "month": str(window.month_ends[gaps[1]].to_period("M")),
              "reason": "other", "detail": ""}])
-        self.assertEqual(read_fit(self.write(fitted(), self.root / "plain")).record["exclusions"], [])
+        self.assertEqual(read_fit(self.write(fitted(), self.root / "plain"), freeze_digest=None).record["exclusions"], [])
 
     def test_record_without_exclusions_reads_as_none(self):          # historical records carry no such field
         path = self.write(fitted()) / FORECASTS
         record = json.loads(path.read_text())
         del record["exclusions"]
         path.write_text(json.dumps(record))
-        self.assertEqual(read_fit(path.parent).record["exclusions"], [])
+        self.assertEqual(read_fit(path.parent, freeze_digest=None).record["exclusions"], [])
 
     def test_malformed_exclusions_are_rejected(self):
         window, gaps, kept, result = gapped_fit()
@@ -269,12 +289,12 @@ class ArtefactTests(unittest.TestCase):
                 record["exclusions"] = bad
                 path.write_text(json.dumps(record))
                 with self.assertRaisesRegex(ValueError, "exclusions"):
-                    read_fit(path.parent)
+                    read_fit(path.parent, freeze_digest=None)
 
     def test_every_written_exclusion_reads_back(self):                # an empty reason is a valid string
         window, gaps, kept, result = gapped_fit()
         blank = result._replace(test_exclusions=tuple(dataclasses.replace(e, reason="") for e in result.test_exclusions))
-        record = read_fit(self.write(blank)).record
+        record = read_fit(self.write(blank), freeze_digest=None).record
         self.assertEqual([e["reason"] for e in record["exclusions"]], ["", ""])
 
     def test_writer_refuses_exclusion_fields_the_reader_would_refuse(self):
@@ -291,7 +311,7 @@ class ArtefactTests(unittest.TestCase):
         window, gaps, kept, result = gapped_fit()
         numpy_typed = result._replace(test_exclusions=tuple(
             dataclasses.replace(e, position=np.int64(e.position)) for e in result.test_exclusions))
-        record = read_fit(self.write(numpy_typed)).record
+        record = read_fit(self.write(numpy_typed), freeze_digest=None).record
         self.assertEqual([e["position"] for e in record["exclusions"]], gaps)
 
     def test_stray_seed_directory_does_not_hide_fits(self):
@@ -309,7 +329,7 @@ class ArtefactTests(unittest.TestCase):
         self.assertEqual(list(iter_fits(self.root)), [path])
 
     def test_initial_head_coefficients_reach_the_manifest(self):     # same spec and features, different initial OLS coefficients
-        half, quarter = (read_fit(self.write(headed_fit(w), self.root / str(w))).manifest for w in (0.5, 0.25))
+        half, quarter = (read_fit(self.write(headed_fit(w), self.root / str(w)), freeze_digest=None).manifest for w in (0.5, 0.25))
         self.assertNotEqual(half.config_hash, quarter.config_hash)
         self.assertEqual(half.hyperparameters, quarter.hyperparameters)
 
@@ -318,10 +338,10 @@ class ArtefactTests(unittest.TestCase):
         slot = self.root / "cpi_only" / "arm1" / "h01" / "fold001" / "seed0"
         shutil.copytree(source, slot)
         with self.assertRaisesRegex(ValueError, "does not match its directory"):
-            read_fit(slot)
+            read_fit(slot, freeze_digest=None)
 
     def test_arm5_has_no_graph_outputs(self):                        # D-061
-        stored = read_fit(self.write(fitted(arm="arm5")))
+        stored = read_fit(self.write(fitted(arm="arm5")), freeze_digest=None)
         self.assertEqual(stored.record["graph_outputs"], "none")
         self.assertEqual(sorted(stored.arrays), ["edge_index", "edge_type", "h0"])
 
