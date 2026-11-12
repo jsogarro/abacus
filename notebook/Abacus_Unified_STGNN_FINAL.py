@@ -5623,6 +5623,7 @@ t6a_validation_matrix = tuple(sorted(                                # PR-3.14's
 assert (T6A_FOLDS, len(t6a_matrix), len(t6a_validation_matrix)) == (64, 2_560, 912)
 T6A_PR_18_1_FITS = 14_080                                             # 12,800 core + 1,280 N sensitivity
 print("test matrix on this notebook's", T6A_FOLDS, "test folds (2 cases x 4 h x Arm 1 x 5 seeds):", len(t6a_matrix), "fits")
+print("6a.EXE runs the cpi_only half,", len(t6a_matrix) // len(CASES), "fits, until auxiliary labels exist (#77)")
 print("validation matrix (unreduced, Arm 1, default configuration, seeds 0/1/2):", len(t6a_validation_matrix), "fits")
 print("PR-18.2 ledger for", T6A_PR_18_1_FITS, "fits, hours at 20/30/60/120 s per fit:",
       [round(budget_hours(T6A_PR_18_1_FITS, s), 1) for s in (20, 30, 60, 120)])
