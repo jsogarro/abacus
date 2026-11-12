@@ -5709,8 +5709,11 @@ for t6a_case in CASES:
 # results of the execution loop above, are written to a temporary root, read back and compared, and the
 # root is deleted; nothing is written under the checkout. A fit's forecasts are the retained test origins
 # and its declared exclusions are recorded beside them, so the stored rows and counts are checked against
-# the retained positions. This smoke round trip is not the full per-fit persistence of the #83 run. It
-# records a placeholder commit because its manifests are discarded.
+# the retained positions. The fold's seed ensemble is also written as a scored panel (targets, forecasts,
+# the scoring mask and a MASE reference, each with a digest) and read back. This smoke round trip is not
+# the full per-fit persistence of the #83 run. It records a placeholder commit because its manifests are
+# discarded, and a placeholder MASE scale of 1, because the MASE reference is 6b's; 6a.EXE writes the real
+# panel once the tuning freeze and the MASE reference are wired in.
 # 
 
 # In[ ]:
@@ -5720,7 +5723,9 @@ for t6a_case in CASES:
 import shutil
 import tempfile
 
-from abacus_core.model.artefacts import artefact_dir, iter_fits, prereg_digest, read_fit, write_fit
+from abacus_core.model.artefacts import (artefact_dir, iter_fits, panel_from_ensemble, prereg_digest, read_fit, read_panel,
+                                         write_fit, write_panel)
+from abacus_core.run_manifest import config_digest
 
 T6A_PREREG_HASH = prereg_digest(PROJECT_ROOT)                         # the digest ExperimentRun admits (PR-19.7)
 T6A_SMOKE_COMMIT = "0" * 40                                           # 6a.EXE records the real commit
@@ -5741,11 +5746,22 @@ try:
         assert [f["origin"] for f in t6a_stored.record["forecasts"]] == [month_ends[p].isoformat() for p in t6a_test_pos]
         assert [(e["position"], e["month"], e["reason"], e["detail"]) for e in t6a_stored.record["exclusions"]] == [
             (e.position, str(e.month), e.reason, e.detail) for e in t6a_inputs.test_exclusions]
-    t6a_bytes = sum(p.stat().st_size for p in t6a_root.rglob("*") if p.is_file())
+    t6a_bytes = sum(p.stat().st_size for p in t6a_root.rglob("*") if p.is_file())   # the fits only
+    t6a_panel = pd.concat([panel_from_ensemble(
+        [e for e in t6a_ensemble if e.case == t6a_case], cpi_pi_target_frames, model_id="stgnn",
+        config_id=config_digest(next(r.spec.hyperparameters for r in t6a_results if r.spec.case == t6a_case)),
+    ) for t6a_case in CASES], ignore_index=True)
+    t6a_mase = t6a_panel[["fold_id", "h"]].drop_duplicates().assign(scale=1.0)   # placeholder: MASE scaling is 6b's
+    t6a_stored_panel = read_panel(write_panel(t6a_panel, t6a_mase, t6a_root, name="smoke", period="smoke",
+                                              code_commit=T6A_SMOKE_COMMIT, freeze_digest=None), freeze_digest=None)
+    pd.testing.assert_frame_equal(t6a_stored_panel.panel, t6a_panel.sort_values(
+        ["model_id", "case", "arm", "fold_id", "h", "origin"], kind="mergesort").reset_index(drop=True))
+    assert len(t6a_stored_panel.panel) == len(t6a_ensemble) and t6a_stored_panel.panel["scored"].any()
 finally:
     shutil.rmtree(t6a_root)
 print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder output, attention, forecasts, origins and",
-      "exclusions;", len(t6a_test_pos), "retained origins and", len(t6a_inputs.test_exclusions), "declared exclusions each;",
+      "exclusions, and a scored panel of", len(t6a_stored_panel.panel), "rows with its digests;",
+      len(t6a_test_pos), "retained origins and", len(t6a_inputs.test_exclusions), "declared exclusions each;",
       round(t6a_bytes / len(t6a_paths) / 1024, 1), "KiB per fit, about",
       round(t6a_bytes / len(t6a_paths) * len(t6a_matrix) / 2**20), "MiB for this notebook's matrix")
 

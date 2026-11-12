@@ -2830,12 +2830,49 @@ outside the caller's root.
   last three components are `h`, `fold` and `seed` each followed by ASCII
   digits alone; any other is ignored.
 
+The scored panel is the run-level record 6b scores, one directory
+`root/panels/<name>/` holding `panel.csv`, `mase_reference.csv` and
+`panel_manifest.json`, written the same way (atomic, fsynced, manifest last).
+
+- `PANEL_COLUMNS = ("model_id", "case", "arm", "config_id", "fold_id", "h",
+  "origin", "target_value", "forecast", "scored")`, `MASE_REFERENCE_COLUMNS =
+  ("fold_id", "h", "scale")`, `PANEL_PERIODS = ("smoke", "validation",
+  "test")`, and the file names `PANEL`, `MASE_REFERENCE`, `PANEL_MANIFEST`.
+  The panel's columns include the benchmark frame's (`fold_id`, `h`,
+  `origin`, `target_value`, `forecast`), so a benchmark frame becomes a panel
+  by adding the model, case, arm, configuration and mask.
+- `StoredPanel(panel, mase_reference, manifest)`: what `read_panel` returns.
+- `panel_from_ensemble(forecasts, target_frames, *, model_id, config_id) ->
+  pd.DataFrame`: one row per `EnsembleForecast`, its target looked up in
+  `target_frames[h]` by origin and its forecast the ensemble mean; `scored` is
+  true when both are finite. An origin the target frame lacks raises
+  `ValueError`.
+- `write_panel(panel, mase_reference, root, *, name, period, code_commit,
+  freeze_digest) -> Path`: checks everything before writing, raising
+  `ValueError` for columns other than exactly the declared ones, a non-boolean
+  `scored`, a repeated (model, case, arm, fold, h, origin) key, two targets for
+  one (h, origin), a scored row whose target or forecast is not finite, a
+  scored (fold, h) without exactly one finite positive MASE scale, a name that
+  is not lowercase letters, digits, `_` or `-`, a period outside
+  `PANEL_PERIODS`, a malformed `freeze_digest` or `code_commit`, and a test
+  period with no freeze. It raises `FileExistsError` when the directory
+  already holds a manifest. Rows are written sorted by the key, origins as
+  ISO dates and floats with `%.17g`; the manifest records the period, commit,
+  freeze, row count and SHA-256 digests of the panel, the scoring mask (key
+  plus `scored`), the unique (h, origin, target) rows and the MASE reference,
+  each over that canonical form.
+- `read_panel(path, *, freeze_digest) -> StoredPanel`: `freeze_digest` is
+  required and keyword-only, and a panel from another freeze raises
+  `ValueError`. It reads the CSVs back exactly (`float_precision=
+  "round_trip"`), reruns `write_panel`'s checks and recomputes every digest,
+  raising `ValueError` on any mismatch.
+
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
-`test_model_walkforward.py` (56), `test_model_artefacts.py` (23) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_walkforward.py` (56), `test_model_artefacts.py` (46) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its

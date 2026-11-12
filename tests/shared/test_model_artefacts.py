@@ -9,11 +9,13 @@ from pathlib import Path
 from unittest import mock
 
 import numpy as np
+import pandas as pd
 from torch import nn
 
 from abacus_core.experiment_contracts import ExperimentRun
-from abacus_core.model.artefacts import (FORECASTS, MANIFEST, OUTPUTS, artefact_dir, iter_fits, prereg_digest, read_fit,
-                                         write_fit)
+from abacus_core.model.artefacts import (FORECASTS, MANIFEST, OUTPUTS, PANEL_COLUMNS, artefact_dir, iter_fits,
+                                         panel_from_ensemble, prereg_digest, read_fit, read_panel, write_fit, write_panel)
+from abacus_core.model.walkforward import EnsembleForecast
 from abacus_core.model.walkforward import fit_one
 from abacus_core.run_manifest import RunManifestError, config_digest
 from test_model_walkforward import excluded, fold, inputs, spec
@@ -364,6 +366,154 @@ class ArtefactTests(unittest.TestCase):
         self.write(fitted(), root)
         self.assertEqual([p.name for p in parent.iterdir()], ["root"])
         self.assertTrue(all(p.is_relative_to(root) for p in parent.rglob("*") if p != root))
+
+
+def panel(**changes):
+    """Two folds at h = 6, two origins each, every row scored."""
+    rows = [{"model_id": "stgnn", "case": "cpi_only", "arm": "arm1", "config_id": "e" * 64, "fold_id": fold_id, "h": 6,
+             "origin": pd.Timestamp(origin), "target_value": 1.5 + i + fold_id, "forecast": 1.0 / 3 + i, "scored": True}
+            for fold_id in (0, 1) for i, origin in enumerate(("2010-01-31", "2010-02-28"))]
+    # the folds share no origin, so one target per (h, origin) holds
+    for row in rows[2:]:
+        row["origin"] += pd.offsets.MonthEnd(2)
+    frame = pd.DataFrame(rows, columns=PANEL_COLUMNS)
+    for column, value in changes.items():
+        frame[column] = value
+    return frame
+
+
+REFERENCE = pd.DataFrame({"fold_id": [0, 1], "h": [6, 6], "scale": [0.7, 1.1]})
+
+
+class PanelTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.root))
+
+    def write(self, frame=None, reference=None, *, name="run", period="validation", freeze_digest=None):
+        return write_panel(panel() if frame is None else frame, REFERENCE if reference is None else reference, self.root,
+                           name=name, period=period, code_commit=COMMIT, freeze_digest=freeze_digest)
+
+    def test_round_trip_is_exact(self):
+        frame = panel().iloc[::-1]
+        stored = read_panel(self.write(frame), freeze_digest=None)
+        expected = frame.sort_values(["model_id", "case", "arm", "fold_id", "h", "origin"]).reset_index(drop=True)
+        pd.testing.assert_frame_equal(stored.panel, expected)
+        pd.testing.assert_frame_equal(stored.mase_reference, REFERENCE)
+        self.assertEqual(stored.manifest["rows"], 4)
+        for key in ("panel_digest", "mask_digest", "target_digest", "mase_reference_digest"):
+            self.assertRegex(stored.manifest[key], r"^[0-9a-f]{64}$")
+
+    def test_columns_must_be_exact(self):
+        with self.assertRaisesRegex(ValueError, "scored"):
+            self.write(panel().drop(columns="scored"))
+        with self.assertRaisesRegex(ValueError, "extra"):
+            self.write(panel(extra=1))
+        with self.assertRaisesRegex(ValueError, "scale"):
+            self.write(reference=REFERENCE.drop(columns="scale"))
+
+    def test_duplicate_key_is_refused(self):
+        frame = panel()
+        with self.assertRaisesRegex(ValueError, "repeats"):
+            self.write(pd.concat([frame, frame.iloc[:1]]))
+
+    def test_one_target_per_horizon_origin(self):
+        frame = panel()
+        other = frame.iloc[:1].assign(case="forecast_all", target_value=99.0)
+        with self.assertRaisesRegex(ValueError, "one target"):
+            self.write(pd.concat([frame, other]))
+
+    def test_scored_row_needs_finite_target_and_forecast(self):
+        for column in ("target_value", "forecast"):
+            for bad in (np.nan, np.inf):
+                frame = panel()
+                frame.loc[0, column] = bad
+                with self.subTest(column=column, bad=bad), self.assertRaisesRegex(ValueError, "finite"):
+                    self.write(frame)
+        frame = panel()
+        frame.loc[0, ["forecast", "scored"]] = [np.nan, False]
+        read_panel(self.write(frame), freeze_digest=None)              # an unscored row may hold no forecast
+
+    def test_scored_fold_horizon_needs_a_positive_scale(self):
+        for scale in (0.0, -1.0, np.nan, np.inf):
+            with self.subTest(scale=scale), self.assertRaisesRegex(ValueError, "scale"):
+                self.write(reference=REFERENCE.assign(scale=[0.7, scale]))
+        with self.assertRaisesRegex(ValueError, "scale"):
+            self.write(reference=REFERENCE.iloc[:1])
+        with self.assertRaisesRegex(ValueError, "repeats"):
+            self.write(reference=pd.concat([REFERENCE, REFERENCE.iloc[:1]]))
+
+    def test_test_period_needs_a_freeze(self):
+        with self.assertRaisesRegex(ValueError, "freeze"):
+            self.write(period="test")
+        read_panel(self.write(period="test", freeze_digest=FREEZE), freeze_digest=FREEZE)
+        with self.assertRaisesRegex(ValueError, "period"):
+            self.write(period="oos")
+        for bad in ("C" * 64, "c" * 63, 5):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "freeze_digest"):
+                self.write(name="bad", freeze_digest=bad)
+        with self.assertRaisesRegex(ValueError, "scored must be boolean"):
+            self.write(panel(scored=1))
+        with self.assertRaisesRegex(ValueError, "name"):
+            self.write(name="../escape")
+        self.assertFalse((self.root / "panels" / "bad").exists())
+
+    def test_edited_panel_is_refused(self):
+        path = self.write()
+        text = (path / "panel.csv").read_text()
+        (path / "panel.csv").write_text(text.replace("0.33333333333333331", "0.33333333333333337", 1))
+        with self.assertRaisesRegex(ValueError, "panel_digest"):
+            read_panel(path, freeze_digest=None)
+        path = self.write(name="other")
+        (path / "mase_reference.csv").write_text((path / "mase_reference.csv").read_text().replace("0.69999999999999996", "0.80000000000000004"))
+        with self.assertRaisesRegex(ValueError, "mase_reference_digest"):
+            read_panel(path, freeze_digest=None)
+
+    def test_reader_names_the_freeze(self):
+        path = self.write(freeze_digest=FREEZE)
+        with self.assertRaises(TypeError):
+            read_panel(path)  # type: ignore[call-arg]
+        with self.assertRaisesRegex(ValueError, "ran under freeze"):
+            read_panel(path, freeze_digest="b" * 64)
+        with self.assertRaisesRegex(ValueError, "ran under freeze"):
+            read_panel(path, freeze_digest=None)
+
+    def test_existing_panel_is_refused(self):
+        self.write()
+        with self.assertRaises(FileExistsError):
+            self.write()
+
+    def test_panel_from_ensemble_looks_up_targets(self):
+        def forecast(origin, mean):
+            origin = pd.Timestamp(origin)
+            return EnsembleForecast(case="cpi_only", arm="arm1", horizon=6, fold_id=0, origin=origin,
+                                    target_date=origin + pd.offsets.MonthEnd(6), seeds=(0, 1, 2),
+                                    per_seed=(mean,) * 3, mean=mean, sd=0.0, spread=0.0)
+
+        targets = {6: pd.DataFrame({"origin": pd.to_datetime(["2010-01-31", "2010-02-28"]),
+                                    "target_value": [2.5, np.nan]})}
+        frame = panel_from_ensemble([forecast("2010-01-31", 2.0), forecast("2010-02-28", 2.1)], targets,
+                                    model_id="stgnn", config_id="e" * 64)
+        self.assertEqual(tuple(frame.columns), PANEL_COLUMNS)
+        self.assertEqual(frame["target_value"].iloc[0], 2.5)
+        self.assertEqual(frame["forecast"].tolist(), [2.0, 2.1])
+        self.assertEqual(frame["scored"].tolist(), [True, False])
+        self.assertEqual(frame["h"].tolist(), [6, 6])
+        with self.assertRaisesRegex(ValueError, "2010-03-31"):
+            panel_from_ensemble([forecast("2010-03-31", 2.0)], targets, model_id="stgnn", config_id="e" * 64)
+
+    def test_mask_digest_moves_with_the_mask_only(self):
+        base = read_panel(self.write(), freeze_digest=None).manifest
+        flipped = panel()
+        flipped.loc[0, "scored"] = False
+        masked = read_panel(self.write(flipped, name="flipped"), freeze_digest=None).manifest
+        self.assertNotEqual(masked["mask_digest"], base["mask_digest"])
+        self.assertEqual(masked["target_digest"], base["target_digest"])
+        moved = flipped.copy()
+        moved.loc[0, "forecast"] = 9.0
+        again = read_panel(self.write(moved, name="moved"), freeze_digest=None).manifest
+        self.assertEqual(again["mask_digest"], masked["mask_digest"])
+        self.assertNotEqual(again["panel_digest"], masked["panel_digest"])
 
 
 if __name__ == "__main__":
