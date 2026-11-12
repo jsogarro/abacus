@@ -619,7 +619,9 @@ class ExperimentRunTests(unittest.TestCase):
         bytes the pin fingerprints. Jamal reported on #201 that appending one
         byte to ``docs/preregistration.md`` left this module and
         ``test_run_manifest`` green, while changing one hex digit of the pin was
-        caught.
+        caught. The comparison is over raw bytes on purpose, and the
+        ``docs/preregistration*.md -text`` rule in ``.gitattributes`` keeps it
+        meaningful by stopping git from converting the file's line endings.
         """
         prereg = Path(__file__).resolve().parents[2] / "docs" / "preregistration.md"
         self.assertTrue(prereg.is_file(), f"the pre-registration is missing at {prereg}")
