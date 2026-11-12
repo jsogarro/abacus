@@ -244,6 +244,8 @@ def panel_from_ensemble(
     forecasts: Sequence[EnsembleForecast], target_frames: Mapping[int, pd.DataFrame], *, model_id: str, config_id: str,
 ) -> pd.DataFrame:
     """One panel row per seed-ensemble forecast: its target from ``target_frames[h]``, scored when both are finite."""
+    if any(frame["origin"].duplicated().any() for frame in target_frames.values()):
+        raise ValueError("a target frame repeats an origin")
     targets = {h: dict(zip(pd.to_datetime(frame["origin"]), frame["target_value"])) for h, frame in target_frames.items()}
     rows = []
     for f in forecasts:
@@ -288,10 +290,16 @@ def _checked_panel(panel: pd.DataFrame, reference: pd.DataFrame) -> tuple[pd.Dat
     _exact_columns(reference, MASE_REFERENCE_COLUMNS, "the MASE reference")
     if panel["scored"].dtype != bool:
         raise ValueError("scored must be boolean")
+    for frame, column in ((panel, "fold_id"), (panel, "h"), (reference, "fold_id"), (reference, "h")):
+        if not pd.api.types.is_integer_dtype(frame[column]):       # a cast would truncate 0.9 to 0
+            raise ValueError(f"{column} must be an integer column")
+    for column in ("model_id", "case", "arm", "config_id"):
+        if not all(isinstance(value, str) and value for value in panel[column]):
+            raise ValueError(f"{column} must hold non-empty strings")
+    if not all(isinstance(o, pd.Timestamp) and o.tz is None and o == o.normalize() for o in panel["origin"]):
+        raise ValueError("every origin must be a timezone-naive date with no time of day")   # the CSV keeps the date only
     panel = panel.astype(_PANEL_DTYPES).assign(origin=pd.to_datetime(panel["origin"]))
     reference = reference.astype(_REFERENCE_DTYPES)
-    if panel["origin"].isna().any():
-        raise ValueError("every panel row needs an origin")
     if panel.duplicated(list(_PANEL_KEY)).any():
         raise ValueError(f"the panel repeats a {_PANEL_KEY} key")
     if panel.drop_duplicates(["h", "origin", "target_value"]).duplicated(["h", "origin"]).any():
@@ -310,6 +318,16 @@ def _checked_panel(panel: pd.DataFrame, reference: pd.DataFrame) -> tuple[pd.Dat
             reference.sort_values(["fold_id", "h"], kind="mergesort").reset_index(drop=True))
 
 
+def _check_panel_identity(period: object, code_commit: object, freeze_digest: object) -> None:
+    if period not in PANEL_PERIODS:
+        raise ValueError(f"period must be one of {PANEL_PERIODS}, got {period!r}")
+    _check_freeze_digest(freeze_digest)
+    if period == "test" and freeze_digest is None:
+        raise ValueError("a test-period panel needs the freeze_digest it ran under")
+    if type(code_commit) is not str or not re.fullmatch(r"[0-9a-f]{40}", code_commit):
+        raise ValueError("code_commit must be the full 40-character lowercase git hash")
+
+
 def write_panel(
     panel: pd.DataFrame, mase_reference: pd.DataFrame, root: Path, *, name: str, period: str, code_commit: str,
     freeze_digest: str | None,
@@ -318,15 +336,9 @@ def write_panel(
 
     Everything is checked before anything is written; a test-period panel must name the freeze it ran under.
     """
-    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]*", name):
-        raise ValueError(f"panel name must be lowercase letters, digits, '_' or '-', got {name!r}")
-    if period not in PANEL_PERIODS:
-        raise ValueError(f"period must be one of {PANEL_PERIODS}, got {period!r}")
-    _check_freeze_digest(freeze_digest)
-    if period == "test" and freeze_digest is None:
-        raise ValueError("a test-period panel needs the freeze_digest it ran under")
-    if type(code_commit) is not str or not re.fullmatch(r"[0-9a-f]{40}", code_commit):
-        raise ValueError("code_commit must be the full 40-character lowercase git hash")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,99}", name):
+        raise ValueError(f"panel name must be up to 100 lowercase letters, digits, '_' or '-', got {name!r}")
+    _check_panel_identity(period, code_commit, freeze_digest)
     panel, mase_reference = _checked_panel(panel, mase_reference)
     target = root / "panels" / name
     if (target / PANEL_MANIFEST).exists():
@@ -349,8 +361,10 @@ def read_panel(path: Path, *, freeze_digest: str | None) -> StoredPanel:
         raise ValueError(f"{path}: the panel manifest needs exactly {sorted(_PANEL_MANIFEST_KEYS)}")
     if manifest["freeze_digest"] != freeze_digest:
         raise ValueError(f"{path}: the panel ran under freeze {manifest['freeze_digest']}, not {freeze_digest}")
-    if manifest["period"] not in PANEL_PERIODS or (manifest["period"] == "test" and freeze_digest is None):
-        raise ValueError(f"{path}: the panel's period {manifest['period']!r} is not one it can be written under")
+    try:
+        _check_panel_identity(manifest["period"], manifest["code_commit"], manifest["freeze_digest"])
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from error
     # round_trip: the default float parser can land an ulp away from the value written
     panel = pd.read_csv(path / PANEL, dtype=_PANEL_DTYPES, parse_dates=["origin"], keep_default_na=False,
                         na_values={"target_value": [""], "forecast": [""]}, float_precision="round_trip")

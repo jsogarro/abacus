@@ -2845,15 +2845,18 @@ The scored panel is the run-level record 6b scores, one directory
 - `panel_from_ensemble(forecasts, target_frames, *, model_id, config_id) ->
   pd.DataFrame`: one row per `EnsembleForecast`, its target looked up in
   `target_frames[h]` by origin and its forecast the ensemble mean; `scored` is
-  true when both are finite. An origin the target frame lacks raises
-  `ValueError`.
+  true when both are finite. An origin the target frame lacks, or a target
+  frame that repeats an origin, raises `ValueError`.
 - `write_panel(panel, mase_reference, root, *, name, period, code_commit,
   freeze_digest) -> Path`: checks everything before writing, raising
   `ValueError` for columns other than exactly the declared ones, a non-boolean
-  `scored`, a repeated (model, case, arm, fold, h, origin) key, two targets for
+  `scored`, a `fold_id` or `h` that is not an integer column (no cast
+  truncates 0.9 to 0), an empty or non-string model, case, arm or
+  configuration, an origin that is not a timezone-naive date with no time of
+  day, a repeated (model, case, arm, fold, h, origin) key, two targets for
   one (h, origin), a scored row whose target or forecast is not finite, a
   scored (fold, h) without exactly one finite positive MASE scale, a name that
-  is not lowercase letters, digits, `_` or `-`, a period outside
+  is not up to 100 lowercase letters, digits, `_` or `-`, a period outside
   `PANEL_PERIODS`, a malformed `freeze_digest` or `code_commit`, and a test
   period with no freeze. It raises `FileExistsError` when the directory
   already holds a manifest. Rows are written sorted by the key, origins as
@@ -2864,15 +2867,18 @@ The scored panel is the run-level record 6b scores, one directory
 - `read_panel(path, *, freeze_digest) -> StoredPanel`: `freeze_digest` is
   required and keyword-only, and a panel from another freeze raises
   `ValueError`. It reads the CSVs back exactly (`float_precision=
-  "round_trip"`), reruns `write_panel`'s checks and recomputes every digest,
-  raising `ValueError` on any mismatch.
+  "round_trip"`), reruns `write_panel`'s checks on the files and on the
+  manifest's period, commit and freeze, and recomputes every digest, raising
+  `ValueError` on any mismatch. The digests detect a changed or damaged file;
+  they are not a signature, so they do not stop a deliberate rewrite of the
+  files together with the manifest.
 
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
-`test_model_walkforward.py` (56), `test_model_artefacts.py` (46) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_walkforward.py` (56), `test_model_artefacts.py` (50) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its

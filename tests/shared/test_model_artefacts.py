@@ -458,6 +458,45 @@ class PanelTests(unittest.TestCase):
             self.write(name="../escape")
         self.assertFalse((self.root / "panels" / "bad").exists())
 
+    def test_origins_are_dates(self):                                 # the CSV keeps the date only
+        for bad in (pd.Timestamp("2010-01-31 12:00"), pd.Timestamp("2010-01-31", tz="UTC"), pd.NaT):
+            frame = panel()
+            frame["origin"] = frame["origin"].astype(object)
+            frame.loc[0, "origin"] = bad
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "origin"):
+                self.write(frame)
+        path = self.write()
+        text = (path / "panel.csv").read_text()
+        (path / "panel.csv").write_text(text.replace(",2010-01-31,", ",2010-01-31 13:00:00,", 1))
+        with self.assertRaisesRegex(ValueError, "origin"):
+            read_panel(path, freeze_digest=None)
+
+    def test_key_columns_are_not_coerced(self):
+        for column, bad in (("fold_id", [0.0, 0.0, 0.9, 1.0]), ("h", [6.0] * 4), ("fold_id", [True] * 4),
+                            ("model_id", [None, "stgnn", "stgnn", "stgnn"]), ("case", ["", "a", "a", "a"])):
+            with self.subTest(column=column, bad=bad), self.assertRaisesRegex(ValueError, column):
+                self.write(panel(**{column: bad}))
+        with self.assertRaisesRegex(ValueError, "fold_id"):
+            self.write(reference=REFERENCE.assign(fold_id=[0.0, 0.6]))
+
+    def test_commit_and_name_are_checked(self):
+        with self.assertRaisesRegex(ValueError, "code_commit"):
+            write_panel(panel(), REFERENCE, self.root, name="run", period="smoke", code_commit="zzz", freeze_digest=None)
+        with self.assertRaisesRegex(ValueError, "name"):
+            self.write(name="a" * 101)
+
+    def test_edited_manifest_is_refused(self):
+        for key, value in (("period", "oos"), ("period", "test"), ("code_commit", "zzz"), ("extra", 1), ("rows", None)):
+            path = self.write(name=f"m-{key}-{value}".lower())
+            manifest = json.loads((path / "panel_manifest.json").read_text())
+            if value is None:
+                del manifest[key]
+            else:
+                manifest[key] = value
+            (path / "panel_manifest.json").write_text(json.dumps(manifest))
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                read_panel(path, freeze_digest=None)
+
     def test_edited_panel_is_refused(self):
         path = self.write()
         text = (path / "panel.csv").read_text()
@@ -501,6 +540,9 @@ class PanelTests(unittest.TestCase):
         self.assertEqual(frame["h"].tolist(), [6, 6])
         with self.assertRaisesRegex(ValueError, "2010-03-31"):
             panel_from_ensemble([forecast("2010-03-31", 2.0)], targets, model_id="stgnn", config_id="e" * 64)
+        doubled = {6: pd.concat([targets[6], targets[6].iloc[:1].assign(target_value=99.0)])}
+        with self.assertRaisesRegex(ValueError, "repeats"):
+            panel_from_ensemble([forecast("2010-01-31", 2.0)], doubled, model_id="stgnn", config_id="e" * 64)
 
     def test_mask_digest_moves_with_the_mask_only(self):
         base = read_panel(self.write(), freeze_digest=None).manifest
