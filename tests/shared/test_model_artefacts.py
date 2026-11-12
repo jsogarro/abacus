@@ -97,6 +97,7 @@ class ArtefactTests(unittest.TestCase):
         other_fold = read_fit(self.write(fitted(fold_id=1)), freeze_digest=None).manifest
         self.assertEqual(first.manifest_hash, again.manifest_hash)
         self.assertNotEqual(first.manifest_hash, other_seed.manifest_hash)
+        self.assertEqual(first.config_hash, other_seed.config_hash)   # seeds of one configuration group together
         self.assertNotEqual(first.config_hash, other_fold.config_hash)
         s = fitted().spec
         self.assertEqual(first.config_hash, config_digest(
