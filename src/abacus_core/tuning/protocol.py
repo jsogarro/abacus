@@ -12,8 +12,8 @@ The build plan is explicit that the compute budget is data, not control flow:
 module may hardcode 24,000, 22,800, 40, 3, 22, 28 or 200 as a control value."
 So ``SearchPlan`` carries ``rounds``, ``finalists_per_cell`` and ``cross_block``
 and every consumer — the driver, the CLI, the tests — reads them from there.  A
-later de-escalation is then a record swap behind the human gate of spec Section
-12, not a rewrite of the engine.
+later de-escalation is then a record swap behind the human gate recorded in
+DU-007, not a rewrite of the engine.
 
 The three approved records
 --------------------------
@@ -338,14 +338,14 @@ class SearchPlan:
         """Validate, then refuse an inactive record.
 
         Activating a scenario is a prospective human decision recorded before
-        comparative tuning outcomes exist (spec Section 12); no agent may flip
+        comparative tuning outcomes exist (DU-007); no agent may flip
         the flag, so the guard is deliberately unconditional.
         """
         self.validate()
         if not self.active:
             raise ContractViolation(
                 f"search plan {self.name!r} is inactive; activating a de-escalation scenario "
-                "requires the human gate of spec Section 12"
+                "requires the human gate of DU-007"
             )
         return self
 
@@ -557,7 +557,7 @@ def plan_readiness(plan: SearchPlan) -> Readiness:
     if plan.digest not in APPROVED_DIGESTS:
         reasons.append(f"digest {plan.digest} is not one of the approved records")
     if not plan.active:
-        reasons.append("record is inactive; activation requires the human gate of spec Section 12")
+        reasons.append("record is inactive; activation requires the human gate of DU-007")
     if reasons:
         return Readiness(state="blocked", reasons=tuple(reasons))
     return Readiness(state="ready")

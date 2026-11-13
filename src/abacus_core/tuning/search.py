@@ -50,6 +50,7 @@ from ..experiment_contracts import ContractViolation
 from ..timing import FoldWindow, ValidationTrim
 from .candidate_ids import INITIAL_PROFILE_ID, profile_lambda
 from .candidate_ids import base_neural_id as base_neural_row_id
+from .providers import ReadinessError
 from .registry import (
     BASELINE_HEAD_ID,
     BASELINE_NEURAL_ID,
@@ -1055,20 +1056,34 @@ def _retain_baseline_plus_best(
     baseline_id: str,
     keep: int,
 ) -> tuple[str, ...]:
-    """The baseline id plus the lowest-MSE others, with the baseline first.
+    """The baseline id plus the lowest-MSE complete others, with the baseline first.
 
     The baseline is retained before any loss is looked at, so a cheaper competitor
-    cannot displace it (spec A.7.1, A.11.1).  Ordering the rest by
-    ``(incomplete, loss, id)`` keeps the retention deterministic.
+    cannot displace it (spec A.7.1, A.11.1).  Ordering the rest by ``(loss, id)``
+    keeps the retention deterministic.
+
+    An incomplete candidate is ineligible and is never carried into the
+    cross-block.  An incomplete baseline, or too few complete candidates to fill
+    the retention, stops the run: spec 2.5 requires a report, not a substitute.
     """
     if baseline_id not in evaluations:
         raise ContractViolation(f"the retention baseline {baseline_id!r} was never evaluated")
-    ordered = sorted(
-        evaluations.values(),
-        key=lambda item: (0 if item.complete else 1, item.loss, item.candidate_id),
+    if not evaluations[baseline_id].complete:
+        raise ReadinessError(
+            f"the retention baseline {baseline_id!r} is incomplete; an incomplete candidate is "
+            "ineligible, so the run stops and reports rather than retaining it"
+        )
+    complete = sorted(
+        (item for item in evaluations.values() if item.complete),
+        key=lambda item: (item.loss, item.candidate_id),
     )
+    if len(complete) < keep:
+        raise ReadinessError(
+            f"{len(complete)} complete candidate(s) cannot supply the baseline plus {keep - 1} "
+            "other(s); the run stops and reports rather than retaining an incomplete candidate"
+        )
     retained: list[str] = [baseline_id]
-    for item in ordered:
+    for item in complete:
         if len(retained) >= keep:
             break
         if item.candidate_id != baseline_id:

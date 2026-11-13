@@ -25,6 +25,7 @@ import numpy as np
 from abacus_core import timing
 from abacus_core.experiment_contracts import ContractViolation
 from abacus_core.tuning import cli, search
+from abacus_core.tuning.providers import ReadinessError
 from abacus_core.tuning.protocol import (
     FIRST_TEST_FOLD_ID,
     Cell,
@@ -278,7 +279,7 @@ class StagedSearchRunTest(unittest.TestCase):
 
 
 class RetentionTest(unittest.TestCase):
-    """A4 and N9 survive a screen that scores them badly and cannot complete them."""
+    """A4 and N9 survive a screen that scores them badly."""
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -288,8 +289,6 @@ class RetentionTest(unittest.TestCase):
             pipeline_default=5.0,
             head_values={BASELINE_HEAD_ID: 40.0},
             head_default=0.1,
-            incomplete=frozenset({f"I-{BASELINE_NEURAL_ID}"}),
-            head_incomplete=frozenset({BASELINE_HEAD_ID}),
         )
         cls.staged = run_staged_search(cls.plan, cls.runner)
 
@@ -299,13 +298,6 @@ class RetentionTest(unittest.TestCase):
             self.assertEqual(selection.retained_heads, (f"H-{BASELINE_HEAD_ID}", "H-A1"))
             self.assertEqual(selection.retained_profiles[0], f"I-{BASELINE_NEURAL_ID}")
             self.assertEqual(selection.retained_profiles[1], "I-N3")
-
-    def test_an_incomplete_baseline_is_still_retained(self) -> None:
-        for selection in self.staged.selections:
-            cell_rows = rows(self.staged, selection.cell)
-            self.assertFalse(cell_rows[f"H-{BASELINE_HEAD_ID}"][2])
-            self.assertFalse(cell_rows[f"I-{BASELINE_NEURAL_ID}"][2])
-            self.assertNotEqual(selection.candidate_id, f"I-{BASELINE_NEURAL_ID}")
 
     def test_the_retained_baselines_reach_the_cross_block(self) -> None:
         for selection in self.staged.selections:
@@ -320,6 +312,32 @@ class RetentionTest(unittest.TestCase):
                 f"C-{BASELINE_HEAD_ID}-{BASELINE_NEURAL_ID}-G{INITIAL_DF_FLOOR}", cross_ids
             )
             self.assertIn(f"I-{BASELINE_NEURAL_ID}", rows(self.staged, selection.cell))
+
+
+class IncompleteBaselineTest(unittest.TestCase):
+    """Spec 2.5: an incomplete candidate is ineligible, and a missing baseline stops the run."""
+
+    def test_an_incomplete_neural_baseline_raises(self) -> None:
+        runner = StagedSyntheticRunner(
+            {"I-N9": 50.0, "I-N3": 0.1},
+            pipeline_default=5.0,
+            head_values={BASELINE_HEAD_ID: 40.0},
+            head_default=0.1,
+            incomplete=frozenset({f"I-{BASELINE_NEURAL_ID}"}),
+        )
+        with self.assertRaisesRegex(ReadinessError, "retention baseline"):
+            run_staged_search(SearchPlan.baseline(), runner)
+
+    def test_an_incomplete_head_baseline_raises(self) -> None:
+        runner = StagedSyntheticRunner(
+            {"I-N9": 50.0, "I-N3": 0.1},
+            pipeline_default=5.0,
+            head_values={BASELINE_HEAD_ID: 40.0},
+            head_default=0.1,
+            head_incomplete=frozenset({BASELINE_HEAD_ID}),
+        )
+        with self.assertRaisesRegex(ReadinessError, "retention baseline"):
+            run_staged_search(SearchPlan.baseline(), runner)
 
 
 class UnionSelectionTest(unittest.TestCase):

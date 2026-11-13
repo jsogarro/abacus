@@ -100,7 +100,7 @@ def pooled_ensemble_mse(
     its score by dropping a difficult origin.  The default ``expected_seeds`` is
     the registered three-seed validation selector; a fidelity round that has not
     yet reached full fidelity passes its own nested subset and the *same*
-    definition is applied to it (spec I.3.6.4), never a second metric.
+    definition is applied to it (DU-007), never a second metric.
 
     Raises ``ContractViolation`` for a missing or unexpected seed, differing
     shapes, differing masks, non-finite values at a scored origin, or a
