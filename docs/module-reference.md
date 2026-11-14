@@ -2319,7 +2319,7 @@ neither.
   (PR-10.6). Under Arm 5 `attention` and `embeddings` are empty tuples.
 - `class STGNN(nn.Module)`: `STGNN(encoder, rgat, decoder, target_nodes,
   scale, *, zero_graph=False)`. `forward(x, edge_index, edge_type,
-  linear_terms=None) -> ModelOutput` runs the encoder, the R-GAT on the
+  linear_terms=None, *, decoder_zero=False) -> ModelOutput` runs the encoder, the R-GAT on the
   per-step presence from `x[..., OBSERVED]`, the `[h⁰ ‖ h²]` concat at the
   origin step and g, then predicts target k as `μ_k + s_k·g` at node
   `target_nodes[k]`. Target 0 must be CPI and also adds `linear_terms`
@@ -2328,7 +2328,11 @@ neither.
   OLS fit with an intercept (D-061). That joint design is the AR columns with
   the two Energy-minus-Core and Food-minus-Core spread columns, DU-006
   reparameterising A-4's component forecasts. `zero_graph=True` is Arm 5: h² is
-  zero for every node and the R-GAT is skipped. It raises `ValueError` for empty,
+  zero for every node and the R-GAT is skipped. `decoder_zero=True` holds g
+  identically at zero, so the forecast is exactly `μ + linear_terms` — the joint
+  OLS start — and `ModelOutput.g` is zeros; that is the A.7.1 head screen's
+  mode, and `model.fold_fit.linear_prediction` computes the same value without
+  a model. It raises `ValueError` for empty,
   repeated or negative `target_nodes`, a target node outside the panel, a
   `scale` of the wrong length, or `linear_terms` that are not `[batch]`.
 
@@ -2635,11 +2639,141 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
   it read DU-001's oldest-vintage proxy; Food is contemporaneous throughout.
   The proxy and the early exclusions both end inside the development sample.
 
+### model/aux_labels.py — Task 6a.1.1
+
+The approved auxiliary labels and their fit masks (spec D.1). For a non-CPI
+auxiliary node `j` the target is the horizon-average change in the adopted
+level representation, `y^(h)_(j,t) = (r^j_(t+h) − r^j_t) / h`; it is not the
+stationary or FFD value at `t + h`, and the module never differences,
+transforms or levels a series — the caller hands in `r` and gets the
+registered label back. CPI keeps its frozen target, the annualised cumulative
+change `(1200 / h)[ln P_(t+h) − ln P_t]`, so column 0 is the 1200-scaled CPI
+label and columns 1..K are the auxiliary ones. No I/O, no fitting, no scaler,
+no fold.
+
+- `build_auxiliary_labels(levels, *, horizon, target_node, auxiliary_nodes,
+  label_bound=VALIDATION_LABEL_BOUND, endpoint_known_at=None,
+  label_known_by=None, proxy_nodes=(), proxy_first_vintage=None,
+  proxy_oldest_levels=None) -> AuxiliaryLabels`: `levels` is the
+  representation on the month grid. `label_bound` is the validation boundary,
+  so an endpoint the validation period has not reached is dropped, not
+  computed and hidden. `endpoint_known_at` supplies the publication dates and
+  a missing one fails closed (NaT is never "published"). `label_known_by` is
+  the training-label as-of vintage, the caller's choice, so the module cannot
+  silently read a later one. `proxy_nodes` names series that may use DU-001's
+  oldest-vintage fallback, which is date-bounded rather than a permanent tag: a
+  series is proxied at an origin only while that origin's month-end as-of date
+  precedes the series' first vintage `FV_s`, and from `FV_s` onward the ordinary
+  publication rule applies again, so an unpublished value is masked. The caller
+  supplies `FV_s` in `proxy_first_vintage` and the oldest vintage's values in
+  `proxy_oldest_levels`; an admitted proxy must equal that value, and a proxy
+  claim the inputs cannot verify raises instead of being admitted. CPI is not
+  special-cased — it may be proxied on the same terms. Each endpoint of the
+  label is admitted on its own: the origin's proxy never stands in for the
+  endpoint's publication, and the endpoint's proxy never stands in for the
+  origin's, so a pre-`FV_s` origin cannot be trained on a later revision of
+  `t + h`.
+- `class AuxiliaryLabels`: `horizon`, `target_node`, `auxiliary_nodes`,
+  `labels` and the reason masks — `endpoint_mask` (endpoint on the grid,
+  finite, at or before `label_bound`), `presence_mask` (D-052 node presence at
+  the origin), `origin_publication_mask` and `endpoint_publication_mask` (each
+  month published inside the caller's information set), their conjunction
+  `publication_mask`, and the two DU-001 date-bounded oldest-vintage fallbacks
+  `proxy_mask` (the origin) and `endpoint_proxy_mask` (`t + h`). `fit_mask` is
+  `endpoint & presence & (origin_publication | proxy) &
+  (endpoint_publication | endpoint_proxy)`.
+- `class AuxiliaryLabelError(ValueError)`: raised for an unapproved horizon,
+  an unknown or repeated node, a target that is also auxiliary, or a
+  `levels` frame that is not a monthly grid.
+
+### model/fold_fit.py — Task 6a.1.1
+
+One `(fold, horizon, candidate, seed)` fit over the existing primitives. It
+adds no architecture, no loss and no optimiser: it composes `decomposition`,
+`ar_skip`, `tcn`, `rgat`, `decoder`, `loss` and `training` exactly as those
+modules define them. D-061 and #207 D-071 put the target scale, both linear
+heads and the trained rows on one membership, `JointDesign.positions`, so the
+OLS start and the gradient path cannot disagree about which origins the fold
+owns. No early stopping, no validation data, no scheduler, no gradient
+clipping and no scoring: the caller scores.
+
+The registered objective is pooled CPI MSE on the fold's validation origins, so
+after fitting the module builds the fold's held-out rows with
+`decomposition.build_joint_test_rows` and runs the fitted encoder, R-GAT, skip
+path, decoder and heads over them. Those arrays are `test_predictions`; the
+training-row arrays are `train_predictions` and may not be scored. No fitted
+network, head or module is returned, so one candidate can never be warm-started
+from another (spec 2.5).
+
+- `APPROVED_HEADS`, `APPROVED_LEARNING_RATES`, `APPROVED_WIDTHS`,
+  `APPROVED_DROPOUTS`, `APPROVED_EPOCHS`, `APPROVED_LAMBDAS` and
+  `APPROVED_DF_FLOORS`: the approved candidate values as frozensets, checked
+  on every `HeadSpec`, `NeuralSpec`, `FoldGraph` and `lam`, so a fit cannot
+  run a row the registry does not carry.
+- `class HeadSpec(short_lag_count, volatility_window)` and
+  `class NeuralSpec(learning_rate, width, shared_dropout, epochs)`: the two
+  candidate axes a fit reads; a value outside the approved sets raises.
+- `class FoldGraph(edge_index, edge_type, df_floor)`: the per-`(horizon,
+  fold)` graph the fit reads, with the floor that produced it.
+- `class FoldInputs`: `fold`, `horizon`, `lag_months`, `panels` (per grid
+  position), `cpi_histories`, `component_histories`, `labels`,
+  `scoring_labels`, `label_known_at`, `targets`, `fit_mask`, `node_present`,
+  `target_nodes` and `graph` — the whole bundle, which is why
+  `tuning.providers` exists to assemble it. The panels and the two history
+  maps must cover the fold's **test** positions as well as its training ones,
+  because the held-out rows are built from them; a bundle that omits one raises
+  `FoldFitError`. `labels`/`targets`/`fit_mask` are the publication-masked
+  training table, while `scoring_labels` is the realised CPI target at each
+  origin, bounded by `label_bound` and by no publication cutoff: every held-out
+  endpoint is NaN in the training table, so the scoring path reads the separate
+  column instead. `node_present` is D-052 presence on the month grid, one
+  column per panel node: whether the node is observed at or before the origin
+  step of the lookback window the encoder reads (the origin step of
+  `node_present_by_step`, i.e. `observed.any()` across that window), not merely
+  at the origin month. The loss mask is
+  `fit_mask & node_present` at `target_nodes` — the same intersected mask fits
+  the target scale, both heads and the loss, so a node the model cannot see
+  contributes no training label.
+- `lookback_windows(panels, positions, lookback) -> Tensor`: the causal
+  window tensor for the given grid positions, left-padded and never reaching
+  past an origin.
+- `fit_one_fold(inputs, *, head, neural, lam, seed) -> FitResult`: the joint
+  OLS start, both heads, the encoder, the R-GAT and the decoder, then
+  `fit_fixed_epochs`. The torch RNG is seeded **after** `fit_fold_heads` and
+  immediately before the model is built, so the encoder is constructed from the
+  same RNG state `model.walkforward.fit_one` uses; the heads are OLS-initialised,
+  so their own draw never enters a forecast. `FitResult` carries the held-out
+  side — `test_positions`,
+  `test_origins`, `test_predictions` (the only scorable array),
+  `test_step_zero_predictions`, `test_labels` and `test_exclusions` — and the
+  training side as `train_positions`, `train_origins`, `train_predictions`,
+  `train_step_zero_predictions`, `train_labels` and `train_mask`, where the
+  step-zero arrays are the state before the first optimiser step that the tests
+  compare with an independently computed least squares. It also carries
+  `target_scale`, `losses`, `ar_rows`, `joint_rows`, the two exclusion maps,
+  `rank` and `rank_deficient`.
+- `class HeadScreen(head, positions, predictions, labels, mask)`: one head
+  profile's deterministic screen, origin-aligned like `FitResult`'s held-out
+  arrays.
+- `linear_prediction(scale, ar_head, decomp_head, ar_features,
+  spread_features) -> NDArray`: the decoder-zero forecast in label units,
+  `target_mean + the two heads`. This is the single definition of the A.7.1
+  screen's value and the expression `STGNN.forward(..., decoder_zero=True)`
+  reduces to; a test asserts the two are bitwise equal.
+- `screen_head(inputs, head) -> HeadScreen`: fits the joint OLS heads on the
+  fold's training rows, builds the held-out rows with the design's own AR
+  columns and evaluates `linear_prediction` on them. No neural fit runs and no
+  seed is drawn, so one screen serves both supervision arms of a horizon. It
+  raises rather than returning an empty screen.
+- `class FoldFitError(ValueError)`.
+
 ### Tests
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
-`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (108) and
+`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_run_specs.py` (23),
+`test_model_ar_skip.py` (81), `test_model_decomposition.py` (108),
+`test_model_aux_labels.py` (27), `test_model_fold_fit.py` (21) and
 `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
@@ -2747,6 +2881,595 @@ pre-filtered feature set.
 `tests/shared/test_benchmark_features.py`,
 `tests/shared/test_sarima_baseline.py` (17 tests) and
 `tests/shared/test_xgboost_baseline.py`.
+
+---
+
+## src/abacus_core/tuning/
+
+The Tasks 6a.1.1–6a.1.3 validation subpackage: the approved search protocol
+and its execution engine (6a.1.1), the literal candidate registry with the
+graph and benchmark adapters (6a.1.2), and the freeze record with its policy
+guards and OOS handoff (6a.1.3). A subpackage for the same reason
+`abacus_core.model` and `abacus_core.benchmarks` are ones (D-036): nothing
+below reads a file, acquires data or writes derived data, so no module here
+can stale a `data/derived-v5` manifest.
+
+What runs is DU-007's baseline search and nothing else: the tuned settings,
+candidate values, retention rules and stopping rule are that row's, and the
+approved source is the owner-approved versionFINAL search specification. The
+three plan records are data, so a de-escalation would be a record swap behind
+the human gate of specification Section 12, not a second code path — and both
+de-escalation records are inactive and refused. Nothing in this subpackage
+fits the real data yet: the canonical quarterly fold path, the as-of
+histories and the Arm-1 representation are notebook-owned (PR #201), so the
+readiness functions refuse by name instead of returning a stand-in.
+
+### tuning/\_\_init\_\_.py and tuning/\_\_main\_\_.py
+
+The package `__init__.py` is a docstring only; importing the package binds no
+plan, no registry and no CLI. `__main__.py` is the entry point for
+`python -m abacus_core.tuning`, which delegates to `tuning.cli.main`.
+
+### tuning/protocol.py — Task 6a.1.1
+
+The immutable search-plan records and the validation-time access boundary.
+This module owns the *data* of the approved search — the eight cells, the
+three approved ladder records and the arithmetic that turns a record into a
+fit budget — and no candidate table, no fold geometry and no model code. The
+budget is data rather than control flow: no module may hardcode 24,000, 40,
+3, 22 or 200 as a control value.
+
+- `PLAN_SCHEMA = "abacus-tuning-search-plan-v1"`, `HORIZONS = (1, 3, 6, 12)`,
+  `SUPERVISIONS = ("cpi_only", "forecast_all")`,
+  `VALIDATION_SEEDS = (0, 1, 2)`, `OOS_SEEDS = (0, 1, 2, 3, 4)` (three tuning
+  seeds and five OOS seeds are separate named constants, never one list),
+  `FIRST_TEST_FOLD_ID = 40`, `VALIDATION_FOLD_IDS = tuple(range(40))` and
+  `APPROVED_DIGESTS`, the three record digests the engine accepts.
+- `class Cell(horizon, supervision)`: one `(horizon, supervision)` tuning
+  cell, with `cell_id` (`h1-cpi_only`, …) as the stable string form.
+  `all_cells()` returns the eight in canonical order.
+- `class Round(folds, seeds, configs)`, `class CrossBlock(head_specs,
+  neural_profiles, df_floors, reused_combinations)` (with `combinations` and
+  `additional_combinations`, 12 and 10 for the approved block) and
+  `class Inheritance(child, source)`: the record's parts.
+- `class SearchPlan`: `name`, `active`, `cells`, `rounds`,
+  `finalists_per_cell`, `inheritance_map`, `cross_block` and a `digest`
+  computed in `__post_init__` from the canonical JSON payload, so a changed
+  field is a new digest. Rounds must nest (each keeps every earlier seed and
+  cannot drop folds). `validate()` refuses any digest outside
+  `APPROVED_DIGESTS`, `require_active()` additionally refuses an inactive
+  record, and `to_dict()` emits the payload plus the digest.
+  `SearchPlan.baseline()` is the active record (one round, 40 folds, seeds
+  0–2, 200 configurations, digest `dcea3099…6f81`, 24,000 fits);
+  `SearchPlan.scenario_1()` (`324c8b43…5aa5`, 11,760 fits) and
+  `SearchPlan.scenario_2()` (`08de3267…ff27`, 5,880 fits, four h = 3/h = 6
+  cells with h = 1 and h = 12 inheriting) are the inactive de-escalation
+  records.
+- `compute_fit_count(plan, configs_per_cell=None) -> int`: one fit is one
+  configuration × one fold × one seed; the recorded per-round configuration
+  ceiling is verified against a per-cell inventory when one is supplied, which
+  is what proves the budget is data-driven. `retained_count(plan, previous,
+  *, final_round)` applies the halving rule with its finalist floor and never
+  jumps to one candidate. `round_fold_ids(round_)` derives the evenly spaced,
+  nested fold subset from the round's own fold count.
+- `class Readiness(state, reasons)` and `plan_readiness(plan)`: `ready` only
+  for an approved, active record.
+- `ensure_validation_boundary(fold_ids, *, label_endpoints=())`: refuses a
+  test-period fold id (≥ 40) and any label endpoint after
+  `VALIDATION_LABEL_BOUND` before it is exposed, rather than computing it and
+  masking it later.
+- `scoring_membership(folds, horizon, *, label_bound=VALIDATION_LABEL_BOUND) ->
+  timing.ValidationTrim`: PR-3.14's *whole-quarter* trim and nothing else — it
+  delegates to `timing.scoreable_validation_origins`, then validates the answer
+  against the geometry it was given (every scored position is a supplied fold's
+  forecast origin, every scored origin is that grid month's end, no scored fold
+  is a test fold). It is the set of origins that may enter
+  `pooled_ensemble_mse`, so at h = 1 it holds 117 origins ending 2009-09 and not
+  the 119 a per-origin label-endpoint cutoff would keep.
+- `scoring_fold_masks(membership, folds) -> dict[int, tuple[bool, ...]]`: that
+  membership as one boolean mask per scored fold, aligned to the fold's
+  `test_positions` order. A fold the trim leaves out has no key, so it is never
+  scored; a scored fold's mask is what a runner's own mask is intersected with.
+  Fold geometry is read, never altered.
+
+### tuning/registry.py — Task 6a.1.2
+
+The literal approved candidate tables and the canonical registry digest.
+Every row is transcribed from the versionFINAL specification: A.7.1's six
+head profiles, A.11.1's twelve neural profiles and six forecast-all
+additions, A.3's three residual-df floors, C.4's six bridge rows, C.5's four
+SARIMA order rules and C.6's thirteen XGBoost profiles. It is not a search
+space — there is no range object, sampler, prior or generic option dictionary;
+a candidate is a row, and the row's values are the ones the specification
+prints. It is not a fitter either: nothing here reads a file, acquires data or
+imports a model.
+
+- `class HeadProfile(candidate_id, short_lag_count, volatility_window)` (A1–A6),
+  `class NeuralProfile(candidate_id, learning_rate, width, shared_dropout,
+  epochs)` (N1–N12), `class ForecastAllProfile(candidate_id, base_neural_id,
+  lambda_weight)` (F13–F18), `class BridgeProfile(candidate_id, cpi_ar_lags,
+  market_lag_count)` (B1–B6), `class SarimaRule(candidate_id, order_rule)`
+  (S1–S4) and `class XGBoostProfile(candidate_id, learning_rate, trees, depth,
+  min_child_weight, lags_per_node)` (X1–X13): frozen rows with immutable
+  string ids, so a caller cannot rename a row in place.
+- `HEAD_PROFILES`, `NEURAL_PROFILES`, `FORECAST_ALL_PROFILES`,
+  `DF_FLOORS = (15, 20, 30)`, `BRIDGE_PROFILES`, `SARIMA_RULES`,
+  `XGBOOST_PROFILES` and `FIXED_CONSTANTS`: the tables, in specification order.
+- `class FixedConstant(name, value)`: DU-007's fixed controls as typed rows —
+  `GRANGER_LAG_COUNT = 6`, `FOURIER_ORDER = 2`, `BH_Q = 0.05`,
+  `FALLBACK_MIN_OBSERVATIONS = 30`, the fixed-b and bandwidth rules, the
+  architecture outside hidden width, the head ratios and decays, AdamW,
+  full-batch constant-schedule training with no clipping, mean aggregation,
+  the three validation and five OOS seeds, `BASELINE_HEAD_ID = "A4"`,
+  `BASELINE_NEURAL_ID = "N9"`, `INITIAL_DF_FLOOR = 30`,
+  `CPI_ONLY_LOSS_WEIGHT = 0.0`, `FORECAST_ALL_BASE_LOSS_WEIGHT = 0.2` and
+  `SARIMA_FALLBACK_RULE = "S1"`.
+- `registry_digest(*, heads=HEAD_PROFILES, …) -> str`: SHA-256 over the
+  canonical JSON of every table plus the fixed constants — no `repr`, no
+  timestamps, no paths — computed on each call from the arguments, which is
+  what lets a test prove a one-field mutation moves it. The committed value is
+  `acf20d326de5c1c932b08a7004674f0070ab3d8f01221ca364a9cff2bf761181`, recorded
+  in DU-007.
+- `render() -> str`: the human-readable tables `python -m abacus_core.tuning
+  registry` prints.
+
+### tuning/selection.py — Task 6a.1.1
+
+The two selection rules, and the only place either lives. Neither function
+knows which candidate is the default, so neither can prefer it.
+
+- `pooled_ensemble_mse(predictions, labels, mask=None, *,
+  expected_seeds=VALIDATION_SEEDS) -> float`: average the seed predictions at
+  each scored origin *first*, square against the label, then average over the
+  scored origins. Averaging seed-specific MSEs would be a different,
+  non-registered estimand. `mask` is one shared scored-origin set, or a
+  per-seed mapping that must agree across seeds; it raises for a missing or
+  unexpected seed, differing shapes, non-finite values at a scored origin, or
+  no scored origin at all.
+- `class CandidateEvaluation(Protocol)` and `class Evaluation(candidate_id,
+  loss, complete)`: what the selector reads.
+- `select_min_mse(evaluations) -> str`: the lowest loss over the whole
+  evaluated union, ignoring incomplete configurations, with exact ties broken
+  by the preassigned candidate id. No one-standard-error rule, no near-tie
+  tolerance, no complexity index and no default preference.
+
+### tuning/candidate_ids.py — Tasks 6a.1.1, 6a.1.3
+
+The staged candidate-id grammar and the profile-lambda rule, in one place
+because two modules decode the same ids: the staged search generates them and
+the freeze has to accept the id the search actually returned. Two literals
+drift, and a search winner the freeze cannot parse is a freeze that refuses a
+legal selection — which is what happened when the search emitted `I-N9` and the
+freeze expected `I-A4-N9`.
+
+- `INITIAL_PROFILE_ID`: `\AI-(?P<neural>[NF][0-9]+)\Z` — an initial profile is
+  `I-<profile>` (`I-N9`, `I-F15`) and never `I-<head>-<profile>`, because the
+  initial-profile stage evaluates every A.11.1 row at the baseline A4 head and
+  df floor 30, so the id chooses neither.
+- `profile_lambda(profile_id, supervision) -> float`: an `N` row runs at the
+  arm's baseline weight (0 CPI-only, 0.2 forecast-all); an `F` row carries its
+  own lambda and is refused outside the forecast-all arm.
+- `base_neural_id(profile_id) -> str`: the `N` row behind a profile id, since an
+  `F` row is an `N` row at another lambda.
+
+### tuning/search.py — Task 6a.1.1
+
+The one execution path for the three approved records. `run_plan` reads the
+rounds, the round's fold and seed subset, the finalist count and the halving
+rule from the active `SearchPlan` and does not know which record it is
+running, so the baseline's single full-fidelity round and a three-round ladder
+traverse the same statements. `run_staged_search` sits above it and owns the
+DU-007 sequence — head screen, initial profiles, cross-block, union selection —
+while `run_plan` stays the only fold/seed fitter. No candidate *table* and no
+graph adapter live here: the tables come from `tuning.registry` and the runner
+is injected, so the orchestration is exercised with a cheap deterministic
+synthetic runner and later with the real fold fit.
+
+- `class ResultRecord(cell, config_id, seed, folds, predictions, labels, mask,
+  complete)`: one fit's origin-aligned output.
+- `class FoldRunner(Protocol)`: the injected `fold_windows(horizon)` geometry
+  and the `run(cell, config_id, seed, folds) -> ResultRecord` seam, called once
+  per fold so a later fidelity round can reuse an earlier fit. A raised failure
+  stops the run rather than being converted into a score. The engine derives
+  scoring membership from `fold_windows`, so a runner cannot choose its own
+  scored origins.
+- `class ResultKey(policy_digest, registry_digest, code_digest, cell,
+  config_id, seed, fold_id)` and `class ResultCache`: every fit-relevant input
+  of one result. A repeated key is reused only when all of them match, so a
+  changed policy, registry, code version, cell, candidate, seed or fold is a
+  different key rather than a silently reused number. `UNRESOLVED_REGISTRY_DIGEST`
+  and `UNRESOLVED_CODE_DIGEST` are the explicit placeholders used until those
+  digests are wired in.
+- `class RetentionRule(kind, keep, baseline_id, reuse_existing, detail)`,
+  `class StageSpec(name, retention)` and `plan_stage_sequence()`: the ordered
+  stages and their retention rules as pure data — `head_screen` (A4 plus the
+  best other, once per horizon and shared across supervision),
+  `initial_profiles` (N9 plus the best other, keeping the arm's lambda) and
+  `cross_block` (2 × 2 × 3 = 12 combinations, two exact fits reused).
+- `class RoundOutcome(index, folds, seeds, configs_per_cell, new_fits,
+  reused_fits)`, `class CellSelection(cell, candidate_id, loss, finalists,
+  evaluated)` and `class PlanRun(plan_digest, stages, rounds, selections)`.
+- `run_plan(plan, runner, configs, *, require_active=True, label_reference=None)
+  -> PlanRun`: runs every round in order, reusing cached fits by exact key,
+  applies the halving rule per cell, and runs `select_min_mse` once per cell
+  over that cell's finalists. Scoring membership is PR-3.14's whole-quarter
+  trim, computed once per horizon from the runner's geometry and shared by
+  every candidate and round: a fit still happens for every fold the round
+  names, but only origins in `scoring_membership` reach
+  `pooled_ensemble_mse`, and the scored set is that membership **alone** — never
+  intersected with a candidate's own mask. A record whose mask is False
+  anywhere the membership is True is reported incomplete (`loss=inf`) and
+  `select_min_mse` never selects it, so a candidate cannot drop a difficult
+  origin and win on the remainder. `label_reference` is the run's shared
+  scoring-label table (`type LabelReference`, keyed by `(horizon, fold id)`):
+  one record fixes each fold's labels and every later record must reproduce
+  them, so two candidates cannot each be internally consistent while scoring
+  different label arrays. `require_active=True` is the real entry point; `False`
+  still validates the record's digest and exists for synthetic verification of
+  the three-round path only — it authorises no result and no run.
+- `class HeadScreenRecord(horizon, head_id, fold_ids, predictions, labels,
+  masks, complete)` and `class HeadScreenRunner(Protocol)`
+  (`run_head_screen(horizon, head_id)`): the deterministic A.7.1 screen, with
+  the decoder held at zero. It takes a horizon and not a cell, which is what
+  lets one screen serve both supervision arms; `class StagedRunner(FoldRunner,
+  HeadScreenRunner, Protocol)` is what the staged orchestrator needs.
+- `class CandidateSettings(candidate_id, stage, head_id, neural_id,
+  base_neural_id, lambda_weight, df_floor)` and
+  `decode_candidate_id(candidate_id, supervision) -> CandidateSettings`: the id
+  grammar `H-<head>`, `I-<profile>`, `C-<head>-<profile>-G<floor>`. An `N` row's
+  lambda is the arm's baseline weight, an `F` row's is its own, and an `F` row
+  is refused outside the forecast-all arm. The `I-` and `C-` grammars and that
+  lambda rule come from `tuning.candidate_ids`, so the search and the freeze
+  cannot disagree about them. A head-screen id is not a pipeline
+  configuration (`is_pipeline_configuration` is False); the other two forms are.
+- `class CandidateTrace(candidate_id, stage, loss, complete, eligible)`,
+  `class StageOutcome(name, new_configurations, reused_configurations,
+  new_fits, reused_fits, retained)`, `class StagedCellSelection(cell,
+  candidate_id, settings, loss, retained_heads, retained_profiles, trace)` and
+  `class StagedSearchRun(plan_digest, registry_digest, stages,
+  head_screen_evaluations, stage_outcomes, selections)`.
+- `run_staged_search(plan, runner, *, require_active=True, cross_block=None) ->
+  StagedSearchRun`: the DU-007 sequence *above* `run_plan`, which stays the only
+  fold/seed fitter. Per cell it screens the six heads once per horizon, shares
+  that screen across both arms, evaluates 12 (CPI-only) or 18 (forecast-all)
+  initial profiles at the retained A4 and df floor 30, retains A4 and N9 plus
+  the best other regardless of score, then runs the 2 x 2 x 3 cross-block,
+  reusing the two A4 / floor-30 fits the profile stage already produced. The two
+  reused combinations enter the union under their `I-<profile>` ids, so one fit
+  is never two candidates. Selection is `select_min_mse` over the union of every
+  complete configuration evaluated in the cell — not the last stage's survivors
+  — and a head-screen row is recorded but ineligible because it names no neural
+  profile and no df floor. The screens are scored on the membership alone and
+  against the run's shared label reference, so a screen and a pipeline candidate
+  cannot score different label arrays for the same origins. `cross_block` exists
+  only to be refused: a caller-supplied list could name initial profiles that
+  were never evaluated.
+
+### tuning/providers.py — Tasks 6a.1.1, 6a.1.2
+
+The typed data, fold and label boundary. `fit_one_fold` reads one bundle and
+the engine reads one runner; neither may reach for data itself, so this module
+owns the step from "the canonical as-of histories and folds" to that bundle.
+
+- `class FoldProvider(Protocol)` (`horizons`, `fold_ids(horizon)`,
+  `fold(horizon, fold_id)`) and `class DataProvider(FoldProvider, Protocol)`
+  (plus `node_ids`, `target_nodes` and `fold_inputs(horizon, fold_id)`): the
+  contract. A fold's purge is exactly `h` months and its embargo at least
+  `max(3, h − 1)`, so the geometry is horizon-specific.
+- `class CanonicalInputs`: the real data path's inputs exactly as PR #201 and
+  Arm 1 would supply them — folds per horizon, **unscaled as-of frames** per
+  origin and the histories, the representation `levels`, the node order,
+  `seasonal_nodes`, the target
+  positions, `lag_months`, `label_known_at`, per-`(horizon, fold)` graphs,
+  `label_bound`, `endpoint_known_at`, `proxy_nodes` and DU-001's proxy
+  metadata (`proxy_first_vintage` and `proxy_oldest_levels`). A proxy node
+  without both is refused here, before any label table is built. The frames
+  and histories must carry an entry for every origin a fold touches, training
+  and test alike.
+  The bundle carries frames rather than ready-built `PanelTensor`s because
+  D-044 makes the per-node scaler a fitted parameter of the fold: "It is fitted
+  once, on the training rows of the history as known at the fold's first test
+  origin, and applied to every sample in the fold." One bundle-wide scaler is
+  not a fold fit at all, and a scaler refitted per origin is the other reading
+  D-044 rejects, so neither can be baked into the bundle.
+- `class RealDataProvider` and `canonical_provider(inputs=None)`: builds each
+  fold's panels through `model.tensors.build_panel_tensor` from the bundle's
+  unscaled frames, with a scaler fitted on **that fold's** training rows of the
+  frame at its first test origin, and the labels through
+  `model.aux_labels.build_auxiliary_labels`. Only one fold's panels are held at
+  a time: requesting another fold drops the previous set, so peak memory is one
+  fold rather than the whole validation period. It cannot *acquire* the inputs,
+  so `canonical_provider` refuses with `ReadinessError` naming the missing
+  `CANONICAL_PREREQUISITES` (the PR #201 fold path, the as-of histories, the
+  Arm-1 representation and the 30-node as-of frames) rather than
+  returning an empty provider, an empty fold list or a zero head.
+  `fold_inputs` likewise refuses a fold whose **test** origins have no as-of
+  frame or no complete CPI/component history: the held-out rows cannot be
+  built without them, and a fold that cannot be scored is not a fold.
+  `labels(horizon, fold)` is the publication-masked training table;
+  `scoring_labels(horizon, fold)` is the separate scoring column — the realised
+  target bounded by `label_bound` alone — and `fold_inputs` raises
+  `ReadinessError` rather than fabricating it when no held-out origin has a
+  realised CPI label. `node_present` comes from each origin's own as-of panel,
+  so D-052 presence cannot leak a later vintage.
+  `provider_readiness(inputs)` reports the same state as data.
+- `class SyntheticProvider(periods=84, train_months=36, seed=0, horizons=(1,),
+  seasonal_nodes=…, proxy_nodes=())`: a tests-only provider that manufactures
+  a `CanonicalInputs` bundle from seeded exponential random walks and
+  delegates to `RealDataProvider`, so the synthetic and real paths share one
+  assembly. It says "synthetic" in its own name and is not the adopted data
+  path.
+
+### tuning/runner.py — Task 6a.1.1
+
+The injected `StagedRunner` for the real path: the fold fitter plus the head
+screen. `search.py` defines the Protocols and never implements them, so this is
+the module that turns a staged candidate id into an actual fit. It is thin by
+design — every numeric decision lives in `model.fold_fit` and every data
+decision in the provider — and it adds only three things.
+
+- `class ProviderStagedRunner(provider)`: a frozen dataclass holding a
+  `DataProvider`.
+  - `fold_windows(horizon)` returns the provider's validation geometry, so the
+    engine derives PR-3.14's scoring membership from the folds the fits use.
+  - `run(cell, config_id, seed, folds)` decodes the id into the registry's head
+    profile, base neural profile, lambda and df floor, fits one fold through
+    `fit_one_fold`, and returns the origin-aligned `ResultRecord` (CPI column,
+    the fold's realised `scoring_labels`, and a finite-label mask). It refuses a
+    screening id, a call naming more than one fold, and a candidate whose df
+    floor is not the floor the provider's graph was screened at — building a
+    graph at another floor is the tuning-graph follow-up, not a runner
+    substitution. A provider failure propagates rather than becoming a score.
+  - `run_head_screen(horizon, head_id)` screens one A.7.1 head profile across
+    every fold at the horizon through `screen_head` and returns a
+    `HeadScreenRecord`. It refuses an unapproved head id.
+
+`tests/shared/test_tuning_runner.py` covers the record's alignment and labels,
+the three refusals, the screen across folds, and the decoder-zero contract from
+both ends: `STGNN(..., decoder_zero=True)` bitwise equal to
+`linear_prediction`, and `screen_head` bitwise equal to a fit's own
+`test_step_zero_predictions`.
+
+### tuning/graph.py — Task 6a.1.2
+
+The df-only graph adapter over the notebook-owned Arm 1 graph. `GRANGER_P`,
+`MIN_DF_RESID`, `bh_select`, `run_granger_family`, `fallback_edgeset` and
+`final_arm1_graph` live in `notebook/Abacus_Unified_STGNN_FINAL.py`; a
+wholesale rewrite is forbidden, so this module lifts *only* the named
+definitions it needs out of the export by exact unique marker and `exec`s
+*only* those blocks into a namespace it owns. It never executes a notebook
+cell, never reads a data file and never touches the notebook's runtime
+globals. It injects the one tunable quantity — the residual-df floor — by
+overriding `MIN_DF_RESID` in that private namespace, so the notebook source is
+unchanged and two floors can be evaluated side by side, and it recomputes
+Benjamini-Hochberg on each resulting family rather than reusing adjusted
+values computed under another floor.
+
+`df_resid = n − (1 + 2p + 2K) = n − 17`, so floors 15/20/30 need at least
+32/37/47 complete regression rows; lowering the floor can admit a pair *and*
+enlarge the family enough to sink a previously surviving edge, and nothing
+here tries to make that monotonic.
+
+- `GRAPH_RECORD_SCHEMA = "abacus-tuning-graph-record-v1"`,
+  `NOTEBOOK_EXPORT_RELATIVE`, `SPEARMAN_FALLBACK_LAG = 1`,
+  `GRAPH_BLOCK_MARKERS` (the exact definition blocks to lift) and
+  `CANONICAL_PREREQUISITES`.
+- `class DefinitionBlock(kind, name, marker)`, `class DefinitionBlockSource`,
+  `extract_definition_source(source, blocks=GRAPH_BLOCK_MARKERS, *, filename)`
+  and `build_namespace(sources, *, floor, seed=None)`: the extraction and the
+  isolated per-call namespace.
+- `class GraphDefinitions` and `load_graph_definitions(export_path=None)`:
+  the export path and digest, the extracted sources, the constants they bind
+  and the private namespace bindings. `class NotebookDefinitionError` is
+  raised when a marker is missing or not unique.
+- `class PairFamilyInputs(changes, standardized, fold, horizon, nodes,
+  overlap_pairs, cpi_id)`: one `(horizon, fold)` family's canonical inputs.
+- `class RawPairCache(floor, fold_id, horizon, reference, row_count, table,
+  digest)` and `class ExcludedPair(cause, effect, reason, n_obs, df_resid,
+  missing_rows)`: the complete raw pair tests at the most permissive approved
+  floor, and the pairs a floor removed with why.
+- `class GraphRecord`: the selected family — candidate, tested and excluded
+  pairs, family size, raw p-values, BH q-values, raw survivors, the
+  `n_by`/`n_bh_F` counts, the fallback flag and edges, the final edges with
+  their digest, the estimator, lag order, CPI in-degree, isolated nodes and
+  `record_digest`.
+- `build_raw_pairs(inputs, definitions, *, floor=None, ref_cache=None)`,
+  `filter_family(table, floor)`, `select_family(table, inputs, definitions,
+  *, floor)`, `build_graph(inputs, definitions, *, floor, ref_cache=None)`,
+  `build_graphs_for_floors(inputs, definitions, *, floors=DF_FLOORS,
+  ref_cache=None)` and `verify_floor_equivalence(...)`: build the cache at the
+  permissive floor, filter to a higher floor, recompute BH, and prove a
+  filtered cache reproduces a fresh build.
+- `graph_readiness(inputs=None) -> Readiness` and
+  `require_canonical_inputs(inputs)`: refuse with `GraphReadinessError` until
+  the canonical inputs exist, rather than returning a stand-in graph.
+
+### tuning/benchmarks.py — Task 6a.1.2
+
+The six benchmark identities and their adapters. Three are fixed rules with
+nothing to tune (C.1 matched random walk under D-043, C.2 Atkeson-Ohanian's
+12-month trailing published average, C.3 seasonal naive); three are tuned
+families with literal approved rows (C.4 bridge, C.5 SARIMA, C.6 XGBoost).
+This is the typed seam between the registry rows and the estimators that
+already exist in `abacus_core.benchmarks`, and nothing more. It reads no file,
+acquires no data and writes no derived artefact; both upstream benchmarks are
+CPU-only by A-13 and no adapter accepts a device argument.
+
+- `class SarimaOrderSearch(p_values, q_values, d, P_values, Q_values,
+  D_values, seasonal_period)`, `class SarimaOrderRule(rule_id, order,
+  seasonal_order, search)`, `sarima_orders()` and `order_key(order,
+  seasonal_order)`: C.5's four rules. S1–S3 are the printed orders; S4 is
+  `S4_SEARCH`, the 72-order training-only AICc search over p, q ∈ {0, 1, 2}
+  and P, Q ∈ {0, 1} with d = 1, D ∈ {0, 1} and period 12.
+- `class SarimaForecastPath(Protocol)` and `class SarimaFit(Protocol)`: the
+  statsmodels surface the adapter reads, so a test can inject a fake fit.
+- `class SarimaAttempt(method, maxiter, start, outcome, detail)`,
+  `class SarimaCandidate(order, seasonal_order, aicc, attempts, detail)` and
+  `rank_aicc(candidates)`: every rung of every attempted order is recorded. A
+  non-converged fit, roots inside the unit circle, a non-finite forecast or an
+  undefined AICc is excluded from the ranking and stays excluded; S4 does not
+  retry it with a friendlier order. `rank_aicc` returns `None` when nothing
+  survives.
+- `class SarimaSelection(rule_id, order, seasonal_order, fallback, aicc,
+  attempts, candidates)`, `class SarimaAdapterResult(benchmark, selection)`,
+  `sarima_order_selection(fold, horizon, cpi_level, cpi_known_at, *,
+  rule_id="S4", space=S4_SEARCH)` and `sarima_adapter(fold, horizon,
+  cpi_level, cpi_known_at, seed, s_id)`: `NUMERICAL_POLICY` is the three-rung
+  ladder (L-BFGS 200, then Nelder-Mead 1000, then Powell 1000), driven here
+  because `SARIMABenchmark.fit` uses statsmodels' single default optimiser. An
+  accepted fit is wrapped in the canonical `SARIMABenchmark` dataclass rather
+  than refitted, which keeps `predict`'s real-time state update and the
+  `(1200/h)(ln P̂_(t+h) − ln P̂_t)` target identical to every other arm. When
+  every attempt fails, the S1 airline ladder is tried once and the
+  substitution is labelled (`fallback=True`); if that fails too the failure is
+  raised.
+- `xgboost_profile(x_id)`, `xgboost_params(profile)`,
+  `xgboost_feature_depths(columns)`, `xgboost_feature_matches_profile(features,
+  profile)`, `class XGBoostAdapterResult(benchmark, profile, params)` and
+  `xgboost_adapter(fold, horizon, features, target, seed, x_id)`: map an
+  X1–X13 row onto `XGBOOST_FIXED_PARAMS` plus the profile's depth and tree
+  count and reuse `FullPoolXGBoostBenchmark`. `require_cpu_only()` re-checks
+  every parameter set this module can emit against the canonical CPU
+  allow-list.
+- `class BridgeUnavailable(ReadinessError)`, `class BridgeModel(Protocol)`,
+  `class BridgeEstimator(Protocol)`, `class BridgeAdapterResult(model,
+  profile, seed)`, `bridge_readiness(estimator=None)` and
+  `bridge_adapter(fold, horizon, profile_id, seed=0, estimator=None)`: a typed
+  injected seam only. No bridge estimator exists in `src` (`BRIDGE_BLOCKER`
+  names PR #193), so the adapter raises `BridgeUnavailable`; a home-made
+  estimator here would hide a missing upstream task rather than complete it.
+- `class BenchmarkEntry(benchmark_id, label, spec_section, status, coverage,
+  candidate_ids, adapter, readiness, note)`, `benchmark_catalogue()` and
+  `benchmark_registry()`: the six identities as a checkable list —
+  `matched_random_walk`, `atkeson_ohanian` and `seasonal_naive` are `fixed`,
+  `bridge` is `injected` and blocked, `sarima` and `xgboost` are `implemented`
+  and ready.
+
+### tuning/freeze.py — Task 6a.1.3
+
+The immutable freeze records, the independent verifier and the OOS handoff. A
+freeze turns "the search picked something" into "these exact settings, on this
+exact registry, code, data and backend, may not move again". Its hash covers
+the canonical JSON of the record's own fields, so a one-byte edit fails it —
+but a self-consistent record rehashed after a wrong scientific edit still
+hashes to itself, so nothing here is a digital signature and no authenticity
+is claimed. That is why verification takes an external context.
+
+- `FREEZE_SCHEMA = "abacus-tuning-freeze-v1"`, `FALLBACK_RULE =
+  "lag1_spearman"`, `APPROVED_LAMBDAS` (the forecast-all lambdas plus
+  `CPI_ONLY_LOSS_WEIGHT`), `BENCHMARK_IDS = ("sarima", "xgboost", "bridge")`,
+  `OOS_ARMS` (Arm 2 keeps the frozen FFD procedure, Arm 3 the prescribed
+  lead-lag Spearman matching, Arm 4 the reference degree sequence and Arm 5
+  removes the graph path), `N_SENSITIVITY_NODES = (20, 40)` and
+  `SENSITIVITY_HORIZON = 6`.
+- `class FixedPolicy`: the 28 fixed controls DU-007 names, resolved into one
+  typed object so the guard compares fields rather than a loose dictionary.
+  `validation_seeds` and `oos_seeds` are separate named fields, never one
+  list.
+- `class FreezeManifests(code_digest, data_digest, backend_digest,
+  stationarity_digest, overlap_pairs_digest)` and `class OriginSet(expected,
+  evaluated, scored, mask_digest)`: what the record is bound to.
+- `class MaseReference(reference_id, scale_rule, sample_start, sample_end,
+  digest)` and `class GraphProvenance(df_floor, candidate_digest, raw_digest,
+  final_digest, fallback_used, fallback_rule, fallback_min_observations)`: the
+  scoring reference identity and the graph's provenance.
+- `class SelectedConfig(head, neural, lambda_weight, df_floor)` with
+  `composite_id` and `settings()`, `class DecodedCandidate(head, neural,
+  lambda_weight, df_floor)` with `decode_candidate_id(candidate_id, *,
+  supervision)`, `class SelectionTrace(evaluations, winner)` and
+  `class CellFreeze(cell, selected_candidate_id, selected, candidate_ids,
+  selection, folds, seeds, origins, mase_reference, graph, results_digest,
+  evidence_digest)`: one selected cell, with the evaluated candidate union it
+  was chosen from. The decoder resolves both legal id forms — a composite
+  (`C-A4-N9-G30`) and an initial profile (`I-N9`) — into the same four
+  settings, taking the lambda an id does not spell out from the cell's
+  supervision and the initial floor from the registry. The initial-profile
+  grammar and that lambda rule are `tuning.candidate_ids`', not a second copy:
+  an initial profile names no head and no floor, so `I-A4-N9` is refused with a
+  message naming `I-<profile>`.
+- `class BenchmarkFreeze(benchmark_id, horizon, status, candidate_id, detail,
+  results_digest)`, `class PlanIdentity(name, digest)` and `class
+  FreezeRecord(freeze_id, plan, registry_digest, policy, cells, benchmarks,
+  manifests, complete, test_only, schema, freeze_digest)`.
+- `write_freeze(record, path) -> str`, `load_frozen(path)` and
+  `record_from_document(document)`: round-trip and re-verification of the
+  stored digest.
+- `class OriginGeometry(folds, origins_per_fold)` and
+  `class ExpectedContext(policy, registry_digest, plan_digest, cells, heads,
+  neural, df_floors, folds, manifests=None, geometry=None, masks=None)` with
+  `ExpectedContext.approved(...)`: the approved sources the caller supplies.
+  Verification never trusts a copy of the approved policy, registry or
+  manifest digests stored inside the document being checked.
+- `class FreezeCheck(ok, reasons, unverified, test_only, complete,
+  authorises_real_execution)` and `check_freeze(record, expected)`:
+  `ok` means "no contradiction was found"; `unverified` names expectations the
+  caller did not supply, and `authorises_real_execution` is the separate
+  answer to whether the gate would pass. Besides re-deriving the minimum-MSE
+  winner, the check decodes the winner's id and requires its settings to equal
+  `selected`, so a freeze cannot lock a configuration the selection did not
+  choose — and an `I-…` winner naming the same configuration as a `C-…` id is
+  accepted rather than rejected on the id string.
+- `require_frozen(record, expected)`, `require_test_graph_access(record,
+  expected)` and `require_no_retuning(record, expected, cells)`: the real
+  gates. `require_frozen` refuses a test-only artefact, an incomplete result
+  set and any expectation the caller did not supply; `require_no_retuning`
+  refuses post-freeze tuning of an already-frozen cell.
+- `class InheritedConfig(cell, config)`, `class OosArm(arm_id, rule,
+  inherited)`, `class OosSensitivity(panel_nodes, inherited)` and `class
+  OosConfig(freeze_digest, first_test_fold, seeds, arms, sensitivities)` with
+  `oos_config(record, expected=None, *, allow_test_only=False)`: the OOS
+  handoff — the frozen validation configuration is inherited by the OOS arms
+  and the N sensitivity rather than re-tuned, and the five OOS seeds are the
+  record's own.
+- `synthetic_test_freeze(*, freeze_id="synthetic-test-freeze", cells=None,
+  folds=(0, 10, 20, 30), origins_per_fold=2, seeds=VALIDATION_SEEDS,
+  benchmarks=()) -> FreezeRecord`: a permanently test-only record, so a demo
+  or a test can never be mistaken for a real selection.
+- `class FreezeViolation(ContractViolation)`: the single refusal type.
+
+### tuning/cli.py — Tasks 6a.1.1–6a.1.3
+
+The explicit command modes, and the only place a command's output is decided.
+No command in this stage fits a model, acquires data or reads a stored
+outcome; a command that cannot run refuses rather than printing a stand-in
+result. Importing the module has no side effects — nothing is read, printed or
+fitted until `main` is called — and the registry and freeze modules are
+imported inside their commands so `plan` keeps the lighter import surface.
+
+- `build_parser() -> argparse.ArgumentParser`: `plan`, `registry`,
+  `check-freeze PATH [--expect FILE] [--require-real]` and `run-validation`.
+- `main(argv=None) -> int`: dispatch and exit status. `plan` prints the active
+  record's name, digest, readiness, cells, rounds, cross block, inherited cells
+  and the fit budget of all three approved records; `registry` prints the
+  literal tables and `registry_digest()`; `check-freeze` loads a document,
+  builds the approved context (plus `--expect`'s manifests, geometry and
+  masks), prints the check and returns 1 on a contradiction or, with
+  `--require-real`, on a refusal from `require_frozen`. `run-validation` fails
+  closed: `canonical_provider()` raises `ReadinessError` because the canonical
+  folds, panels and histories do not exist in this checkout, so the command
+  prints the blocking reasons and `fits performed: 0` and returns 1. It builds
+  no runner and calls neither `run_plan` nor `run_staged_search`.
+
+### Tests
+
+`tests/shared/test_tuning_protocol.py` (34 tests), `test_tuning_selection.py`
+(18), `test_tuning_search.py` (30), `test_tuning_staged.py` (19),
+`test_tuning_registry.py` (47), `test_tuning_graph.py` (32),
+`test_tuning_providers.py` (20), `test_tuning_benchmarks.py` (48) and
+`test_tuning_freeze.py` (81) — 329 tests.
+The search suite runs the baseline and both de-escalation records through the
+same `run_plan` and requires the fit counts the record implies rather than a
+literal; the staged suite drives `run_staged_search` with a synthetic runner and
+pins the DU-007 sequence — one shared head screen per horizon, A4 and N9
+retained against a cheaper competitor, ten new cross-block fits per cell with
+the two A4 / floor-30 fits reused, and a winner chosen from the union (an
+initial profile can beat every cross-block candidate); the registry suite
+verifies every approved vector and proves a one-field mutation moves the
+digest; the freeze suite covers the round trip, a one-byte tamper, a rehashed
+wrong policy rejected against an external expectation, wrong seed roles,
+missing origins, wrong graph/floor/cell, the test-only artefact and post-freeze
+retuning. None of them fits the real data: the data is the synthetic provider's
+and says so.
 
 ---
 
