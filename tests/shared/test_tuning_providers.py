@@ -65,7 +65,7 @@ class SyntheticProviderTests(unittest.TestCase):
         fold = synthetic.fold(1, 0)
         dropped = fold.train_positions[3]
         partial = replace(
-            inputs, panels={p: v for p, v in inputs.panels.items() if p != dropped}
+            inputs, asof_frames={p: v for p, v in inputs.asof_frames.items() if p != dropped}
         )
         readiness = provider_readiness(partial)
         self.assertEqual(readiness.state, "blocked")
@@ -84,7 +84,7 @@ class SyntheticProviderTests(unittest.TestCase):
         inputs = synthetic.canonical_inputs
         held_out = synthetic.fold(1, 0).test_positions[0]
         partial = replace(
-            inputs, panels={p: v for p, v in inputs.panels.items() if p != held_out}
+            inputs, asof_frames={p: v for p, v in inputs.asof_frames.items() if p != held_out}
         )
         readiness = provider_readiness(partial)
         self.assertEqual(readiness.state, "blocked")

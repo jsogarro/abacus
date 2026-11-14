@@ -88,7 +88,7 @@ CANONICAL_PREREQUISITES: Final[tuple[str, ...]] = (
     "PR #201 canonical quarterly fold path: the validation FoldWindow of each of the 40 quarterly folds",
     "the as-of monthly CPI and component level histories per forecast origin (D-044 vintage selection)",
     "the adopted Arm-1 level representation per node, with its publication dates and DU-001 proxy tags",
-    "the adopted 30-node panel construction (representation, seasonal flags and the per-fold node scaler)",
+    "the adopted 30-node as-of frames and seasonal flags, from which each fold's own node scaler is fitted",
 )
 
 
@@ -143,22 +143,32 @@ class DataProvider(FoldProvider, Protocol):
 class CanonicalInputs:
     """The real data path's inputs, exactly as PR #201 and Arm 1 would supply them.
 
-    ``folds`` is keyed by horizon because the geometry is.  ``panels`` and the
-    two history mappings are keyed by grid position: each origin carries the
-    panel and the levels known *at that origin*, which is what keeps a later
-    vintage out of a raw feature (D-044).  An entry is needed for every origin a
-    fold touches — training **and** test — because the held-out rows
+    ``folds`` is keyed by horizon because the geometry is.  ``asof_frames`` is
+    keyed by grid position and holds the **unscaled** transformed values known at
+    that origin, one column per node and NaN where a month is not observed as of
+    it (D-044): that is what keeps a later vintage out of a raw feature.  An
+    entry is needed for every origin a fold touches — training **and** test —
+    because the held-out rows
     :func:`~abacus_core.model.decomposition.build_joint_test_rows` builds read
     the same as-of inputs.  ``levels`` is the adopted level representation ``r``
     on the whole month grid, used for the labels only.
+
+    **Why frames and not panels.**  D-044 makes the per-node scaler a fitted
+    parameter of the fold: "It is fitted once, on the training rows of the
+    history as known at the fold's first test origin, and applied to every sample
+    in the fold."  A bundle of ready-built :class:`PanelTensor`s carries one
+    scaler for every fold, which is not a fold fit at all; a scaler refitted per
+    origin is the other reading D-044 rejects.  So the bundle carries the raw
+    as-of frames and :class:`RealDataProvider` fits each fold's own scaler.
     """
 
     folds: Mapping[int, tuple[FoldWindow, ...]]
-    panels: Mapping[int, PanelTensor]
+    asof_frames: Mapping[int, pd.DataFrame]
     cpi_histories: Mapping[int, pd.Series[float]]
     component_histories: Mapping[int, Mapping[str, pd.Series[float]]]
     levels: pd.DataFrame
     node_ids: tuple[str, ...]
+    seasonal_nodes: tuple[str, ...]
     target_nodes: tuple[int, ...]
     lag_months: int
     label_known_at: tuple[pd.Timestamp, ...]
@@ -191,6 +201,25 @@ class CanonicalInputs:
             raise ReadinessError("target_nodes must be nonempty and unique")
         if any(not 0 <= node < len(self.node_ids) for node in self.target_nodes):
             raise ReadinessError("target_nodes must index node_ids")
+        unknown_seasonal = sorted(set(self.seasonal_nodes) - set(self.node_ids))
+        if unknown_seasonal:
+            raise ReadinessError(f"seasonal_nodes names unknown nodes {unknown_seasonal}")
+        if not self.asof_frames:
+            raise ReadinessError("canonical inputs carry no as-of frames")
+        for position, frame in self.asof_frames.items():
+            if type(position) is not int or position < 0:
+                raise ReadinessError("as-of frames must be keyed by non-negative grid positions")
+            if not isinstance(frame, pd.DataFrame):
+                raise ReadinessError(f"the as-of frame at position {position} is not a DataFrame")
+            if not isinstance(frame.index, pd.PeriodIndex) or frame.index.freqstr != "M":
+                raise ReadinessError(
+                    f"the as-of frame at position {position} must be indexed by a monthly PeriodIndex"
+                )
+            absent = [node for node in self.node_ids if node not in frame.columns]
+            if absent:
+                raise ReadinessError(
+                    f"the as-of frame at position {position} has no column for nodes {absent}"
+                )
         missing = [node for node in self.node_ids if node not in self.levels.columns]
         if missing:
             raise ReadinessError(f"levels has no column for nodes {missing}")
@@ -237,10 +266,19 @@ class RealDataProvider:
 
     Every method either returns the canonical object or raises; none of them
     falls back to an empty panel, an empty label table or a zero head.
+
+    **One scaler per fold, and only one fold's panels in memory.**  D-044 makes
+    the per-node scaler a fitted parameter of the fold, fitted on the fold's
+    training rows of the history known at its first test origin.  Building every
+    fold's panels up front would either share one scaler across all folds (not a
+    fold fit) or hold 160 (horizon, fold) panel sets at once.  So the panels are
+    built on demand for the fold being fitted and the previous fold's are
+    dropped: at most one fold's panels exist at a time.
     """
 
     def __init__(self, inputs: CanonicalInputs) -> None:
         self._inputs = inputs
+        self._panels_for: tuple[tuple[int, int], dict[int, PanelTensor]] | None = None
 
     @property
     def inputs(self) -> CanonicalInputs:
@@ -310,7 +348,47 @@ class RealDataProvider:
             label_bound=self._inputs.label_bound,
         )
 
-    def _node_presence(self, fold: FoldWindow, horizon: int) -> torch.Tensor:
+    def _fold_panels(self, fold: FoldWindow, horizon: int) -> dict[int, PanelTensor]:
+        """The fold's as-of panels, scaled by a scaler fitted on this fold alone.
+
+        D-044: the per-node scaler is fitted once, on the fold's **training**
+        rows of the history known at the fold's **first test origin**, and
+        applied to every sample in the fold.  A bundle-wide scaler would not be a
+        fold fit; a scaler refitted per origin would scale each training sample
+        differently.  Both are the readings D-044 rejects.
+
+        The cache holds one fold.  Requesting another fold replaces it, so peak
+        memory is one fold's panels rather than the whole validation period's.
+        """
+        key = (horizon, fold.fold_id)
+        cached = self._panels_for
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        positions = sorted({*fold.train_positions, *fold.test_positions})
+        first_test = fold.test_positions[0]
+        anchor = self._inputs.asof_frames.get(first_test)
+        if anchor is None:
+            raise ReadinessError(
+                f"fold {fold.fold_id} h={horizon}: no as-of frame at the first test origin "
+                f"{first_test}, so the fold's node scaler cannot be fitted"
+            )
+        scaler = fit_node_scaler(anchor, self._inputs.node_ids, fold.train_positions)
+        panels: dict[int, PanelTensor] = {}
+        for position in positions:
+            asof = self._inputs.asof_frames.get(position)
+            if asof is None:
+                raise ReadinessError(
+                    f"fold {fold.fold_id} h={horizon}: no as-of frame at position {position}"
+                )
+            panels[position] = build_panel_tensor(
+                asof, self._inputs.node_ids, self._inputs.seasonal_nodes, scaler
+            )
+        self._panels_for = (key, panels)
+        return panels
+
+    def _node_presence(
+        self, fold: FoldWindow, horizon: int, panels: Mapping[int, PanelTensor]
+    ) -> torch.Tensor:
         """D-052 presence on the fold's month grid: observed at or before the origin step.
 
         The encoder's flag is the origin step of ``node_present_by_step`` over the
@@ -321,14 +399,15 @@ class RealDataProvider:
         observed earlier in the window but not at the origin.
 
         Each origin reads its own as-of panel, so presence cannot leak a later
-        vintage any more than the panel can.
+        vintage any more than the panel can.  The flag is scaler-independent, so
+        the fold's own scaler changes nothing here.
         """
         months = len(fold.month_ends)
         nodes = len(self._inputs.node_ids)
         lookback = receptive_field(KERNEL_SIZE, dilations_for_horizon(horizon))
         present = torch.zeros((months, nodes), dtype=torch.bool)
         for position in sorted({*fold.train_positions, *fold.test_positions}):
-            panel = self._inputs.panels.get(position)
+            panel = panels.get(position)
             if panel is None:
                 raise ReadinessError(
                     f"fold {fold.fold_id}: no as-of panel at position {position}, so D-052 "
@@ -358,19 +437,19 @@ class RealDataProvider:
                 f"no graph for horizon {steps} fold {fold_id}: "
                 "the df-floor graph of that fold has not been built"
             )
-        absent = [position for position in fold.train_positions if position not in self._inputs.panels]
+        absent = [position for position in fold.train_positions if position not in self._inputs.asof_frames]
         if absent:
             raise ReadinessError(
-                f"fold {fold_id} h={steps}: no as-of panel for training positions {absent}"
+                f"fold {fold_id} h={steps}: no as-of frame for training positions {absent}"
             )
-        no_test_panel = [
+        no_test_frame = [
             position for position in fold.test_positions
-            if position not in self._inputs.panels
+            if position not in self._inputs.asof_frames
         ]
-        if no_test_panel:
+        if no_test_frame:
             raise ReadinessError(
-                f"fold {fold_id} h={steps}: no as-of panel for test positions "
-                f"{no_test_panel}; the held-out origins cannot be scored without one"
+                f"fold {fold_id} h={steps}: no as-of frame for test positions "
+                f"{no_test_frame}; the held-out origins cannot be scored without one"
             )
         no_test_history = [
             position for position in fold.test_positions
@@ -400,11 +479,12 @@ class RealDataProvider:
                 f"{list(fold.test_positions)}; the fold cannot be scored and a fabricated "
                 "scoring column is refused"
             )
+        panels = self._fold_panels(fold, steps)
         return FoldInputs(
             fold=fold,
             horizon=steps,
             lag_months=self._inputs.lag_months,
-            panels=self._inputs.panels,
+            panels=panels,
             cpi_histories=self._inputs.cpi_histories,
             component_histories=self._inputs.component_histories,
             labels=tuple(float(value) for value in cpi),
@@ -412,7 +492,7 @@ class RealDataProvider:
             label_known_at=self._inputs.label_known_at,
             targets=table.labels,
             fit_mask=table.fit_mask,
-            node_present=self._node_presence(fold, steps),
+            node_present=self._node_presence(fold, steps, panels),
             target_nodes=self._inputs.target_nodes,
             graph=graph,
         )
@@ -442,17 +522,17 @@ def provider_readiness(inputs: CanonicalInputs | None) -> Readiness:
         for fold in folds:
             if (horizon, fold.fold_id) not in inputs.graphs:
                 reasons.append(f"h={horizon} fold {fold.fold_id} has no df-floor graph")
-            absent = [position for position in fold.train_positions if position not in inputs.panels]
+            absent = [position for position in fold.train_positions if position not in inputs.asof_frames]
             if absent:
                 reasons.append(
-                    f"h={horizon} fold {fold.fold_id} has no as-of panel at positions {absent}"
+                    f"h={horizon} fold {fold.fold_id} has no as-of frame at positions {absent}"
                 )
             absent_test = [
-                position for position in fold.test_positions if position not in inputs.panels
+                position for position in fold.test_positions if position not in inputs.asof_frames
             ]
             if absent_test:
                 reasons.append(
-                    f"h={horizon} fold {fold.fold_id} has no as-of panel at test positions "
+                    f"h={horizon} fold {fold.fold_id} has no as-of frame at test positions "
                     f"{absent_test}"
                 )
             absent_history = [
@@ -560,19 +640,21 @@ class SyntheticProvider:
         representation = levels.copy()
         for node in SYNTHETIC_LOG_NODES & set(levels.columns):
             representation[node] = np.log(levels[node])
-        scaler = fit_node_scaler(levels, SYNTHETIC_NODES, tuple(range(train_months)))
-        panels = {}
+        # Unscaled as-of frames, one per grid position: the fold's own scaler is
+        # fitted by ``RealDataProvider`` from the frame at its first test origin,
+        # so the synthetic path exercises the same D-044 arithmetic as the real one.
+        asof_frames = {}
         for position in range(periods):
             asof = levels.copy()
             asof.loc[months[position] + 1:] = np.nan
-            panels[position] = build_panel_tensor(asof, SYNTHETIC_NODES, seasonal_nodes, scaler)
+            asof_frames[position] = asof
         self._horizons = tuple(horizons)
         self._node_ids = SYNTHETIC_NODES
         self._target_nodes = tuple(range(len(SYNTHETIC_NODES)))
         proxied = tuple(proxy_nodes)
         self._inputs = CanonicalInputs(
             folds=folds,
-            panels=panels,
+            asof_frames=asof_frames,
             cpi_histories={
                 position: levels["CPIAUCNS"].loc[: months[position]]
                 for position in range(periods)
@@ -585,6 +667,7 @@ class SyntheticProvider:
             },
             levels=representation,
             node_ids=SYNTHETIC_NODES,
+            seasonal_nodes=tuple(seasonal_nodes),
             target_nodes=self._target_nodes,
             lag_months=1,
             label_known_at=tuple(
