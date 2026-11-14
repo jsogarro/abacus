@@ -2499,7 +2499,8 @@ file, cannot materialize, calls no network, and imports only `numpy`, `pandas`,
   `label_published_after_fold_start`,
   `after_last_label_eligible_origin`); the `FoldWindow` is never modified.
   `ArDesign.matrix`, `.labels`, `.positions`, `.exclusion_reasons()` and
-  `.summary()` expose the result. Each row is an `ArDesignRow` (`position`,
+  `.summary()` expose the result, and `ArDesign.lag_months` records the lag its rows
+  were built with. Each row is an `ArDesignRow` (`position`,
   `origin`, `anchor`, `features`, `label`); each exclusion is an
   `ArExclusion` (`position`, `month`, `reason`, `detail`).
 - `class ArHead(nn.Module)` / `fit_ar_head(design, *, device=None) ->
@@ -2571,11 +2572,14 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
   intersects an `ArDesign` with the spread rows the same origins can supply.
   A position with no component history, an incomplete window, or a component
   anchor differing from that row's AR anchor is dropped and recorded on
-  `JointDesign.exclusions`. The AR design is read, never modified;
+  `JointDesign.exclusions`. It raises when `lag_months` differs from
+  `ar_design.lag_months`. The AR design is read, never modified;
   `ar_rows_dropped` is what the second head costs the fit. Each row is a
   `JointDesignRow` (`position`, `origin`, `anchor`, `ar_features`,
   `spread_features`, `label`); each exclusion is a `SpreadExclusion`
   (`position`, `month`, `reason`, `detail`), mirroring `ar_skip`'s pair.
+  `JointDesign.lag_months` is the lag both history builders used, and the
+  one `build_joint_test_rows` reads.
 - `fit_joint_heads(design, *, target_mean, device=None)` returns an
   `ArHead`, a `DecompHead` and a `JointFitReport`. One float64 least squares
   on `[1 | AR columns | spread columns]` fits `y − target_mean`, and the
@@ -2599,12 +2603,15 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
   the same rows. It raises if the design's labels are not target column 0, or
   if the mask would drop a joint row.
 - `build_joint_test_rows(design, cpi_histories, component_histories, *, fold,
-  labels, lag_months) -> JointTestRows` builds both heads' rows for every test
-  origin, with the AR terms `design` was built with. `JointTestRows` holds
+  labels, lag_months=None) -> JointTestRows` builds both heads' rows for every test origin, with
+  the AR terms and lag `design` was built with. `lag_months` is optional and only
+  checked: a value differing from `design.lag_months` raises. `JointTestRows` holds
   `positions`, `ar_matrix`, `spread_matrix` and `exclusions`. A gap raises at an
   origin with a finite label, and is recorded as a `SpreadExclusion` where
-  there is no label either (D-056, DU-004, D-072); differing anchors or an
-  absent history always raise. Forecast one value per entry of `positions`.
+  there is no label either (D-056, DU-004, D-072); differing anchors raise when both
+  feature builders succeed; an absent history or a design with rows outside
+  `fold.train_positions` always raises.
+  Forecast one value per entry of `positions`.
 - `class DecompHead(nn.Module)`: `nn.Linear(2, 1, bias=False)`. The AR head
   owns the single intercept, and `model.training.param_groups` classifies a
   parameter as a bias by name, so a head with no `bias` parameter decays
@@ -2765,7 +2772,7 @@ from another (spec 2.5).
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (22), `test_model_training.py` (19), `test_model_run_specs.py` (23),
-`test_model_ar_skip.py` (81), `test_model_decomposition.py` (98),
+`test_model_ar_skip.py` (81), `test_model_decomposition.py` (108),
 `test_model_aux_labels.py` (27), `test_model_fold_fit.py` (21) and
 `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
