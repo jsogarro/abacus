@@ -36,7 +36,7 @@ from abacus_core.model.fold_fit import (
     fit_one_fold,
     lookback_windows,
 )
-from abacus_core.model.tensors import PanelTensor
+from abacus_core.model.tensors import OBSERVED, PanelTensor
 from abacus_core.tuning.providers import RealDataProvider, SyntheticProvider
 from abacus_core.tuning.registry import (
     CPI_ONLY_LOSS_WEIGHT,
@@ -229,15 +229,15 @@ class NodeAbsenceTests(unittest.TestCase):
     ABSENT_NODE = 1        # CPILFENS, an auxiliary target and panel node
 
     def bundle_without(self, node_index: int):
-        """The synthetic bundle with one node's features and observed flags zeroed."""
+        """The synthetic bundle with one node unobserved in every as-of frame."""
         synthetic = provider()
         canonical = synthetic.canonical_inputs
-        panels = {}
-        for position, panel in canonical.panels.items():
-            features = panel.features.clone()
-            features[:, node_index, :] = 0.0     # value, observed and calendar terms
-            panels[position] = PanelTensor(features, panel.months, panel.node_ids)
-        return RealDataProvider(replace(canonical, panels=panels)).fold_inputs(1, 0)
+        node = synthetic.node_ids[node_index]
+        frames = {
+            position: frame.assign(**{node: np.nan})
+            for position, frame in canonical.asof_frames.items()
+        }
+        return RealDataProvider(replace(canonical, asof_frames=frames)).fold_inputs(1, 0)
 
     def test_an_absent_node_contributes_no_training_label(self):
         present = provider().fold_inputs(1, 0)
@@ -278,29 +278,24 @@ class NodeAbsenceTests(unittest.TestCase):
         lookback = 31                                  # h = 1 receptive field
         position = inputs.fold.train_positions[-1]
 
-        panels = dict(inputs.panels)
-        panel = panels[position]
-        features = panel.features.clone()
-        origin_month = position
-        # Node observed earlier in the window, absent at the origin month only.
-        features[origin_month, self.ABSENT_NODE, :] = 0.0
-        self.assertTrue(bool(features[origin_month - 1, self.ABSENT_NODE, 3]))
-        panels[position] = PanelTensor(features, panel.months, panel.node_ids)
+        synthetic = provider()
+        node = synthetic.node_ids[self.ABSENT_NODE]
+        frames = dict(synthetic.canonical_inputs.asof_frames)
+        frame = frames[position].copy()
+        frame.loc[frame.index[position], node] = np.nan     # absent at the origin month only
+        frames[position] = frame
 
-        changed = replace(inputs, panels=panels)
-        window = lookback_windows(panels, [position], lookback)[0]
-        window_present = bool(window[:, self.ABSENT_NODE, 3].any())
-        origin_month_observed = bool(features[origin_month, self.ABSENT_NODE, 3])
-        self.assertTrue(window_present)
-        self.assertFalse(origin_month_observed)
-
-        provider_with_panels = RealDataProvider(
-            replace(provider().canonical_inputs, panels=panels)
+        provider_with_frames = RealDataProvider(
+            replace(synthetic.canonical_inputs, asof_frames=frames)
         )
-        present = provider_with_panels.fold_inputs(1, 0)
+        present = provider_with_frames.fold_inputs(1, 0)
         self.assertTrue(bool(present.node_present[position, self.ABSENT_NODE]))
 
-        result = fit_one_fold(changed, head=HEAD, neural=NEURAL, lam=0.2, seed=0)
+        panel = present.panels[position]
+        self.assertFalse(bool(panel.features[position, self.ABSENT_NODE, OBSERVED]))
+        self.assertTrue(bool(panel.features[position - 1, self.ABSENT_NODE, OBSERVED]))
+
+        result = fit_one_fold(present, head=HEAD, neural=NEURAL, lam=0.2, seed=0)
         self.assertGreater(int(result.train_mask[:, self.ABSENT_NODE].sum()), 0)
 
 

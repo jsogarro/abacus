@@ -74,9 +74,10 @@ from torch import Tensor
 
 from ..seeding import seed_everything
 from ..timing import FoldWindow
-from .ar_skip import AR_HORIZONS, ArDesign, build_ar_design
+from .ar_skip import AR_HORIZONS, ArDesign, ArHead, build_ar_design
 from .decomposition import (
     COMPONENT_NODES,
+    DecompHead,
     JointDesign,
     build_joint_design,
     build_joint_test_rows,
@@ -104,7 +105,10 @@ __all__ = (
     "HeadSpec",
     "NeuralSpec",
     "FitResult",
+    "HeadScreen",
     "lookback_windows",
+    "linear_prediction",
+    "screen_head",
     "fit_one_fold",
 )
 
@@ -504,9 +508,6 @@ def fit_one_fold(
         panel = inputs.panels[position]
         _grid(panel, inputs.fold)
 
-    seed_everything(seed)
-    torch.manual_seed(seed)
-
     rows = list(design.positions)
     # D-052: a label counts only where it exists AND its node is present at the
     # origin, so a node absent from the panel contributes no training label.  The
@@ -516,6 +517,14 @@ def fit_one_fold(
         inputs.fit_mask[rows], inputs.node_present[rows], inputs.target_nodes
     )
     ar_head, decomp_head, report, scale = fit_fold_heads(design, inputs.targets, train_mask)
+
+    # Seeded *after* the OLS heads, so the encoder is built from the same RNG
+    # state ``walkforward.fit_one`` uses (seed -> build_model -> make_head).
+    # The heads are OLS-initialised, so their own draw never enters a forecast;
+    # seeding before them would offset the encoder's stream and break the
+    # bit-identity the #202 parity test asserts.
+    seed_everything(seed)
+    torch.manual_seed(seed)
 
     lookback = receptive_field(KERNEL_SIZE, dilations_for_horizon(horizon))
     x = lookback_windows(inputs.panels, rows, lookback)
@@ -612,4 +621,119 @@ def fit_one_fold(
         spread_exclusions=MappingProxyType(design.exclusion_reasons()),
         rank=report.rank,
         rank_deficient=report.rank_deficient,
+    )
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class HeadScreen:
+    """One head profile's deterministic screen, the decoder held identically at zero.
+
+    ``predictions``, ``labels`` and ``mask`` are aligned to ``positions``, the
+    fold's held-out origins whose rows could be built.  The screen is a screening
+    measurement, not a pipeline configuration: no neural fit runs and no seed is
+    drawn, so it costs no fold fit and is reproducible from the fold and the head
+    alone (spec A.7.1).
+    """
+
+    head: HeadSpec
+    positions: tuple[int, ...]
+    predictions: NDArray[np.float64]
+    labels: NDArray[np.float64]
+    mask: NDArray[np.bool_]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.head, HeadSpec):
+            raise FoldFitError("a head screen names a HeadSpec")
+        shapes = {self.predictions.shape, self.labels.shape, self.mask.shape}
+        if shapes != {(len(self.positions),)}:
+            raise FoldFitError("head screen arrays must be one-dimensional and origin-aligned")
+        if self.mask.dtype != np.bool_:
+            raise FoldFitError("a head screen mask must be boolean")
+
+
+def linear_prediction(
+    scale: TargetScale,
+    ar_head: ArHead,
+    decomp_head: DecompHead,
+    ar_features: Tensor,
+    spread_features: Tensor,
+) -> NDArray[np.float64]:
+    """The decoder-zero forecast in label units: ``target_mean + the two heads``.
+
+    This is the one definition of the A.7.1 screen's value, and the expression
+    :meth:`~abacus_core.model.decoder.STGNN.forward` reduces to when it is called
+    with ``decoder_zero=True``.  Holding both on this function is what makes the
+    contract checkable instead of a docstring: the model's zero-decoder branch and
+    the screen cannot drift apart without a test failing.
+    """
+    with torch.no_grad():
+        terms = linear_terms(ar_head, decomp_head, ar_features, spread_features)
+        values = scale.mean[0] + terms
+    return values.detach().to(torch.float64).numpy().copy()
+
+
+def screen_head(inputs: FoldInputs, head: HeadSpec) -> HeadScreen:
+    """Screen one A.7.1 head profile with the decoder held identically at zero.
+
+    The screen fits the joint OLS heads on the fold's training rows — the same
+    membership ``fit_one_fold`` uses — builds the held-out rows with the design's
+    own AR columns, and evaluates :func:`linear_prediction` on them.  Nothing is
+    trained and no seed is drawn, so the screen is deterministic given the fold
+    and the head profile, which is what lets one screen serve both supervision
+    arms of a horizon.
+
+    A fold with no usable training row or no buildable held-out row raises: an
+    empty screen would otherwise be pooled as a complete candidate at zero cost.
+    """
+    if not isinstance(head, HeadSpec):
+        raise FoldFitError("a head screen takes a HeadSpec")
+    horizon = inputs.horizon
+    _ar_design, design = _design(inputs, head)
+    if not design.rows:
+        raise FoldFitError(
+            f"fold {inputs.fold.fold_id} h={horizon}: no joint design row to screen"
+        )
+    for position in design.positions:
+        panel = inputs.panels.get(position)
+        if panel is None:
+            raise FoldFitError(f"position {position} has no as-of panel")
+        _grid(panel, inputs.fold)
+
+    test_rows = build_joint_test_rows(
+        design,
+        inputs.cpi_histories,
+        inputs.component_histories,
+        fold=inputs.fold,
+        labels=inputs.scoring_labels,
+        lag_months=inputs.lag_months,
+    )
+    if not test_rows.positions:
+        raise FoldFitError(
+            f"fold {inputs.fold.fold_id} h={horizon}: no held-out test row to screen"
+        )
+    for position in test_rows.positions:
+        _grid(inputs.panels[position], inputs.fold)
+
+    rows = list(design.positions)
+    train_mask = inputs.fit_mask.clone()
+    train_mask[rows] = label_mask(
+        inputs.fit_mask[rows], inputs.node_present[rows], inputs.target_nodes
+    )
+    ar_head, decomp_head, _report, scale = fit_fold_heads(design, inputs.targets, train_mask)
+    predictions = linear_prediction(
+        scale,
+        ar_head,
+        decomp_head,
+        torch.from_numpy(test_rows.ar_matrix).to(torch.float32),
+        torch.from_numpy(test_rows.spread_matrix).to(torch.float32),
+    )
+    labels = np.array(
+        [inputs.scoring_labels[position] for position in test_rows.positions], dtype=np.float64
+    )
+    return HeadScreen(
+        head=head,
+        positions=test_rows.positions,
+        predictions=predictions,
+        labels=labels,
+        mask=np.isfinite(labels),
     )
