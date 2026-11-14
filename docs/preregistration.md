@@ -1010,7 +1010,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | :---- | :---- | :---- |
 | PR-14.1 | Mandatory at every horizon: matched-horizon RW · Atkeson–Ohanian · seasonal naive · gasoline–oil bridge · SARIMA · XGBoost (V1+) | [LOCKED] |
 | PR-14.2 | AO and the matched-horizon RW are distinct at h = 1, 3, 6; coincide only at h = 12. Both reported at every horizon | [LOCKED] |
-| PR-14.3 | XGBoost built before V2 work begins, one feature pool: the full 30-node lagged candidate pool. Same OOS folds, horizons, and inference protocol. The previously specified information-matched configuration is dropped: it handicaps XGBoost with an acknowledged-underpowered screen's blind spots, and Arm 5 already answers the graph-specific question more cleanly (A-13). XGBoost (13 profiles), the bridge regression (6 profiles) and SARIMA (4 order rules) are tuned per horizon on validation folds only, from the candidates fixed in the DU-007 registry (PR-11.1) | [LOCKED - Amendment 4] |
+| PR-14.3 | XGBoost built before V2 work begins, one feature pool: the full 30-node lagged candidate pool. Same OOS folds, horizons, and inference protocol. The previously specified information-matched configuration is dropped: it handicaps XGBoost with an acknowledged-underpowered screen's blind spots, and Arm 5 already answers the graph-specific question more cleanly (A-13). XGBoost (13 profiles), the bridge regression (6 profiles) and SARIMA (4 order rules) are tuned per horizon on validation folds only, from the candidates fixed in the DU-007 registry (PR-11.1). Selection is per benchmark per horizon on validation folds 0 to 39 under the PR-3.14 trim: minimum pooled MSE on the common scored-origin mask, deterministic ties, an incomplete candidate ineligible. The twelve selections are frozen, each with a digest, before the benchmark out-of-sample pass, and the frozen configurations are refitted on test folds 40 to 103; validation and test are reported in separate tables and never pooled. A SARIMA rule whose fitting ladder fails on a fold uses the labelled S1 fallback [PENDING: the tie order, the scope of the common mask, fallback eligibility and the decision row, as Amendment 4 item 6 lists them] | [LOCKED - Amendment 4] |
 | PR-14.4 | UC-SV recommended, not mandatory, built late if time allows. If a resourcing conflict arises, XGBoost takes priority | [LOCKED] |
 | PR-14.5 | All benchmarks receive the identical information set, folds, vintages, and target object | [LOCKED] |
 
@@ -1569,15 +1569,14 @@ call. Item 10 re-times V-7 to follow D-046.
 
 **No test-period result existed at the time of this amendment, with one disclosed exception:** the decomposition-head comparison of 27 October, which read 2000-2010 and is withdrawn under #198; it bears on none of these items. Item 12's measurements are of the random-walk benchmark on validation folds only, 2000 to 2009, and score no test origin.
 
-**Amendment 4 · 2026-11-12 · decided by Heera Mathew, item 10 by the team [PENDING: team confirmation of DU-008] · recorded in [PENDING: the number of the pull request that carries this amendment, which merges after #213]**
+**Amendment 4 · 2026-11-12 · decided by Heera Mathew, item 10 by the team [PENDING: team confirmation of DU-008] · recorded in pull request #218**
 
 Three groups. Items 1 to 7 register the hyperparameter search that DU-007
 approves, as PR-3.13 and PR-18.5 require. Items 8 to 10 record the measured fit
-rate and the device rule. Item 11 folds in four errata. [PENDING: #213 is
-unmerged. DU-007, `src/abacus_core/tuning/`,
-`src/abacus_core/model/aux_labels.py` and both digests are cited at its head
-`f1d6695`, here and in the rows this amendment edits, and are final when it
-merges.]
+rate and the device rule. Item 11 folds in four errata. DU-007,
+`src/abacus_core/tuning/`, `src/abacus_core/model/aux_labels.py` and both
+digests are cited at `c5975a1`, the commit that merged #213 to main on
+2026-11-14, here and in the rows this amendment edits.
 
 1. **PR-11.1 and A-10: the tuned settings and the search.** A-10 and PR-11.1
    name λ and hidden width. PR-3.13 has each phase's owner record the
@@ -1682,11 +1681,9 @@ merges.]
 
 6. **PR-14.3 and A-13: benchmark tuning.** The bridge regression, SARIMA and
    XGBoost are tuned per horizon on validation folds only, from candidates in
-   the registry of item 1 under the same digest. Selection is per horizon:
-   the candidate with the minimum pooled MSE over the same validation origins
-   as the model wins, exact ties go to the lowest candidate ID, and an
-   incomplete candidate is ineligible. [PENDING: Heera to confirm; no decision
-   row states it yet.] Bridge, six profiles as (CPI AR lag set, market lags):
+   the registry of item 1 under the same digest. The selection rule, the
+   period split and the SARIMA fitting ladder follow the candidate lists.
+   Bridge, six profiles as (CPI AR lag set, market lags):
    B1 ({0}, 1); B2 ({0}, 3); B3 ({0, 1, 2}, 1); B4
    ({0, 1, 2}, 3); B5 ({0, 1, 2, 3, 4, 5}, 1); B6 ({0, 1, 2, 3, 4, 5}, 3).
    SARIMA, four order rules: S1 (0,1,1)(0,1,1)[12]; S2 (1,1,1)(0,1,1)[12], the
@@ -1699,6 +1696,38 @@ merges.]
    (0.1, 100, 2, 1, 6); X8 (0.1, 300, 2, 5, 3); X9 (0.1, 1000, 2, 1, 3); X10
    (0.1, 100, 4, 5, 3); X11 (0.1, 300, 4, 1, 6); X12 (0.1, 1000, 4, 5, 6); X13
    (0.3, 500, 6, 1, 6), the source default kept for comparison.
+
+   Selection, the split and the record are as Heera Mathew set them out in
+   his review of pull request #217 on 2026-11-11, quoted here. [PENDING: no
+   decision row carries them yet; the review asks #217 to add one.]
+   Selection: "folds 0–39 with the PR-3.14 trim, per benchmark per horizon,
+   minimum pooled MSE on the common scored-origin mask, deterministic ties,
+   incomplete candidates ineligible, full trace. Twelve selections (3 × 4)."
+   [PENDING: Heera to confirm that a tie goes to the lowest candidate ID, as
+   in item 1, and whether the mask is common to one benchmark's candidates or
+   to every model.] Freeze: "one config per benchmark per horizon, with a
+   digest and a guard that rejects deviation." Out of sample: "the frozen
+   configs refit on folds 40–103." The validation tuning runs before the
+   benchmark out-of-sample pass, and no tuning path may read a fold id of 40
+   or above: "'Identical folds' in A-13 fixes geometry, not period. The split
+   must be explicit and asserted." Validation and test metrics are reported
+   in two tables and "Never pooled." The record keeps, per the review,
+   "candidate losses, predictions, masks and selection trace". [PENDING: the
+   review leaves open which task writes that record, 6a.2.5, which it
+   recommends, or 6a.2.4.]
+
+   SARIMA fitting. Every order is fitted by one fixed ladder, L-BFGS, then
+   Nelder-Mead, then Powell, and every attempt is logged. S4 takes the lowest
+   finite AICc on the fold's training data, exact ties to the lowest order
+   tuple (p, d, q, P, D, Q, s), and never retries a failed order with another.
+   A fixed rule whose ladder fails on a fold, or an S4 search that leaves no
+   admissible order, uses S1 fitted on that fold, and the substitution is
+   labelled (`SARIMA_FALLBACK_RULE` in `registry.py`; `fallback=True` in
+   `src/abacus_core/tuning/benchmarks.py`). If S1 fails as well, the fit is a
+   failure and nothing replaces it. The review names the same policy: "the
+   L-BFGS → Nelder–Mead → Powell ladder, airline fallback and attempt log".
+   [PENDING: Heera to confirm whether a candidate scored through the fallback
+   on some fold stays eligible, given "incomplete candidates ineligible".]
 
    PR-14.3's "one configuration" meant one feature pool, set against the
    dropped information-matched configuration. That stands: every XGBoost
@@ -1753,7 +1782,8 @@ merges.]
     different random streams and sum floats in a different order. The CPU path
     stays for CI and local tests. DU-008 records a tolerance that was set
     before the first GPU run and dropped after that run missed it; no bound is
-    fitted to the result.
+    fitted to the result. [PENDING: Heera to confirm whether the CUDA-only
+    rule covers validation, since `fit_one_fold` is CPU-only.]
 
 11. **A-9, A-6, the stretch table and V-5: four errata.** Found by the
     Amendment 3 documentation sweep (`docs/sweeps/amendment3-doc-sweep.md`,
@@ -1767,4 +1797,4 @@ merges.]
     both return HTTP 400 and are dropped under A-8. (d) V-5's
     `GOLDAMGBD228NLBM` availability check is discharged by (c).
 
-**No ST-GNN test-period forecast error existed at the time of this amendment; benchmark test-period error did, and is disclosed.** As dated facts. The candidate registry was fixed on the #213 branch on 2026-11-06 (`a2b47d9`) and is unchanged at `f1d6695` [PENDING: restate against the commit on main once #213 merges]. No ST-GNN forecast error on a test origin has been computed: none is held in any file on main or on the open branches of #202, #203, #213, #215 and #217. Timing runs fitted the test folds, D-079 on CPU and four GPU runs on 8 and 9 November 2026 (D-084 [PENDING: #215 unmerged]), and wrote forecasts with no labels attached. For the benchmarks, the SARIMA and XGBoost pooled-error code has been on main since 2026-11-02 and D-070's count dates from 2026-11-01, both before the search proposal, recorded in DU-007 as approved 2026-11-04, and four executed notebooks carrying pooled benchmark MAE were tracked on the #215 branch from 2026-11-09 until [PENDING: removal commit and date; still tracked at `28807c1`]. This is disclosed as a limitation of the benchmark tuning in item 6. D-069's withdrawn run stands as Amendment 3 disclosed it.
+**No ST-GNN test-period forecast error existed at the time of this amendment; benchmark test-period error did, and is disclosed.** As dated facts. The candidate registry was fixed on the #213 branch on 2026-11-06 (`a2b47d9`) and reached main byte-identical in `c5975a1` on 2026-11-14. No ST-GNN forecast error on a test origin has been computed: none is held in any file on main at `c5975a1` or on the open branches of #202, #203, #215 and #217. Timing runs fitted the test folds, D-079 on CPU and four GPU runs on 8 and 9 November 2026 (D-084 [PENDING: #215 unmerged]), and wrote forecasts with no labels attached. For the benchmarks, the SARIMA and XGBoost pooled-error code has been on main since 2026-11-02 and D-070's count dates from 2026-11-01, both before the search proposal, recorded in DU-007 as approved 2026-11-04, and four executed notebooks carrying pooled benchmark MAE were tracked on the #215 branch from 2026-11-09 until [PENDING: removal commit and date; still tracked at `28807c1`]. This is disclosed as a limitation of the benchmark tuning in item 6. D-069's withdrawn run stands as Amendment 3 disclosed it.
