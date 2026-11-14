@@ -233,11 +233,13 @@ def _run_check_freeze_command(path: str, expect_path: str | None, require_real: 
 
 
 def _run_validation_command() -> int:
-    """Refuse the staged validation run: its prerequisites do not exist here.
+    """Refuse the staged validation run until a canonical bundle is supplied.
 
-    ``RealDataProvider`` raises ``ReadinessError`` for the canonical folds, panels
-    and histories, so this command fails closed.  It never builds a runner, never
-    calls ``run_staged_search`` and never substitutes a stand-in result.
+    ``canonical_provider()`` raises ``ReadinessError`` because nothing in this
+    checkout produces the bundle, so the command fails closed.  The staged runner
+    (:class:`~abacus_core.tuning.runner.ProviderStagedRunner`) is implemented and
+    is what will run once the bundle exists; this command still never substitutes
+    a stand-in result and never fits anything.
     """
     from .providers import ReadinessError, canonical_provider, provider_readiness
 
@@ -247,7 +249,10 @@ def _run_validation_command() -> int:
     except ReadinessError as error:
         refusal = str(error)
     else:
-        refusal = "the staged fold fitter is not implemented in this stage"
+        refusal = (
+            "a canonical bundle is available, but this command has no bundle path to load "
+            "it from; the staged runner is implemented and awaits that loader"
+        )
     print("run-validation: refused")
     print(f"readiness: {readiness.state}")
     for reason in readiness.reasons:

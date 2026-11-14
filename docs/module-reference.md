@@ -2319,7 +2319,7 @@ neither.
   (PR-10.6). Under Arm 5 `attention` and `embeddings` are empty tuples.
 - `class STGNN(nn.Module)`: `STGNN(encoder, rgat, decoder, target_nodes,
   scale, *, zero_graph=False)`. `forward(x, edge_index, edge_type,
-  linear_terms=None) -> ModelOutput` runs the encoder, the R-GAT on the
+  linear_terms=None, *, decoder_zero=False) -> ModelOutput` runs the encoder, the R-GAT on the
   per-step presence from `x[..., OBSERVED]`, the `[h⁰ ‖ h²]` concat at the
   origin step and g, then predicts target k as `μ_k + s_k·g` at node
   `target_nodes[k]`. Target 0 must be CPI and also adds `linear_terms`
@@ -2328,7 +2328,11 @@ neither.
   OLS fit with an intercept (D-061). That joint design is the AR columns with
   the two Energy-minus-Core and Food-minus-Core spread columns, DU-006
   reparameterising A-4's component forecasts. `zero_graph=True` is Arm 5: h² is
-  zero for every node and the R-GAT is skipped. It raises `ValueError` for empty,
+  zero for every node and the R-GAT is skipped. `decoder_zero=True` holds g
+  identically at zero, so the forecast is exactly `μ + linear_terms` — the joint
+  OLS start — and `ModelOutput.g` is zeros; that is the A.7.1 head screen's
+  mode, and `model.fold_fit.linear_prediction` computes the same value without
+  a model. It raises `ValueError` for empty,
   repeated or negative `target_nodes`, a target node outside the panel, a
   `scale` of the wrong length, or `linear_terms` that are not `[batch]`.
 
@@ -2728,7 +2732,11 @@ from another (spec 2.5).
   past an origin.
 - `fit_one_fold(inputs, *, head, neural, lam, seed) -> FitResult`: the joint
   OLS start, both heads, the encoder, the R-GAT and the decoder, then
-  `fit_fixed_epochs`. `FitResult` carries the held-out side — `test_positions`,
+  `fit_fixed_epochs`. The torch RNG is seeded **after** `fit_fold_heads` and
+  immediately before the model is built, so the encoder is constructed from the
+  same RNG state `model.walkforward.fit_one` uses; the heads are OLS-initialised,
+  so their own draw never enters a forecast. `FitResult` carries the held-out
+  side — `test_positions`,
   `test_origins`, `test_predictions` (the only scorable array),
   `test_step_zero_predictions`, `test_labels` and `test_exclusions` — and the
   training side as `train_positions`, `train_origins`, `train_predictions`,
@@ -2737,6 +2745,19 @@ from another (spec 2.5).
   compare with an independently computed least squares. It also carries
   `target_scale`, `losses`, `ar_rows`, `joint_rows`, the two exclusion maps,
   `rank` and `rank_deficient`.
+- `class HeadScreen(head, positions, predictions, labels, mask)`: one head
+  profile's deterministic screen, origin-aligned like `FitResult`'s held-out
+  arrays.
+- `linear_prediction(scale, ar_head, decomp_head, ar_features,
+  spread_features) -> NDArray`: the decoder-zero forecast in label units,
+  `target_mean + the two heads`. This is the single definition of the A.7.1
+  screen's value and the expression `STGNN.forward(..., decoder_zero=True)`
+  reduces to; a test asserts the two are bitwise equal.
+- `screen_head(inputs, head) -> HeadScreen`: fits the joint OLS heads on the
+  fold's training rows, builds the held-out rows with the design's own AR
+  columns and evaluates `linear_prediction` on them. No neural fit runs and no
+  seed is drawn, so one screen serves both supervision arms of a horizon. It
+  raises rather than returning an empty screen.
 - `class FoldFitError(ValueError)`.
 
 ### Tests
@@ -3129,23 +3150,34 @@ owns the step from "the canonical as-of histories and folds" to that bundle.
   contract. A fold's purge is exactly `h` months and its embargo at least
   `max(3, h − 1)`, so the geometry is horizon-specific.
 - `class CanonicalInputs`: the real data path's inputs exactly as PR #201 and
-  Arm 1 would supply them — folds per horizon, per-origin panels and
-  histories, the representation `levels`, the node order, the target
+  Arm 1 would supply them — folds per horizon, **unscaled as-of frames** per
+  origin and the histories, the representation `levels`, the node order,
+  `seasonal_nodes`, the target
   positions, `lag_months`, `label_known_at`, per-`(horizon, fold)` graphs,
   `label_bound`, `endpoint_known_at`, `proxy_nodes` and DU-001's proxy
   metadata (`proxy_first_vintage` and `proxy_oldest_levels`). A proxy node
-  without both is refused here, before any label table is built. The panels
+  without both is refused here, before any label table is built. The frames
   and histories must carry an entry for every origin a fold touches, training
   and test alike.
-- `class RealDataProvider` and `canonical_provider(inputs=None)`: builds the
-  panels through `model.tensors.build_panel_tensor` and the labels through
-  `model.aux_labels.build_auxiliary_labels`. It cannot *acquire* the inputs,
+  The bundle carries frames rather than ready-built `PanelTensor`s because
+  D-044 makes the per-node scaler a fitted parameter of the fold: "It is fitted
+  once, on the training rows of the history as known at the fold's first test
+  origin, and applied to every sample in the fold." One bundle-wide scaler is
+  not a fold fit at all, and a scaler refitted per origin is the other reading
+  D-044 rejects, so neither can be baked into the bundle.
+- `class RealDataProvider` and `canonical_provider(inputs=None)`: builds each
+  fold's panels through `model.tensors.build_panel_tensor` from the bundle's
+  unscaled frames, with a scaler fitted on **that fold's** training rows of the
+  frame at its first test origin, and the labels through
+  `model.aux_labels.build_auxiliary_labels`. Only one fold's panels are held at
+  a time: requesting another fold drops the previous set, so peak memory is one
+  fold rather than the whole validation period. It cannot *acquire* the inputs,
   so `canonical_provider` refuses with `ReadinessError` naming the missing
   `CANONICAL_PREREQUISITES` (the PR #201 fold path, the as-of histories, the
-  Arm-1 representation and the 30-node panel construction) rather than
+  Arm-1 representation and the 30-node as-of frames) rather than
   returning an empty provider, an empty fold list or a zero head.
   `fold_inputs` likewise refuses a fold whose **test** origins have no as-of
-  panel or no complete CPI/component history: the held-out rows cannot be
+  frame or no complete CPI/component history: the held-out rows cannot be
   built without them, and a fold that cannot be scored is not a fold.
   `labels(horizon, fold)` is the publication-masked training table;
   `scoring_labels(horizon, fold)` is the separate scoring column — the realised
@@ -3160,6 +3192,36 @@ owns the step from "the canonical as-of histories and folds" to that bundle.
   delegates to `RealDataProvider`, so the synthetic and real paths share one
   assembly. It says "synthetic" in its own name and is not the adopted data
   path.
+
+### tuning/runner.py — Task 6a.1.1
+
+The injected `StagedRunner` for the real path: the fold fitter plus the head
+screen. `search.py` defines the Protocols and never implements them, so this is
+the module that turns a staged candidate id into an actual fit. It is thin by
+design — every numeric decision lives in `model.fold_fit` and every data
+decision in the provider — and it adds only three things.
+
+- `class ProviderStagedRunner(provider)`: a frozen dataclass holding a
+  `DataProvider`.
+  - `fold_windows(horizon)` returns the provider's validation geometry, so the
+    engine derives PR-3.14's scoring membership from the folds the fits use.
+  - `run(cell, config_id, seed, folds)` decodes the id into the registry's head
+    profile, base neural profile, lambda and df floor, fits one fold through
+    `fit_one_fold`, and returns the origin-aligned `ResultRecord` (CPI column,
+    the fold's realised `scoring_labels`, and a finite-label mask). It refuses a
+    screening id, a call naming more than one fold, and a candidate whose df
+    floor is not the floor the provider's graph was screened at — building a
+    graph at another floor is the tuning-graph follow-up, not a runner
+    substitution. A provider failure propagates rather than becoming a score.
+  - `run_head_screen(horizon, head_id)` screens one A.7.1 head profile across
+    every fold at the horizon through `screen_head` and returns a
+    `HeadScreenRecord`. It refuses an unapproved head id.
+
+`tests/shared/test_tuning_runner.py` covers the record's alignment and labels,
+the three refusals, the screen across folds, and the decoder-zero contract from
+both ends: `STGNN(..., decoder_zero=True)` bitwise equal to
+`linear_prediction`, and `screen_head` bitwise equal to a fit's own
+`test_step_zero_predictions`.
 
 ### tuning/graph.py — Task 6a.1.2
 
