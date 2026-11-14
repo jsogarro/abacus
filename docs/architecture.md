@@ -214,6 +214,30 @@ quality gate reads `config/edgar_sources.json` or calls into `edgar.py`. The
 module is implemented and tested (`tests/shared/test_edgar.py`) ahead of being
 wired in, not a placeholder stub.
 
+## The tuning subpackage orchestrates the approved search
+
+`src/abacus_core/tuning/` is the Tasks 6a.1 validation harness. It has three
+jobs and no fourth: `protocol.py` and `search.py` orchestrate the approved
+search (the eight `(horizon, supervision)` cells, the rounds, the halving rule
+and the deterministic minimum-MSE selection), `registry.py` holds the literal
+candidate tables and their canonical digest so a bounded search is a row
+lookup rather than a sampler, and `freeze.py` turns a selection into an
+immutable record that a later run must match. `graph.py` and `benchmarks.py`
+are adapters over code that already exists (the notebook-owned Arm 1 graph and
+`abacus_core.benchmarks`), and `providers.py` is the typed seam between
+whatever supplies the data and the fold fit.
+
+What it runs is the search DU-007 records — the only search that will run —
+and the fixed controls that row names. The scientific statement behind it is
+[docs/preregistration.md](preregistration.md); the decision itself, with the
+registry and plan digests, is the DU-007 row in
+[docs/DECISIONS.md](DECISIONS.md). Two properties keep the harness honest: it
+is a subpackage, so nothing here can stale a `data/derived-v5` manifest
+(D-036), and every entry point refuses by name while the canonical PR #201
+fold path, as-of histories and Arm-1 representation are still notebook-owned,
+rather than running on a stand-in. Nothing in `notebook/` imports it, and its
+three tuning seeds are deliberately not its five OOS seeds.
+
 ## Tests, verification studies, and provenance history
 
 `tests/shared/` (22 test files) covers `src/abacus_core`; `notebook/tests/`

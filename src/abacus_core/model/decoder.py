@@ -84,7 +84,13 @@ class STGNN(nn.Module):
         self.register_buffer("target_scale", scale.scale.clone())
 
     def forward(
-        self, x: Tensor, edge_index: Tensor, edge_type: Tensor, linear_terms: Tensor | None = None
+        self,
+        x: Tensor,
+        edge_index: Tensor,
+        edge_type: Tensor,
+        linear_terms: Tensor | None = None,
+        *,
+        decoder_zero: bool = False,
     ) -> ModelOutput:
         if int(self.target_index.max()) >= x.shape[2]:
             raise ValueError("target_nodes refers to a node outside the panel")
@@ -97,6 +103,13 @@ class STGNN(nn.Module):
             graph = self.rgat(h0, edge_index, edge_type, node_present_by_step(x[..., OBSERVED]))
             h2 = graph.h
         g = self.decoder(skip_concat(h0, h2, h0.shape[1] - 1))
+        if decoder_zero:
+            # The A.7.1 head screen holds the decoder *identically* at zero, so the
+            # forecast is exactly ``target_mean + linear_terms`` — the joint OLS
+            # start the heads were initialised with, and nothing else.  Zeroing
+            # here rather than bypassing the call keeps one code path and one
+            # identity for every caller: the flag is the whole contract.
+            g = torch.zeros_like(g)
         pred = self.target_mean + self.target_scale * g[:, self.target_index]
         if linear_terms is not None:
             if tuple(linear_terms.shape) != (x.shape[0],):
