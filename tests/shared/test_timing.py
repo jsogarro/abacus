@@ -136,17 +136,18 @@ class TimingPolicyTests(unittest.TestCase):
                 self.assertEqual(folds[1].test_positions[0], folds[0].test_positions[-1] + 1)
 
     def test_rolling_folds_reproduce_blueprint_v5_label_counts(self) -> None:
-        """A-3 / PR-3.6: 120-month span, purge h and embargo max(3, h-1) inside it, no validation."""
+        """A-3 / PR-3.6: 120-month span, purge h and embargo max(3, h-1) inside it, no
+        validation. PR-3.3: the span steps by test_months = 3, giving 104 folds."""
         index = month_ends(start="1990-01-31", periods=432)   # 1990-01 .. 2025-12
         for horizon, expected_labels in ((1, 116), (3, 114), (6, 109), (12, 97)):
             with self.subTest(horizon=horizon):
                 declared = timing.TimingPolicy(
                     mode="rolling", rolling_window_years=10, validation_months=0,
-                    test_months=12, embargo_months=max(3, horizon - 1),
+                    test_months=3, embargo_months=max(3, horizon - 1),
                     purge_months=horizon, rolling_status="verified",
                 )
                 folds = timing.build_monthly_folds(index, declared, n_folds=None, min_train_months=1)
-                self.assertEqual(len(folds), 26)
+                self.assertEqual(len(folds), 104)
                 first = folds[0]
                 self.assertEqual(len(first.train_positions), expected_labels)
                 self.assertEqual(len(first.purge_positions), horizon)
@@ -156,10 +157,10 @@ class TimingPolicyTests(unittest.TestCase):
                 )
                 self.assertEqual(first.validation_positions, ())
                 self.assertEqual(first.test_origins[0], pd.Timestamp("2000-01-31"))
-                self.assertEqual(len(first.test_positions), 12)
+                self.assertEqual(len(first.test_positions), 3)
                 self.assertEqual(folds[-1].test_origins[-1], pd.Timestamp("2025-12-31"))
                 for earlier, later in zip(folds, folds[1:]):
-                    self.assertEqual(later.train_positions[0] - earlier.train_positions[0], 12)
+                    self.assertEqual(later.train_positions[0] - earlier.train_positions[0], 3)
                     self.assertEqual(later.test_positions[0], earlier.test_positions[-1] + 1)
 
     def test_purge_months_is_declared_nonnegative_and_part_of_identity(self) -> None:
@@ -619,6 +620,171 @@ print("timing wrapper import: inert")
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("timing wrapper import: inert", result.stdout)
+
+
+def quarterly_folds(horizon: int, test_months: int = 3) -> tuple[timing.FoldWindow, ...]:
+    """Amendment 3's registered rolling geometry on the notebook's own grid."""
+    declared = timing.TimingPolicy(
+        mode="rolling", rolling_window_years=10, validation_months=0,
+        test_months=test_months, embargo_months=max(3, horizon - 1),
+        purge_months=horizon, stage_id="3.1.2", rolling_status="verified",
+    )
+    index = month_ends(start="1990-01-31", periods=432)        # 1990-01 .. 2025-12
+    return timing.build_monthly_folds(index, declared, n_folds=None, min_train_months=1)
+
+
+class ValidationBoundaryTrimTests(unittest.TestCase):
+    """PR-3.14: which validation forecasts tuning is allowed to score."""
+
+    #  h: origins, folds, last scored quarter, last origin, last label
+    REGISTERED = {
+        1: (117, 39, "2009Q3", "2009-09", "2009-10"),
+        3: (117, 39, "2009Q3", "2009-09", "2009-12"),
+        6: (114, 38, "2009Q2", "2009-06", "2009-12"),
+        12: (108, 36, "2008Q4", "2008-12", "2009-12"),
+    }
+
+    def test_the_registered_counts_and_boundaries_are_reproduced(self) -> None:
+        for horizon, expected in self.REGISTERED.items():
+            with self.subTest(horizon=horizon):
+                folds = quarterly_folds(horizon)
+                self.assertEqual(len(folds), 104)
+                trim = timing.scoreable_validation_origins(folds, horizon)
+                origins, fold_count, quarter, last_origin, last_label = expected
+                self.assertEqual(len(trim.positions), origins)
+                self.assertEqual(len(trim.fold_ids), fold_count)
+                self.assertEqual(str(trim.last_scored_quarter), quarter)
+                self.assertEqual(str(pd.Period(trim.origins[-1], freq="M")), last_origin)
+                self.assertEqual(str(trim.last_label), last_label)
+                self.assertEqual(trim.label_bound, pd.Period("2009-12", freq="M"))
+                self.assertEqual(trim.horizon, horizon)
+
+    def test_the_trim_drops_a_whole_quarter_and_not_only_the_late_origins(self) -> None:
+        """The discriminating case. A per-origin trim at h = 1 keeps 119 origins.
+
+        The labels of 2009-10 and 2009-11 are 2009-11 and 2009-12, both inside the
+        bound, so an origin-by-origin rule scores them. PR-3.14 trims to whole
+        quarters, so Q4 2009 goes entirely and the count is 117.
+        """
+        folds = timing.scoreable_validation_origins(quarterly_folds(1), 1)
+        months = [str(pd.Period(origin, freq="M")) for origin in folds.origins]
+        within_bound = [month for month in ("2009-10", "2009-11") if month in months]
+        self.assertEqual(within_bound, [])
+        self.assertEqual(len(months), 117)
+        self.assertEqual(months[-1], "2009-09")
+        self.assertEqual(len(months) + 2, 119)                 # what a per-origin trim would keep
+
+    def test_no_scored_origin_reaches_the_test_period(self) -> None:
+        for horizon in self.REGISTERED:
+            with self.subTest(horizon=horizon):
+                trim = timing.scoreable_validation_origins(quarterly_folds(horizon), horizon)
+                self.assertEqual(trim.fold_ids, tuple(range(len(trim.fold_ids))))
+                self.assertLess(max(trim.origins), pd.Timestamp("2010-01-01"))
+                self.assertEqual(min(trim.origins), pd.Timestamp("2000-01-31"))
+
+    def test_the_folds_are_not_altered(self) -> None:
+        folds = quarterly_folds(6)
+        before = [
+            (fold.fold_id, fold.train_positions, fold.test_positions,
+             fold.purge_positions, fold.embargo_positions, fold.policy_identity)
+            for fold in folds
+        ]
+        timing.scoreable_validation_origins(folds, 6)
+        after = [
+            (fold.fold_id, fold.train_positions, fold.test_positions,
+             fold.purge_positions, fold.embargo_positions, fold.policy_identity)
+            for fold in folds
+        ]
+        self.assertEqual(before, after)
+
+    def test_a_fold_with_origins_on_both_sides_of_the_stop_is_refused(self) -> None:
+        """Two-month test blocks straddle a quarter, so the stop is not a fold boundary."""
+        folds = quarterly_folds(1, test_months=2)
+        with self.assertRaisesRegex(
+            timing.TimingError,
+            r"has origins on both sides of the 2009-12 label boundary at horizon 1",
+        ):
+            timing.scoreable_validation_origins(folds, 1)
+
+    def test_a_bound_before_the_first_label_scores_nothing(self) -> None:
+        trim = timing.scoreable_validation_origins(quarterly_folds(6), 6, label_bound="1999-12")
+        self.assertEqual(trim.positions, ())
+        self.assertEqual(trim.fold_ids, ())
+        self.assertIsNone(trim.last_scored_quarter)
+        self.assertIsNone(trim.last_label)
+
+    def test_a_later_bound_scores_more_quarters(self) -> None:
+        """The bound does the selecting, so test folds enter only when it moves."""
+        trim = timing.scoreable_validation_origins(quarterly_folds(1), 1, label_bound="2010-12")
+        self.assertEqual(str(trim.last_scored_quarter), "2010Q3")
+        self.assertEqual(len(trim.fold_ids), 43)
+
+    def test_a_nonpositive_or_nonintegral_horizon_is_refused(self) -> None:
+        folds = quarterly_folds(6)
+        with self.assertRaisesRegex(timing.TimingError, "horizon must be positive"):
+            timing.scoreable_validation_origins(folds, 0)
+        with self.assertRaisesRegex(timing.TimingError, "horizon must be positive"):
+            timing.scoreable_validation_origins(folds, -6)
+        with self.assertRaisesRegex(timing.TimingError, "horizon must be an integer"):
+            timing.scoreable_validation_origins(folds, 6.0)            # type: ignore[arg-type]
+
+    def test_something_other_than_folds_is_refused(self) -> None:
+        for candidate in ("folds", 3, (valid_fold(), "fold")):
+            with self.subTest(candidate=candidate):
+                with self.assertRaisesRegex(
+                    timing.TimingError, "folds must be a sequence of FoldWindow"
+                ):
+                    timing.scoreable_validation_origins(candidate, 6)  # type: ignore[arg-type]
+
+    def test_folds_from_two_different_grids_are_refused(self) -> None:
+        mixed = (quarterly_folds(6)[0], valid_fold())
+        with self.assertRaisesRegex(
+            timing.TimingError, "every fold must index the same month_ends grid"
+        ):
+            timing.scoreable_validation_origins(mixed, 6)
+
+    def test_a_repeated_fold_id_is_refused(self) -> None:
+        folds = quarterly_folds(6)
+        with self.assertRaisesRegex(timing.TimingError, "fold_ids must be unique"):
+            timing.scoreable_validation_origins((folds[0], folds[0]), 6)
+
+    def test_a_bad_label_bound_is_refused(self) -> None:
+        with self.assertRaisesRegex(timing.TimingError, "label_bound must be a valid timestamp"):
+            timing.scoreable_validation_origins(quarterly_folds(6), 6, label_bound="not a date")
+
+    def test_the_result_refuses_an_inconsistent_construction(self) -> None:
+        quarter = pd.Period("2009Q3", freq="Q")
+        with self.assertRaisesRegex(
+            timing.TimingError, "positions and origins must have one entry per scored forecast"
+        ):
+            timing.ValidationTrim(
+                horizon=6, label_bound=pd.Period("2009-12", freq="M"), fold_ids=(0,),
+                positions=(1, 2), origins=(pd.Timestamp("2000-01-31"),),
+                last_scored_quarter=quarter, last_label=pd.Period("2009-12", freq="M"),
+            )
+        with self.assertRaisesRegex(
+            timing.TimingError, "scored folds and scored origins must be empty together"
+        ):
+            timing.ValidationTrim(
+                horizon=6, label_bound=pd.Period("2009-12", freq="M"), fold_ids=(0,),
+                positions=(), origins=(), last_scored_quarter=None, last_label=None,
+            )
+        with self.assertRaisesRegex(
+            timing.TimingError, "a nonempty trim must name its last scored quarter"
+        ):
+            timing.ValidationTrim(
+                horizon=6, label_bound=pd.Period("2009-12", freq="M"), fold_ids=(0,),
+                positions=(1,), origins=(pd.Timestamp("2000-01-31"),),
+                last_scored_quarter=None, last_label=None,
+            )
+        with self.assertRaisesRegex(
+            timing.TimingError, "the last scored quarter and the last label must be set together"
+        ):
+            timing.ValidationTrim(
+                horizon=6, label_bound=pd.Period("2009-12", freq="M"), fold_ids=(0,),
+                positions=(1,), origins=(pd.Timestamp("2000-01-31"),),
+                last_scored_quarter=quarter, last_label=None,
+            )
 
 
 if __name__ == "__main__":

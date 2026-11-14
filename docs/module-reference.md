@@ -735,9 +735,8 @@ built on top of the CSV publication described elsewhere in this reference.
 - `ExperimentRun.manifest_hash` changes if and only if one of its declared
   identity inputs changes; it uses the canonical digest serializer used
   throughout the package, not a naive string join.
-- Invariant 9 ("last visible month == frozen lag") is explicitly blocked in
-  this module pending a `publication_lag_months` schema delta; it is not
-  enforced anywhere in this file.
+- Invariant 9 ("last visible month == frozen lag") is not enforced in this
+  module; `model/invariants.py` holds `assert_publication_lags`.
 
 ### Tests
 
@@ -880,6 +879,25 @@ fit anything, or infer a purge width from a forecast horizon.
   overlap or touch any other candidate interval; then returns only those
   whose `known_at` and `period_end` are both `<= release_cutoff`. Never
   derives a purge width from an integer horizon.
+- `VALIDATION_LABEL_BOUND`: `"2009-12"`, the last month a validation label may
+  be realised in under PR-3.14. The default bound, not a hard-coded one: the
+  bound is a keyword argument.
+- `class ValidationTrim`: frozen dataclass recording one horizon's scoreable
+  validation forecasts. Carries `horizon`, `label_bound`, `fold_ids`,
+  `positions`, `origins`, `last_scored_quarter` and `last_label`. Validates in
+  `__post_init__` that `positions` and `origins` have equal length, that scored
+  folds and scored origins are empty together, and that a nonempty trim names
+  both its last scored quarter and its last label.
+- `scoreable_validation_origins(folds, horizon, *,
+  label_bound=VALIDATION_LABEL_BOUND) -> ValidationTrim`: PR-3.14's
+  validation/test boundary trim. A forecast is scored only if its label month
+  (origin month plus `horizon`) is at or before `label_bound`, and the trim then
+  drops any calendar quarter that is not scoreable in full. Reads folds and
+  returns positions; builds no fold and alters none. Selection is the bound's
+  work alone, so validation and test folds may be passed together. Raises
+  `TimingError` for a fold with origins on both sides of the stop, for folds on
+  different `month_ends` grids, for a repeated `fold_id`, for a non-positive or
+  non-integral horizon, and for anything that is not a sequence of `FoldWindow`.
 
 ### Invariants
 
@@ -894,6 +912,13 @@ fit anything, or infer a purge width from a forecast horizon.
   tuple) if the month-end index is too short; it never raises for that case.
 - `eligible_label_positions` rejects candidate intervals that overlap or
   merely touch at a boundary; adjacency is not allowed.
+- `scoreable_validation_origins` never changes a fold. Under Amendment 3's
+  quarterly geometry its stop lands on a fold boundary at every horizon, which
+  is why a straddling fold is refused rather than partly scored. Measured on
+  the registered geometry, 2026-11-04: 117 / 117 / 114 / 108 scoreable origins
+  over 39 / 39 / 38 / 36 folds at h = 1 / 3 / 6 / 12, last scored quarter
+  Q3 2009 / Q3 2009 / Q2 2009 / Q4 2008. Those figures are asserted, because
+  PR-3.14 registers them.
 
 ### Tests
 
@@ -2201,6 +2226,45 @@ feature tensor the encoder reads.
   random stream. The standing CI check and the real-data dry run (Task
   4.2.3) call this same function.
 - `class CausalityViolation(AssertionError)`.
+- `assert_publication_lags(history, origin, lags, exceptions) ->
+  frozenset[tuple[str, str]]`: Invariant 9 (PR-19.9). For each series in
+  `lags`, the last non-missing reference month of the monthly as-of slice
+  `history` (a `PeriodIndex` frame) must equal the origin month minus that
+  series' frozen lag. It compares months, not values. A later month always
+  raises `ContractViolation` (look-ahead). An earlier month passes only when
+  `exceptions` holds the exact `(series, 'YYYY-MM-DD' origin)` key with the
+  matching `(last_ref, expected)` months; an unlisted shortfall, a record
+  that disagrees on either month, a record for a series that is on lag, a
+  column missing from `history`, a series with no observed value, and a
+  non-`PeriodIndex` index all raise. An exception never authorises an
+  all-missing series. It returns the exception keys this origin used and does
+  not modify `history`. The check holds the rule exactly; it is not a
+  tolerance.
+- `CONSTRUCTION_OVERLAP_PAIRS`: the five frozen construction-overlap pairs
+  (PR-19.11), undirected, in stored lexical order: CORESTICKM159SFRBATL with
+  MEDCPIM158SFRBCLE, CORESTICKM159SFRBATL with TRMMEANCPIM158SFRBCLE, HOUSTNSA
+  with PERMITNSA, MEDCPIM158SFRBCLE with TRMMEANCPIM158SFRBCLE, and
+  PALLFNFINDEXM with PFOODINDEXM.
+- `assert_no_overlap_anywhere(cache, overlap_pairs)`: Invariant 11
+  (PR-19.11). `cache` maps `(fold_id, h)` to an entry holding `family`,
+  `edgeset` and `results`. For every entry it raises `ContractViolation` if
+  an overlap pair appears in the candidate `family`, in the graph's edges, or
+  in a results row whose `status` is `tested`, in either direction; the
+  message names fold, horizon, arm and the collection. Results rows marked
+  `overlap` are diagnostic records of a blocked pair and pass. The guard
+  checks the arm each `EdgeSet` carries but takes one cache per call.
+
+The notebook cell `inv911-run` runs both checks before any model is built. It
+calls `assert_no_overlap_anywhere(EDGE_CACHE, t312_overlap)` for Arm 1, the
+only arm the current edge cache holds. An Arm 2 cache is a separate object,
+so Arm 2 is covered only once the notebook calls the same function on that
+cache; nothing does so yet. The lag check runs on the full scheduled origin
+grid, every test origin of `t312_folds[1]` (the 312 month-ends from 2000-01 to
+2025-12), against all 30 frozen series lags and the 106 frozen `invariant9`
+exception records. It requires that grid to equal that month-end range in
+order, and that the exception keys the checks used equal the frozen records
+whose origin is on the grid. The notebook imports both functions and defines
+neither.
 
 ### model/rgat.py — Task 4.2.4
 
@@ -2329,6 +2393,51 @@ feature tensor the encoder reads.
   early (PR-3.8). It raises `ValueError` for an epoch count that is not a
   positive int, and `FloatingPointError` for a non-finite loss or gradient,
   before the optimizer steps.
+
+### model/run_specs.py — Task 6a.0.1
+
+The out-of-sample run matrix: one `RunSpec` per (case, arm, horizon, fold,
+seed). The module enumerates and counts; it fits nothing, reads no file,
+creates no tensors and selects no device, so enumeration is identical on any
+machine. It imports `tcn`, `training`, `seeding`, `timing` and `pandas`.
+
+- `CASES = ("cpi_only", "forecast_all")`, `ARMS = ("arm1", ..., "arm5")` and
+  `LAMBDA = 0.2`: `cpi_only` is λ = 0 and `forecast_all` is λ > 0 (PR-12.1),
+  run on the same folds, graphs and seeds so the H2 contrast is paired.
+  `LAMBDA` is the starting value for the forecast-all case (PR-11.1).
+- `RunSpec`: a frozen, keyword-only, ordered dataclass with `horizon`,
+  `fold_id`, `arm`, `case`, `seed`, `lam` and the defaulted `lr`, `hidden`,
+  `dropout`, `epochs` (from `training` and `tcn`). Instances order by horizon,
+  fold, then arm, so each (horizon, fold, arm) input is built once per pass.
+  Construction raises `ValueError` for an unknown case or arm, a horizon off
+  the 1, 3, 6, 12 ladder, a `fold_id` that is not a non-negative int, a seed
+  outside `0..2**32-1`, a non-positive `hidden` or `epochs`, a `lr` that is not
+  finite and positive, a `dropout` outside `[0, 1)`, or a `lam` that breaks the
+  case rule (`cpi_only` needs exactly 0, `forecast_all` a finite value above 0).
+  `hyperparameters` returns `{"lr", "hidden", "dropout", "lam", "epochs"}`.
+- `enumerate_runs(*, horizons, fold_ids, arms=("arm1",), seeds=SEEDS,
+  cases=CASES, lam=LAMBDA, lr=..., hidden=..., dropout=..., epochs=...) ->
+  tuple[RunSpec, ...]`: the sorted product of cases, arms, horizons, folds and
+  seeds. `cpi_only` always carries λ = 0. It raises `ValueError` if the
+  product holds a duplicate fit, for example a repeated fold id.
+- `budget_hours(n_fits, seconds_per_fit) -> float`: `n_fits * seconds_per_fit
+  / 3600`, the arithmetic of PR-18.2's ledger. It is a conversion of a
+  caller-supplied rate; the module holds no measured per-fit time.
+- `test_fold_ids(folds) -> tuple[int, ...]`: the original `fold_id`s of the
+  `FoldWindow`s whose whole forecast block lies in 2010-01 to 2025-12 (PR-3.9).
+  Blocks that end before 2010-01 are skipped. It raises `ValueError` for a
+  block that straddles 2010-01 or 2025-12, and for duplicate fold ids.
+- The scored validation folds come from `timing.scoreable_validation_origins`
+  (PR-3.14), which the notebook builds once as `t312_trim`; Task 6a.0.1's cell
+  enumerates its `fold_ids`. This module keeps no second copy of the trim.
+
+The notebook cell `6a-0-1-run` calls these functions on each horizon's own
+folds (`t312_folds[h]` and `t312_trim[h]`), because the horizons do not share
+validation ids. It defines `t6a_test_ids`, `T6A_FOLDS` (the test-fold count,
+asserted equal across horizons), `t6a_matrix` (the Arm 1 test matrix, sorted),
+`t6a_validation_matrix` (the unreduced Arm 1 validation candidates, sorted)
+and `T6A_PR_18_1_FITS = 14_080`. It prints the test and validation counts and `budget_hours` at
+20, 30, 60 and 120 seconds per fit. It executes no model.
 
 ### model/ar_skip.py — Task 4.2.4a
 
@@ -2530,8 +2639,9 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
-`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (108) and
-`test_tcn_causality.py` (16). The last is the
+`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_run_specs.py` (23), `test_model_ar_skip.py` (81), `test_model_decomposition.py` (108) and
+`test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
 `TheCheckCanFailTests` class runs the same assertion against encoders that do
@@ -2868,7 +2978,9 @@ from `abacus_temporal` for its own fixtures.
 
 Pure compatibility re-export of `DateLike, FoldWindow, RollingStatus,
 RollingUnavailableError, TimingError, TimingMode, TimingPolicy,
-build_monthly_folds, eligible_label_positions` from `abacus_core.timing`.
+VALIDATION_LABEL_BOUND, ValidationTrim, build_monthly_folds,
+eligible_label_positions, scoreable_validation_origins` from
+`abacus_core.timing`.
 
 ### Tests
 

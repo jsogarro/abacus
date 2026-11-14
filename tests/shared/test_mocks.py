@@ -124,20 +124,31 @@ class RandomWalkTests(unittest.TestCase):
         by measurement. It would still hold if the MASE denominator were defined
         over the wrong window or at the wrong step length. It does not exercise
         in-sample normalisation at all: out-of-sample random-walk MAE need not
-        equal training-window MAE, and on this fold the true ratio is 0.878970.
+        equal training-window MAE. Measured 2026-11-06 on fold 0 at h = 6 under
+        Amendment 3's quarterly geometry: out-of-sample MAE 0.249775 over the
+        fold's 3 test origins against a matched-horizon training-window MAE of
+        0.285455, a ratio of 0.875006. That is a reading, not an assertion. The
+        0.878970 this docstring carried before Amendment 3 is the same
+        measurement under the 12-month test block, and is what
+        `docs/preregistration.FROZEN.md` records; that ledger row stays as the
+        annual-geometry record.
 
-        The underlying spec conflict — Invariant 1 asserting exactly 1.000
-        against PR-15.1's in-sample-per-fold denominator — is settled by
-        Amendment 2, which widens PR-19.1 to approximately 1.000 with a
-        tolerance range of 0.8 to 1.3. That amendment is open as #18; once it
-        merges, cite the band here and add a test that scores the random walk
-        against the real in-sample denominator and asserts it falls inside it.
+        The underlying spec conflict, Invariant 1 asserting exactly 1.000
+        against PR-15.1's in-sample-per-fold denominator, is settled by
+        Amendment 3 item 12, which rewrote PR-19.1 onto quantities the code
+        controls: (a) the scorer returns 1.000 to floating-point tolerance when
+        the matched-horizon walk is scored over the fold's own training window,
+        (b) a synthetic out-of-sample average of 1.000 within a tolerance fixed
+        by simulation, (c) the real-data out-of-sample ratio reported and not
+        asserted. Amendment 2's 0.8 to 1.3 band is superseded and must not be
+        asserted anywhere. (a) and (b) belong to Task 6b.1.1's MASE scorer; (b)
+        does not exist yet.
         """
         fold = blueprint_folds(6)[0]
         data = series_data(fold)
         forecaster = MockRandomWalkForecaster()
         errors, naive = [], []
-        for origin in fold.test_origins[:6]:
+        for origin in fold.test_origins:
             forecast = forecaster.fit_predict(fold, origin, None, data)
             position = list(fold.month_ends).index(pd.Timestamp(forecast.target_date))
             actual = data["target"][position]
