@@ -2,8 +2,9 @@
 
 Four headless CUDA runs of `notebook/Abacus_Unified_STGNN_FINAL.ipynb` over the 6a Arm 1
 test matrix: 2,560 fits (2 cases × 4 horizons × 5 seeds × 64 folds) on 4 spawned workers.
-Each directory holds the executed notebook with its outputs, the run logs, a per-second
-`nvidia-smi` sample, the run's `timing.json` and the stage's `6a/timing.json`. Each run also
+Each directory holds the run logs, a per-second `nvidia-smi` sample, the run's
+`timing.json` and the stage's `6a/timing.json`. The executed notebooks are not tracked
+(git ignores them); they stay on the box that produced them. Each run also
 wrote `6a/ensemble.csv` (1,528 forecasts, 4 rank-deficient test exclusions) on the box. Those
 are test-period forecasts, so they are not kept here: only the final out-of-sample run keeps
 forecasts.
