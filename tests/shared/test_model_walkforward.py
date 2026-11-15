@@ -751,6 +751,16 @@ class JointAdapterTests(unittest.TestCase):
                     forecasts = np.array([f.value for f in ours.forecasts], dtype=np.float32)
                     self.assertEqual(forecasts.tobytes(), theirs.test_predictions[:, 0].astype(np.float32).tobytes())
 
+    def test_joint_head_feeds_each_head_contiguous_columns(self):
+        # Some x86 runners round nn.Linear differently on a strided column slice, which broke the parity
+        # test above on CI only: each head must see the contiguous matrix fold_fit gives it.
+        head = self.from_histories(self.joint()).make_head()
+        seen = []
+        for child in (head.ar_head, head.decomp_head):
+            child.register_forward_pre_hook(lambda module, args: seen.append(args[0].is_contiguous()))
+        head(torch.zeros(3, len(head.ar_head.names) + len(head.decomp_head.names)))
+        self.assertEqual(seen, [True, True])
+
     def test_helper_labels_are_columns_of_a_two_dimensional_y(self):
         case = self.joint()
         data, labels = case.data, case.targets                       # labels: the 1-D table a batch is built from
