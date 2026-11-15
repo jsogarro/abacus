@@ -2952,6 +2952,20 @@ no fold.
 - `class AuxiliaryLabelError(ValueError)`: raised for an unapproved horizon,
   an unknown or repeated node, a target that is also auxiliary, or a
   `levels` frame that is not a monthly grid.
+- `first_release_levels(events_by_series, months, *, nodes, first_vintages,
+  aggregate, represent) -> AuxLevels`: builds the first-release level table
+  the labels are cut from, by CPI's own `first_disclosed` rule applied to every
+  node. `aggregate(series, events)` and `represent(wide)` are the caller's
+  monthly aggregation and level representation, so labels and features agree;
+  a month the events do not cover stays NaN (nothing is forward-filled). A
+  cell before a series' first vintage `FV_s` that the oldest vintage lacks
+  cannot be verified as a DU-001 proxy, so it is set to NaN and listed in
+  `nulled_cells` rather than left to make `build_auxiliary_labels` refuse.
+- `class AuxLevels`: frozen `levels` (represented first release),
+  `endpoint_known_at` (the latest first-print date in each month),
+  `oldest_levels` (represented oldest vintage, the proxy's value), each on the
+  `months` x `nodes` grid with CPI first, and `nulled_cells`, a tuple of
+  `(node, month)`.
 
 ### model/fold_fit.py — Task 6a.1.1
 
@@ -3040,7 +3054,7 @@ from another (spec 2.5).
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (26),
 `test_model_ar_skip.py` (81), `test_model_decomposition.py` (108),
-`test_model_aux_labels.py` (27), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (78),
+`test_model_aux_labels.py` (34), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (78),
 `test_model_artefacts.py` (54) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required

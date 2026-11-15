@@ -67,7 +67,7 @@ no scaler, no fold.  The training-label as-of vintage is the caller's choice
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Final
@@ -78,14 +78,17 @@ import pandas as pd
 import torch
 from torch import Tensor
 
+from ..temporal import first_disclosed, validate_events
 from ..timing import VALIDATION_LABEL_BOUND
 from .ar_skip import ANNUALISATION, AR_HORIZONS
 
 __all__ = (
     "ANNUALISED_TARGET_SCALE",
+    "AuxLevels",
     "AuxiliaryLabelError",
     "AuxiliaryLabels",
     "build_auxiliary_labels",
+    "first_release_levels",
 )
 
 #: D.1 keeps CPI on its frozen annualised target: 1200 x the h-month log change / h.
@@ -450,3 +453,73 @@ def _proxy_mask(
             )
         proxy[admitted, column] = True
     return proxy
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class AuxLevels:
+    """First-release level table and its publication dates, on one month grid.
+
+    ``levels`` is the represented first release, ``endpoint_known_at`` the latest
+    first-print date inside each month, ``oldest_levels`` the represented oldest
+    vintage (the DU-001 proxy's value).  Columns are the nodes, CPI first.
+    ``nulled_cells`` lists the pre-first-vintage cells set to NaN because the
+    oldest vintage does not hold them.
+    """
+
+    levels: pd.DataFrame
+    endpoint_known_at: pd.DataFrame
+    oldest_levels: pd.DataFrame
+    nulled_cells: tuple[tuple[str, pd.Period], ...]
+
+
+def first_release_levels(
+    events_by_series: Mapping[str, pd.DataFrame],
+    months: pd.PeriodIndex,
+    *,
+    nodes: Sequence[str],
+    first_vintages: Mapping[str, DateLike],
+    aggregate: Callable[[str, pd.DataFrame], pd.DataFrame],
+    represent: Callable[[pd.DataFrame], pd.DataFrame],
+) -> AuxLevels:
+    """Build the first-release levels D.1's labels are cut from (CPI's own rule, every node).
+
+    ``aggregate(series, events)`` returns the monthly frame (``ref_month``,
+    ``value``, ``last_known_at``) for one series' events; ``represent(wide)``
+    maps the wide monthly table to the adopted level representation.  The caller
+    passes the same functions features use, so labels and features aggregate
+    alike.  A month the events do not cover stays NaN: nothing is forward-filled.
+
+    ``first_vintages`` (DU-001's ``FV_s``) marks cells before a series' first
+    vintage.  Such a cell the oldest vintage lacks cannot be verified as a proxy,
+    so it is set to NaN and listed in ``nulled_cells``.
+    """
+    columns = tuple(nodes)
+    first: dict[str, pd.Series[float]] = {}
+    oldest: dict[str, pd.Series[float]] = {}
+    known: dict[str, pd.Series[pd.Timestamp]] = {}
+    for node in columns:
+        events = validate_events(events_by_series[node])
+        earliest = events.loc[events["known_at"] == events["known_at"].min()]
+        first_month = aggregate(node, first_disclosed(events)).drop_duplicates("ref_month")
+        first_month = first_month.set_index("ref_month").reindex(months)
+        first[node] = first_month["value"].astype(float)
+        known[node] = pd.to_datetime(first_month["last_known_at"])
+        oldest_month = aggregate(node, earliest).drop_duplicates("ref_month")
+        oldest[node] = oldest_month.set_index("ref_month").reindex(months)["value"].astype(float)
+    levels = represent(pd.DataFrame(first, index=months, columns=list(columns)))
+    oldest_levels = represent(pd.DataFrame(oldest, index=months, columns=list(columns)))
+    as_of = np.asarray([month.end_time for month in months], dtype="datetime64[ns]")
+    nulled: list[tuple[str, pd.Period]] = []
+    for node in columns:
+        if node not in first_vintages:
+            continue
+        before = as_of < np.datetime64(_timestamp(first_vintages[node], "first_vintages"), "ns")
+        gap = before & levels[node].notna().to_numpy() & oldest_levels[node].isna().to_numpy()
+        levels.loc[gap, node] = np.nan
+        nulled.extend((node, months[index]) for index in np.flatnonzero(gap))
+    return AuxLevels(
+        levels=levels,
+        endpoint_known_at=pd.DataFrame(known, index=months, columns=list(columns)),
+        oldest_levels=oldest_levels,
+        nulled_cells=tuple(nulled),
+    )
