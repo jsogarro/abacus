@@ -221,7 +221,9 @@ class _JointLinearHead(nn.Module):
 
     def forward(self, features: Tensor) -> Tensor:
         split = len(self.ar_head.names)
-        return joint_linear_terms(self.ar_head, self.decomp_head, features[:, :split], features[:, split:])
+        # Contiguous, as fold_fit passes them: some x86 runners round nn.Linear differently on a strided slice.
+        return joint_linear_terms(self.ar_head, self.decomp_head, features[:, :split].contiguous(),
+                                  features[:, split:].contiguous())
 
 
 def build_joint_fold_inputs(

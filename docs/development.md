@@ -300,6 +300,9 @@ VM's memory.
 Only `ABACUS_6A_*` variables set in that shell reach the container, so a
 full-matrix run is, for example,
 `ABACUS_6A_FULL=1 ABACUS_6A_WORKERS=30 python3 scripts/vast/serve_notebook.py ... --execute <run>`.
+The test period also needs `ABACUS_6A_FREEZE` and `ABACUS_6A_EXPECT`, a verified
+freeze and its expected context as paths the container can read, and refuses to
+start without them (D-080).
 The Task 6a fit loop runs on CPU worker processes (one thread each), so its
 wall time scales with the VM's vCPUs, not its GPU; size `ABACUS_6A_WORKERS`
 a little below the vCPU count. The forwarded settings are recorded in
@@ -513,6 +516,36 @@ declared as package data in `pyproject.toml`
 installed package tells type checkers that `abacus_core` ships inline
 annotations and should be type-checked when a consumer imports it, rather
 than treated as untyped.
+
+## The tuning CLI
+
+`python -m abacus_core.tuning` inspects the Tasks 6a.1 hyperparameter search
+and verifies a freeze document. No command fits a model, acquires data or
+reads a stored outcome: a command that cannot run refuses instead of printing
+a stand-in result.
+
+```bash
+python -m abacus_core.tuning --help
+python -m abacus_core.tuning plan            # active record, its digest and the fit budget
+python -m abacus_core.tuning registry        # the literal candidate tables and their digest
+python -m abacus_core.tuning check-freeze path/to/freeze.json [--expect expect.json] [--require-real]
+```
+
+`plan` prints the active baseline record's name, digest, readiness, cells,
+rounds and cross block, then the fit budget of all three approved records
+(24,000 for the active baseline, 11,760 and 5,880 for the two inactive
+de-escalation records). `registry` prints the head, neural, forecast-all, df
+floor, bridge, SARIMA and XGBoost tables plus the fixed constants, and ends
+with `registry_digest()`. `check-freeze` loads a document, verifies it against
+the approved registry, policy and plan — plus the data-dependent manifests,
+origin geometry and scoring masks when `--expect` supplies them — and exits 1
+on a contradiction; `--require-real` additionally applies the real gate, which
+refuses a test-only artefact, an incomplete result set and any expectation the
+caller did not supply.
+
+Outside Docker, run it through `uv run --no-sync python -m abacus_core.tuning`
+so it uses the project environment. The commands are read-only; nothing here
+authorises a real validation run.
 
 ## CI workflows
 

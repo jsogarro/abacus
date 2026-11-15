@@ -31,7 +31,7 @@ FITS = {}
 def fitted(case="cpi_only", seed=0, arm="arm1", fold_id=0):
     key = (case, seed, arm, fold_id)
     if key not in FITS:
-        FITS[key] = fit_one(spec(case, seed=seed, arm=arm, fold_id=fold_id, epochs=1), inputs(fold_id=fold_id, arm=arm))
+        FITS[key] = fit_one(spec(case, seed=seed, arm=arm, fold_id=fold_id, epochs=20), inputs(fold_id=fold_id, arm=arm))
     return FITS[key]
 
 
@@ -43,7 +43,7 @@ def gapped_fit():
     data = inputs(test=5, nan_cpi=tuple(gaps), test_positions=kept,
                   test_exclusions=(dataclasses.replace(excluded(window, gaps[0]), detail="2025-10 level absent"),
                                    excluded(window, gaps[1], reason="other")))
-    return window, gaps, kept, fit_one(spec(epochs=1), data)
+    return window, gaps, kept, fit_one(spec(epochs=20), data)
 
 
 def headed_fit(weight):
@@ -53,7 +53,7 @@ def headed_fit(weight):
         head = nn.Linear(2, 1)
         head.weight.data.fill_(weight), head.bias.data.fill_(0.0)
         return head
-    return fit_one(spec(epochs=1), dataclasses.replace(data, make_head=make))
+    return fit_one(spec(epochs=20), dataclasses.replace(data, make_head=make))
 
 
 class ArtefactTests(unittest.TestCase):
@@ -103,7 +103,7 @@ class ArtefactTests(unittest.TestCase):
         self.assertEqual(first.config_hash, config_digest(
             s.hyperparameters | {"case": s.case, "arm": s.arm, "horizon": s.horizon, "fold_id": s.fold_id,
                                  "inputs_digest": fitted().inputs_digest, "freeze_digest": None}))
-        with_head = fit_one(spec(epochs=1), inputs(head=True))       # same spec, different inputs
+        with_head = fit_one(spec(epochs=20), inputs(head=True))       # same spec, different inputs
         self.assertNotEqual(read_fit(self.write(with_head, self.root / "head"), freeze_digest=None).manifest.config_hash,
                             first.config_hash)
 

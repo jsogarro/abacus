@@ -4758,7 +4758,7 @@ for t425b_h in HORIZONS:
             })
         t425b_test = build_joint_test_rows(
             t425b_joint, t425b_cpi, t425b_components,
-            fold=t425b_fold, labels=t425b_labels, lag_months=T425A_LAG,
+            fold=t425b_fold, labels=t425b_labels,
         )
         assert sorted((*t425b_test.positions, *(e.position for e in t425b_test.exclusions))) == list(
             t425b_fold.test_positions
@@ -5771,7 +5771,10 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # 
 # Off by default: CI's runner ceiling (#149) leaves no room for the full matrix, so this runs only
 # with `ABACUS_6A_FULL=1`. `ABACUS_6A_PERIOD` picks the folds: `test` (default) is the test
-# matrix; `validation` needs the quarterly validation matrix from #201, raises while it is
+# matrix, and it runs only from a verified tuning freeze: `ABACUS_6A_FREEZE` names the freeze and
+# `ABACUS_6A_EXPECT` the expected context `check-freeze --expect` reads, `require_frozen` must accept
+# both before any frame is built (PR-3.12), every spec carries its cell's frozen settings, and nothing
+# runs without them; `validation` needs the quarterly validation matrix from #201, raises while it is
 # unavailable, and runs only an approved selection of its specs, read from the JSON list of
 # run specs at `ABACUS_6A_APPROVED_SELECTION`; the candidate matrix alone is not approval, and
 # an empty, duplicated, out-of-matrix or seed-incomplete selection, or one holding a `forecast_all` spec,
@@ -5796,15 +5799,19 @@ import json
 import os
 import time
 
-from abacus_core.model.run_specs import VALIDATION_SEEDS, RunSpec
+from abacus_core.model.run_specs import DF_FLOOR, VALIDATION_SEEDS, RunSpec
 from abacus_core.model.walkforward import build_joint_fold_inputs_from_histories, ensemble, map_forked, run_matrix
+from abacus_core.tuning.oos import frozen_specs, load_authority, run_frozen_matrix
 
 T6A_CASES = ("cpi_only",)                                             # forecast_all waits on auxiliary labels (#77, D-063)
 if os.environ.get("ABACUS_6A_FULL") == "1":
     T6A_WORKERS = int(os.environ.get("ABACUS_6A_WORKERS", str(min(6, os.cpu_count() or 1))))
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
-    if T6A_PERIOD == "test":
-        t6a_full_specs = tuple(s for s in t6a_matrix if s.case in T6A_CASES)
+    if T6A_PERIOD == "test":                                          # PR-3.12: no test fit without a verified freeze
+        if "ABACUS_6A_FREEZE" not in os.environ or "ABACUS_6A_EXPECT" not in os.environ:
+            raise RuntimeError("the test period needs a verified freeze: set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT")
+        t6a_freeze, t6a_expected = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+        t6a_full_specs = frozen_specs(t6a_freeze, t6a_test_ids, cases=T6A_CASES)
     elif T6A_PERIOD == "validation":
         if t6a_validation_matrix is None:
             raise RuntimeError("validation folds are unavailable until #201 provides the quarterly geometry")
@@ -5827,6 +5834,9 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         t6a_full_specs = tuple(sorted(t6a_approved))
     else:
         raise ValueError(f"ABACUS_6A_PERIOD must be 'test' or 'validation', not {T6A_PERIOD!r}")
+    if any(s.df_floor != DF_FLOOR for s in t6a_full_specs):          # EDGE_INDEX holds the floor-30 graphs only (D-080)
+        raise ValueError(f"6a.EXE has only the df floor {DF_FLOOR} graphs; another floor needs its graphs built first")
+    t6a_heads = {s.horizon: (s.short_lag_count, s.volatility_window) for s in t6a_full_specs}   # the frozen AR head
     if "ABACUS_6A_ROOT" in os.environ:                                # an existing root fails now, not after the fits
         t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
         t6a_out.mkdir(parents=True, exist_ok=False)
@@ -5849,6 +5859,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         return build_joint_fold_inputs_from_histories(
             fold, h, panels, cpi_pi_target_frames, (t425_cpi,), graph.edge_index, graph.edge_type,
             cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG, arm=arm,
+            n_short_lags=t6a_heads[h][0], sd_window=t6a_heads[h][1], df_floor=DF_FLOOR,
         )
 
     t6a_deterministic, t6a_threads = torch.are_deterministic_algorithms_enabled(), torch.get_num_threads()
@@ -5863,7 +5874,11 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                   round(time.perf_counter() - t6a_clock["frames"]), "s since the frames; mean fit",
                   round(float(np.mean(t6a_done)), 2), "s", flush=True)
 
-    t6a_full = run_matrix(t6a_full_specs, t6a_inputs_for, on_result=t6a_progress, workers=T6A_WORKERS)
+    if T6A_PERIOD == "test":
+        t6a_full = run_frozen_matrix(t6a_full_specs, t6a_inputs_for, t6a_freeze, t6a_expected,
+                                     on_result=t6a_progress, workers=T6A_WORKERS)
+    else:
+        t6a_full = run_matrix(t6a_full_specs, t6a_inputs_for, on_result=t6a_progress, workers=T6A_WORKERS)
     torch.use_deterministic_algorithms(t6a_deterministic)
     torch.set_num_threads(t6a_threads)
     t6a_clock["fits"] = time.perf_counter()
