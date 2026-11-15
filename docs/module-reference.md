@@ -3231,7 +3231,7 @@ from another (spec 2.5).
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (26),
 `test_model_ar_skip.py` (81), `test_model_decomposition.py` (108),
-`test_model_aux_labels.py` (34), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (79),
+`test_model_aux_labels.py` (34), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (80),
 `test_model_device.py` (56), `test_model_graph_parallel.py` (52),
 `test_model_artefacts.py` (55) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the

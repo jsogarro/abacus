@@ -5790,7 +5790,7 @@ t6a_validation_matrix = tuple(sorted(                                # PR-3.14's
 assert (T6A_FOLDS, len(t6a_matrix), len(t6a_validation_matrix)) == (64, 2_560, 912)
 T6A_PR_18_1_FITS = 14_080                                             # 12,800 core + 1,280 N sensitivity
 print("test matrix on this notebook's", T6A_FOLDS, "test folds (2 cases x 4 h x Arm 1 x 5 seeds):", len(t6a_matrix), "fits")
-print("6a.EXE runs the cpi_only half,", len(t6a_matrix) // len(CASES), "fits, until auxiliary labels exist (#77)")
+print("6a.EXE runs both cases,", len(t6a_matrix), "fits")
 print("validation matrix (unreduced, Arm 1, default configuration, seeds 0/1/2):", len(t6a_validation_matrix), "fits")
 print("PR-18.2 ledger for", T6A_PR_18_1_FITS, "fits, hours at 20/30/60/120 s per fit:",
       [round(budget_hours(T6A_PR_18_1_FITS, s), 1) for s in (20, 30, 60, 120)])
@@ -5891,7 +5891,7 @@ for t6a_fit in (*t6a_results, t6a_refit):                             # D-058: a
         print("RANK-DEFICIENT joint OLS start:", t6a_fit.spec.case, "seed", t6a_fit.spec.seed, t6a_fit.head_report)
 print("fold", T423_FOLD_ID, "at h =", T423_H, ":", len(t6a_results), "fits on", len(t6a_train_pos), "rows,",
       len(t6a_test_pos), "forecasts per fit,", round(t6a_seconds, 2),
-      "s per fit; seed-0 refit bit-identical; the two cases coincide at K = 1")
+      "s per fit; seed-0 refit bit-identical; the two cases differ at K = 30")
 print("CPU-hours at the measured rate: this notebook's matrix", round(budget_hours(len(t6a_matrix), t6a_seconds), 2),
       "; PR-18.1's", T6A_PR_18_1_FITS, "fits", round(budget_hours(T6A_PR_18_1_FITS, t6a_seconds), 2))
 for t6a_case in CASES:
@@ -5975,12 +5975,11 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # runs without them; `validation` needs the quarterly validation matrix from #201, raises while it is
 # unavailable, and runs only an approved selection of its specs, read from the JSON list of
 # run specs at `ABACUS_6A_APPROVED_SELECTION`; the candidate matrix alone is not approval, and
-# an empty, duplicated, out-of-matrix or seed-incomplete selection, or one holding a `forecast_all` spec,
+# an empty, duplicated, out-of-matrix or seed-incomplete selection (checked for each case a fold holds),
 # raises before any fit, and any other period raises. Validation fits seeds 0, 1 and 2 and the test
 # period all five (DU-007); the validation matrix holds the default configuration only, and tuned
-# candidates reach it once the tuning freeze is wired in. Only the `cpi_only` case runs (`T6A_CASES`):
-# `forecast_all` is not enabled here (#77), so `ensemble.csv` carries no `forecast_all` column. The CPI and 29 auxiliary
-# labels are still built for every selected fold, before any worker starts, and passed to the inputs (D-089); `cpi_only` has λ = 0, so they do not enter its loss. It fits every selected (horizon, fold, seed) on Arm 1 in
+# candidates reach it once the tuning freeze is wired in. Both cases run (`T6A_CASES`) and a selection may hold either or both:
+# the CPI and 29 auxiliary labels are built for every selected fold, before any worker starts, and passed to the inputs (D-089); `cpi_only` has λ = 0, so they do not enter its loss, and `forecast_all` weights them. It fits every selected (horizon, fold, seed) on Arm 1 in
 # `ABACUS_6A_WORKERS` worker processes (default: 6, the fastest on an M1 Pro, fewer when the CPU limit or the available RAM allows fewer; the cap is printed), one thread each, so the forecasts
 # are bit-identical to a serial run (PR-19.6). The as-of frames depend on the origin only, so
 # only the selected folds' are built, each once, in parallel, and shared. Every fit has the joint
@@ -6012,7 +6011,7 @@ from abacus_core.model.walkforward import (
 from abacus_core.timing import VALIDATION_LABEL_BOUND
 from abacus_core.tuning.oos import frozen_specs, load_authority, run_frozen_matrix
 
-T6A_CASES = ("cpi_only",)                                             # forecast_all is not enabled here (#77)
+T6A_CASES = ("cpi_only", "forecast_all")
 if os.environ.get("ABACUS_6A_FULL") == "1":
     T6A_WORKERS = fit_workers()
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
@@ -6034,15 +6033,13 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             raise ValueError("the approved selection is empty")
         if len(set(t6a_approved)) != len(t6a_approved):
             raise ValueError("the approved selection repeats a spec")
-        if any(s.case not in T6A_CASES for s in t6a_approved):
-            raise ValueError("the approved selection holds a forecast_all spec; it waits on auxiliary labels (#77)")
         if not set(t6a_approved) <= set(t6a_validation_matrix):
             raise ValueError("the approved selection holds a spec outside the validation matrix")
-        t6a_expected, t6a_seen = {(case, seed) for case in T6A_CASES for seed in VALIDATION_SEEDS}, {}
+        t6a_seen = {}
         for t6a_spec in t6a_approved:
-            t6a_seen.setdefault((t6a_spec.horizon, t6a_spec.fold_id, t6a_spec.arm), set()).add((t6a_spec.case, t6a_spec.seed))
-        if any(group != t6a_expected for group in t6a_seen.values()):
-            raise ValueError("every selected fold needs the cpi_only case and all three validation seeds")
+            t6a_seen.setdefault((t6a_spec.horizon, t6a_spec.fold_id, t6a_spec.arm, t6a_spec.case), set()).add(t6a_spec.seed)
+        if any(seeds != set(VALIDATION_SEEDS) for seeds in t6a_seen.values()):
+            raise ValueError("every selected fold needs all three validation seeds for each case it holds")
         t6a_full_specs = tuple(sorted(t6a_approved))
     else:
         raise ValueError(f"ABACUS_6A_PERIOD must be 'test' or 'validation', not {T6A_PERIOD!r}")
@@ -6075,6 +6072,8 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             endpoint_known_at=t6a_aux.endpoint_known_at, label_known_by=fold.test_start, proxy_nodes=tuple(t312_nodes),
             proxy_first_vintage=t311_first_vintages, proxy_oldest_levels=t6a_aux.oldest_levels,
         )
+    if any(s.case == "forecast_all" and (s.horizon, s.fold_id) not in t6a_aux_labels for s in t6a_full_specs):   # unreachable while the loop above covers every fold
+        raise ValueError("forecast_all needs auxiliary labels, and none were built for one of its folds")
     t6a_frames = dict(zip(t6a_needed, map_forked(lambda p: t423_frame(month_ends[p])[0], t6a_needed, T6A_WORKERS)))
     t6a_clock["frames"] = time.perf_counter()
     print("6a.EXE frames:", len(t6a_frames), "in", round(t6a_clock["frames"] - t6a_clock["start"]), "s", flush=True)

@@ -185,11 +185,19 @@ class FitTests(unittest.TestCase):
         self.assertEqual([f.value for f in cpi_only.forecasts], [f.value for f in masked.forecasts])
         self.assertTrue(torch.equal(bits(cpi_only.h0), bits(masked.h0)))
 
-    def test_forecast_all_with_auxiliary_labels(self):               # K > 1 path
-        labelled = fit_one(spec("forecast_all"), inputs(aux="labelled"))
-        masked = fit_one(spec("forecast_all"), inputs(aux="masked"))
-        self.assertTrue(all(math.isfinite(f.value) for f in labelled.forecasts))
-        self.assertNotEqual(labelled.losses, masked.losses)
+    def test_forecast_all_differs_from_cpi_only_on_the_same_inputs(self):   # K > 1 path; D-062
+        data = inputs(aux="labelled")
+        cpi_only = fit_one(spec("cpi_only"), data)
+        forecast_all = fit_one(spec("forecast_all"), data)
+        self.assertTrue(all(math.isfinite(f.value) for f in forecast_all.forecasts))
+        self.assertNotEqual(cpi_only.losses, forecast_all.losses)
+
+    def test_cpi_only_unchanged_by_attached_aux(self):               # D-062 extended: lambda = 0 makes the labels inert
+        k1 = fit_one(spec("cpi_only"), inputs(aux="none"))
+        labelled = fit_one(spec("cpi_only"), inputs(aux="labelled"))
+        self.assertEqual(k1.losses, labelled.losses)
+        self.assertEqual([f.value for f in k1.forecasts], [f.value for f in labelled.forecasts])
+        self.assertTrue(torch.equal(bits(k1.h0), bits(labelled.h0)))
 
     def test_target_scale_skips_absent_nodes(self):                  # D-052: a label counts only if its node is present
         data = inputs(aux="labelled", absent_until=12)
