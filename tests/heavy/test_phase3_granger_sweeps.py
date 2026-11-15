@@ -1,7 +1,7 @@
 """Task 3.4.1 (D-035): the 1,000-seed sweeps of the Arm 1 Granger-BH estimator.
 
-Heavy tier: about twenty minutes. Runs nightly and on pull requests that change
-the notebook, the harness or anything they read. The quick protocol and
+Heavy tier: about twenty minutes. Runs nightly, on a manual dispatch, and on a
+pull request labelled run-heavy that changes the notebook, the harness or anything they read. The quick protocol and
 Invariant 5 checks stay in tests/shared/test_phase3_granger_harness.py, whose
 helpers these tests reuse. The test bodies are unchanged from that file.
 """

@@ -589,11 +589,38 @@ The shared-tests job has two tiers. The fast tier (`tests/shared`,
 `notebook/tests`, `tests/tooling`) runs on every non-draft pull request and
 takes a few minutes. The heavy tier (`tests/heavy`) executes the whole
 notebook once, end to end, and runs the 1,000-seed Granger sweeps; it takes
-over an hour. It runs when a pull request changes one of its inputs
+over two hours on CI. It runs nightly on `main` and on a manual dispatch,
+but not on a push to `main`. A pull request runs it only
+when it carries the `run-heavy` label and changes one of its inputs
 (`HEAVY_INPUTS` in `gate-scope.sh`: the notebook, `src/abacus_core/`,
 `data/`, `config/`, `resources/`, the harness helpers, the image and the
-shared workflow), nightly on `main`, and in the merge queue, but not on a
-push to `main`. A test belongs in `tests/heavy` when it takes minutes and
+shared workflow); adding the label re-runs the job. A nightly run that fails,
+is cancelled or times out opens an issue, or comments on the open one. While
+that issue is open, `abacus-shared-tests` fails on every pull request
+(`nightly-block.sh`), so nothing merges to `main`; the pull request that fixes
+the nightly run carries the `fixes-nightly` label, and closing the issue lifts
+the block (re-run a blocked pull request's checks afterwards). A pull request
+whose checks passed before the nightly run failed is not re-checked.
+
+**Run the heavy tier yourself before merging.** A pull request that changes
+the notebook or anything it reads (`HEAVY_INPUTS`) should pass the heavy tier
+once before it merges, so a break is caught on the branch rather than by the
+next nightly run. Do it after approval, on the commit you intend to merge,
+because a later push leaves the run behind:
+
+```bash
+gh workflow run shared-tests.yml --ref <branch>
+gh run list --workflow shared-tests.yml --branch <branch> --limit 1   # find the run
+```
+
+or Actions → Shared and notebook tests → Run workflow, choosing the branch.
+A manual run always runs the heavy tier. Adding the `run-heavy` label does the
+same from the pull request itself. Link the run in the PR's Testing section. The
+manual run reports `abacus-shared-tests` on that commit, so a failure there
+also shows on the pull request and blocks the merge. A docs-only or
+tooling-only pull request doesn't need it.
+
+A test belongs in `tests/heavy` when it takes minutes and
 what it proves cannot change unless one of those inputs does. Run it locally
 with `python scripts/run_required_suite.py tests/heavy` inside the image. This covers most
 of `verify-local.sh`'s steps 1–2, though it omits step 2's `python -m

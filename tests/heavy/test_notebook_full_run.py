@@ -1,8 +1,8 @@
 """Execute the whole notebook once, end to end, as the exported script.
 
 This is the heavy tier: one execution takes tens of minutes because it runs
-the real Phase 3 computation. It runs nightly and on pull requests that change
-the notebook or anything it reads, not on every pull request. The fast checks
+the real Phase 3 computation. It runs nightly, on a manual dispatch, and on a
+pull request labelled run-heavy that changes the notebook or anything it reads. The fast checks
 on the notebook's loading cells live in notebook/tests/test_starter_notebook.py.
 """
 
