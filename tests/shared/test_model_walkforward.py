@@ -694,15 +694,18 @@ class JointAdapterTests(unittest.TestCase):
     def test_history_adapter_builds_test_rows_at_the_lag_it_is_given(self):
         parts = wired_fold()
         case = self.joint(parts=parts)
-        design = decomp.build_joint_design(
-            build_ar_design(
-                parts.cpi_histories, fold=parts.fold, horizon=parts.horizon, labels=parts.labels.tolist(),
-                label_known_at=[pd.Timestamp("1989-01-01")] * len(parts.labels), lag_months=2),
-            parts.component_histories, lag_months=2)
+        def design_at(lag):
+            return decomp.build_joint_design(
+                build_ar_design(
+                    parts.cpi_histories, fold=parts.fold, horizon=parts.horizon, labels=parts.labels.tolist(),
+                    label_known_at=[pd.Timestamp("1989-01-01")] * len(parts.labels), lag_months=lag),
+                parts.component_histories, lag_months=lag)
+        design = design_at(2)
         rows = decomp.build_joint_test_rows(
             design, parts.cpi_histories, parts.component_histories, fold=parts.fold, labels=parts.labels, lag_months=2)
         lag_one = decomp.build_joint_test_rows(
-            design, parts.cpi_histories, parts.component_histories, fold=parts.fold, labels=parts.labels, lag_months=1)
+            design_at(1), parts.cpi_histories, parts.component_histories, fold=parts.fold, labels=parts.labels,
+            lag_months=1)
         self.assertFalse(torch.equal(torch.as_tensor(rows.ar_matrix), torch.as_tensor(lag_one.ar_matrix)))   # the lag changes the row
         data = self.from_histories(case, lag_months=2)
         expected = build_joint_fold_inputs(

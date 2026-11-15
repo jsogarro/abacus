@@ -8,6 +8,7 @@ only ever sees an already-selected raw history.
 """
 import json
 import unittest
+from dataclasses import replace
 from functools import lru_cache
 from hashlib import sha256
 from pathlib import Path
@@ -168,7 +169,7 @@ def wired_fold(horizon=6, *, seed=0, periods=96, train_months=60, **design_optio
     )
 
 
-def wired_design(parts):
+def wired_design(parts, lag_months=1):
     """The joint design over a fold's parts, built only from what the design builders read."""
     ar_design = build_ar_design(
         parts.cpi_histories,
@@ -176,10 +177,10 @@ def wired_design(parts):
         horizon=parts.horizon,
         labels=parts.labels,
         label_known_at=[pd.Timestamp("1989-01-01")] * len(parts.labels),
-        lag_months=1,
+        lag_months=lag_months,
         **parts.design_options,
     )
-    return build_joint_design(ar_design, parts.component_histories, lag_months=1)
+    return build_joint_design(ar_design, parts.component_histories, lag_months=lag_months)
 
 
 def wired_fit(parts):
@@ -638,7 +639,7 @@ class JointFitTests(unittest.TestCase):
         duplicated = JointDesign(
             horizon=design.horizon, window=design.window, ar_names=design.ar_names,
             spread_names=design.spread_names, rows=rows, exclusions=design.exclusions,
-            ar_rows=design.ar_rows,
+            ar_rows=design.ar_rows, lag_months=design.lag_months,
         )
         _, _, report = fit_joint_heads(duplicated, target_mean=0.0)
         self.assertTrue(report.rank_deficient)
@@ -650,7 +651,7 @@ class JointFitTests(unittest.TestCase):
         empty = JointDesign(
             horizon=design.horizon, window=design.window, ar_names=design.ar_names,
             spread_names=design.spread_names, rows=(), exclusions=design.exclusions,
-            ar_rows=design.ar_rows,
+            ar_rows=design.ar_rows, lag_months=design.lag_months,
         )
         with self.assertRaises(DecompositionError) as caught:
             fit_joint_heads(empty, target_mean=0.0)
@@ -677,7 +678,7 @@ class JointFitTests(unittest.TestCase):
                 for row in design.rows
             ),
             exclusions=design.exclusions,
-            ar_rows=design.ar_rows,
+            ar_rows=design.ar_rows, lag_months=design.lag_months,
         )
         with self.assertRaises(DecompositionError) as caught:
             fit_joint_heads(narrowed, target_mean=0.0)
@@ -1060,7 +1061,7 @@ class FitFoldHeadsTests(unittest.TestCase):
         self.assertIn("sd6", design.ar_names)
         rows = decomp.build_joint_test_rows(
             design, parts.cpi_histories, parts.component_histories,
-            fold=parts.fold, labels=parts.labels, lag_months=1,
+            fold=parts.fold, labels=parts.labels,
         )
         self.assertEqual(rows.ar_matrix.shape[1], len(design.ar_names))
         first = rows.positions[0]
@@ -1092,7 +1093,7 @@ class JointTestRowsTests(unittest.TestCase):
     def rows(self, parts):
         return decomp.build_joint_test_rows(
             wired_design(parts), parts.cpi_histories, parts.component_histories,
-            fold=parts.fold, labels=parts.labels, lag_months=1,
+            fold=parts.fold, labels=parts.labels,
         )
 
     def with_cpi_gap(self, parts, position):
@@ -1148,12 +1149,142 @@ class JointTestRowsTests(unittest.TestCase):
                     )
 
     def test_a_gap_at_a_labelled_origin_raises(self):
-        for add_gap, error in ((self.with_cpi_gap, ArSkipError), (self.with_component_gap, DecompositionError)):
+        for add_gap, error in (
+            (self.with_cpi_gap, decomp._IncompleteArHistory),
+            (self.with_component_gap, decomp._IncompleteComponentHistory),
+        ):
             with self.subTest(error=error.__name__):
                 parts = wired_fold()
                 add_gap(parts, parts.fold.test_positions[5])
                 with self.assertRaises(error):
                     self.rows(parts)
+
+    def test_a_cpi_gap_does_not_hide_malformed_components(self):
+        parts = wired_fold()
+        design = wired_design(parts)
+        position = parts.fold.test_positions[5]
+        parts.labels[position] = np.nan
+        self.with_cpi_gap(parts, position)
+        histories = dict(parts.component_histories[position])
+        histories[FOOD_NODE] = histories[FOOD_NODE].iloc[::-1]
+        parts.component_histories[position] = histories
+        with self.assertRaises(DecompositionError):
+            decomp.build_joint_test_rows(
+                design, parts.cpi_histories, parts.component_histories,
+                fold=parts.fold, labels=parts.labels,
+            )
+
+    def test_a_component_gap_does_not_hide_a_malformed_cpi_history(self):
+        parts = wired_fold()
+        design = wired_design(parts)
+        position = parts.fold.test_positions[5]
+        parts.labels[position] = np.nan
+        self.with_component_gap(parts, position)
+        parts.cpi_histories[position] = parts.cpi_histories[position].iloc[::-1]
+        with self.assertRaises(ArSkipError):
+            decomp.build_joint_test_rows(
+                design, parts.cpi_histories, parts.component_histories,
+                fold=parts.fold, labels=parts.labels,
+            )
+
+    def test_gaps_in_both_histories_record_the_cpi_reason_once(self):
+        parts = wired_fold()
+        position = parts.fold.test_positions[5]
+        parts.labels[position] = np.nan
+        self.with_cpi_gap(parts, position)
+        self.with_component_gap(parts, position)
+        exclusions = self.rows(parts).exclusions
+        self.assertEqual([e.position for e in exclusions], [position])
+        self.assertEqual(exclusions[0].reason, EXCLUSION_INCOMPLETE_HISTORY)
+
+    def test_rows_use_the_lag_the_design_was_built_with(self):
+        parts = wired_fold()
+        design = wired_design(parts, lag_months=2)
+        self.assertEqual(design.lag_months, 2)
+        rows = decomp.build_joint_test_rows(
+            design, parts.cpi_histories, parts.component_histories,
+            fold=parts.fold, labels=parts.labels,
+        )
+        position = rows.positions[0]
+        origin = parts.fold.month_ends[position]
+        np.testing.assert_array_equal(
+            rows.ar_matrix[0],
+            build_ar_features(parts.cpi_histories[position], origin=origin, horizon=6, lag_months=2).values,
+        )
+        np.testing.assert_array_equal(
+            rows.spread_matrix[0],
+            build_spread_features(parts.component_histories[position], origin=origin, horizon=6, lag_months=2).values,
+        )
+
+    def test_an_ar_design_joined_at_another_lag_raises(self):
+        parts = wired_fold()
+        ar_design = build_ar_design(
+            parts.cpi_histories,
+            fold=parts.fold,
+            horizon=parts.horizon,
+            labels=parts.labels,
+            label_known_at=[pd.Timestamp("1989-01-01")] * len(parts.labels),
+            lag_months=2,
+            **parts.design_options,
+        )
+        self.assertEqual(ar_design.lag_months, 2)
+        with self.assertRaises(DecompositionError) as caught:
+            build_joint_design(ar_design, parts.component_histories, lag_months=1)
+        self.assertIn("1", str(caught.exception))
+        self.assertIn("2", str(caught.exception))
+
+    def test_a_design_from_another_fold_raises(self):
+        parts = wired_fold()
+        design = wired_design(parts)
+        outside = parts.fold.test_positions[0]
+        foreign = replace(design, rows=(*design.rows, replace(design.rows[-1], position=outside)))
+        with self.assertRaises(DecompositionError) as caught:
+            decomp.build_joint_test_rows(
+                foreign, parts.cpi_histories, parts.component_histories,
+                fold=parts.fold, labels=parts.labels,
+            )
+        self.assertIn(str(outside), str(caught.exception))
+
+    def test_a_foreign_position_in_neither_window_raises(self):
+        parts = wired_fold()
+        design = wired_design(parts)
+        outside = len(parts.fold.month_ends) + 5
+        foreign = replace(design, rows=(*design.rows, replace(design.rows[-1], position=outside)))
+        with self.assertRaises(DecompositionError) as caught:
+            decomp.build_joint_test_rows(
+                foreign, parts.cpi_histories, parts.component_histories,
+                fold=parts.fold, labels=parts.labels,
+            )
+        self.assertIn(str(outside), str(caught.exception))
+
+    def test_gaps_in_both_histories_at_a_labelled_origin_raise_the_cpi_error(self):
+        parts = wired_fold()
+        position = parts.fold.test_positions[5]
+        self.with_cpi_gap(parts, position)
+        self.with_component_gap(parts, position)
+        with self.assertRaises(decomp._IncompleteArHistory):
+            self.rows(parts)
+
+    def test_a_stated_lag_must_match_the_design(self):
+        parts = wired_fold()
+        design = wired_design(parts, lag_months=2)
+        stated = decomp.build_joint_test_rows(
+            design, parts.cpi_histories, parts.component_histories,
+            fold=parts.fold, labels=parts.labels, lag_months=2,
+        )
+        omitted = decomp.build_joint_test_rows(
+            design, parts.cpi_histories, parts.component_histories,
+            fold=parts.fold, labels=parts.labels,
+        )
+        np.testing.assert_array_equal(stated.ar_matrix, omitted.ar_matrix)
+        np.testing.assert_array_equal(stated.spread_matrix, omitted.spread_matrix)
+        with self.assertRaises(DecompositionError) as caught:
+            decomp.build_joint_test_rows(
+                design, parts.cpi_histories, parts.component_histories,
+                fold=parts.fold, labels=parts.labels, lag_months=1,
+            )
+        self.assertIn("1", str(caught.exception))
+        self.assertIn("2", str(caught.exception))
 
     def test_differing_anchors_raise_with_or_without_a_label(self):
         for labelled in (True, False):
@@ -1169,6 +1300,14 @@ class JointTestRowsTests(unittest.TestCase):
                     self.rows(parts)
                 self.assertIn("anchor", str(caught.exception))
 
+    def test_a_late_cpi_release_raises_on_the_anchor_mismatch(self):
+        parts = wired_fold()
+        position = parts.fold.test_positions[5]
+        parts.cpi_histories[position] = parts.cpi_histories[position].iloc[:-3]
+        with self.assertRaises(DecompositionError) as caught:
+            self.rows(parts)
+        self.assertIn("anchor", str(caught.exception))
+
     def test_a_test_origin_with_no_history_raises_with_or_without_a_label(self):
         for labelled in (True, False):
             with self.subTest(labelled=labelled):
@@ -1181,7 +1320,7 @@ class JointTestRowsTests(unittest.TestCase):
                 with self.assertRaises(DecompositionError) as caught:
                     decomp.build_joint_test_rows(
                         design, parts.cpi_histories, parts.component_histories,
-                        fold=parts.fold, labels=parts.labels, lag_months=1,
+                        fold=parts.fold, labels=parts.labels,
                     )
                 self.assertIn(str(position), str(caught.exception))
 
@@ -1190,7 +1329,7 @@ class JointTestRowsTests(unittest.TestCase):
         with self.assertRaises(DecompositionError):
             decomp.build_joint_test_rows(
                 wired_design(parts), parts.cpi_histories, parts.component_histories,
-                fold=parts.fold, labels=parts.labels[:-1], lag_months=1,
+                fold=parts.fold, labels=parts.labels[:-1],
             )
 
     def test_a_missing_component_history_raises_with_or_without_a_label(self):
@@ -1233,7 +1372,7 @@ class JointTestRowsTests(unittest.TestCase):
                         with self.assertRaises(error):
                             decomp.build_joint_test_rows(
                                 design, parts.cpi_histories, parts.component_histories,
-                                fold=parts.fold, labels=parts.labels, lag_months=1,
+                                fold=parts.fold, labels=parts.labels,
                             )
 
 
@@ -1296,18 +1435,15 @@ class TrainedPathTests(unittest.TestCase):
             self.assertFalse(torch.equal(start, end.detach()))
 
     def test_masked_auxiliaries_match_cpi_only(self):                          # D-062 with heads attached
-        # Bitwise only for the first update. Once g is nonzero, a float32 sum over [B, K] and
-        # over [B, 1] can round differently in the last bit, so later updates agree to rounding.
-        cpi_only = self.train((0,), epochs=1)
-        forecast_all = self.train((0, 2, 4), epochs=1)
-        self.assertEqual(cpi_only.losses, forecast_all.losses)
-        for left, right in zip(cpi_only.after, forecast_all.after):
-            self.assertTrue(torch.equal(left, right))
-        cpi_only = self.train((0,), epochs=5)
-        forecast_all = self.train((0, 2, 4), epochs=5)
-        np.testing.assert_allclose(cpi_only.losses, forecast_all.losses, rtol=1e-5, atol=0)
-        for left, right in zip(cpi_only.after, forecast_all.after):
-            torch.testing.assert_close(left.detach(), right.detach(), rtol=1e-4, atol=1e-5)
+        # Weights of the two heads stay bitwise equal after 1, 5 and 20 updates. Only the
+        # reported loss can differ, in the last bit, because a float32 sum over [B, K] and over [B, 1] may round differently.
+        for epochs in (1, 5, 20):
+            with self.subTest(epochs=epochs):
+                cpi_only = self.train((0,), epochs=epochs)
+                forecast_all = self.train((0, 2, 4), epochs=epochs)
+                np.testing.assert_allclose(cpi_only.losses, forecast_all.losses, rtol=1e-5, atol=0)
+                for left, right in zip(cpi_only.after, forecast_all.after):
+                    self.assertTrue(torch.equal(left, right))
 
 
 class RecombinationDiagnosticTests(unittest.TestCase):
