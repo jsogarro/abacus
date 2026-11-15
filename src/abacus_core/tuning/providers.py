@@ -55,6 +55,7 @@ from ..model.tensors import OBSERVED, PanelTensor, build_panel_tensor, fit_node_
 from ..model.tcn import KERNEL_SIZE, dilations_for_horizon, receptive_field
 from ..timing import VALIDATION_LABEL_BOUND, FoldWindow
 from .protocol import FIRST_TEST_FOLD_ID, Readiness
+from .registry import DF_FLOORS, INITIAL_DF_FLOOR
 
 __all__: tuple[str, ...] = (
     "PROVIDER_SCHEMA",
@@ -113,6 +114,15 @@ class FoldProvider(Protocol):
         """One validation fold, or raise rather than return a stand-in."""
         ...
 
+    def graph(self, horizon: int, fold_id: int, df_floor: int = INITIAL_DF_FLOOR) -> FoldGraph:
+        """The fold's graph as screened at ``df_floor``, or raise.
+
+        The floor is the one graph axis DU-007 tunes, so a provider answers per
+        floor rather than per fold.  A floor it does not hold is refused by name
+        instead of substituted.
+        """
+        ...
+
 
 class DataProvider(FoldProvider, Protocol):
     """Everything ``fit_one_fold`` needs, keyed by ``(horizon, fold)``."""
@@ -127,14 +137,22 @@ class DataProvider(FoldProvider, Protocol):
         """Target positions, CPI first; ``len(target_nodes) - 1`` is D.062's ``n_aux``."""
         ...
 
-    def fold_inputs(self, horizon: int, fold_id: int) -> FoldInputs:
-        """The complete fit bundle, or a raised failure — never a partial one.
+    def fold_inputs(
+        self, horizon: int, fold_id: int, df_floor: int = INITIAL_DF_FLOOR
+    ) -> FoldInputs:
+        """The complete fit bundle at ``df_floor``, or a raised failure — never a partial
+        one.
 
         The bundle must cover the fold's **test** origins as well as its
         training ones: an as-of panel and a CPI/component history per test
         position, since the held-out rows the registered objective scores are
         built from them.  A provider that supplies training inputs only is
         refused rather than allowed to report an unscorable fold.
+
+        ``df_floor`` names the graph the fit reads.  It defaults to the
+        registered baseline so a caller that does not tune the floor is
+        unchanged; a floor the provider does not hold is refused rather than
+        substituted.
         """
         ...
 
@@ -172,7 +190,7 @@ class CanonicalInputs:
     target_nodes: tuple[int, ...]
     lag_months: int
     label_known_at: tuple[pd.Timestamp, ...]
-    graphs: Mapping[tuple[int, int], FoldGraph]
+    graphs: Mapping[tuple[int, int, int], FoldGraph]
     label_bound: DateLike = VALIDATION_LABEL_BOUND
     endpoint_known_at: pd.DataFrame | None = None
     proxy_nodes: tuple[str, ...] = ()
@@ -223,6 +241,32 @@ class CanonicalInputs:
         missing = [node for node in self.node_ids if node not in self.levels.columns]
         if missing:
             raise ReadinessError(f"levels has no column for nodes {missing}")
+        if not self.graphs:
+            raise ReadinessError("canonical inputs carry no graphs")
+        for key, graph in self.graphs.items():
+            if len(key) != 3 or any(type(part) is not int for part in key):
+                raise ReadinessError(
+                    "graphs must be keyed by (horizon, fold id, df floor); "
+                    f"got {key!r}"
+                )
+            horizon, fold_id, floor = key
+            if floor not in DF_FLOORS:
+                raise ReadinessError(
+                    f"graph {key!r} names df floor {floor}, not one of {DF_FLOORS}"
+                )
+            if not isinstance(graph, FoldGraph):
+                raise ReadinessError(f"graph {key!r} is not a FoldGraph")
+            if graph.df_floor != floor:
+                raise ReadinessError(
+                    f"graph {key!r} is recorded at df floor {graph.df_floor}, "
+                    f"which is not its key's floor {floor}"
+                )
+            known = {fold.fold_id for fold in self.folds.get(horizon, ())}
+            if fold_id not in known:
+                raise ReadinessError(
+                    f"graph {key!r} names fold {fold_id}, which is not a validation "
+                    f"fold at h={horizon}"
+                )
         if not isinstance(self.levels.index, pd.PeriodIndex) or self.levels.index.freqstr != "M":
             raise ReadinessError("levels must be indexed by a monthly PeriodIndex")
         if len(self.label_known_at) != len(self.levels):
@@ -428,15 +472,36 @@ class RealDataProvider:
             present[position] = window[:, :, OBSERVED].bool().any(dim=0)
         return present
 
-    def fold_inputs(self, horizon: int, fold_id: int) -> FoldInputs:
+    def graph(
+        self, horizon: int, fold_id: int, df_floor: int = INITIAL_DF_FLOOR
+    ) -> FoldGraph:
+        """The fold's graph as screened at ``df_floor``, or a refusal naming what is present.
+
+        A floor this bundle does not hold is refused by name rather than
+        substituted: the floor is the one graph axis DU-007 tunes, and fitting a
+        floor-15 candidate on a floor-30 graph would record a configuration that
+        never existed.
+        """
+        steps = _check_horizon(horizon, self.horizons)
+        if type(df_floor) is not int or df_floor not in DF_FLOORS:
+            raise ReadinessError(f"df floor {df_floor!r} is not one of {DF_FLOORS}")
+        graph = self._inputs.graphs.get((steps, fold_id, df_floor))
+        if graph is not None:
+            return graph
+        present = sorted(
+            floor for (h, f, floor) in self._inputs.graphs if h == steps and f == fold_id
+        )
+        raise ReadinessError(
+            f"no graph for horizon {steps} fold {fold_id} at df floor {df_floor}; "
+            f"this bundle holds floors {present or '[]'} for that fold"
+        )
+
+    def fold_inputs(
+        self, horizon: int, fold_id: int, df_floor: int = INITIAL_DF_FLOOR
+    ) -> FoldInputs:
         steps = _check_horizon(horizon, self.horizons)
         fold = self.fold(steps, fold_id)
-        graph = self._inputs.graphs.get((steps, fold_id))
-        if graph is None:
-            raise ReadinessError(
-                f"no graph for horizon {steps} fold {fold_id}: "
-                "the df-floor graph of that fold has not been built"
-            )
+        graph = self.graph(steps, fold_id, df_floor)
         absent = [position for position in fold.train_positions if position not in self._inputs.asof_frames]
         if absent:
             raise ReadinessError(
@@ -520,8 +585,16 @@ def provider_readiness(inputs: CanonicalInputs | None) -> Readiness:
     reasons: list[str] = []
     for horizon, folds in inputs.folds.items():
         for fold in folds:
-            if (horizon, fold.fold_id) not in inputs.graphs:
-                reasons.append(f"h={horizon} fold {fold.fold_id} has no df-floor graph")
+            missing_floors = [
+                floor
+                for floor in DF_FLOORS
+                if (horizon, fold.fold_id, floor) not in inputs.graphs
+            ]
+            if missing_floors:
+                reasons.append(
+                    f"h={horizon} fold {fold.fold_id} has no df-floor graph at "
+                    f"floors {missing_floors}"
+                )
             absent = [position for position in fold.train_positions if position not in inputs.asof_frames]
             if absent:
                 reasons.append(
@@ -570,25 +643,42 @@ SYNTHETIC_LOG_NODES: Final[frozenset[str]] = frozenset(
 )
 
 
-def _synthetic_graph() -> FoldGraph:
-    """A fixed chain over the synthetic nodes at the initial approved df floor."""
+def _synthetic_graph(df_floor: int = INITIAL_DF_FLOOR) -> FoldGraph:
+    """A fixed chain over the synthetic nodes, recorded at ``df_floor``.
+
+    The structure is the same at every floor on purpose: the synthetic bundle
+    exists to exercise the contract, and what matters is that three distinct
+    floors are present and each is recorded with its own floor.
+    """
     nodes = len(SYNTHETIC_NODES)
     sources = list(range(nodes))
     targets = [(node + 1) % nodes for node in range(nodes)]
     return FoldGraph(
         edge_index=torch.tensor([sources, targets], dtype=torch.int64),
         edge_type=torch.zeros(nodes, dtype=torch.int64),
-        df_floor=30,
+        df_floor=df_floor,
     )
 
 
 def _synthetic_fold(
-    month_ends: tuple[pd.Timestamp, ...], horizon: int, train_months: int
+    month_ends: tuple[pd.Timestamp, ...],
+    horizon: int,
+    train_months: int,
+    *,
+    fold_id: int = 0,
+    step_months: int = 0,
 ) -> FoldWindow:
+    """One synthetic validation fold; ``step_months`` moves a later fold's windows on.
+
+    A second fold exists so the per-fold scaler can be tested: two folds whose
+    training windows differ must be scaled differently (D-044), and a single
+    fold cannot show that.
+    """
     embargo = max(3, horizon - 1)
-    train = tuple(range(train_months))
-    purge = tuple(range(train_months, train_months + horizon))
-    after_purge = train_months + horizon
+    start = train_months + fold_id * step_months
+    train = tuple(range(start))
+    purge = tuple(range(start, start + horizon))
+    after_purge = start + horizon
     embargo_positions = tuple(range(after_purge, after_purge + embargo))
     test_start = after_purge + embargo
     return FoldWindow(
@@ -598,8 +688,10 @@ def _synthetic_fold(
         purge_positions=purge,
         embargo_positions=embargo_positions,
         month_ends=month_ends,
-        policy_identity=hashlib.sha256(f"synthetic-provider h={horizon}".encode()).hexdigest(),
-        fold_id=0,
+        policy_identity=hashlib.sha256(
+            f"synthetic-provider h={horizon} fold={fold_id}".encode()
+        ).hexdigest(),
+        fold_id=fold_id,
     )
 
 
@@ -622,6 +714,8 @@ class SyntheticProvider:
         horizons: Sequence[int] = (1,),
         seasonal_nodes: Sequence[str] = ("CPIAUCNS", "CPILFENS", "CPIUFDNS", "CPIENGNS"),
         proxy_nodes: Sequence[str] = (),
+        folds_per_horizon: int = 1,
+        fold_step_months: int = 6,
     ) -> None:
         if type(periods) is not int or periods < 24:
             raise ReadinessError("periods must be an integer of at least 24 months")
@@ -629,13 +723,38 @@ class SyntheticProvider:
             raise ReadinessError("train_months must be an integer of at least 13")
         if any(horizon not in AR_HORIZONS for horizon in horizons):
             raise ReadinessError(f"horizons must come from {AR_HORIZONS}")
+        if type(folds_per_horizon) is not int or folds_per_horizon < 1:
+            raise ReadinessError("folds_per_horizon must be a positive integer")
+        if type(fold_step_months) is not int or fold_step_months < 1:
+            raise ReadinessError("fold_step_months must be a positive integer")
+        if folds_per_horizon > FIRST_TEST_FOLD_ID:
+            raise ReadinessError(
+                f"folds_per_horizon must stay below the test period boundary "
+                f"{FIRST_TEST_FOLD_ID}"
+            )
         months = pd.period_range("2000-01", periods=periods, freq="M")
         ends = pd.date_range("2000-01-31", periods=periods, freq="ME")
         month_ends = tuple(pd.Timestamp(value) for value in ends)
         folds = {
-            horizon: (_synthetic_fold(month_ends, horizon, train_months),)
+            horizon: tuple(
+                _synthetic_fold(
+                    month_ends,
+                    horizon,
+                    train_months,
+                    fold_id=fold_id,
+                    step_months=fold_step_months,
+                )
+                for fold_id in range(folds_per_horizon)
+            )
             for horizon in horizons
         }
+        for fold_set in folds.values():
+            last = fold_set[-1]
+            if last.test_positions[-1] >= periods:
+                raise ReadinessError(
+                    "periods is too short for folds_per_horizon at "
+                    f"fold_step_months {fold_step_months}"
+                )
         levels = self._series(months, seed)
         representation = levels.copy()
         for node in SYNTHETIC_LOG_NODES & set(levels.columns):
@@ -674,9 +793,10 @@ class SyntheticProvider:
                 pd.Timestamp(value) + pd.offsets.MonthEnd(2) for value in month_ends
             ),
             graphs={
-                (horizon, fold.fold_id): _synthetic_graph()
+                (horizon, fold.fold_id, floor): _synthetic_graph(floor)
                 for horizon, fold_set in folds.items()
                 for fold in fold_set
+                for floor in DF_FLOORS
             },
             proxy_nodes=proxied,
             # The synthetic bundle has no vintage structure, so the oldest vintage is
@@ -728,5 +848,12 @@ class SyntheticProvider:
     def fold(self, horizon: int, fold_id: int) -> FoldWindow:
         return self._provider.fold(horizon, fold_id)
 
-    def fold_inputs(self, horizon: int, fold_id: int) -> FoldInputs:
-        return self._provider.fold_inputs(horizon, fold_id)
+    def graph(
+        self, horizon: int, fold_id: int, df_floor: int = INITIAL_DF_FLOOR
+    ) -> FoldGraph:
+        return self._provider.graph(horizon, fold_id, df_floor)
+
+    def fold_inputs(
+        self, horizon: int, fold_id: int, df_floor: int = INITIAL_DF_FLOOR
+    ) -> FoldInputs:
+        return self._provider.fold_inputs(horizon, fold_id, df_floor)

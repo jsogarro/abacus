@@ -19,6 +19,7 @@ import torch
 
 from abacus_core.experiment_contracts import ContractViolation
 from abacus_core.model.fold_fit import HeadSpec, NeuralSpec, fit_one_fold
+from abacus_core.model.tensors import VALUE
 from abacus_core.timing import FoldWindow
 from abacus_core.tuning.providers import (
     CANONICAL_PREREQUISITES,
@@ -73,11 +74,43 @@ class SyntheticProviderTests(unittest.TestCase):
         with self.assertRaises(ReadinessError):
             RealDataProvider(partial).fold_inputs(1, 0)
 
-    def test_a_missing_graph_is_a_readiness_failure(self):
+    def test_a_bundle_without_any_graph_is_refused_at_construction(self):
         synthetic = provider()
-        partial = replace(synthetic.canonical_inputs, graphs={})
-        with self.assertRaises(ReadinessError):
-            RealDataProvider(partial).fold_inputs(1, 0)
+        with self.assertRaisesRegex(ReadinessError, "carry no graphs"):
+            replace(synthetic.canonical_inputs, graphs={})
+
+    def test_a_missing_floor_is_a_readiness_failure_naming_the_floor(self):
+        synthetic = provider()
+        inputs = synthetic.canonical_inputs
+        partial = replace(
+            inputs,
+            graphs={k: v for k, v in inputs.graphs.items() if k[2] != 15},
+        )
+        readiness = provider_readiness(partial)
+        self.assertEqual(readiness.state, "blocked")
+        self.assertTrue(any("15" in reason for reason in readiness.reasons))
+        with self.assertRaises(ReadinessError) as raised:
+            RealDataProvider(partial).fold_inputs(1, 0, 15)
+        message = str(raised.exception)
+        self.assertIn("15", message)
+        self.assertIn("20", message)
+
+    def test_every_approved_floor_is_served_and_records_its_own_floor(self):
+        synthetic = provider()
+        for floor in (15, 20, 30):
+            with self.subTest(floor=floor):
+                inputs = synthetic.fold_inputs(1, 0, floor)
+                self.assertEqual(inputs.graph.df_floor, floor)
+
+    def test_the_default_floor_is_the_registered_baseline(self):
+        synthetic = provider()
+        self.assertEqual(synthetic.fold_inputs(1, 0).graph.df_floor, 30)
+        self.assertEqual(synthetic.fold_inputs(1, 0, 30).graph.df_floor, 30)
+
+    def test_an_unapproved_floor_is_refused(self):
+        synthetic = provider()
+        with self.assertRaisesRegex(ReadinessError, "not one of"):
+            synthetic.fold_inputs(1, 0, 25)
 
     def test_a_missing_test_origin_panel_is_a_readiness_failure(self):
         synthetic = provider()
@@ -127,6 +160,110 @@ class SyntheticProviderTests(unittest.TestCase):
         )
         with self.assertRaises(ReadinessError):
             RealDataProvider(partial).fold_inputs(1, 0)
+
+
+class FoldScalerTests(unittest.TestCase):
+    """D-044: one scaler per fold, fitted on that fold's training rows.
+
+    The scaler is "fitted once, on the training rows of the history as known at
+    the fold's first test origin, and applied to every sample in the fold".  Four
+    plausible wrong readings each have a test here, because the correct one is
+    not distinguishable from them on a single fold: shared across folds,
+    latest-vintage, train-plus-test, and refitted per origin.
+    """
+
+    @staticmethod
+    def provider() -> SyntheticProvider:
+        return SyntheticProvider(
+            periods=96,
+            train_months=36,
+            horizons=(1,),
+            folds_per_horizon=2,
+            fold_step_months=6,
+        )
+
+    @staticmethod
+    def value(panel, month: pd.Period, node: int = 0) -> float:
+        """The standardised ``value`` feature for one month in one panel."""
+        position = panel.months.get_loc(month)
+        return float(panel.features[position, node, VALUE])
+
+    def test_two_folds_scale_the_same_month_by_their_own_training_rows(self) -> None:
+        """A shared scaler would return the same standardised value for both."""
+        synthetic = self.provider()
+        first = synthetic.fold_inputs(1, 0)
+        second = synthetic.fold_inputs(1, 1)
+        month = first.fold.month_ends[first.fold.train_positions[-1]].to_period("M")
+        left = self.value(first.panels[first.fold.test_positions[0]], month)
+        right = self.value(second.panels[second.fold.test_positions[0]], month)
+        self.assertNotEqual(left, right)
+
+    def test_one_scaler_per_fold_not_one_per_origin(self) -> None:
+        """A per-origin scaler would move a training month's value when a *different*
+        training month is revised in a later frame.
+
+        The probe month itself is never revised, so only the scaler can change it.
+        """
+        synthetic = self.provider()
+        inputs = synthetic.canonical_inputs
+        fold = synthetic.fold(1, 0)
+        anchor = fold.test_positions[0]
+        last = fold.test_positions[-1]
+        probe = fold.month_ends[fold.train_positions[-1]].to_period("M")
+        other = fold.month_ends[fold.train_positions[0]].to_period("M")
+        node = synthetic.node_ids[0]
+
+        revised = dict(inputs.asof_frames)
+        for position in range(anchor + 1, last + 1):
+            frame = revised[position].copy()
+            frame.loc[other, node] = float(frame.loc[other, node]) * 10.0
+            revised[position] = frame
+        changed = replace(inputs, asof_frames=revised)
+
+        provider_changed = RealDataProvider(changed)
+        left = self.value(provider_changed.fold_inputs(1, 0).panels[anchor], probe)
+        right = self.value(provider_changed.fold_inputs(1, 0).panels[last], probe)
+        self.assertEqual(left, right)
+
+    def test_a_revision_after_the_first_test_origin_does_not_reach_the_scaler(self) -> None:
+        """A latest-vintage scaler would see the revision; the registered one must not."""
+        synthetic = self.provider()
+        inputs = synthetic.canonical_inputs
+        fold = synthetic.fold(1, 0)
+        anchor = fold.test_positions[0]
+        month = fold.month_ends[fold.train_positions[-1]].to_period("M")
+        node = synthetic.node_ids[0]
+
+        revised = dict(inputs.asof_frames)
+        later = fold.test_positions[-1]
+        frame = revised[later].copy()
+        frame.loc[month, node] = float(frame.loc[month, node]) * 10.0
+        revised[later] = frame
+        changed = replace(inputs, asof_frames=revised)
+
+        before = RealDataProvider(inputs).fold_inputs(1, 0).panels[anchor]
+        after = RealDataProvider(changed).fold_inputs(1, 0).panels[anchor]
+        self.assertEqual(self.value(before, month), self.value(after, month))
+
+    def test_the_first_test_origin_is_not_in_the_scaler_s_fit_rows(self) -> None:
+        """A train-plus-test fit would move the scaler when the first test value moves."""
+        synthetic = self.provider()
+        inputs = synthetic.canonical_inputs
+        fold = synthetic.fold(1, 0)
+        anchor = fold.test_positions[0]
+        probe = fold.train_positions[-1]
+        month = fold.month_ends[probe].to_period("M")
+        node = synthetic.node_ids[0]
+
+        revised = dict(inputs.asof_frames)
+        frame = revised[anchor].copy()
+        frame.loc[frame.index[anchor], node] = float(frame.loc[frame.index[anchor], node]) * 100.0
+        revised[anchor] = frame
+        changed = replace(inputs, asof_frames=revised)
+
+        before = RealDataProvider(inputs).fold_inputs(1, 0).panels[probe]
+        after = RealDataProvider(changed).fold_inputs(1, 0).panels[probe]
+        self.assertEqual(self.value(before, month), self.value(after, month))
 
 
 class ScoringLabelTests(unittest.TestCase):
