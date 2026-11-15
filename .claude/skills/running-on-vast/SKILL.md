@@ -99,10 +99,13 @@ need a different path.
 
      ```bash
      ABACUS_6A_FULL=1 ABACUS_6A_DEVICE=cuda ABACUS_6A_WORKERS=4 ABACUS_6A_PERIOD=test \
+       ABACUS_6A_FREEZE=<freeze.json> ABACUS_6A_EXPECT=<expect.json> \
        nohup setsid python3 scripts/vast/serve_notebook.py --root "$HOME/abacus" \
        --execute "run-$(date -u +%Y%m%dT%H%M%SZ)" > "$HOME/run.log" 2>&1 < /dev/null &
      ```
 
+     The test period refuses to start without a verified freeze and its expected
+     context (D-080); give both paths as the container sees them.
      Only `ABACUS_6A_*` variables reach the container. A headless run stops
      itself after the config's `max_runtime_hours`; pass `--max-hours <h>` (or
      `ABACUS_RUN_MAX_HOURS`) for the runtime the caps actually leave, so a hung cell

@@ -300,6 +300,9 @@ VM's memory.
 Only `ABACUS_6A_*` variables set in that shell reach the container, so a
 full-matrix run is, for example,
 `ABACUS_6A_FULL=1 ABACUS_6A_WORKERS=30 python3 scripts/vast/serve_notebook.py ... --execute <run>`.
+The test period also needs `ABACUS_6A_FREEZE` and `ABACUS_6A_EXPECT`, a verified
+freeze and its expected context as paths the container can read, and refuses to
+start without them (D-080).
 The Task 6a fit loop runs on CPU worker processes (one thread each), so its
 wall time scales with the VM's vCPUs, not its GPU; size `ABACUS_6A_WORKERS`
 a little below the vCPU count. The forwarded settings are recorded in

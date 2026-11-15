@@ -3595,6 +3595,29 @@ imported inside their commands so `plan` keeps the lighter import surface.
   folds, panels and histories do not exist in this checkout, so the command
   prints the blocking reasons and `fits performed: 0` and returns 1. It builds
   no runner and calls neither `run_plan` nor `run_staged_search`.
+- `expected_context(expect_path: str | None) -> ExpectedContext`: the approved
+  context, plus the manifests, geometry and masks of the `--expect` file when
+  one is named; unknown fields raise `FreezeViolation`. `check-freeze` and
+  `oos.load_authority` both read an expectation through it.
+
+### tuning/oos.py — Task 6a.2.1
+
+The only path from a freeze to out-of-sample fits (PR-3.12, spec 2.2). The
+notebook's 6a.EXE test period calls all three functions; `model` never imports
+this module.
+
+- `load_authority(freeze_path, expect_path) -> tuple[FreezeRecord,
+  ExpectedContext]`: `load_frozen` and `cli.expected_context`, returned only
+  after `require_frozen` accepts them, so a caller fails before building inputs.
+- `frozen_specs(record, fold_ids, *, cases) -> tuple[RunSpec, ...]`: Arm 1 at
+  every recorded OOS seed for each horizon's folds and each case, sorted, with
+  the lr, width, dropout, epochs, λ, AR head and df floor of that `(horizon,
+  supervision)` cell. A horizon or case with no cell raises `FreezeViolation`.
+- `run_frozen_matrix(specs, inputs_for, record, expected, *, on_result=None,
+  workers=1) -> tuple[FitResult, ...]`: `require_frozen`, then refuses any spec
+  whose cell is missing, whose seed is not an OOS seed, or whose
+  `hyperparameters` differ from its cell's selected configuration (Arms 2-5
+  inherit the Arm-1 cell), and only then calls `walkforward.run_matrix`.
 
 ### Tests
 
@@ -3602,7 +3625,7 @@ imported inside their commands so `plan` keeps the lighter import surface.
 (18), `test_tuning_search.py` (30), `test_tuning_staged.py` (19),
 `test_tuning_registry.py` (47), `test_tuning_graph.py` (32),
 `test_tuning_providers.py` (20), `test_tuning_benchmarks.py` (48) and
-`test_tuning_freeze.py` (81) — 329 tests.
+`test_tuning_freeze.py` (81) and `test_tuning_oos.py` (13) — 342 tests.
 The search suite runs the baseline and both de-escalation records through the
 same `run_plan` and requires the fit counts the record implies rather than a
 literal; the staged suite drives `run_staged_search` with a synthetic runner and
