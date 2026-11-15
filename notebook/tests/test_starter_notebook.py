@@ -29,7 +29,7 @@ NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 # A new module is added here by name, never by prefix.
 READ_ONLY_CORE = (
     "abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts",
-    "abacus_core.model", "abacus_core.model.ar_skip", "abacus_core.model.dataset",
+    "abacus_core.model", "abacus_core.model.ar_skip", "abacus_core.model.aux_labels", "abacus_core.model.dataset",
     "abacus_core.model.decomposition", "abacus_core.model.decoder",
     "abacus_core.model.edges", "abacus_core.model.fold_fit", "abacus_core.model.graph_parallel",
     "abacus_core.model.invariants",
@@ -341,6 +341,7 @@ class RunMatrixCellTest(unittest.TestCase):
 
 
 SMOKE_CELL_ID, EXE_CELL_ID = "t6a2-run", "t6a-exe-run"
+STUB_MONTH_ENDS = tuple(pd.Timestamp("2000-01-31") + pd.offsets.MonthEnd(p) for p in range(30))
 HELPER = "build_joint_fold_inputs_from_histories"
 HEADLESS_AND_DESIGN_BUILDERS = {
     "build_fold_inputs", "build_ar_design", "build_joint_design", "build_joint_test_rows", "build_joint_fold_inputs",
@@ -410,7 +411,8 @@ class JointExecutionCellsTest(unittest.TestCase):
                 tree = ast.parse(cell_source(cell_id))
                 imported = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) for a in n.names}
                 needed = called_names(cell_source(cell_id)) & {
-                    HELPER, "ensemble", "fit_one", "run_matrix", "map_forked", "RunSpec"}
+                    HELPER, "ensemble", "fit_one", "run_matrix", "map_forked", "RunSpec",
+                    "build_auxiliary_labels", "first_release_levels"}
                 self.assertLessEqual(needed, imported)
 
     def test_oos_selection_comes_from_the_specs_and_counts_from_retained_positions(self):
@@ -492,7 +494,7 @@ class JointExecutionCellsTest(unittest.TestCase):
                                  "ABACUS_6A_APPROVED_SELECTION": str(path)}, {"t6a_validation_matrix": matrix})
 
     def drive(self, environment, matrix, validation_matrix=None, *, report=(3, 3), exclusions=(), freeze=None,
-              preflight_error=None):
+              preflight_error=None, overrides=None):
         """Run the real EXE cell on stubs; return what it asked the helper, scaler, panels and frames for.
 
         The test period's freeze is a synthetic record (today's defaults, so its specs are ``matrix``'s
@@ -505,24 +507,26 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         import numpy as np
 
-        from abacus_core.model import run_specs, walkforward
+        from abacus_core.model import aux_labels, run_specs, walkforward
         from abacus_core.seeding import SEEDS
         from abacus_core.tuning import oos
         from abacus_core.tuning.freeze import synthetic_test_freeze
 
         record = freeze if freeze is not None else synthetic_test_freeze()
 
-        month_ends = tuple(f"m{p}" for p in range(30))
+        month_ends = STUB_MONTH_ENDS
 
         def fold(fold_id, train, test):
-            return SimpleNamespace(fold_id=fold_id, month_ends=month_ends, train_positions=train, test_positions=test)
+            return SimpleNamespace(fold_id=fold_id, month_ends=month_ends, train_positions=train, test_positions=test,
+                                   test_start=month_ends[test[0]])
 
         folds = {6: [fold(0, (0, 1, 2, 3), (12, 13)), fold(1, (0, 1, 2, 3, 4), (13, 14))],
-                 12: [fold(0, (0, 1, 2), (14, 15)), fold(1, (0, 1, 2, 3), (16, 17))]}
+                 12: [fold(0, (0, 1, 2), (16, 17)), fold(1, (0, 1, 2, 3), (18, 19))]}
         seen = self.seen = SimpleNamespace(frames=[], scalers=[], panels=[], built=[], specs=None, authority=[],
-                                           preflight=[], preflight_error=preflight_error)
+                                           preflight=[], preflight_error=preflight_error, aux_calls=[],
+                                           aux_calls_at_run=None)
         EdgeKey = namedtuple("EdgeKey", "arm horizon fold_id n_nodes")
-        nodes, seasonal = ("n0", "n1"), "seasonal"
+        nodes, seasonal = ("n0", "n1", "n2"), "seasonal"
 
         def frame(month_end):
             seen.frames.append(month_end)
@@ -538,11 +542,13 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         def helper(fold_, horizon, panels, target_frames, target_nodes, edge_index, edge_type, **kwargs):
             seen.built.append(SimpleNamespace(fold=fold_, horizon=horizon, panels=panels, target_frames=target_frames,
-                                              edges=(edge_index, edge_type), arm=kwargs["arm"], kwargs=kwargs))
+                                              edges=(edge_index, edge_type), arm=kwargs["arm"], kwargs=kwargs,
+                                              target_nodes=target_nodes))
             return SimpleNamespace()
 
         def run(specs, inputs_for, *, on_result=None, workers=1, device="cpu"):
             seen.specs, seen.device, seen.cublas = tuple(specs), device, os.environ.get("CUBLAS_WORKSPACE_CONFIG")
+            seen.aux_calls_at_run = len(seen.aux_calls)
             keys = list(dict.fromkeys((s.horizon, s.fold_id, s.arm) for s in specs))
             seen.keys = keys
             for key in keys:
@@ -552,6 +558,10 @@ class JointExecutionCellsTest(unittest.TestCase):
                                          test_exclusions=exclusions, head_report=head_report, device=device,
                                          peak_device_bytes=int(device == "cuda"), device_class={"device": device, "torch": "t"})
                          for s in specs)
+
+        def aux_build(levels, **kwargs):
+            seen.aux_calls.append(SimpleNamespace(levels=levels, **kwargs))
+            return seen.aux_calls[-1]
 
         def preflight(device):
             seen.preflight.append((device, len(seen.frames)))
@@ -578,10 +588,18 @@ class JointExecutionCellsTest(unittest.TestCase):
             "EDGE_INDEX": {EdgeKey("arm1", h, f, len(nodes)): SimpleNamespace(edge_index=("ei", h, f), edge_type=("et", h, f))
                            for h in (6, 12) for f in (0, 1)},
             "cpi_pi_target_frames": {}, "t425_cpi": 0, "t425b_cpi": {}, "t425b_components": {}, "T425A_LAG": 1,
+            "CPI_NODE": "n0", "T6A_AUX_NODES": ("n1", "n2"), "VALIDATION_LABEL_BOUND": "2009-12",
+            "t311_policies": {n: {"L_s": 1} for n in nodes}, "t311_first_vintages": {n: f"1990-0{i + 1}-01" for i, n in enumerate(nodes)},
+            "t6a_aux": SimpleNamespace(
+                levels=pd.DataFrame(index=pd.PeriodIndex(month_ends, freq="M"), columns=list(nodes), dtype=float),
+                endpoint_known_at=pd.DataFrame(index=pd.PeriodIndex(month_ends, freq="M"), columns=list(nodes)),
+                oldest_levels=pd.DataFrame(index=pd.PeriodIndex(month_ends, freq="M"), columns=list(nodes), dtype=float)),
+            **(overrides or {}),
             "t6a_matrix": matrix, "t6a_validation_matrix": validation_matrix,
             "t6a_test_ids": {h: tuple(sorted({s.fold_id for s in matrix if s.horizon == h})) for h in {s.horizon for s in matrix}},
         }
         with mock.patch.object(walkforward, "build_joint_fold_inputs_from_histories", helper), \
+                mock.patch.object(aux_labels, "build_auxiliary_labels", aux_build), \
                 mock.patch.object(walkforward, "run_matrix", run), mock.patch.object(walkforward, "ensemble", ensemble), \
                 mock.patch.object(walkforward, "cuda_preflight", preflight), \
                 mock.patch.object(oos, "load_authority", authority), mock.patch.object(oos, "run_frozen_matrix", run_frozen):
@@ -594,7 +612,7 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertEqual(seen.keys, sorted(seen.keys))
         self.assertEqual(sorted(seen.keys), keys)
         positions = sorted({p for h, f, _ in keys for p in (*folds[h][f].train_positions, *folds[h][f].test_positions)})
-        self.assertEqual(sorted(seen.frames), sorted(f"m{p}" for p in positions))           # frames only for the selected folds
+        self.assertEqual(sorted(seen.frames), sorted(STUB_MONTH_ENDS[p] for p in positions))           # frames only for the selected folds
         self.assertEqual(len(seen.built), len(keys))
         for call, (h, fold_id, arm) in zip(seen.built, keys):
             fold = folds[h][fold_id]
@@ -602,10 +620,10 @@ class JointExecutionCellsTest(unittest.TestCase):
             self.assertEqual(call.horizon, h)
             self.assertEqual(call.arm, arm)
             self.assertEqual(call.edges, (("ei", h, fold_id), ("et", h, fold_id)))          # this horizon's graph
-            frames = {p: ("frame", f"m{p}") for p in (*fold.train_positions, *fold.test_positions)}
+            frames = {p: ("frame", STUB_MONTH_ENDS[p]) for p in (*fold.train_positions, *fold.test_positions)}
             scaler = ("scaler", frames[fold.test_positions[0]], fold.train_positions)       # one vintage, fitted on train only
             self.assertEqual(call.panels, {p: ("panel", frames[p], scaler) for p in frames})   # each panel from its own frame
-        self.assertEqual([s[0] for s in seen.scalers], [("frame", f"m{folds[h][f].test_positions[0]}") for h, f, _ in keys])
+        self.assertEqual([s[0] for s in seen.scalers], [("frame", STUB_MONTH_ENDS[folds[h][f].test_positions[0]]) for h, f, _ in keys])
         self.assertEqual([s[2] for s in seen.scalers], [folds[h][f].train_positions for h, f, _ in keys])
 
     def test_a_valid_validation_selection_runs_only_itself_on_each_horizons_own_inputs(self):
@@ -689,6 +707,106 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertEqual({s.case for s in seen.specs}, {"cpi_only"})
         self.assertEqual(len(seen.specs), len(matrix) // 2)
         self.assertIn('T6A_CASES = ("cpi_only",)', cell_source(EXE_CELL_ID))
+
+    def test_6a_inputs_pass_auxiliary_labels(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
+        seen, folds, namespace, _ = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)
+        self.assertEqual(len(seen.built), 4)
+        for call in seen.built:
+            labels = call.kwargs["auxiliary"]
+            self.assertEqual((labels.horizon, labels.label_known_by), (call.horizon, call.fold.test_start))
+            self.assertEqual((labels.target_node, labels.auxiliary_nodes), ("n0", ("n1", "n2")))
+            self.assertIs(labels.levels, namespace["t6a_aux"].levels)
+            self.assertIs(labels.endpoint_known_at, namespace["t6a_aux"].endpoint_known_at)
+            self.assertIs(labels.proxy_oldest_levels, namespace["t6a_aux"].oldest_levels)
+            self.assertIs(labels.proxy_first_vintage, namespace["t311_first_vintages"])   # one source for builder and labels
+            self.assertEqual(labels.proxy_nodes, ("n0", "n1", "n2"))
+            self.assertEqual(labels.label_bound, pd.Period("2002-06", "M"))           # test period: the last grid month
+
+    def test_6a_validation_labels_stop_at_the_validation_bound(self):
+        import dataclasses
+        import json
+
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(sorted(enumerate_runs(horizons=(6,), fold_ids=(0, 1), seeds=(0, 1, 2))))
+        selection = enumerate_runs(horizons=(6,), fold_ids=(0,), seeds=(0, 1, 2), cases=("cpi_only",))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "selection.json"
+            path.write_text(json.dumps([dataclasses.asdict(r) for r in selection]))
+            seen = self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation",
+                               "ABACUS_6A_APPROVED_SELECTION": str(path)}, matrix, matrix)[0]
+        self.assertEqual({c.label_bound for c in seen.aux_calls}, {"2009-12"})
+
+    def test_6a_aux_levels_on_the_fold_grid(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        aux = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)[2]["t6a_aux"]
+        for frame in ("levels", "endpoint_known_at", "oldest_levels"):
+            with self.subTest(frame=frame):
+                shifted = SimpleNamespace(**vars(aux))
+                setattr(shifted, frame, getattr(aux, frame).iloc[1:])
+                with self.assertRaises(AssertionError):
+                    self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, overrides={"t6a_aux": shifted})
+                self.assertEqual(self.seen.frames, [])
+
+    def test_6a_cpi_column_matches_the_target(self):
+        import ast
+
+        source = cell_source(SMOKE_CELL_ID)
+        checks = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Assert)
+                  and "np.allclose" in ast.unparse(n) and "cpi_pi_target_frames" in ast.unparse(n)
+                  or isinstance(n, ast.Assert) and "np.allclose" in ast.unparse(n) and "t6a_cpi_target" in ast.unparse(n)]
+        self.assertEqual(len(checks), 1)
+        (allclose,) = [n for n in ast.walk(checks[0]) if isinstance(n, ast.Call)]
+        self.assertEqual({k.arg: k.value.value for k in allclose.keywords}, {"rtol": 1e-6})
+        self.assertIn("cpi_pi_target_frames.items()", source)
+        self.assertIn('t6a_frame["target_value"]', source)
+        self.assertIn("t6a_aux.levels", source)
+
+    def test_6a_label_margin_covers_publication_lag(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
+        self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)                        # the stub gap is 2 to 3 months, so a lag of 2 passes
+        policies = {"n0": {"L_s": 1}, "n1": {"L_s": 2}, "n2": {"L_s": 2}}
+        self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, overrides={"t311_policies": policies})
+        with self.assertRaisesRegex(AssertionError, "publication lag"):
+            self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, overrides={
+                "t311_policies": {"n0": {"L_s": 1}, "n1": {"L_s": 1}, "n2": {"L_s": 4}}})
+        self.assertEqual(self.seen.frames, [])
+
+    def test_6a_target_nodes_by_name(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, overrides={"T6A_AUX_NODES": ("n2", "n1")})[0]
+        self.assertEqual({call.target_nodes for call in seen.built}, {(0, 2, 1)})     # by name, not by position
+
+    def test_6a_always_builds_aux(self):
+        import ast
+
+        for cell_id in (SMOKE_CELL_ID, EXE_CELL_ID):
+            with self.subTest(cell=cell_id):
+                tree = ast.parse(cell_source(cell_id))
+                calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == HELPER]
+                (keyword,) = [k for k in calls[0].keywords if k.arg == "auxiliary"]
+                self.assertIsInstance(keyword.value, (ast.Call, ast.Subscript))      # the labels themselves: never None, never conditional
+        guards = [n for n in ast.walk(ast.parse(cell_source(EXE_CELL_ID))) if isinstance(n, ast.If)
+                  and any(isinstance(c, ast.Call) and getattr(c.func, "id", "") == "build_auxiliary_labels"
+                          for c in ast.walk(n))]
+        self.assertEqual([ast.unparse(g.test) for g in guards], ["os.environ.get('ABACUS_6A_FULL') == '1'"])
+
+    def test_6a_aux_labels_built_before_the_fork(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
+        seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)[0]
+        self.assertEqual(seen.aux_calls_at_run, 4)                                   # one per (h, fold), before any fit
+        self.assertEqual(len(seen.aux_calls), 4)                                     # not rebuilt per arm or per fit
 
     def test_an_existing_output_root_fails_before_any_frame_is_built(self):
         from abacus_core.model.run_specs import enumerate_runs

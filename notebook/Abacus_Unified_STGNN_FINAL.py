@@ -5810,22 +5810,53 @@ print("PR-18.2 ledger for", T6A_PR_18_1_FITS, "fits, hours at 20/30/60/120 s per
 # decomposition heads start from one joint OLS fit on the fold's complete-history rows and train with
 # the network under the head groups (D-064). The rows, the test rows and their exclusions are built for
 # one fold and one horizon by `build_joint_fold_inputs_from_histories`, and forecasts are counted from
-# the retained test positions. It is a K = 1 plumbing check, not a result: CPI is the only target, so
-# both cases coincide by construction (D-062). Real K > 1 stays blocked by D-063, because auxiliary
-# labels are not defined. The full matrix is run by 6a.EXE, not here.
+# the retained test positions. It is a plumbing check, not a result. The targets are CPI and the 29
+# auxiliary nodes, all first release (D-089): the levels are built once here, on the 432-month grid, and
+# 6a.EXE reuses them, and each fold cuts its labels at its first forecast origin. Five cells the oldest
+# vintage does not hold are left empty and printed. The full matrix is run by 6a.EXE, not here.
 
 # In[ ]:
 
 
-# 6a.2-run: fold 0 at h = 6, both cases x five seeds, fitted and seed-ensembled; a K = 1 plumbing check, not a result.
+# 6a.2-run: fold 0 at h = 6, both cases x five seeds, fitted and seed-ensembled; a plumbing check, not a result.
+from abacus_core.model.aux_labels import build_auxiliary_labels, first_release_levels
 from abacus_core.model.walkforward import build_joint_fold_inputs_from_histories, ensemble, fit_one, run_matrix
+from abacus_core.timing import VALIDATION_LABEL_BOUND
+
+# D-089: the 29 auxiliary levels are first release, like the CPI target. Built once; 6a.EXE reuses t6a_aux.
+T6A_AUX_NODES = tuple(core["node_set"]["predictors"])
+assert (CPI_NODE, *T6A_AUX_NODES) == tuple(t312_nodes) and len(T6A_AUX_NODES) == 29
+t6a_grid = pd.PeriodIndex(month_ends, freq="M")
+t6a_aux = first_release_levels(
+    t311_events_by_series, t6a_grid, nodes=t312_nodes, first_vintages=t311_first_vintages,
+    aggregate=lambda series, events: monthly_aggregate(events, t311_policies[series]),
+    represent=lambda wide: represent_levels(wide, t311_policies),
+)
+print("auxiliary levels:", t6a_aux.levels.shape, "- cells emptied for lacking an oldest vintage:", t6a_aux.nulled_cells)
+assert all(frame.index.equals(t6a_grid) for frame in (t6a_aux.levels, t6a_aux.endpoint_known_at, t6a_aux.oldest_levels))
+for h, t6a_frame in cpi_pi_target_frames.items():                   # column 0 is the frozen first-release CPI target
+    t6a_cpi_label = build_auxiliary_labels(
+        t6a_aux.levels, horizon=h, target_node=CPI_NODE, auxiliary_nodes=T6A_AUX_NODES, label_bound=t6a_grid[-1],
+    ).labels[:, 0].double().numpy()
+    t6a_cpi_target = t6a_frame["target_value"].to_numpy(dtype=float)
+    t6a_cpi_known = np.isfinite(t6a_cpi_target)
+    assert np.isfinite(t6a_cpi_label[t6a_cpi_known]).all()
+    assert np.allclose(t6a_cpi_label[t6a_cpi_known], t6a_cpi_target[t6a_cpi_known], rtol=1e-6)
+t6a_target_nodes = tuple(t312_nodes.index(n) for n in (CPI_NODE, *T6A_AUX_NODES))
+assert t6a_target_nodes[0] == t425_cpi
 
 t6a_deterministic, t6a_threads = torch.are_deterministic_algorithms_enabled(), torch.get_num_threads()
 torch.use_deterministic_algorithms(True)                              # PR-19.6: refits are bit-identical
 torch.set_num_threads(1)
 t6a_inputs = build_joint_fold_inputs_from_histories(
-    t423_fold, T423_H, t423_panels, cpi_pi_target_frames, (t425_cpi,), t424_graph.edge_index, t424_graph.edge_type,
+    t423_fold, T423_H, t423_panels, cpi_pi_target_frames, t6a_target_nodes, t424_graph.edge_index, t424_graph.edge_type,
     cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG,
+    auxiliary=build_auxiliary_labels(
+        t6a_aux.levels, horizon=T423_H, target_node=CPI_NODE, auxiliary_nodes=T6A_AUX_NODES,
+        label_bound=VALIDATION_LABEL_BOUND, endpoint_known_at=t6a_aux.endpoint_known_at,
+        label_known_by=t423_fold.test_start, proxy_nodes=tuple(t312_nodes), proxy_first_vintage=t311_first_vintages,
+        proxy_oldest_levels=t6a_aux.oldest_levels,
+    ),
 )
 # The selected rows are a subset of the fold's origins; their features are the unfiltered batches' rows.
 t6a_train_pos = [int(p) for p in t6a_inputs.train.origin]
@@ -5849,7 +5880,7 @@ assert all(len(r.forecasts) == len(t6a_test_pos) and np.isfinite(r.losses).all()
 assert t6a_refit.losses == t6a_results[0].losses
 assert [f.value for f in t6a_refit.forecasts] == [f.value for f in t6a_results[0].forecasts]
 t6a_by_case = {case: [r for r in t6a_results if r.spec.case == case] for case in CASES}
-assert all(a.losses == b.losses for a, b in zip(*t6a_by_case.values()))   # K = 1: λ has nothing to weight (D-062)
+assert any(a.losses != b.losses for a, b in zip(*t6a_by_case.values()))   # K = 30: λ now weights the auxiliary labels (D-062)
 t6a_ensemble = ensemble(t6a_results)
 assert len(t6a_ensemble) == len(CASES) * len(t6a_test_pos)
 t6a_seconds = float(np.mean([r.wall_seconds for r in t6a_results]))
@@ -5948,15 +5979,14 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # raises before any fit, and any other period raises. Validation fits seeds 0, 1 and 2 and the test
 # period all five (DU-007); the validation matrix holds the default configuration only, and tuned
 # candidates reach it once the tuning freeze is wired in. Only the `cpi_only` case runs (`T6A_CASES`):
-# until auxiliary labels are defined under #77 (D-063), `forecast_all` would only repeat `cpi_only`, so
-# `ensemble.csv` carries no `forecast_all` column. It fits every selected (horizon, fold, seed) on Arm 1 in
+# `forecast_all` is not enabled here (#77), so `ensemble.csv` carries no `forecast_all` column. The CPI and 29 auxiliary
+# labels are still built for every selected fold, before any worker starts, and passed to the inputs (D-089); `cpi_only` has λ = 0, so they do not enter its loss. It fits every selected (horizon, fold, seed) on Arm 1 in
 # `ABACUS_6A_WORKERS` worker processes (default: 6, the fastest on an M1 Pro, fewer when the CPU limit or the available RAM allows fewer; the cap is printed), one thread each, so the forecasts
 # are bit-identical to a serial run (PR-19.6). The as-of frames depend on the origin only, so
 # only the selected folds' are built, each once, in parallel, and shared. Every fit has the joint
 # heads attached and forecasts the fold's retained test positions. It prints wall time
 # per stage; with `ABACUS_6A_ROOT` set it also writes the timings and the seed-ensemble
-# forecasts there, never under the checkout. K = 1 plumbing only: this times the pipeline and is not
-# a result, and real K > 1 stays blocked by D-063.
+# forecasts there, never under the checkout. This times the pipeline and is not a result.
 # 
 # `ABACUS_6A_DEVICE` (default `cpu`) may be `cuda`: the workers are then spawned, not forked, and each fits on the GPU, with cuBLAS, TF32 and cuDNN
 # set for deterministic refits; this cell builds every fit's inputs and the workers only fit (D-083). Before any other work it runs one real kernel in two spawned workers and raises if CUDA is unavailable or cannot run one, and
@@ -5973,14 +6003,16 @@ import pickle
 import time
 
 from abacus_core.model.graph_parallel import fit_workers
+from abacus_core.model.aux_labels import build_auxiliary_labels
 from abacus_core.model.run_specs import DF_FLOOR, VALIDATION_SEEDS, RunSpec
 from abacus_core.model.walkforward import (
     build_joint_fold_inputs_from_histories, cuda_determinism, cuda_preflight, device_timing, ensemble, map_forked,
     run_matrix,
 )
+from abacus_core.timing import VALIDATION_LABEL_BOUND
 from abacus_core.tuning.oos import frozen_specs, load_authority, run_frozen_matrix
 
-T6A_CASES = ("cpi_only",)                                             # forecast_all waits on auxiliary labels (#77, D-063)
+T6A_CASES = ("cpi_only",)                                             # forecast_all is not enabled here (#77)
 if os.environ.get("ABACUS_6A_FULL") == "1":
     T6A_WORKERS = fit_workers()
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
@@ -6025,6 +6057,24 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     t6a_folds = sorted({(s.horizon, s.fold_id) for s in t6a_full_specs})
     t6a_needed = sorted({p for h, fold_id in t6a_folds
                          for p in (*t312_folds[h][fold_id].train_positions, *t312_folds[h][fold_id].test_positions)})
+    t6a_grid = pd.PeriodIndex(month_ends, freq="M")                  # D-089: one first-release label table per (h, fold), built now
+    t6a_target_nodes = tuple(t312_nodes.index(n) for n in (CPI_NODE, *T6A_AUX_NODES))
+    assert t6a_target_nodes[0] == t425_cpi
+    t6a_label_bound = VALIDATION_LABEL_BOUND if T6A_PERIOD == "validation" else t6a_grid[-1]
+    t6a_lag_max = max(int(t311_policies[n]["L_s"]) for n in t312_nodes)
+    t6a_aux_labels = {}
+    for h, fold_id in t6a_folds:                                      # before the workers start; t6a_inputs_for runs once per arm
+        fold = t312_folds[h][fold_id]
+        assert all(frame.index.equals(pd.PeriodIndex(fold.month_ends, freq="M"))
+                   for frame in (t6a_aux.levels, t6a_aux.endpoint_known_at, t6a_aux.oldest_levels))
+        t6a_last_end = pd.Timestamp(fold.month_ends[max(fold.train_positions) + h]).to_period("M")
+        assert (fold.test_start.to_period("M") - t6a_last_end).n >= t6a_lag_max, \
+            f"h={h} fold {fold_id}: a training label may not be published by test_start; the margin is under the publication lag"
+        t6a_aux_labels[(h, fold_id)] = build_auxiliary_labels(
+            t6a_aux.levels, horizon=h, target_node=CPI_NODE, auxiliary_nodes=T6A_AUX_NODES, label_bound=t6a_label_bound,
+            endpoint_known_at=t6a_aux.endpoint_known_at, label_known_by=fold.test_start, proxy_nodes=tuple(t312_nodes),
+            proxy_first_vintage=t311_first_vintages, proxy_oldest_levels=t6a_aux.oldest_levels,
+        )
     t6a_frames = dict(zip(t6a_needed, map_forked(lambda p: t423_frame(month_ends[p])[0], t6a_needed, T6A_WORKERS)))
     t6a_clock["frames"] = time.perf_counter()
     print("6a.EXE frames:", len(t6a_frames), "in", round(t6a_clock["frames"] - t6a_clock["start"]), "s", flush=True)
@@ -6037,9 +6087,10 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                   for p in (*fold.train_positions, *fold.test_positions)}
         graph = EDGE_INDEX[EdgeKey(arm, h, fold_id, len(t312_nodes))]
         return build_joint_fold_inputs_from_histories(
-            fold, h, panels, cpi_pi_target_frames, (t425_cpi,), graph.edge_index, graph.edge_type,
+            fold, h, panels, cpi_pi_target_frames, t6a_target_nodes, graph.edge_index, graph.edge_type,
             cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG, arm=arm,
             n_short_lags=t6a_heads[h][0], sd_window=t6a_heads[h][1], df_floor=DF_FLOOR,
+            auxiliary=t6a_aux_labels[(h, fold_id)],
         )
 
     if "ABACUS_6A_FOLD_DUMP" in os.environ:                          # one real fold for verification/6a-cpu-cuda-drift (DU-008)

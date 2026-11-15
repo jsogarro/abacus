@@ -3117,6 +3117,9 @@ no fold.
   `oldest_levels` (represented oldest vintage, the proxy's value), each on the
   `months` x `nodes` grid with CPI first, and `nulled_cells`, a tuple of
   `(node, month)`.
+  The notebook's 6a.2-run cell builds one `AuxLevels` (`t6a_aux`), and 6a.EXE
+  cuts each fold's labels from it with `build_auxiliary_labels`, before any
+  worker starts, and passes them to the fold inputs as `auxiliary=` (D-089).
 
 ### model/fold_fit.py — Task 6a.1.1
 
