@@ -16,7 +16,7 @@ on:
     types: [checks_requested]
   # Nightly run of both tiers on main, including tests/heavy (see gate-scope.sh).
   # A pull request runs tests/heavy only with the run-heavy label; a failed
-  # nightly run opens an issue (last step).
+  # nightly run opens an issue (the nightly-alert job).
   schedule:
     - cron: "17 7 * * *"
   workflow_dispatch:
@@ -38,7 +38,6 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: read
-      issues: write   # only the nightly-failure step below uses it
     steps:
       - uses: actions/checkout@v4
         with:
@@ -82,9 +81,9 @@ jobs:
           docker run --rm -v "$PWD":/work -w /work abacus
           python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling
       - name: Heavy suite (full notebook execution, 1,000-seed sweeps)
-        # Over two hours on this runner. Runs nightly, on a manual dispatch, in
-        # the merge queue, and on a pull request labelled run-heavy that changes
-        # one of its inputs; gate-scope.sh decides.
+        # Over two hours on this runner. Runs nightly, on a manual dispatch, and
+        # on a pull request labelled run-heavy that changes one of its inputs;
+        # gate-scope.sh decides.
         if: steps.scope.outputs.run == 'true' && steps.scope.outputs.heavy == 'true'
         run: >-
           docker run --rm -v "$PWD":/work -w /work abacus
@@ -99,19 +98,30 @@ jobs:
         with:
           name: resolved-test-environment
           path: ci-environment.txt
-      - name: Open an issue when the nightly run fails
-        # Nobody watches a scheduled run, so a red nightly must leave a trace. One
-        # open issue collects every failure: later nights comment on it.
-        if: failure() && github.event_name == 'schedule'
+
+  nightly-alert:
+    # Nobody watches a scheduled run, so a red nightly must leave a trace. A job
+    # of its own, because a job killed by timeout-minutes runs none of its later
+    # steps: this one still runs after a failure, a cancellation or a timeout.
+    # One open issue collects every failure: later nights comment on it.
+    needs: shared-tests
+    if: always() && github.event_name == 'schedule' && needs.shared-tests.result != 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open an issue, or comment on the open one
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULT: ${{ needs.shared-tests.result }}
         run: |
           title="Nightly abacus-shared-tests failed on main"
           open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
           if [ -n "$open" ]; then
-            gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "Failed again on $GITHUB_SHA: $RUN_URL"
+            gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "Failed again ($RESULT) on $GITHUB_SHA: $RUN_URL"
           else
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
-              --body "The nightly run, which includes tests/heavy, failed on $GITHUB_SHA: $RUN_URL"
+              --body "The nightly run, which includes tests/heavy, failed ($RESULT) on $GITHUB_SHA: $RUN_URL"
           fi

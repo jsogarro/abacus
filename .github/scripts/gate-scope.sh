@@ -48,7 +48,7 @@ SHARED_UNREAD='^(ci/|verification/|\.github/workflows/csv-quality\.yml$|\.github
 # Granger sweeps read the notebook, the shared package, the data and config the
 # notebook loads, and the harness helpers. A pull request touching none of these
 # cannot change their outcome. The heavy suite runs nightly on main (schedule),
-# on a manual dispatch and in the merge queue; a pull request runs it only with
+# and on a manual dispatch; a pull request runs it only with
 # the run-heavy label. It does not run on a push to main: that
 # would repeat, at over an hour of runner time, the run the pull request just
 # passed, and the nightly run covers what a squash onto a newer main combines.
