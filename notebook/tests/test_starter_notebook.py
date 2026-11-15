@@ -35,6 +35,7 @@ READ_ONLY_CORE = (
     "abacus_core.model.loss", "abacus_core.model.rgat", "abacus_core.model.run_specs",
     "abacus_core.model.tcn", "abacus_core.model.tensors", "abacus_core.model.training",
     "abacus_core.model.walkforward",
+    "abacus_core.model.artefacts", "abacus_core.run_manifest",
     "abacus_core.seeding",
     "abacus_core.benchmarks.features", "abacus_core.benchmarks.sarima_baseline",
     "abacus_core.benchmarks.xgboost_baseline", "abacus_core.tuning.oos",
