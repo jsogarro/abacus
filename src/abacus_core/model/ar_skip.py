@@ -493,6 +493,7 @@ class ArDesign:
     names: tuple[str, ...]
     rows: tuple[ArDesignRow, ...]
     exclusions: tuple[ArExclusion, ...]
+    lag_months: int
 
     @property
     def positions(self) -> tuple[int, ...]:
@@ -551,6 +552,7 @@ def build_ar_design(
     steps = _check_horizon(horizon)
     lags = _check_short_lags(n_short_lags)
     window = _check_sd_window(sd_window)
+    lag = _check_lag(lag_months)
     months = pd.PeriodIndex(fold.month_ends, freq="M")
     if len(labels) != len(months) or len(label_known_at) != len(months):
         raise ArSkipError("labels and label_known_at must have one entry per month end")
@@ -610,6 +612,7 @@ def build_ar_design(
         names=ar_feature_names(steps, n_short_lags=lags, sd_window=window),
         rows=tuple(rows),
         exclusions=tuple(exclusions),
+        lag_months=lag,
     )
 
 
