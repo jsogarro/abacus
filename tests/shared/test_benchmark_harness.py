@@ -7,8 +7,8 @@ import numpy as np
 import pandas as pd
 
 from abacus_core.benchmarks.harness import (
-    BENCHMARK_FRAME_COLUMNS, comparison_table, common_scoreable, describe_missing, summarize,
-    validate_benchmark_frame,
+    BENCHMARK_FRAME_COLUMNS, comparison_table, common_scoreable, describe_missing, split_validation_test,
+    summarize, validate_benchmark_frame,
 )
 
 
@@ -84,23 +84,75 @@ class SummarizeTests(unittest.TestCase):
 
 class CommonScoreableTests(unittest.TestCase):
     def test_union_intersection_and_missing(self):
-        a = pd.DataFrame({"fold_id": [0, 1], "h": [6, 6], "n_scored": [5, 0]})
-        b = pd.DataFrame({"fold_id": [0, 1], "h": [6, 6], "n_scored": [5, 5]})
+        a = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 1.0, "forecast": 1.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": np.nan, "forecast": 1.0},
+        ])
+        b = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 1.0, "forecast": 1.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 1.0, "forecast": 1.0},
+        ])
         common, missing = common_scoreable({"a": a, "b": b})
-        self.assertEqual(common, {(0, 6)})
-        self.assertEqual(missing["a"], {(1, 6)})
+        self.assertEqual(common, {(0, 6, pd.Timestamp("2000-01-31"))})
+        self.assertEqual(missing["a"], {(1, 6, pd.Timestamp("2000-02-29"))})
         self.assertEqual(missing["b"], set())
 
-    def test_empty_summaries_mapping_raises(self):
+    def test_partial_origin_gap_within_a_shared_fold_is_reported(self):
+        # Reviewer's reported case (PR #217 review): a model can score part of a fold without
+        # scoring all of it, so a shared (fold_id, h) is not enough to call every origin shared.
+        origins = ["2000-01-31", "2000-02-29", "2000-03-31"]
+        complete = _frame([{"fold_id": 0, "h": 1, "origin": o, "target_value": 0.0, "forecast": 1.0}
+                            for o in origins])
+        gapped = _frame([{"fold_id": 0, "h": 1, "origin": o, "target_value": 0.0, "forecast": v}
+                          for o, v in zip(origins, [1.0, 1.0, np.nan])])
+        common, missing = common_scoreable({"complete": complete, "gapped": gapped})
+        self.assertEqual(common, {(0, 1, pd.Timestamp(origins[0])), (0, 1, pd.Timestamp(origins[1]))})
+        self.assertEqual(missing["gapped"], {(0, 1, pd.Timestamp(origins[2]))})
+        self.assertEqual(missing["complete"], set())
+
+    def test_empty_frames_mapping_raises(self):
         with self.assertRaisesRegex(ValueError, "nonempty"):
             common_scoreable({})
 
+    def test_a_row_nobody_scores_appears_in_every_models_missing(self):
+        # Both models' frames carry a row for 2000-03-31, but neither scores it (NaN in both).
+        # It must not silently vanish from both `common` and `missing`: every model is missing it.
+        a = _frame([
+            {"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 1.0, "forecast": 1.0},
+            {"fold_id": 0, "h": 1, "origin": "2000-03-31", "target_value": np.nan, "forecast": 1.0},
+        ])
+        b = _frame([
+            {"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 1.0, "forecast": 1.0},
+            {"fold_id": 0, "h": 1, "origin": "2000-03-31", "target_value": 1.0, "forecast": np.nan},
+        ])
+        common, missing = common_scoreable({"a": a, "b": b})
+        unscored_row = (0, 1, pd.Timestamp("2000-03-31"))
+        self.assertEqual(common, {(0, 1, pd.Timestamp("2000-01-31"))})
+        self.assertIn(unscored_row, missing["a"])
+        self.assertIn(unscored_row, missing["b"])
+
+    def test_asked_universe_is_recoverable_from_common_and_missing(self):
+        a = _frame([
+            {"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 1.0, "forecast": 1.0},
+            {"fold_id": 0, "h": 1, "origin": "2000-02-29", "target_value": np.nan, "forecast": 1.0},
+        ])
+        b = _frame([
+            {"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 1.0, "forecast": 1.0},
+            {"fold_id": 0, "h": 1, "origin": "2000-02-29", "target_value": 1.0, "forecast": 1.0},
+        ])
+        common, missing = common_scoreable({"a": a, "b": b})
+        asked = common | set().union(*missing.values())
+        self.assertEqual(asked, {(0, 1, pd.Timestamp("2000-01-31")), (0, 1, pd.Timestamp("2000-02-29"))})
+
     def test_describe_missing_is_sorted(self):
-        lines = describe_missing({"b": {(2, 6)}, "a": {(0, 1), (1, 1)}})
+        lines = describe_missing({
+            "b": {(2, 6, pd.Timestamp("2000-06-30"))},
+            "a": {(0, 1, pd.Timestamp("2000-01-31")), (1, 1, pd.Timestamp("2000-02-29"))},
+        })
         self.assertEqual(lines, [
-            "fold 0 h 1: no a score",
-            "fold 1 h 1: no a score",
-            "fold 2 h 6: no b score",
+            "fold 0 h 1 origin 2000-01-31: no a score",
+            "fold 1 h 1 origin 2000-02-29: no a score",
+            "fold 2 h 6 origin 2000-06-30: no b score",
         ])
 
 
@@ -124,11 +176,23 @@ class ComparisonTableTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "ao_model_id"):
             comparison_table({"m": self.m}, mase_denominators=self.mase_denominators, ao_model_id="missing")
 
+    def test_disagreeing_target_values_at_the_same_row_raise(self):
+        # A-13: every benchmark forecasts the identical target object, so two models reporting
+        # a different target_value for the same (fold_id, h, origin) signals a reader bug.
+        mismatched = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 99.0, "forecast": 2.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 3.0, "forecast": 4.0},
+        ])
+        with self.assertRaisesRegex(ValueError, "target_value disagrees"):
+            comparison_table(
+                {"ao": self.ao, "m": mismatched}, mase_denominators=self.mase_denominators, ao_model_id="ao",
+            )
+
     def test_mae_rmse_mase_and_ratio(self):
         table, common, missing = comparison_table(
             {"ao": self.ao, "m": self.m}, mase_denominators=self.mase_denominators, ao_model_id="ao",
         )
-        self.assertEqual(common, {(0, 6), (1, 6)})
+        self.assertEqual(common, {(0, 6, pd.Timestamp("2000-01-31")), (1, 6, pd.Timestamp("2000-02-29"))})
         self.assertEqual(missing, {"ao": set(), "m": set()})
 
         ao_row = table.loc[table["model_id"] == "ao"].iloc[0]
@@ -169,10 +233,39 @@ class ComparisonTableTests(unittest.TestCase):
         table, common, missing = comparison_table(
             {"ao": self.ao, "m": m}, mase_denominators=self.mase_denominators, ao_model_id="ao",
         )
-        self.assertEqual(common, {(0, 6)})
-        self.assertEqual(missing["m"], {(1, 6)})
+        self.assertEqual(common, {(0, 6, pd.Timestamp("2000-01-31"))})
+        self.assertEqual(missing["m"], {(1, 6, pd.Timestamp("2000-02-29"))})
         ao_row = table.loc[table["model_id"] == "ao"].iloc[0]
         self.assertEqual(int(ao_row["n_scored"]), 1)
+
+    def test_partial_fold_gap_restricts_every_model_to_shared_origins(self):
+        # Reviewer's reported case (PR #217 review): a three-origin fold where one model has
+        # errors [1, 1, NaN] and the others have [1, 1, 100]. Before the fix, a shared
+        # (fold_id, h) let every model's aggregate run over its own full row count, reporting
+        # MAE 1 vs 34 with no missing-fold diagnostic and n_scored/n_eff counting all three rows.
+        # After the fix, every model's aggregate is restricted to the two origins all three
+        # share, and the third origin shows up in `missing` for the gapped model only.
+        origins = ["2000-01-31", "2000-02-29", "2000-03-31"]
+        ao = _frame([{"fold_id": 0, "h": 1, "origin": o, "target_value": 0.0, "forecast": e}
+                     for o, e in zip(origins, [1.0, 1.0, 100.0])])
+        complete = _frame([{"fold_id": 0, "h": 1, "origin": o, "target_value": 0.0, "forecast": e}
+                            for o, e in zip(origins, [1.0, 1.0, 100.0])])
+        gapped = _frame([{"fold_id": 0, "h": 1, "origin": o, "target_value": 0.0, "forecast": e}
+                          for o, e in zip(origins, [1.0, 1.0, np.nan])])
+        mase_denominators = pd.DataFrame({"fold_id": [0], "horizon_m": [1], "mase_denominator": [1.0]})
+        table, common, missing = comparison_table(
+            {"ao": ao, "complete": complete, "gapped": gapped},
+            mase_denominators=mase_denominators, ao_model_id="ao",
+        )
+        self.assertEqual(common, {(0, 1, pd.Timestamp(origins[0])), (0, 1, pd.Timestamp(origins[1]))})
+        self.assertEqual(missing["gapped"], {(0, 1, pd.Timestamp(origins[2]))})
+        self.assertEqual(missing["ao"], set())
+        self.assertEqual(missing["complete"], set())
+        for model_id in ("ao", "complete", "gapped"):
+            row = table.loc[table["model_id"] == model_id].iloc[0]
+            self.assertAlmostEqual(row["mae"], 1.0, msg=model_id)
+            self.assertEqual(int(row["n_scored"]), 2, msg=model_id)
+            self.assertAlmostEqual(row["n_eff"], 2.0, msg=model_id)
 
     def test_no_common_combinations_returns_empty_table(self):
         m = _frame([{"fold_id": 9, "h": 6, "origin": "2005-01-31", "target_value": 1.0, "forecast": 1.0}])
@@ -222,6 +315,45 @@ class ComparisonTableTests(unittest.TestCase):
             {"ao": self.ao, "m": self.m}, mase_denominators=self.mase_denominators, ao_model_id="ao",
         )
         self.assertTrue(table["directional_accuracy"].isna().all())
+
+
+class SplitValidationTestTests(unittest.TestCase):
+    def test_test_rows_are_everything_after_the_boundary(self):
+        frame = _frame([
+            {"fold_id": 0, "h": 1, "origin": "2009-11-30", "target_value": 1.0, "forecast": 1.0},
+            {"fold_id": 40, "h": 1, "origin": "2010-01-31", "target_value": 1.0, "forecast": 1.0},
+        ])
+        validation, test = split_validation_test(
+            frame, validation_scoreable_origins={1: {pd.Timestamp("2009-11-30")}},
+        )
+        self.assertEqual(len(validation), 1)
+        self.assertEqual(len(test), 1)
+        self.assertEqual(validation.iloc[0]["origin"], pd.Timestamp("2009-11-30"))
+        self.assertEqual(test.iloc[0]["origin"], pd.Timestamp("2010-01-31"))
+
+    def test_validation_rows_outside_the_trimmed_set_are_dropped_from_both(self):
+        # An origin before the boundary but not PR-3.14-scoreable (its label would realise
+        # in the test period) must not appear in either half.
+        frame = _frame([{"fold_id": 39, "h": 12, "origin": "2009-12-31", "target_value": 1.0, "forecast": 1.0}])
+        validation, test = split_validation_test(frame, validation_scoreable_origins={12: set()})
+        self.assertEqual(len(validation), 0)
+        self.assertEqual(len(test), 0)
+
+    def test_validation_scoreable_origin_is_kept(self):
+        frame = _frame([{"fold_id": 0, "h": 6, "origin": "2000-06-30", "target_value": 1.0, "forecast": 1.0}])
+        validation, test = split_validation_test(
+            frame, validation_scoreable_origins={6: {pd.Timestamp("2000-06-30")}},
+        )
+        self.assertEqual(len(validation), 1)
+        self.assertEqual(len(test), 0)
+
+    def test_scoreable_origins_keyed_by_a_different_horizon_do_not_leak(self):
+        frame = _frame([{"fold_id": 0, "h": 6, "origin": "2000-06-30", "target_value": 1.0, "forecast": 1.0}])
+        validation, test = split_validation_test(
+            frame, validation_scoreable_origins={1: {pd.Timestamp("2000-06-30")}},
+        )
+        self.assertEqual(len(validation), 0)
+        self.assertEqual(len(test), 0)
 
 
 if __name__ == "__main__":

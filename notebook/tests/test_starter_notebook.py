@@ -34,6 +34,7 @@ READ_ONLY_CORE = (
     "abacus_core.seeding",
     "abacus_core.benchmarks.features", "abacus_core.benchmarks.sarima_baseline",
     "abacus_core.benchmarks.xgboost_baseline", "abacus_core.benchmarks.harness",
+    "abacus_core.benchmarks.bridge_baseline", "abacus_core.benchmarks.tuning",
 )
 CORE_SOURCE = ROOT / "src"
 

@@ -57,7 +57,10 @@ from statsmodels.tsa.statespace.sarimax import SARIMAX
 from ..experiment_contracts import ContractViolation, Forecast
 from ..timing import FoldWindow
 
-__all__ = ("DEFAULT_ORDER", "DEFAULT_SEASONAL_ORDER", "SARIMABenchmark")
+__all__ = (
+    "DEFAULT_ORDER", "DEFAULT_SEASONAL_ORDER", "SARIMABenchmark",
+    "AICC_METHOD_LADDER", "AicSearchAttempt", "iter_aicc_candidate_orders", "select_order_by_aicc",
+)
 
 #: The "airline model" starting point for monthly NSA price data. Not a
 #: locked value; PR-14.1 fixes the benchmark's existence and protocol only.
@@ -74,6 +77,7 @@ class _FittedSARIMAX(Protocol):
     mle_retvals: dict[str, object]
     arroots: NDArray[np.complex128]
     maroots: NDArray[np.complex128]
+    aicc: float
 
     def get_forecast(self, steps: int) -> "_ForecastResults": ...
 
@@ -131,6 +135,7 @@ class SARIMABenchmark:
         seed: int = 0,
         order: tuple[int, int, int] = DEFAULT_ORDER,
         seasonal_order: tuple[int, int, int, int] = DEFAULT_SEASONAL_ORDER,
+        method: str | None = None,
     ) -> "SARIMABenchmark":
         """Fit on the fold's training rows only: the log CPI level up to ``train_end``.
 
@@ -163,7 +168,7 @@ class SARIMABenchmark:
             enforce_stationarity=True,
             enforce_invertibility=True,
         )
-        fitted = model.fit(disp=False)
+        fitted = model.fit(disp=False) if method is None else model.fit(disp=False, method=method)
         _assert_fit_is_stable(fitted, fold, horizon)
         return cls(
             fold=fold,
@@ -229,3 +234,105 @@ class SARIMABenchmark:
                 target_object=Forecast.FROZEN_TARGET_OBJECT,
             ))
         return forecasts
+
+
+#: L-BFGS, then Nelder-Mead, then Powell (Section C.5's fit ladder). A later method in the
+#: ladder is tried only when an earlier one fails to produce a stable, converged fit.
+AICC_METHOD_LADDER: tuple[str, ...] = ("lbfgs", "nm", "powell")
+
+#: Section C.5's 72-order AICc search grid: p, q in {0,1,2}; P, Q in {0,1}; d = 1; D in {0,1};
+#: seasonal period 12. 3 * 3 * 2 * 2 * 2 = 72 orders.
+_AICC_PQ_RANGE: tuple[int, ...] = (0, 1, 2)
+_AICC_SEASONAL_RANGE: tuple[int, ...] = (0, 1)
+_AICC_D = 1
+_AICC_SEASONAL_PERIOD = 12
+
+
+def iter_aicc_candidate_orders() -> tuple[tuple[tuple[int, int, int], tuple[int, int, int, int]], ...]:
+    """The 72 ``(order, seasonal_order)`` pairs Section C.5's S4 search tries, in a fixed order.
+
+    The fixed order is itself the tie-break: :func:`select_order_by_aicc` keeps the first
+    minimum-AICc order it sees, so ties resolve to the lexicographically earliest
+    ``(p, q, P, Q, D)`` tuple this function yields, exactly as "a preassigned lexicographic
+    order tuple" requires.
+    """
+    orders = []
+    for p in _AICC_PQ_RANGE:
+        for q in _AICC_PQ_RANGE:
+            for seasonal_p in _AICC_SEASONAL_RANGE:
+                for seasonal_q in _AICC_SEASONAL_RANGE:
+                    for seasonal_d in _AICC_SEASONAL_RANGE:
+                        orders.append((
+                            (p, _AICC_D, q),
+                            (seasonal_p, seasonal_d, seasonal_q, _AICC_SEASONAL_PERIOD),
+                        ))
+    return tuple(orders)
+
+
+@dataclass(frozen=True)
+class AicSearchAttempt:
+    """One ``(order, seasonal_order, method)`` attempt in the AICc search, successful or not."""
+
+    order: tuple[int, int, int]
+    seasonal_order: tuple[int, int, int, int]
+    method: str
+    converged: bool
+    detail: str
+
+
+def select_order_by_aicc(
+    fold: FoldWindow,
+    horizon: int,
+    cpi_level: pd.Series[float],
+    cpi_known_at: pd.Series[pd.Timestamp],
+    *,
+    seed: int = 0,
+    candidate_orders: tuple[tuple[tuple[int, int, int], tuple[int, int, int, int]], ...] | None = None,
+    method_ladder: tuple[str, ...] = AICC_METHOD_LADDER,
+    fallback_order: tuple[int, int, int] = DEFAULT_ORDER,
+    fallback_seasonal_order: tuple[int, int, int, int] = DEFAULT_SEASONAL_ORDER,
+) -> tuple["SARIMABenchmark", tuple[int, int, int], tuple[int, int, int, int], float, tuple[AicSearchAttempt, ...]]:
+    """Section C.5's S4: per-fold, training-only AICc search over the 72-order grid.
+
+    For each candidate order, tries :func:`AICC_METHOD_LADDER` in sequence and keeps the first
+    method that fits stably (``SARIMABenchmark.fit``'s own convergence and stationarity/
+    invertibility checks); an order where every method in the ladder fails is excluded, not
+    retried further. Among orders that fit, the lowest AICc wins; an exact AICc tie keeps
+    whichever order :func:`iter_aicc_candidate_orders` yields first (a fixed lexicographic
+    tie-break, not a tie computed from the candidates actually seen). If every one of the 72
+    orders fails under every method, falls back to ``fallback_order`` (the S1 airline model by
+    default) and labels the substitution in the returned attempt log; a failure of the fallback
+    itself still raises, since an inability to produce any required benchmark forecast is
+    escalated, not silently scored. Returns the winning fit, its order, seasonal order, AICc,
+    and the complete attempt log (one entry per ``(order, seasonal_order, method)`` tried).
+    """
+    orders = candidate_orders if candidate_orders is not None else iter_aicc_candidate_orders()
+    attempts: list[AicSearchAttempt] = []
+    best: tuple[float, tuple[int, int, int], tuple[int, int, int, int], SARIMABenchmark] | None = None
+    for order, seasonal_order in orders:
+        for method in method_ladder:
+            try:
+                benchmark = SARIMABenchmark.fit(
+                    fold, horizon, cpi_level, cpi_known_at, seed=seed,
+                    order=order, seasonal_order=seasonal_order, method=method,
+                )
+            except (ContractViolation, ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+                attempts.append(AicSearchAttempt(order, seasonal_order, method, False, str(exc)))
+                continue
+            aicc = float(benchmark.model.aicc)
+            attempts.append(AicSearchAttempt(order, seasonal_order, method, True, ""))
+            if best is None or aicc < best[0]:
+                best = (aicc, order, seasonal_order, benchmark)
+            break  # this order fit stably; later methods in the ladder are not needed
+    if best is None:
+        fallback = SARIMABenchmark.fit(
+            fold, horizon, cpi_level, cpi_known_at, seed=seed,
+            order=fallback_order, seasonal_order=fallback_seasonal_order,
+        )
+        attempts.append(AicSearchAttempt(
+            fallback_order, fallback_seasonal_order, "fallback", True,
+            "airline fallback: every searched order failed under every method in the ladder",
+        ))
+        return fallback, fallback_order, fallback_seasonal_order, float(fallback.model.aicc), tuple(attempts)
+    aicc, order, seasonal_order, benchmark = best
+    return benchmark, order, seasonal_order, aicc, tuple(attempts)

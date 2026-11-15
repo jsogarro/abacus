@@ -5,12 +5,25 @@ seasonal naive, the gasoline-oil bridge regression, SARIMA, and full-pool XGBoos
 reported at every horizon, on identical folds, vintages and target object. Each
 benchmark already builds its own forecasts in its own module or notebook cells;
 this module takes the common ``BENCHMARK_FRAME_COLUMNS`` shape every benchmark's
-forecasts are adapted into and does the cross-model work: which ``(fold_id, h)``
-combinations every benchmark actually scored, the common subset all six share (so
-one benchmark's missing fold never silently shrinks only its own average), and
-the A-14 metric table (MASE against the matched-horizon RW denominator, a
-separate ratio against Atkeson-Ohanian, RMSE, MAE, directional accuracy on
-inflation acceleration, and n_eff) restricted to that common subset.
+forecasts are adapted into and does the cross-model work: which ``(fold_id, h,
+origin)`` rows every benchmark actually scored, the common subset all six share
+(so one benchmark's missing origin never silently shrinks only its own average,
+nor leaves every other model's average computed over more origins than the one
+that is actually shared), and the A-14 metric table (MASE against the
+matched-horizon RW denominator, a separate ratio against Atkeson-Ohanian, RMSE,
+MAE, directional accuracy on inflation acceleration, and n_eff) restricted to
+that common subset.
+
+COMMON SCOREABILITY IS PER ORIGIN, NOT PER (FOLD, H)
+    A shared ``(fold_id, h)`` combination can still hold origins only some
+    models scored: a quarterly fold carries several monthly test origins, and a
+    model can fail on one of them without failing the whole fold. Checking only
+    whether a model scored *something* in that ``(fold_id, h)`` would let one
+    model's average be computed over fewer, different origins than another's,
+    which silently compares two different samples under one row. ``common``
+    and every metric below are therefore restricted to the exact
+    ``(fold_id, h, origin)`` rows every model scored, not the coarser
+    combination.
 
 NOTHING HERE FITS A MODEL
     This module reads already-computed forecasts; it never calls a benchmark's
@@ -20,6 +33,13 @@ NOTHING HERE FITS A MODEL
     ``ao_frames``, ``seasonal_frames``, ``bridge_frames`` and ``rw_frames`` into
     this shape); this keeps the harness testable on synthetic frames and
     decoupled from any one benchmark's own internal representation.
+
+VALIDATION AND TEST ARE NEVER POOLED
+    A-3 and PR-3.14 require the 2000-2009 validation period and the 2010-2025
+    test period reported separately; pooling them into one table misreports
+    both. ``split_validation_test`` splits one benchmark's frame into its
+    PR-3.14-trimmed validation rows and its test rows before this module ever
+    sees them, so the caller calls ``comparison_table`` once per period.
 
 DIRECTIONAL ACCURACY IS ACCELERATION, NEVER THE LEVEL SIGN
     A-14 defines it as ``sign(pi^h_t - pi^h_{t-h})``: whether a forecast gets the
@@ -69,7 +89,11 @@ def summarize(frame: pd.DataFrame, *, model_id: str) -> pd.DataFrame:
     exclusion or an unavailable label leaves it out, exactly like every other benchmark's
     own per-fold summary in this notebook. A ``(fold_id, h)`` with zero scored origins is
     a row with ``n_scored = 0`` and NaN errors, not an absent row, so every combination the
-    frame was ever asked about is still visible to ``common_scoreable``.
+    frame was ever asked about is still visible to this module's diagnostics.
+
+    This is a coarse, fold-level diagnostic only; ``common_scoreable`` below does not use it
+    to decide what is shared across models (a (fold_id, h) can carry several origins, and a
+    model can score some of them without scoring all).
     """
     validate_benchmark_frame(frame, model_id=model_id)
     scored = _is_scored(frame)
@@ -87,29 +111,49 @@ def summarize(frame: pd.DataFrame, *, model_id: str) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=["fold_id", "h", "n_scored", "mae", "rmse"])
 
 
-def common_scoreable(
-    summaries: Mapping[str, pd.DataFrame],
-) -> tuple[set[tuple[int, int]], dict[str, set[tuple[int, int]]]]:
-    """The ``(fold_id, h)`` pairs every model shares, and what each model is missing from the union.
+def _scored_keys(frame: pd.DataFrame, *, model_id: str) -> set[tuple[int, int, pd.Timestamp]]:
+    """The ``(fold_id, h, origin)`` rows this model actually scored (finite forecast and target)."""
+    validate_benchmark_frame(frame, model_id=model_id)
+    scored = _is_scored(frame)
+    kept = frame.loc[scored, ["fold_id", "h", "origin"]]
+    return {(cast(int, row.fold_id), cast(int, row.h), cast(pd.Timestamp, row.origin)) for row in kept.itertuples()}
 
-    ``required`` is the union of every model's own scoreable combinations (``n_scored > 0``);
-    ``common`` is their intersection. A model missing from the common set at a combination
-    another model scored is recorded under its own key in the returned mapping, the same
-    "no SARIMA fit" / "no XGBoost score" accounting the two-benchmark comparison already does,
-    generalised to however many benchmarks are passed in.
+
+def _frame_keys(frame: pd.DataFrame) -> set[tuple[int, int, pd.Timestamp]]:
+    """Every ``(fold_id, h, origin)`` row present in ``frame``, scored or not.
+
+    This is the "asked" universe: a row a benchmark was asked to forecast, whether or not it
+    actually produced a finite value there. Contrast :func:`_scored_keys`, which is only the
+    rows it actually scored.
     """
-    if not summaries:
-        raise ValueError("summaries must be nonempty")
-    valid: dict[str, set[tuple[int, int]]] = {}
-    for model_id, summary in summaries.items():
-        keys: set[tuple[int, int]] = set()
-        for row in summary.itertuples():
-            n_scored = cast(int, row.n_scored)
-            if n_scored > 0:
-                keys.add((cast(int, row.fold_id), cast(int, row.h)))
-        valid[model_id] = keys
-    required: set[tuple[int, int]] = set().union(*valid.values())
-    common: set[tuple[int, int]] = set(required)
+    return {(cast(int, row.fold_id), cast(int, row.h), cast(pd.Timestamp, row.origin)) for row in frame.itertuples()}
+
+
+def common_scoreable(
+    frames: Mapping[str, pd.DataFrame],
+) -> tuple[set[tuple[int, int, pd.Timestamp]], dict[str, set[tuple[int, int, pd.Timestamp]]]]:
+    """The ``(fold_id, h, origin)`` rows every model scored, and what each model is missing from the union.
+
+    Operates on the individual scored row, not the coarser ``(fold_id, h)`` combination: a model
+    that scored every origin in a fold but one still restricts every other model's aggregate at
+    that one row. ``required`` is the union of every row **present** in any model's frame, scored
+    or not -- not only the rows someone scored, so a ``(fold_id, h, origin)`` nobody scored still
+    shows up in every model's ``missing`` set instead of silently vanishing from both the
+    returned ``common`` and ``missing`` (a benchmark that fails almost everywhere must be visibly
+    missing almost everywhere, not merely absent from a universe sized by its own failure).
+    ``common`` is the intersection of every model's own scored rows, restricted to ``required``.
+    A model missing a required row is recorded under its own key in the returned mapping, the
+    same "no SARIMA fit" / "no XGBoost score" accounting the two-benchmark comparison already
+    does, generalised to however many benchmarks are passed in and down to the origin rather
+    than the fold. The full "asked" universe is recoverable from the return value alone as
+    ``common | set().union(*missing.values())``, since every required row is either common to
+    every model or missing from at least one.
+    """
+    if not frames:
+        raise ValueError("frames must be nonempty")
+    valid = {model_id: _scored_keys(frame, model_id=model_id) for model_id, frame in frames.items()}
+    required: set[tuple[int, int, pd.Timestamp]] = set().union(*(_frame_keys(frame) for frame in frames.values()))
+    common: set[tuple[int, int, pd.Timestamp]] = set(required)
     for keys in valid.values():
         common &= keys
     missing = {model_id: required - keys for model_id, keys in valid.items()}
@@ -123,12 +167,43 @@ def _safe_ratio(numerator: float, denominator: float) -> float:
     return float(numerator / denominator)
 
 
-def _restrict(frame: pd.DataFrame, common: set[tuple[int, int]]) -> pd.DataFrame:
+def _restrict(frame: pd.DataFrame, common: set[tuple[int, int, pd.Timestamp]]) -> pd.DataFrame:
+    """``frame`` restricted to ``common``'s exact scored rows; every kept row is finite for this model."""
     if not common or frame.empty:
         return frame.iloc[0:0]
-    keys = pd.MultiIndex.from_tuples(common, names=["fold_id", "h"])
-    index = pd.MultiIndex.from_arrays([frame["fold_id"], frame["h"]])
+    keys = pd.MultiIndex.from_tuples(common, names=["fold_id", "h", "origin"])
+    index = pd.MultiIndex.from_arrays([frame["fold_id"], frame["h"], frame["origin"]])
     return frame.loc[index.isin(keys)]
+
+
+def split_validation_test(
+    frame: pd.DataFrame,
+    *,
+    validation_scoreable_origins: Mapping[int, set[pd.Timestamp]],
+    validation_through: pd.Timestamp = pd.Timestamp("2009-12-31"),
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Split one benchmark's frame into its PR-3.14 validation rows and its test rows (A-3).
+
+    A-3 and PR-3.14 require the validation and test periods reported separately and never
+    pooled. A row is a **test** row when its ``origin`` is after ``validation_through``
+    (2010-01 onward); a later-than-available label there is already excluded by this module's
+    own finiteness check, not by this function. A row at or before ``validation_through`` is a
+    **validation** row only when its ``origin`` is among ``validation_scoreable_origins[h]`` --
+    the PR-3.14-trimmed set from ``abacus_core.timing.scoreable_validation_origins``, one call per
+    horizon, computed by the caller so this module stays decoupled from any one benchmark's own
+    fold objects. A 2000-2009 origin absent from that set (its label would realise in the test
+    period; PR-3.5's embargo is not applied at this boundary) is dropped from both halves: it is
+    not a test row either, since it never was a test-period forecast.
+    """
+    validation_through = pd.Timestamp(validation_through)
+    is_test = frame["origin"] > validation_through
+    test = frame.loc[is_test]
+    candidate_validation = frame.loc[~is_test]
+    keep = pd.Series(False, index=candidate_validation.index)
+    for raw_h, group in candidate_validation.groupby("h"):
+        scoreable = validation_scoreable_origins.get(cast(int, raw_h), set())
+        keep.loc[group.index] = group["origin"].isin(scoreable)
+    return candidate_validation.loc[keep], test
 
 
 def _directional_hits(frame: pd.DataFrame, prior_actuals: Mapping[int, "pd.Series[float]"]) -> pd.DataFrame:
@@ -155,36 +230,64 @@ def _directional_hits(frame: pd.DataFrame, prior_actuals: Mapping[int, "pd.Serie
     return pd.concat(rows)
 
 
+def _assert_consistent_targets(frames: Mapping[str, pd.DataFrame]) -> None:
+    """A-13: every benchmark forecasts the identical target object, so two models reporting a
+    different ``target_value`` at the same ``(fold_id, h, origin)`` means one adapter read the
+    wrong target, not a legitimate difference between models.
+    """
+    seen: dict[tuple[int, int, pd.Timestamp], tuple[str, float]] = {}
+    for model_id, frame in frames.items():
+        for row in frame.itertuples():
+            target = float(cast(float, row.target_value))
+            if not np.isfinite(target):
+                continue
+            key = (cast(int, row.fold_id), cast(int, row.h), cast(pd.Timestamp, row.origin))
+            if key not in seen:
+                seen[key] = (model_id, target)
+                continue
+            other_model, other_target = seen[key]
+            if not np.isclose(target, other_target):
+                raise ValueError(
+                    f"fold {key[0]} h {key[1]} origin {key[2].date()}: target_value disagrees "
+                    f"between {other_model!r} ({other_target}) and {model_id!r} ({target})"
+                )
+
+
 def comparison_table(
     frames: Mapping[str, pd.DataFrame],
     *,
     mase_denominators: pd.DataFrame,
     ao_model_id: str,
     prior_actuals: Mapping[int, "pd.Series[float]"] | None = None,
-) -> tuple[pd.DataFrame, set[tuple[int, int]], dict[str, set[tuple[int, int]]]]:
-    """The A-14 metric table for every model in ``frames``, restricted to their common scoreable folds.
+) -> tuple[pd.DataFrame, set[tuple[int, int, pd.Timestamp]], dict[str, set[tuple[int, int, pd.Timestamp]]]]:
+    """The A-14 metric table for every model in ``frames``, restricted to their common scoreable rows.
 
     ``mase_denominators`` is the per-``(fold_id, horizon_m)`` matched-horizon RW training-error
     scale (one row per fold and horizon; see the matched-RW benchmark). MASE is computed per
     fold as that fold's mean absolute error over its denominator, then reported as both the mean
     and the median across folds, per horizon (A-14: "median-of-folds reported alongside mean").
     The ratio against Atkeson-Ohanian is each model's mean absolute error divided by
-    ``ao_model_id``'s, both restricted to the same common folds, per horizon. Directional
+    ``ao_model_id``'s, both restricted to the same common rows, per horizon. Directional
     accuracy (acceleration, never the level sign) is reported only when ``prior_actuals`` is
     given; a horizon or model with no scoreable row reports NaN rather than a vacuous 0 or 1.
     n_eff is the common set's scored-origin count at that horizon divided by the horizon, per
     PR-15.1's ``T_oos / h`` approximation.
 
-    Returns the table, the common ``(fold_id, h)`` set, and the per-model missing-combination
-    mapping ``common_scoreable`` reports, so a caller can print why a benchmark is absent exactly
-    as the two-benchmark comparison already does, before trusting any row of the table.
+    ``frames`` must already be restricted to one period (validation or test;
+    ``split_validation_test``); this function does not pool them and does not know which period
+    it was given.
+
+    Returns the table, the common ``(fold_id, h, origin)`` set, and the per-model
+    missing-row mapping ``common_scoreable`` reports, so a caller can print why a benchmark is
+    absent exactly as the two-benchmark comparison already does, before trusting any row of the
+    table.
     """
     if ao_model_id not in frames:
         raise ValueError(f"ao_model_id {ao_model_id!r} is not one of the benchmarks passed in")
     for model_id, frame in frames.items():
         validate_benchmark_frame(frame, model_id=model_id)
-    summaries = {model_id: summarize(frame, model_id=model_id) for model_id, frame in frames.items()}
-    common, missing = common_scoreable(summaries)
+    _assert_consistent_targets(frames)
+    common, missing = common_scoreable(frames)
     columns = [
         "model_id", "h", "n_scored", "mae", "rmse", "mase_mean", "mase_median",
         "ratio_vs_ao", "directional_accuracy", "n_eff",
@@ -225,10 +328,10 @@ def comparison_table(
     return table, common, missing
 
 
-def describe_missing(missing: Mapping[str, set[tuple[int, int]]]) -> list[str]:
-    """One line per model naming the ``(fold_id, h)`` combinations it lacks, sorted for a stable report."""
+def describe_missing(missing: Mapping[str, set[tuple[int, int, pd.Timestamp]]]) -> list[str]:
+    """One line per model naming the ``(fold_id, h, origin)`` rows it lacks, sorted for a stable report."""
     lines = []
     for model_id in sorted(missing):
-        for fold_id, h in sorted(missing[model_id]):
-            lines.append(f"fold {fold_id} h {h}: no {model_id} score")
+        for fold_id, h, origin in sorted(missing[model_id]):
+            lines.append(f"fold {fold_id} h {h} origin {origin.date()}: no {model_id} score")
     return lines

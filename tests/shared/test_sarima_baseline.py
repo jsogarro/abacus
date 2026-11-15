@@ -7,7 +7,10 @@ import unittest.mock
 import numpy as np
 import pandas as pd
 
-from abacus_core.benchmarks.sarima_baseline import SARIMABenchmark, _assert_fit_is_stable
+from abacus_core.benchmarks.sarima_baseline import (
+    DEFAULT_ORDER, DEFAULT_SEASONAL_ORDER, SARIMABenchmark, _assert_fit_is_stable,
+    iter_aicc_candidate_orders, select_order_by_aicc,
+)
 from abacus_core.experiment_contracts import ContractViolation, Forecast
 from abacus_core.timing import FoldWindow, TimingPolicy, build_monthly_folds
 
@@ -299,6 +302,113 @@ class AssertFitIsStableTests(unittest.TestCase):
         """order=(0, d, 0) has no AR/MA roots at all; an empty array is vacuously stable."""
         fake = self._FakeFitted(converged=True, arroots=[], maroots=[])
         _assert_fit_is_stable(fake, _build_fold(), HORIZON)  # must not raise
+
+
+class AiccOrderSearchTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fold = _build_fold()
+        self.cpi_level = _build_cpi_level(self.fold)
+        self.cpi_known_at = _build_cpi_known_at(self.fold)
+
+    def test_candidate_grid_has_72_entries_and_a_fixed_order(self) -> None:
+        orders = iter_aicc_candidate_orders()
+        self.assertEqual(len(orders), 72)
+        self.assertEqual(len(set(orders)), 72)
+        for order, seasonal_order in orders:
+            p, d, q = order
+            seasonal_p, seasonal_d, seasonal_q, period = seasonal_order
+            self.assertEqual(d, 1)
+            self.assertIn(p, (0, 1, 2))
+            self.assertIn(q, (0, 1, 2))
+            self.assertIn(seasonal_p, (0, 1))
+            self.assertIn(seasonal_q, (0, 1))
+            self.assertIn(seasonal_d, (0, 1))
+            self.assertEqual(period, 12)
+        # Deterministic: calling twice yields the identical sequence, the tie-break's own order.
+        self.assertEqual(orders, iter_aicc_candidate_orders())
+
+    def test_picks_the_minimum_aicc_candidate(self) -> None:
+        candidates = (
+            ((1, 1, 0), (0, 0, 0, 0)),
+            ((2, 1, 1), (0, 0, 0, 0)),
+        )
+        benchmark, order, seasonal_order, aicc, attempts = select_order_by_aicc(
+            self.fold, HORIZON, self.cpi_level, self.cpi_known_at, seed=0,
+            candidate_orders=candidates, method_ladder=("lbfgs",),
+        )
+        direct_aiccs = {}
+        for candidate_order, candidate_seasonal in candidates:
+            fit = SARIMABenchmark.fit(
+                self.fold, HORIZON, self.cpi_level, self.cpi_known_at, seed=0,
+                order=candidate_order, seasonal_order=candidate_seasonal, method="lbfgs",
+            )
+            direct_aiccs[candidate_order] = float(fit.model.aicc)
+        expected_order = min(direct_aiccs, key=lambda key: direct_aiccs[key])
+        self.assertEqual(order, expected_order)
+        self.assertAlmostEqual(aicc, direct_aiccs[expected_order])
+        self.assertEqual(benchmark.model.aicc, aicc)
+        self.assertEqual(len(attempts), 2)
+        self.assertTrue(all(attempt.converged for attempt in attempts))
+
+    def test_tries_the_method_ladder_in_order_and_stops_at_first_success(self) -> None:
+        calls: list[str] = []
+        real_fit = SARIMABenchmark.fit.__func__
+
+        def fake_fit(cls, fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
+                     seasonal_order=DEFAULT_SEASONAL_ORDER, method=None):
+            calls.append(method)
+            if method == "lbfgs":
+                raise ContractViolation("forced lbfgs failure")
+            return real_fit(cls, fold, horizon, cpi_level, cpi_known_at, seed=seed,
+                            order=order, seasonal_order=seasonal_order, method=method)
+
+        with unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(fake_fit)):
+            _, _, _, _, attempts = select_order_by_aicc(
+                self.fold, HORIZON, self.cpi_level, self.cpi_known_at, seed=0,
+                candidate_orders=(((1, 1, 0), (0, 0, 0, 0)),),
+                method_ladder=("lbfgs", "nm", "powell"),
+            )
+        self.assertEqual(calls, ["lbfgs", "nm"])
+        self.assertEqual([a.method for a in attempts], ["lbfgs", "nm"])
+        self.assertFalse(attempts[0].converged)
+        self.assertTrue(attempts[1].converged)
+
+    def test_falls_back_to_the_airline_order_when_every_order_fails(self) -> None:
+        def always_fails(cls, *args, **kwargs):
+            raise ContractViolation("forced failure for every order and method")
+
+        with unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(always_fails)):
+            with self.assertRaises(ContractViolation):
+                # The fallback fit itself also goes through the patched (failing) fit,
+                # so this proves the fallback path is actually exercised, not skipped.
+                select_order_by_aicc(
+                    self.fold, HORIZON, self.cpi_level, self.cpi_known_at, seed=0,
+                    candidate_orders=(((1, 1, 0), (0, 0, 0, 0)),),
+                    method_ladder=("lbfgs",),
+                )
+
+    def test_fallback_order_is_used_when_every_searched_order_fails(self) -> None:
+        real_fit = SARIMABenchmark.fit.__func__
+
+        def fake_fit(cls, fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
+                     seasonal_order=DEFAULT_SEASONAL_ORDER, method=None):
+            if order == (9, 1, 9):  # the one searched candidate always fails
+                raise ContractViolation("forced failure")
+            return real_fit(cls, fold, horizon, cpi_level, cpi_known_at, seed=seed,
+                            order=order, seasonal_order=seasonal_order, method=method)
+
+        with unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(fake_fit)):
+            benchmark, order, seasonal_order, aicc, attempts = select_order_by_aicc(
+                self.fold, HORIZON, self.cpi_level, self.cpi_known_at, seed=0,
+                candidate_orders=(((9, 1, 9), (0, 0, 0, 0)),),
+                method_ladder=("lbfgs",),
+                fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
+            )
+        self.assertEqual((order, seasonal_order), (TEST_ORDER, TEST_SEASONAL_ORDER))
+        self.assertEqual(attempts[-1].method, "fallback")
+        self.assertTrue(attempts[-1].converged)
+        self.assertTrue(np.isfinite(aicc))
+        self.assertEqual(len(benchmark.predict()), len(self.fold.test_positions))
 
 
 if __name__ == "__main__":
