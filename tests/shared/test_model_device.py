@@ -19,6 +19,7 @@ from unittest import mock
 
 import torch
 
+from abacus_core.model import device as device_path
 from abacus_core.model import walkforward
 from abacus_core.model.artefacts import prereg_digest, read_fit, write_fit
 from abacus_core.model.walkforward import (
@@ -88,7 +89,7 @@ class DeviceClassTests(unittest.TestCase):
     def test_a_cuda_class_names_the_gpu_cuda_torch_and_driver(self):
         with mock.patch.object(torch.cuda, "get_device_name", return_value="RTX 5090"), \
                 mock.patch.object(torch.version, "cuda", "12.8"), \
-                mock.patch.object(walkforward, "_driver_version", return_value="570.86"):
+                mock.patch.object(device_path, "_driver_version", return_value="570.86"):
             self.assertEqual(walkforward.device_class("cuda"), {
                 "device": "cuda", "gpu_name": "RTX 5090", "cuda": "12.8", "torch": torch.__version__, "driver": "570.86"})
 
@@ -99,11 +100,11 @@ class DeviceClassTests(unittest.TestCase):
             nvmlSystemGetDriverVersion = staticmethod(lambda: b"570.86")
             nvmlShutdown = staticmethod(lambda: Nvml.calls.append("shutdown"))
 
-        with mock.patch.object(walkforward.importlib, "import_module", return_value=Nvml):
-            self.assertEqual(walkforward._driver_version(), "570.86")
+        with mock.patch.object(device_path.importlib, "import_module", return_value=Nvml):
+            self.assertEqual(device_path._driver_version(), "570.86")
         self.assertEqual(Nvml.calls, ["init", "shutdown"])
-        with mock.patch.object(walkforward.importlib, "import_module", side_effect=ImportError):
-            self.assertIsNone(walkforward._driver_version())
+        with mock.patch.object(device_path.importlib, "import_module", side_effect=ImportError):
+            self.assertIsNone(device_path._driver_version())
 
     def test_an_unknown_device_has_no_class(self):
         with self.assertRaisesRegex(ValueError, "device"):
@@ -518,16 +519,16 @@ class DriverVersionTests(unittest.TestCase):
     def test_nvml_is_read_first_then_nvidia_smi_and_never_a_guess(self):            # the null driver in device_class
         nvml = mock.Mock()
         nvml.nvmlSystemGetDriverVersion.return_value = b"580.1"
-        with mock.patch.object(walkforward.importlib, "import_module", return_value=nvml):
-            self.assertEqual(walkforward._driver_version(), "580.1")
+        with mock.patch.object(device_path.importlib, "import_module", return_value=nvml):
+            self.assertEqual(device_path._driver_version(), "580.1")
         smi = subprocess.CompletedProcess([], 0, stdout="580.178.04\n", stderr="")
-        with mock.patch.object(walkforward.importlib, "import_module", side_effect=ImportError), \
-                mock.patch.object(walkforward.subprocess, "run", return_value=smi) as run:
-            self.assertEqual(walkforward._driver_version(), "580.178.04")
+        with mock.patch.object(device_path.importlib, "import_module", side_effect=ImportError), \
+                mock.patch.object(device_path.subprocess, "run", return_value=smi) as run:
+            self.assertEqual(device_path._driver_version(), "580.178.04")
         self.assertIn("nvidia-smi", run.call_args.args[0][0])
-        with mock.patch.object(walkforward.importlib, "import_module", side_effect=ImportError), \
-                mock.patch.object(walkforward.subprocess, "run", side_effect=FileNotFoundError):
-            self.assertIsNone(walkforward._driver_version())
+        with mock.patch.object(device_path.importlib, "import_module", side_effect=ImportError), \
+                mock.patch.object(device_path.subprocess, "run", side_effect=FileNotFoundError):
+            self.assertIsNone(device_path._driver_version())
 
 
 class CudaDeterminismTests(unittest.TestCase):
@@ -706,6 +707,112 @@ class ArtefactDeviceTests(unittest.TestCase):
             (path / "forecasts.json").write_text(json.dumps(record))
             with self.assertRaisesRegex(ValueError, "config_hash"):
                 read_fit(path, freeze_digest=None)
+
+
+class OneDevicePathTests(unittest.TestCase):
+    """``fit_one`` and ``fold_fit.fit_one_fold`` share one device path, ``model/device.py`` (D-080)."""
+
+    @staticmethod
+    def fold_args():
+        from abacus_core.model.fold_fit import HeadSpec, NeuralSpec
+        from abacus_core.tuning.providers import SyntheticProvider
+        return (SyntheticProvider().fold_inputs(1, 0),
+                dict(head=HeadSpec(3, 12), neural=NeuralSpec(0.003, 16, 0.1, 20), lam=0.2, seed=0))
+
+    def test_fit_one_fold_refuses_unknown_device(self):
+        from abacus_core.model.fold_fit import fit_one_fold
+        data, kwargs = self.fold_args()
+        for device in ("mps", "cuda:0", "CUDA", ""):
+            with self.subTest(device=device), self.assertRaisesRegex(ValueError, "device must be one of"):
+                fit_one_fold(data, **kwargs, device=device)
+
+    def test_fit_one_fold_cpu_default_unchanged(self):
+        import hashlib
+        from abacus_core.model.fold_fit import fit_one_fold
+        data, kwargs = self.fold_args()
+        result = fit_one_fold(data, **kwargs)
+        # pinned from the code before the device path was shared
+        self.assertEqual([float(v).hex() for v in result.test_predictions[:3, 0]],
+                         ["0x1.8cf5f80000000p+0", "0x1.1844560000000p+1", "0x1.24a40e0000000p+2"])
+        self.assertEqual([float(v).hex() for v in result.losses[-2:]], ["0x1.0c10fe0000000p-1", "0x1.0c11560000000p-1"])
+        self.assertEqual(hashlib.sha256(result.test_predictions.tobytes()).hexdigest()[:16], "eae84778cf60946b")
+        explicit = fit_one_fold(data, **kwargs, device="cpu")
+        self.assertEqual(result.test_predictions.tobytes(), explicit.test_predictions.tobytes())
+
+    def test_both_entry_points_use_one_device_path(self):
+        from abacus_core.model import device as device_path
+        from abacus_core.model.fold_fit import fit_one_fold
+        data, kwargs = self.fold_args()
+        with mock.patch.object(device_path, "start_fit", wraps=device_path.start_fit) as start, \
+                mock.patch.object(device_path, "finish_fit", wraps=device_path.finish_fit) as finish:
+            fit_one(spec(), inputs())
+            fit_one_fold(data, **kwargs)
+        self.assertEqual([c.args[0] for c in start.call_args_list], ["cpu", "cpu"])
+        self.assertEqual([c.args[0] for c in finish.call_args_list], ["cpu", "cpu"])
+
+    def test_the_names_stay_importable_from_walkforward(self):
+        from abacus_core.model import device as device_path
+        for name in ("DEVICES", "CUBLAS_CONFIGS", "check_device", "require_cuda_ready", "device_class", "cuda_determinism"):
+            self.assertIs(getattr(walkforward, name), getattr(device_path, name), name)
+
+    def test_start_fit_on_cuda_requires_readiness_and_resets_peak_stats(self):
+        from abacus_core.model import device as device_path
+        with mock.patch.object(device_path, "require_cuda_ready") as ready, \
+                mock.patch.object(torch.cuda, "reset_peak_memory_stats") as reset:
+            self.assertEqual(device_path.start_fit("cuda"), torch.device("cuda"))
+        ready.assert_called_once_with()
+        reset.assert_called_once_with()
+
+    def test_start_fit_on_cpu_touches_no_cuda_state(self):
+        from abacus_core.model import device as device_path
+        with mock.patch.object(device_path, "require_cuda_ready") as ready:
+            self.assertEqual(device_path.start_fit("cpu"), torch.device("cpu"))
+        ready.assert_not_called()
+        with self.assertRaisesRegex(ValueError, "device must be one of"):
+            device_path.start_fit("mps")
+
+    def test_finish_fit_on_cpu_returns_zero(self):
+        from abacus_core.model import device as device_path
+        self.assertEqual(device_path.finish_fit("cpu", [torch.nn.Linear(1, 1)]), 0)
+
+    def test_finish_fit_on_cuda_returns_the_peak_and_synchronizes_first(self):
+        from abacus_core.model import device as device_path
+        calls = []
+        module = torch.nn.Linear(1, 1)
+        on_gpu = [types.SimpleNamespace(device=torch.device("cuda"))]
+        with mock.patch.object(torch.cuda, "synchronize", side_effect=lambda: calls.append("sync")), \
+                mock.patch.object(torch.cuda, "max_memory_allocated", side_effect=lambda: calls.append("peak") or 4096), \
+                mock.patch.object(module, "parameters", return_value=iter(on_gpu)):
+            self.assertEqual(device_path.finish_fit("cuda", [module]), 4096)
+        self.assertEqual(calls, ["sync", "peak"])
+
+    def test_finish_fit_on_cuda_refuses_a_parameter_left_on_the_cpu(self):
+        from abacus_core.model import device as device_path
+        with mock.patch.object(torch.cuda, "synchronize"), mock.patch.object(torch.cuda, "max_memory_allocated", return_value=1):
+            with self.assertRaisesRegex(RuntimeError, "not on the GPU"):
+                device_path.finish_fit("cuda", [torch.nn.Linear(1, 1)])
+
+    def test_finish_fit_on_cuda_refuses_zero_peak_memory(self):
+        from abacus_core.model import device as device_path
+        module = torch.nn.Linear(1, 1)
+        on_gpu = [types.SimpleNamespace(device=torch.device("cuda"))]
+        with mock.patch.object(torch.cuda, "synchronize"), mock.patch.object(torch.cuda, "max_memory_allocated", return_value=0), \
+                mock.patch.object(module, "parameters", return_value=iter(on_gpu)):
+            with self.assertRaisesRegex(RuntimeError, "allocated no device memory"):
+                device_path.finish_fit("cuda", [module])
+
+    def test_runner_passes_device(self):
+        from abacus_core.model.fold_fit import fit_one_fold
+        from abacus_core.tuning.providers import SyntheticProvider
+        from abacus_core.tuning import runner as runner_module
+        from abacus_core.tuning.protocol import Cell
+        data, kwargs = self.fold_args()
+        done = fit_one_fold(data, **kwargs)
+        for expected, extra in (("cpu", {}), ("cuda", {"device": "cuda"})):
+            runner = runner_module.ProviderStagedRunner(SyntheticProvider(horizons=(1,)), **extra)
+            with self.subTest(device=expected), mock.patch.object(runner_module, "fit_one_fold", return_value=done) as fit:
+                runner.run(Cell(horizon=1, supervision="cpi_only"), "I-N9", 0, (0,))
+            self.assertEqual(fit.call_args.kwargs["device"], expected)
 
 
 if __name__ == "__main__":
