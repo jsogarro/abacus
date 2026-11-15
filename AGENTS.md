@@ -68,7 +68,11 @@ Read this before making changes.
     nightly run opens an issue, and while it is open `abacus-shared-tests`
     fails on every pull request, so nothing merges to `main` until it is
     closed; the pull request that fixes `main` carries the `fixes-nightly`
-    label. Do not add a test that executes the whole
+    label. Before merging a pull request that changes the notebook or anything
+    it reads, run the heavy tier once on its final commit, after approval:
+    `gh workflow run shared-tests.yml --ref <branch>` (or Actions → Shared and
+    notebook tests → Run workflow), and link the run in the PR's Testing
+    section. Do not add a test that executes the whole
     notebook or sweeps many seeds to the three fast suites.
   - **`abacus-csv-quality`** deliberately runs *outside* the project image,
     in a minimal `python -I` environment provisioned from
