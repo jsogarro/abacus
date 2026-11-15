@@ -53,7 +53,7 @@ def backend_flags(**flags):
 class CpuDefaultTests(unittest.TestCase):
     def test_explicit_cpu_is_bit_identical_to_the_default_and_records_it(self):
         data = inputs()
-        default, explicit = fit_one(spec(epochs=2), data), fit_one(spec(epochs=2), data, device="cpu")
+        default, explicit = fit_one(spec(), data), fit_one(spec(), data, device="cpu")
         self.assertEqual(default.losses, explicit.losses)
         self.assertTrue(torch.equal(bits(default.h0), bits(explicit.h0)))
         self.assertEqual((explicit.device, explicit.peak_device_bytes), ("cpu", 0))
@@ -61,18 +61,18 @@ class CpuDefaultTests(unittest.TestCase):
     def test_unknown_device_strings_are_rejected(self):
         for device in ("tpu", "gpu", "cuda:0", "CUDA", "", "mps"):
             with self.subTest(device=device), self.assertRaisesRegex(ValueError, "device"):
-                fit_one(spec(epochs=1), inputs(), device=device)
+                fit_one(spec(), inputs(), device=device)
         with self.assertRaisesRegex(ValueError, "device"):
-            run_matrix([spec(epochs=1)], lambda key: inputs(), device="tpu")
+            run_matrix([spec()], lambda key: inputs(), device="tpu")
 
     def test_run_matrix_forwards_the_device(self):
         with mock.patch.object(walkforward, "fit_one", wraps=fit_one) as fit:
-            run_matrix([spec(epochs=1)], lambda key: inputs(), device="cpu")
+            run_matrix([spec()], lambda key: inputs(), device="cpu")
         self.assertEqual(fit.call_args.kwargs["device"], "cpu")
 
     def test_run_matrix_forwards_a_non_default_device_to_every_fit(self):
         with mock.patch.object(walkforward, "fit_one", return_value=object()) as fit:
-            run_matrix([spec(epochs=1), spec(seed=1, epochs=1)], lambda key: inputs(), device="cuda")
+            run_matrix([spec(), spec(seed=1)], lambda key: inputs(), device="cuda")
         self.assertEqual([call.kwargs["device"] for call in fit.call_args_list], ["cuda", "cuda"])
 
     def test_map_forked_rejects_an_unknown_device_even_with_one_worker(self):
@@ -80,7 +80,7 @@ class CpuDefaultTests(unittest.TestCase):
             list(map_forked(lambda x: x, [1], 1, device="tpu"))
 
     def test_a_cpu_fit_records_its_device_class(self):
-        result = fit_one(spec(epochs=1), inputs())
+        result = fit_one(spec(), inputs())
         self.assertEqual(result.device_class, {"device": "cpu", "torch": torch.__version__})
 
 
@@ -114,18 +114,18 @@ class CudaRefusalTests(unittest.TestCase):
     def refused(self, pattern, env=READY, **flags):
         with cuda_present(), backend_flags(**flags), mock.patch.dict(os.environ, env):
             with self.assertRaisesRegex(RuntimeError, pattern):
-                fit_one(spec(epochs=1), inputs(), device="cuda")
+                fit_one(spec(), inputs(), device="cuda")
 
     def test_cuda_unavailable_raises(self):
         with mock.patch.object(torch.cuda, "is_available", return_value=False), mock.patch.dict(os.environ, READY):
             with self.assertRaisesRegex(RuntimeError, "CUDA is not available"):
-                fit_one(spec(epochs=1), inputs(), device="cuda")
+                fit_one(spec(), inputs(), device="cuda")
 
     def test_cublas_workspace_config_must_be_set_to_a_deterministic_value(self):
         without = {k: v for k, v in os.environ.items() if k != "CUBLAS_WORKSPACE_CONFIG"}
         with cuda_present(), backend_flags(), mock.patch.dict(os.environ, without, clear=True):
             with self.assertRaisesRegex(RuntimeError, "CUBLAS_WORKSPACE_CONFIG"):
-                fit_one(spec(epochs=1), inputs(), device="cuda")
+                fit_one(spec(), inputs(), device="cuda")
         self.refused("CUBLAS_WORKSPACE_CONFIG", {"CUBLAS_WORKSPACE_CONFIG": ":8:8"})
         for accepted in (":4096:8", ":16:8"):
             with self.subTest(accepted=accepted), cuda_present(), backend_flags(), \
@@ -158,8 +158,8 @@ from test_model_walkforward import CASES, JointAdapterTests, bits, inputs, spec
 torch.use_deterministic_algorithms(True)
 torch.set_num_threads(1)
 joint = JointAdapterTests().joint().data                 # the real joint AR + decomposition head
-specs = [spec(c, seed=s, h=6, epochs=2) for c in CASES for s in (0, 1)]
-specs += [spec(seed=0, fold_id=f, epochs=2) for f in range(5)]
+specs = [spec(c, seed=s, h=6) for c in CASES for s in (0, 1)]
+specs += [spec(seed=0, fold_id=f) for f in range(5)]
 built, at_result = [], []
 
 def inputs_for(key):                                     # a closure: it must stay in the parent
@@ -205,7 +205,7 @@ class SpawnedWorkerTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"__main__": script}):
             for device, start in (("cpu", "spawn"), ("cuda", None)):
                 with self.subTest(device=device), self.assertRaisesRegex(RuntimeError, "re-run.*__main__"):
-                    run_matrix([spec(epochs=1), spec(seed=1, fold_id=1, epochs=1)], lambda key: called.append(key),
+                    run_matrix([spec(), spec(seed=1, fold_id=1)], lambda key: called.append(key),
                                workers=2, device=device, _start_method=start)
         self.assertEqual(called, [])
 
@@ -321,7 +321,7 @@ def boom(result):
     raise OSError("disk full")
 kept = None
 try:
-    walkforward.run_matrix([spec(epochs=1), spec(seed=1, fold_id=1, epochs=1), spec(seed=2, fold_id=2, epochs=1)],
+    walkforward.run_matrix([spec(), spec(seed=1, fold_id=1), spec(seed=2, fold_id=2)],
                            lambda key: inputs(key[0], key[1]), workers=2, on_result=boom, _start_method="spawn")
 except OSError as error:
     kept = error                                       # the traceback holds run_matrix's frame
@@ -586,7 +586,7 @@ class CudaDeterminismTests(unittest.TestCase):
 
 class DeviceTimingTests(unittest.TestCase):
     def fits(self, device, peak, wall=1800.0, **extra):
-        base = fit_one(spec(epochs=1), inputs())
+        base = fit_one(spec(), inputs())
         cls = {"device": "cpu", "torch": "t"} if device == "cpu" else {
             "device": "cuda", "gpu_name": "RTX 5090", "cuda": "12.8", "torch": "t", "driver": "570.86"}
         return [base._replace(device=device, peak_device_bytes=peak, wall_seconds=wall,
@@ -624,20 +624,20 @@ class DeviceTimingTests(unittest.TestCase):
 
 class ArtefactDeviceTests(unittest.TestCase):
     def test_the_device_class_is_recorded_outside_the_config_hash(self):
-        cpu = fit_one(spec(epochs=1), inputs())
+        cpu = fit_one(spec(), inputs())
         other = cpu._replace(device_class=cpu.device_class | {"torch": "9.9"})
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
-            first, second = read_fit(self.write(cpu, a)), read_fit(self.write(other, b))
+            first, second = read_fit(self.write(cpu, a), freeze_digest=None), read_fit(self.write(other, b), freeze_digest=None)
         self.assertEqual(first.record["device_class"], cpu.device_class)
         self.assertEqual(second.record["device_class"]["torch"], "9.9")
         self.assertEqual(first.manifest.config_hash, second.manifest.config_hash)
 
     def test_one_root_holds_one_device_class(self):
-        cpu = fit_one(spec(epochs=1), inputs())
-        same_class = fit_one(spec(seed=1, epochs=1), inputs())
-        newer_torch = fit_one(spec(seed=2, epochs=1), inputs())._replace(
+        cpu = fit_one(spec(), inputs())
+        same_class = fit_one(spec(seed=1), inputs())
+        newer_torch = fit_one(spec(seed=2), inputs())._replace(
             device_class=cpu.device_class | {"torch": "9.9"})
-        on_gpu = fit_one(spec(seed=3, epochs=1), inputs())._replace(
+        on_gpu = fit_one(spec(seed=3), inputs())._replace(
             device="cuda", peak_device_bytes=1, device_class={"device": "cuda", "gpu_name": "X", "cuda": "12", "torch": "t", "driver": None})
         with tempfile.TemporaryDirectory() as root:
             self.write(cpu, root)
@@ -651,20 +651,20 @@ class ArtefactDeviceTests(unittest.TestCase):
         for bad in (None, {"device": "cuda", "torch": "t"}):
             with self.subTest(device_class=bad), tempfile.TemporaryDirectory() as root, \
                     self.assertRaisesRegex(ValueError, "device class"):
-                self.write(fit_one(spec(epochs=1), inputs())._replace(device_class=bad), root)
+                self.write(fit_one(spec(), inputs())._replace(device_class=bad), root)
 
     def test_a_fit_written_before_device_joined_the_identity_says_so(self):
-        cpu = fit_one(spec(epochs=1), inputs())
+        cpu = fit_one(spec(), inputs())
         with tempfile.TemporaryDirectory() as root:
             path = self.write(cpu, root)
             record = json.loads((path / "forecasts.json").read_text())
             del record["identity"]["device"]
             (path / "forecasts.json").write_text(json.dumps(record))
             with self.assertRaisesRegex(ValueError, "missing field `device`.*refit"):
-                read_fit(path)
+                read_fit(path, freeze_digest=None)
 
     def test_a_record_without_a_matching_device_class_is_refused(self):
-        cpu = fit_one(spec(epochs=1), inputs())
+        cpu = fit_one(spec(), inputs())
         with tempfile.TemporaryDirectory() as root:
             path = self.write(cpu, root)
             good = json.loads((path / "forecasts.json").read_text())
@@ -674,37 +674,38 @@ class ArtefactDeviceTests(unittest.TestCase):
                     record.pop("device_class") if bad is None else record.update(device_class=bad)
                     (path / "forecasts.json").write_text(json.dumps(record))
                     with self.assertRaisesRegex(ValueError, "device_class"):
-                        read_fit(path)
+                        read_fit(path, freeze_digest=None)
 
     def write(self, result, root):
-        return write_fit(result, Path(root), code_commit="0" * 40, prereg_hash=prereg_digest(Path(__file__).parents[2]))
+        return write_fit(result, Path(root), code_commit="0" * 40, prereg_hash=prereg_digest(Path(__file__).parents[2]),
+                         freeze_digest=None)
 
     def test_device_is_part_of_the_run_identity(self):
-        cpu = fit_one(spec(epochs=1), inputs())
+        cpu = fit_one(spec(), inputs())
         gpu = cpu._replace(device="cuda", peak_device_bytes=1, device_class={"device": "cuda", "gpu_name": "X", "cuda": "12", "torch": "t", "driver": None})
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
-            cpu_fit, gpu_fit = read_fit(self.write(cpu, a)), read_fit(self.write(gpu, b))
+            cpu_fit, gpu_fit = read_fit(self.write(cpu, a), freeze_digest=None), read_fit(self.write(gpu, b), freeze_digest=None)
         self.assertEqual(cpu_fit.record["identity"]["device"], "cpu")
         self.assertEqual(gpu_fit.record["identity"]["device"], "cuda")
         self.assertNotEqual(cpu_fit.manifest.config_hash, gpu_fit.manifest.config_hash)
 
     def test_gpu_hours_are_wall_time_for_cuda_fits_only(self):
-        cpu = fit_one(spec(epochs=1), inputs())
+        cpu = fit_one(spec(), inputs())
         with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as b:
-            on_cpu = read_fit(self.write(cpu._replace(wall_seconds=7200.0), a)).manifest.gpu_hours
-            on_gpu = read_fit(self.write(cpu._replace(device="cuda", peak_device_bytes=1, wall_seconds=7200.0, device_class={"device": "cuda", "gpu_name": "X", "cuda": "12", "torch": "t", "driver": None}), b)).manifest.gpu_hours
+            on_cpu = read_fit(self.write(cpu._replace(wall_seconds=7200.0), a), freeze_digest=None).manifest.gpu_hours
+            on_gpu = read_fit(self.write(cpu._replace(device="cuda", peak_device_bytes=1, wall_seconds=7200.0, device_class={"device": "cuda", "gpu_name": "X", "cuda": "12", "torch": "t", "driver": None}), b), freeze_digest=None).manifest.gpu_hours
         self.assertEqual((on_cpu, on_gpu), (0.0, 2.0))
 
     def test_a_tampered_device_no_longer_reproduces_the_config_hash(self):
         import json
-        cpu = fit_one(spec(epochs=1), inputs())
+        cpu = fit_one(spec(), inputs())
         with tempfile.TemporaryDirectory() as root:
             path = self.write(cpu, root)
             record = json.loads((path / "forecasts.json").read_text())
             record["identity"]["device"] = record["device_class"]["device"] = "cuda"
             (path / "forecasts.json").write_text(json.dumps(record))
             with self.assertRaisesRegex(ValueError, "config_hash"):
-                read_fit(path)
+                read_fit(path, freeze_digest=None)
 
 
 if __name__ == "__main__":

@@ -24,20 +24,22 @@ NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 # modules may not. The Phase 4 model subpackage and the Phase 5 benchmarks
 # subpackage are each listed module by module: both fit on tensors or frames
 # the notebook already holds and read no file, so neither can acquire, cache,
-# derive or materialize anything. A new module is added here by name, never
-# by prefix.
+# derive or materialize anything. `tuning.oos` is listed alone: it reads only
+# the freeze and expectation files the caller names and writes nothing (D-080).
+# A new module is added here by name, never by prefix.
 READ_ONLY_CORE = (
     "abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts",
     "abacus_core.model", "abacus_core.model.ar_skip", "abacus_core.model.dataset",
     "abacus_core.model.decomposition", "abacus_core.model.decoder",
-    "abacus_core.model.edges", "abacus_core.model.graph_parallel", "abacus_core.model.invariants",
+    "abacus_core.model.edges", "abacus_core.model.fold_fit", "abacus_core.model.graph_parallel",
+    "abacus_core.model.invariants",
     "abacus_core.model.loss", "abacus_core.model.rgat", "abacus_core.model.run_specs",
     "abacus_core.model.tcn", "abacus_core.model.tensors", "abacus_core.model.training",
     "abacus_core.model.walkforward",
     "abacus_core.model.artefacts", "abacus_core.run_manifest",
     "abacus_core.seeding",
     "abacus_core.benchmarks.features", "abacus_core.benchmarks.sarima_baseline",
-    "abacus_core.benchmarks.xgboost_baseline",
+    "abacus_core.benchmarks.xgboost_baseline", "abacus_core.tuning.oos",
 )
 CORE_SOURCE = ROOT / "src"
 
@@ -316,8 +318,13 @@ class RunMatrixCellTest(unittest.TestCase):
         namespace, _ = run_h2_cell()
         self.assertEqual(namespace["T6A_FOLDS"], 64)
         self.assertEqual(len(namespace["t6a_matrix"]), 2_560)
-        self.assertEqual(len(namespace["t6a_validation_matrix"]), 1_520)
+        self.assertEqual(len(namespace["t6a_validation_matrix"]), 152 * 2 * 3)   # DU-007: three validation seeds
         self.assertEqual(namespace["T6A_PR_18_1_FITS"], 14_080)
+
+    def test_validation_matrix_uses_validation_seeds(self):
+        namespace, _ = run_h2_cell()
+        self.assertEqual({s.seed for s in namespace["t6a_validation_matrix"]}, {0, 1, 2})
+        self.assertEqual({s.seed for s in namespace["t6a_matrix"]}, {0, 1, 2, 3, 4})
 
     def test_test_ids_are_original_ids_and_never_validation_ids(self):
         namespace, _ = run_h2_cell()
@@ -356,6 +363,9 @@ def called_names(source):
         if isinstance(node, ast.Call):
             names.add(node.func.id if isinstance(node.func, ast.Name) else getattr(node.func, "attr", ""))
     return names
+
+
+FROZEN = {"ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json"}   # the test period's authority
 
 
 def run_exe_cell(environment, namespace=None):
@@ -474,15 +484,20 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         from abacus_core.model.run_specs import enumerate_runs
 
-        matrix = matrix or tuple(sorted(enumerate_runs(horizons=(1,), fold_ids=(0, 1))))
+        matrix = matrix or tuple(sorted(enumerate_runs(horizons=(1,), fold_ids=(0, 1), seeds=(0, 1, 2))))
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "selection.json"
             path.write_text(json.dumps([dataclasses.asdict(r) for r in rows(matrix)]))
             return run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation",
                                  "ABACUS_6A_APPROVED_SELECTION": str(path)}, {"t6a_validation_matrix": matrix})
 
-    def drive(self, environment, matrix, validation_matrix=None, *, report=(3, 3), exclusions=(), preflight_error=None):
-        """Run the real EXE cell on stubs; return what it asked the helper, scaler, panels and frames for."""
+    def drive(self, environment, matrix, validation_matrix=None, *, report=(3, 3), exclusions=(), freeze=None,
+              preflight_error=None):
+        """Run the real EXE cell on stubs; return what it asked the helper, scaler, panels and frames for.
+
+        The test period's freeze is a synthetic record (today's defaults, so its specs are ``matrix``'s
+        cpi_only half); ``load_authority`` returns it and ``run_frozen_matrix`` records what it was handed.
+        """
         import os
         from collections import namedtuple
         from types import SimpleNamespace
@@ -492,6 +507,10 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         from abacus_core.model import run_specs, walkforward
         from abacus_core.seeding import SEEDS
+        from abacus_core.tuning import oos
+        from abacus_core.tuning.freeze import synthetic_test_freeze
+
+        record = freeze if freeze is not None else synthetic_test_freeze()
 
         month_ends = tuple(f"m{p}" for p in range(30))
 
@@ -500,8 +519,8 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         folds = {6: [fold(0, (0, 1, 2, 3), (12, 13)), fold(1, (0, 1, 2, 3, 4), (13, 14))],
                  12: [fold(0, (0, 1, 2), (14, 15)), fold(1, (0, 1, 2, 3), (16, 17))]}
-        seen = self.seen = SimpleNamespace(frames=[], scalers=[], panels=[], built=[], specs=None, preflight=[],
-                                           preflight_error=preflight_error)
+        seen = self.seen = SimpleNamespace(frames=[], scalers=[], panels=[], built=[], specs=None, authority=[],
+                                           preflight=[], preflight_error=preflight_error)
         EdgeKey = namedtuple("EdgeKey", "arm horizon fold_id n_nodes")
         nodes, seasonal = ("n0", "n1"), "seasonal"
 
@@ -539,7 +558,16 @@ class JointExecutionCellsTest(unittest.TestCase):
             if seen.preflight_error:
                 raise RuntimeError(seen.preflight_error)
 
-        def ensemble(results):
+        def authority(freeze_path, expect_path):
+            seen.authority.append((freeze_path, expect_path))
+            return record, "expected"
+
+        def run_frozen(specs, inputs_for, record_, expected, **kwargs):
+            seen.authority.append((record_, expected))
+            return run(specs, inputs_for, **kwargs)
+
+        def ensemble(results, *, seeds):
+            seen.ensemble_seeds = seeds
             return [SimpleNamespace(case=r.spec.case, value=f.value) for r in results if r.spec.seed == SEEDS[0]
                     for f in r.forecasts]
 
@@ -551,10 +579,12 @@ class JointExecutionCellsTest(unittest.TestCase):
                            for h in (6, 12) for f in (0, 1)},
             "cpi_pi_target_frames": {}, "t425_cpi": 0, "t425b_cpi": {}, "t425b_components": {}, "T425A_LAG": 1,
             "t6a_matrix": matrix, "t6a_validation_matrix": validation_matrix,
+            "t6a_test_ids": {h: tuple(sorted({s.fold_id for s in matrix if s.horizon == h})) for h in {s.horizon for s in matrix}},
         }
         with mock.patch.object(walkforward, "build_joint_fold_inputs_from_histories", helper), \
                 mock.patch.object(walkforward, "run_matrix", run), mock.patch.object(walkforward, "ensemble", ensemble), \
-                mock.patch.object(walkforward, "cuda_preflight", preflight):
+                mock.patch.object(walkforward, "cuda_preflight", preflight), \
+                mock.patch.object(oos, "load_authority", authority), mock.patch.object(oos, "run_frozen_matrix", run_frozen):
             printed = run_exe_cell({"ABACUS_6A_WORKERS": "1", **environment}, namespace)
         return seen, folds, namespace, printed
 
@@ -584,8 +614,9 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         from abacus_core.model.run_specs import enumerate_runs
 
-        matrix = tuple(sorted(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1))))
-        selection = enumerate_runs(horizons=(6, 12), fold_ids=(1,))[::-1] + enumerate_runs(horizons=(6,), fold_ids=(0,))
+        matrix = tuple(sorted(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1), seeds=(0, 1, 2))))
+        pick = {"seeds": (0, 1, 2), "cases": ("cpi_only",)}
+        selection = enumerate_runs(horizons=(6, 12), fold_ids=(1,), **pick)[::-1] + enumerate_runs(horizons=(6,), fold_ids=(0,), **pick)
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "selection.json"
             path.write_text(json.dumps([dataclasses.asdict(r) for r in selection]))
@@ -596,32 +627,68 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertNotEqual(seen.specs, matrix)
         self.assertEqual({s.horizon for s in seen.specs}, {6, 12})
         self.check_the_calls(seen, folds, namespace, tuple(sorted(selection)))
+        self.assertEqual(seen.ensemble_seeds, (0, 1, 2))                         # the seed set validation fitted
         self.assertIn('"period": "validation"', printed)
 
     def test_the_test_period_runs_the_test_matrix_on_each_horizons_own_inputs(self):
         from abacus_core.model.run_specs import enumerate_runs
 
         matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
-        seen, folds, namespace, printed = self.drive({"ABACUS_6A_FULL": "1"}, matrix)
-        self.check_the_calls(seen, folds, namespace, matrix)
+        seen, folds, namespace, printed = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)
+        self.check_the_calls(seen, folds, namespace, tuple(s for s in matrix if s.case == "cpi_only"))
+        self.assertEqual(seen.ensemble_seeds, (0, 1, 2, 3, 4))
         self.assertIn('"period": "test"', printed)
 
-    def test_a_timing_run_can_raise_epochs_and_width_and_times_each_case(self):
-        import dataclasses
-        import json
+    def test_the_test_period_refuses_to_start_without_a_freeze(self):     # PR-3.12, Heera's C1 on #202
+        from abacus_core.model.run_specs import enumerate_runs
 
-        from abacus_core.model.run_specs import CASES, enumerate_runs
+        with self.assertRaisesRegex(RuntimeError, "verified freeze"):
+            self.drive({"ABACUS_6A_FULL": "1"}, tuple(enumerate_runs(horizons=(6,), fold_ids=(0,))))
+        self.assertEqual(self.seen.frames, [])
+
+    def retuned_freeze(self, df_floor):
+        """The synthetic freeze with its cpi_only cells moved to head A6 (6, 12), neural N2 and ``df_floor``."""
+        import dataclasses
+
+        from abacus_core.tuning.freeze import SelectedConfig, synthetic_test_freeze
+        from abacus_core.tuning.registry import HEAD_PROFILES, NEURAL_PROFILES
+
+        base = synthetic_test_freeze()
+        tuned = SelectedConfig(head=HEAD_PROFILES[5], neural=NEURAL_PROFILES[1], lambda_weight=0.0, df_floor=df_floor)
+        return dataclasses.replace(base, cells=tuple(
+            dataclasses.replace(c, selected=tuned, graph=dataclasses.replace(c.graph, df_floor=df_floor))
+            if c.cell.supervision == "cpi_only" else c for c in base.cells))
+
+    def test_the_test_period_fits_the_freezes_settings_through_its_gate(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        record = self.retuned_freeze(30)
+        matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
+        seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, freeze=record)[0]
+        self.assertEqual(seen.authority, [("freeze.json", "expect.json"), (record, "expected")])
+        self.assertEqual({(s.hidden, s.epochs, s.short_lag_count, s.volatility_window, s.df_floor) for s in seen.specs},
+                         {(32, 40, 6, 12, 30)})
+        self.assertEqual(len(seen.specs), len(matrix) // 2)
+        for call in seen.built:                                          # the inputs carry the frozen head, so fit_one agrees
+            self.assertEqual({k: call.kwargs[k] for k in ("n_short_lags", "sd_window", "df_floor")},
+                             {"n_short_lags": 6, "sd_window": 12, "df_floor": 30})
+
+    def test_a_freeze_at_another_df_floor_raises_before_any_frame_is_built(self):   # only floor-30 graphs exist here
+        from abacus_core.model.run_specs import enumerate_runs
+
+        with self.assertRaisesRegex(ValueError, "df floor"):
+            self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, tuple(enumerate_runs(horizons=(6,), fold_ids=(0,))),
+                       freeze=self.retuned_freeze(15))
+        self.assertEqual(self.seen.frames, [])
+
+    def test_exe_runs_cpi_only_while_targets_are_cpi_only(self):       # #77, D-063: forecast_all would copy cpi_only
+        from abacus_core.model.run_specs import enumerate_runs
 
         matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
-        seen, _, _, printed = self.drive(
-            {"ABACUS_6A_FULL": "1", "ABACUS_6A_EPOCHS": "40", "ABACUS_6A_HIDDEN": "32"}, matrix)
-        self.assertEqual(seen.specs, tuple(dataclasses.replace(s, epochs=40, hidden=32) for s in matrix))
-        timing = json.loads(printed.split("6a.EXE timing: ")[1].splitlines()[0])
-        self.assertEqual(sorted(timing["fit_s_mean_by_case"]), sorted(CASES))
-        self.assertEqual((timing["epochs"], timing["hidden"]), ([40], [32]))
-        with self.assertRaisesRegex(ValueError, "approved selection"):
-            run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation", "ABACUS_6A_EPOCHS": "40"},
-                         {"t6a_validation_matrix": matrix})
+        seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)[0]
+        self.assertEqual({s.case for s in seen.specs}, {"cpi_only"})
+        self.assertEqual(len(seen.specs), len(matrix) // 2)
+        self.assertIn('T6A_CASES = ("cpi_only",)', cell_source(EXE_CELL_ID))
 
     def test_an_existing_output_root_fails_before_any_frame_is_built(self):
         from abacus_core.model.run_specs import enumerate_runs
@@ -629,7 +696,7 @@ class JointExecutionCellsTest(unittest.TestCase):
         matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
         with tempfile.TemporaryDirectory() as directory:
             with self.assertRaises(FileExistsError):
-                self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_ROOT": directory}, matrix)
+                self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_ROOT": directory}, matrix)
         self.assertEqual(self.seen.frames, [])
         self.assertIsNone(self.seen.specs)
 
@@ -642,7 +709,7 @@ class JointExecutionCellsTest(unittest.TestCase):
         matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0,)))
         with tempfile.TemporaryDirectory() as directory:
             out = Path(directory) / "run"
-            _, _, _, printed = self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_ROOT": str(out)}, matrix,
+            _, _, _, printed = self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_ROOT": str(out)}, matrix,
                                           report=(2, 3), exclusions=("one", "two"))
             timing = json.loads((out / "timing.json").read_text())
             self.assertEqual(sorted(p.name for p in out.iterdir()), ["ensemble.csv", "timing.json"])
@@ -650,11 +717,11 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertEqual(timing["test_exclusions"], 2 * 2)                       # per horizon-fold pair, once per case-seed
         self.assertEqual(timing["rank_deficient"], [{"horizon": 6, "fold_id": 0, "arm": "arm1"},
                                                     {"horizon": 12, "fold_id": 0, "arm": "arm1"}])
-        self.assertEqual(printed.count("RANK-DEFICIENT joint OLS start:"), len(matrix))
+        self.assertEqual(printed.count("RANK-DEFICIENT joint OLS start:"), len(matrix) // 2)   # cpi_only fits only
         self.assertEqual((timing["device"], timing["gpu_hours"], timing["device_class"]["device"]), ("cpu", 0.0, "cpu"))
         self.assertIn("fit_hours", timing)
         self.assertNotIn("fit_cpu_hours", timing)                                # the label was wrong on a CUDA run
-        clean = self.drive({"ABACUS_6A_FULL": "1"}, matrix)[3]
+        clean = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)[3]
         self.assertNotIn("RANK-DEFICIENT", clean)
         self.assertIn('"rank_deficient": []', clean)
 
@@ -664,13 +731,13 @@ class JointExecutionCellsTest(unittest.TestCase):
         from abacus_core.model.run_specs import enumerate_runs
 
         matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
-        self.assertEqual(self.drive({"ABACUS_6A_FULL": "1"}, matrix)[0].device, "cpu")
+        self.assertEqual(self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)[0].device, "cpu")
         with self.assertRaisesRegex(ValueError, "device"):
-            self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "tpu"}, matrix)
+            self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_DEVICE": "tpu"}, matrix)
         self.assertEqual(self.seen.frames, [])                                   # no frame was built first
         with mock.patch("torch.cuda.is_available", return_value=False), \
                 self.assertRaisesRegex(RuntimeError, "CUDA is not available"):
-            self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "cuda"}, matrix)
+            self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_DEVICE": "cuda"}, matrix)
         self.assertEqual((self.seen.frames, self.seen.specs), ([], None))
 
     def test_the_kernel_preflight_runs_before_any_frame_and_a_failure_stops_the_run(self):
@@ -680,10 +747,10 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
         with mock.patch("torch.cuda.is_available", return_value=True):
-            seen = self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "cuda"}, matrix)[0]
+            seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_DEVICE": "cuda"}, matrix)[0]
             self.assertEqual(seen.preflight, [("cuda", 0)])                      # asked for cuda, before the first frame
             with self.assertRaisesRegex(RuntimeError, "no kernel"):
-                self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "cuda"}, matrix, preflight_error="no kernel")
+                self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_DEVICE": "cuda"}, matrix, preflight_error="no kernel")
         self.assertEqual((self.seen.frames, self.seen.specs), ([], None))
 
     def test_a_cuda_run_fits_on_cuda_inside_the_determinism_settings_and_reports_that_device(self):
@@ -694,7 +761,7 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
         with mock.patch("torch.cuda.is_available", return_value=True):
-            seen, _, _, printed = self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_DEVICE": "cuda"}, matrix)
+            seen, _, _, printed = self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_DEVICE": "cuda"}, matrix)
         timing = json.loads(printed.split("6a.EXE timing: ")[1].splitlines()[0])
         self.assertEqual(seen.device, "cuda")                                    # run_matrix got the device
         self.assertEqual(seen.cublas, ":4096:8")                                 # and ran inside cuda_determinism
@@ -706,15 +773,21 @@ class JointExecutionCellsTest(unittest.TestCase):
     def test_a_bad_validation_selection_raises_before_any_fit(self):
         from abacus_core.model.run_specs import enumerate_runs
 
-        outside = tuple(enumerate_runs(horizons=(1,), fold_ids=(20,)))
+        outside = tuple(enumerate_runs(horizons=(1,), fold_ids=(20,), cases=("cpi_only",)))
+        seed_3 = tuple(enumerate_runs(horizons=(1,), fold_ids=(0,), cases=("cpi_only",)))     # seeds 0-4
         cases = {
             "the approved selection is empty": lambda m: [],
-            "repeats a spec": lambda m: [*m[:5], m[0]],
+            "repeats a spec": lambda m: [*m[:3], m[0]],
+            "forecast_all": lambda m: [s for s in m if s.fold_id == 0],
             "outside the validation matrix": lambda m: outside,
-            "both cases and all five seeds": lambda m: [s for s in m if s.fold_id == 0 and s.seed != 4],
+            "outside the validation matrix ": lambda m: seed_3,                    # seed 3 is never a validation fit
+            "the cpi_only case and all three validation seeds": lambda m: [s for s in m if s.fold_id == 0
+                                                                           and s.case == "cpi_only" and s.seed != 2],
+            "the cpi_only case and all three validation seeds ": lambda m: [   # one fold complete, one not
+                s for s in m if s.case == "cpi_only" and (s.fold_id == 0 or s.seed != 2)],
         }
         for message, rows in cases.items():
-            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message.strip()):
                 self.gate(rows)
 
 

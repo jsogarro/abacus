@@ -46,7 +46,7 @@ from torch.utils.data import DataLoader
 from abacus_core.experiment_contracts import Forecast, last_label_eligible_origin
 from abacus_core.model.dataset import Sample, WindowDataset
 from abacus_core.model.decoder import STGNN, MLPDecoder
-from abacus_core.model.ar_skip import ArHead, build_ar_design
+from abacus_core.model.ar_skip import N_SHORT_LAGS, SD_WINDOW, ArHead, build_ar_design
 from abacus_core.model.decomposition import (
     DecompHead, JointDesign, JointFitReport, JointTestRows, SpreadExclusion, build_joint_design, build_joint_test_rows,
     fit_fold_heads, linear_terms as joint_linear_terms,
@@ -54,8 +54,8 @@ from abacus_core.model.decomposition import (
 from abacus_core.model.loss import TargetScale, fit_target_scale, label_mask, supervised_loss
 from abacus_core.model.rgat import RGATStack
 from abacus_core.model.run_specs import (
-    ARMS as ARMS, CASES as CASES, LAMBDA as LAMBDA, RunSpec as RunSpec, budget_hours as budget_hours,
-    enumerate_runs as enumerate_runs,
+    ARMS as ARMS, CASES as CASES, DF_FLOOR, DF_FLOORS, LAMBDA as LAMBDA, RunSpec as RunSpec,
+    budget_hours as budget_hours, enumerate_runs as enumerate_runs,
 )
 from abacus_core.model.tcn import DILATIONS_BY_HORIZON, KERNEL_SIZE, CausalTCN, receptive_field
 from abacus_core.model.tensors import FEATURE_NAMES, PanelTensor
@@ -225,8 +225,11 @@ class FoldInputs:
     head_test: Tensor | None = None
     test_exclusions: tuple[SpreadExclusion, ...] = ()
     head_report: JointFitReport | None = None    # the joint OLS fit's rank record (D-058); None for headless inputs
+    df_floor: int = DF_FLOOR                     # the caller's statement of the graph's residual-df floor; hashed, matched to the spec
 
     def __post_init__(self) -> None:
+        if type(self.df_floor) is not int or self.df_floor not in DF_FLOORS:
+            raise ValueError(f"df_floor must be one of {DF_FLOORS}")
         train_positions = _positions(self.train)
         if not train_positions:
             raise ValueError("there are no training samples")
@@ -338,7 +341,9 @@ class _JointLinearHead(nn.Module):
 
     def forward(self, features: Tensor) -> Tensor:
         split = len(self.ar_head.names)
-        return joint_linear_terms(self.ar_head, self.decomp_head, features[:, :split], features[:, split:])
+        # Contiguous, as fold_fit passes them: some x86 runners round nn.Linear differently on a strided slice.
+        return joint_linear_terms(self.ar_head, self.decomp_head, features[:, :split].contiguous(),
+                                  features[:, split:].contiguous())
 
 
 def build_joint_fold_inputs(
@@ -353,6 +358,7 @@ def build_joint_fold_inputs(
     design: JointDesign,
     test_rows: JointTestRows,
     arm: str = "arm1",
+    df_floor: int = DF_FLOOR,
 ) -> FoldInputs:
     """Fold inputs on the joint design's rows, with fresh joint OLS heads and their target scale.
 
@@ -388,7 +394,7 @@ def build_joint_fold_inputs(
         test_positions=test, test_exclusions=test_rows.exclusions,
         make_head=functools.partial(copy.deepcopy, template), head_features=grid, scale=scale,
     )
-    return replace(inputs, head_report=report)
+    return replace(inputs, head_report=report, df_floor=df_floor)
 
 
 def build_joint_fold_inputs_from_histories(
@@ -404,8 +410,14 @@ def build_joint_fold_inputs_from_histories(
     component_histories: Mapping[int, Mapping[str, pd.Series[float]]],
     lag_months: int,
     arm: str = "arm1",
+    n_short_lags: int = N_SHORT_LAGS,
+    sd_window: int = SD_WINDOW,
+    df_floor: int = DF_FLOOR,
 ) -> FoldInputs:
     """The AR design, joint design and test rows for one (fold, horizon), then ``build_joint_fold_inputs``.
+
+    ``n_short_lags`` and ``sd_window`` set the AR head's columns; ``df_floor`` records the floor the
+    caller's graph was screened at. ``fit_one`` refuses a spec whose head or floor differs.
 
     ``target_frames`` maps each horizon to its CPI target table (``target_value``,
     ``target_known_at``). The labels, their publication dates and the target tensor all come from
@@ -421,13 +433,14 @@ def build_joint_fold_inputs_from_histories(
     labels = values.tolist()
     ar_design = build_ar_design(
         cpi_histories, fold=fold, horizon=horizon, labels=labels,
-        label_known_at=list(pd.DatetimeIndex(frame["target_known_at"])), lag_months=lag_months)
+        label_known_at=list(pd.DatetimeIndex(frame["target_known_at"])), lag_months=lag_months,
+        n_short_lags=n_short_lags, sd_window=sd_window)
     design = build_joint_design(ar_design, component_histories, lag_months=lag_months)
     test_rows = build_joint_test_rows(
         design, cpi_histories, component_histories, fold=fold, labels=labels, lag_months=lag_months)
     return build_joint_fold_inputs(
         fold, horizon, panels, torch.tensor(values), target_nodes, edge_index, edge_type,
-        design=design, test_rows=test_rows, arm=arm)
+        design=design, test_rows=test_rows, arm=arm, df_floor=df_floor)
 
 
 def inputs_digest(inputs: FoldInputs, *, initial_head_state: Mapping[str, Tensor] | None = None) -> str:
@@ -440,7 +453,7 @@ def inputs_digest(inputs: FoldInputs, *, initial_head_state: Mapping[str, Tensor
         raise ValueError("initial head state goes with a head factory, and only with one")
     digest = hashlib.sha256()
     digest.update(repr((inputs.arm, inputs.horizon, inputs.fold.fold_id, inputs.node_ids, inputs.target_nodes,
-                        inputs.make_head is not None)).encode())
+                        inputs.make_head is not None, inputs.df_floor)).encode())
     digest.update(repr([(e.position, str(e.month), e.reason, e.detail) for e in inputs.test_exclusions]).encode())
     for name, value in sorted((initial_head_state or {}).items()):
         digest.update(repr((name, value.dtype, tuple(value.shape))).encode())
@@ -503,6 +516,8 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu") -> FitRes
     check_device(device)
     if (spec.horizon, spec.fold_id, spec.arm) != (inputs.horizon, inputs.fold.fold_id, inputs.arm):
         raise ValueError("the spec's horizon, fold and arm do not match the inputs")
+    if spec.df_floor != inputs.df_floor:
+        raise ValueError(f"the spec's df floor {spec.df_floor} is not the floor {inputs.df_floor} the graph was screened at")
     if torch.get_num_threads() != 1:
         raise RuntimeError("fit_one needs one torch thread; the thread count changes the forecasts (PR-19.6)")
     if not torch.are_deterministic_algorithms_enabled() or torch.is_deterministic_algorithms_warn_only_enabled():
@@ -517,6 +532,20 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu") -> FitRes
     torch.manual_seed(spec.seed)
     model = build_model(spec, inputs)
     head = inputs.make_head() if inputs.make_head is not None else None
+    wanted = (spec.short_lag_count, spec.volatility_window)
+    ar_heads = [m for m in head.modules() if isinstance(m, ArHead)] if head is not None else []
+    if len(ar_heads) > 1:
+        raise ValueError(f"the inputs' head holds {len(ar_heads)} AR heads; the spec names one")
+    if ar_heads:
+        ar_head = ar_heads[0]
+        if ar_head.horizon != spec.horizon:
+            raise ValueError(f"the inputs' AR head was built for horizon {ar_head.horizon}, not {spec.horizon}")
+        if (ar_head.n_short_lags, ar_head.sd_window) != wanted:
+            raise ValueError(f"the spec's AR head {wanted} is not the inputs' head "
+                             f"({ar_head.n_short_lags}, {ar_head.sd_window})")
+    elif wanted != (N_SHORT_LAGS, SD_WINDOW):
+        holder = f"the inputs' {type(head).__name__}" if head is not None else "the headless inputs"
+        raise ValueError(f"the spec asks for AR head {wanted} but {holder} has no AR head")
     heads = (head,) if head is not None else ()
     initial_head_state = {k: v.detach().clone() for k, v in head.state_dict().items()} if head is not None else None
     for module in (model, *heads):
@@ -943,12 +972,17 @@ def ensemble(results: Sequence[FitResult], *, seeds: Sequence[int] = SEEDS) -> t
     """Average the seeds' forecasts at each (case, arm, horizon, fold, origin); scoring is 6b's.
 
     Every group must hold exactly ``seeds``, each once (PR-15.6), so a half-finished run
-    raises instead of becoming a smaller ensemble.
+    raises instead of becoming a smaller ensemble, and its seeds must share one set of
+    hyperparameters, so a tuned head or floor is never averaged with another.
     """
     groups: dict[tuple[str, str, int, int, pd.Timestamp], dict[int, Forecast]] = defaultdict(dict)
+    configs: dict[tuple[str, str, int, int, pd.Timestamp], dict[str, float | int]] = {}
     for result in results:
         for forecast in result.forecasts:
             key = (result.spec.case, forecast.arm, forecast.horizon, forecast.fold_id, pd.Timestamp(forecast.origin))
+            if configs.setdefault(key, result.spec.hyperparameters) != result.spec.hyperparameters:
+                raise ValueError(f"seeds at {key} were fit with different hyperparameters: "
+                                 f"{configs[key]} and {result.spec.hyperparameters}")
             if forecast.seed in groups[key]:
                 raise ValueError(f"seed {forecast.seed} appears twice at {key}")
             groups[key][forecast.seed] = forecast

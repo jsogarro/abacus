@@ -1,0 +1,160 @@
+"""Task 6a.1.1: the staged runner — the real fold fitter and head screen.
+
+``search.py`` defines ``FoldRunner``, ``HeadScreenRunner`` and ``StagedRunner`` as
+Protocols and never implements them: the engine fits nothing itself, so a runner
+is injected.  This module is the injected runner for the real path.  It is thin
+on purpose — every numeric decision already lives in
+:mod:`abacus_core.model.fold_fit`, and every data decision in the provider — and
+it adds exactly three things:
+
+* it decodes the staged candidate id into the approved head profile, neural
+  profile, lambda and df floor the registry names;
+* it turns one fold's :class:`~abacus_core.model.fold_fit.FitResult` into the
+  origin-aligned :class:`~abacus_core.tuning.search.ResultRecord` the engine
+  pools, taking the CPI column and the fold's own scoring labels;
+* it turns each fold's :func:`~abacus_core.model.fold_fit.screen_head` into the
+  per-horizon :class:`~abacus_core.tuning.search.HeadScreenRecord`.
+
+WHAT IT REFUSES, AND WHY
+    A screening id passed to ``run`` is refused: the head screen is not a
+    pipeline configuration and must never enter the selection pool.  A spec whose
+    df floor is not the floor the provider's graph was screened at is refused
+    rather than silently fitted at the wrong floor — building a graph at another
+    floor is the tuning-graph follow-up, not a substitution a runner may make.
+    A provider failure propagates: an unexpected schema, alignment or leakage
+    failure must stop the run, never become a score (spec 2.5).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Final
+
+import numpy as np
+from numpy.typing import NDArray
+
+from ..experiment_contracts import ContractViolation
+from ..model.fold_fit import (
+    HeadSpec,
+    NeuralSpec,
+    fit_one_fold,
+    screen_head,
+)
+from ..timing import FoldWindow
+from .protocol import Cell
+from .providers import DataProvider, ReadinessError
+from .registry import HEAD_PROFILES, NEURAL_PROFILES
+from .search import (
+    HeadScreenRecord,
+    ResultRecord,
+    decode_candidate_id,
+)
+
+__all__: tuple[str, ...] = ("ProviderStagedRunner",)
+
+#: The six A.7.1 head rows, by registry id.
+_HEAD_SPECS: Final[dict[str, HeadSpec]] = {
+    row.candidate_id: HeadSpec(row.short_lag_count, row.volatility_window)
+    for row in HEAD_PROFILES
+}
+#: The A.11.1 initial neural rows, by registry id.  An ``F`` row is an ``N`` row
+#: at another lambda, so its widths, rates and epochs come from the base row.
+_NEURAL_SPECS: Final[dict[str, NeuralSpec]] = {
+    row.candidate_id: NeuralSpec(
+        row.learning_rate, row.width, row.shared_dropout, row.epochs
+    )
+    for row in NEURAL_PROFILES
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ProviderStagedRunner:
+    """The staged runner over a data provider: the real fold fitter plus the screen.
+
+    ``fold_windows`` is the provider's validation geometry, so the engine derives
+    PR-3.14's scoring membership from the same folds the fits use.  ``run`` fits
+    one candidate/seed/fold through ``fit_one_fold``; ``run_head_screen`` screens
+    one head profile across every fold at a horizon through ``screen_head``.
+    """
+
+    provider: DataProvider
+
+    def fold_windows(self, horizon: int) -> tuple[FoldWindow, ...]:
+        """The validation fold geometry at ``horizon``, in the provider's order."""
+        return tuple(
+            self.provider.fold(horizon, fold_id) for fold_id in self.provider.fold_ids(horizon)
+        )
+
+    def run(
+        self,
+        cell: Cell,
+        config_id: str,
+        seed: int,
+        folds: tuple[int, ...],
+    ) -> ResultRecord:
+        """Fit one candidate/seed/fold and return its origin-aligned CPI forecasts."""
+        if len(folds) != 1:
+            raise ContractViolation(
+                f"the provider runner fits one fold per call; got {len(folds)}"
+            )
+        settings = decode_candidate_id(config_id, cell.supervision)
+        if not settings.is_pipeline_configuration:
+            raise ContractViolation(
+                f"{config_id!r} names a screening measurement, not a pipeline configuration"
+            )
+        neural_id = settings.base_neural_id
+        lam = settings.lambda_weight
+        floor = settings.df_floor
+        if neural_id is None or lam is None or floor is None:
+            raise ContractViolation(
+                f"{config_id!r} does not name a complete head, neural profile and df floor"
+            )
+        fold_id = folds[0]
+        inputs = self.provider.fold_inputs(cell.horizon, fold_id)
+        if inputs.graph.df_floor != floor:
+            raise ReadinessError(
+                f"{config_id}: the fold's graph was screened at df floor "
+                f"{inputs.graph.df_floor}, not {floor}; building a graph at "
+                "another floor is the tuning-graph follow-up, not a runner substitution"
+            )
+        result = fit_one_fold(
+            inputs,
+            head=_HEAD_SPECS[settings.head_id],
+            neural=_NEURAL_SPECS[neural_id],
+            lam=lam,
+            seed=seed,
+        )
+        labels = np.asarray(result.test_labels, dtype=np.float64).copy()
+        predictions = np.asarray(result.test_predictions[:, 0], dtype=np.float64).copy()
+        return ResultRecord(
+            cell=cell,
+            config_id=config_id,
+            seed=seed,
+            folds=(fold_id,),
+            predictions=predictions,
+            labels=labels,
+            mask=np.isfinite(labels),
+            complete=True,
+        )
+
+    def run_head_screen(self, horizon: int, head_id: str) -> HeadScreenRecord:
+        """Screen one A.7.1 head profile across every fold at ``horizon``."""
+        if head_id not in _HEAD_SPECS:
+            raise ContractViolation(f"{head_id!r} is not an approved head profile")
+        head = _HEAD_SPECS[head_id]
+        fold_ids = self.provider.fold_ids(horizon)
+        predictions: list[NDArray[np.float64]] = []
+        labels: list[NDArray[np.float64]] = []
+        masks: list[NDArray[np.bool_]] = []
+        for fold_id in fold_ids:
+            screen = screen_head(self.provider.fold_inputs(horizon, fold_id), head)
+            predictions.append(np.asarray(screen.predictions, dtype=np.float64))
+            labels.append(np.asarray(screen.labels, dtype=np.float64))
+            masks.append(np.asarray(screen.mask, dtype=np.bool_))
+        return HeadScreenRecord(
+            horizon=horizon,
+            head_id=head_id,
+            fold_ids=tuple(fold_ids),
+            predictions=tuple(predictions),
+            labels=tuple(labels),
+            masks=tuple(masks),
+        )

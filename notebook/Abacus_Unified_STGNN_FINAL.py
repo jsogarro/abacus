@@ -1549,7 +1549,7 @@ for t311_fold_id, t311_asof in enumerate(FOLD_ASOF, start=1):
 
 assert_invariant_10(records)
 assert len({record["flags_digest"] for record in records}) == 1
-assert len(records) == 104 * 4
+assert len(records) == len(FOLD_ASOF) * 4
 
 first_fold = records[0]
 leading = {}
@@ -3848,7 +3848,7 @@ def t423_mase_score(forecasts, used, scale):
     return float(np.abs(labels - np.asarray(forecasts)).mean() / scale)
 
 
-t423_test_errors, t423_test_used = t423_rw_abs_errors(t423_test)
+_, t423_test_used = t423_rw_abs_errors(t423_test)
 t423_train_errors, t423_train_used = t423_rw_abs_errors(t423_train)
 assert len(t423_test_used) == len(t423_test) and len(t423_train_used) >= 90
 # (a) PR-15.1's in-sample-per-fold denominator, scored against the walk that defines it.
@@ -4925,7 +4925,7 @@ for t425b_h in HORIZONS:
             })
         t425b_test = build_joint_test_rows(
             t425b_joint, t425b_cpi, t425b_components,
-            fold=t425b_fold, labels=t425b_labels, lag_months=T425A_LAG,
+            fold=t425b_fold, labels=t425b_labels,
         )
         assert sorted((*t425b_test.positions, *(e.position for e in t425b_test.exclusions))) == list(
             t425b_fold.test_positions
@@ -4948,6 +4948,822 @@ print("test origins recorded and not forecast:", t425b_recorded)
 print("row counts and training statistics only, on each fold's training rows; nothing is scored")
 
 
+# Benchmark Baselines
+
+# In[ ]:
+
+
+# 5.1.1 Atkeson–Ohanian benchmark
+
+def published_trailing_forecast(target_frames, origins, window_m):
+    """Repeat the latest published window_m-month inflation label.
+
+    Uses calendar months and publication dates, following D-043.
+    """
+    history = target_frames[window_m].copy()
+    history["origin"] = pd.to_datetime(history["origin"])
+    history["target_known_at"] = pd.to_datetime(
+        history["target_known_at"]
+    )
+    history = history.sort_values("origin")
+
+    if history["origin"].duplicated().any():
+        raise ValueError("Duplicate origins in CPI target history")
+
+    values = history["target_value"].to_numpy(dtype=float)
+    history_months = history["origin"].dt.to_period("M")
+    rows = []
+
+    for origin in pd.DatetimeIndex(origins):
+        eligible = (
+            np.isfinite(values)
+            & (history_months <= origin.to_period("M") - window_m)
+            & (history["target_known_at"] <= origin)
+        )
+
+        available = history.loc[eligible]
+        if available.empty:
+            rows.append((np.nan, pd.NaT, pd.NaT))
+        else:
+            source = available.iloc[-1]
+            rows.append((
+                float(source["target_value"]),
+                source["origin"],
+                source["target_known_at"],
+            ))
+
+    return pd.DataFrame(
+        rows,
+        columns=["forecast", "source_origin", "source_known_at"],
+    )
+
+
+ao_frames = {}
+
+for horizon_m in (1, 3, 6, 12):
+    frame = cpi_pi_target_frames[horizon_m].copy()
+
+    # AO always uses a trailing 12-month window, at every horizon.
+    prediction = published_trailing_forecast(
+        cpi_pi_target_frames,
+        frame["origin"],
+        window_m=12,
+    )
+
+    # Assign positionally to preserve the target frame's index.
+    frame["ao_forecast"] = prediction["forecast"].to_numpy()
+    frame["ao_source_origin"] = prediction["source_origin"].to_numpy()
+    frame["ao_source_known_at"] = (
+        prediction["source_known_at"].to_numpy()
+    )
+
+    published = frame["ao_forecast"].notna()
+    assert (
+        frame.loc[published, "ao_source_known_at"]
+        <= pd.to_datetime(frame.loc[published, "origin"])
+    ).all()
+
+    pd.testing.assert_series_equal(
+        frame["target_value"],
+        cpi_pi_target_frames[horizon_m]["target_value"],
+    )
+
+    ao_frames[horizon_m] = frame
+
+ao_df = ao_frames[12].rename(columns={
+    "target_value": "ao_target_h12",
+    "ao_forecast": "ao_forecast_h12",
+})
+
+print("Atkeson–Ohanian benchmark: all four horizons")
+print("Origins retained:", len(ao_df))
+print("Available h=12 forecasts:",
+      ao_df["ao_forecast_h12"].notna().sum())
+
+ao_df.head()
+
+
+# In[ ]:
+
+
+# 5.1.2 Seasonal-naive benchmark
+
+def seasonal_naive_forecasts(target_frame, ao_anchor, horizon_m):
+    """Repeat the prior-year calendar window when published.
+
+    At h=1, 3 and 6, use the target label at origin o-12.
+    At h=12, use AO's published trailing twelve-month window.
+    """
+    if horizon_m not in (1, 3, 6, 12):
+        raise ValueError("Unsupported seasonal forecast horizon")
+
+    history = target_frame.copy()
+    history["origin"] = pd.to_datetime(history["origin"])
+    history["target_known_at"] = pd.to_datetime(
+        history["target_known_at"]
+    )
+    history["source_month"] = history["origin"].dt.to_period("M")
+
+    if history["source_month"].duplicated().any():
+        raise ValueError("Duplicate source months in target frame")
+
+    history = history.set_index("source_month")
+
+    anchor = ao_anchor.copy()
+    anchor["origin"] = pd.to_datetime(anchor["origin"])
+
+    if anchor["origin"].duplicated().any():
+        raise ValueError("Duplicate AO anchor origins")
+
+    anchor = anchor.set_index("origin")
+    rows = []
+
+    for origin in pd.DatetimeIndex(target_frame["origin"]):
+        forecast = np.nan
+        source_origin = pd.NaT
+        source_known_at = pd.NaT
+
+        if horizon_m < 12:
+            source_month = origin.to_period("M") - 12
+        else:
+            source_date = anchor.loc[origin, "ao_source_origin"]
+            source_month = (
+                pd.Timestamp(source_date).to_period("M")
+                if pd.notna(source_date)
+                else None
+            )
+
+        if source_month is not None and source_month in history.index:
+            source = history.loc[source_month]
+
+            if (
+                np.isfinite(float(source["target_value"]))
+                and pd.notna(source["target_known_at"])
+                and source["target_known_at"] <= origin
+            ):
+                forecast = float(source["target_value"])
+                source_origin = source["origin"]
+                source_known_at = source["target_known_at"]
+
+        rows.append((forecast, source_origin, source_known_at))
+
+    return pd.DataFrame(
+        rows,
+        columns=["forecast", "source_origin", "source_known_at"],
+    )
+
+
+seasonal_frames = {}
+
+for horizon_m in (1, 3, 6, 12):
+    frame = cpi_pi_target_frames[horizon_m].copy()
+    prediction = seasonal_naive_forecasts(
+        frame, ao_frames[12], horizon_m
+    )
+
+    frame["seasonal_forecast"] = prediction["forecast"].to_numpy()
+    frame["seasonal_source_origin"] = (
+        prediction["source_origin"].to_numpy()
+    )
+    frame["seasonal_source_known_at"] = (
+        prediction["source_known_at"].to_numpy()
+    )
+
+    published = frame["seasonal_forecast"].notna()
+    assert published.any(), f"No seasonal forecasts at h={horizon_m}"
+
+    assert (
+        pd.to_datetime(
+            frame.loc[published, "seasonal_source_known_at"]
+        )
+        <= pd.to_datetime(frame.loc[published, "origin"])
+    ).all()
+
+    if horizon_m < 12:
+        actual_months = pd.DatetimeIndex(
+            frame.loc[published, "seasonal_source_origin"]
+        ).to_period("M")
+        expected_months = (
+            pd.DatetimeIndex(
+                frame.loc[published, "origin"]
+            ).to_period("M")
+            - 12
+        )
+        assert actual_months.equals(expected_months)
+
+    pd.testing.assert_series_equal(
+        frame["target_value"],
+        cpi_pi_target_frames[horizon_m]["target_value"],
+    )
+
+    seasonal_frames[horizon_m] = frame
+
+
+# Known-answer checks: distinguish the correct calendar window
+# from the earlier AO-anchored window at shorter horizons.
+for check_h, expected_value in ((1, 2.4), (3, 4.8), (6, 7.2)):
+    check_frame = pd.DataFrame({
+        "origin": pd.to_datetime([
+            "1999-02-28", "1999-03-31", "2000-03-31"
+        ]),
+        "target_value": [99.0, expected_value, np.nan],
+        "target_known_at": pd.to_datetime([
+            "1999-12-01", "1999-12-01", None
+        ]),
+    })
+    check_anchor = pd.DataFrame({
+        "origin": check_frame["origin"],
+        "ao_source_origin": pd.to_datetime([
+            None, None, "1999-02-28"
+        ]),
+    })
+
+    check_prediction = seasonal_naive_forecasts(
+        check_frame, check_anchor, check_h
+    )
+
+    assert check_prediction.loc[2, "forecast"] == expected_value
+    assert (
+        check_prediction.loc[2, "source_origin"]
+        == pd.Timestamp("1999-03-31")
+    )
+
+    # An unpublished historical label must remain unavailable.
+    unpublished = check_frame.copy()
+    unpublished.loc[1, "target_known_at"] = pd.Timestamp("2000-04-01")
+    unavailable_prediction = seasonal_naive_forecasts(
+        unpublished, check_anchor, check_h
+    )
+    assert pd.isna(unavailable_prediction.loc[2, "forecast"])
+
+
+np.testing.assert_allclose(
+    seasonal_frames[12]["seasonal_forecast"].to_numpy(),
+    ao_frames[12]["ao_forecast"].to_numpy(),
+    equal_nan=True,
+)
+
+seasonal_df = seasonal_frames[12].rename(columns={
+    "target_value": "seasonal_target_h12",
+    "seasonal_forecast": "seasonal_forecast_h12",
+})
+
+print("Seasonal-naive: prior-year calendar windows below h=12")
+for horizon_m, frame in seasonal_frames.items():
+    print(
+        f"h={horizon_m}: "
+        f"{frame['seasonal_forecast'].notna().sum()} forecasts"
+    )
+
+print("PASS: shorter-horizon known-answer and publication checks")
+print("PASS: h=12 matches AO, including missingness")
+
+
+# In[ ]:
+
+
+# 5.1.3 Gasoline–oil bridge regression
+
+BRIDGE_AR_LAGS = (0, 1, 2)
+BRIDGE_MARKET_TRANSFORM = "level"
+
+
+def bridge_origin_design(origin, ar_lags, market_transform):
+    """Build predictors from the history available at this origin."""
+    if market_transform != "level":
+        raise ValueError("This bridge specification uses market levels")
+
+    if (
+        not ar_lags
+        or len(set(ar_lags)) != len(ar_lags)
+        or any(
+            not isinstance(lag, int) or lag < 0
+            for lag in ar_lags
+        )
+    ):
+        raise ValueError(
+            "AR lags must be distinct nonnegative integers"
+        )
+
+    origin = pd.Timestamp(origin)
+    origin_month = origin.to_period("M")
+    series_ids = ("CPIAUCNS", "GASREGW", "DCOILWTICO")
+
+    history, flags = monthly_history_asof(
+        {
+            sid: t311_events_by_series[sid]
+            for sid in series_ids
+        },
+        origin,
+        t311_policies,
+        t311_first_vintages,
+        fallback=True,
+    )
+
+    # Follow the notebook's disclosed DU-001 proxy convention.
+    proxy_used = (
+        bool(
+            flags["vintage_proxy"]
+            .astype("boolean")
+            .fillna(False)
+            .any()
+        )
+        if len(flags) else False
+    )
+
+    history = history.loc[:origin_month]
+    row = {"constant": 1.0}
+
+    if history.empty:
+        for lag in ar_lags:
+            row[f"cpi_change_lag_{lag}"] = np.nan
+
+        row["GASREGW"] = np.nan
+        row["DCOILWTICO"] = np.nan
+        return row, proxy_used
+
+    # Preserve missing calendar months before differencing.
+    monthly_grid = pd.period_range(
+        history.index.min(),
+        origin_month,
+        freq="M",
+    )
+    history = history.reindex(monthly_grid)
+
+    cpi = history["CPIAUCNS"].astype(float)
+
+    if (cpi.dropna() <= 0).any():
+        raise ValueError("CPI levels must be positive")
+
+    monthly_inflation = 1200.0 * np.log(cpi).diff()
+    available_cpi = cpi.dropna()
+
+    if available_cpi.empty:
+        for lag in ar_lags:
+            row[f"cpi_change_lag_{lag}"] = np.nan
+    else:
+        latest_reference_month = available_cpi.index[-1]
+
+        for lag in ar_lags:
+            row[f"cpi_change_lag_{lag}"] = (
+                monthly_inflation.get(
+                    latest_reference_month - lag,
+                    np.nan,
+                )
+            )
+
+    # The history helper already applies each series' publication lag.
+    # Read the permitted reference month without filling missing values.
+    for sid in ("GASREGW", "DCOILWTICO"):
+        permitted_month = (
+            origin_month - int(t311_policies[sid]["L_s"])
+        )
+        row[sid] = float(
+            history[sid].get(permitted_month, np.nan)
+        )
+
+    return row, proxy_used
+
+
+def bridge_benchmark(
+    target_frames,
+    folds_by_horizon,
+    ar_lags,
+    market_transform,
+):
+    """Fit training-only OLS models and predict held-out origins."""
+    output = {}
+    design_cache = {}
+    proxy_cache = {}
+
+    for horizon_m in (1, 3, 6, 12):
+        target = target_frames[horizon_m].copy()
+        target["origin"] = pd.to_datetime(target["origin"])
+
+        if target["origin"].duplicated().any():
+            raise ValueError("Duplicate target origins")
+
+        target = target.set_index("origin")
+        records = []
+
+        for fold in folds_by_horizon[horizon_m]:
+            grid = pd.DatetimeIndex(fold.month_ends)
+            train_origins = grid[list(fold.train_positions)]
+            test_origins = grid[list(fold.test_positions)]
+
+            bound = last_label_eligible_origin(
+                fold, horizon_m
+            )
+            train_origins = train_origins[
+                train_origins <= bound
+            ]
+
+            assert train_origins.intersection(
+                test_origins
+            ).empty
+
+            for origin in train_origins.union(test_origins):
+                if origin not in design_cache:
+                    predictors, proxy_used = (
+                        bridge_origin_design(
+                            origin,
+                            ar_lags,
+                            market_transform,
+                        )
+                    )
+                    design_cache[origin] = predictors
+                    proxy_cache[origin] = proxy_used
+
+            train_x = pd.DataFrame(
+                [
+                    design_cache[origin]
+                    for origin in train_origins
+                ],
+                index=train_origins,
+            )
+            train_y = target.reindex(train_origins)
+
+            # The fold positions and bound already apply the purge.
+            # Do not purge again using target_period_end <= train_end.
+            eligible = (
+                np.isfinite(
+                    train_x.to_numpy(dtype=float)
+                ).all(axis=1)
+                & np.isfinite(
+                    train_y["target_value"].to_numpy(
+                        dtype=float
+                    )
+                )
+                & (
+                    pd.to_datetime(
+                        train_y["target_known_at"]
+                    )
+                    <= fold.test_start
+                ).to_numpy()
+            )
+
+            # Verify that every fitted label meets the temporal rules.
+            fitted_origins = train_x.index[eligible]
+            assert fitted_origins.isin(train_origins).all()
+            assert (fitted_origins <= bound).all()
+            assert (
+                pd.to_datetime(
+                    train_y.loc[
+                        eligible, "target_known_at"
+                    ]
+                )
+                <= fold.test_start
+            ).all()
+
+            x = train_x.loc[eligible].to_numpy(
+                dtype=float
+            )
+            y = train_y.loc[
+                eligible, "target_value"
+            ].to_numpy(dtype=float)
+
+            enough_rows = len(y) > train_x.shape[1]
+            full_rank = (
+                enough_rows
+                and np.linalg.matrix_rank(x)
+                == train_x.shape[1]
+            )
+
+            coefficients = (
+                np.linalg.lstsq(x, y, rcond=None)[0]
+                if full_rank else None
+            )
+
+            training_proxy_rows = sum(
+                proxy_cache[origin]
+                for origin in fitted_origins
+            )
+
+            for origin in test_origins:
+                predictors = np.array(
+                    [
+                        design_cache[origin][column]
+                        for column in train_x.columns
+                    ],
+                    dtype=float,
+                )
+
+                forecast = np.nan
+                status = "insufficient_training"
+
+                if enough_rows and not full_rank:
+                    status = "rank_deficient_training"
+
+                elif full_rank:
+                    status = "missing_predictors"
+
+                    if np.isfinite(predictors).all():
+                        forecast = float(
+                            predictors @ coefficients
+                        )
+                        status = "predicted"
+
+                records.append({
+                    "fold_id": fold.fold_id,
+                    "horizon_m": horizon_m,
+                    "origin": origin,
+                    "target_value": target.loc[
+                        origin, "target_value"
+                    ],
+                    "bridge_forecast": forecast,
+                    "training_rows": len(y),
+                    "training_proxy_rows": (
+                        training_proxy_rows
+                    ),
+                    "predictor_proxy_used": (
+                        proxy_cache[origin]
+                    ),
+                    "status": status,
+                })
+
+        output[horizon_m] = pd.DataFrame(records)
+
+    return output
+
+
+bridge_frames = bridge_benchmark(
+    cpi_pi_target_frames,
+    t312_folds,
+    ar_lags=BRIDGE_AR_LAGS,
+    market_transform=BRIDGE_MARKET_TRANSFORM,
+)
+
+bridge_summary = pd.DataFrame([
+    {
+        "horizon_m": horizon_m,
+        "test_origins": len(frame),
+        "forecasts": int(
+            frame["bridge_forecast"].notna().sum()
+        ),
+        "scoreable": int(
+            (
+                frame["bridge_forecast"].notna()
+                & frame["target_value"].notna()
+            ).sum()
+        ),
+        "missing_predictors": int(
+            frame["status"].eq(
+                "missing_predictors"
+            ).sum()
+        ),
+        "training_failures": int(
+            frame["status"].isin([
+                "insufficient_training",
+                "rank_deficient_training",
+            ]).sum()
+        ),
+    }
+    for horizon_m, frame in bridge_frames.items()
+])
+
+print("Gasoline–oil bridge: levels specification")
+print(bridge_summary.to_string(index=False))
+
+print("\nFold 0 training rows:")
+for horizon_m, frame in bridge_frames.items():
+    counts = frame.loc[
+        frame["fold_id"] == 0, "training_rows"
+    ].unique()
+    print(f"h={horizon_m}: {counts.tolist()}")
+
+bridge_frames[12].head()
+
+
+# In[ ]:
+
+
+# 5.1.4 Matched-horizon random walk and MASE denominator
+
+def mase_denominator_rw(frame, fold, horizon_m):
+    """Mean RW absolute error on eligible published training labels."""
+    origins = pd.DatetimeIndex(frame["origin"])
+    grid = pd.DatetimeIndex(fold.month_ends)
+    train_origins = grid[list(fold.train_positions)]
+    bound = last_label_eligible_origin(
+        fold, horizon_m
+    )
+
+    target = frame["target_value"].to_numpy(
+        dtype=float
+    )
+    forecast = frame["rw_forecast"].to_numpy(
+        dtype=float
+    )
+
+    # The fold positions and bound already apply the horizon purge.
+    # Do not add target_period_end <= fold.train_end.
+    eligible = (
+        origins.isin(train_origins)
+        & (origins <= bound)
+        & np.isfinite(target)
+        & np.isfinite(forecast)
+        & (
+            pd.to_datetime(frame["target_known_at"])
+            <= fold.test_start
+        ).to_numpy()
+    )
+
+    errors = np.abs(
+        target[eligible] - forecast[eligible]
+    )
+
+    if len(errors) == 0:
+        raise ValueError(
+            f"No eligible RW errors: fold {fold.fold_id}, "
+            f"h={horizon_m}"
+        )
+
+    scale = float(errors.mean())
+
+    if not np.isfinite(scale) or scale <= 0:
+        raise ValueError(
+            f"Invalid MASE scale: fold {fold.fold_id}, "
+            f"h={horizon_m}"
+        )
+
+    return scale, int(eligible.sum())
+
+
+rw_frames = {}
+mase_rows = []
+
+for horizon_m in (1, 3, 6, 12):
+    frame = cpi_pi_target_frames[horizon_m].copy()
+
+    prediction = published_trailing_forecast(
+        cpi_pi_target_frames,
+        frame["origin"],
+        window_m=horizon_m,
+    )
+
+    frame["rw_forecast"] = (
+        prediction["forecast"].to_numpy()
+    )
+    frame["rw_source_origin"] = (
+        prediction["source_origin"].to_numpy()
+    )
+    frame["rw_source_known_at"] = (
+        prediction["source_known_at"].to_numpy()
+    )
+
+    published = frame["rw_forecast"].notna()
+    assert published.any(), (
+        f"No RW forecasts at h={horizon_m}"
+    )
+    assert (
+        pd.to_datetime(
+            frame.loc[published, "rw_source_known_at"]
+        )
+        <= pd.to_datetime(
+            frame.loc[published, "origin"]
+        )
+    ).all()
+
+    pd.testing.assert_series_equal(
+        frame["target_value"],
+        cpi_pi_target_frames[horizon_m]["target_value"],
+    )
+
+    rw_frames[horizon_m] = frame
+
+    for fold in t312_folds[horizon_m]:
+        scale, count = mase_denominator_rw(
+            frame, fold, horizon_m
+        )
+
+        # Held-out outcomes must not affect the training scale.
+        perturbed = frame.copy()
+        test_origins = pd.DatetimeIndex(
+            fold.month_ends
+        )[list(fold.test_positions)]
+
+        held_out = pd.DatetimeIndex(
+            frame["origin"]
+        ).isin(test_origins)
+
+        perturbed.loc[
+            held_out, "target_value"
+        ] = 1_000_000.0
+
+        changed_scale, changed_count = (
+            mase_denominator_rw(
+                perturbed, fold, horizon_m
+            )
+        )
+
+        assert changed_scale == scale
+        assert changed_count == count
+
+        mase_rows.append({
+            "fold_id": fold.fold_id,
+            "horizon_m": horizon_m,
+            "mase_denominator": scale,
+            "training_errors": count,
+        })
+
+
+# AO and matched RW must agree at h=12, including missingness.
+np.testing.assert_allclose(
+    rw_frames[12]["rw_forecast"].to_numpy(),
+    ao_frames[12]["ao_forecast"].to_numpy(),
+    equal_nan=True,
+)
+
+mase_denominators = pd.DataFrame(mase_rows)
+
+# Known-answer check for the data snapshot reviewed by the team.
+fold0_h6 = mase_denominators.loc[
+    (mase_denominators["fold_id"] == 0)
+    & (mase_denominators["horizon_m"] == 6)
+]
+
+assert len(fold0_h6) == 1
+
+assert int(
+    fold0_h6["training_errors"].iloc[0]
+) == 102, (
+    "Expected 102 eligible RW errors for fold 0 at h=6. "
+    "Check for double purging or a changed data snapshot."
+)
+
+# In the reviewed historical dataset, AO and RW must differ
+# below h=12. Compare by origin rather than row position.
+for check_h in (1, 3, 6):
+    ao_check = ao_frames[check_h][
+        ["origin", "ao_forecast"]
+    ].copy()
+    rw_check = rw_frames[check_h][
+        ["origin", "rw_forecast"]
+    ].copy()
+
+    ao_check["origin"] = pd.to_datetime(
+        ao_check["origin"]
+    )
+    rw_check["origin"] = pd.to_datetime(
+        rw_check["origin"]
+    )
+
+    comparison = ao_check.merge(
+        rw_check,
+        on="origin",
+        how="inner",
+        validate="one_to_one",
+    )
+
+    ao_values = comparison[
+        "ao_forecast"
+    ].to_numpy(dtype=float)
+    rw_values = comparison[
+        "rw_forecast"
+    ].to_numpy(dtype=float)
+
+    common = (
+        np.isfinite(ao_values)
+        & np.isfinite(rw_values)
+    )
+
+    assert common.any(), (
+        f"No common AO/RW forecasts at h={check_h}"
+    )
+    assert not np.allclose(
+        ao_values[common],
+        rw_values[common],
+    ), (
+        f"AO and RW unexpectedly coincide at h={check_h}"
+    )
+
+
+rw_df = rw_frames[12].rename(columns={
+    "target_value": "rw_target_h12",
+    "rw_forecast": "rw_forecast_h12",
+})
+
+print("Matched-horizon RW: all four horizons")
+print(
+    "Fold-specific MASE denominators:",
+    len(mase_denominators),
+)
+
+print("\nFold 0 denominators:")
+print(
+    mase_denominators.loc[
+        mase_denominators["fold_id"] == 0
+    ].to_string(index=False)
+)
+
+print("\nPASS: held-out targets do not change MASE scales")
+print("PASS: fold 0 at h=6 has 102 eligible training errors")
+print("PASS: h=12 RW matches AO, including missingness")
+print("PASS: AO and RW differ below h=12")
+
+mase_denominators.head()
+
+
 # ### Task 6a.0.1 — The run matrix on this notebook's folds
 # 
 # One fit per (case, arm, horizon, fold, seed); the CPI-only case is λ = 0 and the forecast-all case
@@ -4960,7 +5776,7 @@ print("row counts and training statistics only, on each fold's training rows; no
 
 
 # 6a.0.1-run: the run matrix on this notebook's folds and the pre-registered compute ledger (PR-18.1, PR-18.2)
-from abacus_core.model.run_specs import CASES, budget_hours, enumerate_runs, test_fold_ids
+from abacus_core.model.run_specs import CASES, VALIDATION_SEEDS, budget_hours, enumerate_runs, test_fold_ids
 from abacus_core.seeding import SEEDS
 
 t6a_test_ids = {h: test_fold_ids(t312_folds[h]) for h in HORIZONS}    # original ids, 2010-01..2025-12 blocks only
@@ -4969,12 +5785,13 @@ assert all(len(ids) == T6A_FOLDS for ids in t6a_test_ids.values())    # one test
 t6a_matrix = tuple(sorted(spec for h in HORIZONS for spec in enumerate_runs(horizons=(h,), fold_ids=t6a_test_ids[h])))
 assert len(t6a_matrix) == len(CASES) * len(HORIZONS) * len(SEEDS) * T6A_FOLDS   # 2 cases x 4 h x Arm 1 x 5 seeds x folds
 t6a_validation_matrix = tuple(sorted(                                # PR-3.14's trim, built once in 3.1.2 as t312_trim
-    spec for h in HORIZONS for spec in enumerate_runs(horizons=(h,), fold_ids=t312_trim[h].fold_ids)
-))
-assert (T6A_FOLDS, len(t6a_matrix), len(t6a_validation_matrix)) == (64, 2_560, 1_520)
+    spec for h in HORIZONS for spec in enumerate_runs(horizons=(h,), fold_ids=t312_trim[h].fold_ids, seeds=VALIDATION_SEEDS)
+))                                                                    # DU-007: validation fits seeds 0/1/2, the test matrix all five
+assert (T6A_FOLDS, len(t6a_matrix), len(t6a_validation_matrix)) == (64, 2_560, 912)
 T6A_PR_18_1_FITS = 14_080                                             # 12,800 core + 1,280 N sensitivity
 print("test matrix on this notebook's", T6A_FOLDS, "test folds (2 cases x 4 h x Arm 1 x 5 seeds):", len(t6a_matrix), "fits")
-print("validation matrix (unreduced, Arm 1):", len(t6a_validation_matrix), "fits")
+print("6a.EXE runs the cpi_only half,", len(t6a_matrix) // len(CASES), "fits, until auxiliary labels exist (#77)")
+print("validation matrix (unreduced, Arm 1, default configuration, seeds 0/1/2):", len(t6a_validation_matrix), "fits")
 print("PR-18.2 ledger for", T6A_PR_18_1_FITS, "fits, hours at 20/30/60/120 s per fit:",
       [round(budget_hours(T6A_PR_18_1_FITS, s), 1) for s in (20, 30, 60, 120)])
 
@@ -5060,8 +5877,11 @@ for t6a_case in CASES:
 # results of the execution loop above, are written to a temporary root, read back and compared, and the
 # root is deleted; nothing is written under the checkout. A fit's forecasts are the retained test origins
 # and its declared exclusions are recorded beside them, so the stored rows and counts are checked against
-# the retained positions. This smoke round trip is not the full per-fit persistence of the #83 run. It
-# records a placeholder commit because its manifests are discarded.
+# the retained positions. The fold's seed ensemble is also written as a scored panel (targets, forecasts,
+# the scoring mask and a MASE reference, each with a digest) and read back. This smoke round trip is not
+# the full per-fit persistence of the #83 run. It records a placeholder commit because its manifests are
+# discarded, and a placeholder MASE scale of 1, because the MASE reference is 6b's; 6a.EXE writes the real
+# panel once the tuning freeze and the MASE reference are wired in.
 # 
 
 # In[ ]:
@@ -5071,19 +5891,22 @@ for t6a_case in CASES:
 import shutil
 import tempfile
 
-from abacus_core.model.artefacts import artefact_dir, iter_fits, prereg_digest, read_fit, write_fit
+from abacus_core.model.artefacts import (artefact_dir, iter_fits, panel_from_ensemble, prereg_digest, read_fit, read_panel,
+                                         write_fit, write_panel)
+from abacus_core.run_manifest import config_digest
 
 T6A_PREREG_HASH = prereg_digest(PROJECT_ROOT)                         # the digest ExperimentRun admits (PR-19.7)
 T6A_SMOKE_COMMIT = "0" * 40                                           # 6a.EXE records the real commit
 t6a_root = Path(tempfile.mkdtemp())
 try:
     for t6a_result in t6a_results:
-        write_fit(t6a_result, t6a_root, code_commit=T6A_SMOKE_COMMIT, prereg_hash=T6A_PREREG_HASH)
+        write_fit(t6a_result, t6a_root, code_commit=T6A_SMOKE_COMMIT, prereg_hash=T6A_PREREG_HASH,
+                  freeze_digest=None)   # the smoke fit runs outside any tuning freeze
     t6a_paths = list(iter_fits(t6a_root))
     assert len(t6a_paths) == len(t6a_results)
     assert {*t6a_paths} == {artefact_dir(t6a_root, r.spec) for r in t6a_results}
     for t6a_result in t6a_results:
-        t6a_stored = read_fit(artefact_dir(t6a_root, t6a_result.spec))
+        t6a_stored = read_fit(artefact_dir(t6a_root, t6a_result.spec), freeze_digest=None)
         assert (t6a_stored.manifest.seed, t6a_stored.manifest.arm) == (t6a_result.spec.seed, t6a_result.spec.arm)
         assert np.array_equal(t6a_stored.arrays["h0"], t6a_result.h0.numpy())
         assert all(np.array_equal(t6a_stored.arrays[f"attention_{i}"], a.numpy()) for i, a in enumerate(t6a_result.attention))
@@ -5091,11 +5914,22 @@ try:
         assert [f["origin"] for f in t6a_stored.record["forecasts"]] == [month_ends[p].isoformat() for p in t6a_test_pos]
         assert [(e["position"], e["month"], e["reason"], e["detail"]) for e in t6a_stored.record["exclusions"]] == [
             (e.position, str(e.month), e.reason, e.detail) for e in t6a_inputs.test_exclusions]
-    t6a_bytes = sum(p.stat().st_size for p in t6a_root.rglob("*") if p.is_file())
+    t6a_bytes = sum(p.stat().st_size for p in t6a_root.rglob("*") if p.is_file())   # the fits only
+    t6a_panel = pd.concat([panel_from_ensemble(
+        [e for e in t6a_ensemble if e.case == t6a_case], cpi_pi_target_frames, model_id="stgnn",
+        config_id=config_digest(next(r.spec.hyperparameters for r in t6a_results if r.spec.case == t6a_case)),
+    ) for t6a_case in CASES], ignore_index=True)
+    t6a_mase = t6a_panel[["fold_id", "h"]].drop_duplicates().assign(scale=1.0)   # placeholder: MASE scaling is 6b's
+    t6a_stored_panel = read_panel(write_panel(t6a_panel, t6a_mase, t6a_root, name="smoke", period="smoke",
+                                              code_commit=T6A_SMOKE_COMMIT, freeze_digest=None), freeze_digest=None)
+    pd.testing.assert_frame_equal(t6a_stored_panel.panel, t6a_panel.sort_values(
+        ["model_id", "case", "arm", "fold_id", "h", "origin"], kind="mergesort").reset_index(drop=True))
+    assert len(t6a_stored_panel.panel) == len(t6a_ensemble) and t6a_stored_panel.panel["scored"].any()
 finally:
     shutil.rmtree(t6a_root)
 print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder output, attention, forecasts, origins and",
-      "exclusions;", len(t6a_test_pos), "retained origins and", len(t6a_inputs.test_exclusions), "declared exclusions each;",
+      "exclusions, and a scored panel of", len(t6a_stored_panel.panel), "rows with its digests;",
+      len(t6a_test_pos), "retained origins and", len(t6a_inputs.test_exclusions), "declared exclusions each;",
       round(t6a_bytes / len(t6a_paths) / 1024, 1), "KiB per fit, about",
       round(t6a_bytes / len(t6a_paths) * len(t6a_matrix) / 2**20), "MiB for this notebook's matrix")
 
@@ -5104,11 +5938,18 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # 
 # Off by default: CI's runner ceiling (#149) leaves no room for the full matrix, so this runs only
 # with `ABACUS_6A_FULL=1`. `ABACUS_6A_PERIOD` picks the folds: `test` (default) is the test
-# matrix; `validation` needs the quarterly validation matrix from #201, raises while it is
+# matrix, and it runs only from a verified tuning freeze: `ABACUS_6A_FREEZE` names the freeze and
+# `ABACUS_6A_EXPECT` the expected context `check-freeze --expect` reads, `require_frozen` must accept
+# both before any frame is built (PR-3.12), every spec carries its cell's frozen settings, and nothing
+# runs without them; `validation` needs the quarterly validation matrix from #201, raises while it is
 # unavailable, and runs only an approved selection of its specs, read from the JSON list of
 # run specs at `ABACUS_6A_APPROVED_SELECTION`; the candidate matrix alone is not approval, and
-# an empty, duplicated, out-of-matrix or seed-incomplete selection
-# raises before any fit, and any other period raises. It fits every selected (case, horizon, fold, seed) on Arm 1 in
+# an empty, duplicated, out-of-matrix or seed-incomplete selection, or one holding a `forecast_all` spec,
+# raises before any fit, and any other period raises. Validation fits seeds 0, 1 and 2 and the test
+# period all five (DU-007); the validation matrix holds the default configuration only, and tuned
+# candidates reach it once the tuning freeze is wired in. Only the `cpi_only` case runs (`T6A_CASES`):
+# until auxiliary labels are defined under #77 (D-063), `forecast_all` would only repeat `cpi_only`, so
+# `ensemble.csv` carries no `forecast_all` column. It fits every selected (horizon, fold, seed) on Arm 1 in
 # `ABACUS_6A_WORKERS` worker processes (default: 6, the fastest on an M1 Pro, fewer when the CPU limit or the available RAM allows fewer; the cap is printed), one thread each, so the forecasts
 # are bit-identical to a serial run (PR-19.6). The as-of frames depend on the origin only, so
 # only the selected folds' are built, each once, in parallel, and shared. Every fit has the joint
@@ -5126,31 +5967,31 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 
 
 # 6a.EXE-run: the selected base matrix (#83), in parallel and timed; only with ABACUS_6A_FULL=1.
-import dataclasses
 import json
 import os
 import pickle
 import time
 
 from abacus_core.model.graph_parallel import fit_workers
-from abacus_core.model.run_specs import RunSpec
+from abacus_core.model.run_specs import DF_FLOOR, VALIDATION_SEEDS, RunSpec
 from abacus_core.model.walkforward import (
     build_joint_fold_inputs_from_histories, cuda_determinism, cuda_preflight, device_timing, ensemble, map_forked,
     run_matrix,
 )
+from abacus_core.tuning.oos import frozen_specs, load_authority, run_frozen_matrix
 
+T6A_CASES = ("cpi_only",)                                             # forecast_all waits on auxiliary labels (#77, D-063)
 if os.environ.get("ABACUS_6A_FULL") == "1":
     T6A_WORKERS = fit_workers()
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
     T6A_DEVICE = os.environ.get("ABACUS_6A_DEVICE", "cpu")
-    T6A_OVERRIDES = {k: int(os.environ[f"ABACUS_6A_{k.upper()}"]) for k in ("epochs", "hidden")
-                     if f"ABACUS_6A_{k.upper()}" in os.environ}  # a timing run's worst case, e.g. DU-007's 40 epochs, width 32
-    if T6A_OVERRIDES and T6A_PERIOD != "test":
-        raise ValueError("ABACUS_6A_EPOCHS and ABACUS_6A_HIDDEN would change an approved selection; use them on the test period only")
     with cuda_determinism(T6A_DEVICE):                                # an unknown or unavailable device fails before any work
         cuda_preflight(T6A_DEVICE)                                    # and so does a GPU that cannot run a kernel in a spawned worker
-    if T6A_PERIOD == "test":
-        t6a_full_specs = t6a_matrix
+    if T6A_PERIOD == "test":                                          # PR-3.12: no test fit without a verified freeze
+        if "ABACUS_6A_FREEZE" not in os.environ or "ABACUS_6A_EXPECT" not in os.environ:
+            raise RuntimeError("the test period needs a verified freeze: set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT")
+        t6a_freeze, t6a_expected = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+        t6a_full_specs = frozen_specs(t6a_freeze, t6a_test_ids, cases=T6A_CASES)
     elif T6A_PERIOD == "validation":
         if t6a_validation_matrix is None:
             raise RuntimeError("validation folds are unavailable until #201 provides the quarterly geometry")
@@ -5161,17 +6002,21 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             raise ValueError("the approved selection is empty")
         if len(set(t6a_approved)) != len(t6a_approved):
             raise ValueError("the approved selection repeats a spec")
+        if any(s.case not in T6A_CASES for s in t6a_approved):
+            raise ValueError("the approved selection holds a forecast_all spec; it waits on auxiliary labels (#77)")
         if not set(t6a_approved) <= set(t6a_validation_matrix):
             raise ValueError("the approved selection holds a spec outside the validation matrix")
-        t6a_expected, t6a_seen = {(case, seed) for case in CASES for seed in SEEDS}, {}
+        t6a_expected, t6a_seen = {(case, seed) for case in T6A_CASES for seed in VALIDATION_SEEDS}, {}
         for t6a_spec in t6a_approved:
             t6a_seen.setdefault((t6a_spec.horizon, t6a_spec.fold_id, t6a_spec.arm), set()).add((t6a_spec.case, t6a_spec.seed))
         if any(group != t6a_expected for group in t6a_seen.values()):
-            raise ValueError("every selected fold needs both cases and all five seeds")
+            raise ValueError("every selected fold needs the cpi_only case and all three validation seeds")
         t6a_full_specs = tuple(sorted(t6a_approved))
     else:
         raise ValueError(f"ABACUS_6A_PERIOD must be 'test' or 'validation', not {T6A_PERIOD!r}")
-    t6a_full_specs = tuple(dataclasses.replace(s, **T6A_OVERRIDES) for s in t6a_full_specs)
+    if any(s.df_floor != DF_FLOOR for s in t6a_full_specs):          # EDGE_INDEX holds the floor-30 graphs only (D-080)
+        raise ValueError(f"6a.EXE has only the df floor {DF_FLOOR} graphs; another floor needs its graphs built first")
+    t6a_heads = {s.horizon: (s.short_lag_count, s.volatility_window) for s in t6a_full_specs}   # the frozen AR head
     if "ABACUS_6A_ROOT" in os.environ:                                # an existing root fails now, not after the fits
         t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
         t6a_out.mkdir(parents=True, exist_ok=False)
@@ -5194,6 +6039,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         return build_joint_fold_inputs_from_histories(
             fold, h, panels, cpi_pi_target_frames, (t425_cpi,), graph.edge_index, graph.edge_type,
             cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG, arm=arm,
+            n_short_lags=t6a_heads[h][0], sd_window=t6a_heads[h][1], df_floor=DF_FLOOR,
         )
 
     if "ABACUS_6A_FOLD_DUMP" in os.environ:                          # one real fold for verification/6a-cpu-cuda-drift (DU-008)
@@ -5214,13 +6060,17 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
 
     try:
         with cuda_determinism(T6A_DEVICE):                            # cuBLAS, TF32 and cuDNN settings, set before the workers start
-            t6a_full = run_matrix(t6a_full_specs, t6a_inputs_for, on_result=t6a_progress, workers=T6A_WORKERS,
-                                  device=T6A_DEVICE)
+            if T6A_PERIOD == "test":
+                t6a_full = run_frozen_matrix(t6a_full_specs, t6a_inputs_for, t6a_freeze, t6a_expected,
+                                             on_result=t6a_progress, workers=T6A_WORKERS, device=T6A_DEVICE)
+            else:
+                t6a_full = run_matrix(t6a_full_specs, t6a_inputs_for, on_result=t6a_progress, workers=T6A_WORKERS,
+                                      device=T6A_DEVICE)
     finally:                                                          # a failed run must not leave the kernel pinned
         torch.use_deterministic_algorithms(t6a_deterministic)
         torch.set_num_threads(t6a_threads)
     t6a_clock["fits"] = time.perf_counter()
-    t6a_full_ensemble = ensemble(t6a_full)
+    t6a_full_ensemble = ensemble(t6a_full, seeds=VALIDATION_SEEDS if T6A_PERIOD == "validation" else SEEDS)
     assert len(t6a_full) == len(t6a_full_specs)
     assert all(np.isfinite(r.losses).all() and all(np.isfinite(f.value) for f in r.forecasts) for r in t6a_full)
     t6a_retained = sum(len(r.forecasts) for r in t6a_full if r.spec.seed == SEEDS[0])   # counted from the retained positions
@@ -5247,7 +6097,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     }
     print("6a.EXE timing:", json.dumps(t6a_timing))
     print("6a.EXE:", len(t6a_full_ensemble), "seed-ensemble forecasts over", len(t6a_folds), "horizon-fold pairs x",
-          len(CASES), "cases")
+          len(T6A_CASES), "case")
     if "ABACUS_6A_ROOT" in os.environ:
         (t6a_out / "timing.json").write_text(json.dumps(t6a_timing, indent=2) + "\n")
         pd.DataFrame([vars(e) for e in t6a_full_ensemble]).to_csv(t6a_out / "ensemble.csv", index=False)
