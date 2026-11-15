@@ -59,10 +59,10 @@ class Invariant2Tests(unittest.TestCase):
         after = model.state_dict()
         self.assertTrue(all(torch.equal(before[name], after[name]) for name in before))
 
-    def test_accelerator_random_state_is_restored_when_cuda_is_present(self):
+    def test_accelerator_random_state_is_restored_when_cuda_is_initialised(self):
         """The check reseeds every generator, so it must put the CUDA ones back too."""
         saved = [torch.zeros(3)]
-        with mock.patch.object(torch.cuda, "is_available", return_value=True), \
+        with mock.patch.object(torch.cuda, "is_initialized", return_value=True), \
                 mock.patch.object(torch.cuda, "get_rng_state_all", return_value=saved) as get_all, \
                 mock.patch.object(torch.cuda, "set_rng_state_all") as set_all:
             assert_no_future_dependence(CausalTCN(in_features=FEATURES, horizon=1), batch(4))

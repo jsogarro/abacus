@@ -474,6 +474,13 @@ independently tests `verify-local.sh`'s own orchestration logic (mount flags,
 failure propagation, argument rejection) by substituting a fake `docker`
 script on `PATH`, without needing a real Docker daemon.
 
+`tests/gpu` is a fourth directory that none of the above runs: it exercises the
+CUDA fit path on a real GPU and every test skips without one, so it passes
+trivially on a laptop and in CI. Run it on the GPU box with
+`python -m unittest discover -s tests/gpu`; the Vast preflight is meant to run
+it before any benchmark or registered run and to refuse to start if it fails.
+It does not compare CPU and CUDA forecasts: the registered run is CUDA-only (DU-008).
+
 A handful of test files spawn mypy subprocesses as typing canaries and share
 one on-disk incremental cache directory via `tests/shared/_mypy_cache.py`,
 because a cold `mypy --strict` invocation costs roughly 14x a warm one against
@@ -666,7 +673,9 @@ image `abacus-v5-contract-check`; substitute that name.
 Open the tokenized localhost URL printed in the terminal, open
 `notebook/Abacus_Unified_STGNN_FINAL.ipynb`, and use "Restart Kernel and Run
 All Cells." Edits save through the `/work` mount; no `ABACUS_*` environment
-variables are required. See `README.md`'s "Running the project" section for
+variables are required; the optional `ABACUS_GRAPH_WORKERS` (a positive integer) sets how many
+forked workers build the Arm 1 graphs in Tasks 3.1.2 and 3.4.1; unset, it is the
+usable CPUs minus one, capped by available memory. It changes no number (D-082). See `README.md`'s "Running the project" section for
 the full walkthrough, including how to regenerate the notebook's Python
 export after an edit.
 

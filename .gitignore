@@ -119,6 +119,8 @@
 !/tests/shared/**/*.py
 !/tests/shared/test_model_ar_skip.py
 !/tests/shared/test_timing.py
+!/tests/gpu/
+!/tests/gpu/*.py
 !/tests/heavy/
 !/tests/heavy/*.py
 !/tests/tooling/
@@ -240,3 +242,13 @@ data/derived-v5/*
 # src/abacus_core/**/*.py rule above; only the directory needs re-admitting.
 !/src/abacus_core/model/
 !/src/abacus_core/tuning/
+
+# 6a Arm 1 GPU timing runs: executed notebooks and their outputs, kept so the
+# timing figures can be checked rather than trusted. Own block at the end.
+!/verification/6a-gpu-timing/
+!/verification/6a-gpu-timing/**
+/verification/6a-gpu-timing/**/*.ipynb
+
+# DU-008 CPU-versus-CUDA drift on the real fold, script kept with its outputs.
+!/verification/6a-cpu-cuda-drift/
+!/verification/6a-cpu-cuda-drift/**

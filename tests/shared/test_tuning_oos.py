@@ -69,9 +69,9 @@ class FrozenSettingsTests(unittest.TestCase):
         record = frozen()
         specs = [matching(record, case=c, seed=s, arm=a) for c in ("cpi_only", "forecast_all")
                  for s in (0, 4) for a in ("arm1", "arm3")]
-        result, run = self.run_specs(specs, record, workers=3)
+        result, run = self.run_specs(specs, record, workers=3, device="cuda")
         self.assertEqual(result, ("fitted",))
-        run.assert_called_once_with(specs, "inputs_for", on_result=None, workers=3)
+        run.assert_called_once_with(specs, "inputs_for", on_result=None, workers=3, device="cuda")
         gate.assert_called_once_with(record, "expected")
 
     def test_reads_every_setting_from_the_freeze_not_the_defaults(self, gate):

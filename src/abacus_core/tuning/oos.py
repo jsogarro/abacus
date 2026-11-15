@@ -82,6 +82,7 @@ def run_frozen_matrix(
     *,
     on_result: Callable[[FitResult], None] | None = None,
     workers: int = 1,
+    device: str = "cpu",
 ) -> tuple[FitResult, ...]:
     """``run_matrix(specs, ...)`` once ``record`` verifies against ``expected`` and every spec is frozen."""
     require_frozen(record, expected)
@@ -94,4 +95,4 @@ def run_frozen_matrix(
         differs = {k: (v, frozen[k]) for k, v in spec.hyperparameters.items() if v != frozen[k]}
         if differs:
             raise FreezeViolation(f"{spec} differs from the frozen h = {spec.horizon}, {spec.case} cell: {differs}")
-    return run_matrix(specs, inputs_for, on_result=on_result, workers=workers)
+    return run_matrix(specs, inputs_for, on_result=on_result, workers=workers, device=device)
