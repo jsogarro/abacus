@@ -2403,15 +2403,19 @@ neither.
 The out-of-sample run matrix: one `RunSpec` per (case, arm, horizon, fold,
 seed). The module enumerates and counts; it fits nothing, reads no file,
 creates no tensors and selects no device, so enumeration is identical on any
-machine. It imports `tcn`, `training`, `seeding`, `timing` and `pandas`.
+machine. It imports `tcn`, `training`, `ar_skip`, `seeding`, `timing` and
+`pandas`, and reads tuning's approved values from `fold_fit`.
 
 - `CASES = ("cpi_only", "forecast_all")`, `ARMS = ("arm1", ..., "arm5")` and
   `LAMBDA = 0.2`: `cpi_only` is λ = 0 and `forecast_all` is λ > 0 (PR-12.1),
   run on the same folds, graphs and seeds so the H2 contrast is paired.
   `LAMBDA` is the starting value for the forecast-all case (PR-11.1).
-- `DF_FLOORS = (15, 20, 30)` and `DF_FLOOR = 30`: the residual-df floors a
-  graph may be screened at (spec A.3), and the one the published graph used
-  (3.1.2's `MIN_DF_RESID`).
+- `DF_FLOORS = (15, 20, 30)` (sorted from `fold_fit.APPROVED_DF_FLOORS`) and
+  `DF_FLOOR = 30`: the residual-df floors a graph may be screened at (spec
+  A.3), and the one the published graph used (3.1.2's `MIN_DF_RESID`).
+- `APPROVED_WIDTHS`, `APPROVED_EPOCHS`, `APPROVED_LEARNING_RATES`,
+  `APPROVED_DROPOUTS` and `APPROVED_LAMBDAS`: `fold_fit`'s sets (spec A.10,
+  A.11.1), re-exported, not copied.
 - `VALIDATION_SEEDS = (0, 1, 2)`: the seeds validation fits (DU-007); the
   out-of-sample matrix fits all of `seeding.SEEDS`.
 - `RunSpec`: a frozen, keyword-only, ordered dataclass with `horizon`,
@@ -2422,9 +2426,10 @@ machine. It imports `tcn`, `training`, `seeding`, `timing` and `pandas`.
   fold, then arm, so each (horizon, fold, arm) input is built once per pass.
   Construction raises `ValueError` for an unknown case or arm, a horizon off
   the 1, 3, 6, 12 ladder, a `fold_id` that is not a non-negative int, a seed
-  outside `0..2**32-1`, a non-positive `hidden` or `epochs`, a `lr` that is not
-  finite and positive, a `dropout` outside `[0, 1)`, or a `lam` that breaks the
-  case rule (`cpi_only` needs exactly 0, `forecast_all` a finite value above 0),
+  outside `0..2**32-1`, a `hidden`, `epochs`, `lr`, `dropout` or `lam` outside
+  tuning's approved sets, so a spec is always one tuning could select, a `lam`
+  that breaks the case rule (`cpi_only` needs exactly 0, `forecast_all` a
+  value above 0),
   a short-lag count or volatility window outside `ar_skip`'s DU-005 bounds, or
   a `df_floor` not in `DF_FLOORS`. `hyperparameters` returns `{"lr", "hidden",
   "dropout", "lam", "epochs", "short_lag_count", "volatility_window", "df_floor"}`.
@@ -2669,8 +2674,8 @@ either is missing or when determinism is set to `warn_only`.
   built once per pass. It raises `ValueError` unless `cpi_only` carries
   λ = 0 and `forecast_all` a finite λ > 0 (PR-12.1), the arm is one of
   `ARMS`, the horizon is on the ladder, the fold id and seed are
-  non-negative ints, the width and epoch count are positive ints, the lr is
-  finite and positive, the dropout is in [0, 1), the AR head is within
+  non-negative ints, the width, epochs, lr, dropout and λ are in tuning's
+  approved sets (`fold_fit.APPROVED_*`), the AR head is within
   DU-005's bounds and the floor is one of `DF_FLOORS`. `hyperparameters`
   returns `{lr, hidden, dropout, lam, epochs, short_lag_count,
   volatility_window, df_floor}`.
@@ -2912,9 +2917,9 @@ from another (spec 2.5).
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
-`test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (22),
+`test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (25),
 `test_model_ar_skip.py` (81), `test_model_decomposition.py` (108),
-`test_model_aux_labels.py` (27), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (68) and
+`test_model_aux_labels.py` (27), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (69) and
 `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required

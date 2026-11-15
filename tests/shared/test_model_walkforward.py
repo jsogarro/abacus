@@ -22,7 +22,7 @@ from abacus_core.model.loss import supervised_loss
 from abacus_core.model.training import fit_fixed_epochs, make_optimizer
 from abacus_core.model.tensors import FEATURE_NAMES, OBSERVED, PanelTensor
 from test_model_run_specs import folds_for
-from abacus_core.model import run_specs, walkforward
+from abacus_core.model import fold_fit, run_specs, walkforward
 from abacus_core.model.run_specs import test_fold_ids
 from abacus_core.model.walkforward import (
     CASES, RunSpec, build_fold_inputs, build_joint_fold_inputs, build_joint_fold_inputs_from_histories,
@@ -35,7 +35,7 @@ from abacus_core.timing import FoldWindow, TimingPolicy
 
 NODES = ("CPI", "A", "B", "C")
 EDGES = (torch.tensor([[1, 2, 3], [0, 0, 1]]), torch.zeros(3, dtype=torch.int64))
-SMALL = {"hidden": 4, "lr": 3e-3, "dropout": 0.1, "epochs": 2}
+SMALL = {"hidden": 16, "lr": 3e-3, "dropout": 0.1, "epochs": 20}   # the smallest approved model (spec A.11.1)
 
 
 def setUpModule():
@@ -122,8 +122,8 @@ class RunSpecImportTests(unittest.TestCase):
 class FitTests(unittest.TestCase):
     def test_refit_is_bit_identical_and_seed_matters(self):          # PR-19.6
         data = inputs()
-        first, again, other = fit_one(spec(epochs=2), data), fit_one(spec(epochs=2), data), \
-            fit_one(spec(seed=1, epochs=2), data)
+        first, again, other = fit_one(spec(), data), fit_one(spec(), data), \
+            fit_one(spec(seed=1), data)
         self.assertEqual(first.losses, again.losses)
         self.assertEqual([f.value for f in first.forecasts], [f.value for f in again.forecasts])
         self.assertTrue(torch.equal(bits(first.h0), bits(again.h0)))
@@ -132,20 +132,20 @@ class FitTests(unittest.TestCase):
     def test_headless_inputs_refuse_a_tuned_head(self):               # no AR head ran, so none may be recorded
         for change in (dict(short_lag_count=6), dict(volatility_window=6)):
             with self.subTest(change=change), self.assertRaisesRegex(ValueError, "no AR head"):
-                fit_one(spec(epochs=1, **change), inputs())
-        fit_one(spec(epochs=1), inputs())                               # today's defaults still fit headless
+                fit_one(spec(**change), inputs())
+        fit_one(spec(), inputs())                               # today's defaults still fit headless
 
     def test_fresh_state_per_fit(self):                              # the 2.2.2 rule on the real model
         data = inputs()
         torch.manual_seed(0)
         baseline = state_fingerprint(build_model(spec(), data))
-        fit_one(spec(epochs=2), data)
+        fit_one(spec(), data)
         torch.manual_seed(0)
         self.assertEqual(state_fingerprint(build_model(spec(), data)), baseline)
 
     def test_forecasts_follow_the_contract(self):
         data = inputs(h=6)
-        result = fit_one(spec(h=6, seed=2, epochs=2), data)
+        result = fit_one(spec(h=6, seed=2), data)
         self.assertEqual(len(result.forecasts), len(data.fold.test_positions))
         for forecast, origin in zip(result.forecasts, data.fold.test_origins):
             self.assertIsInstance(forecast, Forecast)
@@ -153,11 +153,11 @@ class FitTests(unittest.TestCase):
             self.assertEqual(forecast.target_date, origin + pd.offsets.MonthEnd(6))
             self.assertEqual((forecast.model_id, forecast.arm, forecast.seed), ("stgnn", "arm1", 2))
             self.assertTrue(math.isfinite(forecast.value))
-        self.assertEqual(len(result.losses), 2)
+        self.assertEqual(len(result.losses), SMALL["epochs"])
         n_test = len(data.fold.test_positions)
-        self.assertEqual(tuple(result.h0.shape), (n_test, len(NODES), 4))
+        self.assertEqual(tuple(result.h0.shape), (n_test, len(NODES), SMALL["hidden"]))
         self.assertEqual([tuple(a.shape) for a in result.attention], [(n_test, 3)] * 2)
-        self.assertEqual([tuple(e.shape) for e in result.embeddings], [(n_test, len(NODES), 4)] * 2)
+        self.assertEqual([tuple(e.shape) for e in result.embeddings], [(n_test, len(NODES), SMALL["hidden"])] * 2)
 
     def test_predicts_in_eval_mode(self):                             # dropout off at the test origins
         calls, forward = [], nn.Dropout.forward
@@ -167,7 +167,7 @@ class FitTests(unittest.TestCase):
             return forward(module, x)
 
         with mock.patch.object(nn.Dropout, "forward", autospec=True, side_effect=record):
-            fit_one(spec(epochs=1), inputs(head=True))
+            fit_one(spec(), inputs(head=True))
         self.assertIn((False, False), calls)
         self.assertNotIn((False, True), calls)
 
@@ -176,15 +176,15 @@ class FitTests(unittest.TestCase):
         self.assertFalse({n for n in names if "valid" in n or "early" in n or "patience" in n})
 
     def test_cpi_only_equals_forecast_all_with_auxiliary_masked(self):   # #77, D-062, A-11
-        cpi_only = fit_one(spec("cpi_only", epochs=3), inputs(aux="none"))
-        masked = fit_one(spec("forecast_all", epochs=3), inputs(aux="masked"))
+        cpi_only = fit_one(spec("cpi_only"), inputs(aux="none"))
+        masked = fit_one(spec("forecast_all"), inputs(aux="masked"))
         self.assertEqual(cpi_only.losses, masked.losses)
         self.assertEqual([f.value for f in cpi_only.forecasts], [f.value for f in masked.forecasts])
         self.assertTrue(torch.equal(bits(cpi_only.h0), bits(masked.h0)))
 
     def test_forecast_all_with_auxiliary_labels(self):               # K > 1 path
-        labelled = fit_one(spec("forecast_all", epochs=3), inputs(aux="labelled"))
-        masked = fit_one(spec("forecast_all", epochs=3), inputs(aux="masked"))
+        labelled = fit_one(spec("forecast_all"), inputs(aux="labelled"))
+        masked = fit_one(spec("forecast_all"), inputs(aux="masked"))
         self.assertTrue(all(math.isfinite(f.value) for f in labelled.forecasts))
         self.assertNotEqual(labelled.losses, masked.losses)
 
@@ -202,17 +202,17 @@ class FitTests(unittest.TestCase):
 
     def test_linear_head_is_fresh_and_trained(self):                 # heads enter as factories, never instances
         data = inputs(head=True)
-        first, again = fit_one(spec(epochs=2), data), fit_one(spec(epochs=2), data)
+        first, again = fit_one(spec(), data), fit_one(spec(), data)
         self.assertEqual([f.value for f in first.forecasts], [f.value for f in again.forecasts])
-        bare = fit_one(spec(epochs=2), inputs())
+        bare = fit_one(spec(), inputs())
         self.assertNotEqual([f.value for f in first.forecasts], [f.value for f in bare.forecasts])
 
     def test_arm5_returns_no_graph_outputs(self):                    # D-061
-        result = fit_one(spec(arm="arm5", epochs=2), inputs(arm="arm5"))
+        result = fit_one(spec(arm="arm5"), inputs(arm="arm5"))
         self.assertEqual((result.attention, result.embeddings), ((), ()))
 
     def test_origin_step_outputs_own_their_memory(self):             # a slice view would keep all T steps alive
-        result = fit_one(spec(epochs=1), inputs())
+        result = fit_one(spec(), inputs())
         for tensor in (result.h0, *result.attention, *result.embeddings):
             self.assertEqual(tensor.untyped_storage().nbytes(), tensor.numel() * tensor.element_size())
 
@@ -232,11 +232,11 @@ class FitTests(unittest.TestCase):
             dataclasses.replace(data, train=full.train)
 
     def test_inputs_digest_covers_the_data(self):                    # the run identity names what was fitted
-        base = fit_one(spec(epochs=1), inputs()).inputs_digest
-        self.assertEqual(base, fit_one(spec(epochs=1, seed=1), inputs()).inputs_digest)
+        base = fit_one(spec(), inputs()).inputs_digest
+        self.assertEqual(base, fit_one(spec(seed=1), inputs()).inputs_digest)
         other_graph = (torch.tensor([[1, 2], [0, 0]]), torch.zeros(2, dtype=torch.int64))
         for variant in (inputs(head=True), inputs(edges=other_graph), inputs(aux="masked"), inputs(absent_until=3)):
-            self.assertNotEqual(fit_one(spec(epochs=1), variant).inputs_digest, base)
+            self.assertNotEqual(fit_one(spec(), variant).inputs_digest, base)
 
     @staticmethod
     def with_coefficients(data, weight, calls=None):                 # same features, a deterministic head start
@@ -250,14 +250,14 @@ class FitTests(unittest.TestCase):
 
     def test_digest_names_the_initial_head_coefficients(self):
         base = inputs(head=True)
-        half, again, quarter = (fit_one(spec(epochs=1), self.with_coefficients(base, w)).inputs_digest
+        half, again, quarter = (fit_one(spec(), self.with_coefficients(base, w)).inputs_digest
                                 for w in (0.5, 0.5, 0.25))
         self.assertEqual(half, again)
         self.assertNotEqual(half, quarter)
 
     def test_digest_is_of_the_weights_before_any_update(self):
         data = self.with_coefficients(inputs(head=True), 0.5)
-        result = fit_one(spec(epochs=2), data)
+        result = fit_one(spec(), data)
         self.assertEqual(result.inputs_digest, inputs_digest(data, initial_head_state=data.make_head().state_dict()))
 
     def test_digest_covers_every_state_field(self):
@@ -286,7 +286,7 @@ class FitTests(unittest.TestCase):
         data = self.with_coefficients(inputs(head=True), 0.5)
         template = data.make_head()
         before = [p.detach().clone() for p in template.parameters()]
-        first, second = fit_one(spec(epochs=2), data), fit_one(spec(epochs=2), data)
+        first, second = fit_one(spec(), data), fit_one(spec(), data)
         self.assertEqual(first.inputs_digest, second.inputs_digest)
         self.assertEqual([f.value for f in first.forecasts], [f.value for f in second.forecasts])
         self.assertTrue(all(torch.equal(a, b) for a, b in zip(before, data.make_head().parameters())))
@@ -300,10 +300,10 @@ class FitTests(unittest.TestCase):
         inputs_digest(data, initial_head_state=state)
         self.assertEqual(calls, [])
         self.assertTrue(torch.equal(rng, torch.get_rng_state()))
-        real = fit_one(spec(epochs=2), data)
+        real = fit_one(spec(), data)
         self.assertEqual(calls, [1])                                 # the factory runs once per fit
         with mock.patch("abacus_core.model.walkforward.inputs_digest", return_value="x"):
-            unhashed = fit_one(spec(epochs=2), data)
+            unhashed = fit_one(spec(), data)
         self.assertEqual([f.value for f in real.forecasts], [f.value for f in unhashed.forecasts])
 
     def test_digest_covers_exclusions_and_demands_head_state(self):
@@ -324,24 +324,24 @@ class FitTests(unittest.TestCase):
         torch.set_num_threads(2)
         try:
             with self.assertRaisesRegex(RuntimeError, "one torch thread"):
-                fit_one(spec(epochs=1), inputs())
+                fit_one(spec(), inputs())
         finally:
             torch.set_num_threads(1)
         for mode, warn_only in ((False, False), (True, True)):            # off, or on but only warning
             torch.use_deterministic_algorithms(mode, warn_only=warn_only)
             try:
                 with self.assertRaisesRegex(RuntimeError, "deterministic"):
-                    fit_one(spec(epochs=1), inputs())
+                    fit_one(spec(), inputs())
             finally:
                 torch.use_deterministic_algorithms(True)
 
     def test_spec_must_match_inputs(self):
         with self.assertRaises(ValueError):
-            fit_one(spec(fold_id=1, epochs=1), inputs(fold_id=0))
+            fit_one(spec(fold_id=1), inputs(fold_id=0))
         with self.assertRaises(ValueError):
-            fit_one(spec(h=6, epochs=1), inputs(h=1))
+            fit_one(spec(h=6), inputs(h=1))
         with self.assertRaises(ValueError):
-            fit_one(spec(arm="arm2", epochs=1), inputs(arm="arm1"))
+            fit_one(spec(arm="arm2"), inputs(arm="arm1"))
 
 
 class MembershipTests(unittest.TestCase):
@@ -367,7 +367,7 @@ class MembershipTests(unittest.TestCase):
         data = inputs(test=4, nan_cpi=(middle,), test_positions=kept, test_exclusions=(excluded(window, middle),))
         self.assertEqual(data.test.origin.tolist(), kept)
         self.assertEqual(data.test_exclusions, (excluded(window, middle),))
-        result = fit_one(spec(epochs=1), data)
+        result = fit_one(spec(), data)
         self.assertEqual([f.origin for f in result.forecasts], [window.month_ends[p] for p in kept])
         self.assertEqual([f.target_date for f in result.forecasts], [window.month_ends[p] + pd.offsets.MonthEnd(1) for p in kept])
         self.assertEqual(result.test_exclusions, data.test_exclusions)
@@ -439,7 +439,7 @@ class MembershipTests(unittest.TestCase):
 
         with mock.patch("abacus_core.model.walkforward.build_model", short), \
                 self.assertRaisesRegex(RuntimeError, "number of predictions"):
-            fit_one(spec(epochs=1), inputs())
+            fit_one(spec(), inputs())
 
     def test_structural_check_without_labels(self):                   # __post_init__ sees positions, not labels
         window = fold(h=1)
@@ -454,8 +454,7 @@ class MembershipTests(unittest.TestCase):
 
 class RunLoopTests(unittest.TestCase):
     def test_inputs_built_once_per_fold_and_results_in_order(self):
-        specs = enumerate_runs(horizons=(1, 6), fold_ids=range(2), arms=("arm1", "arm2"), seeds=(0, 1), lr=3e-3,
-                               hidden=4, epochs=1)
+        specs = enumerate_runs(horizons=(1, 6), fold_ids=range(2), arms=("arm1", "arm2"), seeds=(0, 1), lr=3e-3)
         calls, seen = [], []
 
         def inputs_for(key):                                         # a dict's __getitem__ also fits
@@ -469,7 +468,7 @@ class RunLoopTests(unittest.TestCase):
         self.assertTrue(all(len(r.forecasts) == 3 for r in results))
 
     def test_workers_match_serial_bit_for_bit(self):                 # PR-19.6 holds across processes
-        specs = enumerate_runs(horizons=(1,), fold_ids=range(2), seeds=(0, 1), hidden=4, epochs=2)
+        specs = enumerate_runs(horizons=(1,), fold_ids=range(2), seeds=(0, 1))
 
         def inputs_for(key):                                         # a closure: fork inherits it
             return inputs(key[0], key[1], arm=key[2])
@@ -533,7 +532,7 @@ class EnsembleTests(unittest.TestCase):
             ensemble([fake("cpi_only", 0, [0.1, 0.2, 0.3])] * 2)
 
     def test_seeds_fit_under_different_configurations_are_not_averaged(self):  # a tuned head or floor is a new model
-        for change in (dict(df_floor=15), dict(short_lag_count=6), dict(epochs=3)):
+        for change in (dict(df_floor=15), dict(short_lag_count=6), dict(epochs=40)):
             results = [fake("cpi_only", s, [0.1] * 3) for s in SEEDS[1:]]
             odd = fake("cpi_only", SEEDS[0], [0.1] * 3)
             odd.spec = spec("cpi_only", seed=SEEDS[0], **change)
@@ -626,19 +625,19 @@ class JointAdapterTests(unittest.TestCase):
     def test_a_non_joint_head_refuses_a_tuned_head_and_names_itself(self):  # a head exists, but not an AR one
         data = dataclasses.replace(self.joint().data, make_head=lambda: nn.Linear(1, 1))
         with self.assertRaisesRegex(ValueError, "Linear has no AR head"):
-            fit_one(spec(h=6, epochs=1, short_lag_count=6), data)
+            fit_one(spec(h=6, short_lag_count=6), data)
 
     def test_a_standalone_ar_head_is_checked_like_a_joint_one(self):   # build_fold_inputs takes any head
         data = dataclasses.replace(self.joint().data, make_head=lambda: ArHead(6, n_short_lags=6, sd_window=6))
         with self.assertRaisesRegex(ValueError, r"is not the inputs' head \(6, 6\)"):
-            fit_one(spec(h=6, epochs=1), data)
+            fit_one(spec(h=6), data)
         with self.assertRaisesRegex(ValueError, r"is not the inputs' head \(6, 6\)"):
-            fit_one(spec(h=6, epochs=1, short_lag_count=6), data)
+            fit_one(spec(h=6, short_lag_count=6), data)
 
     def test_an_ar_head_built_for_another_horizon_is_refused(self):  # same column count, different lags
         data = dataclasses.replace(self.joint().data, make_head=lambda: ArHead(3))
         with self.assertRaisesRegex(ValueError, "built for horizon 3, not 6"):
-            fit_one(spec(h=6, epochs=1), data)
+            fit_one(spec(h=6), data)
 
     def test_a_wrapped_ar_head_is_found_and_checked(self):            # any module holding an ArHead, at any depth
         class Wrapper(nn.Module):
@@ -647,10 +646,10 @@ class JointAdapterTests(unittest.TestCase):
                 self.inner = nn.ModuleList(heads)
         one = lambda: Wrapper(ArHead(6, n_short_lags=6, sd_window=6))
         with self.assertRaisesRegex(ValueError, r"is not the inputs' head \(6, 6\)"):
-            fit_one(spec(h=6, epochs=1), dataclasses.replace(self.joint().data, make_head=one))
+            fit_one(spec(h=6), dataclasses.replace(self.joint().data, make_head=one))
         two = lambda: Wrapper(ArHead(6), ArHead(6))
         with self.assertRaisesRegex(ValueError, "2 AR heads"):
-            fit_one(spec(h=6, epochs=1), dataclasses.replace(self.joint().data, make_head=two))
+            fit_one(spec(h=6), dataclasses.replace(self.joint().data, make_head=two))
 
     def test_df_floor_is_validated_and_hashed(self):                    # the floor is part of what the fit read
         data = self.joint().data
@@ -714,6 +713,44 @@ class JointAdapterTests(unittest.TestCase):
         self.assertTrue(torch.equal(data.head_test, expected.head_test))
         self.assertTrue(torch.equal(data.head_train, expected.head_train))
 
+    def test_fit_one_matches_the_tuning_fold_fit_bit_for_bit(self):
+        # One estimator, two entry points: 6a.EXE's fit_one and tuning's fold_fit.fit_one_fold read the
+        # same fold, seed and configuration, so rows, labels, masks, losses and forecasts must not differ.
+        case = self.joint()
+        data, parts = self.from_histories(case), case.parts
+        months = len(parts.fold.month_ends)
+        targets = torch.tensor(parts.labels)[:, None]
+        lookback = fold_fit.receptive_field(fold_fit.KERNEL_SIZE, fold_fit.dilations_for_horizon(parts.horizon))
+        features = case.panels[0].features
+        present = torch.stack([features[max(p - lookback + 1, 0): p + 1, :, OBSERVED].bool().any(0)
+                               for p in range(months)])
+        labels = tuple(float(v) for v in parts.labels)
+        fin = fold_fit.FoldInputs(
+            fold=parts.fold, horizon=parts.horizon, lag_months=1, panels=case.panels,
+            cpi_histories=parts.cpi_histories, component_histories=parts.component_histories,
+            labels=labels, scoring_labels=labels, label_known_at=(pd.Timestamp("1989-01-01"),) * months,
+            targets=targets, fit_mask=torch.isfinite(targets), node_present=present, target_nodes=(0,),
+            graph=fold_fit.FoldGraph(*EDGES, run_specs.DF_FLOOR))
+        for case_name in CASES:
+            for seed in (0, 3):
+                with self.subTest(case=case_name, seed=seed):
+                    run = spec(case_name, seed=seed, h=parts.horizon)
+                    ours = walkforward.fit_one(run, data)
+                    theirs = fold_fit.fit_one_fold(
+                        fin, head=fold_fit.HeadSpec(run.short_lag_count, run.volatility_window),
+                        neural=fold_fit.NeuralSpec(run.lr, run.hidden, run.dropout, run.epochs),
+                        lam=run.lam, seed=seed)
+                    self.assertEqual(data.train.origin.tolist(), list(theirs.train_positions))
+                    self.assertEqual(data.test.origin.tolist(), list(theirs.test_positions))
+                    self.assertTrue(np.array_equal(data.train.y[:, 0].numpy(), theirs.train_labels.astype(np.float32)))
+                    self.assertTrue(np.array_equal(data.train.y_mask.numpy(), theirs.train_mask))
+                    self.assertTrue(np.array_equal(data.test.y[:, 0].numpy(),
+                                                   np.nan_to_num(theirs.test_labels).astype(np.float32)))
+                    self.assertTrue(np.array_equal(data.test.y_mask[:, 0].numpy(), np.isfinite(theirs.test_labels)))
+                    self.assertEqual(ours.losses, theirs.losses)
+                    forecasts = np.array([f.value for f in ours.forecasts], dtype=np.float32)
+                    self.assertEqual(forecasts.tobytes(), theirs.test_predictions[:, 0].astype(np.float32).tobytes())
+
     def test_helper_labels_are_columns_of_a_two_dimensional_y(self):
         case = self.joint()
         data, labels = case.data, case.targets                       # labels: the 1-D table a batch is built from
@@ -725,7 +762,7 @@ class JointAdapterTests(unittest.TestCase):
 
     def test_headed_fits_cross_a_forked_worker_like_serial_ones(self):
         case = self.joint()
-        specs = [spec(c, seed=s, h=6, epochs=2) for c in CASES for s in SEEDS[:2]]
+        specs = [spec(c, seed=s, h=6) for c in CASES for s in SEEDS[:2]]
         serial = run_matrix(specs, lambda key: case.data)
         forked = run_matrix(specs, lambda key: case.data, workers=2)
         for a, b in zip(serial, forked):
@@ -764,7 +801,7 @@ class JointAdapterTests(unittest.TestCase):
         self.assertTrue(torch.equal(data.head_test, torch.from_numpy(
             np.hstack([case.rows.ar_matrix, case.rows.spread_matrix])).float()))
 
-    def train(self, case, epochs=2):
+    def train(self, case, epochs=SMALL["epochs"]):
         data = case.data
         torch.manual_seed(0)
         model, head = build_model(spec(h=6), data), data.make_head()
@@ -806,16 +843,16 @@ class JointAdapterTests(unittest.TestCase):
         self.assertTrue(all(torch.equal(a, b.detach()) for a, b in zip(pristine, again.parameters())))
         self.assertTrue(any(float(p.detach().abs().sum()) > 0 for p in again.parameters()))       # a fitted start, not zeros
         self.assertIsNot(fresh, again)
-        first = fit_one(spec(h=6, epochs=2), case.data)
-        second = fit_one(spec(h=6, epochs=2), case.data)
+        first = fit_one(spec(h=6), case.data)
+        second = fit_one(spec(h=6), case.data)
         self.assertEqual([f.value for f in first.forecasts], [f.value for f in second.forecasts])
         self.assertEqual(first.losses, second.losses)
 
     def test_fit_one_wires_the_head_groups(self):                    # a reference loop with the groups spelled out
         case = self.joint()
         data = case.data
-        result = fit_one(spec(h=6, epochs=2), data)
-        model, head, *_ = self.train(case, epochs=2)
+        result = fit_one(spec(h=6), data)
+        model, head, *_ = self.train(case)
         model.eval(), head.eval()
         with torch.no_grad():
             pred = model(data.test.x, *EDGES, head(data.head_test)).pred[:, 0]
@@ -829,7 +866,7 @@ class JointAdapterTests(unittest.TestCase):
         parts.cpi_histories[gap] = history.drop(history.index[-3])
         case = self.joint(parts=parts)
         self.assertEqual([e.position for e in case.data.test_exclusions], [gap])
-        result = fit_one(spec(h=6, epochs=1), case.data)
+        result = fit_one(spec(h=6), case.data)
         kept = [p for p in parts.fold.test_positions if p != gap]
         self.assertEqual([f.origin for f in result.forecasts], [parts.fold.month_ends[p] for p in kept])
         self.assertEqual([f.target_date for f in result.forecasts],
@@ -859,9 +896,9 @@ class JointAdapterTests(unittest.TestCase):
         self.assertEqual((report.rank, report.n_parameters, report.positions),
                          (len(case.design.names) + 1, len(case.design.names) + 1, case.design.positions))
         self.assertFalse(report.rank_deficient)
-        self.assertIs(fit_one(spec(h=6, epochs=1), case.data).head_report, report)
+        self.assertIs(fit_one(spec(h=6), case.data).head_report, report)
         self.assertIsNone(inputs().head_report)
-        self.assertIsNone(fit_one(spec(epochs=1), inputs()).head_report)
+        self.assertIsNone(fit_one(spec(), inputs()).head_report)
 
         def duplicate_spreads(design):
             rows = tuple(dataclasses.replace(r, spread_features=np.repeat(r.spread_features[:1], 2)) for r in design.rows)
@@ -875,7 +912,7 @@ class JointAdapterTests(unittest.TestCase):
         with mock.patch("abacus_core.model.walkforward.fit_fold_heads", wraps=decomp.fit_fold_heads) as spy:
             case = self.joint()
             case.data.make_head()
-            fit_one(spec(h=6, epochs=1), case.data)
+            fit_one(spec(h=6), case.data)
         self.assertEqual(spy.call_count, 1)
 
     def test_mismatched_test_rows_are_rejected(self):
@@ -905,12 +942,12 @@ class JointAdapterTests(unittest.TestCase):
             self.assertTrue(torch.equal(bits(a.h0), bits(b.h0)))
 
         def fit(**kw):
-            return fit_one(spec("forecast_all", h=6, epochs=3), self.joint(**kw).data)
+            return fit_one(spec("forecast_all", h=6), self.joint(**kw).data)
 
         present = fit(aux="labelled")
         same(fit(aux="labelled", absent_nodes=(1, 2, 3)), fit(aux="masked", absent_nodes=(1, 2, 3)))
         self.assertNotEqual(fit(aux="labelled", absent_nodes=(1, 2, 3)).losses, present.losses)
-        k1 = fit_one(spec("cpi_only", h=6, epochs=3), self.joint(absent_nodes=(1, 2, 3)).data)
+        k1 = fit_one(spec("cpi_only", h=6), self.joint(absent_nodes=(1, 2, 3)).data)
         same(fit(aux="labelled", absent_nodes=(1, 2, 3)), k1)           # nothing but CPI is left to fit
 
         def rewrite_node_2(targets):                                    # node 2 sits in column 2 of the target table
@@ -922,14 +959,14 @@ class JointAdapterTests(unittest.TestCase):
         self.assertNotEqual(one_absent.losses, present.losses)
 
     def test_labelled_auxiliaries_are_inert_under_cpi_only_and_masked_ones_equal_k1(self):
-        k1 = fit_one(spec("cpi_only", h=6, epochs=3), self.joint().data)
-        labelled = fit_one(spec("cpi_only", h=6, epochs=3), self.joint(aux="labelled").data)
-        masked = fit_one(spec("forecast_all", h=6, epochs=3), self.joint(aux="masked").data)
+        k1 = fit_one(spec("cpi_only", h=6), self.joint().data)
+        labelled = fit_one(spec("cpi_only", h=6), self.joint(aux="labelled").data)
+        masked = fit_one(spec("forecast_all", h=6), self.joint(aux="masked").data)
         for other in (labelled, masked):
             self.assertEqual(k1.losses, other.losses)
             self.assertEqual([f.value for f in k1.forecasts], [f.value for f in other.forecasts])
             self.assertTrue(torch.equal(bits(k1.h0), bits(other.h0)))
-        forecast_all = fit_one(spec("forecast_all", h=6, epochs=3), self.joint(aux="labelled").data)
+        forecast_all = fit_one(spec("forecast_all", h=6), self.joint(aux="labelled").data)
         self.assertNotEqual(forecast_all.losses, k1.losses)
         with self.assertRaises(ValueError):
             RunSpec(case="cpi_only", arm="arm1", horizon=6, fold_id=0, seed=0, lam=0.2, **SMALL)
