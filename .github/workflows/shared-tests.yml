@@ -7,13 +7,16 @@ name: Shared and notebook tests
 on:
   pull_request:
     branches: [main]
-    # ready_for_review re-runs the gate when a draft is marked ready.
-    types: [opened, synchronize, reopened, ready_for_review]
+    # ready_for_review re-runs the gate when a draft is marked ready; labeled
+    # re-runs it when run-heavy is added (gate-scope.sh).
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
   push:
     branches: [main]
   merge_group:
     types: [checks_requested]
   # Nightly run of both tiers on main, including tests/heavy (see gate-scope.sh).
+  # A pull request runs tests/heavy only with the run-heavy label; a failed
+  # nightly run opens an issue (last step).
   schedule:
     - cron: "17 7 * * *"
   workflow_dispatch:
@@ -33,6 +36,9 @@ jobs:
     name: abacus-shared-tests
     runs-on: ubuntu-24.04
     timeout-minutes: 360
+    permissions:
+      contents: read
+      issues: write   # only the nightly-failure step below uses it
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,6 +51,7 @@ jobs:
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PUSH_BEFORE: ${{ github.event.before }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: bash ./.github/scripts/gate-scope.sh >> "$GITHUB_OUTPUT"
       - name: Pre-push gate against real git (runner host; the image has no git)
         if: steps.scope.outputs.run == 'true'
@@ -75,8 +82,9 @@ jobs:
           docker run --rm -v "$PWD":/work -w /work abacus
           python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling
       - name: Heavy suite (full notebook execution, 1,000-seed sweeps)
-        # Over an hour. Runs when a pull request changes one of its inputs,
-        # nightly, and in the merge queue; gate-scope.sh decides.
+        # Over two hours on this runner. Runs nightly, on a manual dispatch, in
+        # the merge queue, and on a pull request labelled run-heavy that changes
+        # one of its inputs; gate-scope.sh decides.
         if: steps.scope.outputs.run == 'true' && steps.scope.outputs.heavy == 'true'
         run: >-
           docker run --rm -v "$PWD":/work -w /work abacus
@@ -91,3 +99,19 @@ jobs:
         with:
           name: resolved-test-environment
           path: ci-environment.txt
+      - name: Open an issue when the nightly run fails
+        # Nobody watches a scheduled run, so a red nightly must leave a trace. One
+        # open issue collects every failure: later nights comment on it.
+        if: failure() && github.event_name == 'schedule'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Nightly abacus-shared-tests failed on main"
+          open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
+          if [ -n "$open" ]; then
+            gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "Failed again on $GITHUB_SHA: $RUN_URL"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" \
+              --body "The nightly run, which includes tests/heavy, failed on $GITHUB_SHA: $RUN_URL"
+          fi

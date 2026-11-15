@@ -61,11 +61,12 @@ Read this before making changes.
     `python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling`,
     followed by mypy for the shared package and required-suite runner even if
     a suite fails.
-    When a pull request changes the notebook or anything it reads, the same
-    job also runs the heavy tier, `tests/heavy` (one full notebook execution
-    and the 1,000-seed Granger sweeps, over an hour); that tier also runs
-    nightly on `main`. Do not add a test that executes the whole notebook or
-    sweeps many seeds to the three fast suites.
+    The heavy tier, `tests/heavy` (one full notebook execution and the
+    1,000-seed Granger sweeps, over two hours on CI), runs nightly on `main`,
+    not on pull requests. Add the `run-heavy` label to a pull request that
+    changes the notebook or anything it reads to run it there too; a failed
+    nightly run opens an issue. Do not add a test that executes the whole
+    notebook or sweeps many seeds to the three fast suites.
   - **`abacus-csv-quality`** deliberately runs *outside* the project image,
     in a minimal `python -I` environment provisioned from
     `ci/requirements-csv-quality.lock` with `--require-hashes
