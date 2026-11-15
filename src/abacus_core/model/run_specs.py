@@ -135,6 +135,14 @@ def _blocks(folds: Sequence[FoldWindow]) -> list[tuple[int, pd.DatetimeIndex]]:
             for f in sorted(folds, key=lambda f: f.fold_id)]
 
 
+def forecasts_test_period(fold: FoldWindow) -> bool:
+    """True when the last forecast month of ``fold`` falls on or after 2010-01 (PR-3.9's test block).
+
+    A fold that straddles the boundary counts as test, so a gate built on this fails closed.
+    """
+    return fold.month_ends[max(fold.test_positions)] >= _TEST_START
+
+
 def test_fold_ids(folds: Sequence[FoldWindow]) -> tuple[int, ...]:
     """Original ids of the folds whose whole forecast block lies in 2010-01..2025-12 (PR-3.9)."""
     out = []

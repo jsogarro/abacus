@@ -23,6 +23,7 @@ import math
 import multiprocessing
 import os
 import pickle
+import re
 import sys
 import threading
 import time
@@ -59,7 +60,7 @@ from abacus_core.model.loss import TargetScale, fit_target_scale, label_mask, su
 from abacus_core.model.rgat import RGATStack
 from abacus_core.model.run_specs import (
     ARMS as ARMS, CASES as CASES, DF_FLOOR, DF_FLOORS, LAMBDA as LAMBDA, RunSpec as RunSpec,
-    budget_hours as budget_hours, enumerate_runs as enumerate_runs,
+    budget_hours as budget_hours, enumerate_runs as enumerate_runs, forecasts_test_period,
 )
 from abacus_core.model.tcn import DILATIONS_BY_HORIZON, KERNEL_SIZE, CausalTCN, receptive_field
 from abacus_core.model.tensors import FEATURE_NAMES, PanelTensor
@@ -452,7 +453,7 @@ def _on(sample: Sample, device: torch.device) -> Sample:
     return Sample(*(t.to(device) for t in sample))
 
 
-def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu") -> FitResult:
+def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu", freeze_digest: str | None = None) -> FitResult:
     """Fit one fresh model on the fold's training block, then forecast its test origins.
 
     The model and head are built on the CPU so every device starts from the same initial weights,
@@ -461,13 +462,19 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu") -> FitRes
     parameters really sit on the GPU, and records the peak allocation, which must be positive.
     ``wall_seconds`` starts after CUDA's context is created (``reset_peak_memory_stats`` triggers it), so
     it excludes that one-off cost but includes a worker's first-fit cuBLAS and cuDNN load; a k-sweep should read
-    the median fit time, not the mean.
+    the median fit time, not the mean. A fold that forecasts 2010-01 or later fits only with the ``freeze_digest`` of
+    a verified freeze (PR-3.12); ``tuning.oos.run_frozen_matrix`` passes it, and ``None`` refuses rather than skips.
     """
     check_device(device)
     if (spec.horizon, spec.fold_id, spec.arm) != (inputs.horizon, inputs.fold.fold_id, inputs.arm):
         raise ValueError("the spec's horizon, fold and arm do not match the inputs")
     if spec.df_floor != inputs.df_floor:
         raise ValueError(f"the spec's df floor {spec.df_floor} is not the floor {inputs.df_floor} the graph was screened at")
+    if forecasts_test_period(inputs.fold):
+        if freeze_digest is None:
+            raise ValueError("a test-period fold fits only from a verified freeze (PR-3.12); use tuning.oos.run_frozen_matrix")
+        if not (isinstance(freeze_digest, str) and re.fullmatch(r"[0-9a-f]{64}", freeze_digest)):
+            raise ValueError(f"freeze_digest must be a lowercase SHA-256 hex digest, got {freeze_digest!r}")
     if torch.get_num_threads() != 1:
         raise RuntimeError("fit_one needs one torch thread; the thread count changes the forecasts (PR-19.6)")
     if not torch.are_deterministic_algorithms_enabled() or torch.is_deterministic_algorithms_warn_only_enabled():
@@ -799,9 +806,9 @@ def _run_key(spec: RunSpec) -> RunKey:
     return spec.horizon, spec.fold_id, spec.arm
 
 
-def _fit_group_spawned(work: tuple[list[RunSpec], FoldInputs, str]) -> list[FitResult]:
-    group, inputs, device = work
-    return [fit_one(spec, inputs, device=device) for spec in group]
+def _fit_group_spawned(work: tuple[list[RunSpec], FoldInputs, str, str | None]) -> list[FitResult]:
+    group, inputs, device, freeze_digest = work
+    return [fit_one(spec, inputs, device=device, freeze_digest=freeze_digest) for spec in group]
 
 
 def run_matrix(
@@ -811,6 +818,7 @@ def run_matrix(
     on_result: Callable[[FitResult], None] | None = None,
     workers: int = 1,
     device: str = "cpu",
+    freeze_digest: str | None = None,
     group_timeout: float | None = GROUP_TIMEOUT_SECONDS,
     _start_method: str | None = None,
 ) -> tuple[FitResult, ...]:
@@ -821,7 +829,7 @@ def run_matrix(
     one group per task; every fit is seeded and single-threaded, so the results are
     bit-identical to ``workers=1`` and come back in spec order. ``on_result``
     sees each result in spec order as it lands, which is where persistence (6a.2.5) hooks in.
-    ``device`` is passed to every fit; see ``fit_one``. CPU workers are forked (``map_forked``), and
+    ``device`` and ``freeze_digest`` are passed to every fit; see ``fit_one``. CPU workers are forked (``map_forked``), and
     ``inputs_for`` runs in them. CUDA workers are spawned (D-083): ``inputs_for`` stays in the parent,
     which builds each group's inputs as the workers take them and prints the total time it spent
     there. A spawned group that runs longer than ``group_timeout`` seconds (default ``GROUP_TIMEOUT_SECONDS``,
@@ -836,18 +844,18 @@ def run_matrix(
 
     def fit_group(group: list[RunSpec]) -> list[FitResult]:
         inputs = inputs_for(_run_key(group[0]))
-        return [fit_one(spec, inputs, device=device) for spec in group]
+        return [fit_one(spec, inputs, device=device, freeze_digest=freeze_digest) for spec in group]
 
     building = [0.0]
 
-    def work() -> Iterator[tuple[list[RunSpec], FoldInputs, str]]:
+    def work() -> Iterator[tuple[list[RunSpec], FoldInputs, str, str | None]]:
         for group in groups:
             started = time.perf_counter()
             inputs = inputs_for(_run_key(group[0]))
             building[0] += time.perf_counter() - started
-            yield group, inputs, device
+            yield group, inputs, device, freeze_digest
 
-    def name(work_item: tuple[list[RunSpec], FoldInputs, str]) -> str:
+    def name(work_item: tuple[list[RunSpec], FoldInputs, str, str | None]) -> str:
         spec = work_item[0][0]
         return f"horizon {spec.horizon} fold {spec.fold_id} arm {spec.arm}"
 

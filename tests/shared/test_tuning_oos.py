@@ -71,7 +71,8 @@ class FrozenSettingsTests(unittest.TestCase):
                  for s in (0, 4) for a in ("arm1", "arm3")]
         result, run = self.run_specs(specs, record, workers=3, device="cuda")
         self.assertEqual(result, ("fitted",))
-        run.assert_called_once_with(specs, "inputs_for", on_result=None, workers=3, device="cuda")
+        run.assert_called_once_with(specs, "inputs_for", on_result=None, workers=3, device="cuda",
+                                    freeze_digest=record.freeze_digest)
         gate.assert_called_once_with(record, "expected")
 
     def test_reads_every_setting_from_the_freeze_not_the_defaults(self, gate):

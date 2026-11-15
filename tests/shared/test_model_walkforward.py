@@ -68,9 +68,9 @@ def fold(h=1, fold_id=0, train=24, test=3, purge=None):
 
 
 def inputs(h=1, fold_id=0, *, aux="none", head=False, absent_until=0, arm="arm1", purge=None, edges=EDGES,
-           test=3, nan_cpi=(), **membership):
+           train=24, test=3, nan_cpi=(), **membership):
     """A 4-node synthetic fold. ``aux``: none (K = 1), masked (K = 4, no auxiliary label), labelled (K = 4)."""
-    window = fold(h, fold_id, test=test, purge=purge)
+    window = fold(h, fold_id, train=train, test=test, purge=purge)
     months = len(window.month_ends)
     gen = torch.Generator().manual_seed(100 + fold_id)
     features = torch.randn(months, len(NODES), len(FEATURE_NAMES), generator=gen)
@@ -198,6 +198,21 @@ class FitTests(unittest.TestCase):
         self.assertEqual(k1.losses, labelled.losses)
         self.assertEqual([f.value for f in k1.forecasts], [f.value for f in labelled.forecasts])
         self.assertTrue(torch.equal(bits(k1.h0), bits(labelled.h0)))
+
+    def test_fit_one_refuses_a_test_period_fold_without_a_freeze_digest(self):   # PR-3.12: the gate sits under run_matrix
+        test_inputs = inputs(train=124)                              # the forecast block starts in 2010, a test fold (PR-3.9)
+        self.assertGreaterEqual(test_inputs.fold.month_ends[test_inputs.fold.test_positions[0]], run_specs._TEST_START)
+        s = spec()
+        with self.assertRaisesRegex(ValueError, "freeze"):
+            fit_one(s, test_inputs)
+        with self.assertRaisesRegex(ValueError, "freeze"):
+            run_matrix([s], lambda key: test_inputs)
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            fit_one(s, test_inputs, freeze_digest="not-a-digest")
+        result = fit_one(s, test_inputs, freeze_digest="0" * 64)
+        self.assertTrue(np.isfinite(result.losses).all())
+        self.assertTrue(np.isfinite(run_matrix([s], lambda key: test_inputs, freeze_digest="0" * 64)[0].losses).all())
+        self.assertTrue(np.isfinite(fit_one(s, inputs()).losses).all())   # a pre-2010 fold fits with no digest
 
     def test_target_scale_skips_absent_nodes(self):                  # D-052: a label counts only if its node is present
         data = inputs(aux="labelled", absent_until=12)

@@ -2445,6 +2445,8 @@ machine. It imports `tcn`, `training`, `ar_skip`, `seeding`, `timing` and
 - `budget_hours(n_fits, seconds_per_fit) -> float`: `n_fits * seconds_per_fit
   / 3600`, the arithmetic of PR-18.2's ledger. It is a conversion of a
   caller-supplied rate; the module holds no measured per-fit time.
+- `forecasts_test_period(fold) -> bool`: true when the fold's last forecast month is on or after 2010-01
+  (PR-3.9), so a fold that straddles the boundary counts as test. `fit_one` uses it.
 - `test_fold_ids(folds) -> tuple[int, ...]`: the original `fold_id`s of the
   `FoldWindow`s whose whole forecast block lies in 2010-01 to 2025-12 (PR-3.9).
   Blocks that end before 2010-01 are skipped. It raises `ValueError` for a
@@ -2821,7 +2823,7 @@ either is missing or when determinism is set to `warn_only`.
   the `test_exclusions` (declared test origins
   with no forecast) and the `head_report` copied from the inputs (not part of
   the digest).
-- `fit_one(spec, inputs, *, device="cpu") -> FitResult`: seeds Python,
+- `fit_one(spec, inputs, *, device="cpu", freeze_digest=None) -> FitResult`: seeds Python,
   NumPy and torch with the spec's seed, builds a fresh model and head on the
   CPU, moves them and per-fit copies of the samples, graph, head features and
   target scale to `device` (`inputs` stay on the CPU), trains
@@ -2832,19 +2834,22 @@ either is missing or when determinism is set to `warn_only`.
   the inputs', when the `ArHead` found anywhere inside the inputs' head (alone,
   in a joint head, or in any wrapper) was built for another horizon or has a
   short-lag count or volatility window other than the spec's, when the head holds more than one `ArHead`, when the
-  spec asks for a non-default head and the inputs' head holds none, or when `device` is not in `DEVICES`. `h0`, attention and embeddings come
+  spec asks for a non-default head and the inputs' head holds none, or when `device` is not in `DEVICES`. It also raises `ValueError` when the fold
+  forecasts 2010-01 or later and `freeze_digest` is not a lowercase SHA-256 hex digest (`None`
+  included): a test-period fit needs a verified freeze (PR-3.12, D-087), and
+  `tuning.oos.run_frozen_matrix` passes the record's digest. `h0`, attention and embeddings come
   back as CPU copies. A `cuda` fit first calls `require_cuda_ready`, checks
   that the model and head parameters are on the GPU, synchronises before it
   stops the clock and raises `RuntimeError` unless the peak allocation
   (`max_memory_allocated`) is positive (D-080).
 - `run_matrix(specs, inputs_for, *, on_result=None, workers=1, device="cpu",
-  group_timeout=GROUP_TIMEOUT_SECONDS) ->
+  freeze_digest=None, group_timeout=GROUP_TIMEOUT_SECONDS) ->
   tuple[FitResult, ...]`: fits every spec in order, calling
   `inputs_for((horizon, fold_id, arm))` once per consecutive run of that key
   and `on_result` after each fit. Each such group is fitted on one inputs
   object, so both cases of an H2 pair read the same inputs. `workers > 1`
   fits the groups in worker processes; the results are bit-identical to
-  `workers=1` and arrive in spec order. `device` goes to every `fit_one`. On
+  `workers=1` and arrive in spec order. `device` and `freeze_digest` go to every `fit_one`. On
   the CPU the workers are forked through `map_forked` and `inputs_for` runs in
   them. On CUDA they are spawned (D-083): `inputs_for` stays in the parent
   (so it may be a closure), which builds each group's `FoldInputs` as the
@@ -3231,7 +3236,7 @@ from another (spec 2.5).
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (26),
 `test_model_ar_skip.py` (81), `test_model_decomposition.py` (108),
-`test_model_aux_labels.py` (34), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (80),
+`test_model_aux_labels.py` (34), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (81),
 `test_model_device.py` (56), `test_model_graph_parallel.py` (52),
 `test_model_artefacts.py` (55) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
