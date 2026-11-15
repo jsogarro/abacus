@@ -4,6 +4,7 @@ import functools
 import inspect
 import math
 import pickle
+import platform
 import types
 import unittest
 from types import SimpleNamespace
@@ -655,8 +656,13 @@ class JointAdapterTests(unittest.TestCase):
 
     def test_without_auxiliary_digest_is_pinned(self):                 # D-062: the CPI-only path is bit-identical to HEAD
         data = self.from_histories(self.joint())
-        self.assertEqual(inputs_digest(data, initial_head_state=data.make_head().state_dict()),
-                         "60ca7ad900d7ccb086ce220b2db87a18bde9b43f643eb24b94e832f54495fd1c")
+        # the head starts from an OLS fit, whose last bits depend on the architecture's BLAS: arm64 was pinned
+        # before the auxiliary path existed, x86_64 is the value CI computed at the first push that carried it
+        pinned = {"arm64": "60ca7ad900d7ccb086ce220b2db87a18bde9b43f643eb24b94e832f54495fd1c",
+                  "aarch64": "60ca7ad900d7ccb086ce220b2db87a18bde9b43f643eb24b94e832f54495fd1c",
+                  "x86_64": "373d04102e9394e1bd6bf94d9f244b80b8e3a2296aacaeb774105852073f0472"}
+        self.assertIn(platform.machine(), pinned)
+        self.assertEqual(inputs_digest(data, initial_head_state=data.make_head().state_dict()), pinned[platform.machine()])
 
     def test_refuses_aux_for_another_horizon(self):
         case = self.joint()

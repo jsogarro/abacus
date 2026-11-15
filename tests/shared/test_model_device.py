@@ -8,6 +8,7 @@ import dataclasses
 import json
 import os
 import pickle
+import platform
 import subprocess
 import sys
 import tempfile
@@ -726,18 +727,24 @@ class OneDevicePathTests(unittest.TestCase):
             with self.subTest(device=device), self.assertRaisesRegex(ValueError, "device must be one of"):
                 fit_one_fold(data, **kwargs, device=device)
 
+    def test_fit_one_fold_cpu_default_is_the_explicit_cpu_fit(self):
+        from abacus_core.model.fold_fit import fit_one_fold
+        data, kwargs = self.fold_args()
+        result, explicit = fit_one_fold(data, **kwargs), fit_one_fold(data, **kwargs, device="cpu")
+        self.assertEqual(result.test_predictions.tobytes(), explicit.test_predictions.tobytes())
+        self.assertEqual(list(result.losses), list(explicit.losses))
+
+    @unittest.skipUnless(platform.machine() in ("arm64", "aarch64"), "pinned on arm64; BLAS rounding differs by architecture")
     def test_fit_one_fold_cpu_default_unchanged(self):
         import hashlib
         from abacus_core.model.fold_fit import fit_one_fold
         data, kwargs = self.fold_args()
         result = fit_one_fold(data, **kwargs)
-        # pinned from the code before the device path was shared
+        # pinned on arm64 from the code before the device path was shared
         self.assertEqual([float(v).hex() for v in result.test_predictions[:3, 0]],
                          ["0x1.8cf5f80000000p+0", "0x1.1844560000000p+1", "0x1.24a40e0000000p+2"])
         self.assertEqual([float(v).hex() for v in result.losses[-2:]], ["0x1.0c10fe0000000p-1", "0x1.0c11560000000p-1"])
         self.assertEqual(hashlib.sha256(result.test_predictions.tobytes()).hexdigest()[:16], "eae84778cf60946b")
-        explicit = fit_one_fold(data, **kwargs, device="cpu")
-        self.assertEqual(result.test_predictions.tobytes(), explicit.test_predictions.tobytes())
 
     def test_both_entry_points_use_one_device_path(self):
         from abacus_core.model import device as device_path
