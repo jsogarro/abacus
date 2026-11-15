@@ -2794,6 +2794,118 @@ either is missing or when determinism is set to `warn_only`.
   averaged with another configuration. It returns
   forecasts, not errors; scoring is 6b's.
 
+### model/artefacts.py — Task 6a.2.5
+
+Per-fit artefacts for interpretability (7.2) and run identity (Invariant 7),
+one directory per fit. Every file is written atomically and fsynced, the
+directory is fsynced after the payload renames and again after the
+manifest, and the manifest goes last: a directory without one is an
+unfinished fit and is rewritten, a directory with one is never overwritten. Nothing is written
+outside the caller's root.
+
+- `MANIFEST = "manifest.json"`, `FORECASTS = "forecasts.json"`,
+  `OUTPUTS = "outputs.npz"`: the three files in a fit's directory.
+- `artefact_dir(root, spec) -> Path`:
+  `root/<case>/<arm>/hNN/foldNNN/seedN`.
+- `prereg_digest(project_root) -> str`: the SHA-256 of
+  `docs/preregistration.md` as checked out, the `prereg_hash` the notebook
+  passes to `write_fit`. `ExperimentRun` refuses any other digest while
+  `FROZEN_PREREG_HASH` is set, so a fit written off the frozen
+  pre-registration raises before anything is written.
+- `PersistedFit(manifest, record, arrays)`: the `ExperimentRun`, the parsed
+  `forecasts.json` and the arrays of `outputs.npz`.
+- `write_fit(result, root, *, code_commit, prereg_hash, freeze_digest,
+  run_id=None) -> Path`: writes `outputs.npz` (`h0`, `edge_index`, `edge_type`, and
+  `attention_0`, `attention_1`, `embedding_1`, `embedding_2` at the origin
+  step, none of the last four under Arm 5), `forecasts.json` (origin, target
+  date and value per retained test origin, `exclusions` (the fit's declared
+  test exclusions, each with `position`, `month`, `reason` and `detail`; a
+  forecast is never written for one), losses, node order, wall seconds,
+  `graph_outputs` as `"origin_step"` or `"none"`, and an `identity` of case,
+  arm, horizon, fold, seed, `inputs_digest` and `freeze_digest`), then the
+  `run_manifest.write_manifest` document. Its `config_hash` is
+  `config_digest` over the spec's hyperparameters (epochs included) plus
+  case, arm, horizon, fold, the fit's `inputs_digest` and `freeze_digest`, so the identity
+  changes with the spec, the data, graph or head the fit read, or the tuning
+  freeze it ran under. `freeze_digest` is required and keyword-only: a fit
+  outside any freeze passes `None`, written as `null`. The
+  payload files carry no hash of their own; the manifest's tamper check
+  covers the manifest. It raises `FileExistsError` when the directory
+  already holds a manifest. It raises `ValueError`, before
+  writing anything, for a test exclusion whose reason or detail is not a string, or a
+  `freeze_digest` that is neither `None` nor a lowercase SHA-256 hex digest.
+- `read_fit(path, *, freeze_digest) -> PersistedFit`: reads one directory; `read_manifest`
+  verifies the manifest's document and identity hashes, and `read_fit`
+  recomputes `config_hash` from the hyperparameters and `forecasts.json`'s
+  identity and checks that identity against the directory path and the
+  manifest's arm and seed (the path is resolved first, so a relative or
+  linked path works), raising `ValueError` on a missing identity or any
+  mismatch, so a fit
+  copied into another fit's slot is refused. `freeze_digest` is required and
+  keyword-only: the caller names the freeze it expects (`None` outside any),
+  and a fit whose stored freeze differs raises `ValueError`. A `forecasts.json` without
+  `exclusions` reads as an empty list; a present field is checked for shape
+  (a list of entries with exactly `position`, `month`, `reason` and `detail`,
+  ascending unique integer positions, a string reason, a month written `YYYY-MM` that
+  holds no forecast origin) and a malformed one raises `ValueError`. The
+  position-to-month correspondence needs the fold and is not checked. Arrays load without pickle.
+- `iter_fits(root, *, case=None, arm=None, horizon=None, fold_id=None)`:
+  finished fit directories, filtered, in (case, arm, horizon, fold, seed)
+  order with numbers compared as numbers. A directory is a fit only when its
+  last three components are `h`, `fold` and `seed` each followed by ASCII
+  digits alone; any other is ignored.
+
+The scored panel is the run-level record 6b scores, one directory
+`root/panels/<name>/` holding `panel.csv`, `mase_reference.csv` and
+`panel_manifest.json`, written the same way (atomic, fsynced, manifest last).
+
+- `PANEL_COLUMNS = ("model_id", "case", "arm", "config_id", "fold_id", "h",
+  "origin", "target_value", "forecast", "scored")`, `MASE_REFERENCE_COLUMNS =
+  ("fold_id", "h", "scale")`, `PANEL_PERIODS = ("smoke", "validation",
+  "test")`, and the file names `PANEL`, `MASE_REFERENCE`, `PANEL_MANIFEST`.
+  The panel's columns include the benchmark frame's (`fold_id`, `h`,
+  `origin`, `target_value`, `forecast`), so a benchmark frame becomes a panel
+  by adding the model, case, arm, configuration and mask.
+- `StoredPanel(panel, mase_reference, manifest)`: what `read_panel` returns.
+- `panel_from_ensemble(forecasts, target_frames, *, model_id, config_id) ->
+  pd.DataFrame`: one row per `EnsembleForecast`, its target looked up in
+  `target_frames[h]` by origin and its forecast the ensemble mean; `scored` is
+  true when both are finite. An origin the target frame lacks, or a target
+  frame that repeats an origin, raises `ValueError`.
+- `panel_from_benchmark(frame, *, model_id, case, arm, config_id) ->
+  pd.DataFrame`: panel rows for one benchmark's `(fold_id, h, origin,
+  target_value, forecast)` frame, the 6a.2.4 harness shape; other columns are
+  dropped and `scored` is true when the target and forecast are both finite.
+  A missing column, or a frame that repeats a (fold, h, origin) once origins
+  are parsed as dates, raises `ValueError`.
+- `write_panel(panel, mase_reference, root, *, name, period, code_commit,
+  freeze_digest) -> Path`: checks everything before writing, raising
+  `ValueError` for columns other than exactly the declared ones, a non-boolean
+  `scored`, a `fold_id` or `h` that is not an integer column in
+  `0..2**31-1` (no cast truncates 0.9 to 0 or wraps a uint64), a model,
+  case, arm or configuration that is not a token of letters, digits, `_`,
+  `.`, `:` or `-`, an origin that is not a timezone-naive date with no time of
+  day, a repeated (model, case, arm, fold, h, origin) key, two targets for
+  one (h, origin), a scored row whose target or forecast is not finite, a
+  scored (fold, h) without exactly one finite positive MASE scale, a name that
+  is not up to 100 lowercase letters, digits, `_` or `-`, a period outside
+  `PANEL_PERIODS`, a malformed `freeze_digest` or `code_commit`, and a test
+  period with no freeze. It raises `FileExistsError` when the directory
+  already holds a manifest. Rows are written sorted by the key, origins as
+  ISO dates and floats with `%.17g`; the manifest records the period, commit,
+  freeze, row count and SHA-256 digests of the panel, the scoring mask (key
+  plus `scored`), the unique (h, origin, target) rows and the MASE reference,
+  each over that canonical form.
+- `read_panel(path, *, freeze_digest) -> StoredPanel`: `freeze_digest` is
+  required and keyword-only, and a panel from another freeze raises
+  `ValueError`. It reads the CSVs back exactly (`float_precision=
+  "round_trip"`), reruns `write_panel`'s checks on the files and on the
+  manifest's period, commit and freeze, requires each CSV to be byte for
+  byte the canonical form, and recomputes every digest, raising
+  `ValueError` on any mismatch. The digests detect a changed or damaged file;
+  they are not a signature, so they do not stop a deliberate rewrite of the
+  files together with the manifest.
+
 ### model/aux_labels.py — Task 6a.1.1
 
 The approved auxiliary labels and their fit masks (spec D.1). For a non-CPI
@@ -2928,8 +3040,8 @@ from another (spec 2.5).
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (26),
 `test_model_ar_skip.py` (81), `test_model_decomposition.py` (108),
-`test_model_aux_labels.py` (27), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (78) and
-`test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_aux_labels.py` (27), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (78),
+`test_model_artefacts.py` (54) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
