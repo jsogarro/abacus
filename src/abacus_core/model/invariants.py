@@ -98,14 +98,16 @@ def assert_no_future_dependence(module: nn.Module, x: Tensor, *, seed: int = 0) 
 
     This is a test, not a proof. It can only reject a leak that shows under
     one of the states, scales and positions it tries. It runs on copies and
-    restores the CPU generator and every CUDA generator, so the caller's
-    module and random stream are left as they were; other accelerator
-    backends expose no generator state to save.
+    restores the CPU generator and, once CUDA is initialised, every CUDA generator, so the caller's
+    module and CPU random stream are left as they were. Before CUDA is initialised it saves nothing for CUDA
+    (asking ``is_available`` would initialise it in a parent that must stay fork-safe), so the seed the
+    check queues for CUDA's first use is not undone; a caller that needs a CUDA stream seeds it itself, as
+    ``fit_one`` does. Other accelerator backends expose no generator state to save.
     """
     if x.dim() < 2 or x.shape[1] < 2:
         raise ValueError("x needs a time axis of length at least 2 on axis 1")
     rng_state = torch.get_rng_state()
-    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None
+    cuda_states = torch.cuda.get_rng_state_all() if torch.cuda.is_initialized() else None  # type: ignore[no-untyped-call]  # torch ships it untyped
     try:
         with torch.no_grad():
             noise = torch.Generator().manual_seed(seed)

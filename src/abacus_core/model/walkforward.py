@@ -15,16 +15,25 @@ origin; this module fits the real model per fold.
 from __future__ import annotations
 
 import copy
+import functools
 import gc
 import hashlib
+import importlib
 import itertools
 import math
 import multiprocessing
+import os
 import pickle
+import subprocess
+import sys
+import threading
 import time
-from collections import defaultdict
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from concurrent.futures import ProcessPoolExecutor
+import traceback
+from collections import defaultdict, deque
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures import Future, ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, replace
 from typing import NamedTuple, TypeVar, cast
 
@@ -58,6 +67,117 @@ from abacus_core.timing import FoldWindow
 
 ZERO_GRAPH_ARM = "arm5"             # A-2: Arm 5 zeroes h² for every node
 MODEL_ID = "stgnn"
+DEVICES = ("cpu", "cuda")
+CUBLAS_CONFIGS = (":4096:8", ":16:8")   # the two workspace settings cuBLAS documents as deterministic
+
+
+def check_device(device: str) -> None:
+    if device not in DEVICES:
+        raise ValueError(f"device must be one of {DEVICES}, not {device!r}")
+
+
+def _driver_version() -> str | None:
+    """The NVIDIA driver version from NVML, else from ``nvidia-smi``, else None (neither could be read)."""
+    try:
+        nvml = importlib.import_module("pynvml")
+        nvml.nvmlInit()
+        try:
+            version = nvml.nvmlSystemGetDriverVersion()
+        finally:
+            nvml.nvmlShutdown()
+        return version.decode() if isinstance(version, bytes) else str(version)
+    except Exception:   # best effort: fall through to nvidia-smi, then to None, and the fit goes on
+        pass
+    try:
+        done = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
+                              capture_output=True, text=True, check=True, timeout=30)
+        return done.stdout.strip().splitlines()[0].strip() or None
+    except Exception:
+        return None
+
+
+def device_class(device: str) -> dict[str, str | None]:
+    """What a fit ran on: recorded with every fit, outside any hash, so a root mixing hardware shows (D-080).
+
+    A ``cuda`` class initialises CUDA in the calling process, so a fit calls it in its own worker.
+    """
+    check_device(device)
+    if device == "cpu":
+        return {"device": "cpu", "torch": torch.__version__}
+    return {"device": "cuda", "gpu_name": torch.cuda.get_device_name(0), "cuda": torch.version.cuda,
+            "torch": torch.__version__, "driver": _driver_version()}
+
+
+def require_cuda_ready() -> None:
+    """Refuse a CUDA fit unless a GPU is visible and the process is set up for bit-identical refits (PR-19.6)."""
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA is not available; run on device='cpu' or on a GPU box")
+    if os.environ.get("CUBLAS_WORKSPACE_CONFIG") not in CUBLAS_CONFIGS:
+        raise RuntimeError(f"CUBLAS_WORKSPACE_CONFIG must be one of {CUBLAS_CONFIGS}; cuBLAS is otherwise non-deterministic")
+    if torch.backends.cuda.matmul.allow_tf32 or torch.backends.cudnn.allow_tf32:
+        raise RuntimeError("TF32 must be off for matmul and cuDNN; it changes the forecasts")
+    if torch.backends.cudnn.benchmark:
+        raise RuntimeError("cudnn.benchmark must be off; autotuning picks kernels by timing")
+
+
+def _cuda_probe(_: int) -> float:
+    return float(torch.ones(2, device="cuda").sum())
+
+
+def cuda_preflight(device: str) -> None:
+    """Run one real CUDA kernel in two spawned workers, so an unusable GPU fails before any work (D-080, D-083).
+
+    ``torch.cuda.is_initialized`` is true only after torch's own lazy init, so it misses a context that
+    ``cuInit`` created behind it (an NVML fallback, an earlier ``device_count`` call), and ``require_cuda_ready``
+    shows only that a GPU is counted: neither shows that a worker can run a kernel (a driver older than the
+    wheel's CUDA, a wheel without kernels for this GPU). Call it inside ``cuda_determinism``, before any
+    other stage. A no-op for ``cpu``.
+    """
+    check_device(device)
+    if device == "cpu":
+        return
+
+    try:
+        sums = list(_map_spawned(_cuda_probe, [0, 1], 2))
+    except WorkerSetupError as error:
+        raise RuntimeError(f"a spawned worker could not start: {error}") from error
+    except Exception as error:
+        raise RuntimeError(f"a spawned worker could not run a CUDA kernel: {error}") from error
+    if sums != [2.0, 2.0]:
+        raise RuntimeError(f"a spawned CUDA worker computed the wrong sum: {sums}")
+
+
+@contextmanager
+def cuda_determinism(device: str) -> Iterator[None]:
+    """Set the process up for CUDA fits, then put every setting back; a no-op for ``cpu``.
+
+    Call it before starting workers: spawned workers inherit the environment it sets, and
+    ``_init_spawned_worker`` copies the flags. ``PYTORCH_NVML_BASED_CUDA_CHECK`` makes ``torch.cuda.is_available``
+    ask NVML, so the parent creates no CUDA context of its own; ``tests/gpu`` checks that.
+    """
+    check_device(device)
+    if device == "cpu":
+        yield
+        return
+    names = ("CUBLAS_WORKSPACE_CONFIG", "PYTORCH_NVML_BASED_CUDA_CHECK")
+    saved_env = {name: os.environ.get(name) for name in names}
+    cudnn, matmul = torch.backends.cudnn, torch.backends.cuda.matmul
+    saved_flags = (cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic)
+    saved_precision = torch.get_float32_matmul_precision()   # allow_tf32 would round "medium" up to "high"
+    os.environ["CUBLAS_WORKSPACE_CONFIG"], os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = ":4096:8", "1"
+    try:
+        matmul.allow_tf32 = cudnn.allow_tf32 = cudnn.benchmark = False
+        cudnn.deterministic = True
+        require_cuda_ready()
+        yield
+    finally:
+        cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic = saved_flags
+        torch.set_float32_matmul_precision(saved_precision)
+        for name, value in saved_env.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def _positions(sample: Sample) -> list[int]:
@@ -247,7 +367,8 @@ def build_joint_fold_inputs(
     The training set is ``design.positions`` and the forecasts are ``test_rows.positions``, with
     ``test_rows.exclusions`` recorded. The scale and both heads come from one ``fit_fold_heads`` call
     on D-052's mask over the selected batches. ``make_head`` deep-copies the untrained OLS template,
-    so no fit sees another's trained weights. ``head_report`` carries that fit's rank and column count
+    so no fit sees another's trained weights; it is a ``functools.partial``, not a closure, so the inputs
+    pickle for a spawned worker. ``head_report`` carries that fit's rank and column count
     (D-058); a rank-deficient design is reported, not refused. Histories and OLS are the caller's and
     ``decomposition``'s. The test rows carry no horizon or lag, so a matrix built for another horizon or
     lag of the same width, or with its rows shuffled, cannot be detected here; only the row count is checked.
@@ -273,7 +394,7 @@ def build_joint_fold_inputs(
     inputs = build_fold_inputs(
         fold, horizon, panels, targets, target_nodes, edge_index, edge_type, arm=arm, train_positions=rows,
         test_positions=test, test_exclusions=test_rows.exclusions,
-        make_head=lambda: copy.deepcopy(template), head_features=grid, scale=scale,
+        make_head=functools.partial(copy.deepcopy, template), head_features=grid, scale=scale,
     )
     return replace(inputs, head_report=report, df_floor=df_floor)
 
@@ -404,12 +525,29 @@ class FitResult(NamedTuple):
     inputs_digest: str                   # inputs_digest(inputs): the data, graph and head this fit read
     seed_record: SeedRecord
     wall_seconds: float
+    device: str = "cpu"                                 # where the fit ran; part of the run identity
+    peak_device_bytes: int = 0                          # torch.cuda.max_memory_allocated() for a cuda fit; 0 on cpu
+    device_class: dict[str, str | None] | None = None   # what the fit ran on; recorded, never hashed
     test_exclusions: tuple[SpreadExclusion, ...] = ()   # declared test origins not forecast
     head_report: JointFitReport | None = None           # the joint OLS start's rank and column count; not in the digest
 
 
-def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
-    """Fit one fresh model on the fold's training block, then forecast its test origins."""
+def _on(sample: Sample, device: torch.device) -> Sample:
+    return Sample(*(t.to(device) for t in sample))
+
+
+def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu") -> FitResult:
+    """Fit one fresh model on the fold's training block, then forecast its test origins.
+
+    The model and head are built on the CPU so every device starts from the same initial weights,
+    then moved; ``inputs`` stay on the CPU (``inputs_digest`` reads them there) and the fit works on
+    per-fit copies. A ``cuda`` fit refuses to run unless ``require_cuda_ready`` holds, checks that the
+    parameters really sit on the GPU, and records the peak allocation, which must be positive.
+    ``wall_seconds`` starts after CUDA's context is created (``reset_peak_memory_stats`` triggers it), so
+    it excludes that one-off cost but includes a worker's first-fit cuBLAS and cuDNN load; a k-sweep should read
+    the median fit time, not the mean.
+    """
+    check_device(device)
     if (spec.horizon, spec.fold_id, spec.arm) != (inputs.horizon, inputs.fold.fold_id, inputs.arm):
         raise ValueError("the spec's horizon, fold and arm do not match the inputs")
     if spec.df_floor != inputs.df_floor:
@@ -418,6 +556,11 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
         raise RuntimeError("fit_one needs one torch thread; the thread count changes the forecasts (PR-19.6)")
     if not torch.are_deterministic_algorithms_enabled() or torch.is_deterministic_algorithms_warn_only_enabled():
         raise RuntimeError("fit_one needs torch.use_deterministic_algorithms(True) without warn_only (PR-19.6)")
+    target = torch.device(device)
+    on_cuda = target.type == "cuda"
+    if on_cuda:
+        require_cuda_ready()
+        torch.cuda.reset_peak_memory_stats()
     started = time.perf_counter()
     _, record = seed_everything(spec.seed)
     torch.manual_seed(spec.seed)
@@ -439,6 +582,14 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
         raise ValueError(f"the spec asks for AR head {wanted} but {holder} has no AR head")
     heads = (head,) if head is not None else ()
     initial_head_state = {k: v.detach().clone() for k, v in head.state_dict().items()} if head is not None else None
+    for module in (model, *heads):
+        module.to(target)
+    if on_cuda and not all(p.device.type == "cuda" for module in (model, *heads) for p in module.parameters()):
+        raise RuntimeError("a model or head parameter is not on the GPU")
+    edge_index, edge_type = inputs.edge_index.to(target), inputs.edge_type.to(target)
+    scale = TargetScale(*(t.to(target) for t in inputs.scale))
+    head_train = inputs.head_train.to(target) if inputs.head_train is not None else None
+    head_test = inputs.head_test.to(target) if inputs.head_test is not None else None
 
     def linear_terms(features: Tensor | None) -> Tensor | None:
         if head is None or features is None:
@@ -446,20 +597,20 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
         terms: Tensor = head(features)
         return terms.reshape(-1)
 
-    train = inputs.train
+    train, test = _on(inputs.train, target), _on(inputs.test, target)
     mask = label_mask(train.y_mask, train.node_present, inputs.target_nodes)
     n_aux = len(inputs.target_nodes) - 1
 
     def step() -> Tensor:
-        out = model(train.x, inputs.edge_index, inputs.edge_type, linear_terms(inputs.head_train))
-        return supervised_loss(out.pred, train.y, mask, inputs.scale, lam=spec.lam, n_aux=n_aux)
+        out = model(train.x, edge_index, edge_type, linear_terms(head_train))
+        return supervised_loss(out.pred, train.y, mask, scale, lam=spec.lam, n_aux=n_aux)
 
     optimizer = make_optimizer(model, linear_heads=heads, lr=spec.lr)
     losses = fit_fixed_epochs([model, *heads], step, optimizer, spec.epochs)
     for module in (model, *heads):
         module.eval()
     with torch.no_grad():
-        out = model(inputs.test.x, inputs.edge_index, inputs.edge_type, linear_terms(inputs.head_test))
+        out = model(test.x, edge_index, edge_type, linear_terms(head_test))
     positions = _positions(inputs.test)
     if out.pred.shape[0] != len(positions):
         raise RuntimeError("the model returned a different number of predictions than test samples")
@@ -469,13 +620,21 @@ def fit_one(spec: RunSpec, inputs: FoldInputs) -> FitResult:
                  seed=spec.seed, value=float(value), target_object=Forecast.FROZEN_TARGET_OBJECT)
         for origin, value in ((inputs.fold.month_ends[p], v) for p, v in zip(positions, out.pred[:, 0].tolist()))
     )
+    peak = 0
+    if on_cuda:
+        torch.cuda.synchronize()                 # the clock must not stop while kernels are still queued
+        peak = int(torch.cuda.max_memory_allocated())
+        if peak <= 0:
+            raise RuntimeError("a CUDA fit allocated no device memory; it did not run on the GPU")
     return FitResult(
-        spec=spec, forecasts=forecasts, losses=tuple(losses), h0=out.h0[:, -1].clone(),   # a view keeps all T steps
-        attention=tuple(a[:, -1].clone() for a in out.attention),
-        embeddings=tuple(e[:, -1].clone() for e in out.embeddings),
+        spec=spec, forecasts=forecasts, losses=tuple(losses),
+        h0=out.h0[:, -1].clone().cpu(),   # a view keeps all T steps
+        attention=tuple(a[:, -1].clone().cpu() for a in out.attention),
+        embeddings=tuple(e[:, -1].clone().cpu() for e in out.embeddings),
         edge_index=inputs.edge_index, edge_type=inputs.edge_type, node_ids=inputs.node_ids,
         inputs_digest=inputs_digest(inputs, initial_head_state=initial_head_state), seed_record=record,
-        wall_seconds=time.perf_counter() - started,
+        wall_seconds=time.perf_counter() - started, device=device, peak_device_bytes=peak,
+        device_class=device_class(device),
         test_exclusions=inputs.test_exclusions, head_report=inputs.head_report,
     )
 
@@ -486,41 +645,257 @@ _R = TypeVar("_R")
 _forked_fn: Callable[[object], object] | None = None
 
 
+class WorkerError(RuntimeError):
+    """A worker's exception that could not be re-raised as itself; carries its type name, message and traceback."""
+
+
+class WorkerSetupError(RuntimeError):
+    """A spawned worker refused to start because its settings differ from the parent's."""
+
+
+def _outcome(call: Callable[[], object]) -> bytes:
+    """Run ``call`` in a worker and return plain pickle bytes: its result, or the exception it raised.
+
+    The pool's own exception pickling rebuilds ``type(error)(*error.args)``, which fails for an exception whose
+    ``__init__`` takes other arguments and double-wraps one that adds a prefix. So the exception travels only if it
+    round-trips to an equal one; otherwise it travels as its type name, message and traceback.
+    """
+    try:
+        return pickle.dumps((True, call()))
+    except Exception as error:
+        text = traceback.format_exc()
+        try:
+            same = pickle.loads(pickle.dumps(error))
+            carried = same if type(same) is type(error) and str(same) == str(error) else None
+        except Exception:
+            carried = None
+        return pickle.dumps((False, carried, f"{type(error).__qualname__}: {error}", text))
+
+
+def _unwrap(payload: bytes) -> object:
+    ok, value, *failure = pickle.loads(payload)
+    if ok:
+        return value
+    if value is not None:
+        raise value from WorkerError(failure[1])   # the worker-side stack, which the exception itself does not carry
+    raise WorkerError(f"{failure[0]}\n{failure[1]}")
+
+
 def _call_forked_fn(item: object) -> bytes:
     if _forked_fn is None:
         raise RuntimeError("no function was handed to this worker")
+    # A child that forks after the parent started torch's OpenMP team hangs in its first threaded op.
+    torch.set_num_threads(1)
     # Plain pickle bytes: the pool's own pickler would pass tensors through /dev/shm, which
     # Docker caps at 64 MB by default and which the caller holds for as long as it keeps them.
-    return pickle.dumps(_forked_fn(item))
+    return _outcome(lambda: _forked_fn(item))
 
 
-def map_forked(fn: Callable[[_T], _R], items: Iterable[_T], workers: int) -> Iterator[_R]:
+def _exit_with_parent(parent_pid: int) -> None:
+    while True:
+        time.sleep(PARENT_WATCH_SECONDS)
+        if os.getppid() != parent_pid:   # the parent is gone and this process was re-parented
+            os._exit(1)
+
+
+def _start_forked_worker(parent_pid: int) -> None:
+    threading.Thread(target=_exit_with_parent, args=(parent_pid,), daemon=True).start()
+
+
+def _stop_pool(pool: ProcessPoolExecutor, *, abort: bool) -> None:
+    """Shut a pool down; on ``abort`` cancel what is queued and terminate the workers that are still running."""
+    if not abort:
+        pool.shutdown(wait=True)
+        return
+    workers = list(getattr(pool, "_processes", {}).values())   # ponytail: private attribute; the public API cannot kill a running task
+    pool.shutdown(wait=False, cancel_futures=True)
+    for process in workers:
+        process.terminate()
+    for process in workers:
+        process.join(timeout=30)
+
+
+def map_forked(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *, device: str = "cpu") -> Generator[_R, None, None]:
     """``fn(item)`` for every item, in order; ``workers > 1`` runs them in forked processes.
 
     Fork, not spawn: ``fn`` reaches the workers by inheritance, never by pickling, so it may
     be a closure, and the notebook's export is not re-run in each worker. Items and results
     are pickled as plain bytes, never through shared memory. Workers inherit the caller's
-    torch settings.
+    torch settings except the thread count, which is 1 (an inherited OpenMP team would hang a child
+    that used torch). A worker's exception re-raises here as itself, or as a ``WorkerError`` that keeps its
+    type name, message and traceback. ``device="cuda"`` with ``workers > 1`` raises: once the parent has run any CPU
+    backward, the autograd engine has queried CUDA and a forked child cannot initialise it, and torch
+    does not report that, so CUDA workers are spawned by ``run_matrix`` instead (D-083). Closing the iterator,
+    or an error, terminates the workers, and a worker exits if the parent dies.
     """
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
+    check_device(device)
+    if device == "cuda" and workers > 1:
+        raise RuntimeError("forked workers cannot use CUDA; run_matrix starts CUDA workers with spawn (D-083)")
     if workers == 1:
         yield from map(fn, items)
         return
     global _forked_fn
     _forked_fn = cast(Callable[[object], object], fn)   # set before the workers fork, so they inherit it
     gc.freeze()   # the collector would otherwise write to, and so copy, every inherited object in every worker
+    pool = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("fork"),
+                               initializer=_start_forked_worker, initargs=(os.getpid(),))
+    finished = False
     try:
-        with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("fork")) as pool:
-            for payload in pool.map(_call_forked_fn, items):
-                yield cast(_R, pickle.loads(payload))
+        for payload in pool.map(_call_forked_fn, items):
+            yield cast(_R, _unwrap(payload))
+        finished = True
     finally:
+        _stop_pool(pool, abort=not finished)
         gc.unfreeze()
         _forked_fn = None
 
 
+# PYTHONHASHSEED is compared as set-or-unset only: when the parent leaves it unset, a spawned worker draws its own
+# hash secret (a forked one shares the parent's). No fit reads str-hash order (its sets hold ints), so this is
+# recorded here, not enforced.
+SPAWN_ENV = ("CUBLAS_WORKSPACE_CONFIG", "PYTORCH_NVML_BASED_CUDA_CHECK", "PYTHONHASHSEED")
+PARENT_WATCH_SECONDS = 1.0
+# One spawned task is one (horizon, fold, arm) group: up to 10 fits, about 1 s each on a GPU and 8 s on a CPU.
+# An hour is over 300x a GPU group and 40x a CPU one, so only a wedged fit reaches it.
+GROUP_TIMEOUT_SECONDS = 3600.0
+
+
+@dataclass(frozen=True)
+class _WorkerSettings:
+    """The process state a fit reads, which a spawned worker does not inherit (``env`` it does, and checks)."""
+
+    deterministic: tuple[bool, bool]            # use_deterministic_algorithms, warn_only
+    threads: int
+    matmul_precision: str
+    matmul_tf32: bool
+    cudnn: tuple[bool, bool, bool]              # allow_tf32, benchmark, deterministic
+    env: dict[str, str | None]
+
+
+def _worker_settings() -> _WorkerSettings:
+    cudnn = torch.backends.cudnn
+    return _WorkerSettings(
+        deterministic=(torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled()),
+        threads=torch.get_num_threads(), matmul_precision=torch.get_float32_matmul_precision(),
+        matmul_tf32=torch.backends.cuda.matmul.allow_tf32, cudnn=(cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic),
+        env={name: os.environ.get(name) for name in SPAWN_ENV})
+
+
+def _init_spawned_worker(settings: _WorkerSettings) -> None:
+    """Set every flag a fit reads to the parent's value, then refuse to run if anything still differs."""
+    torch.use_deterministic_algorithms(settings.deterministic[0], warn_only=settings.deterministic[1])
+    torch.set_num_threads(settings.threads)
+    torch.set_float32_matmul_precision(settings.matmul_precision)
+    torch.backends.cuda.matmul.allow_tf32 = settings.matmul_tf32
+    cudnn = torch.backends.cudnn
+    cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic = settings.cudnn
+    for name in SPAWN_ENV:
+        if os.environ.get(name) != settings.env[name]:
+            raise RuntimeError(f"a spawned worker sees {name}={os.environ.get(name)!r}, the parent {settings.env[name]!r}")
+    if _worker_settings() != settings:
+        raise RuntimeError("a spawned worker's torch settings differ from the parent's")
+
+
+def _spawn_reruns_main() -> bool:
+    """Whether a spawned child would re-run ``__main__``, as ``multiprocessing.spawn`` decides it.
+
+    A script run as ``python file.py`` (the notebook export under ``verify-local.sh``) is re-run in
+    every worker; a kernel, ``python -c`` and ``python -m pkg`` (a ``__main__`` submodule) are not.
+    """
+    main = sys.modules["__main__"]
+    name = getattr(getattr(main, "__spec__", None), "name", None)
+    if name is not None:
+        return not (name == "__main__" or name.endswith(".__main__"))
+    return getattr(main, "__file__", None) is not None
+
+
+_init_error: str | None = None
+
+
+def _start_spawned_worker(settings: _WorkerSettings, parent_pid: int) -> None:
+    """Pool initializer: die with the parent, then adopt its settings.
+
+    A refusal is kept and raised from the first task as ``WorkerSetupError``, because an initializer that raises
+    reaches the parent only as an anonymous ``BrokenProcessPool``. The watcher is a thread, so a worker stuck
+    inside a call that holds the GIL for good outlives its parent; the group timeout stops those.
+    """
+    global _init_error
+    threading.Thread(target=_exit_with_parent, args=(parent_pid,), daemon=True).start()
+    try:
+        _init_spawned_worker(settings)
+    except Exception as error:
+        _init_error = str(error)
+
+
+def _call_spawned(fn: Callable[[object], object], payload: bytes) -> bytes:
+    def run() -> object:
+        if _init_error is not None:
+            raise WorkerSetupError(_init_error)
+        return fn(pickle.loads(payload))
+
+    return _outcome(run)
+
+
+def _map_spawned(fn: Callable[[_T], _R], items: Iterable[_T], workers: int, *,
+                 group_timeout: float | None = GROUP_TIMEOUT_SECONDS,
+                 describe: Callable[[_T], str] | None = None) -> Generator[_R, None, None]:
+    """``fn(item)`` for every item, in order, in ``workers`` spawned processes; ``fn`` must be top-level.
+
+    Items are pickled as plain bytes in the parent and results as plain bytes in the worker, never
+    through the pool's shared memory (D-076). At most ``2 * workers`` items are in flight, so a lazy
+    ``items`` is built only as fast as the workers take it. Each worker starts with the caller's torch
+    settings (``_init_spawned_worker``) and exits if the parent dies. Waiting longer than ``group_timeout``
+    seconds for the next result raises ``RuntimeError``, as does a dead pool; both name the item
+    ``describe`` gives for the one being waited on. An error, or closing this iterator, cancels the queued
+    items and terminates the workers, so none outlives the call.
+    """
+    if _spawn_reruns_main():
+        raise RuntimeError("spawned workers would re-run __main__ (a script run as `python file.py`); "
+                           "run it from a notebook kernel, `python -c` or `python -m pkg` instead")
+    context = multiprocessing.get_context("spawn")
+    pending: deque[tuple[Future[bytes], _T]] = deque()
+    pool = ProcessPoolExecutor(workers, mp_context=context, initializer=_start_spawned_worker,
+                               initargs=(_worker_settings(), os.getpid()))
+
+    def head() -> _R:
+        future, item = pending.popleft()
+        label = describe(item) if describe is not None else "the next item"
+        try:
+            payload = future.result(timeout=group_timeout)
+        except TimeoutError as error:
+            raise RuntimeError(f"{label} did not finish within {group_timeout:g} s; the workers were stopped") from error
+        except BrokenProcessPool as error:
+            raise RuntimeError(f"a worker died while the parent waited for {label} (killed, or out of memory?)") from error
+        return cast(_R, _unwrap(payload))
+
+    finished = False
+    try:
+        for item in items:
+            try:
+                future = pool.submit(_call_spawned, cast(Callable[[object], object], fn), pickle.dumps(item))
+            except BrokenProcessPool as error:   # a worker died while the parent was building this item
+                oldest = describe(pending[0][1]) if pending and describe is not None else "the items in flight"
+                raise RuntimeError(f"a worker died while the parent built the next item (killed, or out of memory?); "
+                                   f"the oldest group in flight is {oldest}") from error
+            pending.append((future, item))
+            if len(pending) == 2 * workers:
+                yield head()
+        while pending:
+            yield head()
+        finished = True
+    finally:
+        _stop_pool(pool, abort=not finished)
+
+
 def _run_key(spec: RunSpec) -> RunKey:
     return spec.horizon, spec.fold_id, spec.arm
+
+
+def _fit_group_spawned(work: tuple[list[RunSpec], FoldInputs, str]) -> list[FitResult]:
+    group, inputs, device = work
+    return [fit_one(spec, inputs, device=device) for spec in group]
 
 
 def run_matrix(
@@ -529,28 +904,85 @@ def run_matrix(
     *,
     on_result: Callable[[FitResult], None] | None = None,
     workers: int = 1,
+    device: str = "cpu",
+    group_timeout: float | None = GROUP_TIMEOUT_SECONDS,
+    _start_method: str | None = None,
 ) -> tuple[FitResult, ...]:
     """Fit every spec in order; ``inputs_for((horizon, fold_id, arm))`` runs once per consecutive run of that key.
 
     Each consecutive (horizon, fold, arm) group is fitted on one inputs object, so both cases
-    of an H2 pair read the same inputs. ``workers > 1`` fits the groups in forked processes,
+    of an H2 pair read the same inputs. ``workers > 1`` fits the groups in worker processes,
     one group per task; every fit is seeded and single-threaded, so the results are
-    bit-identical to ``workers=1`` and come back in spec order (see ``map_forked``). ``on_result``
+    bit-identical to ``workers=1`` and come back in spec order. ``on_result``
     sees each result in spec order as it lands, which is where persistence (6a.2.5) hooks in.
+    ``device`` is passed to every fit; see ``fit_one``. CPU workers are forked (``map_forked``), and
+    ``inputs_for`` runs in them. CUDA workers are spawned (D-083): ``inputs_for`` stays in the parent,
+    which builds each group's inputs as the workers take them and prints the total time it spent
+    there. A spawned group that runs longer than ``group_timeout`` seconds (default ``GROUP_TIMEOUT_SECONDS``,
+    far above a real group) stops the run, and an error in ``on_result`` or ``inputs_for`` stops the workers
+    before it propagates. ``_start_method="spawn"`` takes that path on the CPU, for tests.
     """
+    check_device(device)
+    if type(workers) is not int or workers < 1:
+        raise ValueError("workers must be a positive integer")
     groups = [list(group) for _, group in itertools.groupby(specs, key=_run_key)]
+    spawn = workers > 1 and (_start_method == "spawn" or device == "cuda")
 
     def fit_group(group: list[RunSpec]) -> list[FitResult]:
         inputs = inputs_for(_run_key(group[0]))
-        return [fit_one(spec, inputs) for spec in group]
+        return [fit_one(spec, inputs, device=device) for spec in group]
 
+    building = [0.0]
+
+    def work() -> Iterator[tuple[list[RunSpec], FoldInputs, str]]:
+        for group in groups:
+            started = time.perf_counter()
+            inputs = inputs_for(_run_key(group[0]))
+            building[0] += time.perf_counter() - started
+            yield group, inputs, device
+
+    def name(work_item: tuple[list[RunSpec], FoldInputs, str]) -> str:
+        spec = work_item[0][0]
+        return f"horizon {spec.horizon} fold {spec.fold_id} arm {spec.arm}"
+
+    batches = _map_spawned(_fit_group_spawned, work(), workers, group_timeout=group_timeout, describe=name) if spawn \
+        else map_forked(fit_group, groups, workers, device=device)
     results: list[FitResult] = []
-    for batch in map_forked(fit_group, groups, workers):
-        for result in batch:
-            if on_result is not None:
-                on_result(result)
-            results.append(result)
+    with closing(batches):   # an error below must stop the workers now, not when a kept traceback lets go of this frame
+        for batch in batches:
+            for result in batch:
+                if on_result is not None:
+                    on_result(result)
+                results.append(result)
+    if spawn:
+        print(f"run_matrix inputs_for groups={len(groups)} seconds={building[0]:.1f}", flush=True)
     return tuple(results)
+
+
+def device_timing(results: Sequence[FitResult], device: str, *, wall_seconds: float) -> dict[str, object]:
+    """The device fields of a run's timing record; raises unless every fit ran on ``device`` in one device class.
+
+    ``gpu_hours`` is the rented-GPU basis for PR-18.2 and PR-18.4: ``wall_seconds``, the run's own
+    wall clock for the fit stage, over 3600, for one GPU, and 0 on CPU. It is not the sum of the fits'
+    ``wall_seconds``, which counts k workers sharing a GPU k times. A cuda run must also have recorded
+    positive peak device memory in every fit. The class comes from the fits, so the parent never initialises CUDA.
+    """
+    check_device(device)
+    for result in results:
+        if result.device != device:
+            raise RuntimeError(f"a fit ran on {result.device!r}, not the requested {device!r}")
+    if device == "cuda" and (not results or any(r.peak_device_bytes <= 0 for r in results)):
+        raise RuntimeError("a CUDA fit recorded no peak device memory")
+    classes = {tuple(sorted((r.device_class or {}).items(), key=lambda item: item[0])) for r in results}
+    if len(classes) > 1:
+        raise RuntimeError(f"the fits ran on {len(classes)} device classes; one registered run is one device class")
+    timing: dict[str, object] = {"device": device, "device_class": dict(classes.pop()) if classes else {"device": device}}
+    if device == "cuda":
+        timing["peak_device_mib_max"] = round(max(r.peak_device_bytes for r in results) / 2**20, 1)
+        timing["gpu_hours"] = round(wall_seconds / 3600, 2)
+    else:
+        timing["gpu_hours"] = 0.0
+    return timing
 
 
 @dataclass(frozen=True)

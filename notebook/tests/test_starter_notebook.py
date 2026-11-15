@@ -31,7 +31,8 @@ READ_ONLY_CORE = (
     "abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts",
     "abacus_core.model", "abacus_core.model.ar_skip", "abacus_core.model.dataset",
     "abacus_core.model.decomposition", "abacus_core.model.decoder",
-    "abacus_core.model.edges", "abacus_core.model.fold_fit", "abacus_core.model.invariants",
+    "abacus_core.model.edges", "abacus_core.model.fold_fit", "abacus_core.model.graph_parallel",
+    "abacus_core.model.invariants",
     "abacus_core.model.loss", "abacus_core.model.rgat", "abacus_core.model.run_specs",
     "abacus_core.model.tcn", "abacus_core.model.tensors", "abacus_core.model.training",
     "abacus_core.model.walkforward",
@@ -490,7 +491,8 @@ class JointExecutionCellsTest(unittest.TestCase):
             return run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation",
                                  "ABACUS_6A_APPROVED_SELECTION": str(path)}, {"t6a_validation_matrix": matrix})
 
-    def drive(self, environment, matrix, validation_matrix=None, *, report=(3, 3), exclusions=(), freeze=None):
+    def drive(self, environment, matrix, validation_matrix=None, *, report=(3, 3), exclusions=(), freeze=None,
+              preflight_error=None):
         """Run the real EXE cell on stubs; return what it asked the helper, scaler, panels and frames for.
 
         The test period's freeze is a synthetic record (today's defaults, so its specs are ``matrix``'s
@@ -517,7 +519,8 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         folds = {6: [fold(0, (0, 1, 2, 3), (12, 13)), fold(1, (0, 1, 2, 3, 4), (13, 14))],
                  12: [fold(0, (0, 1, 2), (14, 15)), fold(1, (0, 1, 2, 3), (16, 17))]}
-        seen = self.seen = SimpleNamespace(frames=[], scalers=[], panels=[], built=[], specs=None, authority=[])
+        seen = self.seen = SimpleNamespace(frames=[], scalers=[], panels=[], built=[], specs=None, authority=[],
+                                           preflight=[], preflight_error=preflight_error)
         EdgeKey = namedtuple("EdgeKey", "arm horizon fold_id n_nodes")
         nodes, seasonal = ("n0", "n1"), "seasonal"
 
@@ -538,15 +541,22 @@ class JointExecutionCellsTest(unittest.TestCase):
                                               edges=(edge_index, edge_type), arm=kwargs["arm"], kwargs=kwargs))
             return SimpleNamespace()
 
-        def run(specs, inputs_for, *, on_result=None, workers=1):
-            seen.specs = tuple(specs)
+        def run(specs, inputs_for, *, on_result=None, workers=1, device="cpu"):
+            seen.specs, seen.device, seen.cublas = tuple(specs), device, os.environ.get("CUBLAS_WORKSPACE_CONFIG")
             keys = list(dict.fromkeys((s.horizon, s.fold_id, s.arm) for s in specs))
             seen.keys = keys
             for key in keys:
                 inputs_for(key)
             head_report = SimpleNamespace(rank=report[0], n_parameters=report[1])
-            return tuple(SimpleNamespace(spec=s, wall_seconds=1.0, losses=(0.5,), forecasts=(SimpleNamespace(value=1.0),) * 2,
-                                         test_exclusions=exclusions, head_report=head_report) for s in specs)
+            return tuple(SimpleNamespace(spec=s, wall_seconds=3600.0, losses=(0.5,), forecasts=(SimpleNamespace(value=1.0),) * 2,
+                                         test_exclusions=exclusions, head_report=head_report, device=device,
+                                         peak_device_bytes=int(device == "cuda"), device_class={"device": device, "torch": "t"})
+                         for s in specs)
+
+        def preflight(device):
+            seen.preflight.append((device, len(seen.frames)))
+            if seen.preflight_error:
+                raise RuntimeError(seen.preflight_error)
 
         def authority(freeze_path, expect_path):
             seen.authority.append((freeze_path, expect_path))
@@ -573,6 +583,7 @@ class JointExecutionCellsTest(unittest.TestCase):
         }
         with mock.patch.object(walkforward, "build_joint_fold_inputs_from_histories", helper), \
                 mock.patch.object(walkforward, "run_matrix", run), mock.patch.object(walkforward, "ensemble", ensemble), \
+                mock.patch.object(walkforward, "cuda_preflight", preflight), \
                 mock.patch.object(oos, "load_authority", authority), mock.patch.object(oos, "run_frozen_matrix", run_frozen):
             printed = run_exe_cell({"ABACUS_6A_WORKERS": "1", **environment}, namespace)
         return seen, folds, namespace, printed
@@ -707,9 +718,57 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertEqual(timing["rank_deficient"], [{"horizon": 6, "fold_id": 0, "arm": "arm1"},
                                                     {"horizon": 12, "fold_id": 0, "arm": "arm1"}])
         self.assertEqual(printed.count("RANK-DEFICIENT joint OLS start:"), len(matrix) // 2)   # cpi_only fits only
+        self.assertEqual((timing["device"], timing["gpu_hours"], timing["device_class"]["device"]), ("cpu", 0.0, "cpu"))
+        self.assertIn("fit_hours", timing)
+        self.assertNotIn("fit_cpu_hours", timing)                                # the label was wrong on a CUDA run
         clean = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)[3]
         self.assertNotIn("RANK-DEFICIENT", clean)
         self.assertIn('"rank_deficient": []', clean)
+
+    def test_the_device_comes_from_the_environment_and_a_bad_one_raises_before_any_fit(self):
+        from unittest import mock
+
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        self.assertEqual(self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)[0].device, "cpu")
+        with self.assertRaisesRegex(ValueError, "device"):
+            self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_DEVICE": "tpu"}, matrix)
+        self.assertEqual(self.seen.frames, [])                                   # no frame was built first
+        with mock.patch("torch.cuda.is_available", return_value=False), \
+                self.assertRaisesRegex(RuntimeError, "CUDA is not available"):
+            self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_DEVICE": "cuda"}, matrix)
+        self.assertEqual((self.seen.frames, self.seen.specs), ([], None))
+
+    def test_the_kernel_preflight_runs_before_any_frame_and_a_failure_stops_the_run(self):
+        from unittest import mock
+
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        with mock.patch("torch.cuda.is_available", return_value=True):
+            seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_DEVICE": "cuda"}, matrix)[0]
+            self.assertEqual(seen.preflight, [("cuda", 0)])                      # asked for cuda, before the first frame
+            with self.assertRaisesRegex(RuntimeError, "no kernel"):
+                self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_DEVICE": "cuda"}, matrix, preflight_error="no kernel")
+        self.assertEqual((self.seen.frames, self.seen.specs), ([], None))
+
+    def test_a_cuda_run_fits_on_cuda_inside_the_determinism_settings_and_reports_that_device(self):
+        import json
+        from unittest import mock
+
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        with mock.patch("torch.cuda.is_available", return_value=True):
+            seen, _, _, printed = self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_DEVICE": "cuda"}, matrix)
+        timing = json.loads(printed.split("6a.EXE timing: ")[1].splitlines()[0])
+        self.assertEqual(seen.device, "cuda")                                    # run_matrix got the device
+        self.assertEqual(seen.cublas, ":4096:8")                                 # and ran inside cuda_determinism
+        self.assertEqual((timing["device"], timing["device_class"]["device"]), ("cuda", "cuda"))   # device_timing got it too
+        self.assertGreater(timing["fit_hours"], 1.0)                             # the fits' own seconds, summed
+        self.assertEqual(timing["gpu_hours"], 0.0)                               # the rented basis is the stage's wall clock, here ~0
+        self.assertNotIn("fit_cpu_hours", timing)
 
     def test_a_bad_validation_selection_raises_before_any_fit(self):
         from abacus_core.model.run_specs import enumerate_runs

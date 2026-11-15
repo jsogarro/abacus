@@ -1,12 +1,13 @@
 """Execute the whole notebook once, end to end, as the exported script.
 
 This is the heavy tier: one execution takes tens of minutes because it runs
-the real Phase 3 computation. It runs nightly and on pull requests that change
-the notebook or anything it reads, not on every pull request. The fast checks
+the real Phase 3 computation. It runs nightly, on a manual dispatch, and on a
+pull request labelled run-heavy that changes the notebook or anything it reads. The fast checks
 on the notebook's loading cells live in notebook/tests/test_starter_notebook.py.
 """
 
 from pathlib import Path
+import os
 import subprocess
 import sys
 import tempfile
@@ -31,10 +32,14 @@ class NotebookFullRunTest(unittest.TestCase):
         # Every cell runs, so every assertion the notebook makes about its own
         # results is checked, with the forbidden-import guard active throughout.
         script = NOTEBOOK.with_suffix(".py")
+        # Two workers, so every run forks the graph build and checks it against the pinned
+        # EDGES_DIGEST; a 2-vCPU runner would otherwise resolve to one worker and stay in-process.
+        environment = {**os.environ, "ABACUS_GRAPH_WORKERS": "2"}
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(
                 [sys.executable, "-I", "-B", "-c", RUN_EXPORT, str(script)],
                 cwd=directory,
+                env=environment,
                 capture_output=True,
                 text=True,
             )

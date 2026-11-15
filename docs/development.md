@@ -474,6 +474,13 @@ independently tests `verify-local.sh`'s own orchestration logic (mount flags,
 failure propagation, argument rejection) by substituting a fake `docker`
 script on `PATH`, without needing a real Docker daemon.
 
+`tests/gpu` is a fourth directory that none of the above runs: it exercises the
+CUDA fit path on a real GPU and every test skips without one, so it passes
+trivially on a laptop and in CI. Run it on the GPU box with
+`python -m unittest discover -s tests/gpu`; the Vast preflight is meant to run
+it before any benchmark or registered run and to refuse to start if it fails.
+It does not compare CPU and CUDA forecasts: the registered run is CUDA-only (DU-008).
+
 A handful of test files spawn mypy subprocesses as typing canaries and share
 one on-disk incremental cache directory via `tests/shared/_mypy_cache.py`,
 because a cold `mypy --strict` invocation costs roughly 14x a warm one against
@@ -582,11 +589,38 @@ The shared-tests job has two tiers. The fast tier (`tests/shared`,
 `notebook/tests`, `tests/tooling`) runs on every non-draft pull request and
 takes a few minutes. The heavy tier (`tests/heavy`) executes the whole
 notebook once, end to end, and runs the 1,000-seed Granger sweeps; it takes
-over an hour. It runs when a pull request changes one of its inputs
+over two hours on CI. It runs nightly on `main` and on a manual dispatch,
+but not on a push to `main`. A pull request runs it only
+when it carries the `run-heavy` label and changes one of its inputs
 (`HEAVY_INPUTS` in `gate-scope.sh`: the notebook, `src/abacus_core/`,
 `data/`, `config/`, `resources/`, the harness helpers, the image and the
-shared workflow), nightly on `main`, and in the merge queue, but not on a
-push to `main`. A test belongs in `tests/heavy` when it takes minutes and
+shared workflow); adding the label re-runs the job. A nightly run that fails,
+is cancelled or times out opens an issue, or comments on the open one. While
+that issue is open, `abacus-shared-tests` fails on every pull request
+(`nightly-block.sh`), so nothing merges to `main`; the pull request that fixes
+the nightly run carries the `fixes-nightly` label, and closing the issue lifts
+the block (re-run a blocked pull request's checks afterwards). A pull request
+whose checks passed before the nightly run failed is not re-checked.
+
+**Run the heavy tier yourself before merging.** A pull request that changes
+the notebook or anything it reads (`HEAVY_INPUTS`) should pass the heavy tier
+once before it merges, so a break is caught on the branch rather than by the
+next nightly run. Do it after approval, on the commit you intend to merge,
+because a later push leaves the run behind:
+
+```bash
+gh workflow run shared-tests.yml --ref <branch>
+gh run list --workflow shared-tests.yml --branch <branch> --limit 1   # find the run
+```
+
+or Actions → Shared and notebook tests → Run workflow, choosing the branch.
+A manual run always runs the heavy tier. Adding the `run-heavy` label does the
+same from the pull request itself. Link the run in the PR's Testing section. The
+manual run reports `abacus-shared-tests` on that commit, so a failure there
+also shows on the pull request and blocks the merge. A docs-only or
+tooling-only pull request doesn't need it.
+
+A test belongs in `tests/heavy` when it takes minutes and
 what it proves cannot change unless one of those inputs does. Run it locally
 with `python scripts/run_required_suite.py tests/heavy` inside the image. This covers most
 of `verify-local.sh`'s steps 1–2, though it omits step 2's `python -m
@@ -666,7 +700,9 @@ image `abacus-v5-contract-check`; substitute that name.
 Open the tokenized localhost URL printed in the terminal, open
 `notebook/Abacus_Unified_STGNN_FINAL.ipynb`, and use "Restart Kernel and Run
 All Cells." Edits save through the `/work` mount; no `ABACUS_*` environment
-variables are required. See `README.md`'s "Running the project" section for
+variables are required; the optional `ABACUS_GRAPH_WORKERS` (a positive integer) sets how many
+forked workers build the Arm 1 graphs in Tasks 3.1.2 and 3.4.1; unset, it is the
+usable CPUs minus one, capped by available memory. It changes no number (D-082). See `README.md`'s "Running the project" section for
 the full walkthrough, including how to regenerate the notebook's Python
 export after an edit.
 
