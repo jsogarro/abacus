@@ -30,7 +30,7 @@ NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 READ_ONLY_CORE = (
     "abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts",
     "abacus_core.model", "abacus_core.model.ar_skip", "abacus_core.model.aux_labels", "abacus_core.model.dataset",
-    "abacus_core.model.decomposition", "abacus_core.model.decoder",
+    "abacus_core.model.decomposition", "abacus_core.model.decoder", "abacus_core.model.device",
     "abacus_core.model.edges", "abacus_core.model.fold_fit", "abacus_core.model.graph_parallel",
     "abacus_core.model.invariants",
     "abacus_core.model.loss", "abacus_core.model.rgat", "abacus_core.model.run_specs",
