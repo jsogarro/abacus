@@ -65,7 +65,10 @@ Read this before making changes.
     1,000-seed Granger sweeps, over two hours on CI), runs nightly on `main`,
     not on pull requests. Add the `run-heavy` label to a pull request that
     changes the notebook or anything it reads to run it there too; a failed
-    nightly run opens an issue. Do not add a test that executes the whole
+    nightly run opens an issue, and while it is open `abacus-shared-tests`
+    fails on every pull request, so nothing merges to `main` until it is
+    closed; the pull request that fixes `main` carries the `fixes-nightly`
+    label. Do not add a test that executes the whole
     notebook or sweeps many seeds to the three fast suites.
   - **`abacus-csv-quality`** deliberately runs *outside* the project image,
     in a minimal `python -I` environment provisioned from

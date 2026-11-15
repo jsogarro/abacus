@@ -24,6 +24,11 @@ on:
 permissions:
   contents: read
 
+# One title for the nightly-failure issue: nightly-alert opens it and
+# nightly-block.sh refuses pull requests while it is open.
+env:
+  NIGHTLY_ISSUE_TITLE: Nightly abacus-shared-tests failed on main
+
 # A new push to a pull request cancels that PR's in-flight run. Runs on main
 # and in the merge queue are never cancelled.
 concurrency:
@@ -38,11 +43,19 @@ jobs:
     timeout-minutes: 360
     permissions:
       contents: read
+      issues: read   # nightly-block.sh looks up the nightly-failure issue
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
+      - name: Refuse while the nightly run on main is broken
+        # Before the scope check, so a docs-only pull request is blocked too.
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: bash ./.github/scripts/nightly-block.sh
       - name: Decide whether any gate input changed
         id: scope
         env:
@@ -117,7 +130,7 @@ jobs:
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RESULT: ${{ needs.shared-tests.result }}
         run: |
-          title="Nightly abacus-shared-tests failed on main"
+          title="$NIGHTLY_ISSUE_TITLE"
           open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')
           if [ -n "$open" ]; then
             gh issue comment "$open" --repo "$GITHUB_REPOSITORY" --body "Failed again ($RESULT) on $GITHUB_SHA: $RUN_URL"

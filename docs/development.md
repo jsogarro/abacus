@@ -585,7 +585,12 @@ when it carries the `run-heavy` label and changes one of its inputs
 (`HEAVY_INPUTS` in `gate-scope.sh`: the notebook, `src/abacus_core/`,
 `data/`, `config/`, `resources/`, the harness helpers, the image and the
 shared workflow); adding the label re-runs the job. A nightly run that fails,
-is cancelled or times out opens an issue, or comments on the open one. A test belongs in `tests/heavy` when it takes minutes and
+is cancelled or times out opens an issue, or comments on the open one. While
+that issue is open, `abacus-shared-tests` fails on every pull request
+(`nightly-block.sh`), so nothing merges to `main`; the pull request that fixes
+the nightly run carries the `fixes-nightly` label, and closing the issue lifts
+the block (re-run a blocked pull request's checks afterwards). A pull request
+whose checks passed before the nightly run failed is not re-checked. A test belongs in `tests/heavy` when it takes minutes and
 what it proves cannot change unless one of those inputs does. Run it locally
 with `python scripts/run_required_suite.py tests/heavy` inside the image. This covers most
 of `verify-local.sh`'s steps 1–2, though it omits step 2's `python -m
