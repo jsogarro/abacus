@@ -31,10 +31,12 @@ from typing import NamedTuple, TypeVar, cast
 import numpy as np
 import pandas as pd
 import torch
+from numpy.typing import NDArray
 from torch import Tensor, nn
 from torch.utils.data import DataLoader
 
 from abacus_core.experiment_contracts import Forecast, last_label_eligible_origin
+from abacus_core.model.aux_labels import AuxiliaryLabels
 from abacus_core.model.dataset import Sample, WindowDataset
 from abacus_core.model.decoder import STGNN, MLPDecoder
 from abacus_core.model.ar_skip import N_SHORT_LAGS, SD_WINDOW, ArHead, build_ar_design
@@ -276,6 +278,27 @@ def build_joint_fold_inputs(
     return replace(inputs, head_report=report, df_floor=df_floor)
 
 
+def _with_auxiliary(
+    fold: FoldWindow, horizon: int, panels: Mapping[int, PanelTensor], cpi: NDArray[np.float64], target_nodes: Sequence[int],
+    auxiliary: AuxiliaryLabels,
+) -> Tensor:
+    """``[months, columns]`` targets: the CPI target in column 0 and the auxiliary labels after it."""
+    if auxiliary.horizon != horizon:
+        raise ValueError(f"the auxiliary labels are for horizon {auxiliary.horizon}, not {horizon}")
+    if auxiliary.labels.shape[0] != len(fold.month_ends):
+        raise ValueError(f"the auxiliary labels have {auxiliary.labels.shape[0]} rows, the fold has {len(fold.month_ends)}")
+    nodes = panels[fold.test_positions[0]].node_ids
+    named = tuple(nodes[i] for i in target_nodes)
+    if named != auxiliary.node_ids:
+        raise ValueError(f"the target nodes {named} are not the auxiliary labels' columns {auxiliary.node_ids}")
+    first = auxiliary.labels[:, 0].double().numpy()
+    both = np.isfinite(first) & np.isfinite(cpi)
+    off = np.flatnonzero(both & ~np.isclose(first, cpi, rtol=1e-6, atol=1e-9))
+    if off.size:
+        raise ValueError(f"the auxiliary labels' CPI column differs from the CPI target at month {fold.month_ends[off[0]]:%Y-%m}")
+    return torch.cat([torch.tensor(cpi)[:, None], auxiliary.labels[:, 1:].double()], dim=1)
+
+
 def build_joint_fold_inputs_from_histories(
     fold: FoldWindow,
     horizon: int,
@@ -292,6 +315,7 @@ def build_joint_fold_inputs_from_histories(
     n_short_lags: int = N_SHORT_LAGS,
     sd_window: int = SD_WINDOW,
     df_floor: int = DF_FLOOR,
+    auxiliary: AuxiliaryLabels | None = None,
 ) -> FoldInputs:
     """The AR design, joint design and test rows for one (fold, horizon), then ``build_joint_fold_inputs``.
 
@@ -304,11 +328,21 @@ def build_joint_fold_inputs_from_histories(
     ``lag_months``, so the design, labels and rows cannot disagree on either. A horizon missing from
     ``target_frames`` raises. A ``FoldWindow`` carries no horizon, so the caller must pass the fold built
     for ``horizon``; a fold of another horizon is accepted and fitted with the wrong purge and embargo.
+
+    ``auxiliary`` is the approved label table (CPI first, then the auxiliary nodes). Column 0 of the
+    targets stays the CPI from ``target_frames[horizon]``, so a fit with every auxiliary column masked
+    is bit-identical to one without the table (D-062); columns 1.. are ``auxiliary.labels[:, 1:]``, and
+    its NaN cells are unscored. The table must be for this horizon, have one row per fold month, name
+    exactly the panel nodes at ``target_nodes`` in that order, and agree with the CPI target wherever both
+    are finite; any other table raises, since none of these shows up in a column count.
     """
     if horizon not in target_frames:
         raise ValueError(f"there is no target frame for horizon {horizon}")
     frame = target_frames[horizon]
     values = frame["target_value"].to_numpy(dtype=float)
+    targets = torch.tensor(values)
+    if auxiliary is not None:
+        targets = _with_auxiliary(fold, horizon, panels, values, target_nodes, auxiliary)
     labels = values.tolist()
     ar_design = build_ar_design(
         cpi_histories, fold=fold, horizon=horizon, labels=labels,
@@ -318,7 +352,7 @@ def build_joint_fold_inputs_from_histories(
     test_rows = build_joint_test_rows(
         design, cpi_histories, component_histories, fold=fold, labels=labels, lag_months=lag_months)
     return build_joint_fold_inputs(
-        fold, horizon, panels, torch.tensor(values), target_nodes, edge_index, edge_type,
+        fold, horizon, panels, targets, target_nodes, edge_index, edge_type,
         design=design, test_rows=test_rows, arm=arm, df_floor=df_floor)
 
 

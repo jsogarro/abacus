@@ -2730,12 +2730,19 @@ either is missing or when determinism is set to `warn_only`.
 - `build_joint_fold_inputs_from_histories(fold, horizon, panels,
   target_frames, target_nodes, edge_index, edge_type, *, cpi_histories,
   component_histories, lag_months, arm="arm1", n_short_lags=N_SHORT_LAGS,
-  sd_window=SD_WINDOW, df_floor=DF_FLOOR) -> FoldInputs`: builds the AR
+  sd_window=SD_WINDOW, df_floor=DF_FLOOR, auxiliary=None) -> FoldInputs`: builds the AR
   design, the joint design and the test rows from one `horizon` and
   `lag_months`, with labels and publication dates from
   `target_frames[horizon]` (`target_value`, `target_known_at`), then calls
   `build_joint_fold_inputs`. `n_short_lags` and `sd_window` set the AR head's
   columns and `df_floor` is recorded on the inputs. A horizon with no target frame raises.
+  `auxiliary` is an `AuxiliaryLabels` table: column 0 of the targets stays the
+  CPI from `target_frames[horizon]` (so an all-masked table fits bit-identically
+  to none, D-062) and columns 1.. are `auxiliary.labels[:, 1:]`, NaN cells
+  unscored. It raises `ValueError` when the table is for another horizon, has
+  another row count, names a different node set or order than the panel nodes at
+  `target_nodes`, or disagrees with the CPI target in column 0 where both are
+  finite (a table shifted by a month).
 - `inputs_digest(inputs, *, initial_head_state=None) -> str`: SHA-256 over
   everything a fit reads from its inputs: the samples, target scale, graph,
   target nodes, node order, head features, the test exclusions, the df floor, whether a
@@ -2921,7 +2928,7 @@ from another (spec 2.5).
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
 `test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (26),
 `test_model_ar_skip.py` (81), `test_model_decomposition.py` (108),
-`test_model_aux_labels.py` (27), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (70) and
+`test_model_aux_labels.py` (27), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (78) and
 `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required

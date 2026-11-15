@@ -16,6 +16,7 @@ from _walkforward import state_fingerprint
 from test_model_decomposition import wired_design, wired_fold
 from abacus_core.experiment_contracts import Forecast
 from abacus_core.model import decomposition as decomp
+from abacus_core.model.aux_labels import AuxiliaryLabels
 from abacus_core.model.ar_skip import ArHead, build_ar_design
 from abacus_core.model.decomposition import SpreadExclusion
 from abacus_core.model.loss import supervised_loss
@@ -588,12 +589,79 @@ class JointAdapterTests(unittest.TestCase):
                               "target_known_at": [pd.Timestamp("1989-01-01")] * len(parts.labels)})
         return {h: frame for h in (horizons or (parts.horizon,))}
 
-    def from_histories(self, case, frames=None, horizon=None, lag_months=1, **head):
+    def from_histories(self, case, frames=None, horizon=None, lag_months=1, auxiliary=None, target_nodes=None, **head):
         parts = case.parts
+        extra = {} if auxiliary is None else {"auxiliary": auxiliary}
         return build_joint_fold_inputs_from_histories(
-            parts.fold, horizon or parts.horizon, case.panels, frames or self.frames(parts), (0,), *EDGES,
+            parts.fold, horizon or parts.horizon, case.panels, frames or self.frames(parts),
+            target_nodes or ((0,) if auxiliary is None else (0, 1, 2, 3)), *EDGES,
             cpi_histories=parts.cpi_histories, component_histories=parts.component_histories, lag_months=lag_months,
-            **head)
+            **extra, **head)
+
+    def auxiliary(self, parts, *, horizon=None, nodes=("A", "B", "C"), shift=0, masked=()):
+        """A label table whose column 0 is the fixture's CPI target; ``shift`` rolls the whole table by months."""
+        gen = torch.Generator().manual_seed(11)
+        cpi = torch.from_numpy(parts.labels).float()
+        labels = torch.cat([cpi[:, None], torch.randn(len(cpi), len(nodes), generator=gen)], dim=1)
+        labels[:, [1 + i for i in masked]] = math.nan
+        labels = torch.roll(labels, shift, dims=0)
+        ok = torch.ones_like(labels, dtype=torch.bool)
+        return AuxiliaryLabels(
+            horizon=horizon or parts.horizon, target_node="CPI", auxiliary_nodes=tuple(nodes), labels=labels,
+            endpoint_mask=torch.isfinite(labels), publication_mask=ok, origin_publication_mask=ok,
+            endpoint_publication_mask=ok, presence_mask=ok, proxy_mask=~ok, endpoint_proxy_mask=~ok)
+
+    def test_from_histories_carries_auxiliary_columns(self):
+        case = self.joint()
+        aux = self.auxiliary(case.parts)
+        inputs = self.from_histories(case, auxiliary=aux)
+        self.assertEqual(inputs.train.y.shape[1], aux.columns)
+        self.assertEqual(inputs.test.y.shape[1], aux.columns)
+        self.assertEqual(inputs.target_nodes, (0, 1, 2, 3))
+        rows = inputs.train.origin
+        self.assertTrue(torch.allclose(inputs.train.y[:, 1:].float(), aux.labels[rows, 1:]))
+
+    def test_cpi_column_unchanged_by_auxiliary(self):
+        case = self.joint()
+        plain = self.from_histories(case)
+        with_aux = self.from_histories(case, auxiliary=self.auxiliary(case.parts))
+        self.assertTrue(torch.equal(plain.train.y[:, 0], with_aux.train.y[:, 0]))
+        self.assertTrue(torch.equal(plain.test.y[:, 0], with_aux.test.y[:, 0]))
+
+    def test_without_auxiliary_digest_is_pinned(self):                 # D-062: the CPI-only path is bit-identical to HEAD
+        data = self.from_histories(self.joint())
+        self.assertEqual(inputs_digest(data, initial_head_state=data.make_head().state_dict()),
+                         "60ca7ad900d7ccb086ce220b2db87a18bde9b43f643eb24b94e832f54495fd1c")
+
+    def test_refuses_aux_for_another_horizon(self):
+        case = self.joint()
+        with self.assertRaisesRegex(ValueError, "horizon"):
+            self.from_histories(case, auxiliary=self.auxiliary(case.parts, horizon=3))
+
+    def test_refuses_aux_with_another_row_count(self):
+        case = self.joint()
+        aux = self.auxiliary(case.parts)
+        short = dataclasses.replace(aux, **{f.name: getattr(aux, f.name)[:-1] for f in dataclasses.fields(aux)
+                                            if isinstance(getattr(aux, f.name), torch.Tensor)})
+        with self.assertRaisesRegex(ValueError, "rows"):
+            self.from_histories(case, auxiliary=short)
+
+    def test_refuses_permuted_target_nodes(self):                      # a column count cannot see a permutation
+        case = self.joint()
+        with self.assertRaisesRegex(ValueError, "target nodes"):
+            self.from_histories(case, auxiliary=self.auxiliary(case.parts), target_nodes=(0, 2, 1, 3))
+
+    def test_refuses_aux_whose_cpi_column_disagrees(self):             # a table shifted one month still has the right shape
+        case = self.joint()
+        with self.assertRaisesRegex(ValueError, r"CPI column.*month 1989-"):
+            self.from_histories(case, auxiliary=self.auxiliary(case.parts, shift=1))
+
+    def test_all_masked_aux_column_fits(self):                         # NaN labels are unscored; no mask code is needed
+        case = self.joint()
+        inputs = self.from_histories(case, auxiliary=self.auxiliary(case.parts, masked=(0, 1, 2)))
+        self.assertFalse(bool(inputs.train.y_mask[:, 1:].any()))
+        self.assertTrue(bool(inputs.train.y_mask[:, 0].any()))
+        self.assertEqual(len(fit_one(spec("forecast_all", h=6), inputs).forecasts), len(inputs.test.origin))
 
     def test_fit_uses_spec_head(self):                                 # a frozen A6 head is fitted, not A4
         case = self.joint()
