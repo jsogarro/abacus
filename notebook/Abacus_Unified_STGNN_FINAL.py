@@ -3645,15 +3645,23 @@ print("end-to-end pass: one forward and one backward pass, loss", round(t423_los
 # ---- Invariant 1 (PR-19.1, Amendment 3 item 12): the scorer returns 1.000 in sample
 # Item 12 replaced Amendment 2's 0.8 to 1.3 band, which measured the economy and not the
 # code: the median out-of-sample ratio on validation folds at h = 6 is 1.97 under
-# quarterly re-estimation. The row now reads (a) the MASE scorer, applied to the
+# quarterly re-estimation. The row reads (a) the MASE scorer, applied to the
 # matched-horizon random walk over each fold's own training window, returns 1.000 to
 # floating-point tolerance on every fold and every horizon; (b) on synthetic data without
 # regime change the out-of-sample MASE averages 1.000 within a simulated tolerance;
-# (c) real-data out-of-sample MASE is reported per fold and not asserted. (a) and (b) are
-# Task 6b.1.1's MASE scorer; until it exists this cell asserts (a) on fold 0 and reports
-# (c). The walk repeats the latest h-month change already PUBLISHED at the origin, by its
-# actual publication date, not by a nominal lag (D-043). A nominal one-month lag is
-# wrong when a release slips: December 1995 CPI came out on 1996-02-02.
+# (c) real-data out-of-sample MASE is reported per fold and not asserted. (a) now calls
+# Task 6b.1.1's own `abacus_core.evaluation` scorer directly instead of a one-off copy of
+# the same arithmetic, on this cell's one real fold and horizon; the "every fold and every
+# horizon" half of (a) is verified separately, on synthetic data, by
+# `tests/shared/test_evaluation.py` (416 fold/horizon combinations), since this dry run's
+# own panels and tensors stay deliberately scoped to one fold (D-047). (b)'s synthetic
+# Monte Carlo tolerance band is not yet designed; this cell still only reports (c). The
+# walk repeats the latest h-month change already PUBLISHED at the origin, by its actual
+# publication date, not by a nominal lag (D-043). A nominal one-month lag is wrong when a
+# release slips: December 1995 CPI came out on 1996-02-02.
+from abacus_core.evaluation import mase_denominator, mase_score
+
+
 def t423_rw_source(position):
     """Latest origin q <= position - h whose label was published by this origin."""
     origin = t423_fold.month_ends[position]
@@ -3663,42 +3671,32 @@ def t423_rw_source(position):
     return None
 
 
-def t423_rw_abs_errors(positions):
-    pairs = [(p, t423_rw_source(p)) for p in positions]
-    used = [(p, q) for p, q in pairs if q is not None]
-    assert all(t423_known_at[q] <= t423_fold.month_ends[p] for p, q in used)   # nothing unpublished
-    return np.abs(np.array([t423_y[p] - t423_y[q] for p, q in used])), used
-
-
-def t423_rw_forecasts(used):
-    """The walk's forecast at each scored origin: the source origin's own published label."""
-    return np.array([t423_y[q] for _, q in used])
-
-
-def t423_mase_score(forecasts, used, scale):
-    """PR-19.1's ratio: mean |label - forecast| over the scored origins, over `scale`."""
-    labels = np.array([t423_y[p] for p, _ in used])
-    return float(np.abs(labels - np.asarray(forecasts)).mean() / scale)
-
-
-_, t423_test_used = t423_rw_abs_errors(t423_test)
-t423_train_errors, t423_train_used = t423_rw_abs_errors(t423_train)
+t423_rw_frame = pd.DataFrame({
+    "fold_id": t423_fold.fold_id,
+    "origin": t423_fold.month_ends,
+    "target_value": t423_y,
+    "target_known_at": t423_known_at,
+    "rw_forecast": [
+        t423_y[source] if (source := t423_rw_source(p)) is not None else np.nan
+        for p in range(len(t423_fold.month_ends))
+    ],
+})
+t423_train_used = [(p, q) for p in t423_train if (q := t423_rw_source(p)) is not None]
+t423_test_used = [(p, q) for p in t423_test if (q := t423_rw_source(p)) is not None]
+assert all(t423_known_at[q] <= t423_fold.month_ends[p] for p, q in t423_train_used + t423_test_used)   # nothing unpublished
 assert len(t423_test_used) == len(t423_test) and len(t423_train_used) >= 90
-# (a) PR-15.1's in-sample-per-fold denominator, scored against the walk that defines it.
-# What this pins is the scorer's arithmetic: measured 2026-11-04, the identity breaks on a
-# label read from the source origin, on a dropped absolute value, on a sum in place of the
-# mean, and on a forecast that returns its own label. Both sides score the same origin
-# pairs, so the walk's choice of source origin cancels and is checked instead by the
-# published-source assert in t423_rw_abs_errors; (c) below reports what the walk scores
-# out of sample. An inverted ratio is invisible at 1.000 and no identity pinned there can
-# see it; Task 6b.1.1's scorer carries (b), whose synthetic mean is not 1 by construction.
-t423_rw_scale = float(t423_train_errors.mean())
-t423_invariant_1 = t423_mase_score(t423_rw_forecasts(t423_train_used), t423_train_used,
-                                   t423_rw_scale)
+# (a) PR-15.1's in-sample-per-fold denominator, scored against the walk that defines it, via
+# Task 6b.1.1's own scorer (`tests/shared/test_evaluation.py` pins its arithmetic directly)
+# rather than a second, one-off copy of the same identity.
+t423_rw_scale = mase_denominator(t423_rw_frame, t423_fold, T423_H, forecast_column="rw_forecast")
+t423_invariant_1 = mase_score(
+    t423_rw_frame.iloc[t423_train], {t423_fold.fold_id: t423_rw_scale}, forecast_column="rw_forecast",
+).mean
 assert abs(t423_invariant_1 - 1.0) <= 1e-12, t423_invariant_1
 # (c) reported, never asserted: the ratio is a property of the economy, not of the code.
-t423_oos_ratio = t423_mase_score(t423_rw_forecasts(t423_test_used), t423_test_used,
-                                 t423_rw_scale)
+t423_oos_ratio = mase_score(
+    t423_rw_frame.iloc[t423_test], {t423_fold.fold_id: t423_rw_scale}, forecast_column="rw_forecast",
+).mean
 t423_slipped = sum(p - q > T423_H + 1 for p, q in t423_train_used + t423_test_used)
 print("invariant_1 (a) in-sample MASE", format(t423_invariant_1, ".12f"),
       "; (c) out-of-sample ratio", round(t423_oos_ratio, 4), "reported, not asserted;",

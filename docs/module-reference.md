@@ -3071,6 +3071,80 @@ under the same candidate id.
 
 ---
 
+## src/abacus_core/evaluation.py
+
+Tasks 6b.1.1, 6b.1.2. A-14's generic scorer: MASE with seed dispersion
+(6b.1.1) and the secondary RMSE/MAE/acceleration-DA/auxiliary-R^2 battery
+(6b.1.2; rank IC deferred to V2). Deliberately separate from
+`benchmarks.harness`: the harness is fixed to the six-benchmark adapter
+shape built for Task 6a.2.4's comparison table; this module is generic over
+any model's own per-seed forecasts, including the ST-GNN's once Task 6a.EXE
+produces them.
+
+### Public API
+
+- `mase_denominator(frame, fold, horizon, *, forecast_column="forecast") ->
+  float`: generalizes the notebook's own `mase_denominator_rw` (Task 5.1.4) --
+  mean absolute matched-horizon-RW training error, restricted to `fold`'s own
+  training origins at or before `last_label_eligible_origin(fold, horizon)`.
+  Raises if no training row is eligible, or if every eligible error is zero
+  or non-finite (a scale of zero or less is not a valid MASE denominator).
+- `MaseResult(mean, median, per_fold)`, `mase_score(frame, denominators, *,
+  forecast_column="forecast") -> MaseResult`: per-`fold_id` MASE (mean
+  absolute `frame` error divided by that fold's own denominator), never
+  pooled into one ratio across folds -- a fold that is easy or hard must not
+  silently average into every other fold's own score. Raises if `frame`
+  names a `fold_id` missing from `denominators`.
+- `ratio_vs_reference(model_frame, reference_frame) -> float`: `mae(model) /
+  mae(reference)`; NaN (not a raise) when the reference's own MAE is zero,
+  since a zero-error reference denominator has no meaningful ratio.
+- `rmse(frame, *, forecast_column="forecast") -> float`, `mae(frame, *,
+  forecast_column="forecast") -> float`: plain pooled error statistics over
+  every row in `frame`.
+- `directional_accuracy(frame, prior_actuals, *, forecast_column="forecast")
+  -> float`: reuses `benchmarks.harness`'s own private `_directional_hits`
+  (the `tuning` module's own precedent for a private cross-module import),
+  so the acceleration-sign definition stays singular across both modules;
+  NaN when no row is scoreable.
+- `r_squared(y_true, y_pred) -> float`: a generic auxiliary R^2, not specific
+  to CPI inflation forecasting; raises on a shape mismatch, a zero-variance
+  `y_true`, or no finite pair (D-063's caveat: an auxiliary R^2 against a
+  near-flat target is not a meaningful fit statistic, so this function
+  refuses rather than returning a number next to zero variance).
+- `ensemble_mean_forecast(seed_predictions) -> pd.Series`: the per-origin
+  mean forecast across seeds; raises on an empty mapping.
+- `SeedDispersion(ensemble_value, per_seed_values, dispersion)`,
+  `score_with_seed_dispersion(metric_fn, seed_predictions, frame, *,
+  forecast_column="forecast") -> SeedDispersion`: the primary value scores
+  the **ensemble-mean forecast**, not an average of each seed's own metric --
+  the two differ for any nonlinear metric. `dispersion` is the sample
+  standard deviation (`ddof=1`) of each seed's own `metric_fn` value, `0.0`
+  for a single seed.
+- `n_eff(frame, horizon) -> float`: A-14's `n_eff ~= T_oos / h`, reported
+  alongside every significance statistic; matches
+  `benchmarks.harness.comparison_table`'s own `n_scored / h` convention,
+  generic over whichever already-scored frame the caller passes in.
+- `rank_ic(*args, **kwargs)`: raises `NotImplementedError` -- rank IC is V2
+  scope (Task 6b.1.2); not implemented in V1.
+
+### Tests
+
+`tests/shared/test_evaluation.py`: PR-19.1(a)'s own invariant -- the matched-
+horizon RW scored against itself over its own training window is exactly
+1.000 (floating-point tolerance) on every one of `blueprint_folds`' 104
+folds at every horizon in `(1, 3, 6, 12)` -- plus `mase_denominator`'s two
+raise cases, `mase_score`'s per-fold (never pooled) known-answer and
+missing-denominator cases, `ratio_vs_reference`'s known-answer and
+zero-reference-MAE cases, `rmse`/`mae` known answers, `directional_accuracy`'s
+known answer and no-scoreable-row case, `r_squared`'s
+perfect/mean-prediction/shape-mismatch/zero-variance/no-finite-pair cases,
+`ensemble_mean_forecast`'s averaging and empty-mapping cases,
+`score_with_seed_dispersion`'s ensemble-mean-vs-averaged-per-seed-error
+distinction, its sample-std dispersion and single-seed-zero cases, `n_eff`'s
+known answer and empty-frame case, and `rank_ic`'s `NotImplementedError`.
+
+---
+
 ## src/abacus_core/tuning/
 
 The Tasks 6a.1.1–6a.1.3 validation subpackage: the approved search protocol
