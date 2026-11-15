@@ -202,5 +202,26 @@ class SpawnedWorkerTests(unittest.TestCase):
         self.assertFalse(self.run_workers(2)["parent_initialised_cuda"])
 
 
+@unittest.skipUnless(CUDA, "needs a CUDA device")
+class SharedDevicePathTests(unittest.TestCase):
+    """Both entry points run on the GPU through model/device.py, and a same-device rerun is bit-identical (DU-008 (a))."""
+
+    def test_fit_one_rerun_is_bit_identical(self):
+        first, second = (fit_one(spec(epochs=2), inputs(), device="cuda") for _ in range(2))
+        self.assertEqual(first.losses, second.losses)
+        self.assertTrue(torch.equal(bits(first.h0), bits(second.h0)))
+        self.assertEqual([f.value for f in first.forecasts], [f.value for f in second.forecasts])
+
+    def test_fit_one_fold_rerun_is_bit_identical_and_returns_cpu_arrays(self):
+        from abacus_core.model.fold_fit import HeadSpec, NeuralSpec, fit_one_fold
+        from abacus_core.tuning.providers import SyntheticProvider
+        data = SyntheticProvider().fold_inputs(1, 0)
+        kwargs = dict(head=HeadSpec(3, 12), neural=NeuralSpec(0.003, 16, 0.1, 20), lam=0.2, seed=0, device="cuda")
+        first, second = (fit_one_fold(data, **kwargs) for _ in range(2))
+        self.assertEqual(first.test_predictions.tobytes(), second.test_predictions.tobytes())
+        self.assertEqual(first.losses, second.losses)
+        self.assertTrue(first.test_predictions.size and first.train_predictions.size)   # numpy: already on the host
+
+
 if __name__ == "__main__":
     unittest.main()

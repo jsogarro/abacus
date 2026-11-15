@@ -2657,6 +2657,27 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
   it read DU-001's oldest-vintage proxy; Food is contemporaneous throughout.
   The proxy and the early exclusions both end inside the development sample.
 
+### model/device.py — Task 6a.2.1 (GPU port), Task 8
+
+The one device path `walkforward.fit_one` and `fold_fit.fit_one_fold` share
+(D-080). It sits below both: `walkforward` imports `fold_fit` through
+`run_specs`, so `fold_fit` cannot import `walkforward`. Everything here is
+re-exported from `walkforward`, which keeps the notebook's imports unchanged;
+`cuda_preflight` stays in `walkforward`, because it spawns workers with that
+module's `_map_spawned`.
+
+- `DEVICES`, `CUBLAS_CONFIGS`, `check_device`, `require_cuda_ready`,
+  `device_class`, `cuda_determinism`: as described under `model/walkforward.py`.
+- `start_fit(device) -> torch.device`: checks the device; for `"cuda"` it calls
+  `require_cuda_ready` and `torch.cuda.reset_peak_memory_stats()`.
+- `require_on_gpu(device, modules) -> None`: for `"cuda"`, raises
+  `RuntimeError` ("not on the GPU") if any parameter is off the GPU. Called
+  right after the move, so a stuck module fails with this message and not with
+  a device-mismatch error from the first forward pass.
+- `finish_fit(device, modules) -> int`: 0 for `"cpu"`; for `"cuda"` it calls
+  `require_on_gpu`, synchronizes, and returns `max_memory_allocated()`, which
+  must be positive.
+
 ### model/walkforward.py — Tasks 6a.0.1, 6a.2.1, 6a.2.2, 6a.2.6
 
 The run matrix, the out-of-sample fit loop, the λ contrast and seed
@@ -3169,12 +3190,14 @@ from another (spec 2.5).
 - `lookback_windows(panels, positions, lookback) -> Tensor`: the causal
   window tensor for the given grid positions, left-padded and never reaching
   past an origin.
-- `fit_one_fold(inputs, *, head, neural, lam, seed) -> FitResult`: the joint
+- `fit_one_fold(inputs, *, head, neural, lam, seed, device="cpu") -> FitResult`: the joint
   OLS start, both heads, the encoder, the R-GAT and the decoder, then
   `fit_fixed_epochs`. The torch RNG is seeded **after** `fit_fold_heads` and
   immediately before the model is built, so the encoder is constructed from the
   same RNG state `model.walkforward.fit_one` uses; the heads are OLS-initialised,
-  so their own draw never enters a forecast. `FitResult` carries the held-out
+  so their own draw never enters a forecast. `device` goes through `model/device.py`
+  (`start_fit`, `finish_fit`), as in `fit_one`: the model and heads are built on
+  the CPU, then moved, and every array in the result is on the host. `FitResult` carries the held-out
   side — `test_positions`,
   `test_origins`, `test_predictions` (the only scorable array),
   `test_step_zero_predictions`, `test_labels` and `test_exclusions` — and the
@@ -3657,8 +3680,8 @@ the module that turns a staged candidate id into an actual fit. It is thin by
 design — every numeric decision lives in `model.fold_fit` and every data
 decision in the provider — and it adds only three things.
 
-- `class ProviderStagedRunner(provider)`: a frozen dataclass holding a
-  `DataProvider`.
+- `class ProviderStagedRunner(provider, device="cpu")`: a frozen dataclass holding a
+  `DataProvider` and the device `run` passes to `fit_one_fold`.
   - `fold_windows(horizon)` returns the provider's validation geometry, so the
     engine derives PR-3.14's scoring membership from the folds the fits use.
   - `run(cell, config_id, seed, folds)` decodes the id into the registry's head

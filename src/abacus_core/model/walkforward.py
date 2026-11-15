@@ -18,13 +18,11 @@ import copy
 import functools
 import gc
 import hashlib
-import importlib
 import itertools
 import math
 import multiprocessing
 import os
 import pickle
-import subprocess
 import sys
 import threading
 import time
@@ -33,7 +31,7 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import Future, ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
-from contextlib import closing, contextmanager
+from contextlib import closing
 from dataclasses import dataclass, replace
 from typing import NamedTuple, TypeVar, cast
 
@@ -47,6 +45,10 @@ from torch.utils.data import DataLoader
 from abacus_core.experiment_contracts import Forecast, last_label_eligible_origin
 from abacus_core.model.aux_labels import AuxiliaryLabels
 from abacus_core.model.dataset import Sample, WindowDataset
+from abacus_core.model import device as device_path   # fit_one reaches start_fit/finish_fit through it: one patchable copy
+from abacus_core.model.device import (  # noqa: F401  re-exported: the notebook and tests import them from here
+    CUBLAS_CONFIGS, DEVICES, check_device, cuda_determinism, device_class, require_cuda_ready,
+)
 from abacus_core.model.decoder import STGNN, MLPDecoder
 from abacus_core.model.ar_skip import N_SHORT_LAGS, SD_WINDOW, ArHead, build_ar_design
 from abacus_core.model.decomposition import (
@@ -67,59 +69,6 @@ from abacus_core.timing import FoldWindow
 
 ZERO_GRAPH_ARM = "arm5"             # A-2: Arm 5 zeroes h² for every node
 MODEL_ID = "stgnn"
-DEVICES = ("cpu", "cuda")
-CUBLAS_CONFIGS = (":4096:8", ":16:8")   # the two workspace settings cuBLAS documents as deterministic
-
-
-def check_device(device: str) -> None:
-    if device not in DEVICES:
-        raise ValueError(f"device must be one of {DEVICES}, not {device!r}")
-
-
-def _driver_version() -> str | None:
-    """The NVIDIA driver version from NVML, else from ``nvidia-smi``, else None (neither could be read)."""
-    try:
-        nvml = importlib.import_module("pynvml")
-        nvml.nvmlInit()
-        try:
-            version = nvml.nvmlSystemGetDriverVersion()
-        finally:
-            nvml.nvmlShutdown()
-        return version.decode() if isinstance(version, bytes) else str(version)
-    except Exception:   # best effort: fall through to nvidia-smi, then to None, and the fit goes on
-        pass
-    try:
-        done = subprocess.run(["nvidia-smi", "--query-gpu=driver_version", "--format=csv,noheader"],
-                              capture_output=True, text=True, check=True, timeout=30)
-        return done.stdout.strip().splitlines()[0].strip() or None
-    except Exception:
-        return None
-
-
-def device_class(device: str) -> dict[str, str | None]:
-    """What a fit ran on: recorded with every fit, outside any hash, so a root mixing hardware shows (D-080).
-
-    A ``cuda`` class initialises CUDA in the calling process, so a fit calls it in its own worker.
-    """
-    check_device(device)
-    if device == "cpu":
-        return {"device": "cpu", "torch": torch.__version__}
-    return {"device": "cuda", "gpu_name": torch.cuda.get_device_name(0), "cuda": torch.version.cuda,
-            "torch": torch.__version__, "driver": _driver_version()}
-
-
-def require_cuda_ready() -> None:
-    """Refuse a CUDA fit unless a GPU is visible and the process is set up for bit-identical refits (PR-19.6)."""
-    if not torch.cuda.is_available():
-        raise RuntimeError("CUDA is not available; run on device='cpu' or on a GPU box")
-    if os.environ.get("CUBLAS_WORKSPACE_CONFIG") not in CUBLAS_CONFIGS:
-        raise RuntimeError(f"CUBLAS_WORKSPACE_CONFIG must be one of {CUBLAS_CONFIGS}; cuBLAS is otherwise non-deterministic")
-    if torch.backends.cuda.matmul.allow_tf32 or torch.backends.cudnn.allow_tf32:
-        raise RuntimeError("TF32 must be off for matmul and cuDNN; it changes the forecasts")
-    if torch.backends.cudnn.benchmark:
-        raise RuntimeError("cudnn.benchmark must be off; autotuning picks kernels by timing")
-
-
 def _cuda_probe(_: int) -> float:
     return float(torch.ones(2, device="cuda").sum())
 
@@ -145,39 +94,6 @@ def cuda_preflight(device: str) -> None:
         raise RuntimeError(f"a spawned worker could not run a CUDA kernel: {error}") from error
     if sums != [2.0, 2.0]:
         raise RuntimeError(f"a spawned CUDA worker computed the wrong sum: {sums}")
-
-
-@contextmanager
-def cuda_determinism(device: str) -> Iterator[None]:
-    """Set the process up for CUDA fits, then put every setting back; a no-op for ``cpu``.
-
-    Call it before starting workers: spawned workers inherit the environment it sets, and
-    ``_init_spawned_worker`` copies the flags. ``PYTORCH_NVML_BASED_CUDA_CHECK`` makes ``torch.cuda.is_available``
-    ask NVML, so the parent creates no CUDA context of its own; ``tests/gpu`` checks that.
-    """
-    check_device(device)
-    if device == "cpu":
-        yield
-        return
-    names = ("CUBLAS_WORKSPACE_CONFIG", "PYTORCH_NVML_BASED_CUDA_CHECK")
-    saved_env = {name: os.environ.get(name) for name in names}
-    cudnn, matmul = torch.backends.cudnn, torch.backends.cuda.matmul
-    saved_flags = (cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic)
-    saved_precision = torch.get_float32_matmul_precision()   # allow_tf32 would round "medium" up to "high"
-    os.environ["CUBLAS_WORKSPACE_CONFIG"], os.environ["PYTORCH_NVML_BASED_CUDA_CHECK"] = ":4096:8", "1"
-    try:
-        matmul.allow_tf32 = cudnn.allow_tf32 = cudnn.benchmark = False
-        cudnn.deterministic = True
-        require_cuda_ready()
-        yield
-    finally:
-        cudnn.allow_tf32, cudnn.benchmark, cudnn.deterministic = saved_flags
-        torch.set_float32_matmul_precision(saved_precision)
-        for name, value in saved_env.items():
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
 
 
 def _positions(sample: Sample) -> list[int]:
@@ -556,11 +472,7 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu") -> FitRes
         raise RuntimeError("fit_one needs one torch thread; the thread count changes the forecasts (PR-19.6)")
     if not torch.are_deterministic_algorithms_enabled() or torch.is_deterministic_algorithms_warn_only_enabled():
         raise RuntimeError("fit_one needs torch.use_deterministic_algorithms(True) without warn_only (PR-19.6)")
-    target = torch.device(device)
-    on_cuda = target.type == "cuda"
-    if on_cuda:
-        require_cuda_ready()
-        torch.cuda.reset_peak_memory_stats()
+    target = device_path.start_fit(device)
     started = time.perf_counter()
     _, record = seed_everything(spec.seed)
     torch.manual_seed(spec.seed)
@@ -584,8 +496,7 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu") -> FitRes
     initial_head_state = {k: v.detach().clone() for k, v in head.state_dict().items()} if head is not None else None
     for module in (model, *heads):
         module.to(target)
-    if on_cuda and not all(p.device.type == "cuda" for module in (model, *heads) for p in module.parameters()):
-        raise RuntimeError("a model or head parameter is not on the GPU")
+    device_path.require_on_gpu(device, (model, *heads))
     edge_index, edge_type = inputs.edge_index.to(target), inputs.edge_type.to(target)
     scale = TargetScale(*(t.to(target) for t in inputs.scale))
     head_train = inputs.head_train.to(target) if inputs.head_train is not None else None
@@ -620,12 +531,7 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu") -> FitRes
                  seed=spec.seed, value=float(value), target_object=Forecast.FROZEN_TARGET_OBJECT)
         for origin, value in ((inputs.fold.month_ends[p], v) for p, v in zip(positions, out.pred[:, 0].tolist()))
     )
-    peak = 0
-    if on_cuda:
-        torch.cuda.synchronize()                 # the clock must not stop while kernels are still queued
-        peak = int(torch.cuda.max_memory_allocated())
-        if peak <= 0:
-            raise RuntimeError("a CUDA fit allocated no device memory; it did not run on the GPU")
+    peak = device_path.finish_fit(device, (model, *heads))
     return FitResult(
         spec=spec, forecasts=forecasts, losses=tuple(losses),
         h0=out.h0[:, -1].clone().cpu(),   # a view keeps all T steps
