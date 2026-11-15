@@ -5733,7 +5733,7 @@ import json
 import os
 import time
 
-from abacus_core.model.run_specs import VALIDATION_SEEDS, RunSpec
+from abacus_core.model.run_specs import DF_FLOOR, VALIDATION_SEEDS, RunSpec
 from abacus_core.model.walkforward import build_joint_fold_inputs_from_histories, ensemble, map_forked, run_matrix
 from abacus_core.tuning.oos import frozen_specs, load_authority, run_frozen_matrix
 
@@ -5768,6 +5768,9 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         t6a_full_specs = tuple(sorted(t6a_approved))
     else:
         raise ValueError(f"ABACUS_6A_PERIOD must be 'test' or 'validation', not {T6A_PERIOD!r}")
+    if any(s.df_floor != DF_FLOOR for s in t6a_full_specs):          # EDGE_INDEX holds the floor-30 graphs only (D-080)
+        raise ValueError(f"6a.EXE has only the df floor {DF_FLOOR} graphs; another floor needs its graphs built first")
+    t6a_heads = {s.horizon: (s.short_lag_count, s.volatility_window) for s in t6a_full_specs}   # the frozen AR head
     if "ABACUS_6A_ROOT" in os.environ:                                # an existing root fails now, not after the fits
         t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
         t6a_out.mkdir(parents=True, exist_ok=False)
@@ -5790,6 +5793,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         return build_joint_fold_inputs_from_histories(
             fold, h, panels, cpi_pi_target_frames, (t425_cpi,), graph.edge_index, graph.edge_type,
             cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG, arm=arm,
+            n_short_lags=t6a_heads[h][0], sd_window=t6a_heads[h][1], df_floor=DF_FLOOR,
         )
 
     t6a_deterministic, t6a_threads = torch.are_deterministic_algorithms_enabled(), torch.get_num_threads()

@@ -15,7 +15,8 @@ import pandas as pd
 
 from abacus_core.model.ar_skip import MAX_SD_WINDOW, MAX_SHORT_LAGS, MIN_SD_WINDOW, MIN_SHORT_LAGS, N_SHORT_LAGS, SD_WINDOW
 from abacus_core.model.fold_fit import (   # tuning's approved values, so a spec can only be one tuning can select
-    APPROVED_DF_FLOORS, APPROVED_DROPOUTS, APPROVED_EPOCHS, APPROVED_LAMBDAS, APPROVED_LEARNING_RATES, APPROVED_WIDTHS,
+    APPROVED_DF_FLOORS, APPROVED_DROPOUTS, APPROVED_EPOCHS, APPROVED_HEADS, APPROVED_LAMBDAS, APPROVED_LEARNING_RATES,
+    APPROVED_WIDTHS,
 )
 from abacus_core.model.tcn import DILATIONS_BY_HORIZON, HIDDEN_WIDTH
 from abacus_core.model.training import DROPOUT, EPOCHS, LEARNING_RATE
@@ -61,20 +62,22 @@ class RunSpec:
             raise ValueError("seed must be an integer in 0..2**32-1")
         if type(self.hidden) is not int or self.hidden not in APPROVED_WIDTHS:
             raise ValueError(f"hidden must be an approved width {sorted(APPROVED_WIDTHS)}")
-        if self.lr not in APPROVED_LEARNING_RATES:
+        if not isinstance(self.lr, float) or self.lr not in APPROVED_LEARNING_RATES:
             raise ValueError(f"lr must be an approved learning rate {sorted(APPROVED_LEARNING_RATES)}")
         if type(self.epochs) is not int or self.epochs not in APPROVED_EPOCHS:
             raise ValueError(f"epochs must be an approved budget {sorted(APPROVED_EPOCHS)}")
-        if self.dropout not in APPROVED_DROPOUTS:
+        if not isinstance(self.dropout, float) or self.dropout not in APPROVED_DROPOUTS:
             raise ValueError(f"dropout must be an approved dropout {sorted(APPROVED_DROPOUTS)}")
         if not math.isfinite(self.lam) or (self.lam != 0 if self.case == "cpi_only" else self.lam <= 0):
             raise ValueError("cpi_only needs lam = 0 and forecast_all needs a finite lam > 0 (PR-12.1)")
-        if self.lam not in APPROVED_LAMBDAS:
+        if not isinstance(self.lam, float) or self.lam not in APPROVED_LAMBDAS:
             raise ValueError(f"lam must be an approved lambda {sorted(APPROVED_LAMBDAS)}")
         if type(self.short_lag_count) is not int or not MIN_SHORT_LAGS <= self.short_lag_count <= MAX_SHORT_LAGS:
             raise ValueError(f"short_lag_count must be an integer in [{MIN_SHORT_LAGS}, {MAX_SHORT_LAGS}] (DU-005)")
         if type(self.volatility_window) is not int or not MIN_SD_WINDOW <= self.volatility_window <= MAX_SD_WINDOW:
             raise ValueError(f"volatility_window must be an integer in [{MIN_SD_WINDOW}, {MAX_SD_WINDOW}] (DU-005)")
+        if (self.short_lag_count, self.volatility_window) not in APPROVED_HEADS:
+            raise ValueError(f"(short_lag_count, volatility_window) must be an approved head {sorted(APPROVED_HEADS)}")
         if type(self.df_floor) is not int or self.df_floor not in DF_FLOORS:
             raise ValueError(f"df_floor must be one of {DF_FLOORS}")
 

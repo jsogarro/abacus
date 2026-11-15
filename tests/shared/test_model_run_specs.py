@@ -81,10 +81,18 @@ class RunMatrixTests(unittest.TestCase):
             with self.subTest(change=change), self.assertRaises(ValueError):
                 self.base(**change)
 
-    def test_head_bounds_are_inclusive(self):                          # DU-005: lags 1..12, window 2..12
-        for change in (dict(short_lag_count=1), dict(short_lag_count=12),
-                       dict(volatility_window=2), dict(volatility_window=12)):
-            with self.subTest(change=change):
+    def test_accepts_every_approved_head_and_only_those(self):        # spec A.7.1, inside DU-005's bounds
+        for lags, window in fold_fit.APPROVED_HEADS:
+            with self.subTest(head=(lags, window)):
+                self.base(short_lag_count=lags, volatility_window=window)
+        for lags, window in ((2, 5), (12, 2), (1, 2), (12, 12), (3, 7)):
+            with self.subTest(head=(lags, window)), self.assertRaisesRegex(ValueError, "approved head"):
+                self.base(short_lag_count=lags, volatility_window=window)
+
+    def test_rates_must_be_floats(self):                                # a bool or int compares equal but is not canonical
+        for change in (dict(dropout=0), dict(dropout=False), dict(lam=False), dict(lam=0),
+                       dict(case="forecast_all", lam=True), dict(lr=True)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
                 self.base(**change)
 
     def test_hyperparameters_include_head_and_floor(self):
@@ -114,7 +122,7 @@ class RunMatrixTests(unittest.TestCase):
 
     def test_approved_values_have_one_home(self):                     # run_specs reads fold_fit's, never a copy
         self.assertEqual(DF_FLOORS, tuple(sorted(fold_fit.APPROVED_DF_FLOORS)))
-        for name in ("APPROVED_WIDTHS", "APPROVED_EPOCHS", "APPROVED_LEARNING_RATES", "APPROVED_DROPOUTS",
+        for name in ("APPROVED_HEADS", "APPROVED_WIDTHS", "APPROVED_EPOCHS", "APPROVED_LEARNING_RATES", "APPROVED_DROPOUTS",
                      "APPROVED_LAMBDAS"):
             with self.subTest(name=name):
                 self.assertIs(getattr(run_specs, name), getattr(fold_fit, name))

@@ -634,23 +634,40 @@ class JointExecutionCellsTest(unittest.TestCase):
             self.drive({"ABACUS_6A_FULL": "1"}, tuple(enumerate_runs(horizons=(6,), fold_ids=(0,))))
         self.assertEqual(self.seen.frames, [])
 
-    def test_the_test_period_fits_the_freezes_settings_through_its_gate(self):
+    def retuned_freeze(self, df_floor):
+        """The synthetic freeze with its cpi_only cells moved to head A6 (6, 12), neural N2 and ``df_floor``."""
         import dataclasses
 
-        from abacus_core.model.run_specs import enumerate_runs
         from abacus_core.tuning.freeze import SelectedConfig, synthetic_test_freeze
         from abacus_core.tuning.registry import HEAD_PROFILES, NEURAL_PROFILES
 
         base = synthetic_test_freeze()
-        tuned = SelectedConfig(head=HEAD_PROFILES[5], neural=NEURAL_PROFILES[1], lambda_weight=0.0, df_floor=15)
-        record = dataclasses.replace(base, cells=tuple(
-            dataclasses.replace(c, selected=tuned, graph=dataclasses.replace(c.graph, df_floor=15))
+        tuned = SelectedConfig(head=HEAD_PROFILES[5], neural=NEURAL_PROFILES[1], lambda_weight=0.0, df_floor=df_floor)
+        return dataclasses.replace(base, cells=tuple(
+            dataclasses.replace(c, selected=tuned, graph=dataclasses.replace(c.graph, df_floor=df_floor))
             if c.cell.supervision == "cpi_only" else c for c in base.cells))
+
+    def test_the_test_period_fits_the_freezes_settings_through_its_gate(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        record = self.retuned_freeze(30)
         matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
         seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, freeze=record)[0]
         self.assertEqual(seen.authority, [("freeze.json", "expect.json"), (record, "expected")])
-        self.assertEqual({(s.hidden, s.epochs, s.short_lag_count, s.df_floor) for s in seen.specs}, {(32, 40, 6, 15)})
+        self.assertEqual({(s.hidden, s.epochs, s.short_lag_count, s.volatility_window, s.df_floor) for s in seen.specs},
+                         {(32, 40, 6, 12, 30)})
         self.assertEqual(len(seen.specs), len(matrix) // 2)
+        for call in seen.built:                                          # the inputs carry the frozen head, so fit_one agrees
+            self.assertEqual({k: call.kwargs[k] for k in ("n_short_lags", "sd_window", "df_floor")},
+                             {"n_short_lags": 6, "sd_window": 12, "df_floor": 30})
+
+    def test_a_freeze_at_another_df_floor_raises_before_any_frame_is_built(self):   # only floor-30 graphs exist here
+        from abacus_core.model.run_specs import enumerate_runs
+
+        with self.assertRaisesRegex(ValueError, "df floor"):
+            self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, tuple(enumerate_runs(horizons=(6,), fold_ids=(0,))),
+                       freeze=self.retuned_freeze(15))
+        self.assertEqual(self.seen.frames, [])
 
     def test_exe_runs_cpi_only_while_targets_are_cpi_only(self):       # #77, D-063: forecast_all would copy cpi_only
         from abacus_core.model.run_specs import enumerate_runs

@@ -2414,8 +2414,8 @@ machine. It imports `tcn`, `training`, `ar_skip`, `seeding`, `timing` and
   `DF_FLOOR = 30`: the residual-df floors a graph may be screened at (spec
   A.3), and the one the published graph used (3.1.2's `MIN_DF_RESID`).
 - `APPROVED_WIDTHS`, `APPROVED_EPOCHS`, `APPROVED_LEARNING_RATES`,
-  `APPROVED_DROPOUTS` and `APPROVED_LAMBDAS`: `fold_fit`'s sets (spec A.10,
-  A.11.1), re-exported, not copied.
+  `APPROVED_DROPOUTS`, `APPROVED_LAMBDAS` and `APPROVED_HEADS`: `fold_fit`'s
+  sets (spec A.7.1, A.10, A.11.1), re-exported, not copied.
 - `VALIDATION_SEEDS = (0, 1, 2)`: the seeds validation fits (DU-007); the
   out-of-sample matrix fits all of `seeding.SEEDS`.
 - `RunSpec`: a frozen, keyword-only, ordered dataclass with `horizon`,
@@ -2429,7 +2429,8 @@ machine. It imports `tcn`, `training`, `ar_skip`, `seeding`, `timing` and
   outside `0..2**32-1`, a `hidden`, `epochs`, `lr`, `dropout` or `lam` outside
   tuning's approved sets, so a spec is always one tuning could select, a `lam`
   that breaks the case rule (`cpi_only` needs exactly 0, `forecast_all` a
-  value above 0),
+  value above 0), an `lr`, `dropout` or `lam` that is not a float, a
+  `(short_lag_count, volatility_window)` pair outside `APPROVED_HEADS`,
   a short-lag count or volatility window outside `ar_skip`'s DU-005 bounds, or
   a `df_floor` not in `DF_FLOORS`. `hyperparameters` returns `{"lr", "hidden",
   "dropout", "lam", "epochs", "short_lag_count", "volatility_window", "df_floor"}`.
@@ -2675,7 +2676,8 @@ either is missing or when determinism is set to `warn_only`.
   λ = 0 and `forecast_all` a finite λ > 0 (PR-12.1), the arm is one of
   `ARMS`, the horizon is on the ladder, the fold id and seed are
   non-negative ints, the width, epochs, lr, dropout and λ are in tuning's
-  approved sets (`fold_fit.APPROVED_*`), the AR head is within
+  approved sets (`fold_fit.APPROVED_*`, the three rates as floats), the AR
+  head is an approved pair within
   DU-005's bounds and the floor is one of `DF_FLOORS`. `hyperparameters`
   returns `{lr, hidden, dropout, lam, epochs, short_lag_count,
   volatility_window, df_floor}`.
@@ -2917,7 +2919,7 @@ from another (spec 2.5).
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
-`test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (25),
+`test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (26),
 `test_model_ar_skip.py` (81), `test_model_decomposition.py` (108),
 `test_model_aux_labels.py` (27), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (69) and
 `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
