@@ -25,7 +25,7 @@ NOTEBOOK = ROOT / "notebook/Abacus_Unified_STGNN_FINAL.ipynb"
 # subpackage are each listed module by module: both fit on tensors or frames
 # the notebook already holds and read no file, so neither can acquire, cache,
 # derive or materialize anything. `tuning.oos` is listed alone: it reads only
-# the freeze and expectation files the caller names and writes nothing (D-080).
+# the freeze and expectation files the caller names and writes nothing (D-087).
 # A new module is added here by name, never by prefix.
 READ_ONLY_CORE = (
     "abacus_core", "abacus_core.timing", "abacus_core.temporal", "abacus_core.experiment_contracts",

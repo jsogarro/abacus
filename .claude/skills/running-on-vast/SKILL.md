@@ -105,7 +105,7 @@ need a different path.
      ```
 
      The test period refuses to start without a verified freeze and its expected
-     context (D-080); give both paths as the container sees them.
+     context (D-087); give both paths as the container sees them.
      Only `ABACUS_6A_*` variables reach the container. A headless run stops
      itself after the config's `max_runtime_hours`; pass `--max-hours <h>` (or
      `ABACUS_RUN_MAX_HOURS`) for the runtime the caps actually leave, so a hung cell
