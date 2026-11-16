@@ -5644,7 +5644,8 @@ print("auxiliary levels:", t6a_aux.levels.shape, "- cells emptied for lacking an
 T6A_NULLED_CELLS = 5                                                  # D-089: five cells on this snapshot; a change is a data change to look at
 if len(t6a_aux.nulled_cells) != T6A_NULLED_CELLS:
     raise ValueError(f"expected {T6A_NULLED_CELLS} emptied auxiliary cells, found {len(t6a_aux.nulled_cells)}: {t6a_aux.nulled_cells}")
-if not all(frame.index.equals(t6a_grid) for frame in (t6a_aux.levels, t6a_aux.endpoint_known_at, t6a_aux.oldest_levels)):
+t6a_aux_frames = (t6a_aux.levels, t6a_aux.endpoint_known_at, t6a_aux.oldest_levels)
+if not all(frame.index.equals(t6a_grid) for frame in t6a_aux_frames):
     raise ValueError("an auxiliary frame is not on the month grid")
 for h, t6a_frame in cpi_pi_target_frames.items():                   # column 0 is the frozen first-release CPI target
     t6a_cpi_label = build_auxiliary_labels(
@@ -5706,7 +5707,8 @@ if not t6a_refit.losses == t6a_results[0].losses:
 if not [f.value for f in t6a_refit.forecasts] == [f.value for f in t6a_results[0].forecasts]:
     raise RuntimeError("the seed-0 refit's forecasts are not bit-identical")
 t6a_by_case = {case: [r for r in t6a_results if r.spec.case == case] for case in CASES}
-if not any(a.losses != b.losses for a, b in zip(*t6a_by_case.values())):   # K = 30: λ now weights the auxiliary labels (D-062)
+# K = 30: λ now weights the auxiliary labels (D-062)
+if not any(a.losses != b.losses for a, b in zip(*t6a_by_case.values())):
     raise RuntimeError("the two cases produced identical losses at K = 30")
 t6a_ensemble = ensemble(t6a_results)
 if not len(t6a_ensemble) == len(CASES) * len(t6a_test_pos):
@@ -5763,17 +5765,26 @@ try:
         write_fit(t6a_result, t6a_root, code_commit=T6A_SMOKE_COMMIT, prereg_hash=T6A_PREREG_HASH,
                   freeze_digest=None)   # the smoke fit runs outside any tuning freeze
     t6a_paths = list(iter_fits(t6a_root))
-    assert len(t6a_paths) == len(t6a_results)
-    assert {*t6a_paths} == {artefact_dir(t6a_root, r.spec) for r in t6a_results}
+    if len(t6a_paths) != len(t6a_results):
+        raise RuntimeError(f"{len(t6a_paths)} fits on disk, not {len(t6a_results)}")
+    if {*t6a_paths} != {artefact_dir(t6a_root, r.spec) for r in t6a_results}:
+        raise RuntimeError("the fits on disk are not the fits written")
     for t6a_result in t6a_results:
         t6a_stored = read_fit(artefact_dir(t6a_root, t6a_result.spec), freeze_digest=None)
-        assert (t6a_stored.manifest.seed, t6a_stored.manifest.arm) == (t6a_result.spec.seed, t6a_result.spec.arm)
-        assert np.array_equal(t6a_stored.arrays["h0"], t6a_result.h0.numpy())
-        assert all(np.array_equal(t6a_stored.arrays[f"attention_{i}"], a.numpy()) for i, a in enumerate(t6a_result.attention))
-        assert [f["value"] for f in t6a_stored.record["forecasts"]] == [f.value for f in t6a_result.forecasts]
-        assert [f["origin"] for f in t6a_stored.record["forecasts"]] == [month_ends[p].isoformat() for p in t6a_test_pos]
-        assert [(e["position"], e["month"], e["reason"], e["detail"]) for e in t6a_stored.record["exclusions"]] == [
-            (e.position, str(e.month), e.reason, e.detail) for e in t6a_inputs.test_exclusions]
+        if (t6a_stored.manifest.seed, t6a_stored.manifest.arm) != (t6a_result.spec.seed, t6a_result.spec.arm):
+            raise RuntimeError("a stored fit's seed or arm differs from the spec")
+        if not np.array_equal(t6a_stored.arrays["h0"], t6a_result.h0.numpy()):
+            raise RuntimeError("a stored encoder output differs from the fit's")
+        if not all(np.array_equal(t6a_stored.arrays[f"attention_{i}"], a.numpy())
+                   for i, a in enumerate(t6a_result.attention)):
+            raise RuntimeError("a stored attention array differs from the fit's")
+        if [f["value"] for f in t6a_stored.record["forecasts"]] != [f.value for f in t6a_result.forecasts]:
+            raise RuntimeError("a stored forecast differs from the fit's")
+        if [f["origin"] for f in t6a_stored.record["forecasts"]] != [month_ends[p].isoformat() for p in t6a_test_pos]:
+            raise RuntimeError("a stored forecast origin differs from the retained origins")
+        if [(e["position"], e["month"], e["reason"], e["detail"]) for e in t6a_stored.record["exclusions"]] != [
+                (e.position, str(e.month), e.reason, e.detail) for e in t6a_inputs.test_exclusions]:
+            raise RuntimeError("a stored exclusion differs from the declared one")
     t6a_bytes = sum(p.stat().st_size for p in t6a_root.rglob("*") if p.is_file())   # the fits only
     t6a_panel = pd.concat([panel_from_ensemble(
         [e for e in t6a_ensemble if e.case == t6a_case], cpi_pi_target_frames, model_id="stgnn",
@@ -5784,7 +5795,8 @@ try:
                                               code_commit=T6A_SMOKE_COMMIT, freeze_digest=None), freeze_digest=None)
     pd.testing.assert_frame_equal(t6a_stored_panel.panel, t6a_panel.sort_values(
         ["model_id", "case", "arm", "fold_id", "h", "origin"], kind="mergesort").reset_index(drop=True))
-    assert len(t6a_stored_panel.panel) == len(t6a_ensemble) and t6a_stored_panel.panel["scored"].any()
+    if len(t6a_stored_panel.panel) != len(t6a_ensemble) or not t6a_stored_panel.panel["scored"].any():
+        raise RuntimeError("the stored panel is short or scores no row")
 finally:
     shutil.rmtree(t6a_root)
 print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder output, attention, forecasts, origins and",
@@ -5890,11 +5902,14 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             if len(t6a_configs) > 1:
                 raise ValueError(f"horizon {t6a_key[0]} case {t6a_key[1]} holds more than one configuration; a panel row set has one config_id")
             t6a_config_ids[t6a_key] = config_digest(dict(next(iter(t6a_configs))))
-        t6a_scales = mase_denominators.set_index(["fold_id", "horizon_m"])["mase_denominator"]   # the panel's MASE reference, checked before any fit
-        t6a_no_scale = sorted(k for k in {(s.fold_id, s.horizon) for s in t6a_full_specs}
-                              if not (k in t6a_scales.index and np.isfinite(t6a_scales.loc[k]) and t6a_scales.loc[k] > 0))
+        # the panel's MASE reference, checked before any fit
+        t6a_scales = mase_denominators.set_index(["fold_id", "horizon_m"])["mase_denominator"]
+        t6a_no_scale = sorted(
+            k for k in {(s.fold_id, s.horizon) for s in t6a_full_specs}
+            if not (k in t6a_scales.index and np.isfinite(t6a_scales.loc[k]) and t6a_scales.loc[k] > 0))
         if t6a_no_scale:
-            raise ValueError(f"no finite positive MASE scale for (fold_id, horizon) {t6a_no_scale}; the panel could not be written")
+            raise ValueError(
+                f"no finite positive MASE scale for (fold_id, horizon) {t6a_no_scale}; the panel could not be written")
         t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
         t6a_out.mkdir(parents=True, exist_ok=False)
     t6a_clock = {"start": time.perf_counter()}

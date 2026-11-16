@@ -884,7 +884,7 @@ class JointExecutionCellsTest(unittest.TestCase):
     def test_exe_and_smoke_cells_have_no_bare_assert(self):
         import ast
 
-        for cell_id in (EXE_CELL_ID, SMOKE_CELL_ID):
+        for cell_id in (EXE_CELL_ID, SMOKE_CELL_ID, "t6a5-run"):
             with self.subTest(cell=cell_id):
                 self.assertEqual([n.lineno for n in ast.walk(ast.parse(cell_source(cell_id))) if isinstance(n, ast.Assert)], [])
 
