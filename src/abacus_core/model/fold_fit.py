@@ -75,6 +75,7 @@ from torch import Tensor
 from ..seeding import seed_everything
 from ..timing import FoldWindow
 from .ar_skip import AR_HORIZONS, ArDesign, ArHead, build_ar_design
+from . import device as device_path
 from .decomposition import (
     COMPONENT_NODES,
     DecompHead,
@@ -465,6 +466,7 @@ def fit_one_fold(
     neural: NeuralSpec,
     lam: float,
     seed: int,
+    device: str = "cpu",
 ) -> FitResult:
     """Fit one fold for one approved configuration and one seed.
 
@@ -477,7 +479,12 @@ def fit_one_fold(
     The returned ``test_predictions`` are the fitted model's output on this
     fold's held-out test origins — one call covers one fold, never several, and
     never the concatenated scored origin set across folds.
+
+    ``device`` is ``"cpu"`` or ``"cuda"`` and goes through ``model/device.py``, the same
+    path ``walkforward.fit_one`` takes.  Everything is built on the CPU, so every device
+    starts from the same weights, then moved; the outputs come back on the CPU.
     """
+    target = device_path.start_fit(device)
     weight = _check_lambda(lam)
     _check_seed(seed)
     horizon = inputs.horizon
@@ -545,11 +552,19 @@ def fit_one_fold(
         scale,
     )
     heads = (ar_head, decomp_head)
+    for module in (model, *heads):
+        module.to(target)
+    device_path.require_on_gpu(device, (model, *heads))
     optimizer = make_optimizer(model, linear_heads=heads, lr=neural.learning_rate)
+
+    edge_index, edge_type = inputs.graph.edge_index.to(target), inputs.graph.edge_type.to(target)
+    device_scale = TargetScale(scale.mean.to(target), scale.scale.to(target))
+    x, x_ar, x_spread, y, device_mask = (t.to(target) for t in (x, x_ar, x_spread, y, mask))
+    x_test, x_ar_test, x_spread_test = (t.to(target) for t in (x_test, x_ar_test, x_spread_test))
 
     def predict(windows: Tensor, ar_features: Tensor, spread_features: Tensor) -> Tensor:
         out: ModelOutput = model(
-            windows, inputs.graph.edge_index, inputs.graph.edge_type,
+            windows, edge_index, edge_type,
             linear_terms(ar_head, decomp_head, ar_features, spread_features),
         )
         return out.pred
@@ -559,6 +574,7 @@ def fit_one_fold(
             predict(windows, ar_features, spread_features)
             .detach()
             .to(torch.float64)
+            .cpu()
             .numpy()
             .copy()
         )
@@ -573,7 +589,7 @@ def fit_one_fold(
 
     def step() -> Tensor:
         return supervised_loss(
-            predict(x, x_ar, x_spread), y, mask, scale, lam=weight,
+            predict(x, x_ar, x_spread), y, device_mask, device_scale, lam=weight,
             n_aux=len(inputs.target_nodes) - 1,
         )
 
@@ -585,6 +601,8 @@ def fit_one_fold(
     with torch.no_grad():
         train_fitted = snapshot(x, x_ar, x_spread)
         test_fitted = snapshot(x_test, x_ar_test, x_spread_test)
+
+    device_path.finish_fit(device, (model, *heads))
 
     test_exclusions: dict[str, int] = {}
     for exclusion in test_rows.exclusions:
