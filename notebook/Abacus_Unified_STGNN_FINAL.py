@@ -5890,6 +5890,11 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             if len(t6a_configs) > 1:
                 raise ValueError(f"horizon {t6a_key[0]} case {t6a_key[1]} holds more than one configuration; a panel row set has one config_id")
             t6a_config_ids[t6a_key] = config_digest(dict(next(iter(t6a_configs))))
+        t6a_scales = mase_denominators.set_index(["fold_id", "horizon_m"])["mase_denominator"]   # the panel's MASE reference, checked before any fit
+        t6a_no_scale = sorted(k for k in {(s.fold_id, s.horizon) for s in t6a_full_specs}
+                              if not (k in t6a_scales.index and np.isfinite(t6a_scales.loc[k]) and t6a_scales.loc[k] > 0))
+        if t6a_no_scale:
+            raise ValueError(f"no finite positive MASE scale for (fold_id, horizon) {t6a_no_scale}; the panel could not be written")
         t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
         t6a_out.mkdir(parents=True, exist_ok=False)
     t6a_clock = {"start": time.perf_counter()}

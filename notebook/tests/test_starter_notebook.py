@@ -1049,6 +1049,20 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertEqual(self.seen.panel_writes, [])
         self.assertEqual((self.seen.frames, self.seen.fit_writes), ([], []))         # refused before any frame or fit
 
+    def test_exe_refuses_a_missing_mase_scale_before_any_fit(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
+        for bad in (float("nan"), 0.0, None):                                        # None drops the pair; the others are unusable scales
+            with self.subTest(scale=bad):
+                rows = {"fold_id": [0, 1, 0], "horizon_m": [6, 6, 12], "mase_denominator": [1.0, 2.0, 3.0]}
+                if bad is not None:
+                    rows = {"fold_id": [0, 1, 0, 1], "horizon_m": [6, 6, 12, 12], "mase_denominator": [1.0, 2.0, 3.0, bad]}
+                with self.assertRaisesRegex(ValueError, r"MASE scale.*\(1, 12\)"):
+                    self.with_root(FROZEN, matrix, overrides={"mase_denominators": pd.DataFrame(rows)})
+                self.assertEqual(self.seen.frames, [])
+                self.assertEqual(self.seen.fit_writes, [])
+
     def test_exe_refuses_a_short_stored_panel(self):
         from abacus_core.model.run_specs import enumerate_runs
 
