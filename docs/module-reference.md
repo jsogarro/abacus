@@ -3235,15 +3235,18 @@ decision in the provider — and it adds only three things.
     screening id and a call naming more than one fold. The candidate's df floor
     is passed to `fold_inputs`, so a cross-block candidate at floor 15 or 20 is
     fitted on that floor's graph; a floor the provider does not hold is refused
-    there, naming the floor and the floors present. A provider failure
-    propagates rather than becoming a score.
+    there, naming the floor and the floors present, and the runner re-checks the
+    served graph's own `df_floor` so a provider that ignored the argument cannot
+    fit one floor while recording another. A provider failure propagates rather
+    than becoming a score.
   - `run_head_screen(horizon, head_id)` screens one A.7.1 head profile across
     every fold at the horizon through `screen_head` and returns a
     `HeadScreenRecord`. It refuses an unapproved head id.
 
 `tests/shared/test_tuning_runner.py` covers the record's alignment and labels,
-the refusals, the screen across folds, the floor pass-through, lambda changing
-the fit when auxiliary targets exist, and the decoder-zero contract from both
+the refusals, the screen across folds, the floor pass-through and the refused
+floor-ignoring provider, a `forecast_all` cell fitted at its lambda through the
+runner, and the decoder-zero contract from both
 ends: `STGNN(..., decoder_zero=True)` bitwise equal to `linear_prediction` with a
 deliberately non-zero decoder, and `screen_head` bitwise equal to a fit's own
 `test_step_zero_predictions`.

@@ -12,8 +12,8 @@ What is real and what is not
 ----------------------------
 ``RealDataProvider`` **implements** the contract: given the canonical folds, the
 per-origin as-of level histories, the adopted level representation, the
-publication dates, the DU-001 proxy tags and the per-``(horizon, fold)`` graph,
-it builds the panels through :func:`~abacus_core.model.tensors.build_panel_tensor`
+publication dates, the DU-001 proxy tags and one graph per
+``(horizon, fold, df floor)``, it builds the panels through :func:`~abacus_core.model.tensors.build_panel_tensor`
 and the labels through :func:`~abacus_core.model.aux_labels.build_auxiliary_labels`.
 The panels and histories must cover every origin a fold touches, training and
 test alike: a fold's held-out rows are built from the same as-of inputs, so a
@@ -748,13 +748,6 @@ class SyntheticProvider:
             )
             for horizon in horizons
         }
-        for fold_set in folds.values():
-            last = fold_set[-1]
-            if last.test_positions[-1] >= periods:
-                raise ReadinessError(
-                    "periods is too short for folds_per_horizon at "
-                    f"fold_step_months {fold_step_months}"
-                )
         levels = self._series(months, seed)
         representation = levels.copy()
         for node in SYNTHETIC_LOG_NODES & set(levels.columns):
