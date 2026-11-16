@@ -304,10 +304,13 @@ full-matrix run is, for example,
 The test period also needs `ABACUS_6A_FREEZE` and `ABACUS_6A_EXPECT`, a verified
 freeze and its expected context as paths the container can read, and refuses to
 start without them (D-087).
-On the CPU (`ABACUS_6A_DEVICE` unset), the fit loop runs one-thread worker processes, so wall time scales with
-vCPUs; size `ABACUS_6A_WORKERS` a little below the vCPU count. On CUDA, the registered path (DU-008), every spawned
-worker holds its own CUDA context on the GPU, so GPU memory and contexts bound `ABACUS_6A_WORKERS`, not vCPUs (see
-`fit_workers`). The forwarded settings are recorded in
+On the CPU (`ABACUS_6A_DEVICE` unset), the fit loop runs one-thread worker
+processes, so wall time scales with vCPUs; size `ABACUS_6A_WORKERS` a little
+below the vCPU count. On CUDA, the registered path (DU-008), every spawned
+worker holds its own CUDA context, plus the inputs of the groups in flight.
+`fit_workers` still caps the count by host memory and prints the cap, but GPU
+memory and the per-worker contexts are the practical limit, not vCPUs; measure
+on the box before raising `ABACUS_6A_WORKERS`. The forwarded settings are recorded in
 `timing.json`.
 
 Everything a run produces lands in `$HOME/abacus/outputs/<run>/`, even when a
