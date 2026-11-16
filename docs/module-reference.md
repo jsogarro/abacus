@@ -3925,7 +3925,49 @@ is claimed. That is why verification takes an external context.
   or a test can never be mistaken for a real selection.
 - `class FreezeViolation(ContractViolation)`: the single refusal type.
 
-### tuning/cli.py — Tasks 6a.1.1–6a.1.3
+### tuning/bundle.py — Task 6a.EXE-PREGATE2
+
+The canonical validation-input bundle: the one seam between the notebook, which
+alone can assemble `CanonicalInputs`, and `run-validation`, which must read
+exactly what the notebook read. It fits nothing, reads no provider file and runs
+no search — it is the payload format, the manifest, the loader and the two
+freeze checks.
+
+- `write_bundle(inputs, records, out, *, code_commit, project_root,
+  generated_at_utc=None, environment=None) -> str`: writes the grid, folds,
+  as-of frames, CPI and component histories, graphs, label tables and proxy
+  metadata as `.npy`/`.npz` payload files, then `manifest.json` **last**, so a
+  half-written directory is not a bundle. Returns the `content_digest`.
+  `records` must cover exactly the keys of `inputs.graphs`.
+- `load_bundle(path) -> LoadedBundle`: verifies every payload file's SHA-256
+  against the manifest and the manifest's `content_digest` against those pairs
+  *before* interpreting any value, then rebuilds the `CanonicalInputs` and
+  re-checks the rebuilt fold set. A mismatch raises `BundleError` naming the
+  file or field.
+- `fold_graph_from_record(record, nodes) -> FoldGraph`: the only bridge from a
+  `GraphRecord` to the engine's graph. `FoldGraph` carries no weights, so it
+  reproduces `model.edges.build_edge_index` for a macro-to-macro `EdgeSet` —
+  edges sorted by source then target position, one relation per edge, positions
+  from the bundle's frozen node order.
+- `graph_digest_for(bundle, horizon, floor, kind) -> str`: one cell's digest,
+  SHA-256 over the canonical JSON of the sorted `(fold_id, digest)` pairs, so
+  any fold's graph changing moves the cell's digest. `kind` is
+  `candidate_digest`, `raw_digest` or `final_digest`.
+- `verify_freeze_graphs(bundle, record) -> None`: refuses a freeze whose
+  `GraphProvenance` disagrees with the bundle, naming the cell, the horizon, the
+  floor and both digests. It never calls `require_frozen`; the freeze's own
+  authority is `check-freeze`'s job.
+- `fold_set_digest(inputs)` and `code_digest(project_root)`: the two digests the
+  manifest records besides the content digest.
+
+`tests/shared/test_tuning_bundle.py` covers the round trip (including the proxy
+metadata and the environment record), the fold-graph bridge against a real
+`EdgeSet`, the manifest's authority over a mutated, truncated or missing file,
+digest coverage per floor, the freeze check, and the handoff from a loaded
+bundle to the provider `run-validation` builds. The payload digest check was
+mutation-tested: skipping it fails three manifest-authority cases.
+
+### tuning/cli.py — Tasks 6a.1.1–6a.1.3, 6a.EXE-PREGATE2
 
 The explicit command modes, and the only place a command's output is decided.
 No command in this stage fits a model, acquires data or reads a stored
@@ -3935,18 +3977,19 @@ fitted until `main` is called — and the registry and freeze modules are
 imported inside their commands so `plan` keeps the lighter import surface.
 
 - `build_parser() -> argparse.ArgumentParser`: `plan`, `registry`,
-  `check-freeze PATH [--expect FILE] [--require-real]` and `run-validation`.
+  `check-freeze PATH [--expect FILE] [--require-real]` and
+  `run-validation --inputs PATH --device {cpu,cuda} --output PATH`.
 - `main(argv=None) -> int`: dispatch and exit status. `plan` prints the active
   record's name, digest, readiness, cells, rounds, cross block, inherited cells
   and the fit budget of all three approved records; `registry` prints the
   literal tables and `registry_digest()`; `check-freeze` loads a document,
   builds the approved context (plus `--expect`'s manifests, geometry and
   masks), prints the check and returns 1 on a contradiction or, with
-  `--require-real`, on a refusal from `require_frozen`. `run-validation` fails
-  closed: `canonical_provider()` raises `ReadinessError` because the canonical
-  folds, panels and histories do not exist in this checkout, so the command
-  prints the blocking reasons and `fits performed: 0` and returns 1. It builds
-  no runner and calls neither `run_plan` nor `run_staged_search`.
+  `--require-real`, on a refusal from `require_frozen`. `run-validation`
+  verifies the canonical bundle, builds the provider from the verified inputs,
+  runs `run_staged_search` with `ProviderStagedRunner` on the requested device
+  and writes the per-cell selection with its trace as JSON. It writes no freeze
+  and runs no out-of-sample pass.
 - `expected_context(expect_path: str | None) -> ExpectedContext`: the approved
   context, plus the manifests, geometry and masks of the `--expect` file when
   one is named; unknown fields raise `FreezeViolation`. `check-freeze` and
