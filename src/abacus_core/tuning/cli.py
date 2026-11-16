@@ -138,6 +138,26 @@ def build_parser() -> argparse.ArgumentParser:
             "records the data it was selected on and this command cannot invent them"
         ),
     )
+    freeze.add_argument(
+        "--mase-reference",
+        metavar="PATH",
+        required=True,
+        help=(
+            "the MASE reference the selection was scored on, as JSON with reference_id, "
+            "scale_rule, sample_start, sample_end and digest; a freeze records it and this "
+            "command cannot invent it"
+        ),
+    )
+    freeze.add_argument(
+        "--benchmark-status",
+        metavar="PATH",
+        required=True,
+        help=(
+            "the benchmark rows as a JSON list of {benchmark_id, horizon, status, "
+            "candidate_id, detail, results_digest}; an empty list records that no benchmark "
+            "was evaluated, which is a first-class outcome"
+        ),
+    )
     freeze.add_argument("--out", metavar="PATH", required=True, help="where to write the freeze")
     freeze.add_argument(
         "--freeze-id", metavar="ID", required=True, help="the record's identifier"
@@ -377,7 +397,13 @@ def _run_validation_command(inputs_path: str, device: str, output_path: str) -> 
 
 
 def _run_freeze_command(
-    inputs_path: str, selection_path: str, expect_path: str, out_path: str, freeze_id: str
+    inputs_path: str,
+    selection_path: str,
+    expect_path: str,
+    mase_path: str,
+    benchmark_path: str,
+    out_path: str,
+    freeze_id: str,
 ) -> int:
     """Build a freeze record from a verified bundle and a recorded selection.
 
@@ -388,8 +414,14 @@ def _run_freeze_command(
     import json
 
     from .bundle import BundleError, load_bundle
-    from .freeze import FreezeViolation, write_freeze
+    from .freeze import BenchmarkFreeze, FreezeViolation, MaseReference, write_freeze
     from .freeze_build import FreezeBuildError, build_freeze
+
+    def load(path: str, what: str) -> object:
+        try:
+            return json.loads(Path(path).read_bytes())
+        except (OSError, ValueError) as error:
+            raise FreezeBuildError(f"the {what} is unreadable: {error}") from error
 
     try:
         bundle = load_bundle(inputs_path)
@@ -397,22 +429,43 @@ def _run_freeze_command(
         print(f"FAIL: the input bundle is unusable: {error}")
         return 1
     try:
-        selection: object = json.loads(Path(selection_path).read_bytes())
-    except (OSError, ValueError) as error:
-        print(f"FAIL: the selection is unreadable: {error}")
-        return 1
-    if not isinstance(selection, dict):
-        print("FAIL: the selection must be a JSON object")
-        return 1
-    try:
+        selection = load(selection_path, "selection")
+        if not isinstance(selection, dict):
+            raise FreezeBuildError("the selection must be a JSON object")
+        reference = load(mase_path, "MASE reference")
+        if not isinstance(reference, dict):
+            raise FreezeBuildError("the MASE reference must be a JSON object")
+        rows = load(benchmark_path, "benchmark status")
+        if not isinstance(rows, list):
+            raise FreezeBuildError("the benchmark status must be a JSON list")
         expected = expected_context(expect_path)
-    except (FreezeViolation, OSError) as error:
-        print(f"FAIL: the expectation file is unusable: {error}")
-        return 1
-
-    try:
-        record = build_freeze(bundle, selection, expected, freeze_id=freeze_id)
-    except FreezeBuildError as error:
+        record = build_freeze(
+            bundle,
+            selection,
+            expected,
+            freeze_id=freeze_id,
+            mase_reference=MaseReference(
+                reference_id=str(reference["reference_id"]),
+                scale_rule=str(reference["scale_rule"]),
+                sample_start=str(reference["sample_start"]),
+                sample_end=str(reference["sample_end"]),
+                digest=str(reference["digest"]),
+            ),
+            benchmarks=tuple(
+                BenchmarkFreeze(
+                    benchmark_id=str(row["benchmark_id"]),
+                    horizon=int(row["horizon"]),
+                    status=row["status"],
+                    candidate_id=None if row.get("candidate_id") is None else str(row["candidate_id"]),
+                    detail=str(row["detail"]),
+                    results_digest=(
+                        None if row.get("results_digest") is None else str(row["results_digest"])
+                    ),
+                )
+                for row in rows
+            ),
+        )
+    except (FreezeBuildError, FreezeViolation, KeyError, TypeError, ValueError) as error:
         print(f"FAIL: {error}")
         return 1
     try:
@@ -424,6 +477,7 @@ def _run_freeze_command(
     print(f"freeze: {record.freeze_id}")
     print(f"digest: {digest}")
     print(f"cells: {len(record.cells)}")
+    print(f"benchmarks: {len(record.benchmarks)}")
     print(f"test-only: {'yes' if record.test_only else 'no'}")
     print(f"complete: {'yes' if record.complete else 'no'}")
     for cell in record.cells:
@@ -450,7 +504,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_validation_command(arguments.inputs, arguments.device, arguments.output)
     if arguments.command == "freeze":
         return _run_freeze_command(
-            arguments.inputs, arguments.selection, arguments.expect, arguments.out, arguments.freeze_id
+            arguments.inputs,
+            arguments.selection,
+            arguments.expect,
+            arguments.mase_reference,
+            arguments.benchmark_status,
+            arguments.out,
+            arguments.freeze_id,
         )
     parser.error(f"unknown command {arguments.command!r}")
     return 2

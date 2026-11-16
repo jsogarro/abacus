@@ -3972,7 +3972,8 @@ mutation-tested: skipping it fails three manifest-authority cases.
 Turns a recorded selection into the `FreezeRecord` PR-3.12's out-of-sample run needs,
 and refuses one it cannot stand behind (D-P2.1).
 
-- `build_freeze(bundle, selection, expected, *, freeze_id) -> FreezeRecord`: reads the
+- `build_freeze(bundle, selection, expected, *, freeze_id, mase_reference, benchmarks=())`:
+  reads the
   selection `run-validation` wrote, rebuilds each cell's `SelectedConfig` from the
   registry rows it names, and records the folds, seeds and origins **from the bundle**
   rather than restating them. The winner must equal `select_min_mse` over the recorded
@@ -4007,7 +4008,8 @@ imported inside their commands so `plan` keeps the lighter import surface.
 - `build_parser() -> argparse.ArgumentParser`: `plan`, `registry`,
   `check-freeze PATH [--expect FILE] [--require-real]`,
   `run-validation --inputs PATH --device {cpu,cuda} --output PATH` and
-  `freeze --inputs PATH --selection PATH --expect PATH --out PATH --freeze-id ID`.
+  `freeze --inputs PATH --selection PATH --expect PATH --mase-reference PATH
+  --benchmark-status PATH --out PATH --freeze-id ID`.
 - `main(argv=None) -> int`: dispatch and exit status. `plan` prints the active
   record's name, digest, readiness, cells, rounds, cross block, inherited cells
   and the fit budget of all three approved records; `registry` prints the

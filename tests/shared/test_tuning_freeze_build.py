@@ -23,7 +23,13 @@ import unittest
 
 from abacus_core.tuning import cli
 from abacus_core.tuning.bundle import code_digest, load_bundle, write_bundle
-from abacus_core.tuning.freeze import FreezeRecord, check_freeze, load_frozen
+from abacus_core.tuning.freeze import (
+    BenchmarkFreeze,
+    FreezeRecord,
+    MaseReference,
+    check_freeze,
+    load_frozen,
+)
 from abacus_core.tuning.freeze_build import FreezeBuildError, build_freeze
 from abacus_core.tuning.protocol import HORIZONS, Cell, SearchPlan
 from abacus_core.tuning.providers import SyntheticProvider
@@ -41,6 +47,13 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 FREEZE_ID = "registered-validation-2026-11"
 #: A composite id that decodes to the baseline settings and names its floor.
 WINNER = f"C-{BASELINE_HEAD_ID}-{BASELINE_NEURAL_ID}-G{INITIAL_DF_FLOOR}"
+MASE = MaseReference(
+    reference_id="matched_random_walk_in_sample",
+    scale_rule="mean_absolute_naive_difference_seasonal_period_12",
+    sample_start="2000-01",
+    sample_end="2009-12",
+    digest="5" * 64,
+)
 
 
 def _lambda(supervision: str) -> float:
@@ -110,6 +123,35 @@ class FreezeBuildTest(unittest.TestCase):
             project_root=PROJECT_ROOT,
         )
         self.bundle = load_bundle(self.bundle_path)
+        self.mase_path = self.root / "mase.json"
+        self.mase_path.write_text(
+            json.dumps(
+                {
+                    "reference_id": MASE.reference_id,
+                    "scale_rule": MASE.scale_rule,
+                    "sample_start": MASE.sample_start,
+                    "sample_end": MASE.sample_end,
+                    "digest": MASE.digest,
+                }
+            ),
+            encoding="utf-8",
+        )
+        self.benchmark_path = self.root / "benchmarks.json"
+        self.benchmark_path.write_text(
+            json.dumps(
+                [
+                    {
+                        "benchmark_id": "sarima",
+                        "horizon": 1,
+                        "status": "not_evaluated",
+                        "candidate_id": None,
+                        "detail": "the benchmark harness has not been run",
+                        "results_digest": None,
+                    }
+                ]
+            ),
+            encoding="utf-8",
+        )
         self.expect_path = self.root / "expect.json"
         self.expect_path.write_text(
             json.dumps(
@@ -126,12 +168,20 @@ class FreezeBuildTest(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def build(self, selection: dict[str, object], freeze_id: str = FREEZE_ID) -> FreezeRecord:
+    def build(
+        self,
+        selection: dict[str, object],
+        freeze_id: str = FREEZE_ID,
+        mase_reference: MaseReference = MASE,
+        benchmarks: tuple[BenchmarkFreeze, ...] = (),
+    ) -> FreezeRecord:
         return build_freeze(
             self.bundle,
             selection,
             cli.expected_context(str(self.expect_path)),
             freeze_id=freeze_id,
+            mase_reference=mase_reference,
+            benchmarks=benchmarks,
         )
 
     def test_a_matching_selection_becomes_a_freeze_the_gate_accepts(self) -> None:
@@ -164,6 +214,10 @@ class FreezeBuildTest(unittest.TestCase):
                 str(selection_path),
                 "--expect",
                 str(self.expect_path),
+                "--mase-reference",
+                str(self.mase_path),
+                "--benchmark-status",
+                str(self.benchmark_path),
                 "--out",
                 str(out),
                 "--freeze-id",
@@ -202,6 +256,7 @@ class FreezeBuildTest(unittest.TestCase):
                 selection_for(self.bundle.manifest.content_digest),
                 cli.expected_context(None),
                 freeze_id=FREEZE_ID,
+                mase_reference=MASE,
             )
 
     def test_a_winner_that_is_not_the_minimum_is_refused(self) -> None:
@@ -228,6 +283,71 @@ class FreezeBuildTest(unittest.TestCase):
         selection["selections"] = entries[:-1]
         with self.assertRaisesRegex(FreezeBuildError, "omits approved cells"):
             self.build(selection)
+
+    def test_a_mase_reference_that_is_not_the_approved_one_is_refused(self) -> None:
+        wrong = MaseReference(
+            reference_id="something_else",
+            scale_rule=MASE.scale_rule,
+            sample_start=MASE.sample_start,
+            sample_end=MASE.sample_end,
+            digest=MASE.digest,
+        )
+        with self.assertRaisesRegex(FreezeBuildError, "is not the approved"):
+            self.build(selection_for(self.bundle.manifest.content_digest), mase_reference=wrong)
+
+    def test_the_operator_s_mase_reference_is_recorded_verbatim(self) -> None:
+        record = self.build(selection_for(self.bundle.manifest.content_digest))
+        for cell in record.cells:
+            self.assertEqual(cell.mase_reference, MASE)
+
+    def test_benchmark_rows_are_carried_into_the_record(self) -> None:
+        rows = (
+            BenchmarkFreeze(
+                benchmark_id="sarima",
+                horizon=1,
+                status="not_evaluated",
+                candidate_id=None,
+                detail="the benchmark harness has not been run",
+                results_digest=None,
+            ),
+        )
+        record = self.build(
+            selection_for(self.bundle.manifest.content_digest), benchmarks=rows
+        )
+        self.assertEqual(record.benchmarks, rows)
+
+    def test_the_command_writes_the_benchmark_rows_it_was_given(self) -> None:
+        out = self.root / "freeze-with-benchmarks.json"
+        selection_path = self.root / "selection.json"
+        selection_path.write_text(
+            json.dumps(selection_for(self.bundle.manifest.content_digest)), encoding="utf-8"
+        )
+
+        code = cli.main(
+            [
+                "freeze",
+                "--inputs",
+                str(self.bundle_path),
+                "--selection",
+                str(selection_path),
+                "--expect",
+                str(self.expect_path),
+                "--mase-reference",
+                str(self.mase_path),
+                "--benchmark-status",
+                str(self.benchmark_path),
+                "--out",
+                str(out),
+                "--freeze-id",
+                FREEZE_ID,
+            ]
+        )
+
+        self.assertEqual(code, 0)
+        record = load_frozen(out)
+        self.assertEqual(len(record.benchmarks), 1)
+        self.assertEqual(record.benchmarks[0].benchmark_id, "sarima")
+        self.assertEqual(record.benchmarks[0].status, "not_evaluated")
 
 
 if __name__ == "__main__":

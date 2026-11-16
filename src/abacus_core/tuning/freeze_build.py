@@ -42,15 +42,14 @@ from typing import Final
 
 import pandas as pd
 
-from ..timing import VALIDATION_LABEL_BOUND
 from .bundle import BundleError, LoadedBundle, graph_digest_for
 from .freeze import (
     FALLBACK_RULE,
+    BenchmarkFreeze,
     CellFreeze,
     ExpectedContext,
     FixedPolicy,
     FreezeRecord,
-    FreezeViolation,
     GraphProvenance,
     MaseReference,
     OriginSet,
@@ -173,19 +172,21 @@ def _graph(bundle: LoadedBundle, cell: Cell, floor: int) -> GraphProvenance:
     )
 
 
-def _mase_reference(bundle: LoadedBundle, cell: Cell) -> MaseReference:
-    folds = tuple(
-        int(window.fold_id)
-        for window in sorted(bundle.inputs.folds[cell.horizon], key=lambda window: window.fold_id)
-    )
-    labels = [str(period) for period in bundle.inputs.levels.index]
-    return MaseReference(
-        reference_id=MASE_REFERENCE_ID,
-        scale_rule=MASE_SCALE_RULE,
-        sample_start=labels[0],
-        sample_end=str(VALIDATION_LABEL_BOUND),
-        digest=_digest([MASE_REFERENCE_ID, MASE_SCALE_RULE, labels[0], str(VALIDATION_LABEL_BOUND), folds]),
-    )
+def _checked_mase_reference(mase_reference: MaseReference) -> MaseReference:
+    """The operator's MASE reference, checked against the approved definition."""
+    if not isinstance(mase_reference, MaseReference):
+        raise FreezeBuildError("a freeze needs the MASE reference the selection was scored on")
+    if mase_reference.reference_id != MASE_REFERENCE_ID:
+        raise FreezeBuildError(
+            f"the MASE reference {mase_reference.reference_id!r} is not the approved "
+            f"{MASE_REFERENCE_ID!r}"
+        )
+    if mase_reference.scale_rule != MASE_SCALE_RULE:
+        raise FreezeBuildError(
+            f"the MASE scale rule {mase_reference.scale_rule!r} is not the approved "
+            f"{MASE_SCALE_RULE!r}"
+        )
+    return mase_reference
 
 
 def build_freeze(
@@ -194,16 +195,20 @@ def build_freeze(
     expected: ExpectedContext,
     *,
     freeze_id: str,
+    mase_reference: MaseReference,
+    benchmarks: Sequence[BenchmarkFreeze] = (),
 ) -> FreezeRecord:
     """Turn a recorded selection into a ``FreezeRecord``, or refuse.
 
-    ``expected`` must carry the data manifests: a freeze records them, and this
-    module cannot invent them.  The record is verified with ``check_freeze``
-    before it is returned, so a record this function hands back has already been
-    through the same gate ``check-freeze`` applies.
+    ``expected`` must carry the data manifests and ``mase_reference`` must be the
+    reference the selection was scored on: a freeze records both, and this module
+    cannot invent either.  The record is verified with ``check_freeze`` before it is
+    returned, so a record this function hands back has already been through the same
+    gate ``check-freeze`` applies.
     """
     if not isinstance(freeze_id, str) or not freeze_id.strip():
         raise FreezeBuildError("freeze_id must be a nonempty string")
+    mase = _checked_mase_reference(mase_reference)
     lowered = freeze_id.lower()
     if any(marker in lowered for marker in _SMOKE_MARKERS):
         raise FreezeBuildError(
@@ -280,7 +285,7 @@ def build_freeze(
                 folds=folds,
                 seeds=VALIDATION_SEEDS,
                 origins=_origins(bundle, cell),
-                mase_reference=_mase_reference(bundle, cell),
+                mase_reference=mase,
                 graph=_graph(bundle, cell, floor),
                 results_digest=_digest(
                     [
@@ -313,7 +318,7 @@ def build_freeze(
         registry_digest=registry_digest(),
         policy=FixedPolicy.approved(),
         cells=tuple(cells),
-        benchmarks=(),
+        benchmarks=tuple(benchmarks),
         manifests=manifests,
         complete=True,
         test_only=False,
