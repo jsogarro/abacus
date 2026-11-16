@@ -6008,6 +6008,7 @@ from abacus_core.model.walkforward import (
     build_joint_fold_inputs_from_histories, cuda_determinism, cuda_preflight, device_timing, ensemble, map_forked,
     run_matrix,
 )
+from abacus_core.run_manifest import resolve_code_commit
 from abacus_core.timing import VALIDATION_LABEL_BOUND
 from abacus_core.tuning.oos import frozen_specs, load_authority, run_frozen_matrix
 
@@ -6046,7 +6047,16 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     if any(s.df_floor != DF_FLOOR for s in t6a_full_specs):          # EDGE_INDEX holds the floor-30 graphs only (D-087)
         raise ValueError(f"6a.EXE has only the df floor {DF_FLOOR} graphs; another floor needs its graphs built first")
     t6a_heads = {s.horizon: (s.short_lag_count, s.volatility_window) for s in t6a_full_specs}   # the frozen AR head
-    if "ABACUS_6A_ROOT" in os.environ:                                # an existing root fails now, not after the fits
+    t6a_freeze_digest = t6a_freeze.freeze_digest if T6A_PERIOD == "test" else None
+    if "ABACUS_6A_ROOT" in os.environ:                                # all of this fails now, not after the fits
+        t6a_commit = resolve_code_commit(cwd=PROJECT_ROOT)            # a fit with no commit is not a record
+        t6a_prereg = prereg_digest(PROJECT_ROOT)
+        t6a_config_ids = {}                                           # one panel config per (horizon, case)
+        for t6a_key in sorted({(s.horizon, s.case) for s in t6a_full_specs}):
+            t6a_configs = {tuple(sorted(s.hyperparameters.items())) for s in t6a_full_specs if (s.horizon, s.case) == t6a_key}
+            if len(t6a_configs) > 1:
+                raise ValueError(f"horizon {t6a_key[0]} case {t6a_key[1]} holds more than one configuration; a panel row set has one config_id")
+            t6a_config_ids[t6a_key] = config_digest(dict(next(iter(t6a_configs))))
         t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
         t6a_out.mkdir(parents=True, exist_ok=False)
     t6a_clock = {"start": time.perf_counter()}
@@ -6102,6 +6112,8 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     t6a_done = []
 
     def t6a_progress(result):
+        if "ABACUS_6A_ROOT" in os.environ:                            # each fit is written as it finishes and held no longer
+            write_fit(result, t6a_out, code_commit=t6a_commit, prereg_hash=t6a_prereg, freeze_digest=t6a_freeze_digest)
         t6a_done.append(result.wall_seconds)
         if len(t6a_done) % max(1, len(t6a_full_specs) // 10) == 0 or len(t6a_done) == len(t6a_full_specs):
             print("6a.EXE progress:", len(t6a_done), "of", len(t6a_full_specs), "fits,",
@@ -6151,6 +6163,19 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     if "ABACUS_6A_ROOT" in os.environ:
         (t6a_out / "timing.json").write_text(json.dumps(t6a_timing, indent=2) + "\n")
         pd.DataFrame([vars(e) for e in t6a_full_ensemble]).to_csv(t6a_out / "ensemble.csv", index=False)
+        t6a_panel = pd.concat([panel_from_ensemble(
+            [e for e in t6a_full_ensemble if (e.horizon, e.case) == t6a_key], cpi_pi_target_frames, model_id="stgnn",
+            config_id=t6a_config_id) for t6a_key, t6a_config_id in t6a_config_ids.items()], ignore_index=True)
+        t6a_mase = mase_denominators.rename(columns={"horizon_m": "h", "mase_denominator": "scale"})[["fold_id", "h", "scale"]].merge(
+            t6a_panel[["fold_id", "h"]].drop_duplicates(), on=["fold_id", "h"])      # the RW denominators, for the panel's pairs only
+        t6a_panel_dir = write_panel(t6a_panel, t6a_mase, t6a_out, name="stgnn", period=T6A_PERIOD, code_commit=t6a_commit,
+                                    freeze_digest=t6a_freeze_digest)
+        t6a_stored_panel = read_panel(t6a_panel_dir, freeze_digest=t6a_freeze_digest)
+        if len(t6a_stored_panel.panel) != len(t6a_full_ensemble):
+            raise RuntimeError(f"the stored panel holds {len(t6a_stored_panel.panel)} rows, not {len(t6a_full_ensemble)}")
+        if len(list(iter_fits(t6a_out))) != len(t6a_full):
+            raise RuntimeError("the root does not hold one fit per spec")
+        read_fit(artefact_dir(t6a_out, t6a_full[0].spec), freeze_digest=t6a_freeze_digest)   # one fit round-trips
 else:
     print("6a.EXE: skipped; set ABACUS_6A_FULL=1 to run the full matrix")
 

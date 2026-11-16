@@ -494,7 +494,7 @@ class JointExecutionCellsTest(unittest.TestCase):
                                  "ABACUS_6A_APPROVED_SELECTION": str(path)}, {"t6a_validation_matrix": matrix})
 
     def drive(self, environment, matrix, validation_matrix=None, *, report=(3, 3), exclusions=(), freeze=None,
-              preflight_error=None, overrides=None):
+              preflight_error=None, overrides=None, commit_error=None):
         """Run the real EXE cell on stubs; return what it asked the helper, scaler, panels and frames for.
 
         The test period's freeze is a synthetic record (today's defaults, so its specs are ``matrix``'s
@@ -507,7 +507,9 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         import numpy as np
 
+        from abacus_core import run_manifest
         from abacus_core.model import aux_labels, run_specs, walkforward
+        from abacus_core.run_manifest import RunManifestError
         from abacus_core.seeding import SEEDS
         from abacus_core.tuning import oos
         from abacus_core.tuning.freeze import synthetic_test_freeze
@@ -524,7 +526,8 @@ class JointExecutionCellsTest(unittest.TestCase):
                  12: [fold(0, (0, 1, 2), (16, 17)), fold(1, (0, 1, 2, 3), (18, 19))]}
         seen = self.seen = SimpleNamespace(frames=[], scalers=[], panels=[], built=[], specs=None, authority=[],
                                            preflight=[], preflight_error=preflight_error, aux_calls=[],
-                                           aux_calls_at_run=None)
+                                           aux_calls_at_run=None, delivered=0, fit_writes=[], fit_reads=[],
+                                           panel_writes=[], panel_reads=[], panel_groups=[], commit_calls=[])
         EdgeKey = namedtuple("EdgeKey", "arm horizon fold_id n_nodes")
         nodes, seasonal = ("n0", "n1", "n2"), "seasonal"
 
@@ -554,10 +557,15 @@ class JointExecutionCellsTest(unittest.TestCase):
             for key in keys:
                 inputs_for(key)
             head_report = SimpleNamespace(rank=report[0], n_parameters=report[1])
-            return tuple(SimpleNamespace(spec=s, wall_seconds=3600.0, losses=(0.5,), forecasts=(SimpleNamespace(value=1.0),) * 2,
+            results = tuple(SimpleNamespace(spec=s, wall_seconds=3600.0, losses=(0.5,), forecasts=(SimpleNamespace(value=1.0),) * 2,
                                          test_exclusions=exclusions, head_report=head_report, device=device,
                                          peak_device_bytes=int(device == "cuda"), device_class={"device": device, "torch": "t"})
-                         for s in specs)
+                           for s in specs)
+            for result in results:                                    # the real run hands each fit over as it finishes
+                seen.delivered += 1
+                if on_result is not None:
+                    on_result(result)
+            return results
 
         def aux_build(levels, **kwargs):
             seen.aux_calls.append(SimpleNamespace(levels=levels, **kwargs))
@@ -578,8 +586,39 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         def ensemble(results, *, seeds):
             seen.ensemble_seeds = seeds
-            return [SimpleNamespace(case=r.spec.case, value=f.value) for r in results if r.spec.seed == SEEDS[0]
-                    for f in r.forecasts]
+            return [SimpleNamespace(case=r.spec.case, value=f.value, horizon=r.spec.horizon, fold_id=r.spec.fold_id)
+                    for r in results if r.spec.seed == SEEDS[0] for f in r.forecasts]
+
+        def resolver(*, env=None, cwd=None):
+            seen.commit_calls.append((cwd, len(seen.frames)))
+            if commit_error:
+                raise RunManifestError(commit_error)
+            return "c" * 40
+
+        def write_fit(result, root, *, code_commit, prereg_hash, freeze_digest, run_id=None):
+            path = Path(root) / "fit" / f"{len(seen.fit_writes)}"
+            seen.fit_writes.append(SimpleNamespace(spec=result.spec, root=root, code_commit=code_commit, prereg_hash=prereg_hash,
+                                                   freeze_digest=freeze_digest, delivered=seen.delivered, path=path))
+            return path
+
+        def read_fit(path, *, freeze_digest):
+            seen.fit_reads.append((path, freeze_digest))
+            return SimpleNamespace()
+
+        def panel_from_ensemble(forecasts, target_frames, *, model_id, config_id):
+            seen.panel_groups.append(SimpleNamespace(keys={(f.horizon, f.case) for f in forecasts}, model_id=model_id,
+                                                     config_id=config_id))
+            return pd.DataFrame({"fold_id": [f.fold_id for f in forecasts], "h": [f.horizon for f in forecasts],
+                                 "model_id": model_id, "config_id": config_id})
+
+        def write_panel(panel, mase, root, *, name, period, code_commit, freeze_digest):
+            seen.panel_writes.append(SimpleNamespace(panel=panel, mase=mase, root=root, name=name, period=period,
+                                                     code_commit=code_commit, freeze_digest=freeze_digest))
+            return Path(root) / "panels" / name
+
+        def read_panel(path, *, freeze_digest):
+            seen.panel_reads.append((path, freeze_digest))
+            return SimpleNamespace(panel=seen.panel_writes[-1].panel)
 
         namespace = {
             "np": np, "pd": pd, "torch": torch, "budget_hours": run_specs.budget_hours, "HORIZONS": (6, 12),
@@ -587,6 +626,13 @@ class JointExecutionCellsTest(unittest.TestCase):
             "t423_frame": frame, "fit_node_scaler": scaler, "build_panel_tensor": panel, "EdgeKey": EdgeKey,
             "EDGE_INDEX": {EdgeKey("arm1", h, f, len(nodes)): SimpleNamespace(edge_index=("ei", h, f), edge_type=("et", h, f))
                            for h in (6, 12) for f in (0, 1)},
+            "PROJECT_ROOT": Path("/project"), "prereg_digest": lambda root: "prereg-hash",
+            "write_fit": write_fit, "read_fit": read_fit, "write_panel": write_panel, "read_panel": read_panel,
+            "panel_from_ensemble": panel_from_ensemble, "iter_fits": lambda root: [w.path for w in seen.fit_writes],
+            "artefact_dir": lambda root, spec: Path(root) / "fit" / f"{spec.horizon}-{spec.fold_id}-{spec.case}-{spec.seed}",
+            "config_digest": lambda config: "digest:" + repr(sorted(config.items())),
+            "mase_denominators": pd.DataFrame({"fold_id": [0, 1, 0, 1, 9], "horizon_m": [6, 6, 12, 12, 1],
+                                               "mase_denominator": [1.0, 2.0, 3.0, 4.0, 5.0]}),
             "cpi_pi_target_frames": {}, "t425_cpi": 0, "t425b_cpi": {}, "t425b_components": {}, "T425A_LAG": 1,
             "CPI_NODE": "n0", "T6A_AUX_NODES": ("n1", "n2"), "VALIDATION_LABEL_BOUND": "2009-12",
             "t311_policies": {n: {"L_s": 1} for n in nodes}, "t311_first_vintages": {n: f"1990-0{i + 1}-01" for i, n in enumerate(nodes)},
@@ -599,6 +645,7 @@ class JointExecutionCellsTest(unittest.TestCase):
             "t6a_test_ids": {h: tuple(sorted({s.fold_id for s in matrix if s.horizon == h})) for h in {s.horizon for s in matrix}},
         }
         with mock.patch.object(walkforward, "build_joint_fold_inputs_from_histories", helper), \
+                mock.patch.object(run_manifest, "resolve_code_commit", resolver), \
                 mock.patch.object(aux_labels, "build_auxiliary_labels", aux_build), \
                 mock.patch.object(walkforward, "run_matrix", run), mock.patch.object(walkforward, "ensemble", ensemble), \
                 mock.patch.object(walkforward, "cuda_preflight", preflight), \
@@ -856,8 +903,8 @@ class JointExecutionCellsTest(unittest.TestCase):
             _, _, _, printed = self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_ROOT": str(out)}, matrix,
                                           report=(2, 3), exclusions=("one", "two"))
             timing = json.loads((out / "timing.json").read_text())
-            self.assertEqual(sorted(p.name for p in out.iterdir()), ["ensemble.csv", "timing.json"])
-            self.assertEqual(pd.read_csv(out / "ensemble.csv").columns.tolist(), ["case", "value"])   # the stub's own columns
+            self.assertTrue({"ensemble.csv", "timing.json"} <= {p.name for p in out.iterdir()})   # fits and the panel are the new tests'
+            self.assertEqual(pd.read_csv(out / "ensemble.csv").columns.tolist(), ["case", "value", "horizon", "fold_id"])   # the stub's own columns
         self.assertEqual(timing["test_exclusions"], 2 * 2)                       # per horizon-fold pair, once per case-seed
         self.assertEqual(timing["rank_deficient"], [{"horizon": 6, "fold_id": 0, "arm": "arm1"},
                                                     {"horizon": 12, "fold_id": 0, "arm": "arm1"}])
@@ -868,6 +915,99 @@ class JointExecutionCellsTest(unittest.TestCase):
         clean = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)[3]
         self.assertNotIn("RANK-DEFICIENT", clean)
         self.assertIn('"rank_deficient": []', clean)
+
+    def with_root(self, environment, matrix, **kwargs):
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "run"
+            result = self.drive({"ABACUS_6A_FULL": "1", "ABACUS_6A_ROOT": str(out), **environment}, matrix, **kwargs)
+        return result, out
+
+    def test_exe_streams_every_fit_to_the_root(self):
+        from abacus_core.model.run_specs import enumerate_runs
+        from abacus_core.tuning.freeze import synthetic_test_freeze
+
+        matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0,)))
+        record = synthetic_test_freeze()
+        (seen, *_), out = self.with_root(FROZEN, matrix, freeze=record)
+        self.assertEqual([w.spec for w in seen.fit_writes], list(seen.specs))
+        self.assertEqual([w.delivered for w in seen.fit_writes], list(range(1, len(seen.specs) + 1)))   # one per on_result, not at the end
+        for write in seen.fit_writes:
+            self.assertEqual((write.root, write.code_commit, write.prereg_hash, write.freeze_digest),
+                             (out, "c" * 40, "prereg-hash", record.freeze_digest))
+        self.assertTrue(record.freeze_digest)
+
+    def test_exe_validation_fits_write_without_a_freeze(self):
+        import dataclasses
+        import json
+
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(sorted(enumerate_runs(horizons=(6,), fold_ids=(0,), seeds=(0, 1, 2))))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "selection.json"
+            path.write_text(json.dumps([dataclasses.asdict(r) for r in matrix]))
+            (seen, *_), _ = self.with_root({"ABACUS_6A_PERIOD": "validation", "ABACUS_6A_APPROVED_SELECTION": str(path)},
+                                           matrix, validation_matrix=matrix)
+        self.assertEqual(len(seen.fit_writes), len(matrix))
+        self.assertEqual({w.freeze_digest for w in seen.fit_writes}, {None})
+        (panel,) = seen.panel_writes
+        self.assertEqual((panel.period, panel.freeze_digest), ("validation", None))
+        self.assertEqual(seen.panel_reads[0][1], None)
+
+    def test_exe_writes_one_scored_panel_per_run(self):
+        from abacus_core.model.run_specs import enumerate_runs
+        from abacus_core.tuning.freeze import synthetic_test_freeze
+
+        matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
+        record = synthetic_test_freeze()
+        (seen, *_), out = self.with_root(FROZEN, matrix, freeze=record)
+        (panel,) = seen.panel_writes
+        self.assertEqual((panel.name, panel.period, panel.root, panel.code_commit, panel.freeze_digest),
+                         ("stgnn", "test", out, "c" * 40, record.freeze_digest))
+        self.assertEqual(panel.mase.columns.tolist(), ["fold_id", "h", "scale"])
+        self.assertEqual(sorted(zip(panel.mase["fold_id"], panel.mase["h"], panel.mase["scale"])),
+                         [(0, 6, 1.0), (0, 12, 3.0), (1, 6, 2.0), (1, 12, 4.0)])   # (fold 9, h 1) is not in the panel
+        self.assertEqual(sorted(g.keys.pop() for g in seen.panel_groups), sorted((h, c) for h in (6, 12) for c in ("cpi_only", "forecast_all")))
+        self.assertEqual({g.model_id for g in seen.panel_groups}, {"stgnn"})
+        self.assertEqual(seen.panel_reads, [(out / "panels" / "stgnn", record.freeze_digest)])
+        self.assertEqual(len(seen.fit_reads), 1)                                     # one fit round-trips
+        self.assertEqual(seen.fit_reads[0][1], record.freeze_digest)
+
+    def test_exe_refuses_two_configs_in_one_cell(self):
+        import dataclasses
+        import json
+
+        from abacus_core.model.run_specs import enumerate_runs
+
+        base = tuple(sorted(enumerate_runs(horizons=(6,), fold_ids=(0, 1), seeds=(0, 1, 2), cases=("cpi_only",))))
+        other = tuple(dataclasses.replace(s, lr=0.001) if s.fold_id == 1 else s for s in base)
+        self.assertNotEqual(base[0].lr, 0.001)
+        matrix = tuple(sorted(set(base) | set(other)))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "selection.json"
+            path.write_text(json.dumps([dataclasses.asdict(r) for r in other]))
+            with self.assertRaisesRegex(ValueError, "more than one configuration"):
+                self.with_root({"ABACUS_6A_PERIOD": "validation", "ABACUS_6A_APPROVED_SELECTION": str(path)}, matrix,
+                               validation_matrix=matrix)
+        self.assertEqual(self.seen.panel_writes, [])
+
+    def test_exe_unresolvable_commit_fails_before_frames(self):
+        from abacus_core.model.run_specs import enumerate_runs
+        from abacus_core.run_manifest import RunManifestError
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        with self.assertRaises(RunManifestError):
+            self.with_root(FROZEN, matrix, commit_error="no commit")
+        self.assertEqual(self.seen.frames, [])
+        self.assertEqual(self.seen.commit_calls, [(Path("/project"), 0)])
+
+    def test_exe_without_root_writes_nothing(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)[0]
+        self.assertEqual((seen.fit_writes, seen.panel_writes, seen.commit_calls), ([], [], []))
+        self.assertGreater(seen.delivered, 0)
 
     def test_the_device_comes_from_the_environment_and_a_bad_one_raises_before_any_fit(self):
         from unittest import mock
