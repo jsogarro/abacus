@@ -186,6 +186,7 @@ data/derived-v5/*
 !/.github/workflows/shared-tests.yml
 !/.github/scripts/
 !/.github/scripts/gate-scope.sh
+!/.github/scripts/nightly-block.sh
 !/ci/
 !/ci/check_csv_quality.py
 !/ci/test_csv_quality.py

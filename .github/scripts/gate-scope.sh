@@ -47,8 +47,9 @@ SHARED_UNREAD='^(ci/|verification/|\.github/workflows/csv-quality\.yml$|\.github
 # What tests/heavy depends on: the full notebook execution and the 1,000-seed
 # Granger sweeps read the notebook, the shared package, the data and config the
 # notebook loads, and the harness helpers. A pull request touching none of these
-# cannot change their outcome. The heavy suite also runs nightly on main
-# (schedule) and in the merge queue. It does not run on a push to main: that
+# cannot change their outcome. The heavy suite runs nightly on main (schedule),
+# and on a manual dispatch; a pull request runs it only with
+# the run-heavy label. It does not run on a push to main: that
 # would repeat, at over an hour of runner time, the run the pull request just
 # passed, and the nightly run covers what a squash onto a newer main combines.
 HEAVY_INPUTS='^(notebook/[^/]+$|tests/heavy/|tests/shared/(_synthetic_validation|_mocks|test_phase3_granger_harness)\.py$|src/abacus_core/|data/|config/|resources/|scripts/run_required_suite\.py$|Dockerfile$|\.dockerignore$|requirements[^/]*$|pyproject\.toml$|\.github/workflows/shared-tests\.yml$|\.github/scripts/)'
@@ -95,8 +96,12 @@ if [ "${GITHUB_JOB:-}" = "shared-tests" ]; then
   unread="$DOC_ONLY|$SHARED_UNREAD"
 fi
 
+# A pull request runs the heavy tier only when it carries the run-heavy label
+# (PR_LABELS, comma-separated) and touches a heavy input; otherwise the nightly
+# run on main covers it. Labelling a PR re-runs this job (the labeled event).
 heavy=false
-if [ "$event" = "pull_request" ] && printf '%s\n' "$changed" | grep -qE "$HEAVY_INPUTS"; then
+if [ "$event" = "pull_request" ] && [[ ",${PR_LABELS:-}," == *,run-heavy,* ]] \
+    && printf '%s\n' "$changed" | grep -qE "$HEAVY_INPUTS"; then
   heavy=true
 fi
 
