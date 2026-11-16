@@ -992,6 +992,10 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertEqual(panel.mase.columns.tolist(), ["fold_id", "h", "scale"])
         self.assertEqual(sorted(zip(panel.mase["fold_id"], panel.mase["h"], panel.mase["scale"])),
                          [(0, 6, 1.0), (0, 12, 3.0), (1, 6, 2.0), (1, 12, 4.0)])   # (fold 9, h 1) is not in the panel
+        for group in seen.panel_groups:                                              # each group's config_id digests its own specs' hyperparameters
+            (config,) = {tuple(sorted(s.hyperparameters.items())) for s in seen.specs
+                         if (s.horizon, s.case) in group.keys}
+            self.assertEqual(group.config_id, "digest:" + repr(sorted(config)))
         self.assertEqual(sorted(g.keys.pop() for g in seen.panel_groups), sorted((h, c) for h in (6, 12) for c in ("cpi_only", "forecast_all")))
         self.assertEqual({g.model_id for g in seen.panel_groups}, {"stgnn"})
         self.assertEqual(seen.panel_reads, [(out / "panels" / "stgnn", record.freeze_digest)])
@@ -1015,6 +1019,22 @@ class JointExecutionCellsTest(unittest.TestCase):
                 self.with_root({"ABACUS_6A_PERIOD": "validation", "ABACUS_6A_APPROVED_SELECTION": str(path)}, matrix,
                                validation_matrix=matrix)
         self.assertEqual(self.seen.panel_writes, [])
+        self.assertEqual((self.seen.frames, self.seen.fit_writes), ([], []))         # refused before any frame or fit
+
+    def test_exe_refuses_a_short_stored_panel(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        short = lambda path, *, freeze_digest: SimpleNamespace(panel=pd.DataFrame({"fold_id": []}))
+        with self.assertRaisesRegex(RuntimeError, "stored panel holds 0 rows"):
+            self.with_root(FROZEN, matrix, overrides={"read_panel": short})
+
+    def test_exe_refuses_a_root_with_too_few_fits(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        with self.assertRaisesRegex(RuntimeError, "one fit per spec"):
+            self.with_root(FROZEN, matrix, overrides={"iter_fits": lambda root: []})
 
     def test_exe_unresolvable_commit_fails_before_frames(self):
         from abacus_core.model.run_specs import enumerate_runs
