@@ -384,6 +384,15 @@ def run_exe_cell(environment, namespace=None):
     return printed.getvalue()
 
 
+def raise_guards(source):
+    """Every ``if not <condition>: raise ...`` in a cell: what ``assert <condition>`` became."""
+    import ast
+
+    return [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.If)
+            and isinstance(n.test, ast.UnaryOp) and isinstance(n.test.op, ast.Not)
+            and len(n.body) == 1 and isinstance(n.body[0], ast.Raise)]
+
+
 class JointExecutionCellsTest(unittest.TestCase):
     def test_both_cells_build_inputs_through_the_one_fold_and_horizon_helper(self):
         import ast
@@ -465,10 +474,11 @@ class JointExecutionCellsTest(unittest.TestCase):
                          {"t6a_validation_matrix": ("candidate",)})
 
     def test_the_smoke_cell_label_comparisons_hold_across_the_y_shapes(self):
+        import ast
         import re
 
-        lines = [line for line in cell_source(SMOKE_CELL_ID).splitlines()
-                 if re.match(r"assert torch\.equal\(t6a_inputs\.(train|test)\.y", line)]
+        lines = [ast.unparse(n.test.operand) for n in raise_guards(cell_source(SMOKE_CELL_ID))
+                 if re.match(r"torch\.equal\(t6a_inputs\.(train|test)\.y", ast.unparse(n.test.operand))]
         self.assertEqual(len(lines), 3)
         y = torch.arange(5.0)
         batch = SimpleNamespace(y=y, y_mask=y > 0)
@@ -477,7 +487,7 @@ class JointExecutionCellsTest(unittest.TestCase):
         namespace = {"torch": torch, "t6a_inputs": inputs, "t423_train_batch": batch, "t423_test_batch": batch,
                      "t6a_train_pick": [1, 3], "t6a_test_pick": [1, 3]}
         for line in lines:
-            comparison = line.removeprefix("assert ")                 # evaluated, so the check also holds under python -O
+            comparison = line                                         # evaluated, so the check also holds under python -O
             self.assertTrue(eval(comparison, namespace))              # the cell's comparison holds on [B, 1] against [B]
             self.assertFalse(eval(comparison.replace("[:, 0]", ""), dict(namespace)))   # unsliced, it is False on shape alone
 
@@ -832,11 +842,11 @@ class JointExecutionCellsTest(unittest.TestCase):
         import ast
 
         source = cell_source(SMOKE_CELL_ID)
-        checks = [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Assert)
-                  and "np.allclose" in ast.unparse(n) and "cpi_pi_target_frames" in ast.unparse(n)
-                  or isinstance(n, ast.Assert) and "np.allclose" in ast.unparse(n) and "t6a_cpi_target" in ast.unparse(n)]
+        checks = [n for n in raise_guards(source) if "np.allclose" in ast.unparse(n.test)
+                  and "t6a_cpi_target" in ast.unparse(n.test)]
         self.assertEqual(len(checks), 1)
-        (allclose,) = [n for n in ast.walk(checks[0]) if isinstance(n, ast.Call)]
+        self.assertEqual(checks[0].body[0].exc.func.id, "ValueError")                 # an input check
+        (allclose,) = [n for n in ast.walk(checks[0].test) if isinstance(n, ast.Call) and ast.unparse(n.func) == "np.allclose"]
         self.assertEqual({k.arg: k.value.value for k in allclose.keywords}, {"rtol": 1e-6})
         self.assertIn("cpi_pi_target_frames.items()", source)
         self.assertIn('t6a_frame["target_value"]', source)
@@ -860,15 +870,33 @@ class JointExecutionCellsTest(unittest.TestCase):
         tree = ast.parse(cell_source(SMOKE_CELL_ID))
         pins = [n.value.value for n in ast.walk(tree) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "T6A_NULLED_CELLS"]
         self.assertEqual(pins, [5])
-        guards = [n for n in ast.walk(tree) if isinstance(n, ast.If)
-                  and ast.unparse(n.test) == "len(t6a_aux.nulled_cells) != T6A_NULLED_CELLS"
+
+        def compares_the_count(test):
+            return (isinstance(test, ast.Compare) and isinstance(test.ops[0], ast.NotEq)
+                    and {ast.dump(test.left), ast.dump(test.comparators[0])} == {
+                        ast.dump(ast.parse("len(t6a_aux.nulled_cells)", mode="eval").body),
+                        ast.dump(ast.parse("T6A_NULLED_CELLS", mode="eval").body)})
+
+        guards = [n for n in ast.walk(tree) if isinstance(n, ast.If) and compares_the_count(n.test)
                   and any(isinstance(m, ast.Raise) for m in n.body)]
         self.assertEqual(len(guards), 1)
 
-    def test_exe_cell_has_no_bare_assert(self):
+    def test_exe_and_smoke_cells_have_no_bare_assert(self):
         import ast
 
-        self.assertEqual([n.lineno for n in ast.walk(ast.parse(cell_source(EXE_CELL_ID))) if isinstance(n, ast.Assert)], [])
+        for cell_id in (EXE_CELL_ID, SMOKE_CELL_ID):
+            with self.subTest(cell=cell_id):
+                self.assertEqual([n.lineno for n in ast.walk(ast.parse(cell_source(cell_id))) if isinstance(n, ast.Assert)], [])
+
+    def test_smoke_cell_raises_a_typed_error_per_kind_of_check(self):
+        import ast
+
+        kinds = {ast.unparse(n.body[0].exc.func) for n in raise_guards(cell_source(SMOKE_CELL_ID))
+                 if isinstance(n.body[0].exc, ast.Call)}
+        self.assertEqual(kinds, {"ValueError", "RuntimeError"})
+        results = [n for n in raise_guards(cell_source(SMOKE_CELL_ID)) if "t6a_results" in ast.unparse(n.test)]
+        self.assertTrue(results)
+        self.assertEqual({n.body[0].exc.func.id for n in results}, {"RuntimeError"})     # post-run results
 
     def test_exe_refuses_non_finite_forecasts(self):
         from abacus_core.model.run_specs import enumerate_runs

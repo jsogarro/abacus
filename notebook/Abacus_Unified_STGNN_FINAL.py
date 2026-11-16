@@ -5632,7 +5632,8 @@ from abacus_core.timing import VALIDATION_LABEL_BOUND
 
 # D-089: the 29 auxiliary levels are first release, like the CPI target. Built once; 6a.EXE reuses t6a_aux.
 T6A_AUX_NODES = tuple(core["node_set"]["predictors"])
-assert (CPI_NODE, *T6A_AUX_NODES) == tuple(t312_nodes) and len(T6A_AUX_NODES) == 29
+if not ((CPI_NODE, *T6A_AUX_NODES) == tuple(t312_nodes) and len(T6A_AUX_NODES) == 29):
+    raise ValueError("the notebook's nodes are not the CPI node plus the 29 auxiliary predictors")
 t6a_grid = pd.PeriodIndex(month_ends, freq="M")
 t6a_aux = first_release_levels(
     t311_events_by_series, t6a_grid, nodes=t312_nodes, first_vintages=t311_first_vintages,
@@ -5643,17 +5644,21 @@ print("auxiliary levels:", t6a_aux.levels.shape, "- cells emptied for lacking an
 T6A_NULLED_CELLS = 5                                                  # D-089: five cells on this snapshot; a change is a data change to look at
 if len(t6a_aux.nulled_cells) != T6A_NULLED_CELLS:
     raise ValueError(f"expected {T6A_NULLED_CELLS} emptied auxiliary cells, found {len(t6a_aux.nulled_cells)}: {t6a_aux.nulled_cells}")
-assert all(frame.index.equals(t6a_grid) for frame in (t6a_aux.levels, t6a_aux.endpoint_known_at, t6a_aux.oldest_levels))
+if not all(frame.index.equals(t6a_grid) for frame in (t6a_aux.levels, t6a_aux.endpoint_known_at, t6a_aux.oldest_levels)):
+    raise ValueError("an auxiliary frame is not on the month grid")
 for h, t6a_frame in cpi_pi_target_frames.items():                   # column 0 is the frozen first-release CPI target
     t6a_cpi_label = build_auxiliary_labels(
         t6a_aux.levels, horizon=h, target_node=CPI_NODE, auxiliary_nodes=T6A_AUX_NODES, label_bound=t6a_grid[-1],
     ).labels[:, 0].double().numpy()
     t6a_cpi_target = t6a_frame["target_value"].to_numpy(dtype=float)
     t6a_cpi_known = np.isfinite(t6a_cpi_target)
-    assert np.isfinite(t6a_cpi_label[t6a_cpi_known]).all()
-    assert np.allclose(t6a_cpi_label[t6a_cpi_known], t6a_cpi_target[t6a_cpi_known], rtol=1e-6)
+    if not np.isfinite(t6a_cpi_label[t6a_cpi_known]).all():
+        raise ValueError("the CPI label is not finite where the CPI target is known")
+    if not np.allclose(t6a_cpi_label[t6a_cpi_known], t6a_cpi_target[t6a_cpi_known], rtol=1e-6):
+        raise ValueError(f"the CPI label differs from the frozen CPI target at h = {h}")
 t6a_target_nodes = tuple(t312_nodes.index(n) for n in (CPI_NODE, *T6A_AUX_NODES))
-assert t6a_target_nodes[0] == t425_cpi
+if not t6a_target_nodes[0] == t425_cpi:
+    raise ValueError("the CPI node is not column 0 of the target nodes")
 
 t6a_deterministic, t6a_threads = torch.are_deterministic_algorithms_enabled(), torch.get_num_threads()
 torch.use_deterministic_algorithms(True)                              # PR-19.6: refits are bit-identical
@@ -5671,28 +5676,41 @@ t6a_inputs = build_joint_fold_inputs_from_histories(
 # The selected rows are a subset of the fold's origins; their features are the unfiltered batches' rows.
 t6a_train_pos = [int(p) for p in t6a_inputs.train.origin]
 t6a_test_pos = [int(p) for p in t6a_inputs.test.origin]
-assert t6a_train_pos == [p for p in t423_train if p in set(t6a_train_pos)]
-assert torch.equal(t6a_inputs.train.x, t423_train_batch.x[[t423_train.index(p) for p in t6a_train_pos]])
-assert torch.equal(t6a_inputs.test.x, t423_test_batch.x[[t423_test.index(p) for p in t6a_test_pos]])
+if not t6a_train_pos == [p for p in t423_train if p in set(t6a_train_pos)]:
+    raise ValueError("the joint inputs' training origins are not a subset of 4.2.3's, in order")
+if not torch.equal(t6a_inputs.train.x, t423_train_batch.x[[t423_train.index(p) for p in t6a_train_pos]]):
+    raise ValueError("the joint training features are not 4.2.3's rows")
+if not torch.equal(t6a_inputs.test.x, t423_test_batch.x[[t423_test.index(p) for p in t6a_test_pos]]):
+    raise ValueError("the joint test features are not 4.2.3's rows")
 t6a_train_pick, t6a_test_pick = [t423_train.index(p) for p in t6a_train_pos], [t423_test.index(p) for p in t6a_test_pos]
-assert torch.equal(t6a_inputs.train.y[:, 0], t423_train_batch.y[t6a_train_pick])     # the helper's labels are 4.2.3's
-assert torch.equal(t6a_inputs.test.y[:, 0], t423_test_batch.y[t6a_test_pick])
-assert torch.equal(t6a_inputs.test.y_mask[:, 0], t423_test_batch.y_mask[t6a_test_pick])
-assert len(t6a_test_pos) + len(t6a_inputs.test_exclusions) == len(t423_test) and t6a_test_pos
+if not torch.equal(t6a_inputs.train.y[:, 0], t423_train_batch.y[t6a_train_pick]):     # the helper's labels are 4.2.3's
+    raise ValueError("the joint training labels are not 4.2.3's")
+if not torch.equal(t6a_inputs.test.y[:, 0], t423_test_batch.y[t6a_test_pick]):
+    raise ValueError("the joint test labels are not 4.2.3's")
+if not torch.equal(t6a_inputs.test.y_mask[:, 0], t423_test_batch.y_mask[t6a_test_pick]):
+    raise ValueError("the joint test label mask is not 4.2.3's")
+if not (len(t6a_test_pos) + len(t6a_inputs.test_exclusions) == len(t423_test) and t6a_test_pos):
+    raise ValueError("the retained and excluded test origins do not account for 4.2.3's test rows")
 t6a_specs = enumerate_runs(horizons=(T423_H,), fold_ids=(T423_FOLD_ID,))
 t6a_results = run_matrix(t6a_specs, {(T423_H, T423_FOLD_ID, "arm1"): t6a_inputs}.__getitem__)
 t6a_refit = fit_one(t6a_specs[0], t6a_inputs)
 torch.use_deterministic_algorithms(t6a_deterministic)
 torch.set_num_threads(t6a_threads)
 
-assert len(t6a_results) == len(CASES) * 5
-assert all(len(r.forecasts) == len(t6a_test_pos) and np.isfinite(r.losses).all() for r in t6a_results)
-assert t6a_refit.losses == t6a_results[0].losses
-assert [f.value for f in t6a_refit.forecasts] == [f.value for f in t6a_results[0].forecasts]
+if not len(t6a_results) == len(CASES) * 5:
+    raise RuntimeError(f"{len(t6a_results)} fits returned, not {len(CASES) * 5}")
+if not all(len(r.forecasts) == len(t6a_test_pos) and np.isfinite(r.losses).all() for r in t6a_results):
+    raise RuntimeError("a fit returned the wrong number of forecasts or a non-finite loss")
+if not t6a_refit.losses == t6a_results[0].losses:
+    raise RuntimeError("the seed-0 refit's losses are not bit-identical")
+if not [f.value for f in t6a_refit.forecasts] == [f.value for f in t6a_results[0].forecasts]:
+    raise RuntimeError("the seed-0 refit's forecasts are not bit-identical")
 t6a_by_case = {case: [r for r in t6a_results if r.spec.case == case] for case in CASES}
-assert any(a.losses != b.losses for a, b in zip(*t6a_by_case.values()))   # K = 30: λ now weights the auxiliary labels (D-062)
+if not any(a.losses != b.losses for a, b in zip(*t6a_by_case.values())):   # K = 30: λ now weights the auxiliary labels (D-062)
+    raise RuntimeError("the two cases produced identical losses at K = 30")
 t6a_ensemble = ensemble(t6a_results)
-assert len(t6a_ensemble) == len(CASES) * len(t6a_test_pos)
+if not len(t6a_ensemble) == len(CASES) * len(t6a_test_pos):
+    raise RuntimeError(f"the ensemble holds {len(t6a_ensemble)} forecasts, not {len(CASES) * len(t6a_test_pos)}")
 t6a_seconds = float(np.mean([r.wall_seconds for r in t6a_results]))
 t6a_report = t6a_inputs.head_report
 print("joint OLS start: rank", t6a_report.rank, "of", t6a_report.n_parameters, "parameters on", t6a_report.n_rows, "rows")
