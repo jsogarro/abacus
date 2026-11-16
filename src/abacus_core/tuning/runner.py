@@ -41,7 +41,7 @@ from ..model.fold_fit import (
 )
 from ..timing import FoldWindow
 from .protocol import Cell
-from .providers import DataProvider, ReadinessError
+from .providers import DataProvider
 from .registry import HEAD_PROFILES, NEURAL_PROFILES
 from .search import (
     HeadScreenRecord,
@@ -109,13 +109,7 @@ class ProviderStagedRunner:
                 f"{config_id!r} does not name a complete head, neural profile and df floor"
             )
         fold_id = folds[0]
-        inputs = self.provider.fold_inputs(cell.horizon, fold_id)
-        if inputs.graph.df_floor != floor:
-            raise ReadinessError(
-                f"{config_id}: the fold's graph was screened at df floor "
-                f"{inputs.graph.df_floor}, not {floor}; building a graph at "
-                "another floor is the tuning-graph follow-up, not a runner substitution"
-            )
+        inputs = self.provider.fold_inputs(cell.horizon, fold_id, floor)
         result = fit_one_fold(
             inputs,
             head=_HEAD_SPECS[settings.head_id],
