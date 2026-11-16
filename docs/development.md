@@ -297,7 +297,8 @@ because its port is published through it, and has a writable `/outputs`. There
 is no memory or process limit, so an out-of-memory kernel can still take the
 VM's memory.
 
-Only `ABACUS_6A_*` variables set in that shell reach the container, so a
+Only `ABACUS_6A_*` variables set in that shell reach the container (plus `ABACUS_CODE_COMMIT`, taken from the staged
+commit marker when it is a 40-hex SHA), so a
 full-matrix run is, for example,
 `ABACUS_6A_FULL=1 ABACUS_6A_WORKERS=30 python3 scripts/vast/serve_notebook.py ... --execute <run>`.
 The test period also needs `ABACUS_6A_FREEZE` and `ABACUS_6A_EXPECT`, a verified

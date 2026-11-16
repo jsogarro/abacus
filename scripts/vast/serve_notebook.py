@@ -85,6 +85,9 @@ def _container_prefix(root: Path) -> tuple[list[str], str]:
         "--mount", f"type=bind,source={root / 'outputs'},target=/outputs",
         "--workdir", "/work",
     ]
+    # /work is a release export without .git, so the notebook cannot ask git for its commit.
+    if len(source.name) == 40:
+        prefix[-2:-2] = ["--env", f"ABACUS_CODE_COMMIT={source.name.lower()}"]
     return prefix, image
 
 
