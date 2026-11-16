@@ -6060,23 +6060,27 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
         t6a_out.mkdir(parents=True, exist_ok=False)
     t6a_clock = {"start": time.perf_counter()}
-    assert all(f.month_ends == tuple(month_ends) for h in HORIZONS for f in t312_folds[h])   # one grid
+    if not all(f.month_ends == tuple(month_ends) for h in HORIZONS for f in t312_folds[h]):   # one grid
+        raise ValueError("every fold must share the one month grid")
     t6a_folds = sorted({(s.horizon, s.fold_id) for s in t6a_full_specs})
     t6a_needed = sorted({p for h, fold_id in t6a_folds
                          for p in (*t312_folds[h][fold_id].train_positions, *t312_folds[h][fold_id].test_positions)})
     t6a_grid = pd.PeriodIndex(month_ends, freq="M")                  # D-089: one first-release label table per (h, fold), built now
     t6a_target_nodes = tuple(t312_nodes.index(n) for n in (CPI_NODE, *T6A_AUX_NODES))
-    assert t6a_target_nodes[0] == t425_cpi
+    if t6a_target_nodes[0] != t425_cpi:
+        raise ValueError("the CPI node must be the first target node")
     t6a_label_bound = VALIDATION_LABEL_BOUND if T6A_PERIOD == "validation" else t6a_grid[-1]
     t6a_lag_max = max(int(t311_policies[n]["L_s"]) for n in t312_nodes)
     t6a_aux_labels = {}
     for h, fold_id in t6a_folds:                                      # before the workers start; t6a_inputs_for runs once per arm
         fold = t312_folds[h][fold_id]
-        assert all(frame.index.equals(pd.PeriodIndex(fold.month_ends, freq="M"))
-                   for frame in (t6a_aux.levels, t6a_aux.endpoint_known_at, t6a_aux.oldest_levels))
+        if not all(frame.index.equals(pd.PeriodIndex(fold.month_ends, freq="M"))
+                   for frame in (t6a_aux.levels, t6a_aux.endpoint_known_at, t6a_aux.oldest_levels)):
+            raise ValueError("the auxiliary frames must sit on the fold's month grid")
         t6a_last_end = pd.Timestamp(fold.month_ends[max(fold.train_positions) + h]).to_period("M")
-        assert (fold.test_start.to_period("M") - t6a_last_end).n >= t6a_lag_max, \
-            f"h={h} fold {fold_id}: a training label may not be published by test_start; the margin is under the publication lag"
+        if (fold.test_start.to_period("M") - t6a_last_end).n < t6a_lag_max:
+            raise ValueError(
+                f"h={h} fold {fold_id}: a training label may not be published by test_start; the margin is under the publication lag")
         t6a_aux_labels[(h, fold_id)] = build_auxiliary_labels(
             t6a_aux.levels, horizon=h, target_node=CPI_NODE, auxiliary_nodes=T6A_AUX_NODES, label_bound=t6a_label_bound,
             endpoint_known_at=t6a_aux.endpoint_known_at, label_known_by=fold.test_start, proxy_nodes=tuple(t312_nodes),
@@ -6133,10 +6137,13 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         torch.set_num_threads(t6a_threads)
     t6a_clock["fits"] = time.perf_counter()
     t6a_full_ensemble = ensemble(t6a_full, seeds=VALIDATION_SEEDS if T6A_PERIOD == "validation" else SEEDS)
-    assert len(t6a_full) == len(t6a_full_specs)
-    assert all(np.isfinite(r.losses).all() and all(np.isfinite(f.value) for f in r.forecasts) for r in t6a_full)
+    if len(t6a_full) != len(t6a_full_specs):
+        raise RuntimeError(f"{len(t6a_full)} fits returned for {len(t6a_full_specs)} specs")
+    if not all(np.isfinite(r.losses).all() and all(np.isfinite(f.value) for f in r.forecasts) for r in t6a_full):
+        raise RuntimeError("a fit returned a non-finite loss or forecast")
     t6a_retained = sum(len(r.forecasts) for r in t6a_full if r.spec.seed == SEEDS[0])   # counted from the retained positions
-    assert len(t6a_full_ensemble) == t6a_retained
+    if len(t6a_full_ensemble) != t6a_retained:
+        raise RuntimeError(f"the ensemble holds {len(t6a_full_ensemble)} forecasts, not the {t6a_retained} retained")
     t6a_fit_seconds = [r.wall_seconds for r in t6a_full]
     t6a_deficient = [r for r in t6a_full if r.head_report is not None and r.head_report.rank < r.head_report.n_parameters]
     for t6a_fit in t6a_deficient:                                     # D-058: a rank-deficient start is reported, not hidden

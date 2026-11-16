@@ -494,7 +494,7 @@ class JointExecutionCellsTest(unittest.TestCase):
                                  "ABACUS_6A_APPROVED_SELECTION": str(path)}, {"t6a_validation_matrix": matrix})
 
     def drive(self, environment, matrix, validation_matrix=None, *, report=(3, 3), exclusions=(), freeze=None,
-              preflight_error=None, overrides=None, commit_error=None):
+              preflight_error=None, overrides=None, commit_error=None, forecast=1.0):
         """Run the real EXE cell on stubs; return what it asked the helper, scaler, panels and frames for.
 
         The test period's freeze is a synthetic record (today's defaults, so its specs are ``matrix``'s
@@ -557,7 +557,7 @@ class JointExecutionCellsTest(unittest.TestCase):
             for key in keys:
                 inputs_for(key)
             head_report = SimpleNamespace(rank=report[0], n_parameters=report[1])
-            results = tuple(SimpleNamespace(spec=s, wall_seconds=3600.0, losses=(0.5,), forecasts=(SimpleNamespace(value=1.0),) * 2,
+            results = tuple(SimpleNamespace(spec=s, wall_seconds=3600.0, losses=(0.5,), forecasts=(SimpleNamespace(value=forecast),) * 2,
                                          test_exclusions=exclusions, head_report=head_report, device=device,
                                          peak_device_bytes=int(device == "cuda"), device_class={"device": device, "torch": "t"})
                            for s in specs)
@@ -822,7 +822,7 @@ class JointExecutionCellsTest(unittest.TestCase):
             with self.subTest(frame=frame):
                 shifted = SimpleNamespace(**vars(aux))
                 setattr(shifted, frame, getattr(aux, frame).iloc[1:])
-                with self.assertRaises(AssertionError):
+                with self.assertRaises(ValueError):
                     self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, overrides={"t6a_aux": shifted})
                 self.assertEqual(self.seen.frames, [])
 
@@ -847,10 +847,22 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)                        # the stub gap is 2 to 3 months, so a lag of 2 passes
         policies = {"n0": {"L_s": 1}, "n1": {"L_s": 2}, "n2": {"L_s": 2}}
         self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, overrides={"t311_policies": policies})
-        with self.assertRaisesRegex(AssertionError, "publication lag"):
+        with self.assertRaisesRegex(ValueError, "publication lag"):
             self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, overrides={
                 "t311_policies": {"n0": {"L_s": 1}, "n1": {"L_s": 1}, "n2": {"L_s": 4}}})
         self.assertEqual(self.seen.frames, [])
+
+    def test_exe_cell_has_no_bare_assert(self):
+        import ast
+
+        self.assertEqual([n.lineno for n in ast.walk(ast.parse(cell_source(EXE_CELL_ID))) if isinstance(n, ast.Assert)], [])
+
+    def test_exe_refuses_non_finite_forecasts(self):
+        from abacus_core.model.run_specs import enumerate_runs
+
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        with self.assertRaises(RuntimeError):
+            self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, forecast=float("nan"))
 
     def test_6a_target_nodes_by_name(self):
         from abacus_core.model.run_specs import enumerate_runs
