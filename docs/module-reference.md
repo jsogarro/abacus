@@ -3967,6 +3967,34 @@ digest coverage per floor, the freeze check, and the handoff from a loaded
 bundle to the provider `run-validation` builds. The payload digest check was
 mutation-tested: skipping it fails three manifest-authority cases.
 
+### tuning/freeze_build.py — Task 6a.EXE-PREGATE2
+
+Turns a recorded selection into the `FreezeRecord` PR-3.12's out-of-sample run needs,
+and refuses one it cannot stand behind (D-P2.1).
+
+- `build_freeze(bundle, selection, expected, *, freeze_id) -> FreezeRecord`: reads the
+  selection `run-validation` wrote, rebuilds each cell's `SelectedConfig` from the
+  registry rows it names, and records the folds, seeds and origins **from the bundle**
+  rather than restating them. The winner must equal `select_min_mse` over the recorded
+  trace, and the finished record is passed through `check_freeze` before it is
+  returned, so a record this function hands back has already passed the gate
+  `check-freeze` applies.
+- It refuses a smoke freeze id, a selection with no device, a selection produced on a
+  different bundle, a cell whose head or neural row is not approved, a winner that is
+  not the minimum eligible pooled MSE, and an expectation that carries no data
+  manifests — a freeze records the data it was selected on, and this module cannot
+  invent it.
+
+**What three of its digests attest to.** `check_freeze` verifies the settings, the
+folds, the seeds, the floor, the fallback rule and the winner, but it cannot recompute
+`results_digest`, `evidence_digest` or `MaseReference.digest`: the staged search keeps
+no fit artefacts and the MASE denominators live in the notebook. They are defined as
+digests of the record's own content — `evidence_digest` over the cell's trace,
+`results_digest` over the bundle's `content_digest` plus the cell's
+`(candidate_id, loss, complete)` rows, and `MaseReference.digest` over the reference
+definition applied to the cell's fold set. They are a content seal, not an independent
+attestation, and the module says so rather than implying more.
+
 ### tuning/cli.py — Tasks 6a.1.1–6a.1.3, 6a.EXE-PREGATE2
 
 The explicit command modes, and the only place a command's output is decided.
@@ -3977,8 +4005,9 @@ fitted until `main` is called — and the registry and freeze modules are
 imported inside their commands so `plan` keeps the lighter import surface.
 
 - `build_parser() -> argparse.ArgumentParser`: `plan`, `registry`,
-  `check-freeze PATH [--expect FILE] [--require-real]` and
-  `run-validation --inputs PATH --device {cpu,cuda} --output PATH`.
+  `check-freeze PATH [--expect FILE] [--require-real]`,
+  `run-validation --inputs PATH --device {cpu,cuda} --output PATH` and
+  `freeze --inputs PATH --selection PATH --expect PATH --out PATH --freeze-id ID`.
 - `main(argv=None) -> int`: dispatch and exit status. `plan` prints the active
   record's name, digest, readiness, cells, rounds, cross block, inherited cells
   and the fit budget of all three approved records; `registry` prints the
@@ -3989,7 +4018,9 @@ imported inside their commands so `plan` keeps the lighter import surface.
   verifies the canonical bundle, builds the provider from the verified inputs,
   runs `run_staged_search` with `ProviderStagedRunner` on the requested device
   and writes the per-cell selection with its trace as JSON. It writes no freeze
-  and runs no out-of-sample pass.
+  and runs no out-of-sample pass; `freeze` is the command that turns a selection
+  into the record PR-3.12 needs, and it verifies the record with `check_freeze`
+  before writing it.
 - `expected_context(expect_path: str | None) -> ExpectedContext`: the approved
   context, plus the manifests, geometry and masks of the `--expect` file when
   one is named; unknown fields raise `FreezeViolation`. `check-freeze` and

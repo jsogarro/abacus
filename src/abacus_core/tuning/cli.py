@@ -112,6 +112,36 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="where to write the selection and its trace, as JSON",
     )
+    freeze = commands.add_parser(
+        "freeze",
+        help="build a freeze record from a verified bundle and a recorded selection",
+        description=(
+            "Load and verify a canonical input bundle and a selection written by "
+            "run-validation, then write the freeze record PR-3.12's out-of-sample run "
+            "needs.  The record is verified with check_freeze before it is written, so a "
+            "freeze this command produces has already passed the gate check-freeze applies. "
+            "Nothing is fitted."
+        ),
+    )
+    freeze.add_argument(
+        "--inputs", metavar="PATH", required=True, help="the canonical input bundle"
+    )
+    freeze.add_argument(
+        "--selection", metavar="PATH", required=True, help="the selection run-validation wrote"
+    )
+    freeze.add_argument(
+        "--expect",
+        metavar="PATH",
+        required=True,
+        help=(
+            "the expectation file; it must carry the data manifests, because a freeze "
+            "records the data it was selected on and this command cannot invent them"
+        ),
+    )
+    freeze.add_argument("--out", metavar="PATH", required=True, help="where to write the freeze")
+    freeze.add_argument(
+        "--freeze-id", metavar="ID", required=True, help="the record's identifier"
+    )
     return parser
 
 
@@ -346,6 +376,65 @@ def _run_validation_command(inputs_path: str, device: str, output_path: str) -> 
     return 0
 
 
+def _run_freeze_command(
+    inputs_path: str, selection_path: str, expect_path: str, out_path: str, freeze_id: str
+) -> int:
+    """Build a freeze record from a verified bundle and a recorded selection.
+
+    The record is verified with ``check_freeze`` before it is written, so a freeze this
+    command produces has already passed the gate ``check-freeze`` applies.  It fits
+    nothing and reads no provider data.
+    """
+    import json
+
+    from .bundle import BundleError, load_bundle
+    from .freeze import FreezeViolation, write_freeze
+    from .freeze_build import FreezeBuildError, build_freeze
+
+    try:
+        bundle = load_bundle(inputs_path)
+    except (BundleError, OSError) as error:
+        print(f"FAIL: the input bundle is unusable: {error}")
+        return 1
+    try:
+        selection: object = json.loads(Path(selection_path).read_bytes())
+    except (OSError, ValueError) as error:
+        print(f"FAIL: the selection is unreadable: {error}")
+        return 1
+    if not isinstance(selection, dict):
+        print("FAIL: the selection must be a JSON object")
+        return 1
+    try:
+        expected = expected_context(expect_path)
+    except (FreezeViolation, OSError) as error:
+        print(f"FAIL: the expectation file is unusable: {error}")
+        return 1
+
+    try:
+        record = build_freeze(bundle, selection, expected, freeze_id=freeze_id)
+    except FreezeBuildError as error:
+        print(f"FAIL: {error}")
+        return 1
+    try:
+        digest = write_freeze(record, out_path)
+    except FreezeViolation as error:
+        print(f"FAIL: {error}")
+        return 1
+
+    print(f"freeze: {record.freeze_id}")
+    print(f"digest: {digest}")
+    print(f"cells: {len(record.cells)}")
+    print(f"test-only: {'yes' if record.test_only else 'no'}")
+    print(f"complete: {'yes' if record.complete else 'no'}")
+    for cell in record.cells:
+        print(
+            f"  {cell.cell.cell_id}: {cell.selected_candidate_id} "
+            f"floor={cell.selected.df_floor} folds={len(cell.folds)}"
+        )
+    print(f"written to: {out_path}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     arguments = parser.parse_args(list(argv) if argv is not None else sys.argv[1:])
@@ -359,5 +448,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if arguments.command == "run-validation":
         return _run_validation_command(arguments.inputs, arguments.device, arguments.output)
+    if arguments.command == "freeze":
+        return _run_freeze_command(
+            arguments.inputs, arguments.selection, arguments.expect, arguments.out, arguments.freeze_id
+        )
     parser.error(f"unknown command {arguments.command!r}")
     return 2

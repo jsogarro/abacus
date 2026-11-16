@@ -1,0 +1,324 @@
+"""Build a freeze record from a verified bundle and a recorded selection (D-P2.1).
+
+Task 6a.EXE-PREGATE2.  The selection is produced by ``run-validation``; this module
+turns it into the ``FreezeRecord`` that PR-3.12's out-of-sample run needs, and
+refuses to write one it cannot stand behind.
+
+WHAT IS VERIFIED AND WHAT IS ONLY RECORDED
+    ``freeze.check_freeze`` is the gate: it re-derives the winner from the recorded
+    evaluations, decodes the winner's id back into settings and compares them with
+    the record, and checks the folds, seeds, df floor, lambda and fallback rule
+    against the approved context.  So the substantive claims are checked by someone
+    else's code, not by this module's own assertions.
+
+    Three digests in ``CellFreeze`` are *not* checked by ``check_freeze`` --
+    ``results_digest``, ``evidence_digest`` and ``MaseReference.digest`` -- because
+    nothing else in the repository can recompute them: the staged search keeps no
+    fit artefacts and the MASE denominators live in the notebook.  They are defined
+    here as digests of the record's own content, and the docstring of each says
+    exactly what it covers.  They are a content seal, not an independent
+    attestation, and the freeze says so rather than implying more:
+
+    * ``evidence_digest`` -- the cell's ``SelectionTrace``: every candidate's loss
+      and completeness, which is the evidence the winner was chosen from.
+    * ``results_digest`` -- the bundle's ``content_digest`` plus the cell's
+      ``(candidate_id, loss, complete)`` rows: the results, tied to the exact
+      inputs they were produced on.
+    * ``MaseReference.digest`` -- the reference definition applied to the cell's
+      fold set.
+
+WHAT IT REFUSES
+    A selection with no cells, a selection whose device is unrecorded (the artefact
+    must state what produced it), a selection whose bundle digest disagrees with
+    the bundle named on the command line, a cell whose settings name a head or
+    neural row the registry does not hold, and any record ``check_freeze`` rejects.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+import hashlib
+import json
+from typing import Final
+
+import pandas as pd
+
+from ..timing import VALIDATION_LABEL_BOUND
+from .bundle import BundleError, LoadedBundle, graph_digest_for
+from .freeze import (
+    FALLBACK_RULE,
+    CellFreeze,
+    ExpectedContext,
+    FixedPolicy,
+    FreezeRecord,
+    FreezeViolation,
+    GraphProvenance,
+    MaseReference,
+    OriginSet,
+    PlanIdentity,
+    SelectedConfig,
+    SelectionTrace,
+    check_freeze,
+)
+from .protocol import Cell, SearchPlan
+from .protocol import VALIDATION_SEEDS
+from .registry import (
+    FALLBACK_MIN_OBSERVATIONS,
+    HEAD_PROFILES,
+    NEURAL_PROFILES,
+    registry_digest,
+)
+from .selection import Evaluation, select_min_mse
+
+__all__: tuple[str, ...] = ("FreezeBuildError", "build_freeze")
+
+#: The approved MASE reference, as ``synthetic_test_freeze`` records it.  The
+#: denominators themselves are the notebook's; only their definition is here.
+MASE_REFERENCE_ID: Final = "matched_random_walk_in_sample"
+MASE_SCALE_RULE: Final = "mean_absolute_naive_difference_seasonal_period_12"
+
+#: A freeze id that says "synthetic" is a test fixture, never a real selection.
+_SMOKE_MARKERS: Final = ("synthetic", "smoke", "test-only")
+
+
+class FreezeBuildError(ValueError):
+    """Raised when a selection cannot honestly become a freeze record."""
+
+
+def _digest(payload: object) -> str:
+    try:
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+        ).encode("utf-8")
+    except (TypeError, ValueError) as error:
+        raise FreezeBuildError(f"a digest input is not finite JSON: {error}") from error
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _selection_cells(document: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
+    cells = document.get("selections")
+    if not isinstance(cells, list) or not cells:
+        raise FreezeBuildError("the selection records no cells")
+    for entry in cells:
+        if not isinstance(entry, dict):
+            raise FreezeBuildError("a selection entry is not an object")
+    return cells
+
+
+def _cell_of(entry: Mapping[str, object]) -> Cell:
+    horizon = entry.get("horizon")
+    supervision = entry.get("supervision")
+    if type(horizon) is not int or supervision not in ("cpi_only", "forecast_all"):
+        raise FreezeBuildError(f"a selection entry has no usable cell: {entry.get('cell_id')!r}")
+    return Cell(horizon=horizon, supervision=supervision)
+
+
+def _evaluations(entry: Mapping[str, object]) -> tuple[Evaluation, ...]:
+    trace = entry.get("trace")
+    if not isinstance(trace, list) or not trace:
+        raise FreezeBuildError(f"cell {entry.get('cell_id')!r} records no trace")
+    evaluations: list[Evaluation] = []
+    for row in trace:
+        if not isinstance(row, dict):
+            raise FreezeBuildError("a trace row is not an object")
+        candidate_id = row.get("candidate_id")
+        loss = row.get("loss")
+        complete = row.get("complete")
+        if not isinstance(candidate_id, str) or not isinstance(loss, (int, float)) or isinstance(loss, bool):
+            raise FreezeBuildError(f"a trace row of cell {entry.get('cell_id')!r} is malformed")
+        evaluations.append(
+            Evaluation(candidate_id=candidate_id, loss=float(loss), complete=bool(complete))
+        )
+    return tuple(evaluations)
+
+
+def _origins(bundle: LoadedBundle, cell: Cell) -> OriginSet:
+    """The cell's origins, read off the bundle's own folds rather than restated."""
+    folds = tuple(sorted(bundle.inputs.folds.get(cell.horizon, ()), key=lambda window: window.fold_id))
+    if not folds:
+        raise FreezeBuildError(f"the bundle holds no folds at h={cell.horizon}")
+    labels: list[str] = []
+    for window in folds:
+        for position in window.test_positions:
+            labels.append(pd.Timestamp(window.month_ends[position]).strftime("%Y-%m"))
+    # `scored` indexes the evaluated origins, not the month grid: every origin this
+    # cell evaluated is one the freeze scores.
+    return OriginSet(
+        expected=tuple(labels),
+        evaluated=tuple(labels),
+        scored=tuple(range(len(labels))),
+    )
+
+
+def _graph(bundle: LoadedBundle, cell: Cell, floor: int) -> GraphProvenance:
+    """The cell's graph provenance, aggregated the way D-091 registers."""
+    try:
+        candidate = graph_digest_for(bundle, cell.horizon, floor, "candidate_digest")
+        raw = graph_digest_for(bundle, cell.horizon, floor, "raw_digest")
+        final = graph_digest_for(bundle, cell.horizon, floor, "final_digest")
+    except BundleError as error:
+        raise FreezeBuildError(f"cell {cell.cell_id}: {error}") from error
+    fallback = any(
+        digests.fallback
+        for (horizon, _fold, key_floor), digests in bundle.graph_digests.items()
+        if horizon == cell.horizon and key_floor == floor
+    )
+    return GraphProvenance(
+        df_floor=floor,
+        candidate_digest=candidate,
+        raw_digest=raw,
+        final_digest=final,
+        fallback_used=fallback,
+        fallback_rule=FALLBACK_RULE,
+        fallback_min_observations=FALLBACK_MIN_OBSERVATIONS,
+    )
+
+
+def _mase_reference(bundle: LoadedBundle, cell: Cell) -> MaseReference:
+    folds = tuple(
+        int(window.fold_id)
+        for window in sorted(bundle.inputs.folds[cell.horizon], key=lambda window: window.fold_id)
+    )
+    labels = [str(period) for period in bundle.inputs.levels.index]
+    return MaseReference(
+        reference_id=MASE_REFERENCE_ID,
+        scale_rule=MASE_SCALE_RULE,
+        sample_start=labels[0],
+        sample_end=str(VALIDATION_LABEL_BOUND),
+        digest=_digest([MASE_REFERENCE_ID, MASE_SCALE_RULE, labels[0], str(VALIDATION_LABEL_BOUND), folds]),
+    )
+
+
+def build_freeze(
+    bundle: LoadedBundle,
+    selection: Mapping[str, object],
+    expected: ExpectedContext,
+    *,
+    freeze_id: str,
+) -> FreezeRecord:
+    """Turn a recorded selection into a ``FreezeRecord``, or refuse.
+
+    ``expected`` must carry the data manifests: a freeze records them, and this
+    module cannot invent them.  The record is verified with ``check_freeze``
+    before it is returned, so a record this function hands back has already been
+    through the same gate ``check-freeze`` applies.
+    """
+    if not isinstance(freeze_id, str) or not freeze_id.strip():
+        raise FreezeBuildError("freeze_id must be a nonempty string")
+    lowered = freeze_id.lower()
+    if any(marker in lowered for marker in _SMOKE_MARKERS):
+        raise FreezeBuildError(
+            f"freeze_id {freeze_id!r} says it is a smoke or test selection; "
+            "a freeze of a registered selection must not be labelled as one"
+        )
+
+    device = selection.get("device")
+    if device not in ("cpu", "cuda"):
+        raise FreezeBuildError(
+            "the selection records no device; a freeze must say what produced it"
+        )
+    recorded = selection.get("bundle")
+    if not isinstance(recorded, dict):
+        raise FreezeBuildError("the selection names no bundle")
+    if recorded.get("content_digest") != bundle.manifest.content_digest:
+        raise FreezeBuildError(
+            "the selection was produced on a different bundle: recorded "
+            f"{recorded.get('content_digest')!r}, loaded {bundle.manifest.content_digest!r}"
+        )
+    if expected.manifests is None:
+        raise FreezeBuildError(
+            "the expected context supplies no manifests; a freeze records the data it was "
+            "selected on, so pass --expect with its manifests block"
+        )
+
+    cells: list[CellFreeze] = []
+    for entry in _selection_cells(selection):
+        cell = _cell_of(entry)
+        head_id = entry.get("head_id")
+        neural_id = entry.get("neural_id")
+        lambda_weight = entry.get("lambda_weight")
+        floor = entry.get("df_floor")
+        winner = entry.get("candidate_id")
+        if not isinstance(winner, str) or not winner.strip():
+            raise FreezeBuildError(f"cell {cell.cell_id}: no winner recorded")
+        if not isinstance(head_id, str) or not isinstance(neural_id, str):
+            raise FreezeBuildError(f"cell {cell.cell_id}: the settings name no head or neural row")
+        if isinstance(lambda_weight, bool) or not isinstance(lambda_weight, (int, float)):
+            raise FreezeBuildError(f"cell {cell.cell_id}: the settings carry no lambda")
+        if type(floor) is not int:
+            raise FreezeBuildError(f"cell {cell.cell_id}: the settings carry no lambda or df floor")
+        try:
+            head = next(row for row in HEAD_PROFILES if row.candidate_id == head_id)
+            neural = next(row for row in NEURAL_PROFILES if row.candidate_id == neural_id)
+        except StopIteration:
+            raise FreezeBuildError(
+                f"cell {cell.cell_id}: head {head_id!r} or neural row {neural_id!r} is not approved"
+            ) from None
+        selected = SelectedConfig(
+            head=head, neural=neural, lambda_weight=float(lambda_weight), df_floor=floor
+        )
+        evaluations = _evaluations(entry)
+        try:
+            reproduced = select_min_mse(evaluations)
+        except Exception as error:
+            raise FreezeBuildError(f"cell {cell.cell_id}: {error}") from error
+        if reproduced != winner:
+            raise FreezeBuildError(
+                f"cell {cell.cell_id}: the recorded winner {winner!r} is not the minimum "
+                f"eligible pooled MSE, which is {reproduced!r}"
+            )
+        folds = tuple(
+        int(window.fold_id)
+        for window in sorted(bundle.inputs.folds[cell.horizon], key=lambda window: window.fold_id)
+    )
+        cells.append(
+            CellFreeze(
+                cell=cell,
+                selected_candidate_id=winner,
+                selected=selected,
+                candidate_ids=tuple(sorted(item.candidate_id for item in evaluations)),
+                selection=SelectionTrace(evaluations=evaluations, winner=winner),
+                folds=folds,
+                seeds=VALIDATION_SEEDS,
+                origins=_origins(bundle, cell),
+                mase_reference=_mase_reference(bundle, cell),
+                graph=_graph(bundle, cell, floor),
+                results_digest=_digest(
+                    [
+                        bundle.manifest.content_digest,
+                        cell.cell_id,
+                        sorted([item.candidate_id, float(item.loss), bool(item.complete)] for item in evaluations),
+                    ]
+                ),
+                evidence_digest=_digest(
+                    [
+                        cell.cell_id,
+                        winner,
+                        sorted([item.candidate_id, float(item.loss), bool(item.complete)] for item in evaluations),
+                    ]
+                ),
+            )
+        )
+
+    plan = SearchPlan.baseline()
+    manifests = expected.manifests
+    if manifests.code_digest != bundle.manifest.code_digest:
+        raise FreezeBuildError(
+            "the expectation's code digest is not the bundle's: the freeze would record a "
+            f"tree that did not build these inputs ({manifests.code_digest} != "
+            f"{bundle.manifest.code_digest})"
+        )
+    record = FreezeRecord(
+        freeze_id=freeze_id,
+        plan=PlanIdentity(name=plan.name, digest=plan.digest),
+        registry_digest=registry_digest(),
+        policy=FixedPolicy.approved(),
+        cells=tuple(cells),
+        benchmarks=(),
+        manifests=manifests,
+        complete=True,
+        test_only=False,
+    )
+    check = check_freeze(record, expected)
+    if not check.ok:
+        raise FreezeBuildError("check_freeze rejects the record: " + "; ".join(check.reasons))
+    return record

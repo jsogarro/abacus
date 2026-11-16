@@ -94,12 +94,13 @@ class BundleError(ValueError):
 
 
 class BundleDigests(NamedTuple):
-    """The four digests one ``(horizon, fold, floor)`` graph record carries."""
+    """The four digests and the fallback flag one ``(horizon, fold, floor)`` graph carries."""
 
     candidate_digest: str
     raw_digest: str
     final_digest: str
     record_digest: str
+    fallback: bool
 
 
 @dataclass(frozen=True)
@@ -269,6 +270,12 @@ def fold_graph_from_record(record: GraphRecord, nodes: Sequence[str]) -> FoldGra
     )
 
 
+def _require_bool(value: object, where: str) -> bool:
+    if type(value) is not bool:
+        raise BundleError(f"{where} must be true or false, not {value!r}")
+    return value
+
+
 def _pairs_digest(pairs: Sequence[tuple[str, str]]) -> str:
     return _sha256(_canonical_json(sorted([str(a), str(b)] for a, b in pairs)))
 
@@ -279,6 +286,7 @@ def _graph_digests(record: GraphRecord) -> BundleDigests:
         raw_digest=_pairs_digest(record.raw_survivors),
         final_digest=_require_digest(record.final_edges_digest, "GraphRecord.final_edges_digest"),
         record_digest=_require_digest(record.record_digest, "GraphRecord.record_digest"),
+        fallback=bool(record.fallback),
     )
 
 
@@ -389,6 +397,7 @@ def write_bundle(
                 "raw_digest": _graph_digests(by_key[(horizon, fold_id, floor)]).raw_digest,
                 "final_digest": _graph_digests(by_key[(horizon, fold_id, floor)]).final_digest,
                 "record_digest": _graph_digests(by_key[(horizon, fold_id, floor)]).record_digest,
+                "fallback": _graph_digests(by_key[(horizon, fold_id, floor)]).fallback,
             }
             for horizon, fold_id, floor in sorted(inputs.graphs)
         ],
@@ -595,6 +604,7 @@ def load_bundle(path: str | Path) -> LoadedBundle:
                 raw_digest=_require_digest(block["raw_digest"], f"{key} raw_digest"),
                 final_digest=_require_digest(block["final_digest"], f"{key} final_digest"),
                 record_digest=_require_digest(block["record_digest"], f"{key} record_digest"),
+                fallback=_require_bool(block["fallback"], f"{key} fallback"),
             )
 
     folds = {
