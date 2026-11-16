@@ -1,0 +1,265 @@
+"""Tasks 6a.1.1-6a.1.3 companion: dev-sample tuning for 6a.2.4's three tunable benchmarks (DU-009).
+
+Three benchmark families get a bounded, pre-registered candidate registry (bridge
+B1-B6, XGBoost X1-X13, SARIMA S1-S4); matched-RW, Atkeson-Ohanian and seasonal
+naive stay fixed by definition and are never tuned. This module is the family-
+agnostic half: the registries themselves, the validation selector (minimum
+pooled MSE on a fixed PR-3.14-trimmed validation mask, deterministic ties,
+incomplete candidates ineligible, a full trace) and the freeze/guard that pins
+one winner per family per horizon before any OOS evaluation. It fits nothing;
+each family's own fit function (``bridge_baseline``, ``sarima_baseline``,
+``xgboost_baseline``) produces the per-candidate validation forecast frame this
+module selects over, in the harness's own ``BENCHMARK_FRAME_COLUMNS`` shape.
+
+REQUIRED IS FIXED, NOT CANDIDATE-DEPENDENT
+    ``required`` is the validation period's own PR-3.14-trimmed scoreable
+    origin universe for a horizon (``abacus_core.timing.scoreable_validation_origins``),
+    not the union of whichever candidates happen to produce a row. A candidate
+    is eligible only if its own scored rows cover ``required`` completely; one
+    weak candidate can never shrink the mask every other candidate is judged
+    against, and an incomplete candidate is recorded, never silently excused.
+
+SELECTION IS DETERMINISTIC AND ONE-SHOT
+    The minimum pooled MSE among eligible candidates wins; an exact tie breaks
+    on the lowest ``candidate_id``. There is no near-tie tolerance, one-SE rule
+    or default preference. Once ``freeze`` records a winner, ``verify_freeze``
+    refuses any OOS run whose candidate or input digest disagrees with it.
+"""
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+import numpy as np
+import pandas as pd
+
+from collections.abc import Sequence
+
+from ..run_manifest import config_digest
+from ..timing import FoldWindow, ValidationTrim
+from ..tuning.benchmarks import SARIMA_ORDER_RULES as _REGISTERED_SARIMA_RULES
+from ..tuning.registry import BRIDGE_PROFILES, XGBOOST_PROFILES
+from .harness import _is_scored, validate_benchmark_frame
+
+__all__ = (
+    "BridgeCandidate", "BRIDGE_CANDIDATES",
+    "XGBoostCandidate", "XGBOOST_CANDIDATES",
+    "SarimaCandidate", "SARIMA_ORDER_RULES",
+    "validation_required_mask",
+    "CandidateTraceRow", "SelectionResult", "select_candidate",
+    "FrozenConfig", "freeze_selection", "verify_freeze",
+)
+
+
+@dataclass(frozen=True)
+class BridgeCandidate:
+    """One bridge regression configuration: CPI AR lag set x market-lag count (Section C.4)."""
+
+    candidate_id: str
+    ar_lags: tuple[int, ...]
+    market_lag_count: int
+
+
+#: B1-B6, derived from ``tuning.registry.BRIDGE_PROFILES`` (the DU-007-pinned registry) rather
+#: than re-declared here, so a changed value moves the pinned digest and this table together
+#: (HTM3 review of PR #217, C1: the two tables had drifted silently apart).
+BRIDGE_CANDIDATES: tuple[BridgeCandidate, ...] = tuple(
+    BridgeCandidate(row.candidate_id, row.cpi_ar_lags, row.market_lag_count) for row in BRIDGE_PROFILES
+)
+
+
+@dataclass(frozen=True)
+class XGBoostCandidate:
+    """One full-pool XGBoost configuration (Section C.6); X13 is the library default, kept for coverage."""
+
+    candidate_id: str
+    learning_rate: float
+    n_estimators: int
+    max_depth: int
+    min_child_weight: int
+    lags_per_node: int
+
+
+#: X1-X13, derived from ``tuning.registry.XGBOOST_PROFILES`` for the same reason as the bridge
+#: table above.
+XGBOOST_CANDIDATES: tuple[XGBoostCandidate, ...] = tuple(
+    XGBoostCandidate(
+        row.candidate_id, row.learning_rate, row.trees, row.depth, row.min_child_weight, row.lags_per_node,
+    )
+    for row in XGBOOST_PROFILES
+)
+
+
+@dataclass(frozen=True)
+class SarimaCandidate:
+    """One SARIMA order rule (Section C.5). ``order is None`` marks S4: chosen per fold by training AICc.
+
+    ``seasonal_order`` is likewise ``None`` for S4: its seasonal order is itself searched
+    (P, Q, D over {0,1}), so there is no single fixed value to carry -- freezing one here
+    previously recorded a model that was never actually fitted (HTM3 review of PR #217, C1).
+    """
+
+    candidate_id: str
+    order: tuple[int, int, int] | None
+    seasonal_order: tuple[int, int, int, int] | None
+
+
+#: S1-S4, derived from ``tuning.benchmarks.SARIMA_ORDER_RULES`` (the same table the 6a.EXE path
+#: reads) rather than re-declared here, so both paths name the same four rules and S4's lack of
+#: a fixed seasonal order is represented identically in both places.
+SARIMA_ORDER_RULES: tuple[SarimaCandidate, ...] = tuple(
+    SarimaCandidate(rule.rule_id, rule.order, rule.seasonal_order) for rule in _REGISTERED_SARIMA_RULES
+)
+
+
+def validation_required_mask(
+    folds: Sequence[FoldWindow], horizon: int, trim: ValidationTrim,
+) -> set[tuple[int, int, pd.Timestamp]]:
+    """Rebuild select_candidate's `required` as (fold_id, h, origin) keys from a trim.
+
+    ValidationTrim.fold_ids is the deduplicated set of folds the trim touches, not one
+    entry per scored origin, so it cannot be zipped against trim.origins directly. This
+    looks each scored position back up in `folds` instead, which does carry a fold per
+    position, and pairs every scored origin with the fold it actually came from.
+    """
+    if trim.horizon != horizon:
+        raise ValueError(f"trim is for horizon {trim.horizon}, not {horizon}")
+    position_to_fold_id = {position: window.fold_id for window in folds for position in window.test_positions}
+    return {
+        (position_to_fold_id[position], horizon, origin)
+        for position, origin in zip(trim.positions, trim.origins)
+    }
+
+
+@dataclass(frozen=True)
+class CandidateTraceRow:
+    """One candidate's outcome at one horizon: whether it is eligible to win, and why not if it is not."""
+
+    candidate_id: str
+    eligible: bool
+    reason: str
+    n_required: int
+    n_scored: int
+    pooled_mse: float
+
+
+@dataclass(frozen=True)
+class SelectionResult:
+    """The winner at one (family, horizon), plus every candidate's recorded outcome."""
+
+    family: str
+    h: int
+    selected_candidate_id: str
+    pooled_mse: float
+    trace: tuple[CandidateTraceRow, ...]
+
+
+def _pooled_mse(frame: pd.DataFrame, required: set[tuple[int, int, pd.Timestamp]]) -> tuple[int, float]:
+    """``(n_scored, pooled MSE)`` over ``frame``'s rows that are both scored and in ``required``."""
+    if frame.empty:
+        return 0, float("nan")
+    scored = _is_scored(frame)
+    keys = pd.MultiIndex.from_arrays([frame["fold_id"], frame["h"], frame["origin"]])
+    wanted = pd.MultiIndex.from_tuples(required, names=["fold_id", "h", "origin"]) if required else keys[:0]
+    kept = frame.loc[scored.to_numpy() & keys.isin(wanted)]
+    if kept.empty:
+        return 0, float("nan")
+    error = (kept["forecast"] - kept["target_value"]).to_numpy(dtype=float)
+    return int(len(kept)), float(np.mean(error ** 2))
+
+
+def select_candidate(
+    family: str,
+    h: int,
+    required: set[tuple[int, int, pd.Timestamp]],
+    evaluations: Mapping[str, pd.DataFrame],
+) -> SelectionResult:
+    """Pick the candidate with minimum pooled MSE on the fixed validation mask ``required``.
+
+    Each candidate's frame is the family's own fit function's validation-period output in the
+    harness's ``(fold_id, h, origin, target_value, forecast)`` shape, already restricted to one
+    horizon. A candidate is eligible only when its own scored rows cover ``required`` completely
+    (``n_scored == len(required)``); an incomplete candidate is recorded in the trace with its
+    partial pooled MSE for visibility, but it cannot win. Ties among eligible candidates with
+    exactly equal pooled MSE break on the lowest ``candidate_id`` (the registry's own listed
+    order). Raises if no candidate is eligible, rather than silently reporting a partial winner.
+    """
+    if not required:
+        raise ValueError(f"{family} h={h}: required validation mask is empty")
+    if not evaluations:
+        raise ValueError(f"{family} h={h}: no candidates were evaluated")
+
+    trace: list[CandidateTraceRow] = []
+    for candidate_id in sorted(evaluations):
+        frame = evaluations[candidate_id]
+        validate_benchmark_frame(frame, model_id=f"{family}:{candidate_id}")
+        n_scored, pooled_mse = _pooled_mse(frame, required)
+        eligible = n_scored == len(required)
+        reason = "" if eligible else f"scored {n_scored}/{len(required)} required rows"
+        trace.append(CandidateTraceRow(
+            candidate_id=candidate_id, eligible=eligible, reason=reason,
+            n_required=len(required), n_scored=n_scored, pooled_mse=pooled_mse,
+        ))
+
+    eligible_rows = [row for row in trace if row.eligible]
+    if not eligible_rows:
+        raise ValueError(
+            f"{family} h={h}: no candidate scored every required validation row; "
+            f"trace: {[(row.candidate_id, row.reason) for row in trace]}"
+        )
+    winner = min(eligible_rows, key=lambda row: (row.pooled_mse, row.candidate_id))
+    return SelectionResult(
+        family=family, h=h, selected_candidate_id=winner.candidate_id,
+        pooled_mse=winner.pooled_mse, trace=tuple(trace),
+    )
+
+
+@dataclass(frozen=True)
+class FrozenConfig:
+    """One family's selected candidate at one horizon, pinned before any OOS evaluation."""
+
+    family: str
+    h: int
+    candidate_id: str
+    config_hash: str
+    pooled_mse: float
+
+
+def freeze_selection(result: SelectionResult, *, candidate_params: Mapping[str, object]) -> FrozenConfig:
+    """Pin ``result``'s winner; ``candidate_params`` is the selected candidate's own hyperparameters.
+
+    ``config_hash`` covers the family, horizon, candidate id and its parameters, so a later run
+    that reuses the same winner but silently changes its parameters is detectable by
+    :func:`verify_freeze` rather than reported as the same frozen configuration.
+    """
+    config_hash = config_digest({
+        "family": result.family, "h": result.h, "candidate_id": result.selected_candidate_id,
+        "candidate_params": dict(candidate_params),
+    })
+    return FrozenConfig(
+        family=result.family, h=result.h, candidate_id=result.selected_candidate_id,
+        config_hash=config_hash, pooled_mse=result.pooled_mse,
+    )
+
+
+def verify_freeze(frozen: FrozenConfig, *, candidate_id: str, candidate_params: Mapping[str, object]) -> None:
+    """Raise unless an OOS run's candidate and parameters match exactly what was frozen.
+
+    This is the guard: a run must reproduce the frozen identity bit for bit, not merely use a
+    candidate with the same name. Reopening the search from an OOS outcome, or silently
+    swapping in a different parameterization under the same candidate id, both raise here.
+    """
+    if candidate_id != frozen.candidate_id:
+        raise ValueError(
+            f"{frozen.family} h={frozen.h}: frozen candidate is {frozen.candidate_id!r}, "
+            f"OOS run supplied {candidate_id!r}"
+        )
+    recomputed = config_digest({
+        "family": frozen.family, "h": frozen.h, "candidate_id": candidate_id,
+        "candidate_params": dict(candidate_params),
+    })
+    if recomputed != frozen.config_hash:
+        raise ValueError(
+            f"{frozen.family} h={frozen.h}: candidate {candidate_id!r} parameters do not match "
+            f"the frozen configuration (frozen {frozen.config_hash}, got {recomputed})"
+        )
