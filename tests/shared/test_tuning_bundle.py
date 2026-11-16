@@ -632,6 +632,31 @@ class FoldGraphTests(unittest.TestCase):
         self.assertEqual(tuple(graph.edge_index.shape), (2, 0))
         self.assertEqual(tuple(graph.edge_type.shape), (0,))
 
+    def test_it_carries_the_record_digest(self) -> None:
+        """The label alone cannot tell one fold's floor-30 graph from another's."""
+        record = self.record(self.edges)
+        graph = fold_graph_from_record(record, self.nodes)
+        self.assertEqual(graph.record_digest, record.record_digest)
+        self.assertRegex(graph.record_digest, r"^[0-9a-f]{64}$")
+
+    def test_a_graph_naming_another_record_is_refused(self) -> None:
+        key = (1, 0, 30)
+        graph = self.inputs.graphs[key]
+        # The synthetic graphs carry no digest, so this names one that is not its record's.
+        drifted = replace(
+            self.inputs,
+            graphs={**self.inputs.graphs, key: replace(graph, record_digest="0" * 64)},
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            with self.assertRaisesRegex(BundleError, "names record"):
+                write_bundle(
+                    drifted,
+                    records_for(self.inputs),
+                    Path(directory) / "bundle",
+                    code_commit=COMMIT,
+                    project_root=PROJECT_ROOT,
+                )
+
     def test_a_different_node_set_is_refused(self) -> None:
         record = self.record(self.edges, nodes=tuple(reversed(self.nodes)))
         with self.assertRaisesRegex(BundleError, "node set is not the bundle's node order"):

@@ -267,6 +267,7 @@ def fold_graph_from_record(record: GraphRecord, nodes: Sequence[str]) -> FoldGra
         edge_index=index,
         edge_type=torch.zeros(len(rows), dtype=torch.int64),
         df_floor=int(record.floor),
+        record_digest=_require_digest(record.record_digest, "GraphRecord.record_digest"),
     )
 
 
@@ -369,6 +370,13 @@ def write_bundle(
             )
         if graph.edge_type.tolist() != expected.edge_type.tolist():
             raise BundleError(f"graph {key} does not carry its record's relation types")
+        # The label alone cannot tell one fold's floor-15 graph from another's, so a
+        # graph that names its record must name *this* record.
+        if graph.record_digest and graph.record_digest != expected.record_digest:
+            raise BundleError(
+                f"graph {key} names record {graph.record_digest}, but its own record is "
+                f"{expected.record_digest}"
+            )
 
     target.mkdir(parents=True)
     digests: dict[str, str] = {}
@@ -609,6 +617,7 @@ def load_bundle(path: str | Path) -> LoadedBundle:
                 edge_index=torch.from_numpy(arrays[f"{stem}_edge_index"]),
                 edge_type=torch.from_numpy(arrays[f"{stem}_edge_type"]),
                 df_floor=key[2],
+                record_digest=_require_digest(block["record_digest"], f"{key} record_digest"),
             )
             digests[key] = BundleDigests(
                 candidate_digest=_require_digest(block["candidate_digest"], f"{key} candidate_digest"),

@@ -3174,8 +3174,12 @@ from another (spec 2.5).
 - `class HeadSpec(short_lag_count, volatility_window)` and
   `class NeuralSpec(learning_rate, width, shared_dropout, epochs)`: the two
   candidate axes a fit reads; a value outside the approved sets raises.
-- `class FoldGraph(edge_index, edge_type, df_floor)`: the per-`(horizon,
-  fold)` graph the fit reads, with the floor that produced it.
+- `class FoldGraph(edge_index, edge_type, df_floor, record_digest="")`: the graph
+  the fit reads, with the floor that produced it. `df_floor` is a label: on its own
+  it cannot tell one fold's floor-15 graph from another's, so `record_digest` names
+  the `GraphRecord` the graph was built from and `tuning.bundle.write_bundle`
+  refuses a graph whose digest is not its record's. It is optional, because a
+  hand-built fixture has no record to name; a graph that carries one is checked.
 - `class FoldInputs`: `fold`, `horizon`, `lag_months`, `panels` (per grid
   position), `cpi_histories`, `component_histories`, `labels`,
   `scoring_labels`, `label_known_at`, `targets`, `fit_mask`, `node_present`,
@@ -3948,7 +3952,9 @@ freeze checks.
   re-checks the rebuilt fold set. A mismatch raises `BundleError` naming the
   file or field.
 - `fold_graph_from_record(record, nodes) -> FoldGraph`: the only bridge from a
-  `GraphRecord` to the engine's graph. `FoldGraph` carries no weights, so it
+  `GraphRecord` to the engine's graph. It fills `record_digest`, so the graph names
+  the record it came from and `write_bundle` can refuse a graph that names another.
+  `FoldGraph` carries no weights, so it
   reproduces `model.edges.build_edge_index` for a macro-to-macro `EdgeSet` —
   edges sorted by source then target position, one relation per edge, positions
   from the bundle's frozen node order.
