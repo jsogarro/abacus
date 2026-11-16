@@ -5,8 +5,10 @@ Two things are checked here and nowhere else.
 **The runner.**  ``ProviderStagedRunner`` is the injected ``StagedRunner`` the
 engine was written against: it decodes a staged candidate id into the approved
 head, neural profile, lambda and df floor, fits one fold, and returns the
-origin-aligned CPI arrays the selector pools.  A screening id, a mismatched df
-floor and a multi-fold call are refused rather than fitted.
+origin-aligned CPI arrays the selector pools.  A screening id and a multi-fold
+call are refused rather than fitted, and a floor the provider's bundle does not
+hold is refused by the provider.  A candidate that diverges numerically returns
+an incomplete record rather than aborting the search (DU-007).
 
 **The decoder-zero contract.**  The A.7.1 head screen holds the decoder
 identically at zero, so its forecast must be exactly ``target_mean +
@@ -23,6 +25,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 import unittest
+from unittest import mock
 
 import numpy as np
 import torch
@@ -114,6 +117,44 @@ class RunnerRecordTests(unittest.TestCase):
     def test_the_fold_geometry_is_the_provider_s(self) -> None:
         runner = ProviderStagedRunner(provider())
         self.assertEqual([fold.fold_id for fold in runner.fold_windows(1)], [0])
+
+
+class DivergingCandidateTests(unittest.TestCase):
+    """DU-007: a candidate-specific numerical failure removes that candidate only.
+
+    ``fit_fixed_epochs`` raises ``FloatingPointError`` when a training loss or
+    gradient stops being finite.  Before this, that propagated out of ``run`` and
+    out of the staged search, so one diverging candidate aborted the whole run
+    (jsogarro's review note on #213 at ``tuning/runner.py:119``).  The engine's own
+    handling of an incomplete record — ``loss=inf``, never selected — is already
+    covered by ``test_tuning_search``; what is new here is that the runner produces
+    one instead of raising, and that nothing else was swallowed.
+    """
+
+    def test_a_diverging_candidate_returns_an_incomplete_record(self) -> None:
+        runner = ProviderStagedRunner(provider())
+        with mock.patch(
+            "abacus_core.tuning.runner.fit_one_fold",
+            side_effect=FloatingPointError("non-finite training loss"),
+        ):
+            record = runner.run(cell(), "I-N9", 0, (0,))
+        self.assertFalse(record.complete)
+        self.assertEqual(record.predictions.shape, (0,))
+        self.assertEqual(record.labels.shape, (0,))
+        self.assertEqual(record.mask.shape, (0,))
+        self.assertEqual(record.folds, (0,))
+        self.assertEqual(record.config_id, "I-N9")
+
+    def test_a_provider_failure_still_propagates(self) -> None:
+        """The catch is ``FloatingPointError`` only; a broken bundle must still stop the run."""
+        synthetic = provider()
+        partial = replace(
+            synthetic.canonical_inputs,
+            graphs={k: v for k, v in synthetic.canonical_inputs.graphs.items() if k[2] != 15},
+        )
+        runner = ProviderStagedRunner(RealDataProvider(partial))
+        with self.assertRaises(ReadinessError):
+            runner.run(cell(), "C-A4-N9-G15", 0, (0,))
 
 
 class DecoderZeroContractTests(unittest.TestCase):
