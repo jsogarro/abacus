@@ -5721,8 +5721,9 @@ for t6a_case in CASES:
 # the retained positions. The fold's seed ensemble is also written as a scored panel (targets, forecasts,
 # the scoring mask and a MASE reference, each with a digest) and read back. This smoke round trip is not
 # the full per-fit persistence of the #83 run. It records a placeholder commit because its manifests are
-# discarded, and a placeholder MASE scale of 1, because the MASE reference is 6b's; 6a.EXE writes the real
-# panel once the tuning freeze and the MASE reference are wired in.
+# discarded, and a placeholder MASE scale of 1, because the MASE reference is 6b's; 6a.EXE, with `ABACUS_6A_ROOT`
+# set, streams every fit to that root and writes the scored `stgnn` panel with the notebook's
+# RW-denominator MASE reference.
 # 
 
 # In[ ]:
@@ -5794,8 +5795,12 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # are bit-identical to a serial run (PR-19.6). The as-of frames depend on the origin only, so
 # only the selected folds' are built, each once, in parallel, and shared. Every fit has the joint
 # heads attached and forecasts the fold's retained test positions. It prints wall time
-# per stage; with `ABACUS_6A_ROOT` set it also writes the timings and the seed-ensemble
-# forecasts there, never under the checkout. This times the pipeline and is not a result.
+# per stage; with `ABACUS_6A_ROOT` set it also streams every fit there as it finishes
+# (`write_fit`) and writes `timing.json`, `ensemble.csv` and one scored `stgnn` panel (`write_panel`,
+# one `config_id` per horizon and case), then reads the panel and one fit back, never under the
+# checkout. The panel's period is the run's: the test period is scored only from the verified
+# freeze (D-087), and a validation run's panel carries no freeze digest. The timings are
+# a planning figure; the panel is what 6b scores.
 # 
 # `ABACUS_6A_DEVICE` (default `cpu`) may be `cuda`: the workers are then spawned, not forked, and each fits on the GPU, with cuBLAS, TF32 and cuDNN
 # set for deterministic refits; this cell builds every fit's inputs and the workers only fit (D-083). Before any other work it runs one real kernel in two spawned workers and raises if CUDA is unavailable or cannot run one, and
