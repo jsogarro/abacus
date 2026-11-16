@@ -5992,6 +5992,109 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # unless every fit ran on the GPU, in one device class, and recorded positive device memory. The registered run is CUDA-only; CPU and CUDA forecasts are not compared (D-080, DU-008).
 # `timing.json` records the device class and `gpu_hours`, the stage's wall clock for one GPU; `fit_hours` sums the fits' own seconds and counts workers that share a GPU once each.
 
+# ## Phase 6a · pregate 2 · Task 6a.EXE-PREGATE2 — the canonical validation-input bundle (D-091)
+# 
+# The registered validation run must read the same folds, frames, histories, labels and
+# graphs the settings were selected on, and it must be possible to prove it afterwards.
+# This cell assembles those inputs from the objects the notebook already holds and writes
+# them as one manifest-checked artefact; `run-validation --inputs <path>` reads it back and
+# refuses a bundle whose bytes do not match its manifest.
+# 
+# Two things are new here. The graphs are built at all three df floors — `EDGE_INDEX` holds
+# floor 30 only, because that is the floor the notebook's own model uses — and the floor-30
+# graph this cell builds is asserted edge for edge against `FINAL_EDGES`, so the registered
+# engine cannot run on a graph the notebook did not build. The validation folds are
+# `t312_trim`'s 38 per horizon, the same trim the validation matrix enumerates.
+# 
+# It writes nothing unless `ABACUS_6A_BUNDLE` names an output path, and it records the tree
+# it was built from in `ABACUS_6A_COMMIT`. The payload is derived data and is not committed.
+
+# In[ ]:
+
+
+# 6a.PREGATE2-run: the canonical validation-input bundle (D-091); only when ABACUS_6A_BUNDLE names an output path.
+import os
+
+from abacus_core.model.graph_parallel import environment_record, parallel_map
+from abacus_core.model.run_specs import DF_FLOOR
+from abacus_core.model.walkforward import map_forked
+from abacus_core.tuning.bundle import fold_graph_from_record, load_bundle, write_bundle
+from abacus_core.tuning.graph import PairFamilyInputs, build_graphs_for_floors, load_graph_definitions
+from abacus_core.tuning.providers import CanonicalInputs
+from abacus_core.tuning.registry import DF_FLOORS
+
+t6p_out = os.environ.get("ABACUS_6A_BUNDLE")
+if t6p_out:
+    t6p_commit = os.environ.get("ABACUS_6A_COMMIT")            # the bundle records the tree it was built from
+    if not t6p_commit:
+        raise RuntimeError("the bundle records its code commit: set ABACUS_6A_COMMIT")
+    t6p_definitions = load_graph_definitions()                  # the notebook's own Granger definitions, not a copy
+    t6p_folds = {h: tuple(t312_folds[h][i] for i in sorted(t312_trim[h].fold_ids)) for h in HORIZONS}
+    assert {h: len(v) for h, v in t6p_folds.items()} == {h: 38 for h in HORIZONS}   # the trim, not all 104 folds
+    t6p_keys = [(h, fold.fold_id) for h in HORIZONS for fold in t6p_folds[h]]
+    t6p_pairs = {
+        (h, fold_id): PairFamilyInputs(
+            changes=t312_d_by_fold[fold_id], standardized=t312_z_by_fold[fold_id],
+            fold=t312_folds[h][fold_id], horizon=h, nodes=tuple(t312_nodes),
+            overlap_pairs=tuple(t312_overlap), cpi_id=CPI_NODE,
+        )
+        for h, fold_id in t6p_keys
+    }
+    t6p_clock = time.perf_counter()
+    t6p_built = parallel_map(                                  # one worker per (horizon, fold): three floors share one raw-pair cache
+        lambda key: build_graphs_for_floors(t6p_pairs[key], t6p_definitions, ref_cache=FIXEDB_REF),
+        t6p_keys, GRAPH_WORKERS,
+    )
+    t6p_records = tuple(record for group in t6p_built for record in group)
+    assert len(t6p_records) == len(DF_FLOORS) * len(t6p_keys)
+    t6p_graphs = {(r.horizon, r.fold_id, r.floor): fold_graph_from_record(r, t312_nodes) for r in t6p_records}
+    assert len(t6p_graphs) == len(t6p_records)
+    print("6a.PREGATE2 graphs:", len(t6p_graphs), "in", round(time.perf_counter() - t6p_clock), "s", flush=True)
+
+    # Floor 30 is the graph the notebook already built, so it has to agree edge for edge (D-087).
+    t6p_by_key = {(r.horizon, r.fold_id, r.floor): r for r in t6p_records}
+    for t6p_fold_id, t6p_h in sorted(FINAL_EDGES):
+        if (t6p_h, t6p_fold_id) not in t6p_pairs:
+            continue
+        t6p_notebook_edges = tuple(sorted(tuple(edge) for edge in FINAL_EDGES[(t6p_fold_id, t6p_h)][0].edges))
+        assert t6p_notebook_edges == t6p_by_key[(t6p_h, t6p_fold_id, DF_FLOOR)].final_edges, (t6p_h, t6p_fold_id)
+    print("6a.PREGATE2 floor", DF_FLOOR, "parity against FINAL_EDGES holds on", len(t6p_pairs), "folds")
+
+    t6p_needed = sorted({
+        p for h, fold_id in t6p_keys
+        for p in (*t312_folds[h][fold_id].train_positions, *t312_folds[h][fold_id].test_positions)
+    })
+    t6p_frames = dict(zip(
+        t6p_needed, map_forked(lambda p: t423_frame(month_ends[p])[0], t6p_needed, GRAPH_WORKERS),
+    ))
+    t6p_inputs = CanonicalInputs(
+        folds=t6p_folds,
+        asof_frames=t6p_frames,
+        cpi_histories={p: t425b_cpi[p] for p in t6p_needed},
+        component_histories={p: t425b_components[p] for p in t6p_needed},
+        levels=t6a_aux.levels,
+        node_ids=tuple(t312_nodes),
+        seasonal_nodes=tuple(node for node in t312_nodes if node in t423_seasonal),   # a frozenset has no order
+        target_nodes=tuple(t6a_target_nodes),
+        lag_months=T425A_LAG,
+        label_known_at=tuple(pd.Timestamp(value) for value in t6a_aux.endpoint_known_at[CPI_NODE]),
+        graphs=t6p_graphs,
+        label_bound=VALIDATION_LABEL_BOUND,
+        endpoint_known_at=t6a_aux.endpoint_known_at,
+        proxy_nodes=tuple(t312_nodes),
+        proxy_first_vintage=t311_first_vintages,
+        proxy_oldest_levels=t6a_aux.oldest_levels,
+    )
+    t6p_digest = write_bundle(
+        t6p_inputs, t6p_records, t6p_out, code_commit=t6p_commit, project_root=Path.cwd(),
+        environment=environment_record(),
+    )
+    t6p_loaded = load_bundle(t6p_out)                           # read it back now, not after the run
+    assert t6p_loaded.manifest.content_digest == t6p_digest
+    assert len(t6p_loaded.graph_digests) == len(t6p_records)
+    print("6a.PREGATE2 bundle:", t6p_out, "content_digest", t6p_digest, "graphs", len(t6p_records))
+
+
 # In[ ]:
 
 
