@@ -18,10 +18,12 @@ it adds exactly three things:
 WHAT IT REFUSES, AND WHY
     A screening id passed to ``run`` is refused: the head screen is not a
     pipeline configuration and must never enter the selection pool.  The
-    candidate's df floor is passed to the provider, which refuses a floor its
-    bundle does not hold; the runner does not substitute one.  A provider
-    failure propagates: an unexpected schema, alignment or leakage failure must
-    stop the run, never become a score (spec 2.5).
+    candidate's df floor is passed to the provider, which serves the floor it was
+    asked for or raises ``ReadinessError``; the runner does not substitute one, and
+    it re-checks the served graph's own floor so a provider that ignored the
+    argument cannot fit one floor while recording another.  A provider failure
+    propagates: an unexpected schema, alignment or leakage failure must stop the
+    run, never become a score (spec 2.5).
 
 WHAT DOES NOT PROPAGATE
     ``fit_fixed_epochs`` raises ``FloatingPointError`` when a training loss or a
@@ -118,6 +120,14 @@ class ProviderStagedRunner:
             )
         fold_id = folds[0]
         inputs = self.provider.fold_inputs(cell.horizon, fold_id, floor)
+        if inputs.graph.df_floor != floor:
+            # The provider is contracted to serve the floor it was asked for, and the
+            # floor is a tuned axis: a provider that ignored it would fit the registered
+            # search on one floor while recording another.
+            raise ContractViolation(
+                f"{config_id!r} asks for df floor {floor}, but the provider served a graph "
+                f"recorded at floor {inputs.graph.df_floor}"
+            )
         try:
             result = fit_one_fold(
                 inputs,

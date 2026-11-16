@@ -41,6 +41,8 @@ from abacus_core.tuning.bundle import (
     graph_digest_for,
     load_bundle,
     verify_freeze_graphs,
+    INDEX,
+    MANIFEST,
     write_bundle,
 )
 from abacus_core.tuning.freeze import (
@@ -48,12 +50,14 @@ from abacus_core.tuning.freeze import (
     GraphProvenance,
     synthetic_test_freeze,
 )
+from abacus_core.tuning.protocol import FIRST_TEST_FOLD_ID, SearchPlan, round_fold_ids
 from abacus_core.tuning.protocol import Cell
-from abacus_core.experiment_contracts import EdgeSet
+from abacus_core.experiment_contracts import ContractViolation, EdgeSet
 from abacus_core.model.fold_fit import FoldGraph
 from abacus_core.model.edges import build_edge_index
 from abacus_core.tuning.graph import GraphRecord
 from abacus_core.tuning.providers import CanonicalInputs, SyntheticProvider, canonical_provider
+from abacus_core.tuning.runner import ProviderStagedRunner
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
@@ -698,6 +702,107 @@ class ProviderHandoffTests(unittest.TestCase):
             produced.graph.edge_index.tolist(),
             loaded.inputs.graphs[(1, fold.fold_id, 30)].edge_index.tolist(),
         )
+
+
+class SearchGeometryTests(unittest.TestCase):
+    """What the bundle must carry for the real search, pinned against the plan itself.
+
+    ``run_staged_search`` takes its fold geometry from the provider and applies PR-3.14's
+    trim itself, so the bundle must hold every validation fold the plan's rounds name. A
+    bundle built from the *trimmed* fold ids is refused, which is why this is asserted
+    against ``SearchPlan.baseline()`` rather than against a hand-written list.
+    """
+
+    def test_the_registered_plan_requires_every_validation_fold_id(self) -> None:
+        plan = SearchPlan.baseline()
+        required = set().union(*(set(round_fold_ids(round_)) for round_ in plan.rounds))
+        self.assertEqual(required, set(range(FIRST_TEST_FOLD_ID)))
+        self.assertEqual(len(required), 40)
+
+    def test_a_provider_missing_a_required_fold_id_is_refused(self) -> None:
+        """The mutant: a bundle built from the trimmed ids leaves ids the plan asks for.
+
+        ``run_plan`` refuses exactly this, naming the ids (search.py:727-732). A trimmed
+        bundle leaves 39 of them at h = 1, which is why the cell must carry all 40.
+        """
+        inputs = SyntheticProvider(
+            periods=120, train_months=36, horizons=(1,), folds_per_horizon=2
+        ).canonical_inputs
+        runner = ProviderStagedRunner(canonical_provider(inputs))
+        known = {window.fold_id for window in runner.fold_windows(1)}
+        self.assertEqual(known, {0, 1})
+        plan = SearchPlan.baseline()
+        required = set().union(*(set(round_fold_ids(round_)) for round_ in plan.rounds))
+        missing = sorted(required - known)
+        self.assertEqual(len(missing), 38)
+        self.assertIn(39, missing)
+        # A trimmed bundle at h = 1 would leave exactly one id missing, and run_plan
+        # names it the same way.
+        self.assertEqual(sorted(required - (known | set(range(2, 39)))), [39])
+
+
+class BundleRefusalTests(unittest.TestCase):
+    """What a bundle refuses beyond a bad digest.
+
+    A validation bundle is the only thing that decides which labels the run may score, so
+    a bundle built under another label bound is refused rather than loaded: the bound is
+    what stops a validation label reaching past 2009-12. A file the manifest does not name
+    is refused too, because nothing verified it.
+    """
+
+    def setUp(self) -> None:
+        self.inputs = provider().canonical_inputs
+        self.records = records_for(self.inputs)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.bundle = self.root / "bundle"
+        write_bundle(
+            self.inputs,
+            self.records,
+            self.bundle,
+            code_commit=COMMIT,
+            project_root=PROJECT_ROOT,
+        )
+
+    def test_a_bundle_under_another_label_bound_is_refused(self) -> None:
+        import json
+
+        index_path = self.bundle / INDEX
+        index = json.loads(index_path.read_bytes())
+        index["label_bound"] = "2025-12"
+        index_path.write_bytes(
+            json.dumps(index, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        )
+        # Re-seal the manifest so the digest check passes and the bound check is what fires.
+        import hashlib
+
+        manifest = json.loads((self.bundle / MANIFEST).read_bytes())
+        pairs = [(name, hashlib.sha256((self.bundle / name).read_bytes()).hexdigest())
+                 for name, _digest in manifest["files"]]
+        manifest["files"] = [list(pair) for pair in pairs]
+        manifest["content_digest"] = hashlib.sha256(
+            json.dumps(sorted(pairs), sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        ).hexdigest()
+        (self.bundle / MANIFEST).write_bytes(
+            json.dumps(manifest, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        )
+        with self.assertRaisesRegex(BundleError, "label bound"):
+            load_bundle(self.bundle)
+
+    def test_a_file_the_manifest_does_not_name_is_refused(self) -> None:
+        (self.bundle / "extra.npy").write_bytes(b"not part of the bundle")
+        with self.assertRaisesRegex(BundleError, "does not name"):
+            load_bundle(self.bundle)
+
+    def test_the_scored_origins_are_the_trimmed_subset(self) -> None:
+        from abacus_core.tuning.bundle import scored_origins
+
+        loaded = load_bundle(self.bundle)
+        evaluated, scored = scored_origins(loaded, 1)
+        self.assertTrue(set(scored) <= set(evaluated))
+        self.assertGreater(len(evaluated), 0)
+        self.assertGreater(len(scored), 0)
 
 
 if __name__ == "__main__":

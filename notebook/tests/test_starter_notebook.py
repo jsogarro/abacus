@@ -40,6 +40,11 @@ READ_ONLY_CORE = (
     "abacus_core.seeding",
     "abacus_core.benchmarks.features", "abacus_core.benchmarks.sarima_baseline",
     "abacus_core.benchmarks.xgboost_baseline", "abacus_core.tuning.oos",
+    # Task 6a.EXE-PREGATE2's bundle cell: the bundle writer and loader, the graph
+    # builder that produces all three floors, the provider's input record and the
+    # floor registry. None reads a file it was not handed, and none can materialize.
+    "abacus_core.tuning.bundle", "abacus_core.tuning.graph", "abacus_core.tuning.protocol",
+    "abacus_core.tuning.providers", "abacus_core.tuning.registry",
 )
 CORE_SOURCE = ROOT / "src"
 

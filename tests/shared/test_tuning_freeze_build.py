@@ -174,6 +174,7 @@ class FreezeBuildTest(unittest.TestCase):
         freeze_id: str = FREEZE_ID,
         mase_reference: MaseReference = MASE,
         benchmarks: tuple[BenchmarkFreeze, ...] = (),
+        allow_cpu: bool = True,
     ) -> FreezeRecord:
         return build_freeze(
             self.bundle,
@@ -182,6 +183,7 @@ class FreezeBuildTest(unittest.TestCase):
             freeze_id=freeze_id,
             mase_reference=mase_reference,
             benchmarks=benchmarks,
+            allow_unregistered_device=allow_cpu,
         )
 
     def test_a_matching_selection_becomes_a_freeze_the_gate_accepts(self) -> None:
@@ -222,6 +224,7 @@ class FreezeBuildTest(unittest.TestCase):
                 str(out),
                 "--freeze-id",
                 FREEZE_ID,
+                "--allow-cpu-selection",
             ]
         )
 
@@ -238,6 +241,35 @@ class FreezeBuildTest(unittest.TestCase):
         self.assertNotEqual(first.cells[0].results_digest, second.cells[0].results_digest)
         self.assertNotEqual(first.cells[0].evidence_digest, second.cells[0].evidence_digest)
         self.assertNotEqual(first.freeze_digest, second.freeze_digest)
+
+    def test_a_cpu_selection_is_refused_by_default(self) -> None:
+        """DU-008 makes the registered validation run CUDA-only and a freeze has no device
+        field, so a CPU selection must not become a freeze that authorises the OOS run."""
+        with self.assertRaisesRegex(FreezeBuildError, "CUDA-only"):
+            build_freeze(
+                self.bundle,
+                selection_for(self.bundle.manifest.content_digest),
+                cli.expected_context(str(self.expect_path)),
+                freeze_id=FREEZE_ID,
+                mase_reference=MASE,
+            )
+
+    def test_a_cpu_selection_is_allowed_when_the_caller_says_so(self) -> None:
+        record = build_freeze(
+            self.bundle,
+            selection_for(self.bundle.manifest.content_digest),
+            cli.expected_context(str(self.expect_path)),
+            freeze_id=FREEZE_ID,
+            mase_reference=MASE,
+            allow_unregistered_device=True,
+        )
+        self.assertFalse(record.test_only)
+
+    def test_the_scored_origins_are_the_trimmed_subset(self) -> None:
+        record = self.build(selection_for(self.bundle.manifest.content_digest), allow_cpu=True)
+        for cell in record.cells:
+            self.assertLessEqual(len(cell.origins.scored), len(cell.origins.evaluated))
+            self.assertGreater(len(cell.origins.scored), 0)
 
     def test_a_smoke_freeze_id_is_refused(self) -> None:
         with self.assertRaisesRegex(FreezeBuildError, "smoke or test selection"):
@@ -257,6 +289,7 @@ class FreezeBuildTest(unittest.TestCase):
                 cli.expected_context(None),
                 freeze_id=FREEZE_ID,
                 mase_reference=MASE,
+                allow_unregistered_device=True,
             )
 
     def test_a_winner_that_is_not_the_minimum_is_refused(self) -> None:
@@ -340,6 +373,7 @@ class FreezeBuildTest(unittest.TestCase):
                 str(out),
                 "--freeze-id",
                 FREEZE_ID,
+                "--allow-cpu-selection",
             ]
         )
 

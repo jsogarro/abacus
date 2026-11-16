@@ -20,6 +20,7 @@ their commands so the ``plan`` path keeps the lighter import surface.
 from __future__ import annotations
 
 import argparse
+import hashlib
 from collections.abc import Sequence
 from pathlib import Path
 import sys
@@ -82,6 +83,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--require-real",
         action="store_true",
         help="also apply the real gate, which refuses a test-only or incomplete freeze",
+    )
+    check.add_argument(
+        "--inputs",
+        metavar="PATH",
+        default=None,
+        help=(
+            "optional canonical input bundle; when supplied, every cell's recorded graph "
+            "digests are compared with the bundle's own graphs, which is the check that the "
+            "freeze was selected on the graphs a run will actually fit"
+        ),
     )
     validation = commands.add_parser(
         "run-validation",
@@ -156,6 +167,14 @@ def build_parser() -> argparse.ArgumentParser:
             "the benchmark rows as a JSON list of {benchmark_id, horizon, status, "
             "candidate_id, detail, results_digest}; an empty list records that no benchmark "
             "was evaluated, which is a first-class outcome"
+        ),
+    )
+    freeze.add_argument(
+        "--allow-cpu-selection",
+        action="store_true",
+        help=(
+            "allow a freeze from a non-CUDA selection; DU-008 makes the registered "
+            "validation run CUDA-only, so this is for a development freeze only"
         ),
     )
     freeze.add_argument("--out", metavar="PATH", required=True, help="where to write the freeze")
@@ -261,7 +280,9 @@ def expected_context(expect_path: str | None) -> ExpectedContext:
     return ExpectedContext.approved(manifests=manifests, geometry=geometry, masks=masks)
 
 
-def _run_check_freeze_command(path: str, expect_path: str | None, require_real: bool) -> int:
+def _run_check_freeze_command(
+    path: str, expect_path: str | None, require_real: bool, inputs_path: str | None = None
+) -> int:
     from .freeze import FreezeViolation, check_freeze, load_frozen, require_frozen
 
     try:
@@ -292,6 +313,25 @@ def _run_check_freeze_command(path: str, expect_path: str | None, require_real: 
     )
     if not check.ok:
         return 1
+    if inputs_path is not None:
+        # D-092: the freeze records three graph digests per cell, and they mean nothing
+        # unless they are the digests of the graphs the run will fit.  This is the check
+        # #202 recorded as not yet possible.
+        from .bundle import BundleError, load_bundle, verify_freeze_graphs
+
+        try:
+            bundle = load_bundle(inputs_path)
+        except (BundleError, OSError) as error:
+            print(f"graph check: FAIL — the input bundle is unusable: {error}")
+            return 1
+        try:
+            verify_freeze_graphs(bundle, record)
+        except BundleError as error:
+            print(f"graph check: FAIL — {error}")
+            return 1
+        print(f"graph check: PASS against {inputs_path}")
+    else:
+        print("graph check: not run; pass --inputs to compare the freeze's graph digests")
     if require_real:
         try:
             require_frozen(record, expected)
@@ -307,15 +347,18 @@ def _run_validation_command(inputs_path: str, device: str, output_path: str) -> 
 
     The bundle is verified before anything is fitted: its payload digests and manifest
     are checked by ``load_bundle``, so the folds, frames, histories and graphs this run
-    reads are the ones the manifest names.  ``--device`` is mandatory because the
-    registered validation run is CUDA-only (DU-008); a default would let a CPU run
-    produce a number that looks fine.  Nothing is frozen and no out-of-sample fit is
-    performed — the freeze is 6a.1.3's own artefact and the OOS pass is PR-3.12's.
+    reads are the ones the manifest names.  The bundle's recorded ``code_digest`` is
+    compared with the running tree, so a run cannot report a bundle a different tree
+    built.  ``--device`` is mandatory because the registered validation run is CUDA-only
+    (DU-008); a default would let a CPU run produce a number that looks fine, so a CPU
+    run says so in the artefact and on stdout.  Nothing is frozen and no out-of-sample
+    fit is performed — the freeze is 6a.1.3's own artefact and the OOS pass is PR-3.12's.
     """
     import json
+    from datetime import datetime, timezone
 
     from ..model.device import cuda_determinism
-    from .bundle import BundleError, load_bundle
+    from .bundle import BundleError, code_digest, load_bundle
     from .providers import ReadinessError, canonical_provider
     from .runner import ProviderStagedRunner
     from .search import run_staged_search
@@ -325,17 +368,41 @@ def _run_validation_command(inputs_path: str, device: str, output_path: str) -> 
     except (BundleError, OSError) as error:
         print(f"FAIL: the input bundle is unusable: {error}")
         return 1
+    # The bundle names the tree it was built from; this run must be that tree, or the
+    # selection would report inputs no checked-out source can reproduce.
+    running = code_digest(Path(__file__).resolve().parents[3])
+    if running != bundle.manifest.code_digest:
+        print(
+            "FAIL: the bundle was built from another tree: recorded "
+            f"{bundle.manifest.code_digest}, running {running}"
+        )
+        return 1
     try:
         provider = canonical_provider(bundle.inputs)
     except ReadinessError as error:
         print(f"FAIL: the provider refused the bundle: {error}")
         return 1
 
+    if device != "cuda":
+        # DU-008 and Amendment 4 make the registered validation run CUDA-only. A CPU run
+        # is legal for a smoke test, so it is allowed rather than refused, but it says so
+        # here and in the artefact, and no freeze may be built from it without a decision.
+        print(
+            f"WARNING: device {device!r} is not the registered CUDA path (DU-008); "
+            "this selection is a smoke or development run and must not become a freeze"
+        )
+
     plan = SearchPlan.baseline()
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    prereg_hash = hashlib.sha256(
+        (Path(__file__).resolve().parents[3] / "docs" / "preregistration.md").read_bytes()
+    ).hexdigest()
     print(f"bundle: {inputs_path}")
     print(f"content digest: {bundle.manifest.content_digest}")
     print(f"code commit: {bundle.manifest.code_commit}")
-    print(f"code digest: {bundle.manifest.code_digest}")
+    print(f"code digest: {bundle.manifest.code_digest} (matches the running tree)")
+    print(f"preregistration: {prereg_hash}")
+    print(f"started: {started_at}")
     print(f"device: {device}")
     print(f"plan: {plan.name} ({plan.digest})")
     try:
@@ -349,6 +416,9 @@ def _run_validation_command(inputs_path: str, device: str, output_path: str) -> 
         "plan_digest": run.plan_digest,
         "registry_digest": run.registry_digest,
         "device": device,
+        "registered_device": device == "cuda",
+        "prereg_hash": prereg_hash,
+        "started_at_utc": started_at,
         "bundle": {
             "path": str(Path(inputs_path).resolve()),
             "content_digest": bundle.manifest.content_digest,
@@ -404,6 +474,7 @@ def _run_freeze_command(
     benchmark_path: str,
     out_path: str,
     freeze_id: str,
+    allow_cpu_selection: bool = False,
 ) -> int:
     """Build a freeze record from a verified bundle and a recorded selection.
 
@@ -444,6 +515,7 @@ def _run_freeze_command(
             selection,
             expected,
             freeze_id=freeze_id,
+            allow_unregistered_device=allow_cpu_selection,
             mase_reference=MaseReference(
                 reference_id=str(reference["reference_id"]),
                 scale_rule=str(reference["scale_rule"]),
@@ -498,7 +570,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_registry_command()
     if arguments.command == "check-freeze":
         return _run_check_freeze_command(
-            arguments.path, arguments.expect, arguments.require_real
+            arguments.path, arguments.expect, arguments.require_real, arguments.inputs
         )
     if arguments.command == "run-validation":
         return _run_validation_command(arguments.inputs, arguments.device, arguments.output)
@@ -511,6 +583,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments.benchmark_status,
             arguments.out,
             arguments.freeze_id,
+            arguments.allow_cpu_selection,
         )
     parser.error(f"unknown command {arguments.command!r}")
     return 2

@@ -6003,8 +6003,10 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # Two things are new here. The graphs are built at all three df floors — `EDGE_INDEX` holds
 # floor 30 only, because that is the floor the notebook's own model uses — and the floor-30
 # graph this cell builds is asserted edge for edge against `FINAL_EDGES`, so the registered
-# engine cannot run on a graph the notebook did not build. The validation folds are
-# `t312_trim`'s 38 per horizon, the same trim the validation matrix enumerates.
+# engine cannot run on a graph the notebook did not build. The bundle carries every one of
+# the 40 validation folds at every horizon, because the engine applies PR-3.14's trim itself
+# and refuses a bundle that omits a fold id its rounds ask for; a trimmed bundle was
+# the wrong artefact for that reason.
 # 
 # It writes nothing unless `ABACUS_6A_BUNDLE` names an output path, and it records the tree
 # it was built from in `ABACUS_6A_COMMIT`. The payload is derived data and is not committed.
@@ -6020,6 +6022,7 @@ from abacus_core.model.run_specs import DF_FLOOR
 from abacus_core.model.walkforward import map_forked
 from abacus_core.tuning.bundle import fold_graph_from_record, load_bundle, write_bundle
 from abacus_core.tuning.graph import PairFamilyInputs, build_graphs_for_floors, load_graph_definitions
+from abacus_core.tuning.protocol import FIRST_TEST_FOLD_ID
 from abacus_core.tuning.providers import CanonicalInputs
 from abacus_core.tuning.registry import DF_FLOORS
 
@@ -6029,9 +6032,11 @@ if t6p_out:
     if not t6p_commit:
         raise RuntimeError("the bundle records its code commit: set ABACUS_6A_COMMIT")
     t6p_definitions = load_graph_definitions()                  # the notebook's own Granger definitions, not a copy
-    t6p_folds = {h: tuple(t312_folds[h][i] for i in sorted(t312_trim[h].fold_ids)) for h in HORIZONS}
-    t6p_kept = {h: len(v) for h, v in t6p_folds.items()}   # PR-3.14's trim: 152 fold-horizon pairs, not all 104 folds
-    assert t6p_kept == {1: 39, 3: 39, 6: 38, 12: 36}, t6p_kept   # a longer horizon passes the 2009-12 bound sooner
+    # Every validation fold, not PR-3.14's trimmed subset: the engine applies the trim itself
+    # (search.scoring_membership) and refuses a bundle that omits an id its rounds ask for.
+    t6p_folds = {h: tuple(t312_folds[h][i] for i in range(FIRST_TEST_FOLD_ID)) for h in HORIZONS}
+    t6p_kept = {h: len(v) for h, v in t6p_folds.items()}   # 160 fold-horizon pairs: the 40 validation folds, every horizon
+    assert t6p_kept == {h: FIRST_TEST_FOLD_ID for h in HORIZONS}, t6p_kept
     t6p_keys = [(h, fold.fold_id) for h in HORIZONS for fold in t6p_folds[h]]
     t6p_pairs = {
         (h, fold_id): PairFamilyInputs(

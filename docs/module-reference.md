@@ -3950,7 +3950,10 @@ freeze checks.
   against the manifest and the manifest's `content_digest` against those pairs
   *before* interpreting any value, then rebuilds the `CanonicalInputs` and
   re-checks the rebuilt fold set. A mismatch raises `BundleError` naming the
-  file or field.
+  file or field. It also refuses a file the manifest does not name (nothing
+  verified it) and a bundle whose `label_bound` is not the approved
+  `VALIDATION_LABEL_BOUND`, since that bound is what keeps a validation label
+  from reaching past 2009-12.
 - `fold_graph_from_record(record, nodes) -> FoldGraph`: the only bridge from a
   `GraphRecord` to the engine's graph. It fills `record_digest`, so the graph names
   the record it came from and `write_bundle` can refuse a graph that names another.
@@ -3958,6 +3961,10 @@ freeze checks.
   reproduces `model.edges.build_edge_index` for a macro-to-macro `EdgeSet` —
   edges sorted by source then target position, one relation per edge, positions
   from the bundle's frozen node order.
+- `scored_origins(bundle, horizon) -> (evaluated, scored)`: the origin labels the cell
+  evaluated and the subset PR-3.14's trim actually scores. The engine fits every
+  validation fold but scores only the trimmed origins, so the freeze records this
+  subset rather than every test position.
 - `graph_digest_for(bundle, horizon, floor, kind) -> str`: one cell's digest,
   SHA-256 over the canonical JSON of the sorted `(fold_id, digest)` pairs, so
   any fold's graph changing moves the cell's digest. `kind` is
@@ -4018,7 +4025,11 @@ imported inside their commands so `plan` keeps the lighter import surface.
   `check-freeze PATH [--expect FILE] [--require-real]`,
   `run-validation --inputs PATH --device {cpu,cuda} --output PATH` and
   `freeze --inputs PATH --selection PATH --expect PATH --mase-reference PATH
-  --benchmark-status PATH --out PATH --freeze-id ID`.
+  --benchmark-status PATH --out PATH --freeze-id ID [--allow-cpu-selection]`, and
+  `check-freeze` gains `--inputs PATH`, which runs `verify_freeze_graphs` against a
+  bundle. `run-validation` compares the bundle's recorded `code_digest` with the
+  running tree, records the pre-registration hash and start time in its selection,
+  and warns when `--device` is not the registered CUDA path (DU-008).
 - `main(argv=None) -> int`: dispatch and exit status. `plan` prints the active
   record's name, digest, readiness, cells, rounds, cross block, inherited cells
   and the fit budget of all three approved records; `registry` prints the

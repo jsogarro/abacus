@@ -42,7 +42,7 @@ from typing import Final
 
 import pandas as pd
 
-from .bundle import BundleError, LoadedBundle, graph_digest_for
+from .bundle import BundleError, LoadedBundle, graph_digest_for, scored_origins
 from .freeze import (
     FALLBACK_RULE,
     BenchmarkFreeze,
@@ -131,20 +131,18 @@ def _evaluations(entry: Mapping[str, object]) -> tuple[Evaluation, ...]:
 
 
 def _origins(bundle: LoadedBundle, cell: Cell) -> OriginSet:
-    """The cell's origins, read off the bundle's own folds rather than restated."""
-    folds = tuple(sorted(bundle.inputs.folds.get(cell.horizon, ()), key=lambda window: window.fold_id))
-    if not folds:
-        raise FreezeBuildError(f"the bundle holds no folds at h={cell.horizon}")
-    labels: list[str] = []
-    for window in folds:
-        for position in window.test_positions:
-            labels.append(pd.Timestamp(window.month_ends[position]).strftime("%Y-%m"))
-    # `scored` indexes the evaluated origins, not the month grid: every origin this
-    # cell evaluated is one the freeze scores.
+    """The cell's origins: every test origin it evaluated, and the subset PR-3.14 scores.
+
+    ``scored`` indexes ``evaluated``, and it is the trimmed set — the engine fits every
+    validation fold but scores only the origins ``search.scoring_membership`` keeps, so
+    recording every evaluated origin as scored would overstate the scored set.
+    """
+    evaluated, scored = scored_origins(bundle, cell.horizon)
+    index = {label: position for position, label in enumerate(evaluated)}
     return OriginSet(
-        expected=tuple(labels),
-        evaluated=tuple(labels),
-        scored=tuple(range(len(labels))),
+        expected=evaluated,
+        evaluated=evaluated,
+        scored=tuple(index[label] for label in scored),
     )
 
 
@@ -197,6 +195,7 @@ def build_freeze(
     freeze_id: str,
     mase_reference: MaseReference,
     benchmarks: Sequence[BenchmarkFreeze] = (),
+    allow_unregistered_device: bool = False,
 ) -> FreezeRecord:
     """Turn a recorded selection into a ``FreezeRecord``, or refuse.
 
@@ -205,6 +204,12 @@ def build_freeze(
     cannot invent either.  The record is verified with ``check_freeze`` before it is
     returned, so a record this function hands back has already been through the same
     gate ``check-freeze`` applies.
+
+    DU-008 and Amendment 4 make the registered validation run CUDA-only, and
+    ``FreezeRecord`` has no device field to record, so a selection from any other device
+    is refused: a freeze authorises the out-of-sample run, and one built from a CPU
+    selection would authorise it on evidence the registered path never produced.  Pass
+    ``allow_unregistered_device`` for a development freeze; the caller then says so.
     """
     if not isinstance(freeze_id, str) or not freeze_id.strip():
         raise FreezeBuildError("freeze_id must be a nonempty string")
@@ -220,6 +225,14 @@ def build_freeze(
     if device not in ("cpu", "cuda"):
         raise FreezeBuildError(
             "the selection records no device; a freeze must say what produced it"
+        )
+    if device != "cuda" and not allow_unregistered_device:
+        # DU-008 / Amendment 4: the registered validation run is CUDA-only, and
+        # ``FreezeRecord`` carries no device field, so the only way to keep a freeze from
+        # authorising the OOS run on a CPU selection is to refuse one.
+        raise FreezeBuildError(
+            f"the selection ran on {device!r}, but the registered validation run is CUDA-only "
+            "(DU-008); pass allow_unregistered_device for a development freeze"
         )
     recorded = selection.get("bundle")
     if not isinstance(recorded, dict):

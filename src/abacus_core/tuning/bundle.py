@@ -63,6 +63,7 @@ __all__: tuple[str, ...] = (
     "fold_set_digest",
     "graph_digest_for",
     "load_bundle",
+    "scored_origins",
     "verify_freeze_graphs",
     "write_bundle",
 )
@@ -269,6 +270,35 @@ def fold_graph_from_record(record: GraphRecord, nodes: Sequence[str]) -> FoldGra
         df_floor=int(record.floor),
         record_digest=_require_digest(record.record_digest, "GraphRecord.record_digest"),
     )
+
+
+def scored_origins(bundle: LoadedBundle, horizon: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The ``(evaluated, scored)`` origin labels one cell's horizon actually scores.
+
+    The engine fits every validation fold but scores only the origins PR-3.14's trim
+    keeps (``search.scoring_membership``), so a freeze that recorded every test origin
+    as scored would overstate the scored set.  Both tuples are label strings in
+    ``(fold_id, position)`` order, and ``scored`` is the subset of ``evaluated``.
+    """
+    from ..timing import scoreable_validation_origins
+
+    windows = tuple(sorted(bundle.inputs.folds.get(horizon, ()), key=lambda window: window.fold_id))
+    if not windows:
+        raise BundleError(f"the bundle holds no folds at h={horizon}")
+    trim = scoreable_validation_origins(windows, horizon)
+    # ``trim.positions`` are grid positions, so membership is a position test.
+    scored_positions = set(trim.positions)
+    evaluated: list[str] = []
+    scored: list[str] = []
+    for window in windows:
+        for position in window.test_positions:
+            label = pd.Timestamp(window.month_ends[position]).strftime("%Y-%m")
+            evaluated.append(label)
+            if position in scored_positions:
+                scored.append(label)
+    if not scored:
+        raise BundleError(f"h={horizon}: PR-3.14's trim keeps no scoreable origin")
+    return tuple(evaluated), tuple(scored)
 
 
 def _require_bool(value: object, where: str) -> bool:
@@ -557,6 +587,7 @@ def load_bundle(path: str | Path) -> LoadedBundle:
     if not target.is_dir():
         raise BundleError(f"{target} is not a bundle directory")
     manifest = _read_manifest(target)
+    listed = {name for name, _digest in manifest.files} | {MANIFEST}
     for name, digest in manifest.files:
         candidate = target / name
         if not candidate.is_file():
@@ -565,6 +596,13 @@ def load_bundle(path: str | Path) -> LoadedBundle:
             raise BundleError(f"{name} does not match its manifest digest")
     if _sha256(_canonical_json(sorted(manifest.files))) != manifest.content_digest:
         raise BundleError("the manifest's content_digest does not match its file digests")
+    # A file the manifest does not name is not part of the bundle, so nothing verified it.
+    # Refusing it stops an extra payload travelling with a bundle whose digest is clean.
+    unlisted = sorted(
+        child.name for child in target.iterdir() if child.is_file() and child.name not in listed
+    )
+    if unlisted:
+        raise BundleError(f"the bundle holds files its manifest does not name: {unlisted}")
 
     index = json.loads((target / INDEX).read_bytes())
     grid = pd.PeriodIndex([str(period) for period in index["grid"]], freq="M")
@@ -659,6 +697,20 @@ def load_bundle(path: str | Path) -> LoadedBundle:
     )
     if fold_set_digest(inputs) != manifest.fold_set_digest:
         raise BundleError("the rebuilt fold set does not match the manifest's fold_set_digest")
+    # The label bound is what stops a validation label reaching past 2009-12.  The manifest
+    # records it *and* the approved value, so a bundle built under another bound is refused
+    # here rather than quietly scoring labels the validation period must not see.
+    approved_bound = pd.Timestamp(str(index["default_label_bound"])).to_period("M")
+    if approved_bound != pd.Timestamp(str(VALIDATION_LABEL_BOUND)).to_period("M"):
+        raise BundleError(
+            f"the bundle was written against label bound {approved_bound}, not the approved "
+            f"{VALIDATION_LABEL_BOUND}"
+        )
+    if pd.Timestamp(str(inputs.label_bound)).to_period("M") != approved_bound:
+        raise BundleError(
+            f"the bundle's label bound is {inputs.label_bound}, not the approved "
+            f"{VALIDATION_LABEL_BOUND}"
+        )
     return LoadedBundle(inputs=inputs, manifest=manifest, graph_digests=digests)
 
 

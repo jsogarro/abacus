@@ -157,6 +157,30 @@ class DivergingCandidateTests(unittest.TestCase):
             runner.run(cell(), "C-A4-N9-G15", 0, (0,))
 
 
+    def test_a_non_floating_point_failure_still_propagates(self) -> None:
+        """DU-007 removes a *numerical* failure only; everything else must stop the run.
+
+        Without this the handler could be widened to ``except Exception`` and a CUDA
+        out-of-memory error would become an incomplete candidate with every test green.
+        """
+        runner = ProviderStagedRunner(provider())
+        with mock.patch(
+            "abacus_core.tuning.runner.fit_one_fold",
+            side_effect=RuntimeError("CUDA out of memory"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "out of memory"):
+                runner.run(cell(), "I-N9", 0, (0,))
+
+    def test_a_contract_failure_still_propagates(self) -> None:
+        runner = ProviderStagedRunner(provider())
+        with mock.patch(
+            "abacus_core.tuning.runner.fit_one_fold",
+            side_effect=ContractViolation("inputs do not match the spec"),
+        ):
+            with self.assertRaises(ContractViolation):
+                runner.run(cell(), "I-N9", 0, (0,))
+
+
 class DecoderZeroContractTests(unittest.TestCase):
     """A-13 / A.7.1: a zeroed decoder must return the joint OLS start, exactly."""
 
