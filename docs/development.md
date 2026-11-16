@@ -297,20 +297,21 @@ because its port is published through it, and has a writable `/outputs`. There
 is no memory or process limit, so an out-of-memory kernel can still take the
 VM's memory.
 
-Only `ABACUS_6A_*` variables set in that shell reach the container (plus `ABACUS_CODE_COMMIT`, taken from the staged
-commit marker when it is a 40-hex SHA), so a
-full-matrix run is, for example,
+Only `ABACUS_6A_*` variables set in that shell reach the container (plus
+`ABACUS_CODE_COMMIT`, taken from the staged commit marker when it is a 40-hex
+SHA), so a full-matrix run is, for example,
 `ABACUS_6A_FULL=1 ABACUS_6A_WORKERS=30 python3 scripts/vast/serve_notebook.py ... --execute <run>`.
 The test period also needs `ABACUS_6A_FREEZE` and `ABACUS_6A_EXPECT`, a verified
 freeze and its expected context as paths the container can read, and refuses to
 start without them (D-087).
 On the CPU (`ABACUS_6A_DEVICE` unset), the fit loop runs one-thread worker
 processes, so wall time scales with vCPUs; size `ABACUS_6A_WORKERS` a little
-below the vCPU count. On CUDA, the registered path (DU-008), every spawned
-worker holds its own CUDA context, plus the inputs of the groups in flight.
-`fit_workers` still caps the count by host memory and prints the cap, but GPU
-memory and the per-worker contexts are the practical limit, not vCPUs; measure
-on the box before raising `ABACUS_6A_WORKERS`. The forwarded settings are recorded in
+below the vCPU count. `fit_workers` defaults to the smaller of 6 and the usable
+CPUs, and caps the count by host RAM (an estimated 2 GiB per worker, not
+measured), printing the cap. On CUDA, the registered path (DU-008), every
+spawned worker also holds its own CUDA context, plus the inputs of the groups
+in flight. We haven't measured GPU memory per worker; check `nvidia-smi` before
+raising `ABACUS_6A_WORKERS`. The forwarded settings are recorded in
 `timing.json`.
 
 Everything a run produces lands in `$HOME/abacus/outputs/<run>/`, even when a
