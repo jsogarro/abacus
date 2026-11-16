@@ -287,6 +287,8 @@ d* is determined once, on pre-2000 data only — each series using its own avail
 | MICH ↔ Michigan 5–10yr | Same survey instrument, nested horizons |
 | UNRATE ↔ PAYEMS: NOT flagged | CPS household vs CES establishment — the relationship is economic, not definitional |
 
+**[Amendment 4: the table is the rule applied to the original candidate list. The pairs in force are the 5 with both series in the frozen 30-node set: PERMITNSA ↔ HOUSTNSA, Median CPI ↔ Trimmed-mean CPI, Sticky-price CPI ↔ Median CPI, Sticky-price CPI ↔ Trimmed-mean CPI, and PALLFNFINDEXM ↔ PFOODINDEXM (`construction_overlap_pairs` in `config/frozen_series_config_v1.json`; D-026). Each of the other 11 flagged pairs names a series outside the node set, so it never enters the test family. m = 860 follows: 870 ordered pairs less 10.]**
+
 **Why necessary.** The identical argument that excludes CPI components: a Granger test between two series where one is definitionally constructed from the other tests arithmetic, not an economic hypothesis, and will pass BH near-mechanically. Without the rule, TCU→INDPRO and T10Y3M→GS10 become dominant attention hubs for trivial reasons, contaminating RQ3.
 
 **Why exclude the pair, not the node.** Excluding the node would be belief-based selection. Excluding the pair removes only the arithmetic test while preserving every genuine economic test the node participates in. It also reduces the multiplicity burden.
@@ -306,7 +308,7 @@ d* is determined once, on pre-2000 data only — each series using its own avail
 
 **Why necessary.** λ and hidden width enter only the loss function and never a reported p-value; searching them is ordinary practice. p and the seasonal specification enter the null distribution of every Granger test in the family; searching them contaminates every p-value BH then operates on. The line is drawn at whether the parameter touches a p-value. **[Amendment 4: the minimum Granger residual df is tuned by forecast loss and decides which pairs enter the BH family; PR-11.3 carries the caveat.]**
 
-**Not bloat.** It is a policy statement that removes two pre-registered exercises.
+**Not bloat.** It is a policy statement that removes two pre-registered exercises. **[Amended under Amendment 4: the hyperparameter search is now a pre-registered exercise, named in PR-11.1 and costed in PR-18.5, so this sentence no longer holds for it; see Amendment 4, item 1.]**
 
 **Maps to:** Proposal §3.5.1, §3.5.3; Build Plan Tasks 1.1.6, 3.1.2, 6a.1.1, 6a.1.2, 6a.1.3.
 
@@ -1628,7 +1630,9 @@ digests are cited at `c5975a1`, the commit that merged #213 to main on
    clause "not a separately named, separately costed, separately laddered
    exercise" goes with it: the search is named in DU-007 and bounded in item 4.
    A-10's sentence "Not a separately named, separately costed pre-registered
-   exercise" is withdrawn with it and annotated in place: the search is named
+   exercise" is withdrawn with it, and so is its "Not bloat" claim to remove
+   two pre-registered exercises, as far as the search goes. Both are annotated
+   in place: the search is named
    in PR-11.1, costed in PR-18.5 and pre-registered by this amendment
    (accepted by Heera Mathew in his approval of pull request #218,
    2026-11-15).
@@ -1798,7 +1802,11 @@ digests are cited at `c5975a1`, the commit that merged #213 to main on
     section 11a) and ruled by Heera Mathew on pull request #201, 2026-11-05:
     none is load-bearing and all four fold into this amendment. (a) A-9, "Not
     bloat": the frozen list carries 5 construction-overlap pairs, where the
-    text says about 15. (b) A-6 likens the stationarity freeze to the isolation
+    text says about 15. A-9's table is the rule applied to the original
+    candidate list and flags 16 pairs; the 5 with both series in the frozen
+    30-node set are the ones in force (`construction_overlap_pairs` in
+    `config/frozen_series_config_v1.json`; D-026: "870 ordered pairs, minus 10
+    for the 5 overlap pairs"). The table stays and is annotated. (b) A-6 likens the stationarity freeze to the isolation
     of hyperparameter tuning under Task 6a.1.1. Tuning now sits in 2000 to
     2009, so the analogy no longer holds; the isolation argument stands on its
     own. (c) Stretch-table rows 43 and 44, `SPGSCI` and `GOLDAMGBD228NLBM`:
