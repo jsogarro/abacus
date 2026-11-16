@@ -2822,6 +2822,44 @@ pre-filtered feature set.
   date, and a correction released after `O` still cannot reach `O`'s own
   row, for any lag (`src/abacus_core/benchmarks/features.py:118-163`).
 
+### benchmarks/bridge_baseline.py — Task 5.1.3
+
+Modularizes the notebook's own gasoline-oil bridge regression cell into
+`src/`, adding the `market_lag_count` axis Task 6a.2.4's B2/B4/B6 candidates
+need (DU-009); at the original defaults it reproduces the notebook's design
+bit for bit.
+
+- `DEFAULT_AR_LAGS = (0, 1, 2)`, `DEFAULT_MARKET_LAG_COUNT = 1`,
+  `MARKET_SERIES = ("GASREGW", "DCOILWTICO")`.
+- `MonthlyHistoryAsOf`: the notebook's own `monthly_history_asof` reader,
+  taken as an injected callable rather than imported, since it is itself
+  notebook-local; this is the only reason this module takes `events_by_series`,
+  `policies` and `first_vintages` as explicit parameters instead of closing
+  over notebook globals.
+- `bridge_origin_design(origin, ar_lags, *, events_by_series, policies,
+  first_vintages, monthly_history_asof, market_lag_count=DEFAULT_MARKET_LAG_COUNT)
+  -> (row, proxy_used)`: one origin's predictor row — `constant`, one
+  `cpi_change_lag_{lag}` per `ar_lags` entry, and `market_lag_count` columns
+  per `MARKET_SERIES` member (`{series}_lag{k}`), each read at that series'
+  own permitted reference month under its own publication lag, never filled
+  when absent.
+- `bridge_benchmark(target_frames, folds_by_horizon, *, events_by_series,
+  policies, first_vintages, monthly_history_asof, ar_lags=DEFAULT_AR_LAGS,
+  market_lag_count=DEFAULT_MARKET_LAG_COUNT) -> dict[int, pd.DataFrame]`:
+  training-only OLS per fold and horizon, predicting every held-out origin;
+  one row per `(fold_id, origin)` per horizon with `status` one of
+  `"predicted"`, `"missing_predictors"`, `"rank_deficient_training"` or
+  `"insufficient_training"`.
+
+### Tests
+
+`tests/shared/test_bridge_baseline.py`: the default configuration matches
+the original single-lag design, `market_lag_count` widens the market columns
+with distinct values, `ar_lags` controls which `cpi_change` columns appear,
+invalid lag arguments raise, and `bridge_benchmark` produces one row per test
+origin with the full expected column set under both the default and a wider
+`market_lag_count`.
+
 ### benchmarks/sarima_baseline.py — Task 5.1.1
 
 - `DEFAULT_ORDER = (1, 1, 1)`, `DEFAULT_SEASONAL_ORDER = (0, 1, 1, 12)`: the
@@ -2848,6 +2886,38 @@ pre-filtered feature set.
     forecast.
 - A non-converged or explosive fit raises `ContractViolation`; this module
   does not guess a retry or fallback policy for it (module docstring).
+- `fit(..., method=None)`: an optional optimizer method passed through to
+  statsmodels' own `.fit(method=...)`; `None` omits the kwarg entirely
+  (statsmodels' default), since passing `method=None` literally raises
+  inside statsmodels rather than selecting its default.
+- `AICC_METHOD_LADDER = ("lbfgs", "nm", "powell")`,
+  `iter_aicc_candidate_orders() -> tuple[...]`: the 72 `(order, seasonal_order)`
+  pairs S4 (`abacus_core.benchmarks.tuning.SARIMA_ORDER_RULES`) searches over
+  — `p, q in {0,1,2}`, `P, Q, D in {0,1}`, `d=1`, seasonal period 12 — in a
+  fixed, deterministic order that is also the tie-break: `(p, d, q, P, D, Q, s)`,
+  matching `abacus_core.tuning.benchmarks.order_key`'s priority exactly, so an
+  exact AICc tie picks the same order on both S4 implementations (HTM3 review
+  of PR #217, M4: the nesting previously compared Q before D).
+- `AICC_METHOD_MAXITER = {"lbfgs": 200, "nm": 1000, "powell": 1000}`: the
+  C.5-registered iteration cap per method; shared with
+  `abacus_core.tuning.benchmarks.NUMERICAL_POLICY` (the 6a.EXE path), which
+  reads this mapping rather than redeclaring it, so the two SARIMA S4
+  implementations cannot silently drift onto different optimizer iteration
+  caps (HTM3 review of PR #217, C2).
+- `select_order_by_aicc(fold, horizon, cpi_level, cpi_known_at, *, seed=0,
+  candidate_orders=None, method_ladder=AICC_METHOD_LADDER,
+  method_maxiter=AICC_METHOD_MAXITER, fallback_order=DEFAULT_ORDER,
+  fallback_seasonal_order=DEFAULT_SEASONAL_ORDER)
+  -> (SARIMABenchmark, order, seasonal_order, aicc, attempts)`: per-fold,
+  training-only AICc search (Section C.5 of the hyperparameter-search spec,
+  DU-009). For each candidate order it tries `method_ladder` in sequence,
+  each attempt capped at `method_maxiter`'s iteration limit for that method,
+  and keeps the first method that converges; the lowest-AICc successful fit
+  across every candidate order wins, and each order/method attempt is
+  recorded as an `AicSearchAttempt` (`order`, `seasonal_order`, `method`,
+  `converged`, `detail`). If every order and method fails, it falls back to
+  the airline order (S1) rather than raising, so a candidate selection
+  never aborts the whole run over one difficult fold.
 
 ### benchmarks/xgboost_baseline.py — Task 5.2.1
 
@@ -2881,6 +2951,142 @@ pre-filtered feature set.
 `tests/shared/test_benchmark_features.py`,
 `tests/shared/test_sarima_baseline.py` (17 tests) and
 `tests/shared/test_xgboost_baseline.py`.
+
+### benchmarks/harness.py — Task 6a.2.4
+
+A-13's six-benchmark panel, combined: the matched-horizon RW, Atkeson-Ohanian,
+seasonal naive, the gasoline-oil bridge regression, SARIMA and full-pool
+XGBoost. This module fits nothing; it reads each benchmark's own already-
+computed forecasts, adapted by the caller into one
+`(fold_id, h, origin, target_value, forecast)` shape, and does the
+cross-model work.
+
+- `BENCHMARK_FRAME_COLUMNS`: the five columns every adapted frame must carry.
+- `validate_benchmark_frame(frame, *, model_id) -> None`: raises on a missing
+  column, a non-integer `fold_id`/`h`, a non-datetime `origin`, or a
+  duplicate `(fold_id, h, origin)` row.
+- `summarize(frame, *, model_id) -> pd.DataFrame`: per `(fold_id, h)`,
+  `n_scored` (both `forecast` and `target_value` finite), `mae` and `rmse`. A
+  combination with zero scored origins is still a row (`n_scored = 0`, NaN
+  errors), never an absent one. This is a coarse, fold-level diagnostic only
+  — `common_scoreable` below does not use it, because a `(fold_id, h)` can
+  carry several origins and a model can score some of them without scoring
+  all.
+- `common_scoreable(frames) -> (common, missing)`: the `(fold_id, h, origin)`
+  **row** every model scored (not the coarser `(fold_id, h)` combination), and
+  what each model is missing from the union — the "no SARIMA fit" / "no
+  XGBoost score" accounting Task 5's two-benchmark comparison already does,
+  generalised to however many benchmarks are passed in and down to the
+  origin rather than the fold, so a model that scores only part of a
+  multi-origin fold does not count as having scored the whole thing.
+- `split_validation_test(frame, *, validation_scoreable_origins,
+  validation_through=2009-12-31) -> (validation_frame, test_frame)`: splits
+  one benchmark's frame into its PR-3.14-trimmed validation rows and its test
+  rows, because A-3/PR-3.14 require the two periods reported separately and
+  never pooled. A row after `validation_through` is test; a row at or before
+  it is validation only when its `origin` is in
+  `validation_scoreable_origins[h]` (typically built from
+  `abacus_core.timing.scoreable_validation_origins`, one call per horizon); a
+  2000-2009 origin outside that trimmed set is dropped from both halves.
+- `comparison_table(frames, *, mase_denominators, ao_model_id,
+  prior_actuals=None) -> (table, common, missing)`: the A-14 metric table
+  (MAE, RMSE, MASE mean and median across folds against the matched-RW
+  `mase_denominators`, a ratio against `ao_model_id`, directional accuracy on
+  inflation acceleration when `prior_actuals` is given, and
+  `n_eff = n_scored / h`), restricted to `common` so one benchmark's gap
+  never silently shrinks only its own average, and no model's average runs
+  over an origin another model never scored. `frames` must already be
+  restricted to one period (validation or test); this function pools nothing
+  and does not know which period it was given. Directional accuracy excludes
+  a row whose actual acceleration is exactly zero (there is no sign to get
+  right) rather than counting it as a hit or a miss, and is the
+  **acceleration** `sign(pi^h_t - pi^h_{t-h})`, never the degenerate
+  YoY-level sign A-14 explicitly rejects.
+- `describe_missing(missing) -> list[str]`: one sorted line per missing
+  `(fold_id, h, origin, model_id)` row, for the same incomplete-coverage
+  report the two-benchmark comparison prints today.
+
+The bridge, SARIMA and XGBoost benchmarks are now dev-sample tuned (DU-009):
+`abacus_core.benchmarks.tuning` selects one configuration per horizon, on the
+PR-3.14-trimmed validation mask only, before an explicit OOS rerun of just the
+frozen winner. `harness.py` itself is still unaffected by *how* a frame's
+forecasts were produced — a `frame` for `model_id="SARIMABenchmark.MODEL_ID"`
+(or any other benchmark) is whichever single configuration tuning selects and
+freezes for that horizon, adapted the same way a fixed default would be — but
+two coverage/correctness fixes landed in this module alongside the tuning
+work (HTM3's review of PR #217): `common_scoreable`'s `required` is now the
+union of every row *present* in any model's frame, scored or not (previously
+a row no model scored vanished from every model's `missing` set instead of
+surfacing as a shared gap), and `comparison_table` now asserts every pair of
+models agrees on `target_value` at a shared key (`_assert_consistent_targets`)
+before computing `common_scoreable`, raising and naming both models on a
+disagreement (A-13's "identical target object" requirement).
+
+### benchmarks/tuning.py — Task 6a.2.4 (DU-009)
+
+Family-agnostic dev-sample tuning infrastructure shared by the bridge,
+SARIMA and XGBoost benchmarks: the three candidate registries, a generic
+validation selector and the freeze/guard that pins one winner per family per
+horizon before any OOS evaluation. It fits nothing; each family's own fit
+function produces the per-candidate validation forecast frame this module
+selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
+
+- `BridgeCandidate`/`BRIDGE_CANDIDATES` (B1-B6): `(ar_lags, market_lag_count)`
+  pairs, derived from `tuning.registry.BRIDGE_PROFILES` (not re-declared) so the
+  DU-007-pinned digest and this table cannot drift apart (HTM3 review of PR
+  #217, C1).
+- `XGBoostCandidate`/`XGBOOST_CANDIDATES` (X1-X13): `(learning_rate,
+  n_estimators, max_depth, min_child_weight, lags_per_node)` tuples, derived
+  from `tuning.registry.XGBOOST_PROFILES` for the same reason; X13 is the
+  library default, kept for coverage.
+- `SarimaCandidate`/`SARIMA_ORDER_RULES` (S1-S4): derived from
+  `tuning.benchmarks.SARIMA_ORDER_RULES` (the same table the 6a.EXE path
+  reads). S1-S3 are fixed `(order, seasonal_order)` pairs; S4's `order` and
+  `seasonal_order` are both `None`, since its seasonal order is itself
+  searched (P, Q, D over {0,1}) by `sarima_baseline.select_order_by_aicc` --
+  there is no single fixed value to freeze (previously `seasonal_order` was
+  hardcoded to a value no S4 fit ever actually used; HTM3 review of PR #217,
+  C1).
+- `validation_required_mask(folds, horizon, trim) -> set[(fold_id, h, origin)]`:
+  rebuilds `select_candidate`'s `required` set from a real
+  `abacus_core.timing.ValidationTrim`, since `trim.fold_ids` is the
+  deduplicated set of folds the trim touches, not one entry per scored
+  origin, so it cannot be zipped against `trim.origins` directly; this looks
+  each scored position back up in `folds` instead.
+- `select_candidate(family, h, required, evaluations) -> SelectionResult`:
+  the minimum pooled MSE among candidates whose own scored rows cover
+  `required` completely (an incomplete candidate is recorded as a
+  `CandidateTraceRow` with `eligible=False` and a `reason`, never silently
+  excused); an exact tie breaks on the lowest `candidate_id`; raises if no
+  candidate is eligible. `required` is the validation period's
+  own fixed scoreable mask, never the union of whichever candidates happen
+  to produce a row, so one weak candidate can never shrink the mask every
+  other candidate is judged against.
+- `freeze_selection(result, *, candidate_params) -> FrozenConfig`,
+  `verify_freeze(frozen, *, candidate_id, candidate_params) -> None`: records
+  a winner's `config_digest` (`abacus_core.run_manifest.config_digest` over
+  `{family, h, candidate_id, candidate_params}`) and raises if a later check
+  disagrees on the candidate or its parameters, guarding against a frozen
+  winner's configuration silently changing under the same candidate id.
+
+### Tests
+
+`tests/shared/test_benchmark_harness.py`: validation errors, `summarize`'s
+known-answer MAE/RMSE and its zero-scored-row behaviour, `common_scoreable`'s
+union/intersection/missing accounting including a row no model scores
+appearing in every model's `missing` set, and `comparison_table`'s MASE
+mean/median, ratio-vs-AO, the missing-fold exclusion applying to every
+model's own aggregate (not just the model that is missing it), directional
+accuracy's acceleration definition including the tied-actual exclusion, and
+the cross-model `target_value` identity assert.
+
+`tests/shared/test_benchmark_tuning.py`: each registry's candidate count and
+distinctness, `validation_required_mask` against a real `FoldWindow`/
+`ValidationTrim` pair, `select_candidate`'s minimum-pooled-MSE selection, its
+deterministic tie-break, an incomplete candidate's ineligibility, restricting
+pooled MSE to `required` even with extra rows present, and the freeze/guard
+round trip including rejecting a changed candidate or changed parameters
+under the same candidate id.
 
 ---
 
