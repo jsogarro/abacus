@@ -5065,8 +5065,18 @@ from abacus_core.benchmarks.tuning import (
     BRIDGE_CANDIDATES, freeze_selection, select_candidate, validation_required_mask, verify_freeze,
 )
 
-T513_VALIDATION_FOLDS = {t513_h: t312_folds[t513_h][:len(t312_trim[t513_h].fold_ids)] for t513_h in HORIZONS}
-T513_TEST_FOLDS = {t513_h: t312_folds[t513_h][len(t312_trim[t513_h].fold_ids):] for t513_h in HORIZONS}
+# Partitioned by actual trim membership, not by position: trim.fold_ids is not always the
+# first len(fold_ids) folds by index, so a length-based slice can leak a validation fold
+# into "test" (or the reverse) when it is not (HTM3 review of PR #217).
+T513_TRIM_FOLD_IDS = {t513_h: frozenset(t312_trim[t513_h].fold_ids) for t513_h in HORIZONS}
+T513_VALIDATION_FOLDS = {
+    t513_h: tuple(w for w in t312_folds[t513_h] if w.fold_id in T513_TRIM_FOLD_IDS[t513_h])
+    for t513_h in HORIZONS
+}
+T513_TEST_FOLDS = {
+    t513_h: tuple(w for w in t312_folds[t513_h] if w.fold_id not in T513_TRIM_FOLD_IDS[t513_h])
+    for t513_h in HORIZONS
+}
 
 
 def t513_harness_frame(t513_raw_frames_by_h):
@@ -5454,8 +5464,18 @@ t511_cpi_known_at = t511_known_at_by_month.reindex(t511_grid).reset_index(drop=T
 assert len(t511_cpi_level) == len(month_ends)
 assert len(t511_cpi_known_at) == len(month_ends)
 
-T511_VALIDATION_FOLDS = {t511_h: t312_folds[t511_h][:len(t312_trim[t511_h].fold_ids)] for t511_h in HORIZONS}
-T511_TEST_FOLDS = {t511_h: t312_folds[t511_h][len(t312_trim[t511_h].fold_ids):] for t511_h in HORIZONS}
+# Partitioned by actual trim membership, not by position: trim.fold_ids is not always the
+# first len(fold_ids) folds by index, so a length-based slice can leak a validation fold
+# into "test" (or the reverse) when it is not (HTM3 review of PR #217).
+T511_TRIM_FOLD_IDS = {t511_h: frozenset(t312_trim[t511_h].fold_ids) for t511_h in HORIZONS}
+T511_VALIDATION_FOLDS = {
+    t511_h: tuple(w for w in t312_folds[t511_h] if w.fold_id in T511_TRIM_FOLD_IDS[t511_h])
+    for t511_h in HORIZONS
+}
+T511_TEST_FOLDS = {
+    t511_h: tuple(w for w in t312_folds[t511_h] if w.fold_id not in T511_TRIM_FOLD_IDS[t511_h])
+    for t511_h in HORIZONS
+}
 
 
 def t511_fit_one(t511_candidate, t511_fold, t511_h):
@@ -5534,7 +5554,9 @@ for t511_h in HORIZONS:
         t511_result,
         candidate_params={
             "order": list(t511_winner.order) if t511_winner.order is not None else None,
-            "seasonal_order": list(t511_winner.seasonal_order),
+            "seasonal_order": (
+                list(t511_winner.seasonal_order) if t511_winner.seasonal_order is not None else None
+            ),
         },
     )
 
@@ -5552,7 +5574,9 @@ for t511_h in HORIZONS:
         SARIMA_FROZEN[t511_h], candidate_id=t511_winner_id,
         candidate_params={
             "order": list(t511_winner.order) if t511_winner.order is not None else None,
-            "seasonal_order": list(t511_winner.seasonal_order),
+            "seasonal_order": (
+                list(t511_winner.seasonal_order) if t511_winner.seasonal_order is not None else None
+            ),
         },
     )
     for t511_key, t511_forecast in SARIMA_CANDIDATE_VALIDATION_FORECASTS[t511_winner_id].items():
@@ -5652,8 +5676,18 @@ from abacus_core.benchmarks.tuning import (
 )
 from abacus_core.benchmarks.xgboost_baseline import DEFAULT_XGBOOST_PARAMS
 
-T522_VALIDATION_FOLDS = {t522_h: t312_folds[t522_h][:len(t312_trim[t522_h].fold_ids)] for t522_h in HORIZONS}
-T522_TEST_FOLDS = {t522_h: t312_folds[t522_h][len(t312_trim[t522_h].fold_ids):] for t522_h in HORIZONS}
+# Partitioned by actual trim membership, not by position: trim.fold_ids is not always the
+# first len(fold_ids) folds by index, so a length-based slice can leak a validation fold
+# into "test" (or the reverse) when it is not (HTM3 review of PR #217).
+T522_TRIM_FOLD_IDS = {t522_h: frozenset(t312_trim[t522_h].fold_ids) for t522_h in HORIZONS}
+T522_VALIDATION_FOLDS = {
+    t522_h: tuple(w for w in t312_folds[t522_h] if w.fold_id in T522_TRIM_FOLD_IDS[t522_h])
+    for t522_h in HORIZONS
+}
+T522_TEST_FOLDS = {
+    t522_h: tuple(w for w in t312_folds[t522_h] if w.fold_id not in T522_TRIM_FOLD_IDS[t522_h])
+    for t522_h in HORIZONS
+}
 
 XGBOOST_FEATURE_TABLES = {
     t522_lags: t521_build_features(t522_lags)

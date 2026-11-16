@@ -8,11 +8,12 @@ import numpy as np
 import pandas as pd
 
 from abacus_core.benchmarks.sarima_baseline import (
-    DEFAULT_ORDER, DEFAULT_SEASONAL_ORDER, SARIMABenchmark, _assert_fit_is_stable,
-    iter_aicc_candidate_orders, select_order_by_aicc,
+    AICC_METHOD_LADDER, AICC_METHOD_MAXITER, DEFAULT_ORDER, DEFAULT_SEASONAL_ORDER,
+    SARIMABenchmark, _assert_fit_is_stable, iter_aicc_candidate_orders, select_order_by_aicc,
 )
 from abacus_core.experiment_contracts import ContractViolation, Forecast
 from abacus_core.timing import FoldWindow, TimingPolicy, build_monthly_folds
+from abacus_core.tuning.benchmarks import order_key
 
 HORIZON = 1
 N_MONTHS = 200
@@ -327,6 +328,14 @@ class AiccOrderSearchTests(unittest.TestCase):
         # Deterministic: calling twice yields the identical sequence, the tie-break's own order.
         self.assertEqual(orders, iter_aicc_candidate_orders())
 
+    def test_tie_break_order_matches_the_registered_family(self) -> None:
+        """M4 (HTM3 review of PR #217): an exact AICc tie must pick the same order this module's
+        own registered family (abacus_core.tuning.benchmarks.S4_SEARCH) would pick, so the two
+        S4 implementations agree on every tie, not just on the usual case where AICc breaks it.
+        """
+        orders = iter_aicc_candidate_orders()
+        self.assertEqual(list(orders), sorted(orders, key=lambda pair: order_key(*pair)))
+
     def test_picks_the_minimum_aicc_candidate(self) -> None:
         candidates = (
             ((1, 1, 0), (0, 0, 0, 0)),
@@ -355,12 +364,12 @@ class AiccOrderSearchTests(unittest.TestCase):
         real_fit = SARIMABenchmark.fit.__func__
 
         def fake_fit(cls, fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
-                     seasonal_order=DEFAULT_SEASONAL_ORDER, method=None):
+                     seasonal_order=DEFAULT_SEASONAL_ORDER, method=None, maxiter=None):
             calls.append(method)
             if method == "lbfgs":
                 raise ContractViolation("forced lbfgs failure")
             return real_fit(cls, fold, horizon, cpi_level, cpi_known_at, seed=seed,
-                            order=order, seasonal_order=seasonal_order, method=method)
+                            order=order, seasonal_order=seasonal_order, method=method, maxiter=maxiter)
 
         with unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(fake_fit)):
             _, _, _, _, attempts = select_order_by_aicc(
@@ -391,11 +400,11 @@ class AiccOrderSearchTests(unittest.TestCase):
         real_fit = SARIMABenchmark.fit.__func__
 
         def fake_fit(cls, fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
-                     seasonal_order=DEFAULT_SEASONAL_ORDER, method=None):
+                     seasonal_order=DEFAULT_SEASONAL_ORDER, method=None, maxiter=None):
             if order == (9, 1, 9):  # the one searched candidate always fails
                 raise ContractViolation("forced failure")
             return real_fit(cls, fold, horizon, cpi_level, cpi_known_at, seed=seed,
-                            order=order, seasonal_order=seasonal_order, method=method)
+                            order=order, seasonal_order=seasonal_order, method=method, maxiter=maxiter)
 
         with unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(fake_fit)):
             benchmark, order, seasonal_order, aicc, attempts = select_order_by_aicc(
@@ -409,6 +418,35 @@ class AiccOrderSearchTests(unittest.TestCase):
         self.assertTrue(attempts[-1].converged)
         self.assertTrue(np.isfinite(aicc))
         self.assertEqual(len(benchmark.predict()), len(self.fold.test_positions))
+
+
+class AiccMethodMaxiterTests(unittest.TestCase):
+    def test_select_order_by_aicc_applies_the_registered_policy_per_method(self) -> None:
+        """C2 (HTM3 review of PR #217): select_order_by_aicc must use the same C.5 iteration
+        caps as abacus_core.tuning.benchmarks, not statsmodels' own default maxiter.
+        """
+        seen = {}
+        real_fit = SARIMABenchmark.fit.__func__
+
+        def fake_fit(cls, fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
+                     seasonal_order=DEFAULT_SEASONAL_ORDER, method=None, maxiter=None):
+            if method is not None:
+                seen[method] = maxiter
+            if method in ("lbfgs", "nm"):
+                raise ContractViolation(f"forced {method} failure")
+            return real_fit(cls, fold, horizon, cpi_level, cpi_known_at, seed=seed,
+                            order=order, seasonal_order=seasonal_order, method=method, maxiter=maxiter)
+
+        fold = _build_fold()
+        cpi_level = _build_cpi_level(fold)
+        cpi_known_at = _build_cpi_known_at(fold)
+        with unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(fake_fit)):
+            select_order_by_aicc(
+                fold, HORIZON, cpi_level, cpi_known_at, seed=0,
+                candidate_orders=(((1, 1, 0), (0, 0, 0, 0)),),
+                method_ladder=AICC_METHOD_LADDER,
+            )
+        self.assertEqual(seen, AICC_METHOD_MAXITER)
 
 
 if __name__ == "__main__":

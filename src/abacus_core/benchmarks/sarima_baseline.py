@@ -59,7 +59,8 @@ from ..timing import FoldWindow
 
 __all__ = (
     "DEFAULT_ORDER", "DEFAULT_SEASONAL_ORDER", "SARIMABenchmark",
-    "AICC_METHOD_LADDER", "AicSearchAttempt", "iter_aicc_candidate_orders", "select_order_by_aicc",
+    "AICC_METHOD_LADDER", "AICC_METHOD_MAXITER", "AicSearchAttempt",
+    "iter_aicc_candidate_orders", "select_order_by_aicc",
 )
 
 #: The "airline model" starting point for monthly NSA price data. Not a
@@ -136,6 +137,7 @@ class SARIMABenchmark:
         order: tuple[int, int, int] = DEFAULT_ORDER,
         seasonal_order: tuple[int, int, int, int] = DEFAULT_SEASONAL_ORDER,
         method: str | None = None,
+        maxiter: int | None = None,
     ) -> "SARIMABenchmark":
         """Fit on the fold's training rows only: the log CPI level up to ``train_end``.
 
@@ -168,7 +170,12 @@ class SARIMABenchmark:
             enforce_stationarity=True,
             enforce_invertibility=True,
         )
-        fitted = model.fit(disp=False) if method is None else model.fit(disp=False, method=method)
+        if method is None:
+            fitted = model.fit(disp=False)
+        elif maxiter is None:
+            fitted = model.fit(disp=False, method=method)
+        else:
+            fitted = model.fit(disp=False, method=method, maxiter=maxiter)
         _assert_fit_is_stable(fitted, fold, horizon)
         return cls(
             fold=fold,
@@ -240,6 +247,13 @@ class SARIMABenchmark:
 #: ladder is tried only when an earlier one fails to produce a stable, converged fit.
 AICC_METHOD_LADDER: tuple[str, ...] = ("lbfgs", "nm", "powell")
 
+#: Section C.5's fixed numerical policy: L-BFGS with 200 iterations, then Nelder-Mead with
+#: 1000, then Powell with 1000. Shared with ``abacus_core.tuning.benchmarks.NUMERICAL_POLICY``
+#: (the 6a.EXE path), which imports this mapping rather than redeclaring it, so the two SARIMA
+#: S4 implementations cannot silently drift onto different optimizer iteration caps (C2, HTM3
+#: review of PR #217).
+AICC_METHOD_MAXITER: dict[str, int] = {"lbfgs": 200, "nm": 1000, "powell": 1000}
+
 #: Section C.5's 72-order AICc search grid: p, q in {0,1,2}; P, Q in {0,1}; d = 1; D in {0,1};
 #: seasonal period 12. 3 * 3 * 2 * 2 * 2 = 72 orders.
 _AICC_PQ_RANGE: tuple[int, ...] = (0, 1, 2)
@@ -253,15 +267,17 @@ def iter_aicc_candidate_orders() -> tuple[tuple[tuple[int, int, int], tuple[int,
 
     The fixed order is itself the tie-break: :func:`select_order_by_aicc` keeps the first
     minimum-AICc order it sees, so ties resolve to the lexicographically earliest
-    ``(p, q, P, Q, D)`` tuple this function yields, exactly as "a preassigned lexicographic
-    order tuple" requires.
+    ``(p, d, q, P, D, Q, s)`` tuple this function yields -- the same key
+    ``abacus_core.tuning.benchmarks.order_key`` computes for the registered family, so an exact
+    tie picks the same order on either path (HTM3 review of PR #217, M4: the nesting here
+    previously compared Q before D, disagreeing with the registered P, D, Q priority).
     """
     orders = []
     for p in _AICC_PQ_RANGE:
         for q in _AICC_PQ_RANGE:
             for seasonal_p in _AICC_SEASONAL_RANGE:
-                for seasonal_q in _AICC_SEASONAL_RANGE:
-                    for seasonal_d in _AICC_SEASONAL_RANGE:
+                for seasonal_d in _AICC_SEASONAL_RANGE:
+                    for seasonal_q in _AICC_SEASONAL_RANGE:
                         orders.append((
                             (p, _AICC_D, q),
                             (seasonal_p, seasonal_d, seasonal_q, _AICC_SEASONAL_PERIOD),
@@ -289,6 +305,7 @@ def select_order_by_aicc(
     seed: int = 0,
     candidate_orders: tuple[tuple[tuple[int, int, int], tuple[int, int, int, int]], ...] | None = None,
     method_ladder: tuple[str, ...] = AICC_METHOD_LADDER,
+    method_maxiter: dict[str, int] = AICC_METHOD_MAXITER,
     fallback_order: tuple[int, int, int] = DEFAULT_ORDER,
     fallback_seasonal_order: tuple[int, int, int, int] = DEFAULT_SEASONAL_ORDER,
 ) -> tuple["SARIMABenchmark", tuple[int, int, int], tuple[int, int, int, int], float, tuple[AicSearchAttempt, ...]]:
@@ -315,6 +332,7 @@ def select_order_by_aicc(
                 benchmark = SARIMABenchmark.fit(
                     fold, horizon, cpi_level, cpi_known_at, seed=seed,
                     order=order, seasonal_order=seasonal_order, method=method,
+                    maxiter=method_maxiter.get(method),
                 )
             except (ContractViolation, ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
                 attempts.append(AicSearchAttempt(order, seasonal_order, method, False, str(exc)))

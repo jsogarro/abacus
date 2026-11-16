@@ -37,6 +37,8 @@ from collections.abc import Sequence
 
 from ..run_manifest import config_digest
 from ..timing import FoldWindow, ValidationTrim
+from ..tuning.benchmarks import SARIMA_ORDER_RULES as _REGISTERED_SARIMA_RULES
+from ..tuning.registry import BRIDGE_PROFILES, XGBOOST_PROFILES
 from .harness import _is_scored, validate_benchmark_frame
 
 __all__ = (
@@ -58,14 +60,11 @@ class BridgeCandidate:
     market_lag_count: int
 
 
-#: B1-B6 exactly as the hyperparameter-search specification's Section C.4 registers them.
-BRIDGE_CANDIDATES: tuple[BridgeCandidate, ...] = (
-    BridgeCandidate("B1", (0,), 1),
-    BridgeCandidate("B2", (0,), 3),
-    BridgeCandidate("B3", (0, 1, 2), 1),
-    BridgeCandidate("B4", (0, 1, 2), 3),
-    BridgeCandidate("B5", (0, 1, 2, 3, 4, 5), 1),
-    BridgeCandidate("B6", (0, 1, 2, 3, 4, 5), 3),
+#: B1-B6, derived from ``tuning.registry.BRIDGE_PROFILES`` (the DU-007-pinned registry) rather
+#: than re-declared here, so a changed value moves the pinned digest and this table together
+#: (HTM3 review of PR #217, C1: the two tables had drifted silently apart).
+BRIDGE_CANDIDATES: tuple[BridgeCandidate, ...] = tuple(
+    BridgeCandidate(row.candidate_id, row.cpi_ar_lags, row.market_lag_count) for row in BRIDGE_PROFILES
 )
 
 
@@ -81,39 +80,35 @@ class XGBoostCandidate:
     lags_per_node: int
 
 
-#: X1-X13 exactly as Section C.6 registers them.
-XGBOOST_CANDIDATES: tuple[XGBoostCandidate, ...] = (
-    XGBoostCandidate("X1", 0.03, 100, 2, 5, 3),
-    XGBoostCandidate("X2", 0.03, 300, 2, 1, 6),
-    XGBoostCandidate("X3", 0.03, 1000, 2, 5, 6),
-    XGBoostCandidate("X4", 0.03, 100, 4, 1, 6),
-    XGBoostCandidate("X5", 0.03, 300, 4, 5, 3),
-    XGBoostCandidate("X6", 0.03, 1000, 4, 1, 3),
-    XGBoostCandidate("X7", 0.1, 100, 2, 1, 6),
-    XGBoostCandidate("X8", 0.1, 300, 2, 5, 3),
-    XGBoostCandidate("X9", 0.1, 1000, 2, 1, 3),
-    XGBoostCandidate("X10", 0.1, 100, 4, 5, 3),
-    XGBoostCandidate("X11", 0.1, 300, 4, 1, 6),
-    XGBoostCandidate("X12", 0.1, 1000, 4, 5, 6),
-    XGBoostCandidate("X13", 0.3, 500, 6, 1, 6),
+#: X1-X13, derived from ``tuning.registry.XGBOOST_PROFILES`` for the same reason as the bridge
+#: table above.
+XGBOOST_CANDIDATES: tuple[XGBoostCandidate, ...] = tuple(
+    XGBoostCandidate(
+        row.candidate_id, row.learning_rate, row.trees, row.depth, row.min_child_weight, row.lags_per_node,
+    )
+    for row in XGBOOST_PROFILES
 )
 
 
 @dataclass(frozen=True)
 class SarimaCandidate:
-    """One SARIMA order rule (Section C.5). ``order is None`` marks S4: chosen per fold by training AICc."""
+    """One SARIMA order rule (Section C.5). ``order is None`` marks S4: chosen per fold by training AICc.
+
+    ``seasonal_order`` is likewise ``None`` for S4: its seasonal order is itself searched
+    (P, Q, D over {0,1}), so there is no single fixed value to carry -- freezing one here
+    previously recorded a model that was never actually fitted (HTM3 review of PR #217, C1).
+    """
 
     candidate_id: str
     order: tuple[int, int, int] | None
-    seasonal_order: tuple[int, int, int, int]
+    seasonal_order: tuple[int, int, int, int] | None
 
 
-#: S1-S4 exactly as Section C.5 registers them. S2 is the existing D-070 default.
-SARIMA_ORDER_RULES: tuple[SarimaCandidate, ...] = (
-    SarimaCandidate("S1", (0, 1, 1), (0, 1, 1, 12)),
-    SarimaCandidate("S2", (1, 1, 1), (0, 1, 1, 12)),
-    SarimaCandidate("S3", (2, 1, 0), (0, 1, 1, 12)),
-    SarimaCandidate("S4", None, (0, 1, 1, 12)),
+#: S1-S4, derived from ``tuning.benchmarks.SARIMA_ORDER_RULES`` (the same table the 6a.EXE path
+#: reads) rather than re-declared here, so both paths name the same four rules and S4's lack of
+#: a fixed seasonal order is represented identically in both places.
+SARIMA_ORDER_RULES: tuple[SarimaCandidate, ...] = tuple(
+    SarimaCandidate(rule.rule_id, rule.order, rule.seasonal_order) for rule in _REGISTERED_SARIMA_RULES
 )
 
 

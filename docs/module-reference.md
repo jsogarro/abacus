@@ -2894,14 +2894,25 @@ origin with the full expected column set under both the default and a wider
   `iter_aicc_candidate_orders() -> tuple[...]`: the 72 `(order, seasonal_order)`
   pairs S4 (`abacus_core.benchmarks.tuning.SARIMA_ORDER_RULES`) searches over
   — `p, q in {0,1,2}`, `P, Q, D in {0,1}`, `d=1`, seasonal period 12 — in a
-  fixed, deterministic order that is also the tie-break.
+  fixed, deterministic order that is also the tie-break: `(p, d, q, P, D, Q, s)`,
+  matching `abacus_core.tuning.benchmarks.order_key`'s priority exactly, so an
+  exact AICc tie picks the same order on both S4 implementations (HTM3 review
+  of PR #217, M4: the nesting previously compared Q before D).
+- `AICC_METHOD_MAXITER = {"lbfgs": 200, "nm": 1000, "powell": 1000}`: the
+  C.5-registered iteration cap per method; shared with
+  `abacus_core.tuning.benchmarks.NUMERICAL_POLICY` (the 6a.EXE path), which
+  reads this mapping rather than redeclaring it, so the two SARIMA S4
+  implementations cannot silently drift onto different optimizer iteration
+  caps (HTM3 review of PR #217, C2).
 - `select_order_by_aicc(fold, horizon, cpi_level, cpi_known_at, *, seed=0,
   candidate_orders=None, method_ladder=AICC_METHOD_LADDER,
-  fallback_order=DEFAULT_ORDER, fallback_seasonal_order=DEFAULT_SEASONAL_ORDER)
+  method_maxiter=AICC_METHOD_MAXITER, fallback_order=DEFAULT_ORDER,
+  fallback_seasonal_order=DEFAULT_SEASONAL_ORDER)
   -> (SARIMABenchmark, order, seasonal_order, aicc, attempts)`: per-fold,
   training-only AICc search (Section C.5 of the hyperparameter-search spec,
-  DU-009). For each candidate order it tries `method_ladder` in sequence and
-  keeps the first method that converges; the lowest-AICc successful fit
+  DU-009). For each candidate order it tries `method_ladder` in sequence,
+  each attempt capped at `method_maxiter`'s iteration limit for that method,
+  and keeps the first method that converges; the lowest-AICc successful fit
   across every candidate order wins, and each order/method attempt is
   recorded as an `AicSearchAttempt` (`order`, `seasonal_order`, `method`,
   `converged`, `detail`). If every order and method fails, it falls back to
@@ -3021,13 +3032,21 @@ function produces the per-candidate validation forecast frame this module
 selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
 
 - `BridgeCandidate`/`BRIDGE_CANDIDATES` (B1-B6): `(ar_lags, market_lag_count)`
-  pairs, Section C.4 of the hyperparameter-search spec.
+  pairs, derived from `tuning.registry.BRIDGE_PROFILES` (not re-declared) so the
+  DU-007-pinned digest and this table cannot drift apart (HTM3 review of PR
+  #217, C1).
 - `XGBoostCandidate`/`XGBOOST_CANDIDATES` (X1-X13): `(learning_rate,
-  n_estimators, max_depth, min_child_weight, lags_per_node)` tuples, Section
-  C.6; X13 is the library default, kept for coverage.
-- `SarimaCandidate`/`SARIMA_ORDER_RULES` (S1-S4): S1-S3 are fixed
-  `(order, seasonal_order)` pairs; S4's `order is None`, meaning it is chosen
-  per fold by `sarima_baseline.select_order_by_aicc` instead.
+  n_estimators, max_depth, min_child_weight, lags_per_node)` tuples, derived
+  from `tuning.registry.XGBOOST_PROFILES` for the same reason; X13 is the
+  library default, kept for coverage.
+- `SarimaCandidate`/`SARIMA_ORDER_RULES` (S1-S4): derived from
+  `tuning.benchmarks.SARIMA_ORDER_RULES` (the same table the 6a.EXE path
+  reads). S1-S3 are fixed `(order, seasonal_order)` pairs; S4's `order` and
+  `seasonal_order` are both `None`, since its seasonal order is itself
+  searched (P, Q, D over {0,1}) by `sarima_baseline.select_order_by_aicc` --
+  there is no single fixed value to freeze (previously `seasonal_order` was
+  hardcoded to a value no S4 fit ever actually used; HTM3 review of PR #217,
+  C1).
 - `validation_required_mask(folds, horizon, trim) -> set[(fold_id, h, origin)]`:
   rebuilds `select_candidate`'s `required` set from a real
   `abacus_core.timing.ValidationTrim`, since `trim.fold_ids` is the

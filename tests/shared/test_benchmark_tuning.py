@@ -12,6 +12,8 @@ from abacus_core.benchmarks.tuning import (
     BRIDGE_CANDIDATES, SARIMA_ORDER_RULES, XGBOOST_CANDIDATES,
     freeze_selection, select_candidate, validation_required_mask, verify_freeze,
 )
+from abacus_core.tuning.benchmarks import SARIMA_ORDER_RULES as REGISTERED_SARIMA_RULES
+from abacus_core.tuning.registry import BRIDGE_PROFILES, XGBOOST_PROFILES
 
 
 def _quarterly_folds(horizon: int, periods: int = 96) -> tuple[timing.FoldWindow, ...]:
@@ -51,6 +53,39 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(fixed, {"S1": (0, 1, 1), "S2": (1, 1, 1), "S3": (2, 1, 0)})
         s4 = next(c for c in SARIMA_ORDER_RULES if c.candidate_id == "S4")
         self.assertIsNone(s4.order)
+        # S4's seasonal order is itself searched (P, Q, D over {0,1}); there is no fixed value
+        # to freeze, so it must be None rather than a value that was never actually fitted
+        # (HTM3 review of PR #217, C1).
+        self.assertIsNone(s4.seasonal_order)
+
+    def test_bridge_and_xgboost_registries_match_the_pinned_tuning_registry(self):
+        """C1 (HTM3 review of PR #217): this module's candidates must be the same values as
+        tuning.registry's DU-007-pinned tables, not an independently maintained copy that can
+        drift while the pinned digest stays unaware.
+        """
+        self.assertEqual(
+            [(c.candidate_id, c.ar_lags, c.market_lag_count) for c in BRIDGE_CANDIDATES],
+            [(row.candidate_id, row.cpi_ar_lags, row.market_lag_count) for row in BRIDGE_PROFILES],
+        )
+        self.assertEqual(
+            [
+                (c.candidate_id, c.learning_rate, c.n_estimators, c.max_depth, c.min_child_weight, c.lags_per_node)
+                for c in XGBOOST_CANDIDATES
+            ],
+            [
+                (row.candidate_id, row.learning_rate, row.trees, row.depth, row.min_child_weight, row.lags_per_node)
+                for row in XGBOOST_PROFILES
+            ],
+        )
+
+    def test_sarima_registry_matches_the_tuning_benchmarks_module(self):
+        """C1/C2 (HTM3 review of PR #217): the 6a.2.4 notebook path and the 6a.EXE path
+        (abacus_core.tuning.benchmarks) must name the same four SARIMA rules.
+        """
+        self.assertEqual(
+            [(c.candidate_id, c.order, c.seasonal_order) for c in SARIMA_ORDER_RULES],
+            [(rule.rule_id, rule.order, rule.seasonal_order) for rule in REGISTERED_SARIMA_RULES],
+        )
 
 
 class ValidationRequiredMaskTests(unittest.TestCase):
