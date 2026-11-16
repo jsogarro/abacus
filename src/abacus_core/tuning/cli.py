@@ -7,11 +7,11 @@ which prints the literal approved candidate tables and their canonical digest.
 Task 6a.1.3 adds ``check-freeze``, which loads a freeze document and verifies it
 against the approved registry, policy and plan — plus, when ``--expect`` supplies
 them, the data-dependent manifests, origin geometry and scoring masks.
-``run-validation`` invokes the staged search's entry point and fails closed: the
-canonical folds, panels and histories do not exist in this checkout, so the
-command reports the blocking readiness reasons and exits non-zero rather than
-fitting anything.  A command that cannot run must refuse rather than print a
-stand-in result.
+``run-validation`` loads a canonical input bundle, verifies it and runs the staged
+search over it, writing the per-cell selection with its trace.  It takes an
+explicit ``--device``: the registered validation run is CUDA-only (DU-008) and a
+default would let a CPU run produce a number that looks fine.  A command that
+cannot run refuses rather than printing a stand-in result.
 
 Importing this module has no side effects: nothing is read, printed or fitted
 until ``main`` is called.  The registry and freeze modules are imported inside
@@ -83,14 +83,34 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also apply the real gate, which refuses a test-only or incomplete freeze",
     )
-    commands.add_parser(
+    validation = commands.add_parser(
         "run-validation",
-        help="refuse the staged validation run until its canonical inputs exist",
+        help="run the DU-007 staged validation search over a verified input bundle",
         description=(
-            "Attempt the DU-007 staged validation run.  The canonical folds, panels and "
-            "histories do not exist in this checkout, so the command reports the blocking "
-            "readiness reasons and exits non-zero without fitting anything."
+            "Load and verify a canonical input bundle, run the DU-007 staged validation "
+            "search on it and write the per-cell selection with its trace.  The device is "
+            "mandatory because the registered run is CUDA-only (DU-008) and a silent "
+            "default would run it on the wrong one.  Nothing is frozen and no out-of-sample "
+            "fit is performed."
         ),
+    )
+    validation.add_argument(
+        "--inputs",
+        metavar="PATH",
+        required=True,
+        help="the canonical input bundle written by the notebook's 6a.PREGATE2 cell",
+    )
+    validation.add_argument(
+        "--device",
+        choices=("cpu", "cuda"),
+        required=True,
+        help="the device to fit on; there is no default, so the artefact states which one ran",
+    )
+    validation.add_argument(
+        "--output",
+        metavar="PATH",
+        required=True,
+        help="where to write the selection and its trace, as JSON",
     )
     return parser
 
@@ -232,34 +252,98 @@ def _run_check_freeze_command(path: str, expect_path: str | None, require_real: 
     return 0
 
 
-def _run_validation_command() -> int:
-    """Refuse the staged validation run until a canonical bundle is supplied.
+def _run_validation_command(inputs_path: str, device: str, output_path: str) -> int:
+    """Run the staged validation search over a verified bundle and record the selection.
 
-    ``canonical_provider()`` raises ``ReadinessError`` because nothing in this
-    checkout produces the bundle, so the command fails closed.  The staged runner
-    (:class:`~abacus_core.tuning.runner.ProviderStagedRunner`) is implemented and
-    is what will run once the bundle exists; this command still never substitutes
-    a stand-in result and never fits anything.
+    The bundle is verified before anything is fitted: its payload digests and manifest
+    are checked by ``load_bundle``, so the folds, frames, histories and graphs this run
+    reads are the ones the manifest names.  ``--device`` is mandatory because the
+    registered validation run is CUDA-only (DU-008); a default would let a CPU run
+    produce a number that looks fine.  Nothing is frozen and no out-of-sample fit is
+    performed — the freeze is 6a.1.3's own artefact and the OOS pass is PR-3.12's.
     """
-    from .providers import ReadinessError, canonical_provider, provider_readiness
+    import json
 
-    readiness = provider_readiness(None)
+    from ..model.device import cuda_determinism
+    from .bundle import BundleError, load_bundle
+    from .providers import ReadinessError, canonical_provider
+    from .runner import ProviderStagedRunner
+    from .search import run_staged_search
+
     try:
-        canonical_provider()
+        bundle = load_bundle(inputs_path)
+    except (BundleError, OSError) as error:
+        print(f"FAIL: the input bundle is unusable: {error}")
+        return 1
+    try:
+        provider = canonical_provider(bundle.inputs)
     except ReadinessError as error:
-        refusal = str(error)
-    else:
-        refusal = (
-            "a canonical bundle is available, but this command has no bundle path to load "
-            "it from; the staged runner is implemented and awaits that loader"
+        print(f"FAIL: the provider refused the bundle: {error}")
+        return 1
+
+    plan = SearchPlan.baseline()
+    print(f"bundle: {inputs_path}")
+    print(f"content digest: {bundle.manifest.content_digest}")
+    print(f"code commit: {bundle.manifest.code_commit}")
+    print(f"code digest: {bundle.manifest.code_digest}")
+    print(f"device: {device}")
+    print(f"plan: {plan.name} ({plan.digest})")
+    try:
+        with cuda_determinism(device):
+            run = run_staged_search(plan, ProviderStagedRunner(provider, device=device))
+    except (RuntimeError, ValueError, AssertionError) as error:
+        print(f"FAIL: the staged search did not complete: {error}")
+        return 1
+
+    document = {
+        "plan_digest": run.plan_digest,
+        "registry_digest": run.registry_digest,
+        "device": device,
+        "bundle": {
+            "path": str(Path(inputs_path).resolve()),
+            "content_digest": bundle.manifest.content_digest,
+            "fold_set_digest": bundle.manifest.fold_set_digest,
+            "code_digest": bundle.manifest.code_digest,
+            "code_commit": bundle.manifest.code_commit,
+        },
+        "selections": [
+            {
+                "cell_id": selection.cell.cell_id,
+                "horizon": int(selection.cell.horizon),
+                "supervision": selection.cell.supervision,
+                "candidate_id": selection.candidate_id,
+                "head_id": selection.settings.head_id,
+                "neural_id": selection.settings.neural_id,
+                "lambda_weight": selection.settings.lambda_weight,
+                "df_floor": selection.settings.df_floor,
+                "loss": selection.loss,
+                "trace": [
+                    {
+                        "candidate_id": entry.candidate_id,
+                        "stage": entry.stage,
+                        "loss": entry.loss,
+                        "complete": bool(entry.complete),
+                        "eligible": bool(entry.eligible),
+                    }
+                    for entry in selection.trace
+                ],
+            }
+            for selection in run.selections
+        ],
+    }
+    Path(output_path).write_text(
+        json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+
+    print("selections:")
+    for selection in run.selections:
+        print(
+            f"  {selection.cell.cell_id}: {selection.candidate_id} "
+            f"loss={selection.loss:.6g} floor={selection.settings.df_floor}"
         )
-    print("run-validation: refused")
-    print(f"readiness: {readiness.state}")
-    for reason in readiness.reasons:
-        print(f"  blocked: {reason}")
-    print(f"error: {refusal}")
-    print("fits performed: 0")
-    return 1
+    print(f"head-screen evaluations: {run.head_screen_evaluations}")
+    print(f"selection written to: {output_path}")
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -274,6 +358,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments.path, arguments.expect, arguments.require_real
         )
     if arguments.command == "run-validation":
-        return _run_validation_command()
+        return _run_validation_command(arguments.inputs, arguments.device, arguments.output)
     parser.error(f"unknown command {arguments.command!r}")
     return 2
