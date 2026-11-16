@@ -852,6 +852,17 @@ class JointExecutionCellsTest(unittest.TestCase):
                 "t311_policies": {"n0": {"L_s": 1}, "n1": {"L_s": 1}, "n2": {"L_s": 4}}})
         self.assertEqual(self.seen.frames, [])
 
+    def test_aux_cell_pins_the_nulled_count(self):
+        import ast
+
+        tree = ast.parse(cell_source(SMOKE_CELL_ID))
+        pins = [n.value.value for n in ast.walk(tree) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == "T6A_NULLED_CELLS"]
+        self.assertEqual(pins, [5])
+        guards = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+                  and ast.unparse(n.test) == "len(t6a_aux.nulled_cells) != T6A_NULLED_CELLS"
+                  and any(isinstance(m, ast.Raise) for m in n.body)]
+        self.assertEqual(len(guards), 1)
+
     def test_exe_cell_has_no_bare_assert(self):
         import ast
 

@@ -5833,6 +5833,9 @@ t6a_aux = first_release_levels(
     represent=lambda wide: represent_levels(wide, t311_policies),
 )
 print("auxiliary levels:", t6a_aux.levels.shape, "- cells emptied for lacking an oldest vintage:", t6a_aux.nulled_cells)
+T6A_NULLED_CELLS = 5                                                  # D-089: five cells on this snapshot; a change is a data change to look at
+if len(t6a_aux.nulled_cells) != T6A_NULLED_CELLS:
+    raise ValueError(f"expected {T6A_NULLED_CELLS} emptied auxiliary cells, found {len(t6a_aux.nulled_cells)}: {t6a_aux.nulled_cells}")
 assert all(frame.index.equals(t6a_grid) for frame in (t6a_aux.levels, t6a_aux.endpoint_known_at, t6a_aux.oldest_levels))
 for h, t6a_frame in cpi_pi_target_frames.items():                   # column 0 is the frozen first-release CPI target
     t6a_cpi_label = build_auxiliary_labels(
