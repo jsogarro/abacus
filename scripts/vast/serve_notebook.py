@@ -75,19 +75,19 @@ def _container_prefix(root: Path) -> tuple[list[str], str]:
     )
     if inspected.returncode != 0 or inspected.stdout.strip() != expected_id:
         raise NotebookError("GPU runtime image does not match pinned provenance")
+    # /work is a release export without .git, so the notebook cannot ask git for its commit.
+    # source.name is a SHA already validated by runtime_for (SOURCE_SHA).
+    commit_env = ["--env", f"ABACUS_CODE_COMMIT={source.name.lower()}"] if len(source.name) == 40 else []
     prefix = [
         "docker", "run", "--rm", "--security-opt", "no-new-privileges", "--cap-drop", "ALL",
         "--gpus", "all", "--user", f"{os.getuid()}:{os.getgid()}", "--env", "HOME=/tmp",
-        "--env", "CUBLAS_WORKSPACE_CONFIG=:4096:8", "--env", "PYTORCH_NVML_BASED_CUDA_CHECK=1",
+        "--env", "CUBLAS_WORKSPACE_CONFIG=:4096:8", "--env", "PYTORCH_NVML_BASED_CUDA_CHECK=1", *commit_env,
         # HOME is /tmp, so a read-only root with a tmpfs /tmp is enough for Jupyter and the kernel.
         "--read-only", "--tmpfs", "/tmp",
         "--mount", f"type=bind,source={source},target=/work,readonly",
         "--mount", f"type=bind,source={root / 'outputs'},target=/outputs",
         "--workdir", "/work",
     ]
-    # /work is a release export without .git, so the notebook cannot ask git for its commit.
-    if len(source.name) == 40:
-        prefix[-2:-2] = ["--env", f"ABACUS_CODE_COMMIT={source.name.lower()}"]
     return prefix, image
 
 

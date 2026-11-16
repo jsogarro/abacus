@@ -60,7 +60,9 @@ class VastNotebookTests(unittest.TestCase):
             "source_sha": mixed, "runtime_image": "abacus-gpu:test", "runtime_image_id": self.image_id,
         }), encoding="utf-8")
         for command in self._commands():
-            self.assertIn(f"ABACUS_CODE_COMMIT={mixed.lower()}", command)
+            flag = command.index(f"ABACUS_CODE_COMMIT={mixed.lower()}")
+            self.assertEqual(command[flag - 1], "--env")
+            self.assertLess(flag, command.index("abacus-gpu:test"))        # a docker option, not an argument to the image
 
     def test_sha256_marker_forwards_no_commit(self) -> None:
         sha = "d" * 64
