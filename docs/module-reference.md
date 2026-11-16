@@ -3938,7 +3938,10 @@ freeze checks.
   as-of frames, CPI and component histories, graphs, label tables and proxy
   metadata as `.npy`/`.npz` payload files, then `manifest.json` **last**, so a
   half-written directory is not a bundle. Returns the `content_digest`.
-  `records` must cover exactly the keys of `inputs.graphs`.
+  `records` must cover exactly the keys of `inputs.graphs`, and each graph's
+  tensors must be the edges its record names: the digest attests to the record,
+  so a graph that disagreed with it would let the freeze vouch for edges no fit
+  ever saw.
 - `load_bundle(path) -> LoadedBundle`: verifies every payload file's SHA-256
   against the manifest and the manifest's `content_digest` against those pairs
   *before* interpreting any value, then rebuilds the `CanonicalInputs` and

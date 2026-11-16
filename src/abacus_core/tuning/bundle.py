@@ -358,6 +358,17 @@ def write_bundle(
     for key, graph in inputs.graphs.items():
         if graph.df_floor != key[2]:
             raise BundleError(f"graph {key} records floor {graph.df_floor}, not its key's {key[2]}")
+        # The digest attests to the record's edges, so the tensors the engine fits on must
+        # be those same edges.  Without this, a graph and its record could disagree and the
+        # freeze would vouch for edges no fit ever saw.
+        expected = fold_graph_from_record(by_key[key], nodes)
+        if graph.edge_index.tolist() != expected.edge_index.tolist():
+            raise BundleError(
+                f"graph {key} does not carry the edges its record names "
+                f"({graph.edge_index.shape[1]} against {expected.edge_index.shape[1]})"
+            )
+        if graph.edge_type.tolist() != expected.edge_type.tolist():
+            raise BundleError(f"graph {key} does not carry its record's relation types")
 
     target.mkdir(parents=True)
     digests: dict[str, str] = {}

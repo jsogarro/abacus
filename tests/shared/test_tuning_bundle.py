@@ -50,6 +50,7 @@ from abacus_core.tuning.freeze import (
 )
 from abacus_core.tuning.protocol import Cell
 from abacus_core.experiment_contracts import EdgeSet
+from abacus_core.model.fold_fit import FoldGraph
 from abacus_core.model.edges import build_edge_index
 from abacus_core.tuning.graph import GraphRecord
 from abacus_core.tuning.providers import CanonicalInputs, SyntheticProvider, canonical_provider
@@ -63,33 +64,36 @@ def graph_record(
     fold_id: int,
     floor: int,
     *,
-    edges: tuple[tuple[str, str], ...] = (("A", "B"),),
-    candidates: tuple[tuple[str, str], ...] = (("A", "B"), ("B", "A")),
-    raw_survivors: tuple[tuple[str, str], ...] = (("A", "B"),),
+    nodes: tuple[str, ...],
+    edges: tuple[tuple[str, str], ...],
 ) -> GraphRecord:
-    """One graph record with the digests ``GraphRecord`` computes for it."""
+    """One graph record describing exactly ``edges`` over ``nodes``.
+
+    The bundle now refuses a graph whose tensors are not the edges its record names,
+    so a fixture record has to describe the graph it is written beside.
+    """
     return GraphRecord(
         floor=floor,
         fold_id=fold_id,
         horizon=horizon,
         reference="synthetic",
         row_count=12,
-        node_set=("A", "B", "C"),
-        candidates=candidates,
-        tested=candidates,
+        node_set=nodes,
+        candidates=edges,
+        tested=edges,
         excluded=(),
-        family_size=len(candidates),
-        p_raw={pair: 0.01 for pair in candidates},
-        q_bh={pair: 0.05 for pair in candidates},
-        raw_survivors=raw_survivors,
-        n_by=len(raw_survivors),
+        family_size=len(edges),
+        p_raw={pair: 0.01 for pair in edges},
+        q_bh={pair: 0.05 for pair in edges},
+        raw_survivors=edges,
+        n_by=len(edges),
         n_bh_F=len(edges),
         fallback=False,
         fallback_edges=(),
         final_edges=edges,
         estimator="ols",
         lag_order=1,
-        cpi_in_degree=1,
+        cpi_in_degree=sum(1 for _source, target in edges if target == nodes[0]),
         isolated_nodes=(),
     )
 
@@ -98,9 +102,16 @@ def provider() -> SyntheticProvider:
     return SyntheticProvider(periods=60, train_months=36, horizons=(1,))
 
 
+def pairs_of(graph: FoldGraph, nodes: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    """The graph's edges as node-name pairs, the way a record states them."""
+    return tuple((nodes[source], nodes[target]) for source, target in graph.edge_index.t().tolist())
+
+
 def records_for(inputs: CanonicalInputs) -> tuple[GraphRecord, ...]:
+    """One record per graph, describing the edges that graph actually carries."""
+    nodes = tuple(inputs.node_ids)
     return tuple(
-        graph_record(horizon, fold_id, floor)
+        graph_record(horizon, fold_id, floor, nodes=nodes, edges=pairs_of(inputs.graphs[(horizon, fold_id, floor)], nodes))
         for horizon, fold_id, floor in sorted(inputs.graphs)
     )
 
@@ -224,6 +235,25 @@ class RoundTripTests(unittest.TestCase):
         self.assertEqual(
             loaded.manifest.fold_set_digest, fold_set_digest(self.inputs)
         )
+
+    def test_a_graph_its_record_does_not_name_is_refused(self) -> None:
+        """The digest attests to the record's edges, so the tensors must be those edges."""
+        key = (1, 0, 30)
+        graph = self.inputs.graphs[key]
+        trimmed = FoldGraph(
+            edge_index=graph.edge_index[:, :-1],
+            edge_type=graph.edge_type[:-1],
+            df_floor=30,
+        )
+        drifted = replace(self.inputs, graphs={**self.inputs.graphs, key: trimmed})
+        with self.assertRaisesRegex(BundleError, "does not carry the edges its record names"):
+            write_bundle(
+                drifted,
+                self.records,
+                self.bundle,
+                code_commit=COMMIT,
+                project_root=PROJECT_ROOT,
+            )
 
     def test_the_manifest_records_the_counts_and_the_code(self) -> None:
         self.write()
@@ -397,16 +427,21 @@ class GraphDigestTests(unittest.TestCase):
             periods=60, train_months=36, horizons=(1,), folds_per_horizon=2
         )
         inputs = synthetic.canonical_inputs
-        records = records_for(inputs)
-        changed = tuple(
-            graph_record(record.horizon, record.fold_id, record.floor, edges=(("A", "C"),))
-            if record.fold_id == 1 and record.floor == 30
-            else record
-            for record in records
+        key = (1, 1, 30)
+        graph = inputs.graphs[key]
+        # Drop one edge from fold 1's floor-30 graph, and describe the trimmed graph in
+        # the record beside it: the bundle refuses a graph its record does not name.
+        trimmed = FoldGraph(
+            edge_index=graph.edge_index[:, :-1],
+            edge_type=graph.edge_type[:-1],
+            df_floor=30,
         )
+        changed_inputs = replace(inputs, graphs={**inputs.graphs, key: trimmed})
         with tempfile.TemporaryDirectory() as first, tempfile.TemporaryDirectory() as second:
-            left = load_bundle(self.write(Path(first), records, inputs))
-            right = load_bundle(self.write(Path(second), changed, inputs))
+            left = load_bundle(self.write(Path(first), records_for(inputs), inputs))
+            right = load_bundle(
+                self.write(Path(second), records_for(changed_inputs), changed_inputs)
+            )
             self.assertNotEqual(
                 graph_digest_for(left, 1, 30, "final_digest"),
                 graph_digest_for(right, 1, 30, "final_digest"),
