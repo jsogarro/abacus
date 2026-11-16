@@ -1,4 +1,4 @@
-"""The canonical validation-input bundle: assemble once, persist, load by path (D-091).
+"""The canonical validation-input bundle: assemble once, persist, load by path (D-092).
 
 Task 6a.EXE pregate 2.  ``CanonicalInputs`` is assembled by the notebook from objects
 it already has, written here as a manifest-checked derived artefact, and loaded by
@@ -17,7 +17,7 @@ WHY A MANIFEST AND NOT JUST FILES
 THE THREE GRAPH DIGESTS, AND WHY THEY AGGREGATE
     ``CellFreeze`` carries one ``GraphProvenance`` per ``(horizon, supervision)``, but
     the Arm 1 graph is built per fold, so one digest has to stand for 40.
-    ``graph_digest_for`` computes it exactly as D-091 registers:
+    ``graph_digest_for`` computes it exactly as D-092 registers:
 
         SHA-256 over the canonical JSON of the sorted ``(fold_id, digest)`` pairs for
         that horizon at the selected floor.
@@ -663,7 +663,7 @@ def load_bundle(path: str | Path) -> LoadedBundle:
 
 
 def graph_digest_for(bundle: LoadedBundle, horizon: int, floor: int, kind: str) -> str:
-    """One cell's graph digest: SHA-256 over the sorted ``(fold_id, digest)`` pairs (D-091).
+    """One cell's graph digest: SHA-256 over the sorted ``(fold_id, digest)`` pairs (D-092).
 
     ``kind`` is one of ``candidate_digest``, ``raw_digest``, ``final_digest``.  Raises
     when the bundle holds no graph for that horizon at that floor, rather than returning

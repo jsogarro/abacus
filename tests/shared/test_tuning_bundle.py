@@ -1,4 +1,4 @@
-"""D-091: the canonical validation-input bundle, its manifest and the freeze graph check.
+"""D-092: the canonical validation-input bundle, its manifest and the freeze graph check.
 
 What is checked here and nowhere else:
 
@@ -7,7 +7,7 @@ What is checked here and nowhere else:
 * the manifest is the authority - a mutated payload file, a mutated digest, a missing
   file and a missing manifest each raise and name what is wrong, before any value is
   interpreted;
-* ``graph_digest_for`` aggregates the way D-091 registers, so a change to one fold's
+* ``graph_digest_for`` aggregates the way D-092 registers, so a change to one fold's
   graph moves the cell's digest and a change to a different floor does not;
 * ``verify_freeze_graphs`` refuses a freeze whose ``GraphProvenance`` disagrees, and
   names the horizon, the floor and both digests.
@@ -399,7 +399,7 @@ class GraphRecordCoverageTests(unittest.TestCase):
 
 
 class GraphDigestTests(unittest.TestCase):
-    """D-091: one cell's digest aggregates the horizon's per-fold digests."""
+    """D-092: one cell's digest aggregates the horizon's per-fold digests."""
 
     def write(
         self, directory: Path, records: tuple[GraphRecord, ...], inputs: CanonicalInputs

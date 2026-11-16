@@ -149,7 +149,7 @@ def _origins(bundle: LoadedBundle, cell: Cell) -> OriginSet:
 
 
 def _graph(bundle: LoadedBundle, cell: Cell, floor: int) -> GraphProvenance:
-    """The cell's graph provenance, aggregated the way D-091 registers."""
+    """The cell's graph provenance, aggregated the way D-092 registers."""
     try:
         candidate = graph_digest_for(bundle, cell.horizon, floor, "candidate_digest")
         raw = graph_digest_for(bundle, cell.horizon, floor, "raw_digest")

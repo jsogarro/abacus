@@ -5992,7 +5992,7 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # unless every fit ran on the GPU, in one device class, and recorded positive device memory. The registered run is CUDA-only; CPU and CUDA forecasts are not compared (D-080, DU-008).
 # `timing.json` records the device class and `gpu_hours`, the stage's wall clock for one GPU; `fit_hours` sums the fits' own seconds and counts workers that share a GPU once each.
 
-# ## Phase 6a · pregate 2 · Task 6a.EXE-PREGATE2 — the canonical validation-input bundle (D-091)
+# ## Phase 6a · pregate 2 · Task 6a.EXE-PREGATE2 — the canonical validation-input bundle (D-092)
 # 
 # The registered validation run must read the same folds, frames, histories, labels and
 # graphs the settings were selected on, and it must be possible to prove it afterwards.
@@ -6012,7 +6012,7 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # In[ ]:
 
 
-# 6a.PREGATE2-run: the canonical validation-input bundle (D-091); only when ABACUS_6A_BUNDLE names an output path.
+# 6a.PREGATE2-run: the canonical validation-input bundle (D-092); only when ABACUS_6A_BUNDLE names an output path.
 import os
 
 from abacus_core.model.graph_parallel import environment_record, parallel_map
@@ -6030,7 +6030,8 @@ if t6p_out:
         raise RuntimeError("the bundle records its code commit: set ABACUS_6A_COMMIT")
     t6p_definitions = load_graph_definitions()                  # the notebook's own Granger definitions, not a copy
     t6p_folds = {h: tuple(t312_folds[h][i] for i in sorted(t312_trim[h].fold_ids)) for h in HORIZONS}
-    assert {h: len(v) for h, v in t6p_folds.items()} == {h: 38 for h in HORIZONS}   # the trim, not all 104 folds
+    t6p_kept = {h: len(v) for h, v in t6p_folds.items()}   # PR-3.14's trim: 152 fold-horizon pairs, not all 104 folds
+    assert t6p_kept == {1: 39, 3: 39, 6: 38, 12: 36}, t6p_kept   # a longer horizon passes the 2009-12 bound sooner
     t6p_keys = [(h, fold.fold_id) for h in HORIZONS for fold in t6p_folds[h]]
     t6p_pairs = {
         (h, fold_id): PairFamilyInputs(
