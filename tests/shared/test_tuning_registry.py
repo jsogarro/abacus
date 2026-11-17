@@ -11,6 +11,7 @@ itself.
 from __future__ import annotations
 
 from dataclasses import FrozenInstanceError, replace
+import re
 import unittest
 
 from abacus_core.experiment_contracts import ContractViolation
@@ -425,6 +426,53 @@ class ImmutabilityTest(unittest.TestCase):
             ids = [row.candidate_id for row in table]
             self.assertEqual(len(ids), len(set(ids)))
 
+
+
+class SarimaTextMatchesTheFittedTuplesTest(unittest.TestCase):
+    """The registry holds the SARIMA rules as text; `tuning/benchmarks.py` holds the tuples.
+
+    `registry_digest()` covers only the text, and each side is pinned by its own test
+    against its own literal, so a one-sided edit keeps every test green. This parses the
+    text and compares it with the tuples the fit actually uses.
+    """
+
+    def test_the_registry_text_names_the_same_orders_as_the_fitted_tuples(self) -> None:
+        from abacus_core.tuning.benchmarks import sarima_orders
+
+        fitted = sarima_orders()
+        for row in SARIMA_RULES:
+            with self.subTest(rule=row.candidate_id):
+                self.assertIn(row.candidate_id, fitted)
+                rule = fitted[row.candidate_id]
+                if rule.order is None:
+                    # S4 searches; the registry text must say so and carry no fixed order.
+                    self.assertIsNone(rule.seasonal_order)
+                    self.assertIn("AICc", row.order_rule)
+                    continue
+                order, seasonal = _parse_order_text(row.order_rule)
+                self.assertEqual(order, rule.order)
+                self.assertEqual(seasonal, rule.seasonal_order)
+
+
+_ORDER_TEXT = re.compile(
+    r"\A\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)"          # (p, d, q)
+    r"\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)"              # (P, D, Q)
+    r"\[\s*(\d+)\s*\]"                                           # [s]
+    r"(?:\s*,.*)?\Z"                                                # optional note
+)
+
+
+def _parse_order_text(text: str):
+    """``"(1,1,1)(0,1,1)[12], existing default"`` -> ``((1,1,1), (0,1,1,12))``.
+
+    Refuses anything it cannot read, so a reworded registry entry fails here rather
+    than silently passing.
+    """
+    match = _ORDER_TEXT.match(text)
+    if match is None:
+        raise AssertionError(f"cannot parse a SARIMA order rule from {text!r}")
+    p, d, q, P, D, Q, s = (int(group) for group in match.groups())
+    return (p, d, q), (P, D, Q, s)
 
 class ValidationTest(unittest.TestCase):
     def test_bad_candidate_id_is_refused(self) -> None:
