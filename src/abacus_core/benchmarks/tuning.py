@@ -181,8 +181,9 @@ def select_candidate(
     horizon. A candidate is eligible only when its own scored rows cover ``required`` completely
     (``n_scored == len(required)``); an incomplete candidate is recorded in the trace with its
     partial pooled MSE for visibility, but it cannot win. Ties among eligible candidates with
-    exactly equal pooled MSE break on the lowest ``candidate_id`` (the registry's own listed
-    order). Raises if no candidate is eligible, rather than silently reporting a partial winner.
+    exactly equal pooled MSE break on the lowest ``candidate_id`` in ordinary string order --
+    not registry order, which would put ``X2`` before ``X10``. Raises if no candidate is
+    eligible, rather than silently reporting a partial winner.
     """
     if not required:
         raise ValueError(f"{family} h={h}: required validation mask is empty")
