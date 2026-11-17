@@ -3576,7 +3576,16 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   `{family, h, candidate_id, candidate_params}`) and raises if a later check
   disagrees on the candidate or its parameters, guarding against a frozen
   winner's configuration silently changing under the same candidate id.
-
+- `selection_trace_frame(results) -> pandas.DataFrame`, `TRACE_COLUMNS`: every
+  candidate's `eligible`, `reason`, `n_required`, `n_scored` and `pooled_mse` at
+  one `(family, h)`, one row per candidate, with `selected` true for exactly one
+  row. `SelectionResult.trace` is the only record of why a candidate won, and
+  without this frame it is printed and discarded, so a benchmark freeze cannot be
+  explained from disk afterwards. Row order is `family`, then `h`, then
+  `candidate_id`. Refuses an empty mapping, a selected candidate that is not
+  eligible, a non-finite pooled MSE on an eligible row, and more than one
+  `selected` per `(family, h)`. The notebook's `6a24-persist` cell writes it as
+  `benchmarks/selection-trace.csv`.
 ### Tests
 
 `tests/shared/test_benchmark_harness.py`: validation errors, `summarize`'s

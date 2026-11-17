@@ -30,6 +30,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -46,7 +48,7 @@ __all__ = (
     "XGBoostCandidate", "XGBOOST_CANDIDATES",
     "SarimaCandidate", "SARIMA_ORDER_RULES",
     "validation_required_mask",
-    "CandidateTraceRow", "SelectionResult", "select_candidate",
+    "CandidateTraceRow", "SelectionResult", "select_candidate", "selection_trace_frame",
     "FrozenConfig", "freeze_selection", "verify_freeze",
 )
 
@@ -214,6 +216,65 @@ def select_candidate(
         pooled_mse=winner.pooled_mse, trace=tuple(trace),
     )
 
+
+TRACE_COLUMNS: tuple[str, ...] = (
+    "family", "h", "candidate_id", "eligible", "reason",
+    "n_required", "n_scored", "pooled_mse", "selected",
+)
+
+
+def selection_trace_frame(results: Mapping[tuple[str, int], SelectionResult]) -> pd.DataFrame:
+    """Every candidate's eligibility, coverage and pooled MSE, one row per candidate.
+
+    ``SelectionResult.trace`` is the only record of why a candidate won: it carries the
+    eligibility, the coverage shortfall and the pooled MSE of every candidate the family
+    evaluated, winner and losers alike. Without this frame that evidence is printed and
+    discarded, so a benchmark freeze cannot be explained from disk afterwards.
+
+    One ``selected=True`` per ``(family, h)``. Row order is ``family``, then ``h``, then
+    ``candidate_id``, so the file is stable across runs.
+    """
+    if not results:
+        raise ValueError("no selection results to write")
+
+    rows: list[dict[str, object]] = []
+    for key in sorted(results):
+        result = results[key]
+        if not isinstance(result, SelectionResult):
+            raise ValueError(f"{key!r}: expected a SelectionResult, got {type(result).__name__}")
+        chosen = 0
+        for row in sorted(result.trace, key=lambda item: item.candidate_id):
+            selected = row.candidate_id == result.selected_candidate_id
+            if selected:
+                chosen += 1
+            if selected and not row.eligible:
+                raise ValueError(
+                    f"{result.family} h={result.h}: the selected candidate "
+                    f"{row.candidate_id!r} is not eligible"
+                )
+            if row.eligible and not math.isfinite(row.pooled_mse):
+                raise ValueError(
+                    f"{result.family} h={result.h}: eligible candidate "
+                    f"{row.candidate_id!r} has a non-finite pooled MSE"
+                )
+            rows.append({
+                "family": result.family,
+                "h": result.h,
+                "candidate_id": row.candidate_id,
+                "eligible": row.eligible,
+                "reason": row.reason,
+                "n_required": row.n_required,
+                "n_scored": row.n_scored,
+                "pooled_mse": row.pooled_mse,
+                "selected": selected,
+            })
+        if chosen != 1:
+            raise ValueError(
+                f"{result.family} h={result.h}: expected exactly one selected row, "
+                f"found {chosen}"
+            )
+
+    return pd.DataFrame(rows, columns=list(TRACE_COLUMNS))
 
 @dataclass(frozen=True)
 class FrozenConfig:

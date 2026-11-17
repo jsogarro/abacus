@@ -6770,9 +6770,12 @@ t6a24_test_paired_loss.head()
 # In[ ]:
 
 
-# 6a.2.4-persist: with ABACUS_6A_ROOT set, write the six benchmarks' validation and test panels, the A-14 tables and
-# the paired-loss panels under the root. The test panel names the benchmark freeze the OOS reruns were verified
-# against: the SHA-256 of benchmarks/freeze.json. Rows are case cpi_only, arm arm1, config_id = model_id.
+# 6a.2.4-persist: with ABACUS_6A_ROOT set, write the six benchmarks' validation and test panels, the A-14 tables,
+# the paired-loss panels and the selection trace under the root. The test panel names the benchmark freeze the OOS
+# reruns were verified against: the SHA-256 of benchmarks/freeze.json. Rows are case cpi_only, arm arm1,
+# config_id = model_id. The trace is the only on-disk record of why a benchmark candidate won: eligibility,
+# coverage and pooled MSE for every candidate, winners and losers alike.
+from abacus_core.benchmarks.tuning import selection_trace_frame
 from abacus_core.model.artefacts import read_benchmark_freeze, write_benchmark_panel
 
 if T6A_ROOT is not None:
@@ -6787,5 +6790,12 @@ if T6A_ROOT is not None:
             "a14-validation": t6a24_validation_table, "a14-test": t6a24_test_table,
             "paired-loss-validation": t6a24_validation_paired_loss, "paired-loss-test": t6a24_test_paired_loss}.items():
         t6a24_table.to_csv(T6A_ROOT / "benchmarks" / f"{t6a24_name}.csv", index=False)
-    print("6a.2.4: benchmark panels, A-14 tables and paired-loss panels written under", T6A_ROOT)
+    selection_trace_frame({
+        (t6a24_family, t6a24_h): t6a24_result
+        for t6a24_family, t6a24_selections in (
+            ("bridge", BRIDGE_SELECTIONS), ("sarima", SARIMA_SELECTIONS), ("xgboost", XGBOOST_SELECTIONS),
+        )
+        for t6a24_h, t6a24_result in t6a24_selections.items()
+    }).to_csv(T6A_ROOT / "benchmarks" / "selection-trace.csv", index=False)
+    print("6a.2.4: benchmark panels, A-14 tables, paired-loss panels and the selection trace written under", T6A_ROOT)
 
