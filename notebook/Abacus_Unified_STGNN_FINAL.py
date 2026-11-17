@@ -5959,7 +5959,7 @@ if t6p_out:
         proxy_oldest_levels=t6a_aux.oldest_levels,
     )
     t6p_digest = write_bundle(
-        t6p_inputs, t6p_records, t6p_out, code_commit=t6p_commit, project_root=Path.cwd(),
+        t6p_inputs, t6p_records, t6p_out, code_commit=t6p_commit, project_root=PROJECT_ROOT,
         environment=environment_record(),
     )
     t6p_loaded = load_bundle(t6p_out)                           # read it back now, not after the run

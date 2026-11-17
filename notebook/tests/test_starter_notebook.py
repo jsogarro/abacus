@@ -164,6 +164,31 @@ class StarterNotebookTest(unittest.TestCase):
         self.assertIn("Source level channels: 33", result.stdout)
         self.assertIn("master_features_source-preview-v5-monthly-native-level-v1.csv", result.stdout)
 
+    def test_the_prefix_run_stops_at_the_t311_cell(self):
+        """`Path.cwd()` moves the stop point of RUN_PREFIX_AS_SCRIPT, so it must stay early.
+
+        That script executes every code cell up to and including the LAST cell whose
+        source contains ``Path.cwd()``.  When the PREGATE2 cell added one at the end of
+        the notebook, this test silently began running 56 of 65 cells -- model training,
+        the Granger builds and the 6a cells -- and the required suite went from minutes
+        to hours.  The cell uses ``PROJECT_ROOT``, which cell 0 already sets.
+
+        The number 25 is deliberate: it is what keeps the fast suite fast, and a change
+        that moves it should fail here rather than cost four hours of CI.
+        """
+        cells = json.loads(NOTEBOOK.read_text())["cells"]
+        sources = ["".join(cell["source"]) for cell in cells if cell["cell_type"] == "code"]
+        cwd_cells = [index for index, source in enumerate(sources) if "Path.cwd()" in source]
+
+        self.assertTrue(cwd_cells, "expected at least one cell to resolve the project from Path.cwd()")
+        self.assertIn(
+            "3.1.1-2 demos, then the 104 as-of dates",
+            sources[cwd_cells[-1]],
+            "the last Path.cwd() cell must be the t311 cell; a later one makes the fast "
+            "suite run the rest of the notebook",
+        )
+        self.assertEqual(len(sources[: cwd_cells[-1] + 1]), 25)
+
     def test_the_static_check_names_exact_modules(self):
         """A submodule of an allowed package is not allowed because its parent is."""
         cases = {
