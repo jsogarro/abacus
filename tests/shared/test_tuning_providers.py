@@ -112,6 +112,27 @@ class SyntheticProviderTests(unittest.TestCase):
         with self.assertRaisesRegex(ReadinessError, "not one of"):
             synthetic.fold_inputs(1, 0, 25)
 
+    def test_a_graph_under_the_wrong_floor_key_is_refused(self) -> None:
+        """The floor is a tuned axis, so a graph may only sit under its own floor's key."""
+        synthetic = provider()
+        inputs = synthetic.canonical_inputs
+        with self.assertRaisesRegex(ReadinessError, "not its key's floor"):
+            replace(inputs, graphs={**inputs.graphs, (1, 0, 15): inputs.graphs[(1, 0, 30)]})
+
+    def test_a_graph_under_a_fold_that_does_not_exist_is_refused(self) -> None:
+        synthetic = provider()
+        inputs = synthetic.canonical_inputs
+        ghost = inputs.graphs[(1, 0, 30)]
+        with self.assertRaisesRegex(ReadinessError, "not a validation fold at h=1"):
+            replace(inputs, graphs={**inputs.graphs, (1, 7, 30): ghost})
+
+    def test_a_graph_at_an_unbundled_horizon_is_refused(self) -> None:
+        synthetic = provider()
+        inputs = synthetic.canonical_inputs
+        ghost = inputs.graphs[(1, 0, 30)]
+        with self.assertRaisesRegex(ReadinessError, "not a validation fold at h=3"):
+            replace(inputs, graphs={**inputs.graphs, (3, 0, 30): ghost})
+
     def test_a_missing_test_origin_panel_is_a_readiness_failure(self):
         synthetic = provider()
         inputs = synthetic.canonical_inputs

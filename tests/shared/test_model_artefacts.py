@@ -1,5 +1,6 @@
 """Task 6a.2.5: per-fit artefacts (attention, embeddings, forecasts, run manifest) written and read back."""
 import dataclasses
+import hashlib
 import json
 import os
 import shutil
@@ -13,8 +14,11 @@ import pandas as pd
 from torch import nn
 
 from abacus_core.experiment_contracts import ExperimentRun
-from abacus_core.model.artefacts import (FORECASTS, MANIFEST, OUTPUTS, PANEL_COLUMNS, artefact_dir, iter_fits,
-                                         panel_from_benchmark, panel_from_ensemble, prereg_digest, read_fit, read_panel, write_fit, write_panel)
+from abacus_core.benchmarks.tuning import FrozenConfig, verify_freeze
+from abacus_core.model.artefacts import (BENCHMARK_FREEZE, FORECASTS, MANIFEST, OUTPUTS, PANEL_COLUMNS, artefact_dir,
+                                         iter_fits, panel_from_benchmark, panel_from_ensemble, prereg_digest,
+                                         persist_benchmark_freeze, read_benchmark_freeze, read_fit, read_panel,
+                                         write_benchmark_freeze, write_benchmark_panel, write_fit, write_panel)
 from abacus_core.model.walkforward import EnsembleForecast
 from abacus_core.model.walkforward import fit_one
 from abacus_core.run_manifest import RunManifestError, config_digest
@@ -617,6 +621,119 @@ class PanelTests(unittest.TestCase):
         again = read_panel(self.write(moved, name="moved"), freeze_digest=None).manifest
         self.assertEqual(again["mask_digest"], masked["mask_digest"])
         self.assertNotEqual(again["panel_digest"], masked["panel_digest"])
+
+
+def frozen(family="bridge", h=6, params=None):
+    params = {"ar_lags": [1, 2], "market_lag_count": 1} if params is None else params
+    return FrozenConfig(family=family, h=h, candidate_id="B2", pooled_mse=0.125,
+                        config_hash=config_digest({"family": family, "h": h, "candidate_id": "B2", "candidate_params": params}))
+
+
+class BenchmarkFreezeTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.root))
+
+    def test_each_family_adds_to_one_file_that_reads_back_exactly(self):
+        write_benchmark_freeze(self.root, [frozen(h=6), frozen(h=1)])
+        write_benchmark_freeze(self.root, [frozen("sarima", 6)])
+        stored = read_benchmark_freeze(self.root)
+        self.assertEqual(stored.configs, {("bridge", 1): frozen(h=1), ("bridge", 6): frozen(h=6),
+                                          ("sarima", 6): frozen("sarima", 6)})
+        self.assertEqual(stored.digest, hashlib.sha256((self.root / BENCHMARK_FREEZE).read_bytes()).hexdigest())
+
+    def test_read_back_freeze_catches_a_changed_parameter(self):
+        write_benchmark_freeze(self.root, [frozen()])
+        stored = read_benchmark_freeze(self.root).configs[("bridge", 6)]
+        verify_freeze(stored, candidate_id="B2", candidate_params={"ar_lags": [1, 2], "market_lag_count": 1})
+        with self.assertRaisesRegex(ValueError, "do not match"):
+            verify_freeze(stored, candidate_id="B2", candidate_params={"ar_lags": [1, 2], "market_lag_count": 2})
+
+    def test_a_family_horizon_is_frozen_once(self):
+        write_benchmark_freeze(self.root, [frozen()])
+        with self.assertRaisesRegex(ValueError, "already"):
+            write_benchmark_freeze(self.root, [frozen()])
+        with self.assertRaisesRegex(ValueError, "repeats"):
+            write_benchmark_freeze(self.root, [frozen("sarima"), frozen("sarima")])
+        with self.assertRaisesRegex(ValueError, "nothing"):
+            write_benchmark_freeze(self.root, [])
+        self.assertEqual(set(read_benchmark_freeze(self.root).configs), {("bridge", 6)})   # a refused write adds nothing
+
+    def test_read_refuses_an_edited_file(self):
+        write_benchmark_freeze(self.root, [frozen()])
+        path = self.root / BENCHMARK_FREEZE
+        record = json.loads(path.read_text())
+        for edit in ({**record[0], "extra": 1}, {**record[0], "config_hash": "x"}, {**record[0], "h": "6"}):
+            with self.subTest(edit=edit):
+                path.write_text(json.dumps([edit], sort_keys=True) + "\n")
+                with self.assertRaises(ValueError):
+                    read_benchmark_freeze(self.root)
+        path.write_text(json.dumps(record, sort_keys=True, indent=2) + "\n")   # same content, other bytes: digest is ill-defined
+        with self.assertRaisesRegex(ValueError, "canonical"):
+            read_benchmark_freeze(self.root)
+
+    def test_persist_returns_the_freeze_as_read_back(self):
+        in_memory = {6: frozen(h=6), 1: frozen(h=1)}
+        stored = persist_benchmark_freeze(self.root, in_memory)
+        self.assertEqual(stored, in_memory)
+        self.assertEqual(set(read_benchmark_freeze(self.root).configs), {("bridge", 1), ("bridge", 6)})
+        with self.assertRaisesRegex(ValueError, "keyed"):                    # a dict keyed by the wrong horizon
+            persist_benchmark_freeze(Path(tempfile.mkdtemp(dir=self.root)), {3: frozen("sarima", 6)})
+
+    def test_persist_hands_back_the_disk_copy_not_the_argument(self):
+        from abacus_core.model import artefacts
+
+        on_disk = dataclasses.replace(frozen(), config_hash="b" * 64)
+        with mock.patch.object(artefacts, "read_benchmark_freeze",
+                               lambda root: artefacts.StoredFreeze({("bridge", 6): on_disk}, "d" * 64)):
+            self.assertIs(persist_benchmark_freeze(self.root, {6: frozen()})[6], on_disk)
+
+    def test_read_refuses_a_repeated_family_horizon(self):
+        write_benchmark_freeze(self.root, [frozen()])
+        path = self.root / BENCHMARK_FREEZE
+        record = json.loads(path.read_text())
+        path.write_text(json.dumps(record * 2, sort_keys=True) + "\n")
+        with self.assertRaisesRegex(ValueError, "canonical"):
+            read_benchmark_freeze(self.root)
+
+
+def bench(forecast=(1.4, 2.6)):
+    return pd.DataFrame({"fold_id": [0, 1], "h": [6, 6], "origin": pd.to_datetime(["2010-01-31", "2010-02-28"]),
+                         "target_value": [1.5, 2.5], "forecast": list(forecast)})
+
+
+class BenchmarkPanelTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: shutil.rmtree(self.root))
+        self.denominators = pd.DataFrame({"fold_id": [0, 1, 7], "horizon_m": [6, 6, 1], "mase_denominator": [0.5, 0.9, 3.0]})
+
+    def test_one_panel_holds_every_benchmark_under_the_agreed_identity(self):
+        frames = {"matched_rw": bench(), "sarima": bench((1.0, np.nan))}
+        stored = write_benchmark_panel(frames, self.denominators, self.root, period="test", code_commit=COMMIT,
+                                       freeze_digest="f" * 64)
+        again = read_panel(self.root / "panels" / "benchmarks-test", freeze_digest="f" * 64)
+        self.assertEqual(stored.manifest, again.manifest)
+        pd.testing.assert_frame_equal(stored.panel, again.panel)
+        rows = stored.panel
+        self.assertEqual(set(rows["model_id"]), set(frames))
+        self.assertEqual(set(zip(rows["case"], rows["arm"])), {("cpi_only", "arm1")})
+        self.assertTrue((rows["config_id"] == rows["model_id"]).all())
+        self.assertEqual(stored.mase_reference.to_dict("list"), {"fold_id": [0, 1], "h": [6, 6], "scale": [0.5, 0.9]})
+        self.assertEqual(int(rows["scored"].sum()), 3)
+
+    def test_validation_has_no_freeze_and_test_needs_one(self):
+        write_benchmark_panel({"rw": bench()}, self.denominators, self.root, period="validation", code_commit=COMMIT,
+                              freeze_digest=None)
+        self.assertTrue((self.root / "panels" / "benchmarks-validation").is_dir())
+        with self.assertRaisesRegex(ValueError, "freeze_digest"):
+            write_benchmark_panel({"rw": bench()}, self.denominators, self.root, period="test", code_commit=COMMIT,
+                                  freeze_digest=None)
+        with self.assertRaisesRegex(RuntimeError, "every benchmark"):           # a model with no rows is not on disk
+            write_benchmark_panel({"rw": bench(), "ao": bench().iloc[:0]}, self.denominators, self.root,
+                                  period="smoke", code_commit=COMMIT, freeze_digest=None)
+        with self.assertRaisesRegex(ValueError, "no benchmark"):
+            write_benchmark_panel({}, self.denominators, self.root, period="test", code_commit=COMMIT, freeze_digest="f" * 64)
 
 
 if __name__ == "__main__":

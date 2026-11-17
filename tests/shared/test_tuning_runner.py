@@ -40,6 +40,7 @@ from abacus_core.model.decomposition import (
 from abacus_core.model.decoder import MLPDecoder, STGNN
 from abacus_core.model.fold_fit import (
     FoldFitError,
+    FoldInputs,
     HeadSpec,
     NeuralSpec,
     fit_one_fold,
@@ -299,6 +300,34 @@ class DecoderZeroContractTests(unittest.TestCase):
             runner.run_head_screen(1, "A99")
 
 
+class _FloorIgnoringProvider(SyntheticProvider):
+    """A provider that serves its floor-30 graph whatever floor it is asked for.
+
+    No shipped provider does this, which is exactly why the runner re-checks the
+    served graph's own floor: a third-party ``DataProvider`` that ignored the
+    argument would otherwise fit one floor while recording another.
+    """
+
+    def fold_inputs(self, horizon: int, fold_id: int, df_floor: int = 30) -> FoldInputs:
+        return super().fold_inputs(horizon, fold_id, 30)
+
+
+class FloorPassThroughTests(unittest.TestCase):
+    """The floor is a tuned axis, so the runner checks what it was actually served."""
+
+    def test_a_provider_that_ignores_the_floor_is_refused(self) -> None:
+        runner = ProviderStagedRunner(_FloorIgnoringProvider(horizons=(1,)))
+        with self.assertRaisesRegex(
+            ContractViolation, "served a graph recorded at floor 30"
+        ):
+            runner.run(cell(), "C-A4-N9-G15", 0, (0,))
+
+    def test_a_provider_that_honours_the_floor_is_accepted(self) -> None:
+        runner = ProviderStagedRunner(provider())
+        record = runner.run(cell(), "C-A4-N9-G15", 0, (0,))
+        self.assertTrue(record.complete)
+
+
 class ForecastAllLambdaTests(unittest.TestCase):
     """A.11 / D-062: lambda > 0 must change the fit, not only the label on it.
 
@@ -316,6 +345,19 @@ class ForecastAllLambdaTests(unittest.TestCase):
         self.assertFalse(
             np.array_equal(cpi_only.test_predictions, forecast_all.test_predictions)
         )
+
+    def test_the_runner_fits_a_forecast_all_cell_at_its_lambda(self) -> None:
+        """The cell's supervision is what carries lambda into the fit (D-062, A.11)."""
+        runner = ProviderStagedRunner(provider())
+        cpi_only = runner.run(cell("cpi_only"), "C-A4-N9-G30", 0, (0,))
+        forecast_all = runner.run(cell("forecast_all"), "C-A4-N9-G30", 0, (0,))
+
+        self.assertTrue(cpi_only.complete)
+        self.assertTrue(forecast_all.complete)
+        self.assertEqual(cpi_only.config_id, forecast_all.config_id)
+        # Same head, neural row, floor and seed: only the auxiliary loss differs, so
+        # identical predictions would mean the runner dropped the cell's lambda.
+        self.assertFalse(np.array_equal(cpi_only.predictions, forecast_all.predictions))
 
     def test_lambda_is_an_approved_value(self) -> None:
         inputs = provider().fold_inputs(1, 0)

@@ -45,6 +45,38 @@ class VastNotebookTests(unittest.TestCase):
         self.assertIn(f"type=bind,source={self.root / 'outputs'},target=/outputs", command)
         self.assertIn("abacus-gpu:test", command)
 
+    def _commands(self) -> list[list[str]]:
+        with mock.patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, self.image_id + "\n", "")):
+            return [MODULE.docker_command(self.root, 8888), MODULE.execute_command(self.root, "run-1")]
+
+    def test_container_gets_the_staged_commit(self) -> None:
+        mixed = "AbCdEf0123" * 4
+        release = self.root / "releases" / mixed
+        release.mkdir()
+        (release / ".abacus-source-sha").write_text(mixed, encoding="utf-8")
+        (self.root / "shared" / "current").unlink()
+        (self.root / "shared" / "current").symlink_to(release, target_is_directory=True)
+        (self.root / "provenance" / "runtime-test.json").write_text(json.dumps({
+            "source_sha": mixed, "runtime_image": "abacus-gpu:test", "runtime_image_id": self.image_id,
+        }), encoding="utf-8")
+        for command in self._commands():
+            flag = command.index(f"ABACUS_CODE_COMMIT={mixed.lower()}")
+            self.assertEqual(command[flag - 1], "--env")
+            self.assertLess(flag, command.index("abacus-gpu:test"))        # a docker option, not an argument to the image
+
+    def test_sha256_marker_forwards_no_commit(self) -> None:
+        sha = "d" * 64
+        release = self.root / "releases" / sha
+        release.mkdir()
+        (release / ".abacus-source-sha").write_text(sha, encoding="utf-8")
+        (self.root / "shared" / "current").unlink()
+        (self.root / "shared" / "current").symlink_to(release, target_is_directory=True)
+        (self.root / "provenance" / "runtime-test.json").write_text(json.dumps({
+            "source_sha": sha, "runtime_image": "abacus-gpu:test", "runtime_image_id": self.image_id,
+        }), encoding="utf-8")
+        for command in self._commands():
+            self.assertFalse(any(a.startswith("ABACUS_CODE_COMMIT=") for a in command))
+
     def test_rejects_image_provenance_mismatch(self) -> None:
         with mock.patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "sha256:wrong\n", "")):
             with self.assertRaisesRegex(MODULE.NotebookError, "does not match"):

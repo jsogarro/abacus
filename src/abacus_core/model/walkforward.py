@@ -462,8 +462,9 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu", freeze_di
     parameters really sit on the GPU, and records the peak allocation, which must be positive.
     ``wall_seconds`` starts after CUDA's context is created (``reset_peak_memory_stats`` triggers it), so
     it excludes that one-off cost but includes a worker's first-fit cuBLAS and cuDNN load; a k-sweep should read
-    the median fit time, not the mean. A fold that forecasts 2010-01 or later fits only with the ``freeze_digest`` of
-    a verified freeze (PR-3.12); ``tuning.oos.run_frozen_matrix`` passes it, and ``None`` refuses rather than skips.
+    the median fit time, not the mean. A fold that forecasts 2010-01 or later fits only when given a ``freeze_digest``; ``fit_one`` checks that one is
+    present and well formed, not that it names a verified freeze. Verification is ``tuning.oos.run_frozen_matrix``'s
+    (``require_frozen``), which passes the digest down; ``None`` refuses rather than skips.
     """
     check_device(device)
     if (spec.horizon, spec.fold_id, spec.arm) != (inputs.horizon, inputs.fold.fold_id, inputs.arm):

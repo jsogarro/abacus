@@ -26,6 +26,10 @@ whether the row is scored), ``mase_reference.csv`` (the MASE scale per scored fo
 and ``panel_manifest.json``, written last, with SHA-256 digests of the panel, its scoring mask,
 its targets and the reference. ``read_panel`` recomputes every digest from the files and, like
 ``read_fit``, refuses a panel from a freeze other than the one its caller names.
+
+The benchmark freeze, ``root/benchmarks/freeze.json``, holds every benchmark family's frozen winner per horizon
+(``FrozenConfig``). Each family adds its own entries once, the OOS reruns ``verify_freeze`` against the entries read
+back from disk, and the SHA-256 of the file is the ``freeze_digest`` of the ``benchmarks-test`` panel.
 """
 from __future__ import annotations
 
@@ -44,6 +48,7 @@ import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 
+from abacus_core.benchmarks.tuning import FrozenConfig
 from abacus_core.experiment_contracts import ExperimentRun
 from abacus_core.model.walkforward import EnsembleForecast, FitResult, RunSpec
 from abacus_core.run_manifest import config_digest, read_manifest, write_manifest
@@ -437,3 +442,86 @@ def read_panel(path: Path, *, freeze_digest: str | None) -> StoredPanel:
         if digest != manifest[key]:
             raise ValueError(f"{path}: the files do not reproduce the manifest's {key}")
     return StoredPanel(panel, reference, manifest)
+
+
+BENCHMARK_FREEZE = "benchmarks/freeze.json"
+_FROZEN_TYPES = {"family": str, "h": int, "candidate_id": str, "config_hash": str, "pooled_mse": float}
+
+
+class StoredFreeze(NamedTuple):
+    configs: dict[tuple[str, int], FrozenConfig]
+    digest: str
+
+
+def _freeze_bytes(configs: Mapping[tuple[str, int], FrozenConfig]) -> bytes:
+    records = [{name: getattr(configs[key], name) for name in _FROZEN_TYPES} for key in sorted(configs)]
+    return (json.dumps(records, sort_keys=True) + "\n").encode("utf-8")
+
+
+def read_benchmark_freeze(root: Path) -> StoredFreeze:
+    """Read ``root/benchmarks/freeze.json``, refusing a malformed or non-canonical file, with its SHA-256."""
+    path = root / BENCHMARK_FREEZE
+    contents = path.read_bytes()
+    records = json.loads(contents)
+    if not isinstance(records, list):
+        raise ValueError(f"{path}: the benchmark freeze must be a list of frozen configurations")
+    configs: dict[tuple[str, int], FrozenConfig] = {}
+    for record in records:
+        if not isinstance(record, dict) or record.keys() != _FROZEN_TYPES.keys() or any(
+                type(record[name]) is not kind for name, kind in _FROZEN_TYPES.items()):
+            raise ValueError(f"{path}: each entry needs exactly {sorted(_FROZEN_TYPES)} with their types, got {record!r}")
+        if not _SHA256.fullmatch(record["config_hash"]):
+            raise ValueError(f"{path}: config_hash must be a lowercase SHA-256 hex digest, got {record['config_hash']!r}")
+        config = FrozenConfig(**record)
+        configs[(config.family, config.h)] = config
+    if contents != _freeze_bytes(configs):                     # also refuses a repeated (family, h)
+        raise ValueError(f"{path}: the file is not in the canonical form write_benchmark_freeze writes")
+    return StoredFreeze(configs, hashlib.sha256(contents).hexdigest())
+
+
+def write_benchmark_freeze(root: Path, frozen: Sequence[FrozenConfig]) -> None:
+    """Add one family's frozen winners to ``root/benchmarks/freeze.json``; refuse a (family, h) frozen already."""
+    if not frozen:
+        raise ValueError("nothing to freeze")
+    adding = {(f.family, f.h): f for f in frozen}
+    if len(adding) != len(frozen):
+        raise ValueError("the frozen configurations: one (family, h) repeats")
+    path = root / BENCHMARK_FREEZE
+    configs = read_benchmark_freeze(root).configs if path.exists() else {}
+    if clash := sorted(adding.keys() & configs.keys()):
+        raise ValueError(f"{path} already freezes {clash}; a rerun goes to a new root")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    _write_durable(path, _freeze_bytes(configs | adding))
+    _fsync_dir(path.parent)
+
+
+def persist_benchmark_freeze(root: Path, frozen_by_h: Mapping[int, FrozenConfig]) -> dict[int, FrozenConfig]:
+    """Write one family's frozen winners under ``root`` and return them as read back, for the OOS rerun to verify."""
+    if any(config.h != h for h, config in frozen_by_h.items()):
+        raise ValueError("the frozen configurations must be keyed by their own horizon")
+    write_benchmark_freeze(root, list(frozen_by_h.values()))
+    stored = read_benchmark_freeze(root).configs
+    return {h: stored[(config.family, h)] for h, config in frozen_by_h.items()}
+
+
+def write_benchmark_panel(
+    frames: Mapping[str, pd.DataFrame], mase_denominators: pd.DataFrame, root: Path, *, period: str, code_commit: str,
+    freeze_digest: str | None,
+) -> StoredPanel:
+    """Write every benchmark's frame as one ``benchmarks-<period>`` panel and return it as read back.
+
+    A benchmark row is ``case="cpi_only"``, ``arm="arm1"`` and ``config_id`` = its ``model_id``; the MASE reference is
+    ``mase_denominators`` (``fold_id``, ``horizon_m``, ``mase_denominator``) restricted to the panel's pairs.
+    """
+    if not frames:
+        raise ValueError("no benchmark frames to write")
+    panel = pd.concat([panel_from_benchmark(frame, model_id=model_id, case="cpi_only", arm="arm1", config_id=model_id)
+                       for model_id, frame in frames.items()], ignore_index=True)
+    reference = mase_denominators.rename(columns={"horizon_m": "h", "mase_denominator": "scale"})[
+        list(MASE_REFERENCE_COLUMNS)].merge(panel[["fold_id", "h"]].drop_duplicates(), on=["fold_id", "h"])
+    path = write_panel(panel, reference, root, name=f"benchmarks-{period}", period=period, code_commit=code_commit,
+                       freeze_digest=freeze_digest)
+    stored = read_panel(path, freeze_digest=freeze_digest)
+    if set(stored.panel["model_id"]) != set(frames):
+        raise RuntimeError(f"{path} does not hold every benchmark")
+    return stored
