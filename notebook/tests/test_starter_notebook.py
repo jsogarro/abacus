@@ -46,6 +46,7 @@ READ_ONLY_CORE = (
     # Task 6a.EXE-PREGATE2's bundle cell: the bundle writer and loader, the graph
     # builder that produces all three floors, the provider's input record and the
     # floor registry. None reads a file it was not handed, and none can materialize.
+    "abacus_core.tuning.benchmarks",   # the 5.1.1 cell calls sarima_adapter, the C.5 policy
     "abacus_core.tuning.bundle", "abacus_core.tuning.graph", "abacus_core.tuning.protocol",
     "abacus_core.tuning.providers", "abacus_core.tuning.registry",
 )

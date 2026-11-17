@@ -6181,10 +6181,14 @@ else:
 
 # 5.1.1-run SARIMA benchmark (DU-009: S1-S4 tuning registry); each candidate is fit on the
 # PR-3.14-trimmed validation folds only, the winner per horizon is selected there, then a separate
-# OOS rerun fits only the frozen winner on the test folds. S4 has no fixed order: select_order_by_aicc
-# chooses one per fold by training-only AICc over the 72-order grid (Section C.5), on whichever
-# folds it is asked to fit -- never leaking test-period information into the search.
+# OOS rerun fits only the frozen winner on the test folds. On validation folds every rule goes
+# through sarima_adapter, so C.5's fit ladder and its labelled airline fallback apply to S1-S3 as
+# well as S4 (DU-009); on test folds the frozen order is fitted directly, with no fallback. S4 has
+# no fixed order, so it still searches per fold by training-only AICc over the 72-order grid,
+# never leaking test-period information into the search.
 from abacus_core.benchmarks.sarima_baseline import SARIMABenchmark, select_order_by_aicc
+from abacus_core.tuning.benchmarks import sarima_adapter
+from abacus_core.tuning.protocol import FIRST_TEST_FOLD_ID
 from abacus_core.model.artefacts import persist_benchmark_freeze
 from abacus_core.benchmarks.tuning import (
     SARIMA_ORDER_RULES, freeze_selection, select_candidate, validation_required_mask, verify_freeze,
@@ -6214,16 +6218,29 @@ T511_TEST_FOLDS = {
 
 
 def t511_fit_one(t511_candidate, t511_fold, t511_h):
-    """Fit `t511_candidate` on one (fold, horizon); S4 picks its own order by training AICc."""
-    if t511_candidate.order is None:
-        _t511_model, _t511_order, _t511_seasonal, _t511_aicc, _t511_attempts = select_order_by_aicc(
+    """Fit `t511_candidate` on one (fold, horizon) under the registered C.5 policy.
+
+    A validation fold goes through `sarima_adapter`, which runs the L-BFGS /
+    Nelder-Mead / Powell ladder and falls back to the labelled S1 airline rule --
+    DU-009's fixed numerical policy, applied to every rule, with every attempt
+    recorded.  A test fold fits the already-frozen order directly and takes no
+    fallback: substituting the airline model there would score a model other than
+    the frozen one.
+    """
+    if t511_fold.fold_id >= FIRST_TEST_FOLD_ID:
+        if t511_candidate.order is None:            # S4 has no fixed order: search it, as before
+            _t511_model, _t511_order, _t511_seasonal, _t511_aicc, _t511_attempts = select_order_by_aicc(
+                t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
+            )
+            return _t511_model
+        return SARIMABenchmark.fit(
             t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
+            order=t511_candidate.order, seasonal_order=t511_candidate.seasonal_order,
         )
-        return _t511_model
-    return SARIMABenchmark.fit(
+    return sarima_adapter(
         t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
-        order=t511_candidate.order, seasonal_order=t511_candidate.seasonal_order,
-    )
+        s_id=t511_candidate.candidate_id,
+    ).benchmark
 
 
 def t511_fit_candidate_on_folds(t511_candidate, t511_folds_by_h):
@@ -6235,7 +6252,7 @@ def t511_fit_candidate_on_folds(t511_candidate, t511_folds_by_h):
             try:
                 t511_model = t511_fit_one(t511_candidate, t511_fold, t511_h)
                 t511_predicted = t511_model.predict()
-            except ContractViolation as t511_error:
+            except (ContractViolation, ValueError, RuntimeError, np.linalg.LinAlgError) as t511_error:
                 t511_failures[(t511_fold.fold_id, t511_h)] = str(t511_error)
                 continue
             t511_forecasts_by_key[(t511_fold.fold_id, t511_h)] = t511_predicted
