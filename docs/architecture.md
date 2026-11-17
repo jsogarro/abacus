@@ -235,7 +235,9 @@ registry and plan digests, is the DU-007 row in
 is a subpackage, so nothing here can stale a `data/derived-v5` manifest
 (D-036), and every entry point refuses by name while the canonical PR #201
 fold path, as-of histories and Arm-1 representation are still notebook-owned,
-rather than running on a stand-in. Nothing in `notebook/` imports it, and its
+rather than running on a stand-in. The notebook imports only `tuning/oos.py`,
+whose `run_frozen_matrix` is the 6a.EXE test period's one door from a freeze to
+the out-of-sample fits, and its
 three tuning seeds are deliberately not its five OOS seeds.
 
 ## Tests, verification studies, and provenance history

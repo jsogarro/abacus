@@ -16,7 +16,9 @@ import torch
 from abacus_core.model.aux_labels import (
     ANNUALISED_TARGET_SCALE,
     AuxiliaryLabelError,
+    AuxLevels,
     build_auxiliary_labels,
+    first_release_levels,
 )
 
 MONTHS = pd.period_range("2000-01", periods=12, freq="M")
@@ -396,6 +398,146 @@ class CausalityTests(unittest.TestCase):
         self.assertEqual(before.endpoint_mask[2].tolist(), after.endpoint_mask[2].tolist())
         # Origin 3 has endpoint 6, so it does move: the mask is what changes, not the origin.
         self.assertFalse(bool(torch.equal(before.labels[3], after.labels[3])))
+
+
+def _events(series, rows):
+    """Event rows ``(period_start, period_end, known_at, value, version)`` for one series."""
+    frame = pd.DataFrame(rows, columns=["period_start", "period_end", "known_at", "value", "version"])
+    frame.insert(0, "series", series)
+    for key in ("period_start", "period_end", "known_at"):
+        frame[key] = pd.to_datetime(frame[key])
+    return frame
+
+
+def _monthly(series, month, known_at, value, version="v1"):
+    period = pd.Period(month, freq="M")
+    return (period.start_time.normalize(), period.end_time.normalize(), known_at, value, version)
+
+
+def _aggregate(series, snap):
+    """Stand-in for the notebook's monthly aggregation: mean of the month, latest release."""
+    if snap.empty:
+        return pd.DataFrame(columns=["ref_month", "value", "last_known_at"])
+    block = snap.assign(ref_month=snap["period_end"].dt.to_period("M"))
+    grouped = block.groupby("ref_month")
+    return pd.DataFrame(
+        {"value": grouped["value"].mean(), "last_known_at": grouped["known_at"].max()}
+    ).reset_index()
+
+
+def _identity(frame):
+    return frame
+
+
+def _build(events_by_series, months, *, nodes, first_vintages=None, represent=_identity):
+    return first_release_levels(
+        events_by_series, months, nodes=nodes, first_vintages=first_vintages or {},
+        aggregate=_aggregate, represent=represent,
+    )
+
+
+GRID = pd.period_range("2000-01", periods=6, freq="M")
+
+
+class FirstReleaseLevelsTests(unittest.TestCase):
+    def test_first_release_takes_the_earliest_disclosure(self):
+        events = _events("A", [
+            _monthly("A", "2000-01", "2000-02-15", 1.0, "v1"),
+            _monthly("A", "2000-01", "2000-03-15", 2.0, "v2"),
+        ])
+        aux = _build({"A": events}, GRID, nodes=("A",))
+        self.assertIsInstance(aux, AuxLevels)
+        self.assertEqual(float(aux.levels.loc[GRID[0], "A"]), 1.0)
+        self.assertEqual(aux.endpoint_known_at.loc[GRID[0], "A"], pd.Timestamp("2000-02-15"))
+
+    def test_endpoint_known_at_is_the_months_latest_first_print(self):
+        days = [("2000-01-03", "2000-01-04", 1.0), ("2000-01-20", "2000-01-25", 3.0)]
+        events = _events("D", [
+            (pd.Timestamp(day), pd.Timestamp(day), pd.Timestamp(known), value, "v1")
+            for day, known, value in days
+        ] + [(pd.Timestamp("2000-01-03"), pd.Timestamp("2000-01-03"), pd.Timestamp("2000-03-01"), 9.0, "v2")])
+        aux = _build({"D": events}, GRID, nodes=("D",))
+        self.assertEqual(aux.endpoint_known_at.loc[GRID[0], "D"], pd.Timestamp("2000-01-25"))
+        self.assertEqual(float(aux.levels.loc[GRID[0], "D"]), 2.0)  # mean of first prints
+
+    def test_oldest_levels_come_from_the_earliest_vintage(self):
+        events = _events("A", [
+            _monthly("A", "2000-01", "2000-03-01", 1.0, "v1"),
+            _monthly("A", "2000-02", "2000-03-01", 2.0, "v1"),
+            _monthly("A", "2000-01", "2000-04-01", 1.5, "v2"),
+            _monthly("A", "2000-03", "2000-04-01", 3.0, "v1"),
+        ])
+        aux = _build({"A": events}, GRID, nodes=("A",))
+        self.assertEqual(aux.oldest_levels["A"].iloc[:2].tolist(), [1.0, 2.0])
+        self.assertTrue(np.isnan(aux.oldest_levels.loc[GRID[2], "A"]))
+        self.assertEqual(float(aux.levels.loc[GRID[2], "A"]), 3.0)
+
+    def test_missing_oldest_cell_is_nulled_and_listed(self):
+        events = _events("A", [
+            _monthly("A", "2000-01", "2000-04-10", 1.0),
+            _monthly("A", "2000-02", "2000-04-10", 2.0),
+            _monthly("A", "2000-03", "2000-04-20", 3.0),   # first print after the first vintage
+            _monthly("A", "2000-04", "2000-05-20", 4.0),
+        ])
+        first_vintages = {"A": pd.Timestamp("2000-04-10")}
+        aux = _build({"A": events}, GRID, nodes=("A",), first_vintages=first_vintages)
+        self.assertTrue(np.isnan(aux.levels.loc[GRID[2], "A"]))
+        self.assertEqual(aux.nulled_cells, (("A", GRID[2]),))
+        self.assertEqual(float(aux.levels.loc[GRID[3], "A"]), 4.0)
+        # The labels builder accepts the result: no "not the oldest vintage" refusal.
+        build_auxiliary_labels(
+            aux.levels.assign(B=aux.levels["A"]),
+            horizon=1, target_node="A", auxiliary_nodes=("B",), label_bound="2100-01",
+            endpoint_known_at=aux.endpoint_known_at.assign(B=aux.endpoint_known_at["A"]),
+            label_known_by="2001-01-01", proxy_nodes=("A",), proxy_first_vintage=first_vintages,
+            proxy_oldest_levels=aux.oldest_levels,
+        )
+
+    def test_missing_month_is_not_forward_filled(self):
+        events = _events("A", [
+            _monthly("A", "2000-01", "2000-02-15", 1.0),
+            _monthly("A", "2000-03", "2000-04-15", 3.0),
+        ])
+        aux = _build({"A": events}, GRID, nodes=("A",))
+        self.assertTrue(np.isnan(aux.levels.loc[GRID[1], "A"]))
+        self.assertTrue(pd.isna(aux.endpoint_known_at.loc[GRID[1], "A"]))
+        self.assertTrue(np.isnan(aux.oldest_levels.loc[GRID[1], "A"]))
+
+    def test_admitted_labels_use_only_events_known_by_the_cutoff(self):
+        rng = np.random.default_rng(20251115)
+        months = pd.period_range("2000-01", periods=24, freq="M")
+        nodes = ("A", "B")
+        for _ in range(50):
+            rows = {"A": [], "B": []}
+            for series in nodes:
+                for month in months:
+                    for version in range(int(rng.integers(1, 4))):
+                        known = month.end_time.normalize() + pd.Timedelta(days=int(rng.integers(1, 40)) * 3 + version)
+                        rows[series].append(_monthly(series, month, known, float(rng.normal()) + 10, f"v{version}"))
+            events = {s: _events(s, r) for s, r in rows.items()}
+            cutoff = pd.Timestamp("2000-06-01") + pd.Timedelta(days=int(rng.integers(0, 700)))
+            full = _build(events, months, nodes=nodes)
+            kept = {s: e.loc[e["known_at"] <= cutoff] for s, e in events.items()}
+            part = _build(kept, months, nodes=nodes)
+            horizon = int(rng.choice([1, 3]))
+            args = dict(horizon=horizon, target_node="A", auxiliary_nodes=("B",), label_bound="2100-01")
+            admitted = build_auxiliary_labels(
+                full.levels, endpoint_known_at=full.endpoint_known_at, label_known_by=cutoff, **args
+            )
+            rebuilt = build_auxiliary_labels(part.levels, **args)
+            mask = admitted.fit_mask
+            torch.testing.assert_close(admitted.labels[mask], rebuilt.labels[mask], rtol=0, atol=0)
+            self.assertTrue(bool(mask.any()) or cutoff < pd.Timestamp("2000-09-01"))
+
+    def test_cpi_column_is_the_first_disclosed_target(self):
+        events = _events("CPI", [
+            _monthly("CPI", "2000-01", "2000-02-15", 100.0, "v1"),
+            _monthly("CPI", "2000-01", "2000-03-15", 101.0, "v2"),
+            _monthly("CPI", "2000-02", "2000-03-15", 102.0, "v1"),
+        ])
+        aux = _build({"CPI": events}, GRID, nodes=("CPI",), represent=np.log)
+        expected = np.log(np.array([100.0, 102.0]))
+        np.testing.assert_allclose(aux.levels["CPI"].to_numpy()[:2], expected, rtol=1e-12)
 
 
 if __name__ == "__main__":

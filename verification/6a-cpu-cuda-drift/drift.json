@@ -1,0 +1,161 @@
+{
+ "spec": {
+  "horizon": 1,
+  "fold_id": 40,
+  "arm": "arm1",
+  "case": "cpi_only",
+  "hidden": 16,
+  "registered_dropout": 0.1,
+  "registered_epochs": 20
+ },
+ "target_scale": 5.3467698097229,
+ "gpu": "NVIDIA GeForce RTX 5090",
+ "torch": "2.8.0+cu128",
+ "cuda_rerun_bit_identical": true,
+ "rows": [
+  {
+   "epochs": 1,
+   "dropout": 0.0,
+   "max_cpu_cuda_gap": 0.020227909088134766,
+   "bound": 0.00053467698097229,
+   "ratio_to_bound": 37.83201785001305,
+   "seed_spread": {
+    "cpu": 0.02362537384033203,
+    "cuda": 0.02362537384033203
+   },
+   "max_gap_of_5_seed_means": 0.020227527618408736
+  },
+  {
+   "epochs": 1,
+   "dropout": 0.1,
+   "max_cpu_cuda_gap": 0.033447265625,
+   "bound": 0.00053467698097229,
+   "ratio_to_bound": 62.55602319773969,
+   "seed_spread": {
+    "cpu": 0.01731729507446289,
+    "cuda": 0.014592647552490234
+   },
+   "max_gap_of_5_seed_means": 0.02569189071655309
+  },
+  {
+   "epochs": 2,
+   "dropout": 0.0,
+   "max_cpu_cuda_gap": 0.005675792694091797,
+   "bound": 0.00053467698097229,
+   "ratio_to_bound": 10.615367588428027,
+   "seed_spread": {
+    "cpu": 0.00974893569946289,
+    "cuda": 0.009426116943359375
+   },
+   "max_gap_of_5_seed_means": 0.003948402404784446
+  },
+  {
+   "epochs": 2,
+   "dropout": 0.1,
+   "max_cpu_cuda_gap": 0.014446258544921875,
+   "bound": 0.00053467698097229,
+   "ratio_to_bound": 27.018665585063893,
+   "seed_spread": {
+    "cpu": 0.0150299072265625,
+    "cuda": 0.030238628387451172
+   },
+   "max_gap_of_5_seed_means": 0.0030616760253909803
+  },
+  {
+   "epochs": 5,
+   "dropout": 0.0,
+   "max_cpu_cuda_gap": 0.015876293182373047,
+   "bound": 0.00053467698097229,
+   "ratio_to_bound": 29.693242363833587,
+   "seed_spread": {
+    "cpu": 0.02974700927734375,
+    "cuda": 0.042331695556640625
+   },
+   "max_gap_of_5_seed_means": 0.007453155517578303
+  },
+  {
+   "epochs": 5,
+   "dropout": 0.1,
+   "max_cpu_cuda_gap": 0.03163433074951172,
+   "bound": 0.00053467698097229,
+   "ratio_to_bound": 59.16531265659852,
+   "seed_spread": {
+    "cpu": 0.016211509704589844,
+    "cuda": 0.03237724304199219
+   },
+   "max_gap_of_5_seed_means": 0.015358734130860086
+  },
+  {
+   "epochs": 10,
+   "dropout": 0.0,
+   "max_cpu_cuda_gap": 0.02724933624267578,
+   "bound": 0.00053467698097229,
+   "ratio_to_bound": 50.964109569714196,
+   "seed_spread": {
+    "cpu": 0.2144460678100586,
+    "cuda": 0.19345855712890625
+   },
+   "max_gap_of_5_seed_means": 0.011046600341797053
+  },
+  {
+   "epochs": 10,
+   "dropout": 0.1,
+   "max_cpu_cuda_gap": 0.07869672775268555,
+   "bound": 0.00053467698097229,
+   "ratio_to_bound": 147.18555418185107,
+   "seed_spread": {
+    "cpu": 0.13106060028076172,
+    "cuda": 0.10927772521972656
+   },
+   "max_gap_of_5_seed_means": 0.025293350219726562
+  },
+  {
+   "epochs": 20,
+   "dropout": 0.0,
+   "max_cpu_cuda_gap": 0.6831979751586914,
+   "bound": 0.00053467698097229,
+   "ratio_to_bound": 1277.7770494557697,
+   "seed_spread": {
+    "cpu": 3.222219467163086,
+    "cuda": 3.152468681335449
+   },
+   "max_gap_of_5_seed_means": 0.19589195251464808
+  },
+  {
+   "epochs": 20,
+   "dropout": 0.1,
+   "max_cpu_cuda_gap": 0.5527067184448242,
+   "bound": 0.00053467698097229,
+   "ratio_to_bound": 1033.7208036144511,
+   "seed_spread": {
+    "cpu": 1.1984796524047852,
+    "cuda": 0.91387939453125
+   },
+   "max_gap_of_5_seed_means": 0.07425575256347727
+  },
+  {
+   "epochs": 40,
+   "dropout": 0.0,
+   "max_cpu_cuda_gap": 1.6441402435302734,
+   "bound": 0.00053467698097229,
+   "ratio_to_bound": 3075.015948022423,
+   "seed_spread": {
+    "cpu": 3.7141544818878174,
+    "cuda": 5.008865833282471
+   },
+   "max_gap_of_5_seed_means": 0.2743255615234377
+  },
+  {
+   "epochs": 40,
+   "dropout": 0.1,
+   "max_cpu_cuda_gap": 5.037120580673218,
+   "bound": 0.00053467698097229,
+   "ratio_to_bound": 9420.866728755374,
+   "seed_spread": {
+    "cpu": 3.853550910949707,
+    "cuda": 6.557204723358154
+   },
+   "max_gap_of_5_seed_means": 1.258556413650513
+  }
+ ]
+}

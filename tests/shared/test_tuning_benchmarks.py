@@ -11,7 +11,8 @@ Three claims have to be checkable without running a validation period:
    unstable order is *excluded* from the IC ranking rather than patched, exact
    ties resolve by the preassigned lexicographic tuple, and a fallback is
    labelled while a failed fallback stays a failure;
-3. the bridge is honest — no estimator exists upstream (PR #193), so the seam
+3. the bridge is honest — no estimator matching this seam's shape is wired in
+   (bridge_baseline.bridge_benchmark is batched differently), so the seam
    raises and fabricates nothing.
 
 The full 72-order family is verified as data (``S4_SEARCH.orders()``) and the
@@ -36,6 +37,7 @@ import pandas as pd
 
 from abacus_core.benchmarks.features import build_pool_feature_table
 from abacus_core.benchmarks.sarima_baseline import DEFAULT_ORDER, DEFAULT_SEASONAL_ORDER
+from abacus_core.benchmarks.sarima_baseline import select_order_by_aicc
 from abacus_core.experiment_contracts import ContractViolation, Forecast
 from abacus_core.timing import FoldWindow, TimingPolicy, build_monthly_folds
 from abacus_core.tuning import benchmarks
@@ -389,6 +391,30 @@ class NumericalPolicyTests(BenchmarkTestCase):
         self.assertIn("airline failure is a failure", str(raised.exception))
 
 
+class SarimaS4CrossImplementationTests(BenchmarkTestCase):
+    """C2 (HTM3 review of PR #217): S4 is implemented twice -- this module's own
+    ``sarima_order_selection`` (the 6a.EXE path, warm-starting each ladder rung from the
+    previous rung's fitted parameters) and ``benchmarks.sarima_baseline.select_order_by_aicc``
+    (the 6a.2.4 notebook path, each rung starting from statsmodels' own default). Nothing
+    asserted they picked the same winner; this at least proves they do on a well-behaved
+    synthetic series, so a future change that makes them disagree here is caught. It does not
+    prove general equivalence -- the warm-start difference can still matter on harder data.
+    """
+
+    def test_both_implementations_pick_the_same_s4_winner(self) -> None:
+        # SMALL_SPACE, not the full 72-order grid: a handful of well-separated orders is
+        # robust to the warm-start-vs-cold-start difference this class's own docstring
+        # names; the full grid has orders close enough in AICc that the two ladders'
+        # different optimizer trajectories can land on different local optima.
+        selection, _ = sarima_order_selection(
+            self.fold, HORIZON, self.level, self.known_at, rule_id="S4", space=SMALL_SPACE
+        )
+        _, order, seasonal_order, _, _ = select_order_by_aicc(
+            self.fold, HORIZON, self.level, self.known_at, seed=0, candidate_orders=SMALL_SPACE.orders(),
+        )
+        self.assertEqual((selection.order, selection.seasonal_order), (order, seasonal_order))
+
+
 class SarimaAdapterTests(BenchmarkTestCase):
     def test_the_adapter_returns_the_canonical_benchmark_for_the_rule(self) -> None:
         result = sarima_adapter(self.fold, HORIZON, self.level, self.known_at, 0, "S1")
@@ -558,12 +584,12 @@ class FakeBridgeEstimator:
 
 
 class BridgeReadinessTests(BenchmarkTestCase):
-    def test_the_adapter_raises_and_names_the_missing_upstream_pr(self) -> None:
+    def test_the_adapter_raises_and_names_the_shape_mismatch(self) -> None:
         for profile in BRIDGE_PROFILES:
             with self.subTest(profile=profile.candidate_id):
                 with self.assertRaises(BridgeUnavailable) as raised:
                     bridge_adapter(self.fold, HORIZON, profile.candidate_id)
-                self.assertIn("PR #193", str(raised.exception))
+                self.assertIn("bridge_baseline", str(raised.exception))
                 self.assertIn(profile.candidate_id, str(raised.exception))
 
     def test_the_error_is_a_readiness_error_not_a_silent_default(self) -> None:
@@ -575,7 +601,7 @@ class BridgeReadinessTests(BenchmarkTestCase):
         blocked = bridge_readiness()
         self.assertEqual(blocked.state, "blocked")
         self.assertEqual(blocked.reasons, (BRIDGE_BLOCKER,))
-        self.assertIn("PR #193", BRIDGE_BLOCKER)
+        self.assertIn("bridge_baseline", BRIDGE_BLOCKER)
         self.assertEqual(bridge_readiness(FakeBridgeEstimator()).state, "ready")
 
     def test_an_injected_estimator_is_used_and_its_profile_is_the_registry_row(self) -> None:
