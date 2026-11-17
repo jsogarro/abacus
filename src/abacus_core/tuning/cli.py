@@ -134,7 +134,7 @@ def _run_registry_command() -> int:
     return 0
 
 
-def _expected_context(expect_path: str | None) -> ExpectedContext:
+def expected_context(expect_path: str | None) -> ExpectedContext:
     """Build the verification context from the approved sources and an optional file.
 
     The policy, registry digest and plan always come from the approved modules —
@@ -200,7 +200,7 @@ def _run_check_freeze_command(path: str, expect_path: str | None, require_real: 
         print(f"FAIL: {error}")
         return 1
     try:
-        expected = _expected_context(expect_path)
+        expected = expected_context(expect_path)
     except (FreezeViolation, OSError) as error:
         print(f"FAIL: the expected context is unusable: {error}")
         return 1

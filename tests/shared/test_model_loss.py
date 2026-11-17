@@ -172,6 +172,28 @@ class LossTests(unittest.TestCase):
             masked_mse(pred[:, :1], y[:, :1], mask[:, :1])[0] / 9.0,
         )
 
+    def test_cpi_term_is_the_narrow_reduction_whatever_the_auxiliary_width(self):
+        # float32 .sum(0) over a wide matrix may round differently, by platform; the CPI term must be the
+        # explicitly computed one-column reduction in both lambda paths, value and gradient.
+        g = torch.Generator().manual_seed(0)
+        y = torch.randn(24, 4, generator=g)
+        pred = torch.randn(24, 4, generator=g)
+        mask = torch.ones(24, 4, dtype=torch.bool)
+        scale = TargetScale(torch.zeros(4), torch.ones(4))
+        off = mask.clone()
+        off[:, 1:] = False
+        narrow = pred[:, :1].clone().requires_grad_(True)
+        expected = masked_mse(narrow, y[:, :1], mask[:, :1])[0]
+        expected.backward()
+        for lam, m in [(0.0, mask), (0.2, off)]:
+            with self.subTest(lam=lam):
+                p = pred.clone().requires_grad_(True)
+                loss = supervised_loss(p, y, m, scale, lam=lam, n_aux=3)
+                loss.backward()
+                self.assertTrue(torch.equal(loss.detach().view(torch.int32), expected.detach().view(torch.int32)))
+                self.assertTrue(torch.equal(p.grad[:, :1].view(torch.int32), narrow.grad.view(torch.int32)))
+                self.assertTrue(bool((p.grad[:, 1:] == 0).all()))
+
     def test_rejects_bad_lambda_shapes_and_n_aux(self):
         pred, y, mask = batch()
         for lam in [-0.1, math.nan, math.inf]:

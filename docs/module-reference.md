@@ -2223,7 +2223,9 @@ feature tensor the encoder reads.
   and `PERTURBATION_SCALES` (1, 10, 1000) at every step, runs each forward
   pass on a fresh copy of the module, and compares bits, not values. It is a
   test, not a proof (D-045). It has no side effects on the caller's module or
-  random stream. The standing CI check and the real-data dry run (Task
+  random stream; it saves and restores the CUDA generators only once CUDA is
+  initialised, so calling it never initialises CUDA in a process that must stay
+  fork-safe (D-080). The standing CI check and the real-data dry run (Task
   4.2.3) call this same function.
 - `class CausalityViolation(AssertionError)`.
 - `assert_publication_lags(history, origin, lags, exceptions) ->
@@ -2403,30 +2405,48 @@ neither.
 The out-of-sample run matrix: one `RunSpec` per (case, arm, horizon, fold,
 seed). The module enumerates and counts; it fits nothing, reads no file,
 creates no tensors and selects no device, so enumeration is identical on any
-machine. It imports `tcn`, `training`, `seeding`, `timing` and `pandas`.
+machine. It imports `tcn`, `training`, `ar_skip`, `seeding`, `timing` and
+`pandas`, and reads tuning's approved values from `fold_fit`.
 
 - `CASES = ("cpi_only", "forecast_all")`, `ARMS = ("arm1", ..., "arm5")` and
   `LAMBDA = 0.2`: `cpi_only` is λ = 0 and `forecast_all` is λ > 0 (PR-12.1),
   run on the same folds, graphs and seeds so the H2 contrast is paired.
   `LAMBDA` is the starting value for the forecast-all case (PR-11.1).
+- `DF_FLOORS = (15, 20, 30)` (sorted from `fold_fit.APPROVED_DF_FLOORS`) and
+  `DF_FLOOR = 30`: the residual-df floors a graph may be screened at (spec
+  A.3), and the one the published graph used (3.1.2's `MIN_DF_RESID`).
+- `APPROVED_WIDTHS`, `APPROVED_EPOCHS`, `APPROVED_LEARNING_RATES`,
+  `APPROVED_DROPOUTS`, `APPROVED_LAMBDAS` and `APPROVED_HEADS`: `fold_fit`'s
+  sets (spec A.7.1, A.10, A.11.1), re-exported, not copied.
+- `VALIDATION_SEEDS = (0, 1, 2)`: the seeds validation fits (DU-007); the
+  out-of-sample matrix fits all of `seeding.SEEDS`.
 - `RunSpec`: a frozen, keyword-only, ordered dataclass with `horizon`,
   `fold_id`, `arm`, `case`, `seed`, `lam` and the defaulted `lr`, `hidden`,
-  `dropout`, `epochs` (from `training` and `tcn`). Instances order by horizon,
+  `dropout`, `epochs` (from `training` and `tcn`), then the AR head
+  `short_lag_count`, `volatility_window` (from `ar_skip`, DU-005) and
+  `df_floor` (`DF_FLOOR`). Instances order by horizon,
   fold, then arm, so each (horizon, fold, arm) input is built once per pass.
   Construction raises `ValueError` for an unknown case or arm, a horizon off
   the 1, 3, 6, 12 ladder, a `fold_id` that is not a non-negative int, a seed
-  outside `0..2**32-1`, a non-positive `hidden` or `epochs`, a `lr` that is not
-  finite and positive, a `dropout` outside `[0, 1)`, or a `lam` that breaks the
-  case rule (`cpi_only` needs exactly 0, `forecast_all` a finite value above 0).
-  `hyperparameters` returns `{"lr", "hidden", "dropout", "lam", "epochs"}`.
+  outside `0..2**32-1`, a `hidden`, `epochs`, `lr`, `dropout` or `lam` outside
+  tuning's approved sets, so a spec is always one tuning could select, a `lam`
+  that breaks the case rule (`cpi_only` needs exactly 0, `forecast_all` a
+  value above 0), an `lr`, `dropout` or `lam` that is not a float, a
+  `(short_lag_count, volatility_window)` pair outside `APPROVED_HEADS`,
+  a short-lag count or volatility window outside `ar_skip`'s DU-005 bounds, or
+  a `df_floor` not in `DF_FLOORS`. `hyperparameters` returns `{"lr", "hidden",
+  "dropout", "lam", "epochs", "short_lag_count", "volatility_window", "df_floor"}`.
 - `enumerate_runs(*, horizons, fold_ids, arms=("arm1",), seeds=SEEDS,
-  cases=CASES, lam=LAMBDA, lr=..., hidden=..., dropout=..., epochs=...) ->
+  cases=CASES, lam=LAMBDA, lr=..., hidden=..., dropout=..., epochs=...,
+  short_lag_count=..., volatility_window=..., df_floor=DF_FLOOR) ->
   tuple[RunSpec, ...]`: the sorted product of cases, arms, horizons, folds and
   seeds. `cpi_only` always carries λ = 0. It raises `ValueError` if the
   product holds a duplicate fit, for example a repeated fold id.
 - `budget_hours(n_fits, seconds_per_fit) -> float`: `n_fits * seconds_per_fit
   / 3600`, the arithmetic of PR-18.2's ledger. It is a conversion of a
   caller-supplied rate; the module holds no measured per-fit time.
+- `forecasts_test_period(fold) -> bool`: true when the fold's last forecast month is on or after 2010-01
+  (PR-3.9), so a fold that straddles the boundary counts as test. `fit_one` uses it.
 - `test_fold_ids(folds) -> tuple[int, ...]`: the original `fold_id`s of the
   `FoldWindow`s whose whole forecast block lies in 2010-01 to 2025-12 (PR-3.9).
   Blocks that end before 2010-01 are skipped. It raises `ValueError` for a
@@ -2639,6 +2659,454 @@ AR head's own `c12` column has. Core, Food and Energy are `CPILFENS`,
   it read DU-001's oldest-vintage proxy; Food is contemporaneous throughout.
   The proxy and the early exclusions both end inside the development sample.
 
+### model/device.py — Task 6a.2.1 (GPU port), Task 8
+
+The one device path `walkforward.fit_one` and `fold_fit.fit_one_fold` share
+(D-080). It sits below both: `walkforward` imports `fold_fit` through
+`run_specs`, so `fold_fit` cannot import `walkforward`. Everything here is
+re-exported from `walkforward`, which keeps the notebook's imports unchanged;
+`cuda_preflight` stays in `walkforward`, because it spawns workers with that
+module's `_map_spawned`.
+
+- `DEVICES`, `CUBLAS_CONFIGS`, `check_device`, `require_cuda_ready`,
+  `device_class`, `cuda_determinism`: as described under `model/walkforward.py`.
+- `start_fit(device) -> torch.device`: checks the device; for `"cuda"` it calls
+  `require_cuda_ready` and `torch.cuda.reset_peak_memory_stats()`.
+- `require_on_gpu(device, modules) -> None`: for `"cuda"`, raises
+  `RuntimeError` ("not on the GPU") if any parameter is off the GPU. Called
+  right after the move, so a stuck module fails with this message and not with
+  a device-mismatch error from the first forward pass.
+- `finish_fit(device, modules) -> int`: 0 for `"cpu"`; for `"cuda"` it calls
+  `require_on_gpu`, synchronizes, and returns `max_memory_allocated()`, which
+  must be positive.
+
+### model/walkforward.py — Tasks 6a.0.1, 6a.2.1, 6a.2.2, 6a.2.6
+
+The run matrix, the out-of-sample fit loop, the λ contrast and seed
+ensembling. One fit per (case, arm, horizon, fold, seed). The 2.2.2 harness in
+`tests/shared/_walkforward.py` drives mocks per origin; this module fits the
+real model per fold. Bit-identical refits (PR-19.6) also need
+`torch.use_deterministic_algorithms(True)` and one thread, which the caller
+sets, because they are process state; `fit_one` raises `RuntimeError` when
+either is missing or when determinism is set to `warn_only`.
+
+- `CASES = ("cpi_only", "forecast_all")`, `ARMS = ("arm1", …, "arm5")`,
+  `LAMBDA = 0.2` (PR-11.1's starting λ), `ZERO_GRAPH_ARM = "arm5"`,
+  `MODEL_ID = "stgnn"`, `DEVICES = ("cpu", "cuda")`,
+  `CUBLAS_CONFIGS = (":4096:8", ":16:8")`.
+- `check_device(device) -> None`: raises `ValueError` unless `device` is
+  `"cpu"` or `"cuda"` (so `"cuda:0"` and `"CUDA"` are refused).
+- `require_cuda_ready() -> None`: raises `RuntimeError` unless CUDA is
+  available, `CUBLAS_WORKSPACE_CONFIG` is one of `CUBLAS_CONFIGS`, TF32 is off
+  for matmul and cuDNN, and `cudnn.benchmark` is off (D-080).
+- `cuda_determinism(device)`: a context manager. For `"cuda"` it sets
+  `CUBLAS_WORKSPACE_CONFIG=:4096:8` and `PYTORCH_NVML_BASED_CUDA_CHECK=1`, turns
+  TF32 and `cudnn.benchmark` off and `cudnn.deterministic` on, calls
+  `require_cuda_ready`, and puts every setting back on exit (the float32
+  matmul precision is saved and restored as such, because `allow_tf32` would
+  round `"medium"` up to `"high"`); for `"cpu"` it does
+  nothing. Use it before starting workers: spawned workers inherit its
+  environment and copy its flags.
+- `cuda_preflight(device) -> None`: for `"cuda"`, runs one real kernel
+  (`torch.ones(2, device="cuda").sum()`) in two spawned workers (the
+  top-level `_cuda_probe`, D-083), before any other stage, and raises `RuntimeError` naming the
+  worker failure or a wrong sum (a worker that could not start, a `WorkerSetupError`, is
+  reported as a failed start, not as a failed kernel); a no-op for `"cpu"`. `is_initialized` sees
+  only torch's own lazy init and `require_cuda_ready` shows only that NVML
+  counts a GPU, so neither shows that a worker can run a kernel.
+- `device_class(device) -> dict[str, str | None]`: what a fit ran on, recorded
+  with every fit and never hashed. CPU gives `device` and `torch`; CUDA adds
+  `gpu_name`, `cuda` (`torch.version.cuda`) and `driver` (NVML through
+  `pynvml` when importable, else `nvidia-smi`, else `None`). A CUDA class initialises CUDA in the
+  calling process, so `fit_one` takes it in its own worker.
+- `device_timing(results, device, *, wall_seconds) -> dict`: the device fields
+  of a timing record. It raises `RuntimeError` unless every result ran on
+  `device` in one device class and, for `"cuda"`, recorded positive
+  `peak_device_bytes` (an empty CUDA run is refused). It returns `device`,
+  `device_class` and `gpu_hours`: `wall_seconds / 3600` for CUDA, 0 for CPU.
+  `wall_seconds` is the run's own wall clock for the fit stage, which is the
+  rented-GPU basis for PR-18.2 and PR-18.4; summing the fits' `wall_seconds`
+  would count k workers sharing a GPU k times. CUDA adds
+  `peak_device_mib_max`. It reads the class from the fits, so the parent never
+  initialises CUDA.
+- `RunSpec(*, horizon, fold_id, arm, case, seed, lam, lr=LEARNING_RATE,
+  hidden=HIDDEN_WIDTH, dropout=DROPOUT, epochs=EPOCHS, short_lag_count=N_SHORT_LAGS,
+  volatility_window=SD_WINDOW, df_floor=DF_FLOOR)`: one fit, frozen and
+  ordered by horizon, fold, then arm, so each (horizon, fold, arm) input is
+  built once per pass. It raises `ValueError` unless `cpi_only` carries
+  λ = 0 and `forecast_all` a finite λ > 0 (PR-12.1), the arm is one of
+  `ARMS`, the horizon is on the ladder, the fold id and seed are
+  non-negative ints, the width, epochs, lr, dropout and λ are in tuning's
+  approved sets (`fold_fit.APPROVED_*`, the three rates as floats), the AR
+  head is an approved pair within
+  DU-005's bounds and the floor is one of `DF_FLOORS`. `hyperparameters`
+  returns `{lr, hidden, dropout, lam, epochs, short_lag_count,
+  volatility_window, df_floor}`.
+- `enumerate_runs(*, horizons, fold_ids, arms=("arm1",), seeds=SEEDS,
+  cases=CASES, lam=LAMBDA, lr, hidden, dropout, epochs, short_lag_count,
+  volatility_window, df_floor) -> tuple[RunSpec,
+  ...]`:
+  every combination, sorted and unique, both cases on the same (arm, h, fold,
+  seed), so the H2 contrast is paired by construction.
+- `budget_hours(n_fits, seconds_per_fit) -> float`: PR-18.2's ledger.
+- `FoldInputs(fold, horizon, arm, node_ids, train, test, target_nodes,
+  scale, edge_index, edge_type, make_head=None, head_train=None,
+  head_test=None, test_exclusions=(), head_report=None, df_floor=DF_FLOOR)`: what one (horizon,
+  fold, arm) fit reads. `train` and `test` are full-batch `Sample`s with
+  labels `[B, K]`, CPI first. `test_exclusions` are the `SpreadExclusion`s
+  for test origins that are declared and not forecast; `head_report` is the
+  joint OLS fit's `JointFitReport` (D-058), `None` when no joint head was
+  fitted. `df_floor` is the caller's statement of the residual-df floor the
+  graph was screened at; it must be one of `DF_FLOORS` and is part of
+  `inputs_digest`, but nothing checks the edges against it.
+  It raises `ValueError` when a training sample is not at one of the
+  fold's training positions or its label reaches past
+  `last_label_eligible_origin` into the purge gap (PR-3.4), when the test
+  samples and exclusions do not partition the fold's test block, or when the
+  head factory and its features are not given together. `make_head` is a
+  factory, so a head trained in one fit never starts the next; it maps a row
+  of head features to the centred CPI term (D-061).
+- `build_fold_inputs(fold, horizon, panels, targets, target_nodes,
+  edge_index, edge_type, *, arm="arm1", make_head=None, head_features=None,
+  train_positions=None, test_positions=None, test_exclusions=(), scale=None)
+  -> FoldInputs`: by default every label-eligible training origin and every
+  test origin, each from its own as-of panel (D-044), with the lookback set
+  by the horizon's receptive field. `train_positions` selects a nonempty,
+  ordered subset of the training origins; `test_positions` and
+  `test_exclusions` must partition the fold's test block, and an exclusion
+  may not name an origin whose CPI label is finite. The target scale is
+  fitted on the training labels D-052's mask admits; a `scale` passed in
+  must equal it and is never an override.
+- `build_joint_fold_inputs(fold, horizon, panels, targets, target_nodes,
+  edge_index, edge_type, *, design, test_rows, arm="arm1", df_floor=DF_FLOOR) -> FoldInputs`:
+  fold inputs on a `JointDesign`'s rows, forecasting `test_rows.positions`
+  and recording `test_rows.exclusions`. One `fit_fold_heads` call on D-052's
+  mask supplies the target scale and both heads; `make_head` deep-copies the
+  fitted template, so no fit starts from another's trained weights, and
+  `head_report` carries the fit's rank record (rank deficiency is reported,
+  not refused). It raises `ValueError` when the design was built for another
+  horizon, when the test rows lack the design's columns, or when they do not
+  have one row per forecast position. It cannot detect test rows built for
+  another horizon or lag of the same width, or shuffled rows.
+- `build_joint_fold_inputs_from_histories(fold, horizon, panels,
+  target_frames, target_nodes, edge_index, edge_type, *, cpi_histories,
+  component_histories, lag_months, arm="arm1", n_short_lags=N_SHORT_LAGS,
+  sd_window=SD_WINDOW, df_floor=DF_FLOOR, auxiliary=None) -> FoldInputs`: builds the AR
+  design, the joint design and the test rows from one `horizon` and
+  `lag_months`, with labels and publication dates from
+  `target_frames[horizon]` (`target_value`, `target_known_at`), then calls
+  `build_joint_fold_inputs`. `n_short_lags` and `sd_window` set the AR head's
+  columns and `df_floor` is recorded on the inputs. A horizon with no target frame raises.
+  `auxiliary` is an `AuxiliaryLabels` table: column 0 of the targets stays the
+  CPI from `target_frames[horizon]` (so an all-masked table fits bit-identically
+  to none, D-062) and columns 1.. are `auxiliary.labels[:, 1:]`, NaN cells
+  unscored. It raises `ValueError` when the table is for another horizon, has
+  another row count, names a different node set or order than the panel nodes at
+  `target_nodes`, or disagrees with the CPI target in column 0 where both are
+  finite (a table shifted by a month).
+- `inputs_digest(inputs, *, initial_head_state=None) -> str`: SHA-256 over
+  everything a fit reads from its inputs: the samples, target scale, graph,
+  target nodes, node order, head features, the test exclusions, the df floor, whether a
+  head is set and the head's initial state dict. Inputs with a head factory
+  require `initial_head_state`; inputs without one refuse it. Hashing never
+  calls the factory.
+- `build_model(spec, inputs) -> STGNN`: a fresh encoder, R-GAT, decoder and
+  ST-GNN at the spec's width and dropout; `zero_graph` under Arm 5.
+- `FitResult`: the spec, one `Forecast` per test origin (`model_id
+  "stgnn"`), the per-epoch training losses, `h0`, `attention` and
+  `embeddings` at the origin step (D-061; `()` under Arm 5), the graph's
+  `edge_index` and `edge_type`, `node_ids`, the `inputs_digest`, the
+  `SeedRecord`, the wall time, `device` (default `"cpu"`) and
+  `peak_device_bytes` (default 0; the CUDA peak allocation of a `cuda` fit),
+  `device_class` (what the fit ran on, from `device_class`; `None` only on a
+  hand-built result, which `write_fit` refuses),
+  the `test_exclusions` (declared test origins
+  with no forecast) and the `head_report` copied from the inputs (not part of
+  the digest).
+- `fit_one(spec, inputs, *, device="cpu", freeze_digest=None) -> FitResult`: seeds Python,
+  NumPy and torch with the spec's seed, builds a fresh model and head on the
+  CPU, moves them and per-fit copies of the samples, graph, head features and
+  target scale to `device` (`inputs` stay on the CPU), trains
+  with `make_optimizer` and `fit_fixed_epochs` on the masked loss at the
+  spec's λ, then forecasts the test origins in eval mode. It takes no
+  validation data (PR-3.8), trains for `spec.epochs`, and raises
+  `ValueError` when the spec's horizon, fold, arm or `df_floor` differs from
+  the inputs', when the `ArHead` found anywhere inside the inputs' head (alone,
+  in a joint head, or in any wrapper) was built for another horizon or has a
+  short-lag count or volatility window other than the spec's, when the head holds more than one `ArHead`, when the
+  spec asks for a non-default head and the inputs' head holds none, or when `device` is not in `DEVICES`. It also raises `ValueError` when the fold
+  forecasts 2010-01 or later and `freeze_digest` is not a lowercase SHA-256 hex digest (`None`
+  included): a test-period fit needs a verified freeze (PR-3.12, D-087), and
+  `tuning.oos.run_frozen_matrix` passes the record's digest. `h0`, attention and embeddings come
+  back as CPU copies. A `cuda` fit first calls `require_cuda_ready`, checks
+  that the model and head parameters are on the GPU, synchronises before it
+  stops the clock and raises `RuntimeError` unless the peak allocation
+  (`max_memory_allocated`) is positive (D-080).
+- `run_matrix(specs, inputs_for, *, on_result=None, workers=1, device="cpu",
+  freeze_digest=None, group_timeout=GROUP_TIMEOUT_SECONDS) ->
+  tuple[FitResult, ...]`: fits every spec in order, calling
+  `inputs_for((horizon, fold_id, arm))` once per consecutive run of that key
+  and `on_result` after each fit. Each such group is fitted on one inputs
+  object, so both cases of an H2 pair read the same inputs. `workers > 1`
+  fits the groups in worker processes; the results are bit-identical to
+  `workers=1` and arrive in spec order. `device` and `freeze_digest` go to every `fit_one`. On
+  the CPU the workers are forked through `map_forked` and `inputs_for` runs in
+  them. On CUDA they are spawned (D-083): `inputs_for` stays in the parent
+  (so it may be a closure), which builds each group's `FoldInputs` as the
+  workers take them, with at most `2 * workers` groups in flight, sends them
+  to the top-level `_fit_group_spawned` as plain pickle bytes, and prints
+  `run_matrix inputs_for groups=G seconds=S`, its total time in `inputs_for`.
+  Each spawned worker starts by setting the parent's deterministic-algorithms
+  (and `warn_only`), thread count, float32 matmul precision, TF32 and cuDNN
+  flags, and raises `RuntimeError` if any of them, or `CUBLAS_WORKSPACE_CONFIG`,
+  `PYTORCH_NVML_BASED_CUDA_CHECK` or `PYTHONHASHSEED` (`SPAWN_ENV`), differs
+  from the parent's. The spawn path raises `RuntimeError` before starting any
+  worker when `__main__` is a script spawn would re-run in every worker
+  (`python file.py`, as `verify-local.sh` runs the export); a kernel,
+  `python -c` and `python -m pkg` (a package's `__main__`) are accepted; `python -m some_module`
+  is refused like a script. A spawned group that runs over `group_timeout` seconds
+  (`GROUP_TIMEOUT_SECONDS`, 3600: a group is about 10 s on a GPU and 80 s on a CPU) stops the
+  run with a `RuntimeError` naming the horizon, fold and arm, as does a dead pool. An error, a
+  failing `on_result` or `inputs_for`, or closing the iterator cancels the queued groups and
+  terminates the workers; a worker also exits when its parent dies. A worker's exception
+  re-raises as itself, or as a `WorkerError` with its type name, message and traceback when it
+  cannot round-trip through pickle. A `_start_method="spawn"` keyword takes the spawn path on
+  the CPU, for tests.
+- `WorkerError(RuntimeError)`: a worker's exception that could not be re-raised as itself.
+  `WorkerSetupError(RuntimeError)`: a spawned worker whose settings differ from the parent's.
+- `map_forked(fn, items, workers, *, device="cpu") -> Iterator`: `fn(item)` for every item,
+  in order; with `workers > 1` in a fork-context process pool, so `fn` may be
+  a closure and reaches the workers by inheritance rather than by pickling,
+  and the notebook export is not re-run in each worker. Items and results are
+  pickled as plain bytes, never through `/dev/shm` (64 MB under Docker by
+  default). Workers inherit the caller's torch settings except the thread count, which is 1 (a
+  child that inherited a started OpenMP team would hang in its first threaded op). Exceptions
+  arrive as in `run_matrix`; an error or closing the iterator terminates the workers. It freezes the
+  garbage collector while the pool runs so the workers do not copy every
+  inherited object, and raises `ValueError` unless `workers` is a positive
+  integer and `device` is in `DEVICES`. With `device="cuda"` and `workers > 1`
+  it raises `RuntimeError` before forking: once the parent has run any CPU
+  backward, the autograd engine has queried CUDA, a forked child cannot
+  initialise it, and torch does not report it (D-083).
+- `EnsembleForecast` and `ensemble(results, *, seeds=SEEDS) ->
+  tuple[EnsembleForecast, ...]`: the mean of the seeds' forecasts at each (case, arm, horizon, fold,
+  origin), with the per-seed values, their population SD (`ddof = 0`) and
+  their range (PR-15.4). It raises `ValueError`, naming the seed, when a group
+  lacks one of `seeds`, holds a seed outside them, or holds a seed twice, and
+  when `seeds` itself repeats one (PR-15.6). It also raises when a group's seeds
+  were fit with different `hyperparameters`, so a tuned head or floor is never
+  averaged with another configuration. It returns
+  forecasts, not errors; scoring is 6b's.
+
+### model/graph_parallel.py — Tasks 3.1.2, 3.4.1 (D-082)
+
+The Arm 1 Granger graphs are built in forked worker processes. This module is the
+machinery; the notebook's cells 3.1.2, 3.4.1 and `inv911-run` call it, and
+`EDGES_DIGEST` is asserted unchanged. Every regression, every fixed-b reference
+and every BH pass still runs whole in one process; the fan-out only changes which
+process does it and in what order the results arrive (always input order).
+`EdgeSet` cannot be pickled, so workers return tables, frames and plain data and
+the parent builds every `EdgeSet`. It lives under `model/` because that keeps the
+`data/derived-v5` manifests valid (`code_digest` globs top-level `*.py` only), the
+mypy and docs gates cover it, and the notebook's import guard admits it by name.
+
+- `usable_cpus(cgroup_dir="/sys/fs/cgroup") -> int`: the affinity mask (else
+  `os.cpu_count()`), lowered to a cgroup `cpu.max` quota when that is smaller.
+- `graph_workers(environ=None, meminfo="/proc/meminfo", cgroup_dir=...) -> int`:
+  `ABACUS_GRAPH_WORKERS` (a positive integer, else `ValueError`), default
+  `max(1, usable_cpus() - 1)`, then capped by memory: the smaller of `MemAvailable`
+  and the container's remaining `memory.max - memory.current`, minus `HEADROOM_BYTES`
+  (4 GiB), over `GRAPH_TASK_PEAK_BYTES` (private growth of one worker, not RSS). A
+  cap is printed (`graph_workers capped N->M by RAM`), never silent; the result is
+  never below 1. An unreadable `/proc/meminfo` means no cap.
+- `fit_workers(environ=None, meminfo="/proc/meminfo", cgroup_dir=...) -> int`: the 6a.EXE
+  worker count. `ABACUS_6A_WORKERS` (a positive integer, else `ValueError`), default
+  `min(6, usable_cpus())`, capped by memory as `graph_workers` is, at `FIT_WORKER_BYTES` (2 GiB,
+  an estimate) a worker; the cap is printed (`fit_workers capped N->M by RAM`).
+- `assert_single_thread() -> None`: raises `AssertionError` unless every
+  `threadpool_info()` pool reports one thread (G1).
+- `parallel_map(fn, items, workers) -> list`: `fn` over `items` in input order,
+  through `walkforward.map_forked` (fork; results as plain pickle). Each call runs
+  under `threadpool_limits(1)` and `assert_single_thread()`. A worker's exception
+  re-raises in the parent at that item, in input order (G3).
+- `KeyRecorder`: a discovery `ref_cache` that claims every key and records the
+  `(n, L)` pairs it is asked for (as plain ints) in `.keys`.
+- `FrozenRefs(dict)`: the read-only fixed-b map (G2). Membership is always true, so
+  a miss goes to `__missing__` and raises `KeyError("fixed-b key (n, L) not
+  precomputed")` before anything is computed; `__setitem__` raises the same.
+- `build_fixedb_refs(keys, reference_fn, workers, existing, verify=()) -> FrozenRefs`:
+  `existing` plus every missing key, built in workers (largest `n * (L + 1)`
+  first) and stored in sorted key order. Keys in `verify` must be in `existing`;
+  they are rebuilt in workers and compared with `np.array_equal`, else
+  `STOP-312-FIXEDB`.
+- `fixedb_digest(refs) -> str`, `tables_digest(results) -> str`: SHA-256
+  diagnostics (G4), printed and never pinned. The first hashes the sorted keys and
+  each reference's bytes. The second hashes every column of every Granger table in
+  key then row order, numbers by `float.hex`; it raises `ValueError` for a table
+  whose columns are not `TABLE_COLUMNS`. Pass 1 and pass 2 of one run must match
+  on it (a check stricter than D-031's, which compares edges only).
+- `environment_record() -> dict`: Python, NumPy, SciPy, statsmodels and pandas
+  versions, the machine, the thread environment variables, `cpu.max`, the usable
+  CPU count and every thread pool's `internal_api`, `architecture`, `version`,
+  `filepath` and `num_threads` (G6).
+- `pass2_plan(n_folds, workers) -> (fold_ids, workers)`: D-031's second build runs
+  the folds reversed at `max(1, workers // 2)` workers (G5).
+- `graph_wall(stage, started) -> float`: prints `graph_wall stage=... seconds=...`
+  and returns the clock for the next stage.
+- Constants: `CGROUP_DIR`, `HEADROOM_BYTES`, `GRAPH_TASK_PEAK_BYTES`, `THREAD_ENV`,
+  `TABLE_COLUMNS`.
+
+Tests: `tests/shared/test_model_graph_parallel.py`. Its notebook class runs the
+notebook's own definitions on a six-node synthetic economy with workers 1 and 3
+and requires identical tables, edges and digests, and equality with the original
+serial loop over a plain dict.
+
+### model/artefacts.py — Task 6a.2.5
+
+Per-fit artefacts for interpretability (7.2) and run identity (Invariant 7),
+one directory per fit. Every file is written atomically and fsynced, the
+directory is fsynced after the payload renames and again after the
+manifest, and the manifest goes last: a directory without one is an
+unfinished fit and is rewritten, a directory with one is never overwritten. Nothing is written
+outside the caller's root.
+
+- `MANIFEST = "manifest.json"`, `FORECASTS = "forecasts.json"`,
+  `OUTPUTS = "outputs.npz"`: the three files in a fit's directory.
+- `artefact_dir(root, spec) -> Path`:
+  `root/<case>/<arm>/hNN/foldNNN/seedN`.
+- `prereg_digest(project_root) -> str`: the SHA-256 of
+  `docs/preregistration.md` as checked out, the `prereg_hash` the notebook
+  passes to `write_fit`. `ExperimentRun` refuses any other digest while
+  `FROZEN_PREREG_HASH` is set, so a fit written off the frozen
+  pre-registration raises before anything is written.
+- `PersistedFit(manifest, record, arrays)`: the `ExperimentRun`, the parsed
+  `forecasts.json` and the arrays of `outputs.npz`.
+- `write_fit(result, root, *, code_commit, prereg_hash, freeze_digest,
+  run_id=None) -> Path`: writes `outputs.npz` (`h0`, `edge_index`, `edge_type`, and
+  `attention_0`, `attention_1`, `embedding_1`, `embedding_2` at the origin
+  step, none of the last four under Arm 5), `forecasts.json` (origin, target
+  date and value per retained test origin, `exclusions` (the fit's declared
+  test exclusions, each with `position`, `month`, `reason` and `detail`; a
+  forecast is never written for one), losses, node order, wall seconds,
+  `graph_outputs` as `"origin_step"` or `"none"`, and an `identity` of case,
+  arm, horizon, fold, seed, `inputs_digest`, `device` and `freeze_digest`) and a `device_class`
+  (outside every hash), then the
+  `run_manifest.write_manifest` document. Its `config_hash` is
+  `config_digest` over the spec's hyperparameters (epochs included) plus
+  case, arm, horizon, fold, the fit's `inputs_digest`, its `device` and its `freeze_digest`, so the
+  identity changes with the spec, the device, the data, graph or head the fit
+  read, or the tuning freeze it ran under. `freeze_digest` is required and keyword-only: a fit
+  outside any freeze passes `None`, written as `null`. The manifest's `gpu_hours` is that fit's wall time over 3600 for a
+  `cuda` fit and 0 for a CPU one: device-hours of one fit, which overstates
+  rented hours when workers share a GPU, so the budget basis is the run-level
+  `gpu_hours` in `timing.json`. The first fit written to a root pins its
+  device class in `device_class.json` and a later fit from another class
+  raises `ValueError` before anything is written (one root is one device
+  class, D-080); a result with no device class that names its device is refused
+  the same way. A fit written before `device` joined the identity raises
+  `ValueError` on `read_fit` saying the field is missing and the fit must be
+  refit; so does a record with no `device_class` matching the identity. The
+  payload files carry no hash of their own; the manifest's tamper check
+  covers the manifest. It raises `FileExistsError` when the directory
+  already holds a manifest. It raises `ValueError`, before
+  writing anything, for a test exclusion whose reason or detail is not a string, or a
+  `freeze_digest` that is neither `None` nor a lowercase SHA-256 hex digest.
+- `read_fit(path, *, freeze_digest) -> PersistedFit`: reads one directory; `read_manifest`
+  verifies the manifest's document and identity hashes, and `read_fit`
+  recomputes `config_hash` from the hyperparameters and `forecasts.json`'s
+  identity and checks that identity against the directory path and the
+  manifest's arm and seed (the path is resolved first, so a relative or
+  linked path works), raising `ValueError` on a missing identity or any
+  mismatch, so a fit
+  copied into another fit's slot is refused. `freeze_digest` is required and
+  keyword-only: the caller names the freeze it expects (`None` outside any),
+  and a fit whose stored freeze differs raises `ValueError`. A `forecasts.json` without
+  `exclusions` reads as an empty list; a present field is checked for shape
+  (a list of entries with exactly `position`, `month`, `reason` and `detail`,
+  ascending unique integer positions, a string reason, a month written `YYYY-MM` that
+  holds no forecast origin) and a malformed one raises `ValueError`. The
+  position-to-month correspondence needs the fold and is not checked. Arrays load without pickle.
+- `iter_fits(root, *, case=None, arm=None, horizon=None, fold_id=None)`:
+  finished fit directories, filtered, in (case, arm, horizon, fold, seed)
+  order with numbers compared as numbers. A directory is a fit only when its
+  last three components are `h`, `fold` and `seed` each followed by ASCII
+  digits alone; any other is ignored.
+
+The scored panel is the run-level record 6b scores, one directory
+`root/panels/<name>/` holding `panel.csv`, `mase_reference.csv` and
+`panel_manifest.json`, written the same way (atomic, fsynced, manifest last).
+
+- `PANEL_COLUMNS = ("model_id", "case", "arm", "config_id", "fold_id", "h",
+  "origin", "target_value", "forecast", "scored")`, `MASE_REFERENCE_COLUMNS =
+  ("fold_id", "h", "scale")`, `PANEL_PERIODS = ("smoke", "validation",
+  "test")`, and the file names `PANEL`, `MASE_REFERENCE`, `PANEL_MANIFEST`.
+  The panel's columns include the benchmark frame's (`fold_id`, `h`,
+  `origin`, `target_value`, `forecast`), so a benchmark frame becomes a panel
+  by adding the model, case, arm, configuration and mask.
+- `StoredPanel(panel, mase_reference, manifest)`: what `read_panel` returns.
+- `panel_from_ensemble(forecasts, target_frames, *, model_id, config_id) ->
+  pd.DataFrame`: one row per `EnsembleForecast`, its target looked up in
+  `target_frames[h]` by origin and its forecast the ensemble mean; `scored` is
+  true when both are finite. An origin the target frame lacks, or a target
+  frame that repeats an origin, raises `ValueError`.
+- `panel_from_benchmark(frame, *, model_id, case, arm, config_id) ->
+  pd.DataFrame`: panel rows for one benchmark's `(fold_id, h, origin,
+  target_value, forecast)` frame, the 6a.2.4 harness shape; other columns are
+  dropped and `scored` is true when the target and forecast are both finite.
+  A missing column, or a frame that repeats a (fold, h, origin) once origins
+  are parsed as dates, raises `ValueError`.
+- `write_panel(panel, mase_reference, root, *, name, period, code_commit,
+  freeze_digest) -> Path`: checks everything before writing, raising
+  `ValueError` for columns other than exactly the declared ones, a non-boolean
+  `scored`, a `fold_id` or `h` that is not an integer column in
+  `0..2**31-1` (no cast truncates 0.9 to 0 or wraps a uint64), a model,
+  case, arm or configuration that is not a token of letters, digits, `_`,
+  `.`, `:` or `-`, an origin that is not a timezone-naive date with no time of
+  day, a repeated (model, case, arm, fold, h, origin) key, two targets for
+  one (h, origin), a scored row whose target or forecast is not finite, a
+  scored (fold, h) without exactly one finite positive MASE scale, a name that
+  is not up to 100 lowercase letters, digits, `_` or `-`, a period outside
+  `PANEL_PERIODS`, a malformed `freeze_digest` or `code_commit`, and a test
+  period with no freeze. It raises `FileExistsError` when the directory
+  already holds a manifest. Rows are written sorted by the key, origins as
+  ISO dates and floats with `%.17g`; the manifest records the period, commit,
+  freeze, row count and SHA-256 digests of the panel, the scoring mask (key
+  plus `scored`), the unique (h, origin, target) rows and the MASE reference,
+  each over that canonical form.
+- `read_panel(path, *, freeze_digest) -> StoredPanel`: `freeze_digest` is
+  required and keyword-only, and a panel from another freeze raises
+  `ValueError`. It reads the CSVs back exactly (`float_precision=
+  "round_trip"`), reruns `write_panel`'s checks on the files and on the
+  manifest's period, commit and freeze, requires each CSV to be byte for
+  byte the canonical form, and recomputes every digest, raising
+  `ValueError` on any mismatch. The digests detect a changed or damaged file;
+  they are not a signature, so they do not stop a deliberate rewrite of the
+  files together with the manifest.
+- `BENCHMARK_FREEZE = "benchmarks/freeze.json"`: the benchmark freeze, relative
+  to the root.
+- `StoredFreeze(configs, digest)`: what `read_benchmark_freeze` returns,
+  `configs` keyed by (family, h) and `digest` the SHA-256 of the file.
+- `write_benchmark_freeze(root, frozen) -> None`: adds the `FrozenConfig`s to
+  the root's benchmark freeze, written sorted by (family, h) as one JSON list.
+  An empty list, a list that repeats a (family, h), or a (family, h) the file
+  already holds raises `ValueError`, and nothing is written.
+- `read_benchmark_freeze(root) -> StoredFreeze`: raises `ValueError` for an
+  entry without exactly the five `FrozenConfig` fields and their types, a
+  `config_hash` that is not a lowercase SHA-256, or a file that is not byte for
+  byte the form `write_benchmark_freeze` writes.
+- `persist_benchmark_freeze(root, frozen_by_h) -> dict[int, FrozenConfig]`:
+  writes one family's frozen winners and returns them as read back, keyed by
+  horizon, for the OOS rerun's `verify_freeze`. A config keyed by a horizon
+  other than its own raises `ValueError`.
+- `write_benchmark_panel(frames, mase_denominators, root, *, period,
+  code_commit, freeze_digest) -> StoredPanel`: writes every benchmark's
+  harness frame as one panel named `benchmarks-<period>`, each row with
+  `case="cpi_only"`, `arm="arm1"` and `config_id` equal to its `model_id`, and
+  `mase_denominators` (`fold_id`, `horizon_m`, `mase_denominator`) restricted
+  to the panel's (fold, h) pairs as its MASE reference. It reads the panel
+  back and raises `RuntimeError` unless every benchmark is in it; no frames
+  raises `ValueError`, and `write_panel`'s checks apply.
+
 ### model/aux_labels.py — Task 6a.1.1
 
 The approved auxiliary labels and their fit masks (spec D.1). For a non-CPI
@@ -2685,6 +3153,23 @@ no fold.
 - `class AuxiliaryLabelError(ValueError)`: raised for an unapproved horizon,
   an unknown or repeated node, a target that is also auxiliary, or a
   `levels` frame that is not a monthly grid.
+- `first_release_levels(events_by_series, months, *, nodes, first_vintages,
+  aggregate, represent) -> AuxLevels`: builds the first-release level table
+  the labels are cut from, by CPI's own `first_disclosed` rule applied to every
+  node. `aggregate(series, events)` and `represent(wide)` are the caller's
+  monthly aggregation and level representation, so labels and features agree;
+  a month the events do not cover stays NaN (nothing is forward-filled). A
+  cell before a series' first vintage `FV_s` that the oldest vintage lacks
+  cannot be verified as a DU-001 proxy, so it is set to NaN and listed in
+  `nulled_cells` rather than left to make `build_auxiliary_labels` refuse.
+- `class AuxLevels`: frozen `levels` (represented first release),
+  `endpoint_known_at` (the latest first-print date in each month),
+  `oldest_levels` (represented oldest vintage, the proxy's value), each on the
+  `months` x `nodes` grid with CPI first, and `nulled_cells`, a tuple of
+  `(node, month)`.
+  The notebook's 6a.2-run cell builds one `AuxLevels` (`t6a_aux`), and 6a.EXE
+  cuts each fold's labels from it with `build_auxiliary_labels`, before any
+  worker starts, and passes them to the fold inputs as `auxiliary=` (D-089).
 
 ### model/fold_fit.py — Task 6a.1.1
 
@@ -2737,12 +3222,14 @@ from another (spec 2.5).
 - `lookback_windows(panels, positions, lookback) -> Tensor`: the causal
   window tensor for the given grid positions, left-padded and never reaching
   past an origin.
-- `fit_one_fold(inputs, *, head, neural, lam, seed) -> FitResult`: the joint
+- `fit_one_fold(inputs, *, head, neural, lam, seed, device="cpu") -> FitResult`: the joint
   OLS start, both heads, the encoder, the R-GAT and the decoder, then
   `fit_fixed_epochs`. The torch RNG is seeded **after** `fit_fold_heads` and
   immediately before the model is built, so the encoder is constructed from the
   same RNG state `model.walkforward.fit_one` uses; the heads are OLS-initialised,
-  so their own draw never enters a forecast. `FitResult` carries the held-out
+  so their own draw never enters a forecast. `device` goes through `model/device.py`
+  (`start_fit`, `finish_fit`), as in `fit_one`: the model and heads are built on
+  the CPU, then moved, and every array in the result is on the host. `FitResult` carries the held-out
   side — `test_positions`,
   `test_origins`, `test_predictions` (the only scorable array),
   `test_step_zero_predictions`, `test_labels` and `test_exclusions` — and the
@@ -2771,10 +3258,11 @@ from another (spec 2.5).
 
 `tests/shared/test_model_tensors.py` (15 tests), `test_model_dataset.py`
 (17), `test_model_tcn.py` (10), `test_model_edges.py` (11), `test_model_rgat.py` (31), `test_model_decoder.py` (19),
-`test_model_loss.py` (22), `test_model_training.py` (19), `test_model_run_specs.py` (23),
+`test_model_loss.py` (23), `test_model_training.py` (19), `test_model_run_specs.py` (26),
 `test_model_ar_skip.py` (81), `test_model_decomposition.py` (108),
-`test_model_aux_labels.py` (27), `test_model_fold_fit.py` (21) and
-`test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_aux_labels.py` (34), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (81),
+`test_model_device.py` (67), `test_model_graph_parallel.py` (52),
+`test_model_artefacts.py` (55) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
@@ -2783,6 +3271,22 @@ look ahead and requires each to be rejected. Two of `test_model_ar_skip.py`'s
 tests read the published `data/derived-v5/master_events.csv`: the December
 2025 required-history rejection and the check that no other scheduled
 forecast origin loses its history on this snapshot.
+
+`tests/gpu/test_cuda_fit.py` (17 tests) is the CUDA tier: it needs a CUDA
+device, skips every test without one, and is in no required suite and no CI
+job. It runs on the GPU box (`python -m unittest discover -s tests/gpu`), where
+the benchmark preflight is meant to run it first. It proves what the mocked
+`test_model_device.py` cannot: the model is on the GPU, the peak is this fit's
+and positive, a model or head left on the CPU is refused, the clock waits for the kernels, a rerun is bit-identical, two
+spawned workers equal one (also after a CPU fit in the parent, and in a parent
+that has itself used CUDA), and the parent stays uninitialised. It does not compare CPU and
+CUDA forecasts, since the registered run is CUDA-only (DU-008). Its determinism and worker
+tests run at the shape the run fits (`tests/gpu/_production.py`: 30 nodes, 400
+edges over every relation, about 100 training origins, hidden 16, 20 epochs,
+linear head on), because the toy fold of `tests/shared` has too few scatter
+collisions and too narrow matmuls to show a size-dependent difference. A
+fit's `wall_seconds` excludes CUDA context creation but includes a worker's
+first-fit library load, so a worker-count sweep should compare median fit times.
 
 ---
 
@@ -2822,6 +3326,44 @@ pre-filtered feature set.
   date, and a correction released after `O` still cannot reach `O`'s own
   row, for any lag (`src/abacus_core/benchmarks/features.py:118-163`).
 
+### benchmarks/bridge_baseline.py — Task 5.1.3
+
+Modularizes the notebook's own gasoline-oil bridge regression cell into
+`src/`, adding the `market_lag_count` axis Task 6a.2.4's B2/B4/B6 candidates
+need (DU-009); at the original defaults it reproduces the notebook's design
+bit for bit.
+
+- `DEFAULT_AR_LAGS = (0, 1, 2)`, `DEFAULT_MARKET_LAG_COUNT = 1`,
+  `MARKET_SERIES = ("GASREGW", "DCOILWTICO")`.
+- `MonthlyHistoryAsOf`: the notebook's own `monthly_history_asof` reader,
+  taken as an injected callable rather than imported, since it is itself
+  notebook-local; this is the only reason this module takes `events_by_series`,
+  `policies` and `first_vintages` as explicit parameters instead of closing
+  over notebook globals.
+- `bridge_origin_design(origin, ar_lags, *, events_by_series, policies,
+  first_vintages, monthly_history_asof, market_lag_count=DEFAULT_MARKET_LAG_COUNT)
+  -> (row, proxy_used)`: one origin's predictor row — `constant`, one
+  `cpi_change_lag_{lag}` per `ar_lags` entry, and `market_lag_count` columns
+  per `MARKET_SERIES` member (`{series}_lag{k}`), each read at that series'
+  own permitted reference month under its own publication lag, never filled
+  when absent.
+- `bridge_benchmark(target_frames, folds_by_horizon, *, events_by_series,
+  policies, first_vintages, monthly_history_asof, ar_lags=DEFAULT_AR_LAGS,
+  market_lag_count=DEFAULT_MARKET_LAG_COUNT) -> dict[int, pd.DataFrame]`:
+  training-only OLS per fold and horizon, predicting every held-out origin;
+  one row per `(fold_id, origin)` per horizon with `status` one of
+  `"predicted"`, `"missing_predictors"`, `"rank_deficient_training"` or
+  `"insufficient_training"`.
+
+### Tests
+
+`tests/shared/test_bridge_baseline.py`: the default configuration matches
+the original single-lag design, `market_lag_count` widens the market columns
+with distinct values, `ar_lags` controls which `cpi_change` columns appear,
+invalid lag arguments raise, and `bridge_benchmark` produces one row per test
+origin with the full expected column set under both the default and a wider
+`market_lag_count`.
+
 ### benchmarks/sarima_baseline.py — Task 5.1.1
 
 - `DEFAULT_ORDER = (1, 1, 1)`, `DEFAULT_SEASONAL_ORDER = (0, 1, 1, 12)`: the
@@ -2848,6 +3390,38 @@ pre-filtered feature set.
     forecast.
 - A non-converged or explosive fit raises `ContractViolation`; this module
   does not guess a retry or fallback policy for it (module docstring).
+- `fit(..., method=None)`: an optional optimizer method passed through to
+  statsmodels' own `.fit(method=...)`; `None` omits the kwarg entirely
+  (statsmodels' default), since passing `method=None` literally raises
+  inside statsmodels rather than selecting its default.
+- `AICC_METHOD_LADDER = ("lbfgs", "nm", "powell")`,
+  `iter_aicc_candidate_orders() -> tuple[...]`: the 72 `(order, seasonal_order)`
+  pairs S4 (`abacus_core.benchmarks.tuning.SARIMA_ORDER_RULES`) searches over
+  — `p, q in {0,1,2}`, `P, Q, D in {0,1}`, `d=1`, seasonal period 12 — in a
+  fixed, deterministic order that is also the tie-break: `(p, d, q, P, D, Q, s)`,
+  matching `abacus_core.tuning.benchmarks.order_key`'s priority exactly, so an
+  exact AICc tie picks the same order on both S4 implementations (HTM3 review
+  of PR #217, M4: the nesting previously compared Q before D).
+- `AICC_METHOD_MAXITER = {"lbfgs": 200, "nm": 1000, "powell": 1000}`: the
+  C.5-registered iteration cap per method; shared with
+  `abacus_core.tuning.benchmarks.NUMERICAL_POLICY` (the 6a.EXE path), which
+  reads this mapping rather than redeclaring it, so the two SARIMA S4
+  implementations cannot silently drift onto different optimizer iteration
+  caps (HTM3 review of PR #217, C2).
+- `select_order_by_aicc(fold, horizon, cpi_level, cpi_known_at, *, seed=0,
+  candidate_orders=None, method_ladder=AICC_METHOD_LADDER,
+  method_maxiter=AICC_METHOD_MAXITER, fallback_order=DEFAULT_ORDER,
+  fallback_seasonal_order=DEFAULT_SEASONAL_ORDER)
+  -> (SARIMABenchmark, order, seasonal_order, aicc, attempts)`: per-fold,
+  training-only AICc search (Section C.5 of the hyperparameter-search spec,
+  DU-009). For each candidate order it tries `method_ladder` in sequence,
+  each attempt capped at `method_maxiter`'s iteration limit for that method,
+  and keeps the first method that converges; the lowest-AICc successful fit
+  across every candidate order wins, and each order/method attempt is
+  recorded as an `AicSearchAttempt` (`order`, `seasonal_order`, `method`,
+  `converged`, `detail`). If every order and method fails, it falls back to
+  the airline order (S1) rather than raising, so a candidate selection
+  never aborts the whole run over one difficult fold.
 
 ### benchmarks/xgboost_baseline.py — Task 5.2.1
 
@@ -2881,6 +3455,142 @@ pre-filtered feature set.
 `tests/shared/test_benchmark_features.py`,
 `tests/shared/test_sarima_baseline.py` (17 tests) and
 `tests/shared/test_xgboost_baseline.py`.
+
+### benchmarks/harness.py — Task 6a.2.4
+
+A-13's six-benchmark panel, combined: the matched-horizon RW, Atkeson-Ohanian,
+seasonal naive, the gasoline-oil bridge regression, SARIMA and full-pool
+XGBoost. This module fits nothing; it reads each benchmark's own already-
+computed forecasts, adapted by the caller into one
+`(fold_id, h, origin, target_value, forecast)` shape, and does the
+cross-model work.
+
+- `BENCHMARK_FRAME_COLUMNS`: the five columns every adapted frame must carry.
+- `validate_benchmark_frame(frame, *, model_id) -> None`: raises on a missing
+  column, a non-integer `fold_id`/`h`, a non-datetime `origin`, or a
+  duplicate `(fold_id, h, origin)` row.
+- `summarize(frame, *, model_id) -> pd.DataFrame`: per `(fold_id, h)`,
+  `n_scored` (both `forecast` and `target_value` finite), `mae` and `rmse`. A
+  combination with zero scored origins is still a row (`n_scored = 0`, NaN
+  errors), never an absent one. This is a coarse, fold-level diagnostic only
+  — `common_scoreable` below does not use it, because a `(fold_id, h)` can
+  carry several origins and a model can score some of them without scoring
+  all.
+- `common_scoreable(frames) -> (common, missing)`: the `(fold_id, h, origin)`
+  **row** every model scored (not the coarser `(fold_id, h)` combination), and
+  what each model is missing from the union — the "no SARIMA fit" / "no
+  XGBoost score" accounting Task 5's two-benchmark comparison already does,
+  generalised to however many benchmarks are passed in and down to the
+  origin rather than the fold, so a model that scores only part of a
+  multi-origin fold does not count as having scored the whole thing.
+- `split_validation_test(frame, *, validation_scoreable_origins,
+  validation_through=2009-12-31) -> (validation_frame, test_frame)`: splits
+  one benchmark's frame into its PR-3.14-trimmed validation rows and its test
+  rows, because A-3/PR-3.14 require the two periods reported separately and
+  never pooled. A row after `validation_through` is test; a row at or before
+  it is validation only when its `origin` is in
+  `validation_scoreable_origins[h]` (typically built from
+  `abacus_core.timing.scoreable_validation_origins`, one call per horizon); a
+  2000-2009 origin outside that trimmed set is dropped from both halves.
+- `comparison_table(frames, *, mase_denominators, ao_model_id,
+  prior_actuals=None) -> (table, common, missing)`: the A-14 metric table
+  (MAE, RMSE, MASE mean and median across folds against the matched-RW
+  `mase_denominators`, a ratio against `ao_model_id`, directional accuracy on
+  inflation acceleration when `prior_actuals` is given, and
+  `n_eff = n_scored / h`), restricted to `common` so one benchmark's gap
+  never silently shrinks only its own average, and no model's average runs
+  over an origin another model never scored. `frames` must already be
+  restricted to one period (validation or test); this function pools nothing
+  and does not know which period it was given. Directional accuracy excludes
+  a row whose actual acceleration is exactly zero (there is no sign to get
+  right) rather than counting it as a hit or a miss, and is the
+  **acceleration** `sign(pi^h_t - pi^h_{t-h})`, never the degenerate
+  YoY-level sign A-14 explicitly rejects.
+- `describe_missing(missing) -> list[str]`: one sorted line per missing
+  `(fold_id, h, origin, model_id)` row, for the same incomplete-coverage
+  report the two-benchmark comparison prints today.
+
+The bridge, SARIMA and XGBoost benchmarks are now dev-sample tuned (DU-009):
+`abacus_core.benchmarks.tuning` selects one configuration per horizon, on the
+PR-3.14-trimmed validation mask only, before an explicit OOS rerun of just the
+frozen winner. `harness.py` itself is still unaffected by *how* a frame's
+forecasts were produced — a `frame` for `model_id="SARIMABenchmark.MODEL_ID"`
+(or any other benchmark) is whichever single configuration tuning selects and
+freezes for that horizon, adapted the same way a fixed default would be — but
+two coverage/correctness fixes landed in this module alongside the tuning
+work (HTM3's review of PR #217): `common_scoreable`'s `required` is now the
+union of every row *present* in any model's frame, scored or not (previously
+a row no model scored vanished from every model's `missing` set instead of
+surfacing as a shared gap), and `comparison_table` now asserts every pair of
+models agrees on `target_value` at a shared key (`_assert_consistent_targets`)
+before computing `common_scoreable`, raising and naming both models on a
+disagreement (A-13's "identical target object" requirement).
+
+### benchmarks/tuning.py — Task 6a.2.4 (DU-009)
+
+Family-agnostic dev-sample tuning infrastructure shared by the bridge,
+SARIMA and XGBoost benchmarks: the three candidate registries, a generic
+validation selector and the freeze/guard that pins one winner per family per
+horizon before any OOS evaluation. It fits nothing; each family's own fit
+function produces the per-candidate validation forecast frame this module
+selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
+
+- `BridgeCandidate`/`BRIDGE_CANDIDATES` (B1-B6): `(ar_lags, market_lag_count)`
+  pairs, derived from `tuning.registry.BRIDGE_PROFILES` (not re-declared) so the
+  DU-007-pinned digest and this table cannot drift apart (HTM3 review of PR
+  #217, C1).
+- `XGBoostCandidate`/`XGBOOST_CANDIDATES` (X1-X13): `(learning_rate,
+  n_estimators, max_depth, min_child_weight, lags_per_node)` tuples, derived
+  from `tuning.registry.XGBOOST_PROFILES` for the same reason; X13 is the
+  library default, kept for coverage.
+- `SarimaCandidate`/`SARIMA_ORDER_RULES` (S1-S4): derived from
+  `tuning.benchmarks.SARIMA_ORDER_RULES` (the same table the 6a.EXE path
+  reads). S1-S3 are fixed `(order, seasonal_order)` pairs; S4's `order` and
+  `seasonal_order` are both `None`, since its seasonal order is itself
+  searched (P, Q, D over {0,1}) by `sarima_baseline.select_order_by_aicc` --
+  there is no single fixed value to freeze (previously `seasonal_order` was
+  hardcoded to a value no S4 fit ever actually used; HTM3 review of PR #217,
+  C1).
+- `validation_required_mask(folds, horizon, trim) -> set[(fold_id, h, origin)]`:
+  rebuilds `select_candidate`'s `required` set from a real
+  `abacus_core.timing.ValidationTrim`, since `trim.fold_ids` is the
+  deduplicated set of folds the trim touches, not one entry per scored
+  origin, so it cannot be zipped against `trim.origins` directly; this looks
+  each scored position back up in `folds` instead.
+- `select_candidate(family, h, required, evaluations) -> SelectionResult`:
+  the minimum pooled MSE among candidates whose own scored rows cover
+  `required` completely (an incomplete candidate is recorded as a
+  `CandidateTraceRow` with `eligible=False` and a `reason`, never silently
+  excused); an exact tie breaks on the lowest `candidate_id`; raises if no
+  candidate is eligible. `required` is the validation period's
+  own fixed scoreable mask, never the union of whichever candidates happen
+  to produce a row, so one weak candidate can never shrink the mask every
+  other candidate is judged against.
+- `freeze_selection(result, *, candidate_params) -> FrozenConfig`,
+  `verify_freeze(frozen, *, candidate_id, candidate_params) -> None`: records
+  a winner's `config_digest` (`abacus_core.run_manifest.config_digest` over
+  `{family, h, candidate_id, candidate_params}`) and raises if a later check
+  disagrees on the candidate or its parameters, guarding against a frozen
+  winner's configuration silently changing under the same candidate id.
+
+### Tests
+
+`tests/shared/test_benchmark_harness.py`: validation errors, `summarize`'s
+known-answer MAE/RMSE and its zero-scored-row behaviour, `common_scoreable`'s
+union/intersection/missing accounting including a row no model scores
+appearing in every model's `missing` set, and `comparison_table`'s MASE
+mean/median, ratio-vs-AO, the missing-fold exclusion applying to every
+model's own aggregate (not just the model that is missing it), directional
+accuracy's acceleration definition including the tied-actual exclusion, and
+the cross-model `target_value` identity assert.
+
+`tests/shared/test_benchmark_tuning.py`: each registry's candidate count and
+distinctness, `validation_required_mask` against a real `FoldWindow`/
+`ValidationTrim` pair, `select_candidate`'s minimum-pooled-MSE selection, its
+deterministic tie-break, an incomplete candidate's ineligibility, restricting
+pooled MSE to `required` even with extra rows present, and the freeze/guard
+round trip including rejecting a changed candidate or changed parameters
+under the same candidate id.
 
 ---
 
@@ -3224,8 +3934,8 @@ the module that turns a staged candidate id into an actual fit. It is thin by
 design — every numeric decision lives in `model.fold_fit` and every data
 decision in the provider — and it adds only three things.
 
-- `class ProviderStagedRunner(provider)`: a frozen dataclass holding a
-  `DataProvider`.
+- `class ProviderStagedRunner(provider, device="cpu")`: a frozen dataclass holding a
+  `DataProvider` and the device `run` passes to `fit_one_fold`.
   - `fold_windows(horizon)` returns the provider's validation geometry, so the
     engine derives PR-3.14's scoring membership from the folds the fits use.
   - `run(cell, config_id, seed, folds)` decodes the id into the registry's head
@@ -3470,6 +4180,29 @@ imported inside their commands so `plan` keeps the lighter import surface.
   folds, panels and histories do not exist in this checkout, so the command
   prints the blocking reasons and `fits performed: 0` and returns 1. It builds
   no runner and calls neither `run_plan` nor `run_staged_search`.
+- `expected_context(expect_path: str | None) -> ExpectedContext`: the approved
+  context, plus the manifests, geometry and masks of the `--expect` file when
+  one is named; unknown fields raise `FreezeViolation`. `check-freeze` and
+  `oos.load_authority` both read an expectation through it.
+
+### tuning/oos.py — Task 6a.2.1
+
+The only path from a freeze to out-of-sample fits (PR-3.12, spec 2.2). The
+notebook's 6a.EXE test period calls all three functions; `model` never imports
+this module.
+
+- `load_authority(freeze_path, expect_path) -> tuple[FreezeRecord,
+  ExpectedContext]`: `load_frozen` and `cli.expected_context`, returned only
+  after `require_frozen` accepts them, so a caller fails before building inputs.
+- `frozen_specs(record, fold_ids, *, cases) -> tuple[RunSpec, ...]`: Arm 1 at
+  every recorded OOS seed for each horizon's folds and each case, sorted, with
+  the lr, width, dropout, epochs, λ, AR head and df floor of that `(horizon,
+  supervision)` cell. A horizon or case with no cell raises `FreezeViolation`.
+- `run_frozen_matrix(specs, inputs_for, record, expected, *, on_result=None,
+  workers=1) -> tuple[FitResult, ...]`: `require_frozen`, then refuses any spec
+  whose cell is missing, whose seed is not an OOS seed, or whose
+  `hyperparameters` differ from its cell's selected configuration (Arms 2-5
+  inherit the Arm-1 cell), and only then calls `walkforward.run_matrix`.
 
 ### Tests
 
@@ -3477,7 +4210,7 @@ imported inside their commands so `plan` keeps the lighter import surface.
 (18), `test_tuning_search.py` (30), `test_tuning_staged.py` (19),
 `test_tuning_registry.py` (47), `test_tuning_graph.py` (32),
 `test_tuning_providers.py` (20), `test_tuning_benchmarks.py` (48) and
-`test_tuning_freeze.py` (81) — 329 tests.
+`test_tuning_freeze.py` (81) and `test_tuning_oos.py` (13) — 342 tests.
 The search suite runs the baseline and both de-escalation records through the
 same `run_plan` and requires the fit counts the record implies rather than a
 literal; the staged suite drives `run_staged_search` with a synthetic runner and

@@ -6,12 +6,13 @@ import unittest
 import pandas as pd
 
 from abacus_core.model.run_specs import (
-    CASES, RunSpec, budget_hours, enumerate_runs, test_fold_ids,
+    CASES, DF_FLOOR, DF_FLOORS, VALIDATION_SEEDS, RunSpec, budget_hours, enumerate_runs, test_fold_ids,
 )
+from abacus_core.model import fold_fit, run_specs
 from abacus_core.seeding import SEEDS
 from abacus_core.timing import TimingPolicy, build_monthly_folds, scoreable_validation_origins
 
-SMALL = {"hidden": 4, "lr": 3e-3, "dropout": 0.1, "epochs": 2}
+SMALL = {"hidden": 16, "lr": 3e-3, "dropout": 0.1, "epochs": 20}   # the smallest approved model
 
 
 class RunMatrixTests(unittest.TestCase):
@@ -24,6 +25,10 @@ class RunMatrixTests(unittest.TestCase):
         self.assertEqual({r.seed for r in runs}, set(SEEDS))
         self.assertTrue(all(r.lam == 0.0 for r in runs if r.case == "cpi_only"))
         self.assertTrue(all(r.lam > 0.0 for r in runs if r.case == "forecast_all"))
+
+    def test_validation_seeds_are_the_first_three_oos_seeds(self):     # DU-007: validation 0/1/2, OOS 0-4
+        self.assertEqual(VALIDATION_SEEDS, (0, 1, 2))
+        self.assertLess(set(VALIDATION_SEEDS), set(SEEDS))
 
     def test_core_matrix_matches_pr_18_1(self):                       # 2 × 4 × 5 arms × 5 seeds × 64 folds
         arms = tuple(f"arm{i}" for i in range(1, 6))
@@ -56,6 +61,71 @@ class RunMatrixTests(unittest.TestCase):
         for change in bad:
             with self.subTest(change=change), self.assertRaises(ValueError):
                 RunSpec(**(base | change))
+
+    def base(self, **change):
+        return RunSpec(**(dict(case="cpi_only", arm="arm1", horizon=1, fold_id=0, seed=0, lam=0.0) | change))
+
+    def test_default_spec_carries_todays_head_and_floor(self):        # A4 and the 3.1.2 floor
+        s = self.base()
+        self.assertEqual((s.short_lag_count, s.volatility_window, s.df_floor), (3, 12, 30))
+        self.assertEqual((DF_FLOOR, DF_FLOORS), (30, (15, 20, 30)))
+
+    def test_rejects_unapproved_df_floor(self):                       # spec A.3: 15, 20 or 30 only
+        for floor in (25, 30.0, True):
+            with self.subTest(floor=floor), self.assertRaises(ValueError):
+                self.base(df_floor=floor)
+
+    def test_rejects_short_lags_outside_ladder(self):                  # DU-005's bounds
+        for change in (dict(short_lag_count=0), dict(short_lag_count=13), dict(short_lag_count=3.0), dict(short_lag_count=True),
+                       dict(volatility_window=1), dict(volatility_window=13), dict(volatility_window=6.0), dict(volatility_window=True)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.base(**change)
+
+    def test_accepts_every_approved_head_and_only_those(self):        # spec A.7.1, inside DU-005's bounds
+        for lags, window in fold_fit.APPROVED_HEADS:
+            with self.subTest(head=(lags, window)):
+                self.base(short_lag_count=lags, volatility_window=window)
+        for lags, window in ((2, 5), (12, 2), (1, 2), (12, 12), (3, 7)):
+            with self.subTest(head=(lags, window)), self.assertRaisesRegex(ValueError, "approved head"):
+                self.base(short_lag_count=lags, volatility_window=window)
+
+    def test_rates_must_be_floats(self):                                # a bool or int compares equal but is not canonical
+        for change in (dict(dropout=0), dict(dropout=False), dict(lam=False), dict(lam=0),
+                       dict(case="forecast_all", lam=True), dict(lr=True)):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.base(**change)
+
+    def test_hyperparameters_include_head_and_floor(self):
+        s = self.base(short_lag_count=6, volatility_window=6, df_floor=15)
+        self.assertEqual({k: s.hyperparameters[k] for k in ("short_lag_count", "volatility_window", "df_floor")},
+                         {"short_lag_count": 6, "volatility_window": 6, "df_floor": 15})
+
+    def test_enumerate_runs_passes_head_and_floor(self):
+        runs = enumerate_runs(horizons=(1,), fold_ids=(0,), short_lag_count=6, volatility_window=6, df_floor=20)
+        self.assertEqual({(r.short_lag_count, r.volatility_window, r.df_floor) for r in runs}, {(6, 6, 20)})
+
+    def test_rejects_hyperparameters_tuning_does_not_approve(self):  # spec A.10, A.11.1: fold_fit's sets
+        for change in (dict(hidden=24), dict(hidden=4), dict(epochs=30), dict(epochs=2), dict(lr=2e-3),
+                       dict(dropout=0.2), dict(case="forecast_all", lam=0.3)):
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "approved"):
+                self.base(**change)
+
+    def test_accepts_every_approved_value(self):
+        for name, values in (("hidden", fold_fit.APPROVED_WIDTHS), ("epochs", fold_fit.APPROVED_EPOCHS),
+                             ("lr", fold_fit.APPROVED_LEARNING_RATES), ("dropout", fold_fit.APPROVED_DROPOUTS)):
+            for value in values:
+                with self.subTest(name=name, value=value):
+                    self.base(**{name: value})
+        for lam in fold_fit.APPROVED_LAMBDAS - {0.0}:
+            with self.subTest(lam=lam):
+                self.base(case="forecast_all", lam=lam)
+
+    def test_approved_values_have_one_home(self):                     # run_specs reads fold_fit's, never a copy
+        self.assertEqual(DF_FLOORS, tuple(sorted(fold_fit.APPROVED_DF_FLOORS)))
+        for name in ("APPROVED_HEADS", "APPROVED_WIDTHS", "APPROVED_EPOCHS", "APPROVED_LEARNING_RATES", "APPROVED_DROPOUTS",
+                     "APPROVED_LAMBDAS"):
+            with self.subTest(name=name):
+                self.assertIs(getattr(run_specs, name), getattr(fold_fit, name))
 
     def test_duplicate_fold_ids_raise(self):
         with self.assertRaises(ValueError):

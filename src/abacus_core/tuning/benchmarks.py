@@ -17,11 +17,17 @@ What is implemented here, and what is not
 * **XGBoost** — :func:`xgboost_adapter` maps an X1-X13 row onto the pinned
   CPU parameter set and reuses
   :class:`~abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark`.
-* **Bridge** — :func:`bridge_adapter` is a typed injected seam only.  No bridge
-  estimator exists in ``src`` (PR #193 is open), so the adapter raises
-  :class:`BridgeUnavailable` and names that PR.  A replacement bridge estimator
-  is deliberately *not* written here: a registry row plus a home-made estimator
-  would hide a missing upstream task rather than complete it.
+* **Bridge** — :func:`bridge_adapter` is a typed injected seam only.
+  ``abacus_core.benchmarks.bridge_baseline`` now exists (Task 5.1.3), but its
+  own ``bridge_benchmark`` is batched over every fold and horizon at once and
+  returns a ``dict[int, pd.DataFrame]`` -- a different shape from the
+  per-fold :class:`BridgeEstimator` Protocol this seam expects (HTM3 review of
+  PR #217, C2: nothing adapts one shape to the other, so no estimator is
+  wired in and the adapter still raises :class:`BridgeUnavailable`). A
+  replacement bridge estimator is deliberately *not* written here: wrapping
+  ``bridge_benchmark`` to fit this seam, or widening the seam to its own
+  batched shape, is a decision for whoever wires the 6a.EXE path to the bridge
+  benchmark, not one this module should make silently.
 * **Matched random walk, Atkeson-Ohanian, seasonal naive** — fixed rules, so
   there is no adapter and no fitting to do; they appear in the catalogue as
   ``fixed`` so "all six identities" is a checkable list rather than a claim.
@@ -74,6 +80,8 @@ import pandas as pd
 from statsmodels.tsa.statespace.sarimax import SARIMAX
 
 from ..benchmarks.sarima_baseline import (
+    AICC_METHOD_LADDER,
+    AICC_METHOD_MAXITER,
     DEFAULT_ORDER,
     DEFAULT_SEASONAL_ORDER,
     SARIMABenchmark,
@@ -132,12 +140,12 @@ __all__: tuple[str, ...] = (
     "require_cpu_only",
 )
 
-#: Spec C.5: the fixed numerical policy, in the order the specification prints
-#: it.  A tuning axis in disguise would be a different policy, so it is data.
-NUMERICAL_POLICY: Final[tuple[tuple[str, int], ...]] = (
-    ("lbfgs", 200),
-    ("nm", 1000),
-    ("powell", 1000),
+#: Spec C.5: the fixed numerical policy, in the order the specification prints it, read from
+#: ``benchmarks.sarima_baseline`` rather than redeclared, so this module and
+#: ``select_order_by_aicc`` (the 6a.2.4 notebook path) cannot drift onto different iteration
+#: caps for the same registered method (C2, HTM3 review of PR #217).
+NUMERICAL_POLICY: Final[tuple[tuple[str, int], ...]] = tuple(
+    (method, AICC_METHOD_MAXITER[method]) for method in AICC_METHOD_LADDER
 )
 
 _LADDER_LABELS: Final[dict[str, str]] = {
@@ -292,6 +300,7 @@ class SarimaFit(Protocol):
     mle_retvals: dict[str, object]
     arroots: NDArray[np.complex128]
     maroots: NDArray[np.complex128]
+    aicc: float
 
     def get_forecast(self, steps: int) -> SarimaForecastPath: ...
 
@@ -834,20 +843,21 @@ def xgboost_adapter(
 
 
 # --------------------------------------------------------------------------
-# Bridge: a typed seam, fail-closed until PR #193 lands
+# Bridge: a typed seam, fail-closed until an estimator matching this shape is wired in
 # --------------------------------------------------------------------------
 
-#: The exact upstream dependency the six C.4 configurations wait on.  Named here
-#: so a readiness report, an error message and a test all quote one string.
+#: The exact reason the six C.4 configurations cannot be fitted through this seam yet.
+#: Named here so a readiness report, an error message and a test all quote one string.
 BRIDGE_BLOCKER: Final = (
-    "PR #193 (the adopted classical bridge benchmark) has not landed: no bridge estimator "
-    "exists in src/abacus_core/benchmarks, so B1-B6 cannot be fitted, and this package will "
-    "not implement a replacement estimator to hide the gap"
+    "abacus_core.benchmarks.bridge_baseline.bridge_benchmark exists but is batched over every "
+    "fold and horizon at once, not the per-fold BridgeEstimator shape this seam expects; no "
+    "adapter wraps it, so B1-B6 cannot be fitted here, and this package will not implement a "
+    "replacement estimator to hide the gap"
 )
 
 
 class BridgeUnavailable(ReadinessError):
-    """The adopted bridge estimator is absent from this checkout (PR #193)."""
+    """No estimator matching this seam's per-fold :class:`BridgeEstimator` Protocol is wired in."""
 
 
 class BridgeModel(Protocol):
@@ -857,7 +867,7 @@ class BridgeModel(Protocol):
 
 
 class BridgeEstimator(Protocol):
-    """The typed seam PR #193 must satisfy: one deterministic OLS fit per fold/configuration."""
+    """The typed seam a bridge adapter must satisfy: one deterministic OLS fit per fold/configuration."""
 
     def fit(
         self,
@@ -897,9 +907,9 @@ def bridge_adapter(
 ) -> BridgeAdapterResult:
     """Fit one C.4 configuration through the injected seam, or refuse.
 
-    Without an estimator this raises :class:`BridgeUnavailable` naming PR #193.
-    It never returns a stand-in, a zero, or a home-made OLS bridge dressed as the
-    adopted benchmark: a fabricated bridge forecast would silently enter the
+    Without an estimator this raises :class:`BridgeUnavailable` naming
+    :data:`BRIDGE_BLOCKER`. It never returns a stand-in, a zero, or a home-made OLS bridge
+    dressed as the adopted benchmark: a fabricated bridge forecast would silently enter the
     benchmark panel and the MASE comparison.
     """
     ensure_validation_boundary([fold.fold_id])

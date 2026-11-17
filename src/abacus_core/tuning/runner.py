@@ -78,6 +78,7 @@ class ProviderStagedRunner:
     """
 
     provider: DataProvider
+    device: str = "cpu"
 
     def fold_windows(self, horizon: int) -> tuple[FoldWindow, ...]:
         """The validation fold geometry at ``horizon``, in the provider's order."""
@@ -125,6 +126,7 @@ class ProviderStagedRunner:
             neural=_NEURAL_SPECS[neural_id],
             lam=lam,
             seed=seed,
+            device=self.device,
         )
         labels = np.asarray(result.test_labels, dtype=np.float64).copy()
         predictions = np.asarray(result.test_predictions[:, 0], dtype=np.float64).copy()
