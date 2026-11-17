@@ -1,0 +1,99 @@
+"""Out-of-sample fits authorised by a freeze (PR-3.12, spec 2.2).
+
+``load_authority`` reads a freeze and the expected context it is verified
+against; ``frozen_specs`` builds the out-of-sample specs from the freeze's
+selected configurations.  ``run_frozen_matrix`` is the only door from a freeze to ``walkforward.run_matrix``:
+it passes the record through ``require_frozen``, then refuses any spec whose
+tuned settings differ from the selected configuration of its ``(horizon,
+supervision)`` cell, or whose seed is not an OOS seed.  Arms 2-5 inherit the
+Arm-1 cell, so the arm is not part of the lookup.  Nothing is fitted until
+every spec has passed.  It lives in ``tuning`` so ``model`` never imports
+``tuning``.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
+from typing import TypedDict
+
+from ..model.run_specs import RunSpec, enumerate_runs
+from ..model.walkforward import FitResult, FoldInputs, RunKey, run_matrix
+from .cli import expected_context
+from .freeze import ExpectedContext, FreezeRecord, FreezeViolation, SelectedConfig, load_frozen, require_frozen
+
+__all__ = ("frozen_specs", "load_authority", "run_frozen_matrix")
+
+
+def load_authority(freeze_path: str | Path, expect_path: str | Path) -> tuple[FreezeRecord, ExpectedContext]:
+    """The freeze at ``freeze_path`` and the context in ``expect_path`` (parsed as ``check-freeze --expect`` does),
+    returned only once ``require_frozen`` accepts them, so a caller fails before it builds any inputs."""
+    record, expected = load_frozen(freeze_path), expected_context(str(expect_path))
+    require_frozen(record, expected)
+    return record, expected
+
+
+def _cells(record: FreezeRecord) -> dict[tuple[int, str], SelectedConfig]:
+    return {(item.cell.horizon, item.cell.supervision): item.selected for item in record.cells}
+
+
+def _cell(cells: Mapping[tuple[int, str], SelectedConfig], horizon: int, case: str) -> SelectedConfig:
+    config = cells.get((horizon, case))
+    if config is None:
+        raise FreezeViolation(f"the freeze records no cell for h = {horizon}, {case}")
+    return config
+
+
+class _Settings(TypedDict):
+    lr: float
+    hidden: int
+    dropout: float
+    epochs: int
+    lam: float
+    short_lag_count: int
+    volatility_window: int
+    df_floor: int
+
+
+def _frozen_settings(config: SelectedConfig) -> _Settings:
+    return {"lr": config.neural.learning_rate, "hidden": config.neural.width,
+            "dropout": config.neural.shared_dropout, "epochs": config.neural.epochs, "lam": config.lambda_weight,
+            "short_lag_count": config.head.short_lag_count, "volatility_window": config.head.volatility_window,
+            "df_floor": config.df_floor}
+
+
+def frozen_specs(
+    record: FreezeRecord, fold_ids: Mapping[int, Sequence[int]], *, cases: Sequence[str]
+) -> tuple[RunSpec, ...]:
+    """Arm 1 at every OOS seed for each ``(horizon, folds)`` and case, carrying that cell's frozen settings."""
+    cells = _cells(record)
+    return tuple(sorted(
+        spec for horizon, folds in fold_ids.items() for case in cases
+        for spec in enumerate_runs(horizons=(horizon,), fold_ids=folds, seeds=record.policy.oos_seeds, cases=(case,),
+                                   **_frozen_settings(_cell(cells, horizon, case)))
+    ))
+
+
+def run_frozen_matrix(
+    specs: Sequence[RunSpec],
+    inputs_for: Callable[[RunKey], FoldInputs],
+    record: FreezeRecord,
+    expected: ExpectedContext,
+    *,
+    on_result: Callable[[FitResult], None] | None = None,
+    workers: int = 1,
+    device: str = "cpu",
+) -> tuple[FitResult, ...]:
+    """``run_matrix(specs, ...)`` once ``record`` verifies against ``expected`` and every spec is frozen."""
+    require_frozen(record, expected)
+    cells = _cells(record)
+    for spec in specs:
+        config = _cell(cells, spec.horizon, spec.case)
+        if spec.seed not in record.policy.oos_seeds:
+            raise FreezeViolation(f"seed {spec.seed} is not one of the frozen OOS seeds {list(record.policy.oos_seeds)}")
+        frozen: Mapping[str, object] = _frozen_settings(config)
+        differs = {k: (v, frozen[k]) for k, v in spec.hyperparameters.items() if v != frozen[k]}
+        if differs:
+            raise FreezeViolation(f"{spec} differs from the frozen h = {spec.horizon}, {spec.case} cell: {differs}")
+    return run_matrix(specs, inputs_for, on_result=on_result, workers=workers, device=device,
+                      freeze_digest=record.freeze_digest)
