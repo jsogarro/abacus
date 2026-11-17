@@ -3862,20 +3862,32 @@ the engine reads one runner; neither may reach for data itself, so this module
 owns the step from "the canonical as-of histories and folds" to that bundle.
 
 - `class FoldProvider(Protocol)` (`horizons`, `fold_ids(horizon)`,
-  `fold(horizon, fold_id)`) and `class DataProvider(FoldProvider, Protocol)`
-  (plus `node_ids`, `target_nodes` and `fold_inputs(horizon, fold_id)`): the
+  `fold(horizon, fold_id)`, `graph(horizon, fold_id, df_floor)` and
+  `class DataProvider(FoldProvider, Protocol)`
+  (plus `node_ids`, `target_nodes` and `fold_inputs(horizon, fold_id, df_floor)`): the
   contract. A fold's purge is exactly `h` months and its embargo at least
   `max(3, h − 1)`, so the geometry is horizon-specific.
+  The graph is answered **per floor**, because the residual-df floor is the one
+  graph axis DU-007 tunes (PR-11.3): a pair below the floor is not tested and
+  does not enter the BH family, so the three floors are three different graphs,
+  not one graph filtered three ways. `df_floor` defaults to
+  `INITIAL_DF_FLOOR` — the registered baseline, 30 — so a caller that does not
+  tune the floor is unchanged, and a floor the provider does not hold is refused
+  by name rather than substituted.
 - `class CanonicalInputs`: the real data path's inputs exactly as PR #201 and
   Arm 1 would supply them — folds per horizon, **unscaled as-of frames** per
   origin and the histories, the representation `levels`, the node order,
   `seasonal_nodes`, the target
-  positions, `lag_months`, `label_known_at`, per-`(horizon, fold)` graphs,
+  positions, `lag_months`, `label_known_at`,
+  per-`(horizon, fold, df floor)` graphs,
   `label_bound`, `endpoint_known_at`, `proxy_nodes` and DU-001's proxy
   metadata (`proxy_first_vintage` and `proxy_oldest_levels`). A proxy node
   without both is refused here, before any label table is built. The frames
   and histories must carry an entry for every origin a fold touches, training
-  and test alike.
+  and test alike. The graph map is validated at construction: every key is a
+  `(horizon, fold id, floor)` triple, the floor is one of `DF_FLOORS`, the
+  `FoldGraph.df_floor` equals its key's floor, and the fold is a validation fold
+  at that horizon.
   The bundle carries frames rather than ready-built `PanelTensor`s because
   D-044 makes the per-node scaler a fitted parameter of the fold: "It is fitted
   once, on the training rows of the history as known at the fold's first test
@@ -3902,9 +3914,13 @@ owns the step from "the canonical as-of histories and folds" to that bundle.
   `ReadinessError` rather than fabricating it when no held-out origin has a
   realised CPI label. `node_present` comes from each origin's own as-of panel,
   so D-052 presence cannot leak a later vintage.
-  `provider_readiness(inputs)` reports the same state as data.
+  `graph(horizon, fold_id, df_floor)` returns the floor's graph or refuses,
+  naming the horizon, the fold, the requested floor and the floors the bundle
+  does hold. `provider_readiness(inputs)` reports the same state as data, and
+  names each `(horizon, fold)` whose floors are incomplete.
 - `class SyntheticProvider(periods=84, train_months=36, seed=0, horizons=(1,),
-  seasonal_nodes=…, proxy_nodes=())`: a tests-only provider that manufactures
+  seasonal_nodes=…, proxy_nodes=(), folds_per_horizon=1, fold_step_months=6)`: a
+  tests-only provider that manufactures
   a `CanonicalInputs` bundle from seeded exponential random walks and
   delegates to `RealDataProvider`, so the synthetic and real paths share one
   assembly. It says "synthetic" in its own name and is not the adopted data
@@ -3926,18 +3942,23 @@ decision in the provider — and it adds only three things.
     profile, base neural profile, lambda and df floor, fits one fold through
     `fit_one_fold`, and returns the origin-aligned `ResultRecord` (CPI column,
     the fold's realised `scoring_labels`, and a finite-label mask). It refuses a
-    screening id, a call naming more than one fold, and a candidate whose df
-    floor is not the floor the provider's graph was screened at — building a
-    graph at another floor is the tuning-graph follow-up, not a runner
-    substitution. A provider failure propagates rather than becoming a score.
+    screening id and a call naming more than one fold. The candidate's df floor
+    is passed to `fold_inputs`, so a cross-block candidate at floor 15 or 20 is
+    fitted on that floor's graph; a floor the provider does not hold is refused
+    there, naming the floor and the floors present, and the runner re-checks the
+    served graph's own `df_floor` so a provider that ignored the argument cannot
+    fit one floor while recording another. A provider failure propagates rather
+    than becoming a score.
   - `run_head_screen(horizon, head_id)` screens one A.7.1 head profile across
     every fold at the horizon through `screen_head` and returns a
     `HeadScreenRecord`. It refuses an unapproved head id.
 
 `tests/shared/test_tuning_runner.py` covers the record's alignment and labels,
-the three refusals, the screen across folds, and the decoder-zero contract from
-both ends: `STGNN(..., decoder_zero=True)` bitwise equal to
-`linear_prediction`, and `screen_head` bitwise equal to a fit's own
+the refusals, the screen across folds, the floor pass-through and the refused
+floor-ignoring provider, a `forecast_all` cell fitted at its lambda through the
+runner, and the decoder-zero contract from both
+ends: `STGNN(..., decoder_zero=True)` bitwise equal to `linear_prediction` with a
+deliberately non-zero decoder, and `screen_head` bitwise equal to a fit's own
 `test_step_zero_predictions`.
 
 ### tuning/graph.py — Task 6a.1.2

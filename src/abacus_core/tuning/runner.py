@@ -17,12 +17,13 @@ it adds exactly three things:
 
 WHAT IT REFUSES, AND WHY
     A screening id passed to ``run`` is refused: the head screen is not a
-    pipeline configuration and must never enter the selection pool.  A spec whose
-    df floor is not the floor the provider's graph was screened at is refused
-    rather than silently fitted at the wrong floor — building a graph at another
-    floor is the tuning-graph follow-up, not a substitution a runner may make.
-    A provider failure propagates: an unexpected schema, alignment or leakage
-    failure must stop the run, never become a score (spec 2.5).
+    pipeline configuration and must never enter the selection pool.  The candidate's
+    df floor is passed to the provider, which serves the floor it was asked for or
+    raises ``ReadinessError``; the runner does not substitute one, and it re-checks
+    the served graph's own floor so a provider that ignored the argument cannot fit
+    one floor while recording another.  A provider failure propagates: an unexpected
+    schema, alignment or leakage failure must stop the run, never become a score
+    (spec 2.5).
 """
 from __future__ import annotations
 
@@ -41,7 +42,7 @@ from ..model.fold_fit import (
 )
 from ..timing import FoldWindow
 from .protocol import Cell
-from .providers import DataProvider, ReadinessError
+from .providers import DataProvider
 from .registry import HEAD_PROFILES, NEURAL_PROFILES
 from .search import (
     HeadScreenRecord,
@@ -110,12 +111,14 @@ class ProviderStagedRunner:
                 f"{config_id!r} does not name a complete head, neural profile and df floor"
             )
         fold_id = folds[0]
-        inputs = self.provider.fold_inputs(cell.horizon, fold_id)
+        inputs = self.provider.fold_inputs(cell.horizon, fold_id, floor)
         if inputs.graph.df_floor != floor:
-            raise ReadinessError(
-                f"{config_id}: the fold's graph was screened at df floor "
-                f"{inputs.graph.df_floor}, not {floor}; building a graph at "
-                "another floor is the tuning-graph follow-up, not a runner substitution"
+            # The provider is contracted to serve the floor it was asked for, and the
+            # floor is a tuned axis: a provider that ignored it would fit the registered
+            # search on one floor while recording another.
+            raise ContractViolation(
+                f"{config_id!r} asks for df floor {floor}, but the provider served a graph "
+                f"recorded at floor {inputs.graph.df_floor}"
             )
         result = fit_one_fold(
             inputs,

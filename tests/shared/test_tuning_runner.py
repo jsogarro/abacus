@@ -21,6 +21,7 @@ a canonical history or claims a forecast result.
 
 from __future__ import annotations
 
+from dataclasses import replace
 import unittest
 
 import numpy as np
@@ -35,6 +36,8 @@ from abacus_core.model.decomposition import (
 )
 from abacus_core.model.decoder import MLPDecoder, STGNN
 from abacus_core.model.fold_fit import (
+    FoldFitError,
+    FoldInputs,
     HeadSpec,
     NeuralSpec,
     fit_one_fold,
@@ -45,7 +48,7 @@ from abacus_core.model.fold_fit import (
 from abacus_core.model.rgat import RGATStack
 from abacus_core.model.tcn import KERNEL_SIZE, CausalTCN, dilations_for_horizon, receptive_field
 from abacus_core.tuning.protocol import Cell
-from abacus_core.tuning.providers import ReadinessError, SyntheticProvider
+from abacus_core.tuning.providers import ReadinessError, RealDataProvider, SyntheticProvider
 from abacus_core.tuning.runner import ProviderStagedRunner
 
 HEAD = HeadSpec(3, 12)
@@ -93,11 +96,21 @@ class RunnerRecordTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractViolation, "one fold per call"):
             runner.run(cell(), "I-N9", 0, (0, 1))
 
-    def test_a_floor_the_graph_was_not_screened_at_is_refused(self) -> None:
-        runner = ProviderStagedRunner(provider())
-        # C-A4-N9-G15 asks for floor 15; the synthetic bundle's graph is floor 30.
-        with self.assertRaisesRegex(ReadinessError, "df floor"):
+    def test_a_floor_the_bundle_does_not_hold_is_refused(self) -> None:
+        synthetic = provider()
+        partial = replace(
+            synthetic.canonical_inputs,
+            graphs={k: v for k, v in synthetic.canonical_inputs.graphs.items() if k[2] != 15},
+        )
+        runner = ProviderStagedRunner(RealDataProvider(partial))
+        with self.assertRaisesRegex(ReadinessError, "floor 15"):
             runner.run(cell(), "C-A4-N9-G15", 0, (0,))
+
+    def test_a_floor_15_candidate_runs_when_the_bundle_holds_it(self) -> None:
+        runner = ProviderStagedRunner(provider())
+        record = runner.run(cell(), "C-A4-N9-G15", 0, (0,))
+        self.assertTrue(record.complete)
+        self.assertEqual(record.predictions.shape, record.labels.shape)
 
     def test_the_fold_geometry_is_the_provider_s(self) -> None:
         runner = ProviderStagedRunner(provider())
@@ -161,6 +174,12 @@ class DecoderZeroContractTests(unittest.TestCase):
 
     def test_the_model_s_zero_decoder_returns_the_linear_prediction(self) -> None:
         model, x = self._model_and_inputs()
+        # The decoder's output layer starts at zero, so a fresh model would pass
+        # with the flag disabled.  Make it non-zero first, so the flag is what
+        # produces the identity rather than the initialisation.
+        with torch.no_grad():
+            model.decoder.out.weight.fill_(0.5)
+            model.decoder.out.bias.fill_(0.25)
         ar_features = torch.from_numpy(self.test_rows.ar_matrix).to(torch.float32)
         spread_features = torch.from_numpy(self.test_rows.spread_matrix).to(torch.float32)
         expected = linear_prediction(
@@ -175,11 +194,21 @@ class DecoderZeroContractTests(unittest.TestCase):
                 terms,
                 decoder_zero=True,
             )
+            live = model(
+                x,
+                self.inputs.graph.edge_index,
+                self.inputs.graph.edge_type,
+                terms,
+            )
         # Bitwise: the flag must bypass the decoder entirely, not merely shrink it.
         np.testing.assert_array_equal(
             out.pred[:, 0].detach().to(torch.float64).numpy(), expected
         )
         self.assertTrue(bool(torch.equal(out.g, torch.zeros_like(out.g))))
+        # And the live path must differ, or the assertion above proves nothing.
+        self.assertFalse(
+            np.array_equal(live.pred[:, 0].detach().to(torch.float64).numpy(), expected)
+        )
 
     def test_the_screen_matches_a_fit_s_step_zero_predictions(self) -> None:
         screen = screen_head(self.inputs, HEAD)
@@ -204,6 +233,71 @@ class DecoderZeroContractTests(unittest.TestCase):
         runner = ProviderStagedRunner(provider())
         with self.assertRaisesRegex(ContractViolation, "not an approved head profile"):
             runner.run_head_screen(1, "A99")
+
+
+class _FloorIgnoringProvider(SyntheticProvider):
+    """A provider that serves its floor-30 graph whatever floor it is asked for.
+
+    No shipped provider does this, which is exactly why the runner re-checks the
+    served graph's own floor: a third-party ``DataProvider`` that ignored the
+    argument would otherwise fit one floor while recording another.
+    """
+
+    def fold_inputs(self, horizon: int, fold_id: int, df_floor: int = 30) -> FoldInputs:
+        return super().fold_inputs(horizon, fold_id, 30)
+
+
+class FloorPassThroughTests(unittest.TestCase):
+    """The floor is a tuned axis, so the runner checks what it was actually served."""
+
+    def test_a_provider_that_ignores_the_floor_is_refused(self) -> None:
+        runner = ProviderStagedRunner(_FloorIgnoringProvider(horizons=(1,)))
+        with self.assertRaisesRegex(
+            ContractViolation, "served a graph recorded at floor 30"
+        ):
+            runner.run(cell(), "C-A4-N9-G15", 0, (0,))
+
+    def test_a_provider_that_honours_the_floor_is_accepted(self) -> None:
+        runner = ProviderStagedRunner(provider())
+        record = runner.run(cell(), "C-A4-N9-G15", 0, (0,))
+        self.assertTrue(record.complete)
+
+
+class ForecastAllLambdaTests(unittest.TestCase):
+    """A.11 / D-062: lambda > 0 must change the fit, not only the label on it.
+
+    Every other runner test uses the ``cpi_only`` cell, so nothing exercised the
+    auxiliary loss.  A bundle that carries auxiliary targets and a lambda above
+    zero has to move the trained weights and the reported losses.
+    """
+
+    def test_lambda_changes_the_fit_when_auxiliary_targets_exist(self) -> None:
+        inputs = provider().fold_inputs(1, 0)
+        self.assertGreater(len(inputs.target_nodes), 1)      # auxiliaries present
+        cpi_only = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.0, seed=0)
+        forecast_all = fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.2, seed=0)
+        self.assertNotEqual(cpi_only.losses, forecast_all.losses)
+        self.assertFalse(
+            np.array_equal(cpi_only.test_predictions, forecast_all.test_predictions)
+        )
+
+    def test_the_runner_fits_a_forecast_all_cell_at_its_lambda(self) -> None:
+        """The cell's supervision is what carries lambda into the fit (D-062, A.11)."""
+        runner = ProviderStagedRunner(provider())
+        cpi_only = runner.run(cell("cpi_only"), "C-A4-N9-G30", 0, (0,))
+        forecast_all = runner.run(cell("forecast_all"), "C-A4-N9-G30", 0, (0,))
+
+        self.assertTrue(cpi_only.complete)
+        self.assertTrue(forecast_all.complete)
+        self.assertEqual(cpi_only.config_id, forecast_all.config_id)
+        # Same head, neural row, floor and seed: only the auxiliary loss differs, so
+        # identical predictions would mean the runner dropped the cell's lambda.
+        self.assertFalse(np.array_equal(cpi_only.predictions, forecast_all.predictions))
+
+    def test_lambda_is_an_approved_value(self) -> None:
+        inputs = provider().fold_inputs(1, 0)
+        with self.assertRaisesRegex(FoldFitError, "not one of"):
+            fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.7, seed=0)
 
 
 if __name__ == "__main__":
