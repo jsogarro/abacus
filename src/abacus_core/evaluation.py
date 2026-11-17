@@ -20,6 +20,33 @@ forecast-all run"). Rank IC is explicitly out of V1 scope (deferred to V2 per
 the task's own title); ``rank_ic`` raises rather than silently returning a
 number nothing here has validated.
 
+NOTHING HERE POOLS ACROSS HORIZONS (HTM3/bonniewng review of PR #221, CRITICAL
+1, HIGH 1). A frame mixing h=1 and h=12 rows has error magnitudes that differ by
+an order of magnitude; blending them gives a plausible-looking number between the
+two true ones, not a metric. Every per-row function below (``mase_score``,
+``rmse``, ``mae``, ``directional_accuracy``) therefore requires an ``h`` column
+and raises if the frame it is given holds more than one distinct value, matching
+``benchmarks.harness``'s own per-``(fold_id, h)`` grouping rather than trusting
+the caller to have pre-filtered. ``mase_denominator`` additionally takes
+``horizon`` as an explicit parameter and raises if ``frame`` carries any row at
+a different horizon, so ``denominators`` built across multiple calls -- one per
+horizon -- cannot collide: it is keyed by the composite ``(fold_id, h)`` pair,
+never ``fold_id`` alone, matching ``harness.py``'s own ``(fold_id, horizon_m)``
+key (``comparison_table``, evaluation.py's established precedent).
+
+NOTHING HERE SCORES A PARTIAL SEED ENSEMBLE (CRITICAL 3, bonniewng must-fix 2).
+Amendment 4 (#218, PR-15.6) sets 3 seeds for validation and 5 out of sample and
+says no partial ensemble is scored; ``ensemble_mean_forecast`` and
+``score_with_seed_dispersion`` take the expected seed set as an explicit
+``expected_seeds`` argument (default ``OOS_SEEDS``; pass
+``abacus_core.tuning.protocol.VALIDATION_SEEDS`` for the validation period) and
+raise unless every one of those seeds is present, shares the identical origin
+index, and is finite throughout -- the precedent is
+``tuning.selection.pooled_ensemble_mse`` (``walkforward.ensemble`` exists only
+on an unmerged branch, not on ``main``). Plain ``pandas`` ``.mean(axis=1)``
+silently skips a missing seed or a missing origin instead of refusing, so this
+module validates completeness itself rather than trusting the caller.
+
 WHY THIS IS A SEPARATE MODULE FROM ``benchmarks.harness``
     ``harness`` is specific to the fixed six-benchmark panel's adapter shape
     (one frame per named benchmark, scored and compared as a panel). This
@@ -44,6 +71,7 @@ import pandas as pd
 from .benchmarks.harness import _directional_hits
 from .experiment_contracts import last_label_eligible_origin
 from .timing import FoldWindow
+from .tuning.protocol import OOS_SEEDS
 
 __all__ = (
     "mase_denominator", "MaseResult", "mase_score", "ratio_vs_reference",
@@ -53,20 +81,47 @@ __all__ = (
 )
 
 
+def _require_single_horizon(frame: pd.DataFrame, *, function_name: str) -> int:
+    """Raise unless ``frame`` carries an ``h`` column with exactly one distinct
+    value, and return it. Every per-row metric in this module pools nothing
+    across horizons (HIGH 1, HTM3 review of PR #221): the target's error scale
+    differs by an order of magnitude between, say, h=1 and h=12, so a frame
+    spanning more than one silently blends two different metrics into one
+    plausible-looking number.
+    """
+    if "h" not in frame.columns:
+        raise ValueError(f"{function_name} requires an 'h' column; it pools nothing across horizons")
+    distinct = sorted(int(value) for value in pd.unique(frame["h"]))
+    if len(distinct) != 1:
+        raise ValueError(f"{function_name} pools nothing across horizons; frame holds h values {distinct}")
+    return distinct[0]
+
+
 def mase_denominator(
     frame: pd.DataFrame, fold: FoldWindow, horizon: int, *, forecast_column: str = "forecast",
 ) -> float:
     """PR-15.1's MASE denominator (Task 6b.1.1): the matched-horizon random walk's
     mean absolute error on this fold's own training window.
 
-    ``frame`` must carry ``origin``, ``target_value``, ``target_known_at`` and
-    ``forecast_column`` (the matched-horizon random walk's own forecast -- never
-    another model's). Restricted to training origins at or before
-    ``last_label_eligible_origin`` whose label was already published by the
-    fold's own test start, mirroring the notebook's own ``mase_denominator_rw``
-    (Task 5.1.4) as a reusable, independently tested scorer: the fold positions
-    and that bound already apply the purge, so this does not purge a second time.
+    ``frame`` must carry ``h``, ``origin``, ``target_value``, ``target_known_at``
+    and ``forecast_column`` (the matched-horizon random walk's own forecast --
+    never another model's), and raises if any row's ``h`` differs from
+    ``horizon`` (a stacked multi-horizon frame otherwise pools error scales
+    across horizons silently -- bonniewng review of PR #221, "new must fix 1").
+    Restricted to training origins at or before ``last_label_eligible_origin``
+    whose label was already published by the fold's own test start, mirroring
+    the notebook's own ``mase_denominator_rw`` (Task 5.1.4) as a reusable,
+    independently tested scorer: the fold positions and that bound already
+    apply the purge, so this does not purge a second time.
     """
+    if "h" not in frame.columns:
+        raise ValueError("mase_denominator requires an 'h' column; it pools nothing across horizons")
+    mismatched = sorted(int(value) for value in pd.unique(frame.loc[frame["h"] != horizon, "h"]))
+    if mismatched:
+        raise ValueError(
+            f"mase_denominator pools nothing across horizons; frame holds h values {mismatched} "
+            f"but horizon={horizon} was requested"
+        )
     origins = pd.DatetimeIndex(frame["origin"])
     grid = pd.DatetimeIndex(fold.month_ends)
     train_origins = grid[list(fold.train_positions)]
@@ -102,20 +157,38 @@ class MaseResult:
 
 
 def mase_score(
-    frame: pd.DataFrame, denominators: Mapping[int, float], *, forecast_column: str = "forecast",
+    frame: pd.DataFrame, denominators: Mapping[tuple[int, int], float], *, forecast_column: str = "forecast",
 ) -> MaseResult:
-    """Per-fold MASE (this model's fold MAE over ``denominators[fold_id]``), aggregated
-    as both the mean and the median across folds (A-14: "median-of-folds reported
-    alongside mean"). ``frame`` must carry ``fold_id``, ``target_value`` and
-    ``forecast_column``, already restricted to one horizon -- this function pools
-    nothing across horizons and does not know which horizon it was given.
+    """Per-fold MASE (this model's fold MAE over ``denominators[(fold_id, h)]``),
+    aggregated as both the mean and the median across folds (A-14: "median-of-
+    folds reported alongside mean"). ``frame`` must carry ``fold_id``, ``h``,
+    ``target_value`` and ``forecast_column``, restricted to one horizon -- this
+    function pools nothing across horizons and raises if it is given more than
+    one (CRITICAL 1, HTM3 review of PR #221).
+
+    ``denominators`` is keyed by the composite ``(fold_id, h)`` pair, never
+    ``fold_id`` alone: the same fold_id carries a different denominator at a
+    different horizon, matching ``benchmarks.harness.comparison_table``'s own
+    ``(fold_id, horizon_m)`` key. Raises if any row's ``fold_id`` is NaN (such a
+    row would otherwise be silently dropped by ``groupby``), if a needed
+    ``(fold_id, h)`` denominator is missing, or if a looked-up denominator is
+    non-finite or non-positive (a negative or zero scale is not a valid MASE
+    denominator, whatever its origin).
     """
+    horizon = _require_single_horizon(frame, function_name="mase_score")
+    if frame["fold_id"].isna().any():
+        raise ValueError("mase_score: frame has row(s) with a NaN fold_id")
     work = frame.assign(_abs_error=(frame[forecast_column] - frame["target_value"]).abs())
     per_fold_mae = work.groupby("fold_id")["_abs_error"].mean()
-    missing = [fold_id for fold_id in per_fold_mae.index if fold_id not in denominators]
+    keys = [(int(fold_id), horizon) for fold_id in per_fold_mae.index]
+    missing = sorted(key for key in keys if key not in denominators)
     if missing:
-        raise ValueError(f"no MASE denominator for fold_id(s) {sorted(missing)}")
-    scale = pd.Series({fold_id: denominators[fold_id] for fold_id in per_fold_mae.index})
+        raise ValueError(f"no MASE denominator for (fold_id, h): {missing}")
+    scale_values = [float(denominators[key]) for key in keys]
+    bad_scale = sorted(key for key, value in zip(keys, scale_values) if not np.isfinite(value) or value <= 0)
+    if bad_scale:
+        raise ValueError(f"MASE denominator must be finite and positive; got a bad value for (fold_id, h) {bad_scale}")
+    scale = pd.Series(scale_values, index=per_fold_mae.index)
     per_fold_mase = per_fold_mae / scale
     if per_fold_mase.empty or not np.isfinite(per_fold_mase.to_numpy(dtype=float)).all():
         raise ValueError("no finite per-fold MASE values")
@@ -125,36 +198,75 @@ def mase_score(
 def ratio_vs_reference(
     frame: pd.DataFrame, reference_frame: pd.DataFrame, *, forecast_column: str = "forecast",
 ) -> float:
-    """A-14's separate ratio against a reference model (e.g. Atkeson-Ohanian): this
-    model's MAE divided by the reference's, both over whatever rows the caller has
-    already restricted both frames to (their shared scoreable set).
+    """A-14's separate ratio against a reference model (e.g. Atkeson-Ohanian):
+    this model's MAE divided by the reference's, both restricted to the
+    identical shared ``(fold_id, h, origin)`` row set -- never whatever rows
+    each frame happens to carry on its own (CRITICAL 2, HTM3 review of PR #221):
+    a different NaN pattern between the two would otherwise give a silently
+    different ratio. Matches ``benchmarks.harness.comparison_table``'s own
+    restriction to a common scoreable set before any ratio is computed. Raises
+    unless ``frame`` and ``reference_frame`` carry the identical key set.
     """
-    model_mae = float((frame[forecast_column] - frame["target_value"]).abs().mean())
-    reference_mae = float((reference_frame[forecast_column] - reference_frame["target_value"]).abs().mean())
+    required = ("fold_id", "h", "origin")
+    for name, candidate in (("frame", frame), ("reference_frame", reference_frame)):
+        missing_columns = [column for column in required if column not in candidate.columns]
+        if missing_columns:
+            raise ValueError(f"{name} must carry {required}; missing {missing_columns}")
+    model_keys = set(frame[list(required)].itertuples(index=False, name=None))
+    reference_keys = set(reference_frame[list(required)].itertuples(index=False, name=None))
+    if model_keys != reference_keys:
+        raise ValueError(
+            "ratio_vs_reference requires frame and reference_frame to share the identical "
+            f"(fold_id, h, origin) set; {len(model_keys - reference_keys)} row(s) only in frame, "
+            f"{len(reference_keys - model_keys)} only in reference_frame"
+        )
+    model_mae = mae(frame, forecast_column=forecast_column)
+    reference_mae = mae(reference_frame, forecast_column=forecast_column)
     if not np.isfinite(reference_mae) or reference_mae == 0.0:
         return float("nan")
     return model_mae / reference_mae
 
 
 def rmse(frame: pd.DataFrame, *, forecast_column: str = "forecast") -> float:
-    """Root mean squared error on the target scale (A-14)."""
+    """Root mean squared error on the target scale (A-14), over whichever
+    single horizon's rows ``frame`` holds -- raises if it holds more than one
+    (HIGH 1, HTM3 review of PR #221): pooling h=1 and h=12 error magnitudes is
+    not a metric, since the target's variance differs by an order of magnitude
+    across horizons.
+    """
+    _require_single_horizon(frame, function_name="rmse")
     error = (frame[forecast_column] - frame["target_value"]).to_numpy(dtype=float)
     return float(np.sqrt(np.mean(error ** 2)))
 
 
 def mae(frame: pd.DataFrame, *, forecast_column: str = "forecast") -> float:
-    """Mean absolute error on the target scale (A-14)."""
+    """Mean absolute error on the target scale (A-14), restricted the same way as ``rmse``."""
+    _require_single_horizon(frame, function_name="mae")
     error = (frame[forecast_column] - frame["target_value"]).to_numpy(dtype=float)
     return float(np.mean(np.abs(error)))
 
 
-def directional_accuracy(frame: pd.DataFrame, prior_actuals: Mapping[int, "pd.Series[float]"]) -> float:
+def directional_accuracy(
+    frame: pd.DataFrame, prior_actuals: Mapping[int, "pd.Series[float]"], *, forecast_column: str = "forecast",
+) -> float:
     """A-14's directional accuracy on inflation ACCELERATION, never the degenerate
     YoY-level sign; reuses ``abacus_core.benchmarks.harness``'s own tested
     implementation (same rule, same tie-exclusion) rather than a second copy,
-    restricted here to whichever single frame the caller passes in.
+    restricted to whichever single horizon ``frame`` holds -- raises if it
+    holds more than one (HIGH 1, HTM3 review of PR #221), matching ``rmse``/
+    ``mae`` above.
+
+    ``_directional_hits`` reads a column literally named ``"forecast"``
+    (``harness.py``'s own convention); without ``forecast_column`` this
+    function previously ignored any renamed forecast column entirely, so e.g.
+    ``score_with_seed_dispersion(..., forecast_column="yhat")`` would silently
+    score a stale ``"forecast"`` column instead of the real ``"yhat"`` one
+    (bonniewng review of PR #221, "new must fix 3"). ``forecast_column`` is
+    therefore renamed onto ``"forecast"`` internally before the call.
     """
-    hits = _directional_hits(frame, prior_actuals)
+    _require_single_horizon(frame, function_name="directional_accuracy")
+    work = frame if forecast_column == "forecast" else frame.assign(forecast=frame[forecast_column])
+    hits = _directional_hits(work, prior_actuals)
     if not len(hits):
         return float("nan")
     counted = hits["counted"]
@@ -169,7 +281,11 @@ def r_squared(y_true: Sequence[float], y_pred: Sequence[float]) -> float:
     pair: the forecast-all arm's real auxiliary targets are not yet defined (D-063),
     so this takes plain arrays rather than assuming any particular auxiliary-target
     shape. Non-finite pairs are dropped; raises if nothing is left or if ``y_true``
-    has zero variance (R^2 is undefined against a constant target).
+    has EXACTLY zero variance (R^2 is undefined against a constant target). A
+    near-flat but non-zero-variance target is not guarded against and can still
+    return an extreme value (LOW, HTM3/bonniewng review of PR #221: D-091
+    previously overstated this as "refuses rather than scoring a near-flat
+    target" -- the guard is exact-zero-variance only).
     """
     true_array = np.asarray(y_true, dtype=float)
     pred_array = np.asarray(y_pred, dtype=float)
@@ -186,15 +302,47 @@ def r_squared(y_true: Sequence[float], y_pred: Sequence[float]) -> float:
     return 1.0 - residual / total
 
 
-def ensemble_mean_forecast(seed_predictions: Mapping[int, "pd.Series[float]"]) -> "pd.Series[float]":
+def ensemble_mean_forecast(
+    seed_predictions: Mapping[int, "pd.Series[float]"], *, expected_seeds: tuple[int, ...] = OOS_SEEDS,
+) -> "pd.Series[float]":
     """A-14's seed-aggregation rule, the averaging half: average the seeds'
     predictions FIRST, so the caller computes the error once against the
     ensemble-mean forecast (the primary, "honest deployment" object) rather than
     averaging five already-computed per-seed errors.
+
+    Requires ``seed_predictions`` to cover exactly ``expected_seeds`` (default
+    ``OOS_SEEDS``; Amendment 4/#218/PR-15.6 sets 5 seeds out of sample and 3 for
+    validation -- pass ``expected_seeds=abacus_core.tuning.protocol.
+    VALIDATION_SEEDS`` there), every seed sharing the identical origin index,
+    and every seed finite throughout. Plain ``pandas`` ``.mean(axis=1)`` silently
+    skips a missing seed or a missing origin instead of refusing; Amendment 4
+    says no partial ensemble is ever scored, so this validates completeness
+    itself rather than trusting the caller (CRITICAL 3, HTM3 review of PR #221).
+    The precedent is ``tuning.selection.pooled_ensemble_mse`` -- not
+    ``walkforward.ensemble``, which exists only on an unmerged branch, not on
+    ``main`` (bonniewng correction).
     """
-    if not seed_predictions:
-        raise ValueError("seed_predictions must be nonempty")
-    frame = pd.DataFrame(dict(seed_predictions))
+    if not expected_seeds:
+        raise ValueError("expected_seeds must be nonempty")
+    provided = tuple(sorted(seed_predictions))
+    if provided != tuple(sorted(expected_seeds)):
+        missing = [seed for seed in expected_seeds if seed not in seed_predictions]
+        extra = [seed for seed in provided if seed not in expected_seeds]
+        raise ValueError(
+            f"seed_predictions must cover exactly seeds {expected_seeds}; missing {missing}, unexpected {extra}"
+        )
+    reference_seed = expected_seeds[0]
+    reference_index = seed_predictions[reference_seed].index
+    for seed in expected_seeds:
+        series = seed_predictions[seed]
+        if not series.index.equals(reference_index):
+            raise ValueError(
+                f"seed {seed} covers a different set of origins than seed {reference_seed}; "
+                "every seed must share one index"
+            )
+        if not np.isfinite(series.to_numpy(dtype=float)).all():
+            raise ValueError(f"seed {seed} has a non-finite prediction; a partial ensemble is never scored")
+    frame = pd.DataFrame({seed: seed_predictions[seed] for seed in expected_seeds})
     return frame.mean(axis=1)
 
 
@@ -214,6 +362,7 @@ def score_with_seed_dispersion(
     frame: pd.DataFrame,
     *,
     forecast_column: str = "forecast",
+    expected_seeds: tuple[int, ...] = OOS_SEEDS,
 ) -> SeedDispersion:
     """Score ``metric_fn`` on the ensemble-mean forecast (primary, A-14) and on each
     individual seed's own forecast (the per-seed dispersion A-14 asks to be
@@ -222,15 +371,24 @@ def score_with_seed_dispersion(
     ``mase_score`` returns a ``MaseResult``, so pass e.g.
     ``lambda f: mase_score(f, denominators).mean`` for MASE.
 
+    ``expected_seeds`` (default ``OOS_SEEDS``) is forwarded to
+    ``ensemble_mean_forecast``, so a partial ensemble is refused before any
+    value is reported rather than returning a finite ensemble value and a
+    finite dispersion over whatever seeds happened to be present (bonniewng
+    review of PR #221, "new must fix 2").
+
     Dispersion is the sample standard deviation (``ddof=1``) across the
     individual seeds' own metric values; a single seed reports dispersion 0.0
-    rather than raising, since one seed is a degenerate but legal ensemble.
+    rather than raising when the caller explicitly declares
+    ``expected_seeds=(that one seed,)`` -- one seed is a degenerate but legal
+    ensemble only when declared, never by silently falling short of the default.
     """
-    ensemble = ensemble_mean_forecast(seed_predictions)
+    ensemble = ensemble_mean_forecast(seed_predictions, expected_seeds=expected_seeds)
     ensemble_frame = frame.assign(**{forecast_column: ensemble.reindex(frame.index).to_numpy()})
     ensemble_value = float(metric_fn(ensemble_frame))
     per_seed_values: dict[int, float] = {}
-    for seed, prediction in seed_predictions.items():
+    for seed in expected_seeds:
+        prediction = seed_predictions[seed]
         seed_frame = frame.assign(**{forecast_column: prediction.reindex(frame.index).to_numpy()})
         per_seed_values[seed] = float(metric_fn(seed_frame))
     values = list(per_seed_values.values())
@@ -245,7 +403,14 @@ def n_eff(frame: pd.DataFrame, horizon: int) -> float:
     is whatever already-scored set the caller is reporting a statistic for -- this
     function does not itself restrict to a scoreable mask, matching
     ``benchmarks.harness.comparison_table``'s own ``n_eff = n_scored / h`` convention.
+
+    Raises for a non-positive ``horizon``: zero already raises cleanly via
+    ``ZeroDivisionError``, but a negative horizon previously returned a
+    meaningless negative value with no validation at all (LOW, bonniewng
+    correction to the HTM3 review of PR #221).
     """
+    if horizon <= 0:
+        raise ValueError(f"n_eff requires horizon > 0; got {horizon}")
     return float(len(frame)) / horizon
 
 

@@ -3102,65 +3102,110 @@ produces them.
 
 ### Public API
 
+Nothing here pools across horizons or scores a partial seed ensemble
+(HTM3/bonniewng review of PR #221, CRITICAL 1-3, HIGH 1): every per-row
+metric below requires an `h` column and raises if its frame holds more than
+one distinct value, and `mase_denominator`/`mase_score` key `denominators`
+by the composite `(fold_id, h)` pair, never `fold_id` alone, matching
+`benchmarks.harness`'s own `(fold_id, horizon_m)` key.
+
 - `mase_denominator(frame, fold, horizon, *, forecast_column="forecast") ->
   float`: generalizes the notebook's own `mase_denominator_rw` (Task 5.1.4) --
   mean absolute matched-horizon-RW training error, restricted to `fold`'s own
   training origins at or before `last_label_eligible_origin(fold, horizon)`.
-  Raises if no training row is eligible, or if every eligible error is zero
-  or non-finite (a scale of zero or less is not a valid MASE denominator).
+  Raises if `frame` lacks an `h` column, if any row's `h` differs from
+  `horizon`, if no training row is eligible, or if every eligible error is
+  zero or non-finite (a scale of zero or less is not a valid MASE
+  denominator).
 - `MaseResult(mean, median, per_fold)`, `mase_score(frame, denominators, *,
   forecast_column="forecast") -> MaseResult`: per-`fold_id` MASE (mean
-  absolute `frame` error divided by that fold's own denominator), never
+  absolute `frame` error divided by `denominators[(fold_id, h)]`), never
   pooled into one ratio across folds -- a fold that is easy or hard must not
-  silently average into every other fold's own score. Raises if `frame`
-  names a `fold_id` missing from `denominators`.
-- `ratio_vs_reference(model_frame, reference_frame) -> float`: `mae(model) /
-  mae(reference)`; NaN (not a raise) when the reference's own MAE is zero,
+  silently average into every other fold's own score. `denominators` is
+  keyed by the composite `(fold_id, h)` pair. Raises if `frame` holds more
+  than one horizon, has a NaN `fold_id`, names a `(fold_id, h)` missing from
+  `denominators`, or looks up a denominator that is non-finite or
+  non-positive.
+- `ratio_vs_reference(model_frame, reference_frame, *,
+  forecast_column="forecast") -> float`: `mae(model) / mae(reference)`,
+  restricted to the identical shared `(fold_id, h, origin)` row set between
+  the two frames -- raises unless they carry it, matching
+  `harness.comparison_table`'s own restriction to a common scoreable set
+  before any ratio is computed (never whatever rows each frame happens to
+  carry on its own). NaN (not a raise) when the reference's own MAE is zero,
   since a zero-error reference denominator has no meaningful ratio.
 - `rmse(frame, *, forecast_column="forecast") -> float`, `mae(frame, *,
-  forecast_column="forecast") -> float`: plain pooled error statistics over
-  every row in `frame`.
-- `directional_accuracy(frame, prior_actuals, *, forecast_column="forecast")
-  -> float`: reuses `benchmarks.harness`'s own private `_directional_hits`
-  (the `tuning` module's own precedent for a private cross-module import),
-  so the acceleration-sign definition stays singular across both modules;
-  NaN when no row is scoreable.
+  forecast_column="forecast") -> float`: plain error statistics over every
+  row in `frame`, restricted to the single horizon `frame` holds (raises
+  otherwise).
+- `directional_accuracy(frame, prior_actuals, *,
+  forecast_column="forecast") -> float`: reuses `benchmarks.harness`'s own
+  private `_directional_hits` (the `tuning` module's own precedent for a
+  private cross-module import), so the acceleration-sign definition stays
+  singular across both modules; restricted to the single horizon `frame`
+  holds (raises otherwise). `_directional_hits` itself requires an `h`
+  column and reads a column literally named `"forecast"`; `forecast_column`
+  is renamed onto `"forecast"` internally before the call, so a caller
+  scoring a differently-named column (e.g.
+  `score_with_seed_dispersion(..., forecast_column="yhat")`) is not silently
+  scored against a stale `"forecast"` column instead. NaN when no row is
+  scoreable.
 - `r_squared(y_true, y_pred) -> float`: a generic auxiliary R^2, not specific
-  to CPI inflation forecasting; raises on a shape mismatch, a zero-variance
-  `y_true`, or no finite pair (D-063's caveat: an auxiliary R^2 against a
-  near-flat target is not a meaningful fit statistic, so this function
-  refuses rather than returning a number next to zero variance).
-- `ensemble_mean_forecast(seed_predictions) -> pd.Series`: the per-origin
-  mean forecast across seeds; raises on an empty mapping.
+  to CPI inflation forecasting; raises on a shape mismatch, no finite pair,
+  or an EXACTLY zero-variance `y_true` (D-063's caveat). A near-flat but
+  non-zero-variance target is not guarded against and can still return an
+  extreme value.
+- `ensemble_mean_forecast(seed_predictions, *, expected_seeds=OOS_SEEDS) ->
+  pd.Series`: the per-origin mean forecast across seeds. Raises unless
+  `seed_predictions` covers exactly `expected_seeds` (Amendment 4/#218/
+  PR-15.6: 5 seeds out of sample, 3 for validation -- pass
+  `expected_seeds=abacus_core.tuning.protocol.VALIDATION_SEEDS` there), every
+  seed shares the identical origin index, and every seed is finite
+  throughout; a partial ensemble (a missing seed, or one seed missing an
+  origin) is never silently averaged as if it were complete.
 - `SeedDispersion(ensemble_value, per_seed_values, dispersion)`,
   `score_with_seed_dispersion(metric_fn, seed_predictions, frame, *,
-  forecast_column="forecast") -> SeedDispersion`: the primary value scores
-  the **ensemble-mean forecast**, not an average of each seed's own metric --
-  the two differ for any nonlinear metric. `dispersion` is the sample
+  forecast_column="forecast", expected_seeds=OOS_SEEDS) -> SeedDispersion`:
+  the primary value scores the **ensemble-mean forecast**, not an average of
+  each seed's own metric -- the two differ for any nonlinear metric.
+  `expected_seeds` is forwarded to `ensemble_mean_forecast`, so the same
+  seed-completeness requirement applies here. `dispersion` is the sample
   standard deviation (`ddof=1`) of each seed's own `metric_fn` value, `0.0`
-  for a single seed.
+  for a single seed when the caller explicitly declares
+  `expected_seeds=(that one seed,)`.
 - `n_eff(frame, horizon) -> float`: A-14's `n_eff ~= T_oos / h`, reported
   alongside every significance statistic; matches
   `benchmarks.harness.comparison_table`'s own `n_scored / h` convention,
-  generic over whichever already-scored frame the caller passes in.
+  generic over whichever already-scored frame the caller passes in. Raises
+  for a non-positive `horizon`.
 - `rank_ic(*args, **kwargs)`: raises `NotImplementedError` -- rank IC is V2
   scope (Task 6b.1.2); not implemented in V1.
 
 ### Tests
 
-`tests/shared/test_evaluation.py`: PR-19.1(a)'s own invariant -- the matched-
-horizon RW scored against itself over its own training window is exactly
-1.000 (floating-point tolerance) on every one of `blueprint_folds`' 104
-folds at every horizon in `(1, 3, 6, 12)` -- plus `mase_denominator`'s two
-raise cases, `mase_score`'s per-fold (never pooled) known-answer and
-missing-denominator cases, `ratio_vs_reference`'s known-answer and
-zero-reference-MAE cases, `rmse`/`mae` known answers, `directional_accuracy`'s
-known answer and no-scoreable-row case, `r_squared`'s
-perfect/mean-prediction/shape-mismatch/zero-variance/no-finite-pair cases,
-`ensemble_mean_forecast`'s averaging and empty-mapping cases,
+`tests/shared/test_evaluation.py` (46 cases): PR-19.1(a)'s own invariant --
+the matched-horizon RW scored against itself over its own training window is
+exactly 1.000 (floating-point tolerance) on every one of `blueprint_folds`'
+104 folds at every horizon in `(1, 3, 6, 12)` -- plus `mase_denominator`'s
+raise cases (no eligible row, zero scale, missing `h` column, a mismatched
+horizon, and the `target_known_at` publication filter actually changing the
+scale), `mase_score`'s per-fold (never pooled) known-answer, missing-h,
+missing-denominator, multi-horizon-raises, NaN-`fold_id`-raises and
+negative-denominator-raises cases, plus two cases built specifically to kill
+mutants the review's mutation testing found surviving (unequal denominators
+so mean differs from a pooled ratio; a skewed fold set so mean differs from
+median), `ratio_vs_reference`'s known-answer, zero-reference-MAE,
+mismatched-row-set and missing-column cases, `rmse`/`mae`'s known answer and
+multi-horizon-raises cases, `directional_accuracy`'s known answer,
+no-scoreable-row, multi-horizon-raises and `forecast_column`-is-honored
+cases, `r_squared`'s perfect/mean-prediction/shape-mismatch/zero-variance/
+no-finite-pair cases, `ensemble_mean_forecast`'s averaging, empty-mapping,
+partial-seed-set, missing-origin and non-finite-value raise cases,
 `score_with_seed_dispersion`'s ensemble-mean-vs-averaged-per-seed-error
-distinction, its sample-std dispersion and single-seed-zero cases, `n_eff`'s
-known answer and empty-frame case, and `rank_ic`'s `NotImplementedError`.
+distinction, its sample-std dispersion, explicitly-declared-single-seed-zero
+and partial-seed-set-raises cases, `n_eff`'s known answer, empty-frame,
+zero-horizon-raises and negative-horizon-raises cases, and `rank_ic`'s
+`NotImplementedError`.
 
 ---
 

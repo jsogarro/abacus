@@ -3673,6 +3673,7 @@ def t423_rw_source(position):
 
 t423_rw_frame = pd.DataFrame({
     "fold_id": t423_fold.fold_id,
+    "h": T423_H,
     "origin": t423_fold.month_ends,
     "target_value": t423_y,
     "target_known_at": t423_known_at,
@@ -3689,13 +3690,14 @@ assert len(t423_test_used) == len(t423_test) and len(t423_train_used) >= 90
 # Task 6b.1.1's own scorer (`tests/shared/test_evaluation.py` pins its arithmetic directly)
 # rather than a second, one-off copy of the same identity.
 t423_rw_scale = mase_denominator(t423_rw_frame, t423_fold, T423_H, forecast_column="rw_forecast")
+t423_denominators = {(t423_fold.fold_id, T423_H): t423_rw_scale}   # Task 6b.1.1: keyed by (fold_id, h), not fold_id alone
 t423_invariant_1 = mase_score(
-    t423_rw_frame.iloc[t423_train], {t423_fold.fold_id: t423_rw_scale}, forecast_column="rw_forecast",
+    t423_rw_frame.iloc[t423_train], t423_denominators, forecast_column="rw_forecast",
 ).mean
 assert abs(t423_invariant_1 - 1.0) <= 1e-12, t423_invariant_1
 # (c) reported, never asserted: the ratio is a property of the economy, not of the code.
 t423_oos_ratio = mase_score(
-    t423_rw_frame.iloc[t423_test], {t423_fold.fold_id: t423_rw_scale}, forecast_column="rw_forecast",
+    t423_rw_frame.iloc[t423_test], t423_denominators, forecast_column="rw_forecast",
 ).mean
 t423_slipped = sum(p - q > T423_H + 1 for p, q in t423_train_used + t423_test_used)
 print("invariant_1 (a) in-sample MASE", format(t423_invariant_1, ".12f"),
