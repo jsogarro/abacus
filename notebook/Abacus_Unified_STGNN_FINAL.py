@@ -5222,12 +5222,31 @@ print("PASS: h=12 matches AO, including missingness")
 # In[ ]:
 
 
+# 6a-root: with ABACUS_6A_ROOT set, claim the run's output root before the first benchmark freezes and resolve
+# the code commit. A root that already exists is refused, so a rerun goes to a new root. The benchmark freeze
+# (5.1.1, 5.1.3, 5.2.1), the benchmark panels and tables (6a.2.4) and 6a.EXE's fits and panel all go under it.
+import os
+from pathlib import Path
+
+from abacus_core.run_manifest import resolve_code_commit
+
+T6A_ROOT, T6A_COMMIT = None, None
+if "ABACUS_6A_ROOT" in os.environ:
+    T6A_COMMIT = resolve_code_commit(cwd=PROJECT_ROOT)                # a record with no commit is not a record
+    T6A_ROOT = Path(os.environ["ABACUS_6A_ROOT"])
+    T6A_ROOT.mkdir(parents=True, exist_ok=False)
+
+
+# In[ ]:
+
+
 # 5.1.3 Gasoline-oil bridge regression (DU-009: B1-B6 tuning registry via abacus_core.benchmarks.tuning,
 # fit with abacus_core.benchmarks.bridge_baseline). Each candidate is fit on the PR-3.14-trimmed
 # validation folds only; the winner per horizon is selected there, then a separate OOS rerun fits
 # only the frozen winner on the remaining test folds -- the losing candidates never touch test data.
 
 from abacus_core.benchmarks.bridge_baseline import bridge_benchmark
+from abacus_core.model.artefacts import persist_benchmark_freeze
 from abacus_core.benchmarks.tuning import (
     BRIDGE_CANDIDATES, freeze_selection, select_candidate, validation_required_mask, verify_freeze,
 )
@@ -5284,6 +5303,9 @@ for t513_h in HORIZONS:
         t513_result,
         candidate_params={"ar_lags": list(t513_winner.ar_lags), "market_lag_count": t513_winner.market_lag_count},
     )
+
+if T6A_ROOT is not None:                                             # the OOS rerun verifies the freeze read back from disk
+    BRIDGE_FROZEN = persist_benchmark_freeze(T6A_ROOT, BRIDGE_FROZEN)
 
 print("Gasoline-oil bridge: per-horizon tuned selection (B1-B6, DU-009)")
 for t513_h, t513_result in BRIDGE_SELECTIONS.items():
@@ -5853,7 +5875,6 @@ from abacus_core.model.walkforward import (
     build_joint_fold_inputs_from_histories, cuda_determinism, cuda_preflight, device_timing, ensemble, map_forked,
     run_matrix,
 )
-from abacus_core.run_manifest import resolve_code_commit
 from abacus_core.timing import VALIDATION_LABEL_BOUND
 from abacus_core.tuning.oos import frozen_specs, load_authority, run_frozen_matrix
 
@@ -5893,8 +5914,8 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         raise ValueError(f"6a.EXE has only the df floor {DF_FLOOR} graphs; another floor needs its graphs built first")
     t6a_heads = {s.horizon: (s.short_lag_count, s.volatility_window) for s in t6a_full_specs}   # the frozen AR head
     t6a_freeze_digest = t6a_freeze.freeze_digest if T6A_PERIOD == "test" else None
-    if "ABACUS_6A_ROOT" in os.environ:                                # all of this fails now, not after the fits
-        t6a_commit = resolve_code_commit(cwd=PROJECT_ROOT)            # a fit with no commit is not a record
+    if T6A_ROOT is not None:                                # all of this fails now, not after the fits
+        t6a_commit = T6A_COMMIT                                       # resolved, and the root claimed, in 6a-root
         t6a_prereg = prereg_digest(PROJECT_ROOT)
         t6a_config_ids = {}                                           # one panel config per (horizon, case)
         for t6a_key in sorted({(s.horizon, s.case) for s in t6a_full_specs}):
@@ -5910,8 +5931,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         if t6a_no_scale:
             raise ValueError(
                 f"no finite positive MASE scale for (fold_id, horizon) {t6a_no_scale}; the panel could not be written")
-        t6a_out = Path(os.environ["ABACUS_6A_ROOT"])
-        t6a_out.mkdir(parents=True, exist_ok=False)
+        t6a_out = T6A_ROOT
     t6a_clock = {"start": time.perf_counter()}
     if not all(f.month_ends == tuple(month_ends) for h in HORIZONS for f in t312_folds[h]):   # one grid
         raise ValueError("every fold must share the one month grid")
@@ -5969,7 +5989,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     t6a_done = []
 
     def t6a_progress(result):
-        if "ABACUS_6A_ROOT" in os.environ:                            # each fit is written as it finishes and held no longer
+        if T6A_ROOT is not None:                            # each fit is written as it finishes and held no longer
             write_fit(result, t6a_out, code_commit=t6a_commit, prereg_hash=t6a_prereg, freeze_digest=t6a_freeze_digest)
         t6a_done.append(result.wall_seconds)
         if len(t6a_done) % max(1, len(t6a_full_specs) // 10) == 0 or len(t6a_done) == len(t6a_full_specs):
@@ -6020,7 +6040,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     print("6a.EXE timing:", json.dumps(t6a_timing))
     print("6a.EXE:", len(t6a_full_ensemble), "seed-ensemble forecasts over", len(t6a_folds), "horizon-fold pairs x",
           len(T6A_CASES), "case")
-    if "ABACUS_6A_ROOT" in os.environ:
+    if T6A_ROOT is not None:
         (t6a_out / "timing.json").write_text(json.dumps(t6a_timing, indent=2) + "\n")
         pd.DataFrame([vars(e) for e in t6a_full_ensemble]).to_csv(t6a_out / "ensemble.csv", index=False)
         t6a_panel = pd.concat([panel_from_ensemble(
@@ -6056,6 +6076,7 @@ else:
 # chooses one per fold by training-only AICc over the 72-order grid (Section C.5), on whichever
 # folds it is asked to fit -- never leaking test-period information into the search.
 from abacus_core.benchmarks.sarima_baseline import SARIMABenchmark, select_order_by_aicc
+from abacus_core.model.artefacts import persist_benchmark_freeze
 from abacus_core.benchmarks.tuning import (
     SARIMA_ORDER_RULES, freeze_selection, select_candidate, validation_required_mask, verify_freeze,
 )
@@ -6164,6 +6185,9 @@ for t511_h in HORIZONS:
             ),
         },
     )
+
+if T6A_ROOT is not None:                                             # the OOS rerun verifies the freeze read back from disk
+    SARIMA_FROZEN = persist_benchmark_freeze(T6A_ROOT, SARIMA_FROZEN)
 
 print("\nsarima selections (S1-S4, DU-009):")
 for t511_h, t511_result in SARIMA_SELECTIONS.items():
@@ -6276,6 +6300,7 @@ print("origin_safe_features", t521_features.shape)
 # 5.2.1-run XGBoost benchmark (DU-009: X1-X13 tuning registry); each candidate is fit on the
 # PR-3.14-trimmed validation folds only, the winner per horizon is selected there, then a separate
 # OOS rerun fits only the frozen winner on the test folds -- the losing candidates never touch test data.
+from abacus_core.model.artefacts import persist_benchmark_freeze
 from abacus_core.benchmarks.tuning import (
     XGBOOST_CANDIDATES, freeze_selection, select_candidate, validation_required_mask, verify_freeze,
 )
@@ -6376,6 +6401,9 @@ for t522_h in HORIZONS:
             "lags_per_node": t522_winner.lags_per_node,
         },
     )
+
+if T6A_ROOT is not None:                                             # the OOS rerun verifies the freeze read back from disk
+    XGBOOST_FROZEN = persist_benchmark_freeze(T6A_ROOT, XGBOOST_FROZEN)
 
 print("\nxgboost selections (X1-X13, DU-009):")
 for t522_h, t522_result in XGBOOST_SELECTIONS.items():
@@ -6611,4 +6639,27 @@ t6a24_test_paired_loss = t6a24_paired_loss_panel(t6a24_test_frames, t6a24_test_c
 print("6a.2.4 paired-loss panel (validation):", t6a24_validation_paired_loss.shape)
 print("6a.2.4 paired-loss panel (test):      ", t6a24_test_paired_loss.shape)
 t6a24_test_paired_loss.head()
+
+
+# In[ ]:
+
+
+# 6a.2.4-persist: with ABACUS_6A_ROOT set, write the six benchmarks' validation and test panels, the A-14 tables and
+# the paired-loss panels under the root. The test panel names the benchmark freeze the OOS reruns were verified
+# against: the SHA-256 of benchmarks/freeze.json. Rows are case cpi_only, arm arm1, config_id = model_id.
+from abacus_core.model.artefacts import read_benchmark_freeze, write_benchmark_panel
+
+if T6A_ROOT is not None:
+    t6a24_freeze = read_benchmark_freeze(T6A_ROOT)
+    if set(t6a24_freeze.configs) != {(f, h) for f in ("bridge", "sarima", "xgboost") for h in HORIZONS}:
+        raise RuntimeError(f"the benchmark freeze holds {sorted(t6a24_freeze.configs)}, not every family at every horizon")
+    for t6a24_period, t6a24_period_frames, t6a24_digest in (
+            ("validation", t6a24_validation_frames, None), ("test", t6a24_test_frames, t6a24_freeze.digest)):
+        write_benchmark_panel(t6a24_period_frames, mase_denominators, T6A_ROOT, period=t6a24_period,
+                              code_commit=T6A_COMMIT, freeze_digest=t6a24_digest)
+    for t6a24_name, t6a24_table in {
+            "a14-validation": t6a24_validation_table, "a14-test": t6a24_test_table,
+            "paired-loss-validation": t6a24_validation_paired_loss, "paired-loss-test": t6a24_test_paired_loss}.items():
+        t6a24_table.to_csv(T6A_ROOT / "benchmarks" / f"{t6a24_name}.csv", index=False)
+    print("6a.2.4: benchmark panels, A-14 tables and paired-loss panels written under", T6A_ROOT)
 

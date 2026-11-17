@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -380,6 +381,7 @@ def run_exe_cell(environment, namespace=None):
 
     namespace = {"Path": Path, "CASES": CASES, "SEEDS": SEEDS, "t6a_matrix": (), "t6a_validation_matrix": None, **(namespace or {})}
     with mock.patch.dict(os.environ, environment, clear=True), contextlib.redirect_stdout(io.StringIO()) as printed:
+        exec(compile(cell_source("t6a-root"), "t6a-root", "exec"), namespace)   # claims the root before the benchmarks
         exec(compile(cell_source(EXE_CELL_ID), EXE_CELL_ID, "exec"), namespace)
     return printed.getvalue()
 
@@ -1159,6 +1161,102 @@ class JointExecutionCellsTest(unittest.TestCase):
         for message, rows in cases.items():
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message.strip()):
                 self.gate(rows)
+
+
+ROOT_CELL_ID, PERSIST_CELL_ID = "t6a-root", "t6a24-persist"
+FAMILY_CELLS = {"44052a88": "BRIDGE_FROZEN", "03d17010": "SARIMA_FROZEN", "c4b90ef3": "XGBOOST_FROZEN"}
+
+
+def run_cell(cell_id, environment, namespace):
+    import os
+    from unittest import mock
+
+    with mock.patch.dict(os.environ, environment, clear=True), contextlib.redirect_stdout(io.StringIO()):
+        exec(compile(cell_source(cell_id), cell_id, "exec"), namespace)
+    return namespace
+
+
+class BenchmarkPersistenceCellsTest(unittest.TestCase):
+    """Heera on #202: the six benchmarks' freeze, panels and tables persist under ABACUS_6A_ROOT."""
+
+    def test_each_family_verifies_its_oos_rerun_against_the_freeze_read_back(self):
+        for cell_id, name in FAMILY_CELLS.items():
+            with self.subTest(cell=cell_id):
+                source = cell_source(cell_id)
+                persist = source.index(f"{name} = persist_benchmark_freeze(T6A_ROOT, {name})")
+                self.assertLess(source.rindex("freeze_selection("), persist)        # after every family's winner is frozen
+                self.assertLess(persist, source.index("verify_freeze(\n"))            # before the OOS rerun checks it
+                self.assertIn("if T6A_ROOT is not None:", source[:persist])
+
+    def test_the_root_is_claimed_once_before_the_benchmarks(self):
+        from unittest import mock
+
+        from abacus_core import run_manifest
+
+        calls = []
+        with mock.patch.object(run_manifest, "resolve_code_commit", lambda cwd: calls.append(cwd) or "c" * 40):
+            self.assertIsNone(run_cell(ROOT_CELL_ID, {}, {"PROJECT_ROOT": Path("/p")})["T6A_ROOT"])
+            self.assertEqual(calls, [])
+            with tempfile.TemporaryDirectory() as directory:
+                out = Path(directory) / "run"
+                namespace = run_cell(ROOT_CELL_ID, {"ABACUS_6A_ROOT": str(out)}, {"PROJECT_ROOT": Path("/p")})
+                self.assertEqual((namespace["T6A_ROOT"], namespace["T6A_COMMIT"], calls), (out, "c" * 40, [Path("/p")]))
+                self.assertTrue(out.is_dir())
+                with self.assertRaises(FileExistsError):                           # no resume: a rerun takes a new root
+                    run_cell(ROOT_CELL_ID, {"ABACUS_6A_ROOT": str(out)}, {"PROJECT_ROOT": Path("/p")})
+        cells = [c.get("id") for c in json.loads(NOTEBOOK.read_text())["cells"]]
+        self.assertLess(cells.index(ROOT_CELL_ID), cells.index("44052a88"))          # before the first freeze
+        self.assertLess(cells.index("t6a24paired01"), cells.index(PERSIST_CELL_ID))
+
+    def persist_namespace(self, root):
+        from abacus_core.benchmarks.tuning import FrozenConfig
+        from abacus_core.model.artefacts import write_benchmark_freeze
+
+        frame = pd.DataFrame({"fold_id": [0, 1], "h": [6, 6], "origin": pd.to_datetime(["2010-01-31", "2010-02-28"]),
+                              "target_value": [1.5, 2.5], "forecast": [1.4, 2.6]})
+        models = ("matched_rw", "atkeson_ohanian", "seasonal_naive", "bridge_regression", "sarima", "xgboost_full_pool")
+        if root is not None:
+            write_benchmark_freeze(root, [FrozenConfig(family, 6, "C1", "a" * 64, 0.5)
+                                          for family in ("bridge", "sarima", "xgboost")])
+        table = pd.DataFrame({"model_id": list(models), "mase": [1.0] * 6})
+        return {"pd": pd, "T6A_ROOT": root, "T6A_COMMIT": "c" * 40, "HORIZONS": (6,),
+                "t6a24_validation_frames": {m: frame.iloc[:1] for m in models},
+                "t6a24_test_frames": {m: frame.iloc[1:] for m in models},
+                "t6a24_validation_table": table, "t6a24_test_table": table,
+                "t6a24_validation_paired_loss": frame, "t6a24_test_paired_loss": frame,
+                "mase_denominators": pd.DataFrame({"fold_id": [0, 1], "horizon_m": [6, 6], "mase_denominator": [0.5, 0.9]})}
+
+    def test_a_root_ends_up_with_both_benchmark_panels_and_six_model_ids(self):
+        import hashlib
+
+        from abacus_core.model.artefacts import BENCHMARK_FREEZE, read_panel
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            run_cell(PERSIST_CELL_ID, {}, self.persist_namespace(root))
+            digest = hashlib.sha256((root / BENCHMARK_FREEZE).read_bytes()).hexdigest()
+            for period, freeze_digest in (("validation", None), ("test", digest)):
+                stored = read_panel(root / "panels" / f"benchmarks-{period}", freeze_digest=freeze_digest)
+                self.assertEqual(stored.panel["model_id"].nunique(), 6)
+                self.assertEqual(stored.manifest["period"], period)
+            self.assertEqual({p.name for p in (root / "benchmarks").iterdir()},
+                             {"freeze.json", "a14-validation.csv", "a14-test.csv", "paired-loss-validation.csv",
+                              "paired-loss-test.csv"})
+            self.assertEqual(pd.read_csv(root / "benchmarks" / "a14-test.csv")["model_id"].nunique(), 6)
+
+    def test_an_incomplete_freeze_is_refused_before_any_panel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            namespace = self.persist_namespace(root)
+            namespace["HORIZONS"] = (1, 6)                                            # nothing froze h = 1
+            with self.assertRaisesRegex(RuntimeError, "freeze"):
+                run_cell(PERSIST_CELL_ID, {}, namespace)
+            self.assertFalse((root / "panels").exists())
+
+    def test_nothing_is_written_without_a_root(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
+            run_cell(PERSIST_CELL_ID, {}, self.persist_namespace(None))
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
 
 if __name__ == "__main__":

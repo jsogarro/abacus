@@ -3082,6 +3082,30 @@ The scored panel is the run-level record 6b scores, one directory
   `ValueError` on any mismatch. The digests detect a changed or damaged file;
   they are not a signature, so they do not stop a deliberate rewrite of the
   files together with the manifest.
+- `BENCHMARK_FREEZE = "benchmarks/freeze.json"`: the benchmark freeze, relative
+  to the root.
+- `StoredFreeze(configs, digest)`: what `read_benchmark_freeze` returns,
+  `configs` keyed by (family, h) and `digest` the SHA-256 of the file.
+- `write_benchmark_freeze(root, frozen) -> None`: adds the `FrozenConfig`s to
+  the root's benchmark freeze, written sorted by (family, h) as one JSON list.
+  An empty list, a list that repeats a (family, h), or a (family, h) the file
+  already holds raises `ValueError`, and nothing is written.
+- `read_benchmark_freeze(root) -> StoredFreeze`: raises `ValueError` for an
+  entry without exactly the five `FrozenConfig` fields and their types, a
+  `config_hash` that is not a lowercase SHA-256, or a file that is not byte for
+  byte the form `write_benchmark_freeze` writes.
+- `persist_benchmark_freeze(root, frozen_by_h) -> dict[int, FrozenConfig]`:
+  writes one family's frozen winners and returns them as read back, keyed by
+  horizon, for the OOS rerun's `verify_freeze`. A config keyed by a horizon
+  other than its own raises `ValueError`.
+- `write_benchmark_panel(frames, mase_denominators, root, *, period,
+  code_commit, freeze_digest) -> StoredPanel`: writes every benchmark's
+  harness frame as one panel named `benchmarks-<period>`, each row with
+  `case="cpi_only"`, `arm="arm1"` and `config_id` equal to its `model_id`, and
+  `mase_denominators` (`fold_id`, `horizon_m`, `mase_denominator`) restricted
+  to the panel's (fold, h) pairs as its MASE reference. It reads the panel
+  back and raises `RuntimeError` unless every benchmark is in it; no frames
+  raises `ValueError`, and `write_panel`'s checks apply.
 
 ### model/aux_labels.py — Task 6a.1.1
 
