@@ -488,7 +488,7 @@ DM + Harvey–Leybourne–Newbold retained for genuinely non-nested comparisons 
 | 60 s | 234.7 | Over budget |
 | 120 s | 469.3 | Over budget |
 
-* No timing pilot is run. Per-fit time is an unmeasured placeholder. If it becomes a problem once training starts it is addressed reactively; no contingency ladder is pre-registered. The reactive levers, for reference only: seed count (5 → 3), horizon count (drop h = 12 or h = 3 from OOS), graph-arm count (drop Arm 3; A-7 credits relational structure only against Arm 4 and Arm 5, so neither of those is a lever), hidden-width grid. **[Amended by PR-18.3 under Amendment 4: per-fit time was measured, on CPU in D-079 and on GPU in D-084 [PENDING: #202 unmerged]. On "no contingency ladder": two de-escalation scenarios are pre-specified and inactive; see Amendment 4, item 4.]**
+* No timing pilot is run. Per-fit time is an unmeasured placeholder. If it becomes a problem once training starts it is addressed reactively; no contingency ladder is pre-registered. The reactive levers, for reference only: seed count (5 → 3), horizon count (drop h = 12 or h = 3 from OOS), graph-arm count (drop Arm 3; A-7 credits relational structure only against Arm 4 and Arm 5, so neither of those is a lever), hidden-width grid. **[Amended by PR-18.3 under Amendment 4: per-fit time was measured, on CPU in D-079 and on GPU in D-084. On "no contingency ladder": two de-escalation scenarios are pre-specified and inactive; see Amendment 4, item 4.]**
 
 * Benchmarks (SARIMA, AO, matched RW, seasonal naive, bridge, XGBoost) are CPU and outside this budget.
 
@@ -1012,7 +1012,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | :---- | :---- | :---- |
 | PR-14.1 | Mandatory at every horizon: matched-horizon RW · Atkeson–Ohanian · seasonal naive · gasoline–oil bridge · SARIMA · XGBoost (V1+) | [LOCKED] |
 | PR-14.2 | AO and the matched-horizon RW are distinct at h = 1, 3, 6; coincide only at h = 12. Both reported at every horizon | [LOCKED] |
-| PR-14.3 | XGBoost built before V2 work begins, one feature pool: the full 30-node lagged candidate pool. Same OOS folds, horizons, and inference protocol. The previously specified information-matched configuration is dropped: it handicaps XGBoost with an acknowledged-underpowered screen's blind spots, and Arm 5 already answers the graph-specific question more cleanly (A-13). XGBoost (13 profiles), the bridge regression (6 profiles) and SARIMA (4 order rules) are tuned per horizon on validation folds only, from the candidates fixed in the DU-007 registry (PR-11.1). Selection is per benchmark per horizon on validation folds 0 to 39 under the PR-3.14 trim: minimum pooled MSE on one scored-origin mask per horizon shared by every model, exact ties to the lowest candidate ID, an incomplete candidate ineligible. The twelve selections are frozen, each with a digest, before the benchmark out-of-sample pass, and only the frozen winners are refitted on test folds 40 to 103; validation and test are reported in separate tables and never pooled. A SARIMA rule whose fitting ladder fails on a fold uses the labelled S1 fallback and stays eligible [PENDING: no decision row carries the rule yet; see Amendment 4 item 6] | [LOCKED - Amendment 4] |
+| PR-14.3 | XGBoost built before V2 work begins, one feature pool: the full 30-node lagged candidate pool. Same OOS folds, horizons, and inference protocol. The previously specified information-matched configuration is dropped: it handicaps XGBoost with an acknowledged-underpowered screen's blind spots, and Arm 5 already answers the graph-specific question more cleanly (A-13). XGBoost (13 profiles), the bridge regression (6 profiles) and SARIMA (4 order rules) are tuned per horizon on validation folds only, from the candidates fixed in the DU-007 registry (PR-11.1). Selection is per benchmark per horizon on validation folds 0 to 39 under the PR-3.14 trim: minimum pooled MSE on one scored-origin mask per horizon shared by every model, exact ties to the lowest candidate ID, an incomplete candidate ineligible. The twelve selections are frozen, each with a digest, before the benchmark out-of-sample pass, and only the frozen winners are refitted on test folds 40 to 103; validation and test are reported in separate tables and never pooled. A SARIMA rule whose fitting ladder fails on a fold uses the labelled S1 fallback and stays eligible (DU-009; Amendment 4 item 6) | [LOCKED - Amendment 4] |
 | PR-14.4 | UC-SV recommended, not mandatory, built late if time allows. If a resourcing conflict arises, XGBoost takes priority | [LOCKED] |
 | PR-14.5 | All benchmarks receive the identical information set, folds, vintages, and target object | [LOCKED] |
 
@@ -1055,8 +1055,8 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | ID | Content | Status |
 | :---- | :---- | :---- |
 | PR-18.1 | Run matrix: 64 quarterly test folds. 12,800 core OOS + 1,280 N-sensitivity = 14,080 OOS fits. Validation-period fits are additional and run a reduced matrix per PR-18.5. Benchmarks CPU, outside the GPU budget | [LOCKED — Amendment 3] |
-| PR-18.2 | Budget: 78.2 / 117.3 / 234.7 / 469.3 GPU-hours at 20/30/60/120 s per fit, kept as the planning ledger. Measured for the Arm 1 model trained on CPI alone (D-084 [PENDING: #202 unmerged]): 0.196 to 0.536 s of wall time per fit with 4 workers on one GPU, over 20 or 40 epochs and width 16 or 32. A recorded measurement, not asserted | [LOCKED - Amendment 4] |
-| PR-18.3 | Per-fit time was measured to size compute, on CPU (D-079) and on GPU (D-084 [PENDING: #202 unmerged]). Handled reactively if it becomes a problem. No contingency ladder [two de-escalation scenarios are pre-specified and inactive; see Amendment 4, item 4] | [LOCKED - Amendment 4] |
+| PR-18.2 | Budget: 78.2 / 117.3 / 234.7 / 469.3 GPU-hours at 20/30/60/120 s per fit, kept as the planning ledger. Measured for the Arm 1 model trained on CPI alone (D-084): 0.196 to 0.536 s of wall time per fit with 4 workers on one GPU, over 20 or 40 epochs and width 16 or 32. A recorded measurement, not asserted | [LOCKED - Amendment 4] |
+| PR-18.3 | Per-fit time was measured to size compute, on CPU (D-079) and on GPU (D-084). Handled reactively if it becomes a problem. No contingency ladder [two de-escalation scenarios are pre-specified and inactive; see Amendment 4, item 4] | [LOCKED - Amendment 4] |
 | PR-18.4 | Reserve: 20 GPU-hours | [LOCKED] |
 | PR-18.5 | Validation-period compute: tuning runs a reduced matrix relative to PR-18.1. What is reduced, and by how much, is recorded in `docs/DECISIONS.md` before tuning runs. The reduction is chosen on compute grounds and never on tuning outcomes. Recorded reduction: Arm 1 at N = 30 only, and 3 seeds against 5; at most 24,000 validation fits on 40 folds, of which at most 22,800 fall on the folds PR-3.14 leaves scored | [LOCKED - Amendment 4] |
 
@@ -1069,7 +1069,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | PR-19.3 | No training index lies within the embargo of any test index; no label window overlaps a test window. Asserted per fold with E = max(3, h−1) | [LOCKED] |
 | PR-19.4 | A masked-out target step contributes exactly zero gradient | [LOCKED] |
 | PR-19.5 | Edges are recoverable on a synthetic economy with a known directed dependency, with the reverse direction rejected at the stated FDR | [LOCKED] |
-| PR-19.6 | Determinism: same seed and configuration produce identical numbers on a fresh machine of the same device class (DU-008 [PENDING: team confirmation; #202 unmerged]). The registered run fits on CUDA only, in validation tuning and out of sample alike; CPU and CUDA numbers are not equated and no tolerance is set | [LOCKED - Amendment 4] |
+| PR-19.6 | Determinism: same seed and configuration produce identical numbers on a fresh machine of the same device class (DU-008 [PENDING: team confirmation of DU-008]). The registered run fits on CUDA only, in validation tuning and out of sample alike; CPU and CUDA numbers are not equated and no tolerance is set | [LOCKED - Amendment 4] |
 | PR-19.7 | The manifest hash changes if and only if an input changed | [LOCKED] |
 | PR-19.8 | Significance-testing code validated against synthetic cases with known answers before use on real predictions | [LOCKED] |
 | PR-19.9 | Invariant 9: at every origin, the last non-missing reference month for each series equals the frozen L_s, confirmed independently by the vintage slice | [LOCKED] |
@@ -1578,7 +1578,9 @@ approves, as PR-3.13 and PR-18.5 require. Items 8 to 10 record the measured fit
 rate and the device rule. Item 11 folds in four errata. DU-007,
 `src/abacus_core/tuning/`, `src/abacus_core/model/aux_labels.py` and both
 digests are cited at `c5975a1`, the commit that merged #213 to main on
-2026-11-14, here and in the rows this amendment edits.
+2026-11-14, here and in the rows this amendment edits. D-084 and DU-008 are
+cited at `912797b`, which merged #202 on 2026-11-17, and DU-009 at `1101781`,
+which merged #217 on 2026-11-16.
 
 1. **PR-11.1 and A-10: the tuned settings and the search.** A-10 and PR-11.1
    name λ and hidden width. PR-3.13 has each phase's owner record the
@@ -1705,8 +1707,8 @@ digests are cited at `c5975a1`, the commit that merged #213 to main on
    (0.3, 500, 6, 1, 6), the source default kept for comparison.
 
    Selection, the split and the record are as Heera Mathew set them out in
-   his review of pull request #217 on 2026-11-11, quoted here. [PENDING: no
-   decision row carries them yet; the review asks #217 to add one.]
+   his review of pull request #217 on 2026-11-11, quoted here. DU-009 records
+   the selection, the freeze and the frozen-winner rerun as implemented.
    Selection: "folds 0–39 with the PR-3.14 trim, per benchmark per horizon,
    minimum pooled MSE on the common scored-origin mask, deterministic ties,
    incomplete candidates ineligible, full trace. Twelve selections (3 × 4)."
@@ -1725,6 +1727,8 @@ digests are cited at `c5975a1`, the commit that merged #213 to main on
    in two tables and "Never pooled." The record keeps, per the review,
    "candidate losses, predictions, masks and selection trace". Task 6a.2.4
    writes that record (decided by Heera Mathew on Slack, 2026-11-14).
+   [PENDING: DU-009 leaves persistence of the record to Task 6a.2.5 and is to
+   be corrected.]
 
    SARIMA fitting. Every order is fitted by one fixed ladder, L-BFGS, then
    Nelder-Mead, then Powell, and every attempt is logged. S4 takes the lowest
@@ -1766,15 +1770,13 @@ digests are cited at `c5975a1`, the commit that merged #213 to main on
 
 8. **PR-18.3: the fit was timed.** PR-18.3 said no timing pilot would run and
    called per-fit time an unmeasured placeholder. The matrix has since been
-   timed to size compute: on CPU in D-079, and on GPU in D-084 [PENDING: D-084
-   is on the #202 branch, read at `4cd123b`, and is final when that branch
-   reaches main]. D-079 reads PR-18.3 as a limitation set at the start of the
+   timed to size compute: on CPU in D-079, and on GPU in D-084. D-079 reads PR-18.3 as a limitation set at the start of the
    project, which leaves measuring open. The timing runs fitted test folds; the
    attestation states what they wrote.
 
 9. **PR-18.2 and Amendment 3 item 6: the measured rate.** Amendment 3 item 6
    said "No fit has yet been timed on GPU; the four rates remain assumptions".
-   That is restated. D-084 [PENDING: #202, as in item 8] measured the Arm 1
+   That is restated. D-084 measured the Arm 1
    model trained on CPI alone, on one GPU shared by 4 workers, as seconds per
    fit per worker and then wall seconds per fit: 0.76 and 0.196 at 20 epochs
    and width 16 on one box, 1.00 and 0.265 on a second; on that second box,
@@ -1785,7 +1787,8 @@ digests are cited at `c5975a1`, the commit that merged #213 to main on
    N = 20 and 40 and the validation fits are not yet timed.
 
 10. **PR-19.6: determinism is read per device class.** [PENDING: DU-008 awaits
-    team confirmation and is on the #202 branch.] The same seed and
+    team confirmation; on main it reads "To be confirmed by the team at the
+    next meeting".] The same seed and
     configuration produce identical numbers on a fresh machine of the same
     device class: the same GPU model, driver, torch and CUDA version. The
     registered run fits on CUDA only, in validation tuning and out of sample
@@ -1813,4 +1816,4 @@ digests are cited at `c5975a1`, the commit that merged #213 to main on
     both return HTTP 400 and are dropped under A-8. (d) V-5's
     `GOLDAMGBD228NLBM` availability check is discharged by (c).
 
-**No ST-GNN test-period forecast error existed at the time of this amendment; benchmark test-period error did, and is disclosed.** As dated facts. The candidate registry was fixed on the #213 branch on 2026-11-06 (`a2b47d9`) and reached main byte-identical in `c5975a1` on 2026-11-14. No ST-GNN forecast error on a test origin has been computed: none is held in any file on main at `c5975a1` or on the open branches of #202, #203, #215 and #217. Timing runs fitted the test folds, D-079 on CPU and four GPU runs on 8 and 9 November 2026 (D-084 [PENDING: #202 unmerged]), and wrote forecasts with no labels attached. For the benchmarks, the SARIMA and XGBoost pooled-error code has been on main since 2026-11-02 and D-070's count dates from 2026-11-01, both before the search proposal, recorded in DU-007 as approved 2026-11-04, and four executed notebooks carrying pooled benchmark MAE were tracked on the #215 branch from 2026-11-09 until 2026-11-15, when `791baa2` untracked them on the #202 branch [PENDING: #202 unmerged]. This is disclosed as a limitation of the benchmark tuning in item 6. D-069's withdrawn run stands as Amendment 3 disclosed it.
+**No ST-GNN test-period forecast error existed at the time of this amendment; benchmark test-period error did, and is disclosed.** As dated facts. The candidate registry was fixed on the #213 branch on 2026-11-06 (`a2b47d9`) and reached main byte-identical in `c5975a1` on 2026-11-14. No ST-GNN forecast error on a test origin has been computed: none is held in any file on main at `c5975a1` or on the open branches of #202, #203, #215 and #217. Timing runs fitted the test folds, D-079 on CPU and four GPU runs on 8 and 9 November 2026 (D-084), and wrote forecasts with no labels attached. For the benchmarks, the SARIMA and XGBoost pooled-error code has been on main since 2026-11-02 and D-070's count dates from 2026-11-01, both before the search proposal, recorded in DU-007 as approved 2026-11-04, and four executed notebooks carrying pooled benchmark MAE were tracked on the #215 branch from 2026-11-09 until 2026-11-15, when `791baa2` untracked them on the #202 branch, before #202 merged; none is tracked on main at `912797b`. This is disclosed as a limitation of the benchmark tuning in item 6. D-069's withdrawn run stands as Amendment 3 disclosed it.
