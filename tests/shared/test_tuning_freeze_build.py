@@ -271,6 +271,29 @@ class FreezeBuildTest(unittest.TestCase):
             self.assertLessEqual(len(cell.origins.scored), len(cell.origins.evaluated))
             self.assertGreater(len(cell.origins.scored), 0)
 
+    def test_the_folds_and_origins_describe_the_trimmed_scope(self) -> None:
+        """The 6a.EXE validation matrix enumerates the trimmed folds, so the freeze must too.
+
+        A freeze naming fold 39 would authorise a spec the matrix refuses, and
+        ``check_freeze`` ties ``origins.evaluated`` to ``len(folds) * origins_per_fold``
+        when a geometry block is supplied, so the three move together or not at all.
+        """
+        record = self.build(selection_for(self.bundle.manifest.content_digest), allow_cpu=True)
+        windows = {
+            (horizon, window.fold_id): window
+            for horizon, folds in self.bundle.inputs.folds.items()
+            for window in folds
+        }
+        for cell in record.cells:
+            self.assertTrue(cell.folds)
+            self.assertEqual(list(cell.folds), sorted(cell.folds))
+            expected = sum(
+                len(windows[(cell.cell.horizon, fold_id)].test_positions) for fold_id in cell.folds
+            )
+            self.assertEqual(len(cell.origins.evaluated), expected)
+            self.assertEqual(len(cell.origins.expected), expected)
+            self.assertTrue(set(cell.origins.scored) <= set(range(expected)))
+
     def test_a_smoke_freeze_id_is_refused(self) -> None:
         with self.assertRaisesRegex(FreezeBuildError, "smoke or test selection"):
             self.build(

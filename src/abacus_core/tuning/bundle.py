@@ -58,6 +58,7 @@ __all__: tuple[str, ...] = (
     "BundleError",
     "BundleManifest",
     "LoadedBundle",
+    "ScoredOrigins",
     "code_digest",
     "fold_graph_from_record",
     "fold_set_digest",
@@ -272,13 +273,22 @@ def fold_graph_from_record(record: GraphRecord, nodes: Sequence[str]) -> FoldGra
     )
 
 
-def scored_origins(bundle: LoadedBundle, horizon: int) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """The ``(evaluated, scored)`` origin labels one cell's horizon actually scores.
+class ScoredOrigins(NamedTuple):
+    """What PR-3.14's trim keeps at one horizon: the folds, their origins, and the scored subset."""
 
-    The engine fits every validation fold but scores only the origins PR-3.14's trim
-    keeps (``search.scoring_membership``), so a freeze that recorded every test origin
-    as scored would overstate the scored set.  Both tuples are label strings in
-    ``(fold_id, position)`` order, and ``scored`` is the subset of ``evaluated``.
+    folds: tuple[int, ...]
+    evaluated: tuple[str, ...]
+    scored: tuple[str, ...]
+
+
+def scored_origins(bundle: LoadedBundle, horizon: int) -> ScoredOrigins:
+    """The folds and origins one cell's horizon is *scored* over, after PR-3.14's trim.
+
+    The engine fits every validation fold but scores only the origins
+    ``search.scoring_membership`` keeps, and the 6a.EXE validation matrix enumerates the
+    trimmed folds.  A freeze naming the untrimmed set would therefore authorise a spec the
+    matrix refuses to enumerate, so this returns the trimmed folds as well as the labels.
+    ``scored`` is a subset of ``evaluated``.
     """
     from ..timing import scoreable_validation_origins
 
@@ -286,11 +296,16 @@ def scored_origins(bundle: LoadedBundle, horizon: int) -> tuple[tuple[str, ...],
     if not windows:
         raise BundleError(f"the bundle holds no folds at h={horizon}")
     trim = scoreable_validation_origins(windows, horizon)
+    kept = set(trim.fold_ids)
     # ``trim.positions`` are grid positions, so membership is a position test.
     scored_positions = set(trim.positions)
+    folds: list[int] = []
     evaluated: list[str] = []
     scored: list[str] = []
     for window in windows:
+        if window.fold_id not in kept:
+            continue
+        folds.append(int(window.fold_id))
         for position in window.test_positions:
             label = pd.Timestamp(window.month_ends[position]).strftime("%Y-%m")
             evaluated.append(label)
@@ -298,7 +313,7 @@ def scored_origins(bundle: LoadedBundle, horizon: int) -> tuple[tuple[str, ...],
                 scored.append(label)
     if not scored:
         raise BundleError(f"h={horizon}: PR-3.14's trim keeps no scoreable origin")
-    return tuple(evaluated), tuple(scored)
+    return ScoredOrigins(folds=tuple(folds), evaluated=tuple(evaluated), scored=tuple(scored))
 
 
 def _require_bool(value: object, where: str) -> bool:

@@ -42,7 +42,13 @@ from typing import Final
 
 import pandas as pd
 
-from .bundle import BundleError, LoadedBundle, graph_digest_for, scored_origins
+from .bundle import (
+    BundleError,
+    LoadedBundle,
+    ScoredOrigins,
+    graph_digest_for,
+    scored_origins,
+)
 from .freeze import (
     FALLBACK_RULE,
     BenchmarkFreeze,
@@ -130,19 +136,26 @@ def _evaluations(entry: Mapping[str, object]) -> tuple[Evaluation, ...]:
     return tuple(evaluations)
 
 
-def _origins(bundle: LoadedBundle, cell: Cell) -> OriginSet:
-    """The cell's origins: every test origin it evaluated, and the subset PR-3.14 scores.
+def _scored_scope(bundle: LoadedBundle, cell: Cell) -> ScoredOrigins:
+    """The trimmed folds and origins this cell is scored over, or a refusal.
 
-    ``scored`` indexes ``evaluated``, and it is the trimmed set — the engine fits every
-    validation fold but scores only the origins ``search.scoring_membership`` keeps, so
-    recording every evaluated origin as scored would overstate the scored set.
+    Both come from PR-3.14's trim together: the engine fits every validation fold but
+    scores only the trimmed ones, and the 6a.EXE validation matrix enumerates exactly
+    those, so a freeze naming the untrimmed set would authorise a spec the matrix refuses.
     """
-    evaluated, scored = scored_origins(bundle, cell.horizon)
-    index = {label: position for position, label in enumerate(evaluated)}
+    try:
+        return scored_origins(bundle, cell.horizon)
+    except BundleError as error:
+        raise FreezeBuildError(f"cell {cell.cell_id}: {error}") from error
+
+
+def _origins(scope: ScoredOrigins) -> OriginSet:
+    """``scored`` indexes ``evaluated``, so it is rebuilt against the trimmed list."""
+    index = {label: position for position, label in enumerate(scope.evaluated)}
     return OriginSet(
-        expected=evaluated,
-        evaluated=evaluated,
-        scored=tuple(index[label] for label in scored),
+        expected=scope.evaluated,
+        evaluated=scope.evaluated,
+        scored=tuple(index[label] for label in scope.scored),
     )
 
 
@@ -284,10 +297,7 @@ def build_freeze(
                 f"cell {cell.cell_id}: the recorded winner {winner!r} is not the minimum "
                 f"eligible pooled MSE, which is {reproduced!r}"
             )
-        folds = tuple(
-        int(window.fold_id)
-        for window in sorted(bundle.inputs.folds[cell.horizon], key=lambda window: window.fold_id)
-    )
+        scope = _scored_scope(bundle, cell)
         cells.append(
             CellFreeze(
                 cell=cell,
@@ -295,9 +305,9 @@ def build_freeze(
                 selected=selected,
                 candidate_ids=tuple(sorted(item.candidate_id for item in evaluations)),
                 selection=SelectionTrace(evaluations=evaluations, winner=winner),
-                folds=folds,
+                folds=scope.folds,
                 seeds=VALIDATION_SEEDS,
-                origins=_origins(bundle, cell),
+                origins=_origins(scope),
                 mase_reference=mase,
                 graph=_graph(bundle, cell, floor),
                 results_digest=_digest(

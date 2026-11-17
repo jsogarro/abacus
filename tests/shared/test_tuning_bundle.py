@@ -799,10 +799,11 @@ class BundleRefusalTests(unittest.TestCase):
         from abacus_core.tuning.bundle import scored_origins
 
         loaded = load_bundle(self.bundle)
-        evaluated, scored = scored_origins(loaded, 1)
-        self.assertTrue(set(scored) <= set(evaluated))
-        self.assertGreater(len(evaluated), 0)
-        self.assertGreater(len(scored), 0)
+        scope = scored_origins(loaded, 1)
+        self.assertTrue(set(scope.scored) <= set(scope.evaluated))
+        self.assertGreater(len(scope.evaluated), 0)
+        self.assertGreater(len(scope.scored), 0)
+        self.assertTrue(set(scope.folds) <= set(range(40)))
 
 
 if __name__ == "__main__":

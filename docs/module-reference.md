@@ -3961,10 +3961,12 @@ freeze checks.
   reproduces `model.edges.build_edge_index` for a macro-to-macro `EdgeSet` —
   edges sorted by source then target position, one relation per edge, positions
   from the bundle's frozen node order.
-- `scored_origins(bundle, horizon) -> (evaluated, scored)`: the origin labels the cell
-  evaluated and the subset PR-3.14's trim actually scores. The engine fits every
-  validation fold but scores only the trimmed origins, so the freeze records this
-  subset rather than every test position.
+- `scored_origins(bundle, horizon) -> ScoredOrigins(folds, evaluated, scored)`: the
+  folds and origins the cell is *scored* over after PR-3.14's trim. The engine fits every
+  validation fold but scores only the trimmed ones, and the 6a.EXE validation matrix
+  enumerates exactly those, so the freeze records the trimmed set rather than every fold
+  and test position. The three fields move together: `scored` indexes `evaluated`, and
+  `check_freeze` ties `len(evaluated)` to `len(folds) * origins_per_fold`.
 - `graph_digest_for(bundle, horizon, floor, kind) -> str`: one cell's digest,
   SHA-256 over the canonical JSON of the sorted `(fold_id, digest)` pairs, so
   any fold's graph changing moves the cell's digest. `kind` is
