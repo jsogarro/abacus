@@ -979,7 +979,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 
 | ID | Content | Status |
 | :---- | :---- | :---- |
-| PR-11.1 | Eight settings are genuine hyperparameters, tuned over the fixed candidate values of DU-007 (registry digest `acf20d326de5c1c932b08a7004674f0070ab3d8f01221ca364a9cff2bf761181`): AR-head short-lag count, volatility SD window, learning rate, hidden width, shared dropout, epoch budget, forecast-all λ, and the minimum Granger residual df (PR-11.3). Baseline values: 3 lags, 12 months, learning rate 3e-3, width 16, dropout 0.1, 20 epochs, λ = 0.2, df floor 30. Final values set on the 2000–2009 validation period (PR-3.9) by one staged search on Arm 1 at N = 30, in eight cells (four horizons by CPI-only and forecast-all): the winner is the minimum pooled MSE of the 3-seed ensemble-mean CPI forecast over every complete candidate; exact ties go to the lowest candidate ID; no one-standard-error rule; then frozen. If the baseline-plus-one head or neural retention cannot be supplied from eligible candidates, the run stops and reports. Arms 2 to 5 and the N-sensitivity inherit the selected settings and are refitted. Tuning uses the same fold geometry as the test period: 120-month rolling windows ending before each validation origin, with the same purge and the same embargo. Inner windows shorter than the outer design are not used, because a tuning result obtained under a different geometry does not transfer | [LOCKED - Amendment 4] |
+| PR-11.1 | Eight settings are genuine hyperparameters, tuned over the fixed candidate values of DU-007 (registry digest `acf20d326de5c1c932b08a7004674f0070ab3d8f01221ca364a9cff2bf761181`): AR-head short-lag count, volatility SD window, learning rate, hidden width, shared dropout, epoch budget, forecast-all λ, and the minimum Granger residual df (PR-11.3). Baseline values: 3 lags, 12 months, learning rate 3e-3, width 16, dropout 0.1, 20 epochs, λ = 0.2, df floor 30. Final values set on the 2000–2009 validation period (PR-3.9) by one staged search on Arm 1 at N = 30, in eight cells (four horizons by CPI-only and forecast-all): the winner is the minimum pooled MSE of the 3-seed ensemble-mean CPI forecast over every complete candidate; exact ties go to the candidate ID that sorts first as text; no one-standard-error rule; then frozen. If the baseline-plus-one head or neural retention cannot be supplied from eligible candidates, the run stops and reports. Arms 2 to 5 and the N-sensitivity inherit the selected settings and are refitted. Tuning uses the same fold geometry as the test period: 120-month rolling windows ending before each validation origin, with the same purge and the same embargo. Inner windows shorter than the outer design are not used, because a tuning result obtained under a different geometry does not transfer | [LOCKED - Amendment 4] |
 | PR-11.2 | p and the seasonal control specification are NOT hyperparameters. Both feed the BH-corrected p-value family; adaptive selection of either breaks BH's uniformity assumption — the identical failure mode that invalidates BIC-then-report-F. p = 6 and Fourier-2 are frozen by argument, permanently | [LOCKED] |
 | PR-11.3 | Minimum Granger residual df: a pair below the floor is not tested and does not enter the BH family (D-025). The floor is tuned over 15, 20 and 30 by validation forecast loss (PR-11.1); baseline 30. Because the floor is selected by forecast loss, q = 0.05 (PR-7.5) does not by itself guarantee nominal FDR for the selected graphs. PR-11.2's fixed p = 6 and Fourier-2 are unchanged | [LOCKED - Amendment 4] |
 
@@ -1012,7 +1012,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | :---- | :---- | :---- |
 | PR-14.1 | Mandatory at every horizon: matched-horizon RW · Atkeson–Ohanian · seasonal naive · gasoline–oil bridge · SARIMA · XGBoost (V1+) | [LOCKED] |
 | PR-14.2 | AO and the matched-horizon RW are distinct at h = 1, 3, 6; coincide only at h = 12. Both reported at every horizon | [LOCKED] |
-| PR-14.3 | XGBoost built before V2 work begins, one feature pool: the full 30-node lagged candidate pool. Same OOS folds, horizons, and inference protocol. The previously specified information-matched configuration is dropped: it handicaps XGBoost with an acknowledged-underpowered screen's blind spots, and Arm 5 already answers the graph-specific question more cleanly (A-13). XGBoost (13 profiles), the bridge regression (6 profiles) and SARIMA (4 order rules) are tuned per horizon on validation folds only, from the candidates fixed in the DU-007 registry (PR-11.1). Selection is per benchmark per horizon on validation folds 0 to 39 under the PR-3.14 trim: minimum pooled MSE on one scored-origin mask per horizon shared by every model, exact ties to the candidate ID that sorts first as text, an incomplete candidate ineligible. The twelve selections are frozen, each with a digest, before the benchmark out-of-sample pass, and only the frozen winners are refitted on test folds 40 to 103; validation and test are reported in separate tables and never pooled. A fixed SARIMA rule (S1 to S3) whose fit fails on a validation fold is incomplete and ineligible; only S4 has the fit ladder and the labelled S1 fallback. The frozen configurations and both benchmark panels are written to disk (DU-009; Amendment 4 item 6) | [LOCKED - Amendment 4] |
+| PR-14.3 | XGBoost built before V2 work begins, one feature pool: the full 30-node lagged candidate pool. Same OOS folds, horizons, and inference protocol. The previously specified information-matched configuration is dropped: it handicaps XGBoost with an acknowledged-underpowered screen's blind spots, and Arm 5 already answers the graph-specific question more cleanly (A-13). XGBoost (13 profiles), the bridge regression (6 profiles) and SARIMA (4 order rules) are tuned per horizon on validation folds only, from the candidates fixed in the DU-007 registry (PR-11.1). Selection is per benchmark per horizon on validation folds 0 to 39 under the PR-3.14 trim: minimum pooled MSE on one scored-origin mask per horizon shared by every model, exact ties to the candidate ID that sorts first as text, an incomplete candidate ineligible. The twelve selections are frozen, each with a digest, before the benchmark out-of-sample pass, and only the frozen winners are refitted on test folds 40 to 103; validation and test are reported in separate tables and never pooled. On validation folds every SARIMA rule, S1 to S4, is fitted by the L-BFGS, Nelder-Mead, Powell ladder; a rule whose ladder fails on a fold uses the labelled S1 fallback and stays eligible, and a failure of S1 itself is a failure. The frozen configurations, both benchmark panels and the selection trace are written to disk (DU-009; Amendment 4 item 6) | [LOCKED - Amendment 4] |
 | PR-14.4 | UC-SV recommended, not mandatory, built late if time allows. If a resourcing conflict arises, XGBoost takes priority | [LOCKED] |
 | PR-14.5 | All benchmarks receive the identical information set, folds, vintages, and target object | [LOCKED] |
 
@@ -1571,7 +1571,7 @@ call. Item 10 re-times V-7 to follow D-046.
 
 **No test-period result existed at the time of this amendment, with one disclosed exception:** the decomposition-head comparison of 27 October, which read 2000-2010 and is withdrawn under #198; it bears on none of these items. Item 12's measurements are of the random-walk benchmark on validation folds only, 2000 to 2009, and score no test origin.
 
-**Amendment 4 · 2026-11-12 · decided by Heera Mathew, item 10 by the team (DU-010) · recorded in pull request #218**
+**Amendment 4 · 2026-11-17 · decided by Heera Mathew, item 10 by the team (DU-010) · recorded in pull request #218**
 
 Three groups. Items 1 to 7 register the hyperparameter search that DU-007
 approves, as PR-3.13 and PR-18.5 require. Items 8 to 10 record the measured fit
@@ -1580,8 +1580,10 @@ rate and the device rule. Item 11 folds in four errata. DU-007,
 digests are cited at `c5975a1`, the commit that merged #213 to main on
 2026-11-14, here and in the rows this amendment edits. D-084 and DU-008 are
 cited at `912797b`, which merged #202 on 2026-11-17, and DU-009 at `1101781`,
-which merged #217 on 2026-11-16. DU-010 and the 2026-11-17 correction to
-DU-009 are recorded in pull request #218, with this amendment.
+which merged #217 on 2026-11-16. DU-010 is recorded in pull request #218, with
+this amendment. DU-009's correction of 2026-11-17, which gives the SARIMA
+ladder and fallback to every rule, is carried identically by pull requests
+#218 and #222.
 
 1. **PR-11.1 and A-10: the tuned settings and the search.** A-10 and PR-11.1
    name λ and hidden width. PR-3.13 has each phase's owner record the
@@ -1623,7 +1625,9 @@ DU-009 are recorded in pull request #218, with this amendment.
    ineligible. If the baseline-plus-one retention of (a) or (b) cannot be
    supplied from eligible candidates, the run stops and reports; no
    replacement is invented and no partial seed ensemble is scored. Exact ties
-   go to the lowest preassigned candidate ID. There is no one-standard-error
+   go to the preassigned candidate ID that sorts first as text, so `I-N10`
+   comes before `I-N2` and every `C-` composite before every `I-` initial
+   profile (`src/abacus_core/tuning/selection.py`). There is no one-standard-error
    rule. The search then stops: no further pass, no added candidate value and
    no new setting.
 
@@ -1731,30 +1735,47 @@ DU-009 are recorded in pull request #218, with this amendment.
    must be explicit and asserted." Validation and test metrics are reported
    in two tables and "Never pooled."
 
-   The record. When the run's output root is set, three things are written to
-   disk: the frozen configurations, in `benchmarks/freeze.json`; the
-   validation and test benchmark panels, `panels/benchmarks-validation` and
+   The record. When the run's output root is set, the run writes to disk: the
+   frozen configurations, in `benchmarks/freeze.json`; the validation and
+   test benchmark panels, `panels/benchmarks-validation` and
    `panels/benchmarks-test`, the test panel naming the freeze by its SHA-256;
-   and the A-14 tables and paired-loss panels, as CSV under `benchmarks/`.
-   The writers are in `src/abacus_core/model/artefacts.py`, which is Task
-   6a.2.5's (DU-009; ruled by Heera Mathew on the team call of 2026-11-17),
-   and are called from the three benchmark cells and the Task 6a.2.4 persist
-   cell. The selection trace is printed by the notebook.
+   the A-14 tables and paired-loss panels, as CSV under `benchmarks/`; and the
+   selection trace, `benchmarks/selection-trace.csv`, one row per family,
+   horizon and candidate with the columns `family`, `h`, `candidate_id`,
+   `eligible`, `reason`, `n_required`, `n_scored`, `pooled_mse` and
+   `selected`. The trace holds every candidate's pooled loss, eligibility and
+   coverage, winners and losers alike. The per-fold SARIMA attempt log is not
+   written. The writers of the freeze and the panels are in
+   `src/abacus_core/model/artefacts.py`, which is Task 6a.2.5's (DU-009;
+   ruled by Heera Mathew on the team call of 2026-11-17), and are called from
+   the three benchmark cells and the Task 6a.2.4 persist cell.
 
-   SARIMA fitting. S1 to S3 are fixed rules, each fitted once per fold by the
-   optimiser's default method (`SARIMABenchmark.fit`). A fit that fails its
-   convergence, stationarity or invertibility check on a validation fold is
-   recorded as a failure, with no retry and no substitute. The rule then
-   misses required origins, so it is incomplete and ineligible at that
-   horizon. S4 searches the 72 orders on the fold's training data alone
-   (`select_order_by_aicc`). Each order is tried by one fixed ladder, L-BFGS,
-   then Nelder-Mead, then Powell, and keeps the first method that fits; an
-   order that fails all three is excluded and never retried with another.
-   The lowest AICc wins, exact ties to the lowest order tuple
-   (p, d, q, P, D, Q, s). If all 72 orders fail, S1 is fitted on that fold
-   and the substitution is labelled in the attempt log; S4 scores that fold
-   and stays eligible. If S1 fails as well, the fit is a failure and nothing
-   replaces it. Only S4 has the ladder and the fallback.
+   SARIMA fitting. On validation folds every rule, S1 to S4, runs under one
+   numerical policy (`sarima_order_selection` and `sarima_adapter` in
+   `src/abacus_core/tuning/benchmarks.py`; DU-009 as corrected on
+   2026-11-17). Every requested order is fitted by one fixed ladder, L-BFGS,
+   then Nelder-Mead, then Powell, and every attempt is recorded. S4 takes the
+   lowest finite AICc over the 72 orders on the fold's training data alone,
+   exact ties to the lowest order tuple (p, d, q, P, D, Q, s), and never
+   retries a failed order with another. A fixed rule, S2 or S3, whose ladder
+   fails on a fold, or an S4 search that leaves no admissible order, uses S1
+   fitted on that fold by the same ladder, and the substitution is labelled
+   (`SARIMA_FALLBACK_RULE` in `registry.py`; `fallback=True` in
+   `tuning/benchmarks.py`). If S1 fails as well, or S1 is the rule that
+   failed, the fit is a failure and nothing replaces it. A rule scored through
+   the labelled fallback on some fold stays eligible; it is incomplete, and
+   so ineligible, only where the fallback has also failed. Out of sample no
+   selection is made: a frozen S1, S2 or S3 is fitted directly at its frozen
+   order with no fallback, and a frozen S4 repeats its per-fold AICc search.
+
+   As dated facts, on 2026-11-17. The selection rule, the text-order tie, the
+   freeze and the panel writers are on main at `9278b31`. On main the
+   notebook's SARIMA validation cell fits S1 to S3 once, with no ladder and no
+   fallback, and the selection trace is printed and not saved. The notebook
+   path is brought into line with this item by pull request #222, read at
+   `7b338a0`, which routes the validation fits through `sarima_adapter` and
+   writes `benchmarks/selection-trace.csv`, and which merges before the
+   validation run starts.
 
    PR-14.3's "one configuration" meant one feature pool, set against the
    dropped information-matched configuration. That stands: every XGBoost
@@ -1827,4 +1848,4 @@ DU-009 are recorded in pull request #218, with this amendment.
     both return HTTP 400 and are dropped under A-8. (d) V-5's
     `GOLDAMGBD228NLBM` availability check is discharged by (c).
 
-**No ST-GNN test-period forecast error existed at the time of this amendment; benchmark test-period error did, and is disclosed.** As dated facts. The candidate registry was fixed on the #213 branch on 2026-11-06 (`a2b47d9`) and reached main byte-identical in `c5975a1` on 2026-11-14. No ST-GNN forecast error on a test origin has been computed: none is held in any file on main at `c5975a1` or on the open branches of #202, #203, #215 and #217. Timing runs fitted the test folds, D-079 on CPU and four GPU runs on 8 and 9 November 2026 (D-084), and wrote forecasts with no labels attached. For the benchmarks, the SARIMA and XGBoost pooled-error code has been on main since 2026-11-02 and D-070's count dates from 2026-11-01, both before the search proposal, recorded in DU-007 as approved 2026-11-04, and four executed notebooks carrying pooled benchmark MAE were tracked on the #215 branch from 2026-11-09 until 2026-11-15, when `791baa2` untracked them on the #202 branch, before #202 merged; none is tracked on main at `912797b`. This is disclosed as a limitation of the benchmark tuning in item 6. D-069's withdrawn run stands as Amendment 3 disclosed it.
+**No ST-GNN test-period forecast error existed at the time of this amendment; benchmark test-period error did, and is disclosed.** As dated facts. The candidate registry was fixed on the #213 branch on 2026-11-06 (`a2b47d9`) and reached main byte-identical in `c5975a1` on 2026-11-14. No ST-GNN forecast error on a test origin has been computed: none is held in any file on main at `9278b31` or on the open branches of #216, #221 and #222, as read on 2026-11-17. Timing runs fitted the test folds, D-079 on CPU and four GPU runs on 8 and 9 November 2026 (D-084), and wrote forecasts with no labels attached. For the benchmarks, the SARIMA and XGBoost pooled-error code has been on main since 2026-11-02 and D-070's count dates from 2026-11-01, both before the search proposal, recorded in DU-007 as approved 2026-11-04, and four executed notebooks carrying pooled benchmark MAE were tracked on the #215 branch from 2026-11-09 until 2026-11-15, when `791baa2` untracked them on the #202 branch, before #202 merged; none is tracked on main at `912797b`. This is disclosed as a limitation of the benchmark tuning in item 6. D-069's withdrawn run stands as Amendment 3 disclosed it.
