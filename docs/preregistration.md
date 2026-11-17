@@ -1012,7 +1012,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | :---- | :---- | :---- |
 | PR-14.1 | Mandatory at every horizon: matched-horizon RW · Atkeson–Ohanian · seasonal naive · gasoline–oil bridge · SARIMA · XGBoost (V1+) | [LOCKED] |
 | PR-14.2 | AO and the matched-horizon RW are distinct at h = 1, 3, 6; coincide only at h = 12. Both reported at every horizon | [LOCKED] |
-| PR-14.3 | XGBoost built before V2 work begins, one feature pool: the full 30-node lagged candidate pool. Same OOS folds, horizons, and inference protocol. The previously specified information-matched configuration is dropped: it handicaps XGBoost with an acknowledged-underpowered screen's blind spots, and Arm 5 already answers the graph-specific question more cleanly (A-13). XGBoost (13 profiles), the bridge regression (6 profiles) and SARIMA (4 order rules) are tuned per horizon on validation folds only, from the candidates fixed in the DU-007 registry (PR-11.1). Selection is per benchmark per horizon on validation folds 0 to 39 under the PR-3.14 trim: minimum pooled MSE on one scored-origin mask per horizon shared by every model, exact ties to the lowest candidate ID, an incomplete candidate ineligible. The twelve selections are frozen, each with a digest, before the benchmark out-of-sample pass, and only the frozen winners are refitted on test folds 40 to 103; validation and test are reported in separate tables and never pooled. A SARIMA rule whose fitting ladder fails on a fold uses the labelled S1 fallback and stays eligible (DU-009; Amendment 4 item 6) | [LOCKED - Amendment 4] |
+| PR-14.3 | XGBoost built before V2 work begins, one feature pool: the full 30-node lagged candidate pool. Same OOS folds, horizons, and inference protocol. The previously specified information-matched configuration is dropped: it handicaps XGBoost with an acknowledged-underpowered screen's blind spots, and Arm 5 already answers the graph-specific question more cleanly (A-13). XGBoost (13 profiles), the bridge regression (6 profiles) and SARIMA (4 order rules) are tuned per horizon on validation folds only, from the candidates fixed in the DU-007 registry (PR-11.1). Selection is per benchmark per horizon on validation folds 0 to 39 under the PR-3.14 trim: minimum pooled MSE on one scored-origin mask per horizon shared by every model, exact ties to the candidate ID that sorts first as text, an incomplete candidate ineligible. The twelve selections are frozen, each with a digest, before the benchmark out-of-sample pass, and only the frozen winners are refitted on test folds 40 to 103; validation and test are reported in separate tables and never pooled. A fixed SARIMA rule (S1 to S3) whose fit fails on a validation fold is incomplete and ineligible; only S4 has the fit ladder and the labelled S1 fallback. The frozen configurations and both benchmark panels are written to disk (DU-009; Amendment 4 item 6) | [LOCKED - Amendment 4] |
 | PR-14.4 | UC-SV recommended, not mandatory, built late if time allows. If a resourcing conflict arises, XGBoost takes priority | [LOCKED] |
 | PR-14.5 | All benchmarks receive the identical information set, folds, vintages, and target object | [LOCKED] |
 
@@ -1069,7 +1069,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | PR-19.3 | No training index lies within the embargo of any test index; no label window overlaps a test window. Asserted per fold with E = max(3, h−1) | [LOCKED] |
 | PR-19.4 | A masked-out target step contributes exactly zero gradient | [LOCKED] |
 | PR-19.5 | Edges are recoverable on a synthetic economy with a known directed dependency, with the reverse direction rejected at the stated FDR | [LOCKED] |
-| PR-19.6 | Determinism: same seed and configuration produce identical numbers on a fresh machine of the same device class (DU-008 [PENDING: team confirmation of DU-008]). The registered run fits on CUDA only, in validation tuning and out of sample alike; CPU and CUDA numbers are not equated and no tolerance is set | [LOCKED - Amendment 4] |
+| PR-19.6 | Determinism: same seed and configuration produce identical numbers on a fresh machine of the same device class (DU-008, confirmed by the team in DU-010). The registered run fits on CUDA only, in validation tuning and out of sample alike; CPU and CUDA numbers are not equated and no tolerance is set | [LOCKED - Amendment 4] |
 | PR-19.7 | The manifest hash changes if and only if an input changed | [LOCKED] |
 | PR-19.8 | Significance-testing code validated against synthetic cases with known answers before use on real predictions | [LOCKED] |
 | PR-19.9 | Invariant 9: at every origin, the last non-missing reference month for each series equals the frozen L_s, confirmed independently by the vintage slice | [LOCKED] |
@@ -1571,7 +1571,7 @@ call. Item 10 re-times V-7 to follow D-046.
 
 **No test-period result existed at the time of this amendment, with one disclosed exception:** the decomposition-head comparison of 27 October, which read 2000-2010 and is withdrawn under #198; it bears on none of these items. Item 12's measurements are of the random-walk benchmark on validation folds only, 2000 to 2009, and score no test origin.
 
-**Amendment 4 · 2026-11-12 · decided by Heera Mathew, item 10 by the team [PENDING: team confirmation of DU-008] · recorded in pull request #218**
+**Amendment 4 · 2026-11-12 · decided by Heera Mathew, item 10 by the team (DU-010) · recorded in pull request #218**
 
 Three groups. Items 1 to 7 register the hyperparameter search that DU-007
 approves, as PR-3.13 and PR-18.5 require. Items 8 to 10 record the measured fit
@@ -1580,7 +1580,8 @@ rate and the device rule. Item 11 folds in four errata. DU-007,
 digests are cited at `c5975a1`, the commit that merged #213 to main on
 2026-11-14, here and in the rows this amendment edits. D-084 and DU-008 are
 cited at `912797b`, which merged #202 on 2026-11-17, and DU-009 at `1101781`,
-which merged #217 on 2026-11-16.
+which merged #217 on 2026-11-16. DU-010 and the 2026-11-17 correction to
+DU-009 are recorded in pull request #218, with this amendment.
 
 1. **PR-11.1 and A-10: the tuned settings and the search.** A-10 and PR-11.1
    name λ and hidden width. PR-3.13 has each phase's owner record the
@@ -1706,16 +1707,20 @@ which merged #217 on 2026-11-16.
    (0.1, 100, 4, 5, 3); X11 (0.1, 300, 4, 1, 6); X12 (0.1, 1000, 4, 5, 6); X13
    (0.3, 500, 6, 1, 6), the source default kept for comparison.
 
-   Selection, the split and the record are as Heera Mathew set them out in
-   his review of pull request #217 on 2026-11-11, quoted here. DU-009 records
-   the selection, the freeze and the frozen-winner rerun as implemented.
+   Selection and the split are as Heera Mathew set them out in his review of
+   pull request #217 on 2026-11-11, and DU-009 records them as implemented.
+   The notebook runs them through `abacus_core.benchmarks.tuning`, whose
+   candidate tables are built from `src/abacus_core/tuning/registry.py` (B1 to
+   B6, X1 to X13) and `src/abacus_core/tuning/benchmarks.py` (S1 to S4).
    Selection: "folds 0–39 with the PR-3.14 trim, per benchmark per horizon,
    minimum pooled MSE on the common scored-origin mask, deterministic ties,
    incomplete candidates ineligible, full trace. Twelve selections (3 × 4)."
-   Two phrases are read as follows: an exact tie goes to the lowest candidate
-   ID, as in item 1, and there is one scored-origin mask per horizon, shared
-   by every model (accepted by Heera Mathew in his approval of pull request #218,
-   2026-11-15). Freeze: "one
+   The mask is one fixed set of scored origins per horizon, shared by every
+   model, and a candidate is eligible only if it scores every origin in it.
+   An exact tie goes to the candidate ID that sorts first as text
+   (`select_candidate`). For XGBoost that order is X1, X10, X11, X12, X13, X2,
+   X3, X4, X5, X6, X7, X8, X9; for B1 to B6 and S1 to S4 it is the numeric
+   order. Freeze: "one
    config per benchmark per horizon, with a digest and a guard that rejects
    deviation." Out of sample: "the frozen configs refit on folds 40–103."
    Only the frozen winners are refitted out of sample, one configuration per
@@ -1724,26 +1729,32 @@ which merged #217 on 2026-11-16.
    benchmark out-of-sample pass, and no tuning path may read a fold id of 40
    or above: "'Identical folds' in A-13 fixes geometry, not period. The split
    must be explicit and asserted." Validation and test metrics are reported
-   in two tables and "Never pooled." The record keeps, per the review,
-   "candidate losses, predictions, masks and selection trace". Task 6a.2.4
-   writes that record (decided by Heera Mathew on Slack, 2026-11-14).
-   [PENDING: DU-009 leaves persistence of the record to Task 6a.2.5 and is to
-   be corrected.]
+   in two tables and "Never pooled."
 
-   SARIMA fitting. Every order is fitted by one fixed ladder, L-BFGS, then
-   Nelder-Mead, then Powell, and every attempt is logged. S4 takes the lowest
-   finite AICc on the fold's training data, exact ties to the lowest order
-   tuple (p, d, q, P, D, Q, s), and never retries a failed order with another.
-   A fixed rule whose ladder fails on a fold, or an S4 search that leaves no
-   admissible order, uses S1 fitted on that fold, and the substitution is
-   labelled (`SARIMA_FALLBACK_RULE` in `registry.py`; `fallback=True` in
-   `src/abacus_core/tuning/benchmarks.py`). If S1 fails as well, the fit is a
-   failure and nothing replaces it. The review names the same policy: "the
-   L-BFGS → Nelder–Mead → Powell ladder, airline fallback and attempt log".
-   A rule scored through the labelled fallback on some fold stays eligible;
-   it is not an incomplete candidate
-   (accepted by Heera Mathew in his approval of pull request #218,
-   2026-11-15).
+   The record. When the run's output root is set, three things are written to
+   disk: the frozen configurations, in `benchmarks/freeze.json`; the
+   validation and test benchmark panels, `panels/benchmarks-validation` and
+   `panels/benchmarks-test`, the test panel naming the freeze by its SHA-256;
+   and the A-14 tables and paired-loss panels, as CSV under `benchmarks/`.
+   The writers are in `src/abacus_core/model/artefacts.py`, which is Task
+   6a.2.5's (DU-009; ruled by Heera Mathew on the team call of 2026-11-17),
+   and are called from the three benchmark cells and the Task 6a.2.4 persist
+   cell. The selection trace is printed by the notebook.
+
+   SARIMA fitting. S1 to S3 are fixed rules, each fitted once per fold by the
+   optimiser's default method (`SARIMABenchmark.fit`). A fit that fails its
+   convergence, stationarity or invertibility check on a validation fold is
+   recorded as a failure, with no retry and no substitute. The rule then
+   misses required origins, so it is incomplete and ineligible at that
+   horizon. S4 searches the 72 orders on the fold's training data alone
+   (`select_order_by_aicc`). Each order is tried by one fixed ladder, L-BFGS,
+   then Nelder-Mead, then Powell, and keeps the first method that fits; an
+   order that fails all three is excluded and never retried with another.
+   The lowest AICc wins, exact ties to the lowest order tuple
+   (p, d, q, P, D, Q, s). If all 72 orders fail, S1 is fitted on that fold
+   and the substitution is labelled in the attempt log; S4 scores that fold
+   and stays eligible. If S1 fails as well, the fit is a failure and nothing
+   replaces it. Only S4 has the ladder and the fallback.
 
    PR-14.3's "one configuration" meant one feature pool, set against the
    dropped information-matched configuration. That stands: every XGBoost
@@ -1786,9 +1797,9 @@ which merged #217 on 2026-11-16.
    and is not asserted. Forecast-all with its auxiliary targets, Arms 2 to 4,
    N = 20 and 40 and the validation fits are not yet timed.
 
-10. **PR-19.6: determinism is read per device class.** [PENDING: DU-008 awaits
-    team confirmation; on main it reads "To be confirmed by the team at the
-    next meeting".] The same seed and
+10. **PR-19.6: determinism is read per device class.** DU-008 sets the rule
+    and leaves it "To be confirmed by the team at the next meeting"; DU-010
+    records that confirmation, given on 2026-11-17. The same seed and
     configuration produce identical numbers on a fresh machine of the same
     device class: the same GPU model, driver, torch and CUDA version. The
     registered run fits on CUDA only, in validation tuning and out of sample
