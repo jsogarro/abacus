@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pandas as pd
 import torch
 
+from abacus_core.benchmarks.tuning import TRACE_COLUMNS
 from abacus_core.timing import TimingPolicy, build_monthly_folds, scoreable_validation_origins
 
 
@@ -1250,7 +1251,19 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
             write_benchmark_freeze(root, [FrozenConfig(family, 6, "C1", "a" * 64, 0.5)
                                           for family in ("bridge", "sarima", "xgboost")])
         table = pd.DataFrame({"model_id": list(models), "mase": [1.0] * 6})
+        from abacus_core.benchmarks.tuning import CandidateTraceRow, SelectionResult
+
+        def selections(family, winner):
+            return {6: SelectionResult(
+                family=family, h=6, selected_candidate_id=winner, pooled_mse=0.5,
+                trace=(CandidateTraceRow(winner, True, "", 2, 2, 0.5),
+                       CandidateTraceRow("C-LOSER", True, "", 2, 2, 0.9)),
+            )}
+
         return {"pd": pd, "T6A_ROOT": root, "T6A_COMMIT": "c" * 40, "HORIZONS": (6,),
+                "BRIDGE_SELECTIONS": selections("bridge", "C1"),
+                "SARIMA_SELECTIONS": selections("sarima", "C1"),
+                "XGBOOST_SELECTIONS": selections("xgboost", "C1"),
                 "t6a24_validation_frames": {m: frame.iloc[:1] for m in models},
                 "t6a24_test_frames": {m: frame.iloc[1:] for m in models},
                 "t6a24_validation_table": table, "t6a24_test_table": table,
@@ -1272,7 +1285,12 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
                 self.assertEqual(stored.manifest["period"], period)
             self.assertEqual({p.name for p in (root / "benchmarks").iterdir()},
                              {"freeze.json", "a14-validation.csv", "a14-test.csv", "paired-loss-validation.csv",
-                              "paired-loss-test.csv"})
+                              "paired-loss-test.csv", "selection-trace.csv"})
+            trace = pd.read_csv(root / "benchmarks" / "selection-trace.csv")
+            self.assertEqual(list(trace.columns), list(TRACE_COLUMNS))
+            self.assertEqual(sorted(trace["family"].unique()), ["bridge", "sarima", "xgboost"])
+            self.assertEqual(int(trace["selected"].sum()), 3)       # one per family at h = 6
+            self.assertIn("C-LOSER", set(trace["candidate_id"]))    # the loser is recorded
             self.assertEqual(pd.read_csv(root / "benchmarks" / "a14-test.csv")["model_id"].nunique(), 6)
 
     def test_an_incomplete_freeze_is_refused_before_any_panel(self):
