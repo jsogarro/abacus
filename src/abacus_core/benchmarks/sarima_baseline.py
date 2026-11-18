@@ -434,6 +434,37 @@ def select_order_by_aicc(
     )
 
 
+def _walk_ladder(
+    fold: FoldWindow,
+    horizon: int,
+    cpi_level: pd.Series[float],
+    cpi_known_at: pd.Series[pd.Timestamp],
+    *,
+    order: tuple[int, int, int],
+    seasonal_order: tuple[int, int, int, int],
+    seed: int,
+    method_ladder: tuple[str, ...],
+    method_maxiter: dict[str, int],
+) -> tuple[SARIMABenchmark | None, list[AicSearchAttempt], str]:
+    """The first stable rung of ``method_ladder``, or every failed rung and the last error."""
+    attempts: list[AicSearchAttempt] = []
+    failure = ""
+    for method in method_ladder:
+        try:
+            benchmark = SARIMABenchmark.fit(
+                fold, horizon, cpi_level, cpi_known_at, seed=seed,
+                order=order, seasonal_order=seasonal_order, method=method,
+                maxiter=method_maxiter.get(method),
+            )
+        except (ContractViolation, ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+            failure = str(exc)
+            attempts.append(AicSearchAttempt(order, seasonal_order, method, False, failure))
+            continue
+        attempts.append(AicSearchAttempt(order, seasonal_order, method, True, ""))
+        return benchmark, attempts, ""
+    return None, attempts, failure
+
+
 def fit_with_ladder(
     fold: FoldWindow,
     horizon: int,
@@ -451,32 +482,36 @@ def fit_with_ladder(
     """C.5's fixed numerical policy for **one** requested order, at any stage.
 
     Try ``method_ladder`` in order and keep the first method that fits stably. If every method
-    fails, fit ``fallback_order`` -- the registered airline rule the caller names -- and return
-    ``True`` so the substitution is labelled. A failure of the fallback raises: an inability to
-    produce a required benchmark forecast is escalated, not silently scored.
+    fails, walk the same ladder on ``fallback_order`` -- the registered airline rule the caller
+    names -- and return ``True`` so the substitution is labelled. If the requested order is
+    already that fallback, a failed ladder raises: there is no second fallback. A failure of
+    the fallback ladder raises too.
 
     The policy is a function rather than a stage: C.5 calls it "fixed numerical policy, not a
     tuning axis", so the validation folds and the test folds run the same ladder and the same
     labelled fallback. `select_order_by_aicc` applies it per order while searching S4's grid;
     this applies it to one order the caller has already chosen.
     """
-    attempts: list[AicSearchAttempt] = []
-    for method in method_ladder:
-        try:
-            benchmark = SARIMABenchmark.fit(
-                fold, horizon, cpi_level, cpi_known_at, seed=seed,
-                order=order, seasonal_order=seasonal_order, method=method,
-                maxiter=method_maxiter.get(method),
-            )
-        except (ContractViolation, ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
-            attempts.append(AicSearchAttempt(order, seasonal_order, method, False, str(exc)))
-            continue
-        attempts.append(AicSearchAttempt(order, seasonal_order, method, True, ""))
-        return benchmark, False, tuple(attempts)
-    fallback = SARIMABenchmark.fit(
-        fold, horizon, cpi_level, cpi_known_at, seed=seed,
-        order=fallback_order, seasonal_order=fallback_seasonal_order,
+    benchmark, attempts, failure = _walk_ladder(
+        fold, horizon, cpi_level, cpi_known_at, order=order, seasonal_order=seasonal_order,
+        seed=seed, method_ladder=method_ladder, method_maxiter=method_maxiter,
     )
+    if benchmark is not None:
+        return benchmark, False, tuple(attempts)
+    if (order, seasonal_order) == (fallback_order, fallback_seasonal_order):
+        raise ContractViolation(
+            "the requested order is the fallback and every ladder rung failed: " + failure
+        )
+    fallback, fallback_attempts, failure = _walk_ladder(
+        fold, horizon, cpi_level, cpi_known_at,
+        order=fallback_order, seasonal_order=fallback_seasonal_order,
+        seed=seed, method_ladder=method_ladder, method_maxiter=method_maxiter,
+    )
+    attempts.extend(fallback_attempts)
+    if fallback is None:
+        raise ContractViolation(
+            "airline fallback failed under every method in the ladder: " + failure
+        )
     attempts.append(AicSearchAttempt(
         fallback_order, fallback_seasonal_order, "fallback", True,
         "airline fallback: every method in the ladder failed for the requested order",

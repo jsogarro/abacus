@@ -9,7 +9,8 @@ import pandas as pd
 
 from abacus_core.benchmarks.sarima_baseline import (
     AICC_METHOD_LADDER, AICC_METHOD_MAXITER, DEFAULT_ORDER, DEFAULT_SEASONAL_ORDER,
-    SARIMABenchmark, _assert_fit_is_stable, iter_aicc_candidate_orders, select_order_by_aicc,
+    SARIMABenchmark, _assert_fit_is_stable, fit_with_ladder, iter_aicc_candidate_orders,
+    select_order_by_aicc,
 )
 from abacus_core.experiment_contracts import ContractViolation, Forecast
 from abacus_core.timing import FoldWindow, TimingPolicy, build_monthly_folds
@@ -424,6 +425,55 @@ class AiccOrderSearchTests(unittest.TestCase):
         self.assertTrue(attempts[-1].converged)
         self.assertTrue(np.isfinite(aicc))
         self.assertEqual(len(benchmark.predict()), len(self.fold.test_positions))
+
+
+class FitWithLadderFallbackTests(unittest.TestCase):
+    def test_a_failed_order_walks_the_same_ladder_on_the_fallback(self) -> None:
+        calls: list[tuple[object, object, object]] = []
+        real_fit = SARIMABenchmark.fit.__func__
+
+        def fake_fit(cls, fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
+                     seasonal_order=DEFAULT_SEASONAL_ORDER, method=None, maxiter=None):
+            calls.append((order, method, maxiter))
+            if order == (9, 1, 9):
+                raise ContractViolation("forced failure")
+            if method != "lbfgs":
+                raise ContractViolation("fallback must stop at the first stable rung")
+            return real_fit(
+                cls, fold, horizon, cpi_level, cpi_known_at, seed=seed,
+                order=order, seasonal_order=seasonal_order, method=method, maxiter=maxiter,
+            )
+
+        fold = _build_fold()
+        with unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(fake_fit)):
+            _benchmark, fell_back, attempts = fit_with_ladder(
+                fold, HORIZON, _build_cpi_level(fold), _build_cpi_known_at(fold),
+                order=(9, 1, 9), seasonal_order=(0, 0, 0, 0),
+                fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
+            )
+        self.assertTrue(fell_back)
+        self.assertEqual(
+            [(order, method) for order, method, _maxiter in calls],
+            [((9, 1, 9), "lbfgs"), ((9, 1, 9), "nm"), ((9, 1, 9), "powell"), (TEST_ORDER, "lbfgs")],
+        )
+        self.assertEqual(calls[-1][2], AICC_METHOD_MAXITER["lbfgs"])
+        self.assertEqual(attempts[-1].method, "fallback")
+        self.assertTrue(attempts[-1].converged)
+
+    def test_the_fallback_order_does_not_fall_back_to_itself(self) -> None:
+        def always_fails(cls, *args, **kwargs):
+            raise ContractViolation("forced failure")
+
+        fold = _build_fold()
+        with unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(always_fails)):
+            with self.assertRaises(ContractViolation) as raised:
+                fit_with_ladder(
+                    fold, HORIZON, _build_cpi_level(fold), _build_cpi_known_at(fold),
+                    order=TEST_ORDER, seasonal_order=TEST_SEASONAL_ORDER,
+                    fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
+                    method_ladder=("lbfgs",),
+                )
+        self.assertIn("requested order is the fallback", str(raised.exception))
 
 
 class AiccMethodMaxiterTests(unittest.TestCase):

@@ -3328,7 +3328,12 @@ pre-filtered feature set.
   month `O - L` as known **at O**: a value unavailable at its own period's
   end becomes usable once a later origin's own as-of reaches its release
   date, and a correction released after `O` still cannot reach `O`'s own
-  row, for any lag (`src/abacus_core/benchmarks/features.py:118-163`).
+  row, for any lag (`src/abacus_core/benchmarks/features.py`).
+- `lag_coverage(frame, *, rows) -> pd.DataFrame`: for each node in `frame`,
+  how many of its `node__lagN` columns are finite on the given row positions
+  and which lags are never finite. A node with none has `live` False. It
+  records the gap and does not raise: a missing lag is missing history, and
+  the caller passes whatever lag count the table was built with.
 
 ### benchmarks/bridge_baseline.py — Task 5.1.3
 
@@ -3606,8 +3611,9 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   are required; the caller passes S1 (`SARIMA_FALLBACK_RULE`).
 - `fit_with_ladder(fold, horizon, cpi_level, cpi_known_at, *, order, seasonal_order,
   fallback_order, fallback_seasonal_order, ...)`: the same fixed numerical policy applied
-  to **one** order the caller has already chosen — the three-method ladder, then the named
-  fallback, labelled. C.5 calls this "fixed numerical policy, not a tuning axis", so a
+  to **one** order the caller has already chosen — the three-method ladder, then the same
+  ladder on the named fallback, labelled. If the requested order is already that fallback,
+  a failed ladder raises. C.5 calls this "fixed numerical policy, not a tuning axis", so a
   validation fold and a test fold run it alike (DU-009, final call Heera, 2026-11-18).
   `select_order_by_aicc` applies it per order while searching; this applies it once.
 - `freeze_selection(result, *, candidate_params) -> FrozenConfig`,

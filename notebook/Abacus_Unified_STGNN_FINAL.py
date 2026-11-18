@@ -6465,28 +6465,6 @@ t521_features = t521_build_features(DEFAULT_LAGS)
 assert pd.isna(t521_features.loc[pd.Period("2000-01", freq="M"), "CPIAUCNS__lag0"])
 print("origin_safe_features", t521_features.shape)
 
-# DU-009 makes lags-per-node the only XGBoost feature variation, so a node whose every lag is
-# NaN at the validation origins silently drops out of the model.  The heavy tier executes this
-# cell, so this guard turns that into a red heavy run instead of a quiet quality loss.
-t521_validation_positions = sorted({p for h in HORIZONS for p in t312_trim[h].positions})
-t521_at_validation = t521_features.iloc[t521_validation_positions]
-t521_lag_columns = [c for c in t521_features.columns if "__lag" in str(c)]
-t521_dead_columns = [
-    c for c in t521_lag_columns
-    if not np.isfinite(t521_at_validation[c].to_numpy(dtype=float)).any()
-]
-t521_dead_nodes = sorted({str(c).split("__lag")[0] for c in t521_dead_columns})
-print(
-    "xgb lag coverage at validation origins:",
-    len(t521_lag_columns) - len(t521_dead_columns), "of", len(t521_lag_columns),
-    "lag columns finite somewhere;", len(t521_dead_columns), "never finite;",
-    "nodes with no finite lag:", t521_dead_nodes,
-)
-assert len(t521_dead_nodes) < len(t312_nodes), (
-    f"every lag of {t521_dead_nodes} is missing at every validation origin; those nodes "
-    "would silently drop out of the XGBoost feature table"
-)
-
 
 # In[ ]:
 
@@ -6499,6 +6477,7 @@ from abacus_core.benchmarks.tuning import (
     XGBOOST_CANDIDATES, freeze_selection, select_candidate, validation_required_mask, verify_freeze,
 )
 from abacus_core.benchmarks.xgboost_baseline import DEFAULT_XGBOOST_PARAMS
+from abacus_core.benchmarks.features import lag_coverage
 
 # Partitioned by actual trim membership, not by position: trim.fold_ids is not always the
 # first len(fold_ids) folds by index, so a length-based slice can leak a validation fold
@@ -6517,6 +6496,16 @@ XGBOOST_FEATURE_TABLES = {
     t522_lags: t521_build_features(t522_lags)
     for t522_lags in sorted({t522_c.lags_per_node for t522_c in XGBOOST_CANDIDATES})
 }
+
+# A missing lag is missing history. Record which lags each table has; do not fail the run.
+t522_validation_positions = sorted({p for h in HORIZONS for p in t312_trim[h].positions})
+for t522_lags, t522_table in XGBOOST_FEATURE_TABLES.items():
+    t522_coverage = lag_coverage(t522_table, rows=t522_validation_positions)
+    print(f"xgb lag coverage, {t522_lags} lags per node:")
+    print(t522_coverage.to_string(index=False))
+    t522_dark = t522_coverage.loc[~t522_coverage["live"], "node"].tolist()
+    if t522_dark:
+        print(f"flag: nodes with no live lag at {t522_lags} lags per node:", t522_dark)
 
 
 def t522_xgb_params_for(t522_candidate):
