@@ -16,6 +16,7 @@ import _synthetic_validation as sv
 from _mocks import SyntheticEconomy
 
 ROOT = Path(__file__).resolve().parents[2]
+FROZEN_CONFIG = ROOT / "config" / "frozen_series_config_v1.json"
 NOTEBOOK = ROOT / "notebook" / "Abacus_Unified_STGNN_FINAL.ipynb"
 DEFS_MARKERS = (
     "# 1.3.0-defs monthly aggregation",
@@ -81,6 +82,27 @@ class GrangerHarnessTests(unittest.TestCase):
     def test_invariant_5_h1(self):
         sv.assert_invariant_5(self.factory(1)(), SyntheticEconomy())
         print("D-035 gated: h=1 invariant_5 pass", flush=True)
+
+    def test_primary_reference_is_fixedb_above_h1(self):
+        for h in (3, 12):
+            self.assertEqual(self.ns["primary_reference"](h), "fixedb", h)
+
+    def test_nw_bandwidth_values(self):
+        got = {h: self.ns["nw_bandwidth"](h) for h in (1, 3, 6, 12)}
+        self.assertEqual(got, {1: 4, 3: 4, 6: 5, 12: 11})
+
+    def test_candidate_pairs_exclude_overlap_and_give_860(self):
+        frozen = json.loads(FROZEN_CONFIG.read_text(encoding="utf-8"))
+        nodes = [frozen["node_set"]["target"], *frozen["node_set"]["predictors"]]
+        overlap = [tuple(pair) for pair in frozen["construction_overlap_pairs"]]
+        self.assertEqual(len(nodes), 30)
+        self.assertEqual(len(overlap), 5)
+        admissible, excluded = self.ns["candidate_pairs"](nodes, overlap)
+        self.assertEqual(len(admissible), 860)
+        self.assertEqual(len(excluded), 10)
+        blocked = {frozenset(pair) for pair in overlap}
+        self.assertFalse([pair for pair in admissible if frozenset(pair) in blocked])
+        self.assertEqual({frozenset(pair) for pair in excluded}, blocked)
 
 
 if __name__ == "__main__":
