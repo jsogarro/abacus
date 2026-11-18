@@ -534,16 +534,14 @@ class RealDataProvider:
         scoring = self.scoring_labels(steps, fold)
         cpi = table.labels[:, 0].to(torch.float64).numpy()
         held_out = scoring.labels[:, 0].to(torch.float64).numpy()
-        realised = [
-            position for position in fold.test_positions
-            if np.isfinite(held_out[position])
-        ]
-        if not realised:
-            raise ReadinessError(
-                f"fold {fold_id} h={steps}: no realised CPI label at any held-out origin "
-                f"{list(fold.test_positions)}; the fold cannot be scored and a fabricated "
-                "scoring column is refused"
-            )
+        # A fold whose held-out origins all fall past ``label_bound`` has no realised
+        # CPI label and cannot be scored.  It is served anyway, with the NaN scoring
+        # column intact, because PR-3.14's trim — not this provider — decides what is
+        # scored: the engine fits every fold its rounds name and skips a fold the
+        # membership does not, so refusing the inputs here would abort the run on a
+        # fold the engine intends to fit and then discard (D-092's 960 fitted, 912
+        # scored).  ``build_joint_test_rows`` reads this column for finiteness only,
+        # so no value here reaches a feature or a label.
         panels = self._fold_panels(fold, steps)
         return FoldInputs(
             fold=fold,

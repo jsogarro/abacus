@@ -3920,12 +3920,17 @@ owns the step from "the canonical as-of histories and folds" to that bundle.
   returning an empty provider, an empty fold list or a zero head.
   `fold_inputs` likewise refuses a fold whose **test** origins have no as-of
   frame or no complete CPI/component history: the held-out rows cannot be
-  built without them, and a fold that cannot be scored is not a fold.
+  built without them. That is a missing input, not a missing label, which is
+  why it refuses where an all-NaN scoring column does not.
   `labels(horizon, fold)` is the publication-masked training table;
   `scoring_labels(horizon, fold)` is the separate scoring column — the realised
-  target bounded by `label_bound` alone — and `fold_inputs` raises
-  `ReadinessError` rather than fabricating it when no held-out origin has a
-  realised CPI label. `node_present` comes from each origin's own as-of panel,
+  target bounded by `label_bound` alone — and `fold_inputs` serves it with its
+  NaN entries intact when no held-out origin has a realised CPI label. It is
+  never fabricated, and it is never a reason to refuse: PR-3.14's trim decides
+  what is scored, and the engine fits every fold its rounds name before
+  `_evaluate` skips the folds the membership does not, so refusing here would
+  abort the run on a fold the engine means to fit and discard (D-092: 960
+  fitted, 912 scored). `node_present` comes from each origin's own as-of panel,
   so D-052 presence cannot leak a later vintage.
   `graph(horizon, fold_id, df_floor)` returns the floor's graph or refuses,
   naming the horizon, the fold, the requested floor and the floors the bundle
