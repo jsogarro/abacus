@@ -328,6 +328,50 @@ def comparison_table(
     return table, common, missing
 
 
+def coverage_table(
+    frames: Mapping[str, pd.DataFrame],
+) -> pd.DataFrame:
+    """Per model and horizon: how many required origins it scored, and which folds it missed.
+
+    ``comparison_table`` answers "how good, on the origins every model reached".  This answers
+    the question that has to be read beside it: *did they all reach the same origins?*  D-092's
+    parity decision (Heera, 2026-11-18) is that no model is forced to drop a fold because
+    another could not forecast there, so a headline metric is computed on each model's own
+    coverage and this table is what tells a reader when two numbers are not like for like.
+
+    ``n_required`` is the union of every model's ``(fold_id, h, origin)`` keys, so a row is
+    required if any model produced it.  ``missing_folds`` names the folds this model did not
+    score at that horizon, which is the evidence a reader needs to exclude those origins from
+    a like-for-like comparison; ``comparison_table`` is the like-for-like table itself.
+    """
+    if not frames:
+        raise ValueError("frames must be nonempty")
+    for model_id, frame in frames.items():
+        validate_benchmark_frame(frame, model_id=model_id)
+    _assert_consistent_targets(frames)
+    scored = {model_id: _scored_keys(frame, model_id=model_id) for model_id, frame in frames.items()}
+    required: set[tuple[int, int, pd.Timestamp]] = set().union(
+        *(_frame_keys(frame) for frame in frames.values())
+    )
+    rows = []
+    for model_id in sorted(scored):
+        keys = scored[model_id]
+        for horizon in sorted({h for _, h, _ in required}):
+            wanted = {key for key in required if key[1] == horizon}
+            reached = {key for key in keys if key[1] == horizon}
+            missed = sorted({fold_id for fold_id, _, _ in wanted - reached})
+            rows.append({
+                "model_id": model_id,
+                "h": horizon,
+                "n_required": len(wanted),
+                "n_scored": len(reached & wanted),
+                "n_missing": len(wanted - reached),
+                "missing_folds": ";".join(str(fold_id) for fold_id in missed),
+            })
+    columns = ["model_id", "h", "n_required", "n_scored", "n_missing", "missing_folds"]
+    return pd.DataFrame(rows, columns=columns).sort_values(["h", "model_id"]).reset_index(drop=True)
+
+
 def describe_missing(missing: Mapping[str, set[tuple[int, int, pd.Timestamp]]]) -> list[str]:
     """One line per model naming the ``(fold_id, h, origin)`` rows it lacks, sorted for a stable report."""
     lines = []

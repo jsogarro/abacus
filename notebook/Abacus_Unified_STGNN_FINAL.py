@@ -6688,7 +6688,7 @@ else:
 
 # 6a.2.4-adapt each benchmark's own forecasts into the harness's (fold_id, h, origin, target_value, forecast) shape
 from abacus_core.benchmarks.harness import (
-    comparison_table, describe_missing, split_validation_test, summarize,
+    comparison_table, coverage_table, describe_missing, split_validation_test, summarize,
 )
 
 
@@ -6769,12 +6769,19 @@ for t6a24_model_id, t6a24_frame in t6a24_frames.items():
 
 
 def t6a24_run(t6a24_period_frames, t6a24_label):
+    # Parity (Heera, 2026-11-18): no benchmark and no model drops a fold because another
+    # could not forecast there.  The coverage table says where each one actually scored, so a
+    # reader can see when two numbers are not like for like; the table below is the
+    # like-for-like calculation on the origins every model reached.
+    t6a24_coverage = coverage_table(t6a24_period_frames)
     t6a24_table, t6a24_common, t6a24_missing = comparison_table(
         t6a24_period_frames, mase_denominators=mase_denominators, ao_model_id="atkeson_ohanian",
         prior_actuals=t6a24_prior_actuals,
     )
+    print(f"6a.2.4 {t6a24_label} coverage per model (no model drops a fold for another):")
+    print(t6a24_coverage.to_string(index=False))
     assert len(t6a24_common) > 0, f"no (fold_id, h, origin) row is scoreable by every one of the six benchmarks ({t6a24_label})"
-    print(f"6a.2.4 {t6a24_label} common scoreable (fold_id, h, origin) rows:", len(t6a24_common))
+    print(f"6a.2.4 {t6a24_label} like-for-like: common scoreable (fold_id, h, origin) rows:", len(t6a24_common))
     for t6a24_line in describe_missing(t6a24_missing):
         print(" ", t6a24_line)
     print(t6a24_table.round(4).to_string(index=False))
