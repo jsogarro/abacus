@@ -10,6 +10,7 @@ from abacus_core.benchmarks.harness import (
     BENCHMARK_FRAME_COLUMNS, comparison_table, common_scoreable, describe_missing, split_validation_test,
     summarize, validate_benchmark_frame,
 )
+from abacus_core.experiment_contracts import ContractViolation
 
 
 def _frame(rows):
@@ -209,6 +210,33 @@ class ComparisonTableTests(unittest.TestCase):
         # re-derive with a nonzero ao to check the division itself below.
         self.assertEqual(int(m_row["n_scored"]), 2)
         self.assertAlmostEqual(m_row["n_eff"], 2 / 6)
+
+    def test_mase_median_differs_from_mean_over_three_folds(self):
+        # Per-fold MASE 0, 0, 3: mean 1, median 0. Two folds cannot tell the two apart.
+        rows = [
+            {"fold_id": i, "h": 6, "origin": f"2000-0{i + 1}-28", "target_value": 2.0, "forecast": 2.0 + err}
+            for i, err in enumerate([0.0, 0.0, 3.0])
+        ]
+        m = _frame(rows)
+        denominators = pd.DataFrame({"fold_id": [0, 1, 2], "horizon_m": [6, 6, 6], "mase_denominator": [1.0] * 3})
+        table, _, _ = comparison_table({"m": m}, mase_denominators=denominators, ao_model_id="m")
+        row = table.iloc[0]
+        self.assertAlmostEqual(row["mase_mean"], 1.0)
+        self.assertAlmostEqual(row["mase_median"], 0.0)
+
+    def test_scored_fold_without_a_usable_mase_denominator_raises(self):
+        # Fold 1 is scored but has no denominator row (NaN), or a non-positive / non-finite one.
+        for bad in (None, np.nan, 0.0, -1.0, np.inf):
+            with self.subTest(denominator=bad):
+                denominators = pd.DataFrame({"fold_id": [0], "horizon_m": [6], "mase_denominator": [2.0]})
+                if bad is not None:
+                    denominators = pd.DataFrame(
+                        {"fold_id": [0, 1], "horizon_m": [6, 6], "mase_denominator": [2.0, bad]},
+                    )
+                with self.assertRaisesRegex(ContractViolation, "MASE denominator"):
+                    comparison_table(
+                        {"ao": self.ao, "m": self.m}, mase_denominators=denominators, ao_model_id="ao",
+                    )
 
     def test_ratio_vs_ao_with_nonzero_ao_error(self):
         ao = _frame([

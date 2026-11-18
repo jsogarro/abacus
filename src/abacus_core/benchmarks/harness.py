@@ -58,6 +58,8 @@ from typing import cast
 import numpy as np
 import pandas as pd
 
+from ..experiment_contracts import ContractViolation
+
 BENCHMARK_FRAME_COLUMNS = ("fold_id", "h", "origin", "target_value", "forecast")
 
 
@@ -311,7 +313,14 @@ def comparison_table(
             fold_ids = group["fold_id"].unique()
             fold_scale = pd.Series([denom_key.get((fold_id, h), np.nan) for fold_id in fold_ids], index=fold_ids)
             per_fold_mae = group.groupby("fold_id")["_abs_error"].mean()
-            per_fold_mase = (per_fold_mae / fold_scale.reindex(per_fold_mae.index)).dropna()
+            scale = fold_scale.reindex(per_fold_mae.index).astype(float)
+            unusable = scale.index[~(np.isfinite(scale) & (scale > 0))]
+            if len(unusable):
+                raise ContractViolation(
+                    f"{model_id} h={h}: scored fold(s) {sorted(int(f) for f in unusable)} have no finite "
+                    "positive MASE denominator"
+                )
+            per_fold_mase = per_fold_mae / scale
             h_hits = hits.loc[hits["h"] == h] if len(hits) else hits
             counted = int(h_hits["counted"].sum()) if len(h_hits) else 0
             rows.append({
