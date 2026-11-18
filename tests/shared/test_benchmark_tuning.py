@@ -166,6 +166,38 @@ class SelectCandidateTests(unittest.TestCase):
         result = select_candidate("bridge", 6, self.required, evaluations)
         self.assertEqual(result.selected_candidate_id, "A")
 
+    def test_the_tie_break_is_string_order_not_natural_order(self):
+        """`S10` sorts before `S2` as text; a natural-order mutant would pick `S2`."""
+        evaluations = {
+            "S2": self._complete_frame([1.0, 1.0, 1.0]),
+            "S10": self._complete_frame([1.0, 1.0, 1.0]),
+        }
+        result = select_candidate("sarima", 6, self.required, evaluations)
+        self.assertEqual(result.selected_candidate_id, "S10")
+
+    def test_a_fallback_count_is_recorded_against_its_candidate(self):
+        evaluations = {
+            "S1": self._complete_frame([1.0, 1.0, 1.0]),
+            "S2": self._complete_frame([2.0, 2.0, 2.0]),
+        }
+        result = select_candidate(
+            "sarima", 6, self.required, evaluations, fallbacks={"S2": 3}
+        )
+        counts = {row.candidate_id: row.n_fallback for row in result.trace}
+        self.assertEqual(counts, {"S1": 0, "S2": 3})
+        # The count is evidence, never a scoring input: S2 still loses on MSE.
+        self.assertEqual(result.selected_candidate_id, "S1")
+
+    def test_a_fallback_count_for_an_unevaluated_candidate_is_refused(self):
+        evaluations = {"S1": self._complete_frame([1.0, 1.0, 1.0])}
+        with self.assertRaisesRegex(ValueError, "were not evaluated"):
+            select_candidate("sarima", 6, self.required, evaluations, fallbacks={"S9": 1})
+
+    def test_a_negative_fallback_count_is_refused(self):
+        evaluations = {"S1": self._complete_frame([1.0, 1.0, 1.0])}
+        with self.assertRaisesRegex(ValueError, "non-negative integer"):
+            select_candidate("sarima", 6, self.required, evaluations, fallbacks={"S1": -1})
+
     def test_empty_required_raises(self):
         with self.assertRaisesRegex(ValueError, "required validation mask is empty"):
             select_candidate("bridge", 6, set(), {"A": self._complete_frame([1.0, 1.0, 1.0])})

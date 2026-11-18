@@ -18,6 +18,7 @@ from __future__ import annotations
 import io
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 import tempfile
@@ -35,6 +36,7 @@ from abacus_core.tuning.freeze import (
     check_freeze,
     load_frozen,
     require_frozen,
+    write_freeze,
 )
 from abacus_core.tuning.freeze_build import FreezeBuildError, build_freeze
 from abacus_core.tuning.protocol import HORIZONS, Cell, SearchPlan
@@ -213,6 +215,50 @@ class FreezeBuildTest(unittest.TestCase):
             self.assertEqual(cell.seeds, (0, 1, 2))
             self.assertTrue(cell.folds)
             self.assertEqual(len(cell.origins.evaluated), len(cell.origins.scored))
+
+    def test_check_freeze_with_inputs_compares_the_graph_digests(self) -> None:
+        """D-092: the freeze's graph digests mean nothing unless they are the bundle's."""
+        out = self.root / "graph-check-freeze.json"
+        record = self.build(selection_for(self.bundle.manifest.content_digest), allow_cpu=False)
+        out.write_text(
+            json.dumps(record.to_dict(), indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = cli.main(
+                [
+                    "check-freeze",
+                    str(out),
+                    "--expect",
+                    str(self.expect_path),
+                    "--inputs",
+                    str(self.bundle_path),
+                ]
+            )
+        self.assertEqual(code, 0, buffer.getvalue())
+        self.assertIn("graph check: PASS", buffer.getvalue())
+
+        # A freeze whose recorded graph digest is not the bundle's must be refused.  The
+        # record is re-written so its own freeze_digest is valid: the graph check is what
+        # has to fail, not the tamper check that runs before it.
+        cells = list(record.cells)
+        cells[0] = replace(cells[0], graph=replace(cells[0].graph, final_digest="0" * 64))
+        out.unlink()
+        write_freeze(replace(record, cells=tuple(cells)), out)
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            code = cli.main(
+                [
+                    "check-freeze",
+                    str(out),
+                    "--expect",
+                    str(self.expect_path),
+                    "--inputs",
+                    str(self.bundle_path),
+                ]
+            )
+        self.assertEqual(code, 1, buffer.getvalue())
+        self.assertIn("graph check: FAIL", buffer.getvalue())
 
     def test_the_written_record_reloads_and_passes_check_freeze(self) -> None:
         out = self.root / "freeze.json"

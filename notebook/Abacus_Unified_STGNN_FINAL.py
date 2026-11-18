@@ -6226,39 +6226,47 @@ def t511_fit_one(t511_candidate, t511_fold, t511_h):
     recorded.  A test fold fits the already-frozen order directly and takes no
     fallback: substituting the airline model there would score a model other than
     the frozen one.
+
+    Returns ``(model, fell_back)``.  The flag is carried out rather than dropped
+    because Amendment 4 registers the substitution as labelled: a fold scored under
+    the airline rule has to be distinguishable from one fitted under its own rule.
     """
     if t511_fold.fold_id >= FIRST_TEST_FOLD_ID:
         if t511_candidate.order is None:            # S4 has no fixed order: search it, as before
             _t511_model, _t511_order, _t511_seasonal, _t511_aicc, _t511_attempts = select_order_by_aicc(
                 t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
             )
-            return _t511_model
+            return _t511_model, False
         return SARIMABenchmark.fit(
             t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
             order=t511_candidate.order, seasonal_order=t511_candidate.seasonal_order,
-        )
-    return sarima_adapter(
+        ), False
+    t511_result = sarima_adapter(
         t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
         s_id=t511_candidate.candidate_id,
-    ).benchmark
+    )
+    return t511_result.benchmark, bool(t511_result.selection.fallback)
 
 
 def t511_fit_candidate_on_folds(t511_candidate, t511_folds_by_h):
-    """One candidate's {(fold_id, h): (Forecast, ...)} and fit failures, over `t511_folds_by_h`."""
+    """One candidate's {(fold_id, h): (Forecast, ...)}, its fit failures and its fallbacks."""
     t511_forecasts_by_key = {}
     t511_failures = {}
+    t511_fallbacks = {}
     for t511_h, t511_folds in t511_folds_by_h.items():
         for t511_fold in t511_folds:
             try:
-                t511_model = t511_fit_one(t511_candidate, t511_fold, t511_h)
+                t511_model, t511_fell_back = t511_fit_one(t511_candidate, t511_fold, t511_h)
                 t511_predicted = t511_model.predict()
             except (ContractViolation, ValueError, RuntimeError, np.linalg.LinAlgError) as t511_error:
                 t511_failures[(t511_fold.fold_id, t511_h)] = str(t511_error)
                 continue
             t511_forecasts_by_key[(t511_fold.fold_id, t511_h)] = t511_predicted
+            if t511_fell_back:
+                t511_fallbacks[(t511_fold.fold_id, t511_h)] = True
             assert len(t511_predicted) == len(t511_fold.test_positions)
             assert all(np.isfinite(f.value) for f in t511_predicted)
-    return t511_forecasts_by_key, t511_failures
+    return t511_forecasts_by_key, t511_failures, t511_fallbacks
 
 
 def t511_candidate_harness_frame(t511_forecasts_by_key):
@@ -6283,12 +6291,17 @@ def t511_candidate_harness_frame(t511_forecasts_by_key):
 
 SARIMA_CANDIDATE_VALIDATION_FORECASTS = {}
 SARIMA_CANDIDATE_VALIDATION_FIT_FAILURES = {}
+SARIMA_CANDIDATE_VALIDATION_FALLBACKS = {}
 for t511_candidate in SARIMA_ORDER_RULES:
-    t511_forecasts, t511_failures = t511_fit_candidate_on_folds(t511_candidate, T511_VALIDATION_FOLDS)
+    t511_forecasts, t511_failures, t511_fallbacks = t511_fit_candidate_on_folds(
+        t511_candidate, T511_VALIDATION_FOLDS,
+    )
     SARIMA_CANDIDATE_VALIDATION_FORECASTS[t511_candidate.candidate_id] = t511_forecasts
     SARIMA_CANDIDATE_VALIDATION_FIT_FAILURES[t511_candidate.candidate_id] = t511_failures
+    SARIMA_CANDIDATE_VALIDATION_FALLBACKS[t511_candidate.candidate_id] = t511_fallbacks
     print(f"sarima candidate {t511_candidate.candidate_id} (validation): "
-          f"{len(t511_forecasts)} fitted, {len(t511_failures)} fit failures")
+          f"{len(t511_forecasts)} fitted, {len(t511_failures)} fit failures, "
+          f"{len(t511_fallbacks)} airline fallbacks")
 
 SARIMA_CANDIDATE_VALIDATION_HARNESS = {
     t511_candidate_id: t511_candidate_harness_frame(t511_forecasts_by_key)
@@ -6299,7 +6312,13 @@ SARIMA_SELECTIONS = {}
 SARIMA_FROZEN = {}
 for t511_h in HORIZONS:
     t511_required = validation_required_mask(T511_VALIDATION_FOLDS[t511_h], t511_h, t312_trim[t511_h])
-    t511_result = select_candidate("sarima", t511_h, t511_required, SARIMA_CANDIDATE_VALIDATION_HARNESS)
+    t511_result = select_candidate(
+        "sarima", t511_h, t511_required, SARIMA_CANDIDATE_VALIDATION_HARNESS,
+        fallbacks={
+            t511_candidate_id: len(t511_folds)
+            for t511_candidate_id, t511_folds in SARIMA_CANDIDATE_VALIDATION_FALLBACKS.items()
+        },
+    )
     SARIMA_SELECTIONS[t511_h] = t511_result
     t511_winner = next(c for c in SARIMA_ORDER_RULES if c.candidate_id == t511_result.selected_candidate_id)
     SARIMA_FROZEN[t511_h] = freeze_selection(
@@ -6341,7 +6360,7 @@ for t511_h in HORIZONS:
         if t511_key[1] == t511_h:
             SARIMA_FIT_FAILURES[t511_key] = t511_reason
     if T511_TEST_FOLDS[t511_h]:
-        t511_test_forecasts, t511_test_failures = t511_fit_candidate_on_folds(
+        t511_test_forecasts, t511_test_failures, _t511_test_fallbacks = t511_fit_candidate_on_folds(
             t511_winner, {t511_h: T511_TEST_FOLDS[t511_h]},
         )
         SARIMA_FORECASTS.update(t511_test_forecasts)

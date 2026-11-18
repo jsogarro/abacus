@@ -3561,15 +3561,21 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   deduplicated set of folds the trim touches, not one entry per scored
   origin, so it cannot be zipped against `trim.origins` directly; this looks
   each scored position back up in `folds` instead.
-- `select_candidate(family, h, required, evaluations) -> SelectionResult`:
+- `select_candidate(family, h, required, evaluations, fallbacks=None) -> SelectionResult`:
   the minimum pooled MSE among candidates whose own scored rows cover
   `required` completely (an incomplete candidate is recorded as a
   `CandidateTraceRow` with `eligible=False` and a `reason`, never silently
-  excused); an exact tie breaks on the lowest `candidate_id`; raises if no
-  candidate is eligible. `required` is the validation period's
+  excused); an exact tie breaks on the lowest `candidate_id` in ordinary string
+  order, not registry order (`S10` before `S2`); raises if no candidate is
+  eligible. `required` is the validation period's
   own fixed scoreable mask, never the union of whichever candidates happen
   to produce a row, so one weak candidate can never shrink the mask every
-  other candidate is judged against.
+  other candidate is judged against. `fallbacks` maps a candidate id to the
+  number of its folds that took C.5's airline substitution; it is recorded in
+  the trace and never used to score, because a fallback changes which model
+  produced a forecast, not which candidate is on trial. Refuses a count for a
+  candidate that was not evaluated, and a count that is not a non-negative
+  integer.
 - `freeze_selection(result, *, candidate_params) -> FrozenConfig`,
   `verify_freeze(frozen, *, candidate_id, candidate_params) -> None`: records
   a winner's `config_digest` (`abacus_core.run_manifest.config_digest` over
@@ -3577,15 +3583,17 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   disagrees on the candidate or its parameters, guarding against a frozen
   winner's configuration silently changing under the same candidate id.
 - `selection_trace_frame(results) -> pandas.DataFrame`, `TRACE_COLUMNS`: every
-  candidate's `eligible`, `reason`, `n_required`, `n_scored` and `pooled_mse` at
-  one `(family, h)`, one row per candidate, with `selected` true for exactly one
-  row. `SelectionResult.trace` is the only record of why a candidate won, and
-  without this frame it is printed and discarded, so a benchmark freeze cannot be
-  explained from disk afterwards. Row order is `family`, then `h`, then
-  `candidate_id`. Refuses an empty mapping, a selected candidate that is not
-  eligible, a non-finite pooled MSE on an eligible row, and more than one
-  `selected` per `(family, h)`. The notebook's `6a24-persist` cell writes it as
-  `benchmarks/selection-trace.csv`.
+  candidate's `eligible`, `reason`, `n_required`, `n_scored`, `n_fallback` and
+  `pooled_mse` at one `(family, h)`, one row per candidate, with `selected` true
+  for exactly one row. `SelectionResult.trace` is the only record of why a
+  candidate won, and without this frame it is printed and discarded, so a
+  benchmark freeze cannot be explained from disk afterwards. `n_fallback` is the
+  Amendment 4 label: the number of that candidate's folds scored under C.5's
+  airline substitution rather than under its own order. Row order is `family`,
+  then `h`, then `candidate_id`. Refuses an empty mapping, a selected candidate
+  that is not eligible, a non-finite pooled MSE on an eligible row, and a
+  `(family, h)` whose trace does not name exactly one selected row. The
+  notebook's `6a24-persist` cell writes it as `benchmarks/selection-trace.csv`.
 ### Tests
 
 `tests/shared/test_benchmark_harness.py`: validation errors, `summarize`'s
@@ -4282,7 +4290,10 @@ imported inside their commands so `plan` keeps the lighter import surface.
   `check-freeze` gains `--inputs PATH`, which runs `verify_freeze_graphs` against a
   bundle. `run-validation` compares the bundle's recorded `code_digest` with the
   running tree, records the pre-registration hash and start time in its selection,
-  and warns when `--device` is not the registered CUDA path (DU-008).
+  refuses to run when `docs/preregistration.md` is not `ExperimentRun.FROZEN_PREREG_HASH`
+  (recording the hash is not pinning it: an edited pre-registration would otherwise
+  produce a selection that looks registered and is not), and warns when `--device` is
+  not the registered CUDA path (DU-008).
 - `main(argv=None) -> int`: dispatch and exit status. `plan` prints the active
   record's name, digest, readiness, cells, rounds, cross block, inherited cells
   and the fit budget of all three approved records; `registry` prints the

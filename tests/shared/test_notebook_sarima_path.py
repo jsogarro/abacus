@@ -62,21 +62,46 @@ class FitOneTests(unittest.TestCase):
     def test_a_validation_fold_goes_through_the_registered_adapter(self):
         """The registered path is the one that runs the ladder and the fallback."""
         sentinel = object()
-        adapter = mock.Mock(name="sarima_adapter", return_value=SimpleNamespace(benchmark=sentinel))
+        adapter = mock.Mock(
+            name="sarima_adapter",
+            return_value=SimpleNamespace(
+                benchmark=sentinel, selection=SimpleNamespace(fallback=False)
+            ),
+        )
         fit_one, _, _ = load_fit_one(adapter=adapter)
         fold = SimpleNamespace(fold_id=FIRST_TEST_FOLD_ID - 1)
 
-        result = fit_one(candidate("S2"), fold, 1)
+        result, fell_back = fit_one(candidate("S2"), fold, 1)
 
         self.assertIs(result, sentinel)
+        self.assertFalse(fell_back)
         adapter.assert_called_once()
         self.assertEqual(adapter.call_args.kwargs["s_id"], "S2")
+
+    def test_a_validation_fold_reports_the_labelled_airline_fallback(self):
+        """Amendment 4 registers the substitution as labelled, so the cell must carry it."""
+        adapter = mock.Mock(
+            name="sarima_adapter",
+            return_value=SimpleNamespace(
+                benchmark=object(), selection=SimpleNamespace(fallback=True)
+            ),
+        )
+        fit_one, _, _ = load_fit_one(adapter=adapter)
+
+        _result, fell_back = fit_one(candidate("S2"), SimpleNamespace(fold_id=0), 1)
+
+        self.assertTrue(fell_back)
 
     def test_a_validation_fold_of_every_fixed_rule_uses_the_adapter(self):
         """S1-S3 all get the registered policy, not only S4."""
         for rule_id in ("S1", "S2", "S3"):
             with self.subTest(rule_id=rule_id):
-                adapter = mock.Mock(name="sarima_adapter", return_value=SimpleNamespace(benchmark="x"))
+                adapter = mock.Mock(
+                    name="sarima_adapter",
+                    return_value=SimpleNamespace(
+                        benchmark="x", selection=SimpleNamespace(fallback=False)
+                    ),
+                )
                 fit_one, _, _ = load_fit_one(adapter=adapter)
                 fit_one(candidate(rule_id), SimpleNamespace(fold_id=0), 1)
                 adapter.assert_called_once()
@@ -88,9 +113,10 @@ class FitOneTests(unittest.TestCase):
         fold = SimpleNamespace(fold_id=FIRST_TEST_FOLD_ID)
 
         with mock.patch.object(SARIMABenchmark, "fit", return_value="direct"):
-            result = fit_one(candidate("S2"), fold, 1)
+            result, fell_back = fit_one(candidate("S2"), fold, 1)
 
         self.assertEqual(result, "direct")
+        self.assertFalse(fell_back)
         adapter.assert_not_called()
 
     def test_a_s4_test_fold_still_searches_its_own_order(self):
@@ -100,9 +126,10 @@ class FitOneTests(unittest.TestCase):
         adapter = mock.Mock(name="sarima_adapter")
         fit_one, _, _ = load_fit_one(search=search, adapter=adapter)
 
-        result = fit_one(candidate("S4"), SimpleNamespace(fold_id=FIRST_TEST_FOLD_ID), 1)
+        result, fell_back = fit_one(candidate("S4"), SimpleNamespace(fold_id=FIRST_TEST_FOLD_ID), 1)
 
         self.assertEqual(result, "searched")
+        self.assertFalse(fell_back)
         search.assert_called_once()
         adapter.assert_not_called()
 

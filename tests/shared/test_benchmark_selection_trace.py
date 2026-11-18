@@ -39,6 +39,36 @@ class SelectionTraceFrameTests(unittest.TestCase):
         self.assertEqual(frame.loc["S3", "reason"], "scored 7/10 required rows")
         self.assertEqual(frame.loc["S3", "n_scored"], 7)
 
+    def test_the_fallback_count_reaches_the_frame(self):
+        """Amendment 4 registers the airline substitution as labelled, so it is a column."""
+        frame = selection_trace_frame({("sarima", 6): result(rows=(
+            CandidateTraceRow("S1", True, "", 10, 10, 0.30),
+            CandidateTraceRow("S2", True, "", 10, 10, 0.25, n_fallback=4),
+        ))}).set_index("candidate_id")
+        self.assertEqual(int(frame.loc["S1", "n_fallback"]), 0)
+        self.assertEqual(int(frame.loc["S2", "n_fallback"]), 4)
+
+    def test_two_selected_rows_are_refused(self):
+        """`chosen != 1`: a trace naming the winner twice is not a selection."""
+        bad = SelectionResult(
+            family="sarima", h=6, selected_candidate_id="S2", pooled_mse=0.25,
+            trace=(
+                CandidateTraceRow("S2", True, "", 10, 10, 0.25),
+                CandidateTraceRow("S2", True, "", 10, 10, 0.25),
+            ),
+        )
+        with self.assertRaisesRegex(ValueError, "expected exactly one selected row, found 2"):
+            selection_trace_frame({("sarima", 6): bad})
+
+    def test_no_selected_row_is_refused(self):
+        """`chosen != 1`: a winner the trace does not name is not a selection."""
+        bad = SelectionResult(
+            family="sarima", h=6, selected_candidate_id="S9", pooled_mse=0.25,
+            trace=(CandidateTraceRow("S2", True, "", 10, 10, 0.25),),
+        )
+        with self.assertRaisesRegex(ValueError, "expected exactly one selected row, found 0"):
+            selection_trace_frame({("sarima", 6): bad})
+
     def test_rows_are_sorted_by_family_horizon_then_candidate(self):
         frame = selection_trace_frame({
             ("xgboost", 1): result("xgboost", 1),

@@ -358,6 +358,7 @@ def _run_validation_command(inputs_path: str, device: str, output_path: str) -> 
     import json
     from datetime import datetime, timezone
 
+    from ..experiment_contracts import ExperimentRun
     from ..model.device import cuda_determinism
     from .bundle import BundleError, code_digest, load_bundle
     from .providers import ReadinessError, canonical_provider
@@ -398,6 +399,15 @@ def _run_validation_command(inputs_path: str, device: str, output_path: str) -> 
     prereg_hash = hashlib.sha256(
         (Path(__file__).resolve().parents[3] / "docs" / "preregistration.md").read_bytes()
     ).hexdigest()
+    # Recording the hash is not pinning it: without this comparison an edited
+    # pre-registration produces a selection that looks registered and is not.
+    frozen = ExperimentRun.FROZEN_PREREG_HASH
+    if frozen is not None and prereg_hash != frozen:
+        print(
+            "FAIL: docs/preregistration.md is not the frozen pre-registration: "
+            f"recorded {frozen}, running {prereg_hash}"
+        )
+        return 1
     print(f"bundle: {inputs_path}")
     print(f"content digest: {bundle.manifest.content_digest}")
     print(f"code commit: {bundle.manifest.code_commit}")

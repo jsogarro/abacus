@@ -27,6 +27,7 @@ from dataclasses import replace
 import unittest
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 from unittest import mock
 
 import numpy as np
@@ -52,6 +53,7 @@ from abacus_core.model.fold_fit import (
 )
 from abacus_core.model.rgat import RGATStack
 from abacus_core.model.tcn import KERNEL_SIZE, CausalTCN, dilations_for_horizon, receptive_field
+from abacus_core.tuning import runner as runner_module
 from abacus_core.tuning.bundle import load_bundle, write_bundle
 from abacus_core.tuning.protocol import Cell, scoring_membership
 from abacus_core.tuning.providers import ReadinessError, RealDataProvider, SyntheticProvider
@@ -368,6 +370,18 @@ class ForecastAllLambdaTests(unittest.TestCase):
         inputs = provider().fold_inputs(1, 0)
         with self.assertRaisesRegex(FoldFitError, "not one of"):
             fit_one_fold(inputs, head=HEAD, neural=NEURAL, lam=0.7, seed=0)
+
+
+    def test_the_graph_record_survives_the_worker_handoff(self) -> None:
+        """The device the runner is built with is the device the fit is asked for."""
+        runner = ProviderStagedRunner(provider(), device="cuda")
+        with mock.patch.object(
+            runner_module, "fit_one_fold", return_value=SimpleNamespace(
+                test_labels=np.array([1.0]), test_predictions=np.array([[1.0]])
+            )
+        ) as fit:
+            runner.run(cell(), "C-A4-N9-G30", 0, (0,))
+        self.assertEqual(fit.call_args.kwargs["device"], "cuda")
 
 
 class TrimmedFoldTests(unittest.TestCase):

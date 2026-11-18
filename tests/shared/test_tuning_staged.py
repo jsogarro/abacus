@@ -26,8 +26,9 @@ from unittest import mock
 import numpy as np
 
 from abacus_core import timing
-from abacus_core.experiment_contracts import ContractViolation
+from abacus_core.experiment_contracts import ContractViolation, ExperimentRun
 from abacus_core.tuning import cli, search
+from abacus_core.tuning import bundle as bundle_module
 from abacus_core.tuning.bundle import write_bundle
 from abacus_core.tuning.providers import ReadinessError, SyntheticProvider
 from abacus_core.tuning.protocol import (
@@ -555,6 +556,81 @@ class RunValidationCommandTest(unittest.TestCase):
         self.assertEqual(document["selections"][0]["df_floor"], 30)
         self.assertEqual(document["selections"][0]["trace"][0]["candidate_id"], "A4")
         self.assertIn("selections:", buffer.getvalue())
+        # DU-008 / Amendment 4: a CPU run says so, and the document records it.
+        self.assertIn("is not the registered CUDA path", buffer.getvalue())
+        self.assertFalse(document["registered_device"])
+
+    def test_run_validation_refuses_an_edited_pre_registration(self) -> None:
+        """Recording the hash is not pinning it: an edited file must stop the run."""
+        inputs = SyntheticProvider(periods=60, train_months=36, horizons=(1,)).canonical_inputs
+        records = bundle_records_for(inputs)
+        with tempfile.TemporaryDirectory() as directory:
+            bundle_path = Path(directory) / "bundle"
+            write_bundle(
+                inputs,
+                records,
+                bundle_path,
+                code_commit="0" * 40,
+                project_root=PROJECT_ROOT,
+            )
+            buffer = io.StringIO()
+            with mock.patch.object(ExperimentRun, "FROZEN_PREREG_HASH", "0" * 64):
+                with mock.patch.object(
+                    search,
+                    "run_staged_search",
+                    side_effect=AssertionError("run_staged_search must not be called"),
+                ):
+                    with redirect_stdout(buffer):
+                        exit_code = cli.main(
+                            [
+                                "run-validation",
+                                "--inputs",
+                                str(bundle_path),
+                                "--device",
+                                "cpu",
+                                "--output",
+                                str(Path(directory) / "never-written.json"),
+                            ]
+                        )
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("is not the frozen pre-registration", buffer.getvalue())
+
+    def test_run_validation_refuses_a_bundle_from_another_tree(self) -> None:
+        """The bundle names the tree it was built from; a different tree must not run it."""
+        inputs = SyntheticProvider(periods=60, train_months=36, horizons=(1,)).canonical_inputs
+        records = bundle_records_for(inputs)
+        with tempfile.TemporaryDirectory() as directory:
+            bundle_path = Path(directory) / "bundle"
+            write_bundle(
+                inputs,
+                records,
+                bundle_path,
+                code_commit="0" * 40,
+                project_root=PROJECT_ROOT,
+            )
+            buffer = io.StringIO()
+            with mock.patch.object(bundle_module, "code_digest", return_value="f" * 64):
+                with mock.patch.object(
+                    search,
+                    "run_staged_search",
+                    side_effect=AssertionError("run_staged_search must not be called"),
+                ):
+                    with redirect_stdout(buffer):
+                        exit_code = cli.main(
+                            [
+                                "run-validation",
+                                "--inputs",
+                                str(bundle_path),
+                                "--device",
+                                "cpu",
+                                "--output",
+                                str(Path(directory) / "never-written.json"),
+                            ]
+                        )
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("was built from another tree", buffer.getvalue())
 
     def test_the_other_commands_still_work(self) -> None:
         for argv in (["plan"], ["registry"]):
