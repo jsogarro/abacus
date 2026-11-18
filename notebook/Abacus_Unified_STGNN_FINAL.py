@@ -6465,6 +6465,28 @@ t521_features = t521_build_features(DEFAULT_LAGS)
 assert pd.isna(t521_features.loc[pd.Period("2000-01", freq="M"), "CPIAUCNS__lag0"])
 print("origin_safe_features", t521_features.shape)
 
+# DU-009 makes lags-per-node the only XGBoost feature variation, so a node whose every lag is
+# NaN at the validation origins silently drops out of the model.  The heavy tier executes this
+# cell, so this guard turns that into a red heavy run instead of a quiet quality loss.
+t521_validation_positions = sorted({p for h in HORIZONS for p in t312_trim[h].positions})
+t521_at_validation = t521_features.iloc[t521_validation_positions]
+t521_lag_columns = [c for c in t521_features.columns if "__lag" in str(c)]
+t521_dead_columns = [
+    c for c in t521_lag_columns
+    if not np.isfinite(t521_at_validation[c].to_numpy(dtype=float)).any()
+]
+t521_dead_nodes = sorted({str(c).split("__lag")[0] for c in t521_dead_columns})
+print(
+    "xgb lag coverage at validation origins:",
+    len(t521_lag_columns) - len(t521_dead_columns), "of", len(t521_lag_columns),
+    "lag columns finite somewhere;", len(t521_dead_columns), "never finite;",
+    "nodes with no finite lag:", t521_dead_nodes,
+)
+assert len(t521_dead_nodes) < len(t312_nodes), (
+    f"every lag of {t521_dead_nodes} is missing at every validation origin; those nodes "
+    "would silently drop out of the XGBoost feature table"
+)
+
 
 # In[ ]:
 
