@@ -133,6 +133,33 @@ class MaseDenominatorInvariantTests(unittest.TestCase):
         scale = mase_denominator(frame, fold, 6, forecast_column="rw_forecast")
         self.assertAlmostEqual(scale, 1.0)
 
+    def test_publication_cutoff_is_inclusive(self):
+        """jsogarro review of PR #221: pins target_known_at <= test_start (not
+        < test_start) as the convention, matching bridge_baseline. A label
+        published exactly at test_start is still eligible (error 1 -> scale
+        1.0); a label published one day later never is (error 9, excluded
+        either way). Flipping <= to < would make neither row eligible and
+        raise "no eligible matched-RW training errors" instead."""
+        fold = blueprint_folds(6)[0]
+        grid = pd.DatetimeIndex(fold.month_ends)
+        n = len(grid)
+        boundary_position, late_position = fold.train_positions[-2], fold.train_positions[-1]
+        target_value = np.full(n, np.nan)
+        rw_forecast = np.full(n, np.nan)
+        target_known_at = pd.Series(pd.NaT, index=range(n)).astype("datetime64[ns]")
+        target_value[boundary_position] = 0.0
+        rw_forecast[boundary_position] = 1.0
+        target_known_at.iloc[boundary_position] = fold.test_start
+        target_value[late_position] = 0.0
+        rw_forecast[late_position] = 9.0
+        target_known_at.iloc[late_position] = fold.test_start + pd.Timedelta(days=1)
+        frame = pd.DataFrame({
+            "origin": grid, "h": 6, "target_value": target_value, "rw_forecast": rw_forecast,
+            "target_known_at": target_known_at.to_numpy(),
+        })
+        scale = mase_denominator(frame, fold, 6, forecast_column="rw_forecast")
+        self.assertAlmostEqual(scale, 1.0)
+
 
 def _frame(rows, forecast_column="forecast"):
     frame = pd.DataFrame(rows)

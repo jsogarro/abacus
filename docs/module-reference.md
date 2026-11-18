@@ -3126,7 +3126,7 @@ by the composite `(fold_id, h)` pair, never `fold_id` alone, matching
   than one horizon, has a NaN `fold_id`, names a `(fold_id, h)` missing from
   `denominators`, or looks up a denominator that is non-finite or
   non-positive.
-- `ratio_vs_reference(model_frame, reference_frame, *,
+- `ratio_vs_reference(frame, reference_frame, *,
   forecast_column="forecast") -> float`: `mae(model) / mae(reference)`,
   restricted to the identical shared `(fold_id, h, origin)` row set between
   the two frames -- raises unless they carry it, matching
