@@ -3513,6 +3513,15 @@ cross-model work.
 - `describe_missing(missing) -> list[str]`: one sorted line per missing
   `(fold_id, h, origin, model_id)` row, for the same incomplete-coverage
   report the two-benchmark comparison prints today.
+- `coverage_table(frames) -> pandas.DataFrame`: per model and horizon, `n_required`,
+  `n_scored`, `n_missing` and the `missing_folds` ids. D-094 (Heera, 2026-11-18) settles
+  parity: no benchmark and no model drops a fold because another could not forecast
+  there, so the headline metric is computed on each model's own coverage and this table
+  is what tells a reader when two numbers are not like for like. `comparison_table` is
+  the **like-for-like** calculation, on the origins every model reached, and is the only
+  place paired-loss HAC uncertainty is reported — forecasts cannot be paired on an origin
+  one model lacks. Section 2.3's "same scored origin set" is read as a common mask
+  definition, not as a mandate to drop origins.
 
 The bridge, SARIMA and XGBoost benchmarks are now dev-sample tuned (DU-009):
 `abacus_core.benchmarks.tuning` selects one configuration per horizon, on the
@@ -3576,6 +3585,18 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   produced a forecast, not which candidate is on trial. Refuses a count for a
   candidate that was not evaluated, and a count that is not a non-negative
   integer.
+- `select_order_by_aicc(fold, horizon, cpi_level, cpi_known_at, *, fallback_order,
+  fallback_seasonal_order, ...)`: Section C.5's S4, the per-fold training-only AICc search.
+  The two fallback arguments are **required and have no default**: C.5 registers the
+  fallback as the S1 airline rule, `tuning.registry`'s `SARIMA_FALLBACK_RULE` is the one
+  place that says which rule that is, and a local default here is how the search came to
+  substitute S2's order while its own log said "airline" (review of #222).
+- `fit_with_ladder(fold, horizon, cpi_level, cpi_known_at, *, order, seasonal_order,
+  fallback_order, fallback_seasonal_order, ...)`: the same fixed numerical policy applied
+  to **one** order the caller has already chosen — the three-method ladder, then the named
+  fallback, labelled. C.5 calls this "fixed numerical policy, not a tuning axis", so a
+  validation fold and a test fold run it alike (DU-009, final call Heera, 2026-11-18).
+  `select_order_by_aicc` applies it per order while searching; this applies it once.
 - `freeze_selection(result, *, candidate_params) -> FrozenConfig`,
   `verify_freeze(frozen, *, candidate_id, candidate_params) -> None`: records
   a winner's `config_digest` (`abacus_core.run_manifest.config_digest` over
@@ -4148,6 +4169,13 @@ is claimed. That is why verification takes an external context.
   grammar and that lambda rule are `tuning.candidate_ids`', not a second copy:
   an initial profile names no head and no floor, so `I-A4-N9` is refused with a
   message naming `I-<profile>`.
+- `SELECTION_SEAL_FIELD`, `selection_seal(document) -> str`: `run-validation` writes
+  `selection_digest` over its own content and `build_freeze` recomputes it, refusing a
+  selection that carries no seal or one whose content moved. It is a tamper seal, not a
+  signature — anyone who edits the file and recomputes the seal defeats it, exactly as
+  with `freeze_digest`. Without it, editing `"device": "cpu"` to `"cuda"` produced a freeze
+  with `test-only: no` that passed `check-freeze --require-real` and `oos.load_authority`:
+  one word defeated DU-008.
 - `class BenchmarkFreeze(benchmark_id, horizon, status, candidate_id, detail,
   results_digest)`, `class PlanIdentity(name, digest)` and `class
   FreezeRecord(freeze_id, plan, registry_digest, policy, cells, benchmarks,
