@@ -78,6 +78,7 @@ checkout has; `up` refuses otherwise, before renting anything.
 ```bash
 bash scripts/vast/session.sh up                  # rent, prepare, stage the exact source, set up, preflight
 bash scripts/vast/session.sh costs               # spend so far against your caps
+bash scripts/vast/session.sh fetch --run <name>  # copy a run back and verify it; the box keeps running
 bash scripts/vast/session.sh down --run <name>   # copy a run back, verify it, then stop
 ```
 
@@ -332,6 +333,41 @@ also sets `CUBLAS_WORKSPACE_CONFIG=:4096:8` and `PYTORCH_NVML_BASED_CUDA_CHECK=1
 in the pinned runtime when the staged source has `tests/gpu`, and fails if
 it fails or runs zero tests. The run name must not already
 exist. Copy the run directory off the VM before destroying the instance.
+
+### Watch a run unattended
+
+`scripts/vast/watch_run.py` launches a headless run from your computer and watches it until it
+succeeds or halts, so an overnight run does not need anyone to check in. Start it after
+`session.sh up`, on a computer that stays awake (`caffeinate -i` on a Mac):
+
+```bash
+caffeinate -i python3.12 scripts/vast/watch_run.py --run "run-$(date -u +%Y%m%dT%H%M%SZ)" \
+    --max-hours 8 --env ABACUS_6A_FULL=1 --env ABACUS_6A_DEVICE=cuda --env ABACUS_6A_WORKERS=4
+```
+
+`--env` takes only `ABACUS_6A_*` settings, as the container does. Every five minutes it
+re-resolves the VM's SSH address, reads `outputs/<run>/` on the VM and checks the spend
+with `manage.py status`. When the attempt writes `timing.json` it copies the run back with
+`session.sh fetch` and decides:
+
+| Outcome | Action |
+|---|---|
+| exit 0 | done; macOS notification; the box stays up |
+| CUDA out of memory, a dead kernel, `Killed`, a launcher that died, or `notebook.log` unchanged for 45 minutes (the watcher stops that container) | relaunch on the same commit as `<run>-retryN`, at most twice; out of memory halves `ABACUS_6A_WORKERS` |
+| the box stopped or SSH is gone for six polls | `session.sh up --yes --budget-reviewed` (restart, restage, preflight), then relaunch; counts as a retry |
+| a traceback or any other non-zero exit | one autofix: `claude -p` fixes it test-first in a new worktree on `autofix/<run>-1` and pushes that branch; the operator config's `source_sha` moves to the fix (the original is kept as `instance.json.pre-autofix`), the box is restaged and the run relaunched as `<run>-autofix1` |
+| the run hit `--max-hours`, a cap is used up, or the spend is unknown | halt: notification, the box stays up |
+
+The watcher never stops or destroys the box and never rents a new one. Before any relaunch it
+requires the spend so far plus one more attempt's worst case (listed rate × `--max-hours`) to fit
+under a ceiling fixed at the start: the spend then, one attempt's worst case, and `--extra-usd`
+(default $50). `manage.py`'s own caps still apply to the restart.
+
+A run that went through an autofix is **provisional**: the success notification says so, and its
+commit has had no human review. It is not the registered run. Because the fix changes the tree,
+`run-validation` refuses a bundle built before it, so the registered run repeats from the merged
+fix. Events are appended to `vast-outputs/<run>.watch.md` (`--log` moves it); the autofix session's
+transcript and any diagnosis it wrote sit beside the run in `vast-outputs/`.
 
 The helper is operated by the VM account that built the Docker image. It is
 not a per-teammate launcher: sharing one Jupyter token would share one server

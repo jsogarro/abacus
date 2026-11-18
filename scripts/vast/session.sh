@@ -42,6 +42,7 @@ usage() {
 Usage: scripts/vast/session.sh install
        scripts/vast/session.sh up [--offer-id ID] [--yes] [--budget-reviewed]
        scripts/vast/session.sh down [--destroy] [--run NAME | --no-outputs] [--yes]
+       scripts/vast/session.sh fetch --run NAME
        scripts/vast/session.sh costs
 
   install   Install the pinned Vast CLI into a private virtualenv
@@ -60,6 +61,8 @@ Usage: scripts/vast/session.sh install
             copies ~/abacus/outputs/NAME from the VM to vast-outputs/NAME and
             checks file count and size. --destroy deletes the VM instead and
             needs --run NAME or --no-outputs (nothing worth keeping).
+  fetch     Copy ~/abacus/outputs/NAME from the running VM to vast-outputs/NAME and
+            check file count and size, leaving the VM running.
   costs     Show the instance, status, hours, estimated spend, your caps and
             the budget left under max_total_usd.
 
@@ -391,6 +394,14 @@ fetch_outputs() {
         "$run" "$OUTPUTS_DIR/$run" "${remote%% *}" "${remote##* }"
 }
 
+fetch() {
+    [[ "${1:-}" == --run && -n "${2:-}" && $# == 2 ]] || { usage; exit 2; }
+    [[ "$2" =~ $SAFE_RUN_NAME ]] || die "--run name must match $SAFE_RUN_NAME"
+    INSTANCE_ID="$(state_field instance_id)"
+    [[ -n "$INSTANCE_ID" ]] || die "no recorded instance in $STATE_FILE"
+    fetch_outputs "$2"
+}
+
 down() {
     local destroy=0 run="" nothing=0
     while (( $# )); do
@@ -438,6 +449,7 @@ case "${1:-}" in
     install) install_cli ;;
     up) shift; up "$@" ;;
     down) shift; down "$@" ;;
+    fetch) shift; fetch "$@" ;;
     costs) print_costs ;;
     *) usage; exit 2 ;;
 esac
