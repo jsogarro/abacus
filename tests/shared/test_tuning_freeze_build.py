@@ -29,6 +29,7 @@ from abacus_core.tuning.freeze import (
     MaseReference,
     check_freeze,
     load_frozen,
+    require_frozen,
 )
 from abacus_core.tuning.freeze_build import FreezeBuildError, build_freeze
 from abacus_core.tuning.protocol import HORIZONS, Cell, SearchPlan
@@ -85,7 +86,7 @@ def selection_for(
     return {
         "plan_digest": SearchPlan.baseline().digest,
         "registry_digest": registry_digest(),
-        "device": "cpu",
+        "device": "cuda",
         "bundle": {"content_digest": bundle_digest},
         "selections": [
             {
@@ -187,7 +188,9 @@ class FreezeBuildTest(unittest.TestCase):
         )
 
     def test_a_matching_selection_becomes_a_freeze_the_gate_accepts(self) -> None:
-        record = self.build(selection_for(self.bundle.manifest.content_digest))
+        # DU-008 makes the registered validation run CUDA-only, so the success case is a
+        # CUDA selection with no override.  The CPU development path has its own tests.
+        record = self.build(selection_for(self.bundle.manifest.content_digest), allow_cpu=False)
 
         self.assertFalse(record.test_only)
         self.assertTrue(record.complete)
@@ -245,10 +248,12 @@ class FreezeBuildTest(unittest.TestCase):
     def test_a_cpu_selection_is_refused_by_default(self) -> None:
         """DU-008 makes the registered validation run CUDA-only and a freeze has no device
         field, so a CPU selection must not become a freeze that authorises the OOS run."""
+        cpu = selection_for(self.bundle.manifest.content_digest)
+        cpu["device"] = "cpu"
         with self.assertRaisesRegex(FreezeBuildError, "CUDA-only"):
             build_freeze(
                 self.bundle,
-                selection_for(self.bundle.manifest.content_digest),
+                cpu,
                 cli.expected_context(str(self.expect_path)),
                 freeze_id=FREEZE_ID,
                 mase_reference=MASE,
@@ -263,7 +268,130 @@ class FreezeBuildTest(unittest.TestCase):
             mase_reference=MASE,
             allow_unregistered_device=True,
         )
-        self.assertFalse(record.test_only)
+        self.assertTrue(record.test_only)
+
+    def test_a_development_freeze_is_refused_by_the_oos_gate(self) -> None:
+        """The label has to survive the file, not only the in-memory record."""
+        out = self.root / "dev-freeze.json"
+        selection_path = self.root / "dev-selection.json"
+        document = selection_for(self.bundle.manifest.content_digest)
+        document["device"] = "cpu"
+        selection_path.write_text(json.dumps(document), encoding="utf-8")
+
+        code = cli.main([
+            "freeze",
+            "--inputs", str(self.bundle_path),
+            "--selection", str(selection_path),
+            "--expect", str(self.expect_path),
+            "--mase-reference", str(self.mase_path),
+            "--benchmark-status", str(self.benchmark_path),
+            "--out", str(out),
+            "--freeze-id", FREEZE_ID,
+            "--allow-cpu-selection",
+        ])
+        self.assertEqual(code, 0)
+
+        reloaded = load_frozen(out)
+        self.assertTrue(reloaded.test_only)
+        with self.assertRaises(Exception):
+            require_frozen(reloaded, cli.expected_context(str(self.expect_path)))
+
+    # --- a real staged-search trace -------------------------------------
+
+    def test_a_head_screen_row_does_not_win_the_freeze(self) -> None:
+        """The search excludes `H-A*` rows from selection, so the freeze must too."""
+        rows = [
+            {"candidate_id": "H-A1", "stage": "head_screen", "loss": 0.10,
+             "complete": True, "eligible": False},
+            {"candidate_id": WINNER, "stage": "initial_profiles", "loss": 0.50,
+             "complete": True, "eligible": True},
+        ]
+        record = self.build(
+            selection_for(self.bundle.manifest.content_digest, rows=rows), allow_cpu=False
+        )
+        for cell in record.cells:
+            self.assertEqual(cell.selected_candidate_id, WINNER)
+            self.assertNotIn("H-A1", cell.candidate_ids)
+
+    def test_a_trace_row_without_eligibility_is_refused(self) -> None:
+        """Treating a head-screen row as eligible is what produced a wrong winner."""
+        rows = [
+            {"candidate_id": WINNER, "stage": "initial_profiles", "loss": 0.50, "complete": True},
+        ]
+        with self.assertRaisesRegex(FreezeBuildError, "records no eligibility"):
+            self.build(
+                selection_for(self.bundle.manifest.content_digest, rows=rows), allow_cpu=False
+            )
+
+    def test_an_incomplete_candidate_does_not_block_the_freeze(self) -> None:
+        """`null` is the canonical unavailable loss; it must seal, not raise."""
+        rows = [
+            {"candidate_id": "C-A4-N9-G30", "stage": "initial_profiles", "loss": 0.50,
+             "complete": True, "eligible": True},
+            {"candidate_id": "I-N1", "stage": "initial_profiles", "loss": None,
+             "complete": False, "eligible": False},
+        ]
+        record = self.build(
+            selection_for(self.bundle.manifest.content_digest, rows=rows), allow_cpu=False
+        )
+        self.assertTrue(record.complete)
+        for cell in record.cells:
+            self.assertEqual(cell.selected_candidate_id, WINNER)
+
+    def test_a_complete_row_without_a_loss_is_refused(self) -> None:
+        rows = [
+            {"candidate_id": WINNER, "stage": "initial_profiles", "loss": None,
+             "complete": True, "eligible": True},
+        ]
+        with self.assertRaisesRegex(FreezeBuildError, "carries no loss"):
+            self.build(
+                selection_for(self.bundle.manifest.content_digest, rows=rows), allow_cpu=False
+            )
+
+    def test_a_forecast_all_addition_freezes_at_its_base_row(self) -> None:
+        """`F13`-`F18` are `N` rows at another lambda; the search selects them by `F` id."""
+        document = selection_for(self.bundle.manifest.content_digest)
+        for entry in document["selections"]:
+            if entry["supervision"] == "forecast_all":
+                entry["candidate_id"] = "C-A4-F13-G30"
+                entry["neural_id"] = "F13"
+                entry["lambda_weight"] = 0.1
+                entry["trace"] = [
+                    {"candidate_id": "C-A4-F13-G30", "stage": "cross_block", "loss": 0.40,
+                     "complete": True, "eligible": True},
+                ]
+        record = build_freeze(
+            self.bundle, document, cli.expected_context(str(self.expect_path)),
+            freeze_id=FREEZE_ID, mase_reference=MASE,
+        )
+        forecast_all = [cell for cell in record.cells if cell.cell.supervision == "forecast_all"]
+        self.assertEqual(len(forecast_all), len(HORIZONS))
+        for cell in forecast_all:
+            self.assertEqual(cell.selected.neural.candidate_id, "N7")
+            self.assertEqual(cell.selected.lambda_weight, 0.1)
+
+    def test_a_lambda_that_does_not_match_the_neural_row_is_refused(self) -> None:
+        document = selection_for(self.bundle.manifest.content_digest)
+        for entry in document["selections"]:
+            if entry["supervision"] == "forecast_all":
+                entry["neural_id"] = "F13"
+                entry["lambda_weight"] = 0.5        # F13 is the lambda 0.1 row
+        with self.assertRaisesRegex(FreezeBuildError, "is evaluated at lambda"):
+            build_freeze(
+                self.bundle, document, cli.expected_context(str(self.expect_path)),
+                freeze_id=FREEZE_ID, mase_reference=MASE,
+            )
+
+    def test_a_forecast_all_addition_in_a_cpi_only_cell_is_refused(self) -> None:
+        document = selection_for(self.bundle.manifest.content_digest)
+        for entry in document["selections"]:
+            if entry["supervision"] == "cpi_only":
+                entry["neural_id"] = "F13"
+        with self.assertRaisesRegex(FreezeBuildError, "forecast-all arm only"):
+            build_freeze(
+                self.bundle, document, cli.expected_context(str(self.expect_path)),
+                freeze_id=FREEZE_ID, mase_reference=MASE,
+            )
 
     def test_the_scored_origins_are_the_trimmed_subset(self) -> None:
         record = self.build(selection_for(self.bundle.manifest.content_digest), allow_cpu=True)

@@ -38,6 +38,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import hashlib
 import json
+import math
 from typing import Final
 
 import pandas as pd
@@ -64,6 +65,8 @@ from .freeze import (
     SelectionTrace,
     check_freeze,
 )
+from ..experiment_contracts import ContractViolation
+from .candidate_ids import base_neural_id, profile_lambda
 from .protocol import Cell, SearchPlan
 from .protocol import VALIDATION_SEEDS
 from .registry import (
@@ -128,10 +131,32 @@ def _evaluations(entry: Mapping[str, object]) -> tuple[Evaluation, ...]:
         candidate_id = row.get("candidate_id")
         loss = row.get("loss")
         complete = row.get("complete")
-        if not isinstance(candidate_id, str) or not isinstance(loss, (int, float)) or isinstance(loss, bool):
+        eligible = row.get("eligible")
+        if not isinstance(candidate_id, str) or not isinstance(complete, bool):
             raise FreezeBuildError(f"a trace row of cell {entry.get('cell_id')!r} is malformed")
+        if not isinstance(eligible, bool):
+            raise FreezeBuildError(
+                f"a trace row of cell {entry.get('cell_id')!r} records no eligibility; "
+                "the head screen's rows are ineligible and must not compete"
+            )
+        # ``None`` is the canonical form of an unavailable loss: a candidate that
+        # diverged has no finite pooled MSE, and ``Infinity`` is not JSON.
+        if loss is None:
+            if complete:
+                raise FreezeBuildError(
+                    f"a complete trace row of cell {entry.get('cell_id')!r} carries no loss"
+                )
+            loss_value = math.inf
+        elif isinstance(loss, bool) or not isinstance(loss, (int, float)):
+            raise FreezeBuildError(f"a trace row of cell {entry.get('cell_id')!r} is malformed")
+        else:
+            loss_value = float(loss)
+        if not eligible:
+            # The search excludes these from selection; reproducing its winner means
+            # excluding them here too.  They stay in the trace as evidence.
+            continue
         evaluations.append(
-            Evaluation(candidate_id=candidate_id, loss=float(loss), complete=bool(complete))
+            Evaluation(candidate_id=candidate_id, loss=loss_value, complete=complete)
         )
     return tuple(evaluations)
 
@@ -277,13 +302,27 @@ def build_freeze(
             raise FreezeBuildError(f"cell {cell.cell_id}: the settings carry no lambda")
         if type(floor) is not int:
             raise FreezeBuildError(f"cell {cell.cell_id}: the settings carry no lambda or df floor")
+        # ``F13``-``F18`` are the forecast-all additions: an ``N`` row evaluated at its
+        # own lambda.  The search selects them by their ``F`` id, so the freeze must
+        # resolve that id to the base row and check the lambda it implies.
         try:
             head = next(row for row in HEAD_PROFILES if row.candidate_id == head_id)
-            neural = next(row for row in NEURAL_PROFILES if row.candidate_id == neural_id)
+            neural = next(
+                row for row in NEURAL_PROFILES if row.candidate_id == base_neural_id(neural_id)
+            )
         except StopIteration:
             raise FreezeBuildError(
                 f"cell {cell.cell_id}: head {head_id!r} or neural row {neural_id!r} is not approved"
             ) from None
+        try:
+            implied_lambda = profile_lambda(neural_id, cell.supervision)
+        except ContractViolation as error:
+            raise FreezeBuildError(f"cell {cell.cell_id}: {error}") from None
+        if float(lambda_weight) != implied_lambda:
+            raise FreezeBuildError(
+                f"cell {cell.cell_id}: neural row {neural_id!r} is evaluated at lambda "
+                f"{implied_lambda}, but the selection records {float(lambda_weight)}"
+            )
         selected = SelectedConfig(
             head=head, neural=neural, lambda_weight=float(lambda_weight), df_floor=floor
         )
@@ -314,14 +353,22 @@ def build_freeze(
                     [
                         bundle.manifest.content_digest,
                         cell.cell_id,
-                        sorted([item.candidate_id, float(item.loss), bool(item.complete)] for item in evaluations),
+                        sorted([
+                            item.candidate_id,
+                            float(item.loss) if math.isfinite(item.loss) else None,
+                            bool(item.complete),
+                        ] for item in evaluations),
                     ]
                 ),
                 evidence_digest=_digest(
                     [
                         cell.cell_id,
                         winner,
-                        sorted([item.candidate_id, float(item.loss), bool(item.complete)] for item in evaluations),
+                        sorted([
+                            item.candidate_id,
+                            float(item.loss) if math.isfinite(item.loss) else None,
+                            bool(item.complete),
+                        ] for item in evaluations),
                     ]
                 ),
             )
@@ -344,7 +391,12 @@ def build_freeze(
         benchmarks=tuple(benchmarks),
         manifests=manifests,
         complete=True,
-        test_only=False,
+        # A development freeze (one built from a non-CUDA selection under
+        # ``allow_unregistered_device``) is marked test-only so the OOS gate refuses
+        # it.  ``FreezeRecord`` has no device field to carry that fact, so without
+        # this marker a CPU selection would produce a record that ``require_frozen``
+        # accepts as a complete, registered freeze.
+        test_only=allow_unregistered_device,
     )
     check = check_freeze(record, expected)
     if not check.ok:

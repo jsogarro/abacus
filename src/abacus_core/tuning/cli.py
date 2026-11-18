@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import math
 from collections.abc import Sequence
 from pathlib import Path
 import sys
@@ -441,7 +442,9 @@ def _run_validation_command(inputs_path: str, device: str, output_path: str) -> 
                     {
                         "candidate_id": entry.candidate_id,
                         "stage": entry.stage,
-                        "loss": entry.loss,
+                        # An unavailable loss is written as null: a diverged candidate has
+                        # no finite pooled MSE, and Infinity is not valid JSON.
+                        "loss": entry.loss if math.isfinite(entry.loss) else None,
                         "complete": bool(entry.complete),
                         "eligible": bool(entry.eligible),
                     }
