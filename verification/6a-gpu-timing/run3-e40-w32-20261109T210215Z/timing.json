@@ -1,0 +1,30 @@
+{
+  "notebook": "notebook/Abacus_Unified_STGNN_FINAL.ipynb",
+  "source_sha": "d1f6f83a987690c0dbbfa986e6e17f3353a5c813",
+  "runtime_image": "abacus-gpu:d1f6f83a9876-886bd720a318",
+  "runtime_image_id": "sha256:fa87c4a4f4f9c70b690c547a1ed4b60cb5c08b148db7806334784deb16f7f3e0",
+  "settings": {
+    "ABACUS_6A_DEVICE": "cuda",
+    "ABACUS_6A_EPOCHS": "40",
+    "ABACUS_6A_FULL": "1",
+    "ABACUS_6A_HIDDEN": "32",
+    "ABACUS_6A_PERIOD": "test",
+    "ABACUS_6A_ROOT": "/outputs/run3-e40-w32-20261109T210215Z/6a",
+    "ABACUS_6A_WORKERS": "4"
+  },
+  "gpus": [
+    "NVIDIA GeForce RTX 5090"
+  ],
+  "gpu_driver": "580.95.05",
+  "started_at": "2026-11-09T21:02:46.486495+00:00",
+  "wall_seconds": 3476.032,
+  "exit_code": 0,
+  "max_hours": 2.0,
+  "timed_out": false,
+  "stop_failed": false,
+  "cpu_count": 23,
+  "gpu_util_mean": 36.644,
+  "gpu_util_max": 95,
+  "gpu_mem_used_mib_max": 9353,
+  "gpu_sampler_error": null
+}
