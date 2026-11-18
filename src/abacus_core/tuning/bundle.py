@@ -336,6 +336,21 @@ def _graph_digests(record: GraphRecord) -> BundleDigests:
     )
 
 
+def _in_node_order(frame: pd.DataFrame, nodes: Sequence[str], what: str) -> None:
+    """Refuse a named frame whose columns are not ``nodes`` in order.
+
+    The frames are stored as bare ``.npy`` arrays and rebuilt with ``columns=nodes``,
+    so a named frame in another order would round-trip to a digest-valid bundle with
+    its values under the wrong names.  ``CanonicalInputs`` checks the names, not the
+    order, so the check belongs here, where the order is what the format assumes.
+    """
+    if list(frame.columns) != list(nodes):
+        raise BundleError(
+            f"{what} columns are not node_ids in order: "
+            f"{[str(column) for column in frame.columns][:4]}... != {list(nodes)[:4]}..."
+        )
+
+
 def _grid(levels: pd.DataFrame) -> pd.PeriodIndex:
     if not isinstance(levels.index, pd.PeriodIndex) or levels.index.freqstr != "M":
         raise BundleError("levels must be indexed by a monthly PeriodIndex")
@@ -388,6 +403,13 @@ def write_bundle(
         raise BundleError(f"{target} already exists; write a new bundle to a new root")
     grid = _grid(inputs.levels)
     nodes = tuple(inputs.node_ids)
+    _in_node_order(inputs.levels, nodes, LEVELS)
+    if inputs.endpoint_known_at is not None:
+        _in_node_order(inputs.endpoint_known_at, nodes, ENDPOINT_KNOWN_AT)
+    if inputs.proxy_oldest_levels is not None:
+        _in_node_order(inputs.proxy_oldest_levels, nodes, PROXY_OLDEST_LEVELS)
+    for position, frame in inputs.asof_frames.items():
+        _in_node_order(frame, nodes, f"asof_frames[{position}]")
 
     by_key: dict[tuple[int, int, int], GraphRecord] = {}
     for record in records:

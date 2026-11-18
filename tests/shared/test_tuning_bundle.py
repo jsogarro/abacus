@@ -359,6 +359,50 @@ class ManifestAuthorityTests(unittest.TestCase):
             load_bundle(self.bundle)
 
 
+class ColumnOrderTests(unittest.TestCase):
+    """The frames travel as bare arrays, so the writer must pin the column order.
+
+    ``CanonicalInputs`` validates the level columns by name, not by position, and the
+    loader rebuilds every frame with ``columns=node_ids``.  A named frame in another
+    order therefore round-tripped to a digest-valid bundle whose values sat under the
+    wrong names -- the CPI level read back as another series'.
+    """
+
+    def setUp(self) -> None:
+        self.synthetic = provider()
+        self.inputs = self.synthetic.canonical_inputs
+        self.records = records_for(self.inputs)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def _write(self, inputs):
+        return write_bundle(
+            inputs, self.records, self.root / "bundle",
+            code_commit=COMMIT, project_root=PROJECT_ROOT,
+        )
+
+    def test_a_reordered_levels_frame_is_refused(self) -> None:
+        reordered = replace(
+            self.inputs,
+            levels=self.inputs.levels[list(reversed(list(self.inputs.levels.columns)))],
+        )
+        with self.assertRaisesRegex(BundleError, "levels.npy columns are not node_ids in order"):
+            self._write(reordered)
+
+    def test_a_reordered_asof_frame_is_refused(self) -> None:
+        position = next(iter(self.inputs.asof_frames))
+        frames = dict(self.inputs.asof_frames)
+        frames[position] = frames[position][list(reversed(list(frames[position].columns)))]
+        with self.assertRaisesRegex(BundleError, "asof_frames"):
+            self._write(replace(self.inputs, asof_frames=frames))
+
+    def test_the_committed_order_round_trips_by_name(self) -> None:
+        self._write(self.inputs)
+        loaded = load_bundle(self.root / "bundle").inputs
+        pd.testing.assert_frame_equal(loaded.levels, self.inputs.levels)
+
+
 class GraphRecordCoverageTests(unittest.TestCase):
     def test_records_that_do_not_cover_the_graphs_are_refused(self) -> None:
         synthetic = provider()
