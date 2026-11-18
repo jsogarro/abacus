@@ -3404,28 +3404,32 @@ origin with the full expected column set under both the default and a wider
   — `p, q in {0,1,2}`, `P, Q, D in {0,1}`, `d=1`, seasonal period 12 — in a
   fixed, deterministic order that is also the tie-break: `(p, d, q, P, D, Q, s)`,
   matching `abacus_core.tuning.benchmarks.order_key`'s priority exactly, so an
-  exact AICc tie picks the same order on both S4 implementations (HTM3 review
-  of PR #217, M4: the nesting previously compared Q before D).
+  exact AICc tie picks the same order `rank_aicc` would (HTM3 review
+  of PR #217, M4: the nesting previously compared Q before D). S4 has one
+  implementation: `tuning.benchmarks.sarima_order_selection` calls this function.
 - `AICC_METHOD_MAXITER = {"lbfgs": 200, "nm": 1000, "powell": 1000}`: the
   C.5-registered iteration cap per method; shared with
   `abacus_core.tuning.benchmarks.NUMERICAL_POLICY` (the 6a.EXE path), which
   reads this mapping rather than redeclaring it, so the two SARIMA S4
   implementations cannot silently drift onto different optimizer iteration
   caps (HTM3 review of PR #217, C2).
+- `AicOrderRecord`: one searched order. Fields `order`, `seasonal_order`,
+  `aicc`, `admissible`, `detail`, `attempts` (the ladder rungs for that order).
+- `SarimaOrderSearchResult`: the winning fit. Fields `benchmark`, `order`,
+  `seasonal_order`, `aicc`, `attempts` (the flat log), `candidates` (one
+  `AicOrderRecord` per order, including the labelled fallback when it runs).
 - `select_order_by_aicc(fold, horizon, cpi_level, cpi_known_at, *, seed=0,
   candidate_orders=None, method_ladder=AICC_METHOD_LADDER,
-  method_maxiter=AICC_METHOD_MAXITER, fallback_order=DEFAULT_ORDER,
-  fallback_seasonal_order=DEFAULT_SEASONAL_ORDER)
-  -> (SARIMABenchmark, order, seasonal_order, aicc, attempts)`: per-fold,
-  training-only AICc search (Section C.5 of the hyperparameter-search spec,
-  DU-009). For each candidate order it tries `method_ladder` in sequence,
-  each attempt capped at `method_maxiter`'s iteration limit for that method,
-  and keeps the first method that converges; the lowest-AICc successful fit
-  across every candidate order wins, and each order/method attempt is
-  recorded as an `AicSearchAttempt` (`order`, `seasonal_order`, `method`,
-  `converged`, `detail`). If every order and method fails, it falls back to
-  the airline order (S1) rather than raising, so a candidate selection
-  never aborts the whole run over one difficult fold.
+  method_maxiter=AICC_METHOD_MAXITER, fallback_order, fallback_seasonal_order)
+  -> SarimaOrderSearchResult`: per-fold, training-only AICc search (Section
+  C.5, DU-009). The two fallback arguments are required and have no default;
+  the caller passes the registry's S1 rule. For each candidate order it tries
+  `method_ladder` in sequence and keeps the first method that converges. The
+  lowest AICc wins; an exact tie keeps the first order
+  `iter_aicc_candidate_orders` yields. If every searched order fails, the
+  named fallback is walked through the same ladder and labelled
+  (`method="fallback"`). A failure of that ladder raises. This is the one S4
+  implementation (D-093).
 
 ### benchmarks/xgboost_baseline.py — Task 5.2.1
 
@@ -3513,6 +3517,10 @@ cross-model work.
 - `describe_missing(missing) -> list[str]`: one sorted line per missing
   `(fold_id, h, origin, model_id)` row, for the same incomplete-coverage
   report the two-benchmark comparison prints today.
+- `headline_table(frames, *, mase_denominators, ao_model_id, prior_actuals=None) -> pandas.DataFrame`:
+  the same metric columns as `comparison_table`, computed per model on the origins
+  that model scored, plus `n_required`, `n_missing` and `missing_folds` from
+  `coverage_table`. No intersection. Paired-loss columns are not here (D-094).
 - `coverage_table(frames) -> pandas.DataFrame`: per model and horizon, `n_required`,
   `n_scored`, `n_missing` and the `missing_folds` ids. D-094 (Heera, 2026-11-18) settles
   parity: no benchmark and no model drops a fold because another could not forecast
@@ -3592,12 +3600,10 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   produced a forecast, not which candidate is on trial. Refuses a count for a
   candidate that was not evaluated, and a count that is not a non-negative
   integer.
-- `select_order_by_aicc(fold, horizon, cpi_level, cpi_known_at, *, fallback_order,
-  fallback_seasonal_order, ...)`: Section C.5's S4, the per-fold training-only AICc search.
-  The two fallback arguments are **required and have no default**: C.5 registers the
-  fallback as the S1 airline rule, `tuning.registry`'s `SARIMA_FALLBACK_RULE` is the one
-  place that says which rule that is, and a local default here is how the search came to
-  substitute S2's order while its own log said "airline" (review of #222).
+- `select_order_by_aicc(...) -> SarimaOrderSearchResult`: the one S4 search.
+  Defined in `benchmarks/sarima_baseline.py`. `sarima_order_selection`'s S4 branch
+  calls it and maps `candidates` into `SarimaCandidate`. The fallback arguments
+  are required; the caller passes S1 (`SARIMA_FALLBACK_RULE`).
 - `fit_with_ladder(fold, horizon, cpi_level, cpi_known_at, *, order, seasonal_order,
   fallback_order, fallback_seasonal_order, ...)`: the same fixed numerical policy applied
   to **one** order the caller has already chosen — the three-method ladder, then the named

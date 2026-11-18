@@ -6193,9 +6193,9 @@ else:
 # PR-3.14-trimmed validation folds only, the winner per horizon is selected there, then a separate
 # OOS rerun fits only the frozen winner on the test folds. On validation folds every rule goes
 # through sarima_adapter, so C.5's fit ladder and its labelled airline fallback apply to S1-S3 as
-# well as S4 (DU-009); on test folds the frozen order is fitted directly, with no fallback. S4 has
-# no fixed order, so it still searches per fold by training-only AICc over the 72-order grid,
-# never leaking test-period information into the search.
+# well as S4 (DU-009). Test folds run the same ladder and the same labelled S1 fallback:
+# fit_with_ladder for a frozen S1-S3 order, and select_order_by_aicc for S4, which has no
+# fixed order and searches per fold by training-only AICc over the 72-order grid.
 from abacus_core.benchmarks.sarima_baseline import SARIMABenchmark, fit_with_ladder, select_order_by_aicc
 from abacus_core.tuning.registry import SARIMA_FALLBACK_RULE
 from abacus_core.tuning.benchmarks import sarima_adapter
@@ -6249,13 +6249,13 @@ def t511_fit_one(t511_candidate, t511_fold, t511_h):
     """
     if t511_fold.fold_id >= FIRST_TEST_FOLD_ID:
         if t511_candidate.order is None:            # S4 has no fixed order: search it
-            _t511_model, _t511_order, _t511_seasonal, _t511_aicc, t511_attempts = select_order_by_aicc(
+            t511_found = select_order_by_aicc(
                 t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
                 fallback_order=T511_AIRLINE.order,
                 fallback_seasonal_order=T511_AIRLINE.seasonal_order,
             )
-            return _t511_model, any(
-                a.method == "fallback" and a.converged for a in t511_attempts
+            return t511_found.benchmark, any(
+                a.method == "fallback" and a.converged for a in t511_found.attempts
             )
         return fit_with_ladder(
             t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at,
@@ -6710,7 +6710,8 @@ else:
 
 # 6a.2.4-adapt each benchmark's own forecasts into the harness's (fold_id, h, origin, target_value, forecast) shape
 from abacus_core.benchmarks.harness import (
-    comparison_table, coverage_table, describe_missing, split_validation_test, summarize,
+    comparison_table, coverage_table, describe_missing, headline_table,
+    split_validation_test, summarize,
 )
 
 
@@ -6795,11 +6796,17 @@ def t6a24_run(t6a24_period_frames, t6a24_label):
     # could not forecast there.  The coverage table says where each one actually scored, so a
     # reader can see when two numbers are not like for like; the table below is the
     # like-for-like calculation on the origins every model reached.
+    t6a24_headline = headline_table(
+        t6a24_period_frames, mase_denominators=mase_denominators, ao_model_id="atkeson_ohanian",
+        prior_actuals=t6a24_prior_actuals,
+    )
     t6a24_coverage = coverage_table(t6a24_period_frames)
     t6a24_table, t6a24_common, t6a24_missing = comparison_table(
         t6a24_period_frames, mase_denominators=mase_denominators, ao_model_id="atkeson_ohanian",
         prior_actuals=t6a24_prior_actuals,
     )
+    print(f"6a.2.4 {t6a24_label} headline (each model on the origins it scored):")
+    print(t6a24_headline.round(4).to_string(index=False))
     print(f"6a.2.4 {t6a24_label} coverage per model (no model drops a fold for another):")
     print(t6a24_coverage.to_string(index=False))
     assert len(t6a24_common) > 0, f"no (fold_id, h, origin) row is scoreable by every one of the six benchmarks ({t6a24_label})"

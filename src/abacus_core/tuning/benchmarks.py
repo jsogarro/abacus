@@ -84,8 +84,11 @@ from ..benchmarks.sarima_baseline import (
     AICC_METHOD_MAXITER,
     DEFAULT_ORDER,
     DEFAULT_SEASONAL_ORDER,
+    AicOrderRecord,
     SARIMABenchmark,
+    SarimaOrderSearchResult,
     _assert_fit_is_stable,
+    select_order_by_aicc,
 )
 from ..benchmarks.xgboost_baseline import FullPoolXGBoostBenchmark, _require_cpu
 from ..experiment_contracts import ContractViolation, Forecast
@@ -374,28 +377,9 @@ def _training_log_levels(
     return cast(NDArray[np.float64], np.log(train_values))
 
 
-def _aicc(fitted: SarimaFit) -> float:
-    """Finite AICc from an accepted fit; an undefined or non-finite value is a failure.
-
-    ``k`` counts the innovation variance as well as the regression parameters, which is
-    the standard convention and the one ``statsmodels``' ``model.aicc`` uses in
-    :func:`~abacus_core.benchmarks.sarima_baseline.select_order_by_aicc`.  S4 has two call
-    sites -- the tuning adapter's grid and the baseline's -- and D-090 requires one answer
-    to one question, so both must count ``k`` the same way; the earlier ``params.size``
-    here undercounted by one and could break a near-tie the other way.
-    """
-    parameters = int(np.asarray(fitted.params).size) + 1
-    nobs = int(fitted.nobs)
-    denominator = nobs - parameters - 1
-    if denominator <= 0:
-        raise ContractViolation(
-            f"AICc is undefined for this fit: n={nobs}, k={parameters}"
-        )
-    value = (
-        -2.0 * float(fitted.llf)
-        + 2.0 * parameters
-        + (2.0 * parameters * (parameters + 1)) / denominator
-    )
+def _finite_aicc(fitted: SarimaFit) -> float:
+    """The accepted fit's own AICc. S4 does not recompute it; see D-093."""
+    value = float(fitted.aicc)
     if not math.isfinite(value):
         raise ContractViolation(f"AICc is not finite ({value!r})")
     return value
@@ -448,7 +432,7 @@ def _fit_with_policy(
             )
             _assert_fit_is_stable(fitted, fold, horizon)
             _assert_forecast_is_finite(fitted, horizon, fold)
-            aicc = _aicc(fitted)
+            aicc = _finite_aicc(fitted)
         # A failed rung is recorded, never raised: ContractViolation is a ValueError,
         # so the stability contract's own refusals land here alongside statsmodels'.
         except (ValueError, ArithmeticError, np.linalg.LinAlgError) as error:
@@ -582,25 +566,53 @@ def _selection_for_fixed_rule(
     return selection, fitted
 
 
-def _search_candidates(
-    log_levels: NDArray[np.float64],
-    rule: SarimaOrderRule,
-    *,
-    fold: FoldWindow,
-    horizon: int,
-) -> tuple[tuple[SarimaCandidate, ...], SarimaCandidate | None, SarimaFit | None]:
-    """Fit the whole S4 family, then rank it; every fitted order is kept in the trace."""
-    assert rule.search is not None
-    pairs = [
-        _fit_candidate(log_levels, order, seasonal_order, fold=fold, horizon=horizon)
-        for order, seasonal_order in rule.search.orders()
-    ]
-    candidates = tuple(candidate for candidate, _ in pairs)
-    best = rank_aicc(candidates)
-    if best is None:
-        return candidates, None, None
-    fitted = next(fit for candidate, fit in pairs if candidate is best)
-    return candidates, best, fitted
+def _candidate_from_record(record: AicOrderRecord) -> SarimaCandidate:
+    """One ``select_order_by_aicc`` order record, in this module's trace type."""
+    attempts = tuple(
+        SarimaAttempt(
+            item.method,
+            int(AICC_METHOD_MAXITER[item.method]),
+            "model default",
+            "accepted" if item.converged else "failed",
+            item.detail or ("accepted" if item.converged else "failed"),
+        )
+        for item in record.attempts
+        if item.method in _LADDER_LABELS
+    )
+    return SarimaCandidate(
+        record.order, record.seasonal_order, record.aicc, attempts, record.detail,
+    )
+
+
+def _selection_from_search(
+    rule_id: str, result: SarimaOrderSearchResult,
+) -> tuple[SarimaSelection, SarimaFit]:
+    """Map the one S4 search onto this module's selection trace. D-093."""
+    candidates = tuple(_candidate_from_record(record) for record in result.candidates)
+    winner = next(
+        (
+            candidate for candidate in reversed(candidates)
+            if candidate.admissible
+            and candidate.order == result.order
+            and candidate.seasonal_order == result.seasonal_order
+        ),
+        None,
+    )
+    if winner is None:
+        raise ContractViolation(
+            f"S4 search returned {result.order}{result.seasonal_order} with no admissible candidate"
+        )
+    fell_back = any(item.method == "fallback" and item.converged for item in result.attempts)
+    selection = SarimaSelection(
+        rule_id=rule_id,
+        order=result.order,
+        seasonal_order=result.seasonal_order,
+        fallback=fell_back,
+        aicc=result.aicc,
+        attempts=winner.attempts,
+        candidates=candidates,
+    )
+    return selection, cast(SarimaFit, result.benchmark.model)
 
 
 def _airline_fallback(
@@ -662,29 +674,19 @@ def sarima_order_selection(
     log_levels = _training_log_levels(fold, horizon, cpi_level, cpi_known_at)
 
     if rule.search is not None:
-        candidates, best, fitted = _search_candidates(
-            log_levels, rule, fold=fold, horizon=horizon
+        airline = sarima_orders()[_AIRLINE_RULE_ID]
+        assert airline.order is not None and airline.seasonal_order is not None
+        found = select_order_by_aicc(
+            fold,
+            horizon,
+            cpi_level,
+            cpi_known_at,
+            seed=0,
+            fallback_order=airline.order,
+            fallback_seasonal_order=airline.seasonal_order,
+            candidate_orders=rule.search.orders(),
         )
-        if best is not None and fitted is not None:
-            return (
-                SarimaSelection(
-                    rule_id=rule.rule_id,
-                    order=best.order,
-                    seasonal_order=best.seasonal_order,
-                    fallback=False,
-                    aicc=best.aicc,
-                    attempts=best.attempts,
-                    candidates=candidates,
-                ),
-                fitted,
-            )
-        return _airline_fallback(
-            log_levels,
-            rule.rule_id,
-            fold=fold,
-            horizon=horizon,
-            candidates=candidates,
-        )
+        return _selection_from_search(rule.rule_id, found)
 
     selection, fitted = _selection_for_fixed_rule(
         log_levels, rule, fold=fold, horizon=horizon

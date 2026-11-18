@@ -161,12 +161,9 @@ class FitOneTests(unittest.TestCase):
     def test_a_s4_test_fold_searches_with_the_registered_fallback(self):
         """S4 has no frozen order, so its test fold searches and labels its own fallback."""
         search = mock.Mock(name="select_order_by_aicc")
-        search.return_value = (
-            "searched",
-            (0, 1, 1),
-            (0, 1, 1, 12),
-            1.0,
-            (AicSearchAttempt((0, 1, 1), (0, 1, 1, 12), "fallback", True, "airline fallback"),),
+        search.return_value = SimpleNamespace(
+            benchmark="searched",
+            attempts=(AicSearchAttempt((0, 1, 1), (0, 1, 1, 12), "fallback", True, "airline fallback"),),
         )
         adapter = mock.Mock(name="sarima_adapter")
         fit_one, _, _, _ = load_fit_one(search=search, adapter=adapter)
@@ -185,12 +182,9 @@ class FitOneTests(unittest.TestCase):
 
     def test_a_s4_test_fold_that_fitted_its_own_order_is_not_labelled(self):
         search = mock.Mock(name="select_order_by_aicc")
-        search.return_value = (
-            "searched",
-            (1, 1, 1),
-            (0, 1, 1, 12),
-            1.0,
-            (AicSearchAttempt((1, 1, 1), (0, 1, 1, 12), "lbfgs", True, ""),),
+        search.return_value = SimpleNamespace(
+            benchmark="searched",
+            attempts=(AicSearchAttempt((1, 1, 1), (0, 1, 1, 12), "lbfgs", True, ""),),
         )
         fit_one, _, _, _ = load_fit_one(search=search)
 

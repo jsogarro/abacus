@@ -36,8 +36,9 @@ import numpy as np
 import pandas as pd
 
 from abacus_core.benchmarks.features import build_pool_feature_table
-from abacus_core.benchmarks.sarima_baseline import DEFAULT_ORDER, DEFAULT_SEASONAL_ORDER
-from abacus_core.benchmarks.sarima_baseline import select_order_by_aicc
+from abacus_core.benchmarks.sarima_baseline import (
+    DEFAULT_ORDER, DEFAULT_SEASONAL_ORDER, SARIMABenchmark, select_order_by_aicc,
+)
 from abacus_core.experiment_contracts import ContractViolation, Forecast
 from abacus_core.timing import FoldWindow, TimingPolicy, build_monthly_folds
 from abacus_core.tuning import benchmarks
@@ -342,9 +343,18 @@ class NumericalPolicyTests(BenchmarkTestCase):
             SarimaAttempt("lbfgs", 200, "model default", "maybe", "x")
 
     def test_a_failed_order_is_excluded_from_the_ic_ranking(self) -> None:
-        with unittest.mock.patch.object(
-            benchmarks, "_fit_with_policy", failing_ladder(*EXCLUDED_ORDER)
-        ):
+        real_fit = SARIMABenchmark.fit.__func__
+
+        def fake_fit(cls, fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
+                     seasonal_order=DEFAULT_SEASONAL_ORDER, method=None, maxiter=None):
+            if (order, seasonal_order) == EXCLUDED_ORDER:
+                raise ContractViolation("forced failure")
+            return real_fit(
+                cls, fold, horizon, cpi_level, cpi_known_at, seed=seed,
+                order=order, seasonal_order=seasonal_order, method=method, maxiter=maxiter,
+            )
+
+        with unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(fake_fit)):
             selection, fitted = sarima_order_selection(
                 self.fold, HORIZON, self.level, self.known_at, rule_id="S4", space=SMALL_SPACE
             )
@@ -372,8 +382,18 @@ class NumericalPolicyTests(BenchmarkTestCase):
     def test_an_s4_failure_falls_back_to_the_labelled_airline_rule(self) -> None:
         # Every bounded-space order fails, so the ranking is empty and the airline
         # ladder runs; the airline order itself is left working.
-        only_airline = failing_ladder_unless(*AIRLINE)
-        with unittest.mock.patch.object(benchmarks, "_fit_with_policy", only_airline):
+        real_fit = SARIMABenchmark.fit.__func__
+
+        def only_airline(cls, fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
+                         seasonal_order=DEFAULT_SEASONAL_ORDER, method=None, maxiter=None):
+            if (order, seasonal_order) != AIRLINE:
+                raise ContractViolation("forced failure")
+            return real_fit(
+                cls, fold, horizon, cpi_level, cpi_known_at, seed=seed,
+                order=order, seasonal_order=seasonal_order, method=method, maxiter=maxiter,
+            )
+
+        with unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(only_airline)):
             selection, fitted = sarima_order_selection(
                 self.fold, HORIZON, self.level, self.known_at, rule_id="S4", space=SMALL_SPACE
             )
@@ -396,29 +416,37 @@ class NumericalPolicyTests(BenchmarkTestCase):
 
 
 class SarimaS4CrossImplementationTests(BenchmarkTestCase):
-    """C2 (HTM3 review of PR #217): S4 is implemented twice -- this module's own
-    ``sarima_order_selection`` (the 6a.EXE path, warm-starting each ladder rung from the
-    previous rung's fitted parameters) and ``benchmarks.sarima_baseline.select_order_by_aicc``
-    (the 6a.2.4 notebook path, each rung starting from statsmodels' own default). Nothing
-    asserted they picked the same winner; this at least proves they do on a well-behaved
-    synthetic series, so a future change that makes them disagree here is caught. It does not
-    prove general equivalence -- the warm-start difference can still matter on harder data.
-    """
+    """D-093: S4 has one implementation, ``select_order_by_aicc``. The adapter calls it."""
 
     def test_both_implementations_pick_the_same_s4_winner(self) -> None:
-        # SMALL_SPACE, not the full 72-order grid: a handful of well-separated orders is
-        # robust to the warm-start-vs-cold-start difference this class's own docstring
-        # names; the full grid has orders close enough in AICc that the two ladders'
-        # different optimizer trajectories can land on different local optima.
-        selection, _ = sarima_order_selection(
+        selection, fitted = sarima_order_selection(
             self.fold, HORIZON, self.level, self.known_at, rule_id="S4", space=SMALL_SPACE
         )
-        _, order, seasonal_order, _, _ = select_order_by_aicc(
+        found = select_order_by_aicc(
             self.fold, HORIZON, self.level, self.known_at, seed=0,
             candidate_orders=SMALL_SPACE.orders(),
             fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
         )
-        self.assertEqual((selection.order, selection.seasonal_order), (order, seasonal_order))
+        self.assertEqual(
+            (selection.order, selection.seasonal_order), (found.order, found.seasonal_order),
+        )
+        self.assertAlmostEqual(float(selection.aicc), found.aicc)
+        self.assertAlmostEqual(found.aicc, float(found.benchmark.model.aicc))
+        self.assertAlmostEqual(float(selection.aicc), float(fitted.aicc))
+
+    def test_the_adapter_calls_select_order_by_aicc_once(self) -> None:
+        real = select_order_by_aicc
+        calls: list[tuple[object, ...]] = []
+
+        def spy(*args, **kwargs):
+            calls.append(args)
+            return real(*args, **kwargs)
+
+        with unittest.mock.patch.object(benchmarks, "select_order_by_aicc", spy):
+            sarima_order_selection(
+                self.fold, HORIZON, self.level, self.known_at, rule_id="S4", space=SMALL_SPACE
+            )
+        self.assertEqual(len(calls), 1)
 
 
 class SarimaAdapterTests(BenchmarkTestCase):
@@ -460,16 +488,17 @@ class SarimaAdapterTests(BenchmarkTestCase):
 
     def test_the_adapter_binds_the_approved_s4_family(self) -> None:
         captured: dict[str, object] = {}
-        real = benchmarks._search_candidates
+        real = benchmarks.select_order_by_aicc
 
-        def spy(log_levels, rule, *, fold, horizon):
-            captured["search"] = rule.search
-            bounded = SarimaOrderRule("S4", search=SMALL_SPACE)
-            return real(log_levels, bounded, fold=fold, horizon=horizon)
+        def spy(*args, **kwargs):
+            captured["orders"] = kwargs.get("candidate_orders")
+            bounded = dict(kwargs)
+            bounded["candidate_orders"] = SMALL_SPACE.orders()
+            return real(*args, **bounded)
 
-        with unittest.mock.patch.object(benchmarks, "_search_candidates", spy):
+        with unittest.mock.patch.object(benchmarks, "select_order_by_aicc", spy):
             result = sarima_adapter(self.fold, HORIZON, self.level, self.known_at, 0, "S4")
-        self.assertIs(captured["search"], S4_SEARCH)
+        self.assertEqual(captured["orders"], S4_SEARCH.orders())
         self.assertEqual(result.selection.rule_id, "S4")
         self.assertFalse(result.selection.fallback)
         self.assertGreaterEqual(len(result.predict()), 1)

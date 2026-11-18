@@ -60,6 +60,7 @@ from ..timing import FoldWindow
 __all__ = (
     "DEFAULT_ORDER", "DEFAULT_SEASONAL_ORDER", "SARIMABenchmark",
     "AICC_METHOD_LADDER", "AICC_METHOD_MAXITER", "AicSearchAttempt",
+    "AicOrderRecord", "SarimaOrderSearchResult",
     "iter_aicc_candidate_orders", "select_order_by_aicc", "fit_with_ladder",
 )
 
@@ -296,6 +297,30 @@ class AicSearchAttempt:
     detail: str
 
 
+@dataclass(frozen=True)
+class AicOrderRecord:
+    """One searched order: the ladder rungs tried, and the AICc if one of them was admissible."""
+
+    order: tuple[int, int, int]
+    seasonal_order: tuple[int, int, int, int]
+    aicc: float | None
+    admissible: bool
+    detail: str
+    attempts: tuple[AicSearchAttempt, ...]
+
+
+@dataclass(frozen=True)
+class SarimaOrderSearchResult:
+    """The winning S4 fit, the flat attempt log, and one record per order that was tried."""
+
+    benchmark: SARIMABenchmark
+    order: tuple[int, int, int]
+    seasonal_order: tuple[int, int, int, int]
+    aicc: float
+    attempts: tuple[AicSearchAttempt, ...]
+    candidates: tuple[AicOrderRecord, ...]
+
+
 def select_order_by_aicc(
     fold: FoldWindow,
     horizon: int,
@@ -308,7 +333,7 @@ def select_order_by_aicc(
     candidate_orders: tuple[tuple[tuple[int, int, int], tuple[int, int, int, int]], ...] | None = None,
     method_ladder: tuple[str, ...] = AICC_METHOD_LADDER,
     method_maxiter: dict[str, int] = AICC_METHOD_MAXITER,
-) -> tuple["SARIMABenchmark", tuple[int, int, int], tuple[int, int, int, int], float, tuple[AicSearchAttempt, ...]]:
+) -> SarimaOrderSearchResult:
     """Section C.5's S4: per-fold, training-only AICc search over the 72-order grid.
 
     For each candidate order, tries :func:`AICC_METHOD_LADDER` in sequence and keeps the first
@@ -316,23 +341,26 @@ def select_order_by_aicc(
     invertibility checks); an order where every method in the ladder fails is excluded, not
     retried further. Among orders that fit, the lowest AICc wins; an exact AICc tie keeps
     whichever order :func:`iter_aicc_candidate_orders` yields first (a fixed lexicographic
-    tie-break, not a tie computed from the candidates actually seen). If every one of the 72
-    orders fails under every method, falls back to ``fallback_order`` and labels the
-    substitution in the returned attempt log; a failure of the fallback itself still raises,
-    since an inability to produce any required benchmark forecast is escalated, not silently
-    scored. Returns the winning fit, its order, seasonal order, AICc, and the complete attempt
-    log (one entry per ``(order, seasonal_order, method)`` tried).
+    tie-break, the same order ``tuning.benchmarks.rank_aicc`` uses). If every searched order
+    fails, the named fallback is itself walked through the same ladder and the substitution
+    is labelled in the attempt log; a failure of that ladder still raises.
 
-    ``fallback_order`` and ``fallback_seasonal_order`` are **required and have no default**.
-    C.5 registers the fallback as the S1 airline rule, and ``tuning.registry`` is the one place
-    that says which rule that is (``SARIMA_FALLBACK_RULE``). A local default here is how this
-    function came to substitute S2's order while its own log said "airline" (review of #222);
-    the caller now has to name the registered rule, so the two cannot disagree again.
+    ``fallback_order`` and ``fallback_seasonal_order`` are required and have no default.
+    C.5 registers the fallback as the S1 airline rule (``SARIMA_FALLBACK_RULE``). A local
+    default here is how this function came to substitute S2's order while its log said
+    "airline" (review of #222).
+
+    This is the one S4 implementation. ``tuning.benchmarks.sarima_order_selection`` calls it
+    and maps :attr:`SarimaOrderSearchResult.candidates` into its own trace.
     """
     orders = candidate_orders if candidate_orders is not None else iter_aicc_candidate_orders()
     attempts: list[AicSearchAttempt] = []
+    candidates: list[AicOrderRecord] = []
     best: tuple[float, tuple[int, int, int], tuple[int, int, int, int], SARIMABenchmark] | None = None
     for order, seasonal_order in orders:
+        order_attempts: list[AicSearchAttempt] = []
+        fitted: SARIMABenchmark | None = None
+        failure = ""
         for method in method_ladder:
             try:
                 benchmark = SARIMABenchmark.fit(
@@ -341,25 +369,69 @@ def select_order_by_aicc(
                     maxiter=method_maxiter.get(method),
                 )
             except (ContractViolation, ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
-                attempts.append(AicSearchAttempt(order, seasonal_order, method, False, str(exc)))
+                failure = str(exc)
+                order_attempts.append(AicSearchAttempt(order, seasonal_order, method, False, failure))
                 continue
-            aicc = float(benchmark.model.aicc)
-            attempts.append(AicSearchAttempt(order, seasonal_order, method, True, ""))
-            if best is None or aicc < best[0]:
-                best = (aicc, order, seasonal_order, benchmark)
-            break  # this order fit stably; later methods in the ladder are not needed
+            order_attempts.append(AicSearchAttempt(order, seasonal_order, method, True, ""))
+            fitted = benchmark
+            break
+        attempts.extend(order_attempts)
+        if fitted is None:
+            candidates.append(AicOrderRecord(
+                order, seasonal_order, None, False,
+                "every ladder rung failed: " + failure, tuple(order_attempts),
+            ))
+            continue
+        aicc = float(fitted.model.aicc)
+        candidates.append(AicOrderRecord(
+            order, seasonal_order, aicc, True, "", tuple(order_attempts),
+        ))
+        if best is None or aicc < best[0]:
+            best = (aicc, order, seasonal_order, fitted)
     if best is None:
-        fallback = SARIMABenchmark.fit(
-            fold, horizon, cpi_level, cpi_known_at, seed=seed,
-            order=fallback_order, seasonal_order=fallback_seasonal_order,
-        )
-        attempts.append(AicSearchAttempt(
+        fallback_attempts: list[AicSearchAttempt] = []
+        fallback: SARIMABenchmark | None = None
+        failure = ""
+        for method in method_ladder:
+            try:
+                fallback = SARIMABenchmark.fit(
+                    fold, horizon, cpi_level, cpi_known_at, seed=seed,
+                    order=fallback_order, seasonal_order=fallback_seasonal_order,
+                    method=method, maxiter=method_maxiter.get(method),
+                )
+            except (ContractViolation, ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+                failure = str(exc)
+                fallback_attempts.append(AicSearchAttempt(
+                    fallback_order, fallback_seasonal_order, method, False, failure,
+                ))
+                continue
+            fallback_attempts.append(AicSearchAttempt(
+                fallback_order, fallback_seasonal_order, method, True, "",
+            ))
+            break
+        if fallback is None:
+            raise ContractViolation(
+                "airline fallback failed under every method in the ladder: " + failure
+            )
+        marker = AicSearchAttempt(
             fallback_order, fallback_seasonal_order, "fallback", True,
             "airline fallback: every searched order failed under every method in the ladder",
+        )
+        fallback_attempts.append(marker)
+        attempts.extend(fallback_attempts)
+        aicc = float(fallback.model.aicc)
+        candidates.append(AicOrderRecord(
+            fallback_order, fallback_seasonal_order, aicc, True, marker.detail,
+            tuple(fallback_attempts),
         ))
-        return fallback, fallback_order, fallback_seasonal_order, float(fallback.model.aicc), tuple(attempts)
+        return SarimaOrderSearchResult(
+            fallback, fallback_order, fallback_seasonal_order, aicc,
+            tuple(attempts), tuple(candidates),
+        )
     aicc, order, seasonal_order, benchmark = best
-    return benchmark, order, seasonal_order, aicc, tuple(attempts)
+    return SarimaOrderSearchResult(
+        benchmark, order, seasonal_order, aicc, tuple(attempts), tuple(candidates),
+    )
 
 
 def fit_with_ladder(
