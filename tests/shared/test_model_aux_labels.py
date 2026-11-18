@@ -226,6 +226,19 @@ class ProxyTests(unittest.TestCase):
         self.assertTrue(bool(labels.fit_mask[0, 1]))
         self.assertTrue(bool(torch.isfinite(labels.labels[0, 1])))
 
+    def test_a_proxy_is_not_admitted_after_the_label_cutoff(self):
+        """A first vintage later than ``label_known_by`` must not widen the information set."""
+        labels = self.build(
+            label_known_by="2000-07-01",
+            proxy_first_vintage={"PAYNSA": pd.Timestamp("2000-10-31")},
+        )
+        # 2000-01 .. 2000-06 end on or before the cutoff; 2000-07 .. 2000-09 precede the
+        # vintage but were not yet known, so the proxy must not admit them.
+        self.assertTrue(bool(labels.proxy_mask[:6, 1].all()))
+        self.assertFalse(bool(labels.proxy_mask[6:, 1].any()))
+        self.assertFalse(bool(labels.endpoint_proxy_mask[5:, 1].any()))
+        self.assertFalse(bool(labels.fit_mask[5:, 1].any()))
+
     def test_after_the_first_vintage_an_unpublished_value_is_masked(self):
         labels = self.build()
         # Origin 2000-08 is past the vintage and PAYNSA is unpublished there.
