@@ -38,7 +38,12 @@ from abacus_core.tuning.freeze import (
     require_frozen,
     write_freeze,
 )
-from abacus_core.tuning.freeze_build import FreezeBuildError, build_freeze
+from abacus_core.tuning.freeze_build import (
+    SELECTION_SEAL_FIELD,
+    FreezeBuildError,
+    build_freeze,
+    selection_seal,
+)
 from abacus_core.tuning.protocol import HORIZONS, Cell, SearchPlan
 from abacus_core.tuning.providers import SyntheticProvider
 from abacus_core.tuning.search import (
@@ -70,6 +75,16 @@ MASE = MaseReference(
 )
 
 
+def resign(document: dict[str, object]) -> dict[str, object]:
+    """Recompute the seal after an edit, the way a hand-editor who knows the seal would.
+
+    The seal is what makes a one-word edit to ``device`` detectable; a test that wants to
+    exercise a *later* refusal has to re-sign, or it proves only that the seal works.
+    """
+    document[SELECTION_SEAL_FIELD] = selection_seal(document)
+    return document
+
+
 def _lambda(supervision: str) -> float:
     return 0.0 if supervision == "cpi_only" else FORECAST_ALL_BASE_LOSS_WEIGHT
 
@@ -94,9 +109,13 @@ def selection_for(
     winner: str = WINNER,
     rows: list[dict[str, object]] | None = None,
 ) -> dict[str, object]:
-    """A selection document in the shape ``run-validation`` writes, one entry per cell."""
+    """A selection document in the shape ``run-validation`` writes, one entry per cell.
+
+    It carries ``run-validation``'s own seal, so a test that wants to prove the seal works
+    has to recompute it after editing, exactly as a hand-editor would.
+    """
     rows = trace() if rows is None else rows
-    return {
+    document: dict[str, object] = {
         "plan_digest": SearchPlan.baseline().digest,
         "registry_digest": registry_digest(),
         "device": "cuda",
@@ -118,6 +137,8 @@ def selection_for(
             for supervision in ("cpi_only", "forecast_all")
         ],
     }
+    document[SELECTION_SEAL_FIELD] = selection_seal(document)
+    return document
 
 
 class FreezeBuildTest(unittest.TestCase):
@@ -307,6 +328,7 @@ class FreezeBuildTest(unittest.TestCase):
         field, so a CPU selection must not become a freeze that authorises the OOS run."""
         cpu = selection_for(self.bundle.manifest.content_digest)
         cpu["device"] = "cpu"
+        resign(cpu)
         with self.assertRaisesRegex(FreezeBuildError, "CUDA-only"):
             build_freeze(
                 self.bundle,
@@ -333,6 +355,7 @@ class FreezeBuildTest(unittest.TestCase):
         selection_path = self.root / "dev-selection.json"
         document = selection_for(self.bundle.manifest.content_digest)
         document["device"] = "cpu"
+        resign(document)
         selection_path.write_text(json.dumps(document), encoding="utf-8")
 
         code = cli.main([
@@ -417,6 +440,7 @@ class FreezeBuildTest(unittest.TestCase):
                     {"candidate_id": "C-A4-F13-G30", "stage": "cross_block", "loss": 0.40,
                      "complete": True, "eligible": True},
                 ]
+        resign(document)
         record = build_freeze(
             self.bundle, document, cli.expected_context(str(self.expect_path)),
             freeze_id=FREEZE_ID, mase_reference=MASE,
@@ -433,6 +457,7 @@ class FreezeBuildTest(unittest.TestCase):
             if entry["supervision"] == "forecast_all":
                 entry["neural_id"] = "F13"
                 entry["lambda_weight"] = 0.5        # F13 is the lambda 0.1 row
+        resign(document)
         with self.assertRaisesRegex(FreezeBuildError, "is evaluated at lambda"):
             build_freeze(
                 self.bundle, document, cli.expected_context(str(self.expect_path)),
@@ -444,6 +469,7 @@ class FreezeBuildTest(unittest.TestCase):
         for entry in document["selections"]:
             if entry["supervision"] == "cpi_only":
                 entry["neural_id"] = "F13"
+        resign(document)
         with self.assertRaisesRegex(FreezeBuildError, "forecast-all arm only"):
             build_freeze(
                 self.bundle, document, cli.expected_context(str(self.expect_path)),
@@ -509,12 +535,14 @@ class FreezeBuildTest(unittest.TestCase):
         selection = selection_for(self.bundle.manifest.content_digest)
         entries = cast(list[dict[str, object]], selection["selections"])
         entries[0]["head_id"] = "NOT-A-HEAD"
+        resign(selection)
         with self.assertRaisesRegex(FreezeBuildError, "is not approved"):
             self.build(selection)
 
     def test_a_selection_without_a_device_is_refused(self) -> None:
         selection = selection_for(self.bundle.manifest.content_digest)
         selection["device"] = ""
+        resign(selection)
         with self.assertRaisesRegex(FreezeBuildError, "records no device"):
             self.build(selection)
 
@@ -522,7 +550,21 @@ class FreezeBuildTest(unittest.TestCase):
         selection = selection_for(self.bundle.manifest.content_digest)
         entries = cast(list[dict[str, object]], selection["selections"])
         selection["selections"] = entries[:-1]
+        resign(selection)
         with self.assertRaisesRegex(FreezeBuildError, "omits approved cells"):
+            self.build(selection)
+
+    def test_a_selection_edited_after_it_was_written_is_refused(self) -> None:
+        """The seal is what makes a one-word edit to `device` detectable."""
+        selection = selection_for(self.bundle.manifest.content_digest)
+        selection["device"] = "cpu"
+        with self.assertRaisesRegex(FreezeBuildError, "altered after run-validation wrote it"):
+            self.build(selection)
+
+    def test_a_selection_without_a_seal_is_refused(self) -> None:
+        selection = selection_for(self.bundle.manifest.content_digest)
+        selection.pop(SELECTION_SEAL_FIELD)
+        with self.assertRaisesRegex(FreezeBuildError, "carries no seal"):
             self.build(selection)
 
     def test_a_mase_reference_that_is_not_the_approved_one_is_refused(self) -> None:

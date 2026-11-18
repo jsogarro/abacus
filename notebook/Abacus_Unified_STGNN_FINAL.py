@@ -5991,7 +5991,9 @@ T6A_CASES = ("cpi_only", "forecast_all")
 if os.environ.get("ABACUS_6A_FULL") == "1":
     T6A_WORKERS = fit_workers()
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
-    T6A_DEVICE = os.environ.get("ABACUS_6A_DEVICE", "cpu")
+    # DU-008 and Amendment 4 make the registered run CUDA-only, so the default is the
+    # registered path: a development run on CPU has to ask for it by name.
+    T6A_DEVICE = os.environ.get("ABACUS_6A_DEVICE", "cuda")
     with cuda_determinism(T6A_DEVICE):                                # an unknown or unavailable device fails before any work
         cuda_preflight(T6A_DEVICE)                                    # and so does a GPU that cannot run a kernel in a spawned worker
     if T6A_PERIOD == "test":                                          # PR-3.12: no test fit without a verified freeze
@@ -6041,6 +6043,14 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             raise ValueError(
                 f"no finite positive MASE scale for (fold_id, horizon) {t6a_no_scale}; the panel could not be written")
         t6a_out = T6A_ROOT
+    else:
+        # Every fit is written as it finishes and the ensemble, panel and timing files follow,
+        # so a run with no root computes the whole matrix and then throws it away.  That is a
+        # silent no-op, not a dry run: refuse it and name the cell that claims the root.
+        raise ValueError(
+            "6a.EXE needs an output root: set ABACUS_6A_ROOT so the 6a-root cell claims it "
+            "before any frame is built; a run that writes nothing is refused"
+        )
     t6a_clock = {"start": time.perf_counter()}
     if not all(f.month_ends == tuple(month_ends) for h in HORIZONS for f in t312_folds[h]):   # one grid
         raise ValueError("every fold must share the one month grid")
@@ -6186,7 +6196,8 @@ else:
 # well as S4 (DU-009); on test folds the frozen order is fitted directly, with no fallback. S4 has
 # no fixed order, so it still searches per fold by training-only AICc over the 72-order grid,
 # never leaking test-period information into the search.
-from abacus_core.benchmarks.sarima_baseline import SARIMABenchmark, select_order_by_aicc
+from abacus_core.benchmarks.sarima_baseline import SARIMABenchmark, fit_with_ladder, select_order_by_aicc
+from abacus_core.tuning.registry import SARIMA_FALLBACK_RULE
 from abacus_core.tuning.benchmarks import sarima_adapter
 from abacus_core.tuning.protocol import FIRST_TEST_FOLD_ID
 from abacus_core.model.artefacts import persist_benchmark_freeze
@@ -6217,30 +6228,42 @@ T511_TEST_FOLDS = {
 }
 
 
+# C.5 registers the fallback as the S1 airline rule, and the registry is the one place
+# that says which rule that is.  Reading it here is what keeps the substitution and its
+# label from drifting onto a different order.
+T511_AIRLINE = next(c for c in SARIMA_ORDER_RULES if c.candidate_id == SARIMA_FALLBACK_RULE)
+assert T511_AIRLINE.order is not None and T511_AIRLINE.seasonal_order is not None
+
+
 def t511_fit_one(t511_candidate, t511_fold, t511_h):
     """Fit `t511_candidate` on one (fold, horizon) under the registered C.5 policy.
 
-    A validation fold goes through `sarima_adapter`, which runs the L-BFGS /
-    Nelder-Mead / Powell ladder and falls back to the labelled S1 airline rule --
-    DU-009's fixed numerical policy, applied to every rule, with every attempt
-    recorded.  A test fold fits the already-frozen order directly and takes no
-    fallback: substituting the airline model there would score a model other than
-    the frozen one.
+    C.5 calls the ladder and the airline fallback "fixed numerical policy, not a tuning
+    axis", so both stages run them: a validation fold through `sarima_adapter`, a test
+    fold through `fit_with_ladder` for S1-S3 and through `select_order_by_aicc` for S4.
+    The fallback is the registry's S1 rule, never a local default.
 
-    Returns ``(model, fell_back)``.  The flag is carried out rather than dropped
-    because Amendment 4 registers the substitution as labelled: a fold scored under
-    the airline rule has to be distinguishable from one fitted under its own rule.
+    Returns ``(model, fell_back)``.  The flag is carried out rather than dropped because
+    Amendment 4 registers the substitution as labelled: a fold scored under the airline
+    rule has to be distinguishable from one fitted under its own rule, on either stage.
     """
     if t511_fold.fold_id >= FIRST_TEST_FOLD_ID:
-        if t511_candidate.order is None:            # S4 has no fixed order: search it, as before
-            _t511_model, _t511_order, _t511_seasonal, _t511_aicc, _t511_attempts = select_order_by_aicc(
+        if t511_candidate.order is None:            # S4 has no fixed order: search it
+            _t511_model, _t511_order, _t511_seasonal, _t511_aicc, t511_attempts = select_order_by_aicc(
                 t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
+                fallback_order=T511_AIRLINE.order,
+                fallback_seasonal_order=T511_AIRLINE.seasonal_order,
             )
-            return _t511_model, False
-        return SARIMABenchmark.fit(
-            t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
+            return _t511_model, any(
+                a.method == "fallback" and a.converged for a in t511_attempts
+            )
+        return fit_with_ladder(
+            t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at,
             order=t511_candidate.order, seasonal_order=t511_candidate.seasonal_order,
-        ), False
+            fallback_order=T511_AIRLINE.order,
+            fallback_seasonal_order=T511_AIRLINE.seasonal_order,
+            seed=0,
+        )[:2]
     t511_result = sarima_adapter(
         t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
         s_id=t511_candidate.candidate_id,
@@ -6315,7 +6338,11 @@ for t511_h in HORIZONS:
     t511_result = select_candidate(
         "sarima", t511_h, t511_required, SARIMA_CANDIDATE_VALIDATION_HARNESS,
         fallbacks={
-            t511_candidate_id: len(t511_folds)
+            t511_candidate_id: sorted(
+                t511_fold_id
+                for (t511_fold_id, t511_key_h) in t511_folds
+                if t511_key_h == t511_h
+            )
             for t511_candidate_id, t511_folds in SARIMA_CANDIDATE_VALIDATION_FALLBACKS.items()
         },
     )

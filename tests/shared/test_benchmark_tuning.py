@@ -175,28 +175,31 @@ class SelectCandidateTests(unittest.TestCase):
         result = select_candidate("sarima", 6, self.required, evaluations)
         self.assertEqual(result.selected_candidate_id, "S10")
 
-    def test_a_fallback_count_is_recorded_against_its_candidate(self):
+    def test_the_fallback_folds_are_recorded_against_their_candidate(self):
         evaluations = {
             "S1": self._complete_frame([1.0, 1.0, 1.0]),
             "S2": self._complete_frame([2.0, 2.0, 2.0]),
         }
         result = select_candidate(
-            "sarima", 6, self.required, evaluations, fallbacks={"S2": 3}
+            "sarima", 6, self.required, evaluations, fallbacks={"S2": (3, 7)}
         )
-        counts = {row.candidate_id: row.n_fallback for row in result.trace}
-        self.assertEqual(counts, {"S1": 0, "S2": 3})
-        # The count is evidence, never a scoring input: S2 still loses on MSE.
+        recorded = {row.candidate_id: row for row in result.trace}
+        self.assertEqual(recorded["S1"].fallback_folds, ())
+        self.assertEqual(recorded["S1"].n_fallback, 0)
+        self.assertEqual(recorded["S2"].fallback_folds, (3, 7))
+        self.assertEqual(recorded["S2"].n_fallback, 2)
+        # The label is evidence, never a scoring input: S2 still loses on MSE.
         self.assertEqual(result.selected_candidate_id, "S1")
 
-    def test_a_fallback_count_for_an_unevaluated_candidate_is_refused(self):
+    def test_fallback_folds_for_an_unevaluated_candidate_are_refused(self):
         evaluations = {"S1": self._complete_frame([1.0, 1.0, 1.0])}
         with self.assertRaisesRegex(ValueError, "were not evaluated"):
-            select_candidate("sarima", 6, self.required, evaluations, fallbacks={"S9": 1})
+            select_candidate("sarima", 6, self.required, evaluations, fallbacks={"S9": (1,)})
 
-    def test_a_negative_fallback_count_is_refused(self):
+    def test_a_repeated_fallback_fold_is_refused(self):
         evaluations = {"S1": self._complete_frame([1.0, 1.0, 1.0])}
-        with self.assertRaisesRegex(ValueError, "non-negative integer"):
-            select_candidate("sarima", 6, self.required, evaluations, fallbacks={"S1": -1})
+        with self.assertRaisesRegex(ValueError, "repeat a fold id"):
+            select_candidate("sarima", 6, self.required, evaluations, fallbacks={"S1": (2, 2)})
 
     def test_empty_required_raises(self):
         with self.assertRaisesRegex(ValueError, "required validation mask is empty"):

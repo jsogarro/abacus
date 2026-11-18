@@ -60,7 +60,7 @@ from ..timing import FoldWindow
 __all__ = (
     "DEFAULT_ORDER", "DEFAULT_SEASONAL_ORDER", "SARIMABenchmark",
     "AICC_METHOD_LADDER", "AICC_METHOD_MAXITER", "AicSearchAttempt",
-    "iter_aicc_candidate_orders", "select_order_by_aicc",
+    "iter_aicc_candidate_orders", "select_order_by_aicc", "fit_with_ladder",
 )
 
 #: The "airline model" starting point for monthly NSA price data. Not a
@@ -302,12 +302,12 @@ def select_order_by_aicc(
     cpi_level: pd.Series[float],
     cpi_known_at: pd.Series[pd.Timestamp],
     *,
+    fallback_order: tuple[int, int, int],
+    fallback_seasonal_order: tuple[int, int, int, int],
     seed: int = 0,
     candidate_orders: tuple[tuple[tuple[int, int, int], tuple[int, int, int, int]], ...] | None = None,
     method_ladder: tuple[str, ...] = AICC_METHOD_LADDER,
     method_maxiter: dict[str, int] = AICC_METHOD_MAXITER,
-    fallback_order: tuple[int, int, int] = DEFAULT_ORDER,
-    fallback_seasonal_order: tuple[int, int, int, int] = DEFAULT_SEASONAL_ORDER,
 ) -> tuple["SARIMABenchmark", tuple[int, int, int], tuple[int, int, int, int], float, tuple[AicSearchAttempt, ...]]:
     """Section C.5's S4: per-fold, training-only AICc search over the 72-order grid.
 
@@ -317,11 +317,17 @@ def select_order_by_aicc(
     retried further. Among orders that fit, the lowest AICc wins; an exact AICc tie keeps
     whichever order :func:`iter_aicc_candidate_orders` yields first (a fixed lexicographic
     tie-break, not a tie computed from the candidates actually seen). If every one of the 72
-    orders fails under every method, falls back to ``fallback_order`` (the S1 airline model by
-    default) and labels the substitution in the returned attempt log; a failure of the fallback
-    itself still raises, since an inability to produce any required benchmark forecast is
-    escalated, not silently scored. Returns the winning fit, its order, seasonal order, AICc,
-    and the complete attempt log (one entry per ``(order, seasonal_order, method)`` tried).
+    orders fails under every method, falls back to ``fallback_order`` and labels the
+    substitution in the returned attempt log; a failure of the fallback itself still raises,
+    since an inability to produce any required benchmark forecast is escalated, not silently
+    scored. Returns the winning fit, its order, seasonal order, AICc, and the complete attempt
+    log (one entry per ``(order, seasonal_order, method)`` tried).
+
+    ``fallback_order`` and ``fallback_seasonal_order`` are **required and have no default**.
+    C.5 registers the fallback as the S1 airline rule, and ``tuning.registry`` is the one place
+    that says which rule that is (``SARIMA_FALLBACK_RULE``). A local default here is how this
+    function came to substitute S2's order while its own log said "airline" (review of #222);
+    the caller now has to name the registered rule, so the two cannot disagree again.
     """
     orders = candidate_orders if candidate_orders is not None else iter_aicc_candidate_orders()
     attempts: list[AicSearchAttempt] = []
@@ -354,3 +360,53 @@ def select_order_by_aicc(
         return fallback, fallback_order, fallback_seasonal_order, float(fallback.model.aicc), tuple(attempts)
     aicc, order, seasonal_order, benchmark = best
     return benchmark, order, seasonal_order, aicc, tuple(attempts)
+
+
+def fit_with_ladder(
+    fold: FoldWindow,
+    horizon: int,
+    cpi_level: pd.Series[float],
+    cpi_known_at: pd.Series[pd.Timestamp],
+    *,
+    order: tuple[int, int, int],
+    seasonal_order: tuple[int, int, int, int],
+    fallback_order: tuple[int, int, int],
+    fallback_seasonal_order: tuple[int, int, int, int],
+    seed: int = 0,
+    method_ladder: tuple[str, ...] = AICC_METHOD_LADDER,
+    method_maxiter: dict[str, int] = AICC_METHOD_MAXITER,
+) -> tuple["SARIMABenchmark", bool, tuple[AicSearchAttempt, ...]]:
+    """C.5's fixed numerical policy for **one** requested order, at any stage.
+
+    Try ``method_ladder`` in order and keep the first method that fits stably. If every method
+    fails, fit ``fallback_order`` -- the registered airline rule the caller names -- and return
+    ``True`` so the substitution is labelled. A failure of the fallback raises: an inability to
+    produce a required benchmark forecast is escalated, not silently scored.
+
+    The policy is a function rather than a stage: C.5 calls it "fixed numerical policy, not a
+    tuning axis", so the validation folds and the test folds run the same ladder and the same
+    labelled fallback. `select_order_by_aicc` applies it per order while searching S4's grid;
+    this applies it to one order the caller has already chosen.
+    """
+    attempts: list[AicSearchAttempt] = []
+    for method in method_ladder:
+        try:
+            benchmark = SARIMABenchmark.fit(
+                fold, horizon, cpi_level, cpi_known_at, seed=seed,
+                order=order, seasonal_order=seasonal_order, method=method,
+                maxiter=method_maxiter.get(method),
+            )
+        except (ContractViolation, ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+            attempts.append(AicSearchAttempt(order, seasonal_order, method, False, str(exc)))
+            continue
+        attempts.append(AicSearchAttempt(order, seasonal_order, method, True, ""))
+        return benchmark, False, tuple(attempts)
+    fallback = SARIMABenchmark.fit(
+        fold, horizon, cpi_level, cpi_known_at, seed=seed,
+        order=fallback_order, seasonal_order=fallback_seasonal_order,
+    )
+    attempts.append(AicSearchAttempt(
+        fallback_order, fallback_seasonal_order, "fallback", True,
+        "airline fallback: every method in the ladder failed for the requested order",
+    ))
+    return fallback, True, tuple(attempts)

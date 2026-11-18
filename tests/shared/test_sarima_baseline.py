@@ -344,7 +344,8 @@ class AiccOrderSearchTests(unittest.TestCase):
         benchmark, order, seasonal_order, aicc, attempts = select_order_by_aicc(
             self.fold, HORIZON, self.cpi_level, self.cpi_known_at, seed=0,
             candidate_orders=candidates, method_ladder=("lbfgs",),
-        )
+                    fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
+)
         direct_aiccs = {}
         for candidate_order, candidate_seasonal in candidates:
             fit = SARIMABenchmark.fit(
@@ -376,7 +377,8 @@ class AiccOrderSearchTests(unittest.TestCase):
                 self.fold, HORIZON, self.cpi_level, self.cpi_known_at, seed=0,
                 candidate_orders=(((1, 1, 0), (0, 0, 0, 0)),),
                 method_ladder=("lbfgs", "nm", "powell"),
-            )
+                            fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
+)
         self.assertEqual(calls, ["lbfgs", "nm"])
         self.assertEqual([a.method for a in attempts], ["lbfgs", "nm"])
         self.assertFalse(attempts[0].converged)
@@ -394,7 +396,8 @@ class AiccOrderSearchTests(unittest.TestCase):
                     self.fold, HORIZON, self.cpi_level, self.cpi_known_at, seed=0,
                     candidate_orders=(((1, 1, 0), (0, 0, 0, 0)),),
                     method_ladder=("lbfgs",),
-                )
+                                    fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
+)
 
     def test_fallback_order_is_used_when_every_searched_order_fails(self) -> None:
         real_fit = SARIMABenchmark.fit.__func__
@@ -445,7 +448,8 @@ class AiccMethodMaxiterTests(unittest.TestCase):
                 fold, HORIZON, cpi_level, cpi_known_at, seed=0,
                 candidate_orders=(((1, 1, 0), (0, 0, 0, 0)),),
                 method_ladder=AICC_METHOD_LADDER,
-            )
+                            fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
+)
         self.assertEqual(seen, AICC_METHOD_MAXITER)
 
 

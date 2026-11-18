@@ -39,14 +39,16 @@ class SelectionTraceFrameTests(unittest.TestCase):
         self.assertEqual(frame.loc["S3", "reason"], "scored 7/10 required rows")
         self.assertEqual(frame.loc["S3", "n_scored"], 7)
 
-    def test_the_fallback_count_reaches_the_frame(self):
-        """Amendment 4 registers the airline substitution as labelled, so it is a column."""
+    def test_the_fallback_folds_reach_the_frame(self):
+        """Amendment 4 registers the airline substitution as labelled, so the ids are a column."""
         frame = selection_trace_frame({("sarima", 6): result(rows=(
             CandidateTraceRow("S1", True, "", 10, 10, 0.30),
-            CandidateTraceRow("S2", True, "", 10, 10, 0.25, n_fallback=4),
+            CandidateTraceRow("S2", True, "", 10, 10, 0.25, fallback_folds=(4, 9)),
         ))}).set_index("candidate_id")
         self.assertEqual(int(frame.loc["S1", "n_fallback"]), 0)
-        self.assertEqual(int(frame.loc["S2", "n_fallback"]), 4)
+        self.assertEqual(frame.loc["S1", "fallback_folds"], "")
+        self.assertEqual(int(frame.loc["S2", "n_fallback"]), 2)
+        self.assertEqual(frame.loc["S2", "fallback_folds"], "4;9")
 
     def test_two_selected_rows_are_refused(self):
         """`chosen != 1`: a trace naming the winner twice is not a selection."""

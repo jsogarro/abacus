@@ -74,6 +74,10 @@ from abacus_core.tuning.registry import (
 )
 
 HORIZON = 1
+#: C.5's registered airline fallback is S1's order, and it now has to be named at every
+#: call: a local default here is how the two S4 implementations came to disagree.
+TEST_ORDER: tuple[int, int, int] = (0, 1, 1)
+TEST_SEASONAL_ORDER: tuple[int, int, int, int] = (0, 1, 1, 12)
 N_MONTHS = 96
 RELEASE_LAG_DAYS = 45
 AIRLINE = ((0, 1, 1), (0, 1, 1, 12))
@@ -410,7 +414,9 @@ class SarimaS4CrossImplementationTests(BenchmarkTestCase):
             self.fold, HORIZON, self.level, self.known_at, rule_id="S4", space=SMALL_SPACE
         )
         _, order, seasonal_order, _, _ = select_order_by_aicc(
-            self.fold, HORIZON, self.level, self.known_at, seed=0, candidate_orders=SMALL_SPACE.orders(),
+            self.fold, HORIZON, self.level, self.known_at, seed=0,
+            candidate_orders=SMALL_SPACE.orders(),
+            fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
         )
         self.assertEqual((selection.order, selection.seasonal_order), (order, seasonal_order))
 

@@ -464,6 +464,11 @@ def _run_validation_command(inputs_path: str, device: str, output_path: str) -> 
             for selection in run.selections
         ],
     }
+    # The seal covers the whole document, so an edit to any field -- the device above all
+    # -- is caught by `build_freeze` rather than trusted.
+    from .freeze_build import SELECTION_SEAL_FIELD, selection_seal
+
+    document[SELECTION_SEAL_FIELD] = selection_seal(document)
     Path(output_path).write_text(
         json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )

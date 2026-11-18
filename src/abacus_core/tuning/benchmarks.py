@@ -375,8 +375,16 @@ def _training_log_levels(
 
 
 def _aicc(fitted: SarimaFit) -> float:
-    """Finite AICc from an accepted fit; an undefined or non-finite value is a failure."""
-    parameters = int(np.asarray(fitted.params).size)
+    """Finite AICc from an accepted fit; an undefined or non-finite value is a failure.
+
+    ``k`` counts the innovation variance as well as the regression parameters, which is
+    the standard convention and the one ``statsmodels``' ``model.aicc`` uses in
+    :func:`~abacus_core.benchmarks.sarima_baseline.select_order_by_aicc`.  S4 has two call
+    sites -- the tuning adapter's grid and the baseline's -- and D-090 requires one answer
+    to one question, so both must count ``k`` the same way; the earlier ``params.size``
+    here undercounted by one and could break a near-tie the other way.
+    """
+    parameters = int(np.asarray(fitted.params).size) + 1
     nobs = int(fitted.nobs)
     denominator = nobs - parameters - 1
     if denominator <= 0:

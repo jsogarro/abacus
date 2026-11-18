@@ -1126,9 +1126,11 @@ class JointExecutionCellsTest(unittest.TestCase):
         from abacus_core.model.run_specs import enumerate_runs
 
         matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
-        seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)[0]
-        self.assertEqual((seen.fit_writes, seen.panel_writes, seen.commit_calls), ([], [], []))
-        self.assertGreater(seen.delivered, 0)
+        with self.assertRaisesRegex(ValueError, "needs an output root"):
+            self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)
+        self.assertEqual((seen := self.seen).fit_writes, [])
+        self.assertEqual(seen.panel_writes, [])
+        self.assertEqual(seen.commit_calls, [])
 
     def test_the_device_comes_from_the_environment_and_a_bad_one_raises_before_any_fit(self):
         from unittest import mock
@@ -1136,7 +1138,19 @@ class JointExecutionCellsTest(unittest.TestCase):
         from abacus_core.model.run_specs import enumerate_runs
 
         matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
-        self.assertEqual(self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)[0].device, "cpu")
+        # DU-008 and Amendment 4: the registered path is CUDA, so that is the default.
+        with mock.patch("torch.cuda.is_available", return_value=False), \
+                self.assertRaisesRegex(RuntimeError, "CUDA is not available"):
+            self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)
+        with mock.patch("torch.cuda.is_available", return_value=True):
+            self.assertEqual(
+                self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)[0].device, "cuda"
+            )
+        with mock.patch("torch.cuda.is_available", return_value=True):
+            self.assertEqual(
+                self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_DEVICE": "cpu"}, matrix)[0].device,
+                "cpu",
+            )
         with self.assertRaisesRegex(ValueError, "device"):
             self.drive({"ABACUS_6A_FULL": "1", **FROZEN, "ABACUS_6A_DEVICE": "tpu"}, matrix)
         self.assertEqual(self.seen.frames, [])                                   # no frame was built first

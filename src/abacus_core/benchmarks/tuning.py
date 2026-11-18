@@ -143,10 +143,15 @@ class CandidateTraceRow:
     n_required: int
     n_scored: int
     pooled_mse: float
-    #: How many of this candidate's fitted folds took the labelled airline fallback.
-    #: Amendment 4 registers the substitution as recorded, so a candidate whose whole
-    #: ladder collapsed must not be indistinguishable from one that fitted as declared.
-    n_fallback: int = 0
+    #: The folds whose fit took C.5's labelled airline substitution at **this** horizon.
+    #: Amendment 4 registers the substitution as labelled, so the fold ids travel with the
+    #: trace: a count alone tells a reader the model changed but not where, which is not
+    #: enough to audit or to exclude those origins.
+    fallback_folds: tuple[int, ...] = ()
+
+    @property
+    def n_fallback(self) -> int:
+        return len(self.fallback_folds)
 
 
 @dataclass(frozen=True)
@@ -179,7 +184,7 @@ def select_candidate(
     h: int,
     required: set[tuple[int, int, pd.Timestamp]],
     evaluations: Mapping[str, pd.DataFrame],
-    fallbacks: Mapping[str, int] | None = None,
+    fallbacks: Mapping[str, Sequence[int]] | None = None,
 ) -> SelectionResult:
     """Pick the candidate with minimum pooled MSE on the fixed validation mask ``required``.
 
@@ -192,27 +197,34 @@ def select_candidate(
     not registry order, which would put ``X2`` before ``X10``. Raises if no candidate is
     eligible, rather than silently reporting a partial winner.
 
-    ``fallbacks`` maps a candidate id to the number of its folds that took the C.5 airline
-    substitution. It is recorded, never used to score: a fallback changes which model produced
-    a forecast, not which candidate is on trial, and dropping the count is what made an S2
-    winner indistinguishable from one fitted under S2's own order.
+    ``fallbacks`` maps a candidate id to the fold ids whose fit took the C.5 airline
+    substitution **at this horizon**. It is recorded, never used to score: a fallback changes
+    which model produced a forecast, not which candidate is on trial, and dropping it is what
+    made an S2 winner indistinguishable from one fitted under S2's own order. A caller that
+    passes a whole-ladder count instead of this horizon's ids would label every horizon with
+    the same number, so the ids are required rather than a count.
     """
     if not required:
         raise ValueError(f"{family} h={h}: required validation mask is empty")
     if not evaluations:
         raise ValueError(f"{family} h={h}: no candidates were evaluated")
-    counts = dict(fallbacks or {})
-    unknown = sorted(set(counts) - set(evaluations))
+    substituted: dict[str, tuple[int, ...]] = {}
+    for candidate_id, folds in (fallbacks or {}).items():
+        resolved = tuple(folds)
+        if any(type(fold_id) is not int for fold_id in resolved):
+            raise ValueError(
+                f"{family} h={h}: fallback folds for {candidate_id!r} must be fold ids"
+            )
+        if len(set(resolved)) != len(resolved):
+            raise ValueError(
+                f"{family} h={h}: fallback folds for {candidate_id!r} repeat a fold id"
+            )
+        substituted[candidate_id] = resolved
+    unknown = sorted(set(substituted) - set(evaluations))
     if unknown:
         raise ValueError(
-            f"{family} h={h}: fallback counts name candidates that were not evaluated: {unknown}"
+            f"{family} h={h}: fallback folds name candidates that were not evaluated: {unknown}"
         )
-    for candidate_id, count in counts.items():
-        if type(count) is not int or count < 0:
-            raise ValueError(
-                f"{family} h={h}: fallback count for {candidate_id!r} must be a "
-                f"non-negative integer; got {count!r}"
-            )
 
     trace: list[CandidateTraceRow] = []
     for candidate_id in sorted(evaluations):
@@ -224,7 +236,7 @@ def select_candidate(
         trace.append(CandidateTraceRow(
             candidate_id=candidate_id, eligible=eligible, reason=reason,
             n_required=len(required), n_scored=n_scored, pooled_mse=pooled_mse,
-            n_fallback=counts.get(candidate_id, 0),
+            fallback_folds=substituted.get(candidate_id, ()),
         ))
 
     eligible_rows = [row for row in trace if row.eligible]
@@ -242,7 +254,7 @@ def select_candidate(
 
 TRACE_COLUMNS: tuple[str, ...] = (
     "family", "h", "candidate_id", "eligible", "reason",
-    "n_required", "n_scored", "n_fallback", "pooled_mse", "selected",
+    "n_required", "n_scored", "n_fallback", "fallback_folds", "pooled_mse", "selected",
 )
 
 
@@ -289,6 +301,7 @@ def selection_trace_frame(results: Mapping[tuple[str, int], SelectionResult]) ->
                 "n_required": row.n_required,
                 "n_scored": row.n_scored,
                 "n_fallback": row.n_fallback,
+                "fallback_folds": ";".join(str(fold_id) for fold_id in row.fallback_folds),
                 "pooled_mse": row.pooled_mse,
                 "selected": selected,
             })

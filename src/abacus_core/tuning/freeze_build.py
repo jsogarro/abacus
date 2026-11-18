@@ -77,7 +77,14 @@ from .registry import (
 )
 from .selection import Evaluation, select_min_mse
 
-__all__: tuple[str, ...] = ("FreezeBuildError", "build_freeze")
+__all__: tuple[str, ...] = (
+    "FreezeBuildError", "SELECTION_SEAL_FIELD", "build_freeze", "selection_seal",
+)
+
+#: The field ``run-validation`` writes and ``build_freeze`` verifies.  Without it the
+#: selection document is only as trustworthy as whoever last opened it: the device is the
+#: one field DU-008 depends on, and a single word there authorises the out-of-sample run.
+SELECTION_SEAL_FIELD: Final = "selection_digest"
 
 #: The approved MASE reference, as ``synthetic_test_freeze`` records it.  The
 #: denominators themselves are the notebook's; only their definition is here.
@@ -100,6 +107,19 @@ def _digest(payload: object) -> str:
     except (TypeError, ValueError) as error:
         raise FreezeBuildError(f"a digest input is not finite JSON: {error}") from error
     return hashlib.sha256(encoded).hexdigest()
+
+
+def selection_seal(document: Mapping[str, object]) -> str:
+    """SHA-256 over a selection document's own content, excluding the seal itself.
+
+    ``run-validation`` writes it and ``build_freeze`` recomputes it.  It is a tamper seal,
+    not a signature: it stops a hand-edited selection -- a device flipped to ``cuda``, a
+    losing loss lowered, a winner rewritten -- from becoming a freeze.  Anyone who edits
+    the file *and* recomputes the seal defeats it, exactly as with ``freeze_digest``; the
+    difference is that the edit is no longer a one-character change.
+    """
+    payload = {key: value for key, value in document.items() if key != SELECTION_SEAL_FIELD}
+    return _digest(payload)
 
 
 def _selection_cells(document: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
@@ -263,6 +283,18 @@ def build_freeze(
     if device not in ("cpu", "cuda"):
         raise FreezeBuildError(
             "the selection records no device; a freeze must say what produced it"
+        )
+    seal = selection.get(SELECTION_SEAL_FIELD)
+    if not isinstance(seal, str) or not seal.strip():
+        raise FreezeBuildError(
+            "the selection carries no seal; run-validation writes one, and a freeze "
+            "cannot tell an edited selection from a recorded one without it"
+        )
+    if seal != selection_seal(selection):
+        raise FreezeBuildError(
+            "the selection was altered after run-validation wrote it: its recorded seal "
+            f"{seal!r} does not match its content. Re-run the selection rather than "
+            "editing the file"
         )
     if device != "cuda" and not allow_unregistered_device:
         # DU-008 / Amendment 4: the registered validation run is CUDA-only, and
