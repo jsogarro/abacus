@@ -23,7 +23,7 @@ CELL_ID = "03d17010"
 
 
 def cell_source() -> str:
-    cells = json.loads(NOTEBOOK.read_text())["cells"]
+    cells = json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
     return "".join(next(c["source"] for c in cells if c.get("id") == CELL_ID))
 
 
