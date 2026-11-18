@@ -710,6 +710,26 @@ class GraphRecord:
         )
         object.__setattr__(self, "record_digest", _digest(self.to_dict()))
 
+    # ``p_raw`` and ``q_bh`` are ``MappingProxyType`` so the record cannot be mutated
+    # in place.  A proxy is not picklable, and ``graph_parallel`` pickles every worker's
+    # result back to the parent, so the two mappings travel as plain dicts and are
+    # re-wrapped on arrival.  Without this the bundle build raises ``TypeError: cannot
+    # pickle 'mappingproxy' object`` on any machine with more than one worker, which is
+    # the default (CPUs - 1).
+    def __getstate__(self) -> dict[str, object]:
+        state: dict[str, object] = {}
+        for name in self.__slots__:
+            value = getattr(self, name)
+            state[name] = dict(value) if name in ("p_raw", "q_bh") else value
+        return state
+
+    def __setstate__(self, state: dict[str, object]) -> None:
+        for name in self.__slots__:
+            value = state[name]
+            if name in ("p_raw", "q_bh"):
+                value = MappingProxyType(cast("dict[tuple[str, str], float]", value))
+            object.__setattr__(self, name, value)
+
     def excluded_pairs(self, reason: PairExclusion) -> tuple[tuple[str, str], ...]:
         """The ordered pairs excluded for ``reason``, in table order."""
         return tuple((pair.cause, pair.effect) for pair in self.excluded if pair.reason == reason)
