@@ -1583,7 +1583,13 @@ cited at `912797b`, which merged #202 on 2026-11-17, and DU-009 at `1101781`,
 which merged #217 on 2026-11-16. DU-010 is recorded in pull request #218, with
 this amendment. DU-009's correction of 2026-11-17, which gives the SARIMA
 ladder and fallback to every rule, is carried identically by pull requests
-#218 and #222.
+#218 and #222. Three commits cited below are branch commits and cannot be
+reached from main. `a2b47d9` is on the branch of pull request #213, and the
+registry file it fixed is byte-identical on main in #213's squash commit
+`c5975a1`. `791baa2` is on the branch of pull request #202, and its effect is
+on main in #202's squash commit `912797b`, where none of the four notebooks is
+tracked. `5a22194` is on the branch of pull request #222, which is open and
+has no commit on main.
 
 1. **PR-11.1 and A-10: the tuned settings and the search.** A-10 and PR-11.1
    name λ and hidden width. PR-3.13 has each phase's owner record the
@@ -1793,16 +1799,20 @@ ladder and fallback to every rule, is carried identically by pull requests
    "as the horizon-average level-representation change, `(rep[t+h] − rep[t])/h`
    per auxiliary node, with endpoint, node-presence, publication and DU-001
    proxy masks applied; CPI components are not auxiliary targets".
-   `src/abacus_core/model/aux_labels.py` implements it: for a non-CPI auxiliary
-   node j "the target is the horizon-average change in the adopted level
-   representation", `y^(h)_(j,t) = (r^j_(t+h) - r^j_t) / h`, where r is log for
+   `src/abacus_core/model/aux_labels.py` implements it, quoted here from the
+   file at `c5975a1`: for a non-CPI auxiliary node j
+   "the target is the horizon-average change in"
+   the adopted level representation (lines 5 and 6),
+   `y^(h)_(j,t) = (r^j_(t+h) - r^j_t) / h`, where r is log for
    the log-class series, raw for the rate and index classes, and the registered
    arcsinh rule where it applies. It is never the stationary or FFD value at
    t + h. CPI keeps its frozen target (A-1). A label enters the loss only when
    the node is present at the origin and each endpoint is admitted on its own
-   terms: "origin_ok = origin published by the cutoff | origin is a verified
-   proxy" and "endpoint_ok = endpoint published by the cutoff | endpoint is a
-   verified proxy", the proxy being DU-001's. The divisor in PR-12.2 is
+   terms, in the file's lines 51 and 52, with its alignment spaces kept,
+   `origin_ok   = origin published by the cutoff   | origin is a verified proxy`
+   and
+   `endpoint_ok = endpoint published by the cutoff | endpoint is a verified proxy`,
+   the proxy being DU-001's. The divisor in PR-12.2 is
    n_aux = K − 1, K being the number of targets, and stays fixed when a node is
    masked. PR-12.3's standardisation is unchanged. The row is new, closes §12,
    and cites DU-007 as the decision that resolves D-063.
