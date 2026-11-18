@@ -2842,6 +2842,11 @@ either is missing or when determinism is set to `warn_only`.
   that the model and head parameters are on the GPU, synchronises before it
   stops the clock and raises `RuntimeError` unless the peak allocation
   (`max_memory_allocated`) is positive (D-080).
+- `batches_for_shared_inputs(specs) -> tuple[tuple[RunSpec, ...], ...]`: splits
+  specs that cannot share one `run_matrix` inputs object. A group is one
+  `(df_floor, short_lag_count, volatility_window)`, in the original order.
+  Two cases at one horizon that freeze different floors or AR heads come back
+  as separate batches; one shared floor and head stays one batch.
 - `run_matrix(specs, inputs_for, *, on_result=None, workers=1, device="cpu",
   freeze_digest=None, group_timeout=GROUP_TIMEOUT_SECONDS) ->
   tuple[FitResult, ...]`: fits every spec in order, calling
@@ -4077,9 +4082,14 @@ here tries to make that monotonic.
   `filter_family(table, floor)`, `select_family(table, inputs, definitions,
   *, floor)`, `build_graph(inputs, definitions, *, floor, ref_cache=None)`,
   `build_graphs_for_floors(inputs, definitions, *, floors=DF_FLOORS,
-  ref_cache=None)` and `verify_floor_equivalence(...)`: build the cache at the
-  permissive floor, filter to a higher floor, recompute BH, and prove a
-  filtered cache reproduces a fresh build.
+  ref_cache=None)`, `fixedb_keys_for(inputs, definitions, *, floor=None)`,
+  `same_edges(left, right)` and `verify_floor_equivalence(...)`: build the
+  cache at the permissive floor, filter to a higher floor, recompute BH, and
+  prove a filtered cache reproduces a fresh build. `fixedb_keys_for` returns
+  the `(n, L)` keys that floor reads, because a read-only cache discovered at
+  floor 30 does not hold the smaller samples floor 15 tests.
+  `same_edges` compares the directed edges as a set: the notebook sorts
+  `FINAL_EDGES` and `select_family` keeps edge-set order.
 - `graph_readiness(inputs=None) -> Readiness` and
   `require_canonical_inputs(inputs)`: refuse with `GraphReadinessError` until
   the canonical inputs exist, rather than returning a stand-in graph.
@@ -4263,6 +4273,11 @@ freeze checks.
   verified it) and a bundle whose `label_bound` is not the approved
   `VALIDATION_LABEL_BOUND`, since that bound is what keeps a validation label
   from reaching past 2009-12.
+- `class BundleDigests(candidate_digest, raw_digest, final_digest, record_digest, fallback)`:
+  the four digests and the fallback flag one `(horizon, fold, floor)` graph carries.
+- `class BundleManifest(schema, code_commit, code_digest, fold_set_digest, content_digest, files, counts, generated_at_utc, environment=None)`:
+  what identifies a bundle. `load_bundle` rebuilds it only after every payload file's
+  SHA-256 matches `files` and those pairs match `content_digest`.
 - `fold_graph_from_record(record, nodes) -> FoldGraph`: the only bridge from a
   `GraphRecord` to the engine's graph. It fills `record_digest`, so the graph names
   the record it came from and `write_bundle` can refuse a graph that names another.
@@ -4299,6 +4314,7 @@ mutation-tested: skipping it fails three manifest-authority cases.
 Turns a recorded selection into the `FreezeRecord` PR-3.12's out-of-sample run needs,
 and refuses one it cannot stand behind (D-P2.1).
 
+- `class FreezeBuildError(ValueError)`: a selection that cannot honestly become a freeze.
 - `build_freeze(bundle, selection, expected, *, freeze_id, mase_reference, benchmarks=())`:
   reads the
   selection `run-validation` wrote, rebuilds each cell's `SelectedConfig` from the
@@ -4306,7 +4322,12 @@ and refuses one it cannot stand behind (D-P2.1).
   rather than restating them. The winner must equal `select_min_mse` over the recorded
   trace, and the finished record is passed through `check_freeze` before it is
   returned, so a record this function hands back has already passed the gate
-  `check-freeze` applies.
+  `check-freeze` applies. An ineligible trace row stays in the selection document
+  and is left out of the frozen evaluations, the candidate ids, `results_digest`
+  and `evidence_digest`. Search marks every head-screen row ineligible, and every
+  incomplete pipeline row too (`eligible` is `complete`). Leaving them out does
+  not change the winner: they were never in the argmin. The selection file is
+  the record that they were evaluated and failed.
 - It refuses a smoke freeze id, a selection with no device, a selection produced on a
   different bundle, a cell whose head or neural row is not approved, a winner that is
   not the minimum eligible pooled MSE, and an expectation that carries no data
@@ -4317,7 +4338,7 @@ and refuses one it cannot stand behind (D-P2.1).
 folds, the seeds, the floor, the fallback rule and the winner, but it cannot recompute
 `results_digest`, `evidence_digest` or `MaseReference.digest`: the staged search keeps
 no fit artefacts and the MASE denominators live in the notebook. They are defined as
-digests of the record's own content — `evidence_digest` over the cell's trace,
+digests of the record's own content — `evidence_digest` over the frozen cell's eligible evaluations,
 `results_digest` over the bundle's `content_digest` plus the cell's
 `(candidate_id, loss, complete)` rows, and `MaseReference.digest` over the reference
 definition applied to the cell's fold set. They are a content seal, not an independent

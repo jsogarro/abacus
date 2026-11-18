@@ -98,6 +98,8 @@ __all__: tuple[str, ...] = (
     "select_family",
     "build_graph",
     "build_graphs_for_floors",
+    "fixedb_keys_for",
+    "same_edges",
     "verify_floor_equivalence",
     "graph_readiness",
     "require_canonical_inputs",
@@ -986,6 +988,45 @@ def build_graphs_for_floors(
     """The production path: test once at the permissive floor, filter for each floor."""
     cache = build_raw_pairs(inputs, definitions, ref_cache=ref_cache)
     return tuple(select_family(cache.table, inputs, definitions, floor=floor) for floor in floors)
+
+
+def fixedb_keys_for(
+    inputs: PairFamilyInputs,
+    definitions: GraphDefinitions,
+    *,
+    floor: int | None = None,
+) -> frozenset[tuple[int, int]]:
+    """The ``(n, L)`` keys a build at ``floor`` reads from the fixed-b cache.
+
+    ``build_graphs_for_floors`` tests at the most permissive approved floor, which
+    admits smaller samples than the floor the notebook discovered its cache at.
+    A read-only cache raises on a miss, and its membership test is always true,
+    so those keys have to be known before the real build. This runs the family
+    against a recorder and returns the keys it asked for. ``floor`` defaults to
+    that permissive floor.
+    """
+    from ..model.graph_parallel import KeyRecorder
+
+    cache_floor = min(DF_FLOORS) if floor is None else floor
+    _require_floor(cache_floor)
+    recorder = KeyRecorder()
+    definitions.run_family(
+        inputs, cache_floor, cast(MutableMapping[tuple[int, int], object], recorder),
+    )
+    return frozenset(recorder.keys)
+
+
+def same_edges(left: Sequence[Sequence[str]], right: Sequence[Sequence[str]]) -> bool:
+    """True when both sequences name the same directed edges, in any order.
+
+    The notebook sorts ``FINAL_EDGES``. ``select_family`` keeps the edge-set
+    order. A Spearman fallback can list the same edges in a different order;
+    the graph is the same.
+    """
+    def ordered(edges: Sequence[Sequence[str]]) -> tuple[tuple[str, str], ...]:
+        return tuple(sorted((str(edge[0]), str(edge[1])) for edge in edges))
+
+    return ordered(left) == ordered(right)
 
 
 def verify_floor_equivalence(

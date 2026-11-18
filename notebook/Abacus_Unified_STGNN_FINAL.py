@@ -5884,11 +5884,13 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # 6a.PREGATE2-run: the canonical validation-input bundle (D-092); only when ABACUS_6A_BUNDLE names an output path.
 import os
 
-from abacus_core.model.graph_parallel import environment_record, parallel_map
+from abacus_core.model.graph_parallel import build_fixedb_refs, environment_record, parallel_map
 from abacus_core.model.run_specs import DF_FLOOR
 from abacus_core.model.walkforward import map_forked
 from abacus_core.tuning.bundle import fold_graph_from_record, load_bundle, write_bundle
-from abacus_core.tuning.graph import PairFamilyInputs, build_graphs_for_floors, load_graph_definitions
+from abacus_core.tuning.graph import (
+    PairFamilyInputs, build_graphs_for_floors, fixedb_keys_for, load_graph_definitions, same_edges,
+)
 from abacus_core.tuning.protocol import FIRST_TEST_FOLD_ID
 from abacus_core.tuning.providers import CanonicalInputs
 from abacus_core.tuning.registry import DF_FLOORS
@@ -5914,8 +5916,15 @@ if t6p_out:
         for h, fold_id in t6p_keys
     }
     t6p_clock = time.perf_counter()
+    # FIXEDB_REF was discovered at floor 30. The build tests at floor 15, which reads smaller
+    # samples, so those keys are discovered and added before the read-only cache is used.
+    t6p_found = parallel_map(
+        lambda key: fixedb_keys_for(t6p_pairs[key], t6p_definitions),
+        t6p_keys, GRAPH_WORKERS,
+    )
+    t6p_refs = build_fixedb_refs(set().union(*t6p_found), fixedb_reference, GRAPH_WORKERS, FIXEDB_REF)
     t6p_built = parallel_map(                                  # one worker per (horizon, fold): three floors share one raw-pair cache
-        lambda key: build_graphs_for_floors(t6p_pairs[key], t6p_definitions, ref_cache=FIXEDB_REF),
+        lambda key: build_graphs_for_floors(t6p_pairs[key], t6p_definitions, ref_cache=t6p_refs),
         t6p_keys, GRAPH_WORKERS,
     )
     t6p_records = tuple(record for group in t6p_built for record in group)
@@ -5929,8 +5938,10 @@ if t6p_out:
     for t6p_fold_id, t6p_h in sorted(FINAL_EDGES):
         if (t6p_h, t6p_fold_id) not in t6p_pairs:
             continue
-        t6p_notebook_edges = tuple(sorted(tuple(edge) for edge in FINAL_EDGES[(t6p_fold_id, t6p_h)][0].edges))
-        assert t6p_notebook_edges == t6p_by_key[(t6p_h, t6p_fold_id, DF_FLOOR)].final_edges, (t6p_h, t6p_fold_id)
+        assert same_edges(
+            FINAL_EDGES[(t6p_fold_id, t6p_h)][0].edges,
+            t6p_by_key[(t6p_h, t6p_fold_id, DF_FLOOR)].final_edges,
+        ), (t6p_h, t6p_fold_id)
     print("6a.PREGATE2 floor", DF_FLOOR, "parity against FINAL_EDGES holds on", len(t6p_pairs), "folds")
 
     t6p_needed = sorted({
@@ -5977,14 +5988,16 @@ import os
 import pickle
 import time
 
-from abacus_core.model.graph_parallel import fit_workers
+from abacus_core.model.graph_parallel import build_fixedb_refs, fit_workers, parallel_map
 from abacus_core.model.aux_labels import build_auxiliary_labels
 from abacus_core.model.run_specs import DF_FLOOR, VALIDATION_SEEDS, RunSpec
 from abacus_core.model.walkforward import (
-    build_joint_fold_inputs_from_histories, cuda_determinism, cuda_preflight, device_timing, ensemble, map_forked,
-    run_matrix,
+    batches_for_shared_inputs, build_joint_fold_inputs_from_histories, cuda_determinism, cuda_preflight,
+    device_timing, ensemble, map_forked, run_matrix,
 )
 from abacus_core.timing import VALIDATION_LABEL_BOUND
+from abacus_core.tuning.bundle import fold_graph_from_record
+from abacus_core.tuning.graph import PairFamilyInputs, build_graphs_for_floors, fixedb_keys_for, load_graph_definitions
 from abacus_core.tuning.oos import frozen_specs, load_authority, run_frozen_matrix
 
 T6A_CASES = ("cpi_only", "forecast_all")
@@ -6021,9 +6034,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         t6a_full_specs = tuple(sorted(t6a_approved))
     else:
         raise ValueError(f"ABACUS_6A_PERIOD must be 'test' or 'validation', not {T6A_PERIOD!r}")
-    if any(s.df_floor != DF_FLOOR for s in t6a_full_specs):          # EDGE_INDEX holds the floor-30 graphs only (D-087)
-        raise ValueError(f"6a.EXE has only the df floor {DF_FLOOR} graphs; another floor needs its graphs built first")
-    t6a_heads = {s.horizon: (s.short_lag_count, s.volatility_window) for s in t6a_full_specs}   # the frozen AR head
+
     t6a_freeze_digest = t6a_freeze.freeze_digest if T6A_PERIOD == "test" else None
     if T6A_ROOT is not None:                                # all of this fails now, not after the fits
         t6a_commit = T6A_COMMIT                                       # resolved, and the root claimed, in 6a-root
@@ -6051,6 +6062,36 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             "6a.EXE needs an output root: set ABACUS_6A_ROOT so the 6a-root cell claims it "
             "before any frame is built; a run that writes nothing is refused"
         )
+    if any(s.arm != "arm1" and s.df_floor != DF_FLOOR for s in t6a_full_specs):
+        raise ValueError("6a.EXE builds a floor other than 30 for arm1 only")
+    t6a_extra_floors = sorted({s.df_floor for s in t6a_full_specs if s.df_floor != DF_FLOOR})
+    t6a_graph_at = {}
+    if t6a_extra_floors:                                              # EDGE_INDEX holds floor 30; a frozen 15 or 20 is built for the folds being fit
+        t6a_definitions = load_graph_definitions()
+        t6a_pair_keys = sorted({(s.horizon, s.fold_id) for s in t6a_full_specs if s.df_floor != DF_FLOOR})
+        t6a_pairs = {
+            (h, fold_id): PairFamilyInputs(
+                changes=t312_d_by_fold[fold_id], standardized=t312_z_by_fold[fold_id],
+                fold=t312_folds[h][fold_id], horizon=h, nodes=tuple(t312_nodes),
+                overlap_pairs=tuple(t312_overlap), cpi_id=CPI_NODE,
+            )
+            for h, fold_id in t6a_pair_keys
+        }
+        t6a_found = parallel_map(
+            lambda key: fixedb_keys_for(t6a_pairs[key], t6a_definitions),
+            t6a_pair_keys, GRAPH_WORKERS,
+        )
+        t6a_refs = build_fixedb_refs(set().union(*t6a_found), fixedb_reference, GRAPH_WORKERS, FIXEDB_REF)
+        t6a_built = parallel_map(
+            lambda key: build_graphs_for_floors(t6a_pairs[key], t6a_definitions, ref_cache=t6a_refs),
+            t6a_pair_keys, GRAPH_WORKERS,
+        )
+        for t6a_group in t6a_built:
+            for t6a_record in t6a_group:
+                if t6a_record.floor in t6a_extra_floors:
+                    t6a_graph_at[(t6a_record.horizon, t6a_record.fold_id, t6a_record.floor)] = fold_graph_from_record(
+                        t6a_record, t312_nodes,
+                    )
     t6a_clock = {"start": time.perf_counter()}
     if not all(f.month_ends == tuple(month_ends) for h in HORIZONS for f in t312_folds[h]):   # one grid
         raise ValueError("every fold must share the one month grid")
@@ -6084,24 +6125,30 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     t6a_clock["frames"] = time.perf_counter()
     print("6a.EXE frames:", len(t6a_frames), "in", round(t6a_clock["frames"] - t6a_clock["start"]), "s", flush=True)
 
-    def t6a_inputs_for(key):
+    def t6a_inputs_for(key, floor, head):
         h, fold_id, arm = key
         fold = t312_folds[h][fold_id]
         scaler = fit_node_scaler(t6a_frames[fold.test_positions[0]], t312_nodes, fold.train_positions)   # D-022
         panels = {p: build_panel_tensor(t6a_frames[p], t312_nodes, t423_seasonal, scaler)
                   for p in (*fold.train_positions, *fold.test_positions)}
-        graph = EDGE_INDEX[EdgeKey(arm, h, fold_id, len(t312_nodes))]
+        if floor == DF_FLOOR:
+            graph = EDGE_INDEX[EdgeKey(arm, h, fold_id, len(t312_nodes))]
+        else:
+            graph = t6a_graph_at[(h, fold_id, floor)]
         return build_joint_fold_inputs_from_histories(
             fold, h, panels, cpi_pi_target_frames, t6a_target_nodes, graph.edge_index, graph.edge_type,
             cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG, arm=arm,
-            n_short_lags=t6a_heads[h][0], sd_window=t6a_heads[h][1], df_floor=DF_FLOOR,
+            n_short_lags=head[0], sd_window=head[1], df_floor=floor,
             auxiliary=t6a_aux_labels[(h, fold_id)],
         )
 
     if "ABACUS_6A_FOLD_DUMP" in os.environ:                          # one real fold for verification/6a-cpu-cuda-drift (DU-008)
         t6a_first = t6a_full_specs[0]
         Path(os.environ["ABACUS_6A_FOLD_DUMP"]).write_bytes(
-            pickle.dumps((t6a_first, t6a_inputs_for((t6a_first.horizon, t6a_first.fold_id, t6a_first.arm)))))
+            pickle.dumps((t6a_first, t6a_inputs_for(
+                (t6a_first.horizon, t6a_first.fold_id, t6a_first.arm),
+                t6a_first.df_floor, (t6a_first.short_lag_count, t6a_first.volatility_window),
+            ))))
     t6a_deterministic, t6a_threads = torch.are_deterministic_algorithms_enabled(), torch.get_num_threads()
     torch.use_deterministic_algorithms(True)
     torch.set_num_threads(1)
@@ -6118,12 +6165,23 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
 
     try:
         with cuda_determinism(T6A_DEVICE):                            # cuBLAS, TF32 and cuDNN settings, set before the workers start
-            if T6A_PERIOD == "test":
-                t6a_full = run_frozen_matrix(t6a_full_specs, t6a_inputs_for, t6a_freeze, t6a_expected,
-                                             on_result=t6a_progress, workers=T6A_WORKERS, device=T6A_DEVICE)
-            else:
-                t6a_full = run_matrix(t6a_full_specs, t6a_inputs_for, on_result=t6a_progress, workers=T6A_WORKERS,
-                                      device=T6A_DEVICE)
+            t6a_by_spec = {}
+            for t6a_batch in batches_for_shared_inputs(t6a_full_specs):
+                t6a_floor = t6a_batch[0].df_floor
+                t6a_head = (t6a_batch[0].short_lag_count, t6a_batch[0].volatility_window)
+
+                def t6a_batch_inputs(key, floor=t6a_floor, head=t6a_head):
+                    return t6a_inputs_for(key, floor, head)
+
+                if T6A_PERIOD == "test":
+                    t6a_piece = run_frozen_matrix(t6a_batch, t6a_batch_inputs, t6a_freeze, t6a_expected,
+                                                 on_result=t6a_progress, workers=T6A_WORKERS, device=T6A_DEVICE)
+                else:
+                    t6a_piece = run_matrix(t6a_batch, t6a_batch_inputs, on_result=t6a_progress, workers=T6A_WORKERS,
+                                          device=T6A_DEVICE)
+                for t6a_result in t6a_piece:
+                    t6a_by_spec[t6a_result.spec] = t6a_result
+            t6a_full = tuple(t6a_by_spec[t6a_spec] for t6a_spec in t6a_full_specs)
     finally:                                                          # a failed run must not leave the kernel pinned
         torch.use_deterministic_algorithms(t6a_deterministic)
         torch.set_num_threads(t6a_threads)

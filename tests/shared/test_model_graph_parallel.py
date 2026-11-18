@@ -665,7 +665,7 @@ class NotebookCellTests(unittest.TestCase):
     def test_the_6a_exe_cell_sizes_its_workers_by_ram_and_restores_its_pins_even_on_failure(self):   # #215 review
         cell = cell_source("# 6a.EXE-run")
         self.assertIn("T6A_WORKERS = fit_workers()", cell)
-        run = cell.index("run_matrix(t6a_full_specs")
+        run = cell.index("run_matrix(t6a_batch")
         self.assertLess(cell.index("try:", cell.index("torch.set_num_threads(1)")), run)
         restore = cell.index("torch.use_deterministic_algorithms(t6a_deterministic)")
         self.assertLess(cell.rindex("finally:", 0, restore), restore)

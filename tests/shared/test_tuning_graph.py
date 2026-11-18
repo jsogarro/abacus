@@ -41,6 +41,8 @@ from abacus_core.tuning.graph import (
     build_graph,
     build_graphs_for_floors,
     build_namespace,
+    fixedb_keys_for,
+    same_edges,
     build_raw_pairs,
     extract_definition_source,
     filter_family,
@@ -255,6 +257,27 @@ class EligibilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.definitions = load_graph_definitions()
+
+    def test_the_permissive_floor_reads_fixedb_keys_a_higher_floor_never_sees(self) -> None:
+        changes, standardized = sparse_panel()
+        inputs = PairFamilyInputs(
+            changes=changes, standardized=standardized, fold=synthetic_fold(60, 3),
+            horizon=3, nodes=("A", "B", "C"),
+        )
+        low = fixedb_keys_for(inputs, self.definitions, floor=15)
+        high = fixedb_keys_for(inputs, self.definitions, floor=30)
+        self.assertTrue(high <= low)
+        self.assertTrue(low - high)
+        refs = gp.FrozenRefs({key: np.zeros(1) for key in high})
+        with self.assertRaisesRegex(KeyError, r"fixed-b key"):
+            build_graphs_for_floors(inputs, self.definitions, ref_cache=refs)
+        covered = gp.build_fixedb_refs(low, lambda n, L: np.zeros(4), 1, refs)
+        records = build_graphs_for_floors(inputs, self.definitions, ref_cache=covered)
+        self.assertEqual([record.floor for record in records], [15, 20, 30])
+
+    def test_same_edges_ignores_order(self) -> None:
+        self.assertTrue(same_edges((("B", "A"), ("A", "B")), (("A", "B"), ("B", "A"))))
+        self.assertFalse(same_edges((("A", "B"),), (("B", "A"),)))
 
     def test_lowering_the_floor_admits_more_pairs(self) -> None:
         changes, standardized = sparse_panel()

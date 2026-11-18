@@ -638,9 +638,10 @@ class FreezeBuildTest(unittest.TestCase):
 
         One run carries the three trace shapes that used to break the reconstruction
         at once: an ineligible head-screen row whose loss beats the winner, an
-        incomplete candidate whose loss is null, and a forecast-all winner recorded by
-        its ``F`` id.  So the CLI's own writer, the id resolution, the eligibility rule
-        and the null loss are exercised together rather than one at a time.
+        incomplete pipeline row whose loss is null and which search marks ineligible,
+        and a forecast-all winner recorded by its ``F`` id.  So the CLI's own writer,
+        the id resolution, the eligibility rule and the null loss are exercised
+        together rather than one at a time.
         """
         forecast_all_winner = f"C-{BASELINE_HEAD_ID}-F13-G15"
         selections = []
@@ -679,7 +680,7 @@ class FreezeBuildTest(unittest.TestCase):
                                 stage="initial_profiles",
                                 loss=math.inf,
                                 complete=False,
-                                eligible=True,
+                                eligible=False,
                             ),
                             CandidateTrace(
                                 candidate_id=winner,
@@ -761,10 +762,11 @@ class FreezeBuildTest(unittest.TestCase):
             # The F id resolves to its base row, at the lambda the F row implies.
             self.assertEqual(forecast_all.selected.neural.candidate_id, "N7")
             self.assertEqual(forecast_all.selected.lambda_weight, 0.1)
-            # The head-screen row never competed, so it is not in the frozen union; the
-            # incomplete candidate is kept, because it did compete and failed.
+            # Both ineligible rows stay in the selection trace and out of the frozen
+            # union: the head screen never competes, and search marks an incomplete
+            # pipeline row ineligible too. Neither reaches the candidate ids or the digests.
             self.assertNotIn("H-A1", forecast_all.candidate_ids)
-            self.assertIn("I-N1", forecast_all.candidate_ids)
+            self.assertNotIn("I-N1", forecast_all.candidate_ids)
 
         # The written trace still carries both, so the evidence survives the round trip
         # even where the frozen union has no place for it.
@@ -776,6 +778,7 @@ class FreezeBuildTest(unittest.TestCase):
         self.assertFalse(rows["H-A1"]["eligible"])
         self.assertIsNone(rows["I-N1"]["loss"])
         self.assertFalse(rows["I-N1"]["complete"])
+        self.assertFalse(rows["I-N1"]["eligible"])
 
 
 if __name__ == "__main__":

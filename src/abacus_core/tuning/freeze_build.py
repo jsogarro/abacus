@@ -19,8 +19,13 @@ WHAT IS VERIFIED AND WHAT IS ONLY RECORDED
     exactly what it covers.  They are a content seal, not an independent
     attestation, and the freeze says so rather than implying more:
 
-    * ``evidence_digest`` -- the cell's ``SelectionTrace``: every candidate's loss
-      and completeness, which is the evidence the winner was chosen from.
+    * ``evidence_digest`` -- the cell's ``SelectionTrace``: every eligible
+      candidate's loss and completeness, which is the evidence the winner was
+      chosen from. An ineligible row stays in the selection document's trace
+      and is left out of this digest. Search marks every head-screen row
+      ineligible, and every incomplete pipeline row too (``eligible`` is
+      ``complete``). Neither can change the winner, the candidate ids, or
+      either digest.
     * ``results_digest`` -- the bundle's ``content_digest`` plus the cell's
       ``(candidate_id, loss, complete)`` rows: the results, tied to the exact
       inputs they were produced on.
@@ -172,8 +177,10 @@ def _evaluations(entry: Mapping[str, object]) -> tuple[Evaluation, ...]:
         else:
             loss_value = float(loss)
         if not eligible:
-            # The search excludes these from selection; reproducing its winner means
-            # excluding them here too.  They stay in the trace as evidence.
+            # Search marks a head-screen row, and an incomplete pipeline row,
+            # ineligible. Both stay in the selection document's trace. The
+            # evaluations below are what the winner, the candidate ids and both
+            # digests are built from, so an ineligible row is not part of them.
             continue
         evaluations.append(
             Evaluation(candidate_id=candidate_id, loss=loss_value, complete=complete)
