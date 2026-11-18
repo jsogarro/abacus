@@ -204,6 +204,13 @@ class FitOneTests(unittest.TestCase):
 class CatchTests(unittest.TestCase):
     """The cell must survive the three statsmodels failures, not abort on them."""
 
+    def test_the_fallback_label_is_filtered_to_the_horizon_being_selected(self):
+        """The label is per (family, h): a four-horizon total on every row is wrong by
+        construction, so the join must filter on the horizon it is selecting for."""
+        source = cell_source()
+        self.assertIn("if t511_key_h == t511_h", source)
+        self.assertNotIn("t511_candidate_id: len(t511_folds)", source)
+
     def test_the_catch_names_the_four_registered_types(self):
         source = cell_source()
         self.assertIn(

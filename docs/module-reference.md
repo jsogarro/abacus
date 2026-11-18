@@ -3522,6 +3522,13 @@ cross-model work.
   place paired-loss HAC uncertainty is reported — forecasts cannot be paired on an origin
   one model lacks. Section 2.3's "same scored origin set" is read as a common mask
   definition, not as a mandate to drop origins.
+- **A supervised h-step benchmark's sample ends h months after SARIMA's, and that is not
+  leakage.** SARIMA fits levels at `fold.train_positions`; the bridge and XGBoost
+  benchmarks fit the h-step-ahead target at the *same* positions, so their last training
+  label is the level h months later. `phase3_policy(h)` sets `purge_months = h`, which puts
+  that label at `test_start - 1`, inside training. The difference is a property of a
+  supervised h-step target, not a defect, and it is recorded here because it was
+  previously unrecorded (review of #222, item 4h).
 
 The bridge, SARIMA and XGBoost benchmarks are now dev-sample tuned (DU-009):
 `abacus_core.benchmarks.tuning` selects one configuration per horizon, on the
@@ -3604,13 +3611,16 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   disagrees on the candidate or its parameters, guarding against a frozen
   winner's configuration silently changing under the same candidate id.
 - `selection_trace_frame(results) -> pandas.DataFrame`, `TRACE_COLUMNS`: every
-  candidate's `eligible`, `reason`, `n_required`, `n_scored`, `n_fallback` and
+  candidate's `eligible`, `reason`, `n_required`, `n_scored`, `n_fallback`,
+  `fallback_folds` and
   `pooled_mse` at one `(family, h)`, one row per candidate, with `selected` true
   for exactly one row. `SelectionResult.trace` is the only record of why a
   candidate won, and without this frame it is printed and discarded, so a
   benchmark freeze cannot be explained from disk afterwards. `n_fallback` is the
   Amendment 4 label: the number of that candidate's folds scored under C.5's
-  airline substitution rather than under its own order. Row order is `family`,
+  airline substitution rather than under its own order. `fallback_folds` names those folds
+  (`"4;9"`), because a count says the model changed but not where, which is not enough to
+  audit or to exclude those origins. Row order is `family`,
   then `h`, then `candidate_id`. Refuses an empty mapping, a selected candidate
   that is not eligible, a non-finite pooled MSE on an eligible row, and a
   `(family, h)` whose trace does not name exactly one selected row. The
