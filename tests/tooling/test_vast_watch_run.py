@@ -31,6 +31,9 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(watch.classify({"exit_code": 3}, "nothing recognisable"), "code")
         self.assertEqual(watch.classify({"exit_code": 124, "timed_out": True}, TRACEBACK), "halt")
         self.assertEqual(watch.classify({"exit_code": 1}, TRACEBACK, stalled=True), "infra")
+        for tail in ("OSError: [Errno 28] No space left on device", "CUDA error: unspecified launch failure",
+                     "torch.distributed.DistBackendError: NCCL error"):
+            self.assertEqual(watch.classify({"exit_code": 1}, tail), "infra", tail)
 
     def test_oom_halves_workers_down_to_one(self) -> None:
         self.assertTrue(watch.is_oom(OOM))
@@ -51,6 +54,10 @@ class DecideTests(unittest.TestCase):
         self.assertTrue(self.budget.allows_another(60.0))
         self.assertFalse(self.budget.allows_another(60.01))
         self.assertFalse(self.budget.allows_another(None))
+
+    def test_ceiling_never_exceeds_the_configured_total_cap(self) -> None:
+        self.assertEqual(watch.Budget.start(10.0, 2.0, 5.0, 50.0, total_cap_usd=40.0).ceiling_usd, 40.0)
+        self.assertEqual(watch.Budget.start(10.0, 2.0, 5.0, 50.0, total_cap_usd=None).ceiling_usd, 70.0)
 
     def test_actions(self) -> None:
         decide = watch.decide
@@ -74,7 +81,7 @@ class LaunchAndArgumentTests(unittest.TestCase):
 
     def test_only_forwarded_settings_are_accepted(self) -> None:
         self.assertEqual(watch.parse_env(["ABACUS_6A_FULL=1"]), {"ABACUS_6A_FULL": "1"})
-        for bad in ("PATH=/x", "ABACUS_6A_FULL", "LD_PRELOAD=x"):
+        for bad in ("PATH=/x", "ABACUS_6A_FULL", "LD_PRELOAD=x", "ABACUS_6A_X;touch /tmp/p=1", "ABACUS_6A_ =1"):
             with self.assertRaises(Exception):
                 watch.parse_env([bad])
 
@@ -84,8 +91,8 @@ class LaunchAndArgumentTests(unittest.TestCase):
 
 
 class ProbeScriptTests(unittest.TestCase):
-    def run_probe(self, home: Path) -> dict:
-        env = {"HOME": str(home), "PATH": str(home / "empty-bin")}
+    def run_probe(self, home: Path, bin_dir: str = "empty-bin") -> dict:
+        env = {"HOME": str(home), "PATH": str(home / bin_dir)}
         result = subprocess.run([sys.executable, "-", "run-1"], input=watch.PROBE_PY, capture_output=True,
                                 text=True, env=env, check=True)
         return json.loads(result.stdout)
@@ -105,6 +112,19 @@ class ProbeScriptTests(unittest.TestCase):
             self.assertIn("container says hi", value["tail"])
             (run / "timing.json").write_text(json.dumps({"exit_code": 0}), encoding="utf-8")
             self.assertEqual(self.run_probe(home)["timing"], {"exit_code": 0})
+
+    def test_probe_sums_the_run_container_cpu_time(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            (home / "bin").mkdir()
+            docker = home / "bin" / "docker"
+            docker.write_text('#!/bin/sh\n[ "$1" = top ] && [ "$2" = abacus-run-run-1 ] && '
+                              'printf "TIME\\n00:01:30\\n1-00:00:10\\n02:00\\n" && exit 0\n'
+                              '[ "$1" = ps ] && echo abc123\n', encoding="utf-8")
+            docker.chmod(0o755)
+            value = self.run_probe(home, "bin")
+            self.assertEqual(value["cpu_seconds"], 90 + 86410 + 120)
+            self.assertTrue(value["alive"])
 
 
 class BoxTests(unittest.TestCase):
@@ -137,6 +157,55 @@ class BoxTests(unittest.TestCase):
                 self.assertFalse(box.resolve())
 
 
+class BoxFailureTests(unittest.TestCase):
+    """A hung or failing helper command must never raise out of Box: the watcher would die silently."""
+
+    def raising(self, error: BaseException):
+        def run(command, **kwargs):
+            raise error
+        return run
+
+    def test_helper_timeouts_and_missing_tools_are_failures_not_crashes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "state.json"
+            state.write_text(json.dumps({"instance_id": 123}), encoding="utf-8")
+            with unittest.mock.patch.object(watch, "STATE_FILE", state):
+                for error in (subprocess.TimeoutExpired(["x"], 60), FileNotFoundError("vastai")):
+                    box = watch.Box(self.raising(error))
+                    box.host, box.port = "203.0.113.7", "22"
+                    self.assertEqual(box.status(), {})
+                    self.assertFalse(box.resolve())
+                    self.assertIsNone(box.probe("run-1"))
+                    self.assertFalse(box.launch("run-1", {}, 1.0))
+                    self.assertFalse(box.fetch("run-1"))
+                    self.assertFalse(box.restage())
+                    box.stop_container("run-1")
+
+    def test_garbled_output_and_missing_state_are_failures(self) -> None:
+        def run(command, **kwargs):
+            return subprocess.CompletedProcess(command, 0, "warning: not json\n", "")
+        box = watch.Box(run)
+        self.assertEqual(box.status(), {})
+        with unittest.mock.patch.object(watch, "STATE_FILE", Path("/nonexistent/state.json")):
+            self.assertFalse(box.resolve())
+
+
+class SetSourceShaTests(unittest.TestCase):
+    def test_backup_is_per_run_and_the_write_is_whole(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "instance.json"
+            config.write_text(json.dumps({"source_sha": "a" * 40}), encoding="utf-8")
+            stale = Path(tmp) / "instance.json.pre-autofix-run-1"
+            with unittest.mock.patch.object(watch, "CONFIG", config):
+                backup = watch.set_source_sha("b" * 40, "run-2")
+                self.assertEqual(backup, Path(tmp) / "instance.json.pre-autofix-run-2")
+                self.assertEqual(json.loads(backup.read_text())["source_sha"], "a" * 40)
+                self.assertEqual(json.loads(config.read_text())["source_sha"], "b" * 40)
+                self.assertFalse(stale.exists())
+                self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()),
+                                 ["instance.json", "instance.json.pre-autofix-run-2"])
+
+
 class FakeBox:
     """Each attempt plays a scripted list of probes; None is an unreachable poll."""
 
@@ -147,6 +216,7 @@ class FakeBox:
         self.launched: list[tuple[str, dict]] = []
         self.calls: list[str] = []
         self.restage_ok = True
+        self.fetch_ok = True
 
     def status(self) -> dict:
         return {"actual_status": self.actual, "spend_usd": self.spend, "hourly_usd": 2.0}
@@ -165,7 +235,7 @@ class FakeBox:
 
     def fetch(self, run: str) -> bool:
         self.calls.append(f"fetch {run}")
-        return True
+        return self.fetch_ok
 
     def restage(self) -> bool:
         self.calls.append("restage")
@@ -177,8 +247,8 @@ def done(timing: dict, tail: str = "") -> object:
     return watch.Probe(timing, 10, tail, False)
 
 
-def running(size: int) -> object:
-    return watch.Probe(None, size, "", True)
+def running(size: int, cpu: float = 0.0) -> object:
+    return watch.Probe(None, size, "", True, cpu)
 
 
 class WatcherTests(unittest.TestCase):
@@ -201,7 +271,8 @@ class WatcherTests(unittest.TestCase):
 
         defaults = dict(
             run="run-1", env={"ABACUS_6A_WORKERS": "4"}, max_hours=5.0, box=box, log_path=self.tmp / "watch.md",
-            outputs_dir=self.tmp, fixer=fixer, set_sha=self.shas.append, notifier=self.alerts.append,
+            outputs_dir=self.tmp, fixer=fixer, set_sha=lambda sha, run: self.shas.append(sha) or self.tmp / "bak",
+            notifier=self.alerts.append,
             sleep=sleep, clock=lambda: self.now[0], interval=300.0, stall_minutes=45.0,
         )
         defaults.update(kwargs)
@@ -229,6 +300,78 @@ class WatcherTests(unittest.TestCase):
         box = FakeBox([[running(5)] * 8 + [done(OK)]])  # 35 min unchanged
         self.assertEqual(self.make(box).loop(), "success")
         self.assertNotIn("stop run-1", box.calls)
+
+    def test_long_cell_that_keeps_using_cpu_is_not_stopped(self) -> None:
+        busy = [running(5, cpu=600.0 * i) for i in range(20)]  # log flat for 100 min, CPU climbing
+        box = FakeBox([busy + [done(OK)]])
+        self.assertEqual(self.make(box).loop(), "success")
+        self.assertNotIn("stop run-1", box.calls)
+        self.assertEqual(len(box.launched), 1)
+
+    def test_stall_stop_that_never_writes_timing_still_ends_the_attempt(self) -> None:
+        stall = [running(5)] * 11
+        box = FakeBox([stall + [watch.Probe(None, 5, "", False)], [done(OK)]])
+        self.assertEqual(self.make(box).loop(), "success")
+        self.assertEqual([run for run, _ in box.launched], ["run-1", "run-1-retry1"])
+        self.assertIn("`run-1` ended: infra, exit None", self.log())
+
+    def test_unreachable_while_running_halts_without_a_second_run(self) -> None:
+        box = FakeBox([[running(1)] + [None] * 6])
+        self.assertEqual(self.make(box).loop(), "halt")
+        self.assertNotIn("restage", box.calls)
+        self.assertEqual(len(box.launched), 1)
+
+    def test_non_oom_relaunch_keeps_workers(self) -> None:
+        box = FakeBox([[done({"exit_code": 137}, "Killed")], [done(OK)]])
+        self.assertEqual(self.make(box).loop(), "success")
+        self.assertEqual(box.launched[1][1]["ABACUS_6A_WORKERS"], "4")
+
+    def test_spend_is_rechecked_after_the_autofix_session(self) -> None:
+        box = FakeBox([[done({"exit_code": 1}, TRACEBACK)], [done(OK)]])
+        watcher = self.make(box, extra_usd=0.0)
+        original = box.status
+
+        def status():
+            value = original()
+            value["spend_usd"] = 15.0 if self.fixes else 10.0  # the 3 h fix session billed $5
+            return value
+
+        box.status = status
+        self.assertEqual(watcher.loop(), "halt")
+        self.assertEqual(len(box.launched), 1)
+        self.assertIn("instance.json", self.alerts[-1])  # says the config now points at the fix
+        self.assertNotIn("restage", box.calls)  # no restage either: it bills for up to 2 h
+
+    def test_spend_is_rechecked_after_restaging_the_fix(self) -> None:
+        box = FakeBox([[done({"exit_code": 1}, TRACEBACK)], [done(OK)]])
+        watcher = self.make(box, extra_usd=0.0)
+        original = box.status
+
+        def status():
+            value = original()
+            value["spend_usd"] = 15.0 if "restage" in box.calls else 10.0
+            return value
+
+        box.status = status
+        self.assertEqual(watcher.loop(), "halt")
+        self.assertEqual(len(box.launched), 1)
+
+    def test_success_alert_says_when_outputs_were_not_copied_back(self) -> None:
+        box = FakeBox([[done(OK)]])
+        box.fetch_ok = False
+        self.assertEqual(self.make(box).loop(), "success")
+        self.assertIn("NOT copied back", self.alerts[-1])
+
+    def test_a_crash_is_reported_not_silent(self) -> None:
+        box = FakeBox([[done(OK)]])
+
+        def status():
+            raise RuntimeError("boom")
+
+        box.status = status
+        self.assertEqual(self.make(box).watch(), "halt")
+        self.assertIn("crashed", self.alerts[-1])
+        self.assertIn("box left up", self.alerts[-1])
 
     def test_oom_relaunch_halves_workers(self) -> None:
         box = FakeBox([[done({"exit_code": 1}, OOM)], [done(OK)]])

@@ -353,20 +353,24 @@ with `manage.py status`. When the attempt writes `timing.json` it copies the run
 | Outcome | Action |
 |---|---|
 | exit 0 | done; macOS notification; the box stays up |
-| CUDA out of memory, a dead kernel, `Killed`, a launcher that died, or `notebook.log` unchanged for 45 minutes (the watcher stops that container) | relaunch on the same commit as `<run>-retryN`, at most twice; out of memory halves `ABACUS_6A_WORKERS` |
-| the box stopped or SSH is gone for six polls | `session.sh up --yes --budget-reviewed` (restart, restage, preflight), then relaunch; counts as a retry |
-| a traceback or any other non-zero exit | one autofix: `claude -p` fixes it test-first in a new worktree on `autofix/<run>-1` and pushes that branch; the operator config's `source_sha` moves to the fix (the original is kept as `instance.json.pre-autofix`), the box is restaged and the run relaunched as `<run>-autofix1` |
-| the run hit `--max-hours`, a cap is used up, or the spend is unknown | halt: notification, the box stays up |
+| CUDA out of memory, a dead kernel, `Killed`, a full disk, a CUDA launch or NCCL error, a launcher that died, or 45 minutes with neither a new `notebook.log` line nor a minute of container CPU time (the watcher stops that container; the CPU check keeps a long cell from looking stalled) | relaunch on the same commit as `<run>-retryN`, at most twice; out of memory halves `ABACUS_6A_WORKERS` |
+| the box stopped | `session.sh up --yes --budget-reviewed` (restart, restage, preflight), then relaunch; counts as a retry |
+| SSH gone for six polls while the box reports running | halt: restaging would start a second run beside the first |
+| a traceback or any other non-zero exit | one autofix: `claude -p` fixes it test-first in a new worktree on `autofix/<run>-1` and commits; the watcher pushes that branch through the pre-push gate; the operator config's `source_sha` moves to the fix (the original is kept as `instance.json.pre-autofix-<attempt>`, and every later alert says so), the box is restaged and the run relaunched as `<run>-autofix1` |
+| the run hit `--max-hours`, a cap is used up, the spend is unknown, or the watcher itself fails | halt: notification, the box stays up |
 
 The watcher never stops or destroys the box and never rents a new one. Before any relaunch it
 requires the spend so far plus one more attempt's worst case (listed rate × `--max-hours`) to fit
 under a ceiling fixed at the start: the spend then, one attempt's worst case, and `--extra-usd`
-(default $50). `manage.py`'s own caps still apply to the restart.
+(default $50), never above the config's `max_total_usd`. It checks again after an autofix session
+and after a restage, since both bill while the box idles.
 
 A run that went through an autofix is **provisional**: the success notification says so, and its
 commit has had no human review. It is not the registered run. Because the fix changes the tree,
 `run-validation` refuses a bundle built before it, so the registered run repeats from the merged
-fix. Events are appended to `vast-outputs/<run>.watch.md` (`--log` moves it); the autofix session's
+fix. The autofix session cannot push, run `ssh`, `scp`, `vastai`, `gh` or the `scripts/vast` tools,
+and its environment carries no Vast key, SSH agent or GitHub token; it still runs with your
+account's file access. Events are appended to `vast-outputs/<run>.watch.md` (`--log` moves it); the autofix session's
 transcript and any diagnosis it wrote sit beside the run in `vast-outputs/`.
 
 The helper is operated by the VM account that built the Docker image. It is

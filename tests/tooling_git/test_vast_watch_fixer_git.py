@@ -17,13 +17,14 @@ watch = importlib.util.module_from_spec(spec)
 sys.modules["vast_watch_run_git"] = watch
 spec.loader.exec_module(watch)
 
-# Stand-in for `claude -p`: FAKE_CLAUDE_MODE picks what the fix session does.
+# Stand-in for `claude -p`: records its arguments and environment, then FAKE_CLAUDE_MODE picks what
+# the fix session does. The watcher, not the session, pushes the branch.
 FAKE_CLAUDE = """#!/bin/bash
+printf '%s\\n' "$@" > "$FAKE_CLAUDE_RECORD.args"
+env > "$FAKE_CLAUDE_RECORD.env"
 case "$FAKE_CLAUDE_MODE" in
-  push)     echo fix > fix.txt && git add fix.txt && git commit -qm fix && git push -q -u origin HEAD ;;
-  unpushed) echo fix > fix.txt && git add fix.txt && git commit -qm fix ;;
-  nothing)  : ;;
-  bare)     git push -q -u origin HEAD ;;
+  commit)  echo fix > fix.txt && git add fix.txt && git commit -qm fix ;;
+  nothing) : ;;
 esac
 """
 
@@ -61,30 +62,44 @@ class DefaultFixerGitTests(unittest.TestCase):
         self.path = f"{bin_dir}:{os.environ['PATH']}"
 
     def fix(self, mode: str) -> str | None:
-        env = {"PATH": self.path, "FAKE_CLAUDE_MODE": mode, **IDENTITY}
+        self.record = self.tmp / "claude"
+        env = {"PATH": self.path, "FAKE_CLAUDE_MODE": mode, "FAKE_CLAUDE_RECORD": str(self.record),
+               "VAST_API_KEY": "secret", "VASTAI_BIN": "/x/vastai", "SSH_AUTH_SOCK": "/tmp/agent", **IDENTITY}
         with mock.patch.object(watch, "REPO_ROOT", self.repo), mock.patch.dict(os.environ, env):
             return watch.default_fixer("run-1", 1, self.sha, self.outputs, "Traceback ...", "sonnet")
 
-    def test_pushed_fix_on_the_autofix_branch_is_returned(self) -> None:
-        head = self.fix("push")
+    def test_fix_commit_is_pushed_by_the_watcher_and_returned(self) -> None:
+        head = self.fix("commit")
         tree = self.tmp / "abacus-autofix-run-1-1"
         self.assertEqual(head, git("rev-parse", "HEAD", cwd=tree))
         self.assertNotEqual(head, self.sha)
         self.assertEqual(git("branch", "--show-current", cwd=tree), "autofix/run-1-1")
+        self.assertEqual(git("rev-parse", "refs/heads/autofix/run-1-1", cwd=self.tmp / "origin.git"), head)
         self.assertTrue((self.outputs.parent / "run-1-autofix1.claude.log").is_file())
 
-    def test_unpushed_fix_is_refused(self) -> None:
-        self.assertIsNone(self.fix("unpushed"))
+    def test_session_cannot_reach_the_box_or_push(self) -> None:
+        self.fix("nothing")
+        args = (self.record.with_suffix(".args")).read_text(encoding="utf-8").splitlines()
+        denied = args[args.index("--disallowedTools") + 1]
+        for rule in ("Bash(git push:*)", "Bash(ssh:*)", "Bash(scp:*)", "Bash(vastai:*)"):
+            self.assertIn(rule, denied)
+        env = (self.record.with_suffix(".env")).read_text(encoding="utf-8")
+        for name in ("VAST_API_KEY=", "VASTAI_BIN=", "SSH_AUTH_SOCK="):
+            self.assertNotIn(name, env)
 
     def test_no_commit_is_refused(self) -> None:
         self.assertIsNone(self.fix("nothing"))
+        self.assertEqual(git("ls-remote", "origin", "refs/heads/autofix/run-1-1", cwd=self.repo), "")
 
-    def test_pushed_branch_without_a_new_commit_is_refused(self) -> None:
-        self.assertIsNone(self.fix("bare"))
+    def test_push_rejected_by_the_pre_push_hook_is_refused(self) -> None:
+        hook = self.repo / ".git" / "hooks" / "pre-push"
+        hook.write_text("#!/bin/sh\necho not reviewed >&2\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+        self.assertIsNone(self.fix("commit"))
 
     def test_existing_autofix_branch_is_refused(self) -> None:
         git("branch", "autofix/run-1-1", cwd=self.repo)
-        self.assertIsNone(self.fix("push"))
+        self.assertIsNone(self.fix("commit"))
 
 
 if __name__ == "__main__":
