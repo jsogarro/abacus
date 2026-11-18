@@ -15,14 +15,19 @@ canonical history or claims a forecast result.
 """
 from __future__ import annotations
 
+import io
 import json
+import math
 from pathlib import Path
 from typing import cast
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from unittest import mock
 
-from abacus_core.tuning import cli
+from abacus_core.tuning import cli, search
 from abacus_core.tuning.bundle import code_digest, load_bundle, write_bundle
+from abacus_core.tuning.candidate_ids import profile_lambda
 from abacus_core.tuning.freeze import (
     BenchmarkFreeze,
     FreezeRecord,
@@ -34,6 +39,12 @@ from abacus_core.tuning.freeze import (
 from abacus_core.tuning.freeze_build import FreezeBuildError, build_freeze
 from abacus_core.tuning.protocol import HORIZONS, Cell, SearchPlan
 from abacus_core.tuning.providers import SyntheticProvider
+from abacus_core.tuning.search import (
+    CandidateSettings,
+    CandidateTrace,
+    StagedCellSelection,
+    StagedSearchRun,
+)
 from abacus_core.tuning.registry import (
     BASELINE_HEAD_ID,
     FORECAST_ALL_BASE_LOSS_WEIGHT,
@@ -533,6 +544,150 @@ class FreezeBuildTest(unittest.TestCase):
         self.assertEqual(len(record.benchmarks), 1)
         self.assertEqual(record.benchmarks[0].benchmark_id, "sarima")
         self.assertEqual(record.benchmarks[0].status, "not_evaluated")
+
+    def test_a_run_validation_selection_round_trips_through_the_cli(self) -> None:
+        """The document ``run-validation`` writes is the document ``freeze`` can read.
+
+        One run carries the three trace shapes that used to break the reconstruction
+        at once: an ineligible head-screen row whose loss beats the winner, an
+        incomplete candidate whose loss is null, and a forecast-all winner recorded by
+        its ``F`` id.  So the CLI's own writer, the id resolution, the eligibility rule
+        and the null loss are exercised together rather than one at a time.
+        """
+        forecast_all_winner = f"C-{BASELINE_HEAD_ID}-F13-G15"
+        selections = []
+        for horizon in HORIZONS:
+            for supervision in ("cpi_only", "forecast_all"):
+                forecast_all = supervision == "forecast_all"
+                winner = forecast_all_winner if forecast_all else WINNER
+                selections.append(
+                    StagedCellSelection(
+                        cell=Cell(horizon=horizon, supervision=supervision),
+                        candidate_id=winner,
+                        settings=CandidateSettings(
+                            candidate_id=winner,
+                            stage="initial_profiles",
+                            head_id=BASELINE_HEAD_ID,
+                            neural_id="F13" if forecast_all else BASELINE_NEURAL_ID,
+                            base_neural_id="N7" if forecast_all else None,
+                            lambda_weight=(
+                                profile_lambda("F13", "forecast_all") if forecast_all else 0.0
+                            ),
+                            df_floor=15 if forecast_all else INITIAL_DF_FLOOR,
+                        ),
+                        loss=0.5,
+                        retained_heads=(BASELINE_HEAD_ID,),
+                        retained_profiles=(BASELINE_NEURAL_ID,),
+                        trace=(
+                            CandidateTrace(
+                                candidate_id="H-A1",
+                                stage="head_screen",
+                                loss=0.01,
+                                complete=True,
+                                eligible=False,
+                            ),
+                            CandidateTrace(
+                                candidate_id="I-N1",
+                                stage="initial_profiles",
+                                loss=math.inf,
+                                complete=False,
+                                eligible=True,
+                            ),
+                            CandidateTrace(
+                                candidate_id=winner,
+                                stage="initial_profiles",
+                                loss=0.5,
+                                complete=True,
+                                eligible=True,
+                            ),
+                            CandidateTrace(
+                                candidate_id="C-A5-N9-G30",
+                                stage="initial_profiles",
+                                loss=0.9,
+                                complete=True,
+                                eligible=True,
+                            ),
+                        ),
+                    )
+                )
+        run = StagedSearchRun(
+            plan_digest=SearchPlan.baseline().digest,
+            registry_digest=registry_digest(),
+            stages=(),
+            head_screen_evaluations=len(HORIZONS),
+            stage_outcomes=(),
+            selections=tuple(selections),
+        )
+
+        selection_path = self.root / "round-trip-selection.json"
+        out = self.root / "round-trip-freeze.json"
+        with mock.patch.object(search, "run_staged_search", return_value=run):
+            with redirect_stdout(io.StringIO()):
+                written = cli.main(
+                    [
+                        "run-validation",
+                        "--inputs",
+                        str(self.bundle_path),
+                        "--device",
+                        "cpu",
+                        "--output",
+                        str(selection_path),
+                    ]
+                )
+        self.assertEqual(written, 0)
+
+        buffer = io.StringIO()
+        with redirect_stdout(buffer):
+            frozen = cli.main(
+                [
+                    "freeze",
+                    "--inputs",
+                    str(self.bundle_path),
+                    "--selection",
+                    str(selection_path),
+                    "--expect",
+                    str(self.expect_path),
+                    "--mase-reference",
+                    str(self.mase_path),
+                    "--benchmark-status",
+                    str(self.benchmark_path),
+                    "--out",
+                    str(out),
+                    "--freeze-id",
+                    FREEZE_ID,
+                    "--allow-cpu-selection",
+                ]
+            )
+        self.assertEqual(frozen, 0, buffer.getvalue())
+
+        record = load_frozen(out)
+        # The selection ran on CPU, so the record is a development freeze.
+        self.assertTrue(record.test_only)
+        by_cell = {cell_freeze.cell.cell_id: cell_freeze for cell_freeze in record.cells}
+        for horizon in HORIZONS:
+            cpi_only = by_cell[Cell(horizon=horizon, supervision="cpi_only").cell_id]
+            forecast_all = by_cell[Cell(horizon=horizon, supervision="forecast_all").cell_id]
+            self.assertEqual(cpi_only.selected_candidate_id, WINNER)
+            self.assertEqual(cpi_only.selected.neural.candidate_id, BASELINE_NEURAL_ID)
+            self.assertEqual(forecast_all.selected_candidate_id, forecast_all_winner)
+            # The F id resolves to its base row, at the lambda the F row implies.
+            self.assertEqual(forecast_all.selected.neural.candidate_id, "N7")
+            self.assertEqual(forecast_all.selected.lambda_weight, 0.1)
+            # The head-screen row never competed, so it is not in the frozen union; the
+            # incomplete candidate is kept, because it did compete and failed.
+            self.assertNotIn("H-A1", forecast_all.candidate_ids)
+            self.assertIn("I-N1", forecast_all.candidate_ids)
+
+        # The written trace still carries both, so the evidence survives the round trip
+        # even where the frozen union has no place for it.
+        document = json.loads(selection_path.read_text(encoding="utf-8"))
+        forecast_all_entry = next(
+            entry for entry in document["selections"] if entry["supervision"] == "forecast_all"
+        )
+        rows = {row["candidate_id"]: row for row in forecast_all_entry["trace"]}
+        self.assertFalse(rows["H-A1"]["eligible"])
+        self.assertIsNone(rows["I-N1"]["loss"])
+        self.assertFalse(rows["I-N1"]["complete"])
 
 
 if __name__ == "__main__":

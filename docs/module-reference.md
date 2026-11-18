@@ -4129,7 +4129,11 @@ is claimed. That is why verification takes an external context.
   `class CellFreeze(cell, selected_candidate_id, selected, candidate_ids,
   selection, folds, seeds, origins, mase_reference, graph, results_digest,
   evidence_digest)`: one selected cell, with the evaluated candidate union it
-  was chosen from. The decoder resolves both legal id forms — a composite
+  was chosen from. `SelectionTrace.to_dict` writes an unavailable loss as
+  `null` and `from_dict` reads it back as `inf`, because the record's own
+  canonical encoder refuses `Infinity`: an incomplete candidate is kept as
+  evidence, and a complete one with no finite loss cannot be selected. The decoder
+  resolves both legal id forms — a composite
   (`C-A4-N9-G30`) and an initial profile (`I-N9`) — into the same four
   settings, taking the lambda an id does not spell out from the cell's
   supervision and the initial floor from the registry. The initial-profile

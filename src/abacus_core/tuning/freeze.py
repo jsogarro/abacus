@@ -1116,7 +1116,10 @@ class SelectionTrace:
             "evaluations": [
                 {
                     "candidate_id": item.candidate_id,
-                    "loss": item.loss,
+                    # An unavailable loss is ``null``: a diverged candidate has no finite
+                    # pooled MSE, and ``Infinity`` is neither valid JSON nor hashable by
+                    # the record's own canonical encoder.
+                    "loss": item.loss if math.isfinite(item.loss) else None,
                     "complete": item.complete,
                 }
                 for item in self.evaluations
@@ -1133,10 +1136,15 @@ class SelectionTrace:
             entry_where = f"{where}.evaluations[{index}]"
             entry = _object(item, entry_where)
             _keys(entry, ("candidate_id", "loss", "complete"), entry_where)
+            recorded = entry["loss"]
             evaluations.append(
                 Evaluation(
                     candidate_id=_string(entry["candidate_id"], f"{entry_where}.candidate_id"),
-                    loss=_number(entry["loss"], f"{entry_where}.loss"),
+                    loss=(
+                        math.inf
+                        if recorded is None
+                        else _number(recorded, f"{entry_where}.loss")
+                    ),
                     complete=_boolean(entry["complete"], f"{entry_where}.complete"),
                 )
             )
