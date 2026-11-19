@@ -561,12 +561,12 @@ class XGBoostAdapterTests(BenchmarkTestCase):
         three = build_features(self.level, lags=3)
         target = pd.Series(self.level.to_numpy(), index=range(len(self.level)))
         with self.assertRaises(ContractViolation):
-            xgboost_adapter(self.fold, HORIZON, three, target, 0, "X13")
+            xgboost_adapter(self.fold, HORIZON, three, target, self.known_at, 0, "X13")
 
     def test_the_adapter_fits_and_predicts_on_the_common_origins(self) -> None:
         features = build_features(self.level, lags=3)
         target = pd.Series(self.level.to_numpy(), index=range(len(self.level)))
-        result = xgboost_adapter(self.fold, HORIZON, features, target, 2, "X1")
+        result = xgboost_adapter(self.fold, HORIZON, features, target, self.known_at, 2, "X1")
         self.assertEqual(result.profile.candidate_id, "X1")
         self.assertEqual(result.benchmark.seed, 2)
         forecasts = result.predict(features)
@@ -579,7 +579,7 @@ class XGBoostAdapterTests(BenchmarkTestCase):
     def test_a_six_lag_table_fits_the_six_lag_row(self) -> None:
         features = build_features(self.level, lags=6)
         target = pd.Series(self.level.to_numpy(), index=range(len(self.level)))
-        result = xgboost_adapter(self.fold, HORIZON, features, target, 0, "X13")
+        result = xgboost_adapter(self.fold, HORIZON, features, target, self.known_at, 0, "X13")
         self.assertEqual(result.params["n_estimators"], 500)
         self.assertEqual(len(result.predict(features)), len(self.fold.test_positions))
 

@@ -827,6 +827,7 @@ def xgboost_adapter(
     horizon: int,
     features: pd.DataFrame,
     target: pd.Series[float],
+    target_known_at: pd.Series[pd.Timestamp],
     seed: int,
     x_id: str,
 ) -> XGBoostAdapterResult:
@@ -847,7 +848,7 @@ def xgboost_adapter(
         )
     params = xgboost_params(profile)
     benchmark = FullPoolXGBoostBenchmark.fit(
-        fold, horizon, features, target, seed=seed, xgb_params=params
+        fold, horizon, features, target, target_known_at, seed=seed, xgb_params=params
     )
     return XGBoostAdapterResult(benchmark=benchmark, profile=profile, params=params)
 

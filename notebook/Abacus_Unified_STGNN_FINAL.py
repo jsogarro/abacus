@@ -6598,11 +6598,13 @@ def t522_fit_candidate_on_folds(t522_candidate, t522_folds_by_h):
     t522_forecasts_by_key = {}
     for t522_h, t522_folds in t522_folds_by_h.items():
         t522_target = cpi_pi_target_frames[t522_h]["target_value"]
+        t522_known_at = cpi_pi_target_frames[t522_h]["target_known_at"]
         assert len(t522_target) == len(month_ends)
         for t522_fold in t522_folds:
             assert len(t522_features) == len(t522_fold.month_ends)
             t522_model = FullPoolXGBoostBenchmark.fit(
-                t522_fold, t522_h, t522_features, t522_target, seed=0, xgb_params=t522_xgb_params,
+                t522_fold, t522_h, t522_features, t522_target, t522_known_at,
+                seed=0, xgb_params=t522_xgb_params,
             )
             t522_forecasts = t522_model.predict(t522_features)
             t522_forecasts_by_key[(t522_fold.fold_id, t522_h)] = t522_forecasts

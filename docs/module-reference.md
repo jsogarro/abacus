@@ -3457,12 +3457,14 @@ origin with the full expected column set under both the default and a wider
   disagree with the seed `Forecast` records.
 - `class FullPoolXGBoostBenchmark`: frozen dataclass, `model_id =
   "xgboost_full_pool"`.
-  - `fit(fold, horizon, features, target, *, seed=0, xgb_params=None) ->
-    FullPoolXGBoostBenchmark`: trains only on positions at or before
-    `last_label_eligible_origin(fold, horizon)` — the same bound Task
-    3.1.2's Granger screen reads, so the two arms never disagree about
+  - `fit(fold, horizon, features, target, target_known_at, *, seed=0,
+    xgb_params=None) -> FullPoolXGBoostBenchmark`: trains only on positions
+    at or before `last_label_eligible_origin(fold, horizon)` — the same bound
+    Task 3.1.2's Granger screen reads, so the two arms never disagree about
     which origins are admissible. A training row with a missing or
-    non-finite target is dropped, never invented.
+    non-finite target is dropped, never invented, and so is a row whose
+    `target_known_at` (its label's publication date, one per
+    `fold.month_ends` position) is after `fold.test_start` or missing.
   - `predict(features) -> list[Forecast]`: one `Forecast` per the fold's
     test origins; raises if `features` does not carry exactly the columns,
     in the same order, the model was fit on.
@@ -4143,7 +4145,8 @@ CPU-only by A-13 and no adapter accepts a device argument.
 - `xgboost_profile(x_id)`, `xgboost_params(profile)`,
   `xgboost_feature_depths(columns)`, `xgboost_feature_matches_profile(features,
   profile)`, `class XGBoostAdapterResult(benchmark, profile, params)` and
-  `xgboost_adapter(fold, horizon, features, target, seed, x_id)`: map an
+  `xgboost_adapter(fold, horizon, features, target, target_known_at, seed,
+  x_id)`: map an
   X1–X13 row onto `XGBOOST_FIXED_PARAMS` plus the profile's depth and tree
   count and reuse `FullPoolXGBoostBenchmark`. `require_cpu_only()` re-checks
   every parameter set this module can emit against the canonical CPU
