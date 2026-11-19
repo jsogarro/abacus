@@ -3961,6 +3961,9 @@ owns the step from "the canonical as-of histories and folds" to that bundle.
   `(horizon, fold id, floor)` triple, the floor is one of `DF_FLOORS`, the
   `FoldGraph.df_floor` equals its key's floor, and the fold is a validation fold
   at that horizon.
+  Each fold's geometry is also checked against the horizon it is filed under
+  (`assert_embargo_sufficient`, `assert_purge_matches_horizon`), so a fold
+  built for h=1 cannot be served at h=6; a violation raises `ContractViolation`.
   The bundle carries frames rather than ready-built `PanelTensor`s because
   D-044 makes the per-node scaler a fitted parameter of the fold: "It is fitted
   once, on the training rows of the history as known at the fold's first test
