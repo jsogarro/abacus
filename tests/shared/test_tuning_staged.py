@@ -14,6 +14,7 @@ building one per assertion.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -549,6 +550,11 @@ class RunValidationCommandTest(unittest.TestCase):
 
             self.assertEqual(exit_code, 0)
             document = json.loads(out.read_text(encoding="utf-8"))
+            receipt = Path(str(out) + ".sha256").read_text(encoding="ascii")
+            self.assertEqual(
+                receipt,
+                hashlib.sha256(out.read_bytes()).hexdigest() + "  " + document["started_at_utc"] + "\n",
+            )
 
         self.assertEqual(document["device"], "cpu")
         self.assertEqual(document["selections"][0]["candidate_id"], "A4")

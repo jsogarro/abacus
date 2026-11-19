@@ -44,6 +44,7 @@ from collections.abc import Mapping, Sequence
 import hashlib
 import json
 import math
+from pathlib import Path
 from typing import Final
 
 import pandas as pd
@@ -83,7 +84,12 @@ from .registry import (
 from .selection import Evaluation, select_min_mse
 
 __all__: tuple[str, ...] = (
-    "FreezeBuildError", "SELECTION_SEAL_FIELD", "build_freeze", "selection_seal",
+    "FreezeBuildError",
+    "SELECTION_SEAL_FIELD",
+    "build_freeze",
+    "read_selection_receipt",
+    "selection_seal",
+    "write_selection_receipt",
 )
 
 #: The field ``run-validation`` writes and ``build_freeze`` verifies.  Without it the
@@ -125,6 +131,91 @@ def selection_seal(document: Mapping[str, object]) -> str:
     """
     payload = {key: value for key, value in document.items() if key != SELECTION_SEAL_FIELD}
     return _digest(payload)
+
+
+def selection_receipt_path(selection_path: str | Path) -> Path:
+    """The receipt written beside a selection file."""
+    return Path(str(selection_path) + ".sha256")
+
+
+def write_selection_receipt(selection_path: str | Path, started_at_utc: str) -> str:
+    """Hash the selection file's bytes and write ``<path>.sha256``.
+
+    The receipt is one line, ``<sha256>  <started_at_utc>``, and the return
+    value is that SHA-256.  ``started_at_utc`` is the same string the selection
+    document records.  It cannot contain whitespace, because the line splits on
+    the two spaces between the two fields.
+    """
+    if (
+        type(started_at_utc) is not str
+        or not started_at_utc.strip()
+        or any(character.isspace() for character in started_at_utc)
+    ):
+        raise FreezeBuildError(
+            "started_at_utc must be a nonempty UTC time with no whitespace"
+        )
+    path = Path(selection_path)
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        raise FreezeBuildError(f"the selection file is unreadable: {error}") from error
+    digest = hashlib.sha256(raw).hexdigest()
+    receipt = selection_receipt_path(path)
+    receipt.write_bytes(f"{digest}  {started_at_utc}\n".encode("ascii"))
+    return digest
+
+
+def read_selection_receipt(selection_path: str | Path) -> tuple[str, str]:
+    """The SHA-256 and UTC start recorded beside ``selection_path``."""
+    receipt = selection_receipt_path(selection_path)
+    try:
+        raw = receipt.read_bytes()
+    except OSError:
+        raise FreezeBuildError(
+            f"the selection receipt {receipt.name!r} is missing; run-validation writes it "
+            "beside the selection file"
+        ) from None
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    if b"\n" in raw or b"\r" in raw:
+        raise FreezeBuildError("the selection receipt must be a single line")
+    try:
+        line = raw.decode("ascii")
+    except UnicodeError as error:
+        raise FreezeBuildError("the selection receipt is not ASCII") from error
+    sha, separator, started = line.partition("  ")
+    if not separator or len(sha) != 64 or any(character not in "0123456789abcdef" for character in sha):
+        raise FreezeBuildError("the selection receipt must be '<sha256>  <utc>'")
+    if not started or any(character.isspace() for character in started):
+        raise FreezeBuildError("the selection receipt's UTC time is empty or contains whitespace")
+    return sha, started
+
+
+def _bound_selection_file(
+    selection: Mapping[str, object], selection_path: str | Path
+) -> tuple[str, str]:
+    """The file hash and UTC start, refusing a file that is not this selection."""
+    path = Path(selection_path)
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        raise FreezeBuildError(f"the selection file is unreadable: {error}") from error
+    file_sha = hashlib.sha256(raw).hexdigest()
+    receipt_sha, receipt_time = read_selection_receipt(path)
+    if file_sha != receipt_sha:
+        raise FreezeBuildError(
+            "the selection file does not match its receipt: it was replaced after "
+            "run-validation wrote it. Re-run the selection rather than swapping the file"
+        )
+    try:
+        loaded = json.loads(raw)
+    except ValueError as error:
+        raise FreezeBuildError(f"the selection file is not JSON: {error}") from error
+    if not isinstance(loaded, dict) or loaded != selection:
+        raise FreezeBuildError("the selection object is not the file named for this freeze")
+    if loaded.get("started_at_utc") != receipt_time:
+        raise FreezeBuildError("the selection's started_at_utc does not match its receipt")
+    return file_sha, receipt_time
 
 
 def _selection_cells(document: Mapping[str, object]) -> Sequence[Mapping[str, object]]:
@@ -261,6 +352,7 @@ def build_freeze(
     mase_reference: MaseReference,
     benchmarks: Sequence[BenchmarkFreeze] = (),
     allow_unregistered_device: bool = False,
+    selection_path: str | Path,
 ) -> FreezeRecord:
     """Turn a recorded selection into a ``FreezeRecord``, or refuse.
 
@@ -303,6 +395,7 @@ def build_freeze(
             f"{seal!r} does not match its content. Re-run the selection rather than "
             "editing the file"
         )
+    file_sha, started_at = _bound_selection_file(selection, selection_path)
     if device != "cuda" and not allow_unregistered_device:
         # DU-008 / Amendment 4: the registered validation run is CUDA-only, and
         # ``FreezeRecord`` carries no device field, so the only way to keep a freeze from
@@ -436,6 +529,8 @@ def build_freeze(
         # this marker a CPU selection would produce a record that ``require_frozen``
         # accepts as a complete, registered freeze.
         test_only=allow_unregistered_device,
+        selection_sha256=file_sha,
+        selection_started_at_utc=started_at,
     )
     check = check_freeze(record, expected)
     if not check.ok:

@@ -465,13 +465,14 @@ def _run_validation_command(inputs_path: str, device: str, output_path: str) -> 
         ],
     }
     # The seal covers the whole document, so an edit to any field -- the device above all
-    # -- is caught by `build_freeze` rather than trusted.
-    from .freeze_build import SELECTION_SEAL_FIELD, selection_seal
+    # -- is caught by `build_freeze` rather than trusted.  The receipt is the hash of the
+    # bytes just written, so it cannot live inside those bytes.
+    from .freeze_build import SELECTION_SEAL_FIELD, selection_seal, write_selection_receipt
 
     document[SELECTION_SEAL_FIELD] = selection_seal(document)
-    Path(output_path).write_text(
-        json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8"
-    )
+    payload = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    Path(output_path).write_bytes(payload)
+    file_sha = write_selection_receipt(output_path, started_at)
 
     print("selections:")
     for selection in run.selections:
@@ -481,6 +482,8 @@ def _run_validation_command(inputs_path: str, device: str, output_path: str) -> 
         )
     print(f"head-screen evaluations: {run.head_screen_evaluations}")
     print(f"selection written to: {output_path}")
+    print(f"selection sha256: {file_sha}")
+    print(f"receipt written to: {output_path}.sha256")
     return 0
 
 
@@ -554,6 +557,7 @@ def _run_freeze_command(
                 )
                 for row in rows
             ),
+            selection_path=selection_path,
         )
     except (FreezeBuildError, FreezeViolation, KeyError, TypeError, ValueError) as error:
         print(f"FAIL: {error}")
@@ -566,6 +570,8 @@ def _run_freeze_command(
 
     print(f"freeze: {record.freeze_id}")
     print(f"digest: {digest}")
+    print(f"selection sha256: {record.selection_sha256}")
+    print(f"selection started: {record.selection_started_at_utc}")
     print(f"cells: {len(record.cells)}")
     print(f"benchmarks: {len(record.benchmarks)}")
     print(f"test-only: {'yes' if record.test_only else 'no'}")

@@ -4211,7 +4211,10 @@ is claimed. That is why verification takes an external context.
 - `class BenchmarkFreeze(benchmark_id, horizon, status, candidate_id, detail,
   results_digest)`, `class PlanIdentity(name, digest)` and `class
   FreezeRecord(freeze_id, plan, registry_digest, policy, cells, benchmarks,
-  manifests, complete, test_only, schema, freeze_digest)`.
+  manifests, complete, test_only, selection_sha256, selection_started_at_utc, schema,
+  freeze_digest)`. `selection_sha256` is the SHA-256 of the selection file's bytes and
+  `selection_started_at_utc` is that run's start. Both are inside the digest. A synthetic
+  record has no selection file, so those two fields are a fixed marker.
 - `write_freeze(record, path) -> str`, `load_frozen(path)` and
   `record_from_document(document)`: round-trip and re-verification of the
   stored digest.
@@ -4315,7 +4318,13 @@ Turns a recorded selection into the `FreezeRecord` PR-3.12's out-of-sample run n
 and refuses one it cannot stand behind (D-P2.1).
 
 - `class FreezeBuildError(ValueError)`: a selection that cannot honestly become a freeze.
-- `build_freeze(bundle, selection, expected, *, freeze_id, mase_reference, benchmarks=())`:
+- `write_selection_receipt(selection_path, started_at_utc) -> str` and
+  `read_selection_receipt(selection_path) -> tuple[str, str]`: `run-validation` hashes the
+  selection file's own bytes and writes `<path>.sha256`, one line `<sha256>  <utc>`.
+  The hash cannot sit inside the file it covers. `build_freeze` reads the line back and
+  refuses a missing receipt or a file whose bytes no longer match it.
+- `build_freeze(bundle, selection, expected, *, freeze_id, mase_reference, benchmarks=(),
+  allow_unregistered_device=False, selection_path)`:
   reads the
   selection `run-validation` wrote, rebuilds each cell's `SelectedConfig` from the
   registry rows it names, and records the folds, seeds and origins **from the bundle**
@@ -4327,7 +4336,9 @@ and refuses one it cannot stand behind (D-P2.1).
   and `evidence_digest`. Search marks every head-screen row ineligible, and every
   incomplete pipeline row too (`eligible` is `complete`). Leaving them out does
   not change the winner: they were never in the argmin. The selection file is
-  the record that they were evaluated and failed.
+  the record that they were evaluated and failed. `selection_path` is that file.
+  Its receipt must name the same bytes and the same `started_at_utc`, and the
+  freeze records both.
 - It refuses a smoke freeze id, a selection with no device, a selection produced on a
   different bundle, a cell whose head or neural row is not approved, a winner that is
   not the minimum eligible pooled MSE, and an expectation that carries no data
@@ -4364,7 +4375,8 @@ imported inside their commands so `plan` keeps the lighter import surface.
   refuses to run when `docs/preregistration.md` is not `ExperimentRun.FROZEN_PREREG_HASH`
   (recording the hash is not pinning it: an edited pre-registration would otherwise
   produce a selection that looks registered and is not), and warns when `--device` is
-  not the registered CUDA path (DU-008).
+  not the registered CUDA path (DU-008). It writes the selection file, then a receipt
+  beside it: the SHA-256 of those bytes and the run's UTC start.
 - `main(argv=None) -> int`: dispatch and exit status. `plan` prints the active
   record's name, digest, readiness, cells, rounds, cross block, inherited cells
   and the fit budget of all three approved records; `registry` prints the
@@ -4374,7 +4386,8 @@ imported inside their commands so `plan` keeps the lighter import surface.
   `--require-real`, on a refusal from `require_frozen`. `run-validation`
   verifies the canonical bundle, builds the provider from the verified inputs,
   runs `run_staged_search` with `ProviderStagedRunner` on the requested device
-  and writes the per-cell selection with its trace as JSON. It writes no freeze
+  and writes the per-cell selection with its trace as JSON, plus the receipt beside
+  that file. It writes no freeze
   and runs no out-of-sample pass; `freeze` is the command that turns a selection
   into the record PR-3.12 needs, and it verifies the record with `check_freeze`
   before writing it.

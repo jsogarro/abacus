@@ -4860,17 +4860,21 @@ print(t425a_cost_frame.to_string(index=False))
 # either it is recorded and not forecast (D-072). `STGNN` reads its skip from `ar_skip.skip_concat`,
 # of which `skip_features` is the CPI slice (D-073).
 # 
-# This section audits row counts on every fold. It fits the joint OLS, which has no seed, and nothing
-# else; nothing is scored. CPI's presence for D-052's mask is read from its as-of levels here, since
+# This section audits row counts and exclusions on every fold. It fits the joint OLS, which has no
+# seed, on validation folds only: a test fold's training rows include months after 2009, so its head
+# and target scale are not fit. Nothing is scored. CPI's presence for D-052's mask is read from its
+# as-of levels here, since
 # a panel for every origin is 6a's cost; the real mask is used on fold 0 in 4.2.5a's section.
 # 
 
 # In[ ]:
 
 
-# 4.2.5b-run fit membership and EX-09 on every fold and horizon: row counts only, nothing scored
+# 4.2.5b-run fit membership and EX-09 on every fold and horizon: row counts on every fold,
+# the joint OLS on validation folds only, nothing scored
 from abacus_core.model.ar_skip import EXCLUSION_INCOMPLETE_HISTORY, LEVELS_REQUIRED
 from abacus_core.model.tcn import DILATIONS_BY_HORIZON, KERNEL_SIZE, receptive_field
+from abacus_core.tuning.protocol import FIRST_TEST_FOLD_ID
 
 # An origin is dropped exactly when its thirteen levels would start before the grid does.
 T425B_FIRST_COMPLETE = LEVELS_REQUIRED - 1 + T425A_LAG
@@ -4910,19 +4914,21 @@ for t425b_h in HORIZONS:
         assert set(t425b_train) - set(t425b_joint.positions) == {
             p for p in t425b_train if p < T425B_FIRST_COMPLETE
         }
-        _, _, t425b_report, t425b_scale = fit_fold_heads(t425b_joint, t425b_targets, t425b_mask)
-        t425b_fits += 1
-        t425b_ranks.setdefault(t425b_h, set()).add((t425b_report.rank, t425b_report.n_parameters))
-        if len(t425b_joint.positions) < len(t425b_train):
-            t425b_affected.append({
-                "h": t425b_h,
-                "fold": t425b_fold.fold_id,
-                "train_positions": len(t425b_train),
-                "fit_rows": len(t425b_joint.positions),
-                "excluded": t425b_ar.exclusion_reasons()[EXCLUSION_INCOMPLETE_HISTORY],
-                "target_mean": round(float(t425b_scale.mean[0]), 3),
-                "target_sd": round(float(t425b_scale.scale[0]), 3),
-            })
+        # Folds 0-39 only. A later fold's training rows include months after 2009.
+        if t425b_fold.fold_id < FIRST_TEST_FOLD_ID:
+            _, _, t425b_report, t425b_scale = fit_fold_heads(t425b_joint, t425b_targets, t425b_mask)
+            t425b_fits += 1
+            t425b_ranks.setdefault(t425b_h, set()).add((t425b_report.rank, t425b_report.n_parameters))
+            if len(t425b_joint.positions) < len(t425b_train):
+                t425b_affected.append({
+                    "h": t425b_h,
+                    "fold": t425b_fold.fold_id,
+                    "train_positions": len(t425b_train),
+                    "fit_rows": len(t425b_joint.positions),
+                    "excluded": t425b_ar.exclusion_reasons()[EXCLUSION_INCOMPLETE_HISTORY],
+                    "target_mean": round(float(t425b_scale.mean[0]), 3),
+                    "target_sd": round(float(t425b_scale.scale[0]), 3),
+                })
         t425b_test = build_joint_test_rows(
             t425b_joint, t425b_cpi, t425b_components,
             fold=t425b_fold, labels=t425b_labels,
@@ -4945,7 +4951,7 @@ print("4.2.5b fit membership on", t425b_fits, "fold and horizon pairs: dropped e
 print(pd.DataFrame(t425b_affected).to_string(index=False))
 print("rank, parameters per horizon:", {h: sorted(values) for h, values in t425b_ranks.items()})
 print("test origins recorded and not forecast:", t425b_recorded)
-print("row counts and training statistics only, on each fold's training rows; nothing is scored")
+print("row counts on every fold; the joint OLS and its training statistics on validation folds only; nothing is scored")
 
 
 # Benchmark Baselines

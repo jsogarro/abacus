@@ -10,8 +10,9 @@ registry, code, data and backend, may not move again".  Four rules shape it:
     digests, the evaluated candidate union, the expected and evaluated origins
     with the scoring mask, the MASE reference identity, the candidate/raw/final
     graph provenance and the results/evidence digests — plus the code, data,
-    backend, stationarity and panel-overlap manifests.  Validation seeds and OOS
-    seeds are separate named fields, never one list.
+    backend, stationarity and panel-overlap manifests, the SHA-256 of the
+    selection file that was frozen and that run's UTC start.  Validation seeds
+    and OOS seeds are separate named fields, never one list.
 
 *What its hash proves*
     Only that the file was not corrupted.  ``freeze_digest`` is a SHA-256 over
@@ -1402,6 +1403,8 @@ class FreezeRecord:
     manifests: FreezeManifests
     complete: bool
     test_only: bool
+    selection_sha256: str
+    selection_started_at_utc: str
     schema: str = FREEZE_SCHEMA
     freeze_digest: str = field(init=False, default="", repr=False, compare=False)
 
@@ -1437,6 +1440,8 @@ class FreezeRecord:
             pairs.add(pair)
         _require_bool("freeze complete", self.complete)
         _require_bool("freeze test_only", self.test_only)
+        _require_digest("selection_sha256", self.selection_sha256)
+        _require_text("selection_started_at_utc", self.selection_started_at_utc)
         object.__setattr__(self, "freeze_digest", _digest(self._payload()))
 
     @property
@@ -1454,7 +1459,13 @@ class FreezeRecord:
         )
 
     def _payload(self) -> dict[str, object]:
-        """Every field the digest covers: values only, no paths, no timestamps."""
+        """Every field the digest covers.
+
+        Values only, and no path.  ``selection_sha256`` and
+        ``selection_started_at_utc`` pin the selection file that was frozen.
+        They are that file's own identity, not this freeze's clock, so two hosts
+        freezing the same file still agree.
+        """
         return {
             "schema": self.schema,
             "freeze_id": self.freeze_id,
@@ -1466,6 +1477,8 @@ class FreezeRecord:
             "manifests": self.manifests.to_dict(),
             "complete": self.complete,
             "test_only": self.test_only,
+            "selection_sha256": self.selection_sha256,
+            "selection_started_at_utc": self.selection_started_at_utc,
         }
 
     def to_dict(self) -> dict[str, object]:
@@ -1478,9 +1491,10 @@ def write_freeze(record: FreezeRecord, path: str | Path) -> str:
     """Write ``record`` as canonical JSON and return its freeze digest.
 
     The file is refused if it already exists: a freeze is immutable, so a second
-    write is either a mistake or an attempt to replace evidence.  No timestamp
-    and no path is written into the digest input, so two hosts produce the same
-    digest for the same freeze.
+    write is either a mistake or an attempt to replace evidence.  No path is
+    written.  The selection file's SHA-256 and that run's UTC start are values
+    in the digest, so two hosts freezing the same file produce the same digest.
+    This freeze's own clock is not recorded.
     """
     if not isinstance(record, FreezeRecord):
         raise FreezeViolation("write_freeze needs a FreezeRecord")
@@ -1537,6 +1551,8 @@ def record_from_document(document: JSONValue) -> FreezeRecord:
             "manifests",
             "complete",
             "test_only",
+            "selection_sha256",
+            "selection_started_at_utc",
             "freeze_digest",
         ),
         "freeze",
@@ -1558,6 +1574,10 @@ def record_from_document(document: JSONValue) -> FreezeRecord:
         manifests=FreezeManifests.from_dict(table["manifests"], "freeze.manifests"),
         complete=_boolean(table["complete"], "freeze.complete"),
         test_only=_boolean(table["test_only"], "freeze.test_only"),
+        selection_sha256=_string(table["selection_sha256"], "freeze.selection_sha256"),
+        selection_started_at_utc=_string(
+            table["selection_started_at_utc"], "freeze.selection_started_at_utc"
+        ),
     )
     recorded = _string(table["freeze_digest"], "freeze.freeze_digest")
     if recorded != record.freeze_digest:
@@ -2113,6 +2133,12 @@ def _month_label(index: int) -> str:
     return f"{2000 + index // 12:04d}-{index % 12 + 1:02d}"
 
 
+#: A synthetic record has no selection file.  The marker is inside the digest so
+#: a test-only freeze still round-trips, and it is the same on every one of them.
+_SYNTHETIC_SELECTION_SHA256: Final = _digest({"synthetic": "no-selection-file"})
+_SYNTHETIC_SELECTION_STARTED_AT: Final = "1970-01-01T00:00:00Z"
+
+
 def synthetic_test_freeze(
     *,
     freeze_id: str = "synthetic-test-freeze",
@@ -2128,7 +2154,8 @@ def synthetic_test_freeze(
     approved ones, so the record exercises the real verifier; only the results,
     evidence, graph and manifest digests are synthetic.  ``test_only`` is always
     true and ``require_frozen`` always refuses it, so this can never be mistaken
-    for a selected configuration.
+    for a selected configuration.  It has no selection file: the recorded SHA and
+    UTC start are a fixed marker, the same on every synthetic record.
     """
     approved_cells = all_cells() if cells is None else tuple(cells)
     if not approved_cells:
@@ -2207,4 +2234,6 @@ def synthetic_test_freeze(
         ),
         complete=True,
         test_only=True,
+        selection_sha256=_SYNTHETIC_SELECTION_SHA256,
+        selection_started_at_utc=_SYNTHETIC_SELECTION_STARTED_AT,
     )

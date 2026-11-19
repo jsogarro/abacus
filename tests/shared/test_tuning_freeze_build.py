@@ -15,6 +15,7 @@ canonical history or claims a forecast result.
 """
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import math
@@ -43,6 +44,7 @@ from abacus_core.tuning.freeze_build import (
     FreezeBuildError,
     build_freeze,
     selection_seal,
+    write_selection_receipt,
 )
 from abacus_core.tuning.protocol import HORIZONS, Cell, SearchPlan
 from abacus_core.tuning.providers import SyntheticProvider
@@ -64,6 +66,7 @@ from test_tuning_bundle import PROJECT_ROOT, records_for
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 FREEZE_ID = "registered-validation-2026-11"
+STARTED = "2026-01-01T00:00:00Z"
 #: A composite id that decodes to the baseline settings and names its floor.
 WINNER = f"C-{BASELINE_HEAD_ID}-{BASELINE_NEURAL_ID}-G{INITIAL_DF_FLOOR}"
 MASE = MaseReference(
@@ -119,6 +122,7 @@ def selection_for(
         "plan_digest": SearchPlan.baseline().digest,
         "registry_digest": registry_digest(),
         "device": "cuda",
+        "started_at_utc": STARTED,
         "bundle": {"content_digest": bundle_digest},
         "selections": [
             {
@@ -203,6 +207,12 @@ class FreezeBuildTest(unittest.TestCase):
             encoding="utf-8",
         )
 
+    def stored_selection(self, document: dict[str, object], name: str = "selection.json") -> Path:
+        path = self.root / name
+        path.write_bytes((json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        write_selection_receipt(path, str(document["started_at_utc"]))
+        return path
+
     def build(
         self,
         selection: dict[str, object],
@@ -219,6 +229,7 @@ class FreezeBuildTest(unittest.TestCase):
             mase_reference=mase_reference,
             benchmarks=benchmarks,
             allow_unregistered_device=allow_cpu,
+            selection_path=self.stored_selection(selection),
         )
 
     def test_a_matching_selection_becomes_a_freeze_the_gate_accepts(self) -> None:
@@ -283,10 +294,8 @@ class FreezeBuildTest(unittest.TestCase):
 
     def test_the_written_record_reloads_and_passes_check_freeze(self) -> None:
         out = self.root / "freeze.json"
-        selection_path = self.root / "selection.json"
-        selection_path.write_text(
-            json.dumps(selection_for(self.bundle.manifest.content_digest)), encoding="utf-8"
-        )
+        document = selection_for(self.bundle.manifest.content_digest)
+        selection_path = self.stored_selection(document)
 
         code = cli.main(
             [
@@ -336,6 +345,7 @@ class FreezeBuildTest(unittest.TestCase):
                 cli.expected_context(str(self.expect_path)),
                 freeze_id=FREEZE_ID,
                 mase_reference=MASE,
+                selection_path=self.stored_selection(cpu),
             )
 
     def test_a_cpu_selection_is_allowed_when_the_caller_says_so(self) -> None:
@@ -346,17 +356,17 @@ class FreezeBuildTest(unittest.TestCase):
             freeze_id=FREEZE_ID,
             mase_reference=MASE,
             allow_unregistered_device=True,
+            selection_path=self.stored_selection(selection_for(self.bundle.manifest.content_digest)),
         )
         self.assertTrue(record.test_only)
 
     def test_a_development_freeze_is_refused_by_the_oos_gate(self) -> None:
         """The label has to survive the file, not only the in-memory record."""
         out = self.root / "dev-freeze.json"
-        selection_path = self.root / "dev-selection.json"
         document = selection_for(self.bundle.manifest.content_digest)
         document["device"] = "cpu"
         resign(document)
-        selection_path.write_text(json.dumps(document), encoding="utf-8")
+        selection_path = self.stored_selection(document, "dev-selection.json")
 
         code = cli.main([
             "freeze",
@@ -444,6 +454,7 @@ class FreezeBuildTest(unittest.TestCase):
         record = build_freeze(
             self.bundle, document, cli.expected_context(str(self.expect_path)),
             freeze_id=FREEZE_ID, mase_reference=MASE,
+            selection_path=self.stored_selection(document),
         )
         forecast_all = [cell for cell in record.cells if cell.cell.supervision == "forecast_all"]
         self.assertEqual(len(forecast_all), len(HORIZONS))
@@ -462,6 +473,7 @@ class FreezeBuildTest(unittest.TestCase):
             build_freeze(
                 self.bundle, document, cli.expected_context(str(self.expect_path)),
                 freeze_id=FREEZE_ID, mase_reference=MASE,
+                selection_path=self.stored_selection(document),
             )
 
     def test_a_forecast_all_addition_in_a_cpi_only_cell_is_refused(self) -> None:
@@ -474,6 +486,7 @@ class FreezeBuildTest(unittest.TestCase):
             build_freeze(
                 self.bundle, document, cli.expected_context(str(self.expect_path)),
                 freeze_id=FREEZE_ID, mase_reference=MASE,
+                selection_path=self.stored_selection(document),
             )
 
     def test_the_scored_origins_are_the_trimmed_subset(self) -> None:
@@ -517,13 +530,15 @@ class FreezeBuildTest(unittest.TestCase):
 
     def test_an_expectation_without_manifests_is_refused(self) -> None:
         with self.assertRaisesRegex(FreezeBuildError, "supplies no manifests"):
+            document = selection_for(self.bundle.manifest.content_digest)
             build_freeze(
                 self.bundle,
-                selection_for(self.bundle.manifest.content_digest),
+                document,
                 cli.expected_context(None),
                 freeze_id=FREEZE_ID,
                 mase_reference=MASE,
                 allow_unregistered_device=True,
+                selection_path=self.stored_selection(document),
             )
 
     def test_a_winner_that_is_not_the_minimum_is_refused(self) -> None:
@@ -567,6 +582,74 @@ class FreezeBuildTest(unittest.TestCase):
         with self.assertRaisesRegex(FreezeBuildError, "carries no seal"):
             self.build(selection)
 
+    def test_the_freeze_records_the_selection_file_its_receipt_names(self) -> None:
+        document = selection_for(self.bundle.manifest.content_digest)
+        path = self.stored_selection(document, "pinned.json")
+        record = build_freeze(
+            self.bundle,
+            document,
+            cli.expected_context(str(self.expect_path)),
+            freeze_id=FREEZE_ID,
+            mase_reference=MASE,
+            selection_path=path,
+        )
+        self.assertEqual(record.selection_sha256, hashlib.sha256(path.read_bytes()).hexdigest())
+        self.assertEqual(record.selection_started_at_utc, STARTED)
+
+    def test_a_selection_file_replaced_after_its_receipt_is_refused(self) -> None:
+        document = selection_for(self.bundle.manifest.content_digest)
+        path = self.stored_selection(document, "swapped.json")
+        path.write_bytes(b"{}\n")
+        with self.assertRaisesRegex(FreezeBuildError, "does not match its receipt"):
+            build_freeze(
+                self.bundle,
+                document,
+                cli.expected_context(str(self.expect_path)),
+                freeze_id=FREEZE_ID,
+                mase_reference=MASE,
+                selection_path=path,
+            )
+
+    def test_a_missing_receipt_is_refused(self) -> None:
+        document = selection_for(self.bundle.manifest.content_digest)
+        path = self.root / "bare.json"
+        path.write_bytes((json.dumps(document) + "\n").encode("utf-8"))
+        with self.assertRaisesRegex(FreezeBuildError, "receipt"):
+            build_freeze(
+                self.bundle,
+                document,
+                cli.expected_context(str(self.expect_path)),
+                freeze_id=FREEZE_ID,
+                mase_reference=MASE,
+                selection_path=path,
+            )
+
+    def test_a_later_validation_time_is_a_different_freeze(self) -> None:
+        first = self.build(selection_for(self.bundle.manifest.content_digest), allow_cpu=False)
+        later = selection_for(self.bundle.manifest.content_digest)
+        later["started_at_utc"] = "2026-06-01T00:00:00Z"
+        resign(later)
+        second = self.build(later, allow_cpu=False)
+        self.assertEqual(second.selection_started_at_utc, "2026-06-01T00:00:00Z")
+        self.assertNotEqual(first.selection_sha256, second.selection_sha256)
+        self.assertNotEqual(first.freeze_digest, second.freeze_digest)
+
+    def test_a_freeze_refuses_a_different_selection_than_the_file(self) -> None:
+        pinned = selection_for(self.bundle.manifest.content_digest)
+        path = self.stored_selection(pinned, "pinned-file.json")
+        other = selection_for(self.bundle.manifest.content_digest)
+        other["started_at_utc"] = "2026-06-01T00:00:00Z"
+        resign(other)
+        with self.assertRaisesRegex(FreezeBuildError, "is not the file"):
+            build_freeze(
+                self.bundle,
+                other,
+                cli.expected_context(str(self.expect_path)),
+                freeze_id=FREEZE_ID,
+                mase_reference=MASE,
+                selection_path=path,
+            )
+
     def test_a_mase_reference_that_is_not_the_approved_one_is_refused(self) -> None:
         wrong = MaseReference(
             reference_id="something_else",
@@ -601,10 +684,7 @@ class FreezeBuildTest(unittest.TestCase):
 
     def test_the_command_writes_the_benchmark_rows_it_was_given(self) -> None:
         out = self.root / "freeze-with-benchmarks.json"
-        selection_path = self.root / "selection.json"
-        selection_path.write_text(
-            json.dumps(selection_for(self.bundle.manifest.content_digest)), encoding="utf-8"
-        )
+        selection_path = self.stored_selection(selection_for(self.bundle.manifest.content_digest))
 
         code = cli.main(
             [
@@ -750,6 +830,11 @@ class FreezeBuildTest(unittest.TestCase):
         self.assertEqual(frozen, 0, buffer.getvalue())
 
         record = load_frozen(out)
+        raw = selection_path.read_bytes()
+        self.assertEqual(record.selection_sha256, hashlib.sha256(raw).hexdigest())
+        self.assertEqual(record.selection_started_at_utc, json.loads(raw)["started_at_utc"])
+        receipt = (self.root / f"{selection_path.name}.sha256").read_text(encoding="ascii")
+        self.assertEqual(receipt, f"{record.selection_sha256}  {record.selection_started_at_utc}\n")
         # The selection ran on CPU, so the record is a development freeze.
         self.assertTrue(record.test_only)
         by_cell = {cell_freeze.cell.cell_id: cell_freeze for cell_freeze in record.cells}
