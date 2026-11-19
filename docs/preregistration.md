@@ -862,7 +862,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | PR-1.2 | H2: instantiated in V1 as the multi-output vs CPI-only co-primary contrast | [LOCKED] |
 | PR-1.3 | H0: no meaningful out-of-sample difference; any improvement within sampling variation | [LOCKED] |
 | PR-1.4 | RQ3: attention weights interpreted as predictive precedence, never structural causation | [LOCKED] |
-| PR-1.5 | Operational success criterion: the ST-GNN beats the full §14 benchmark panel, including XGBoost, on median-of-folds MASE at h = 6, with a Giacomini–White test significant at 10% per PR-16.6 and the §16 direction guard satisfied. h = 6 is the sole gating horizon; h = 1, h = 3 and h = 12 are reported in full but do not gate | [LOCKED — Amendment 1, O-1 resolved] |
+| PR-1.5 | Operational success criterion: the ST-GNN beats the full §14 benchmark panel, including XGBoost, on median-of-folds MASE at h = 6, with a Giacomini–White test significant at 10% per PR-16.6 and the §16 direction guard satisfied. h = 6 is the sole gating horizon; h = 1, h = 3 and h = 12 are reported in full but do not gate. Each comparison between two models, the ST-GNN against one benchmark, uses the adjusted metric on the origins both models reached (Amendment 4 item 6) | [LOCKED - Amendment 4] |
 
 **§2 · Target**
 
@@ -1571,25 +1571,24 @@ call. Item 10 re-times V-7 to follow D-046.
 
 **No test-period result existed at the time of this amendment, with one disclosed exception:** the decomposition-head comparison of 27 October, which read 2000-2010 and is withdrawn under #198; it bears on none of these items. Item 12's measurements are of the random-walk benchmark on validation folds only, 2000 to 2009, and score no test origin.
 
-**Amendment 4 · 2026-11-17 · decided by Heera Mathew, item 10 by the team (DU-010) · recorded in pull request #218**
+**Amendment 4 · 2026-11-19 · decided by Heera Mathew, item 10 by the team (DU-010) · recorded in pull request #218**
 
-Three groups. Items 1 to 7 register the hyperparameter search that DU-007
+Four groups. Items 1 to 7 register the hyperparameter search that DU-007
 approves, as PR-3.13 and PR-18.5 require. Items 8 to 10 record the measured fit
-rate and the device rule. Item 11 folds in four errata. DU-007,
-`src/abacus_core/tuning/`, `src/abacus_core/model/aux_labels.py` and both
-digests are cited at `c5975a1`, the commit that merged #213 to main on
-2026-11-14, here and in the rows this amendment edits. D-084 and DU-008 are
-cited at `912797b`, which merged #202 on 2026-11-17, and DU-009 at `1101781`,
-which merged #217 on 2026-11-16. DU-010 is recorded in pull request #218, with
-this amendment. DU-009, with its corrections of 2026-11-17 and 2026-11-18 on
-the SARIMA ladder and fallback, is carried identically by pull requests #218
-and #222. D-093 and D-094 are recorded in pull request #222. Three commits cited below are branch commits and cannot be
-reached from main. `a2b47d9` is on the branch of pull request #213, and the
-registry file it fixed is byte-identical on main in #213's squash commit
-`c5975a1`. `791baa2` is on the branch of pull request #202, and its effect is
-on main in #202's squash commit `912797b`, where none of the four notebooks is
-tracked. `bd56ef2` is the head of pull request #222 as read on 2026-11-18; that pull
-request is open and has no commit on main.
+rate and the device rule. Item 11 folds in four errata. Item 12 registers the
+Granger reference at h = 1. DU-007, `src/abacus_core/tuning/`,
+`src/abacus_core/model/aux_labels.py` and both digests are cited at `c5975a1`,
+the commit that merged #213 to main on 2026-11-14, here and in the rows this
+amendment edits. D-084 and DU-008 are cited at `912797b`, which merged #202 on
+2026-11-17. DU-009, first merged in `1101781` with #217 on 2026-11-16, is
+cited with its corrections of 2026-11-17 and 2026-11-18, and D-093 and D-094
+with it, at `84b4563`, which merged #222 to main on 2026-11-19. DU-010 and
+DU-011 are recorded in pull request #218, with this amendment. Two commits
+cited below are branch commits and cannot be reached from main. `a2b47d9` is
+on the branch of pull request #213, and the registry file it fixed is
+byte-identical on main in #213's squash commit `c5975a1`. `791baa2` is on the
+branch of pull request #202, and its effect is on main in #202's squash commit
+`912797b`, where none of the four notebooks is tracked.
 
 1. **PR-11.1 and A-10: the tuned settings and the search.** A-10 and PR-11.1
    name λ and hidden width. PR-3.13 has each phase's owner record the
@@ -1750,9 +1749,12 @@ request is open and has no commit on main.
    frozen configurations, in `benchmarks/freeze.json`; the validation and
    test benchmark panels, `panels/benchmarks-validation` and
    `panels/benchmarks-test`, the test panel naming the freeze by its SHA-256;
-   the adjusted A-14 tables and the paired-loss panels, `a14-validation.csv`,
-   `a14-test.csv`, `paired-loss-validation.csv` and `paired-loss-test.csv`
-   under `benchmarks/`; and the selection trace,
+   under `benchmarks/`, for validation and test each, the adjusted A-14 table
+   (`a14-validation.csv`, `a14-test.csv`), the per-model table
+   (`a14-headline-*`), the coverage table (`a14-coverage-*`) and the
+   paired-loss panel (`paired-loss-*`); every SARIMA fallback by period,
+   horizon, candidate and fold, in `benchmarks/sarima-fallbacks.csv`; and the
+   selection trace,
    `benchmarks/selection-trace.csv`, one row per family, horizon and
    candidate with the columns `family`, `h`, `candidate_id`, `eligible`,
    `reason`, `n_required`, `n_scored`, `n_fallback`, `fallback_folds`,
@@ -1781,9 +1783,15 @@ request is open and has no commit on main.
    Missing forecasts. No fold is dropped for any model. A fold where a model
    has no forecast is recorded and reported for that model. Metrics are
    reported as computed, each model on the origins it scored, and beside them
-   the adjusted metric for like-for-like comparison, which D-094 defines as
+   the adjusted metric for like-for-like comparison. D-094's adjusted table is
    "the **adjusted** like-for-like calculation, on the origins every model
-   reached". The rule is the same for the six benchmarks and the ST-GNN.
+   reached". A comparison between two models, PR-1.5's gate included, uses the
+   adjusted metric on the origins both models reached. The rule is the same
+   for the six benchmarks and the ST-GNN.
+
+      SARIMA's information set. SARIMA estimates on as-of CPI levels, like the
+   other five benchmarks, so every benchmark receives the identical
+   information set PR-14.5 requires (DU-011).
 
    SARIMA's fitting sample. SARIMA's fitting sample ends h months before the
    last month in the other models' training labels. This is intended: "A
@@ -1792,11 +1800,14 @@ request is open and has no commit on main.
    target. purge_months = h puts that label at test_start − 1." (Heera
    Mathew, pull request #222, 2026-11-18).
 
-   As dated facts, on 2026-11-18. The selection rule, the text-order tie, the
-   freeze and the panel writers are on main at `9278b31`. The SARIMA policy on
-   both periods, the single S4 implementation, the per-model and adjusted
-   tables and the saved selection trace are in pull request #222, read at
-   `bd56ef2`, which merges before the validation run starts.
+      As dated facts, on 2026-11-19. The selection rule, the text-order tie, the
+   freeze, the panel writers, the SARIMA policy on both periods, the single S4
+   implementation, the per-model, coverage and adjusted tables and the saved
+   selection trace and fallbacks are on main at `84b4563`. On main the
+   adjusted table is computed on the origins all six benchmarks reached, and
+   SARIMA still reads first-release CPI levels. The pairwise comparison and
+   SARIMA's as-of input are assigned to pull request #224, which at `8462dfc`
+   carries neither yet and lands before the validation run starts.
 
    PR-14.3's "one configuration" meant one feature pool, set against the
    dropped information-matched configuration. That stands: every XGBoost
@@ -1879,4 +1890,19 @@ request is open and has no commit on main.
     both return HTTP 400 and are dropped under A-8. (d) V-5's
     `GOLDAMGBD228NLBM` availability check is discharged by (c).
 
-**No ST-GNN test-period forecast error existed at the time of this amendment; benchmark test-period error did, and is disclosed.** As dated facts. The candidate registry was fixed on the #213 branch on 2026-11-06 (`a2b47d9`) and reached main byte-identical in `c5975a1` on 2026-11-14. The registry is unchanged since `c5975a1`, on main at `9278b31` and on pull request #222 at `bd56ef2`. No ST-GNN forecast error on a test origin has been computed: none is held in any file on main at `9278b31` or on the open branches of #216, #221 and #222, as read on 2026-11-17. Timing runs fitted the test folds, D-079 on CPU and four GPU runs on 8 and 9 November 2026 (D-084), and wrote forecasts with no labels attached. For the benchmarks, the SARIMA and XGBoost pooled-error code has been on main since 2026-11-02 and D-070's count dates from 2026-11-01, both before the search proposal, recorded in DU-007 as approved 2026-11-04, and four executed notebooks carrying pooled benchmark MAE were tracked on the #215 branch from 2026-11-09 until 2026-11-15, when `791baa2` untracked them on the #202 branch, before #202 merged; none is tracked on main at `912797b`. A repo-wide review on 17 and 18 November 2026 fitted the benchmarks on test folds 40 to 103 to count convergence and scored keys. It fitted S1, S2 and S3 on every test fold at every horizon by the single direct fit and by the ladder: the direct fit failed on 18 to 32 of the 64 folds per rule and horizon, and the ladder on none. It also ran the notebook's benchmark cells with capped SARIMA and XGBoost candidate sets; test-fold forecasts and targets were held in memory, and only keys and scored flags were saved. No test-period forecast error was computed, printed or saved, with one qualification: a notebook run executed the Atkeson-Ohanian, seasonal naive, bridge and matched random walk cells over every fold, and its output file was deleted with only graph timing lines and a four-line tail read. A keyword scan of those four cells found no line that prints an error metric; the scan is not exhaustive. The same review ran that capped benchmark validation on folds 0 to 39, and saw its winners and validation errors, before this amendment. The rule that the ladder applies on test folds was adopted on 2026-11-18, after those test-fold convergence counts were seen. Earlier full notebook runs fitted the decomposition heads on every fold, folds 40 to 103 included, with nothing scored; pull request #222 restricts that fit to folds 0 to 39. These are disclosed as limitations of the benchmark tuning in item 6. D-069's withdrawn run stands as Amendment 3 disclosed it.
+12. **PR-7.3 and DU-003: the Granger reference at h = 1.** DU-003 took the
+    h = 1 p-value from the plain OLS F test, because at h = 1 the dependent
+    windows do not overlap and there is no overlap-driven serial correlation
+    to correct. OLS F does not allow for heteroskedasticity: a diagnostic
+    reported in pull request #224 on 2026-11-18 found it rejecting a
+    shared-volatility null 37% of the time against a nominal 5%, which admits
+    spurious edges. The edge test at h = 1 therefore uses the fixed-b
+    (HAC-robust) reference of D-024, as at every other horizon (DU-011, ruled
+    by Heera Mathew on Slack, 2026-11-19). PR-7.3's HAC-robust Wald at every h
+    stands as written and now supplies the primary p-value at h = 1 too.
+    DU-002's sensitivity analysis is unchanged. As a dated fact, on
+    2026-11-19, the code change is assigned to pull request #224, which at
+    `8462dfc` does not yet carry it and lands before the validation run
+    starts.
+
+**No ST-GNN test-period forecast error existed at the time of this amendment; benchmark test-period error did, and is disclosed.** As dated facts. The candidate registry was fixed on the #213 branch on 2026-11-06 (`a2b47d9`) and reached main byte-identical in `c5975a1` on 2026-11-14. The registry is unchanged since `c5975a1`, on main at `84b4563`. No ST-GNN forecast error on a test origin has been computed: none is held in any file on main at `84b4563` or on the open branches of #216, #221, #223 and #224, as read on 2026-11-19. Timing runs fitted the test folds, D-079 on CPU and four GPU runs on 8 and 9 November 2026 (D-084), and wrote forecasts with no labels attached. For the benchmarks, the SARIMA and XGBoost pooled-error code has been on main since 2026-11-02 and D-070's count dates from 2026-11-01, both before the search proposal, recorded in DU-007 as approved 2026-11-04, and four executed notebooks carrying pooled benchmark MAE were tracked on the #215 branch from 2026-11-09 until 2026-11-15, when `791baa2` untracked them on the #202 branch, before #202 merged; none is tracked on main at `912797b` or at `84b4563`. A repo-wide review on 17 and 18 November 2026 fitted the benchmarks on test folds 40 to 103 to count convergence and scored keys. It fitted S1, S2 and S3 on every test fold at every horizon by the single direct fit and by the ladder: the direct fit failed on 18 to 32 of the 64 folds per rule and horizon, and the ladder on none. It also ran the notebook's benchmark cells with capped SARIMA and XGBoost candidate sets; test-fold forecasts and targets were held in memory, and only keys and scored flags were saved. No test-period forecast error was computed, printed or saved, with one qualification: a notebook run executed the Atkeson-Ohanian, seasonal naive, bridge and matched random walk cells over every fold, and its output file was deleted with only graph timing lines and a four-line tail read. A keyword scan of those four cells found no line that prints an error metric; the scan is not exhaustive. The same review ran that capped benchmark validation on folds 0 to 39, and saw its winners and validation errors, before this amendment. The rule that the ladder applies on test folds was adopted on 2026-11-18, after those test-fold convergence counts were seen. Earlier full notebook runs fitted the decomposition heads on every fold, folds 40 to 103 included, with nothing scored; on main at `84b4563` that fit is restricted to folds 0 to 39. These are disclosed as limitations of the benchmark tuning in item 6. D-069's withdrawn run stands as Amendment 3 disclosed it.
