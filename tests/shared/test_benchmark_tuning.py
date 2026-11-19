@@ -10,7 +10,8 @@ from abacus_core import timing
 from abacus_core.benchmarks.harness import BENCHMARK_FRAME_COLUMNS
 from abacus_core.benchmarks.tuning import (
     BRIDGE_CANDIDATES, SARIMA_ORDER_RULES, XGBOOST_CANDIDATES,
-    freeze_selection, select_candidate, validation_required_mask, verify_freeze,
+    fallback_ids_at_horizon, freeze_selection, select_candidate,
+    validation_required_mask, verify_freeze,
 )
 from abacus_core.tuning.benchmarks import SARIMA_ORDER_RULES as REGISTERED_SARIMA_RULES
 from abacus_core.tuning.registry import BRIDGE_PROFILES, XGBOOST_PROFILES
@@ -165,6 +166,56 @@ class SelectCandidateTests(unittest.TestCase):
         }
         result = select_candidate("bridge", 6, self.required, evaluations)
         self.assertEqual(result.selected_candidate_id, "A")
+
+    def test_the_tie_break_is_string_order_not_natural_order(self):
+        """`S10` sorts before `S2` as text; a natural-order mutant would pick `S2`."""
+        evaluations = {
+            "S2": self._complete_frame([1.0, 1.0, 1.0]),
+            "S10": self._complete_frame([1.0, 1.0, 1.0]),
+        }
+        result = select_candidate("sarima", 6, self.required, evaluations)
+        self.assertEqual(result.selected_candidate_id, "S10")
+
+    def test_the_fallback_folds_are_recorded_against_their_candidate(self):
+        evaluations = {
+            "S1": self._complete_frame([1.0, 1.0, 1.0]),
+            "S2": self._complete_frame([2.0, 2.0, 2.0]),
+        }
+        result = select_candidate(
+            "sarima", 6, self.required, evaluations, fallbacks={"S2": (3, 7)}
+        )
+        recorded = {row.candidate_id: row for row in result.trace}
+        self.assertEqual(recorded["S1"].fallback_folds, ())
+        self.assertEqual(recorded["S1"].n_fallback, 0)
+        self.assertEqual(recorded["S2"].fallback_folds, (3, 7))
+        self.assertEqual(recorded["S2"].n_fallback, 2)
+        # The label is evidence, never a scoring input: S2 still loses on MSE.
+        self.assertEqual(result.selected_candidate_id, "S1")
+
+    def test_each_horizon_is_handed_only_its_own_fallback_folds(self):
+        # S2 fell back on two folds at h=1 and one at h=6. Each selection sees only its own.
+        recorded = {"S2": {(1, 1): True, (4, 1): True, (2, 6): True}}
+        evaluations = {"S2": self._complete_frame([1.0, 1.0, 1.0])}
+        at_h1 = fallback_ids_at_horizon(recorded, 1)
+        at_h6 = fallback_ids_at_horizon(recorded, 6)
+        self.assertEqual(at_h1, {"S2": (1, 4)})
+        self.assertEqual(at_h6, {"S2": (2,)})
+        h1 = select_candidate("sarima", 1, self.required, evaluations, fallbacks=at_h1)
+        h6 = select_candidate("sarima", 6, self.required, evaluations, fallbacks=at_h6)
+        self.assertEqual(h1.trace[0].fallback_folds, (1, 4))
+        self.assertEqual(h1.trace[0].n_fallback, 2)
+        self.assertEqual(h6.trace[0].fallback_folds, (2,))
+        self.assertEqual(h6.trace[0].n_fallback, 1)
+
+    def test_fallback_folds_for_an_unevaluated_candidate_are_refused(self):
+        evaluations = {"S1": self._complete_frame([1.0, 1.0, 1.0])}
+        with self.assertRaisesRegex(ValueError, "were not evaluated"):
+            select_candidate("sarima", 6, self.required, evaluations, fallbacks={"S9": (1,)})
+
+    def test_a_repeated_fallback_fold_is_refused(self):
+        evaluations = {"S1": self._complete_frame([1.0, 1.0, 1.0])}
+        with self.assertRaisesRegex(ValueError, "repeat a fold id"):
+            select_candidate("sarima", 6, self.required, evaluations, fallbacks={"S1": (2, 2)})
 
     def test_empty_required_raises(self):
         with self.assertRaisesRegex(ValueError, "required validation mask is empty"):

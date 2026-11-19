@@ -7,10 +7,45 @@ import numpy as np
 import pandas as pd
 
 from abacus_core.benchmarks.harness import (
-    BENCHMARK_FRAME_COLUMNS, comparison_table, common_scoreable, describe_missing, split_validation_test,
-    summarize, validate_benchmark_frame,
+    BENCHMARK_FRAME_COLUMNS, comparison_table, common_scoreable, coverage_table, describe_missing,
+    headline_table,
+    split_validation_test, summarize, validate_benchmark_frame,
 )
 from abacus_core.experiment_contracts import ContractViolation
+
+
+class CoverageTableTests(unittest.TestCase):
+    """D-092 parity: no model drops a fold because another could not forecast there.
+
+    The headline metric is per model over its own origins, so the table that says *where*
+    each model scored is what tells a reader when two numbers are not like for like.
+    """
+
+    def setUp(self) -> None:
+        self.full = _frame([
+            {"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 1.0, "forecast": 1.0},
+            {"fold_id": 1, "h": 1, "origin": "2000-02-29", "target_value": 1.0, "forecast": 1.0},
+        ])
+        self.short = _frame([
+            {"fold_id": 0, "h": 1, "origin": "2000-01-31", "target_value": 1.0, "forecast": 1.0},
+        ])
+
+    def test_a_model_that_missed_a_fold_is_reported_rather_than_removed(self):
+        table = coverage_table({"full": self.full, "short": self.short}).set_index("model_id")
+        self.assertEqual(int(table.loc["full", "n_required"]), 2)
+        self.assertEqual(int(table.loc["full", "n_scored"]), 2)
+        self.assertEqual(int(table.loc["full", "n_missing"]), 0)
+        self.assertEqual(table.loc["full", "missing_folds"], "")
+        # The short model is present, with its shortfall named, not dropped from the table.
+        self.assertEqual(int(table.loc["short", "n_scored"]), 1)
+        self.assertEqual(int(table.loc["short", "n_missing"]), 1)
+        self.assertEqual(table.loc["short", "missing_folds"], "1")
+
+    def test_the_common_set_still_shrinks_for_the_like_for_like_calculation(self):
+        """Coverage is reported; the paired comparison still needs identical origins."""
+        common, missing = common_scoreable({"full": self.full, "short": self.short})
+        self.assertEqual(len(common), 1)
+        self.assertEqual(len(missing["short"]), 1)
 
 
 def _frame(rows):
@@ -265,6 +300,32 @@ class ComparisonTableTests(unittest.TestCase):
         self.assertEqual(missing["m"], {(1, 6, pd.Timestamp("2000-02-29"))})
         ao_row = table.loc[table["model_id"] == "ao"].iloc[0]
         self.assertEqual(int(ao_row["n_scored"]), 1)
+
+    def test_a_model_missing_a_fold_still_has_headline_metrics_on_its_own_rows(self):
+        ao = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 2.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 3.0, "forecast": 5.0},
+        ])
+        m = _frame([{"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 4.0}])
+        frames = {"ao": ao, "m": m}
+        headline = headline_table(frames, mase_denominators=self.mase_denominators, ao_model_id="ao")
+        adjusted, _, _ = comparison_table(
+            frames, mase_denominators=self.mase_denominators, ao_model_id="ao",
+        )
+        own = headline.loc[headline["model_id"] == "m"].iloc[0]
+        self.assertAlmostEqual(own["mae"], 2.0)
+        self.assertEqual(int(own["n_scored"]), 1)
+        self.assertEqual(int(own["n_missing"]), 1)
+        self.assertEqual(own["missing_folds"], "1")
+        ao_headline = headline.loc[headline["model_id"] == "ao"].iloc[0]
+        ao_adjusted = adjusted.loc[adjusted["model_id"] == "ao"].iloc[0]
+        self.assertEqual(int(ao_headline["n_scored"]), 2)
+        self.assertEqual(int(ao_adjusted["n_scored"]), 1)
+        self.assertAlmostEqual(ao_headline["mae"], 1.0)
+        self.assertAlmostEqual(ao_adjusted["mae"], 0.0)
+        self.assertFalse(any("paired" in column or "hac" in column for column in headline.columns))
+        self.assertNotIn("n_missing", adjusted.columns)
+        self.assertNotIn("missing_folds", adjusted.columns)
 
     def test_partial_fold_gap_restricts_every_model_to_shared_origins(self):
         # Reviewer's reported case (PR #217 review): a three-origin fold where one model has

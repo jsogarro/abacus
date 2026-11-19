@@ -38,8 +38,10 @@ class NotebookFullRunTest(unittest.TestCase):
         # A root, so the benchmark freeze, panels and tables are written and read back; the image has no git.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "run"
+            bundle = Path(directory) / "bundle"
             environment = {"ABACUS_CODE_COMMIT": "0" * 40, **os.environ, "ABACUS_GRAPH_WORKERS": "2",
-                           "ABACUS_6A_ROOT": str(root)}
+                           "ABACUS_6A_ROOT": str(root), "ABACUS_6A_BUNDLE": str(bundle),
+                           "ABACUS_6A_COMMIT": "0" * 40}
             result = subprocess.run(
                 [sys.executable, "-I", "-B", "-c", RUN_EXPORT, str(script)],
                 cwd=directory,
@@ -48,6 +50,8 @@ class NotebookFullRunTest(unittest.TestCase):
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("parity against FINAL_EDGES holds", result.stdout)
+            self.assertTrue((bundle / "manifest.json").is_file())
             self.check_benchmark_record(root)
         self.assertIn("Rows: 432", result.stdout)
         self.assertIn("Columns: 464", result.stdout)
@@ -63,7 +67,9 @@ class NotebookFullRunTest(unittest.TestCase):
         for period, freeze_digest in (("validation", None), ("test", freeze.digest)):
             stored = read_panel(root / "panels" / f"benchmarks-{period}", freeze_digest=freeze_digest)
             self.assertEqual(stored.panel["model_id"].nunique(), 6, period)
-        for name in ("a14-validation", "a14-test", "paired-loss-validation", "paired-loss-test"):
+        for name in ("a14-validation", "a14-test", "a14-headline-validation", "a14-headline-test",
+                     "a14-coverage-validation", "a14-coverage-test",
+                     "paired-loss-validation", "paired-loss-test", "sarima-fallbacks"):
             self.assertTrue((root / "benchmarks" / f"{name}.csv").is_file(), name)
 
 

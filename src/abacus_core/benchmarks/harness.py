@@ -255,6 +255,64 @@ def _assert_consistent_targets(frames: Mapping[str, pd.DataFrame]) -> None:
                 )
 
 
+_METRIC_COLUMNS = [
+    "model_id", "h", "n_scored", "mae", "rmse", "mase_mean", "mase_median",
+    "ratio_vs_ao", "directional_accuracy", "n_eff",
+]
+
+
+def _metric_rows(
+    model_id: str,
+    frame: pd.DataFrame,
+    *,
+    denom_key: pd.Series[float],
+    ao_mae_by_h: pd.Series[float],
+    prior_actuals: Mapping[int, "pd.Series[float]"] | None,
+) -> list[dict[str, object]]:
+    """One horizon's metric row for one model, on the rows ``frame`` already contains.
+
+    ``comparison_table`` passes the common-scoreable rows. ``headline_table`` passes
+    the model's own scored rows. The arithmetic is the same either way.
+    """
+    if frame.empty:
+        return []
+    work = frame.assign(_abs_error=(frame["forecast"] - frame["target_value"]).abs())
+    hits = _directional_hits(frame, prior_actuals or {})
+    rows: list[dict[str, object]] = []
+    for raw_h, group in work.groupby("h"):
+        h = cast(int, raw_h)
+        fold_ids = group["fold_id"].unique()
+        fold_scale = pd.Series([denom_key.get((fold_id, h), np.nan) for fold_id in fold_ids], index=fold_ids)
+        per_fold_mae = group.groupby("fold_id")["_abs_error"].mean()
+        scale = fold_scale.reindex(per_fold_mae.index).astype(float)
+        unusable = scale.index[~(np.isfinite(scale) & (scale > 0))]
+        if len(unusable):
+            raise ContractViolation(
+                f"{model_id} h={h}: scored fold(s) {sorted(int(f) for f in unusable)} have no finite "
+                "positive MASE denominator"
+            )
+        per_fold_mase = per_fold_mae / scale
+        h_hits = hits.loc[hits["h"] == h] if len(hits) else hits
+        counted = int(h_hits["counted"].sum()) if len(h_hits) else 0
+        rows.append({
+            "model_id": model_id, "h": h, "n_scored": int(len(group)),
+            "mae": float(group["_abs_error"].mean()),
+            "rmse": float(np.sqrt((group["_abs_error"] ** 2).mean())),
+            "mase_mean": float(per_fold_mase.mean()) if len(per_fold_mase) else np.nan,
+            "mase_median": float(per_fold_mase.median()) if len(per_fold_mase) else np.nan,
+            "ratio_vs_ao": _safe_ratio(float(group["_abs_error"].mean()), float(ao_mae_by_h.get(h, np.nan))),
+            "directional_accuracy": (float(h_hits["hit"].sum()) / counted if counted else np.nan),
+            "n_eff": float(len(group)) / h,
+        })
+    return rows
+
+
+def _ao_mae_by_h(frame: pd.DataFrame) -> pd.Series[float]:
+    if frame.empty:
+        return pd.Series(dtype=float)
+    return frame.assign(_abs_error=(frame["forecast"] - frame["target_value"]).abs()).groupby("h")["_abs_error"].mean()
+
+
 def comparison_table(
     frames: Mapping[str, pd.DataFrame],
     *,
@@ -290,51 +348,104 @@ def comparison_table(
         validate_benchmark_frame(frame, model_id=model_id)
     _assert_consistent_targets(frames)
     common, missing = common_scoreable(frames)
-    columns = [
-        "model_id", "h", "n_scored", "mae", "rmse", "mase_mean", "mase_median",
-        "ratio_vs_ao", "directional_accuracy", "n_eff",
-    ]
     if not common:
-        return pd.DataFrame(columns=columns), common, missing
+        return pd.DataFrame(columns=_METRIC_COLUMNS), common, missing
 
     denom_key = mase_denominators.set_index(["fold_id", "horizon_m"])["mase_denominator"]
     restricted = {model_id: _restrict(frame, common) for model_id, frame in frames.items()}
-    ao_mae_by_h = (
-        _restrict(frames[ao_model_id], common).assign(_abs_error=lambda f: (f["forecast"] - f["target_value"]).abs())
-        .groupby("h")["_abs_error"].mean()
-    )
-
-    rows = []
+    ao_mae = _ao_mae_by_h(restricted[ao_model_id])
+    rows: list[dict[str, object]] = []
     for model_id, frame in restricted.items():
-        work = frame.assign(_abs_error=(frame["forecast"] - frame["target_value"]).abs())
-        hits = _directional_hits(frame, prior_actuals or {})
-        for raw_h, group in work.groupby("h"):
-            h = cast(int, raw_h)
-            fold_ids = group["fold_id"].unique()
-            fold_scale = pd.Series([denom_key.get((fold_id, h), np.nan) for fold_id in fold_ids], index=fold_ids)
-            per_fold_mae = group.groupby("fold_id")["_abs_error"].mean()
-            scale = fold_scale.reindex(per_fold_mae.index).astype(float)
-            unusable = scale.index[~(np.isfinite(scale) & (scale > 0))]
-            if len(unusable):
-                raise ContractViolation(
-                    f"{model_id} h={h}: scored fold(s) {sorted(int(f) for f in unusable)} have no finite "
-                    "positive MASE denominator"
-                )
-            per_fold_mase = per_fold_mae / scale
-            h_hits = hits.loc[hits["h"] == h] if len(hits) else hits
-            counted = int(h_hits["counted"].sum()) if len(h_hits) else 0
-            rows.append({
-                "model_id": model_id, "h": h, "n_scored": int(len(group)),
-                "mae": float(group["_abs_error"].mean()),
-                "rmse": float(np.sqrt((group["_abs_error"] ** 2).mean())),
-                "mase_mean": float(per_fold_mase.mean()) if len(per_fold_mase) else np.nan,
-                "mase_median": float(per_fold_mase.median()) if len(per_fold_mase) else np.nan,
-                "ratio_vs_ao": _safe_ratio(float(group["_abs_error"].mean()), float(ao_mae_by_h.get(h, np.nan))),
-                "directional_accuracy": (float(h_hits["hit"].sum()) / counted if counted else np.nan),
-                "n_eff": float(len(group)) / h,
-            })
-    table = pd.DataFrame(rows, columns=columns).sort_values(["h", "model_id"]).reset_index(drop=True)
+        rows.extend(_metric_rows(
+            model_id, frame, denom_key=denom_key, ao_mae_by_h=ao_mae, prior_actuals=prior_actuals,
+        ))
+    table = pd.DataFrame(rows, columns=_METRIC_COLUMNS).sort_values(["h", "model_id"]).reset_index(drop=True)
     return table, common, missing
+
+
+def headline_table(
+    frames: Mapping[str, pd.DataFrame],
+    *,
+    mase_denominators: pd.DataFrame,
+    ao_model_id: str,
+    prior_actuals: Mapping[int, "pd.Series[float]"] | None = None,
+) -> pd.DataFrame:
+    """Each model's metrics on the origins it scored, plus that model's coverage.
+
+    Same metric columns as ``comparison_table``. No intersection: a model that missed
+    a fold is still scored on the folds it reached. ``n_required``, ``n_missing`` and
+    ``missing_folds`` come from ``coverage_table``. Paired-loss columns are not here;
+    those stay on the like-for-like table because two forecasts cannot be paired on
+    an origin one model lacks (D-094).
+
+    The ratio against ``ao_model_id`` uses that reference's absolute error on the
+    same origins this model scored. Where the reference itself missed one of those
+    origins, the ratio uses the origins both scored.
+    """
+    if ao_model_id not in frames:
+        raise ValueError(f"ao_model_id {ao_model_id!r} is not one of the benchmarks passed in")
+    coverage = coverage_table(frames)
+    denom_key = mase_denominators.set_index(["fold_id", "horizon_m"])["mase_denominator"]
+    ao_keys = _scored_keys(frames[ao_model_id], model_id=ao_model_id)
+    rows: list[dict[str, object]] = []
+    for model_id, frame in frames.items():
+        own = _scored_keys(frame, model_id=model_id)
+        model_frame = _restrict(frame, own)
+        shared = own & ao_keys
+        ao_mae = _ao_mae_by_h(_restrict(frames[ao_model_id], shared))
+        rows.extend(_metric_rows(
+            model_id, model_frame, denom_key=denom_key, ao_mae_by_h=ao_mae,
+            prior_actuals=prior_actuals,
+        ))
+    metrics = pd.DataFrame(rows, columns=_METRIC_COLUMNS)
+    extra = coverage[["model_id", "h", "n_required", "n_missing", "missing_folds"]]
+    table = extra.merge(metrics, on=["model_id", "h"], how="left")
+    columns = _METRIC_COLUMNS + ["n_required", "n_missing", "missing_folds"]
+    return table[columns].sort_values(["h", "model_id"]).reset_index(drop=True)
+
+
+def coverage_table(
+    frames: Mapping[str, pd.DataFrame],
+) -> pd.DataFrame:
+    """Per model and horizon: how many required origins it scored, and which folds it missed.
+
+    ``comparison_table`` answers "how good, on the origins every model reached".  This answers
+    the question that has to be read beside it: *did they all reach the same origins?*  D-092's
+    parity decision (Heera, 2026-11-18) is that no model is forced to drop a fold because
+    another could not forecast there, so a headline metric is computed on each model's own
+    coverage and this table is what tells a reader when two numbers are not like for like.
+
+    ``n_required`` is the union of every model's ``(fold_id, h, origin)`` keys, so a row is
+    required if any model produced it.  ``missing_folds`` names the folds this model did not
+    score at that horizon, which is the evidence a reader needs to exclude those origins from
+    a like-for-like comparison; ``comparison_table`` is the like-for-like table itself.
+    """
+    if not frames:
+        raise ValueError("frames must be nonempty")
+    for model_id, frame in frames.items():
+        validate_benchmark_frame(frame, model_id=model_id)
+    _assert_consistent_targets(frames)
+    scored = {model_id: _scored_keys(frame, model_id=model_id) for model_id, frame in frames.items()}
+    required: set[tuple[int, int, pd.Timestamp]] = set().union(
+        *(_frame_keys(frame) for frame in frames.values())
+    )
+    rows = []
+    for model_id in sorted(scored):
+        keys = scored[model_id]
+        for horizon in sorted({h for _, h, _ in required}):
+            wanted = {key for key in required if key[1] == horizon}
+            reached = {key for key in keys if key[1] == horizon}
+            missed = sorted({fold_id for fold_id, _, _ in wanted - reached})
+            rows.append({
+                "model_id": model_id,
+                "h": horizon,
+                "n_required": len(wanted),
+                "n_scored": len(reached & wanted),
+                "n_missing": len(wanted - reached),
+                "missing_folds": ";".join(str(fold_id) for fold_id in missed),
+            })
+    columns = ["model_id", "h", "n_required", "n_scored", "n_missing", "missing_folds"]
+    return pd.DataFrame(rows, columns=columns).sort_values(["h", "model_id"]).reset_index(drop=True)
 
 
 def describe_missing(missing: Mapping[str, set[tuple[int, int, pd.Timestamp]]]) -> list[str]:

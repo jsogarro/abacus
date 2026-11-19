@@ -82,9 +82,15 @@ def run_frozen_matrix(
     *,
     on_result: Callable[[FitResult], None] | None = None,
     workers: int = 1,
-    device: str = "cpu",
+    device: str = "cuda",
 ) -> tuple[FitResult, ...]:
-    """``run_matrix(specs, ...)`` once ``record`` verifies against ``expected`` and every spec is frozen."""
+    """``run_matrix(specs, ...)`` once ``record`` verifies against ``expected`` and every spec is frozen.
+
+    ``device`` defaults to ``cuda`` because DU-008 and Amendment 4 make the out-of-sample run
+    CUDA-only: a default of ``cpu`` let a registered run quietly produce CPU numbers that the
+    freeze could not distinguish from the registered path's. A caller that wants a development
+    run has to say ``device="cpu"`` and mean it.
+    """
     require_frozen(record, expected)
     cells = _cells(record)
     for spec in specs:
