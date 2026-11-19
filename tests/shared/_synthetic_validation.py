@@ -51,15 +51,20 @@ FDR IS AN EXPECTATION, SO IT IS NOT A PER-TRIAL TEST
 from __future__ import annotations
 
 import math
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import TypeVar
 
 import pandas as pd
 
 from abacus_core.experiment_contracts import EdgeSet
+from abacus_core.model.graph_parallel import parallel_map, usable_cpus
 from abacus_core.timing import FoldWindow
 
 from _mocks import EdgeEstimator, SyntheticEconomy
+
+_T = TypeVar("_T")
 
 
 class RecoveryFailure(AssertionError):
@@ -213,6 +218,32 @@ def assert_invariant_5(
     return report
 
 
+# Below this many seeds a fork costs more than it saves, and the fast tier's small sweeps keep
+# running in-process (a test double that counts calls in the parent sees every one).
+POOL_MIN_SEEDS = 64
+
+
+def sweep_workers(n_seeds: int) -> int:
+    """``ABACUS_SWEEP_WORKERS``, else usable CPUs for a long sweep and 1 for a short one; never above ``n_seeds``."""
+    raw = os.environ.get("ABACUS_SWEEP_WORKERS")
+    wanted = int(raw) if raw else (usable_cpus() if n_seeds >= POOL_MIN_SEEDS else 1)
+    return max(1, min(wanted, n_seeds))
+
+
+def _map_seeds(trial: Callable[[int], _T], seeds: Sequence[int], workers: int | None) -> list[_T]:
+    """``[trial(s) for s in seeds]`` in seed order, the tail forked across ``workers`` processes.
+
+    The first seed runs in this process, so anything ``trial`` memoises in shared state (the
+    fixed-b references) is built before the fork and inherited, not rebuilt in every worker.
+    """
+    seeds = list(seeds)
+    if not seeds:
+        return []
+    count = sweep_workers(len(seeds)) if workers is None else max(1, min(workers, len(seeds)))
+    head = parallel_map(trial, seeds[:1], 1)
+    return head + parallel_map(trial, seeds[1:], min(count, len(seeds) - 1) or 1)
+
+
 @dataclass(frozen=True)
 class FdrReport:
     """Mean false-discovery proportion over independent synthetic economies."""
@@ -239,6 +270,7 @@ def estimate_fdr(
     *,
     seeds: Sequence[int],
     economy_factory: Callable[[int], SyntheticEconomy] | None = None,
+    workers: int | None = None,
 ) -> FdrReport:
     """Run one economy per seed and collect the false-discovery proportions.
 
@@ -247,10 +279,7 @@ def estimate_fdr(
     not be measuring what this claims to measure.
     """
     build = economy_factory or (lambda s: SyntheticEconomy(seed=s))
-    trials = []
-    for seed in seeds:
-        economy = build(seed)
-        trials.append(run_recovery_trial(estimator_factory(), economy))
+    trials = _map_seeds(lambda seed: run_recovery_trial(estimator_factory(), build(seed)), seeds, workers)
     return FdrReport(trials=tuple(trials))
 
 
@@ -288,6 +317,7 @@ def global_null_rejection_rate(
     estimator_factory: Callable[[], EdgeEstimator],
     *,
     seeds: Sequence[int],
+    workers: int | None = None,
 ) -> float:
     """Fraction of economies with **no** true edge where the screen finds anything.
 
@@ -298,12 +328,11 @@ def global_null_rejection_rate(
     noisy than :func:`estimate_fdr` and is the better instrument for asking
     whether a screen's stated level is honest.
     """
-    rejections = 0
-    for seed in seeds:
-        economy = SyntheticEconomy(signal=0.0, seed=seed)
-        if run_recovery_trial(estimator_factory(), economy).n_discoveries > 0:
-            rejections += 1
-    return rejections / len(seeds) if seeds else 0.0
+    found = _map_seeds(
+        lambda seed: run_recovery_trial(estimator_factory(), SyntheticEconomy(signal=0.0, seed=seed)).n_discoveries > 0,
+        seeds, workers,
+    )
+    return sum(found) / len(found) if found else 0.0
 
 
 def assert_global_null_controlled(

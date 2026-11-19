@@ -25,7 +25,9 @@ POOL SIZE DIFFERS FROM THE WALK-FORWARD TESTS
 """
 from __future__ import annotations
 
+import os
 import unittest
+from unittest import mock
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import ClassVar
@@ -37,10 +39,13 @@ from abacus_core.timing import FoldWindow
 
 from _mocks import MockEdgeEstimator, MockNoGraphEstimator, SyntheticEconomy
 from _synthetic_validation import (
+    FdrReport,
     RecoveryFailure,
     assert_fdr_controlled,
     assert_global_null_controlled,
     estimate_fdr,
+    global_null_rejection_rate,
+    sweep_workers,
     assert_invariant_5,
     benjamini_hochberg,
     correlation_pvalue,
@@ -504,6 +509,50 @@ class HarnessContractTests(unittest.TestCase):
         """The harness builds its own fold, so a caller needs only an estimator."""
         report = run_recovery_trial(TrueEdgeOnlyEstimator(), SyntheticEconomy())
         self.assertTrue(report.passes())
+
+
+@dataclass
+class SeedSensitiveEstimator:
+    """Reports a different number of extra edges per economy, so trial order is observable."""
+
+    name: str = "seed-sensitive"
+    arm: str = "arm1"
+    horizon: int = HORIZON
+
+    def estimate(self, fold: FoldWindow, series_ids: Sequence[str],
+                 data: Mapping[str, Sequence[float]] | None = None) -> EdgeSet:
+        assert data is not None
+        extra = [("noise_0", "noise_1"), ("noise_1", "noise_0"), ("noise_0", "target")]
+        k = int(abs(data["target"][0]) * 1e6) % 4
+        return _edge_set(fold, [("driver", "target"), *extra[:k]], arm=self.arm)
+
+
+class PooledSweepTests(unittest.TestCase):
+    """The heavy tier's 1,000-seed loops fan out over processes; the answer must not change."""
+
+    POOL_SEEDS = list(range(20))
+
+    def test_pooled_fdr_trials_equal_the_serial_ones_in_seed_order(self) -> None:
+        serial = FdrReport(trials=tuple(
+            run_recovery_trial(SeedSensitiveEstimator(), SyntheticEconomy(seed=s)) for s in self.POOL_SEEDS))
+        pooled = estimate_fdr(SeedSensitiveEstimator, seeds=self.POOL_SEEDS, workers=2)
+        self.assertGreater(len({t.n_discoveries for t in serial.trials}), 1, "order must be observable")
+        self.assertEqual(len(pooled.trials), len(self.POOL_SEEDS))
+        self.assertEqual(pooled.trials, serial.trials)
+
+    def test_pooled_global_null_rate_equals_the_serial_one(self) -> None:
+        serial = global_null_rejection_rate(PromiscuousEstimator, seeds=self.POOL_SEEDS, workers=1)
+        pooled = global_null_rejection_rate(PromiscuousEstimator, seeds=self.POOL_SEEDS, workers=2)
+        self.assertEqual(pooled, serial)
+        self.assertEqual(pooled, 1.0)
+
+    def test_the_worker_count_comes_from_the_environment(self) -> None:
+        with mock.patch.dict(os.environ, {"ABACUS_SWEEP_WORKERS": "3"}):
+            self.assertEqual(sweep_workers(2000), 3)
+            self.assertEqual(sweep_workers(2), 2, "never more workers than seeds")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("ABACUS_SWEEP_WORKERS", None)
+            self.assertEqual(sweep_workers(4), 1, "a short sweep stays serial")
 
 
 if __name__ == "__main__":
