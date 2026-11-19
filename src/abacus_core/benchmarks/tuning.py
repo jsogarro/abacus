@@ -48,7 +48,8 @@ __all__ = (
     "XGBoostCandidate", "XGBOOST_CANDIDATES",
     "SarimaCandidate", "SARIMA_ORDER_RULES",
     "validation_required_mask",
-    "CandidateTraceRow", "SelectionResult", "select_candidate", "selection_trace_frame",
+    "CandidateTraceRow", "SelectionResult", "fallback_ids_at_horizon", "select_candidate",
+    "selection_trace_frame",
     "FrozenConfig", "freeze_selection", "verify_freeze",
 )
 
@@ -177,6 +178,27 @@ def _pooled_mse(frame: pd.DataFrame, required: set[tuple[int, int, pd.Timestamp]
         return 0, float("nan")
     error = (kept["forecast"] - kept["target_value"]).to_numpy(dtype=float)
     return int(len(kept)), float(np.mean(error ** 2))
+
+
+def fallback_ids_at_horizon(
+    recorded: Mapping[str, Mapping[tuple[int, int], object]],
+    horizon: int,
+) -> dict[str, tuple[int, ...]]:
+    """The fold ids that fell back at ``horizon``, and no other horizon's.
+
+    ``recorded`` maps a candidate id to ``{(fold_id, horizon): marker}``, the
+    shape the validation fit writes. Each horizon is handed only its own ids,
+    sorted, so a later horizon cannot inherit an earlier one's count.
+    """
+    if type(horizon) is not int:
+        raise ValueError(f"horizon must be an int, got {horizon!r}")
+    chosen: dict[str, tuple[int, ...]] = {}
+    for candidate_id, folds in recorded.items():
+        ids = tuple(sorted(fold_id for fold_id, key_horizon in folds if key_horizon == horizon))
+        if any(type(fold_id) is not int for fold_id in ids):
+            raise ValueError(f"{candidate_id!r} records a fallback fold id that is not an int")
+        chosen[str(candidate_id)] = ids
+    return chosen
 
 
 def select_candidate(

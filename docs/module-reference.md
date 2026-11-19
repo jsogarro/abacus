@@ -3605,11 +3605,15 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   own fixed scoreable mask, never the union of whichever candidates happen
   to produce a row, so one weak candidate can never shrink the mask every
   other candidate is judged against. `fallbacks` maps a candidate id to the
-  number of its folds that took C.5's airline substitution; it is recorded in
-  the trace and never used to score, because a fallback changes which model
-  produced a forecast, not which candidate is on trial. Refuses a count for a
-  candidate that was not evaluated, and a count that is not a non-negative
-  integer.
+  fold ids, at this horizon, whose fit took C.5's airline substitution. They
+  are recorded in the trace and never used to score, because a fallback changes
+  which model produced a forecast, not which candidate is on trial. Refuses a
+  candidate that was not evaluated, and a list that repeats a fold id.
+- `fallback_ids_at_horizon(recorded, horizon) -> dict[str, tuple[int, ...]]`:
+  the fold ids in `recorded` whose key is `(fold_id, horizon)`, sorted, one
+  tuple per candidate. A horizon is not handed another horizon's ids. The
+  SARIMA validation cell calls it when it builds `select_candidate`'s
+  `fallbacks`.
 - `select_order_by_aicc(...) -> SarimaOrderSearchResult`: the one S4 search.
   Defined in `benchmarks/sarima_baseline.py`. `sarima_order_selection`'s S4 branch
   calls it and maps `candidates` into `SarimaCandidate`. The fallback arguments

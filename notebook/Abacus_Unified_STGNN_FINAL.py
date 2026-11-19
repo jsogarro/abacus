@@ -5860,7 +5860,7 @@ print("6a.2.5:", len(t6a_paths), "fits written and read back with equal encoder 
 # freeze (D-087), and a validation run's panel carries no freeze digest. The timings are
 # a planning figure; the panel is what 6b scores.
 # 
-# `ABACUS_6A_DEVICE` (default `cpu`) may be `cuda`: the workers are then spawned, not forked, and each fits on the GPU, with cuBLAS, TF32 and cuDNN
+# `ABACUS_6A_DEVICE` defaults to `cuda`: the workers are then spawned, not forked, and each fits on the GPU, with cuBLAS, TF32 and cuDNN
 # set for deterministic refits; this cell builds every fit's inputs and the workers only fit (D-083). Before any other work it runs one real kernel in two spawned workers and raises if CUDA is unavailable or cannot run one, and
 # unless every fit ran on the GPU, in one device class, and recorded positive device memory. The registered run is CUDA-only; CPU and CUDA forecasts are not compared (D-080, DU-008).
 # `timing.json` records the device class and `gpu_hours`, the stage's wall clock for one GPU; `fit_hours` sums the fits' own seconds and counts workers that share a GPU once each.
@@ -6266,7 +6266,8 @@ from abacus_core.tuning.benchmarks import sarima_adapter
 from abacus_core.tuning.protocol import FIRST_TEST_FOLD_ID
 from abacus_core.model.artefacts import persist_benchmark_freeze
 from abacus_core.benchmarks.tuning import (
-    SARIMA_ORDER_RULES, freeze_selection, select_candidate, validation_required_mask, verify_freeze,
+    SARIMA_ORDER_RULES, fallback_ids_at_horizon, freeze_selection, select_candidate,
+    validation_required_mask, verify_freeze,
 )
 from abacus_core.experiment_contracts import ContractViolation
 
@@ -6401,14 +6402,7 @@ for t511_h in HORIZONS:
     t511_required = validation_required_mask(T511_VALIDATION_FOLDS[t511_h], t511_h, t312_trim[t511_h])
     t511_result = select_candidate(
         "sarima", t511_h, t511_required, SARIMA_CANDIDATE_VALIDATION_HARNESS,
-        fallbacks={
-            t511_candidate_id: sorted(
-                t511_fold_id
-                for (t511_fold_id, t511_key_h) in t511_folds
-                if t511_key_h == t511_h
-            )
-            for t511_candidate_id, t511_folds in SARIMA_CANDIDATE_VALIDATION_FALLBACKS.items()
-        },
+        fallbacks=fallback_ids_at_horizon(SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h),
     )
     SARIMA_SELECTIONS[t511_h] = t511_result
     t511_winner = next(c for c in SARIMA_ORDER_RULES if c.candidate_id == t511_result.selected_candidate_id)

@@ -496,15 +496,15 @@ class JointExecutionCellsTest(unittest.TestCase):
 
     def test_unknown_period_raises(self):
         with self.assertRaisesRegex(ValueError, "ABACUS_6A_PERIOD"):
-            run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "oos"})
+            run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "oos", "ABACUS_6A_DEVICE": "cpu"})
 
     def test_validation_without_the_201_matrix_raises_and_names_it(self):
         with self.assertRaisesRegex(RuntimeError, "#201"):
-            run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation"})
+            run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation", "ABACUS_6A_DEVICE": "cpu"})
 
     def test_a_validation_matrix_alone_is_not_approval(self):
         with self.assertRaisesRegex(RuntimeError, "approved selection"):
-            run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation"},
+            run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation", "ABACUS_6A_DEVICE": "cpu"},
                          {"t6a_validation_matrix": ("candidate",)})
 
     def test_the_smoke_cell_label_comparisons_hold_across_the_y_shapes(self):
@@ -537,10 +537,12 @@ class JointExecutionCellsTest(unittest.TestCase):
             path = Path(directory) / "selection.json"
             path.write_text(json.dumps([dataclasses.asdict(r) for r in rows(matrix)]))
             return run_exe_cell({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation",
+                                 "ABACUS_6A_DEVICE": "cpu",
                                  "ABACUS_6A_APPROVED_SELECTION": str(path)}, {"t6a_validation_matrix": matrix})
 
     def drive(self, environment, matrix, validation_matrix=None, *, report=(3, 3), exclusions=(), freeze=None,
-              preflight_error=None, overrides=None, commit_error=None, forecast=1.0):
+              preflight_error=None, overrides=None, commit_error=None, forecast=1.0,
+              use_registered_device=False, allow_missing_root=False):
         """Run the real EXE cell on stubs; return what it asked the helper, scaler, panels and frames for.
 
         The test period's freeze is a synthetic record (today's defaults, so its specs are ``matrix``'s
@@ -561,6 +563,16 @@ class JointExecutionCellsTest(unittest.TestCase):
         from abacus_core.tuning.freeze import synthetic_test_freeze
 
         record = freeze if freeze is not None else synthetic_test_freeze()
+        # The cell's default device is the registered CUDA path. These tests run on a
+        # machine with no GPU, so a test that is not about that default asks for CPU.
+        if "ABACUS_6A_DEVICE" not in environment and not use_registered_device:
+            environment = {"ABACUS_6A_DEVICE": "cpu", **environment}
+        # A full run with no root is refused before any fit. Tests that complete a run
+        # get a throwaway root; the one test of that refusal asks to leave it unset.
+        scratch_root = None
+        if "ABACUS_6A_ROOT" not in environment and not allow_missing_root:
+            scratch_root = tempfile.TemporaryDirectory()
+            environment = {**environment, "ABACUS_6A_ROOT": str(Path(scratch_root.name) / "run")}
 
         month_ends = STUB_MONTH_ENDS
 
@@ -682,6 +694,8 @@ class JointExecutionCellsTest(unittest.TestCase):
             "cpi_pi_target_frames": {}, "t425_cpi": 0, "t425b_cpi": {}, "t425b_components": {}, "T425A_LAG": 1,
             "CPI_NODE": "n0", "T6A_AUX_NODES": ("n1", "n2"), "VALIDATION_LABEL_BOUND": "2009-12",
             "t311_policies": {n: {"L_s": 1} for n in nodes}, "t311_first_vintages": {n: f"1990-0{i + 1}-01" for i, n in enumerate(nodes)},
+            "t312_d_by_fold": {0: "d0", 1: "d1"}, "t312_z_by_fold": {0: "z0", 1: "z1"}, "t312_overlap": (),
+            "GRAPH_WORKERS": 1, "fixedb_reference": "fixed-b", "FIXEDB_REF": "floor-30-cache",
             "t6a_aux": SimpleNamespace(
                 levels=pd.DataFrame(index=pd.PeriodIndex(month_ends, freq="M"), columns=list(nodes), dtype=float),
                 endpoint_known_at=pd.DataFrame(index=pd.PeriodIndex(month_ends, freq="M"), columns=list(nodes)),
@@ -690,13 +704,36 @@ class JointExecutionCellsTest(unittest.TestCase):
             "t6a_matrix": matrix, "t6a_validation_matrix": validation_matrix,
             "t6a_test_ids": {h: tuple(sorted({s.fold_id for s in matrix if s.horizon == h})) for h in {s.horizon for s in matrix}},
         }
+        def built_floor_graphs(pair, _definitions, *, ref_cache):
+            return tuple(
+                SimpleNamespace(floor=floor, horizon=pair.horizon, fold_id=pair.fold.fold_id)
+                for floor in (15, 20)
+            )
+
+        def graph_from_record(record, _nodes):
+            return SimpleNamespace(
+                edge_index=("built", record.horizon, record.fold_id, record.floor),
+                edge_type=("built-type", record.floor),
+            )
+
         with mock.patch.object(walkforward, "build_joint_fold_inputs_from_histories", helper), \
                 mock.patch.object(run_manifest, "resolve_code_commit", resolver), \
                 mock.patch.object(aux_labels, "build_auxiliary_labels", aux_build), \
                 mock.patch.object(walkforward, "run_matrix", run), mock.patch.object(walkforward, "ensemble", ensemble), \
                 mock.patch.object(walkforward, "cuda_preflight", preflight), \
-                mock.patch.object(oos, "load_authority", authority), mock.patch.object(oos, "run_frozen_matrix", run_frozen):
-            printed = run_exe_cell({"ABACUS_6A_WORKERS": "1", **environment}, namespace)
+                mock.patch.object(oos, "load_authority", authority), mock.patch.object(oos, "run_frozen_matrix", run_frozen), \
+                mock.patch("abacus_core.tuning.graph.PairFamilyInputs", SimpleNamespace), \
+                mock.patch("abacus_core.tuning.graph.load_graph_definitions", lambda: {}), \
+                mock.patch("abacus_core.tuning.graph.fixedb_keys_for", lambda _pair, _definitions: set()), \
+                mock.patch("abacus_core.tuning.graph.build_graphs_for_floors", built_floor_graphs), \
+                mock.patch("abacus_core.model.graph_parallel.parallel_map", lambda fn, keys, _workers: [fn(key) for key in keys]), \
+                mock.patch("abacus_core.model.graph_parallel.build_fixedb_refs", lambda *_args, **_kwargs: {}), \
+                mock.patch("abacus_core.tuning.bundle.fold_graph_from_record", graph_from_record):
+            try:
+                printed = run_exe_cell({"ABACUS_6A_WORKERS": "1", **environment}, namespace)
+            finally:
+                if scratch_root is not None:
+                    scratch_root.cleanup()
         return seen, folds, namespace, printed
 
     def check_the_calls(self, seen, folds, namespace, specs):
@@ -786,13 +823,16 @@ class JointExecutionCellsTest(unittest.TestCase):
             self.assertEqual({k: call.kwargs[k] for k in ("n_short_lags", "sd_window", "df_floor")},
                              {"n_short_lags": 6, "sd_window": 12, "df_floor": 30})
 
-    def test_a_freeze_at_another_df_floor_raises_before_any_frame_is_built(self):   # only floor-30 graphs exist here
+    def test_an_arm1_freeze_at_another_df_floor_is_built_before_the_frames(self):
         from abacus_core.model.run_specs import enumerate_runs
 
-        with self.assertRaisesRegex(ValueError, "df floor"):
-            self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, tuple(enumerate_runs(horizons=(6,), fold_ids=(0,))),
-                       freeze=self.retuned_freeze(15))
-        self.assertEqual(self.seen.frames, [])
+        matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
+        seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, freeze=self.retuned_freeze(15))[0]
+        self.assertTrue(seen.frames)                                         # the frames follow the graph, they are not skipped
+        self.assertTrue(seen.built)
+        for call in seen.built:
+            self.assertEqual(call.edges, (("built", 6, 0, 15), ("built-type", 15)))
+            self.assertEqual(call.kwargs["df_floor"], 15)
 
     def test_exe_runs_both_cases_with_aux(self):                       # #77, D-062: the labels are built, so forecast_all runs
         from abacus_core.model.run_specs import enumerate_runs
@@ -1127,7 +1167,7 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         matrix = tuple(enumerate_runs(horizons=(6,), fold_ids=(0,)))
         with self.assertRaisesRegex(ValueError, "needs an output root"):
-            self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)
+            self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, allow_missing_root=True)
         self.assertEqual((seen := self.seen).fit_writes, [])
         self.assertEqual(seen.panel_writes, [])
         self.assertEqual(seen.commit_calls, [])
@@ -1141,10 +1181,11 @@ class JointExecutionCellsTest(unittest.TestCase):
         # DU-008 and Amendment 4: the registered path is CUDA, so that is the default.
         with mock.patch("torch.cuda.is_available", return_value=False), \
                 self.assertRaisesRegex(RuntimeError, "CUDA is not available"):
-            self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)
+            self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, use_registered_device=True)
         with mock.patch("torch.cuda.is_available", return_value=True):
             self.assertEqual(
-                self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix)[0].device, "cuda"
+                self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, use_registered_device=True)[0].device,
+                "cuda",
             )
         with mock.patch("torch.cuda.is_available", return_value=True):
             self.assertEqual(
@@ -1207,6 +1248,14 @@ class JointExecutionCellsTest(unittest.TestCase):
         for message, rows in cases.items():
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message.strip()):
                 self.gate(rows)
+
+    def test_sarima_records_fallbacks_and_splits_them_by_horizon(self):
+        source = cell_source("03d17010")
+        self.assertIn(
+            "SARIMA_CANDIDATE_VALIDATION_FALLBACKS[t511_candidate.candidate_id] = t511_fallbacks",
+            source,
+        )
+        self.assertIn("fallback_ids_at_horizon(SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h)", source)
 
 
 ROOT_CELL_ID, PERSIST_CELL_ID = "t6a-root", "t6a24-persist"
