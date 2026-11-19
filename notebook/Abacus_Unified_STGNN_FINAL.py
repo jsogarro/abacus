@@ -384,6 +384,25 @@ def _as_timestamp(value):
     return stamp
 
 
+def load_events_by_series(path, series_ids):
+    """master_events rows for `series_ids`, one frame per series.
+
+    Missing and withdrawn versions are kept so that a later tombstone supersedes
+    an earlier finite version in select_versions_asof, which drops them after
+    selection.
+    """
+    events = pd.read_csv(
+        path,
+        usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
+        dtype={"series": "string", "version": "string", "state": "string", "value": "float64"},
+        parse_dates=["period_start", "period_end"],
+    )
+    events = events.loc[events["series"].isin(list(series_ids))].copy()
+    events["known_at"] = pd.to_datetime(events["known_at"], utc=True).dt.tz_localize(None)
+    events["version"] = events["version"].astype(str)
+    return {series: frame.reset_index(drop=True) for series, frame in events.groupby("series", observed=True)}
+
+
 def select_versions_asof(ev_s, asof, first_vintage, fallback=True):
     """One version per interval as known at `asof`.
 
@@ -405,6 +424,8 @@ def select_versions_asof(ev_s, asof, first_vintage, fallback=True):
         snap["vintage_proxy"] = False
         snap["proxy_vintage"] = pd.NaT
     snap = snap.drop_duplicates(["period_start", "period_end"], keep="last")
+    if "state" in snap.columns:
+        snap = snap.loc[snap["state"].eq("finite") & snap["value"].notna()]
     return snap
 
 
@@ -638,19 +659,7 @@ core = json.loads((t130_PROJECT_ROOT / "config/frozen_series_config_v1.json").re
 meta = json.loads((t130_PROJECT_ROOT / "config/series_config_metadata_v1.json").read_text(encoding="utf-8"))
 by_id = {row["id"]: row for row in registry["series"]}
 DEMO_SERIES = ["IPB50001N", "CPIAUCNS", "DCOILWTICO", "GASREGW", "ICNSA", "NFCI"]
-events = pd.read_csv(
-    t130_PROJECT_ROOT / "data/derived-v5/master_events.csv",
-    usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
-    dtype={"series": "string", "version": "string", "state": "string", "value": "float64"},
-    parse_dates=["period_start", "period_end"],
-)
-events = events.loc[events["series"].isin(DEMO_SERIES) & (events["state"] == "finite") & events["value"].notna()]
-events["known_at"] = pd.to_datetime(events["known_at"], utc=True).dt.tz_localize(None)
-events["version"] = events["version"].astype(str)
-events_by_series = {
-    series: frame.drop(columns=["state"]).reset_index(drop=True)
-    for series, frame in events.groupby("series", observed=True)
-}
+events_by_series = load_events_by_series(t130_PROJECT_ROOT / "data/derived-v5/master_events.csv", DEMO_SERIES)
 
 
 def policy_for(series):
@@ -887,19 +896,7 @@ for _series in _nodes:
         "log_or_arcsinh": _frozen.get("log_or_arcsinh"),
         "vintage_class": _meta["series"][_series]["vintage_class"],
     }
-_events = pd.read_csv(
-    t114a_PROJECT_ROOT / "data/derived-v5/master_events.csv",
-    usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
-    dtype={"series": "string", "version": "string", "state": "string", "value": "float64"},
-    parse_dates=["period_start", "period_end"],
-)
-_events = _events.loc[_events["series"].isin(_nodes) & (_events["state"] == "finite") & _events["value"].notna()]
-_events["known_at"] = pd.to_datetime(_events["known_at"], utc=True).dt.tz_localize(None)
-_events["version"] = _events["version"].astype(str)
-_by_series = {
-    _series: _frame.drop(columns=["state"]).reset_index(drop=True)
-    for _series, _frame in _events.groupby("series", observed=True)
-}
+_by_series = load_events_by_series(t114a_PROJECT_ROOT / "data/derived-v5/master_events.csv", _nodes)
 _asof = pd.Timestamp("1999-12-31")
 _history, _flags = monthly_history_asof(
     _by_series, _asof,
@@ -1498,19 +1495,7 @@ for t311_series in nodes:
     }
 t311_first_vintages = {t311_series: t311_meta["series"][t311_series]["first_vintage"] for t311_series in nodes}
 
-t311_events = pd.read_csv(
-    t311_PROJECT_ROOT / "data" / "derived-v5" / "master_events.csv",
-    usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
-    dtype={"series": "string", "version": "string", "state": "string", "value": "float64"},
-    parse_dates=["period_start", "period_end"],
-)
-t311_events = t311_events.loc[t311_events["series"].isin(nodes) & (t311_events["state"] == "finite") & t311_events["value"].notna()]
-t311_events["known_at"] = pd.to_datetime(t311_events["known_at"], utc=True).dt.tz_localize(None)
-t311_events["version"] = t311_events["version"].astype(str)
-t311_events_by_series = {
-    t311_series: frame.drop(columns=["state"]).reset_index(drop=True)
-    for t311_series, frame in t311_events.groupby("series", observed=True)
-}
+t311_events_by_series = load_events_by_series(t311_PROJECT_ROOT / "data" / "derived-v5" / "master_events.csv", nodes)
 
 t311_month_ends = set(pd.date_range("1990-01-31", "2025-12-31", freq="ME"))
 assert len(t311_month_ends) == 432
@@ -3454,7 +3439,7 @@ t341_digest = edges_digest(FINAL_EDGES)
 t341_second_digest = edges_digest(t341_second)
 t341_clock = graph_wall("pass2", t341_clock)
 t341_serial_control(GRANGER_RESULTS, (0, len(FOLD_ASOF) // 2, len(FOLD_ASOF) - 1))
-EDGES_DIGEST = "d8188bababe1b8446c19de739716196420556f997c9435c88e9d13e115ed7286"
+EDGES_DIGEST = "24a0b19baffc3812729f13f67047e6aaac265408def651081dbce6bbc36f2cda"
 assert edges_digest(FINAL_EDGES) == EDGES_DIGEST
 for t341_h in HORIZONS:
     t341_counts = [len(FINAL_EDGES[(t341_fold_id, t341_h)][0].edges) for t341_fold_id in range(len(FOLD_ASOF))]
@@ -4396,28 +4381,15 @@ assert T425A_LAG == int(t311_frozen["series"][CPI_NODE]["publication_lag_months"
 assert all(series not in t311_frozen["series"] for series in COMPONENT_NODES)
 assert list(t311_frozen["node_set"]["route_a_not_nodes"]) == list(COMPONENT_NODES)
 
-t425a_events = pd.read_csv(
-    t311_PROJECT_ROOT / "data" / "derived-v5" / "master_events.csv",
-    usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
-    dtype={"series": "string", "version": "string", "state": "string", "value": "float64"},
-    parse_dates=["period_start", "period_end"],
+t425a_events_by_series = load_events_by_series(
+    t311_PROJECT_ROOT / "data" / "derived-v5" / "master_events.csv", [CPI_NODE, *COMPONENT_NODES],
 )
-t425a_events = t425a_events.loc[
-    t425a_events["series"].isin([CPI_NODE, *COMPONENT_NODES])
-    & (t425a_events["state"] == "finite")
-    & t425a_events["value"].notna()
-].copy()
-t425a_events["known_at"] = pd.to_datetime(t425a_events["known_at"], utc=True).dt.tz_localize(None)
-t425a_events["version"] = t425a_events["version"].astype(str)
-t425a_events_by_series = {
-    t425a_series: frame.drop(columns=["state"]).reset_index(drop=True)
-    for t425a_series, frame in t425a_events.groupby("series", observed=True)
-}
 
 
 def t425a_first_release(series):
-    """The earliest known_at per reference month, for the lag measurement."""
+    """The earliest finite known_at per reference month, for the lag measurement."""
     rows = t425a_events_by_series[series]
+    rows = rows.loc[rows["state"].eq("finite")]
     months = pd.PeriodIndex(pd.DatetimeIndex(rows["period_end"]), freq="M")
     return pd.Series(rows["known_at"].to_numpy(), index=months).groupby(level=0).min()
 
@@ -4498,6 +4470,7 @@ def t425a_published_evidence(vector, origin, proxied):
     bound = origin.to_period("M") - T425A_LAG
     for series in COMPONENT_NODES:
         rows = t425a_events_by_series[series]
+        rows = rows.loc[rows["state"].eq("finite")]
         reference = pd.PeriodIndex(pd.DatetimeIndex(rows["period_end"]), freq="M")
         oldest = rows["known_at"].min()
         for month in vector.months:
@@ -5664,7 +5637,8 @@ if not ((CPI_NODE, *T6A_AUX_NODES) == tuple(t312_nodes) and len(T6A_AUX_NODES) =
     raise ValueError("the notebook's nodes are not the CPI node plus the 29 auxiliary predictors")
 t6a_grid = pd.PeriodIndex(month_ends, freq="M")
 t6a_aux = first_release_levels(
-    t311_events_by_series, t6a_grid, nodes=t312_nodes, first_vintages=t311_first_vintages,
+    {series: frame.loc[frame["state"].eq("finite")].drop(columns=["state"]) for series, frame in t311_events_by_series.items()},
+    t6a_grid, nodes=t312_nodes, first_vintages=t311_first_vintages,
     aggregate=lambda series, events: monthly_aggregate(events, t311_policies[series]),
     represent=lambda wide: represent_levels(wide, t311_policies),
 )
