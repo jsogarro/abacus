@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Decide whether a gate needs to do real work for this event.
 #
-# Both required checks (abacus-csv-quality, abacus-shared-tests) call this and
-# gate their expensive steps on the answer. The job itself always runs and
+# Both required checks call this (abacus-csv-quality directly, abacus-shared-tests
+# through the scope job of shared-tests.yml) and gate their expensive jobs on the answer. The job itself always runs and
 # always reports, so each required check name produces exactly one check run.
 #
 # This replaces a paths-ignore/paths pair of workflows. Path filters cannot say
@@ -13,7 +13,7 @@
 # running.
 #
 # Draft pull requests also yield run=false (see the pull_request branch), and
-# the shared-tests job yields run=false when every changed path is one it
+# the scope job of shared-tests.yml yields run=false when every changed path is one it
 # never reads (SHARED_UNREAD).
 #
 # Emits three lines on stdout in GITHUB_OUTPUT format:
@@ -36,7 +36,7 @@ DOC_ONLY='^(docs/|\.cursor/|\.vscode/|README\.md$|AGENTS\.md$|CLAUDE\.md$|\.gith
 # their parity check is cheap and runs on every event regardless.
 INVENTORY_INPUTS='^(data/|src/abacus_core/|config/|resources/|ci/|\.github/workflows/csv-quality\.yml$|\.github/scripts/)'
 
-# Paths the shared-tests job never reads. Verified 2026-10-11: no test under
+# Paths the shared-tests workflow never reads. Verified 2026-10-11: no test under
 # tests/ or notebook/tests, nor run_required_suite.py, mypy's file list or the
 # Dockerfile's COPY, references them. The suites resolve only config/, data/,
 # notebook/, research/, resources/, scripts/, src/, pyproject.toml and the
@@ -90,9 +90,10 @@ if [ -z "$changed" ]; then
   emit true true; exit 0
 fi
 
-# GITHUB_JOB is the job's key in its workflow file.
+# GITHUB_JOB is the job's key in its workflow file. shared-tests.yml decides
+# its scope in its "scope" job.
 unread="$DOC_ONLY"
-if [ "${GITHUB_JOB:-}" = "shared-tests" ]; then
+if [ "${GITHUB_JOB:-}" = "scope" ]; then
   unread="$DOC_ONLY|$SHARED_UNREAD"
 fi
 

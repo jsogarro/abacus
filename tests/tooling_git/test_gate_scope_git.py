@@ -41,7 +41,7 @@ class HeavyScopeTests(unittest.TestCase):
     def scope(self, event: str, **env: str) -> dict[str, str]:
         out = subprocess.run(
             ["bash", str(SCRIPT)], cwd=self.root, check=True, capture_output=True, text=True,
-            env={"PATH": os.environ["PATH"], **GIT_ENV, "GITHUB_EVENT_NAME": event, "GITHUB_JOB": "shared-tests",
+            env={"PATH": os.environ["PATH"], **GIT_ENV, "GITHUB_EVENT_NAME": event, "GITHUB_JOB": "scope",
                  "PR_BASE_SHA": self.base, "PR_HEAD_SHA": self.head, **env}).stdout
         return dict(line.split("=", 1) for line in out.split())
 

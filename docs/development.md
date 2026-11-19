@@ -567,14 +567,18 @@ Both workflows under `.github/workflows/` trigger on `pull_request` against
 read` only. `main`'s branch protection rule requires their specific check
 names, so neither job may be renamed casually.
 
-**`shared-tests.yml`** (`abacus-shared-tests`, `ubuntu-24.04`, 45-minute
-timeout) builds the same `abacus` Docker image developers use locally (via
+**`shared-tests.yml`** is six jobs (the last, `nightly-alert`, opens the nightly-failure issue). `scope` runs `nightly-block.sh` and
+`gate-scope.sh`. `required-suite` (`ubuntu-24.04`) builds the same `abacus` Docker image developers use locally (via
 `docker/build-push-action@v6` with GitHub Actions layer caching), records the
 resolved environment (`python --version`, `pip freeze`, `pip check`,
 uploaded as an artifact), then runs `python scripts/run_required_suite.py
 tests/shared notebook/tests tests/tooling` and mypy inside the
 image with the checkout bind-mounted read-write at `/work`. Mypy runs even if
-the required suite fails. Both workflows use `.github/scripts/gate-scope.sh`
+the required suite fails. `heavy-notebook` and `heavy-sweeps` run the heavy
+tier in parallel (below). `abacus-shared-tests` is the job that carries the
+required check name: it aggregates `scope`, `required-suite` and the two heavy
+jobs, failing on any failure or cancellation, and passing when a job was
+skipped because `gate-scope.sh` left it out. Both workflows use `.github/scripts/gate-scope.sh`
 to skip expensive steps when only documentation paths change or the pull
 request is a draft (marking it ready for review re-runs the gate); each
 required job still reports once. A new push to a pull request cancels that
@@ -584,23 +588,25 @@ also reports whether any input of the full inventory gate changed (`data/`,
 `.github/scripts/`). When none did, the job runs
 `check_csv_quality.py --parity-only`, which still checks notebook/export
 parity but does not replay the data, because the inventory verdict cannot
-differ from the one already required on `main`. The shared-tests job
-likewise skips its expensive steps when every changed path is one it never
+differ from the one already required on `main`. The shared-tests workflow
+likewise skips its expensive jobs when every changed path is one it never
 reads (`ci/`, `verification/`, the CSV workflow, the PR
 template, `.gitignore`); the list lives in `gate-scope.sh` as
 `SHARED_UNREAD`, and a new test that reads one of those paths must remove
 it from that list.
 
-The shared-tests job has two tiers. The fast tier (`tests/shared`,
+The shared-tests workflow has two tiers. The fast tier (`tests/shared`,
 `notebook/tests`, `tests/tooling`) runs on every non-draft pull request and
 takes a few minutes. The heavy tier (`tests/heavy`) executes the whole
-notebook once, end to end, and runs the 1,000-seed Granger sweeps; it takes
-over two hours on CI. It runs nightly on `main` and on a manual dispatch,
+notebook once, end to end (`heavy-notebook`, `test_notebook_full_run.py`),
+and runs the 1,000-seed Granger sweeps (`heavy-sweeps`,
+`test_phase3_granger_sweeps.py`), in parallel; the notebook job takes over two
+hours on CI. It runs nightly on `main` and on a manual dispatch,
 but not on a push to `main`. A pull request runs it only
 when it carries the `run-heavy` label and changes one of its inputs
 (`HEAVY_INPUTS` in `gate-scope.sh`: the notebook, `src/abacus_core/`,
 `data/`, `config/`, `resources/`, the harness helpers, the image and the
-shared workflow); adding the label re-runs the job. A nightly run that fails,
+shared workflow); adding the label re-runs the workflow. A nightly run in which any job fails,
 is cancelled or times out opens an issue, or comments on the open one. While
 that issue is open, `abacus-shared-tests` fails on every pull request
 (`nightly-block.sh`), so nothing merges to `main`; the pull request that fixes
@@ -622,7 +628,7 @@ gh run list --workflow shared-tests.yml --branch <branch> --limit 1   # find the
 or Actions → Shared and notebook tests → Run workflow, choosing the branch.
 A manual run always runs the heavy tier. Adding the `run-heavy` label does the
 same from the pull request itself. Link the run in the PR's Testing section. The
-manual run reports `abacus-shared-tests` on that commit, so a failure there
+manual run reports `abacus-shared-tests` on that commit, so a failure in any heavy job
 also shows on the pull request and blocks the merge. A docs-only or
 tooling-only pull request doesn't need it.
 

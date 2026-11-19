@@ -39,18 +39,27 @@ class NightlyAlert(unittest.TestCase):
         self.assertEqual(alert["permissions"].get("issues"), "write")
 
     def test_the_test_job_reads_issues_but_never_writes_them(self):
-        job = workflow()["jobs"]["shared-tests"]
+        job = workflow()["jobs"]["scope"]
         self.assertNotIn("gh issue create", runs(job))
         self.assertNotIn("gh issue comment", runs(job))
         self.assertEqual(job["permissions"].get("issues"), "read")
 
     def test_the_block_runs_right_after_checkout_on_every_pull_request(self):
         # Before the scope check, which would otherwise skip the job's work on a docs-only pull request.
-        steps = workflow()["jobs"]["shared-tests"]["steps"]
+        steps = workflow()["jobs"]["scope"]["steps"]
         self.assertIn("checkout", steps[0]["uses"])
         first = steps[1]
         self.assertIn("nightly-block.sh", first["run"])
         self.assertEqual(first["if"], "github.event_name == 'pull_request'")
+
+    def test_required_check_aggregates_every_other_job(self):
+        jobs = workflow()["jobs"]
+        agg = jobs["shared-tests"]
+        self.assertEqual(agg["name"], "abacus-shared-tests")   # pinned in main's ruleset
+        self.assertEqual(agg["if"], "always()")
+        self.assertEqual(set(agg["needs"]), set(jobs) - {"shared-tests", "nightly-alert"})
+        self.assertEqual(set(jobs["nightly-alert"]["needs"]), set(jobs) - {"nightly-alert"})
+        self.assertEqual([j for j, v in jobs.items() if v.get("name") == "abacus-shared-tests"], ["shared-tests"])
 
     def test_alert_and_block_share_one_issue_title(self):
         flow = workflow()

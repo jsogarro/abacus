@@ -36,21 +36,24 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  shared-tests:
-    # Keep this name stable: main's ruleset requires this check by name.
-    name: abacus-shared-tests
+  scope:
+    # Decides, once, what the other jobs do. Also refuses a pull request while
+    # the nightly run on main is broken (before the scope check, so a docs-only
+    # pull request is blocked too). abacus-shared-tests fails if this job does.
     runs-on: ubuntu-24.04
-    timeout-minutes: 360
+    timeout-minutes: 10
     permissions:
       contents: read
       issues: read   # nightly-block.sh looks up the nightly-failure issue
+    outputs:
+      run: ${{ steps.scope.outputs.run }}
+      heavy: ${{ steps.scope.outputs.heavy }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
       - name: Refuse while the nightly run on main is broken
-        # Before the scope check, so a docs-only pull request is blocked too.
         if: github.event_name == 'pull_request'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -65,13 +68,76 @@ jobs:
           PR_DRAFT: ${{ github.event.pull_request.draft }}
           PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
         run: bash ./.github/scripts/gate-scope.sh >> "$GITHUB_OUTPUT"
+
+  heavy-notebook:
+    # Full notebook execution (~200 min). Parallel with heavy-sweeps; does not
+    # run the required suite. Over two hours: runs nightly, on dispatch, and on
+    # a pull request labelled run-heavy that changes one of its inputs.
+    needs: scope
+    if: needs.scope.outputs.run == 'true' && needs.scope.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the project image
+        # Same layer cache as abacus-shared-tests.
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: abacus:latest
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Heavy suite, full notebook execution
+        run: >-
+          docker run --rm -v "$PWD":/work -w /work abacus
+          python scripts/run_required_suite.py tests/heavy
+          --pattern test_notebook_full_run.py
+
+  heavy-sweeps:
+    needs: scope
+    if: needs.scope.outputs.run == 'true' && needs.scope.outputs.heavy == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the project image
+        # Same layer cache as abacus-shared-tests.
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: abacus:latest
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Heavy suite, 1,000-seed Granger sweeps
+        run: >-
+          docker run --rm -v "$PWD":/work -w /work abacus
+          python scripts/run_required_suite.py tests/heavy
+          --pattern test_phase3_granger_sweeps.py
+
+  required-suite:
+    # The fast tier: pre-push gate, image, required suite, mypy. Runs in
+    # parallel with the heavy jobs. Its own name, NOT the pinned check name;
+    # shared-tests below aggregates it.
+    needs: scope
+    if: needs.scope.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Pre-push gate against real git (runner host; the image has no git)
-        if: steps.scope.outputs.run == 'true'
         run: python3 scripts/run_required_suite.py tests/tooling_git
       - uses: docker/setup-buildx-action@v3
-        if: steps.scope.outputs.run == 'true'
       - name: Build the project image
-        if: steps.scope.outputs.run == 'true'
         # Layer cache in the Actions cache: a commit that leaves the Dockerfile
         # and the requirement files untouched restores the image instead of
         # rebuilding it (~108 s measured on 2026-09-19).
@@ -83,42 +149,73 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Record the resolved environment
-        if: steps.scope.outputs.run == 'true'
         run: |
           docker run --rm abacus python --version | tee ci-environment.txt
           docker run --rm abacus python -m pip freeze >> ci-environment.txt
           docker run --rm abacus python -m pip check
       - name: Required suite (shared, notebook, tooling)
-        if: steps.scope.outputs.run == 'true'
         run: >-
           docker run --rm -v "$PWD":/work -w /work abacus
           python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling
-      - name: Heavy suite (full notebook execution, 1,000-seed sweeps)
-        # Over two hours on this runner. Runs nightly, on a manual dispatch, and
-        # on a pull request labelled run-heavy that changes one of its inputs;
-        # gate-scope.sh decides.
-        if: steps.scope.outputs.run == 'true' && steps.scope.outputs.heavy == 'true'
-        run: >-
-          docker run --rm -v "$PWD":/work -w /work abacus
-          python scripts/run_required_suite.py tests/heavy
       - name: Typecheck the shared package and required-suite runner
-        if: (success() || failure()) && steps.scope.outputs.run == 'true'
+        if: success() || failure()
         run: >-
           docker run --rm -v "$PWD":/work -w /work abacus
           python -m mypy --cache-dir /tmp/abacus-mypy-cache
       - uses: actions/upload-artifact@v4
-        if: always() && steps.scope.outputs.run == 'true'
+        if: always()
         with:
           name: resolved-test-environment
           path: ci-environment.txt
+
+  shared-tests:
+    # Keep this name stable: main's ruleset requires this check by name (the
+    # check name is the `name:` below, not the job key). A thin aggregator: one
+    # required check carries the verdict of every other job. always(), not
+    # !cancelled(): a cancelled workflow must report red here, since a skipped
+    # required check counts as passing for merge.
+    name: abacus-shared-tests
+    needs: [scope, required-suite, heavy-notebook, heavy-sweeps]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every gated job passed or was legitimately skipped
+        env:
+          SCOPE: ${{ needs.scope.result }}
+          RUN: ${{ needs.scope.outputs.run }}
+          HEAVY: ${{ needs.scope.outputs.heavy }}
+          REQUIRED: ${{ needs.required-suite.result }}
+          NOTEBOOK: ${{ needs.heavy-notebook.result }}
+          SWEEPS: ${{ needs.heavy-sweeps.result }}
+        run: |
+          echo "scope=$SCOPE run=$RUN heavy=$HEAVY required-suite=$REQUIRED notebook=$NOTEBOOK sweeps=$SWEEPS"
+          [ "$SCOPE" = success ] || { echo "::error::scope job: $SCOPE"; exit 1; }
+          # required-suite is skipped only when scope said run=false (docs-only, draft)
+          if [ "$RUN" = true ]; then
+            [ "$REQUIRED" = success ] || { echo "::error::required-suite: $REQUIRED"; exit 1; }
+          else
+            [ "$REQUIRED" = skipped ] || { echo "::error::required-suite: $REQUIRED"; exit 1; }
+          fi
+          # heavy jobs: success when they ran, skipped when scope left them out
+          for r in "$NOTEBOOK" "$SWEEPS"; do
+            if [ "$RUN" = true ] && [ "$HEAVY" = true ]; then want=success; else want=skipped; fi
+            [ "$r" = "$want" ] || { echo "::error::heavy job: $r (expected $want)"; exit 1; }
+          done
 
   nightly-alert:
     # Nobody watches a scheduled run, so a red nightly must leave a trace. A job
     # of its own, because a job killed by timeout-minutes runs none of its later
     # steps: this one still runs after a failure, a cancellation or a timeout.
     # One open issue collects every failure: later nights comment on it.
-    needs: shared-tests
-    if: always() && github.event_name == 'schedule' && needs.shared-tests.result != 'success'
+    needs: [scope, required-suite, heavy-notebook, heavy-sweeps, shared-tests]
+    if: >-
+      always() && github.event_name == 'schedule' && (
+        needs.scope.result != 'success' ||
+        needs.required-suite.result != 'success' ||
+        needs.heavy-notebook.result != 'success' ||
+        needs.heavy-sweeps.result != 'success' ||
+        needs.shared-tests.result != 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -128,7 +225,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          RESULT: ${{ needs.shared-tests.result }}
+          RESULT: scope=${{ needs.scope.result }} required=${{ needs.required-suite.result }} notebook=${{ needs.heavy-notebook.result }} sweeps=${{ needs.heavy-sweeps.result }} shared=${{ needs.shared-tests.result }}
         run: |
           title="$NIGHTLY_ISSUE_TITLE"
           open=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')

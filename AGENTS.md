@@ -61,8 +61,12 @@ Read this before making changes.
     `python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling`,
     followed by mypy for the shared package and required-suite runner even if
     a suite fails.
+    These steps run in a `required-suite` job; `abacus-shared-tests` itself is
+    a thin job that passes only when `required-suite` and the heavy jobs below
+    passed or were legitimately skipped.
     The heavy tier, `tests/heavy` (one full notebook execution and the
-    1,000-seed Granger sweeps, over two hours on CI), runs nightly on `main`,
+    1,000-seed Granger sweeps, over two hours on CI; two parallel jobs,
+    `heavy-notebook` and `heavy-sweeps`), runs nightly on `main`,
     not on pull requests. Add the `run-heavy` label to a pull request that
     changes the notebook or anything it reads to run it there too; a failed
     nightly run opens an issue, and while it is open `abacus-shared-tests`
