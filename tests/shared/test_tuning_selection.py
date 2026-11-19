@@ -172,6 +172,12 @@ class SelectMinMseTest(unittest.TestCase):
         self.assertEqual(select_min_mse(evaluations), "C-A1-N1-G15")
         self.assertEqual(select_min_mse(list(reversed(evaluations))), "C-A1-N1-G15")
 
+    def test_the_tie_break_is_string_order_not_natural_order(self) -> None:
+        """`I-N10` sorts before `I-N2` as text; a natural-order mutant would pick `I-N2`."""
+        evaluations = [Evaluation("I-N2", 0.25), Evaluation("I-N10", 0.25)]
+        self.assertEqual(select_min_mse(evaluations), "I-N10")
+        self.assertEqual(select_min_mse(list(reversed(evaluations))), "I-N10")
+
     def test_no_complete_candidate_is_refused(self) -> None:
         with self.assertRaises(ContractViolation):
             select_min_mse([Evaluation("I-broken", 0.01, complete=False)])

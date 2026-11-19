@@ -14,7 +14,11 @@ building one per assertion.
 
 from __future__ import annotations
 
+import hashlib
 import io
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from collections.abc import Mapping, Sequence
 from contextlib import redirect_stdout
@@ -23,9 +27,11 @@ from unittest import mock
 import numpy as np
 
 from abacus_core import timing
-from abacus_core.experiment_contracts import ContractViolation
+from abacus_core.experiment_contracts import ContractViolation, ExperimentRun
 from abacus_core.tuning import cli, search
-from abacus_core.tuning.providers import ReadinessError
+from abacus_core.tuning import bundle as bundle_module
+from abacus_core.tuning.bundle import write_bundle
+from abacus_core.tuning.providers import ReadinessError, SyntheticProvider
 from abacus_core.tuning.protocol import (
     FIRST_TEST_FOLD_ID,
     Cell,
@@ -41,6 +47,7 @@ from abacus_core.tuning.registry import (
 )
 from abacus_core.tuning.search import (
     CandidateSettings,
+    CandidateTrace,
     HeadScreenRecord,
     ResultRecord,
     StagedCellSelection,
@@ -50,6 +57,7 @@ from abacus_core.tuning.search import (
     run_plan,
     run_staged_search,
 )
+from test_tuning_bundle import PROJECT_ROOT, records_for as bundle_records_for
 from test_tuning_search import quarterly_geometry
 
 #: The DU-007 recorded digests, copied from docs/DECISIONS.md.  A change here is a
@@ -445,23 +453,190 @@ class RunPlanUnchangedTest(unittest.TestCase):
 
 
 class RunValidationCommandTest(unittest.TestCase):
-    def test_run_validation_refuses_and_fits_nothing(self) -> None:
+    def test_run_validation_requires_the_bundle_the_device_and_an_output(self) -> None:
+        for argv in (
+            ["run-validation"],
+            ["run-validation", "--inputs", "bundle"],
+            ["run-validation", "--inputs", "bundle", "--device", "cpu"],
+            ["run-validation", "--inputs", "bundle", "--output", "out.json"],
+        ):
+            with self.subTest(argv=argv):
+                with mock.patch("sys.stderr", io.StringIO()):
+                    with self.assertRaises(SystemExit) as raised:
+                        cli.main(argv)
+                self.assertEqual(raised.exception.code, 2)
+
+    def test_run_validation_refuses_an_unusable_bundle_and_fits_nothing(self) -> None:
         buffer = io.StringIO()
         with mock.patch.object(
-            search, "run_plan", side_effect=AssertionError("run_plan must not be called")
-        ), mock.patch.object(
             search,
             "run_staged_search",
             side_effect=AssertionError("run_staged_search must not be called"),
         ):
             with redirect_stdout(buffer):
-                exit_code = cli.main(["run-validation"])
-        output = buffer.getvalue()
+                exit_code = cli.main(
+                    [
+                        "run-validation",
+                        "--inputs",
+                        str(Path(tempfile.gettempdir()) / "no-such-bundle"),
+                        "--device",
+                        "cpu",
+                        "--output",
+                        str(Path(tempfile.gettempdir()) / "never-written.json"),
+                    ]
+                )
 
         self.assertEqual(exit_code, 1)
-        self.assertIn("run-validation: refused", output)
-        self.assertIn("readiness: blocked", output)
-        self.assertIn("fits performed: 0", output)
+        self.assertIn("the input bundle is unusable", buffer.getvalue())
+
+    def test_run_validation_records_the_device_and_the_selection(self) -> None:
+        inputs = SyntheticProvider(periods=60, train_months=36, horizons=(1,)).canonical_inputs
+        records = bundle_records_for(inputs)
+        cell = Cell(horizon=1, supervision="cpi_only")
+        settings = CandidateSettings(
+            candidate_id="A4",
+            stage="initial_profiles",
+            head_id="A4",
+            neural_id="N9",
+            base_neural_id=None,
+            lambda_weight=0.0,
+            df_floor=30,
+        )
+        trace = CandidateTrace(
+            candidate_id="A4", stage="initial_profiles", loss=0.5, complete=True, eligible=True
+        )
+        run = StagedSearchRun(
+            plan_digest=SearchPlan.baseline().digest,
+            registry_digest="0" * 64,
+            stages=(),
+            head_screen_evaluations=0,
+            stage_outcomes=(),
+            selections=(
+                StagedCellSelection(
+                    cell=cell,
+                    candidate_id="A4",
+                    settings=settings,
+                    loss=0.5,
+                    retained_heads=("A4",),
+                    retained_profiles=("N9",),
+                    trace=(trace,),
+                ),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            out = Path(directory) / "selection.json"
+            bundle_path = Path(directory) / "bundle"
+            write_bundle(
+                inputs,
+                records,
+                bundle_path,
+                code_commit="0" * 40,
+                project_root=PROJECT_ROOT,
+            )
+            buffer = io.StringIO()
+            with mock.patch.object(search, "run_staged_search", return_value=run):
+                with redirect_stdout(buffer):
+                    exit_code = cli.main(
+                        [
+                            "run-validation",
+                            "--inputs",
+                            str(bundle_path),
+                            "--device",
+                            "cpu",
+                            "--output",
+                            str(out),
+                        ]
+                    )
+
+            self.assertEqual(exit_code, 0)
+            document = json.loads(out.read_text(encoding="utf-8"))
+            receipt = Path(str(out) + ".sha256").read_text(encoding="ascii")
+            self.assertEqual(
+                receipt,
+                hashlib.sha256(out.read_bytes()).hexdigest() + "  " + document["started_at_utc"] + "\n",
+            )
+
+        self.assertEqual(document["device"], "cpu")
+        self.assertEqual(document["selections"][0]["candidate_id"], "A4")
+        self.assertEqual(document["selections"][0]["head_id"], "A4")
+        self.assertEqual(document["selections"][0]["df_floor"], 30)
+        self.assertEqual(document["selections"][0]["trace"][0]["candidate_id"], "A4")
+        self.assertIn("selections:", buffer.getvalue())
+        # DU-008 / Amendment 4: a CPU run says so, and the document records it.
+        self.assertIn("is not the registered CUDA path", buffer.getvalue())
+        self.assertFalse(document["registered_device"])
+
+    def test_run_validation_refuses_an_edited_pre_registration(self) -> None:
+        """Recording the hash is not pinning it: an edited file must stop the run."""
+        inputs = SyntheticProvider(periods=60, train_months=36, horizons=(1,)).canonical_inputs
+        records = bundle_records_for(inputs)
+        with tempfile.TemporaryDirectory() as directory:
+            bundle_path = Path(directory) / "bundle"
+            write_bundle(
+                inputs,
+                records,
+                bundle_path,
+                code_commit="0" * 40,
+                project_root=PROJECT_ROOT,
+            )
+            buffer = io.StringIO()
+            with mock.patch.object(ExperimentRun, "FROZEN_PREREG_HASH", "0" * 64):
+                with mock.patch.object(
+                    search,
+                    "run_staged_search",
+                    side_effect=AssertionError("run_staged_search must not be called"),
+                ):
+                    with redirect_stdout(buffer):
+                        exit_code = cli.main(
+                            [
+                                "run-validation",
+                                "--inputs",
+                                str(bundle_path),
+                                "--device",
+                                "cpu",
+                                "--output",
+                                str(Path(directory) / "never-written.json"),
+                            ]
+                        )
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("is not the frozen pre-registration", buffer.getvalue())
+
+    def test_run_validation_refuses_a_bundle_from_another_tree(self) -> None:
+        """The bundle names the tree it was built from; a different tree must not run it."""
+        inputs = SyntheticProvider(periods=60, train_months=36, horizons=(1,)).canonical_inputs
+        records = bundle_records_for(inputs)
+        with tempfile.TemporaryDirectory() as directory:
+            bundle_path = Path(directory) / "bundle"
+            write_bundle(
+                inputs,
+                records,
+                bundle_path,
+                code_commit="0" * 40,
+                project_root=PROJECT_ROOT,
+            )
+            buffer = io.StringIO()
+            with mock.patch.object(bundle_module, "code_digest", return_value="f" * 64):
+                with mock.patch.object(
+                    search,
+                    "run_staged_search",
+                    side_effect=AssertionError("run_staged_search must not be called"),
+                ):
+                    with redirect_stdout(buffer):
+                        exit_code = cli.main(
+                            [
+                                "run-validation",
+                                "--inputs",
+                                str(bundle_path),
+                                "--device",
+                                "cpu",
+                                "--output",
+                                str(Path(directory) / "never-written.json"),
+                            ]
+                        )
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("was built from another tree", buffer.getvalue())
 
     def test_the_other_commands_still_work(self) -> None:
         for argv in (["plan"], ["registry"]):

@@ -30,6 +30,8 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 
+import math
+
 import numpy as np
 import pandas as pd
 
@@ -46,7 +48,8 @@ __all__ = (
     "XGBoostCandidate", "XGBOOST_CANDIDATES",
     "SarimaCandidate", "SARIMA_ORDER_RULES",
     "validation_required_mask",
-    "CandidateTraceRow", "SelectionResult", "select_candidate",
+    "CandidateTraceRow", "SelectionResult", "fallback_ids_at_horizon", "select_candidate",
+    "selection_trace_frame",
     "FrozenConfig", "freeze_selection", "verify_freeze",
 )
 
@@ -141,6 +144,15 @@ class CandidateTraceRow:
     n_required: int
     n_scored: int
     pooled_mse: float
+    #: The folds whose fit took C.5's labelled airline substitution at **this** horizon.
+    #: Amendment 4 registers the substitution as labelled, so the fold ids travel with the
+    #: trace: a count alone tells a reader the model changed but not where, which is not
+    #: enough to audit or to exclude those origins.
+    fallback_folds: tuple[int, ...] = ()
+
+    @property
+    def n_fallback(self) -> int:
+        return len(self.fallback_folds)
 
 
 @dataclass(frozen=True)
@@ -168,11 +180,33 @@ def _pooled_mse(frame: pd.DataFrame, required: set[tuple[int, int, pd.Timestamp]
     return int(len(kept)), float(np.mean(error ** 2))
 
 
+def fallback_ids_at_horizon(
+    recorded: Mapping[str, Mapping[tuple[int, int], object]],
+    horizon: int,
+) -> dict[str, tuple[int, ...]]:
+    """The fold ids that fell back at ``horizon``, and no other horizon's.
+
+    ``recorded`` maps a candidate id to ``{(fold_id, horizon): marker}``, the
+    shape the validation fit writes. Each horizon is handed only its own ids,
+    sorted, so a later horizon cannot inherit an earlier one's count.
+    """
+    if type(horizon) is not int:
+        raise ValueError(f"horizon must be an int, got {horizon!r}")
+    chosen: dict[str, tuple[int, ...]] = {}
+    for candidate_id, folds in recorded.items():
+        ids = tuple(sorted(fold_id for fold_id, key_horizon in folds if key_horizon == horizon))
+        if any(type(fold_id) is not int for fold_id in ids):
+            raise ValueError(f"{candidate_id!r} records a fallback fold id that is not an int")
+        chosen[str(candidate_id)] = ids
+    return chosen
+
+
 def select_candidate(
     family: str,
     h: int,
     required: set[tuple[int, int, pd.Timestamp]],
     evaluations: Mapping[str, pd.DataFrame],
+    fallbacks: Mapping[str, Sequence[int]] | None = None,
 ) -> SelectionResult:
     """Pick the candidate with minimum pooled MSE on the fixed validation mask ``required``.
 
@@ -181,13 +215,38 @@ def select_candidate(
     horizon. A candidate is eligible only when its own scored rows cover ``required`` completely
     (``n_scored == len(required)``); an incomplete candidate is recorded in the trace with its
     partial pooled MSE for visibility, but it cannot win. Ties among eligible candidates with
-    exactly equal pooled MSE break on the lowest ``candidate_id`` (the registry's own listed
-    order). Raises if no candidate is eligible, rather than silently reporting a partial winner.
+    exactly equal pooled MSE break on the lowest ``candidate_id`` in ordinary string order --
+    not registry order, which would put ``X2`` before ``X10``. Raises if no candidate is
+    eligible, rather than silently reporting a partial winner.
+
+    ``fallbacks`` maps a candidate id to the fold ids whose fit took the C.5 airline
+    substitution **at this horizon**. It is recorded, never used to score: a fallback changes
+    which model produced a forecast, not which candidate is on trial, and dropping it is what
+    made an S2 winner indistinguishable from one fitted under S2's own order. A caller that
+    passes a whole-ladder count instead of this horizon's ids would label every horizon with
+    the same number, so the ids are required rather than a count.
     """
     if not required:
         raise ValueError(f"{family} h={h}: required validation mask is empty")
     if not evaluations:
         raise ValueError(f"{family} h={h}: no candidates were evaluated")
+    substituted: dict[str, tuple[int, ...]] = {}
+    for candidate_id, folds in (fallbacks or {}).items():
+        resolved = tuple(folds)
+        if any(type(fold_id) is not int for fold_id in resolved):
+            raise ValueError(
+                f"{family} h={h}: fallback folds for {candidate_id!r} must be fold ids"
+            )
+        if len(set(resolved)) != len(resolved):
+            raise ValueError(
+                f"{family} h={h}: fallback folds for {candidate_id!r} repeat a fold id"
+            )
+        substituted[candidate_id] = resolved
+    unknown = sorted(set(substituted) - set(evaluations))
+    if unknown:
+        raise ValueError(
+            f"{family} h={h}: fallback folds name candidates that were not evaluated: {unknown}"
+        )
 
     trace: list[CandidateTraceRow] = []
     for candidate_id in sorted(evaluations):
@@ -199,6 +258,7 @@ def select_candidate(
         trace.append(CandidateTraceRow(
             candidate_id=candidate_id, eligible=eligible, reason=reason,
             n_required=len(required), n_scored=n_scored, pooled_mse=pooled_mse,
+            fallback_folds=substituted.get(candidate_id, ()),
         ))
 
     eligible_rows = [row for row in trace if row.eligible]
@@ -213,6 +273,67 @@ def select_candidate(
         pooled_mse=winner.pooled_mse, trace=tuple(trace),
     )
 
+
+TRACE_COLUMNS: tuple[str, ...] = (
+    "family", "h", "candidate_id", "eligible", "reason",
+    "n_required", "n_scored", "n_fallback", "fallback_folds", "pooled_mse", "selected",
+)
+
+
+def selection_trace_frame(results: Mapping[tuple[str, int], SelectionResult]) -> pd.DataFrame:
+    """Every candidate's eligibility, coverage and pooled MSE, one row per candidate.
+
+    ``SelectionResult.trace`` is the only record of why a candidate won: it carries the
+    eligibility, the coverage shortfall and the pooled MSE of every candidate the family
+    evaluated, winner and losers alike. Without this frame that evidence is printed and
+    discarded, so a benchmark freeze cannot be explained from disk afterwards.
+
+    One ``selected=True`` per ``(family, h)``. Row order is ``family``, then ``h``, then
+    ``candidate_id``, so the file is stable across runs.
+    """
+    if not results:
+        raise ValueError("no selection results to write")
+
+    rows: list[dict[str, object]] = []
+    for key in sorted(results):
+        result = results[key]
+        if not isinstance(result, SelectionResult):
+            raise ValueError(f"{key!r}: expected a SelectionResult, got {type(result).__name__}")
+        chosen = 0
+        for row in sorted(result.trace, key=lambda item: item.candidate_id):
+            selected = row.candidate_id == result.selected_candidate_id
+            if selected:
+                chosen += 1
+            if selected and not row.eligible:
+                raise ValueError(
+                    f"{result.family} h={result.h}: the selected candidate "
+                    f"{row.candidate_id!r} is not eligible"
+                )
+            if row.eligible and not math.isfinite(row.pooled_mse):
+                raise ValueError(
+                    f"{result.family} h={result.h}: eligible candidate "
+                    f"{row.candidate_id!r} has a non-finite pooled MSE"
+                )
+            rows.append({
+                "family": result.family,
+                "h": result.h,
+                "candidate_id": row.candidate_id,
+                "eligible": row.eligible,
+                "reason": row.reason,
+                "n_required": row.n_required,
+                "n_scored": row.n_scored,
+                "n_fallback": row.n_fallback,
+                "fallback_folds": ";".join(str(fold_id) for fold_id in row.fallback_folds),
+                "pooled_mse": row.pooled_mse,
+                "selected": selected,
+            })
+        if chosen != 1:
+            raise ValueError(
+                f"{result.family} h={result.h}: expected exactly one selected row, "
+                f"found {chosen}"
+            )
+
+    return pd.DataFrame(rows, columns=list(TRACE_COLUMNS))
 
 @dataclass(frozen=True)
 class FrozenConfig:

@@ -40,6 +40,7 @@ MISSING LAGS ARE NEVER FILLED
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+import re
 
 import numpy as np
 from numpy.typing import NDArray
@@ -50,7 +51,10 @@ from ..temporal import DateLike
 
 __all__ = (
     "DEFAULT_LAGS", "fourier2", "build_pool_feature_table", "build_origin_safe_pool_feature_table",
+    "lag_coverage",
 )
+
+_LAG_COLUMN = re.compile(r"\A(?P<node>.+)__lag(?P<lag>[0-9]+)\Z")
 
 #: Own lags per node. Matches Task 3.1.2's GRANGER_P so the two arms read a
 #: comparably deep history; PR-14.3 does not fix a lag count, so this is a
@@ -173,4 +177,48 @@ def build_origin_safe_pool_feature_table(
     for name, values in zip(("sin_1", "cos_1", "sin_2", "cos_2"), calendar.T):
         table[name] = values
     return table
+
+
+def lag_coverage(frame: pd.DataFrame, *, rows: Sequence[int]) -> pd.DataFrame:
+    """Which lags of each node are finite on ``rows``, and which are never finite.
+
+    ``rows`` are positions in ``frame``, the origins the caller wants reported.
+    A lag is present when it is finite at least once there. A node with no
+    present lag has ``live`` False. The table records the gap. It does not
+    raise, and it does not fill a missing lag: the history is absent, and the
+    model fits on the lags that exist. Columns that are not ``node__lagN``
+    are ignored. The lag count is whatever columns ``frame`` has.
+    """
+    positions = [int(row) for row in rows]
+    if any(row < 0 or row >= len(frame) for row in positions):
+        raise ValueError("lag_coverage rows must be positions inside the frame")
+    subset = frame.iloc[positions]
+    by_node: dict[str, dict[int, bool]] = {}
+    node_order: list[str] = []
+    for column in frame.columns:
+        match = _LAG_COLUMN.fullmatch(str(column))
+        if match is None:
+            continue
+        node = match.group("node")
+        lag = int(match.group("lag"))
+        if node not in by_node:
+            by_node[node] = {}
+            node_order.append(node)
+        values = subset[column].to_numpy(dtype=float)
+        by_node[node][lag] = bool(values.size) and bool(np.isfinite(values).any())
+    records = []
+    for node in node_order:
+        lags = by_node[node]
+        present = [lag for lag in sorted(lags) if lags[lag]]
+        absent = [lag for lag in sorted(lags) if not lags[lag]]
+        records.append({
+            "node": node,
+            "n_present": len(present),
+            "n_absent": len(absent),
+            "present_lags": ";".join(str(lag) for lag in present),
+            "absent_lags": ";".join(str(lag) for lag in absent),
+            "live": bool(present),
+        })
+    columns = ["node", "n_present", "n_absent", "present_lags", "absent_lags", "live"]
+    return pd.DataFrame(records, columns=columns)
 

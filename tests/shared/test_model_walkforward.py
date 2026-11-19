@@ -480,6 +480,14 @@ class MembershipTests(unittest.TestCase):
 
 
 class RunLoopTests(unittest.TestCase):
+    def test_shared_inputs_split_when_the_floor_or_the_head_differs(self):
+        same = (spec(h=3, fold_id=0), spec(case="forecast_all", h=3, fold_id=0, seed=1))
+        self.assertEqual(walkforward.batches_for_shared_inputs(same), (same,))
+        other_floor = spec(h=3, fold_id=0, df_floor=15)
+        other_head = spec(case="forecast_all", h=3, fold_id=0, short_lag_count=1, volatility_window=6)
+        batches = walkforward.batches_for_shared_inputs((same[0], other_floor, other_head))
+        self.assertEqual(batches, ((same[0],), (other_floor,), (other_head,)))
+
     def test_inputs_built_once_per_fold_and_results_in_order(self):
         specs = enumerate_runs(horizons=(1, 6), fold_ids=range(2), arms=("arm1", "arm2"), seeds=(0, 1), lr=3e-3)
         calls, seen = [], []

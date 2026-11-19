@@ -342,6 +342,15 @@ class ApprovedConfigurationTests(unittest.TestCase):
                 df_floor=25,
             )
 
+    def test_a_malformed_record_digest_is_refused(self) -> None:
+        with self.assertRaisesRegex(FoldFitError, "not a lowercase SHA-256"):
+            FoldGraph(
+                edge_index=torch.tensor([[0, 1], [1, 0]], dtype=torch.int64),
+                edge_type=torch.zeros(2, dtype=torch.int64),
+                df_floor=30,
+                record_digest="NOT-A-DIGEST",
+            )
+
     def test_the_approved_sets_match_the_registry(self):
         self.assertEqual(set(APPROVED_HEADS), {(h.short_lag_count, h.volatility_window) for h in HEAD_PROFILES})
         self.assertEqual(set(APPROVED_WIDTHS), {n.width for n in NEURAL_PROFILES})
