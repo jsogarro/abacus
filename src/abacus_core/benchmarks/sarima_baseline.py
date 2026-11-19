@@ -31,8 +31,8 @@ TARGET FORMULA MATCHES PR-2.1 EXACTLY
 ORDER IS AN ORDINARY DEFAULT, NOT A LOCKED VALUE
     PR-14.1 fixes which benchmarks exist and their evaluation protocol, not
     a specific (p, d, q)(P, D, Q, s). The (1, 1, 1)(0, 1, 1, 12) default
-    here is the conventional "airline model" starting point for monthly,
-    NSA (seasonal) price data; callers may pass another order.
+    here is S2, the project's existing default; the airline rule is S1
+    ``(0, 1, 1)(0, 1, 1, 12)``. Callers may pass another order.
 
 A NON-CONVERGED OR EXPLOSIVE FIT RAISES, IT DOES NOT SCORE SILENTLY
     ``fit`` enforces stationarity and invertibility (statsmodels' own
@@ -64,8 +64,9 @@ __all__ = (
     "iter_aicc_candidate_orders", "select_order_by_aicc", "fit_with_ladder",
 )
 
-#: The "airline model" starting point for monthly NSA price data. Not a
-#: locked value; PR-14.1 fixes the benchmark's existence and protocol only.
+#: S2 ``(1, 1, 1)(0, 1, 1, 12)``, the project's existing default. Not the
+#: airline rule (that is S1) and not a locked value; PR-14.1 fixes the
+#: benchmark's existence and protocol only.
 DEFAULT_ORDER: tuple[int, int, int] = (1, 1, 1)
 DEFAULT_SEASONAL_ORDER: tuple[int, int, int, int] = (0, 1, 1, 12)
 

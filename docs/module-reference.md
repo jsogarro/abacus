@@ -3380,10 +3380,10 @@ origin with the full expected column set under both the default and a wider
 
 ### benchmarks/sarima_baseline.py — Task 5.1.1
 
-- `DEFAULT_ORDER = (1, 1, 1)`, `DEFAULT_SEASONAL_ORDER = (0, 1, 1, 12)`: the
-  "airline model" starting point for monthly, NSA price data; an ordinary
-  default, not a locked value (D-068, provisional pending development-sample
-  tuning).
+- `DEFAULT_ORDER = (1, 1, 1)`, `DEFAULT_SEASONAL_ORDER = (0, 1, 1, 12)`: S2,
+  the project's existing default, not the airline rule (S1 is
+  `(0, 1, 1)(0, 1, 1, 12)`). An ordinary default, not a locked value (D-068,
+  provisional pending development-sample tuning).
 - `class SARIMABenchmark`: frozen dataclass, `model_id = "sarima_univariate"`.
   - `fit(fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
     seasonal_order=DEFAULT_SEASONAL_ORDER) -> SARIMABenchmark`: fits on the

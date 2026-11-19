@@ -6426,6 +6426,7 @@ for t511_h, t511_result in SARIMA_SELECTIONS.items():
 # OOS rerun: only the frozen winner per horizon is fit on the test folds.
 SARIMA_FORECASTS = {}
 SARIMA_FIT_FAILURES = {}
+SARIMA_TEST_FALLBACKS = {}
 for t511_h in HORIZONS:
     t511_winner_id = SARIMA_SELECTIONS[t511_h].selected_candidate_id
     t511_winner = next(c for c in SARIMA_ORDER_RULES if c.candidate_id == t511_winner_id)
@@ -6445,11 +6446,25 @@ for t511_h in HORIZONS:
         if t511_key[1] == t511_h:
             SARIMA_FIT_FAILURES[t511_key] = t511_reason
     if T511_TEST_FOLDS[t511_h]:
-        t511_test_forecasts, t511_test_failures, _t511_test_fallbacks = t511_fit_candidate_on_folds(
+        t511_test_forecasts, t511_test_failures, t511_test_fallbacks = t511_fit_candidate_on_folds(
             t511_winner, {t511_h: T511_TEST_FOLDS[t511_h]},
         )
         SARIMA_FORECASTS.update(t511_test_forecasts)
         SARIMA_FIT_FAILURES.update(t511_test_failures)
+        SARIMA_TEST_FALLBACKS[t511_h] = t511_test_fallbacks
+
+print("\nsarima airline fallbacks per horizon (Amendment 4: both periods):")
+for t511_h in HORIZONS:
+    t511_winner_id = SARIMA_SELECTIONS[t511_h].selected_candidate_id
+    t511_validation_ids = fallback_ids_at_horizon(
+        SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h,
+    ).get(t511_winner_id, ())
+    t511_test_ids = tuple(sorted(
+        t511_fold_id for (t511_fold_id, t511_key_h) in SARIMA_TEST_FALLBACKS.get(t511_h, {})
+        if t511_key_h == t511_h
+    ))
+    print(f"  h={t511_h} winner={t511_winner_id}: validation folds={list(t511_validation_ids)}; "
+          f"test folds={list(t511_test_ids)}")
 
 t511_rows = []
 for (t511_fold_id, t511_h), t511_forecasts in SARIMA_FORECASTS.items():
@@ -6861,12 +6876,13 @@ def t6a24_run(t6a24_period_frames, t6a24_label):
     for t6a24_line in describe_missing(t6a24_missing):
         print(" ", t6a24_line)
     print(t6a24_table.round(4).to_string(index=False))
-    return t6a24_table, t6a24_common, t6a24_missing
+    return t6a24_table, t6a24_common, t6a24_missing, t6a24_headline, t6a24_coverage
 
 
-t6a24_validation_table, t6a24_validation_common, t6a24_validation_missing = t6a24_run(
+t6a24_validation_table, t6a24_validation_common, t6a24_validation_missing, t6a24_validation_headline, t6a24_validation_coverage = t6a24_run(
     t6a24_validation_frames, "validation")
-t6a24_test_table, t6a24_test_common, t6a24_test_missing = t6a24_run(t6a24_test_frames, "test")
+t6a24_test_table, t6a24_test_common, t6a24_test_missing, t6a24_test_headline, t6a24_test_coverage = t6a24_run(
+    t6a24_test_frames, "test")
 
 
 # In[ ]:
@@ -6904,7 +6920,7 @@ t6a24_test_paired_loss.head()
 # reruns were verified against: the SHA-256 of benchmarks/freeze.json. Rows are case cpi_only, arm arm1,
 # config_id = model_id. The trace is the only on-disk record of why a benchmark candidate won: eligibility,
 # coverage and pooled MSE for every candidate, winners and losers alike.
-from abacus_core.benchmarks.tuning import selection_trace_frame
+from abacus_core.benchmarks.tuning import fallback_ids_at_horizon, selection_trace_frame
 from abacus_core.model.artefacts import read_benchmark_freeze, write_benchmark_panel
 
 if T6A_ROOT is not None:
@@ -6917,6 +6933,8 @@ if T6A_ROOT is not None:
                               code_commit=T6A_COMMIT, freeze_digest=t6a24_digest)
     for t6a24_name, t6a24_table in {
             "a14-validation": t6a24_validation_table, "a14-test": t6a24_test_table,
+            "a14-headline-validation": t6a24_validation_headline, "a14-headline-test": t6a24_test_headline,
+            "a14-coverage-validation": t6a24_validation_coverage, "a14-coverage-test": t6a24_test_coverage,
             "paired-loss-validation": t6a24_validation_paired_loss, "paired-loss-test": t6a24_test_paired_loss}.items():
         t6a24_table.to_csv(T6A_ROOT / "benchmarks" / f"{t6a24_name}.csv", index=False)
     selection_trace_frame({
@@ -6926,5 +6944,24 @@ if T6A_ROOT is not None:
         )
         for t6a24_h, t6a24_result in t6a24_selections.items()
     }).to_csv(T6A_ROOT / "benchmarks" / "selection-trace.csv", index=False)
+    t511_fallback_rows = []
+    for t511_h in HORIZONS:
+        t511_winner_id = SARIMA_SELECTIONS[t511_h].selected_candidate_id
+        for t511_candidate_id, t511_ids in fallback_ids_at_horizon(
+                SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h).items():
+            for t511_fold_id in t511_ids:
+                t511_fallback_rows.append({
+                    "period": "validation", "h": t511_h,
+                    "candidate_id": t511_candidate_id, "fold_id": t511_fold_id,
+                })
+        for t511_fold_id, t511_key_h in SARIMA_TEST_FALLBACKS.get(t511_h, {}):
+            if t511_key_h == t511_h:
+                t511_fallback_rows.append({
+                    "period": "test", "h": t511_h,
+                    "candidate_id": t511_winner_id, "fold_id": t511_fold_id,
+                })
+    pd.DataFrame(
+        t511_fallback_rows, columns=["period", "h", "candidate_id", "fold_id"],
+    ).to_csv(T6A_ROOT / "benchmarks" / "sarima-fallbacks.csv", index=False)
     print("6a.2.4: benchmark panels, A-14 tables, paired-loss panels and the selection trace written under", T6A_ROOT)
 

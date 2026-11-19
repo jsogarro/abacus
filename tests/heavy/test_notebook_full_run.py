@@ -67,7 +67,9 @@ class NotebookFullRunTest(unittest.TestCase):
         for period, freeze_digest in (("validation", None), ("test", freeze.digest)):
             stored = read_panel(root / "panels" / f"benchmarks-{period}", freeze_digest=freeze_digest)
             self.assertEqual(stored.panel["model_id"].nunique(), 6, period)
-        for name in ("a14-validation", "a14-test", "paired-loss-validation", "paired-loss-test"):
+        for name in ("a14-validation", "a14-test", "a14-headline-validation", "a14-headline-test",
+                     "a14-coverage-validation", "a14-coverage-test",
+                     "paired-loss-validation", "paired-loss-test", "sarima-fallbacks"):
             self.assertTrue((root / "benchmarks" / f"{name}.csv").is_file(), name)
 
 

@@ -1256,6 +1256,13 @@ class JointExecutionCellsTest(unittest.TestCase):
             source,
         )
         self.assertIn("fallback_ids_at_horizon(SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h)", source)
+        self.assertIn("SARIMA_TEST_FALLBACKS[t511_h] = t511_test_fallbacks", source)
+        self.assertNotIn("_t511_test_fallbacks", source)
+
+    def test_the_bundle_cell_discovers_fixedb_keys_and_checks_edge_parity(self):
+        source = cell_source("pregate2-run")
+        self.assertIn("fixedb_keys_for(", source)
+        self.assertIn("same_edges(", source)
 
 
 ROOT_CELL_ID, PERSIST_CELL_ID = "t6a-root", "t6a24-persist"
@@ -1330,7 +1337,10 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
                 "t6a24_validation_frames": {m: frame.iloc[:1] for m in models},
                 "t6a24_test_frames": {m: frame.iloc[1:] for m in models},
                 "t6a24_validation_table": table, "t6a24_test_table": table,
+                "t6a24_validation_headline": table, "t6a24_test_headline": table,
+                "t6a24_validation_coverage": table, "t6a24_test_coverage": table,
                 "t6a24_validation_paired_loss": frame, "t6a24_test_paired_loss": frame,
+                "SARIMA_CANDIDATE_VALIDATION_FALLBACKS": {}, "SARIMA_TEST_FALLBACKS": {},
                 "mase_denominators": pd.DataFrame({"fold_id": [0, 1], "horizon_m": [6, 6], "mase_denominator": [0.5, 0.9]})}
 
     def test_a_root_ends_up_with_both_benchmark_panels_and_six_model_ids(self):
@@ -1347,8 +1357,11 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
                 self.assertEqual(stored.panel["model_id"].nunique(), 6)
                 self.assertEqual(stored.manifest["period"], period)
             self.assertEqual({p.name for p in (root / "benchmarks").iterdir()},
-                             {"freeze.json", "a14-validation.csv", "a14-test.csv", "paired-loss-validation.csv",
-                              "paired-loss-test.csv", "selection-trace.csv"})
+                             {"freeze.json", "a14-validation.csv", "a14-test.csv",
+                              "a14-headline-validation.csv", "a14-headline-test.csv",
+                              "a14-coverage-validation.csv", "a14-coverage-test.csv",
+                              "paired-loss-validation.csv", "paired-loss-test.csv",
+                              "selection-trace.csv", "sarima-fallbacks.csv"})
             trace = pd.read_csv(root / "benchmarks" / "selection-trace.csv")
             self.assertEqual(list(trace.columns), list(TRACE_COLUMNS))
             self.assertEqual(sorted(trace["family"].unique()), ["bridge", "sarima", "xgboost"])
