@@ -1783,11 +1783,11 @@ branch of pull request #202, and its effect is on main in #202's squash commit
    Missing forecasts. No fold is dropped for any model. A fold where a model
    has no forecast is recorded and reported for that model. Metrics are
    reported as computed, each model on the origins it scored, and beside them
-   the adjusted metric for like-for-like comparison. D-094's adjusted table is
-   "the **adjusted** like-for-like calculation, on the origins every model
-   reached". A comparison between two models, PR-1.5's gate included, uses the
-   adjusted metric on the origins both models reached. The rule is the same
-   for the six benchmarks and the ST-GNN.
+   the adjusted metric for like-for-like comparison. D-094, as corrected on
+   2026-11-19, makes the adjusted comparison pairwise: a comparison between
+   two models, PR-1.5's gate included, uses the adjusted metric on the origins
+   both models reached. The rule is the same for the six benchmarks and the
+   ST-GNN.
 
       SARIMA's information set. SARIMA estimates on as-of CPI levels, like the
    other five benchmarks, so every benchmark receives the identical
