@@ -97,7 +97,12 @@ jobs:
         # Over two hours on this runner. Runs nightly, on a manual dispatch, and
         # on a pull request labelled run-heavy that changes one of its inputs;
         # gate-scope.sh decides.
-        if: steps.scope.outputs.run == 'true' && steps.scope.outputs.heavy == 'true'
+        # TEMPORARY (Task 6b.2.1): a manual dispatch is used once to regenerate
+        # the derived manifests in this image, so it must not drag the heavy tier
+        # in. gate-scope.sh fails open to heavy=true for an unknown event.
+        if: >-
+          steps.scope.outputs.run == 'true' && steps.scope.outputs.heavy == 'true'
+          && github.event_name != 'workflow_dispatch'
         run: >-
           docker run --rm -v "$PWD":/work -w /work abacus
           python scripts/run_required_suite.py tests/heavy
@@ -111,6 +116,61 @@ jobs:
         with:
           name: resolved-test-environment
           path: ci-environment.txt
+
+  regen-manifests:
+    # TEMPORARY (Task 6b.2.1): dispatch-only, used once and then reverted.
+    # `materialize` imports fcntl and os.O_DIRECTORY, so it cannot run on the
+    # Windows host where this branch was written; it needs this image, which is
+    # Linux and LF by construction. The job regenerates into a FRESH output root
+    # (never the stale data/derived-v5), proves the CSVs are byte-identical, and
+    # uploads only the two manifests.
+    name: regen-manifests
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build the project image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: abacus:latest
+          load: true
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Regenerate the derived manifests into a fresh root
+        run: |
+          set -euo pipefail
+          rm -rf derived-fresh
+          docker run --rm -v "$PWD":/work -w /work abacus \
+            python -m abacus_core.materialize --project-root /work --output-root /work/derived-fresh
+          ls -l derived-fresh
+      - name: The regenerated CSVs must be byte-identical to the tracked ones
+        run: |
+          set -euo pipefail
+          for csv in data/derived-v5/*.csv; do
+            name=$(basename "$csv")
+            cmp "data/derived-v5/$name" "derived-fresh/$name"
+            echo "identical: $name"
+          done
+      - name: Record the recorded and regenerated digests
+        run: |
+          set -euo pipefail
+          for m in derived-fresh/*.manifest.json; do
+            name=$(basename "$m")
+            echo "--- $name"
+            echo -n "tracked    : "; python3 -c "import json,sys;print(json.load(open('data/derived-v5/$name'))['derivation_identity']['code_sha256'])"
+            echo -n "regenerated: "; python3 -c "import json,sys;print(json.load(open('$m'))['derivation_identity']['code_sha256'])"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regenerated-manifests
+          path: derived-fresh/*.manifest.json
 
   nightly-alert:
     # Nobody watches a scheduled run, so a red nightly must leave a trace. A job
