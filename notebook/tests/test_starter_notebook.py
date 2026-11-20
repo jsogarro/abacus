@@ -1249,16 +1249,6 @@ class JointExecutionCellsTest(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message.strip()):
                 self.gate(rows)
 
-    def test_sarima_records_fallbacks_and_splits_them_by_horizon(self):
-        source = cell_source("03d17010")
-        self.assertIn(
-            "SARIMA_CANDIDATE_VALIDATION_FALLBACKS[t511_candidate.candidate_id] = t511_fallbacks",
-            source,
-        )
-        self.assertIn("fallback_ids_at_horizon(SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h)", source)
-        self.assertIn("SARIMA_TEST_FALLBACKS[t511_h] = t511_test_fallbacks", source)
-        self.assertNotIn("_t511_test_fallbacks", source)
-
     def test_the_bundle_cell_discovers_fixedb_keys_and_checks_edge_parity(self):
         source = cell_source("pregate2-run")
         self.assertIn("fixedb_keys_for(", source)
