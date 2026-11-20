@@ -6814,6 +6814,8 @@ for t6a24_model_id, t6a24_frame in t6a24_frames.items():
 
 
 # 6a.2.4-run the common-fold cross-benchmark comparison, validation and test reported separately (A-3, PR-3.14)
+from abacus_core.benchmarks.tuning import test_required_mask, validation_required_mask
+
 t6a24_prior_actuals = {
     t6a24_h: cpi_pi_target_frames[t6a24_h].set_index("origin")["target_value"]
     for t6a24_h in HORIZONS
@@ -6828,6 +6830,16 @@ for t6a24_model_id, t6a24_frame in t6a24_frames.items():
         t6a24_frame, validation_scoreable_origins=t6a24_validation_scoreable,
     )
 
+# Coverage is counted over the registered (fold_id, h, origin) set, derived from the folds and
+# never from the frames: validation is the PR-3.14 trim, test is every test-period origin whose
+# label is realised. A row every model missed still counts as missing for all of them.
+t6a24_required = {
+    "validation": set().union(*(
+        validation_required_mask(t312_folds[t6a24_h], t6a24_h, t312_trim[t6a24_h]) for t6a24_h in HORIZONS)),
+    "test": set().union(*(
+        test_required_mask(t312_folds[t6a24_h], t6a24_h, cpi_pi_target_frames[t6a24_h]) for t6a24_h in HORIZONS)),
+}
+
 
 def t6a24_run(t6a24_period_frames, t6a24_label):
     # Parity (Heera, 2026-11-18): no benchmark and no model drops a fold because another
@@ -6836,9 +6848,9 @@ def t6a24_run(t6a24_period_frames, t6a24_label):
     # like-for-like calculation on the origins every model reached.
     t6a24_headline = headline_table(
         t6a24_period_frames, mase_denominators=mase_denominators, ao_model_id="atkeson_ohanian",
-        prior_actuals=t6a24_prior_actuals,
+        required=t6a24_required[t6a24_label], prior_actuals=t6a24_prior_actuals,
     )
-    t6a24_coverage = coverage_table(t6a24_period_frames)
+    t6a24_coverage = coverage_table(t6a24_period_frames, required=t6a24_required[t6a24_label])
     t6a24_table, t6a24_common, t6a24_missing = comparison_table(
         t6a24_period_frames, mase_denominators=mase_denominators, ao_model_id="atkeson_ohanian",
         prior_actuals=t6a24_prior_actuals,

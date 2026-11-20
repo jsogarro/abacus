@@ -1265,6 +1265,67 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertIn("same_edges(", source)
 
 
+class ComparisonRunCellTest(unittest.TestCase):
+    """The 6a.2.4-run cell counts coverage over the registered (fold_id, h, origin) set, per period."""
+
+    MISSED_FOLD = 5                                       # a validation fold one model never forecast at h = 1
+
+    def run_comparison_cell(self):
+        import numpy as np
+
+        from abacus_core.benchmarks.harness import (
+            comparison_table, coverage_table, describe_missing, headline_table, split_validation_test,
+        )
+
+        folds = h2_folds(3)
+        targets = {}
+        for h in (1, 3, 6, 12):
+            values = np.linspace(1.0, 2.0, len(H2_MONTHS))
+            values[-h:] = np.nan                         # the last h labels are not realised yet
+            targets[h] = pd.DataFrame({"origin": H2_MONTHS, "target_value": values})
+        models = ("matched_rw", "atkeson_ohanian", "seasonal_naive", "bridge_regression", "sarima", "xgboost_full_pool")
+        frames = {}
+        for offset, model_id in enumerate(models):
+            rows = [
+                {"fold_id": fold.fold_id, "h": h, "origin": fold.month_ends[p],
+                 "target_value": targets[h]["target_value"].iloc[p], "forecast": 1.0 + 0.01 * offset}
+                for h, fold_list in folds.items() for fold in fold_list for p in fold.test_positions
+                if not (model_id == "xgboost_full_pool" and h == 1 and fold.fold_id == self.MISSED_FOLD)
+            ]
+            frames[model_id] = pd.DataFrame(rows).astype({"fold_id": int, "h": int})
+        namespace = {
+            "pd": pd, "np": np, "HORIZONS": (1, 3, 6, 12), "t312_folds": folds,
+            "t312_trim": {h: scoreable_validation_origins(f, h) for h, f in folds.items()},
+            "cpi_pi_target_frames": targets, "t6a24_frames": frames,
+            "mase_denominators": pd.DataFrame(
+                [{"fold_id": fold.fold_id, "horizon_m": h, "mase_denominator": 1.0}
+                 for h, fold_list in folds.items() for fold in fold_list]),
+            "comparison_table": comparison_table, "coverage_table": coverage_table,
+            "describe_missing": describe_missing, "headline_table": headline_table,
+            "split_validation_test": split_validation_test,
+        }
+        return run_cell("ed8081e9", {}, namespace)
+
+    def test_coverage_counts_the_registered_set_of_each_period(self):
+        namespace = self.run_comparison_cell()
+        folds, trim, targets = namespace["t312_folds"], namespace["t312_trim"], namespace["cpi_pi_target_frames"]
+        for h in (1, 3, 6, 12):
+            realised = set(targets[h].loc[targets[h]["target_value"].notna(), "origin"])
+            test_origins = [fold.month_ends[p] for fold in folds[h] for p in fold.test_positions
+                            if fold.month_ends[p] > pd.Timestamp("2009-12-31")]
+            expected = {"validation": len(trim[h].positions),
+                        "test": sum(origin in realised for origin in test_origins)}
+            self.assertLess(expected["test"], len(test_origins))      # an unrealised label is not required
+            for period, required in expected.items():
+                for table in ("coverage", "headline"):
+                    with self.subTest(h=h, period=period, table=table):
+                        frame = namespace[f"t6a24_{period}_{table}"]
+                        self.assertEqual(set(frame.loc[frame["h"] == h, "n_required"]), {required})
+        coverage = namespace["t6a24_validation_coverage"].set_index(["model_id", "h"])
+        self.assertEqual(coverage.loc[("xgboost_full_pool", 1), "missing_folds"], str(self.MISSED_FOLD))
+        self.assertEqual(coverage.loc[("matched_rw", 1), "n_missing"], 0)
+
+
 ROOT_CELL_ID, PERSIST_CELL_ID = "t6a-root", "t6a24-persist"
 FAMILY_CELLS = {"44052a88": "BRIDGE_FROZEN", "03d17010": "SARIMA_FROZEN", "c4b90ef3": "XGBOOST_FROZEN"}
 
