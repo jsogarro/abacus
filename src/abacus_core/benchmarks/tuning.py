@@ -48,7 +48,8 @@ __all__ = (
     "XGBoostCandidate", "XGBOOST_CANDIDATES",
     "SarimaCandidate", "SARIMA_ORDER_RULES",
     "validation_required_mask",
-    "CandidateTraceRow", "SelectionResult", "fallback_ids_at_horizon", "select_candidate",
+    "CandidateTraceRow", "SelectionResult", "fallback_ids_at_horizon", "sarima_fallback_frame",
+    "select_candidate",
     "selection_trace_frame",
     "FrozenConfig", "freeze_selection", "verify_freeze",
 )
@@ -199,6 +200,29 @@ def fallback_ids_at_horizon(
             raise ValueError(f"{candidate_id!r} records a fallback fold id that is not an int")
         chosen[str(candidate_id)] = ids
     return chosen
+
+
+def sarima_fallback_frame(
+    validation: Mapping[str, Mapping[tuple[int, int], object]],
+    test: Mapping[int, Mapping[tuple[int, int], object]],
+    winners: Mapping[int, str],
+) -> pd.DataFrame:
+    """One row per (period, h, candidate, fold) that took C.5's airline substitution.
+
+    ``validation`` maps a candidate id to ``{(fold_id, h): marker}`` (every candidate, every
+    horizon); ``test`` maps a horizon to ``{(fold_id, h): marker}`` for the frozen winner only;
+    ``winners`` maps a horizon to the winning candidate id, which labels that horizon's test rows.
+    Each horizon reads only its own keys, so an h=1 fold never appears at h=6.
+    """
+    rows = []
+    for h, winner_id in winners.items():
+        for candidate_id, fold_ids in fallback_ids_at_horizon(validation, h).items():
+            rows.extend(("validation", h, candidate_id, fold_id) for fold_id in fold_ids)
+        rows.extend(
+            ("test", h, winner_id, fold_id)
+            for fold_id, key_h in sorted(test.get(h, {})) if key_h == h
+        )
+    return pd.DataFrame(rows, columns=["period", "h", "candidate_id", "fold_id"])
 
 
 def select_candidate(
