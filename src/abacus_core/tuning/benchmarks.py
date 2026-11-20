@@ -589,10 +589,12 @@ def _selection_from_search(
 ) -> tuple[SarimaSelection, SarimaFit]:
     """Map the one S4 search onto this module's selection trace. D-093."""
     candidates = tuple(_candidate_from_record(record) for record in result.candidates)
+    # By the record's own admissibility, not the trace's finite-AICc one: the airline
+    # fallback is not ranked, so a NaN AICc does not disqualify it.
     winner = next(
         (
-            candidate for candidate in reversed(candidates)
-            if candidate.admissible
+            candidate for candidate, record in zip(reversed(candidates), reversed(result.candidates))
+            if record.admissible
             and candidate.order == result.order
             and candidate.seasonal_order == result.seasonal_order
         ),

@@ -183,6 +183,18 @@ def failing_ladder_unless(
     return patched
 
 
+class NanAicc:
+    """A real fitted result whose AICc reads NaN; everything else reads through."""
+
+    aicc = float("nan")
+
+    def __init__(self, fitted: object) -> None:
+        self._fitted = fitted
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._fitted, name)
+
+
 class BenchmarkTestCase(unittest.TestCase):
     """Shared synthetic inputs; warnings are silenced because the ladder explores bad orders."""
 
@@ -402,6 +414,29 @@ class NumericalPolicyTests(BenchmarkTestCase):
         self.assertEqual((selection.order, selection.seasonal_order), AIRLINE)
         self.assertEqual(selection.candidates_evaluated, len(SMALL_SPACE.orders()) + 1)
         self.assertEqual(selection.candidates_admissible, 1)
+
+    def test_an_s4_airline_fallback_with_a_nan_aicc_is_used_not_refused(self) -> None:
+        """The fallback is a fixed order, not a ranked one: C.5 does not ask for its AICc."""
+        real_fit = SARIMABenchmark.fit.__func__
+
+        def only_airline(cls, fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
+                         seasonal_order=DEFAULT_SEASONAL_ORDER, method=None, maxiter=None):
+            if (order, seasonal_order) != AIRLINE:
+                raise ContractViolation("forced failure")
+            fitted = real_fit(
+                cls, fold, horizon, cpi_level, cpi_known_at, seed=seed,
+                order=order, seasonal_order=seasonal_order, method=method, maxiter=maxiter,
+            )
+            return replace(fitted, model=NanAicc(fitted.model))
+
+        with unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(only_airline)):
+            selection, _fitted = sarima_order_selection(
+                self.fold, HORIZON, self.level, self.known_at, rule_id="S4", space=SMALL_SPACE
+            )
+        self.assertTrue(selection.fallback)
+        self.assertEqual((selection.order, selection.seasonal_order), AIRLINE)
+        assert selection.aicc is not None
+        self.assertTrue(np.isnan(selection.aicc))
 
     def test_a_failed_fallback_is_a_failure_not_a_third_attempt(self) -> None:
         def everything_fails(*args: object, **kwargs: object):

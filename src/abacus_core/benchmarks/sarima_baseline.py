@@ -47,6 +47,7 @@ A NON-CONVERGED OR EXPLOSIVE FIT RAISES, IT DOES NOT SCORE SILENTLY
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Protocol
 
 import numpy as np
@@ -300,7 +301,11 @@ class AicSearchAttempt:
 
 @dataclass(frozen=True)
 class AicOrderRecord:
-    """One searched order: the ladder rungs tried, and the AICc if one of them was admissible."""
+    """One searched order: the ladder rungs tried, its AICc, and whether it is admissible.
+
+    A searched order is admissible when a rung fitted and its AICc is finite, so it can be
+    ranked. The airline fallback is not ranked, so it is admissible once a rung fits.
+    """
 
     order: tuple[int, int, int]
     seasonal_order: tuple[int, int, int, int]
@@ -340,11 +345,13 @@ def select_order_by_aicc(
     For each candidate order, tries :func:`AICC_METHOD_LADDER` in sequence and keeps the first
     method that fits stably (``SARIMABenchmark.fit``'s own convergence and stationarity/
     invertibility checks); an order where every method in the ladder fails is excluded, not
-    retried further. Among orders that fit, the lowest AICc wins; an exact AICc tie keeps
+    retried further, and so is an order that fits with a non-finite AICc, which cannot be
+    ranked. Among the rest, the lowest AICc wins; an exact AICc tie keeps
     whichever order :func:`iter_aicc_candidate_orders` yields first (a fixed lexicographic
     tie-break, the same order ``tuning.benchmarks.rank_aicc`` uses). If every searched order
     fails, the named fallback is itself walked through the same ladder and the substitution
-    is labelled in the attempt log; a failure of that ladder still raises.
+    is labelled in the attempt log; a failure of that ladder still raises. The fallback is a
+    fixed order, not a ranked one, so its own AICc need not be finite.
 
     ``fallback_order`` and ``fallback_seasonal_order`` are required and have no default.
     C.5 registers the fallback as the S1 airline rule (``SARIMA_FALLBACK_RULE``). A local
@@ -384,6 +391,13 @@ def select_order_by_aicc(
             ))
             continue
         aicc = float(fitted.model.aicc)
+        if not math.isfinite(aicc):
+            # Unrankable, so excluded: `aicc < nan` is never true, so a NaN `best` would win.
+            candidates.append(AicOrderRecord(
+                order, seasonal_order, aicc, False, f"AICc is not finite ({aicc!r})",
+                tuple(order_attempts),
+            ))
+            continue
         candidates.append(AicOrderRecord(
             order, seasonal_order, aicc, True, "", tuple(order_attempts),
         ))
@@ -416,7 +430,7 @@ def select_order_by_aicc(
             )
         marker = AicSearchAttempt(
             fallback_order, fallback_seasonal_order, "fallback", True,
-            "airline fallback: every searched order failed under every method in the ladder",
+            "airline fallback: no searched order fitted with a finite AICc",
         )
         fallback_attempts.append(marker)
         attempts.extend(fallback_attempts)
