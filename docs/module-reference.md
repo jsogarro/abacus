@@ -3938,10 +3938,13 @@ is a pure function of the frames it is given.
   improvement and an estimable GW whose verdict is `win` at alpha 0.10. `fail`
   precedes `not_established`; a missing mandatory member is malformed, not a
   vacuous pass; a duplicate, an unregistered benchmark list, an alpha other
-  than 0.10, a validation-period report, a horizon other than 6, or mandatory
-  pairs with different sample ids raises. Supplementary CW/DM records never
-  substitute for GW. A synthetic report may exercise the rule but carries the
-  "synthetic - not an empirical result" qualification.
+  than 0.10, a validation-period report, a horizon other than 6, or a mandatory
+  pair whose `sample_id` is not a 64-character lowercase SHA-256 digest raises.
+  The six ids are never required to agree: PR-14.3/D-094 intersect each pair on
+  its own origins, so a real panel with unequal coverage carries several ids
+  and is still gated. Supplementary CW/DM records never substitute for GW. A
+  synthetic report may exercise the rule but carries the "synthetic - not an
+  empirical result" qualification.
 - `compare_panels(model_panel, benchmark_panel, *, model_mase_reference,
   benchmark_mase_reference, model_manifest, benchmark_manifest, model_id,
   benchmarks, horizon, required_origins, period, case, arm) -> BatteryReport`:
@@ -4013,7 +4016,8 @@ is a pure function of the frames it is given.
   median-of-folds MASE improvement and a directionally favourable GW rejection
   at alpha 0.10 for every one. A tie is not a beat; `fail` precedes
   `not_established`; a missing mandatory member is malformed, not a vacuous
-  pass; mandatory pairs with different sample ids cannot be combined; a
+  pass; the six pairs carry their own sample ids and need not share one, so
+  unequal coverage gates normally while a malformed id is refused; a
   validation-period report is refused; a synthetic report carries the explicit
   qualification.
 - `n_eff = T_oos/h` is reported beside every estimable statistic and is never
@@ -4027,7 +4031,7 @@ is a pure function of the frames it is given.
 
 ### Tests
 
-`tests/shared/test_inference.py` (100 cases) pins the numeric core and the
+`tests/shared/test_inference.py` (102 cases) pins the numeric core and the
 public contract: the Bartlett LRV against exact rationals and an independent
 pair-sum loop, the registered bandwidth and its floor, the calendar-pair rule
 and misaligned positions, GW/DM+HLN/CW against their definitions and their

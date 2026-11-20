@@ -983,16 +983,68 @@ class NumericalEdgeCaseTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "not finite"):
                 inference._clark_west(target, zeros, zeros, horizon=1)
 
-    # Kills the mutant that scores a non-finite value as if it were an observation,
-    # or that treats it as malformed input: it is a declared "not scored" row, and
-    # a row flagged scored=True with a non-finite value is the refusal.
-    def test_a_non_finite_target_is_an_unscored_row_not_a_number(self):
-        base = _window(0, 6)
-        infinite = _replace_target(base, np.inf)
+    # Kills the mutant that absorbs an overflowed value into the missingness
+    # mask: plan §3.1 separates a declared missing forecast (NaN) from a
+    # numerical failure, so an infinite target or forecast refuses -- naming the
+    # column and the row -- instead of silently shrinking the pair sample.
+    def test_an_infinite_target_or_forecast_raises(self):
+        base = _base_design(6)
+        rows = len(base)
+        target = base["target_value"].to_numpy(dtype=np.float64)
+        required = base.loc[:, ["fold_id", "h", "origin"]].copy()
+        denominators = _denominators(6, offset=0.0)
+        position = 7
+        zeros = np.zeros(rows, dtype=np.float64)
+        halves = np.full(rows, 0.5, dtype=np.float64)
+
+        def _compare(targets, model_forecast, benchmark_forecast):
+            frames = {}
+            for member_id, forecast in (
+                (_MODEL_ID, model_forecast), ("matched_random_walk", benchmark_forecast),
+            ):
+                frame = _forecast_frame(base, forecast)
+                frame["target_value"] = targets
+                frames[member_id] = frame
+            return _battery(
+                frames, required, denominators,
+                benchmarks=("matched_random_walk",), horizon=6,
+            )
+
+        infinite_target = target.copy()
+        infinite_target[position] = np.inf
+        with self.assertRaisesRegex(
+            ValueError, r"column 'target_value' holds an infinite value at row 7",
+        ):
+            _compare(infinite_target, zeros, halves)
+
+        positive_forecast = zeros.copy()
+        positive_forecast[position] = np.inf
+        with self.assertRaisesRegex(
+            ValueError, r"column 'forecast' holds an infinite value at row 7",
+        ):
+            _compare(target, positive_forecast, halves)
+
+        negative_forecast = halves.copy()
+        negative_forecast[position] = -np.inf
+        with self.assertRaisesRegex(
+            ValueError, r"column 'forecast' holds an infinite value at row 7",
+        ):
+            _compare(target, zeros, negative_forecast)
+
+    # Kills the mutant that scores a NaN as an observation, or that drops it from
+    # the coverage counts: a NaN target is the declared "not scored" row, so it
+    # leaves the pair arithmetic while the coverage still sees it.
+    def test_a_nan_target_is_an_unscored_row_not_a_number(self):
+        base = _base_design(6)
+        rows = len(base)
+        unscored = 5
+        targets = base["target_value"].to_numpy(dtype=np.float64).copy()
+        targets[:unscored] = np.nan
+        base = _replace_target(base, targets)
         required = base.loc[:, ["fold_id", "h", "origin"]].copy()
         frames = {
-            _MODEL_ID: _forecast_frame(infinite, np.zeros(len(infinite), dtype=np.float64)),
-            "matched_random_walk": _forecast_frame(infinite, np.zeros(len(infinite), dtype=np.float64)),
+            _MODEL_ID: _forecast_frame(base, np.zeros(rows, dtype=np.float64)),
+            "matched_random_walk": _forecast_frame(base, np.full(rows, 0.5, dtype=np.float64)),
         }
         pair = _pair(
             _battery(
@@ -1001,19 +1053,21 @@ class NumericalEdgeCaseTests(unittest.TestCase):
             ),
             "matched_random_walk",
         )
-        self.assertEqual(pair.paired_observations, 0)
-        self.assertEqual(pair.model_covered, 0)
-        self.assertIsNone(pair.model_mase_median)
-        self.assertEqual(_record(pair, "giacomini_white").reason, "zero_overlap")
+        self.assertEqual(pair.required_origins, rows)
+        self.assertEqual(pair.paired_observations, rows - unscored)
+        self.assertEqual(pair.model_covered, rows - unscored)
+        self.assertEqual(pair.benchmark_covered, rows - unscored)
+        self.assertEqual(pair.missing_model_keys, unscored)
+        self.assertEqual(pair.missing_benchmark_keys, unscored)
+        self.assertEqual(_record(pair, "giacomini_white").n_obs, rows - unscored)
 
-        flagged = infinite.assign(scored=True)
-        flagged_frames = {
-            _MODEL_ID: _forecast_frame(flagged, np.zeros(len(flagged), dtype=np.float64)),
-            "matched_random_walk": _forecast_frame(flagged, np.zeros(len(flagged), dtype=np.float64)),
-        }
+        # A NaN row declared scored=True is the refusal: "not scored" is an
+        # absent flag, never a silent skip inside the arithmetic.
+        flagged = _forecast_frame(base, np.zeros(rows, dtype=np.float64)).assign(scored=True)
         with self.assertRaisesRegex(ValueError, "marked scored=True"):
             _battery(
-                flagged_frames, required, _denominators(6, offset=0.0),
+                {_MODEL_ID: flagged, "matched_random_walk": flagged},
+                required, _denominators(6, offset=0.0),
                 benchmarks=("matched_random_walk",), horizon=6,
             )
 
@@ -2176,27 +2230,48 @@ class GatingVerdictTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "is not the registered"):
             inference.gating_verdict(dataclasses.replace(report, alpha=0.05))
 
-    # Kills the mutant that combines two pairs built on different row sets.
-    def test_refuses_a_sample_id_mismatch(self):
+    # The regression for the old "one shared sample id" refusal. PR-14.3/D-094
+    # intersect every pair on its own origins, so a real panel with unequal
+    # coverage carries as many sample ids as it has distinct row sets; the gate
+    # combines per-pair verdicts, never one pooled sample, so unequal coverage
+    # must still produce a verdict. Fails against the old code, which raised.
+    def test_pairs_with_different_coverage_still_gate(self):
+        frames, required, denominators = self._all_winning()
+        complete = self._report(frames, required, denominators)
+        self.assertEqual(len({pair.sample_id for pair in complete.pairs}), 1)
+
+        # One benchmark misses five of fold 0's origins; every other pair keeps
+        # the full design, so the six ids can no longer agree.
+        total = len(required)
+        short = _replace_frame(
+            frames, "xgboost", frames["xgboost"].drop(frames["xgboost"].index[:5]),
+        )
+        report = self._report(short, required, denominators)
+        self.assertEqual(len(report.pairs), len(self.MANDATORY))
+        self.assertGreater(len({pair.sample_id for pair in report.pairs}), 1)
+        self.assertEqual(_pair(report, "xgboost").paired_observations, total - 5)
+        for benchmark_id in self.MANDATORY:
+            if benchmark_id != "xgboost":
+                self.assertEqual(
+                    _pair(report, benchmark_id).paired_observations, total, benchmark_id,
+                )
+
+        verdict = inference.gating_verdict(report)
+        self.assertIn(verdict.status, {"pass", "fail", "not_established"})
+        self.assertEqual(len(verdict.pairs), len(self.MANDATORY))
+
+    # Kills the mutant that accepts any string as a pair's identity: the id must
+    # be the SHA-256 of that pair's own paired keys.
+    def test_refuses_a_malformed_sample_id(self):
         frames, required, denominators = self._all_winning()
         report = self._report(frames, required, denominators)
-        self.assertEqual(len({pair.sample_id for pair in report.pairs}), 1)
+        original = report.pairs[-1]
+        self.assertEqual(len(original.sample_id), 64)
+        self.assertEqual(original.sample_id, original.sample_id.lower())
 
-        short_base = _base_design(6)
-        short_base = short_base.loc[short_base["fold_id"] != 2]
-        short_target = short_base["target_value"].to_numpy(dtype=np.float64)
-        short_frames = {
-            _MODEL_ID: _forecast_frame(short_base, short_target + 0.4),
-            "xgboost": _forecast_frame(short_base, short_target + 0.9),
-        }
-        short_required = short_base.loc[:, ["fold_id", "h", "origin"]].copy()
-        short = _battery(
-            short_frames, short_required, _denominators(6, offset=0.0),
-            benchmarks=("xgboost",), horizon=6,
-        )
-        self.assertEqual(short.pairs[0].paired_observations, 72)
-        spliced = dataclasses.replace(report, pairs=report.pairs[:-1] + short.pairs)
-        with self.assertRaisesRegex(ValueError, "distinct sample ids"):
+        malformed = dataclasses.replace(original, sample_id="not-a-digest")
+        spliced = dataclasses.replace(report, pairs=report.pairs[:-1] + (malformed,))
+        with self.assertRaisesRegex(ValueError, "malformed sample id"):
             inference.gating_verdict(spliced)
 
 
@@ -2713,14 +2788,23 @@ class PanelAdapterFreezeTests(unittest.TestCase):
 
     # Kills the mutant that lets a zero, negative, NaN or infinite scale become a
     # MASE denominator, and the one that validates only one of the two tables.
+    # An infinite scale is refused by the numeric-column guard, which keeps an
+    # overflow out of every numeric column and names the row; the rest are refused
+    # by the scale check itself.
     def test_non_finite_or_non_positive_reference_scales_raise(self):
-        for bad in (0.0, -1.0, float("nan"), float("inf"), float("-inf")):
+        for bad, message in (
+            (0.0, "finite and strictly positive"),
+            (-1.0, "finite and strictly positive"),
+            (float("nan"), "finite and strictly positive"),
+            (float("inf"), r"column 'scale' holds an infinite value"),
+            (float("-inf"), r"column 'scale' holds an infinite value"),
+        ):
             with self.subTest(scale=bad):
                 reference = _stored_reference(6)
                 reference.loc[reference["fold_id"] == 1, "scale"] = bad
-                with self.assertRaisesRegex(ValueError, "finite and strictly positive"):
+                with self.assertRaisesRegex(ValueError, message):
                     _adapter_report(model_reference=reference)
-                with self.assertRaisesRegex(ValueError, "finite and strictly positive"):
+                with self.assertRaisesRegex(ValueError, message):
                     _adapter_report(benchmark_reference=reference)
 
     # Kills the mutant that drops ``scored`` and re-infers scoreability from

@@ -858,12 +858,20 @@ def gating_verdict(report: BatteryReport) -> GatingVerdict:
     if missing:
         raise ValueError(f"report is missing mandatory benchmark(s) {missing}")
 
-    samples = {by_id[benchmark_id].sample_id for benchmark_id in registered if by_id[benchmark_id].paired_observations > 0}
-    if len(samples) > 1:
-        raise ValueError(
-            f"mandatory pairs carry {len(samples)} distinct sample ids; the gate compares one "
-            "paired sample, so a pair built on different rows cannot be combined with the others"
-        )
+    # Every pair carries its OWN sample identity: PR-14.3/D-094 intersect each
+    # pair separately, so two benchmarks that reached different origins must
+    # have different ids, and the gate combines them anyway -- it combines
+    # per-pair verdicts, not one pooled sample. Requiring the six ids to agree
+    # would make the gate unusable on any real panel, where coverage differs.
+    # What must agree is the required-origin *design*, which is identical by
+    # construction, so it is not policed here.
+    for benchmark_id in registered:
+        sample_id = by_id[benchmark_id].sample_id
+        if by_id[benchmark_id].paired_observations > 0 and not _is_sha256_hex(sample_id):
+            raise ValueError(
+                f"pair {benchmark_id!r} carries a malformed sample id {sample_id!r}; "
+                "a pair's identity must be the SHA-256 of its own paired keys"
+            )
 
     pair_reasons: list[PairGateReason] = []
     for benchmark_id in registered:
@@ -1389,11 +1397,13 @@ def _require_origin_column(
 def _require_numeric_column(
     frame: pd.DataFrame, column: str, *, label: str, model_id: str, horizon: int,
 ) -> NDArray[np.float64]:
-    """Refuse a target/forecast column that is not real-numeric.
+    """Refuse a target/forecast column that is not real-numeric, or holds infinity.
 
-    Non-finite values are *not* refused here: a NaN or infinite value is a
-    declared "not scored" row and stays visible in the coverage counts. Text,
-    objects and booleans are malformed input, not a missing-forecast convention.
+    A NaN is the declared "not scored" convention and stays visible in the
+    coverage counts. An **infinite** value is not: plan §3.1 separates a declared
+    missing forecast from a numerical failure, and a forecast that overflowed
+    must not be absorbed into the missingness mask where it would silently shrink
+    the pair sample. Text, objects and booleans are malformed input either way.
     """
     series = frame[column]
     dtype = series.dtype
@@ -1403,7 +1413,16 @@ def _require_numeric_column(
             f"{label} for model {model_id!r} h={horizon}: column {column!r} must be numeric; "
             f"got dtype {dtype}"
         )
-    return series.to_numpy(dtype=np.float64)
+    values = series.to_numpy(dtype=np.float64)
+    infinite = np.isinf(values)
+    if bool(infinite.any()):
+        position = int(np.flatnonzero(infinite)[0])
+        raise ValueError(
+            f"{label} for model {model_id!r} h={horizon}: column {column!r} holds an infinite "
+            f"value at row {position}; an overflowed target or forecast is an error, not a "
+            "declared missing forecast (a NaN or an unscored row is)"
+        )
+    return values
 
 
 def _require_required_origins(
@@ -1585,6 +1604,11 @@ def _mase(
 def _month_ordinal(origin: pd.Timestamp) -> int:
     """The integer month ordinal of a canonical month key."""
     return int(origin.year) * 12 + int(origin.month) - 1
+
+
+def _is_sha256_hex(value: str) -> bool:
+    """True for a lowercase 64-character hexadecimal SHA-256 digest."""
+    return len(value) == 64 and all(character in "0123456789abcdef" for character in value)
 
 
 def _sample_id(keys: tuple[_PairKey, ...]) -> str:
