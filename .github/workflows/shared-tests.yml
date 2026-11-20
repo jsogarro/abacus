@@ -144,33 +144,38 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
       - name: Regenerate the derived manifests into a fresh root
+        # The image runs as uid 10001, so the mounted checkout is read-only to it.
+        # /out is 0777 and the output root sits one level inside it, because
+        # materialize creates its staging directory as a sibling of the root.
         run: |
           set -euo pipefail
           rm -rf derived-fresh
-          docker run --rm -v "$PWD":/work -w /work abacus \
-            python -m abacus_core.materialize --project-root /work --output-root /work/derived-fresh
-          ls -l derived-fresh
+          mkdir -p derived-fresh
+          chmod 777 derived-fresh
+          docker run --rm -v "$PWD":/work -v "$PWD/derived-fresh":/out abacus \
+            python -m abacus_core.materialize --project-root /work --output-root /out/masters
+          ls -lR derived-fresh
       - name: The regenerated CSVs must be byte-identical to the tracked ones
         run: |
           set -euo pipefail
           for csv in data/derived-v5/*.csv; do
             name=$(basename "$csv")
-            cmp "data/derived-v5/$name" "derived-fresh/$name"
+            cmp "data/derived-v5/$name" "derived-fresh/masters/$name"
             echo "identical: $name"
           done
-      - name: Record the recorded and regenerated digests
+      - name: Record the tracked and regenerated digests
         run: |
           set -euo pipefail
-          for m in derived-fresh/*.manifest.json; do
+          for m in derived-fresh/masters/*.manifest.json; do
             name=$(basename "$m")
             echo "--- $name"
-            echo -n "tracked    : "; python3 -c "import json,sys;print(json.load(open('data/derived-v5/$name'))['derivation_identity']['code_sha256'])"
-            echo -n "regenerated: "; python3 -c "import json,sys;print(json.load(open('$m'))['derivation_identity']['code_sha256'])"
+            echo -n "tracked    : "; python3 -c "import json;print(json.load(open('data/derived-v5/$name'))['derivation_identity']['code_sha256'])"
+            echo -n "regenerated: "; python3 -c "import json;print(json.load(open('$m'))['derivation_identity']['code_sha256'])"
           done
       - uses: actions/upload-artifact@v4
         with:
           name: regenerated-manifests
-          path: derived-fresh/*.manifest.json
+          path: derived-fresh/masters/*.manifest.json
 
   nightly-alert:
     # Nobody watches a scheduled run, so a red nightly must leave a trace. A job
