@@ -11,7 +11,7 @@ import pandas as pd
 from abacus_core.benchmarks import sarima_baseline
 from abacus_core.benchmarks.sarima_baseline import (
     AICC_METHOD_LADDER, AICC_METHOD_MAXITER, DEFAULT_ORDER, DEFAULT_SEASONAL_ORDER,
-    SARIMABenchmark, _assert_fit_is_stable, fit_with_ladder, iter_aicc_candidate_orders,
+    SARIMABenchmark, _assert_fit_is_stable, asof_cpi_inputs, fit_with_ladder, iter_aicc_candidate_orders,
     select_order_by_aicc,
 )
 from abacus_core.experiment_contracts import ContractViolation, Forecast
@@ -221,6 +221,53 @@ class SARIMABenchmarkTests(unittest.TestCase):
         forecasts = model.predict()
         self.assertEqual(len(forecasts), len(self.fold.test_positions))
         self.assertTrue(all(np.isfinite(f.value) for f in forecasts))
+
+
+class AsofCpiInputsTests(unittest.TestCase):
+    """DU-011: SARIMA reads as-of levels, like every other benchmark, not first release."""
+
+    def setUp(self) -> None:
+        self.fold = _build_fold()
+        self.first_release = _build_cpi_level(self.fold)
+        self.known_at = _build_cpi_known_at(self.fold)
+        self.periods = pd.PeriodIndex(self.fold.month_ends, freq="M")
+
+    def _asof(self, position: int, revised_at: pd.Timestamp):
+        """Snapshots whose one revised month (x1.1) shows only from ``revised_at`` on."""
+        def snapshot(date: pd.Timestamp) -> pd.Series:
+            values = self.first_release.to_numpy().copy()
+            if date >= revised_at:
+                values[position] *= 1.1
+            return pd.Series(values, index=self.periods)
+        return snapshot
+
+    def test_a_revision_before_the_fold_reaches_the_estimation_rows(self) -> None:
+        position = 5
+        asof = self._asof(position, self.known_at.iloc[position] + pd.Timedelta(days=200))
+        level, known_at = asof_cpi_inputs(self.fold, self.first_release, self.known_at, asof)
+        self.assertAlmostEqual(level.iloc[position], self.first_release.iloc[position] * 1.1)
+        self.assertEqual(level.drop(position).tolist(), self.first_release.drop(position).tolist())
+        self.assertIs(known_at, self.known_at)
+
+    def test_a_walked_position_takes_the_value_known_at_the_origin_that_folds_it_in(self) -> None:
+        position = self.fold.train_positions[-1] + 1
+        first_origin = self.fold.test_origins[0]
+        revised = asof_cpi_inputs(
+            self.fold, self.first_release, self.known_at,
+            self._asof(position, self.known_at.iloc[position]),
+        )[0]
+        self.assertAlmostEqual(revised.iloc[position], self.first_release.iloc[position] * 1.1)
+        later = asof_cpi_inputs(
+            self.fold, self.first_release, self.known_at,
+            self._asof(position, first_origin + pd.Timedelta(days=1)),
+        )[0]
+        self.assertAlmostEqual(later.iloc[position], self.first_release.iloc[position])
+
+    def test_a_month_a_snapshot_lacks_keeps_its_first_release_level(self) -> None:
+        def empty(date: pd.Timestamp) -> pd.Series:
+            return pd.Series([], index=pd.PeriodIndex([], freq="M"), dtype=float)
+        level, _ = asof_cpi_inputs(self.fold, self.first_release, self.known_at, empty)
+        self.assertEqual(level.tolist(), self.first_release.tolist())
 
 
 class AnnualizationFormulaTests(unittest.TestCase):

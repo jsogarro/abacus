@@ -3417,6 +3417,14 @@ origin with the full expected column set under both the default and a wider
   exact AICc tie picks the same order `rank_aicc` would (HTM3 review
   of PR #217, M4: the nesting previously compared Q before D). S4 has one
   implementation: `tuning.benchmarks.sarima_order_selection` calls this function.
+- `asof_cpi_inputs(fold, cpi_level, cpi_known_at, asof_levels) -> (cpi_level,
+  cpi_known_at)` (DU-011): re-reads a first-disclosed CPI level series as the
+  other benchmarks see it. `asof_levels(date)` is the CPI level per reference
+  month as known on `date`; estimation positions take the snapshot at
+  `fold.test_start`, and each position `predict` folds in takes the snapshot
+  at the origin that folds it in (same release gate and walk as `predict`).
+  A month a snapshot lacks keeps its input value; `cpi_known_at` is returned
+  unchanged. The notebook's SARIMA cell passes its output to every fit path.
 - `AICC_METHOD_MAXITER = {"lbfgs": 200, "nm": 1000, "powell": 1000}`: the
   C.5-registered iteration cap per method; shared with
   `abacus_core.tuning.benchmarks.NUMERICAL_POLICY` (the 6a.EXE path), which

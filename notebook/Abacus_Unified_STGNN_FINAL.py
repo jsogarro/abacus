@@ -6221,7 +6221,7 @@ else:
 # 
 # PR-14.1/A-13 require univariate SARIMA and full-pool XGBoost among the benchmark panel every arm, including the ST-GNN above, is compared against on pi^h. Both are scored here on the same rolling folds this notebook already built (`t312_folds`), one per entry in `FOLD_ASOF`, the same frozen target (`cpi_pi_target_frames`, PR-2.1), and the same purge/embargo geometry (purge = h, embargo = max(3, h-1)) — not a separate, looser evaluation protocol. `abacus_core.benchmarks.sarima_baseline.SARIMABenchmark` and `abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark` do the fitting; every `Forecast` they return still goes through `experiment_contracts.Forecast.__post_init__`, so an origin outside its own fold's test block or a target-object typo would raise here exactly as it would anywhere else in this notebook.
 # 
-# Both benchmarks are origin-safe by construction, not by convention. SARIMA's parameters are fit once per fold on `first_disclosed` CPIAUCNS levels up to `train_end` (the same fixed scoring-truth series the disclosure audit above and every pi^h target already use); its state is then walked forward origin by origin inside the test block, folding in only already-released history strictly before each origin and never the origin's own month, so "monthly information updates" (PR-3.3, PR-14.5) do not require a parameter re-fit. A non-converged or explosive fit raises rather than scoring silently. XGBoost's full 30-node lagged pool (PR-14.3 fixes this feature set; no Arm-1-filtered variant is built) is built from one `monthly_history_asof` snapshot **per origin month**, not one snapshot shared across a fold's whole test block — every lagged feature at a given origin reflects only what was known as of that same origin (D-044, PR-19.12), the identical `fallback=True` call every other panel in this notebook already uses, so the approved DU-001 proxy exception still applies. Training rows are further bounded by `last_label_eligible_origin`, identical to the Granger screen's own bound.
+# Both benchmarks are origin-safe by construction, not by convention. SARIMA's parameters are fit once per fold on as-of CPIAUCNS levels up to `train_end` (the snapshot at the fold's `test_start`, DU-011; the first-disclosed series that every pi^h target is scored against supplies only the release clock); its state is then walked forward origin by origin inside the test block, folding in only already-released history strictly before each origin, each month at the value known as of the origin that folds it in and never the origin's own month, so "monthly information updates" (PR-3.3, PR-14.5) do not require a parameter re-fit. A non-converged or explosive fit raises rather than scoring silently. XGBoost's full 30-node lagged pool (PR-14.3 fixes this feature set; no Arm-1-filtered variant is built) is built from one `monthly_history_asof` snapshot **per origin month**, not one snapshot shared across a fold's whole test block — every lagged feature at a given origin reflects only what was known as of that same origin (D-044, PR-19.12), the identical `fallback=True` call every other panel in this notebook already uses, so the approved DU-001 proxy exception still applies. Training rows are further bounded by `last_label_eligible_origin`, identical to the Granger screen's own bound.
 # 
 
 # In[ ]:
@@ -6234,7 +6234,9 @@ else:
 # well as S4 (DU-009). Test folds run the same ladder and the same labelled S1 fallback:
 # fit_with_ladder for a frozen S1-S3 order, and select_order_by_aicc for S4, which has no
 # fixed order and searches per fold by training-only AICc over the 72-order grid.
-from abacus_core.benchmarks.sarima_baseline import SARIMABenchmark, fit_with_ladder, select_order_by_aicc
+from abacus_core.benchmarks.sarima_baseline import (
+    SARIMABenchmark, asof_cpi_inputs, fit_with_ladder, select_order_by_aicc,
+)
 from abacus_core.tuning.registry import SARIMA_FALLBACK_RULE
 from abacus_core.tuning.benchmarks import sarima_adapter
 from abacus_core.tuning.protocol import FIRST_TEST_FOLD_ID
@@ -6252,6 +6254,31 @@ t511_known_at_by_month.index = pd.PeriodIndex(t312_fd_cpi.index, freq="M")
 t511_cpi_known_at = t511_known_at_by_month.reindex(t511_grid).reset_index(drop=True)
 assert len(t511_cpi_level) == len(month_ends)
 assert len(t511_cpi_known_at) == len(month_ends)
+
+# DU-011: SARIMA estimates on as-of CPI levels like every other benchmark (PR-14.5), so the
+# first-disclosed series above is only the release clock and the fallback for a month a
+# snapshot lacks.  The snapshots are the same `monthly_history_asof(..., fallback=True)` calls
+# the as-of panels use, cached by date because folds and horizons overlap.
+t511_asof_snapshots = {}
+t511_asof_cache = {}
+
+
+def t511_asof_levels(t511_date):
+    if t511_date not in t511_asof_snapshots:
+        t511_hist, _t511_flags = monthly_history_asof(
+            t311_events_by_series, t511_date, t311_policies, t311_first_vintages, fallback=True,
+        )
+        t511_asof_snapshots[t511_date] = t511_hist.loc[:t511_date.to_period("M"), "CPIAUCNS"].astype(float)
+    return t511_asof_snapshots[t511_date]
+
+
+def t511_asof_inputs(t511_fold, t511_h):
+    t511_key = (t511_fold.fold_id, t511_h)
+    if t511_key not in t511_asof_cache:
+        t511_asof_cache[t511_key] = asof_cpi_inputs(
+            t511_fold, t511_cpi_level, t511_cpi_known_at, t511_asof_levels,
+        )
+    return t511_asof_cache[t511_key]
 
 # Partitioned by actual trim membership, not by position: trim.fold_ids is not always the
 # first len(fold_ids) folds by index, so a length-based slice can leak a validation fold
@@ -6286,10 +6313,11 @@ def t511_fit_one(t511_candidate, t511_fold, t511_h):
     Amendment 4 registers the substitution as labelled: a fold scored under the airline
     rule has to be distinguishable from one fitted under its own rule, on either stage.
     """
+    t511_level, t511_known_at = t511_asof_inputs(t511_fold, t511_h)
     if t511_fold.fold_id >= FIRST_TEST_FOLD_ID:
         if t511_candidate.order is None:            # S4 has no fixed order: search it
             t511_found = select_order_by_aicc(
-                t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
+                t511_fold, t511_h, t511_level, t511_known_at, seed=0,
                 fallback_order=T511_AIRLINE.order,
                 fallback_seasonal_order=T511_AIRLINE.seasonal_order,
             )
@@ -6297,14 +6325,14 @@ def t511_fit_one(t511_candidate, t511_fold, t511_h):
                 a.method == "fallback" and a.converged for a in t511_found.attempts
             )
         return fit_with_ladder(
-            t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at,
+            t511_fold, t511_h, t511_level, t511_known_at,
             order=t511_candidate.order, seasonal_order=t511_candidate.seasonal_order,
             fallback_order=T511_AIRLINE.order,
             fallback_seasonal_order=T511_AIRLINE.seasonal_order,
             seed=0,
         )[:2]
     t511_result = sarima_adapter(
-        t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
+        t511_fold, t511_h, t511_level, t511_known_at, seed=0,
         s_id=t511_candidate.candidate_id,
     )
     return t511_result.benchmark, bool(t511_result.selection.fallback)
