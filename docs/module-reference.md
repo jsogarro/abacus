@@ -3807,7 +3807,7 @@ imports a model.
   canonical JSON of every table plus the fixed constants — no `repr`, no
   timestamps, no paths — computed on each call from the arguments, which is
   what lets a test prove a one-field mutation moves it. The committed value is
-  `acf20d326de5c1c932b08a7004674f0070ab3d8f01221ca364a9cff2bf761181`, recorded
+  `4fe66a32aec7efbcbb02509ffd483672ff02f3af726e6607b5c32aa87d6b063b`, recorded
   in DU-007.
 - `render() -> str`: the human-readable tables `python -m abacus_core.tuning
   registry` prints.

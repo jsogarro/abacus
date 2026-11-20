@@ -63,7 +63,7 @@ from test_tuning_search import quarterly_geometry
 #: The DU-007 recorded digests, copied from docs/DECISIONS.md.  A change here is a
 #: change to the approved plan or registry, not a refactor.
 BASELINE_PLAN_DIGEST = "dcea30990de94725990ede6f53f7158d7190caf77f7548c18ca038f226da6f81"
-REGISTRY_DIGEST = "acf20d326de5c1c932b08a7004674f0070ab3d8f01221ca364a9cff2bf761181"
+REGISTRY_DIGEST = "4fe66a32aec7efbcbb02509ffd483672ff02f3af726e6607b5c32aa87d6b063b"
 
 #: One full-fidelity round is 40 folds x 3 seeds, so one configuration costs 120 fits.
 FITS_PER_CONFIGURATION = 40 * 3
