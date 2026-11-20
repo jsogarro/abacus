@@ -239,6 +239,15 @@ class ProxyTests(unittest.TestCase):
         self.assertFalse(bool(labels.endpoint_proxy_mask[5:, 1].any()))
         self.assertFalse(bool(labels.fit_mask[5:, 1].any()))
 
+    def test_a_proxy_whose_month_ends_at_the_label_cutoff_is_admitted(self):
+        """The cutoff is inclusive: a month ending exactly at ``label_known_by`` was known."""
+        labels = self.build(
+            label_known_by=pd.Period("2000-06", freq="M").end_time,
+            proxy_first_vintage={"PAYNSA": pd.Timestamp("2000-10-31")},
+        )
+        self.assertTrue(bool(labels.proxy_mask[5, 1]))
+        self.assertFalse(bool(labels.proxy_mask[6, 1]))
+
     def test_after_the_first_vintage_an_unpublished_value_is_masked(self):
         labels = self.build()
         # Origin 2000-08 is past the vintage and PAYNSA is unpublished there.
