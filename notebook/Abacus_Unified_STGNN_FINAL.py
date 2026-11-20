@@ -6908,7 +6908,7 @@ t6a24_test_paired_loss.head()
 # reruns were verified against: the SHA-256 of benchmarks/freeze.json. Rows are case cpi_only, arm arm1,
 # config_id = model_id. The trace is the only on-disk record of why a benchmark candidate won: eligibility,
 # coverage and pooled MSE for every candidate, winners and losers alike.
-from abacus_core.benchmarks.tuning import fallback_ids_at_horizon, selection_trace_frame
+from abacus_core.benchmarks.tuning import sarima_fallback_frame, selection_trace_frame
 from abacus_core.model.artefacts import read_benchmark_freeze, write_benchmark_panel
 
 if T6A_ROOT is not None:
@@ -6932,24 +6932,9 @@ if T6A_ROOT is not None:
         )
         for t6a24_h, t6a24_result in t6a24_selections.items()
     }).to_csv(T6A_ROOT / "benchmarks" / "selection-trace.csv", index=False)
-    t511_fallback_rows = []
-    for t511_h in HORIZONS:
-        t511_winner_id = SARIMA_SELECTIONS[t511_h].selected_candidate_id
-        for t511_candidate_id, t511_ids in fallback_ids_at_horizon(
-                SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h).items():
-            for t511_fold_id in t511_ids:
-                t511_fallback_rows.append({
-                    "period": "validation", "h": t511_h,
-                    "candidate_id": t511_candidate_id, "fold_id": t511_fold_id,
-                })
-        for t511_fold_id, t511_key_h in SARIMA_TEST_FALLBACKS.get(t511_h, {}):
-            if t511_key_h == t511_h:
-                t511_fallback_rows.append({
-                    "period": "test", "h": t511_h,
-                    "candidate_id": t511_winner_id, "fold_id": t511_fold_id,
-                })
-    pd.DataFrame(
-        t511_fallback_rows, columns=["period", "h", "candidate_id", "fold_id"],
+    sarima_fallback_frame(
+        SARIMA_CANDIDATE_VALIDATION_FALLBACKS, SARIMA_TEST_FALLBACKS,
+        {t511_h: SARIMA_SELECTIONS[t511_h].selected_candidate_id for t511_h in HORIZONS},
     ).to_csv(T6A_ROOT / "benchmarks" / "sarima-fallbacks.csv", index=False)
     print("6a.2.4: benchmark panels, A-14 tables, paired-loss panels and the selection trace written under", T6A_ROOT)
 

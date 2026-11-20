@@ -1430,6 +1430,23 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
             self.assertIn("C-LOSER", set(trace["candidate_id"]))    # the loser is recorded
             self.assertEqual(pd.read_csv(root / "benchmarks" / "a14-test.csv")["model_id"].nunique(), 6)
 
+    def test_the_fallback_rows_come_from_sarima_fallback_frame(self):
+        from unittest import mock
+
+        from abacus_core.benchmarks import tuning
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            namespace = self.persist_namespace(root)
+            namespace["SARIMA_CANDIDATE_VALIDATION_FALLBACKS"] = {"S2": {(3, 6): True, (4, 1): True}, "S1": {}}
+            namespace["SARIMA_TEST_FALLBACKS"] = {6: {(41, 6): True}}
+            with mock.patch.object(tuning, "sarima_fallback_frame", wraps=tuning.sarima_fallback_frame) as spy:
+                run_cell(PERSIST_CELL_ID, {}, namespace)
+            spy.assert_called_once_with(namespace["SARIMA_CANDIDATE_VALIDATION_FALLBACKS"],
+                                        namespace["SARIMA_TEST_FALLBACKS"], {6: "C1"})
+            rows = pd.read_csv(root / "benchmarks" / "sarima-fallbacks.csv")
+            self.assertEqual(rows.values.tolist(), [["validation", 6, "S2", 3], ["test", 6, "C1", 41]])
+
     def test_an_incomplete_freeze_is_refused_before_any_panel(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
