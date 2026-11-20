@@ -1276,10 +1276,75 @@ class JointExecutionCellsTest(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message.strip()):
                 self.gate(rows)
 
-    def test_the_bundle_cell_discovers_fixedb_keys_and_checks_edge_parity(self):
-        source = cell_source("pregate2-run")
-        self.assertIn("fixedb_keys_for(", source)
-        self.assertIn("same_edges(", source)
+    BUNDLE_KEY = (33, 4)                                   # a fixed-b (n, L) key only discovery can supply
+
+    def run_bundle_cell(self, final_edges):
+        """Run 6a.PREGATE2-run on two planted folds; returns the keys the reference cache was built for."""
+        import collections
+        from unittest import mock
+
+        from abacus_core.model.run_specs import DF_FLOOR
+
+        horizons, key = (1, 3), self.BUNDLE_KEY
+        folds = {h: [SimpleNamespace(fold_id=i, train_positions=(0,), test_positions=(1,)) for i in range(2)]
+                 for h in horizons}
+        built_for = []
+        ref_keys = []
+
+        def refs(keys, _reference_fn, _workers, _existing, verify=()):
+            ref_keys.append(set(keys))
+            return {k: "ref" for k in keys}
+
+        def graphs(pair, _definitions, *, ref_cache):
+            if key not in ref_cache:                       # a read-only cache raises on a key nobody discovered
+                raise KeyError(key)
+            built_for.append((pair.horizon, pair.fold.fold_id))
+            return tuple(SimpleNamespace(floor=f, horizon=pair.horizon, fold_id=pair.fold.fold_id,
+                                         final_edges=[("a", "b"), ("b", "c")]) for f in (15, 20, DF_FLOOR))
+
+        namespace = {
+            "time": __import__("time"), "pd": pd, "HORIZONS": horizons, "GRAPH_WORKERS": 1, "fixedb_reference": "fixed-b",
+            "FIXEDB_REF": {}, "CPI_NODE": "a", "t312_nodes": ["a", "b", "c"], "t312_overlap": (), "t312_folds": folds,
+            "t312_d_by_fold": collections.defaultdict(str), "t312_z_by_fold": collections.defaultdict(str),
+            "FINAL_EDGES": final_edges, "month_ends": [0, 1], "t423_frame": lambda _m: (None,),
+            "t423_seasonal": frozenset(), "t425b_cpi": collections.defaultdict(str),
+            "t425b_components": collections.defaultdict(str), "T425A_LAG": 1, "t6a_target_nodes": (0,),
+            "VALIDATION_LABEL_BOUND": "2009-12", "t311_first_vintages": {}, "PROJECT_ROOT": Path("/p"),
+            "t6a_aux": SimpleNamespace(levels=None, oldest_levels=None, endpoint_known_at={"a": [0, 1]}),
+        }
+        patches = {
+            "abacus_core.tuning.graph.PairFamilyInputs": SimpleNamespace,
+            "abacus_core.tuning.graph.load_graph_definitions": lambda: {},
+            "abacus_core.tuning.graph.fixedb_keys_for": lambda _pair, _definitions: frozenset({key}),
+            "abacus_core.tuning.graph.build_graphs_for_floors": graphs,
+            "abacus_core.tuning.protocol.FIRST_TEST_FOLD_ID": 2,
+            "abacus_core.model.graph_parallel.parallel_map": lambda fn, items, _workers: [fn(i) for i in items],
+            "abacus_core.model.graph_parallel.build_fixedb_refs": refs,
+            "abacus_core.model.graph_parallel.environment_record": lambda: {},
+            "abacus_core.model.walkforward.map_forked": lambda fn, items, _workers: [None for _ in items],
+            "abacus_core.tuning.bundle.fold_graph_from_record": lambda record, _nodes: record,
+            "abacus_core.tuning.bundle.write_bundle": lambda *_a, **_k: "digest",
+            "abacus_core.tuning.bundle.load_bundle": lambda _out: SimpleNamespace(
+                manifest=SimpleNamespace(content_digest="digest"), graph_digests=range(3 * 4)),
+            "abacus_core.tuning.providers.CanonicalInputs": SimpleNamespace,
+        }
+        with contextlib.ExitStack() as stack:
+            for target, value in patches.items():
+                stack.enter_context(mock.patch(target, value))
+            run_cell("pregate2-run", {"ABACUS_6A_BUNDLE": "/out", "ABACUS_6A_COMMIT": "c" * 40}, namespace)
+        return ref_keys, built_for
+
+    def test_the_bundle_cell_discovers_fixedb_keys_before_the_read_only_build(self):
+        ref_keys, built_for = self.run_bundle_cell({})
+        self.assertEqual(ref_keys, [{self.BUNDLE_KEY}])
+        self.assertEqual(sorted(built_for), [(h, i) for h in (1, 3) for i in range(2)])
+
+    def test_the_bundle_cell_checks_floor_30_edges_against_the_notebooks_graph(self):
+        agree = {(0, 1): (SimpleNamespace(edges=[("b", "c"), ("a", "b")]),)}      # same edges, another order
+        self.run_bundle_cell(agree)
+        disagree = {(0, 1): (SimpleNamespace(edges=[("a", "b")]),)}
+        with self.assertRaises(AssertionError):
+            self.run_bundle_cell(disagree)
 
 
 class ComparisonRunCellTest(unittest.TestCase):
