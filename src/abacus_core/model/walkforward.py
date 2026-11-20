@@ -807,6 +807,22 @@ def _run_key(spec: RunSpec) -> RunKey:
     return spec.horizon, spec.fold_id, spec.arm
 
 
+def batches_for_shared_inputs(specs: Sequence[RunSpec]) -> tuple[tuple[RunSpec, ...], ...]:
+    """Split specs that cannot share one ``run_matrix`` inputs object.
+
+    ``run_matrix`` builds one inputs object per consecutive ``(horizon, fold_id, arm)``,
+    and ``fit_one`` requires that object's df floor and AR head to equal every spec
+    in the group. Two cases at one horizon can freeze different floors or heads.
+    Specs that share ``(df_floor, short_lag_count, volatility_window)`` stay together,
+    in their original order. One shared floor and head comes back as one batch.
+    """
+    grouped: dict[tuple[int, int, int], list[RunSpec]] = {}
+    for spec in specs:
+        key = (spec.df_floor, spec.short_lag_count, spec.volatility_window)
+        grouped.setdefault(key, []).append(spec)
+    return tuple(tuple(group) for group in grouped.values())
+
+
 def _fit_group_spawned(work: tuple[list[RunSpec], FoldInputs, str, str | None]) -> list[FitResult]:
     group, inputs, device, freeze_digest = work
     return [fit_one(spec, inputs, device=device, freeze_digest=freeze_digest) for spec in group]

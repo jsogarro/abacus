@@ -2842,6 +2842,11 @@ either is missing or when determinism is set to `warn_only`.
   that the model and head parameters are on the GPU, synchronises before it
   stops the clock and raises `RuntimeError` unless the peak allocation
   (`max_memory_allocated`) is positive (D-080).
+- `batches_for_shared_inputs(specs) -> tuple[tuple[RunSpec, ...], ...]`: splits
+  specs that cannot share one `run_matrix` inputs object. A group is one
+  `(df_floor, short_lag_count, volatility_window)`, in the original order.
+  Two cases at one horizon that freeze different floors or AR heads come back
+  as separate batches; one shared floor and head stays one batch.
 - `run_matrix(specs, inputs_for, *, on_result=None, workers=1, device="cpu",
   freeze_digest=None, group_timeout=GROUP_TIMEOUT_SECONDS) ->
   tuple[FitResult, ...]`: fits every spec in order, calling
@@ -3198,8 +3203,12 @@ from another (spec 2.5).
 - `class HeadSpec(short_lag_count, volatility_window)` and
   `class NeuralSpec(learning_rate, width, shared_dropout, epochs)`: the two
   candidate axes a fit reads; a value outside the approved sets raises.
-- `class FoldGraph(edge_index, edge_type, df_floor)`: the per-`(horizon,
-  fold)` graph the fit reads, with the floor that produced it.
+- `class FoldGraph(edge_index, edge_type, df_floor, record_digest="")`: the graph
+  the fit reads, with the floor that produced it. `df_floor` is a label: on its own
+  it cannot tell one fold's floor-15 graph from another's, so `record_digest` names
+  the `GraphRecord` the graph was built from and `tuning.bundle.write_bundle`
+  refuses a graph whose digest is not its record's. It is optional, because a
+  hand-built fixture has no record to name; a graph that carries one is checked.
 - `class FoldInputs`: `fold`, `horizon`, `lag_months`, `panels` (per grid
   position), `cpi_histories`, `component_histories`, `labels`,
   `scoring_labels`, `label_known_at`, `targets`, `fit_mask`, `node_present`,
@@ -3324,7 +3333,12 @@ pre-filtered feature set.
   month `O - L` as known **at O**: a value unavailable at its own period's
   end becomes usable once a later origin's own as-of reaches its release
   date, and a correction released after `O` still cannot reach `O`'s own
-  row, for any lag (`src/abacus_core/benchmarks/features.py:118-163`).
+  row, for any lag (`src/abacus_core/benchmarks/features.py`).
+- `lag_coverage(frame, *, rows) -> pd.DataFrame`: for each node in `frame`,
+  how many of its `node__lagN` columns are finite on the given row positions
+  and which lags are never finite. A node with none has `live` False. It
+  records the gap and does not raise: a missing lag is missing history, and
+  the caller passes whatever lag count the table was built with.
 
 ### benchmarks/bridge_baseline.py — Task 5.1.3
 
@@ -3366,10 +3380,10 @@ origin with the full expected column set under both the default and a wider
 
 ### benchmarks/sarima_baseline.py — Task 5.1.1
 
-- `DEFAULT_ORDER = (1, 1, 1)`, `DEFAULT_SEASONAL_ORDER = (0, 1, 1, 12)`: the
-  "airline model" starting point for monthly, NSA price data; an ordinary
-  default, not a locked value (D-068, provisional pending development-sample
-  tuning).
+- `DEFAULT_ORDER = (1, 1, 1)`, `DEFAULT_SEASONAL_ORDER = (0, 1, 1, 12)`: S2,
+  the project's existing default, not the airline rule (S1 is
+  `(0, 1, 1)(0, 1, 1, 12)`). An ordinary default, not a locked value (D-068,
+  provisional pending development-sample tuning).
 - `class SARIMABenchmark`: frozen dataclass, `model_id = "sarima_univariate"`.
   - `fit(fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
     seasonal_order=DEFAULT_SEASONAL_ORDER) -> SARIMABenchmark`: fits on the
@@ -3400,28 +3414,32 @@ origin with the full expected column set under both the default and a wider
   — `p, q in {0,1,2}`, `P, Q, D in {0,1}`, `d=1`, seasonal period 12 — in a
   fixed, deterministic order that is also the tie-break: `(p, d, q, P, D, Q, s)`,
   matching `abacus_core.tuning.benchmarks.order_key`'s priority exactly, so an
-  exact AICc tie picks the same order on both S4 implementations (HTM3 review
-  of PR #217, M4: the nesting previously compared Q before D).
+  exact AICc tie picks the same order `rank_aicc` would (HTM3 review
+  of PR #217, M4: the nesting previously compared Q before D). S4 has one
+  implementation: `tuning.benchmarks.sarima_order_selection` calls this function.
 - `AICC_METHOD_MAXITER = {"lbfgs": 200, "nm": 1000, "powell": 1000}`: the
   C.5-registered iteration cap per method; shared with
   `abacus_core.tuning.benchmarks.NUMERICAL_POLICY` (the 6a.EXE path), which
   reads this mapping rather than redeclaring it, so the two SARIMA S4
   implementations cannot silently drift onto different optimizer iteration
   caps (HTM3 review of PR #217, C2).
+- `AicOrderRecord`: one searched order. Fields `order`, `seasonal_order`,
+  `aicc`, `admissible`, `detail`, `attempts` (the ladder rungs for that order).
+- `SarimaOrderSearchResult`: the winning fit. Fields `benchmark`, `order`,
+  `seasonal_order`, `aicc`, `attempts` (the flat log), `candidates` (one
+  `AicOrderRecord` per order, including the labelled fallback when it runs).
 - `select_order_by_aicc(fold, horizon, cpi_level, cpi_known_at, *, seed=0,
   candidate_orders=None, method_ladder=AICC_METHOD_LADDER,
-  method_maxiter=AICC_METHOD_MAXITER, fallback_order=DEFAULT_ORDER,
-  fallback_seasonal_order=DEFAULT_SEASONAL_ORDER)
-  -> (SARIMABenchmark, order, seasonal_order, aicc, attempts)`: per-fold,
-  training-only AICc search (Section C.5 of the hyperparameter-search spec,
-  DU-009). For each candidate order it tries `method_ladder` in sequence,
-  each attempt capped at `method_maxiter`'s iteration limit for that method,
-  and keeps the first method that converges; the lowest-AICc successful fit
-  across every candidate order wins, and each order/method attempt is
-  recorded as an `AicSearchAttempt` (`order`, `seasonal_order`, `method`,
-  `converged`, `detail`). If every order and method fails, it falls back to
-  the airline order (S1) rather than raising, so a candidate selection
-  never aborts the whole run over one difficult fold.
+  method_maxiter=AICC_METHOD_MAXITER, fallback_order, fallback_seasonal_order)
+  -> SarimaOrderSearchResult`: per-fold, training-only AICc search (Section
+  C.5, DU-009). The two fallback arguments are required and have no default;
+  the caller passes the registry's S1 rule. For each candidate order it tries
+  `method_ladder` in sequence and keeps the first method that converges. The
+  lowest AICc wins; an exact tie keeps the first order
+  `iter_aicc_candidate_orders` yields. If every searched order fails, the
+  named fallback is walked through the same ladder and labelled
+  (`method="fallback"`). A failure of that ladder raises. This is the one S4
+  implementation (D-093).
 
 ### benchmarks/xgboost_baseline.py — Task 5.2.1
 
@@ -3509,6 +3527,26 @@ cross-model work.
 - `describe_missing(missing) -> list[str]`: one sorted line per missing
   `(fold_id, h, origin, model_id)` row, for the same incomplete-coverage
   report the two-benchmark comparison prints today.
+- `headline_table(frames, *, mase_denominators, ao_model_id, prior_actuals=None) -> pandas.DataFrame`:
+  the same metric columns as `comparison_table`, computed per model on the origins
+  that model scored, plus `n_required`, `n_missing` and `missing_folds` from
+  `coverage_table`. No intersection. Paired-loss columns are not here (D-094).
+- `coverage_table(frames) -> pandas.DataFrame`: per model and horizon, `n_required`,
+  `n_scored`, `n_missing` and the `missing_folds` ids. D-094 (Heera, 2026-11-18) settles
+  parity: no benchmark and no model drops a fold because another could not forecast
+  there, so the headline metric is computed on each model's own coverage and this table
+  is what tells a reader when two numbers are not like for like. `comparison_table` is
+  the **like-for-like** calculation, on the origins every model reached, and is the only
+  place paired-loss HAC uncertainty is reported — forecasts cannot be paired on an origin
+  one model lacks. Section 2.3's "same scored origin set" is read as a common mask
+  definition, not as a mandate to drop origins.
+- **A supervised h-step benchmark's sample ends h months after SARIMA's, and that is not
+  leakage.** SARIMA fits levels at `fold.train_positions`; the bridge and XGBoost
+  benchmarks fit the h-step-ahead target at the *same* positions, so their last training
+  label is the level h months later. `phase3_policy(h)` sets `purge_months = h`, which puts
+  that label at `test_start - 1`, inside training. The difference is a property of a
+  supervised h-step target, not a defect, and it is recorded here because it was
+  previously unrecorded (review of #222, item 4h).
 
 The bridge, SARIMA and XGBoost benchmarks are now dev-sample tuned (DU-009):
 `abacus_core.benchmarks.tuning` selects one configuration per horizon, on the
@@ -3557,22 +3595,57 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   deduplicated set of folds the trim touches, not one entry per scored
   origin, so it cannot be zipped against `trim.origins` directly; this looks
   each scored position back up in `folds` instead.
-- `select_candidate(family, h, required, evaluations) -> SelectionResult`:
+- `select_candidate(family, h, required, evaluations, fallbacks=None) -> SelectionResult`:
   the minimum pooled MSE among candidates whose own scored rows cover
   `required` completely (an incomplete candidate is recorded as a
   `CandidateTraceRow` with `eligible=False` and a `reason`, never silently
-  excused); an exact tie breaks on the lowest `candidate_id`; raises if no
-  candidate is eligible. `required` is the validation period's
+  excused); an exact tie breaks on the lowest `candidate_id` in ordinary string
+  order, not registry order (`S10` before `S2`); raises if no candidate is
+  eligible. `required` is the validation period's
   own fixed scoreable mask, never the union of whichever candidates happen
   to produce a row, so one weak candidate can never shrink the mask every
-  other candidate is judged against.
+  other candidate is judged against. `fallbacks` maps a candidate id to the
+  fold ids, at this horizon, whose fit took C.5's airline substitution. They
+  are recorded in the trace and never used to score, because a fallback changes
+  which model produced a forecast, not which candidate is on trial. Refuses a
+  candidate that was not evaluated, and a list that repeats a fold id.
+- `fallback_ids_at_horizon(recorded, horizon) -> dict[str, tuple[int, ...]]`:
+  the fold ids in `recorded` whose key is `(fold_id, horizon)`, sorted, one
+  tuple per candidate. A horizon is not handed another horizon's ids. The
+  SARIMA validation cell calls it when it builds `select_candidate`'s
+  `fallbacks`.
+- `select_order_by_aicc(...) -> SarimaOrderSearchResult`: the one S4 search.
+  Defined in `benchmarks/sarima_baseline.py`. `sarima_order_selection`'s S4 branch
+  calls it and maps `candidates` into `SarimaCandidate`. The fallback arguments
+  are required; the caller passes S1 (`SARIMA_FALLBACK_RULE`).
+- `fit_with_ladder(fold, horizon, cpi_level, cpi_known_at, *, order, seasonal_order,
+  fallback_order, fallback_seasonal_order, ...)`: the same fixed numerical policy applied
+  to **one** order the caller has already chosen — the three-method ladder, then the same
+  ladder on the named fallback, labelled. If the requested order is already that fallback,
+  a failed ladder raises. C.5 calls this "fixed numerical policy, not a tuning axis", so a
+  validation fold and a test fold run it alike (DU-009, final call Heera, 2026-11-18).
+  `select_order_by_aicc` applies it per order while searching; this applies it once.
 - `freeze_selection(result, *, candidate_params) -> FrozenConfig`,
   `verify_freeze(frozen, *, candidate_id, candidate_params) -> None`: records
   a winner's `config_digest` (`abacus_core.run_manifest.config_digest` over
   `{family, h, candidate_id, candidate_params}`) and raises if a later check
   disagrees on the candidate or its parameters, guarding against a frozen
   winner's configuration silently changing under the same candidate id.
-
+- `selection_trace_frame(results) -> pandas.DataFrame`, `TRACE_COLUMNS`: every
+  candidate's `eligible`, `reason`, `n_required`, `n_scored`, `n_fallback`,
+  `fallback_folds` and
+  `pooled_mse` at one `(family, h)`, one row per candidate, with `selected` true
+  for exactly one row. `SelectionResult.trace` is the only record of why a
+  candidate won, and without this frame it is printed and discarded, so a
+  benchmark freeze cannot be explained from disk afterwards. `n_fallback` is the
+  Amendment 4 label: the number of that candidate's folds scored under C.5's
+  airline substitution rather than under its own order. `fallback_folds` names those folds
+  (`"4;9"`), because a count says the model changed but not where, which is not enough to
+  audit or to exclude those origins. Row order is `family`,
+  then `h`, then `candidate_id`. Refuses an empty mapping, a selected candidate
+  that is not eligible, a non-finite pooled MSE on an eligible row, and a
+  `(family, h)` whose trace does not name exactly one selected row. The
+  notebook's `6a24-persist` cell writes it as `benchmarks/selection-trace.csv`.
 ### Tests
 
 `tests/shared/test_benchmark_harness.py`: validation errors, `summarize`'s
@@ -4026,12 +4099,17 @@ owns the step from "the canonical as-of histories and folds" to that bundle.
   returning an empty provider, an empty fold list or a zero head.
   `fold_inputs` likewise refuses a fold whose **test** origins have no as-of
   frame or no complete CPI/component history: the held-out rows cannot be
-  built without them, and a fold that cannot be scored is not a fold.
+  built without them. That is a missing input, not a missing label, which is
+  why it refuses where an all-NaN scoring column does not.
   `labels(horizon, fold)` is the publication-masked training table;
   `scoring_labels(horizon, fold)` is the separate scoring column — the realised
-  target bounded by `label_bound` alone — and `fold_inputs` raises
-  `ReadinessError` rather than fabricating it when no held-out origin has a
-  realised CPI label. `node_present` comes from each origin's own as-of panel,
+  target bounded by `label_bound` alone — and `fold_inputs` serves it with its
+  NaN entries intact when no held-out origin has a realised CPI label. It is
+  never fabricated, and it is never a reason to refuse: PR-3.14's trim decides
+  what is scored, and the engine fits every fold its rounds name before
+  `_evaluate` skips the folds the membership does not, so refusing here would
+  abort the run on a fold the engine means to fit and discard (D-092: 960
+  fitted, 912 scored). `node_present` comes from each origin's own as-of panel,
   so D-052 presence cannot leak a later vintage.
   `graph(horizon, fold_id, df_floor)` returns the floor's graph or refuses,
   naming the horizon, the fold, the requested floor and the floors the bundle
@@ -4127,9 +4205,14 @@ here tries to make that monotonic.
   `filter_family(table, floor)`, `select_family(table, inputs, definitions,
   *, floor)`, `build_graph(inputs, definitions, *, floor, ref_cache=None)`,
   `build_graphs_for_floors(inputs, definitions, *, floors=DF_FLOORS,
-  ref_cache=None)` and `verify_floor_equivalence(...)`: build the cache at the
-  permissive floor, filter to a higher floor, recompute BH, and prove a
-  filtered cache reproduces a fresh build.
+  ref_cache=None)`, `fixedb_keys_for(inputs, definitions, *, floor=None)`,
+  `same_edges(left, right)` and `verify_floor_equivalence(...)`: build the
+  cache at the permissive floor, filter to a higher floor, recompute BH, and
+  prove a filtered cache reproduces a fresh build. `fixedb_keys_for` returns
+  the `(n, L)` keys that floor reads, because a read-only cache discovered at
+  floor 30 does not hold the smaller samples floor 15 tests.
+  `same_edges` compares the directed edges as a set: the notebook sorts
+  `FINAL_EDGES` and `select_family` keeps edge-set order.
 - `graph_readiness(inputs=None) -> Readiness` and
   `require_canonical_inputs(inputs)`: refuse with `GraphReadinessError` until
   the canonical inputs exist, rather than returning a stand-in graph.
@@ -4230,17 +4313,31 @@ is claimed. That is why verification takes an external context.
   `class CellFreeze(cell, selected_candidate_id, selected, candidate_ids,
   selection, folds, seeds, origins, mase_reference, graph, results_digest,
   evidence_digest)`: one selected cell, with the evaluated candidate union it
-  was chosen from. The decoder resolves both legal id forms — a composite
+  was chosen from. `SelectionTrace.to_dict` writes an unavailable loss as
+  `null` and `from_dict` reads it back as `inf`, because the record's own
+  canonical encoder refuses `Infinity`: an incomplete candidate is kept as
+  evidence, and a complete one with no finite loss cannot be selected. The decoder
+  resolves both legal id forms — a composite
   (`C-A4-N9-G30`) and an initial profile (`I-N9`) — into the same four
   settings, taking the lambda an id does not spell out from the cell's
   supervision and the initial floor from the registry. The initial-profile
   grammar and that lambda rule are `tuning.candidate_ids`', not a second copy:
   an initial profile names no head and no floor, so `I-A4-N9` is refused with a
   message naming `I-<profile>`.
+- `SELECTION_SEAL_FIELD`, `selection_seal(document) -> str`: `run-validation` writes
+  `selection_digest` over its own content and `build_freeze` recomputes it, refusing a
+  selection that carries no seal or one whose content moved. It is a tamper seal, not a
+  signature — anyone who edits the file and recomputes the seal defeats it, exactly as
+  with `freeze_digest`. Without it, editing `"device": "cpu"` to `"cuda"` produced a freeze
+  with `test-only: no` that passed `check-freeze --require-real` and `oos.load_authority`:
+  one word defeated DU-008.
 - `class BenchmarkFreeze(benchmark_id, horizon, status, candidate_id, detail,
   results_digest)`, `class PlanIdentity(name, digest)` and `class
   FreezeRecord(freeze_id, plan, registry_digest, policy, cells, benchmarks,
-  manifests, complete, test_only, schema, freeze_digest)`.
+  manifests, complete, test_only, selection_sha256, selection_started_at_utc, schema,
+  freeze_digest)`. `selection_sha256` is the SHA-256 of the selection file's bytes and
+  `selection_started_at_utc` is that run's start. Both are inside the digest. A synthetic
+  record has no selection file, so those two fields are a fixed marker.
 - `write_freeze(record, path) -> str`, `load_frozen(path)` and
   `record_from_document(document)`: round-trip and re-verification of the
   stored digest.
@@ -4277,7 +4374,111 @@ is claimed. That is why verification takes an external context.
   or a test can never be mistaken for a real selection.
 - `class FreezeViolation(ContractViolation)`: the single refusal type.
 
-### tuning/cli.py — Tasks 6a.1.1–6a.1.3
+### tuning/bundle.py — Task 6a.EXE-PREGATE2
+
+The canonical validation-input bundle: the one seam between the notebook, which
+alone can assemble `CanonicalInputs`, and `run-validation`, which must read
+exactly what the notebook read. It fits nothing, reads no provider file and runs
+no search — it is the payload format, the manifest, the loader and the two
+freeze checks.
+
+- `write_bundle(inputs, records, out, *, code_commit, project_root,
+  generated_at_utc=None, environment=None) -> str`: writes the grid, folds,
+  as-of frames, CPI and component histories, graphs, label tables and proxy
+  metadata as `.npy`/`.npz` payload files, then `manifest.json` **last**, so a
+  half-written directory is not a bundle. Returns the `content_digest`.
+  `records` must cover exactly the keys of `inputs.graphs`, and each graph's
+  tensors must be the edges its record names: the digest attests to the record,
+  so a graph that disagreed with it would let the freeze vouch for edges no fit
+  ever saw.
+- `load_bundle(path) -> LoadedBundle`: verifies every payload file's SHA-256
+  against the manifest and the manifest's `content_digest` against those pairs
+  *before* interpreting any value, then rebuilds the `CanonicalInputs` and
+  re-checks the rebuilt fold set. A mismatch raises `BundleError` naming the
+  file or field. It also refuses a file the manifest does not name (nothing
+  verified it) and a bundle whose `label_bound` is not the approved
+  `VALIDATION_LABEL_BOUND`, since that bound is what keeps a validation label
+  from reaching past 2009-12.
+- `class BundleDigests(candidate_digest, raw_digest, final_digest, record_digest, fallback)`:
+  the four digests and the fallback flag one `(horizon, fold, floor)` graph carries.
+- `class BundleManifest(schema, code_commit, code_digest, fold_set_digest, content_digest, files, counts, generated_at_utc, environment=None)`:
+  what identifies a bundle. `load_bundle` rebuilds it only after every payload file's
+  SHA-256 matches `files` and those pairs match `content_digest`.
+- `fold_graph_from_record(record, nodes) -> FoldGraph`: the only bridge from a
+  `GraphRecord` to the engine's graph. It fills `record_digest`, so the graph names
+  the record it came from and `write_bundle` can refuse a graph that names another.
+  `FoldGraph` carries no weights, so it
+  reproduces `model.edges.build_edge_index` for a macro-to-macro `EdgeSet` —
+  edges sorted by source then target position, one relation per edge, positions
+  from the bundle's frozen node order.
+- `scored_origins(bundle, horizon) -> ScoredOrigins(folds, evaluated, scored)`: the
+  folds and origins the cell is *scored* over after PR-3.14's trim. The engine fits every
+  validation fold but scores only the trimmed ones, and the 6a.EXE validation matrix
+  enumerates exactly those, so the freeze records the trimmed set rather than every fold
+  and test position. The three fields move together: `scored` indexes `evaluated`, and
+  `check_freeze` ties `len(evaluated)` to `len(folds) * origins_per_fold`.
+- `graph_digest_for(bundle, horizon, floor, kind) -> str`: one cell's digest,
+  SHA-256 over the canonical JSON of the sorted `(fold_id, digest)` pairs, so
+  any fold's graph changing moves the cell's digest. `kind` is
+  `candidate_digest`, `raw_digest` or `final_digest`.
+- `verify_freeze_graphs(bundle, record) -> None`: refuses a freeze whose
+  `GraphProvenance` disagrees with the bundle, naming the cell, the horizon, the
+  floor and both digests. It never calls `require_frozen`; the freeze's own
+  authority is `check-freeze`'s job.
+- `fold_set_digest(inputs)` and `code_digest(project_root)`: the two digests the
+  manifest records besides the content digest.
+
+`tests/shared/test_tuning_bundle.py` covers the round trip (including the proxy
+metadata and the environment record), the fold-graph bridge against a real
+`EdgeSet`, the manifest's authority over a mutated, truncated or missing file,
+digest coverage per floor, the freeze check, and the handoff from a loaded
+bundle to the provider `run-validation` builds. The payload digest check was
+mutation-tested: skipping it fails three manifest-authority cases.
+
+### tuning/freeze_build.py — Task 6a.EXE-PREGATE2
+
+Turns a recorded selection into the `FreezeRecord` PR-3.12's out-of-sample run needs,
+and refuses one it cannot stand behind (D-P2.1).
+
+- `class FreezeBuildError(ValueError)`: a selection that cannot honestly become a freeze.
+- `write_selection_receipt(selection_path, started_at_utc) -> str` and
+  `read_selection_receipt(selection_path) -> tuple[str, str]`: `run-validation` hashes the
+  selection file's own bytes and writes `<path>.sha256`, one line `<sha256>  <utc>`.
+  The hash cannot sit inside the file it covers. `build_freeze` reads the line back and
+  refuses a missing receipt or a file whose bytes no longer match it.
+- `build_freeze(bundle, selection, expected, *, freeze_id, mase_reference, benchmarks=(),
+  allow_unregistered_device=False, selection_path)`:
+  reads the
+  selection `run-validation` wrote, rebuilds each cell's `SelectedConfig` from the
+  registry rows it names, and records the folds, seeds and origins **from the bundle**
+  rather than restating them. The winner must equal `select_min_mse` over the recorded
+  trace, and the finished record is passed through `check_freeze` before it is
+  returned, so a record this function hands back has already passed the gate
+  `check-freeze` applies. An ineligible trace row stays in the selection document
+  and is left out of the frozen evaluations, the candidate ids, `results_digest`
+  and `evidence_digest`. Search marks every head-screen row ineligible, and every
+  incomplete pipeline row too (`eligible` is `complete`). Leaving them out does
+  not change the winner: they were never in the argmin. The selection file is
+  the record that they were evaluated and failed. `selection_path` is that file.
+  Its receipt must name the same bytes and the same `started_at_utc`, and the
+  freeze records both.
+- It refuses a smoke freeze id, a selection with no device, a selection produced on a
+  different bundle, a cell whose head or neural row is not approved, a winner that is
+  not the minimum eligible pooled MSE, and an expectation that carries no data
+  manifests — a freeze records the data it was selected on, and this module cannot
+  invent it.
+
+**What three of its digests attest to.** `check_freeze` verifies the settings, the
+folds, the seeds, the floor, the fallback rule and the winner, but it cannot recompute
+`results_digest`, `evidence_digest` or `MaseReference.digest`: the staged search keeps
+no fit artefacts and the MASE denominators live in the notebook. They are defined as
+digests of the record's own content — `evidence_digest` over the frozen cell's eligible evaluations,
+`results_digest` over the bundle's `content_digest` plus the cell's
+`(candidate_id, loss, complete)` rows, and `MaseReference.digest` over the reference
+definition applied to the cell's fold set. They are a content seal, not an independent
+attestation, and the module says so rather than implying more.
+
+### tuning/cli.py — Tasks 6a.1.1–6a.1.3, 6a.EXE-PREGATE2
 
 The explicit command modes, and the only place a command's output is decided.
 No command in this stage fits a model, acquires data or reads a stored
@@ -4287,18 +4488,32 @@ fitted until `main` is called — and the registry and freeze modules are
 imported inside their commands so `plan` keeps the lighter import surface.
 
 - `build_parser() -> argparse.ArgumentParser`: `plan`, `registry`,
-  `check-freeze PATH [--expect FILE] [--require-real]` and `run-validation`.
+  `check-freeze PATH [--expect FILE] [--require-real]`,
+  `run-validation --inputs PATH --device {cpu,cuda} --output PATH` and
+  `freeze --inputs PATH --selection PATH --expect PATH --mase-reference PATH
+  --benchmark-status PATH --out PATH --freeze-id ID [--allow-cpu-selection]`, and
+  `check-freeze` gains `--inputs PATH`, which runs `verify_freeze_graphs` against a
+  bundle. `run-validation` compares the bundle's recorded `code_digest` with the
+  running tree, records the pre-registration hash and start time in its selection,
+  refuses to run when `docs/preregistration.md` is not `ExperimentRun.FROZEN_PREREG_HASH`
+  (recording the hash is not pinning it: an edited pre-registration would otherwise
+  produce a selection that looks registered and is not), and warns when `--device` is
+  not the registered CUDA path (DU-008). It writes the selection file, then a receipt
+  beside it: the SHA-256 of those bytes and the run's UTC start.
 - `main(argv=None) -> int`: dispatch and exit status. `plan` prints the active
   record's name, digest, readiness, cells, rounds, cross block, inherited cells
   and the fit budget of all three approved records; `registry` prints the
   literal tables and `registry_digest()`; `check-freeze` loads a document,
   builds the approved context (plus `--expect`'s manifests, geometry and
   masks), prints the check and returns 1 on a contradiction or, with
-  `--require-real`, on a refusal from `require_frozen`. `run-validation` fails
-  closed: `canonical_provider()` raises `ReadinessError` because the canonical
-  folds, panels and histories do not exist in this checkout, so the command
-  prints the blocking reasons and `fits performed: 0` and returns 1. It builds
-  no runner and calls neither `run_plan` nor `run_staged_search`.
+  `--require-real`, on a refusal from `require_frozen`. `run-validation`
+  verifies the canonical bundle, builds the provider from the verified inputs,
+  runs `run_staged_search` with `ProviderStagedRunner` on the requested device
+  and writes the per-cell selection with its trace as JSON, plus the receipt beside
+  that file. It writes no freeze
+  and runs no out-of-sample pass; `freeze` is the command that turns a selection
+  into the record PR-3.12 needs, and it verifies the record with `check_freeze`
+  before writing it.
 - `expected_context(expect_path: str | None) -> ExpectedContext`: the approved
   context, plus the manifests, geometry and masks of the `--expect` file when
   one is named; unknown fields raise `FreezeViolation`. `check-freeze` and

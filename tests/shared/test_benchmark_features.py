@@ -11,6 +11,7 @@ from abacus_core.benchmarks.features import (
     build_origin_safe_pool_feature_table,
     build_pool_feature_table,
     fourier2,
+    lag_coverage,
 )
 
 
@@ -197,6 +198,40 @@ class BuildOriginSafePoolFeatureTableTests(unittest.TestCase):
         origins = pd.date_range("2000-01-31", "2000-03-31", freq="ME")
         with self.assertRaises(ValueError):
             build_origin_safe_pool_feature_table(self.events, origins, ["S"], {"S": self.policy}, lags=0)
+
+
+class LagCoverageTests(unittest.TestCase):
+    def test_records_present_and_absent_lags_and_flags_a_dark_node(self) -> None:
+        frame = pd.DataFrame({
+            "A__lag0": [np.nan, 1.0],
+            "A__lag1": [2.0, np.nan],
+            "A__lag2": [np.nan, np.nan],
+            "B__lag0": [np.nan, 9.0],
+            "B__lag1": [np.nan, 9.0],
+            "sin_1": [0.0, 1.0],
+        })
+        coverage = lag_coverage(frame, rows=[0])
+        by_node = coverage.set_index("node")
+        self.assertEqual(list(coverage["node"]), ["A", "B"])
+        self.assertEqual(int(by_node.loc["A", "n_present"]), 1)
+        self.assertEqual(by_node.loc["A", "present_lags"], "1")
+        self.assertEqual(by_node.loc["A", "absent_lags"], "0;2")
+        self.assertTrue(bool(by_node.loc["A", "live"]))
+        self.assertEqual(int(by_node.loc["B", "n_present"]), 0)
+        self.assertEqual(by_node.loc["B", "absent_lags"], "0;1")
+        self.assertFalse(bool(by_node.loc["B", "live"]))
+        self.assertNotIn("sin_1", coverage["node"].tolist())
+
+    def test_a_later_row_does_not_make_an_unasked_lag_present(self) -> None:
+        frame = pd.DataFrame({"A__lag0": [np.nan, 1.0]})
+        coverage = lag_coverage(frame, rows=[0])
+        self.assertFalse(bool(coverage.iloc[0]["live"]))
+        self.assertTrue(bool(lag_coverage(frame, rows=[1]).iloc[0]["live"]))
+
+    def test_a_position_outside_the_frame_raises(self) -> None:
+        frame = pd.DataFrame({"A__lag0": [1.0]})
+        with self.assertRaises(ValueError):
+            lag_coverage(frame, rows=[1])
 
 
 if __name__ == "__main__":
