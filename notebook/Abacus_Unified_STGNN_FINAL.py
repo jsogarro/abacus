@@ -6856,8 +6856,11 @@ for t6a24_model_id, t6a24_frame in t6a24_frames.items():
 def t6a24_run(t6a24_period_frames, t6a24_label):
     # Parity (Heera, 2026-11-18): no benchmark and no model drops a fold because another
     # could not forecast there.  The coverage table says where each one actually scored, so a
-    # reader can see when two numbers are not like for like; the table below is the
-    # like-for-like calculation on the origins every model reached.
+    # reader can see when two numbers are not like for like; mae/rmse/mase/directional_accuracy
+    # below are the like-for-like calculation on the origins every model reached (needed for a
+    # paired significance test across the whole panel), but ratio_vs_ao is pairwise -- each
+    # model's own ratio against Atkeson-Ohanian uses only the origins that model and AO share,
+    # never narrowed by some other model's own poor coverage (HTM3 review of PR #221; D-094).
     t6a24_headline = headline_table(
         t6a24_period_frames, mase_denominators=mase_denominators, ao_model_id="atkeson_ohanian",
         prior_actuals=t6a24_prior_actuals,

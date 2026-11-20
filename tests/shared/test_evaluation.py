@@ -26,6 +26,7 @@ from abacus_core.evaluation import (
     rmse,
     score_with_seed_dispersion,
 )
+from abacus_core.tuning.protocol import OOS_SEEDS
 
 
 def _training_restricted_frame(fold: timing.FoldWindow, horizon: int, rng: np.random.Generator):
@@ -293,6 +294,28 @@ class RatioVsReferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "must carry"):
             ratio_vs_reference(model, reference)
 
+    def test_duplicate_row_raises(self):
+        """HIGH (HTM3 re-review of PR #221): comparing key SETS agrees even
+        when one side has a duplicate row that MAE would silently double-count."""
+        origin = pd.Timestamp("2001-06-30")
+        model = _frame([
+            {"fold_id": 0, "h": 6, "origin": origin, "target_value": 0.0, "forecast": 2.0},
+            {"fold_id": 0, "h": 6, "origin": origin, "target_value": 0.0, "forecast": 2.0},
+        ])
+        reference = _frame([{"fold_id": 0, "h": 6, "origin": origin, "target_value": 0.0, "forecast": 4.0}])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            ratio_vs_reference(model, reference)
+
+    def test_disagreeing_target_value_raises(self):
+        """Matches benchmarks.harness._assert_consistent_targets' own check:
+        two frames reporting a different target at the same key means one
+        adapter read the wrong target, not a legitimate difference."""
+        origin = pd.Timestamp("2001-06-30")
+        model = _frame([{"fold_id": 0, "h": 6, "origin": origin, "target_value": 1.0, "forecast": 2.0}])
+        reference = _frame([{"fold_id": 0, "h": 6, "origin": origin, "target_value": 2.0, "forecast": 4.0}])
+        with self.assertRaisesRegex(ValueError, "disagree on target_value"):
+            ratio_vs_reference(model, reference)
+
 
 class RmseMaeTests(unittest.TestCase):
     def test_known_answer(self):
@@ -433,6 +456,23 @@ class EnsembleMeanForecastTests(unittest.TestCase):
 
 
 class ScoreWithSeedDispersionTests(unittest.TestCase):
+    def test_seed_index_mismatched_with_frame_raises(self):
+        """HIGH (HTM3 re-review of PR #221): the seeds share one index among
+        themselves (CRITICAL 3's own check), but if that shared index differs
+        from frame.index, reindexing onto frame.index previously introduced
+        NaN silently instead of raising -- the same failure mode, a different
+        door."""
+        frame = _frame([
+            {"fold_id": 0, "target_value": 0.0},
+            {"fold_id": 0, "target_value": 0.0},
+        ]).set_index(pd.Index([100, 200]))
+        predictions = {
+            0: pd.Series([1.0, 2.0], index=[0, 1]),
+            1: pd.Series([3.0, 4.0], index=[0, 1]),
+        }
+        with self.assertRaisesRegex(ValueError, "does not match frame.index"):
+            score_with_seed_dispersion(mae, predictions, frame, expected_seeds=(0, 1))
+
     def test_ensemble_mean_is_primary_not_averaged_per_seed_errors(self):
         """Ensemble-mean-then-score must differ from averaging each seed's own
         error when the metric is nonlinear (RMSE), proving the primary value is
@@ -504,6 +544,174 @@ class RankIcTests(unittest.TestCase):
     def test_raises_not_implemented(self):
         with self.assertRaisesRegex(NotImplementedError, "V2 scope"):
             rank_ic()
+
+
+def _eligible_train_positions(fold, horizon):
+    """Training positions mase_denominator itself would score: published in time,
+    at or before the fold's own bound, and not within the first `horizon` grid
+    positions (where the matched-RW lookback is undefined)."""
+    from abacus_core.experiment_contracts import last_label_eligible_origin
+
+    grid = pd.DatetimeIndex(fold.month_ends)
+    train_origins = grid[list(fold.train_positions)]
+    bound = last_label_eligible_origin(fold, horizon)
+    return [
+        p for p, origin in zip(fold.train_positions, train_origins)
+        if origin <= bound and p >= horizon
+    ]
+
+
+def _overlap_adjusted_variance(positions, horizon):
+    """Exact variance of mean(|S_h(t_i)|) for h-step matched-RW errors S_h(t) ~
+    N(0, h) (unit innovation variance) at the given grid positions, accounting
+    for the overlap between windows less than h months apart.
+
+    S_h(t_i) and S_h(t_j) share h - |i - j| of their h increments when that is
+    positive, giving correlation rho = (h - |i - j|) / h. For jointly Gaussian
+    zero-mean (X, Y) with equal variance and correlation rho, the closed-form
+    E[|X||Y|] = (2/pi) * (rho * arcsin(rho) + sqrt(1 - rho^2)) * Var(X) gives
+    Cov(|X|, |Y|) directly; summing over every pair and dividing by k^2 is the
+    variance of their sample mean -- the finite-sample generalization of this
+    module's own n_eff ~= T_oos / h approximation, exact even when k is much
+    smaller than h (a 3-origin test block at h = 12 overlaps almost entirely,
+    where the n/h approximation badly understates the true variance).
+    """
+    positions = np.asarray(positions, dtype=float)
+    k = len(positions)
+    diff = np.abs(positions[:, None] - positions[None, :])
+    rho = np.clip(horizon - diff, 0, None) / horizon
+    cov_abs = horizon * (2.0 / np.pi) * (rho * np.arcsin(rho) + np.sqrt(np.clip(1.0 - rho**2, 0.0, 1.0)) - 1.0)
+    return float(cov_abs.sum()) / k**2
+
+
+def _simulate_ensemble_mase_ratio(fold, horizon, rng):
+    """One Monte Carlo replication: an independent random-walk draw over the
+    fold's whole grid, scored end to end through the registered pipeline --
+    mase_denominator, the five-seed ensemble (ensemble_mean_forecast via
+    score_with_seed_dispersion), and mase_score. The random walk has no
+    seed-dependent randomness, so every OOS_SEEDS seed carries the identical
+    deterministic matched-RW forecast; the ensemble machinery still runs (and
+    its own seed-completeness checks still apply), it just averages five
+    identical columns back to itself.
+    """
+    grid = pd.PeriodIndex(fold.month_ends, freq="M")
+    n = len(grid)
+    y = np.cumsum(rng.normal(size=n))
+    origins = pd.DatetimeIndex(fold.month_ends)
+    forecast = np.full(n, np.nan)
+    forecast[horizon:] = y[:-horizon]
+    frame = pd.DataFrame({
+        "fold_id": fold.fold_id, "h": horizon, "origin": origins,
+        "target_value": y, "target_known_at": origins, "rw_forecast": forecast,
+    })
+    scale = mase_denominator(frame, fold, horizon, forecast_column="rw_forecast")
+    test_frame = frame.iloc[list(fold.test_positions)]
+    seed_predictions = {
+        seed: pd.Series(test_frame["rw_forecast"].to_numpy(), index=test_frame.index)
+        for seed in OOS_SEEDS
+    }
+    result = score_with_seed_dispersion(
+        lambda f: mase_score(f, {(fold.fold_id, horizon): scale}, forecast_column="rw_forecast").mean,
+        seed_predictions, test_frame, forecast_column="rw_forecast",
+    )
+    return result.ensemble_value
+
+
+class Pr191bMonteCarloToleranceTests(unittest.TestCase):
+    """PR-19.1(b) (Amendment 3 item 12, [LOCKED]): "on synthetic data without
+    regime change, the random walk's out-of-sample MASE averages 1.000 within
+    a tolerance fixed by simulation before any real result." HTM3's review of
+    PR #221 (HIGH 2): this clause is merge-blocking, since no MASE threshold
+    may be read as normal or anomalous without it, and it is built here rather
+    than deferred.
+
+    DGP: one fold's full month-end grid filled with i.i.d. N(0, 1) increments
+    (a true random walk; no regime change -- the innovation variance never
+    changes within a replication). The matched-horizon RW forecast of y[t+h]
+    at origin t is y[t] (PR-15.1's own rule), scored by the real
+    ``mase_denominator``/``mase_score``/``score_with_seed_dispersion`` pipeline
+    with the registered ``OOS_SEEDS``.
+
+    Both the in-sample denominator and the out-of-sample numerator are sample
+    means of |S_h| for S_h ~ N(0, h) (h-step sums of the walk's own
+    increments), so their ratio's population expectation and variance are
+    known in closed form (``_overlap_adjusted_variance`` above), including the
+    finite-sample Jensen bias from dividing by a noisy denominator
+    (E[ratio] ~= 1 + Var(denominator) / mean^2, not exactly 1) and the
+    variance inflation from the test block's overlapping h-step windows.
+    """
+
+    N_REPLICATIONS = 600
+    Z_THRESHOLD = 3.5          # ~0.05% two-sided false-failure rate per horizon under the CLT
+    STD_REL_TOLERANCE = 0.5    # empirical std of 600 draws has its own sampling noise
+
+    @classmethod
+    def _band(cls, fold, horizon):
+        train_positions = _eligible_train_positions(fold, horizon)
+        test_positions = list(fold.test_positions)
+        mean_abs = np.sqrt(2.0 / np.pi * horizon)
+        var_train = _overlap_adjusted_variance(train_positions, horizon)
+        var_test = _overlap_adjusted_variance(test_positions, horizon)
+        expected_ratio = 1.0 + var_train / mean_abs**2
+        se_ratio = np.sqrt((var_train + var_test) / mean_abs**2)
+        return expected_ratio, se_ratio
+
+    def test_oos_mase_tolerance_band(self):
+        for horizon in (1, 6, 12):
+            fold = blueprint_folds(horizon)[0]
+            expected_ratio, se_ratio = self._band(fold, horizon)
+            rng = np.random.default_rng(1000 + horizon)
+            ratios = np.array([
+                _simulate_ensemble_mase_ratio(fold, horizon, rng) for _ in range(self.N_REPLICATIONS)
+            ])
+            se_of_mean = se_ratio / np.sqrt(self.N_REPLICATIONS)
+            z = (float(ratios.mean()) - expected_ratio) / se_of_mean
+            self.assertLess(
+                abs(z), self.Z_THRESHOLD,
+                f"h={horizon}: empirical mean {ratios.mean():.4f} is {z:.2f} SE from the "
+                f"analytic band's center {expected_ratio:.4f} (se_of_mean={se_of_mean:.4f})",
+            )
+            empirical_std = float(ratios.std(ddof=1))
+            std_rel_error = abs(empirical_std - se_ratio) / se_ratio
+            self.assertLess(
+                std_rel_error, self.STD_REL_TOLERANCE,
+                f"h={horizon}: empirical std {empirical_std:.4f} vs analytic {se_ratio:.4f}",
+            )
+
+    def test_tolerance_band_has_power(self):
+        """The band is not vacuous: a denominator mis-scaled by a known factor
+        must fail the same mean-in-band assertion (HTM3's item 4)."""
+        horizon = 6
+        fold = blueprint_folds(horizon)[0]
+        expected_ratio, se_ratio = self._band(fold, horizon)
+        se_of_mean = se_ratio / np.sqrt(self.N_REPLICATIONS)
+        rng = np.random.default_rng(42)
+        mis_scale = 1.5
+        ratios = []
+        for _ in range(self.N_REPLICATIONS):
+            grid = pd.PeriodIndex(fold.month_ends, freq="M")
+            n = len(grid)
+            y = np.cumsum(rng.normal(size=n))
+            origins = pd.DatetimeIndex(fold.month_ends)
+            forecast = np.full(n, np.nan)
+            forecast[horizon:] = y[:-horizon]
+            frame = pd.DataFrame({
+                "fold_id": fold.fold_id, "h": horizon, "origin": origins,
+                "target_value": y, "target_known_at": origins, "rw_forecast": forecast,
+            })
+            scale = mase_denominator(frame, fold, horizon, forecast_column="rw_forecast") * mis_scale
+            test_frame = frame.iloc[list(fold.test_positions)]
+            seed_predictions = {
+                seed: pd.Series(test_frame["rw_forecast"].to_numpy(), index=test_frame.index)
+                for seed in OOS_SEEDS
+            }
+            result = score_with_seed_dispersion(
+                lambda f: mase_score(f, {(fold.fold_id, horizon): scale}, forecast_column="rw_forecast").mean,
+                seed_predictions, test_frame, forecast_column="rw_forecast",
+            )
+            ratios.append(result.ensemble_value)
+        z = (float(np.mean(ratios)) - expected_ratio) / se_of_mean
+        self.assertGreater(abs(z), self.Z_THRESHOLD, f"a {mis_scale}x mis-scaled denominator must fail the band, got z={z:.2f}")
 
 
 if __name__ == "__main__":

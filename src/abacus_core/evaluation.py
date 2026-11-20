@@ -41,9 +41,11 @@ says no partial ensemble is scored; ``ensemble_mean_forecast`` and
 ``expected_seeds`` argument (default ``OOS_SEEDS``; pass
 ``abacus_core.tuning.protocol.VALIDATION_SEEDS`` for the validation period) and
 raise unless every one of those seeds is present, shares the identical origin
-index, and is finite throughout -- the precedent is
-``tuning.selection.pooled_ensemble_mse`` (``walkforward.ensemble`` exists only
-on an unmerged branch, not on ``main``). Plain ``pandas`` ``.mean(axis=1)``
+index, and is finite throughout -- the same validation
+``tuning.selection.pooled_ensemble_mse`` and ``model.walkforward.ensemble``
+(corrected 2026-11-19: this precedent is on ``main``, not only an unmerged
+branch as first claimed) each already require of their own seed set. Plain
+``pandas`` ``.mean(axis=1)``
 silently skips a missing seed or a missing origin instead of refusing, so this
 module validates completeness itself rather than trusting the caller.
 
@@ -64,18 +66,18 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import cast
 
 import numpy as np
 import pandas as pd
 
-from .benchmarks.harness import _directional_hits
 from .experiment_contracts import last_label_eligible_origin
 from .timing import FoldWindow
 from .tuning.protocol import OOS_SEEDS
 
 __all__ = (
     "mase_denominator", "MaseResult", "mase_score", "ratio_vs_reference",
-    "rmse", "mae", "directional_accuracy", "r_squared", "n_eff",
+    "rmse", "mae", "directional_hits", "directional_accuracy", "r_squared", "n_eff",
     "ensemble_mean_forecast", "SeedDispersion", "score_with_seed_dispersion",
     "rank_ic",
 )
@@ -206,12 +208,21 @@ def ratio_vs_reference(
     different ratio. Matches ``benchmarks.harness.comparison_table``'s own
     restriction to a common scoreable set before any ratio is computed. Raises
     unless ``frame`` and ``reference_frame`` carry the identical key set.
+
+    Raises on a duplicate ``(fold_id, h, origin)`` row within either frame
+    (comparing key SETS would otherwise agree while MAE silently double-counts
+    the duplicate -- HTM3 re-review of PR #221) and on a ``target_value`` that
+    disagrees between the two frames at the same key, matching
+    ``benchmarks.harness._assert_consistent_targets``'s own check that every
+    model forecasts the identical target object.
     """
     required = ("fold_id", "h", "origin")
     for name, candidate in (("frame", frame), ("reference_frame", reference_frame)):
         missing_columns = [column for column in required if column not in candidate.columns]
         if missing_columns:
             raise ValueError(f"{name} must carry {required}; missing {missing_columns}")
+        if candidate[list(required)].duplicated().any():
+            raise ValueError(f"{name} has duplicate (fold_id, h, origin) rows")
     model_keys = set(frame[list(required)].itertuples(index=False, name=None))
     reference_keys = set(reference_frame[list(required)].itertuples(index=False, name=None))
     if model_keys != reference_keys:
@@ -220,8 +231,15 @@ def ratio_vs_reference(
             f"(fold_id, h, origin) set; {len(model_keys - reference_keys)} row(s) only in frame, "
             f"{len(reference_keys - model_keys)} only in reference_frame"
         )
-    model_mae = mae(frame, forecast_column=forecast_column)
-    reference_mae = mae(reference_frame, forecast_column=forecast_column)
+    model_sorted = frame.sort_values(list(required)).reset_index(drop=True)
+    reference_sorted = reference_frame.sort_values(list(required)).reset_index(drop=True)
+    model_target = model_sorted["target_value"].to_numpy(dtype=float)
+    reference_target = reference_sorted["target_value"].to_numpy(dtype=float)
+    finite_both = np.isfinite(model_target) & np.isfinite(reference_target)
+    if finite_both.any() and not np.allclose(model_target[finite_both], reference_target[finite_both]):
+        raise ValueError("frame and reference_frame disagree on target_value at a shared key")
+    model_mae = mae(model_sorted, forecast_column=forecast_column)
+    reference_mae = mae(reference_sorted, forecast_column=forecast_column)
     if not np.isfinite(reference_mae) or reference_mae == 0.0:
         return float("nan")
     return model_mae / reference_mae
@@ -246,19 +264,51 @@ def mae(frame: pd.DataFrame, *, forecast_column: str = "forecast") -> float:
     return float(np.mean(np.abs(error)))
 
 
+def directional_hits(frame: pd.DataFrame, prior_actuals: Mapping[int, "pd.Series[float]"]) -> pd.DataFrame:
+    """One row per scoreable origin: whether the forecast's acceleration sign matches the actual's.
+
+    Public (MEDIUM, HTM3 review of PR #221): this module's own docstring claims
+    it is "deliberately separate from benchmarks.harness", yet it depended on
+    harness's private ``_directional_hits`` -- a benchmark-adapter module
+    depending on the generic scorer is the right direction, not the reverse.
+    This is now the one definition; ``benchmarks.harness`` imports it from
+    here, so the acceleration-sign rule stays singular without inverting the
+    layering a private cross-module import implied.
+    """
+    rows = []
+    for raw_h, group in frame.groupby("h"):
+        h = cast(int, raw_h)
+        prior = prior_actuals.get(h)
+        if prior is None:
+            continue
+        prior_origin = pd.DatetimeIndex(group["origin"]) - pd.offsets.MonthEnd(h)
+        prior_value = prior.reindex(prior_origin).to_numpy(dtype=float)
+        forecast = group["forecast"].to_numpy(dtype=float)
+        target = group["target_value"].to_numpy(dtype=float)
+        scoreable = np.isfinite(prior_value) & np.isfinite(forecast) & np.isfinite(target)
+        actual_accel = np.sign(target - prior_value)
+        forecast_accel = np.sign(forecast - prior_value)
+        tied = actual_accel == 0
+        hit = scoreable & ~tied & (actual_accel == forecast_accel)
+        counted = scoreable & ~tied
+        rows.append(pd.DataFrame({"h": h, "hit": hit, "counted": counted}, index=group.index))
+    if not rows:
+        return pd.DataFrame(columns=["h", "hit", "counted"])
+    return pd.concat(rows)
+
+
 def directional_accuracy(
     frame: pd.DataFrame, prior_actuals: Mapping[int, "pd.Series[float]"], *, forecast_column: str = "forecast",
 ) -> float:
     """A-14's directional accuracy on inflation ACCELERATION, never the degenerate
-    YoY-level sign; reuses ``abacus_core.benchmarks.harness``'s own tested
-    implementation (same rule, same tie-exclusion) rather than a second copy,
-    restricted to whichever single horizon ``frame`` holds -- raises if it
-    holds more than one (HIGH 1, HTM3 review of PR #221), matching ``rmse``/
-    ``mae`` above.
+    YoY-level sign; reuses this module's own ``directional_hits`` (same rule,
+    same tie-exclusion), restricted to whichever single horizon ``frame`` holds
+    -- raises if it holds more than one (HIGH 1, HTM3 review of PR #221),
+    matching ``rmse``/``mae`` above.
 
-    ``_directional_hits`` reads a column literally named ``"forecast"``
-    (``harness.py``'s own convention); without ``forecast_column`` this
-    function previously ignored any renamed forecast column entirely, so e.g.
+    ``directional_hits`` reads a column literally named ``"forecast"``;
+    without ``forecast_column`` this function previously ignored any renamed
+    forecast column entirely, so e.g.
     ``score_with_seed_dispersion(..., forecast_column="yhat")`` would silently
     score a stale ``"forecast"`` column instead of the real ``"yhat"`` one
     (bonniewng review of PR #221, "new must fix 3"). ``forecast_column`` is
@@ -266,7 +316,7 @@ def directional_accuracy(
     """
     _require_single_horizon(frame, function_name="directional_accuracy")
     work = frame if forecast_column == "forecast" else frame.assign(forecast=frame[forecast_column])
-    hits = _directional_hits(work, prior_actuals)
+    hits = directional_hits(work, prior_actuals)
     if not len(hits):
         return float("nan")
     counted = hits["counted"]
@@ -318,9 +368,9 @@ def ensemble_mean_forecast(
     skips a missing seed or a missing origin instead of refusing; Amendment 4
     says no partial ensemble is ever scored, so this validates completeness
     itself rather than trusting the caller (CRITICAL 3, HTM3 review of PR #221).
-    The precedent is ``tuning.selection.pooled_ensemble_mse`` -- not
-    ``walkforward.ensemble``, which exists only on an unmerged branch, not on
-    ``main`` (bonniewng correction).
+    The precedent is ``tuning.selection.pooled_ensemble_mse`` and
+    ``model.walkforward.ensemble`` (corrected 2026-11-19: both are on ``main``;
+    bonniewng's original correction that the latter was unmerged no longer holds).
     """
     if not expected_seeds:
         raise ValueError("expected_seeds must be nonempty")
@@ -382,8 +432,19 @@ def score_with_seed_dispersion(
     rather than raising when the caller explicitly declares
     ``expected_seeds=(that one seed,)`` -- one seed is a degenerate but legal
     ensemble only when declared, never by silently falling short of the default.
+
+    Raises unless the seeds' own shared index is identical to ``frame.index``
+    (HTM3 re-review of PR #221): a seed present with the wrong index previously
+    reindexed to NaN silently instead of raising, the same failure mode
+    ``ensemble_mean_forecast`` already closes for a seed missing an origin, just
+    through the other door.
     """
     ensemble = ensemble_mean_forecast(seed_predictions, expected_seeds=expected_seeds)
+    if not ensemble.index.equals(frame.index):
+        raise ValueError(
+            "seed_predictions' shared index does not match frame.index; reindexing would "
+            "silently introduce NaN at any row one side has that the other does not"
+        )
     ensemble_frame = frame.assign(**{forecast_column: ensemble.reindex(frame.index).to_numpy()})
     ensemble_value = float(metric_fn(ensemble_frame))
     per_seed_values: dict[int, float] = {}
