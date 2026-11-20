@@ -585,7 +585,8 @@ class JointExecutionCellsTest(unittest.TestCase):
         seen = self.seen = SimpleNamespace(frames=[], scalers=[], panels=[], built=[], specs=None, authority=[],
                                            preflight=[], preflight_error=preflight_error, aux_calls=[],
                                            aux_calls_at_run=None, delivered=0, fit_writes=[], fit_reads=[],
-                                           panel_writes=[], panel_reads=[], panel_groups=[], commit_calls=[])
+                                           panel_writes=[], panel_reads=[], panel_groups=[], commit_calls=[],
+                                           batches=[])
         EdgeKey = namedtuple("EdgeKey", "arm horizon fold_id n_nodes")
         nodes, seasonal = ("n0", "n1", "n2"), "seasonal"
 
@@ -612,6 +613,7 @@ class JointExecutionCellsTest(unittest.TestCase):
             seen.aux_calls_at_run = len(seen.aux_calls)
             keys = list(dict.fromkeys((s.horizon, s.fold_id, s.arm) for s in specs))
             seen.keys = keys
+            seen.batches.append((tuple(specs), len(seen.built)))         # each batch, and where its inputs start
             for key in keys:
                 inputs_for(key)
             head_report = SimpleNamespace(rank=report[0], n_parameters=report[1])
@@ -822,6 +824,31 @@ class JointExecutionCellsTest(unittest.TestCase):
         for call in seen.built:                                          # the inputs carry the frozen head, so fit_one agrees
             self.assertEqual({k: call.kwargs[k] for k in ("n_short_lags", "sd_window", "df_floor")},
                              {"n_short_lags": 6, "sd_window": 12, "df_floor": 30})
+
+    def test_each_batch_builds_its_inputs_at_its_own_floor_and_head(self):
+        import dataclasses
+
+        from abacus_core.model.run_specs import enumerate_runs
+        from abacus_core.tuning.registry import HEAD_PROFILES
+
+        # forecast_all at floor 15, head A6 (6, 12); cpi_only at floor 30, head A1 (1, 6)
+        fifteen, thirty = self.retuned_freeze(15), self.retuned_freeze(30)
+        record = dataclasses.replace(fifteen, cells=tuple(
+            f if f.cell.supervision == "forecast_all"
+            else dataclasses.replace(t, selected=dataclasses.replace(t.selected, head=HEAD_PROFILES[0]))
+            for f, t in zip(fifteen.cells, thirty.cells)))
+        matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
+        seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, freeze=record)[0]
+        self.assertEqual(len(seen.batches), 2)
+        ends = [start for _, start in seen.batches[1:]] + [len(seen.built)]
+        for (specs, start), end in zip(seen.batches, ends):
+            (floor, lags, window), = {(s.df_floor, s.short_lag_count, s.volatility_window) for s in specs}
+            self.assertGreater(end, start)
+            for call in seen.built[start:end]:
+                self.assertEqual((call.kwargs["df_floor"], call.kwargs["n_short_lags"], call.kwargs["sd_window"]),
+                                 (floor, lags, window))
+        self.assertEqual(len({specs[0].df_floor for specs, _ in seen.batches}), 2)
+        self.assertEqual(len({specs[0].short_lag_count for specs, _ in seen.batches}), 2)
 
     def test_an_arm1_freeze_at_another_df_floor_is_built_before_the_frames(self):
         from abacus_core.model.run_specs import enumerate_runs
