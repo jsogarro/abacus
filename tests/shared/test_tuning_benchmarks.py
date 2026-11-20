@@ -28,16 +28,18 @@ from __future__ import annotations
 from dataclasses import replace
 import inspect
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 import unittest.mock
 import warnings
 
 import numpy as np
 import pandas as pd
+from statsmodels.tsa.statespace.sarimax import SARIMAX
 
 from abacus_core.benchmarks.features import build_pool_feature_table
 from abacus_core.benchmarks.sarima_baseline import (
-    DEFAULT_ORDER, DEFAULT_SEASONAL_ORDER, SARIMABenchmark, select_order_by_aicc,
+    DEFAULT_ORDER, DEFAULT_SEASONAL_ORDER, SARIMABenchmark, fit_with_ladder, select_order_by_aicc,
 )
 from abacus_core.experiment_contracts import ContractViolation, Forecast
 from abacus_core.timing import FoldWindow, TimingPolicy, build_monthly_folds
@@ -140,47 +142,43 @@ def failed_attempts(detail: str = "forced failure") -> tuple[SarimaAttempt, ...]
 
 
 def failing_ladder(order: tuple[int, int, int], seasonal_order: tuple[int, int, int, int]):
-    """A ``_fit_with_policy`` replacement that fails one order and runs the rest."""
-    real = benchmarks._fit_with_policy
+    """A ``SARIMABenchmark.fit`` that refuses every rung of one order and fits the rest."""
+    real_fit = SARIMABenchmark.fit.__func__
+    failing = (order, seasonal_order)
 
-    def patched(
-        log_levels: np.ndarray,
-        candidate_order: tuple[int, int, int],
-        candidate_seasonal: tuple[int, int, int, int],
-        *,
-        fold: FoldWindow,
-        horizon: int,
-    ) -> tuple[benchmarks.SarimaFit | None, tuple[SarimaAttempt, ...], float | None]:
-        if candidate_order == order and candidate_seasonal == seasonal_order:
-            return None, failed_attempts(), None
-        return real(
-            log_levels, candidate_order, candidate_seasonal, fold=fold, horizon=horizon
+    def patched(cls, fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
+                seasonal_order=DEFAULT_SEASONAL_ORDER, method=None, maxiter=None):
+        if (order, seasonal_order) == failing:
+            raise ContractViolation("forced failure")
+        return real_fit(
+            cls, fold, horizon, cpi_level, cpi_known_at, seed=seed,
+            order=order, seasonal_order=seasonal_order, method=method, maxiter=maxiter,
         )
 
-    return patched
+    return unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(patched))
 
 
-def failing_ladder_unless(
-    order: tuple[int, int, int], seasonal_order: tuple[int, int, int, int]
-):
-    """The mirror image: every order fails except the one named."""
-    real = benchmarks._fit_with_policy
+def everything_fails():
+    """A ``SARIMABenchmark.fit`` that refuses every rung of every order."""
+    def patched(cls, *args: object, **kwargs: object):
+        raise ContractViolation("nothing fits")
 
-    def patched(
-        log_levels: np.ndarray,
-        candidate_order: tuple[int, int, int],
-        candidate_seasonal: tuple[int, int, int, int],
-        *,
-        fold: FoldWindow,
-        horizon: int,
-    ) -> tuple[benchmarks.SarimaFit | None, tuple[SarimaAttempt, ...], float | None]:
-        if (candidate_order, candidate_seasonal) == (order, seasonal_order):
-            return real(
-                log_levels, candidate_order, candidate_seasonal, fold=fold, horizon=horizon
-            )
-        return None, failed_attempts(), None
+    return unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(patched))
 
-    return patched
+
+class Override:
+    """A real fitted result with some attributes replaced; everything else reads through."""
+
+    def __init__(self, fitted: object, **overrides: object) -> None:
+        self._fitted = fitted
+        self.__dict__.update(overrides)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._fitted, name)
+
+
+def nan_forecast(steps: int) -> SimpleNamespace:
+    return SimpleNamespace(predicted_mean=np.full(steps, np.nan))
 
 
 class BenchmarkTestCase(unittest.TestCase):
@@ -328,13 +326,10 @@ class NumericalPolicyTests(BenchmarkTestCase):
         self.assertTrue(selection.aicc is not None and np.isfinite(selection.aicc))
 
     def test_a_total_ladder_failure_records_every_rung_and_raises_for_the_airline_rule(self) -> None:
-        def everything_fails(*args: object, **kwargs: object):
-            return None, failed_attempts("nothing fits"), None
-
-        with unittest.mock.patch.object(benchmarks, "_fit_with_policy", everything_fails):
+        with everything_fails():
             with self.assertRaises(ContractViolation) as raised:
                 sarima_order_selection(self.fold, HORIZON, self.level, self.known_at, rule_id="S1")
-        self.assertIn("no fallback for the fallback", str(raised.exception))
+        self.assertIn("requested order is the fallback", str(raised.exception))
 
     def test_a_recorded_attempt_must_name_a_policy_rung(self) -> None:
         with self.assertRaises(ContractViolation):
@@ -367,9 +362,7 @@ class NumericalPolicyTests(BenchmarkTestCase):
         self.assertTrue(any("forced failure" in line for line in selection.excluded))
 
     def test_a_fixed_rule_failure_falls_back_to_the_labelled_airline_rule(self) -> None:
-        with unittest.mock.patch.object(
-            benchmarks, "_fit_with_policy", failing_ladder((2, 1, 0), (0, 1, 1, 12))
-        ):
+        with failing_ladder((2, 1, 0), (0, 1, 1, 12)):
             selection, fitted = sarima_order_selection(
                 self.fold, HORIZON, self.level, self.known_at, rule_id="S3"
             )
@@ -403,16 +396,36 @@ class NumericalPolicyTests(BenchmarkTestCase):
         self.assertEqual(selection.candidates_evaluated, len(SMALL_SPACE.orders()) + 1)
         self.assertEqual(selection.candidates_admissible, 1)
 
-    def test_a_failed_fallback_is_a_failure_not_a_third_attempt(self) -> None:
-        def everything_fails(*args: object, **kwargs: object):
-            return None, failed_attempts("nothing fits"), None
+    def test_an_s4_airline_fallback_with_a_nan_aicc_is_used_not_refused(self) -> None:
+        """The fallback is a fixed order, not a ranked one: C.5 does not ask for its AICc."""
+        real_fit = SARIMABenchmark.fit.__func__
 
-        with unittest.mock.patch.object(benchmarks, "_fit_with_policy", everything_fails):
+        def only_airline(cls, fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
+                         seasonal_order=DEFAULT_SEASONAL_ORDER, method=None, maxiter=None):
+            if (order, seasonal_order) != AIRLINE:
+                raise ContractViolation("forced failure")
+            fitted = real_fit(
+                cls, fold, horizon, cpi_level, cpi_known_at, seed=seed,
+                order=order, seasonal_order=seasonal_order, method=method, maxiter=maxiter,
+            )
+            return replace(fitted, model=Override(fitted.model, aicc=float("nan")))
+
+        with unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(only_airline)):
+            selection, _fitted = sarima_order_selection(
+                self.fold, HORIZON, self.level, self.known_at, rule_id="S4", space=SMALL_SPACE
+            )
+        self.assertTrue(selection.fallback)
+        self.assertEqual((selection.order, selection.seasonal_order), AIRLINE)
+        assert selection.aicc is not None
+        self.assertTrue(np.isnan(selection.aicc))
+
+    def test_a_failed_fallback_is_a_failure_not_a_third_attempt(self) -> None:
+        with everything_fails():
             with self.assertRaises(ContractViolation) as raised:
                 sarima_order_selection(
                     self.fold, HORIZON, self.level, self.known_at, rule_id="S3"
                 )
-        self.assertIn("airline failure is a failure", str(raised.exception))
+        self.assertIn("airline fallback failed", str(raised.exception))
 
 
 class SarimaS4CrossImplementationTests(BenchmarkTestCase):
@@ -448,6 +461,93 @@ class SarimaS4CrossImplementationTests(BenchmarkTestCase):
             )
         self.assertEqual(len(calls), 1)
 
+
+
+def lbfgs_stops_after_one_iteration():
+    """Patch statsmodels' own ``SARIMAX.fit`` so L-BFGS returns unconverged after one step.
+
+    That leaves Nelder-Mead to fit the order, which is where a warm start (from L-BFGS's
+    estimates) and a cold one (from statsmodels' default) would differ.
+    """
+    real = SARIMAX.fit
+
+    def fit(model_self, *args, **kwargs):
+        if kwargs.get("method") == "lbfgs":
+            kwargs["maxiter"] = 1
+        return real(model_self, *args, **kwargs)
+
+    return unittest.mock.patch.object(SARIMAX, "fit", fit)
+
+
+class OneLadderAtEveryStageTests(BenchmarkTestCase):
+    """C.5 (DU-009): one ladder for S1-S4 at validation and test, accepting only
+    convergence, stable roots and finite forecasts."""
+
+    def test_a_fixed_rule_delegates_to_fit_with_ladder_once(self) -> None:
+        calls: list[dict[str, object]] = []
+        real = fit_with_ladder
+
+        def spy(*args, **kwargs):
+            calls.append(kwargs)
+            return real(*args, **kwargs)
+
+        with unittest.mock.patch.object(benchmarks, "fit_with_ladder", spy, create=True):
+            sarima_order_selection(self.fold, HORIZON, self.level, self.known_at, rule_id="S2")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual((calls[0]["order"], calls[0]["seasonal_order"]), S2_ORDER)
+        self.assertEqual(
+            (calls[0]["fallback_order"], calls[0]["fallback_seasonal_order"]), AIRLINE,
+        )
+
+    def test_validation_and_test_fit_a_fixed_rule_identically_when_lbfgs_fails(self) -> None:
+        with lbfgs_stops_after_one_iteration():
+            validation = sarima_adapter(self.fold, HORIZON, self.level, self.known_at, 0, "S2")
+            test, fell_back, attempts = fit_with_ladder(
+                self.fold, HORIZON, self.level, self.known_at,
+                order=S2_ORDER[0], seasonal_order=S2_ORDER[1],
+                fallback_order=AIRLINE[0], fallback_seasonal_order=AIRLINE[1],
+            )
+        # The case the test is for: L-BFGS failed and a later rung fitted the order.
+        self.assertFalse(fell_back)
+        self.assertFalse(attempts[0].converged)
+        self.assertEqual([a.outcome for a in validation.selection.attempts][0], "failed")
+        np.testing.assert_array_equal(validation.benchmark.model.params, test.model.params)
+        self.assertEqual(
+            [f.value for f in validation.predict()], [f.value for f in test.predict()],
+        )
+
+    def test_a_non_finite_forecast_fails_the_rung_on_the_validation_stage(self) -> None:
+        real = SARIMAX.fit
+
+        def fit(model_self, *args, **kwargs):
+            fitted = real(model_self, *args, **kwargs)
+            if tuple(model_self.order) != S2_ORDER[0]:
+                return fitted
+            return Override(fitted, get_forecast=nan_forecast)
+
+        with unittest.mock.patch.object(SARIMAX, "fit", fit):
+            selection, _fitted = sarima_order_selection(
+                self.fold, HORIZON, self.level, self.known_at, rule_id="S2"
+            )
+        self.assertTrue(selection.fallback)
+        self.assertEqual((selection.order, selection.seasonal_order), AIRLINE)
+
+    def test_a_fixed_rule_with_a_nan_aicc_is_accepted_not_substituted(self) -> None:
+        """A NaN AICc makes an order unrankable, not unusable: C.5 does not list it."""
+        real = SARIMAX.fit
+
+        def fit(model_self, *args, **kwargs):
+            fitted = real(model_self, *args, **kwargs)
+            return Override(fitted, aicc=float("nan")) if tuple(model_self.order) == S2_ORDER[0] else fitted
+
+        with unittest.mock.patch.object(SARIMAX, "fit", fit):
+            selection, _fitted = sarima_order_selection(
+                self.fold, HORIZON, self.level, self.known_at, rule_id="S2"
+            )
+        self.assertFalse(selection.fallback)
+        self.assertEqual((selection.order, selection.seasonal_order), S2_ORDER)
+        assert selection.aicc is not None
+        self.assertTrue(np.isnan(selection.aicc))
 
 class SarimaAdapterTests(BenchmarkTestCase):
     def test_the_adapter_returns_the_canonical_benchmark_for_the_rule(self) -> None:

@@ -1,12 +1,14 @@
 """Tests for the Task 5.1.1 univariate SARIMA CPI benchmark."""
 from __future__ import annotations
 
+from types import SimpleNamespace
 import unittest
 import unittest.mock
 
 import numpy as np
 import pandas as pd
 
+from abacus_core.benchmarks import sarima_baseline
 from abacus_core.benchmarks.sarima_baseline import (
     AICC_METHOD_LADDER, AICC_METHOD_MAXITER, DEFAULT_ORDER, DEFAULT_SEASONAL_ORDER,
     SARIMABenchmark, _assert_fit_is_stable, fit_with_ladder, iter_aicc_candidate_orders,
@@ -196,6 +198,9 @@ class SARIMABenchmarkTests(unittest.TestCase):
                 self.mle_retvals: dict[str, object] = {"converged": True}
                 self.arroots = np.array([2.0])
                 self.maroots = np.array([2.0])
+
+            def get_forecast(self, steps: int) -> SimpleNamespace:
+                return SimpleNamespace(predicted_mean=np.zeros(steps))
 
         def fake_fit(model_self: object, *args: object, **kwargs: object) -> "_StableStub":
             return _StableStub(model_self)
@@ -504,6 +509,143 @@ class AiccMethodMaxiterTests(unittest.TestCase):
                             fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
 )
         self.assertEqual(seen, AICC_METHOD_MAXITER)
+
+
+class _Override:
+    """A real fitted result with some attributes replaced; everything else reads through."""
+
+    def __init__(self, fitted: object, **overrides: object) -> None:
+        self._fitted = fitted
+        self.__dict__.update(overrides)
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._fitted, name)
+
+
+def _nan_forecast(steps: int) -> SimpleNamespace:
+    return SimpleNamespace(predicted_mean=np.full(steps, np.nan))
+
+
+def _patch_fits(orders: set[tuple[int, int, int]], **overrides: object):
+    """Patch statsmodels' own ``SARIMAX.fit``, below every ladder, for the named orders."""
+    real = sarima_baseline.SARIMAX.fit
+
+    def fit(model_self, *args, **kwargs):
+        fitted = real(model_self, *args, **kwargs)
+        return _Override(fitted, **overrides) if tuple(model_self.order) in orders else fitted
+
+    return unittest.mock.patch.object(sarima_baseline.SARIMAX, "fit", fit)
+
+
+class LadderAcceptanceTests(unittest.TestCase):
+    """C.5 (DU-009): accept only convergence, stable roots and finite forecasts, at every stage."""
+
+    def setUp(self) -> None:
+        self.fold = _build_fold()
+        self.cpi_level = _build_cpi_level(self.fold)
+        self.cpi_known_at = _build_cpi_known_at(self.fold)
+
+    def test_a_stable_fit_with_a_non_finite_forecast_is_refused(self) -> None:
+        with _patch_fits({TEST_ORDER}, get_forecast=_nan_forecast):
+            with self.assertRaises(ContractViolation) as raised:
+                SARIMABenchmark.fit(
+                    self.fold, HORIZON, self.cpi_level, self.cpi_known_at,
+                    order=TEST_ORDER, seasonal_order=TEST_SEASONAL_ORDER, method="lbfgs",
+                )
+        self.assertIn("forecast is not finite", str(raised.exception))
+
+    def test_a_fixed_order_with_a_non_finite_forecast_falls_back_on_the_test_stage(self) -> None:
+        with _patch_fits({(2, 1, 1)}, get_forecast=_nan_forecast):
+            benchmark, fell_back, attempts = fit_with_ladder(
+                self.fold, HORIZON, self.cpi_level, self.cpi_known_at,
+                order=(2, 1, 1), seasonal_order=(0, 0, 0, 0),
+                fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
+            )
+        self.assertTrue(fell_back)
+        self.assertEqual(benchmark.model.model.order, TEST_ORDER)
+        self.assertEqual(
+            [a.converged for a in attempts if a.order == (2, 1, 1)], [False, False, False],
+        )
+
+    def test_a_fixed_order_with_a_nan_aicc_is_accepted(self) -> None:
+        """A NaN AICc makes an order unrankable, not unusable: C.5 does not list it."""
+        with _patch_fits({(2, 1, 1)}, aicc=float("nan")):
+            benchmark, fell_back, _attempts = fit_with_ladder(
+                self.fold, HORIZON, self.cpi_level, self.cpi_known_at,
+                order=(2, 1, 1), seasonal_order=(0, 0, 0, 0),
+                fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
+            )
+        self.assertFalse(fell_back)
+        self.assertEqual(benchmark.model.model.order, (2, 1, 1))
+
+
+class AiccRankingExclusionTests(unittest.TestCase):
+    """S4 ranks finite AICc only; a NaN AICc never wins by comparing false against everything."""
+
+    def setUp(self) -> None:
+        self.fold = _build_fold()
+        self.cpi_level = _build_cpi_level(self.fold)
+        self.cpi_known_at = _build_cpi_known_at(self.fold)
+
+    def search(self, candidates):
+        return select_order_by_aicc(
+            self.fold, HORIZON, self.cpi_level, self.cpi_known_at, seed=0,
+            candidate_orders=candidates, method_ladder=("lbfgs",),
+            fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
+        )
+
+    def test_a_nan_aicc_first_order_does_not_win(self) -> None:
+        with _patch_fits({(1, 1, 0)}, aicc=float("nan")):
+            found = self.search((((1, 1, 0), (0, 0, 0, 0)), ((2, 1, 1), (0, 0, 0, 0))))
+        self.assertEqual(found.order, (2, 1, 1))
+        self.assertTrue(np.isfinite(found.aicc))
+        nan_record = found.candidates[0]
+        self.assertEqual(nan_record.order, (1, 1, 0))
+        self.assertFalse(nan_record.admissible)
+        self.assertNotIn("fallback", [a.method for a in found.attempts])
+
+    def test_every_order_with_a_nan_aicc_runs_the_airline_fallback(self) -> None:
+        with _patch_fits({(2, 1, 1)}, aicc=float("nan")):
+            found = self.search((((2, 1, 1), (0, 0, 0, 0)),))
+        self.assertEqual((found.order, found.seasonal_order), (TEST_ORDER, TEST_SEASONAL_ORDER))
+        self.assertEqual(found.attempts[-1].method, "fallback")
+        self.assertTrue(found.attempts[-1].converged)
+
+
+class OneLadderTests(unittest.TestCase):
+    """Every rung loop is ``_walk_ladder``: the S4 search per order, and its fallback."""
+
+    def test_select_order_by_aicc_walks_every_order_and_the_fallback_through_the_one_ladder(self) -> None:
+        walked: list[tuple[int, int, int]] = []
+        real_walk = sarima_baseline._walk_ladder
+
+        def spy(*args, **kwargs):
+            walked.append(kwargs["order"])
+            return real_walk(*args, **kwargs)
+
+        real_fit = SARIMABenchmark.fit.__func__
+
+        def fake_fit(cls, fold, horizon, cpi_level, cpi_known_at, *, seed=0, order=DEFAULT_ORDER,
+                     seasonal_order=DEFAULT_SEASONAL_ORDER, method=None, maxiter=None):
+            if order == (9, 1, 9):
+                raise ContractViolation("forced failure")
+            return real_fit(cls, fold, horizon, cpi_level, cpi_known_at, seed=seed,
+                            order=order, seasonal_order=seasonal_order, method=method, maxiter=maxiter)
+
+        fold = _build_fold()
+        with unittest.mock.patch.object(sarima_baseline, "_walk_ladder", spy), \
+                unittest.mock.patch.object(SARIMABenchmark, "fit", classmethod(fake_fit)):
+            select_order_by_aicc(
+                fold, HORIZON, _build_cpi_level(fold), _build_cpi_known_at(fold), seed=0,
+                candidate_orders=(((1, 1, 0), (0, 0, 0, 0)),), method_ladder=("lbfgs",),
+                fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
+            )
+            select_order_by_aicc(
+                fold, HORIZON, _build_cpi_level(fold), _build_cpi_known_at(fold), seed=0,
+                candidate_orders=(((9, 1, 9), (0, 0, 0, 0)),), method_ladder=("lbfgs",),
+                fallback_order=TEST_ORDER, fallback_seasonal_order=TEST_SEASONAL_ORDER,
+            )
+        self.assertEqual(walked, [(1, 1, 0), (9, 1, 9), TEST_ORDER])
 
 
 if __name__ == "__main__":

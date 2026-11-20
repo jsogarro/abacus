@@ -34,19 +34,20 @@ ORDER IS AN ORDINARY DEFAULT, NOT A LOCKED VALUE
     here is S2, the project's existing default; the airline rule is S1
     ``(0, 1, 1)(0, 1, 1, 12)``. Callers may pass another order.
 
-A NON-CONVERGED OR EXPLOSIVE FIT RAISES, IT DOES NOT SCORE SILENTLY
+A NON-CONVERGED, EXPLOSIVE OR NON-FINITE FIT RAISES, IT DOES NOT SCORE SILENTLY
     ``fit`` enforces stationarity and invertibility (statsmodels' own
-    defaults) and additionally checks the optimizer's own convergence flag
-    and the fitted AR/MA roots directly, rather than only checking that the
-    resulting forecasts are finite. A retry or fallback policy for a fold
-    that fails this check is an open, explicit team decision (which order
-    to retry with, whether to drop or flag the fold); this module does not
-    guess one, so a failing fold is surfaced as a raised ``ContractViolation``
-    for the caller to record, not a silently accepted explosive forecast.
+    defaults) and accepts only what C.5 (DU-009) lists: the optimizer's own
+    convergence flag, fitted AR/MA roots outside the unit circle, checked
+    directly, and a finite horizon-step forecast. A finite forecast alone is
+    not enough, since an explosive, non-converged fit still produces finite
+    numbers. ``fit`` itself raises a ``ContractViolation``; the C.5 ladder
+    and its labelled airline fallback (``fit_with_ladder``,
+    ``select_order_by_aicc``) record that as a failed rung.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 from typing import Protocol
 
 import numpy as np
@@ -59,7 +60,7 @@ from ..timing import FoldWindow
 
 __all__ = (
     "DEFAULT_ORDER", "DEFAULT_SEASONAL_ORDER", "SARIMABenchmark",
-    "AICC_METHOD_LADDER", "AICC_METHOD_MAXITER", "AicSearchAttempt",
+    "AICC_METHOD_LADDER", "AICC_METHOD_MAXITER", "LADDER_START", "AicSearchAttempt",
     "AicOrderRecord", "SarimaOrderSearchResult",
     "iter_aicc_candidate_orders", "select_order_by_aicc", "fit_with_ladder",
 )
@@ -111,6 +112,15 @@ def _assert_fit_is_stable(fitted: _FittedSARIMAX, fold: FoldWindow, horizon: int
                 f"the unit circle ({label.lower()}roots={roots.tolist()}); the fitted "
                 f"process is not stationary/invertible"
             )
+
+
+def _assert_forecast_is_finite(fitted: _FittedSARIMAX, fold: FoldWindow, horizon: int) -> None:
+    """A stable fit that cannot forecast a finite horizon-step path is still a failure (C.5)."""
+    path = np.asarray(fitted.get_forecast(steps=horizon).predicted_mean, dtype=float)
+    if path.size < horizon or not bool(np.isfinite(path).all()):
+        raise ContractViolation(
+            f"fold {fold.fold_id} h={horizon}: the fitted model's forecast is not finite"
+        )
 
 
 @dataclass(frozen=True)
@@ -179,6 +189,7 @@ class SARIMABenchmark:
         else:
             fitted = model.fit(disp=False, method=method, maxiter=maxiter)
         _assert_fit_is_stable(fitted, fold, horizon)
+        _assert_forecast_is_finite(fitted, fold, horizon)
         return cls(
             fold=fold,
             horizon=horizon,
@@ -249,6 +260,11 @@ class SARIMABenchmark:
 #: ladder is tried only when an earlier one fails to produce a stable, converged fit.
 AICC_METHOD_LADDER: tuple[str, ...] = ("lbfgs", "nm", "powell")
 
+#: C.5's "controlled starting conventions": every rung starts cold, from statsmodels' own
+#: deterministic default parameters, at both stages. ``_walk_ladder`` is the only rung loop,
+#: so a warm start (each rung from the previous rung's estimates) would change it alone.
+LADDER_START = "model default"
+
 #: Section C.5's fixed numerical policy: L-BFGS with 200 iterations, then Nelder-Mead with
 #: 1000, then Powell with 1000. Shared with ``abacus_core.tuning.benchmarks.NUMERICAL_POLICY``
 #: (the 6a.EXE path), which imports this mapping rather than redeclaring it, so the two SARIMA
@@ -300,7 +316,11 @@ class AicSearchAttempt:
 
 @dataclass(frozen=True)
 class AicOrderRecord:
-    """One searched order: the ladder rungs tried, and the AICc if one of them was admissible."""
+    """One searched order: the ladder rungs tried, its AICc, and whether it is admissible.
+
+    A searched order is admissible when a rung fitted and its AICc is finite, so it can be
+    ranked. The airline fallback is not ranked, so it is admissible once a rung fits.
+    """
 
     order: tuple[int, int, int]
     seasonal_order: tuple[int, int, int, int]
@@ -337,14 +357,15 @@ def select_order_by_aicc(
 ) -> SarimaOrderSearchResult:
     """Section C.5's S4: per-fold, training-only AICc search over the 72-order grid.
 
-    For each candidate order, tries :func:`AICC_METHOD_LADDER` in sequence and keeps the first
-    method that fits stably (``SARIMABenchmark.fit``'s own convergence and stationarity/
-    invertibility checks); an order where every method in the ladder fails is excluded, not
-    retried further. Among orders that fit, the lowest AICc wins; an exact AICc tie keeps
-    whichever order :func:`iter_aicc_candidate_orders` yields first (a fixed lexicographic
+    For each candidate order, walks the one C.5 ladder (``_walk_ladder``) and keeps the first
+    method ``SARIMABenchmark.fit`` accepts (convergence, stable roots, a finite forecast). An
+    order where every method fails is excluded, not retried further, and so is an order that
+    fits with a non-finite AICc, which cannot be ranked. Among the rest, the lowest AICc
+    wins; an exact AICc tie keeps whichever order :func:`iter_aicc_candidate_orders` yields first (a fixed lexicographic
     tie-break, the same order ``tuning.benchmarks.rank_aicc`` uses). If every searched order
     fails, the named fallback is itself walked through the same ladder and the substitution
-    is labelled in the attempt log; a failure of that ladder still raises.
+    is labelled in the attempt log; a failure of that ladder still raises. The fallback is a
+    fixed order, not a ranked one, so its own AICc need not be finite.
 
     ``fallback_order`` and ``fallback_seasonal_order`` are required and have no default.
     C.5 registers the fallback as the S1 airline rule (``SARIMA_FALLBACK_RULE``). A local
@@ -359,23 +380,10 @@ def select_order_by_aicc(
     candidates: list[AicOrderRecord] = []
     best: tuple[float, tuple[int, int, int], tuple[int, int, int, int], SARIMABenchmark] | None = None
     for order, seasonal_order in orders:
-        order_attempts: list[AicSearchAttempt] = []
-        fitted: SARIMABenchmark | None = None
-        failure = ""
-        for method in method_ladder:
-            try:
-                benchmark = SARIMABenchmark.fit(
-                    fold, horizon, cpi_level, cpi_known_at, seed=seed,
-                    order=order, seasonal_order=seasonal_order, method=method,
-                    maxiter=method_maxiter.get(method),
-                )
-            except (ContractViolation, ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
-                failure = str(exc)
-                order_attempts.append(AicSearchAttempt(order, seasonal_order, method, False, failure))
-                continue
-            order_attempts.append(AicSearchAttempt(order, seasonal_order, method, True, ""))
-            fitted = benchmark
-            break
+        fitted, order_attempts, failure = _walk_ladder(
+            fold, horizon, cpi_level, cpi_known_at, order=order, seasonal_order=seasonal_order,
+            seed=seed, method_ladder=method_ladder, method_maxiter=method_maxiter,
+        )
         attempts.extend(order_attempts)
         if fitted is None:
             candidates.append(AicOrderRecord(
@@ -384,39 +392,31 @@ def select_order_by_aicc(
             ))
             continue
         aicc = float(fitted.model.aicc)
+        if not math.isfinite(aicc):
+            # Unrankable, so excluded: `aicc < nan` is never true, so a NaN `best` would win.
+            candidates.append(AicOrderRecord(
+                order, seasonal_order, aicc, False, f"AICc is not finite ({aicc!r})",
+                tuple(order_attempts),
+            ))
+            continue
         candidates.append(AicOrderRecord(
             order, seasonal_order, aicc, True, "", tuple(order_attempts),
         ))
         if best is None or aicc < best[0]:
             best = (aicc, order, seasonal_order, fitted)
     if best is None:
-        fallback_attempts: list[AicSearchAttempt] = []
-        fallback: SARIMABenchmark | None = None
-        failure = ""
-        for method in method_ladder:
-            try:
-                fallback = SARIMABenchmark.fit(
-                    fold, horizon, cpi_level, cpi_known_at, seed=seed,
-                    order=fallback_order, seasonal_order=fallback_seasonal_order,
-                    method=method, maxiter=method_maxiter.get(method),
-                )
-            except (ContractViolation, ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
-                failure = str(exc)
-                fallback_attempts.append(AicSearchAttempt(
-                    fallback_order, fallback_seasonal_order, method, False, failure,
-                ))
-                continue
-            fallback_attempts.append(AicSearchAttempt(
-                fallback_order, fallback_seasonal_order, method, True, "",
-            ))
-            break
+        fallback, fallback_attempts, failure = _walk_ladder(
+            fold, horizon, cpi_level, cpi_known_at,
+            order=fallback_order, seasonal_order=fallback_seasonal_order,
+            seed=seed, method_ladder=method_ladder, method_maxiter=method_maxiter,
+        )
         if fallback is None:
             raise ContractViolation(
                 "airline fallback failed under every method in the ladder: " + failure
             )
         marker = AicSearchAttempt(
             fallback_order, fallback_seasonal_order, "fallback", True,
-            "airline fallback: every searched order failed under every method in the ladder",
+            "airline fallback: no searched order fitted with a finite AICc",
         )
         fallback_attempts.append(marker)
         attempts.extend(fallback_attempts)
@@ -447,7 +447,14 @@ def _walk_ladder(
     method_ladder: tuple[str, ...],
     method_maxiter: dict[str, int],
 ) -> tuple[SARIMABenchmark | None, list[AicSearchAttempt], str]:
-    """The first stable rung of ``method_ladder``, or every failed rung and the last error."""
+    """C.5's ladder, the one rung loop at every stage: the first accepted rung, or every
+    failed rung and the last error.
+
+    Each rung starts from ``LADDER_START`` and is accepted by ``SARIMABenchmark.fit``'s own
+    checks (convergence, stable roots, a finite forecast). A failed rung is recorded, never
+    raised; ``ContractViolation`` is a ``ValueError``, so ``fit``'s refusals land here with
+    statsmodels' own errors.
+    """
     attempts: list[AicSearchAttempt] = []
     failure = ""
     for method in method_ladder:
@@ -457,7 +464,7 @@ def _walk_ladder(
                 order=order, seasonal_order=seasonal_order, method=method,
                 maxiter=method_maxiter.get(method),
             )
-        except (ContractViolation, ValueError, RuntimeError, np.linalg.LinAlgError) as exc:
+        except (ValueError, ArithmeticError, RuntimeError, np.linalg.LinAlgError) as exc:
             failure = str(exc)
             attempts.append(AicSearchAttempt(order, seasonal_order, method, False, failure))
             continue
@@ -491,7 +498,8 @@ def fit_with_ladder(
     The policy is a function rather than a stage: C.5 calls it "fixed numerical policy, not a
     tuning axis", so the validation folds and the test folds run the same ladder and the same
     labelled fallback. `select_order_by_aicc` applies it per order while searching S4's grid;
-    this applies it to one order the caller has already chosen.
+    this applies it to one order the caller has already chosen. S1-S3 reach it at both stages:
+    ``tuning.benchmarks.sarima_order_selection`` calls it for a fixed rule on a validation fold.
     """
     benchmark, attempts, failure = _walk_ladder(
         fold, horizon, cpi_level, cpi_known_at, order=order, seasonal_order=seasonal_order,
