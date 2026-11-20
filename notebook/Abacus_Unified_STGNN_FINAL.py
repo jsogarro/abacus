@@ -6814,6 +6814,8 @@ for t6a24_model_id, t6a24_frame in t6a24_frames.items():
 
 
 # 6a.2.4-run the common-fold cross-benchmark comparison, validation and test reported separately (A-3, PR-3.14)
+from abacus_core.benchmarks.tuning import test_required_mask, validation_required_mask
+
 t6a24_prior_actuals = {
     t6a24_h: cpi_pi_target_frames[t6a24_h].set_index("origin")["target_value"]
     for t6a24_h in HORIZONS
@@ -6828,6 +6830,16 @@ for t6a24_model_id, t6a24_frame in t6a24_frames.items():
         t6a24_frame, validation_scoreable_origins=t6a24_validation_scoreable,
     )
 
+# Coverage is counted over the registered (fold_id, h, origin) set, derived from the folds and
+# never from the frames: validation is the PR-3.14 trim, test is every test-period origin whose
+# label is realised. A row every model missed still counts as missing for all of them.
+t6a24_required = {
+    "validation": set().union(*(
+        validation_required_mask(t312_folds[t6a24_h], t6a24_h, t312_trim[t6a24_h]) for t6a24_h in HORIZONS)),
+    "test": set().union(*(
+        test_required_mask(t312_folds[t6a24_h], t6a24_h, cpi_pi_target_frames[t6a24_h]) for t6a24_h in HORIZONS)),
+}
+
 
 def t6a24_run(t6a24_period_frames, t6a24_label):
     # Parity (Heera, 2026-11-18): no benchmark and no model drops a fold because another
@@ -6836,9 +6848,9 @@ def t6a24_run(t6a24_period_frames, t6a24_label):
     # like-for-like calculation on the origins every model reached.
     t6a24_headline = headline_table(
         t6a24_period_frames, mase_denominators=mase_denominators, ao_model_id="atkeson_ohanian",
-        prior_actuals=t6a24_prior_actuals,
+        required=t6a24_required[t6a24_label], prior_actuals=t6a24_prior_actuals,
     )
-    t6a24_coverage = coverage_table(t6a24_period_frames)
+    t6a24_coverage = coverage_table(t6a24_period_frames, required=t6a24_required[t6a24_label])
     t6a24_table, t6a24_common, t6a24_missing = comparison_table(
         t6a24_period_frames, mase_denominators=mase_denominators, ao_model_id="atkeson_ohanian",
         prior_actuals=t6a24_prior_actuals,
@@ -6896,7 +6908,7 @@ t6a24_test_paired_loss.head()
 # reruns were verified against: the SHA-256 of benchmarks/freeze.json. Rows are case cpi_only, arm arm1,
 # config_id = model_id. The trace is the only on-disk record of why a benchmark candidate won: eligibility,
 # coverage and pooled MSE for every candidate, winners and losers alike.
-from abacus_core.benchmarks.tuning import fallback_ids_at_horizon, selection_trace_frame
+from abacus_core.benchmarks.tuning import sarima_fallback_frame, selection_trace_frame
 from abacus_core.model.artefacts import read_benchmark_freeze, write_benchmark_panel
 
 if T6A_ROOT is not None:
@@ -6920,24 +6932,9 @@ if T6A_ROOT is not None:
         )
         for t6a24_h, t6a24_result in t6a24_selections.items()
     }).to_csv(T6A_ROOT / "benchmarks" / "selection-trace.csv", index=False)
-    t511_fallback_rows = []
-    for t511_h in HORIZONS:
-        t511_winner_id = SARIMA_SELECTIONS[t511_h].selected_candidate_id
-        for t511_candidate_id, t511_ids in fallback_ids_at_horizon(
-                SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h).items():
-            for t511_fold_id in t511_ids:
-                t511_fallback_rows.append({
-                    "period": "validation", "h": t511_h,
-                    "candidate_id": t511_candidate_id, "fold_id": t511_fold_id,
-                })
-        for t511_fold_id, t511_key_h in SARIMA_TEST_FALLBACKS.get(t511_h, {}):
-            if t511_key_h == t511_h:
-                t511_fallback_rows.append({
-                    "period": "test", "h": t511_h,
-                    "candidate_id": t511_winner_id, "fold_id": t511_fold_id,
-                })
-    pd.DataFrame(
-        t511_fallback_rows, columns=["period", "h", "candidate_id", "fold_id"],
+    sarima_fallback_frame(
+        SARIMA_CANDIDATE_VALIDATION_FALLBACKS, SARIMA_TEST_FALLBACKS,
+        {t511_h: SARIMA_SELECTIONS[t511_h].selected_candidate_id for t511_h in HORIZONS},
     ).to_csv(T6A_ROOT / "benchmarks" / "sarima-fallbacks.csv", index=False)
     print("6a.2.4: benchmark panels, A-14 tables, paired-loss panels and the selection trace written under", T6A_ROOT)
 

@@ -585,7 +585,8 @@ class JointExecutionCellsTest(unittest.TestCase):
         seen = self.seen = SimpleNamespace(frames=[], scalers=[], panels=[], built=[], specs=None, authority=[],
                                            preflight=[], preflight_error=preflight_error, aux_calls=[],
                                            aux_calls_at_run=None, delivered=0, fit_writes=[], fit_reads=[],
-                                           panel_writes=[], panel_reads=[], panel_groups=[], commit_calls=[])
+                                           panel_writes=[], panel_reads=[], panel_groups=[], commit_calls=[],
+                                           batches=[])
         EdgeKey = namedtuple("EdgeKey", "arm horizon fold_id n_nodes")
         nodes, seasonal = ("n0", "n1", "n2"), "seasonal"
 
@@ -612,6 +613,7 @@ class JointExecutionCellsTest(unittest.TestCase):
             seen.aux_calls_at_run = len(seen.aux_calls)
             keys = list(dict.fromkeys((s.horizon, s.fold_id, s.arm) for s in specs))
             seen.keys = keys
+            seen.batches.append((tuple(specs), len(seen.built)))         # each batch, and where its inputs start
             for key in keys:
                 inputs_for(key)
             head_report = SimpleNamespace(rank=report[0], n_parameters=report[1])
@@ -822,6 +824,31 @@ class JointExecutionCellsTest(unittest.TestCase):
         for call in seen.built:                                          # the inputs carry the frozen head, so fit_one agrees
             self.assertEqual({k: call.kwargs[k] for k in ("n_short_lags", "sd_window", "df_floor")},
                              {"n_short_lags": 6, "sd_window": 12, "df_floor": 30})
+
+    def test_each_batch_builds_its_inputs_at_its_own_floor_and_head(self):
+        import dataclasses
+
+        from abacus_core.model.run_specs import enumerate_runs
+        from abacus_core.tuning.registry import HEAD_PROFILES
+
+        # forecast_all at floor 15, head A6 (6, 12); cpi_only at floor 30, head A1 (1, 6)
+        fifteen, thirty = self.retuned_freeze(15), self.retuned_freeze(30)
+        record = dataclasses.replace(fifteen, cells=tuple(
+            f if f.cell.supervision == "forecast_all"
+            else dataclasses.replace(t, selected=dataclasses.replace(t.selected, head=HEAD_PROFILES[0]))
+            for f, t in zip(fifteen.cells, thirty.cells)))
+        matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
+        seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, freeze=record)[0]
+        self.assertEqual(len(seen.batches), 2)
+        ends = [start for _, start in seen.batches[1:]] + [len(seen.built)]
+        for (specs, start), end in zip(seen.batches, ends):
+            (floor, lags, window), = {(s.df_floor, s.short_lag_count, s.volatility_window) for s in specs}
+            self.assertGreater(end, start)
+            for call in seen.built[start:end]:
+                self.assertEqual((call.kwargs["df_floor"], call.kwargs["n_short_lags"], call.kwargs["sd_window"]),
+                                 (floor, lags, window))
+        self.assertEqual(len({specs[0].df_floor for specs, _ in seen.batches}), 2)
+        self.assertEqual(len({specs[0].short_lag_count for specs, _ in seen.batches}), 2)
 
     def test_an_arm1_freeze_at_another_df_floor_is_built_before_the_frames(self):
         from abacus_core.model.run_specs import enumerate_runs
@@ -1249,20 +1276,71 @@ class JointExecutionCellsTest(unittest.TestCase):
             with self.subTest(message=message), self.assertRaisesRegex(ValueError, message.strip()):
                 self.gate(rows)
 
-    def test_sarima_records_fallbacks_and_splits_them_by_horizon(self):
-        source = cell_source("03d17010")
-        self.assertIn(
-            "SARIMA_CANDIDATE_VALIDATION_FALLBACKS[t511_candidate.candidate_id] = t511_fallbacks",
-            source,
-        )
-        self.assertIn("fallback_ids_at_horizon(SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h)", source)
-        self.assertIn("SARIMA_TEST_FALLBACKS[t511_h] = t511_test_fallbacks", source)
-        self.assertNotIn("_t511_test_fallbacks", source)
-
     def test_the_bundle_cell_discovers_fixedb_keys_and_checks_edge_parity(self):
         source = cell_source("pregate2-run")
         self.assertIn("fixedb_keys_for(", source)
         self.assertIn("same_edges(", source)
+
+
+class ComparisonRunCellTest(unittest.TestCase):
+    """The 6a.2.4-run cell counts coverage over the registered (fold_id, h, origin) set, per period."""
+
+    MISSED_FOLD = 5                                       # a validation fold one model never forecast at h = 1
+
+    def run_comparison_cell(self):
+        import numpy as np
+
+        from abacus_core.benchmarks.harness import (
+            comparison_table, coverage_table, describe_missing, headline_table, split_validation_test,
+        )
+
+        folds = h2_folds(3)
+        targets = {}
+        for h in (1, 3, 6, 12):
+            values = np.linspace(1.0, 2.0, len(H2_MONTHS))
+            values[-h:] = np.nan                         # the last h labels are not realised yet
+            targets[h] = pd.DataFrame({"origin": H2_MONTHS, "target_value": values})
+        models = ("matched_rw", "atkeson_ohanian", "seasonal_naive", "bridge_regression", "sarima", "xgboost_full_pool")
+        frames = {}
+        for offset, model_id in enumerate(models):
+            rows = [
+                {"fold_id": fold.fold_id, "h": h, "origin": fold.month_ends[p],
+                 "target_value": targets[h]["target_value"].iloc[p], "forecast": 1.0 + 0.01 * offset}
+                for h, fold_list in folds.items() for fold in fold_list for p in fold.test_positions
+                if not (model_id == "xgboost_full_pool" and h == 1 and fold.fold_id == self.MISSED_FOLD)
+            ]
+            frames[model_id] = pd.DataFrame(rows).astype({"fold_id": int, "h": int})
+        namespace = {
+            "pd": pd, "np": np, "HORIZONS": (1, 3, 6, 12), "t312_folds": folds,
+            "t312_trim": {h: scoreable_validation_origins(f, h) for h, f in folds.items()},
+            "cpi_pi_target_frames": targets, "t6a24_frames": frames,
+            "mase_denominators": pd.DataFrame(
+                [{"fold_id": fold.fold_id, "horizon_m": h, "mase_denominator": 1.0}
+                 for h, fold_list in folds.items() for fold in fold_list]),
+            "comparison_table": comparison_table, "coverage_table": coverage_table,
+            "describe_missing": describe_missing, "headline_table": headline_table,
+            "split_validation_test": split_validation_test,
+        }
+        return run_cell("ed8081e9", {}, namespace)
+
+    def test_coverage_counts_the_registered_set_of_each_period(self):
+        namespace = self.run_comparison_cell()
+        folds, trim, targets = namespace["t312_folds"], namespace["t312_trim"], namespace["cpi_pi_target_frames"]
+        for h in (1, 3, 6, 12):
+            realised = set(targets[h].loc[targets[h]["target_value"].notna(), "origin"])
+            test_origins = [fold.month_ends[p] for fold in folds[h] for p in fold.test_positions
+                            if fold.month_ends[p] > pd.Timestamp("2009-12-31")]
+            expected = {"validation": len(trim[h].positions),
+                        "test": sum(origin in realised for origin in test_origins)}
+            self.assertLess(expected["test"], len(test_origins))      # an unrealised label is not required
+            for period, required in expected.items():
+                for table in ("coverage", "headline"):
+                    with self.subTest(h=h, period=period, table=table):
+                        frame = namespace[f"t6a24_{period}_{table}"]
+                        self.assertEqual(set(frame.loc[frame["h"] == h, "n_required"]), {required})
+        coverage = namespace["t6a24_validation_coverage"].set_index(["model_id", "h"])
+        self.assertEqual(coverage.loc[("xgboost_full_pool", 1), "missing_folds"], str(self.MISSED_FOLD))
+        self.assertEqual(coverage.loc[("matched_rw", 1), "n_missing"], 0)
 
 
 ROOT_CELL_ID, PERSIST_CELL_ID = "t6a-root", "t6a24-persist"
@@ -1368,6 +1446,23 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
             self.assertEqual(int(trace["selected"].sum()), 3)       # one per family at h = 6
             self.assertIn("C-LOSER", set(trace["candidate_id"]))    # the loser is recorded
             self.assertEqual(pd.read_csv(root / "benchmarks" / "a14-test.csv")["model_id"].nunique(), 6)
+
+    def test_the_fallback_rows_come_from_sarima_fallback_frame(self):
+        from unittest import mock
+
+        from abacus_core.benchmarks import tuning
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            namespace = self.persist_namespace(root)
+            namespace["SARIMA_CANDIDATE_VALIDATION_FALLBACKS"] = {"S2": {(3, 6): True, (4, 1): True}, "S1": {}}
+            namespace["SARIMA_TEST_FALLBACKS"] = {6: {(41, 6): True}}
+            with mock.patch.object(tuning, "sarima_fallback_frame", wraps=tuning.sarima_fallback_frame) as spy:
+                run_cell(PERSIST_CELL_ID, {}, namespace)
+            spy.assert_called_once_with(namespace["SARIMA_CANDIDATE_VALIDATION_FALLBACKS"],
+                                        namespace["SARIMA_TEST_FALLBACKS"], {6: "C1"})
+            rows = pd.read_csv(root / "benchmarks" / "sarima-fallbacks.csv")
+            self.assertEqual(rows.values.tolist(), [["validation", 6, "S2", 3], ["test", 6, "C1", 41]])
 
     def test_an_incomplete_freeze_is_refused_before_any_panel(self):
         with tempfile.TemporaryDirectory() as directory:

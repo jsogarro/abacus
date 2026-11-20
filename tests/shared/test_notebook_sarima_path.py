@@ -10,6 +10,8 @@ The fallback order is the registry's `SARIMA_FALLBACK_RULE` (S1), never a local 
 a local default is how the S4 search came to substitute S2's order while its log said
 "airline" (review of #222).
 """
+import contextlib
+import io
 import json
 import unittest
 from pathlib import Path
@@ -195,18 +197,92 @@ class FitOneTests(unittest.TestCase):
         self.assertFalse(fell_back)
 
 
+class FallbackRecordingTests(unittest.TestCase):
+    """The whole cell, run with stub fits: a fallback reaches select_candidate at its own
+    horizon and fold, and a test-fold fallback reaches SARIMA_TEST_FALLBACKS."""
+
+    PLANTED_H = 3
+    VALIDATION_FALLBACK = ("S2", 7)        # a losing candidate's validation fold
+    TEST_FALLBACK = 50                     # a test fold of the winner, S1
+
+    def run_cell(self):
+        from abacus_core.benchmarks import sarima_baseline, tuning
+        from abacus_core.timing import TimingPolicy, build_monthly_folds, scoreable_validation_origins
+        from abacus_core.tuning import benchmarks
+
+        month_ends = pd.date_range("1990-01-31", "2025-12-31", freq="ME")
+        horizons = (1, 3, 6, 12)
+        folds = {
+            h: build_monthly_folds(month_ends, TimingPolicy(
+                mode="rolling", rolling_window_years=10, validation_months=0, test_months=3,
+                embargo_months=max(3, h - 1), purge_months=h, rolling_status="verified",
+            ), n_folds=None, min_train_months=1)
+            for h in horizons
+        }
+        targets = {}
+        for h in horizons:
+            values = np.linspace(1.0, 2.0, len(month_ends))
+            values[-h:] = np.nan
+            targets[h] = pd.DataFrame({"origin": month_ends, "target_value": values,
+                                       "target_available": ~np.isnan(values)})
+        offset = {"S1": 0.0, "S2": 0.1, "S3": 0.2, "S4": 0.3}          # S1 wins at every horizon
+        by_order = {c.order: c.candidate_id for c in SARIMA_ORDER_RULES}
+
+        def model(candidate_id, fold, h):
+            values = targets[h]["target_value"].fillna(0.0)
+            return SimpleNamespace(predict=lambda: tuple(
+                SimpleNamespace(origin=fold.month_ends[p], value=float(values.iloc[p]) + offset[candidate_id])
+                for p in fold.test_positions))
+
+        def adapter(fold, h, *_args, s_id, **_kwargs):
+            planted = (s_id, fold.fold_id) == self.VALIDATION_FALLBACK and h == self.PLANTED_H
+            return SimpleNamespace(benchmark=model(s_id, fold, h), selection=SimpleNamespace(fallback=planted))
+
+        def ladder(fold, h, *_args, order, **_kwargs):
+            planted = fold.fold_id == self.TEST_FALLBACK and h == self.PLANTED_H
+            return model(by_order[order], fold, h), planted, ()
+
+        namespace = {
+            "pd": pd, "np": np, "HORIZONS": horizons, "month_ends": month_ends, "T6A_ROOT": None,
+            "FOLD_ASOF": [None] * len(folds[1]), "t312_folds": folds,
+            "t312_trim": {h: scoreable_validation_origins(f, h) for h, f in folds.items()},
+            "t312_fd_level": pd.Series(1.0, index=pd.PeriodIndex(month_ends, freq="M")),
+            "t312_fd_cpi": pd.DataFrame({"known_at": month_ends}, index=pd.PeriodIndex(month_ends, freq="M")),
+            "cpi_pi_target_frames": targets,
+        }
+        with mock.patch.object(benchmarks, "sarima_adapter", adapter), \
+                mock.patch.object(sarima_baseline, "fit_with_ladder", ladder), \
+                mock.patch.object(sarima_baseline, "select_order_by_aicc", side_effect=AssertionError("S4 lost")), \
+                mock.patch.object(tuning, "select_candidate", wraps=tuning.select_candidate) as spy, \
+                contextlib.redirect_stdout(io.StringIO()):
+            exec(compile(cell_source(), CELL_ID, "exec"), namespace)
+        return namespace, spy
+
+    def test_a_fallback_reaches_selection_and_the_record_at_its_own_horizon(self):
+        from abacus_core.benchmarks.tuning import sarima_fallback_frame
+
+        namespace, spy = self.run_cell()
+        candidate_id, fold_id = self.VALIDATION_FALLBACK
+        seen = {}
+        for call in spy.call_args_list:
+            seen[call.args[1]] = call.kwargs["fallbacks"]
+        for h in (1, 3, 6, 12):
+            expected = {c.candidate_id: () for c in SARIMA_ORDER_RULES}
+            if h == self.PLANTED_H:
+                expected[candidate_id] = (fold_id,)
+            with self.subTest(h=h):
+                self.assertEqual(seen[h], expected)
+        self.assertEqual({h: dict(v) for h, v in namespace["SARIMA_TEST_FALLBACKS"].items()},
+                         {1: {}, 3: {(self.TEST_FALLBACK, 3): True}, 6: {}, 12: {}})
+        winners = {h: r.selected_candidate_id for h, r in namespace["SARIMA_SELECTIONS"].items()}
+        self.assertEqual(set(winners.values()), {"S1"})
+        rows = sarima_fallback_frame(namespace["SARIMA_CANDIDATE_VALIDATION_FALLBACKS"],
+                                     namespace["SARIMA_TEST_FALLBACKS"], winners)
+        self.assertEqual(rows.values.tolist(), [["validation", 3, "S2", 7], ["test", 3, "S1", self.TEST_FALLBACK]])
+
+
 class CatchTests(unittest.TestCase):
     """The cell must survive the three statsmodels failures, not abort on them."""
-
-    def test_the_fallback_label_is_filtered_to_the_horizon_being_selected(self):
-        """The label is per (family, h): a four-horizon total on every row is wrong by
-        construction, so the join must filter on the horizon it is selecting for."""
-        source = cell_source()
-        self.assertIn(
-            "fallback_ids_at_horizon(SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h)",
-            source,
-        )
-        self.assertNotIn("t511_candidate_id: len(t511_folds)", source)
 
     def test_the_catch_names_the_four_registered_types(self):
         source = cell_source()
