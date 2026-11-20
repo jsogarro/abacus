@@ -248,7 +248,7 @@ def sarima_fallback_frame(
     ``winners`` maps a horizon to the winning candidate id, which labels that horizon's test rows.
     Each horizon reads only its own keys, so an h=1 fold never appears at h=6.
     """
-    rows = []
+    rows: list[tuple[str, int, str, int]] = []
     for h, winner_id in winners.items():
         for candidate_id, fold_ids in fallback_ids_at_horizon(validation, h).items():
             rows.extend(("validation", h, candidate_id, fold_id) for fold_id in fold_ids)
