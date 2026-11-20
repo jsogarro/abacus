@@ -3529,12 +3529,15 @@ cross-model work.
 - `describe_missing(missing) -> list[str]`: one sorted line per missing
   `(fold_id, h, origin, model_id)` row, for the same incomplete-coverage
   report the two-benchmark comparison prints today.
-- `headline_table(frames, *, mase_denominators, ao_model_id, prior_actuals=None) -> pandas.DataFrame`:
+- `headline_table(frames, *, mase_denominators, ao_model_id, required, prior_actuals=None) -> pandas.DataFrame`:
   the same metric columns as `comparison_table`, computed per model on the origins
   that model scored, plus `n_required`, `n_missing` and `missing_folds` from
   `coverage_table`. No intersection. Paired-loss columns are not here (D-094).
-- `coverage_table(frames) -> pandas.DataFrame`: per model and horizon, `n_required`,
-  `n_scored`, `n_missing` and the `missing_folds` ids. D-094 (Heera, 2026-11-18) settles
+- `coverage_table(frames, *, required) -> pandas.DataFrame`: per model and horizon, `n_required`,
+  `n_scored`, `n_missing` and the `missing_folds` ids. `required` is the registered
+  `(fold_id, h, origin)` set (`validation_required_mask` or `test_required_mask`), never
+  the union of the frames, so a fold every model missed counts as missing for all of
+  them; a scored row outside `required` is refused. D-094 (Heera, 2026-11-18) settles
   parity: no benchmark and no model drops a fold because another could not forecast
   there, so the headline metric is computed on each model's own coverage and this table
   is what tells a reader when two numbers are not like for like. `comparison_table` is
@@ -3597,6 +3600,12 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   deduplicated set of folds the trim touches, not one entry per scored
   origin, so it cannot be zipped against `trim.origins` directly; this looks
   each scored position back up in `folds` instead.
+- `test_required_mask(folds, horizon, target_frame, *, exclude_unrealised=EXCLUDE_UNREALISED_TEST_ORIGINS, validation_through=2009-12-31) -> set[(fold_id, h, origin)]`: the registered test-period keys at
+  `horizon`, from the folds' test positions after `validation_through`, never from the
+  benchmark frames. With `exclude_unrealised` (the module constant, `True`) an origin
+  whose label is missing or NaN in `target_frame` is left out, since no model can score
+  it. `coverage_table` and `headline_table` take this set (or
+  `validation_required_mask`'s) as `required`.
 - `select_candidate(family, h, required, evaluations, fallbacks=None) -> SelectionResult`:
   the minimum pooled MSE among candidates whose own scored rows cover
   `required` completely (an incomplete candidate is recorded as a
@@ -3616,6 +3625,11 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   tuple per candidate. A horizon is not handed another horizon's ids. The
   SARIMA validation cell calls it when it builds `select_candidate`'s
   `fallbacks`.
+- `sarima_fallback_frame(validation, test, winners) -> DataFrame`: one row
+  (`period`, `h`, `candidate_id`, `fold_id`) per fit that took C.5's airline
+  substitution: every candidate's validation folds via `fallback_ids_at_horizon`, and
+  the frozen winner's test folds at each horizon. It is the content of
+  `benchmarks/sarima-fallbacks.csv`.
 - `select_order_by_aicc(...) -> SarimaOrderSearchResult`: the one S4 search.
   Defined in `benchmarks/sarima_baseline.py`. `sarima_order_selection`'s S4 branch
   calls it and maps `candidates` into `SarimaCandidate`. The fallback arguments
