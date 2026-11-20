@@ -154,6 +154,9 @@ jobs:
           chmod 777 derived-fresh
           docker run --rm -v "$PWD":/work -v "$PWD/derived-fresh":/out abacus \
             python -m abacus_core.materialize --project-root /work --output-root /out/masters
+          # The container's uid owns the output with mode 700; it is the owner, so
+          # it can widen the mode for the runner's uid to read.
+          docker run --rm -v "$PWD/derived-fresh":/out --entrypoint sh abacus -c 'chmod -R a+rX /out'
           ls -lR derived-fresh
       - name: The regenerated CSVs must be byte-identical to the tracked ones
         run: |
