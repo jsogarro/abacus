@@ -11,7 +11,7 @@ from abacus_core.benchmarks.harness import BENCHMARK_FRAME_COLUMNS
 from abacus_core.benchmarks.tuning import (
     BRIDGE_CANDIDATES, SARIMA_ORDER_RULES, XGBOOST_CANDIDATES,
     fallback_ids_at_horizon, freeze_selection, sarima_fallback_frame, select_candidate,
-    validation_required_mask, verify_freeze,
+    test_required_mask, validation_required_mask, verify_freeze,
 )
 from abacus_core.tuning.benchmarks import SARIMA_ORDER_RULES as REGISTERED_SARIMA_RULES
 from abacus_core.tuning.registry import BRIDGE_PROFILES, XGBOOST_PROFILES
@@ -110,6 +110,44 @@ class ValidationRequiredMaskTests(unittest.TestCase):
         trim = timing.scoreable_validation_origins(folds, 1)
         with self.assertRaisesRegex(ValueError, "horizon"):
             validation_required_mask(folds, 3, trim)
+
+
+class TestPeriodRequiredMaskTests(unittest.TestCase):
+    def setUp(self):
+        self.h = 1
+        self.folds = _quarterly_folds(self.h, periods=300)
+        self.test_origins = {
+            (fold.fold_id, self.h, fold.month_ends[position]): fold.month_ends[position]
+            for fold in self.folds for position in fold.test_positions
+            if fold.month_ends[position] > pd.Timestamp("2009-12-31")
+        }
+        self.assertGreater(len(self.test_origins), 3)
+        origins = sorted(set(self.test_origins.values()))
+        self.unrealised = origins[-2:]
+        self.target = pd.DataFrame({
+            "origin": origins,
+            "target_value": [1.0] * (len(origins) - 2) + [np.nan, np.nan],
+        })
+
+    def test_every_realised_test_origin_is_required_with_its_own_fold(self):
+        required = test_required_mask(self.folds, self.h, self.target)
+        expected = {key for key, origin in self.test_origins.items() if origin not in self.unrealised}
+        self.assertEqual(required, expected)
+
+    def test_only_test_period_origins_appear(self):
+        required = test_required_mask(self.folds, self.h, self.target)
+        self.assertTrue(all(origin > pd.Timestamp("2009-12-31") for _, _, origin in required))
+
+    def test_unrealised_labels_are_excluded_by_default_and_kept_when_the_switch_is_off(self):
+        kept = test_required_mask(self.folds, self.h, self.target, exclude_unrealised=False)
+        self.assertEqual(set(self.test_origins), kept)
+        excluded = test_required_mask(self.folds, self.h, self.target)
+        self.assertEqual({origin for _, _, origin in set(self.test_origins) - excluded}, set(self.unrealised))
+
+    def test_an_origin_absent_from_the_target_frame_counts_as_unrealised(self):
+        short = self.target.iloc[:-5]
+        required = test_required_mask(self.folds, self.h, short)
+        self.assertTrue(all(origin in set(short["origin"]) for _, _, origin in required))
 
 
 class SarimaFallbackFrameTests(unittest.TestCase):

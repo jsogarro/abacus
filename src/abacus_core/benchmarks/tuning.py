@@ -47,7 +47,7 @@ __all__ = (
     "BridgeCandidate", "BRIDGE_CANDIDATES",
     "XGBoostCandidate", "XGBOOST_CANDIDATES",
     "SarimaCandidate", "SARIMA_ORDER_RULES",
-    "validation_required_mask",
+    "validation_required_mask", "test_required_mask", "EXCLUDE_UNREALISED_TEST_ORIGINS",
     "CandidateTraceRow", "SelectionResult", "fallback_ids_at_horizon", "sarima_fallback_frame",
     "select_candidate",
     "selection_trace_frame",
@@ -132,6 +132,40 @@ def validation_required_mask(
     return {
         (position_to_fold_id[position], horizon, origin)
         for position, origin in zip(trim.positions, trim.origins)
+    }
+
+
+#: Team decision (plan 5.3): a test origin whose h-ahead label is not yet realised cannot be
+#: scored by any model, so it is left out of the required set. Flip to ``False`` to count it
+#: missing for every model instead; this is the one switch.
+EXCLUDE_UNREALISED_TEST_ORIGINS = True
+
+
+def test_required_mask(
+    folds: Sequence[FoldWindow],
+    horizon: int,
+    target_frame: pd.DataFrame,
+    *,
+    exclude_unrealised: bool = EXCLUDE_UNREALISED_TEST_ORIGINS,
+    validation_through: pd.Timestamp = pd.Timestamp("2009-12-31"),
+) -> set[tuple[int, int, pd.Timestamp]]:
+    """The registered test-period ``(fold_id, h, origin)`` keys at ``horizon``.
+
+    A test origin is any fold test position after ``validation_through`` (the same boundary
+    ``split_validation_test`` uses). ``target_frame`` has ``origin`` and ``target_value``
+    columns (the horizon's CPI target frame); with ``exclude_unrealised`` an origin whose
+    label is missing, NaN or absent from it is dropped, because no model can score it.
+    """
+    realised: set[pd.Timestamp] = set()
+    if exclude_unrealised:
+        known = target_frame.loc[target_frame["target_value"].notna(), "origin"]
+        realised = set(pd.to_datetime(known))
+    boundary = pd.Timestamp(validation_through)
+    return {
+        (window.fold_id, horizon, window.month_ends[position])
+        for window in folds for position in window.test_positions
+        if window.month_ends[position] > boundary
+        and (not exclude_unrealised or window.month_ends[position] in realised)
     }
 
 
