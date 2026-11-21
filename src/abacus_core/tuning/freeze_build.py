@@ -45,6 +45,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 from typing import Final
 
 import pandas as pd
@@ -57,14 +58,17 @@ from .bundle import (
     scored_origins,
 )
 from .freeze import (
+    BENCHMARK_IDS,
     FALLBACK_RULE,
     BenchmarkFreeze,
     CellFreeze,
     ExpectedContext,
     FixedPolicy,
+    FreezeManifests,
     FreezeRecord,
     GraphProvenance,
     MaseReference,
+    OriginGeometry,
     OriginSet,
     PlanIdentity,
     SelectedConfig,
@@ -73,8 +77,8 @@ from .freeze import (
 )
 from ..experiment_contracts import ContractViolation
 from .candidate_ids import base_neural_id, profile_lambda
-from .protocol import Cell, SearchPlan
-from .protocol import VALIDATION_SEEDS
+from ..timing import VALIDATION_LABEL_BOUND
+from .protocol import HORIZONS, Cell, SearchPlan, VALIDATION_SEEDS
 from .registry import (
     FALLBACK_MIN_OBSERVATIONS,
     HEAD_PROFILES,
@@ -85,10 +89,18 @@ from .selection import Evaluation, select_min_mse
 
 __all__: tuple[str, ...] = (
     "FreezeBuildError",
+    "MASE_REFERENCE_ID",
+    "MASE_SCALE_RULE",
+    "MASE_SAMPLE_START",
+    "MASE_SAMPLE_END",
     "SELECTION_SEAL_FIELD",
+    "approved_mase_reference",
+    "assemble_expect",
+    "benchmark_status_from_harness",
     "build_freeze",
     "read_selection_receipt",
     "selection_seal",
+    "write_freeze_input",
     "write_selection_receipt",
 )
 
@@ -101,6 +113,12 @@ SELECTION_SEAL_FIELD: Final = "selection_digest"
 #: denominators themselves are the notebook's; only their definition is here.
 MASE_REFERENCE_ID: Final = "matched_random_walk_in_sample"
 MASE_SCALE_RULE: Final = "mean_absolute_naive_difference_seasonal_period_12"
+MASE_SAMPLE_START: Final = "2000-01"
+MASE_SAMPLE_END: Final = VALIDATION_LABEL_BOUND
+_SHA256: Final = re.compile(r"^[0-9a-f]{64}$")
+_MANIFEST_FIELDS: Final = (
+    "code_digest", "data_digest", "backend_digest", "stationarity_digest", "overlap_pairs_digest",
+)
 
 #: A freeze id that says "synthetic" is a test fixture, never a real selection.
 _SMOKE_MARKERS: Final = ("synthetic", "smoke", "test-only")
@@ -536,3 +554,129 @@ def build_freeze(
     if not check.ok:
         raise FreezeBuildError("check_freeze rejects the record: " + "; ".join(check.reasons))
     return record
+
+
+def _require_digest(value: str, *, label: str) -> str:
+    if not _SHA256.fullmatch(value):
+        raise FreezeBuildError(f"{label} must be a lowercase SHA-256 hex digest")
+    return value
+
+
+def approved_mase_reference(*, digest: str) -> MaseReference:
+    """The registered MASE identity (D-092) plus the operator's hash of the scale table.
+
+    The four identity fields are constants. The digest is the hash of the denominators
+    the operator actually scored on; this function does not invent one.
+    """
+    return MaseReference(
+        reference_id=MASE_REFERENCE_ID,
+        scale_rule=MASE_SCALE_RULE,
+        sample_start=MASE_SAMPLE_START,
+        sample_end=MASE_SAMPLE_END,
+        digest=_require_digest(digest, label="MASE digest"),
+    )
+
+
+def write_freeze_input(path: str | Path, payload: object) -> Path:
+    """Write one freeze-CLI input as canonical JSON. It does not build a freeze."""
+    target = Path(path)
+    target.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n",
+        encoding="utf-8",
+    )
+    return target
+
+
+def assemble_expect(
+    *,
+    manifests: Mapping[str, str] | None = None,
+    geometry: Mapping[str, OriginGeometry] | None = None,
+    masks: Mapping[str, str] | None = None,
+) -> dict[str, object]:
+    """Assemble ``--expect`` from digests that already exist. Missing ones are omitted, never invented.
+
+    A manifests block is all five fields or none: ``FreezeManifests`` cannot represent a
+    partial set, and filling the rest with placeholder hashes would make the freeze check
+    circular.
+    """
+    document: dict[str, object] = {}
+    if manifests is not None:
+        missing = [name for name in _MANIFEST_FIELDS if name not in manifests]
+        extra = sorted(set(manifests) - set(_MANIFEST_FIELDS))
+        if missing:
+            raise FreezeBuildError(
+                "expect manifests omit "
+                + ", ".join(missing)
+                + "; pass the five recorded digests or omit the block — do not invent the rest"
+            )
+        if extra:
+            raise FreezeBuildError(f"expect manifests carry unknown fields {extra}")
+        checked = {
+            name: _require_digest(manifests[name], label=f"expect manifest {name}")
+            for name in _MANIFEST_FIELDS
+        }
+        FreezeManifests.from_dict(checked, "expect.manifests")
+        document["manifests"] = checked
+    if geometry is not None:
+        document["geometry"] = {
+            cell_id: item.to_dict() if isinstance(item, OriginGeometry) else item
+            for cell_id, item in geometry.items()
+        }
+    if masks is not None:
+        document["masks"] = {
+            cell_id: _require_digest(digest, label=f"expect mask {cell_id}")
+            for cell_id, digest in masks.items()
+        }
+    if not document:
+        raise FreezeBuildError("an expectation with no manifests, geometry or masks is empty")
+    return document
+
+
+def benchmark_status_from_harness(
+    configs: Mapping[tuple[str, int], object],
+) -> tuple[dict[str, object], ...]:
+    """Reshape ``benchmarks/freeze.json`` rows into the freeze CLI's benchmark-status document.
+
+    A selected bridge row is recorded as ``not_evaluated``: ``BenchmarkFreeze`` refuses a
+    completed bridge selection. A missing ``(family, h)`` is ``not_evaluated``, not an
+    invented winner. ``results_digest`` for a selected row is the harness ``config_hash``.
+    """
+    rows: list[dict[str, object]] = []
+    for benchmark_id in BENCHMARK_IDS:
+        for horizon in HORIZONS:
+            config = configs.get((benchmark_id, horizon))
+            if benchmark_id == "bridge" or config is None:
+                if benchmark_id == "bridge":
+                    detail = (
+                        "the bridge benchmark has no adapter yet; a freeze must record it "
+                        "as not_evaluated rather than as a completed selection"
+                    )
+                else:
+                    detail = "the harness freeze has no winner for this (benchmark, horizon)"
+                rows.append(
+                    {
+                        "benchmark_id": benchmark_id,
+                        "horizon": horizon,
+                        "status": "not_evaluated",
+                        "candidate_id": None,
+                        "detail": detail,
+                        "results_digest": None,
+                    }
+                )
+                continue
+            candidate_id = str(getattr(config, "candidate_id"))
+            results_digest = _require_digest(
+                str(getattr(config, "config_hash")),
+                label=f"{benchmark_id} h={horizon} config_hash",
+            )
+            rows.append(
+                {
+                    "benchmark_id": benchmark_id,
+                    "horizon": horizon,
+                    "status": "selected",
+                    "candidate_id": candidate_id,
+                    "detail": "harness freeze.json winner",
+                    "results_digest": results_digest,
+                }
+            )
+    return tuple(BenchmarkFreeze.from_dict(row).to_dict() for row in rows)

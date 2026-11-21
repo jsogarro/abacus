@@ -4724,6 +4724,19 @@ Turns a recorded selection into the `FreezeRecord` PR-3.12's out-of-sample run n
 and refuses one it cannot stand behind (D-P2.1).
 
 - `class FreezeBuildError(ValueError)`: a selection that cannot honestly become a freeze.
+- `approved_mase_reference(*, digest) -> MaseReference`: the registered MASE identity
+  (D-092 constants) plus the operator's hash of the scale table. The digest is
+  supplied, never invented.
+- `assemble_expect(*, manifests=None, geometry=None, masks=None) -> dict`: the
+  `--expect` document from digests that already exist. A manifests block is all
+  five fields or none; a partial set is refused rather than padded with
+  placeholder hashes.
+- `benchmark_status_from_harness(configs) -> tuple[dict, ...]`: reshape
+  `benchmarks/freeze.json` rows into the freeze CLI list. A selected bridge row
+  is recorded as `not_evaluated`; a missing `(family, h)` is `not_evaluated`, not
+  an invented winner.
+- `write_freeze_input(path, payload) -> Path`: canonical JSON for one of those
+  three files. It does not build a freeze.
 - `write_selection_receipt(selection_path, started_at_utc) -> str` and
   `read_selection_receipt(selection_path) -> tuple[str, str]`: `run-validation` hashes the
   selection file's own bytes and writes `<path>.sha256`, one line `<sha256>  <utc>`.
@@ -4772,7 +4785,9 @@ imported inside their commands so `plan` keeps the lighter import surface.
 
 - `build_parser() -> argparse.ArgumentParser`: `plan`, `registry`,
   `check-freeze PATH [--expect FILE] [--require-real]`,
-  `run-validation --inputs PATH --device {cpu,cuda} --output PATH` and
+  `run-validation --inputs PATH --device {cpu,cuda} --output PATH`,
+  `write-freeze-inputs` (the three freeze-CLI input files; missing manifest
+  digests are omitted, never invented), and
   `freeze --inputs PATH --selection PATH --expect PATH --mase-reference PATH
   --benchmark-status PATH --out PATH --freeze-id ID [--allow-cpu-selection]`, and
   `check-freeze` gains `--inputs PATH`, which runs `verify_freeze_graphs` against a

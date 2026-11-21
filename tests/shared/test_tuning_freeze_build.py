@@ -39,6 +39,7 @@ from abacus_core.tuning.freeze import (
     require_frozen,
     write_freeze,
 )
+from abacus_core.tuning import freeze_build
 from abacus_core.tuning.freeze_build import (
     SELECTION_SEAL_FIELD,
     FreezeBuildError,
@@ -864,6 +865,71 @@ class FreezeBuildTest(unittest.TestCase):
         self.assertIsNone(rows["I-N1"]["loss"])
         self.assertFalse(rows["I-N1"]["complete"])
         self.assertFalse(rows["I-N1"]["eligible"])
+
+
+class FreezeInputWriterTests(unittest.TestCase):
+    """G2-2 ref 43: writers for the freeze CLI's three inputs. Fixture assembly only."""
+
+    DIGEST: Final[str] = "a" * 64
+
+    def test_approved_mase_reference_uses_the_registered_constants(self) -> None:
+        record = freeze_build.approved_mase_reference(digest=self.DIGEST)
+        self.assertEqual(record.reference_id, freeze_build.MASE_REFERENCE_ID)
+        self.assertEqual(record.scale_rule, freeze_build.MASE_SCALE_RULE)
+        self.assertEqual(record.sample_start, "2000-01")
+        self.assertEqual(record.sample_end, "2009-12")
+        self.assertEqual(record.digest, self.DIGEST)
+        with self.assertRaisesRegex(freeze_build.FreezeBuildError, "SHA-256"):
+            freeze_build.approved_mase_reference(digest="not-a-digest")
+
+    def test_assemble_expect_refuses_a_partial_manifests_block(self) -> None:
+        with self.assertRaisesRegex(freeze_build.FreezeBuildError, "omit data_digest"):
+            freeze_build.assemble_expect(manifests={"code_digest": self.DIGEST})
+        complete = {
+            "code_digest": "1" * 64,
+            "data_digest": "2" * 64,
+            "backend_digest": "3" * 64,
+            "stationarity_digest": "4" * 64,
+            "overlap_pairs_digest": "5" * 64,
+        }
+        document = freeze_build.assemble_expect(manifests=complete)
+        self.assertEqual(document["manifests"], complete)
+
+    def test_benchmark_status_records_a_selected_bridge_as_not_evaluated(self) -> None:
+        from abacus_core.benchmarks.tuning import FrozenConfig
+
+        configs = {
+            ("bridge", 6): FrozenConfig(
+                family="bridge", h=6, candidate_id="B1", config_hash=self.DIGEST, pooled_mse=0.1,
+            ),
+            ("sarima", 6): FrozenConfig(
+                family="sarima", h=6, candidate_id="S4", config_hash="b" * 64, pooled_mse=0.2,
+            ),
+        }
+        rows = { (row["benchmark_id"], row["horizon"]): row for row in freeze_build.benchmark_status_from_harness(configs) }
+        bridge = rows[("bridge", 6)]
+        self.assertEqual(bridge["status"], "not_evaluated")
+        self.assertIsNone(bridge["candidate_id"])
+        self.assertIsNone(bridge["results_digest"])
+        sarima = rows[("sarima", 6)]
+        self.assertEqual(sarima["status"], "selected")
+        self.assertEqual(sarima["candidate_id"], "S4")
+        self.assertEqual(sarima["results_digest"], "b" * 64)
+        missing = rows[("xgboost", 1)]
+        self.assertEqual(missing["status"], "not_evaluated")
+
+    def test_write_freeze_inputs_cli_writes_the_mase_file(self) -> None:
+        with tempfile.TemporaryDirectory() as raw:
+            out = Path(raw) / "mase.json"
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                code = cli.main(
+                    ["write-freeze-inputs", "--mase-out", str(out), "--mase-digest", self.DIGEST]
+                )
+            self.assertEqual(code, 0, buffer.getvalue())
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            self.assertEqual(payload["digest"], self.DIGEST)
+            self.assertEqual(payload["reference_id"], freeze_build.MASE_REFERENCE_ID)
 
 
 if __name__ == "__main__":

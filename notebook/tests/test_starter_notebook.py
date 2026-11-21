@@ -56,6 +56,9 @@ READ_ONLY_CORE = (
     "abacus_core.tuning.benchmarks",   # the 5.1.1 cell calls sarima_adapter, the C.5 policy
     "abacus_core.tuning.bundle", "abacus_core.tuning.graph", "abacus_core.tuning.protocol",
     "abacus_core.tuning.providers", "abacus_core.tuning.registry",
+    # G2-2 ref 43: freeze-CLI input writers. They write JSON the caller names and
+    # freeze nothing; they cannot materialize.
+    "abacus_core.tuning.freeze_build",
 )
 CORE_SOURCE = ROOT / "src"
 

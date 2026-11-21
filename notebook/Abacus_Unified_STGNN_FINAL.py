@@ -6969,6 +6969,54 @@ if T6A_ROOT is not None:
     print("6a.2.4: benchmark panels, A-14 tables, paired-loss panels and the selection trace written under", T6A_ROOT)
 
 
+# In[ ]:
+
+
+# 6a.EXE-freeze-inputs (G2-2 ref 43): write the three files `tuning freeze` already reads.
+# Off by default. Set ABACUS_6A_WRITE_FREEZE_INPUTS=1 with ABACUS_6A_ROOT and ABACUS_6A_MASE_DIGEST.
+# Manifests are omitted unless all five recorded digests are supplied as env vars; missing ones are
+# not invented. A selected bridge row is written as not_evaluated. This cell does not freeze.
+import os
+from pathlib import Path
+
+from abacus_core.model.artefacts import read_benchmark_freeze
+from abacus_core.tuning.freeze_build import (
+    approved_mase_reference,
+    assemble_expect,
+    benchmark_status_from_harness,
+    write_freeze_input,
+)
+
+if os.environ.get("ABACUS_6A_WRITE_FREEZE_INPUTS") != "1":
+    print("6a freeze-inputs: skipped; set ABACUS_6A_WRITE_FREEZE_INPUTS=1 to write the freeze CLI files")
+else:
+    t6a_root = Path(os.environ["ABACUS_6A_ROOT"])
+    t6a_inputs = t6a_root / "freeze-inputs"
+    t6a_inputs.mkdir(parents=True, exist_ok=True)
+    write_freeze_input(
+        t6a_inputs / "mase-reference.json",
+        approved_mase_reference(digest=os.environ["ABACUS_6A_MASE_DIGEST"]).to_dict(),
+    )
+    t6a_manifest_env = {
+        "code_digest": os.environ.get("ABACUS_6A_CODE_DIGEST"),
+        "data_digest": os.environ.get("ABACUS_6A_DATA_DIGEST"),
+        "backend_digest": os.environ.get("ABACUS_6A_BACKEND_DIGEST"),
+        "stationarity_digest": os.environ.get("ABACUS_6A_STATIONARITY_DIGEST"),
+        "overlap_pairs_digest": os.environ.get("ABACUS_6A_OVERLAP_PAIRS_DIGEST"),
+    }
+    t6a_manifests = {key: value for key, value in t6a_manifest_env.items() if value}
+    if t6a_manifests:
+        write_freeze_input(
+            t6a_inputs / "expect.json",
+            assemble_expect(manifests=t6a_manifests),
+        )
+    write_freeze_input(
+        t6a_inputs / "benchmark-status.json",
+        list(benchmark_status_from_harness(read_benchmark_freeze(t6a_root).configs)),
+    )
+    print("6a freeze-inputs: wrote", t6a_inputs)
+
+
 # ## Phase 6b — Task 6b.2.1 — Forecast-comparison significance battery
 # 
 # This section runs the A-15 pairwise significance battery: Giacomini-White as the primary test against each mandatory benchmark, with Clark-West and Diebold-Mariano (HLN) only where the registered dispatch allows them. Only h=6 can gate; h=1 and h=3 are inferential and h=12 is descriptive, so its p-values are diagnostic only and never a significance claim.
