@@ -3821,8 +3821,11 @@ comparison only. Diebold-Mariano with the Harvey-Leybourne-Newbold correction
 established: the full-pool XGBoost comparison, and UC-SV if supplied. All three
 use squared error. Alpha is 0.10. h=6 is the sole gating horizon; h=1 and h=3
 are inferential but never gate; h=12 is descriptive. Nothing here fits,
-forecasts, tunes, reads or writes a file, or draws a random number: the module
-is a pure function of the frames it is given.
+forecasts, tunes, or reads or writes a file. Compare is a pure function of the
+frames it is given. Giacomini-White's p-value is a deterministic Kiefer-Vogelsang
+(fixed-b) Monte Carlo of the scalar Wald under the production HAC kernel and
+Gaussian white noise, keyed by `(T, L, overlap)` — not a caller RNG and not
+D-024's Granger tables.
 
 ### Public API
 
@@ -3857,8 +3860,11 @@ is a pure function of the frames it is given.
   and DM+HLN are `supplementary` and never substitute for GW.
 - `StatisticName = Literal["giacomini_white", "clark_west",
   "diebold_mariano_hln"]`: the three registered statistics.
-- `ReferenceDistribution = Literal["normal_two_sided", "normal_upper_tail",
-  "student_t_two_sided"]`: the reference each statistic is read against. The
+- `FIXED_B_DRAWS = 200_000`, `FIXED_B_CHUNK = 10_000`, `FIXED_B_SEED_BASE =
+  20261120`: the textbook Kiefer-Vogelsang Monte Carlo for GW. Draw count and
+  chunk match D-024; the seed base is distinct so the tables are not Granger's.
+- `ReferenceDistribution = Literal["fixed_b_two_sided", "normal_two_sided",
+  "normal_upper_tail", "student_t_two_sided"]`: GW uses `fixed_b_two_sided`; the
   upper tail is CW's alone; DM+HLN's Student t has T-1 degrees of freedom.
 - `EstimabilityStatus = Literal["estimable", "not_estimable"]`:
   `not_estimable` means the sample cannot support the statistic at all, never
@@ -3880,10 +3886,12 @@ is a pure function of the frames it is given.
 - `TestStatistic`: one pairwise test at one horizon, with its own paired-sample
   metadata (`n_obs`, `n_eff`, `hac_lags`, `long_run_variance`), its reference
   and degrees of freedom, its signed statistic, p-value, verdict and reason.
-  The p-value is a first-generation asymptotic approximation under the test's
-  own assumptions, not exact under arbitrary serial dependence, refit-induced
-  parameter uncertainty, structural breaks or model selection, and it is not
-  adjusted for the six mandatory comparisons. `mean_differential` is the
+  GW's p-value is the textbook Kiefer-Vogelsang (fixed-b) Monte Carlo of the
+  scalar Wald under the same HAC kernel as Omega, not a two-sided normal tail.
+  It is not exact under
+  arbitrary serial dependence, refit-induced parameter uncertainty, structural
+  breaks or model selection, and it is not adjusted for the six mandatory
+  comparisons. `mean_differential` is the
   test's own differential (the squared-loss difference for GW and DM+HLN, CW's
   adjusted difference for CW); `mean_squared_loss_difference` is always
   `mean(e_A**2 - e_B**2)`, where a negative value favours the model. A
@@ -3985,16 +3993,19 @@ is a pure function of the frames it is given.
   MSPE-specific and is never applied to GW or DM. GW tests mean squared loss,
   not the median-of-folds MASE functional; the two estimands can disagree in
   sign, and MASE stays a separate gate requirement with its own denominator.
-- The HAC variance is a Bartlett/Newey-West scalar with
-  `L = max(h-1, floor(4*(T/100)^(2/9)))`, fixed in advance. A lag of `j` means
-  `j` calendar months, not `j` surviving rows; every autocovariance keeps the
-  `1/T` denominator over the observed count; a gap removes pairs rather than
-  shifting them together. The observed-pair sum is implemented by placing
-  centred residuals on the dense monthly grid with unobserved slots zero, an
-  algebraic rearrangement, not imputation. Leading and trailing trimming is
-  fine while the retained months are consecutive. A Bartlett truncation can
-  understate serial dependence rather than safely overstate it, so a
-  non-rejection is not evidence of no difference.
+- The HAC variance is a Newey-West scalar with
+  `L = max(h-1, floor(4*(T/100)^(2/9)))`, fixed in advance. Lags `1 .. h-1`
+  enter at weight 1 (the known MA overlap of h-step losses); lags beyond that,
+  up to `L`, keep the Bartlett taper `1 - j/(L+1)`. When `L = h-1` the kernel
+  is fully truncated. A lag of `j` means `j` calendar months, not `j`
+  surviving rows; every autocovariance keeps the `1/T` denominator over the
+  observed count; a gap removes pairs rather than shifting them together. The
+  observed-pair sum is implemented by placing centred residuals on the dense
+  monthly grid with unobserved slots zero, an algebraic rearrangement, not
+  imputation. Leading and trailing trimming is fine while the retained months
+  are consecutive. A negative sample autocovariance at full weight can make
+  Omega non-positive; that is refused, never floored. A non-rejection is not
+  evidence of no difference.
 - HLN assumes an evenly spaced h-step sample: a pair with an internal missing
   month reports `not_estimable` with reason `irregular_hln_sample` rather than
   compressing time.
@@ -4031,9 +4042,9 @@ is a pure function of the frames it is given.
 
 ### Tests
 
-`tests/shared/test_inference.py` (102 cases) pins the numeric core and the
+`tests/shared/test_inference.py` (104 cases) pins the numeric core and the
 public contract: the Bartlett LRV against exact rationals and an independent
-pair-sum loop, the registered bandwidth and its floor, the calendar-pair rule
+pair-sum loop, the untapered overlap weights versus Bartlett, the registered bandwidth and its floor, the calendar-pair rule
 and misaligned positions, GW/DM+HLN/CW against their definitions and their
 tail behaviour, the degenerate samples they refuse, numerical edge cases, the
 per-pair invariance that one badly covered model cannot change another pair,

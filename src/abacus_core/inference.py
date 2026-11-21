@@ -16,13 +16,14 @@ THE THREE TESTS AND THEIR ROLES
       It regresses the loss differential on a constant, so it tests equality of
       the unconditional mean squared loss of two forecasting procedures whose
       parameters are re-estimated over a rolling window. The constant-instrument
-      Wald statistic has a chi-square(1) reference; its signed square root is the
-      equivalent two-sided normal presentation, and that signed z is what this
-      module reports -- never an unsigned Wald statistic with a guessed
-      direction. The fixed rolling window preserves parameter-estimation
-      uncertainty asymptotically; it does not make that error vanish, and
-      constant-only instruments test unconditional mean loss, not state-dependent
-      superiority.
+      Wald is reported as its signed square root z; the p-value is the textbook
+      Kiefer-Vogelsang (fixed-b) Monte Carlo of that scalar Wald under the same
+      HAC kernel as Omega, Gaussian white noise, not a two-sided normal tail.
+      Never an unsigned Wald
+      with a guessed direction. The fixed rolling window preserves
+      parameter-estimation uncertainty asymptotically; it does not make that
+      error vanish, and constant-only instruments test unconditional mean loss,
+      not state-dependent superiority.
     * Clark-West (CW) is supplementary and registered for the AR/SARIMA
       comparison only (PR-16.1/16.2). It adds the forecast-difference adjustment
       that makes the MSPE comparison usable when the benchmark is a restricted
@@ -56,8 +57,10 @@ WHY SQUARED LOSS
     a separate gate requirement with its own denominator.
 
 THE CALENDAR-GAP RULE
-    The HAC variance is a Bartlett/Newey-West scalar long-run variance in which a
-    lag of ``j`` means ``j`` calendar months, not ``j`` surviving rows. Every
+    The HAC variance is a Newey-West scalar long-run variance in which a
+    lag of ``j`` means ``j`` calendar months, not ``j`` surviving rows. Lags
+    ``1 .. h-1`` enter at weight 1 (the known MA overlap of h-step losses);
+    lags beyond that, up to ``L``, keep the Bartlett taper. Every
     autocovariance keeps the ``1/T`` denominator over the pair's observed count
     (never ``1/(T-j)`` and never the grid length), and the covariance sum runs
     over observed month pairs only. That observed-pair sum is implemented by
@@ -80,9 +83,13 @@ STATUS
     unadjusted for multiplicity (PR-16.7 puts Holm and the model confidence set
     in V5) and must be read as such.
 
-    Nothing here fits, forecasts, reads or writes files, or draws random numbers:
-    the module is a pure function of the frames it is given. It reports what the
-    supplied sample supports and refuses, with a named reason, what it does not.
+    Nothing here fits, forecasts, reads or writes files. Compare is a pure
+    function of the frames it is given. The one exception is Giacomini-White's
+    p-value: a deterministic Kiefer-Vogelsang (fixed-b) Monte Carlo of the
+    scalar Wald under the same HAC kernel as Omega, Gaussian white noise,
+    keyed by ``(T, L, overlap)`` and a pinned seed -- not a caller RNG and not
+    D-024's six-restriction Granger tables. It reports what the supplied sample
+    supports and refuses, with a named reason, what it does not.
 """
 from __future__ import annotations
 
@@ -104,6 +111,7 @@ from .evaluation import MaseResult, mase_score, n_eff
 __all__ = (
     "ALPHA", "SUPPORTED_HORIZONS", "GATING_HORIZON", "INFERENTIAL_HORIZONS",
     "DESCRIPTIVE_HORIZONS", "FRAME_COLUMNS", "OPTIONAL_FRAME_COLUMNS", "DISPATCH",
+    "FIXED_B_DRAWS", "FIXED_B_CHUNK", "FIXED_B_SEED_BASE",
     "LossLabel", "InferenceRole", "StatisticName", "ReferenceDistribution",
     "EstimabilityStatus", "Verdict", "GateStatus", "Period",
     "mandatory_benchmarks", "TestStatistic", "PairReport", "BatteryReport",
@@ -117,7 +125,9 @@ __all__ = (
 LossLabel = Literal["squared_error"]
 InferenceRole = Literal["primary", "supplementary"]
 StatisticName = Literal["giacomini_white", "clark_west", "diebold_mariano_hln"]
-ReferenceDistribution = Literal["normal_two_sided", "normal_upper_tail", "student_t_two_sided"]
+ReferenceDistribution = Literal[
+    "fixed_b_two_sided", "normal_two_sided", "normal_upper_tail", "student_t_two_sided",
+]
 EstimabilityStatus = Literal["estimable", "not_estimable"]
 Verdict = Literal["win", "loss", "inconclusive", "not_estimable", "descriptive"]
 GateStatus = Literal["pass", "fail", "not_established"]
@@ -170,10 +180,17 @@ _PANEL_MASE_REFERENCE_COLUMNS: Final[tuple[str, ...]] = ("fold_id", "h", "scale"
 _PANEL_PERIODS: Final[tuple[str, ...]] = ("smoke", "validation", "test")
 
 _REFERENCES: Final[Mapping[StatisticName, ReferenceDistribution]] = {
-    "giacomini_white": "normal_two_sided",
+    "giacomini_white": "fixed_b_two_sided",
     "clark_west": "normal_upper_tail",
     "diebold_mariano_hln": "student_t_two_sided",
 }
+
+#: Textbook Kiefer-Vogelsang Monte Carlo of the scalar Wald under the production HAC (P = 1).
+#: Draw count and chunk match D-024's Granger tables; the seed base is distinct
+#: so these draws are not D-024's six-restriction quantiles.
+FIXED_B_DRAWS: Final[int] = 200_000
+FIXED_B_CHUNK: Final[int] = 10_000
+FIXED_B_SEED_BASE: Final[int] = 20261120
 
 #: Fixed in advance: the two finite targets must agree to this absolute tolerance
 #: (``rtol=0``) at every shared key. Contradictory targets are never averaged.
@@ -260,10 +277,11 @@ def _not_estimable(reason: str) -> _Estimate:
 class TestStatistic:
     """One pairwise test at one horizon, with its own paired sample metadata.
 
-    The p-value is a first-generation asymptotic approximation under the test's
-    own assumptions: correct specification of the loss differential's long-run
-    variance, the paper's dependence and moment conditions, and (for GW) a fixed
-    finite estimation window. It is not exact under arbitrary serial dependence,
+    The p-value is a first-generation approximation under the test's own
+    assumptions: for GW, the textbook Kiefer-Vogelsang (fixed-b) Monte Carlo of
+    the scalar Wald under the production HAC kernel and Gaussian white noise; for DM+HLN, Student-t
+    with T-1 df after the HLN factor; for CW, a one-sided normal. It is not
+    exact under arbitrary serial dependence,
     refit-induced parameter uncertainty, structural breaks or model selection,
     and it is not adjusted for the multiplicity of six mandatory comparisons.
     ``status="not_estimable"`` means the sample cannot support the statistic at
@@ -435,23 +453,45 @@ def mandatory_benchmarks() -> tuple[str, ...]:
 # --------------------------------------------------------------------------- #
 
 
+def _lag_weight(lag: int, *, lags: int, overlap_lags: int) -> float:
+    """HAC weight for lag ``j``: 1 on the h-step overlap, Bartlett beyond it.
+
+    Lags ``1 .. overlap_lags`` (``h-1`` on the production path) are the known
+    MA structure of overlapping h-step losses and enter at weight 1. Lags
+    beyond that, up to ``lags``, keep the Bartlett taper ``1 - j/(L+1)``.
+    When ``L = h-1`` every included lag is untapered.
+    """
+    if lag < 1:
+        raise ValueError(f"_lag_weight requires lag >= 1; got {lag}")
+    if lag <= overlap_lags:
+        return 1.0
+    return 1.0 - lag / (lags + 1.0)
+
+
 def _bartlett_lrv(
-    values: NDArray[np.float64], lags: int, *, calendar_positions: NDArray[np.int64] | None = None,
+    values: NDArray[np.float64],
+    lags: int,
+    *,
+    calendar_positions: NDArray[np.int64] | None = None,
+    overlap_lags: int = 0,
 ) -> float:
-    """Bartlett/Newey-West scalar long-run variance of ``values`` with ``lags`` months.
+    """Scalar long-run variance of ``values`` with ``lags`` months.
 
     ``gamma_j = (1/T) * sum_s grid[s] * grid[s-j]`` for ``j = 0..lags``, where
     ``grid`` holds the mean-centred values on the dense monthly grid from the
     smallest to the largest ``calendar_positions`` (``0..T-1`` when none are
     given) and ``0.0`` in unobserved slots. The denominator is always the
-    observed count ``T``: never the grid length and never ``T-j``. The estimator
-    is ``gamma_0 + 2 * sum_{j>=1} (1 - j/(lags+1)) * gamma_j``.
+    observed count ``T``: never the grid length and never ``T-j``. Weights are
+    1 on lags ``1 .. overlap_lags`` and Bartlett ``1 - j/(L+1)`` after that.
+    ``overlap_lags=0`` recovers the fully tapered Bartlett estimator used by the
+    finite-reference tests.
 
     The dense-grid placement is an algebraic rearrangement of the observed-pair
     sum, not imputation: unobserved slots contribute no product, no observation
     and no weight. The returned ``Omega`` is unscaled and undecided -- whether it
-    is usable is the caller's estimability decision, and a Bartlett truncation
-    can understate serial dependence rather than safely overstate it.
+    is usable is the caller's estimability decision. A negative sample
+    autocovariance at full weight can make Omega non-positive; that is refused
+    upstream rather than being floored.
     """
     n_obs = int(values.size)
     if n_obs == 0:
@@ -475,10 +515,12 @@ def _bartlett_lrv(
     grid = np.zeros(int(positions[-1]) - first + 1, dtype=np.float64)
     grid[positions - first] = centred
 
+    if overlap_lags < 0:
+        raise ValueError(f"_bartlett_lrv requires overlap_lags >= 0; got {overlap_lags}")
     omega = float(np.dot(grid, grid)) / n_obs
     for lag in range(1, lags + 1):
         autocovariance = float(np.dot(grid[lag:], grid[:-lag])) / n_obs
-        omega += 2.0 * (1.0 - lag / (lags + 1)) * autocovariance
+        omega += 2.0 * _lag_weight(lag, lags=lags, overlap_lags=overlap_lags) * autocovariance
     return omega
 
 
@@ -500,7 +542,7 @@ def _bandwidth(n_obs: int, horizon: int) -> int:
 def _hac(
     values: NDArray[np.float64], *, horizon: int, calendar_positions: NDArray[np.int64] | None,
 ) -> _Lrv | _Refusal:
-    """The shared estimability gate plus the Bartlett LRV of ``values``.
+    """The shared estimability gate plus the production HAC LRV of ``values``.
 
     Refuses, in order: fewer than three observations; ``T <= L+1``; a calendar
     span shorter than ``L+1`` months; a long-run variance that is non-finite or
@@ -524,7 +566,9 @@ def _hac(
     if span < lags + 1:
         return _Refusal("insufficient_calendar_span")
 
-    omega = _bartlett_lrv(values, lags, calendar_positions=positions)
+    omega = _bartlett_lrv(
+        values, lags, calendar_positions=positions, overlap_lags=max(horizon - 1, 0),
+    )
     if not math.isfinite(omega) or omega <= 0.0:
         return _Refusal("nonpositive_long_run_variance")
     mean_square = float(np.mean(values * values))
@@ -540,17 +584,63 @@ def _standardised(
     return float(values.mean()) / math.sqrt(lrv.long_run_variance / float(values.size))
 
 
+@lru_cache(maxsize=None)
+def _fixed_b_wald_draws(n_obs: int, lags: int, overlap_lags: int) -> tuple[float, ...]:
+    """Sorted scalar Wald draws under Gaussian white noise (P = 1).
+
+    Same meat construction as the notebook's ``fixedb_reference`` (D-024), with
+    one restriction instead of six, and the production HAC weights: 1 on lags
+    ``1 .. overlap_lags``, Bartlett after that. ``Omega = meat / T``,
+    ``W = T * mean^2 / Omega``. The seed is
+    ``FIXED_B_SEED_BASE + 1_000_000*overlap + 1000*L + T`` so a given
+    ``(T, L, overlap)`` is deterministic and is not D-024's Granger table.
+    """
+    if n_obs < 1:
+        raise ValueError(f"_fixed_b_wald_draws requires n_obs >= 1; got {n_obs}")
+    if lags < 0:
+        raise ValueError(f"_fixed_b_wald_draws requires lags >= 0; got {lags}")
+    if overlap_lags < 0:
+        raise ValueError(f"_fixed_b_wald_draws requires overlap_lags >= 0; got {overlap_lags}")
+    rng = np.random.default_rng(FIXED_B_SEED_BASE + 1_000_000 * overlap_lags + 1000 * lags + n_obs)
+    chunks: list[NDArray[np.float64]] = []
+    n_chunks = FIXED_B_DRAWS // FIXED_B_CHUNK
+    for _ in range(n_chunks):
+        draws = rng.standard_normal((FIXED_B_CHUNK, n_obs))
+        centered = draws - draws.mean(axis=1, keepdims=True)
+        meat = np.einsum("rt,rt->r", centered, centered)
+        for lag in range(1, lags + 1):
+            gamma = np.einsum("rt,rt->r", centered[:, lag:], centered[:, :-lag])
+            meat = meat + 2.0 * _lag_weight(lag, lags=lags, overlap_lags=overlap_lags) * gamma
+        omega = meat / float(n_obs)
+        z = np.sqrt(n_obs) * draws.mean(axis=1)
+        chunks.append((z * z) / omega)
+    return tuple(np.sort(np.concatenate(chunks)).tolist())
+
+
+def _fixed_b_pvalue(z: float, *, n_obs: int, lags: int, overlap_lags: int) -> float:
+    """Two-sided fixed-b p-value of signed z via its Wald ``z^2``.
+
+    ``(#{W* >= z^2} + 1) / (N + 1)``, the same conservative count D-024 uses.
+    """
+    reference = np.asarray(_fixed_b_wald_draws(n_obs, lags, overlap_lags), dtype=np.float64)
+    wald = float(z) * float(z)
+    n_ge = int(reference.size) - int(np.searchsorted(reference, wald, side="left"))
+    return (n_ge + 1) / (int(reference.size) + 1)
+
+
 def _giacomini_white(
     differential: NDArray[np.float64], *, horizon: int, calendar_positions: NDArray[np.int64] | None = None,
 ) -> _Estimate:
-    """GW on the squared-loss differential: two-sided normal, no HLN factor.
+    """GW on the squared-loss differential: two-sided fixed-b, no HLN factor.
 
-    ``z = mean(d) / sqrt(Omega_d/T)`` and ``p = 2 * sf(|z|)``. ``T`` is the paired
-    observation count and ``Omega_d`` the calendar-aware Bartlett LRV. The
-    constant-instrument test speaks to unconditional mean loss under the
-    procedure's own dependence and moment conditions; it is not a conditional or
-    state-dependent comparison, and a small p does not make the point estimate
-    large.
+    ``z = mean(d) / sqrt(Omega_d/T)``. ``Omega_d`` uses weight 1 on lags
+    ``1 .. h-1`` and Bartlett beyond that. The p-value is the Kiefer-Vogelsang
+    Monte Carlo of that same-kernel scalar Wald under Gaussian white noise, not
+    ``2 * sf(|z|)``. DM+HLN and CW keep their own tail references but share this
+    HAC. ``T`` is the paired observation count. The constant-instrument test speaks to unconditional mean
+    loss under the procedure's own dependence and moment conditions; it is not
+    a conditional or state-dependent comparison, and a small p does not make
+    the point estimate large.
     """
     lrv = _hac(differential, horizon=horizon, calendar_positions=calendar_positions)
     if isinstance(lrv, _Refusal):
@@ -561,7 +651,9 @@ def _giacomini_white(
         status="estimable",
         reason=None,
         signed_statistic=z,
-        p_value=2.0 * float(stats.norm.sf(abs(z))),
+        p_value=_fixed_b_pvalue(
+            z, n_obs=int(differential.size), lags=lrv.lags, overlap_lags=max(horizon - 1, 0),
+        ),
         degrees_of_freedom=None,
         mean_differential=mean_differential,
         mean_squared_loss_difference=mean_differential,
@@ -815,10 +907,12 @@ def gating_verdict(report: BatteryReport) -> GatingVerdict:
 
     Refuses a horizon other than 6, a validation-period report, a duplicate or
     missing mandatory benchmark, a report whose mandatory panel disagrees with
-    the registry, an alpha other than 0.10, a mandatory pair whose sample id
-    disagrees with the others (different row sets are not one comparison), and a
-    pair missing its GW record. A synthetic report may exercise the rule but
-    carries the explicit "not an empirical result" qualification.
+    the registry, an alpha other than 0.10, a pair whose sample id is not a
+    SHA-256 of its own paired keys, and a pair missing its GW record. Mandatory
+    pairs are *not* required to share one sample id: PR-14.3/D-094 intersect
+    each pair separately, so unequal benchmark coverage is the designed case.
+    A synthetic report may exercise the rule but carries the explicit "not an
+    empirical result" qualification.
     """
     if not isinstance(report, BatteryReport):
         raise ValueError("gating_verdict requires a BatteryReport")

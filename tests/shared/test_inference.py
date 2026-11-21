@@ -78,19 +78,31 @@ def _pair_sums(
     return sums
 
 
-def _lrv_from_sums(sums: Sequence[float], lags: int, n_obs: int) -> float:
-    """``gamma_0 + 2*sum_{j>=1}(1 - j/(lags+1))*gamma_j`` with every gamma over ``T``."""
+def _lrv_from_sums(
+    sums: Sequence[float], lags: int, n_obs: int, *, overlap_lags: int = 0,
+) -> float:
+    """``gamma_0 + 2*sum_j w_j gamma_j`` with every gamma over ``T``.
+
+    ``w_j = 1`` on lags ``1 .. overlap_lags``, Bartlett ``1 - j/(L+1)`` after.
+    """
     omega = sums[0] / n_obs
     for lag in range(1, lags + 1):
-        omega += 2.0 * (1.0 - lag / (lags + 1)) * (sums[lag] / n_obs)
+        weight = 1.0 if lag <= overlap_lags else (1.0 - lag / (lags + 1))
+        omega += 2.0 * weight * (sums[lag] / n_obs)
     return omega
 
 
 def _reference_lrv(
-    values: NDArray[np.float64], lags: int, positions: Sequence[int] | None = None,
+    values: NDArray[np.float64],
+    lags: int,
+    positions: Sequence[int] | None = None,
+    *,
+    overlap_lags: int = 0,
 ) -> float:
-    """The definitional Bartlett LRV: 1/T autocovariances over calendar-distance pairs."""
-    return _lrv_from_sums(_pair_sums(values, lags, positions), lags, int(values.size))
+    """The definitional HAC LRV: 1/T autocovariances over calendar-distance pairs."""
+    return _lrv_from_sums(
+        _pair_sums(values, lags, positions), lags, int(values.size), overlap_lags=overlap_lags,
+    )
 
 
 def _reference_z(
@@ -98,7 +110,7 @@ def _reference_z(
 ) -> float:
     """``mean(values) / sqrt(Omega/T)`` with the reference LRV and bandwidth."""
     lags = _reference_bandwidth(int(values.size), horizon)
-    omega = _reference_lrv(values, lags, positions)
+    omega = _reference_lrv(values, lags, positions, overlap_lags=max(horizon - 1, 0))
     return float(values.mean()) / math.sqrt(omega / float(values.size))
 
 
@@ -438,6 +450,22 @@ class BartlettLrvTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "lags >= 0"):
             inference._bartlett_lrv(np.asarray(self.VALUES, dtype=np.float64), -1)
 
+    # Kills the mutant that Bartlett-tapers the known MA(h-1) lags: at L = h-1 = 2
+    # those lags enter at weight 1, so Omega is 35/12 + 2*(-37/24) = -1/6, not 31/36.
+    def test_overlap_lags_enter_at_weight_one(self):
+        values = np.asarray(self.VALUES, dtype=np.float64)
+        bartlett = inference._bartlett_lrv(values, 2)
+        overlap = inference._bartlett_lrv(values, 2, overlap_lags=2)
+        self.assertTrue(math.isclose(bartlett, 31 / 36, rel_tol=_REL_TOL))
+        self.assertTrue(math.isclose(overlap, -1 / 6, rel_tol=_REL_TOL))
+        self.assertTrue(math.isclose(inference._lag_weight(1, lags=2, overlap_lags=2), 1.0, rel_tol=_REL_TOL))
+        self.assertTrue(math.isclose(inference._lag_weight(2, lags=2, overlap_lags=2), 1.0, rel_tol=_REL_TOL))
+        self.assertTrue(math.isclose(inference._lag_weight(1, lags=5, overlap_lags=2), 1.0, rel_tol=_REL_TOL))
+        self.assertTrue(
+            math.isclose(inference._lag_weight(3, lags=5, overlap_lags=2), 1.0 - 3 / 6, rel_tol=_REL_TOL)
+        )
+        self.assertFalse(math.isclose(bartlett, overlap, rel_tol=1e-6))
+
 
 class BandwidthTests(unittest.TestCase):
     """PR-16.4: a deterministic growing rule with an uncapped ``h-1`` floor."""
@@ -556,7 +584,7 @@ class CalendarGapTests(unittest.TestCase):
 
 
 class GiacominiWhiteTests(unittest.TestCase):
-    """PR-14.3: the primary test -- two-sided normal, no HLN factor, own sample."""
+    """PR-14.3: the primary test -- two-sided fixed-b, no HLN factor, own sample."""
 
     DIFFERENTIAL: Final[tuple[float, ...]] = tuple(
         -0.4 + 0.8 * math.sin(index / 2.0) + 0.3 * math.cos(index / 7.0) for index in range(40)
@@ -575,20 +603,20 @@ class GiacominiWhiteTests(unittest.TestCase):
         self.assertTrue(
             math.isclose(
                 record.long_run_variance,
-                _reference_lrv(values, _reference_bandwidth(values.size, 3)),
+                _reference_lrv(
+                    values, _reference_bandwidth(values.size, 3), overlap_lags=2,
+                ),
                 rel_tol=_REL_TOL,
             )
         )
         self.assertTrue(math.isclose(record.mean_differential, float(values.mean()), rel_tol=_REL_TOL))
         self.assertTrue(math.isclose(record.mean_squared_loss_difference, float(values.mean()), rel_tol=_REL_TOL))
-        self.assertTrue(
-            math.isclose(
-                record.p_value, 2.0 * float(stats.norm.sf(abs(record.signed_statistic))), rel_tol=_REL_TOL,
-            )
+        expected_p = inference._fixed_b_pvalue(
+            record.signed_statistic, n_obs=values.size, lags=record.hac_lags or 0, overlap_lags=2,
         )
-        self.assertTrue(
-            math.isclose(record.p_value, float(stats.chi2.sf(record.signed_statistic ** 2, 1)), rel_tol=_REL_TOL)
-        )
+        self.assertTrue(math.isclose(record.p_value, expected_p, rel_tol=_REL_TOL))
+        normal_p = 2.0 * float(stats.norm.sf(abs(record.signed_statistic)))
+        self.assertFalse(math.isclose(record.p_value, normal_p, rel_tol=1e-6))
 
     # Kills the mutant that loses the direction when the pair is swapped.
     def test_swapping_the_pair_negates_the_statistic_and_preserves_p(self):
@@ -628,6 +656,7 @@ class GiacominiWhiteTests(unittest.TestCase):
         self.assertEqual(record.n_eff, 18.0)
         self.assertTrue(math.isclose(record.n_eff, 108 / 6, rel_tol=_REL_TOL))
         self.assertEqual(record.status, "estimable")
+        self.assertEqual(record.reference, "fixed_b_two_sided")
         self.assertGreater(record.long_run_variance, 0.0)
 
     # PR-15.5: h=12 is descriptive, so a diagnostic p-value is never called significant.
@@ -648,13 +677,14 @@ class DieboldMarianoHlnTests(unittest.TestCase):
 
     VALUES: Final[tuple[int, ...]] = (1, 2, 0, -1, 3, -2)
 
-    # Kills the mutant that skips the sqrt(1/3) correction or refers it to the normal
-    # or to df=4 instead of Student t on T-1 = 5.
-    def test_six_observations_at_horizon_three(self):
+    # Kills the mutant that skips the HLN factor or refers it to the normal or to
+    # df=4 instead of Student t on T-1 = 5. Horizon 1 keeps overlap_lags=0, so the
+    # six-point Bartlett pin (31/36) still applies; the factor is sqrt(5/6).
+    def test_six_observations_at_horizon_one(self):
         values = np.asarray(self.VALUES, dtype=np.float64)
-        record = inference._diebold_mariano_hln(values, horizon=3)
-        correction = math.sqrt((6 + 1 - 2 * 3 + 3 * 2 / 6) / 6)
-        self.assertTrue(math.isclose(correction, math.sqrt(1 / 3), rel_tol=_REL_TOL))
+        record = inference._diebold_mariano_hln(values, horizon=1)
+        correction = math.sqrt((6 + 1 - 2 * 1 + 1 * 0 / 6) / 6)
+        self.assertTrue(math.isclose(correction, math.sqrt(5 / 6), rel_tol=_REL_TOL))
         raw_z = 0.5 / math.sqrt((31 / 36) / 6)
         expected = correction * raw_z
         self.assertEqual(record.status, "estimable")
@@ -672,8 +702,19 @@ class DieboldMarianoHlnTests(unittest.TestCase):
             math.isclose(record.p_value, 2.0 * float(stats.t.sf(abs(expected), df=4)), rel_tol=1e-6)
         )
 
+    # Kills the mutant that floors a non-positive Omega: full weight on a negative
+    # gamma_1 makes the six-point series at h=3 refuse rather than report 31/36.
+    def test_six_observations_at_horizon_three_refuses_nonpositive_omega(self):
+        values = np.asarray(self.VALUES, dtype=np.float64)
+        record = inference._diebold_mariano_hln(values, horizon=3)
+        self.assertEqual(record.status, "not_estimable")
+        self.assertEqual(record.reason, "nonpositive_long_run_variance")
+        self.assertIsNone(record.signed_statistic)
+        self.assertIsNone(record.p_value)
+        self.assertIsNone(record.long_run_variance)
+
     # Kills the mutant that accepts T == h (the boundary is inclusive) or reports a
-    # number for it: T=6 at h=6 refuses, while T=6 at h=3 above is estimable.
+    # number for it: T=6 at h=6 refuses, while T=6 at h=1 above is estimable.
     def test_refuses_a_sample_no_longer_than_the_horizon(self):
         values = np.asarray(self.VALUES, dtype=np.float64)
         record = inference._diebold_mariano_hln(values, horizon=6)
@@ -1080,14 +1121,14 @@ class NumericalEdgeCaseTests(unittest.TestCase):
         self.assertLess(record.signed_statistic, -5.0)
         self.assertGreater(record.signed_statistic, -30.0)
         self.assertGreater(record.p_value, 0.0)
-        self.assertLess(record.p_value, 1e-6)
+        floor = 1.0 / (inference.FIXED_B_DRAWS + 1)
+        self.assertTrue(math.isclose(record.p_value, floor, rel_tol=_REL_TOL))
         self.assertTrue(math.isfinite(record.signed_statistic))
         self.assertTrue(math.isfinite(record.p_value))
-        self.assertTrue(
-            math.isclose(
-                record.p_value, 2.0 * float(stats.norm.sf(abs(record.signed_statistic))), rel_tol=_REL_TOL,
-            )
+        expected_p = inference._fixed_b_pvalue(
+            record.signed_statistic, n_obs=values.size, lags=record.hac_lags or 0, overlap_lags=0,
         )
+        self.assertTrue(math.isclose(record.p_value, expected_p, rel_tol=_REL_TOL))
 
     # Kills the mutant that scales a statistic by the units it was measured in:
     # multiplying every forecast and target by one positive constant leaves the
@@ -1789,7 +1830,7 @@ class EffectiveSampleSizeTests(unittest.TestCase):
         record = inference._giacomini_white(values, horizon=6)
         self.assertEqual(record.status, "estimable")
         lags = inference._bandwidth(values.size, 6)
-        omega = _reference_lrv(values, lags)
+        omega = _reference_lrv(values, lags, overlap_lags=5)
         self.assertTrue(math.isclose(record.long_run_variance, omega, rel_tol=_REL_TOL))
         observed = record.mean_differential / record.signed_statistic
         self.assertTrue(math.isclose(observed, math.sqrt(omega / values.size), rel_tol=_REL_TOL))
@@ -2156,10 +2197,12 @@ class GatingVerdictTests(unittest.TestCase):
     def test_a_significant_cw_or_dm_never_substitutes_for_gw(self):
         base = _base_design(6)
         target = base["target_value"].to_numpy(dtype=np.float64)
-        # Alternating model errors of magnitude 0.1 against a constant benchmark
+        # Blocked-sign model errors of magnitude 0.1 against a constant benchmark
         # error of 1.0: the squared differential is a constant, so GW refuses, while
         # CW's forecast-difference adjustment still varies and rejects strongly.
-        signs = np.where(np.arange(len(base)) % 2 == 0, 1.0, -1.0)
+        # Signs run in 8-month blocks rather than alternating: a lag-1 flip makes
+        # the truncated MA(h-1) Omega non-positive, which is a refusal not a win.
+        signs = np.where((np.arange(len(base)) // 8) % 2 == 0, 1.0, -1.0)
         frames = {_MODEL_ID: _forecast_frame(base, target - 0.1 * signs)}
         for benchmark_id in self.MANDATORY:
             frames[benchmark_id] = _forecast_frame(base, target - 1.0)
