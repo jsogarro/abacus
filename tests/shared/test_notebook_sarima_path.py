@@ -26,6 +26,9 @@ from abacus_core.benchmarks.tuning import SARIMA_ORDER_RULES
 from abacus_core.tuning.protocol import FIRST_TEST_FOLD_ID
 from abacus_core.tuning.registry import SARIMA_FALLBACK_RULE
 
+ASOF_LEVEL = pd.Series([2.0])
+ASOF_KNOWN_AT = pd.Series([pd.Timestamp("2000-02-29")])
+
 AIRLINE = next(c for c in SARIMA_ORDER_RULES if c.candidate_id == SARIMA_FALLBACK_RULE)
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -43,7 +46,7 @@ def fit_one_source() -> str:
     return source[source.index("def t511_fit_one("):source.index("\ndef t511_fit_candidate_on_folds(")]
 
 
-def load_fit_one(search=None, adapter=None, ladder=None):
+def load_fit_one(search=None, adapter=None, ladder=None, asof_inputs=None):
     """The cell's `t511_fit_one`, bound to the names it reads.
 
     The cell binds `sarima_adapter` at exec time, so a test must supply the stand-in
@@ -65,6 +68,9 @@ def load_fit_one(search=None, adapter=None, ladder=None):
         "FIRST_TEST_FOLD_ID": FIRST_TEST_FOLD_ID,
         "t511_cpi_level": pd.Series([1.0]),
         "t511_cpi_known_at": pd.Series([pd.Timestamp("2000-01-31")]),
+        "t511_asof_inputs": asof_inputs or mock.Mock(
+            name="t511_asof_inputs", return_value=(ASOF_LEVEL, ASOF_KNOWN_AT)
+        ),
     }
     exec(compile(fit_one_source(), CELL_ID, "exec"), namespace)
     return namespace["t511_fit_one"], search, adapter, ladder
@@ -83,6 +89,31 @@ class AirlineRuleTests(unittest.TestCase):
 
 
 class FitOneTests(unittest.TestCase):
+    def test_every_path_fits_on_the_as_of_levels_not_first_release(self):
+        """DU-011: SARIMA reads the same as-of CPI levels as the other benchmarks."""
+        for fold_id in (0, FIRST_TEST_FOLD_ID):
+            for rule_id in ("S2", "S4"):
+                with self.subTest(fold_id=fold_id, rule_id=rule_id):
+                    search = mock.Mock(
+                        name="select_order_by_aicc",
+                        return_value=SimpleNamespace(benchmark="b", attempts=()),
+                    )
+                    adapter = mock.Mock(
+                        name="sarima_adapter",
+                        return_value=SimpleNamespace(
+                            benchmark="b", selection=SimpleNamespace(fallback=False)
+                        ),
+                    )
+                    ladder = mock.Mock(name="fit_with_ladder", return_value=("b", False, ()))
+                    fit_one, *_ = load_fit_one(search=search, adapter=adapter, ladder=ladder)
+                    fold = SimpleNamespace(fold_id=fold_id)
+
+                    fit_one(candidate(rule_id), fold, 1)
+
+                    fitted = next(m for m in (search, adapter, ladder) if m.called)
+                    self.assertIs(fitted.call_args.args[2], ASOF_LEVEL)
+                    self.assertIs(fitted.call_args.args[3], ASOF_KNOWN_AT)
+
     def test_a_validation_fold_goes_through_the_registered_adapter(self):
         """The registered path is the one that runs the ladder and the fallback."""
         sentinel = object()
@@ -249,6 +280,9 @@ class FallbackRecordingTests(unittest.TestCase):
             "t312_fd_level": pd.Series(1.0, index=pd.PeriodIndex(month_ends, freq="M")),
             "t312_fd_cpi": pd.DataFrame({"known_at": month_ends}, index=pd.PeriodIndex(month_ends, freq="M")),
             "cpi_pi_target_frames": targets,
+            "monthly_history_asof": lambda *_args, **_kwargs: (pd.DataFrame(
+                {"CPIAUCNS": 1.0}, index=pd.PeriodIndex(month_ends, freq="M")), None),
+            "t311_events_by_series": None, "t311_policies": None, "t311_first_vintages": None,
         }
         with mock.patch.object(benchmarks, "sarima_adapter", adapter), \
                 mock.patch.object(sarima_baseline, "fit_with_ladder", ladder), \

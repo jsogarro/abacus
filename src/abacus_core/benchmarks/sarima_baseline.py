@@ -46,6 +46,7 @@ A NON-CONVERGED, EXPLOSIVE OR NON-FINITE FIT RAISES, IT DOES NOT SCORE SILENTLY
 """
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import math
 from typing import Protocol
@@ -62,7 +63,7 @@ __all__ = (
     "DEFAULT_ORDER", "DEFAULT_SEASONAL_ORDER", "SARIMABenchmark",
     "AICC_METHOD_LADDER", "AICC_METHOD_MAXITER", "LADDER_START", "AicSearchAttempt",
     "AicOrderRecord", "SarimaOrderSearchResult",
-    "iter_aicc_candidate_orders", "select_order_by_aicc", "fit_with_ladder",
+    "iter_aicc_candidate_orders", "select_order_by_aicc", "fit_with_ladder", "asof_cpi_inputs",
 )
 
 #: S2 ``(1, 1, 1)(0, 1, 1, 12)``, the project's existing default. Not the
@@ -121,6 +122,45 @@ def _assert_forecast_is_finite(fitted: _FittedSARIMAX, fold: FoldWindow, horizon
         raise ContractViolation(
             f"fold {fold.fold_id} h={horizon}: the fitted model's forecast is not finite"
         )
+
+
+def asof_cpi_inputs(
+    fold: FoldWindow,
+    cpi_level: pd.Series[float],
+    cpi_known_at: pd.Series[pd.Timestamp],
+    asof_levels: Callable[[pd.Timestamp], pd.Series[float]],
+) -> tuple[pd.Series[float], pd.Series[pd.Timestamp]]:
+    """Re-read ``cpi_level`` as the other benchmarks see it: as-of levels, not first release (DU-011).
+
+    ``asof_levels(date)`` returns the CPI level per reference month (a monthly
+    ``PeriodIndex``) as known on ``date``. Estimation positions take the
+    snapshot at ``fold.test_start``, the information set the fold's other
+    as-of panels use. Each position ``predict`` later folds into the state is
+    taken from the snapshot at the origin that folds it in, with the same
+    release gate and walk as ``SARIMABenchmark.predict``, so a revision known
+    by then is used and a later one is not. A month a snapshot lacks keeps its
+    ``cpi_level`` value. ``cpi_known_at`` is returned unchanged.
+    """
+    periods = pd.PeriodIndex(fold.month_ends, freq="M")
+    level = cpi_level.to_numpy(dtype=float).copy()
+
+    def overlay(snapshot: pd.Series[float], positions: list[int] | tuple[int, ...]) -> None:
+        for position in positions:
+            value = snapshot.get(periods[position], np.nan)
+            if np.isfinite(value):
+                level[position] = value
+
+    overlay(asof_levels(fold.test_start), fold.train_positions)
+    last_appended = fold.train_positions[-1]
+    for origin, origin_position in zip(fold.test_origins, fold.test_positions):
+        released = [
+            position for position in range(last_appended + 1, origin_position)
+            if cpi_known_at.iloc[position] <= origin
+        ]
+        if released:
+            overlay(asof_levels(origin), released)
+            last_appended = released[-1]
+    return pd.Series(level, index=cpi_level.index), cpi_known_at
 
 
 @dataclass(frozen=True)
