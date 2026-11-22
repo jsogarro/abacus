@@ -3820,10 +3820,10 @@ print("end-to-end pass: one forward and one backward pass, loss", round(t423_los
 # horizon" half of (a) is verified separately, on synthetic data, by
 # `tests/shared/test_evaluation.py` (416 fold/horizon combinations), since this dry run's
 # own panels and tensors stay deliberately scoped to one fold (D-047). (b)'s synthetic
-# Monte Carlo tolerance band is not yet designed; this cell still only reports (c). The
-# walk repeats the latest h-month change already PUBLISHED at the origin, by its actual
-# publication date, not by a nominal lag (D-043). A nominal one-month lag is wrong when a
-# release slips: December 1995 CPI came out on 1996-02-02.
+# Monte Carlo tolerance band is `Pr191bMonteCarloToleranceTests` in the same file (D-091);
+# this cell reports (c). The walk repeats the latest h-month change already PUBLISHED at the
+# origin, by its actual publication date, not by a nominal lag (D-043). A nominal one-month
+# lag is wrong when a release slips: December 1995 CPI came out on 1996-02-02.
 from abacus_core.evaluation import mase_denominator, mase_score
 
 
