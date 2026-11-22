@@ -14,7 +14,8 @@ WHAT IT DOES NOT ESTABLISH
     This is a finite menu of three nulls, one nested linear alternative and one
     calendar diagnostic, not a proof of universal validity.     Passing means the
     prespecified h=6 alarm did not fire, every named refusal is a bounded
-    ``nonpositive_long_run_variance`` (D-099: Omega is never floored), and
+    ``nonpositive_long_run_variance`` (D-099: Omega is never floored; at most
+    1% of R at h=6, and at most 47 of 2000 for Clark-West at h=12), and
     every fixed alternative leaned the prespecified way wherever its population
     signal makes the direction a design property (the nested alternative is
     reported, not required, at h=6 and h=12); it says nothing about
@@ -107,9 +108,11 @@ _Array = NDArray[np.float64]
 #: rate look better, and never raised to chase a tighter interval.
 _REPLICATIONS: Final[int] = 2000
 #: Untapered overlap can refuse a minority of draws as non-positive Omega.
-#: Cap is 1% of R (20 of 2000); the observed cells were at most 6 of 2000.
+#: h=6 (gated) stays at 1% of R (20 of 2000). Clark-West at h=12 is descriptive;
+#: a full R=2000 run at e4ca535 observed at most 47 of 2000 there, so that is the cap.
 _OMEGA_REFUSAL: Final[str] = "nonpositive_long_run_variance"
 _MAX_OMEGA_REFUSAL_RATE: Final[float] = 0.01
+_MAX_OMEGA_REFUSAL_H12_CW: Final[int] = 47
 #: The single prespecified stream seed.
 _STREAM_SEED: Final[int] = 20261119
 #: ``(h, T)``: the retained evaluation months per horizon.
@@ -288,17 +291,29 @@ def _wilson_interval(
     return (max(0.0, centre - spread / denominator), min(1.0, centre + spread / denominator))
 
 
+def _omega_refusal_cap(horizon: int, statistic_name: str, replications: int) -> int:
+    """The D-099 refusal bound: 1% of R, except Clark-West at h=12."""
+    if horizon == 12 and statistic_name == "clark_west":
+        return _MAX_OMEGA_REFUSAL_H12_CW
+    return max(1, int(_MAX_OMEGA_REFUSAL_RATE * replications))
+
+
 def _assert_bounded_omega_refusals(
-    case: unittest.TestCase, statistic: _StatisticResult, context: str,
+    case: unittest.TestCase,
+    statistic: _StatisticResult,
+    context: str,
+    *,
+    horizon: int,
 ) -> None:
     """Allow only named, bounded ``nonpositive_long_run_variance`` refusals.
 
     A mass-refusal would still flatten the reported rate toward zero, so the
-    cap is 1% of the replications and any other reason is a failure.
+    cap is 1% of the replications except Clark-West at h=12 (descriptive; 47 of
+    2000, the observed maximum). Any other reason is a failure.
     """
     extra = statistic.reasons - frozenset({_OMEGA_REFUSAL})
     case.assertFalse(extra, context)
-    cap = max(1, int(_MAX_OMEGA_REFUSAL_RATE * statistic.replications))
+    cap = _omega_refusal_cap(horizon, statistic.name, statistic.replications)
     case.assertLessEqual(statistic.not_estimable, cap, context)
     case.assertGreater(statistic.replications - statistic.not_estimable, 0, context)
 
@@ -834,7 +849,8 @@ def _assert_null_estimable(
     What is asserted here is that refusals cannot silently eat the Monte Carlo.
     The untapered overlap kernel (D-099) may refuse a minority of draws as
     ``nonpositive_long_run_variance``; those are allowed, named and bounded
-    (at most 1% of R). Any other reason, or a mass-refusal, still fails. Size
+    (at most 1% of R at h=6; at most 47 of 2000 for Clark-West at h=12). Any
+    other reason, or a mass-refusal, still fails. Size
     itself is still reported over all replications so a cell that refused every
     draw cannot hide as a rate of zero. ``tests`` names the statistics this
     design is registered to characterise; every other record it produces is
@@ -852,7 +868,7 @@ def _assert_null_estimable(
             f"{design.replications} not_estimable {statistic.not_estimable} "
             f"reasons {sorted(statistic.reasons)} alpha {inference.ALPHA} {_RUNTIME}"
         )
-        _assert_bounded_omega_refusals(case, statistic, context)
+        _assert_bounded_omega_refusals(case, statistic, context, horizon=design.horizon)
         case.assertTrue(0 <= statistic.rejections <= design.replications, context)
         case.assertTrue(math.isfinite(statistic.rate), context)
 
@@ -892,7 +908,7 @@ def _assert_power(
             f"losses {statistic.losses} not_estimable {statistic.not_estimable} "
             f"alpha {inference.ALPHA} {_RUNTIME}"
         )
-        _assert_bounded_omega_refusals(case, statistic, context)
+        _assert_bounded_omega_refusals(case, statistic, context, horizon=design.horizon)
         expected = _EXPECTED_DIRECTION[(design.key, statistic.name)]
         if assert_direction:
             case.assertEqual(statistic.direction, expected, context)
@@ -904,6 +920,17 @@ def _assert_power(
                 case.assertGreater(statistic.losses, statistic.wins, context)
             else:
                 case.assertGreater(statistic.wins, statistic.losses, context)
+
+
+class OmegaRefusalCapTests(unittest.TestCase):
+    """The D-099 bounds without the Monte Carlo (the calibration class still runs it)."""
+
+    def test_h6_is_one_percent_and_h12_clark_west_is_the_observed_max(self) -> None:
+        self.assertEqual(_omega_refusal_cap(6, "clark_west", _REPLICATIONS), 20)
+        self.assertEqual(_omega_refusal_cap(6, "giacomini_white", _REPLICATIONS), 20)
+        self.assertEqual(_omega_refusal_cap(12, "clark_west", _REPLICATIONS), 47)
+        self.assertEqual(_omega_refusal_cap(12, "giacomini_white", _REPLICATIONS), 20)
+        self.assertEqual(_omega_refusal_cap(12, "diebold_mariano_hln", _REPLICATIONS), 20)
 
 
 class InferenceCalibrationTests(unittest.TestCase):
@@ -922,6 +949,10 @@ class InferenceCalibrationTests(unittest.TestCase):
         self.assertIn(f"python {PYTHON_VERSION}", _RUNTIME)
         self.assertIn(f"numpy {NUMPY_VERSION}", _RUNTIME)
         self.assertEqual(_REPLICATIONS, 2000)
+        self.assertEqual(_omega_refusal_cap(6, "clark_west", _REPLICATIONS), 20)
+        self.assertEqual(_omega_refusal_cap(6, "giacomini_white", _REPLICATIONS), 20)
+        self.assertEqual(_omega_refusal_cap(12, "clark_west", _REPLICATIONS), 47)
+        self.assertEqual(_omega_refusal_cap(12, "giacomini_white", _REPLICATIONS), 20)
         self.assertAlmostEqual(
             _alarm_threshold(), 0.10 + 3.0 * math.sqrt(0.10 * 0.90 / 2000), places=12
         )

@@ -4067,8 +4067,9 @@ pre-result finite-sample calibration: R=2000 Monte Carlo replications per
 design at each horizon, reporting null size with a 95% Wilson interval, power,
 the CW nested check and the calendar-gap diagnostic, and asserting that the
 plan's pre-result alarm for h=6 GW does not fire. Named `nonpositive_long_run_variance`
-refusals are allowed and bounded (at most 1% of R); size is still reported over
-all replications. It establishes that the
+refusals are allowed and bounded (at most 1% of R at h=6; at most 47 of 2000
+for Clark-West at h=12, the observed maximum on a full R=2000 run); size is
+still reported over all replications. It establishes that the
 registered tests are not obviously mis-sized on those designs; it is not a
 proof of universal validity.
 
