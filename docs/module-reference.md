@@ -2966,6 +2966,24 @@ notebook's own definitions on a six-node synthetic economy with workers 1 and 3
 and requires identical tables, edges and digests, and equality with the original
 serial loop over a plain dict.
 
+### model/wild_bootstrap.py — Task 3.1.2 (N2, DU-003)
+
+The Arm 1 Granger primary p-value at h = 1. The notebook's `run_granger_family`
+and `synthetic_pair_pvalues` call it when `primary_reference(h)` is `"wild_hc3"`,
+and `tuning.graph` passes it into the namespace it builds from those cells. It
+reads no file and holds no state.
+
+- `wild_hc3_pvalue(y, design, cause_cols, key) -> tuple[float, float]`: the HC3
+  Wald statistic on the `cause_cols` block divided by its length, and a restricted
+  wild-bootstrap p-value. Residuals come from the fit without the cause block and
+  are flipped by Rademacher weights; the p-value is `(1 + hits) / (draws + 1)`
+  over `WILD_B` = 1,999 draws, extended on the same stream to `WILD_B_EXTENDED` =
+  19,999 when it is below `WILD_EXTEND_BELOW` = 0.05.
+- `wild_seed(key) -> int`: the first 8 bytes, little-endian, of the SHA-256 of
+  `f"{WILD_SEED_BASE}|{key}"` (`WILD_SEED_BASE` = 20261120). The notebook keys a
+  real pair as `fold|h|cause|effect` and a synthetic pair by a hash of its data,
+  so a pair's p-value does not depend on worker order (D-082).
+
 ### model/artefacts.py — Task 6a.2.5
 
 Per-fit artefacts for interpretability (7.2) and run identity (Invariant 7),
@@ -3815,7 +3833,7 @@ imports a model.
   canonical JSON of every table plus the fixed constants — no `repr`, no
   timestamps, no paths — computed on each call from the arguments, which is
   what lets a test prove a one-field mutation moves it. The committed value is
-  `4fe66a32aec7efbcbb02509ffd483672ff02f3af726e6607b5c32aa87d6b063b`, recorded
+  `7f39ad8bfe56601a5f84491f894251d47d90358c95b9b7dea4b6cbcf3ca08ecb`, recorded
   in DU-007.
 - `render() -> str`: the human-readable tables `python -m abacus_core.tuning
   registry` prints.

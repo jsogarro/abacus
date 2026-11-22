@@ -108,7 +108,7 @@ EXPECTED_XGBOOST: tuple[tuple[str, float, int, int, int, int], ...] = (
 
 #: Pinned so any single changed value — or a changed payload shape — fails here
 #: instead of silently producing a new freeze context.
-PINNED_DIGEST = "4fe66a32aec7efbcbb02509ffd483672ff02f3af726e6607b5c32aa87d6b063b"
+PINNED_DIGEST = "7f39ad8bfe56601a5f84491f894251d47d90358c95b9b7dea4b6cbcf3ca08ecb"
 
 
 def _head_vector(row: object) -> tuple[str, int, int]:
@@ -291,9 +291,10 @@ class FixedConstantsTest(unittest.TestCase):
         self.assertEqual(self.constants["baseline_neural_id"], "N9")
         self.assertEqual(self.constants["initial_df_floor"], 30)
 
-    def test_granger_reference_is_fixed_b_at_every_horizon(self) -> None:
-        # N2: OLS F at h = 1 rejected a shared-volatility null 37% of the time at a nominal 5%.
-        self.assertEqual(self.constants["primary_reference_short_horizon"], "fixed_b_hac")
+    def test_granger_reference_is_wild_bootstrap_at_h1_and_fixed_b_above(self) -> None:
+        # N2: OLS F at h = 1 rejected a shared-volatility null 37% of the time at a nominal 5%,
+        # and fixed-b at h = 1 still failed both D-035 gates.
+        self.assertEqual(self.constants["primary_reference_short_horizon"], "wild_bootstrap_hc3")
         self.assertEqual(self.constants["primary_reference_long_horizon"], "fixed_b_hac")
 
 
