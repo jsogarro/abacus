@@ -24,6 +24,7 @@ import multiprocessing
 import pickle
 from pathlib import Path
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -274,6 +275,15 @@ class EligibilityTests(unittest.TestCase):
         covered = gp.build_fixedb_refs(low, lambda n, L: np.zeros(4), 1, refs)
         records = build_graphs_for_floors(inputs, self.definitions, ref_cache=covered)
         self.assertEqual([record.floor for record in records], [15, 20, 30])
+
+    def test_key_discovery_skips_an_h1_family_without_running_it(self) -> None:
+        changes, standardized = sparse_panel()
+        inputs = PairFamilyInputs(
+            changes=changes, standardized=standardized, fold=synthetic_fold(60, 1),
+            horizon=1, nodes=("A", "B", "C"),
+        )
+        with mock.patch.object(type(self.definitions), "run_family", side_effect=AssertionError("ran")):
+            self.assertEqual(fixedb_keys_for(inputs, self.definitions), frozenset())
 
     def test_same_edges_ignores_order(self) -> None:
         self.assertTrue(same_edges((("B", "A"), ("A", "B")), (("A", "B"), ("B", "A"))))

@@ -88,10 +88,14 @@ def run_frozen_matrix(
 
     ``device`` defaults to ``cuda`` because DU-008 and Amendment 4 make the out-of-sample run
     CUDA-only: a default of ``cpu`` let a registered run quietly produce CPU numbers that the
-    freeze could not distinguish from the registered path's. A caller that wants a development
-    run has to say ``device="cpu"`` and mean it.
+    freeze could not distinguish from the registered path's. Any other device is refused
+    (DU-008(b)); there is no development override.
     """
     require_frozen(record, expected)
+    if device != "cuda":
+        # DU-008(b): a non-test-only freeze needs a CUDA selection, so no legitimate caller
+        # runs the test period elsewhere. Deliberately no escape hatch.
+        raise FreezeViolation(f"the out-of-sample run is CUDA-only (DU-008), not {device!r}")
     cells = _cells(record)
     for spec in specs:
         config = _cell(cells, spec.horizon, spec.case)

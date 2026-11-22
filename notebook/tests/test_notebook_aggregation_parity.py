@@ -253,6 +253,31 @@ class NotebookAggregationParityTests(unittest.TestCase):
         visible = rows_used_at_origins(events, origins)
         assert_history_matches(load_defs(), visible, plain, typed, origins, first)
 
+    def test_withdrawn_observation_is_not_resurrected(self) -> None:
+        # DCOILWTICO 2013-12-25: 98.85 known 2013-12-28, withdrawn by the 2014-01-09 vintage.
+        root = project_root()
+        namespace = load_defs()
+        series = "DCOILWTICO"
+        frozen = json.loads((root / "config" / "frozen_series_config_v1.json").read_text(encoding="utf-8"))
+        meta = json.loads((root / "config" / "series_config_metadata_v1.json").read_text(encoding="utf-8"))
+        first = {series: meta["series"][series]["first_vintage"]}
+        plain, _typed = registry_policies([series], lag=frozen["series"][series]["publication_lag_months"])
+        by_series = namespace["load_events_by_series"](root / "data" / "derived-v5" / "master_events.csv", [series])
+        day = pd.Timestamp("2013-12-25")
+
+        before = namespace["select_versions_asof"](by_series[series], pd.Timestamp("2014-01-08"), first[series])
+        self.assertEqual(before.loc[before["period_start"] == day, "value"].tolist(), [98.85])
+
+        history, flags = namespace["monthly_history_asof"](
+            by_series, pd.Timestamp("2014-01-31"), plain, first, fallback=True,
+        )
+        december = pd.Period("2013-12", freq="M")
+        count = flags.loc[(flags["series"] == series) & (flags["ref_month"] == december), "observed_count"]
+        self.assertEqual(count.tolist(), [21])
+        self.assertTrue(values_match(history.loc[december, series], 97.6252380952381))
+        after = namespace["select_versions_asof"](by_series[series], pd.Timestamp("2014-01-31"), first[series])
+        self.assertFalse(bool((after["period_start"] == day).any()))
+
 
 if __name__ == "__main__":
     unittest.main()

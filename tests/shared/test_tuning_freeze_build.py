@@ -562,6 +562,20 @@ class FreezeBuildTest(unittest.TestCase):
         with self.assertRaisesRegex(FreezeBuildError, "records no device"):
             self.build(selection)
 
+    def test_a_selection_from_another_plan_or_registry_is_refused(self) -> None:
+        """The freeze records the running tree's plan and registry, so a selection made under
+        another tree's would be frozen under identifiers it was never searched with."""
+        for field in ("plan_digest", "registry_digest"):
+            with self.subTest(field=field):
+                selection = selection_for(self.bundle.manifest.content_digest)
+                recorded = selection[field]
+                selection[field] = "0" * 64
+                resign(selection)
+                with self.assertRaisesRegex(FreezeBuildError, field) as caught:
+                    self.build(selection)
+                self.assertIn(str(recorded), str(caught.exception))
+                self.assertIn("0" * 64, str(caught.exception))
+
     def test_a_selection_that_omits_a_cell_is_refused_by_check_freeze(self) -> None:
         selection = selection_for(self.bundle.manifest.content_digest)
         entries = cast(list[dict[str, object]], selection["selections"])
