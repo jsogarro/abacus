@@ -7240,9 +7240,8 @@ import pandas as pd
 import abacus_core.reporting.stratified as t6b25_stratified
 from abacus_core import inference as t6b25_inference
 
-if os.environ.get("ABACUS_6B_STRATIFIED") != "1":
-    print("6b.2.5: skipped; set ABACUS_6B_STRATIFIED=1 to run the synthetic stratified-reporting smoke call")
-else:
+t6b25_status = "6b.2.5: skipped; set ABACUS_6B_STRATIFIED=1 to run the synthetic stratified-reporting smoke call"
+if os.environ.get("ABACUS_6B_STRATIFIED") == "1":
     t6b25_horizons = t6b25_inference.SUPPORTED_HORIZONS
     t6b25_benchmarks = t6b25_inference.mandatory_benchmarks()
     t6b25_origins = pd.date_range("2005-01-31", periods=240, freq="ME")
@@ -7322,13 +7321,14 @@ else:
     for t6b25_table in (t6b25_statistics, t6b25_metrics):
         t6b25_text = t6b25_stratified.render_table(t6b25_table)
         assert not bool((t6b25_text == "").any().any()) and not bool(t6b25_text.isna().any().any())
-    print("6b.2.5 smoke: synthetic stratified report; not an empirical result")
     print(
-        f"  {len(t6b25_by_target)} target-date reports, {len(t6b25_by_origin)} origin-date reports, "
+        f"6b.2.5 smoke: {len(t6b25_by_target)} target-date reports, {len(t6b25_by_origin)} origin-date reports, "
         f"{len(t6b25_trimmed)} trimmed reports"
     )
     print(
-        f"  {len(t6b25_statistics)} statistic rows, {len(t6b25_estimable)} estimable with n_eff, "
+        f"6b.2.5 smoke: {len(t6b25_statistics)} statistic rows, {len(t6b25_estimable)} estimable with n_eff, "
         f"{len(t6b25_statistics) - len(t6b25_estimable)} not estimable with a reason"
     )
+    t6b25_status = "6b.2.5 smoke: synthetic stratified report; not an empirical result"
+print(t6b25_status)
 
