@@ -16,6 +16,7 @@ import _synthetic_validation as sv
 from _mocks import SyntheticEconomy
 
 ROOT = Path(__file__).resolve().parents[2]
+FROZEN_CONFIG = ROOT / "config" / "frozen_series_config_v1.json"
 NOTEBOOK = ROOT / "notebook" / "Abacus_Unified_STGNN_FINAL.ipynb"
 DEFS_MARKERS = (
     "# 1.3.0-defs monthly aggregation",
@@ -74,13 +75,64 @@ class GrangerHarnessTests(unittest.TestCase):
         self.assertEqual(estimator.arm, "arm1")
         self.assertEqual(estimator.horizon, 1)
         self.assertTrue(callable(estimator.estimate))
-        self.assertEqual(self.ns["primary_reference"](1), "ols")
+        self.assertEqual(self.ns["primary_reference"](1), "wild_hc3")
         self.assertEqual(self.ns["primary_reference"](6), "fixedb")
         self.assertEqual(self.ns["ORIGIN_STEP_MONTHS"], 1)
 
     def test_invariant_5_h1(self):
         sv.assert_invariant_5(self.factory(1)(), SyntheticEconomy())
         print("D-035 gated: h=1 invariant_5 pass", flush=True)
+
+    def test_primary_reference_is_fixedb_above_h1(self):
+        for h in (3, 12):
+            self.assertEqual(self.ns["primary_reference"](h), "fixedb", h)
+
+    def test_registry_names_the_reference_the_notebook_runs(self):
+        # The registry once said fixed_b_hac at h = 1 while the notebook ran OLS F; pin the two together.
+        from abacus_core.tuning import registry
+
+        labels = {"wild_hc3": "wild_bootstrap_hc3", "fixedb": "fixed_b_hac"}
+        self.assertEqual(labels[self.ns["primary_reference"](1)], registry.PRIMARY_REFERENCE_SHORT_HORIZON)
+        for h in (3, 6, 12):
+            self.assertEqual(labels[self.ns["primary_reference"](h)], registry.PRIMARY_REFERENCE_LONG_HORIZON, h)
+
+    def test_h1_primary_p_value_is_the_keyed_wild_bootstrap(self):
+        # N2: h = 1 takes its primary statistic and p-value from the HC3 wild bootstrap,
+        # seeded by (fold, h, cause, effect) as in the #224 D-035 runs.
+        from abacus_core.model.wild_bootstrap import wild_hc3_pvalue
+
+        ns = self.ns
+        ends = pd.date_range("1990-01-31", periods=240, freq="ME")
+        fold = ns["rolling_folds_for_horizon"](ends, 1)[0]
+        values = np.random.default_rng(0).normal(size=(240, 2))
+        frame = pd.DataFrame(values, columns=["x", "y"], index=pd.PeriodIndex(ends, freq="M"))
+        table = ns["run_granger_family"](frame, frame, fold, 1, ["x", "y"], [], self.ref_cache, cpi_id=None)
+        self.assertEqual(list(table["status"]), ["tested", "tested"])
+        for row in table.itertuples(index=False):
+            y, design, _kept = ns["pair_design"](
+                frame[row.effect], frame[row.cause], 1, ns["granger_rows"](fold, 1), 1.0,
+            )
+            expected = wild_hc3_pvalue(y, design, ns["_CAUSE_COLS"], f"{fold.fold_id}|1|{row.cause}|{row.effect}")
+            self.assertEqual(row.reference, "wild_hc3")
+            self.assertEqual((row.stat_primary, row.p_raw), expected)
+            self.assertNotEqual(row.p_raw, row.p_ols)
+
+    def test_nw_bandwidth_values(self):
+        got = {h: self.ns["nw_bandwidth"](h) for h in (1, 3, 6, 12)}
+        self.assertEqual(got, {1: 4, 3: 4, 6: 5, 12: 11})
+
+    def test_candidate_pairs_exclude_overlap_and_give_860(self):
+        frozen = json.loads(FROZEN_CONFIG.read_text(encoding="utf-8"))
+        nodes = [frozen["node_set"]["target"], *frozen["node_set"]["predictors"]]
+        overlap = [tuple(pair) for pair in frozen["construction_overlap_pairs"]]
+        self.assertEqual(len(nodes), 30)
+        self.assertEqual(len(overlap), 5)
+        admissible, excluded = self.ns["candidate_pairs"](nodes, overlap)
+        self.assertEqual(len(admissible), 860)
+        self.assertEqual(len(excluded), 10)
+        blocked = {frozenset(pair) for pair in overlap}
+        self.assertFalse([pair for pair in admissible if frozenset(pair) in blocked])
+        self.assertEqual({frozenset(pair) for pair in excluded}, blocked)
 
 
 if __name__ == "__main__":

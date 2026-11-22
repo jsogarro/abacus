@@ -47,6 +47,7 @@ from numpy.typing import NDArray
 import pandas as pd
 import torch
 
+from ..experiment_contracts import assert_embargo_sufficient, assert_purge_matches_horizon
 from ..model.ar_skip import AR_HORIZONS
 from ..model.aux_labels import AuxiliaryLabels, build_auxiliary_labels
 from ..model.decomposition import COMPONENT_NODES
@@ -213,6 +214,8 @@ class CanonicalInputs:
                     raise ReadinessError(
                         f"fold {fold.fold_id} is not a validation fold; tuning may not read it"
                     )
+                assert_embargo_sufficient(fold, horizon)
+                assert_purge_matches_horizon(fold, horizon)
         if not self.node_ids or len(set(self.node_ids)) != len(self.node_ids):
             raise ReadinessError("node_ids must be nonempty and unique")
         if not self.target_nodes or len(set(self.target_nodes)) != len(self.target_nodes):

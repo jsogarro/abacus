@@ -58,6 +58,8 @@ from typing import cast
 import numpy as np
 import pandas as pd
 
+from ..experiment_contracts import ContractViolation
+
 BENCHMARK_FRAME_COLUMNS = ("fold_id", "h", "origin", "target_value", "forecast")
 
 
@@ -282,7 +284,14 @@ def _metric_rows(
         fold_ids = group["fold_id"].unique()
         fold_scale = pd.Series([denom_key.get((fold_id, h), np.nan) for fold_id in fold_ids], index=fold_ids)
         per_fold_mae = group.groupby("fold_id")["_abs_error"].mean()
-        per_fold_mase = (per_fold_mae / fold_scale.reindex(per_fold_mae.index)).dropna()
+        scale = fold_scale.reindex(per_fold_mae.index).astype(float)
+        unusable = scale.index[~(np.isfinite(scale) & (scale > 0))]
+        if len(unusable):
+            raise ContractViolation(
+                f"{model_id} h={h}: scored fold(s) {sorted(int(f) for f in unusable)} have no finite "
+                "positive MASE denominator"
+            )
+        per_fold_mase = per_fold_mae / scale
         h_hits = hits.loc[hits["h"] == h] if len(hits) else hits
         counted = int(h_hits["counted"].sum()) if len(h_hits) else 0
         rows.append({
@@ -359,13 +368,14 @@ def headline_table(
     *,
     mase_denominators: pd.DataFrame,
     ao_model_id: str,
+    required: set[tuple[int, int, pd.Timestamp]],
     prior_actuals: Mapping[int, "pd.Series[float]"] | None = None,
 ) -> pd.DataFrame:
     """Each model's metrics on the origins it scored, plus that model's coverage.
 
     Same metric columns as ``comparison_table``. No intersection: a model that missed
     a fold is still scored on the folds it reached. ``n_required``, ``n_missing`` and
-    ``missing_folds`` come from ``coverage_table``. Paired-loss columns are not here;
+    ``missing_folds`` come from ``coverage_table`` over ``required``. Paired-loss columns are not here;
     those stay on the like-for-like table because two forecasts cannot be paired on
     an origin one model lacks (D-094).
 
@@ -375,7 +385,7 @@ def headline_table(
     """
     if ao_model_id not in frames:
         raise ValueError(f"ao_model_id {ao_model_id!r} is not one of the benchmarks passed in")
-    coverage = coverage_table(frames)
+    coverage = coverage_table(frames, required=required)
     denom_key = mase_denominators.set_index(["fold_id", "horizon_m"])["mase_denominator"]
     ao_keys = _scored_keys(frames[ao_model_id], model_id=ao_model_id)
     rows: list[dict[str, object]] = []
@@ -397,6 +407,8 @@ def headline_table(
 
 def coverage_table(
     frames: Mapping[str, pd.DataFrame],
+    *,
+    required: set[tuple[int, int, pd.Timestamp]],
 ) -> pd.DataFrame:
     """Per model and horizon: how many required origins it scored, and which folds it missed.
 
@@ -406,8 +418,10 @@ def coverage_table(
     another could not forecast there, so a headline metric is computed on each model's own
     coverage and this table is what tells a reader when two numbers are not like for like.
 
-    ``n_required`` is the union of every model's ``(fold_id, h, origin)`` keys, so a row is
-    required if any model produced it.  ``missing_folds`` names the folds this model did not
+    ``required`` is the registered ``(fold_id, h, origin)`` set the caller derived from the
+    folds (``validation_required_mask`` / ``test_required_mask``), never from the frames, so a
+    row every model missed still counts as missing for all of them.  A scored row outside it is
+    refused: it means the registered set and the frames disagree.  ``missing_folds`` names the folds this model did not
     score at that horizon, which is the evidence a reader needs to exclude those origins from
     a like-for-like comparison; ``comparison_table`` is the like-for-like table itself.
     """
@@ -417,9 +431,12 @@ def coverage_table(
         validate_benchmark_frame(frame, model_id=model_id)
     _assert_consistent_targets(frames)
     scored = {model_id: _scored_keys(frame, model_id=model_id) for model_id, frame in frames.items()}
-    required: set[tuple[int, int, pd.Timestamp]] = set().union(
-        *(_frame_keys(frame) for frame in frames.values())
-    )
+    for model_id in sorted(scored):
+        stray = scored[model_id] - required
+        if stray:
+            raise ValueError(
+                f"{model_id} scored {len(stray)} row(s) outside required, e.g. {min(stray)}"
+            )
     rows = []
     for model_id in sorted(scored):
         keys = scored[model_id]

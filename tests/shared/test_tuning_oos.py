@@ -48,6 +48,15 @@ class FreezeGateTests(unittest.TestCase):
             oos.run_frozen_matrix([matching(record)], inputs_for, record, ExpectedContext.approved())
         inputs_for.assert_not_called()
 
+    def test_refuses_any_device_but_cuda(self):                            # DU-008(b): no escape hatch
+        record = frozen()
+        with mock.patch.object(oos, "require_frozen", side_effect=lambda r, e: r), \
+                mock.patch.object(oos, "run_matrix") as run:
+            for device in ("cpu", "mps", ""):
+                with self.subTest(device=device), self.assertRaisesRegex(FreezeViolation, "DU-008"):
+                    oos.run_frozen_matrix([matching(record)], mock.Mock(), record, "expected", device=device)
+        run.assert_not_called()
+
     def test_the_gate_runs_before_anything_is_fitted(self):
         record = frozen()
         with mock.patch.object(oos, "require_frozen", side_effect=FreezeViolation("no")) as gate, \

@@ -62,6 +62,7 @@ import numpy as np
 import pandas as pd
 
 from ..experiment_contracts import ContractViolation, EdgeSet, last_label_eligible_origin
+from ..model.wild_bootstrap import wild_hc3_pvalue
 from ..timing import FoldWindow
 from .protocol import HORIZONS, Readiness
 from .registry import (
@@ -353,6 +354,7 @@ def _default_dependencies() -> dict[str, object]:
         "stats": importlib.import_module("scipy.stats"),
         "EdgeSet": EdgeSet,
         "last_label_eligible_origin": last_label_eligible_origin,
+        "wild_hc3_pvalue": wild_hc3_pvalue,
     }
 
 
@@ -1009,6 +1011,8 @@ def fixedb_keys_for(
 
     cache_floor = min(DF_FLOORS) if floor is None else floor
     _require_floor(cache_floor)
+    if definitions.primary_reference(inputs.horizon, cache_floor) != "fixedb":
+        return frozenset()      # the h = 1 wild bootstrap reads no fixed-b key
     recorder = KeyRecorder()
     definitions.run_family(
         inputs, cache_floor, cast(MutableMapping[tuple[int, int], object], recorder),

@@ -43,6 +43,11 @@ def _build_features_and_target(fold: FoldWindow, seed: int = 0) -> tuple[pd.Data
     return features, target
 
 
+def _known_at(fold: FoldWindow) -> pd.Series:
+    """Every label published a day after its origin, so none postdates ``test_start``."""
+    return pd.Series(pd.DatetimeIndex(fold.month_ends) + pd.Timedelta(days=1), index=range(len(fold.month_ends)))
+
+
 def _build_short_purge_fold(horizon: int, purge_months: int) -> FoldWindow:
     """purge < horizon, so last_label_eligible_origin excludes train_positions' own tail."""
     month_ends = pd.date_range("2000-01-31", periods=N_MONTHS, freq="ME")
@@ -62,9 +67,10 @@ class FullPoolXGBoostBenchmarkTests(unittest.TestCase):
     def setUp(self) -> None:
         self.fold = _build_fold()
         self.features, self.target = _build_features_and_target(self.fold)
+        self.known_at = _known_at(self.fold)
 
     def test_fit_and_predict_round_trip(self) -> None:
-        model = FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, self.target, seed=0)
+        model = FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, self.target, self.known_at, seed=0)
         forecasts = model.predict(self.features)
         self.assertEqual(len(forecasts), len(self.fold.test_positions))
         for forecast, origin in zip(forecasts, self.fold.test_origins):
@@ -78,14 +84,14 @@ class FullPoolXGBoostBenchmarkTests(unittest.TestCase):
             self.assertTrue(np.isfinite(forecast.value))
 
     def test_same_seed_is_reproducible(self) -> None:
-        first = FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, self.target, seed=7)
-        second = FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, self.target, seed=7)
+        first = FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, self.target, self.known_at, seed=7)
+        second = FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, self.target, self.known_at, seed=7)
         first_values = [forecast.value for forecast in first.predict(self.features)]
         second_values = [forecast.value for forecast in second.predict(self.features)]
         self.assertEqual(first_values, second_values)
 
     def test_predict_rejects_mismatched_columns(self) -> None:
-        model = FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, self.target, seed=0)
+        model = FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, self.target, self.known_at, seed=0)
         reordered = self.features[list(reversed(self.features.columns))]
         with self.assertRaises(ContractViolation):
             model.predict(reordered)
@@ -93,41 +99,41 @@ class FullPoolXGBoostBenchmarkTests(unittest.TestCase):
     def test_fit_rejects_a_row_count_mismatch(self) -> None:
         with self.assertRaises(ContractViolation):
             FullPoolXGBoostBenchmark.fit(
-                self.fold, HORIZON, self.features.iloc[:-1], self.target, seed=0
+                self.fold, HORIZON, self.features.iloc[:-1], self.target, self.known_at, seed=0
             )
         with self.assertRaises(ContractViolation):
             FullPoolXGBoostBenchmark.fit(
-                self.fold, HORIZON, self.features, self.target.iloc[:-1], seed=0
+                self.fold, HORIZON, self.features, self.target.iloc[:-1], self.known_at, seed=0
             )
 
     def test_fit_rejects_a_gpu_tree_method_or_device(self) -> None:
         with self.assertRaises(ContractViolation):
             FullPoolXGBoostBenchmark.fit(
-                self.fold, HORIZON, self.features, self.target, seed=0,
+                self.fold, HORIZON, self.features, self.target, self.known_at, seed=0,
                 xgb_params={"tree_method": "gpu_hist"},
             )
         with self.assertRaises(ContractViolation):
             FullPoolXGBoostBenchmark.fit(
-                self.fold, HORIZON, self.features, self.target, seed=0,
+                self.fold, HORIZON, self.features, self.target, self.known_at, seed=0,
                 xgb_params={"device": "cuda"},
             )
         # Spellings a block-list would miss: the allow-list rejects them too.
         for device in ("gpu", "gpu:0", "GPU", "cuda:0", "sycl"):
             with self.subTest(device=device), self.assertRaises(ContractViolation):
                 FullPoolXGBoostBenchmark.fit(
-                    self.fold, HORIZON, self.features, self.target, seed=0,
+                    self.fold, HORIZON, self.features, self.target, self.known_at, seed=0,
                     xgb_params={"device": device},
                 )
 
     def test_fit_rejects_a_seed_override_in_xgb_params(self) -> None:
         with self.assertRaises(ContractViolation):
             FullPoolXGBoostBenchmark.fit(
-                self.fold, HORIZON, self.features, self.target, seed=0,
+                self.fold, HORIZON, self.features, self.target, self.known_at, seed=0,
                 xgb_params={"random_state": 5},
             )
         with self.assertRaises(ContractViolation):
             FullPoolXGBoostBenchmark.fit(
-                self.fold, HORIZON, self.features, self.target, seed=0,
+                self.fold, HORIZON, self.features, self.target, self.known_at, seed=0,
                 xgb_params={"seed": 5},
             )
 
@@ -144,10 +150,10 @@ class FullPoolXGBoostBenchmarkTests(unittest.TestCase):
         self.assertTrue(excluded_positions, "fixture does not exercise the eligibility filter")
 
         features, target = _build_features_and_target(fold)
-        baseline = FullPoolXGBoostBenchmark.fit(fold, horizon, features, target, seed=0)
+        baseline = FullPoolXGBoostBenchmark.fit(fold, horizon, features, target, _known_at(fold), seed=0)
         garbage_target = target.copy()
         garbage_target.iloc[excluded_positions] = 1.0e6
-        perturbed = FullPoolXGBoostBenchmark.fit(fold, horizon, features, garbage_target, seed=0)
+        perturbed = FullPoolXGBoostBenchmark.fit(fold, horizon, features, garbage_target, _known_at(fold), seed=0)
 
         baseline_values = [forecast.value for forecast in baseline.predict(features)]
         perturbed_values = [forecast.value for forecast in perturbed.predict(features)]
@@ -160,7 +166,7 @@ class FullPoolXGBoostBenchmarkTests(unittest.TestCase):
             position for position in self.fold.train_positions
             if self.fold.month_ends[position] <= bound
         }
-        untouched = FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, self.target, seed=0)
+        untouched = FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, self.target, self.known_at, seed=0)
         garbage_target = self.target.copy()
         outside_positions = [
             position for position in range(len(self.fold.month_ends))
@@ -168,23 +174,55 @@ class FullPoolXGBoostBenchmarkTests(unittest.TestCase):
         ]
         garbage_target.iloc[outside_positions] = 1.0e6
         perturbed = FullPoolXGBoostBenchmark.fit(
-            self.fold, HORIZON, self.features, garbage_target, seed=0
+            self.fold, HORIZON, self.features, garbage_target, self.known_at, seed=0
         )
         untouched_values = [forecast.value for forecast in untouched.predict(self.features)]
         perturbed_values = [forecast.value for forecast in perturbed.predict(self.features)]
         self.assertEqual(untouched_values, perturbed_values)
+
+    def test_a_label_published_after_test_start_is_excluded_from_the_fit(self) -> None:
+        late = self.fold.train_positions[-1]
+        early = self.fold.train_positions[0]
+        late_known = self.known_at.copy()
+        late_known.iloc[late] = self.fold.test_start + pd.Timedelta(days=1)
+        boundary_known = self.known_at.copy()
+        boundary_known.iloc[early] = self.fold.test_start
+        garbage_target = self.target.copy()
+        garbage_target.iloc[late] = 1.0e6
+
+        def values(target: pd.Series, known_at: pd.Series) -> list[float]:
+            model = FullPoolXGBoostBenchmark.fit(
+                self.fold, HORIZON, self.features, target, known_at, seed=0
+            )
+            return [forecast.value for forecast in model.predict(self.features)]
+
+        dropped = values(self.target.drop(index=late).reindex(self.target.index), self.known_at)
+        # published after test_start: excluded, so the garbage label is never read
+        self.assertEqual(values(garbage_target, late_known), dropped)
+        # published at or before it: kept, so the same garbage label moves the fit
+        self.assertNotEqual(values(garbage_target, self.known_at), dropped)
+        # exactly at test_start counts as known
+        self.assertEqual(
+            values(self.target, boundary_known), values(self.target, self.known_at)
+        )
+
+    def test_fit_rejects_a_known_at_row_count_mismatch(self) -> None:
+        with self.assertRaises(ContractViolation):
+            FullPoolXGBoostBenchmark.fit(
+                self.fold, HORIZON, self.features, self.target, self.known_at.iloc[:-1], seed=0
+            )
 
     def test_rows_with_a_missing_training_target_are_dropped_not_invented(self) -> None:
         sparse_target = self.target.copy()
         some_train_position = self.fold.train_positions[0]
         sparse_target.iloc[some_train_position] = np.nan
         # Must not raise: at least one finite training target remains.
-        FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, sparse_target, seed=0)
+        FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, sparse_target, self.known_at, seed=0)
 
     def test_fit_rejects_an_entirely_missing_training_target(self) -> None:
         empty_target = pd.Series(np.nan, index=self.target.index)
         with self.assertRaises(ContractViolation):
-            FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, empty_target, seed=0)
+            FullPoolXGBoostBenchmark.fit(self.fold, HORIZON, self.features, empty_target, self.known_at, seed=0)
 
     def test_default_params_are_cpu(self) -> None:
         self.assertEqual(DEFAULT_XGBOOST_PARAMS["tree_method"], "hist")

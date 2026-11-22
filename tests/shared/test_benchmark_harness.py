@@ -11,6 +11,7 @@ from abacus_core.benchmarks.harness import (
     headline_table,
     split_validation_test, summarize, validate_benchmark_frame,
 )
+from abacus_core.experiment_contracts import ContractViolation
 
 
 class CoverageTableTests(unittest.TestCase):
@@ -30,7 +31,9 @@ class CoverageTableTests(unittest.TestCase):
         ])
 
     def test_a_model_that_missed_a_fold_is_reported_rather_than_removed(self):
-        table = coverage_table({"full": self.full, "short": self.short}).set_index("model_id")
+        table = coverage_table(
+            {"full": self.full, "short": self.short}, required=_keys(self.full),
+        ).set_index("model_id")
         self.assertEqual(int(table.loc["full", "n_required"]), 2)
         self.assertEqual(int(table.loc["full", "n_scored"]), 2)
         self.assertEqual(int(table.loc["full", "n_missing"]), 0)
@@ -45,6 +48,42 @@ class CoverageTableTests(unittest.TestCase):
         common, missing = common_scoreable({"full": self.full, "short": self.short})
         self.assertEqual(len(common), 1)
         self.assertEqual(len(missing["short"]), 1)
+
+    def test_a_registered_row_no_frame_carries_is_missing_for_every_model(self):
+        """The full-grid contract is enforced, not assumed: `required` is the registered set."""
+        absent = (2, 1, pd.Timestamp("2000-03-31"))
+        table = coverage_table(
+            {"full": self.full, "short": self.short}, required=_keys(self.full) | {absent},
+        ).set_index("model_id")
+        for model_id in ("full", "short"):
+            self.assertEqual(int(table.loc[model_id, "n_required"]), 3)
+        self.assertEqual(int(table.loc["full", "n_missing"]), 1)
+        self.assertEqual(table.loc["full", "missing_folds"], "2")
+        self.assertEqual(table.loc["short", "missing_folds"], "1;2")
+
+    def test_a_row_outside_required_is_not_counted_missing_for_anyone(self):
+        """An unrealised-label origin carried (unscored) by every frame is not required."""
+        unrealised = {"fold_id": 2, "h": 1, "origin": "2000-03-31", "target_value": np.nan, "forecast": 1.0}
+        frames = {
+            "full": _frame(self.full.to_dict("records") + [unrealised]),
+            "short": _frame(self.short.to_dict("records") + [unrealised]),
+        }
+        table = coverage_table(frames, required=_keys(self.full)).set_index("model_id")
+        self.assertEqual(int(table.loc["full", "n_required"]), 2)
+        self.assertEqual(int(table.loc["full", "n_missing"]), 0)
+        self.assertEqual(int(table.loc["short", "n_missing"]), 1)
+
+    def test_a_scored_row_outside_required_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "outside required"):
+            coverage_table({"full": self.full}, required=_keys(self.short))
+
+    def test_required_has_no_default(self):
+        with self.assertRaises(TypeError):
+            coverage_table({"full": self.full})  # type: ignore[call-arg]
+
+
+def _keys(frame):
+    return {(int(r.fold_id), int(r.h), r.origin) for r in frame.itertuples()}
 
 
 def _frame(rows):
@@ -245,6 +284,33 @@ class ComparisonTableTests(unittest.TestCase):
         self.assertEqual(int(m_row["n_scored"]), 2)
         self.assertAlmostEqual(m_row["n_eff"], 2 / 6)
 
+    def test_mase_median_differs_from_mean_over_three_folds(self):
+        # Per-fold MASE 0, 0, 3: mean 1, median 0. Two folds cannot tell the two apart.
+        rows = [
+            {"fold_id": i, "h": 6, "origin": f"2000-0{i + 1}-28", "target_value": 2.0, "forecast": 2.0 + err}
+            for i, err in enumerate([0.0, 0.0, 3.0])
+        ]
+        m = _frame(rows)
+        denominators = pd.DataFrame({"fold_id": [0, 1, 2], "horizon_m": [6, 6, 6], "mase_denominator": [1.0] * 3})
+        table, _, _ = comparison_table({"m": m}, mase_denominators=denominators, ao_model_id="m")
+        row = table.iloc[0]
+        self.assertAlmostEqual(row["mase_mean"], 1.0)
+        self.assertAlmostEqual(row["mase_median"], 0.0)
+
+    def test_scored_fold_without_a_usable_mase_denominator_raises(self):
+        # Fold 1 is scored but has no denominator row (NaN), or a non-positive / non-finite one.
+        for bad in (None, np.nan, 0.0, -1.0, np.inf):
+            with self.subTest(denominator=bad):
+                denominators = pd.DataFrame({"fold_id": [0], "horizon_m": [6], "mase_denominator": [2.0]})
+                if bad is not None:
+                    denominators = pd.DataFrame(
+                        {"fold_id": [0, 1], "horizon_m": [6, 6], "mase_denominator": [2.0, bad]},
+                    )
+                with self.assertRaisesRegex(ContractViolation, "MASE denominator"):
+                    comparison_table(
+                        {"ao": self.ao, "m": self.m}, mase_denominators=denominators, ao_model_id="ao",
+                    )
+
     def test_ratio_vs_ao_with_nonzero_ao_error(self):
         ao = _frame([
             {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 3.0},
@@ -280,7 +346,9 @@ class ComparisonTableTests(unittest.TestCase):
         ])
         m = _frame([{"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 4.0}])
         frames = {"ao": ao, "m": m}
-        headline = headline_table(frames, mase_denominators=self.mase_denominators, ao_model_id="ao")
+        headline = headline_table(
+            frames, mase_denominators=self.mase_denominators, ao_model_id="ao", required=_keys(ao),
+        )
         adjusted, _, _ = comparison_table(
             frames, mase_denominators=self.mase_denominators, ao_model_id="ao",
         )

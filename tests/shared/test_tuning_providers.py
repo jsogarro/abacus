@@ -412,6 +412,12 @@ class RealProviderTests(unittest.TestCase):
         with self.assertRaises(ReadinessError):
             replace(synthetic.canonical_inputs, folds={1: (test_fold,)})
 
+    def test_h1_fold_geometry_filed_under_h6_is_refused_at_construction(self):
+        inputs = provider().canonical_inputs
+        as_h6 = {(6, fold_id, floor): graph for (_, fold_id, floor), graph in inputs.graphs.items()}
+        with self.assertRaisesRegex(ContractViolation, "h-1|h = 6"):
+            replace(inputs, folds={6: inputs.folds[1]}, graphs=as_h6)
+
     def test_empty_folds_are_refused(self):
         with self.assertRaises(ReadinessError):
             replace(provider().canonical_inputs, folds={})
