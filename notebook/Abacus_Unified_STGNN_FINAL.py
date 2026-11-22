@@ -7102,6 +7102,7 @@ for t6b21_h in t6b21_horizons:
     print(f"  h={t6b21_h}: {len(t6b21_reports[t6b21_h].pairs)} pairs")
 print(f"6b.2.1 smoke: h=6 gate = {t6b21_gate.status} (synthetic - not an empirical result)")
 
+
 # In[ ]:
 
 
@@ -7219,3 +7220,4 @@ else:
         print(f"6b.2.1 test: h=6 gate = {t6b21_gate.status}")
     else:
         print("6b.2.1 validation: the h=6 gate is not evaluated on validation rows")
+
