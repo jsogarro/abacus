@@ -58,3 +58,15 @@ def wild_hc3_pvalue(
     if (1 + hits) / (total + 1) < WILD_EXTEND_BELOW:
         hits, total = hits + exceed(WILD_B_EXTENDED - WILD_B), WILD_B_EXTENDED
     return wald / len(cause), (1 + hits) / (total + 1)
+
+
+def by_floor_limited(m: int, alpha: float) -> bool:
+    """True when BY's first step over ``m`` tests is below the smallest p-value this returns.
+
+    BY then rejects only when enough pairs sit at the 1/20,000 floor, so its count says
+    more about the draw count than about the data (DU-003).
+    """
+    if m < 1:
+        return False
+    harmonic = sum(1.0 / i for i in range(1, m + 1))
+    return alpha / (m * harmonic) < 1.0 / (WILD_B_EXTENDED + 1)

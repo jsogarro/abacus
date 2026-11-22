@@ -1573,7 +1573,7 @@ import pandas as pd
 import statsmodels.api as sm
 from scipy import stats
 from abacus_core.model.graph_parallel import KeyRecorder, parallel_map
-from abacus_core.model.wild_bootstrap import wild_hc3_pvalue
+from abacus_core.model.wild_bootstrap import by_floor_limited, wild_hc3_pvalue
 from abacus_core.timing import FoldWindow, TimingPolicy, scoreable_validation_origins
 from abacus_core.experiment_contracts import (
     assert_embargo_sufficient,
@@ -1982,7 +1982,8 @@ def t312_family(key, ref_cache=None):
 
 def t312_family_keys(key):
     recorder = KeyRecorder()
-    t312_family(key, recorder)
+    if primary_reference(key[1]) == "fixedb":   # the h = 1 wild bootstrap reads no fixed-b key
+        t312_family(key, recorder)
     return recorder.keys
 
 
@@ -2592,6 +2593,13 @@ for t313_fold_id, t313_h in sorted(GRANGER_RESULTS):
         f"n_by {t313_rec['n_by']} n_bh_F {t313_rec['n_bh_F']}"
     )
 print("t313_zero_bh", t313_zero_bh)
+t313_wild = [rec for _es, rec in RAW_EDGES.values() if rec["reference"] == "wild_hc3"]
+t313_by_limited = [rec for rec in t313_wild if by_floor_limited(rec["m_tested"], BH_Q)]
+print(
+    "t313_by_floor_limited", len(t313_by_limited), "of", len(t313_wild),
+    "wild-bootstrap families: BY's first step is below the 1/20,000 p-value floor, so n_by there",
+    "is 0 unless enough pairs reach the floor (DU-003)",
+)
 assert len(RAW_EDGES) == 416
 print("t313_real_ok")
 
@@ -3163,8 +3171,13 @@ def t341_leak_fold(fold_id):
         t311_events_by_series, asof, t311_policies, t311_first_vintages, fallback=True,
     )
     hist = hist.loc[:asof.to_period("M")]
-    with stop_on_fixedb_miss("STOP-341-LEAK", f"fold {fold_id} base"):
-        base = build_fold_graphs(t311_events_by_series, fold_id, t312_folds)
+    # The base is the first build; t341-determinism checks that a rebuild reproduces it.
+    base = {
+        h: {"results": GRANGER_RESULTS[(fold_id, h)], "record": FINAL_EDGES[(fold_id, h)][1],
+            "edgeset": FINAL_EDGES[(fold_id, h)][0]}
+        for h in HORIZONS
+    }
+    proxy = t312_proxy_by_fold[fold_id]
     for h in HORIZONS:
         bound = t312_folds[h][fold_id].train_end + pd.offsets.MonthEnd(h)
         hist_a = perturb_history_after(hist, bound, 341000 + fold_id * 10 + h)
@@ -3183,7 +3196,7 @@ def t341_leak_fold(fold_id):
             raise AssertionError(f"STOP-341-LEAK history edges fold {fold_id} h {h}")
         if bool(rec_a["fallback"]) != bool(base_item["record"]["fallback"]):
             raise AssertionError(f"STOP-341-LEAK history fallback fold {fold_id} h {h}")
-    events_b = perturb_events_after(t311_events_by_series, asof, base[1]["proxy"], 441000 + fold_id)
+    events_b = perturb_events_after(t311_events_by_series, asof, proxy, 441000 + fold_id)
     with stop_on_fixedb_miss("STOP-341-LEAK", f"events fold {fold_id}"):
         rebuilt_b = build_fold_graphs(events_b, fold_id, t312_folds)
     for h in HORIZONS:
@@ -3193,7 +3206,7 @@ def t341_leak_fold(fold_id):
             raise AssertionError(f"STOP-341-LEAK events edges fold {fold_id} h {h}")
         if bool(rebuilt_b[h]["record"]["fallback"]) != bool(base[h]["record"]["fallback"]):
             raise AssertionError(f"STOP-341-LEAK events fallback fold {fold_id} h {h}")
-    return sorted(base[1]["proxy"])
+    return sorted(proxy)
 
 
 def t341_second_build(fold_ids, workers):
@@ -3338,9 +3351,9 @@ from abacus_core.model.graph_parallel import (
 t341_clock = time.perf_counter()
 
 t341_staging_a = {1: (1.00, 0.07), 6: (0.74, 0.05)}
-t341_staging_b = {1: 0.059, 3: 0.0725, 6: 0.054, 12: 0.035}
+t341_staging_b = {1: 0.056, 3: 0.0725, 6: 0.054, 12: 0.035}
 t341_staging_c = 0.0495
-t341_staging_d = 0.96
+t341_staging_d = 0.97
 
 
 # t341-synthetic

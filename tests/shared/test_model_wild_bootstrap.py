@@ -88,6 +88,17 @@ class WildBootstrapTests(unittest.TestCase):
         expected = int.from_bytes(hashlib.sha256(b"20261120|0|1|a|b").digest()[:8], "little")
         self.assertEqual(wb.wild_seed("0|1|a|b"), expected)
 
+    def test_draw_counts_and_extension_threshold_are_the_gated_ones(self):
+        # The D-035 and D-029 gates ran with these; changing one changes every h = 1 p-value.
+        self.assertEqual((wb.WILD_B, wb.WILD_B_EXTENDED, wb.WILD_EXTEND_BELOW), (1999, 19_999, 0.05))
+
+    def test_by_is_floor_limited_once_its_first_step_drops_below_the_p_value_floor(self):
+        # BY's first step is alpha / (m * H_m); the floor is 1 / 20,000.
+        self.assertTrue(wb.by_floor_limited(860, 0.05))       # 7.93e-6
+        self.assertTrue(wb.by_floor_limited(175, 0.05))       # the first m whose step is below the floor
+        self.assertFalse(wb.by_floor_limited(174, 0.05))
+        self.assertFalse(wb.by_floor_limited(0, 0.05))        # nothing tested
+
 
 if __name__ == "__main__":
     unittest.main()

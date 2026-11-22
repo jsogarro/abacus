@@ -2983,6 +2983,10 @@ reads no file and holds no state.
   `f"{WILD_SEED_BASE}|{key}"` (`WILD_SEED_BASE` = 20261120). The notebook keys a
   real pair as `fold|h|cause|effect` and a synthetic pair by a hash of its data,
   so a pair's p-value does not depend on worker order (D-082).
+- `by_floor_limited(m, alpha) -> bool`: true when BY's first step over `m` tests,
+  `alpha / (m * H_m)`, is below the 1/20,000 p-value floor; false for `m` < 1.
+  The notebook prints how many h = 1 families it holds for (`t313_by_floor_limited`),
+  since their BY count reflects the draw count (DU-003).
 
 ### model/artefacts.py — Task 6a.2.5
 

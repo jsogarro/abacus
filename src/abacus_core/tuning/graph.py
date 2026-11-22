@@ -1011,6 +1011,8 @@ def fixedb_keys_for(
 
     cache_floor = min(DF_FLOORS) if floor is None else floor
     _require_floor(cache_floor)
+    if definitions.primary_reference(inputs.horizon, cache_floor) != "fixedb":
+        return frozenset()      # the h = 1 wild bootstrap reads no fixed-b key
     recorder = KeyRecorder()
     definitions.run_family(
         inputs, cache_floor, cast(MutableMapping[tuple[int, int], object], recorder),
