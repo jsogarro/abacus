@@ -194,9 +194,9 @@ What exists in the repository today, with evidence:
   gates (§8.3) verify series identities, NSA variants, transformation
   parameters and the construction-overlap list, not code.
 - **A frozen pre-registration** for the CPI wave, `docs/preregistration.md`,
-  hash-ledgered in `docs/preregistration.FROZEN.md` at v1.3
-  (SHA-256 `7b09a3c5febe9344709c74d4414bb51edaa386e19473c3e3691376669ad25ead`,
-  frozen 2026-11-02T23:31:11Z, amending v1.2, commit `55c3313` on `main`).
+  hash-ledgered in `docs/preregistration.FROZEN.md` at v1.4
+  (SHA-256 `b3c206d9c3a47c19de52518a748b41a08a38da2df007c562389e21ad8f98f814`,
+  frozen 2026-11-22T19:58:53Z, amending v1.3, commit `12ecc7e` on `main`).
   `ExperimentRun.FROZEN_PREREG_HASH` now carries that digest, so a run citing
   any other pre-registration is refused as inadmissible (PR-19.7).
 - **One executed verification gate**, `V-1` (the ALFRED first-vintage
@@ -599,9 +599,9 @@ figures are reported separately and never pooled with the test figures. The amen
 §20's `O-2` row had cited `PR-15.6` ("Seeds: 5") instead of `PR-16.6`.
 
 The working-tree `docs/preregistration.md` hashes to
-`7b09a3c5febe9344709c74d4414bb51edaa386e19473c3e3691376669ad25ead`, matching
-the ledger's v1.3 entry exactly; that check was run for this document on
-2026-11-04. The v1.3 entry cites commit `55c3313`, which is an ancestor of
+`b3c206d9c3a47c19de52518a748b41a08a38da2df007c562389e21ad8f98f814`, matching
+the ledger's v1.4 entry exactly; that check was run for this document on
+2026-11-22. The v1.4 entry cites commit `12ecc7e`, which is an ancestor of
 `origin/main`.
 
 ### 8.3 Verification executions `V-2` through `V-8`: not yet run

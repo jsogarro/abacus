@@ -359,3 +359,171 @@ To confirm the cited commit is reachable from `main` rather than from a branch:
 ```
 git merge-base --is-ancestor 55c33135d8fa4feaf6980d879c7f72500b0aff40 origin/main && echo ok
 ```
+
+---
+
+## v1.4
+
+| Field | Value |
+| --- | --- |
+| Version | 1.4 |
+| SHA-256 | `b3c206d9c3a47c19de52518a748b41a08a38da2df007c562389e21ad8f98f814` |
+| Commit | `12ecc7ef5b17719fe94f985ecde1cb550e279718` |
+| Frozen at | 2026-11-22T19:58:53Z |
+| Amends | v1.3 |
+
+**Content.** Blueprint v5 Part F.2 as amended by Amendments 1, 2, 3 and 4, all
+recorded in the amendment log at the end of `docs/preregistration.md`.
+
+**What changed from v1.3.** Amendment 4, dated 2026-11-22, thirteen items,
+recorded in [#218](https://github.com/jsogarro/abacus/pull/218). Items 1 to 9
+and 11 to 13 were decided by Heera Mathew, and item 10 by the team (DU-010).
+Items 1 to 7 register the hyperparameter search that DU-007 approves, as
+PR-3.13 and PR-18.5 require. Items 8 to 10 record the measured fit rate and the
+device rule. Item 11 folds in four errata. Item 12 registers the Granger
+reference at h = 1, and item 13 the forecast-comparison battery of
+[#225](https://github.com/jsogarro/abacus/pull/225).
+
+1. **PR-11.1 and A-10, the tuned settings and the search.** Eight settings are
+   tuned over the fixed candidate values of DU-007: the AR-head short-lag
+   count, the volatility SD window, learning rate, hidden width, shared
+   dropout, the epoch budget, the forecast-all loss weight λ and the minimum
+   Granger residual df. The candidates are fixed joint profiles held in
+   `src/abacus_core/tuning/registry.py`, registry digest
+   `7f39ad8bfe56601a5f84491f894251d47d90358c95b9b7dea4b6cbcf3ca08ecb`. The
+   search runs on Arm 1 at N = 30 in eight cells, the four horizons by CPI-only
+   and forecast-all, as a head screen, an initial-profile pass and one
+   cross-block, and then stops. The winner of a cell is the complete candidate
+   with the minimum pooled MSE of the 3-seed ensemble-mean CPI forecast. Arms 2
+   to 5 and the N = 20 and N = 40 sensitivity inherit the selected settings and
+   are fitted anew without retuning. PR-11.1's middle cell is replaced, and
+   A-10's "Not a separately named, separately costed pre-registered exercise"
+   is withdrawn and annotated in place.
+2. **PR-3.8, the epoch budget.** The three bars stand: no early stopping, a
+   fixed epoch budget, no in-fold validation carve-out. The budget becomes a
+   tuned setting of 20 or 40 epochs per candidate profile, and the selected
+   profile's budget is frozen for the out-of-sample run. DU-007 supersedes
+   D-066's fixed 20 epochs only.
+3. **PR-10.3 and A-4, six head profiles.** The AR head's short-lag count (1, 3
+   or 6) and SD window (6 or 12 months) are tuned together as six joint
+   profiles. Three lags and 12 months is A-4's head and the baseline.
+4. **PR-15.6, A-14 and PR-18.5, seeds and the validation matrix.** The
+   out-of-sample run keeps five seeds. Validation-period tuning uses three and
+   runs on Arm 1 at N = 30 only, which is the reduction PR-18.5 requires to be
+   recorded, chosen on compute grounds. The budget is at most 24,000 validation
+   fits on 40 folds, of which at most 22,800 contribute a scored forecast under
+   PR-3.14's trim. Two de-escalation scenarios are pre-specified and inactive.
+5. **PR-11.3, minimum Granger residual df.** A new row. The floor below which a
+   pair is left untested (D-025) is tuned over 15, 20 and 30, with 30 the
+   baseline. PR-11.2's p = 6 and Fourier-2 and PR-7.5's q = 0.05 stay frozen.
+   One caveat is carried: the floor is selected by forecast loss, so q = 0.05
+   does not by itself guarantee nominal FDR for the selected graphs.
+6. **PR-14.3, A-13 and PR-1.5, benchmark tuning.** The bridge regression (six
+   profiles), SARIMA (four order rules) and XGBoost (13 profiles) are tuned per
+   horizon on validation folds only, by minimum pooled MSE on the common
+   scored-origin mask, with exact ties to the candidate ID that sorts first as
+   text (DU-009). One configuration per benchmark per horizon is frozen and
+   refitted out of sample, and validation and test metrics are never pooled.
+   One SARIMA fitting ladder applies on validation and test folds alike, with
+   S1 as the labelled fallback, and SARIMA estimates on as-of CPI levels
+   (DU-011). Each model is scored on every origin it forecast; a comparison
+   between two models, PR-1.5's gate included, uses the origins both reached
+   (D-094, corrected 2026-11-19). PR-14.3's "one configuration" is reworded to
+   "one feature pool".
+7. **PR-12.6, the auxiliary target.** A new row, closing §12. The forecast-all
+   label for a non-CPI node is the horizon-average change of its level
+   representation, entering the loss only when the node is present at the
+   origin and both endpoints are published by the cutoff or are verified DU-001
+   proxies. n_aux = K − 1 stays fixed when a node is masked. DU-007 resolves
+   D-063.
+8. **PR-18.3, the fit was timed.** PR-18.3 said no timing pilot would run. The
+   matrix has since been timed to size compute, on CPU in D-079 and on GPU in
+   D-084.
+9. **PR-18.2 and Amendment 3 item 6, the measured rate.** Amendment 3 item 6
+   said no fit had been timed on GPU. PR-18.2's four rates stay as the planning
+   ledger, and the rate measured on 8 and 9 November 2026 for the Arm 1 model
+   trained on CPI alone is recorded beside them as a measurement that is not
+   asserted.
+10. **PR-19.6, determinism is read per device class.** The same seed and
+    configuration produce identical numbers on a fresh machine of the same
+    device class. The registered run fits on CUDA only, in validation tuning
+    and out of sample alike, and CPU and CUDA numbers are neither equated nor
+    held to a tolerance. The team confirmed DU-008 on 2026-11-17 (DU-010).
+11. **A-9, A-6, the stretch table and V-5, four errata.** Found by the
+    Amendment 3 documentation sweep and ruled by Heera Mathew on
+    [#201](https://github.com/jsogarro/abacus/pull/201): A-9's frozen list
+    carries 5 construction-overlap pairs where the text said about 15; A-6's
+    analogy to tuning isolation no longer holds; stretch-table rows 43 and 44,
+    `SPGSCI` and `GOLDAMGBD228NLBM`, are dropped under A-8; and V-5's
+    availability check for the second is discharged by that drop.
+12. **PR-7.3, A-6.1 and DU-003, the Granger reference at h = 1.** The edge test
+    at h = 1 uses a restricted wild bootstrap of the HC3 Wald statistic:
+    Rademacher weights on the restricted residuals, 1,999 draws extended to
+    19,999 when p < 0.05, and a seed hashed from (fold, h, cause, effect)
+    (DU-003 as amended on 2026-11-21 in #224; DU-012). Its smallest p-value is
+    1/20,000, so the h = 1 BY count is floor-limited and reported as such. At
+    h = 3, 6 and 12 the test keeps fixed-b, with its shared-volatility rejection
+    rates disclosed in D-034. The h = 1 edges moved `EDGES_DIGEST` to
+    `ad3da7a483c2738af48bbbed962195c94a774434db8116bbf19ac43c7013c353`
+    (D-031). The BH family at q = 0.05 and DU-002 are unchanged, and no gate
+    limit was changed.
+13. **A-15, PR-1.5, PR-15.5 and PR-16, the forecast-comparison battery.**
+    Registered from #225's D-096, D-098 and D-099 (DU-013): Giacomini-White is
+    the primary test against every benchmark, with a fixed-b Monte Carlo
+    reference; Clark-West is supplementary, for the AR and SARIMA comparison
+    only; squared-error loss at alpha 0.10; HAC weight 1 on lags 1 to h − 1;
+    a non-positive variance refused, never floored; a tail-aware direction
+    guard; each pair on its own origins, with its counts reported; typed
+    not-estimable records, h = 12 descriptive and n_eff never used as T. The
+    freeze's MASE reference follows PR-15.1. No coverage floor is registered,
+    PR-16.3 stands, and no registered quantity, test, threshold or family
+    changes.
+
+**How the rows moved.** In Parts A to C every edit is a bracketed annotation
+appended to the passage it qualifies, with the original text unchanged: A-4's
+AR-head row, A-6, A-6.1's test-statistic row, A-9, A-10's table row and
+rationale, A-13's XGBoost row, A-14's seed-aggregation row, B.1's timing
+bullet, stretch-table rows 43 and 44, and V-5. In the Part F register PR-1.5,
+PR-3.8, PR-7.3, PR-10.3, PR-11.1, PR-14.3, PR-15.6, PR-18.2, PR-18.3, PR-18.5
+and PR-19.6 are rewritten in place and marked `[LOCKED - Amendment 4]`, and
+PR-11.3 and PR-12.6 are new rows. The version line at the head of the file
+moves from 1.3 to 1.4.
+
+**No ST-GNN test-period forecast error existed at the time of this amendment;
+benchmark test-period error did, and is disclosed.** The candidate registry was
+fixed on the #213 branch on 2026-11-06 and reached `main` byte-identical in
+`c5975a1` on 2026-11-14; its candidate tables are unchanged since, and its
+h = 1 reference constant changed in #224 (`5d40393`). No ST-GNN forecast error
+on a test origin had been computed. Timing runs fitted the test folds, on CPU
+under D-079 and on GPU on 8 and 9 November 2026, and wrote forecasts with no
+labels attached. For the benchmarks, the SARIMA and XGBoost pooled-error code
+has been on `main` since 2026-11-02, D-070's count dates from 2026-11-01, and
+four executed notebooks carrying pooled benchmark error were tracked on the
+#215 branch from 2026-11-09 until 2026-11-15. A repo-wide review on 17 and 18
+November 2026 fitted the benchmarks on test folds 40 to 103 to count
+convergence, and the rule that the SARIMA ladder applies on test folds was
+adopted after those counts were seen. The amendment discloses these as
+limitations of the benchmark tuning in item 6. D-069's withdrawn run stands as
+Amendment 3 disclosed it.
+
+The commit this entry cites touches `docs/preregistration.md` and
+`docs/DECISIONS.md`, where it adds DU-010, DU-012 and DU-013 and dated notes on
+D-024, D-027 and D-094.
+
+### Verify this entry
+
+```
+git show 12ecc7ef5b17719fe94f985ecde1cb550e279718:docs/preregistration.md | shasum -a 256
+```
+
+Expected output:
+
+```
+b3c206d9c3a47c19de52518a748b41a08a38da2df007c562389e21ad8f98f814  -
+```
+
+To confirm the cited commit is reachable from `main` rather than from a branch:
+
+```
+git merge-base --is-ancestor 12ecc7ef5b17719fe94f985ecde1cb550e279718 origin/main && echo ok
+```

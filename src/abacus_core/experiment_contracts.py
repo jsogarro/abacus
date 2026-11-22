@@ -426,10 +426,10 @@ class ExperimentRun:
     timestamp: datetime
     gpu_hours: float = 0.0
 
-    #: Pre-registration v1.3, receipted in `docs/preregistration.FROZEN.md` on #200
-    #: and citing commit 55c3313 on `main`. PR-19.7: a run that does not carry this
+    #: Pre-registration v1.4, receipted in `docs/preregistration.FROZEN.md` and
+    #: citing commit 12ecc7e on `main`. PR-19.7: a run that does not carry this
     #: digest is not a result.
-    FROZEN_PREREG_HASH: ClassVar[str | None] = "7b09a3c5febe9344709c74d4414bb51edaa386e19473c3e3691376669ad25ead"
+    FROZEN_PREREG_HASH: ClassVar[str | None] = "b3c206d9c3a47c19de52518a748b41a08a38da2df007c562389e21ad8f98f814"
 
     def __post_init__(self) -> None:
         # Identity inputs are pinned to one exact shape each. An abbreviated git
