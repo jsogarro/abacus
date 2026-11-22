@@ -1561,7 +1561,7 @@ print("folds", len(FOLD_ASOF), "records", len(records))
 
 # ## Phase 3 · Step 3.1 · Task 3.1.2 — Pairwise Granger HAC-robust Wald tests (Arm 1)
 # 
-# Rolling folds and pairwise Granger tests for Arm 1. The primary p-value is OLS F at h = 1 and fixed-b HAC at h = 3, 6 and 12.
+# Rolling folds and pairwise Granger tests for Arm 1. The primary p-value is a restricted wild bootstrap of the HC3 Wald statistic at h = 1 and fixed-b HAC at h = 3, 6 and 12 (N2).
 # 
 
 # In[ ]:
@@ -1573,6 +1573,7 @@ import pandas as pd
 import statsmodels.api as sm
 from scipy import stats
 from abacus_core.model.graph_parallel import KeyRecorder, parallel_map
+from abacus_core.model.wild_bootstrap import wild_hc3_pvalue
 from abacus_core.timing import FoldWindow, TimingPolicy, scoreable_validation_origins
 from abacus_core.experiment_contracts import (
     assert_embargo_sufficient,
@@ -1605,7 +1606,7 @@ def nw_bandwidth(h):
 
 def primary_reference(h):
     if h <= ORIGIN_STEP_MONTHS:
-        return "ols"
+        return "wild_hc3"
     return "fixedb"
 
 
@@ -1855,9 +1856,8 @@ def run_granger_family(d, z, fold, h, nodes, overlap_pairs, ref_cache, cpi_id="C
             continue
         hac = hac_wald_statsmodels(y, design, _CAUSE_COLS, bandwidth)
         ols = ols_f_test(y, design, _CAUSE_COLS)
-        if reference == "ols":
-            stat_primary = ols["stat_ols"]
-            p_raw = ols["p_ols"]
+        if reference == "wild_hc3":
+            stat_primary, p_raw = wild_hc3_pvalue(y, design, _CAUSE_COLS, f"{fold.fold_id}|{h}|{cause}|{effect}")
         else:
             stat_primary = hac["stat"]
             p_raw = fixedb_pvalue(hac["wald"], hac["n_obs"], bandwidth, ref_cache)
@@ -2079,13 +2079,13 @@ assert_fixedb_pins(FIXEDB_REF)
 print("t312_fixedb_pins_ok", sorted(FIXEDB_REF))
 
 assert [nw_bandwidth(t312_h) for t312_h in HORIZONS] == [4, 4, 5, 11]
-assert primary_reference(1) == "ols"
+assert primary_reference(1) == "wild_hc3"
 assert [primary_reference(t312_h) for t312_h in (3, 6, 12)] == ["fixedb", "fixedb", "fixedb"]
 assert primary_reference.__code__.co_argcount == 1
 t312_rule_globals = {"ORIGIN_STEP_MONTHS": 3}
 t312_rule = types.FunctionType(primary_reference.__code__, t312_rule_globals, "primary_reference")
-assert t312_rule(1) == "ols"
-assert t312_rule(3) == "ols"
+assert t312_rule(1) == "wild_hc3"
+assert t312_rule(3) == "wild_hc3"
 assert t312_rule(6) == "fixedb"
 
 t312_fourier = fourier2(pd.period_range("1990-01", periods=36, freq="M"))
@@ -2113,8 +2113,8 @@ t312_forward = t312_planted.loc[(t312_planted["cause"] == "x") & (t312_planted["
 t312_reverse = t312_planted.loc[(t312_planted["cause"] == "y") & (t312_planted["effect"] == "x")].iloc[0]
 assert t312_forward["p_raw"] < 0.01
 assert t312_reverse["p_raw"] > t312_forward["p_raw"]
-assert t312_forward["p_raw"] == t312_forward["p_ols"]
-assert t312_forward["stat_primary"] == t312_forward["stat_ols"]
+assert t312_forward["reference"] == "wild_hc3"
+assert t312_forward["p_raw"] != t312_forward["p_ols"]
 t312_planted_again = run_granger_family(
     t312_demo, t312_demo, t312_folds[1][0], 1, ["x", "y"], [], {}, cpi_id=None,
 )
@@ -2493,7 +2493,7 @@ t313_zero_results = pd.DataFrame({
     "p_raw": [0.5, 0.5],
     "p_F": [0.5, 0.5],
     "stat_primary": [1.0, 1.0],
-    "reference": ["ols", "ols"],
+    "reference": ["wild_hc3", "wild_hc3"],
 })
 t313_zero_es, t313_zero_rec = raw_arm1_edgeset(
     t313_zero_results, t313_demo_fold, 1, ["a", "b"], [],
@@ -2866,7 +2866,7 @@ t342_raw_record = {
     "node_set": ("A", "B", "C"),
     "N": 3,
     "arm_label": "arm1",
-    "reference": "ols",
+    "reference": "wild_hc3",
     "m_tested": 6,
     "n_bh": 1,
     "n_by": 1,
@@ -2972,10 +2972,10 @@ def synthetic_pair_pvalues(y, x, h, ref_cache):
     cause = _synthetic_frame(x)
     rows = effect.index[GRANGER_P - 1: len(effect) - h]
     dependent, design, _kept = pair_design(effect, cause, h, rows, 1.0)
-    ols = ols_f_test(dependent, design, _CAUSE)
     hac = hac_wald_statsmodels(dependent, design, _CAUSE, nw_bandwidth(h))
-    if primary_reference(h) == "ols":
-        p_raw = ols["p_ols"]
+    if primary_reference(h) == "wild_hc3":
+        key = hashlib.sha256(np.ascontiguousarray(dependent).tobytes() + design.tobytes()).hexdigest()
+        p_raw = wild_hc3_pvalue(dependent, design, _CAUSE, f"{key}|{h}")[1]
     else:
         p_raw = fixedb_pvalue(hac["wald"], int(hac["n_obs"]), nw_bandwidth(h), ref_cache)
     return float(p_raw), float(hac["p_F"])
@@ -3439,7 +3439,7 @@ t341_digest = edges_digest(FINAL_EDGES)
 t341_second_digest = edges_digest(t341_second)
 t341_clock = graph_wall("pass2", t341_clock)
 t341_serial_control(GRANGER_RESULTS, (0, len(FOLD_ASOF) // 2, len(FOLD_ASOF) - 1))
-EDGES_DIGEST = "24a0b19baffc3812729f13f67047e6aaac265408def651081dbce6bbc36f2cda"
+EDGES_DIGEST = "ad3da7a483c2738af48bbbed962195c94a774434db8116bbf19ac43c7013c353"
 assert edges_digest(FINAL_EDGES) == EDGES_DIGEST
 for t341_h in HORIZONS:
     t341_counts = [len(FINAL_EDGES[(t341_fold_id, t341_h)][0].edges) for t341_fold_id in range(len(FOLD_ASOF))]

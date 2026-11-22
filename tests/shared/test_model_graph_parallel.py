@@ -319,7 +319,7 @@ NODES = ["CPIAUCNS", "A", "B", "C", "D", "E"]
 OVERLAP = [("C", "E")]
 HORIZONS = (1, 6)
 N_FOLDS = 3
-RECORDED_EDGES_DIGEST = "24a0b19baffc3812729f13f67047e6aaac265408def651081dbce6bbc36f2cda"
+RECORDED_EDGES_DIGEST = "ad3da7a483c2738af48bbbed962195c94a774434db8116bbf19ac43c7013c353"
 
 
 def cell_source(marker):
