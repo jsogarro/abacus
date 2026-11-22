@@ -470,7 +470,7 @@ reference at h = 1, and item 13 the forecast-comparison battery of
 13. **A-15, PR-1.5, PR-15.5 and PR-16, the forecast-comparison battery.**
     Registered from #225's D-096, D-098 and D-099 (DU-013): Giacomini-White is
     the primary test against every benchmark, with a fixed-b Monte Carlo
-    reference; Clark-West is supplementary, for the AR and SARIMA comparison
+    reference; Clark-West is supplementary, for the AR/SARIMA comparison
     only; squared-error loss at alpha 0.10; HAC weight 1 on lags 1 to h − 1;
     a non-positive variance refused, never floored; a tail-aware direction
     guard; each pair on its own origins, with its counts reported; typed
