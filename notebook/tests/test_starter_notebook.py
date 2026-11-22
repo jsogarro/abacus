@@ -44,6 +44,11 @@ READ_ONLY_CORE = (
     "abacus_core.benchmarks.xgboost_baseline", "abacus_core.benchmarks.harness",
     "abacus_core.benchmarks.bridge_baseline", "abacus_core.benchmarks.tuning",
     "abacus_core.evaluation",
+    # Task 6b.2.1's inference battery: pure statistics over frames it is handed.
+    # It reads no file, writes nothing and cannot materialize; its own imports
+    # (evaluation, and lazily tuning.benchmarks for the canonical benchmark ids)
+    # are relative imports inside abacus_core, which this guard already bypasses.
+    "abacus_core.inference",
     "abacus_core.tuning.oos",
     # Task 6a.EXE-PREGATE2's bundle cell: the bundle writer and loader, the graph
     # builder that produces all three floors, the provider's input record and the
@@ -51,6 +56,9 @@ READ_ONLY_CORE = (
     "abacus_core.tuning.benchmarks",   # the 5.1.1 cell calls sarima_adapter, the C.5 policy
     "abacus_core.tuning.bundle", "abacus_core.tuning.graph", "abacus_core.tuning.protocol",
     "abacus_core.tuning.providers", "abacus_core.tuning.registry",
+    # G2-2 ref 43: freeze-CLI input writers. They write JSON the caller names and
+    # freeze nothing; they cannot materialize.
+    "abacus_core.tuning.freeze_build",
 )
 CORE_SOURCE = ROOT / "src"
 

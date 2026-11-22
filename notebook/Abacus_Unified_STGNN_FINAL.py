@@ -6982,3 +6982,242 @@ if T6A_ROOT is not None:
     ).to_csv(T6A_ROOT / "benchmarks" / "sarima-fallbacks.csv", index=False)
     print("6a.2.4: benchmark panels, A-14 tables, paired-loss panels and the selection trace written under", T6A_ROOT)
 
+
+# In[ ]:
+
+
+# 6a.EXE-freeze-inputs (G2-2 ref 43): write the three files `tuning freeze` already reads.
+# Off by default. Set ABACUS_6A_WRITE_FREEZE_INPUTS=1 with ABACUS_6A_ROOT and ABACUS_6A_MASE_DIGEST.
+# Manifests are omitted unless all five recorded digests are supplied as env vars; missing ones are
+# not invented. A selected bridge row is written as not_evaluated. This cell does not freeze.
+import os
+from pathlib import Path
+
+from abacus_core.model.artefacts import read_benchmark_freeze
+from abacus_core.tuning.freeze_build import (
+    approved_mase_reference,
+    assemble_expect,
+    benchmark_status_from_harness,
+    write_freeze_input,
+)
+
+if os.environ.get("ABACUS_6A_WRITE_FREEZE_INPUTS") != "1":
+    print("6a freeze-inputs: skipped; set ABACUS_6A_WRITE_FREEZE_INPUTS=1 to write the freeze CLI files")
+else:
+    t6a_root = Path(os.environ["ABACUS_6A_ROOT"])
+    t6a_inputs = t6a_root / "freeze-inputs"
+    t6a_inputs.mkdir(parents=True, exist_ok=True)
+    write_freeze_input(
+        t6a_inputs / "mase-reference.json",
+        approved_mase_reference(digest=os.environ["ABACUS_6A_MASE_DIGEST"]).to_dict(),
+    )
+    t6a_manifest_env = {
+        "code_digest": os.environ.get("ABACUS_6A_CODE_DIGEST"),
+        "data_digest": os.environ.get("ABACUS_6A_DATA_DIGEST"),
+        "backend_digest": os.environ.get("ABACUS_6A_BACKEND_DIGEST"),
+        "stationarity_digest": os.environ.get("ABACUS_6A_STATIONARITY_DIGEST"),
+        "overlap_pairs_digest": os.environ.get("ABACUS_6A_OVERLAP_PAIRS_DIGEST"),
+    }
+    t6a_manifests = {key: value for key, value in t6a_manifest_env.items() if value}
+    if t6a_manifests:
+        write_freeze_input(
+            t6a_inputs / "expect.json",
+            assemble_expect(manifests=t6a_manifests),
+        )
+    write_freeze_input(
+        t6a_inputs / "benchmark-status.json",
+        list(benchmark_status_from_harness(read_benchmark_freeze(t6a_root).configs)),
+    )
+    print("6a freeze-inputs: wrote", t6a_inputs)
+
+
+# ## Phase 6b — Task 6b.2.1 — Forecast-comparison significance battery
+# 
+# This section runs the A-15 pairwise significance battery: Giacomini-White as the primary test against each mandatory benchmark, with Clark-West and Diebold-Mariano (HLN) only where the registered dispatch allows them. Only h=6 can gate; h=1 and h=3 are inferential and h=12 is descriptive, so its p-values are diagnostic only and never a significance claim.
+
+# In[ ]:
+
+
+# 6b.2.1-smoke: a deterministic synthetic battery over all four horizons. It builds its own inline
+# frames on the notebook's month-end geometry, reads no file, fits nothing and draws no random number;
+# only h=6 is gated, and every printed line says this is not an empirical result.
+import numpy as np
+import pandas as pd
+
+from abacus_core import inference as t6b21_inference
+
+t6b21_horizons = (1, 3, 6, 12)
+assert t6b21_horizons == t6b21_inference.SUPPORTED_HORIZONS
+t6b21_benchmarks = t6b21_inference.mandatory_benchmarks()
+assert len(t6b21_benchmarks) == 6
+t6b21_origins = pd.date_range("2000-01-31", periods=96, freq="ME")
+assert bool(t6b21_origins.is_month_end.all())
+t6b21_positions = np.arange(len(t6b21_origins), dtype=np.float64)
+t6b21_target = 2.0 + np.sin(t6b21_positions / 3.0) + 0.05 * t6b21_positions
+t6b21_base = pd.DataFrame({
+    "fold_id": np.repeat(np.arange(4), 24),
+    "origin": t6b21_origins,
+    "target_value": t6b21_target,
+})
+t6b21_reports = {}
+for t6b21_h in t6b21_horizons:
+    t6b21_frame = t6b21_base.assign(h=t6b21_h)
+    t6b21_frames = {
+        "stgnn": t6b21_frame.assign(forecast=t6b21_target + 0.4 * np.sin(t6b21_positions / 8.0)),
+    }
+    for t6b21_offset, t6b21_benchmark in enumerate(t6b21_benchmarks):
+        t6b21_frames[t6b21_benchmark] = t6b21_frame.assign(
+            forecast=t6b21_target
+            + (0.9 + 0.2 * t6b21_offset) * np.sin(t6b21_positions / 8.0 + 1.1 + 0.2 * t6b21_offset),
+        )
+    t6b21_denominators = {(t6b21_fold, t6b21_h): 1.0 + 0.5 * t6b21_fold for t6b21_fold in range(4)}
+    assert all(np.isfinite(t6b21_scale) and t6b21_scale > 0 for t6b21_scale in t6b21_denominators.values())
+    t6b21_required = t6b21_base.assign(h=t6b21_h).loc[:, ["fold_id", "h", "origin"]]
+    t6b21_reports[t6b21_h] = t6b21_inference.compare(
+        t6b21_frames,
+        model_id="stgnn",
+        benchmarks=t6b21_benchmarks,
+        horizon=t6b21_h,
+        mase_denominators=t6b21_denominators,
+        required_origins=t6b21_required,
+        period="synthetic",
+        case="smoke",
+        arm="arm1",
+    )
+t6b21_gate = t6b21_inference.gating_verdict(t6b21_reports[6])
+assert tuple(sorted(t6b21_reports)) == t6b21_horizons
+assert all(len(t6b21_reports[t6b21_h].pairs) == len(t6b21_benchmarks) for t6b21_h in t6b21_horizons)
+assert all(t6b21_reports[t6b21_h].synthetic for t6b21_h in t6b21_horizons)
+t6b21_h12 = [t6b21_record for t6b21_pair in t6b21_reports[12].pairs for t6b21_record in t6b21_pair.statistics]
+assert any(t6b21_record.status == "estimable" for t6b21_record in t6b21_h12)
+assert all(
+    t6b21_record.status == "not_estimable"
+    or (t6b21_record.verdict == "descriptive" and t6b21_record.significant is None)
+    for t6b21_record in t6b21_h12
+)
+assert t6b21_gate.status in ("pass", "fail", "not_established")
+assert t6b21_gate.synthetic
+print("6b.2.1 smoke: synthetic battery over all four horizons; not an empirical result")
+for t6b21_h in t6b21_horizons:
+    print(f"  h={t6b21_h}: {len(t6b21_reports[t6b21_h].pairs)} pairs")
+print(f"6b.2.1 smoke: h=6 gate = {t6b21_gate.status} (synthetic - not an empirical result)")
+
+
+# In[ ]:
+
+
+# 6b.2.1-run: the off-by-default real-data path. With ABACUS_6B_INFERENCE=1 it reads the two verified
+# panels under ABACUS_6A_ROOT, requires ABACUS_6B_CASE and ABACUS_6B_ARM by name, and compares the
+# selected model against the six mandatory benchmarks on the notebook's own timing geometry. It fits
+# nothing, writes nothing, turns on no training flag and never falls back to synthetic or smoke.
+import os
+from pathlib import Path
+
+import pandas as pd
+
+from abacus_core import inference as t6b21_inference
+from abacus_core.model.artefacts import read_benchmark_freeze, read_panel
+from abacus_core.tuning.oos import load_authority
+
+if os.environ.get("ABACUS_6B_INFERENCE") != "1":
+    print("6b.2.1: skipped; set ABACUS_6B_INFERENCE=1 (with ABACUS_6A_ROOT, ABACUS_6B_CASE and ABACUS_6B_ARM) to read a verified panel pair")
+else:
+    t6b21_missing = [
+        t6b21_name
+        for t6b21_name in ("ABACUS_6A_ROOT", "ABACUS_6B_CASE", "ABACUS_6B_ARM")
+        if not os.environ.get(t6b21_name)
+    ]
+    if t6b21_missing:
+        raise RuntimeError(f"STOP-6B21-INPUT: set {t6b21_missing} to read a verified panel pair")
+    t6b21_period = os.environ.get("ABACUS_6B_PERIOD", "test")
+    if t6b21_period not in ("validation", "test"):
+        raise RuntimeError(f"STOP-6B21-INPUT: ABACUS_6B_PERIOD must be 'validation' or 'test', not {t6b21_period!r}")
+    t6b21_root = Path(os.environ["ABACUS_6A_ROOT"])
+    t6b21_case = os.environ["ABACUS_6B_CASE"]
+    t6b21_arm = os.environ["ABACUS_6B_ARM"]
+    t6b21_model_dir = t6b21_root / "panels" / "stgnn"
+    t6b21_benchmark_dir = t6b21_root / "panels" / f"benchmarks-{t6b21_period}"
+    for t6b21_dir in (t6b21_model_dir, t6b21_benchmark_dir):
+        if not t6b21_dir.is_dir():
+            raise RuntimeError(f"STOP-6B21-INPUT: no verified panel at {t6b21_dir}")
+    if t6b21_period == "test":
+        if not (os.environ.get("ABACUS_6A_FREEZE") and os.environ.get("ABACUS_6A_EXPECT")):
+            raise RuntimeError(
+                "STOP-6B21-INPUT: a test-period panel needs the tuning freeze it ran under: "
+                "set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT"
+            )
+        t6b21_freeze, t6b21_freeze_expect = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+        t6b21_model_freeze = t6b21_freeze.freeze_digest
+        t6b21_benchmark_freeze_path = t6b21_root / "benchmarks" / "freeze.json"
+        if not t6b21_benchmark_freeze_path.is_file():
+            raise RuntimeError(f"STOP-6B21-INPUT: no benchmark freeze at {t6b21_benchmark_freeze_path}")
+        t6b21_benchmark_freeze = read_benchmark_freeze(t6b21_root).digest
+    else:
+        t6b21_model_freeze, t6b21_benchmark_freeze = None, None
+    t6b21_model = read_panel(t6b21_model_dir, freeze_digest=t6b21_model_freeze)
+    t6b21_benchmark = read_panel(t6b21_benchmark_dir, freeze_digest=t6b21_benchmark_freeze)
+    t6b21_benchmarks = t6b21_inference.mandatory_benchmarks()
+    t6b21_reports = {}
+    for t6b21_h in HORIZONS:
+        if t6b21_period == "test":
+            t6b21_ids = set(t6a_test_ids[t6b21_h])
+            t6b21_required = pd.DataFrame(
+                [
+                    (t6b21_fold.fold_id, t6b21_h, t6b21_origin)
+                    for t6b21_fold in t312_folds[t6b21_h]
+                    if t6b21_fold.fold_id in t6b21_ids
+                    for t6b21_origin in t6b21_fold.test_origins
+                ],
+                columns=["fold_id", "h", "origin"],
+            )
+        else:
+            t6b21_trim = t312_trim[t6b21_h]
+            t6b21_position_fold = {
+                t6b21_position: t6b21_fold.fold_id
+                for t6b21_fold in t312_folds[t6b21_h]
+                for t6b21_position in t6b21_fold.test_positions
+            }
+            t6b21_required = pd.DataFrame(
+                [
+                    (t6b21_position_fold[t6b21_position], t6b21_h, t6b21_origin)
+                    for t6b21_position, t6b21_origin in zip(t6b21_trim.positions, t6b21_trim.origins)
+                ],
+                columns=["fold_id", "h", "origin"],
+            )
+        t6b21_model_rows = t6b21_model.panel.loc[
+            (t6b21_model.panel["h"] == t6b21_h)
+            & (t6b21_model.panel["case"] == t6b21_case)
+            & (t6b21_model.panel["arm"] == t6b21_arm)
+        ]
+        t6b21_benchmark_rows = t6b21_benchmark.panel.loc[t6b21_benchmark.panel["h"] == t6b21_h]
+        if t6b21_model_rows.empty or t6b21_benchmark_rows.empty:
+            raise RuntimeError(
+                f"STOP-6B21-INPUT: no h={t6b21_h} rows for case {t6b21_case!r} arm {t6b21_arm!r} under {t6b21_root}"
+            )
+        t6b21_reports[t6b21_h] = t6b21_inference.compare_panels(
+            t6b21_model_rows,
+            t6b21_benchmark_rows,
+            model_mase_reference=t6b21_model.mase_reference,
+            benchmark_mase_reference=t6b21_benchmark.mase_reference,
+            model_manifest=t6b21_model.manifest,
+            benchmark_manifest=t6b21_benchmark.manifest,
+            model_id="stgnn",
+            benchmarks=t6b21_benchmarks,
+            horizon=t6b21_h,
+            required_origins=t6b21_required,
+            period=t6b21_period,
+            case=t6b21_case,
+            arm=t6b21_arm,
+        )
+    for t6b21_h in HORIZONS:
+        t6b21_report = t6b21_reports[t6b21_h]
+        print(
+            f"6b.2.1 {t6b21_period}: h={t6b21_h} {len(t6b21_report.pairs)} pairs, "
+            f"{sum(t6b21_pair.paired_observations for t6b21_pair in t6b21_report.pairs)} paired observations"
+        )
+    if t6b21_period == "test":
+        t6b21_gate = t6b21_inference.gating_verdict(t6b21_reports[6])
+        print(f"6b.2.1 test: h=6 gate = {t6b21_gate.status}")
+    else:
+        print("6b.2.1 validation: the h=6 gate is not evaluated on validation rows")
+
