@@ -2030,6 +2030,8 @@ class GatingVerdictTests(unittest.TestCase):
             self.assertTrue(pair.mase_improvement, pair.benchmark_id)
             self.assertEqual(pair.gw_verdict, "win", pair.benchmark_id)
             self.assertEqual(pair.reasons, (), pair.benchmark_id)
+            self.assertGreater(pair.paired_observations, 0, pair.benchmark_id)
+            self.assertEqual(pair.required_origins, pair.paired_observations, pair.benchmark_id)
 
     # Kills the mutant that reads a tie as a beat: the gate needs a strict improvement.
     def test_one_median_tie_fails(self):
@@ -2316,6 +2318,53 @@ class GatingVerdictTests(unittest.TestCase):
         spliced = dataclasses.replace(report, pairs=report.pairs[:-1] + (malformed,))
         with self.assertRaisesRegex(ValueError, "malformed sample id"):
             inference.gating_verdict(spliced)
+
+    # Kills the mutant that drops the missing-mandatory guard: a five-pair
+    # all-win report would otherwise become a vacuous pass.
+    def test_refuses_a_missing_mandatory_benchmark(self):
+        report = self._report(*self._all_winning())
+        spliced = dataclasses.replace(report, pairs=report.pairs[:-1])
+        with self.assertRaisesRegex(ValueError, "missing mandatory"):
+            inference.gating_verdict(spliced)
+
+    # Kills the mutant that skips the registry-identity check.
+    def test_refuses_a_registry_mismatch(self):
+        report = self._report(*self._all_winning())
+        spliced = dataclasses.replace(
+            report, mandatory_benchmarks=report.mandatory_benchmarks[:-1],
+        )
+        with self.assertRaisesRegex(ValueError, "do not match the"):
+            inference.gating_verdict(spliced)
+
+    # Kills the mutant that keeps the last of two copies of one benchmark.
+    def test_refuses_a_duplicate_mandatory_benchmark(self):
+        report = self._report(*self._all_winning())
+        spliced = dataclasses.replace(report, pairs=report.pairs + (report.pairs[0],))
+        with self.assertRaisesRegex(ValueError, "repeats benchmark"):
+            inference.gating_verdict(spliced)
+
+    # Documents that the gate has no coverage floor: a mandatory pair that
+    # reached 8 of the required origins still gates, and the counts are visible.
+    def test_sparse_mandatory_coverage_exposes_paired_and_required_counts(self):
+        frames, required, denominators = self._all_winning()
+        total = len(required)
+        kept = 8
+        short = _replace_frame(
+            frames, "xgboost", frames["xgboost"].iloc[:kept].copy(),
+        )
+        report = self._report(short, required, denominators)
+        pair = _pair(report, "xgboost")
+        self.assertEqual(pair.paired_observations, kept)
+        self.assertEqual(pair.required_origins, total)
+        verdict = inference.gating_verdict(report)
+        self.assertIn(verdict.status, {"pass", "fail", "not_established"})
+        named = self._named(verdict, "xgboost")
+        self.assertEqual(named.paired_observations, kept)
+        self.assertEqual(named.required_origins, total)
+        for other in verdict.pairs:
+            if other.benchmark_id != "xgboost":
+                self.assertEqual(other.paired_observations, total, other.benchmark_id)
+                self.assertEqual(other.required_origins, total, other.benchmark_id)
 
 
 class DescriptiveHorizonTests(unittest.TestCase):

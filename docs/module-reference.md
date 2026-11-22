@@ -3918,7 +3918,8 @@ D-024's Granger tables.
   gate. `mase_improvement` is `None` when the pair's MASE is unavailable, and a
   tie is `False`: the gate needs a strict improvement. `gw_estimable` and
   `gw_verdict` describe the primary test only; supplementary statistics never
-  substitute for it.
+  substitute for it. `paired_observations` and `required_origins` are the pair's
+  overlap and design counts; the gate has no coverage floor.
 - `GatingVerdict`: the registered h=6 conjunction. `pass` means the conjunction
   was met on the supplied report, not that the model is better on every
   estimand, because GW tests mean squared loss while the MASE half tests a
@@ -4042,7 +4043,7 @@ D-024's Granger tables.
 
 ### Tests
 
-`tests/shared/test_inference.py` (104 cases) pins the numeric core and the
+`tests/shared/test_inference.py` (108 cases) pins the numeric core and the
 public contract: the Bartlett LRV against exact rationals and an independent
 pair-sum loop, the untapered overlap weights versus Bartlett, the registered bandwidth and its floor, the calendar-pair rule
 and misaligned positions, GW/DM+HLN/CW against their definitions and their
@@ -4052,7 +4053,9 @@ the alignment refusals (duplicate keys, one origin under two folds,
 contradictory targets, null or non-integral keys, mixed horizons, rows outside
 the design, self-comparison), scoreability and the pair-bound MASE, `n_eff`,
 the fixed dispatch and the tail-aware guard, the h=6 gate truth table and its
-precedence, the descriptive h=12 status, the month-start/month-end origin
+precedence, the three malformed-report refusals (missing mandatory, registry
+mismatch, duplicate), sparse mandatory coverage with exposed paired/required
+counts, the descriptive h=12 status, the month-start/month-end origin
 convention (the same months in either spelling give the same `sample_id` and
 statistics; a mid-month date raises; the notebook's real month-end geometry
 from `timing.build_monthly_folds` is accepted), and the panel adapter's
@@ -4063,7 +4066,9 @@ handling.
 pre-result finite-sample calibration: R=2000 Monte Carlo replications per
 design at each horizon, reporting null size with a 95% Wilson interval, power,
 the CW nested check and the calendar-gap diagnostic, and asserting that the
-plan's pre-result alarm for h=6 GW does not fire. It establishes that the
+plan's pre-result alarm for h=6 GW does not fire. Named `nonpositive_long_run_variance`
+refusals are allowed and bounded (at most 1% of R); size is still reported over
+all replications. It establishes that the
 registered tests are not obviously mis-sized on those designs; it is not a
 proof of universal validity.
 
@@ -4725,16 +4730,16 @@ and refuses one it cannot stand behind (D-P2.1).
 
 - `class FreezeBuildError(ValueError)`: a selection that cannot honestly become a freeze.
 - `approved_mase_reference(*, digest) -> MaseReference`: the registered MASE identity
-  (D-092 constants) plus the operator's hash of the scale table. The digest is
-  supplied, never invented.
+  (PR-15.1 matched-horizon random-walk training-window scale) plus the operator's
+  hash of the scale table. The digest is supplied, never invented.
 - `assemble_expect(*, manifests=None, geometry=None, masks=None) -> dict`: the
   `--expect` document from digests that already exist. A manifests block is all
   five fields or none; a partial set is refused rather than padded with
   placeholder hashes.
 - `benchmark_status_from_harness(configs) -> tuple[dict, ...]`: reshape
   `benchmarks/freeze.json` rows into the freeze CLI list. A selected bridge row
-  is recorded as `not_evaluated`; a missing `(family, h)` is `not_evaluated`, not
-  an invented winner.
+  is recorded as selected; a missing `(family, h)` is `not_evaluated`, not an
+  invented winner.
 - `write_freeze_input(path, payload) -> Path`: canonical JSON for one of those
   three files. It does not build a freeze.
 - `write_selection_receipt(selection_path, started_at_utc) -> str` and

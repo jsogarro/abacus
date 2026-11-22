@@ -402,10 +402,15 @@ class PairGateReason:
     ``mase_improvement`` is ``None`` when the pair's MASE is unavailable, and a
     tie is ``False``: the gate needs a strict improvement, so equal medians do
     not pass. ``gw_estimable``/``gw_verdict`` describe the primary test only;
-    supplementary statistics never substitute for it.
+    supplementary statistics never substitute for it. ``paired_observations``
+    and ``required_origins`` are the pair's overlap and design counts: the gate
+    currently has no coverage floor (a floor would be registered text), so a
+    sparse mandatory pair can still pass when MASE and GW both hold.
     """
 
     benchmark_id: str
+    paired_observations: int
+    required_origins: int
     mase_available: bool
     mase_improvement: bool | None
     gw_estimable: bool
@@ -1006,6 +1011,8 @@ def gating_verdict(report: BatteryReport) -> GatingVerdict:
         pair_reasons.append(
             PairGateReason(
                 benchmark_id=benchmark_id,
+                paired_observations=pair.paired_observations,
+                required_origins=pair.required_origins,
                 mase_available=mase_available,
                 mase_improvement=mase_improvement,
                 gw_estimable=gw_estimable,

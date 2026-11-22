@@ -879,17 +879,19 @@ class GuardTest(unittest.TestCase):
         self.assertIn("is not in freeze", str(caught.exception))
         self.assertEqual(record.cell(absent).cell.cell_id, "h3-forecast_all")
 
-    def test_a_bridge_benchmark_cannot_be_recorded_as_selected(self) -> None:
-        with self.assertRaises(FreezeViolation) as caught:
-            BenchmarkFreeze(
-                benchmark_id="bridge",
-                horizon=1,
-                status="selected",
-                candidate_id="B1",
-                detail="B1",
-                results_digest="e" * 64,
-            )
-        self.assertIn("no adapter", str(caught.exception))
+    def test_a_bridge_benchmark_can_be_recorded_as_selected(self) -> None:
+        selected = BenchmarkFreeze(
+            benchmark_id="bridge",
+            horizon=1,
+            status="selected",
+            candidate_id="B1",
+            detail="B1",
+            results_digest="e" * 64,
+        )
+        record = replace(synthetic_test_freeze(), benchmarks=(selected,))
+        self.assertTrue(check_freeze(record, ExpectedContext.approved()).ok)
+        self.assertEqual(record.benchmarks[0].status, "selected")
+        self.assertEqual(record.benchmarks[0].candidate_id, "B1")
 
     def test_a_blocked_benchmark_row_carries_no_result(self) -> None:
         blocked = BenchmarkFreeze(

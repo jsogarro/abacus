@@ -1283,10 +1283,10 @@ type BenchmarkStatus = Literal["selected", "not_evaluated"]
 class BenchmarkFreeze:
     """One tuned benchmark row for one horizon, selected or explicitly blocked.
 
-    ``status="not_evaluated"`` is a first-class outcome, not an omission: the
-    bridge adapter does not exist yet, so a freeze records that row as blocked
-    with its reason rather than as a completed benchmark.  ``__post_init__``
-    refuses a bridge row that claims to be selected.
+    ``status="not_evaluated"`` is a first-class outcome, not an omission: a
+    missing ``(family, h)`` is recorded as blocked with its reason rather than
+    as an invented winner. A selected bridge row is a completed selection — the
+    6a.2.4 adapter exists — and is recorded the same way as SARIMA and XGBoost.
     """
 
     benchmark_id: str
@@ -1308,11 +1308,6 @@ class BenchmarkFreeze:
             raise FreezeViolation(f"unknown benchmark status {self.status!r}")
         _require_text("benchmark detail", self.detail)
         if self.status == "selected":
-            if self.benchmark_id == "bridge":
-                raise FreezeViolation(
-                    "the bridge benchmark has no adapter yet; a freeze must record it as "
-                    "not_evaluated rather than as a completed selection"
-                )
             _require_text("benchmark candidate_id", self.candidate_id)
             _require_digest("benchmark results_digest", self.results_digest)
         else:
@@ -1871,13 +1866,6 @@ def check_freeze(record: FreezeRecord, expected: ExpectedContext) -> FreezeCheck
 
     for item in record.cells:
         _check_cell(item, expected, reasons)
-
-    for entry in record.benchmarks:
-        if entry.benchmark_id == "bridge" and entry.status == "selected":
-            reasons.append(
-                f"h{entry.horizon}: the bridge benchmark is recorded as selected but its "
-                "adapter does not exist"
-            )
 
     if not record.complete:
         reasons.append("the freeze records an incomplete result set")

@@ -12,8 +12,9 @@ WHAT THIS FILE CHARACTERISES
 
 WHAT IT DOES NOT ESTABLISH
     This is a finite menu of three nulls, one nested linear alternative and one
-    calendar diagnostic, not a proof of universal validity. Passing means the
-    prespecified h=6 alarm did not fire, no null silently refused a draw, and
+    calendar diagnostic, not a proof of universal validity.     Passing means the
+    prespecified h=6 alarm did not fire, every named refusal is a bounded
+    ``nonpositive_long_run_variance`` (D-099: Omega is never floored), and
     every fixed alternative leaned the prespecified way wherever its population
     signal makes the direction a design property (the nested alternative is
     reported, not required, at h=6 and h=12); it says nothing about
@@ -105,6 +106,10 @@ _Array = NDArray[np.float64]
 #: Independent replications per design. Prespecified: never lowered to make a
 #: rate look better, and never raised to chase a tighter interval.
 _REPLICATIONS: Final[int] = 2000
+#: Untapered overlap can refuse a minority of draws as non-positive Omega.
+#: Cap is 1% of R (20 of 2000); the observed cells were at most 6 of 2000.
+_OMEGA_REFUSAL: Final[str] = "nonpositive_long_run_variance"
+_MAX_OMEGA_REFUSAL_RATE: Final[float] = 0.01
 #: The single prespecified stream seed.
 _STREAM_SEED: Final[int] = 20261119
 #: ``(h, T)``: the retained evaluation months per horizon.
@@ -281,6 +286,21 @@ def _wilson_interval(
         proportion * (1.0 - proportion) / trials + z * z / (4.0 * trials * trials)
     )
     return (max(0.0, centre - spread / denominator), min(1.0, centre + spread / denominator))
+
+
+def _assert_bounded_omega_refusals(
+    case: unittest.TestCase, statistic: _StatisticResult, context: str,
+) -> None:
+    """Allow only named, bounded ``nonpositive_long_run_variance`` refusals.
+
+    A mass-refusal would still flatten the reported rate toward zero, so the
+    cap is 1% of the replications and any other reason is a failure.
+    """
+    extra = statistic.reasons - frozenset({_OMEGA_REFUSAL})
+    case.assertFalse(extra, context)
+    cap = max(1, int(_MAX_OMEGA_REFUSAL_RATE * statistic.replications))
+    case.assertLessEqual(statistic.not_estimable, cap, context)
+    case.assertGreater(statistic.replications - statistic.not_estimable, 0, context)
 
 
 def _alarm_threshold(replications: int = _REPLICATIONS) -> float:
@@ -811,12 +831,15 @@ def _assert_null_estimable(
     bandwidth is known to be biased at h>=3, so such an assertion would fail on a
     design property rather than on a defect.
 
-    What is asserted here is that no replication silently vanished into
-    ``not_estimable``: a null whose statistic refuses every draw would otherwise
-    report a flattering rate of zero. ``tests`` names the statistics this design
-    is registered to characterise; every other record it produces is still
-    reported. The CW design is asserted for Clark-West alone, because its nested
-    loss differential is not the non-nested design the plan fixes for a
+    What is asserted here is that refusals cannot silently eat the Monte Carlo.
+    The untapered overlap kernel (D-099) may refuse a minority of draws as
+    ``nonpositive_long_run_variance``; those are allowed, named and bounded
+    (at most 1% of R). Any other reason, or a mass-refusal, still fails. Size
+    itself is still reported over all replications so a cell that refused every
+    draw cannot hide as a rate of zero. ``tests`` names the statistics this
+    design is registered to characterise; every other record it produces is
+    still reported. The CW design is asserted for Clark-West alone, because its
+    nested loss differential is not the non-nested design the plan fixes for a
     Giacomini-White claim.
     """
     for name in tests:
@@ -829,7 +852,7 @@ def _assert_null_estimable(
             f"{design.replications} not_estimable {statistic.not_estimable} "
             f"reasons {sorted(statistic.reasons)} alpha {inference.ALPHA} {_RUNTIME}"
         )
-        case.assertEqual(statistic.not_estimable, 0, context)
+        _assert_bounded_omega_refusals(case, statistic, context)
         case.assertTrue(0 <= statistic.rejections <= design.replications, context)
         case.assertTrue(math.isfinite(statistic.rate), context)
 
@@ -869,7 +892,7 @@ def _assert_power(
             f"losses {statistic.losses} not_estimable {statistic.not_estimable} "
             f"alpha {inference.ALPHA} {_RUNTIME}"
         )
-        case.assertEqual(statistic.not_estimable, 0, context)
+        _assert_bounded_omega_refusals(case, statistic, context)
         expected = _EXPECTED_DIRECTION[(design.key, statistic.name)]
         if assert_direction:
             case.assertEqual(statistic.direction, expected, context)

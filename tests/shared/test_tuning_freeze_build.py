@@ -72,7 +72,7 @@ STARTED = "2026-01-01T00:00:00Z"
 WINNER = f"C-{BASELINE_HEAD_ID}-{BASELINE_NEURAL_ID}-G{INITIAL_DF_FLOOR}"
 MASE = MaseReference(
     reference_id="matched_random_walk_in_sample",
-    scale_rule="mean_absolute_naive_difference_seasonal_period_12",
+    scale_rule="mean_absolute_error_matched_horizon_random_walk_training_window",
     sample_start="2000-01",
     sample_end="2009-12",
     digest="5" * 64,
@@ -876,6 +876,10 @@ class FreezeInputWriterTests(unittest.TestCase):
         record = freeze_build.approved_mase_reference(digest=self.DIGEST)
         self.assertEqual(record.reference_id, freeze_build.MASE_REFERENCE_ID)
         self.assertEqual(record.scale_rule, freeze_build.MASE_SCALE_RULE)
+        self.assertEqual(
+            record.scale_rule,
+            "mean_absolute_error_matched_horizon_random_walk_training_window",
+        )
         self.assertEqual(record.sample_start, "2000-01")
         self.assertEqual(record.sample_end, "2009-12")
         self.assertEqual(record.digest, self.DIGEST)
@@ -895,7 +899,7 @@ class FreezeInputWriterTests(unittest.TestCase):
         document = freeze_build.assemble_expect(manifests=complete)
         self.assertEqual(document["manifests"], complete)
 
-    def test_benchmark_status_records_a_selected_bridge_as_not_evaluated(self) -> None:
+    def test_benchmark_status_records_a_selected_bridge_as_selected(self) -> None:
         from abacus_core.benchmarks.tuning import FrozenConfig
 
         configs = {
@@ -908,9 +912,9 @@ class FreezeInputWriterTests(unittest.TestCase):
         }
         rows = { (row["benchmark_id"], row["horizon"]): row for row in freeze_build.benchmark_status_from_harness(configs) }
         bridge = rows[("bridge", 6)]
-        self.assertEqual(bridge["status"], "not_evaluated")
-        self.assertIsNone(bridge["candidate_id"])
-        self.assertIsNone(bridge["results_digest"])
+        self.assertEqual(bridge["status"], "selected")
+        self.assertEqual(bridge["candidate_id"], "B1")
+        self.assertEqual(bridge["results_digest"], self.DIGEST)
         sarima = rows[("sarima", 6)]
         self.assertEqual(sarima["status"], "selected")
         self.assertEqual(sarima["candidate_id"], "S4")

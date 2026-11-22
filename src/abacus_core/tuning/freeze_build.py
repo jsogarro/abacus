@@ -78,6 +78,7 @@ from .freeze import (
 from ..experiment_contracts import ContractViolation
 from .candidate_ids import base_neural_id, profile_lambda
 from ..timing import VALIDATION_LABEL_BOUND
+from ..types import as_json_value
 from .protocol import HORIZONS, Cell, SearchPlan, VALIDATION_SEEDS
 from .registry import (
     FALLBACK_MIN_OBSERVATIONS,
@@ -109,10 +110,13 @@ __all__: tuple[str, ...] = (
 #: one field DU-008 depends on, and a single word there authorises the out-of-sample run.
 SELECTION_SEAL_FIELD: Final = "selection_digest"
 
-#: The approved MASE reference, as ``synthetic_test_freeze`` records it.  The
-#: denominators themselves are the notebook's; only their definition is here.
+#: The approved MASE reference the G2-2 writers stamp. The denominators themselves
+#: are the notebook's hashed table; the identity is PR-15.1's matched-horizon
+#: random-walk mean absolute error on each fold's training window, not D-092's
+#: seasonal-naive period-12 label. Sample bounds are the validation training span
+#: that table covers.
 MASE_REFERENCE_ID: Final = "matched_random_walk_in_sample"
-MASE_SCALE_RULE: Final = "mean_absolute_naive_difference_seasonal_period_12"
+MASE_SCALE_RULE: Final = "mean_absolute_error_matched_horizon_random_walk_training_window"
 MASE_SAMPLE_START: Final = "2000-01"
 MASE_SAMPLE_END: Final = VALIDATION_LABEL_BOUND
 _SHA256: Final = re.compile(r"^[0-9a-f]{64}$")
@@ -615,7 +619,7 @@ def assemble_expect(
             name: _require_digest(manifests[name], label=f"expect manifest {name}")
             for name in _MANIFEST_FIELDS
         }
-        FreezeManifests.from_dict(checked, "expect.manifests")
+        FreezeManifests.from_dict(as_json_value(checked), "expect.manifests")
         document["manifests"] = checked
     if geometry is not None:
         document["geometry"] = {
@@ -637,29 +641,23 @@ def benchmark_status_from_harness(
 ) -> tuple[dict[str, object], ...]:
     """Reshape ``benchmarks/freeze.json`` rows into the freeze CLI's benchmark-status document.
 
-    A selected bridge row is recorded as ``not_evaluated``: ``BenchmarkFreeze`` refuses a
-    completed bridge selection. A missing ``(family, h)`` is ``not_evaluated``, not an
-    invented winner. ``results_digest`` for a selected row is the harness ``config_hash``.
+    A selected bridge row is recorded as selected: the 6a.2.4 adapter exists and
+    PR-14.3's twelve freeze rows include the four bridge winners. A missing
+    ``(family, h)`` is ``not_evaluated``, not an invented winner.
+    ``results_digest`` for a selected row is the harness ``config_hash``.
     """
     rows: list[dict[str, object]] = []
     for benchmark_id in BENCHMARK_IDS:
         for horizon in HORIZONS:
             config = configs.get((benchmark_id, horizon))
-            if benchmark_id == "bridge" or config is None:
-                if benchmark_id == "bridge":
-                    detail = (
-                        "the bridge benchmark has no adapter yet; a freeze must record it "
-                        "as not_evaluated rather than as a completed selection"
-                    )
-                else:
-                    detail = "the harness freeze has no winner for this (benchmark, horizon)"
+            if config is None:
                 rows.append(
                     {
                         "benchmark_id": benchmark_id,
                         "horizon": horizon,
                         "status": "not_evaluated",
                         "candidate_id": None,
-                        "detail": detail,
+                        "detail": "the harness freeze has no winner for this (benchmark, horizon)",
                         "results_digest": None,
                     }
                 )
@@ -679,4 +677,4 @@ def benchmark_status_from_harness(
                     "results_digest": results_digest,
                 }
             )
-    return tuple(BenchmarkFreeze.from_dict(row).to_dict() for row in rows)
+    return tuple(BenchmarkFreeze.from_dict(as_json_value(row)).to_dict() for row in rows)
