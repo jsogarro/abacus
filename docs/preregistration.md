@@ -157,7 +157,7 @@ H0 : g_0 = ... = g_(p-1) = 0
 | :---- | :---- |
 | Lag order | p = 6, fixed ex ante, decoupled from h. PERMANENT — never tuned, never searched, not a hyperparameter (A-10). BIC-then-report-F is prohibited: the p-value is not uniform under the null when the lag was chosen on the same data, and BH would control nothing. |
 | Seasonal controls | Fourier-2 (4 terms) in EVERY equation, EVERY pair, EVERY horizon, BOTH arms. PERMANENT — never tuned (A-10). |
-| Test statistic | HAC-robust Wald, Newey–West, bandwidth L = max(h−1, 4). Mandatory: residuals are MA(h−1) by construction and the OLS F over-rejects badly. |
+| Test statistic | HAC-robust Wald, Newey–West, bandwidth L = max(h−1, 4). Mandatory: residuals are MA(h−1) by construction and the OLS F over-rejects badly. **[Amended by PR-7.3 under Amendment 4: at h = 1 the edge test uses the HC3 Wald statistic with a wild bootstrap reference.]** |
 | Test family | All ordered pairs, minus construction-overlap pairs (A-9), minus CPI components (Route A, A-4). Quarterly candidates tested at p_q = 2 in a separately-labelled low-power sub-family. m = 860 at N = 30. |
 | Multiplicity | BH q = 0.05, primary and permanent. No switching rule. BY (Benjamini–Yekutieli) survivor counts reported as a zero-cost standing diagnostic. |
 | Per-fold estimation | Edges re-estimated for every fold from that fold's training window only. |
@@ -936,7 +936,7 @@ Toda–Yamamoto (dead — cannot compose with a horizon-matched transformed targ
 | :---- | :---- | :---- |
 | PR-7.1 | Specification: π^h = α + Σβ_ℓπ_{t−ℓ} + Σγ_ℓx_{t−ℓ} + Fourier-2 + ε; H₀: all γ = 0 | [LOCKED] |
 | PR-7.2 | p = 6, fixed ex ante, decoupled from h. PERMANENT — never tuned, not a hyperparameter. BIC-then-report-F prohibited | [LOCKED] |
-| PR-7.3 | HAC-robust Wald, Newey–West, L = max(h−1, 4). Mandatory | [LOCKED] |
+| PR-7.3 | HAC-robust Wald, Newey–West, L = max(h−1, 4), at h = 3, 6 and 12. At h = 1, where the h-step windows do not overlap, the HC3 Wald statistic with a wild bootstrap reference (Amendment 4 item 12). Mandatory | [LOCKED - Amendment 4] |
 | PR-7.4 | Family: all ordered pairs minus construction-overlap pairs minus CPI components. Quarterly candidates at p_q = 2 in a separately-labelled low-power sub-family. m = 860 at N = 30 | [LOCKED — Amendment 3] |
 | PR-7.5 | BH q = 0.05, primary and permanent. No switching rule. BY survivor counts reported as a standing diagnostic only | [LOCKED] |
 | PR-7.6 | Arm 2 runs its own fully independent BH pass across the same m = 860 pairs | [LOCKED — Amendment 3] |
@@ -1573,22 +1573,26 @@ call. Item 10 re-times V-7 to follow D-046.
 
 **Amendment 4 · 2026-11-19 · decided by Heera Mathew, item 10 by the team (DU-010) · recorded in pull request #218**
 
-Four groups. Items 1 to 7 register the hyperparameter search that DU-007
+Five groups. Items 1 to 7 register the hyperparameter search that DU-007
 approves, as PR-3.13 and PR-18.5 require. Items 8 to 10 record the measured fit
 rate and the device rule. Item 11 folds in four errata. Item 12 registers the
-Granger reference at h = 1. DU-007, `src/abacus_core/tuning/`,
+Granger reference at h = 1. Item 13 registers the forecast-comparison
+battery of pull request #225. DU-007, `src/abacus_core/tuning/`,
 `src/abacus_core/model/aux_labels.py` and both digests are cited at `c5975a1`,
 the commit that merged #213 to main on 2026-11-14, here and in the rows this
 amendment edits. D-084 and DU-008 are cited at `912797b`, which merged #202 on
 2026-11-17. DU-009, first merged in `1101781` with #217 on 2026-11-16, is
 cited with its corrections of 2026-11-17 and 2026-11-18, and D-093 and D-094
-with it, at `84b4563`, which merged #222 to main on 2026-11-19. DU-010 and
-DU-011 are recorded in pull request #218, with this amendment. Two commits
-cited below are branch commits and cannot be reached from main. `a2b47d9` is
+with it, at `84b4563`, which merged #222 to main on 2026-11-19. DU-010,
+DU-011 and DU-012 are recorded in pull request #218, with this amendment.
+Two commits of merged pull requests cited below are branch commits and
+cannot be reached from main. `a2b47d9` is
 on the branch of pull request #213, and the registry file it fixed is
 byte-identical on main in #213's squash commit `c5975a1`. `791baa2` is on the
 branch of pull request #202, and its effect is on main in #202's squash commit
-`912797b`, where none of the four notebooks is tracked.
+`912797b`, where none of the four notebooks is tracked. Commits of the open pull
+requests #224 and #225 are cited as dated facts, at the head read on the
+date given.
 
 1. **PR-11.1 and A-10: the tuned settings and the search.** A-10 and PR-11.1
    name λ and hidden width. PR-3.13 has each phase's owner record the
@@ -1807,8 +1811,9 @@ branch of pull request #202, and its effect is on main in #202's squash commit
    adjusted table is computed on the origins all six benchmarks reached, and
    SARIMA still reads first-release CPI levels. The pairwise comparison code
    is built in the 6b task series (pull request #221). SARIMA's as-of input
-   is assigned to pull request #224, which at `8462dfc` does not yet carry it
-   and lands before the validation run starts.
+   is assigned to pull request #224. On 2026-11-22 #224's branch carries it at
+   `c6a6859` (commit `a9061fe`, L15), and #224 lands before the validation
+   run starts.
 
    PR-14.3's "one configuration" meant one feature pool, set against the
    dropped information-matched configuration. That stands: every XGBoost
@@ -1891,19 +1896,129 @@ branch of pull request #202, and its effect is on main in #202's squash commit
     both return HTTP 400 and are dropped under A-8. (d) V-5's
     `GOLDAMGBD228NLBM` availability check is discharged by (c).
 
-12. **PR-7.3 and DU-003: the Granger reference at h = 1.** DU-003 took the
-    h = 1 p-value from the plain OLS F test, because at h = 1 the dependent
-    windows do not overlap and there is no overlap-driven serial correlation
-    to correct. OLS F does not allow for heteroskedasticity: a diagnostic
-    reported in pull request #224 on 2026-11-18 found it rejecting a
-    shared-volatility null 37% of the time against a nominal 5%, which admits
-    spurious edges. The edge test at h = 1 therefore uses the fixed-b
-    (HAC-robust) reference of D-024, as at every other horizon (DU-011, ruled
-    by Heera Mathew on Slack, 2026-11-19). PR-7.3's HAC-robust Wald at every h
-    stands as written and now supplies the primary p-value at h = 1 too.
-    DU-002's sensitivity analysis is unchanged. As a dated fact, on
-    2026-11-19, the code change is assigned to pull request #224, which at
-    `8462dfc` does not yet carry it and lands before the validation run
-    starts.
+12. **PR-7.3, A-6.1 and DU-003: the Granger reference at h = 1.** DU-003
+    took the h = 1 p-value from the plain OLS F test, because at h = 1 the
+    dependent windows do not overlap and there is no overlap-driven serial
+    correlation to correct. OLS F does not allow for heteroskedasticity: a
+    diagnostic reported in pull request #224 on 2026-11-18 found it rejecting
+    a shared-volatility null 37% of the time against a nominal 5%, which
+    admits spurious edges. The edge test at h = 1 now uses a wild bootstrap of
+    the HC3 Wald statistic. At h = 3, 6 and 12 it keeps D-024's fixed-b
+    (HAC-robust) reference, and fixed-b's rejection rates under a
+    shared-volatility null are disclosed in D-034 (DU-011, ruled by Heera
+    Mathew on pull request #224, 2026-11-22). PR-7.3 and the A-6.1 test
+    statistic are amended at h = 1 only. The rows, the BH family at
+    q = 0.05 and DU-002's sensitivity analysis are unchanged. No gate limit
+    was changed.
+
+    The order of events, as dated facts. On 2026-11-19 Heera Mathew ruled
+    fixed-b at h = 1, as at every other horizon. On 2026-11-21 Jamal O'Garro
+    posted on pull request #224 the wild bootstrap of the HC3 Wald through
+    D-035's gates and Invariant 5 at h = 1, on seeds 0 to 999, with
+    B = 1,999 extended to 19,999 when p < 0.05:
+
+    | Gate at h = 1 | Wild bootstrap HC3 | Fixed-b (DU-003, seeds 0 to 199) | Limit |
+    |---|---|---|---|
+    | Mean false-discovery proportion | 0.053 (se 0.005) | 0.159 | 0.10 |
+    | Global-null rejection rate | 0.072 (se 0.008) | 0.225 | 0.075 |
+    | Invariant 5 | pass | not rerun | must pass |
+
+    The same day Heera Mathew asked for a dependent wild bootstrap of the
+    Bartlett HAC Wald (Shao, 2010) as the primary at h > 1 as well, subject to
+    D-035 at h = 6 and the D-029 synthetic tests. On 2026-11-22 Jamal O'Garro
+    posted those runs: "The wild bootstrap at h = 1 passes D-029 as well as
+    D-035, so it's ready to go into the notebook. The dependent wild
+    bootstrap at h > 1 does worse than fixed-b on both harnesses, and it
+    fails one D-029 gate". The fixed-b column of the first table is the
+    nightly run of 18 November, and of the second the staging figure recorded
+    in D-029:
+
+    | D-035 at h = 6 | Dependent wild bootstrap | Fixed-b | Limit |
+    |---|---|---|---|
+    | Mean false-discovery proportion (gated) | 0.088 (se 0.006) | 0.053 | 0.10 |
+    | Global-null rejection rate (reported) | 0.114 (se 0.010) | 0.076 | 0.075 |
+
+    | D-029 | Wild bootstrap (h = 1) / dependent wild bootstrap (h > 1) | Fixed-b | Gate | Result |
+    |---|---|---|---|---|
+    | (a) direction, h = 1, x → y / y → x | 1.00 / 0.07 | (OLS F) 1.00 / 0.07 | ≥ 0.95 / ≤ 0.15 | pass |
+    | (a) direction, h = 6, x → y / y → x | 0.83 / 0.08 | 0.74 / 0.05 | ≥ 0.50 / ≤ 0.15 | pass |
+    | (b) size, h = 1 | 0.056 (HAC F 0.189) | (OLS F) 0.059 | ≤ 0.10 | pass |
+    | (b) size, h = 3 | 0.074 (HAC F 0.152) | 0.0725 | ≤ 0.10 | pass |
+    | (b) size, h = 6 | 0.063 (HAC F 0.124) | 0.054 | ≤ 0.10 | pass |
+    | (b) size, h = 12 | 0.0525 (HAC F 0.156) | 0.035 | ≤ 0.05 | fail |
+    | (d) Invariant 5 economy, h = 1 | 0.97 | (OLS F) 0.96 | ≥ 0.90 | pass |
+
+    Heera Mathew ruled on pull request #224 at 00:57 UTC on 2026-11-22: "wild
+    bootstrap at h=1 only. Keep fixed-b at h>1. Disclose the shared-vol
+    tail." The D-029 failure at h = 12 does not apply, because fixed-b stays
+    the primary there. As a dated fact, on 2026-11-22, pull request #224 at
+    `c6a6859` registers fixed-b at h = 1 in `tuning/registry.py`
+    (`PRIMARY_REFERENCE_SHORT_HORIZON` is `fixed_b_hac`) and carries no wild
+    bootstrap code. The h = 1 notebook change, its regenerated export and a
+    new EDGES_DIGEST are to follow in #224, before the validation run starts.
+
+13. **A-15, PR-1.5, PR-15.5 and PR-16: the forecast-comparison battery.**
+    A-15 names the tests and leaves their construction open. Pull request
+    #225 (Task 6b.2.1) builds them in `src/abacus_core/inference.py` and
+    records the choices in D-096, D-098 and D-099, cited as numbered on its
+    branch at `9cfd717`. Heera Mathew asked that they be registered in this
+    amendment (DU-012). In #225's words:
+
+    (a) Scope and loss. "GW is the primary test against every benchmark
+    comparison, CW is supplementary and registered for the AR/SARIMA
+    comparison only" (D-096). "Squared error is retained for all three tests
+    as a pre-result choice" (D-096 (4)), at alpha 0.10.
+
+    (b) Giacomini-White. "The loss differential is regressed on a constant
+    and the constant-instrument Wald statistic is reported as its signed
+    square root z" (D-096 (1)). D-098 replaced the two-sided normal reference
+    D-096 first recorded: "`z` is still `mean(d)/sqrt(Ω/T)`; p is the Monte
+    Carlo tail of the scalar Bartlett Wald `z²` under Gaussian white noise,
+    `(#{W* ≥ z²} + 1)/(N+1)`, with `N = 200_000`", and "GW's fixed-b Monte
+    Carlo uses the same weights as Ω" (D-099). "DM+HLN stays HLN×t and CW
+    stays upper-tail normal" (D-099).
+
+    (c) Long-run variance. "L = max(h−1, floor(4(T/100)^(2/9))), fixed in
+    advance; a lag of j means j calendar months, not j surviving rows; every
+    autocovariance keeps the 1/T denominator over the observed count; gaps
+    remove pairs rather than shifting them together" (D-096 (3)). "Production
+    HAC (shared by GW, CW and DM+HLN) now puts weight 1 on lags `1 .. h−1`
+    and Bartlett only beyond that", and a non-positive Ω "is refused as
+    `nonpositive_long_run_variance`, never floored" (D-099). PR-16.4's
+    L ≥ h−1 holds.
+
+    (d) Direction. "GW and DM+HLN are two-sided and their sign carries
+    direction, so a rejection with negative z is a win and positive z a loss;
+    CW is upper-tail only and a rejection is evidence for the adjusted
+    alternative, while the lower tail is never turned into a manufactured
+    loss" (D-096 (2)). This is how PR-16.5's direction guard is applied.
+
+    (e) Pairs and the gate. "Each pair uses its own intersection of
+    model-scoreable, benchmark-scoreable and required origins (PR-14.3/D-094),
+    never a panel-wide intersection"; PR-1.5's gate "is the conjunction of a
+    strict median-of-folds MASE improvement and a directionally favourable GW
+    rejection at alpha 0.10 against all six mandatory benchmarks at h=6, a tie
+    is not a beat, `fail` precedes `not_established`, and a missing mandatory
+    member is malformed rather than a vacuous pass" (D-096 (6)).
+
+    (f) Estimability and reporting. A pair that cannot be estimated "yields a
+    typed `not_estimable` record with a named reason and no numeric claim,
+    never a made-up p-value; h=1 and h=3 are inferential but never gate and
+    h=12 is descriptive with `significant=None`; `n_eff = T_oos/h` is reported
+    and never used as T in the standard error; p-values are unadjusted for
+    multiplicity (Holm and the model confidence set are V5)" (D-096 (7)), as
+    PR-15.5 and PR-16.7 require.
+
+    PR-16.3 stands as written; D-096's dispatch table, which limits DM+HLN to
+    the XGBoost and UC-SV comparisons, is not registered here. No registered
+    quantity, test, threshold or family changes. D-098 and D-099 followed a
+    pre-result calibration alarm, Giacomini-White null rejection at h = 6
+    above 0.1201246 over 2,000 repetitions, which fired on all three null
+    designs under the first kernel (0.1505 to 0.1855). As dated facts, on
+    2026-11-22: a 2,000-repetition probe of the repaired kernel at h = 6,
+    called directly rather than through the calibration file, rejected at
+    0.0860, 0.0935 and 0.0960; the calibration file has not been run on the
+    repaired kernel; and #225 is a draft based on #221's branch, so D-096 to
+    D-099 are not on main.
 
 **No ST-GNN test-period forecast error existed at the time of this amendment; benchmark test-period error did, and is disclosed.** As dated facts. The candidate registry was fixed on the #213 branch on 2026-11-06 (`a2b47d9`) and reached main byte-identical in `c5975a1` on 2026-11-14. The registry is unchanged since `c5975a1`, on main at `84b4563`. No ST-GNN forecast error on a test origin has been computed: none is held in any file on main at `84b4563` or on the open branches of #216, #221, #223 and #224, as read on 2026-11-19. Timing runs fitted the test folds, D-079 on CPU and four GPU runs on 8 and 9 November 2026 (D-084), and wrote forecasts with no labels attached. For the benchmarks, the SARIMA and XGBoost pooled-error code has been on main since 2026-11-02 and D-070's count dates from 2026-11-01, both before the search proposal, recorded in DU-007 as approved 2026-11-04, and four executed notebooks carrying pooled benchmark MAE were tracked on the #215 branch from 2026-11-09 until 2026-11-15, when `791baa2` untracked them on the #202 branch, before #202 merged; none is tracked on main at `912797b` or at `84b4563`. A repo-wide review on 17 and 18 November 2026 fitted the benchmarks on test folds 40 to 103 to count convergence and scored keys. It fitted S1, S2 and S3 on every test fold at every horizon by the single direct fit and by the ladder: the direct fit failed on 18 to 32 of the 64 folds per rule and horizon, and the ladder on none. It also ran the notebook's benchmark cells with capped SARIMA and XGBoost candidate sets; test-fold forecasts and targets were held in memory, and only keys and scored flags were saved. No test-period forecast error was computed, printed or saved, with one qualification: a notebook run executed the Atkeson-Ohanian, seasonal naive, bridge and matched random walk cells over every fold, and its output file was deleted with only graph timing lines and a four-line tail read. A keyword scan of those four cells found no line that prints an error metric; the scan is not exhaustive. The same review ran that capped benchmark validation on folds 0 to 39, and saw its winners and validation errors, before this amendment. The rule that the ladder applies on test folds was adopted on 2026-11-18, after those test-fold convergence counts were seen. Earlier full notebook runs fitted the decomposition heads on every fold, folds 40 to 103 included, with nothing scored; on main at `84b4563` that fit is restricted to folds 0 to 39. These are disclosed as limitations of the benchmark tuning in item 6. D-069's withdrawn run stands as Amendment 3 disclosed it.
