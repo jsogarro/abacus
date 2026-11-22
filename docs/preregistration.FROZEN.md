@@ -492,17 +492,25 @@ moves from 1.3 to 1.4.
 **No ST-GNN test-period forecast error existed at the time of this amendment;
 benchmark test-period error did, and is disclosed.** The candidate registry was
 fixed on the #213 branch on 2026-11-06 and reached `main` byte-identical in
-`c5975a1` on 2026-11-14; its candidate tables are unchanged since, and its
-h = 1 reference constant changed in #224 (`5d40393`). No ST-GNN forecast error
-on a test origin had been computed. Timing runs fitted the test folds, on CPU
-under D-079 and on GPU on 8 and 9 November 2026, and wrote forecasts with no
-labels attached. For the benchmarks, the SARIMA and XGBoost pooled-error code
-has been on `main` since 2026-11-02, D-070's count dates from 2026-11-01, and
-four executed notebooks carrying pooled benchmark error were tracked on the
-#215 branch from 2026-11-09 until 2026-11-15. A repo-wide review on 17 and 18
-November 2026 fitted the benchmarks on test folds 40 to 103 to count
-convergence, and the rule that the SARIMA ladder applies on test folds was
-adopted after those counts were seen. The amendment discloses these as
+`c5975a1` on 2026-11-14; its candidate tables are unchanged since, and its h = 1
+reference constant changed in #224 (`5d40393`). No ST-GNN forecast error on a
+test origin had been computed; none is held on `main` at `48e8953` or on the
+#223 branch at `9f07952`, as read on 2026-11-22. Timing runs fitted the test
+folds, on CPU under D-079 and on GPU on 8 and 9 November 2026, and wrote
+forecasts with no labels attached. For the benchmarks, the SARIMA and XGBoost
+pooled-error code has been on `main` since 2026-11-02, D-070's count dates from
+2026-11-01, and four executed notebooks carrying pooled benchmark error were
+tracked on the #215 branch from 2026-11-09 until 2026-11-15. A repo-wide review
+on 17 and 18 November 2026 fitted the benchmarks on test folds 40 to 103 to
+count convergence, and the rule that the SARIMA ladder applies on test folds was
+adopted after those counts were seen. That review computed, printed and saved no
+test-period forecast error, with one qualification: a notebook run executed the
+Atkeson-Ohanian, seasonal naive, bridge and matched random walk cells over every
+fold, and its output file was deleted with only graph timing lines and a
+four-line tail read. The same review ran the capped benchmark validation on
+folds 0 to 39 and saw its winners and validation errors before this amendment,
+and earlier full notebook runs fitted the decomposition heads on every fold,
+folds 40 to 103 included, with nothing scored. The amendment discloses these as
 limitations of the benchmark tuning in item 6. D-069's withdrawn run stands as
 Amendment 3 disclosed it.
 
