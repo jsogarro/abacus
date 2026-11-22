@@ -300,3 +300,33 @@ everything under `.claude/skills/`.
   4) with everything tracked re-admitted by explicit `!/path` negations
   further down. A new file needs its own negation line (and each parent
   directory's, for a nested path) or it will never be staged.
+
+## Accepted limitations
+
+The team reviewed these on 2026-11-19 (validation triage, #224) and chose not
+to fix them, or to fix them only if convenient. Don't raise them again in a
+review unless the code around them changes.
+
+- **Bundle re-seal** (`tuning/bundle.py:615`). A bundle that is edited and then
+  consistently re-sealed is accepted, including by `check-freeze --inputs`.
+  Getting there takes a deliberate edit; an honest run never does it.
+- **Editable manifest provenance** (`tuning/bundle.py:113`, `:119`, `:165`).
+  `load_bundle` doesn't check `code_commit` or `generated_at_utc`.
+  `run-validation` checks `code_digest`, the field that matters there.
+- **Selection re-seal** (`tuning/freeze_build.py:123`, `:532`;
+  `tuning/freeze.py:1406`). A re-sealed selection with a rewritten receipt is
+  accepted, and `selection_sha256` isn't checked. The SHA-256 recorded in
+  `docs/DECISIONS.md` after the run is the record.
+- **Freeze `test_only` flag** (`tuning/oos.py:28-33`; `tuning/freeze.py:1909-1922`).
+  A freeze rewritten with `test_only: false` passes `load_authority` and
+  `--require-real`. Making the repository tamper-proof is not a goal.
+- **Prereg pin skip** (`tuning/cli.py:404-405`; `experiment_contracts.py:432`).
+  The check is skipped when `FROZEN_PREREG_HASH` is `None`. The pin is set, so
+  the check runs. A re-pin must leave it set.
+- **S4 fallback label** (`benchmarks/sarima_baseline.py:325`). S1 is in S4's
+  grid, so the label can't fire while a usable fit exists. The code is
+  redundant but harmless.
+- **Optional tests.** The E12 guard (notebook, the head-fitting fold filter)
+  and `run_frozen_matrix`'s default device (`tuning/oos.py:85`) have no
+  dedicated test. Both guards are in place and the device default is `cuda`.
+  Add a test only if you are touching that code anyway.

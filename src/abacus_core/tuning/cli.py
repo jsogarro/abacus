@@ -182,6 +182,40 @@ def build_parser() -> argparse.ArgumentParser:
     freeze.add_argument(
         "--freeze-id", metavar="ID", required=True, help="the record's identifier"
     )
+    writers = commands.add_parser(
+        "write-freeze-inputs",
+        help="write the three freeze CLI inputs from recorded digests and the harness freeze",
+        description=(
+            "Write --mase-reference, --expect and/or --benchmark-status files the freeze "
+            "command already reads. Manifests are all five recorded digests or none; "
+            "missing ones are omitted, never invented. A selected bridge row is written "
+            "as not_evaluated. Nothing here builds a freeze or authorises out-of-sample."
+        ),
+    )
+    writers.add_argument("--mase-out", metavar="PATH", default=None, help="where to write the MASE reference JSON")
+    writers.add_argument(
+        "--mase-digest",
+        metavar="HEX",
+        default=None,
+        help="SHA-256 of the operator's MASE scale table; required with --mase-out",
+    )
+    writers.add_argument("--expect-out", metavar="PATH", default=None, help="where to write the expectation JSON")
+    for field in (
+        "code-digest", "data-digest", "backend-digest", "stationarity-digest", "overlap-pairs-digest",
+    ):
+        writers.add_argument(f"--{field}", metavar="HEX", default=None)
+    writers.add_argument(
+        "--benchmark-freeze",
+        metavar="PATH",
+        default=None,
+        help="root/benchmarks/freeze.json from the harness",
+    )
+    writers.add_argument(
+        "--benchmark-status-out",
+        metavar="PATH",
+        default=None,
+        help="where to write the benchmark-status JSON list",
+    )
     return parser
 
 
@@ -585,6 +619,62 @@ def _run_freeze_command(
     return 0
 
 
+def _run_write_freeze_inputs_command(arguments: argparse.Namespace) -> int:
+    """Write the freeze CLI's three input files from recorded values. Does not freeze."""
+    from .freeze_build import (
+        FreezeBuildError,
+        approved_mase_reference,
+        assemble_expect,
+        benchmark_status_from_harness,
+        write_freeze_input,
+    )
+
+    wrote: list[str] = []
+    try:
+        if arguments.mase_out is not None:
+            if arguments.mase_digest is None:
+                raise FreezeBuildError("--mase-out requires --mase-digest")
+            write_freeze_input(arguments.mase_out, approved_mase_reference(digest=arguments.mase_digest).to_dict())
+            wrote.append(f"mase-reference: {arguments.mase_out}")
+        manifests = {
+            "code_digest": arguments.code_digest,
+            "data_digest": arguments.data_digest,
+            "backend_digest": arguments.backend_digest,
+            "stationarity_digest": arguments.stationarity_digest,
+            "overlap_pairs_digest": arguments.overlap_pairs_digest,
+        }
+        supplied = {name: value for name, value in manifests.items() if value is not None}
+        if arguments.expect_out is not None:
+            write_freeze_input(
+                arguments.expect_out,
+                assemble_expect(manifests=supplied or None),
+            )
+            wrote.append(f"expect: {arguments.expect_out}")
+        if arguments.benchmark_status_out is not None:
+            if arguments.benchmark_freeze is None:
+                raise FreezeBuildError("--benchmark-status-out requires --benchmark-freeze")
+            from ..model.artefacts import read_benchmark_freeze
+
+            freeze_path = Path(arguments.benchmark_freeze)
+            if freeze_path.name != "freeze.json" or freeze_path.parent.name != "benchmarks":
+                raise FreezeBuildError("--benchmark-freeze must be a path ending in benchmarks/freeze.json")
+            stored = read_benchmark_freeze(freeze_path.parent.parent)
+            write_freeze_input(
+                arguments.benchmark_status_out,
+                list(benchmark_status_from_harness(stored.configs)),
+            )
+            wrote.append(f"benchmark-status: {arguments.benchmark_status_out}")
+    except (FreezeBuildError, OSError, ValueError) as error:
+        print(f"FAIL: {error}")
+        return 1
+    if not wrote:
+        print("FAIL: name at least one of --mase-out, --expect-out, --benchmark-status-out")
+        return 1
+    for line in wrote:
+        print(f"wrote {line}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     arguments = parser.parse_args(list(argv) if argv is not None else sys.argv[1:])
@@ -609,5 +699,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             arguments.freeze_id,
             arguments.allow_cpu_selection,
         )
+    if arguments.command == "write-freeze-inputs":
+        return _run_write_freeze_inputs_command(arguments)
     parser.error(f"unknown command {arguments.command!r}")
     return 2

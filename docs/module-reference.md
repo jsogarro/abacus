@@ -2966,6 +2966,28 @@ notebook's own definitions on a six-node synthetic economy with workers 1 and 3
 and requires identical tables, edges and digests, and equality with the original
 serial loop over a plain dict.
 
+### model/wild_bootstrap.py — Task 3.1.2 (N2, DU-003)
+
+The Arm 1 Granger primary p-value at h = 1. The notebook's `run_granger_family`
+and `synthetic_pair_pvalues` call it when `primary_reference(h)` is `"wild_hc3"`,
+and `tuning.graph` passes it into the namespace it builds from those cells. It
+reads no file and holds no state.
+
+- `wild_hc3_pvalue(y, design, cause_cols, key) -> tuple[float, float]`: the HC3
+  Wald statistic on the `cause_cols` block divided by its length, and a restricted
+  wild-bootstrap p-value. Residuals come from the fit without the cause block and
+  are flipped by Rademacher weights; the p-value is `(1 + hits) / (draws + 1)`
+  over `WILD_B` = 1,999 draws, extended on the same stream to `WILD_B_EXTENDED` =
+  19,999 when it is below `WILD_EXTEND_BELOW` = 0.05.
+- `wild_seed(key) -> int`: the first 8 bytes, little-endian, of the SHA-256 of
+  `f"{WILD_SEED_BASE}|{key}"` (`WILD_SEED_BASE` = 20261120). The notebook keys a
+  real pair as `fold|h|cause|effect` and a synthetic pair by a hash of its data,
+  so a pair's p-value does not depend on worker order (D-082).
+- `by_floor_limited(m, alpha) -> bool`: true when BY's first step over `m` tests,
+  `alpha / (m * H_m)`, is below the 1/20,000 p-value floor; false for `m` < 1.
+  The notebook prints how many h = 1 families it holds for (`t313_by_floor_limited`),
+  since their BY count reflects the draw count (DU-003).
+
 ### model/artefacts.py — Task 6a.2.5
 
 Per-fit artefacts for interpretability (7.2) and run identity (Invariant 7),
@@ -3417,6 +3439,14 @@ origin with the full expected column set under both the default and a wider
   exact AICc tie picks the same order `rank_aicc` would (HTM3 review
   of PR #217, M4: the nesting previously compared Q before D). S4 has one
   implementation: `tuning.benchmarks.sarima_order_selection` calls this function.
+- `asof_cpi_inputs(fold, cpi_level, cpi_known_at, asof_levels) -> (cpi_level,
+  cpi_known_at)` (DU-011): re-reads a first-disclosed CPI level series as the
+  other benchmarks see it. `asof_levels(date)` is the CPI level per reference
+  month as known on `date`; estimation positions take the snapshot at
+  `fold.test_start`, and each position `predict` folds in takes the snapshot
+  at the origin that folds it in (same release gate and walk as `predict`).
+  A month a snapshot lacks keeps its input value; `cpi_known_at` is returned
+  unchanged. The notebook's SARIMA cell passes its output to every fit path.
 - `AICC_METHOD_MAXITER = {"lbfgs": 200, "nm": 1000, "powell": 1000}`: the
   C.5-registered iteration cap per method; shared with
   `abacus_core.tuning.benchmarks.NUMERICAL_POLICY` (the 6a.EXE path), which
@@ -3457,12 +3487,14 @@ origin with the full expected column set under both the default and a wider
   disagree with the seed `Forecast` records.
 - `class FullPoolXGBoostBenchmark`: frozen dataclass, `model_id =
   "xgboost_full_pool"`.
-  - `fit(fold, horizon, features, target, *, seed=0, xgb_params=None) ->
-    FullPoolXGBoostBenchmark`: trains only on positions at or before
-    `last_label_eligible_origin(fold, horizon)` — the same bound Task
-    3.1.2's Granger screen reads, so the two arms never disagree about
+  - `fit(fold, horizon, features, target, target_known_at, *, seed=0,
+    xgb_params=None) -> FullPoolXGBoostBenchmark`: trains only on positions
+    at or before `last_label_eligible_origin(fold, horizon)` — the same bound
+    Task 3.1.2's Granger screen reads, so the two arms never disagree about
     which origins are admissible. A training row with a missing or
-    non-finite target is dropped, never invented.
+    non-finite target is dropped, never invented, and so is a row whose
+    `target_known_at` (its label's publication date, one per
+    `fold.month_ends` position) is after `fold.test_start` or missing.
   - `predict(features) -> list[Forecast]`: one `Forecast` per the fold's
     test origins; raises if `features` does not carry exactly the columns,
     in the same order, the model was fit on.
@@ -3513,32 +3545,44 @@ cross-model work.
 - `comparison_table(frames, *, mase_denominators, ao_model_id,
   prior_actuals=None) -> (table, common, missing)`: the A-14 metric table
   (MAE, RMSE, MASE mean and median across folds against the matched-RW
-  `mase_denominators`, a ratio against `ao_model_id`, directional accuracy on
-  inflation acceleration when `prior_actuals` is given, and
-  `n_eff = n_scored / h`), restricted to `common` so one benchmark's gap
-  never silently shrinks only its own average, and no model's average runs
-  over an origin another model never scored. `frames` must already be
-  restricted to one period (validation or test); this function pools nothing
-  and does not know which period it was given. Directional accuracy excludes
-  a row whose actual acceleration is exactly zero (there is no sign to get
-  right) rather than counting it as a hit or a miss, and is the
-  **acceleration** `sign(pi^h_t - pi^h_{t-h})`, never the degenerate
+  `mase_denominators`, directional accuracy on inflation acceleration when
+  `prior_actuals` is given, and `n_eff = n_scored / h`), restricted to
+  `common` so one benchmark's gap never silently shrinks only its own
+  average, and no model's average runs over an origin another model never
+  scored. The ratio against `ao_model_id` is **pairwise** (HTM3 review of PR
+  #221; corrects D-094's "origins every model reached" reading of this one
+  column): each model's MAE divided by AO's, restricted only to the origins
+  that model and AO share at that horizon, reusing
+  `evaluation.ratio_vs_reference` -- never narrowed by some third model's own
+  poor coverage. `n_paired` reports that pairwise count; `n_scored` still
+  reports the panel-wide common count the other columns use. `frames` must
+  already be restricted to one period (validation or test); this function
+  pools nothing and does not know which period it was given. Directional
+  accuracy excludes a row whose actual acceleration is exactly zero (there is
+  no sign to get right) rather than counting it as a hit or a miss, and is
+  the **acceleration** `sign(pi^h_t - pi^h_{t-h})`, never the degenerate
   YoY-level sign A-14 explicitly rejects.
 - `describe_missing(missing) -> list[str]`: one sorted line per missing
   `(fold_id, h, origin, model_id)` row, for the same incomplete-coverage
   report the two-benchmark comparison prints today.
-- `headline_table(frames, *, mase_denominators, ao_model_id, prior_actuals=None) -> pandas.DataFrame`:
+- `headline_table(frames, *, mase_denominators, ao_model_id, required, prior_actuals=None) -> pandas.DataFrame`:
   the same metric columns as `comparison_table`, computed per model on the origins
   that model scored, plus `n_required`, `n_missing` and `missing_folds` from
-  `coverage_table`. No intersection. Paired-loss columns are not here (D-094).
-- `coverage_table(frames) -> pandas.DataFrame`: per model and horizon, `n_required`,
-  `n_scored`, `n_missing` and the `missing_folds` ids. D-094 (Heera, 2026-11-18) settles
+  `coverage_table`. No intersection, except that `ratio_vs_ao` is the pairwise ratio
+  `comparison_table` reports. Paired-loss columns are not here (D-094).
+- `coverage_table(frames, *, required) -> pandas.DataFrame`: per model and horizon, `n_required`,
+  `n_scored`, `n_missing` and the `missing_folds` ids. `required` is the registered
+  `(fold_id, h, origin)` set (`validation_required_mask` or `test_required_mask`), never
+  the union of the frames, so a fold every model missed counts as missing for all of
+  them; a scored row outside `required` is refused. D-094 (Heera, 2026-11-18) settles
   parity: no benchmark and no model drops a fold because another could not forecast
   there, so the headline metric is computed on each model's own coverage and this table
-  is what tells a reader when two numbers are not like for like. `comparison_table` is
-  the **like-for-like** calculation, on the origins every model reached, and is the only
-  place paired-loss HAC uncertainty is reported — forecasts cannot be paired on an origin
-  one model lacks. Section 2.3's "same scored origin set" is read as a common mask
+  is what tells a reader when two numbers are not like for like. `comparison_table`'s
+  MAE/RMSE/MASE/directional_accuracy are the **like-for-like** calculation on the origins
+  every model reached, and is the only place paired-loss HAC uncertainty is reported --
+  forecasts cannot be paired on an origin one model lacks. Its `ratio_vs_ao` column is
+  pairwise instead (corrected 2026-11-19, HTM3 review of PR #221): see `comparison_table`
+  above. Section 2.3's "same scored origin set" is read as a common mask
   definition, not as a mandate to drop origins.
 - **A supervised h-step benchmark's sample ends h months after SARIMA's, and that is not
   leakage.** SARIMA fits levels at `fold.train_positions`; the bridge and XGBoost
@@ -3595,6 +3639,12 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   deduplicated set of folds the trim touches, not one entry per scored
   origin, so it cannot be zipped against `trim.origins` directly; this looks
   each scored position back up in `folds` instead.
+- `test_required_mask(folds, horizon, target_frame, *, exclude_unrealised=EXCLUDE_UNREALISED_TEST_ORIGINS, validation_through=2009-12-31) -> set[(fold_id, h, origin)]`: the registered test-period keys at
+  `horizon`, from the folds' test positions after `validation_through`, never from the
+  benchmark frames. With `exclude_unrealised` (the module constant, `True`) an origin
+  whose label is missing or NaN in `target_frame` is left out, since no model can score
+  it. `coverage_table` and `headline_table` take this set (or
+  `validation_required_mask`'s) as `required`.
 - `select_candidate(family, h, required, evaluations, fallbacks=None) -> SelectionResult`:
   the minimum pooled MSE among candidates whose own scored rows cover
   `required` completely (an incomplete candidate is recorded as a
@@ -3614,6 +3664,11 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   tuple per candidate. A horizon is not handed another horizon's ids. The
   SARIMA validation cell calls it when it builds `select_candidate`'s
   `fallbacks`.
+- `sarima_fallback_frame(validation, test, winners) -> DataFrame`: one row
+  (`period`, `h`, `candidate_id`, `fold_id`) per fit that took C.5's airline
+  substitution: every candidate's validation folds via `fallback_ids_at_horizon`, and
+  the frozen winner's test folds at each horizon. It is the content of
+  `benchmarks/sarima-fallbacks.csv`.
 - `select_order_by_aicc(...) -> SarimaOrderSearchResult`: the one S4 search.
   Defined in `benchmarks/sarima_baseline.py`. `sarima_order_selection`'s S4 branch
   calls it and maps `candidates` into `SarimaCandidate`. The fallback arguments
@@ -3664,6 +3719,406 @@ deterministic tie-break, an incomplete candidate's ineligibility, restricting
 pooled MSE to `required` even with extra rows present, and the freeze/guard
 round trip including rejecting a changed candidate or changed parameters
 under the same candidate id.
+
+---
+
+## src/abacus_core/evaluation.py
+
+Tasks 6b.1.1, 6b.1.2. A-14's generic scorer: MASE with seed dispersion
+(6b.1.1) and the secondary RMSE/MAE/acceleration-DA/auxiliary-R^2 battery
+(6b.1.2; rank IC deferred to V2). Deliberately separate from
+`benchmarks.harness`: the harness is fixed to the six-benchmark adapter
+shape built for Task 6a.2.4's comparison table; this module is generic over
+any model's own per-seed forecasts, including the ST-GNN's once Task 6a.EXE
+produces them.
+
+### Public API
+
+Nothing here pools across horizons or scores a partial seed ensemble
+(HTM3/bonniewng review of PR #221, CRITICAL 1-3, HIGH 1): every per-row
+metric below requires an `h` column and raises if its frame holds more than
+one distinct value, and `mase_denominator`/`mase_score` key `denominators`
+by the composite `(fold_id, h)` pair, never `fold_id` alone, matching
+`benchmarks.harness`'s own `(fold_id, horizon_m)` key.
+
+- `mase_denominator(frame, fold, horizon, *, forecast_column="forecast") ->
+  float`: generalizes the notebook's own `mase_denominator_rw` (Task 5.1.4) --
+  mean absolute matched-horizon-RW training error, restricted to `fold`'s own
+  training origins at or before `last_label_eligible_origin(fold, horizon)`.
+  Raises if `frame` lacks an `h` column, if any row's `h` differs from
+  `horizon`, if no training row is eligible, or if every eligible error is
+  zero or non-finite (a scale of zero or less is not a valid MASE
+  denominator).
+- `MaseResult(mean, median, per_fold)`, `mase_score(frame, denominators, *,
+  forecast_column="forecast") -> MaseResult`: per-`fold_id` MASE (mean
+  absolute `frame` error divided by `denominators[(fold_id, h)]`), never
+  pooled into one ratio across folds -- a fold that is easy or hard must not
+  silently average into every other fold's own score. `denominators` is
+  keyed by the composite `(fold_id, h)` pair. Raises if `frame` holds more
+  than one horizon, has a NaN `fold_id`, names a `(fold_id, h)` missing from
+  `denominators`, or looks up a denominator that is non-finite or
+  non-positive.
+- `ratio_vs_reference(frame, reference_frame, *,
+  forecast_column="forecast") -> float`: `mae(model) / mae(reference)`,
+  restricted to the identical shared `(fold_id, h, origin)` row set between
+  the two frames -- raises unless they carry it, matching
+  `harness.comparison_table`'s own restriction to a common scoreable set
+  before any ratio is computed (never whatever rows each frame happens to
+  carry on its own). NaN (not a raise) when the reference's own MAE is zero,
+  since a zero-error reference denominator has no meaningful ratio.
+- `rmse(frame, *, forecast_column="forecast") -> float`, `mae(frame, *,
+  forecast_column="forecast") -> float`: plain error statistics over every
+  row in `frame`, restricted to the single horizon `frame` holds (raises
+  otherwise).
+- `directional_hits(frame, prior_actuals) -> pandas.DataFrame`: one row per
+  scoreable origin (`h`, `hit`, `counted`) saying whether the forecast's
+  acceleration sign matches the actual's. Public since 2026-11-19 (HTM3
+  review of PR #221, MEDIUM): previously lived as `benchmarks.harness`'s
+  private `_directional_hits`, which this module imported -- the generic
+  scorer depending on a benchmark-specific private helper inverted the
+  layering this module's own docstring claims. `harness.py` now imports
+  this definition instead, so the acceleration-sign rule stays singular
+  with the dependency pointing the intended direction.
+- `directional_accuracy(frame, prior_actuals, *,
+  forecast_column="forecast") -> float`: reuses this module's own
+  `directional_hits`, so the acceleration-sign definition stays singular
+  across `evaluation` and `benchmarks.harness`; restricted to the single
+  horizon `frame` holds (raises otherwise). `directional_hits` itself
+  requires an `h` column and reads a column literally named `"forecast"`;
+  `forecast_column` is renamed onto `"forecast"` internally before the
+  call, so a caller scoring a differently-named column (e.g.
+  `score_with_seed_dispersion(..., forecast_column="yhat")`) is not silently
+  scored against a stale `"forecast"` column instead. NaN when no row is
+  scoreable.
+- `r_squared(y_true, y_pred) -> float`: a generic auxiliary R^2, not specific
+  to CPI inflation forecasting; raises on a shape mismatch, no finite pair,
+  or an EXACTLY zero-variance `y_true` (D-063's caveat). A near-flat but
+  non-zero-variance target is not guarded against and can still return an
+  extreme value.
+- `ensemble_mean_forecast(seed_predictions, *, expected_seeds=OOS_SEEDS) ->
+  pd.Series`: the per-origin mean forecast across seeds. Raises unless
+  `seed_predictions` covers exactly `expected_seeds` (Amendment 4/#218/
+  PR-15.6: 5 seeds out of sample, 3 for validation -- pass
+  `expected_seeds=abacus_core.tuning.protocol.VALIDATION_SEEDS` there), every
+  seed shares the identical origin index, and every seed is finite
+  throughout; a partial ensemble (a missing seed, or one seed missing an
+  origin) is never silently averaged as if it were complete.
+- `SeedDispersion(ensemble_value, per_seed_values, dispersion)`,
+  `score_with_seed_dispersion(metric_fn, seed_predictions, frame, *,
+  forecast_column="forecast", expected_seeds=OOS_SEEDS) -> SeedDispersion`:
+  the primary value scores the **ensemble-mean forecast**, not an average of
+  each seed's own metric -- the two differ for any nonlinear metric.
+  `expected_seeds` is forwarded to `ensemble_mean_forecast`, so the same
+  seed-completeness requirement applies here. `dispersion` is the sample
+  standard deviation (`ddof=1`) of each seed's own `metric_fn` value, `0.0`
+  for a single seed when the caller explicitly declares
+  `expected_seeds=(that one seed,)`.
+- `n_eff(frame, horizon) -> float`: A-14's `n_eff ~= T_oos / h`, reported
+  alongside every significance statistic; matches
+  `benchmarks.harness.comparison_table`'s own `n_scored / h` convention,
+  generic over whichever already-scored frame the caller passes in. Raises
+  for a non-positive `horizon`.
+- `rank_ic(*args, **kwargs)`: raises `NotImplementedError` -- rank IC is V2
+  scope (Task 6b.1.2); not implemented in V1.
+
+### Tests
+
+`tests/shared/test_evaluation.py` (52 cases): PR-19.1(a)'s own invariant --
+the matched-horizon RW scored against itself over its own training window is
+exactly 1.000 (floating-point tolerance) on every one of `blueprint_folds`'
+104 folds at every horizon in `(1, 3, 6, 12)` -- plus `mase_denominator`'s
+raise cases (no eligible row, zero scale, missing `h` column, a mismatched
+horizon, the `target_known_at` publication filter actually changing the
+scale, and the cutoff's own inclusive `<=` boundary pinned against strict
+`<`), `mase_score`'s per-fold (never pooled) known-answer, missing-h,
+missing-denominator, multi-horizon-raises, NaN-`fold_id`-raises and
+negative-denominator-raises cases, plus two cases built specifically to kill
+mutants the review's mutation testing found surviving (unequal denominators
+so mean differs from a pooled ratio; a skewed fold set so mean differs from
+median), `ratio_vs_reference`'s known-answer, zero-reference-MAE,
+mismatched-row-set, missing-column, duplicate-row and
+disagreeing-target-value cases, `rmse`/`mae`'s known answer and
+multi-horizon-raises cases, `directional_accuracy`'s known answer,
+no-scoreable-row, multi-horizon-raises and `forecast_column`-is-honored
+cases, `r_squared`'s perfect/mean-prediction/shape-mismatch/zero-variance/
+no-finite-pair cases, `ensemble_mean_forecast`'s averaging, empty-mapping,
+partial-seed-set, missing-origin and non-finite-value raise cases,
+`score_with_seed_dispersion`'s ensemble-mean-vs-averaged-per-seed-error
+distinction, its sample-std dispersion, explicitly-declared-single-seed-zero,
+partial-seed-set-raises and seed-index-vs-frame-index-mismatch-raises
+cases, `n_eff`'s known answer, empty-frame, zero-horizon-raises and
+negative-horizon-raises cases, `rank_ic`'s `NotImplementedError`, and
+`Pr191bMonteCarloToleranceTests` (PR-19.1(b)'s synthetic Monte Carlo
+tolerance band: 600 replications at each of three horizons, scored through
+the full registered pipeline, checked against a closed-form band and shown
+to have power against a known mis-scaling).
+
+---
+
+## src/abacus_core/inference.py
+
+Task 6b.2.1. The A-15 forecast-comparison significance battery (PR-16.1–16.7;
+plan §3.8's D-6B.1–D-6B.7): for one selected model, case and arm, a registered
+set of pairwise tests beside the metric, each on that pair's own overlap, each
+with its own sample identity, HAC metadata and inferential-or-descriptive
+status. Giacomini-White (GW) is the primary test for every benchmark
+comparison. Clark-West (CW) is supplementary and registered for the AR/SARIMA
+comparison only. Diebold-Mariano with the Harvey-Leybourne-Newbold correction
+(DM+HLN) is supplementary and registered only where genuine non-nesting is
+established: the full-pool XGBoost comparison, and UC-SV if supplied. All three
+use squared error. Alpha is 0.10. h=6 is the sole gating horizon; h=1 and h=3
+are inferential but never gate; h=12 is descriptive. Nothing here fits,
+forecasts, tunes, or reads or writes a file. Compare is a pure function of the
+frames it is given. Giacomini-White's p-value is a deterministic Kiefer-Vogelsang
+(fixed-b) Monte Carlo of the scalar Wald under the production HAC kernel and
+Gaussian white noise, keyed by `(T, L, overlap)` — not a caller RNG and not
+D-024's Granger tables.
+
+### Public API
+
+- `ALPHA = 0.10`: the one registered level. `compare` takes no `alpha`
+  argument; the report carries the level it was computed at, and
+  `gating_verdict` refuses any other.
+- `SUPPORTED_HORIZONS = (1, 3, 6, 12)`: the four registered horizons. Any other
+  horizon raises rather than extrapolating the battery.
+- `GATING_HORIZON = 6`: the only horizon `gating_verdict` accepts. It is the
+  sole gating horizon (PR-15.5); h=1 and h=3 are inferential and h=12 is
+  descriptive.
+- `INFERENTIAL_HORIZONS = (1, 3, 6)`: horizons that may carry a win/loss
+  verdict. Only h=6 also enters the operational gate.
+- `DESCRIPTIVE_HORIZONS = (12,)`: h=12 reports its statistic and diagnostic
+  p-value with `significant=None` and no win/loss label; a small h=12 p is
+  never a significance claim.
+- `FRAME_COLUMNS = ("fold_id", "h", "origin", "target_value", "forecast")`:
+  the columns every member frame must carry. `origin` may be written on either
+  month boundary and is normalised to the month's first day before pairing.
+- `OPTIONAL_FRAME_COLUMNS = ("scored",)`: the optional boolean mask. When it is
+  absent, scoreability is inferred from finite target and forecast; when it is
+  present, an unscored row is excluded from the arithmetic even if its numbers
+  are finite, and a scored row with a non-finite value raises.
+- `DISPATCH`: the fixed benchmark-to-statistic table, never a caller option.
+  GW is registered everywhere; CW only for `sarima`; DM+HLN only for `xgboost`
+  and the optional `uc_sv`. There is no `nested=` flag, no caller-supplied
+  statistic list and no fallback from CW to DM; an unknown id raises, and
+  `uc_sv` is reported but never enters the gate.
+- `LossLabel = Literal["squared_error"]`: the one loss label. It is a label,
+  not a switch: no caller can select absolute loss or a different functional.
+- `InferenceRole = Literal["primary", "supplementary"]`: GW is `primary`; CW
+  and DM+HLN are `supplementary` and never substitute for GW.
+- `StatisticName = Literal["giacomini_white", "clark_west",
+  "diebold_mariano_hln"]`: the three registered statistics.
+- `FIXED_B_DRAWS = 200_000`, `FIXED_B_CHUNK = 10_000`, `FIXED_B_SEED_BASE =
+  20261120`: the textbook Kiefer-Vogelsang Monte Carlo for GW. Draw count and
+  chunk match D-024; the seed base is distinct so the tables are not Granger's.
+- `ReferenceDistribution = Literal["fixed_b_two_sided", "normal_two_sided",
+  "normal_upper_tail", "student_t_two_sided"]`: GW uses `fixed_b_two_sided`; the
+  upper tail is CW's alone; DM+HLN's Student t has T-1 degrees of freedom.
+- `EstimabilityStatus = Literal["estimable", "not_estimable"]`:
+  `not_estimable` means the sample cannot support the statistic at all, never
+  that the two procedures are equivalent.
+- `Verdict = Literal["win", "loss", "inconclusive", "not_estimable",
+  "descriptive"]`: the five possible labels. CW has no `loss` branch because
+  its lower tail is not tested; h=12 uses `descriptive`.
+- `GateStatus = Literal["pass", "fail", "not_established"]`: `fail` means the
+  conjunction was not met and does not establish inferiority;
+  `not_established` is not "equivalent".
+- `Period = Literal["synthetic", "validation", "test"]`: the report period.
+  `synthetic` marks a fixture report; its gate verdict carries the explicit
+  "not an empirical result" qualification.
+- `mandatory_benchmarks() -> tuple[str, ...]`: the six mandatory benchmark ids
+  in registry order, derived from `tuning.benchmarks.benchmark_catalogue` by
+  lazy import and cached, so this module imports without the benchmark adapters
+  or statsmodels. The registry order is pinned by a test; nothing is asserted
+  at import time.
+- `TestStatistic`: one pairwise test at one horizon, with its own paired-sample
+  metadata (`n_obs`, `n_eff`, `hac_lags`, `long_run_variance`), its reference
+  and degrees of freedom, its signed statistic, p-value, verdict and reason.
+  GW's p-value is the textbook Kiefer-Vogelsang (fixed-b) Monte Carlo of the
+  scalar Wald under the same HAC kernel as Omega, not a two-sided normal tail.
+  It is not exact under
+  arbitrary serial dependence, refit-induced parameter uncertainty, structural
+  breaks or model selection, and it is not adjusted for the six mandatory
+  comparisons. `mean_differential` is the
+  test's own differential (the squared-loss difference for GW and DM+HLN, CW's
+  adjusted difference for CW); `mean_squared_loss_difference` is always
+  `mean(e_A**2 - e_B**2)`, where a negative value favours the model. A
+  `not_estimable` record carries `None` in every numeric field, never a
+  made-up p-value.
+- `PairReport`: one model-benchmark pair at one horizon: coverage, two MASE
+  families and the statistics. `sample_id` hashes the sorted paired
+  `(fold_id, h, origin)` keys, so the metric and the statistics provably refer
+  to the same rows. `*_mase_*` is `evaluation.mase_score` on the pair-restricted
+  frame with one denominator mapping for both members (the gate's comparison);
+  `*_own_*` is the same scorer on each member's own finite scored rows, a
+  coverage-conditional description that is not comparable across pairs. The
+  two families are never mixed. Missing rows stay visible in
+  `missing_model_keys`, `missing_benchmark_keys` and `missing_fold_ids`, and a
+  pair with no overlap reports `None` MASE, never zero. `notes` carries
+  machine-readable tokens (`zero_overlap`, `calendar_gaps:N`,
+  `incomplete_folds:N`) and never changes an arithmetic result.
+- `BatteryReport`: the whole battery for one selected model, case and arm at
+  one horizon. It is a record of what was computed, not a success declaration:
+  apply `gating_verdict` separately. `provenance` is a tuple of pairs so the
+  record stays hashable and immutable. `synthetic` is set from the period
+  alone, so a synthetic report cannot masquerade as an empirical one.
+- `PairGateReason`: why one mandatory pair did or did not satisfy the h=6
+  gate. `mase_improvement` is `None` when the pair's MASE is unavailable, and a
+  tie is `False`: the gate needs a strict improvement. `gw_estimable` and
+  `gw_verdict` describe the primary test only; supplementary statistics never
+  substitute for it. `paired_observations` and `required_origins` are the pair's
+  overlap and design counts; the gate has no coverage floor.
+- `GatingVerdict`: the registered h=6 conjunction. `pass` means the conjunction
+  was met on the supplied report, not that the model is better on every
+  estimand, because GW tests mean squared loss while the MASE half tests a
+  median-of-folds absolute-error ratio; a MASE improvement with an inconclusive
+  GW can coexist. `fail` means the conjunction was not met and does not by
+  itself establish statistical inferiority. `not_established` is not
+  "equivalent". A synthetic report carries the explicit "not an empirical
+  result" qualification.
+- `compare(frames, *, model_id, benchmarks, horizon, mase_denominators,
+  required_origins, period, case, arm) -> BatteryReport`: the pure entry point.
+  It validates its inputs before any arithmetic and raises `ValueError` with
+  the model, horizon and key named for a malformed frame, a duplicate key or
+  origin, a contradictory target, a row outside `required_origins`, or a
+  non-finite or non-positive MASE denominator. Each comparison uses **that pair's** overlap
+  of model-scoreable, benchmark-scoreable and required origins (PR-14.3/D-094),
+  never a panel-wide intersection, so one poorly covered benchmark cannot
+  shrink another pair. A *valid* pair with no overlap, too few observations, a
+  degenerate variance or an unsupported HLN gap pattern returns a typed
+  `not_estimable` statistic with its coverage intact rather than raising. An
+  origin may be written on either month boundary and is normalised to the
+  month's first day before pairing. The result is a record, not a verdict.
+- `gating_verdict(report) -> GatingVerdict`: the six-mandatory-benchmark
+  conjunction at h=6. It implements no scorer and accepts no detached caller
+  boolean: each mandatory pair must show a strict median-of-folds MASE
+  improvement and an estimable GW whose verdict is `win` at alpha 0.10. `fail`
+  precedes `not_established`; a missing mandatory member is malformed, not a
+  vacuous pass; a duplicate, an unregistered benchmark list, an alpha other
+  than 0.10, a validation-period report, a horizon other than 6, or a mandatory
+  pair whose `sample_id` is not a 64-character lowercase SHA-256 digest raises.
+  The six ids are never required to agree: PR-14.3/D-094 intersect each pair on
+  its own origins, so a real panel with unequal coverage carries several ids
+  and is still gated. Supplementary CW/DM records never substitute for GW. A
+  synthetic report may exercise the rule but carries the "synthetic - not an
+  empirical result" qualification.
+- `compare_panels(model_panel, benchmark_panel, *, model_mase_reference,
+  benchmark_mase_reference, model_manifest, benchmark_manifest, model_id,
+  benchmarks, horizon, required_origins, period, case, arm) -> BatteryReport`:
+  the panel adapter over `compare` for persisted ST-GNN and benchmark panels.
+  It performs no file I/O and no fresh cryptographic verification: the
+  caller's verified readers own that, and a manifest handed to it is a
+  description, not a proof. A panel checksum proves consistency, not that a
+  forecast was the mean of a complete five-seed ensemble. The two freezes are
+  legitimately different digests and are never compared to each other. The
+  model panel must hold exactly one `model_id` and every row's requested
+  case/arm; the benchmark panel's rows are written with `case="cpi_only"` and
+  `arm="arm1"`, a writer convention the adapter ignores. A `smoke` manifest
+  maps to report period `synthetic` and to nothing else. MASE scales are merged
+  over the union of the two references' `(fold_id, h)` keys; a shared key must
+  carry exactly the same scale. The returned record's `scope` is
+  `panel/<period>/<case>/<arm>/h=<horizon>` and its `provenance` gains both
+  panel digests and row counts, sorted by key.
+
+### Invariants
+
+- The module is pure: it fits nothing, tunes nothing, reads no file, writes no
+  file and draws no random number. The one deferred import is the benchmark
+  registry, which only names ids.
+- Pairing is per pair. Every statistic and every pair-restricted MASE uses the
+  intersection of that pair's scoreable model rows, scoreable benchmark rows
+  and the design's required origins. There is no panel-wide common set and no
+  model's shortfall removes an origin from another pair's headline sample.
+- At a shared `(fold_id, h, origin)` key the two members' `target_value` must
+  agree to `atol=1e-12` with `rtol=0`; contradictory targets raise rather than
+  averaging. A frame may not repeat a `(fold_id, h, origin)` key, and one
+  monthly origin may not sit under two fold ids at one horizon.
+- Origins accept exactly a month boundary: the first or the last day of a
+  month, timezone-naive. Both spellings are normalised to the month's first
+  day before the duplicate checks, pairing, coverage and `sample_id`, so a
+  month-end frame and a month-start frame over the same months produce the
+  identical report. A mid-month date raises, naming the value.
+- The loss is squared error for all three tests. CW's adjustment is
+  MSPE-specific and is never applied to GW or DM. GW tests mean squared loss,
+  not the median-of-folds MASE functional; the two estimands can disagree in
+  sign, and MASE stays a separate gate requirement with its own denominator.
+- The HAC variance is a Newey-West scalar with
+  `L = max(h-1, floor(4*(T/100)^(2/9)))`, fixed in advance. Lags `1 .. h-1`
+  enter at weight 1 (the known MA overlap of h-step losses); lags beyond that,
+  up to `L`, keep the Bartlett taper `1 - j/(L+1)`. When `L = h-1` the kernel
+  is fully truncated. A lag of `j` means `j` calendar months, not `j`
+  surviving rows; every autocovariance keeps the `1/T` denominator over the
+  observed count; a gap removes pairs rather than shifting them together. The
+  observed-pair sum is implemented by placing centred residuals on the dense
+  monthly grid with unobserved slots zero, an algebraic rearrangement, not
+  imputation. Leading and trailing trimming is fine while the retained months
+  are consecutive. A negative sample autocovariance at full weight can make
+  Omega non-positive; that is refused, never floored. A non-rejection is not
+  evidence of no difference.
+- HLN assumes an evenly spaced h-step sample: a pair with an internal missing
+  month reports `not_estimable` with reason `irregular_hln_sample` rather than
+  compressing time.
+- A valid pair is `not_estimable`, with a named reason and no numeric claim,
+  for fewer than three observations, `T <= L+1`, a calendar span shorter than
+  `L+1`, a non-finite or non-positive long-run variance, or a variance
+  numerically indistinguishable from zero at the sample's own scale. A
+  zero-overlap pair keeps its coverage and reports `zero_overlap`. No epsilon
+  is added and no degenerate sample is reported as significant.
+- GW and DM+HLN are two-sided: the sign of the rejection carries the direction.
+  CW is read upper-tail only; its lower tail is never turned into a loss. The
+  one tail-aware guard applies this to every statistic, and h=12 overrides it
+  to `descriptive` with `significant=None`.
+- The dispatch is a fixed table. There is no `nested=` parameter, no
+  caller-supplied statistic list and no fallback from CW to DM; an unknown
+  benchmark id raises rather than guessing. `uc_sv` is optional and never
+  enters the gate.
+- The gate is the h=6 conjunction over the six mandatory benchmarks: a strict
+  median-of-folds MASE improvement and a directionally favourable GW rejection
+  at alpha 0.10 for every one. A tie is not a beat; `fail` precedes
+  `not_established`; a missing mandatory member is malformed, not a vacuous
+  pass; the six pairs carry their own sample ids and need not share one, so
+  unequal coverage gates normally while a malformed id is refused; a
+  validation-period report is refused; a synthetic report carries the explicit
+  qualification.
+- `n_eff = T_oos/h` is reported beside every estimable statistic and is never
+  used as `T` in the standard error, which divides by the observation count.
+  p-values are unadjusted for multiplicity: Holm and the model confidence set
+  are V5 scope.
+- A panel manifest's period is the report period's source. Both manifests must
+  record one and agree; `smoke` maps to `synthetic` and to nothing else; a
+  `validation` or `test` manifest must equal the requested period. The two
+  panel freezes are recorded, never compared.
+
+### Tests
+
+`tests/shared/test_inference.py` (108 cases) pins the numeric core and the
+public contract: the Bartlett LRV against exact rationals and an independent
+pair-sum loop, the untapered overlap weights versus Bartlett, the registered bandwidth and its floor, the calendar-pair rule
+and misaligned positions, GW/DM+HLN/CW against their definitions and their
+tail behaviour, the degenerate samples they refuse, numerical edge cases, the
+per-pair invariance that one badly covered model cannot change another pair,
+the alignment refusals (duplicate keys, one origin under two folds,
+contradictory targets, null or non-integral keys, mixed horizons, rows outside
+the design, self-comparison), scoreability and the pair-bound MASE, `n_eff`,
+the fixed dispatch and the tail-aware guard, the h=6 gate truth table and its
+precedence, the three malformed-report refusals (missing mandatory, registry
+mismatch, duplicate), sparse mandatory coverage with exposed paired/required
+counts, the descriptive h=12 status, the month-start/month-end origin
+convention (the same months in either spelling give the same `sample_id` and
+statistics; a mid-month date raises; the notebook's real month-end geometry
+from `timing.build_monthly_folds` is accepted), and the panel adapter's
+projection, scope, period resolution, MASE-union, provenance and freeze
+handling.
+
+`tests/heavy/test_inference_calibration.py` (7 cases, heavy tier only) is the
+pre-result finite-sample calibration: R=2000 Monte Carlo replications per
+design at each horizon, reporting null size with a 95% Wilson interval, power,
+the CW nested check and the calendar-gap diagnostic, and asserting that the
+plan's pre-result alarm for h=6 GW does not fire. Named `nonpositive_long_run_variance`
+refusals are allowed and bounded (at most 1% of R at h=6; at most 47 of 2000
+for Clark-West at h=12, the observed maximum on a full R=2000 run); size is
+still reported over all replications. It establishes that the
+registered tests are not obviously mis-sized on those designs; it is not a
+proof of universal validity.
 
 ---
 
@@ -3791,7 +4246,7 @@ imports a model.
   canonical JSON of every table plus the fixed constants — no `repr`, no
   timestamps, no paths — computed on each call from the arguments, which is
   what lets a test prove a one-field mutation moves it. The committed value is
-  `acf20d326de5c1c932b08a7004674f0070ab3d8f01221ca364a9cff2bf761181`, recorded
+  `7f39ad8bfe56601a5f84491f894251d47d90358c95b9b7dea4b6cbcf3ca08ecb`, recorded
   in DU-007.
 - `render() -> str`: the human-readable tables `python -m abacus_core.tuning
   registry` prints.
@@ -3961,6 +4416,9 @@ owns the step from "the canonical as-of histories and folds" to that bundle.
   `(horizon, fold id, floor)` triple, the floor is one of `DF_FLOORS`, the
   `FoldGraph.df_floor` equals its key's floor, and the fold is a validation fold
   at that horizon.
+  Each fold's geometry is also checked against the horizon it is filed under
+  (`assert_embargo_sufficient`, `assert_purge_matches_horizon`), so a fold
+  built for h=1 cannot be served at h=6; a violation raises `ContractViolation`.
   The bundle carries frames rather than ready-built `PanelTensor`s because
   D-044 makes the per-node scaler a fitted parameter of the fold: "It is fitted
   once, on the training rows of the history as known at the fold's first test
@@ -4140,7 +4598,8 @@ CPU-only by A-13 and no adapter accepts a device argument.
 - `xgboost_profile(x_id)`, `xgboost_params(profile)`,
   `xgboost_feature_depths(columns)`, `xgboost_feature_matches_profile(features,
   profile)`, `class XGBoostAdapterResult(benchmark, profile, params)` and
-  `xgboost_adapter(fold, horizon, features, target, seed, x_id)`: map an
+  `xgboost_adapter(fold, horizon, features, target, target_known_at, seed,
+  x_id)`: map an
   X1–X13 row onto `XGBOOST_FIXED_PARAMS` plus the profile's depth and tree
   count and reuse `FullPoolXGBoostBenchmark`. `require_cpu_only()` re-checks
   every parameter set this module can emit against the canonical CPU
@@ -4322,6 +4781,19 @@ Turns a recorded selection into the `FreezeRecord` PR-3.12's out-of-sample run n
 and refuses one it cannot stand behind (D-P2.1).
 
 - `class FreezeBuildError(ValueError)`: a selection that cannot honestly become a freeze.
+- `approved_mase_reference(*, digest) -> MaseReference`: the registered MASE identity
+  (PR-15.1 matched-horizon random-walk training-window scale) plus the operator's
+  hash of the scale table. The digest is supplied, never invented.
+- `assemble_expect(*, manifests=None, geometry=None, masks=None) -> dict`: the
+  `--expect` document from digests that already exist. A manifests block is all
+  five fields or none; a partial set is refused rather than padded with
+  placeholder hashes.
+- `benchmark_status_from_harness(configs) -> tuple[dict, ...]`: reshape
+  `benchmarks/freeze.json` rows into the freeze CLI list. A selected bridge row
+  is recorded as selected; a missing `(family, h)` is `not_evaluated`, not an
+  invented winner.
+- `write_freeze_input(path, payload) -> Path`: canonical JSON for one of those
+  three files. It does not build a freeze.
 - `write_selection_receipt(selection_path, started_at_utc) -> str` and
   `read_selection_receipt(selection_path) -> tuple[str, str]`: `run-validation` hashes the
   selection file's own bytes and writes `<path>.sha256`, one line `<sha256>  <utc>`.
@@ -4370,7 +4842,9 @@ imported inside their commands so `plan` keeps the lighter import surface.
 
 - `build_parser() -> argparse.ArgumentParser`: `plan`, `registry`,
   `check-freeze PATH [--expect FILE] [--require-real]`,
-  `run-validation --inputs PATH --device {cpu,cuda} --output PATH` and
+  `run-validation --inputs PATH --device {cpu,cuda} --output PATH`,
+  `write-freeze-inputs` (the three freeze-CLI input files; missing manifest
+  digests are omitted, never invented), and
   `freeze --inputs PATH --selection PATH --expect PATH --mase-reference PATH
   --benchmark-status PATH --out PATH --freeze-id ID [--allow-cpu-selection]`, and
   `check-freeze` gains `--inputs PATH`, which runs `verify_freeze_graphs` against a

@@ -11,6 +11,7 @@ from abacus_core.benchmarks.harness import (
     headline_table,
     split_validation_test, summarize, validate_benchmark_frame,
 )
+from abacus_core.experiment_contracts import ContractViolation
 
 
 class CoverageTableTests(unittest.TestCase):
@@ -30,7 +31,9 @@ class CoverageTableTests(unittest.TestCase):
         ])
 
     def test_a_model_that_missed_a_fold_is_reported_rather_than_removed(self):
-        table = coverage_table({"full": self.full, "short": self.short}).set_index("model_id")
+        table = coverage_table(
+            {"full": self.full, "short": self.short}, required=_keys(self.full),
+        ).set_index("model_id")
         self.assertEqual(int(table.loc["full", "n_required"]), 2)
         self.assertEqual(int(table.loc["full", "n_scored"]), 2)
         self.assertEqual(int(table.loc["full", "n_missing"]), 0)
@@ -45,6 +48,42 @@ class CoverageTableTests(unittest.TestCase):
         common, missing = common_scoreable({"full": self.full, "short": self.short})
         self.assertEqual(len(common), 1)
         self.assertEqual(len(missing["short"]), 1)
+
+    def test_a_registered_row_no_frame_carries_is_missing_for_every_model(self):
+        """The full-grid contract is enforced, not assumed: `required` is the registered set."""
+        absent = (2, 1, pd.Timestamp("2000-03-31"))
+        table = coverage_table(
+            {"full": self.full, "short": self.short}, required=_keys(self.full) | {absent},
+        ).set_index("model_id")
+        for model_id in ("full", "short"):
+            self.assertEqual(int(table.loc[model_id, "n_required"]), 3)
+        self.assertEqual(int(table.loc["full", "n_missing"]), 1)
+        self.assertEqual(table.loc["full", "missing_folds"], "2")
+        self.assertEqual(table.loc["short", "missing_folds"], "1;2")
+
+    def test_a_row_outside_required_is_not_counted_missing_for_anyone(self):
+        """An unrealised-label origin carried (unscored) by every frame is not required."""
+        unrealised = {"fold_id": 2, "h": 1, "origin": "2000-03-31", "target_value": np.nan, "forecast": 1.0}
+        frames = {
+            "full": _frame(self.full.to_dict("records") + [unrealised]),
+            "short": _frame(self.short.to_dict("records") + [unrealised]),
+        }
+        table = coverage_table(frames, required=_keys(self.full)).set_index("model_id")
+        self.assertEqual(int(table.loc["full", "n_required"]), 2)
+        self.assertEqual(int(table.loc["full", "n_missing"]), 0)
+        self.assertEqual(int(table.loc["short", "n_missing"]), 1)
+
+    def test_a_scored_row_outside_required_is_refused(self):
+        with self.assertRaisesRegex(ValueError, "outside required"):
+            coverage_table({"full": self.full}, required=_keys(self.short))
+
+    def test_required_has_no_default(self):
+        with self.assertRaises(TypeError):
+            coverage_table({"full": self.full})  # type: ignore[call-arg]
+
+
+def _keys(frame):
+    return {(int(r.fold_id), int(r.h), r.origin) for r in frame.itertuples()}
 
 
 def _frame(rows):
@@ -245,6 +284,33 @@ class ComparisonTableTests(unittest.TestCase):
         self.assertEqual(int(m_row["n_scored"]), 2)
         self.assertAlmostEqual(m_row["n_eff"], 2 / 6)
 
+    def test_mase_median_differs_from_mean_over_three_folds(self):
+        # Per-fold MASE 0, 0, 3: mean 1, median 0. Two folds cannot tell the two apart.
+        rows = [
+            {"fold_id": i, "h": 6, "origin": f"2000-0{i + 1}-28", "target_value": 2.0, "forecast": 2.0 + err}
+            for i, err in enumerate([0.0, 0.0, 3.0])
+        ]
+        m = _frame(rows)
+        denominators = pd.DataFrame({"fold_id": [0, 1, 2], "horizon_m": [6, 6, 6], "mase_denominator": [1.0] * 3})
+        table, _, _ = comparison_table({"m": m}, mase_denominators=denominators, ao_model_id="m")
+        row = table.iloc[0]
+        self.assertAlmostEqual(row["mase_mean"], 1.0)
+        self.assertAlmostEqual(row["mase_median"], 0.0)
+
+    def test_scored_fold_without_a_usable_mase_denominator_raises(self):
+        # Fold 1 is scored but has no denominator row (NaN), or a non-positive / non-finite one.
+        for bad in (None, np.nan, 0.0, -1.0, np.inf):
+            with self.subTest(denominator=bad):
+                denominators = pd.DataFrame({"fold_id": [0], "horizon_m": [6], "mase_denominator": [2.0]})
+                if bad is not None:
+                    denominators = pd.DataFrame(
+                        {"fold_id": [0, 1], "horizon_m": [6, 6], "mase_denominator": [2.0, bad]},
+                    )
+                with self.assertRaisesRegex(ContractViolation, "MASE denominator"):
+                    comparison_table(
+                        {"ao": self.ao, "m": self.m}, mase_denominators=denominators, ao_model_id="ao",
+                    )
+
     def test_ratio_vs_ao_with_nonzero_ao_error(self):
         ao = _frame([
             {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 3.0},
@@ -273,6 +339,37 @@ class ComparisonTableTests(unittest.TestCase):
         ao_row = table.loc[table["model_id"] == "ao"].iloc[0]
         self.assertEqual(int(ao_row["n_scored"]), 1)
 
+    def test_ratio_vs_ao_is_pairwise_not_narrowed_by_a_third_models_coverage(self):
+        """HTM3 review of PR #221 (blocking item 2): a third model's own poor
+        coverage must not degrade an unrelated pair's ratio. "weak" only
+        reaches fold 0, so the panel-wide common set (used by mae/rmse/mase)
+        narrows to fold 0 alone; "strong"'s own ratio against "ao" must still
+        use both folds, since "strong" and "ao" share both.
+        """
+        ao = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 0.0, "forecast": 1.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 0.0, "forecast": 4.0},
+        ])
+        strong = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 0.0, "forecast": 3.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 0.0, "forecast": 4.0},
+        ])
+        weak = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 0.0, "forecast": 1.0},
+        ])
+        table, common, missing = comparison_table(
+            {"ao": ao, "strong": strong, "weak": weak},
+            mase_denominators=self.mase_denominators, ao_model_id="ao",
+        )
+        # The panel-wide common set is narrowed to fold 0 by "weak" (used for mae/rmse/mase).
+        self.assertEqual(common, {(0, 6, pd.Timestamp("2000-01-31"))})
+        strong_row = table.loc[table["model_id"] == "strong"].iloc[0]
+        # Pairwise (both folds): strong mae = mean(3, 4) = 3.5; ao mae = mean(1, 4) = 2.5; ratio = 1.4.
+        # The old global-common reading (fold 0 only) would give 3.0 / 1.0 = 3.0 instead.
+        self.assertAlmostEqual(strong_row["ratio_vs_ao"], 3.5 / 2.5)
+        self.assertEqual(int(strong_row["n_paired"]), 2)
+        self.assertEqual(int(strong_row["n_scored"]), 1)  # panel-wide common set, unchanged meaning
+
     def test_a_model_missing_a_fold_still_has_headline_metrics_on_its_own_rows(self):
         ao = _frame([
             {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 2.0},
@@ -280,7 +377,9 @@ class ComparisonTableTests(unittest.TestCase):
         ])
         m = _frame([{"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 4.0}])
         frames = {"ao": ao, "m": m}
-        headline = headline_table(frames, mase_denominators=self.mase_denominators, ao_model_id="ao")
+        headline = headline_table(
+            frames, mase_denominators=self.mase_denominators, ao_model_id="ao", required=_keys(ao),
+        )
         adjusted, _, _ = comparison_table(
             frames, mase_denominators=self.mase_denominators, ao_model_id="ao",
         )
@@ -298,6 +397,24 @@ class ComparisonTableTests(unittest.TestCase):
         self.assertFalse(any("paired" in column or "hac" in column for column in headline.columns))
         self.assertNotIn("n_missing", adjusted.columns)
         self.assertNotIn("missing_folds", adjusted.columns)
+
+    def test_headline_ratio_vs_ao_is_the_pairwise_ratio(self):
+        # "m" scored fold 1, which AO missed, so the pair shares fold 0 alone: 6.0 / 2.0.
+        # Dividing m's own-origin MAE, mean(6, 18), by AO's shared-origin MAE gave 6.0.
+        ao = _frame([{"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 0.0, "forecast": 2.0}])
+        m = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 0.0, "forecast": 6.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 0.0, "forecast": 18.0},
+        ])
+        frames = {"ao": ao, "m": m}
+        headline = headline_table(
+            frames, mase_denominators=self.mase_denominators, ao_model_id="ao", required=_keys(m),
+        )
+        adjusted, _, _ = comparison_table(frames, mase_denominators=self.mase_denominators, ao_model_id="ao")
+        own = headline.loc[headline["model_id"] == "m"].iloc[0]
+        self.assertAlmostEqual(own["ratio_vs_ao"], 3.0)
+        self.assertAlmostEqual(own["mae"], 12.0)   # the model's own MAE still spans both folds
+        self.assertAlmostEqual(adjusted.loc[adjusted["model_id"] == "m"].iloc[0]["ratio_vs_ao"], 3.0)
 
     def test_partial_fold_gap_restricts_every_model_to_shared_origins(self):
         # Reviewer's reported case (PR #217 review): a three-origin fold where one model has

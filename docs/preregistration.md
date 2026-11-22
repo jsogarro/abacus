@@ -1580,22 +1580,26 @@ Granger reference at h = 1. Item 13 registers the forecast-comparison
 battery of pull request #225. DU-007, `src/abacus_core/tuning/`,
 `src/abacus_core/model/aux_labels.py` and the plan-record digest are cited at
 `c5975a1`, the commit that merged #213 to main on 2026-11-14, here and in the
-rows this amendment edits. The registry digest is cited at `dabd1e9`, the head
-of pull request #224 read on 2026-11-22, where the registry's h = 1 reference
-constant changed (DU-007, as amended on #224); its candidate tables are
+rows this amendment edits. The registry digest is cited at `5d40393`, the commit
+that merged #224 to main on 2026-11-22, where the registry's h = 1 reference
+constant changed (DU-007, as amended by #224); its candidate tables are
 unchanged since `c5975a1`. D-084 and DU-008 are cited at `912797b`, which merged #202 on
 2026-11-17. DU-009, first merged in `1101781` with #217 on 2026-11-16, is
 cited with its corrections of 2026-11-17 and 2026-11-18, and D-093 and D-094
 with it, at `84b4563`, which merged #222 to main on 2026-11-19. DU-010,
 DU-012 and DU-013 are recorded in pull request #218, with this amendment.
-DU-011 and the 2026-11-21 amendment of DU-003 are recorded in pull request
-#224.
-Two commits of merged pull requests cited below are branch commits and
+DU-011 and the 2026-11-21 amendment of DU-003 are cited at `5d40393`. D-094's
+correction for the ratio is cited at `ffa0c8e`, which merged #221 on 2026-11-22,
+and D-096 to D-100 at `48e8953`, which merged #225 on 2026-11-22.
+Four commits of merged pull requests cited below are branch commits and
 cannot be reached from main. `a2b47d9` is
 on the branch of pull request #213, and the registry file it fixed is
 byte-identical on main in #213's squash commit `c5975a1`. `791baa2` is on the
 branch of pull request #202, and its effect is on main in #202's squash commit
-`912797b`, where none of the four notebooks is tracked. Commits of open pull
+`912797b`, where none of the four notebooks is tracked. `34d617b` is a head of
+pull request #224 that was reviewed before #224 merged in `5d40393`. `e4ca535`
+is a head of pull request #225, and `src/abacus_core/inference.py` is
+byte-identical at it and in #225's squash commit `48e8953`. Commits of open pull
 requests are cited as dated facts, at the head read on the date given.
 
 1. **PR-11.1 and A-10: the tuned settings and the search.** A-10 and PR-11.1
@@ -1813,10 +1817,9 @@ requests are cited as dated facts, at the head read on the date given.
    implementation, the per-model, coverage and adjusted tables and the saved
    selection trace and fallbacks are on main at `84b4563`. On main the
    adjusted table is computed on the origins all six benchmarks reached, and
-   SARIMA still reads first-release CPI levels. The pairwise comparison code
-   is built in the 6b task series (pull request #221). SARIMA's as-of input
-   is assigned to pull request #224, which carries it at `dabd1e9`, its head
-   on 2026-11-22 (L15, DU-011), and lands before the validation run starts.
+   SARIMA still reads first-release CPI levels. On 2026-11-22 the pairwise
+   ratio reached main in `ffa0c8e` (#221), the per-pair MASE and gate in
+   `48e8953` (#225), and SARIMA's as-of input in `5d40393` (#224; L15, DU-011).
 
    PR-14.3's "one configuration" meant one feature pool, set against the
    dropped information-matched configuration. That stands: every XGBoost
@@ -1963,8 +1966,9 @@ requests are cited as dated facts, at the head read on the date given.
     tail." The D-029 failure at h = 12 does not apply, because fixed-b stays
     the primary there.
 
-    As dated facts, on 2026-11-22. Pull request #224 at `dabd1e9` carries the
-    change: `abacus_core.model.wild_bootstrap` implements the test, and
+    As dated facts, on 2026-11-22. Pull request #224, merged to main in
+    `5d40393`, carries the change: `abacus_core.model.wild_bootstrap`
+    implements the test, and
     `PRIMARY_REFERENCE_SHORT_HORIZON` in `tuning/registry.py` is
     `wild_bootstrap_hc3`, which moves the registry digest to
     `7f39ad8bfe56601a5f84491f894251d47d90358c95b9b7dea4b6cbcf3ca08ecb`
@@ -1975,15 +1979,15 @@ requests are cited as dated facts, at the head read on the date given.
     edge counts that BY is zero at h = 1 in folds 90 to 103, where fewer than
     seven pairs reach the floor, and that resolving BY's first step
     (7.93e-6 at m = 860) would need about 126,156 draws. The draw count was
-    kept at 1,999 and 19,999 after that was seen (`dabd1e9`), because the
+    kept at 1,999 and 19,999 after that was seen (`5d40393`), because the
     larger count "would cost more than the rest of this change saves" (Jamal
-    O'Garro). #224 lands before the validation run starts.
+    O'Garro).
 
 13. **A-15, PR-1.5, PR-15.5 and PR-16: the forecast-comparison battery.**
     A-15 names the tests and leaves their construction open. Pull request
     #225 (Task 6b.2.1) builds them in `src/abacus_core/inference.py` and
-    records the choices in D-096, D-098 and D-099, cited as numbered at
-    `e4ca535`, the head of #225 read on 2026-11-22. Heera Mathew asked that
+    records the choices in D-096, D-098 and D-099, cited as merged to main
+    in `48e8953` on 2026-11-22. Heera Mathew asked that
     they be registered in this amendment (DU-013). In #225's words:
 
     (a) Scope and loss. "GW is the primary test against every benchmark
@@ -2008,8 +2012,11 @@ requests are cited as dated facts, at the head read on the date given.
     and Bartlett only beyond that", and a non-positive Ω "is refused as
     `nonpositive_long_run_variance`, never floored" (D-099). Those refusals
     "are allowed, named and bounded: the heavy suite admits only that reason,
-    at most 1% of replications, and still reports size over all R so a
-    mass-refusal cannot hide as a zero rate" (D-099, corrected 2026-11-21).
+    and still reports size over all R so a mass-refusal cannot hide as a zero
+    rate" (D-099, corrected 2026-11-21). The heavy suite caps them at 20 of
+    2,000 replications in every cell except Clark-West at h = 12, which is
+    descriptive and capped at 47 of 2,000, the observed maximum (D-099,
+    corrected 2026-11-22).
     PR-16.4's L ≥ h−1 holds.
 
     (d) Direction. "GW and DM+HLN are two-sided and their sign carries
@@ -2048,10 +2055,10 @@ requests are cited as dated facts, at the head read on the date given.
     pre-result calibration alarm, Giacomini-White null rejection at h = 6
     above 0.1201246 over 2,000 repetitions, which fired on all three null
     designs under the first kernel (0.1505 to 0.1855). As dated facts, on
-    2026-11-22, at `e4ca535`: a reviewer's run of the calibration file on the
+    2026-11-22: a reviewer's run of the calibration file at `e4ca535` on the
     repaired kernel passed the h = 6 alarm on all three nulls. Outside the
     alarm's scope, and reported rather than gated, the same run gave DM+HLN
     rejection rates of 0.1260 at h = 6 and 0.1380 at h = 12 on N1 and 0.1420
     at h = 1 on N2, and GW 0.1335 at h = 1 on N2.
 
-**No ST-GNN test-period forecast error existed at the time of this amendment; benchmark test-period error did, and is disclosed.** As dated facts. The candidate registry was fixed on the #213 branch on 2026-11-06 (`a2b47d9`) and reached main byte-identical in `c5975a1` on 2026-11-14. The registry's candidate tables are unchanged since `c5975a1`; on pull request #224 at `dabd1e9` its h = 1 reference constant changed, first to `fixed_b_hac` and then to `wild_bootstrap_hc3` (DU-007). No ST-GNN forecast error on a test origin has been computed: none is held in any file on main at `84b4563` or on the branches of pull requests #221 at `b7bae32`, #223 at `9f07952`, #224 at `dabd1e9` and #225 at `e4ca535`, as read on 2026-11-22. Timing runs fitted the test folds, D-079 on CPU and four GPU runs on 8 and 9 November 2026 (D-084), and wrote forecasts with no labels attached. For the benchmarks, the SARIMA and XGBoost pooled-error code has been on main since 2026-11-02 and D-070's count dates from 2026-11-01, both before the search proposal, recorded in DU-007 as approved 2026-11-04, and four executed notebooks carrying pooled benchmark MAE were tracked on the #215 branch from 2026-11-09 until 2026-11-15, when `791baa2` untracked them on the #202 branch, before #202 merged; none is tracked on main at `912797b` or at `84b4563`. A repo-wide review on 17 and 18 November 2026 fitted the benchmarks on test folds 40 to 103 to count convergence and scored keys. It fitted S1, S2 and S3 on every test fold at every horizon by the single direct fit and by the ladder: the direct fit failed on 18 to 32 of the 64 folds per rule and horizon, and the ladder on none. It also ran the notebook's benchmark cells with capped SARIMA and XGBoost candidate sets; test-fold forecasts and targets were held in memory, and only keys and scored flags were saved. No test-period forecast error was computed, printed or saved, with one qualification: a notebook run executed the Atkeson-Ohanian, seasonal naive, bridge and matched random walk cells over every fold, and its output file was deleted with only graph timing lines and a four-line tail read. A keyword scan of those four cells found no line that prints an error metric; the scan is not exhaustive. The same review ran that capped benchmark validation on folds 0 to 39, and saw its winners and validation errors, before this amendment. The rule that the ladder applies on test folds was adopted on 2026-11-18, after those test-fold convergence counts were seen. Earlier full notebook runs fitted the decomposition heads on every fold, folds 40 to 103 included, with nothing scored; on main at `84b4563` that fit is restricted to folds 0 to 39. These are disclosed as limitations of the benchmark tuning in item 6. D-069's withdrawn run stands as Amendment 3 disclosed it.
+**No ST-GNN test-period forecast error existed at the time of this amendment; benchmark test-period error did, and is disclosed.** As dated facts. The candidate registry was fixed on the #213 branch on 2026-11-06 (`a2b47d9`) and reached main byte-identical in `c5975a1` on 2026-11-14. The registry's candidate tables are unchanged since `c5975a1`; in #224, merged in `5d40393`, its h = 1 reference constant changed, first to `fixed_b_hac` and then to `wild_bootstrap_hc3` (DU-007). No ST-GNN forecast error on a test origin has been computed: none is held in any file on main at `48e8953`, which carries #221, #224 and #225, or on the branch of pull request #223 at `9f07952`, as read on 2026-11-22. Timing runs fitted the test folds, D-079 on CPU and four GPU runs on 8 and 9 November 2026 (D-084), and wrote forecasts with no labels attached. For the benchmarks, the SARIMA and XGBoost pooled-error code has been on main since 2026-11-02 and D-070's count dates from 2026-11-01, both before the search proposal, recorded in DU-007 as approved 2026-11-04, and four executed notebooks carrying pooled benchmark MAE were tracked on the #215 branch from 2026-11-09 until 2026-11-15, when `791baa2` untracked them on the #202 branch, before #202 merged; none is tracked on main at `912797b` or at `84b4563`. A repo-wide review on 17 and 18 November 2026 fitted the benchmarks on test folds 40 to 103 to count convergence and scored keys. It fitted S1, S2 and S3 on every test fold at every horizon by the single direct fit and by the ladder: the direct fit failed on 18 to 32 of the 64 folds per rule and horizon, and the ladder on none. It also ran the notebook's benchmark cells with capped SARIMA and XGBoost candidate sets; test-fold forecasts and targets were held in memory, and only keys and scored flags were saved. No test-period forecast error was computed, printed or saved, with one qualification: a notebook run executed the Atkeson-Ohanian, seasonal naive, bridge and matched random walk cells over every fold, and its output file was deleted with only graph timing lines and a four-line tail read. A keyword scan of those four cells found no line that prints an error metric; the scan is not exhaustive. The same review ran that capped benchmark validation on folds 0 to 39, and saw its winners and validation errors, before this amendment. The rule that the ladder applies on test folds was adopted on 2026-11-18, after those test-fold convergence counts were seen. Earlier full notebook runs fitted the decomposition heads on every fold, folds 40 to 103 included, with nothing scored; on main at `84b4563` that fit is restricted to folds 0 to 39. These are disclosed as limitations of the benchmark tuning in item 6. D-069's withdrawn run stands as Amendment 3 disclosed it.

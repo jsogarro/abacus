@@ -46,6 +46,14 @@ ignore_missing_imports = true
 module = "threadpoolctl"
 ignore_missing_imports = true
 
+# scipy 1.13.1 ships no py.typed marker and no stub package is pinned; the
+# inference battery (Task 6b.2.1) needs scipy.stats' normal/t tails, which have
+# no typed alternative in the project's pins. Narrowly scoped to scipy itself,
+# exactly as the statsmodels override above -- not a project-wide relaxation.
+[[tool.mypy.overrides]]
+module = "scipy.*"
+ignore_missing_imports = true
+
 [tool.pydantic-mypy]
 init_typed = true
 init_forbid_extra = true
