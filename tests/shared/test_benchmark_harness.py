@@ -339,6 +339,37 @@ class ComparisonTableTests(unittest.TestCase):
         ao_row = table.loc[table["model_id"] == "ao"].iloc[0]
         self.assertEqual(int(ao_row["n_scored"]), 1)
 
+    def test_ratio_vs_ao_is_pairwise_not_narrowed_by_a_third_models_coverage(self):
+        """HTM3 review of PR #221 (blocking item 2): a third model's own poor
+        coverage must not degrade an unrelated pair's ratio. "weak" only
+        reaches fold 0, so the panel-wide common set (used by mae/rmse/mase)
+        narrows to fold 0 alone; "strong"'s own ratio against "ao" must still
+        use both folds, since "strong" and "ao" share both.
+        """
+        ao = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 0.0, "forecast": 1.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 0.0, "forecast": 4.0},
+        ])
+        strong = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 0.0, "forecast": 3.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 0.0, "forecast": 4.0},
+        ])
+        weak = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 0.0, "forecast": 1.0},
+        ])
+        table, common, missing = comparison_table(
+            {"ao": ao, "strong": strong, "weak": weak},
+            mase_denominators=self.mase_denominators, ao_model_id="ao",
+        )
+        # The panel-wide common set is narrowed to fold 0 by "weak" (used for mae/rmse/mase).
+        self.assertEqual(common, {(0, 6, pd.Timestamp("2000-01-31"))})
+        strong_row = table.loc[table["model_id"] == "strong"].iloc[0]
+        # Pairwise (both folds): strong mae = mean(3, 4) = 3.5; ao mae = mean(1, 4) = 2.5; ratio = 1.4.
+        # The old global-common reading (fold 0 only) would give 3.0 / 1.0 = 3.0 instead.
+        self.assertAlmostEqual(strong_row["ratio_vs_ao"], 3.5 / 2.5)
+        self.assertEqual(int(strong_row["n_paired"]), 2)
+        self.assertEqual(int(strong_row["n_scored"]), 1)  # panel-wide common set, unchanged meaning
+
     def test_a_model_missing_a_fold_still_has_headline_metrics_on_its_own_rows(self):
         ao = _frame([
             {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 2.0, "forecast": 2.0},
@@ -366,6 +397,24 @@ class ComparisonTableTests(unittest.TestCase):
         self.assertFalse(any("paired" in column or "hac" in column for column in headline.columns))
         self.assertNotIn("n_missing", adjusted.columns)
         self.assertNotIn("missing_folds", adjusted.columns)
+
+    def test_headline_ratio_vs_ao_is_the_pairwise_ratio(self):
+        # "m" scored fold 1, which AO missed, so the pair shares fold 0 alone: 6.0 / 2.0.
+        # Dividing m's own-origin MAE, mean(6, 18), by AO's shared-origin MAE gave 6.0.
+        ao = _frame([{"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 0.0, "forecast": 2.0}])
+        m = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 0.0, "forecast": 6.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 0.0, "forecast": 18.0},
+        ])
+        frames = {"ao": ao, "m": m}
+        headline = headline_table(
+            frames, mase_denominators=self.mase_denominators, ao_model_id="ao", required=_keys(m),
+        )
+        adjusted, _, _ = comparison_table(frames, mase_denominators=self.mase_denominators, ao_model_id="ao")
+        own = headline.loc[headline["model_id"] == "m"].iloc[0]
+        self.assertAlmostEqual(own["ratio_vs_ao"], 3.0)
+        self.assertAlmostEqual(own["mae"], 12.0)   # the model's own MAE still spans both folds
+        self.assertAlmostEqual(adjusted.loc[adjusted["model_id"] == "m"].iloc[0]["ratio_vs_ao"], 3.0)
 
     def test_partial_fold_gap_restricts_every_model_to_shared_origins(self):
         # Reviewer's reported case (PR #217 review): a three-origin fold where one model has

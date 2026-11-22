@@ -43,6 +43,7 @@ READ_ONLY_CORE = (
     "abacus_core.benchmarks.features", "abacus_core.benchmarks.sarima_baseline",
     "abacus_core.benchmarks.xgboost_baseline", "abacus_core.benchmarks.harness",
     "abacus_core.benchmarks.bridge_baseline", "abacus_core.benchmarks.tuning",
+    "abacus_core.evaluation",
     "abacus_core.tuning.oos",
     # Task 6a.EXE-PREGATE2's bundle cell: the bundle writer and loader, the graph
     # builder that produces all three floors, the provider's input record and the

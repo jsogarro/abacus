@@ -58,6 +58,7 @@ from typing import cast
 import numpy as np
 import pandas as pd
 
+from ..evaluation import directional_hits, ratio_vs_reference
 from ..experiment_contracts import ContractViolation
 
 BENCHMARK_FRAME_COLUMNS = ("fold_id", "h", "origin", "target_value", "forecast")
@@ -208,30 +209,6 @@ def split_validation_test(
     return candidate_validation.loc[keep], test
 
 
-def _directional_hits(frame: pd.DataFrame, prior_actuals: Mapping[int, "pd.Series[float]"]) -> pd.DataFrame:
-    """One row per scoreable origin: whether the forecast's acceleration sign matches the actual's."""
-    rows = []
-    for raw_h, group in frame.groupby("h"):
-        h = cast(int, raw_h)
-        prior = prior_actuals.get(h)
-        if prior is None:
-            continue
-        prior_origin = pd.DatetimeIndex(group["origin"]) - pd.offsets.MonthEnd(h)
-        prior_value = prior.reindex(prior_origin).to_numpy(dtype=float)
-        forecast = group["forecast"].to_numpy(dtype=float)
-        target = group["target_value"].to_numpy(dtype=float)
-        scoreable = np.isfinite(prior_value) & np.isfinite(forecast) & np.isfinite(target)
-        actual_accel = np.sign(target - prior_value)
-        forecast_accel = np.sign(forecast - prior_value)
-        tied = actual_accel == 0
-        hit = scoreable & ~tied & (actual_accel == forecast_accel)
-        counted = scoreable & ~tied
-        rows.append(pd.DataFrame({"h": h, "hit": hit, "counted": counted}, index=group.index))
-    if not rows:
-        return pd.DataFrame(columns=["h", "hit", "counted"])
-    return pd.concat(rows)
-
-
 def _assert_consistent_targets(frames: Mapping[str, pd.DataFrame]) -> None:
     """A-13: every benchmark forecasts the identical target object, so two models reporting a
     different ``target_value`` at the same ``(fold_id, h, origin)`` means one adapter read the
@@ -277,7 +254,7 @@ def _metric_rows(
     if frame.empty:
         return []
     work = frame.assign(_abs_error=(frame["forecast"] - frame["target_value"]).abs())
-    hits = _directional_hits(frame, prior_actuals or {})
+    hits = directional_hits(frame, prior_actuals or {})
     rows: list[dict[str, object]] = []
     for raw_h, group in work.groupby("h"):
         h = cast(int, raw_h)
@@ -313,6 +290,26 @@ def _ao_mae_by_h(frame: pd.DataFrame) -> pd.Series[float]:
     return frame.assign(_abs_error=(frame["forecast"] - frame["target_value"]).abs()).groupby("h")["_abs_error"].mean()
 
 
+def _pairwise_ratio_vs_ao(
+    frame: pd.DataFrame, ao_frame: pd.DataFrame, *, model_id: str, ao_model_id: str, horizon: int,
+) -> tuple[float, int]:
+    """This model's MAE divided by AO's, both restricted to the ``(fold_id, origin)``
+    rows this one pair actually shares at ``horizon`` -- never narrowed by a third
+    model's own coverage (HTM3 review of PR #221, blocking item 2; corrects D-094's
+    "origins every model reached" reading of the ratio column specifically). Reuses
+    ``evaluation.ratio_vs_reference`` so the two never drift onto different rules.
+    Returns ``(nan, 0)`` when the pair shares no row at this horizon.
+    """
+    model_keys = _scored_keys(frame, model_id=model_id)
+    ao_keys = _scored_keys(ao_frame, model_id=ao_model_id)
+    shared = {key for key in (model_keys & ao_keys) if key[1] == horizon}
+    if not shared:
+        return float("nan"), 0
+    model_restricted = _restrict(frame, shared)
+    ao_restricted = _restrict(ao_frame, shared)
+    return ratio_vs_reference(model_restricted, ao_restricted), len(shared)
+
+
 def comparison_table(
     frames: Mapping[str, pd.DataFrame],
     *,
@@ -326,12 +323,20 @@ def comparison_table(
     scale (one row per fold and horizon; see the matched-RW benchmark). MASE is computed per
     fold as that fold's mean absolute error over its denominator, then reported as both the mean
     and the median across folds, per horizon (A-14: "median-of-folds reported alongside mean").
-    The ratio against Atkeson-Ohanian is each model's mean absolute error divided by
-    ``ao_model_id``'s, both restricted to the same common rows, per horizon. Directional
-    accuracy (acceleration, never the level sign) is reported only when ``prior_actuals`` is
-    given; a horizon or model with no scoreable row reports NaN rather than a vacuous 0 or 1.
-    n_eff is the common set's scored-origin count at that horizon divided by the horizon, per
-    PR-15.1's ``T_oos / h`` approximation.
+    MAE, RMSE, MASE and directional accuracy are restricted to the common set every model in
+    ``frames`` reached, since a paired significance test across the whole panel (Diebold-Mariano,
+    Giacomini-White) cannot pair forecasts on an origin one model lacks (D-094).
+
+    The ratio against Atkeson-Ohanian is **pairwise** (HTM3 review of PR #221, blocking item 2):
+    each model's MAE divided by AO's, both restricted only to the origins that model and AO
+    share at that horizon, reusing ``evaluation.ratio_vs_reference`` -- never narrowed by some
+    third model's own poor coverage, which would otherwise degrade an unrelated two-model ratio
+    every time a weaker benchmark joined the comparison. ``n_paired`` reports that pairwise
+    count; ``n_scored`` still reports the panel-wide common count the other columns use, so the
+    two are not conflated. Directional accuracy is reported only when ``prior_actuals`` is given;
+    a horizon or model with no scoreable row reports NaN rather than a vacuous 0 or 1. n_eff is
+    the common set's scored-origin count at that horizon divided by the horizon, per PR-15.1's
+    ``T_oos / h`` approximation.
 
     ``frames`` must already be restricted to one period (validation or test;
     ``split_validation_test``); this function does not pool them and does not know which period
@@ -348,8 +353,9 @@ def comparison_table(
         validate_benchmark_frame(frame, model_id=model_id)
     _assert_consistent_targets(frames)
     common, missing = common_scoreable(frames)
+    columns = _METRIC_COLUMNS + ["n_paired"]
     if not common:
-        return pd.DataFrame(columns=_METRIC_COLUMNS), common, missing
+        return pd.DataFrame(columns=columns), common, missing
 
     denom_key = mase_denominators.set_index(["fold_id", "horizon_m"])["mase_denominator"]
     restricted = {model_id: _restrict(frame, common) for model_id, frame in frames.items()}
@@ -360,7 +366,19 @@ def comparison_table(
             model_id, frame, denom_key=denom_key, ao_mae_by_h=ao_mae, prior_actuals=prior_actuals,
         ))
     table = pd.DataFrame(rows, columns=_METRIC_COLUMNS).sort_values(["h", "model_id"]).reset_index(drop=True)
-    return table, common, missing
+    paired_ratio: list[float] = []
+    paired_count: list[int] = []
+    for row in table.itertuples():
+        row_model_id = cast(str, row.model_id)
+        ratio, count = _pairwise_ratio_vs_ao(
+            frames[row_model_id], frames[ao_model_id],
+            model_id=row_model_id, ao_model_id=ao_model_id, horizon=cast(int, row.h),
+        )
+        paired_ratio.append(ratio)
+        paired_count.append(count)
+    table["ratio_vs_ao"] = paired_ratio
+    table["n_paired"] = paired_count
+    return table[columns], common, missing
 
 
 def headline_table(
@@ -379,9 +397,9 @@ def headline_table(
     those stay on the like-for-like table because two forecasts cannot be paired on
     an origin one model lacks (D-094).
 
-    The ratio against ``ao_model_id`` uses that reference's absolute error on the
-    same origins this model scored. Where the reference itself missed one of those
-    origins, the ratio uses the origins both scored.
+    The ratio against ``ao_model_id`` is pairwise, through ``_pairwise_ratio_vs_ao``:
+    this model's MAE over the reference's, both on the origins the two share at that
+    horizon. It is the same number ``comparison_table`` reports as ``ratio_vs_ao``.
     """
     if ao_model_id not in frames:
         raise ValueError(f"ao_model_id {ao_model_id!r} is not one of the benchmarks passed in")
@@ -399,6 +417,13 @@ def headline_table(
             prior_actuals=prior_actuals,
         ))
     metrics = pd.DataFrame(rows, columns=_METRIC_COLUMNS)
+    metrics["ratio_vs_ao"] = [
+        _pairwise_ratio_vs_ao(
+            frames[cast(str, row.model_id)], frames[ao_model_id],
+            model_id=cast(str, row.model_id), ao_model_id=ao_model_id, horizon=cast(int, row.h),
+        )[0]
+        for row in metrics.itertuples()
+    ]
     extra = coverage[["model_id", "h", "n_required", "n_missing", "missing_folds"]]
     table = extra.merge(metrics, on=["model_id", "h"], how="left")
     columns = _METRIC_COLUMNS + ["n_required", "n_missing", "missing_folds"]
