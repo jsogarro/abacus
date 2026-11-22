@@ -325,7 +325,6 @@ class FallbackRecordingTests(unittest.TestCase):
                                      namespace["SARIMA_TEST_FALLBACKS"], winners)
         self.assertEqual(rows.values.tolist(), [["validation", 3, "S2", 7], ["test", 3, "S1", self.TEST_FALLBACK]])
 
-
     def test_every_fit_reads_the_snapshots_at_the_dates_asof_cpi_inputs_names(self):
         # DU-011 (L15): the cell must hand each fit the as-of series, read at test_start for the
         # estimation rows and at the folding origin for each walked row. An empty snapshot or
