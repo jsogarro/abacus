@@ -2966,6 +2966,28 @@ notebook's own definitions on a six-node synthetic economy with workers 1 and 3
 and requires identical tables, edges and digests, and equality with the original
 serial loop over a plain dict.
 
+### model/wild_bootstrap.py — Task 3.1.2 (N2, DU-003)
+
+The Arm 1 Granger primary p-value at h = 1. The notebook's `run_granger_family`
+and `synthetic_pair_pvalues` call it when `primary_reference(h)` is `"wild_hc3"`,
+and `tuning.graph` passes it into the namespace it builds from those cells. It
+reads no file and holds no state.
+
+- `wild_hc3_pvalue(y, design, cause_cols, key) -> tuple[float, float]`: the HC3
+  Wald statistic on the `cause_cols` block divided by its length, and a restricted
+  wild-bootstrap p-value. Residuals come from the fit without the cause block and
+  are flipped by Rademacher weights; the p-value is `(1 + hits) / (draws + 1)`
+  over `WILD_B` = 1,999 draws, extended on the same stream to `WILD_B_EXTENDED` =
+  19,999 when it is below `WILD_EXTEND_BELOW` = 0.05.
+- `wild_seed(key) -> int`: the first 8 bytes, little-endian, of the SHA-256 of
+  `f"{WILD_SEED_BASE}|{key}"` (`WILD_SEED_BASE` = 20261120). The notebook keys a
+  real pair as `fold|h|cause|effect` and a synthetic pair by a hash of its data,
+  so a pair's p-value does not depend on worker order (D-082).
+- `by_floor_limited(m, alpha) -> bool`: true when BY's first step over `m` tests,
+  `alpha / (m * H_m)`, is below the 1/20,000 p-value floor; false for `m` < 1.
+  The notebook prints how many h = 1 families it holds for (`t313_by_floor_limited`),
+  since their BY count reflects the draw count (DU-003).
+
 ### model/artefacts.py — Task 6a.2.5
 
 Per-fit artefacts for interpretability (7.2) and run identity (Invariant 7),
@@ -3417,6 +3439,14 @@ origin with the full expected column set under both the default and a wider
   exact AICc tie picks the same order `rank_aicc` would (HTM3 review
   of PR #217, M4: the nesting previously compared Q before D). S4 has one
   implementation: `tuning.benchmarks.sarima_order_selection` calls this function.
+- `asof_cpi_inputs(fold, cpi_level, cpi_known_at, asof_levels) -> (cpi_level,
+  cpi_known_at)` (DU-011): re-reads a first-disclosed CPI level series as the
+  other benchmarks see it. `asof_levels(date)` is the CPI level per reference
+  month as known on `date`; estimation positions take the snapshot at
+  `fold.test_start`, and each position `predict` folds in takes the snapshot
+  at the origin that folds it in (same release gate and walk as `predict`).
+  A month a snapshot lacks keeps its input value; `cpi_known_at` is returned
+  unchanged. The notebook's SARIMA cell passes its output to every fit path.
 - `AICC_METHOD_MAXITER = {"lbfgs": 200, "nm": 1000, "powell": 1000}`: the
   C.5-registered iteration cap per method; shared with
   `abacus_core.tuning.benchmarks.NUMERICAL_POLICY` (the 6a.EXE path), which
@@ -3457,12 +3487,14 @@ origin with the full expected column set under both the default and a wider
   disagree with the seed `Forecast` records.
 - `class FullPoolXGBoostBenchmark`: frozen dataclass, `model_id =
   "xgboost_full_pool"`.
-  - `fit(fold, horizon, features, target, *, seed=0, xgb_params=None) ->
-    FullPoolXGBoostBenchmark`: trains only on positions at or before
-    `last_label_eligible_origin(fold, horizon)` — the same bound Task
-    3.1.2's Granger screen reads, so the two arms never disagree about
+  - `fit(fold, horizon, features, target, target_known_at, *, seed=0,
+    xgb_params=None) -> FullPoolXGBoostBenchmark`: trains only on positions
+    at or before `last_label_eligible_origin(fold, horizon)` — the same bound
+    Task 3.1.2's Granger screen reads, so the two arms never disagree about
     which origins are admissible. A training row with a missing or
-    non-finite target is dropped, never invented.
+    non-finite target is dropped, never invented, and so is a row whose
+    `target_known_at` (its label's publication date, one per
+    `fold.month_ends` position) is after `fold.test_start` or missing.
   - `predict(features) -> list[Forecast]`: one `Forecast` per the fold's
     test origins; raises if `features` does not carry exactly the columns,
     in the same order, the model was fit on.
@@ -3533,12 +3565,15 @@ cross-model work.
 - `describe_missing(missing) -> list[str]`: one sorted line per missing
   `(fold_id, h, origin, model_id)` row, for the same incomplete-coverage
   report the two-benchmark comparison prints today.
-- `headline_table(frames, *, mase_denominators, ao_model_id, prior_actuals=None) -> pandas.DataFrame`:
+- `headline_table(frames, *, mase_denominators, ao_model_id, required, prior_actuals=None) -> pandas.DataFrame`:
   the same metric columns as `comparison_table`, computed per model on the origins
   that model scored, plus `n_required`, `n_missing` and `missing_folds` from
   `coverage_table`. No intersection. Paired-loss columns are not here (D-094).
-- `coverage_table(frames) -> pandas.DataFrame`: per model and horizon, `n_required`,
-  `n_scored`, `n_missing` and the `missing_folds` ids. D-094 (Heera, 2026-11-18) settles
+- `coverage_table(frames, *, required) -> pandas.DataFrame`: per model and horizon, `n_required`,
+  `n_scored`, `n_missing` and the `missing_folds` ids. `required` is the registered
+  `(fold_id, h, origin)` set (`validation_required_mask` or `test_required_mask`), never
+  the union of the frames, so a fold every model missed counts as missing for all of
+  them; a scored row outside `required` is refused. D-094 (Heera, 2026-11-18) settles
   parity: no benchmark and no model drops a fold because another could not forecast
   there, so the headline metric is computed on each model's own coverage and this table
   is what tells a reader when two numbers are not like for like. `comparison_table`'s
@@ -3603,6 +3638,12 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   deduplicated set of folds the trim touches, not one entry per scored
   origin, so it cannot be zipped against `trim.origins` directly; this looks
   each scored position back up in `folds` instead.
+- `test_required_mask(folds, horizon, target_frame, *, exclude_unrealised=EXCLUDE_UNREALISED_TEST_ORIGINS, validation_through=2009-12-31) -> set[(fold_id, h, origin)]`: the registered test-period keys at
+  `horizon`, from the folds' test positions after `validation_through`, never from the
+  benchmark frames. With `exclude_unrealised` (the module constant, `True`) an origin
+  whose label is missing or NaN in `target_frame` is left out, since no model can score
+  it. `coverage_table` and `headline_table` take this set (or
+  `validation_required_mask`'s) as `required`.
 - `select_candidate(family, h, required, evaluations, fallbacks=None) -> SelectionResult`:
   the minimum pooled MSE among candidates whose own scored rows cover
   `required` completely (an incomplete candidate is recorded as a
@@ -3622,6 +3663,11 @@ selects over, in `harness.py`'s own `BENCHMARK_FRAME_COLUMNS` shape.
   tuple per candidate. A horizon is not handed another horizon's ids. The
   SARIMA validation cell calls it when it builds `select_candidate`'s
   `fallbacks`.
+- `sarima_fallback_frame(validation, test, winners) -> DataFrame`: one row
+  (`period`, `h`, `candidate_id`, `fold_id`) per fit that took C.5's airline
+  substitution: every candidate's validation folds via `fallback_ids_at_horizon`, and
+  the frozen winner's test folds at each horizon. It is the content of
+  `benchmarks/sarima-fallbacks.csv`.
 - `select_order_by_aicc(...) -> SarimaOrderSearchResult`: the one S4 search.
   Defined in `benchmarks/sarima_baseline.py`. `sarima_order_selection`'s S4 branch
   calls it and maps `candidates` into `SarimaCandidate`. The fallback arguments
@@ -3932,7 +3978,7 @@ imports a model.
   canonical JSON of every table plus the fixed constants — no `repr`, no
   timestamps, no paths — computed on each call from the arguments, which is
   what lets a test prove a one-field mutation moves it. The committed value is
-  `acf20d326de5c1c932b08a7004674f0070ab3d8f01221ca364a9cff2bf761181`, recorded
+  `7f39ad8bfe56601a5f84491f894251d47d90358c95b9b7dea4b6cbcf3ca08ecb`, recorded
   in DU-007.
 - `render() -> str`: the human-readable tables `python -m abacus_core.tuning
   registry` prints.
@@ -4102,6 +4148,9 @@ owns the step from "the canonical as-of histories and folds" to that bundle.
   `(horizon, fold id, floor)` triple, the floor is one of `DF_FLOORS`, the
   `FoldGraph.df_floor` equals its key's floor, and the fold is a validation fold
   at that horizon.
+  Each fold's geometry is also checked against the horizon it is filed under
+  (`assert_embargo_sufficient`, `assert_purge_matches_horizon`), so a fold
+  built for h=1 cannot be served at h=6; a violation raises `ContractViolation`.
   The bundle carries frames rather than ready-built `PanelTensor`s because
   D-044 makes the per-node scaler a fitted parameter of the fold: "It is fitted
   once, on the training rows of the history as known at the fold's first test
@@ -4281,7 +4330,8 @@ CPU-only by A-13 and no adapter accepts a device argument.
 - `xgboost_profile(x_id)`, `xgboost_params(profile)`,
   `xgboost_feature_depths(columns)`, `xgboost_feature_matches_profile(features,
   profile)`, `class XGBoostAdapterResult(benchmark, profile, params)` and
-  `xgboost_adapter(fold, horizon, features, target, seed, x_id)`: map an
+  `xgboost_adapter(fold, horizon, features, target, target_known_at, seed,
+  x_id)`: map an
   X1–X13 row onto `XGBOOST_FIXED_PARAMS` plus the profile's depth and tree
   count and reuse `FullPoolXGBoostBenchmark`. `require_cpu_only()` re-checks
   every parameter set this module can emit against the canonical CPU

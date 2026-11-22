@@ -384,6 +384,25 @@ def _as_timestamp(value):
     return stamp
 
 
+def load_events_by_series(path, series_ids):
+    """master_events rows for `series_ids`, one frame per series.
+
+    Missing and withdrawn versions are kept so that a later tombstone supersedes
+    an earlier finite version in select_versions_asof, which drops them after
+    selection.
+    """
+    events = pd.read_csv(
+        path,
+        usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
+        dtype={"series": "string", "version": "string", "state": "string", "value": "float64"},
+        parse_dates=["period_start", "period_end"],
+    )
+    events = events.loc[events["series"].isin(list(series_ids))].copy()
+    events["known_at"] = pd.to_datetime(events["known_at"], utc=True).dt.tz_localize(None)
+    events["version"] = events["version"].astype(str)
+    return {series: frame.reset_index(drop=True) for series, frame in events.groupby("series", observed=True)}
+
+
 def select_versions_asof(ev_s, asof, first_vintage, fallback=True):
     """One version per interval as known at `asof`.
 
@@ -405,6 +424,8 @@ def select_versions_asof(ev_s, asof, first_vintage, fallback=True):
         snap["vintage_proxy"] = False
         snap["proxy_vintage"] = pd.NaT
     snap = snap.drop_duplicates(["period_start", "period_end"], keep="last")
+    if "state" in snap.columns:
+        snap = snap.loc[snap["state"].eq("finite") & snap["value"].notna()]
     return snap
 
 
@@ -638,19 +659,7 @@ core = json.loads((t130_PROJECT_ROOT / "config/frozen_series_config_v1.json").re
 meta = json.loads((t130_PROJECT_ROOT / "config/series_config_metadata_v1.json").read_text(encoding="utf-8"))
 by_id = {row["id"]: row for row in registry["series"]}
 DEMO_SERIES = ["IPB50001N", "CPIAUCNS", "DCOILWTICO", "GASREGW", "ICNSA", "NFCI"]
-events = pd.read_csv(
-    t130_PROJECT_ROOT / "data/derived-v5/master_events.csv",
-    usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
-    dtype={"series": "string", "version": "string", "state": "string", "value": "float64"},
-    parse_dates=["period_start", "period_end"],
-)
-events = events.loc[events["series"].isin(DEMO_SERIES) & (events["state"] == "finite") & events["value"].notna()]
-events["known_at"] = pd.to_datetime(events["known_at"], utc=True).dt.tz_localize(None)
-events["version"] = events["version"].astype(str)
-events_by_series = {
-    series: frame.drop(columns=["state"]).reset_index(drop=True)
-    for series, frame in events.groupby("series", observed=True)
-}
+events_by_series = load_events_by_series(t130_PROJECT_ROOT / "data/derived-v5/master_events.csv", DEMO_SERIES)
 
 
 def policy_for(series):
@@ -887,19 +896,7 @@ for _series in _nodes:
         "log_or_arcsinh": _frozen.get("log_or_arcsinh"),
         "vintage_class": _meta["series"][_series]["vintage_class"],
     }
-_events = pd.read_csv(
-    t114a_PROJECT_ROOT / "data/derived-v5/master_events.csv",
-    usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
-    dtype={"series": "string", "version": "string", "state": "string", "value": "float64"},
-    parse_dates=["period_start", "period_end"],
-)
-_events = _events.loc[_events["series"].isin(_nodes) & (_events["state"] == "finite") & _events["value"].notna()]
-_events["known_at"] = pd.to_datetime(_events["known_at"], utc=True).dt.tz_localize(None)
-_events["version"] = _events["version"].astype(str)
-_by_series = {
-    _series: _frame.drop(columns=["state"]).reset_index(drop=True)
-    for _series, _frame in _events.groupby("series", observed=True)
-}
+_by_series = load_events_by_series(t114a_PROJECT_ROOT / "data/derived-v5/master_events.csv", _nodes)
 _asof = pd.Timestamp("1999-12-31")
 _history, _flags = monthly_history_asof(
     _by_series, _asof,
@@ -1498,19 +1495,7 @@ for t311_series in nodes:
     }
 t311_first_vintages = {t311_series: t311_meta["series"][t311_series]["first_vintage"] for t311_series in nodes}
 
-t311_events = pd.read_csv(
-    t311_PROJECT_ROOT / "data" / "derived-v5" / "master_events.csv",
-    usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
-    dtype={"series": "string", "version": "string", "state": "string", "value": "float64"},
-    parse_dates=["period_start", "period_end"],
-)
-t311_events = t311_events.loc[t311_events["series"].isin(nodes) & (t311_events["state"] == "finite") & t311_events["value"].notna()]
-t311_events["known_at"] = pd.to_datetime(t311_events["known_at"], utc=True).dt.tz_localize(None)
-t311_events["version"] = t311_events["version"].astype(str)
-t311_events_by_series = {
-    t311_series: frame.drop(columns=["state"]).reset_index(drop=True)
-    for t311_series, frame in t311_events.groupby("series", observed=True)
-}
+t311_events_by_series = load_events_by_series(t311_PROJECT_ROOT / "data" / "derived-v5" / "master_events.csv", nodes)
 
 t311_month_ends = set(pd.date_range("1990-01-31", "2025-12-31", freq="ME"))
 assert len(t311_month_ends) == 432
@@ -1576,7 +1561,7 @@ print("folds", len(FOLD_ASOF), "records", len(records))
 
 # ## Phase 3 · Step 3.1 · Task 3.1.2 — Pairwise Granger HAC-robust Wald tests (Arm 1)
 # 
-# Rolling folds and pairwise Granger tests for Arm 1. The primary p-value is OLS F at h = 1 and fixed-b HAC at h = 3, 6 and 12.
+# Rolling folds and pairwise Granger tests for Arm 1. The primary p-value is a restricted wild bootstrap of the HC3 Wald statistic at h = 1 and fixed-b HAC at h = 3, 6 and 12 (N2).
 # 
 
 # In[ ]:
@@ -1588,6 +1573,7 @@ import pandas as pd
 import statsmodels.api as sm
 from scipy import stats
 from abacus_core.model.graph_parallel import KeyRecorder, parallel_map
+from abacus_core.model.wild_bootstrap import by_floor_limited, wild_hc3_pvalue
 from abacus_core.timing import FoldWindow, TimingPolicy, scoreable_validation_origins
 from abacus_core.experiment_contracts import (
     assert_embargo_sufficient,
@@ -1620,7 +1606,7 @@ def nw_bandwidth(h):
 
 def primary_reference(h):
     if h <= ORIGIN_STEP_MONTHS:
-        return "ols"
+        return "wild_hc3"
     return "fixedb"
 
 
@@ -1870,9 +1856,8 @@ def run_granger_family(d, z, fold, h, nodes, overlap_pairs, ref_cache, cpi_id="C
             continue
         hac = hac_wald_statsmodels(y, design, _CAUSE_COLS, bandwidth)
         ols = ols_f_test(y, design, _CAUSE_COLS)
-        if reference == "ols":
-            stat_primary = ols["stat_ols"]
-            p_raw = ols["p_ols"]
+        if reference == "wild_hc3":
+            stat_primary, p_raw = wild_hc3_pvalue(y, design, _CAUSE_COLS, f"{fold.fold_id}|{h}|{cause}|{effect}")
         else:
             stat_primary = hac["stat"]
             p_raw = fixedb_pvalue(hac["wald"], hac["n_obs"], bandwidth, ref_cache)
@@ -1997,7 +1982,8 @@ def t312_family(key, ref_cache=None):
 
 def t312_family_keys(key):
     recorder = KeyRecorder()
-    t312_family(key, recorder)
+    if primary_reference(key[1]) == "fixedb":   # the h = 1 wild bootstrap reads no fixed-b key
+        t312_family(key, recorder)
     return recorder.keys
 
 
@@ -2094,13 +2080,13 @@ assert_fixedb_pins(FIXEDB_REF)
 print("t312_fixedb_pins_ok", sorted(FIXEDB_REF))
 
 assert [nw_bandwidth(t312_h) for t312_h in HORIZONS] == [4, 4, 5, 11]
-assert primary_reference(1) == "ols"
+assert primary_reference(1) == "wild_hc3"
 assert [primary_reference(t312_h) for t312_h in (3, 6, 12)] == ["fixedb", "fixedb", "fixedb"]
 assert primary_reference.__code__.co_argcount == 1
 t312_rule_globals = {"ORIGIN_STEP_MONTHS": 3}
 t312_rule = types.FunctionType(primary_reference.__code__, t312_rule_globals, "primary_reference")
-assert t312_rule(1) == "ols"
-assert t312_rule(3) == "ols"
+assert t312_rule(1) == "wild_hc3"
+assert t312_rule(3) == "wild_hc3"
 assert t312_rule(6) == "fixedb"
 
 t312_fourier = fourier2(pd.period_range("1990-01", periods=36, freq="M"))
@@ -2128,8 +2114,8 @@ t312_forward = t312_planted.loc[(t312_planted["cause"] == "x") & (t312_planted["
 t312_reverse = t312_planted.loc[(t312_planted["cause"] == "y") & (t312_planted["effect"] == "x")].iloc[0]
 assert t312_forward["p_raw"] < 0.01
 assert t312_reverse["p_raw"] > t312_forward["p_raw"]
-assert t312_forward["p_raw"] == t312_forward["p_ols"]
-assert t312_forward["stat_primary"] == t312_forward["stat_ols"]
+assert t312_forward["reference"] == "wild_hc3"
+assert t312_forward["p_raw"] != t312_forward["p_ols"]
 t312_planted_again = run_granger_family(
     t312_demo, t312_demo, t312_folds[1][0], 1, ["x", "y"], [], {}, cpi_id=None,
 )
@@ -2508,7 +2494,7 @@ t313_zero_results = pd.DataFrame({
     "p_raw": [0.5, 0.5],
     "p_F": [0.5, 0.5],
     "stat_primary": [1.0, 1.0],
-    "reference": ["ols", "ols"],
+    "reference": ["wild_hc3", "wild_hc3"],
 })
 t313_zero_es, t313_zero_rec = raw_arm1_edgeset(
     t313_zero_results, t313_demo_fold, 1, ["a", "b"], [],
@@ -2607,6 +2593,13 @@ for t313_fold_id, t313_h in sorted(GRANGER_RESULTS):
         f"n_by {t313_rec['n_by']} n_bh_F {t313_rec['n_bh_F']}"
     )
 print("t313_zero_bh", t313_zero_bh)
+t313_wild = [rec for _es, rec in RAW_EDGES.values() if rec["reference"] == "wild_hc3"]
+t313_by_limited = [rec for rec in t313_wild if by_floor_limited(rec["m_tested"], BH_Q)]
+print(
+    "t313_by_floor_limited", len(t313_by_limited), "of", len(t313_wild),
+    "wild-bootstrap families: BY's first step is below the 1/20,000 p-value floor, so n_by there",
+    "is 0 unless enough pairs reach the floor (DU-003)",
+)
 assert len(RAW_EDGES) == 416
 print("t313_real_ok")
 
@@ -2881,7 +2874,7 @@ t342_raw_record = {
     "node_set": ("A", "B", "C"),
     "N": 3,
     "arm_label": "arm1",
-    "reference": "ols",
+    "reference": "wild_hc3",
     "m_tested": 6,
     "n_bh": 1,
     "n_by": 1,
@@ -2987,10 +2980,10 @@ def synthetic_pair_pvalues(y, x, h, ref_cache):
     cause = _synthetic_frame(x)
     rows = effect.index[GRANGER_P - 1: len(effect) - h]
     dependent, design, _kept = pair_design(effect, cause, h, rows, 1.0)
-    ols = ols_f_test(dependent, design, _CAUSE)
     hac = hac_wald_statsmodels(dependent, design, _CAUSE, nw_bandwidth(h))
-    if primary_reference(h) == "ols":
-        p_raw = ols["p_ols"]
+    if primary_reference(h) == "wild_hc3":
+        key = hashlib.sha256(np.ascontiguousarray(dependent).tobytes() + design.tobytes()).hexdigest()
+        p_raw = wild_hc3_pvalue(dependent, design, _CAUSE, f"{key}|{h}")[1]
     else:
         p_raw = fixedb_pvalue(hac["wald"], int(hac["n_obs"]), nw_bandwidth(h), ref_cache)
     return float(p_raw), float(hac["p_F"])
@@ -3178,8 +3171,13 @@ def t341_leak_fold(fold_id):
         t311_events_by_series, asof, t311_policies, t311_first_vintages, fallback=True,
     )
     hist = hist.loc[:asof.to_period("M")]
-    with stop_on_fixedb_miss("STOP-341-LEAK", f"fold {fold_id} base"):
-        base = build_fold_graphs(t311_events_by_series, fold_id, t312_folds)
+    # The base is the first build; t341-determinism checks that a rebuild reproduces it.
+    base = {
+        h: {"results": GRANGER_RESULTS[(fold_id, h)], "record": FINAL_EDGES[(fold_id, h)][1],
+            "edgeset": FINAL_EDGES[(fold_id, h)][0]}
+        for h in HORIZONS
+    }
+    proxy = t312_proxy_by_fold[fold_id]
     for h in HORIZONS:
         bound = t312_folds[h][fold_id].train_end + pd.offsets.MonthEnd(h)
         hist_a = perturb_history_after(hist, bound, 341000 + fold_id * 10 + h)
@@ -3198,7 +3196,7 @@ def t341_leak_fold(fold_id):
             raise AssertionError(f"STOP-341-LEAK history edges fold {fold_id} h {h}")
         if bool(rec_a["fallback"]) != bool(base_item["record"]["fallback"]):
             raise AssertionError(f"STOP-341-LEAK history fallback fold {fold_id} h {h}")
-    events_b = perturb_events_after(t311_events_by_series, asof, base[1]["proxy"], 441000 + fold_id)
+    events_b = perturb_events_after(t311_events_by_series, asof, proxy, 441000 + fold_id)
     with stop_on_fixedb_miss("STOP-341-LEAK", f"events fold {fold_id}"):
         rebuilt_b = build_fold_graphs(events_b, fold_id, t312_folds)
     for h in HORIZONS:
@@ -3208,7 +3206,7 @@ def t341_leak_fold(fold_id):
             raise AssertionError(f"STOP-341-LEAK events edges fold {fold_id} h {h}")
         if bool(rebuilt_b[h]["record"]["fallback"]) != bool(base[h]["record"]["fallback"]):
             raise AssertionError(f"STOP-341-LEAK events fallback fold {fold_id} h {h}")
-    return sorted(base[1]["proxy"])
+    return sorted(proxy)
 
 
 def t341_second_build(fold_ids, workers):
@@ -3353,9 +3351,9 @@ from abacus_core.model.graph_parallel import (
 t341_clock = time.perf_counter()
 
 t341_staging_a = {1: (1.00, 0.07), 6: (0.74, 0.05)}
-t341_staging_b = {1: 0.059, 3: 0.0725, 6: 0.054, 12: 0.035}
+t341_staging_b = {1: 0.056, 3: 0.0725, 6: 0.054, 12: 0.035}
 t341_staging_c = 0.0495
-t341_staging_d = 0.96
+t341_staging_d = 0.97
 
 
 # t341-synthetic
@@ -3454,7 +3452,7 @@ t341_digest = edges_digest(FINAL_EDGES)
 t341_second_digest = edges_digest(t341_second)
 t341_clock = graph_wall("pass2", t341_clock)
 t341_serial_control(GRANGER_RESULTS, (0, len(FOLD_ASOF) // 2, len(FOLD_ASOF) - 1))
-EDGES_DIGEST = "d8188bababe1b8446c19de739716196420556f997c9435c88e9d13e115ed7286"
+EDGES_DIGEST = "ad3da7a483c2738af48bbbed962195c94a774434db8116bbf19ac43c7013c353"
 assert edges_digest(FINAL_EDGES) == EDGES_DIGEST
 for t341_h in HORIZONS:
     t341_counts = [len(FINAL_EDGES[(t341_fold_id, t341_h)][0].edges) for t341_fold_id in range(len(FOLD_ASOF))]
@@ -4396,28 +4394,15 @@ assert T425A_LAG == int(t311_frozen["series"][CPI_NODE]["publication_lag_months"
 assert all(series not in t311_frozen["series"] for series in COMPONENT_NODES)
 assert list(t311_frozen["node_set"]["route_a_not_nodes"]) == list(COMPONENT_NODES)
 
-t425a_events = pd.read_csv(
-    t311_PROJECT_ROOT / "data" / "derived-v5" / "master_events.csv",
-    usecols=["series", "period_start", "period_end", "known_at", "value", "version", "state"],
-    dtype={"series": "string", "version": "string", "state": "string", "value": "float64"},
-    parse_dates=["period_start", "period_end"],
+t425a_events_by_series = load_events_by_series(
+    t311_PROJECT_ROOT / "data" / "derived-v5" / "master_events.csv", [CPI_NODE, *COMPONENT_NODES],
 )
-t425a_events = t425a_events.loc[
-    t425a_events["series"].isin([CPI_NODE, *COMPONENT_NODES])
-    & (t425a_events["state"] == "finite")
-    & t425a_events["value"].notna()
-].copy()
-t425a_events["known_at"] = pd.to_datetime(t425a_events["known_at"], utc=True).dt.tz_localize(None)
-t425a_events["version"] = t425a_events["version"].astype(str)
-t425a_events_by_series = {
-    t425a_series: frame.drop(columns=["state"]).reset_index(drop=True)
-    for t425a_series, frame in t425a_events.groupby("series", observed=True)
-}
 
 
 def t425a_first_release(series):
-    """The earliest known_at per reference month, for the lag measurement."""
+    """The earliest finite known_at per reference month, for the lag measurement."""
     rows = t425a_events_by_series[series]
+    rows = rows.loc[rows["state"].eq("finite")]
     months = pd.PeriodIndex(pd.DatetimeIndex(rows["period_end"]), freq="M")
     return pd.Series(rows["known_at"].to_numpy(), index=months).groupby(level=0).min()
 
@@ -4498,6 +4483,7 @@ def t425a_published_evidence(vector, origin, proxied):
     bound = origin.to_period("M") - T425A_LAG
     for series in COMPONENT_NODES:
         rows = t425a_events_by_series[series]
+        rows = rows.loc[rows["state"].eq("finite")]
         reference = pd.PeriodIndex(pd.DatetimeIndex(rows["period_end"]), freq="M")
         oldest = rows["known_at"].min()
         for month in vector.months:
@@ -5664,7 +5650,8 @@ if not ((CPI_NODE, *T6A_AUX_NODES) == tuple(t312_nodes) and len(T6A_AUX_NODES) =
     raise ValueError("the notebook's nodes are not the CPI node plus the 29 auxiliary predictors")
 t6a_grid = pd.PeriodIndex(month_ends, freq="M")
 t6a_aux = first_release_levels(
-    t311_events_by_series, t6a_grid, nodes=t312_nodes, first_vintages=t311_first_vintages,
+    {series: frame.loc[frame["state"].eq("finite")].drop(columns=["state"]) for series, frame in t311_events_by_series.items()},
+    t6a_grid, nodes=t312_nodes, first_vintages=t311_first_vintages,
     aggregate=lambda series, events: monthly_aggregate(events, t311_policies[series]),
     represent=lambda wide: represent_levels(wide, t311_policies),
 )
@@ -6247,7 +6234,7 @@ else:
 # 
 # PR-14.1/A-13 require univariate SARIMA and full-pool XGBoost among the benchmark panel every arm, including the ST-GNN above, is compared against on pi^h. Both are scored here on the same rolling folds this notebook already built (`t312_folds`), one per entry in `FOLD_ASOF`, the same frozen target (`cpi_pi_target_frames`, PR-2.1), and the same purge/embargo geometry (purge = h, embargo = max(3, h-1)) — not a separate, looser evaluation protocol. `abacus_core.benchmarks.sarima_baseline.SARIMABenchmark` and `abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark` do the fitting; every `Forecast` they return still goes through `experiment_contracts.Forecast.__post_init__`, so an origin outside its own fold's test block or a target-object typo would raise here exactly as it would anywhere else in this notebook.
 # 
-# Both benchmarks are origin-safe by construction, not by convention. SARIMA's parameters are fit once per fold on `first_disclosed` CPIAUCNS levels up to `train_end` (the same fixed scoring-truth series the disclosure audit above and every pi^h target already use); its state is then walked forward origin by origin inside the test block, folding in only already-released history strictly before each origin and never the origin's own month, so "monthly information updates" (PR-3.3, PR-14.5) do not require a parameter re-fit. A non-converged or explosive fit raises rather than scoring silently. XGBoost's full 30-node lagged pool (PR-14.3 fixes this feature set; no Arm-1-filtered variant is built) is built from one `monthly_history_asof` snapshot **per origin month**, not one snapshot shared across a fold's whole test block — every lagged feature at a given origin reflects only what was known as of that same origin (D-044, PR-19.12), the identical `fallback=True` call every other panel in this notebook already uses, so the approved DU-001 proxy exception still applies. Training rows are further bounded by `last_label_eligible_origin`, identical to the Granger screen's own bound.
+# Both benchmarks are origin-safe by construction, not by convention. SARIMA's parameters are fit once per fold on as-of CPIAUCNS levels up to `train_end` (the snapshot at the fold's `test_start`, DU-011; the first-disclosed series that every pi^h target is scored against supplies only the release clock); its state is then walked forward origin by origin inside the test block, folding in only already-released history strictly before each origin, each month at the value known as of the origin that folds it in and never the origin's own month, so "monthly information updates" (PR-3.3, PR-14.5) do not require a parameter re-fit. A non-converged or explosive fit raises rather than scoring silently. XGBoost's full 30-node lagged pool (PR-14.3 fixes this feature set; no Arm-1-filtered variant is built) is built from one `monthly_history_asof` snapshot **per origin month**, not one snapshot shared across a fold's whole test block — every lagged feature at a given origin reflects only what was known as of that same origin (D-044, PR-19.12), the identical `fallback=True` call every other panel in this notebook already uses, so the approved DU-001 proxy exception still applies. Training rows are further bounded by `last_label_eligible_origin`, identical to the Granger screen's own bound.
 # 
 
 # In[ ]:
@@ -6260,7 +6247,9 @@ else:
 # well as S4 (DU-009). Test folds run the same ladder and the same labelled S1 fallback:
 # fit_with_ladder for a frozen S1-S3 order, and select_order_by_aicc for S4, which has no
 # fixed order and searches per fold by training-only AICc over the 72-order grid.
-from abacus_core.benchmarks.sarima_baseline import SARIMABenchmark, fit_with_ladder, select_order_by_aicc
+from abacus_core.benchmarks.sarima_baseline import (
+    SARIMABenchmark, asof_cpi_inputs, fit_with_ladder, select_order_by_aicc,
+)
 from abacus_core.tuning.registry import SARIMA_FALLBACK_RULE
 from abacus_core.tuning.benchmarks import sarima_adapter
 from abacus_core.tuning.protocol import FIRST_TEST_FOLD_ID
@@ -6278,6 +6267,31 @@ t511_known_at_by_month.index = pd.PeriodIndex(t312_fd_cpi.index, freq="M")
 t511_cpi_known_at = t511_known_at_by_month.reindex(t511_grid).reset_index(drop=True)
 assert len(t511_cpi_level) == len(month_ends)
 assert len(t511_cpi_known_at) == len(month_ends)
+
+# DU-011: SARIMA estimates on as-of CPI levels like every other benchmark (PR-14.5), so the
+# first-disclosed series above is only the release clock and the fallback for a month a
+# snapshot lacks.  The snapshots are the same `monthly_history_asof(..., fallback=True)` calls
+# the as-of panels use, cached by date because folds and horizons overlap.
+t511_asof_snapshots = {}
+t511_asof_cache = {}
+
+
+def t511_asof_levels(t511_date):
+    if t511_date not in t511_asof_snapshots:
+        t511_hist, _t511_flags = monthly_history_asof(
+            t311_events_by_series, t511_date, t311_policies, t311_first_vintages, fallback=True,
+        )
+        t511_asof_snapshots[t511_date] = t511_hist.loc[:t511_date.to_period("M"), "CPIAUCNS"].astype(float)
+    return t511_asof_snapshots[t511_date]
+
+
+def t511_asof_inputs(t511_fold, t511_h):
+    t511_key = (t511_fold.fold_id, t511_h)
+    if t511_key not in t511_asof_cache:
+        t511_asof_cache[t511_key] = asof_cpi_inputs(
+            t511_fold, t511_cpi_level, t511_cpi_known_at, t511_asof_levels,
+        )
+    return t511_asof_cache[t511_key]
 
 # Partitioned by actual trim membership, not by position: trim.fold_ids is not always the
 # first len(fold_ids) folds by index, so a length-based slice can leak a validation fold
@@ -6312,10 +6326,11 @@ def t511_fit_one(t511_candidate, t511_fold, t511_h):
     Amendment 4 registers the substitution as labelled: a fold scored under the airline
     rule has to be distinguishable from one fitted under its own rule, on either stage.
     """
+    t511_level, t511_known_at = t511_asof_inputs(t511_fold, t511_h)
     if t511_fold.fold_id >= FIRST_TEST_FOLD_ID:
         if t511_candidate.order is None:            # S4 has no fixed order: search it
             t511_found = select_order_by_aicc(
-                t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
+                t511_fold, t511_h, t511_level, t511_known_at, seed=0,
                 fallback_order=T511_AIRLINE.order,
                 fallback_seasonal_order=T511_AIRLINE.seasonal_order,
             )
@@ -6323,14 +6338,14 @@ def t511_fit_one(t511_candidate, t511_fold, t511_h):
                 a.method == "fallback" and a.converged for a in t511_found.attempts
             )
         return fit_with_ladder(
-            t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at,
+            t511_fold, t511_h, t511_level, t511_known_at,
             order=t511_candidate.order, seasonal_order=t511_candidate.seasonal_order,
             fallback_order=T511_AIRLINE.order,
             fallback_seasonal_order=T511_AIRLINE.seasonal_order,
             seed=0,
         )[:2]
     t511_result = sarima_adapter(
-        t511_fold, t511_h, t511_cpi_level, t511_cpi_known_at, seed=0,
+        t511_fold, t511_h, t511_level, t511_known_at, seed=0,
         s_id=t511_candidate.candidate_id,
     )
     return t511_result.benchmark, bool(t511_result.selection.fallback)
@@ -6598,11 +6613,13 @@ def t522_fit_candidate_on_folds(t522_candidate, t522_folds_by_h):
     t522_forecasts_by_key = {}
     for t522_h, t522_folds in t522_folds_by_h.items():
         t522_target = cpi_pi_target_frames[t522_h]["target_value"]
+        t522_known_at = cpi_pi_target_frames[t522_h]["target_known_at"]
         assert len(t522_target) == len(month_ends)
         for t522_fold in t522_folds:
             assert len(t522_features) == len(t522_fold.month_ends)
             t522_model = FullPoolXGBoostBenchmark.fit(
-                t522_fold, t522_h, t522_features, t522_target, seed=0, xgb_params=t522_xgb_params,
+                t522_fold, t522_h, t522_features, t522_target, t522_known_at,
+                seed=0, xgb_params=t522_xgb_params,
             )
             t522_forecasts = t522_model.predict(t522_features)
             t522_forecasts_by_key[(t522_fold.fold_id, t522_h)] = t522_forecasts
@@ -6838,6 +6855,8 @@ for t6a24_model_id, t6a24_frame in t6a24_frames.items():
 
 
 # 6a.2.4-run the common-fold cross-benchmark comparison, validation and test reported separately (A-3, PR-3.14)
+from abacus_core.benchmarks.tuning import test_required_mask, validation_required_mask
+
 t6a24_prior_actuals = {
     t6a24_h: cpi_pi_target_frames[t6a24_h].set_index("origin")["target_value"]
     for t6a24_h in HORIZONS
@@ -6852,6 +6871,16 @@ for t6a24_model_id, t6a24_frame in t6a24_frames.items():
         t6a24_frame, validation_scoreable_origins=t6a24_validation_scoreable,
     )
 
+# Coverage is counted over the registered (fold_id, h, origin) set, derived from the folds and
+# never from the frames: validation is the PR-3.14 trim, test is every test-period origin whose
+# label is realised. A row every model missed still counts as missing for all of them.
+t6a24_required = {
+    "validation": set().union(*(
+        validation_required_mask(t312_folds[t6a24_h], t6a24_h, t312_trim[t6a24_h]) for t6a24_h in HORIZONS)),
+    "test": set().union(*(
+        test_required_mask(t312_folds[t6a24_h], t6a24_h, cpi_pi_target_frames[t6a24_h]) for t6a24_h in HORIZONS)),
+}
+
 
 def t6a24_run(t6a24_period_frames, t6a24_label):
     # Parity (Heera, 2026-11-18): no benchmark and no model drops a fold because another
@@ -6863,9 +6892,9 @@ def t6a24_run(t6a24_period_frames, t6a24_label):
     # never narrowed by some other model's own poor coverage (HTM3 review of PR #221; D-094).
     t6a24_headline = headline_table(
         t6a24_period_frames, mase_denominators=mase_denominators, ao_model_id="atkeson_ohanian",
-        prior_actuals=t6a24_prior_actuals,
+        required=t6a24_required[t6a24_label], prior_actuals=t6a24_prior_actuals,
     )
-    t6a24_coverage = coverage_table(t6a24_period_frames)
+    t6a24_coverage = coverage_table(t6a24_period_frames, required=t6a24_required[t6a24_label])
     t6a24_table, t6a24_common, t6a24_missing = comparison_table(
         t6a24_period_frames, mase_denominators=mase_denominators, ao_model_id="atkeson_ohanian",
         prior_actuals=t6a24_prior_actuals,
@@ -6923,7 +6952,7 @@ t6a24_test_paired_loss.head()
 # reruns were verified against: the SHA-256 of benchmarks/freeze.json. Rows are case cpi_only, arm arm1,
 # config_id = model_id. The trace is the only on-disk record of why a benchmark candidate won: eligibility,
 # coverage and pooled MSE for every candidate, winners and losers alike.
-from abacus_core.benchmarks.tuning import fallback_ids_at_horizon, selection_trace_frame
+from abacus_core.benchmarks.tuning import sarima_fallback_frame, selection_trace_frame
 from abacus_core.model.artefacts import read_benchmark_freeze, write_benchmark_panel
 
 if T6A_ROOT is not None:
@@ -6947,24 +6976,9 @@ if T6A_ROOT is not None:
         )
         for t6a24_h, t6a24_result in t6a24_selections.items()
     }).to_csv(T6A_ROOT / "benchmarks" / "selection-trace.csv", index=False)
-    t511_fallback_rows = []
-    for t511_h in HORIZONS:
-        t511_winner_id = SARIMA_SELECTIONS[t511_h].selected_candidate_id
-        for t511_candidate_id, t511_ids in fallback_ids_at_horizon(
-                SARIMA_CANDIDATE_VALIDATION_FALLBACKS, t511_h).items():
-            for t511_fold_id in t511_ids:
-                t511_fallback_rows.append({
-                    "period": "validation", "h": t511_h,
-                    "candidate_id": t511_candidate_id, "fold_id": t511_fold_id,
-                })
-        for t511_fold_id, t511_key_h in SARIMA_TEST_FALLBACKS.get(t511_h, {}):
-            if t511_key_h == t511_h:
-                t511_fallback_rows.append({
-                    "period": "test", "h": t511_h,
-                    "candidate_id": t511_winner_id, "fold_id": t511_fold_id,
-                })
-    pd.DataFrame(
-        t511_fallback_rows, columns=["period", "h", "candidate_id", "fold_id"],
+    sarima_fallback_frame(
+        SARIMA_CANDIDATE_VALIDATION_FALLBACKS, SARIMA_TEST_FALLBACKS,
+        {t511_h: SARIMA_SELECTIONS[t511_h].selected_candidate_id for t511_h in HORIZONS},
     ).to_csv(T6A_ROOT / "benchmarks" / "sarima-fallbacks.csv", index=False)
     print("6a.2.4: benchmark panels, A-14 tables, paired-loss panels and the selection trace written under", T6A_ROOT)
 

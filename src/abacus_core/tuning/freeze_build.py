@@ -404,6 +404,18 @@ def build_freeze(
             f"the selection ran on {device!r}, but the registered validation run is CUDA-only "
             "(DU-008); pass allow_unregistered_device for a development freeze"
         )
+    # The record below carries the running tree's plan and registry digests, so a selection
+    # searched under another tree's would be frozen under identifiers it never ran with.
+    for field, current in (
+        ("plan_digest", SearchPlan.baseline().digest),
+        ("registry_digest", registry_digest()),
+    ):
+        if selection.get(field) != current:
+            raise FreezeBuildError(
+                f"the selection's {field} {selection.get(field)!r} is not this tree's "
+                f"{current!r}: it was produced under a different search plan or registry. "
+                "Re-run the selection on this tree"
+            )
     recorded = selection.get("bundle")
     if not isinstance(recorded, dict):
         raise FreezeBuildError("the selection names no bundle")

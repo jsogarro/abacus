@@ -118,9 +118,9 @@ FALLBACK_MIN_OBSERVATIONS: Final = 30
 FIXED_B_DRAWS: Final = 200_000
 #: Spec A.3: HAC bandwidth rule for the long-horizon reference statistic.
 HAC_BANDWIDTH_RULE: Final = "max(h - 1, 4)"
-#: Spec A.3 / D-024 / DU-003: OLS F at h = 1 ...
-PRIMARY_REFERENCE_SHORT_HORIZON: Final = "ols_f"
-#: ... and the adopted fixed-b HAC procedure at h > 1.
+#: Spec A.3 / D-024 / DU-003, amended for N2: a restricted wild bootstrap of the HC3 Wald at h = 1 ...
+PRIMARY_REFERENCE_SHORT_HORIZON: Final = "wild_bootstrap_hc3"
+#: ... and fixed-b HAC at h > 1.
 PRIMARY_REFERENCE_LONG_HORIZON: Final = "fixed_b_hac"
 
 #: Spec A.7/A.11: AdamW model decay, head decay and head LR ratio.  The first

@@ -107,6 +107,7 @@ class FullPoolXGBoostBenchmark:
         horizon: int,
         features: pd.DataFrame,
         target: pd.Series[float],
+        target_known_at: pd.Series[pd.Timestamp],
         *,
         seed: int = 0,
         xgb_params: dict[str, object] | None = None,
@@ -122,10 +123,18 @@ class FullPoolXGBoostBenchmark:
         the two arms never disagree about which origins are admissible.
         A training row whose target is missing or non-finite is dropped,
         never invented; the fit fails only if every training row is.
+
+        ``target_known_at`` (aligned the same way) is each label's
+        publication date; a training row whose label was not published by
+        ``fold.test_start`` is dropped, as ``bridge_baseline`` does, so a
+        late-revised or late-released label never trains a model scored on
+        that fold. A missing publication date counts as not yet published.
         """
-        if len(features) != len(fold.month_ends) or len(target) != len(fold.month_ends):
+        n_rows = len(fold.month_ends)
+        if len(features) != n_rows or len(target) != n_rows or len(target_known_at) != n_rows:
             raise ContractViolation(
-                "features and target must have one row per fold.month_ends position"
+                "features, target and target_known_at must have one row per "
+                "fold.month_ends position"
             )
         params = dict(DEFAULT_XGBOOST_PARAMS)
         if xgb_params:
@@ -145,10 +154,15 @@ class FullPoolXGBoostBenchmark:
 
         x_train = features.iloc[train_positions]
         y_train = target.iloc[train_positions]
-        finite = y_train.notna().to_numpy() & np.isfinite(y_train.to_numpy(dtype=float))
+        published = (
+            pd.to_datetime(target_known_at.iloc[train_positions]) <= fold.test_start
+        ).to_numpy()
+        finite = (
+            y_train.notna().to_numpy() & np.isfinite(y_train.to_numpy(dtype=float)) & published
+        )
         if not bool(finite.any()):
             raise ContractViolation(
-                f"fold {fold.fold_id} h={horizon}: every training target is missing or non-finite"
+                f"fold {fold.fold_id} h={horizon}: every training target is missing, non-finite or published after test_start"
             )
         x_train = x_train.loc[finite]
         y_train = y_train.loc[finite]

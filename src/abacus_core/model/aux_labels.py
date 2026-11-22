@@ -343,6 +343,7 @@ def build_auxiliary_labels(
         proxy_nodes=proxy_nodes,
         proxy_first_vintage=proxy_first_vintage,
         proxy_oldest_levels=proxy_oldest_levels,
+        label_known_by=label_known_by,
     )
     endpoint_proxy = _shift_to_endpoint(proxy, steps)
 
@@ -387,12 +388,15 @@ def _proxy_mask(
     proxy_nodes: Sequence[str],
     proxy_first_vintage: Mapping[str, DateLike] | None,
     proxy_oldest_levels: pd.DataFrame | None,
+    label_known_by: DateLike | None = None,
 ) -> NDArray[np.bool_]:
     """DU-001's date-bounded oldest-vintage admission, one cell per (month, node).
 
     A cell is proxied only when that month's as-of date precedes the series'
     first vintage, so the mask genuinely varies by month and stops at ``FV_s``
-    rather than tagging the whole column.  Every admitted cell is checked against
+    rather than tagging the whole column.  The window is also bounded by
+    ``label_known_by``: a first vintage later than the cutoff must not admit
+    months the publication mask excludes.  Every admitted cell is checked against
     the supplied oldest vintage: admitting the latest revision with the mask
     switched off is exactly what DU-001 forbids.
 
@@ -436,10 +440,17 @@ def _proxy_mask(
         raise AuxiliaryLabelError("proxy_oldest_levels must share the levels month grid")
 
     as_of = np.asarray([month.end_time for month in months], dtype="datetime64[ns]")
+    cutoff = (
+        None
+        if label_known_by is None
+        else np.datetime64(_timestamp(label_known_by, "label_known_by"), "ns")
+    )
     for node in requested:
         column = nodes.index(node)
         first_vintage = np.datetime64(_timestamp(proxy_first_vintage[node], "proxy_first_vintage"), "ns")
         window = as_of < first_vintage
+        if cutoff is not None:
+            window &= as_of <= cutoff
         admitted = window & np.isfinite(values[:, column])
         if not bool(admitted.any()):
             continue
