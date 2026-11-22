@@ -236,6 +236,14 @@ class FallbackRecordingTests(unittest.TestCase):
     VALIDATION_FALLBACK = ("S2", 7)        # a losing candidate's validation fold
     TEST_FALLBACK = 50                     # a test fold of the winner, S1
 
+    @staticmethod
+    def dated_history(month_ends):
+        """A CPI history whose every level is the ordinal of the date it was read as of."""
+        def history(_events, asof, *_args, **_kwargs):
+            return pd.DataFrame({"CPIAUCNS": float(asof.toordinal())},
+                                index=pd.PeriodIndex(month_ends, freq="M")), None
+        return history
+
     def run_cell(self):
         from abacus_core.benchmarks import sarima_baseline, tuning
         from abacus_core.timing import TimingPolicy, build_monthly_folds, scoreable_validation_origins
@@ -265,11 +273,15 @@ class FallbackRecordingTests(unittest.TestCase):
                 SimpleNamespace(origin=fold.month_ends[p], value=float(values.iloc[p]) + offset[candidate_id])
                 for p in fold.test_positions))
 
+        self.fit_levels = {}
+
         def adapter(fold, h, *_args, s_id, **_kwargs):
+            self.fit_levels[(fold.fold_id, h)] = _args[0]
             planted = (s_id, fold.fold_id) == self.VALIDATION_FALLBACK and h == self.PLANTED_H
             return SimpleNamespace(benchmark=model(s_id, fold, h), selection=SimpleNamespace(fallback=planted))
 
         def ladder(fold, h, *_args, order, **_kwargs):
+            self.fit_levels[(fold.fold_id, h)] = _args[0]
             planted = fold.fold_id == self.TEST_FALLBACK and h == self.PLANTED_H
             return model(by_order[order], fold, h), planted, ()
 
@@ -280,8 +292,7 @@ class FallbackRecordingTests(unittest.TestCase):
             "t312_fd_level": pd.Series(1.0, index=pd.PeriodIndex(month_ends, freq="M")),
             "t312_fd_cpi": pd.DataFrame({"known_at": month_ends}, index=pd.PeriodIndex(month_ends, freq="M")),
             "cpi_pi_target_frames": targets,
-            "monthly_history_asof": lambda *_args, **_kwargs: (pd.DataFrame(
-                {"CPIAUCNS": 1.0}, index=pd.PeriodIndex(month_ends, freq="M")), None),
+            "monthly_history_asof": self.dated_history(month_ends),
             "t311_events_by_series": None, "t311_policies": None, "t311_first_vintages": None,
         }
         with mock.patch.object(benchmarks, "sarima_adapter", adapter), \
@@ -313,6 +324,30 @@ class FallbackRecordingTests(unittest.TestCase):
         rows = sarima_fallback_frame(namespace["SARIMA_CANDIDATE_VALIDATION_FALLBACKS"],
                                      namespace["SARIMA_TEST_FALLBACKS"], winners)
         self.assertEqual(rows.values.tolist(), [["validation", 3, "S2", 7], ["test", 3, "S1", self.TEST_FALLBACK]])
+
+
+    def test_every_fit_reads_the_snapshots_at_the_dates_asof_cpi_inputs_names(self):
+        # DU-011 (L15): the cell must hand each fit the as-of series, read at test_start for the
+        # estimation rows and at the folding origin for each walked row. An empty snapshot or
+        # one read at a later date changes these levels.
+        from abacus_core.benchmarks.sarima_baseline import asof_cpi_inputs
+
+        namespace, _spy = self.run_cell()
+        history = self.dated_history(namespace["month_ends"])
+
+        def snapshot(date):
+            return history(None, date)[0].loc[:date.to_period("M"), "CPIAUCNS"]
+
+        folds = {(w.fold_id, h): w for h, ws in namespace["t312_folds"].items() for w in ws}
+        self.assertEqual(set(self.fit_levels) - set(folds), set())
+        self.assertGreater(len(self.fit_levels), 100)
+        for key, level in self.fit_levels.items():
+            expected = asof_cpi_inputs(
+                folds[key], namespace["t511_cpi_level"], namespace["t511_cpi_known_at"], snapshot,
+            )[0]
+            with self.subTest(key=key):
+                self.assertEqual(level.tolist(), expected.tolist())
+                self.assertNotEqual(level.tolist(), namespace["t511_cpi_level"].tolist())
 
 
 class CatchTests(unittest.TestCase):

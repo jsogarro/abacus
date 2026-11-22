@@ -249,6 +249,31 @@ class AsofCpiInputsTests(unittest.TestCase):
         self.assertEqual(level.drop(position).tolist(), self.first_release.drop(position).tolist())
         self.assertIs(known_at, self.known_at)
 
+    def test_a_revision_after_the_fold_starts_stays_out_of_the_estimation_rows(self) -> None:
+        position = 5
+        asof = self._asof(position, self.fold.test_start + pd.Timedelta(days=1))
+        level, _ = asof_cpi_inputs(self.fold, self.first_release, self.known_at, asof)
+        self.assertEqual(level.tolist(), self.first_release.tolist())
+
+    def test_a_month_released_after_an_origin_waits_for_the_origin_that_folds_it_in(self) -> None:
+        # Without the release gate the first origin would fold the month in early, from a
+        # snapshot that predates its revision, and the later origin would never re-read it.
+        first_origin = self.fold.test_origins[0]
+        position = next(
+            p for p in range(self.fold.train_positions[-1] + 1, self.fold.test_positions[-1])
+            if self.known_at.iloc[p] > first_origin
+        )
+        folding_origin = next(
+            o for o, op in zip(self.fold.test_origins, self.fold.test_positions)
+            if op > position and self.known_at.iloc[position] <= o
+        )
+        self.assertGreater(folding_origin, first_origin)
+        level, _ = asof_cpi_inputs(
+            self.fold, self.first_release, self.known_at,
+            self._asof(position, first_origin + pd.Timedelta(days=1)),
+        )
+        self.assertAlmostEqual(level.iloc[position], self.first_release.iloc[position] * 1.1)
+
     def test_a_walked_position_takes_the_value_known_at_the_origin_that_folds_it_in(self) -> None:
         position = self.fold.train_positions[-1] + 1
         first_origin = self.fold.test_origins[0]
