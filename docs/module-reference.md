@@ -3568,7 +3568,8 @@ cross-model work.
 - `headline_table(frames, *, mase_denominators, ao_model_id, required, prior_actuals=None) -> pandas.DataFrame`:
   the same metric columns as `comparison_table`, computed per model on the origins
   that model scored, plus `n_required`, `n_missing` and `missing_folds` from
-  `coverage_table`. No intersection. Paired-loss columns are not here (D-094).
+  `coverage_table`. No intersection, except that `ratio_vs_ao` is the pairwise ratio
+  `comparison_table` reports. Paired-loss columns are not here (D-094).
 - `coverage_table(frames, *, required) -> pandas.DataFrame`: per model and horizon, `n_required`,
   `n_scored`, `n_missing` and the `missing_folds` ids. `required` is the registered
   `(fold_id, h, origin)` set (`validation_required_mask` or `test_required_mask`), never

@@ -397,9 +397,9 @@ def headline_table(
     those stay on the like-for-like table because two forecasts cannot be paired on
     an origin one model lacks (D-094).
 
-    The ratio against ``ao_model_id`` uses that reference's absolute error on the
-    same origins this model scored. Where the reference itself missed one of those
-    origins, the ratio uses the origins both scored.
+    The ratio against ``ao_model_id`` is pairwise, through ``_pairwise_ratio_vs_ao``:
+    this model's MAE over the reference's, both on the origins the two share at that
+    horizon. It is the same number ``comparison_table`` reports as ``ratio_vs_ao``.
     """
     if ao_model_id not in frames:
         raise ValueError(f"ao_model_id {ao_model_id!r} is not one of the benchmarks passed in")
@@ -417,6 +417,13 @@ def headline_table(
             prior_actuals=prior_actuals,
         ))
     metrics = pd.DataFrame(rows, columns=_METRIC_COLUMNS)
+    metrics["ratio_vs_ao"] = [
+        _pairwise_ratio_vs_ao(
+            frames[cast(str, row.model_id)], frames[ao_model_id],
+            model_id=cast(str, row.model_id), ao_model_id=ao_model_id, horizon=cast(int, row.h),
+        )[0]
+        for row in metrics.itertuples()
+    ]
     extra = coverage[["model_id", "h", "n_required", "n_missing", "missing_folds"]]
     table = extra.merge(metrics, on=["model_id", "h"], how="left")
     columns = _METRIC_COLUMNS + ["n_required", "n_missing", "missing_folds"]

@@ -398,6 +398,24 @@ class ComparisonTableTests(unittest.TestCase):
         self.assertNotIn("n_missing", adjusted.columns)
         self.assertNotIn("missing_folds", adjusted.columns)
 
+    def test_headline_ratio_vs_ao_is_the_pairwise_ratio(self):
+        # "m" scored fold 1, which AO missed, so the pair shares fold 0 alone: 6.0 / 2.0.
+        # Dividing m's own-origin MAE, mean(6, 18), by AO's shared-origin MAE gave 6.0.
+        ao = _frame([{"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 0.0, "forecast": 2.0}])
+        m = _frame([
+            {"fold_id": 0, "h": 6, "origin": "2000-01-31", "target_value": 0.0, "forecast": 6.0},
+            {"fold_id": 1, "h": 6, "origin": "2000-02-29", "target_value": 0.0, "forecast": 18.0},
+        ])
+        frames = {"ao": ao, "m": m}
+        headline = headline_table(
+            frames, mase_denominators=self.mase_denominators, ao_model_id="ao", required=_keys(m),
+        )
+        adjusted, _, _ = comparison_table(frames, mase_denominators=self.mase_denominators, ao_model_id="ao")
+        own = headline.loc[headline["model_id"] == "m"].iloc[0]
+        self.assertAlmostEqual(own["ratio_vs_ao"], 3.0)
+        self.assertAlmostEqual(own["mae"], 12.0)   # the model's own MAE still spans both folds
+        self.assertAlmostEqual(adjusted.loc[adjusted["model_id"] == "m"].iloc[0]["ratio_vs_ao"], 3.0)
+
     def test_partial_fold_gap_restricts_every_model_to_shared_origins(self):
         # Reviewer's reported case (PR #217 review): a three-origin fold where one model has
         # errors [1, 1, NaN] and the others have [1, 1, 100]. Before the fix, a shared
