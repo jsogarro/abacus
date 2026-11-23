@@ -5359,62 +5359,17 @@ bridge_frames[12].head()
 
 
 # 5.1.4 Matched-horizon random walk and MASE denominator
-
-def mase_denominator_rw(frame, fold, horizon_m):
-    """Mean RW absolute error on eligible published training labels."""
-    origins = pd.DatetimeIndex(frame["origin"])
-    grid = pd.DatetimeIndex(fold.month_ends)
-    train_origins = grid[list(fold.train_positions)]
-    bound = last_label_eligible_origin(
-        fold, horizon_m
-    )
-
-    target = frame["target_value"].to_numpy(
-        dtype=float
-    )
-    forecast = frame["rw_forecast"].to_numpy(
-        dtype=float
-    )
-
-    # The fold positions and bound already apply the horizon purge.
-    # Do not add target_period_end <= fold.train_end.
-    eligible = (
-        origins.isin(train_origins)
-        & (origins <= bound)
-        & np.isfinite(target)
-        & np.isfinite(forecast)
-        & (
-            pd.to_datetime(frame["target_known_at"])
-            <= fold.test_start
-        ).to_numpy()
-    )
-
-    errors = np.abs(
-        target[eligible] - forecast[eligible]
-    )
-
-    if len(errors) == 0:
-        raise ValueError(
-            f"No eligible RW errors: fold {fold.fold_id}, "
-            f"h={horizon_m}"
-        )
-
-    scale = float(errors.mean())
-
-    if not np.isfinite(scale) or scale <= 0:
-        raise ValueError(
-            f"Invalid MASE scale: fold {fold.fold_id}, "
-            f"h={horizon_m}"
-        )
-
-    return scale, int(eligible.sum())
-
+# #226: the scale is `evaluation.mase_denominator` itself, not a second copy of
+# the same arithmetic -- `mase_training_sample_size` shares its eligibility mask,
+# so the notebook's "102 eligible errors" known-answer check stays meaningful.
+from abacus_core.evaluation import mase_denominator, mase_training_sample_size
 
 rw_frames = {}
 mase_rows = []
 
 for horizon_m in (1, 3, 6, 12):
     frame = cpi_pi_target_frames[horizon_m].copy()
+    frame["h"] = horizon_m   # evaluation.mase_denominator requires an h column (#226)
 
     prediction = published_trailing_forecast(
         cpi_pi_target_frames,
@@ -5453,8 +5408,11 @@ for horizon_m in (1, 3, 6, 12):
     rw_frames[horizon_m] = frame
 
     for fold in t312_folds[horizon_m]:
-        scale, count = mase_denominator_rw(
-            frame, fold, horizon_m
+        scale = mase_denominator(
+            frame, fold, horizon_m, forecast_column="rw_forecast"
+        )
+        count = mase_training_sample_size(
+            frame, fold, horizon_m, forecast_column="rw_forecast"
         )
 
         # Held-out outcomes must not affect the training scale.
@@ -5471,10 +5429,11 @@ for horizon_m in (1, 3, 6, 12):
             held_out, "target_value"
         ] = 1_000_000.0
 
-        changed_scale, changed_count = (
-            mase_denominator_rw(
-                perturbed, fold, horizon_m
-            )
+        changed_scale = mase_denominator(
+            perturbed, fold, horizon_m, forecast_column="rw_forecast"
+        )
+        changed_count = mase_training_sample_size(
+            perturbed, fold, horizon_m, forecast_column="rw_forecast"
         )
 
         assert changed_scale == scale
