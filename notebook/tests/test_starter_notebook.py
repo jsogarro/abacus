@@ -59,6 +59,13 @@ READ_ONLY_CORE = (
     # G2-2 ref 43: freeze-CLI input writers. They write JSON the caller names and
     # freeze nothing; they cannot materialize.
     "abacus_core.tuning.freeze_build",
+    # Tasks 6a.2.3/6b.2.4's Arm 4/5 control path: the rewire, the Arm 5 empty
+    # graph, the preflight and the digest reader/writer, the one handoff resolver
+    # (a pure path resolver with no default and no I/O) and the read-only
+    # attribution over panels the caller has already read. `tuning` itself is
+    # listed because the notebook imports the `controls` submodule from it.
+    "abacus_core.tuning", "abacus_core.tuning.controls", "abacus_core.tuning.handoff",
+    "abacus_core.attribution",
 )
 CORE_SOURCE = ROOT / "src"
 
@@ -655,7 +662,8 @@ class JointExecutionCellsTest(unittest.TestCase):
 
         def ensemble(results, *, seeds):
             seen.ensemble_seeds = seeds
-            return [SimpleNamespace(case=r.spec.case, value=f.value, horizon=r.spec.horizon, fold_id=r.spec.fold_id)
+            return [SimpleNamespace(case=r.spec.case, arm=r.spec.arm, value=f.value, horizon=r.spec.horizon,
+                                    fold_id=r.spec.fold_id)
                     for r in results if r.spec.seed == SEEDS[0] for f in r.forecasts]
 
         def resolver(*, env=None, cwd=None):
@@ -706,6 +714,8 @@ class JointExecutionCellsTest(unittest.TestCase):
             "CPI_NODE": "n0", "T6A_AUX_NODES": ("n1", "n2"), "VALIDATION_LABEL_BOUND": "2009-12",
             "t311_policies": {n: {"L_s": 1} for n in nodes}, "t311_first_vintages": {n: f"1990-0{i + 1}-01" for i, n in enumerate(nodes)},
             "t312_d_by_fold": {0: "d0", 1: "d1"}, "t312_z_by_fold": {0: "z0", 1: "z1"}, "t312_overlap": (),
+            "candidate_pairs": lambda ids, overlap: (
+                [(a, b) for a in ids for b in ids if a != b and frozenset((a, b)) not in map(frozenset, overlap)], []),
             "GRAPH_WORKERS": 1, "fixedb_reference": "fixed-b", "FIXEDB_REF": "floor-30-cache",
             "t6a_aux": SimpleNamespace(
                 levels=pd.DataFrame(index=pd.PeriodIndex(month_ends, freq="M"), columns=list(nodes), dtype=float),
@@ -1067,7 +1077,7 @@ class JointExecutionCellsTest(unittest.TestCase):
                                           report=(2, 3), exclusions=("one", "two"))
             timing = json.loads((out / "timing.json").read_text())
             self.assertTrue({"ensemble.csv", "timing.json"} <= {p.name for p in out.iterdir()})   # fits and the panel are the new tests'
-            self.assertEqual(pd.read_csv(out / "ensemble.csv").columns.tolist(), ["case", "value", "horizon", "fold_id"])   # the stub's own columns
+            self.assertEqual(pd.read_csv(out / "ensemble.csv").columns.tolist(), ["case", "arm", "value", "horizon", "fold_id"])   # the stub's own columns
         self.assertEqual(timing["test_exclusions"], 2 * 2)                       # per horizon-fold pair, once per case-seed
         self.assertEqual(timing["rank_deficient"], [{"horizon": 6, "fold_id": 0, "arm": "arm1"},
                                                     {"horizon": 12, "fold_id": 0, "arm": "arm1"}])
@@ -1551,6 +1561,49 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, contextlib.chdir(directory):
             run_cell(PERSIST_CELL_ID, {}, self.persist_namespace(None))
             self.assertEqual(list(Path(directory).iterdir()), [])
+
+
+PREFLIGHT_CELL_ID, ATTRIBUTION_CELL_ID = "t6a-preflight-run", "t6b-attribution-run"
+
+
+def run_standalone_cell(cell_id, environment):
+    """Execute one cell against a fresh namespace and return what it printed."""
+    import os
+    from unittest import mock
+
+    with mock.patch.dict(os.environ, environment, clear=True), contextlib.redirect_stdout(io.StringIO()) as printed:
+        exec(compile(cell_source(cell_id), cell_id, "exec"), {"__name__": "__main__"})
+    return printed.getvalue()
+
+
+class ArmControlCellsTest(unittest.TestCase):
+    """Tasks 6a.2.3/6b.2.4: the preflight and attribution cells stay off by default."""
+
+    def test_the_new_cells_carry_their_markers(self):
+        for cell_id, marker in ((PREFLIGHT_CELL_ID, "# 6a.PREFLIGHT-run:"),
+                                (ATTRIBUTION_CELL_ID, "# 6b.ATTRIBUTION-run:")):
+            with self.subTest(cell=cell_id):
+                self.assertTrue(cell_source(cell_id).startswith(marker))
+
+    def test_both_cells_are_off_by_default_and_run_nothing(self):
+        from unittest import mock
+
+        with mock.patch("abacus_core.tuning.controls.write_arm1_digest", side_effect=AssertionError("ran")), \
+                mock.patch("abacus_core.attribution.evaluate_attribution", side_effect=AssertionError("ran")):
+            for cell_id in (PREFLIGHT_CELL_ID, ATTRIBUTION_CELL_ID):
+                with self.subTest(cell=cell_id):
+                    self.assertIn("skipped", run_standalone_cell(cell_id, {}))
+
+    def test_the_preflight_cell_needs_its_explicit_digest_path(self):
+        with self.assertRaisesRegex(RuntimeError, "ABACUS_6A_ARM1_DIGEST_OUT"):
+            run_standalone_cell(PREFLIGHT_CELL_ID, {"ABACUS_6A_PREFLIGHT": "1"})
+
+    def test_the_attribution_cell_needs_the_preflight_report(self):
+        with self.assertRaisesRegex(RuntimeError, "6a.PREFLIGHT"):
+            run_standalone_cell(ATTRIBUTION_CELL_ID, {
+                "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6A_ROOT": "control-root",
+                "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
+            })
 
 
 if __name__ == "__main__":

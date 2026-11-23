@@ -5981,6 +5981,8 @@ import os
 import pickle
 import time
 
+from abacus_core.experiment_contracts import EdgeSet, last_label_eligible_origin
+from abacus_core.model.device import device_class
 from abacus_core.model.graph_parallel import build_fixedb_refs, fit_workers, parallel_map
 from abacus_core.model.aux_labels import build_auxiliary_labels
 from abacus_core.model.run_specs import DF_FLOOR, VALIDATION_SEEDS, RunSpec
@@ -5991,12 +5993,25 @@ from abacus_core.model.walkforward import (
 from abacus_core.timing import VALIDATION_LABEL_BOUND
 from abacus_core.tuning.bundle import fold_graph_from_record
 from abacus_core.tuning.graph import PairFamilyInputs, build_graphs_for_floors, fixedb_keys_for, load_graph_definitions
+from abacus_core.tuning import controls
+from abacus_core.tuning.controls import check_arm1_source_graphs, read_arm1_digest
+from abacus_core.tuning.handoff import resolve_arm1_handoff
 from abacus_core.tuning.oos import frozen_specs, load_authority, run_frozen_matrix
 
 T6A_CASES = ("cpi_only", "forecast_all")
 if os.environ.get("ABACUS_6A_FULL") == "1":
     T6A_WORKERS = fit_workers()
     T6A_PERIOD = os.environ.get("ABACUS_6A_PERIOD", "test")
+    T6A_ARMS = tuple(arm.strip() for arm in os.environ.get("ABACUS_6A_ARMS", "arm1").split(","))
+    if not all(T6A_ARMS):
+        raise ValueError("ABACUS_6A_ARMS must name at least one arm, not an empty entry")
+    if len(set(T6A_ARMS)) != len(T6A_ARMS):
+        raise ValueError(f"ABACUS_6A_ARMS repeats an arm: {T6A_ARMS}")
+    if not set(T6A_ARMS) <= {"arm1", "arm4", "arm5"}:
+        t6a_unknown = sorted(set(T6A_ARMS) - {"arm1", "arm4", "arm5"})
+        raise ValueError(f"ABACUS_6A_ARMS names arms this build does not run: {t6a_unknown}; use arm1, arm4 or arm5")
+    if T6A_PERIOD == "validation" and T6A_ARMS != ("arm1",):
+        raise ValueError("the graph controls are test-only: ABACUS_6A_PERIOD=validation runs arm1 alone")
     # DU-008 and Amendment 4 make the registered run CUDA-only, so the default is the
     # registered path: a development run on CPU has to ask for it by name.
     T6A_DEVICE = os.environ.get("ABACUS_6A_DEVICE", "cuda")
@@ -6006,7 +6021,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         if "ABACUS_6A_FREEZE" not in os.environ or "ABACUS_6A_EXPECT" not in os.environ:
             raise RuntimeError("the test period needs a verified freeze: set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT")
         t6a_freeze, t6a_expected = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
-        t6a_full_specs = frozen_specs(t6a_freeze, t6a_test_ids, cases=T6A_CASES)
+        t6a_full_specs = frozen_specs(t6a_freeze, t6a_test_ids, cases=T6A_CASES, arms=T6A_ARMS)
     elif T6A_PERIOD == "validation":
         if t6a_validation_matrix is None:
             raise RuntimeError("validation folds are unavailable until #201 provides the quarterly geometry")
@@ -6025,6 +6040,8 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         if any(seeds != set(VALIDATION_SEEDS) for seeds in t6a_seen.values()):
             raise ValueError("every selected fold needs all three validation seeds for each case it holds")
         t6a_full_specs = tuple(sorted(t6a_approved))
+        if any(spec.arm != "arm1" for spec in t6a_full_specs):
+            raise ValueError("the graph controls are test-only: the validation selection may name arm1 alone")
     else:
         raise ValueError(f"ABACUS_6A_PERIOD must be 'test' or 'validation', not {T6A_PERIOD!r}")
 
@@ -6055,7 +6072,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             "6a.EXE needs an output root: set ABACUS_6A_ROOT so the 6a-root cell claims it "
             "before any frame is built; a run that writes nothing is refused"
         )
-    if any(s.arm != "arm1" and s.df_floor != DF_FLOOR for s in t6a_full_specs):
+    if any(s.df_floor != DF_FLOOR and s.arm not in ("arm1", "arm4", "arm5") for s in t6a_full_specs):
         raise ValueError("6a.EXE builds a floor other than 30 for arm1 only")
     t6a_extra_floors = sorted({s.df_floor for s in t6a_full_specs if s.df_floor != DF_FLOOR})
     t6a_graph_at = {}
@@ -6085,6 +6102,23 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                     t6a_graph_at[(t6a_record.horizon, t6a_record.fold_id, t6a_record.floor)] = fold_graph_from_record(
                         t6a_record, t312_nodes,
                     )
+    t6a_admissible = candidate_pairs(t312_nodes, t312_overlap)[0]     # the one D-033 family; the rewire never enumerates another
+    t6a_controls = tuple(arm for arm in T6A_ARMS if arm != "arm1")
+    if t6a_controls:                                                  # the pre-fit hard stop: no control fit before this passes
+        t6a_handoff = resolve_arm1_handoff(require_digest=True)        # ABACUS_6A_ARM1_DIGEST, or the argument; no default
+        if t6a_handoff.digest is None:                                # require_digest=True already refuses this
+            raise RuntimeError("STOP-6A-EXE: resolve_arm1_handoff returned no digest path")
+        t6a_arm1_digest = read_arm1_digest(t6a_handoff.digest)
+        t6a_rebuilt = {}
+        for t6a_spec in t6a_full_specs:
+            if t6a_spec.arm not in t6a_controls:
+                continue
+            t6a_graph_key = (t6a_spec.horizon, t6a_spec.fold_id, t6a_spec.df_floor)
+            t6a_source = (EDGE_INDEX[EdgeKey("arm1", t6a_spec.horizon, t6a_spec.fold_id, len(t312_nodes))]
+                          if t6a_spec.df_floor == DF_FLOOR else t6a_graph_at[t6a_graph_key])
+            t6a_rebuilt[t6a_graph_key] = (t6a_source.edge_index, t6a_source.edge_type, tuple(t312_nodes))
+        check_arm1_source_graphs(t6a_rebuilt, t6a_arm1_digest, freeze_digest=t6a_freeze.freeze_digest,
+                                 control_device_class=device_class(T6A_DEVICE))
     t6a_clock = {"start": time.perf_counter()}
     if not all(f.month_ends == tuple(month_ends) for h in HORIZONS for f in t312_folds[h]):   # one grid
         raise ValueError("every fold must share the one month grid")
@@ -6124,12 +6158,26 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         scaler = fit_node_scaler(t6a_frames[fold.test_positions[0]], t312_nodes, fold.train_positions)   # D-022
         panels = {p: build_panel_tensor(t6a_frames[p], t312_nodes, t423_seasonal, scaler)
                   for p in (*fold.train_positions, *fold.test_positions)}
-        if floor == DF_FLOOR:
-            graph = EDGE_INDEX[EdgeKey(arm, h, fold_id, len(t312_nodes))]
+        if arm == "arm5":
+            empty = controls.empty_graph(t312_nodes, h, fold_id, floor)   # A-2: no graph, and fit_one zeroes h2
+            edge_index, edge_type = empty.edge_index, empty.edge_type
         else:
-            graph = t6a_graph_at[(h, fold_id, floor)]
+            source_arm = "arm1" if arm == "arm4" else arm                 # arm4 rewires Arm 1, never another arm
+            if floor == DF_FLOOR:
+                graph = EDGE_INDEX[EdgeKey(source_arm, h, fold_id, len(t312_nodes))]
+            else:
+                graph = t6a_graph_at[(h, fold_id, floor)]
+            edge_index, edge_type = graph.edge_index, graph.edge_type
+            if arm == "arm4":                                             # D-033: rewire the in-memory Arm 1 graph
+                edges = tuple((t312_nodes[int(s)], t312_nodes[int(t)]) for s, t in graph.edge_index.t().tolist())
+                source = EdgeSet(
+                    fold=fold, edges=edges, estimator="granger", arm="arm1", lag_order=GRANGER_P,
+                    estimation_start=fold.train_start, estimation_end=last_label_eligible_origin(fold, h), horizon=h,
+                )
+                rewired = controls.rewire_edges(source, t312_nodes, t6a_admissible, floor=floor)
+                edge_index, edge_type = rewired.edge_index.edge_index, rewired.edge_index.edge_type
         return build_joint_fold_inputs_from_histories(
-            fold, h, panels, cpi_pi_target_frames, t6a_target_nodes, graph.edge_index, graph.edge_type,
+            fold, h, panels, cpi_pi_target_frames, t6a_target_nodes, edge_index, edge_type,
             cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG, arm=arm,
             n_short_lags=head[0], sd_window=head[1], df_floor=floor,
             auxiliary=t6a_aux_labels[(h, fold_id)],
@@ -6193,7 +6241,8 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         print("RANK-DEFICIENT joint OLS start:", t6a_fit.spec.horizon, t6a_fit.spec.fold_id, t6a_fit.spec.case,
               "seed", t6a_fit.spec.seed, t6a_fit.head_report)
     t6a_timing = {
-        "period": T6A_PERIOD, "fits": len(t6a_full), "workers": T6A_WORKERS, "frames": len(t6a_frames),
+        "period": T6A_PERIOD, "arms": list(T6A_ARMS), "fits": len(t6a_full), "workers": T6A_WORKERS,
+        "frames": len(t6a_frames),
         "frames_wall_s": round(t6a_clock["frames"] - t6a_clock["start"], 1),
         "fits_wall_s": round(t6a_clock["fits"] - t6a_clock["frames"], 1),
         "fit_s_mean": round(float(np.mean(t6a_fit_seconds)), 2),
@@ -6209,25 +6258,70 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     }
     print("6a.EXE timing:", json.dumps(t6a_timing))
     print("6a.EXE:", len(t6a_full_ensemble), "seed-ensemble forecasts over", len(t6a_folds), "horizon-fold pairs x",
-          len(T6A_CASES), "case")
+          len(T6A_CASES), "case x", len(T6A_ARMS), "arm(s)")
     if T6A_ROOT is not None:
         (t6a_out / "timing.json").write_text(json.dumps(t6a_timing, indent=2) + "\n")
         pd.DataFrame([vars(e) for e in t6a_full_ensemble]).to_csv(t6a_out / "ensemble.csv", index=False)
-        t6a_panel = pd.concat([panel_from_ensemble(
-            [e for e in t6a_full_ensemble if (e.horizon, e.case) == t6a_key], cpi_pi_target_frames, model_id="stgnn",
-            config_id=t6a_config_id) for t6a_key, t6a_config_id in t6a_config_ids.items()], ignore_index=True)
-        t6a_mase = mase_denominators.rename(columns={"horizon_m": "h", "mase_denominator": "scale"})[["fold_id", "h", "scale"]].merge(
-            t6a_panel[["fold_id", "h"]].drop_duplicates(), on=["fold_id", "h"])      # the RW denominators, for the panel's pairs only
-        t6a_panel_dir = write_panel(t6a_panel, t6a_mase, t6a_out, name="stgnn", period=T6A_PERIOD, code_commit=t6a_commit,
-                                    freeze_digest=t6a_freeze_digest)
-        t6a_stored_panel = read_panel(t6a_panel_dir, freeze_digest=t6a_freeze_digest)
-        if len(t6a_stored_panel.panel) != len(t6a_full_ensemble):
-            raise RuntimeError(f"the stored panel holds {len(t6a_stored_panel.panel)} rows, not {len(t6a_full_ensemble)}")
+        t6a_panel_dirs = {}
+        for t6a_arm in T6A_ARMS:                                      # one panel per arm; Arm 1 keeps the name `stgnn`
+            t6a_panel_name = "stgnn" if t6a_arm == "arm1" else f"stgnn-{t6a_arm}"
+            t6a_panel = pd.concat([panel_from_ensemble(
+                [e for e in t6a_full_ensemble if (e.horizon, e.case) == t6a_key and e.arm == t6a_arm],
+                cpi_pi_target_frames, model_id=t6a_panel_name, config_id=t6a_config_id)
+                for t6a_key, t6a_config_id in t6a_config_ids.items()], ignore_index=True)
+            t6a_mase = mase_denominators.rename(columns={"horizon_m": "h", "mase_denominator": "scale"})[["fold_id", "h", "scale"]].merge(
+                t6a_panel[["fold_id", "h"]].drop_duplicates(), on=["fold_id", "h"])      # the RW denominators, for the panel's pairs only
+            t6a_panel_dirs[t6a_arm] = write_panel(t6a_panel, t6a_mase, t6a_out, name=t6a_panel_name, period=T6A_PERIOD,
+                                                  code_commit=t6a_commit, freeze_digest=t6a_freeze_digest)
+        t6a_stored_rows = sum(len(read_panel(path, freeze_digest=t6a_freeze_digest).panel)
+                              for path in t6a_panel_dirs.values())
+        if t6a_stored_rows != len(t6a_full_ensemble):
+            raise RuntimeError(f"the stored panel holds {t6a_stored_rows} rows, not the {len(t6a_full_ensemble)}")
         if len(list(iter_fits(t6a_out))) != len(t6a_full):
             raise RuntimeError("the root does not hold one fit per spec")
         read_fit(artefact_dir(t6a_out, t6a_full[0].spec), freeze_digest=t6a_freeze_digest)   # one fit round-trips
 else:
     print("6a.EXE: skipped; set ABACUS_6A_FULL=1 to run the full matrix")
+
+
+# In[ ]:
+
+
+# 6a.PREFLIGHT-run: the standalone, offline Arm 1 source-graph preflight (#78, plan 2.2); off unless
+# ABACUS_6A_PREFLIGHT=1. It reads Arm 1's saved fits under ABACUS_6A_ARM1_ROOTS, writes the small source-graph
+# digest file to ABACUS_6A_ARM1_DIGEST_OUT and reports every (h, fold, floor) key's rewire outcome. It fits
+# nothing, needs no GPU and runs no Phase 3 Granger; the output path has no default.
+# It runs after the fold-geometry cells and reuses t312_folds/t6a_test_ids/t312_nodes/t312_overlap/candidate_pairs:
+# no fits, no GPU, no Granger of its own, and no second fold builder.
+import os
+from pathlib import Path
+
+from abacus_core.tuning.controls import write_arm1_digest
+from abacus_core.tuning.handoff import resolve_arm1_handoff
+from abacus_core.tuning.oos import frozen_specs, load_authority
+
+if os.environ.get("ABACUS_6A_PREFLIGHT") != "1":
+    print("6a.PREFLIGHT: skipped; set ABACUS_6A_PREFLIGHT=1 with ABACUS_6A_ARM1_ROOTS, ABACUS_6A_ARM1_DIGEST_OUT, "
+          "ABACUS_6A_FREEZE and ABACUS_6A_EXPECT to write the Arm 1 source-graph digest file")
+else:
+    t6a_preflight_missing = [name for name in ("ABACUS_6A_ARM1_DIGEST_OUT", "ABACUS_6A_FREEZE", "ABACUS_6A_EXPECT")
+                             if not os.environ.get(name)]
+    if t6a_preflight_missing:
+        raise RuntimeError(f"STOP-6A-PREFLIGHT: set {t6a_preflight_missing}")
+    t6a_preflight_handoff = resolve_arm1_handoff(require_roots=True)   # ABACUS_6A_ARM1_ROOTS has no default
+    t6a_preflight_out = Path(os.environ["ABACUS_6A_ARM1_DIGEST_OUT"])
+    t6a_preflight_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+    t6a_preflight_specs = frozen_specs(t6a_preflight_freeze, t6a_test_ids, cases=T6A_CASES, arms=("arm1",))
+    t6a_preflight_folds = {(h, fold.fold_id): fold for h in HORIZONS for fold in t312_folds[h]}
+    t6a_preflight_family = candidate_pairs(t312_nodes, t312_overlap)[0]   # the one D-033 family, never a second one
+    t6a_preflight_report = write_arm1_digest(
+        t6a_preflight_handoff.roots, t6a_preflight_out, specs=t6a_preflight_specs, folds=t6a_preflight_folds,
+        freeze_digest=t6a_preflight_freeze.freeze_digest, admissible=t6a_preflight_family,
+    )
+    print("6a.PREFLIGHT:", t6a_preflight_report.total, "graph keys over", t6a_preflight_report.n_fits, "Arm 1 fits in",
+          t6a_preflight_report.n_roots, "root(s):", sum(k.degenerate for k in t6a_preflight_report.keys), "degenerate,",
+          sum(k.low_change for k in t6a_preflight_report.keys), "low-change")
+    print("6a.PREFLIGHT: wrote the source-graph digest file to", t6a_preflight_report.digest_path)
 
 
 # ## Phase 5 · Tasks 5.1.1 and 5.2.1 — The mandatory SARIMA and full-pool XGBoost CPI benchmarks
@@ -7220,4 +7314,83 @@ else:
         print(f"6b.2.1 test: h=6 gate = {t6b21_gate.status}")
     else:
         print("6b.2.1 validation: the h=6 gate is not evaluated on validation rows")
+
+
+# In[ ]:
+
+
+# 6b.ATTRIBUTION-run: the read-only PR-8.3 attribution of Arm 1 against the Arm 4 and Arm 5 graph controls
+# (#87, plan 3); off unless ABACUS_6B_ATTRIBUTION=1. It reads the three saved test panels -- Arm 1's under
+# ABACUS_6A_ARM1_ROOTS and the controls' under the ABACUS_6A_ROOT control root -- and the rewire report the
+# 6a.PREFLIGHT cell left in the kernel. It fits nothing, needs no GPU, runs no Phase 3 Granger and writes one
+# JSON artifact under the control root.
+import dataclasses
+import json
+import os
+from pathlib import Path
+
+import pandas as pd
+
+from abacus_core import attribution
+from abacus_core.model.artefacts import read_panel
+from abacus_core.tuning.handoff import resolve_arm1_handoff
+from abacus_core.tuning.oos import load_authority
+
+if os.environ.get("ABACUS_6B_ATTRIBUTION") != "1":
+    print("6b.ATTRIBUTION: skipped; set ABACUS_6B_ATTRIBUTION=1 with ABACUS_6A_ARM1_ROOTS, ABACUS_6A_ROOT, "
+          "ABACUS_6A_FREEZE and ABACUS_6A_EXPECT after the 6a.PREFLIGHT cell has run")
+else:
+    t6b_attribution_missing = [name for name in ("ABACUS_6A_ROOT", "ABACUS_6A_FREEZE", "ABACUS_6A_EXPECT")
+                               if not os.environ.get(name)]
+    if t6b_attribution_missing:
+        raise RuntimeError(f"STOP-6B-ATTRIBUTION: set {t6b_attribution_missing}")
+    if "t6a_preflight_report" not in globals():
+        raise RuntimeError("STOP-6B-ATTRIBUTION: run the 6a.PREFLIGHT cell first; its rewire report supplies "
+                           "the degenerate keys and changed fractions the sensitivity variants need")
+    t6b_handoff = resolve_arm1_handoff(require_roots=True)             # ABACUS_6A_ARM1_ROOTS has no default
+    t6b_control_root = Path(os.environ["ABACUS_6A_ROOT"])
+    t6b_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+    t6b_arm1_panels = [root / "panels" / attribution.ARM_MODEL_IDS["arm1"]
+                       for root in t6b_handoff.roots if (root / "panels" / attribution.ARM_MODEL_IDS["arm1"]).is_dir()]
+    if len(t6b_arm1_panels) != 1:
+        raise RuntimeError(
+            f"STOP-6B-ATTRIBUTION: expected exactly one Arm 1 panel at panels/{attribution.ARM_MODEL_IDS['arm1']} "
+            f"under the Arm 1 root(s), found {len(t6b_arm1_panels)}")
+    t6b_stored = {
+        t6b_arm: read_panel(
+            t6b_arm1_panels[0] if t6b_arm == "arm1" else t6b_control_root / "panels" / attribution.ARM_MODEL_IDS[t6b_arm],
+            freeze_digest=t6b_freeze.freeze_digest)
+        for t6b_arm in attribution.ARM_ORDER
+    }
+    t6b_panels = {
+        t6b_arm: attribution.ArmPanel(arm=t6b_arm, panel=t6b_stored[t6b_arm].panel,
+                                      manifest=t6b_stored[t6b_arm].manifest, node_ids=tuple(t312_nodes), seeds=SEEDS)
+        for t6b_arm in attribution.ARM_ORDER
+    }
+    t6b_test_ids = {h: set(t6a_test_ids[h]) for h in HORIZONS}
+    t6b_required_origins = pd.DataFrame(
+        [(fold.fold_id, h, origin) for h in HORIZONS for fold in t312_folds[h] if fold.fold_id in t6b_test_ids[h]
+         for origin in fold.test_origins],
+        columns=["fold_id", "h", "origin"],
+    )
+    t6b_selected_floors = {(item.cell.horizon, item.cell.supervision): item.selected.df_floor for item in t6b_freeze.cells}
+    t6b_degenerate_keys = tuple(key.key for key in t6a_preflight_report.keys if key.degenerate)
+    t6b_changed_fractions = {key.key: key.changed_fraction for key in t6a_preflight_report.keys}
+    t6b_report = attribution.evaluate_attribution(
+        arm1=t6b_panels["arm1"], arm4=t6b_panels["arm4"], arm5=t6b_panels["arm5"],
+        mase_reference=t6b_stored["arm1"].mase_reference, required_origins=t6b_required_origins,
+        degenerate_keys=t6b_degenerate_keys, changed_fractions=t6b_changed_fractions,
+        selected_floors=t6b_selected_floors,
+    )
+    for t6b_variant in (t6b_report.headline, t6b_report.excluding_degenerate, t6b_report.excluding_low_change):
+        for t6b_case in t6b_variant.cases:
+            t6b_pairs = ", ".join(
+                f"{pair.control_arm}: mase_delta_median={pair.adjusted_mase_delta_median} gw={pair.gw.verdict}"
+                for pair in t6b_case.pairs)
+            t6b_gate = "" if t6b_case.gate is None else f" gate={t6b_case.gate}"
+            print(f"6b.ATTRIBUTION {t6b_variant.label}: {t6b_case.case} h={t6b_case.horizon}{t6b_gate} [{t6b_pairs}]")
+    t6b_attribution_path = t6b_control_root / "attribution.json"
+    t6b_attribution_path.write_text(json.dumps(dataclasses.asdict(t6b_report), indent=2, sort_keys=True) + "\n")
+    print("6b.ATTRIBUTION: wrote", t6b_attribution_path, "with", len(t6b_degenerate_keys), "degenerate and",
+          len(t6b_report.low_change_keys), "low-change keys")
 
