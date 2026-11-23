@@ -5356,7 +5356,7 @@ bridge_summary = pd.DataFrame([
     for horizon_m, frame in bridge_frames.items()
 ])
 
-print("\nGasoline-oil bridge: tuned specification per horizon (validation + OOS test)")
+print("\nGasoline-oil bridge: tuned specification per horizon (validation, and OOS test with T6A_TEST_PERIOD)")
 print(bridge_summary.to_string(index=False))
 
 print("\nFold 0 training rows:")
@@ -6508,7 +6508,9 @@ for (t511_fold_id, t511_h), t511_forecasts in SARIMA_FORECASTS.items():
     })
 
 SARIMA_SUMMARY = pd.DataFrame(t511_rows)
-assert len(SARIMA_FORECASTS) + len(SARIMA_FIT_FAILURES) == len(FOLD_ASOF) * len(HORIZONS)
+# every fold fit once per horizon: the validation folds, and the test folds only with T6A_TEST_PERIOD
+assert len(SARIMA_FORECASTS) + len(SARIMA_FIT_FAILURES) == sum(
+    len(T511_VALIDATION_FOLDS[t511_h]) + (len(T511_TEST_FOLDS[t511_h]) if T6A_TEST_PERIOD else 0) for t511_h in HORIZONS)
 # A fold's whole test block can predate h months before the data ends (pi_summary's
 # missing_labels above), so a scored fold with zero available labels is expected
 # near the end, not a bug; a fit failure is tracked separately, above.
@@ -6728,7 +6730,8 @@ for (t522_fold_id, t522_h), t522_forecasts in XGBOOST_FORECASTS.items():
     })
 
 XGBOOST_SUMMARY = pd.DataFrame(t522_rows)
-assert len(XGBOOST_FORECASTS) == len(FOLD_ASOF) * len(HORIZONS)
+assert len(XGBOOST_FORECASTS) == sum(                              # as SARIMA: test folds only with T6A_TEST_PERIOD
+    len(T522_VALIDATION_FOLDS[t522_h]) + (len(T522_TEST_FOLDS[t522_h]) if T6A_TEST_PERIOD else 0) for t522_h in HORIZONS)
 # Same end-of-sample shortfall as the SARIMA summary above: expected, not a bug.
 print(XGBOOST_SUMMARY.groupby("h")["mae"].describe()[["count", "mean", "min", "max"]].to_string())
 print("xgboost_forecasts", len(XGBOOST_FORECASTS), "folds_with_no_scored_label",

@@ -826,7 +826,7 @@ class JointExecutionCellsTest(unittest.TestCase):
         record = self.retuned_freeze(30)
         matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
         seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, freeze=record)[0]
-        self.assertEqual(seen.authority, [("freeze.json", "expect.json"), (record, "expected")])
+        self.assertEqual(seen.authority, [("freeze.json", "expect.json")] * 2 + [(record, "expected")])   # 6a-root, then 6a.EXE
         self.assertEqual({(s.hidden, s.epochs, s.short_lag_count, s.volatility_window, s.df_floor) for s in seen.specs},
                          {(32, 40, 6, 12, 30)})
         self.assertEqual(len(seen.specs), len(matrix))
@@ -1505,9 +1505,10 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
                         and f"{prefix}_TEST_FOLDS" in ast.unparse(n.test)]
                 self.assertEqual([ast.unparse(n.test) for n in fits],
                                  [f"T6A_TEST_PERIOD and {prefix}_TEST_FOLDS[{prefix.lower()}_h]"])
-                outside = [n for n in ast.walk(tree) if isinstance(n, ast.Subscript)
-                           and ast.unparse(n.value) == f"{prefix}_TEST_FOLDS"
-                           and not any(n in ast.walk(f) for f in fits)]
+                gated = fits + [n for n in ast.walk(tree) if isinstance(n, ast.IfExp)
+                                and ast.unparse(n.test) == "T6A_TEST_PERIOD"]     # the fold count the cell asserts
+                outside = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == f"{prefix}_TEST_FOLDS"
+                           and isinstance(n.ctx, ast.Load) and not any(n in ast.walk(g) for g in gated)]
                 self.assertEqual(outside, [])                                      # no test fold is read anywhere else
 
     def persist_namespace(self, root, test_period=True):
