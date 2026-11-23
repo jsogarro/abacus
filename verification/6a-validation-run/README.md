@@ -45,6 +45,19 @@ The run made 24 head-screen evaluations and the eight traces hold 248 candidate
 rows in all (`selections[].trace`), each with its stage, completeness, eligibility
 and pooled loss.
 
+## Benchmark validation selections
+
+The bundle run's notebook tuned the three benchmark families on the validation
+folds and printed each horizon's winner. This run set no `ABACUS_6A_ROOT`, so it
+wrote no `benchmarks/freeze.json`; these lines are the only record. Validation
+pooled MSE only; the test period is not recorded here.
+
+| Family | h=1 | h=3 | h=6 | h=12 |
+|---|---|---|---|---|
+| Bridge (B1–B6) | B1, 30.597564 | B1, 19.117622 | B5, 10.559579 | B1, 4.003098 |
+| SARIMA | S4, 20.661921 | S4, 11.410995 | S3, 5.666248 | S3, 2.632236 |
+| XGBoost | X12, 27.916851 | X4, 12.770289 | X5, 6.114403 | X2, 2.244839 |
+
 ## Files
 
 - `selection/selection.json`, `selection/selection.json.sha256`: the selection
@@ -55,11 +68,10 @@ and pooled loss.
   (read-only root, `--network none`, source mounted read-only).
 - `selection/gpu-polls.log`: a ten-minute liveness poll from the operator's
   machine (container alive, one `nvidia-smi` sample).
-- `bundle-run/Abacus_Unified_STGNN_FINAL.ipynb`: the executed notebook that built
-  the bundle, with its saved outputs. Its 6a.2.4 cells print the benchmark
-  validation and test headline tables, as every run of the notebook does. It holds
-  no ST-GNN test-period forecast: the 6a test matrix runs only from a tuning
-  freeze, and none was set.
+- The executed notebook that built the bundle is not tracked. Its saved output
+  includes the 6a.2.4 benchmark test-period headline, and test-period scores are
+  not committed before the out-of-sample run. The benchmark validation selections
+  it printed are recorded below instead.
 - `bundle-run/notebook.log`, `bundle-run/timing.json`, `bundle-run/nvidia-smi.csv`:
   cell start and end lines, the run settings and wall time, and the per-second GPU
   sample.
