@@ -244,7 +244,7 @@ class FallbackRecordingTests(unittest.TestCase):
                                 index=pd.PeriodIndex(month_ends, freq="M")), None
         return history
 
-    def run_cell(self):
+    def run_cell(self, test_period=True):
         from abacus_core.benchmarks import sarima_baseline, tuning
         from abacus_core.timing import TimingPolicy, build_monthly_folds, scoreable_validation_origins
         from abacus_core.tuning import benchmarks
@@ -287,6 +287,7 @@ class FallbackRecordingTests(unittest.TestCase):
 
         namespace = {
             "pd": pd, "np": np, "HORIZONS": horizons, "month_ends": month_ends, "T6A_ROOT": None,
+            "T6A_TEST_PERIOD": test_period,
             "FOLD_ASOF": [None] * len(folds[1]), "t312_folds": folds,
             "t312_trim": {h: scoreable_validation_origins(f, h) for h, f in folds.items()},
             "t312_fd_level": pd.Series(1.0, index=pd.PeriodIndex(month_ends, freq="M")),
@@ -324,6 +325,17 @@ class FallbackRecordingTests(unittest.TestCase):
         rows = sarima_fallback_frame(namespace["SARIMA_CANDIDATE_VALIDATION_FALLBACKS"],
                                      namespace["SARIMA_TEST_FALLBACKS"], winners)
         self.assertEqual(rows.values.tolist(), [["validation", 3, "S2", 7], ["test", 3, "S1", self.TEST_FALLBACK]])
+
+    def test_without_the_test_authority_no_test_fold_is_fit(self):
+        # D-103 (Heera, #232): a bundle or validation run fits the validation folds only, and the
+        # cell's own count check still holds when the test folds are left out.
+        namespace, _spy = self.run_cell(test_period=False)
+        test_keys = {(w.fold_id, h) for h, ws in namespace["T511_TEST_FOLDS"].items() for w in ws}
+        validation_keys = {(w.fold_id, h) for h, ws in namespace["T511_VALIDATION_FOLDS"].items() for w in ws}
+        self.assertTrue(test_keys)
+        self.assertEqual(set(self.fit_levels) & test_keys, set())
+        self.assertEqual(set(namespace["SARIMA_FORECASTS"]) | set(namespace["SARIMA_FIT_FAILURES"]), validation_keys)
+        self.assertEqual(namespace["SARIMA_TEST_FALLBACKS"], {})
 
     def test_every_fit_reads_the_snapshots_at_the_dates_asof_cpi_inputs_names(self):
         # DU-011 (L15): the cell must hand each fit the as-of series, read at test_start for the
