@@ -1,0 +1,21 @@
+bundle: /outputs/bundle-20261123T125416Z/bundle
+content digest: 57098a279f72b796397d7bda783e6068e704f2edcbf89879aa7323239c259479
+code commit: 504d885a2bbce96a02608a21696d551762ab93d2
+code digest: 7da6a57e4d4f0b8654e4f75f5c3c2d91cfd6564d0c9ec8660511b67823eeff06 (matches the running tree)
+preregistration: b3c206d9c3a47c19de52518a748b41a08a38da2df007c562389e21ad8f98f814
+started: 2026-11-23T13:48:11Z
+device: cuda
+plan: baseline (dcea30990de94725990ede6f53f7158d7190caf77f7548c18ca038f226da6f81)
+selections:
+  h1-cpi_only: C-A2-N9-G15 loss=24.5151 floor=15
+  h1-forecast_all: C-A2-F16-G15 loss=24.5109 floor=15
+  h3-cpi_only: C-A2-N8-G30 loss=13.7337 floor=30
+  h3-forecast_all: C-A2-N8-G30 loss=13.7311 floor=30
+  h6-cpi_only: C-A1-N9-G20 loss=6.31261 floor=20
+  h6-forecast_all: C-A1-F16-G30 loss=6.28094 floor=30
+  h12-cpi_only: C-A3-N5-G15 loss=2.69046 floor=15
+  h12-forecast_all: C-A3-F14-G20 loss=2.68428 floor=20
+head-screen evaluations: 24
+selection written to: /outputs/validation-20261123T134806Z/selection.json
+selection sha256: 7c1f62d6d4f0cbe4688f12926b5fd858f3618f429939c5ec2e380612be0d790a
+receipt written to: /outputs/validation-20261123T134806Z/selection.json.sha256

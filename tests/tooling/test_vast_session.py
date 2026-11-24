@@ -528,6 +528,33 @@ class SessionDownTests(SessionLifecycleHarness):
         self.assertEqual(self.called("manage stop"), [])
 
 
+class SessionFetchTests(SessionLifecycleHarness):
+    def setUp(self) -> None:
+        super().setUp()
+        self.write_state("ready")
+        self.remote_run("run-1", {"timing.json": "{}", "nb/out.ipynb": "x" * 50})
+
+    def test_fetch_copies_and_verifies_without_stopping(self) -> None:
+        result = self.session("fetch", "--run", "run-1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.outputs / "run-1/nb/out.ipynb").is_file())
+        self.assertIn("verified", result.stdout)
+        self.assertEqual(self.called("manage stop"), [])
+        self.assertEqual(self.called("manage destroy"), [])
+
+    def test_fetch_size_mismatch_fails(self) -> None:
+        (self.fake / "scp_drop").touch()
+        result = self.session("fetch", "--run", "run-1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.outputs / "run-1").exists())
+
+    def test_fetch_needs_a_safe_run_name(self) -> None:
+        for arguments in ((), ("--run",), ("--run", "../x")):
+            result = self.session("fetch", *arguments)
+            self.assertNotEqual(result.returncode, 0, arguments)
+        self.assertEqual(self.called("scp"), [])
+
+
 class SessionCostsTests(SessionLifecycleHarness):
     def test_summarises_spend_caps_and_remaining_budget(self) -> None:
         self.write_state("ready")
