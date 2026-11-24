@@ -77,7 +77,7 @@ import math
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Final, Literal
+from typing import Final, Literal, cast
 
 import numpy as np
 import pandas as pd
@@ -481,8 +481,31 @@ def _require_arm_panels(
     return supplied
 
 
+def _config_ids_by_cell(panel: pd.DataFrame, *, arm: ArmName) -> dict[tuple[str, int], str]:
+    """One non-empty ``config_id`` per ``(case, h)``, as ``6a.EXE`` writes the panel."""
+    grouped: dict[tuple[object, object], tuple[str, ...]] = {}
+    for key, frame in panel.groupby(["case", "h"], sort=True):
+        case, horizon = cast(tuple[object, object], key)
+        grouped[(case, horizon)] = tuple(sorted({str(value) for value in frame["config_id"]}))
+    configs: dict[tuple[str, int], str] = {}
+    bad: dict[tuple[str, int], tuple[str, ...]] = {}
+    for key, values in grouped.items():
+        case, horizon = key
+        cell = (str(case), int(str(horizon)))
+        if len(values) != 1 or not values[0].strip():
+            bad[cell] = values
+        else:
+            configs[cell] = values[0]
+    if bad:
+        raise ValueError(
+            f"the {arm} panel carries config_id value(s) {bad}; every (case, h) cell holds "
+            "exactly one selected configuration"
+        )
+    return configs
+
+
 def _require_panel_identity(panel: pd.DataFrame, *, arm: ArmName) -> None:
-    """Refuse a panel that is not exactly this arm, model, case set and one config."""
+    """Refuse a panel that is not exactly this arm, model, case set and per-cell config."""
     _require_frame(panel, label=f"{arm} panel")
     _require_columns(panel, _PANEL_COLUMNS, label=f"{arm} panel")
     expected_model = ARM_MODEL_IDS[arm]
@@ -499,12 +522,7 @@ def _require_panel_identity(panel: pd.DataFrame, *, arm: ArmName) -> None:
             f"the {arm} panel carries case value(s) {case_values}; the attribution reports "
             f"every registered supervision case {sorted(CASES)} and never selects one"
         )
-    configs = sorted({str(value) for value in panel["config_id"]})
-    if len(configs) != 1 or not configs[0].strip():
-        raise ValueError(
-            f"the {arm} panel carries config_id value(s) {configs}; one arm run holds exactly "
-            "one selected configuration"
-        )
+    _config_ids_by_cell(panel, arm=arm)
     _require_panel_dtypes(panel, arm=arm)
 
 
@@ -609,12 +627,24 @@ def _require_common_identity(panels: Mapping[ArmName, ArmPanel]) -> tuple[str, s
             )
 
     configs = {
-        arm: sorted({str(value) for value in panels[arm].panel["config_id"]})[0] for arm in ARM_ORDER
+        arm: _config_ids_by_cell(panels[arm].panel, arm=arm) for arm in ARM_ORDER
     }
-    if len(set(configs.values())) != 1:
+    reference_configs = configs["arm1"]
+    for arm in ARM_ORDER[1:]:
+        if configs[arm] != reference_configs:
+            raise ValueError(
+                f"the {arm} panel records per-cell config_id values {configs[arm]}, not Arm 1's "
+                f"{reference_configs}; Arms 4 and 5 inherit Arm 1's selected configuration and "
+                "only the graph or arm changes"
+            )
+
+    reference_digests = {
+        arm: str(panels[arm].manifest["mase_reference_digest"]) for arm in ARM_ORDER
+    }
+    if len(set(reference_digests.values())) != 1:
         raise ValueError(
-            f"the three arm panels record different config_id values {configs}; Arms 4 and 5 "
-            "inherit Arm 1's selected configuration and only the graph or arm changes"
+            f"the three arm panels record different mase_reference_digest values "
+            f"{reference_digests}; one attribution needs one matched-RW MASE scale"
         )
 
     return freezes["arm1"], periods["arm1"]

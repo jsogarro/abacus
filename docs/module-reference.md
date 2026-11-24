@@ -5151,6 +5151,29 @@ data.
   canonical empty graph (`edge_index` `[2, 0]`, `edge_type` `[0]`, keyed to
   `ZERO_GRAPH_ARM`). The floor does not affect the graph but is validated
   here, so a spec wired to an unapproved floor is caught before a fit.
+- `source_edgeset(record, *, fold, horizon, excluded_pairs=()) -> EdgeSet`:
+  the actual Arm 1 `EdgeSet` behind a `GraphRecord`. It preserves the
+  record's estimator and lag order, so a Spearman fallback stays
+  `estimator="correlation"` and `lag_order=1`; the record's fallback flag is
+  passed separately because it is not an `EdgeSet` field.
+- `class ControlGraph(arm, edge_index, report)`: one Arm 4/5 graph and its
+  per-key provenance report.
+- `control_graph(arm, *, node_ids, horizon, fold_id, floor, source=None,
+  source_edge_index=None, source_fallback=False, admissible=(),
+  attempt_budget=None) -> ControlGraph`: Arm 4 rewires the supplied Arm 1
+  source; Arm 5 returns the canonical empty graph. The report records
+  `source_estimator`, `source_fallback`, `source_lag_order`,
+  `source_excluded_pairs`, `source_graph_digest`, `rewired_graph_digest`,
+  `seed`, `attempt_budget`, `attempts`, `accepted`, `changed_edges`,
+  `changed_fraction`, `degenerate`, `low_change` and `empty_graph`. Arm 1 is
+  refused because it is not a control.
+- `write_rewire_report(path, entries, *, freeze_digest, period, arms,
+  node_ids) -> Path`: writes `REWIRE_REPORT_SCHEMA`, the freeze digest, the
+  period, the control arms, the node order and the sorted per-key reports
+  beside the control fits.
+- `worker_device_class(device) -> dict`: runs `device_class` in a spawned
+  worker rather than the notebook parent, so the pre-fit class check reflects
+  the process that will fit.
 - `class PreflightKey(horizon, fold_id, floor, digest, source_edges,
   attempt_budget, attempts, accepted, changed_edges, changed_fraction,
   degenerate, low_change)` and `class PreflightReport(freeze_digest,

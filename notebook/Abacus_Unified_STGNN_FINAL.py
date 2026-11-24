@@ -6088,6 +6088,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         raise ValueError("6a.EXE builds a floor other than 30 for arm1 only")
     t6a_extra_floors = sorted({s.df_floor for s in t6a_full_specs if s.df_floor != DF_FLOOR})
     t6a_graph_at = {}
+    t6a_graph_records = {}
     if t6a_extra_floors:                                              # EDGE_INDEX holds floor 30; a frozen 15 or 20 is built for the folds being fit
         t6a_definitions = load_graph_definitions()
         t6a_pair_keys = sorted({(s.horizon, s.fold_id) for s in t6a_full_specs if s.df_floor != DF_FLOOR})
@@ -6111,6 +6112,7 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         for t6a_group in t6a_built:
             for t6a_record in t6a_group:
                 if t6a_record.floor in t6a_extra_floors:
+                    t6a_graph_records[(t6a_record.horizon, t6a_record.fold_id, t6a_record.floor)] = t6a_record
                     t6a_graph_at[(t6a_record.horizon, t6a_record.fold_id, t6a_record.floor)] = fold_graph_from_record(
                         t6a_record, t312_nodes,
                     )
@@ -6130,7 +6132,42 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                           if t6a_spec.df_floor == DF_FLOOR else t6a_graph_at[t6a_graph_key])
             t6a_rebuilt[t6a_graph_key] = (t6a_source.edge_index, t6a_source.edge_type, tuple(t312_nodes))
         check_arm1_source_graphs(t6a_rebuilt, t6a_arm1_digest, freeze_digest=t6a_freeze.freeze_digest,
-                                 control_device_class=device_class(T6A_DEVICE))
+                                 control_device_class=controls.worker_device_class(T6A_DEVICE))
+    t6a_control_graphs = {}
+    t6a_rewire_report = []
+    if t6a_controls:
+        def t6a_arm1_source(h, fold_id, floor):
+            if floor == DF_FLOOR:
+                entry = EDGE_CACHE[(fold_id, h)]
+                return (entry["edgeset"], EDGE_INDEX[EdgeKey("arm1", h, fold_id, len(t312_nodes))],
+                        bool(entry["record"]["fallback"]))
+            record = t6a_graph_records[(h, fold_id, floor)]
+            source = controls.source_edgeset(
+                record, fold=t312_folds[h][fold_id], horizon=h, excluded_pairs=t312_overlap,
+            )
+            return source, t6a_graph_at[(h, fold_id, floor)], bool(record.fallback)
+
+        for t6a_key in sorted({(s.horizon, s.fold_id, s.df_floor, s.arm)
+                               for s in t6a_full_specs if s.arm in t6a_controls}):
+            t6a_h, t6a_fold_id, t6a_floor, t6a_arm = t6a_key
+            if t6a_arm == "arm5":
+                t6a_graph = controls.control_graph(
+                    "arm5", node_ids=t312_nodes, horizon=t6a_h, fold_id=t6a_fold_id, floor=t6a_floor,
+                )
+            else:
+                t6a_source, t6a_source_index, t6a_fallback = t6a_arm1_source(t6a_h, t6a_fold_id, t6a_floor)
+                t6a_graph = controls.control_graph(
+                    "arm4", node_ids=t312_nodes, horizon=t6a_h, fold_id=t6a_fold_id, floor=t6a_floor,
+                    source=t6a_source, source_edge_index=t6a_source_index,
+                    source_fallback=t6a_fallback, admissible=t6a_admissible,
+                )
+            t6a_control_graphs[t6a_key] = t6a_graph.edge_index
+            t6a_rewire_report.append(t6a_graph.report)
+        controls.write_rewire_report(
+            t6a_out / "rewire_report.json", t6a_rewire_report,
+            freeze_digest=t6a_freeze.freeze_digest, period=T6A_PERIOD,
+            arms=t6a_controls, node_ids=t312_nodes,
+        )
     t6a_clock = {"start": time.perf_counter()}
     if not all(f.month_ends == tuple(month_ends) for h in HORIZONS for f in t312_folds[h]):   # one grid
         raise ValueError("every fold must share the one month grid")
@@ -6170,24 +6207,13 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         scaler = fit_node_scaler(t6a_frames[fold.test_positions[0]], t312_nodes, fold.train_positions)   # D-022
         panels = {p: build_panel_tensor(t6a_frames[p], t312_nodes, t423_seasonal, scaler)
                   for p in (*fold.train_positions, *fold.test_positions)}
-        if arm == "arm5":
-            empty = controls.empty_graph(t312_nodes, h, fold_id, floor)   # A-2: no graph, and fit_one zeroes h2
-            edge_index, edge_type = empty.edge_index, empty.edge_type
+        if arm in ("arm4", "arm5"):
+            graph = t6a_control_graphs[(h, fold_id, floor, arm)]
+        elif floor == DF_FLOOR:
+            graph = EDGE_INDEX[EdgeKey("arm1", h, fold_id, len(t312_nodes))]
         else:
-            source_arm = "arm1" if arm == "arm4" else arm                 # arm4 rewires Arm 1, never another arm
-            if floor == DF_FLOOR:
-                graph = EDGE_INDEX[EdgeKey(source_arm, h, fold_id, len(t312_nodes))]
-            else:
-                graph = t6a_graph_at[(h, fold_id, floor)]
-            edge_index, edge_type = graph.edge_index, graph.edge_type
-            if arm == "arm4":                                             # D-033: rewire the in-memory Arm 1 graph
-                edges = tuple((t312_nodes[int(s)], t312_nodes[int(t)]) for s, t in graph.edge_index.t().tolist())
-                source = EdgeSet(
-                    fold=fold, edges=edges, estimator="granger", arm="arm1", lag_order=GRANGER_P,
-                    estimation_start=fold.train_start, estimation_end=last_label_eligible_origin(fold, h), horizon=h,
-                )
-                rewired = controls.rewire_edges(source, t312_nodes, t6a_admissible, floor=floor)
-                edge_index, edge_type = rewired.edge_index.edge_index, rewired.edge_index.edge_type
+            graph = t6a_graph_at[(h, fold_id, floor)]
+        edge_index, edge_type = graph.edge_index, graph.edge_type
         return build_joint_fold_inputs_from_histories(
             fold, h, panels, cpi_pi_target_frames, t6a_target_nodes, edge_index, edge_type,
             cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG, arm=arm,

@@ -79,6 +79,7 @@ __all__ = (
     "CHOSEN_ATTEMPT_BUDGET",
     "ARM1_DIGEST_SCHEMA",
     "GRAPH_DIGEST_SCHEMA",
+    "REWIRE_REPORT_SCHEMA",
     "LOW_CHANGE_THRESHOLD",
     "RewireKey",
     "RewireResult",
@@ -93,6 +94,11 @@ __all__ = (
     "read_arm1_digest",
     "check_arm1_source_graphs",
     "empty_graph",
+    "source_edgeset",
+    "ControlGraph",
+    "control_graph",
+    "write_rewire_report",
+    "worker_device_class",
 )
 
 #: Versioned seed namespace.  Changing the algorithm must bump this string so
@@ -114,6 +120,9 @@ MIN_ATTEMPTS: Final = CHOSEN_ATTEMPT_BUDGET[1]
 
 #: Identifies what the Arm 1 source-graph digest file covers.
 ARM1_DIGEST_SCHEMA: Final = "abacus-arm1-source-graph-digest-v1"
+
+#: Identifies the per-key Arm 4/5 graph provenance report written beside the control fits.
+REWIRE_REPORT_SCHEMA: Final = "abacus-arm4-rewire-report-v1"
 
 #: Identifies what :func:`digest_of_graph` hashes, so a later encoding change
 #: is a visible schema change rather than a silent shift in every digest.
@@ -531,6 +540,168 @@ def empty_graph(node_ids: Sequence[str], horizon: int, fold_id: int, floor: int)
         edge_type=torch.zeros((0,), dtype=torch.int64),
         edge_weight=torch.zeros((0,), dtype=torch.float32),
     )
+
+
+def source_edgeset(
+    record: object,
+    *,
+    fold: FoldWindow,
+    horizon: int,
+    excluded_pairs: Sequence[Edge] = (),
+) -> EdgeSet:
+    """The actual Arm 1 ``EdgeSet`` behind a ``GraphRecord``, provenance included.
+
+    ``GraphRecord`` owns the final edges, estimator and lag order, but not the
+    overlap exclusion set; the caller passes the notebook's ``overlap_pairs``.
+    Using this instead of a synthetic ``estimator="granger"`` carrier keeps a
+    Spearman fallback's ``estimator="correlation"`` and ``lag_order=1``.
+    """
+    raw_edges = cast(Sequence[Sequence[str]], getattr(record, "final_edges"))
+    return EdgeSet(
+        fold=fold,
+        edges=tuple((str(edge[0]), str(edge[1])) for edge in raw_edges),
+        estimator=str(getattr(record, "estimator")),
+        arm="arm1",
+        lag_order=int(cast(int, getattr(record, "lag_order"))),
+        estimation_start=fold.train_start,
+        estimation_end=last_label_eligible_origin(fold, horizon),
+        horizon=horizon,
+        excluded_pairs=frozenset((str(pair[0]), str(pair[1])) for pair in excluded_pairs),
+    )
+
+
+@dataclass(frozen=True)
+class ControlGraph:
+    """One Arm 4/5 graph and the per-key provenance report beside the fit."""
+
+    arm: str
+    edge_index: EdgeIndex
+    report: Mapping[str, object]
+
+
+def control_graph(
+    arm: str,
+    *,
+    node_ids: Sequence[str],
+    horizon: int,
+    fold_id: int,
+    floor: int,
+    source: EdgeSet | None = None,
+    source_edge_index: EdgeIndex | None = None,
+    source_fallback: bool = False,
+    admissible: Sequence[Edge] = (),
+    attempt_budget: int | None = None,
+) -> ControlGraph:
+    """Arm 4's rewired graph or Arm 5's empty graph, with its provenance.
+
+    Arm 4 requires the actual Arm 1 ``EdgeSet`` and its ``EdgeIndex``.  The
+    source ``EdgeSet`` carries the estimator, lag order and overlap exclusions;
+    ``source_fallback`` records the ``GraphRecord`` fallback flag, which is not
+    an ``EdgeSet`` field.  Arm 5 ignores the source and records the zero-graph
+    status.  Arm 1 is not a control and is refused.
+    """
+    nodes = tuple(str(node) for node in node_ids)
+    if arm == "arm5":
+        empty = empty_graph(nodes, horizon, fold_id, floor)
+        report: dict[str, object] = {
+            "arm": arm,
+            "horizon": horizon,
+            "fold_id": fold_id,
+            "floor": floor,
+            "source_estimator": None,
+            "source_fallback": False,
+            "source_lag_order": 0,
+            "source_excluded_pairs": [],
+            "source_graph_digest": None,
+            "rewired_graph_digest": digest_of_graph(empty.edge_index, empty.edge_type, nodes),
+            "seed": None,
+            "attempt_budget": 0,
+            "attempts": 0,
+            "accepted": 0,
+            "changed_edges": 0,
+            "changed_fraction": 0.0,
+            "degenerate": False,
+            "low_change": False,
+            "empty_graph": True,
+        }
+        return ControlGraph(arm=arm, edge_index=empty, report=report)
+    if arm != "arm4":
+        raise ContractViolation("control_graph accepts only arm4 and arm5")
+    if source is None or source_edge_index is None:
+        raise ContractViolation("arm4 needs the Arm 1 source EdgeSet and EdgeIndex")
+    rewired = rewire_edges(
+        source, nodes, admissible, floor=floor, attempt_budget=attempt_budget,
+    )
+    report = {
+        "arm": arm,
+        "horizon": horizon,
+        "fold_id": fold_id,
+        "floor": floor,
+        "source_estimator": source.estimator,
+        "source_fallback": bool(source_fallback),
+        "source_lag_order": source.lag_order,
+        "source_excluded_pairs": [list(pair) for pair in sorted(source.excluded_pairs)],
+        "source_graph_digest": digest_of_graph(
+            source_edge_index.edge_index, source_edge_index.edge_type, nodes,
+        ),
+        "rewired_graph_digest": digest_of_graph(
+            rewired.edge_index.edge_index, rewired.edge_index.edge_type, nodes,
+        ),
+        "seed": rewired.seed,
+        "attempt_budget": rewired.attempt_budget,
+        "attempts": rewired.attempts,
+        "accepted": rewired.accepted,
+        "changed_edges": rewired.changed_edges,
+        "changed_fraction": rewired.changed_fraction,
+        "degenerate": rewired.degenerate,
+        "low_change": rewired.changed_fraction < LOW_CHANGE_THRESHOLD,
+        "empty_graph": False,
+    }
+    return ControlGraph(arm=arm, edge_index=rewired.edge_index, report=report)
+
+
+def write_rewire_report(
+    path: Path | str,
+    entries: Sequence[Mapping[str, object]],
+    *,
+    freeze_digest: str,
+    period: str,
+    arms: Sequence[str],
+    node_ids: Sequence[str],
+) -> Path:
+    """Write the per-key Arm 4/5 provenance report and return its path."""
+    target = Path(path)
+    ordered = sorted(
+        entries,
+        key=lambda entry: (
+            int(str(entry["horizon"])), int(str(entry["fold_id"])),
+            int(str(entry["floor"])), str(entry["arm"]),
+        ),
+    )
+    document = {
+        "schema": REWIRE_REPORT_SCHEMA,
+        "freeze_digest": _require_digest(freeze_digest, "freeze_digest"),
+        "period": str(period),
+        "arms": [str(arm) for arm in arms],
+        "node_ids": [str(node) for node in node_ids],
+        "keys": ordered,
+    }
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return target
+
+
+def worker_device_class(device: str) -> dict[str, str | None]:
+    """``device_class`` from a spawned worker, not the notebook parent."""
+    from multiprocessing import get_context
+
+    from ..model.device import device_class
+
+    with get_context("spawn").Pool(1) as pool:
+        result = pool.apply(device_class, (device,))
+    if not isinstance(result, dict):
+        raise ContractViolation("worker device_class did not return an object")
+    return {str(key): (None if value is None else str(value)) for key, value in result.items()}
 
 
 def _root_paths(roots: Path | str | Sequence[Path | str]) -> tuple[Path, ...]:

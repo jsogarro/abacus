@@ -20,7 +20,7 @@ from abacus_core.experiment_contracts import (
     last_label_eligible_origin,
 )
 from abacus_core.model.artefacts import write_fit
-from abacus_core.model.edges import RELATION_MACRO_TO_MACRO, EdgeIndex, EdgeKey
+from abacus_core.model.edges import RELATION_MACRO_TO_MACRO, EdgeIndex, EdgeKey, build_edge_index
 from abacus_core.model.run_specs import RunSpec
 from abacus_core.model.walkforward import FitResult
 from abacus_core.seeding import SeedRecord
@@ -32,15 +32,20 @@ from abacus_core.tuning.controls import (
     LOW_CHANGE_THRESHOLD,
     MIN_ATTEMPTS,
     REWIRE_NAMESPACE,
+    REWIRE_REPORT_SCHEMA,
     RewireKey,
     check_arm1_source_graphs,
+    control_graph,
     default_attempt_budget,
     digest_of_graph,
     empty_graph,
     read_arm1_digest,
     rewire_edges,
     rewire_seed,
+    source_edgeset,
+    worker_device_class,
     write_arm1_digest,
+    write_rewire_report,
 )
 
 NODES = ("cpi", "oil", "rate", "jobs")
@@ -1015,6 +1020,63 @@ class MixingBudgetPlateauTests(unittest.TestCase):
                 self.assertEqual(
                     default_attempt_budget(size), max(floor, per_edge * size),
                 )
+
+
+class ControlGraphReportTests(unittest.TestCase):
+    def source(self):
+        from types import SimpleNamespace
+
+        window = fold()
+        record = SimpleNamespace(final_edges=BASE_EDGES, estimator="correlation", lag_order=1)
+        return source_edgeset(record, fold=window, horizon=HORIZON, excluded_pairs=())
+
+    def test_source_edgeset_keeps_the_spearman_fallback_provenance(self):
+        source = self.source()
+        self.assertEqual((source.estimator, source.lag_order, source.arm), ("correlation", 1, "arm1"))
+
+    def test_arm4_records_the_fallback_source_and_both_graph_digests(self):
+        source = self.source()
+        graph = control_graph(
+            "arm4", node_ids=NODES, horizon=HORIZON, fold_id=FOLD_ID, floor=FLOOR,
+            source=source, source_edge_index=build_edge_index(source, NODES),
+            source_fallback=True, admissible=FULL_FAMILY,
+        )
+        self.assertEqual(graph.edge_index.key.arm, "arm4")
+        self.assertEqual(graph.report["source_estimator"], "correlation")
+        self.assertTrue(graph.report["source_fallback"])
+        self.assertEqual(graph.report["source_lag_order"], 1)
+        self.assertRegex(str(graph.report["source_graph_digest"]), r"^[0-9a-f]{64}$")
+        self.assertRegex(str(graph.report["rewired_graph_digest"]), r"^[0-9a-f]{64}$")
+        self.assertIn("changed_fraction", graph.report)
+        self.assertIn("degenerate", graph.report)
+
+    def test_arm5_records_the_zero_graph_status(self):
+        graph = control_graph(
+            "arm5", node_ids=NODES, horizon=HORIZON, fold_id=FOLD_ID, floor=FLOOR,
+        )
+        self.assertEqual(tuple(graph.edge_index.edge_index.shape), (2, 0))
+        self.assertTrue(graph.report["empty_graph"])
+        self.assertIsNone(graph.report["source_graph_digest"])
+        self.assertEqual((graph.report["attempts"], graph.report["accepted"]), (0, 0))
+
+    def test_the_report_round_trips_with_its_schema(self):
+        graph = control_graph(
+            "arm5", node_ids=NODES, horizon=HORIZON, fold_id=FOLD_ID, floor=FLOOR,
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = write_rewire_report(
+                Path(directory) / "rewire_report.json", [graph.report],
+                freeze_digest="f" * 64, period="test", arms=("arm4", "arm5"), node_ids=NODES,
+            )
+            document = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(document["schema"], REWIRE_REPORT_SCHEMA)
+        self.assertEqual(document["node_ids"], list(NODES))
+        self.assertEqual(len(document["keys"]), 1)
+
+    def test_worker_device_class_matches_the_parent_on_cpu(self):
+        from abacus_core.model.device import device_class
+
+        self.assertEqual(worker_device_class("cpu"), device_class("cpu"))
 
 
 if __name__ == "__main__":

@@ -70,6 +70,8 @@ def _panel(
     arm1_scale: dict[str, float],
     unscored: dict[str, frozenset[tuple[str, int, int]]],
     constant_errors: bool,
+    config_ids: dict[tuple[str, int], str] | None = None,
+    arm1_noise: float = 0.0,
 ) -> pd.DataFrame:
     """One arm's panel rows for every supervision case and requested horizon."""
     skipped = unscored.get(arm, frozenset())
@@ -78,20 +80,21 @@ def _panel(
         for horizon in horizons:
             base = _base(horizon)
             errors = _errors(horizon)
+            noise = np.random.default_rng(123).normal(0.0, 1.0, len(base))
             for position, (fold, origin, target) in enumerate(
                 zip(base["fold_id"], base["origin"], base["target_value"]),
             ):
                 if constant_errors:
                     error = 0.1 if arm == "arm1" else 1.0
                 elif arm == "arm1":
-                    error = arm1_scale[case] * float(errors[position])
+                    error = arm1_scale[case] * float(errors[position]) + arm1_noise * float(noise[position])
                 else:
                     error = float(errors[position])
                 rows.append({
                     "model_id": attribution.ARM_MODEL_IDS[arm],
                     "case": case,
                     "arm": arm,
-                    "config_id": _CONFIG,
+                    "config_id": (config_ids or {}).get((case, horizon), _CONFIG),
                     "fold_id": int(fold),
                     "h": horizon,
                     "origin": origin,
@@ -136,6 +139,8 @@ def _build(
     fractions: dict[tuple[int, int, int], float] | None = None,
     period: str = "test",
     constant_errors: bool = False,
+    config_ids: dict[str, dict[tuple[str, int], str]] | None = None,
+    arm1_noise: float = 0.0,
 ) -> dict[str, object]:
     """``evaluate_attribution``'s keyword arguments, with Arm 1 the better arm."""
     scales = {case: arm1_scale for case in attribution.CASES}
@@ -145,6 +150,8 @@ def _build(
         arm: _panel(
             arm, horizons=horizons, arm1_scale=scales, unscored=unscored,
             constant_errors=constant_errors,
+            config_ids=(config_ids or {}).get(arm),
+            arm1_noise=arm1_noise,
         )
         for arm in attribution.ARM_ORDER
     }
@@ -306,6 +313,48 @@ class AttributionGateTests(unittest.TestCase):
         entry = _case(report.headline, "cpi_only", 6)
         self.assertEqual(entry.gate, "fail")
         self.assertTrue(any("gw_not_estimable" in token for token in entry.gate_reasons))
+
+
+    def test_strict_mase_win_with_inconclusive_gw_is_not_established(self) -> None:
+        report = attribution.evaluate_attribution(**_build(arm1_scale=0.5, arm1_noise=0.6))
+        entry = _case(report.headline, "cpi_only", 6)
+        self.assertEqual(entry.gate, "not_established")
+        for pair in entry.pairs:
+            self.assertGreater(pair.adjusted_mase_delta_median, 0.0)
+            self.assertEqual(pair.gw.verdict, "inconclusive")
+            self.assertIn(f"{pair.control_arm}:gw_inconclusive", entry.gate_reasons)
+
+    def test_per_cell_config_ids_are_admitted(self) -> None:
+        base = {
+            (case, horizon): f"{case}-h{horizon}"
+            for case in attribution.CASES
+            for horizon in (1, 3, 6, 12)
+        }
+        report = attribution.evaluate_attribution(
+            **_build(config_ids={arm: dict(base) for arm in attribution.ARM_ORDER}),
+        )
+        self.assertEqual(_case(report.headline, "cpi_only", 6).gate, "pass")
+
+    def test_per_cell_config_ids_must_match_across_arms(self) -> None:
+        base = {
+            (case, horizon): f"{case}-h{horizon}"
+            for case in attribution.CASES
+            for horizon in (1, 3, 6, 12)
+        }
+        configs = {arm: dict(base) for arm in attribution.ARM_ORDER}
+        configs["arm4"][("cpi_only", 6)] = "arm4-only"
+        with self.assertRaisesRegex(ValueError, "per-cell config_id"):
+            attribution.evaluate_attribution(**_build(config_ids=configs))
+
+    def test_mase_reference_digest_must_match_across_panels(self) -> None:
+        kwargs = _build()
+        arm4 = kwargs["arm4"]
+        kwargs["arm4"] = dataclasses.replace(
+            arm4,
+            manifest={**arm4.manifest, "mase_reference_digest": "f" * 64},
+        )
+        with self.assertRaisesRegex(ValueError, "mase_reference_digest"):
+            attribution.evaluate_attribution(**kwargs)
 
 
 class AttributionCoverageTests(unittest.TestCase):
