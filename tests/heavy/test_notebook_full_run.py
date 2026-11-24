@@ -53,6 +53,9 @@ class NotebookFullRunTest(unittest.TestCase):
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("parity against FINAL_EDGES holds", result.stdout)
+            # No ABACUS_6A_FULL and no freeze: the run builds the bundle and scores validation only (Heera, #232).
+            self.assertIn("6a.2.4 test: not scored", result.stdout)
+            self.assertNotIn("6a.2.4 test headline", result.stdout)
             self.check_bundle_is_one_run_validation_accepts(bundle)
             self.check_benchmark_record(root)
         self.assertIn("Rows: 432", result.stdout)
@@ -78,16 +81,16 @@ class NotebookFullRunTest(unittest.TestCase):
         freeze = read_benchmark_freeze(root)
         self.assertEqual(freeze.digest, hashlib.sha256((root / BENCHMARK_FREEZE).read_bytes()).hexdigest())
         self.assertEqual({family for family, _ in freeze.configs}, {"bridge", "sarima", "xgboost"})
-        for period, freeze_digest in (("validation", None), ("test", freeze.digest)):
-            stored = read_panel(root / "panels" / f"benchmarks-{period}", freeze_digest=freeze_digest)
-            self.assertEqual(stored.panel["model_id"].nunique(), 6, period)
-        for name in ("a14-validation", "a14-test", "a14-headline-validation", "a14-headline-test",
-                     "a14-coverage-validation", "a14-coverage-test",
-                     "paired-loss-validation", "paired-loss-test", "sarima-fallbacks"):
+        stored = read_panel(root / "panels" / "benchmarks-validation", freeze_digest=None)
+        self.assertEqual(stored.panel["model_id"].nunique(), 6)
+        self.assertFalse((root / "panels" / "benchmarks-test").exists())       # no test fit without a verified freeze
+        for name in ("a14-validation", "a14-headline-validation", "a14-coverage-validation",
+                     "paired-loss-validation", "sarima-fallbacks"):
             self.assertTrue((root / "benchmarks" / f"{name}.csv").is_file(), name)
+        self.assertEqual(sorted(p.name for p in (root / "benchmarks").glob("*-test.csv")), [])
         fallbacks = pd.read_csv(root / "benchmarks" / "sarima-fallbacks.csv")
         self.assertEqual(list(fallbacks.columns), ["period", "h", "candidate_id", "fold_id"])
-        self.assertLessEqual(set(fallbacks["period"]), {"validation", "test"})
+        self.assertLessEqual(set(fallbacks["period"]), {"validation"})
         self.assertFalse(fallbacks.duplicated().any())
 
 
