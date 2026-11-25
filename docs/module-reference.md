@@ -4386,7 +4386,7 @@ refused rather than reported as an empirical attribution.
 
 ### Tests
 
-`tests/shared/test_attribution.py` (32 cases, four classes):
+`tests/shared/test_attribution.py` (37 cases, four classes):
 `AttributionGateTests` pins the h = 6 conjunction — both wins pass, either
 MASE tie or loss fails, an unresolved or non-estimable GW cannot pass, `fail`
 beats `not_established`, h = 1/3 report without a verdict and h = 12 is
@@ -5164,10 +5164,13 @@ this module.
 - `load_authority(freeze_path, expect_path) -> tuple[FreezeRecord,
   ExpectedContext]`: `load_frozen` and `cli.expected_context`, returned only
   after `require_frozen` accepts them, so a caller fails before building inputs.
-- `frozen_specs(record, fold_ids, *, cases) -> tuple[RunSpec, ...]`: Arm 1 at
-  every recorded OOS seed for each horizon's folds and each case, sorted, with
-  the lr, width, dropout, epochs, λ, AR head and df floor of that `(horizon,
-  supervision)` cell. A horizon or case with no cell raises `FreezeViolation`.
+- `frozen_specs(record, fold_ids, *, cases, arms=("arm1",)) -> tuple[RunSpec, ...]`:
+  one spec per requested arm at every recorded OOS seed for each horizon's folds
+  and each case, sorted, with the lr, width, dropout, epochs, λ, AR head and df
+  floor of that `(horizon, supervision)` cell. The default `arms` is Arm 1.
+  Any other allowed arm inherits that same cell and changes only `RunSpec.arm`.
+  A horizon or case with no cell, or an arm outside Arm 1 and `OOS_ARMS`, raises
+  `FreezeViolation`.
 - `run_frozen_matrix(specs, inputs_for, record, expected, *, on_result=None,
   workers=1) -> tuple[FitResult, ...]`: `require_frozen`, then refuses any spec
   whose cell is missing, whose seed is not an OOS seed, or whose
@@ -5300,8 +5303,8 @@ data.
   `(horizon, fold_id, df_floor)`; a key the file requires but `rebuilt` lacks,
   a key `rebuilt` holds that the file does not mention, a digest mismatch, a
   different freeze or a different device class stops the run with the
-  offending keys. The run may use a subset of the file's keys, but every key
-  it rebuilds is a key it will use.
+  offending keys. The rebuilt keys and the file's keys must be the same set.
+  A partial rebuild is refused.
 - `empty_graph(node_ids, horizon, fold_id, floor) -> EdgeIndex`: Arm 5's
   canonical empty graph (`edge_index` `[2, 0]`, `edge_type` `[0]`, keyed to
   `ZERO_GRAPH_ARM`). The floor does not affect the graph but is validated

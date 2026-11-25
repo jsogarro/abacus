@@ -1020,9 +1020,8 @@ def check_arm1_source_graphs(
     ``rebuilt`` lacks, a key ``rebuilt`` holds that the file does not mention,
     a digest mismatch, a different freeze (when ``freeze_digest`` is supplied)
     or a different device class (when ``control_device_class`` is supplied)
-    stops the run with the offending keys.  The run may use a subset of the
-    file's keys, but every key it rebuilds is a key it will use, so the file
-    must cover it.
+    stops the run with the offending keys.  The rebuilt keys and the file's
+    keys must be the same set.  A partial rebuild is refused.
     """
     if freeze_digest is not None and freeze_digest != digest.freeze_digest:
         raise ValueError(
