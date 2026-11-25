@@ -83,6 +83,19 @@ STATUS
     unadjusted for multiplicity (PR-16.7 puts Holm and the model confidence set
     in V5) and must be read as such.
 
+    ARM-PAIR CONTRASTS (Task 6b.2.4 / #87)
+    :func:`compare_arm_pair` reports the same GW record for one graph arm
+    against another (Arm 1 vs Arm 4, Arm 1 vs Arm 5). It is a *GW-only*
+    contrast: an arm pair has no ``DISPATCH`` row, no registered CW or DM+HLN
+    role, and no benchmark id, so it reuses :func:`_pair_report` with an
+    explicit statistics override rather than adding a dispatch entry or
+    copying the statistic. The model/benchmark argument order is unchanged --
+    the model is Arm 1 and the comparator is the control -- so the loss
+    differential stays ``err_model**2 - err_benchmark**2`` and a negative
+    signed statistic favours Arm 1. Nothing here evaluates an arm-pair gate;
+    the registered h=6 conjunction for benchmarks is still ``gating_verdict``
+    over exactly the six mandatory benchmarks.
+
     Nothing here fits, forecasts, reads or writes files. Compare is a pure
     function of the frames it is given. The one exception is Giacomini-White's
     p-value: a deterministic Kiefer-Vogelsang (fixed-b) Monte Carlo of the
@@ -116,6 +129,7 @@ __all__ = (
     "EstimabilityStatus", "Verdict", "GateStatus", "Period",
     "mandatory_benchmarks", "TestStatistic", "PairReport", "BatteryReport",
     "PairGateReason", "GatingVerdict", "compare", "gating_verdict", "compare_panels",
+    "compare_arm_pair",
 )
 
 # --------------------------------------------------------------------------- #
@@ -1190,6 +1204,73 @@ def compare_panels(
     )
 
 
+def compare_arm_pair(
+    model_frame: pd.DataFrame,
+    control_frame: pd.DataFrame,
+    *,
+    model_id: str,
+    control_id: str,
+    horizon: int,
+    mase_denominators: Mapping[tuple[int, int], float],
+    required_origins: pd.DataFrame,
+) -> PairReport:
+    """One GW-only contrast between two graph arms, on their own paired origins.
+
+    This is the inference half of the PR-8.3 attribution verdict (Task 6b.2.4 /
+    #87). ``model_frame`` is Arm 1 and ``control_frame`` is Arm 4 or Arm 5, in
+    that order, so the loss differential is ``err_model**2 - err_benchmark**2``
+    exactly as for a benchmark pair and a negative signed statistic favours
+    Arm 1. The two arms are intersected with each other *and* with the design's
+    required origins -- never with a third arm -- so unequal coverage between
+    the two contrasts cannot shrink either sample.
+
+    The arm pair is not a benchmark: it has no ``DISPATCH`` row, so CW and
+    DM+HLN are deliberately not dispatched and the six-benchmark
+    :func:`gating_verdict` is untouched. Everything numeric (coverage, the
+    pair-bound MASE, the HAC/GEV p-value, the direction guard and the record
+    types) is :func:`_pair_report`'s, with ``statistics`` overridden to GW
+    alone; no statistical code is repeated here.
+
+    The result is a record, not a verdict. ``benchmark_id`` names the control
+    arm: the field keeps its pair-report name, and the caller must read it as
+    "comparator". Inputs are validated exactly as for :func:`compare`; a
+    malformed frame, key, duplicate origin, contradictory target or non-positive
+    MASE denominator raises, while a valid pair with no overlap, too few
+    observations or a degenerate variance yields a typed ``not_estimable`` GW.
+    """
+    horizon = _require_horizon(horizon, model_id=model_id)
+    model_id = _require_text(model_id, label="model_id", model_id=model_id, horizon=horizon)
+    control_id = _require_text(control_id, label="control_id", model_id=model_id, horizon=horizon)
+    if control_id == model_id:
+        raise ValueError(
+            f"model {model_id!r} h={horizon}: the control id must differ from the model id; "
+            "an arm pair contrasts two distinct panels"
+        )
+    required = _require_required_origins(required_origins, model_id=model_id, horizon=horizon)
+    required_set = frozenset(required)
+
+    model_member = _member(
+        model_frame, label="model frame", model_id=model_id, horizon=horizon, required=required_set,
+    )
+    control_member = _member(
+        control_frame,
+        label=f"control frame {control_id!r}",
+        model_id=model_id,
+        horizon=horizon,
+        required=required_set,
+    )
+    return _pair_report(
+        model_id=model_id,
+        benchmark_id=control_id,
+        horizon=horizon,
+        model=model_member,
+        benchmark=control_member,
+        required=required,
+        mase_denominators=mase_denominators,
+        statistics=("giacomini_white",),
+    )
+
+
 # --------------------------------------------------------------------------- #
 # Private validation
 # --------------------------------------------------------------------------- #
@@ -1788,9 +1869,18 @@ def _pair_report(
     benchmark: _Member,
     required: tuple[_PairKey, ...],
     mase_denominators: Mapping[tuple[int, int], float],
+    statistics: Sequence[str] | None = None,
 ) -> PairReport:
-    """Build one pair: coverage, pair-bound MASE, then the dispatched statistics."""
+    """Build one pair: coverage, pair-bound MASE, then the dispatched statistics.
+
+    ``statistics`` overrides the benchmark's ``DISPATCH`` row only for the
+    arm-pair contrast (:func:`compare_arm_pair`), which registers GW and
+    nothing else. It is not a caller-facing dispatch option: the public
+    benchmark entries never pass it, so a benchmark still cannot reach DM+HLN
+    or CW outside its own registered row.
+    """
     required_set = frozenset(required)
+    selected: tuple[str, ...] = DISPATCH[benchmark_id] if statistics is None else tuple(statistics)
     model_index = {key: position for position, key in enumerate(model.keys)}
     benchmark_index = {key: position for position, key in enumerate(benchmark.keys)}
 
@@ -1827,6 +1917,7 @@ def _pair_report(
             missing_model_keys=len(required_set - model_scoreable),
             missing_benchmark_keys=len(required_set - benchmark_scoreable),
             missing_fold_ids=missing_fold_ids,
+            statistics=selected,
         )
 
     model_positions = np.asarray([model_index[key] for key in paired], dtype=np.intp)
@@ -1883,8 +1974,8 @@ def _pair_report(
         model_id=model_id, benchmark_id=benchmark_id, horizon=horizon,
     )
 
-    statistics: list[TestStatistic] = []
-    for raw_name in DISPATCH[benchmark_id]:
+    statistics_records: list[TestStatistic] = []
+    for raw_name in selected:
         name = _statistic_name(raw_name, benchmark_id=benchmark_id, horizon=horizon)
         if name == "giacomini_white":
             estimate = _giacomini_white(differential, horizon=horizon, calendar_positions=ordinals)
@@ -1895,7 +1986,7 @@ def _pair_report(
             )
         else:
             estimate = _diebold_mariano_hln(differential, horizon=horizon, calendar_positions=ordinals)
-        statistics.append(
+        statistics_records.append(
             _record(
                 name=name,
                 model_id=model_id,
@@ -1939,7 +2030,7 @@ def _pair_report(
         benchmark_own_mase_median=float(benchmark_own_mase.median),
         model_own_coverage=model_covered,
         benchmark_own_coverage=benchmark_covered,
-        statistics=tuple(statistics),
+        statistics=tuple(statistics_records),
         notes=tuple(notes),
     )
 
@@ -1955,12 +2046,14 @@ def _empty_pair_report(
     missing_model_keys: int,
     missing_benchmark_keys: int,
     missing_fold_ids: tuple[int, ...],
+    statistics: Sequence[str] | None = None,
 ) -> PairReport:
     """A valid pair with no shared scoreable origin: coverage intact, no MASE."""
-    statistics: list[TestStatistic] = []
-    for raw_name in DISPATCH[benchmark_id]:
+    selected: tuple[str, ...] = DISPATCH[benchmark_id] if statistics is None else tuple(statistics)
+    statistics_records: list[TestStatistic] = []
+    for raw_name in selected:
         name = _statistic_name(raw_name, benchmark_id=benchmark_id, horizon=horizon)
-        statistics.append(
+        statistics_records.append(
             _record(
                 name=name,
                 model_id=model_id,
@@ -2000,6 +2093,6 @@ def _empty_pair_report(
         benchmark_own_mase_median=None,
         model_own_coverage=model_covered,
         benchmark_own_coverage=benchmark_covered,
-        statistics=tuple(statistics),
+        statistics=tuple(statistics_records),
         notes=tuple(notes),
     )

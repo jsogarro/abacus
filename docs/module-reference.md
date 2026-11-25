@@ -4019,6 +4019,11 @@ D-024's Granger tables.
   and is still gated. Supplementary CW/DM records never substitute for GW. A
   synthetic report may exercise the rule but carries the "synthetic - not an
   empirical result" qualification.
+- `compare_arm_pair(model_frame, control_frame, *, model_id, control_id,
+  horizon, mase_denominators, required_origins) -> PairReport`: one GW-only
+  contrast between two graph arms (Arm 1 against Arm 4 or Arm 5) on their own
+  paired origins, for PR-8.3's attribution verdict. It has no `DISPATCH` row,
+  so CW and DM+HLN are not run and `gating_verdict` is untouched.
 - `compare_panels(model_panel, benchmark_panel, *, model_mase_reference,
   benchmark_mase_reference, model_manifest, benchmark_manifest, model_id,
   benchmarks, horizon, required_origins, period, case, arm) -> BatteryReport`:
@@ -4267,6 +4272,136 @@ carries `VALIDATION_NOTE` on every row, and a table holds one period.
 `tests/shared/test_reporting_stratified.py` (synthetic frames only) and
 `notebook/tests/test_stratified_reporting_cell.py` (the notebook cell, flag
 off and on).
+
+## src/abacus_core/attribution.py
+
+Task 6b.2.4 (#87). The read-only PR-8.3 attribution verdict: whether Arm 1
+"beats" each graph control. The owner-confirmed reading is PR-1.5's per-pair
+conjunction, applied to each control independently and reported per
+supervision case — at h = 6 Arm 1 must have a strictly lower adjusted
+median-of-folds MASE **and** a directionally favourable Giacomini–White
+rejection at the registered 10% level. Nothing new is estimated here: the
+metric is `evaluation`'s A-14 scorer on the shared matched-random-walk
+denominator, and the test is #225's landed GW, reached through
+`inference.compare_arm_pair`. This module only binds already-persisted panels
+to that rule.
+
+The caller has already read the panels and their manifests (for example with
+`model.artefacts.read_panel`), the design's required origins and the shared
+MASE reference. The module performs **no file I/O, no fitting, no GPU work, no
+Granger work and no fit callback** — it is a pure function of the frames,
+manifests and identity claims it is handed. A smoke or validation panel is
+refused rather than reported as an empirical attribution.
+
+### Public API
+
+- `ArmName`, `ControlArm`, `AttributionVariantLabel`, `GraphKey` (the
+  `(horizon, fold_id, floor)` triple), `ARM_ORDER`, `CONTROL_ARMS`,
+  `ARM_MODEL_IDS` (`stgnn`, `stgnn-arm4`, `stgnn-arm5`), `CASES` (both
+  supervision arms, never a subset — dropping one would be selecting the
+  better case) and `LOW_CHANGE_THRESHOLD = 0.5`.
+- `class ArmPanel(arm, panel, manifest, node_ids, seeds)`: one already-read
+  arm panel plus the identity its reader verified. The panel already carries
+  the five-seed ensemble mean (A-14: average the seeds' predictions first,
+  then score once), so every row is scored exactly once. Complete seed
+  lineage and node order are not recoverable from the panel bytes, so the
+  caller declares them, and a claim that disagrees with the registered
+  expectation is refused rather than ignored. The manifest must be the
+  verified **test-period** panel manifest — exactly the persisted key set,
+  a 40-character commit, SHA-256 digests and a row count that matches the
+  frame.
+- `class ArmCoverage(arm, rows, scored, excluded)`: one arm's in-scope rows
+  at one `(case, h)` with its declared exclusions — an unscored row is a
+  declaration, not a missing forecast.
+- `class PairAttribution(case, horizon, model_arm, control_arm, report, gw,
+  adjusted_mase_delta_median, adjusted_mase_delta_mean, gate_reasons)`: one
+  Arm 1 vs one control at one `(case, h)`. `report` is the landed
+  `PairReport` with its own coverage, pair-bound adjusted MASE, paired
+  `sample_id` and GW record bound to the same keys. The deltas are
+  `control − Arm 1`, so a positive value means Arm 1's adjusted MASE is
+  lower. `gate_reasons` carries the bare #225 reason tokens — advisory at
+  h ≠ 6, the gate input at h = 6.
+- `class CaseAttribution(case, horizon, members, pairs, gate, gate_reasons)`:
+  one case at one horizon — both contrasts, each on its own intersection,
+  and at h = 6 its gate. `gate` is `None` at every other horizon; a variant
+  that excludes every origin of a cell reports no pairs, `not_established`
+  and `no_required_origins`, so it can never manufacture a pass.
+- `class AttributionVariant(label, excluded_keys, cases)`: the headline
+  result or one descriptive sensitivity variant over it, with the graph keys
+  it dropped so a reader can reproduce it.
+- `class AttributionReport(period, freeze_digest, cases, horizons, headline,
+  excluding_degenerate, excluding_low_change, degenerate_keys,
+  low_change_keys, changed_fractions, low_change_threshold, provenance)`:
+  the artifact. `provenance` is a tuple of pairs so the record stays hashable
+  and immutable; `changed_fractions` restates the caller's preflight input as
+  sorted `(horizon, fold_id, floor, fraction)` rows.
+- `evaluate_attribution(*, arm1, arm4, arm5, mase_reference,
+  required_origins, selected_floors, degenerate_keys, changed_fractions,
+  horizons=SUPPORTED_HORIZONS, expected_seeds=OOS_SEEDS) ->
+  AttributionReport`: the entry point. `arm1` is the model and
+  `arm4`/`arm5` the controls; `mase_reference` is the shared matched-RW
+  denominator (`fold_id`, `h`, `scale`) so every arm is on one scale;
+  `required_origins` is the design's own key frame from the timing geometry,
+  never derived from panel rows. It validates the three panels' identity
+  (one freeze, node order, configuration, period and complete seed lineage),
+  the reference's coverage, the required origins and the graph-key inputs,
+  then returns the headline and both sensitivities. It raises `ValueError`
+  naming the offending arm, manifest field or key instead of returning a
+  partial result that could be read as a pass.
+
+### Invariants
+
+- **Pair-specific coverage.** For each `(case, h)` the two contrasts are
+  evaluated independently: Arm 1 vs Arm 4 on the intersection of both arms'
+  scoreable rows with the required origins, then Arm 1 vs Arm 5 on its own.
+  There is no three-way complete-case filter and no pooling across cases or
+  horizons, so one arm's missing origin cannot shrink another contrast.
+- **The GW-only arm pair.** `inference.compare_arm_pair` reuses the landed
+  pair calculation with an explicit GW-only statistics override: an arm pair
+  has no `DISPATCH` row, no CW role and no DM+HLN role, and the six-benchmark
+  `gating_verdict` is untouched. Arm 1 is the "model" argument and the
+  control the comparator, so the loss differential stays
+  `err_model**2 − err_benchmark**2` and a negative signed GW statistic
+  favours Arm 1.
+- **Status by horizon.** h = 1 and h = 3 are inferential but issue no gate
+  verdict; h = 12 is descriptive only; h = 6 alone is eligible for the
+  attribution gate. At h = 6 a case passes only when **both** contrasts show
+  a strict MASE win and a favourable GW verdict. The vocabulary is #225's:
+  an evaluable non-improvement (including a tie) or a significant loss is
+  `fail`; absent common estimates, an inconclusive or non-estimable GW is
+  `not_established`; `fail` takes precedence (`_FAILING_PAIR_REASONS` is
+  imported, not re-typed).
+- **Selected floors key the graph.** `selected_floors` maps `(horizon, case)`
+  to that cell's frozen df floor, as read from the freeze by the caller and
+  never inferred from a panel. The design keys are
+  `(h, fold_id, selected_floors[(h, case)])`, because the two cases can
+  select different floors at the same `(horizon, fold_id)`, so one case's
+  floor never substitutes for the other's.
+- **Degenerate and low-change variants never gate.** The caller supplies the
+  degenerate keys and every key's changed-edge fraction from the rewire
+  preflight. The headline is reported over every key; it is reported again
+  with degenerate keys excluded and again with low-change keys (fraction
+  under 50%) excluded. Those variants are descriptive: they never replace
+  the headline and never gate, and every degenerate key is flagged.
+
+### Tests
+
+`tests/shared/test_attribution.py` (37 cases, four classes):
+`AttributionGateTests` pins the h = 6 conjunction — both wins pass, either
+MASE tie or loss fails, an unresolved or non-estimable GW cannot pass, `fail`
+beats `not_established`, h = 1/3 report without a verdict and h = 12 is
+descriptive — plus the MASE and GW sign conventions;
+`AttributionCoverageTests` pins pair-specific coverage (one contrast's
+missing origin does not shrink the other), the per-arm counts, the declared
+exclusions and both cases reported without pooling;
+`AttributionVariantTests` pins the degenerate and low-change variants, that
+they never replace the headline and never gate, and the flagged keys;
+`AttributionRejectionTests` refuses a smoke or validation panel, a malformed
+or partial manifest, an incomplete seed lineage, a wrong freeze or node
+order, a missing reference row, a non-positive denominator, a graph key
+outside the design and a requested key without a changed fraction.
+
+---
 
 ## src/abacus_core/tuning/
 
@@ -5029,15 +5164,181 @@ this module.
 - `load_authority(freeze_path, expect_path) -> tuple[FreezeRecord,
   ExpectedContext]`: `load_frozen` and `cli.expected_context`, returned only
   after `require_frozen` accepts them, so a caller fails before building inputs.
-- `frozen_specs(record, fold_ids, *, cases) -> tuple[RunSpec, ...]`: Arm 1 at
-  every recorded OOS seed for each horizon's folds and each case, sorted, with
-  the lr, width, dropout, epochs, λ, AR head and df floor of that `(horizon,
-  supervision)` cell. A horizon or case with no cell raises `FreezeViolation`.
+- `frozen_specs(record, fold_ids, *, cases, arms=("arm1",)) -> tuple[RunSpec, ...]`:
+  one spec per requested arm at every recorded OOS seed for each horizon's folds
+  and each case, sorted, with the lr, width, dropout, epochs, λ, AR head and df
+  floor of that `(horizon, supervision)` cell. The default `arms` is Arm 1.
+  Any other allowed arm inherits that same cell and changes only `RunSpec.arm`.
+  A horizon or case with no cell, or an arm outside Arm 1 and `OOS_ARMS`, raises
+  `FreezeViolation`.
 - `run_frozen_matrix(specs, inputs_for, record, expected, *, on_result=None,
   workers=1) -> tuple[FitResult, ...]`: `require_frozen`, then refuses any spec
   whose cell is missing, whose seed is not an OOS seed, or whose
   `hyperparameters` differ from its cell's selected configuration (Arms 2-5
   inherit the Arm-1 cell), and only then calls `walkforward.run_matrix`.
+
+### tuning/handoff.py — Tasks 6a.2.3, 6b.2.4
+
+The one place that resolves *where* Arm 1's handoff lives. The recorded
+locations are `verification/6a-freeze/freeze.json`,
+`verification/6a-freeze/inputs/expect.json`, and the out-of-sample root
+`verification/6a-arm1-oos/root` (fits, panels, and `benchmarks/freeze.json`).
+The source-graph digest file is not in the repository; the offline preflight
+writes it from that root. This build still adds no default path and no
+capture, so every reader takes the location as an input and exactly one
+function turns those inputs into paths. Resolution is partial by design: a
+caller states which inputs it needs — the offline preflight the roots, the GPU
+control run the digest file — and an input it does not ask for stays `None`
+instead of being invented. There is no default path, no constant and no
+fallback: an unset *required* input raises. Existence is not checked;
+resolution answers only *where* the handoff is claimed to be, and the readers
+that open the files report a missing path in their own terms.
+
+- `ABACUS_6A_ARM1_ROOTS` — Arm 1's OOS root(s), `os.pathsep`-separated
+  because Arm 1 may have been sharded across several roots; read by the
+  offline source-graph preflight and by the read-only evaluation.
+  `ABACUS_6A_ARM1_DIGEST` — the small source-graph digest file the preflight
+  writes to an explicit output path and the operator uploads to the GPU box;
+  read by the control run and its pre-fit hard stop. The freeze, `--expect`
+  and control-root variables keep their existing names and are not resolved
+  here.
+- `class HandoffError(ValueError)`: a required Arm 1 handoff input is unset,
+  empty or otherwise unusable.
+- `Arm1Handoff(roots, digest)`: the resolved handoff. `roots` is a tuple of
+  `Path`, one per shard in the order given; `digest` is a `Path`; either is
+  `None` when the caller did not ask for it and the environment does not
+  supply it. No path is checked for existence.
+- `resolve_arm1_handoff(*, roots=None, digest=None, require_roots=False,
+  require_digest=False) -> Arm1Handoff`: an explicit argument always wins
+  over its environment variable and each input resolves independently, so the
+  preflight passes `require_roots=True` and the control run
+  `require_digest=True`. `roots` accepts a single path, an
+  `os.pathsep`-separated string or a sequence; an empty entry is rejected
+  rather than skipped, because a skipped shard would silently narrow the
+  handoff. Calling it with nothing to resolve raises.
+
+### tuning/controls.py — Tasks 6a.2.3, 6b.2.4
+
+Arm 4's degree-preserving rewire, Arm 5's canonical empty graph, and the
+offline Arm 1 preflight that writes the source-graph digest file the control
+run's pre-fit hard stop reads. Arm 4 keeps Arm 1's architecture and replaces
+only the graph's topology with one deterministic rewire; the unit of change is
+a **directed two-edge switch** `(a,b),(c,d) → (a,d),(c,b)`, which leaves every
+node's in-degree and out-degree, the edge count and the node order untouched.
+A switch is legal only when `a ≠ c`, `b ≠ d`, it creates no self-loop or
+duplicate, and both new pairs lie inside the supplied admissible ordered-pair
+family (the D-033 family the notebook enumerates through `candidate_pairs`).
+The module never reads a file on import, never fits and never writes derived
+data.
+
+- `REWIRE_NAMESPACE = "abacus-arm4-rewire-v1"`: the versioned seed namespace;
+  changing the algorithm must bump it, so a re-run never silently reproduces
+  a different draw under the same name.
+- `ATTEMPTS_PER_EDGE = 100`, `MIN_ATTEMPTS = 1_000` and
+  `CHOSEN_ATTEMPT_BUDGET = (100, 1_000)`: the hard-coded mixing budget — this
+  many attempts per source edge, with this floor — chosen by STOP-2b's
+  plateau test and never adapted at run time. An *attempt* is one proposed
+  switch, accepted or rejected.
+- `class RewireKey(horizon, fold_id, floor)`: the source key the seed is
+  derived from. `class RewireResult(key, node_ids, source_edges, edges, seed,
+  attempt_budget, attempts, accepted, changed_edges, changed_fraction,
+  degenerate, edge_set, edge_index)`: one key's rewire, its audit counts and
+  the graph in both representations, with an `unchanged` property.
+- `rewire_seed(key, namespace=REWIRE_NAMESPACE) -> int`: the stable seed, a
+  SHA-256 over the namespace and the three key components with fixed
+  separators — never Python's salted `hash()` and never the global training
+  RNG, so one draw per key is shared by every model seed and both cases and is
+  identical in every process regardless of `PYTHONHASHSEED`. The result is not
+  claimed to be a uniform draw over the family.
+- `default_attempt_budget(n_edges) -> int`: `max(MIN_ATTEMPTS,
+  ATTEMPTS_PER_EDGE * n_edges)`.
+- `rewire_edges(source, node_ids, admissible, *, floor, attempt_budget=None,
+  namespace=REWIRE_NAMESPACE) -> RewireResult`: canonicalises the source edges
+  into `node_ids` before any draw, so input edge order cannot change the
+  result; refuses a source edge outside the family, a floor that is not
+  approved and an `EdgeSet` without a horizon. `attempt_budget` stays an
+  explicit parameter so the plateau test can re-check the constant; a budget
+  of zero is legal. The final tensors come from `build_edge_index` (D-041
+  sorted order, duplicate check, binary `edge_type` 0), and the graph is
+  carried as an `EdgeSet` with `estimator="rewired"` and `arm="arm4"` — the
+  contract fits because the source supplies the fold, lag order and estimation
+  window and only `edges`, `estimator` and `arm` change. Old q-values are
+  deliberately not carried over.
+- **The exact degenerate test.** A key is degenerate when *no* legal switch
+  exists over all edge pairs; that is decided by enumerating every pair, not by
+  a failed random draw. A degenerate key returns the source graph unchanged
+  with `degenerate=True` and zero attempts (the policy — Arm 1's graph,
+  flagged, zero differential — belongs to the caller). If legal switches exist
+  but the budget accepts none, the source graph is returned unchanged with
+  `degenerate=False` and the attempt count reported; the caller decides what
+  that means and it is never presented as a successful randomisation.
+  Constraints are never relaxed, no edge is dropped and nothing is redrawn
+  after seeing an outcome.
+- `digest_of_graph(edge_index, edge_type, node_ids) -> str`: the canonical
+  SHA-256 of one graph. Edges are sorted into `(source position, target
+  position)` order before hashing, so the digest identifies the graph rather
+  than the order a caller listed its edges in, while the node order is hashed
+  as given (a different order changes every edge's tensor coordinates). The
+  encoding is an explicit `GRAPH_DIGEST_SCHEMA` tag, NUL-separated node names
+  and big-endian int64 triples — no pickle, nothing process-dependent.
+- `class Arm1Digest(freeze_digest, device_class, graphs)`: the parsed digest
+  file. `graphs` maps `(horizon, fold_id, df_floor)` to the canonical digest.
+- `write_arm1_digest(roots, out, *, specs, folds, freeze_digest, admissible,
+  expected_seeds=OOS_SEEDS, attempt_budget=None) -> PreflightReport`: the
+  offline preflight. `specs` is the verified Arm 1 OOS matrix, so the expected
+  fits — and the required five seeds per cell — are derived from it, never from
+  whichever files a root happens to hold. It accepts a list of roots and
+  refuses overlapping keys, inconsistent identity, node order or graph tensors
+  across seed copies, a fit outside the matrix and a floor that disagrees with
+  its spec; it also runs the rewire over every key to count degenerate and
+  low-change keys. The file records one digest per `(horizon, fold_id,
+  df_floor)` plus the freeze digest and the single device class every fit ran
+  on, and it never contains forecasts, losses or outcomes.
+- `read_arm1_digest(path) -> Arm1Digest`: parses and validates the file under
+  `ARM1_DIGEST_SCHEMA`. A missing or unreadable file raises `OSError`,
+  malformed content `ValueError`; either way the caller stops before any fit.
+- `check_arm1_source_graphs(rebuilt, digest, *, freeze_digest=None,
+  control_device_class=None) -> None`: the pre-fit hard stop. `rebuilt` holds
+  the tensors and node order the control run is about to use, keyed
+  `(horizon, fold_id, df_floor)`; a key the file requires but `rebuilt` lacks,
+  a key `rebuilt` holds that the file does not mention, a digest mismatch, a
+  different freeze or a different device class stops the run with the
+  offending keys. The rebuilt keys and the file's keys must be the same set.
+  A partial rebuild is refused.
+- `empty_graph(node_ids, horizon, fold_id, floor) -> EdgeIndex`: Arm 5's
+  canonical empty graph (`edge_index` `[2, 0]`, `edge_type` `[0]`, keyed to
+  `ZERO_GRAPH_ARM`). The floor does not affect the graph but is validated
+  here, so a spec wired to an unapproved floor is caught before a fit.
+- `source_edgeset(record, *, fold, horizon, excluded_pairs=()) -> EdgeSet`:
+  the actual Arm 1 `EdgeSet` behind a `GraphRecord`. It preserves the
+  record's estimator and lag order, so a Spearman fallback stays
+  `estimator="correlation"` and `lag_order=1`; the record's fallback flag is
+  passed separately because it is not an `EdgeSet` field.
+- `class ControlGraph(arm, edge_index, report)`: one Arm 4/5 graph and its
+  per-key provenance report.
+- `control_graph(arm, *, node_ids, horizon, fold_id, floor, source=None,
+  source_edge_index=None, source_fallback=False, admissible=(),
+  attempt_budget=None) -> ControlGraph`: Arm 4 rewires the supplied Arm 1
+  source; Arm 5 returns the canonical empty graph. The report records
+  `source_estimator`, `source_fallback`, `source_lag_order`,
+  `source_excluded_pairs`, `source_graph_digest`, `rewired_graph_digest`,
+  `seed`, `attempt_budget`, `attempts`, `accepted`, `changed_edges`,
+  `changed_fraction`, `degenerate`, `low_change` and `empty_graph`. Arm 1 is
+  refused because it is not a control.
+- `write_rewire_report(path, entries, *, freeze_digest, period, arms,
+  node_ids) -> Path`: writes `REWIRE_REPORT_SCHEMA`, the freeze digest, the
+  period, the control arms, the node order and the sorted per-key reports
+  beside the control fits.
+- `worker_device_class(device) -> dict`: runs `device_class` in a spawned
+  worker rather than the notebook parent, so the pre-fit class check reflects
+  the process that will fit.
+- `class PreflightKey(horizon, fold_id, floor, digest, source_edges,
+  attempt_budget, attempts, accepted, changed_edges, changed_fraction,
+  degenerate, low_change)` and `class PreflightReport(freeze_digest,
+  device_class, digest_path, n_roots, n_fits, keys)`: one key's exact rewire
+  outcome and the report's counts (`total`, `degenerate_count`,
+  `low_change_count`). `LOW_CHANGE_THRESHOLD = 0.50` is the descriptive
+  "low-change" label; no percentage gates anything.
 
 ### Tests
 
@@ -5045,7 +5346,8 @@ this module.
 (18), `test_tuning_search.py` (30), `test_tuning_staged.py` (19),
 `test_tuning_registry.py` (47), `test_tuning_graph.py` (32),
 `test_tuning_providers.py` (20), `test_tuning_benchmarks.py` (48) and
-`test_tuning_freeze.py` (81) and `test_tuning_oos.py` (13) — 342 tests.
+`test_tuning_freeze.py` (81), `test_tuning_oos.py` (13),
+`test_tuning_handoff.py` (33) and `test_tuning_controls.py` (75) — 450 tests.
 The search suite runs the baseline and both de-escalation records through the
 same `run_plan` and requires the fit counts the record implies rather than a
 literal; the staged suite drives `run_staged_search` with a synthetic runner and
@@ -5059,6 +5361,29 @@ wrong policy rejected against an external expectation, wrong seed roles,
 missing origins, wrong graph/floor/cell, the test-only artefact and post-freeze
 retuning. None of them fits the real data: the data is the synthetic provider's
 and says so.
+
+`test_tuning_handoff.py` (33 cases) pins the resolver: an unset required
+variable stops with a message naming it, an explicit argument overrides the
+variable, `ABACUS_6A_ARM1_ROOTS` splits on `os.pathsep` into several roots, an
+empty entry and a call with nothing to resolve raise, partial resolution
+leaves the input the caller did not ask for `None`, there is no default
+location, and a grep-style check confirms no handoff path is hard-coded
+elsewhere in the new modules or notebook cells.
+`test_tuning_controls.py` (75 cases) covers the rewire and the preflight: the
+stable seed and its independence from `PYTHONHASHSEED`, the budget constant and
+the STOP-2b plateau ladder (small synthetic 30-node graphs, the chosen point
+within five percentage points of its 10x reference), a nontrivial seeded
+rewire invariant to input edge order and shared across seeds and cases, exact
+in/out degrees with no duplicate or self-loop and every new pair inside the
+family, the exact degenerate test on star, reciprocal-pair, fallback and
+narrow-family fixtures (returning Arm 1's graph, flagged), the `EdgeSet`
+contract, the graph digest's order invariance and node-order sensitivity,
+Arm 5's empty graph, the digest file's round trip and its refusals
+(overlapping roots, inconsistent seed copies, a wrong floor, a malformed
+schema), the pre-fit hard stop (a changed edge, a missing or unexpected key, a
+wrong node order, a wrong freeze, a missing or unreadable file and a
+mismatched device class each stop before any fit), and the all-keys preflight
+counts.
 
 ---
 

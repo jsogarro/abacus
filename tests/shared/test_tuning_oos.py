@@ -11,7 +11,7 @@ from abacus_core.model.run_specs import RunSpec
 from abacus_core.seeding import SEEDS
 from abacus_core.tuning import oos
 from abacus_core.tuning.freeze import (
-    ExpectedContext, FreezeViolation, SelectedConfig, synthetic_test_freeze, write_freeze,
+    OOS_ARMS, ExpectedContext, FreezeViolation, SelectedConfig, synthetic_test_freeze, write_freeze,
 )
 from abacus_core.tuning.protocol import Cell
 from abacus_core.tuning.registry import HEAD_PROFILES, NEURAL_PROFILES
@@ -136,6 +136,57 @@ class FrozenSpecTests(unittest.TestCase):
     def test_refuses_a_horizon_the_freeze_does_not_record(self):
         with self.assertRaisesRegex(FreezeViolation, "h = 12"):
             oos.frozen_specs(frozen(Cell(6, "cpi_only")), {12: (40,)}, cases=("cpi_only",))
+
+
+class ArmSelectionTests(unittest.TestCase):
+    FOLDS = {6: (40, 41), 12: (40,)}
+    CASES = ("cpi_only", "forecast_all")
+
+    def test_the_default_is_arm1_only(self):
+        specs = oos.frozen_specs(frozen(), self.FOLDS, cases=self.CASES)
+        self.assertTrue(specs)
+        self.assertEqual({spec.arm for spec in specs}, {"arm1"})
+        self.assertEqual(len(specs), 3 * len(self.CASES) * len(SEEDS))
+
+    def test_control_arms_inherit_the_arm1_cell_settings(self):
+        record = retuned(frozen())
+        baseline = oos.frozen_specs(record, self.FOLDS, cases=self.CASES)
+        controls = oos.frozen_specs(record, self.FOLDS, cases=self.CASES, arms=("arm4", "arm5"))
+        self.assertEqual({spec.arm for spec in controls}, {"arm4", "arm5"})
+        self.assertEqual(len(controls), 2 * len(baseline))
+        by_key = {(spec.horizon, spec.case, spec.fold_id, spec.seed): spec for spec in baseline}
+        for spec in controls:
+            with self.subTest(spec=spec):
+                self.assertEqual(spec, matching(record, horizon=spec.horizon, case=spec.case, seed=spec.seed,
+                                                arm=spec.arm, fold_id=spec.fold_id))
+                self.assertEqual(dataclasses.replace(spec, arm="arm1"), by_key[
+                    (spec.horizon, spec.case, spec.fold_id, spec.seed)])
+
+    def test_every_oos_arm_id_is_accepted(self):
+        arms = tuple(arm for arm, _ in OOS_ARMS)
+        specs = oos.frozen_specs(frozen(), {6: (40,)}, cases=("cpi_only",), arms=arms)
+        self.assertEqual({spec.arm for spec in specs}, set(arms))
+
+    def test_an_unknown_arm_is_refused(self):
+        for arm in ("arm6", "Arm4", ""):
+            with self.subTest(arm=arm), self.assertRaisesRegex(FreezeViolation, "unknown OOS arm"):
+                oos.frozen_specs(frozen(), {6: (40,)}, cases=("cpi_only",), arms=(arm,))
+
+    def test_the_gate_accepts_control_specs_because_arm_is_not_part_of_the_lookup(self):
+        record = retuned(frozen())
+        specs = oos.frozen_specs(record, self.FOLDS, cases=self.CASES, arms=("arm4", "arm5"))
+        with mock.patch.object(oos, "require_frozen") as gate, mock.patch.object(oos, "run_matrix") as run:
+            oos.run_frozen_matrix(specs, "inputs_for", record, "expected")
+        gate.assert_called_once_with(record, "expected")
+        run.assert_called_once()
+
+    def test_a_control_spec_retuned_off_its_arm1_cell_is_still_refused(self):
+        record = frozen()
+        specs = oos.frozen_specs(record, {6: (40,)}, cases=("cpi_only",), arms=("arm4",))
+        with mock.patch.object(oos, "require_frozen"), mock.patch.object(oos, "run_matrix") as run:
+            with self.assertRaisesRegex(FreezeViolation, "frozen"):
+                oos.run_frozen_matrix([dataclasses.replace(specs[0], lr=1e-3)], "inputs_for", record, "expected")
+        run.assert_not_called()
 
 
 class LoadAuthorityTests(unittest.TestCase):
