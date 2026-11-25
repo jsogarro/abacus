@@ -7269,6 +7269,10 @@ else:
     t6b21_model = read_panel(t6b21_model_dir, freeze_digest=t6b21_model_freeze)
     t6b21_benchmark = read_panel(t6b21_benchmark_dir, freeze_digest=t6b21_benchmark_freeze)
     t6b21_benchmarks = t6b21_inference.mandatory_benchmarks()
+    # 6a.2.4 persists the benchmarks under their harness model ids; the battery names them by registry id.
+    # compare_panels still refuses any id set that is not exactly the six, so a missed rename cannot pass.
+    t6b21_registry_ids = {"matched_rw": "matched_random_walk", "bridge_regression": "bridge",
+                          "sarima_univariate": "sarima", "xgboost_full_pool": "xgboost"}
     t6b21_reports = {}
     for t6b21_h in HORIZONS:
         if t6b21_period == "test":
@@ -7301,7 +7305,7 @@ else:
             & (t6b21_model.panel["case"] == t6b21_case)
             & (t6b21_model.panel["arm"] == t6b21_arm)
         ]
-        t6b21_benchmark_rows = t6b21_benchmark.panel.loc[t6b21_benchmark.panel["h"] == t6b21_h]
+        t6b21_benchmark_rows = t6b21_benchmark.panel.loc[t6b21_benchmark.panel["h"] == t6b21_h].replace({"model_id": t6b21_registry_ids})
         if t6b21_model_rows.empty or t6b21_benchmark_rows.empty:
             raise RuntimeError(
                 f"STOP-6B21-INPUT: no h={t6b21_h} rows for case {t6b21_case!r} arm {t6b21_arm!r} under {t6b21_root}"
