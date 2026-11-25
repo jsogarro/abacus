@@ -4140,6 +4140,134 @@ proof of universal validity.
 
 ---
 
+## src/abacus_core/reporting/
+
+Reporting layers over the scoring code. They filter, label and tabulate what
+`inference` and `evaluation` compute, and compute no statistic or metric of
+their own. A subpackage for the same reason `abacus_core.model` is one (D-036):
+`materialize._source_digest` hashes the top-level `abacus_core/*.py` files
+only, so nothing here can stale the `data/derived-v5` manifests. The
+`tuning.bundle` code digest covers every file under `abacus_core` and does
+move when a file here changes (D-102).
+
+### reporting/stratified.py (Task 6b.2.5)
+
+Target-date stratified reporting (PR-17.1, A-16 b) and the n_eff tables
+(PR-15.5, PR-16.6). It cuts already-scored forecast frames to a date window,
+calls `inference.compare` once per horizon and stratum, calls the `evaluation`
+metric functions on the same paired rows, and labels the result. It fits
+nothing, reads no file and changes no model, metric or gate verdict. The
+target month is the origin month plus `h` months. Inside a stratum the
+median-of-folds MASE weights a fold cut by the window edge like a whole fold,
+so a stratum's MASE is descriptive.
+
+The methodology owner ruled on four questions on 2026-11-24 (D-102). Three are
+fields of `Rulings`, each defaulting to the ruled value: DM+HLN on the trimmed
+arm is reported `not_estimable`, validation-period strata are reported
+separately, and this layer owns the refusal of a stratum at the gate. A caller
+can pass another option; `"unresolved"` raises `RulingPending` on the path that
+depends on the field. The fourth ruling sets the trimmed arm's sample: the
+whole sample, with the 2020-2025 stratum also shown trimmed, which is what a
+trimmed call on the target basis reports when no strata are named. On the
+origin basis, where the trim can reach an origin window before 2020, it reports
+the whole sample and all three windows. A validation-period table
+carries `VALIDATION_NOTE` on every row, and a table holds one period.
+
+### Public API
+
+- `Basis = Literal["target", "origin"]`: which month a window is applied to.
+- `TrimmedDmHln`, `ValidationStrata`, `StratumRefusalOwner`: the option sets of
+  the three `Rulings` fields, each `"unresolved"` plus its two options.
+- `Stratum(name, first_month, last_month)`: a named inclusive window of
+  calendar months; `None` leaves a side open. Refuses a name holding `/` or
+  `=`, a bound that is not the first day of a month, and reversed bounds.
+- `TARGET_STRATA`: the three PR-17.1 windows, `2000-2007`, `2008-2019`,
+  `2020-2025`.
+- `ALL_MONTHS`: the open window, so the trimmed arm can be reported on the
+  whole sample.
+- `TRIMMED_ARM_STRATA`: `ALL_MONTHS` and the `2020-2025` window, the strata of
+  the trimmed arm on the target basis. The other two target windows hold none
+  of the trim months.
+- `TRIM_FIRST_MONTH`, `TRIM_LAST_MONTH`: 2020-03 and 2020-08, the PR-17.1 trim,
+  inclusive.
+- `PRIMARY_BASIS = "target"`, `SECONDARY_BASIS = "origin"`: PR-17.1's order.
+- `NOT_ESTIMABLE`, `NOT_APPLICABLE`, `NOT_AVAILABLE`: the three literals
+  `render_table` writes where a value is absent.
+- `VALIDATION_NOTE`: the `period_note` of every validation-period table row. It
+  says the forecasts were used in tuning and exist only for the reduced
+  validation matrix (PR-18.5).
+- `Rulings(trimmed_dm_hln="not_estimable", validation_strata="report_separately",
+  stratum_refusal_owner="reporting_layer")`: the three switches, defaulting to
+  the rulings. An unknown option raises `ValueError`.
+- `RulingPending(RuntimeError)`: raised when a code path depends on a switch
+  set to `"unresolved"`. The message names the field and its two options.
+- `PairMetrics`: the `evaluation` metrics for one pair on that pair's paired
+  rows: `n_obs`, `n_eff`, RMSE and MAE for both sides, the MAE ratio, and
+  directional accuracy when `prior_actuals` was supplied. A metric with no
+  value is `None`.
+- `StratumReport`: one stratum at one horizon. `pairs` are
+  `inference.compare`'s own `PairReport` records; `label` reads
+  `stratum=<basis>:<name>/sample=<full|trimmed>` and `scope` ends with it;
+  `provenance` names this module as `source` and `inference.compare` as
+  `scorer`. It is a separate type from `BatteryReport` and holds none.
+- `with_target_month(frame) -> pd.DataFrame`: a copy with `target_month`, row
+  by row, so a stacked multi-horizon panel works. Refuses a mid-month, null or
+  timezone-aware origin, a non-positive or non-integral `h`, and a frame that
+  already carries the column.
+- `stratum_rows(frame, stratum, *, basis, trimmed) -> pd.Series[bool]`: the
+  rows inside the window on the chosen basis. `trimmed` drops rows by target
+  month on either basis.
+- `compare_strata(frames_by_horizon, *, required_origins_by_horizon, model_id,
+  benchmarks, mase_denominators, period, case, arm, strata=None,
+  basis=PRIMARY_BASIS, trimmed=False, prior_actuals=None, rulings=Rulings())
+  -> tuple[StratumReport, ...]`: for each horizon and stratum, cuts every
+  frame and the required-origin design to the stratum and calls
+  `inference.compare` once. One call covers one period. `strata=None` means
+  `TARGET_STRATA` on the full sample; on the trimmed arm, `TRIMMED_ARM_STRATA`
+  on the target basis and `ALL_MONTHS` plus `TARGET_STRATA` on the origin
+  basis. Raises `RulingPending` for a validation-period call or a trimmed call
+  with a DM+HLN benchmark when the matching switch is set to `"unresolved"`.
+- `as_battery_report(report, *, rulings=Rulings()) -> BatteryReport`: the one
+  place a stratum report could become a gate input. It raises under every
+  setting: `ValueError` under `"reporting_layer"` (the default),
+  `RulingPending` under `"unresolved"`, `NotImplementedError` under `"gate"`.
+- `statistics_table(reports) -> pd.DataFrame`: one row per significance
+  statistic, `n_eff` in the column after `p_value`, and an `inference` column
+  reading `descriptive` at h = 12. The last column, `period_note`, is
+  `VALIDATION_NOTE` on a validation-period table and `not_applicable`
+  otherwise. Reports from two periods raise `ValueError`.
+- `metrics_table(reports) -> pd.DataFrame`: one row per pair with the
+  pair-bound MASE from `compare` and the `PairMetrics` fields, with the same
+  `period_note` column and one-period rule.
+- `render_table(table) -> pd.DataFrame`: the table as text with no blank cell.
+  `None`, NaN and empty text become the matching literal; an infinite number
+  raises.
+- `write_table(table, path) -> None`: writes the rendered table as CSV and
+  raises `FileExistsError` on an existing path.
+
+### Invariants
+
+- **One scorer.** Every statistic comes from `inference.compare` and every
+  metric from `evaluation`; `_pair_metrics` raises if its paired row count
+  differs from the pair's `paired_observations`.
+- **A stratum report never gates.** `inference.gating_verdict` raises
+  `gating_verdict requires a BatteryReport` on a `StratumReport`, and the
+  unstratified report over the same rows is still accepted.
+- **n_eff with every statistic.** `statistics_table` refuses an estimable
+  statistic without `n_eff` and a not-estimable one without a reason. Inside a
+  stratum `n_eff` is that pair's paired rows in the stratum divided by `h`.
+- **The trim is by target month** on both bases (PR-17.1).
+- **Periods are never pooled.** `compare_strata` takes one `period` per call,
+  and a table refuses reports from two periods (PR-14.3).
+- **A validation table says what it is.** Every row of one carries
+  `VALIDATION_NOTE` (D-102, ruling b).
+
+### Tests
+
+`tests/shared/test_reporting_stratified.py` (synthetic frames only) and
+`notebook/tests/test_stratified_reporting_cell.py` (the notebook cell, flag
+off and on).
+
 ## src/abacus_core/tuning/
 
 The Tasks 6a.1.1–6a.1.3 validation subpackage: the approved search protocol
