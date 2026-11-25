@@ -7214,7 +7214,7 @@ print(f"6b.2.1 smoke: h=6 gate = {t6b21_gate.status} (synthetic - not an empiric
 
 
 # 6b.2.1-run: the off-by-default real-data path. With ABACUS_6B_INFERENCE=1 it reads the two verified
-# panels under ABACUS_6A_ROOT, requires ABACUS_6B_CASE and ABACUS_6B_ARM by name, and compares the
+# panels under ABACUS_6B_ROOT (default ABACUS_6A_ROOT), requires ABACUS_6B_CASE and ABACUS_6B_ARM by name, and compares the
 # selected model against the six mandatory benchmarks on the notebook's own timing geometry. It fits
 # nothing, writes nothing, turns on no training flag and never falls back to synthetic or smoke.
 import os
@@ -7227,11 +7227,11 @@ from abacus_core.model.artefacts import read_benchmark_freeze, read_panel
 from abacus_core.tuning.oos import load_authority
 
 if os.environ.get("ABACUS_6B_INFERENCE") != "1":
-    print("6b.2.1: skipped; set ABACUS_6B_INFERENCE=1 (with ABACUS_6A_ROOT, ABACUS_6B_CASE and ABACUS_6B_ARM) to read a verified panel pair")
+    print("6b.2.1: skipped; set ABACUS_6B_INFERENCE=1 (with ABACUS_6B_ROOT or ABACUS_6A_ROOT, ABACUS_6B_CASE and ABACUS_6B_ARM) to read a verified panel pair")
 else:
     t6b21_missing = [
         t6b21_name
-        for t6b21_name in ("ABACUS_6A_ROOT", "ABACUS_6B_CASE", "ABACUS_6B_ARM")
+        for t6b21_name in ("ABACUS_6B_CASE", "ABACUS_6B_ARM")
         if not os.environ.get(t6b21_name)
     ]
     if t6b21_missing:
@@ -7239,7 +7239,12 @@ else:
     t6b21_period = os.environ.get("ABACUS_6B_PERIOD", "test")
     if t6b21_period not in ("validation", "test"):
         raise RuntimeError(f"STOP-6B21-INPUT: ABACUS_6B_PERIOD must be 'validation' or 'test', not {t6b21_period!r}")
-    t6b21_root = Path(os.environ["ABACUS_6A_ROOT"])
+    # A recorded run's root is read through ABACUS_6B_ROOT: ABACUS_6A_ROOT names a root this run claims, and
+    # the 6a-root cell refuses one that already exists.
+    t6b21_root_name = "ABACUS_6B_ROOT" if os.environ.get("ABACUS_6B_ROOT") else "ABACUS_6A_ROOT"
+    if not os.environ.get(t6b21_root_name):
+        raise RuntimeError("STOP-6B21-INPUT: set ABACUS_6B_ROOT (a recorded run) or ABACUS_6A_ROOT to read a verified panel pair")
+    t6b21_root = Path(os.environ[t6b21_root_name])
     t6b21_case = os.environ["ABACUS_6B_CASE"]
     t6b21_arm = os.environ["ABACUS_6B_ARM"]
     t6b21_model_dir = t6b21_root / "panels" / "stgnn"
@@ -7445,7 +7450,7 @@ print(t6b25_status)
 
 # 6b.ATTRIBUTION-run: the read-only PR-8.3 attribution of Arm 1 against the Arm 4 and Arm 5 graph controls
 # (#87, plan 3); off unless ABACUS_6B_ATTRIBUTION=1. It reads the three saved test panels -- Arm 1's under
-# ABACUS_6A_ARM1_ROOTS and the controls' under the ABACUS_6A_ROOT control root -- and the rewire report the
+# ABACUS_6A_ARM1_ROOTS and the controls' under the control root (ABACUS_6B_ROOT, default ABACUS_6A_ROOT) -- and the rewire report the
 # control run wrote there. It fits nothing, needs no GPU, runs no Phase 3 Granger and writes one JSON artifact
 # under the control root.
 import dataclasses
@@ -7462,15 +7467,16 @@ from abacus_core.tuning.handoff import resolve_arm1_handoff
 from abacus_core.tuning.oos import load_authority
 
 if os.environ.get("ABACUS_6B_ATTRIBUTION") != "1":
-    print("6b.ATTRIBUTION: skipped; set ABACUS_6B_ATTRIBUTION=1 with ABACUS_6A_ARM1_ROOTS, ABACUS_6A_ROOT, "
+    print("6b.ATTRIBUTION: skipped; set ABACUS_6B_ATTRIBUTION=1 with ABACUS_6A_ARM1_ROOTS, ABACUS_6B_ROOT or ABACUS_6A_ROOT, "
           "ABACUS_6A_FREEZE and ABACUS_6A_EXPECT after the control run has written rewire_report.json")
 else:
-    t6b_attribution_missing = [name for name in ("ABACUS_6A_ROOT", "ABACUS_6A_FREEZE", "ABACUS_6A_EXPECT")
+    t6b_root_name = "ABACUS_6B_ROOT" if os.environ.get("ABACUS_6B_ROOT") else "ABACUS_6A_ROOT"   # a recorded control run, as in 6b.2.1
+    t6b_attribution_missing = [name for name in (t6b_root_name, "ABACUS_6A_FREEZE", "ABACUS_6A_EXPECT")
                                if not os.environ.get(name)]
     if t6b_attribution_missing:
         raise RuntimeError(f"STOP-6B-ATTRIBUTION: set {t6b_attribution_missing}")
     t6b_handoff = resolve_arm1_handoff(require_roots=True)             # ABACUS_6A_ARM1_ROOTS has no default
-    t6b_control_root = Path(os.environ["ABACUS_6A_ROOT"])
+    t6b_control_root = Path(os.environ[t6b_root_name])
     t6b_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
     t6b_rewire_path = t6b_control_root / "rewire_report.json"
     if not t6b_rewire_path.is_file():

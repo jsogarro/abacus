@@ -1783,6 +1783,25 @@ class ArmControlCellsTest(unittest.TestCase):
                     "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
                 })
 
+    def test_the_attribution_cell_reads_a_recorded_control_root(self):
+        # A recorded control run's root cannot be ABACUS_6A_ROOT: the 6a-root cell refuses one that exists.
+        from types import SimpleNamespace
+        from unittest import mock
+
+        with mock.patch(
+            "abacus_core.tuning.handoff.resolve_arm1_handoff",
+            return_value=SimpleNamespace(roots=(Path("arm1-root"),)),
+        ), mock.patch(
+            "abacus_core.tuning.oos.load_authority",
+            return_value=(SimpleNamespace(freeze_digest="f" * 64), None),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no rewire report at recorded-root"):
+                run_standalone_cell(ATTRIBUTION_CELL_ID, {
+                    "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6B_ROOT": "recorded-root", "ABACUS_6A_ROOT": "control-root",
+                    "ABACUS_6A_ARM1_ROOTS": "arm1-root",
+                    "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
+                })
+
 
 if __name__ == "__main__":
     unittest.main()
