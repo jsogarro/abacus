@@ -39,9 +39,9 @@ The two files uploaded as the freeze and expect file have the SHA-256 of the com
 
 - `root/`: the run's `ABACUS_6A_ROOT`. `panels/` (what 6b reads), `benchmarks/` (validation and test
   tables), `ensemble.csv`, `timing.json`, `device_class.json`, and one directory per fit under
-  `cpi_only/arm1/` and `forecast_all/arm1/` with its `forecasts.json` and `manifest.json`.
-- `root/outputs-npz.sha256`: SHA-256 of each fit's `outputs.npz` (2,560 files, about 50 MB of encoder
-  output and attention). They are kept with the run outputs, not in git.
+  `cpi_only/arm1/` and `forecast_all/arm1/` with its `forecasts.json`, `manifest.json` and `outputs.npz`
+  (encoder output, attention, edge index and type; 45 MiB over 2,560 fits). #234's attribution reads these
+  through `read_fit`.
 - `run/`: the cell log, the run's `timing.json` and the GPU sampler.
 - `provenance/`: the box's runtime and GPU preflight records.
 - The executed notebook is not tracked.
