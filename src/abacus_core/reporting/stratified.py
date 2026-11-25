@@ -33,10 +33,14 @@ THE FOUR RULINGS
     option that was not chosen behaves as described below.
 
     The fourth ruling is the sample the trim applies to: the whole sample, with
-    the 2020-25 stratum also shown trimmed. A trimmed call therefore defaults to
-    ``TRIMMED_ARM_STRATA``. The 2000-07 and 2008-19 windows hold none of the six
-    months, so they need no trimmed table. ``trimmed=True`` still composes with
-    any stratum the caller names.
+    the 2020-25 stratum also shown trimmed. A trimmed call on the target basis
+    therefore defaults to ``TRIMMED_ARM_STRATA``: the 2000-07 and 2008-19 target
+    windows hold none of the six months, so they need no trimmed table. On the
+    origin basis the trim still removes rows by target month, so an origin
+    window before 2020 can lose rows (an origin in 2019 has a 2020 target), and
+    a trimmed call defaults to the whole sample and all three windows. The
+    ruling does not speak to the origin basis; this default omits nothing.
+    ``trimmed=True`` still composes with any stratum the caller names.
 
     ``trimmed_dm_hln`` (PR-17.1 against PR-16.3). Removing six target months
     leaves a hole in the calendar, and ``inference`` reports DM+HLN as
@@ -136,8 +140,9 @@ TARGET_STRATA: Final[tuple[Stratum, ...]] = (
 )
 #: The whole sample, so the PR-17.1 trimmed arm can be reported on it.
 ALL_MONTHS: Final[Stratum] = Stratum("all", None, None)
-#: The strata of the trimmed arm (D-102, ruling d): the whole sample, and the
-#: 2020-25 window, the only registered window that holds the trim months.
+#: The strata of the trimmed arm on the target basis (D-102, ruling d): the
+#: whole sample, and the 2020-25 window, the only target window that holds the
+#: trim months.
 TRIMMED_ARM_STRATA: Final[tuple[Stratum, ...]] = (ALL_MONTHS, TARGET_STRATA[2])
 #: PR-17.1: "a trimmed arm excluding target months 2020M3-2020M8".
 TRIM_FIRST_MONTH: Final[pd.Timestamp] = _month("2020-03")
@@ -155,10 +160,10 @@ NOT_APPLICABLE: Final[str] = "not_applicable"
 NOT_AVAILABLE: Final[str] = "not_available"
 
 #: The ``period_note`` of every validation-period table row (D-102, ruling b;
-#: PR-3.9, PR-18.5, PR-14.3).
+#: PR-3.9, PR-18.5; Section 2 "Test origins" and PR-14.3 for the pooling rule).
 VALIDATION_NOTE: Final[str] = (
     "validation period: these forecasts were used in tuning and exist only for the "
-    "reduced validation matrix (PR-18.5); never pooled with test-period figures (PR-14.3)"
+    "reduced validation matrix (PR-18.5); never pooled with test-period figures (Section 2; PR-14.3)"
 )
 
 _SOURCE: Final[str] = "abacus_core.reporting.stratified.compare_strata"
@@ -214,7 +219,7 @@ class Rulings:
 def _pending(name: str, alias: object, reached_by: str) -> RulingPending:
     first, second = (option for option in get_args(alias) if option != _UNRESOLVED)
     return RulingPending(
-        f"ruling pending: Rulings.{name} is 'unresolved' and {reached_by} depends on it. "
+        f"switch unresolved: Rulings.{name} is 'unresolved' and {reached_by} depends on it. "
         f"Choose {first!r} or {second!r}; the module docstring describes both."
     )
 
@@ -475,8 +480,9 @@ def compare_strata(
     ``compare`` validates it. One call covers one period; rows from two periods
     are never combined here.
 
-    ``strata=None`` reports ``TARGET_STRATA`` on the full sample and
-    ``TRIMMED_ARM_STRATA`` on the trimmed arm. Under the default ``rulings`` a
+    ``strata=None`` reports ``TARGET_STRATA`` on the full sample. On the trimmed
+    arm it reports ``TRIMMED_ARM_STRATA`` on the target basis, and the whole
+    sample with all three windows on the origin basis. Under the default ``rulings`` a
     validation-period call runs, and a trimmed call reports DM+HLN as
     ``inference.compare`` gives it, ``not_estimable`` where the trim leaves a
     hole. Raises ``RulingPending`` for a validation-period call when
@@ -484,7 +490,12 @@ def compare_strata(
     that includes a DM+HLN benchmark when ``rulings.trimmed_dm_hln`` is.
     """
     if strata is None:
-        strata = TRIMMED_ARM_STRATA if trimmed else TARGET_STRATA
+        if not trimmed:
+            strata = TARGET_STRATA
+        elif basis == PRIMARY_BASIS:
+            strata = TRIMMED_ARM_STRATA
+        else:
+            strata = (ALL_MONTHS,) + TARGET_STRATA
     selected = tuple(strata)
     if not selected:
         raise ValueError("strata must name at least one stratum")

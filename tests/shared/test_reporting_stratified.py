@@ -12,7 +12,7 @@ import dataclasses
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Final, get_args
+from typing import Final
 from unittest import mock
 
 import numpy as np
@@ -25,11 +25,6 @@ _MODEL_ID: Final[str] = "stgnn"
 _FIRST_ORIGIN: Final[str] = "2005-01-01"
 _ORIGIN_COUNT: Final[int] = 240  # 2005-01 .. 2024-12, twenty 12-month folds
 _GW_ONLY: Final[tuple[str, ...]] = ("matched_random_walk", "atkeson_ohanian")
-_RESOLVED: Final[stratified.Rulings] = stratified.Rulings(
-    trimmed_dm_hln="not_estimable",
-    validation_strata="report_separately",
-    stratum_refusal_owner="reporting_layer",
-)
 
 
 def _design(horizon: int, *, month_end: bool = False) -> pd.DataFrame:
@@ -427,7 +422,7 @@ class GateRefusalTests(unittest.TestCase):
 
         (report,) = stratified.compare_strata(
             {6: frames}, required_origins_by_horizon={6: required},
-            strata=(stratified.ALL_MONTHS,), rulings=_RESOLVED, **arguments,  # type: ignore[arg-type]
+            strata=(stratified.ALL_MONTHS,), **arguments,  # type: ignore[arg-type]
         )
         # Same rows, same six benchmarks, same h: only the label differs.
         self.assertEqual(report.pairs, full.pairs)
@@ -454,12 +449,12 @@ class RulingSwitchTests(unittest.TestCase):
         )
 
     def test_every_field_can_still_be_set_to_any_of_its_options(self) -> None:
-        for name, alias in (
-            ("trimmed_dm_hln", stratified.TrimmedDmHln),
-            ("validation_strata", stratified.ValidationStrata),
-            ("stratum_refusal_owner", stratified.StratumRefusalOwner),
+        for name, options in (
+            ("trimmed_dm_hln", ("unresolved", "not_estimable", "contiguous_segments")),
+            ("validation_strata", ("unresolved", "report_separately", "drop")),
+            ("stratum_refusal_owner", ("unresolved", "reporting_layer", "gate")),
         ):
-            for option in get_args(alias):
+            for option in options:
                 with self.subTest(field=name, option=option):
                     self.assertEqual(getattr(stratified.Rulings(**{name: option}), name), option)
 
@@ -478,7 +473,7 @@ class RulingSwitchTests(unittest.TestCase):
                 rulings=stratified.Rulings(trimmed_dm_hln="unresolved"),
             )
         message = str(caught.exception)
-        self.assertIn("trimmed_dm_hln", message)
+        self.assertIn("switch unresolved: Rulings.trimmed_dm_hln is 'unresolved'", message)
         self.assertIn("'not_estimable'", message)
         self.assertIn("'contiguous_segments'", message)
 
@@ -561,10 +556,12 @@ class TrimmedArmDefaultTests(unittest.TestCase):
     """Ruling (d): the trim applies to the whole sample, and 2020-25 is also shown trimmed."""
 
     def test_trimmed_arm_strata_are_the_whole_sample_and_2020_2025(self) -> None:
+        whole, late = stratified.TRIMMED_ARM_STRATA
+        self.assertEqual((whole.name, whole.first_month, whole.last_month), ("all", None, None))
         self.assertEqual(
-            stratified.TRIMMED_ARM_STRATA, (stratified.ALL_MONTHS, stratified.TARGET_STRATA[2]),
+            (late.name, late.first_month, late.last_month),
+            ("2020-2025", pd.Timestamp("2020-01-01"), pd.Timestamp("2025-12-01")),
         )
-        self.assertEqual(stratified.TARGET_STRATA[2].name, "2020-2025")
 
     def test_a_trimmed_call_defaults_to_the_trimmed_arm_strata(self) -> None:
         reports = _run(trimmed=True)
@@ -589,6 +586,20 @@ class TrimmedArmDefaultTests(unittest.TestCase):
         self.assertEqual([report.metrics for report in trimmed], [report.metrics for report in full])
         late = stratified.TARGET_STRATA[2:]
         self.assertNotEqual(_run(strata=late, trimmed=True)[0].pairs, _run(strata=late)[0].pairs)
+
+    def test_on_the_origin_basis_the_trim_reaches_the_2008_2019_window(self) -> None:
+        middle = stratified.TARGET_STRATA[1:2]
+        full = _run(strata=middle, basis="origin")[0].pairs[0]
+        trimmed = _run(strata=middle, basis="origin", trimmed=True)[0].pairs[0]
+        # Origins 2019-09 to 2019-12 have h=6 targets in 2020M3 to 2020M6.
+        self.assertEqual(full.required_origins - trimmed.required_origins, 4)
+
+    def test_a_trimmed_origin_basis_call_defaults_to_the_whole_sample_and_every_window(self) -> None:
+        reports = _run(trimmed=True, basis="origin")
+        self.assertEqual(
+            [report.stratum for report in reports], ["all", "2000-2007", "2008-2019", "2020-2025"],
+        )
+        self.assertEqual({(report.basis, report.trimmed) for report in reports}, {("origin", True)})
 
     def test_the_caller_can_still_trim_any_stratum(self) -> None:
         reports = _run(strata=stratified.TARGET_STRATA, trimmed=True)

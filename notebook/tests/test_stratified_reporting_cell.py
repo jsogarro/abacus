@@ -51,7 +51,7 @@ class StratifiedReportingCellTests(unittest.TestCase):
             line.endswith("on the whole-sample trimmed arm, each not_estimable (irregular_hln_sample)")
             for line in lines
         ))
-        self.assertFalse(any("ruling pending" in line for line in lines))
+        self.assertFalse(any("unresolved" in line for line in lines))
         self.assertTrue(any("gating_verdict requires a BatteryReport" in line for line in lines))
 
     def test_the_cell_reads_no_file_and_names_no_panel(self):

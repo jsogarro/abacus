@@ -4150,7 +4150,9 @@ separately, and this layer owns the refusal of a stratum at the gate. A caller
 can pass another option; `"unresolved"` raises `RulingPending` on the path that
 depends on the field. The fourth ruling sets the trimmed arm's sample: the
 whole sample, with the 2020-2025 stratum also shown trimmed, which is what a
-trimmed call reports when no strata are named. A validation-period table
+trimmed call on the target basis reports when no strata are named. On the
+origin basis, where the trim can reach an origin window before 2020, it reports
+the whole sample and all three windows. A validation-period table
 carries `VALIDATION_NOTE` on every row, and a table holds one period.
 
 ### Public API
@@ -4166,7 +4168,8 @@ carries `VALIDATION_NOTE` on every row, and a table holds one period.
 - `ALL_MONTHS`: the open window, so the trimmed arm can be reported on the
   whole sample.
 - `TRIMMED_ARM_STRATA`: `ALL_MONTHS` and the `2020-2025` window, the strata of
-  the trimmed arm. The other two windows hold none of the trim months.
+  the trimmed arm on the target basis. The other two target windows hold none
+  of the trim months.
 - `TRIM_FIRST_MONTH`, `TRIM_LAST_MONTH`: 2020-03 and 2020-08, the PR-17.1 trim,
   inclusive.
 - `PRIMARY_BASIS = "target"`, `SECONDARY_BASIS = "origin"`: PR-17.1's order.
@@ -4202,8 +4205,9 @@ carries `VALIDATION_NOTE` on every row, and a table holds one period.
   -> tuple[StratumReport, ...]`: for each horizon and stratum, cuts every
   frame and the required-origin design to the stratum and calls
   `inference.compare` once. One call covers one period. `strata=None` means
-  `TARGET_STRATA` on the full sample and `TRIMMED_ARM_STRATA` on the trimmed
-  arm. Raises `RulingPending` for a validation-period call or a trimmed call
+  `TARGET_STRATA` on the full sample; on the trimmed arm, `TRIMMED_ARM_STRATA`
+  on the target basis and `ALL_MONTHS` plus `TARGET_STRATA` on the origin
+  basis. Raises `RulingPending` for a validation-period call or a trimmed call
   with a DM+HLN benchmark when the matching switch is set to `"unresolved"`.
 - `as_battery_report(report, *, rulings=Rulings()) -> BatteryReport`: the one
   place a stratum report could become a gate input. It raises under every
