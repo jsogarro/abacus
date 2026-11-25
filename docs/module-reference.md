@@ -5025,10 +5025,14 @@ this module.
 
 ### tuning/handoff.py — Tasks 6a.2.3, 6b.2.4
 
-The one place that resolves *where* Arm 1's handoff lives. The plan leaves its
-location, retention and owner `TBD`, and this build adds no capture or
-persistence for it, so every reader takes the location as an input and exactly
-one function turns those inputs into paths. Resolution is partial by design: a
+The one place that resolves *where* Arm 1's handoff lives. The recorded
+locations are `verification/6a-freeze/freeze.json`,
+`verification/6a-freeze/inputs/expect.json`, and the out-of-sample root
+`verification/6a-arm1-oos/root` (fits, panels, and `benchmarks/freeze.json`).
+The source-graph digest file is not in the repository; the offline preflight
+writes it from that root. This build still adds no default path and no
+capture, so every reader takes the location as an input and exactly one
+function turns those inputs into paths. Resolution is partial by design: a
 caller states which inputs it needs — the offline preflight the roots, the GPU
 control run the digest file — and an input it does not ask for stays `None`
 instead of being invented. There is no default path, no constant and no

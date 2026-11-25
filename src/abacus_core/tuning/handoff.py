@@ -2,10 +2,13 @@
 
 Why this module exists
 ----------------------
-Arm 1's output has no defined home in this repository: the plan leaves its
-location, retention and owner as ``TBD`` and this build adds no capture or
-persistence for it.  So every reader that needs the handoff takes its location
-as an input, and exactly one function turns those inputs into paths:
+Arm 1's recorded output is in this repository. The freeze file is
+``verification/6a-freeze/freeze.json`` and the expect file is
+``verification/6a-freeze/inputs/expect.json``. The out-of-sample root, holding
+the fits, the panels and ``benchmarks/freeze.json``, is
+``verification/6a-arm1-oos/root``. The source-graph digest file is not stored;
+the offline preflight writes it from that root. Every reader still takes the
+location as an input, and exactly one function turns those inputs into paths:
 
 * :func:`resolve_arm1_handoff` reads ``ABACUS_6A_ARM1_ROOTS`` and
   ``ABACUS_6A_ARM1_DIGEST``, or accepts them as explicit arguments.
@@ -14,9 +17,8 @@ as an input, and exactly one function turns those inputs into paths:
   partial by design: an input the caller does not ask for, and that is not in
   the environment, stays ``None`` instead of being invented.
 * Nothing here invents a location.  There is no default, no constant path and
-  no fallback: an unset *required* value is an error, not a guess.  If the team
-  later settles on a fixed shared location, that becomes a one-line change in
-  this function rather than a search across the package.
+  no fallback: an unset *required* value is an error, not a guess.  The paths
+  above are what a caller passes. They are not filled in by this function.
 * Existence is not checked.  Resolution only answers *where* the handoff is
   claimed to be; the readers that open the files report a missing path in
   their own terms.
