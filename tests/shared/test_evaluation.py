@@ -19,6 +19,7 @@ from abacus_core.evaluation import (
     mae,
     mase_denominator,
     mase_score,
+    mase_training_sample_size,
     n_eff,
     r_squared,
     rank_ic,
@@ -133,6 +134,31 @@ class MaseDenominatorInvariantTests(unittest.TestCase):
         frame.loc[last_train_position, "rw_forecast"] = 100.0
         scale = mase_denominator(frame, fold, 6, forecast_column="rw_forecast")
         self.assertAlmostEqual(scale, 1.0)
+
+    def test_training_sample_size_shares_the_denominator_eligibility_mask(self):
+        """#226: mase_training_sample_size must count exactly the rows
+        mase_denominator averaged over, since both now derive from the same
+        shared helper -- the notebook's own known-answer regression check
+        (e.g. "102 eligible training errors for fold 0 at h=6") depends on this
+        count matching the denominator's own eligible row set, not a second,
+        independently-written mask."""
+        fold = blueprint_folds(6)[0]
+        rng = np.random.default_rng((6, fold.fold_id, 99))
+        frame, train_frame = _training_restricted_frame(fold, 6, rng)
+        count = mase_training_sample_size(frame, fold, 6, forecast_column="rw_forecast")
+        self.assertEqual(count, len(train_frame))
+
+    def test_training_sample_size_raises_on_mismatched_horizon(self):
+        """Shares mase_denominator's own horizon-pooling guard (#226)."""
+        fold = blueprint_folds(6)[0]
+        grid = pd.DatetimeIndex(fold.month_ends)
+        n = len(grid)
+        frame = pd.DataFrame({
+            "origin": grid, "h": ([6] * (n - 1)) + [12], "target_value": 1.0, "rw_forecast": 2.0,
+            "target_known_at": grid,
+        })
+        with self.assertRaisesRegex(ValueError, "pools nothing across horizons"):
+            mase_training_sample_size(frame, fold, 6, forecast_column="rw_forecast")
 
     def test_publication_cutoff_is_inclusive(self):
         """jsogarro review of PR #221: pins target_known_at <= test_start (not
@@ -517,6 +543,33 @@ class ScoreWithSeedDispersionTests(unittest.TestCase):
         predictions = {0: pd.Series([1.0], index=frame.index)}
         with self.assertRaisesRegex(ValueError, "must cover exactly seeds"):
             score_with_seed_dispersion(mae, predictions, frame, expected_seeds=(0, 1))
+
+    def test_stale_forecast_column_raises_rather_than_silently_scoring_it(self):
+        """#226: an unbound metric_fn (plain `mae`, not a lambda bound to
+        forecast_column) would silently read a stale "forecast" column under
+        every seed and the ensemble alike instead of the prediction this
+        function just wrote under forecast_column="yhat". Reported case: with
+        a stale forecast=9.0 column present, this returned 9.0 for everything
+        (dispersion 0.0) instead of the correct 2.0 (dispersion 1.414). This
+        must now raise instead of silently returning the wrong number."""
+        frame = _frame([{"fold_id": 0, "target_value": 0.0, "forecast": 9.0}])
+        predictions = {0: pd.Series([1.0], index=frame.index), 1: pd.Series([3.0], index=frame.index)}
+        with self.assertRaisesRegex(ValueError, "already carries a 'forecast' column"):
+            score_with_seed_dispersion(mae, predictions, frame, forecast_column="yhat", expected_seeds=(0, 1))
+
+    def test_a_non_default_forecast_column_without_a_stale_column_still_works(self):
+        """The guard only refuses the dangerous stale-column combination; a
+        frame with no pre-existing "forecast" column and a metric_fn correctly
+        bound to forecast_column behaves exactly as the default-column case
+        already does."""
+        frame = _frame([{"fold_id": 0, "target_value": 0.0}])
+        predictions = {0: pd.Series([1.0], index=frame.index), 1: pd.Series([3.0], index=frame.index)}
+        result = score_with_seed_dispersion(
+            lambda f: mae(f, forecast_column="yhat"), predictions, frame,
+            forecast_column="yhat", expected_seeds=(0, 1),
+        )
+        self.assertAlmostEqual(result.ensemble_value, 2.0)
+        self.assertAlmostEqual(result.dispersion, float(np.std([1.0, 3.0], ddof=1)))
 
 
 class NEffTests(unittest.TestCase):

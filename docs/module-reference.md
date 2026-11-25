@@ -3742,13 +3742,20 @@ by the composite `(fold_id, h)` pair, never `fold_id` alone, matching
 `benchmarks.harness`'s own `(fold_id, horizon_m)` key.
 
 - `mase_denominator(frame, fold, horizon, *, forecast_column="forecast") ->
-  float`: generalizes the notebook's own `mase_denominator_rw` (Task 5.1.4) --
-  mean absolute matched-horizon-RW training error, restricted to `fold`'s own
-  training origins at or before `last_label_eligible_origin(fold, horizon)`.
-  Raises if `frame` lacks an `h` column, if any row's `h` differs from
-  `horizon`, if no training row is eligible, or if every eligible error is
-  zero or non-finite (a scale of zero or less is not a valid MASE
-  denominator).
+  float`: mean absolute matched-horizon-RW training error, restricted to
+  `fold`'s own training origins at or before
+  `last_label_eligible_origin(fold, horizon)`. Raises if `frame` lacks an `h`
+  column, if any row's `h` differs from `horizon`, if no training row is
+  eligible, or if every eligible error is zero or non-finite (a scale of zero
+  or less is not a valid MASE denominator).
+- `mase_training_sample_size(frame, fold, horizon, *,
+  forecast_column="forecast") -> int`: the count of eligible training rows
+  `mase_denominator` averages over, sharing its one eligibility mask via the
+  private `_matched_rw_training_errors` helper (#226: the notebook's own
+  `mase_denominator_rw`, Task 5.1.4, duplicated `mase_denominator`'s
+  arithmetic a second time; both the notebook's persisted MASE table and its
+  "N eligible training errors" known-answer regression check now call these
+  two functions directly instead).
 - `MaseResult(mean, median, per_fold)`, `mase_score(frame, denominators, *,
   forecast_column="forecast") -> MaseResult`: per-`fold_id` MASE (mean
   absolute `frame` error divided by `denominators[(fold_id, h)]`), never
@@ -3812,7 +3819,14 @@ by the composite `(fold_id, h)` pair, never `fold_id` alone, matching
   seed-completeness requirement applies here. `dispersion` is the sample
   standard deviation (`ddof=1`) of each seed's own `metric_fn` value, `0.0`
   for a single seed when the caller explicitly declares
-  `expected_seeds=(that one seed,)`.
+  `expected_seeds=(that one seed,)`. Raises if `frame` already carries a
+  `"forecast"` column while `forecast_column` names something else (#226):
+  this function writes the ensemble's and each seed's prediction into
+  `forecast_column` and cannot see what column `metric_fn` itself reads, so
+  an unbound metric (plain `mae` rather than
+  `lambda f: mae(f, forecast_column="yhat")`) previously silently scored the
+  stale `"forecast"` column under every seed and the ensemble alike instead
+  of raising.
 - `n_eff(frame, horizon) -> float`: A-14's `n_eff ~= T_oos / h`, reported
   alongside every significance statistic; matches
   `benchmarks.harness.comparison_table`'s own `n_scored / h` convention,
@@ -3823,7 +3837,7 @@ by the composite `(fold_id, h)` pair, never `fold_id` alone, matching
 
 ### Tests
 
-`tests/shared/test_evaluation.py` (52 cases): PR-19.1(a)'s own invariant --
+`tests/shared/test_evaluation.py` (56 cases): PR-19.1(a)'s own invariant --
 the matched-horizon RW scored against itself over its own training window is
 exactly 1.000 (floating-point tolerance) on every one of `blueprint_folds`'
 104 folds at every horizon in `(1, 3, 6, 12)` -- plus `mase_denominator`'s
@@ -3851,7 +3865,11 @@ negative-horizon-raises cases, `rank_ic`'s `NotImplementedError`, and
 `Pr191bMonteCarloToleranceTests` (PR-19.1(b)'s synthetic Monte Carlo
 tolerance band: 600 replications at each of three horizons, scored through
 the full registered pipeline, checked against a closed-form band and shown
-to have power against a known mis-scaling).
+to have power against a known mis-scaling); plus (#226) `mase_training_sample_size`'s
+shared-eligibility-mask and mismatched-horizon-raises cases, and
+`score_with_seed_dispersion`'s stale-`"forecast"`-column-raises case (the
+reported 9.0-vs-2.0 discrepancy) and its non-default-`forecast_column`-without-
+a-stale-column case proving the guard does not block the legitimate usage.
 
 ---
 
