@@ -4019,6 +4019,11 @@ D-024's Granger tables.
   and is still gated. Supplementary CW/DM records never substitute for GW. A
   synthetic report may exercise the rule but carries the "synthetic - not an
   empirical result" qualification.
+- `compare_arm_pair(model_frame, control_frame, *, model_id, control_id,
+  horizon, mase_denominators, required_origins) -> PairReport`: one GW-only
+  contrast between two graph arms (Arm 1 against Arm 4 or Arm 5) on their own
+  paired origins, for PR-8.3's attribution verdict. It has no `DISPATCH` row,
+  so CW and DM+HLN are not run and `gating_verdict` is untouched.
 - `compare_panels(model_panel, benchmark_panel, *, model_mase_reference,
   benchmark_mase_reference, model_manifest, benchmark_manifest, model_id,
   benchmarks, horizon, required_origins, period, case, arm) -> BatteryReport`:
