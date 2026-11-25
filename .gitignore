@@ -259,3 +259,10 @@ data/derived-v5/*
 !/verification/6a-validation-run/
 !/verification/6a-validation-run/**
 /verification/6a-validation-run/**/*.ipynb
+
+# 6a Arm 1 out-of-sample run under the registered freeze (#237): the fits, panels, benchmark
+# test tables and run logs. Per-fit outputs.npz are listed by SHA-256, not tracked.
+!/verification/6a-arm1-oos/
+!/verification/6a-arm1-oos/**
+/verification/6a-arm1-oos/**/*.ipynb
+/verification/6a-arm1-oos/**/*.npz
