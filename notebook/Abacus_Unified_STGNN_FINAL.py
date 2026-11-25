@@ -7376,8 +7376,8 @@ else:
 # 6b.ATTRIBUTION-run: the read-only PR-8.3 attribution of Arm 1 against the Arm 4 and Arm 5 graph controls
 # (#87, plan 3); off unless ABACUS_6B_ATTRIBUTION=1. It reads the three saved test panels -- Arm 1's under
 # ABACUS_6A_ARM1_ROOTS and the controls' under the ABACUS_6A_ROOT control root -- and the rewire report the
-# 6a.PREFLIGHT cell left in the kernel. It fits nothing, needs no GPU, runs no Phase 3 Granger and writes one
-# JSON artifact under the control root.
+# control run wrote there. It fits nothing, needs no GPU, runs no Phase 3 Granger and writes one JSON artifact
+# under the control root.
 import dataclasses
 import json
 import os
@@ -7387,23 +7387,36 @@ import pandas as pd
 
 from abacus_core import attribution
 from abacus_core.model.artefacts import read_panel
+from abacus_core.tuning import controls
 from abacus_core.tuning.handoff import resolve_arm1_handoff
 from abacus_core.tuning.oos import load_authority
 
 if os.environ.get("ABACUS_6B_ATTRIBUTION") != "1":
     print("6b.ATTRIBUTION: skipped; set ABACUS_6B_ATTRIBUTION=1 with ABACUS_6A_ARM1_ROOTS, ABACUS_6A_ROOT, "
-          "ABACUS_6A_FREEZE and ABACUS_6A_EXPECT after the 6a.PREFLIGHT cell has run")
+          "ABACUS_6A_FREEZE and ABACUS_6A_EXPECT after the control run has written rewire_report.json")
 else:
     t6b_attribution_missing = [name for name in ("ABACUS_6A_ROOT", "ABACUS_6A_FREEZE", "ABACUS_6A_EXPECT")
                                if not os.environ.get(name)]
     if t6b_attribution_missing:
         raise RuntimeError(f"STOP-6B-ATTRIBUTION: set {t6b_attribution_missing}")
-    if "t6a_preflight_report" not in globals():
-        raise RuntimeError("STOP-6B-ATTRIBUTION: run the 6a.PREFLIGHT cell first; its rewire report supplies "
-                           "the degenerate keys and changed fractions the sensitivity variants need")
     t6b_handoff = resolve_arm1_handoff(require_roots=True)             # ABACUS_6A_ARM1_ROOTS has no default
     t6b_control_root = Path(os.environ["ABACUS_6A_ROOT"])
     t6b_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+    t6b_rewire_path = t6b_control_root / "rewire_report.json"
+    if not t6b_rewire_path.is_file():
+        raise RuntimeError(f"STOP-6B-ATTRIBUTION: no rewire report at {t6b_rewire_path}")
+    t6b_rewire = json.loads(t6b_rewire_path.read_text(encoding="utf-8"))
+    if not isinstance(t6b_rewire, dict) or t6b_rewire.get("schema") != controls.REWIRE_REPORT_SCHEMA:
+        raise RuntimeError(f"STOP-6B-ATTRIBUTION: {t6b_rewire_path} is not a {controls.REWIRE_REPORT_SCHEMA} report")
+    if t6b_rewire.get("freeze_digest") != t6b_freeze.freeze_digest:
+        raise RuntimeError(f"STOP-6B-ATTRIBUTION: the rewire report records a different freeze")
+    if t6b_rewire.get("period") != "test" or "arm4" not in t6b_rewire.get("arms", ()):
+        raise RuntimeError(f"STOP-6B-ATTRIBUTION: the rewire report is not the test-period Arm 4 report")
+    if list(t6b_rewire.get("node_ids", ())) != list(t312_nodes):
+        raise RuntimeError(f"STOP-6B-ATTRIBUTION: the rewire report records a different node order")
+    t6b_rewire_keys = [entry for entry in t6b_rewire.get("keys", ()) if entry.get("arm") == "arm4"]
+    if not t6b_rewire_keys:
+        raise RuntimeError(f"STOP-6B-ATTRIBUTION: the rewire report holds no Arm 4 keys")
     t6b_arm1_panels = [root / "panels" / attribution.ARM_MODEL_IDS["arm1"]
                        for root in t6b_handoff.roots if (root / "panels" / attribution.ARM_MODEL_IDS["arm1"]).is_dir()]
     if len(t6b_arm1_panels) != 1:
@@ -7428,8 +7441,14 @@ else:
         columns=["fold_id", "h", "origin"],
     )
     t6b_selected_floors = {(item.cell.horizon, item.cell.supervision): item.selected.df_floor for item in t6b_freeze.cells}
-    t6b_degenerate_keys = tuple(key.key for key in t6a_preflight_report.keys if key.degenerate)
-    t6b_changed_fractions = {key.key: key.changed_fraction for key in t6a_preflight_report.keys}
+    t6b_degenerate_keys = tuple(
+        (int(entry["horizon"]), int(entry["fold_id"]), int(entry["floor"]))
+        for entry in t6b_rewire_keys if bool(entry["degenerate"])
+    )
+    t6b_changed_fractions = {
+        (int(entry["horizon"]), int(entry["fold_id"]), int(entry["floor"])): float(entry["changed_fraction"])
+        for entry in t6b_rewire_keys
+    }
     t6b_report = attribution.evaluate_attribution(
         arm1=t6b_panels["arm1"], arm4=t6b_panels["arm4"], arm5=t6b_panels["arm5"],
         mase_reference=t6b_stored["arm1"].mase_reference, required_origins=t6b_required_origins,

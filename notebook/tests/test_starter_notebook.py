@@ -1,4 +1,4 @@
-﻿"""The notebook only reads and previews the materialized feature CSV."""
+"""The notebook only reads and previews the materialized feature CSV."""
 
 import contextlib
 import io
@@ -967,6 +967,14 @@ class JointExecutionCellsTest(unittest.TestCase):
         self.assertEqual(by_arm["arm4"]["source_lag_order"], 1)
         self.assertRegex(by_arm["arm4"]["source_graph_digest"], r"^[0-9a-f]{64}$")
         self.assertTrue(by_arm["arm5"]["empty_graph"])
+        self.assertEqual({write.name for write in seen.panel_writes}, {"stgnn-arm4", "stgnn-arm5"})
+
+    def test_validation_rejects_control_arms(self):
+        with self.assertRaisesRegex(ValueError, "test-only"):
+            run_exe_cell({
+                "ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation",
+                "ABACUS_6A_ARMS": "arm4", "ABACUS_6A_DEVICE": "cpu",
+            })
 
     def test_exe_runs_both_cases_with_aux(self):                       # #77, D-062: the labels are built, so forecast_all runs
         from abacus_core.model.run_specs import enumerate_runs
@@ -1735,6 +1743,12 @@ class ArmControlCellsTest(unittest.TestCase):
             with self.subTest(cell=cell_id):
                 self.assertTrue(cell_source(cell_id).startswith(marker))
 
+    def test_attribution_reads_the_control_rewire_report(self):
+        source = cell_source(ATTRIBUTION_CELL_ID)
+        self.assertIn('"rewire_report.json"', source)
+        self.assertIn("controls.REWIRE_REPORT_SCHEMA", source)
+        self.assertNotIn("t6a_preflight_report", source)
+
     def test_both_cells_are_off_by_default_and_run_nothing(self):
         from unittest import mock
 
@@ -1748,12 +1762,23 @@ class ArmControlCellsTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "ABACUS_6A_ARM1_DIGEST_OUT"):
             run_standalone_cell(PREFLIGHT_CELL_ID, {"ABACUS_6A_PREFLIGHT": "1"})
 
-    def test_the_attribution_cell_needs_the_preflight_report(self):
-        with self.assertRaisesRegex(RuntimeError, "6a.PREFLIGHT"):
-            run_standalone_cell(ATTRIBUTION_CELL_ID, {
-                "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6A_ROOT": "control-root",
-                "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
-            })
+    def test_the_attribution_cell_needs_the_rewire_report(self):
+        from types import SimpleNamespace
+        from unittest import mock
+
+        with mock.patch(
+            "abacus_core.tuning.handoff.resolve_arm1_handoff",
+            return_value=SimpleNamespace(roots=(Path("arm1-root"),)),
+        ), mock.patch(
+            "abacus_core.tuning.oos.load_authority",
+            return_value=(SimpleNamespace(freeze_digest="f" * 64), None),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "no rewire report"):
+                run_standalone_cell(ATTRIBUTION_CELL_ID, {
+                    "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6A_ROOT": "control-root",
+                    "ABACUS_6A_ARM1_ROOTS": "arm1-root",
+                    "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
+                })
 
 
 if __name__ == "__main__":

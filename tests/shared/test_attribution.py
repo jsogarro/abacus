@@ -346,6 +346,16 @@ class AttributionGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "per-cell config_id"):
             attribution.evaluate_attribution(**_build(config_ids=configs))
 
+    def test_a_cell_with_two_config_ids_is_rejected(self) -> None:
+        kwargs = _build()
+        arm1 = kwargs["arm1"]
+        panel = arm1.panel.copy()
+        index = panel.index[(panel["case"] == "cpi_only") & (panel["h"] == 6)][0]
+        panel.loc[index, "config_id"] = "second-config"
+        kwargs["arm1"] = dataclasses.replace(arm1, panel=panel)
+        with self.assertRaisesRegex(ValueError, r"every \(case, h\) cell"):
+            attribution.evaluate_attribution(**kwargs)
+
     def test_mase_reference_digest_must_match_across_panels(self) -> None:
         kwargs = _build()
         arm4 = kwargs["arm4"]
