@@ -5371,62 +5371,17 @@ bridge_frames[12].head()
 
 
 # 5.1.4 Matched-horizon random walk and MASE denominator
-
-def mase_denominator_rw(frame, fold, horizon_m):
-    """Mean RW absolute error on eligible published training labels."""
-    origins = pd.DatetimeIndex(frame["origin"])
-    grid = pd.DatetimeIndex(fold.month_ends)
-    train_origins = grid[list(fold.train_positions)]
-    bound = last_label_eligible_origin(
-        fold, horizon_m
-    )
-
-    target = frame["target_value"].to_numpy(
-        dtype=float
-    )
-    forecast = frame["rw_forecast"].to_numpy(
-        dtype=float
-    )
-
-    # The fold positions and bound already apply the horizon purge.
-    # Do not add target_period_end <= fold.train_end.
-    eligible = (
-        origins.isin(train_origins)
-        & (origins <= bound)
-        & np.isfinite(target)
-        & np.isfinite(forecast)
-        & (
-            pd.to_datetime(frame["target_known_at"])
-            <= fold.test_start
-        ).to_numpy()
-    )
-
-    errors = np.abs(
-        target[eligible] - forecast[eligible]
-    )
-
-    if len(errors) == 0:
-        raise ValueError(
-            f"No eligible RW errors: fold {fold.fold_id}, "
-            f"h={horizon_m}"
-        )
-
-    scale = float(errors.mean())
-
-    if not np.isfinite(scale) or scale <= 0:
-        raise ValueError(
-            f"Invalid MASE scale: fold {fold.fold_id}, "
-            f"h={horizon_m}"
-        )
-
-    return scale, int(eligible.sum())
-
+# #226: the scale is `evaluation.mase_denominator` itself, not a second copy of
+# the same arithmetic -- `mase_training_sample_size` shares its eligibility mask,
+# so the notebook's "102 eligible errors" known-answer check stays meaningful.
+from abacus_core.evaluation import mase_denominator, mase_training_sample_size
 
 rw_frames = {}
 mase_rows = []
 
 for horizon_m in (1, 3, 6, 12):
     frame = cpi_pi_target_frames[horizon_m].copy()
+    frame["h"] = horizon_m   # evaluation.mase_denominator requires an h column (#226)
 
     prediction = published_trailing_forecast(
         cpi_pi_target_frames,
@@ -5465,8 +5420,11 @@ for horizon_m in (1, 3, 6, 12):
     rw_frames[horizon_m] = frame
 
     for fold in t312_folds[horizon_m]:
-        scale, count = mase_denominator_rw(
-            frame, fold, horizon_m
+        scale = mase_denominator(
+            frame, fold, horizon_m, forecast_column="rw_forecast"
+        )
+        count = mase_training_sample_size(
+            frame, fold, horizon_m, forecast_column="rw_forecast"
         )
 
         # Held-out outcomes must not affect the training scale.
@@ -5483,10 +5441,11 @@ for horizon_m in (1, 3, 6, 12):
             held_out, "target_value"
         ] = 1_000_000.0
 
-        changed_scale, changed_count = (
-            mase_denominator_rw(
-                perturbed, fold, horizon_m
-            )
+        changed_scale = mase_denominator(
+            perturbed, fold, horizon_m, forecast_column="rw_forecast"
+        )
+        changed_count = mase_training_sample_size(
+            perturbed, fold, horizon_m, forecast_column="rw_forecast"
         )
 
         assert changed_scale == scale
@@ -7368,6 +7327,117 @@ else:
         print(f"6b.2.1 test: h=6 gate = {t6b21_gate.status}")
     else:
         print("6b.2.1 validation: the h=6 gate is not evaluated on validation rows")
+
+
+# ## Phase 6b - Task 6b.2.5 - Target-date stratified reporting and n_eff
+# 
+# The reporting layer over the 6b.2.1 battery and the 6b.1 metrics (PR-17.1, PR-15.5, PR-16.6). The cell below is off by default; with `ABACUS_6B_STRATIFIED=1` it runs a synthetic smoke call. A stratum report never reaches the h = 6 gate.
+
+# In[ ]:
+
+
+# 6b.2.5-smoke: off by default. With ABACUS_6B_STRATIFIED=1 it runs the stratified reporting layer on
+# deterministic synthetic frames built inline. It reads no file and no forecast panel, fits nothing,
+# writes nothing and draws no random number; every printed line says this is not an empirical result.
+import os
+
+import numpy as np
+import pandas as pd
+
+import abacus_core.reporting.stratified as t6b25_stratified
+from abacus_core import inference as t6b25_inference
+
+t6b25_status = "6b.2.5: skipped; set ABACUS_6B_STRATIFIED=1 to run the synthetic stratified-reporting smoke call"
+if os.environ.get("ABACUS_6B_STRATIFIED") == "1":
+    t6b25_horizons = t6b25_inference.SUPPORTED_HORIZONS
+    t6b25_benchmarks = t6b25_inference.mandatory_benchmarks()
+    t6b25_origins = pd.date_range("2005-01-31", periods=240, freq="ME")
+    t6b25_positions = np.arange(len(t6b25_origins), dtype=np.float64)
+    t6b25_target = 2.0 + np.sin(t6b25_positions / 3.0) + 0.01 * t6b25_positions
+    t6b25_base = pd.DataFrame({
+        "fold_id": np.repeat(np.arange(20), 12),
+        "origin": t6b25_origins,
+        "target_value": t6b25_target,
+    })
+    t6b25_frames, t6b25_required = {}, {}
+    for t6b25_h in t6b25_horizons:
+        t6b25_frame = t6b25_base.assign(h=t6b25_h)
+        t6b25_members = {
+            "stgnn": t6b25_frame.assign(forecast=t6b25_target + 0.4 * np.sin(t6b25_positions / 8.0)),
+        }
+        for t6b25_offset, t6b25_benchmark in enumerate(t6b25_benchmarks):
+            t6b25_members[t6b25_benchmark] = t6b25_frame.assign(
+                forecast=t6b25_target
+                + (0.9 + 0.2 * t6b25_offset) * np.sin(t6b25_positions / 8.0 + 1.1 + 0.2 * t6b25_offset),
+            )
+        t6b25_frames[t6b25_h] = t6b25_members
+        t6b25_required[t6b25_h] = t6b25_frame.loc[:, ["fold_id", "h", "origin"]]
+    t6b25_scope = dict(
+        required_origins_by_horizon=t6b25_required,
+        model_id="stgnn",
+        mase_denominators={
+            (t6b25_fold, t6b25_h): 1.0 + 0.1 * t6b25_fold for t6b25_fold in range(20) for t6b25_h in t6b25_horizons
+        },
+        period="synthetic",
+        case="smoke",
+        arm="arm1",
+    )
+    # PR-17.1: target date first, origin date second, each on the full sample.
+    t6b25_by_target = t6b25_stratified.compare_strata(t6b25_frames, benchmarks=t6b25_benchmarks, **t6b25_scope)
+    t6b25_by_origin = t6b25_stratified.compare_strata(
+        t6b25_frames, benchmarks=t6b25_benchmarks, basis=t6b25_stratified.SECONDARY_BASIS, **t6b25_scope,
+    )
+    # PR-17.1 trimmed arm (target months 2020M3 to 2020M8 removed). With no strata named it covers the whole
+    # sample and the 2020-2025 window (D-102, ruling d). DM+HLN is reported not estimable on the hole in the
+    # calendar, and GW and CW carry the arm (ruling a).
+    t6b25_trimmed = t6b25_stratified.compare_strata(
+        t6b25_frames, benchmarks=t6b25_benchmarks, trimmed=True, **t6b25_scope,
+    )
+    assert {t6b25_report.stratum for t6b25_report in t6b25_trimmed} == {"all", "2020-2025"}
+    t6b25_trimmed_dm = [
+        t6b25_record
+        for t6b25_report in t6b25_trimmed if t6b25_report.stratum == "all"
+        for t6b25_pair in t6b25_report.pairs
+        for t6b25_record in t6b25_pair.statistics if t6b25_record.statistic == "diebold_mariano_hln"
+    ]
+    assert len(t6b25_trimmed_dm) > 0
+    assert all(
+        (t6b25_record.status, t6b25_record.reason) == ("not_estimable", "irregular_hln_sample")
+        for t6b25_record in t6b25_trimmed_dm
+    )
+    print(
+        f"6b.2.5 smoke: {len(t6b25_trimmed_dm)} DM+HLN statistics on the whole-sample trimmed arm, "
+        "each not_estimable (irregular_hln_sample)"
+    )
+    # A stratum report is not a gate input.
+    try:
+        t6b25_inference.gating_verdict(t6b25_by_target[0])
+    except ValueError as t6b25_refusal:
+        print(f"6b.2.5 smoke: the h=6 gate refuses a stratum report ({t6b25_refusal})")
+    else:
+        raise AssertionError("6b.2.5 smoke: gating_verdict accepted a stratum report")
+    t6b25_reports = t6b25_by_target + t6b25_by_origin + t6b25_trimmed
+    assert all(t6b25_report.synthetic for t6b25_report in t6b25_reports)
+    assert all(t6b25_report.scope.endswith(t6b25_report.label) for t6b25_report in t6b25_reports)
+    t6b25_statistics = t6b25_stratified.statistics_table(t6b25_reports)
+    t6b25_metrics = t6b25_stratified.metrics_table(t6b25_reports)
+    t6b25_columns = list(t6b25_statistics.columns)
+    assert t6b25_columns.index("n_eff") == t6b25_columns.index("p_value") + 1
+    t6b25_estimable = t6b25_statistics.loc[t6b25_statistics["status"] == "estimable"]
+    assert len(t6b25_estimable) > 0 and bool(t6b25_estimable["n_eff"].notna().all())
+    for t6b25_table in (t6b25_statistics, t6b25_metrics):
+        t6b25_text = t6b25_stratified.render_table(t6b25_table)
+        assert not bool((t6b25_text == "").any().any()) and not bool(t6b25_text.isna().any().any())
+    print(
+        f"6b.2.5 smoke: {len(t6b25_by_target)} target-date reports, {len(t6b25_by_origin)} origin-date reports, "
+        f"{len(t6b25_trimmed)} trimmed reports"
+    )
+    print(
+        f"6b.2.5 smoke: {len(t6b25_statistics)} statistic rows, {len(t6b25_estimable)} estimable with n_eff, "
+        f"{len(t6b25_statistics) - len(t6b25_estimable)} not estimable with a reason"
+    )
+    t6b25_status = "6b.2.5 smoke: synthetic stratified report; not an empirical result"
+print(t6b25_status)
 
 
 # In[ ]:
