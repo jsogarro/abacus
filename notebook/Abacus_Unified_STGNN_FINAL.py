@@ -5228,6 +5228,18 @@ if "ABACUS_6A_ROOT" in os.environ:
     T6A_ROOT = Path(os.environ["ABACUS_6A_ROOT"])
     T6A_ROOT.mkdir(parents=True, exist_ok=False)
 
+# PR-3.12: the test period is fit and scored only by a full run from a verified freeze, the authority 6a.EXE's
+# test matrix already needs. Without it the benchmark cells fit and score the validation folds only, so a run
+# that builds the bundle or searches validation neither fits the test folds nor prints a test score (Heera, #232).
+from abacus_core.tuning.oos import load_authority
+
+T6A_TEST_PERIOD = False
+if os.environ.get("ABACUS_6A_FULL") == "1" and os.environ.get("ABACUS_6A_PERIOD", "test") == "test":
+    if "ABACUS_6A_FREEZE" not in os.environ or "ABACUS_6A_EXPECT" not in os.environ:
+        raise RuntimeError("the test period needs a verified freeze: set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT")
+    load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])   # raises unless require_frozen accepts it
+    T6A_TEST_PERIOD = True
+
 
 # In[ ]:
 
@@ -5306,8 +5318,8 @@ for t513_h, t513_result in BRIDGE_SELECTIONS.items():
         print(f"    {t513_row.candidate_id}: eligible={t513_row.eligible} reason={t513_row.reason!r} "
               f"n_scored={t513_row.n_scored}/{t513_row.n_required} pooled_mse={t513_row.pooled_mse}")
 
-# OOS rerun: only the frozen winner is fit on the test folds; its validation-fold forecasts are
-# already computed above and are reused rather than refit.
+# OOS rerun: only the frozen winner is fit on the test folds, and only with T6A_TEST_PERIOD (6a-root); its
+# validation-fold forecasts are already computed above and are reused rather than refit.
 bridge_frames = {}
 for t513_h in HORIZONS:
     t513_winner_id = BRIDGE_SELECTIONS[t513_h].selected_candidate_id
@@ -5317,7 +5329,7 @@ for t513_h in HORIZONS:
         candidate_params={"ar_lags": list(t513_winner.ar_lags), "market_lag_count": t513_winner.market_lag_count},
     )
     t513_validation_raw = BRIDGE_CANDIDATE_VALIDATION_RAW[t513_winner_id][t513_h]
-    if T513_TEST_FOLDS[t513_h]:
+    if T6A_TEST_PERIOD and T513_TEST_FOLDS[t513_h]:
         t513_test_raw = bridge_benchmark(
             cpi_pi_target_frames,
             {t513_h: T513_TEST_FOLDS[t513_h]},
@@ -5344,7 +5356,7 @@ bridge_summary = pd.DataFrame([
     for horizon_m, frame in bridge_frames.items()
 ])
 
-print("\nGasoline-oil bridge: tuned specification per horizon (validation + OOS test)")
+print("\nGasoline-oil bridge: tuned specification per horizon (validation, and OOS test with T6A_TEST_PERIOD)")
 print(bridge_summary.to_string(index=False))
 
 print("\nFold 0 training rows:")
@@ -6438,7 +6450,7 @@ print("\nsarima selections (S1-S4, DU-009):")
 for t511_h, t511_result in SARIMA_SELECTIONS.items():
     print(f"  h={t511_h}: winner={t511_result.selected_candidate_id} pooled_mse={t511_result.pooled_mse:.6f}")
 
-# OOS rerun: only the frozen winner per horizon is fit on the test folds.
+# OOS rerun: only the frozen winner per horizon is fit on the test folds, and only with T6A_TEST_PERIOD (6a-root).
 SARIMA_FORECASTS = {}
 SARIMA_FIT_FAILURES = {}
 SARIMA_TEST_FALLBACKS = {}
@@ -6460,7 +6472,7 @@ for t511_h in HORIZONS:
     for t511_key, t511_reason in SARIMA_CANDIDATE_VALIDATION_FIT_FAILURES[t511_winner_id].items():
         if t511_key[1] == t511_h:
             SARIMA_FIT_FAILURES[t511_key] = t511_reason
-    if T511_TEST_FOLDS[t511_h]:
+    if T6A_TEST_PERIOD and T511_TEST_FOLDS[t511_h]:
         t511_test_forecasts, t511_test_failures, t511_test_fallbacks = t511_fit_candidate_on_folds(
             t511_winner, {t511_h: T511_TEST_FOLDS[t511_h]},
         )
@@ -6496,7 +6508,9 @@ for (t511_fold_id, t511_h), t511_forecasts in SARIMA_FORECASTS.items():
     })
 
 SARIMA_SUMMARY = pd.DataFrame(t511_rows)
-assert len(SARIMA_FORECASTS) + len(SARIMA_FIT_FAILURES) == len(FOLD_ASOF) * len(HORIZONS)
+# every fold fit once per horizon: the validation folds, and the test folds only with T6A_TEST_PERIOD
+assert len(SARIMA_FORECASTS) + len(SARIMA_FIT_FAILURES) == sum(
+    len(T511_VALIDATION_FOLDS[t511_h]) + (len(T511_TEST_FOLDS[t511_h]) if T6A_TEST_PERIOD else 0) for t511_h in HORIZONS)
 # A fold's whole test block can predate h months before the data ends (pi_summary's
 # missing_labels above), so a scored fold with zero available labels is expected
 # near the end, not a bug; a fit failure is tracked separately, above.
@@ -6698,7 +6712,7 @@ for t522_h in HORIZONS:
     for t522_key, t522_forecast in XGBOOST_CANDIDATE_VALIDATION_FORECASTS[t522_winner_id].items():
         if t522_key[1] == t522_h:
             XGBOOST_FORECASTS[t522_key] = t522_forecast
-    if T522_TEST_FOLDS[t522_h]:
+    if T6A_TEST_PERIOD and T522_TEST_FOLDS[t522_h]:
         XGBOOST_FORECASTS.update(t522_fit_candidate_on_folds(t522_winner, {t522_h: T522_TEST_FOLDS[t522_h]}))
 
 t522_rows = []
@@ -6716,7 +6730,8 @@ for (t522_fold_id, t522_h), t522_forecasts in XGBOOST_FORECASTS.items():
     })
 
 XGBOOST_SUMMARY = pd.DataFrame(t522_rows)
-assert len(XGBOOST_FORECASTS) == len(FOLD_ASOF) * len(HORIZONS)
+assert len(XGBOOST_FORECASTS) == sum(                              # as SARIMA: test folds only with T6A_TEST_PERIOD
+    len(T522_VALIDATION_FOLDS[t522_h]) + (len(T522_TEST_FOLDS[t522_h]) if T6A_TEST_PERIOD else 0) for t522_h in HORIZONS)
 # Same end-of-sample shortfall as the SARIMA summary above: expected, not a bug.
 print(XGBOOST_SUMMARY.groupby("h")["mae"].describe()[["count", "mean", "min", "max"]].to_string())
 print("xgboost_forecasts", len(XGBOOST_FORECASTS), "folds_with_no_scored_label",
@@ -6782,7 +6797,7 @@ else:
 
 # ## Phase 6a · Task 6a.2.4 — The baseline harness: six mandatory benchmarks on identical folds
 # 
-# A-13 requires six mandatory benchmarks reported at every horizon, on identical folds, vintages and target object: the matched-horizon random walk, Atkeson–Ohanian, seasonal naive, the gasoline–oil bridge regression, SARIMA and full-pool XGBoost. The first four are Tasks 5.1.3–5.1.6's cells above; SARIMA and XGBoost are Tasks 5.1.1 and 5.2.1. `abacus_core.benchmarks.harness` fits nothing — it takes each benchmark's own forecasts, adapted below into one `(fold_id, h, origin, target_value, forecast)` shape, and computes the common scoreable `(fold_id, h, origin)` set every benchmark shares (so one benchmark's gap never silently shrinks only its own average, and a partially-scored fold never lets another model's average run over origins the first model never scored) and the A-14 metric table: MASE against the matched-RW denominator (mean and median across folds), a separate ratio against Atkeson–Ohanian, RMSE, MAE, directional accuracy on inflation acceleration, and n_eff. A-3 and PR-3.14 require the 2000-2009 validation period and the 2010-2025 test period reported separately and never pooled, so the comparison below is run once per period, each restricted to its own common scoreable rows.
+# A-13 requires six mandatory benchmarks reported at every horizon, on identical folds, vintages and target object: the matched-horizon random walk, Atkeson–Ohanian, seasonal naive, the gasoline–oil bridge regression, SARIMA and full-pool XGBoost. The first four are Tasks 5.1.3–5.1.6's cells above; SARIMA and XGBoost are Tasks 5.1.1 and 5.2.1. `abacus_core.benchmarks.harness` fits nothing — it takes each benchmark's own forecasts, adapted below into one `(fold_id, h, origin, target_value, forecast)` shape, and computes the common scoreable `(fold_id, h, origin)` set every benchmark shares (so one benchmark's gap never silently shrinks only its own average, and a partially-scored fold never lets another model's average run over origins the first model never scored) and the A-14 metric table: MASE against the matched-RW denominator (mean and median across folds), a separate ratio against Atkeson–Ohanian, RMSE, MAE, directional accuracy on inflation acceleration, and n_eff. A-3 and PR-3.14 require the 2000-2009 validation period and the 2010-2025 test period reported separately and never pooled, so the comparison below is run once per period, each restricted to its own common scoreable rows. The test period runs only in a full run from a verified freeze (`T6A_TEST_PERIOD`, set in the 6a-root cell), the same authority 6a.EXE's test matrix needs: without it no benchmark is fit on a test fold, and this cell scores validation only and says so.
 
 # In[ ]:
 
@@ -6913,8 +6928,13 @@ def t6a24_run(t6a24_period_frames, t6a24_label):
 
 t6a24_validation_table, t6a24_validation_common, t6a24_validation_missing, t6a24_validation_headline, t6a24_validation_coverage = t6a24_run(
     t6a24_validation_frames, "validation")
-t6a24_test_table, t6a24_test_common, t6a24_test_missing, t6a24_test_headline, t6a24_test_coverage = t6a24_run(
-    t6a24_test_frames, "test")
+# The test comparison runs only with T6A_TEST_PERIOD (6a-root): without it no benchmark has a test forecast.
+t6a24_test_table = t6a24_test_common = t6a24_test_missing = t6a24_test_headline = t6a24_test_coverage = None
+if T6A_TEST_PERIOD:
+    t6a24_test_table, t6a24_test_common, t6a24_test_missing, t6a24_test_headline, t6a24_test_coverage = t6a24_run(
+        t6a24_test_frames, "test")
+else:
+    print("6a.2.4 test: not scored; the test period needs ABACUS_6A_FULL=1 and a verified freeze")
 
 
 # In[ ]:
@@ -6937,20 +6957,24 @@ def t6a24_paired_loss_panel(t6a24_period_frames, t6a24_common_keys):
 
 
 t6a24_validation_paired_loss = t6a24_paired_loss_panel(t6a24_validation_frames, t6a24_validation_common)
-t6a24_test_paired_loss = t6a24_paired_loss_panel(t6a24_test_frames, t6a24_test_common)
+t6a24_test_paired_loss = None
+if T6A_TEST_PERIOD:
+    t6a24_test_paired_loss = t6a24_paired_loss_panel(t6a24_test_frames, t6a24_test_common)
 
 print("6a.2.4 paired-loss panel (validation):", t6a24_validation_paired_loss.shape)
-print("6a.2.4 paired-loss panel (test):      ", t6a24_test_paired_loss.shape)
-t6a24_test_paired_loss.head()
+if T6A_TEST_PERIOD:
+    print("6a.2.4 paired-loss panel (test):      ", t6a24_test_paired_loss.shape)
+t6a24_validation_paired_loss.head()
 
 
 # In[ ]:
 
 
 # 6a.2.4-persist: with ABACUS_6A_ROOT set, write the six benchmarks' validation and test panels, the A-14 tables,
-# the paired-loss panels and the selection trace under the root. The test panel names the benchmark freeze the OOS
-# reruns were verified against: the SHA-256 of benchmarks/freeze.json. Rows are case cpi_only, arm arm1,
-# config_id = model_id. The trace is the only on-disk record of why a benchmark candidate won: eligibility,
+# the paired-loss panels and the selection trace under the root, the test ones only with T6A_TEST_PERIOD. The test
+# panel names the benchmark freeze the OOS reruns were verified against: the SHA-256 of benchmarks/freeze.json.
+# Rows are case cpi_only, arm arm1, config_id = model_id. The trace is the only on-disk record of why a
+# benchmark candidate won: eligibility,
 # coverage and pooled MSE for every candidate, winners and losers alike.
 from abacus_core.benchmarks.tuning import sarima_fallback_frame, selection_trace_frame
 from abacus_core.model.artefacts import read_benchmark_freeze, write_benchmark_panel
@@ -6959,8 +6983,10 @@ if T6A_ROOT is not None:
     t6a24_freeze = read_benchmark_freeze(T6A_ROOT)
     if set(t6a24_freeze.configs) != {(f, h) for f in ("bridge", "sarima", "xgboost") for h in HORIZONS}:
         raise RuntimeError(f"the benchmark freeze holds {sorted(t6a24_freeze.configs)}, not every family at every horizon")
-    for t6a24_period, t6a24_period_frames, t6a24_digest in (
-            ("validation", t6a24_validation_frames, None), ("test", t6a24_test_frames, t6a24_freeze.digest)):
+    t6a24_periods = [("validation", t6a24_validation_frames, None)]
+    if T6A_TEST_PERIOD:
+        t6a24_periods.append(("test", t6a24_test_frames, t6a24_freeze.digest))
+    for t6a24_period, t6a24_period_frames, t6a24_digest in t6a24_periods:
         write_benchmark_panel(t6a24_period_frames, mase_denominators, T6A_ROOT, period=t6a24_period,
                               code_commit=T6A_COMMIT, freeze_digest=t6a24_digest)
     for t6a24_name, t6a24_table in {
@@ -6968,6 +6994,8 @@ if T6A_ROOT is not None:
             "a14-headline-validation": t6a24_validation_headline, "a14-headline-test": t6a24_test_headline,
             "a14-coverage-validation": t6a24_validation_coverage, "a14-coverage-test": t6a24_test_coverage,
             "paired-loss-validation": t6a24_validation_paired_loss, "paired-loss-test": t6a24_test_paired_loss}.items():
+        if t6a24_table is None:                                      # a test table outside T6A_TEST_PERIOD
+            continue
         t6a24_table.to_csv(T6A_ROOT / "benchmarks" / f"{t6a24_name}.csv", index=False)
     selection_trace_frame({
         (t6a24_family, t6a24_h): t6a24_result

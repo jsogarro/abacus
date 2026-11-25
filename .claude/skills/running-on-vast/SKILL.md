@@ -111,7 +111,14 @@ need a different path.
      `ABACUS_RUN_MAX_HOURS`) for the runtime the caps actually leave, so a hung cell
      is stopped (SIGTERM, notebook saved, `timing.json` has `timed_out: true`)
      instead of billing until someone notices.
-9. **Monitor.** `nvidia-smi` for GPU utilization, `tail -f ~/abacus/outputs/<run>/notebook.log`
+9. **Monitor.** For a long or overnight run, launch it with `scripts/vast/watch_run.py` instead of
+   by hand (docs section "Watch a run unattended"). It relaunches after infrastructure failures,
+   runs one test-first autofix for a code failure, copies every attempt back, and halts with the box
+   up when a cap or its spend ceiling is reached. Before you start it, show the user the ceiling it
+   will print (`--extra-usd`, default $50) and get a yes: that figure is the paid-action approval
+   for its relaunches and restart. Tell the user a run that needed an autofix is provisional, never
+   the registered run, until the fix is reviewed, merged and the run repeated. To watch by hand:
+   `nvidia-smi` for GPU utilization, `tail -f ~/abacus/outputs/<run>/notebook.log`
    for the cell in progress (`run.log` beside it has the container output), and
    `status` for spend. The run is finished when `outputs/<run>/timing.json`
    exists; check its exit code is 0. Also read `gpu_util_mean`: near zero means

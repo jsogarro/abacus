@@ -1,0 +1,137 @@
+2026-11-23 12:54:24,813 INFO abacus.notebook executing notebook/Abacus_Unified_STGNN_FINAL.ipynb -> /outputs/bundle-20261123T125416Z/Abacus_Unified_STGNN_FINAL.ipynb
+2026-11-23 12:54:25,471 INFO abacus.notebook cell 1/68 start: from pathlib import Path
+2026-11-23 12:54:25,610 INFO abacus.notebook cell 1/68 ok 0.1 s
+2026-11-23 12:54:25,616 INFO abacus.notebook cell 2/68 start: features_path = PROJECT_ROOT / FEATURES_CSV
+2026-11-23 12:54:25,638 INFO abacus.notebook cell 2/68 ok 0.0 s
+2026-11-23 12:54:25,644 INFO abacus.notebook cell 3/68 start: print(f'CSV: {features_path.name}')
+2026-11-23 12:54:25,648 INFO abacus.notebook cell 3/68 ok 0.0 s
+2026-11-23 12:54:25,654 INFO abacus.notebook cell 4/68 start: master_features_df.head()
+2026-11-23 12:54:25,661 INFO abacus.notebook cell 4/68 ok 0.0 s
+2026-11-23 12:54:25,669 INFO abacus.notebook cell 5/68 start: master_features_df.tail()
+2026-11-23 12:54:25,675 INFO abacus.notebook cell 5/68 ok 0.0 s
+2026-11-23 12:54:25,685 INFO abacus.notebook cell 6/68 start: from statsmodels.tsa.stattools import adfuller, kpss
+2026-11-23 12:54:25,896 INFO abacus.notebook cell 6/68 ok 0.2 s
+2026-11-23 12:54:25,902 INFO abacus.notebook cell 7/68 start: series = (
+2026-11-23 12:54:25,910 INFO abacus.notebook cell 7/68 ok 0.0 s
+2026-11-23 12:54:25,935 INFO abacus.notebook cell 8/68 start: import matplotlib.pyplot as plt
+2026-11-23 12:54:26,280 INFO abacus.notebook cell 8/68 ok 0.3 s
+2026-11-23 12:54:26,287 INFO abacus.notebook cell 9/68 skipped (empty)
+2026-11-23 12:54:26,287 INFO abacus.notebook cell 10/68 start: from statsmodels.tsa.stattools import adfuller, kpss
+2026-11-23 12:54:26,295 INFO abacus.notebook cell 10/68 ok 0.0 s
+2026-11-23 12:54:26,302 INFO abacus.notebook cell 11/68 start: import matplotlib.pyplot as plt
+2026-11-23 12:54:26,383 INFO abacus.notebook cell 11/68 ok 0.1 s
+2026-11-23 12:54:26,390 INFO abacus.notebook cell 12/68 start: target_series = {
+2026-11-23 12:54:26,420 INFO abacus.notebook cell 12/68 ok 0.0 s
+2026-11-23 12:54:26,427 INFO abacus.notebook cell 13/68 start: # 1.1.4a-P1 events-file integrity guard
+2026-11-23 12:54:26,822 INFO abacus.notebook cell 13/68 ok 0.4 s
+2026-11-23 12:54:26,854 INFO abacus.notebook cell 14/68 start: # 1.1.4a-A7 load the frozen core and assert the pinned hash.
+2026-11-23 12:54:26,859 INFO abacus.notebook cell 14/68 ok 0.0 s
+2026-11-23 12:54:26,871 INFO abacus.notebook cell 15/68 start: # 1.3.0-defs monthly aggregation
+2026-11-23 12:54:26,885 INFO abacus.notebook cell 15/68 ok 0.0 s
+2026-11-23 12:54:26,902 INFO abacus.notebook cell 16/68 start: # 1.3.0-2 DU-001 demos, frequency demos, positivity guard, quarterly synthetic
+2026-11-23 12:54:27,694 INFO abacus.notebook cell 16/68 ok 0.8 s
+2026-11-23 12:54:27,702 INFO abacus.notebook cell 17/68 start: # 1.1.4a-B1 arm1_determination
+2026-11-23 12:54:27,707 INFO abacus.notebook cell 17/68 ok 0.0 s
+2026-11-23 12:54:27,733 INFO abacus.notebook cell 18/68 start: # 1.1.4a-B2 recompute Arm 1 flags and assert them against the hash-pinned JSON.
+2026-11-23 12:54:28,395 INFO abacus.notebook cell 18/68 ok 0.7 s
+2026-11-23 12:54:28,403 INFO abacus.notebook cell 19/68 start: from abacus_core.timing import TimingPolicy, build_monthly_folds, RollingUnavailableError
+2026-11-23 12:54:28,423 INFO abacus.notebook cell 19/68 ok 0.0 s
+2026-11-23 12:54:28,430 INFO abacus.notebook cell 20/68 start: expanding_folds_by_horizon = {}
+2026-11-23 12:54:28,458 INFO abacus.notebook cell 20/68 ok 0.0 s
+2026-11-23 12:54:28,465 INFO abacus.notebook cell 21/68 start: import numpy as np
+2026-11-23 12:54:29,123 INFO abacus.notebook cell 21/68 ok 0.7 s
+2026-11-23 12:54:29,132 INFO abacus.notebook cell 22/68 start: from abacus_core.timing import eligible_label_positions
+2026-11-23 12:54:29,151 INFO abacus.notebook cell 22/68 ok 0.0 s
+2026-11-23 12:54:29,173 INFO abacus.notebook cell 23/68 start: from abacus_core.experiment_contracts import (
+2026-11-23 12:54:29,186 INFO abacus.notebook cell 23/68 ok 0.0 s
+2026-11-23 12:54:29,221 INFO abacus.notebook cell 24/68 start: # 3.1.1-1 frozen flags and the Arm 1 applicator
+2026-11-23 12:54:29,225 INFO abacus.notebook cell 24/68 ok 0.0 s
+2026-11-23 12:54:29,268 INFO abacus.notebook cell 25/68 start: # 3.1.1-2 demos, then the 104 as-of dates
+2026-11-23 12:54:53,581 INFO abacus.notebook cell 25/68 ok 24.3 s
+2026-11-23 12:54:53,594 INFO abacus.notebook cell 26/68 start: # 3.1.2-defs rolling folds and Granger HAC-Wald
+2026-11-23 12:54:54,384 INFO abacus.notebook cell 26/68 ok 0.8 s
+2026-11-23 12:54:54,396 INFO abacus.notebook cell 27/68 start: # 3.1.2-exec fold checks, demos, then the real Granger families
+2026-11-23 12:58:59,526 INFO abacus.notebook cell 27/68 ok 245.1 s
+2026-11-23 12:58:59,542 INFO abacus.notebook cell 28/68 start: # 3.1.3-defs BH, BY, raw EdgeSets and the Arm 1 estimator
+2026-11-23 12:58:59,550 INFO abacus.notebook cell 28/68 ok 0.0 s
+2026-11-23 12:58:59,706 INFO abacus.notebook cell 29/68 start: # 3.1.3-exec demos, then BH over every fold and horizon
+2026-11-23 12:59:07,880 INFO abacus.notebook cell 29/68 ok 8.2 s
+2026-11-23 12:59:07,894 INFO abacus.notebook cell 30/68 start: # 3.4.2-defs lead-lag Spearman, fallback, final graph and diagnostics
+2026-11-23 12:59:07,905 INFO abacus.notebook cell 30/68 ok 0.0 s
+2026-11-23 12:59:07,986 INFO abacus.notebook cell 31/68 start: # 3.4.2-exec demos, final graphs, diagnostics table
+2026-11-23 12:59:12,103 INFO abacus.notebook cell 31/68 ok 4.1 s
+2026-11-23 12:59:12,119 INFO abacus.notebook cell 32/68 start: # 3.4.1-defs synthetic validation, edge leakage, digest and edge cache
+2026-11-23 12:59:12,137 INFO abacus.notebook cell 32/68 ok 0.0 s
+2026-11-23 12:59:12,179 INFO abacus.notebook cell 33/68 start: # 3.4.1-exec synthetic acceptance, invariants, leakage, determinism, cache
+2026-11-23 13:08:17,380 INFO abacus.notebook cell 33/68 ok 545.2 s
+2026-11-23 13:08:17,401 INFO abacus.notebook cell 34/68 start: # inv911-defs one origin's publication-lag check, the task body inv911-run fans out
+2026-11-23 13:08:17,404 INFO abacus.notebook cell 34/68 ok 0.0 s
+2026-11-23 13:08:17,474 INFO abacus.notebook cell 35/68 start: # inv911-run publication lags and construction overlap, checked before any model is built
+2026-11-23 13:08:22,807 INFO abacus.notebook cell 35/68 ok 5.3 s
+2026-11-23 13:08:22,833 INFO abacus.notebook cell 36/68 start: # 4.1.3-defs edge_index store keyed by arm x h x fold x N
+2026-11-23 13:08:22,838 INFO abacus.notebook cell 36/68 ok 0.0 s
+2026-11-23 13:08:22,862 INFO abacus.notebook cell 37/68 start: # 4.1.3-run build and check every cached graph
+2026-11-23 13:08:23,184 INFO abacus.notebook cell 37/68 ok 0.3 s
+2026-11-23 13:08:23,210 INFO abacus.notebook cell 38/68 start: # 4.2.3-run real-data dry run: one real fold, h = 6, causal TCN with a pass-through decoder
+2026-11-23 13:08:52,256 INFO abacus.notebook cell 38/68 ok 29.0 s
+2026-11-23 13:08:52,283 INFO abacus.notebook cell 39/68 start: # 4.2.4-run R-GAT stack on fold 0's real h = 6 Granger graph
+2026-11-23 13:09:23,970 INFO abacus.notebook cell 39/68 ok 31.7 s
+2026-11-23 13:09:23,997 INFO abacus.notebook cell 40/68 start: # 4.2.4a-defs AR/skip integration
+2026-11-23 13:09:24,002 INFO abacus.notebook cell 40/68 ok 0.0 s
+2026-11-23 13:09:24,027 INFO abacus.notebook cell 41/68 start: # 4.2.4a-demo synthetic acceptance
+2026-11-23 13:09:24,050 INFO abacus.notebook cell 41/68 ok 0.0 s
+2026-11-23 13:09:24,075 INFO abacus.notebook cell 42/68 start: # 4.2.4a-run real fold AR/skip check
+2026-11-23 13:09:46,430 INFO abacus.notebook cell 42/68 ok 22.4 s
+2026-11-23 13:09:46,459 INFO abacus.notebook cell 43/68 start: # 4.2.5-run: encoder -> R-GAT -> skip concat -> g -> masked loss; Invariant 4 on real data.
+2026-11-23 13:09:46,624 INFO abacus.notebook cell 43/68 ok 0.2 s
+2026-11-23 13:09:46,652 INFO abacus.notebook cell 44/68 start: # 4.2.5a-defs decomposition head integration
+2026-11-23 13:09:46,957 INFO abacus.notebook cell 44/68 ok 0.3 s
+2026-11-23 13:09:46,985 INFO abacus.notebook cell 45/68 start: # 4.2.5a-demo synthetic acceptance
+2026-11-23 13:09:47,025 INFO abacus.notebook cell 45/68 ok 0.0 s
+2026-11-23 13:09:47,109 INFO abacus.notebook cell 46/68 start: # 4.2.5a-run real fold joint head, step-0 OLS check, one backward pass, DU-001 audit
+2026-11-23 13:09:58,514 INFO abacus.notebook cell 46/68 ok 11.4 s
+2026-11-23 13:09:58,543 INFO abacus.notebook cell 47/68 start: # 4.2.5b-run fit membership and EX-09 on every fold and horizon: row counts on every fold,
+2026-11-23 13:10:25,427 INFO abacus.notebook cell 47/68 ok 26.9 s
+2026-11-23 13:10:25,458 INFO abacus.notebook cell 48/68 start: # 5.1.1 Atkeson–Ohanian benchmark
+2026-11-23 13:10:25,812 INFO abacus.notebook cell 48/68 ok 0.4 s
+2026-11-23 13:10:25,841 INFO abacus.notebook cell 49/68 start: # 5.1.2 Seasonal-naive benchmark
+2026-11-23 13:10:25,927 INFO abacus.notebook cell 49/68 ok 0.1 s
+2026-11-23 13:10:26,217 INFO abacus.notebook cell 50/68 start: # 6a-root: with ABACUS_6A_ROOT set, claim the run's output root before the first benchmark freezes and resolve
+2026-11-23 13:10:26,222 INFO abacus.notebook cell 50/68 ok 0.0 s
+2026-11-23 13:10:26,469 INFO abacus.notebook cell 51/68 start: # 5.1.3 Gasoline-oil bridge regression (DU-009: B1-B6 tuning registry via abacus_core.benchmarks.tuning,
+2026-11-23 13:11:17,128 INFO abacus.notebook cell 51/68 ok 50.7 s
+2026-11-23 13:11:17,166 INFO abacus.notebook cell 52/68 start: # 5.1.4 Matched-horizon random walk and MASE denominator
+2026-11-23 13:11:17,944 INFO abacus.notebook cell 52/68 ok 0.8 s
+2026-11-23 13:11:17,981 INFO abacus.notebook cell 53/68 start: # 6a.0.1-run: the run matrix on this notebook's folds and the pre-registered compute ledger (PR-18.1, PR-18.2)
+2026-11-23 13:11:18,000 INFO abacus.notebook cell 53/68 ok 0.0 s
+2026-11-23 13:11:18,053 INFO abacus.notebook cell 54/68 start: # 6a.2-run: fold 0 at h = 6, both cases x five seeds, fitted and seed-ensembled; a plumbing check, not a result.
+2026-11-23 13:11:47,735 INFO abacus.notebook cell 54/68 ok 29.7 s
+2026-11-23 13:11:47,771 INFO abacus.notebook cell 55/68 start: # 6a.2.5-run: fold 0's fits written to a temporary root and read back; encoder output, attention, forecasts, origins and
+2026-11-23 13:11:47,816 INFO abacus.notebook cell 55/68 ok 0.0 s
+2026-11-23 13:11:47,852 INFO abacus.notebook cell 56/68 start: # 6a.PREGATE2-run: the canonical validation-input bundle (D-092); only when ABACUS_6A_BUNDLE names an output path.
+2026-11-23 13:13:06,811 INFO abacus.notebook cell 56/68 ok 79.0 s
+2026-11-23 13:13:06,857 INFO abacus.notebook cell 57/68 start: # 6a.EXE-run: the selected base matrix (#83), in parallel and timed; only with ABACUS_6A_FULL=1.
+2026-11-23 13:13:06,876 INFO abacus.notebook cell 57/68 ok 0.0 s
+2026-11-23 13:13:06,927 INFO abacus.notebook cell 58/68 start: # 5.1.1-run SARIMA benchmark (DU-009: S1-S4 tuning registry); each candidate is fit on the
+2026-11-23 13:39:11,385 INFO abacus.notebook cell 58/68 ok 1564.5 s
+2026-11-23 13:39:11,523 INFO abacus.notebook cell 59/68 start: # 5.2.1-defs one origin-safe history snapshot per month; reused by every fold, horizon and lags_per_node
+2026-11-23 13:40:38,572 INFO abacus.notebook cell 59/68 ok 87.0 s
+2026-11-23 13:40:38,713 INFO abacus.notebook cell 60/68 start: # 5.2.1-run XGBoost benchmark (DU-009: X1-X13 tuning registry); each candidate is fit on the
+2026-11-23 13:45:27,669 INFO abacus.notebook cell 60/68 ok 289.0 s
+2026-11-23 13:45:27,812 INFO abacus.notebook cell 61/68 start: # 5-summary benchmark-panel MAE by horizon, SARIMA vs full-pool XGBoost
+2026-11-23 13:45:27,825 INFO abacus.notebook cell 61/68 ok 0.0 s
+2026-11-23 13:45:28,654 INFO abacus.notebook cell 62/68 start: # 6a.2.4-adapt each benchmark's own forecasts into the harness's (fold_id, h, origin, target_value, forecast) shape
+2026-11-23 13:45:29,225 INFO abacus.notebook cell 62/68 ok 0.6 s
+2026-11-23 13:45:29,364 INFO abacus.notebook cell 63/68 start: # 6a.2.4-run the common-fold cross-benchmark comparison, validation and test reported separately (A-3, PR-3.14)
+2026-11-23 13:45:30,545 INFO abacus.notebook cell 63/68 ok 1.2 s
+2026-11-23 13:45:30,684 INFO abacus.notebook cell 64/68 start: # 6a.2.4-build the paired-loss panel for downstream task 6b.2.1: one row per (fold_id, h, origin),
+2026-11-23 13:45:30,702 INFO abacus.notebook cell 64/68 ok 0.0 s
+2026-11-23 13:45:30,841 INFO abacus.notebook cell 65/68 start: # 6a.2.4-persist: with ABACUS_6A_ROOT set, write the six benchmarks' validation and test panels, the A-14 tables,
+2026-11-23 13:45:30,846 INFO abacus.notebook cell 65/68 ok 0.0 s
+2026-11-23 13:45:30,985 INFO abacus.notebook cell 66/68 start: # 6a.EXE-freeze-inputs (G2-2 ref 43): write the three files `tuning freeze` already reads.
+2026-11-23 13:45:30,992 INFO abacus.notebook cell 66/68 ok 0.0 s
+2026-11-23 13:45:31,161 INFO abacus.notebook cell 67/68 start: # 6b.2.1-smoke: a deterministic synthetic battery over all four horizons. It builds its own inline
+2026-11-23 13:45:32,024 INFO abacus.notebook cell 67/68 ok 0.9 s
+2026-11-23 13:45:32,164 INFO abacus.notebook cell 68/68 start: # 6b.2.1-run: the off-by-default real-data path. With ABACUS_6B_INFERENCE=1 it reads the two verified
+2026-11-23 13:45:32,172 INFO abacus.notebook cell 68/68 ok 0.0 s
+2026-11-23 13:45:33,627 INFO abacus.notebook run finished

@@ -258,3 +258,9 @@ data/derived-v5/*
 # DU-008 CPU-versus-CUDA drift on the real fold, script kept with its outputs.
 !/verification/6a-cpu-cuda-drift/
 !/verification/6a-cpu-cuda-drift/**
+
+# 6a registered validation run (run-validation on the PREGATE2 bundle): the selection,
+# its logs and provenance. The executed notebook stays out: it prints test-period scores.
+!/verification/6a-validation-run/
+!/verification/6a-validation-run/**
+/verification/6a-validation-run/**/*.ipynb

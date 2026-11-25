@@ -1,0 +1,41 @@
+{
+  "abacus_fit_device_usage": "not_tested",
+  "checked_at_utc": "2026-11-23T12:54:06+00:00",
+  "cuda_runtime": {
+    "cuda_available": true,
+    "cuda_version": "12.8",
+    "device_count": 1,
+    "device_name": "NVIDIA GeForce RTX 5090",
+    "failure_code": null,
+    "gpu_compute_capability": "12.0",
+    "operation": "float32_8x8_matrix_multiply",
+    "operation_device": "cuda:0",
+    "operation_status": "passed",
+    "pinned_cuda_version": "12.8",
+    "pinned_torch_version": "2.8.0+cu128",
+    "status": "passed",
+    "torch_version": "2.8.0+cu128"
+  },
+  "failure_codes": [],
+  "host": {
+    "architecture": "x86_64",
+    "devices": [
+      {
+        "compute_capability": "12.0",
+        "driver_version": "580.95.05",
+        "name": "NVIDIA GeForce RTX 5090"
+      }
+    ],
+    "expected_gpu_count": 1,
+    "expected_gpu_token": "RTX_5090",
+    "gpu_visibility_status": "passed",
+    "runtime_architecture_supported": true
+  },
+  "readiness_status": "passed",
+  "runtime_image": "abacus-gpu:504d885a2bbc-886bd720a318",
+  "runtime_image_id": "sha256:c32ea9200178433711e8d4a2fcee8184fdf6983cd9ff603815b10ee5ff1163d5",
+  "runtime_lock_sha256": "886bd720a31876503fe07a098a4bcf4d32b3fca5d9e6d0007dbeddea9d032e0c",
+  "runtime_name": "abacus-gpu-runtime",
+  "schema_version": 1,
+  "source_sha": "504d885a2bbce96a02608a21696d551762ab93d2"
+}

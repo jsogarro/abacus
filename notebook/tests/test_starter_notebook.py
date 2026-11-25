@@ -829,7 +829,7 @@ class JointExecutionCellsTest(unittest.TestCase):
         record = self.retuned_freeze(30)
         matrix = tuple(enumerate_runs(horizons=(6, 12), fold_ids=(0, 1)))
         seen = self.drive({"ABACUS_6A_FULL": "1", **FROZEN}, matrix, freeze=record)[0]
-        self.assertEqual(seen.authority, [("freeze.json", "expect.json"), (record, "expected")])
+        self.assertEqual(seen.authority, [("freeze.json", "expect.json")] * 2 + [(record, "expected")])   # 6a-root, then 6a.EXE
         self.assertEqual({(s.hidden, s.epochs, s.short_lag_count, s.volatility_window, s.df_floor) for s in seen.specs},
                          {(32, 40, 6, 12, 30)})
         self.assertEqual(len(seen.specs), len(matrix))
@@ -1364,7 +1364,7 @@ class ComparisonRunCellTest(unittest.TestCase):
 
     MISSED_FOLD = 5                                       # a validation fold one model never forecast at h = 1
 
-    def run_comparison_cell(self):
+    def run_comparison_cell(self, test_period=True):
         import numpy as np
 
         from abacus_core.benchmarks.harness import (
@@ -1388,7 +1388,7 @@ class ComparisonRunCellTest(unittest.TestCase):
             ]
             frames[model_id] = pd.DataFrame(rows).astype({"fold_id": int, "h": int})
         namespace = {
-            "pd": pd, "np": np, "HORIZONS": (1, 3, 6, 12), "t312_folds": folds,
+            "pd": pd, "np": np, "HORIZONS": (1, 3, 6, 12), "t312_folds": folds, "T6A_TEST_PERIOD": test_period,
             "t312_trim": {h: scoreable_validation_origins(f, h) for h, f in folds.items()},
             "cpi_pi_target_frames": targets, "t6a24_frames": frames,
             "mase_denominators": pd.DataFrame(
@@ -1418,6 +1418,13 @@ class ComparisonRunCellTest(unittest.TestCase):
         coverage = namespace["t6a24_validation_coverage"].set_index(["model_id", "h"])
         self.assertEqual(coverage.loc[("xgboost_full_pool", 1), "missing_folds"], str(self.MISSED_FOLD))
         self.assertEqual(coverage.loc[("matched_rw", 1), "n_missing"], 0)
+
+    def test_without_the_test_authority_only_validation_is_scored(self):
+        namespace = self.run_comparison_cell(test_period=False)
+        self.assertEqual(set(namespace["t6a24_validation_headline"]["h"]), {1, 3, 6, 12})
+        for table in ("table", "common", "missing", "headline", "coverage"):
+            with self.subTest(table=table):
+                self.assertIsNone(namespace[f"t6a24_test_{table}"])
 
 
 ROOT_CELL_ID, PERSIST_CELL_ID = "t6a-root", "t6a24-persist"
@@ -1465,7 +1472,49 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
         self.assertLess(cells.index(ROOT_CELL_ID), cells.index("44052a88"))          # before the first freeze
         self.assertLess(cells.index("t6a24paired01"), cells.index(PERSIST_CELL_ID))
 
-    def persist_namespace(self, root):
+    def test_the_test_period_needs_a_full_run_and_a_verified_freeze(self):
+        from unittest import mock
+
+        from abacus_core.tuning import oos
+
+        def test_period(environment, authority=lambda freeze, expect: calls.append((freeze, expect))):
+            with mock.patch.object(oos, "load_authority", authority):
+                return run_cell(ROOT_CELL_ID, environment, {"PROJECT_ROOT": Path("/p")})["T6A_TEST_PERIOD"]
+
+        calls = []
+        self.assertFalse(test_period({}))                                            # a bundle or validation build
+        self.assertFalse(test_period({**FROZEN}))                                    # a freeze alone is not a full run
+        self.assertFalse(test_period({"ABACUS_6A_FULL": "1", "ABACUS_6A_PERIOD": "validation", **FROZEN}))
+        self.assertEqual(calls, [])
+        self.assertTrue(test_period({"ABACUS_6A_FULL": "1", **FROZEN}))
+        self.assertEqual(calls, [("freeze.json", "expect.json")])
+        for missing in FROZEN:
+            with self.subTest(missing=missing), self.assertRaisesRegex(RuntimeError, "verified freeze"):
+                test_period({"ABACUS_6A_FULL": "1", **{k: v for k, v in FROZEN.items() if k != missing}})
+
+        def refuse(freeze, expect):
+            raise oos.FreezeViolation("stale freeze")
+
+        with self.assertRaisesRegex(oos.FreezeViolation, "stale freeze"):
+            test_period({"ABACUS_6A_FULL": "1", **FROZEN}, refuse)
+
+    def test_every_benchmark_refits_its_test_folds_only_with_the_test_authority(self):
+        import ast
+
+        for cell_id, prefix in (("44052a88", "T513"), ("03d17010", "T511"), ("c4b90ef3", "T522")):
+            with self.subTest(cell=cell_id):
+                tree = ast.parse(cell_source(cell_id))
+                fits = [n for n in ast.walk(tree) if isinstance(n, ast.If)
+                        and f"{prefix}_TEST_FOLDS" in ast.unparse(n.test)]
+                self.assertEqual([ast.unparse(n.test) for n in fits],
+                                 [f"T6A_TEST_PERIOD and {prefix}_TEST_FOLDS[{prefix.lower()}_h]"])
+                gated = fits + [n for n in ast.walk(tree) if isinstance(n, ast.IfExp)
+                                and ast.unparse(n.test) == "T6A_TEST_PERIOD"]     # the fold count the cell asserts
+                outside = [n for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id == f"{prefix}_TEST_FOLDS"
+                           and isinstance(n.ctx, ast.Load) and not any(n in ast.walk(g) for g in gated)]
+                self.assertEqual(outside, [])                                      # no test fold is read anywhere else
+
+    def persist_namespace(self, root, test_period=True):
         from abacus_core.benchmarks.tuning import FrozenConfig
         from abacus_core.model.artefacts import write_benchmark_freeze
 
@@ -1485,7 +1534,7 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
                        CandidateTraceRow("C-LOSER", True, "", 2, 2, 0.9)),
             )}
 
-        return {"pd": pd, "T6A_ROOT": root, "T6A_COMMIT": "c" * 40, "HORIZONS": (6,),
+        return {"pd": pd, "T6A_ROOT": root, "T6A_COMMIT": "c" * 40, "HORIZONS": (6,), "T6A_TEST_PERIOD": test_period,
                 "BRIDGE_SELECTIONS": selections("bridge", "C1"),
                 "SARIMA_SELECTIONS": selections("sarima", "C1"),
                 "XGBOOST_SELECTIONS": selections("xgboost", "C1"),
@@ -1523,6 +1572,19 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
             self.assertEqual(int(trace["selected"].sum()), 3)       # one per family at h = 6
             self.assertIn("C-LOSER", set(trace["candidate_id"]))    # the loser is recorded
             self.assertEqual(pd.read_csv(root / "benchmarks" / "a14-test.csv")["model_id"].nunique(), 6)
+
+    def test_without_the_test_authority_a_root_holds_validation_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            namespace = self.persist_namespace(root, test_period=False)
+            namespace.update({f"t6a24_test_{name}": None
+                              for name in ("table", "headline", "coverage", "paired_loss")})
+            run_cell(PERSIST_CELL_ID, {}, namespace)
+            self.assertEqual({p.name for p in (root / "panels").iterdir()}, {"benchmarks-validation"})
+            self.assertEqual({p.name for p in (root / "benchmarks").iterdir()},
+                             {"freeze.json", "a14-validation.csv", "a14-headline-validation.csv",
+                              "a14-coverage-validation.csv", "paired-loss-validation.csv",
+                              "selection-trace.csv", "sarima-fallbacks.csv"})
 
     def test_the_fallback_rows_come_from_sarima_fallback_frame(self):
         from unittest import mock
