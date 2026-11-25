@@ -12,7 +12,7 @@ import dataclasses
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Final
+from typing import Final, get_args
 from unittest import mock
 
 import numpy as np
@@ -446,12 +446,22 @@ class GateRefusalTests(unittest.TestCase):
 
 
 class RulingSwitchTests(unittest.TestCase):
-    def test_every_ruling_defaults_to_unresolved(self) -> None:
+    def test_every_ruling_defaults_to_the_value_ruled_on_2026_11_24(self) -> None:
         rulings = stratified.Rulings()
         self.assertEqual(
             (rulings.trimmed_dm_hln, rulings.validation_strata, rulings.stratum_refusal_owner),
-            ("unresolved", "unresolved", "unresolved"),
+            ("not_estimable", "report_separately", "reporting_layer"),
         )
+
+    def test_every_field_can_still_be_set_to_any_of_its_options(self) -> None:
+        for name, alias in (
+            ("trimmed_dm_hln", stratified.TrimmedDmHln),
+            ("validation_strata", stratified.ValidationStrata),
+            ("stratum_refusal_owner", stratified.StratumRefusalOwner),
+        ):
+            for option in get_args(alias):
+                with self.subTest(field=name, option=option):
+                    self.assertEqual(getattr(stratified.Rulings(**{name: option}), name), option)
 
     def test_an_unknown_option_is_refused(self) -> None:
         with self.assertRaises(ValueError) as caught:
@@ -461,28 +471,30 @@ class RulingSwitchTests(unittest.TestCase):
             str(caught.exception),
         )
 
-    def test_trimmed_arm_with_dm_hln_fails_loud_until_ruled(self) -> None:
+    def test_trimmed_arm_with_dm_hln_stops_when_set_to_unresolved(self) -> None:
         with self.assertRaises(stratified.RulingPending) as caught:
-            _run(benchmarks=("xgboost",), trimmed=True)
+            _run(
+                benchmarks=("xgboost",), trimmed=True,
+                rulings=stratified.Rulings(trimmed_dm_hln="unresolved"),
+            )
         message = str(caught.exception)
         self.assertIn("trimmed_dm_hln", message)
         self.assertIn("'not_estimable'", message)
         self.assertIn("'contiguous_segments'", message)
 
-    def test_trimmed_arm_without_dm_hln_needs_no_ruling(self) -> None:
-        reports = _run(benchmarks=_GW_ONLY, trimmed=True)
+    def test_trimmed_arm_without_dm_hln_does_not_read_the_switch(self) -> None:
+        reports = _run(
+            benchmarks=_GW_ONLY, trimmed=True, rulings=stratified.Rulings(trimmed_dm_hln="unresolved"),
+        )
         self.assertEqual({report.trimmed for report in reports}, {True})
 
-    def test_full_arm_with_dm_hln_needs_no_ruling(self) -> None:
-        reports = _run(benchmarks=("xgboost",))
+    def test_full_arm_with_dm_hln_does_not_read_the_switch(self) -> None:
+        reports = _run(benchmarks=("xgboost",), rulings=stratified.Rulings(trimmed_dm_hln="unresolved"))
         names = {record.statistic for record in reports[0].pairs[0].statistics}
         self.assertIn("diebold_mariano_hln", names)
 
-    def test_not_estimable_option_reports_the_irregular_sample(self) -> None:
-        reports = _run(
-            benchmarks=("xgboost",), trimmed=True,
-            rulings=stratified.Rulings(trimmed_dm_hln="not_estimable"),
-        )
+    def test_the_default_trimmed_arm_reports_dm_hln_as_the_irregular_sample(self) -> None:
+        reports = _run(benchmarks=("xgboost",), trimmed=True, strata=stratified.TARGET_STRATA)
         by_stratum = {report.stratum: report for report in reports}
         cut = {r.statistic: r for r in by_stratum["2020-2025"].pairs[0].statistics}
         self.assertEqual(cut["diebold_mariano_hln"].status, "not_estimable")
@@ -502,18 +514,16 @@ class RulingSwitchTests(unittest.TestCase):
             )
         self.assertIn("trimmed_dm_hln='contiguous_segments' is not built", str(caught.exception))
 
-    def test_validation_period_fails_loud_until_ruled(self) -> None:
+    def test_validation_period_stops_when_set_to_unresolved(self) -> None:
         with self.assertRaises(stratified.RulingPending) as caught:
-            _run(period="validation")
+            _run(period="validation", rulings=stratified.Rulings(validation_strata="unresolved"))
         message = str(caught.exception)
         self.assertIn("validation_strata", message)
         self.assertIn("'report_separately'", message)
         self.assertIn("'drop'", message)
 
-    def test_report_separately_keeps_the_validation_label(self) -> None:
-        reports = _run(
-            period="validation", rulings=stratified.Rulings(validation_strata="report_separately"),
-        )
+    def test_the_default_reports_validation_strata_under_the_validation_label(self) -> None:
+        reports = _run(period="validation")
         self.assertEqual({report.period for report in reports}, {"validation"})
         self.assertTrue(all(report.scope.startswith("validation/") for report in reports))
 
@@ -522,29 +532,115 @@ class RulingSwitchTests(unittest.TestCase):
             _run(period="validation", rulings=stratified.Rulings(validation_strata="drop"))
         self.assertIn("validation_strata='drop': validation-period strata are not reported", str(caught.exception))
 
-    def test_test_period_needs_no_validation_ruling(self) -> None:
-        reports = _run(period="test")
+    def test_test_period_does_not_read_the_validation_switch(self) -> None:
+        reports = _run(period="test", rulings=stratified.Rulings(validation_strata="unresolved"))
         self.assertEqual({report.period for report in reports}, {"test"})
         self.assertEqual({report.synthetic for report in reports}, {False})
 
-    def test_converting_to_a_battery_report_fails_loud_until_ruled(self) -> None:
+    def test_converting_to_a_battery_report_is_refused_under_every_option(self) -> None:
         report = _run()[0]
-        with self.assertRaises(stratified.RulingPending) as caught:
+        with self.assertRaises(ValueError) as refused:
             stratified.as_battery_report(report)
+        self.assertIn("a stratum report is never converted to a BatteryReport", str(refused.exception))
+        with self.assertRaises(stratified.RulingPending) as caught:
+            stratified.as_battery_report(
+                report, rulings=stratified.Rulings(stratum_refusal_owner="unresolved"),
+            )
         message = str(caught.exception)
         self.assertIn("stratum_refusal_owner", message)
         self.assertIn("'reporting_layer'", message)
         self.assertIn("'gate'", message)
-        with self.assertRaises(ValueError) as refused:
-            stratified.as_battery_report(
-                report, rulings=stratified.Rulings(stratum_refusal_owner="reporting_layer"),
-            )
-        self.assertIn("a stratum report is never converted to a BatteryReport", str(refused.exception))
         with self.assertRaises(NotImplementedError) as unbuilt:
             stratified.as_battery_report(
                 report, rulings=stratified.Rulings(stratum_refusal_owner="gate"),
             )
         self.assertIn("stratum_refusal_owner='gate' is not built", str(unbuilt.exception))
+
+
+class TrimmedArmDefaultTests(unittest.TestCase):
+    """Ruling (d): the trim applies to the whole sample, and 2020-25 is also shown trimmed."""
+
+    def test_trimmed_arm_strata_are_the_whole_sample_and_2020_2025(self) -> None:
+        self.assertEqual(
+            stratified.TRIMMED_ARM_STRATA, (stratified.ALL_MONTHS, stratified.TARGET_STRATA[2]),
+        )
+        self.assertEqual(stratified.TARGET_STRATA[2].name, "2020-2025")
+
+    def test_a_trimmed_call_defaults_to_the_trimmed_arm_strata(self) -> None:
+        reports = _run(trimmed=True)
+        self.assertEqual([report.stratum for report in reports], ["all", "2020-2025"])
+        self.assertEqual({report.trimmed for report in reports}, {True})
+        whole = reports[0].pairs[0]
+        self.assertEqual(whole.required_origins, _ORIGIN_COUNT - 6)
+        self.assertEqual(whole.calendar_gap_count, 6)
+
+    def test_a_full_call_defaults_to_the_registered_windows(self) -> None:
+        reports = _run()
+        self.assertEqual(
+            [report.stratum for report in reports], [stratum.name for stratum in stratified.TARGET_STRATA],
+        )
+        self.assertEqual({report.trimmed for report in reports}, {False})
+
+    def test_the_two_earlier_windows_are_identical_trimmed_and_full(self) -> None:
+        early = stratified.TARGET_STRATA[:2]
+        full = _run(strata=early)
+        trimmed = _run(strata=early, trimmed=True)
+        self.assertEqual([report.pairs for report in trimmed], [report.pairs for report in full])
+        self.assertEqual([report.metrics for report in trimmed], [report.metrics for report in full])
+        late = stratified.TARGET_STRATA[2:]
+        self.assertNotEqual(_run(strata=late, trimmed=True)[0].pairs, _run(strata=late)[0].pairs)
+
+    def test_the_caller_can_still_trim_any_stratum(self) -> None:
+        reports = _run(strata=stratified.TARGET_STRATA, trimmed=True)
+        self.assertEqual(
+            [report.stratum for report in reports], [stratum.name for stratum in stratified.TARGET_STRATA],
+        )
+
+
+class ValidationNoteTests(unittest.TestCase):
+    """Ruling (b): a validation table says what its forecasts are."""
+
+    def test_the_note_says_tuning_and_the_reduced_validation_matrix(self) -> None:
+        self.assertIn("used in tuning", stratified.VALIDATION_NOTE)
+        self.assertIn("exist only for the reduced validation matrix", stratified.VALIDATION_NOTE)
+        self.assertTrue(stratified.VALIDATION_NOTE.isascii())
+
+    def test_every_row_of_a_validation_table_carries_the_note(self) -> None:
+        reports = _run(period="validation")
+        for build in (stratified.statistics_table, stratified.metrics_table):
+            with self.subTest(table=build.__name__):
+                table = build(reports)
+                self.assertEqual(table.columns[-1], "period_note")
+                self.assertEqual(set(table["period"]), {"validation"})
+                self.assertEqual(set(table["period_note"]), {stratified.VALIDATION_NOTE})
+                rendered = stratified.render_table(table)
+                self.assertEqual(set(rendered["period_note"]), {stratified.VALIDATION_NOTE})
+
+    def test_the_note_survives_the_written_file(self) -> None:
+        table = stratified.statistics_table(_run(period="validation"))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "validation.csv"
+            stratified.write_table(table, path)
+            back = pd.read_csv(path, dtype=str, keep_default_na=False)
+        self.assertEqual(set(back["period_note"]), {stratified.VALIDATION_NOTE})
+
+    def test_a_test_or_synthetic_table_carries_no_validation_note(self) -> None:
+        for period in ("test", "synthetic"):
+            for build in (stratified.statistics_table, stratified.metrics_table):
+                with self.subTest(period=period, table=build.__name__):
+                    table = build(_run(period=period))
+                    self.assertEqual(set(table["period_note"]), {"not_applicable"})
+
+    def test_a_table_refuses_reports_from_two_periods(self) -> None:
+        mixed = _run(period="validation") + _run(period="test")
+        for build in (stratified.statistics_table, stratified.metrics_table):
+            with self.subTest(table=build.__name__):
+                with self.assertRaises(ValueError) as caught:
+                    build(mixed)
+                self.assertIn(
+                    "reports mix the periods ['test', 'validation']; a table holds one period",
+                    str(caught.exception),
+                )
 
 
 class TableTests(unittest.TestCase):
@@ -553,7 +649,6 @@ class TableTests(unittest.TestCase):
         return _run(
             horizons=(6, 12), benchmarks=("xgboost", "sarima"), trimmed=True,
             strata=stratified.TARGET_STRATA + (early,),
-            rulings=stratified.Rulings(trimmed_dm_hln="not_estimable"),
         )
 
     def test_one_row_per_statistic_with_n_eff_beside_it(self) -> None:

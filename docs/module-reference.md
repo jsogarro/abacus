@@ -4130,7 +4130,7 @@ their own. A subpackage for the same reason `abacus_core.model` is one (D-036):
 `materialize._source_digest` hashes the top-level `abacus_core/*.py` files
 only, so nothing here can stale the `data/derived-v5` manifests. The
 `tuning.bundle` code digest covers every file under `abacus_core` and does
-move when a file here changes (D-101).
+move when a file here changes (D-102).
 
 ### reporting/stratified.py (Task 6b.2.5)
 
@@ -4143,11 +4143,15 @@ target month is the origin month plus `h` months. Inside a stratum the
 median-of-folds MASE weights a fold cut by the window edge like a whole fold,
 so a stratum's MASE is descriptive.
 
-Four questions wait on a ruling from the methodology owner (D-101). Three are
-fields of `Rulings`, each defaulting to `"unresolved"`; a code path that
-depends on an unresolved field raises `RulingPending`, and every other path
-runs. The fourth, which sample the trim applies to, is left to the caller:
-`trimmed=True` composes with any stratum, `ALL_MONTHS` included.
+The methodology owner ruled on four questions on 2026-11-24 (D-102). Three are
+fields of `Rulings`, each defaulting to the ruled value: DM+HLN on the trimmed
+arm is reported `not_estimable`, validation-period strata are reported
+separately, and this layer owns the refusal of a stratum at the gate. A caller
+can pass another option; `"unresolved"` raises `RulingPending` on the path that
+depends on the field. The fourth ruling sets the trimmed arm's sample: the
+whole sample, with the 2020-2025 stratum also shown trimmed, which is what a
+trimmed call reports when no strata are named. A validation-period table
+carries `VALIDATION_NOTE` on every row, and a table holds one period.
 
 ### Public API
 
@@ -4161,16 +4165,21 @@ runs. The fourth, which sample the trim applies to, is left to the caller:
   `2020-2025`.
 - `ALL_MONTHS`: the open window, so the trimmed arm can be reported on the
   whole sample.
+- `TRIMMED_ARM_STRATA`: `ALL_MONTHS` and the `2020-2025` window, the strata of
+  the trimmed arm. The other two windows hold none of the trim months.
 - `TRIM_FIRST_MONTH`, `TRIM_LAST_MONTH`: 2020-03 and 2020-08, the PR-17.1 trim,
   inclusive.
 - `PRIMARY_BASIS = "target"`, `SECONDARY_BASIS = "origin"`: PR-17.1's order.
 - `NOT_ESTIMABLE`, `NOT_APPLICABLE`, `NOT_AVAILABLE`: the three literals
   `render_table` writes where a value is absent.
-- `Rulings(trimmed_dm_hln="unresolved", validation_strata="unresolved",
-  stratum_refusal_owner="unresolved")`: the three switches. An unknown option
-  raises `ValueError`.
-- `RulingPending(RuntimeError)`: raised when a code path depends on an
-  unresolved switch. The message names the field and its two options.
+- `VALIDATION_NOTE`: the `period_note` of every validation-period table row. It
+  says the forecasts were used in tuning and exist only for the reduced
+  validation matrix (PR-18.5).
+- `Rulings(trimmed_dm_hln="not_estimable", validation_strata="report_separately",
+  stratum_refusal_owner="reporting_layer")`: the three switches, defaulting to
+  the rulings. An unknown option raises `ValueError`.
+- `RulingPending(RuntimeError)`: raised when a code path depends on a switch
+  set to `"unresolved"`. The message names the field and its two options.
 - `PairMetrics`: the `evaluation` metrics for one pair on that pair's paired
   rows: `n_obs`, `n_eff`, RMSE and MAE for both sides, the MAE ratio, and
   directional accuracy when `prior_actuals` was supplied. A metric with no
@@ -4188,22 +4197,26 @@ runs. The fourth, which sample the trim applies to, is left to the caller:
   rows inside the window on the chosen basis. `trimmed` drops rows by target
   month on either basis.
 - `compare_strata(frames_by_horizon, *, required_origins_by_horizon, model_id,
-  benchmarks, mase_denominators, period, case, arm, strata=TARGET_STRATA,
+  benchmarks, mase_denominators, period, case, arm, strata=None,
   basis=PRIMARY_BASIS, trimmed=False, prior_actuals=None, rulings=Rulings())
   -> tuple[StratumReport, ...]`: for each horizon and stratum, cuts every
   frame and the required-origin design to the stratum and calls
-  `inference.compare` once. One call covers one period. Raises `RulingPending`
-  for a validation-period call or a trimmed call with a DM+HLN benchmark while
-  the matching switch is unresolved.
+  `inference.compare` once. One call covers one period. `strata=None` means
+  `TARGET_STRATA` on the full sample and `TRIMMED_ARM_STRATA` on the trimmed
+  arm. Raises `RulingPending` for a validation-period call or a trimmed call
+  with a DM+HLN benchmark when the matching switch is set to `"unresolved"`.
 - `as_battery_report(report, *, rulings=Rulings()) -> BatteryReport`: the one
   place a stratum report could become a gate input. It raises under every
-  setting today: `RulingPending` when unresolved, `ValueError` under
-  `"reporting_layer"`, `NotImplementedError` under `"gate"`.
+  setting: `ValueError` under `"reporting_layer"` (the default),
+  `RulingPending` under `"unresolved"`, `NotImplementedError` under `"gate"`.
 - `statistics_table(reports) -> pd.DataFrame`: one row per significance
   statistic, `n_eff` in the column after `p_value`, and an `inference` column
-  reading `descriptive` at h = 12.
+  reading `descriptive` at h = 12. The last column, `period_note`, is
+  `VALIDATION_NOTE` on a validation-period table and `not_applicable`
+  otherwise. Reports from two periods raise `ValueError`.
 - `metrics_table(reports) -> pd.DataFrame`: one row per pair with the
-  pair-bound MASE from `compare` and the `PairMetrics` fields.
+  pair-bound MASE from `compare` and the `PairMetrics` fields, with the same
+  `period_note` column and one-period rule.
 - `render_table(table) -> pd.DataFrame`: the table as text with no blank cell.
   `None`, NaN and empty text become the matching literal; an infinite number
   raises.
@@ -4222,7 +4235,10 @@ runs. The fourth, which sample the trim applies to, is left to the caller:
   statistic without `n_eff` and a not-estimable one without a reason. Inside a
   stratum `n_eff` is that pair's paired rows in the stratum divided by `h`.
 - **The trim is by target month** on both bases (PR-17.1).
-- **Periods are never pooled.** `compare_strata` takes one `period` per call.
+- **Periods are never pooled.** `compare_strata` takes one `period` per call,
+  and a table refuses reports from two periods (PR-14.3).
+- **A validation table says what it is.** Every row of one carries
+  `VALIDATION_NOTE` (D-102, ruling b).
 
 ### Tests
 

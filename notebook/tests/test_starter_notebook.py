@@ -49,7 +49,7 @@ READ_ONLY_CORE = (
     # (evaluation, and lazily tuning.benchmarks for the canonical benchmark ids)
     # are relative imports inside abacus_core, which this guard already bypasses.
     "abacus_core.inference",
-    # Task 6b.2.5's reporting layer over inference and evaluation (D-101): it
+    # Task 6b.2.5's reporting layer over inference and evaluation (D-102): it
     # filters frames it is handed and labels the result. Reads no file.
     "abacus_core.reporting.stratified",
     "abacus_core.tuning.oos",

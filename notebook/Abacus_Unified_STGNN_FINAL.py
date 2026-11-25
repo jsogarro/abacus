@@ -7308,28 +7308,28 @@ if os.environ.get("ABACUS_6B_STRATIFIED") == "1":
     t6b25_by_origin = t6b25_stratified.compare_strata(
         t6b25_frames, benchmarks=t6b25_benchmarks, basis=t6b25_stratified.SECONDARY_BASIS, **t6b25_scope,
     )
-    # PR-17.1 trimmed arm (target months 2020M3 to 2020M8 removed). Benchmarks without DM+HLN need no ruling.
-    t6b25_no_dm = tuple(
-        t6b25_benchmark for t6b25_benchmark in t6b25_benchmarks
-        if "diebold_mariano_hln" not in t6b25_inference.DISPATCH.get(t6b25_benchmark, ())
-    )
+    # PR-17.1 trimmed arm (target months 2020M3 to 2020M8 removed). With no strata named it covers the whole
+    # sample and the 2020-2025 window (D-102, ruling d). DM+HLN is reported not estimable on the hole in the
+    # calendar, and GW and CW carry the arm (ruling a).
     t6b25_trimmed = t6b25_stratified.compare_strata(
-        {
-            t6b25_h: {t6b25_name: t6b25_frames[t6b25_h][t6b25_name] for t6b25_name in ("stgnn",) + t6b25_no_dm}
-            for t6b25_h in t6b25_horizons
-        },
-        benchmarks=t6b25_no_dm,
-        strata=(t6b25_stratified.ALL_MONTHS,) + t6b25_stratified.TARGET_STRATA,
-        trimmed=True,
-        **t6b25_scope,
+        t6b25_frames, benchmarks=t6b25_benchmarks, trimmed=True, **t6b25_scope,
     )
-    # The trimmed arm of a DM+HLN benchmark waits on a ruling and must stop here until one is made.
-    try:
-        t6b25_stratified.compare_strata(t6b25_frames, benchmarks=t6b25_benchmarks, trimmed=True, **t6b25_scope)
-    except t6b25_stratified.RulingPending as t6b25_pending:
-        print(f"6b.2.5 smoke: {t6b25_pending}")
-    else:
-        raise AssertionError("6b.2.5 smoke: the trimmed DM+HLN arm ran with no ruling recorded")
+    assert {t6b25_report.stratum for t6b25_report in t6b25_trimmed} == {"all", "2020-2025"}
+    t6b25_trimmed_dm = [
+        t6b25_record
+        for t6b25_report in t6b25_trimmed if t6b25_report.stratum == "all"
+        for t6b25_pair in t6b25_report.pairs
+        for t6b25_record in t6b25_pair.statistics if t6b25_record.statistic == "diebold_mariano_hln"
+    ]
+    assert len(t6b25_trimmed_dm) > 0
+    assert all(
+        (t6b25_record.status, t6b25_record.reason) == ("not_estimable", "irregular_hln_sample")
+        for t6b25_record in t6b25_trimmed_dm
+    )
+    print(
+        f"6b.2.5 smoke: {len(t6b25_trimmed_dm)} DM+HLN statistics on the whole-sample trimmed arm, "
+        "each not_estimable (irregular_hln_sample)"
+    )
     # A stratum report is not a gate input.
     try:
         t6b25_inference.gating_verdict(t6b25_by_target[0])

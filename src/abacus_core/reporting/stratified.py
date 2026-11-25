@@ -25,34 +25,39 @@ A STRATUM REPORT IS NOT A GATE INPUT
     ``inference.gating_verdict`` refuses it. The PR-1.5 gate reads the full
     h = 6 sample only.
 
-FOUR OPEN RULINGS
-    Four questions are waiting on a ruling (D-101). Three are fields of
-    ``Rulings`` that default to ``"unresolved"``, and the code path that depends
-    on one raises ``RulingPending`` until a value is chosen. Paths that do not
-    depend on a ruling run without one. The fourth is which sample the trim
-    applies to, the whole sample or the 2020-25 stratum only: the caller
-    chooses, because ``trimmed=True`` composes with any stratum, ``ALL_MONTHS``
-    included.
+THE FOUR RULINGS
+    The methodology owner ruled on four questions on 2026-11-24 (D-102). Three
+    are fields of ``Rulings``, and each field defaults to the ruled value. A
+    caller can still pass another option: ``"unresolved"`` raises
+    ``RulingPending`` on the code path that depends on the field, and the
+    option that was not chosen behaves as described below.
+
+    The fourth ruling is the sample the trim applies to: the whole sample, with
+    the 2020-25 stratum also shown trimmed. A trimmed call therefore defaults to
+    ``TRIMMED_ARM_STRATA``. The 2000-07 and 2008-19 windows hold none of the six
+    months, so they need no trimmed table. ``trimmed=True`` still composes with
+    any stratum the caller names.
 
     ``trimmed_dm_hln`` (PR-17.1 against PR-16.3). Removing six target months
     leaves a hole in the calendar, and ``inference`` reports DM+HLN as
     ``not_estimable`` (``irregular_hln_sample``) on a sample with a hole.
-        ``"not_estimable"``: report that refusal as it stands; GW and CW carry
-        the trimmed arm. Built: it is what ``inference.compare`` already does.
+        ``"not_estimable"`` (ruled): report that refusal as it stands; GW and CW
+        carry the trimmed arm. It is what ``inference.compare`` already does.
         ``"contiguous_segments"``: run DM+HLN separately on the months before
-        and after the hole. Not built.
+        and after the hole. Not built: it needs a pre-registration amendment.
     ``validation_strata``. A scored forecast whose target is on or before
     2009-12 comes from a validation origin (PR-3.9, PR-3.14), and validation
     rows are never pooled with test rows. Each call here takes one period, so
     nothing is pooled under either option, and a test-period call reports the
     2000-07 stratum as ``zero_overlap``.
-        ``"report_separately"``: a validation-period call runs and its reports
-        are labelled ``validation``.
+        ``"report_separately"`` (ruled): a validation-period call runs, its
+        reports are labelled ``validation``, and every table row carries
+        ``VALIDATION_NOTE``. A table holds one period.
         ``"drop"``: a validation-period call is refused; only test-period rows
         are stratified.
     ``stratum_refusal_owner``. Who stops a stratum report reaching the gate.
-        ``"reporting_layer"``: this module, by never producing a
-        ``BatteryReport`` for a stratum. Built.
+        ``"reporting_layer"`` (ruled): this module, by never producing a
+        ``BatteryReport`` for a stratum.
         ``"gate"``: ``inference.gating_verdict`` refuses a scope that carries a
         stratum label, after which ``as_battery_report`` may hand one out. Not
         built: it needs a guard in ``inference``.
@@ -73,8 +78,9 @@ from ..inference import BatteryReport, PairReport, Period
 
 __all__ = (
     "Basis", "TrimmedDmHln", "ValidationStrata", "StratumRefusalOwner",
-    "Stratum", "TARGET_STRATA", "ALL_MONTHS", "TRIM_FIRST_MONTH", "TRIM_LAST_MONTH",
-    "PRIMARY_BASIS", "SECONDARY_BASIS", "NOT_ESTIMABLE", "NOT_APPLICABLE", "NOT_AVAILABLE",
+    "Stratum", "TARGET_STRATA", "ALL_MONTHS", "TRIMMED_ARM_STRATA",
+    "TRIM_FIRST_MONTH", "TRIM_LAST_MONTH", "PRIMARY_BASIS", "SECONDARY_BASIS",
+    "NOT_ESTIMABLE", "NOT_APPLICABLE", "NOT_AVAILABLE", "VALIDATION_NOTE",
     "Rulings", "RulingPending", "PairMetrics", "StratumReport",
     "with_target_month", "stratum_rows", "compare_strata", "as_battery_report",
     "statistics_table", "metrics_table", "render_table", "write_table",
@@ -130,6 +136,9 @@ TARGET_STRATA: Final[tuple[Stratum, ...]] = (
 )
 #: The whole sample, so the PR-17.1 trimmed arm can be reported on it.
 ALL_MONTHS: Final[Stratum] = Stratum("all", None, None)
+#: The strata of the trimmed arm (D-102, ruling d): the whole sample, and the
+#: 2020-25 window, the only registered window that holds the trim months.
+TRIMMED_ARM_STRATA: Final[tuple[Stratum, ...]] = (ALL_MONTHS, TARGET_STRATA[2])
 #: PR-17.1: "a trimmed arm excluding target months 2020M3-2020M8".
 TRIM_FIRST_MONTH: Final[pd.Timestamp] = _month("2020-03")
 TRIM_LAST_MONTH: Final[pd.Timestamp] = _month("2020-08")
@@ -145,43 +154,50 @@ NOT_APPLICABLE: Final[str] = "not_applicable"
 #: directional accuracy without ``prior_actuals``.
 NOT_AVAILABLE: Final[str] = "not_available"
 
+#: The ``period_note`` of every validation-period table row (D-102, ruling b;
+#: PR-3.9, PR-18.5, PR-14.3).
+VALIDATION_NOTE: Final[str] = (
+    "validation period: these forecasts were used in tuning and exist only for the "
+    "reduced validation matrix (PR-18.5); never pooled with test-period figures (PR-14.3)"
+)
+
 _SOURCE: Final[str] = "abacus_core.reporting.stratified.compare_strata"
 
 _STATISTIC_COLUMNS: Final[tuple[str, ...]] = (
     "period", "model_id", "case", "arm", "stratum_basis", "stratum", "sample", "horizon",
     "scope", "benchmark_id", "statistic", "role", "inference", "status", "reason",
     "signed_statistic", "p_value", "n_eff", "n_obs", "reference", "hac_lags", "verdict",
-    "significant", "required_origins", "paired_observations", "sample_id",
+    "significant", "required_origins", "paired_observations", "sample_id", "period_note",
 )
 _METRIC_COLUMNS: Final[tuple[str, ...]] = (
     "period", "model_id", "case", "arm", "stratum_basis", "stratum", "sample", "horizon",
     "scope", "benchmark_id", "n_obs", "n_eff",
     "model_mase_median", "benchmark_mase_median", "model_mase_mean", "benchmark_mase_mean",
     "model_rmse", "benchmark_rmse", "model_mae", "benchmark_mae", "mae_ratio",
-    "model_directional_accuracy", "benchmark_directional_accuracy",
+    "model_directional_accuracy", "benchmark_directional_accuracy", "period_note",
 )
 
 
 # --------------------------------------------------------------------------- #
-# The three open rulings
+# The three ruling switches
 # --------------------------------------------------------------------------- #
 
 
 class RulingPending(RuntimeError):
-    """A code path was reached that depends on a ruling nobody has made yet."""
+    """A code path was reached that depends on a field set to ``"unresolved"``."""
 
 
 @dataclass(frozen=True, slots=True)
 class Rulings:
-    """The three open questions, each ``"unresolved"`` until ruled.
+    """Three switches, each defaulting to the ruling of 2026-11-24 (D-102).
 
-    The module docstring describes the two options of each. Nothing here picks
-    one: an unresolved field raises ``RulingPending`` where it matters.
+    The module docstring describes the options of each. A field set to
+    ``"unresolved"`` raises ``RulingPending`` where it matters.
     """
 
-    trimmed_dm_hln: TrimmedDmHln = "unresolved"
-    validation_strata: ValidationStrata = "unresolved"
-    stratum_refusal_owner: StratumRefusalOwner = "unresolved"
+    trimmed_dm_hln: TrimmedDmHln = "not_estimable"
+    validation_strata: ValidationStrata = "report_separately"
+    stratum_refusal_owner: StratumRefusalOwner = "reporting_layer"
 
     def __post_init__(self) -> None:
         for name, alias in (
@@ -439,7 +455,7 @@ def compare_strata(
     period: Period,
     case: str,
     arm: str,
-    strata: Sequence[Stratum] = TARGET_STRATA,
+    strata: Sequence[Stratum] | None = None,
     basis: Basis = PRIMARY_BASIS,
     trimmed: bool = False,
     prior_actuals: Mapping[int, "pd.Series[float]"] | None = None,
@@ -459,10 +475,16 @@ def compare_strata(
     ``compare`` validates it. One call covers one period; rows from two periods
     are never combined here.
 
-    Raises ``RulingPending`` for a validation-period call while
-    ``rulings.validation_strata`` is unresolved, and for a trimmed call that
-    includes a DM+HLN benchmark while ``rulings.trimmed_dm_hln`` is unresolved.
+    ``strata=None`` reports ``TARGET_STRATA`` on the full sample and
+    ``TRIMMED_ARM_STRATA`` on the trimmed arm. Under the default ``rulings`` a
+    validation-period call runs, and a trimmed call reports DM+HLN as
+    ``inference.compare`` gives it, ``not_estimable`` where the trim leaves a
+    hole. Raises ``RulingPending`` for a validation-period call when
+    ``rulings.validation_strata`` is ``"unresolved"``, and for a trimmed call
+    that includes a DM+HLN benchmark when ``rulings.trimmed_dm_hln`` is.
     """
+    if strata is None:
+        strata = TRIMMED_ARM_STRATA if trimmed else TARGET_STRATA
     selected = tuple(strata)
     if not selected:
         raise ValueError("strata must name at least one stratum")
@@ -555,12 +577,12 @@ def compare_strata(
 
 
 def as_battery_report(report: StratumReport, *, rulings: Rulings = Rulings()) -> BatteryReport:
-    """The one place a stratum report could become a ``BatteryReport``. It never does yet.
+    """The one place a stratum report could become a ``BatteryReport``. It never does.
 
     Whether this conversion may exist is the ``stratum_refusal_owner`` ruling.
-    Under ``"reporting_layer"`` it is refused for good. Under ``"gate"`` it is
-    allowed once ``inference.gating_verdict`` refuses a stratum scope, which it
-    does not do today, so that option is not built.
+    Under ``"reporting_layer"``, the ruled default, it is refused. Under
+    ``"gate"`` it would be allowed once ``inference.gating_verdict`` refuses a
+    stratum scope, which it does not do, so that option is not built.
     """
     if rulings.stratum_refusal_owner == _UNRESOLVED:
         raise _pending("stratum_refusal_owner", StratumRefusalOwner, "converting a stratum report")
@@ -584,6 +606,12 @@ def _require_reports(reports: Sequence[StratumReport]) -> tuple[StratumReport, .
     held = tuple(reports)
     if not held or not all(isinstance(report, StratumReport) for report in held):
         raise ValueError("reports must hold at least one StratumReport and nothing else")
+    periods = sorted({report.period for report in held})
+    if len(periods) > 1:
+        raise ValueError(
+            f"reports mix the periods {periods}; a table holds one period, and validation "
+            "is never pooled with test (PR-14.3)"
+        )
     return held
 
 
@@ -598,6 +626,7 @@ def _identity(report: StratumReport) -> dict[str, object]:
         "sample": "trimmed" if report.trimmed else "full",
         "horizon": report.horizon,
         "scope": report.scope,
+        "period_note": VALIDATION_NOTE if report.period == "validation" else NOT_APPLICABLE,
     }
 
 
@@ -609,6 +638,9 @@ def statistics_table(reports: Sequence[StratumReport]) -> pd.DataFrame:
     effective sample size or says why there is no statistic (PR-15.5, PR-16.6).
     ``inference`` reads ``inferential`` at h = 1, 3, 6 and ``descriptive`` at
     h = 12. Missing values stay ``None`` here; ``render_table`` spells them out.
+
+    The reports must share one period. ``period_note`` is ``VALIDATION_NOTE`` on
+    a validation-period table and ``not_applicable`` otherwise.
     """
     rows: list[dict[str, object]] = []
     for report in _require_reports(reports):
@@ -648,7 +680,10 @@ def statistics_table(reports: Sequence[StratumReport]) -> pd.DataFrame:
 
 
 def metrics_table(reports: Sequence[StratumReport]) -> pd.DataFrame:
-    """One row per pair: the pair-bound MASE from ``compare`` and the ``evaluation`` metrics."""
+    """One row per pair: the pair-bound MASE from ``compare`` and the ``evaluation`` metrics.
+
+    One period per table, with ``period_note`` as in ``statistics_table``.
+    """
     rows: list[dict[str, object]] = []
     for report in _require_reports(reports):
         for pair, metrics in zip(report.pairs, report.metrics, strict=True):

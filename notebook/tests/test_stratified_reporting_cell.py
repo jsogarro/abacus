@@ -46,13 +46,19 @@ class StratifiedReportingCellTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         lines = result.stdout.splitlines()
         self.assertIn("6b.2.5 smoke: synthetic stratified report; not an empirical result", lines)
-        # The two refusals the cell demonstrates: an unruled trimmed DM+HLN arm, and the gate.
-        self.assertTrue(any("ruling pending: Rulings.trimmed_dm_hln is 'unresolved'" in line for line in lines))
+        # The trimmed arm runs under the ruled defaults (D-102) and reports DM+HLN as not estimable.
+        self.assertTrue(any(
+            line.endswith("on the whole-sample trimmed arm, each not_estimable (irregular_hln_sample)")
+            for line in lines
+        ))
+        self.assertFalse(any("ruling pending" in line for line in lines))
         self.assertTrue(any("gating_verdict requires a BatteryReport" in line for line in lines))
 
     def test_the_cell_reads_no_file_and_names_no_panel(self):
         source = cell_source()
         self.assertTrue(source.isascii())
+        # The cell names no ruling: it runs on the module's defaults.
+        self.assertNotIn("Rulings(", source)
         for forbidden in ("read_panel", "read_csv", "open(", "ABACUS_6A_ROOT", "Path(", 'period="test"'):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, source)
