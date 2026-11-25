@@ -1,0 +1,98 @@
+[
+  {
+    "benchmark_id": "sarima",
+    "candidate_id": "S4",
+    "detail": "harness freeze.json winner",
+    "horizon": 1,
+    "results_digest": "0b7abbcf96a543009dc11da6925299b0fb70b99efa4feeeb27036bf026442ea2",
+    "status": "selected"
+  },
+  {
+    "benchmark_id": "sarima",
+    "candidate_id": "S4",
+    "detail": "harness freeze.json winner",
+    "horizon": 3,
+    "results_digest": "93668b920d526ac41647d9e8f61639c489e4ad9955476ae4b98498ba2cdc7f46",
+    "status": "selected"
+  },
+  {
+    "benchmark_id": "sarima",
+    "candidate_id": "S3",
+    "detail": "harness freeze.json winner",
+    "horizon": 6,
+    "results_digest": "aa0d698dbca8b883b1e269aca86f0f65d00d824d88b4847fda7a9306f2a727a2",
+    "status": "selected"
+  },
+  {
+    "benchmark_id": "sarima",
+    "candidate_id": "S3",
+    "detail": "harness freeze.json winner",
+    "horizon": 12,
+    "results_digest": "13cc50cb595e245c92759ef8c669fe66c4bef06ca57a5191f3b18b3cedf69bde",
+    "status": "selected"
+  },
+  {
+    "benchmark_id": "xgboost",
+    "candidate_id": "X12",
+    "detail": "harness freeze.json winner",
+    "horizon": 1,
+    "results_digest": "65d8a58c2433e0ec7ceec665781c68a15df2bc860a3b2d888c4702900781358c",
+    "status": "selected"
+  },
+  {
+    "benchmark_id": "xgboost",
+    "candidate_id": "X4",
+    "detail": "harness freeze.json winner",
+    "horizon": 3,
+    "results_digest": "b6776f10217af0906616764c1a2d37ec0097a5342167d6c7cf51702c4402297e",
+    "status": "selected"
+  },
+  {
+    "benchmark_id": "xgboost",
+    "candidate_id": "X5",
+    "detail": "harness freeze.json winner",
+    "horizon": 6,
+    "results_digest": "e4c6600fa897f01a4e9b90a577f041f14d4d91f8669b7eb800a0149ab05637a9",
+    "status": "selected"
+  },
+  {
+    "benchmark_id": "xgboost",
+    "candidate_id": "X2",
+    "detail": "harness freeze.json winner",
+    "horizon": 12,
+    "results_digest": "51bc4b18dacab511dd4c017f324a576d9f825bef75f6f0793dc36fc51edec280",
+    "status": "selected"
+  },
+  {
+    "benchmark_id": "bridge",
+    "candidate_id": "B1",
+    "detail": "harness freeze.json winner",
+    "horizon": 1,
+    "results_digest": "515d6b25dfc0bff42cdbb33847cab38be97cb315b4ffc611b41855cc514d7d54",
+    "status": "selected"
+  },
+  {
+    "benchmark_id": "bridge",
+    "candidate_id": "B1",
+    "detail": "harness freeze.json winner",
+    "horizon": 3,
+    "results_digest": "d58f449e7666a3e3ebdfb09aea86fa3cb3e4468f228148e6e19ec93cabd0c3f8",
+    "status": "selected"
+  },
+  {
+    "benchmark_id": "bridge",
+    "candidate_id": "B5",
+    "detail": "harness freeze.json winner",
+    "horizon": 6,
+    "results_digest": "48afe3037a206a5243d7aadb2c5ad84df0ef0b61a8aeeb9764f395b4b4ee5943",
+    "status": "selected"
+  },
+  {
+    "benchmark_id": "bridge",
+    "candidate_id": "B1",
+    "detail": "harness freeze.json winner",
+    "horizon": 12,
+    "results_digest": "ffd9a6ab457d244ae0a2a01ee0809a3cc3c2a694b5395529273182716740f416",
+    "status": "selected"
+  }
+]

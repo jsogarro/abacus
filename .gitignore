@@ -259,3 +259,10 @@ data/derived-v5/*
 !/verification/6a-validation-run/
 !/verification/6a-validation-run/**
 /verification/6a-validation-run/**/*.ipynb
+
+# 6a registered freeze (D-108): the record, its three inputs, the benchmark harness freeze
+# and the notebook run that wrote it. No executed notebook and no bundle.
+!/verification/6a-freeze/
+!/verification/6a-freeze/**
+/verification/6a-freeze/**/*.ipynb
+!/scripts/write_6a_freeze_expect.py
