@@ -64,7 +64,9 @@ estimator corrects the standard errors for that. With many regressors and
 about 100 rows, the HAC estimate is itself noisy, and the usual F reference
 distribution then rejects far too often (D-034). *Fixed-b* is a
 corrected reference distribution that accounts for this noise. The primary
-p-value is plain OLS F at h = 1 and fixed-b at h = 3, 6, 12 (D-024, DU-003).
+p-value is fixed-b at h = 3, 6 and 12 (D-024). At h = 1 it is a restricted
+wild bootstrap of the HC3 Wald statistic (DU-012), which replaced the plain
+OLS F test that DU-003 first set there.
 
 **Power, size and minimum detectable effect.** *Size* is how often a test
 falsely rejects a true null. *Power* is how often it correctly rejects a false
@@ -150,8 +152,9 @@ numbers depend on how many true edges exist and how strong they are):
 - With the primary fixed-b reference, detection of a planted edge with
   coefficient 0.4 is 57% at h = 3, 22% at h = 6 and 4% at h = 12. At
   coefficient 0.8 it is 100%, 71% and 12%.
-- At h = 1 the primary test is plain OLS F, and detection at coefficient 0.4
-  is 86.5%.
+- At h = 1 the primary test was plain OLS F when D-034 was written, and its
+  detection at coefficient 0.4 was 86.5%. DU-012 has since replaced it with a
+  restricted wild bootstrap of the HC3 Wald statistic.
 - The pre-registered statistic with its F reference (HAC F) detects more
   (73, 40 and 27% at coefficient 0.4) but is badly oversized: at a nominal 5%
   it rejects 10.2 to 14.8% at h = 3, 7.6 to 12.6% at h = 6 and 10.2 to 15.6%
@@ -740,8 +743,9 @@ power. We now have that null. Two readings fit it equally well:
 
 1. The Granger graph carries no signal CPI can use at h = 6.
 2. The screen and the network were too weak to find and use a signal that is
-   there. D-034 puts detection of a 0.4 coefficient at 22% under fixed-b at
-   h = 6, and D-066 found the network recovered at most about 3% of a signal
+   there. In one synthetic scenario, D-034 puts detection of a 0.4
+   coefficient at 22% under fixed-b at h = 6. That is not a real-data MDE.
+   D-066 found the network recovered at most about 3% of a signal
    OLS turns into an 86% loss reduction.
 
 Today the write-up cannot choose between them. Options 1 and 2 are the cheapest
@@ -762,6 +766,62 @@ way to narrow that gap:
   makes them post hoc by construction. If the team runs one, option 3 (only
   predictor-to-CPI edges, 29 tests) is the easiest to defend, because CPI is
   the only target, and it has to be reported outside the pre-registered bar.
+
+### Diagnostics that reuse saved forecasts
+
+A review of published practice (2026-11-26) suggests five more diagnostics.
+All are new analyses chosen after the result was known, so each is labelled
+exploratory, recorded in DECISIONS before it runs, and never used to change
+GATE-A or the graph-credit rule. They are listed by value for the effort.
+
+1. **Bound the null.** A non-significant GW test does not show the two
+   forecasts are equally good (Lakens 2017, doi:10.1177/1948550617697177).
+   An interval for the mean loss difference, with an equivalence or
+   non-inferiority test against a margin fixed in advance, says which
+   improvements the data rule out. It needs no fits, only the saved
+   forecasts and realisations. The overlap at h > 1 needs a HAC or block
+   calibration, and seeds are not independent observations. It concerns
+   mean loss, not the gate's median-of-folds MASE.
+2. **Encompassing and combination.** Test whether the ST-GNN forecast adds
+   anything to each benchmark, even where it does not beat it, and score a
+   fixed 50:50 combination. It needs no fits. A combination gain would not
+   credit the Granger edges unless the same combination with the Arm 5
+   forecast does worse.
+3. **Report the graph diagnostics with the power analysis.** Option 2 should
+   sit next to what the real screen produced: the fallback rate, isolate
+   share and survivor counts per (fold, h) that D-032 already requires.
+   Zero BH survivors trigger the correlation fallback, not an empty graph,
+   so low power and fallback graphs have to be read together.
+4. **An oracle-graph run on D-066's synthetic data.** Train on the true
+   graph, the screened graph and no graph, plus a linear oracle. That
+   separates "the screen missed the signal" from "the network could not use
+   it", which today's results cannot. About 15 fits per scenario and case.
+   It diagnoses the pipeline and cannot overturn the real-data gate.
+5. **Check attention faithfulness (later).** RQ3 reads attention as
+   predictive precedence. Comparing attention with gradient attribution and
+   permuting attention weights (Jain and Wallace 2019, arXiv:1902.10186)
+   would test whether the weights matter at all. The fits save attention
+   weights (`outputs.npz`) but not model weights, so this needs retraining.
+   With no graph credit at h = 6, it ranks last.
+
+Published results give context, not a benchmark. Medeiros et al. (2021,
+doi:10.1080/07350015.2019.1637745) report random-forest RMSE ratios against
+a random walk of about 0.71 at h = 3 and 6 on U.S. inflation, using training
+windows of 360 months or more against our 120. Paranhos (arXiv:2104.03757)
+finds a large LSTM no better than an AR model at h = 6. None of these uses
+headline NSA CPI, a graph model or our benchmarks, so they make a null
+plausible without showing it is typical. The longer windows in the
+random-forest results are one more reason option 5 in Part 1 matters.
+
+### Adding features: what is already planned
+
+`cpi_only` and `forecast_all` are the two supervision cases for H2, not two
+feature stages: both use the same 30-node graph, and only the loss differs
+(section D.3 of the pre-registration). The planned way to grow the graph is
+the N-sensitivity arm (PR-13.6, #168): Arm 1 at N = 20 and N = 40, nodes read
+from the frozen config, 1,280 fits at h = 6, no new code. A series outside
+the frozen candidate pool is a different treatment, not an ablation, so it
+enters as exploratory work (Part 5).
 
 ### Questions for Friday
 
@@ -787,20 +847,21 @@ relies on them.
 
 | Gap | Public source | Closes the gap? |
 |---|---|---|
-| Corporate revenue (WRDS/Compustat) | SEC EDGAR XBRL `companyfacts` on data.sec.gov, free, no key, bulk `companyfacts.zip` rebuilt nightly. Already the source in `config/edgar_sources.json` | Mostly. XBRL was first required in 2009 for the largest filers (fiscal periods ending after 15 June 2009) and phased in for smaller filers in 2010 and 2011, so large retailers have it from 2009. Each fact should carry its filing date, which would make it point-in-time (to check). Earlier quarters need the 10-Q text. The blocker is the team's CIK approval (`pending_team_approval`), not access |
-| SPF CPI expectations | Philadelphia Fed SPF data files: mean, median, dispersion and individual CPI forecasts, free | Access, yes. Not on ALFRED, but surveys are dated releases, which should allow point-in-time use once the archived releases are confirmed (the contract's open item). Seasonal treatment and A-12 status to check. `MICH` (U. Michigan) is already in the candidate table |
-| ZORI and BLS new-tenant rents | BLS New Tenant Rent Index (quarterly, from 2005, one-quarter lag); Zillow ZORI CSV (to check: from 2015) | No. BLS says the index is revised and archived files may change, and its April 2025 method change was applied to the whole history, so there are no first-release vintages. Publication also paused in 2026. Usable only as exploratory |
-| NY Fed GSCPI | NY Fed CSV, free | No. The index was introduced in 2022 and its 1997 history is a backfill, the contract's own reason |
-| ISM (removed from FRED) | Regional Fed manufacturing surveys, for example the Philadelphia Fed Business Outlook (prices paid, delivery times), free | Likely. The Philadelphia Fed's all-series download includes seasonally adjusted and unadjusted data from May 1968 (to confirm). Not a drop-in for ISM; it is a new candidate |
-| Wilshire (removed from FRED) | Kenneth French data library, US market return, monthly, free | To check. It is built from market prices, which the vintage control treats as clean, but the library revised its market-return definition in 2012, so its history is not untouched. A new candidate, not a drop-in |
-| Gold and S&P GSCI (withdrawn from FRED, V-5) | World Bank commodity price data ("Pink Sheet") | Likely. Market prices, monthly. Whether the monthly history reaches back to 1990 is to check |
-| Card, scanner, visits, search, satellite | Google Trends; Opportunity Insights tracker (2020 on) | No. Google Trends is re-sampled on each download, so it has no fixed history; the tracker starts in 2020. The contract also excludes new alternative data from the macro subset |
+| Corporate revenue (WRDS/Compustat) | SEC EDGAR XBRL `companyfacts` on data.sec.gov, free, no key, bulk `companyfacts.zip` rebuilt nightly. Already the source in `config/edgar_sources.json` | Mostly. XBRL was first required in 2009, so large retailers have it from 2009. Filing dates and accession numbers support as-filed selection. Pre-2009 quarters that appear in later filings are comparatives, not vintages. Earlier quarters can be rebuilt by hand from original filings and earnings releases (Walmart's May 2008 8-K has contemporaneous quarterly sales), but no complete free panel back to 1990 was found |
+| SPF CPI expectations | Philadelphia Fed SPF data files: mean, median, dispersion and individual CPI forecasts, free | Access, yes. CPI forecasts start in 1981 Q3, and the Philadelphia Fed lists true release dates from 1990 Q2. The forecasts are of seasonally adjusted CPI, so A-12 status and the horizon mapping are open. `MICH` (U. Michigan) is already in the candidate table |
+| ZORI and BLS new-tenant rents | BLS New Tenant Rent Index (quarterly, from 2005, one-quarter lag); Zillow ZORI CSV (from 2015) | No. BLS keeps dated releases only from November 2023, so there is no real-time history before then. Its April 2025 method change was applied to the whole history, and publication paused in April 2026. ZORI starts in 2015 and was launched in 2020, so its earlier values are backfill. Usable only as exploratory |
+| NY Fed GSCPI | NY Fed CSV, free | No. The index starts in 1997, but its vintage columns start in 2022, so the earlier history is a backfill, the contract's own reason |
+| ISM (removed from FRED) | Regional Fed manufacturing surveys, for example the Philadelphia Fed Business Outlook (prices paid, delivery times), free | Likely. Monthly from May 1968, with seasonally adjusted and unadjusted downloads and original-release PDFs back to 1968. A regional survey, not a drop-in for ISM; it is a new candidate |
+| Wilshire (removed from FRED) | Kenneth French data library, US market return, monthly, free | Partly. Monthly from 1926, but archived cuts start only in 2005, once a year, and the market-return definition was revised in 2012. Returns, not index levels. A new candidate, not a drop-in |
+| Gold and S&P GSCI (withdrawn from FRED, V-5) | World Bank commodity price data ("Pink Sheet") | Likely. Monthly prices from January 1960. Not an exact replacement for GSCI, and the gold definition changed in June 2025. A complete first-release archive is not established |
+| Card, scanner, visits, search, satellite | Google Trends; Opportunity Insights tracker (2020 on) | No. Google Trends starts in 2004 and is sampled and normalised per request, with no first-release archive; the tracker starts in 2020. The contract also excludes new alternative data from the macro subset |
 
 - **The corporate wave is not blocked on WRDS.** EDGAR covers it from 2009,
-  and the config already points at it. The open items are the team's CIK set
-  and the concept qualification in `config/edgar_sources.json`. Roughly 17
-  years, about 70 quarters per retailer, is short, so the corporate wave would need its own
-  power argument.
+  and the config already points at it. The open items are the team's CIK
+  set, and the concept, duration and release-date qualification in
+  `config/edgar_sources.json`. Roughly 17 years, about 70 quarters per
+  retailer, is short, so the corporate wave would need its own power
+  argument.
 - **Adding a series to the CPI wave is a deviation.** The 30-node set is
   frozen (A-8, PR-13.3). Any series above would enter as V2 or exploratory
   work, never as a change to Arm 1.
