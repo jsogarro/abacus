@@ -726,10 +726,9 @@ class NotebookCellTests(unittest.TestCase):
         self.assertLess(cell.rindex("finally:", 0, restore), restore)
         self.assertGreater(cell.rindex("finally:", 0, restore), run)
 
-    def test_the_heavy_run_forks_at_least_two_workers_and_uses_every_usable_cpu(self):
+    def test_the_heavy_run_forks_two_workers(self):
         text = (Path(__file__).resolve().parents[1] / "heavy" / "test_notebook_full_run.py").read_text()
-        self.assertIn('workers = max(2, len(os.sched_getaffinity(0))', text)
-        self.assertIn('"ABACUS_GRAPH_WORKERS": str(workers)', text)
+        self.assertIn('"ABACUS_GRAPH_WORKERS": "2"', text)
 
     def test_the_stage_is_timed_per_fan_out(self):
         text = cell_source("# 3.1.2-exec") + cell_source("# 3.4.1-exec") + cell_source("# inv911-run")

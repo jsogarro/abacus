@@ -35,16 +35,13 @@ class NotebookFullRunTest(unittest.TestCase):
         # Every cell runs, so every assertion the notebook makes about its own
         # results is checked, with the forbidden-import guard active throughout.
         script = NOTEBOOK.with_suffix(".py")
-        # Every usable CPU, never fewer than two: the graph build, fixed-b references and bundle build all fan out
-        # over these workers (about 2x faster at 4 than at 2), and two or more forks the build so it is checked
-        # against the pinned EDGES_DIGEST; a 1-vCPU runner would otherwise stay in-process. The digest does not
-        # depend on the count, and graph_workers still caps the number by available RAM.
-        workers = max(2, len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1)
+        # Two workers, so every run forks the graph build and checks it against the pinned
+        # EDGES_DIGEST; a 2-vCPU runner would otherwise resolve to one worker and stay in-process.
         # A root, so the benchmark freeze, panels and tables are written and read back; the image has no git.
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "run"
             bundle = Path(directory) / "bundle"
-            environment = {"ABACUS_CODE_COMMIT": "0" * 40, **os.environ, "ABACUS_GRAPH_WORKERS": str(workers),
+            environment = {"ABACUS_CODE_COMMIT": "0" * 40, **os.environ, "ABACUS_GRAPH_WORKERS": "2",
                            "ABACUS_6A_ROOT": str(root), "ABACUS_6A_BUNDLE": str(bundle),
                            "ABACUS_6A_COMMIT": "0" * 40}
             result = subprocess.run(
