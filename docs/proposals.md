@@ -21,6 +21,8 @@ this document, rather than copied from a source, is marked "arithmetic".
 - [Part 1: Improving Granger power in Arm 1](#part-1-improving-granger-power-in-arm-1)
 - [Part 2: The ST-GNN and how this study uses it](#part-2-the-st-gnn-and-how-this-study-uses-it)
 - [Part 3: Move the expensive data build out of the notebook](#part-3-move-the-expensive-data-build-out-of-the-notebook)
+- [Part 4: What the first results mean for these options](#part-4-what-the-first-results-mean-for-these-options)
+- [Part 5: Public data for the gaps](#part-5-public-data-for-the-gaps)
 - [Where to look next](#where-to-look-next)
 
 ## Prerequisites
@@ -690,6 +692,118 @@ box.
 - How large the saved 6a frames would be, and whether to keep them in the
   notebook but build them in parallel instead.
 - How far the CSV quality gate should cover the new file types.
+
+## Part 4: What the first results mean for these options
+
+**Status: added 2026-11-26 for the Friday discussion.** The numbers below are
+copied from #242 (GATE-A) and #240 (attribution). Nothing in this part changes
+a rule.
+
+### GATE-A at h = 6
+
+#242 scores the recorded Arm 1 test run (#238) against the full benchmark
+panel. Each pair has 185 of 192 origins paired. GATE-A fails in both cases.
+
+| Benchmark | ST-GNN lower MASE | GW at 10% |
+|---|---|---|
+| Matched random walk | yes | inconclusive |
+| Atkeson-Ohanian | yes | inconclusive |
+| XGBoost | yes | inconclusive |
+| Seasonal naive | no | inconclusive |
+| Bridge | no | inconclusive |
+| SARIMA | no | inconclusive |
+
+`cpi_only` and `forecast_all` give the same verdict on every pair. That is
+not yet a formal H2 contrast; #167 stays open for it.
+
+### Arms 4 and 5 at h = 6
+
+#240 compares Arm 1 with its rewired graph (Arm 4) and with no graph (Arm 5).
+`adjusted_mase_delta` is control minus Arm 1, so a positive value would favour
+the source graph. Every median delta is negative, and every pair fails.
+
+| Case | Control | Median delta | GW |
+|---|---|---|---|
+| cpi_only | Arm 4 | -0.031 | win, p = 0.054 |
+| cpi_only | Arm 5 | -0.013 | inconclusive, p = 0.77 |
+| forecast_all | Arm 4 | -0.024 | inconclusive, p = 0.59 |
+| forecast_all | Arm 5 | -0.017 | inconclusive, p = 0.70 |
+
+The one GW win points the other way from its median delta, so that pair fails
+too. Under A-7 and PR-8.3, relational structure gets no credit at h = 6 on
+this run. The other horizons are in #240's `attribution/output.txt`.
+
+### Why this makes Part 1 more urgent, not less
+
+Part 1 argued that a null result cannot be read without knowing the test's
+power. We now have that null. Two readings fit it equally well:
+
+1. The Granger graph carries no signal CPI can use at h = 6.
+2. The screen and the network were too weak to find and use a signal that is
+   there. D-034 puts detection of a 0.4 coefficient at 22% under fixed-b at
+   h = 6, and D-066 found the network recovered at most about 3% of a signal
+   OLS turns into an 86% loss reduction.
+
+Today the write-up cannot choose between them. Options 1 and 2 are the cheapest
+way to narrow that gap:
+
+- **Option 2 (power analysis) first.** It needs no model fits, only the
+  Phase 3 harness at the real sample sizes. It turns "no graph credit" into
+  "no graph credit, and the screen could only have found edges of at least
+  this size". Record it in DECISIONS before it runs, so it reads as planned
+  reporting and not as a reaction to the null.
+- **Option 1 (DU-002) is already owed.** DU-002 says the sensitivity graphs
+  and their model runs are built with the ablation block. The `p_F` column
+  is stored for every pair, but no code path in the notebook builds the
+  F-reference graphs or runs Arm 1 on them yet. That is new code
+  plus one Arm 1 rerun (2,560 fits; the Arms 4 and 5 run took 7,323 s for
+  5,120 fits on one RTX 5090, so roughly an hour).
+- **Options 3 to 5 stay exploratory.** Proposing them after seeing the null
+  makes them post hoc by construction. If the team runs one, option 3 (only
+  predictor-to-CPI edges, 29 tests) is the easiest to defend, because CPI is
+  the only target, and it has to be reported outside the pre-registered bar.
+
+### Questions for Friday
+
+1. Does a failed GATE-A stop the ablation block, or does it run as planned?
+   The Arms 4 and 5 run already exists either way.
+2. Is H2 read from the matching verdicts, or do we run a formal contrast?
+3. Do we adopt options 1 and 2, and who owns each?
+4. Arms 2 and 3 have no code yet (#169, #172). With GATE-F (#176) in weeks
+   10 to 11, which do we drop first if time runs out?
+
+## Part 5: Public data for the gaps
+
+**Status: inventory, for discussion.** The proposal planned some inputs we do
+not have: WRDS (Compustat, Capital IQ) for corporate revenue, and several
+series `config/macro_data_contract.json` lists under `excluded_inputs`. Most
+of them have a free public source. Only WRDS was excluded for lack of
+access. The contract's other reasons are unresolved vintages or release
+archives, a backfilled history, no NSA route (A-12), or a feed FRED removed.
+
+The table shows which gaps public data actually closes. Rows marked "to
+check" were not confirmed for this document and need a check before anyone
+relies on them.
+
+| Gap | Public source | Closes the gap? |
+|---|---|---|
+| Corporate revenue (WRDS/Compustat) | SEC EDGAR XBRL `companyfacts` on data.sec.gov, free, no key, bulk `companyfacts.zip` rebuilt nightly. Already the source in `config/edgar_sources.json` | Mostly. XBRL was first required in 2009 for the largest filers (fiscal periods ending after 15 June 2009) and phased in for smaller filers in 2010 and 2011, so large retailers have it from 2009. Each fact should carry its filing date, which would make it point-in-time (to check). Earlier quarters need the 10-Q text. The blocker is the team's CIK approval (`pending_team_approval`), not access |
+| SPF CPI expectations | Philadelphia Fed SPF data files: mean, median, dispersion and individual CPI forecasts, free | Access, yes. Not on ALFRED, but surveys are dated releases, which should allow point-in-time use once the archived releases are confirmed (the contract's open item). Seasonal treatment and A-12 status to check. `MICH` (U. Michigan) is already in the candidate table |
+| ZORI and BLS new-tenant rents | BLS New Tenant Rent Index (quarterly, from 2005, one-quarter lag); Zillow ZORI CSV (to check: from 2015) | No. BLS says the index is revised and archived files may change, and its April 2025 method change was applied to the whole history, so there are no first-release vintages. Publication also paused in 2026. Usable only as exploratory |
+| NY Fed GSCPI | NY Fed CSV, free | No. The index was introduced in 2022 and its 1997 history is a backfill, the contract's own reason |
+| ISM (removed from FRED) | Regional Fed manufacturing surveys, for example the Philadelphia Fed Business Outlook (prices paid, delivery times), free | Likely. The Philadelphia Fed's all-series download includes seasonally adjusted and unadjusted data from May 1968 (to confirm). Not a drop-in for ISM; it is a new candidate |
+| Wilshire (removed from FRED) | Kenneth French data library, US market return, monthly, free | To check. It is built from market prices, which the vintage control treats as clean, but the library revised its market-return definition in 2012, so its history is not untouched. A new candidate, not a drop-in |
+| Gold and S&P GSCI (withdrawn from FRED, V-5) | World Bank commodity price data ("Pink Sheet") | Likely. Market prices, monthly. Whether the monthly history reaches back to 1990 is to check |
+| Card, scanner, visits, search, satellite | Google Trends; Opportunity Insights tracker (2020 on) | No. Google Trends is re-sampled on each download, so it has no fixed history; the tracker starts in 2020. The contract also excludes new alternative data from the macro subset |
+
+- **The corporate wave is not blocked on WRDS.** EDGAR covers it from 2009,
+  and the config already points at it. The open items are the team's CIK set
+  and the concept qualification in `config/edgar_sources.json`. Roughly 17
+  years, about 70 quarters per retailer, is short, so the corporate wave would need its own
+  power argument.
+- **Adding a series to the CPI wave is a deviation.** The 30-node set is
+  frozen (A-8, PR-13.3). Any series above would enter as V2 or exploratory
+  work, never as a change to Arm 1.
 
 ## Where to look next
 
