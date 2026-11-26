@@ -6,3 +6,9 @@
 
 # Keep CSV data files out of language statistics; they are data, not source.
 data/**/*.csv linguist-generated=true
+
+# docs/preregistration.md is hashed over its raw bytes against the v1.3 lock
+# (tests/shared/test_experiment_contracts.py). `-text` stops git converting line
+# endings on checkout or commit, so a core.autocrlf=true clone hashes the same
+# bytes as the committed blob. The glob covers the freeze ledger too.
+docs/preregistration*.md -text

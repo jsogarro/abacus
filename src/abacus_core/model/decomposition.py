@@ -421,7 +421,7 @@ def build_spread_matrix(
 
 @dataclass(frozen=True)
 class SpreadExclusion:
-    """One AR-eligible training origin the joint fit may not use, and why."""
+    """One origin left out of a fold's rows, and why: training or test."""
 
     position: int
     month: pd.Period
@@ -449,6 +449,8 @@ class JointDesign:
     dropped. The AR design's own exclusions are unchanged and stay on it;
     :attr:`ar_rows` records how many rows were available to intersect, so
     ``ar_rows - len(rows)`` is what the decomposition head costs the fit.
+    ``lag_months`` is the lag both history builders used; test rows are built with
+    the same value.
     """
 
     horizon: int
@@ -458,6 +460,7 @@ class JointDesign:
     rows: tuple[JointDesignRow, ...]
     exclusions: tuple[SpreadExclusion, ...]
     ar_rows: int
+    lag_months: int
 
     @property
     def names(self) -> tuple[str, ...]:
@@ -530,10 +533,15 @@ def build_joint_design(
     design's rows, labels and exclusions are read, never modified.
 
     The horizon, the column names and the labels all come from ``ar_design``,
-    so the two halves cannot disagree about which fold they describe.
+    so the two halves cannot disagree about which fold they describe. ``lag_months`` must
+    equal the lag ``ar_design`` was built with, so both halves use the same lag.
     """
     steps = _check_horizon(ar_design.horizon)
     lag = _check_lag(lag_months)
+    if ar_design.lag_months != lag:
+        raise DecompositionError(
+            f"lag_months {lag} differs from the AR design's lag_months {ar_design.lag_months}"
+        )
     window = spread_window(steps)
     rows: list[JointDesignRow] = []
     exclusions: list[SpreadExclusion] = []
@@ -584,6 +592,7 @@ def build_joint_design(
         rows=tuple(rows),
         exclusions=tuple(exclusions),
         ar_rows=len(ar_design.rows),
+        lag_months=lag,
     )
 
 
@@ -785,7 +794,7 @@ def fit_joint_heads(
         ar_coefficients=tuple(float(value) for value in solution[1:split]),
         spread_coefficients=tuple(float(value) for value in solution[split:]),
         residual_sum_of_squares=float(((fitted - labels) ** 2).sum()),
-        exclusion_counts=MappingProxyType(design.exclusion_reasons()),
+        exclusion_counts=dict(design.exclusion_reasons()),
         ar_rows_dropped=design.ar_rows_dropped,
     )
     return ar_head, decomp_head, report
@@ -836,22 +845,36 @@ def build_joint_test_rows(
     *,
     fold: FoldWindow,
     labels: Sequence[float],
-    lag_months: int,
+    lag_months: int | None = None,
 ) -> JointTestRows:
-    """Both heads' rows for every test origin, with the AR terms ``design`` was built with.
+    """Both heads' rows for every test origin, with the AR terms and lag of ``design``.
+
+    ``lag_months`` is optional and only checked: the rows always use ``design.lag_months``,
+    and a stated value that differs from it raises. Raises if a design position is outside
+    the fold's training rows.
 
     A missing required month raises at a test origin with a finite label (D-056). Where
     there is no label either, nothing can be scored at that horizon (DU-004), so the
     origin is recorded and not forecast. ``labels`` is read for finiteness only, here,
     and no value reaches a row. Only missing-observation errors are excluded; errors
-    reporting malformed histories or invalid levels propagate. Differing anchors or
-    no history supplied at all always raise.
+    reporting malformed histories or invalid levels propagate, from the CPI and the
+    component builder alike, though each builder stops at its own first error. Differing
+    anchors raise when both feature builders succeed; no history supplied at all always raises.
     """
     steps = _check_horizon(design.horizon)
-    lag = _check_lag(lag_months)
+    lag = _check_lag(design.lag_months)
+    if lag_months is not None and lag_months != lag:
+        raise DecompositionError(
+            f"lag_months {lag_months} differs from the design's lag_months {lag}"
+        )
     short_lags, sd_window = parse_ar_feature_names(design.ar_names, steps)
     if len(labels) != len(fold.month_ends):
         raise DecompositionError("labels must have one entry per month end")
+    outside_training = sorted(set(design.positions) - set(fold.train_positions))
+    if outside_training:
+        raise DecompositionError(
+            f"design positions {outside_training} are not in fold.train_positions"
+        )
     absent = [
         p for p in fold.test_positions
         if p not in cpi_histories or p not in component_histories
@@ -866,20 +889,26 @@ def build_joint_test_rows(
     exclusions: list[SpreadExclusion] = []
     for position in fold.test_positions:
         origin = fold.month_ends[position]
-        reason = EXCLUSION_INCOMPLETE_HISTORY
+        ar_vector = spread_vector = None
+        missing: list[tuple[str, Exception]] = []
         try:
             ar_vector = build_ar_features(
                 cpi_histories[position], origin=origin, horizon=steps, lag_months=lag,
                 n_short_lags=short_lags, sd_window=sd_window,
             )
-            reason = EXCLUSION_INCOMPLETE_COMPONENT_HISTORY
+        except _IncompleteArHistory as error:
+            missing.append((EXCLUSION_INCOMPLETE_HISTORY, error))
+        try:
             spread_vector = build_spread_features(
                 component_histories[position], origin=origin, horizon=steps, lag_months=lag
             )
-        except (_IncompleteArHistory, _IncompleteComponentHistory) as error:
+        except _IncompleteComponentHistory as error:
+            missing.append((EXCLUSION_INCOMPLETE_COMPONENT_HISTORY, error))
+        if ar_vector is None or spread_vector is None:
+            reason, first = missing[0]
             if np.isfinite(float(labels[position])):
-                raise
-            exclusions.append(SpreadExclusion(position, months[position], reason, str(error)))
+                raise first
+            exclusions.append(SpreadExclusion(position, months[position], reason, str(first)))
             continue
         if spread_vector.anchor != ar_vector.anchor:
             raise DecompositionError(

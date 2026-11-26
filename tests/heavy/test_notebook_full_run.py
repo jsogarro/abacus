@@ -1,12 +1,14 @@
 """Execute the whole notebook once, end to end, as the exported script.
 
 This is the heavy tier: one execution takes tens of minutes because it runs
-the real Phase 3 computation. It runs nightly and on pull requests that change
-the notebook or anything it reads, not on every pull request. The fast checks
+the real Phase 3 computation. It runs nightly, on a manual dispatch, and on a
+pull request labelled run-heavy that changes the notebook or anything it reads. The fast checks
 on the notebook's loading cells live in notebook/tests/test_starter_notebook.py.
 """
 
 from pathlib import Path
+import hashlib
+import os
 import subprocess
 import sys
 import tempfile
@@ -31,18 +33,38 @@ class NotebookFullRunTest(unittest.TestCase):
         # Every cell runs, so every assertion the notebook makes about its own
         # results is checked, with the forbidden-import guard active throughout.
         script = NOTEBOOK.with_suffix(".py")
+        # Two workers, so every run forks the graph build and checks it against the pinned
+        # EDGES_DIGEST; a 2-vCPU runner would otherwise resolve to one worker and stay in-process.
+        # A root, so the benchmark freeze, panels and tables are written and read back; the image has no git.
         with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "run"
+            environment = {"ABACUS_CODE_COMMIT": "0" * 40, **os.environ, "ABACUS_GRAPH_WORKERS": "2",
+                           "ABACUS_6A_ROOT": str(root)}
             result = subprocess.run(
                 [sys.executable, "-I", "-B", "-c", RUN_EXPORT, str(script)],
                 cwd=directory,
+                env=environment,
                 capture_output=True,
                 text=True,
             )
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.check_benchmark_record(root)
         self.assertIn("Rows: 432", result.stdout)
         self.assertIn("Columns: 464", result.stdout)
         self.assertIn("Source level channels: 33", result.stdout)
         self.assertIn("master_features_source-preview-v5-monthly-native-level-v1.csv", result.stdout)
+
+    def check_benchmark_record(self, root):
+        from abacus_core.model.artefacts import BENCHMARK_FREEZE, read_benchmark_freeze, read_panel
+
+        freeze = read_benchmark_freeze(root)
+        self.assertEqual(freeze.digest, hashlib.sha256((root / BENCHMARK_FREEZE).read_bytes()).hexdigest())
+        self.assertEqual({family for family, _ in freeze.configs}, {"bridge", "sarima", "xgboost"})
+        for period, freeze_digest in (("validation", None), ("test", freeze.digest)):
+            stored = read_panel(root / "panels" / f"benchmarks-{period}", freeze_digest=freeze_digest)
+            self.assertEqual(stored.panel["model_id"].nunique(), 6, period)
+        for name in ("a14-validation", "a14-test", "paired-loss-validation", "paired-loss-test"):
+            self.assertTrue((root / "benchmarks" / f"{name}.csv").is_file(), name)
 
 
 if __name__ == "__main__":

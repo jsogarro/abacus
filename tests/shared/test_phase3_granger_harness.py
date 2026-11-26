@@ -26,10 +26,10 @@ DEFS_MARKERS = (
 GATED_SEEDS = range(1000)
 
 
-def load_notebook_defs() -> dict:
+def load_notebook_defs(extra_markers: tuple[str, ...] = ()) -> dict:
     document = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
     namespace = {"pd": pd, "np": np, "json": json, "hashlib": hashlib, "Path": Path}
-    for marker in DEFS_MARKERS:
+    for marker in (*DEFS_MARKERS, *extra_markers):
         matches = []
         for cell in document["cells"]:
             if cell.get("cell_type") != "code":

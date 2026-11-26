@@ -26,6 +26,10 @@ together, then go deeper on whichever part you're changing.
   plain-language explainer of the ST-GNN and how this study uses it. Changes
   nothing pre-registered.
 
+- **[vast.md](vast.md)**: what Vast.ai is, how its billing works, why
+  stopping a box gives its GPU away, and how the team rents and runs the
+  GPU box.
+
 ## Existing documentation
 
 - **[data-pipeline.md](data-pipeline.md)**: how a number gets from the

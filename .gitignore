@@ -15,6 +15,9 @@
 !/scripts/run_required_suite.py
 !/scripts/code_map.py
 !/scripts/pre_push_check.py
+!/scripts/vast/
+!/scripts/vast/*.py
+!/scripts/vast/*.sh
 
 # AI coding agent instructions: AGENTS.md is canonical, these point to it.
 !/.cursor/
@@ -76,6 +79,14 @@
 !/config/edgar_sources.json
 !/config/macro_data_contract.json
 !/config/feature_policy.json
+!/infra/
+!/infra/vast/
+!/infra/vast/instance.example.json
+!/infra/vast/team.example.json
+!/infra/vast/requirements-gpu.in
+!/infra/vast/requirements-gpu.lock
+!/infra/vast/requirements-operator.in
+!/infra/vast/requirements-operator.lock
 !/resources/
 !/resources/evidence/
 !/resources/evidence/combined.excerpt.md
@@ -98,6 +109,7 @@
 !/docs/module-reference.md
 !/docs/data-contracts.md
 !/docs/development.md
+!/docs/vast.md
 !/docs/technical-specification.md
 
 # Shared test suite.
@@ -107,6 +119,8 @@
 !/tests/shared/**/*.py
 !/tests/shared/test_model_ar_skip.py
 !/tests/shared/test_timing.py
+!/tests/gpu/
+!/tests/gpu/*.py
 !/tests/heavy/
 !/tests/heavy/*.py
 !/tests/tooling/
@@ -174,6 +188,7 @@ data/derived-v5/*
 !/.github/workflows/shared-tests.yml
 !/.github/scripts/
 !/.github/scripts/gate-scope.sh
+!/.github/scripts/nightly-block.sh
 !/ci/
 !/ci/check_csv_quality.py
 !/ci/test_csv_quality.py
@@ -227,6 +242,17 @@ data/derived-v5/*
 # blocks other branches edit. The *.py files are already admitted by the
 # src/abacus_core/**/*.py rule above; only the directory needs re-admitting.
 !/src/abacus_core/model/
+!/src/abacus_core/tuning/
+
+# 6a Arm 1 GPU timing runs: executed notebooks and their outputs, kept so the
+# timing figures can be checked rather than trusted. Own block at the end.
+!/verification/6a-gpu-timing/
+!/verification/6a-gpu-timing/**
+/verification/6a-gpu-timing/**/*.ipynb
+
+# DU-008 CPU-versus-CUDA drift on the real fold, script kept with its outputs.
+!/verification/6a-cpu-cuda-drift/
+!/verification/6a-cpu-cuda-drift/**
 
 # Non-binding proposals document. Own block at the end, clear of the docs/
 # allowlist block other branches edit. Do not consolidate.

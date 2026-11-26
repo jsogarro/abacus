@@ -36,6 +36,362 @@ not be reachable from the host. Rerunning the script is safe: the identity
 checks succeed once a valid checkout exists, so it re-validates and rebuilds
 (fast, via Docker's build cache) rather than re-cloning.
 
+## Vast GPU VM
+
+The Vast tooling pins the [official Vast CLI](https://github.com/vast-ai/vast-cli)
+to v1.11.0. Install it with one command; it creates the ignored virtualenv
+`.venv-vast/` from the hash-locked `infra/vast/requirements-operator.lock`
+(binary wheels only), checks the installed version, and prints the export
+line to add to your shell:
+
+```bash
+bash scripts/vast/session.sh install
+export VASTAI_BIN="$PWD/.venv-vast/bin/vastai"
+```
+
+The CLI is operator tooling only, so it is not in `requirements-ci.txt` or
+the project image. To change its version, edit
+`infra/vast/requirements-operator.in` and `PINNED_CLI_VERSION` in
+`scripts/vast/manage.py` together, then regenerate the lock with the `uv pip
+compile` command recorded in its header.
+
+On first setup, configure and verify the CLI account key:
+
+```bash
+"$VASTAI_BIN" set api-key
+"$VASTAI_BIN" show user
+```
+
+Enter the key at the CLI prompt. Vast stores it in the operator's local CLI
+configuration; it is not stored in the Abacus instance or team config. Keep
+`VASTAI_BIN` set in the shell used for the commands below; the management
+script uses it to find the pinned CLI even when Python's user scripts
+directory is not on `PATH`.
+
+### Quick start: your own box in three commands
+
+After the one-time setup above (CLI installed, API key set, and
+`infra/vast/instance.json` filled in with your SSH key fingerprint and
+`source_sha`), run these from your checkout. `source_sha` must be a commit your
+checkout has; `up` refuses otherwise, before renting anything.
+
+```bash
+bash scripts/vast/session.sh up                  # rent, prepare, stage the exact source, set up, preflight
+bash scripts/vast/session.sh costs               # spend so far against your caps
+bash scripts/vast/session.sh down --run <name>   # copy a run back, verify it, then stop
+```
+
+`up` runs `manage.py plan`, prints the cheapest offer inside your caps with its
+hourly price and the configured caps, and asks before it rents. `--yes` skips
+only that question, and `--offer-id <id>` picks a different offer from the
+plan. It then creates the VM (or starts your recorded stopped one, running
+`reconcile` first when a stop is unconfirmed), waits for SSH, runs
+`host_prep.sh` as root, sends the exact `source_sha` as a git bundle (no
+GitHub credentials reach the VM) with `instance.json` at mode 600, and runs
+`setup.sh` and `preflight.sh` as the `abacus` account. It ends by printing the
+SSH and notebook tunnel commands. Rerunning it reuses a running or stopped box
+instead of renting another.
+
+Restarting a stopped box, or reusing a running one that is past its runtime
+deadline or `max_total_usd` estimate, first prints the budget left and asks you
+to confirm you reviewed it. `--yes` never answers that question, because the
+review is the only place a person sees the spend so far; pass
+`--budget-reviewed` to state, for an unattended run, that you did. If `up`
+fails after it rented or resumed a box, the last thing it prints is the
+instance ID and the commands that stop or destroy it, because the box bills
+until one of them runs.
+
+`down --run <name>` copies `~/abacus/outputs/<name>/` from the VM to
+`vast-outputs/<name>/` (git-ignored), checks the file count and total size
+against the VM, and only then stops the box. Without `--run` it just stops.
+Run `down` at the end of the day, not between runs: stopping releases the GPU
+to other renters, and `start` waits until it is free again, which can take
+hours or never happen. A stopped box still bills for its disk; `down --destroy --run <name>` (or
+`--destroy --no-outputs` when there is nothing to keep) deletes it after a
+confirmation prompt and ends all charges. `--yes` skips only prompts, never
+the output check. `costs` shows hours, estimated spend, your caps and what is
+left under `max_total_usd`. The steps below are what these commands run, kept
+as the reference and as the fallback when one fails midway.
+
+### Provision an instance
+
+The versioned `infra/vast/instance.example.json` is the shared team default.
+It selects the recommended Ubuntu 22.04 VM template observed on 7 November
+2026, a 130 GB disk, one RTX 5090, a $1/hour offer ceiling, a six-hour
+initial session, and a $100 overall planning budget. At the hourly ceiling,
+the first active session estimates at most $6 before bandwidth or retained
+storage. Offer availability and prices must be checked again before renting.
+
+Copy this shared default into the ignored, operator-specific config. Register
+your public SSH key in Vast and set its fingerprint in
+`operator_ssh_key_fingerprint`. Set `source_sha` to the full commit you will
+check out on the VM; that commit must contain these setup scripts. The commit
+cannot be baked into its own versioned config, so each operator records it in
+the ignored copy. Confirm the selected template hash and image identity at
+planning time. The template name alone does not provide an immutable image
+identity. The API key and SSH private key stay on the operator's machine.
+
+The example's 32,000 MB GPU RAM and 64,000 MB system RAM minimums represent
+nominal 32 GB VRAM and 64 GB system RAM. Vast may report usable capacity below
+32,768 MB and 65,536 MB for hardware advertised at those sizes. The plan
+checks advertised offer capacity; check the actual VM allocation after create.
+
+```bash
+cp infra/vast/instance.example.json infra/vast/instance.json
+python3 scripts/vast/manage.py validate --config infra/vast/instance.json
+python3 scripts/vast/manage.py plan --config infra/vast/instance.json
+```
+
+Review the plan's offer ID, resources, price, and runtime estimate. Only after
+reviewing the exact offer, create the instance with its ID from the plan:
+
+```bash
+python3 scripts/vast/manage.py create --config infra/vast/instance.json \
+    --offer-id <offer-id> --acknowledge-manual-runtime
+```
+
+`create` rents a paid instance. `manage.py` keeps the instance ID and billing clock in `~/.abacus/vast/`, a directory it creates with owner-only permissions, and refuses to use one that other users can write to. The configured runtime and total values are
+pre-action checks; they are not provider-enforced limits or an automatic stop.
+The $100 value does not cap the account balance or cumulative charges. The
+operator must stop the instance manually, monitor actual spend, and destroy it
+after preserving outputs to end retained-storage charges. `status` and `start`
+report `cost_visibility`: hours since create, estimated spend at the recorded
+hourly rate for the hours the box ran plus the disk rate for the hours it was
+stopped (a state from before running time was tracked charges every hour at the
+GPU rate), and
+a warning once the runtime deadline or `max_total_usd` estimate is passed.
+`start` is cumulative: it refuses unless the estimated spend so far plus this
+start's worst case (hourly price times `max_runtime_hours`) fits under
+`max_total_usd`, and refuses when the recorded state cannot say what was spent.
+Running time is banked when `stop` or `reconcile` confirms the box stopped; if
+that was never confirmed, the open interval keeps counting at the GPU rate, which
+errs high. A box that ran an hour and then sat stopped for two days therefore
+costs about an hour of GPU plus its disk in the estimate and can still start to
+hand back its outputs. When the budget is genuinely used up, `start` says so:
+raise `max_total_usd` (never above $100) only after checking the Vast bill, or
+destroy the box and lose what is on it. Validation refuses `max_hourly_usd` above $5, `max_runtime_hours` above 72,
+and `max_total_usd` above $100 for a single run.
+
+A fresh VM logs you in as root. Prepare the host once from your local checkout
+before anything else:
+
+```bash
+ssh -p <port> root@<host> 'bash -s -- --operator abacus' < scripts/vast/host_prep.sh
+```
+
+It creates the unprivileged `abacus` account (docker group, root's SSH keys),
+installs the host commands setup and preflight call, and installs the pinned
+NVIDIA Container Toolkit, restarting Docker after a fresh install. Vast's
+`cuda-12.9.1-auto` VM image configures Docker's `nvidia` runtime but ships
+without the toolkit, so `docker run --gpus all` fails until this runs. Rerunning
+it on a prepared host installs nothing. It never installs drivers or Docker.
+
+It also stops automatic upgrades (the apt timers and `unattended-upgrades`,
+including a run already in flight) and holds the installed NVIDIA driver
+packages and the running kernel's packages, then checks `apt-mark showhold`
+lists them. An unattended upgrade once replaced the driver under a running box,
+so the loaded module no longer matched its library and every GPU call failed
+until a reboot. The NVIDIA Container Toolkit is pinned to one version at install
+but deliberately not held, so its security fixes stay installable by hand. With
+upgrades off and the driver and kernel held, apt delivers no security fixes for
+them: that is acceptable for a rental of hours or a day, not for a box kept for
+weeks. To take updates, release the holds and reboot afterwards:
+
+```bash
+sudo apt-mark unhold $(apt-mark showhold)
+sudo apt-get update && sudo apt-get upgrade
+sudo reboot
+```
+
+Host prep waits up to 5 minutes for the dpkg lock before it installs anything.
+If your SSH key has a passphrase, load it with `ssh-add` first. Log in as
+`abacus` for every later step.
+
+Run setup from a clean Abacus checkout at the configured source commit on the
+VM. Transfer the ignored `infra/vast/instance.json` config to that checkout
+over a protected channel, then prepare and check the runtime:
+
+```bash
+bash scripts/vast/setup.sh --root "$HOME/abacus"
+bash scripts/vast/preflight.sh --root "$HOME/abacus"
+```
+
+Setup stages the source read-only and preserves `$HOME/abacus/outputs` across
+reruns. If the runtime image is lost (`docker image prune`, say) and setup
+rebuilds it for the same source, the new image has a new ID: setup moves the
+old runtime manifest into `$HOME/abacus/provenance/superseded/` with a
+timestamp (not deleted) and records the new one, so `serve_notebook.py` still
+sees exactly one pinned image. A manifest for the same image ID whose contents
+differ is never rewritten: setup stops and says to inspect it and move it into
+`superseded/` yourself. The preflight checks host GPU and driver visibility, verifies the
+runtime image against its provenance, and runs a small float32 matrix multiply
+with networking disabled and source mounted read-only. It writes sanitized
+evidence under `$HOME/abacus/provenance/gpu-preflight-*.json`, including host
+architecture, GPU name and driver, compute capability, and pinned Torch/CUDA
+versions. It does not record environment variables or credentials. A passing
+preflight confirms CUDA execution inside the runtime; it does not show that an
+Abacus fit uses the GPU. This setup has no supported Abacus training launcher,
+so do not treat preflight success as a model run or GPU timing.
+
+### Open the VM notebook from a local computer
+
+After VM setup and preflight, the operator can start JupyterLab in the pinned
+GPU runtime from an SSH session on the VM. The helper verifies the staged
+source and image provenance, mounts source read-only and `/outputs` writable,
+and publishes Jupyter only on VM localhost. Keep this SSH session open:
+
+```bash
+python3 scripts/vast/serve_notebook.py --root "$HOME/abacus" --port 8888
+```
+
+On the local Mac, use the VM host and mapped SSH port shown in the Vast
+console. The operator's private key stays local:
+
+```bash
+ssh -i "$HOME/.ssh/abacus_vast_ed25519" -p <mapped-ssh-port> \
+    -N -L 127.0.0.1:8888:127.0.0.1:8888 <vm-user>@<vm-host>
+```
+
+**Recommended: connect local VS Code to this server.** With the tunnel open,
+open `notebook/Abacus_Unified_STGNN_FINAL.ipynb` in VS Code (Jupyter extension
+`ms-toolsai.jupyter`), choose **Select Kernel → Existing Jupyter Server**, and
+paste the tokenized `http://127.0.0.1:8888/...` URL printed on the VM. The
+notebook file stays in your local checkout, so cell edits save and commit as
+usual, while cells execute on the VM GPU. Paths inside cells resolve on the
+VM (`/work` read-only, `/outputs` writable). The kernel imports
+`src/abacus_core` and `notebook/*.py` from the staged commit, so a module edit
+takes effect only after you commit and push it, set `source_sha` to that
+commit, transfer it, and rerun `setup.sh`; a cached runtime image makes that a
+few minutes.
+
+Alternatively, open the same URL in a local browser. Its kernel runs on the VM with the pinned
+GPU runtime; the browser runs locally. Open
+`notebook/Abacus_Unified_STGNN_FINAL.ipynb` there. The staged source is
+read-only, so save experimental outputs under `/outputs` and edit committed
+notebook source in the local repository. This connection proves a remote
+kernel can start; an actual Abacus fit still needs its separate GPU-use test.
+
+To time a full headless run instead, execute every notebook cell in the same
+pinned runtime from an SSH session on the VM:
+
+```bash
+python3 scripts/vast/serve_notebook.py --root "$HOME/abacus" \
+    --execute "run-$(date -u +%Y%m%dT%H%M%SZ)"
+```
+
+A hung cell would otherwise bill until someone notices. `--max-hours <h>` (or
+`ABACUS_RUN_MAX_HOURS`) stops the run after that long, and when neither is given
+a headless run defaults to `rental.max_runtime_hours` from the staged
+`infra/vast/instance.json` (with a warning and no limit if that file is missing).
+Interactive JupyterLab has no limit at all, so stop the box when you finish. The
+container gets SIGTERM, the runner saves the notebook as far as it got, and
+`timing.json` records `timed_out: true` and exit code 124. Set it to the
+runtime you have left. `execute_notebook.py` also saves on SIGTERM, so a plain
+`docker stop` keeps the partial notebook.
+
+Both containers drop all capabilities, forbid privilege escalation, run as your
+user with a read-only root filesystem and a tmpfs `/tmp` (`HOME` is `/tmp`), and
+mount the source read-only. The headless run also has no network: the notebook
+reads only the staged source. JupyterLab keeps Docker's default bridge network,
+because its port is published through it, and has a writable `/outputs`. There
+is no memory or process limit, so an out-of-memory kernel can still take the
+VM's memory.
+
+Only `ABACUS_6A_*` variables set in that shell reach the container (plus
+`ABACUS_CODE_COMMIT`, taken from the staged commit marker when it is a 40-hex
+SHA), so a full-matrix run is, for example,
+`ABACUS_6A_FULL=1 ABACUS_6A_WORKERS=30 python3 scripts/vast/serve_notebook.py ... --execute <run>`.
+The test period also needs `ABACUS_6A_FREEZE` and `ABACUS_6A_EXPECT`, a verified
+freeze and its expected context as paths the container can read, and refuses to
+start without them (D-087).
+On the CPU (`ABACUS_6A_DEVICE` unset), the fit loop runs one-thread worker
+processes, so wall time scales with vCPUs; size `ABACUS_6A_WORKERS` a little
+below the vCPU count. `fit_workers` defaults to the smaller of 6 and the usable
+CPUs, and caps the count by host RAM (an estimated 2 GiB per worker, not
+measured), printing the cap. On CUDA, the registered path (DU-008), every
+spawned worker also holds its own CUDA context, plus the inputs of the groups
+in flight. We haven't measured GPU memory per worker; check `nvidia-smi` before
+raising `ABACUS_6A_WORKERS`. The forwarded settings are recorded in
+`timing.json`.
+
+Everything a run produces lands in `$HOME/abacus/outputs/<run>/`, even when a
+cell fails or the kernel dies: the executed notebook (saved after every cell,
+with each cell's start and end time in its `metadata.execution`),
+`notebook.log` (one line when each cell starts and ends, with its duration, and
+the full traceback on failure; `tail -f` it to watch progress), `run.log` (the
+container's own output, including kernel messages), `nvidia-smi.csv` and
+`timing.json`.
+`timing.json` records the source commit, runtime image ID, GPU names, GPU
+driver version (null if unavailable), UTC start time, wall-clock seconds
+(including container start), and the exit code; a failing cell gives a non-zero exit code. During the run a background
+`nvidia-smi` sampler writes `nvidia-smi.csv` (1 s interval) next to it, and
+`timing.json` adds `gpu_util_mean`, `gpu_util_max`, `gpu_mem_used_mib_max`
+(null without samples), `gpu_sampler_error`, and `cpu_count`; the container
+also sets `CUBLAS_WORKSPACE_CONFIG=:4096:8` and `PYTORCH_NVML_BASED_CUDA_CHECK=1`.
+`preflight.sh` additionally runs `python -m unittest discover -s tests/gpu` as the operator account
+in the pinned runtime when the staged source has `tests/gpu`, and fails if
+it fails or runs zero tests. The run name must not already
+exist. Copy the run directory off the VM before destroying the instance.
+
+The helper is operated by the VM account that built the Docker image. It is
+not a per-teammate launcher: sharing one Jupyter token would share one server
+and its output access. Team members need a separate managed runtime and output
+path before using their own notebook server.
+
+### Add or remove team keys
+
+Copy the team example to its ignored operator-specific file. Add each
+teammate's own public key; keep private keys on their owners' computers. Set
+the connection host and port, a non-root SSH account with non-interactive sudo
+access, the operator's local SSH identity and known-hosts file, and the remote
+launcher/output paths.
+
+```bash
+cp infra/vast/team.example.json infra/vast/team.json
+python3 scripts/vast/sync_access.py --config infra/vast/team.json
+```
+
+The default command reads the live host state and prints the access changes,
+member SSH commands, and configured paths. Review that output, then apply it
+by confirming the exact configured host:
+
+```bash
+python3 scripts/vast/sync_access.py --config infra/vast/team.json \
+    --apply --confirm-host <configured-host>
+```
+
+The access tool preserves the operator recovery key and unmanaged keys.
+Disabled or removed members cannot start new SSH sessions; existing sessions
+are not terminated. The tool reports `paths.launcher` and `paths.outputs`, but
+does not create those paths or provide a training launcher. Managed user
+homes are root-owned; keep writable outputs in the configured separate output
+directory.
+
+### Stop, recover, and preserve output
+
+Stop the recorded instance while retaining its disk, then confirm its status:
+
+```bash
+python3 scripts/vast/manage.py stop --config infra/vast/instance.json
+python3 scripts/vast/manage.py status --config infra/vast/instance.json
+```
+
+If a create or lifecycle operation has an uncertain result, use
+`python3 scripts/vast/manage.py reconcile --config infra/vast/instance.json`
+and inspect the account before confirming an absent resource. Stopped disks
+continue to incur storage charges until destruction.
+
+A stopped instance keeps its disk but not its GPU. If `start` reports
+"Required resources are currently unavailable, state change queued", another
+renter holds the GPU and the instance stays stopped until they release it;
+SSH and file copies are unavailable meanwhile. When
+`vastai search offers machine_id=<id>` returns no offer, destroy the instance
+and rent a new one with `session.sh up --offer-id <id>`. Keep the instance
+running through a working session so this cannot happen mid-task. Copy results that must
+survive instance removal to durable storage and verify the copy first; destroy
+permanently removes the instance's local outputs and requires a separate
+data-loss acknowledgement.
+
 ## The Docker image
 
 `Dockerfile` is a single-stage build from `python:3.12.8-slim-bookworm`,
@@ -124,6 +480,13 @@ independently tests `verify-local.sh`'s own orchestration logic (mount flags,
 failure propagation, argument rejection) by substituting a fake `docker`
 script on `PATH`, without needing a real Docker daemon.
 
+`tests/gpu` is a fourth directory that none of the above runs: it exercises the
+CUDA fit path on a real GPU and every test skips without one, so it passes
+trivially on a laptop and in CI. Run it on the GPU box with
+`python -m unittest discover -s tests/gpu`; the Vast preflight is meant to run
+it before any benchmark or registered run and to refuse to start if it fails.
+It does not compare CPU and CUDA forecasts: the registered run is CUDA-only (DU-008).
+
 A handful of test files spawn mypy subprocesses as typing canaries and share
 one on-disk incremental cache directory via `tests/shared/_mypy_cache.py`,
 because a cold `mypy --strict` invocation costs roughly 14x a warm one against
@@ -167,6 +530,36 @@ installed package tells type checkers that `abacus_core` ships inline
 annotations and should be type-checked when a consumer imports it, rather
 than treated as untyped.
 
+## The tuning CLI
+
+`python -m abacus_core.tuning` inspects the Tasks 6a.1 hyperparameter search
+and verifies a freeze document. No command fits a model, acquires data or
+reads a stored outcome: a command that cannot run refuses instead of printing
+a stand-in result.
+
+```bash
+python -m abacus_core.tuning --help
+python -m abacus_core.tuning plan            # active record, its digest and the fit budget
+python -m abacus_core.tuning registry        # the literal candidate tables and their digest
+python -m abacus_core.tuning check-freeze path/to/freeze.json [--expect expect.json] [--require-real]
+```
+
+`plan` prints the active baseline record's name, digest, readiness, cells,
+rounds and cross block, then the fit budget of all three approved records
+(24,000 for the active baseline, 11,760 and 5,880 for the two inactive
+de-escalation records). `registry` prints the head, neural, forecast-all, df
+floor, bridge, SARIMA and XGBoost tables plus the fixed constants, and ends
+with `registry_digest()`. `check-freeze` loads a document, verifies it against
+the approved registry, policy and plan — plus the data-dependent manifests,
+origin geometry and scoring masks when `--expect` supplies them — and exits 1
+on a contradiction; `--require-real` additionally applies the real gate, which
+refuses a test-only artefact, an incomplete result set and any expectation the
+caller did not supply.
+
+Outside Docker, run it through `uv run --no-sync python -m abacus_core.tuning`
+so it uses the project environment. The commands are read-only; nothing here
+authorises a real validation run.
+
 ## CI workflows
 
 Both workflows under `.github/workflows/` trigger on `pull_request` against
@@ -202,11 +595,38 @@ The shared-tests job has two tiers. The fast tier (`tests/shared`,
 `notebook/tests`, `tests/tooling`) runs on every non-draft pull request and
 takes a few minutes. The heavy tier (`tests/heavy`) executes the whole
 notebook once, end to end, and runs the 1,000-seed Granger sweeps; it takes
-over an hour. It runs when a pull request changes one of its inputs
+over two hours on CI. It runs nightly on `main` and on a manual dispatch,
+but not on a push to `main`. A pull request runs it only
+when it carries the `run-heavy` label and changes one of its inputs
 (`HEAVY_INPUTS` in `gate-scope.sh`: the notebook, `src/abacus_core/`,
 `data/`, `config/`, `resources/`, the harness helpers, the image and the
-shared workflow), nightly on `main`, and in the merge queue, but not on a
-push to `main`. A test belongs in `tests/heavy` when it takes minutes and
+shared workflow); adding the label re-runs the job. A nightly run that fails,
+is cancelled or times out opens an issue, or comments on the open one. While
+that issue is open, `abacus-shared-tests` fails on every pull request
+(`nightly-block.sh`), so nothing merges to `main`; the pull request that fixes
+the nightly run carries the `fixes-nightly` label, and closing the issue lifts
+the block (re-run a blocked pull request's checks afterwards). A pull request
+whose checks passed before the nightly run failed is not re-checked.
+
+**Run the heavy tier yourself before merging.** A pull request that changes
+the notebook or anything it reads (`HEAVY_INPUTS`) should pass the heavy tier
+once before it merges, so a break is caught on the branch rather than by the
+next nightly run. Do it after approval, on the commit you intend to merge,
+because a later push leaves the run behind:
+
+```bash
+gh workflow run shared-tests.yml --ref <branch>
+gh run list --workflow shared-tests.yml --branch <branch> --limit 1   # find the run
+```
+
+or Actions → Shared and notebook tests → Run workflow, choosing the branch.
+A manual run always runs the heavy tier. Adding the `run-heavy` label does the
+same from the pull request itself. Link the run in the PR's Testing section. The
+manual run reports `abacus-shared-tests` on that commit, so a failure there
+also shows on the pull request and blocks the merge. A docs-only or
+tooling-only pull request doesn't need it.
+
+A test belongs in `tests/heavy` when it takes minutes and
 what it proves cannot change unless one of those inputs does. Run it locally
 with `python scripts/run_required_suite.py tests/heavy` inside the image. This covers most
 of `verify-local.sh`'s steps 1–2, though it omits step 2's `python -m
@@ -228,6 +648,29 @@ way (isolated, hash-locked, `python -I -B`), just on bare metal instead of
 inside a container's `bash -se`; `verify-local.sh` reproduces this
 workflow's logic locally rather than folding these checks into the image's own
 dependency set.
+
+## Cloud GPU box
+
+No instance has been rented yet, so every field below is unfilled. Replace
+each placeholder when an instance exists.
+
+| Field | Value |
+|---|---|
+| Instance type | `<TODO: instance type>` |
+| Connection command | `<TODO: connection command>` |
+| Workdir | `<TODO: workdir>` |
+| Output location | `<TODO: output location>` |
+| Billing and shutdown owner | `<TODO: billing and shutdown owner>` |
+| Data retention | `<TODO: data retention>` |
+
+Facts that hold regardless of the instance:
+
+- The pinned image installs CPU-only Torch, so it does not use a GPU as built.
+- Ordinary Vast instances are containers with no Docker-in-Docker (see
+  [Vast.ai: manage instances](https://docs.vast.ai/guides/instances/manage-instances)),
+  so the project image cannot be run inside one with `docker run`.
+- Each person gets their own authorized access. No private keys go in the
+  repository or in chat.
 
 ## Editor setup
 
@@ -263,7 +706,9 @@ image `abacus-v5-contract-check`; substitute that name.
 Open the tokenized localhost URL printed in the terminal, open
 `notebook/Abacus_Unified_STGNN_FINAL.ipynb`, and use "Restart Kernel and Run
 All Cells." Edits save through the `/work` mount; no `ABACUS_*` environment
-variables are required. See `README.md`'s "Running the project" section for
+variables are required; the optional `ABACUS_GRAPH_WORKERS` (a positive integer) sets how many
+forked workers build the Arm 1 graphs in Tasks 3.1.2 and 3.4.1; unset, it is the
+usable CPUs minus one, capped by available memory. It changes no number (D-082). See `README.md`'s "Running the project" section for
 the full walkthrough, including how to regenerate the notebook's Python
 export after an edit.
 

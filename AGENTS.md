@@ -61,11 +61,19 @@ Read this before making changes.
     `python scripts/run_required_suite.py tests/shared notebook/tests tests/tooling`,
     followed by mypy for the shared package and required-suite runner even if
     a suite fails.
-    When a pull request changes the notebook or anything it reads, the same
-    job also runs the heavy tier, `tests/heavy` (one full notebook execution
-    and the 1,000-seed Granger sweeps, over an hour); that tier also runs
-    nightly on `main`. Do not add a test that executes the whole notebook or
-    sweeps many seeds to the three fast suites.
+    The heavy tier, `tests/heavy` (one full notebook execution and the
+    1,000-seed Granger sweeps, over two hours on CI), runs nightly on `main`,
+    not on pull requests. Add the `run-heavy` label to a pull request that
+    changes the notebook or anything it reads to run it there too; a failed
+    nightly run opens an issue, and while it is open `abacus-shared-tests`
+    fails on every pull request, so nothing merges to `main` until it is
+    closed; the pull request that fixes `main` carries the `fixes-nightly`
+    label. Before merging a pull request that changes the notebook or anything
+    it reads, run the heavy tier once on its final commit, after approval:
+    `gh workflow run shared-tests.yml --ref <branch>` (or Actions → Shared and
+    notebook tests → Run workflow), and link the run in the PR's Testing
+    section. Do not add a test that executes the whole
+    notebook or sweeps many seeds to the three fast suites.
   - **`abacus-csv-quality`** deliberately runs *outside* the project image,
     in a minimal `python -I` environment provisioned from
     `ci/requirements-csv-quality.lock` with `--require-hashes
@@ -220,6 +228,8 @@ matching `SKILL.md` before doing that task. Current skills:
 - `resolving-merge-conflicts`: bring `main` into a conflicting PR branch.
 - `fixing-ci-failures`: diagnose and fix a red `abacus-shared-tests` or
   `abacus-csv-quality` check.
+- `running-on-vast`: rent, prepare, and run on a Vast GPU VM, fetch the
+  outputs, and stop or destroy the box.
 
 The deterministic checks these skills rely on live in `scripts/code_map.py`
 (stdlib only, no Docker): `unused`, `docs` and `graph`.

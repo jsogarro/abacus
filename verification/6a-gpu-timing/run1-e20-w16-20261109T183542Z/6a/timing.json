@@ -1,0 +1,354 @@
+{
+  "period": "test",
+  "fits": 2560,
+  "workers": 4,
+  "frames": 312,
+  "frames_wall_s": 44.2,
+  "fits_wall_s": 678.2,
+  "fit_s_mean": 1.0,
+  "fit_s_max": 2.94,
+  "fit_hours": 0.71,
+  "fit_s_mean_by_case": {
+    "cpi_only": 1.0,
+    "forecast_all": 1.0
+  },
+  "epochs": [
+    20
+  ],
+  "hidden": [
+    16
+  ],
+  "device": "cuda",
+  "device_class": {
+    "cuda": "12.8",
+    "device": "cuda",
+    "driver": "580.95.05",
+    "gpu_name": "NVIDIA GeForce RTX 5090",
+    "torch": "2.8.0+cu128"
+  },
+  "peak_device_mib_max": 356.3,
+  "gpu_hours": 0.19,
+  "test_exclusions": 4,
+  "rank_deficient": [
+    {
+      "horizon": 3,
+      "fold_id": 40,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 41,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 42,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 43,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 44,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 45,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 46,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 47,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 48,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 49,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 50,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 51,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 52,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 53,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 54,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 55,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 56,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 57,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 58,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 59,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 60,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 61,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 62,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 63,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 64,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 65,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 66,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 67,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 68,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 69,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 70,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 71,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 72,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 73,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 74,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 75,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 76,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 77,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 78,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 79,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 80,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 81,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 82,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 83,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 84,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 85,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 86,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 87,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 88,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 89,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 90,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 91,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 92,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 93,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 94,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 95,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 96,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 97,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 98,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 99,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 100,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 101,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 102,
+      "arm": "arm1"
+    },
+    {
+      "horizon": 3,
+      "fold_id": 103,
+      "arm": "arm1"
+    }
+  ]
+}
