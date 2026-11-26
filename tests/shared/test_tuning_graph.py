@@ -20,8 +20,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing
+import pickle
 from pathlib import Path
 import unittest
+from unittest import mock
 
 import numpy as np
 import pandas as pd
@@ -29,6 +32,7 @@ import pandas as pd
 from abacus_core.experiment_contracts import ContractViolation
 from abacus_core.timing import FoldWindow
 from abacus_core.tuning import registry
+from abacus_core.model import graph_parallel as gp
 from abacus_core.tuning.graph import (
     CANONICAL_PREREQUISITES,
     GRAPH_BLOCK_MARKERS,
@@ -38,6 +42,8 @@ from abacus_core.tuning.graph import (
     build_graph,
     build_graphs_for_floors,
     build_namespace,
+    fixedb_keys_for,
+    same_edges,
     build_raw_pairs,
     extract_definition_source,
     filter_family,
@@ -252,6 +258,36 @@ class EligibilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.definitions = load_graph_definitions()
+
+    def test_the_permissive_floor_reads_fixedb_keys_a_higher_floor_never_sees(self) -> None:
+        changes, standardized = sparse_panel()
+        inputs = PairFamilyInputs(
+            changes=changes, standardized=standardized, fold=synthetic_fold(60, 3),
+            horizon=3, nodes=("A", "B", "C"),
+        )
+        low = fixedb_keys_for(inputs, self.definitions, floor=15)
+        high = fixedb_keys_for(inputs, self.definitions, floor=30)
+        self.assertTrue(high <= low)
+        self.assertTrue(low - high)
+        refs = gp.FrozenRefs({key: np.zeros(1) for key in high})
+        with self.assertRaisesRegex(KeyError, r"fixed-b key"):
+            build_graphs_for_floors(inputs, self.definitions, ref_cache=refs)
+        covered = gp.build_fixedb_refs(low, lambda n, L: np.zeros(4), 1, refs)
+        records = build_graphs_for_floors(inputs, self.definitions, ref_cache=covered)
+        self.assertEqual([record.floor for record in records], [15, 20, 30])
+
+    def test_key_discovery_skips_an_h1_family_without_running_it(self) -> None:
+        changes, standardized = sparse_panel()
+        inputs = PairFamilyInputs(
+            changes=changes, standardized=standardized, fold=synthetic_fold(60, 1),
+            horizon=1, nodes=("A", "B", "C"),
+        )
+        with mock.patch.object(type(self.definitions), "run_family", side_effect=AssertionError("ran")):
+            self.assertEqual(fixedb_keys_for(inputs, self.definitions), frozenset())
+
+    def test_same_edges_ignores_order(self) -> None:
+        self.assertTrue(same_edges((("B", "A"), ("A", "B")), (("A", "B"), ("B", "A"))))
+        self.assertFalse(same_edges((("A", "B"),), (("B", "A"),)))
 
     def test_lowering_the_floor_admits_more_pairs(self) -> None:
         changes, standardized = sparse_panel()
@@ -697,6 +733,54 @@ class InputContractTests(unittest.TestCase):
         with self.assertRaises(ContractViolation):
             build_graph(inputs, load_graph_definitions(), floor=25)
 
+
+class WorkerTransportTests(unittest.TestCase):
+    """A built record must survive the worker transport, not only exist in-process.
+
+    ``graph_parallel.parallel_map`` pickles every worker's result back to the
+    parent, and the bundle build fans out with one worker per ``(horizon, fold)``.
+    The record's ``p_raw`` and ``q_bh`` are ``MappingProxyType``, which is not
+    picklable, so a build that succeeds with one worker used to raise
+    ``TypeError: cannot pickle 'mappingproxy' object`` on any machine with more.
+    The default worker count is CPUs - 1, so that was the common case.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.definitions = load_graph_definitions()
+        changes, standardized = complete_panel()
+        cls.inputs = PairFamilyInputs(
+            changes=changes, standardized=standardized, fold=synthetic_fold(60, 1),
+            horizon=1, nodes=("A", "B", "C"),
+        )
+
+    def test_a_record_survives_a_round_trip_through_pickle(self) -> None:
+        record = build_graphs_for_floors(self.inputs, self.definitions)[0]
+        back = pickle.loads(pickle.dumps(record))
+        self.assertEqual(back.to_dict(), record.to_dict())
+        self.assertEqual(back.record_digest, record.record_digest)
+        self.assertEqual(back.final_edges_digest, record.final_edges_digest)
+
+    def test_the_mappings_are_still_immutable_after_the_round_trip(self) -> None:
+        record = pickle.loads(pickle.dumps(build_graphs_for_floors(self.inputs, self.definitions)[0]))
+        with self.assertRaises(TypeError):
+            record.p_raw[("A", "B")] = 0.5        # type: ignore[index]
+
+    @unittest.skipUnless(
+        "fork" in multiprocessing.get_all_start_methods(),
+        "graph_parallel.map_forked needs the fork start method",
+    )
+    def test_two_workers_return_the_same_records_as_one(self) -> None:
+        """The handoff the bundle build actually makes: fan out, pickle back, compare."""
+        def build(_: int):
+            return build_graphs_for_floors(self.inputs, self.definitions)
+
+        serial = build(0)
+        forked = gp.parallel_map(build, [0], 2)[0]
+        self.assertEqual([record.to_dict() for record in forked],
+                         [record.to_dict() for record in serial])
+        self.assertEqual([record.record_digest for record in forked],
+                         [record.record_digest for record in serial])
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

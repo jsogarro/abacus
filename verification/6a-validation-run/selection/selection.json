@@ -1,0 +1,1858 @@
+{
+  "bundle": {
+    "code_commit": "504d885a2bbce96a02608a21696d551762ab93d2",
+    "code_digest": "7da6a57e4d4f0b8654e4f75f5c3c2d91cfd6564d0c9ec8660511b67823eeff06",
+    "content_digest": "57098a279f72b796397d7bda783e6068e704f2edcbf89879aa7323239c259479",
+    "fold_set_digest": "f7c80f1cf554a0183a423fe7971c90e45e8da415fd6f17236b85e7d6edfd10ef",
+    "path": "/outputs/bundle-20261123T125416Z/bundle"
+  },
+  "device": "cuda",
+  "plan_digest": "dcea30990de94725990ede6f53f7158d7190caf77f7548c18ca038f226da6f81",
+  "prereg_hash": "b3c206d9c3a47c19de52518a748b41a08a38da2df007c562389e21ad8f98f814",
+  "registered_device": true,
+  "registry_digest": "7f39ad8bfe56601a5f84491f894251d47d90358c95b9b7dea4b6cbcf3ca08ecb",
+  "selection_digest": "393030b237da98273854f200e851298466bd2a75245de5c4cb672406853270e8",
+  "selections": [
+    {
+      "candidate_id": "C-A2-N9-G15",
+      "cell_id": "h1-cpi_only",
+      "df_floor": 15,
+      "head_id": "A2",
+      "horizon": 1,
+      "lambda_weight": 0.0,
+      "loss": 24.51505729150547,
+      "neural_id": "N9",
+      "supervision": "cpi_only",
+      "trace": [
+        {
+          "candidate_id": "H-A1",
+          "complete": true,
+          "eligible": false,
+          "loss": 26.507190660341735,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A2",
+          "complete": true,
+          "eligible": false,
+          "loss": 25.02167054853108,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A3",
+          "complete": true,
+          "eligible": false,
+          "loss": 28.077799630137143,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A4",
+          "complete": true,
+          "eligible": false,
+          "loss": 26.5549186617427,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A5",
+          "complete": true,
+          "eligible": false,
+          "loss": 29.06121089296757,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A6",
+          "complete": true,
+          "eligible": false,
+          "loss": 27.56110123020929,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "I-N1",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.554863025652402,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N10",
+          "complete": true,
+          "eligible": true,
+          "loss": 29.059539234078734,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N11",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.32103790484247,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N12",
+          "complete": true,
+          "eligible": true,
+          "loss": 28.969606886834622,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N2",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.554676598011497,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N3",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.554195284041853,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N4",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.55431857906903,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N5",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.55420003539248,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N6",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.43624207939986,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N7",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.44679508083103,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N8",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.468070468522114,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N9",
+          "complete": true,
+          "eligible": true,
+          "loss": 25.873609873303057,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "C-A2-N11-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.05512843182429,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N11-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.11947623526388,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N11-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.22239043584666,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 24.51505729150547,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 24.51800155261937,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N9-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 24.52759891197673,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N11-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.221324065148938,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N11-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.227834227882962,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 25.856260671890567,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 25.863597028963166,
+          "stage": "cross_block"
+        }
+      ]
+    },
+    {
+      "candidate_id": "C-A2-F16-G15",
+      "cell_id": "h1-forecast_all",
+      "df_floor": 15,
+      "head_id": "A2",
+      "horizon": 1,
+      "lambda_weight": 0.5,
+      "loss": 24.510894903954487,
+      "neural_id": "F16",
+      "supervision": "forecast_all",
+      "trace": [
+        {
+          "candidate_id": "H-A1",
+          "complete": true,
+          "eligible": false,
+          "loss": 26.507190660341735,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A2",
+          "complete": true,
+          "eligible": false,
+          "loss": 25.02167054853108,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A3",
+          "complete": true,
+          "eligible": false,
+          "loss": 28.077799630137143,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A4",
+          "complete": true,
+          "eligible": false,
+          "loss": 26.5549186617427,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A5",
+          "complete": true,
+          "eligible": false,
+          "loss": 29.06121089296757,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A6",
+          "complete": true,
+          "eligible": false,
+          "loss": 27.56110123020929,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "I-F13",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.445037309844984,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F14",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.441391396207948,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F15",
+          "complete": true,
+          "eligible": true,
+          "loss": 25.86765597788239,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F16",
+          "complete": true,
+          "eligible": true,
+          "loss": 25.829950097205927,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F17",
+          "complete": true,
+          "eligible": true,
+          "loss": 29.408504595730516,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F18",
+          "complete": true,
+          "eligible": true,
+          "loss": 29.77152207885191,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N1",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.55488929514087,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N10",
+          "complete": true,
+          "eligible": true,
+          "loss": 29.168835598042246,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N11",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.466554505098728,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N12",
+          "complete": true,
+          "eligible": true,
+          "loss": 28.652825765354354,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N2",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.554667430593806,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N3",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.554381213342406,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N4",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.554282376306976,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N5",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.553906105413844,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N6",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.438402159247122,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N7",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.443409706668586,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N8",
+          "complete": true,
+          "eligible": true,
+          "loss": 26.469912318657236,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N9",
+          "complete": true,
+          "eligible": true,
+          "loss": 25.856546373985143,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "C-A2-F16-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 24.510894903954487,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-F16-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 24.513458320897094,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-F16-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 24.51922976172202,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 24.512103989440664,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 24.514317331040857,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N9-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 24.525083038941677,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-F16-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 25.815823725049853,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-F16-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 25.8224834703103,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 25.844029478389796,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 25.850100362320987,
+          "stage": "cross_block"
+        }
+      ]
+    },
+    {
+      "candidate_id": "C-A2-N8-G30",
+      "cell_id": "h3-cpi_only",
+      "df_floor": 30,
+      "head_id": "A2",
+      "horizon": 3,
+      "lambda_weight": 0.0,
+      "loss": 13.733703483443236,
+      "neural_id": "N8",
+      "supervision": "cpi_only",
+      "trace": [
+        {
+          "candidate_id": "H-A1",
+          "complete": true,
+          "eligible": false,
+          "loss": 13.991022254777151,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A2",
+          "complete": true,
+          "eligible": false,
+          "loss": 13.738135946667379,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A3",
+          "complete": true,
+          "eligible": false,
+          "loss": 14.06194220052525,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A4",
+          "complete": true,
+          "eligible": false,
+          "loss": 13.819718643359257,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A5",
+          "complete": true,
+          "eligible": false,
+          "loss": 14.003954090203845,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A6",
+          "complete": true,
+          "eligible": false,
+          "loss": 13.906922433989484,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "I-N1",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.819744482691464,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N10",
+          "complete": true,
+          "eligible": true,
+          "loss": 17.52196690180037,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N11",
+          "complete": true,
+          "eligible": true,
+          "loss": 15.01356532693752,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N12",
+          "complete": true,
+          "eligible": true,
+          "loss": 15.787761474939309,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N2",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.819855967236991,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N3",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.820172039277827,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N4",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.819890876956567,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N5",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.820544817948326,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N6",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.825463515888142,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N7",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.835031379710498,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N8",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.813063147327078,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N9",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.852943627296817,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "C-A2-N8-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.735107235115029,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N8-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.734965616793652,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N8-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.733703483443236,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.75843743244485,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.75819657920957,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N9-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.777231069170972,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N8-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.814729682577394,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N8-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.814548404563096,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.848961430637116,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.847828092665578,
+          "stage": "cross_block"
+        }
+      ]
+    },
+    {
+      "candidate_id": "C-A2-N8-G30",
+      "cell_id": "h3-forecast_all",
+      "df_floor": 30,
+      "head_id": "A2",
+      "horizon": 3,
+      "lambda_weight": 0.2,
+      "loss": 13.731059906662674,
+      "neural_id": "N8",
+      "supervision": "forecast_all",
+      "trace": [
+        {
+          "candidate_id": "H-A1",
+          "complete": true,
+          "eligible": false,
+          "loss": 13.991022254777151,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A2",
+          "complete": true,
+          "eligible": false,
+          "loss": 13.738135946667379,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A3",
+          "complete": true,
+          "eligible": false,
+          "loss": 14.06194220052525,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A4",
+          "complete": true,
+          "eligible": false,
+          "loss": 13.819718643359257,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A5",
+          "complete": true,
+          "eligible": false,
+          "loss": 14.003954090203845,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A6",
+          "complete": true,
+          "eligible": false,
+          "loss": 13.906922433989484,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "I-F13",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.830898688880827,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F14",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.821934431155134,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F15",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.860138857268808,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F16",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.835549621270273,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F17",
+          "complete": true,
+          "eligible": true,
+          "loss": 17.160559504211292,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F18",
+          "complete": true,
+          "eligible": true,
+          "loss": 16.6282452152099,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N1",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.819771753782083,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N10",
+          "complete": true,
+          "eligible": true,
+          "loss": 17.012850294720067,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N11",
+          "complete": true,
+          "eligible": true,
+          "loss": 15.534550551833762,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N12",
+          "complete": true,
+          "eligible": true,
+          "loss": 15.720877964790162,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N2",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.819859910210962,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N3",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.820020099369009,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N4",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.819867076239598,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N5",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.820696886754227,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N6",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.82151159353304,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N7",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.83046253768629,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N8",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.8120394252905,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N9",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.85812735174157,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "C-A2-N8-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.732318452289316,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N8-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.732105610538888,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N8-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.731059906662674,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.748816650055812,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.748445065754122,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A2-N9-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.765289161757607,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N8-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.813795859564701,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N8-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.813497716534968,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.854052849926422,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 13.85353103729715,
+          "stage": "cross_block"
+        }
+      ]
+    },
+    {
+      "candidate_id": "C-A1-N9-G20",
+      "cell_id": "h6-cpi_only",
+      "df_floor": 20,
+      "head_id": "A1",
+      "horizon": 6,
+      "lambda_weight": 0.0,
+      "loss": 6.312610563885842,
+      "neural_id": "N9",
+      "supervision": "cpi_only",
+      "trace": [
+        {
+          "candidate_id": "H-A1",
+          "complete": true,
+          "eligible": false,
+          "loss": 6.346901964935875,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A2",
+          "complete": true,
+          "eligible": false,
+          "loss": 6.365200398575116,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A3",
+          "complete": true,
+          "eligible": false,
+          "loss": 6.432714476818034,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A4",
+          "complete": true,
+          "eligible": false,
+          "loss": 6.506479530723807,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A5",
+          "complete": true,
+          "eligible": false,
+          "loss": 6.455675206992801,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A6",
+          "complete": true,
+          "eligible": false,
+          "loss": 6.509971405139214,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "I-N1",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.506460563041855,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N10",
+          "complete": true,
+          "eligible": true,
+          "loss": 7.587077039952687,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N11",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.790324032970228,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N12",
+          "complete": true,
+          "eligible": true,
+          "loss": 7.353005347150458,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N2",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.506465422470371,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N3",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.506009056866763,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N4",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.506329145275926,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N5",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.506482777596822,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N6",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.500873772369375,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N7",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.510426046491976,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N8",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.502458041712299,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N9",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.469187276570136,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "C-A1-N6-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.333642659390978,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A1-N6-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.3336468019957675,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A1-N6-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.333647730944268,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A1-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.313575711244582,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A1-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.312610563885842,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A1-N9-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.313683190019531,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N6-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.5008501912894125,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N6-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.5008734178594905,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.473035723377593,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.469882303819741,
+          "stage": "cross_block"
+        }
+      ]
+    },
+    {
+      "candidate_id": "C-A1-F16-G30",
+      "cell_id": "h6-forecast_all",
+      "df_floor": 30,
+      "head_id": "A1",
+      "horizon": 6,
+      "lambda_weight": 0.5,
+      "loss": 6.28093647911221,
+      "neural_id": "F16",
+      "supervision": "forecast_all",
+      "trace": [
+        {
+          "candidate_id": "H-A1",
+          "complete": true,
+          "eligible": false,
+          "loss": 6.346901964935875,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A2",
+          "complete": true,
+          "eligible": false,
+          "loss": 6.365200398575116,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A3",
+          "complete": true,
+          "eligible": false,
+          "loss": 6.432714476818034,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A4",
+          "complete": true,
+          "eligible": false,
+          "loss": 6.506479530723807,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A5",
+          "complete": true,
+          "eligible": false,
+          "loss": 6.455675206992801,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A6",
+          "complete": true,
+          "eligible": false,
+          "loss": 6.509971405139214,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "I-F13",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.508346446743167,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F14",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.499607520602396,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F15",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.464381530047715,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F16",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.445142697847778,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F17",
+          "complete": true,
+          "eligible": true,
+          "loss": 7.390610588149606,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F18",
+          "complete": true,
+          "eligible": true,
+          "loss": 7.085181613505564,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N1",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.506465832301082,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N10",
+          "complete": true,
+          "eligible": true,
+          "loss": 7.301884623992588,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N11",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.786384715703769,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N12",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.963752281225019,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N2",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.506457686173128,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N3",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.5059384143293935,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N4",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.50637908061221,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N5",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.506583893947654,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N6",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.494206234419799,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N7",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.50694011539493,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N8",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.501034967128222,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N9",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.458952672572121,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "C-A1-F16-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.283761929627103,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A1-F16-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.282947781734549,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A1-F16-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.28093647911221,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A1-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.300408955360906,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A1-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.298847890873609,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A1-N9-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.298121857507835,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-F16-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.446623315535914,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-F16-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.44712018753144,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.461206076780599,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 6.461093618208979,
+          "stage": "cross_block"
+        }
+      ]
+    },
+    {
+      "candidate_id": "C-A3-N5-G15",
+      "cell_id": "h12-cpi_only",
+      "df_floor": 15,
+      "head_id": "A3",
+      "horizon": 12,
+      "lambda_weight": 0.0,
+      "loss": 2.6904590699415345,
+      "neural_id": "N5",
+      "supervision": "cpi_only",
+      "trace": [
+        {
+          "candidate_id": "H-A1",
+          "complete": true,
+          "eligible": false,
+          "loss": 2.695719611269015,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A2",
+          "complete": true,
+          "eligible": false,
+          "loss": 3.0207306883256004,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A3",
+          "complete": true,
+          "eligible": false,
+          "loss": 2.690651352123933,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A4",
+          "complete": true,
+          "eligible": false,
+          "loss": 3.024976557966719,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A5",
+          "complete": true,
+          "eligible": false,
+          "loss": 2.729045546466761,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A6",
+          "complete": true,
+          "eligible": false,
+          "loss": 3.072438821754142,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "I-N1",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0249806680459477,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N10",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.445405194365396,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N11",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.5992940920810557,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N12",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.6211749592049274,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N2",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.024990243930043,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N3",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.02488994944559,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N4",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.025014869415348,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N5",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0248401313892317,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N6",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.032627488761143,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N7",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0309746258456336,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N8",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.02780059766763,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N9",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0326893618240613,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "C-A3-N5-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 2.6904590699415345,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A3-N5-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 2.6904590699415345,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A3-N5-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 2.690463149673367,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A3-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 2.6947169874936,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A3-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 2.694716991760995,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A3-N9-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 2.6990103289689507,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N5-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0248208411575455,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N5-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0248208433188175,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.028311914861697,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0283119137828214,
+          "stage": "cross_block"
+        }
+      ]
+    },
+    {
+      "candidate_id": "C-A3-F14-G20",
+      "cell_id": "h12-forecast_all",
+      "df_floor": 20,
+      "head_id": "A3",
+      "horizon": 12,
+      "lambda_weight": 0.5,
+      "loss": 2.6842787150201692,
+      "neural_id": "F14",
+      "supervision": "forecast_all",
+      "trace": [
+        {
+          "candidate_id": "H-A1",
+          "complete": true,
+          "eligible": false,
+          "loss": 2.695719611269015,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A2",
+          "complete": true,
+          "eligible": false,
+          "loss": 3.0207306883256004,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A3",
+          "complete": true,
+          "eligible": false,
+          "loss": 2.690651352123933,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A4",
+          "complete": true,
+          "eligible": false,
+          "loss": 3.024976557966719,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A5",
+          "complete": true,
+          "eligible": false,
+          "loss": 2.729045546466761,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "H-A6",
+          "complete": true,
+          "eligible": false,
+          "loss": 3.072438821754142,
+          "stage": "head_screen"
+        },
+        {
+          "candidate_id": "I-F13",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.029394048986955,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F14",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0240993861276686,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F15",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0369981884402555,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F16",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0322307766540044,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F17",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.4324355784351783,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-F18",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.433559667183041,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N1",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0249805231136584,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N10",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.4217534078432177,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N11",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.4937115610092495,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N12",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.4270499464222293,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N2",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0249844179941343,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N3",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.024944440105957,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N4",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0250086638473883,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N5",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.024810909998652,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N6",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0322175674044067,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N7",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.026794695373561,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N8",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0259196717593806,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "I-N9",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0324418714557426,
+          "stage": "initial_profiles"
+        },
+        {
+          "candidate_id": "C-A3-F14-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 2.6843007560963117,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A3-F14-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 2.6842787150201692,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A3-F14-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 2.685884467839215,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A3-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 2.695839978253494,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A3-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 2.6959123080246212,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A3-N9-G30",
+          "complete": true,
+          "eligible": true,
+          "loss": 2.700133034689506,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-F14-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.021980157812481,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-F14-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0219989327551966,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G15",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.0294307474712276,
+          "stage": "cross_block"
+        },
+        {
+          "candidate_id": "C-A4-N9-G20",
+          "complete": true,
+          "eligible": true,
+          "loss": 3.029164637097179,
+          "stage": "cross_block"
+        }
+      ]
+    }
+  ],
+  "started_at_utc": "2026-11-23T13:48:11Z"
+}

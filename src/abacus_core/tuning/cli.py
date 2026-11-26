@@ -7,11 +7,11 @@ which prints the literal approved candidate tables and their canonical digest.
 Task 6a.1.3 adds ``check-freeze``, which loads a freeze document and verifies it
 against the approved registry, policy and plan — plus, when ``--expect`` supplies
 them, the data-dependent manifests, origin geometry and scoring masks.
-``run-validation`` invokes the staged search's entry point and fails closed: the
-canonical folds, panels and histories do not exist in this checkout, so the
-command reports the blocking readiness reasons and exits non-zero rather than
-fitting anything.  A command that cannot run must refuse rather than print a
-stand-in result.
+``run-validation`` loads a canonical input bundle, verifies it and runs the staged
+search over it, writing the per-cell selection with its trace.  It takes an
+explicit ``--device``: the registered validation run is CUDA-only (DU-008) and a
+default would let a CPU run produce a number that looks fine.  A command that
+cannot run refuses rather than printing a stand-in result.
 
 Importing this module has no side effects: nothing is read, printed or fitted
 until ``main`` is called.  The registry and freeze modules are imported inside
@@ -20,6 +20,8 @@ their commands so the ``plan`` path keeps the lighter import surface.
 from __future__ import annotations
 
 import argparse
+import hashlib
+import math
 from collections.abc import Sequence
 from pathlib import Path
 import sys
@@ -83,14 +85,136 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="also apply the real gate, which refuses a test-only or incomplete freeze",
     )
-    commands.add_parser(
-        "run-validation",
-        help="refuse the staged validation run until its canonical inputs exist",
-        description=(
-            "Attempt the DU-007 staged validation run.  The canonical folds, panels and "
-            "histories do not exist in this checkout, so the command reports the blocking "
-            "readiness reasons and exits non-zero without fitting anything."
+    check.add_argument(
+        "--inputs",
+        metavar="PATH",
+        default=None,
+        help=(
+            "optional canonical input bundle; when supplied, every cell's recorded graph "
+            "digests are compared with the bundle's own graphs, which is the check that the "
+            "freeze was selected on the graphs a run will actually fit"
         ),
+    )
+    validation = commands.add_parser(
+        "run-validation",
+        help="run the DU-007 staged validation search over a verified input bundle",
+        description=(
+            "Load and verify a canonical input bundle, run the DU-007 staged validation "
+            "search on it and write the per-cell selection with its trace.  The device is "
+            "mandatory because the registered run is CUDA-only (DU-008) and a silent "
+            "default would run it on the wrong one.  Nothing is frozen and no out-of-sample "
+            "fit is performed."
+        ),
+    )
+    validation.add_argument(
+        "--inputs",
+        metavar="PATH",
+        required=True,
+        help="the canonical input bundle written by the notebook's 6a.PREGATE2 cell",
+    )
+    validation.add_argument(
+        "--device",
+        choices=("cpu", "cuda"),
+        required=True,
+        help="the device to fit on; there is no default, so the artefact states which one ran",
+    )
+    validation.add_argument(
+        "--output",
+        metavar="PATH",
+        required=True,
+        help="where to write the selection and its trace, as JSON",
+    )
+    freeze = commands.add_parser(
+        "freeze",
+        help="build a freeze record from a verified bundle and a recorded selection",
+        description=(
+            "Load and verify a canonical input bundle and a selection written by "
+            "run-validation, then write the freeze record PR-3.12's out-of-sample run "
+            "needs.  The record is verified with check_freeze before it is written, so a "
+            "freeze this command produces has already passed the gate check-freeze applies. "
+            "Nothing is fitted."
+        ),
+    )
+    freeze.add_argument(
+        "--inputs", metavar="PATH", required=True, help="the canonical input bundle"
+    )
+    freeze.add_argument(
+        "--selection", metavar="PATH", required=True, help="the selection run-validation wrote"
+    )
+    freeze.add_argument(
+        "--expect",
+        metavar="PATH",
+        required=True,
+        help=(
+            "the expectation file; it must carry the data manifests, because a freeze "
+            "records the data it was selected on and this command cannot invent them"
+        ),
+    )
+    freeze.add_argument(
+        "--mase-reference",
+        metavar="PATH",
+        required=True,
+        help=(
+            "the MASE reference the selection was scored on, as JSON with reference_id, "
+            "scale_rule, sample_start, sample_end and digest; a freeze records it and this "
+            "command cannot invent it"
+        ),
+    )
+    freeze.add_argument(
+        "--benchmark-status",
+        metavar="PATH",
+        required=True,
+        help=(
+            "the benchmark rows as a JSON list of {benchmark_id, horizon, status, "
+            "candidate_id, detail, results_digest}; an empty list records that no benchmark "
+            "was evaluated, which is a first-class outcome"
+        ),
+    )
+    freeze.add_argument(
+        "--allow-cpu-selection",
+        action="store_true",
+        help=(
+            "allow a freeze from a non-CUDA selection; DU-008 makes the registered "
+            "validation run CUDA-only, so this is for a development freeze only"
+        ),
+    )
+    freeze.add_argument("--out", metavar="PATH", required=True, help="where to write the freeze")
+    freeze.add_argument(
+        "--freeze-id", metavar="ID", required=True, help="the record's identifier"
+    )
+    writers = commands.add_parser(
+        "write-freeze-inputs",
+        help="write the three freeze CLI inputs from recorded digests and the harness freeze",
+        description=(
+            "Write --mase-reference, --expect and/or --benchmark-status files the freeze "
+            "command already reads. Manifests are all five recorded digests or none; "
+            "missing ones are omitted, never invented. A selected bridge row is written "
+            "as not_evaluated. Nothing here builds a freeze or authorises out-of-sample."
+        ),
+    )
+    writers.add_argument("--mase-out", metavar="PATH", default=None, help="where to write the MASE reference JSON")
+    writers.add_argument(
+        "--mase-digest",
+        metavar="HEX",
+        default=None,
+        help="SHA-256 of the operator's MASE scale table; required with --mase-out",
+    )
+    writers.add_argument("--expect-out", metavar="PATH", default=None, help="where to write the expectation JSON")
+    for field in (
+        "code-digest", "data-digest", "backend-digest", "stationarity-digest", "overlap-pairs-digest",
+    ):
+        writers.add_argument(f"--{field}", metavar="HEX", default=None)
+    writers.add_argument(
+        "--benchmark-freeze",
+        metavar="PATH",
+        default=None,
+        help="root/benchmarks/freeze.json from the harness",
+    )
+    writers.add_argument(
+        "--benchmark-status-out",
+        metavar="PATH",
+        default=None,
+        help="where to write the benchmark-status JSON list",
     )
     return parser
 
@@ -191,7 +315,9 @@ def expected_context(expect_path: str | None) -> ExpectedContext:
     return ExpectedContext.approved(manifests=manifests, geometry=geometry, masks=masks)
 
 
-def _run_check_freeze_command(path: str, expect_path: str | None, require_real: bool) -> int:
+def _run_check_freeze_command(
+    path: str, expect_path: str | None, require_real: bool, inputs_path: str | None = None
+) -> int:
     from .freeze import FreezeViolation, check_freeze, load_frozen, require_frozen
 
     try:
@@ -222,6 +348,25 @@ def _run_check_freeze_command(path: str, expect_path: str | None, require_real: 
     )
     if not check.ok:
         return 1
+    if inputs_path is not None:
+        # D-092: the freeze records three graph digests per cell, and they mean nothing
+        # unless they are the digests of the graphs the run will fit.  This is the check
+        # #202 recorded as not yet possible.
+        from .bundle import BundleError, load_bundle, verify_freeze_graphs
+
+        try:
+            bundle = load_bundle(inputs_path)
+        except (BundleError, OSError) as error:
+            print(f"graph check: FAIL — the input bundle is unusable: {error}")
+            return 1
+        try:
+            verify_freeze_graphs(bundle, record)
+        except BundleError as error:
+            print(f"graph check: FAIL — {error}")
+            return 1
+        print(f"graph check: PASS against {inputs_path}")
+    else:
+        print("graph check: not run; pass --inputs to compare the freeze's graph digests")
     if require_real:
         try:
             require_frozen(record, expected)
@@ -232,34 +377,302 @@ def _run_check_freeze_command(path: str, expect_path: str | None, require_real: 
     return 0
 
 
-def _run_validation_command() -> int:
-    """Refuse the staged validation run until a canonical bundle is supplied.
+def _run_validation_command(inputs_path: str, device: str, output_path: str) -> int:
+    """Run the staged validation search over a verified bundle and record the selection.
 
-    ``canonical_provider()`` raises ``ReadinessError`` because nothing in this
-    checkout produces the bundle, so the command fails closed.  The staged runner
-    (:class:`~abacus_core.tuning.runner.ProviderStagedRunner`) is implemented and
-    is what will run once the bundle exists; this command still never substitutes
-    a stand-in result and never fits anything.
+    The bundle is verified before anything is fitted: its payload digests and manifest
+    are checked by ``load_bundle``, so the folds, frames, histories and graphs this run
+    reads are the ones the manifest names.  The bundle's recorded ``code_digest`` is
+    compared with the running tree, so a run cannot report a bundle a different tree
+    built.  ``--device`` is mandatory because the registered validation run is CUDA-only
+    (DU-008); a default would let a CPU run produce a number that looks fine, so a CPU
+    run says so in the artefact and on stdout.  Nothing is frozen and no out-of-sample
+    fit is performed — the freeze is 6a.1.3's own artefact and the OOS pass is PR-3.12's.
     """
-    from .providers import ReadinessError, canonical_provider, provider_readiness
+    import json
+    from datetime import datetime, timezone
 
-    readiness = provider_readiness(None)
+    from ..experiment_contracts import ExperimentRun
+    from ..model.device import cuda_determinism
+    from .bundle import BundleError, code_digest, load_bundle
+    from .providers import ReadinessError, canonical_provider
+    from .runner import ProviderStagedRunner
+    from .search import run_staged_search
+
     try:
-        canonical_provider()
-    except ReadinessError as error:
-        refusal = str(error)
-    else:
-        refusal = (
-            "a canonical bundle is available, but this command has no bundle path to load "
-            "it from; the staged runner is implemented and awaits that loader"
+        bundle = load_bundle(inputs_path)
+    except (BundleError, OSError) as error:
+        print(f"FAIL: the input bundle is unusable: {error}")
+        return 1
+    # The bundle names the tree it was built from; this run must be that tree, or the
+    # selection would report inputs no checked-out source can reproduce.
+    running = code_digest(Path(__file__).resolve().parents[3])
+    if running != bundle.manifest.code_digest:
+        print(
+            "FAIL: the bundle was built from another tree: recorded "
+            f"{bundle.manifest.code_digest}, running {running}"
         )
-    print("run-validation: refused")
-    print(f"readiness: {readiness.state}")
-    for reason in readiness.reasons:
-        print(f"  blocked: {reason}")
-    print(f"error: {refusal}")
-    print("fits performed: 0")
-    return 1
+        return 1
+    try:
+        provider = canonical_provider(bundle.inputs)
+    except ReadinessError as error:
+        print(f"FAIL: the provider refused the bundle: {error}")
+        return 1
+
+    if device != "cuda":
+        # DU-008 and Amendment 4 make the registered validation run CUDA-only. A CPU run
+        # is legal for a smoke test, so it is allowed rather than refused, but it says so
+        # here and in the artefact, and no freeze may be built from it without a decision.
+        print(
+            f"WARNING: device {device!r} is not the registered CUDA path (DU-008); "
+            "this selection is a smoke or development run and must not become a freeze"
+        )
+
+    plan = SearchPlan.baseline()
+    started_at = datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    prereg_hash = hashlib.sha256(
+        (Path(__file__).resolve().parents[3] / "docs" / "preregistration.md").read_bytes()
+    ).hexdigest()
+    # Recording the hash is not pinning it: without this comparison an edited
+    # pre-registration produces a selection that looks registered and is not.
+    frozen = ExperimentRun.FROZEN_PREREG_HASH
+    if frozen is not None and prereg_hash != frozen:
+        print(
+            "FAIL: docs/preregistration.md is not the frozen pre-registration: "
+            f"recorded {frozen}, running {prereg_hash}"
+        )
+        return 1
+    print(f"bundle: {inputs_path}")
+    print(f"content digest: {bundle.manifest.content_digest}")
+    print(f"code commit: {bundle.manifest.code_commit}")
+    print(f"code digest: {bundle.manifest.code_digest} (matches the running tree)")
+    print(f"preregistration: {prereg_hash}")
+    print(f"started: {started_at}")
+    print(f"device: {device}")
+    print(f"plan: {plan.name} ({plan.digest})")
+    try:
+        with cuda_determinism(device):
+            run = run_staged_search(plan, ProviderStagedRunner(provider, device=device))
+    except (RuntimeError, ValueError, AssertionError) as error:
+        print(f"FAIL: the staged search did not complete: {error}")
+        return 1
+
+    document = {
+        "plan_digest": run.plan_digest,
+        "registry_digest": run.registry_digest,
+        "device": device,
+        "registered_device": device == "cuda",
+        "prereg_hash": prereg_hash,
+        "started_at_utc": started_at,
+        "bundle": {
+            "path": str(Path(inputs_path).resolve()),
+            "content_digest": bundle.manifest.content_digest,
+            "fold_set_digest": bundle.manifest.fold_set_digest,
+            "code_digest": bundle.manifest.code_digest,
+            "code_commit": bundle.manifest.code_commit,
+        },
+        "selections": [
+            {
+                "cell_id": selection.cell.cell_id,
+                "horizon": int(selection.cell.horizon),
+                "supervision": selection.cell.supervision,
+                "candidate_id": selection.candidate_id,
+                "head_id": selection.settings.head_id,
+                "neural_id": selection.settings.neural_id,
+                "lambda_weight": selection.settings.lambda_weight,
+                "df_floor": selection.settings.df_floor,
+                "loss": selection.loss,
+                "trace": [
+                    {
+                        "candidate_id": entry.candidate_id,
+                        "stage": entry.stage,
+                        # An unavailable loss is written as null: a diverged candidate has
+                        # no finite pooled MSE, and Infinity is not valid JSON.
+                        "loss": entry.loss if math.isfinite(entry.loss) else None,
+                        "complete": bool(entry.complete),
+                        "eligible": bool(entry.eligible),
+                    }
+                    for entry in selection.trace
+                ],
+            }
+            for selection in run.selections
+        ],
+    }
+    # The seal covers the whole document, so an edit to any field -- the device above all
+    # -- is caught by `build_freeze` rather than trusted.  The receipt is the hash of the
+    # bytes just written, so it cannot live inside those bytes.
+    from .freeze_build import SELECTION_SEAL_FIELD, selection_seal, write_selection_receipt
+
+    document[SELECTION_SEAL_FIELD] = selection_seal(document)
+    payload = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    Path(output_path).write_bytes(payload)
+    file_sha = write_selection_receipt(output_path, started_at)
+
+    print("selections:")
+    for selection in run.selections:
+        print(
+            f"  {selection.cell.cell_id}: {selection.candidate_id} "
+            f"loss={selection.loss:.6g} floor={selection.settings.df_floor}"
+        )
+    print(f"head-screen evaluations: {run.head_screen_evaluations}")
+    print(f"selection written to: {output_path}")
+    print(f"selection sha256: {file_sha}")
+    print(f"receipt written to: {output_path}.sha256")
+    return 0
+
+
+def _run_freeze_command(
+    inputs_path: str,
+    selection_path: str,
+    expect_path: str,
+    mase_path: str,
+    benchmark_path: str,
+    out_path: str,
+    freeze_id: str,
+    allow_cpu_selection: bool = False,
+) -> int:
+    """Build a freeze record from a verified bundle and a recorded selection.
+
+    The record is verified with ``check_freeze`` before it is written, so a freeze this
+    command produces has already passed the gate ``check-freeze`` applies.  It fits
+    nothing and reads no provider data.
+    """
+    import json
+
+    from .bundle import BundleError, load_bundle
+    from .freeze import BenchmarkFreeze, FreezeViolation, MaseReference, write_freeze
+    from .freeze_build import FreezeBuildError, build_freeze
+
+    def load(path: str, what: str) -> object:
+        try:
+            return json.loads(Path(path).read_bytes())
+        except (OSError, ValueError) as error:
+            raise FreezeBuildError(f"the {what} is unreadable: {error}") from error
+
+    try:
+        bundle = load_bundle(inputs_path)
+    except (BundleError, OSError) as error:
+        print(f"FAIL: the input bundle is unusable: {error}")
+        return 1
+    try:
+        selection = load(selection_path, "selection")
+        if not isinstance(selection, dict):
+            raise FreezeBuildError("the selection must be a JSON object")
+        reference = load(mase_path, "MASE reference")
+        if not isinstance(reference, dict):
+            raise FreezeBuildError("the MASE reference must be a JSON object")
+        rows = load(benchmark_path, "benchmark status")
+        if not isinstance(rows, list):
+            raise FreezeBuildError("the benchmark status must be a JSON list")
+        expected = expected_context(expect_path)
+        record = build_freeze(
+            bundle,
+            selection,
+            expected,
+            freeze_id=freeze_id,
+            allow_unregistered_device=allow_cpu_selection,
+            mase_reference=MaseReference(
+                reference_id=str(reference["reference_id"]),
+                scale_rule=str(reference["scale_rule"]),
+                sample_start=str(reference["sample_start"]),
+                sample_end=str(reference["sample_end"]),
+                digest=str(reference["digest"]),
+            ),
+            benchmarks=tuple(
+                BenchmarkFreeze(
+                    benchmark_id=str(row["benchmark_id"]),
+                    horizon=int(row["horizon"]),
+                    status=row["status"],
+                    candidate_id=None if row.get("candidate_id") is None else str(row["candidate_id"]),
+                    detail=str(row["detail"]),
+                    results_digest=(
+                        None if row.get("results_digest") is None else str(row["results_digest"])
+                    ),
+                )
+                for row in rows
+            ),
+            selection_path=selection_path,
+        )
+    except (FreezeBuildError, FreezeViolation, KeyError, TypeError, ValueError) as error:
+        print(f"FAIL: {error}")
+        return 1
+    try:
+        digest = write_freeze(record, out_path)
+    except FreezeViolation as error:
+        print(f"FAIL: {error}")
+        return 1
+
+    print(f"freeze: {record.freeze_id}")
+    print(f"digest: {digest}")
+    print(f"selection sha256: {record.selection_sha256}")
+    print(f"selection started: {record.selection_started_at_utc}")
+    print(f"cells: {len(record.cells)}")
+    print(f"benchmarks: {len(record.benchmarks)}")
+    print(f"test-only: {'yes' if record.test_only else 'no'}")
+    print(f"complete: {'yes' if record.complete else 'no'}")
+    for cell in record.cells:
+        print(
+            f"  {cell.cell.cell_id}: {cell.selected_candidate_id} "
+            f"floor={cell.selected.df_floor} folds={len(cell.folds)}"
+        )
+    print(f"written to: {out_path}")
+    return 0
+
+
+def _run_write_freeze_inputs_command(arguments: argparse.Namespace) -> int:
+    """Write the freeze CLI's three input files from recorded values. Does not freeze."""
+    from .freeze_build import (
+        FreezeBuildError,
+        approved_mase_reference,
+        assemble_expect,
+        benchmark_status_from_harness,
+        write_freeze_input,
+    )
+
+    wrote: list[str] = []
+    try:
+        if arguments.mase_out is not None:
+            if arguments.mase_digest is None:
+                raise FreezeBuildError("--mase-out requires --mase-digest")
+            write_freeze_input(arguments.mase_out, approved_mase_reference(digest=arguments.mase_digest).to_dict())
+            wrote.append(f"mase-reference: {arguments.mase_out}")
+        manifests = {
+            "code_digest": arguments.code_digest,
+            "data_digest": arguments.data_digest,
+            "backend_digest": arguments.backend_digest,
+            "stationarity_digest": arguments.stationarity_digest,
+            "overlap_pairs_digest": arguments.overlap_pairs_digest,
+        }
+        supplied = {name: value for name, value in manifests.items() if value is not None}
+        if arguments.expect_out is not None:
+            write_freeze_input(
+                arguments.expect_out,
+                assemble_expect(manifests=supplied or None),
+            )
+            wrote.append(f"expect: {arguments.expect_out}")
+        if arguments.benchmark_status_out is not None:
+            if arguments.benchmark_freeze is None:
+                raise FreezeBuildError("--benchmark-status-out requires --benchmark-freeze")
+            from ..model.artefacts import read_benchmark_freeze
+
+            freeze_path = Path(arguments.benchmark_freeze)
+            if freeze_path.name != "freeze.json" or freeze_path.parent.name != "benchmarks":
+                raise FreezeBuildError("--benchmark-freeze must be a path ending in benchmarks/freeze.json")
+            stored = read_benchmark_freeze(freeze_path.parent.parent)
+            write_freeze_input(
+                arguments.benchmark_status_out,
+                list(benchmark_status_from_harness(stored.configs)),
+            )
+            wrote.append(f"benchmark-status: {arguments.benchmark_status_out}")
+    except (FreezeBuildError, OSError, ValueError) as error:
+        print(f"FAIL: {error}")
+        return 1
+    if not wrote:
+        print("FAIL: name at least one of --mase-out, --expect-out, --benchmark-status-out")
+        return 1
+    for line in wrote:
+        print(f"wrote {line}")
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -271,9 +684,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _run_registry_command()
     if arguments.command == "check-freeze":
         return _run_check_freeze_command(
-            arguments.path, arguments.expect, arguments.require_real
+            arguments.path, arguments.expect, arguments.require_real, arguments.inputs
         )
     if arguments.command == "run-validation":
-        return _run_validation_command()
+        return _run_validation_command(arguments.inputs, arguments.device, arguments.output)
+    if arguments.command == "freeze":
+        return _run_freeze_command(
+            arguments.inputs,
+            arguments.selection,
+            arguments.expect,
+            arguments.mase_reference,
+            arguments.benchmark_status,
+            arguments.out,
+            arguments.freeze_id,
+            arguments.allow_cpu_selection,
+        )
+    if arguments.command == "write-freeze-inputs":
+        return _run_write_freeze_inputs_command(arguments)
     parser.error(f"unknown command {arguments.command!r}")
     return 2

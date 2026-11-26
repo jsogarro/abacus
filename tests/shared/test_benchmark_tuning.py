@@ -10,7 +10,8 @@ from abacus_core import timing
 from abacus_core.benchmarks.harness import BENCHMARK_FRAME_COLUMNS
 from abacus_core.benchmarks.tuning import (
     BRIDGE_CANDIDATES, SARIMA_ORDER_RULES, XGBOOST_CANDIDATES,
-    freeze_selection, select_candidate, validation_required_mask, verify_freeze,
+    fallback_ids_at_horizon, freeze_selection, sarima_fallback_frame, select_candidate,
+    test_required_mask, validation_required_mask, verify_freeze,
 )
 from abacus_core.tuning.benchmarks import SARIMA_ORDER_RULES as REGISTERED_SARIMA_RULES
 from abacus_core.tuning.registry import BRIDGE_PROFILES, XGBOOST_PROFILES
@@ -111,6 +112,93 @@ class ValidationRequiredMaskTests(unittest.TestCase):
             validation_required_mask(folds, 3, trim)
 
 
+class TestPeriodRequiredMaskTests(unittest.TestCase):
+    def setUp(self):
+        self.h = 1
+        self.folds = _quarterly_folds(self.h, periods=300)
+        self.test_origins = {
+            (fold.fold_id, self.h, fold.month_ends[position]): fold.month_ends[position]
+            for fold in self.folds for position in fold.test_positions
+            if fold.month_ends[position] > pd.Timestamp("2009-12-31")
+        }
+        self.assertGreater(len(self.test_origins), 3)
+        origins = sorted(set(self.test_origins.values()))
+        self.unrealised = origins[-2:]
+        self.target = pd.DataFrame({
+            "origin": origins,
+            "target_value": [1.0] * (len(origins) - 2) + [np.nan, np.nan],
+        })
+
+    def test_every_realised_test_origin_is_required_with_its_own_fold(self):
+        required = test_required_mask(self.folds, self.h, self.target)
+        expected = {key for key, origin in self.test_origins.items() if origin not in self.unrealised}
+        self.assertEqual(required, expected)
+
+    def test_only_test_period_origins_appear(self):
+        required = test_required_mask(self.folds, self.h, self.target)
+        self.assertTrue(all(origin > pd.Timestamp("2009-12-31") for _, _, origin in required))
+
+    def test_unrealised_labels_are_excluded_by_default_and_kept_when_the_switch_is_off(self):
+        kept = test_required_mask(self.folds, self.h, self.target, exclude_unrealised=False)
+        self.assertEqual(set(self.test_origins), kept)
+        excluded = test_required_mask(self.folds, self.h, self.target)
+        self.assertEqual({origin for _, _, origin in set(self.test_origins) - excluded}, set(self.unrealised))
+
+    def test_an_origin_absent_from_the_target_frame_counts_as_unrealised(self):
+        short = self.target.iloc[:-5]
+        required = test_required_mask(self.folds, self.h, short)
+        self.assertTrue(all(origin in set(short["origin"]) for _, _, origin in required))
+
+
+class SarimaFallbackFrameTests(unittest.TestCase):
+    """One row per (period, h, candidate, fold) that fell back, and nothing else."""
+
+    def setUp(self):
+        # Validation: S1 fell back at h=1 on folds 3 and 4 and at h=3 on fold 3; S2 at h=3 on fold 9;
+        # S3 never fell back. Test: fold 7 at h=1 and fold 8 at h=3 fell back under the winner.
+        self.validation = {
+            "S1": {(3, 1): "m", (4, 1): "m", (3, 3): "m"},
+            "S2": {(9, 3): "m"},
+            "S3": {},
+        }
+        self.test = {1: {(7, 1): "m"}, 3: {(8, 3): "m"}}
+        self.winners = {1: "S1", 3: "S2"}
+
+    def _rows(self, **overrides):
+        args = {"validation": self.validation, "test": self.test, "winners": self.winners}
+        args.update(overrides)
+        frame = sarima_fallback_frame(args["validation"], args["test"], args["winners"])
+        self.assertEqual(list(frame.columns), ["period", "h", "candidate_id", "fold_id"])
+        return sorted(map(tuple, frame.to_records(index=False).tolist()))
+
+    def test_exactly_the_planted_rows_and_no_others(self):
+        self.assertEqual(self._rows(), sorted([
+            ("validation", 1, "S1", 3), ("validation", 1, "S1", 4), ("validation", 3, "S1", 3),
+            ("validation", 3, "S2", 9),
+            ("test", 1, "S1", 7), ("test", 3, "S2", 8),
+        ]))
+
+    def test_validation_rows_survive_without_test_fallbacks(self):
+        self.assertEqual({row[0] for row in self._rows(test={})}, {"validation"})
+
+    def test_test_rows_survive_without_validation_fallbacks(self):
+        self.assertEqual({row[0] for row in self._rows(validation={})}, {"test"})
+
+    def test_an_h1_fold_does_not_leak_into_h6(self):
+        rows = self._rows(winners={1: "S1", 6: "S1"}, test={1: {(7, 1): "m"}, 6: {(7, 1): "m"}})
+        self.assertEqual([row for row in rows if row[1] == 6], [])
+
+    def test_a_test_row_carries_the_winner_not_a_losing_candidate(self):
+        rows = self._rows()
+        self.assertIn(("test", 3, "S2", 8), rows)
+        self.assertNotIn(("test", 3, "S1", 8), rows)
+
+    def test_no_fallbacks_gives_an_empty_frame_with_the_columns(self):
+        frame = sarima_fallback_frame({"S1": {}}, {}, {1: "S1"})
+        self.assertTrue(frame.empty)
+        self.assertEqual(list(frame.columns), ["period", "h", "candidate_id", "fold_id"])
+
+
 class SelectCandidateTests(unittest.TestCase):
     def setUp(self):
         self.required = {
@@ -165,6 +253,56 @@ class SelectCandidateTests(unittest.TestCase):
         }
         result = select_candidate("bridge", 6, self.required, evaluations)
         self.assertEqual(result.selected_candidate_id, "A")
+
+    def test_the_tie_break_is_string_order_not_natural_order(self):
+        """`S10` sorts before `S2` as text; a natural-order mutant would pick `S2`."""
+        evaluations = {
+            "S2": self._complete_frame([1.0, 1.0, 1.0]),
+            "S10": self._complete_frame([1.0, 1.0, 1.0]),
+        }
+        result = select_candidate("sarima", 6, self.required, evaluations)
+        self.assertEqual(result.selected_candidate_id, "S10")
+
+    def test_the_fallback_folds_are_recorded_against_their_candidate(self):
+        evaluations = {
+            "S1": self._complete_frame([1.0, 1.0, 1.0]),
+            "S2": self._complete_frame([2.0, 2.0, 2.0]),
+        }
+        result = select_candidate(
+            "sarima", 6, self.required, evaluations, fallbacks={"S2": (3, 7)}
+        )
+        recorded = {row.candidate_id: row for row in result.trace}
+        self.assertEqual(recorded["S1"].fallback_folds, ())
+        self.assertEqual(recorded["S1"].n_fallback, 0)
+        self.assertEqual(recorded["S2"].fallback_folds, (3, 7))
+        self.assertEqual(recorded["S2"].n_fallback, 2)
+        # The label is evidence, never a scoring input: S2 still loses on MSE.
+        self.assertEqual(result.selected_candidate_id, "S1")
+
+    def test_each_horizon_is_handed_only_its_own_fallback_folds(self):
+        # S2 fell back on two folds at h=1 and one at h=6. Each selection sees only its own.
+        recorded = {"S2": {(1, 1): True, (4, 1): True, (2, 6): True}}
+        evaluations = {"S2": self._complete_frame([1.0, 1.0, 1.0])}
+        at_h1 = fallback_ids_at_horizon(recorded, 1)
+        at_h6 = fallback_ids_at_horizon(recorded, 6)
+        self.assertEqual(at_h1, {"S2": (1, 4)})
+        self.assertEqual(at_h6, {"S2": (2,)})
+        h1 = select_candidate("sarima", 1, self.required, evaluations, fallbacks=at_h1)
+        h6 = select_candidate("sarima", 6, self.required, evaluations, fallbacks=at_h6)
+        self.assertEqual(h1.trace[0].fallback_folds, (1, 4))
+        self.assertEqual(h1.trace[0].n_fallback, 2)
+        self.assertEqual(h6.trace[0].fallback_folds, (2,))
+        self.assertEqual(h6.trace[0].n_fallback, 1)
+
+    def test_fallback_folds_for_an_unevaluated_candidate_are_refused(self):
+        evaluations = {"S1": self._complete_frame([1.0, 1.0, 1.0])}
+        with self.assertRaisesRegex(ValueError, "were not evaluated"):
+            select_candidate("sarima", 6, self.required, evaluations, fallbacks={"S9": (1,)})
+
+    def test_a_repeated_fallback_fold_is_refused(self):
+        evaluations = {"S1": self._complete_frame([1.0, 1.0, 1.0])}
+        with self.assertRaisesRegex(ValueError, "repeat a fold id"):
+            select_candidate("sarima", 6, self.required, evaluations, fallbacks={"S1": (2, 2)})
 
     def test_empty_required_raises(self):
         with self.assertRaisesRegex(ValueError, "required validation mask is empty"):

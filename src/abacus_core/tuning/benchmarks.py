@@ -12,8 +12,9 @@ What is implemented here, and what is not
 ----------------------------------------
 * **SARIMA** — :func:`sarima_adapter` runs the C.5 fixed numerical ladder and
   reuses :class:`~abacus_core.benchmarks.sarima_baseline.SARIMABenchmark` for
-  the state-update/forecast contract.  S1-S3 are the printed orders; S4 is the
-  72-order training-only AICc search.
+  the state-update/forecast contract.  S1-S3 are the printed orders, fitted by
+  ``fit_with_ladder``; S4 is the 72-order training-only AICc search,
+  ``select_order_by_aicc``.
 * **XGBoost** — :func:`xgboost_adapter` maps an X1-X13 row onto the pinned
   CPU parameter set and reuses
   :class:`~abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark`.
@@ -32,29 +33,28 @@ What is implemented here, and what is not
   there is no adapter and no fitting to do; they appear in the catalogue as
   ``fixed`` so "all six identities" is a checkable list rather than a claim.
 
-Why the ladder lives here rather than in the benchmark module
-------------------------------------------------------------
-``SARIMABenchmark.fit`` calls ``model.fit(disp=False)`` with statsmodels' own
-single default optimiser.  C.5 fixes a three-rung policy (L-BFGS with 200
-iterations, then Nelder-Mead with 1000, then Powell with 1000) and requires the
-attempt record, so the ladder has to be driven from here.  The accepted fit is
-then wrapped in the canonical :class:`SARIMABenchmark` dataclass, which is what
-keeps ``predict``'s real-time state update and the ``(1200/h)(ln P_hat_(t+h) -
-ln P_hat_t)`` target identical to every other arm.  Refitting through
-``SARIMABenchmark.fit`` after a Powell acceptance would re-run only the default
-optimiser and could fail an order the policy already accepted, which is why the
-accepted result is wrapped instead.
+One ladder, at every stage
+--------------------------
+C.5 fixes a three-rung policy (L-BFGS with 200 iterations, then Nelder-Mead with
+1000, then Powell with 1000), "accept only convergence, stable roots and finite
+forecasts", and requires the attempt record (DU-009).  It is fixed numerical
+policy, not a tuning axis, so the validation folds and the test folds run the
+same one: ``benchmarks.sarima_baseline``'s ``fit_with_ladder`` for S1-S3 and
+``select_order_by_aicc`` for S4, both walking the same rung loop.  This module
+calls them and maps their attempt records into its own trace; it fits nothing
+itself.
 
 A failed order is a recorded failure, never a quietly better-looking number
 ----------------------------------------------------------------------------
-Every rung of every attempted order is recorded.  An order that does not
-converge, whose AR/MA roots sit inside the unit circle, whose forecast is not
-finite or whose AICc is undefined is *excluded* from the IC ranking and stays
-excluded; S4 does not retry it with a friendlier order.  When every attempt of
-a fixed rule or of the whole S4 family fails, the S1 airline ladder is tried
-once and the substitution is labelled (``fallback=True``); if that fails too the
-failure is raised, because an airline failure is not a guarantee that some
-other forecast exists.
+Every rung of every attempted order is recorded.  A rung that does not
+converge, whose AR/MA roots sit inside the unit circle or whose forecast is not
+finite fails.  An S4 order whose AICc is not finite cannot be ranked, so it is
+*excluded* from the IC ranking and stays excluded; S4 does not retry it with a
+friendlier order.  A fixed rule is not ranked, so its AICc need not be finite.
+When every rung of a fixed rule, or every S4 order, fails, the S1 airline
+ladder is tried once and the substitution is labelled (``fallback=True``); if
+that fails too the failure is raised, because an airline failure is not a
+guarantee that some other forecast exists.
 
 No I/O, and CPU only
 --------------------
@@ -77,15 +77,19 @@ from typing import Final, Literal, Protocol, cast
 import numpy as np
 from numpy.typing import NDArray
 import pandas as pd
-from statsmodels.tsa.statespace.sarimax import SARIMAX
 
 from ..benchmarks.sarima_baseline import (
     AICC_METHOD_LADDER,
     AICC_METHOD_MAXITER,
     DEFAULT_ORDER,
     DEFAULT_SEASONAL_ORDER,
+    LADDER_START,
+    AicOrderRecord,
+    AicSearchAttempt,
     SARIMABenchmark,
-    _assert_fit_is_stable,
+    SarimaOrderSearchResult,
+    fit_with_ladder,
+    select_order_by_aicc,
 )
 from ..benchmarks.xgboost_baseline import FullPoolXGBoostBenchmark, _require_cpu
 from ..experiment_contracts import ContractViolation, Forecast
@@ -374,119 +378,6 @@ def _training_log_levels(
     return cast(NDArray[np.float64], np.log(train_values))
 
 
-def _aicc(fitted: SarimaFit) -> float:
-    """Finite AICc from an accepted fit; an undefined or non-finite value is a failure."""
-    parameters = int(np.asarray(fitted.params).size)
-    nobs = int(fitted.nobs)
-    denominator = nobs - parameters - 1
-    if denominator <= 0:
-        raise ContractViolation(
-            f"AICc is undefined for this fit: n={nobs}, k={parameters}"
-        )
-    value = (
-        -2.0 * float(fitted.llf)
-        + 2.0 * parameters
-        + (2.0 * parameters * (parameters + 1)) / denominator
-    )
-    if not math.isfinite(value):
-        raise ContractViolation(f"AICc is not finite ({value!r})")
-    return value
-
-
-def _assert_forecast_is_finite(
-    fitted: SarimaFit, horizon: int, fold: FoldWindow
-) -> None:
-    """A stable fit that cannot produce a finite horizon-step path is still a failure."""
-    path = np.asarray(fitted.get_forecast(steps=horizon).predicted_mean, dtype=float)
-    if path.size < horizon or not bool(np.isfinite(path).all()):
-        raise ContractViolation(
-            f"fold {fold.fold_id} h={horizon}: the fitted model's forecast is not finite"
-        )
-
-
-def _fit_with_policy(
-    log_levels: NDArray[np.float64],
-    order: tuple[int, int, int],
-    seasonal_order: tuple[int, int, int, int],
-    *,
-    fold: FoldWindow,
-    horizon: int,
-) -> tuple[SarimaFit | None, tuple[SarimaAttempt, ...], float | None]:
-    """Run L-BFGS(200) then Nelder-Mead(1000) then Powell(1000); record every rung.
-
-    Rung one starts from statsmodels' own deterministic default parameters; each
-    later rung starts from the previous rung's estimates when that rung returned
-    any, which is the controlled starting convention C.5 asks for.  An accepted
-    fit is converged, has AR/MA roots outside the unit circle, forecasts
-    finitely and carries a finite AICc — nothing weaker is accepted.
-    """
-    attempts: list[SarimaAttempt] = []
-    start: NDArray[np.float64] | None = None
-    for method, maxiter in NUMERICAL_POLICY:
-        start_label = "model default" if start is None else "previous rung"
-        fitted: SarimaFit | None = None
-        try:
-            model = SARIMAX(
-                log_levels,
-                order=order,
-                seasonal_order=seasonal_order,
-                enforce_stationarity=True,
-                enforce_invertibility=True,
-            )
-            start_params = start if start is not None and start.size == model.k_params else None
-            fitted = cast(
-                SarimaFit,
-                model.fit(method=method, maxiter=maxiter, disp=False, start_params=start_params),
-            )
-            _assert_fit_is_stable(fitted, fold, horizon)
-            _assert_forecast_is_finite(fitted, horizon, fold)
-            aicc = _aicc(fitted)
-        # A failed rung is recorded, never raised: ContractViolation is a ValueError,
-        # so the stability contract's own refusals land here alongside statsmodels'.
-        except (ValueError, ArithmeticError, np.linalg.LinAlgError) as error:
-            attempts.append(
-                SarimaAttempt(
-                    method=method,
-                    maxiter=maxiter,
-                    start=start_label,
-                    outcome="failed",
-                    detail=f"{type(error).__name__}: {error}",
-                )
-            )
-            if fitted is not None:
-                start = np.asarray(fitted.params, dtype=float)
-            continue
-        attempts.append(
-            SarimaAttempt(
-                method=method,
-                maxiter=maxiter,
-                start=start_label,
-                outcome="accepted",
-                detail=f"AICc={aicc:.6f}",
-            )
-        )
-        return fitted, tuple(attempts), aicc
-    return None, tuple(attempts), None
-
-
-def _fit_candidate(
-    log_levels: NDArray[np.float64],
-    order: tuple[int, int, int],
-    seasonal_order: tuple[int, int, int, int],
-    *,
-    fold: FoldWindow,
-    horizon: int,
-) -> tuple[SarimaCandidate, SarimaFit | None]:
-    """Fit one training order under the ladder and keep the failure detail if it fails."""
-    fitted, attempts, aicc = _fit_with_policy(
-        log_levels, order, seasonal_order, fold=fold, horizon=horizon
-    )
-    detail = "" if fitted is not None else "every ladder rung failed: " + "; ".join(
-        attempt.describe() for attempt in attempts
-    )
-    return SarimaCandidate(order, seasonal_order, aicc, attempts, detail), fitted
-
-
 def rank_aicc(candidates: Sequence[SarimaCandidate]) -> SarimaCandidate | None:
     """Lowest finite AICc; exact ties by the preassigned lexicographic order tuple.
 
@@ -551,80 +442,105 @@ class SarimaAdapterResult:
         return self.benchmark.predict()
 
 
+def _trace_attempts(records: Sequence[AicSearchAttempt]) -> tuple[SarimaAttempt, ...]:
+    """The ladder rungs of ``sarima_baseline``'s attempt records, in this module's trace type."""
+    return tuple(
+        SarimaAttempt(
+            item.method,
+            int(AICC_METHOD_MAXITER[item.method]),
+            LADDER_START,
+            "accepted" if item.converged else "failed",
+            item.detail or ("accepted" if item.converged else "failed"),
+        )
+        for item in records
+        if item.method in _LADDER_LABELS
+    )
+
+
 def _selection_for_fixed_rule(
-    log_levels: NDArray[np.float64],
-    rule: SarimaOrderRule,
-    *,
     fold: FoldWindow,
     horizon: int,
-) -> tuple[SarimaSelection, SarimaFit | None]:
+    cpi_level: pd.Series[float],
+    cpi_known_at: pd.Series[pd.Timestamp],
+    rule: SarimaOrderRule,
+) -> tuple[SarimaSelection, SarimaFit]:
+    """S1-S3: ``fit_with_ladder``, the ladder the test folds run, with the S1 fallback."""
+    airline = sarima_orders()[_AIRLINE_RULE_ID]
     assert rule.order is not None and rule.seasonal_order is not None
-    candidate, fitted = _fit_candidate(
-        log_levels, rule.order, rule.seasonal_order, fold=fold, horizon=horizon
+    assert airline.order is not None and airline.seasonal_order is not None
+    benchmark, fell_back, records = fit_with_ladder(
+        fold, horizon, cpi_level, cpi_known_at,
+        order=rule.order, seasonal_order=rule.seasonal_order,
+        fallback_order=airline.order, fallback_seasonal_order=airline.seasonal_order,
+        seed=0,
     )
+    aicc = float(benchmark.model.aicc)
+    tried = [(rule.order, rule.seasonal_order)]
+    if fell_back:
+        tried.append((airline.order, airline.seasonal_order))
+    candidates = []
+    for pair in tried:
+        attempts = _trace_attempts(
+            [item for item in records if (item.order, item.seasonal_order) == pair]
+        )
+        accepted = pair == tried[-1]
+        candidates.append(SarimaCandidate(
+            pair[0], pair[1], aicc if accepted else None, attempts,
+            "" if accepted else "every ladder rung failed: " + "; ".join(
+                attempt.describe() for attempt in attempts
+            ),
+        ))
     selection = SarimaSelection(
         rule_id=rule.rule_id,
-        order=rule.order,
-        seasonal_order=rule.seasonal_order,
-        fallback=False,
-        aicc=candidate.aicc,
-        attempts=candidate.attempts,
-        candidates=(candidate,),
+        order=tried[-1][0],
+        seasonal_order=tried[-1][1],
+        fallback=fell_back,
+        aicc=aicc,
+        attempts=candidates[-1].attempts,
+        candidates=tuple(candidates),
     )
-    return selection, fitted
+    return selection, cast(SarimaFit, benchmark.model)
 
 
-def _search_candidates(
-    log_levels: NDArray[np.float64],
-    rule: SarimaOrderRule,
-    *,
-    fold: FoldWindow,
-    horizon: int,
-) -> tuple[tuple[SarimaCandidate, ...], SarimaCandidate | None, SarimaFit | None]:
-    """Fit the whole S4 family, then rank it; every fitted order is kept in the trace."""
-    assert rule.search is not None
-    pairs = [
-        _fit_candidate(log_levels, order, seasonal_order, fold=fold, horizon=horizon)
-        for order, seasonal_order in rule.search.orders()
-    ]
-    candidates = tuple(candidate for candidate, _ in pairs)
-    best = rank_aicc(candidates)
-    if best is None:
-        return candidates, None, None
-    fitted = next(fit for candidate, fit in pairs if candidate is best)
-    return candidates, best, fitted
+def _candidate_from_record(record: AicOrderRecord) -> SarimaCandidate:
+    """One ``select_order_by_aicc`` order record, in this module's trace type."""
+    return SarimaCandidate(
+        record.order, record.seasonal_order, record.aicc, _trace_attempts(record.attempts),
+        record.detail,
+    )
 
 
-def _airline_fallback(
-    log_levels: NDArray[np.float64],
-    requested_rule_id: str,
-    *,
-    fold: FoldWindow,
-    horizon: int,
-    candidates: tuple[SarimaCandidate, ...] = (),
+def _selection_from_search(
+    rule_id: str, result: SarimaOrderSearchResult,
 ) -> tuple[SarimaSelection, SarimaFit]:
-    """Fit S1's airline ladder once and label the substitution; a failure here raises."""
-    airline = sarima_orders()[_AIRLINE_RULE_ID]
-    assert airline.order is not None and airline.seasonal_order is not None
-    candidate, fitted = _fit_candidate(
-        log_levels, airline.order, airline.seasonal_order, fold=fold, horizon=horizon
+    """Map the one S4 search onto this module's selection trace. D-093."""
+    candidates = tuple(_candidate_from_record(record) for record in result.candidates)
+    # By the record's own admissibility, not the trace's finite-AICc one: the airline
+    # fallback is not ranked, so a NaN AICc does not disqualify it.
+    winner = next(
+        (
+            candidate for candidate, record in zip(reversed(candidates), reversed(result.candidates))
+            if record.admissible
+            and candidate.order == result.order
+            and candidate.seasonal_order == result.seasonal_order
+        ),
+        None,
     )
-    if fitted is None:
+    if winner is None:
         raise ContractViolation(
-            f"fold {fold.fold_id} h={horizon}: {requested_rule_id} failed and so did the "
-            f"{_AIRLINE_RULE_ID} airline fallback ({candidate.detail}); an airline failure is "
-            f"a failure, not a guarantee that another forecast exists"
+            f"S4 search returned {result.order}{result.seasonal_order} with no admissible candidate"
         )
+    fell_back = any(item.method == "fallback" and item.converged for item in result.attempts)
     selection = SarimaSelection(
-        rule_id=requested_rule_id,
-        order=airline.order,
-        seasonal_order=airline.seasonal_order,
-        fallback=True,
-        aicc=candidate.aicc,
-        attempts=candidate.attempts,
-        candidates=candidates + (candidate,),
+        rule_id=rule_id,
+        order=result.order,
+        seasonal_order=result.seasonal_order,
+        fallback=fell_back,
+        aicc=result.aicc,
+        attempts=winner.attempts,
+        candidates=candidates,
     )
-    return selection, fitted
+    return selection, cast(SarimaFit, result.benchmark.model)
 
 
 def sarima_order_selection(
@@ -651,51 +567,24 @@ def sarima_order_selection(
     rule = rules[rule_id]
     if rule.search is not None and space is not S4_SEARCH:
         rule = SarimaOrderRule(rule.rule_id, search=space)
-    log_levels = _training_log_levels(fold, horizon, cpi_level, cpi_known_at)
+    _training_log_levels(fold, horizon, cpi_level, cpi_known_at)   # refuse bad inputs before any fit
 
     if rule.search is not None:
-        candidates, best, fitted = _search_candidates(
-            log_levels, rule, fold=fold, horizon=horizon
+        airline = sarima_orders()[_AIRLINE_RULE_ID]
+        assert airline.order is not None and airline.seasonal_order is not None
+        found = select_order_by_aicc(
+            fold,
+            horizon,
+            cpi_level,
+            cpi_known_at,
+            seed=0,
+            fallback_order=airline.order,
+            fallback_seasonal_order=airline.seasonal_order,
+            candidate_orders=rule.search.orders(),
         )
-        if best is not None and fitted is not None:
-            return (
-                SarimaSelection(
-                    rule_id=rule.rule_id,
-                    order=best.order,
-                    seasonal_order=best.seasonal_order,
-                    fallback=False,
-                    aicc=best.aicc,
-                    attempts=best.attempts,
-                    candidates=candidates,
-                ),
-                fitted,
-            )
-        return _airline_fallback(
-            log_levels,
-            rule.rule_id,
-            fold=fold,
-            horizon=horizon,
-            candidates=candidates,
-        )
+        return _selection_from_search(rule.rule_id, found)
 
-    selection, fitted = _selection_for_fixed_rule(
-        log_levels, rule, fold=fold, horizon=horizon
-    )
-    if fitted is not None:
-        return selection, fitted
-    if rule.rule_id == _AIRLINE_RULE_ID:
-        raise ContractViolation(
-            f"fold {fold.fold_id} h={horizon}: the {_AIRLINE_RULE_ID} airline rule failed "
-            f"({selection.attempts[-1].detail if selection.attempts else 'no attempt ran'}); "
-            f"there is no fallback for the fallback"
-        )
-    return _airline_fallback(
-        log_levels,
-        rule.rule_id,
-        fold=fold,
-        horizon=horizon,
-        candidates=selection.candidates,
-    )
+    return _selection_for_fixed_rule(fold, horizon, cpi_level, cpi_known_at, rule)
 
 
 def sarima_adapter(
@@ -817,6 +706,7 @@ def xgboost_adapter(
     horizon: int,
     features: pd.DataFrame,
     target: pd.Series[float],
+    target_known_at: pd.Series[pd.Timestamp],
     seed: int,
     x_id: str,
 ) -> XGBoostAdapterResult:
@@ -837,7 +727,7 @@ def xgboost_adapter(
         )
     params = xgboost_params(profile)
     benchmark = FullPoolXGBoostBenchmark.fit(
-        fold, horizon, features, target, seed=seed, xgb_params=params
+        fold, horizon, features, target, target_known_at, seed=seed, xgb_params=params
     )
     return XGBoostAdapterResult(benchmark=benchmark, profile=profile, params=params)
 

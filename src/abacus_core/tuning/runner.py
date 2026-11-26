@@ -17,13 +17,21 @@ it adds exactly three things:
 
 WHAT IT REFUSES, AND WHY
     A screening id passed to ``run`` is refused: the head screen is not a
-    pipeline configuration and must never enter the selection pool.  The candidate's
-    df floor is passed to the provider, which serves the floor it was asked for or
-    raises ``ReadinessError``; the runner does not substitute one, and it re-checks
-    the served graph's own floor so a provider that ignored the argument cannot fit
-    one floor while recording another.  A provider failure propagates: an unexpected
-    schema, alignment or leakage failure must stop the run, never become a score
-    (spec 2.5).
+    pipeline configuration and must never enter the selection pool.  The
+    candidate's df floor is passed to the provider, which serves the floor it was
+    asked for or raises ``ReadinessError``; the runner does not substitute one, and
+    it re-checks the served graph's own floor so a provider that ignored the
+    argument cannot fit one floor while recording another.  A provider failure
+    propagates: an unexpected schema, alignment or leakage failure must stop the
+    run, never become a score (spec 2.5).
+
+WHAT DOES NOT PROPAGATE
+    ``fit_fixed_epochs`` raises ``FloatingPointError`` when a training loss or a
+    gradient stops being finite.  That is a candidate-specific numerical failure,
+    and DU-007 says it removes that candidate only: ``run`` returns a
+    ``ResultRecord`` with ``complete=False`` and no rows, which the engine scores
+    ``inf`` and never selects.  Everything else — ``ReadinessError``,
+    ``ContractViolation``, any provider or contract failure — still propagates.
 """
 from __future__ import annotations
 
@@ -120,14 +128,31 @@ class ProviderStagedRunner:
                 f"{config_id!r} asks for df floor {floor}, but the provider served a graph "
                 f"recorded at floor {inputs.graph.df_floor}"
             )
-        result = fit_one_fold(
-            inputs,
-            head=_HEAD_SPECS[settings.head_id],
-            neural=_NEURAL_SPECS[neural_id],
-            lam=lam,
-            seed=seed,
-            device=self.device,
-        )
+        try:
+            result = fit_one_fold(
+                inputs,
+                head=_HEAD_SPECS[settings.head_id],
+                neural=_NEURAL_SPECS[neural_id],
+                lam=lam,
+                seed=seed,
+                device=self.device,
+            )
+        except FloatingPointError:
+            # DU-007: a candidate-specific numerical failure removes that candidate
+            # only, never the origin.  The engine scores an incomplete record `inf`
+            # and never selects it, so this is the whole of the policy; an empty,
+            # same-shape record is what ResultRecord's own validation requires.
+            empty = np.empty(0, dtype=np.float64)
+            return ResultRecord(
+                cell=cell,
+                config_id=config_id,
+                seed=seed,
+                folds=(fold_id,),
+                predictions=empty,
+                labels=empty.copy(),
+                mask=np.empty(0, dtype=np.bool_),
+                complete=False,
+            )
         labels = np.asarray(result.test_labels, dtype=np.float64).copy()
         predictions = np.asarray(result.test_predictions[:, 0], dtype=np.float64).copy()
         return ResultRecord(

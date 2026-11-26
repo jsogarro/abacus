@@ -244,6 +244,11 @@ data/derived-v5/*
 !/src/abacus_core/model/
 !/src/abacus_core/tuning/
 
+# Task 6b.2.5 reporting subpackage. Same reason as the block above: only the
+# directory needs re-admitting. The second line is the test of its notebook cell.
+!/src/abacus_core/reporting/
+!/notebook/tests/test_stratified_reporting_cell.py
+
 # 6a Arm 1 GPU timing runs: executed notebooks and their outputs, kept so the
 # timing figures can be checked rather than trusted. Own block at the end.
 !/verification/6a-gpu-timing/
@@ -253,6 +258,25 @@ data/derived-v5/*
 # DU-008 CPU-versus-CUDA drift on the real fold, script kept with its outputs.
 !/verification/6a-cpu-cuda-drift/
 !/verification/6a-cpu-cuda-drift/**
+
+# 6a registered validation run (run-validation on the PREGATE2 bundle): the selection,
+# its logs and provenance. The executed notebook stays out: it prints test-period scores.
+!/verification/6a-validation-run/
+!/verification/6a-validation-run/**
+/verification/6a-validation-run/**/*.ipynb
+
+# 6a registered freeze (D-108): the record, its three inputs, the benchmark harness freeze
+# and the notebook run that wrote it. No executed notebook and no bundle.
+!/verification/6a-freeze/
+!/verification/6a-freeze/**
+/verification/6a-freeze/**/*.ipynb
+!/scripts/write_6a_freeze_expect.py
+
+# 6a Arm 1 out-of-sample run under the registered freeze (#237): the fits, panels, benchmark
+# test tables and run logs. No executed notebook.
+!/verification/6a-arm1-oos/
+!/verification/6a-arm1-oos/**
+/verification/6a-arm1-oos/**/*.ipynb
 
 # Non-binding proposals document. Own block at the end, clear of the docs/
 # allowlist block other branches edit. Do not consolidate.

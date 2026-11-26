@@ -63,6 +63,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+import re
 from types import MappingProxyType
 from typing import Final
 
@@ -128,6 +129,8 @@ APPROVED_EPOCHS: Final[frozenset[int]] = frozenset({20, 40})
 APPROVED_LAMBDAS: Final[frozenset[float]] = frozenset({0.0, 0.1, 0.2, 0.5})
 #: Spec A.3: the only graph tuning axis, the residual-df floor.
 APPROVED_DF_FLOORS: Final[frozenset[int]] = frozenset({15, 20, 30})
+#: A ``GraphRecord``'s canonical digest, as ``tuning.graph`` computes it.
+_RECORD_DIGEST: Final = re.compile(r"[0-9a-f]{64}")
 
 
 class FoldFitError(ValueError):
@@ -189,11 +192,22 @@ class NeuralSpec:
 
 @dataclass(frozen=True, slots=True)
 class FoldGraph:
-    """The fold's fixed graph, with the residual-df floor that produced it."""
+    """The fold's fixed graph, with the residual-df floor that produced it.
+
+    ``df_floor`` is a *label*: on its own it cannot tell a floor-15 graph from the
+    floor-15 graph of a different fold or family, so a graph stored under the wrong
+    key would pass every check that reads the label alone.  ``record_digest`` is the
+    ``GraphRecord`` the graph was built from, which pins the fold, the horizon, the
+    floor and the edges together.  It is optional so a hand-built graph (a test
+    fixture, or a caller that has no record) can still exist — but a graph that
+    carries one can be checked against its record, and
+    ``tuning.bundle.write_bundle`` refuses a graph whose digest is not its record's.
+    """
 
     edge_index: Tensor       # [2, E] integer
     edge_type: Tensor        # [E] integer
     df_floor: int
+    record_digest: str = ""
 
     def __post_init__(self) -> None:
         if self.edge_index.dim() != 2 or self.edge_index.shape[0] != 2:
@@ -206,6 +220,10 @@ class FoldGraph:
             raise FoldFitError("edge_type must be an integer tensor")
         if type(self.df_floor) is not int or self.df_floor not in APPROVED_DF_FLOORS:
             raise FoldFitError(f"df floor {self.df_floor!r} is not one of {sorted(APPROVED_DF_FLOORS)}")
+        if self.record_digest and not _RECORD_DIGEST.fullmatch(self.record_digest):
+            raise FoldFitError(
+                f"record digest {self.record_digest!r} is not a lowercase SHA-256 hex string"
+            )
 
 
 @dataclass(frozen=True, slots=True)

@@ -343,7 +343,7 @@ class ScoringLabelTests(unittest.TestCase):
             atol=0,
         )
 
-    def test_a_fold_with_no_realised_held_out_label_is_refused(self):
+    def test_a_fold_with_no_realised_held_out_label_is_served_with_a_nan_column(self):
         synthetic = provider()
         canonical = synthetic.canonical_inputs
         months = canonical.levels.index
@@ -358,9 +358,12 @@ class ScoringLabelTests(unittest.TestCase):
             endpoint_known_at=dates,
             label_bound=months[40].end_time,
         )
-        with self.assertRaises(ReadinessError) as raised:
-            RealDataProvider(truncated).fold_inputs(1, 0)
-        self.assertIn("realised CPI label", str(raised.exception))
+        # PR-3.14's trim, not the provider, decides what is scored, so the inputs are
+        # served and the held-out labels are NaN (D-092's 960 fitted, 912 scored).
+        inputs = RealDataProvider(truncated).fold_inputs(1, 0)
+        held_out = [inputs.scoring_labels[position] for position in inputs.fold.test_positions]
+        self.assertTrue(held_out)
+        self.assertTrue(bool(np.isnan(np.array(held_out, dtype=np.float64)).all()))
 
 
 class RealProviderTests(unittest.TestCase):
@@ -408,6 +411,12 @@ class RealProviderTests(unittest.TestCase):
         )
         with self.assertRaises(ReadinessError):
             replace(synthetic.canonical_inputs, folds={1: (test_fold,)})
+
+    def test_h1_fold_geometry_filed_under_h6_is_refused_at_construction(self):
+        inputs = provider().canonical_inputs
+        as_h6 = {(6, fold_id, floor): graph for (_, fold_id, floor), graph in inputs.graphs.items()}
+        with self.assertRaisesRegex(ContractViolation, "h-1|h = 6"):
+            replace(inputs, folds={6: inputs.folds[1]}, graphs=as_h6)
 
     def test_empty_folds_are_refused(self):
         with self.assertRaises(ReadinessError):

@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "source_sha": "504d885a2bbce96a02608a21696d551762ab93d2",
+  "runtime_name": "abacus-gpu-runtime",
+  "runtime_lock_sha256": "886bd720a31876503fe07a098a4bcf4d32b3fca5d9e6d0007dbeddea9d032e0c",
+  "python_base_image": "python:3.12.8-slim-bookworm@sha256:2199a62885a12290dc9c5be3ca0681d367576ab7bf037da120e564723292a2f0",
+  "python_version": "3.12.8",
+  "torch_version": "2.8.0+cu128",
+  "cuda_runtime_version": "12.8",
+  "abacus_core_import_path": "/work/src/abacus_core/__init__.py",
+  "gpu_name": "NVIDIA GeForce RTX 5090",
+  "nvidia_driver_version": "580.95.05",
+  "runtime_image": "abacus-gpu:504d885a2bbc-886bd720a318",
+  "runtime_image_id": "sha256:c32ea9200178433711e8d4a2fcee8184fdf6983cd9ff603815b10ee5ff1163d5",
+  "gpu_device_probe": "deferred_to_preflight"
+}

@@ -20,6 +20,7 @@ import pandas as pd
 from threadpoolctl import threadpool_info, threadpool_limits
 
 from abacus_core.model import graph_parallel as gp
+from abacus_core.model import wild_bootstrap as wb
 from test_phase3_granger_harness import NOTEBOOK, load_notebook_defs
 
 
@@ -319,7 +320,7 @@ NODES = ["CPIAUCNS", "A", "B", "C", "D", "E"]
 OVERLAP = [("C", "E")]
 HORIZONS = (1, 6)
 N_FOLDS = 3
-RECORDED_EDGES_DIGEST = "d8188bababe1b8446c19de739716196420556f997c9435c88e9d13e115ed7286"
+RECORDED_EDGES_DIGEST = "ad3da7a483c2738af48bbbed962195c94a774434db8116bbf19ac43c7013c353"
 
 
 def cell_source(marker):
@@ -416,6 +417,9 @@ class NotebookParallelTests(unittest.TestCase):
         cls.refs1 = cls.ns["FIXEDB_REF"]
         cls.inputs3, cls.results3 = run_pass_one(cls.ns, 3)
         cls.refs3 = cls.ns["FIXEDB_REF"]
+        cls.ns["GRANGER_RESULTS"] = cls.results3                     # the first build the leak stage reuses
+        cls.ns["FINAL_EDGES"] = edges_of(cls.ns, cls.results3, cls.inputs3)
+        cls.ns["t312_proxy_by_fold"] = {i: item[2] for i, item in enumerate(cls.inputs3)}
 
     def setUp(self):
         self.ns["FIXEDB_REF"] = self.refs3
@@ -510,19 +514,70 @@ class NotebookParallelTests(unittest.TestCase):
         finally:
             ns["run_granger_family"] = real
 
+    def test_discovery_skips_the_h1_families_the_wild_bootstrap_tests(self):
+        ns = self.ns
+        real = ns["t312_family"]
+
+        def refuse(key, ref_cache=None):
+            raise AssertionError(f"discovery ran family {key}")
+
+        ns["t312_family"] = refuse
+        try:
+            self.assertEqual(ns["t312_family_keys"]((0, 1)), set())
+            with self.assertRaisesRegex(AssertionError, r"discovery ran family \(0, 3\)"):
+                ns["t312_family_keys"]((0, 3))
+        finally:
+            ns["t312_family"] = real
+
+    def test_synthetic_pairs_use_the_wild_bootstrap_at_h1_and_fixed_b_above(self):
+        ns = self.ns
+        rng = np.random.default_rng(5)
+        y, x = ns["ar1"](rng, 120, 0.5), ns["ar1"](rng, 120, 0.5)
+        p1 = ns["synthetic_pair_pvalues"](y, x, 1, gp.FrozenRefs())[0]     # any fixed-b read would raise
+        self.assertEqual(p1, ns["synthetic_pair_pvalues"](y, x, 1, gp.FrozenRefs())[0])
+        draws = wb.WILD_B if p1 >= wb.WILD_EXTEND_BELOW else wb.WILD_B_EXTENDED
+        self.assertAlmostEqual(p1 * (draws + 1), round(p1 * (draws + 1)))   # on the bootstrap's grid
+        recorder = gp.KeyRecorder()
+        ns["synthetic_pair_pvalues"](y, x, 6, recorder)
+        self.assertTrue(recorder.keys)
+
+    def test_leak_fold_reuses_the_first_build_as_its_base(self):
+        ns = self.ns
+        real = ns["run_granger_family"]
+        calls = []
+
+        def counted(*args, **kwargs):
+            calls.append(args[3])
+            return real(*args, **kwargs)
+
+        ns["run_granger_family"] = counted
+        try:
+            ns["t341_leak_fold"](1)
+        finally:
+            ns["run_granger_family"] = real
+        self.assertEqual(sorted(calls), sorted(list(HORIZONS) * 2))     # the perturbed history and events builds only
+
     def test_leak_fold_stops_on_an_events_leak(self):
         ns = self.ns
+        saved = {name: ns[name] for name in ("GRANGER_RESULTS", "FINAL_EDGES")}
         ns["monthly_history_asof"] = leaky_history
         try:
+            # The first build reads the same leaky history, so only the events perturbation can differ.
+            first = ns["build_fold_graphs"](ns["t311_events_by_series"], 1, ns["t312_folds"])
+            ns["GRANGER_RESULTS"] = {**saved["GRANGER_RESULTS"], **{(1, h): first[h]["results"] for h in HORIZONS}}
+            ns["FINAL_EDGES"] = {
+                **saved["FINAL_EDGES"], **{(1, h): (first[h]["edgeset"], first[h]["record"]) for h in HORIZONS},
+            }
             with self.assertRaisesRegex(AssertionError, r"STOP-341-LEAK events fold 1 h \d"):
                 ns["t341_leak_fold"](1)
         finally:
             ns["monthly_history_asof"] = stub_history
+            ns.update(saved)
 
     def test_a_missing_key_in_the_leak_stage_is_a_leak_stop_naming_the_key(self):
         ns = self.ns
         ns["FIXEDB_REF"] = gp.FrozenRefs()
-        with self.assertRaisesRegex(AssertionError, r"STOP-341-LEAK fold 1 base: fixed-b key \(\d+, \d+\) not precomputed"):
+        with self.assertRaisesRegex(AssertionError, r"STOP-341-LEAK history fold 1 h \d+: fixed-b key \(\d+, \d+\) not precomputed"):
             ns["t341_leak_fold"](1)
 
     def second_pass(self, workers=6):
@@ -665,7 +720,7 @@ class NotebookCellTests(unittest.TestCase):
     def test_the_6a_exe_cell_sizes_its_workers_by_ram_and_restores_its_pins_even_on_failure(self):   # #215 review
         cell = cell_source("# 6a.EXE-run")
         self.assertIn("T6A_WORKERS = fit_workers()", cell)
-        run = cell.index("run_matrix(t6a_full_specs")
+        run = cell.index("run_matrix(t6a_batch")
         self.assertLess(cell.index("try:", cell.index("torch.set_num_threads(1)")), run)
         restore = cell.index("torch.use_deterministic_algorithms(t6a_deterministic)")
         self.assertLess(cell.rindex("finally:", 0, restore), restore)

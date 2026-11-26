@@ -599,14 +599,14 @@ class ExperimentRunTests(unittest.TestCase):
         with patch.object(ExperimentRun, "FROZEN_PREREG_HASH", None):
             self.assertEqual(self.base_run(prereg_hash=other).prereg_hash, other)
 
-    def test_the_lock_carries_the_digest_the_freeze_ledger_records_for_v1_3(self) -> None:
+    def test_the_lock_carries_the_digest_the_freeze_ledger_records_for_v1_4(self) -> None:
         """The lock and the ledger must not drift. The ledger is the authority."""
         ledger = Path(__file__).resolve().parents[2] / "docs" / "preregistration.FROZEN.md"
         self.assertTrue(ledger.is_file(), f"the freeze ledger is missing at {ledger}")
         text = ledger.read_text(encoding="utf-8")
-        self.assertIn("## v1.3", text, "the ledger carries no v1.3 entry")
+        self.assertIn("## v1.4", text, "the ledger carries no v1.4 entry")
         recorded = re.search(
-            r"\|\s*SHA-256\s*\|\s*`([0-9a-f]{64})`\s*\|", text.split("## v1.3", 1)[1]
+            r"\|\s*SHA-256\s*\|\s*`([0-9a-f]{64})`\s*\|", text.split("## v1.4", 1)[1]
         )
         self.assertIsNotNone(recorded)
         assert recorded is not None
@@ -615,7 +615,7 @@ class ExperimentRunTests(unittest.TestCase):
     def test_the_lock_fingerprints_the_preregistration_file_as_it_sits_on_disk(self) -> None:
         """The pin and the ledger agreeing says nothing about the file they describe.
 
-        Every other check here reads the pin or the ledger's v1.3 row, never the
+        Every other check here reads the pin or the ledger's v1.4 row, never the
         bytes the pin fingerprints. Jamal reported on #201 that appending one
         byte to ``docs/preregistration.md`` left this module and
         ``test_run_manifest`` green, while changing one hex digit of the pin was
@@ -628,7 +628,7 @@ class ExperimentRunTests(unittest.TestCase):
         self.assertEqual(
             hashlib.sha256(prereg.read_bytes()).hexdigest(),
             ExperimentRun.FROZEN_PREREG_HASH,
-            "docs/preregistration.md no longer hashes to the v1.3 lock; v1.3 is frozen, "
+            "docs/preregistration.md no longer hashes to the v1.4 lock; v1.4 is frozen, "
             "so a changed file is the finding, never a re-pinned hash",
         )
 
