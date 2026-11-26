@@ -7334,6 +7334,9 @@ else:
     if t6b21_period == "test":
         t6b21_gate = t6b21_inference.gating_verdict(t6b21_reports[6])
         print(f"6b.2.1 test: h=6 gate = {t6b21_gate.status}")
+        for t6b21_pair_gate in t6b21_gate.pairs:
+            print(f"6b.2.1 test: h=6 {t6b21_pair_gate.benchmark_id}: {t6b21_pair_gate.paired_observations}/{t6b21_pair_gate.required_origins} paired, "
+                  f"MASE improvement {t6b21_pair_gate.mase_improvement}, GW {t6b21_pair_gate.gw_verdict}, reasons {list(t6b21_pair_gate.reasons)}")
     else:
         print("6b.2.1 validation: the h=6 gate is not evaluated on validation rows")
 
