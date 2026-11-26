@@ -70,13 +70,14 @@ from typing import cast
 
 import numpy as np
 import pandas as pd
+from numpy.typing import NDArray
 
 from .experiment_contracts import last_label_eligible_origin
 from .timing import FoldWindow
 from .tuning.protocol import OOS_SEEDS
 
 __all__ = (
-    "mase_denominator", "MaseResult", "mase_score", "ratio_vs_reference",
+    "mase_denominator", "mase_training_sample_size", "MaseResult", "mase_score", "ratio_vs_reference",
     "rmse", "mae", "directional_hits", "directional_accuracy", "r_squared", "n_eff",
     "ensemble_mean_forecast", "SeedDispersion", "score_with_seed_dispersion",
     "rank_ic",
@@ -99,22 +100,15 @@ def _require_single_horizon(frame: pd.DataFrame, *, function_name: str) -> int:
     return distinct[0]
 
 
-def mase_denominator(
-    frame: pd.DataFrame, fold: FoldWindow, horizon: int, *, forecast_column: str = "forecast",
-) -> float:
-    """PR-15.1's MASE denominator (Task 6b.1.1): the matched-horizon random walk's
-    mean absolute error on this fold's own training window.
-
-    ``frame`` must carry ``h``, ``origin``, ``target_value``, ``target_known_at``
-    and ``forecast_column`` (the matched-horizon random walk's own forecast --
-    never another model's), and raises if any row's ``h`` differs from
-    ``horizon`` (a stacked multi-horizon frame otherwise pools error scales
-    across horizons silently -- bonniewng review of PR #221, "new must fix 1").
-    Restricted to training origins at or before ``last_label_eligible_origin``
-    whose label was already published by the fold's own test start, mirroring
-    the notebook's own ``mase_denominator_rw`` (Task 5.1.4) as a reusable,
-    independently tested scorer: the fold positions and that bound already
-    apply the purge, so this does not purge a second time.
+def _matched_rw_training_errors(
+    frame: pd.DataFrame, fold: FoldWindow, horizon: int, *, forecast_column: str,
+) -> NDArray[np.float64]:
+    """The per-row ``|target - forecast_column|`` errors ``mase_denominator`` averages,
+    restricted to eligible training rows (PR-15.1): training origins at or before
+    ``last_label_eligible_origin`` whose label was already published by the fold's own
+    test start. Shared by ``mase_denominator`` and ``mase_training_sample_size`` so the
+    eligibility mask is derived once (#226: the notebook's own ``mase_denominator_rw``,
+    Task 5.1.4, duplicated this arithmetic a second time; both now call this).
     """
     if "h" not in frame.columns:
         raise ValueError("mase_denominator requires an 'h' column; it pools nothing across horizons")
@@ -139,14 +133,47 @@ def mase_denominator(
         & np.isfinite(forecast)
         & (pd.to_datetime(frame["target_known_at"]) <= fold.test_start).to_numpy()
     )
+    return cast(NDArray[np.float64], np.abs(target[eligible] - forecast[eligible]))
 
-    errors = np.abs(target[eligible] - forecast[eligible])
+
+def mase_denominator(
+    frame: pd.DataFrame, fold: FoldWindow, horizon: int, *, forecast_column: str = "forecast",
+) -> float:
+    """PR-15.1's MASE denominator (Task 6b.1.1): the matched-horizon random walk's
+    mean absolute error on this fold's own training window.
+
+    ``frame`` must carry ``h``, ``origin``, ``target_value``, ``target_known_at``
+    and ``forecast_column`` (the matched-horizon random walk's own forecast --
+    never another model's), and raises if any row's ``h`` differs from
+    ``horizon`` (a stacked multi-horizon frame otherwise pools error scales
+    across horizons silently -- bonniewng review of PR #221, "new must fix 1").
+    Restricted to training origins at or before ``last_label_eligible_origin``
+    whose label was already published by the fold's own test start -- the fold
+    positions and that bound already apply the purge, so this does not purge a
+    second time. ``mase_training_sample_size`` reports the eligible row count this
+    averages over, sharing ``_matched_rw_training_errors``'s one mask (#226: this
+    is now the notebook's own Task 5.1.4 computation too, not a second copy).
+    """
+    errors = _matched_rw_training_errors(frame, fold, horizon, forecast_column=forecast_column)
     if len(errors) == 0:
         raise ValueError(f"no eligible matched-RW training errors: fold {fold.fold_id}, h={horizon}")
     scale = float(errors.mean())
     if not np.isfinite(scale) or scale <= 0:
         raise ValueError(f"invalid MASE scale: fold {fold.fold_id}, h={horizon}")
     return scale
+
+
+def mase_training_sample_size(
+    frame: pd.DataFrame, fold: FoldWindow, horizon: int, *, forecast_column: str = "forecast",
+) -> int:
+    """The count of eligible matched-horizon-RW training rows ``mase_denominator``
+    averages over at this fold and horizon (#226). Exists for a known-answer
+    regression check against a real data snapshot (e.g. the notebook's own
+    "102 eligible training errors for fold 0 at h=6") without re-deriving
+    ``mase_denominator``'s eligibility mask a second time to get it.
+    """
+    errors = _matched_rw_training_errors(frame, fold, horizon, forecast_column=forecast_column)
+    return int(len(errors))
 
 
 @dataclass(frozen=True)
@@ -438,7 +465,35 @@ def score_with_seed_dispersion(
     reindexed to NaN silently instead of raising, the same failure mode
     ``ensemble_mean_forecast`` already closes for a seed missing an origin, just
     through the other door.
+
+    Raises if ``frame`` already carries a ``"forecast"`` column while
+    ``forecast_column`` names something else (#226). This function writes the
+    ensemble's and each seed's prediction into ``forecast_column`` and then calls
+    ``metric_fn(the_resulting_frame)`` -- it cannot see what column ``metric_fn``
+    itself reads, so a caller that passes an unbound metric (``mae`` rather than
+    ``lambda f: mae(f, forecast_column="yhat")``) silently scores the stale
+    ``"forecast"`` column every metric function defaults to, under every seed and
+    the ensemble alike, rather than raising. Reported case: with a stale
+    ``"forecast"`` column present, ``score_with_seed_dispersion(mae, preds, frame,
+    forecast_column="yhat")`` returned 9.0 (the ensemble's and every seed's
+    identical, wrong value, dispersion 0.0) where the correctly-bound call
+    returns 2.0 with dispersion 1.414 -- the same silent failure mode this
+    function already closes for a mismatched index, just through the metric_fn
+    side instead of the seed side. Without a stale ``"forecast"`` column the
+    unbound call already raises ``KeyError`` instead of silently succeeding; this
+    makes the stale-column case raise too, rather than silently returning a
+    plausible-looking but wrong number.
     """
+    if forecast_column != "forecast" and "forecast" in frame.columns:
+        raise ValueError(
+            f"frame already carries a 'forecast' column while forecast_column={forecast_column!r}; "
+            "an unbound metric_fn (e.g. plain `mae` rather than "
+            f"`lambda f: mae(f, forecast_column={forecast_column!r})`) would silently read that "
+            "stale column under every seed and the ensemble alike instead of the prediction this "
+            "function just wrote. Drop the stale 'forecast' column from frame before calling, "
+            "whether or not metric_fn is bound to the real forecast_column -- this function cannot "
+            "tell which column metric_fn itself reads, so it refuses the ambiguous frame outright."
+        )
     ensemble = ensemble_mean_forecast(seed_predictions, expected_seeds=expected_seeds)
     if not ensemble.index.equals(frame.index):
         raise ValueError(

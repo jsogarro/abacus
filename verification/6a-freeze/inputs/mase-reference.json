@@ -1,0 +1,7 @@
+{
+  "digest": "4650196acc6519e9914dbb66e8c7dd403c63951fcd6b35c96fc6f8ba8e1b4918",
+  "reference_id": "matched_random_walk_in_sample",
+  "sample_end": "2009-12",
+  "sample_start": "2000-01",
+  "scale_rule": "mean_absolute_error_matched_horizon_random_walk_training_window"
+}

@@ -15,14 +15,20 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TypedDict
+from typing import Final, TypedDict
 
 from ..model.run_specs import RunSpec, enumerate_runs
 from ..model.walkforward import FitResult, FoldInputs, RunKey, run_matrix
 from .cli import expected_context
-from .freeze import ExpectedContext, FreezeRecord, FreezeViolation, SelectedConfig, load_frozen, require_frozen
+from .freeze import (
+    OOS_ARMS, ExpectedContext, FreezeRecord, FreezeViolation, SelectedConfig, load_frozen, require_frozen,
+)
 
 __all__ = ("frozen_specs", "load_authority", "run_frozen_matrix")
+
+#: Spec 2.2: the arms an OOS spec may name.  Arm 1 is the frozen baseline; the
+#: post-freeze variants are ``OOS_ARMS``, and no other arm id is an OOS arm.
+_ALLOWED_ARMS: Final[tuple[str, ...]] = ("arm1",) + tuple(arm for arm, _ in OOS_ARMS)
 
 
 def load_authority(freeze_path: str | Path, expect_path: str | Path) -> tuple[FreezeRecord, ExpectedContext]:
@@ -63,14 +69,27 @@ def _frozen_settings(config: SelectedConfig) -> _Settings:
 
 
 def frozen_specs(
-    record: FreezeRecord, fold_ids: Mapping[int, Sequence[int]], *, cases: Sequence[str]
+    record: FreezeRecord,
+    fold_ids: Mapping[int, Sequence[int]],
+    *,
+    cases: Sequence[str],
+    arms: Sequence[str] = ("arm1",),
 ) -> tuple[RunSpec, ...]:
-    """Arm 1 at every OOS seed for each ``(horizon, folds)`` and case, carrying that cell's frozen settings."""
+    """One spec per requested arm at every OOS seed for each ``(horizon, folds)`` and case.
+
+    Every arm inherits the matching Arm-1 cell's frozen settings — only
+    ``RunSpec.arm`` differs (spec 2.2, DU-007), so ``arm1`` is the default and
+    the only behaviour a caller gets without asking otherwise.  ``arms`` must
+    name Arm 1 or an id from :data:`~abacus_core.tuning.freeze.OOS_ARMS`.
+    """
+    unknown = [arm for arm in arms if arm not in _ALLOWED_ARMS]
+    if unknown:
+        raise FreezeViolation(f"unknown OOS arm(s) {unknown}; the allowed arms are {list(_ALLOWED_ARMS)}")
     cells = _cells(record)
     return tuple(sorted(
         spec for horizon, folds in fold_ids.items() for case in cases
         for spec in enumerate_runs(horizons=(horizon,), fold_ids=folds, seeds=record.policy.oos_seeds, cases=(case,),
-                                   **_frozen_settings(_cell(cells, horizon, case)))
+                                   arms=arms, **_frozen_settings(_cell(cells, horizon, case)))
     ))
 
 
