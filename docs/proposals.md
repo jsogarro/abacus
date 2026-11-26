@@ -823,9 +823,9 @@ only. They are listed here by how much each would tell us.
 |---|---|---|---|
 | UC-SV (Stock and Watson 2007) | Already recommended, not mandatory (PR-14.4, #173); reported as supplementary | The standard inflation benchmark with a drifting trend and stochastic volatility | Build it. It is the only one already registered. Catch: UC-SV is usually fitted to seasonally adjusted inflation, and our target is NSA, so it needs a seasonal treatment fixed before it runs |
 | Random forest | Not in the panel; needs a DECISIONS entry | A link to Medeiros et al., whose random-forest gains on U.S. inflation used training windows of 360 months or more | Only as the window test below. With our 120-month window it mostly repeats XGBoost on the same 30-node pool |
-| Chronos-2 or TimesFM (pretrained) | Not in the panel; needs a DECISIONS entry | Whether outside pretraining helps when local data is scarce, zero-shot and without fine-tuning | Exploratory, with a caveat. Their training corpora may include U.S. macro series from our test period. That has not been checked, so a result is a retrospective transfer benchmark, not a forecast that was possible at the time |
-| Prophet | Not in the panel | Another trend-and-seasonality model | Skip. SARIMA and seasonal naive already cover this |
-| Time-LLM | Not in the panel | Whether language-model pretraining helps | Skip. It needs adaptation training, and Tan et al. (NeurIPS 2024, arXiv:2406.16964) found that removing the language model often matched or beat the full model, Time-LLM included. A fair test would need that control too |
+| Chronos-2 or TimesFM (pretrained) | Not in the panel; needs a DECISIONS entry | Whether outside pretraining helps when local data is scarce, zero-shot and without fine-tuning | Outside the study; see below. Their training corpora may include U.S. macro series from our test period. That has not been checked, so a result is a retrospective transfer benchmark, not a forecast that was possible at the time |
+| Prophet | Not in the panel | Another trend-and-seasonality model | Outside the study; see below. SARIMA and seasonal naive already cover this |
+| Time-LLM | Not in the panel | Whether language-model pretraining helps | Outside the study; see below. It needs adaptation training, and Tan et al. (NeurIPS 2024, arXiv:2406.16964) found that removing the language model often matched or beat the full model, Time-LLM included. A fair test would need that control too |
 
 The most informative of these is not a new model but a window test: fit
 XGBoost (or a random forest) on an expanding window, Medeiros-style, next to
@@ -836,8 +836,18 @@ and NSA target as the registered panel, picks its settings on validation
 folds only, and is reported outside the pre-registered bar.
 
 Order of work, if the team agrees: registered items first (Arms 2 and 3,
-DU-002, N-sensitivity, Holm, MCS), then UC-SV, then the window test, then a
-pretrained model.
+DU-002, N-sensitivity, Holm, MCS), then UC-SV, then the window test.
+
+**Proposed: the pretrained and LLM models go in a separate write-up, not the
+study.** Comparing Chronos-2 or TimesFM, Time-LLM (with its no-LLM control)
+and Prophet against our recorded forecasts is still interesting, but none of
+them can count toward the pre-registered result, the pretrained ones cannot
+be read as real-time forecasts, and the study's remaining time before GATE-F
+(#176) is already committed. A separate write-up, such as a blog post after
+submission, can score them against the forecasts already saved under
+`verification/6a-arm1-oos/` on the same origins and the same NSA target,
+without competing with registered work. It would need the team's agreement
+before anything is published, because it reports the team's results.
 
 ### Adding features: what is already planned
 
