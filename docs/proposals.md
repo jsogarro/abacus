@@ -813,6 +813,32 @@ headline NSA CPI, a graph model or our benchmarks, so they make a null
 plausible without showing it is typical. The longer windows in the
 random-forest results are one more reason option 5 in Part 1 matters.
 
+### Additional benchmarks
+
+A second review (2026-11-26) suggested adding models to the benchmark panel.
+None of them changes GATE-A, which is scored against the registered panel
+only. They are listed here by how much each would tell us.
+
+| Model | Status | What it would add | Recommendation |
+|---|---|---|---|
+| UC-SV (Stock and Watson 2007) | Already recommended, not mandatory (PR-14.4, #173); reported as supplementary | The standard inflation benchmark with a drifting trend and stochastic volatility | Build it. It is the only one already registered. Catch: UC-SV is usually fitted to seasonally adjusted inflation, and our target is NSA, so it needs a seasonal treatment fixed before it runs |
+| Random forest | Not in the panel; needs a DECISIONS entry | A link to Medeiros et al., whose random-forest gains on U.S. inflation used training windows of 360 months or more | Only as the window test below. With our 120-month window it mostly repeats XGBoost on the same 30-node pool |
+| Chronos-2 or TimesFM (pretrained) | Not in the panel; needs a DECISIONS entry | Whether outside pretraining helps when local data is scarce, zero-shot and without fine-tuning | Exploratory, with a caveat. Their training corpora may include U.S. macro series from our test period. That has not been checked, so a result is a retrospective transfer benchmark, not a forecast that was possible at the time |
+| Prophet | Not in the panel | Another trend-and-seasonality model | Skip. SARIMA and seasonal naive already cover this |
+| Time-LLM | Not in the panel | Whether language-model pretraining helps | Skip. It needs adaptation training, and Tan et al. (NeurIPS 2024, arXiv:2406.16964) found that removing the language model often matched or beat the full model, Time-LLM included. A fair test would need that control too |
+
+The most informative of these is not a new model but a window test: fit
+XGBoost (or a random forest) on an expanding window, Medeiros-style, next to
+the registered 120-month window. If the tree models only win with the long
+window, that points at training-data length (Part 1, option 5) rather than at
+the graph. Any new benchmark uses the same origins, vintages, publication lags
+and NSA target as the registered panel, picks its settings on validation
+folds only, and is reported outside the pre-registered bar.
+
+Order of work, if the team agrees: registered items first (Arms 2 and 3,
+DU-002, N-sensitivity, Holm, MCS), then UC-SV, then the window test, then a
+pretrained model.
+
 ### Adding features: what is already planned
 
 `cpi_only` and `forecast_all` are the two supervision cases for H2, not two
