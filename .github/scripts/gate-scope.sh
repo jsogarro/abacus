@@ -90,9 +90,10 @@ if [ -z "$changed" ]; then
   emit true true; exit 0
 fi
 
-# GITHUB_JOB is the job's key in its workflow file.
+# GITHUB_JOB is the job's key in its workflow file: "scope" in shared-tests.yml
+# (the older single job was "shared-tests").
 unread="$DOC_ONLY"
-if [ "${GITHUB_JOB:-}" = "shared-tests" ]; then
+if [ "${GITHUB_JOB:-}" = "scope" ] || [ "${GITHUB_JOB:-}" = "shared-tests" ]; then
   unread="$DOC_ONLY|$SHARED_UNREAD"
 fi
 
