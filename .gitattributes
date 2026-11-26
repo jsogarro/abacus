@@ -12,3 +12,7 @@ data/**/*.csv linguist-generated=true
 # endings on checkout or commit, so a core.autocrlf=true clone hashes the same
 # bytes as the committed blob. The glob covers the freeze ledger too.
 docs/preregistration*.md -text
+
+# Panel CSVs are compared to write_panel's canonical LF bytes by read_panel.
+# core.autocrlf must not rewrite them on a Windows checkout (D-109).
+verification/**/*.csv -text

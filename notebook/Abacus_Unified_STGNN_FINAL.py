@@ -6321,6 +6321,61 @@ else:
     print("6a.PREFLIGHT: wrote the source-graph digest file to", t6a_preflight_report.digest_path)
 
 
+# In[ ]:
+
+
+# 6a.GRAPHDIAG-offline: descriptive tables over saved Arm 1 / Arm 4 / Arm 5 fits (D-109); off unless
+# ABACUS_6A_GRAPHDIAG_OFFLINE=1. Reads saved fits and panels, writes tables, fits nothing. No default path.
+import os
+from pathlib import Path
+
+import abacus_core.reporting.graph_diagnostics as t6a_gd
+from abacus_core.model.artefacts import iter_fits, read_fit
+from abacus_core.tuning.handoff import resolve_arm1_handoff
+from abacus_core.tuning.oos import load_authority
+
+if os.environ.get("ABACUS_6A_GRAPHDIAG_OFFLINE") != "1":
+    print("6a.GRAPHDIAG-offline: skipped; set ABACUS_6A_GRAPHDIAG_OFFLINE=1 with "
+          "ABACUS_6A_ARM1_ROOTS, ABACUS_6A_GRAPHDIAG_CONTROL_ROOT, ABACUS_6A_FREEZE, "
+          "ABACUS_6A_EXPECT, ABACUS_6A_GRAPHDIAG_SELECTION and ABACUS_6A_GRAPHDIAG_OUT")
+else:
+    for t6a_gd_name in (
+        "ABACUS_6A_GRAPHDIAG_CONTROL_ROOT", "ABACUS_6A_FREEZE", "ABACUS_6A_EXPECT",
+        "ABACUS_6A_GRAPHDIAG_SELECTION", "ABACUS_6A_GRAPHDIAG_OUT",
+    ):
+        t6a_gd.require_env(t6a_gd_name)
+    t6a_gd_handoff = resolve_arm1_handoff(require_roots=True)
+    if len(t6a_gd_handoff.roots) != 1:
+        raise RuntimeError(
+            f"STOP-6A-GRAPHDIAG-OFFLINE: expected one Arm 1 root, found {len(t6a_gd_handoff.roots)}"
+        )
+    t6a_gd_arm1 = t6a_gd_handoff.roots[0]
+    t6a_gd_ctrl = Path(os.environ["ABACUS_6A_GRAPHDIAG_CONTROL_ROOT"])
+    t6a_gd_out = Path(os.environ["ABACUS_6A_GRAPHDIAG_OUT"])
+    t6a_gd_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+    t6a_gd_first = next(iter_fits(t6a_gd_arm1, arm="arm1"))
+    t6a_gd_nodes = tuple(
+        str(name) for name in read_fit(t6a_gd_first, freeze_digest=t6a_gd_freeze.freeze_digest).record["node_ids"]
+    )
+    t6a_gd.run_offline_diagnostics(
+        arm1_root=t6a_gd_arm1,
+        control_root=t6a_gd_ctrl,
+        freeze_path=Path(os.environ["ABACUS_6A_FREEZE"]),
+        expect_path=Path(os.environ["ABACUS_6A_EXPECT"]),
+        selection_path=Path(os.environ["ABACUS_6A_GRAPHDIAG_SELECTION"]),
+        rewire_report_path=t6a_gd_ctrl / "rewire_report.json",
+        arm1_panel=t6a_gd_arm1 / "panels" / "stgnn",
+        arm4_panel=t6a_gd_ctrl / "panels" / "stgnn-arm4",
+        arm5_panel=t6a_gd_ctrl / "panels" / "stgnn-arm5",
+        sa_exception_series=t6a_gd.load_sa_exception_series(
+            PROJECT_ROOT / "notebook" / "Abacus_Unified_STGNN_FINAL.py"
+        ),
+        predictors=t6a_gd_nodes[1:],
+        out_dir=t6a_gd_out,
+    )
+    print("6a.GRAPHDIAG-offline: wrote", t6a_gd_out)
+
+
 # ## Phase 5 · Tasks 5.1.1 and 5.2.1 — The mandatory SARIMA and full-pool XGBoost CPI benchmarks
 # 
 # PR-14.1/A-13 require univariate SARIMA and full-pool XGBoost among the benchmark panel every arm, including the ST-GNN above, is compared against on pi^h. Both are scored here on the same rolling folds this notebook already built (`t312_folds`), one per entry in `FOLD_ASOF`, the same frozen target (`cpi_pi_target_frames`, PR-2.1), and the same purge/embargo geometry (purge = h, embargo = max(3, h-1)) — not a separate, looser evaluation protocol. `abacus_core.benchmarks.sarima_baseline.SARIMABenchmark` and `abacus_core.benchmarks.xgboost_baseline.FullPoolXGBoostBenchmark` do the fitting; every `Forecast` they return still goes through `experiment_contracts.Forecast.__post_init__`, so an origin outside its own fold's test block or a target-object typo would raise here exactly as it would anywhere else in this notebook.
@@ -7536,4 +7591,85 @@ else:
     t6b_attribution_path.write_text(json.dumps(dataclasses.asdict(t6b_report), indent=2, sort_keys=True) + "\n")
     print("6b.ATTRIBUTION: wrote", t6b_attribution_path, "with", len(t6b_degenerate_keys), "degenerate and",
           len(t6b_report.low_change_keys), "low-change keys")
+
+
+# In[ ]:
+
+
+# 6a.GRAPHDIAG-screen: rebuild Granger families at all three floors, check the Arm 1 digest,
+# and attach screen columns to the offline explanation (D-109); off unless
+# ABACUS_6A_GRAPHDIAG_SCREEN=1. CPU, no fits. Paths have no default. Needs Phase 3 in this kernel.
+import os
+from pathlib import Path
+
+import abacus_core.reporting.graph_diagnostics as t6a_gd
+from abacus_core.model.graph_parallel import build_fixedb_refs, parallel_map
+from abacus_core.tuning.bundle import fold_graph_from_record
+from abacus_core.tuning.controls import check_arm1_source_graphs, read_arm1_digest
+from abacus_core.tuning.graph import PairFamilyInputs, build_graphs_for_floors, fixedb_keys_for, load_graph_definitions
+from abacus_core.tuning.oos import load_authority
+
+if os.environ.get("ABACUS_6A_GRAPHDIAG_SCREEN") != "1":
+    print("6a.GRAPHDIAG-screen: skipped; set ABACUS_6A_GRAPHDIAG_SCREEN=1 with "
+          "ABACUS_6A_FREEZE, ABACUS_6A_EXPECT, ABACUS_6A_ARM1_DIGEST, "
+          "ABACUS_6A_GRAPHDIAG_OFFLINE_OUT and ABACUS_6A_GRAPHDIAG_OUT after Phase 3")
+else:
+    for t6a_gd_s_name in (
+        "ABACUS_6A_FREEZE", "ABACUS_6A_EXPECT", "ABACUS_6A_ARM1_DIGEST",
+        "ABACUS_6A_GRAPHDIAG_OFFLINE_OUT", "ABACUS_6A_GRAPHDIAG_OUT",
+    ):
+        t6a_gd.require_env(t6a_gd_s_name)
+    t6a_gd_s_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+    t6a_gd_s_digest = read_arm1_digest(os.environ["ABACUS_6A_ARM1_DIGEST"])
+    t6a_gd_s_offline = Path(os.environ["ABACUS_6A_GRAPHDIAG_OFFLINE_OUT"])
+    t6a_gd_s_out = Path(os.environ["ABACUS_6A_GRAPHDIAG_OUT"])
+    t6a_gd.verify_offline_explanation_hash(t6a_gd_s_offline)
+    t6a_gd_s_definitions = load_graph_definitions()
+    t6a_gd_s_pair_keys = sorted((h, fold_id) for h in HORIZONS for fold_id in t6a_test_ids[h])
+    t6a_gd_s_pairs = {
+        (h, fold_id): PairFamilyInputs(
+            changes=t312_d_by_fold[fold_id], standardized=t312_z_by_fold[fold_id],
+            fold=t312_folds[h][fold_id], horizon=h, nodes=tuple(t312_nodes),
+            overlap_pairs=tuple(t312_overlap), cpi_id=CPI_NODE,
+        )
+        for h, fold_id in t6a_gd_s_pair_keys
+    }
+    t6a_gd_s_found = parallel_map(
+        lambda key: fixedb_keys_for(t6a_gd_s_pairs[key], t6a_gd_s_definitions),
+        t6a_gd_s_pair_keys, GRAPH_WORKERS,
+    )
+    t6a_gd_s_refs = build_fixedb_refs(set().union(*t6a_gd_s_found), fixedb_reference, GRAPH_WORKERS, FIXEDB_REF)
+    t6a_gd_s_built = parallel_map(
+        lambda key: build_graphs_for_floors(t6a_gd_s_pairs[key], t6a_gd_s_definitions, ref_cache=t6a_gd_s_refs),
+        t6a_gd_s_pair_keys, GRAPH_WORKERS,
+    )
+    t6a_gd_s_records = [record for group in t6a_gd_s_built for record in group]
+    t6a_gd_s_fitted = set(t6a_gd_s_digest.graphs)
+    t6a_gd_s_rebuilt = {}
+    for t6a_gd_s_record in t6a_gd_s_records:
+        t6a_gd_s_key = (t6a_gd_s_record.horizon, t6a_gd_s_record.fold_id, t6a_gd_s_record.floor)
+        if t6a_gd_s_key not in t6a_gd_s_fitted:
+            continue
+        t6a_gd_s_graph = fold_graph_from_record(t6a_gd_s_record, t312_nodes)
+        t6a_gd_s_rebuilt[t6a_gd_s_key] = (
+            t6a_gd_s_graph.edge_index, t6a_gd_s_graph.edge_type, tuple(t312_nodes),
+        )
+    check_arm1_source_graphs(
+        t6a_gd_s_rebuilt, t6a_gd_s_digest,
+        freeze_digest=t6a_gd_s_freeze.freeze_digest, control_device_class=None,
+    )
+    t6a_gd.run_screen_diagnostics(
+        records=t6a_gd_s_records,
+        fitted_keys=t6a_gd_s_fitted,
+        offline_dir=t6a_gd_s_offline,
+        out_dir=t6a_gd_s_out / "committed",
+        gzip_path=t6a_gd_s_out / "screen_records.jsonl.gz",
+        t342_diagnostics=t342_diagnostics,
+        extra_manifest={
+            "freeze_digest": t6a_gd_s_freeze.freeze_digest,
+            "arm1_digest_sha256": t6a_gd.file_sha256(Path(os.environ["ABACUS_6A_ARM1_DIGEST"])),
+        },
+    )
+    print("6a.GRAPHDIAG-screen: wrote", t6a_gd_s_out / "committed",
+          "gzip", t6a_gd_s_out / "screen_records.jsonl.gz")
 

@@ -277,3 +277,10 @@ data/derived-v5/*
 !/verification/6a-arm1-oos/
 !/verification/6a-arm1-oos/**
 /verification/6a-arm1-oos/**/*.ipynb
+
+# Out-of-sample graph diagnostics (D-109): digest copy, offline tables, screen
+# subset. Full GraphRecord maps stay gzipped in the local run directory only.
+!/verification/graph-diagnostics/
+!/verification/graph-diagnostics/**
+/verification/graph-diagnostics/**/*.ipynb
+/verification/graph-diagnostics/**/*.jsonl.gz

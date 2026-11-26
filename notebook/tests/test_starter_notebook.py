@@ -52,6 +52,9 @@ READ_ONLY_CORE = (
     # Task 6b.2.5's reporting layer over inference and evaluation (D-102): it
     # filters frames it is handed and labels the result. Reads no file.
     "abacus_core.reporting.stratified",
+    # D-109 graph diagnostics: tables over saved fits and rebuilt GraphRecords.
+    # Paths are always caller-supplied; the module fits nothing.
+    "abacus_core.reporting.graph_diagnostics",
     "abacus_core.tuning.oos",
     # Task 6a.EXE-PREGATE2's bundle cell: the bundle writer and loader, the graph
     # builder that produces all three floors, the provider's input record and the
@@ -1725,6 +1728,7 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
 
 
 PREFLIGHT_CELL_ID, ATTRIBUTION_CELL_ID = "t6a-preflight-run", "t6b-attribution-run"
+GRAPHDIAG_OFFLINE_CELL_ID, GRAPHDIAG_SCREEN_CELL_ID = "t6a-graphdiag-offline", "t6a-graphdiag-screen"
 
 
 def run_standalone_cell(cell_id, environment):
@@ -1782,6 +1786,56 @@ class ArmControlCellsTest(unittest.TestCase):
                     "ABACUS_6A_ARM1_ROOTS": "arm1-root",
                     "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
                 })
+
+
+class GraphDiagnosticsCellsTest(unittest.TestCase):
+    """D-109: the graph-diagnostics cells stay off by default and name every path."""
+
+    def test_the_cells_carry_their_markers(self):
+        for cell_id, marker in (
+            (GRAPHDIAG_OFFLINE_CELL_ID, "# 6a.GRAPHDIAG-offline:"),
+            (GRAPHDIAG_SCREEN_CELL_ID, "# 6a.GRAPHDIAG-screen:"),
+        ):
+            with self.subTest(cell=cell_id):
+                self.assertTrue(cell_source(cell_id).startswith(marker))
+
+    def test_both_cells_are_off_by_default_and_run_nothing(self):
+        from unittest import mock
+
+        with mock.patch("abacus_core.reporting.graph_diagnostics.run_offline_diagnostics",
+                        side_effect=AssertionError("ran")), \
+                mock.patch("abacus_core.reporting.graph_diagnostics.run_screen_diagnostics",
+                           side_effect=AssertionError("ran")):
+            for cell_id in (GRAPHDIAG_OFFLINE_CELL_ID, GRAPHDIAG_SCREEN_CELL_ID):
+                with self.subTest(cell=cell_id):
+                    self.assertIn("skipped", run_standalone_cell(cell_id, {}))
+
+    def test_the_offline_cell_names_every_required_variable(self):
+        with self.assertRaisesRegex(Exception, "ABACUS_6A_GRAPHDIAG_OUT"):
+            run_standalone_cell(GRAPHDIAG_OFFLINE_CELL_ID, {
+                "ABACUS_6A_GRAPHDIAG_OFFLINE": "1",
+                "ABACUS_6A_ARM1_ROOTS": "arm1-root",
+                "ABACUS_6A_GRAPHDIAG_CONTROL_ROOT": "ctrl",
+                "ABACUS_6A_FREEZE": "freeze.json",
+                "ABACUS_6A_EXPECT": "expect.json",
+                "ABACUS_6A_GRAPHDIAG_SELECTION": "selection.json",
+            })
+
+    def test_the_screen_cell_names_every_required_variable(self):
+        with self.assertRaisesRegex(Exception, "ABACUS_6A_GRAPHDIAG_OUT"):
+            run_standalone_cell(GRAPHDIAG_SCREEN_CELL_ID, {
+                "ABACUS_6A_GRAPHDIAG_SCREEN": "1",
+                "ABACUS_6A_FREEZE": "freeze.json",
+                "ABACUS_6A_EXPECT": "expect.json",
+                "ABACUS_6A_ARM1_DIGEST": "digest.json",
+                "ABACUS_6A_GRAPHDIAG_OFFLINE_OUT": "offline",
+            })
+
+    def test_neither_cell_hard_codes_a_verification_path(self):
+        for cell_id in (GRAPHDIAG_OFFLINE_CELL_ID, GRAPHDIAG_SCREEN_CELL_ID):
+            source = cell_source(cell_id)
+            self.assertNotIn("verification/graph-diagnostics", source)
+            self.assertNotIn("6a-arm1-oos", source)
 
 
 if __name__ == "__main__":

@@ -4273,6 +4273,91 @@ carries `VALIDATION_NOTE` on every row, and a table holds one period.
 `notebook/tests/test_stratified_reporting_cell.py` (the notebook cell, flag
 off and on).
 
+### reporting/graph\_diagnostics.py (D-109)
+
+Descriptive tables over the out-of-sample Arm 1 graphs as fitted, compared
+with Arm 4 (the edge comparison) and Arm 5 (the empty-graph control). It
+reads saved fits, panels, a rewire report, optional rebuilt `GraphRecord`s
+and the validation selection file. It scores nothing of its own, fits
+nothing, and changes no registered quantity. An Arm 1 vs Arm 5 gap on a
+fold where CPI has no incoming edge is consistent with the root transform
+and is not a CPI-edge effect; it also includes retraining.
+
+### Public API
+
+- `CPI_NODE = "CPIAUCNS"`: node 0 of every fitted graph.
+- `POST_HOC_LABEL`: the label on every isolation split; those splits do not
+  replace the PR-8.3 verdict.
+- `GraphDiagnosticsError`: a missing, mismatched or internally inconsistent
+  diagnostic input.
+- `require_env(name) -> str`: the non-empty value of `name`; raises naming
+  the variable when unset.
+- `file_sha256(path) -> str`: SHA-256 of the file's bytes.
+- `load_sa_exception_series(export_path) -> tuple[str, ...]`:
+  `SA_EXCEPTION_SERIES` as assigned in the notebook export, not a copy.
+- `degrees_from_edges(edge_index, n_nodes) -> (in, out)`: per-node counts.
+- `two_hop_reach(edge_index, target, n_nodes) -> int`: distinct nodes other
+  than `target` with a directed path of length 1 or 2 into it.
+- `attention_entropy(weights) -> float | None`: H/log(k); `None` when k ≤ 1.
+- `rank_per_fold(in_degree, *, cut, cpi=CPI_NODE)`: top-`cut` by incoming
+  edges. Ties expand the list. CPI is always shown.
+- `rank_across_folds(appearances, in_mean, *, cut, cpi=CPI_NODE)`: top-`cut`
+  by per-fold list appearances. A count tie breaks on mean in-degree; an
+  equal mean expands the list. No name is used.
+- `load_rewire_flags(path)`: Arm 4 `source_fallback` / `source_estimator`
+  keyed `(horizon, fold_id, floor)`.
+- `structure_table(arm1_root, *, freeze_digest, rewire_flags, sa_exception_series, predictors)`:
+  one row per `(case, horizon, fold_id, df_floor)` from Arm 1 seed-0 graphs.
+- `model_use_table(arm1_root, control_root, *, freeze_digest, arm1_panel, arm4_panel, arm5_panel)`:
+  one row per `(case, horizon, fold_id)` comparing Arm 1 to Arms 4 and 5.
+- `floor_choice_table(selection_path)`: per cell, loss spread across
+  G15/G20/G30 for each (head, neural) evaluated at all three floors.
+- `series_degree_table(structure)`: one row per `(horizon, df_floor, series)`.
+- `fold_rank_table(structure)` / `across_rank_table(structure, fold_rank, degrees)`:
+  per-fold top 5 and top 10, and across-fold top 3 from the top 5 and top 5
+  from the top 10. Shared graphs are counted once.
+- `screen_table(records, *, fitted_keys)` / `screen_cpi_pairs(records, *, fitted_keys)`:
+  rebuilt-screen rows; CPI-effect pairs on fitted keys only.
+- `join_explanation(structure, model_use, screen=None)`: one row per
+  structure key. Screen columns are omitted when `screen` is None.
+- `explanation_splits(explanation, *, include_screen)`: group-bys of the
+  joined file, labelled post hoc. Isolation counts sum to the fold total.
+  Entropy is counted only where `cpi_in_degree ≥ 2`.
+- `rollup_table(structure, screen=None)`: per `(case, horizon)` over test
+  folds at the frozen floor.
+- `verify_offline_explanation_hash(offline_dir) -> str`: SHA-256 of the
+  offline `explanation.csv`; stops if it disagrees with the manifest.
+- `write_graph_diagnostics(out_dir, *, phase, structure, model_use, floor_choice, manifest, screen=None, cpi_pairs=None, offline_dir=None)`:
+  writes the committed tables. Refuses a non-empty `out_dir`. The screen
+  phase copies offline explanation columns after the hash check.
+- `write_screen_records_gz(path, records, *, fitted_keys)`: compact gzip
+  JSONL of full `GraphRecord.to_dict()` rows. Not a git path.
+- `assert_floor30_parity(records, t342)`: stop when a floor-30 rebuilt
+  record disagrees with 3.4.2's `fold_diagnostics`.
+- `run_offline_diagnostics(...)` / `run_screen_diagnostics(...)`: the two
+  cell entry points. Every path is an argument.
+
+### Invariants
+
+- **No default path.** The module contains none of `verification/graph-diagnostics`
+  or `6a-arm1-oos` (`graph_diagnostics.py`).
+- **Seed-identical graphs.** `structure_table` refuses a `(case, horizon, fold)`
+  whose five Arm 1 seeds disagree on `edge_index` or `node_ids`.
+- **Two-phase copy.** The screen writer hashes the offline `explanation.csv`
+  against the offline manifest, copies those columns, and attaches screen
+  columns by `(horizon, fold_id, df_floor)`.
+- **Ranking is incoming edges only.** Out-degree and total degree are
+  recorded and never change the order. A series with in-degree 0 does not
+  qualify except CPI.
+- **Descriptive only.** `POST_HOC_LABEL` is on every isolation split. No
+  Giacomini–White on a subset.
+
+### Tests
+
+`tests/shared/test_reporting_graph_diagnostics.py` (synthetic fits and
+`GraphRecord`s) and `notebook/tests/test_starter_notebook.py`
+(`GraphDiagnosticsCellsTest`).
+
 ## src/abacus_core/attribution.py
 
 Task 6b.2.4 (#87). The read-only PR-8.3 attribution verdict: whether Arm 1

@@ -1,0 +1,9 @@
+case,horizon,n_folds,fallback_rate,n_isolated_fallback,n_isolated_not_fallback,n_not_isolated_fallback,n_not_isolated_not_fallback,n_outside_isolate_band,median_n_edges,median_jaccard_prev,graph_isolated_cpi_rate,median_cpi_reach_2hop
+cpi_only,1,64,0.0,0,17,0,47,49,71.0,0.8026315789473685,0.265625,5.0
+cpi_only,3,64,0.0,0,24,0,40,64,82.0,0.7692307692307693,0.375,2.0
+cpi_only,6,64,0.0,0,37,0,27,56,42.0,0.7272727272727273,0.578125,0.0
+cpi_only,12,64,0.015625,0,49,1,14,32,18.5,0.6333333333333333,0.765625,0.0
+forecast_all,1,64,0.0,0,17,0,47,49,71.0,0.8026315789473685,0.265625,5.0
+forecast_all,3,64,0.0,0,24,0,40,64,82.0,0.7692307692307693,0.375,2.0
+forecast_all,6,64,0.0,0,37,0,27,56,42.0,0.7272727272727273,0.578125,0.0
+forecast_all,12,64,0.015625,0,49,1,14,32,18.5,0.6333333333333333,0.765625,0.0

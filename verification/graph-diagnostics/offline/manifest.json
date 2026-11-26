@@ -1,0 +1,24 @@
+{
+  "arm1_digest": "C:\\Users\\heera\\OneDrive\\Documents\\Project Abacus\\Execution - SEP onwards\\abacus-graphdiag\\verification\\graph-diagnostics\\inputs\\arm1-digest.json",
+  "arm1_root": "C:\\Users\\heera\\OneDrive\\Documents\\Project Abacus\\Execution - SEP onwards\\abacus-graphdiag\\verification\\6a-arm1-oos\\root",
+  "control_root": "C:\\Users\\heera\\OneDrive\\Documents\\Project Abacus\\Execution - SEP onwards\\abacus-record-6a-arm45\\verification\\6a-arm45-oos\\root",
+  "explanation_sha256": "9ca88058fcef0d42e67d34bf9df82a8b93631f80c85360ec9ca78948705e8a4d",
+  "freeze_digest": "edfda81aac6793ba1289bdf401672a81b6ecde40fd1dea8b4705cd3193f6b0f3",
+  "freeze_path": "C:\\Users\\heera\\OneDrive\\Documents\\Project Abacus\\Execution - SEP onwards\\abacus-graphdiag\\verification\\6a-freeze\\freeze.json",
+  "phases": [
+    "offline"
+  ],
+  "rewire_report_sha256": "6f79897abf183617b3349c7dfb2a78bdab9076f969036a47aa496706d40253f2",
+  "row_counts": {
+    "across_rank.csv": 48,
+    "explanation.csv": 512,
+    "explanation_splits.csv": 128,
+    "floor_choice.csv": 16,
+    "fold_rank.csv": 7696,
+    "model_use.csv": 512,
+    "node_degree.csv": 180,
+    "rollup.csv": 8,
+    "structure.csv": 512
+  },
+  "selection_sha256": "0f2cefbdf9fc27f8f68868fb49a6a03db88676095886e877e698b7b0d3506024"
+}
