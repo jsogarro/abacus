@@ -648,6 +648,18 @@ the nightly run carries the `fixes-nightly` label, and closing the issue lifts
 the block (re-run a blocked pull request's checks afterwards). A pull request
 whose checks passed before the nightly run failed is not re-checked.
 
+`shared-tests.yml` is five jobs. `scope` runs `nightly-block.sh` and
+`gate-scope.sh` once and publishes `run` and `heavy`. `core` runs the fast tier.
+`heavy` is a matrix with one job per file in `tests/heavy`, each with its own
+six-hour limit, because the three files together no longer fit in one job.
+Adding a file to `tests/heavy` means adding it to the matrix; a test in
+`tests/tooling/test_nightly_alert.py` fails otherwise. `abacus-shared-tests`
+(the name `main` requires) is a short last job that waits for the others and
+fails if any of them failed, so a pull request with the `run-heavy` label is
+still gated on the heavy tier. `nightly-alert` names which of `scope`, `core`
+and `heavy` failed; the matrix leg is in the linked run. Each heavy job's
+duration is the per-file timing.
+
 **Run the heavy tier yourself before merging.** A pull request that changes
 the notebook or anything it reads (`HEAVY_INPUTS`) should pass the heavy tier
 once before it merges, so a break is caught on the branch rather than by the
