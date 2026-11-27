@@ -1186,7 +1186,11 @@ problem, the evidence, and the result that would settle it.
   that never reached the target.
 - **Change.** Put the tables above in the report next to the registered
   verdict. Add an interval for the mean loss difference with an equivalence
-  margin fixed in advance (diagnostic 1), and the combination table.
+  margin fixed in advance (diagnostic 1), and the combination table. For Arm 1
+  against Arm 4, give the interval twice: over all 185 origins and over the 71
+  where the two forecasts differ. The 114 exact ties (finding 2) shrink both
+  the mean difference and its interval, which makes equivalence easier to
+  claim than the comparison supports.
 - **Why it helps.** It states what the comparison could and could not have
   detected, which is what a null result needs in order to be informative.
 - **Evidence.** Findings 1 to 6. A non-significant test is not evidence of no
@@ -1271,7 +1275,23 @@ problem, the evidence, and the result that would settle it.
   the authors put down to one national factor explaining 93% of the variance
   (Maru et al., arXiv:2610.34611, preprint). On their traffic and electricity
   data random graphs did worse. That is a warning that top-k may tie random-k
-  here, which would itself be a finding.
+  here, which would itself be a finding. A study built around these controls
+  found that the answer depends on the model (Zügner et al., arXiv:2109.04979,
+  Tables 2 and 3; full text read). Giving MTGNN a random graph changed its
+  error at horizon 12 by −0.03% and +0.02% on two traffic-sensor panels and
+  +2.99% on exchange rates. Removing its graph changed it by +0.61% and +0.51%
+  on the sensor panels, −15.75% on exchange rates and −23.51% on a third
+  traffic panel, and its learned graphs were uncorrelated across seeds (−0.001
+  and 0.000). A second model, GTS, lost 22.20% and 18.93% on the sensor panels
+  without its graph. The smallest panel there has 7,588 time steps. The
+  closest design to ours is linear. Nason and Palasciano (arXiv:2505.04423,
+  preprint; full text read) forecast UK CPI from 114 item series on a
+  150-month window, with network autoregressions on sparse random graphs,
+  keeping each month the graphs that forecast best over the previous 30
+  months. At h = 6 their RMSE relative to an averaged AR model runs from 0.83
+  to 1.03 across model classes (Table 4). The best graphs give CPI three or
+  four neighbours, and dense graphs do poorly, which is consistent with a
+  small k.
 - **Settled when.** Top-k beats both random-k and root-only, or it does not.
   Average over a fixed number of random draws set in advance; never report the
   best draw. The graph is a ranking, with no false-discovery guarantee, and
@@ -1302,8 +1322,10 @@ problem, the evidence, and the result that would settle it.
 - **Problem.** Option 5 in Part 1. About 109 rows is a small sample, but older
   data may describe a different economy.
 - **Change.** Compare the rolling 120-month window with an expanding window
-  from the first admissible month, on ridge (E2) and XGBoost first. Carry it
-  to the network only if those gain.
+  from the first admissible month, on ridge (E2) and XGBoost first. Score a
+  third forecast as well: a fixed average of the rolling and the expanding
+  forecast, which needs no extra fits. Carry it to the network only if those
+  gain.
 - **Why it helps.** It answers the sample question with models that cost
   seconds, before spending GPU time on it.
 - **Evidence.** Medeiros et al. (2021, doi:10.1080/07350015.2019.1637745;
@@ -1311,7 +1333,17 @@ problem, the evidence, and the result that would settle it.
   and their random forest's RMSE is 0.71 of the random walk's at h = 3 and 6.
   Against their AR benchmark the gain at h = 3 is about 11%. Our data start in
   1990, so a 360-month window cannot be filled at the early test origins;
-  rolling 120 against expanding is the contrast we can run.
+  rolling 120 against expanding is the contrast we can run. Combining the two
+  is an established alternative to choosing one. Clark and McCracken (2009,
+  doi:10.1111/j.1468-2354.2009.00533.x; working-paper version read) combine an
+  expanding-window forecast with a fixed-window rolling one, 120 months in
+  their five monthly US applications. For the change in CPI inflation over
+  1985 to 2006, the MSE relative to the expanding window is 0.995 for the
+  rolling window and 0.964 for the combination, and that combination is below
+  1 in all six of their applications (their Table 4). Pesaran and Timmermann
+  (2007, doi:10.1016/j.jeconom.2006.03.010; abstract of the working-paper
+  version) propose pooling forecasts across window lengths and support it with
+  simulations.
 - **Settled when.** Errors are shown for the three periods in finding 5 with
   the original MASE scale kept, so a change of scale is not read as a gain.
   Weighting or dropping the 2020 to 2022 rows is a separate question: Lenza
@@ -1358,14 +1390,14 @@ ones.
 
 | Candidate | What it would test | Why not now |
 |---|---|---|
-| Learned adjacency: MTGNN, Graph WaveNet (arXiv:1906.00121) | A graph learned with the forecast instead of screened | Adds free parameters to a model that validation already shrinks to its linear start. Run only after E3 shows the network can learn a known graph |
+| Learned adjacency: MTGNN, Graph WaveNet (arXiv:1906.00121) | A graph learned with the forecast instead of screened | Adds free parameters to a model that validation already shrinks to its linear start. Run only after E3 shows the network can learn a known graph. MTGNN's learned graphs were uncorrelated across seeds in Zügner et al. (arXiv:2109.04979, Table 3) |
 | Node embeddings (AGCRN, arXiv:2007.02842); RevIN (Kim et al., ICLR 2022) | Series-specific behaviour in the shared TCN, which has no node identity (`tcn.py:109-112`) | A reasonable small change, one at a time, after E3 |
-| iTransformer (arXiv:2310.06625), TiDE (arXiv:2304.08424), DLinear (arXiv:2205.13504) | Cross-series or linear decomposition without a graph | Same slot as TSMixer in E7; no small-sample evidence |
+| iTransformer (arXiv:2310.06625), TiDE (arXiv:2304.08424), DLinear (arXiv:2205.13504) | Cross-series or linear decomposition without a graph | Same slot as TSMixer in E7; no small-sample evidence. DLinear is equivalent to an unconstrained linear regression, and closed-form least squares beat the gradient-trained linear models in 23 of 32 settings (Toner and Darlow, arXiv:2403.14587), so E2 covers it. On FRED-MD (107 monthly series, horizon 12), AutoARIMA scores 0.473 MASE against 0.713 for DLinear, 0.745 for PatchTST and 0.929 for TFT (Ansari et al., arXiv:2403.07815, Table 10) |
 | N-HiTS (arXiv:2201.12886), NBEATSx (arXiv:2104.05522) | Trend and seasonal bases | NBEATSx's exogenous stack needs covariates over the forecast horizon, which we do not have |
 | Neural Granger causality (Tank et al., arXiv:1802.05842); lag-structured VAR (arXiv:1412.5250) | Non-linear or joint selection of predictors | Heavier than E2 and E4; the smallest simulated sample in Tank et al. is 250 |
 | Full conditional-independence screens such as PCMCI (Runge et al., arXiv:1702.07007) | Edges conditional on all other series | At 150 observations the full test's detection rate falls from about 80% with 5 variables to 40% with 20 |
 | Chronos-2, TimesFM, Time-LLM | Outside pretraining | Separate write-up (Part 4). Three of six pretrained models in Carriero et al. (arXiv:2407.00890) were trained on data containing much of FRED-MD, and only three of six beat an AR model there |
-| CPI components as nodes, on the BLS aggregation tree | Information below the headline index | A new dataset and a new study. Disaggregates have helped elsewhere (Hendry and Hubrich 2011, doi:10.1198/jbes.2009.07112; abstract) |
+| CPI components as nodes, on the BLS aggregation tree | Information below the headline index | A new dataset and a new study. Disaggregates have helped elsewhere (Hendry and Hubrich 2011, doi:10.1198/jbes.2009.07112; abstract). In the UK study cited under E4, using the CPI tree itself as the graph made the neighbour sums redundant with CPI and estimation unstable (arXiv:2505.04423, section 4.1) |
 
 ### Order of work and cost
 
