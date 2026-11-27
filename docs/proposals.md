@@ -380,7 +380,8 @@ Walking through it, left to right and top to bottom:
    (`tcn.py:37-42`). With kernel 3, the receptive field is 1 + 2·sum of
    dilations, which is 15, 23, 31 and 31 months (arithmetic from
    `tcn.py:receptive_field`), inside the registered bands (PR-10.4,
-   `tcn.py:45-50`). Hidden width is 16 (`tcn.py:32`, PR-11.1).
+   `tcn.py:45-50`). Hidden width is 16 by default (`tcn.py:32`, PR-11.1);
+   tuning kept 16 in seven of the eight cells (see Training).
 3. **Graph attention, h1 and h2.** There are two layers (`rgat.py:27`,
    PR-10.5). In each layer, a node's new state is a transform of its own
    previous state plus attention-weighted messages from the nodes with edges
@@ -407,15 +408,17 @@ Walking through it, left to right and top to bottom:
    (`decoder.py:100`).
 6. **Linear heads (D-058, D-061, D-068, DU-006).** The CPI forecast adds
    explicit linear terms to g. The AR head uses CPI's own history: recent
-   monthly changes `d0..d2`, cumulative changes (`c3`, `c6`, `c12` as the
-   horizon requires), a 12-month volatility term `sd12`, and Fourier-2
-   (`ar_skip.py:204-214`, D-054, DU-005). The decomposition head adds two
-   columns, Energy minus Core and Food minus Core spreads (DU-006). Both
+   monthly changes (one, `d0`, at h = 1, 3 and 6 and three, `d0..d2`, at h =
+   12 in the frozen profiles), cumulative changes (`c3`, `c6`, `c12` as the
+   horizon requires), a volatility term (over 12 months at h = 1 and 3, over 6
+   months at h = 6 and 12), and Fourier-2 (`ar_skip.py:204-214`, D-054,
+   DU-005; `verification/6a-freeze/freeze.json`). The decomposition head adds
+   two columns, Energy minus Core and Food minus Core spreads (DU-006). Both
    heads are fitted together by one OLS with an intercept on the fold's
    training rows and copied in as the starting weights, so at step 0 the
    forecast equals the joint OLS fit, and "g equal to zero" reproduces the
-   linear benchmark (D-061; `decomposition.py:689`). They are added to the
-   CPI entry only (`decoder.py:101-104`).
+   linear benchmark (D-061; `decomposition.py:689`). They are added to the CPI
+   entry only (`decoder.py:101-104`).
 
 Fit membership and eligibility matter for what "training rows" means:
 origins that lack thirteen consecutive months of CPI history are excluded from
@@ -429,12 +432,14 @@ Training is deliberately simple and short, because the sample is small.
 - Optimiser: AdamW with learning rate 3e-3, weight decay 0.1 for the main
   weights, a lower decay of 0.01 for the linear heads, no decay on biases, and
   a head learning rate one tenth of the main rate (`training.py:21-25`,
-  D-064). Dropout is 0.1.
-- Budget: 20 full-batch epochs, with no early stopping and no validation
-  carve-out inside a fold (`training.py:26`, PR-3.8, D-066). D-064 first set
-  300 epochs. D-066 replaced it after a synthetic fold of real size showed
-  that 300 epochs let g fit noise, giving an out-of-sample error 1.52 times
-  that of the nested OLS on pure-noise inputs, while 20 epochs gave 1.014.
+  D-064). Dropout is 0.1. These are the starting values; the tuned ones are
+  in the table below.
+- Budget: 20 full-batch epochs by default (40 at h = 3 after tuning), with no
+  early stopping and no validation carve-out inside a fold (`training.py:26`,
+  PR-3.8, D-066). D-064 first set 300 epochs. D-066 replaced it after a
+  synthetic fold of real size showed that 300 epochs let g fit noise, giving
+  an out-of-sample error 1.52 times that of the nested OLS on pure-noise
+  inputs, while 20 epochs gave 1.014.
 - Tuned parameters: learning rate, hidden width (16 or 32), dropout and
   λ, on the 2000 to 2009 validation period (D-051, D-066, PR-11.1). The
   learning-rate grid must reach down to 3e-5, where g stays at zero and
@@ -445,6 +450,21 @@ Training is deliberately simple and short, because the sample is small.
   of about 0.024 for the CPI-only case (PR-3.6, pre-registration Part B.3).
   This is why training stays short and the linear heads carry the baseline.
 
+Tuning on the validation period selected these values, which every test run
+uses (`verification/6a-freeze/freeze.json`, freeze
+`abacus-6a-registered-20261125`):
+
+| Horizon and case | Head: recent changes, volatility window | Learning rate | Epochs | Dropout | Width | λ |
+|---|---|---|---|---|---|---|
+| h = 1, `cpi_only` | 1, 12 months | 3e-3 | 20 | 0.1 | 16 | 0 |
+| h = 1, `forecast_all` | 1, 12 months | 3e-3 | 20 | 0.1 | 16 | 0.5 |
+| h = 3, `cpi_only` | 1, 12 months | 1e-3 | 40 | 0.3 | 16 | 0 |
+| h = 3, `forecast_all` | 1, 12 months | 1e-3 | 40 | 0.3 | 16 | 0.2 |
+| h = 6, `cpi_only` | 1, 6 months | 3e-3 | 20 | 0.1 | 16 | 0 |
+| h = 6, `forecast_all` | 1, 6 months | 3e-3 | 20 | 0.1 | 16 | 0.5 |
+| h = 12, `cpi_only` | 3, 6 months | 3e-4 | 20 | 0.3 | 16 | 0 |
+| h = 12, `forecast_all` | 3, 6 months | 1e-3 | 20 | 0.1 | 32 | 0.5 |
+
 ### The two supervision cases (Hypothesis 2)
 
 H2 is instantiated as a co-primary contrast between two training losses
@@ -454,17 +474,17 @@ designated primary in advance.
 - **CPI-only** (λ = 0): the loss scores CPI forecasts only.
 - **Forecast-all** (λ > 0): the loss adds the other nodes' own forecasts as
   auxiliary targets, each standardised by its training-window spread, with
-  weight λ (starting value 0.2; PR-12.2, PR-12.3, PR-11.1).
+  weight λ (base value 0.2; tuning selected 0.5 at h = 1, 6 and 12 and 0.2
+  at h = 3; PR-12.2, PR-12.3, PR-11.1).
 
 D-062 builds both from one loss function, a "mask-bit flip". With λ = 0, or a
 single target, the loss scores the CPI column alone, and that case is
 bit-identical to the forecast-all loss with every auxiliary mask off
 (`loss.py:100-102`). The two cases therefore differ only in whether the
-auxiliary labels are on. One caution from D-063: the auxiliary labels
-themselves are not yet constructed. The model and loss are generic over
-several targets and tested on synthetic ones, and the notebook currently runs
-the CPI-only case. What each auxiliary label is, and which vintage it reads,
-must be decided before any forecast-all run.
+auxiliary labels are on. Each auxiliary label is the horizon-average change
+in that series' adopted level representation, (r(t+h) − r(t))/h, with its own
+fit mask (`src/abacus_core/model/aux_labels.py`, Task 6a.1.1). Both cases
+have run at all four horizons (#238, #240).
 
 ### The five arms
 
@@ -573,32 +593,42 @@ values from the same frozen inputs; only where the results are kept changes.
 ### The problem
 
 Every notebook run rebuilds the Arm 1 graph and its inputs from the two
-derived-v5 CSVs, in one Python process on one CPU core. On the first full
-Task 6a run on a rented RTX 5090 (64 CPU cores), the notebook was still in
-this setup more than an hour after it started, with one core at 100%, the
-other 63 idle and the GPU at 0% (measured, 2026-11-08; the run is still
-going, and its per-cell timings will replace this paragraph). The fits it
-was waiting for are fast on the GPU: on the `tests/gpu` production-shape
-fixture (30 nodes, 400 edges, hidden 16, 20 epochs), one RTX 5090 fitted
-about 10,000 fits an hour, and the rate barely moved with the number of
-workers: about 9,800 an hour with one worker and 10,100 to 10,400 with two
-to eight, after a warm-up of 2 to 3 seconds per worker process (measured,
-synthetic data, one run per setting, not the registered matrix). The
-fixture is heavier than a real fit (22.5 s of CPU per fit against the 11.1 s
-D-079 measured at h = 6), so the real rate is probably no lower. At that rate the Arm 1
-test-period matrix, 2,560 fits (2 cases x 4 horizons x 5 seeds x 64
-quarterly test folds), takes about 15 minutes (arithmetic). So the GPU
-spends most of a run waiting for the CPU. The heavy CI tier, which executes
-the whole notebook, pays the same cost on every run.
+derived-v5 CSVs and refits the benchmark panel, in one Python process. The
+recorded Arm 1 test run (2026-11-25, one RTX 5090) took 6,412 s. Its per-cell
+times show where that went (`verification/6a-arm1-oos/run/notebook.log` at
+`438c4de`; shares are arithmetic and rounded):
+
+| Cell | Seconds | Share |
+|---|---|---|
+| SARIMA benchmark (5.1.1) | 3,598 | 56% |
+| ST-GNN fit matrix (6a.EXE), 2,560 fits | 866 | 14% |
+| XGBoost benchmark (5.2.1), two cells | 695 | 11% |
+| Synthetic acceptance checks (3.4.1) | 495 | 8% |
+| Real Granger families (3.1.2) | 231 | 4% |
+| Bridge benchmark (5.1.3) | 110 | 2% |
+| All other cells | 417 | 7% |
+
+The fits are fast: 2,560 of them took 743 s (`root/timing.json`), about 0.3 s
+each. The cells before the fit matrix took 1,237 s, and the cells after it,
+which are the SARIMA and XGBoost benchmarks, took 4,300 s (arithmetic). So
+the GPU does wait on one CPU core for most of a run. The largest cost by far
+is refitting the benchmarks, and the Granger build is a small part of it.
+The Arms 4 and 5 run has the same shape: SARIMA 3,835 s of 7,323 s, Granger
+275 s. The heavy CI tier, which executes the whole notebook, pays the same
+costs on every run.
 
 ### Why it is built this way
 
 D-033 keeps the edge cache in memory and rebuilds it on every run. It
 rejected a persisted cache because "the computation is small, and a new data
-folder would need gate and manifest work." At the scale of the full run it
-is not small: the Granger family alone is 860 pairs per (fold, h) (D-026),
-or about 358,000 HAC-Wald regressions over 104 folds and four horizons
-(arithmetic). `docs/architecture.md` still describes the notebook as a thin
+folder would need gate and manifest work." The recorded run bears that out
+for the graph: 860 pairs per (fold, h) (D-026), about 358,000 HAC-Wald
+regressions over 104 folds and four horizons (arithmetic), take 231 s. D-092
+has since moved the validation run's inputs out of the notebook:
+`src/abacus_core/tuning/bundle.py` writes the as-of frames, the histories and
+the Arm 1 graphs for the 40 validation folds as a manifest-checked bundle.
+The test run has no such bundle, and the benchmark forecasts are refitted
+every time. `docs/architecture.md` still describes the notebook as a thin
 consumer of the derived CSVs, which is the design this proposal returns to.
 
 ### The proposal
@@ -617,7 +647,9 @@ manifest, the same pattern as `data/derived-v5`:
 4. **Checkable.** Its manifest records the input digests and the code digest,
    and `materialize --check` recomputes and compares it.
 
-Likely candidates, to be confirmed by the measured cell timings:
+Candidates. On the recorded run the graph steps total under five minutes,
+so the saving per run is modest; the gain is one checked copy that the
+validation bundle (D-092), the test run and CI all read:
 
 | Step | Saved output |
 |---|---|
@@ -633,20 +665,22 @@ raising on a missing entry. The builders live in top-level `src/abacus_core`
 modules so the code digest covers them (D-036 leaves the model subpackage
 out of it), and the Granger loop runs in parallel inside the harness.
 
+The benchmark cells are the larger saving and need a different rule. They do
+not meet rule 1 today: SARIMA tuning picked different candidates on two hosts
+with the same code and folds (#241). Until that is resolved, a later run
+should read a recorded benchmark panel, as #242 does when it scores GATE-A,
+instead of refitting it. A run that does so skips about 4,400 s of the
+6,412 s (arithmetic: the SARIMA, XGBoost and bridge cells).
+
 ### What it would change for tuning
 
-Draft #213 sizes the hyperparameter search (24,000, 11,760 and 5,880 fits
-for its three grids) and runs it from the package CLI, not the notebook. Its
-real provider refuses to run until the as-of histories and the Arm 1
-representation with publication dates exist as package inputs, which is
-what this proposal would save. Setup does not depend on λ or the hidden
-width, so a loop over configurations in one session would pay it once.
-Heera described the search on #208 as a serial run, one configuration at a
-time; if each configuration started a fresh process, each would pay the
-setup again. How much of the setup a validation-only run needs is not yet
-known. For scale, D-079 measured about 1.4 hours of non-fit time in its CPU
-run (8.1 h total against 6.7 h of fitting, arithmetic); the GPU run's setup
-total will replace that figure when it finishes.
+The hyperparameter search was sized in #213 (merged) and runs from the package
+CLI, not the notebook. Its provider needs the as-of histories and the Arm 1
+representation with publication dates as package inputs. D-092 supplies them
+for validation: the notebook assembles the inputs once, writes them as a
+manifest-checked bundle, and `run-validation --inputs <path>` loads it, so a
+search pays the setup once. What remains is the same treatment for the 64 test
+folds. On the recorded GPU run the cells before the fit matrix took 1,237 s.
 
 ### Invariant 9 moves with the as-of histories
 
@@ -682,14 +716,13 @@ above), and D-031's build-twice check moves into the harness with them.
 
 ### How it would land
 
-As its own pull request, stacked on the CUDA port (#215), in this order:
-measure every notebook cell; write a decision row superseding D-033 that
-cites the timings; add the builders with tests first (each saved file must
-equal the in-notebook result, and a perturbed training row must fail
-`materialize --check`); regenerate `data/derived-v5` into a fresh output
-root and the notebook export in the project image; run
-`scripts/verify-local.sh`; then time the notebook again on CI and on the GPU
-box.
+As its own pull request, in this order: write a decision row superseding
+D-033 that cites the per-cell timings above; extend the D-092 bundle builders
+to the 64 test folds, with tests first (each saved file must equal the
+in-notebook result, and a perturbed training row must fail
+`materialize --check`); regenerate `data/derived-v5` into a fresh output root
+and the notebook export in the project image; run `scripts/verify-local.sh`;
+then time the notebook again on CI and on the GPU box.
 
 ### Open questions
 
@@ -737,36 +770,45 @@ The one GW win points the other way from its median delta, so that pair fails
 too. Under A-7 and PR-8.3, relational structure gets no credit at h = 6 on
 this run. The other horizons are in #240's `attribution/output.txt`.
 
-### Why this makes Part 1 more urgent, not less
+### What the null says about Part 1
 
 Part 1 argued that a null result cannot be read without knowing the test's
-power. We now have that null. Two readings fit it equally well:
+power. We now have that null, and the recorded runs show that more than one
+reading fits it (Part 6 has the evidence):
 
 1. The Granger graph carries no signal CPI can use at h = 6.
-2. The screen and the network were too weak to find and use a signal that is
-   there. In one synthetic scenario, D-034 puts detection of a 0.4
-   coefficient at 22% under fixed-b at h = 6. That is not a real-data MDE.
-   D-066 found the network recovered at most about 3% of a signal
-   OLS turns into an 86% loss reduction.
+2. The screen was too weak to find a signal that is there. In one synthetic
+   scenario, D-034 puts detection of a 0.4 coefficient at 22% under fixed-b
+   at h = 6. That is not a real-data MDE.
+3. The graph rarely reaches the target. CPI has no incoming edge in 37 of 64
+   folds at h = 6, so Arm 1 and Arm 4 give the same forecast on 114 of 185
+   origins (Part 6, findings 1 and 2).
+4. The network could not use a signal either way. D-066 found the network
+   recovered at most about 3% of a signal OLS turns into an 86% loss
+   reduction, and on the real data it moves little from its OLS start
+   (Part 6, finding 3).
 
-Today the write-up cannot choose between them. Options 1 and 2 are the cheapest
-way to narrow that gap:
+Today the write-up cannot choose between them. Options 1 and 2 narrow the gap
+on the second reading:
 
 - **Option 2 (power analysis) first.** It needs no model fits, only the
   Phase 3 harness at the real sample sizes. It turns "no graph credit" into
   "no graph credit, and the screen could only have found edges of at least
-  this size". Record it in DECISIONS before it runs, so it reads as planned
-  reporting and not as a reaction to the null.
+  this size". Record it in DECISIONS before it runs. It was chosen after the
+  null, so it is reported as exploratory.
 - **Option 1 (DU-002) is already owed.** DU-002 says the sensitivity graphs
   and their model runs are built with the ablation block. The `p_F` column
   is stored for every pair, but no code path in the notebook builds the
-  F-reference graphs or runs Arm 1 on them yet. That is new code
-  plus one Arm 1 rerun (2,560 fits; the Arms 4 and 5 run took 7,323 s for
-  5,120 fits on one RTX 5090, so roughly an hour).
+  F-reference graphs or runs Arm 1 on them yet. That is new code plus one
+  Arm 1 rerun (2,560 fits, about 12 minutes of fitting on one RTX 5090).
+  D-034 put the false share of F-reference edges at 44 to 92% in simulation,
+  so it is a sensitivity to report, not a better primary graph.
 - **Options 3 to 5 stay exploratory.** Proposing them after seeing the null
-  makes them post hoc by construction. If the team runs one, option 3 (only
-  predictor-to-CPI edges, 29 tests) is the easiest to defend, because CPI is
-  the only target, and it has to be reported outside the pre-registered bar.
+  makes them post hoc by construction. None of options 1, 3 and 4 guarantees
+  CPI an incoming edge, and option 3's star graph has no degree-preserving
+  rewire to act as its control. Part 6 (E4) proposes a graph that reaches
+  CPI in every fold, with a random control, reported outside the
+  pre-registered bar.
 
 ### Diagnostics that reuse saved forecasts
 
@@ -787,12 +829,16 @@ GATE-A or the graph-credit rule. They are listed by value for the effort.
    anything to each benchmark, even where it does not beat it, and score a
    fixed 50:50 combination. It needs no fits. A combination gain would not
    credit the Granger edges unless the same combination with the Arm 5
-   forecast does worse.
+   forecast does worse. Computed since: an equal-weight mix of the six
+   benchmarks beats every single model, and adding Arm 1 or Arm 5 changes it
+   by the same amount (Part 6, finding 6).
 3. **Report the graph diagnostics with the power analysis.** Option 2 should
    sit next to what the real screen produced: the fallback rate, isolate
    share and survivor counts per (fold, h) that D-032 already requires.
    Zero BH survivors trigger the correlation fallback, not an empty graph,
-   so low power and fallback graphs have to be read together.
+   so low power and fallback graphs have to be read together. Computed since
+   on the D-109 branch: no fold used the fallback at h = 6, and CPI has no
+   incoming edge in 37 of 64 folds (Part 6, finding 1).
 4. **An oracle-graph run on D-066's synthetic data.** Train on the true
    graph, the screened graph and no graph, plus a linear oracle. That
    separates "the screen missed the signal" from "the network could not use
@@ -822,7 +868,7 @@ only. They are listed here by how much each would tell us.
 
 | Model | Status | What it would add | Recommendation |
 |---|---|---|---|
-| UC-SV (Stock and Watson 2007) | Already recommended, not mandatory (PR-14.4, #173); reported as supplementary | The standard inflation benchmark with a drifting trend and stochastic volatility | Build it. It is the only one already registered. Catch: UC-SV is usually fitted to seasonally adjusted inflation, and our target is NSA, so it needs a seasonal treatment fixed before it runs |
+| UC-SV (Stock and Watson 2007) | Already recommended, not mandatory (PR-14.4, #173); reported as supplementary | The standard inflation benchmark with a drifting trend and stochastic volatility | Build it. It is the only one already registered. Catch: Stock and Watson's model is quarterly and has no seasonal component, and our target is monthly NSA, so it needs a seasonal treatment fixed before it runs |
 | Random forest | Not in the panel; needs a DECISIONS entry | A link to Medeiros et al., whose random-forest gains on U.S. inflation used training windows of 360 months or more | Only as the window test below. With our 120-month window it mostly repeats XGBoost on the same 30-node pool |
 | Chronos-2 or TimesFM (pretrained) | Not in the panel; needs a DECISIONS entry | Whether outside pretraining helps when local data is scarce, zero-shot and without fine-tuning | Outside the study; see below. Their training corpora may include U.S. macro series from our test period. That has not been checked, so a result is a retrospective transfer benchmark, not a forecast that was possible at the time |
 | Prophet | Not in the panel | Another trend-and-seasonality model | Outside the study; see below. SARIMA and seasonal naive already cover this |
@@ -832,11 +878,12 @@ The most informative of these is not a new model but a window test: fit
 XGBoost (or a random forest) on an expanding window next to the registered
 120-month window. Medeiros et al. use fixed rolling windows of 360 months or
 more, which our 1990 start cannot fill at the early test origins, so an
-expanding window is the contrast we can run (Part 6, E6). If the tree models only win with the long
-window, that points at training-data length (Part 1, option 5) rather than at
-the graph. Any new benchmark uses the same origins, vintages, publication lags
-and NSA target as the registered panel, picks its settings on validation
-folds only, and is reported outside the pre-registered bar.
+expanding window is the contrast we can run (Part 6, E6). If the tree models
+only win with the long window, that points at training-data length (Part 1,
+option 5) rather than at the graph. Any new benchmark uses the same origins,
+vintages, publication lags and NSA target as the registered panel, picks its
+settings on validation folds only, and is reported outside the pre-registered
+bar.
 
 Order of work, if the team agrees: registered items first (Arms 2 and 3,
 DU-002, N-sensitivity, Holm, MCS), then UC-SV, then the window test.
@@ -860,7 +907,7 @@ feature stages: both use the same 30-node graph, and only the loss differs
 the N-sensitivity arm (PR-13.6, #168): Arm 1 at N = 20 and N = 40, 1,280 fits
 at h = 6. It is not run-only: the frozen config holds no N = 20 or N = 40
 node list, a 30-series pool cannot supply N = 40, and the fits are not in
-`RunSpec` yet (D-076; Part 6, corrections). A series outside
+`RunSpec` yet (D-076, D-079). A series outside
 the frozen candidate pool is a different treatment, not an ablation, so it
 enters as exploratory work (Part 5).
 
@@ -1351,44 +1398,6 @@ Rules for all of it:
 - Same target, origins, vintages and publication lags as the registered panel.
   Read the recorded benchmark panels instead of refitting them, because SARIMA
   tuning picked different candidates on two hosts (#241).
-
-### Corrections to Parts 1 to 5
-
-Checking this part against the code and the recorded runs turned up statements
-in the earlier parts that are wrong or out of date. Three are fixed in place
-in this revision; the rest are listed so the parts can be updated.
-
-- **Part 1, "Why power matters" (fixed).** Arm 4 is matched to Arm 1's degree
-  sequence and Arm 3 to its edge count only (PR-8.1, PR-8.2). Arm 3 can
-  therefore give CPI a different number of parents. No Arm 3 builder exists
-  yet.
-- **Part 4, window test (fixed).** Medeiros et al. use fixed rolling windows,
-  not expanding ones (E6).
-- **Part 4, "Adding features" (fixed).** The N-sensitivity arm is not
-  run-only. The frozen config holds no N = 20 or N = 40 node list, and a
-  30-series pool cannot supply N = 40. D-076 says the fits are not in
-  `RunSpec` yet, D-079 says they are not costed, and #168 still quotes 520
-  fits from the older schedule.
-- **Part 2 describes the default settings, not the frozen ones.**
-  `verification/6a-freeze/freeze.json`: the selected head profiles are A2, A2,
-  A1 and A3 at h = 1, 3, 6 and 12, so "d0..d2" and a 12-month volatility term
-  do not hold at every horizon. h = 3 trains for 40 epochs, not 20.
-  `h12-forecast_all` uses width 32. The frozen λ is 0.5, 0.2, 0.5 and 0.5. The
-  auxiliary labels now exist (`src/abacus_core/model/aux_labels.py`) and
-  `forecast_all` has run at all four horizons.
-- **Part 3's premise does not hold for the test runs.** The Granger families
-  take 231 s of 6,412 s; SARIMA takes 3,598 s (finding 8). "About 15 minutes"
-  is fit time only. `tuning/bundle.py` (D-092) already writes manifest-checked
-  as-of frames, histories and graphs for the 40 validation folds, so the
-  proposal is an extension of that to the 64 test folds, not a new cache.
-- **Part 4, "Why this makes Part 1 more urgent".** Low power is one of four
-  candidate reasons (above), and options 1, 3 and 4 leave CPI without a parent
-  in the folds where it has none today. Diagnostic 2 is computed (finding 6).
-  Diagnostic 3 exists on the D-109 branch (finding 1). D-066's grid was 172
-  runs.
-- **Part 4, UC-SV row.** "Usually fitted to seasonally adjusted inflation" is
-  not stated in Stock and Watson (2007). What the paper supports is quarterly
-  data and no seasonal component (E8).
 
 ### Questions for the team
 
