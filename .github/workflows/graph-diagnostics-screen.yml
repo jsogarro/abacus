@@ -1,11 +1,18 @@
 # Throwaway STOP-6 runner for the graph-diagnostics screen cell (D-109).
-# workflow_dispatch only; not a required check; not a job in shared-tests.yml.
-# Delete this file (and its .gitignore negation) after the screen artifact is committed,
-# unless the owner says keep it.
+# Not a required check; not a job in shared-tests.yml.
+# GitHub will not workflow_dispatch a file that exists only on a feature branch,
+# so this starts from a push of this file to verify/oos-graph-diagnostics.
+# The paths filter keeps later commits (screen tables, analysis) from re-running
+# the six-hour job. Delete this file (and its .gitignore negation) after the
+# screen artifact is committed, unless the owner says keep it.
 name: Graph diagnostics screen
 
 on:
-  workflow_dispatch:
+  push:
+    branches:
+      - verify/oos-graph-diagnostics
+    paths:
+      - .github/workflows/graph-diagnostics-screen.yml
 
 permissions:
   contents: read
