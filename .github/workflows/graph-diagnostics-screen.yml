@@ -1,0 +1,87 @@
+# Throwaway STOP-6 runner for the graph-diagnostics screen cell (D-109).
+# workflow_dispatch only; not a required check; not a job in shared-tests.yml.
+# Delete this file (and its .gitignore negation) after the screen artifact is committed,
+# unless the owner says keep it.
+name: Graph diagnostics screen
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: graph-diagnostics-screen-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  screen:
+    name: gd-screen
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build the project image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          tags: abacus:latest
+          load: true
+          cache-from: type=gha
+
+      - name: Run the notebook through Phase 3 and GD-screen
+        env:
+          ABACUS_CODE_COMMIT: ${{ github.sha }}
+          ABACUS_GRAPH_WORKERS: "3"
+          ABACUS_6A_GRAPHDIAG_SCREEN: "1"
+          ABACUS_6A_FREEZE: /work/verification/6a-freeze/freeze.json
+          ABACUS_6A_EXPECT: /work/verification/6a-freeze/inputs/expect.json
+          ABACUS_6A_ARM1_DIGEST: /work/verification/graph-diagnostics/inputs/arm1-digest.json
+          ABACUS_6A_GRAPHDIAG_OFFLINE_OUT: /work/verification/graph-diagnostics/offline
+          ABACUS_6A_GRAPHDIAG_OUT: /work/outputs/graphdiag-screen
+          ABACUS_6A_ROOT: /tmp/abacus-6a-root
+          ABACUS_6A_BUNDLE: /tmp/abacus-6a-bundle
+          ABACUS_6A_COMMIT: ${{ github.sha }}
+          PYTHONUNBUFFERED: "1"
+        run: |
+          set -o pipefail
+          mkdir -p outputs/graphdiag-screen
+          docker run --rm \
+            -v "$PWD":/work -w /work \
+            -e ABACUS_CODE_COMMIT \
+            -e ABACUS_GRAPH_WORKERS \
+            -e ABACUS_6A_GRAPHDIAG_SCREEN \
+            -e ABACUS_6A_FREEZE \
+            -e ABACUS_6A_EXPECT \
+            -e ABACUS_6A_ARM1_DIGEST \
+            -e ABACUS_6A_GRAPHDIAG_OFFLINE_OUT \
+            -e ABACUS_6A_GRAPHDIAG_OUT \
+            -e ABACUS_6A_ROOT \
+            -e ABACUS_6A_BUNDLE \
+            -e ABACUS_6A_COMMIT \
+            -e PYTHONUNBUFFERED \
+            abacus python -u notebook/Abacus_Unified_STGNN_FINAL.py \
+            | tee outputs/graphdiag-screen/notebook.log
+          grep -F "6a.GRAPHDIAG-screen: wrote" outputs/graphdiag-screen/notebook.log
+          test -f outputs/graphdiag-screen/committed/screen.csv
+          test -f outputs/graphdiag-screen/committed/screen_cpi_pairs.jsonl
+          test -f outputs/graphdiag-screen/committed/explanation.csv
+          test -f outputs/graphdiag-screen/committed/manifest.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: graphdiag-screen
+          path: |
+            outputs/graphdiag-screen/committed/
+            outputs/graphdiag-screen/screen_records.jsonl.gz
+            outputs/graphdiag-screen/notebook.log
+          if-no-files-found: warn
+          retention-days: 14

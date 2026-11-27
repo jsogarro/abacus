@@ -186,6 +186,7 @@ data/derived-v5/*
 !/.github/workflows/
 !/.github/workflows/csv-quality.yml
 !/.github/workflows/shared-tests.yml
+!/.github/workflows/graph-diagnostics-screen.yml
 !/.github/scripts/
 !/.github/scripts/gate-scope.sh
 !/.github/scripts/nightly-block.sh
