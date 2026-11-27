@@ -96,17 +96,19 @@ from .inference import (
 from .tuning.protocol import OOS_SEEDS, SUPERVISIONS
 
 __all__ = (
-    "ARM_ORDER", "CONTROL_ARMS", "ARM_MODEL_IDS", "CASES", "LOW_CHANGE_THRESHOLD",
+    "ARM_ORDER", "CONTROL_ARMS", "COMPARATOR_ARMS", "ARM_MODEL_IDS", "CASES",
+    "LOW_CHANGE_THRESHOLD",
     "ArmName", "ControlArm", "AttributionVariantLabel", "GraphKey",
-    "ArmPanel", "ArmCoverage", "PairAttribution", "CaseAttribution",
+    "ArmPanel", "ArmCoverage", "PairAttribution", "PairComparison", "CaseAttribution",
     "AttributionVariant", "AttributionReport", "evaluate_attribution",
+    "compare_arm_pair_panels", "comparison_records",
 )
 
 # --------------------------------------------------------------------------- #
 # Type aliases and registered constants
 # --------------------------------------------------------------------------- #
 
-ArmName = Literal["arm1", "arm4", "arm5"]
+ArmName = Literal["arm1", "arm2", "arm3", "arm4", "arm5"]
 ControlArm = Literal["arm4", "arm5"]
 AttributionVariantLabel = Literal["headline", "excluding_degenerate", "excluding_low_change"]
 #: ``(horizon, fold_id, floor)``: one rewired graph key, in the preflight's own
@@ -117,10 +119,16 @@ GraphKey = tuple[int, int, int]
 ARM_ORDER: Final[tuple[ArmName, ArmName, ArmName]] = ("arm1", "arm4", "arm5")
 CONTROL_ARMS: Final[tuple[ControlArm, ControlArm]] = ("arm4", "arm5")
 
+#: The arms :func:`compare_arm_pair_panels` may take as comparators. PR-8.1
+#: registers no gate for them, so their comparison is descriptive only.
+COMPARATOR_ARMS: Final[tuple[str, ...]] = ("arm2", "arm3")
+
 #: The panel ``model_id`` each arm is persisted under (plan STOP-3: the
-#: evaluation reads ``stgnn``, ``stgnn-arm4`` and ``stgnn-arm5``).
+#: evaluation reads ``stgnn``, ``stgnn-arm4`` and ``stgnn-arm5``; Arm 2 and Arm 3
+#: are read by :func:`compare_arm_pair_panels` alone).
 ARM_MODEL_IDS: Final[Mapping[str, str]] = {
-    "arm1": "stgnn", "arm4": "stgnn-arm4", "arm5": "stgnn-arm5",
+    "arm1": "stgnn", "arm2": "stgnn-arm2", "arm3": "stgnn-arm3",
+    "arm4": "stgnn-arm4", "arm5": "stgnn-arm5",
 }
 
 #: Both supervision arms, never a subset: a report that dropped one would be
@@ -215,6 +223,27 @@ class PairAttribution:
     adjusted_mase_delta_median: float | None
     adjusted_mase_delta_mean: float | None
     gate_reasons: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PairComparison:
+    """One Arm 1 vs one comparator arm at one ``(case, h)``: facts, never a verdict.
+
+    ``report`` is the landed pair record for this pair's own intersection of the
+    two arms with the design's required origins, and ``gw`` its single
+    Giacomini-White record bound to those same keys.
+    ``adjusted_mase_delta_median``/``_mean`` are ``comparator - Arm 1``, so a
+    positive value means Arm 1's adjusted MASE is lower. PR-8.1 registers no
+    gate for Arm 2 or Arm 3, so nothing here carries a pass or a fail.
+    """
+
+    case: str
+    horizon: int
+    comparator_arm: str
+    report: PairReport
+    gw: TestStatistic
+    adjusted_mase_delta_median: float | None
+    adjusted_mase_delta_mean: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,6 +440,233 @@ def evaluate_attribution(
         ),
         low_change_threshold=LOW_CHANGE_THRESHOLD,
         provenance=tuple(provenance),
+    )
+
+
+# --------------------------------------------------------------------------- #
+# Arm 1 vs Arm 2 / Arm 3: descriptive comparison, no gate (D-113)
+# --------------------------------------------------------------------------- #
+
+#: The fixed ``gate`` token every comparator record carries. PR-8.1 registers
+#: no gate for Arm 2 or Arm 3, so the record says so rather than borrowing the
+#: Arm 1/4/5 rule.
+_COMPARATOR_GATE: Final[str] = (
+    "none: PR-8.1 registers no gate for arm2 or arm3; this comparison is descriptive"
+)
+
+
+def compare_arm_pair_panels(
+    *,
+    arm1: ArmPanel,
+    comparator: ArmPanel,
+    mase_reference: pd.DataFrame,
+    required_origins: pd.DataFrame,
+    horizons: Sequence[int] = SUPPORTED_HORIZONS,
+    expected_seeds: tuple[int, ...] = OOS_SEEDS,
+) -> tuple[PairComparison, ...]:
+    """Arm 1 vs one comparator arm at every ``(case, h)``: facts, never a verdict.
+
+    ``arm1`` is the reference model and ``comparator`` is Arm 2 or Arm 3; each
+    :class:`ArmPanel` is one arm's already-read panel covering both supervision
+    cases. ``mase_reference`` is the shared matched-random-walk denominator
+    (``fold_id``, ``h``, ``scale``) and ``required_origins`` the design's own key
+    frame, exactly as :func:`evaluate_attribution` takes them.
+
+    Each pair is evaluated on **its own** intersection of the two arms with the
+    required origins, so one arm's missing origin cannot shrink another
+    contrast. The whole numeric half is
+    :func:`~abacus_core.inference.compare_arm_pair`'s: no statistical code is
+    copied, ``DISPATCH`` and :func:`~abacus_core.inference.gating_verdict` are
+    untouched, and no gate or verdict is produced.
+
+    Raises ``ValueError`` naming the offending arm, manifest field or key when a
+    panel is malformed, an arm is not registered, a freeze, node order,
+    configuration or seed lineage disagrees, or a MASE scale is not strictly
+    positive. It never returns a partial result that could be read as a verdict.
+    """
+    resolved_horizons = _require_horizons(horizons)
+    resolved_seeds = _require_seeds(expected_seeds)
+    _require_comparator_panels(arm1=arm1, comparator=comparator, expected_seeds=resolved_seeds)
+    _require_comparison_identity(arm1, comparator)
+
+    denominators = _require_reference(mase_reference)
+    required_by_horizon = _require_required_origins(
+        required_origins, horizons=resolved_horizons,
+    )
+
+    rows: list[PairComparison] = []
+    for case in CASES:
+        for horizon in resolved_horizons:
+            rows.append(
+                _pair_comparison(
+                    case=case,
+                    horizon=horizon,
+                    comparator_arm=comparator.arm,
+                    model_frame=_cell_frame(arm1.panel, arm="arm1", case=case, horizon=horizon),
+                    comparator_frame=_cell_frame(
+                        comparator.panel, arm=comparator.arm, case=case, horizon=horizon,
+                    ),
+                    required=required_by_horizon[horizon],
+                    denominators=denominators,
+                )
+            )
+    return tuple(rows)
+
+
+def comparison_records(rows: Sequence[PairComparison]) -> list[dict[str, object]]:
+    """The JSON-ready record for each comparison, carrying no verdict field.
+
+    Every record names its own ``case`` and ``horizon`` (nothing is pooled), the
+    pair's ``model_id``/``control_id``, both sides' pair-bound adjusted MASE
+    statistics, the ``comparator - Arm 1`` deltas, the GW record bound to those
+    same keys, and the fixed :data:`_COMPARATOR_GATE` token. No key holds
+    ``pass`` or ``fail``: PR-8.1 registers no gate for Arm 2 or Arm 3.
+    """
+    records: list[dict[str, object]] = []
+    for row in rows:
+        if not isinstance(row, PairComparison):
+            raise ValueError(f"expected a PairComparison; got {type(row).__name__}")
+        report = row.report
+        records.append(
+            {
+                "case": row.case,
+                "horizon": row.horizon,
+                "comparator_arm": row.comparator_arm,
+                "model_id": report.model_id,
+                "control_id": report.benchmark_id,
+                "arm1_adjusted_mase_median": report.model_mase_median,
+                "comparator_adjusted_mase_median": report.benchmark_mase_median,
+                "arm1_adjusted_mase_mean": report.model_mase_mean,
+                "comparator_adjusted_mase_mean": report.benchmark_mase_mean,
+                "adjusted_mase_delta_median": row.adjusted_mase_delta_median,
+                "adjusted_mase_delta_mean": row.adjusted_mase_delta_mean,
+                "gw_statistic": row.gw.signed_statistic,
+                "gw_p_value": row.gw.p_value,
+                "gw_status": row.gw.status,
+                "gw_direction": row.gw.verdict,
+                "n_eff": row.gw.n_eff,
+                "arm1_rows": report.model_covered,
+                "comparator_rows": report.benchmark_covered,
+                "paired_origins": report.paired_observations,
+                "gate": _COMPARATOR_GATE,
+            }
+        )
+    return records
+
+
+def _require_comparator_panels(
+    *, arm1: ArmPanel, comparator: ArmPanel, expected_seeds: tuple[int, ...],
+) -> None:
+    """Both panels, checked with the same per-panel rules as the Arm 1/4/5 trio.
+
+    :func:`_require_arm_panels` hard-codes the Arm 1/4/5 slots, so the same four
+    per-panel checks (identity, manifest, node order, seed lineage) are applied
+    here to the pair rather than widening that function.
+    """
+    if not isinstance(arm1, ArmPanel):
+        raise ValueError(f"arm1: expected an ArmPanel; got {type(arm1).__name__}")
+    if not isinstance(comparator, ArmPanel):
+        raise ValueError(f"comparator: expected an ArmPanel; got {type(comparator).__name__}")
+    if arm1.arm != "arm1":
+        raise ValueError(
+            f"the ArmPanel supplied as arm1 declares arm {arm1.arm!r}; the model slot is Arm 1 "
+            "and the declared arm must agree"
+        )
+    if comparator.arm not in COMPARATOR_ARMS:
+        raise ValueError(
+            f"the comparator declares arm {comparator.arm!r}; the registered comparator arms "
+            f"are {COMPARATOR_ARMS}"
+        )
+    for candidate in (arm1, comparator):
+        arm = candidate.arm
+        _require_panel_identity(candidate.panel, arm=arm)
+        _require_manifest(candidate.manifest, arm=arm, panel=candidate.panel)
+        _require_node_ids(candidate.node_ids, arm=arm)
+        _require_seed_lineage(candidate.seeds, arm=arm, expected=expected_seeds)
+
+
+def _require_comparison_identity(arm1: ArmPanel, comparator: ArmPanel) -> None:
+    """The one freeze, node order and per-cell configuration both arms share."""
+    if comparator.node_ids != arm1.node_ids:
+        raise ValueError(
+            f"the {comparator.arm} panel declares a different graph node order than arm1; the "
+            "two arms must run on one node order for their forecasts to be paired"
+        )
+    freeze = str(arm1.manifest["freeze_digest"])
+    other_freeze = str(comparator.manifest["freeze_digest"])
+    if freeze != other_freeze:
+        raise ValueError(
+            f"the two arm panels record different freezes ({freeze!r} and {other_freeze!r}); "
+            "one comparison reads panels from one freeze"
+        )
+    configs = {
+        candidate.arm: _config_ids_by_cell(candidate.panel, arm=candidate.arm)
+        for candidate in (arm1, comparator)
+    }
+    if configs[comparator.arm] != configs["arm1"]:
+        raise ValueError(
+            f"the {comparator.arm} panel records per-cell config_id values "
+            f"{configs[comparator.arm]}, not Arm 1's {configs['arm1']}; both arms of a "
+            "comparison hold one selected configuration per (case, h)"
+        )
+
+
+def _cell_frame(
+    panel: pd.DataFrame, *, arm: ArmName, case: str, horizon: int,
+) -> pd.DataFrame:
+    """One arm's rows at one ``(case, h)``, in the landed frame columns.
+
+    A comparison excludes no graph key, so unlike :func:`_arm_scope` it takes no
+    floor; the pair calculation then intersects this frame with the design's
+    required origins.
+    """
+    hs = _integral_column(panel, "h", label=f"{arm} panel")
+    mask = (
+        np.asarray(panel["case"].eq(case).to_numpy(dtype=np.bool_), dtype=np.bool_)
+        & (hs == horizon)
+    )
+    return panel.loc[mask, list(_FRAME_COLUMNS)].reset_index(drop=True)
+
+
+def _pair_comparison(
+    *,
+    case: str,
+    horizon: int,
+    comparator_arm: ArmName,
+    model_frame: pd.DataFrame,
+    comparator_frame: pd.DataFrame,
+    required: pd.DataFrame,
+    denominators: Mapping[tuple[int, int], float],
+) -> PairComparison:
+    """Arm 1 vs one comparator at one ``(case, h)``, delegated whole to inference."""
+    report = compare_arm_pair(
+        model_frame,
+        comparator_frame,
+        model_id=ARM_MODEL_IDS["arm1"],
+        control_id=ARM_MODEL_IDS[comparator_arm],
+        horizon=horizon,
+        mase_denominators=denominators,
+        required_origins=required,
+    )
+    gw = _require_gw(report)
+    model_median = report.model_mase_median
+    comparator_median = report.benchmark_mase_median
+    model_mean = report.model_mase_mean
+    comparator_mean = report.benchmark_mase_mean
+    return PairComparison(
+        case=case,
+        horizon=horizon,
+        comparator_arm=comparator_arm,
+        report=report,
+        gw=gw,
+        adjusted_mase_delta_median=(
+            None if model_median is None or comparator_median is None
+            else float(comparator_median - model_median)
+        ),
+        adjusted_mase_delta_mean=(
+            None if model_mean is None or comparator_mean is None
+            else float(comparator_mean - model_mean)
+        ),
     )
 
 

@@ -7,6 +7,8 @@ GW-only contrast, the h=6 conjunction and the descriptive sensitivity variants.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import json
 import unittest
 
 import numpy as np
@@ -208,6 +210,255 @@ def _pair(entry: attribution.CaseAttribution, control: str) -> attribution.PairA
     if len(matches) != 1:
         raise AssertionError(f"expected one {control} contrast; got {len(matches)}")
     return matches[0]
+
+
+def _comparison(
+    rows: tuple[attribution.PairComparison, ...], case: str, horizon: int,
+) -> attribution.PairComparison:
+    """The one comparison for ``(case, horizon)``, refusing an ambiguous fixture."""
+    matches = [row for row in rows if row.case == case and row.horizon == horizon]
+    if len(matches) != 1:
+        raise AssertionError(f"expected one comparison for {case!r} at h={horizon}; got {len(matches)}")
+    return matches[0]
+
+
+def _comparison_build(
+    *,
+    comparator_arm: str = "arm2",
+    horizons: tuple[int, ...] = (1, 3, 6, 12),
+    arm1_scale: float = 0.2,
+    case_arm1_scale: dict[str, float] | None = None,
+    unscored: dict[str, frozenset[tuple[str, int, int]]] | None = None,
+    freezes: dict[str, str] | None = None,
+    seeds: dict[str, tuple[int, ...]] | None = None,
+    node_ids: dict[str, tuple[str, ...]] | None = None,
+    reference: pd.DataFrame | None = None,
+    arm1_noise: float = 0.0,
+) -> dict[str, object]:
+    """``compare_arm_pair_panels``'s keyword arguments, with Arm 1 the better arm."""
+    scales = {case: arm1_scale for case in attribution.CASES}
+    scales.update(case_arm1_scale or {})
+    unscored = unscored or {}
+    panels = {
+        arm: _panel(
+            arm, horizons=horizons, arm1_scale=scales, unscored=unscored,
+            constant_errors=False, arm1_noise=arm1_noise,
+        )
+        for arm in ("arm1", comparator_arm)
+    }
+    arm_panels = {
+        arm: attribution.ArmPanel(
+            arm=arm,
+            panel=panels[arm],
+            manifest=_manifest(panels[arm], freeze=(freezes or {}).get(arm, _FREEZE)),
+            node_ids=(node_ids or {}).get(arm, _NODES),
+            seeds=(seeds or {}).get(arm, _SEEDS),
+        )
+        for arm in ("arm1", comparator_arm)
+    }
+    design = pd.concat([_base(horizon) for horizon in horizons], ignore_index=True)
+    return {
+        "arm1": arm_panels["arm1"],
+        "comparator": arm_panels[comparator_arm],
+        "mase_reference": reference if reference is not None else _reference(horizons),
+        "required_origins": design.loc[:, ["fold_id", "h", "origin"]],
+        "horizons": horizons,
+    }
+
+
+class AttributionComparatorTests(unittest.TestCase):
+    """Arm 1 vs Arm 2 / Arm 3: descriptive facts, no gate (D-113)."""
+
+    #: The Arm 1/4/5 report's own serialisation, captured before this comparison
+    #: was added. It must never move: PR-8.1 registers no change to that rule.
+    ARM145_DIGEST = "408a0a60437f501c148f10a60f52a74319654c2fac7fea54ec749eb2e30e939a"
+    COMPARATOR_GATE = (
+        "none: PR-8.1 registers no gate for arm2 or arm3; this comparison is descriptive"
+    )
+
+    def test_arm1_arm4_arm5_report_is_byte_identical(self) -> None:
+        report = attribution.evaluate_attribution(**_build())
+        payload = json.dumps(
+            dataclasses.asdict(report), sort_keys=True, separators=(",", ":"), default=str,
+        )
+        self.assertEqual(hashlib.sha256(payload.encode()).hexdigest(), self.ARM145_DIGEST)
+
+    def test_pair_specific_coverage_uses_each_pairs_own_intersection(self) -> None:
+        unscored = {
+            "arm1": frozenset({("cpi_only", 6, 20)}),
+            "arm2": frozenset(("cpi_only", 6, position) for position in range(4)),
+        }
+        rows = attribution.compare_arm_pair_panels(
+            **_comparison_build(unscored=unscored),
+        )
+        entry = _comparison(rows, "cpi_only", 6)
+        report = entry.report
+        total = len(_FOLDS) * _ORIGINS_PER_FOLD
+        self.assertEqual(report.required_origins, total)
+        self.assertEqual(report.missing_model_keys, 1)
+        self.assertEqual(report.missing_benchmark_keys, 4)
+        self.assertEqual(report.model_covered, total - 1)
+        self.assertEqual(report.benchmark_covered, total - 4)
+        self.assertEqual(report.paired_observations, total - 5)
+        record = attribution.comparison_records([entry])[0]
+        self.assertEqual(record["paired_origins"], total - 5)
+        self.assertEqual(record["arm1_rows"], total - 1)
+        self.assertEqual(record["comparator_rows"], total - 4)
+
+    def test_delta_sign_is_comparator_minus_arm1_both_ways(self) -> None:
+        rows = attribution.compare_arm_pair_panels(
+            **_comparison_build(case_arm1_scale={"forecast_all": 5.0}),
+        )
+        better = _comparison(rows, "cpi_only", 6)
+        worse = _comparison(rows, "forecast_all", 6)
+        self.assertIsNotNone(better.adjusted_mase_delta_median)
+        self.assertIsNotNone(worse.adjusted_mase_delta_median)
+        assert better.adjusted_mase_delta_median is not None
+        assert worse.adjusted_mase_delta_median is not None
+        self.assertGreater(better.adjusted_mase_delta_median, 0.0)
+        self.assertLess(worse.adjusted_mase_delta_median, 0.0)
+        assert better.report.model_mase_median is not None
+        assert better.report.benchmark_mase_median is not None
+        self.assertLess(
+            better.report.model_mase_median, better.report.benchmark_mase_median,
+        )
+        assert worse.report.model_mase_median is not None
+        assert worse.report.benchmark_mase_median is not None
+        self.assertGreater(
+            worse.report.model_mase_median, worse.report.benchmark_mase_median,
+        )
+
+    def test_gw_record_is_bound_to_the_same_keys(self) -> None:
+        rows = attribution.compare_arm_pair_panels(
+            **_comparison_build(),
+        )
+        records = attribution.comparison_records(rows)
+        self.assertEqual(len(records), len(rows))
+        for row, record in zip(rows, records):
+            report = row.report
+            self.assertRegex(report.sample_id, r"^[0-9a-f]{64}$")
+            self.assertEqual(row.gw.model_id, report.model_id)
+            self.assertEqual(row.gw.benchmark_id, report.benchmark_id)
+            self.assertEqual(row.gw.horizon, report.horizon)
+            self.assertEqual(row.gw.horizon, row.horizon)
+            self.assertEqual(row.gw.n_obs, report.paired_observations)
+            self.assertEqual(row.gw.n_eff, record["n_eff"])
+            self.assertEqual(record["model_id"], report.model_id)
+            self.assertEqual(record["control_id"], report.benchmark_id)
+            self.assertEqual(record["horizon"], report.horizon)
+            self.assertEqual(record["case"], row.case)
+            self.assertEqual(record["gw_statistic"], row.gw.signed_statistic)
+            self.assertEqual(record["gw_p_value"], row.gw.p_value)
+            self.assertEqual(record["gw_status"], row.gw.status)
+            self.assertEqual(record["gw_direction"], row.gw.verdict)
+            self.assertEqual(record["paired_origins"], report.paired_observations)
+            self.assertEqual(
+                record["adjusted_mase_delta_median"], row.adjusted_mase_delta_median,
+            )
+
+    def test_malformed_panel_schema_is_rejected(self) -> None:
+        kwargs = _comparison_build()
+        comparator = kwargs["comparator"]
+        assert isinstance(comparator, attribution.ArmPanel)
+        kwargs["comparator"] = dataclasses.replace(
+            comparator, panel=comparator.panel.drop(columns=["scored"]),
+        )
+        with self.assertRaisesRegex(ValueError, "scored"):
+            attribution.compare_arm_pair_panels(**kwargs)
+
+    def test_arm1_is_not_a_registered_comparator(self) -> None:
+        kwargs = _comparison_build()
+        comparator = kwargs["comparator"]
+        assert isinstance(comparator, attribution.ArmPanel)
+        kwargs["comparator"] = dataclasses.replace(comparator, arm="arm1")
+        with self.assertRaisesRegex(ValueError, "registered comparator arms"):
+            attribution.compare_arm_pair_panels(**kwargs)
+
+    def test_wrong_freeze_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "different freezes"):
+            attribution.compare_arm_pair_panels(
+                **_comparison_build(freezes={"arm2": "a" * 64}),
+            )
+
+    def test_non_positive_mase_scale_is_rejected(self) -> None:
+        reference = _reference((1, 3, 6, 12))
+        reference.loc[0, "scale"] = 0.0
+        with self.assertRaisesRegex(ValueError, "strictly positive"):
+            attribution.compare_arm_pair_panels(
+                **_comparison_build(reference=reference),
+            )
+
+    def test_incomplete_seed_ensemble_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "seed lineage"):
+            attribution.compare_arm_pair_panels(
+                **_comparison_build(seeds={"arm2": (0, 1, 2)}),
+            )
+
+    def test_wrong_node_order_is_rejected(self) -> None:
+        with self.assertRaisesRegex(ValueError, "node order"):
+            attribution.compare_arm_pair_panels(
+                **_comparison_build(node_ids={"arm2": ("energy", "food", "cpi")}),
+            )
+
+    def test_records_carry_no_verdict(self) -> None:
+        rows = attribution.compare_arm_pair_panels(
+            **_comparison_build(),
+        )
+        for record in attribution.comparison_records(rows):
+            for key, value in record.items():
+                self.assertNotIn(key, {"pass", "fail"})
+                self.assertNotEqual(value, "pass")
+                self.assertNotEqual(value, "fail")
+                if isinstance(value, str):
+                    self.assertNotIn(value, {"pass", "fail"})
+            self.assertEqual(record["gate"], self.COMPARATOR_GATE)
+
+    def test_both_cases_and_all_four_horizons_without_pooling(self) -> None:
+        rows = attribution.compare_arm_pair_panels(
+            **_comparison_build(),
+        )
+        records = attribution.comparison_records(rows)
+        self.assertEqual(len(records), len(attribution.CASES) * len(inference.SUPPORTED_HORIZONS))
+        cells = {(record["case"], record["horizon"]) for record in records}
+        self.assertEqual(
+            cells,
+            {
+                (case, horizon)
+                for case in attribution.CASES
+                for horizon in inference.SUPPORTED_HORIZONS
+            },
+        )
+        self.assertEqual(len(cells), len(records))
+        for row, record in zip(rows, records):
+            self.assertEqual((record["case"], record["horizon"]), (row.case, row.horizon))
+
+    def test_h12_is_present_and_descriptive(self) -> None:
+        rows = attribution.compare_arm_pair_panels(
+            **_comparison_build(),
+        )
+        records = attribution.comparison_records(rows)
+        at_h12 = [record for record in records if record["horizon"] == 12]
+        self.assertEqual(len(at_h12), len(attribution.CASES))
+        for row in rows:
+            if row.horizon == 12:
+                self.assertEqual(row.gw.verdict, "descriptive")
+        for record in records:
+            self.assertEqual(record["gate"], self.COMPARATOR_GATE)
+
+    def test_arm2_and_arm3_both_work_and_records_are_json_serialisable(self) -> None:
+        for comparator_arm in attribution.COMPARATOR_ARMS:
+            rows = attribution.compare_arm_pair_panels(
+                **_comparison_build(comparator_arm=comparator_arm),
+            )
+            records = attribution.comparison_records(rows)
+            self.assertEqual(len(records), 8)
+            for record in records:
+                self.assertEqual(record["comparator_arm"], comparator_arm)
+                self.assertEqual(
+                    record["control_id"], attribution.ARM_MODEL_IDS[comparator_arm],
+                )
+                self.assertEqual(record["model_id"], attribution.ARM_MODEL_IDS["arm1"])
+            self.assertIn(comparator_arm, json.dumps(records))
 
 
 class AttributionGateTests(unittest.TestCase):

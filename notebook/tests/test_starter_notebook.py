@@ -67,7 +67,12 @@ READ_ONLY_CORE = (
     # (a pure path resolver with no default and no I/O) and the read-only
     # attribution over panels the caller has already read. `tuning` itself is
     # listed because the notebook imports the `controls` submodule from it.
+    # `tuning.arm3` and `ffd` are the Arm 3 and Arm 2 graph/transform modules:
+    # both work on frames and records the caller hands in, read no file and
+    # write nothing.
     "abacus_core.tuning", "abacus_core.tuning.controls", "abacus_core.tuning.handoff",
+    "abacus_core.tuning.arm3",
+    "abacus_core.tuning.ffd",
     "abacus_core.attribution",
 )
 CORE_SOURCE = ROOT / "src"
@@ -196,6 +201,9 @@ class StarterNotebookTest(unittest.TestCase):
 
         The number 25 is deliberate: it is what keeps the fast suite fast, and a change
         that moves it should fail here rather than cost four hours of CI.
+
+        The Arm 2 V-7 recompute cell was added before t311 and is cheap (about 25 s), so
+        the guard moves by exactly one.
         """
         cells = json.loads(NOTEBOOK.read_text())["cells"]
         sources = ["".join(cell["source"]) for cell in cells if cell["cell_type"] == "code"]
@@ -208,7 +216,7 @@ class StarterNotebookTest(unittest.TestCase):
             "the last Path.cwd() cell must be the t311 cell; a later one makes the fast "
             "suite run the rest of the notebook",
         )
-        self.assertEqual(len(sources[: cwd_cells[-1] + 1]), 25)
+        self.assertEqual(len(sources[: cwd_cells[-1] + 1]), 26)
 
     def test_the_static_check_names_exact_modules(self):
         """A submodule of an allowed package is not allowed because its parent is."""
@@ -743,10 +751,10 @@ class JointExecutionCellsTest(unittest.TestCase):
             "t6a_matrix": matrix, "t6a_validation_matrix": validation_matrix,
             "t6a_test_ids": {h: tuple(sorted({s.fold_id for s in matrix if s.horizon == h})) for h in {s.horizon for s in matrix}},
         }
-        def built_floor_graphs(pair, _definitions, *, ref_cache):
+        def built_floor_graphs(pair, _definitions, *, floors, ref_cache):
             return tuple(
                 SimpleNamespace(floor=floor, horizon=pair.horizon, fold_id=pair.fold.fold_id)
-                for floor in (15, 20)
+                for floor in floors
             )
 
         def graph_from_record(record, _nodes):

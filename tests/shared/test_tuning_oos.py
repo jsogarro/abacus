@@ -162,6 +162,26 @@ class ArmSelectionTests(unittest.TestCase):
                 self.assertEqual(dataclasses.replace(spec, arm="arm1"), by_key[
                     (spec.horizon, spec.case, spec.fold_id, spec.seed)])
 
+    def test_arm2_and_arm3_specs_differ_from_arm1_only_in_the_arm_they_name(self):
+        record = retuned(frozen())
+        baseline = oos.frozen_specs(record, self.FOLDS, cases=self.CASES)
+        arm23 = oos.frozen_specs(record, self.FOLDS, cases=self.CASES, arms=("arm2", "arm3"))
+        self.assertEqual({spec.arm for spec in arm23}, {"arm2", "arm3"})
+        self.assertEqual(len(arm23), 2 * len(baseline))
+        by_key = {(spec.horizon, spec.case, spec.fold_id, spec.seed): spec for spec in baseline}
+        for spec in arm23:
+            with self.subTest(spec=spec):
+                key = (spec.horizon, spec.case, spec.fold_id, spec.seed)
+                self.assertEqual(spec, dataclasses.replace(by_key[key], arm=spec.arm))
+        inputs_for = mock.Mock(name="inputs_for")
+        with mock.patch.object(oos, "require_frozen"), mock.patch.object(oos, "run_matrix") as run:
+            oos.run_frozen_matrix(arm23, inputs_for, record, "expected")
+        (passed_specs, passed_inputs), kwargs = run.call_args
+        self.assertIs(passed_specs, arm23)                          # the caller's specs, not a re-derived copy
+        self.assertIs(passed_inputs, inputs_for)                    # and the caller's own input builder
+        self.assertEqual(kwargs, {"on_result": None, "workers": 1, "device": "cuda",
+                                  "freeze_digest": record.freeze_digest})
+
     def test_every_oos_arm_id_is_accepted(self):
         arms = tuple(arm for arm, _ in OOS_ARMS)
         specs = oos.frozen_specs(frozen(), {6: (40,)}, cases=("cpi_only",), arms=arms)

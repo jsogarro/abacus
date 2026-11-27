@@ -277,3 +277,9 @@ data/derived-v5/*
 !/verification/6a-arm1-oos/
 !/verification/6a-arm1-oos/**
 /verification/6a-arm1-oos/**/*.ipynb
+
+# Tasks 3.1.5, 3.4.1 (ext), 3.4.2 (ext) Arm 2 FFD freeze: the one-time determination
+# document and the script that writes it. Own block at the end, clear of the config/ and
+# scripts/ allowlist blocks other branches edit. Do not consolidate.
+!/config/frozen_arm2_ffd_v1.json
+!/scripts/task_3_1_5_freeze_arm2.py

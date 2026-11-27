@@ -1,0 +1,435 @@
+"""Arm 2: MLDP fractional differencing and the D-110 determination (Tasks 3.1.5, 3.4.1 (ext)).
+
+Every expectation here is a rule D-110 fixes, applied to seeded or hand-built
+series: the operator is ``w_0 = 1``, ``w_k = -w_{k-1}(d - k + 1)/k`` truncated
+below ``tau``; the ADF call is ``arm1_determination``'s own
+``adfuller(x, regression="c", maxlag=12, autolag="AIC")`` with the ``p < 0.05``
+rule; and the search is A-6.3's steps 1-3 over the frozen grid.
+
+One expectation needs stating plainly.  A pure random walk does **not** reach a
+natural ``d`` of 1 under this rule: ``FFD(d)`` of an ``I(1)`` series is ``I(1-d)``
+with ``1-d > 0``, which is mean-reverting, and the ADF detects it â€” so the
+smallest rejecting ``d`` is below 1 in any sample long enough to test the top of
+the grid.  The ``d = 1`` branch is therefore covered by the series D-110 also
+has to handle: one where no grid point rejects at all, which takes the step 3
+fallback.  :meth:`DeterminationTests.test_a_random_walk_does_not_reach_natural_d_one`
+records the measured value rather than asserting the expectation that fails.
+"""
+import unittest
+
+import numpy as np
+import pandas as pd
+
+from abacus_core.tuning.ffd import (
+    D_GRID,
+    FREEZE_SCHEMA,
+    L_MAX_QUANTILE,
+    MIN_HISTORY_MONTHS,
+    TAU,
+    absent_series,
+    adf_rejects,
+    apply_arm2,
+    arm2_determination,
+    ffd_series,
+    ffd_weights,
+    natural_determination,
+)
+
+SEED = 20221126
+MONTHS = 120
+SHORT_MONTHS = 60
+PERSISTENT_MONTHS = 240
+FALLBACK_MONTHS = 300
+
+#: D-110's recorded ``l*`` values for the five grid points it names.
+D110_BURN_IN = {0.05: 362, 0.5: 200, 0.7: 97, 0.75: 79, 0.95: 25}
+
+
+def months(periods: int) -> pd.PeriodIndex:
+    """A continuous monthly index starting 1990-01, the repository's own start."""
+    return pd.period_range("1990-01", periods=periods, freq="M")
+
+
+def white_noise(periods: int, seed: int, name: str) -> pd.Series:
+    """A stationary level: the ADF rejects it at ``d = 0``."""
+    rng = np.random.default_rng(seed)
+    return pd.Series(rng.normal(size=periods), index=months(periods), name=name)
+
+
+def random_walk(periods: int, seed: int, name: str) -> pd.Series:
+    """An ``I(1)`` level: the ADF does not reject it at ``d = 0``."""
+    rng = np.random.default_rng(seed)
+    return pd.Series(np.cumsum(rng.normal(size=periods)), index=months(periods), name=name)
+
+
+def persistent(periods: int, seed: int, name: str) -> pd.Series:
+    """A long-memory level: the cumulative sum of a stationary ``AR(1)`` at 0.8."""
+    rng = np.random.default_rng(seed)
+    shocks = rng.normal(size=periods)
+    ar = np.zeros(periods)
+    for t in range(1, periods):
+        ar[t] = 0.8 * ar[t - 1] + shocks[t]
+    return pd.Series(np.cumsum(ar), index=months(periods), name=name)
+
+
+def twice_integrated(periods: int, seed: int, name: str) -> pd.Series:
+    """An ``I(2)`` level: no grid point rejects, so the step 3 fallback applies."""
+    rng = np.random.default_rng(seed)
+    return pd.Series(np.cumsum(np.cumsum(rng.normal(size=periods))), index=months(periods), name=name)
+
+
+def floor_panel() -> tuple[pd.DataFrame, dict[str, bool]]:
+    """One 120-month panel: stationary, random walk, below the floor, and the target."""
+    short = white_noise(MONTHS, SEED + 3, "SHORT")
+    short.iloc[:SHORT_MONTHS] = np.nan
+    panel = pd.DataFrame(
+        {
+            "CPI": white_noise(MONTHS, SEED, "CPI"),
+            "RW": random_walk(MONTHS, SEED + 1, "RW"),
+            "SHORT": short,
+            "TARGET": white_noise(MONTHS, SEED + 2, "TARGET"),
+        },
+        index=months(MONTHS),
+    )
+    return panel, {"CPI": True, "RW": True, "SHORT": True, "TARGET": False}
+
+
+class OperatorTests(unittest.TestCase):
+    """The MLDP operator: weights, burn-in, and the two Invariant 13 endpoints."""
+
+    def setUp(self) -> None:
+        rng = np.random.default_rng(SEED)
+        self.values = pd.Series(
+            np.round(rng.normal(size=MONTHS), 6), index=months(MONTHS), name="X"
+        )
+
+    def test_invariant_13_the_d_one_operator_is_the_first_difference(self) -> None:
+        transformed = ffd_series(self.values, 1.0)
+        self.assertEqual(len(ffd_weights(1.0)) - 1, 2)
+        self.assertTrue(transformed.iloc[:2].isna().all())
+        pd.testing.assert_series_equal(
+            transformed.iloc[2:], self.values.diff(1).iloc[2:], check_exact=True
+        )
+
+    def test_invariant_13_the_d_zero_operator_is_the_identity(self) -> None:
+        transformed = ffd_series(self.values, 0.0)
+        self.assertEqual(len(ffd_weights(0.0)) - 1, 1)
+        self.assertTrue(bool(pd.isna(transformed.iloc[0])))
+        pd.testing.assert_series_equal(transformed.iloc[1:], self.values.iloc[1:], check_exact=True)
+
+    def test_weights_reproduce_the_hand_computed_half_expansion(self) -> None:
+        weights = ffd_weights(0.5)
+        self.assertEqual(weights[:5], (1.0, -0.5, -0.125, -0.0625, -0.0390625))
+
+    def test_the_burn_in_reproduces_the_lengths_d110_records(self) -> None:
+        self.assertEqual(ffd_weights(1.0), (1.0, -1.0, 0.0))
+        self.assertEqual(ffd_weights(0.0), (1.0, -0.0))
+        for d, expected in D110_BURN_IN.items():
+            self.assertEqual(len(ffd_weights(d)) - 1, expected, f"l*({d})")
+
+    def test_every_grid_point_terminates_below_tau(self) -> None:
+        self.assertEqual(len(D_GRID), 21)
+        self.assertEqual(D_GRID[0], 0.0)
+        self.assertEqual(D_GRID[-1], 1.0)
+        for d in D_GRID:
+            weights = ffd_weights(d)
+            self.assertLess(abs(weights[-1]), TAU, f"d = {d}")
+            self.assertGreaterEqual(abs(weights[-2]), TAU, f"d = {d}")
+
+    def test_a_d_outside_the_grid_raises(self) -> None:
+        for d in (-0.1, 1.1):
+            with self.assertRaises(ValueError):
+                ffd_weights(d)
+            with self.assertRaises(ValueError):
+                ffd_series(self.values, d)
+
+    def test_the_value_at_t_does_not_move_when_later_data_are_deleted(self) -> None:
+        full = ffd_series(self.values, 0.95)
+        head = ffd_series(self.values.iloc[:60], 0.95)
+        self.assertTrue(np.isfinite(head.iloc[-1]))
+        pd.testing.assert_series_equal(full.iloc[:60], head, check_exact=True)
+
+    def test_the_first_l_rows_are_nan_and_row_l_is_finite(self) -> None:
+        burn_in = len(ffd_weights(0.95)) - 1
+        transformed = ffd_series(self.values, 0.95)
+        self.assertEqual(burn_in, 25)
+        self.assertTrue(transformed.iloc[:burn_in].isna().all())
+        self.assertTrue(np.isfinite(transformed.iloc[burn_in]))
+        self.assertTrue(transformed.index.equals(self.values.index))
+
+    def test_an_interior_nan_propagates_for_l_rows(self) -> None:
+        values = self.values.copy()
+        values.iloc[90] = np.nan
+        transformed = ffd_series(values, 0.95)
+        self.assertTrue(transformed.iloc[90:116].isna().all())
+        self.assertTrue(np.isfinite(transformed.iloc[116]))
+        self.assertTrue(np.isfinite(transformed.iloc[89]))
+
+
+class AdfDecisionTests(unittest.TestCase):
+    """The ADF half, mirroring ``arm1_determination``'s call and its two readings."""
+
+    def test_a_random_walk_is_not_rejected_in_levels_but_is_in_differences(self) -> None:
+        walk = random_walk(MONTHS, SEED, "RW")
+        self.assertIs(adf_rejects(walk), False)
+        self.assertIs(adf_rejects(walk.diff(1)), True)
+
+    def test_a_stationary_ar_one_is_rejected_in_levels(self) -> None:
+        rng = np.random.default_rng(SEED)
+        shocks = rng.normal(size=200)
+        ar = np.zeros(200)
+        for t in range(1, 200):
+            ar[t] = 0.3 * ar[t - 1] + shocks[t]
+        self.assertIs(adf_rejects(pd.Series(ar, name="AR1")), True)
+
+    def test_a_constant_series_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            adf_rejects(pd.Series([2.0] * 60, name="CONST"))
+
+    def test_fewer_than_the_observation_floor_is_infeasible(self) -> None:
+        self.assertIsNone(adf_rejects(pd.Series(np.arange(27, dtype=float), name="SHORT")))
+
+    def test_an_interior_gap_raises(self) -> None:
+        values = pd.Series(np.arange(60, dtype=float), name="GAP")
+        values.iloc[40] = np.nan
+        with self.assertRaises(ValueError):
+            adf_rejects(values)
+
+
+class DeterminationTests(unittest.TestCase):
+    """The two passes of A-6.3 steps 1-3 on seeded panels."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.panel, cls.eligible = floor_panel()
+        cls.document = arm2_determination(cls.panel, eligible=cls.eligible)
+        cls.series = cls.document["series"]
+        assert isinstance(cls.series, dict)
+        cls.long_memory = arm2_determination(
+            pd.DataFrame({"LM": persistent(PERSISTENT_MONTHS, SEED + 4, "LM")}),
+            eligible={"LM": True},
+        )["series"]["LM"]
+        cls.fallback = arm2_determination(
+            pd.DataFrame({"I2": twice_integrated(FALLBACK_MONTHS, SEED + 5, "I2")}),
+            eligible={"I2": True},
+        )["series"]["I2"]
+
+    def entry(self, name: str) -> dict[str, object]:
+        entry = self.series[name]
+        assert isinstance(entry, dict)
+        return entry
+
+    def test_a_stationary_level_lands_at_d_zero(self) -> None:
+        cpi = self.entry("CPI")
+        self.assertEqual(cpi["reason"], "ok")
+        self.assertEqual(cpi["natural_d"], 0.0)
+        self.assertEqual(cpi["natural_l"], 1)
+        self.assertEqual(cpi["d"], 0.0)
+        self.assertEqual(cpi["l"], 1)
+        self.assertFalse(cpi["cap_binding"])
+
+    def test_a_random_walk_does_not_reach_natural_d_one(self) -> None:
+        # Measured, not assumed: FFD(d < 1) of an I(1) level is mean-reverting and the
+        # ADF rejects it, so the natural d sits below 1 on every sample long enough to
+        # test the top of the grid (0.75 here, 0.35 at 600 months).
+        walk = self.entry("RW")
+        self.assertEqual(walk["natural_d"], 0.75)
+        self.assertEqual(walk["natural_l"], 79)
+        self.assertLess(float(walk["natural_d"]), 1.0)
+
+    def test_a_persistent_series_lands_strictly_between_zero_and_one(self) -> None:
+        self.assertEqual(self.long_memory["reason"], "ok")
+        self.assertGreater(float(self.long_memory["natural_d"]), 0.0)
+        self.assertLess(float(self.long_memory["natural_d"]), 1.0)
+        self.assertEqual(self.long_memory["natural_d"], self.long_memory["d"])
+
+    def test_a_series_where_nothing_rejects_takes_the_d_one_fallback(self) -> None:
+        self.assertEqual(self.fallback["reason"], "ok")
+        self.assertEqual(self.fallback["natural_d"], 1.0)
+        self.assertEqual(self.fallback["natural_l"], 2)
+        self.assertEqual(self.fallback["d"], 1.0)
+        self.assertEqual(self.fallback["l"], 2)
+        self.assertFalse(self.fallback["cap_binding"])
+        self.assertEqual(len(self.fallback["adf_p"]), len(D_GRID) - len(self.fallback["infeasible"]))
+
+    def test_a_series_below_the_history_floor_is_not_searched(self) -> None:
+        short = self.entry("SHORT")
+        self.assertEqual(short["reason"], "below_floor")
+        self.assertEqual(short["history_months"], SHORT_MONTHS)
+        self.assertLess(short["history_months"], MIN_HISTORY_MONTHS)
+        self.assertEqual((short["d"], short["l"]), (1.0, 2))
+        self.assertEqual((short["natural_d"], short["natural_l"]), (1.0, 2))
+        self.assertEqual(short["feasible"], [])
+        self.assertEqual(short["infeasible"], [])
+        self.assertEqual(short["adf_p"], {})
+        self.assertEqual(short["feasible_range"], [None, None])
+
+    def test_an_ineligible_series_is_not_searched(self) -> None:
+        target = self.entry("TARGET")
+        self.assertEqual(target["reason"], "ineligible")
+        self.assertFalse(target["eligible"])
+        self.assertEqual((target["d"], target["l"]), (1.0, 2))
+        self.assertEqual(target["adf_p"], {})
+
+    def test_infeasible_grid_points_are_recorded_and_never_raise(self) -> None:
+        walk = self.entry("RW")
+        infeasible = walk["infeasible"]
+        self.assertIn(0.05, infeasible)
+        self.assertIn(0.5, infeasible)
+        self.assertNotIn(0.05, walk["feasible"])
+        self.assertNotIn("0.05", walk["adf_p"])
+        self.assertEqual(len(walk["feasible"]) + len(infeasible), len(D_GRID))
+        self.assertEqual(walk["feasible_range"], [min(walk["feasible"]), max(walk["feasible"])])
+
+    def test_l_max_is_the_recorded_percentile(self) -> None:
+        searched = [
+            self.entry(name)["natural_l"] for name in self.eligible if self.eligible[name]
+            and self.entry(name)["reason"] == "ok"
+        ]
+        self.assertEqual(sorted(searched), [1, 79])
+        expected = float(np.percentile(searched, L_MAX_QUANTILE, method="linear"))
+        self.assertEqual(expected, 59.5)
+        self.assertEqual(self.document["l_max"], expected)
+
+    def test_the_cap_binds_where_it_rejects_a_d_the_adf_accepted(self) -> None:
+        walk = self.entry("RW")
+        self.assertTrue(walk["cap_binding"])
+        self.assertEqual(walk["natural_d"], 0.75)
+        self.assertEqual(walk["d"], 0.85)
+        self.assertGreater(float(walk["d"]), float(walk["natural_d"]))
+        self.assertLessEqual(walk["l"], float(self.document["l_max"]))
+        self.assertGreater(walk["natural_l"], float(self.document["l_max"]))
+
+    def test_the_headline_counts_what_the_entries_record(self) -> None:
+        headline = self.document["headline"]
+        assert isinstance(headline, dict)
+        self.assertEqual(headline["eligible"], 3)
+        self.assertEqual(headline["below_one"], 2)
+        self.assertEqual(headline["predictors"], 3)
+        self.assertEqual(headline["cap_rejected_every_d"], 0)
+        self.assertEqual(sorted(headline["feasible_range"]), ["CPI", "RW"])
+
+    def test_the_document_carries_its_schema_and_rule(self) -> None:
+        self.assertEqual(self.document["schema"], FREEZE_SCHEMA)
+        self.assertEqual(self.document["tau"], TAU)
+        self.assertEqual(self.document["grid"], list(D_GRID))
+        rule = self.document["rule"]
+        assert isinstance(rule, str)
+        self.assertIn("A-6.3", rule)
+        self.assertIn("D-110", rule)
+        self.assertTrue(rule.endswith("."))
+
+    def test_natural_determination_records_every_testable_d(self) -> None:
+        result = natural_determination(self.panel["SHORT"].dropna())
+        self.assertEqual(result["history_months"], SHORT_MONTHS)
+        self.assertEqual(result["natural_d"], 0.0)
+        self.assertEqual(result["natural_l"], 1)
+        self.assertEqual(result["feasible"], (0.0, 0.95, 1.0))
+        self.assertEqual(
+            result["infeasible"],
+            tuple(d for d in D_GRID if d not in (0.0, 0.95, 1.0)),
+        )
+        self.assertEqual(sorted(result["adf_p"]), [0.0, 0.95, 1.0])
+        self.assertLess(result["adf_p"][0.0], 0.05)
+
+    def test_eligible_must_cover_exactly_the_columns(self) -> None:
+        with self.assertRaises(ValueError):
+            arm2_determination(self.panel, eligible={"CPI": True, "RW": True})
+        with self.assertRaises(ValueError):
+            arm2_determination(self.panel, eligible={**self.eligible, "EXTRA": True})
+
+
+class ApplicationTests(unittest.TestCase):
+    """``apply_arm2``: only an eligible ``d < 1`` column moves, everything else is Arm 1's."""
+
+    def setUp(self) -> None:
+        rng = np.random.default_rng(SEED + 6)
+        index = months(60)
+        self.levels = pd.DataFrame(
+            {
+                "CPI": rng.normal(size=60),
+                "RW": rng.normal(size=60),
+                "SHORT": rng.normal(size=60),
+                "TARGET": rng.normal(size=60),
+            },
+            index=index,
+        )
+        self.arm1 = self.levels.diff(1)
+        self.mixed = {
+            "series": {
+                "CPI": {"eligible": True, "d": 0.0, "l": 1},
+                "RW": {"eligible": True, "d": 0.95, "l": 25},
+                "SHORT": {"eligible": True, "d": 1.0, "l": 2},
+                "TARGET": {"eligible": False, "d": 0.5, "l": 200},
+            }
+        }
+
+    def test_an_all_d_one_config_returns_arm_one_bit_for_bit(self) -> None:
+        config = {"series": {name: {"eligible": True, "d": 1.0, "l": 2} for name in self.levels}}
+        result = apply_arm2(self.levels, self.arm1, config)
+        pd.testing.assert_frame_equal(result, self.arm1, check_exact=True)
+
+    def test_only_an_eligible_series_below_one_is_transformed(self) -> None:
+        result = apply_arm2(self.levels, self.arm1, self.mixed)
+        pd.testing.assert_series_equal(
+            result["CPI"], ffd_series(self.levels["CPI"], 0.0), check_exact=True
+        )
+        pd.testing.assert_series_equal(
+            result["RW"], ffd_series(self.levels["RW"], 0.95), check_exact=True
+        )
+        pd.testing.assert_frame_equal(result[["SHORT", "TARGET"]], self.arm1[["SHORT", "TARGET"]],
+                                      check_exact=True)
+        self.assertFalse(result["RW"].equals(self.arm1["RW"]))
+
+    def test_the_inputs_are_not_mutated(self) -> None:
+        levels = self.levels.copy(deep=True)
+        arm1 = self.arm1.copy(deep=True)
+        apply_arm2(self.levels, self.arm1, self.mixed)
+        pd.testing.assert_frame_equal(self.levels, levels, check_exact=True)
+        pd.testing.assert_frame_equal(self.arm1, arm1, check_exact=True)
+
+    def test_a_mismatched_index_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            apply_arm2(self.levels, self.arm1.iloc[:-1], self.mixed)
+
+    def test_a_mismatched_column_set_raises(self) -> None:
+        with self.assertRaises(ValueError):
+            apply_arm2(self.levels, self.arm1.rename(columns={"RW": "WALK"}), self.mixed)
+
+    def test_a_column_missing_from_the_config_raises(self) -> None:
+        config = {"series": {name: entry for name, entry in self.mixed["series"].items()
+                             if name != "RW"}}
+        with self.assertRaises(ValueError):
+            apply_arm2(self.levels, self.arm1, config)
+
+
+class AbsenceTests(unittest.TestCase):
+    """The A-5/PR-4.5 trigger, D-046's reading of it."""
+
+    def setUp(self) -> None:
+        start = pd.Period("1990-01", freq="M")
+        self.starts = {"A": start, "B": start, "C": start, "Z": start}
+        self.config = {
+            "series": {
+                "Z": {"eligible": True, "d": 0.5, "l": 200},
+                "A": {"eligible": True, "d": 0.5, "l": 200},
+                "B": {"eligible": True, "d": 1.0, "l": 2},
+                "C": {"eligible": False, "d": 0.5, "l": 200},
+            }
+        }
+        self.boundary = start + 200
+
+    def test_the_boundary_month_is_not_absent(self) -> None:
+        self.assertEqual(absent_series(self.config, self.starts, self.boundary), ())
+
+    def test_one_month_earlier_is_absent(self) -> None:
+        self.assertEqual(absent_series(self.config, self.starts, self.boundary - 1), ("A", "Z"))
+
+    def test_a_d_one_series_is_never_absent(self) -> None:
+        far_before = pd.Period("1980-01", freq="M")
+        self.assertEqual(absent_series(self.config, self.starts, far_before), ("A", "Z"))
+
+    def test_the_result_is_sorted(self) -> None:
+        result = absent_series(self.config, self.starts, self.boundary - 1)
+        self.assertEqual(result, tuple(sorted(result)))
+        self.assertEqual(result, ("A", "Z"))
