@@ -23,6 +23,7 @@ this document, rather than copied from a source, is marked "arithmetic".
 - [Part 3: Move the expensive data build out of the notebook](#part-3-move-the-expensive-data-build-out-of-the-notebook)
 - [Part 4: What the first results mean for these options](#part-4-what-the-first-results-mean-for-these-options)
 - [Part 5: Public data for the gaps](#part-5-public-data-for-the-gaps)
+- [Part 6: Exploration after the null result](#part-6-exploration-after-the-null-result)
 - [Where to look next](#where-to-look-next)
 
 ## Prerequisites
@@ -175,8 +176,8 @@ and correlated.
 
 The study credits relational structure only if the Arm 1 graph beats both
 Arm 4 (rewired, same degree sequence) and Arm 5 (no graph) (A-7, PR-8.3).
-Arms 3 and 4 are matched to Arm 1's edge count and degree sequence (A-7,
-PR-8.1), so a sparse Arm 1 makes all three graph arms sparse together.
+Arm 4 is matched to Arm 1's degree sequence and Arm 3 to its edge count (A-7,
+PR-8.1, PR-8.2), so a sparse Arm 1 makes all three graph arms sparse together.
 The reasoning that follows is this document's, not a measured result.
 If Arm 1 finds few or no edges because the test lacks power, the three graph
 arms differ little from "no graph" by construction. The comparison then
@@ -828,8 +829,10 @@ only. They are listed here by how much each would tell us.
 | Time-LLM | Not in the panel | Whether language-model pretraining helps | Outside the study; see below. It needs adaptation training, and Tan et al. (NeurIPS 2024, arXiv:2406.16964) found that removing the language model often matched or beat the full model, Time-LLM included. A fair test would need that control too |
 
 The most informative of these is not a new model but a window test: fit
-XGBoost (or a random forest) on an expanding window, Medeiros-style, next to
-the registered 120-month window. If the tree models only win with the long
+XGBoost (or a random forest) on an expanding window next to the registered
+120-month window. Medeiros et al. use fixed rolling windows of 360 months or
+more, which our 1990 start cannot fill at the early test origins, so an
+expanding window is the contrast we can run (Part 6, E6). If the tree models only win with the long
 window, that points at training-data length (Part 1, option 5) rather than at
 the graph. Any new benchmark uses the same origins, vintages, publication lags
 and NSA target as the registered panel, picks its settings on validation
@@ -854,8 +857,10 @@ before anything is published, because it reports the team's results.
 `cpi_only` and `forecast_all` are the two supervision cases for H2, not two
 feature stages: both use the same 30-node graph, and only the loss differs
 (section D.3 of the pre-registration). The planned way to grow the graph is
-the N-sensitivity arm (PR-13.6, #168): Arm 1 at N = 20 and N = 40, nodes read
-from the frozen config, 1,280 fits at h = 6, no new code. A series outside
+the N-sensitivity arm (PR-13.6, #168): Arm 1 at N = 20 and N = 40, 1,280 fits
+at h = 6. It is not run-only: the frozen config holds no N = 20 or N = 40
+node list, a 30-series pool cannot supply N = 40, and the fits are not in
+`RunSpec` yet (D-076; Part 6, corrections). A series outside
 the frozen candidate pool is a different treatment, not an ablation, so it
 enters as exploratory work (Part 5).
 
@@ -901,6 +906,503 @@ relies on them.
 - **Adding a series to the CPI wave is a deviation.** The 30-node set is
   frozen (A-8, PR-13.3). Any series above would enter as V2 or exploratory
   work, never as a change to Arm 1.
+
+## Part 6: Exploration after the null result
+
+**Status: added 2026-11-27 for discussion.** This part collects what the
+recorded runs show about the null result, and proposes exploratory work for a
+section that follows the registered result in the report. Nothing here changes
+a rule, GATE-A or the graph-credit verdict. Every analysis below was chosen
+after the test results were known, so it is post hoc and is reported outside
+the pre-registered bar.
+
+Three independent reviews of the recorded runs (2026-11-27) were merged into
+this part, and their claims were then checked a second time against the files
+and the papers. Evidence comes from recorded files at fixed commits: the Arm 1
+run, the Arms 4 and 5 run and the validation run at `438c4de` (#240), and the
+graph diagnostics at `49fa6c9` (branch `verify/oos-graph-diagnostics`, D-109
+on that branch, no PR yet). A number marked "arithmetic" was recomputed from
+those files for this document, by two scripts written separately that agree.
+These numbers are descriptive. No model was fitted and no significance test
+was run. For the literature, "abstract" means only the abstract was read.
+
+### What the recorded runs show
+
+#### 1. CPI usually has no incoming edge
+
+The model forecasts CPI. A series can only send its representation to the CPI
+forecast through a graph edge that points into CPI. The table counts, per
+horizon, the test folds by the number of edges into CPI
+(`verification/graph-diagnostics/offline/structure.csv` and `rollup.csv` at
+`49fa6c9`; shares are arithmetic).
+
+| h | No edge into CPI | Exactly one | Two or more | Median edges in the graph | Folds on the fallback graph |
+|---|---|---|---|---|---|
+| 1 | 27% | 9% | 64% | 71 | 0 of 64 |
+| 3 | 38% | 8% | 55% | 82 | 0 of 64 |
+| 6 | 58% (37 of 64) | 25% (16) | 17% (11) | 42 | 0 of 64 |
+| 12 | 77% | 11% | 13% | 18.5 | 1 of 64 |
+
+So the graph is not empty and the correlation fallback is not the explanation.
+The graph has edges between predictors, and most of the time none of them
+reaches the target. At h = 6 this changes over the test period: CPI has no
+incoming edge in 33 of 40 folds in 2010 to 2019, in 4 of 12 in 2020 to 2022,
+and in 0 of 12 in 2023 to 2025 (arithmetic, grouped by origin year after the
+fact). In the last period Case-Shiller house prices (`CSUSHPINSA`) point into
+CPI in 12 of 12 folds and M2 (`M2NS`) in 6 of 12.
+
+#### 2. Where CPI has no incoming edge, Arm 1 and Arm 4 give the same forecast
+
+Arm 4 rewires Arm 1's graph and keeps every node's degree (PR-8.1). If CPI has
+no incoming edge in Arm 1, it has none in Arm 4. Under `cpi_only` the two arms
+then produce the same number.
+
+| h | Scored origins | Arm 1 and Arm 4 forecasts exactly equal, `cpi_only` | Same, `forecast_all` |
+|---|---|---|---|
+| 1 | 189 | 54 | 0 |
+| 3 | 188 | 72 | 0 |
+| 6 | 185 | 114 (62%) | 0 |
+| 12 | 179 | 144 | 27 |
+
+Source: `root/ensemble.csv` in `verification/6a-arm1-oos/` and
+`verification/6a-arm45-oos/` at `438c4de`; counts are arithmetic. At h = 6,
+111 of the 114 ties are origins where CPI has no incoming edge. Under
+`forecast_all` the forecasts are not identical, because the other 29 targets
+train the shared weights, but on those same origins they differ by 0.006
+points on average against 0.119 elsewhere (arithmetic).
+
+The registered comparison still uses all 185 origins and its verdict stands.
+What this adds is that the Arm 1 against Arm 4 contrast at h = 6 could only
+ever show a difference on 71 of them.
+
+#### 3. The network adds little to its linear starting point
+
+The linear heads are fitted by OLS first, and the network starts as exactly
+that fit (D-061; `decoder.py:39-40` zeroes the last layer). On the validation
+folds, the selected model's pooled squared error is this much below the best
+head-only fit (`verification/6a-validation-run/selection/selection.json` at
+`438c4de`, candidates `H-A*` against the selected candidate; percentages are
+arithmetic):
+
+| h | Head only | Selected, `cpi_only` | Reduction | Reduction, `forecast_all` |
+|---|---|---|---|---|
+| 1 | 25.0217 | 24.5151 | 2.0% | 2.0% |
+| 3 | 13.7381 | 13.7337 | 0.03% | 0.05% |
+| 6 | 6.3469 | 6.3126 | 0.5% | 1.0% |
+| 12 | 2.6907 | 2.6905 | 0.007% | 0.2% |
+
+The test forecasts tell the same story (`cpi_only`, arithmetic from
+`root/ensemble.csv` and the per-fit `forecasts.json`):
+
+| Quantity, in annualised percentage points | h = 1 | h = 3 | h = 6 | h = 12 |
+|---|---|---|---|---|
+| Mean absolute difference, Arm 1 against Arm 5 | 0.230 | 0.016 | 0.067 | 0.000 |
+| Mean spread across the five seeds (standard deviation) | 0.239 | 0.025 | 0.122 | 0.000 |
+| Mean absolute difference, Arm 1 against SARIMA | 1.835 | 1.627 | 1.068 | 1.217 |
+| Median fall in training loss over the epoch budget | 7.0% | 0.4% | 4.3% | 0.0% |
+
+Removing the graph moves the forecast by no more than changing the random seed
+does. D-109's diagnostics agree: at h = 6 the gap between Arm 1 and Arm 4 is
+below the seed spread in 59 of 64 folds (`model_use.csv`, column
+`inert_vs_noise_arm4`). This matches what D-066 found on synthetic data before
+the run. It does not show that the network equals the OLS head, only that
+training moves it very little.
+
+#### 4. Attention is close to an equal split
+
+Attention weights can only rank neighbours where a node has at least two. At h
+= 6 that is 11 of 64 folds for CPI. In those folds the normalised entropy of
+CPI's attention is 0.998 in the first graph layer and 1.000 in the second,
+where 1 means every neighbour gets the same weight (`explanation_splits.csv`
+at `49fa6c9`, seed 0, medians). The largest weight is 1.08 times an equal
+share at the median, and the five seeds agree on the top neighbour 73% of the
+time (arithmetic from `outputs.npz`). RQ3 therefore has almost nothing to rank
+at h = 6.
+
+#### 5. The metrics disagree, and the 2020 to 2022 surge dominates squared error
+
+At h = 6, `cpi_only`, 185 scored origins (arithmetic from the recorded panels;
+the MASE column agrees with the deltas in #240):
+
+| Model | Median-of-folds MASE | Pooled RMSE |
+|---|---|---|
+| Arm 1 | 0.449 | 3.140 |
+| Arm 4 | 0.419 | 3.153 |
+| Arm 5 | 0.437 | 3.143 |
+| Bridge | 0.392 | 3.199 |
+| Seasonal naive | 0.413 | 2.513 |
+| SARIMA | 0.415 | 2.535 |
+| XGBoost | 0.454 | 2.774 |
+| Atkeson-Ohanian | 0.475 | 2.461 |
+| Matched random walk | 0.714 | 3.171 |
+
+Arm 1 has a lower median MASE than Atkeson-Ohanian and an RMSE 28% higher. The
+gate uses the first and the GW test uses squared error, so the report should
+show both and say which each test reads. The RMSE gap comes from one period:
+
+| Model, RMSE at h = 6 | 2010 to 2019 (120 origins) | 2020 to 2022 (36) | 2023 to 2025 (29) |
+|---|---|---|---|
+| Arm 1 | 1.79 | 6.12 | 1.78 |
+| Arm 5 | 1.79 | 6.14 | 1.71 |
+| Bridge | 1.82 | 6.26 | 1.70 |
+| SARIMA | 1.68 | 4.65 | 1.57 |
+| XGBoost | 1.96 | 5.03 | 1.30 |
+| Atkeson-Ohanian | 1.99 | 4.01 | 1.51 |
+
+Arm 1's mean error is +0.87 points in 2010 to 2019 and -3.89 in 2020 to 2022.
+The cause is not established. These splits are by origin year, were chosen
+after the fact, and do not replace the registered strata.
+
+#### 6. An equal-weight mix of the six benchmarks beats every single model, and adding Arm 1 does not help
+
+This is diagnostic 2 above, now computed (arithmetic, no fits; mean absolute
+error in points).
+
+| Forecast | h = 6 | h = 12 |
+|---|---|---|
+| Best single benchmark, picked after the fact | 1.784 | 1.509 |
+| Six benchmarks, equal weights | 1.495 | 1.187 |
+| Six benchmarks plus Arm 1 | 1.516 | 1.229 |
+| Six benchmarks plus Arm 5 | 1.517 | 1.229 |
+
+Arm 1's errors move with SARIMA's (correlation 0.89 at h = 6), so it brings
+little that the panel lacks. Swapping Arm 1 for Arm 5 changes nothing, so the
+combination gives the graph no credit. Equal weights were not chosen on the
+test data, but the decision to compute this was made after seeing it.
+
+#### 7. The graph changes from fold to fold
+
+Consecutive folds share most of their 120 months, yet the edge sets overlap
+only partly (arithmetic from `outputs.npz`; overlap is the Jaccard index,
+shared edges over all edges in either fold).
+
+| | h = 1 | h = 3 | h = 6 | h = 12 |
+|---|---|---|---|---|
+| Median overlap between consecutive folds | 0.80 | 0.77 | 0.73 | 0.63 |
+| Distinct edges ever used, of 860 | 268 | 456 | 339 | 247 |
+| Edges present in at least half the folds | 44 | 46 | 17 | 5 |
+
+CPI's most frequent parents at h = 1 are retail sales (44% of folds), natural
+gas (41%), non-fuel commodities (31%) and import prices (25%). At h = 6 they
+are Case-Shiller (22%), M2 (11%), the federal funds rate (9%) and import
+prices (9%). Gasoline (`GASREGW`), the input the bridge benchmark is built on,
+points into CPI in 3% of folds at h = 1, 2% at h = 6, and never at h = 3 or
+12.
+
+#### 8. Most of a run's time is the SARIMA benchmark, not the Granger build
+
+From the per-cell times in `verification/6a-arm1-oos/run/notebook.log` (the
+Arm 1 run, 6,412 s in total):
+
+| Cell | Seconds | Share |
+|---|---|---|
+| SARIMA benchmark | 3,598 | 56% |
+| ST-GNN fits (743 s of fitting for 2,560 fits) | 866 | 14% |
+| XGBoost benchmark, two cells | 695 | 11% |
+| Synthetic acceptance checks | 495 | 8% |
+| Real Granger families | 231 | 4% |
+| Bridge benchmark | 110 | 2% |
+
+The Arms 4 and 5 run has the same shape: SARIMA 3,835 s of 7,323 s, Granger
+275 s. A re-run that reads the recorded benchmark panels, as #242 already does
+for scoring, skips the benchmark cells and should take roughly 35 minutes
+(arithmetic from the log, not a measured run). A fit costs about 0.2 to 0.3 s
+on the recorded hardware.
+
+### How to read these findings
+
+Four separate things could each produce this null, and the recorded runs
+cannot yet tell them apart:
+
+1. **Coverage.** The screen rarely gives CPI a parent, so the graph arms
+   cannot differ where it matters (findings 1 and 2).
+2. **Learning.** The network barely moves from its OLS start, with or without
+   a graph (finding 3, D-066).
+3. **Sample.** About 109 overlapping training rows at h = 6 limit both the
+   screen and the network (Part 1).
+4. **Shocks.** One period carries most of the squared error, for every model
+   that extrapolates recent dynamics (finding 5).
+
+None of these is shown to be the cause. Each proposal below tests one of them
+and holds the others fixed. Changing several at once and seeing an improvement
+would not say which change mattered.
+
+### Proposals
+
+Each proposal names the problem, the change, why the change addresses the
+problem, the evidence, and the result that would settle it.
+
+#### E1. Report the anatomy of the null (no new fits)
+
+- **Problem.** "GATE-A failed and the graph got no credit" hides the findings
+  above. A reader cannot tell a graph that was tested and lost from a graph
+  that never reached the target.
+- **Change.** Put the tables above in the report next to the registered
+  verdict. Add an interval for the mean loss difference with an equivalence
+  margin fixed in advance (diagnostic 1), and the combination table.
+- **Why it helps.** It states what the comparison could and could not have
+  detected, which is what a null result needs in order to be informative.
+- **Evidence.** Findings 1 to 6. A non-significant test is not evidence of no
+  difference (Lakens 2017, doi:10.1177/1948550617697177).
+- **Settled when.** The counts, scoring sets and metrics agree across the
+  tables. Seeds are not independent samples, so any interval resamples blocks
+  of time.
+
+#### E2. A linear test of whether the screen picks useful predictors (CPU only)
+
+- **Problem.** Nothing yet separates "the selected neighbours carry no usable
+  information" from "the network cannot use it".
+- **Change.** Build one point-in-time table of predictors per fold and fit,
+  with the same lags and scaling: the current OLS head; the same head with a
+  ridge penalty (ridge shrinks coefficients toward zero); ridge on all 29
+  predictors; ridge on CPI's Granger parents only; and ridge on random
+  predictor sets of the same size. Choose the penalty on validation folds in
+  time order.
+- **Why it helps.** Ridge has no optimisation problem and no graph layers. If
+  Granger parents beat random sets of the same size here, the screen finds
+  signal and the network is the weak link. If they do not, a different network
+  on the same graph is unlikely to help.
+- **Evidence.** Finding 3. Ridge on CPI item series beat an AR model at six
+  months for UK inflation, and the AR model was hard to beat with other models
+  (Joseph et al. 2024, doi:10.1016/j.ijforecast.2024.01.001; abstract of the
+  working-paper version). Targeted predictor selection before a forecast
+  regression is Bai and Ng (2008, doi:10.1016/j.jeconom.2008.08.010; record
+  checked, paper not read).
+- **Settled when.** Selected predictors beat matched random sets and the full
+  pool on validation, or do not. A null here weakens the linear case only.
+- **Cost.** 64 fold fits per variant, seconds each. A same-season inflation
+  term can be added to the shrunk head as a separate variant; its value must
+  have been published at the origin.
+
+#### E3. A control that keeps the graph layers but removes the edges, and a synthetic check
+
+- **Problem.** Arm 5 sets the whole graph representation to zero
+  (`decoder.py:99-101`). That removes the messages from neighbours and also
+  each layer's own transform of the node (`rgat.py:89`, `:128`). A difference
+  between Arm 1 and Arm 5 therefore cannot be assigned to the edges.
+- **Change.** Add a "root-only" condition: the graph layers run with no edges,
+  so only the node's own transform is active. Record the OLS forecast, the
+  head after training, and the network's correction separately for each fit.
+  Run diagnostic 4 above (true graph, screened graph, rewired graph,
+  root-only, no graph, linear oracle) on synthetic data with a known signal,
+  in a linear and a non-linear version.
+- **Why it helps.** Root-only against Arm 1 isolates the edges. The synthetic
+  run says whether this network, at this sample size and epoch budget, can use
+  a signal that is known to be there.
+- **Evidence.** Finding 3. D-066: across 172 runs, every setting that moved
+  the network fitted noise, at 1.3 to 1.75 times the nested OLS loss.
+- **Settled when.** If the linear oracle recovers the signal and the network
+  with the true graph does not, fix learning before touching the real graph.
+  If the network recovers it with the true graph but not the screened one, the
+  screen is the problem.
+- **Cost.** One condition at h = 6 is 64 folds x 5 seeds x 2 cases = 640 fits,
+  about 3 minutes of fitting (arithmetic). The synthetic runs are about 15
+  fits per scenario and case.
+
+#### E4. Re-run Arm 1 at h = 6 with a graph that reaches CPI
+
+- **Problem.** Finding 1. Options 1, 3 and 4 in Part 1 do not fix it by
+  construction: none of them guarantees CPI a parent. DU-002's F-reference
+  graph adds edges, but D-034 put the false share of such edges at 44 to 92%
+  in simulation.
+- **Change.** Give every node its k strongest incoming candidates, ranked by
+  the test statistic already stored for each pair, with k = 2 or 3 fixed on
+  validation. Compare three conditions under the frozen h = 6 recipe: this
+  top-k graph, a random graph with the same k incoming edges per node, and
+  root-only (E3).
+- **Why it helps.** Every node, CPI included, has neighbours in every fold, so
+  the graph arms can differ on all 185 origins and attention has something to
+  rank. Top-k against random-k then tests whether the ranking carries
+  information. Routes between predictors stay, which a star graph into CPI
+  (option 3) would remove, and a star has no degree-preserving rewire to serve
+  as its control.
+- **Evidence.** Findings 1, 2 and 4. Top-k incoming edges per node is the
+  sparsification used by MTGNN (arXiv:2005.11650), tested mostly on panels of
+  hundreds of series with thousands of time steps, so it is a precedent for
+  the construction and not for this sample size. On a 51-state monthly
+  unemployment panel, randomised graphs did as well as domain graphs, which
+  the authors put down to one national factor explaining 93% of the variance
+  (Maru et al., arXiv:2610.34611, preprint). On their traffic and electricity
+  data random graphs did worse. That is a warning that top-k may tie random-k
+  here, which would itself be a finding.
+- **Settled when.** Top-k beats both random-k and root-only, or it does not.
+  Average over a fixed number of random draws set in advance; never report the
+  best draw. The graph is a ranking, with no false-discovery guarantee, and
+  the report must say so.
+- **Cost.** 640 fits per condition and per random draw. Three conditions with
+  one draw are 1,920 fits, about 10 minutes of fitting plus setup
+  (arithmetic).
+
+#### E5. Compare aggregation rules (only if E4 shows a graph effect)
+
+- **Problem.** Finding 4. The attention score in `rgat.py:114` adds a source
+  term and a destination term. With that form the ranking of a node's
+  neighbours cannot depend on the node (Brody, Alon and Yahav,
+  arXiv:2105.14491).
+- **Change.** On the same graph and settings, compare a plain average over
+  neighbours, the current attention, and GATv2, which reorders the computation
+  to remove that limit.
+- **Why it helps.** The plain average tests whether learned weights do
+  anything. GATv2 tests the specific limit.
+- **Evidence.** Finding 4. The GATv2 paper has no time-series benchmark, and
+  GATv2 matches the current layer's parameter count only in its tied-weight
+  form, so report the counts.
+- **Settled when.** GATv2 improves the forecast against both the plain average
+  and root-only. Lower entropy alone is not a result.
+
+#### E6. More history against the 120-month window
+
+- **Problem.** Option 5 in Part 1. About 109 rows is a small sample, but older
+  data may describe a different economy.
+- **Change.** Compare the rolling 120-month window with an expanding window
+  from the first admissible month, on ridge (E2) and XGBoost first. Carry it
+  to the network only if those gain.
+- **Why it helps.** It answers the sample question with models that cost
+  seconds, before spending GPU time on it.
+- **Evidence.** Medeiros et al. (2021, doi:10.1080/07350015.2019.1637745;
+  working-paper version read) use fixed rolling windows of 360 and 492 months,
+  and their random forest's RMSE is 0.71 of the random walk's at h = 3 and 6.
+  Against their AR benchmark the gain at h = 3 is about 11%. Our data start in
+  1990, so a 360-month window cannot be filled at the early test origins;
+  rolling 120 against expanding is the contrast we can run.
+- **Settled when.** Errors are shown for the three periods in finding 5 with
+  the original MASE scale kept, so a change of scale is not read as a gain.
+  Weighting or dropping the 2020 to 2022 rows is a separate question: Lenza
+  and Primiceri (NBER w27771) find that dropping pandemic observations is
+  acceptable for estimating parameters and understates uncertainty for
+  forecasting.
+
+#### E7. One non-linear comparator that needs no training
+
+- **Problem.** A null for this network and for XGBoost does not cover every
+  non-linear use of the same 30 series.
+- **Change.** Run TabPFN on the exact lag table, folds and availability rules
+  XGBoost already uses. TabPFN is a model pretrained on synthetic tables that
+  predicts from a small training set without fitting weights (Hollmann et al.
+  2025, Nature 637, 319-326). Pin the file
+  `tabpfn-v2.5-regressor-v2.5_default.ckpt`.
+- **Why it helps.** It is built for samples of this size, and this checkpoint
+  has seen no real data, so it cannot have seen our test period. That is the
+  objection that moved Chronos-2 and TimesFM out of the study in Part 4.
+- **Evidence.** The model card (huggingface.co/Prior-Labs/tabpfn_2_5, read
+  2026-11-27) states that the default regressor checkpoint is trained on
+  synthetic data only. The default classifier checkpoint and the "Real-TabPFN"
+  variant are trained further on real data, so the file must be named. The
+  weights are under a non-commercial licence that permits academic research.
+  Use the plain regressor, not TabPFN-TS, which builds calendar features and
+  no lags (arXiv:2501.02945).
+- **Settled when.** It beats XGBoost and the E2 ridge on the same information,
+  or not. It never enters GATE-A.
+- **Alternative.** A small TSMixer trained from scratch (arXiv:2303.06053),
+  with and without mixing across series, tests cross-series information
+  without a graph. None of the papers behind the architectures in the table
+  below reports results near 100 training rows; the smallest dataset in any of
+  them has 966 time steps.
+
+#### E8. UC-SV with a seasonal term
+
+Already recommended (PR-14.4, #173; Part 4). One addition: Stock and Watson's
+model (2007, JMCB 39(s1), 3-33) is fitted to quarterly data and has no
+seasonal component, so the seasonal treatment for monthly NSA CPI is ours to
+specify, before it runs. Use filtered states at each origin, never smoothed
+ones.
+
+#### Architectures considered and not proposed now
+
+| Candidate | What it would test | Why not now |
+|---|---|---|
+| Learned adjacency: MTGNN, Graph WaveNet (arXiv:1906.00121) | A graph learned with the forecast instead of screened | Adds free parameters to a model that validation already shrinks to its linear start. Run only after E3 shows the network can learn a known graph |
+| Node embeddings (AGCRN, arXiv:2007.02842); RevIN (Kim et al., ICLR 2022) | Series-specific behaviour in the shared TCN, which has no node identity (`tcn.py:109-112`) | A reasonable small change, one at a time, after E3 |
+| iTransformer (arXiv:2310.06625), TiDE (arXiv:2304.08424), DLinear (arXiv:2205.13504) | Cross-series or linear decomposition without a graph | Same slot as TSMixer in E7; no small-sample evidence |
+| N-HiTS (arXiv:2201.12886), NBEATSx (arXiv:2104.05522) | Trend and seasonal bases | NBEATSx's exogenous stack needs covariates over the forecast horizon, which we do not have |
+| Neural Granger causality (Tank et al., arXiv:1802.05842); lag-structured VAR (arXiv:1412.5250) | Non-linear or joint selection of predictors | Heavier than E2 and E4; the smallest simulated sample in Tank et al. is 250 |
+| Full conditional-independence screens such as PCMCI (Runge et al., arXiv:1702.07007) | Edges conditional on all other series | At 150 observations the full test's detection rate falls from about 80% with 5 variables to 40% with 20 |
+| Chronos-2, TimesFM, Time-LLM | Outside pretraining | Separate write-up (Part 4). Three of six pretrained models in Carriero et al. (arXiv:2407.00890) were trained on data containing much of FRED-MD, and only three of six beat an AR model there |
+| CPI components as nodes, on the BLS aggregation tree | Information below the headline index | A new dataset and a new study. Disaggregates have helped elsewhere (Hendry and Hubrich 2011, doi:10.1198/jbes.2009.07112; abstract) |
+
+### Order of work and cost
+
+Registered work still owed comes first: Arms 2 and 3 (#169, #172), DU-002,
+N-sensitivity (#168), the H2 contrast (#167), Holm, MCS and UC-SV (#173).
+
+| Step | Work | New fits | Depends on |
+|---|---|---|---|
+| 0 | E1: tables, interval and margin, combinations | None | Merging the D-109 diagnostics |
+| 1 | E2: linear test | 64 CPU fits per variant | A point-in-time predictor table; `tuning/bundle.py` (D-092) already writes one for the 40 validation folds |
+| 2 | E3: root-only and synthetic check | 640 at h = 6, plus about 15 per synthetic scenario and case | A small decoder change |
+| 3 | E4: top-k, random-k, root-only at h = 6 | 640 per condition and draw | A top-k graph builder; step 2 |
+| 4 | E5 if step 3 shows a graph effect; E6, E7 and E8 as time allows | 640 per neural condition; the rest is CPU | Steps 1 to 3 |
+
+**Proposed cut line.** Steps 0 and 1 go in the report. They need no GPU and
+they are what makes the null readable. Steps 2 to 4 run only if the registered
+work is done first.
+
+Rules for all of it:
+
+- The registered tables, gate and credit rule are reported first and
+  unchanged.
+- Each exploratory analysis is recorded in DECISIONS before it runs. That
+  records the plan; it does not make the analysis prospective, because the
+  2010 to 2025 results are already known.
+- Settings are chosen on the 2000 to 2009 validation folds only. Those folds
+  have now been used many times, so every candidate tried is listed.
+- A changed recipe gets its own matched controls. The saved Arm 4 and Arm 5
+  forecasts are controls for the frozen recipe only.
+- Same target, origins, vintages and publication lags as the registered panel.
+  Read the recorded benchmark panels instead of refitting them, because SARIMA
+  tuning picked different candidates on two hosts (#241).
+
+### Corrections to Parts 1 to 5
+
+Checking this part against the code and the recorded runs turned up statements
+in the earlier parts that are wrong or out of date. Three are fixed in place
+in this revision; the rest are listed so the parts can be updated.
+
+- **Part 1, "Why power matters" (fixed).** Arm 4 is matched to Arm 1's degree
+  sequence and Arm 3 to its edge count only (PR-8.1, PR-8.2). Arm 3 can
+  therefore give CPI a different number of parents. No Arm 3 builder exists
+  yet.
+- **Part 4, window test (fixed).** Medeiros et al. use fixed rolling windows,
+  not expanding ones (E6).
+- **Part 4, "Adding features" (fixed).** The N-sensitivity arm is not
+  run-only. The frozen config holds no N = 20 or N = 40 node list, and a
+  30-series pool cannot supply N = 40. D-076 says the fits are not in
+  `RunSpec` yet, D-079 says they are not costed, and #168 still quotes 520
+  fits from the older schedule.
+- **Part 2 describes the default settings, not the frozen ones.**
+  `verification/6a-freeze/freeze.json`: the selected head profiles are A2, A2,
+  A1 and A3 at h = 1, 3, 6 and 12, so "d0..d2" and a 12-month volatility term
+  do not hold at every horizon. h = 3 trains for 40 epochs, not 20.
+  `h12-forecast_all` uses width 32. The frozen λ is 0.5, 0.2, 0.5 and 0.5. The
+  auxiliary labels now exist (`src/abacus_core/model/aux_labels.py`) and
+  `forecast_all` has run at all four horizons.
+- **Part 3's premise does not hold for the test runs.** The Granger families
+  take 231 s of 6,412 s; SARIMA takes 3,598 s (finding 8). "About 15 minutes"
+  is fit time only. `tuning/bundle.py` (D-092) already writes manifest-checked
+  as-of frames, histories and graphs for the 40 validation folds, so the
+  proposal is an extension of that to the 64 test folds, not a new cache.
+- **Part 4, "Why this makes Part 1 more urgent".** Low power is one of four
+  candidate reasons (above), and options 1, 3 and 4 leave CPI without a parent
+  in the folds where it has none today. Diagnostic 2 is computed (finding 6).
+  Diagnostic 3 exists on the D-109 branch (finding 1). D-066's grid was 172
+  runs.
+- **Part 4, UC-SV row.** "Usually fitted to seasonally adjusted inflation" is
+  not stated in Stock and Watson (2007). What the paper supports is quarterly
+  data and no seasonal component (E8).
+
+### Questions for the team
+
+1. Do we accept the cut line: steps 0 and 1 in the report, the rest only after
+   the registered work?
+2. For E4, is k = 2 or 3 with a fixed number of random draws acceptable, given
+   that a top-k graph carries no false-discovery guarantee and RQ3's wording
+   would have to say "ranking"?
+3. E7: TabPFN first, or a small TSMixer?
+4. Who opens the PR for the D-109 graph diagnostics, so the tables in findings
+   1 to 4 have a home on `main`?
+5. N-sensitivity needs node lists and code, and N = 40 needs series outside
+   the frozen pool. Do we redefine it, run N = 20 only, or record it as not
+   run?
 
 ## Where to look next
 
