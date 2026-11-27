@@ -1369,8 +1369,9 @@ ones.
 
 ### Order of work and cost
 
-Registered work still owed comes first: Arms 2 and 3 (#169, #172), DU-002,
-N-sensitivity (#168), the H2 contrast (#167), Holm, MCS and UC-SV (#173).
+Registered work is still owed: Arms 2 and 3 (#169, #172), DU-002,
+N-sensitivity (#168), the H2 contrast (#167), Holm, MCS and UC-SV (#173). The
+steps below are listed in dependency order.
 
 | Step | Work | New fits | Depends on |
 |---|---|---|---|
@@ -1380,9 +1381,9 @@ N-sensitivity (#168), the H2 contrast (#167), Holm, MCS and UC-SV (#173).
 | 3 | E4: top-k, random-k, root-only at h = 6 | 640 per condition and draw | A top-k graph builder; step 2 |
 | 4 | E5 if step 3 shows a graph effect; E6, E7 and E8 as time allows | 640 per neural condition; the rest is CPU | Steps 1 to 3 |
 
-**Proposed cut line.** Steps 0 and 1 go in the report. They need no GPU and
-they are what makes the null readable. Steps 2 to 4 run only if the registered
-work is done first.
+Which of these steps go in the report, and in what order against the
+registered work still owed, is for the team to decide (question 1 below).
+Steps 0 and 1 need no GPU. Steps 2 to 4 each need new neural fits.
 
 Rules for all of it:
 
@@ -1401,8 +1402,8 @@ Rules for all of it:
 
 ### Questions for the team
 
-1. Do we accept the cut line: steps 0 and 1 in the report, the rest only after
-   the registered work?
+1. Which of steps 0 to 4 go in the report, and which wait until the
+   registered work still owed is done?
 2. For E4, is k = 2 or 3 with a fixed number of random draws acceptable, given
    that a top-k graph carries no false-discovery guarantee and RQ3's wording
    would have to say "ranking"?
