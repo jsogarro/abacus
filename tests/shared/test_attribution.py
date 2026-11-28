@@ -445,6 +445,30 @@ class AttributionComparatorTests(unittest.TestCase):
         for record in records:
             self.assertEqual(record["gate"], self.COMPARATOR_GATE)
 
+    def test_select_comparator_arms_keeps_registration_order(self) -> None:
+        self.assertEqual(
+            attribution.select_comparator_arms({"arm2": True, "arm3": True}),
+            ("arm2", "arm3"),
+        )
+        self.assertEqual(
+            attribution.select_comparator_arms({"arm3": True, "arm2": True}),
+            ("arm2", "arm3"),
+        )
+
+    def test_select_comparator_arms_skips_a_missing_panel(self) -> None:
+        self.assertEqual(attribution.select_comparator_arms({"arm2": False, "arm3": True}), ("arm3",))
+        self.assertEqual(attribution.select_comparator_arms({"arm3": True}), ("arm3",))
+
+    def test_select_comparator_arms_refuses_an_empty_selection(self) -> None:
+        with self.assertRaisesRegex(ValueError, "no comparator panel"):
+            attribution.select_comparator_arms({"arm2": False, "arm3": False})
+        with self.assertRaisesRegex(ValueError, "no comparator panel"):
+            attribution.select_comparator_arms({})
+
+    def test_select_comparator_arms_refuses_an_unknown_arm(self) -> None:
+        with self.assertRaisesRegex(ValueError, "unknown comparator arm"):
+            attribution.select_comparator_arms({"arm4": True, "arm2": True})
+
     def test_arm2_and_arm3_both_work_and_records_are_json_serialisable(self) -> None:
         for comparator_arm in attribution.COMPARATOR_ARMS:
             rows = attribution.compare_arm_pair_panels(

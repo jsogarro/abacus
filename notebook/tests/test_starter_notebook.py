@@ -1732,7 +1732,9 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
             self.assertEqual(list(Path(directory).iterdir()), [])
 
 
-PREFLIGHT_CELL_ID, ATTRIBUTION_CELL_ID = "t6a-preflight-run", "t6b-attribution-run"
+PREFLIGHT_CELL_ID, ATTRIBUTION_CELL_ID, ARM23_CELL_ID = (
+    "t6a-preflight-run", "t6b-attribution-run", "t6b-arm23-compare",
+)
 
 
 def run_standalone_cell(cell_id, environment):
@@ -1750,7 +1752,8 @@ class ArmControlCellsTest(unittest.TestCase):
 
     def test_the_new_cells_carry_their_markers(self):
         for cell_id, marker in ((PREFLIGHT_CELL_ID, "# 6a.PREFLIGHT-run:"),
-                                (ATTRIBUTION_CELL_ID, "# 6b.ATTRIBUTION-run:")):
+                                (ATTRIBUTION_CELL_ID, "# 6b.ATTRIBUTION-run:"),
+                                (ARM23_CELL_ID, "# 6b.ARM23-COMPARE-run:")):
             with self.subTest(cell=cell_id):
                 self.assertTrue(cell_source(cell_id).startswith(marker))
 
@@ -1765,13 +1768,20 @@ class ArmControlCellsTest(unittest.TestCase):
 
         with mock.patch("abacus_core.tuning.controls.write_arm1_digest", side_effect=AssertionError("ran")), \
                 mock.patch("abacus_core.attribution.evaluate_attribution", side_effect=AssertionError("ran")):
-            for cell_id in (PREFLIGHT_CELL_ID, ATTRIBUTION_CELL_ID):
+            for cell_id in (PREFLIGHT_CELL_ID, ATTRIBUTION_CELL_ID, ARM23_CELL_ID):
                 with self.subTest(cell=cell_id):
                     self.assertIn("skipped", run_standalone_cell(cell_id, {}))
 
     def test_the_preflight_cell_needs_its_explicit_digest_path(self):
         with self.assertRaisesRegex(RuntimeError, "ABACUS_6A_ARM1_DIGEST_OUT"):
             run_standalone_cell(PREFLIGHT_CELL_ID, {"ABACUS_6A_PREFLIGHT": "1"})
+
+    def test_the_arm23_cell_skips_a_missing_comparator_and_refuses_none(self):
+        source = cell_source(ARM23_CELL_ID)
+        self.assertIn("select_comparator_arms", source)
+        self.assertIn("skipping", source)
+        self.assertIn("t6b23_comparators", source)
+        self.assertIn("skipped_comparators", source)
 
     def test_the_attribution_cell_needs_the_rewire_report(self):
         from types import SimpleNamespace

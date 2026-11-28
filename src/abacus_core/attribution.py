@@ -101,7 +101,7 @@ __all__ = (
     "ArmName", "ControlArm", "AttributionVariantLabel", "GraphKey",
     "ArmPanel", "ArmCoverage", "PairAttribution", "PairComparison", "CaseAttribution",
     "AttributionVariant", "AttributionReport", "evaluate_attribution",
-    "compare_arm_pair_panels", "comparison_records",
+    "compare_arm_pair_panels", "comparison_records", "select_comparator_arms",
 )
 
 # --------------------------------------------------------------------------- #
@@ -122,6 +122,30 @@ CONTROL_ARMS: Final[tuple[ControlArm, ControlArm]] = ("arm4", "arm5")
 #: The arms :func:`compare_arm_pair_panels` may take as comparators. PR-8.1
 #: registers no gate for them, so their comparison is descriptive only.
 COMPARATOR_ARMS: Final[tuple[str, ...]] = ("arm2", "arm3")
+
+
+def select_comparator_arms(available: Mapping[str, bool]) -> tuple[str, ...]:
+    """The registered comparators whose panel the caller found.
+
+    ``available`` is keyed by arm id, in registration order. A missing Arm 2
+    panel (the owner no-go'd that GPU run) is skipped; an empty selection is
+    refused rather than writing a comparison with no pairs that could be read
+    as a result. This function does no I/O: the caller checks the directories.
+    """
+    extra = sorted(name for name in available if name not in COMPARATOR_ARMS)
+    if extra:
+        raise ValueError(
+            f"unknown comparator arm {tuple(extra)}; the registered comparator arms "
+            f"are {COMPARATOR_ARMS}"
+        )
+    selected = tuple(arm for arm in COMPARATOR_ARMS if bool(available.get(arm)))
+    if not selected:
+        raise ValueError(
+            "no comparator panel is present; the comparison needs stgnn-arm2 or "
+            "stgnn-arm3 and will not invent a result from the arm that remains"
+        )
+    return selected
+
 
 #: The panel ``model_id`` each arm is persisted under (plan STOP-3: the
 #: evaluation reads ``stgnn``, ``stgnn-arm4`` and ``stgnn-arm5``; Arm 2 and Arm 3

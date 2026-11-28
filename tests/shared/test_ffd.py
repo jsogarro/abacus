@@ -433,3 +433,50 @@ class AbsenceTests(unittest.TestCase):
         result = absent_series(self.config, self.starts, self.boundary - 1)
         self.assertEqual(result, tuple(sorted(result)))
         self.assertEqual(result, ("A", "Z"))
+
+
+class WarmupTests(unittest.TestCase):
+    """STOP-4: FFD burn-in must not NaN a present series' training rows.
+
+    Granger ``z`` and the ST-GNN node-feature frame both call ``apply_arm2`` on
+    the as-of history from 1990.  A test-fold training window starts around
+    2000-01, 120 months later; ``l*(0.8) = 64``, so that window is past the
+    burn-in.  The second test is the failure the 1990 history exists to
+    prevent: a frame that starts at the training window leaves the first
+    ``l*`` training rows NaN, which D-038 would then drop.
+    """
+
+    D = 0.8
+
+    def test_a_1990_history_leaves_the_2000_training_window_finite(self) -> None:
+        l_star = len(ffd_weights(self.D)) - 1
+        index = months(240)
+        rng = np.random.default_rng(SEED)
+        levels = pd.DataFrame(
+            {"X": rng.normal(size=len(index)).cumsum(), "Y": rng.normal(size=len(index))},
+            index=index,
+        )
+        arm1 = levels.diff(1)
+        config = {
+            "series": {
+                "X": {"eligible": True, "d": self.D, "l": l_star},
+                "Y": {"eligible": True, "d": 1.0, "l": 2},
+            }
+        }
+        result = apply_arm2(levels, arm1, config)
+        train_start = pd.Period("2000-01", freq="M")
+        self.assertGreater(int((index < train_start).sum()), l_star)
+        train = result.loc[train_start:]
+        self.assertTrue(train["X"].notna().all())
+        self.assertTrue(np.isfinite(train["X"].to_numpy(dtype=float)).all())
+        self.assertTrue(train["Y"].iloc[1:].notna().all())
+
+    def test_a_history_that_starts_at_the_training_window_nans_the_burn_in(self) -> None:
+        l_star = len(ffd_weights(self.D)) - 1
+        index = pd.period_range("2000-01", periods=120, freq="M")
+        rng = np.random.default_rng(SEED)
+        levels = pd.DataFrame({"X": rng.normal(size=len(index)).cumsum()}, index=index)
+        config = {"series": {"X": {"eligible": True, "d": self.D, "l": l_star}}}
+        result = apply_arm2(levels, levels.diff(1), config)["X"]
+        self.assertTrue(result.iloc[:l_star].isna().all())
+        self.assertTrue(result.iloc[l_star:].notna().all())

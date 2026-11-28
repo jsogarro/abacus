@@ -7772,14 +7772,21 @@ else:
         raise RuntimeError(
             f"STOP-6B-ARM23: expected exactly one Arm 1 panel under the Arm 1 root(s), found {len(t6b23_arm1_panels)}")
     t6b23_stored = {"arm1": read_panel(t6b23_arm1_panels[0], freeze_digest=t6b23_freeze.freeze_digest)}
-    for t6b23_arm in attribution.COMPARATOR_ARMS:
+    t6b23_available = {}
+    for t6b23_arm in attribution.COMPARATOR_ARMS:  # missing arm (owner no-go) is skipped, not a crash
+        t6b23_panel_dir = t6b23_root / "panels" / attribution.ARM_MODEL_IDS[t6b23_arm]
+        t6b23_available[t6b23_arm] = t6b23_panel_dir.is_dir()
+        if not t6b23_available[t6b23_arm]:
+            print(f"6b.ARM23-COMPARE: skipping {t6b23_arm}, no panel at {t6b23_panel_dir}")
+    t6b23_comparators = attribution.select_comparator_arms(t6b23_available)
+    for t6b23_arm in t6b23_comparators:
         t6b23_stored[t6b23_arm] = read_panel(
             t6b23_root / "panels" / attribution.ARM_MODEL_IDS[t6b23_arm], freeze_digest=t6b23_freeze.freeze_digest)
     t6b23_panels = {
         t6b23_arm: attribution.ArmPanel(
             arm=t6b23_arm, panel=t6b23_stored[t6b23_arm].panel, manifest=t6b23_stored[t6b23_arm].manifest,
             node_ids=tuple(t312_nodes), seeds=SEEDS)
-        for t6b23_arm in ("arm1", *attribution.COMPARATOR_ARMS)
+        for t6b23_arm in ("arm1", *t6b23_comparators)
     }
     t6b23_test_ids = {h: set(t6a_test_ids[h]) for h in HORIZONS}
     t6b23_required_origins = pd.DataFrame(
@@ -7801,7 +7808,7 @@ else:
             for entry in t6b23_document["keys"]
         ]
     t6b23_records = []
-    for t6b23_arm in attribution.COMPARATOR_ARMS:
+    for t6b23_arm in t6b23_comparators:
         t6b23_rows = attribution.compare_arm_pair_panels(
             arm1=t6b23_panels["arm1"], comparator=t6b23_panels[t6b23_arm],
             mase_reference=t6b23_stored["arm1"].mase_reference,
@@ -7823,7 +7830,8 @@ else:
         "freeze_digest": t6b23_freeze.freeze_digest,
         "period": "test",
         "arm1_manifest": t6b23_panels["arm1"].manifest,
-        "comparator_manifests": {arm: t6b23_panels[arm].manifest for arm in attribution.COMPARATOR_ARMS},
+        "comparator_manifests": {arm: t6b23_panels[arm].manifest for arm in t6b23_comparators},
+        "skipped_comparators": [arm for arm in attribution.COMPARATOR_ARMS if arm not in t6b23_comparators],
         "arm2_absent_series": t6b23_absent,
         "keys": t6b23_records,
     }

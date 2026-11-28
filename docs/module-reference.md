@@ -4370,6 +4370,12 @@ refused rather than reported as an empirical attribution.
   panels' identity (one freeze, node order, per-cell configuration, period and
   complete seed lineage) and raises `ValueError` naming the offending arm,
   manifest field or key. It never returns a partial result.
+- `select_comparator_arms(available) -> tuple[str, ...]`: the registered
+  comparator arms whose panel the caller found, in registration order.
+  `available` is a mapping of arm id to a boolean; a missing Arm 2 panel
+  (the owner no-go'd that GPU run) is skipped. An empty selection or an
+  unknown arm is a `ValueError` — the comparison will not invent a result
+  from the arm that remains. This function does no I/O.
 - `comparison_records(rows) -> list[dict[str, object]]`: the JSON-ready
   record per comparison — `case`, `horizon`, `comparator_arm`, both
   `model_id`/`control_id`, both sides' pair-bound adjusted MASE statistics,
@@ -4420,7 +4426,7 @@ refused rather than reported as an empirical attribution.
 
 ### Tests
 
-`tests/shared/test_attribution.py` (51 cases, five classes):
+`tests/shared/test_attribution.py` (55 cases, five classes):
 `AttributionGateTests` pins the h = 6 conjunction — both wins pass, either
 MASE tie or loss fails, an unresolved or non-estimable GW cannot pass, `fail`
 beats `not_established`, h = 1/3 report without a verdict and h = 12 is
@@ -4435,7 +4441,8 @@ or partial manifest, an incomplete seed lineage, a wrong freeze or node
 order, a missing reference row, a non-positive denominator, a graph key
 outside the design and a requested key without a changed fraction.
 `AttributionComparatorTests` pins the Arm 1 vs Arm 2/Arm 3 comparison: the
-Arm 1/4/5 report stays byte-identical, each pair uses its own intersection,
+Arm 1/4/5 report stays byte-identical, a missing comparator panel is skipped
+and an empty selection is refused (`select_comparator_arms`), each pair uses its own intersection,
 the deltas are `comparator − Arm 1` both ways, the GW record is bound to the
 same keys, no record carries a verdict, both cases and all four horizons are
 reported without pooling, the records are JSON-serialisable, and a malformed
