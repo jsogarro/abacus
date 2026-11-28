@@ -1,0 +1,89 @@
+{
+  "edge_cache_coverage": "4ce27a08deee3cb6f9a30f5cced3482931e66ee9674603c4bfd3a8d76c3ca394",
+  "edges_digest": "55aea5311f9b5a44ca0e68a47e083827360a907910c0764d61282efa9872db79",
+  "fixedb_keys": [
+    "101,4",
+    "102,4",
+    "108,4",
+    "114,4",
+    "84,4",
+    "96,4"
+  ],
+  "flags_digest": "b2156d1a1c8b80585b63337a25213ce3fecd4b843e8db1ea8e973b1eef149010",
+  "folds": {
+    "0": {
+      "asof": "2000-01-31",
+      "d": "8867d3b26ffe1ccb5d23702db1a2d97e4b07fc7bf4327d5c1091699e5d2fc610",
+      "flags_frame": "57b062ec1f5995f3d671f204c14f7d016abafe9cbe4b7ed41546837280245385",
+      "hist": "8c9b81192e0b654e4899c4a7262f9d1f370c228b076a12bbe4c881c68655c4e0",
+      "horizons": {
+        "1": {
+          "fallback": false,
+          "final_edges": "03a8328a56f746817c26e68dc4a613d7039836b4b1fc9219187c406a8bc6ee0c",
+          "n_edges": 6,
+          "raw_edges": "03a8328a56f746817c26e68dc4a613d7039836b4b1fc9219187c406a8bc6ee0c",
+          "table": "1502205ec2b2965adf6efe2d1d1e7ac3d15bf91365fb0f62577e12b1a73945ff"
+        },
+        "3": {
+          "fallback": false,
+          "final_edges": "d35a7102c7f28d945a2b1fbdc680ef3bb2489ee3b565e176154dd01ff1970293",
+          "n_edges": 7,
+          "raw_edges": "d35a7102c7f28d945a2b1fbdc680ef3bb2489ee3b565e176154dd01ff1970293",
+          "table": "32daf3e44833116df090dac84b9745eed58efcdcdc41e46987fc831383acef43"
+        }
+      },
+      "rep": "81a9806cb25e8d24bac7bf157dfa975a9adcf736322527d89fab5186b4a03aee",
+      "z": "0273e8d28fe43fc3fb12e2d65262859aa37ac3534c3faf3f69f62139f427ec2c"
+    },
+    "103": {
+      "asof": "2025-10-31",
+      "d": "ce5ae64efcb8ddcadb17f8c1a2b2200c5d2ef2a67aaf6b21a8625a5e548b08ef",
+      "flags_frame": "b1156747d570f9e2c03b32c521123d4daeadde77d150002762d7069d508f595f",
+      "hist": "f09e64fdf014b3ca64fa40d4ff193f17b0ea425d898de880d035904ebd29ab7b",
+      "horizons": {
+        "1": {
+          "fallback": true,
+          "final_edges": "b53c0a2e7551f53c0acd53ec74877147345f362cd63bc5b57d977d78f785a3aa",
+          "n_edges": 14,
+          "raw_edges": "925e46ed157a182ff2c01c63f64f004146f4be137799b4b4c3953195479fe85d",
+          "table": "c87bb255f4ae6ff620429204a9c31c125c893f5cce2cfbeb7e4dce7779c98bb4"
+        },
+        "3": {
+          "fallback": false,
+          "final_edges": "1d647f732769dcdf075550d34a20bac4f7bdb5beda9d388299499706de5ff725",
+          "n_edges": 13,
+          "raw_edges": "1d647f732769dcdf075550d34a20bac4f7bdb5beda9d388299499706de5ff725",
+          "table": "652b0d83e6d7b774c129d5f873bf782f039049d9435a7f0cee1075abb88c7c99"
+        }
+      },
+      "rep": "da1cfa16a358f508310dbeaee6b12a0b0b622e58e69073a19778e829aec9a7b5",
+      "z": "075043e88aa6e6bb5dd13044da314f650a594a35e339edac7e085590d961f335"
+    },
+    "40": {
+      "asof": "2010-01-31",
+      "d": "cab3a89cfe0fc4dddba5bec58f3c04671cabc163283454d61946685bab8e7d15",
+      "flags_frame": "e814ea25c6a9ac98fef9c026d571a91cdcd331bd8d14fcebcb143e0a4aaf2989",
+      "hist": "f1038dfe6a9bda9eabff97948df6b75e0ced81a11eb0dfb54b149281914df932",
+      "horizons": {
+        "1": {
+          "fallback": false,
+          "final_edges": "a765ffac9bd457908139cc910746d04176a20c9854e0dc94ef10fb1dcd9619f2",
+          "n_edges": 18,
+          "raw_edges": "a765ffac9bd457908139cc910746d04176a20c9854e0dc94ef10fb1dcd9619f2",
+          "table": "9406b8617c7d5910c3f802b16e5b5268e3f1aac1273eb2c777410dcbcd6b022b"
+        },
+        "3": {
+          "fallback": false,
+          "final_edges": "d0643b33b954d177540d786c96ff8dad52c0a45cf15e9b00415175a770d51517",
+          "n_edges": 3,
+          "raw_edges": "d0643b33b954d177540d786c96ff8dad52c0a45cf15e9b00415175a770d51517",
+          "table": "03967cdab93d8113b57dbddede553d2973edcebaaa7a656e9e85c534024a8caa"
+        }
+      },
+      "rep": "129626f4181491a7941feb0a8c76e8d230f7d29c17d4776912775a67eabb8e54",
+      "z": "42f7ca438e0db337276888ad65545131f0033479697b373c1e27f4147f2ed050"
+    }
+  },
+  "frozen_config_sha256": "3bfeabbeb23d637527c2b30300892ad25a0426ada9382f93d64e2176097f76bf",
+  "tables_digest": "4a9677020c4fe588c9c4e88f1101c8f2e7820fea380df8532e5e6d7b6bcd20a3"
+}

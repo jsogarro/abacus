@@ -119,6 +119,9 @@
 !/tests/shared/**/*.py
 !/tests/shared/test_model_ar_skip.py
 !/tests/shared/test_timing.py
+# Recorded digests the Phase 3 modules must reproduce.
+!/tests/shared/fixtures/
+!/tests/shared/fixtures/phase3_golden.json
 !/tests/gpu/
 !/tests/gpu/*.py
 !/tests/heavy/
