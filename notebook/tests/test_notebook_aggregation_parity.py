@@ -1,22 +1,18 @@
-# Draft CI parity test for Task 1.3.0.
-# SOURCE_OVERRIDE stays None in CI. Locally it points at the task .py file
-# until the owner pastes the defs cell into the notebook.
-# At PR time, copy this file to notebook/tests/test_notebook_aggregation_parity.py
-# and add !/notebook/tests/test_notebook_aggregation_parity.py after line 98 of .gitignore.
+# Parity test for Task 1.3.0: the as-of aggregation definitions in abacus_core.asof_history
+# against align_monthly and the frozen frequency rules.
 from __future__ import annotations
 
 import json
-import re
 import unittest
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
+from abacus_core import asof_history
 from abacus_core.alignment import AlignmentPolicy, align_monthly
 
-SOURCE_OVERRIDE = None
-MARKER = "# 1.3.0-defs monthly aggregation"
+ASOF_HISTORY = Path(asof_history.__file__)
 REAL_SERIES = ["CPIAUCNS", "DCOILWTICO", "GASREGW", "DHHNGSP", "ICNSA", "NFCI"]
 
 
@@ -29,28 +25,13 @@ def project_root() -> Path:
 
 
 def defs_sources() -> list[str]:
-    if SOURCE_OVERRIDE is not None:
-        text = Path(SOURCE_OVERRIDE).read_text(encoding="utf-8")
-        parts = re.split(r"(?m)^# %%.*\n", text)
-        return [part.lstrip("\n") for part in parts if part.lstrip("\n").startswith(MARKER)]
-    notebook = json.loads((project_root() / "notebook" / "Abacus_Unified_STGNN_FINAL.ipynb").read_text(encoding="utf-8"))
-    found = []
-    for cell in notebook["cells"]:
-        if cell.get("cell_type") != "code":
-            continue
-        source = cell["source"]
-        text = "".join(source) if isinstance(source, list) else str(source)
-        if text.startswith(MARKER):
-            found.append(text)
-    return found
+    return [ASOF_HISTORY.read_text(encoding="utf-8")]
 
 
 def load_defs() -> dict:
-    found = defs_sources()
-    if len(found) != 1:
-        raise AssertionError(f"expected one defs cell starting with the marker, found {len(found)}")
-    namespace = {"pd": pd, "np": np}
-    exec(compile(found[0], "1.3.0-defs", "exec"), namespace)
+    (source,) = defs_sources()
+    namespace: dict = {}
+    exec(compile(source, str(ASOF_HISTORY), "exec"), namespace)
     return namespace
 
 
@@ -208,8 +189,9 @@ def month_end_origins(first_dates, count=24) -> list[pd.Timestamp]:
 
 
 class NotebookAggregationParityTests(unittest.TestCase):
-    def test_marker_matches_one_cell(self) -> None:
-        self.assertEqual(len(defs_sources()), 1)
+    def test_the_definitions_live_in_one_module(self) -> None:
+        (source,) = defs_sources()
+        self.assertEqual(source.count("\ndef monthly_history_asof("), 1)
 
     def test_synthetic_layer_matches_align_monthly(self) -> None:
         namespace = load_defs()
