@@ -216,7 +216,7 @@ class FamilySegmentTests(unittest.TestCase):
         namespace = {
             "PHASE3_BUILD": build, "np": np, "pd": pd, "HORIZONS": HORIZONS, "FOLD_ASOF": FOLD_ASOF,
             "MIN_DF_RESID": 30, "primary_reference": arm1_graph.primary_reference,
-            "FIXEDB_REF": {(3, 3): 1}, "FIXEDB_PINNED_QUANTILES": {(3, 3): 1}, "GRAPH_WORKERS": 1,
+            "FIXEDB_REF": {(3, 3): 1, (104, 5): 2}, "FIXEDB_PINNED_QUANTILES": {(3, 3): 1}, "GRAPH_WORKERS": 1,
             "t312_clock": 0.0, "t312_cpi_compared": dict.fromkeys(keys, 0),
             "fixedb_reference": refuse("fixedb_reference"), "assert_fixedb_pins": lambda refs: None,
             "graph_wall": lambda stage, clock: clock,
@@ -235,7 +235,7 @@ class FamilySegmentTests(unittest.TestCase):
         printed = run(segment("t312-exec", "# t312-real-families"), namespace)
         self.assertIs(namespace["GRANGER_RESULTS"][(0, 1)], tables[(0, 1)])
         self.assertEqual(len(namespace["GRANGER_RESULTS"]), 416)
-        self.assertEqual(set(namespace["FIXEDB_REF"]), set(refs))
+        self.assertEqual(set(namespace["FIXEDB_REF"]), set(refs) | {(104, 5)})   # the demo's key stays, as inline
         self.assertIn("t312_real_ok", printed)
 
     def test_loaded_with_only_the_reference_keys_stored_they_are_regenerated(self):
@@ -245,7 +245,7 @@ class FamilySegmentTests(unittest.TestCase):
         namespace = self.namespace(build, parallel_map=refuse("parallel_map"), build_fixedb_refs=refuse("b"))
         run(segment("t312-exec", "# t312-real-families"), namespace)
         build.regenerate_fixedb.assert_called_once_with(1)
-        self.assertEqual(set(namespace["FIXEDB_REF"]), set(regenerated))
+        self.assertEqual(set(namespace["FIXEDB_REF"]), set(regenerated) | {(104, 5)})
 
     def test_unset_the_families_and_references_are_computed(self):
         built = mock.Mock(return_value={(3, 3): 1, (1, 1): np.zeros(1)})

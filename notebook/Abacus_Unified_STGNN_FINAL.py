@@ -1737,7 +1737,7 @@ if PHASE3_BUILD is None:
     )
     t312_clock = graph_wall("families", t312_clock)
 else:
-    FIXEDB_REF = PHASE3_BUILD.fixedb or PHASE3_BUILD.regenerate_fixedb(GRAPH_WORKERS)
+    FIXEDB_REF = {**FIXEDB_REF, **(PHASE3_BUILD.fixedb or PHASE3_BUILD.regenerate_fixedb(GRAPH_WORKERS))}
     assert_fixedb_pins(FIXEDB_REF)
     GRANGER_RESULTS = PHASE3_BUILD.tables
 
