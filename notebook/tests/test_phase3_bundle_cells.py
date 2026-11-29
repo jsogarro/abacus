@@ -121,6 +121,30 @@ class StaticTests(unittest.TestCase):
                  if isinstance(n, ast.IfExp) and "t311_bundle" in ast.unparse(n.test)]
         self.assertEqual(tests, ["t311_bundle is not None"])
 
+    def test_fold_audit_and_loaded_helpers_are_imported_from_phase3_build_not_defined_in_notebook(self):
+        forbidden = {"t312_fold_audit", "t312_fold_loaded", "audit_phase3_fold", "load_phase3_fold"}
+        imported = set()
+        for cell_id, source in all_code().items():
+            tree = ast.parse(source)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+                    with self.subTest(cell=cell_id, name=node.name):
+                        self.assertNotIn(node.name, forbidden)
+                if isinstance(node, ast.ImportFrom) and node.module == "abacus_core.phase3_build":
+                    names = [alias.name for alias in node.names]
+                    self.assertNotIn("*", names)
+                    imported.update(names)
+        self.assertTrue({"audit_phase3_fold", "load_phase3_fold"} <= imported, imported)
+        defs_calls = {
+            getattr(n.func, "attr", getattr(n.func, "id", None))
+            for n in ast.walk(ast.parse(cell_source("t312-defs"))) if isinstance(n, ast.Call)
+        }
+        self.assertIn("audit_phase3_fold", defs_calls)
+        asof_names = {
+            n.id for n in ast.walk(ast.parse(segment("t312-exec", "# t312-asof"))) if isinstance(n, ast.Name)
+        }
+        self.assertIn("load_phase3_fold", asof_names)
+
 
 def frozen_nodes():
     frozen = asof_history.load_frozen_config(ROOT / "config/frozen_series_config_v1.json")
@@ -278,17 +302,25 @@ class AsofSegmentTests(unittest.TestCase):
             d={i: f"d{i}" for i in range(104)}, proxy={i: ("X",) for i in range(104)}, asof=dict(enumerate(FOLD_ASOF)),
         )
         audits = []
+        target_frames = {h: f"targets{h}" for h in HORIZONS}
         namespace = {
             "PHASE3_BUILD": build, "HORIZONS": HORIZONS, "FOLD_ASOF": FOLD_ASOF, "GRAPH_WORKERS": 1,
             "t312_clock": 0.0, "graph_wall": lambda stage, clock: clock, "parallel_map": identity_map,
             "t312_folds": {h: [SimpleNamespace(test_start=a) for a in FOLD_ASOF] for h in HORIZONS},
+            "cpi_pi_target_frames": target_frames,
             "t312_fold_inputs": refuse("t312_fold_inputs"),
             **FIRST_DISCLOSED,
         }
+
+        def record_audit(fold_id, hist, d, *, target_frames, first_disclosed_level):
+            audits.append((fold_id, hist, d, target_frames, first_disclosed_level))
+            return [f"line{fold_id}"], {1: fold_id}
+
         run(re.sub(r"^# t312-real-families.*", "", cell_source("t312-defs"), flags=re.S), namespace)
-        namespace["t312_fold_audit"] = lambda fold_id, hist, d: (audits.append((fold_id, hist, d)) or [f"line{fold_id}"], {1: fold_id})
-        printed = run(segment("t312-exec", "# t312-asof"), namespace)
-        self.assertEqual(audits[5], (5, "hist5", "d5"))
+        with mock.patch("abacus_core.phase3_build.audit_phase3_fold", side_effect=record_audit):
+            printed = run(segment("t312-exec", "# t312-asof"), namespace)
+        self.assertEqual(audits[5][:4], (5, "hist5", "d5", target_frames))
+        self.assertIs(audits[5][4], namespace["t312_fd_level"])
         self.assertEqual(namespace["t312_z_by_fold"][7], "z7")
         self.assertEqual(namespace["t312_d_by_fold"][7], "d7")
         self.assertEqual(namespace["t312_proxy_by_fold"][7], {"X"})
@@ -300,10 +332,11 @@ class AsofSegmentTests(unittest.TestCase):
         namespace = {
             "PHASE3_BUILD": None, "HORIZONS": HORIZONS, "FOLD_ASOF": FOLD_ASOF[:2], "GRAPH_WORKERS": 1,
             "t312_clock": 0.0, "graph_wall": lambda stage, clock: clock, "parallel_map": identity_map,
-            "t312_fold_inputs": lambda fold_id: item, "t312_fold_loaded": refuse("t312_fold_loaded"),
+            "t312_fold_inputs": lambda fold_id: item, "load_phase3_fold": refuse("load_phase3_fold"),
             **FIRST_DISCLOSED,
         }
-        run(segment("t312-exec", "# t312-asof"), namespace)
+        with mock.patch("abacus_core.phase3_build.load_phase3_fold", refuse("load_phase3_fold")):
+            run(segment("t312-exec", "# t312-asof"), namespace)
         self.assertEqual(namespace["t312_proxy_by_fold"][1], {"P"})
 
 

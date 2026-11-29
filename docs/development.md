@@ -600,6 +600,141 @@ Outside Docker, run it through `uv run --no-sync python -m abacus_core.tuning`
 so it uses the project environment. The commands are read-only; nothing here
 authorises a real validation run.
 
+## Phase 3 bundle and recorded benchmarks
+
+The notebook computes Phase 3 (as-of histories, Arm 1 transforms, Granger
+HAC-Wald tables, BH edge sets, and the D-033 edge cache) and fits all six
+benchmarks inline by default, writing nothing. Two explicit switches let a
+notebook run read verified pre-built or recorded artifacts instead; both fail
+loudly on any missing, stale, or altered input and never fall back to
+computing or fitting.
+
+### Building and checking a Phase 3 bundle
+
+`python -m abacus_core.phase3_build` builds or verifies an untracked Phase 3
+store from the five frozen inputs (`data/derived-v5/master_events.csv`,
+`data/derived-v5/master_features_source-preview-v5-monthly-native-level-v1.csv`,
+`config/frozen_series_config_v1.json`, `config/alfred_series.json`, and
+`config/series_config_metadata_v1.json`). Run it inside the pinned Docker
+image with a writable output path outside tracked directories:
+
+```bash
+docker run --rm --mount "type=bind,source=$PWD,target=/work" -w /work abacus \
+    python -m abacus_core.phase3_build build --project-root /work \
+    --out /work/.phase3-bundle [--workers N] [--code-commit SHA]
+
+docker run --rm --mount "type=bind,source=$PWD,target=/work,readonly" -w /work abacus \
+    python -m abacus_core.phase3_build check --project-root /work \
+    --out /work/.phase3-bundle [--workers N]
+```
+
+- `build` computes the 104-fold, 4-horizon build under `threadpool_limits(1)`,
+  stages `.npy` arrays, canonical JSON edge sets, `layout.json`, and
+  `manifest.json` beside `--out`, and publishes atomically via `os.replace`.
+  It refuses an existing `--out` directory or symlink. `--workers` defaults to
+  `graph_workers()` (`ABACUS_GRAPH_WORKERS`, or usable CPUs minus one capped
+  by available memory). Fixed-b reference arrays are stored under `fixedb/`
+  only when all `fixedb_keys` are present in `build.fixedb` and their total
+  size is at most 256 MB (`FIXEDB_STORE_LIMIT_BYTES`); otherwise only their
+  keys and `fixedb_digest` are stored (`"mode": "regenerate"`, which is also
+  preserved if a loaded regenerate-mode build is re-written) and
+  `Phase3Build.regenerate_fixedb` rebuilds and verifies them on demand.
+- `check` validates the stored bundle's files and content digests, rebuilds
+  the store's specification into a temporary directory, and compares every
+  file digest plus `content_digest`, `tables_digest`, `edges_digest`, and
+  `fixedb_digest` against the rebuild, exiting `0` with a JSON summary on
+  match or `1` with the error on mismatch.
+
+To read the bundle during a notebook run, pass `ABACUS_PHASE3_BUNDLE` pointing
+at the store directory (inside the container):
+
+```bash
+docker run --rm -e ABACUS_PHASE3_BUNDLE=/work/.phase3-bundle \
+    --mount "type=bind,source=$PWD,target=/work,readonly" -w /work abacus \
+    python notebook/Abacus_Unified_STGNN_FINAL.py
+```
+
+When `ABACUS_PHASE3_BUNDLE` is set, the notebook calls
+`abacus_core.phase3_build.load_phase3`, which verifies every file SHA-256,
+`content_digest`, `code_digest` over `src/abacus_core`, all five frozen input
+digests, and recomputed `tables_digest`, `edges_digest`, and (when stored)
+`fixedb_digest`. Per fold, instead of recomputing as-of histories, the notebook
+binds `abacus_core.phase3_build.load_phase3_fold` (via `functools.partial`),
+which verifies cross-horizon and bundle `asof` alignment and runs
+`abacus_core.phase3_build.audit_phase3_fold` — the same shared CPI
+level-formula and first-disclosed target audit that the inline
+`t312_fold_inputs` path imports and calls (neither helper is defined in the
+notebook). The notebook then re-derives and checks the raw and final edge sets
+via `raw_edges()` and `final_edges()` and runs the remaining checks on the
+loaded data. Any store verification mismatch raises `Phase3BundleError`, and
+any fold `asof` or CPI audit mismatch raises `AssertionError`.
+
+### Reusing recorded benchmark panels
+
+To read recorded SARIMA, full-pool XGBoost, and gasoline-oil bridge forecasts
+instead of refitting them, set `ABACUS_BENCH_ROOT` to a recorded run root
+containing `benchmarks/freeze.json` and `panels/benchmarks-<period>/` (for
+example, the committed root `/work/verification/6a-arm1-oos/root`):
+
+```bash
+docker run --rm -e ABACUS_BENCH_ROOT=/work/verification/6a-arm1-oos/root \
+    --mount "type=bind,source=$PWD,target=/work,readonly" -w /work abacus \
+    python notebook/Abacus_Unified_STGNN_FINAL.py
+```
+
+When `ABACUS_BENCH_ROOT` is set:
+
+- The notebook reads the benchmark freeze digest from
+  `benchmarks/freeze.json` and calls
+  `abacus_core.recorded_benchmarks.load_recorded_benchmarks` for
+  `("validation",)` (or `("validation", "test")` when running the test period
+  with `ABACUS_6A_FULL=1`, `ABACUS_6A_PERIOD=test` (default), and a verified
+  tuning freeze via `ABACUS_6A_FREEZE` and `ABACUS_6A_EXPECT`). In test-period
+  replay it passes `tuning_freeze=T6A_FREEZE_RECORD` (refusing to proceed if
+  absent), verifying `benchmarks/freeze.json` against both `freeze_digest` and
+  the tuning freeze's benchmark selections
+  (`check_benchmark_freeze_matches_tuning`) before reading any panel, and after
+  reading the `"test"` panel re-checks it with `panel=stored.panel` so every
+  scored tuned benchmark/horizon row (`bridge`/`bridge_regression`,
+  `sarima`/`sarima_univariate`, `xgboost`/`xgboost_full_pool`) has
+  `status == "selected"` in the verified freeze (unscored test rows and
+  validation panels are allowed).
+- When `6b.2.1` inference runs (`ABACUS_6B_INFERENCE=1`, reading
+  `panels/benchmarks-<period>/` from `ABACUS_BENCH_ROOT` when set or
+  `ABACUS_6A_ROOT` otherwise), test-period runs perform the same
+  `check_benchmark_freeze_matches_tuning` check before reading panels and again
+  with `panel=t6b21_benchmark.panel` after `read_panel`. Before calling
+  `inference.compare_panels` (for both validation and test periods), `6b.2.1`
+  normalizes persisted harness `model_id` values on a copy of the benchmark
+  panel (`matched_rw` -> `matched_random_walk`, `bridge_regression` ->
+  `bridge`, `sarima_univariate` -> `sarima`, `xgboost_full_pool` -> `xgboost`;
+  `atkeson_ohanian` and `seasonal_naive` are already canonical), leaving the
+  verified `StoredPanel` unmutated and raising `ValueError` (`STOP-6B21-INPUT`)
+  if the panel carries unexpected `model_id` values or mixes a persisted alias
+  with its canonical catalogue ID.
+- Each panel is verified once through `abacus_core.model.artefacts.read_panel`
+  (checking `panel.csv`, `mase_reference.csv`, and manifest digests against its
+  period and freeze digest) and retains its verified `mase_reference` table on
+  `RecordedBenchmarks.mase_references`. Before `6a.2.4` scores each period,
+  `RecordedBenchmarks.check_mase_denominators` verifies that all active
+  `(fold_id, h)` local `mase_denominators` are finite, positive, and match the
+  recorded `mase_reference.csv` scales within `1e-12` (`rtol=0.0`). Any absent,
+  altered, or mismatched freeze, panel, or scale raises
+  `RecordedBenchmarkError`.
+- `bridge_regression`, `sarima_univariate`, and `xgboost_full_pool` rows are
+  read from the verified panel rather than refitted, honoring the recorded
+  `scored` mask across all six models and skipping `5-summary` and
+  `6a.2.4-persist` so no benchmark files are written into the fresh run root.
+- The three cheap benchmarks (`matched_rw`, `atkeson_ohanian`, and
+  `seasonal_naive`) are still computed inline and checked against the recorded
+  panel via `check_against_inline` within `1e-12` (`rtol=0.0`,
+  `equal_nan=True`).
+
+Both switches can be set together on a direct Docker or JupyterLab run. The
+Vast runners (`scripts/vast/serve_notebook.py` and `scripts/vast/watch_run.py`)
+forward only `ABACUS_6A_*` variables (plus `ABACUS_CODE_COMMIT`), so they do
+not pass `ABACUS_PHASE3_BUNDLE` or `ABACUS_BENCH_ROOT` into the container.
+
 ## CI workflows
 
 Both workflows under `.github/workflows/` trigger on `pull_request` against
@@ -607,8 +742,10 @@ Both workflows under `.github/workflows/` trigger on `pull_request` against
 read` only. `main`'s branch protection rule requires their specific check
 names, so neither job may be renamed casually.
 
-**`shared-tests.yml`** (`abacus-shared-tests`, `ubuntu-24.04`, 45-minute
-timeout) builds the same `abacus` Docker image developers use locally (via
+**`shared-tests.yml`** (`abacus-shared-tests`, `ubuntu-24.04`, 10-minute
+`scope` timeout, 360-minute `core` and per-file `heavy` timeouts, 5-minute
+`shared-tests` and `nightly-alert` timeouts) first runs `tests/tooling_git` on
+the host, builds the same `abacus` Docker image developers use locally (via
 `docker/build-push-action@v6` with GitHub Actions layer caching), records the
 resolved environment (`python --version`, `pip freeze`, `pip check`,
 uploaded as an artifact), then runs `python scripts/run_required_suite.py
@@ -627,26 +764,35 @@ parity but does not replay the data, because the inventory verdict cannot
 differ from the one already required on `main`. The shared-tests job
 likewise skips its expensive steps when every changed path is one it never
 reads (`ci/`, `verification/`, the CSV workflow, the PR
-template, `.gitignore`); the list lives in `gate-scope.sh` as
-`SHARED_UNREAD`, and a new test that reads one of those paths must remove
-it from that list.
+template, `.gitignore` — listed in `gate-scope.sh` as `SHARED_UNREAD`),
+except for `RECORDED_BENCHMARK_INPUTS`
+(`verification/6a-arm1-oos/root/benchmarks/freeze.json` and
+`verification/6a-arm1-oos/root/panels/benchmarks-{validation,test}/{panel.csv,panel_manifest.json,mase_reference.csv}`),
+which is carved out of `SHARED_UNREAD` and included in `HEAVY_INPUTS` so a PR
+touching the committed recorded benchmark files cannot skip shared or heavy
+checks. Any other new test reading a `SHARED_UNREAD` path must remove it from
+that list.
 
-The shared-tests job has two tiers. The fast tier (`tests/shared`,
-`notebook/tests`, `tests/tooling`) runs on every non-draft pull request and
-takes a few minutes. The heavy tier (`tests/heavy`) executes the whole
-notebook once, end to end, and runs the 1,000-seed Granger sweeps; it takes
-over two hours on CI. It runs nightly on `main` and on a manual dispatch,
-but not on a push to `main`. A pull request runs it only
+The shared-tests job has two tiers. The fast tier (`tests/tooling_git`,
+`tests/shared`, `notebook/tests`, `tests/tooling`) runs on every non-draft pull
+request and takes a few minutes. The heavy tier (`tests/heavy`) executes the
+notebook's Python export end to end (`test_notebook_full_run.py`), runs
+inference calibration (`test_inference_calibration.py`), and runs the
+1,000-seed Granger sweeps plus full 104-fold Phase 3 build/store/serial-check
+parity (`test_phase3_granger_sweeps.py`); it runs nightly on `main` and on a
+manual dispatch, but not on a push to `main`. A pull request runs it only
 when it carries the `run-heavy` label and changes one of its inputs
-(`HEAVY_INPUTS` in `gate-scope.sh`: the notebook, `src/abacus_core/`,
-`data/`, `config/`, `resources/`, the harness helpers, the image and the
-shared workflow); adding the label re-runs the job. A nightly run that fails,
-is cancelled or times out opens an issue, or comments on the open one. While
-that issue is open, `abacus-shared-tests` fails on every pull request
-(`nightly-block.sh`), so nothing merges to `main`; the pull request that fixes
-the nightly run carries the `fixes-nightly` label, and closing the issue lifts
-the block (re-run a blocked pull request's checks afterwards). A pull request
-whose checks passed before the nightly run failed is not re-checked.
+(`HEAVY_INPUTS` in `gate-scope.sh`: the notebook,
+`notebook/tests/test_starter_notebook.py`, `src/abacus_core/`, `data/`,
+`config/`, `resources/`, `RECORDED_BENCHMARK_INPUTS`, the harness helpers, the
+image, and the shared workflow); adding the label re-runs the job. A nightly
+run that fails, is cancelled or times out opens an issue, or comments on the
+open one. While that issue is open, `abacus-shared-tests` fails on every pull
+request (`nightly-block.sh`), so nothing merges to `main`; the pull request
+that fixes the nightly run carries the `fixes-nightly` label, and closing the
+issue lifts the block (re-run a blocked pull request's checks afterwards). A
+pull request whose checks passed before the nightly run failed is not
+re-checked.
 
 `shared-tests.yml` is five jobs. `scope` runs `nightly-block.sh` and
 `gate-scope.sh` once and publishes `run` and `heavy`. `core` runs the fast tier.
@@ -680,12 +826,23 @@ tooling-only pull request doesn't need it.
 
 A test belongs in `tests/heavy` when it takes minutes and
 what it proves cannot change unless one of those inputs does. Run it locally
-with `python scripts/run_required_suite.py tests/heavy` inside the image. This covers most
-of `verify-local.sh`'s steps 1–2, though it omits step 2's `python -m
-abacus_core.materialize --project-root /work --check` and the
-`IPython`/`ipykernel`/`jupyterlab` import probe, and it runs none of steps
-3–5: there is currently no CI workflow that executes the notebook or its
-Python export; only `verify-local.sh` does.
+with `python scripts/run_required_suite.py tests/heavy` inside the image. Overall,
+`shared-tests.yml` covers most of `verify-local.sh`'s steps 1–2, though it omits
+step 2's `python -m abacus_core.materialize --project-root /work --check` and the
+`IPython`/`ipykernel`/`jupyterlab` import probe, and leaves step 5 to
+`csv-quality.yml`. For steps 3–4, `tests/heavy/test_notebook_full_run.py`
+defaults to recorded validation benchmark replay
+(`verification/6a-arm1-oos/root`) with independent SHA-256 provenance pins and
+a lazy no-benchmark-fit import guard; CI's heavy `test_notebook_full_run.py`
+leg sets `ABACUS_BENCH_ROOT=/work/verification/6a-arm1-oos/root` and builds a
+temporary Phase 3 bundle at `ABACUS_PHASE3_BUNDLE=/tmp/abacus-phase3-store`
+(`--workers 2`) before executing the Python export
+(`notebook/Abacus_Unified_STGNN_FINAL.py`). By contrast, `verify-local.sh`
+runs fresh benchmark fitting on the Python export (step 3; also available via
+the explicit opt-in `python tests/heavy/test_notebook_full_run.py
+--fresh-benchmarks`, which clears both replay switches and disables the fit
+guard) and is the only path that executes the full `.ipynb` notebook via
+`nbconvert --execute` (step 4).
 
 **`csv-quality.yml`** (`abacus-csv-quality`, `ubuntu-24.04`, 65-minute
 timeout) deliberately does not use the project Docker image: its own
@@ -758,9 +915,12 @@ image `abacus-v5-contract-check`; substitute that name.
 Open the tokenized localhost URL printed in the terminal, open
 `notebook/Abacus_Unified_STGNN_FINAL.ipynb`, and use "Restart Kernel and Run
 All Cells." Edits save through the `/work` mount; no `ABACUS_*` environment
-variables are required; the optional `ABACUS_GRAPH_WORKERS` (a positive integer) sets how many
-forked workers build the Arm 1 graphs in Tasks 3.1.2 and 3.4.1; unset, it is the
-usable CPUs minus one, capped by available memory. It changes no number (D-082). See `README.md`'s "Running the project" section for
+variables are required. Optional switches include `ABACUS_GRAPH_WORKERS` (a
+positive integer setting how many forked workers build the Arm 1 graphs in
+Tasks 3.1.2 and 3.4.1; unset, it is the usable CPUs minus one, capped by
+available memory, and changes no number, D-082), `ABACUS_PHASE3_BUNDLE`, and
+`ABACUS_BENCH_ROOT` (see [Phase 3 bundle and recorded benchmarks](#phase-3-bundle-and-recorded-benchmarks)).
+See `README.md`'s "Running the project" section for
 the full walkthrough, including how to regenerate the notebook's Python
 export after an edit.
 

@@ -1349,59 +1349,6 @@ def t312_cpi_formula(levels, origin, h):
     return (1200.0 / h) * (np.log(end) - np.log(start))
 
 
-def t312_fold_audit(fold_id, hist, d):
-    asof_level = hist["CPIAUCNS"].astype(float)
-    lines = []
-    compared_by_h = {}
-    for h in HORIZONS:
-        cpi = horizon_dependent(d["CPIAUCNS"], h, 1200.0)
-        for origin, dep in cpi.dropna().items():
-            formula = t312_cpi_formula(asof_level, origin, h)
-            if not np.isfinite(formula) or abs(formula - float(dep)) > 1e-9:
-                raise AssertionError(
-                    f"STOP-312-CPI as-of formula fold {fold_id} h {h} origin {origin} "
-                    f"dependent {float(dep)} formula {formula}"
-                )
-        frame = cpi_pi_target_frames[h]
-        target = pd.Series(
-            frame["target_value"].to_numpy(dtype=float),
-            index=pd.PeriodIndex(pd.to_datetime(frame["origin"]), freq="M"),
-        )
-        both = pd.concat([cpi.rename("dep"), target.rename("target")], axis=1).dropna()
-        compared = exact = explained = unexplained = 0
-        for origin, pair in both.iterrows():
-            compared += 1
-            observed = float(pair["dep"]) - float(pair["target"])
-            window = pd.period_range(origin, origin + h, freq="M")
-            identical = True
-            for month in window:
-                a = t312_cpi_point(asof_level, month)
-                b = t312_cpi_point(t312_fd_level, month)
-                if not (np.isfinite(a) and np.isfinite(b) and abs(a - b) <= 1e-9):
-                    identical = False
-                    break
-            if abs(observed) <= 1e-9:
-                exact += 1
-            elif identical:
-                unexplained += 1
-            else:
-                gap = t312_cpi_formula(asof_level, origin, h) - t312_cpi_formula(t312_fd_level, origin, h)
-                if np.isfinite(gap) and abs(gap - observed) <= 1e-9:
-                    explained += 1
-                else:
-                    unexplained += 1
-            if unexplained:
-                raise AssertionError(
-                    f"STOP-312-CPI unexplained fold {fold_id} h {h} origin {origin} diff {observed}"
-                )
-        compared_by_h[h] = compared
-        lines.append(
-            f"t312_cpi fold {fold_id} h {h} compared {compared} "
-            f"exact_match {exact} explained_revision {explained} unexplained {unexplained}"
-        )
-    return lines, compared_by_h
-
-
 def t312_fold_inputs(fold_id):
     asof = t312_folds[1][fold_id].test_start
     assert all(t312_folds[h][fold_id].test_start == asof for h in HORIZONS)
@@ -1414,17 +1361,16 @@ def t312_fold_inputs(fold_id):
     d = one_month_change(rep)
     proxy_flag = flags.groupby("series")["vintage_proxy"].any()
     proxy = set(proxy_flag.index[proxy_flag.astype(bool)])
-    lines, compared_by_h = t312_fold_audit(fold_id, hist, d)
+    from abacus_core.phase3_build import audit_phase3_fold
+
+    lines, compared_by_h = audit_phase3_fold(
+        fold_id,
+        hist,
+        d,
+        target_frames={h: cpi_pi_target_frames[h] for h in HORIZONS},
+        first_disclosed_level=t312_fd_level,
+    )
     return z, d, proxy, lines, compared_by_h
-
-
-def t312_fold_loaded(fold_id):
-    asof = t312_folds[1][fold_id].test_start
-    assert all(t312_folds[h][fold_id].test_start == asof for h in HORIZONS)
-    assert PHASE3_BUILD.asof[fold_id] == asof
-    d = PHASE3_BUILD.d[fold_id]
-    lines, compared_by_h = t312_fold_audit(fold_id, PHASE3_BUILD.hist[fold_id], d)
-    return PHASE3_BUILD.z[fold_id], d, set(PHASE3_BUILD.proxy[fold_id]), lines, compared_by_h
 
 
 def t312_family(key, ref_cache=None):
@@ -1707,7 +1653,19 @@ t312_fd_cpi = t312_fd_cpi.loc[t312_fd_cpi["series"].eq("CPIAUCNS")].set_index("p
 t312_fd_level = t312_fd_cpi["value"].astype(float)
 t312_fd_level.index = pd.PeriodIndex(t312_fd_level.index, freq="M")
 
-t312_fold_source = t312_fold_inputs if PHASE3_BUILD is None else t312_fold_loaded
+if PHASE3_BUILD is None:
+    t312_fold_source = t312_fold_inputs
+else:
+    from functools import partial
+    from abacus_core.phase3_build import load_phase3_fold
+
+    t312_fold_source = partial(
+        load_phase3_fold,
+        build=PHASE3_BUILD,
+        folds=t312_folds,
+        target_frames={h: cpi_pi_target_frames[h] for h in HORIZONS},
+        first_disclosed_level=t312_fd_level,
+    )
 for t312_fold_id, t312_item in enumerate(parallel_map(t312_fold_source, range(len(FOLD_ASOF)), GRAPH_WORKERS)):
     t312_z_by_fold[t312_fold_id], t312_d_by_fold[t312_fold_id], t312_proxy_by_fold[t312_fold_id] = t312_item[:3]
     for t312_line in t312_item[3]:
@@ -4369,10 +4327,12 @@ if "ABACUS_6A_ROOT" in os.environ:
 from abacus_core.tuning.oos import load_authority
 
 T6A_TEST_PERIOD = False
+T6A_FREEZE_RECORD = None
 if os.environ.get("ABACUS_6A_FULL") == "1" and os.environ.get("ABACUS_6A_PERIOD", "test") == "test":
     if "ABACUS_6A_FREEZE" not in os.environ or "ABACUS_6A_EXPECT" not in os.environ:
         raise RuntimeError("the test period needs a verified freeze: set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT")
-    load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])   # raises unless require_frozen accepts it
+    t6a_authority = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])   # raises unless require_frozen accepts it
+    T6A_FREEZE_RECORD = t6a_authority[0] if isinstance(t6a_authority, tuple) else None
     T6A_TEST_PERIOD = True
 
 
@@ -4381,20 +4341,26 @@ if os.environ.get("ABACUS_6A_FULL") == "1" and os.environ.get("ABACUS_6A_PERIOD"
 
 # t5bench-load: with ABACUS_BENCH_ROOT set, SARIMA, full-pool XGBoost and the gasoline-oil bridge are read from a
 # recorded run's benchmark panels instead of tuned and refit (5.1.3, 5.1.1-run, 5.2.1-run), and 6a.2.4 audits the
-# cheap benchmarks against the same panels. Unset, every benchmark is fit in this run. A root that is absent, altered,
-# or recorded under another freeze raises: nothing falls back to fitting. The panels are needed for the periods this
-# run scores: validation, and test only with T6A_TEST_PERIOD. SARIMA is not written as a derived file; its
-# forecasts are not deterministic across hosts (#241), so a recorded run is the only way to reuse them.
-from abacus_core.model.artefacts import read_benchmark_freeze
-from abacus_core.recorded_benchmarks import load_recorded_benchmarks
-
+# cheap benchmarks and active MASE scales against the same panels. Unset, every benchmark is fit in this run. A root
+# that is absent, altered, or recorded under another freeze raises: nothing falls back to fitting. The panels are
+# needed for the periods this run scores: validation, and test only with T6A_TEST_PERIOD. SARIMA is not written as a
+# derived file; its forecasts are not deterministic across hosts (#241), so a recorded run is the only way to reuse them.
 T5_BENCH_ROOT = os.environ.get("ABACUS_BENCH_ROOT")
 T5_RECORDED = None
 if T5_BENCH_ROOT is not None:
+    from abacus_core.model.artefacts import read_benchmark_freeze
+    from abacus_core.recorded_benchmarks import RecordedBenchmarkError, load_recorded_benchmarks
+
+    t5_root = Path(T5_BENCH_ROOT)
+    t5_tuning_freeze = globals().get("T6A_FREEZE_RECORD") if T6A_TEST_PERIOD else None
+    if T6A_TEST_PERIOD and t5_tuning_freeze is None:
+        raise RecordedBenchmarkError("test-period recorded replay requires a verified tuning freeze (T6A_FREEZE_RECORD)")
     # The benchmarks-test panel names the SHA-256 of the root's benchmarks/freeze.json (model/artefacts.py).
     T5_RECORDED = load_recorded_benchmarks(
-        Path(T5_BENCH_ROOT), freeze_digest=read_benchmark_freeze(Path(T5_BENCH_ROOT)).digest,
+        t5_root,
+        freeze_digest=read_benchmark_freeze(t5_root).digest,
         periods=("validation", "test") if T6A_TEST_PERIOD else ("validation",),
+        tuning_freeze=t5_tuning_freeze,
     )
     print("5-bench: benchmark panels read from", T5_BENCH_ROOT)
     for t5_period, t5_digests in T5_RECORDED.digests.items():
@@ -6114,17 +6080,48 @@ if T5_RECORDED is None:
         SARIMABenchmark.MODEL_ID: t6a24_forecast_dict_frame(SARIMA_FORECASTS),
         FullPoolXGBoostBenchmark.MODEL_ID: t6a24_forecast_dict_frame(XGBOOST_FORECASTS),
     }
+    t6a24_frames = {**t6a24_cheap_frames, **t6a24_fitted_frames}
 else:
     # The three benchmarks above are recomputed from this tree's folds and targets; rows equal to the recorded
-    # ones are what show the recorded run was scored on them. SARIMA is read, never persisted as a derived file:
-    # its forecasts are not deterministic across hosts (#241).
-    T5_RECORDED.check_against_inline(t6a24_cheap_frames)
+    # ones are what show the recorded run was scored on them. Restrict each inline frame with the same PR-3.14
+    # split and active period(s) the recorded panel holds (validation alone, or validation + test under
+    # T6A_TEST_PERIOD). SARIMA is read, never persisted as a derived file: its forecasts are not deterministic
+    # across hosts (#241).
+    t6a24_audit_scoreable = {t6a24_h: set(t312_trim[t6a24_h].origins) for t6a24_h in HORIZONS}
+    t6a24_cheap_recorded = {}
+    for t6a24_model_id, t6a24_frame in t6a24_cheap_frames.items():
+        t6a24_val, t6a24_test = split_validation_test(
+            t6a24_frame, validation_scoreable_origins=t6a24_audit_scoreable,
+        )
+        t6a24_cheap_recorded[t6a24_model_id] = (
+            pd.concat([t6a24_val, t6a24_test], ignore_index=True)
+            if T6A_TEST_PERIOD
+            else t6a24_val.reset_index(drop=True)
+        )
+    T5_RECORDED.check_against_inline(t6a24_cheap_recorded)
     print("6a.2.4: matched_rw, atkeson_ohanian and seasonal_naive equal the recorded panel's rows within 1e-12")
-    t6a24_fitted_frames = {
-        model_id: T5_RECORDED.frame(model_id)
-        for model_id in ("bridge_regression", SARIMABenchmark.MODEL_ID, FullPoolXGBoostBenchmark.MODEL_ID)
-    }
-t6a24_frames = {**t6a24_cheap_frames, **t6a24_fitted_frames}
+    # Honor the recorded scored mask across all six models: the harness scores finite (target, forecast) pairs,
+    # so unscored rows have their forecast masked to NaN (leaving target_value intact for target-consistency
+    # checks) and any non-boolean mask or non-finite scored row is rejected as unrepresentable.
+    from abacus_core.recorded_benchmarks import RecordedBenchmarkError
+    t6a24_frames = {}
+    for t6a24_model_id in (
+        "matched_rw", "atkeson_ohanian", "seasonal_naive",
+        "bridge_regression", SARIMABenchmark.MODEL_ID, FullPoolXGBoostBenchmark.MODEL_ID,
+    ):
+        t6a24_frame = T5_RECORDED.frame(t6a24_model_id).copy()
+        t6a24_scored = T5_RECORDED.scored(t6a24_model_id)
+        if len(t6a24_scored) != len(t6a24_frame) or not pd.api.types.is_bool_dtype(t6a24_scored) or bool(t6a24_scored.isna().any()):
+            raise RecordedBenchmarkError(f"{t6a24_model_id}: recorded scored mask must be boolean with one entry per row")
+        t6a24_mask = t6a24_scored.to_numpy(dtype=bool)
+        t6a24_target = pd.to_numeric(t6a24_frame["target_value"], errors="coerce").to_numpy(dtype=float)
+        t6a24_forecast = pd.to_numeric(t6a24_frame["forecast"], errors="coerce").to_numpy(dtype=float)
+        if bool((t6a24_mask & ~(np.isfinite(t6a24_target) & np.isfinite(t6a24_forecast))).any()):
+            raise RecordedBenchmarkError(f"{t6a24_model_id}: recorded panel marks a non-finite target or forecast as scored")
+        if not bool(t6a24_mask.all()):
+            t6a24_frame["forecast"] = t6a24_forecast
+            t6a24_frame.loc[~t6a24_mask, "forecast"] = np.nan
+        t6a24_frames[t6a24_model_id] = t6a24_frame
 for t6a24_model_id, t6a24_frame in t6a24_frames.items():
     t6a24_summary = summarize(t6a24_frame, model_id=t6a24_model_id)
     print(t6a24_model_id, "rows:", len(t6a24_frame), "scored:", int(t6a24_summary["n_scored"].sum()))
@@ -6169,6 +6166,11 @@ def t6a24_run(t6a24_period_frames, t6a24_label):
     # paired significance test across the whole panel), but ratio_vs_ao is pairwise -- each
     # model's own ratio against Atkeson-Ohanian uses only the origins that model and AO share,
     # never narrowed by some other model's own poor coverage (HTM3 review of PR #221; D-094).
+    t6a24_recorded = globals().get("T5_RECORDED")
+    if t6a24_recorded is not None:
+        t6a24_recorded.check_mase_denominators(
+            t6a24_label, t6a24_period_frames, t6a24_required[t6a24_label], mase_denominators,
+        )
     t6a24_headline = headline_table(
         t6a24_period_frames, mase_denominators=mase_denominators, ao_model_id="atkeson_ohanian",
         required=t6a24_required[t6a24_label], prior_actuals=t6a24_prior_actuals,
@@ -6299,6 +6301,7 @@ if os.environ.get("ABACUS_6A_WRITE_FREEZE_INPUTS") != "1":
     print("6a freeze-inputs: skipped; set ABACUS_6A_WRITE_FREEZE_INPUTS=1 to write the freeze CLI files")
 else:
     t6a_root = Path(os.environ["ABACUS_6A_ROOT"])
+    t6a_benchmark_root = Path(T5_BENCH_ROOT) if T5_BENCH_ROOT is not None else t6a_root
     t6a_inputs = t6a_root / "freeze-inputs"
     t6a_inputs.mkdir(parents=True, exist_ok=True)
     write_freeze_input(
@@ -6320,7 +6323,7 @@ else:
         )
     write_freeze_input(
         t6a_inputs / "benchmark-status.json",
-        list(benchmark_status_from_harness(read_benchmark_freeze(t6a_root).configs)),
+        list(benchmark_status_from_harness(read_benchmark_freeze(t6a_benchmark_root).configs)),
     )
     print("6a freeze-inputs: wrote", t6a_inputs)
 
@@ -6400,10 +6403,12 @@ print(f"6b.2.1 smoke: h=6 gate = {t6b21_gate.status} (synthetic - not an empiric
 # In[ ]:
 
 
-# 6b.2.1-run: the off-by-default real-data path. With ABACUS_6B_INFERENCE=1 it reads the two verified
-# panels under ABACUS_6A_ROOT, requires ABACUS_6B_CASE and ABACUS_6B_ARM by name, and compares the
-# selected model against the six mandatory benchmarks on the notebook's own timing geometry. It fits
-# nothing, writes nothing, turns on no training flag and never falls back to synthetic or smoke.
+# 6b.2.1-run: the off-by-default real-data path. With ABACUS_6B_INFERENCE=1 it reads the verified model
+# panel under ABACUS_6A_ROOT and the verified benchmark panel (and test benchmark freeze) under
+# T5_BENCH_ROOT when recorded benchmarks are active or ABACUS_6A_ROOT otherwise, requires ABACUS_6B_CASE
+# and ABACUS_6B_ARM by name, and compares the selected model against the six mandatory benchmarks on the
+# notebook's own timing geometry. It fits nothing, writes nothing, turns on no training flag and never
+# falls back to synthetic or smoke.
 import os
 from pathlib import Path
 
@@ -6416,6 +6421,8 @@ from abacus_core.tuning.oos import load_authority
 if os.environ.get("ABACUS_6B_INFERENCE") != "1":
     print("6b.2.1: skipped; set ABACUS_6B_INFERENCE=1 (with ABACUS_6A_ROOT, ABACUS_6B_CASE and ABACUS_6B_ARM) to read a verified panel pair")
 else:
+    from abacus_core.recorded_benchmarks import RecordedBenchmarkError, check_benchmark_freeze_matches_tuning
+
     t6b21_missing = [
         t6b21_name
         for t6b21_name in ("ABACUS_6A_ROOT", "ABACUS_6B_CASE", "ABACUS_6B_ARM")
@@ -6427,10 +6434,11 @@ else:
     if t6b21_period not in ("validation", "test"):
         raise RuntimeError(f"STOP-6B21-INPUT: ABACUS_6B_PERIOD must be 'validation' or 'test', not {t6b21_period!r}")
     t6b21_root = Path(os.environ["ABACUS_6A_ROOT"])
+    t6b21_benchmark_root = Path(T5_BENCH_ROOT) if T5_BENCH_ROOT is not None else t6b21_root
     t6b21_case = os.environ["ABACUS_6B_CASE"]
     t6b21_arm = os.environ["ABACUS_6B_ARM"]
     t6b21_model_dir = t6b21_root / "panels" / "stgnn"
-    t6b21_benchmark_dir = t6b21_root / "panels" / f"benchmarks-{t6b21_period}"
+    t6b21_benchmark_dir = t6b21_benchmark_root / "panels" / f"benchmarks-{t6b21_period}"
     for t6b21_dir in (t6b21_model_dir, t6b21_benchmark_dir):
         if not t6b21_dir.is_dir():
             raise RuntimeError(f"STOP-6B21-INPUT: no verified panel at {t6b21_dir}")
@@ -6442,15 +6450,86 @@ else:
             )
         t6b21_freeze, t6b21_freeze_expect = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
         t6b21_model_freeze = t6b21_freeze.freeze_digest
-        t6b21_benchmark_freeze_path = t6b21_root / "benchmarks" / "freeze.json"
+        t6b21_benchmark_freeze_path = t6b21_benchmark_root / "benchmarks" / "freeze.json"
         if not t6b21_benchmark_freeze_path.is_file():
             raise RuntimeError(f"STOP-6B21-INPUT: no benchmark freeze at {t6b21_benchmark_freeze_path}")
-        t6b21_benchmark_freeze = read_benchmark_freeze(t6b21_root).digest
+        t6b21_benchmark_stored_freeze = read_benchmark_freeze(t6b21_benchmark_root)
+        check_benchmark_freeze_matches_tuning(t6b21_benchmark_stored_freeze.configs, t6b21_freeze)
+        t6b21_benchmark_freeze = t6b21_benchmark_stored_freeze.digest
+        t6b21_model = read_panel(t6b21_model_dir, freeze_digest=t6b21_model_freeze)
+        t6b21_benchmark = read_panel(t6b21_benchmark_dir, freeze_digest=t6b21_benchmark_freeze)
     else:
         t6b21_model_freeze, t6b21_benchmark_freeze = None, None
-    t6b21_model = read_panel(t6b21_model_dir, freeze_digest=t6b21_model_freeze)
-    t6b21_benchmark = read_panel(t6b21_benchmark_dir, freeze_digest=t6b21_benchmark_freeze)
+        t6b21_model = read_panel(t6b21_model_dir, freeze_digest=t6b21_model_freeze)
+        try:
+            t6b21_benchmark = read_panel(t6b21_benchmark_dir, freeze_digest=None)
+        except ValueError as t6b21_err:
+            if "ran under freeze" not in str(t6b21_err):
+                raise
+            t6b21_benchmark_freeze_path = t6b21_benchmark_root / "benchmarks" / "freeze.json"
+            if not t6b21_benchmark_freeze_path.is_file():
+                raise RecordedBenchmarkError(
+                    f"{t6b21_benchmark_dir}: freeze_digest mismatch: "
+                    f"no benchmark freeze at {t6b21_benchmark_freeze_path} ({t6b21_err})"
+                ) from t6b21_err
+            t6b21_benchmark_freeze = read_benchmark_freeze(t6b21_benchmark_root).digest
+            try:
+                t6b21_benchmark = read_panel(t6b21_benchmark_dir, freeze_digest=t6b21_benchmark_freeze)
+            except ValueError as t6b21_freeze_err:
+                if "ran under freeze" in str(t6b21_freeze_err):
+                    raise RecordedBenchmarkError(
+                        f"{t6b21_benchmark_dir}: freeze_digest mismatch: {t6b21_freeze_err}"
+                    ) from t6b21_freeze_err
+                raise
+    if t6b21_benchmark.manifest["period"] != t6b21_period:
+        raise RecordedBenchmarkError(
+            f"{t6b21_benchmark_dir}: period is {t6b21_benchmark.manifest['period']!r}, not {t6b21_period!r}"
+        )
+    if t6b21_benchmark.manifest["freeze_digest"] != t6b21_benchmark_freeze and not (
+        t6b21_period == "validation" and t6b21_benchmark.manifest["freeze_digest"] is None
+    ):
+        raise RecordedBenchmarkError(
+            f"{t6b21_benchmark_dir}: freeze_digest is {t6b21_benchmark.manifest['freeze_digest']}, "
+            f"not {t6b21_benchmark_freeze}"
+        )
+    if t6b21_period == "test":
+        check_benchmark_freeze_matches_tuning(
+            t6b21_benchmark_stored_freeze.configs,
+            t6b21_freeze,
+            panel=t6b21_benchmark.panel,
+        )
     t6b21_benchmarks = t6b21_inference.mandatory_benchmarks()
+    t6b21_benchmark_aliases = {
+        "matched_rw": "matched_random_walk",
+        "bridge_regression": "bridge",
+        "sarima_univariate": "sarima",
+        "xgboost_full_pool": "xgboost",
+    }
+    t6b21_benchmark_id_map = {
+        **{t6b21_id: t6b21_id for t6b21_id in t6b21_benchmarks},
+        **t6b21_benchmark_aliases,
+    }
+    t6b21_raw_benchmark_ids = set(t6b21_benchmark.panel["model_id"].tolist())
+    t6b21_extra_benchmark_ids = sorted(
+        t6b21_raw_benchmark_ids - set(t6b21_benchmark_id_map),
+        key=repr,
+    )
+    if t6b21_extra_benchmark_ids:
+        raise ValueError(
+            f"STOP-6B21-INPUT: benchmark panel carries unexpected model_id value(s) {t6b21_extra_benchmark_ids}"
+        )
+    t6b21_alias_collisions = sorted(
+        (t6b21_alias, t6b21_canonical)
+        for t6b21_alias, t6b21_canonical in t6b21_benchmark_aliases.items()
+        if t6b21_alias in t6b21_raw_benchmark_ids and t6b21_canonical in t6b21_raw_benchmark_ids
+    )
+    if t6b21_alias_collisions:
+        raise ValueError(
+            "STOP-6B21-INPUT: benchmark panel collides persisted and catalogue model_id aliases "
+            f"{t6b21_alias_collisions}"
+        )
+    t6b21_benchmark_panel = t6b21_benchmark.panel.copy()
+    t6b21_benchmark_panel["model_id"] = t6b21_benchmark_panel["model_id"].map(t6b21_benchmark_id_map)
     t6b21_reports = {}
     for t6b21_h in HORIZONS:
         if t6b21_period == "test":
@@ -6483,10 +6562,11 @@ else:
             & (t6b21_model.panel["case"] == t6b21_case)
             & (t6b21_model.panel["arm"] == t6b21_arm)
         ]
-        t6b21_benchmark_rows = t6b21_benchmark.panel.loc[t6b21_benchmark.panel["h"] == t6b21_h]
+        t6b21_benchmark_rows = t6b21_benchmark_panel.loc[t6b21_benchmark_panel["h"] == t6b21_h]
         if t6b21_model_rows.empty or t6b21_benchmark_rows.empty:
             raise RuntimeError(
-                f"STOP-6B21-INPUT: no h={t6b21_h} rows for case {t6b21_case!r} arm {t6b21_arm!r} under {t6b21_root}"
+                f"STOP-6B21-INPUT: no h={t6b21_h} rows for case {t6b21_case!r} arm {t6b21_arm!r} "
+                f"under model root {t6b21_root} and benchmark root {t6b21_benchmark_root}"
             )
         t6b21_reports[t6b21_h] = t6b21_inference.compare_panels(
             t6b21_model_rows,

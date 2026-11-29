@@ -3,28 +3,149 @@
 A recorded run holds ``panels/benchmarks-<period>/``; every panel is re-verified by ``read_panel`` and then checked
 against the freeze, period and target it is meant to be scored under.
 """
-import json
-from collections.abc import Mapping
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
-from typing import NamedTuple
+from types import MappingProxyType
+from typing import NamedTuple, Protocol
 
 import numpy as np
 import pandas as pd
 
-from abacus_core.model.artefacts import PANEL_MANIFEST, read_panel
+from .model.artefacts import StoredFreeze, StoredPanel, read_benchmark_freeze, read_panel
+from .tuning.freeze import BenchmarkFreeze, FreezeViolation
+from .tuning.freeze_build import FreezeBuildError, benchmark_status_from_harness
 
 _FRAME_COLUMNS = ["fold_id", "h", "origin", "target_value", "forecast"]
 _DIGEST_KEYS = ("panel_digest", "mask_digest", "target_digest", "mase_reference_digest", "freeze_digest",
                 "code_commit")
+_TUNED_MODEL_FAMILIES: Mapping[str, str] = MappingProxyType({
+    "bridge": "bridge",
+    "bridge_regression": "bridge",
+    "sarima": "sarima",
+    "sarima_univariate": "sarima",
+    "xgboost": "xgboost",
+    "xgboost_full_pool": "xgboost",
+})
+
+
+class _TuningFreeze(Protocol):
+    @property
+    def benchmarks(self) -> Sequence[BenchmarkFreeze]: ...
 
 
 class RecordedBenchmarkError(ValueError):
     """A recorded panel is absent, altered, or recorded under another freeze, period or target."""
 
 
+def _normalized_mase_reference(mase_references: Mapping[str, pd.DataFrame], period: str) -> pd.DataFrame:
+    if not isinstance(mase_references, Mapping) or period not in mase_references:
+        raise RecordedBenchmarkError(
+            f"{period}: verified recorded mase_reference is missing for recorded benchmark replay"
+        )
+    raw_ref = mase_references[period]
+    if not isinstance(raw_ref, pd.DataFrame) or set(raw_ref.columns) != {"fold_id", "h", "scale"}:
+        raise RecordedBenchmarkError(
+            f"{period}: recorded mase_reference must have columns ('fold_id', 'h', 'scale')"
+        )
+    ref = raw_ref.loc[:, ["fold_id", "h", "scale"]].copy()
+    ref["fold_id"] = ref["fold_id"].astype("int64")
+    ref["h"] = ref["h"].astype("int64")
+    if ref.duplicated(["fold_id", "h"]).any():
+        raise RecordedBenchmarkError(f"{period}: recorded mase_reference repeats a (fold_id, h)")
+    return ref.sort_values(["fold_id", "h"], kind="mergesort").reset_index(drop=True)
+
+
+def _active_mase_keys(
+    period_frames: Mapping[str, pd.DataFrame],
+    required: Iterable[tuple[int, int, object]],
+) -> pd.DataFrame:
+    active_parts = [frame[["fold_id", "h"]] for frame in period_frames.values()]
+    required_pairs = [(fid, hh) for fid, hh, _ in required]
+    if required_pairs:
+        active_parts.append(pd.DataFrame(required_pairs, columns=["fold_id", "h"]))
+    if not active_parts:
+        return pd.DataFrame(columns=["fold_id", "h"]).astype({"fold_id": "int64", "h": "int64"})
+    return (
+        pd.concat(active_parts, ignore_index=True)
+        .drop_duplicates()
+        .astype({"fold_id": "int64", "h": "int64"})
+        .sort_values(["fold_id", "h"], kind="mergesort")
+        .reset_index(drop=True)
+    )
+
+
+def _normalized_local_mase(mase_denominators: pd.DataFrame, period: str) -> pd.DataFrame:
+    if not isinstance(mase_denominators, pd.DataFrame) or not {
+        "fold_id", "horizon_m", "mase_denominator",
+    } <= set(mase_denominators.columns):
+        raise RecordedBenchmarkError(f"{period}: local mase_denominators missing required columns")
+    local_mase = (
+        mase_denominators.loc[:, ["fold_id", "horizon_m", "mase_denominator"]]
+        .rename(columns={"horizon_m": "h", "mase_denominator": "scale"})
+        .copy()
+    )
+    local_mase["fold_id"] = local_mase["fold_id"].astype("int64")
+    local_mase["h"] = local_mase["h"].astype("int64")
+    if local_mase.duplicated(["fold_id", "h"]).any():
+        raise RecordedBenchmarkError(f"{period}: local mase_denominators repeats a (fold_id, h)")
+    return local_mase
+
+
+def _harness_benchmark_map(
+    configs: Mapping[tuple[str, int], object],
+) -> dict[tuple[str, int], tuple[str, str | None, str | None]]:
+    try:
+        harness_rows = benchmark_status_from_harness(configs)
+    except (FreezeBuildError, FreezeViolation, ValueError, TypeError, AttributeError) as error:
+        raise RecordedBenchmarkError(f"benchmark freeze does not verify against harness schema: {error}") from error
+
+    harness_map: dict[tuple[str, int], tuple[str, str | None, str | None]] = {}
+    for row in harness_rows:
+        benchmark_id = row["benchmark_id"]
+        horizon = row["horizon"]
+        status = row["status"]
+        candidate_id = row["candidate_id"]
+        results_digest = row["results_digest"]
+        if not isinstance(benchmark_id, str) or type(horizon) is not int or not isinstance(status, str):
+            raise RecordedBenchmarkError(f"unexpected benchmark status row from harness: {row!r}")
+        harness_map[(benchmark_id, horizon)] = (
+            status,
+            None if candidate_id is None else str(candidate_id),
+            None if results_digest is None else str(results_digest),
+        )
+
+    unexpected = sorted(set(configs) - set(harness_map))
+    if unexpected:
+        raise RecordedBenchmarkError(f"benchmark freeze has unexpected (family, h) entries: {unexpected}")
+    return harness_map
+
+
+def _tuning_benchmark_map(
+    tuning_freeze: _TuningFreeze,
+) -> dict[tuple[str, int], tuple[str, str | None, str | None]]:
+    benchmarks = getattr(tuning_freeze, "benchmarks", None)
+    if not isinstance(benchmarks, Sequence) or isinstance(benchmarks, (str, bytes)) or not benchmarks:
+        raise RecordedBenchmarkError("verified tuning freeze must carry non-empty benchmarks")
+
+    frozen_map: dict[tuple[str, int], tuple[str, str | None, str | None]] = {}
+    for entry in benchmarks:
+        if not isinstance(entry, BenchmarkFreeze):
+            raise RecordedBenchmarkError(
+                f"tuning freeze benchmark entry must be BenchmarkFreeze, got {type(entry).__name__}"
+            )
+        key = (entry.benchmark_id, entry.horizon)
+        if key in frozen_map:
+            raise RecordedBenchmarkError(f"tuning freeze repeats benchmark row {key}")
+        frozen_map[key] = (entry.status, entry.candidate_id, entry.results_digest)
+    return frozen_map
+
+
 class RecordedBenchmarks(NamedTuple):
     panel: pd.DataFrame
     digests: dict[str, dict[str, str | None]]
+    mase_references: Mapping[str, pd.DataFrame] = MappingProxyType({})
 
     def _model(self, model_id: str) -> pd.DataFrame:
         rows = self.panel[self.panel["model_id"] == model_id]
@@ -36,7 +157,7 @@ class RecordedBenchmarks(NamedTuple):
         """The model's rows, validation then test, in the harness's ``(fold_id, h, origin, target_value, forecast)`` shape."""
         return self._model(model_id).loc[:, _FRAME_COLUMNS].reset_index(drop=True)
 
-    def scored(self, model_id: str) -> "pd.Series[bool]":
+    def scored(self, model_id: str) -> pd.Series[bool]:
         """Whether each row of ``frame(model_id)`` was scored when the panel was recorded."""
         return self._model(model_id)["scored"].reset_index(drop=True)
 
@@ -58,39 +179,231 @@ class RecordedBenchmarks(NamedTuple):
                                    rtol=0.0, atol=atol, equal_nan=True):
                     raise RecordedBenchmarkError(f"{model_id}: {column} differs from the recorded panel by more than {atol}")
 
+    def check_mase_denominators(
+        self,
+        period: str,
+        period_frames: Mapping[str, pd.DataFrame],
+        required: Iterable[tuple[int, int, object]],
+        mase_denominators: pd.DataFrame,
+        *,
+        atol: float = 1e-12,
+    ) -> None:
+        """Require active ``(fold_id, h)`` MASE scales to match the verified recorded ``mase_reference.csv``."""
+        ref = _normalized_mase_reference(self.mase_references, period)
+        active_keys = _active_mase_keys(period_frames, required)
+        local_mase = _normalized_local_mase(mase_denominators, period)
+
+        active_mase = (
+            active_keys.merge(local_mase, on=["fold_id", "h"], how="left", validate="one_to_one")
+            .sort_values(["fold_id", "h"], kind="mergesort")
+            .reset_index(drop=True)
+        )
+        if active_mase["scale"].isna().any():
+            missing_scales = [
+                (int(fid), int(hh))
+                for fid, hh in zip(
+                    active_mase.loc[active_mase["scale"].isna(), "fold_id"],
+                    active_mase.loc[active_mase["scale"].isna(), "h"],
+                    strict=True,
+                )
+            ]
+            raise RecordedBenchmarkError(
+                f"{period}: local mase_denominators missing active (fold_id, h) scales {missing_scales}"
+            )
+        if len(active_mase) != len(ref) or not active_mase[["fold_id", "h"]].equals(ref[["fold_id", "h"]]):
+            raise RecordedBenchmarkError(
+                f"{period}: active (fold_id, h) MASE keys ({len(active_mase)}) "
+                f"do not match recorded mase_reference ({len(ref)})"
+            )
+        local_scales = active_mase["scale"].to_numpy(dtype=float)
+        ref_scales = ref["scale"].to_numpy(dtype=float)
+        if not (
+            np.isfinite(local_scales).all()
+            and (local_scales > 0).all()
+            and np.isfinite(ref_scales).all()
+            and (ref_scales > 0).all()
+        ):
+            raise RecordedBenchmarkError(f"{period}: MASE scales must be finite and positive")
+        scale_diff = ~np.isclose(local_scales, ref_scales, rtol=0.0, atol=atol)
+        if bool(scale_diff.any()):
+            bad_pairs = [
+                (int(fid), int(hh))
+                for fid, hh in zip(
+                    active_mase.loc[scale_diff, "fold_id"],
+                    active_mase.loc[scale_diff, "h"],
+                    strict=True,
+                )
+            ]
+            raise RecordedBenchmarkError(
+                f"{period}: mase_denominators differs from recorded mase_reference.csv by more than {atol:g} "
+                f"at (fold_id, h)={bad_pairs}"
+            )
+
+
+def _check_scored_tuned_benchmarks_selected(
+    panel: pd.DataFrame,
+    frozen_map: Mapping[tuple[str, int], tuple[str, str | None, str | None]],
+) -> None:
+    if not isinstance(panel, pd.DataFrame) or not {"model_id", "h", "scored"} <= set(panel.columns):
+        raise RecordedBenchmarkError("test panel must be a DataFrame with columns ('model_id', 'h', 'scored')")
+    scored_col = panel["scored"]
+    if not pd.api.types.is_bool_dtype(scored_col) or bool(scored_col.isna().any()):
+        raise RecordedBenchmarkError("test panel 'scored' column must be boolean without missing values")
+    scored_rows = panel.loc[scored_col.to_numpy(dtype=bool), ["model_id", "h"]].drop_duplicates()
+    if scored_rows.empty:
+        return
+    if not pd.api.types.is_integer_dtype(scored_rows["h"]) or bool(scored_rows["h"].isna().any()):
+        raise RecordedBenchmarkError("test panel 'h' column must contain integers for scored rows")
+
+    unselected: list[str] = []
+    pairs = sorted(
+        (str(model_id), int(horizon))
+        for model_id, horizon in zip(scored_rows["model_id"], scored_rows["h"], strict=True)
+    )
+    for model_id, horizon in pairs:
+        family = _TUNED_MODEL_FAMILIES.get(model_id)
+        if family is None:
+            continue
+        entry = frozen_map.get((family, horizon))
+        if entry is None or entry[0] != "selected":
+            status = "missing" if entry is None else entry[0]
+            unselected.append(f"{model_id} ({family}, h={horizon}, status={status!r})")
+    if unselected:
+        raise RecordedBenchmarkError(
+            "scored test panel rows require a selected benchmark winner: " + "; ".join(unselected)
+        )
+
+
+def check_benchmark_freeze_matches_tuning(
+    configs: Mapping[tuple[str, int], object],
+    tuning_freeze: _TuningFreeze,
+    *,
+    panel: pd.DataFrame | None = None,
+) -> None:
+    """Verify that a root's ``benchmarks/freeze.json`` matches the verified tuning freeze's benchmark selections.
+
+    When ``panel`` is supplied (a verified test-period benchmark panel), also require every scored tuned
+    benchmark/horizon in ``panel`` to have ``status == 'selected'`` in the verified freeze.
+    """
+    harness_map = _harness_benchmark_map(configs)
+    frozen_map = _tuning_benchmark_map(tuning_freeze)
+
+    missing = sorted(set(harness_map) - set(frozen_map))
+    extra = sorted(set(frozen_map) - set(harness_map))
+    if missing or extra:
+        raise RecordedBenchmarkError(
+            f"tuning freeze benchmarks mismatch harness keys: missing={missing}, extra={extra}"
+        )
+
+    mismatches = [
+        f"{key}: recorded {harness_map[key]} != tuning freeze {frozen_map[key]}"
+        for key in sorted(harness_map)
+        if harness_map[key] != frozen_map[key]
+    ]
+    if mismatches:
+        raise RecordedBenchmarkError(
+            "recorded benchmark freeze does not match verified tuning freeze: " + "; ".join(mismatches)
+        )
+    if panel is not None:
+        _check_scored_tuned_benchmarks_selected(panel, frozen_map)
+
+
+def _manifest_str_or_none(manifest: Mapping[str, object], key: str) -> str | None:
+    value = manifest[key]
+    if value is not None and not isinstance(value, str):
+        raise RecordedBenchmarkError(f"panel manifest field {key!r} must be a string or None, got {value!r}")
+    return value
+
+
+def _read_verified_panel(path: Path, *, period: str, freeze_digest: str) -> StoredPanel:
+    if period == "validation":
+        try:
+            return read_panel(path, freeze_digest=None)
+        except ValueError as error:
+            if "ran under freeze" not in str(error):
+                raise
+    try:
+        return read_panel(path, freeze_digest=freeze_digest)
+    except ValueError as error:
+        if "ran under freeze" in str(error):
+            raise RecordedBenchmarkError(f"{path}: freeze_digest mismatch: {error}") from error
+        raise
+
+
+def _validate_stored_manifest(
+    path: Path,
+    manifest: Mapping[str, object],
+    *,
+    period: str,
+    freeze_digest: str,
+    target_digest: str | None,
+) -> None:
+    recorded_period = manifest["period"]
+    if recorded_period != period:
+        raise RecordedBenchmarkError(f"{path}: period is {recorded_period!r}, not {period!r}")
+    recorded_freeze = manifest["freeze_digest"]
+    if recorded_freeze != freeze_digest and not (period == "validation" and recorded_freeze is None):
+        raise RecordedBenchmarkError(
+            f"{path}: freeze_digest is {recorded_freeze}, not the {freeze_digest} this run is frozen under"
+        )
+    if target_digest is not None and manifest["target_digest"] != target_digest:
+        raise RecordedBenchmarkError(
+            f"{path}: target_digest is {manifest['target_digest']}, not {target_digest}"
+        )
+
 
 def load_recorded_benchmarks(
-    root: Path, *, freeze_digest: str, periods: tuple[str, ...] = ("validation", "test"),
+    root: Path,
+    *,
+    freeze_digest: str,
+    periods: tuple[str, ...] = ("validation", "test"),
     target_digest: str | None = None,
+    tuning_freeze: _TuningFreeze | None = None,
 ) -> RecordedBenchmarks:
     """Verify and combine ``root/panels/benchmarks-<period>`` for each period.
 
     A validation panel is recorded before any freeze exists, so its manifest may hold none; any freeze it does
-    name, and every test panel's, must be ``freeze_digest``. Each period has its own targets, so ``target_digest``
-    pins the test period's (the last requested period when test is not requested).
+    name, and every test panel's, must be ``freeze_digest``. When ``tuning_freeze`` is supplied, the root's
+    ``benchmarks/freeze.json`` is verified against ``freeze_digest`` and ``tuning_freeze.benchmarks`` before
+    accepting any panel. Each period has its own targets, so ``target_digest`` pins the test period's (the last
+    requested period when test is not requested).
     """
+    if not periods:
+        raise RecordedBenchmarkError("periods must name at least one period")
+    stored_freeze: StoredFreeze | None = None
+    if tuning_freeze is not None:
+        try:
+            stored_freeze = read_benchmark_freeze(root)
+        except (OSError, ValueError) as error:
+            raise RecordedBenchmarkError(f"benchmark freeze at {root} does not verify: {error}") from error
+        if stored_freeze.digest != freeze_digest:
+            raise RecordedBenchmarkError(
+                f"{root}: freeze_digest is {stored_freeze.digest}, not the {freeze_digest} this run is frozen under"
+            )
+        check_benchmark_freeze_matches_tuning(stored_freeze.configs, tuning_freeze)
     pinned = "test" if "test" in periods else periods[-1]
     panels: list[pd.DataFrame] = []
     digests: dict[str, dict[str, str | None]] = {}
+    mase_references: dict[str, pd.DataFrame] = {}
     for period in periods:
         path = root / "panels" / f"benchmarks-{period}"
         try:
-            manifest: dict[str, str | None] = json.loads((path / PANEL_MANIFEST).read_text(encoding="utf-8"))
-            if manifest["period"] != period:
-                raise RecordedBenchmarkError(f"{path}: period is {manifest['period']!r}, not {period!r}")
-            recorded_freeze = manifest["freeze_digest"]
-            if recorded_freeze != freeze_digest and not (period == "validation" and recorded_freeze is None):
-                raise RecordedBenchmarkError(
-                    f"{path}: freeze_digest is {recorded_freeze}, not the {freeze_digest} this run is frozen under")
-            if target_digest is not None and period == pinned and manifest["target_digest"] != target_digest:
-                raise RecordedBenchmarkError(
-                    f"{path}: target_digest is {manifest['target_digest']}, not {target_digest}")
-            stored = read_panel(path, freeze_digest=recorded_freeze)
+            stored = _read_verified_panel(path, period=period, freeze_digest=freeze_digest)
+            _validate_stored_manifest(
+                path,
+                stored.manifest,
+                period=period,
+                freeze_digest=freeze_digest,
+                target_digest=target_digest if period == pinned else None,
+            )
         except (OSError, ValueError, KeyError) as error:
             if isinstance(error, RecordedBenchmarkError):
                 raise
             raise RecordedBenchmarkError(f"{period} panel at {path} does not verify: {error}") from error
+        if period == "test" and stored_freeze is not None and tuning_freeze is not None:
+            check_benchmark_freeze_matches_tuning(stored_freeze.configs, tuning_freeze, panel=stored.panel)
         panels.append(stored.panel)
-        digests[period] = {key: stored.manifest[key] for key in _DIGEST_KEYS}  # type: ignore[misc]
+        digests[period] = {key: _manifest_str_or_none(stored.manifest, key) for key in _DIGEST_KEYS}
+        mase_references[period] = stored.mase_reference
     panel = pd.concat(panels, ignore_index=True)
-    return RecordedBenchmarks(panel, digests)
+    return RecordedBenchmarks(panel, digests, mase_references)

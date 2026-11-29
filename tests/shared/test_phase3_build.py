@@ -19,13 +19,16 @@ import numpy as np
 import pandas as pd
 
 from abacus_core import arm1_graph, asof_history, phase3_build
+from abacus_core.model.graph_parallel import fixedb_digest, tables_digest
 from abacus_core.phase3_build import (
     Phase3Build,
     Phase3BundleError,
     Phase3Spec,
+    audit_phase3_fold,
     build_phase3,
     check_phase3,
     load_phase3,
+    load_phase3_fold,
     write_phase3,
 )
 
@@ -218,6 +221,8 @@ class RoundTripTests(FixtureCase):
         self.assertTrue(loaded.month_ends.equals(self.base.month_ends))
         for key, ref in self.base.fixedb.items():
             np.testing.assert_array_equal(loaded.fixedb[key], ref)
+        self.assertEqual(tables_digest(loaded.tables), self.base.tables_digest)
+        self.assertEqual(fixedb_digest(loaded.fixedb), self.base.fixedb_digest)
         self.assertEqual(arm1_graph.edges_digest(loaded.final_edges()), self.base.edges_digest)
 
     def test_the_loaded_edge_cache_matches_the_in_process_one(self) -> None:
@@ -235,6 +240,23 @@ class RoundTripTests(FixtureCase):
         loaded = load_phase3(store, self.root)
         self.assertEqual(loaded.fixedb, {})
         for key, ref in loaded.regenerate_fixedb(1).items():
+            np.testing.assert_array_equal(ref, self.base.fixedb[key])
+
+    def test_rewriting_a_loaded_regenerate_bundle_preserves_regenerate_mode(self) -> None:
+        with mock.patch.object(phase3_build, "FIXEDB_STORE_LIMIT_BYTES", 0):
+            first = write_phase3(self.base, self.scratch() / "first")
+        loaded = load_phase3(first, self.root)
+        self.assertEqual(loaded.fixedb, {})
+        self.assertTrue(loaded.fixedb_keys)
+        rewritten = write_phase3(loaded, self.scratch() / "rewritten")
+        self.assertFalse((rewritten / "fixedb").exists())
+        layout = json.loads((rewritten / "layout.json").read_text(encoding="utf-8"))
+        self.assertEqual(layout["fixedb"]["mode"], "regenerate")
+        self.assertEqual(file_bytes(first), file_bytes(rewritten))
+        reloaded = load_phase3(rewritten, self.root)
+        same_build(self, self.base, reloaded)
+        self.assertEqual(reloaded.fixedb, {})
+        for key, ref in reloaded.regenerate_fixedb(1).items():
             np.testing.assert_array_equal(ref, self.base.fixedb[key])
 
     def test_writing_refuses_an_existing_directory(self) -> None:
@@ -322,6 +344,16 @@ class TamperTests(FixtureCase):
         with self.assertRaisesRegex(Phase3BundleError, "final edges"):
             loaded.final_edges()
 
+    def test_edited_content_metadata_digests_are_refused_on_load(self) -> None:
+        for field in ("tables_digest", "edges_digest", "fixedb_digest"):
+            with self.subTest(field=field):
+                store = self.stored()
+                manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+                manifest[field] = "0" * 64
+                (store / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                with self.assertRaisesRegex(Phase3BundleError, field):
+                    load_phase3(store, self.root)
+
 
 class LeakageTests(FixtureCase):
     """Every 'does not move' is paired with a 'does move' on the same fold."""
@@ -401,8 +433,29 @@ class ManifestTests(FixtureCase):
 
 class CheckTests(FixtureCase):
     def test_check_passes_on_an_untouched_store(self) -> None:
-        result = check_phase3(self.stored(), self.root, workers=2)
+        store = self.stored()
+        on_disk = sorted(
+            [p.relative_to(store).as_posix(), hashlib.sha256(p.read_bytes()).hexdigest()]
+            for p in store.rglob("*") if p.is_file() and p.name != "manifest.json"
+        )
+        expected = hashlib.sha256(
+            json.dumps(on_disk, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        ).hexdigest()
+        result = check_phase3(store, self.root, workers=2)
         self.assertTrue(result["ok"])
+        self.assertEqual(result["content_digest"], expected)
+
+    def test_check_forwards_workers_to_rebuild(self) -> None:
+        store = self.stored()
+        expected = json.loads((store / "manifest.json").read_text(encoding="utf-8"))["content_digest"]
+        for workers in (1, 2):
+            with self.subTest(workers=workers):
+                with mock.patch.object(phase3_build, "build_phase3", wraps=phase3_build.build_phase3) as build_spy:
+                    result = check_phase3(store, self.root, workers=workers)
+                self.assertTrue(result["ok"])
+                self.assertEqual(result["content_digest"], expected)
+                build_spy.assert_called_once()
+                self.assertEqual(build_spy.call_args.kwargs.get("workers"), workers)
 
     def test_check_names_a_corrupted_store_file(self) -> None:
         store = self.stored()
@@ -410,16 +463,214 @@ class CheckTests(FixtureCase):
         data = bytearray(target.read_bytes())
         data[-1] ^= 0x01
         target.write_bytes(bytes(data))
-        with self.assertRaisesRegex(Phase3BundleError, r"tables/h1/p_raw\.npy"):
+        with (
+            mock.patch.object(phase3_build, "build_phase3", side_effect=AssertionError("rebuilt")),
+            self.assertRaisesRegex(Phase3BundleError, r"tables/h1/p_raw\.npy"),
+        ):
             check_phase3(store, self.root, workers=1)
 
-    def test_a_later_release_leaves_the_check_passing_but_makes_the_loader_refuse(self) -> None:
+    def test_check_refuses_an_edited_content_digest_before_rebuilding(self) -> None:
+        store = self.stored()
+        manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+        manifest["content_digest"] = "0" * 64
+        (store / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with (
+            mock.patch.object(phase3_build, "build_phase3", side_effect=AssertionError("rebuilt")),
+            self.assertRaisesRegex(Phase3BundleError, "content_digest"),
+        ):
+            check_phase3(store, self.root, workers=1)
+
+    def test_check_refuses_an_unlisted_file_before_rebuilding(self) -> None:
+        store = self.stored()
+        (store / "extra.npy").write_bytes(b"x")
+        with (
+            mock.patch.object(phase3_build, "build_phase3", side_effect=AssertionError("rebuilt")),
+            self.assertRaisesRegex(Phase3BundleError, "extra.npy"),
+        ):
+            check_phase3(store, self.root, workers=1)
+
+    def test_check_refuses_edited_content_metadata_digests_before_rebuilding(self) -> None:
+        for field in ("tables_digest", "edges_digest", "fixedb_digest"):
+            with self.subTest(field=field):
+                store = self.stored()
+                manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+                manifest[field] = "0" * 64
+                (store / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+                with (
+                    mock.patch.object(phase3_build, "build_phase3", side_effect=AssertionError("rebuilt")),
+                    self.assertRaisesRegex(Phase3BundleError, field),
+                ):
+                    check_phase3(store, self.root, workers=1)
+
+    def test_check_refuses_edited_fixedb_digest_when_fixedb_is_regenerated(self) -> None:
+        with mock.patch.object(phase3_build, "FIXEDB_STORE_LIMIT_BYTES", 0):
+            store = write_phase3(self.base, self.scratch() / "store")
+            manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+            manifest["fixedb_digest"] = "0" * 64
+            (store / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaisesRegex(Phase3BundleError, "fixedb_digest"):
+                check_phase3(store, self.root, workers=1)
+
+    def test_check_refuses_an_edited_source_tree_before_rebuilding(self) -> None:
+        store = self.stored()
+        with (
+            mock.patch.object(phase3_build, "code_digest", return_value="f" * 64),
+            mock.patch.object(phase3_build, "build_phase3", side_effect=AssertionError("rebuilt")),
+            self.assertRaisesRegex(Phase3BundleError, "stale: code_digest"),
+        ):
+            check_phase3(store, self.root, workers=1)
+
+    def test_check_refuses_a_changed_frozen_input_before_rebuilding(self) -> None:
+        store = self.stored()
+        path = self.scratch() / "project"
+        shutil.copytree(self.root, path)
+        config = path / phase3_build.REGISTRY_CONFIG
+        config.write_text(config.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        with (
+            mock.patch.object(phase3_build, "build_phase3", side_effect=AssertionError("rebuilt")),
+            self.assertRaisesRegex(Phase3BundleError, "stale: frozen input.*alfred_series"),
+        ):
+            check_phase3(store, path, workers=1)
+
+    def test_check_names_files_differing_from_a_rebuild(self) -> None:
+        _root, moved = self.other_project(move_value("A", "1995-06", 400.0))
+        store = write_phase3(moved, self.scratch() / "store")
+        manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+        manifest["inputs"] = phase3_build.input_digests(self.root)
+        manifest["code_digest"] = phase3_build.code_digest(self.root)
+        (store / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+        with self.assertRaisesRegex(Phase3BundleError, r"the rebuild differs from the store in:.*tables/h1"):
+            check_phase3(store, self.root, workers=1)
+
+    def test_a_later_release_leaves_payload_identical_but_makes_check_and_loader_refuse(self) -> None:
         # A release dated after every as-of date changes a frozen input and no payload byte.
         store = self.stored()
-        root, _build = self.other_project(revise_later("A", "1995-06", 500.0, "2030-01-01T00:00:00.000000Z"))
-        self.assertTrue(check_phase3(store, root, workers=1)["ok"])
+        root, later = self.other_project(revise_later("A", "1995-06", 500.0, "2030-01-01T00:00:00.000000Z"))
+        same_build(self, self.base, later)
+        with (
+            mock.patch.object(phase3_build, "build_phase3", side_effect=AssertionError("rebuilt")),
+            self.assertRaisesRegex(Phase3BundleError, "stale: frozen input"),
+        ):
+            check_phase3(store, root, workers=1)
         with self.assertRaisesRegex(Phase3BundleError, "stale: frozen input"):
             load_phase3(store, root)
+
+
+class FoldAuditAndLoadTests(FixtureCase):
+    def _cpi_targets(self, levels: pd.Series) -> dict[int, pd.DataFrame]:
+        frames: dict[int, pd.DataFrame] = {}
+        for h in self.spec.horizons:
+            rows = []
+            for origin in levels.index:
+                end = origin + h
+                if end not in levels.index:
+                    continue
+                start_val = float(levels.loc[origin])
+                end_val = float(levels.loc[end])
+                if np.isfinite(start_val) and np.isfinite(end_val) and start_val > 0.0 and end_val > 0.0:
+                    rows.append({
+                        "origin": origin.to_timestamp("M"),
+                        "target_value": float((1200.0 / h) * (np.log(end_val) - np.log(start_val))),
+                    })
+            frames[h] = pd.DataFrame(rows)
+        return frames
+
+    def test_audit_phase3_fold_accepts_exact_and_explained_revision_and_rejects_drift(self) -> None:
+        hist = self.base.hist[0]
+        d = self.base.d[0]
+        fd_level = hist["CPIAUCNS"].astype(float).copy()
+        targets = self._cpi_targets(fd_level)
+
+        lines, compared = audit_phase3_fold(
+            0, hist, d, target_frames=targets, first_disclosed_level=fd_level,
+        )
+        self.assertEqual(len(lines), len(self.spec.horizons))
+        for h, line in zip(self.spec.horizons, lines, strict=True):
+            self.assertGreater(compared[h], 0)
+            self.assertIn(f"t312_cpi fold 0 h {h} compared {compared[h]}", line)
+            self.assertIn("explained_revision 0 unexplained 0", line)
+
+        # Explained revision: first-disclosed CPI differs from as-of CPI and target matches first-disclosed.
+        revised_fd = fd_level.copy()
+        revised_month = revised_fd.index[20]
+        revised_fd.loc[revised_month] = float(revised_fd.loc[revised_month]) * 1.02
+        revised_targets = self._cpi_targets(revised_fd)
+        rev_lines, rev_compared = audit_phase3_fold(
+            0, hist, d, target_frames=revised_targets, first_disclosed_level=revised_fd,
+        )
+        self.assertEqual(rev_compared, compared)
+        self.assertTrue(all("unexplained 0" in line for line in rev_lines))
+        self.assertTrue(all("explained_revision 0" not in line for line in rev_lines))
+
+        # Unexplained target drift with identical CPI levels fails with STOP-312-CPI unexplained.
+        drifted_targets = {h: frame.copy() for h, frame in targets.items()}
+        drifted_targets[1].loc[0, "target_value"] = float(drifted_targets[1].loc[0, "target_value"]) + 0.5
+        with self.assertRaisesRegex(AssertionError, r"STOP-312-CPI unexplained fold 0 h 1 "):
+            audit_phase3_fold(
+                0, hist, d, target_frames=drifted_targets, first_disclosed_level=fd_level,
+            )
+
+        # Dependent series inconsistent with as-of CPI levels fails with STOP-312-CPI as-of formula.
+        bad_d = d.copy()
+        bad_d["CPIAUCNS"] = bad_d["CPIAUCNS"] + 0.5
+        with self.assertRaisesRegex(AssertionError, r"STOP-312-CPI as-of formula fold 0 h 1 "):
+            audit_phase3_fold(
+                0, hist, bad_d, target_frames=targets, first_disclosed_level=fd_level,
+            )
+
+    def test_load_phase3_fold_returns_verified_fold_and_rejects_asof_or_audit_mismatch(self) -> None:
+        loaded = load_phase3(self.stored(), self.root)
+        folds = loaded.folds()
+        fd_level = loaded.hist[1]["CPIAUCNS"].astype(float).copy()
+        targets = self._cpi_targets(fd_level)
+
+        z, d, proxy, lines, compared = load_phase3_fold(
+            1,
+            build=loaded,
+            folds=folds,
+            target_frames=targets,
+            first_disclosed_level=fd_level,
+        )
+        pd.testing.assert_frame_equal(z, loaded.z[1], check_exact=True)
+        pd.testing.assert_frame_equal(d, loaded.d[1], check_exact=True)
+        self.assertEqual(proxy, set(loaded.proxy[1]))
+        self.assertEqual(len(lines), len(self.spec.horizons))
+        self.assertTrue(all(compared[h] > 0 for h in self.spec.horizons))
+
+        # Mismatched bundle as-of date is refused.
+        bad_asof_build = load_phase3(self.stored(), self.root)
+        bad_asof_build.asof[1] = bad_asof_build.asof[0]
+        with self.assertRaisesRegex(AssertionError, r"fold 1"):
+            load_phase3_fold(
+                1,
+                build=bad_asof_build,
+                folds=folds,
+                target_frames=targets,
+                first_disclosed_level=fd_level,
+            )
+
+        # Disagreement across horizons on fold as-of date is refused.
+        bad_folds = {1: folds[1], 3: (folds[3][0], folds[3][0], folds[3][2])}
+        with self.assertRaisesRegex(AssertionError, r"fold 1"):
+            load_phase3_fold(
+                1,
+                build=loaded,
+                folds=bad_folds,
+                target_frames=targets,
+                first_disclosed_level=fd_level,
+            )
+
+        # Audit failure propagates through load_phase3_fold.
+        bad_targets = {h: frame.copy() for h, frame in targets.items()}
+        bad_targets[1].loc[0, "target_value"] = float(bad_targets[1].loc[0, "target_value"]) + 0.5
+        with self.assertRaisesRegex(AssertionError, r"STOP-312-CPI unexplained fold 1 h 1 "):
+            load_phase3_fold(
+                1,
+                build=loaded,
+                folds=folds,
+                target_frames=bad_targets,
+                first_disclosed_level=fd_level,
+            )
 
 
 if __name__ == "__main__":

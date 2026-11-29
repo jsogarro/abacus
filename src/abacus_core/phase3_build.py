@@ -28,7 +28,8 @@ import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final, TypeAlias
+from types import SimpleNamespace
+from typing import Final, Protocol, TypeAlias
 
 import numpy as np
 import numpy.typing as npt
@@ -56,9 +57,11 @@ __all__ = (
     "Phase3Build",
     "Phase3BundleError",
     "Phase3Spec",
+    "audit_phase3_fold",
     "build_phase3",
     "check_phase3",
     "load_phase3",
+    "load_phase3_fold",
     "write_phase3",
 )
 
@@ -492,8 +495,8 @@ def _payload(build: Phase3Build, store_fixedb: bool) -> dict[str, bytes]:
     for name, graphs in (("raw", build.raw_json), ("final", build.final_json)):
         files[f"edges/{name}.json"] = _canonical_json({f"{f},{h}": graphs[(f, h)] for f, h in sorted(graphs)})
     if store_fixedb:
-        for (n, length), ref in sorted(build.fixedb.items()):
-            files[f"fixedb/{n}_{length}.npy"] = _npy_bytes(np.asarray(ref, dtype=np.float64))
+        for key in sorted(build.fixedb_keys):
+            files[f"fixedb/{key[0]}_{key[1]}.npy"] = _npy_bytes(np.asarray(build.fixedb[key], dtype=np.float64))
     layout: Json = {
         "spec": build.spec.to_json(),
         "nodes": list(build.nodes),
@@ -519,8 +522,9 @@ def write_phase3(build: Phase3Build, out_dir: str | Path, *, code_commit: str | 
     target = Path(out_dir)
     if target.exists() or target.is_symlink():
         raise Phase3BundleError(f"{target} already exists; choose a new directory")
-    total = sum(ref.nbytes for ref in build.fixedb.values())
-    files = _payload(build, store_fixedb=total <= FIXEDB_STORE_LIMIT_BYTES)
+    has_all_fixedb = set(build.fixedb_keys).issubset(build.fixedb)
+    total = sum(build.fixedb[key].nbytes for key in build.fixedb_keys) if has_all_fixedb else 0
+    files = _payload(build, store_fixedb=has_all_fixedb and total <= FIXEDB_STORE_LIMIT_BYTES)
     pairs = [(path, _sha256(data)) for path, data in files.items()]
     manifest: Json = {
         "schema": SCHEMA,
@@ -575,11 +579,23 @@ def _manifest_files(manifest: Mapping[str, object]) -> dict[str, str]:
     files = manifest["files"]
     if not isinstance(files, list):
         raise Phase3BundleError(f"{MANIFEST}: files is not a list")
-    return {str(path): str(sha) for path, sha in files}
+    mapping: dict[str, str] = {}
+    for entry in files:
+        if not isinstance(entry, list) or len(entry) != 2 or not all(isinstance(v, str) for v in entry):
+            raise Phase3BundleError(f"{MANIFEST}: files entry must be [path, sha256]")
+        path, sha = entry
+        if Path(path).is_absolute() or ".." in Path(path).parts:
+            raise Phase3BundleError(f"{MANIFEST}: invalid file path {path!r}")
+        if path in mapping:
+            raise Phase3BundleError(f"{MANIFEST}: duplicate file entry {path}")
+        mapping[path] = sha
+    return mapping
 
 
 def _verify_store(store: Path, manifest: Mapping[str, object]) -> None:
     files = _manifest_files(manifest)
+    if LAYOUT not in files:
+        raise Phase3BundleError(f"{MANIFEST}: {LAYOUT} is missing from files")
     for path, sha in sorted(files.items()):
         target = store / path
         if not target.is_file():
@@ -591,6 +607,40 @@ def _verify_store(store: Path, manifest: Mapping[str, object]) -> None:
         raise Phase3BundleError(f"files not in the manifest: {sorted(on_disk - files.keys())}")
     if _content_digest(list(files.items())) != manifest["content_digest"]:
         raise Phase3BundleError(f"{MANIFEST}: content_digest does not match the file digests")
+
+
+def _edges_digest_from_json(final_json: Mapping[Key, Json]) -> str:
+    pairs: dict[Key, tuple[object, Mapping[str, object]]] = {}
+    for key, entry in sorted(final_json.items()):
+        raw_edges = entry.get("edges")
+        raw_record = entry.get("record")
+        if not isinstance(raw_edges, list) or not isinstance(raw_record, Mapping) or "fallback" not in raw_record:
+            raise Phase3BundleError(f"edges/final.json: malformed entry for {key}")
+        edge_tuples: list[Pair] = []
+        for pair in raw_edges:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise Phase3BundleError(f"edges/final.json: malformed edge {pair!r} for {key}")
+            edge_tuples.append((str(pair[0]), str(pair[1])))
+        pairs[key] = (SimpleNamespace(edges=tuple(edge_tuples)), raw_record)
+    return str(arm1_graph.edges_digest(pairs))
+
+
+def _verify_content_digests(
+    manifest: Mapping[str, object],
+    tables: Mapping[Key, pd.DataFrame],
+    final_json: Mapping[Key, Json],
+    refs: Mapping[Key, Ref],
+    fixedb_mode: str,
+) -> None:
+    if tables_digest(tables) != manifest["tables_digest"]:
+        raise Phase3BundleError(f"{MANIFEST}: tables_digest does not match the stored tables")
+    if _edges_digest_from_json(final_json) != manifest["edges_digest"]:
+        raise Phase3BundleError(f"{MANIFEST}: edges_digest does not match the stored final edges")
+    if fixedb_mode == "stored":
+        if fixedb_digest(refs) != manifest["fixedb_digest"]:
+            raise Phase3BundleError(f"{MANIFEST}: fixedb_digest does not match the stored fixed-b references")
+    elif fixedb_mode != "regenerate":
+        raise Phase3BundleError(f"{LAYOUT}: unknown fixedb mode {fixedb_mode!r}")
 
 
 def _verify_inputs(root: Path, manifest: Mapping[str, object]) -> None:
@@ -645,13 +695,7 @@ def _tables(store: Path, layout: Mapping[str, object], spec: Phase3Spec) -> dict
     return out
 
 
-def load_phase3(out_dir: str | Path, project_root: str | Path, *, verify: bool = True) -> Phase3Build:
-    """Read a store and, unless ``verify`` is off, check every digest against the files, the code and the frozen inputs."""
-    store, root = Path(out_dir), Path(project_root)
-    manifest = _read_manifest(store)
-    if verify:
-        _verify_store(store, manifest)
-        _verify_inputs(root, manifest)
+def _read_store(store: Path, root: Path, manifest: Mapping[str, object]) -> tuple[Phase3Build, str]:
     layout = json.loads((store / LAYOUT).read_text(encoding="utf-8"))
     spec = Phase3Spec.from_json(layout["spec"])
     columns: list[str] = layout["frame_columns"]
@@ -665,15 +709,16 @@ def load_phase3(out_dir: str | Path, project_root: str | Path, *, verify: bool =
         proxy[fold_id] = tuple(entry["proxy"])
         for kind in FRAME_KINDS:
             frames[kind][fold_id] = _frame(store, f"asof/{fold_id:03d}_{kind}.npy", entry[kind], columns, name)
+    fixedb_mode = str(layout["fixedb"]["mode"])
     keys = tuple((int(n), int(length)) for n, length in layout["fixedb"]["keys"])
     refs: dict[Key, Ref] = {}
-    if layout["fixedb"]["mode"] == "stored":
+    if fixedb_mode == "stored":
         refs = {key: _load_npy(store, f"fixedb/{key[0]}_{key[1]}.npy", "float64") for key in keys}  # type: ignore[misc]
     graphs: dict[str, dict[Key, Json]] = {}
     for graph in ("raw", "final"):
         stored = json.loads((store / f"edges/{graph}.json").read_text(encoding="utf-8"))
         graphs[graph] = {(int(k.split(",")[0]), int(k.split(",")[1])): value for k, value in stored.items()}
-    return Phase3Build(
+    build = Phase3Build(
         spec=spec, project_root=root, nodes=tuple(layout["nodes"]),
         overlap_pairs=tuple((str(a), str(b)) for a, b in layout["overlap_pairs"]),
         month_ends=pd.DatetimeIndex([pd.Timestamp(s) for s in layout["month_ends"]]),
@@ -685,31 +730,187 @@ def load_phase3(out_dir: str | Path, project_root: str | Path, *, verify: bool =
         code_digest=str(manifest["code_digest"]), input_digests={str(k): str(v) for k, v in dict(manifest["inputs"]).items()},  # type: ignore[call-overload]
         environment=dict(manifest.get("environment") or {}),  # type: ignore[call-overload]
     )
+    return build, fixedb_mode
+
+
+def load_phase3(out_dir: str | Path, project_root: str | Path, *, verify: bool = True) -> Phase3Build:
+    """Read a store and, unless ``verify`` is off, check every digest against the files, the code and the frozen inputs."""
+    store, root = Path(out_dir), Path(project_root)
+    manifest = _read_manifest(store)
+    if verify:
+        _verify_store(store, manifest)
+        _verify_inputs(root, manifest)
+    build, fixedb_mode = _read_store(store, root, manifest)
+    if verify:
+        _verify_content_digests(manifest, build.tables, build.final_json, build.fixedb, fixedb_mode)
+    return build
+
+
+# ------------------------------------------------------------------------------------------- fold audit
+
+
+class _FoldWithTestStart(Protocol):
+    @property
+    def test_start(self) -> pd.Timestamp: ...
+
+
+def _cpi_point(levels: pd.Series[float], period: pd.Period) -> float:
+    if period not in levels.index:
+        return float(np.nan)
+    location = levels.index.get_loc(period)
+    if isinstance(location, (int, np.integer)):
+        return float(levels.iloc[int(location)])
+    if isinstance(location, slice):
+        return float(levels.iloc[location].iloc[0])
+    return float(levels.iloc[int(np.flatnonzero(location)[0])])
+
+
+def _cpi_formula(levels: pd.Series[float], origin: pd.Period, h: int) -> float:
+    start = _cpi_point(levels, origin)
+    end = _cpi_point(levels, origin + h)
+    if not (np.isfinite(start) and np.isfinite(end) and start > 0.0 and end > 0.0):
+        return float(np.nan)
+    return float((1200.0 / h) * (np.log(end) - np.log(start)))
+
+
+def _cpi_window_identical(
+    asof_level: pd.Series[float],
+    first_disclosed_level: pd.Series[float],
+    origin: pd.Period,
+    h: int,
+) -> bool:
+    for month in pd.period_range(origin, origin + h, freq="M"):
+        a = _cpi_point(asof_level, month)
+        b = _cpi_point(first_disclosed_level, month)
+        if not (np.isfinite(a) and np.isfinite(b) and abs(a - b) <= 1e-9):
+            return False
+    return True
+
+
+def _audit_fold_horizon(
+    key: Key,
+    asof_level: pd.Series[float],
+    d_cpi: pd.Series[float],
+    target_frame: pd.DataFrame,
+    first_disclosed_level: pd.Series[float],
+) -> tuple[str, int]:
+    fold_id, h = key
+    cpi: pd.Series[float] = arm1_graph.horizon_dependent(d_cpi, h, 1200.0)
+    for origin_raw, dep in cpi.dropna().items():
+        origin = origin_raw if isinstance(origin_raw, pd.Period) else pd.Period(str(origin_raw), freq="M")
+        formula = _cpi_formula(asof_level, origin, h)
+        if not np.isfinite(formula) or abs(formula - float(dep)) > 1e-9:
+            raise AssertionError(
+                f"STOP-312-CPI as-of formula fold {fold_id} h {h} origin {origin} "
+                f"dependent {float(dep)} formula {formula}"
+            )
+    target = pd.Series(
+        target_frame["target_value"].to_numpy(dtype=float),
+        index=pd.PeriodIndex(pd.to_datetime(target_frame["origin"]), freq="M"),
+    )
+    both = pd.concat([cpi.rename("dep"), target.rename("target")], axis=1).dropna()
+    compared = exact = explained = unexplained = 0
+    for origin_raw, pair in both.iterrows():
+        origin = origin_raw if isinstance(origin_raw, pd.Period) else pd.Period(str(origin_raw), freq="M")
+        compared += 1
+        observed = float(pair["dep"]) - float(pair["target"])
+        if abs(observed) <= 1e-9:
+            exact += 1
+        elif _cpi_window_identical(asof_level, first_disclosed_level, origin, h):
+            unexplained += 1
+        else:
+            gap = _cpi_formula(asof_level, origin, h) - _cpi_formula(first_disclosed_level, origin, h)
+            if np.isfinite(gap) and abs(gap - observed) <= 1e-9:
+                explained += 1
+            else:
+                unexplained += 1
+        if unexplained:
+            raise AssertionError(
+                f"STOP-312-CPI unexplained fold {fold_id} h {h} origin {origin} diff {observed}"
+            )
+    line = (
+        f"t312_cpi fold {fold_id} h {h} compared {compared} "
+        f"exact_match {exact} explained_revision {explained} unexplained {unexplained}"
+    )
+    return line, compared
+
+
+def audit_phase3_fold(
+    fold_id: int,
+    hist: pd.DataFrame,
+    d: pd.DataFrame,
+    *,
+    target_frames: Mapping[int, pd.DataFrame],
+    first_disclosed_level: pd.Series[float],
+) -> tuple[list[str], dict[int, int]]:
+    """Verify one fold's as-of CPI dependent series against its level formula and first-disclosed targets."""
+    asof_level: pd.Series[float] = hist["CPIAUCNS"].astype(float)
+    d_cpi: pd.Series[float] = d["CPIAUCNS"]
+    lines: list[str] = []
+    compared_by_h: dict[int, int] = {}
+    for h, target_frame in target_frames.items():
+        line, compared = _audit_fold_horizon(
+            (fold_id, h), asof_level, d_cpi, target_frame, first_disclosed_level,
+        )
+        compared_by_h[h] = compared
+        lines.append(line)
+    return lines, compared_by_h
+
+
+def load_phase3_fold(
+    fold_id: int,
+    *,
+    build: Phase3Build,
+    folds: Mapping[int, Sequence[_FoldWithTestStart]],
+    target_frames: Mapping[int, pd.DataFrame],
+    first_disclosed_level: pd.Series[float],
+) -> tuple[pd.DataFrame, pd.DataFrame, set[str], list[str], dict[int, int]]:
+    """Return one fold's ``(z, d, proxy, audit_lines, compared_by_h)`` from a loaded ``Phase3Build``."""
+    horizons = tuple(target_frames)
+    if not horizons:
+        raise ValueError("target_frames must not be empty")
+    asof = folds[horizons[0]][fold_id].test_start
+    if not all(folds[h][fold_id].test_start == asof for h in horizons):
+        raise AssertionError(f"fold {fold_id}: horizons disagree on as-of date {asof}")
+    if build.asof[fold_id] != asof:
+        raise AssertionError(f"fold {fold_id}: bundle as-of {build.asof[fold_id]} differs from {asof}")
+    d = build.d[fold_id]
+    lines, compared_by_h = audit_phase3_fold(
+        fold_id,
+        build.hist[fold_id],
+        d,
+        target_frames=target_frames,
+        first_disclosed_level=first_disclosed_level,
+    )
+    return build.z[fold_id], d, set(build.proxy[fold_id]), lines, compared_by_h
 
 
 # ------------------------------------------------------------------------------------------- check
 
 
 def check_phase3(out_dir: str | Path, project_root: str | Path, *, workers: int) -> Json:
-    """Rebuild into a fresh directory and compare every file digest to the store; raises naming the differences."""
-    store = Path(out_dir)
+    """Validate the store's files, inputs and content metadata, rebuild into a fresh directory, and compare every digest."""
+    store, root = Path(out_dir), Path(project_root)
     manifest = _read_manifest(store)
+    _verify_store(store, manifest)
+    _verify_inputs(root, manifest)
     recorded = _manifest_files(manifest)
+    loaded, fixedb_mode = _read_store(store, root, manifest)
+    _verify_content_digests(manifest, loaded.tables, loaded.final_json, loaded.fixedb, fixedb_mode)
     # ponytail: the rebuild reads the spec from the store's own layout, so a store cannot be checked against a different shape.
-    spec = Phase3Spec.from_json(json.loads((store / LAYOUT).read_text(encoding="utf-8"))["spec"])
     with tempfile.TemporaryDirectory(prefix="phase3-check-") as scratch:
-        fresh_dir = write_phase3(build_phase3(project_root, workers=workers, spec=spec), Path(scratch) / "store")
-        fresh = _manifest_files(_read_manifest(fresh_dir))
+        fresh_dir = write_phase3(build_phase3(root, workers=workers, spec=loaded.spec), Path(scratch) / "store")
+        fresh_manifest = _read_manifest(fresh_dir)
+    fresh = _manifest_files(fresh_manifest)
     differing = sorted(
         path for path in recorded.keys() | fresh.keys() if recorded.get(path) != fresh.get(path)
     )
-    for path in recorded:
-        target = store / path
-        if not target.is_file() or _file_sha256(target) != recorded[path]:
-            differing.append(path)
     if differing:
-        raise Phase3BundleError(f"the rebuild differs from the store in: {sorted(set(differing))}")
-    return {"ok": True, "files": len(recorded), "content_digest": manifest["content_digest"]}
+        raise Phase3BundleError(f"the rebuild differs from the store in: {differing}")
+    for name in ("content_digest", "tables_digest", "edges_digest", "fixedb_digest"):
+        if manifest[name] != fresh_manifest[name]:
+            raise Phase3BundleError(f"{MANIFEST}: {name} differs from the rebuild")
+    return {"ok": True, "files": len(recorded), "content_digest": fresh_manifest["content_digest"]}
 
 
 # ------------------------------------------------------------------------------------------------- CLI
