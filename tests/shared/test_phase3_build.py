@@ -346,6 +346,23 @@ class LeakageTests(FixtureCase):
             pd.testing.assert_frame_equal(self.base.tables[(0, h)], moved.tables[(0, h)], check_exact=True)
             self.assertEqual(self.base.final_json[(0, h)], moved.final_json[(0, h)])
 
+    def test_the_first_month_no_eligible_label_reads_leaves_the_tables_unchanged(self) -> None:
+        # The last origin is 1999-08 at h = 1 and 1999-06 at h = 3 and its label reads up to origin + h,
+        # so 1999-10 is the first month only a row past the last eligible origin would read, at both horizons.
+        _root, moved = self.other_project(move_value("A", "1999-10", 400.0))
+        for h in (1, 3):
+            pd.testing.assert_frame_equal(self.base.tables[(0, h)], moved.tables[(0, h)], check_exact=True)
+        self.assertFalse(self.base.z[0].equals(moved.z[0]))
+
+    def test_a_month_inside_the_publication_lag_is_excluded_even_when_a_release_exists(self) -> None:
+        # 2000-01 is the as-of month of fold 0 and A is published one month late
+        _root, early = self.other_project(revise_later("A", "2000-01", 500.0, "2000-01-25T00:00:00.000000Z"))
+        self.assert_fold_same(early, 0)
+
+    def test_the_same_early_release_one_month_older_is_in_the_history(self) -> None:
+        _root, early = self.other_project(revise_later("A", "1999-12", 500.0, "2000-01-25T00:00:00.000000Z"))
+        self.assertFalse(self.base.hist[0].equals(early.hist[0]))
+
     def test_a_training_month_moves_the_tables_and_fails_the_check(self) -> None:
         store = self.stored()
         root, moved = self.other_project(move_value("A", "1995-06", 400.0))
@@ -358,6 +375,21 @@ class LeakageTests(FixtureCase):
         _root, moved = self.other_project(move_value("A", "1999-12", 400.0))
         self.assertFalse(self.base.hist[0].equals(moved.hist[0]))
         self.assertFalse(self.base.z[0].equals(moved.z[0]))
+
+
+class ManifestTests(FixtureCase):
+    def test_the_content_digest_covers_every_file_on_disk(self) -> None:
+        store = self.stored()
+        manifest = json.loads((store / "manifest.json").read_text(encoding="utf-8"))
+        on_disk = sorted(
+            [p.relative_to(store).as_posix(), hashlib.sha256(p.read_bytes()).hexdigest()]
+            for p in store.rglob("*") if p.is_file() and p.name != "manifest.json"
+        )
+        self.assertEqual(manifest["files"], on_disk)
+        canonical = json.dumps(on_disk, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        self.assertEqual(manifest["content_digest"], hashlib.sha256(canonical.encode("utf-8")).hexdigest())
+        self.assertEqual(manifest["schema"], "abacus-phase3-bundle-v1")
+        self.assertEqual(manifest["edges_digest"], self.base.edges_digest)
 
 
 class CheckTests(FixtureCase):
