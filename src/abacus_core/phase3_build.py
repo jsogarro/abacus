@@ -669,10 +669,10 @@ def load_phase3(out_dir: str | Path, project_root: str | Path, *, verify: bool =
     refs: dict[Key, Ref] = {}
     if layout["fixedb"]["mode"] == "stored":
         refs = {key: _load_npy(store, f"fixedb/{key[0]}_{key[1]}.npy", "float64") for key in keys}  # type: ignore[misc]
-    graphs = {}
+    graphs: dict[str, dict[Key, Json]] = {}
     for graph in ("raw", "final"):
         stored = json.loads((store / f"edges/{graph}.json").read_text(encoding="utf-8"))
-        graphs[graph] = {tuple(int(v) for v in k.split(",")): value for k, value in stored.items()}
+        graphs[graph] = {(int(k.split(",")[0]), int(k.split(",")[1])): value for k, value in stored.items()}
     return Phase3Build(
         spec=spec, project_root=root, nodes=tuple(layout["nodes"]),
         overlap_pairs=tuple((str(a), str(b)) for a, b in layout["overlap_pairs"]),
