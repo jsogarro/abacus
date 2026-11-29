@@ -194,6 +194,13 @@ class BuildShapeTests(FixtureCase):
         self.assertEqual(int((table["status"] == "tested").sum()), 18)
         self.assertTrue(self.base.fixedb_keys)
 
+    def test_every_training_origin_is_used_and_none_beyond(self) -> None:
+        # the fixture has no gaps, so a tested pair uses exactly the fold's train block (the label of the last origin sits in the purge)
+        for (fold_id, h), table in self.base.tables.items():
+            fold = arm1_graph.rolling_folds_for_horizon(self.base.month_ends, h)[fold_id]
+            tested = table.loc[table["status"] == "tested"]
+            self.assertEqual(set(tested["n_obs"]), {len(fold.train_positions)})
+
     def test_edge_sets_rederive_to_the_stored_json(self) -> None:
         final = self.base.final_edges()
         self.assertEqual(arm1_graph.edges_digest(final), self.base.edges_digest)
