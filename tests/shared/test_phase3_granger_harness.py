@@ -48,7 +48,7 @@ def load_notebook_defs(extra_markers: tuple[str, ...] = ()) -> dict:
         if len(matches) != 1:
             raise AssertionError(f"{marker} matched {len(matches)} cells")
         exec(compile(matches[0], marker, "exec"), namespace)
-    # Until the notebook stops defining its own copies, run the modules last so they are what the tests exercise.
+    # Run the modules last, into this namespace, so a test that rebinds a constant here changes what they see.
     _exec_modules(namespace)
     return namespace
 

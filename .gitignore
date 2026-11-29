@@ -251,6 +251,7 @@ data/derived-v5/*
 # directory needs re-admitting. The second line is the test of its notebook cell.
 !/src/abacus_core/reporting/
 !/notebook/tests/test_stratified_reporting_cell.py
+!/notebook/tests/test_phase3_bundle_cells.py
 
 # 6a Arm 1 GPU timing runs: executed notebooks and their outputs, kept so the
 # timing figures can be checked rather than trusted. Own block at the end.

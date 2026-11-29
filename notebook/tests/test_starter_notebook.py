@@ -69,6 +69,10 @@ READ_ONLY_CORE = (
     # listed because the notebook imports the `controls` submodule from it.
     "abacus_core.tuning", "abacus_core.tuning.controls", "abacus_core.tuning.handoff",
     "abacus_core.attribution",
+    # Phase 3 as a one-time build (D-120): the as-of histories and Arm 1 graph the notebook used to
+    # define inline, and the reader of their stored build. The reader opens only the store and the
+    # frozen inputs it was handed, and writes nothing.
+    "abacus_core.asof_history", "abacus_core.arm1_graph", "abacus_core.phase3_build",
 )
 CORE_SOURCE = ROOT / "src"
 

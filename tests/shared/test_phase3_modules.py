@@ -1,13 +1,13 @@
 """The Phase 3 definitions live in ``abacus_core.asof_history`` and ``abacus_core.arm1_graph``.
 
 Three things are pinned: the moved functions reproduce the digests the notebook
-definitions produced before the move, their source still equals the notebook export's
-text while the notebook keeps its own copies, and Invariant 9 refuses a history whose
-lag is not the frozen one.
+definitions produced before the move, every graph marker still names exactly one line
+of the module, and Invariant 9 refuses a history whose lag is not the frozen one.
+That the notebook imports these names instead of defining them is pinned in
+``notebook/tests/test_phase3_bundle_cells.py``.
 """
 from __future__ import annotations
 
-import ast
 import json
 import types
 import unittest
@@ -23,23 +23,8 @@ from abacus_core.tuning.graph import GRAPH_BLOCK_MARKERS
 
 ROOT = Path(__file__).resolve().parents[2]
 GOLDEN = Path(__file__).resolve().parent / "fixtures" / "phase3_golden.json"
-EXPORT = ROOT / "notebook" / "Abacus_Unified_STGNN_FINAL.py"
 MODULES = (asof_history, arm1_graph)
 ASOF = pd.Timestamp("2020-06-30")
-
-
-def definitions(path: Path) -> dict[str, list[str]]:
-    source = path.read_text(encoding="utf-8")
-    found: dict[str, list[str]] = {}
-    for node in ast.parse(source).body:
-        if isinstance(node, ast.FunctionDef | ast.ClassDef):
-            name = node.name
-        elif isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
-            name = node.targets[0].id
-        else:
-            continue
-        found.setdefault(name, []).append(ast.get_source_segment(source, node) or "")
-    return found
 
 
 def monthly_events(last_month: str) -> pd.DataFrame:
@@ -64,17 +49,7 @@ class GoldenDigestTests(unittest.TestCase):
         self.assertEqual(compute_digests(api, ROOT), recorded)
 
 
-class NotebookParityTests(unittest.TestCase):
-    def test_every_moved_definition_is_the_notebook_text(self) -> None:
-        notebook = definitions(EXPORT)
-        for module in MODULES:
-            moved = definitions(Path(str(module.__file__)))
-            self.assertTrue(moved)
-            for name, segments in moved.items():
-                with self.subTest(module=module.__name__, name=name):
-                    self.assertEqual(len(segments), 1)
-                    self.assertIn(segments[0], notebook.get(name, []))
-
+class GraphMarkerTests(unittest.TestCase):
     def test_every_graph_marker_names_exactly_one_line_of_the_module(self) -> None:
         lines = Path(str(arm1_graph.__file__)).read_text(encoding="utf-8").splitlines()
         for block in GRAPH_BLOCK_MARKERS:
