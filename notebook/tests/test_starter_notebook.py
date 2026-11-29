@@ -73,6 +73,8 @@ READ_ONLY_CORE = (
     # define inline, and the reader of their stored build. The reader opens only the store and the
     # frozen inputs it was handed, and writes nothing.
     "abacus_core.asof_history", "abacus_core.arm1_graph", "abacus_core.phase3_build",
+    # A recorded run's benchmark panels, read back through read_panel and audited; the reader writes nothing.
+    "abacus_core.recorded_benchmarks",
 )
 CORE_SOURCE = ROOT / "src"
 
@@ -1645,6 +1647,7 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
             )}
 
         return {"pd": pd, "T6A_ROOT": root, "T6A_COMMIT": "c" * 40, "HORIZONS": (6,), "T6A_TEST_PERIOD": test_period,
+                "T5_RECORDED": None,
                 "BRIDGE_SELECTIONS": selections("bridge", "C1"),
                 "SARIMA_SELECTIONS": selections("sarima", "C1"),
                 "XGBOOST_SELECTIONS": selections("xgboost", "C1"),
