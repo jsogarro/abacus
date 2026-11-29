@@ -5,22 +5,24 @@ every expectation below is computed here, from ``scipy.stats.spearmanr`` and
 this file's own alignment, ranking and top-k code.  No project code feeds the
 reference path, so a bug shared with the estimator cannot hide behind it.
 
-The rule under test (fixed; not redesigned here):
+The rule under test (DU-015; top-k remains as a test helper):
 
-1. Score: the Spearman correlation of ``cause`` at t-1 with ``effect`` at t
+    1. Score: the Spearman correlation of ``cause`` at t-1 with ``effect`` at t
    over the fold's training months, pairwise complete.  Fewer than 30 complete
    observations, or a constant side, gives a non-finite score, which is skipped.
 2. Family: ordered pairs with distinct ends, minus an undirected
    construction-overlap blocklist; this test supplies its own.
-3. Ranking: sort by ``(-abs(rho), cause, effect)``.
-4. Top k: the first k of that order, k a caller-supplied integer >= 0.
+3. Selection: Benjamini-Hochberg at q = 0.05 on finite Spearman p-values, in
+   family order.  Empty after BH is Arm 3's own fallback, not a density match.
+4. Ranking / top-k: sort by ``(-abs(rho), cause, effect)``.  Unused by
+   ``arm3_graph``; kept so a regression of the helper is still visible.
 5. Threshold: ``abs(rho)`` of the k-th ranked pair, reported only, never a cut.
 6. Ties at threshold: how many scored pairs sit exactly at the threshold,
    counting the k-th itself; 0 when k = 0.
 7. Short: a k past the number of scored pairs keeps every scored pair and sets
    ``short``.
 8. k = 0: the shared-fallback marker -- no edges, NaN threshold, no ties,
-   ``short`` false and ``fallback_shared`` true.
+   ``short`` false and ``fallback_shared`` true.  Unused by ``arm3_graph``.
 """
 from __future__ import annotations
 
@@ -40,6 +42,8 @@ try:
     from abacus_core.tuning.arm3 import spearman_scores, top_k_edges
 except ImportError:                          # STOP-1: the module does not exist yet
     spearman_scores = top_k_edges = None
+
+_BH_Q = 0.05
 
 _SEED = 20221126
 _MONTHS = 120
@@ -79,6 +83,36 @@ def _corr(cause: pd.Series, effect: pd.Series, rows: pd.PeriodIndex) -> float:
     if frame["cause"].nunique() < 2 or frame["effect"].nunique() < 2:
         return float("nan")
     return float(spearmanr(frame["cause"], frame["effect"]).statistic)
+
+
+def _corr_full(cause: pd.Series, effect: pd.Series, rows: pd.PeriodIndex) -> tuple[float, float, int]:
+    """Reference lag-1 Spearman ``(rho, p, n)``; NaNs when unusable."""
+    frame = _aligned(cause, effect, rows)
+    n_obs = len(frame)
+    if n_obs < _MIN_OBSERVATIONS:
+        return float("nan"), float("nan"), n_obs
+    if frame["cause"].nunique() < 2 or frame["effect"].nunique() < 2:
+        return float("nan"), float("nan"), n_obs
+    result = spearmanr(frame["cause"], frame["effect"])
+    return float(result.statistic), float(result.pvalue), n_obs
+
+
+def _bh(p_values: Sequence[float], q: float = _BH_Q) -> tuple[bool, ...]:
+    """Independent BH, matching the notebook's ``bh_select`` step for step."""
+    values = np.asarray(p_values, dtype=float)
+    m = values.size
+    reject = np.zeros(m, dtype=bool)
+    if m == 0:
+        return tuple(reject.tolist())
+    order = np.argsort(values)
+    ranked = values[order]
+    ranks = np.arange(1, m + 1, dtype=float)
+    below = ranked <= (ranks / m) * q
+    reject_sorted = np.zeros(m, dtype=bool)
+    if below.any():
+        reject_sorted[: int(np.max(np.nonzero(below)[0])) + 1] = True
+    reject[order] = reject_sorted
+    return tuple(bool(flag) for flag in reject)
 
 
 def _rank(scores: Mapping[tuple[str, str], float], k: int) -> _Ranked:
@@ -313,6 +347,24 @@ class EdgeCaseTests(unittest.TestCase):
         self.assertFalse(result.short)
 
 
+class BhTests(unittest.TestCase):
+    """DU-015: BH on Spearman p-values, not a density match to Arm 1."""
+
+    def test_bh_keeps_the_planted_small_p_values(self) -> None:
+        p_values = (0.001, 0.90, 0.002, 0.80)
+        self.assertEqual(_bh(p_values), (True, False, True, False))
+
+    def test_bh_keeps_nothing_when_every_p_is_large(self) -> None:
+        self.assertEqual(_bh((0.9, 0.8, 0.7)), (False, False, False))
+
+    def test_bh_on_an_empty_family_is_empty(self) -> None:
+        self.assertEqual(_bh(()), ())
+
+    def test_a_lone_p_at_q_is_kept_and_just_above_is_dropped(self) -> None:
+        self.assertEqual(_bh((0.05,)), (True,))
+        self.assertEqual(_bh((0.0500001,)), (False,))
+
+
 @unittest.skipUnless(spearman_scores is not None, "Arm 3 module not present yet")
 class Arm3AgreementTests(unittest.TestCase):
     """Cross-check the real module against this file's reference on one panel.
@@ -333,10 +385,23 @@ class Arm3AgreementTests(unittest.TestCase):
         self.assertEqual(set(actual), set(self.family))
         for pair in self.family:
             expected = self.scores[pair]
+            rho = actual[pair][0] if isinstance(actual[pair], tuple) else actual[pair]
             if math.isfinite(expected):
-                self.assertAlmostEqual(actual[pair], expected, places=12, msg=str(pair))
+                self.assertAlmostEqual(rho, expected, places=12, msg=str(pair))
             else:
-                self.assertFalse(math.isfinite(actual[pair]), pair)
+                self.assertFalse(math.isfinite(rho), pair)
+
+    def test_full_scores_keep_the_reference_p_value(self) -> None:
+        actual = spearman_scores(self.family, self.panel, self.rows, corr=_corr_full)
+        for pair in self.family:
+            expected = _corr_full(self.panel[pair[0]], self.panel[pair[1]], self.rows)
+            self.assertEqual(len(actual[pair]), 3, pair)
+            for index in range(3):
+                left, right = actual[pair][index], expected[index]
+                if isinstance(left, float) and not math.isfinite(left):
+                    self.assertFalse(math.isfinite(float(right)), pair)
+                else:
+                    self.assertAlmostEqual(float(left), float(right), places=12, msg=str(pair))
 
     def test_top_k_agrees_for_several_k_including_the_tie(self) -> None:
         actual_scores = spearman_scores(self.family, self.panel, self.rows, corr=_corr)
@@ -358,6 +423,15 @@ class Arm3AgreementTests(unittest.TestCase):
         self.assertEqual(tuple(actual.edges), expected.edges)
         self.assertTrue(actual.short)
         self.assertFalse(actual.fallback_shared)
+
+    def test_bh_on_the_module_scores_keeps_the_planted_lags(self) -> None:
+        actual = spearman_scores(self.family, self.panel, self.rows, corr=_corr_full)
+        finite = [pair for pair in self.family if math.isfinite(actual[pair][1])]
+        reject = _bh([actual[pair][1] for pair in finite])
+        survivors = {pair for pair, keep in zip(finite, reject) if keep}
+        for pair in _PLANTED:
+            self.assertIn(pair, finite, pair)
+            self.assertIn(pair, survivors, pair)
 
 
 if __name__ == "__main__":

@@ -147,9 +147,16 @@ def main() -> int:
     if statsmodels.__version__ != "0.14.6":
         print(f"STOP-C1 statsmodels {statsmodels.__version__}")
         return 3
-    if OUT_PATH.exists():
+    rewrite = os.environ.get("ABACUS_REWRITE_FROZEN") == "1"
+    if OUT_PATH.exists() and not rewrite:
         print("STOP: the Arm 2 FFD freeze already exists; it is not rerun")
         return 2
+    if OUT_PATH.exists() and rewrite:
+        old_text = OUT_PATH.read_text(encoding="utf-8")
+        old_digest = hashlib.sha256(
+            canonical_config(json.loads(old_text)).encode("utf-8")
+        ).hexdigest()
+        print(f"REWRITE old sha256 {old_digest}")
 
     core = json.loads(CORE_PATH.read_text(encoding="utf-8"))
     meta = json.loads(META_PATH.read_text(encoding="utf-8"))
@@ -208,14 +215,11 @@ def main() -> int:
 
     levels = history_ns["represent_levels"](history, policies)
     target = core["node_set"]["target"]
-    eligible = {name: policies[name]["arm1_class"] == "dlog" and name != target for name in nodes}
+    eligible = {name: True for name in nodes}
     eligible_true = {name for name in nodes if eligible[name]}
-    eligible_expected = set(nodes) - {target} - {
-        name for name in nodes if policies[name]["arm1_class"] != "dlog"
-    }
     print(f"eligible {len(eligible_true)} {sorted(eligible_true)}")
-    assert len(eligible_true) == 20, f"eligible count {len(eligible_true)}, expected 20"
-    assert eligible_true == eligible_expected, "eligible set is not nodes - target - non-dlog"
+    assert len(eligible_true) == 30, f"eligible count {len(eligible_true)}, expected 30"
+    assert eligible_true == set(nodes), "eligible set is not every node"
 
     document = arm2_determination(levels, eligible=eligible)
 
@@ -224,12 +228,12 @@ def main() -> int:
     mask = a5_mask(document, levels, month_ends)
 
     headline = document["headline"]
+    cpi_d = float(document["series"][target]["d"])
     headline_text = (
-        f"Arm 2 V-7: {headline['below_one']} of {headline['eligible']} eligible series land below "
-        f"d* = 1 ({headline['below_one']} of {headline['predictors']} predictors in all); "
-        f"L_max = {document['l_max']:.1f}; cap rejected every d < 1 for "
-        f"{headline['cap_rejected_every_d']} series; the A-5 mask affects "
-        f"{mask['affected_folds']} of {mask['test_folds']} test folds."
+        f"Arm 2 V-7: {headline['below_one']} of {headline['eligible']} searched series land below "
+        f"d*=1; {target} d*={cpi_d:g}; L_max=92; cap rejected every d<1 for "
+        f"{headline['cap_rejected_every_d']} series; A-5: {mask['affected_folds']} of "
+        f"{mask['test_folds']} test folds."
     )
     document.update({
         "asof": "1999-12-31",
@@ -238,7 +242,8 @@ def main() -> int:
         "source": "data/derived-v5/master_events.csv",
         "target": target,
         "eligibility_rule": (
-            "arm1_class == 'dlog' and at least 84 observed months strictly before 2000"
+            "every node is eligible; a series with fewer than 84 observed months "
+            "strictly before 2000 is not searched (d = 1, reason below_floor)"
         ),
         "policies_digest": hashlib.sha256(
             canonical_config({name: policies[name]["arm1_class"] for name in nodes}).encode("utf-8")
@@ -263,7 +268,9 @@ def main() -> int:
         )
     print(f"eligible {headline['eligible']}")
     print(f"below_one {headline['below_one']}")
+    print(f"cpi_d {cpi_d}")
     print(f"l_max {document['l_max']:.1f}")
+    assert float(document["l_max"]) == 92.0, f"l_max {document['l_max']} is not DU-014's 92"
     print(f"cap_rejected_every_d {headline['cap_rejected_every_d']}")
     print(f"a5_test_folds {mask['test_folds']} affected {mask['affected_folds']}")
     print(f"a5_per_horizon {mask['per_horizon']}")

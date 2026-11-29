@@ -205,7 +205,7 @@ class StarterNotebookTest(unittest.TestCase):
         The Arm 2 V-7 recompute cell was added before t311 and is cheap (about 25 s), so
         the guard moves by exactly one.
         """
-        cells = json.loads(NOTEBOOK.read_text())["cells"]
+        cells = json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
         sources = ["".join(cell["source"]) for cell in cells if cell["cell_type"] == "code"]
         cwd_cells = [index for index, source in enumerate(sources) if "Path.cwd()" in source]
 
@@ -273,7 +273,7 @@ class StarterNotebookTest(unittest.TestCase):
         # rather than waiting for the full execution in tests/heavy.
         import json
 
-        cells = json.loads(NOTEBOOK.read_text())["cells"]
+        cells = json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]
         code = ["".join(cell["source"]) for cell in cells if cell["cell_type"] == "code"]
         self.assertEqual(sorted({name for source in code for name in forbidden_core_imports(source)}), [])
         core = [source for source in code if "abacus_core" in source]
@@ -365,7 +365,7 @@ def run_h2_cell():
     """Execute only the H2 count cell against synthetic folds and their PR-3.14 trim; no earlier cell runs."""
     import json
 
-    cells = {cell.get("id"): cell for cell in json.loads(NOTEBOOK.read_text())["cells"]}
+    cells = {cell.get("id"): cell for cell in json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]}
     source = "".join(cells[H2_CELL_ID]["source"])
     folds = h2_folds(3)
     namespace = {"t312_folds": folds, "t312_trim": {h: scoreable_validation_origins(f, h) for h, f in folds.items()},
@@ -413,7 +413,7 @@ HEADLESS_AND_DESIGN_BUILDERS = {
 def cell_source(cell_id):
     import json
 
-    cells = {cell.get("id"): cell for cell in json.loads(NOTEBOOK.read_text())["cells"]}
+    cells = {cell.get("id"): cell for cell in json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]}
     return "".join(cells[cell_id]["source"])
 
 
@@ -468,7 +468,11 @@ class JointExecutionCellsTest(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 args = calls[0].args
                 self.assertEqual(tuple(arg.id for arg in args[:2]), pair)             # one fold, one horizon
-                self.assertEqual(args[3].id, "cpi_pi_target_frames")                   # the whole mapping; the helper indexes it
+                # 6a.EXE may swap Arm 2 d*=0 onto log-CPI lead frames; the helper still indexes a mapping.
+                self.assertEqual(
+                    args[3].id,
+                    "t6a_targets" if cell_id == EXE_CELL_ID else "cpi_pi_target_frames",
+                )
                 self.assertEqual({kw.value.id for kw in calls[0].keywords if kw.arg == "lag_months"}, {"T425A_LAG"})
                 self.assertEqual({kw.arg for kw in calls[0].keywords} & {"labels", "label_known_at", "targets"}, set())
                 subscripted = {n.value.id for n in ast.walk(tree)
@@ -1582,7 +1586,7 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
                 self.assertTrue(out.is_dir())
                 with self.assertRaises(FileExistsError):                           # no resume: a rerun takes a new root
                     run_cell(ROOT_CELL_ID, {"ABACUS_6A_ROOT": str(out)}, {"PROJECT_ROOT": Path("/p")})
-        cells = [c.get("id") for c in json.loads(NOTEBOOK.read_text())["cells"]]
+        cells = [c.get("id") for c in json.loads(NOTEBOOK.read_text(encoding="utf-8"))["cells"]]
         self.assertLess(cells.index(ROOT_CELL_ID), cells.index("44052a88"))          # before the first freeze
         self.assertLess(cells.index("t6a24paired01"), cells.index(PERSIST_CELL_ID))
 

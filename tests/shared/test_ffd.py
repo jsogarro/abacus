@@ -21,18 +21,24 @@ import numpy as np
 import pandas as pd
 
 from abacus_core.tuning.ffd import (
+    ADF_MIN_OBSERVATIONS,
     D_GRID,
     FREEZE_SCHEMA,
-    L_MAX_QUANTILE,
+    FREEZE_WINDOW_MONTHS,
+    L_MAX,
     MIN_HISTORY_MONTHS,
     TAU,
     absent_series,
     adf_rejects,
     apply_arm2,
     arm2_determination,
+    extend_walk_panel,
     ffd_series,
     ffd_weights,
+    invert_ffd_step,
     natural_determination,
+    pi_h_from_log,
+    walk_arm2_h1,
 )
 
 SEED = 20221126
@@ -241,7 +247,12 @@ class DeterminationTests(unittest.TestCase):
         self.assertEqual(self.long_memory["reason"], "ok")
         self.assertGreater(float(self.long_memory["natural_d"]), 0.0)
         self.assertLess(float(self.long_memory["natural_d"]), 1.0)
-        self.assertEqual(self.long_memory["natural_d"], self.long_memory["d"])
+        # DU-014's L_max=92 rejects d=0.65 (l*=125) and binds this fixture to 0.95.
+        self.assertEqual(self.long_memory["natural_d"], 0.65)
+        self.assertGreater(int(self.long_memory["natural_l"]), L_MAX)
+        self.assertTrue(self.long_memory["cap_binding"])
+        self.assertEqual(self.long_memory["d"], 0.95)
+        self.assertLessEqual(int(self.long_memory["l"]), L_MAX)
 
     def test_a_series_where_nothing_rejects_takes_the_d_one_fallback(self) -> None:
         self.assertEqual(self.fallback["reason"], "ok")
@@ -281,24 +292,29 @@ class DeterminationTests(unittest.TestCase):
         self.assertEqual(len(walk["feasible"]) + len(infeasible), len(D_GRID))
         self.assertEqual(walk["feasible_range"], [min(walk["feasible"]), max(walk["feasible"])])
 
-    def test_l_max_is_the_recorded_percentile(self) -> None:
+    def test_l_max_is_the_du014_ceiling(self) -> None:
+        self.assertEqual(FREEZE_WINDOW_MONTHS, 120)
+        self.assertEqual(ADF_MIN_OBSERVATIONS, 28)
+        self.assertEqual(L_MAX, 92)
+        self.assertEqual(self.document["l_max"], float(L_MAX))
         searched = [
             self.entry(name)["natural_l"] for name in self.eligible if self.eligible[name]
             and self.entry(name)["reason"] == "ok"
         ]
         self.assertEqual(sorted(searched), [1, 79])
-        expected = float(np.percentile(searched, L_MAX_QUANTILE, method="linear"))
-        self.assertEqual(expected, 59.5)
-        self.assertEqual(self.document["l_max"], expected)
+        self.assertGreater(D110_BURN_IN[0.7], L_MAX)
+        self.assertLessEqual(D110_BURN_IN[0.75], L_MAX)
+        self.assertEqual(len(ffd_weights(0.7)) - 1, D110_BURN_IN[0.7])
+        self.assertEqual(len(ffd_weights(0.75)) - 1, D110_BURN_IN[0.75])
 
-    def test_the_cap_binds_where_it_rejects_a_d_the_adf_accepted(self) -> None:
+    def test_the_cap_does_not_bind_at_d_zero_point_seven_five(self) -> None:
         walk = self.entry("RW")
-        self.assertTrue(walk["cap_binding"])
         self.assertEqual(walk["natural_d"], 0.75)
-        self.assertEqual(walk["d"], 0.85)
-        self.assertGreater(float(walk["d"]), float(walk["natural_d"]))
+        self.assertEqual(walk["natural_l"], D110_BURN_IN[0.75])
+        self.assertLessEqual(walk["natural_l"], L_MAX)
+        self.assertFalse(walk["cap_binding"])
+        self.assertEqual(walk["d"], 0.75)
         self.assertLessEqual(walk["l"], float(self.document["l_max"]))
-        self.assertGreater(walk["natural_l"], float(self.document["l_max"]))
 
     def test_the_headline_counts_what_the_entries_record(self) -> None:
         headline = self.document["headline"]
@@ -316,7 +332,7 @@ class DeterminationTests(unittest.TestCase):
         rule = self.document["rule"]
         assert isinstance(rule, str)
         self.assertIn("A-6.3", rule)
-        self.assertIn("D-110", rule)
+        self.assertIn("DU-014", rule)
         self.assertTrue(rule.endswith("."))
 
     def test_natural_determination_records_every_testable_d(self) -> None:
@@ -380,6 +396,19 @@ class ApplicationTests(unittest.TestCase):
         pd.testing.assert_frame_equal(result[["SHORT", "TARGET"]], self.arm1[["SHORT", "TARGET"]],
                                       check_exact=True)
         self.assertFalse(result["RW"].equals(self.arm1["RW"]))
+
+    def test_d_star_zero_replaces_a_diff_column_with_the_represented_level(self) -> None:
+        identity = ffd_series(self.levels["CPI"], 0.0)
+        self.assertTrue(bool(pd.isna(identity.iloc[0])))
+        pd.testing.assert_series_equal(
+            identity.iloc[1:], self.levels["CPI"].iloc[1:], check_exact=True
+        )
+        result = apply_arm2(self.levels, self.arm1, self.mixed)
+        pd.testing.assert_series_equal(result["CPI"], identity, check_exact=True)
+        self.assertFalse(result["CPI"].iloc[1:].equals(self.arm1["CPI"].iloc[1:]))
+        pd.testing.assert_series_equal(
+            self.arm1["CPI"].iloc[1:], self.levels["CPI"].diff(1).iloc[1:], check_exact=True
+        )
 
     def test_the_inputs_are_not_mutated(self) -> None:
         levels = self.levels.copy(deep=True)
@@ -480,3 +509,96 @@ class WarmupTests(unittest.TestCase):
         result = apply_arm2(levels, levels.diff(1), config)["X"]
         self.assertTrue(result.iloc[:l_star].isna().all())
         self.assertTrue(result.iloc[l_star:].notna().all())
+
+
+class InvertTests(unittest.TestCase):
+    """DU-014: exact invert, convert, and the walk information set."""
+
+    D = 0.95
+
+    def setUp(self) -> None:
+        index = months(80)
+        rng = np.random.default_rng(SEED + 11)
+        self.log_cpi = pd.Series(rng.normal(size=len(index)).cumsum() + 5.0, index=index, name="CPI")
+        self.d = self.D
+        self.weights = ffd_weights(self.d)
+        self.z = ffd_series(self.log_cpi, self.d)
+
+    def test_invert_round_trips_ffd_away_from_the_burn_in(self) -> None:
+        burn_in = len(self.weights) - 1
+        for position in range(burn_in + 8, burn_in + 24):
+            month = self.log_cpi.index[position]
+            lags = [float(self.log_cpi.iloc[position - lag]) for lag in range(1, len(self.weights))]
+            recovered = invert_ffd_step(float(self.z.loc[month]), lags, self.weights)
+            self.assertAlmostEqual(recovered, float(self.log_cpi.iloc[position]), places=10)
+
+    def test_pi_h_matches_the_registered_formula(self) -> None:
+        origin = self.log_cpi.index[40]
+        for horizon in (1, 3, 6, 12):
+            later = origin + horizon
+            expected = (1200.0 / horizon) * (
+                float(self.log_cpi.loc[later]) - float(self.log_cpi.loc[origin])
+            )
+            self.assertEqual(
+                pi_h_from_log(float(self.log_cpi.loc[later]), float(self.log_cpi.loc[origin]), horizon),
+                expected,
+            )
+
+    def test_post_origin_predictors_are_absent_and_cpi_is_extended(self) -> None:
+        origin = self.log_cpi.index[40]
+        extra = origin + 1
+        panel = pd.DataFrame(
+            {
+                "CPI": self.log_cpi,
+                "OIL": pd.Series(np.arange(len(self.log_cpi), dtype=float), index=self.log_cpi.index),
+            }
+        )
+        leaked = panel.copy()
+        leaked.loc[extra, "OIL"] = 999.0
+        result = extend_walk_panel(
+            leaked, cpi="CPI", origin=origin, extra_log_cpi={extra: 1.5}, d=self.d
+        )
+        self.assertTrue(bool(pd.isna(result.loc[extra, "OIL"])))
+        self.assertTrue(result.loc[:origin, "OIL"].equals(panel.loc[:origin, "OIL"]))
+        self.assertFalse(bool(pd.isna(result.loc[extra, "CPI"])))
+        self.assertTrue(result.loc[:origin, "OIL"].equals(leaked.loc[:origin, "OIL"]))
+
+    def test_a_known_one_step_map_recovers_l_t_plus_h(self) -> None:
+        origin = self.log_cpi.index[50]
+        horizon = 3
+        known = self.log_cpi.loc[:origin]
+        truth_z = ffd_series(self.log_cpi, self.d)
+
+        def one_step(current: pd.Series) -> float:
+            next_month = current.index[-1] + 1
+            return float(truth_z.loc[next_month])
+
+        level_hat, pi_hat = walk_arm2_h1(known, horizon=horizon, d=self.d, one_step=one_step)
+        final = origin + horizon
+        self.assertAlmostEqual(level_hat, float(self.log_cpi.loc[final]), places=8)
+        self.assertAlmostEqual(
+            pi_hat,
+            pi_h_from_log(float(self.log_cpi.loc[final]), float(self.log_cpi.loc[origin]), horizon),
+            places=8,
+        )
+
+    def test_a_future_predictor_cannot_change_the_walk_panel(self) -> None:
+        origin = self.log_cpi.index[40]
+        extra = origin + 1
+        oil = pd.Series(np.arange(len(self.log_cpi), dtype=float), index=self.log_cpi.index)
+        clean = pd.DataFrame({"CPI": self.log_cpi, "OIL": oil})
+        dirty = clean.copy()
+        dirty.loc[extra:, "OIL"] = oil.loc[extra:] + 100.0
+        extra_log = {extra: float(self.log_cpi.loc[extra])}
+        left = extend_walk_panel(clean, cpi="CPI", origin=origin, extra_log_cpi=extra_log, d=self.d)
+        right = extend_walk_panel(dirty, cpi="CPI", origin=origin, extra_log_cpi=extra_log, d=self.d)
+        pd.testing.assert_frame_equal(left, right, check_exact=True)
+        self.assertTrue(left.loc[extra:, "OIL"].isna().all())
+
+    def test_invert_refuses_a_short_lag_window(self) -> None:
+        with self.assertRaises(ValueError):
+            invert_ffd_step(0.0, [1.0], self.weights)
+
+    def test_pi_h_refuses_a_non_positive_horizon(self) -> None:
+        with self.assertRaises(ValueError):
+            pi_h_from_log(1.0, 0.0, 0)

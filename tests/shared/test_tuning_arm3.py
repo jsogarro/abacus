@@ -1,12 +1,11 @@
-"""Arm 3: the correlation-matched graph (issues #116, #117).
+"""Arm 3: independent BH on lag-1 Spearman p-values (DU-015).
 
 Every expectation here is a rule stated in ``tests/shared/test_arm3_spearman_oracle.py``
 applied to a hand-built ``GraphRecord``: the family is the record's candidate
-list, ``k`` is its raw survivor count, and the ranking is
-``(-abs(rho), cause, effect)`` with no second family and no fallback of its own.
+list, selection is BH on finite Spearman p-values at ``q = BH_Q``, and empty
+after BH is D-028 on this ``z`` with ``arm="arm3"``.  ``k`` is a report fact.
 """
 import math
-import random
 import unittest
 
 import numpy as np
@@ -17,6 +16,7 @@ from abacus_core.model.edges import EdgeKey, build_edge_index
 from abacus_core.timing import FoldWindow
 from abacus_core.tuning import graph as graph_module
 from abacus_core.tuning.arm3 import (
+    BH_Q,
     MIN_OBSERVATIONS,
     REPORT_SCHEMA,
     SPEARMAN_LAG,
@@ -26,6 +26,7 @@ from abacus_core.tuning.arm3 import (
 )
 from abacus_core.tuning.controls import digest_of_graph
 from abacus_core.tuning.graph import GraphRecord
+from abacus_core.tuning.registry import BH_Q as REGISTRY_BH_Q
 
 NODES = ("ALPHA", "BETA", "GAMMA", "DELTA")
 HORIZON = 6
@@ -110,21 +111,6 @@ def record(
     )
 
 
-def arm1(window: FoldWindow, edges=FAMILY[:2]):
-    """Arm 1's final graph for ``window``: the object Arm 3 shares when ``k`` is 0."""
-    edgeset = EdgeSet(
-        fold=window,
-        edges=tuple(edges),
-        estimator="correlation",
-        arm="arm1",
-        lag_order=1,
-        estimation_start=window.train_start,
-        estimation_end=last_label_eligible_origin(window, HORIZON),
-        horizon=HORIZON,
-    )
-    return edgeset, build_edge_index(edgeset, NODES)
-
-
 def table_corr(table, seen=None):
     """A ``lead_lag_spearman``-shaped stub: ``(rho, p, n)`` looked up by pair."""
 
@@ -137,14 +123,60 @@ def table_corr(table, seen=None):
     return corr
 
 
-def refusing_corr(cause: pd.Series, effect: pd.Series, rows: pd.PeriodIndex):
-    raise AssertionError("Arm 3 must not score anything when k is zero")
+def bh_select(p, q=BH_Q):
+    """The notebook's ``bh_select``, copied so the tests do not import notebook state."""
+    values = np.asarray(p, dtype=float)
+    if values.ndim != 1:
+        raise ValueError("p must be one-dimensional")
+    if np.isnan(values).any():
+        raise ValueError("p contains NaN")
+    m = values.size
+    reject = np.zeros(m, dtype=bool)
+    adjusted = np.ones(m, dtype=float)
+    if m == 0:
+        return reject, adjusted
+    order = np.argsort(values)
+    ranked = values[order]
+    ranks = np.arange(1, m + 1, dtype=float)
+    below = ranked <= (ranks / m) * q
+    reject_sorted = np.zeros(m, dtype=bool)
+    if below.any():
+        reject_sorted[: int(np.max(np.nonzero(below)[0])) + 1] = True
+    raw = ranked * m / ranks
+    adjusted_sorted = np.minimum.accumulate(raw[::-1])[::-1]
+    adjusted_sorted = np.minimum(adjusted_sorted, 1.0)
+    reject[order] = reject_sorted
+    adjusted[order] = adjusted_sorted
+    return reject, adjusted
 
 
-def build(source_record, table=None, *, corr=None, window=None, source=None):
+FALLBACK_EDGES = (("DELTA", "ALPHA"),)
+
+
+def fallback_stub(z, fold_window, h, nodes, overlap_pairs):
+    """D-028 shape: an ``arm="arm1"`` EdgeSet the module must retag."""
+    edgeset = EdgeSet(
+        fold=fold_window,
+        edges=FALLBACK_EDGES,
+        estimator="correlation",
+        arm="arm1",
+        lag_order=1,
+        estimation_start=fold_window.train_start,
+        estimation_end=last_label_eligible_origin(fold_window, h),
+        horizon=h,
+        statistic={FALLBACK_EDGES[0]: 0.42},
+        excluded_pairs=frozenset(tuple(pair) for pair in overlap_pairs),
+    )
+    return edgeset, {"fallback": True}
+
+
+def refusing_fallback(*_args):
+    raise AssertionError("Arm 3 must not fall back when BH keeps a pair")
+
+
+def build(source_record, table=None, *, corr=None, window=None, fdr=bh_select, fallback=fallback_stub):
     """Run ``arm3_graph`` on the fixture panel."""
     window = fold(source_record.fold_id) if window is None else window
-    edgeset, index = arm1(window) if source is None else source
     return arm3_graph(
         record=source_record,
         z=PANEL,
@@ -154,10 +186,19 @@ def build(source_record, table=None, *, corr=None, window=None, source=None):
         overlap_pairs=(),
         rows=ROWS,
         corr=table_corr(table or {}) if corr is None else corr,
-        arm1_edgeset=edgeset,
-        arm1_edge_index=index,
-        arm1_fallback=source_record.fallback,
+        fdr=fdr,
+        fallback=fallback,
     )
+
+
+# Two pairs BH keeps at q=0.05 in a family of 12: p=0.001 and 0.002.
+# The rest sit at p=0.9, which BH drops. Rho ranks the kept pair first at 0.9.
+KEEP = {
+    ("ALPHA", "BETA"): (0.9, 0.001, 100),
+    ("BETA", "GAMMA"): (-0.7, 0.002, 100),
+}
+DROP = {pair: (0.5, 0.9, 100) for pair in FAMILY if pair not in KEEP}
+TABLE = {**DROP, **KEEP}
 
 
 class FamilyTests(unittest.TestCase):
@@ -169,48 +210,54 @@ class FamilyTests(unittest.TestCase):
         self.assertEqual(len(seen), len(set(seen)))
 
 
-class KTests(unittest.TestCase):
-    def test_k_is_the_raw_survivor_count(self) -> None:
-        table = {pair: (0.5, 0.01, 100) for pair in FAMILY}
-        three = build(record(raw_survivors=FAMILY[:3], final_edges=FAMILY[:6]), table)
-        self.assertEqual(three.report["k_matched"], 3)
-        self.assertEqual(len(three.edgeset.edges), 3)
-        five = build(record(raw_survivors=FAMILY[:5], final_edges=FAMILY[:6]), table)
-        self.assertEqual(five.report["k_matched"], 5)
-        self.assertEqual(len(five.edgeset.edges), 5)
+class SelectionTests(unittest.TestCase):
+    def test_bh_keeps_the_planted_small_p_values(self) -> None:
+        graph = build(record(raw_survivors=FAMILY[:3], final_edges=FAMILY[:6]), TABLE)
+        self.assertEqual(graph.edgeset.edges, (("ALPHA", "BETA"), ("BETA", "GAMMA")))
+        self.assertEqual(graph.report["n_arm1_survivors"], 3)
+        self.assertIs(graph.report["fallback"], False)
+        self.assertEqual(graph.report["n_edges"], 2)
+        self.assertNotIn("k_matched", graph.report)
 
-    def test_k_zero_returns_arm1s_final_graph_flagged(self) -> None:
+    def test_k_does_not_select_edges(self) -> None:
+        one = build(record(raw_survivors=FAMILY[:1], final_edges=FAMILY[:1]), TABLE)
+        five = build(record(raw_survivors=FAMILY[:5], final_edges=FAMILY[:6]), TABLE)
+        self.assertEqual(one.edgeset.edges, five.edgeset.edges)
+        self.assertEqual(one.report["n_arm1_survivors"], 1)
+        self.assertEqual(five.report["n_arm1_survivors"], 5)
+
+    def test_empty_after_bh_uses_this_z_fallback_tagged_arm3(self) -> None:
+        table = {pair: (0.4, 0.9, 100) for pair in FAMILY}
         source = record(
             raw_survivors=(),
             fallback=True,
             fallback_edges=FAMILY[:2],
             final_edges=FAMILY[:2],
         )
-        edgeset, index = arm1(fold())
-        graph = build(source, corr=refusing_corr, source=(edgeset, index))
-        self.assertIs(graph.edgeset, edgeset)
-        self.assertIs(graph.edge_index, index)
-        self.assertIs(graph.report["fallback_shared"], True)
-        self.assertEqual(graph.report["n_edges"], len(edgeset.edges))
-        self.assertEqual(graph.report["k_matched"], 0)
-        self.assertIsNone(graph.report["threshold"])
+        graph = build(source, table)
+        self.assertEqual(graph.edgeset.edges, FALLBACK_EDGES)
+        self.assertEqual(graph.edgeset.arm, "arm3")
+        self.assertIs(graph.report["fallback"], True)
+        self.assertEqual(graph.report["n_arm1_survivors"], 0)
+        self.assertNotEqual(graph.edgeset.edges, source.final_edges)
 
-    def test_top_k_is_invariant_to_the_family_order(self) -> None:
-        table = {
-            ("ALPHA", "BETA"): (0.9, 0.01, 100),
-            ("BETA", "GAMMA"): (-0.7, 0.01, 100),
-            ("GAMMA", "DELTA"): (0.4, 0.01, 100),
-            ("DELTA", "ALPHA"): (0.1, 0.01, 100),
-        }
-        survivors = FAMILY[:2]
-        baseline = build(record(raw_survivors=survivors, final_edges=FAMILY[:4]), table)
-        shuffled = random.Random(SEED).sample(list(FAMILY), len(FAMILY))
-        self.assertNotEqual(tuple(shuffled), FAMILY)
-        other = build(record(candidates=shuffled, raw_survivors=survivors,
-                             final_edges=FAMILY[:4]), table)
+    def test_arm1_fallback_graph_is_not_returned(self) -> None:
+        table = {pair: (0.4, 0.9, 100) for pair in FAMILY}
+        source = record(raw_survivors=FAMILY[:2], final_edges=FAMILY[:2])
+        graph = build(source, table)
+        self.assertIs(graph.report["fallback"], True)
+        self.assertEqual(graph.edgeset.arm, "arm3")
+        self.assertEqual(graph.edgeset.edges, FALLBACK_EDGES)
+
+    def test_bh_is_invariant_to_the_family_order(self) -> None:
+        source = record(raw_survivors=FAMILY[:2], final_edges=FAMILY[:4])
+        baseline = build(source, TABLE)
+        shuffled = tuple(reversed(FAMILY))
+        self.assertNotEqual(shuffled, FAMILY)
+        other = build(record(candidates=shuffled, raw_survivors=FAMILY[:2],
+                             final_edges=FAMILY[:4]), TABLE)
         self.assertEqual(other.edgeset.edges, baseline.edgeset.edges)
         self.assertEqual(other.report["graph_digest"], baseline.report["graph_digest"])
-        self.assertEqual(other.report["threshold"], baseline.report["threshold"])
 
 
 class RankingTests(unittest.TestCase):
@@ -240,12 +287,12 @@ class RankingTests(unittest.TestCase):
         self.assertFalse(ranked.fallback_shared)
         self.assertEqual(ranked.n_scored_pairs, 2)
 
-    def test_non_finite_scores_are_skipped(self) -> None:
-        table = {pair: (0.5, 0.01, 100) for pair in FAMILY}
+    def test_non_finite_p_values_never_reach_bh(self) -> None:
+        table = dict(TABLE)
         table[("GAMMA", "ALPHA")] = (float("nan"), float("nan"), 12)
         scores = spearman_scores(FAMILY, PANEL, ROWS, table_corr(table))
         self.assertEqual(set(scores), set(FAMILY))
-        self.assertFalse(math.isfinite(scores[("GAMMA", "ALPHA")]))
+        self.assertFalse(math.isfinite(scores[("GAMMA", "ALPHA")][1]))
         graph = build(record(raw_survivors=FAMILY[:3], final_edges=FAMILY[:6]), table)
         self.assertNotIn(("GAMMA", "ALPHA"), graph.edgeset.edges)
         self.assertNotIn(("GAMMA", "ALPHA"), graph.edgeset.statistic)
@@ -253,15 +300,8 @@ class RankingTests(unittest.TestCase):
 
 
 class EdgeSetTests(unittest.TestCase):
-    TABLE = {
-        ("ALPHA", "BETA"): (0.9, 0.01, 100),
-        ("BETA", "GAMMA"): (-0.7, 0.01, 100),
-        ("GAMMA", "DELTA"): (0.4, 0.01, 100),
-        ("DELTA", "ALPHA"): (0.1, 0.01, 100),
-    }
-
     def test_the_edge_set_and_edge_index_round_trip(self) -> None:
-        graph = build(record(raw_survivors=FAMILY[:3], final_edges=FAMILY[:6]), self.TABLE)
+        graph = build(record(raw_survivors=FAMILY[:3], final_edges=FAMILY[:6]), TABLE)
         edgeset = graph.edgeset
         index = graph.edge_index
         self.assertEqual(edgeset.estimator, "correlation")
@@ -270,7 +310,7 @@ class EdgeSetTests(unittest.TestCase):
         self.assertEqual(edgeset.lag_order, 1)
         self.assertEqual(index.key, EdgeKey("arm3", HORIZON, FOLD_ID, len(NODES)))
         self.assertEqual(index.node_ids, NODES)
-        self.assertEqual(index.edge_type.tolist(), [0, 0, 0])
+        self.assertEqual(index.edge_type.tolist(), [0, 0])
         rows = [tuple(column) for column in zip(*index.edge_index.tolist())]
         self.assertEqual(rows, sorted(rows))
         self.assertEqual(
@@ -278,17 +318,14 @@ class EdgeSetTests(unittest.TestCase):
             [(NODES.index(source), NODES.index(target)) for source, target in edgeset.edges],
         )
         self.assertEqual(set(edgeset.statistic), set(edgeset.edges))
-        self.assertEqual(
-            edgeset.edges,
-            (("ALPHA", "BETA"), ("BETA", "GAMMA"), ("GAMMA", "DELTA")),
-        )
+        self.assertEqual(edgeset.edges, (("ALPHA", "BETA"), ("BETA", "GAMMA")))
         for pair in edgeset.edges:
-            rho = self.TABLE[pair][0]
+            rho, p_value, _n = TABLE[pair]
             self.assertEqual(edgeset.statistic[pair], rho)
-            self.assertEqual(abs(edgeset.statistic[pair]), abs(rho))
+            self.assertEqual(edgeset.p_value[pair], p_value)
 
     def test_the_digest_matches_digest_of_graph(self) -> None:
-        graph = build(record(raw_survivors=FAMILY[:3], final_edges=FAMILY[:6]), self.TABLE)
+        graph = build(record(raw_survivors=FAMILY[:3], final_edges=FAMILY[:6]), TABLE)
         expected = digest_of_graph(
             graph.edge_index.edge_index, graph.edge_index.edge_type, NODES
         )
@@ -297,47 +334,55 @@ class EdgeSetTests(unittest.TestCase):
         self.assertEqual(graph.report["schema"], REPORT_SCHEMA)
         self.assertEqual(graph.report["arm"], "arm3")
         self.assertEqual(graph.report["n_edges"], len(graph.edgeset.edges))
-        self.assertIs(graph.report["fallback_shared"], False)
+        self.assertIs(graph.report["fallback"], False)
+
+    def test_bh_survivors_do_not_call_fallback(self) -> None:
+        build(
+            record(raw_survivors=FAMILY[:3], final_edges=FAMILY[:6]),
+            TABLE,
+            fallback=refusing_fallback,
+        )
 
 
 class ContractTests(unittest.TestCase):
     def test_a_record_for_another_key_is_refused(self) -> None:
-        table = {pair: (0.5, 0.01, 100) for pair in FAMILY}
         survivors = FAMILY[:2]
         with self.subTest("horizon"):
             other_horizon = record(raw_survivors=survivors, final_edges=FAMILY[:4],
                                    horizon=12)
             with self.assertRaises(ContractViolation):
-                build(other_horizon, table)
+                build(other_horizon, TABLE)
         with self.subTest("fold"):
             other_fold = record(raw_survivors=survivors, final_edges=FAMILY[:4], fold_id=7)
             with self.assertRaises(ContractViolation):
-                build(other_fold, table, window=fold(FOLD_ID))
+                build(other_fold, TABLE, window=fold(FOLD_ID))
 
     def test_a_record_whose_fallback_flag_disagrees_with_its_survivors_is_refused(self) -> None:
-        table = {pair: (0.5, 0.01, 100) for pair in FAMILY}
         with self.subTest("survivors but flagged fallback"):
             flagged = record(raw_survivors=FAMILY[:3], final_edges=FAMILY[:2],
                              fallback=True, fallback_edges=FAMILY[:2])
             with self.assertRaises(ContractViolation):
-                build(flagged, table)
+                build(flagged, TABLE)
         with self.subTest("no survivors but not flagged"):
             unmarked = record(raw_survivors=(), final_edges=(), fallback=False)
             with self.assertRaises(ContractViolation):
-                build(unmarked, table)
+                build(unmarked, TABLE)
 
 
 class ConstantTests(unittest.TestCase):
     def test_min_observations_matches_the_fallback_constant(self) -> None:
         self.assertEqual(MIN_OBSERVATIONS, graph_module.FALLBACK_MIN_OBSERVATIONS)
         self.assertEqual(MIN_OBSERVATIONS, 30)
+        self.assertEqual(BH_Q, REGISTRY_BH_Q)
+        self.assertEqual(BH_Q, 0.05)
 
-    def test_spearman_scores_keeps_the_family_order(self) -> None:
+    def test_spearman_scores_keeps_the_family_order_and_the_p_value(self) -> None:
         seen = []
         scores = spearman_scores(FAMILY, PANEL, ROWS, table_corr({}, seen))
         self.assertEqual(seen, list(FAMILY))
         self.assertEqual(tuple(scores), FAMILY)
-        self.assertTrue(all(not math.isfinite(rho) for rho in scores.values()))
+        self.assertTrue(all(not math.isfinite(rho) for rho, _p, _n in scores.values()))
+        self.assertTrue(all(not math.isfinite(p_value) for _rho, p_value, _n in scores.values()))
 
     def test_a_non_finite_rho_stays_in_the_ledger_but_is_never_ranked(self) -> None:
         table = {("ALPHA", "BETA"): (float("nan"), float("nan"), 40)}
@@ -345,7 +390,7 @@ class ConstantTests(unittest.TestCase):
         pairs = (("ALPHA", "BETA"), ("BETA", "ALPHA"))
         scores = spearman_scores(pairs, PANEL, ROWS, table_corr(table))
         self.assertEqual(tuple(scores), pairs)
-        self.assertFalse(math.isfinite(scores[("ALPHA", "BETA")]))
+        self.assertFalse(math.isfinite(scores[("ALPHA", "BETA")][0]))
         ranked = top_k_edges(scores, 2)
         self.assertEqual(ranked.edges, (("BETA", "ALPHA"),))
         self.assertEqual(ranked.n_scored_pairs, 1)

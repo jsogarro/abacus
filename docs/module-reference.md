@@ -5397,19 +5397,18 @@ data.
 
 ### tuning/ffd.py — Task 3.1.5
 
-Arm 2 of the graph ablation (D-110, A-6.3 steps 1-3): MLDP fractional
-differencing of the log levels. Arm 2 keeps Arm 1's folds, horizons, floors,
-candidate family and Granger and neural machinery and changes one thing — the
-FFD-eligible predictors enter the cause side as a fractional difference of
-their **log level** instead of Arm 1's first difference. The module owns the
-operator, the ADF decision, the one-time `d*`/`l*`/`L_max` determination and
-the application of that freeze to a panel. It deliberately does not take a
-second logarithm (the caller hands in `represent_levels` output, already the
-log level), does not touch the target, an ineligible node or any `d == 1`
-series, does not impute, interpolate or look ahead, and does not read a file,
-materialize data or fit anything — importing it does no work beyond binding
-its constants. The freeze document itself is written by
-`scripts/task_3_1_5_freeze_arm2.py`.
+Arm 2 of the graph ablation (DU-014, A-6.3 steps 1-3): MLDP fractional
+differencing of represented levels. Arm 2 keeps Arm 1's folds, horizons, floors,
+candidate family and Granger and neural machinery and changes the transform —
+every node is eligible, FFD is of the represented level (never Δlog, never
+π^h), and CPI's one `d*` also selects the training label. The module owns the
+operator, the ADF decision, the one-time `d*`/`l*`/`L_max` determination, the
+application of that freeze to a panel, and the exact invert / convert / walk
+helpers. It deliberately does not take a second logarithm (the caller hands in
+`represent_levels` output), does not FFD π^h, does not impute, interpolate,
+look ahead or invert with a lag, and does not read a file, materialize data or
+fit anything — importing it does no work beyond binding its constants. The
+freeze document itself is written by `scripts/task_3_1_5_freeze_arm2.py`.
 
 ### Public API
 
@@ -5419,8 +5418,10 @@ its constants. The freeze document itself is written by
   range(21))`: the frozen search grid `0.00, 0.05, …, 1.00`.
 - `MIN_HISTORY_MONTHS: Final[int] = 84`: D-110's history floor — a series needs
   this many of its own observed months before it is searched.
-- `L_MAX_QUANTILE: Final[float] = 75.0`: the percentile of the natural `l*`
-  that defines `L_max`.
+- `FREEZE_WINDOW_MONTHS: Final[int] = 120`: the V-7 freeze window 1990-01
+  through 1999-12.
+- `L_MAX: Final[int] = 92`: DU-014's lookback cap, `FREEZE_WINDOW_MONTHS -
+  ADF_MIN_OBSERVATIONS`. Not a percentile.
 - `ADF_MAXLAG: Final[int] = 12`, `ADF_ALPHA: Final[float] = 0.05`: the ADF lag
   ceiling and the decision rule (reject iff `p < 0.05`), identical to the
   notebook's `arm1_determination`.
@@ -5451,6 +5452,17 @@ its constants. The freeze document itself is written by
   Mapping[str, pd.Period], window_start: pd.Period) -> tuple[str, ...]`: the
   A-5/PR-4.5 trigger — sorted names of transformed series whose first training
   month falls before `start + l`.
+- `invert_ffd_step(z_hat: float, lags: Sequence[float], weights: Sequence[float])
+  -> float`: one exact undo, `L_t = z_t − Σ_{k≥1} w_k L_{t−k}` with `w_0 = 1`.
+  No padding and no last-observation carry-forward.
+- `pi_h_from_log(level_hat: float, level_origin: float, horizon: int) -> float`:
+  registered π^h, `(1200/h)[L̂_{t+h} − L_t]`.
+- `extend_walk_panel(panel, *, cpi, origin, extra_log_cpi, d, tau=TAU) ->
+  pd.DataFrame`: one walk step's feature frame — only CPI is extended; later
+  predictor months are absent (no LOCF).
+- `walk_arm2_h1(log_cpi_through_t, *, horizon, d, one_step, tau=TAU) ->
+  tuple[float, float]`: walk `horizon` one-step FFD forecasts from a single
+  origin and return `(L_{t+h}, π^h)`.
 
 ### Invariants
 
@@ -5471,42 +5483,42 @@ its constants. The freeze document itself is written by
   than …" / "sample size is too short" `ValueError`
   (`src/abacus_core/tuning/ffd.py:187`); the grid point is recorded under
   `infeasible` and the search continues. Any other ADF failure raises.
-- **`L_max` is the 75th percentile over every searched series.** The percentile
-  is taken over the `natural_l` of everything in `searched`
-  (`src/abacus_core/tuning/ffd.py:346`), which is appended for every eligible series
-  at or above the history floor (`src/abacus_core/tuning/ffd.py:341`) — including
-  those whose natural `d*` is already 1 — not over the series that ended below
-  the cap.
+- **`L_max` is the DU-014 constant 92.** `arm2_determination` writes
+  `float(L_MAX)` (`src/abacus_core/tuning/ffd.py:352`); it is not a percentile
+  of the sample. On this grid `l*(0.70)=97` is freeze-infeasible and
+  `l*(0.75)=79` is the longest admitted memory.
 - **`d = 1` keeps Arm 1's column.** Only a series that is both eligible and at
-  `d < 1` is transformed (`src/abacus_core/tuning/ffd.py:446`) and the result starts
-  as a copy of Arm 1's frame (`src/abacus_core/tuning/ffd.py:450`), so a `d = 1`
+  `d < 1` is transformed (`src/abacus_core/tuning/ffd.py:449`) and the result starts
+  as a copy of Arm 1's frame (`src/abacus_core/tuning/ffd.py:453`), so a `d = 1`
   series never picks up an FFD burn-in and every other column stays Arm 1's,
-  bit for bit.
+  bit for bit. `d = 0` replaces Arm 1's difference with the represented level.
+- **The walk does not carry predictors forward.** `extend_walk_panel` blanks
+  every non-CPI column after the origin (`src/abacus_core/tuning/ffd.py:538`);
+  `walk_arm2_h1` inverts only with origin-known and previously inverted log CPI.
 
 ### Tests
 
-`tests/shared/test_ffd.py` (37 cases, five classes): `OperatorTests` pins the
-weight recursion at both ends of the grid, the grid refusal and the operator's
-NaN and burn-in behaviour; `AdfDecisionTests` pins the reject/refuse decision
-and the infeasible readings; `DeterminationTests` pins the two passes, the
-history floor, the ineligibility reasons, `L_max` and `cap_binding`;
-`ApplicationTests` pins that only eligible `d < 1` columns move and that both
-inputs survive unchanged; `AbsenceTests` pins the closed window boundary and
-that a `d == 1`, ineligible or below-floor series is never absent.
+`tests/shared/test_ffd.py`: `OperatorTests` pins the weight recursion at both
+ends of the grid, the grid refusal and the operator's NaN and burn-in
+behaviour; `AdfDecisionTests` pins the reject/refuse decision and the
+infeasible readings; `DeterminationTests` pins the two passes, the history
+floor, `L_max = 92` and `cap_binding`; `ApplicationTests` pins that only
+eligible `d < 1` columns move, including `d* = 0` replacing a difference with
+the represented level; `AbsenceTests` pins the closed window boundary;
+`InvertTests` pins exact invert round-trip, the registered π^h convert, the
+walk information set, and that a future predictor cannot change the walk
+panel.
 
 ### tuning/arm3.py — Tasks 3.3.1, 3.3.2
 
-Arm 3 of the graph ablation: the correlation-matched graph (issues #116,
-#117). Arm 3 keeps Arm 1's fold, horizon, floor and candidate family and
-replaces only the estimator — the graph becomes the `k` strongest lag-1
-Spearman pairs, with `k` equal to the number of edges Arm 1's own BH filter
-kept. It does not re-estimate Arm 1 (the `GraphRecord` is an input and its
-final graph is never recomputed), does not choose `k` (the record's raw
-survivor count is the only source), does not fall back to a second family,
-and computes no correlation of its own: the caller supplies `corr` — the
-notebook's `lead_lag_spearman` — so the lag alignment, the 30-observation
-floor and the constant-side guard live there, not here. It reads no file,
-touches no notebook state and no Granger code.
+Arm 3 of the graph ablation (DU-015, issues #116, #117). Arm 3 keeps Arm 1's
+fold, horizon, floor and candidate family and replaces only the estimator —
+independent BH on lag-1 Spearman p-values at `q = BH_Q = 0.05`. Empty after
+BH is D-028 `fallback_edgeset` on Arm 3's own `z`, tagged `arm="arm3"`. It
+does not re-estimate Arm 1, does not use Arm 1's survivor count to select
+edges, does not share Arm 1's fallback graph, and copies neither BH nor
+Spearman: the caller supplies `corr`, `fdr` (the notebook's `bh_select`) and
+`fallback`. `top_k_edges` remains for tests and is unused by `arm3_graph`.
 
 - `SPEARMAN_LAG: Final[int] = 1`: the lag the frozen rule prescribes,
   `cause[t-1]` against `effect[t]`.
@@ -5515,63 +5527,36 @@ touches no notebook state and no Granger code.
   `registry.FALLBACK_MIN_OBSERVATIONS`. Arm 3 never applies it, because
   `corr` owns the floor; the constant is stated here so a drift is visible in
   one place.
+- `BH_Q`: re-exported from `tuning.registry` (`0.05`).
 - `REPORT_SCHEMA: Final[str] = "abacus-arm3-report-v1"`: the schema tag of the
   per-key report dict.
 - `class RankedEdges(edges, threshold, ties_at_threshold, short,
-  fallback_shared, n_scored_pairs)`: one family's top-`k` ranking with the
-  threshold reported beside it. `threshold` is the `|rho|` of the last pair
-  actually returned, so a short `k` reports the weakest pair it kept; it is
-  NaN when nothing was returned.
+  fallback_shared, n_scored_pairs)`: one family's top-`k` ranking. Unused by
+  `arm3_graph` after DU-015.
 - `class Arm3Graph(edgeset, edge_index, report)`: one key's graph — the
   `EdgeSet` contract object, the tensors `model.edges.build_edge_index`
   builds from it, and the plain-dict report of facts.
-- `spearman_scores(family: Sequence[tuple[str, str]], z: pd.DataFrame |
-  Mapping[str, pd.Series[float]], rows: pd.PeriodIndex, corr: _CorrelationFn)
-  -> dict[tuple[str, str], float]`: scores every pair in `family`, in the
-  order given, one ledger entry per pair. A pair `corr` cannot score keeps a
-  non-finite rho rather than being dropped, so the untestable share of the
-  family stays visible.
-- `top_k_edges(scores: Mapping[tuple[str, str], float], k: int) ->
-  RankedEdges`: rank, keep the first `k`, report the rest. Refuses a negative
-  or non-integer `k`; a `k` past the scored count keeps everything and sets
-  `short`; `k == 0` is the shared-fallback marker — no edges, a NaN
-  threshold, no ties.
-- `arm3_graph(*, record: GraphRecord, z: pd.DataFrame | Mapping[str,
-  pd.Series[float]], fold: FoldWindow, horizon: int, nodes: Sequence[str],
-  overlap_pairs: Sequence[tuple[str, str]], rows: pd.PeriodIndex, corr:
-  _CorrelationFn, arm1_edgeset: EdgeSet, arm1_edge_index: EdgeIndex,
-  arm1_fallback: bool) -> Arm3Graph`: one `(fold, horizon, floor)` key's graph
-  and report. Refuses a record from another fold or horizon and a record whose
-  fallback flag disagrees with its survivor count.
-- **`k` is `len(record.raw_survivors)`.** Arm 1's BH survivor count
-  (`src/abacus_core/tuning/arm3.py:198`), not its final edge count and not a
-  parameter; the record's own `fallback` flag must agree with `k == 0`
-  (`src/abacus_core/tuning/arm3.py:199`).
+- `spearman_scores(...) -> dict[tuple[str, str], tuple[float, float, int]]`:
+  scores every pair in `family`, keeping `(rho, p, n)`. A pair `corr` cannot
+  score stays in the ledger with a non-finite p rather than being dropped.
+- `top_k_edges(scores, k) -> RankedEdges`: rank by `(-abs(rho), cause,
+  effect)`, keep the first `k`. Unused by `arm3_graph`.
+- `arm3_graph(*, record, z, fold, horizon, nodes, overlap_pairs, rows, corr,
+  fdr, fallback) -> Arm3Graph`: BH on finite Spearman p-values of
+  `record.candidates`; empty after BH calls `fallback` on this `z` and tags
+  the EdgeSet `arm="arm3"`. `n_arm1_survivors` is a report fact.
+- **Selection is BH, not top-k.** `_bh_survivors` feeds finite p-values to
+  `fdr` (`src/abacus_core/tuning/arm3.py:196`) and keeps survivors in sorted
+  pair order (`src/abacus_core/tuning/arm3.py:202`).
+- **Empty after BH is Arm 3's own D-028.** `arm3_graph` never returns
+  Arm 1's EdgeSet (`src/abacus_core/tuning/arm3.py:254`).
 - **The family is `record.candidates`.** One family, not two
-  (`src/abacus_core/tuning/arm3.py:213`): there is no second family to pass,
-  so "one family" is true by construction.
-- **`k = 0` shares Arm 1's graph.** Arm 1 itself fell back to Spearman there,
-  so Arm 3 returns `arm1_edgeset`/`arm1_edge_index` unchanged — no second
-  estimate and no new `EdgeSet` — and marks `fallback_shared`
-  (`src/abacus_core/tuning/arm3.py:206`). Nothing is scored, so
-  `n_scored_pairs` is 0 rather than the family's size.
-- **The threshold is reported and never cut on.** Selection is the first `k`
-  of the ranking (`src/abacus_core/tuning/arm3.py:150`); the k-th `|rho|` is
-  computed for the report alone (`src/abacus_core/tuning/arm3.py:153`,
-  written at `src/abacus_core/tuning/arm3.py:237`) beside the count of pairs
-  tied at it. A short `k` never widens the selection.
-- **Ties break alphabetically.** The sort key is `(-abs(rho), cause, effect)`
-  (`src/abacus_core/tuning/arm3.py:149`), so the result cannot depend on the
-  order the family happened to be listed in.
-- Tests: `tests/shared/test_tuning_arm3.py` (14 cases, six classes) pins the
-  family and the `k` source, the ranking and its tie order, the `k = 0`
-  shared fallback, the `EdgeSet` fields (`estimator="correlation"`,
-  `arm="arm3"`, `lag_order=1`), the contract refusals and the module
-  constants; `tests/shared/test_arm3_spearman_oracle.py` (21 cases, five
-  classes) is the independent oracle — a hand-written Spearman on planted
-  structure, the score ledger, the ranking rules, the edge cases, and an
-  agreement class that drives `arm3_graph` against that oracle rather than
-  against itself.
+  (`src/abacus_core/tuning/arm3.py:250`).
+- Tests: `tests/shared/test_tuning_arm3.py` pins BH selection, own fallback
+  tagged `arm="arm3"`, that `k` does not select edges, the `EdgeSet` fields
+  and the contract refusals; `tests/shared/test_arm3_spearman_oracle.py` is
+  the independent oracle — planted Spearman, independent BH, ranking helper,
+  and agreement against `spearman_scores`.
 
 ### Tests
 

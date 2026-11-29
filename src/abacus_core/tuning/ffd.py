@@ -1,16 +1,17 @@
-"""Arm 2 of the graph ablation: MLDP fractional differencing of the log levels.
+"""Arm 2 of the graph ablation: MLDP fractional differencing of represented levels.
 
 Arm 2 keeps Arm 1's folds, horizons, floors, candidate family and Granger and
-neural machinery, and changes one thing: the FFD-eligible predictors enter the
-cause side as fractional differences of their **log level** rather than as Arm
-1's first difference.  The one-time determination is fixed before any number is
-seen (D-110, A-6.3 steps 1-3):
+neural machinery, and changes the transform: eligible series enter as fractional
+differences of their **represented level** rather than Arm 1's first difference.
+DU-014 (superseding D-110's class filter and percentile cap): every node is
+eligible, ``L_max`` is the 1990+ADF ceiling 92, and CPI's one ``d*`` also
+selects the training label.  The one-time determination is still A-6.3 steps
+1-3, recorded before any freeze number is seen:
 
-1. measure each series' natural ``d*`` and ``l*`` unconstrained — the smallest
-   ``d`` on the frozen grid whose ADF rejects at 5% — and take ``L_max`` as the
-   75th percentile of the natural ``l*`` over every eligible series;
+1. measure each searched series' natural ``d*`` and ``l*`` unconstrained — the
+   smallest ``d`` on the frozen grid whose ADF rejects at 5%;
 2. search the same grid and take ``d* = min{d : ADF rejects at d and
-   l*(d) <= L_max}``;
+   l*(d) <= L_max}`` with :data:`L_MAX` = 92;
 3. fall back to ``d = 1`` when no ``d`` qualifies.
 
 The operator is Lopez de Prado's: ``w_0 = 1``, ``w_k = -w_{k-1} * (d - k + 1) /
@@ -20,27 +21,25 @@ and every ``d`` in between is a new column with a burn-in of ``l*`` rows.
 
 It deliberately does not:
 
-* take a second logarithm — the caller hands in the already-represented panel,
-  which is the log level for a ``dlog`` series (``represent_levels``);
-* touch the target, a non-eligible node, or any ``d == 1`` series — those keep
-  Arm 1's own column bit for bit, because an FFD call at ``d = 1`` would carry a
-  two-month burn-in Arm 1 does not have;
-* impute, interpolate or look ahead — a NaN inside a row's window makes that row
-  NaN, and the weights run backwards from ``t`` only;
-* read a file, materialize data, fit anything or import notebook state, so
-  importing this module does no work beyond binding these constants.
+* take a second logarithm — the caller hands in the already-represented panel
+  (``represent_levels``);
+* FFD π^h or Δlog — the input is the represented level;
+* impute, interpolate, look ahead, or invert with a lag — a NaN inside a row's
+  window makes that row NaN; :func:`invert_ffd_step` undoes one month exactly;
+* read a file, materialize data, fit anything or import notebook state.
 
 The public surface is the operator (:func:`ffd_weights`, :func:`ffd_series`), the
 ADF decision (:func:`adf_rejects`), the two determination passes
 (:func:`natural_determination`, :func:`arm2_determination`), the application
-(:func:`apply_arm2`) and the A-5/PR-4.5 absence trigger
-(:func:`absent_series`).
+(:func:`apply_arm2`), the A-5/PR-4.5 absence trigger (:func:`absent_series`),
+and the label-path helpers (:func:`invert_ffd_step`, :func:`pi_h_from_log`,
+:func:`extend_walk_panel`, :func:`walk_arm2_h1`).
 """
 from __future__ import annotations
 
 import math
 import warnings
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final, cast
 
@@ -53,10 +52,11 @@ __all__ = (
     "TAU",
     "D_GRID",
     "MIN_HISTORY_MONTHS",
-    "L_MAX_QUANTILE",
+    "L_MAX",
     "ADF_MAXLAG",
     "ADF_ALPHA",
     "ADF_MIN_OBSERVATIONS",
+    "FREEZE_WINDOW_MONTHS",
     "FREEZE_SCHEMA",
     "ffd_weights",
     "ffd_series",
@@ -65,6 +65,10 @@ __all__ = (
     "arm2_determination",
     "apply_arm2",
     "absent_series",
+    "invert_ffd_step",
+    "pi_h_from_log",
+    "extend_walk_panel",
+    "walk_arm2_h1",
 )
 
 #: The MLDP truncation threshold: the first weight below it ends the expansion.
@@ -76,9 +80,6 @@ D_GRID: Final[tuple[float, ...]] = tuple(round(index / 20, 2) for index in range
 #: D-110's history floor: 84 months of a series' own observed history.
 MIN_HISTORY_MONTHS: Final[int] = 84
 
-#: D-110's ``L_max`` percentile over the natural ``l*`` of every eligible series.
-L_MAX_QUANTILE: Final[float] = 75.0
-
 #: ``arm1_determination``'s ADF lag ceiling.
 ADF_MAXLAG: Final[int] = 12
 
@@ -87,6 +88,12 @@ ADF_ALPHA: Final[float] = 0.05
 
 #: D-110's usable-observation floor for an ADF call on an FFD series.
 ADF_MIN_OBSERVATIONS: Final[int] = 28
+
+#: V-7 freeze window length in months (1990-01 through 1999-12).
+FREEZE_WINDOW_MONTHS: Final[int] = 120
+
+#: DU-014's lookback cap: freeze window minus the ADF observation floor.
+L_MAX: Final[int] = FREEZE_WINDOW_MONTHS - ADF_MIN_OBSERVATIONS
 
 #: Schema tag of the freeze document :func:`arm2_determination` returns.
 FREEZE_SCHEMA: Final[str] = "abacus-arm2-ffd-freeze-v1"
@@ -97,9 +104,9 @@ _MAX_WEIGHT_TERMS: Final[int] = 100_000
 
 #: The freeze document's one-sentence statement of the rule it implements.
 _RULE: Final[str] = (
-    "A-6.3 steps 1-3 as recorded in D-110: step 1 measures each eligible series' natural d* "
-    "and l* as the smallest grid d whose ADF p < 0.05; L_max is the 75th percentile of the "
-    "natural l* over every eligible series; step 2 takes d* = min{d : ADF rejects at d and "
+    "A-6.3 steps 1-3 as recorded in DU-014: step 1 measures each searched series' natural d* "
+    "and l* as the smallest grid d whose ADF p < 0.05; L_max is 92 (120 freeze months minus "
+    "ADF_MIN_OBSERVATIONS); step 2 takes d* = min{d : ADF rejects at d and "
     "l*(d) <= L_max}; step 3 falls back to d = 1 where no d qualifies."
 )
 
@@ -306,12 +313,11 @@ def arm2_determination(
 
     Pass 1 measures every eligible series with at least :data:`MIN_HISTORY_MONTHS`
     observed months; every other column is recorded at ``d = 1, l = 2`` with the
-    reason it was not searched.  Pass 2 takes ``l_max`` as the 75th percentile of
-    the natural ``l*`` over **every searched series** — including those whose
-    natural ``d*`` is already 1 — and then, per series, the smallest rejecting
-    ``d`` whose ``l*(d)`` clears that cap, else ``d = 1``.  ``cap_binding`` marks
-    a series whose chosen ``d`` is above its natural one, i.e. a ``d`` the cap
-    rejected that the ADF would have accepted.
+    reason it was not searched.  Pass 2 takes ``l_max`` as :data:`L_MAX` (92)
+    and then, per series, the smallest rejecting ``d`` whose ``l*(d)`` clears
+    that cap, else ``d = 1``.  ``cap_binding`` marks a series whose chosen
+    ``d`` is above its natural one, i.e. a ``d`` the cap rejected that the ADF
+    would have accepted.
 
     ``eligible`` must name exactly the columns of ``levels``: a missing or an
     extra name is a ``ValueError``, never a silently dropped column.
@@ -341,14 +347,9 @@ def arm2_determination(
             searched.append(name)
             natural[name] = _natural(values, tau)
 
-    # No searched series leaves the cap undefined; with nothing to compare against,
-    # no series is capped and every one of them would take the d = 1 fallback anyway.
-    l_max = (
-        float(np.percentile([natural[name].natural_l for name in searched], L_MAX_QUANTILE,
-                            method="linear"))
-        if searched
-        else math.nan
-    )
+    # No searched series leaves every column on the d = 1 fallback; the cap is
+    # still the DU-014 constant so a later freeze cannot silently change it.
+    l_max = float(L_MAX) if searched else math.nan
 
     series: dict[str, dict[str, object]] = {}
     ranges: dict[str, list[float | None]] = {}
@@ -426,11 +427,13 @@ def apply_arm2(
     """Arm 1's panel with the FFD-eligible ``d < 1`` columns replaced.
 
     ``levels`` is the already-represented panel (the log level for a ``dlog``
-    series), ``arm1_applied`` is Arm 1's output for the same index and columns,
-    and ``config`` is the freeze document.  Only a series that is both eligible
-    and at ``d < 1`` is transformed; every other column is Arm 1's, bit for bit,
-    because a ``d == 1`` series must not pick up an FFD burn-in.  Neither input
-    is mutated — the result is a fresh frame.
+    series, the raw level for a ``diff`` series), ``arm1_applied`` is Arm 1's
+    output for the same index and columns, and ``config`` is the freeze
+    document.  Only a series that is both eligible and at ``d < 1`` is
+    transformed, including ``d = 0`` which replaces Arm 1's difference with
+    the represented level (Invariant 13 identity).  Every other column is Arm
+    1's, bit for bit, because a ``d == 1`` series must not pick up an FFD
+    burn-in.  Neither input is mutated — the result is a fresh frame.
     """
     if not levels.index.equals(arm1_applied.index):
         raise ValueError("levels and arm1_applied must share one index")
@@ -479,3 +482,107 @@ def absent_series(
         if window_start < start + _count(entry, "l"):
             absent.append(name)
     return tuple(sorted(absent))
+
+
+def invert_ffd_step(
+    z_hat: float, lags: Sequence[float], weights: Sequence[float]
+) -> float:
+    """Undo one FFD observation: ``L_t = z_t - sum_{k>=1} w_k L_{t-k}``.
+
+    ``weights[0]`` must be 1.  ``lags[0]`` is ``L_{t-1}``, ``lags[1]`` is
+    ``L_{t-2}``, and so on; at least ``len(weights) - 1`` lags are required.
+    No padding and no last-observation carry-forward.
+    """
+    if len(weights) < 1:
+        raise ValueError("weights must include w_0")
+    if abs(float(weights[0]) - 1.0) > 1e-12:
+        raise ValueError("w_0 must be 1")
+    need = len(weights) - 1
+    if len(lags) < need:
+        raise ValueError(f"invert needs {need} lags, got {len(lags)}")
+    total = float(z_hat)
+    for k in range(1, len(weights)):
+        total -= float(weights[k]) * float(lags[k - 1])
+    return total
+
+
+def pi_h_from_log(level_hat: float, level_origin: float, horizon: int) -> float:
+    """Registered π^h from two log-CPI levels: ``(1200/h)(L_{t+h} - L_t)``."""
+    if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
+        raise ValueError("horizon must be a positive integer")
+    return (1200.0 / horizon) * (float(level_hat) - float(level_origin))
+
+
+def extend_walk_panel(
+    panel: pd.DataFrame,
+    *,
+    cpi: str,
+    origin: pd.Period,
+    extra_log_cpi: Mapping[pd.Period, float],
+    d: float,
+    tau: float = TAU,
+) -> pd.DataFrame:
+    """One walk step's feature frame: only CPI is extended; later predictor months are absent.
+
+    Rows at or before ``origin`` are copied.  After ``origin``, every non-CPI
+    column is NaN (no LOCF, no post-origin vintages).  CPI is the FFD at ``d``
+    of the log-CPI path that is real through ``origin`` and inverted afterwards
+    (``extra_log_cpi``).  ``panel[cpi]`` is the represented log CPI, not FFD.
+    """
+    if cpi not in panel.columns:
+        raise ValueError(f"{cpi}: not a column of the walk panel")
+    result = panel.copy()
+    after = result.index > origin
+    for column in result.columns:
+        if str(column) != cpi:
+            result.loc[after, column] = np.nan
+    log_cpi = panel[cpi].astype(float).copy()
+    for month, value in extra_log_cpi.items():
+        if month <= origin:
+            raise ValueError(f"{month}: extra log CPI must be strictly after the origin {origin}")
+        log_cpi.loc[month] = float(value)  # type: ignore[call-overload]  # PeriodIndex label
+    result[cpi] = ffd_series(log_cpi, d, tau)
+    return result
+
+
+def walk_arm2_h1(
+    log_cpi_through_t: pd.Series[float],
+    *,
+    horizon: int,
+    d: float,
+    one_step: Callable[[pd.Series[float]], float],
+    tau: float = TAU,
+) -> tuple[float, float]:
+    """Walk ``horizon`` one-step FFD forecasts from a single origin.
+
+    ``log_cpi_through_t`` is origin-known log CPI, last index ``t``.  ``one_step``
+    is given that series extended with inverted months and returns FFD at the
+    next month.  Returns ``(L_{t+h}, π^h)``.  Does not see other nodes.
+    """
+    if isinstance(horizon, bool) or not isinstance(horizon, int) or horizon < 1:
+        raise ValueError("horizon must be a positive integer")
+    series = log_cpi_through_t.astype(float)
+    if series.empty or bool(series.isna().iloc[-1]):
+        raise ValueError("log CPI through the origin must end on a finite value")
+    weights = ffd_weights(d, tau)
+    origin = series.index[-1]
+    path = {
+        period: float(series.loc[period])
+        for period in series.index
+        if pd.notna(series.loc[period])
+    }
+    current = series.copy()
+    for step in range(horizon):
+        z_hat = float(one_step(current))
+        next_month = origin + (step + 1)
+        lags = []
+        for lag in range(1, len(weights)):
+            lag_month = next_month - lag
+            if lag_month not in path:
+                raise ValueError(f"invert at {next_month} is missing lag {lag_month}")
+            lags.append(path[lag_month])
+        level = invert_ffd_step(z_hat, lags, weights)
+        path[next_month] = level
+        current.loc[next_month] = level
+    final_month = origin + horizon
+    return path[final_month], pi_h_from_log(path[final_month], path[origin], horizon)
