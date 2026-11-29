@@ -142,6 +142,38 @@ class RecordedBenchmarkTests(unittest.TestCase):
                                       headline_table(direct, required=common, **kwargs))
 
 
+    def test_matching_inline_frames_pass_the_audit_in_any_row_order(self):
+        self.write_both()
+        recorded = self.load()
+        inline = {m: recorded.frame(m).iloc[::-1].reset_index(drop=True) for m in ("matched_rw", "atkeson_ohanian")}
+        recorded.check_against_inline(inline)
+
+    def test_a_perturbed_forecast_fails_the_audit_naming_the_model(self):
+        self.write_both()
+        recorded = self.load()
+        inline = {m: recorded.frame(m) for m in ("matched_rw", "atkeson_ohanian")}
+        inline["matched_rw"].loc[1, "forecast"] += 1e-9
+        with self.assertRaisesRegex(RecordedBenchmarkError, "matched_rw.*forecast"):
+            recorded.check_against_inline(inline)
+
+    def test_a_missing_or_extra_row_fails_the_audit(self):
+        self.write_both()
+        recorded = self.load()
+        short = {"matched_rw": recorded.frame("matched_rw").iloc[1:]}
+        with self.assertRaisesRegex(RecordedBenchmarkError, "matched_rw.*rows"):
+            recorded.check_against_inline(short)
+
+    def test_nan_in_the_same_place_matches_and_in_another_place_does_not(self):
+        self.write_both()
+        recorded = self.load()
+        inline = {"matched_rw": recorded.frame("matched_rw")}
+        recorded.panel.loc[recorded.panel["model_id"] == "matched_rw", "target_value"] = float("nan")
+        with self.assertRaisesRegex(RecordedBenchmarkError, "target_value"):
+            recorded.check_against_inline(inline)
+        inline["matched_rw"]["target_value"] = float("nan")
+        recorded.check_against_inline(inline)
+
+
 class RealRecordedRootTests(unittest.TestCase):
     def test_real_arm1_panels_load_and_verify(self):
         recorded = load_recorded_benchmarks(RECORDED_ROOT, freeze_digest=RECORDED_FREEZE)

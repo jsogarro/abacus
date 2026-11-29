@@ -4,9 +4,11 @@ A recorded run holds ``panels/benchmarks-<period>/``; every panel is re-verified
 against the freeze, period and target it is meant to be scored under.
 """
 import json
+from collections.abc import Mapping
 from pathlib import Path
 from typing import NamedTuple
 
+import numpy as np
 import pandas as pd
 
 from abacus_core.model.artefacts import PANEL_MANIFEST, read_panel
@@ -37,6 +39,24 @@ class RecordedBenchmarks(NamedTuple):
     def scored(self, model_id: str) -> "pd.Series[bool]":
         """Whether each row of ``frame(model_id)`` was scored when the panel was recorded."""
         return self._model(model_id)["scored"].reset_index(drop=True)
+
+    def check_against_inline(self, frames: Mapping[str, pd.DataFrame], *, atol: float = 1e-12) -> None:
+        """Require each inline frame to equal the recorded rows of its model, up to row order and ``atol``.
+
+        The cheap benchmarks are recomputed from this tree's folds and targets, so equality is what shows the
+        recorded run belongs to them.
+        """
+        keys = ["fold_id", "h", "origin"]
+        for model_id, inline in frames.items():
+            recorded = self.frame(model_id).sort_values(keys).reset_index(drop=True)
+            inline = inline.loc[:, _FRAME_COLUMNS].sort_values(keys).reset_index(drop=True)
+            if len(recorded) != len(inline) or not recorded[keys].equals(inline[keys]):
+                raise RecordedBenchmarkError(
+                    f"{model_id}: the inline rows ({len(inline)}) are not the recorded rows ({len(recorded)})")
+            for column in ("target_value", "forecast"):
+                if not np.allclose(recorded[column].to_numpy(float), inline[column].to_numpy(float),
+                                   rtol=0.0, atol=atol, equal_nan=True):
+                    raise RecordedBenchmarkError(f"{model_id}: {column} differs from the recorded panel by more than {atol}")
 
 
 def load_recorded_benchmarks(
