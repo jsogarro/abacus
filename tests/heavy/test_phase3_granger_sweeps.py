@@ -74,5 +74,26 @@ class GrangerSweepTests(unittest.TestCase):
         print(f"D-035 reported: h=6 pass_rate {passed:.4f} gate none se {_rate_se(passed):.4f}", flush=True)
 
 
+class FullBuildTests(unittest.TestCase):
+    """The full 104-fold Phase 3 build reproduces the pinned EDGES_DIGEST (notebook 3.4.1)."""
+
+    def test_the_build_and_its_stored_copy_reproduce_the_pinned_edges_digest(self):
+        import tempfile
+
+        from abacus_core import arm1_graph
+        from abacus_core.model.graph_parallel import graph_workers
+        from abacus_core.phase3_build import build_phase3, load_phase3, write_phase3
+
+        root = Path(__file__).resolve().parents[2]
+        pinned = "ad3da7a483c2738af48bbbed962195c94a774434db8116bbf19ac43c7013c353"
+        build = build_phase3(root, workers=graph_workers())
+        self.assertEqual(build.edges_digest, pinned)
+        with tempfile.TemporaryDirectory() as scratch:
+            store = write_phase3(build, Path(scratch) / "store")
+            loaded = load_phase3(store, root)
+            self.assertEqual(loaded.tables_digest, build.tables_digest)
+            self.assertEqual(arm1_graph.edges_digest(loaded.final_edges()), pinned)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
