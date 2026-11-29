@@ -1,0 +1,2 @@
+condition,published,decimals,published_seed_range,mean_ratio,rounded,min,max,per_seed,match,seconds,run_status
+noise_e20,1.014,3,,1.0334,1.033,1.0131,1.0637,1.0131 1.0441 1.0302 1.0637 1.0159,False,64.1,stopped at mismatch: noise_e20
