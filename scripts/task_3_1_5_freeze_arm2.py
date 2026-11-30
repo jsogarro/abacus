@@ -228,10 +228,13 @@ def main() -> int:
     mask = a5_mask(document, levels, month_ends)
 
     headline = document["headline"]
-    cpi_d = float(document["series"][target]["d"])
+    cpi = document["series"][target]
+    assert cpi["reason"] == "inflation_representation", cpi["reason"]
+    assert float(cpi["d"]) == 1.0
+    searched = sum(1 for entry in document["series"].values() if entry["reason"] == "ok")
     headline_text = (
-        f"Arm 2 V-7: {headline['below_one']} of {headline['eligible']} searched series land below "
-        f"d*=1; {target} d*={cpi_d:g}; L_max=92; cap rejected every d<1 for "
+        f"Arm 2 V-7: {headline['below_one']} of {searched} FFD-searched series land below "
+        f"d*=1; {target} held at its Arm 1 log change; L_max=92; cap rejected every d<1 for "
         f"{headline['cap_rejected_every_d']} series; A-5: {mask['affected_folds']} of "
         f"{mask['test_folds']} test folds."
     )
@@ -242,7 +245,8 @@ def main() -> int:
         "source": "data/derived-v5/master_events.csv",
         "target": target,
         "eligibility_rule": (
-            "every node is eligible; a series with fewer than 84 observed months "
+            "CPIAUCNS stays at Arm 1's one-month log change and is not searched; "
+            "every other node is eligible. A series with fewer than 84 observed months "
             "strictly before 2000 is not searched (d = 1, reason below_floor)"
         ),
         "policies_digest": hashlib.sha256(
@@ -268,7 +272,7 @@ def main() -> int:
         )
     print(f"eligible {headline['eligible']}")
     print(f"below_one {headline['below_one']}")
-    print(f"cpi_d {cpi_d}")
+    print(f"cpi_reason {cpi['reason']}")
     print(f"l_max {document['l_max']:.1f}")
     assert float(document["l_max"]) == 92.0, f"l_max {document['l_max']} is not DU-014's 92"
     print(f"cap_rejected_every_d {headline['cap_rejected_every_d']}")

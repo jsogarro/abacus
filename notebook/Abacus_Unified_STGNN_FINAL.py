@@ -941,7 +941,7 @@ import hashlib
 
 from abacus_core.tuning.ffd import arm2_determination
 
-ARM2_FFD_CONFIG_SHA256 = "beddfc9c1b3caef7939e1dac51297876abaa02c01a234c8ca27bc4e6d86a3fe4"
+ARM2_FFD_CONFIG_SHA256 = "1938bdae953cfd4ef79c3ec44836a92133aab799cb2edd6d08a2ef27ec0588a9"
 
 _arm2_text = (t114a_PROJECT_ROOT / "config/frozen_arm2_ffd_v1.json").read_text(encoding="utf-8")
 ARM2_FFD_CONFIG = json.loads(_arm2_text)
@@ -959,12 +959,14 @@ assert _arm2_recomputed["l_max"] == ARM2_FFD_CONFIG["l_max"]
 assert _arm2_recomputed["l_max"] == 92
 assert _arm2_recomputed["tau"] == ARM2_FFD_CONFIG["tau"]
 assert _arm2_recomputed["grid"] == ARM2_FFD_CONFIG["grid"]
-_arm2_cpi_d = ARM2_FFD_CONFIG["series"][ARM2_FFD_CONFIG["target"]]["d"]
+_arm2_cpi = ARM2_FFD_CONFIG["series"][ARM2_FFD_CONFIG["target"]]
+assert _arm2_cpi["reason"] == "inflation_representation"
+assert _arm2_cpi["d"] == 1.0
 _arm2_tampered = json.loads(canonical_config(ARM2_FFD_CONFIG))
 _arm2_tampered["series"]["PPIACO"]["d"] = 1.0 if _arm2_tampered["series"]["PPIACO"]["d"] < 1.0 else 0.8
 assert hashlib.sha256(canonical_config(_arm2_tampered).encode("utf-8")).hexdigest() != ARM2_FFD_CONFIG_SHA256
 print(f"3.1.5-V7 ok: {ARM2_FFD_CONFIG['headline_text']}")
-print(f"3.1.5-V7 pin {ARM2_FFD_CONFIG_SHA256} l_max {ARM2_FFD_CONFIG['l_max']} CPI d*={_arm2_cpi_d}")
+print(f"3.1.5-V7 pin {ARM2_FFD_CONFIG_SHA256} l_max {ARM2_FFD_CONFIG['l_max']} CPIAUCNS held at its Arm 1 log change")
 
 
 # ## Step 2.1 - Temporal slicing and leakage control
@@ -5995,8 +5997,6 @@ import os
 import pickle
 import time
 
-from dataclasses import replace as dc_replace
-
 from abacus_core.experiment_contracts import EdgeSet, last_label_eligible_origin
 from abacus_core.model.device import device_class
 from abacus_core.model.graph_parallel import build_fixedb_refs, fit_workers, parallel_map
@@ -6008,9 +6008,7 @@ from abacus_core.model.walkforward import (
     device_timing, ensemble, map_forked, run_matrix,
 )
 from abacus_core.timing import VALIDATION_LABEL_BOUND
-from abacus_core.tuning.ffd import (
-    absent_series, apply_arm2, extend_walk_panel, invert_ffd_step, pi_h_from_log, walk_arm2_h1,
-)
+from abacus_core.tuning.ffd import absent_series, apply_arm2
 from abacus_core.tuning.arm3 import arm3_graph
 from abacus_core.tuning.bundle import fold_graph_from_record
 from abacus_core.tuning.graph import PairFamilyInputs, build_graphs_for_floors, fixedb_keys_for, load_graph_definitions
@@ -6100,32 +6098,6 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         raise ValueError("6a.EXE builds a floor other than 30 for the arms this build runs")
     t6a_arm2 = "arm2" in T6A_ARMS
     t6a_arm3 = "arm3" in T6A_ARMS
-    t6a_arm2_cpi_d = None
-    t6a_arm2_level_frames = None
-    if t6a_arm2:
-        t6a_arm2_cpi_d = float(ARM2_FFD_CONFIG["series"][ARM2_FFD_CONFIG["target"]]["d"])
-        print(f"6a.EXE arm2 CPI d*={t6a_arm2_cpi_d:g} (DU-014 label table)", flush=True)
-        if t6a_arm2_cpi_d == 0.0:
-            t6a_arm2_log = np.log(t312_fd_level.astype(float))
-            t6a_arm2_level_frames = {}
-            for t6a_h, t6a_frame in cpi_pi_target_frames.items():
-                t6a_copy = t6a_frame.copy()
-                t6a_origins = pd.PeriodIndex(pd.to_datetime(t6a_copy["origin"]), freq="M")
-                t6a_copy["target_value"] = [
-                    float(t6a_arm2_log.loc[month + t6a_h])
-                    if (month + t6a_h) in t6a_arm2_log.index and pd.notna(t6a_arm2_log.loc[month + t6a_h])
-                    else np.nan
-                    for month in t6a_origins
-                ]
-                t6a_arm2_level_frames[t6a_h] = t6a_copy
-        elif 0.0 < t6a_arm2_cpi_d < 1.0:
-            raise RuntimeError(
-                f"STOP-D: Arm 2 CPI d*={t6a_arm2_cpi_d:g} needs the h=1 GNN walk; FitResult is "
-                "pickle-only (spec 2.5). Helpers invert_ffd_step/walk_arm2_h1/extend_walk_panel "
-                "are tested. Wire the walk inside the worker; do not fit Arm 2 h>1 on pi^h."
-            )
-        elif t6a_arm2_cpi_d != 1.0:
-            raise RuntimeError(f"STOP-D: Arm 2 CPI d*={t6a_arm2_cpi_d:g} is not in {{0, 1}} or (0, 1)")
     t6a_extra_floors = sorted({s.df_floor for s in t6a_full_specs if s.df_floor != DF_FLOOR})
     # EDGE_INDEX holds floor 30 and Arm 1's raw survivors are not kept as a GraphRecord there, so an
     # Arm 3 run rebuilds floor 30 for its keys and asserts it against the pinned EDGE_INDEX below.
@@ -6361,11 +6333,8 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         else:
             graph = t6a_graph_at[(h, fold_id, floor)]
         edge_index, edge_type = graph.edge_index, graph.edge_type
-        t6a_targets = (
-            t6a_arm2_level_frames if arm == "arm2" and t6a_arm2_level_frames is not None else cpi_pi_target_frames
-        )
         return build_joint_fold_inputs_from_histories(
-            fold, h, panels, t6a_targets, t6a_target_nodes, edge_index, edge_type,
+            fold, h, panels, cpi_pi_target_frames, t6a_target_nodes, edge_index, edge_type,
             cpi_histories=t425b_cpi, component_histories=t425b_components, lag_months=T425A_LAG, arm=arm,
             n_short_lags=head[0], sd_window=head[1], df_floor=floor,
             auxiliary=t6a_aux_labels[(h, fold_id)],
@@ -6411,22 +6380,6 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                 for t6a_result in t6a_piece:
                     t6a_by_spec[t6a_result.spec] = t6a_result
             t6a_full = tuple(t6a_by_spec[t6a_spec] for t6a_spec in t6a_full_specs)
-            if t6a_arm2 and t6a_arm2_cpi_d == 0.0:
-                t6a_arm2_log = np.log(t312_fd_level.astype(float))
-                t6a_converted = []
-                for t6a_result in t6a_full:
-                    if t6a_result.spec.arm != "arm2":
-                        t6a_converted.append(t6a_result)
-                        continue
-                    t6a_forecasts = []
-                    for t6a_fc in t6a_result.forecasts:
-                        t6a_origin = pd.Timestamp(t6a_fc.origin).to_period("M")
-                        t6a_forecasts.append(dc_replace(
-                            t6a_fc,
-                            value=pi_h_from_log(float(t6a_fc.value), float(t6a_arm2_log.loc[t6a_origin]), t6a_fc.horizon),
-                        ))
-                    t6a_converted.append(t6a_result._replace(forecasts=tuple(t6a_forecasts)))
-                t6a_full = tuple(t6a_converted)
     finally:                                                          # a failed run must not leave the kernel pinned
         torch.use_deterministic_algorithms(t6a_deterministic)
         torch.set_num_threads(t6a_threads)

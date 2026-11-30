@@ -22,6 +22,7 @@ import pandas as pd
 
 from abacus_core.tuning.ffd import (
     ADF_MIN_OBSERVATIONS,
+    ARM1_INFLATION_SERIES,
     D_GRID,
     FREEZE_SCHEMA,
     FREEZE_WINDOW_MONTHS,
@@ -274,6 +275,25 @@ class DeterminationTests(unittest.TestCase):
         self.assertEqual(short["infeasible"], [])
         self.assertEqual(short["adf_p"], {})
         self.assertEqual(short["feasible_range"], [None, None])
+
+    def test_headline_cpi_stays_at_arm1_inflation(self) -> None:
+        index = months(MONTHS)
+        levels = pd.DataFrame({"CPIAUCNS": white_noise(MONTHS, SEED, "CPIAUCNS")}, index=index)
+        document = arm2_determination(levels, eligible={"CPIAUCNS": True})
+        entry = document["series"]["CPIAUCNS"]
+        self.assertEqual(ARM1_INFLATION_SERIES, ("CPIAUCNS",))
+        self.assertEqual(entry["reason"], "inflation_representation")
+        self.assertTrue(entry["eligible"])
+        self.assertEqual((entry["d"], entry["l"]), (1.0, 2))
+        self.assertEqual(entry["adf_p"], {})
+        self.assertEqual(document["headline"]["below_one"], 0)
+        arm1 = levels.diff(1)
+        held = apply_arm2(
+            levels,
+            arm1,
+            {"series": {"CPIAUCNS": {"eligible": True, "d": 0.0, "l": 1}}},
+        )
+        pd.testing.assert_frame_equal(held, arm1, check_exact=True)
 
     def test_an_ineligible_series_is_not_searched(self) -> None:
         target = self.entry("TARGET")

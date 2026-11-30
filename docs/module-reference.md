@@ -5400,8 +5400,9 @@ data.
 Arm 2 of the graph ablation (DU-014, A-6.3 steps 1-3): MLDP fractional
 differencing of represented levels. Arm 2 keeps Arm 1's folds, horizons, floors,
 candidate family and Granger and neural machinery and changes the transform —
-every node is eligible, FFD is of the represented level (never Δlog, never
-π^h), and CPI's one `d*` also selects the training label. The module owns the
+every node except headline CPI is eligible, FFD is of the represented level
+(never the headline index, never π^h), and the training label stays π^h.
+Headline CPI stays at Arm 1's one-month log change. The module owns the
 operator, the ADF decision, the one-time `d*`/`l*`/`L_max` determination, the
 application of that freeze to a panel, and the exact invert / convert / walk
 helpers. It deliberately does not take a second logarithm (the caller hands in
@@ -5422,6 +5423,9 @@ freeze document itself is written by `scripts/task_3_1_5_freeze_arm2.py`.
   through 1999-12.
 - `L_MAX: Final[int] = 92`: DU-014's lookback cap, `FREEZE_WINDOW_MONTHS -
   ADF_MIN_OBSERVATIONS`. Not a percentile.
+- `ARM1_INFLATION_SERIES: Final[tuple[str, ...]] = ("CPIAUCNS",)`: headline
+  CPI. The search does not run, and `apply_arm2` does not replace Arm 1's
+  column.
 - `ADF_MAXLAG: Final[int] = 12`, `ADF_ALPHA: Final[float] = 0.05`: the ADF lag
   ceiling and the decision rule (reject iff `p < 0.05`), identical to the
   notebook's `arm1_determination`.
@@ -5467,33 +5471,37 @@ freeze document itself is written by `scripts/task_3_1_5_freeze_arm2.py`.
 ### Invariants
 
 - **Invariant 13's two ends hold by construction.** The recursion
-  `w_k = -w_{k-1} * (d - k + 1) / k` at `src/abacus_core/tuning/ffd.py:132` gives
+  `w_k = -w_{k-1} * (d - k + 1) / k` at `src/abacus_core/tuning/ffd.py:151` gives
   `(1.0, -1.0, 0.0)` at `d = 1` — the exact first difference — and
-  `(1.0, -0.0)` at `d = 0`, the identity (`src/abacus_core/tuning/ffd.py:124`).
+  `(1.0, -0.0)` at `d = 0`, the identity (`src/abacus_core/tuning/ffd.py:143`).
 - **No look-ahead.** Every lag enters through `values.shift(lag)`
-  (`src/abacus_core/tuning/ffd.py:155`), so a value at `t` depends on `t` and earlier
+  (`src/abacus_core/tuning/ffd.py:174`), so a value at `t` depends on `t` and earlier
   only; there is no centring and no forward fill.
 - **The burn-in is explicit and exact.** The first `l*` rows are set to NaN
   rather than left to fall out of the shift
-  (`src/abacus_core/tuning/ffd.py:156`), and a NaN anywhere in a row's window makes
+  (`src/abacus_core/tuning/ffd.py:175`), and a NaN anywhere in a row's window makes
   that row NaN — nothing is imputed.
 - **An infeasible ADF is a recorded non-rejection, not a failure.** Fewer than
   `ADF_MIN_OBSERVATIONS` usable observations returns `None`
-  (`src/abacus_core/tuning/ffd.py:179`), as does statsmodels' "maxlag must be less
+  (`src/abacus_core/tuning/ffd.py:198`), as does statsmodels' "maxlag must be less
   than …" / "sample size is too short" `ValueError`
-  (`src/abacus_core/tuning/ffd.py:187`); the grid point is recorded under
+  (`src/abacus_core/tuning/ffd.py:208`); the grid point is recorded under
   `infeasible` and the search continues. Any other ADF failure raises.
+- **Headline CPI is not fractionally differenced.** `arm2_determination`
+  records `CPIAUCNS` with reason `inflation_representation`
+  (`src/abacus_core/tuning/ffd.py:356`) and `apply_arm2` skips that name
+  (`src/abacus_core/tuning/ffd.py:466`).
 - **`L_max` is the DU-014 constant 92.** `arm2_determination` writes
-  `float(L_MAX)` (`src/abacus_core/tuning/ffd.py:352`); it is not a percentile
+  `float(L_MAX)` (`src/abacus_core/tuning/ffd.py:369`); it is not a percentile
   of the sample. On this grid `l*(0.70)=97` is freeze-infeasible and
   `l*(0.75)=79` is the longest admitted memory.
 - **`d = 1` keeps Arm 1's column.** Only a series that is both eligible and at
-  `d < 1` is transformed (`src/abacus_core/tuning/ffd.py:449`) and the result starts
-  as a copy of Arm 1's frame (`src/abacus_core/tuning/ffd.py:453`), so a `d = 1`
+  `d < 1` is transformed (`src/abacus_core/tuning/ffd.py:469`) and the result starts
+  as a copy of Arm 1's frame (`src/abacus_core/tuning/ffd.py:473`), so a `d = 1`
   series never picks up an FFD burn-in and every other column stays Arm 1's,
   bit for bit. `d = 0` replaces Arm 1's difference with the represented level.
 - **The walk does not carry predictors forward.** `extend_walk_panel` blanks
-  every non-CPI column after the origin (`src/abacus_core/tuning/ffd.py:538`);
+  every non-CPI column after the origin (`src/abacus_core/tuning/ffd.py:557`);
   `walk_arm2_h1` inverts only with origin-known and previously inverted log CPI.
 
 ### Tests

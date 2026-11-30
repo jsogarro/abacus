@@ -3,9 +3,12 @@
 Arm 2 keeps Arm 1's folds, horizons, floors, candidate family and Granger and
 neural machinery, and changes the transform: eligible series enter as fractional
 differences of their **represented level** rather than Arm 1's first difference.
-DU-014 (superseding D-110's class filter and percentile cap): every node is
-eligible, ``L_max`` is the 1990+ADF ceiling 92, and CPI's one ``d*`` also
-selects the training label.  The one-time determination is still A-6.3 steps
+DU-014 (superseding D-110's class filter and percentile cap): every node except
+the headline price index is eligible, ``L_max`` is the 1990+ADF ceiling 92, and
+the training label stays Arm 1's inflation, pi^h.  Headline CPI
+(:data:`ARM1_INFLATION_SERIES`) is already that inflation: its node is the
+one-month log change and it is not searched.  The one-time determination is
+still A-6.3 steps
 1-3, recorded before any freeze number is seen:
 
 1. measure each searched series' natural ``d*`` and ``l*`` unconstrained — the
@@ -23,7 +26,9 @@ It deliberately does not:
 
 * take a second logarithm — the caller hands in the already-represented panel
   (``represent_levels``);
-* FFD π^h or Δlog — the input is the represented level;
+* fractionally difference headline CPI or pi^h — the index is already Arm 1's
+  inflation, and the label stays pi^h;
+* FFD a series that is already a log change — the input is the represented level;
 * impute, interpolate, look ahead, or invert with a lag — a NaN inside a row's
   window makes that row NaN; :func:`invert_ffd_step` undoes one month exactly;
 * read a file, materialize data, fit anything or import notebook state.
@@ -53,6 +58,7 @@ __all__ = (
     "D_GRID",
     "MIN_HISTORY_MONTHS",
     "L_MAX",
+    "ARM1_INFLATION_SERIES",
     "ADF_MAXLAG",
     "ADF_ALPHA",
     "ADF_MIN_OBSERVATIONS",
@@ -95,6 +101,10 @@ FREEZE_WINDOW_MONTHS: Final[int] = 120
 #: DU-014's lookback cap: freeze window minus the ADF observation floor.
 L_MAX: Final[int] = FREEZE_WINDOW_MONTHS - ADF_MIN_OBSERVATIONS
 
+#: Headline CPI. Arm 1 already stores its inflation representation, so the FFD
+#: search does not run and :func:`apply_arm2` leaves that column unchanged.
+ARM1_INFLATION_SERIES: Final[tuple[str, ...]] = ("CPIAUCNS",)
+
 #: Schema tag of the freeze document :func:`arm2_determination` returns.
 FREEZE_SCHEMA: Final[str] = "abacus-arm2-ffd-freeze-v1"
 
@@ -104,10 +114,12 @@ _MAX_WEIGHT_TERMS: Final[int] = 100_000
 
 #: The freeze document's one-sentence statement of the rule it implements.
 _RULE: Final[str] = (
-    "A-6.3 steps 1-3 as recorded in DU-014: step 1 measures each searched series' natural d* "
-    "and l* as the smallest grid d whose ADF p < 0.05; L_max is 92 (120 freeze months minus "
+    "A-6.3 steps 1-3 as recorded in DU-014: CPIAUCNS is held at Arm 1's log change "
+    "and is not searched; step 1 measures each other series' natural d* and l* as the "
+    "smallest grid d whose ADF p < 0.05; L_max is 92 (120 freeze months minus "
     "ADF_MIN_OBSERVATIONS); step 2 takes d* = min{d : ADF rejects at d and "
-    "l*(d) <= L_max}; step 3 falls back to d = 1 where no d qualifies."
+    "l*(d) <= L_max}; step 3 falls back to d = 1 where no d qualifies. The training "
+    "label remains pi^h."
 )
 
 
@@ -312,8 +324,11 @@ def arm2_determination(
     """The two-pass determination, as a freeze document.
 
     Pass 1 measures every eligible series with at least :data:`MIN_HISTORY_MONTHS`
-    observed months; every other column is recorded at ``d = 1, l = 2`` with the
-    reason it was not searched.  Pass 2 takes ``l_max`` as :data:`L_MAX` (92)
+    observed months, except :data:`ARM1_INFLATION_SERIES`, which stays at Arm 1's
+    inflation representation and is recorded at ``d = 1, l = 2`` with reason
+    ``inflation_representation``.  Every other unsearched column is recorded at
+    ``d = 1, l = 2`` with the reason it was not searched.  Pass 2 takes ``l_max``
+    as :data:`L_MAX` (92)
     and then, per series, the smallest rejecting ``d`` whose ``l*(d)`` clears
     that cap, else ``d = 1``.  ``cap_binding`` marks a series whose chosen
     ``d`` is above its natural one, i.e. a ``d`` the cap rejected that the ADF
@@ -338,7 +353,9 @@ def arm2_determination(
     for name in columns:
         values = levels[name].astype(float)
         history[name] = int(values.notna().sum())
-        if not bool(eligible[name]):
+        if name in ARM1_INFLATION_SERIES:
+            reason[name] = "inflation_representation"
+        elif not bool(eligible[name]):
             reason[name] = "ineligible"
         elif history[name] < MIN_HISTORY_MONTHS:
             reason[name] = "below_floor"
@@ -431,7 +448,8 @@ def apply_arm2(
     output for the same index and columns, and ``config`` is the freeze
     document.  Only a series that is both eligible and at ``d < 1`` is
     transformed, including ``d = 0`` which replaces Arm 1's difference with
-    the represented level (Invariant 13 identity).  Every other column is Arm
+    the represented level (Invariant 13 identity).  A name in
+    :data:`ARM1_INFLATION_SERIES` is never replaced.  Every other column is Arm
     1's, bit for bit, because a ``d == 1`` series must not pick up an FFD
     burn-in.  Neither input is mutated — the result is a fresh frame.
     """
@@ -445,6 +463,8 @@ def apply_arm2(
     transformed: list[tuple[object, pd.Series[float]]] = []
     for position, label in enumerate(labels):
         name = str(label)
+        if name in ARM1_INFLATION_SERIES:
+            continue
         entry = _entry_of(series, name)
         if _flag(entry, "eligible") and _number(entry, "d") < 1.0:
             transformed.append(

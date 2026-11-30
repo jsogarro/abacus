@@ -468,11 +468,7 @@ class JointExecutionCellsTest(unittest.TestCase):
                 self.assertEqual(len(calls), 1)
                 args = calls[0].args
                 self.assertEqual(tuple(arg.id for arg in args[:2]), pair)             # one fold, one horizon
-                # 6a.EXE may swap Arm 2 d*=0 onto log-CPI lead frames; the helper still indexes a mapping.
-                self.assertEqual(
-                    args[3].id,
-                    "t6a_targets" if cell_id == EXE_CELL_ID else "cpi_pi_target_frames",
-                )
+                self.assertEqual(args[3].id, "cpi_pi_target_frames")
                 self.assertEqual({kw.value.id for kw in calls[0].keywords if kw.arg == "lag_months"}, {"T425A_LAG"})
                 self.assertEqual({kw.arg for kw in calls[0].keywords} & {"labels", "label_known_at", "targets"}, set())
                 subscripted = {n.value.id for n in ast.walk(tree)
