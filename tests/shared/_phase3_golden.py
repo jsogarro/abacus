@@ -12,6 +12,12 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import types
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -19,9 +25,15 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from abacus_core import arm1_graph, asof_history
+
 FOLD_IDS = (0, 40, 103)
 HORIZONS = (1, 3)
 GRANGER_NODE_COUNT = 14
+# Disable AVX-512 vector transcendentals (np.log AVX512F/AVX512_SKX and
+# np.arcsinh AVX512_SKX) before NumPy import so exact rep/z/d digests match
+# non-AVX-512 CPUs.
+GOLDEN_NPY_DISABLE_CPU_FEATURES = "AVX512F,AVX512_SKX"
 DISCRETE_TABLE_COLUMNS = (
     "fold_id", "h", "cause", "effect", "status", "n_obs", "df_resid", "reference",
 )
@@ -171,6 +183,23 @@ def _assert_table_rows_close(
         )
 
 
+def _diff_exact_paths(
+    actual: Mapping[str, Any],
+    expected: Mapping[str, Any],
+    prefix: str = "",
+) -> list[str]:
+    paths: list[str] = []
+    for key in sorted(set(actual) | set(expected)):
+        path = f"{prefix}.{key}" if prefix else str(key)
+        if key not in actual or key not in expected:
+            paths.append(path)
+        elif isinstance(actual[key], Mapping) and isinstance(expected[key], Mapping):
+            paths.extend(_diff_exact_paths(actual[key], expected[key], path))
+        elif actual[key] != expected[key]:
+            paths.append(path)
+    return paths
+
+
 def assert_golden_matches(
     actual: Mapping[str, Any],
     recorded: Mapping[str, Any],
@@ -184,10 +213,7 @@ def assert_golden_matches(
     actual_exact = {k: v for k, v in actual.items() if k != "table_values"}
     recorded_exact = {k: v for k, v in recorded.items() if k != "table_values"}
     if actual_exact != recorded_exact:
-        differing = sorted(
-            k for k in set(actual_exact) | set(recorded_exact)
-            if actual_exact.get(k) != recorded_exact.get(k)
-        )
+        differing = _diff_exact_paths(actual_exact, recorded_exact)
         raise AssertionError(f"exact golden keys differ: {differing}")
 
     expected_keys = sorted(
@@ -287,3 +313,46 @@ def compute_digests(api: Any, root: Path) -> dict[str, Any]:
     out["table_numeric_columns"] = list(CONTINUOUS_TABLE_COLUMNS)
     out["table_values"] = extract_table_values(tables)
     return out
+
+
+def golden_subprocess_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    disable_features: str = GOLDEN_NPY_DISABLE_CPU_FEATURES,
+) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    env.pop("NPY_ENABLE_CPU_FEATURES", None)
+    existing = [tok for tok in re.split(r"[\s,]+", env.get("NPY_DISABLE_CPU_FEATURES", "").strip()) if tok]
+    requested = [tok for tok in re.split(r"[\s,]+", disable_features.strip()) if tok]
+    env["NPY_DISABLE_CPU_FEATURES"] = ",".join(dict.fromkeys([*existing, *requested]))
+    return env
+
+
+def compute_digests_in_subprocess(root: Path) -> dict[str, Any]:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        out_path = Path(tmpdir) / "phase3_golden_actual.json"
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), str(root), str(out_path)],
+            env=golden_subprocess_env(),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"phase3 golden subprocess failed (exit {proc.returncode}): "
+                f"{proc.stderr.strip() or proc.stdout.strip()}"
+            )
+        return dict(json.loads(out_path.read_text(encoding="utf-8")))
+
+
+def _run_cli(argv: Sequence[str]) -> None:
+    root, out_path = Path(argv[0]), Path(argv[1])
+    api = types.SimpleNamespace(
+        **{k: v for module in (asof_history, arm1_graph) for k, v in vars(module).items()}
+    )
+    out_path.write_text(json.dumps(compute_digests(api, root), allow_nan=False), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    _run_cli(sys.argv[1:])

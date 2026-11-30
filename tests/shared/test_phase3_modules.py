@@ -11,6 +11,8 @@ from __future__ import annotations
 import copy
 import importlib.util
 import json
+import subprocess
+import sys
 import types
 import unittest
 from pathlib import Path
@@ -19,15 +21,18 @@ from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+from numpy._core import _multiarray_umath
 
 import _phase3_golden
 from _phase3_golden import (
     CONTINUOUS_TABLE_COLUMNS,
     DISCRETE_TABLE_COLUMNS,
+    GOLDEN_NPY_DISABLE_CPU_FEATURES,
     assert_golden_matches,
-    compute_digests,
+    compute_digests_in_subprocess,
     discrete_tables_digest,
     extract_table_values,
+    golden_subprocess_env,
 )
 from abacus_core import arm1_graph, asof_history
 from abacus_core.experiment_contracts import ContractViolation
@@ -37,7 +42,6 @@ from abacus_core.tuning.graph import GRAPH_BLOCK_MARKERS
 
 ROOT = Path(__file__).resolve().parents[2]
 GOLDEN = Path(__file__).resolve().parent / "fixtures" / "phase3_golden.json"
-MODULES = (asof_history, arm1_graph)
 ASOF = pd.Timestamp("2020-06-30")
 
 
@@ -58,9 +62,99 @@ def policy(lag: int) -> dict[str, object]:
 
 class GoldenDigestTests(unittest.TestCase):
     def test_modules_reproduce_the_digests_recorded_from_the_notebook_definitions(self) -> None:
-        api = types.SimpleNamespace(**{k: v for module in MODULES for k, v in vars(module).items()})
         recorded = json.loads(GOLDEN.read_text(encoding="utf-8"))
-        assert_golden_matches(compute_digests(api, ROOT), recorded)
+        assert_golden_matches(compute_digests_in_subprocess(ROOT), recorded)
+
+
+class GoldenSubprocessTests(unittest.TestCase):
+    def test_subprocess_env_sets_avx512_features_and_clears_conflicting_enable_var(self) -> None:
+        env = golden_subprocess_env({"PATH": "/usr/bin", "NPY_ENABLE_CPU_FEATURES": "AVX512_SKX"})
+        self.assertEqual(env["NPY_DISABLE_CPU_FEATURES"], GOLDEN_NPY_DISABLE_CPU_FEATURES)
+        self.assertEqual(set(env["NPY_DISABLE_CPU_FEATURES"].split(",")), {"AVX512F", "AVX512_SKX"})
+        self.assertNotIn("NPY_ENABLE_CPU_FEATURES", env)
+
+        merged = golden_subprocess_env({"NPY_DISABLE_CPU_FEATURES": "AVX2, AVX512_SKX"})
+        self.assertEqual(merged["NPY_DISABLE_CPU_FEATURES"], "AVX2,AVX512_SKX,AVX512F")
+
+    def test_subprocess_env_disables_cpu_feature_before_numpy_import(self) -> None:
+        probe = (
+            "import json, os, platform, sys; "
+            "from numpy._core import _multiarray_umath as mu; "
+            "feat = sys.argv[1]; "
+            "targets = getattr(mu, '__cpu_targets_info__', None); "
+            "has_targets = isinstance(targets, dict) and bool(targets); "
+            "targets = targets if has_targets else {}; "
+            "print(json.dumps({"
+            "'env': os.environ.get('NPY_DISABLE_CPU_FEATURES', ''), "
+            "'machine': platform.machine().lower(), "
+            "'has_targets_info': has_targets, "
+            "'target_enabled': bool(mu.__cpu_features__.get(feat, False)), "
+            "'avx512f_enabled': bool(mu.__cpu_features__.get('AVX512F', False)), "
+            "'avx512_skx_enabled': bool(mu.__cpu_features__.get('AVX512_SKX', False)), "
+            "'log_dd_target': str(targets.get('log', {}).get('dd', {}).get('current', '')), "
+            "'arcsinh_dd_target': str(targets.get('arcsinh', {}).get('dd', {}).get('current', ''))"
+            "}))"
+        )
+        default_proc = subprocess.run(
+            [sys.executable, "-c", probe, "AVX512_SKX"],
+            env=golden_subprocess_env(),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        default_observed = json.loads(default_proc.stdout)
+        self.assertTrue({"AVX512F", "AVX512_SKX"}.issubset(default_observed["env"].split(",")))
+        self.assertFalse(default_observed["avx512f_enabled"])
+        self.assertFalse(default_observed["avx512_skx_enabled"])
+        if default_observed["machine"] in ("x86_64", "amd64") or default_observed["has_targets_info"]:
+            self.assertTrue(default_observed["log_dd_target"])
+            self.assertTrue(default_observed["arcsinh_dd_target"])
+            self.assertNotIn("AVX512", default_observed["log_dd_target"])
+            self.assertNotIn("AVX512", default_observed["arcsinh_dd_target"])
+
+        active = [
+            feat for feat in _multiarray_umath.__cpu_dispatch__
+            if _multiarray_umath.__cpu_features__.get(feat)
+        ]
+        if active:
+            target = active[-1]
+            self.assertTrue(_multiarray_umath.__cpu_features__[target])
+            proc = subprocess.run(
+                [sys.executable, "-c", probe, target],
+                env=golden_subprocess_env(disable_features=target),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            observed = json.loads(proc.stdout)
+            self.assertIn(target, observed["env"].split(","))
+            self.assertFalse(observed["target_enabled"])
+
+    def test_compute_digests_in_subprocess_invokes_child_with_golden_env_and_surfaces_failures(self) -> None:
+        captured: dict[str, Any] = {}
+        sample = _sample_golden_payload(_sample_granger_table())
+
+        def fake_run(cmd: list[str], *, env: dict[str, str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            captured["cmd"] = cmd
+            captured["env"] = env
+            Path(cmd[-1]).write_text(json.dumps(sample), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with patch.object(_phase3_golden.subprocess, "run", side_effect=fake_run):
+            result = compute_digests_in_subprocess(ROOT)
+
+        self.assertEqual(result, sample)
+        self.assertTrue(
+            {"AVX512F", "AVX512_SKX"}.issubset(captured["env"]["NPY_DISABLE_CPU_FEATURES"].split(","))
+        )
+        self.assertNotIn("NPY_ENABLE_CPU_FEATURES", captured["env"])
+
+        failed = subprocess.CompletedProcess(["python"], 1, "", "boom")
+        with (
+            patch.object(_phase3_golden.subprocess, "run", return_value=failed),
+            self.assertRaisesRegex(RuntimeError, "boom"),
+        ):
+            compute_digests_in_subprocess(ROOT)
 
 
 def _sample_granger_table() -> pd.DataFrame:
@@ -395,6 +489,19 @@ class GoldenTableComparisonTests(unittest.TestCase):
         non_finite_value["table_values"]["0,1"][0][0] = float("nan")
         with self.assertRaises(AssertionError):
             assert_golden_matches(non_finite_value, recorded)
+
+    def test_reports_exact_nested_paths_when_fold_or_horizon_keys_differ(self) -> None:
+        recorded = _sample_golden_payload(_sample_granger_table())
+        mutated = copy.deepcopy(recorded)
+        mutated["folds"]["0"]["rep"] = "tampered-rep"
+        mutated["folds"]["0"]["horizons"]["1"]["raw_edges"] = "tampered-edges"
+        del mutated["folds"]["0"]["z"]
+        with self.assertRaises(AssertionError) as ctx:
+            assert_golden_matches(mutated, recorded)
+        message = str(ctx.exception)
+        self.assertIn("folds.0.rep", message)
+        self.assertIn("folds.0.z", message)
+        self.assertIn("folds.0.horizons.1.raw_edges", message)
 
 
 class GraphMarkerTests(unittest.TestCase):
