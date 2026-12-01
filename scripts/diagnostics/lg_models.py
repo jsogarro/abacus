@@ -21,6 +21,7 @@ if str(PROJECT / "src") not in sys.path:
 if str(_THIS_DIR) not in sys.path:
     sys.path.insert(0, str(_THIS_DIR))
 
+from abacus_core.model import training  # noqa: E402
 from abacus_core.model.ar_skip import ArHead  # noqa: E402
 from abacus_core.model.decoder import MLPDecoder, ModelOutput, STGNN  # noqa: E402
 from abacus_core.model.loss import TargetScale, fit_target_scale  # noqa: E402
@@ -46,6 +47,7 @@ import d066_synthetic as syn  # noqa: E402
 import lg_synthetic as lgs  # noqa: E402
 
 __all__ = (
+    "OUT_WEIGHT_DECAY",
     "PENDING_CONFIRMATION",
     "PENDING_STATUS",
     "REGISTRY",
@@ -68,8 +70,10 @@ __all__ = (
     "ValueLagExtractor",
     "build_cell",
     "build_edge_attr",
+    "cell_param_groups",
     "cell_spec",
     "extract_value_lags",
+    "make_cell_optimizer",
     "registry_sha256",
 )
 
@@ -594,6 +598,8 @@ class HopwiseSTGNN(STGNN):
         return ModelOutput(pred, g, h0, graph.attention, graph.embeddings)
 
 
+OUT_WEIGHT_DECAY: float = 1.0  # A0W: 10x WEIGHT_DECAY, fixed before any fit
+
 VALID_REGISTRIES = frozenset({"architecture", "graph", "package"})
 VALID_STATUSES = frozenset({"control", "candidate", "reference", "secondary"})
 VALID_PC2_VARIANTS = frozenset({"standard", "gated_gamma", "dual_output", "gated_c0", "zero_correction"})
@@ -844,3 +850,54 @@ def build_cell(
         scale,
     )
     return model, head, scale
+
+
+def _pop_named_param(
+    groups: list[dict[str, object]], model: nn.Module, param_name: str
+) -> nn.Parameter:
+    params = dict(model.named_parameters())
+    if param_name not in params:
+        raise ValueError(f"model has no parameter named {param_name!r}")
+    target = params[param_name]
+    target_id = id(target)
+    for group in groups:
+        group_params = cast(list[nn.Parameter], group["params"])
+        group["params"] = [p for p in group_params if id(p) != target_id]
+    return target
+
+
+def cell_param_groups(
+    spec: CellSpec,
+    model: STGNN,
+    head: ArHead,
+    cfg: syn.FitConfig = syn.DEFAULT_FIT_CONFIG,
+) -> list[dict[str, object]]:
+    """Build AdamW parameter groups for ``spec``, applying cell-specific decay overrides."""
+    opts = dict(spec.options)
+    groups = training.param_groups(
+        model,
+        linear_heads=[head],
+        lr=cfg.lr,
+        weight_decay=cfg.weight_decay,
+    )
+    if "out_weight_decay" in opts:
+        out_weight = _pop_named_param(groups, model, "decoder.out.weight")
+        groups.append({
+            "params": [out_weight],
+            "weight_decay": float(opts["out_weight_decay"]),
+            "lr": cfg.lr,
+        })
+    if opts.get("gamma_no_decay", False):
+        gamma = _pop_named_param(groups, model, "decoder.gamma")
+        cast(list[nn.Parameter], groups[1]["params"]).append(gamma)
+    return groups
+
+
+def make_cell_optimizer(
+    spec: CellSpec,
+    model: STGNN,
+    head: ArHead,
+    cfg: syn.FitConfig = syn.DEFAULT_FIT_CONFIG,
+) -> torch.optim.AdamW:
+    """Build the AdamW optimizer for ``spec`` from ``cell_param_groups``."""
+    return torch.optim.AdamW(cell_param_groups(spec, model, head, cfg), lr=cfg.lr)

@@ -12,6 +12,7 @@ PROJECT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT / "src"))
 sys.path.insert(0, str(PROJECT / "scripts" / "diagnostics"))
 
+from abacus_core.model import training  # noqa: E402
 from abacus_core.model.decoder import STGNN  # noqa: E402
 from abacus_core.model.rgat import RGATStack, RelationalGraphAttention  # noqa: E402
 from abacus_core.model.tcn import CausalTCN  # noqa: E402
@@ -754,6 +755,67 @@ class RegistryAndBuildCellTests(unittest.TestCase):
             out_zero = model(fold.x_train, edges.edge_index, edges.edge_type, lin, decoder_zero=True)
             expected_zero = (model.target_mean + lin[:, None])
             self.assertTrue(torch.equal(out_zero.pred, expected_zero), spec.name)
+
+
+class OptimizerGroupTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_a0w_out_weight_decay_group_membership_and_decay(self) -> None:
+        self.assertEqual(lgm.OUT_WEIGHT_DECAY, 1.0)
+        fold = lgs.from_d066(syn.make_fold(5, "noise", n_train=24, n_test=12))
+        cfg = syn.FitConfig(epochs=2)
+        a0w_spec = lgm.CellSpec(
+            "A0W", "architecture", "tcn", "mlp", "v1", "single", 16,
+            ("known1hop", "twohop", "falseedge"), "A00",
+            options=(("out_weight_decay", lgm.OUT_WEIGHT_DECAY),),
+            status="candidate", pc2_variant="standard",
+        )
+        model, head, _ = lgm.build_cell(a0w_spec, fold, 5, cfg)
+        opt = lgm.make_cell_optimizer(a0w_spec, model, head, cfg)
+
+        out_weight = model.decoder.out.weight
+        out_bias = model.decoder.out.bias
+        matching_groups = [
+            g for g in opt.param_groups if any(p is out_weight for p in g["params"])
+        ]
+        self.assertEqual(len(matching_groups), 1)
+        self.assertEqual(len(matching_groups[0]["params"]), 1)
+        self.assertEqual(matching_groups[0]["weight_decay"], 1.0)
+        self.assertEqual(matching_groups[0]["lr"], cfg.lr)
+
+        # decoder.out.bias stays in the model no-decay group; all other model weights stay at cfg.weight_decay.
+        bias_groups = [g for g in opt.param_groups if any(p is out_bias for p in g["params"])]
+        self.assertEqual(len(bias_groups), 1)
+        self.assertEqual(bias_groups[0]["weight_decay"], 0.0)
+
+        all_opt_ids = [id(p) for g in opt.param_groups for p in g["params"]]
+        expected_ids = [id(p) for p in model.parameters()] + [id(p) for p in head.parameters()]
+        self.assertEqual(len(all_opt_ids), len(set(all_opt_ids)))
+        self.assertEqual(set(all_opt_ids), set(expected_ids))
+
+    def test_a00_matches_production_param_groups_and_a11g_gamma_no_decay(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "noise", n_train=24, n_test=12))
+        cfg = syn.FitConfig(epochs=2)
+
+        a00 = lgm.cell_spec("A00")
+        m0, h0, _ = lgm.build_cell(a00, fold, 5, cfg)
+        got = lgm.cell_param_groups(a00, m0, h0, cfg)
+        ref = training.param_groups(m0, linear_heads=[h0], lr=cfg.lr, weight_decay=cfg.weight_decay)
+        self.assertEqual(len(got), len(ref))
+        for g, r in zip(got, ref, strict=True):
+            self.assertEqual(g["weight_decay"], r["weight_decay"])
+            self.assertEqual(g["lr"], r["lr"])
+            assert isinstance(g["params"], list) and isinstance(r["params"], list)
+            self.assertEqual([id(p) for p in g["params"]], [id(p) for p in r["params"]])
+
+        a11g = lgm.cell_spec("A11g")
+        mg, hg, _ = lgm.build_cell(a11g, fold, 5, cfg)
+        opt_g = lgm.make_cell_optimizer(a11g, mg, hg, cfg)
+        assert isinstance(mg.decoder, lgm.GatedLinearReadout)
+        gamma_groups = [g for g in opt_g.param_groups if any(p is mg.decoder.gamma for p in g["params"])]
+        self.assertEqual(len(gamma_groups), 1)
+        self.assertEqual(gamma_groups[0]["weight_decay"], 0.0)
 
 
 if __name__ == "__main__":
