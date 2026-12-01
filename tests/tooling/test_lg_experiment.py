@@ -1239,7 +1239,7 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
         """A3 7.2: A00 and G20 (repeat=1) on twohop both invoke fit_cell once and match bit-for-bit."""
         fold = _tiny_fold("twohop", "strong", seed=5)
         units = [
-            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY)
+            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG)
             if u.generator == "twohop"
             and u.regime == "strong"
             and u.kind == "full"
@@ -1261,7 +1261,11 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
             mc = lge.detect_machine_class()
             with mock.patch.object(lge, "fit_cell", side_effect=_counting_fit):
                 summary1 = lge.run_work_units(
-                    units, work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY, fold_cache={(5, "twohop", "strong"): fold}
+                    units,
+                    work_root,
+                    cfg=_TINY_CFG,
+                    n_test=_N_TEST_TINY,
+                    fold_cache={(5, "twohop", "strong", _B_TINY, _N_TEST_TINY): fold},
                 )
             self.assertEqual(summary1.executed, 2)
             self.assertEqual(summary1.skipped_committed, 0)
@@ -1277,7 +1281,11 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
             calls.clear()
             with mock.patch.object(lge, "fit_cell", side_effect=_counting_fit):
                 summary2 = lge.run_work_units(
-                    units, work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY, fold_cache={(5, "twohop", "strong"): fold}
+                    units,
+                    work_root,
+                    cfg=_TINY_CFG,
+                    n_test=_N_TEST_TINY,
+                    fold_cache={(5, "twohop", "strong", _B_TINY, _N_TEST_TINY): fold},
                 )
             self.assertEqual(summary2.executed, 0)
             self.assertEqual(summary2.skipped_committed, 2)
@@ -1287,7 +1295,7 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
         """A3 7.2: kill between staged writes leaves execution absent; fresh worker refits once."""
         fold = _tiny_fold("known1hop", "strong", seed=5)
         unit = next(
-            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY)
+            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG)
             if u.generator == "known1hop" and u.regime == "strong" and u.cell == "A11" and u.kind == "full"
         )
         mc = lge.detect_machine_class()
@@ -1304,7 +1312,7 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
                 f"sys.path.insert(0, {str(PROJECT / 'scripts' / 'diagnostics')!r})\n"
                 "import d066_synthetic as syn, lg_experiment as lge\n"
                 "syn.configure_cpu()\n"
-                f"unit = [u for u in lge.enumerate_t1_work_units((5,), n_train={_B_TINY}) "
+                f"unit = [u for u in lge.enumerate_t1_work_units((5,), n_train={_B_TINY}, n_test={_N_TEST_TINY}, cfg=syn.FitConfig(epochs=2)) "
                 "if u.generator=='known1hop' and u.regime=='strong' and u.cell=='A11' and u.kind=='full'][0]\n"
                 f"ready = Path({str(ready_flag)!r})\n"
                 "def _pause(_stage_dir):\n"
@@ -1336,7 +1344,11 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
 
             with mock.patch.object(lge, "fit_cell", side_effect=_count):
                 summary = lge.run_work_units(
-                    [unit], work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY, fold_cache={(5, "known1hop", "strong"): fold}
+                    [unit],
+                    work_root,
+                    cfg=_TINY_CFG,
+                    n_test=_N_TEST_TINY,
+                    fold_cache={(5, "known1hop", "strong", _B_TINY, _N_TEST_TINY): fold},
                 )
             self.assertEqual(summary.executed, 1)
             self.assertEqual(calls, 1)
@@ -1345,7 +1357,7 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
     def test_two_workers_race_for_one_key_and_killed_lock_holder(self) -> None:
         fold = _tiny_fold("known1hop", "strong", seed=5)
         unit = next(
-            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY)
+            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG)
             if u.generator == "known1hop" and u.regime == "strong" and u.cell == "A11" and u.kind == "full"
         )
         mc_id = lge.machine_class_id(lge.detect_machine_class())
@@ -1375,8 +1387,11 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
                 # Second worker must skip the held key without fitting.
                 with mock.patch.object(lge, "fit_cell", side_effect=AssertionError("must skip held")):
                     skipped = lge.run_work_units(
-                        [unit], work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY,
-                        fold_cache={(5, "known1hop", "strong"): fold},
+                        [unit],
+                        work_root,
+                        cfg=_TINY_CFG,
+                        n_test=_N_TEST_TINY,
+                        fold_cache={(5, "known1hop", "strong", _B_TINY, _N_TEST_TINY): fold},
                     )
                 self.assertEqual(skipped.skipped_held, 1)
                 self.assertEqual(skipped.executed, 0)
@@ -1386,8 +1401,11 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
 
             # After SIGKILL, kernel released flock -> next owner fits once.
             after_kill = lge.run_work_units(
-                [unit], work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY,
-                fold_cache={(5, "known1hop", "strong"): fold},
+                [unit],
+                work_root,
+                cfg=_TINY_CFG,
+                n_test=_N_TEST_TINY,
+                fold_cache={(5, "known1hop", "strong", _B_TINY, _N_TEST_TINY): fold},
             )
             self.assertEqual(after_kill.executed, 1)
             self.assertTrue(lge.checkpoint_dir(work_root, digest).is_dir())
@@ -1403,7 +1421,7 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
                 f"sys.path.insert(0, {str(PROJECT / 'scripts' / 'diagnostics')!r})\n"
                 "import d066_synthetic as syn, lg_experiment as lge\n"
                 "syn.configure_cpu()\n"
-                f"unit = [u for u in lge.enumerate_t1_work_units((5,), n_train={_B_TINY}) "
+                f"unit = [u for u in lge.enumerate_t1_work_units((5,), n_train={_B_TINY}, n_test={_N_TEST_TINY}, cfg=syn.FitConfig(epochs=2)) "
                 "if u.generator=='known1hop' and u.regime=='strong' and u.cell=='A11' and u.kind=='full'][0]\n"
                 f"res = lge.run_work_units([unit], Path({str(work_root)!r}), cfg=syn.FitConfig(epochs=2), n_test={_N_TEST_TINY})\n"
                 f"with Path({str(exec_log)!r}).open('a') as fh:\n"
@@ -1419,7 +1437,7 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
     def test_gated_mc1_and_cut_rows_rebuilt_without_refitting_base(self) -> None:
         fold = _tiny_fold("known1hop", "strong", seed=5)
         all_units = [
-            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY)
+            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG)
             if u.generator == "known1hop" and u.regime == "strong"
         ]
         prereqs = [
@@ -1437,16 +1455,22 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             work_root = Path(tmp)
             s1 = lge.run_work_units(
-                prereqs, work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY,
-                fold_cache={(5, "known1hop", "strong"): fold},
+                prereqs,
+                work_root,
+                cfg=_TINY_CFG,
+                n_test=_N_TEST_TINY,
+                fold_cache={(5, "known1hop", "strong", _B_TINY, _N_TEST_TINY): fold},
             )
             self.assertEqual(s1.executed, 7)
 
             # Now run all derived units (A0M/A0R full & NC1, MC1, PC3, R1) with fit_cell disabled.
             with mock.patch.object(lge, "fit_cell", side_effect=AssertionError("must not refit base")):
                 s2 = lge.run_work_units(
-                    derived, work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY,
-                    fold_cache={(5, "known1hop", "strong"): fold},
+                    derived,
+                    work_root,
+                    cfg=_TINY_CFG,
+                    n_test=_N_TEST_TINY,
+                    fold_cache={(5, "known1hop", "strong", _B_TINY, _N_TEST_TINY): fold},
                 )
             self.assertEqual(s2.executed, 7)
             self.assertEqual(s2.corrupt, ())
@@ -1454,25 +1478,31 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
     def test_primary_then_secondary_and_different_class_or_registry_never_reused(self) -> None:
         fold = _tiny_fold("known1hop", "strong", seed=5)
         prim_unit = next(
-            u for u in lge.enumerate_t1_work_units((5,), batch="primary", n_train=_B_TINY)
+            u for u in lge.enumerate_t1_work_units((5,), batch="primary", n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG)
             if u.generator == "known1hop" and u.regime == "strong" and u.cell == "P11" and u.kind == "full"
         )
         sec_unit = next(
-            u for u in lge.enumerate_t1_work_units((5,), batch="secondary", n_train=_B_TINY)
+            u for u in lge.enumerate_t1_work_units((5,), batch="secondary", n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG)
             if u.generator == "known1hop" and u.regime == "strong" and u.cell == "S-d32" and u.kind == "full"
         )
         with tempfile.TemporaryDirectory() as tmp:
             work_root = Path(tmp)
             s1 = lge.run_work_units(
-                [prim_unit], work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY,
-                fold_cache={(5, "known1hop", "strong"): fold},
+                [prim_unit],
+                work_root,
+                cfg=_TINY_CFG,
+                n_test=_N_TEST_TINY,
+                fold_cache={(5, "known1hop", "strong", _B_TINY, _N_TEST_TINY): fold},
             )
             self.assertEqual(s1.executed, 1)
 
             # Running primary + secondary skips primary (0 refits) and runs secondary once.
             s2 = lge.run_work_units(
-                [prim_unit, sec_unit], work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY,
-                fold_cache={(5, "known1hop", "strong"): fold},
+                [prim_unit, sec_unit],
+                work_root,
+                cfg=_TINY_CFG,
+                n_test=_N_TEST_TINY,
+                fold_cache={(5, "known1hop", "strong", _B_TINY, _N_TEST_TINY): fold},
             )
             self.assertEqual(s2.skipped_committed, 1)
             self.assertEqual(s2.executed, 1)
@@ -1480,8 +1510,12 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
             # Different machine class never reuses checkpoint.
             other_mc = replace(lge.detect_machine_class(), cpu_model="other-cpu")
             s3 = lge.run_work_units(
-                [prim_unit], work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY,
-                machine_class=other_mc, fold_cache={(5, "known1hop", "strong"): fold},
+                [prim_unit],
+                work_root,
+                cfg=_TINY_CFG,
+                n_test=_N_TEST_TINY,
+                machine_class=other_mc,
+                fold_cache={(5, "known1hop", "strong", _B_TINY, _N_TEST_TINY): fold},
             )
             self.assertEqual(s3.executed, 1)
             self.assertEqual(s3.skipped_committed, 0)
@@ -1496,19 +1530,22 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
             self.assertEqual(len(block_check.corrupt_keys), 1)
 
             s4 = lge.run_work_units(
-                [prim_unit], work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY,
-                fold_cache={(5, "known1hop", "strong"): fold},
+                [prim_unit],
+                work_root,
+                cfg=_TINY_CFG,
+                n_test=_N_TEST_TINY,
+                fold_cache={(5, "known1hop", "strong", _B_TINY, _N_TEST_TINY): fold},
             )
             self.assertEqual(s4.executed, 1)
 
     def test_failed_row_is_terminal_and_corrupt_record_is_listed_error(self) -> None:
         fold = _tiny_fold("known1hop", "strong", seed=5)
         unit_ok = next(
-            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY)
+            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG)
             if u.generator == "known1hop" and u.regime == "strong" and u.cell == "A11" and u.kind == "full"
         )
         unit_fail = next(
-            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY)
+            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG)
             if u.generator == "known1hop" and u.regime == "strong" and u.cell == "A01" and u.kind == "full"
         )
         orig_loss = lge.supervised_loss
@@ -1521,8 +1558,11 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
             # Commit a terminal failed_nonfinite row.
             with mock.patch.object(lge, "supervised_loss", side_effect=_nan_loss):
                 sf = lge.run_work_units(
-                    [unit_fail], work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY,
-                    fold_cache={(5, "known1hop", "strong"): fold},
+                    [unit_fail],
+                    work_root,
+                    cfg=_TINY_CFG,
+                    n_test=_N_TEST_TINY,
+                    fold_cache={(5, "known1hop", "strong", _B_TINY, _N_TEST_TINY): fold},
                 )
             self.assertEqual(sf.executed, 1)
             self.assertEqual(sf.corrupt, ())
@@ -1530,8 +1570,11 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
             # Failed row is terminal: second run skips it without refitting.
             with mock.patch.object(lge, "supervised_loss", side_effect=orig_loss):
                 sf2 = lge.run_work_units(
-                    [unit_fail, unit_ok], work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY,
-                    fold_cache={(5, "known1hop", "strong"): fold},
+                    [unit_fail, unit_ok],
+                    work_root,
+                    cfg=_TINY_CFG,
+                    n_test=_N_TEST_TINY,
+                    fold_cache={(5, "known1hop", "strong", _B_TINY, _N_TEST_TINY): fold},
                 )
             self.assertEqual(sf2.skipped_committed, 1)
             self.assertEqual(sf2.executed, 1)
@@ -1550,6 +1593,100 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
             self.assertEqual(chk_bad.terminal_failed, 1)
             self.assertEqual(len(chk_bad.corrupt_keys), 1)
             self.assertEqual(chk_bad.corrupt_keys[0][0], d_ok)
+
+    def test_checkpoint_reuse_binds_cfg_dimensions_fold_hash_and_model_sources(self) -> None:
+        # 1. script_source_hashes must include src/abacus_core/model/*.py sources.
+        hashes = lge.script_source_hashes()
+        self.assertIn("src/abacus_core/model/decoder.py", hashes)
+        self.assertIn("src/abacus_core/model/rgat.py", hashes)
+        self.assertIn("src/abacus_core/model/training.py", hashes)
+
+        unit = next(
+            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY)
+            if u.generator == "known1hop" and u.regime == "strong" and u.cell == "A11" and u.kind == "full"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp)
+            # Commit with epochs=2, n_test=12.
+            s1 = lge.run_work_units([unit], work_root, cfg=syn.FitConfig(epochs=2), n_test=_N_TEST_TINY)
+            self.assertEqual(s1.executed, 1)
+            self.assertEqual(s1.skipped_committed, 0)
+
+            # Change ONLY epoch count on restart -> nothing reused.
+            s_ep = lge.run_work_units([unit], work_root, cfg=syn.FitConfig(epochs=3), n_test=_N_TEST_TINY)
+            self.assertEqual(s_ep.executed, 1)
+            self.assertEqual(s_ep.skipped_committed, 0)
+
+            # Change ONLY n_test on restart -> nothing reused.
+            s_nt = lge.run_work_units([unit], work_root, cfg=syn.FitConfig(epochs=2), n_test=8)
+            self.assertEqual(s_nt.executed, 1)
+            self.assertEqual(s_nt.skipped_committed, 0)
+
+            # Tamper fold_sha256 in meta.json on the committed checkpoint -> reuse must NOT skip it.
+            mc_id = lge.machine_class_id(lge.detect_machine_class())
+            d_ep2 = lge.key_digest(unit, mc_id, cfg=syn.FitConfig(epochs=2), n_test=_N_TEST_TINY)
+            cdir = lge.checkpoint_dir(work_root, d_ep2)
+            self.assertTrue(cdir.is_dir())
+            meta = json.loads((cdir / "meta.json").read_text(encoding="utf-8"))
+            meta["fold_sha256"] = "0" * 64
+            (cdir / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            s_bad_fold = lge.run_work_units(
+                [unit], work_root, cfg=syn.FitConfig(epochs=2), n_test=_N_TEST_TINY
+            )
+            self.assertEqual(s_bad_fold.skipped_committed, 0)
+            self.assertEqual(len(s_bad_fold.corrupt), 1)
+
+    def test_prereq_read_verifies_outer_and_inner_fold_hash(self) -> None:
+        all_units = [
+            u for u in lge.enumerate_t1_work_units((5,), n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG)
+            if u.generator == "known1hop" and u.regime == "strong"
+        ]
+        prereqs = [
+            u for u in all_units
+            if (u.cell == "A00" and u.kind == "full") or (u.cell == "A0M" and u.kind == "inner")
+        ]
+        a0m_derived = next(
+            u for u in all_units if u.cell == "A0M" and u.kind == "derived" and u.cut == "full"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp)
+            s1 = lge.run_work_units(prereqs, work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY)
+            self.assertEqual(s1.executed, 6)
+
+            # Corrupt inner split 0's fold_sha256 in meta.json (keeping row/arrays hashes valid).
+            inner0 = next(u for u in prereqs if u.kind == "inner" and u.inner_split == 0)
+            mc_id = lge.machine_class_id(lge.detect_machine_class())
+            d_in0 = lge.key_digest(inner0, mc_id)
+            cdir_in0 = lge.checkpoint_dir(work_root, d_in0)
+            self.assertTrue(cdir_in0.is_dir())
+            meta = json.loads((cdir_in0 / "meta.json").read_text(encoding="utf-8"))
+            meta["fold_sha256"] = "f" * 64
+            (cdir_in0 / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+            s2 = lge.run_work_units([a0m_derived], work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY)
+            self.assertEqual(s2.executed, 0)
+            self.assertGreater(s2.deferred, 0)
+
+    def test_fold_cache_keys_on_n_train_and_n_test_and_evicts_completed_folds(self) -> None:
+        cache: dict[lge.FoldCacheKey, lgs.GraphFold] = {}
+        u_small = lge.WorkUnit("T1", 5, "known1hop", "strong", "A11", "full", n_train=24)
+        u_large = lge.WorkUnit("T1", 5, "known1hop", "strong", "A11", "full", n_train=30)
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp)
+            # Run both sizes using the same cache dict; each must receive its exact dimensions.
+            seen_shapes: list[tuple[int, int]] = []
+            orig_fit = lge.fit_cell
+
+            def _record_fit(fold: lgs.GraphFold, *args: object, **kwargs: object) -> lge.CellResult:
+                seen_shapes.append((len(fold.y_train), len(fold.y_test)))
+                return orig_fit(fold, *args, **kwargs)  # type: ignore[arg-type]
+
+            with mock.patch.object(lge, "fit_cell", side_effect=_record_fit):
+                lge.run_work_units([u_small, u_large], work_root, cfg=_TINY_CFG, n_test=12, fold_cache=cache)
+                lge.run_work_units([u_small], work_root, cfg=_TINY_CFG, n_test=16, fold_cache=cache)
+
+            self.assertEqual(seen_shapes, [(24, 12), (30, 12), (24, 16)])
+            # Completed folds must be evicted from the cache.
+            self.assertEqual(len(cache), 0)
 
 
 def _write_tiny_parity_fixture(
@@ -2090,7 +2227,7 @@ def _seed_synthetic_checkpoints(
     mc: lge.MachineClass | None = None,
     failed_cell: tuple[int, str, str, str, str] | None = None,
     skip_predicate: object = None,
-) -> dict[tuple[int, str, str], lgs.GraphFold]:
+) -> dict[lge.FoldCacheKey, lgs.GraphFold]:
     """Commit schema-valid synthetic checkpoints (0 SGD) for fast publish/audit tests."""
     resolved_mc = mc or lge.detect_machine_class()
     mc_id = lge.machine_class_id(resolved_mc)
@@ -2100,15 +2237,18 @@ def _seed_synthetic_checkpoints(
     s_hashes = lge.script_source_hashes()
     spec_by_name = {s.name: s for s in registry}
 
-    folds: dict[tuple[int, str, str], lgs.GraphFold] = {}
+    folds: dict[lge.FoldCacheKey, lgs.GraphFold] = {}
     units = [
-        u for u in lge.enumerate_t1_work_units(seeds, registry=registry, batch="all", n_train=_B_TINY)
+        u
+        for u in lge.enumerate_t1_work_units(
+            seeds, registry=registry, batch="all", n_train=_B_TINY, n_test=_N_TEST_TINY
+        )
         if u.kind != "inner"
     ]
     for unit in units:
         if callable(skip_predicate) and skip_predicate(unit):
             continue
-        fk = (unit.seed, unit.generator, unit.regime)
+        fk: lge.FoldCacheKey = (unit.seed, unit.generator, unit.regime, _B_TINY, _N_TEST_TINY)
         if fk not in folds:
             folds[fk] = _tiny_fold(unit.generator, unit.regime, seed=unit.seed)
         fold = folds[fk]
@@ -2226,6 +2366,7 @@ class PublishAndSummaryTests(unittest.TestCase):
                 registry=sub_reg,
                 n_train=_B_TINY,
                 n_test=_N_TEST_TINY,
+                cfg=_TINY_CFG,
             )
             self.assertEqual(manifest["publication_status"], "DEV_COMPLETE")
             for fname in ("rows.csv", "folds.csv", "arrays.npz", "summary.csv", "summary.md", "manifest.json", "COMPLETE"):
@@ -2358,7 +2499,10 @@ class PublishAndSummaryTests(unittest.TestCase):
             # 2. Corrupt one checkpoint -> publish refuses listing corrupt key, never a failure row.
             mc_id = lge.machine_class_id(lge.detect_machine_class())
             target_unit = next(
-                u for u in lge.enumerate_t1_work_units(lgs.CONFIRM_SEEDS, registry=sub_reg, n_train=_B_TINY)
+                u
+                for u in lge.enumerate_t1_work_units(
+                    lgs.CONFIRM_SEEDS, registry=sub_reg, n_train=_B_TINY, n_test=_N_TEST_TINY
+                )
                 if u.seed == 12 and u.generator == "known1hop" and u.regime == "strong" and u.cell == "A01" and u.kind == "full"
             )
             d_bad = lge.key_digest(target_unit, mc_id)
