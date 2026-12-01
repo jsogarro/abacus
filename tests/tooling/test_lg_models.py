@@ -12,10 +12,12 @@ PROJECT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT / "src"))
 sys.path.insert(0, str(PROJECT / "scripts" / "diagnostics"))
 
+from abacus_core.model.decoder import STGNN  # noqa: E402
 from abacus_core.model.rgat import RGATStack, RelationalGraphAttention  # noqa: E402
 from abacus_core.model.tcn import CausalTCN  # noqa: E402
 import d066_synthetic as syn  # noqa: E402
 import lg_models as lgm  # noqa: E402
+import lg_synthetic as lgs  # noqa: E402
 
 
 def _param_count(module: torch.nn.Module) -> int:
@@ -371,8 +373,198 @@ class SignPreservingTCNTests(unittest.TestCase):
         sp = lgm.SignPreservingTCN(in_features=6, horizon=6, hidden=16)
         with self.assertRaises(ValueError):
             sp(torch.randn(2, 31, 6))
-        for absent in ("DirectLagStack", "CellSpec", "REGISTRY", "build_cell"):
-            self.assertFalse(hasattr(lgm, absent), f"{absent} must not be implemented in Wave 1")
+        self.assertFalse(hasattr(lgm, "DirectLagStack"), "DirectLagStack is deferred")
+
+
+def _module_sha(module: torch.nn.Module, keys: tuple[str, ...] | None = None) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    params = dict(module.named_parameters())
+    names = keys if keys is not None else tuple(params.keys())
+    for name in names:
+        h.update(name.encode())
+        h.update(params[name].detach().cpu().numpy().tobytes())
+    return h.hexdigest()
+
+
+class RegistryAndBuildCellTests(unittest.TestCase):
+    _PLAN_29_ORDER: tuple[str, ...] = (
+        "A00", "A0M", "A0R", "A0W", "A0S", "A0H", "A10", "A01", "A11", "A11v", "A11g", "A1M", "R1",
+        "G00", "Gq10", "G20", "G10", "G1X", "G01", "G11",
+        "P11", "PL0", "S-d32", "S-h2", "S-b2", "S-ea", "S-direct", "S-anchor", "S-mlp",
+    )
+
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_draft_registry_order_pending_and_eligibility_counts(self) -> None:
+        self.assertIsInstance(lgm.REGISTRY, tuple)
+        self.assertEqual(len(lgm.REGISTRY), 23)
+        self.assertEqual(
+            lgm.PENDING_CONFIRMATION,
+            ("A0W", "S-h2", "S-b2", "S-ea", "S-direct", "S-anchor"),
+        )
+
+        built_names = tuple(spec.name for spec in lgm.REGISTRY)
+        self.assertEqual(len(set(built_names)), 23)
+        self.assertTrue(set(built_names).isdisjoint(lgm.PENDING_CONFIRMATION))
+
+        # Built names preserve exact plan order with the 6 pending IDs omitted.
+        expected_built = tuple(n for n in self._PLAN_29_ORDER if n not in lgm.PENDING_CONFIRMATION)
+        self.assertEqual(built_names, expected_built)
+
+        # Merging REGISTRY names and PENDING_CONFIRMATION back in plan order recovers all 29 IDs.
+        all_29_set = set(built_names) | set(lgm.PENDING_CONFIRMATION)
+        merged_plan_order = tuple(n for n in self._PLAN_29_ORDER if n in all_29_set)
+        self.assertEqual(merged_plan_order, self._PLAN_29_ORDER)
+        self.assertEqual(len(all_29_set), 29)
+
+        # Eligibility counts over all 29: 2 control, 19 candidate, 1 reference, 7 secondary.
+        statuses: dict[str, str] = {spec.name: spec.status for spec in lgm.REGISTRY}
+        statuses.update(lgm.PENDING_STATUS)
+        self.assertEqual(set(statuses.keys()), set(self._PLAN_29_ORDER))
+        counts = {s: sum(1 for v in statuses.values() if v == s) for s in ("control", "candidate", "reference", "secondary")}
+        self.assertEqual(counts, {"control": 2, "candidate": 19, "reference": 1, "secondary": 7})
+
+    def test_cell_spec_metadata_pc2_generators_and_control(self) -> None:
+        by_name = {spec.name: spec for spec in lgm.REGISTRY}
+        for spec in lgm.REGISTRY:
+            self.assertIn(spec.pc2_variant, lgm.VALID_PC2_VARIANTS)
+            self.assertTrue(spec.generators)
+            if spec.status == "control":
+                self.assertIsNone(spec.control)
+            else:
+                for gen in spec.generators:
+                    self.assertIn(spec.control_for(gen), ("A00", "G00"))
+
+        self.assertEqual(by_name["A11g"].pc2_variant, "gated_gamma")
+        self.assertEqual(by_name["S-mlp"].pc2_variant, "dual_output")
+        for gated_name, base in (("A0M", "A00"), ("A0R", "A00"), ("A1M", "A11")):
+            self.assertEqual(by_name[gated_name].pc2_variant, "gated_c0")
+            self.assertEqual(by_name[gated_name].base_cell, base)
+            self.assertFalse(by_name[gated_name].has_network)
+        self.assertEqual(by_name["R1"].pc2_variant, "zero_correction")
+        self.assertIsNone(by_name["R1"].base_cell)
+        self.assertFalse(by_name["R1"].has_network)
+
+        # P11 / S-d32 / S-mlp map known1hop/falseedge -> A00 and screened/twohop -> G00.
+        for pkg in ("P11", "S-d32", "S-mlp"):
+            self.assertEqual(by_name[pkg].control_for("known1hop"), "A00")
+            self.assertEqual(by_name[pkg].control_for("falseedge"), "A00")
+            self.assertEqual(by_name[pkg].control_for("screened"), "G00")
+            self.assertEqual(by_name[pkg].control_for("twohop"), "G00")
+        self.assertEqual(by_name["Gq10"].generators, ("screened",))
+        self.assertEqual(by_name["PL0"].generators, ("screened", "twohop"))
+        self.assertEqual(by_name["PL0"].control_for("screened"), "G00")
+
+    def test_registry_sha256_is_stable_and_sensitive(self) -> None:
+        digest1 = lgm.registry_sha256()
+        digest2 = lgm.registry_sha256()
+        self.assertEqual(len(digest1), 64)
+        self.assertEqual(digest1, digest2)
+        subset_digest = lgm.registry_sha256(lgm.REGISTRY[:-1])
+        self.assertNotEqual(digest1, subset_digest)
+
+    def test_non_network_cells_raise_on_build_cell(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "noise", n_train=24, n_test=12))
+        cfg = syn.FitConfig(epochs=2)
+        for name in ("R1", "A0M", "A0R", "A1M"):
+            spec = lgm.cell_spec(name)
+            with self.subTest(cell=name):
+                with self.assertRaises(ValueError):
+                    lgm.build_cell(spec, fold, 5, cfg)
+
+    def test_a00_and_g00_init_sha_equal_d066_fit_arm(self) -> None:
+        d066_fold = syn.make_fold(5, "strong", n_train=24, n_test=12)
+        gfold = lgs.from_d066(d066_fold)
+        cfg = syn.FitConfig(epochs=2)
+        arm_out = syn._fit_arm(d066_fold, 5, cfg)
+
+        for name in ("A00", "G00"):
+            model, head, _ = lgm.build_cell(lgm.cell_spec(name), gfold, 5, cfg)
+            self.assertEqual(syn._state_sha256(model, head), arm_out.init_state_sha256, name)
+
+    def test_homologous_weight_sharing_and_rng_state_restoration(self) -> None:
+        fold = lgs.make_two_hop_fold(5, "strong", n_train=24, n_test=12)
+        cfg = syn.FitConfig(epochs=2)
+        neural_specs = tuple(s for s in lgm.REGISTRY if s.has_network)
+        self.assertEqual(len(neural_specs), 19)
+
+        built: dict[str, tuple[STGNN, object, torch.Tensor]] = {}
+        forward_shas: dict[str, str] = {}
+        for spec in neural_specs:
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            rng_after = torch.get_rng_state().clone()
+            built[spec.name] = (model, head, rng_after)
+            forward_shas[spec.name] = syn._state_sha256(model, head)
+
+        # Post-construction RNG state equals S (A00's state) for every built cell.
+        ref_rng = built["A00"][2]
+        for name, (_, _, rng_after) in built.items():
+            self.assertTrue(torch.equal(rng_after, ref_rng), f"RNG state diverged for {name}")
+
+        # R-GAT tensors hash-equal across every hidden-16 single-head cell.
+        rgat_keys = tuple(name for name, _ in built["A00"][0].rgat.named_parameters())
+        ref_rgat_sha = _module_sha(built["A00"][0].rgat, rgat_keys)
+        for spec in neural_specs:
+            if spec.hidden == 16:
+                sha = _module_sha(built[spec.name][0].rgat, rgat_keys)
+                self.assertEqual(sha, ref_rgat_sha, f"R-GAT mismatch on {spec.name}")
+
+        # MLP tensors equal across A00, A0S, A10 and all G cells (and S-mlp's parallel mlp).
+        ref_mlp_sha = _module_sha(built["A00"][0].decoder)
+        for name in ("A00", "A0S", "A10", "G00", "Gq10", "G20", "G10", "G1X", "G01", "G11"):
+            self.assertEqual(_module_sha(built[name][0].decoder), ref_mlp_sha, f"MLP mismatch on {name}")
+        s_mlp_dec = built["S-mlp"][0].decoder
+        assert isinstance(s_mlp_dec, lgm.ResidualMLPReadout)
+        self.assertEqual(_module_sha(s_mlp_dec.mlp), ref_mlp_sha)
+
+        # TCN tensors equal across A00, A0S, A0H, A01 and all G cells.
+        ref_tcn_sha = _module_sha(built["A00"][0].encoder)
+        for name in ("A00", "A0S", "A0H", "A01", "G00", "Gq10", "G20", "G10", "G1X", "G01", "G11"):
+            self.assertEqual(_module_sha(built[name][0].encoder), ref_tcn_sha, f"TCN mismatch on {name}")
+
+        # Linear-6 encoder tensors equal across hidden-16 linear6 cells.
+        ref_lin6_sha = _module_sha(built["A10"][0].encoder)
+        for name in ("A10", "A11", "A11g", "P11", "PL0", "S-mlp"):
+            self.assertEqual(_module_sha(built[name][0].encoder), ref_lin6_sha, f"linear6 mismatch on {name}")
+
+        # GatedLinearReadout (A11g) keeps non-zero default-init out.weight and out.bias with gamma=0.
+        a11g_dec = built["A11g"][0].decoder
+        assert isinstance(a11g_dec, lgm.GatedLinearReadout)
+        self.assertEqual(float(a11g_dec.gamma.detach()), 0.0)
+        self.assertTrue(bool((a11g_dec.out.weight.detach() != 0).any()))
+
+        # Building in reverse order gives identical hashes and RNG state for every cell.
+        for spec in reversed(neural_specs):
+            model_rev, head_rev, _ = lgm.build_cell(spec, fold, 5, cfg)
+            self.assertEqual(syn._state_sha256(model_rev, head_rev), forward_shas[spec.name], spec.name)
+            self.assertTrue(torch.equal(torch.get_rng_state(), ref_rng), spec.name)
+
+    def test_every_built_neural_cell_runs_forward_cleanly(self) -> None:
+        folds = {
+            "known1hop": lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12)),
+            "twohop": lgs.make_two_hop_fold(5, "strong", n_train=24, n_test=12),
+            "screened": lgs.make_screened_fold(5, "strong", n_train=24, n_test=12),
+            "falseedge": lgs.make_false_edge_fold(5, "strong", n_train=24, n_test=12),
+        }
+        cfg = syn.FitConfig(epochs=2)
+        for spec in lgm.REGISTRY:
+            if not spec.has_network:
+                continue
+            fold = folds[spec.generators[0]]
+            edges = lgs.edges_for(fold, spec.tiers)
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            self.assertIsInstance(model, STGNN)
+            ftr = torch.tensor(fold.f_train, dtype=torch.float32)
+            lin = head(ftr)
+            out = model(fold.x_train, edges.edge_index, edges.edge_type, lin)
+            self.assertEqual(tuple(out.pred.shape), (24, 1), spec.name)
+            self.assertTrue(torch.isfinite(out.pred).all(), spec.name)
+            out_zero = model(fold.x_train, edges.edge_index, edges.edge_type, lin, decoder_zero=True)
+            expected_zero = (model.target_mean + lin[:, None])
+            self.assertTrue(torch.equal(out_zero.pred, expected_zero), spec.name)
 
 
 if __name__ == "__main__":
