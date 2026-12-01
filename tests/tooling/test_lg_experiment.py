@@ -1729,6 +1729,25 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
             self.assertEqual(chk2.terminal_ok, 2)
             self.assertEqual(chk2.missing_keys, ())
 
+    @staticmethod
+    def _find_worker_children(ppid: int) -> list[int]:
+        out: list[int] = []
+        for entry in Path("/proc").iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                text = (entry / "status").read_text(encoding="utf-8")
+                cmd = (entry / "cmdline").read_bytes()
+            except OSError:
+                continue
+            if b"resource_tracker" in cmd:
+                continue
+            for line in text.splitlines():
+                if line.startswith("PPid:") and int(line.split()[1]) == ppid:
+                    out.append(int(entry.name))
+                    break
+        return sorted(out)
+
     def test_run_workers_recovers_when_spawned_worker_is_sigkilled(self) -> None:
         sub_reg = tuple(lgm.cell_spec(n) for n in ("A00", "A01", "A11"))
         units = [
@@ -1739,24 +1758,6 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
             if u.generator == "known1hop" and u.regime == "strong" and u.kind == "full"
         ]
         self.assertEqual(len(units), 3)
-
-        def _find_worker_children(ppid: int) -> list[int]:
-            out: list[int] = []
-            for entry in Path("/proc").iterdir():
-                if not entry.name.isdigit():
-                    continue
-                try:
-                    text = (entry / "status").read_text(encoding="utf-8")
-                    cmd = (entry / "cmdline").read_bytes()
-                except OSError:
-                    continue
-                if b"resource_tracker" in cmd:
-                    continue
-                for line in text.splitlines():
-                    if line.startswith("PPid:") and int(line.split()[1]) == ppid:
-                        out.append(int(entry.name))
-                        break
-            return sorted(out)
 
         with tempfile.TemporaryDirectory() as tmp:
             work_root = Path(tmp)
@@ -1769,14 +1770,15 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
                 while not stop_watcher.is_set() and time.monotonic() < deadline:
                     locks_dir = work_root / "locks"
                     has_lock = locks_dir.exists() and any(locks_dir.rglob("*.lock"))
-                    kids = _find_worker_children(mypid)
+                    kids = self._find_worker_children(mypid)
                     if has_lock and kids:
                         try:
                             os.kill(kids[0], signal.SIGKILL)
-                            killed_pids.append(kids[0])
-                            return
                         except ProcessLookupError:
                             pass
+                        else:
+                            killed_pids.append(kids[0])
+                            return
                     time.sleep(0.05)
 
             def _on_alarm(_signum: int, _frame: object) -> None:
