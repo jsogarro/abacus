@@ -619,6 +619,15 @@ class A4PackageTiersAndReplicationTests(unittest.TestCase):
         self.assertEqual(rep["PkgJ"]["reads_from_PkgH"], 1550)
         self.assertEqual(rep["PkgJ"]["independent_refit_share"], 0.1283)
         self.assertEqual(rep["PkgJ"]["dependency_reads_from_B_block"], 3180)
+        self.assertEqual(
+            rep["PkgJ_dependencies"],
+            {
+                "from_PkgH_B109": 2000,
+                "from_B_block": 3180,
+                "size_reference_keys_not_in_J_cells": 450,
+                "independent_refit_share": 0.4288,
+            },
+        )
 
         self.assertEqual(
             rep["replication_ceiling"],

@@ -741,9 +741,36 @@ class PackageAuditTests(unittest.TestCase):
             a3_data = json.loads(a3_mpath.read_text(encoding="utf-8"))
             d0 = next(iter(a3_data["reading_record_sha256"]))
             t1_rpath = lge.checkpoint_dir(work, d0) / "readings.json"
+            orig_t1_r = t1_rpath.read_text(encoding="utf-8")
             t1_rpath.write_text('{"probe_t1_dummy": -1.0}\n', encoding="utf-8")
             with self.assertRaisesRegex(lga.AuditError, "reading"):
                 lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work)
+            t1_rpath.write_text(orig_t1_r, encoding="utf-8")
+
+            # 7. Auditing PkgJ without prior_bundle_dirs={'PkgH': ...} is refused (HIGH-B / Sol HIGH #6).
+            with self.assertRaisesRegex(lga.AuditError, "prior_bundle_dirs"):
+                lga.audit_package_bundle(pkgj_out, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            # 8. Tampering readings_summary (e.g. substituting base twin's comb50.arm5 with metadata intact)
+            #    fails independent readings recomputation in audit_package_bundle (Sol HIGH #6 / Opus MED #1).
+            j_rpath = pkgj_out / "readings.json"
+            orig_jr = j_rpath.read_text(encoding="utf-8")
+            bad_jr = json.loads(orig_jr)
+            bad_jr["pair_readings"][v1_an_cstr]["screened"]["strong"]["11"]["comb50"]["delta_vs_arm5"] += 0.123
+            j_rpath.write_text(json.dumps(bad_jr, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            bad_jm2 = json.loads(orig_jm)
+            bad_jm2["readings_summary"] = bad_jr
+            bad_jm2["file_sha256"]["readings.json"] = hashlib.sha256(j_rpath.read_bytes()).hexdigest()
+            j_mpath.write_text(json.dumps(bad_jm2, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(lga.AuditError, "readings_summary"):
+                lga.audit_package_bundle(
+                    pkgj_out,
+                    t1_a3_manifest_path=a3_mpath,
+                    prior_bundle_dirs={"PkgH": pkgh_out},
+                    work_root=work,
+                )
+            j_rpath.write_text(orig_jr, encoding="utf-8")
+            j_mpath.write_text(orig_jm, encoding="utf-8")
 
 
 if __name__ == "__main__":

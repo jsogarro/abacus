@@ -2156,6 +2156,47 @@ def _count_a3_reuse_from_packages(
     return saved, a3_exec_check
 
 
+def _count_pkg_j_dependencies(
+    t1_keys: set[FitKey],
+    h_acc: _TierAccumulator,
+    h28_keys: set[FitKey],
+    j_acc: _TierAccumulator,
+    *,
+    i3_at_b2: bool,
+) -> dict[str, object]:
+    """Compute A4 rev 4 PkgJ dependency union including B-block size effects' B=109 reference side."""
+    comp = _comparator_keys(109, i3_at_b2=i3_at_b2)
+    ref_acc = _TierAccumulator(set())
+    for base_lv in (HSTAR, V1, A11T):
+        for lv in (base_lv, canonicalize({**base_lv, "G": "zero"})):
+            c_lv = canonicalize(lv)
+            cstr = canonical_string(c_lv, sample_size=109)
+            entry = CellEntry(
+                tier="PkgJ-ref",
+                index=0,
+                name=cstr,
+                canonical_str=cstr,
+                tuple_id=tuple_id(cstr),
+                levels=MappingProxyType(c_lv),
+                status="exploratory",
+                sample_size=109,
+                generators=A3_GENERATORS,
+                executable=True,
+                kind="cell",
+            )
+            ref_acc.add_cell(entry, include_controls=True, i3_at_b2=i3_at_b2)
+    jref = ref_acc.keys | ref_acc.control_keys | comp
+    j_deps = j_acc.keys | j_acc.control_keys | jref
+    h_all = (h_acc.keys | h_acc.control_keys | h28_keys) - t1_keys
+    j_inc_execs = SEEDS * len(j_acc.keys - (t1_keys | h_acc.keys | h28_keys))
+    return {
+        "from_PkgH_B109": SEEDS * len((j_deps & h_all) - h28_keys),
+        "from_B_block": SEEDS * len(h28_keys),
+        "size_reference_keys_not_in_J_cells": SEEDS * len(jref - j_acc.keys - j_acc.control_keys),
+        "independent_refit_share": round(SEEDS * len((j_deps & h_all) | h28_keys) / j_inc_execs, 4),
+    }
+
+
 def count_a4_packages(*, i3_at_b2: bool = A3_I3_B2) -> dict[str, object]:
     """Compute exact per-package, per-generator, replication-ceiling, and A3-reuse counts (A4 rev 3)."""
     base = _base_tiers()
@@ -2208,11 +2249,13 @@ def count_a4_packages(*, i3_at_b2: bool = A3_I3_B2) -> dict[str, object]:
         + int(j_rep["incremental"])  # type: ignore[arg-type]
     )
     a3_saved, a3_check = _count_a3_reuse_from_packages(base, t1_keys, pkg_keys, i3_at_b2=i3_at_b2)
+    pkgj_deps = _count_pkg_j_dependencies(t1_keys, h_acc, h28_keys, j_acc, i3_at_b2=i3_at_b2)
     return {
         "T1": t1_rep,
         "PkgH": h_rep,
         "PkgH-B": hb_rep,
         "PkgJ": j_rep,
+        "PkgJ_dependencies": pkgj_deps,
         "replication_ceiling": {
             "B109_union": SEEDS * len(b109_union),
             "B_block": SEEDS * len(h28_keys),

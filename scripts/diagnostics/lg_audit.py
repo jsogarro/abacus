@@ -1220,16 +1220,30 @@ def _check_pkg_manifest_markers(
     raise AuditError(f"unrecognized package publication_status {pub_status!r}")
 
 
+def _pkg_required_file_names(bundle_dir: Path, manifest: Mapping[str, object]) -> list[str]:
+    recorded = cast(Mapping[str, str], manifest.get("file_sha256", {}))
+    names = list(_PACKAGE_FILES)
+    if "effects.json" in recorded or (bundle_dir / "effects.json").is_file():
+        names.append("effects.json")
+    if "readings_summary" in manifest or "readings.json" in recorded:
+        names.append("readings.json")
+    return names
+
+
 def _check_pkg_files_and_priors(
     bundle_dir: Path, manifest: Mapping[str, object], tier: str
 ) -> None:
     recorded = cast(Mapping[str, str], manifest.get("file_sha256", {}))
-    for fname in _PACKAGE_FILES:
+    for fname in _pkg_required_file_names(bundle_dir, manifest):
         fpath = bundle_dir / fname
         if not fpath.is_file():
             raise AuditError(f"missing package bundle file {fname}")
         if hashlib.sha256(fpath.read_bytes()).hexdigest() != recorded.get(fname):
             raise AuditError(f"file_sha256 mismatch for {fname}")
+    if "readings_summary" in manifest:
+        saved_r = json.loads((bundle_dir / "readings.json").read_text(encoding="utf-8"))
+        if saved_r != manifest["readings_summary"]:
+            raise AuditError("readings.json disagrees with manifest readings_summary")
     priors = cast(Mapping[str, Mapping[str, str]], manifest.get("prior_bundle_manifests", {}))
     if tier == "PkgJ" and "PkgH" not in priors:
         raise AuditError("PkgJ manifest must cite PkgH in prior_bundle_manifests")
@@ -1297,11 +1311,27 @@ def _verify_pkg_t1_a3_citation(
         _verify_t1_reading_records(t1_a3, Path(work_root))
 
 
+def _pkg_manifest_all_digests(mdata: Mapping[str, object]) -> set[str]:
+    deps = cast(Mapping[str, object], mdata.get("dependencies", {}))
+    out: set[str] = set()
+    for bucket in ("own_keys", "control_keys", "comparator_keys", "twin_keys", "inner_keys"):
+        for rec in cast(Sequence[Mapping[str, object]], deps.get(bucket, ())):
+            d = rec.get("key_digest")
+            if isinstance(d, str) and d:
+                out.add(d)
+    for d in cast(Sequence[str], deps.get("t1_keys_read", ())):
+        out.add(str(d))
+    for ds in cast(Mapping[str, Sequence[str]], deps.get("prior_tier_keys_read", {})).values():
+        out.update(str(d) for d in ds)
+    return out
+
+
 def _verify_pkg_prior_bundles(
     manifest: Mapping[str, object], prior_bundle_dirs: Mapping[str, Path]
 ) -> None:
     mc_id = str(manifest["machine_class_id"])
     priors = cast(Mapping[str, Mapping[str, str]], manifest.get("prior_bundle_manifests", {}))
+    prior_digests: dict[str, set[str]] = {}
     for ptier, pdir in prior_bundle_dirs.items():
         if ptier not in priors:
             raise AuditError(f"prior bundle {ptier} not cited in manifest prior_bundle_manifests")
@@ -1314,6 +1344,23 @@ def _verify_pkg_prior_bundles(
         pm_data = cast(dict[str, object], json.loads(pm_bytes.decode("utf-8")))
         if pm_data.get("tier") != ptier or pm_data.get("machine_class_id") != mc_id:
             raise AuditError(f"prior bundle {ptier} tier or machine_class_id mismatch")
+        prior_digests[ptier] = _pkg_manifest_all_digests(pm_data)
+
+    deps = cast(Mapping[str, object], manifest.get("dependencies", {}))
+    prior_reads = cast(Mapping[str, Sequence[str]], deps.get("prior_tier_keys_read", {}))
+    if "PkgH" in prior_reads and "PkgH" in prior_digests:
+        missing_h = set(prior_reads["PkgH"]) - prior_digests["PkgH"]
+        if missing_h:
+            raise AuditError(
+                f"prior_tier_keys_read['PkgH'] contains digest absent from PkgH bundle: {sorted(missing_h)[0]}"
+            )
+    if "PkgH-B" in prior_reads and ("PkgH" in prior_digests or "PkgH-B" in prior_digests):
+        auth_b = prior_digests.get("PkgH", set()) | prior_digests.get("PkgH-B", set())
+        missing_b = set(prior_reads["PkgH-B"]) - auth_b
+        if missing_b:
+            raise AuditError(
+                f"prior_tier_keys_read['PkgH-B'] contains digest absent from cited PkgH/PkgH-B bundle: {sorted(missing_b)[0]}"
+            )
 
 
 def _verify_pkg_external_citations(
@@ -1325,6 +1372,8 @@ def _verify_pkg_external_citations(
 ) -> None:
     if t1_a3_manifest_path is not None:
         _verify_pkg_t1_a3_citation(manifest, t1_a3_manifest_path, work_root)
+    if manifest.get("tier") == "PkgJ" and (not prior_bundle_dirs or "PkgH" not in prior_bundle_dirs):
+        raise AuditError("auditing a PkgJ bundle requires prior_bundle_dirs={'PkgH': ...}")
     if prior_bundle_dirs:
         _verify_pkg_prior_bundles(manifest, prior_bundle_dirs)
 
@@ -1472,6 +1521,7 @@ def _check_pkg_required_roles(
     present_roles: set[tuple[str, str, str, str, int, int]],
 ) -> None:
     pub_seeds = tuple(int(s) for s in cast(Sequence[int], manifest["published_seeds"]))
+    pending_shrunk = cast(Mapping[str, object], manifest.get("pending_shrunk_cells", {}))
     for cspec in cast(Sequence[Mapping[str, object]], manifest["cells"]):
         bsize = int(cast(int, cspec["sample_size"]))
         prim_map = cast(Mapping[str, str], cspec["primary_control_by_gen"])
@@ -1484,7 +1534,7 @@ def _check_pkg_required_roles(
                 ("matched_v1", mv_cstr),
                 ("head_only", head_c),
             ]
-            if twin_c is not None:
+            if twin_c is not None and twin_c not in pending_shrunk:
                 checks.append(("twin", twin_c))
             for reg in _REGIMES:
                 for s in pub_seeds:
@@ -1590,6 +1640,7 @@ def _recompute_pkg_verdicts(
     pub_seeds = tuple(sorted(int(s) for s in cast(Sequence[int], manifest["published_seeds"])))
     is_dev = pub_status in {"DEV_COMPLETE", "FIXTURE_DEV_COMPLETE"}
     is_inc = pub_status.startswith(("INCOMPLETE ", "FIXTURE_INCOMPLETE "))
+    pending_shrunk = cast(Mapping[str, object], manifest.get("pending_shrunk_cells", {}))
     verdicts: dict[str, dict[str, object]] = {}
 
     for cspec in cast(Sequence[Mapping[str, object]], manifest["cells"]):
@@ -1597,6 +1648,22 @@ def _recompute_pkg_verdicts(
         bsize = int(cast(int, cspec["sample_size"]))
         app_gens = tuple(str(g) for g in cast(Sequence[str], cspec["applicable_generators"]))
         prim_by_gen = cast(Mapping[str, str], cspec["primary_control_by_gen"])
+        if cstr in pending_shrunk:
+            verdicts[cstr] = {
+                "cell": cstr,
+                "status": "exploratory",
+                "legacy_candidate": False,
+                "criterion_changed_post_result": True,
+                "confirmatory": False,
+                "verdict_status": "pending",
+                "gates": {"X-M": "pending", "X-S": "pending", "X-N": "pending"},
+                "per_generator": {
+                    g: {"X-M": "pending", "X-S": "pending", "X-N": "pending", "noise_102_pass": False}
+                    for g in app_gens
+                },
+                "exploratory_supported": False,
+            }
+            continue
         if is_dev or is_inc:
             uv = _V_UNEVAL_DEV if is_dev else _V_UNEVAL_INC
             verdicts[cstr] = {
@@ -1658,6 +1725,218 @@ def _recompute_pkg_verdicts(
     return verdicts
 
 
+def _audit_verify_pkg_dependencies(
+    manifest: Mapping[str, object], rows: Sequence[Mapping[str, str]]
+) -> None:
+    deps = cast(Mapping[str, object], manifest.get("dependencies", {}))
+    row_digests_by_bucket: dict[str, set[str]] = {
+        "own_keys": set(),
+        "control_keys": set(),
+        "comparator_keys": set(),
+        "twin_keys": set(),
+    }
+    role_map = {
+        "cell": "own_keys",
+        "matched_v1": "control_keys",
+        "head_only": "control_keys",
+        "primary_control": "comparator_keys",
+        "p11": "comparator_keys",
+        "twin": "twin_keys",
+    }
+    for r in rows:
+        b = role_map.get(r["role"])
+        if b is not None:
+            row_digests_by_bucket[b].add(r["key_digest"])
+    for bname, expected_set in row_digests_by_bucket.items():
+        recorded_set = {
+            str(rec["key_digest"])
+            for rec in cast(Sequence[Mapping[str, object]], deps.get(bname, ()))
+        }
+        if not expected_set.issubset(recorded_set):
+            raise AuditError(
+                f"manifest dependencies[{bname!r}] missing rows.csv key_digests"
+            )
+
+
+def _audit_bitwise_equal(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    af = np.ascontiguousarray(a, dtype=np.float64)
+    bf = np.ascontiguousarray(b, dtype=np.float64)
+    return af.view(np.uint64) == bf.view(np.uint64)
+
+
+def _audit_pair_readings_one(
+    y: np.ndarray,
+    cell: np.ndarray,
+    ctrl: np.ndarray,
+    twin: np.ndarray | None,
+) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
+    tied = _audit_bitwise_equal(cell, ctrl)
+    n_tot = int(y.size)
+    n_tied = int(np.sum(tied))
+    n_diff = n_tot - n_tied
+    mse_c, mse_k = _mse(cell, y), _mse(ctrl, y)
+    delta_all = mse_c - mse_k
+    if n_diff == 0:
+        tie_rec: dict[str, object] = {
+            "n_total": n_tot, "n_tied": n_tied, "n_diff": 0,
+            "mse_cell_all": mse_c, "mse_comparator_all": mse_k, "delta_all": delta_all,
+            "delta_diff": None, "status": "not_evaluable_all_tied",
+        }
+    else:
+        dm = ~tied
+        tie_rec = {
+            "n_total": n_tot, "n_tied": n_tied, "n_diff": n_diff,
+            "mse_cell_all": mse_c, "mse_comparator_all": mse_k, "delta_all": delta_all,
+            "delta_diff": _mse(cell[dm], y[dm]) - _mse(ctrl[dm], y[dm]), "status": "ok",
+        }
+    mse_comb = _mse(0.5 * (cell + ctrl), y)
+    comb_rec: dict[str, object] = {
+        "mse_cell": mse_c, "mse_control": mse_k, "mse_comb": mse_comb,
+        "delta_vs_control": mse_comb - mse_k, "delta_vs_cell": mse_comb - mse_c,
+        "status": "ok", "arm5_status": "not_run",
+        "mse_comb_arm5": None, "delta_vs_arm5": None, "edges_get_credit": None,
+    }
+    if twin is not None:
+        mse_arm5 = _mse(0.5 * (twin + ctrl), y)
+        comb_rec.update({
+            "arm5_status": "ok",
+            "mse_comb_arm5": mse_arm5,
+            "delta_vs_arm5": mse_comb - mse_arm5,
+            "edges_get_credit": mse_comb < mse_arm5,
+        })
+    dx = cell - ctrl
+    denom = float(np.dot(dx, dx))
+    if denom == 0.0:
+        enc_rec: dict[str, object] = {"lambda_hat": None, "status": "not_evaluable_all_tied"}
+    else:
+        enc_rec = {"lambda_hat": float(np.dot(y - ctrl, dx) / denom), "status": "ok"}
+    return tie_rec, comb_rec, enc_rec
+
+
+def _audit_agg_pair_draws(
+    ties: Sequence[Mapping[str, object]],
+    combs: Sequence[Mapping[str, object]],
+    encs: Sequence[Mapping[str, object]],
+) -> dict[str, object]:
+    if len(ties) == 1:
+        return {"tie": dict(ties[0]), "comb50": dict(combs[0]), "enc": dict(encs[0])}
+    eval_ties = [float(cast(float, t["delta_diff"])) for t in ties if t["status"] == "ok" and t["delta_diff"] is not None]
+    agg_tie: dict[str, object] = {
+        "n_draws": len(ties),
+        "n_evaluable_draws": len(eval_ties),
+        "n_tied_total": sum(int(cast(int, t["n_tied"])) for t in ties),
+        "delta_all": _exact_mean([float(cast(float, t["delta_all"])) for t in ties]),
+        "delta_diff": _exact_mean(eval_ties) if eval_ties else None,
+        "status": "ok" if eval_ties else "not_evaluable_all_tied",
+    }
+    arm5_ok = [c for c in combs if c["arm5_status"] == "ok" and c["mse_comb_arm5"] is not None]
+    mse_comb_m = _exact_mean([float(cast(float, c["mse_comb"])) for c in combs])
+    mse_arm5_m = (
+        _exact_mean([float(cast(float, c["mse_comb_arm5"])) for c in arm5_ok])
+        if len(arm5_ok) == len(combs)
+        else None
+    )
+    first_non_ok = next((str(c["arm5_status"]) for c in combs if c["arm5_status"] != "ok"), "not_run")
+    agg_comb: dict[str, object] = {
+        "n_draws": len(combs),
+        "mse_comb": mse_comb_m,
+        "delta_vs_control": _exact_mean([float(cast(float, c["delta_vs_control"])) for c in combs]),
+        "delta_vs_cell": _exact_mean([float(cast(float, c["delta_vs_cell"])) for c in combs]),
+        "arm5_status": "ok" if mse_arm5_m is not None else first_non_ok,
+        "mse_comb_arm5": mse_arm5_m,
+        "delta_vs_arm5": None if mse_arm5_m is None else mse_comb_m - mse_arm5_m,
+        "edges_get_credit": None if mse_arm5_m is None else mse_comb_m < mse_arm5_m,
+    }
+    eval_encs = [float(cast(float, e["lambda_hat"])) for e in encs if e["status"] == "ok" and e["lambda_hat"] is not None]
+    agg_enc: dict[str, object] = {
+        "n_draws": len(encs),
+        "n_evaluable_draws": len(eval_encs),
+        "lambda_hat": _exact_mean(eval_encs) if eval_encs else None,
+        "status": "ok" if eval_encs else "not_evaluable_all_tied",
+    }
+    return {"tie": agg_tie, "comb50": agg_comb, "enc": agg_enc}
+
+
+def _assert_reading_dict_close(
+    actual: Mapping[str, object], expected: Mapping[str, object], label: str
+) -> None:
+    if set(actual) != set(expected):
+        raise AuditError(f"readings_summary keys mismatch at {label}: {sorted(actual)} != {sorted(expected)}")
+    for k, exp_v in expected.items():
+        act_v = actual[k]
+        if isinstance(exp_v, Mapping):
+            if not isinstance(act_v, Mapping):
+                raise AuditError(f"readings_summary type mismatch at {label}.{k}")
+            _assert_reading_dict_close(act_v, exp_v, f"{label}.{k}")
+        elif isinstance(exp_v, bool) or exp_v is None or isinstance(exp_v, str):
+            if act_v != exp_v:
+                raise AuditError(f"readings_summary mismatch at {label}.{k}: {act_v!r} != {exp_v!r}")
+        elif isinstance(exp_v, (int, float)) and (
+            not isinstance(act_v, (int, float))
+            or not math.isclose(float(act_v), float(exp_v), rel_tol=1e-12, abs_tol=1e-12)
+        ):
+            raise AuditError(f"readings_summary numeric mismatch at {label}.{k}: {act_v!r} != {exp_v!r}")
+
+
+def _verify_pkg_pair_readings(
+    bundle_dir: Path,
+    manifest: Mapping[str, object],
+    rows: Sequence[Mapping[str, str]],
+) -> None:
+    summary = cast(Mapping[str, object] | None, manifest.get("readings_summary"))
+    if not isinstance(summary, Mapping) or "pair_readings" not in summary:
+        return
+    saved_pr = cast(Mapping[str, Mapping[str, Mapping[str, Mapping[str, object]]]], summary["pair_readings"])
+    by_key: dict[tuple[str, str, str, str, int, int], list[Mapping[str, str]]] = {}
+    for r in rows:
+        k = (r["role"], r["cell"], r["generator"], r["regime"], int(r["seed"]), int(r["sample_size"]))
+        by_key.setdefault(k, []).append(r)
+    pub_seeds = tuple(int(s) for s in cast(Sequence[int], manifest["published_seeds"]))
+
+    with np.load(bundle_dir / "arrays.npz", allow_pickle=False) as npz:
+        for cspec in cast(Sequence[Mapping[str, object]], manifest["cells"]):
+            cstr = str(cspec["canonical_str"])
+            bsize = int(cast(int, cspec["sample_size"]))
+            prim_map = cast(Mapping[str, str], cspec["primary_control_by_gen"])
+            twin_cstr = cast(str | None, cspec["twin_canonical_str"])
+            for gen in cast(Sequence[str], cspec["applicable_generators"]):
+                ctrl_cstr = prim_map[gen]
+                for reg in _REGIMES:
+                    for s in pub_seeds:
+                        c_rows = by_key.get(("cell", cstr, gen, reg, s, bsize), ())
+                        k_rows = by_key.get(("primary_control", ctrl_cstr, gen, reg, s, bsize), ())
+                        if not k_rows:
+                            continue
+                        t_rows = (
+                            by_key.get(("twin", twin_cstr, gen, reg, s, bsize), ())
+                            if twin_cstr is not None
+                            else ()
+                        )
+                        k_row = k_rows[0]
+                        t_row = t_rows[0] if t_rows else None
+                        if not c_rows or k_row["status"] != "ok" or any(r["status"] != "ok" for r in c_rows):
+                            expected_rec: dict[str, object] = {"status": _V_FAILED_FIT}
+                        else:
+                            y = np.asarray(npz[_pkg_array_key(k_row, "y_test")], dtype=np.float64)
+                            pk = np.asarray(npz[_pkg_array_key(k_row, "pred_raw")], dtype=np.float64)
+                            pt = (
+                                np.asarray(npz[_pkg_array_key(t_row, "pred_raw")], dtype=np.float64)
+                                if (t_row is not None and t_row["status"] == "ok")
+                                else None
+                            )
+                            triples = [
+                                _audit_pair_readings_one(
+                                    y, np.asarray(npz[_pkg_array_key(r, "pred_raw")], dtype=np.float64), pk, pt
+                                )
+                                for r in c_rows
+                            ]
+                            expected_rec = _audit_agg_pair_draws(
+                                [t[0] for t in triples], [t[1] for t in triples], [t[2] for t in triples]
+                            )
+                        saved_rec = cast(Mapping[str, object], saved_pr[cstr][gen][reg][str(s)])
+                        _assert_reading_dict_close(saved_rec, expected_rec, f"{cstr}.{gen}.{reg}.{s}")
+
+
 def audit_package_bundle(
     bundle_dir: Path,
     *,
@@ -1678,6 +1957,8 @@ def audit_package_bundle(
     folds_by_id = _load_and_verify_pkg_folds(root, manifest)
     _verify_pkg_twin_specs(cast(Sequence[Mapping[str, object]], manifest["cells"]))
     rows = _verify_pkg_rows_and_arrays(root, manifest, folds_by_id)
+    _audit_verify_pkg_dependencies(manifest, rows)
+    _verify_pkg_pair_readings(root, manifest, rows)
     verdicts = _recompute_pkg_verdicts(manifest, rows)
     saved_verdicts = cast(dict[str, dict[str, object]], json.loads((root / "verdicts.json").read_text(encoding="utf-8")))
     if verdicts != saved_verdicts or verdicts != manifest.get("verdicts"):
