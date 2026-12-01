@@ -48,6 +48,7 @@ import d066_leakdown as leak  # noqa: E402
 import d066_paired as paired  # noqa: E402
 import d066_synthetic as syn  # noqa: E402
 import lg_models as lgm  # noqa: E402
+import lg_readings as lgread  # noqa: E402
 import lg_registry as lgr  # noqa: E402
 import lg_synthetic as lgs  # noqa: E402
 
@@ -97,6 +98,8 @@ __all__ = (
     "build_applicability",
     "checkpoint_dir",
     "cut_edges_for",
+    "default_model_readings_hook",
+    "default_package_readings_hook",
     "detect_machine_class",
     "enumerate_t1_work_units",
     "enumerate_tier_work_units",
@@ -280,14 +283,20 @@ def _edge_attr_for(edges: lgs.GraphEdges) -> Tensor | None:
     return lgm.build_edge_attr(edges.edge_q, edges.edge_sign)
 
 
+class _ForwardKwargs(TypedDict, total=False):
+    decoder_zero: bool
+    permute_last_attention: bool
+
+
 def _forward_model(
     model: STGNN,
     x: Tensor,
     edges: lgs.GraphEdges,
     linear_terms: Tensor,
-    *,
-    decoder_zero: bool,
+    **kwargs: Unpack[_ForwardKwargs],
 ) -> ModelOutput:
+    decoder_zero = kwargs.get("decoder_zero", False)
+    permute_last_attention = kwargs.get("permute_last_attention", False)
     if isinstance(model, lgm.A3STGNN):
         rgat = model.rgat
         edge_dim = int(getattr(rgat, "edge_dim", 0))
@@ -304,19 +313,24 @@ def _forward_model(
             decoder_zero=decoder_zero,
             edge_attr=e_attr,
             edge_weight=e_weight,
+            permute_last_attention=permute_last_attention,
         )
-    if "edge_attr" in inspect.signature(model.forward).parameters:
+    params = inspect.signature(model.forward).parameters
+    extra: dict[str, object] = {}
+    if "edge_attr" in params:
         edge_attr = _edge_attr_for(edges)
         if edge_attr is not None:
-            return model(
-                x,
-                edges.edge_index,
-                edges.edge_type,
-                linear_terms,
-                decoder_zero=decoder_zero,
-                edge_attr=edge_attr,  # type: ignore[call-arg]
-            )
-    return model(x, edges.edge_index, edges.edge_type, linear_terms, decoder_zero=decoder_zero)
+            extra["edge_attr"] = edge_attr
+    if permute_last_attention and "permute_last_attention" in params:
+        extra["permute_last_attention"] = True
+    return model(
+        x,
+        edges.edge_index,
+        edges.edge_type,
+        linear_terms,
+        decoder_zero=decoder_zero,
+        **extra,  # type: ignore[arg-type]
+    )
 
 
 def _extract_decoder_hidden(model: STGNN, out: ModelOutput) -> np.ndarray | None:
@@ -600,6 +614,7 @@ class ReadingHookContext:
     spec: lgm.CellSpec
     seed: int
     result: CellResult
+    decoder_zero: bool = False
 
 
 ReadingsHook = Callable[[ReadingHookContext], Mapping[str, object]]
@@ -820,7 +835,7 @@ def fit_cell(
     else:
         if readings_hook is not None and res.status == _STATUS_OK:
             extra_readings = readings_hook(
-                ReadingHookContext(model, head, fold, edges, spec, seed, res)
+                ReadingHookContext(model, head, fold, edges, spec, seed, res, decoder_zero=decoder_zero)
             )
             if readings_out is not None:
                 readings_out.update(extra_readings)
@@ -868,14 +883,23 @@ def make_xfit_inner_fold(
         edge_is_fallback = torch.zeros(4, dtype=torch.bool)
         edge_q = None
         edge_sign = None
-    elif fold.generator == "screened":
+    elif fold.generator in {"screened", "nonlin"}:
         cand_tr = x_tr[:, -1, 1:, 0].detach().cpu().numpy().astype(np.float64)
-        resid_y = lgs.residualise_on_head(f_tr, y_tr)
-        resid_c = lgs.residualise_on_head(f_tr, cand_tr)
-        screen = lgs.screen_tiers(resid_y, resid_c)
+        stats = lgs.compute_screen_stats(f_tr, y_tr, cand_tr)
+        screen = lgs._tiers_from_stats(stats)
+        if fold.generator == "nonlin":
+            true_sources = {src for src, _ in lgs.true_edge_pairs("nonlin", fold.kind)}
+            true_mask = np.array(
+                [1.0 if (i + 1) in true_sources else 0.0 for i in range(syn.N - 1)], dtype=np.float64
+            )
+        else:
+            true_mask = lgs._screened_beta(fold.kind)
         edge_index, edge_tier, edge_is_true, edge_is_fallback, edge_q, edge_sign = (
-            lgs.build_screened_edges(screen, lgs._screened_beta(fold.kind))
+            lgs.build_screened_edges(screen, true_mask)
         )
+        inner_screen_stats: lgs.ScreenStats | None = stats
+    else:
+        inner_screen_stats = None
 
     return lgs._build_fold(
         lgs._FoldInputs(
@@ -896,6 +920,7 @@ def make_xfit_inner_fold(
             edge_sign=edge_sign,
             kind=fold.kind,
             generator=fold.generator,
+            screen_stats=inner_screen_stats,
         )
     )
 
@@ -3268,7 +3293,7 @@ def run_work_units(
     mc = kwargs.get("machine_class") or detect_machine_class()
     fold_cache = kwargs.get("fold_cache")
     after_stage_hook = kwargs.get("_after_stage_hook")
-    readings_hook = kwargs.get("readings_hook")
+    readings_hook = kwargs.get("readings_hook", default_model_readings_hook)
 
     app = build_applicability(registry)
     reg_sha = lgm.registry_sha256(registry)
@@ -6133,7 +6158,7 @@ def publish_package(
     cells_meta = [_pkg_cell_spec_dict(c) for c in cells]
     verdicts = _evaluate_package_verdicts(cells_meta, collected.rows, expected_seeds, pub_status)
     fold_rows = _collect_pkg_fold_rows(collected.fold_keys, fold_cache, n_test)
-    readings_hook = kwargs.get("readings_hook")
+    readings_hook = kwargs.get("readings_hook", default_package_readings_hook)
     reg_sha = lgm.registry_sha256(lgm.REGISTRY)
     app_sha = applicability_sha256(build_applicability(lgm.REGISTRY))
     manifest_base: dict[str, object] = {
@@ -6178,6 +6203,7 @@ def publish_package(
                 "tier": tier,
                 "cells": cells_meta,
                 "rows": collected.rows,
+                "arrays": collected.arrays,
                 "seeds": expected_seeds,
                 "work_root": work_path,
             })
@@ -6185,6 +6211,288 @@ def publish_package(
     return _stage_and_commit_pkg_bundle(
         out_path, tier, collected, fold_rows, (manifest_base, verdicts, pub_status, marker_name)
     )
+
+
+# ---------------------------------------------------------------------------
+# A4 Readings hook integration (lg_readings.py + live diag_attn_perm)
+# ---------------------------------------------------------------------------
+
+
+def _extract_cpi_stages(
+    model: STGNN,
+    out_tr: ModelOutput,
+    out_te: ModelOutput,
+    res: CellResult,
+) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray], dict[str, np.ndarray]]:
+    h0_tr = out_tr.h0[:, -1, syn.CPI, :].detach().cpu().numpy().astype(np.float64)
+    h0_te = out_te.h0[:, -1, syn.CPI, :].detach().cpu().numpy().astype(np.float64)
+    stages_tr: dict[str, np.ndarray] = {"h0": h0_tr}
+    stages_te: dict[str, np.ndarray] = {"h0": h0_te}
+    if out_tr.embeddings and out_te.embeddings:
+        h1_tr = out_tr.embeddings[0][:, -1, syn.CPI, :].detach().cpu().numpy().astype(np.float64)
+        h1_te = out_te.embeddings[0][:, -1, syn.CPI, :].detach().cpu().numpy().astype(np.float64)
+        h2_tr = out_tr.embeddings[-1][:, -1, syn.CPI, :].detach().cpu().numpy().astype(np.float64)
+        h2_te = out_te.embeddings[-1][:, -1, syn.CPI, :].detach().cpu().numpy().astype(np.float64)
+        stages_tr["h1"] = h1_tr
+        stages_te["h1"] = h1_te
+    else:
+        width = int(getattr(model, "hidden_dim", h0_tr.shape[-1]))
+        h2_tr = np.zeros((h0_tr.shape[0], width), dtype=np.float64)
+        h2_te = np.zeros((h0_te.shape[0], width), dtype=np.float64)
+    z_tr = np.concatenate([h0_tr, h2_tr], axis=-1)
+    z_te = np.concatenate([h0_te, h2_te], axis=-1)
+    stages_tr["h2"] = h2_tr
+    stages_te["h2"] = h2_te
+    stages_tr["h0_h2"] = z_tr
+    stages_te["h0_h2"] = z_te
+    if res.decoder_hidden_train is not None and res.decoder_hidden_test is not None:
+        stages_tr["decoder_hidden"] = res.decoder_hidden_train.astype(np.float64)
+        stages_te["decoder_hidden"] = res.decoder_hidden_test.astype(np.float64)
+    if res.g_train is not None and res.g_test is not None:
+        stages_tr["g"] = res.g_train.astype(np.float64)[:, None]
+        stages_te["g"] = res.g_test.astype(np.float64)[:, None]
+    return z_tr, z_te, stages_tr, stages_te
+
+
+def _attn_perm_levels_for_spec(
+    spec: lgm.CellSpec, edges: lgs.GraphEdges
+) -> tuple[str, str, str]:
+    opts = dict(spec.options)
+    sc_level = str(opts.get("scoring", "gat"))
+    norm_mode = "x" if bool(opts.get("cross_relation", False)) else "pr"
+    if bool(opts.get("skip_rgat", False)):
+        g_level = "zero"
+    elif int(edges.edge_index.shape[1]) == 0:
+        g_level = "none"
+    else:
+        g_level = "t" if spec.tiers == "two" else "c"
+    return sc_level, g_level, norm_mode
+
+
+def _compute_live_attn_perm_record(
+    ctx: ReadingHookContext,
+    lin_te_t: Tensor,
+    out_te: ModelOutput,
+) -> dict[str, object]:
+    sc_level, g_level, norm_mode = _attn_perm_levels_for_spec(ctx.spec, ctx.edges)
+    ei_np = ctx.edges.edge_index.detach().cpu().numpy().astype(np.int64)
+    et_np = ctx.edges.edge_type.detach().cpu().numpy().astype(np.int64)
+    with torch.no_grad():
+        out_perm = _forward_model(
+            ctx.model,
+            ctx.fold.x_test,
+            ctx.edges,
+            lin_te_t,
+            decoder_zero=False,
+            permute_last_attention=True,
+        )
+    pred_perm = out_perm.pred[:, 0].detach().cpu().numpy().astype(np.float64)
+    g_base = out_te.g[:, syn.CPI].detach().cpu().numpy().astype(np.float64)
+    g_perm = out_perm.g[:, syn.CPI].detach().cpu().numpy().astype(np.float64)
+    attn_w = (
+        out_te.attention[-1][:, -1, :].detach().cpu().numpy().astype(np.float64)
+        if out_te.attention
+        else None
+    )
+    ap = lgread.compute_diag_attn_perm(
+        lgread.AttnPermInputs(
+            y_test=ctx.fold.y_test,
+            edge_index=ei_np,
+            edge_type=et_np,
+            sc_level=sc_level,
+            g_level=g_level,
+            norm_mode=norm_mode,
+            attn_weights=attn_w,
+            pred_base=ctx.result.pred_raw,
+            pred_perm=pred_perm,
+            c=1.0,
+        )
+    )
+    return {
+        "status": ap.status,
+        "mse_base": ap.mse_base,
+        "mse_perm": ap.mse_perm,
+        "mse_change": ap.mse_change,
+        "n_eligible_groups": ap.n_eligible_groups,
+        "n_eligible_edges": ap.n_eligible_edges,
+        "c": ap.c,
+        "sc_level": sc_level,
+        "g_level": g_level,
+        "norm_mode": norm_mode,
+        "edge_index": ei_np.tolist(),
+        "edge_type": et_np.tolist(),
+        "g_base": g_base.tolist(),
+        "g_perm": g_perm.tolist(),
+    }
+
+
+def default_model_readings_hook(ctx: ReadingHookContext) -> dict[str, object]:
+    """Compute A3 in-memory model readings (``cf.*``, ``probe.*``, live ``diag_attn_perm``)."""
+    res = ctx.result
+    if (
+        ctx.decoder_zero
+        or res.pred_raw is None
+        or res.pred_head is None
+        or res.target_scale is None
+        or res.target_mean is None
+    ):
+        return {"decoder_zero": True}
+
+    ctx.model.eval()
+    ctx.head.eval()
+    ftr = torch.tensor(ctx.fold.f_train, dtype=torch.float32)
+    fte = torch.tensor(ctx.fold.f_test, dtype=torch.float32)
+    ols_head = syn.build_head(cast(syn.Fold, ctx.fold))
+    with torch.no_grad():
+        lin_tr_t = ctx.head(ftr)
+        lin_te_t = ctx.head(fte)
+        out_tr = _forward_model(ctx.model, ctx.fold.x_train, ctx.edges, lin_tr_t, decoder_zero=False)
+        out_te = _forward_model(ctx.model, ctx.fold.x_test, ctx.edges, lin_te_t, decoder_zero=False)
+        pred_ols_tr = (float(res.target_mean) + ols_head(ftr).detach().cpu().numpy()).astype(np.float64)
+
+    z_tr, z_te, stages_tr, stages_te = _extract_cpi_stages(ctx.model, out_tr, out_te, res)
+    pred_head_tr = float(res.target_mean) + lin_tr_t.detach().cpu().numpy().astype(np.float64)
+    pred_head_te = res.pred_head.astype(np.float64)
+    target_scale = float(res.target_scale)
+
+    cf_raw = lgread.compute_cf_readings(
+        lgread.CfInputs(
+            z_train=z_tr,
+            z_test=z_te,
+            y_train=ctx.fold.y_train,
+            y_test=ctx.fold.y_test,
+            pred_head_train=pred_head_tr,
+            pred_head_test=pred_head_te,
+            target_scale=target_scale,
+            mse_ols_start=res.mse_ols_start,
+            mse_oracle=res.mse_oracle,
+            mse_model=res.mse_raw,
+            regime=ctx.fold.kind,
+        )
+    )
+    probe_raw = lgread.compute_probe_readings(
+        lgread.ProbeInputs(
+            stages_train=stages_tr,
+            stages_test=stages_te,
+            y_train=ctx.fold.y_train,
+            y_test=ctx.fold.y_test,
+            pred_ols_start_train=pred_ols_tr,
+            pred_ols_start_test=res.pred_ols_start.astype(np.float64),
+            pred_head_train=pred_head_tr,
+            pred_head_test=pred_head_te,
+            pred_model_test=res.pred_raw.astype(np.float64),
+            target_scale=target_scale,
+            mse_oracle=res.mse_oracle,
+            regime=ctx.fold.kind,
+        )
+    )
+    return {
+        "cf": {
+            k: {
+                "selected_alpha": v.selected_alpha,
+                "train_loo_mse": v.train_loo_mse,
+                "mse": v.mse,
+                "ratio_vs_ols": v.ratio_vs_ols,
+                "share": v.share,
+                "ratio_vs_model": v.ratio_vs_model,
+            }
+            for k, v in cf_raw.items()
+        },
+        "probe": {
+            k: {
+                "estimand": v.estimand,
+                "stage": v.stage,
+                "selected_alpha": v.selected_alpha,
+                "train_loo_mse": v.train_loo_mse,
+                "mse": v.mse,
+                "ratio_vs_ols_start": v.ratio_vs_ols_start,
+                "share": v.share,
+                "ratio_vs_model": v.ratio_vs_model,
+            }
+            for k, v in probe_raw.items()
+        },
+        "diag_attn_perm": _compute_live_attn_perm_record(ctx, lin_te_t, out_te),
+    }
+
+
+def _pair_reading_for_cell_fold(
+    cell_rows: Sequence[Mapping[str, str]],
+    ctrl_row: Mapping[str, str],
+    twin_row: Mapping[str, str] | None,
+    arrays: Mapping[str, np.ndarray],
+) -> dict[str, object]:
+    if not cell_rows or ctrl_row["status"] != _STATUS_OK or any(r["status"] != _STATUS_OK for r in cell_rows):
+        return {"status": VERDICT_FAILED_FIT}
+    y_test = arrays[_pkg_array_key(ctrl_row, "y_test")]
+    pred_ctrl = arrays[_pkg_array_key(ctrl_row, "pred_raw")]
+    pred_twin = (
+        arrays[_pkg_array_key(twin_row, "pred_raw")]
+        if (twin_row is not None and twin_row["status"] == _STATUS_OK)
+        else None
+    )
+    ties = [
+        lgread.compute_tie_reading(y_test, arrays[_pkg_array_key(r, "pred_raw")], pred_ctrl)
+        for r in cell_rows
+    ]
+    combs = [
+        lgread.compute_comb50_reading(
+            y_test, arrays[_pkg_array_key(r, "pred_raw")], pred_ctrl, pred_arm5_twin=pred_twin
+        )
+        for r in cell_rows
+    ]
+    encs = [
+        lgread.compute_enc_reading(y_test, arrays[_pkg_array_key(r, "pred_raw")], pred_ctrl)
+        for r in cell_rows
+    ]
+    if len(cell_rows) == 1:
+        return {"tie": asdict(ties[0]), "comb50": asdict(combs[0]), "enc": asdict(encs[0])}
+    return {
+        "tie": asdict(lgread.aggregate_tie_draws(ties)),
+        "comb50": asdict(lgread.aggregate_comb50_draws(combs)),
+        "enc": asdict(lgread.aggregate_enc_draws(encs)),
+    }
+
+
+def default_package_readings_hook(ctx: Mapping[str, object]) -> dict[str, object]:
+    """Compute A3/A4 pair readings (``tie``, ``comb50``, ``comb50.arm5``, ``enc``) at package publish."""
+    cells_meta = cast(Sequence[Mapping[str, object]], ctx["cells"])
+    rows = cast(Sequence[Mapping[str, str]], ctx["rows"])
+    arrays = cast(Mapping[str, np.ndarray], ctx["arrays"])
+    seeds = tuple(int(s) for s in cast(Sequence[int], ctx["seeds"]))
+
+    by_key: dict[tuple[str, str, str, str, int, int], list[Mapping[str, str]]] = {}
+    for r in rows:
+        k = (r["role"], r["cell"], r["generator"], r["regime"], int(r["seed"]), int(r["sample_size"]))
+        by_key.setdefault(k, []).append(r)
+
+    pair_readings: dict[str, dict[str, dict[str, dict[str, object]]]] = {}
+    for cspec in cells_meta:
+        cstr = str(cspec["canonical_str"])
+        bsize = int(cast(int, cspec["sample_size"]))
+        prim_by_gen = cast(Mapping[str, str], cspec["primary_control_by_gen"])
+        twin_cstr = cast(str | None, cspec["twin_canonical_str"])
+        gen_out: dict[str, dict[str, dict[str, object]]] = {}
+        for gen in cast(Sequence[str], cspec["applicable_generators"]):
+            ctrl_cstr = prim_by_gen[gen]
+            reg_out: dict[str, dict[str, object]] = {}
+            for reg in _REGIMES:
+                seed_out: dict[str, object] = {}
+                for s in seeds:
+                    c_rows = by_key.get(("cell", cstr, gen, reg, s, bsize), ())
+                    k_rows = by_key.get(("primary_control", ctrl_cstr, gen, reg, s, bsize), ())
+                    t_rows = (
+                        by_key.get(("twin", twin_cstr, gen, reg, s, bsize), ())
+                        if twin_cstr is not None
+                        else ()
+                    )
+                    if k_rows:
+                        seed_out[str(s)] = _pair_reading_for_cell_fold(
+                            c_rows, k_rows[0], t_rows[0] if t_rows else None, arrays
+                        )
+                reg_out[reg] = seed_out
+            gen_out[gen] = reg_out
+        pair_readings[cstr] = gen_out
+    return {"pair_readings": pair_readings}
 
 
 if __name__ == "__main__":

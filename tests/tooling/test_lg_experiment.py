@@ -3740,5 +3740,190 @@ class PackageCliTests(unittest.TestCase):
                 ])
 
 
+class ReadingsHookIntegrationTests(unittest.TestCase):
+    """Connect readings_hook to lg_readings.py including live diag_attn_perm via lg_models."""
+
+    def test_default_model_readings_hook_computes_cf_probe_and_live_diag_attn_perm(self) -> None:
+        import lg_readings as lgread
+
+        cfg = syn.FitConfig(epochs=2, lr=3e-3, hidden=16, dropout=0.0)
+        mc = lge.detect_machine_class(image_id=lge.PINNED_ARM64_IMAGE_ID)
+        mc_id = lge.machine_class_id(mc)
+
+        # 1. T1 cell (A00 on twohop strong, 2 in-edges into CPI) runs default_model_readings_hook
+        # automatically in run_work_units, writing readings.json while keeping forecasts bit-identical.
+        fold_two = _tiny_fold("twohop", "strong", seed=5)
+        a00_spec = lgm.cell_spec("A00")
+        res_no_hook = lge.fit_cell(fold_two, 5, a00_spec, cfg=cfg, readings_hook=None)
+        readings_buf: dict[str, object] = {}
+        res_with_hook = lge.fit_cell(
+            fold_two, 5, a00_spec, cfg=cfg,
+            readings_hook=lge.default_model_readings_hook, readings_out=readings_buf,
+        )
+        assert res_no_hook.pred_raw is not None and res_with_hook.pred_raw is not None
+        assert res_no_hook.pred_calibrated is not None and res_with_hook.pred_calibrated is not None
+        np.testing.assert_array_equal(res_no_hook.pred_raw, res_with_hook.pred_raw)
+        np.testing.assert_array_equal(res_no_hook.pred_calibrated, res_with_hook.pred_calibrated)
+        self.assertEqual(res_no_hook.trained_sha, res_with_hook.trained_sha)
+
+        self.assertEqual(set(readings_buf["cf"]), set(lgread.CF_ALPHA_SPECS))  # type: ignore[arg-type]
+        probe_keys = list(readings_buf["probe"])  # type: ignore[arg-type]
+        self.assertTrue(probe_keys[0].startswith("probe.pb."))
+        self.assertIn("probe.pb.h0", probe_keys)
+        self.assertIn("probe.pb.h0_h2", probe_keys)
+        self.assertIn("probe.e3.h0_h2", probe_keys)
+
+        ap = readings_buf["diag_attn_perm"]  # type: ignore[index]
+        self.assertEqual(ap["status"], lgread.STATUS_OK)  # type: ignore[index]
+        self.assertGreaterEqual(ap["n_eligible_groups"], 1)  # type: ignore[index]
+        self.assertGreaterEqual(ap["n_eligible_edges"], 2)  # type: ignore[index]
+        self.assertTrue(math.isfinite(ap["mse_change"]))  # type: ignore[index]
+        self.assertEqual(len(ap["g_base"]), len(fold_two.y_test))  # type: ignore[index]
+        self.assertEqual(len(ap["g_perm"]), len(fold_two.y_test))  # type: ignore[index]
+
+        # Saved g_base/g_perm support shrunk cells (xs/xr) without refitting (A3 sec 4).
+        shrunk_zero = lgread.diag_attn_perm_for_shrunk_cell(
+            lgread.ShrunkAttnPermInputs(
+                y_test=fold_two.y_test,
+                edge_index=np.asarray(ap["edge_index"], dtype=np.int64),  # type: ignore[index]
+                edge_type=np.asarray(ap["edge_type"], dtype=np.int64),  # type: ignore[index]
+                pred_head=res_with_hook.pred_head,  # type: ignore[arg-type]
+                target_scale=float(res_with_hook.target_scale),  # type: ignore[arg-type]
+                g_base=np.asarray(ap["g_base"], dtype=np.float64),  # type: ignore[index]
+                g_perm=np.asarray(ap["g_perm"], dtype=np.float64),  # type: ignore[index]
+                c_raw=0.0,
+                s_level="xs",
+                sc_level=str(ap["sc_level"]),  # type: ignore[index]
+                g_level=str(ap["g_level"]),  # type: ignore[index]
+                norm_mode=str(ap["norm_mode"]),  # type: ignore[index]
+            )
+        )
+        self.assertEqual(shrunk_zero.mse_change, 0.0)
+
+        # 2. run_work_units runs default_model_readings_hook automatically and persists readings.json.
+        u_a00 = lge.WorkUnit("T1", 5, "twohop", "strong", "A00", "full", n_train=_B_TINY)
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "work"
+            summary = lge.run_work_units(
+                (u_a00,), work, cfg=cfg, n_test=_N_TEST_TINY, machine_class=mc
+            )
+            self.assertEqual(summary.executed, 1)
+            self.assertEqual(summary.corrupt, ())
+            cdir = lge.checkpoint_dir(
+                work, lge.key_digest(u_a00, mc_id, cfg=cfg, n_test=_N_TEST_TINY)
+            )
+            self.assertTrue((cdir / "readings.json").is_file())
+            meta = json.loads((cdir / "meta.json").read_text(encoding="utf-8"))
+            self.assertIn("readings_sha256", meta)
+            saved = json.loads((cdir / "readings.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["diag_attn_perm"]["status"], lgread.STATUS_OK)
+
+        # 3. Inapplicable (SC=mean, G=zero) and single-edge (known1hop) diag_attn_perm statuses.
+        mean_spec = lgm.cell_spec_from_factors(lgr.make_levels(SC="mean"), name="sc_mean")
+        zero_spec = lgm.cell_spec_from_factors(lgr.make_levels(G="zero"), name="g_zero")
+        r_mean: dict[str, object] = {}
+        r_zero: dict[str, object] = {}
+        r_k1h: dict[str, object] = {}
+        lge.fit_cell(
+            fold_two, 5, mean_spec, cfg=cfg,
+            edges_override=lgs.edges_for_a3(fold_two, "c", seed=5),
+            readings_hook=lge.default_model_readings_hook, readings_out=r_mean,
+        )
+        lge.fit_cell(
+            fold_two, 5, zero_spec, cfg=cfg,
+            edges_override=lgs.edges_for_a3(fold_two, "zero", seed=5),
+            readings_hook=lge.default_model_readings_hook, readings_out=r_zero,
+        )
+        lge.fit_cell(
+            _tiny_fold("known1hop", "strong", seed=5), 5, a00_spec, cfg=cfg,
+            readings_hook=lge.default_model_readings_hook, readings_out=r_k1h,
+        )
+        self.assertEqual(r_mean["diag_attn_perm"]["status"], lgread.STATUS_NOT_APPLICABLE)  # type: ignore[index]
+        self.assertEqual(r_zero["diag_attn_perm"]["status"], lgread.STATUS_NOT_APPLICABLE)  # type: ignore[index]
+        self.assertEqual(r_k1h["diag_attn_perm"]["status"], lgread.STATUS_NO_ELIGIBLE_EDGE)  # type: ignore[index]
+
+        # 4. Live permute path actually changes forecasts and produces nonzero mse_change when readout is live.
+        g10_live_spec = lgm.cell_spec_from_factors(
+            lgr.make_levels(G="t", N="x", I="i3"), name="live_perm_probe"
+        )
+        r_live: dict[str, object] = {}
+        res_live = lge.fit_cell(
+            fold_two, 5, g10_live_spec, cfg=cfg,
+            edges_override=lgs.edges_for_a3(fold_two, "t", seed=5),
+            readings_hook=lge.default_model_readings_hook, readings_out=r_live,
+        )
+        ap_live = r_live["diag_attn_perm"]  # type: ignore[index]
+        self.assertEqual(ap_live["status"], lgread.STATUS_OK)  # type: ignore[index]
+        self.assertNotEqual(ap_live["g_base"], ap_live["g_perm"])  # type: ignore[index]
+        self.assertNotEqual(ap_live["mse_change"], 0.0)  # type: ignore[index]
+        shrunk_xs = lgread.diag_attn_perm_for_shrunk_cell(
+            lgread.ShrunkAttnPermInputs(
+                y_test=fold_two.y_test,
+                edge_index=np.asarray(ap_live["edge_index"], dtype=np.int64),  # type: ignore[index]
+                edge_type=np.asarray(ap_live["edge_type"], dtype=np.int64),  # type: ignore[index]
+                pred_head=res_live.pred_head,  # type: ignore[arg-type]
+                target_scale=float(res_live.target_scale),  # type: ignore[arg-type]
+                g_base=np.asarray(ap_live["g_base"], dtype=np.float64),  # type: ignore[index]
+                g_perm=np.asarray(ap_live["g_perm"], dtype=np.float64),  # type: ignore[index]
+                c_raw=1.5,
+                s_level="xs",
+                sc_level=str(ap_live["sc_level"]),  # type: ignore[index]
+                g_level=str(ap_live["g_level"]),  # type: ignore[index]
+                norm_mode=str(ap_live["norm_mode"]),  # type: ignore[index]
+            )
+        )
+        shrunk_xr = lgread.diag_attn_perm_for_shrunk_cell(
+            lgread.ShrunkAttnPermInputs(
+                y_test=fold_two.y_test,
+                edge_index=np.asarray(ap_live["edge_index"], dtype=np.int64),  # type: ignore[index]
+                edge_type=np.asarray(ap_live["edge_type"], dtype=np.int64),  # type: ignore[index]
+                pred_head=res_live.pred_head,  # type: ignore[arg-type]
+                target_scale=float(res_live.target_scale),  # type: ignore[arg-type]
+                g_base=np.asarray(ap_live["g_base"], dtype=np.float64),  # type: ignore[index]
+                g_perm=np.asarray(ap_live["g_perm"], dtype=np.float64),  # type: ignore[index]
+                c_raw=1.5,
+                s_level="xr",
+                sc_level=str(ap_live["sc_level"]),  # type: ignore[index]
+                g_level=str(ap_live["g_level"]),  # type: ignore[index]
+                norm_mode=str(ap_live["norm_mode"]),  # type: ignore[index]
+            )
+        )
+        self.assertNotEqual(shrunk_xs.mse_change, shrunk_xr.mse_change)
+
+    def test_default_package_readings_hook_computes_pair_readings_on_publish(self) -> None:
+        import lg_readings as lgread
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            t1_dir = root / "t1_bundle"
+            a3_meta = root / "t1_a3"
+            pkgh_cells, _, folds, mc = _seed_package_fixture(work, seeds=lgs.DEV_SEEDS)
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, lgs.DEV_SEEDS)
+            lge.seal_t1_a3_manifest(
+                t1_dir, a3_meta, work_root=work, seeds=lgs.DEV_SEEDS, n_test=_N_TEST_TINY
+            )
+            h_manifest = lge.publish_package(
+                "PkgH",
+                work,
+                root / "pkgh_out",
+                seeds=lgs.DEV_SEEDS,
+                cells=pkgh_cells,
+                t1_a3_manifest=a3_meta / "t1_a3_manifest.json",
+                machine_class=mc,
+                n_test=_N_TEST_TINY,
+                fold_cache=folds,
+                readings_hook=lge.default_package_readings_hook,
+            )
+            summary = h_manifest["readings_summary"]
+            self.assertIn("pair_readings", summary)
+            first_cell = pkgh_cells[0].canonical_str
+            rec = summary["pair_readings"][first_cell]["screened"]["strong"]["5"]
+            self.assertEqual(rec["tie"]["status"], lgread.STATUS_OK)
+            self.assertEqual(rec["comb50"]["arm5_status"], lgread.STATUS_OK)
+            self.assertIsNotNone(rec["comb50"]["delta_vs_arm5"])
+            self.assertEqual(rec["enc"]["status"], lgread.STATUS_OK)
+
+
 if __name__ == "__main__":
     unittest.main()
