@@ -1247,6 +1247,22 @@ class _LeadScopeKwargs(TypedDict, total=False):
     comparator: str | None
 
 
+def _collect_lead_fit_keys(
+    pool: Mapping[str, CellEntry],
+    cell: str,
+    comparator: str | None,
+    target_gens: tuple[str, ...],
+    target_regimes: tuple[str, ...],
+) -> tuple[FitKey, ...]:
+    keys: dict[FitKey, None] = {}
+    targets = (pool[cell],) if comparator is None else (pool[cell], pool[comparator])
+    for gen in target_gens:
+        for entry in targets:
+            for fk in _fit_keys_for_cell_scope(entry, gen, target_regimes):
+                keys.setdefault(fk, None)
+    return tuple(keys)
+
+
 def make_lead_scope(
     *,
     lead_id: str,
@@ -1274,19 +1290,14 @@ def make_lead_scope(
         raise ValueError(f"unknown comparator cell not in A4 replication pool: {comparator!r}")
 
     target_regimes: tuple[str, ...] = REGIMES if kind == "cell" else tuple(dict.fromkeys((regime, "noise")))
-    keys: dict[FitKey, None] = {}
-    for fk in _fit_keys_for_cell_scope(pool[cell], generator, target_regimes):
-        keys.setdefault(fk, None)
-    if comparator is not None:
-        for fk in _fit_keys_for_cell_scope(pool[comparator], generator, target_regimes):
-            keys.setdefault(fk, None)
+    target_gens: tuple[str, ...] = pool[cell].generators if kind == "cell" else (generator,)
     return LeadScope(
         lead_id=lead_id,
         kind=kind,
         cell=cell,
         generator=generator,
         regime=regime,
-        fit_keys=tuple(keys),
+        fit_keys=_collect_lead_fit_keys(pool, cell, comparator, target_gens, target_regimes),
         comparator=comparator,
     )
 
@@ -1346,6 +1357,21 @@ def _lead_list_digest(
     return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
 
 
+def _verify_lead_scope_fit_keys(ld: LeadScope) -> None:
+    expected = make_lead_scope(
+        lead_id=ld.lead_id,
+        kind=ld.kind,
+        cell=ld.cell,
+        generator=ld.generator,
+        regime=ld.regime,
+        comparator=ld.comparator,
+    )
+    if ld.fit_keys != expected.fit_keys:
+        raise ValueError(
+            f"lead {ld.lead_id!r} fit_keys disagree with recomputed registry scope"
+        )
+
+
 def seal_lead_list(
     leads: Sequence[LeadScope],
     *,
@@ -1365,12 +1391,8 @@ def seal_lead_list(
     lead_ids = [ld.lead_id for ld in ordered]
     if len(set(lead_ids)) != len(lead_ids):
         raise ValueError("duplicate lead_id in lead list")
-    valid_ids = {c.canonical_str for c in _a4_tiers()[REPLICATION_TIER]}
     for ld in ordered:
-        if ld.cell not in valid_ids:
-            raise ValueError(f"unknown lead cell not in A4 replication pool: {ld.cell!r}")
-        if ld.comparator is not None and ld.comparator not in valid_ids:
-            raise ValueError(f"unknown lead comparator not in A4 replication pool: {ld.comparator!r}")
+        _verify_lead_scope_fit_keys(ld)
     return SealedLeadList(
         leads=ordered,
         pkgh_manifest_sha256=pkgh_manifest_sha256,
@@ -1416,10 +1438,8 @@ def verify_sealed_lead_list(
     for label, want, actual in checks:
         if want is not None and actual != want:
             raise ValueError(f"sealed lead list {label} mismatch: {actual!r} != {want!r}")
-    valid_ids = {c.canonical_str for c in _a4_tiers()[REPLICATION_TIER]}
     for ld in lead_list.leads:
-        if ld.cell not in valid_ids:
-            raise ValueError(f"unknown lead cell in sealed lead list: {ld.cell!r}")
+        _verify_lead_scope_fit_keys(ld)
 
 
 def build_replication_queue(
@@ -1767,6 +1787,7 @@ def registry_sha256(
     t1_applicability_sha: str | None = None,
     i3_at_b2: bool = A3_I3_B2,
     generation_version: str = GENERATION_VERSION,
+    effects_sha: str | None = None,
 ) -> str:
     """Hash T1 registry/applicability digests plus all A3 generation inputs (never an ID list)."""
     payload = {
@@ -1779,6 +1800,7 @@ def registry_sha256(
             if t1_applicability_sha is None
             else t1_applicability_sha
         ),
+        **({"effects_sha256": effects_sha} if effects_sha is not None else {}),
         "factors": {k: list(v) for k, v in FACTORS.items()},
         "factor_order": list(FACTOR_ORDER),
         "v1": dict(V1),

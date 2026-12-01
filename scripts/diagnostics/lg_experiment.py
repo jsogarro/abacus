@@ -137,6 +137,7 @@ __all__ = (
     "run_work_units",
     "run_workers",
     "script_source_hashes",
+    "seal_run_manifest",
     "seal_t1_a3_manifest",
     "state_sha256_with_buffers",
     "t1_fit_counts",
@@ -2990,28 +2991,174 @@ class RunSummary:
     unresolved_keys: tuple[str, ...] = ()
 
 
+_DEV_OR_CONFIRM_SEEDS: frozenset[int] = frozenset((*lgs.DEV_SEEDS, *lgs.CONFIRM_SEEDS))
 _REPLICATION_SEED_SET: frozenset[int] = frozenset(lgr.REPLICATION_SEEDS)
+_FLEET_REPLICATION_SEED_SET: frozenset[int] = frozenset(range(31, 41))
 _FLEET_CONFIRM_TIERS: frozenset[str] = frozenset({"T2a", "T2b", "T3", "T4a", "T4b", "T4c", "T4d"})
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+_RUN_MANIFEST_SCHEMA_VERSION = "lg-run-manifest-v1"
 
 
 class ReplicationGateError(ValueError):
-    """Raised when a replication-seed (21-30) unit fails A4 4.8.6/4.8.8 authorization."""
+    """Raised when a replication (21-30) or fleet confirmation (31-40) unit fails authorization."""
 
 
 @dataclass(frozen=True)
 class ReplicationAuth:
-    """Committed approval and sealed lead-list credentials required for seeds 21-30."""
+    """Committed run-manifest and discovery-bundle paths required for seeds 21-40."""
 
-    lead_list: lgr.SealedLeadList | Path
-    approval_digest: str
-    expected_lead_list_sha256: str
-    expected_pkgh_manifest_sha256: str | None = None
-    expected_pkgj_manifest_sha256: str | None = None
+    run_manifest_path: Path
+    pkgh_manifest_path: Path
+    pkgj_manifest_path: Path
+    lead_list_dir: Path | None = None
+    fleet_lead_list_dir: Path | None = None
+
+
+class SealRunManifestKwargs(TypedDict, total=False):
+    effects_sha256: str | None
+    fleet_o7_approved: bool
+    fleet_lead_list_dir: Path | None
+
+
+_SEAL_RUN_MANIFEST_KWARGS = frozenset(
+    {"effects_sha256", "fleet_o7_approved", "fleet_lead_list_dir"}
+)
 
 
 def _is_hex64(value: str) -> bool:
     return isinstance(value, str) and len(value) == 64 and set(value).issubset(_HEX_CHARS)
+
+
+def _hash_discovery_manifest(path: Path, expected_tier: str) -> str:
+    mpath = Path(path)
+    if not mpath.is_file():
+        raise ReplicationGateError(f"missing {expected_tier} discovery manifest: {mpath}")
+    raw = mpath.read_bytes()
+    try:
+        data = cast(Mapping[str, object], json.loads(raw.decode("utf-8")))
+    except (OSError, ValueError) as exc:
+        raise ReplicationGateError(f"unreadable {expected_tier} discovery manifest: {exc}") from exc
+    if data.get("tier") != expected_tier:
+        raise ReplicationGateError(
+            f"discovery manifest {mpath} tier {data.get('tier')!r} != {expected_tier!r}"
+        )
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _verify_lead_list_supports(leads: Sequence[object]) -> None:
+    import lg_readings as lgread
+
+    for item in leads:
+        ld = cast(lgread.LeadSpec, item)
+        if ld.kind == "cell":
+            if not ld.cell.startswith("X."):
+                raise ReplicationGateError(f"non-canonical cell lead {ld.cell!r}")
+            expected = lgread.cell_fit_key_support(ld.cell, lgr.A3_GENERATORS)
+        elif ld.kind == "effect":
+            if not ld.cell.startswith("X.") or not ld.comparator.startswith("X."):
+                raise ReplicationGateError(
+                    f"non-canonical effect lead endpoints: {ld.cell!r} vs {ld.comparator!r}"
+                )
+            expected = lgread.effect_fit_key_support(
+                ld.cell,
+                ld.comparator,
+                ld.generator,
+                ld.regime,
+                sample_sizes=(ld.sample_size_a, ld.sample_size_b),
+            )
+        else:
+            raise ReplicationGateError(f"unsupported lead kind {ld.kind!r} in sealed lead list")
+        if tuple(ld.fit_key_support) != expected:
+            raise ReplicationGateError(
+                f"lead {ld.lead_id!r} fit_key_support disagrees with recomputed registry support"
+            )
+
+
+def seal_run_manifest(
+    output_path: Path,
+    *,
+    approved: bool,
+    approval_digest: str,
+    lead_list_dir: Path,
+    discovery_manifests: Mapping[str, Path],
+    **kwargs: Unpack[SealRunManifestKwargs],
+) -> dict[str, object]:
+    """Commit ``run_manifest.json`` binding user approval, discovery manifests, and sealed lead list."""
+    import lg_readings as lgread
+
+    unknown = set(kwargs) - _SEAL_RUN_MANIFEST_KWARGS
+    if unknown:
+        raise TypeError(f"seal_run_manifest() got unexpected keyword argument(s): {sorted(unknown)}")
+    out = Path(output_path)
+    _check_outside_repo(out)
+    if not _is_hex64(approval_digest):
+        raise ReplicationGateError(f"invalid approval_digest: {approval_digest!r}")
+    if "PkgH" not in discovery_manifests or "PkgJ" not in discovery_manifests:
+        raise ReplicationGateError("discovery_manifests must include both 'PkgH' and 'PkgJ'")
+    bundle_digests = {
+        "PkgH": _hash_discovery_manifest(discovery_manifests["PkgH"], "PkgH"),
+        "PkgJ": _hash_discovery_manifest(discovery_manifests["PkgJ"], "PkgJ"),
+    }
+    ldir = Path(lead_list_dir)
+    lmpath = ldir / "lead_list_manifest.json"
+    if not lmpath.is_file():
+        raise ReplicationGateError(f"missing lead_list_manifest.json in {ldir}")
+    lm = cast(Mapping[str, object], json.loads(lmpath.read_text(encoding="utf-8")))
+    lead_sha = str(lm.get("lead_list_sha256", ""))
+    eff_sha = kwargs.get("effects_sha256")
+    try:
+        sealed = lgread.load_and_verify_lead_list(
+            ldir,
+            expected_sha256=lead_sha,
+            expected_effects_sha256=eff_sha,
+            expected_discovery_bundle_digests=bundle_digests,
+        )
+    except (lgread.LeadListError, OSError, ValueError) as exc:
+        raise ReplicationGateError(str(exc)) from exc
+    _verify_lead_list_supports(sealed.leads)
+
+    fleet_o7 = bool(kwargs.get("fleet_o7_approved", False))
+    fleet_dir = kwargs.get("fleet_lead_list_dir")
+    fleet_sha: str | None = None
+    if fleet_dir is not None:
+        fdir = Path(fleet_dir)
+        fmpath = fdir / "lead_list_manifest.json"
+        if not fmpath.is_file():
+            raise ReplicationGateError(f"missing fleet lead_list_manifest.json in {fdir}")
+        fm = cast(Mapping[str, object], json.loads(fmpath.read_text(encoding="utf-8")))
+        fleet_sha = str(fm.get("lead_list_sha256", ""))
+        try:
+            fsealed = lgread.load_and_verify_lead_list(
+                fdir,
+                expected_sha256=fleet_sha,
+                expected_effects_sha256=eff_sha,
+                expected_discovery_bundle_digests=bundle_digests,
+            )
+        except (lgread.LeadListError, OSError, ValueError) as exc:
+            raise ReplicationGateError(str(exc)) from exc
+        if fsealed.replication_seeds != tuple(range(31, 41)):
+            raise ReplicationGateError(
+                f"fleet lead list must target seeds 31-40, got {fsealed.replication_seeds}"
+            )
+        _verify_lead_list_supports(fsealed.leads)
+
+    payload: dict[str, object] = {
+        "schema_version": _RUN_MANIFEST_SCHEMA_VERSION,
+        "approved": bool(approved),
+        "approval_digest": approval_digest,
+        "lead_list_dir": str(ldir.resolve()),
+        "lead_list_sha256": sealed.lead_list_sha256,
+        "effects_sha256": sealed.effects_sha256,
+        "discovery_bundle_digests": bundle_digests,
+        "fleet_o7_approved": fleet_o7,
+        "fleet_lead_list_dir": None if fleet_dir is None else str(Path(fleet_dir).resolve()),
+        "fleet_lead_list_sha256": fleet_sha,
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.parent / f".tmp-{out.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    tmp.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(out)
+    return payload
 
 
 def _parse_fit_key_canonical_str(fk_str: str) -> lgr.FitKey | None:
@@ -3038,111 +3185,268 @@ def _t1_unit_to_base_fit_key() -> Mapping[tuple[str, str, str, str, str, int, in
     })
 
 
-def _unit_base_fit_key(unit: WorkUnit) -> lgr.FitKey | None:
+def _unit_actual_fit_key(unit: WorkUnit) -> lgr.FitKey | None:
+    """Recompute the executable FitKey from ``unit``'s real execution fields, rejecting label drift."""
+    if unit.levels_json:
+        try:
+            lv = lgr.canonicalize(cast(Mapping[str, str], json.loads(unit.levels_json)))
+        except (TypeError, ValueError) as exc:
+            raise ReplicationGateError(f"invalid levels_json on unit {unit.cell!r}: {exc}") from exc
+        cut_arg = None if unit.cut == "full" else unit.cut
+        tok = lgr.edge_token(unit.generator, unit.regime, lv["G"], b2=lv["B"] == "b2", cut=cut_arg)
+        if tok is None or (unit.edge_token and tok != unit.edge_token):
+            raise ReplicationGateError(
+                f"unit edge_token {unit.edge_token!r} disagrees with executable token {tok!r}"
+            )
+        eff_u = lgm.fit_unit_config(lv, unit.generator, tok, i3_at_b2=lgr.A3_I3_B2)
+        mcfg = ".".join(eff_u[k] for k in lgr.FACTOR_ORDER if k != "G")
+        fk_kind = "full" if unit.kind == "cut" else unit.kind
+        actual = lgr.FitKey(
+            unit.n_train, unit.generator, unit.regime, fk_kind, mcfg, tok, unit.draw, unit.inner_split, 0
+        )
+        if unit.registry_fit_key:
+            claimed = _parse_fit_key_canonical_str(unit.registry_fit_key)
+            if claimed != actual:
+                raise ReplicationGateError(
+                    f"unit registry_fit_key {claimed} disagrees with executable config {actual}"
+                )
+        return actual
     if unit.registry_fit_key:
-        return _parse_fit_key_canonical_str(unit.registry_fit_key)
+        if unit.kind == "head":
+            head_cfg = "rjt" if unit.cell == "head_only_rjt" else "jnt"
+            actual_h = lgr.FitKey(unit.n_train, unit.generator, unit.regime, "head", head_cfg, "-", 0, -1, 0)
+            claimed_h = _parse_fit_key_canonical_str(unit.registry_fit_key)
+            if claimed_h != actual_h:
+                raise ReplicationGateError(
+                    f"head unit registry_fit_key {claimed_h} disagrees with executable {actual_h}"
+                )
+            return actual_h
+        raise ReplicationGateError(f"registry unit {unit.cell!r} missing executable levels_json")
     key = (unit.generator, unit.regime, unit.cell, unit.kind, unit.cut, unit.inner_split, unit.n_train)
     return _t1_unit_to_base_fit_key().get(key)
 
 
-def _verify_disk_lead_list(auth: ReplicationAuth, lead_dir: Path) -> frozenset[lgr.FitKey]:
+@dataclass(frozen=True)
+class _VerifiedReplicationState:
+    a4_approval: object | None
+    a4_allowed_tokens: frozenset[str]
+    fleet_approval: object | None
+    fleet_allowed_tokens: frozenset[str]
+
+
+def _load_run_manifest_file(path: Path) -> Mapping[str, object]:
+    mpath = Path(path)
+    if not mpath.is_file():
+        raise ReplicationGateError(f"missing committed run manifest: {mpath}")
+    try:
+        data = cast(Mapping[str, object], json.loads(mpath.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:
+        raise ReplicationGateError(f"unreadable run manifest {mpath}: {exc}") from exc
+    if data.get("schema_version") != _RUN_MANIFEST_SCHEMA_VERSION:
+        raise ReplicationGateError(
+            f"unexpected run manifest schema_version: {data.get('schema_version')!r}"
+        )
+    return data
+
+
+def _verify_one_lead_approval(
+    lead_dir: Path,
+    lead_sha: str,
+    approval_digest: str,
+    bundle_digests: Mapping[str, str],
+    eff_sha: str | None,
+) -> tuple[object, frozenset[str]]:
     import lg_readings as lgread
 
     try:
         sealed = lgread.load_and_verify_lead_list(
-            lead_dir, expected_sha256=auth.expected_lead_list_sha256
+            lead_dir,
+            expected_sha256=lead_sha,
+            expected_effects_sha256=eff_sha,
+            expected_discovery_bundle_digests=bundle_digests,
         )
     except (lgread.LeadListError, OSError, ValueError) as exc:
-        raise ReplicationGateError(f"on-disk sealed lead list failed verification: {exc}") from exc
+        raise ReplicationGateError(str(exc)) from exc
+    _verify_lead_list_supports(sealed.leads)
+    approval = lgread.ReplicationApproval(
+        approved=True,
+        approval_digest=approval_digest,
+        lead_list_sha256=sealed.lead_list_sha256,
+        lead_list_dir=lead_dir,
+        verified_discovery_bundle_digests=bundle_digests,
+        expected_effects_sha256=eff_sha,
+    )
+    return approval, lgread.allowed_replication_fit_keys(sealed)
 
-    if (
-        auth.expected_pkgh_manifest_sha256 is not None
-        and auth.expected_pkgj_manifest_sha256 is None
-        and sealed.source_bundle_sha256 != auth.expected_pkgh_manifest_sha256
-    ):
+
+def verify_replication_auth(auth: ReplicationAuth) -> _VerifiedReplicationState:
+    """Authenticate committed run manifest, both discovery bundles, and sealed lead list(s)."""
+    rm = _load_run_manifest_file(auth.run_manifest_path)
+    actual_bundles = {
+        "PkgH": _hash_discovery_manifest(auth.pkgh_manifest_path, "PkgH"),
+        "PkgJ": _hash_discovery_manifest(auth.pkgj_manifest_path, "PkgJ"),
+    }
+    recorded_bundles = cast(Mapping[str, str], rm.get("discovery_bundle_digests", {}))
+    if dict(recorded_bundles) != actual_bundles:
         raise ReplicationGateError(
-            "on-disk sealed lead list source_bundle_sha256 disagrees with expected_pkgh_manifest_sha256"
+            "run manifest discovery_bundle_digests disagree with hashed PkgH/PkgJ manifest.json files"
         )
-    pool = {c.canonical_str for _, c in lgr.iter_tier(lgr.REPLICATION_TIER)}
-    allowed: set[lgr.FitKey] = set()
-    for ld in sealed.leads:
-        scope_kind = "cell" if ld.kind == "cell" else "effect"
-        comp = ld.comparator if ld.comparator in pool else None
-        try:
-            scope = lgr.make_lead_scope(
-                lead_id=ld.lead_id,
-                kind=scope_kind,
-                cell=ld.cell,
-                generator=ld.generator,
-                regime=ld.regime,
-                comparator=comp,
+    approval_digest = str(rm.get("approval_digest", ""))
+    if not _is_hex64(approval_digest):
+        raise ReplicationGateError(f"invalid approval_digest in run manifest: {approval_digest!r}")
+    eff_raw = rm.get("effects_sha256")
+    eff_sha = None if eff_raw is None else str(eff_raw)
+
+    a4_approval: object | None = None
+    a4_tokens: frozenset[str] = frozenset()
+    if bool(rm.get("approved")):
+        ldir_raw = auth.lead_list_dir or rm.get("lead_list_dir")
+        lead_sha = str(rm.get("lead_list_sha256", ""))
+        if not ldir_raw or not _is_hex64(lead_sha):
+            raise ReplicationGateError("run manifest missing lead_list_dir or lead_list_sha256")
+        a4_approval, a4_tokens = _verify_one_lead_approval(
+            Path(str(ldir_raw)), lead_sha, approval_digest, actual_bundles, eff_sha
+        )
+
+    fleet_approval: object | None = None
+    fleet_tokens: frozenset[str] = frozenset()
+    if bool(rm.get("fleet_o7_approved")):
+        fdir_raw = auth.fleet_lead_list_dir or rm.get("fleet_lead_list_dir")
+        fleet_sha = str(rm.get("fleet_lead_list_sha256", ""))
+        if not fdir_raw or not _is_hex64(fleet_sha):
+            raise ReplicationGateError(
+                "run manifest missing fleet_lead_list_dir or fleet_lead_list_sha256 for O7"
             )
-        except ValueError as exc:
-            raise ReplicationGateError(f"invalid lead scope in on-disk lead list: {exc}") from exc
-        allowed.update(fk.base_key() for fk in scope.fit_keys)
-    return frozenset(allowed)
+        fleet_approval, fleet_tokens = _verify_one_lead_approval(
+            Path(str(fdir_raw)), fleet_sha, approval_digest, actual_bundles, eff_sha
+        )
+
+    return _VerifiedReplicationState(a4_approval, a4_tokens, fleet_approval, fleet_tokens)
 
 
-def verify_replication_auth(auth: ReplicationAuth) -> frozenset[lgr.FitKey]:
-    """Authenticate ``ReplicationAuth`` and return the authorized base ``FitKey`` support."""
-    if not _is_hex64(auth.approval_digest):
-        raise ReplicationGateError(f"invalid approval_digest: {auth.approval_digest!r}")
-    if not _is_hex64(auth.expected_lead_list_sha256):
+def _check_replication_via_readings(
+    unit: WorkUnit,
+    actual_fk: lgr.FitKey,
+    approval: object,
+    replication_seeds: tuple[int, ...],
+) -> None:
+    import lg_readings as lgread
+
+    req = lgread.DispatchRequest(
+        seed=int(unit.seed),
+        cell=unit.cell,
+        generator=unit.generator,
+        regime=unit.regime,
+        registry_fit_key=actual_fk,
+        canonical_cell=unit.canonical_cell,
+        sample_size=unit.n_train,
+        unit_kind=unit.kind,
+    )
+    try:
+        lgread.check_replication_dispatch(
+            req,
+            approval=cast(lgread.ReplicationApproval, approval),
+            replication_seeds=replication_seeds,
+        )
+    except lgread.LeadListError as exc:
+        raise ReplicationGateError(str(exc)) from exc
+
+
+def _check_fleet_seed_guard(seed: int) -> None:
+    import lg_readings as lgread
+
+    try:
+        lgread.check_fleet_confirmation_dispatch(seed)
+    except lgread.LeadListError as exc:
+        raise ReplicationGateError(str(exc)) from exc
+
+
+def _authorize_a4_rep_unit(
+    unit: WorkUnit,
+    auth: ReplicationAuth | None,
+    state: _VerifiedReplicationState | None,
+    eff_tier: str,
+) -> None:
+    if eff_tier in _FLEET_CONFIRM_TIERS:
+        _check_fleet_seed_guard(unit.seed)
+    if auth is None:
         raise ReplicationGateError(
-            f"invalid expected_lead_list_sha256: {auth.expected_lead_list_sha256!r}"
+            f"replication seed {unit.seed} unit {unit.cell!r} refused without committed ReplicationAuth"
         )
-    if isinstance(auth.lead_list, lgr.SealedLeadList):
-        try:
-            lgr.verify_sealed_lead_list(
-                auth.lead_list,
-                expected_sha256=auth.expected_lead_list_sha256,
-                expected_approval_digest=auth.approval_digest,
-                expected_pkgh_sha256=auth.expected_pkgh_manifest_sha256,
-                expected_pkgj_sha256=auth.expected_pkgj_manifest_sha256,
-            )
-        except ValueError as exc:
-            raise ReplicationGateError(str(exc)) from exc
-        return auth.lead_list.support_fit_keys()
-    if isinstance(auth.lead_list, (Path, str)):
-        return _verify_disk_lead_list(auth, Path(auth.lead_list))
-    raise ReplicationGateError(f"unsupported lead_list type: {type(auth.lead_list).__name__}")
+    verified = verify_replication_auth(auth) if state is None else state
+    if verified.a4_approval is None:
+        raise ReplicationGateError(
+            f"replication seed {unit.seed} unit {unit.cell!r} refused: run manifest not approved"
+        )
+    actual_fk = _unit_actual_fit_key(unit)
+    if actual_fk is None:
+        raise ReplicationGateError(
+            f"replication seed {unit.seed} unit {unit.cell!r} has no verifiable registry FitKey"
+        )
+    _check_replication_via_readings(unit, actual_fk, verified.a4_approval, lgr.REPLICATION_SEEDS)
+
+
+def _authorize_fleet_confirm_unit(
+    unit: WorkUnit,
+    auth: ReplicationAuth | None,
+    state: _VerifiedReplicationState | None,
+    eff_tier: str,
+) -> None:
+    if eff_tier not in _FLEET_CONFIRM_TIERS:
+        raise ReplicationGateError(
+            f"non-fleet tier {eff_tier!r} refused on fleet confirmation seed {unit.seed}"
+        )
+    _check_fleet_seed_guard(unit.seed)
+    if auth is None:
+        raise ReplicationGateError(
+            f"fleet confirmation seed {unit.seed} refused without committed O7 ReplicationAuth"
+        )
+    verified = verify_replication_auth(auth) if state is None else state
+    if verified.fleet_approval is None:
+        raise ReplicationGateError(
+            f"fleet confirmation seed {unit.seed} refused: O7 not approved or A3 lead list missing"
+        )
+    actual_fk = _unit_actual_fit_key(unit)
+    if actual_fk is None:
+        raise ReplicationGateError(
+            f"fleet confirmation seed {unit.seed} unit {unit.cell!r} has no verifiable registry FitKey"
+        )
+    _check_replication_via_readings(
+        unit, actual_fk, verified.fleet_approval, tuple(range(31, 41))
+    )
 
 
 def _authorize_replication_unit(
     unit: WorkUnit,
     auth: ReplicationAuth | None,
-    allowed_keys: frozenset[lgr.FitKey] | None = None,
+    state: _VerifiedReplicationState | None = None,
+    *,
+    dispatch_tier: str | None = None,
 ) -> None:
-    if unit.seed not in _REPLICATION_SEED_SET:
+    if unit.seed in _DEV_OR_CONFIRM_SEEDS:
         return
-    if unit.tier in _FLEET_CONFIRM_TIERS:
-        raise ReplicationGateError(
-            f"fleet confirmation tier {unit.tier!r} refuses replication seed {unit.seed} (use seeds 31-40)"
-        )
-    if auth is None:
-        raise ReplicationGateError(
-            f"replication seed {unit.seed} unit {unit.cell!r} refused without verified ReplicationAuth"
-        )
-    keys = verify_replication_auth(auth) if allowed_keys is None else allowed_keys
-    if not keys:
-        raise ReplicationGateError(
-            f"sealed lead list is empty; replication seed {unit.seed} unit {unit.cell!r} refused"
-        )
-    fk = _unit_base_fit_key(unit)
-    if fk is None or fk not in keys:
-        raise ReplicationGateError(
-            f"replication seed {unit.seed} unit ({unit.cell!r}, {unit.generator!r}, {unit.regime!r}) "
-            "is outside the verified sealed lead list fit-key support"
-        )
+    eff_tier = dispatch_tier or unit.tier
+    if unit.seed in _REPLICATION_SEED_SET:
+        _authorize_a4_rep_unit(unit, auth, state, eff_tier)
+        return
+    if unit.seed in _FLEET_REPLICATION_SEED_SET:
+        _authorize_fleet_confirm_unit(unit, auth, state, eff_tier)
+        return
+    raise ReplicationGateError(
+        f"seed {unit.seed} is outside allowed DEV/CONFIRM/replication seed blocks"
+    )
 
 
 def _authorize_work_batch(
-    units: Sequence[WorkUnit], auth: ReplicationAuth | None
-) -> frozenset[lgr.FitKey] | None:
-    allowed = verify_replication_auth(auth) if auth is not None else None
+    units: Sequence[WorkUnit],
+    auth: ReplicationAuth | None,
+    *,
+    dispatch_tier: str | None = None,
+) -> _VerifiedReplicationState | None:
+    verified = verify_replication_auth(auth) if auth is not None else None
     for unit in units:
-        _authorize_replication_unit(unit, auth, allowed)
-    return allowed
+        _authorize_replication_unit(unit, auth, verified, dispatch_tier=dispatch_tier)
+    return verified
 
 
 @dataclass(frozen=True)
@@ -3161,7 +3465,8 @@ class _ExecEnv:
     a4_reg_sha: str = ""
     readings_hook: ReadingsHook | None = None
     replication_auth: ReplicationAuth | None = None
-    replication_allowed_keys: frozenset[lgr.FitKey] | None = None
+    replication_state: _VerifiedReplicationState | None = None
+    dispatch_tier: str | None = None
 
 
 def _fold_cache_key(unit: WorkUnit, n_test: int | None = None) -> FoldCacheKey:
@@ -3469,7 +3774,9 @@ def _probe_existing_checkpoint(
 
 
 def _run_one_unit(env: _ExecEnv, unit: WorkUnit) -> tuple[str, str | None]:
-    _authorize_replication_unit(unit, env.replication_auth, env.replication_allowed_keys)
+    _authorize_replication_unit(
+        unit, env.replication_auth, env.replication_state, dispatch_tier=env.dispatch_tier
+    )
     fold = _get_fold(env, unit)
     if unit.kind == "inner":
         n_folds = (
@@ -3531,6 +3838,7 @@ class RunWorkUnitsKwargs(TypedDict, total=False):
     _after_stage_hook: Callable[[Path], None] | None
     readings_hook: ReadingsHook | None
     replication_auth: ReplicationAuth | None
+    dispatch_tier: str | None
 
 
 _RUN_WORK_KWARGS = frozenset({
@@ -3542,6 +3850,7 @@ _RUN_WORK_KWARGS = frozenset({
     "_after_stage_hook",
     "readings_hook",
     "replication_auth",
+    "dispatch_tier",
 })
 
 
@@ -3594,9 +3903,10 @@ def run_work_units(
     after_stage_hook = kwargs.get("_after_stage_hook")
     readings_hook = kwargs.get("readings_hook", default_model_readings_hook)
     replication_auth = kwargs.get("replication_auth")
+    dispatch_tier = kwargs.get("dispatch_tier")
 
     pending: list[WorkUnit] = [_bind_unit(u, cfg_override, n_test_override) for u in units]
-    allowed_rep_keys = _authorize_work_batch(pending, replication_auth)
+    rep_state = _authorize_work_batch(pending, replication_auth, dispatch_tier=dispatch_tier)
 
     app = build_applicability(registry)
     reg_sha = lgm.registry_sha256(registry)
@@ -3617,7 +3927,8 @@ def run_work_units(
         a4_reg_sha=a4_reg_sha,
         readings_hook=readings_hook,
         replication_auth=replication_auth,
-        replication_allowed_keys=allowed_rep_keys,
+        replication_state=rep_state,
+        dispatch_tier=dispatch_tier,
     )
 
     executed = skipped_committed = skipped_held = 0
@@ -3656,11 +3967,12 @@ type _WorkerPayload = tuple[
     int | None,
     MachineClass,
     ReplicationAuth | None,
+    str | None,
 ]
 
 
 def _worker_proc(summary_path: Path, payload: _WorkerPayload) -> None:
-    units, work_root, registry, cfg, n_test, mc, rep_auth = payload
+    units, work_root, registry, cfg, n_test, mc, rep_auth, dispatch_tier = payload
     syn.configure_cpu()
     summary = run_work_units(
         units,
@@ -3670,6 +3982,7 @@ def _worker_proc(summary_path: Path, payload: _WorkerPayload) -> None:
         n_test=n_test,
         machine_class=mc,
         replication_auth=rep_auth,
+        dispatch_tier=dispatch_tier,
     )
     tmp_path = summary_path.with_suffix(f".tmp-{os.getpid()}")
     tmp_path.write_text(
@@ -3730,10 +4043,11 @@ class RunWorkersKwargs(TypedDict, total=False):
     n_test: int | None
     machine_class: MachineClass | None
     replication_auth: ReplicationAuth | None
+    dispatch_tier: str | None
 
 
 _RUN_WORKERS_KWARGS = frozenset(
-    {"workers", "registry", "cfg", "n_test", "machine_class", "replication_auth"}
+    {"workers", "registry", "cfg", "n_test", "machine_class", "replication_auth", "dispatch_tier"}
 )
 
 
@@ -3762,12 +4076,13 @@ def run_workers(
     n_test = kwargs.get("n_test")
     mc = kwargs.get("machine_class") or detect_machine_class()
     rep_auth = kwargs.get("replication_auth")
+    dispatch_tier = kwargs.get("dispatch_tier")
     if type(workers) is not int or workers < 1:
         raise ValueError(f"workers must be a positive integer, got {workers!r}")
 
     wpath = Path(work_root)
     unit_tuple = tuple(units)
-    _authorize_work_batch(unit_tuple, rep_auth)
+    _authorize_work_batch(unit_tuple, rep_auth, dispatch_tier=dispatch_tier)
     if workers == 1:
         summaries = [
             run_work_units(
@@ -3778,10 +4093,13 @@ def run_workers(
                 n_test=n_test,
                 machine_class=mc,
                 replication_auth=rep_auth,
+                dispatch_tier=dispatch_tier,
             )
         ]
     else:
-        summaries = _spawn_workers(workers, (unit_tuple, wpath, registry, cfg, n_test, mc, rep_auth))
+        summaries = _spawn_workers(
+            workers, (unit_tuple, wpath, registry, cfg, n_test, mc, rep_auth, dispatch_tier)
+        )
 
     executed = sum(s.executed for s in summaries)
     skipped_committed = sum(s.skipped_committed for s in summaries)
@@ -3803,6 +4121,7 @@ def run_workers(
             n_test=n_test,
             machine_class=mc,
             replication_auth=rep_auth,
+            dispatch_tier=dispatch_tier,
         )
         executed += retry_summary.executed
         skipped_committed += retry_summary.skipped_committed
@@ -5599,6 +5918,7 @@ def work_unit_for_fit_key(
     seed: int,
     *,
     levels: Mapping[str, str] | None = None,
+    tier: str = "registry",
 ) -> WorkUnit:
     """Resolve a registry ``FitKey`` to its producing ``WorkUnit`` (T1 exact or tier-independent)."""
     t1_map = _t1_fit_key_to_unit_template()
@@ -5610,7 +5930,7 @@ def work_unit_for_fit_key(
     if fit_key.kind == "head":
         cell_name = "head_only_rjt" if fit_key.model_cfg == "rjt" else "head_only"
         return WorkUnit(
-            tier="registry",
+            tier=tier,
             seed=int(seed),
             generator=fit_key.generator,
             regime=fit_key.regime,
@@ -5632,7 +5952,7 @@ def work_unit_for_fit_key(
     cut_name = fit_key.edge_token.split("|", 1)[1] if "|" in fit_key.edge_token else "full"
     kind = "cut" if cut_name != "full" else fit_key.kind
     return WorkUnit(
-        tier="registry",
+        tier=tier,
         seed=int(seed),
         generator=fit_key.generator,
         regime=fit_key.regime,
@@ -5731,7 +6051,7 @@ def enumerate_tier_work_units(
             for reg in lgr.REGIMES:
                 for fk, lv in key_items:
                     if fk.generator == gen and fk.regime == reg:
-                        units.append(work_unit_for_fit_key(fk, int(seed), levels=lv))
+                        units.append(work_unit_for_fit_key(fk, int(seed), levels=lv, tier=tier))
     return tuple(units)
 
 
@@ -7036,8 +7356,9 @@ def default_model_readings_hook(ctx: ReadingHookContext) -> dict[str, object]:
         pred_ols_tr = (float(res.target_mean) + ols_head(ftr).detach().cpu().numpy()).astype(np.float64)
 
     z_tr, z_te, stages_tr, stages_te = _extract_cpi_stages(ctx.model, out_tr, out_te, res)
-    pred_head_tr = float(res.target_mean) + lin_tr_t.detach().cpu().numpy().astype(np.float64)
-    pred_head_te = res.pred_head.astype(np.float64)
+    head_tr = lin_tr_t.detach().cpu().numpy().astype(np.float64)
+    head_te = lin_te_t.detach().cpu().numpy().astype(np.float64)
+    target_mean = float(res.target_mean)
     target_scale = float(res.target_scale)
 
     cf_raw = lgread.compute_cf_readings(
@@ -7046,8 +7367,9 @@ def default_model_readings_hook(ctx: ReadingHookContext) -> dict[str, object]:
             z_test=z_te,
             y_train=ctx.fold.y_train,
             y_test=ctx.fold.y_test,
-            pred_head_train=pred_head_tr,
-            pred_head_test=pred_head_te,
+            head_train=head_tr,
+            head_test=head_te,
+            target_mean=target_mean,
             target_scale=target_scale,
             mse_ols_start=res.mse_ols_start,
             mse_oracle=res.mse_oracle,
@@ -7063,9 +7385,10 @@ def default_model_readings_hook(ctx: ReadingHookContext) -> dict[str, object]:
             y_test=ctx.fold.y_test,
             pred_ols_start_train=pred_ols_tr,
             pred_ols_start_test=res.pred_ols_start.astype(np.float64),
-            pred_head_train=pred_head_tr,
-            pred_head_test=pred_head_te,
+            head_train=head_tr,
+            head_test=head_te,
             pred_model_test=res.pred_raw.astype(np.float64),
+            target_mean=target_mean,
             target_scale=target_scale,
             mse_oracle=res.mse_oracle,
             regime=ctx.fold.kind,

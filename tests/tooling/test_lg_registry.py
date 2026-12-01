@@ -720,9 +720,42 @@ class A4PackageTiersAndReplicationTests(unittest.TestCase):
         self.assertEqual(len(queue), 2)
         self.assertEqual({c.canonical_str for _, c in queue}, {hstar_id, v1_218_id})
         self.assertTrue(all(c.tier == "A4-Rep" and c.executable for _, c in queue))
-        support = sealed.support_fit_keys()
-        self.assertTrue(any(k.generator == "screened" for k in support))
-        self.assertFalse(any(k.generator == "nonlin" for k in support))
+        # Cell lead covers all applicable generators (A4 4.8.7); effect lead covers only its named generator.
+        self.assertEqual({k.generator for k in lead_h.fit_keys}, set(lgr.A3_GENERATORS))
+        self.assertEqual({k.generator for k in lead_b.fit_keys}, {"twohop"})
+
+        # Hand-built LeadScope with forged fit_keys is rejected by seal_lead_list and verify_sealed_lead_list.
+        forged_lead = lgr.LeadScope(
+            lead_id="forged",
+            kind="effect",
+            cell=v1_218_id,
+            generator="twohop",
+            regime="moderate",
+            fit_keys=(*lead_b.fit_keys, *lead_h.fit_keys),
+            comparator=lgr.canonical_string(lgr.V1),
+        )
+        with self.assertRaises(ValueError):
+            lgr.seal_lead_list(
+                (forged_lead,),
+                pkgh_manifest_sha256=pkgh_sha,
+                pkgj_manifest_sha256=pkgj_sha,
+                approval_digest=approval,
+            )
+        forged_sealed = lgr.SealedLeadList(
+            leads=(forged_lead,),
+            pkgh_manifest_sha256=pkgh_sha,
+            pkgj_manifest_sha256=pkgj_sha,
+            approval_digest=approval,
+            lead_list_sha256=lgr._lead_list_digest((forged_lead,), pkgh_sha, pkgj_sha, approval),
+        )
+        with self.assertRaises(ValueError):
+            lgr.verify_sealed_lead_list(forged_sealed)
+
+        # registry_sha256 changes when effects_sha changes.
+        self.assertNotEqual(
+            lgr.registry_sha256(effects_sha="1" * 64),
+            lgr.registry_sha256(effects_sha="2" * 64),
+        )
 
 
 if __name__ == "__main__":

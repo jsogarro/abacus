@@ -1335,17 +1335,30 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
                 "    ready.write_text('ready')\n"
                 "    time.sleep(60)\n"
                 f"lge.run_work_units([unit], Path({str(work_root)!r}), cfg=syn.FitConfig(epochs=2), "
-                f"n_test={_N_TEST_TINY}, _after_stage_hook=_pause)\n"
+                f"n_test={_N_TEST_TINY}, _after_stage_hook=_pause, readings_hook=None)\n"
             )
-            proc = subprocess.Popen([sys.executable, "-B", "-c", child_code])
+            proc = subprocess.Popen(
+                [sys.executable, "-B", "-c", child_code],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
             try:
-                deadline = time.monotonic() + 30.0
+                deadline = time.monotonic() + 120.0
                 while not ready_flag.exists() and time.monotonic() < deadline:
+                    if proc.poll() is not None:
+                        break
                     time.sleep(0.05)
-                self.assertTrue(ready_flag.exists(), "child did not reach staging point")
+                if not ready_flag.exists():
+                    err_out = proc.stderr.read() if proc.stderr is not None and proc.poll() is not None else ""
+                    self.fail(f"child did not reach staging point (rc={proc.poll()}): {err_out}")
                 os.kill(proc.pid, signal.SIGKILL)
             finally:
-                proc.wait(timeout=10.0)
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=15.0)
+                if proc.stderr is not None:
+                    proc.stderr.close()
 
             cdir = lge.checkpoint_dir(work_root, digest)
             self.assertFalse(cdir.exists(), "partial commit directory must not exist after kill")
@@ -4576,7 +4589,7 @@ class ReadingsHookIntegrationTests(unittest.TestCase):
 
 
 class ReplicationDispatchGateTests(unittest.TestCase):
-    """Sol CRITICAL #1 & A4 rev 3 (4.8.6, 4.8.8): replication seed 21-30 execution-boundary gate."""
+    """Sol CRITICAL #1 & A4 rev 3 (4.8.6, 4.8.8): committed run-manifest & lg_readings dispatch gate."""
 
     @staticmethod
     def _hstar_rep_unit(gen: str, reg: str, seed: int = 21) -> lge.WorkUnit:
@@ -4585,36 +4598,55 @@ class ReplicationDispatchGateTests(unittest.TestCase):
         fk = pair[0][0]
         return lge.work_unit_for_fit_key(fk, seed, levels=lgr.HSTAR)
 
-    def test_replication_dispatch_gate(self) -> None:
+    @staticmethod
+    def _write_discovery_manifests(root: Path) -> tuple[Path, Path, dict[str, str]]:
+        pkgh_path = root / "pkgh" / "manifest.json"
+        pkgj_path = root / "pkgj" / "manifest.json"
+        pkgh_path.parent.mkdir(parents=True, exist_ok=True)
+        pkgj_path.parent.mkdir(parents=True, exist_ok=True)
+        pkgh_bytes = json.dumps({"tier": "PkgH", "publication_status": "COMPLETE"}, sort_keys=True).encode()
+        pkgj_bytes = json.dumps({"tier": "PkgJ", "publication_status": "COMPLETE"}, sort_keys=True).encode()
+        pkgh_path.write_bytes(pkgh_bytes)
+        pkgj_path.write_bytes(pkgj_bytes)
+        return (
+            pkgh_path,
+            pkgj_path,
+            {
+                "PkgH": hashlib.sha256(pkgh_bytes).hexdigest(),
+                "PkgJ": hashlib.sha256(pkgj_bytes).hexdigest(),
+            },
+        )
+
+    @staticmethod
+    def _make_hstar_effect_lead(gen: str = "screened", reg: str = "moderate") -> object:
         import lg_readings as lgread
 
         hstar_cstr = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR))
-        pkgh_sha = "1" * 64
-        pkgj_sha = "2" * 64
-        approval_sha = "3" * 64
-        mc = lge.detect_machine_class(image_id=lge.PINNED_ARM64_IMAGE_ID)
-
-        lead = lgr.make_lead_scope(
-            lead_id="L1",
+        comp_cstr = lgr.canonical_string(lgr.canonicalize(lgr.make_levels(G="c")))
+        support = lgread.effect_fit_key_support(hstar_cstr, comp_cstr, gen, reg)
+        return lgread.LeadSpec(
+            lead_id=f"L1:{gen}:{reg}",
             kind="effect",
+            family="graph",
             cell=hstar_cstr,
-            generator="screened",
-            regime="moderate",
-        )
-        sealed = lgr.seal_lead_list(
-            [lead],
-            pkgh_manifest_sha256=pkgh_sha,
-            pkgj_manifest_sha256=pkgj_sha,
-            approval_digest=approval_sha,
-        )
-        valid_auth = lge.ReplicationAuth(
-            lead_list=sealed,
-            approval_digest=approval_sha,
-            expected_lead_list_sha256=sealed.lead_list_sha256,
-            expected_pkgh_manifest_sha256=pkgh_sha,
-            expected_pkgj_manifest_sha256=pkgj_sha,
+            comparator=comp_cstr,
+            generator=gen,
+            regime=reg,
+            response="share",
+            expected_sign=1,
+            discovery_estimate=0.05,
+            discovery_ci_low=0.01,
+            discovery_ci_high=0.09,
+            fit_key_support=support,
         )
 
+    def test_replication_dispatch_gate(self) -> None:
+        import lg_readings as lgread
+
+        approval_sha = "3" * 64
+        eff_sha = lgread.effects_sha256(lgread.build_a4_effect_list())
+        mc = lge.detect_machine_class(image_id=lge.PINNED_ARM64_IMAGE_ID)
+        lead = self._make_hstar_effect_lead("screened", "moderate")
         u_allowed = self._hstar_rep_unit("screened", "moderate", seed=21)
         u_wrong_gen = self._hstar_rep_unit("nonlin", "moderate", seed=21)
         u_t1_rep = lge.WorkUnit("T1", 21, "screened", "moderate", "A00", "full")
@@ -4622,16 +4654,37 @@ class ReplicationDispatchGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             work = root / "work"
+            pkgh_m, pkgj_m, bundle_digests = self._write_discovery_manifests(root)
 
-            # Case 1: seed 21-30 unit enqueued before lead digest committed is refused at every entry point.
+            lead_dir = root / "leads_valid"
+            lgread.seal_lead_list(
+                lead_dir,
+                [lead],  # type: ignore[list-item]
+                effects_sha256=eff_sha,
+                discovery_bundle_digests=bundle_digests,
+            )
+            rm_path = root / "run_manifest.json"
+            lge.seal_run_manifest(
+                rm_path,
+                approved=True,
+                approval_digest=approval_sha,
+                lead_list_dir=lead_dir,
+                discovery_manifests={"PkgH": pkgh_m, "PkgJ": pkgj_m},
+                effects_sha256=eff_sha,
+            )
+            valid_auth = lge.ReplicationAuth(
+                run_manifest_path=rm_path,
+                pkgh_manifest_path=pkgh_m,
+                pkgj_manifest_path=pkgj_m,
+            )
+
+            # Case 1: seed 21-30 unit before lead digest / without ReplicationAuth refused everywhere.
             with self.assertRaises(lge.ReplicationGateError):
                 lge.run_work_units((u_allowed,), work, machine_class=mc, n_test=_N_TEST_TINY)
             with self.assertRaises(lge.ReplicationGateError):
                 lge.run_workers((u_allowed,), work, workers=1, machine_class=mc, n_test=_N_TEST_TINY)
             with self.assertRaises(lge.ReplicationGateError):
                 lge.run_work_units((u_t1_rep,), work, machine_class=mc, n_test=_N_TEST_TINY)
-
-            # Direct _run_one_unit execution-boundary refusal (defense in depth).
             env_no_auth = lge._ExecEnv(
                 work_root=work,
                 mc=mc,
@@ -4655,47 +4708,72 @@ class ReplicationDispatchGateTests(unittest.TestCase):
                     replication_auth=valid_auth,
                 )
 
-            # Case 3: lead list re-sealed locally without the recorded approval (or wrong digest) is refused.
-            rogue_sealed = lgr.seal_lead_list(
-                [lead],
-                pkgh_manifest_sha256=pkgh_sha,
-                pkgj_manifest_sha256=pkgj_sha,
-                approval_digest="9" * 64,
-            )
-            bad_approval_auth = lge.ReplicationAuth(
-                lead_list=rogue_sealed,
-                approval_digest=approval_sha,
-                expected_lead_list_sha256=rogue_sealed.lead_list_sha256,
-                expected_pkgh_manifest_sha256=pkgh_sha,
-                expected_pkgj_manifest_sha256=pkgj_sha,
-            )
+            # Case 2b: forged registry_fit_key label that disagrees with actual executable config is refused.
+            forged_label_unit = replace(u_wrong_gen, registry_fit_key=u_allowed.registry_fit_key)
             with self.assertRaises(lge.ReplicationGateError):
                 lge.run_work_units(
-                    (u_allowed,), work, machine_class=mc, n_test=_N_TEST_TINY,
-                    replication_auth=bad_approval_auth,
+                    (forged_label_unit,), work, machine_class=mc, n_test=_N_TEST_TINY,
+                    replication_auth=valid_auth,
                 )
-            bad_manifest_auth = replace(valid_auth, expected_pkgj_manifest_sha256="8" * 64)
+
+            # Case 3a: unapproved run manifest is refused.
+            unapproved_rm = root / "run_manifest_unapproved.json"
+            lge.seal_run_manifest(
+                unapproved_rm,
+                approved=False,
+                approval_digest=approval_sha,
+                lead_list_dir=lead_dir,
+                discovery_manifests={"PkgH": pkgh_m, "PkgJ": pkgj_m},
+                effects_sha256=eff_sha,
+            )
             with self.assertRaises(lge.ReplicationGateError):
                 lge.run_work_units(
                     (u_allowed,), work, machine_class=mc, n_test=_N_TEST_TINY,
-                    replication_auth=bad_manifest_auth,
+                    replication_auth=lge.ReplicationAuth(unapproved_rm, pkgh_m, pkgj_m),
+                )
+
+            # Case 3b: re-sealed lead list whose digest disagrees with committed run manifest is refused.
+            rogue_dir = root / "leads_rogue"
+            lgread.seal_lead_list(
+                rogue_dir,
+                [self._make_hstar_effect_lead("nonlin", "moderate")],  # type: ignore[list-item]
+                effects_sha256=eff_sha,
+                discovery_bundle_digests=bundle_digests,
+            )
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.run_work_units(
+                    (u_wrong_gen,), work, machine_class=mc, n_test=_N_TEST_TINY,
+                    replication_auth=replace(valid_auth, lead_list_dir=rogue_dir),
+                )
+
+            # Case 3c: tampered PkgJ discovery manifest on disk is refused.
+            bad_pkgj = root / "pkgj_tampered" / "manifest.json"
+            bad_pkgj.parent.mkdir(parents=True, exist_ok=True)
+            bad_pkgj.write_text('{"tier":"PkgJ","publication_status":"TAMPERED"}\n', encoding="utf-8")
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.run_work_units(
+                    (u_allowed,), work, machine_class=mc, n_test=_N_TEST_TINY,
+                    replication_auth=replace(valid_auth, pkgj_manifest_path=bad_pkgj),
                 )
 
             # Case 4: empty sealed lead list gives 0 dispatched fits and refuses any seed 21-30 unit.
-            empty_sealed = lgr.seal_lead_list(
+            empty_dir = root / "leads_empty"
+            lgread.seal_lead_list(
+                empty_dir,
                 [],
-                pkgh_manifest_sha256=pkgh_sha,
-                pkgj_manifest_sha256=pkgj_sha,
-                approval_digest=approval_sha,
+                effects_sha256=eff_sha,
+                discovery_bundle_digests=bundle_digests,
             )
-            empty_auth = lge.ReplicationAuth(
-                lead_list=empty_sealed,
+            empty_rm = root / "run_manifest_empty.json"
+            lge.seal_run_manifest(
+                empty_rm,
+                approved=True,
                 approval_digest=approval_sha,
-                expected_lead_list_sha256=empty_sealed.lead_list_sha256,
-                expected_pkgh_manifest_sha256=pkgh_sha,
-                expected_pkgj_manifest_sha256=pkgj_sha,
+                lead_list_dir=empty_dir,
+                discovery_manifests={"PkgH": pkgh_m, "PkgJ": pkgj_m},
+                effects_sha256=eff_sha,
             )
-            self.assertEqual(lgr.build_replication_queue(lead_list=empty_sealed), ())
+            empty_auth = lge.ReplicationAuth(empty_rm, pkgh_m, pkgj_m)
             empty_summary = lge.run_work_units(
                 (), work, machine_class=mc, n_test=_N_TEST_TINY, replication_auth=empty_auth
             )
@@ -4707,7 +4785,7 @@ class ReplicationDispatchGateTests(unittest.TestCase):
                     replication_auth=empty_auth,
                 )
 
-            # Positive authorization (mocked fit_cell -> 0 real SGD fits on seed 21) for lgr & lgread lists.
+            # Positive authorized pass on seed 21 (mocked fit_cell -> 0 real SGD fits on seed 21).
             def _fake_fit(fold: lgs.GraphFold, seed: int, spec: lgm.CellSpec, **kw: object) -> lge.CellResult:
                 u = replace(u_allowed, cell=spec.name)
                 return _synthetic_pkg_cell_result(u, fold, fail_nonlin_cstr=None)
@@ -4724,88 +4802,93 @@ class ReplicationDispatchGateTests(unittest.TestCase):
             self.assertEqual(ok_summary.executed, 1)
             self.assertEqual(ok_summary.corrupt, ())
 
-            # On-disk lg_readings.SealedLeadList artifact also authenticates matching unit & rejects wrong gen.
-            lead_dir = root / "sealed_leads"
-            disk_sealed = lgread.seal_lead_list(
-                lead_dir,
-                [
-                    lgread.LeadSpec(
-                        lead_id="L1",
-                        kind="effect",
-                        cell=hstar_cstr,
-                        comparator=lgr.canonical_string(lgr.canonicalize(lgr.make_levels(G="c"))),
-                        generator="screened",
-                        regime="moderate",
-                        response="share",
-                        expected_sign=1,
-                        discovery_estimate=0.05,
-                        discovery_ci_low=0.01,
-                        discovery_ci_high=0.09,
-                    )
-                ],
-                source_bundle_sha256=pkgh_sha,
-            )
-            disk_auth = lge.ReplicationAuth(
-                lead_list=disk_sealed.artifact_dir,
-                approval_digest=approval_sha,
-                expected_lead_list_sha256=disk_sealed.lead_list_sha256,
-                expected_pkgh_manifest_sha256=pkgh_sha,
-            )
-            with self.assertRaises(lge.ReplicationGateError):
-                lge.run_work_units(
-                    (u_wrong_gen,), root / "work2", machine_class=mc, n_test=_N_TEST_TINY,
-                    replication_auth=disk_auth,
-                )
-            with mock.patch.object(lge, "fit_cell", side_effect=_fake_fit):
-                ok_disk = lge.run_work_units(
-                    (u_allowed,),
-                    root / "work2",
-                    machine_class=mc,
-                    n_test=_N_TEST_TINY,
-                    replication_auth=disk_auth,
-                    readings_hook=None,
-                )
-            self.assertEqual(ok_disk.executed, 1)
-
     def test_fleet_confirmation_seeds(self) -> None:
-        hstar_cstr = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR))
-        pkgh_sha = "1" * 64
-        pkgj_sha = "2" * 64
+        import lg_readings as lgread
+
         approval_sha = "3" * 64
+        eff_sha = lgread.effects_sha256(lgread.build_a4_effect_list())
         mc = lge.detect_machine_class(image_id=lge.PINNED_ARM64_IMAGE_ID)
-        lead = lgr.make_lead_scope(
-            lead_id="L1",
-            kind="effect",
-            cell=hstar_cstr,
-            generator="screened",
-            regime="moderate",
-        )
-        sealed = lgr.seal_lead_list(
-            [lead],
-            pkgh_manifest_sha256=pkgh_sha,
-            pkgj_manifest_sha256=pkgj_sha,
-            approval_digest=approval_sha,
-        )
-        valid_auth = lge.ReplicationAuth(
-            lead_list=sealed,
-            approval_digest=approval_sha,
-            expected_lead_list_sha256=sealed.lead_list_sha256,
-            expected_pkgh_manifest_sha256=pkgh_sha,
-            expected_pkgj_manifest_sha256=pkgj_sha,
-        )
-        base_unit = self._hstar_rep_unit("screened", "moderate", seed=21)
+        lead = self._make_hstar_effect_lead("screened", "moderate")
+        u_seed21 = self._hstar_rep_unit("screened", "moderate", seed=21)
+        u_seed31 = self._hstar_rep_unit("screened", "moderate", seed=31)
+        u_seed99 = self._hstar_rep_unit("screened", "moderate", seed=99)
+
         with tempfile.TemporaryDirectory() as td:
-            work = Path(td) / "work"
+            root = Path(td)
+            work = root / "work"
+            pkgh_m, pkgj_m, bundle_digests = self._write_discovery_manifests(root)
+            a4_dir = root / "leads_a4"
+            fleet_dir = root / "leads_fleet"
+            lgread.seal_lead_list(
+                a4_dir, [lead], effects_sha256=eff_sha, discovery_bundle_digests=bundle_digests  # type: ignore[list-item]
+            )
+            lgread.seal_lead_list(
+                fleet_dir,
+                [lead],  # type: ignore[list-item]
+                effects_sha256=eff_sha,
+                discovery_bundle_digests=bundle_digests,
+                seed_blocks=(lgr.CONFIRM_SEEDS, tuple(range(31, 41))),
+            )
+            rm_no_o7 = root / "rm_no_o7.json"
+            lge.seal_run_manifest(
+                rm_no_o7,
+                approved=True,
+                approval_digest=approval_sha,
+                lead_list_dir=a4_dir,
+                discovery_manifests={"PkgH": pkgh_m, "PkgJ": pkgj_m},
+                effects_sha256=eff_sha,
+            )
+            auth_no_o7 = lge.ReplicationAuth(rm_no_o7, pkgh_m, pkgj_m)
+
+            # 1. Every fleet tier refuses seeds 21-30 (both via unit.tier and via dispatch_tier).
             for fleet_tier in ("T2a", "T2b", "T3", "T4a", "T4b", "T4c", "T4d"):
-                fleet_unit = replace(base_unit, tier=fleet_tier)
                 with self.assertRaises(lge.ReplicationGateError):
                     lge.run_work_units(
-                        (fleet_unit,),
-                        work,
-                        machine_class=mc,
-                        n_test=_N_TEST_TINY,
-                        replication_auth=valid_auth,
+                        (u_seed21,), work, machine_class=mc, n_test=_N_TEST_TINY,
+                        replication_auth=auth_no_o7, dispatch_tier=fleet_tier,
                     )
+
+            # 2. Seeds 31-40 refused without O7 approval and refused for non-fleet tiers.
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.run_work_units((u_seed31,), work, machine_class=mc, n_test=_N_TEST_TINY)
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.run_work_units(
+                    (u_seed31,), work, machine_class=mc, n_test=_N_TEST_TINY,
+                    replication_auth=auth_no_o7, dispatch_tier="T2a",
+                )
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.run_work_units((u_seed99,), work, machine_class=mc, n_test=_N_TEST_TINY)
+
+            # 3. With committed O7 approval + frozen fleet lead list on seeds 31-40, fleet tier is admitted.
+            rm_o7 = root / "rm_o7.json"
+            lge.seal_run_manifest(
+                rm_o7,
+                approved=True,
+                approval_digest=approval_sha,
+                lead_list_dir=a4_dir,
+                discovery_manifests={"PkgH": pkgh_m, "PkgJ": pkgj_m},
+                effects_sha256=eff_sha,
+                fleet_o7_approved=True,
+                fleet_lead_list_dir=fleet_dir,
+            )
+            auth_o7 = lge.ReplicationAuth(rm_o7, pkgh_m, pkgj_m)
+            # Non-fleet tier still refused on seed 31 even with O7 approved.
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.run_work_units(
+                    (u_seed31,), work, machine_class=mc, n_test=_N_TEST_TINY,
+                    replication_auth=auth_o7, dispatch_tier="PkgH",
+                )
+
+            def _fake_fit(fold: lgs.GraphFold, seed: int, spec: lgm.CellSpec, **kw: object) -> lge.CellResult:
+                u = replace(u_seed31, cell=spec.name)
+                return _synthetic_pkg_cell_result(u, fold, fail_nonlin_cstr=None)
+
+            with mock.patch.object(lge, "fit_cell", side_effect=_fake_fit):
+                ok_fleet = lge.run_work_units(
+                    (u_seed31,), work, machine_class=mc, n_test=_N_TEST_TINY,
+                    replication_auth=auth_o7, dispatch_tier="T2a", readings_hook=None,
+                )
+            self.assertEqual(ok_fleet.executed, 1)
 
 
 if __name__ == "__main__":
