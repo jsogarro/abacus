@@ -457,6 +457,24 @@ class BhAdjustAndScreenTiersTests(unittest.TestCase):
         self.assertEqual(e_m10.edge_type.tolist(), [0])
         self.assertAlmostEqual(float(e_m10.edge_q[0]), 0.18, places=12)
 
+    def test_nonfinite_residuals_raise(self) -> None:
+        rng = np.random.default_rng(77)
+        resid_y = rng.standard_normal(40)
+        cand = rng.standard_normal((40, 5))
+        for bad_val in (np.nan, np.inf, -np.inf):
+            bad_y = resid_y.copy()
+            bad_y[3] = bad_val
+            bad_c = cand.copy()
+            bad_c[5, 2] = bad_val
+            with self.subTest(target="resid_train", val=bad_val), self.assertRaises(ValueError):
+                lg.conditional_t_stats(bad_y, cand)
+            with self.subTest(target="cand_resid_train", val=bad_val), self.assertRaises(ValueError):
+                lg.conditional_t_stats(resid_y, bad_c)
+            with self.subTest(target="screen_tiers_y", val=bad_val), self.assertRaises(ValueError):
+                lg.screen_tiers(bad_y, cand)
+            with self.subTest(target="screen_tiers_c", val=bad_val), self.assertRaises(ValueError):
+                lg.screen_tiers(resid_y, bad_c)
+
 
 class ScreenedFoldTests(unittest.TestCase):
     def test_frozen_label_equation_betas_and_oracle_per_regime(self) -> None:
@@ -616,6 +634,35 @@ class ScreenCheckTests(unittest.TestCase):
         rendered = lg.format_screen_check(result)
         self.assertIn("Discoveries", rendered)
         self.assertIn("Fallback", rendered)
+
+    def test_per_seed_records_support_recall_and_fdp_split_by_fallback(self) -> None:
+        seeds = (1000, 1001, 1002, 1003, 1004)
+        result = lg.run_screen_check(seeds=seeds)
+        expected_true = {"noise": 0, "moderate": 6, "strong": 7}
+        for regime, n_true in expected_true.items():
+            per_seed = result.discoveries[regime]["per_seed"]
+            self.assertEqual(len(per_seed), len(seeds))
+            self.assertEqual([row["seed"] for row in per_seed], list(seeds))
+            self.assertEqual(
+                sum(int(row["is_fallback"]) for row in per_seed),
+                result.fallback[regime]["n_fallback"],
+            )
+            for row in per_seed:
+                self.assertEqual(row["n_true_parents"], n_true)
+                self.assertEqual(set(row["slices"].keys()), {"q05", "q10", "q20", "q05_20"})
+                for sl in row["slices"].values():
+                    self.assertGreaterEqual(sl["discoveries"], sl["true_discoveries"])
+                    self.assertGreaterEqual(sl["true_discoveries"], 0)
+            # Reconstructing mean FDP from per_seed matches discoveries[regime]["mean_fdp"] exactly.
+            for key in ("q05", "q10", "q20", "q05_20"):
+                fdps = [
+                    0.0
+                    if r["slices"][key]["discoveries"] == 0
+                    else (r["slices"][key]["discoveries"] - r["slices"][key]["true_discoveries"])
+                    / r["slices"][key]["discoveries"]
+                    for r in per_seed
+                ]
+                self.assertAlmostEqual(float(np.mean(fdps)), result.discoveries[regime]["mean_fdp"][key], places=12)
 
 
 if __name__ == "__main__":

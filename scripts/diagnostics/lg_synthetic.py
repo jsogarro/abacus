@@ -384,6 +384,8 @@ def conditional_t_stats(
     r_c = np.asarray(cand_resid_train, dtype=np.float64)
     if r_y.ndim != 1 or r_c.ndim != 2 or r_c.shape[0] != r_y.shape[0]:
         raise ValueError(f"incompatible shapes resid_train={r_y.shape}, cand_resid_train={r_c.shape}")
+    if not (np.all(np.isfinite(r_y)) and np.all(np.isfinite(r_c))):
+        raise ValueError("resid_train and cand_resid_train must contain only finite values")
     df = int(r_y.shape[0]) - 12
     if df <= 0:
         raise ValueError(f"df = B - 12 must be positive, got B={r_y.shape[0]}")
@@ -657,6 +659,7 @@ class _RegimeAccumulator:
     parent_cand: dict[int, int] = field(default_factory=dict)
     parent_q_slice: dict[int, int] = field(default_factory=dict)
     fdp_slices: dict[str, list[float]] = field(default_factory=dict)
+    per_seed: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _accumulate_screen_fold(
@@ -679,15 +682,26 @@ def _accumulate_screen_fold(
     acc.any_q10 += int(bool(m10.any()))
     acc.any_q20 += int(bool(m20.any()))
 
+    seed_slices: dict[str, dict[str, int]] = {}
     for key, mask in (("q05", m05), ("q10", m10), ("q20", m20), ("q05_20", m05_20)):
         count = int(mask.sum())
-        acc.fdp_slices[key].append(0.0 if count == 0 else float((~true_np[mask]).sum()) / count)
+        true_count = int(true_np[mask].sum())
+        seed_slices[key] = {"discoveries": count, "true_discoveries": true_count}
+        acc.fdp_slices[key].append(0.0 if count == 0 else float(count - true_count) / count)
 
-    if bool(fb_np.any()):
+    is_fallback = bool(fb_np.any())
+    if is_fallback:
         acc.n_fallback += 1
         fb_idx = int(np.flatnonzero(fb_np)[0])
         if int(src_np[fb_idx]) in set(acc.true_nodes):
             acc.fallback_true += 1
+
+    acc.per_seed.append({
+        "seed": int(seed),
+        "is_fallback": is_fallback,
+        "n_true_parents": len(acc.true_nodes),
+        "slices": seed_slices,
+    })
 
     core_nodes = {int(s) for s in src_np[m05]}
     cand_nodes = {int(s) for s in src_np[tier_np == TIER_CANDIDATE]}
@@ -730,6 +744,7 @@ def _screen_regime_stats(
             }
             for node in true_nodes
         },
+        "per_seed": acc.per_seed,
     }
     fb_entry: dict[str, Any] = {
         "n_folds": n_seeds,
