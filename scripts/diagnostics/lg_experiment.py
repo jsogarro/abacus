@@ -3091,42 +3091,12 @@ def _hash_discovery_manifest(path: Path, expected_tier: str) -> str:
 
 
 @functools.lru_cache(maxsize=1)
-def _frozen_effects_by_id() -> Mapping[str, object]:
-    import lg_readings as lgread
-
-    return MappingProxyType({e.effect_id: e for e in lgread.build_a4_effect_list()})
-
-
-@functools.lru_cache(maxsize=1)
 def _a4_discovery_cell_set() -> frozenset[str]:
     cells: set[str] = set()
     for t in ("PkgH", "PkgH-B", "PkgJ"):
         for _, entry in lgr.iter_tier(t):
             cells.add(entry.canonical_str)
     return frozenset(cells)
-
-
-def _verify_one_effect_lead_frozen(ld: object) -> None:
-    import lg_readings as lgread
-
-    lead = cast(lgread.LeadSpec, ld)
-    spec_obj = _frozen_effects_by_id().get(lead.lead_id)
-    if spec_obj is None:
-        raise ReplicationGateError(
-            f"effect lead {lead.lead_id!r} is not in the frozen A4 effect list"
-        )
-    spec = cast(lgread.EffectSpec, spec_obj)
-    if (
-        lead.cell != spec.cell_a_canonical
-        or lead.comparator != spec.cell_b_canonical
-        or lead.generator != spec.generator
-        or lead.regime != spec.regime
-        or lead.sample_size_a != spec.cell_a_sample_size
-        or lead.sample_size_b != spec.cell_b_sample_size
-    ):
-        raise ReplicationGateError(
-            f"effect lead {lead.lead_id!r} endpoints/panel disagree with frozen A4 EffectSpec"
-        )
 
 
 def _verify_lead_list_supports(leads: Sequence[object]) -> None:
@@ -3143,7 +3113,6 @@ def _verify_lead_list_supports(leads: Sequence[object]) -> None:
                 raise ReplicationGateError(f"cell lead {ld.lead_id!r} has invalid generators {ld.generator!r}")
             expected = lgread.cell_fit_key_support(ld.cell, gens, sample_size=ld.sample_size_a)
         elif ld.kind == "effect":
-            _verify_one_effect_lead_frozen(ld)
             expected = lgread.effect_fit_key_support(
                 ld.cell,
                 ld.comparator,
@@ -3181,6 +3150,7 @@ def _load_and_check_sealed_lead_list(
             expected_effects_sha256=eff_sha,
             expected_discovery_bundle_digests=bundle_digests,
         )
+        lgread.verify_lead_list_against_frozen_effects(sealed, expected_effects_sha256=eff_sha)
     except (lgread.LeadListError, OSError, ValueError) as exc:
         raise ReplicationGateError(str(exc)) from exc
     if expected_seeds is not None and sealed.replication_seeds != expected_seeds:
@@ -3399,6 +3369,7 @@ def _verify_one_lead_approval(
             expected_effects_sha256=eff_sha,
             expected_discovery_bundle_digests=bundle_digests,
         )
+        lgread.verify_lead_list_against_frozen_effects(sealed, expected_effects_sha256=eff_sha)
     except (lgread.LeadListError, OSError, ValueError) as exc:
         raise ReplicationGateError(str(exc)) from exc
     _verify_lead_list_supports(sealed.leads)
@@ -7668,8 +7639,14 @@ def _collect_one_pkg_seed(
                 n_test=n_test,
             )
             fold_cache[fk_fold] = fold
+        import lg_readings as lgread
+
         row = _pkg_result_to_row(
-            req, (owner, digest), res, seed, heldout_sha256=lgs.heldout_sha256(fold)
+            req,
+            (owner, digest),
+            res,
+            seed,
+            heldout_sha256=lgread.heldout_digest(fold.x_test, fold.y_test),
         )
         seed_rows.append(row)
         seed_fks.add((req.fit_key.generator, req.fit_key.regime, seed, req.fit_key.sample_size))
@@ -7764,6 +7741,8 @@ def _collect_pkg_fold_rows(
     fold_cache: Mapping[FoldCacheKey, lgs.GraphFold],
     n_test: int,
 ) -> list[dict[str, str]]:
+    import lg_readings as lgread
+
     gen_ord = {g: i for i, g in enumerate(lgr.A3_GENERATORS)}
     reg_ord = {r: i for i, r in enumerate(_REGIMES)}
     ordered_keys = sorted(fold_keys, key=lambda x: (x[3], x[2], gen_ord[x[0]], reg_ord[x[1]]))
@@ -7775,7 +7754,7 @@ def _collect_pkg_fold_rows(
         out.append(
             {
                 "n_train": str(n_train),
-                "heldout_sha256": lgs.heldout_sha256(fold),
+                "heldout_sha256": lgread.heldout_digest(fold.x_test, fold.y_test),
                 **fold_metadata_row(fold, seed),
             }
         )
@@ -7790,6 +7769,7 @@ def _build_effect_outcome_maps(
     set[tuple[str, int]],
     dict[tuple[str, str, int, int], np.ndarray],
     dict[tuple[str, str, str, int, int], np.ndarray],
+    dict[tuple[str, str, str, int, int, int], np.ndarray],
 ]:
     import lg_readings as lgread
 
@@ -7814,35 +7794,65 @@ def _build_effect_outcome_maps(
     outcomes: list[object] = []
     present: set[tuple[str, int]] = set()
     pred_map: dict[tuple[str, str, str, int, int], np.ndarray] = {}
+    pred_by_draw: dict[tuple[str, str, str, int, int, int], np.ndarray] = {}
     for (cstr, gen, reg, seed, bsize), drows in sorted(grouped.items()):
         present.add((cstr, bsize))
-        all_ok = all(r["status"] == _STATUS_OK for r in drows)
-        mse_v = _exact_mean([float(r["mse_raw"]) for r in drows]) if all_ok else None
-        rat_v = _exact_mean([float(r["ratio"]) for r in drows]) if all_ok else None
-        sh_vals = [float(r["share"]) for r in drows if r["share"] != ""]
-        sh_v = _exact_mean(sh_vals) if (all_ok and len(sh_vals) == len(drows)) else None
-        if all_ok:
-            preds = [np.asarray(arrays[_pkg_array_key(r, "pred_raw")], dtype=np.float64) for r in drows]
-            pred_map[(cstr, gen, reg, seed, bsize)] = preds[0] if len(preds) == 1 else np.mean(preds, axis=0)
-        h_sha = drows[0].get("heldout_sha256", "")
-        if not h_sha:
-            raise PublishError(f"row for {cstr} seed {seed} missing heldout_sha256")
-        outcomes.append(
-            lgread.SeedOutcome(
-                cell=cstr,
-                generator=gen,
-                regime=reg,
-                seed=seed,
-                fold_sha256=drows[0]["fold_sha256"],
-                status=_STATUS_OK if all_ok else VERDICT_FAILED_FIT,
-                mse=mse_v,
-                ratio=rat_v,
-                share=sh_v,
-                heldout_sha256=h_sha,
-                sample_size=bsize,
+        n_obs = len(drows)
+        ok_preds: list[np.ndarray] = []
+        for r in sorted(drows, key=lambda item: int(item["draw"])):
+            draw = int(r["draw"])
+            h_sha = r.get("heldout_sha256", "")
+            if not h_sha:
+                raise PublishError(f"row for {cstr} seed {seed} missing heldout_sha256")
+            is_ok = r["status"] == _STATUS_OK
+            if is_ok:
+                arr = np.asarray(arrays[_pkg_array_key(r, "pred_raw")], dtype=np.float64)
+                pred_by_draw[(cstr, gen, reg, seed, bsize, draw)] = arr
+                ok_preds.append(arr)
+            outcomes.append(
+                lgread.SeedOutcome(
+                    cell=cstr,
+                    generator=gen,
+                    regime=reg,
+                    seed=seed,
+                    fold_sha256=r["fold_sha256"],
+                    status=_STATUS_OK if is_ok else VERDICT_FAILED_FIT,
+                    mse=float(r["mse_raw"]) if is_ok else None,
+                    ratio=float(r["ratio"]) if is_ok else None,
+                    share=float(r["share"]) if (is_ok and r["share"] != "") else None,
+                    heldout_sha256=h_sha,
+                    sample_size=bsize,
+                    draw=draw,
+                    n_draws_observed=n_obs,
+                )
             )
+        if len(ok_preds) == n_obs:
+            pred_map[(cstr, gen, reg, seed, bsize)] = (
+                ok_preds[0] if n_obs == 1 else np.mean(ok_preds, axis=0)
+            )
+    return outcomes, present, y_by_fold, pred_map, pred_by_draw
+
+
+def _serialize_joint_criteria(decisions: Sequence[object]) -> list[dict[str, object]]:
+    import lg_readings as lgread
+
+    out: list[dict[str, object]] = []
+    for item in decisions:
+        dec = cast(lgread.JointCriterionDecision, item)
+        out.append(
+            {
+                "criterion_id": dec.spec.criterion_id,
+                "family": dec.spec.family,
+                "arch": dec.spec.arch,
+                "generator": dec.spec.generator,
+                "variant": dec.spec.variant,
+                "stage": dec.stage,
+                "supported": bool(dec.supported),
+                "satisfied_effects": list(dec.satisfied_effect_ids),
+                "missing_effects": list(dec.missing_effect_ids),
+            }
         )
-    return outcomes, present, y_by_fold, pred_map
+    return out
 
 
 def _evaluate_pkg_frozen_effects(
@@ -7851,15 +7861,17 @@ def _evaluate_pkg_frozen_effects(
     arrays: Mapping[str, np.ndarray],
     pub_seeds: tuple[int, ...],
     *,
-    is_full_pkg: bool = False,
+    full_and_verdicts: tuple[bool, Mapping[str, Mapping[str, object]] | None] = (False, None),
 ) -> tuple[bytes, str, dict[str, object]]:
     import lg_readings as lgread
+
+    is_full_pkg, verdicts = full_and_verdicts
 
     all_effects = lgread.build_a4_effect_list()
     eff_bytes = lgread.effects_json_bytes(all_effects)
     eff_sha = lgread.effects_sha256(all_effects)
     pkg_effects = [e for e in all_effects if e.package == tier]
-    outcomes, present, y_by_fold, pred_map = _build_effect_outcome_maps(rows, arrays)
+    outcomes, present, y_by_fold, pred_map, pred_by_draw = _build_effect_outcome_maps(rows, arrays)
     applicable = [
         e
         for e in pkg_effects
@@ -7880,10 +7892,19 @@ def _evaluate_pkg_frozen_effects(
             cast(Sequence[lgread.SeedOutcome], outcomes),
             y_test_by_fold=y_by_fold,
             pred_by_outcome=pred_map,
+            pred_by_draw=pred_by_draw,
         )
         if applicable and len(pub_seeds) >= lgread.MIN_INTERVAL_SEEDS
         else ()
     )
+    disc_leads: tuple[lgread.LeadSpec, ...] = ()
+    if verdicts is not None and pub_seeds == lgs.CONFIRM_SEEDS:
+        rd_verdicts = _bundle_verdicts_to_readings({"published_seeds": pub_seeds, "verdicts": verdicts})
+        disc_leads = lgread.select_discovery_leads(
+            cast(Mapping[str, lgread.ExploratoryCellVerdict], rd_verdicts),
+            effect_results=evals,
+        )
+    jc_decisions = lgread.evaluate_joint_criteria_discovery(disc_leads)
     summary: dict[str, object] = {
         "package": tier,
         "n_frozen_effects": len(all_effects),
@@ -7894,14 +7915,21 @@ def _evaluate_pkg_frozen_effects(
                 "family": ev.spec.family,
                 "status": ev.summary.status,
                 "mean": ev.summary.mean,
+                "sd": ev.summary.sd,
+                "se": ev.summary.se,
                 "ci_low": ev.summary.ci_low,
                 "ci_high": ev.summary.ci_high,
+                "n_positive": ev.summary.n_positive,
+                "n_failed_seeds": ev.n_failed_seeds,
+                "seeds_observed": list(ev.seeds_observed),
                 "tie_status": ev.tie_status,
+                "tie_readings": [asdict(tr) for tr in ev.tie_readings],
                 "pairing": ev.pairing_label,
                 "n_seeds": ev.summary.k,
             }
             for ev in evals
         },
+        "joint_criteria": _serialize_joint_criteria(jc_decisions),
     }
     return eff_bytes, eff_sha, summary
 
@@ -8285,7 +8313,11 @@ def publish_package(
     )
     fold_rows = _collect_pkg_fold_rows(collected.fold_keys, fold_cache, n_test)
     effects_bytes, effects_sha, effects_summary = _evaluate_pkg_frozen_effects(
-        tier, eval_rows, eval_arrays, pub_seeds, is_full_pkg=(is_full_pkg and not allow_incomplete)
+        tier,
+        eval_rows,
+        eval_arrays,
+        pub_seeds,
+        full_and_verdicts=(is_full_pkg and not allow_incomplete, verdicts),
     )
     readings_hook = kwargs.get("readings_hook", default_package_readings_hook)
     reg_sha = lgm.registry_sha256(lgm.REGISTRY)
@@ -8437,7 +8469,9 @@ def build_lead_list(
     }
     all_rows = [*h_bundle.rows, *j_bundle.rows]
     all_arrays = {**h_bundle.arrays, **j_bundle.arrays}
-    outcomes, present, y_by_fold, pred_map = _build_effect_outcome_maps(all_rows, all_arrays)
+    outcomes, present, y_by_fold, pred_map, pred_by_draw = _build_effect_outcome_maps(
+        all_rows, all_arrays
+    )
     all_effects = lgread.build_a4_effect_list()
     applicable = [
         e
@@ -8451,6 +8485,7 @@ def build_lead_list(
             cast(Sequence[lgread.SeedOutcome], outcomes),
             y_test_by_fold=y_by_fold,
             pred_by_outcome=pred_map,
+            pred_by_draw=pred_by_draw,
         )
         if applicable
         else ()
@@ -8466,7 +8501,53 @@ def build_lead_list(
     }
     if seed_blocks is not None:
         seal_kw["seed_blocks"] = seed_blocks
-    return lgread.seal_lead_list(Path(output_dir), leads, **seal_kw)  # type: ignore[arg-type]
+    out_dir = Path(output_dir)
+    sealed = lgread.seal_lead_list(out_dir, leads, **seal_kw)  # type: ignore[arg-type]
+    jc_disc = _serialize_joint_criteria(lgread.evaluate_joint_criteria_discovery(leads))
+    (out_dir / "joint_criteria_discovery.json").write_text(
+        json.dumps(jc_disc, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    return sealed
+
+
+def evaluate_replication_report(
+    lead_list_dir: Path,
+    *,
+    expected_sha256: str,
+    evidence: object,
+    alpha: float | None = None,
+) -> dict[str, object]:
+    """Run Holm replication + cell gates + A4 rev 5 joint criteria (topk_supported, gatv2_supported)."""
+    import lg_readings as lgread
+
+    use_alpha = lgread.HOLM_ALPHA if alpha is None else float(alpha)
+    report = lgread.evaluate_replication(
+        Path(lead_list_dir),
+        expected_sha256=expected_sha256,
+        evidence=cast(lgread.ReplicationEvidence, evidence),
+        alpha=use_alpha,
+    )
+    jc = lgread.evaluate_joint_criteria_replication(report.effect_results)
+    return {
+        "lead_list_sha256": report.lead_list_sha256,
+        "alpha": report.alpha,
+        "n_dispatched_fit_keys": report.n_dispatched_fit_keys,
+        "n_effect_leads": report.n_effect_leads,
+        "n_effects_replicated": report.n_effects_replicated,
+        "n_effects_not_replicated": report.n_effects_not_replicated,
+        "effect_results": [asdict(r) for r in report.effect_results],
+        "n_cell_leads": report.n_cell_leads,
+        "n_cells_replicated": report.n_cells_replicated,
+        "n_cells_not_replicated": report.n_cells_not_replicated,
+        "cell_results": [asdict(r) for r in report.cell_results],
+        "joint_criteria": _serialize_joint_criteria(jc),
+        "topk_supported": [
+            d.spec.criterion_id for d in jc if d.spec.family == "topk" and d.supported
+        ],
+        "gatv2_supported": [
+            d.spec.criterion_id for d in jc if d.spec.family == "gatv2" and d.supported
+        ],
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -8675,6 +8756,7 @@ def default_model_readings_hook(ctx: ReadingHookContext) -> dict[str, object]:
 
 
 def _pair_reading_for_cell_fold(
+    cell_spec: Mapping[str, object],
     cell_rows: Sequence[Mapping[str, str]],
     ctrl_row: Mapping[str, str],
     twin_row: Mapping[str, str] | None,
@@ -8682,34 +8764,58 @@ def _pair_reading_for_cell_fold(
 ) -> dict[str, object]:
     if not cell_rows or ctrl_row["status"] != _STATUS_OK or any(r["status"] != _STATUS_OK for r in cell_rows):
         return {"status": VERDICT_FAILED_FIT}
+    levels = cast(Mapping[str, str], cell_spec["levels"])
+    bsize = int(cast(int, cell_spec["sample_size"]))
     y_test = arrays[_pkg_array_key(ctrl_row, "y_test")]
     pred_ctrl = arrays[_pkg_array_key(ctrl_row, "pred_raw")]
-    pred_twin = (
-        arrays[_pkg_array_key(twin_row, "pred_raw")]
-        if (twin_row is not None and twin_row["status"] == _STATUS_OK)
-        else None
-    )
-    ties = [
-        lgread.compute_tie_reading(y_test, arrays[_pkg_array_key(r, "pred_raw")], pred_ctrl)
-        for r in cell_rows
-    ]
-    combs = [
-        lgread.compute_comb50_reading(
-            y_test, arrays[_pkg_array_key(r, "pred_raw")], pred_ctrl, pred_arm5_twin=pred_twin
+    arm5_twin: lgread.Arm5TwinInput | None = None
+    if twin_row is not None and twin_row["status"] == _STATUS_OK:
+        pred_twin = arrays[_pkg_array_key(twin_row, "pred_raw")]
+        arm5_twin = lgread.Arm5TwinInput(
+            canonical=twin_row["canonical_str"],
+            pred=pred_twin,
+            sample_size=int(twin_row["sample_size"]),
+            fold_sha256=twin_row["fold_sha256"],
+            heldout_sha256=twin_row["heldout_sha256"],
+            pred_sha256=lgread.array_sha256(pred_twin),
         )
-        for r in cell_rows
-    ]
-    encs = [
-        lgread.compute_enc_reading(y_test, arrays[_pkg_array_key(r, "pred_raw")], pred_ctrl)
-        for r in cell_rows
-    ]
+    ties: list[lgread.TieReading] = []
+    combs: list[lgread.Comb50Reading] = []
+    encs: list[lgread.EncReading] = []
+    twin_encs: list[lgread.EncReading] = []
+    for r in cell_rows:
+        pred_c = arrays[_pkg_array_key(r, "pred_raw")]
+        cand = lgread.CandidateForecastInput(
+            levels=levels,
+            y_test=y_test,
+            pred_cell=pred_c,
+            pred_control=pred_ctrl,
+            sample_size=bsize,
+            fold_sha256=r["fold_sha256"],
+            heldout_sha256=r["heldout_sha256"],
+        )
+        ties.append(lgread.compute_tie_reading(y_test, pred_c, pred_ctrl))
+        combs.append(lgread.compute_comb50_for_cell(cand, arm5_twin=arm5_twin))
+        encs.append(lgread.compute_enc_reading(y_test, pred_c, pred_ctrl))
+        if arm5_twin is not None:
+            twin_encs.append(lgread.compute_twin_enc_for_cell(cand, arm5_twin))
     if len(cell_rows) == 1:
-        return {"tie": asdict(ties[0]), "comb50": asdict(combs[0]), "enc": asdict(encs[0])}
-    return {
+        out: dict[str, object] = {
+            "tie": asdict(ties[0]),
+            "comb50": asdict(combs[0]),
+            "enc": asdict(encs[0]),
+        }
+        if twin_encs:
+            out["twin_enc"] = asdict(twin_encs[0])
+        return out
+    out = {
         "tie": asdict(lgread.aggregate_tie_draws(ties)),
         "comb50": asdict(lgread.aggregate_comb50_draws(combs)),
         "enc": asdict(lgread.aggregate_enc_draws(encs)),
     }
+    if twin_encs:
+        out["twin_enc"] = asdict(lgread.aggregate_enc_draws(twin_encs))
+    return out
 
 
 def _collect_pkg_attn_perm_readings(
@@ -8779,7 +8885,7 @@ def default_package_readings_hook(ctx: Mapping[str, object]) -> dict[str, object
                     )
                     if k_rows:
                         seed_out[str(s)] = _pair_reading_for_cell_fold(
-                            c_rows, k_rows[0], t_rows[0] if t_rows else None, arrays
+                            cspec, c_rows, k_rows[0], t_rows[0] if t_rows else None, arrays
                         )
                 reg_out[reg] = seed_out
             gen_out[gen] = reg_out

@@ -5612,21 +5612,28 @@ class ReplicationDispatchGateTests(unittest.TestCase):
                     replication_auth=empty_auth,
                 )
 
-            # Positive authorized pass on seed 21 (mocked fit_cell -> 0 real SGD fits on seed 21).
+            # Positive authorized pass on seed 21 including H*, head_only_rjt, and P11 support keys.
+            u_head_rjt = lge.work_unit_for_fit_key(
+                lgr.FitKey(syn.B, "screened", "moderate", "head", "rjt", "-", 0, -1, 0), 21
+            )
+            p11_pair = lgr.cell_fit_keys(lgr.P11, "screened", "moderate", sample_size=syn.B)
+            assert p11_pair is not None
+            u_p11 = lge.work_unit_for_fit_key(p11_pair[0][0], 21, levels=lgr.P11)
+
             def _fake_fit(fold: lgs.GraphFold, seed: int, spec: lgm.CellSpec, **kw: object) -> lge.CellResult:
                 u = replace(u_allowed, cell=spec.name)
                 return _synthetic_pkg_cell_result(u, fold, fail_nonlin_cstr=None)
 
             with mock.patch.object(lge, "fit_cell", side_effect=_fake_fit):
                 ok_summary = lge.run_work_units(
-                    (u_allowed,),
+                    (u_allowed, u_head_rjt, u_p11),
                     work,
                     machine_class=mc,
                     n_test=_N_TEST_TINY,
                     replication_auth=valid_auth,
                     readings_hook=None,
                 )
-            self.assertEqual(ok_summary.executed, 1)
+            self.assertEqual(ok_summary.executed, 3)
             self.assertEqual(ok_summary.corrupt, ())
 
     def test_build_lead_list_end_to_end(self) -> None:
@@ -5645,6 +5652,11 @@ class ReplicationDispatchGateTests(unittest.TestCase):
                 work_root=work_disc,
             )
             self.assertEqual(sealed.discovery_bundle_digests, bundle_digests)  # type: ignore[attr-defined]
+            jc_path = lead_dir / "joint_criteria_discovery.json"
+            self.assertTrue(jc_path.is_file())
+            jc_disc = json.loads(jc_path.read_text(encoding="utf-8"))
+            self.assertGreater(len(jc_disc), 0)
+            self.assertTrue(all(rec["stage"] == "discovery" for rec in jc_disc))
             rm_path = root / "rm_built.json"
             lge.seal_run_manifest(
                 rm_path,
@@ -5762,6 +5774,144 @@ class ReplicationDispatchGateTests(unittest.TestCase):
                     dispatch_tier="T2a",
                     readings_hook=None,
                 )
+
+    def test_random_draws_heldout_digest_and_joint_criteria_replication_handoff(self) -> None:
+        """lg_readings handoff: per-draw SeedOutcome/pred_by_draw, heldout_digest, joint_criteria."""
+        import lg_readings as lgread
+
+        # 1. Per-draw SeedOutcome(draw=d) + pred_by_draw + heldout_digest on 3-draw rk2 vs k2.
+        j_named = lgr.package_j_named_cells()
+        k2_cstr = lgr.canonical_string(lgr.canonicalize(j_named["A11.G=k2"]))
+        rk2_cstr = lgr.canonical_string(lgr.canonicalize(j_named["A11.G=rk2"]))
+        fold = _tiny_fold("screened", "moderate", seed=11)
+        h_dig = lgread.heldout_digest(fold.x_test, fold.y_test)
+        rows: list[dict[str, str]] = []
+        arrays: dict[str, np.ndarray] = {}
+        for draw_idx, offset in ((0, 0.2), (1, 0.3), (2, 0.4)):
+            r_rk = {
+                "role": "cell", "cell": rk2_cstr, "canonical_str": rk2_cstr,
+                "generator": "screened", "regime": "moderate", "seed": "11",
+                "sample_size": "109", "draw": str(draw_idx), "cut": "full",
+                "owner_tier": "PkgJ", "key_digest": f"{draw_idx:064x}",
+                "fold_sha256": fold.fold_sha256, "y_test_sha256": fold.y_test_sha256,
+                "heldout_sha256": h_dig, "status": "ok",
+                "mse_raw": str(0.5 + offset), "ratio": "0.9", "share": "0.1",
+            }
+            rows.append(r_rk)
+            arrays[lge._pkg_array_key(r_rk, "y_test")] = fold.y_test.astype(np.float64)
+            arrays[lge._pkg_array_key(r_rk, "pred_raw")] = fold.y_test.astype(np.float64) + offset
+        r_k2 = {
+            "role": "cell", "cell": k2_cstr, "canonical_str": k2_cstr,
+            "generator": "screened", "regime": "moderate", "seed": "11",
+            "sample_size": "109", "draw": "0", "cut": "full",
+            "owner_tier": "PkgJ", "key_digest": "a" * 64,
+            "fold_sha256": fold.fold_sha256, "y_test_sha256": fold.y_test_sha256,
+            "heldout_sha256": h_dig, "status": "ok",
+            "mse_raw": "0.2", "ratio": "0.6", "share": "0.4",
+        }
+        rows.append(r_k2)
+        arrays[lge._pkg_array_key(r_k2, "y_test")] = fold.y_test.astype(np.float64)
+        arrays[lge._pkg_array_key(r_k2, "pred_raw")] = fold.y_test.astype(np.float64) + 0.05
+
+        outcomes, _, y_by_fold, pred_map, pred_by_draw = lge._build_effect_outcome_maps(rows, arrays)
+        self.assertEqual(len(outcomes), 4)
+        self.assertEqual(len(y_by_fold), 1)
+        self.assertEqual(len(pred_map), 2)
+        self.assertEqual(len(pred_by_draw), 4)
+        # Missing 1 of 3 random draws must turn that seed into failed_fit instead of averaging 2 draws.
+        partial_outcomes, _, _, _, _ = lge._build_effect_outcome_maps(rows[1:], arrays)
+        avg_partial = lgread.average_draw_outcomes(partial_outcomes)  # type: ignore[arg-type]
+        rk2_partial = next(o for o in avg_partial if o.cell == rk2_cstr)
+        self.assertEqual(rk2_partial.status, lgread.STATUS_FAILED_FIT)
+
+        # 2. evaluate_replication_report emits joint_criteria + topk_supported (single win = False, both = True).
+        eff_map = {e.effect_id: e for e in lgread.build_a4_effect_list()}
+        e_rk = eff_map["PkgJ:topk:A11.k2_vs_rk2:screened:moderate"]
+        e_none = eff_map["PkgJ:topk:A11.k2_vs_none:screened:moderate"]
+        leads = [
+            lgread.LeadSpec(
+                lead_id=sp.effect_id, kind="effect", family=sp.family,
+                cell=sp.cell_a_canonical, comparator=sp.cell_b_canonical,
+                generator=sp.generator, regime=sp.regime, response=sp.response,
+                expected_sign=1, discovery_estimate=0.2, discovery_ci_low=0.1, discovery_ci_high=0.3,
+                sample_size_a=sp.cell_a_sample_size, sample_size_b=sp.cell_b_sample_size,
+                fit_key_support=lgread.effect_fit_key_support(
+                    sp.cell_a_canonical, sp.cell_b_canonical, sp.generator, sp.regime,
+                    sample_sizes=(sp.cell_a_sample_size, sp.cell_b_sample_size),
+                ),
+            )
+            for sp in (e_rk, e_none)
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            ldir = Path(td) / "leads_jc"
+            sealed = lgread.seal_lead_list(
+                ldir, leads,
+                effects_sha256=lgread.effects_sha256(lgread.build_a4_effect_list()),
+                discovery_bundle_digests=dict(self._bundle_digests),
+            )
+            # One-win only (k2 beats none, ties rk2) -> topk_supported is empty.
+            rep_one = lge.evaluate_replication_report(
+                ldir,
+                expected_sha256=sealed.lead_list_sha256,
+                evidence=lgread.ReplicationEvidence(
+                    effect_outcomes=[
+                        *[
+                            lgread.SeedOutcome(
+                                e_rk.cell_a_canonical, "screened", "moderate", s, f"f{s}", "ok",
+                                mse=0.20, heldout_sha256=f"h{s}",
+                            )
+                            for s in lgr.REPLICATION_SEEDS
+                        ],
+                        *[
+                            lgread.SeedOutcome(
+                                e_rk.cell_b_canonical, "screened", "moderate", s, f"f{s}", "ok",
+                                mse=0.20, heldout_sha256=f"h{s}", draw=d, n_draws_observed=3,
+                            )
+                            for s in lgr.REPLICATION_SEEDS for d in range(3)
+                        ],
+                        *[
+                            lgread.SeedOutcome(
+                                e_none.cell_b_canonical, "screened", "moderate", s, f"f{s}", "ok",
+                                mse=0.80 + 0.01 * s, heldout_sha256=f"h{s}",
+                            )
+                            for s in lgr.REPLICATION_SEEDS
+                        ],
+                    ]
+                ),
+            )
+            self.assertEqual(rep_one["topk_supported"], [])
+            # Both wins (k2 beats both rk2 and none) -> topk_supported includes A11:screened:k2.
+            rep_both = lge.evaluate_replication_report(
+                ldir,
+                expected_sha256=sealed.lead_list_sha256,
+                evidence=lgread.ReplicationEvidence(
+                    effect_outcomes=[
+                        *[
+                            lgread.SeedOutcome(
+                                e_rk.cell_a_canonical, "screened", "moderate", s, f"f{s}", "ok",
+                                mse=0.20, heldout_sha256=f"h{s}",
+                            )
+                            for s in lgr.REPLICATION_SEEDS
+                        ],
+                        *[
+                            lgread.SeedOutcome(
+                                e_rk.cell_b_canonical, "screened", "moderate", s, f"f{s}", "ok",
+                                mse=0.50 + 0.01 * s, heldout_sha256=f"h{s}", draw=d, n_draws_observed=3,
+                            )
+                            for s in lgr.REPLICATION_SEEDS for d in range(3)
+                        ],
+                        *[
+                            lgread.SeedOutcome(
+                                e_none.cell_b_canonical, "screened", "moderate", s, f"f{s}", "ok",
+                                mse=0.80 + 0.01 * s, heldout_sha256=f"h{s}",
+                            )
+                            for s in lgr.REPLICATION_SEEDS
+                        ],
+                    ]
+                ),
+            )
+            self.assertIn("topk_supported:A11:screened:k2", rep_both["topk_supported"])  # type: ignore[operator]
+            self.assertEqual(rep_both["gatv2_supported"], [])
 
 
 if __name__ == "__main__":

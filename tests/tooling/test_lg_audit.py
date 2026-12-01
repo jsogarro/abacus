@@ -772,6 +772,203 @@ class PackageAuditTests(unittest.TestCase):
             j_rpath.write_text(orig_jr, encoding="utf-8")
             j_mpath.write_text(orig_jm, encoding="utf-8")
 
+    @staticmethod
+    def _consistently_substitute_row_pred(
+        bdir: Path, row_idx: int, new_pred: np.ndarray
+    ) -> None:
+        rpath = bdir / "rows.csv"
+        with rpath.open("r", encoding="utf-8", newline="") as fh:
+            rows = list(csv.DictReader(fh))
+            cols = list(rows[0].keys())
+        row = rows[row_idx]
+        with np.load(bdir / "arrays.npz", allow_pickle=False) as npz:
+            arrs = {k: np.asarray(npz[k]).copy() for k in npz.files}
+        pred_key = lga._pkg_array_key(row, "pred_raw")
+        y_arr = arrs[lga._pkg_array_key(row, "y_test")].astype(np.float64)
+        ols_arr = arrs[lga._pkg_array_key(row, "pred_ols_start")].astype(np.float64)
+        ora_arr = arrs[lga._pkg_array_key(row, "pred_oracle")].astype(np.float64)
+        arrs[pred_key] = new_pred.astype(arrs[pred_key].dtype, copy=False)
+        mse_raw = lga._mse(arrs[pred_key], y_arr)
+        mse_ols = lga._mse(ols_arr, y_arr)
+        mse_ora = lga._mse(ora_arr, y_arr)
+        row["mse_raw"] = lga._fmt_float(mse_raw)
+        row["ratio"] = lga._fmt_float(mse_raw / mse_ols)
+        row["share"] = "" if row["regime"] == "noise" else lga._fmt_float(
+            lga._recoverable_share(mse_ols, mse_raw, mse_ora)
+        )
+        with rpath.open("w", encoding="utf-8", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=cols, lineterminator="\n")
+            w.writeheader()
+            w.writerows(rows)
+        (bdir / "arrays.npz").write_bytes(lge._arrays_to_npz_bytes(arrs))
+        _refresh_file_sha(bdir, "rows.csv")
+        _refresh_file_sha(bdir, "arrays.npz")
+
+    def test_audit_rejects_consistent_substitutions_shrunk_heads_effects_deps_and_coverage(self) -> None:
+        """Wave 4 re-review Opus HIGH-2/MED-4, Sol HIGH #4, A4 rev 5 post-seal ckpt, readings handoff."""
+        import lg_readings as lgread
+        import lg_registry as lgr
+        from tests.tooling.test_lg_experiment import (
+            _N_TEST_TINY,
+            _seed_package_fixture,
+            _write_minimal_t1_bundle_manifest,
+        )
+
+        h_named = lgr.package_h_named_cells()
+        h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+        hstar_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H*"]))
+        xs_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H24.xs"]))
+        frz_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H*.AN=frz"]))
+        rfz_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H*.AN=rfz"]))
+        cells = (h_by_cstr[hstar_cstr], h_by_cstr[xs_cstr], h_by_cstr[frz_cstr], h_by_cstr[rfz_cstr])
+        seeds = (11, 12, 13)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            t1_dir = root / "t1_bundle"
+            a3_meta = root / "t1_a3"
+            _, _, folds, mc = _seed_package_fixture(work, seeds=seeds, pkgh_cells=cells, pkgj_cells=())
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, seeds)
+            lge.seal_t1_a3_manifest(t1_dir, a3_meta, work_root=work, seeds=seeds, n_test=_N_TEST_TINY)
+            a3_mpath = a3_meta / "t1_a3_manifest.json"
+            pkgh_out = root / "pkgh"
+            lge.publish_package(
+                "PkgH", work, pkgh_out, seeds=seeds, cells=cells,
+                t1_a3_manifest=a3_mpath, machine_class=mc, n_test=_N_TEST_TINY, fold_cache=folds,
+            )
+            lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            # 1. Missing work_root on a bundle containing shrunk (xs/xr) cells is refused.
+            with self.assertRaisesRegex(lga.AuditError, "work_root"):
+                lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=None)
+
+            # 2. Consistent s0 substitution for H24.xs (re-hashed rows.csv + arrays.npz) fails shrunk audit.
+            b_xs = root / "tamper_xs"
+            shutil.copytree(pkgh_out, b_xs)
+            with (b_xs / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+                r_list = list(csv.DictReader(fh))
+            xs_idx = next(i for i, r in enumerate(r_list) if r["role"] == "cell" and r["cell"] == xs_cstr)
+            with np.load(b_xs / "arrays.npz", allow_pickle=False) as npz:
+                cur_pred = np.asarray(npz[lga._pkg_array_key(r_list[xs_idx], "pred_raw")]).copy()
+            self._consistently_substitute_row_pred(b_xs, xs_idx, cur_pred + 0.5)
+            with self.assertRaisesRegex(lga.AuditError, "shrunk"):
+                lga.audit_package_bundle(b_xs, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            # 3. Consistent trained-head substitution for head_only_frz AND head_only_rfz fails closed-form audit.
+            for h_label in ("head_only_frz", "head_only_rfz"):
+                b_hd = root / f"tamper_{h_label}"
+                shutil.copytree(pkgh_out, b_hd)
+                h_idx = next(i for i, r in enumerate(r_list) if r["role"] == "head_only" and r["cell"] == h_label)
+                with np.load(b_hd / "arrays.npz", allow_pickle=False) as npz:
+                    hp = np.asarray(npz[lga._pkg_array_key(r_list[h_idx], "pred_raw")]).copy()
+                self._consistently_substitute_row_pred(b_hd, h_idx, hp + 0.2)
+                with self.assertRaisesRegex(lga.AuditError, h_label):
+                    lga.audit_package_bundle(b_hd, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            # 4. Tampering an evaluated effect CI in manifest["effects_summary"] fails lgread.audit_effect_result.
+            b_eff = root / "tamper_eff"
+            shutil.copytree(pkgh_out, b_eff)
+            m_eff = json.loads((b_eff / "manifest.json").read_text(encoding="utf-8"))
+            first_eid = next(
+                eid for eid, rec in m_eff["effects_summary"]["evaluated"].items()
+                if rec.get("ci_low") is not None
+            )
+            m_eff["effects_summary"]["evaluated"][first_eid]["ci_low"] += 0.25
+            (b_eff / "manifest.json").write_text(json.dumps(m_eff, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(lga.AuditError, "effect audit failed"):
+                lga.audit_package_bundle(b_eff, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            # 5. Post-seal checkpoint alteration in work_root fails audit naming the corrupted key_digest.
+            bad_work = root / "bad_work"
+            shutil.copytree(work, bad_work)
+            h_row = next(r for r in r_list if r["role"] == "cell" and r["cell"] == hstar_cstr)
+            bad_d = h_row["key_digest"]
+            cdir = lge.checkpoint_dir(bad_work, bad_d)
+            with np.load(cdir / "arrays.npz", allow_pickle=False) as npz:
+                carr = {k: np.asarray(npz[k]).copy() for k in npz.files}
+            carr["pred_raw"] = carr["pred_raw"] + 0.3
+            (cdir / "arrays.npz").write_bytes(lge._arrays_to_npz_bytes(carr))
+            with self.assertRaisesRegex(lga.AuditError, bad_d):
+                lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=bad_work)
+
+            # 6. Fabricated pending_shrunk_cells entry when inner checkpoint exists on disk fails audit.
+            b_pend = root / "tamper_pend"
+            shutil.copytree(pkgh_out, b_pend)
+            m_pend = json.loads((b_pend / "manifest.json").read_text(encoding="utf-8"))
+            existing_inner_d = m_pend["dependencies"]["inner_keys"][0]["key_digest"]
+            m_pend["pending_shrunk_cells"] = {xs_cstr: [existing_inner_d]}
+            (b_pend / "manifest.json").write_text(json.dumps(m_pend, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(lga.AuditError, "pending_shrunk_cells"):
+                lga.audit_package_bundle(b_pend, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            # 7. Extraneous unlisted digest in dependencies["own_keys"] AND deleted pair_readings fail audit.
+            b_dep = root / "tamper_dep"
+            shutil.copytree(pkgh_out, b_dep)
+            m_dep = json.loads((b_dep / "manifest.json").read_text(encoding="utf-8"))
+            m_dep["dependencies"]["own_keys"].append({"key_digest": "f" * 64, "owner_tier": "PkgH"})
+            (b_dep / "manifest.json").write_text(json.dumps(m_dep, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(lga.AuditError, "dependencies"):
+                lga.audit_package_bundle(b_dep, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            b_pr = root / "tamper_pr"
+            shutil.copytree(pkgh_out, b_pr)
+            (b_pr / "readings.json").write_text("{}\n", encoding="utf-8")
+            m_pr = json.loads((b_pr / "manifest.json").read_text(encoding="utf-8"))
+            m_pr["readings_summary"] = {}
+            m_pr["file_sha256"]["readings.json"] = hashlib.sha256((b_pr / "readings.json").read_bytes()).hexdigest()
+            (b_pr / "manifest.json").write_text(json.dumps(m_pr, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(lga.AuditError, "pair_readings"):
+                lga.audit_package_bundle(b_pr, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            # 8. audit_package_coverage delegates to lgread.verify_a4_coverage (passes full, fails missing field).
+            cov_h, cov_j = root / "cov_h", root / "cov_j"
+            cov_h.mkdir()
+            cov_j.mkdir()
+            eff_bytes = lgread.effects_json_bytes(lgread.build_a4_effect_list())
+            (cov_h / "effects.json").write_bytes(eff_bytes)
+            (cov_j / "effects.json").write_bytes(eff_bytes)
+            h_cells_meta = [
+                {"canonical_str": c.canonical_str, "sample_size": c.sample_size, "levels": dict(c.levels), "head_only_cell": "head_only"}
+                for t in ("PkgH", "PkgH-B") for _, c in lgr.iter_tier(t)
+            ]
+            j_cells_meta = [
+                {"canonical_str": c.canonical_str, "sample_size": c.sample_size, "levels": dict(c.levels), "head_only_cell": "head_only"}
+                for _, c in lgr.iter_tier("PkgJ")
+            ]
+            cov_rs = {
+                "pair_readings": {"dummy": True},
+                "diag_attn_perm": {"dummy": True},
+                "cf.ridge": True,
+                "H24.xr": True,
+                "R1": True,
+                "L.par": True,
+                "L.rand": True,
+                "L.all": True,
+            }
+            cov_es = {"evaluated": {"e0": {"tie_status": "ok"}}}
+            (cov_h / "manifest.json").write_text(
+                json.dumps({"cells": h_cells_meta, "readings_summary": cov_rs, "effects_summary": cov_es}),
+                encoding="utf-8",
+            )
+            (cov_j / "manifest.json").write_text(
+                json.dumps({"cells": j_cells_meta, "readings_summary": cov_rs, "effects_summary": cov_es}),
+                encoding="utf-8",
+            )
+            lga.audit_package_coverage(cov_h, cov_j)
+            # Stripping diag_attn_perm fails effective coverage.
+            bad_cov_rs = {k: v for k, v in cov_rs.items() if k != "diag_attn_perm"}
+            (cov_h / "manifest.json").write_text(
+                json.dumps({"cells": h_cells_meta, "readings_summary": bad_cov_rs, "effects_summary": cov_es}),
+                encoding="utf-8",
+            )
+            (cov_j / "manifest.json").write_text(
+                json.dumps({"cells": j_cells_meta, "readings_summary": bad_cov_rs, "effects_summary": cov_es}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(lga.AuditError, "coverage"):
+                lga.audit_package_coverage(cov_h, cov_j)
+
 
 if __name__ == "__main__":
     unittest.main()

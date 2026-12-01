@@ -9,7 +9,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Mapping, Sequence
 import csv
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import io
 import json
@@ -25,6 +25,7 @@ __all__ = (
     "AuditReport",
     "audit_bundle",
     "audit_package_bundle",
+    "audit_package_coverage",
     "main",
 )
 
@@ -1413,6 +1414,15 @@ def _validate_pkg_fold_provenance(fr: Mapping[str, str], fid: tuple[str, str, in
         raise AuditError(f"{gen} fold {fid} has invalid core_source/fallback")
 
 
+_RIDGE_ALPHAS: tuple[float, ...] = (0.0001, 0.001, 0.01, 0.1, 1.0, 10.0, 100.0)
+_HEX64 = frozenset("0123456789abcdef")
+_XFIT_FOLDS = 5
+
+
+def _is_hex64(val: object) -> bool:
+    return isinstance(val, str) and len(val) == 64 and set(val).issubset(_HEX64)
+
+
 def _load_and_verify_pkg_folds(
     bundle_dir: Path, manifest: Mapping[str, object]
 ) -> dict[tuple[str, str, int, int], dict[str, str]]:
@@ -1423,6 +1433,8 @@ def _load_and_verify_pkg_folds(
         fid = (fr["generator"], fr["regime"], int(fr["seed"]), int(fr["n_train"]))
         if fid in folds_by_id:
             raise AuditError(f"duplicate fold entry in folds.csv: {fid}")
+        if not _is_hex64(fr.get("heldout_sha256", "")):
+            raise AuditError(f"missing or invalid heldout_sha256 in folds.csv for {fid}")
         _validate_pkg_fold_provenance(fr, fid)
         folds_by_id[fid] = fr
     manifest_folds = cast(Sequence[Mapping[str, object]], manifest["folds"])
@@ -1438,7 +1450,11 @@ def _load_and_verify_pkg_folds(
         if fid not in folds_by_id:
             raise AuditError(f"package manifest fold missing from folds.csv: {fid}")
         fm = folds_by_id[fid]
-        if fm["fold_sha256"] != mf["fold_sha256"] or fm["y_test_sha256"] != mf["y_test_sha256"]:
+        if (
+            fm["fold_sha256"] != mf["fold_sha256"]
+            or fm["y_test_sha256"] != mf["y_test_sha256"]
+            or fm["heldout_sha256"] != mf.get("heldout_sha256")
+        ):
             raise AuditError(f"fold digests in folds.csv disagree with manifest for {fid}")
     return folds_by_id
 
@@ -1503,6 +1519,88 @@ def _verify_pkg_ok_metrics(
             raise AuditError(f"recomputed {col} mismatch on {row['cell']}: {row[col]!r} != {_fmt_float(val)!r}")
 
 
+def _audit_ridge_loocv_pred(
+    f_train: np.ndarray, y_train: np.ndarray, f_test: np.ndarray
+) -> np.ndarray:
+    x_tr = np.asarray(f_train, dtype=np.float64)
+    x_te = np.asarray(f_test, dtype=np.float64)
+    y_raw = np.asarray(y_train, dtype=np.float64)
+    mu = float(y_raw.mean())
+    y_tr = y_raw - mu
+    n = x_tr.shape[0]
+    x_mean = x_tr.mean(axis=0)
+    x_std = x_tr.std(axis=0, ddof=0)
+    nonzero = x_std > 0.0
+    z_tr = np.zeros_like(x_tr, dtype=np.float64)
+    z_tr[:, nonzero] = (x_tr[:, nonzero] - x_mean[nonzero]) / x_std[nonzero]
+    u, s, vt = np.linalg.svd(z_tr, full_matrices=False)
+    y_mean = float(y_tr.mean())
+    ut_y = u.T @ (y_tr - y_mean)
+    u_sq, s_sq, pos_s = u * u, s * s, s > 0.0
+    best_alpha, best_loo = _RIDGE_ALPHAS[0], math.inf
+    for alpha in _RIDGE_ALPHAS:
+        shrink = np.where(pos_s, s_sq / (s_sq + alpha), 0.0)
+        y_hat = y_mean + u @ (shrink * ut_y)
+        h_diag = (1.0 / n) + u_sq @ shrink
+        loo_err = (y_tr - y_hat) / (1.0 - h_diag)
+        loo_mse = float(np.mean(loo_err * loo_err))
+        if loo_mse < best_loo:
+            best_loo, best_alpha = loo_mse, alpha
+    slopes = np.where(nonzero, vt.T @ (np.where(pos_s, s / (s_sq + best_alpha), 0.0) * ut_y), 0.0)
+    raw_w = np.where(nonzero, slopes / np.where(nonzero, x_std, 1.0), 0.0)
+    raw_b = y_mean - float(np.dot(raw_w, x_mean))
+    return (mu + (x_te.astype(np.float32) @ raw_w.astype(np.float32) + np.float32(raw_b))).astype(np.float64)
+
+
+def _verify_pkg_closed_form_head(
+    row: Mapping[str, str],
+    npz: Mapping[str, np.ndarray],
+    arr_names: set[str],
+    fold_meta: Mapping[str, str],
+    ols_and_raw: tuple[np.ndarray, np.ndarray],
+) -> None:
+    anchor_map = {"head_only_frz": "frz", "head_only_rfz": "rfz"}
+    anchor = anchor_map.get(row["cell"])
+    if anchor is None:
+        raise AuditError(f"unexpected closed-form head cell {row['cell']!r}")
+    ols_arr, raw_arr = ols_and_raw
+    expected_digest = hashlib.sha256(
+        json.dumps(
+            [
+                "closed_form_head",
+                anchor,
+                row["generator"],
+                row["regime"],
+                int(row["seed"]),
+                int(row["sample_size"]),
+                int(ols_arr.size),
+                fold_meta["fold_sha256"],
+            ],
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    if row["key_digest"] != expected_digest:
+        raise AuditError(f"closed-form head digest mismatch on {row['cell']}: {row['key_digest']}")
+    if anchor == "frz":
+        if not np.allclose(raw_arr, ols_arr, atol=1e-5, rtol=1e-5):
+            raise AuditError(f"head_only_frz pred_raw disagrees with frozen OLS on {row['key_digest']}")
+        return
+    fpref = f"fold_head__{row['generator']}__{row['regime']}__seed{row['seed']}__b{row['sample_size']}"
+    req_names = (f"{fpref}__f_train", f"{fpref}__y_train", f"{fpref}__f_test")
+    if not all(k in arr_names for k in req_names):
+        raise AuditError(f"head_only_rfz missing fold_head inputs for {row['key_digest']}")
+    f_tr, y_tr, f_te = npz[req_names[0]], npz[req_names[1]], npz[req_names[2]]
+    mu = float(np.mean(y_tr, dtype=np.float64))
+    aug_tr = np.column_stack([np.asarray(f_tr, dtype=np.float64), np.ones(len(y_tr), dtype=np.float64)])
+    coef = np.linalg.lstsq(aug_tr, np.asarray(y_tr, dtype=np.float64) - mu, rcond=None)[0]
+    ols_check = mu + np.asarray(f_te, dtype=np.float64) @ coef[:-1] + coef[-1]
+    if not np.allclose(ols_check, ols_arr, atol=1e-4, rtol=1e-4):
+        raise AuditError(f"head_only_rfz fold_head inputs disagree with pred_ols_start on {row['key_digest']}")
+    rfz_pred = _audit_ridge_loocv_pred(f_tr, y_tr, f_te)
+    if not np.allclose(raw_arr, rfz_pred, atol=1e-4, rtol=1e-4):
+        raise AuditError(f"head_only_rfz pred_raw disagrees with recomputed LOOCV ridge on {row['key_digest']}")
+
+
 def _verify_pkg_one_row(
     row: Mapping[str, str],
     npz: Mapping[str, np.ndarray],
@@ -1512,8 +1610,12 @@ def _verify_pkg_one_row(
     status = row["status"]
     if status not in _VALID_STATUSES:
         raise AuditError(f"invalid status {status!r} in package rows.csv")
-    if row["fold_sha256"] != fold_meta["fold_sha256"] or row["y_test_sha256"] != fold_meta["y_test_sha256"]:
-        raise AuditError(f"fold/y_test digest mismatch on {row['cell']}")
+    if (
+        row["fold_sha256"] != fold_meta["fold_sha256"]
+        or row["y_test_sha256"] != fold_meta["y_test_sha256"]
+        or row.get("heldout_sha256") != fold_meta["heldout_sha256"]
+    ):
+        raise AuditError(f"fold/y_test/heldout digest mismatch on {row['cell']}")
     want = _OK_ARRAYS if status == "ok" else _FAILED_ARRAYS
     for name in want:
         if _pkg_array_key(row, name) not in arr_names:
@@ -1531,9 +1633,11 @@ def _verify_pkg_one_row(
             raise AuditError(f"failed row must leave metric columns empty: {row['cell']}")
         return ols_arr, ora_arr
 
-    _verify_pkg_ok_metrics(
-        row, (y_arr, ols_arr, ora_arr, npz[_pkg_array_key(row, "pred_raw")], npz[_pkg_array_key(row, "pred_calibrated")])
-    )
+    raw_arr = npz[_pkg_array_key(row, "pred_raw")]
+    cal_arr = npz[_pkg_array_key(row, "pred_calibrated")]
+    _verify_pkg_ok_metrics(row, (y_arr, ols_arr, ora_arr, raw_arr, cal_arr))
+    if row["owner_tier"] == "closed_form":
+        _verify_pkg_closed_form_head(row, npz, arr_names, fold_meta, (ols_arr, raw_arr))
     return ols_arr, ora_arr
 
 
@@ -1768,114 +1872,266 @@ def _audit_verify_pkg_dependencies(
         b = role_map.get(r["role"])
         if b is not None:
             row_digests_by_bucket[b].add(r["key_digest"])
-    for bname, expected_set in row_digests_by_bucket.items():
-        recorded_set = {
-            str(rec["key_digest"])
-            for rec in cast(Sequence[Mapping[str, object]], deps.get(bname, ()))
+    expected_inners: set[str] = set()
+    for bname, row_set in row_digests_by_bucket.items():
+        recs = cast(Sequence[Mapping[str, object]], deps.get(bname, ()))
+        recorded_set = {str(rec["key_digest"]) for rec in recs}
+        shrunk_bases = {
+            str(rec["base_key_digest"])
+            for rec in recs
+            if rec.get("s_level") in {"xs", "xr"} and rec.get("base_key_digest")
         }
-        if not expected_set.issubset(recorded_set):
+        expected_set = row_set | shrunk_bases
+        if recorded_set != expected_set:
             raise AuditError(
-                f"manifest dependencies[{bname!r}] missing rows.csv key_digests"
+                f"manifest dependencies[{bname!r}] digests disagree with rows.csv "
+                f"(missing={len(expected_set - recorded_set)}, extra={len(recorded_set - expected_set)})"
+            )
+        for rec in recs:
+            expected_inners.update(str(d) for d in cast(Sequence[str], rec.get("inner_key_digests", ())))
+    recorded_inners = {
+        str(rec["key_digest"])
+        for rec in cast(Sequence[Mapping[str, object]], deps.get("inner_keys", ()))
+    }
+    if recorded_inners != expected_inners:
+        raise AuditError(
+            f"manifest dependencies['inner_keys'] disagrees with shrunk dep records "
+            f"(missing={len(expected_inners - recorded_inners)}, extra={len(recorded_inners - expected_inners)})"
+        )
+
+
+def _load_verified_checkpoint(
+    work_root: Path, digest: str
+) -> tuple[dict[str, object], dict[str, object], dict[str, np.ndarray]]:
+    cdir = work_root / "checkpoints" / digest[:2] / digest
+    for fname in ("meta.json", "row.json", "arrays.npz"):
+        if not (cdir / fname).is_file():
+            raise AuditError(f"post-seal checkpoint corruption for key {digest}: missing {fname}")
+    meta = cast(dict[str, object], json.loads((cdir / "meta.json").read_text(encoding="utf-8")))
+    row_bytes = (cdir / "row.json").read_bytes()
+    arr_bytes = (cdir / "arrays.npz").read_bytes()
+    if hashlib.sha256(row_bytes).hexdigest() != meta.get("row_sha256"):
+        raise AuditError(f"post-seal checkpoint corruption for key {digest}: row_sha256 mismatch")
+    if hashlib.sha256(arr_bytes).hexdigest() != meta.get("arrays_sha256"):
+        raise AuditError(f"post-seal checkpoint corruption for key {digest}: arrays_sha256 mismatch")
+    row = cast(dict[str, object], json.loads(row_bytes.decode("utf-8")))
+    with np.load(cdir / "arrays.npz", allow_pickle=False) as npz:
+        arrays = {k: np.asarray(npz[k]) for k in npz.files}
+    return meta, row, arrays
+
+
+def _checkpoint_is_valid_on_disk(work_root: Path, digest: str) -> bool:
+    try:
+        _load_verified_checkpoint(work_root, digest)
+    except (AuditError, OSError, ValueError):
+        return False
+    return True
+
+
+def _recompute_shrunk_pred_raw(
+    work_root: Path,
+    base_digest: str,
+    inner_digests: Sequence[str],
+    s_level: str,
+) -> np.ndarray | None:
+    _, base_row, base_arr = _load_verified_checkpoint(work_root, base_digest)
+    if base_row.get("status") != "ok":
+        return None
+    inner_loaded = [_load_verified_checkpoint(work_root, d) for d in inner_digests]
+    if any(ir.get("status") != "ok" for _, ir, _ in inner_loaded):
+        return None
+    n_train = int(base_arr["g_train"].size)
+    oof_g = np.empty(n_train, dtype=np.float64)
+    oof_r = np.empty(n_train, dtype=np.float64)
+    oof_s = np.empty(n_train, dtype=np.float64)
+    for k, (_, ir, ia) in enumerate(inner_loaded):
+        val_mask = (np.arange(n_train) % _XFIT_FOLDS) == k
+        oof_g[val_mask] = np.asarray(ia["g_test"], dtype=np.float64)
+        oof_r[val_mask] = np.asarray(ia["y_test"], dtype=np.float64) - np.asarray(
+            ia["pred_head"], dtype=np.float64
+        )
+        oof_s[val_mask] = float(cast(float, ir["target_scale"]))
+    sg = oof_s * oof_g
+    denom = float(np.dot(sg, sg))
+    c_raw = 0.0 if denom == 0.0 else float(np.dot(oof_r, sg) / denom)
+    c_max = 1.0 if s_level == "xs" else 3.0
+    c_val = float(np.clip(c_raw, 0.0, c_max))
+    mean_f32 = np.float32(cast(float, base_row["target_mean"]))
+    scale_f32 = np.float32(cast(float, base_row["target_scale"]))
+    g_te = np.asarray(base_arr["g_test"], dtype=np.float32)
+    lin_te = np.asarray(base_arr["linear_terms"], dtype=np.float32)
+    g_test_s = np.zeros_like(g_te) if c_val == 0.0 else (np.float32(c_val) * g_te).astype(np.float32, copy=False)
+    return ((mean_f32 + scale_f32 * g_test_s) + lin_te).astype(np.float32, copy=False)
+
+
+def _verify_one_shrunk_dep(
+    work_root: Path,
+    rec: Mapping[str, object],
+    rows_by_digest: Mapping[str, Sequence[Mapping[str, str]]],
+    npz: Mapping[str, np.ndarray],
+) -> None:
+    digest = str(rec["key_digest"])
+    s_level = str(rec["s_level"])
+    base_d = str(rec.get("base_key_digest", ""))
+    inners = tuple(str(d) for d in cast(Sequence[str], rec.get("inner_key_digests", ())))
+    if not _is_hex64(base_d) or len(inners) != _XFIT_FOLDS:
+        raise AuditError(f"shrunk dep {digest} ({s_level}) missing base_key_digest or 5 inner_key_digests")
+    recomp = _recompute_shrunk_pred_raw(work_root, base_d, inners, s_level)
+    for r in rows_by_digest.get(digest, ()):
+        if r["status"] != "ok":
+            if recomp is not None:
+                raise AuditError(f"shrunk row {digest} marked failed but base+inners are ok")
+            continue
+        if recomp is None:
+            raise AuditError(f"shrunk row {digest} marked ok but base or inner checkpoint failed")
+        pub_pred = np.asarray(npz[_pkg_array_key(r, "pred_raw")], dtype=np.float64)
+        if not np.allclose(pub_pred, recomp.astype(np.float64), atol=1e-5, rtol=1e-5):
+            raise AuditError(
+                f"shrunk ({s_level}) pred_raw for key {digest} disagrees with reconstruction from base+5 inners"
             )
 
 
-def _audit_bitwise_equal(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    af = np.ascontiguousarray(a, dtype=np.float64)
-    bf = np.ascontiguousarray(b, dtype=np.float64)
-    return af.view(np.uint64) == bf.view(np.uint64)
+def _verify_one_work_checkpoint_row(
+    wpath: Path,
+    r: Mapping[str, str],
+    tier: str,
+    npz: Mapping[str, np.ndarray],
+) -> None:
+    d = r["key_digest"]
+    cdir = wpath / "checkpoints" / d[:2] / d
+    if not cdir.exists():
+        if r["owner_tier"] == tier:
+            raise AuditError(f"post-seal checkpoint corruption for key {d}: checkpoint directory missing")
+        return
+    meta, _, ckpt_arr = _load_verified_checkpoint(wpath, d)
+    if meta.get("fold_sha256") != r["fold_sha256"]:
+        raise AuditError(f"post-seal checkpoint corruption for key {d}: fold_sha256 mismatch")
+    if r["status"] == "ok":
+        pub_pred = np.asarray(npz[_pkg_array_key(r, "pred_raw")])
+        ckpt_pred = ckpt_arr.get("pred_raw")
+        if ckpt_pred is None or not np.array_equal(pub_pred, ckpt_pred):
+            raise AuditError(
+                f"post-seal checkpoint corruption for key {d}: checkpoint pred_raw disagrees with sealed bundle"
+            )
 
 
-def _audit_pair_readings_one(
-    y: np.ndarray,
-    cell: np.ndarray,
-    ctrl: np.ndarray,
-    twin: np.ndarray | None,
-) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
-    tied = _audit_bitwise_equal(cell, ctrl)
-    n_tot = int(y.size)
-    n_tied = int(np.sum(tied))
-    n_diff = n_tot - n_tied
-    mse_c, mse_k = _mse(cell, y), _mse(ctrl, y)
-    delta_all = mse_c - mse_k
-    if n_diff == 0:
-        tie_rec: dict[str, object] = {
-            "n_total": n_tot, "n_tied": n_tied, "n_diff": 0,
-            "mse_cell_all": mse_c, "mse_comparator_all": mse_k, "delta_all": delta_all,
-            "delta_diff": None, "status": "not_evaluable_all_tied",
-        }
-    else:
-        dm = ~tied
-        tie_rec = {
-            "n_total": n_tot, "n_tied": n_tied, "n_diff": n_diff,
-            "mse_cell_all": mse_c, "mse_comparator_all": mse_k, "delta_all": delta_all,
-            "delta_diff": _mse(cell[dm], y[dm]) - _mse(ctrl[dm], y[dm]), "status": "ok",
-        }
-    mse_comb = _mse(0.5 * (cell + ctrl), y)
-    comb_rec: dict[str, object] = {
-        "mse_cell": mse_c, "mse_control": mse_k, "mse_comb": mse_comb,
-        "delta_vs_control": mse_comb - mse_k, "delta_vs_cell": mse_comb - mse_c,
-        "status": "ok", "arm5_status": "not_run",
-        "mse_comb_arm5": None, "delta_vs_arm5": None, "edges_get_credit": None,
-    }
-    if twin is not None:
-        mse_arm5 = _mse(0.5 * (twin + ctrl), y)
-        comb_rec.update({
-            "arm5_status": "ok",
-            "mse_comb_arm5": mse_arm5,
-            "delta_vs_arm5": mse_comb - mse_arm5,
-            "edges_get_credit": mse_comb < mse_arm5,
-        })
-    dx = cell - ctrl
-    denom = float(np.dot(dx, dx))
-    if denom == 0.0:
-        enc_rec: dict[str, object] = {"lambda_hat": None, "status": "not_evaluable_all_tied"}
-    else:
-        enc_rec = {"lambda_hat": float(np.dot(y - ctrl, dx) / denom), "status": "ok"}
-    return tie_rec, comb_rec, enc_rec
+def _verify_pkg_shrunk_and_checkpoints(
+    bundle_dir: Path,
+    manifest: Mapping[str, object],
+    rows: Sequence[Mapping[str, str]],
+    work_root: Path | None,
+) -> None:
+    deps = cast(Mapping[str, object], manifest.get("dependencies", {}))
+    shrunk_deps = [
+        rec
+        for bname in ("own_keys", "twin_keys")
+        for rec in cast(Sequence[Mapping[str, object]], deps.get(bname, ()))
+        if rec.get("s_level") in {"xs", "xr"}
+    ]
+    pending = cast(Mapping[str, Sequence[str]], manifest.get("pending_shrunk_cells", {}))
+    if (shrunk_deps or pending) and work_root is None:
+        raise AuditError("auditing a package bundle with shrunk (xs/xr) or pending cells requires work_root")
+    if work_root is None:
+        return
+    wpath = Path(work_root)
+    for cell_lbl, digests in pending.items():
+        for d in digests:
+            if _checkpoint_is_valid_on_disk(wpath, str(d)):
+                raise AuditError(
+                    f"pending_shrunk_cells lists existing valid checkpoint {d} for {cell_lbl}"
+                )
+    rows_by_digest: dict[str, list[Mapping[str, str]]] = {}
+    for r in rows:
+        rows_by_digest.setdefault(r["key_digest"], []).append(r)
+    shrunk_digests = {str(rec["key_digest"]) for rec in shrunk_deps}
+    tier = str(manifest["tier"])
+    checked_ckpts: set[str] = set()
+    with np.load(bundle_dir / "arrays.npz", allow_pickle=False) as npz:
+        for rec in shrunk_deps:
+            _verify_one_shrunk_dep(wpath, rec, rows_by_digest, npz)
+        for r in rows:
+            d = r["key_digest"]
+            if r["owner_tier"] == "closed_form" or d in shrunk_digests or d in checked_ckpts:
+                continue
+            checked_ckpts.add(d)
+            _verify_one_work_checkpoint_row(wpath, r, tier, npz)
 
 
-def _audit_agg_pair_draws(
-    ties: Sequence[Mapping[str, object]],
-    combs: Sequence[Mapping[str, object]],
-    encs: Sequence[Mapping[str, object]],
+def _import_lg_readings() -> object:
+    this_dir = str(Path(__file__).resolve().parent)
+    if this_dir not in sys.path:
+        sys.path.insert(0, this_dir)
+    import lg_readings as lgread
+
+    return lgread
+
+
+def _audit_pair_readings_for_cell_fold(
+    cspec: Mapping[str, object],
+    c_rows: Sequence[Mapping[str, str]],
+    k_row: Mapping[str, str],
+    t_row: Mapping[str, str] | None,
+    npz: Mapping[str, np.ndarray],
 ) -> dict[str, object]:
-    if len(ties) == 1:
-        return {"tie": dict(ties[0]), "comb50": dict(combs[0]), "enc": dict(encs[0])}
-    eval_ties = [float(cast(float, t["delta_diff"])) for t in ties if t["status"] == "ok" and t["delta_diff"] is not None]
-    agg_tie: dict[str, object] = {
-        "n_draws": len(ties),
-        "n_evaluable_draws": len(eval_ties),
-        "n_tied_total": sum(int(cast(int, t["n_tied"])) for t in ties),
-        "delta_all": _exact_mean([float(cast(float, t["delta_all"])) for t in ties]),
-        "delta_diff": _exact_mean(eval_ties) if eval_ties else None,
-        "status": "ok" if eval_ties else "not_evaluable_all_tied",
+    import lg_readings as lgread
+
+    if not c_rows or k_row["status"] != "ok" or any(r["status"] != "ok" for r in c_rows):
+        return {"status": _V_FAILED_FIT}
+    levels = cast(Mapping[str, str], cspec["levels"])
+    bsize = int(cast(int, cspec["sample_size"]))
+    y = np.asarray(npz[_pkg_array_key(k_row, "y_test")], dtype=np.float64)
+    pk = np.asarray(npz[_pkg_array_key(k_row, "pred_raw")], dtype=np.float64)
+    arm5: lgread.Arm5TwinInput | None = None
+    if t_row is not None and t_row["status"] == "ok":
+        pt = np.asarray(npz[_pkg_array_key(t_row, "pred_raw")], dtype=np.float64)
+        arm5 = lgread.Arm5TwinInput(
+            canonical=t_row["canonical_str"],
+            pred=pt,
+            sample_size=int(t_row["sample_size"]),
+            fold_sha256=t_row["fold_sha256"],
+            heldout_sha256=t_row["heldout_sha256"],
+            pred_sha256=lgread.array_sha256(pt),
+        )
+    ties: list[lgread.TieReading] = []
+    combs: list[lgread.Comb50Reading] = []
+    encs: list[lgread.EncReading] = []
+    twin_encs: list[lgread.EncReading] = []
+    try:
+        for r in c_rows:
+            pc = np.asarray(npz[_pkg_array_key(r, "pred_raw")], dtype=np.float64)
+            cand = lgread.CandidateForecastInput(
+                levels=levels,
+                y_test=y,
+                pred_cell=pc,
+                pred_control=pk,
+                sample_size=bsize,
+                fold_sha256=r["fold_sha256"],
+                heldout_sha256=r["heldout_sha256"],
+            )
+            ties.append(lgread.compute_tie_reading(y, pc, pk))
+            combs.append(lgread.compute_comb50_for_cell(cand, arm5_twin=arm5))
+            encs.append(lgread.compute_enc_reading(y, pc, pk))
+            if arm5 is not None:
+                twin_encs.append(lgread.compute_twin_enc_for_cell(cand, arm5))
+    except ValueError as exc:
+        raise AuditError(f"Arm 5 twin authentication failed: {exc}") from exc
+    if len(c_rows) == 1:
+        out: dict[str, object] = {
+            "tie": asdict(ties[0]),
+            "comb50": asdict(combs[0]),
+            "enc": asdict(encs[0]),
+        }
+        if twin_encs:
+            out["twin_enc"] = asdict(twin_encs[0])
+        return out
+    out = {
+        "tie": asdict(lgread.aggregate_tie_draws(ties)),
+        "comb50": asdict(lgread.aggregate_comb50_draws(combs)),
+        "enc": asdict(lgread.aggregate_enc_draws(encs)),
     }
-    arm5_ok = [c for c in combs if c["arm5_status"] == "ok" and c["mse_comb_arm5"] is not None]
-    mse_comb_m = _exact_mean([float(cast(float, c["mse_comb"])) for c in combs])
-    mse_arm5_m = (
-        _exact_mean([float(cast(float, c["mse_comb_arm5"])) for c in arm5_ok])
-        if len(arm5_ok) == len(combs)
-        else None
-    )
-    first_non_ok = next((str(c["arm5_status"]) for c in combs if c["arm5_status"] != "ok"), "not_run")
-    agg_comb: dict[str, object] = {
-        "n_draws": len(combs),
-        "mse_comb": mse_comb_m,
-        "delta_vs_control": _exact_mean([float(cast(float, c["delta_vs_control"])) for c in combs]),
-        "delta_vs_cell": _exact_mean([float(cast(float, c["delta_vs_cell"])) for c in combs]),
-        "arm5_status": "ok" if mse_arm5_m is not None else first_non_ok,
-        "mse_comb_arm5": mse_arm5_m,
-        "delta_vs_arm5": None if mse_arm5_m is None else mse_comb_m - mse_arm5_m,
-        "edges_get_credit": None if mse_arm5_m is None else mse_comb_m < mse_arm5_m,
-    }
-    eval_encs = [float(cast(float, e["lambda_hat"])) for e in encs if e["status"] == "ok" and e["lambda_hat"] is not None]
-    agg_enc: dict[str, object] = {
-        "n_draws": len(encs),
-        "n_evaluable_draws": len(eval_encs),
-        "lambda_hat": _exact_mean(eval_encs) if eval_encs else None,
-        "status": "ok" if eval_encs else "not_evaluable_all_tied",
-    }
-    return {"tie": agg_tie, "comb50": agg_comb, "enc": agg_enc}
+    if twin_encs:
+        out["twin_enc"] = asdict(lgread.aggregate_enc_draws(twin_encs))
+    return out
 
 
 def _assert_reading_dict_close(
@@ -1899,63 +2155,316 @@ def _assert_reading_dict_close(
             raise AuditError(f"readings_summary numeric mismatch at {label}.{k}: {act_v!r} != {exp_v!r}")
 
 
+def _verify_one_cell_pair_readings(
+    cspec: Mapping[str, object],
+    pub_seeds: tuple[int, ...],
+    by_key: Mapping[tuple[str, str, str, str, int, int], Sequence[Mapping[str, str]]],
+    saved_pr: Mapping[str, Mapping[str, Mapping[str, Mapping[str, object]]]],
+    npz: Mapping[str, np.ndarray],
+) -> None:
+    cstr = str(cspec["canonical_str"])
+    bsize = int(cast(int, cspec["sample_size"]))
+    prim_map = cast(Mapping[str, str], cspec["primary_control_by_gen"])
+    twin_cstr = cast(str | None, cspec["twin_canonical_str"])
+    for gen in cast(Sequence[str], cspec["applicable_generators"]):
+        ctrl_cstr = prim_map[gen]
+        for reg in _REGIMES:
+            for s in pub_seeds:
+                c_rows = by_key.get(("cell", cstr, gen, reg, s, bsize), ())
+                k_rows = by_key.get(("primary_control", ctrl_cstr, gen, reg, s, bsize), ())
+                if not k_rows:
+                    raise AuditError(
+                        f"missing primary_control row {ctrl_cstr} for pair_readings at {(cstr, gen, reg, s, bsize)}"
+                    )
+                t_rows = (
+                    by_key.get(("twin", twin_cstr, gen, reg, s, bsize), ())
+                    if twin_cstr is not None
+                    else ()
+                )
+                expected_rec = _audit_pair_readings_for_cell_fold(
+                    cspec, c_rows, k_rows[0], t_rows[0] if t_rows else None, npz
+                )
+                try:
+                    saved_rec = cast(Mapping[str, object], saved_pr[cstr][gen][reg][str(s)])
+                except KeyError as exc:
+                    raise AuditError(f"missing pair_readings entry at {cstr}.{gen}.{reg}.{s}") from exc
+                _assert_reading_dict_close(saved_rec, expected_rec, f"{cstr}.{gen}.{reg}.{s}")
+
+
 def _verify_pkg_pair_readings(
     bundle_dir: Path,
     manifest: Mapping[str, object],
     rows: Sequence[Mapping[str, str]],
 ) -> None:
-    summary = cast(Mapping[str, object] | None, manifest.get("readings_summary"))
-    if not isinstance(summary, Mapping) or "pair_readings" not in summary:
+    has_readings = "readings_summary" in manifest or (bundle_dir / "readings.json").is_file()
+    if not has_readings:
         return
+    summary = manifest.get("readings_summary")
+    if not isinstance(summary, Mapping) or not isinstance(summary.get("pair_readings"), Mapping):
+        raise AuditError("readings_summary present but missing required pair_readings mapping")
+    _import_lg_readings()
     saved_pr = cast(Mapping[str, Mapping[str, Mapping[str, Mapping[str, object]]]], summary["pair_readings"])
+    expected_cells = {str(c["canonical_str"]) for c in cast(Sequence[Mapping[str, object]], manifest["cells"])}
+    if set(saved_pr) != expected_cells:
+        raise AuditError(
+            f"pair_readings cell set disagrees with manifest cells: {sorted(saved_pr)} != {sorted(expected_cells)}"
+        )
     by_key: dict[tuple[str, str, str, str, int, int], list[Mapping[str, str]]] = {}
     for r in rows:
         k = (r["role"], r["cell"], r["generator"], r["regime"], int(r["seed"]), int(r["sample_size"]))
         by_key.setdefault(k, []).append(r)
     pub_seeds = tuple(int(s) for s in cast(Sequence[int], manifest["published_seeds"]))
-
     with np.load(bundle_dir / "arrays.npz", allow_pickle=False) as npz:
         for cspec in cast(Sequence[Mapping[str, object]], manifest["cells"]):
+            _verify_one_cell_pair_readings(cspec, pub_seeds, by_key, saved_pr, npz)
+
+
+def _merge_pkgj_sealed_pkgh_rows(
+    bundle_dir: Path,
+    manifest: Mapping[str, object],
+    rows: Sequence[Mapping[str, str]],
+    prior_bundle_dirs: Mapping[str, Path] | None,
+) -> tuple[list[Mapping[str, str]], dict[str, np.ndarray]]:
+    tier = str(manifest["tier"])
+    pub_seeds = {int(s) for s in cast(Sequence[int], manifest["published_seeds"])}
+    combined_rows: list[Mapping[str, str]] = list(rows)
+    with np.load(bundle_dir / "arrays.npz", allow_pickle=False) as npz:
+        combined_arrays: dict[str, np.ndarray] = {k: np.asarray(npz[k]) for k in npz.files}
+    if tier == "PkgJ" and prior_bundle_dirs and "PkgH" in prior_bundle_dirs:
+        h_dir = Path(prior_bundle_dirs["PkgH"])
+        h_man = cast(Mapping[str, object], json.loads((h_dir / "manifest.json").read_text(encoding="utf-8")))
+        h_pub_seeds = {int(s) for s in cast(Sequence[int], h_man.get("published_seeds", ()))}
+        combined_rows = [
+            r
+            for r in combined_rows
+            if not (r["owner_tier"] in {"PkgH", "PkgH-B"} and int(r["seed"]) not in h_pub_seeds)
+        ]
+        with (h_dir / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+            combined_rows.extend(r for r in csv.DictReader(fh) if int(r["seed"]) in (pub_seeds & h_pub_seeds))
+        with np.load(h_dir / "arrays.npz", allow_pickle=False) as h_npz:
+            for k in h_npz.files:
+                combined_arrays.setdefault(k, np.asarray(h_npz[k]))
+    return combined_rows, combined_arrays
+
+
+def _build_audit_effect_inputs(
+    bundle_dir: Path,
+    manifest: Mapping[str, object],
+    rows: Sequence[Mapping[str, str]],
+    prior_bundle_dirs: Mapping[str, Path] | None,
+) -> tuple[list[object], set[tuple[str, int]], object]:
+    _import_lg_readings()
+    import lg_readings as lgread
+
+    combined_rows, combined_arrays = _merge_pkgj_sealed_pkgh_rows(
+        bundle_dir, manifest, rows, prior_bundle_dirs
+    )
+    grouped: dict[tuple[str, str, str, int, int], list[Mapping[str, str]]] = {}
+    y_by_fold: dict[tuple[str, str, int, int], np.ndarray] = {}
+    seen: set[tuple[str, str, str, int, int, int, str]] = set()
+    for r in combined_rows:
+        if r["role"] not in {"cell", "primary_control", "matched_v1", "p11", "twin"}:
+            continue
+        bsize, seed, draw = int(r["sample_size"]), int(r["seed"]), int(r["draw"])
+        base_cstr = r["canonical_str"].split("@", 1)[0]
+        rk = (base_cstr, r["generator"], r["regime"], seed, bsize, draw, r["key_digest"])
+        if rk in seen:
+            continue
+        seen.add(rk)
+        grouped.setdefault((base_cstr, r["generator"], r["regime"], seed, bsize), []).append(r)
+        fk = (r["generator"], r["regime"], seed, bsize)
+        if fk not in y_by_fold:
+            y_by_fold[fk] = np.asarray(combined_arrays[_pkg_array_key(r, "y_test")], dtype=np.float64)
+
+    outcomes: list[object] = []
+    present: set[tuple[str, int]] = set()
+    pred_map: dict[tuple[str, str, str, int, int], np.ndarray] = {}
+    pred_by_draw: dict[tuple[str, str, str, int, int, int], np.ndarray] = {}
+    for (cstr, gen, reg, seed, bsize), drows in sorted(grouped.items()):
+        present.add((cstr, bsize))
+        n_obs = len(drows)
+        ok_preds: list[np.ndarray] = []
+        for r in sorted(drows, key=lambda item: int(item["draw"])):
+            draw = int(r["draw"])
+            is_ok = r["status"] == "ok"
+            if is_ok:
+                arr = np.asarray(combined_arrays[_pkg_array_key(r, "pred_raw")], dtype=np.float64)
+                pred_by_draw[(cstr, gen, reg, seed, bsize, draw)] = arr
+                ok_preds.append(arr)
+            outcomes.append(
+                lgread.SeedOutcome(
+                    cell=cstr,
+                    generator=gen,
+                    regime=reg,
+                    seed=seed,
+                    fold_sha256=r["fold_sha256"],
+                    status="ok" if is_ok else _V_FAILED_FIT,
+                    mse=float(r["mse_raw"]) if is_ok else None,
+                    ratio=float(r["ratio"]) if is_ok else None,
+                    share=float(r["share"]) if (is_ok and r["share"] != "") else None,
+                    heldout_sha256=r["heldout_sha256"],
+                    sample_size=bsize,
+                    draw=draw,
+                    n_draws_observed=n_obs,
+                )
+            )
+        if len(ok_preds) == n_obs:
+            pred_map[(cstr, gen, reg, seed, bsize)] = (
+                ok_preds[0] if n_obs == 1 else np.mean(ok_preds, axis=0)
+            )
+    return outcomes, present, lgread.EffectForecasts(y_by_fold, pred_map, pred_by_draw)
+
+
+def _reconstruct_published_effect_result(
+    spec: object, rec: Mapping[str, object]
+) -> object:
+    import lg_readings as lgread
+
+    summary = lgread.PairedSummary(
+        k=int(cast(int, rec["n_seeds"])),
+        mean=None if rec.get("mean") is None else float(cast(float, rec["mean"])),
+        sd=None if rec.get("sd") is None else float(cast(float, rec["sd"])),
+        se=None if rec.get("se") is None else float(cast(float, rec["se"])),
+        ci_low=None if rec.get("ci_low") is None else float(cast(float, rec["ci_low"])),
+        ci_high=None if rec.get("ci_high") is None else float(cast(float, rec["ci_high"])),
+        n_positive=int(cast(int, rec.get("n_positive", 0))),
+        status=str(rec["status"]),
+    )
+    raw_ties = cast(Sequence[Mapping[str, object]], rec.get("tie_readings", ()))
+    ties = tuple(
+        lgread.TieReading(
+            n_total=int(cast(int, tr["n_total"])),
+            n_tied=int(cast(int, tr["n_tied"])),
+            n_diff=int(cast(int, tr["n_diff"])),
+            mse_cell_all=float(cast(float, tr["mse_cell_all"])),
+            mse_comparator_all=float(cast(float, tr["mse_comparator_all"])),
+            delta_all=float(cast(float, tr["delta_all"])),
+            delta_diff=None if tr.get("delta_diff") is None else float(cast(float, tr["delta_diff"])),
+            status=str(tr["status"]),
+        )
+        for tr in raw_ties
+    )
+    return lgread.EffectResult(
+        spec=cast(lgread.EffectSpec, spec),
+        summary=summary,
+        n_failed_seeds=int(cast(int, rec.get("n_failed_seeds", 0))),
+        seeds_observed=tuple(int(s) for s in cast(Sequence[int], rec.get("seeds_observed", ()))),
+        tie_status=str(rec["tie_status"]),
+        pairing_label=str(rec["pairing"]),
+        tie_readings=ties,
+    )
+
+
+def _verify_pkg_effects(
+    bundle_dir: Path,
+    manifest: Mapping[str, object],
+    rows: Sequence[Mapping[str, str]],
+    prior_bundle_dirs: Mapping[str, Path] | None,
+) -> None:
+    _import_lg_readings()
+    import lg_readings as lgread
+
+    eff_path = bundle_dir / "effects.json"
+    if not eff_path.is_file():
+        raise AuditError(f"missing effects.json in {bundle_dir}")
+    frozen_effects = lgread.build_a4_effect_list()
+    expected_eff_sha = lgread.effects_sha256(frozen_effects)
+    if (
+        manifest.get("effects_sha256") != expected_eff_sha
+        or hashlib.sha256(eff_path.read_bytes()).hexdigest() != expected_eff_sha
+    ):
+        raise AuditError("effects.json or manifest effects_sha256 disagrees with frozen A4 effects")
+    eff_summary = manifest.get("effects_summary")
+    if not isinstance(eff_summary, Mapping):
+        raise AuditError("package manifest missing effects_summary")
+    tier = str(manifest["tier"])
+    if eff_summary.get("package") != tier:
+        raise AuditError(f"effects_summary package {eff_summary.get('package')!r} != {tier!r}")
+    outcomes, present, forecasts = _build_audit_effect_inputs(bundle_dir, manifest, rows, prior_bundle_dirs)
+    pub_seeds = tuple(int(s) for s in cast(Sequence[int], manifest["published_seeds"]))
+    pkg_effects = [e for e in frozen_effects if e.package == tier]
+    expected_ids = (
+        {
+            e.effect_id
+            for e in pkg_effects
+            if (e.cell_a_canonical, e.cell_a_sample_size) in present
+            and (e.cell_b_canonical, e.cell_b_sample_size) in present
+        }
+        if len(pub_seeds) >= lgread.MIN_INTERVAL_SEEDS
+        else set()
+    )
+    evaluated = cast(Mapping[str, Mapping[str, object]], eff_summary.get("evaluated", {}))
+    if set(evaluated) != expected_ids:
+        raise AuditError(
+            f"effects_summary evaluated IDs disagree with applicable {tier} effects "
+            f"(missing={len(expected_ids - set(evaluated))}, extra={len(set(evaluated) - expected_ids)})"
+        )
+    by_id = {e.effect_id: e for e in pkg_effects}
+    for eid, rec in evaluated.items():
+        try:
+            pub_res = _reconstruct_published_effect_result(by_id[eid], rec)
+            lgread.audit_effect_result(
+                cast(lgread.EffectResult, pub_res),
+                cast(Sequence[lgread.SeedOutcome], outcomes),
+                forecasts=cast(lgread.EffectForecasts, forecasts),
+                frozen_effects=frozen_effects,
+            )
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AuditError(f"effect audit failed for {eid!r}: {exc}") from exc
+
+
+def audit_package_coverage(pkgh_bundle_dir: Path, pkgj_bundle_dir: Path) -> None:
+    """Verify A4 rev 4 effective coverage across sealed PkgH & PkgJ bundles via ``verify_a4_coverage``."""
+    _import_lg_readings()
+    import lg_readings as lgread
+
+    package_cells: dict[tuple[str, int], Mapping[str, str]] = {}
+    cell_sample_rows: list[dict[str, object]] = []
+    eff_sample_rows: list[dict[str, object]] = []
+    for bdir in (Path(pkgh_bundle_dir), Path(pkgj_bundle_dir)):
+        man = cast(Mapping[str, object], json.loads((bdir / "manifest.json").read_text(encoding="utf-8")))
+        for cspec in cast(Sequence[Mapping[str, object]], man.get("cells", ())):
             cstr = str(cspec["canonical_str"])
             bsize = int(cast(int, cspec["sample_size"]))
-            prim_map = cast(Mapping[str, str], cspec["primary_control_by_gen"])
-            twin_cstr = cast(str | None, cspec["twin_canonical_str"])
-            for gen in cast(Sequence[str], cspec["applicable_generators"]):
-                ctrl_cstr = prim_map[gen]
-                for reg in _REGIMES:
-                    for s in pub_seeds:
-                        c_rows = by_key.get(("cell", cstr, gen, reg, s, bsize), ())
-                        k_rows = by_key.get(("primary_control", ctrl_cstr, gen, reg, s, bsize), ())
-                        if not k_rows:
-                            continue
-                        t_rows = (
-                            by_key.get(("twin", twin_cstr, gen, reg, s, bsize), ())
-                            if twin_cstr is not None
-                            else ()
-                        )
-                        k_row = k_rows[0]
-                        t_row = t_rows[0] if t_rows else None
-                        if not c_rows or k_row["status"] != "ok" or any(r["status"] != "ok" for r in c_rows):
-                            expected_rec: dict[str, object] = {"status": _V_FAILED_FIT}
-                        else:
-                            y = np.asarray(npz[_pkg_array_key(k_row, "y_test")], dtype=np.float64)
-                            pk = np.asarray(npz[_pkg_array_key(k_row, "pred_raw")], dtype=np.float64)
-                            pt = (
-                                np.asarray(npz[_pkg_array_key(t_row, "pred_raw")], dtype=np.float64)
-                                if (t_row is not None and t_row["status"] == "ok")
-                                else None
-                            )
-                            triples = [
-                                _audit_pair_readings_one(
-                                    y, np.asarray(npz[_pkg_array_key(r, "pred_raw")], dtype=np.float64), pk, pt
-                                )
-                                for r in c_rows
-                            ]
-                            expected_rec = _audit_agg_pair_draws(
-                                [t[0] for t in triples], [t[1] for t in triples], [t[2] for t in triples]
-                            )
-                        saved_rec = cast(Mapping[str, object], saved_pr[cstr][gen][reg][str(s)])
-                        _assert_reading_dict_close(saved_rec, expected_rec, f"{cstr}.{gen}.{reg}.{s}")
+            lv = cast(Mapping[str, str], cspec["levels"])
+            package_cells[(cstr, bsize)] = lv
+            cell_sample_rows.append(
+                {
+                    "canonical_str": cstr,
+                    "head_only_mse": True if cspec.get("head_only_cell") else None,
+                    "oracle_mse": True,
+                    "H24.xs": True if lv.get("S") == "xs" else None,
+                    "H24.xr": True if lv.get("S") == "xr" else None,
+                }
+            )
+        rs = cast(Mapping[str, object], man.get("readings_summary", {}))
+        if isinstance(rs.get("pair_readings"), Mapping) and rs["pair_readings"]:
+            cell_sample_rows.append({"tie": True, "comb50": True, "comb50.arm5": True, "enc": True})
+        if isinstance(rs.get("diag_attn_perm"), Mapping) and rs["diag_attn_perm"]:
+            cell_sample_rows.append({"diag_attn_perm": True})
+        cell_sample_rows.extend(
+            {opt_field: True}
+            for opt_field in ("cf.ridge", "H24.xr", "R1", "L.par", "L.rand", "L.all")
+            if rs.get(opt_field) is not None
+        )
+        eff_sum = cast(Mapping[str, object], man.get("effects_summary", {}))
+        eff_sample_rows.extend(
+            {"tie": rec.get("tie_status")}
+            for rec in cast(Mapping[str, Mapping[str, object]], eff_sum.get("evaluated", {})).values()
+        )
+
+    eff_path = Path(pkgj_bundle_dir) / "effects.json"
+    try:
+        effects = lgread.load_and_verify_effects_artifact(
+            eff_path, expected_sha256=lgread.effects_sha256(lgread.build_a4_effect_list())
+        )
+        lgread.verify_a4_coverage(
+            package_cells,
+            effects,
+            lgread.PublicationCoverageSample(cell_rows=cell_sample_rows, effect_rows=eff_sample_rows),
+        )
+    except (lgread.LeadListError, OSError, ValueError) as exc:
+        raise AuditError(f"A4 effective coverage audit failed: {exc}") from exc
 
 
 def audit_package_bundle(
@@ -1966,7 +2475,7 @@ def audit_package_bundle(
     work_root: Path | None = None,
     allow_incomplete: bool = False,
 ) -> AuditReport:
-    """Independently verify a published A4 exploratory package bundle (stdlib + numpy only)."""
+    """Independently verify a published A4 exploratory package bundle."""
     root = Path(bundle_dir)
     manifest = _check_pkg_manifest_and_files(root, allow_incomplete=allow_incomplete)
     _verify_pkg_external_citations(
@@ -1979,14 +2488,29 @@ def audit_package_bundle(
     _verify_pkg_twin_specs(cast(Sequence[Mapping[str, object]], manifest["cells"]))
     rows = _verify_pkg_rows_and_arrays(root, manifest, folds_by_id)
     _audit_verify_pkg_dependencies(manifest, rows)
+    _verify_pkg_shrunk_and_checkpoints(root, manifest, rows, work_root)
     _verify_pkg_pair_readings(root, manifest, rows)
+    _verify_pkg_effects(root, manifest, rows, prior_bundle_dirs)
     verdicts = _recompute_pkg_verdicts(manifest, rows)
     saved_verdicts = cast(dict[str, dict[str, object]], json.loads((root / "verdicts.json").read_text(encoding="utf-8")))
     if verdicts != saved_verdicts or verdicts != manifest.get("verdicts"):
         raise AuditError("recomputed exploratory package verdicts disagree with verdicts.json/manifest.json")
+    pub_status = str(manifest["publication_status"])
+    if (
+        manifest.get("tier") == "PkgJ"
+        and pub_status in {"COMPLETE", "DEV_COMPLETE"}
+        and prior_bundle_dirs
+        and "PkgH" in prior_bundle_dirs
+    ):
+        h_man = cast(
+            Mapping[str, object],
+            json.loads((Path(prior_bundle_dirs["PkgH"]) / "manifest.json").read_text(encoding="utf-8")),
+        )
+        if str(h_man.get("publication_status", "")) in {"COMPLETE", "DEV_COMPLETE"}:
+            audit_package_coverage(Path(prior_bundle_dirs["PkgH"]), root)
     return AuditReport(
         bundle_dir=root,
-        publication_status=str(manifest["publication_status"]),
+        publication_status=pub_status,
         n_rows=len(rows),
         n_folds=len(folds_by_id),
         verdicts=verdicts,
