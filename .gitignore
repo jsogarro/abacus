@@ -24,6 +24,10 @@
 !/scripts/diagnostics/d066_paired_launch.py
 !/scripts/diagnostics/d066_remedies.py
 !/scripts/diagnostics/d066_synthetic.py
+!/scripts/diagnostics/lg_audit.py
+!/scripts/diagnostics/lg_experiment.py
+!/scripts/diagnostics/lg_models.py
+!/scripts/diagnostics/lg_synthetic.py
 !/scripts/pre_push_check.py
 !/scripts/vast/
 !/scripts/vast/*.py
