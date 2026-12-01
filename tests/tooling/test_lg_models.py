@@ -817,6 +817,41 @@ class OptimizerGroupTests(unittest.TestCase):
         self.assertEqual(len(gamma_groups), 1)
         self.assertEqual(gamma_groups[0]["weight_decay"], 0.0)
 
+    def test_s_anchor_freezes_head_and_excludes_it_from_optimizer(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        cfg = syn.FitConfig(epochs=2)
+        s_anchor = lgm.CellSpec(
+            "S-anchor", "package", "linear6", "linear", "cross_abstain", "two", 16,
+            ("known1hop", "twohop", "falseedge", "screened"),
+            (("known1hop", "A00"), ("twohop", "G00"), ("falseedge", "A00"), ("screened", "G00")),
+            options=(("freeze_head", True),),
+            status="secondary", pc2_variant="frozen_head",
+        )
+        model, head, _ = lgm.build_cell(s_anchor, fold, 5, cfg)
+        head_params = list(head.parameters())
+        self.assertTrue(head_params)
+        self.assertTrue(all(not p.requires_grad for p in head_params))
+        self.assertTrue(all(p.requires_grad for p in model.parameters()))
+
+        opt = lgm.make_cell_optimizer(s_anchor, model, head, cfg)
+        opt_ids = {id(p) for g in opt.param_groups for p in g["params"]}
+        self.assertTrue(opt_ids.isdisjoint({id(p) for p in head_params}))
+        self.assertEqual(opt_ids, {id(p) for p in model.parameters()})
+
+        # Two optimizer steps leave the frozen head state dict byte-identical.
+        head_before = {k: v.detach().clone() for k, v in head.state_dict().items()}
+        edges = lgs.edges_for(fold, s_anchor.tiers)
+        ftr = torch.tensor(fold.f_train, dtype=torch.float32)
+        ytr = torch.tensor(fold.y_train, dtype=torch.float32)[:, None]
+
+        def step() -> torch.Tensor:
+            out = model(fold.x_train, edges.edge_index, edges.edge_type, head(ftr))
+            return ((out.pred - ytr) ** 2).mean()
+
+        training.fit_fixed_epochs([model, head], step, opt, epochs=2)
+        for k, before in head_before.items():
+            self.assertTrue(torch.equal(head.state_dict()[k], before), f"head.{k} moved despite freeze")
+
 
 if __name__ == "__main__":
     unittest.main()

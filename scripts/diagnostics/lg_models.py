@@ -602,7 +602,14 @@ OUT_WEIGHT_DECAY: float = 1.0  # A0W: 10x WEIGHT_DECAY, fixed before any fit
 
 VALID_REGISTRIES = frozenset({"architecture", "graph", "package"})
 VALID_STATUSES = frozenset({"control", "candidate", "reference", "secondary"})
-VALID_PC2_VARIANTS = frozenset({"standard", "gated_gamma", "dual_output", "gated_c0", "zero_correction"})
+VALID_PC2_VARIANTS = frozenset({
+    "standard",
+    "gated_gamma",
+    "dual_output",
+    "frozen_head",
+    "gated_c0",
+    "zero_correction",
+})
 
 PENDING_CONFIRMATION: tuple[str, ...] = (
     "A0W",
@@ -841,6 +848,10 @@ def build_cell(
     finally:
         torch.set_rng_state(saved_rng)
 
+    if dict(spec.options).get("freeze_head", False):
+        for param in head.parameters():
+            param.requires_grad_(False)
+
     model_cls: type[STGNN] = HopwiseSTGNN if spec.readout == "hopwise_mlp" else STGNN
     model = model_cls(
         cast(CausalTCN, encoder),
@@ -874,9 +885,10 @@ def cell_param_groups(
 ) -> list[dict[str, object]]:
     """Build AdamW parameter groups for ``spec``, applying cell-specific decay overrides."""
     opts = dict(spec.options)
+    freeze_head = bool(opts.get("freeze_head", False))
     groups = training.param_groups(
         model,
-        linear_heads=[head],
+        linear_heads=() if freeze_head else [head],
         lr=cfg.lr,
         weight_decay=cfg.weight_decay,
     )
