@@ -492,11 +492,78 @@ class SignPreservingTCNTests(unittest.TestCase):
             out = sp(perturbed)
             self.assertTrue(torch.equal(base[:, : t + 1], out[:, : t + 1]), f"future leaked into t <= {t}")
 
-    def test_invalid_rank_raises_and_deferred_symbols_absent(self) -> None:
+    def test_invalid_rank_raises(self) -> None:
         sp = lgm.SignPreservingTCN(in_features=6, horizon=6, hidden=16)
         with self.assertRaises(ValueError):
             sp(torch.randn(2, 31, 6))
-        self.assertFalse(hasattr(lgm, "DirectLagStack"), "DirectLagStack is deferred")
+
+
+class DirectLagStackTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_output_and_skip_widths_16_and_31(self) -> None:
+        torch.manual_seed(33)
+        stack = lgm.DirectLagStack(lags=31, hidden=16, dropout=0.0, abstain=True)
+        self.assertEqual(tuple(stack.layers[0].weight.shape), (3, 31, 16))
+        self.assertEqual(tuple(stack.layers[1].weight.shape), (3, 16, 16))
+
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+
+        # 3D [B, N, 31] direct value-lag input.
+        lags_3d = torch.randn(3, 4, 31)
+        out_3d = stack(lags_3d, edge_index, edge_type)
+        self.assertEqual(tuple(out_3d.h.shape), (3, 4, 16))
+        self.assertEqual(tuple(out_3d.skip.shape), (3, 4, 31))
+        self.assertTrue(torch.equal(out_3d.skip, lags_3d))
+        self.assertTrue(torch.isfinite(out_3d.h).all())
+
+        # 4D raw panel [B, T, N, 6] and ValueLagExtractor produce identical outputs.
+        x = torch.randn(2, 31, 4, 6)
+        extractor = lgm.ValueLagExtractor(horizon=6)
+        self.assertEqual(_param_count(extractor), 0)
+        lags_4d = extractor(x)
+        self.assertEqual(tuple(lags_4d.shape), (2, 31, 4, 31))
+        # At origin step t=30, lag vector equals the 31 value lags of each node.
+        self.assertTrue(torch.equal(lags_4d[:, -1], x[:, :, :, 0].permute(0, 2, 1)))
+
+        out_panel = stack(x, edge_index, edge_type)
+        out_lags = stack(lags_4d, edge_index, edge_type)
+        self.assertEqual(tuple(out_panel.h.shape), (2, 31, 4, 16))
+        self.assertEqual(tuple(out_panel.skip.shape), (2, 31, 4, 31))
+        self.assertTrue(torch.equal(out_panel.h, out_lags.h))
+        self.assertTrue(torch.equal(out_panel.skip, out_lags.skip))
+
+    def test_causality_guard_3_and_value_channel_only(self) -> None:
+        torch.manual_seed(34)
+        stack = lgm.DirectLagStack(lags=31, hidden=16, dropout=0.0, abstain=True)
+        x = torch.randn(2, 31, 4, 6)
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+        base = stack(x, edge_index, edge_type)
+
+        for t in (0, 7, 15, 29):
+            perturbed = x.clone()
+            perturbed[:, t + 1 :, :, :] = torch.randn_like(perturbed[:, t + 1 :, :, :]) * 50.0
+            out = stack(perturbed, edge_index, edge_type)
+            self.assertTrue(torch.equal(base.skip[:, : t + 1], out.skip[:, : t + 1]), f"skip leaked at t <= {t}")
+            self.assertTrue(torch.equal(base.h[:, : t + 1], out.h[:, : t + 1]), f"h leaked at t <= {t}")
+
+        x_alt_ch = x.clone()
+        x_alt_ch[..., 1:] = torch.randn_like(x_alt_ch[..., 1:]) * 100.0
+        out_alt = stack(x_alt_ch, edge_index, edge_type)
+        self.assertTrue(torch.equal(base.skip, out_alt.skip))
+        self.assertTrue(torch.equal(base.h, out_alt.h))
+
+    def test_invalid_inputs_raise(self) -> None:
+        stack = lgm.DirectLagStack(lags=31, hidden=16)
+        edge_index = torch.tensor([[1], [0]], dtype=torch.int64)
+        edge_type = torch.tensor([0], dtype=torch.int64)
+        with self.assertRaises(ValueError):
+            stack(torch.randn(2, 4, 16), edge_index, edge_type)
+        with self.assertRaises(ValueError):
+            stack(torch.randn(4, 31), edge_index, edge_type)
 
 
 def _module_sha(module: torch.nn.Module, keys: tuple[str, ...] | None = None) -> str:

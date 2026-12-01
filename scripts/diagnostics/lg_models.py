@@ -8,7 +8,7 @@ import json
 from pathlib import Path
 import sys
 from types import MappingProxyType
-from typing import cast
+from typing import NamedTuple, cast
 
 import torch
 from torch import Tensor, nn
@@ -56,6 +56,8 @@ __all__ = (
     "CellSpec",
     "CrossRelationAttention",
     "CrossRelationStack",
+    "DirectLagOutput",
+    "DirectLagStack",
     "EdgeAttrSTGNN",
     "GatedLinearReadout",
     "HopwiseMLPDecoder",
@@ -63,9 +65,11 @@ __all__ = (
     "LinearReadout",
     "ResidualMLPReadout",
     "SignPreservingTCN",
+    "ValueLagExtractor",
     "build_cell",
     "build_edge_attr",
     "cell_spec",
+    "extract_value_lags",
     "registry_sha256",
 )
 
@@ -419,6 +423,100 @@ class CrossRelationStack(RGATStack):
                 h = functional.elu(h)
             embeddings.append(h)
         return RGATOutput(h, tuple(attention), tuple(embeddings))
+
+
+def extract_value_lags(x: Tensor, lags: int) -> Tensor:
+    """Extract causal left-padded channel-0 value lags: ``[B, T, N, F]`` to ``[B, T, N, lags]``."""
+    if x.dim() != 4 or x.shape[-1] < 1:
+        raise ValueError("expected input of shape [batch, time, nodes, features >= 1]")
+    values = x[..., VALUE].permute(0, 2, 1)  # [B, N, T]
+    padded = functional.pad(values, (lags - 1, 0))
+    return padded.unfold(-1, lags, 1).permute(0, 2, 1, 3)
+
+
+class ValueLagExtractor(nn.Module):
+    """Parameter-free causal extractor turning ``[B, T, N, F]`` into ``[B, T, N, lags]``."""
+
+    def __init__(self, horizon: int) -> None:
+        super().__init__()
+        self.horizon = horizon
+        self.lags = receptive_field(KERNEL_SIZE, dilations_for_horizon(horizon))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return extract_value_lags(x, self.lags)
+
+
+class DirectLagOutput(NamedTuple):
+    h: Tensor                        # [B, T, N, hidden] or [B, N, hidden]
+    skip: Tensor                     # [B, T, N, lags] or [B, N, lags]
+    attention: tuple[Tensor, ...]
+    embeddings: tuple[Tensor, ...]
+
+
+class DirectLagStack(nn.Module):
+    """Cross-relation stack reading raw value lags directly (``lags -> hidden -> hidden``)."""
+
+    def __init__(
+        self,
+        lags: int = 31,
+        hidden: int = HIDDEN_WIDTH,
+        *,
+        dropout: float = 0.0,
+        num_relations: int = NUM_RELATIONS,
+        abstain: bool = True,
+    ) -> None:
+        super().__init__()
+        self.lags = lags
+        self.hidden = hidden
+        self.abstain = abstain
+        self.layers = nn.ModuleList([
+            CrossRelationAttention(
+                lags, hidden, num_relations=num_relations, dropout=dropout, abstain=abstain
+            ),
+            CrossRelationAttention(
+                hidden, hidden, num_relations=num_relations, dropout=dropout, abstain=abstain
+            ),
+        ])
+        self.dropout = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        x: Tensor,
+        edge_index: Tensor,
+        edge_type: Tensor,
+        node_present: Tensor | None = None,
+    ) -> DirectLagOutput:
+        if x.dim() == 3:
+            if x.shape[-1] != self.lags:
+                raise ValueError(f"expected 3-D lag input width {self.lags}, got {x.shape[-1]}")
+            skip_4d = x.unsqueeze(1)
+            present_4d = None if node_present is None else node_present.unsqueeze(1)
+            squeeze_time = True
+        elif x.dim() == 4:
+            skip_4d = x if x.shape[-1] == self.lags else extract_value_lags(x, self.lags)
+            present_4d = node_present
+            squeeze_time = False
+        else:
+            raise ValueError("expected input of shape [B, N, lags] or [B, T, N, features]")
+
+        h = skip_4d
+        attention: list[Tensor] = []
+        embeddings: list[Tensor] = []
+        for depth, layer in enumerate(self.layers):
+            h, alpha = layer(self.dropout(h), edge_index, edge_type, present_4d)
+            attention.append(alpha)
+            if depth < len(self.layers) - 1:
+                h = functional.elu(h)
+            embeddings.append(h)
+
+        if squeeze_time:
+            return DirectLagOutput(
+                h.squeeze(1),
+                skip_4d.squeeze(1),
+                tuple(a.squeeze(1) for a in attention),
+                tuple(e.squeeze(1) for e in embeddings),
+            )
+        return DirectLagOutput(h, skip_4d, tuple(attention), tuple(embeddings))
 
 
 class EdgeAttrSTGNN(STGNN):
