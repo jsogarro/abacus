@@ -67,6 +67,7 @@ __all__ = (
     "VERDICT_NOT_EVALUABLE",
     "VERDICT_PASS",
     "VERDICT_UNEVALUATED_DEV",
+    "VERDICT_UNEVALUATED_INCOMPLETE",
     "XFIT_FOLDS",
     "X_NOISE_MAX",
     "CellApplicability",
@@ -78,6 +79,7 @@ __all__ = (
     "ParityError",
     "ParityKeyCheck",
     "ParityReceipt",
+    "PublishError",
     "RunSummary",
     "WorkUnit",
     "applicability_sha256",
@@ -94,6 +96,7 @@ __all__ = (
     "fit_mc1",
     "fit_pc3",
     "fit_ridge_reference",
+    "fold_metadata_row",
     "inspect_checkpoints",
     "key_digest",
     "load_checkpoint_result",
@@ -103,6 +106,8 @@ __all__ = (
     "make_cell_optimizer",
     "make_fold_for",
     "make_xfit_inner_fold",
+    "publish",
+    "render_a1_summaries",
     "required_keys",
     "required_keys_for_cell",
     "run_parity",
@@ -140,6 +145,7 @@ _REGIMES: tuple[str, ...] = ("noise", "moderate", "strong")
     VERDICT_NOT_EVALUABLE,
     VERDICT_FAILED_FIT,
     VERDICT_UNEVALUATED_DEV,
+    VERDICT_UNEVALUATED_INCOMPLETE,
     VERDICT_NOT_APPLICABLE,
 ) = (
     "pass",
@@ -147,6 +153,7 @@ _REGIMES: tuple[str, ...] = ("noise", "moderate", "strong")
     "not_evaluable",
     "failed_fit",
     "unevaluated_dev",
+    "unevaluated_incomplete",
     "not_applicable",
 )
 
@@ -1527,11 +1534,15 @@ def _validate_row_against_spec(
         raise ValueError(f"extra cut key not in applicability table: {rv.key}")
 
 
-def _resolve_bundle_seeds(seeds_seen: set[int]) -> tuple[tuple[int, ...], bool]:
+def _resolve_bundle_seeds(
+    seeds_seen: set[int], *, incomplete: bool = False
+) -> tuple[tuple[int, ...], str]:
     if seeds_seen == set(lgs.CONFIRM_SEEDS):
-        return lgs.CONFIRM_SEEDS, False
+        return lgs.CONFIRM_SEEDS, "confirm"
     if seeds_seen == set(lgs.DEV_SEEDS):
-        return lgs.DEV_SEEDS, True
+        return lgs.DEV_SEEDS, "dev"
+    if incomplete and seeds_seen and seeds_seen.issubset(set(lgs.CONFIRM_SEEDS)):
+        return tuple(sorted(seeds_seen)), "incomplete"
     raise ValueError(
         f"unexpected seed set {sorted(seeds_seen)}; expected CONFIRM_SEEDS or DEV_SEEDS"
     )
@@ -1561,7 +1572,9 @@ def _index_and_validate_rows(
     rows: Sequence[CellResult | Mapping[str, object]],
     spec_by_name: Mapping[str, lgm.CellSpec],
     app: Mapping[str, CellApplicability],
-) -> tuple[dict[RowKey, _RowView], tuple[int, ...], bool, list[str]]:
+    *,
+    incomplete: bool = False,
+) -> tuple[dict[RowKey, _RowView], tuple[int, ...], str, list[str]]:
     if not rows:
         raise ValueError("rows must be non-empty")
 
@@ -1590,7 +1603,7 @@ def _index_and_validate_rows(
             cells_seen_set.add(cell)
             cells_seen.append(cell)
 
-    seeds, is_dev = _resolve_bundle_seeds(seeds_seen)
+    seeds, eval_mode = _resolve_bundle_seeds(seeds_seen, incomplete=incomplete)
     for cell in cells_seen:
         spec = spec_by_name[cell]
         for req_key in required_keys_for_cell(spec, seeds, app):
@@ -1598,7 +1611,7 @@ def _index_and_validate_rows(
                 raise ValueError(f"missing required key {req_key}")
         _check_control_keys(indexed, spec, spec_by_name, seeds)
 
-    return indexed, seeds, is_dev, cells_seen
+    return indexed, seeds, eval_mode, cells_seen
 
 
 def _exact_mean(values: Sequence[float]) -> float:
@@ -1681,7 +1694,7 @@ class _GateEvalContext:
     spec_by_name: Mapping[str, lgm.CellSpec]
     app: Mapping[str, CellApplicability]
     seeds: tuple[int, ...]
-    is_dev: bool
+    eval_mode: str
 
 
 def _cell_series(
@@ -1714,19 +1727,24 @@ def _evaluate_one_cell(
             GateVerdict(spec.name, spec.registry, spec.status, "exploratory", exp_gates, False, True, False),
         )
 
-    if ctx.is_dev:
+    if ctx.eval_mode in {"dev", "incomplete"}:
+        uneval = (
+            VERDICT_UNEVALUATED_DEV
+            if ctx.eval_mode == "dev"
+            else VERDICT_UNEVALUATED_INCOMPLETE
+        )
         leg_gates = MappingProxyType({
-            "N1": VERDICT_UNEVALUATED_DEV if app.noise_generators else VERDICT_NOT_APPLICABLE,
-            "N2": VERDICT_UNEVALUATED_DEV if app.noise_generators else VERDICT_NOT_APPLICABLE,
-            "L-strong": VERDICT_UNEVALUATED_DEV if app.signal_generators else VERDICT_NOT_APPLICABLE,
-            "H-moderate": VERDICT_UNEVALUATED_DEV if app.signal_generators else VERDICT_NOT_APPLICABLE,
-            "Path": VERDICT_UNEVALUATED_DEV if app.path_cut is not None else VERDICT_NOT_APPLICABLE,
-            "Bypass": VERDICT_UNEVALUATED_DEV if app.bypass_cuts else VERDICT_NOT_APPLICABLE,
+            "N1": uneval if app.noise_generators else VERDICT_NOT_APPLICABLE,
+            "N2": uneval if app.noise_generators else VERDICT_NOT_APPLICABLE,
+            "L-strong": uneval if app.signal_generators else VERDICT_NOT_APPLICABLE,
+            "H-moderate": uneval if app.signal_generators else VERDICT_NOT_APPLICABLE,
+            "Path": uneval if app.path_cut is not None else VERDICT_NOT_APPLICABLE,
+            "Bypass": uneval if app.bypass_cuts else VERDICT_NOT_APPLICABLE,
         })
         exp_gates = MappingProxyType({
-            "X-M": VERDICT_UNEVALUATED_DEV if app.signal_generators else VERDICT_NOT_APPLICABLE,
-            "X-S": VERDICT_UNEVALUATED_DEV if app.signal_generators else VERDICT_NOT_APPLICABLE,
-            "X-N": VERDICT_UNEVALUATED_DEV if app.noise_generators else VERDICT_NOT_APPLICABLE,
+            "X-M": uneval if app.signal_generators else VERDICT_NOT_APPLICABLE,
+            "X-S": uneval if app.signal_generators else VERDICT_NOT_APPLICABLE,
+            "X-N": uneval if app.noise_generators else VERDICT_NOT_APPLICABLE,
         })
         return (
             GateVerdict(spec.name, spec.registry, spec.status, "legacy", leg_gates, False, False, True),
@@ -1824,12 +1842,15 @@ def evaluate_gates(
     rows: Sequence[CellResult | Mapping[str, object]],
     *,
     registry: Sequence[lgm.CellSpec] = lgm.REGISTRY,
+    incomplete: bool = False,
 ) -> dict[str, GateVerdict]:
     """Pure gate evaluator returning separate legacy and exploratory verdicts per cell."""
     spec_by_name = {spec.name: spec for spec in registry}
     app = build_applicability(registry)
-    indexed, seeds, is_dev, cells_seen = _index_and_validate_rows(rows, spec_by_name, app)
-    ctx = _GateEvalContext(indexed, spec_by_name, app, seeds, is_dev)
+    indexed, seeds, eval_mode, cells_seen = _index_and_validate_rows(
+        rows, spec_by_name, app, incomplete=incomplete
+    )
+    ctx = _GateEvalContext(indexed, spec_by_name, app, seeds, eval_mode)
     verdicts: dict[str, GateVerdict] = {}
     for spec in registry:
         if spec.name not in cells_seen:
@@ -2756,11 +2777,11 @@ def run_workers(
     )
 
 
-def _check_not_verification_dir(out_dir: Path, seeds_name: str) -> None:
-    ver_root = (PROJECT / "verification").resolve()
+def _check_outside_repo(out_dir: Path) -> None:
+    repo_root = PROJECT.resolve()
     resolved = out_dir.resolve()
-    if resolved == ver_root or ver_root in resolved.parents:
-        raise ValueError(f"refusing to write {seeds_name} output under verification/: {out_dir}")
+    if resolved == repo_root or repo_root in resolved.parents:
+        raise ValueError(f"refusing to write run output inside the git work tree: {out_dir}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2780,7 +2801,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     syn.configure_cpu()
     mc = detect_machine_class(image_id=args.image_id)
-    _check_not_verification_dir(args.out, args.seeds)
+    _check_outside_repo(args.out)
 
     if args.experiment == "parity":
         run_parity(args.out, machine_class=mc)
@@ -3065,6 +3086,888 @@ def verify_parity_receipt(
         registry_sha256=str(data["registry_sha256"]),
         keys=keys,
     )
+
+
+# ---------------------------------------------------------------------------
+# T9-publish & Amendment A1: Bundle publication and deterministic summaries
+# ---------------------------------------------------------------------------
+
+_PUBLISHED_ROW_COLS: tuple[str, ...] = (
+    "registry",
+    "generator",
+    "regime",
+    "seed",
+    "cell",
+    "cut",
+    "fold_sha256",
+    "y_test_sha256",
+    "init_sha",
+    "trained_sha",
+    "status",
+    "error_type",
+    "epoch_failed",
+    "mse_raw",
+    "mse_calibrated",
+    "mse_ols_start",
+    "mse_oracle",
+    "ratio",
+    "ratio_calibrated",
+    "share",
+    "share_calibrated",
+    "diag_rgat_skip_ratio",
+    "diag_edge_effect_ratio",
+    "diag_null_attn_mass",
+    "diag_c_raw",
+    "diag_c",
+    "diag_gamma",
+    "diag_cal_alpha",
+    "diag_cal_slope",
+    "diag_cal_intercept",
+)
+
+_FOLD_CSV_COLS: tuple[str, ...] = (
+    "generator",
+    "regime",
+    "seed",
+    "fold_sha256",
+    "y_test_sha256",
+    "core_source",
+    "n_edges_total",
+    "edge_is_fallback_count",
+    "n_edges_q05",
+    "n_true_q05",
+    "n_edges_q10",
+    "n_true_q10",
+    "n_edges_q20",
+    "n_true_q20",
+    "fallback_q",
+)
+
+_SUMMARY_TABLE1_COLS: tuple[str, ...] = (
+    "cell",
+    "registry",
+    "status",
+    "control",
+    "generator",
+    "regime",
+    "applicability",
+    "seeds_total",
+    "seeds_ok",
+    "seeds_failed",
+    "mean_ratio",
+    "mean_share",
+    "share_valid_seeds",
+    "mean_delta_ratio",
+    "mean_delta_share",
+    "delta_share_seeds_pos",
+    "gate_N1",
+    "gate_N2",
+    "gate_L_strong",
+    "gate_H_moderate",
+    "gate_Path",
+    "gate_Bypass",
+    "legacy_candidate",
+    "gate_X_M",
+    "gate_X_S",
+    "gate_X_N",
+    "exploratory_supported",
+    "criterion_changed_post_result",
+    "confirmatory",
+)
+
+_SUMMARY_TABLE2_COLS: tuple[str, ...] = (
+    "contrast_id",
+    "claim",
+    "generator",
+    "regime",
+    "mode",
+    "pairs",
+    "verdict",
+)
+
+_PUBLISHED_OK_ARRAYS: tuple[str, ...] = (
+    "y_test",
+    "pred_ols_start",
+    "pred_oracle",
+    "pred_raw",
+    "pred_calibrated",
+)
+_PUBLISHED_FAILED_ARRAYS: tuple[str, ...] = ("y_test", "pred_ols_start", "pred_oracle")
+
+
+class PublishError(RuntimeError):
+    """Raised when a checkpoint store fails pre-publication or reload verification."""
+
+
+def _fmt_float(val: float | None) -> str:
+    if val is None:
+        return ""
+    fval = float(val)
+    return repr(0.0 if fval == 0.0 else fval)
+
+
+def _fmt_bool(val: bool) -> str:
+    return "true" if val else "false"
+
+
+def _fmt_opt_int(val: int | None) -> str:
+    return "" if val is None else str(int(val))
+
+
+def _array_bundle_key(key: RowKey, arr_name: str) -> str:
+    reg_name, gen, regime, seed, cell, cut = key
+    return f"{reg_name}__{gen}__{regime}__seed{seed}__{cell}__{cut}__{arr_name}"
+
+
+def fold_metadata_row(fold: lgs.GraphFold, seed: int) -> dict[str, str]:
+    """Build one deterministic ``folds.csv`` row from a pre-fit ``GraphFold``."""
+    fb_count = int(fold.edge_is_fallback.sum())
+    n_total = int(fold.edge_index.shape[1])
+    if fold.generator in {"known1hop", "falseedge"}:
+        core_source = "single"
+    elif fold.generator == "twohop":
+        core_source = "planted"
+    elif fold.generator == "screened":
+        core_source = "fallback" if fb_count > 0 else "discovery"
+    else:
+        raise ValueError(f"unknown generator {fold.generator!r}")
+
+    q_fields = {
+        "n_edges_q05": "",
+        "n_true_q05": "",
+        "n_edges_q10": "",
+        "n_true_q10": "",
+        "n_edges_q20": "",
+        "n_true_q20": "",
+        "fallback_q": "",
+    }
+    if fold.edge_q is not None:
+        q_np = fold.edge_q.detach().cpu().numpy().astype(np.float64)
+        t_np = fold.edge_is_true.detach().cpu().numpy().astype(bool)
+        for tag, thr in (("q05", 0.05), ("q10", 0.10), ("q20", 0.20)):
+            mask = q_np <= thr
+            q_fields[f"n_edges_{tag}"] = str(int(mask.sum()))
+            q_fields[f"n_true_{tag}"] = str(int((mask & t_np).sum()))
+        if fb_count > 0:
+            fb_idx = int(np.flatnonzero(fold.edge_is_fallback.detach().cpu().numpy())[0])
+            q_fields["fallback_q"] = _fmt_float(float(q_np[fb_idx]))
+
+    return {
+        "generator": fold.generator,
+        "regime": fold.kind,
+        "seed": str(int(seed)),
+        "fold_sha256": fold.fold_sha256,
+        "y_test_sha256": fold.y_test_sha256,
+        "core_source": core_source,
+        "n_edges_total": str(n_total),
+        "edge_is_fallback_count": str(fb_count),
+        **q_fields,
+    }
+
+
+def _factor_contrast_specs(
+    registry: Sequence[lgm.CellSpec],
+) -> tuple[tuple[str, str, str, str, str, tuple[tuple[str, str, str, str], ...]], ...]:
+    base: list[tuple[str, str, str, str, str, tuple[tuple[str, str, str, str], ...]]] = [
+        ("H-A1", "Encoder effect", "known1hop", "strong", "lift", (("A10", "full", "A00", "full"), ("A11", "full", "A01", "full"))),
+        ("H-A2", "Readout effect", "known1hop", "strong", "lift", (("A01", "full", "A00", "full"), ("A11", "full", "A10", "full"))),
+        ("H-B1", "Tier effect at fixed attention", "screened", "moderate", "lift", (("G11", "full", "G01", "full"), ("G10", "full", "G00", "full"))),
+        ("H-B1s", "Tiers do no harm", "screened", "strong", "no_harm", (("G11", "full", "G01", "full"), ("G10", "full", "G00", "full"))),
+        ("H-B2", "More edges versus tier labels", "screened", "moderate", "lift", (("G20", "full", "G00", "full"), ("G10", "full", "G20", "full"))),
+        ("H-B3", "Candidate hop restores a path", "twohop", "strong", "lift", (("G11", "full", "G01", "full"), ("G10", "full", "G00", "full"), ("G11", "full", "G11", "NC2"), ("G10", "full", "G10", "NC2"))),
+        ("H-B4", "Normalisation and abstention", "screened", "moderate", "lift", (("G1X", "full", "G10", "full"), ("G11", "full", "G1X", "full"), ("G01", "full", "G00", "full"))),
+        ("H-B4", "Normalisation and abstention", "twohop", "moderate", "lift", (("G1X", "full", "G10", "full"), ("G11", "full", "G1X", "full"), ("G01", "full", "G00", "full"))),
+        ("H-B5", "Two tiers versus single q<=.10", "screened", "moderate", "lift", (("G10", "full", "Gq10", "full"), ("G11", "full", "Gq10", "full"), ("Gq10", "full", "G00", "full"))),
+        ("H-B5", "Two tiers versus single q<=.10", "screened", "strong", "no_harm", (("G10", "full", "Gq10", "full"), ("G11", "full", "Gq10", "full"), ("Gq10", "full", "G00", "full"))),
+        ("H-B5", "Two tiers versus single q<=.10", "screened", "noise", "noise_paired", (("G10", "full", "Gq10", "full"), ("G11", "full", "Gq10", "full"), ("Gq10", "full", "G00", "full"))),
+        ("H-P1", "Package 2-edge versus 1-edge light", "screened", "moderate", "lift", (("P11", "full", "PL0", "full"),)),
+        ("H-P1", "Package 2-edge versus 1-edge light", "twohop", "strong", "lift", (("P11", "full", "PL0", "full"),)),
+    ]
+    for spec in registry:
+        if spec.status != "secondary":
+            continue
+        for gen in spec.generators:
+            for reg, mode in (("moderate", "lift"), ("strong", "no_harm"), ("noise", "noise_paired")):
+                base.append(
+                    (f"H-P2:{spec.name}", f"Secondary option {spec.name} vs P11", gen, reg, mode, ((spec.name, "full", "P11", "full"),))
+                )
+    return tuple(base)
+
+
+def _eval_factor_contrast(
+    indexed: Mapping[RowKey, _RowView],
+    spec_by_name: Mapping[str, lgm.CellSpec],
+    seeds: tuple[int, ...],
+    pub_status: str,
+    contrast: tuple[str, str, str, str, str, tuple[tuple[str, str, str, str], ...]],
+) -> dict[str, str]:
+    cid, claim, gen, reg, mode, pairs = contrast
+    pair_desc = "; ".join(
+        f"{a}{'' if ca == 'full' else f'[{ca}]'}-{b}{'' if cb == 'full' else f'[{cb}]'}"
+        for a, ca, b, cb in pairs
+    )
+    needed_cells = {c for a, _, b, _ in pairs for c in (a, b)}
+    if not needed_cells.issubset(spec_by_name):
+        verdict = VERDICT_NOT_APPLICABLE
+    elif pub_status == "DEV_COMPLETE":
+        verdict = VERDICT_UNEVALUATED_DEV
+    elif pub_status.startswith("INCOMPLETE "):
+        verdict = VERDICT_UNEVALUATED_INCOMPLETE
+    else:
+        sub_verdicts: list[str] = []
+        for a, ca, b, cb in pairs:
+            sa, sb = spec_by_name[a], spec_by_name[b]
+            ka = [(sa.registry, gen, reg, s, a, ca) for s in seeds]
+            kb = [(sb.registry, gen, reg, s, b, cb) for s in seeds]
+            if not all(k in indexed for k in (*ka, *kb)):
+                sub_verdicts.append(VERDICT_NOT_APPLICABLE)
+                continue
+            ra = [indexed[k] for k in ka]
+            rb = [indexed[k] for k in kb]
+            if mode == "noise_paired":
+                _, n2, _ = _eval_noise_for_gen(ra, rb)
+                sub_verdicts.append(n2)
+            else:
+                sub_verdicts.append(_eval_paired_share_gate(ra, rb, is_lift=(mode == "lift")))
+        verdict = _combine_verdicts(sub_verdicts)
+    return {
+        "contrast_id": cid,
+        "claim": claim,
+        "generator": gen,
+        "regime": reg,
+        "mode": mode,
+        "pairs": pair_desc,
+        "verdict": verdict,
+    }
+
+
+def _summary_row_for_panel(
+    indexed: Mapping[RowKey, _RowView],
+    spec_by_name: Mapping[str, lgm.CellSpec],
+    verdicts: Mapping[str, GateVerdict],
+    seeds: tuple[int, ...],
+    panel: tuple[lgm.CellSpec, str, str],
+) -> dict[str, str]:
+    spec, gen, reg = panel
+    leg = verdicts[f"{spec.name}:legacy"]
+    exp = verdicts[f"{spec.name}:exploratory"]
+    gate_cols = {
+        "gate_N1": leg.gates["N1"],
+        "gate_N2": leg.gates["N2"],
+        "gate_L_strong": leg.gates["L-strong"],
+        "gate_H_moderate": leg.gates["H-moderate"],
+        "gate_Path": leg.gates["Path"],
+        "gate_Bypass": leg.gates["Bypass"],
+        "legacy_candidate": _fmt_bool(leg.passed),
+        "gate_X_M": exp.gates["X-M"],
+        "gate_X_S": exp.gates["X-S"],
+        "gate_X_N": exp.gates["X-N"],
+        "exploratory_supported": _fmt_bool(exp.passed),
+        "criterion_changed_post_result": _fmt_bool(exp.criterion_changed_post_result),
+        "confirmatory": _fmt_bool(exp.confirmatory),
+    }
+    if gen not in spec.generators:
+        return {
+            "cell": spec.name,
+            "registry": spec.registry,
+            "status": spec.status,
+            "control": "",
+            "generator": gen,
+            "regime": reg,
+            "applicability": VERDICT_NOT_APPLICABLE,
+            "seeds_total": "0",
+            "seeds_ok": "0",
+            "seeds_failed": "0",
+            "mean_ratio": "",
+            "mean_share": "",
+            "share_valid_seeds": "0",
+            "mean_delta_ratio": "",
+            "mean_delta_share": "",
+            "delta_share_seeds_pos": "",
+            **gate_cols,
+        }
+
+    ctrl_name = spec.control_for(gen) or ""
+    c_rows = [indexed[(spec.registry, gen, reg, s, spec.name, "full")] for s in seeds]
+    ok_rows = [r for r in c_rows if r.status == _STATUS_OK]
+    mean_ratio = _exact_mean([float(cast(float, r.ratio)) for r in ok_rows]) if ok_rows else None
+    valid_shares = [float(r.share) for r in ok_rows if r.share is not None]
+    mean_share = _exact_mean(valid_shares) if valid_shares else None
+
+    mean_dr: float | None = None
+    mean_ds: float | None = None
+    n_pos_ds: int | None = None
+    if ctrl_name:
+        ctrl_spec = spec_by_name[ctrl_name]
+        k_rows = [indexed[(ctrl_spec.registry, gen, reg, s, ctrl_name, "full")] for s in seeds]
+        r_diffs = [
+            float(cast(float, c.ratio)) - float(cast(float, k.ratio))
+            for c, k in zip(c_rows, k_rows, strict=True)
+            if c.status == _STATUS_OK and k.status == _STATUS_OK
+        ]
+        if r_diffs:
+            mean_dr = _exact_mean(r_diffs)
+        s_diffs = [
+            float(c.share) - float(k.share)
+            for c, k in zip(c_rows, k_rows, strict=True)
+            if c.status == _STATUS_OK
+            and k.status == _STATUS_OK
+            and c.share is not None
+            and k.share is not None
+        ]
+        if s_diffs:
+            mean_ds = _exact_mean(s_diffs)
+            n_pos_ds = sum(1 for d in s_diffs if d > 0.0)
+
+    return {
+        "cell": spec.name,
+        "registry": spec.registry,
+        "status": spec.status,
+        "control": ctrl_name,
+        "generator": gen,
+        "regime": reg,
+        "applicability": "applicable",
+        "seeds_total": str(len(c_rows)),
+        "seeds_ok": str(len(ok_rows)),
+        "seeds_failed": str(len(c_rows) - len(ok_rows)),
+        "mean_ratio": _fmt_float(mean_ratio),
+        "mean_share": _fmt_float(mean_share),
+        "share_valid_seeds": str(len(valid_shares)),
+        "mean_delta_ratio": _fmt_float(mean_dr),
+        "mean_delta_share": _fmt_float(mean_ds),
+        "delta_share_seeds_pos": _fmt_opt_int(n_pos_ds),
+        **gate_cols,
+    }
+
+
+def _md_pipe_table(cols: Sequence[str], rows: Sequence[Mapping[str, str]]) -> str:
+    lines = [
+        "| " + " | ".join(cols) + " |",
+        "| " + " | ".join("---" for _ in cols) + " |",
+    ]
+    lines.extend("| " + " | ".join(str(r[c]) for c in cols) + " |" for r in rows)
+    return "\n".join(lines) + "\n"
+
+
+def render_a1_summaries(
+    rows: Sequence[CellResult | Mapping[str, object]],
+    *,
+    registry: Sequence[lgm.CellSpec] = lgm.REGISTRY,
+    verdicts: Mapping[str, GateVerdict],
+    publication_status: str,
+    seeds: Sequence[int],
+) -> tuple[str, str]:
+    """Deterministically render ``(summary.csv, summary.md)`` from published rows and verdicts (A1)."""
+    sorted_seeds = tuple(sorted(int(s) for s in seeds))
+    spec_by_name = {s.name: s for s in registry}
+    indexed: dict[RowKey, _RowView] = {}
+    for raw in rows:
+        rv = _to_row_view(raw)
+        if rv.key[0] != "control":
+            indexed[rv.key] = rv
+
+    n_total = len(registry)
+    n_candidates = sum(1 for s in registry if s.status == "candidate")
+    n_reference = sum(1 for s in registry if s.status == "reference")
+    n_secondary = sum(1 for s in registry if s.status == "secondary")
+    n_compared = n_candidates + n_reference + n_secondary
+
+    t1_rows = [
+        _summary_row_for_panel(indexed, spec_by_name, verdicts, sorted_seeds, (spec, gen, reg))
+        for spec in registry
+        for gen in _GENERATORS_ORDER
+        for reg in _REGIMES
+    ]
+    t2_rows = [
+        _eval_factor_contrast(indexed, spec_by_name, sorted_seeds, publication_status, c)
+        for c in _factor_contrast_specs(registry)
+    ]
+
+    csv_buf = io.StringIO()
+    csv_buf.write(
+        f"# status={publication_status}; cells_tested={n_compared}; "
+        f"candidates={n_candidates}; reference={n_reference}; "
+        f"secondary={n_secondary}; registry_ids={n_total}\n"
+    )
+    w1 = csv.DictWriter(csv_buf, fieldnames=_SUMMARY_TABLE1_COLS, lineterminator="\n")
+    w1.writeheader()
+    w1.writerows(t1_rows)
+    csv_buf.write("\n# factor_contrasts\n")
+    w2 = csv.DictWriter(csv_buf, fieldnames=_SUMMARY_TABLE2_COLS, lineterminator="\n")
+    w2.writeheader()
+    w2.writerows(t2_rows)
+
+    md_parts = [
+        f"# Light-Graph Results Summary ({publication_status})\n\n",
+        (
+            f"Cells tested: {n_compared} ({n_candidates} candidates, {n_reference} reference, "
+            f"{n_secondary} secondary; {n_total} registry IDs)\n\n"
+        ),
+        "## Matrix Summary\n\n",
+        _md_pipe_table(_SUMMARY_TABLE1_COLS, t1_rows),
+        "\n## Factor Contrasts\n\n",
+        _md_pipe_table(_SUMMARY_TABLE2_COLS, t2_rows),
+    ]
+    return csv_buf.getvalue(), "".join(md_parts)
+
+
+def _scan_work_machine_classes(work_root: Path) -> set[str]:
+    ck_root = work_root / "checkpoints"
+    if not ck_root.is_dir():
+        return set()
+    classes: set[str] = set()
+    for meta_path in ck_root.glob("*/*/meta.json"):
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise PublishError(f"corrupt meta.json at {meta_path}: {exc}") from exc
+        mc_val = meta.get("machine_class_id")
+        if not isinstance(mc_val, str) or len(mc_val) != 64:
+            raise PublishError(f"invalid machine_class_id in {meta_path}")
+        classes.add(mc_val)
+    return classes
+
+
+@dataclass(frozen=True)
+class _SeedBlockScan:
+    complete_seeds: tuple[int, ...]
+    results_by_seed: Mapping[int, list[tuple[WorkUnit, CellResult]]]
+    missing_by_seed: Mapping[int, list[str]]
+    corrupt: tuple[tuple[str, str], ...]
+
+
+def _scan_seed_blocks(
+    work_root: Path,
+    seeds: tuple[int, ...],
+    registry: tuple[lgm.CellSpec, ...],
+    mc_id: str,
+    dims: tuple[int, str, Mapping[str, str]],
+) -> _SeedBlockScan:
+    n_train, reg_sha, s_hashes = dims
+    complete: list[int] = []
+    results_by_seed: dict[int, list[tuple[WorkUnit, CellResult]]] = {}
+    missing_by_seed: dict[int, list[str]] = {}
+    corrupt: list[tuple[str, str]] = []
+
+    for seed in seeds:
+        pub_units = [
+            u
+            for u in enumerate_t1_work_units((seed,), registry=registry, batch="all", n_train=n_train)
+            if u.kind != "inner"
+        ]
+        seed_res: list[tuple[WorkUnit, CellResult]] = []
+        seed_missing: list[str] = []
+        seed_corrupt = False
+        for unit in pub_units:
+            digest = key_digest(unit, mc_id)
+            cdir = checkpoint_dir(work_root, digest)
+            if not cdir.is_dir():
+                seed_missing.append(f"{unit.generator}/{unit.regime}/seed{seed}/{unit.cell}/{unit.cut}")
+                continue
+            state, reason = _read_and_check_dir(
+                cdir, _ExpectedCheckpoint(digest, mc_id, reg_sha, s_hashes)
+            )
+            if state != "valid":
+                corrupt.append((digest, reason or state))
+                seed_corrupt = True
+                continue
+            seed_res.append((unit, load_checkpoint_result(cdir)))
+        if seed_missing:
+            missing_by_seed[seed] = seed_missing
+        elif not seed_corrupt:
+            complete.append(seed)
+            results_by_seed[seed] = seed_res
+
+    return _SeedBlockScan(tuple(complete), results_by_seed, missing_by_seed, tuple(corrupt))
+
+
+def _resolve_publication_status(
+    scan: _SeedBlockScan, expected_seeds: tuple[int, ...], *, allow_incomplete: bool
+) -> tuple[str, tuple[int, ...], bool]:
+    if scan.corrupt:
+        listed = ", ".join(f"{k} ({r})" for k, r in scan.corrupt[:5])
+        raise PublishError(f"corrupt checkpoint record(s) refused: {listed}")
+    k = len(scan.complete_seeds)
+    total = len(expected_seeds)
+    if k == total:
+        status = "DEV_COMPLETE" if expected_seeds == lgs.DEV_SEEDS else "COMPLETE"
+        return status, scan.complete_seeds, False
+    if not allow_incomplete:
+        missing_flat = [m for ms in scan.missing_by_seed.values() for m in ms]
+        sample = ", ".join(missing_flat[:5])
+        raise PublishError(f"missing {len(missing_flat)} required key(s): {sample}")
+    if k == 0:
+        raise PublishError("not_started / insufficient: 0 complete seed blocks")
+    if k < 2:
+        raise PublishError(f"insufficient complete seed blocks: {k}/{total} (need >= 2)")
+    return f"INCOMPLETE {k}/{total}", scan.complete_seeds, True
+
+
+def _result_to_csv_row(res: CellResult) -> dict[str, str]:
+    return {
+        "registry": res.registry,
+        "generator": res.generator,
+        "regime": res.regime,
+        "seed": str(int(res.seed)),
+        "cell": res.cell,
+        "cut": res.cut,
+        "fold_sha256": res.fold_sha256,
+        "y_test_sha256": res.y_test_sha256,
+        "init_sha": res.init_sha,
+        "trained_sha": "" if res.trained_sha is None else res.trained_sha,
+        "status": res.status,
+        "error_type": "" if res.error_type is None else res.error_type,
+        "epoch_failed": _fmt_opt_int(res.epoch_failed),
+        "mse_raw": _fmt_float(res.mse_raw),
+        "mse_calibrated": _fmt_float(res.mse_calibrated),
+        "mse_ols_start": _fmt_float(res.mse_ols_start),
+        "mse_oracle": _fmt_float(res.mse_oracle),
+        "ratio": _fmt_float(res.ratio),
+        "ratio_calibrated": _fmt_float(res.ratio_calibrated),
+        "share": _fmt_float(res.share),
+        "share_calibrated": _fmt_float(res.share_calibrated),
+        "diag_rgat_skip_ratio": _fmt_float(res.diag_rgat_skip_ratio),
+        "diag_edge_effect_ratio": _fmt_float(res.diag_edge_effect_ratio),
+        "diag_null_attn_mass": _fmt_float(res.diag_null_attn_mass),
+        "diag_c_raw": _fmt_float(res.diag_c_raw),
+        "diag_c": _fmt_float(res.diag_c),
+        "diag_gamma": _fmt_float(res.diag_gamma),
+        "diag_cal_alpha": _fmt_float(res.diag_cal_alpha),
+        "diag_cal_slope": _fmt_float(res.diag_cal_slope),
+        "diag_cal_intercept": _fmt_float(res.diag_cal_intercept),
+    }
+
+
+def _verify_staged_row_arrays(
+    row: Mapping[str, str],
+    key: RowKey,
+    npz: Mapping[str, np.ndarray],
+    arr_names: set[str],
+    fold_meta: Mapping[str, str],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    want = _PUBLISHED_OK_ARRAYS if row["status"] == _STATUS_OK else _PUBLISHED_FAILED_ARRAYS
+    for name in want:
+        if _array_bundle_key(key, name) not in arr_names:
+            raise PublishError(f"missing staged array {name} for {key}")
+    if row["status"] != _STATUS_OK:
+        for forbidden in ("pred_raw", "pred_calibrated"):
+            if _array_bundle_key(key, forbidden) in arr_names:
+                raise PublishError(f"failed row must not carry {forbidden}: {key}")
+    y_arr = np.ascontiguousarray(npz[_array_bundle_key(key, "y_test")], dtype=np.float64)
+    if hashlib.sha256(y_arr.tobytes()).hexdigest() != fold_meta["y_test_sha256"]:
+        raise PublishError(f"pre-fit y_test_sha256 mismatch for {key}")
+    return (
+        y_arr,
+        npz[_array_bundle_key(key, "pred_ols_start")],
+        npz[_array_bundle_key(key, "pred_oracle")],
+    )
+
+
+def _verify_staged_ok_metrics(
+    row: Mapping[str, str],
+    key: RowKey,
+    y_ols_ora: tuple[np.ndarray, np.ndarray, np.ndarray],
+    npz: Mapping[str, np.ndarray],
+) -> None:
+    y_arr, ols_arr, ora_arr = y_ols_ora
+    raw_arr = npz[_array_bundle_key(key, "pred_raw")]
+    cal_arr = npz[_array_bundle_key(key, "pred_calibrated")]
+    re = _score_metrics(_ScoreInputs(row["regime"], y_arr, ols_arr, ora_arr, raw_arr, cal_arr))
+    checks = (
+        ("mse_raw", re.mse_raw),
+        ("mse_calibrated", re.mse_calibrated),
+        ("mse_ols_start", re.mse_ols_start),
+        ("mse_oracle", re.mse_oracle),
+        ("ratio", re.ratio),
+        ("ratio_calibrated", re.ratio_calibrated),
+        ("share", re.share),
+        ("share_calibrated", re.share_calibrated),
+    )
+    for col, exp_val in checks:
+        if row[col] != _fmt_float(exp_val):
+            raise PublishError(f"recomputed {col} mismatch for {key}")
+
+
+def _reload_and_verify_staged(
+    stage_dir: Path,
+    expected_folds: Mapping[tuple[str, str, int], dict[str, str]],
+) -> list[dict[str, str]]:
+    with (stage_dir / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+        reloaded_rows = list(csv.DictReader(fh))
+    with np.load(stage_dir / "arrays.npz", allow_pickle=False) as npz:
+        arr_names = set(npz.files)
+        ref_ols: dict[tuple[str, str, int], np.ndarray] = {}
+        ref_oracle: dict[tuple[str, str, int], np.ndarray] = {}
+        for row in reloaded_rows:
+            key: RowKey = (
+                row["registry"],
+                row["generator"],
+                row["regime"],
+                int(row["seed"]),
+                row["cell"],
+                row["cut"],
+            )
+            fid = (row["generator"], row["regime"], int(row["seed"]))
+            y_arr, ols_arr, ora_arr = _verify_staged_row_arrays(
+                row, key, npz, arr_names, expected_folds[fid]
+            )
+            if fid in ref_ols:
+                if not np.array_equal(ols_arr, ref_ols[fid]):
+                    raise PublishError(f"pred_ols_start mismatch across cells on fold {fid}")
+                if not np.array_equal(ora_arr, ref_oracle[fid]):
+                    raise PublishError(f"pred_oracle mismatch across cells on fold {fid}")
+            else:
+                ref_ols[fid] = ols_arr.copy()
+                ref_oracle[fid] = ora_arr.copy()
+            if row["status"] == _STATUS_OK:
+                _verify_staged_ok_metrics(row, key, (y_arr, ols_arr, ora_arr), npz)
+    return reloaded_rows
+
+
+def _write_csv_file(path: Path, fieldnames: Sequence[str], rows: Sequence[Mapping[str, str]]) -> None:
+    with path.open("w", encoding="utf-8", newline="") as fh:
+        writer = csv.DictWriter(fh, fieldnames=fieldnames, lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+class PublishKwargs(TypedDict, total=False):
+    seeds: Sequence[int]
+    registry: Sequence[lgm.CellSpec]
+    machine_class: MachineClass | None
+    fold_cache: Mapping[tuple[int, str, str], lgs.GraphFold] | None
+    n_train: int
+    n_test: int
+    allow_incomplete: bool
+
+
+_PUBLISH_KWARGS = frozenset({
+    "seeds",
+    "registry",
+    "machine_class",
+    "fold_cache",
+    "n_train",
+    "n_test",
+    "allow_incomplete",
+})
+
+
+def _write_staged_tables(
+    stage_dir: Path,
+    pub_results: Sequence[CellResult],
+    fold_rows: Sequence[dict[str, str]],
+) -> None:
+    _write_csv_file(stage_dir / "folds.csv", _FOLD_CSV_COLS, fold_rows)
+    row_dicts = [_result_to_csv_row(res) for res in pub_results]
+    _write_csv_file(stage_dir / "rows.csv", _PUBLISHED_ROW_COLS, row_dicts)
+
+    npz_dict: dict[str, np.ndarray] = {}
+    for res in pub_results:
+        key: RowKey = (res.registry, res.generator, res.regime, int(res.seed), res.cell, res.cut)
+        names = _PUBLISHED_OK_ARRAYS if res.status == _STATUS_OK else _PUBLISHED_FAILED_ARRAYS
+        for name in names:
+            val = getattr(res, name)
+            if val is None:
+                raise PublishError(f"missing array {name} on {key}")
+            npz_dict[_array_bundle_key(key, name)] = np.asarray(val)
+    (stage_dir / "arrays.npz").write_bytes(_arrays_to_npz_bytes(npz_dict))
+
+
+@dataclass(frozen=True)
+class _ManifestInputs:
+    pub_status: str
+    expected_seeds: tuple[int, ...]
+    pub_seeds: tuple[int, ...]
+    registry: tuple[lgm.CellSpec, ...]
+    reg_sha: str
+    app: Mapping[str, CellApplicability]
+    app_sha: str
+    mc: MachineClass
+    mc_id: str
+    s_hashes: Mapping[str, str]
+    fold_rows: Sequence[dict[str, str]]
+    file_hashes: Mapping[str, str]
+    verdicts: Mapping[str, GateVerdict]
+
+
+def _build_manifest_dict(mi: _ManifestInputs) -> dict[str, object]:
+    return {
+        "schema_version": _CHECKPOINT_SCHEMA_VERSION,
+        "tier": "T1",
+        "publication_status": mi.pub_status,
+        "seed_kind": "dev" if mi.expected_seeds == lgs.DEV_SEEDS else "confirm",
+        "expected_seeds": list(mi.expected_seeds),
+        "published_seeds": list(mi.pub_seeds),
+        "registry": [asdict(spec) for spec in mi.registry],
+        "registry_sha256": mi.reg_sha,
+        "applicability": [asdict(mi.app[spec.name]) for spec in mi.registry],
+        "applicability_sha256": mi.app_sha,
+        "machine_class": asdict(mi.mc),
+        "machine_class_id": mi.mc_id,
+        "image_id": mi.mc.image_id,
+        "script_hashes": dict(mi.s_hashes),
+        "thresholds": {
+            "NOISE_MAX": NOISE_MAX,
+            "X_NOISE_MAX": X_NOISE_MAX,
+            "NOISE_PAIRED_TOL": NOISE_PAIRED_TOL,
+            "LIFT_MIN": LIFT_MIN,
+            "NO_HARM": NO_HARM,
+            "SEEDS_POSITIVE_MIN": SEEDS_POSITIVE_MIN,
+            "CUT_MAX": CUT_MAX,
+        },
+        "folds": [
+            {
+                "generator": fr["generator"],
+                "regime": fr["regime"],
+                "seed": int(fr["seed"]),
+                "fold_sha256": fr["fold_sha256"],
+                "y_test_sha256": fr["y_test_sha256"],
+            }
+            for fr in mi.fold_rows
+        ],
+        "file_sha256": dict(mi.file_hashes),
+        "verdicts": {
+            k: {
+                "cell": v.cell,
+                "registry": v.registry,
+                "status": v.status,
+                "track": v.track,
+                "gates": dict(v.gates),
+                "passed": v.passed,
+                "criterion_changed_post_result": v.criterion_changed_post_result,
+                "confirmatory": v.confirmatory,
+            }
+            for k, v in mi.verdicts.items()
+        },
+    }
+
+
+def _collect_fold_rows(
+    pub_seeds: Sequence[int],
+    fold_cache: Mapping[tuple[int, str, str], lgs.GraphFold],
+    n_train: int,
+    n_test: int,
+) -> tuple[list[dict[str, str]], dict[tuple[str, str, int], dict[str, str]]]:
+    fold_rows: list[dict[str, str]] = []
+    fold_by_id: dict[tuple[str, str, int], dict[str, str]] = {}
+    for seed in pub_seeds:
+        for gen in _GENERATORS_ORDER:
+            for reg in _REGIMES:
+                fold = fold_cache.get((seed, gen, reg))
+                if fold is None:
+                    fold = make_fold_for(gen, reg, seed, n_train=n_train, n_test=n_test)
+                f_row = fold_metadata_row(fold, seed)
+                fold_rows.append(f_row)
+                fold_by_id[(gen, reg, seed)] = f_row
+    return fold_rows, fold_by_id
+
+
+def publish(
+    work_root: Path,
+    out_dir: Path,
+    **kwargs: Unpack[PublishKwargs],
+) -> dict[str, object]:
+    """Atomically publish a verified bundle with A1 deterministic summaries outside the repo."""
+    unknown = set(kwargs) - _PUBLISH_KWARGS
+    if unknown:
+        raise TypeError(f"publish() got unexpected keyword argument(s): {sorted(unknown)}")
+    out_path = Path(out_dir)
+    _check_outside_repo(out_path)
+    if out_path.exists():
+        raise FileExistsError(f"refusing to overwrite existing output directory: {out_path}")
+
+    work_path = Path(work_root)
+    expected_seeds = tuple(int(s) for s in kwargs.get("seeds", lgs.CONFIRM_SEEDS))
+    registry = tuple(kwargs.get("registry", lgm.REGISTRY))
+    mc = kwargs.get("machine_class") or detect_machine_class()
+    mc_id = machine_class_id(mc)
+    n_train = kwargs.get("n_train", syn.B)
+    n_test = kwargs.get("n_test", syn.N_TEST)
+
+    seen_classes = _scan_work_machine_classes(work_path)
+    if len(seen_classes) > 1 or (seen_classes and seen_classes != {mc_id}):
+        raise PublishError(
+            f"mixed or mismatched machine classes in {work_path}: {sorted(seen_classes)} vs {mc_id}"
+        )
+
+    reg_sha = lgm.registry_sha256(registry)
+    app = build_applicability(registry)
+    app_sha = applicability_sha256(app)
+    s_hashes = script_source_hashes()
+
+    scan = _scan_seed_blocks(work_path, expected_seeds, registry, mc_id, (n_train, reg_sha, s_hashes))
+    pub_status, pub_seeds, is_incomplete = _resolve_publication_status(
+        scan, expected_seeds, allow_incomplete=kwargs.get("allow_incomplete", False)
+    )
+
+    reg_order = {spec.name: idx for idx, spec in enumerate(registry)}
+    gen_order = {g: idx for idx, g in enumerate(_GENERATORS_ORDER)}
+    regi_order = {r: idx for idx, r in enumerate(_REGIMES)}
+    pub_results = sorted(
+        (res for s in pub_seeds for _, res in scan.results_by_seed[s]),
+        key=lambda r: (
+            reg_order.get(r.cell, len(registry)),
+            r.cell,
+            gen_order[r.generator],
+            regi_order[r.regime],
+            int(r.seed),
+            r.cut,
+        ),
+    )
+    fold_rows, fold_by_id = _collect_fold_rows(
+        pub_seeds, dict(kwargs.get("fold_cache") or {}), n_train, n_test
+    )
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = out_path.parent / f".tmp-publish-{out_path.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    stage_dir.mkdir(parents=True, exist_ok=False)
+    try:
+        _write_staged_tables(stage_dir, pub_results, fold_rows)
+        reloaded_rows = _reload_and_verify_staged(stage_dir, fold_by_id)
+        gate_rows = [r for r in reloaded_rows if r["registry"] != "control"]
+        verdicts = evaluate_gates(gate_rows, registry=registry, incomplete=is_incomplete)
+        sum_csv, sum_md = render_a1_summaries(
+            reloaded_rows,
+            registry=registry,
+            verdicts=verdicts,
+            publication_status=pub_status,
+            seeds=pub_seeds,
+        )
+        (stage_dir / "summary.csv").write_text(sum_csv, encoding="utf-8")
+        (stage_dir / "summary.md").write_text(sum_md, encoding="utf-8")
+
+        file_hashes = {
+            fname: hashlib.sha256((stage_dir / fname).read_bytes()).hexdigest()
+            for fname in ("rows.csv", "folds.csv", "arrays.npz", "summary.csv", "summary.md")
+        }
+        manifest = _build_manifest_dict(
+            _ManifestInputs(
+                pub_status,
+                expected_seeds,
+                pub_seeds,
+                registry,
+                reg_sha,
+                app,
+                app_sha,
+                mc,
+                mc_id,
+                s_hashes,
+                fold_rows,
+                file_hashes,
+                verdicts,
+            )
+        )
+        (stage_dir / "manifest.json").write_text(
+            json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+        )
+        marker_name = "INCOMPLETE" if is_incomplete else "COMPLETE"
+        marker_text = f"{pub_status}\n" if is_incomplete else "COMPLETE\n"
+        (stage_dir / marker_name).write_text(marker_text, encoding="utf-8")
+        stage_dir.rename(out_path)
+    except BaseException:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        raise
+    return manifest
 
 
 if __name__ == "__main__":
