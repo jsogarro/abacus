@@ -6,14 +6,15 @@ held-out rows cannot affect training inputs, screening or fitted state.
 """
 from __future__ import annotations
 
-from collections.abc import Set as AbstractSet
+from collections.abc import Sequence, Set as AbstractSet
 from dataclasses import dataclass
 import hashlib
 from pathlib import Path
 import sys
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import numpy as np
+from scipy import stats as scipy_stats
 import torch
 from torch import Tensor
 
@@ -346,3 +347,461 @@ def edges_for(
     edge_q = None if fold.edge_q is None else fold.edge_q[mask].clone()
     edge_sign = None if fold.edge_sign is None else fold.edge_sign[mask].clone()
     return GraphEdges(edge_index, edge_type, edge_q, edge_sign)
+
+
+def bh_adjust(p: Sequence[float] | np.ndarray) -> np.ndarray:
+    """Benjamini-Hochberg step-up adjusted p-values (q-values), clipped to [0, 1]."""
+    p_arr = np.asarray(p, dtype=np.float64)
+    if p_arr.ndim != 1:
+        raise ValueError(f"bh_adjust expects a 1-D array, got shape {p_arr.shape}")
+    if p_arr.size == 0:
+        return np.empty(0, dtype=np.float64)
+    if not np.all(np.isfinite(p_arr)) or bool(np.any((p_arr < 0.0) | (p_arr > 1.0))):
+        raise ValueError("p-values must be finite and in [0, 1]")
+    m = p_arr.size
+    order = np.argsort(p_arr, kind="mergesort")
+    scaled = p_arr[order] * (m / np.arange(1, m + 1, dtype=np.float64))
+    adjusted = np.clip(np.minimum.accumulate(scaled[::-1])[::-1], 0.0, 1.0)
+    q = np.empty_like(adjusted)
+    q[order] = adjusted
+    return q
+
+
+def residualise_on_head(f_train: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """OLS residual of ``target`` (1-D or 2-D) on ``[1, f_train]``."""
+    design = np.column_stack([np.ones(len(f_train), dtype=np.float64), f_train])
+    coef, *_ = np.linalg.lstsq(design, target, rcond=None)
+    return np.asarray(target, dtype=np.float64) - design @ coef
+
+
+def conditional_t_stats(
+    resid_train: np.ndarray, cand_resid_train: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Two-sided conditional t-statistics and p-values (df = B - 12) for each candidate column."""
+    r_y = np.asarray(resid_train, dtype=np.float64)
+    r_c = np.asarray(cand_resid_train, dtype=np.float64)
+    if r_y.ndim != 1 or r_c.ndim != 2 or r_c.shape[0] != r_y.shape[0]:
+        raise ValueError(f"incompatible shapes resid_train={r_y.shape}, cand_resid_train={r_c.shape}")
+    df = int(r_y.shape[0]) - 12
+    if df <= 0:
+        raise ValueError(f"df = B - 12 must be positive, got B={r_y.shape[0]}")
+
+    ss_c = np.sum(r_c * r_c, axis=0)
+    safe_ss = np.where(ss_c > 0.0, ss_c, 1.0)
+    beta = np.where(ss_c > 0.0, (r_c.T @ r_y) / safe_ss, 0.0)
+    err = r_y[:, None] - r_c * beta[None, :]
+    rss = np.sum(err * err, axis=0)
+    se2 = (rss / df) / safe_ss
+
+    t_stat = np.zeros(r_c.shape[1], dtype=np.float64)
+    finite_mask = (ss_c > 0.0) & (se2 > 0.0)
+    t_stat[finite_mask] = beta[finite_mask] / np.sqrt(se2[finite_mask])
+    exact_mask = (ss_c > 0.0) & (se2 == 0.0) & (beta != 0.0)
+    t_stat[exact_mask] = np.sign(beta[exact_mask]) * np.inf
+    p_vals = 2.0 * scipy_stats.t.sf(np.abs(t_stat), df)
+    return t_stat, p_vals
+
+
+class TierScreen(NamedTuple):
+    q: np.ndarray
+    sign: np.ndarray
+    core: tuple[int, ...]
+    candidate: tuple[int, ...]
+    fallback: int | None
+
+
+def screen_tiers(resid_train: np.ndarray, cand_resid_train: np.ndarray) -> TierScreen:
+    """BH tier screen over train-only residuals: core (q <= .05), candidate (.05 < q <= .20), or fallback."""
+    t_stat, p_vals = conditional_t_stats(resid_train, cand_resid_train)
+    q = bh_adjust(p_vals)
+    sign = np.sign(t_stat)
+    core = tuple(i for i in range(len(q)) if q[i] <= 0.05)
+    if core:
+        fallback: int | None = None
+        candidate = tuple(i for i in range(len(q)) if 0.05 < q[i] <= 0.20)
+    else:
+        fallback = int(np.argmin(p_vals))
+        candidate = tuple(i for i in range(len(q)) if 0.05 < q[i] <= 0.20 and i != fallback)
+    return TierScreen(q=q, sign=sign, core=core, candidate=candidate, fallback=fallback)
+
+
+def build_screened_edges(
+    screen: TierScreen, beta: np.ndarray
+) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor, Tensor]:
+    """Assemble sorted edge tensors from a ``TierScreen`` (candidate column ``i`` maps to node ``i + 1``)."""
+    rows: list[tuple[int, int, int, bool, bool, float, float]] = []
+    if screen.fallback is None:
+        for idx in screen.core:
+            rows.append((
+                idx + 1, syn.CPI, TIER_CORE, bool(beta[idx] != 0.0), False,
+                float(screen.q[idx]), float(screen.sign[idx]),
+            ))
+    else:
+        idx = screen.fallback
+        rows.append((
+            idx + 1, syn.CPI, TIER_CORE, bool(beta[idx] != 0.0), True,
+            float(screen.q[idx]), float(screen.sign[idx]),
+        ))
+    for idx in screen.candidate:
+        rows.append((
+            idx + 1, syn.CPI, TIER_CANDIDATE, bool(beta[idx] != 0.0), False,
+            float(screen.q[idx]), float(screen.sign[idx]),
+        ))
+    rows.sort(key=lambda r: (r[0], r[1]))
+    edge_index = torch.tensor([[r[0] for r in rows], [r[1] for r in rows]], dtype=torch.int64)
+    edge_tier = torch.tensor([r[2] for r in rows], dtype=torch.int64)
+    edge_is_true = torch.tensor([r[3] for r in rows], dtype=torch.bool)
+    edge_is_fallback = torch.tensor([r[4] for r in rows], dtype=torch.bool)
+    edge_q = torch.tensor([r[5] for r in rows], dtype=torch.float64)
+    edge_sign = torch.tensor([r[6] for r in rows], dtype=torch.float64)
+    return edge_index, edge_tier, edge_is_true, edge_is_fallback, edge_q, edge_sign
+
+
+def _screened_beta(kind: str) -> np.ndarray:
+    beta = np.zeros(syn.N - 1, dtype=np.float64)
+    if kind == "noise":
+        return beta
+    if kind == "moderate":
+        beta[:6] = 0.22
+        return beta
+    if kind == "strong":
+        beta[:6] = 0.22
+        beta[6] = 1.0
+        return beta
+    raise ValueError(f"unknown screened kind {kind!r}")
+
+
+def _draw_screened_split(
+    rng: np.random.Generator, n: int, beta: np.ndarray
+) -> tuple[Tensor, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    x = rng.standard_normal((n, syn.T, syn.N, syn.FEATURES))
+    s = syn._ar1(rng, n, syn.T, 0.8)
+    x[:, :, syn.CPI, 0] = s
+    for j in range(1, syn.N):
+        x[:, :, j, 0] = syn._ar1(rng, n, syn.T, 0.9)
+    sin1, cos1, sin2, cos2 = _calendar(rng, n)
+    for ch, v in zip(range(2, 6), (sin1, cos1, sin2, cos2), strict=True):
+        x[:, :, syn.CPI, ch] = v[:, None]
+    x[:, :, :, 1] = 1.0
+
+    cand_t = x[:, -1, 1:, 0].copy()
+    planted = cand_t @ beta
+    y = 0.7 * s[:, -1] + 0.5 * sin1 + 0.3 * cos1 + planted + np.sqrt(syn.NOISE_VAR) * rng.standard_normal(n)
+    feats = _head_columns(s, sin1, cos1, sin2, cos2)
+    true_cols = np.flatnonzero(beta != 0.0)
+    oracle = cand_t[:, true_cols]
+    return torch.tensor(x, dtype=torch.float32), feats, y, oracle, planted, cand_t
+
+
+def make_screened_fold(
+    seed: int,
+    kind: str,
+    *,
+    n_train: int = syn.B,
+    n_test: int = syn.N_TEST,
+) -> GraphFold:
+    """Frozen BH-screened two-tier fold with train-only screening and fallback rule."""
+    beta = _screened_beta(kind)
+    rng_train = np.random.default_rng(stream_seed("screened:train", seed))
+    rng_test = np.random.default_rng(stream_seed("screened:test", seed))
+    x_tr, f_tr, y_tr, o_tr, _, cand_tr = _draw_screened_split(rng_train, n_train, beta)
+    x_te, f_te, y_te, o_te, planted_te, _ = _draw_screened_split(rng_test, n_test, beta)
+
+    resid_y = residualise_on_head(f_tr, y_tr)
+    resid_c = residualise_on_head(f_tr, cand_tr)
+    screen = screen_tiers(resid_y, resid_c)
+    edge_index, edge_tier, edge_is_true, edge_is_fallback, edge_q, edge_sign = build_screened_edges(
+        screen, beta
+    )
+    return _build_fold(
+        x_train=x_tr,
+        x_test=x_te,
+        f_train=f_tr,
+        f_test=f_te,
+        y_train=y_tr,
+        y_test=y_te,
+        oracle_train=o_tr,
+        oracle_test=o_te,
+        planted_test=planted_te,
+        edge_index=edge_index,
+        edge_tier=edge_tier,
+        edge_is_true=edge_is_true,
+        edge_is_fallback=edge_is_fallback,
+        edge_q=edge_q,
+        edge_sign=edge_sign,
+        kind=kind,
+        generator="screened",
+    )
+
+
+def select_false_edge_nulls(
+    f_train: np.ndarray, y_train: np.ndarray, null_cand_train: np.ndarray
+) -> tuple[int, ...]:
+    """Return the sorted node IDs (in 2..29) of the three null candidates with largest |t| on train rows."""
+    resid_y = residualise_on_head(f_train, y_train)
+    resid_nulls = residualise_on_head(f_train, null_cand_train)
+    t_stat, _ = conditional_t_stats(resid_y, resid_nulls)
+    top3 = np.argsort(-np.abs(t_stat), kind="mergesort")[:3]
+    return tuple(sorted(int(idx) + 2 for idx in top3))
+
+
+def _draw_false_edge_split(
+    rng: np.random.Generator, n: int, coef: float, nbr_rho: float
+) -> tuple[Tensor, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    x = rng.standard_normal((n, syn.T, syn.N, syn.FEATURES))
+    s = syn._ar1(rng, n, syn.T, 0.8)
+    nbr = syn._ar1(rng, n, syn.T, nbr_rho)
+    x[:, :, syn.CPI, 0] = s
+    x[:, :, syn.NBR, 0] = nbr
+    for j in range(2, syn.N):
+        x[:, :, j, 0] = syn._ar1(rng, n, syn.T, 0.9)
+    sin1, cos1, sin2, cos2 = _calendar(rng, n)
+    for ch, v in zip(range(2, 6), (sin1, cos1, sin2, cos2), strict=True):
+        x[:, :, syn.CPI, ch] = v[:, None]
+    x[:, :, :, 1] = 1.0
+
+    nbr_t = nbr[:, -1].copy()
+    null_t = x[:, -1, 2:, 0].copy()
+    planted = coef * nbr_t
+    y = 0.7 * s[:, -1] + 0.5 * sin1 + 0.3 * cos1 + planted + np.sqrt(syn.NOISE_VAR) * rng.standard_normal(n)
+    feats = _head_columns(s, sin1, cos1, sin2, cos2)
+    return torch.tensor(x, dtype=torch.float32), feats, y, nbr_t[:, None], planted, null_t
+
+
+def make_false_edge_fold(
+    seed: int,
+    kind: str,
+    *,
+    n_train: int = syn.B,
+    n_test: int = syn.N_TEST,
+) -> GraphFold:
+    """True neighbour (node 1) plus the three highest-|t| null candidates into CPI in relation 0."""
+    if kind not in ("noise", "moderate", "strong"):
+        raise ValueError(f"unknown falseedge kind {kind!r}")
+    d066_kind = "signal" if kind == "moderate" else kind
+    coef = syn.COEF[d066_kind]
+    nbr_rho = syn.NBR_RHO[d066_kind]
+
+    rng_train = np.random.default_rng(stream_seed("falseedge:train", seed))
+    rng_test = np.random.default_rng(stream_seed("falseedge:test", seed))
+    x_tr, f_tr, y_tr, o_tr, _, null_tr = _draw_false_edge_split(rng_train, n_train, coef, nbr_rho)
+    x_te, f_te, y_te, o_te, planted_te, _ = _draw_false_edge_split(rng_test, n_test, coef, nbr_rho)
+
+    null_nodes = select_false_edge_nulls(f_tr, y_tr, null_tr)
+    sources = (syn.NBR, *null_nodes)
+    edge_index = torch.tensor([list(sources), [syn.CPI] * 4], dtype=torch.int64)
+    edge_tier = torch.zeros(4, dtype=torch.int64)
+    edge_is_true = torch.tensor([kind != "noise", False, False, False], dtype=torch.bool)
+    edge_is_fallback = torch.zeros(4, dtype=torch.bool)
+    return _build_fold(
+        x_train=x_tr,
+        x_test=x_te,
+        f_train=f_tr,
+        f_test=f_te,
+        y_train=y_tr,
+        y_test=y_te,
+        oracle_train=o_tr,
+        oracle_test=o_te,
+        planted_test=planted_te,
+        edge_index=edge_index,
+        edge_tier=edge_tier,
+        edge_is_true=edge_is_true,
+        edge_is_fallback=edge_is_fallback,
+        edge_q=None,
+        edge_sign=None,
+        kind=kind,
+        generator="falseedge",
+    )
+
+
+class BandCheck(NamedTuple):
+    name: str
+    observed: float
+    lower: float | None
+    upper: float | None
+    passed: bool
+
+
+@dataclass(frozen=True)
+class ScreenCheckResult:
+    seeds: tuple[int, ...]
+    n_seeds: int
+    discoveries: dict[str, dict[str, Any]]
+    fallback: dict[str, dict[str, Any]]
+    band_checks: tuple[BandCheck, ...]
+    all_passed: bool
+    generator_out_of_band: bool
+
+
+def _check_band(name: str, observed: float, lower: float | None, upper: float | None) -> BandCheck:
+    ok_low = True if lower is None else observed >= lower
+    ok_high = True if upper is None else observed <= upper
+    return BandCheck(name=name, observed=observed, lower=lower, upper=upper, passed=ok_low and ok_high)
+
+
+def run_screen_check(seeds: Sequence[int] = SCREEN_CHECK_SEEDS) -> ScreenCheckResult:
+    """No-fit screen check over ``SCREEN_CHECK_SEEDS`` producing discovery/fallback tables and band checks."""
+    seed_tuple = tuple(int(s) for s in seeds)
+    n_seeds = len(seed_tuple)
+    if n_seeds == 0:
+        raise ValueError("seeds must be non-empty")
+
+    discoveries: dict[str, dict[str, Any]] = {}
+    fallback: dict[str, dict[str, Any]] = {}
+
+    for regime in ("noise", "moderate", "strong"):
+        true_nodes = () if regime == "noise" else (
+            tuple(range(1, 7)) if regime == "moderate" else tuple(range(1, 8))
+        )
+        true_set = set(true_nodes)
+        any_q05 = 0
+        any_q10 = 0
+        any_q20 = 0
+        n_fallback = 0
+        fallback_true = 0
+        parent_core = {node: 0 for node in true_nodes}
+        parent_cand = {node: 0 for node in true_nodes}
+        parent_q_slice = {node: 0 for node in true_nodes}
+        fdp_slices: dict[str, list[float]] = {"q05": [], "q10": [], "q20": [], "q05_20": []}
+
+        for seed in seed_tuple:
+            # Train and test use independent streams, so n_test=1 yields the identical screen without wasted work.
+            fold = make_screened_fold(seed, regime, n_test=1)
+            assert fold.edge_q is not None
+            q_np = fold.edge_q.numpy()
+            src_np = fold.edge_index[0].numpy()
+            tier_np = fold.edge_tier.numpy()
+            true_np = fold.edge_is_true.numpy()
+            fb_np = fold.edge_is_fallback.numpy()
+
+            m05 = q_np <= 0.05
+            m10 = q_np <= 0.10
+            m20 = q_np <= 0.20
+            m05_20 = (q_np > 0.05) & (q_np <= 0.20)
+
+            any_q05 += int(bool(m05.any()))
+            any_q10 += int(bool(m10.any()))
+            any_q20 += int(bool(m20.any()))
+
+            for key, mask in (("q05", m05), ("q10", m10), ("q20", m20), ("q05_20", m05_20)):
+                count = int(mask.sum())
+                fdp_slices[key].append(0.0 if count == 0 else float((~true_np[mask]).sum()) / count)
+
+            if bool(fb_np.any()):
+                n_fallback += 1
+                fb_idx = int(np.flatnonzero(fb_np)[0])
+                if int(src_np[fb_idx]) in true_set:
+                    fallback_true += 1
+
+            core_nodes = set(int(s) for s in src_np[m05])
+            cand_nodes = set(int(s) for s in src_np[tier_np == TIER_CANDIDATE])
+            q_slice_nodes = set(int(s) for s in src_np[m05_20])
+            for node in true_nodes:
+                if node in core_nodes:
+                    parent_core[node] += 1
+                if node in cand_nodes:
+                    parent_cand[node] += 1
+                if node in q_slice_nodes:
+                    parent_q_slice[node] += 1
+
+        discoveries[regime] = {
+            "p_any_q05": any_q05 / n_seeds,
+            "p_any_q10": any_q10 / n_seeds,
+            "p_any_q20": any_q20 / n_seeds,
+            "mean_fdp": {k: float(np.mean(v)) for k, v in fdp_slices.items()},
+            "parents": {
+                node: {
+                    "core_rate": parent_core[node] / n_seeds,
+                    "candidate_rate": parent_cand[node] / n_seeds,
+                    "q_slice_rate": parent_q_slice[node] / n_seeds,
+                }
+                for node in true_nodes
+            },
+        }
+        fallback[regime] = {
+            "n_folds": n_seeds,
+            "n_fallback": n_fallback,
+            "fallback_share": n_fallback / n_seeds,
+            "fallback_true_count": fallback_true,
+            "fallback_true_share": (fallback_true / n_fallback) if n_fallback else float("nan"),
+        }
+
+    checks: list[BandCheck] = [
+        _check_band("noise_any_q05", discoveries["noise"]["p_any_q05"], None, 0.09),
+        _check_band("noise_any_q20", discoveries["noise"]["p_any_q20"], None, 0.275),
+        _check_band("noise_fallback_share", fallback["noise"]["fallback_share"], 0.91, None),
+    ]
+    for node in range(1, 7):
+        p_stats = discoveries["moderate"]["parents"][node]
+        checks.append(_check_band(f"moderate_parent_{node}_core", p_stats["core_rate"], 0.15, 0.60))
+        checks.append(_check_band(f"moderate_parent_{node}_candidate", p_stats["candidate_rate"], 0.15, 0.50))
+    checks.append(
+        _check_band("strong_parent_7_core", discoveries["strong"]["parents"][7]["core_rate"], 0.95, None)
+    )
+    band_checks = tuple(checks)
+    all_passed = all(c.passed for c in band_checks)
+    return ScreenCheckResult(
+        seeds=seed_tuple,
+        n_seeds=n_seeds,
+        discoveries=discoveries,
+        fallback=fallback,
+        band_checks=band_checks,
+        all_passed=all_passed,
+        generator_out_of_band=not all_passed,
+    )
+
+
+def format_screen_check(result: ScreenCheckResult) -> str:
+    """Format the two screen-check tables (Discoveries, Fallback) and band checks as Markdown."""
+    lines: list[str] = [
+        f"# Screen Check (`n_seeds={result.n_seeds}`, seeds `{result.seeds[0]}..{result.seeds[-1]}`)",
+        "",
+        f"Overall: `{'PASS' if result.all_passed else 'OUT_OF_BAND'}` "
+        f"(`generator_out_of_band={result.generator_out_of_band}`)",
+        "",
+        "## Table 1: Discoveries",
+        "",
+        "| Regime | Item | Core (`q <= .05`) | Candidate (tier 1) | Raw `(.05, .20]` | Any `q <= .20` |",
+        "|---|---|---:|---:|---:|---:|",
+        f"| noise | any discovery | {result.discoveries['noise']['p_any_q05']:.4f} | — | — | "
+        f"{result.discoveries['noise']['p_any_q20']:.4f} |",
+    ]
+    for regime in ("moderate", "strong"):
+        for node, stats in result.discoveries[regime]["parents"].items():
+            lines.append(
+                f"| {regime} | node {node} | {stats['core_rate']:.4f} | "
+                f"{stats['candidate_rate']:.4f} | {stats['q_slice_rate']:.4f} | — |"
+            )
+
+    lines.extend([
+        "",
+        "## Table 2: Fallback",
+        "",
+        "| Regime | Folds | Fallback folds | Fallback share | Fallback is true parent | True-parent share (of fallback) |",
+        "|---|---:|---:|---:|---:|---:|",
+    ])
+    for regime in ("noise", "moderate", "strong"):
+        fb = result.fallback[regime]
+        true_share = "n/a" if np.isnan(fb["fallback_true_share"]) else f"{fb['fallback_true_share']:.4f}"
+        lines.append(
+            f"| {regime} | {fb['n_folds']} | {fb['n_fallback']} | {fb['fallback_share']:.4f} | "
+            f"{fb['fallback_true_count']} | {true_share} |"
+        )
+
+    lines.extend([
+        "",
+        "## Band Checks",
+        "",
+        "| Check | Observed | Band | Status |",
+        "|---|---:|---|---|",
+    ])
+    for c in result.band_checks:
+        if c.lower is not None and c.upper is not None:
+            band = f"[{c.lower}, {c.upper}]"
+        elif c.lower is not None:
+            band = f">= {c.lower}"
+        else:
+            band = f"<= {c.upper}"
+        lines.append(f"| {c.name} | {c.observed:.4f} | {band} | {'PASS' if c.passed else 'MISS'} |")
+    return "\n".join(lines) + "\n"
+

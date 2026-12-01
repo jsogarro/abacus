@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import inspect
 from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 import numpy as np
+from scipy import stats as scipy_stats
 import torch
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -304,5 +307,314 @@ class LeakageGuard1AndDigestTests(unittest.TestCase):
         )
 
 
+def _independent_ols_t_p(
+    f_train: np.ndarray, y_train: np.ndarray, cand_train: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Full OLS y ~ 1 + f_train + c_j per candidate (independent check of FWL)."""
+    n_obs, n_cand = cand_train.shape
+    df = n_obs - 12
+    t_vals = np.empty(n_cand, dtype=np.float64)
+    p_vals = np.empty(n_cand, dtype=np.float64)
+    ones = np.ones(n_obs, dtype=np.float64)
+    for j in range(n_cand):
+        x = np.column_stack([ones, f_train, cand_train[:, j]])
+        coef, *_ = np.linalg.lstsq(x, y_train, rcond=None)
+        resid = y_train - x @ coef
+        sigma2 = float(resid @ resid) / df
+        xtx_inv = np.linalg.inv(x.T @ x)
+        se = float(np.sqrt(sigma2 * xtx_inv[-1, -1]))
+        t_vals[j] = float(coef[-1]) / se
+        p_vals[j] = float(2.0 * scipy_stats.t.sf(abs(t_vals[j]), df))
+    return t_vals, p_vals
+
+
+def _make_q_fixture(
+    n_obs: int, n_cand: int, target_p: dict[int, float], *, seed: int = 123
+) -> tuple[np.ndarray, np.ndarray]:
+    """Construct orthogonal residual arrays whose t-tests hit exact two-sided p-values."""
+    df = n_obs - 12
+    rng = np.random.default_rng(seed)
+    # Build orthonormal basis Q of size [n_obs, n_cand + 1] so each candidate is orthogonal to others.
+    q_mat, _ = np.linalg.qr(rng.standard_normal((n_obs, n_cand + 1)))
+    # Base noise vector lives on column n_cand; each candidate gets a controlled correlation with resid_y.
+    u_noise = q_mat[:, n_cand]
+    cand = q_mat[:, :n_cand].copy()
+    # We construct resid_y = u_noise + sum_j alpha_j * cand_j, then solve for exact r_j per candidate.
+    # For a single non-null or mutually orthogonal non-nulls, simpler: make y = u_noise (unit norm),
+    # and set cand_j = r_j * u_noise + sqrt(1 - r_j^2) * q_j so corr(y, cand_j) == r_j exactly!
+    resid_y = u_noise.copy()
+    for j in range(n_cand):
+        p_val = target_p.get(j, 0.9)
+        t_target = float(scipy_stats.t.isf(p_val / 2.0, df))
+        r_target = t_target / np.sqrt(df + t_target * t_target)
+        cand[:, j] = r_target * resid_y + np.sqrt(1.0 - r_target * r_target) * q_mat[:, j]
+    return resid_y, cand
+
+
+class BhAdjustAndScreenTiersTests(unittest.TestCase):
+    def test_bh_adjust_exact_example_and_edge_cases(self) -> None:
+        q = lg.bh_adjust([0.01, 0.04, 0.03, 0.5])
+        np.testing.assert_allclose(q, [0.04, 0.04 * 4 / 3, 0.04 * 4 / 3, 0.5], rtol=0, atol=1e-15)
+        self.assertEqual(lg.bh_adjust([]).shape, (0,))
+        np.testing.assert_allclose(lg.bh_adjust([0.02, 0.02]), [0.02, 0.02], atol=1e-15)
+        with self.assertRaises(ValueError):
+            lg.bh_adjust([-0.01, 0.5])
+        with self.assertRaises(ValueError):
+            lg.bh_adjust([0.5, 1.01])
+        with self.assertRaises(ValueError):
+            lg.bh_adjust([float("nan")])
+
+    def test_guard2_screen_tiers_accepts_train_arrays_only(self) -> None:
+        sig = inspect.signature(lg.screen_tiers)
+        self.assertEqual(list(sig.parameters), ["resid_train", "cand_resid_train"])
+
+    def test_screen_tiers_matches_independent_full_ols_and_tiers_disjoint(self) -> None:
+        gf = lg.make_screened_fold(5, "strong", n_train=109, n_test=20)
+        cand_train = gf.x_train[:, -1, 1:, 0].numpy().astype(np.float64)
+        t_ols, p_ols = _independent_ols_t_p(gf.f_train, gf.y_train, cand_train)
+        q_ols = lg.bh_adjust(p_ols)
+
+        resid_y = lg.residualise_on_head(gf.f_train, gf.y_train)
+        resid_c = lg.residualise_on_head(gf.f_train, cand_train)
+        screen = lg.screen_tiers(resid_y, resid_c)
+
+        np.testing.assert_allclose(screen.q, q_ols, rtol=1e-5, atol=1e-6)
+        np.testing.assert_array_equal(screen.sign, np.sign(t_ols))
+        core_set, cand_set = set(screen.core), set(screen.candidate)
+        self.assertTrue(core_set.isdisjoint(cand_set))
+        if screen.fallback is not None:
+            self.assertEqual(len(screen.core), 0)
+            self.assertNotIn(screen.fallback, cand_set)
+
+    def test_empty_core_fallback_and_q_008_fixture(self) -> None:
+        # Candidate 0 has p = 0.08 / 29 -> BH q == 0.08; candidate 1 has p = 0.16 * 2 / 29 -> BH q == 0.16.
+        resid_y, cand = _make_q_fixture(109, 29, {0: 0.08 / 29.0, 1: 0.16 * 2.0 / 29.0})
+        screen = lg.screen_tiers(resid_y, cand)
+        self.assertEqual(screen.core, ())
+        self.assertEqual(screen.fallback, 0)
+        self.assertAlmostEqual(float(screen.q[0]), 0.08, places=12)
+        self.assertAlmostEqual(float(screen.q[1]), 0.16, places=12)
+        self.assertNotIn(0, screen.candidate)
+        self.assertEqual(screen.candidate, (1,))
+
+        # Verify fold edge assembly puts node 1 (cand 0) in relation 0 as fallback, out of candidate, q == 0.08.
+        edges = lg.build_screened_edges(screen, np.zeros(29, dtype=np.float64))
+        edge_index, edge_tier, edge_is_true, edge_is_fallback, edge_q, edge_sign = edges
+        pairs = [(int(edge_index[0, i]), int(edge_index[1, i])) for i in range(edge_index.shape[1])]
+        self.assertEqual(pairs, [(1, 0), (2, 0)])
+        self.assertEqual(edge_tier.tolist(), [0, 1])
+        self.assertEqual(edge_is_fallback.tolist(), [True, False])
+        self.assertFalse(bool(edge_is_true.any()))
+        self.assertAlmostEqual(float(edge_q[0]), 0.08, places=12)
+        self.assertAlmostEqual(float(edge_q[1]), 0.16, places=12)
+        self.assertEqual(edge_sign.shape, (2,))
+
+        # Wrap into a GraphFold and verify edges_for("two"), edges_for("core"), edges_for("merged10").
+        base = lg.make_screened_fold(5, "noise", n_train=24, n_test=10)
+        gf = dataclasses.replace(
+            base,
+            edge_index=edge_index,
+            edge_tier=edge_tier,
+            edge_is_true=edge_is_true,
+            edge_is_fallback=edge_is_fallback,
+            edge_q=edge_q,
+            edge_sign=edge_sign,
+        )
+        e_two = lg.edges_for(gf, "two")
+        self.assertEqual(_edge_pairs(e_two), [(1, 0), (2, 0)])
+        self.assertEqual(e_two.edge_type.tolist(), [0, 1])
+        self.assertAlmostEqual(float(e_two.edge_q[0]), 0.08, places=12)
+
+        e_core = lg.edges_for(gf, "core")
+        self.assertEqual(_edge_pairs(e_core), [(1, 0)])
+        self.assertEqual(e_core.edge_type.tolist(), [0])
+
+        e_m10 = lg.edges_for(gf, "merged10")
+        self.assertEqual(_edge_pairs(e_m10), [(1, 0)])
+        self.assertEqual(e_m10.edge_type.tolist(), [0])
+
+    def test_merged10_uses_fallback_when_no_q_le_010(self) -> None:
+        # Smallest q == 0.18 (> 0.10): merged10 must fall back to the fallback edge in rel 0.
+        resid_y, cand = _make_q_fixture(109, 29, {3: 0.18 / 29.0})
+        screen = lg.screen_tiers(resid_y, cand)
+        self.assertEqual(screen.core, ())
+        self.assertEqual(screen.fallback, 3)
+        self.assertEqual(screen.candidate, ())
+        self.assertAlmostEqual(float(screen.q[3]), 0.18, places=12)
+
+        edges = lg.build_screened_edges(screen, np.zeros(29, dtype=np.float64))
+        base = lg.make_screened_fold(5, "noise", n_train=24, n_test=10)
+        gf = dataclasses.replace(
+            base,
+            edge_index=edges[0],
+            edge_tier=edges[1],
+            edge_is_true=edges[2],
+            edge_is_fallback=edges[3],
+            edge_q=edges[4],
+            edge_sign=edges[5],
+        )
+        e_m10 = lg.edges_for(gf, "merged10")
+        self.assertEqual(_edge_pairs(e_m10), [(4, 0)])
+        self.assertEqual(e_m10.edge_type.tolist(), [0])
+        self.assertAlmostEqual(float(e_m10.edge_q[0]), 0.18, places=12)
+
+
+class ScreenedFoldTests(unittest.TestCase):
+    def test_frozen_label_equation_betas_and_oracle_per_regime(self) -> None:
+        noise = lg.make_screened_fold(5, "noise", n_train=109, n_test=120)
+        mod = lg.make_screened_fold(5, "moderate", n_train=109, n_test=120)
+        strong = lg.make_screened_fold(5, "strong", n_train=109, n_test=120)
+
+        for gf in (noise, mod, strong):
+            self.assertEqual(gf.generator, "screened")
+            self.assertTrue(torch.all(gf.x_train[:, :, :, 1] == 1.0))
+            self.assertTrue(torch.all(gf.x_test[:, :, :, 1] == 1.0))
+            self.assertIsNotNone(gf.edge_q)
+            self.assertIsNotNone(gf.edge_sign)
+
+        # Oracle column counts: 0 (noise), 6 (moderate: nodes 1..6), 7 (strong: nodes 1..7).
+        self.assertEqual(noise.oracle_train.shape, (109, 0))
+        self.assertEqual(noise.oracle_test.shape, (120, 0))
+        self.assertEqual(mod.oracle_train.shape, (109, 6))
+        self.assertEqual(mod.oracle_test.shape, (120, 6))
+        self.assertEqual(strong.oracle_train.shape, (109, 7))
+        self.assertEqual(strong.oracle_test.shape, (120, 7))
+
+        # Shared RNG streams across regimes let us verify exact beta vectors on train and test.
+        np.testing.assert_array_equal(noise.planted_test, np.zeros(120))
+        np.testing.assert_allclose(mod.y_train - noise.y_train, 0.22 * mod.oracle_train.sum(axis=1), atol=1e-12)
+        np.testing.assert_allclose(mod.y_test - noise.y_test, mod.planted_test, atol=1e-12)
+        np.testing.assert_allclose(mod.planted_test, 0.22 * mod.oracle_test.sum(axis=1), atol=1e-12)
+        np.testing.assert_allclose(strong.y_train - mod.y_train, 1.0 * strong.oracle_train[:, 6], atol=1e-12)
+        np.testing.assert_allclose(strong.y_test - mod.y_test, 1.0 * strong.oracle_test[:, 6], atol=1e-12)
+        np.testing.assert_allclose(
+            strong.planted_test,
+            0.22 * strong.oracle_test[:, :6].sum(axis=1) + 1.0 * strong.oracle_test[:, 6],
+            atol=1e-12,
+        )
+
+        # Independent OLS oracle check on all three regimes.
+        for gf in (noise, mod, strong):
+            a = np.column_stack([np.ones(len(gf.y_train)), gf.f_train, gf.oracle_train])
+            b = np.column_stack([np.ones(len(gf.y_test)), gf.f_test, gf.oracle_test])
+            pred = b @ np.linalg.lstsq(a, gf.y_train, rcond=None)[0]
+            self.assertAlmostEqual(lg.oracle_mse(gf), float(np.mean((pred - gf.y_test) ** 2)), places=12)
+
+        # True-edge flags match true parent set for each regime.
+        self.assertFalse(bool(noise.edge_is_true.any()))
+        for gf, true_nodes in ((mod, set(range(1, 7))), (strong, set(range(1, 8)))):
+            for i in range(gf.edge_index.shape[1]):
+                src = int(gf.edge_index[0, i])
+                self.assertEqual(bool(gf.edge_is_true[i]), src in true_nodes)
+
+    def test_screened_held_out_invariance_and_unknown_kind(self) -> None:
+        a = lg.make_screened_fold(5, "moderate", n_train=109, n_test=200)
+        b = lg.make_screened_fold(5, "moderate", n_train=109, n_test=7)
+        self.assertTrue(torch.equal(a.x_train, b.x_train))
+        np.testing.assert_array_equal(a.y_train, b.y_train)
+        self.assertTrue(torch.equal(a.edge_index, b.edge_index))
+        self.assertTrue(torch.equal(a.edge_tier, b.edge_tier))
+        self.assertTrue(torch.equal(a.edge_is_fallback, b.edge_is_fallback))
+        self.assertTrue(torch.equal(a.edge_q, b.edge_q))
+        self.assertTrue(torch.equal(a.edge_sign, b.edge_sign))
+
+        # Guard 1: replacing held-out draws (same n_test, different test stream) leaves screen byte-identical.
+        orig_stream_seed = lg.stream_seed
+
+        def alt_test_stream(component: str, seed: int) -> int:
+            return orig_stream_seed(component, 999 if component.endswith(":test") else seed)
+
+        with mock.patch.object(lg, "stream_seed", side_effect=alt_test_stream):
+            c = lg.make_screened_fold(5, "moderate", n_train=109, n_test=200)
+        self.assertFalse(np.array_equal(a.y_test, c.y_test))
+        self.assertTrue(torch.equal(a.edge_index, c.edge_index))
+        self.assertTrue(torch.equal(a.edge_tier, c.edge_tier))
+        self.assertTrue(torch.equal(a.edge_is_fallback, c.edge_is_fallback))
+        self.assertTrue(torch.equal(a.edge_q, c.edge_q))
+        self.assertTrue(torch.equal(a.edge_sign, c.edge_sign))
+
+        with self.assertRaises(ValueError):
+            lg.make_screened_fold(5, "signal", n_train=24, n_test=10)
+
+
+class FalseEdgeFoldTests(unittest.TestCase):
+    def test_four_edges_top_abs_t_nulls_and_held_out_invariance(self) -> None:
+        for kind, coef in (("noise", 0.0), ("moderate", 1.0), ("strong", 2.0)):
+            gf = lg.make_false_edge_fold(5, kind, n_train=109, n_test=100)
+            self.assertEqual(gf.generator, "falseedge")
+            self.assertEqual(gf.kind, kind)
+            self.assertTrue(torch.all(gf.x_train[:, :, :, 1] == 1.0))
+            self.assertIsNone(gf.edge_q)
+            self.assertIsNone(gf.edge_sign)
+            self.assertFalse(bool(gf.edge_is_fallback.any()))
+
+            # Exactly four in-edges into CPI, all in relation 0: node 1 + 3 nulls.
+            pairs = [(int(gf.edge_index[0, i]), int(gf.edge_index[1, i])) for i in range(gf.edge_index.shape[1])]
+            self.assertEqual(len(pairs), 4)
+            self.assertTrue(all(dst == 0 for _, dst in pairs))
+            self.assertEqual(pairs[0], (1, 0))
+            self.assertEqual(gf.edge_tier.tolist(), [0, 0, 0, 0])
+            self.assertEqual(gf.edge_is_true.tolist(), [kind != "noise", False, False, False])
+
+            # Independently verify the 3 nulls are the top-|t| nulls on train rows.
+            null_cand_train = gf.x_train[:, -1, 2:, 0].numpy().astype(np.float64)
+            t_ols, _ = _independent_ols_t_p(gf.f_train, gf.y_train, null_cand_train)
+            top3 = sorted(int(idx) + 2 for idx in np.argsort(-np.abs(t_ols), kind="mergesort")[:3])
+            self.assertEqual([src for src, _ in pairs[1:]], top3)
+
+            # Oracle is node 1's origin value; planted_test == coef * oracle_test[:, 0].
+            self.assertEqual(gf.oracle_train.shape, (109, 1))
+            np.testing.assert_allclose(gf.planted_test, coef * gf.oracle_test[:, 0], atol=1e-12)
+
+            # edges_for("two") keeps all 4 edges in relation 0 and equals "core"; "merged10" raises.
+            e_two = lg.edges_for(gf, "two")
+            e_core = lg.edges_for(gf, "core")
+            self.assertTrue(_edges_equal(e_two, e_core))
+            self.assertEqual(len(_edge_pairs(e_two)), 4)
+            self.assertTrue(torch.all(e_two.edge_type == 0))
+            self.assertIsNone(e_two.edge_q)
+            with self.assertRaises(ValueError):
+                lg.edges_for(gf, "merged10")
+
+            # Held-out invariance: replacing held-out rows with fresh draws leaves selection byte-identical.
+            orig_stream_seed = lg.stream_seed
+
+            def alt_test_stream(component: str, seed: int) -> int:
+                return orig_stream_seed(component, 999 if component.endswith(":test") else seed)
+
+            with mock.patch.object(lg, "stream_seed", side_effect=alt_test_stream):
+                gf_alt = lg.make_false_edge_fold(5, kind, n_train=109, n_test=100)
+            self.assertFalse(np.array_equal(gf.y_test, gf_alt.y_test))
+            self.assertTrue(torch.equal(gf.edge_index, gf_alt.edge_index))
+            self.assertTrue(torch.equal(gf.edge_tier, gf_alt.edge_tier))
+            self.assertTrue(torch.equal(gf.edge_is_true, gf_alt.edge_is_true))
+
+        with self.assertRaises(ValueError):
+            lg.make_false_edge_fold(5, "signal", n_train=24, n_test=10)
+
+
+class ScreenCheckTests(unittest.TestCase):
+    def test_screen_check_structure_tables_and_band_checks(self) -> None:
+        result = lg.run_screen_check(seeds=(1000, 1001, 1002, 1003, 1004))
+        self.assertEqual(result.n_seeds, 5)
+        self.assertIn("noise", result.discoveries)
+        self.assertIn("moderate", result.discoveries)
+        self.assertIn("strong", result.discoveries)
+        self.assertEqual(sorted(result.discoveries["moderate"]["parents"]), list(range(1, 7)))
+        self.assertEqual(sorted(result.discoveries["strong"]["parents"]), list(range(1, 8)))
+        for regime in ("noise", "moderate", "strong"):
+            fb = result.fallback[regime]
+            self.assertEqual(fb["n_folds"], 5)
+            self.assertGreaterEqual(fb["fallback_share"], 0.0)
+            self.assertLessEqual(fb["fallback_share"], 1.0)
+        # 2 noise discovery + 1 noise fallback + 6*2 moderate parents + 1 strong node 7 = 16 checks.
+        self.assertEqual(len(result.band_checks), 16)
+        self.assertEqual(result.generator_out_of_band, not result.all_passed)
+        rendered = lg.format_screen_check(result)
+        self.assertIn("Discoveries", rendered)
+        self.assertIn("Fallback", rendered)
+
+
 if __name__ == "__main__":
     unittest.main()
+
