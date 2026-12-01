@@ -22,7 +22,6 @@ import d066_leakdown as leak  # noqa: E402
 import d066_paired as paired  # noqa: E402
 import lg_readings as lgr_read  # noqa: E402
 import lg_registry as lgr  # noqa: E402
-import lg_synthetic as lgs  # noqa: E402
 
 
 class Group1PairReadingsTests(unittest.TestCase):
@@ -449,51 +448,28 @@ class Group1ModelAndLinearReadingsTests(unittest.TestCase):
         ens_mse = float(np.mean((y_te - ens_pred) ** 2))
         self.assertNotAlmostEqual(rand_row.mse, ens_mse, places=3)
 
-    def test_linear_two_stage_mediated_and_real_twohop_fold(self) -> None:
-        rng = np.random.default_rng(31)
-        b_tr, n_te, n_lags, n_nodes = 50, 40, 4, 7
-        x_tr = rng.standard_normal((b_tr, n_lags, n_nodes, 2))
-        x_te = rng.standard_normal((n_te, n_lags, n_nodes, 2))
-        x_tr[:, -1, 1, 0] = 1.5 * x_tr[:, -1, 4, 0] + 0.05 * rng.standard_normal(b_tr)
-        x_te[:, -1, 1, 0] = 1.5 * x_te[:, -1, 4, 0] + 0.05 * rng.standard_normal(n_te)
-        x_tr[:, -1, 2, 0] = -1.2 * x_tr[:, -1, 5, 0] + 0.05 * rng.standard_normal(b_tr)
-        x_te[:, -1, 2, 0] = -1.2 * x_te[:, -1, 5, 0] + 0.05 * rng.standard_normal(n_te)
-        f_tr = rng.standard_normal((b_tr, 2))
-        f_te = rng.standard_normal((n_te, 2))
-        y_tr = 0.4 * f_tr[:, 0] + 2.0 * x_tr[:, -1, 1, 0] + 1.5 * x_tr[:, -1, 2, 0]
-        y_te = 0.4 * f_te[:, 0] + 2.0 * x_te[:, -1, 1, 0] + 1.5 * x_te[:, -1, 2, 0]
+    def test_l2stage_not_applicable(self) -> None:
+        # A3 decision: no generator has a parent that depends on its in-neighbours, so L.2stage
+        # returns not_applicable with reason no_mediated_path on every generator and computes nothing.
+        class _MustNotTouch:
+            def __getattr__(self, name: str) -> object:
+                raise AssertionError(f"L.2stage must compute nothing, but accessed {name!r}")
 
-        fold_data = lgr_read.LinearFoldArrays(
-            x_train=x_tr,
-            x_test=x_te,
-            f_train=f_tr,
-            f_test=f_te,
-            y_train=y_tr,
-            y_test=y_te,
-            pred_oracle=y_te.copy(),
-            regime="strong",
-        )
-        res = lgr_read.fit_linear_two_stage_row(fold_data, {1: (4,), 2: (5,), 3: (6,)})
-        self.assertEqual(res.row_name, "L.2stage")
-        self.assertLess(res.ratio_vs_ols, 0.1)
-        self.assertGreater(res.share, 0.9)
+        sentinel = _MustNotTouch()
+        for gen in lgr.A3_GENERATORS:
+            res = lgr_read.fit_linear_two_stage_row(
+                sentinel, {1: (4,), 2: (5,)}, generator=gen
+            )
+            self.assertEqual(res.row_name, "L.2stage")
+            self.assertEqual(res.status, "not_applicable")
+            self.assertEqual(res.reason, "no_mediated_path")
+            self.assertEqual(res.generator, gen)
+            self.assertIsNone(res.mse)
+            self.assertIsNone(res.ratio_vs_ols)
+            self.assertIsNone(res.share)
 
-        # On the actual make_two_hop_fold (P1-P3 are iid N(0,1)), Stage 1 has zero population
-        # slope on P so L.2stage stays finite and near OLS start (does not leak held-out rows).
-        twohop = lgs.make_two_hop_fold(5, "strong", n_train=24, n_test=12)
-        th_arrays = lgr_read.LinearFoldArrays(
-            x_train=twohop.x_train.numpy(),
-            x_test=twohop.x_test.numpy(),
-            f_train=twohop.f_train,
-            f_test=twohop.f_test,
-            y_train=twohop.y_train,
-            y_test=twohop.y_test,
-            pred_oracle=lgs.oracle_predict(twohop),
-            regime="strong",
-        )
-        res_th = lgr_read.fit_linear_two_stage_row(th_arrays, {1: (4,), 2: (5,), 3: (6,)})
-        self.assertTrue(math.isfinite(res_th.mse))
-        self.assertTrue(math.isfinite(res_th.ratio_vs_ols))
+        with self.assertRaises(ValueError):
+            lgr_read.fit_linear_two_stage_row(None, None, generator="unknown_gen")
 
 
 class Group2AttnPermTests(unittest.TestCase):

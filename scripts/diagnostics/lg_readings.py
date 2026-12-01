@@ -907,82 +907,37 @@ def fit_linear_rand_row(
     )
 
 
-def _stage1_oof_and_test(
-    x_tr: np.ndarray,
-    x_te: np.ndarray,
-    parent: int,
-    nbrs: tuple[int, ...],
-) -> tuple[np.ndarray, np.ndarray]:
-    p_target_tr = x_tr[:, -1, parent, 0] if x_tr.ndim == 4 else x_tr[:, -1, parent]
-    feat_tr = _extract_value_lags(x_tr, nbrs)
-    feat_te = _extract_value_lags(x_te, nbrs)
-    # Cross-fit Stage 1 predictions on train so Stage 2 is trained on out-of-sample parent fits.
-    n_train = len(p_target_tr)
-    idx = np.arange(n_train)
-    oof_p = np.zeros(n_train, dtype=np.float64)
-    for k in range(XFIT_FOLDS):
-        val_mask = (idx % XFIT_FOLDS) == k
-        fit_k = leak.fit_ridge_loocv(
-            feat_tr[~val_mask], p_target_tr[~val_mask], feat_tr[val_mask], alphas=leak.RIDGE_ALPHAS
-        )
-        oof_p[val_mask] = fit_k.pred_test
-    fit_full = leak.fit_ridge_loocv(feat_tr, p_target_tr, feat_te, alphas=leak.RIDGE_ALPHAS)
-    return oof_p, fit_full.pred_test
+REASON_NO_MEDIATED_PATH = "no_mediated_path"
+
+
+@dataclass(frozen=True)
+class TwoStageLinearReading:
+    """L.2stage (P9) reading: always not_applicable (no generator has a parent depending on in-neighbours)."""
+
+    row_name: str
+    status: str
+    reason: str
+    generator: str | None = None
+    mse: float | None = None
+    ratio_vs_ols: float | None = None
+    share: float | None = None
 
 
 def fit_linear_two_stage_row(
-    fold: LinearFoldArrays,
-    parent_in_neighbors: Mapping[int, Sequence[int]],
+    _fold: object = None,
+    _parent_in_neighbors: object = None,
     *,
+    generator: str | None = None,
     row_name: str = "L.2stage",
-) -> LinearRowReading:
-    """L.2stage (P9): cross-fitted Stage 1 ridge of parent origin on in-neighbours, then Stage 2 CPI ridge."""
-    y_tr = _as_1d_f64(fold.y_train, "y_train")
-    y_te = _as_1d_f64(fold.y_test, "y_test")
-    ols_tr, ols_te = _resolve_ols_start(fold)
-    mse_ols = _mse(y_te, ols_te)
-    mse_oracle = (
-        None if fold.pred_oracle is None else _mse(y_te, _as_1d_f64(fold.pred_oracle, "pred_oracle"))
-    )
-
-    x_tr = _to_numpy(fold.x_train)
-    x_te = _to_numpy(fold.x_test)
-    parents = tuple(sorted(p for p, nbrs in parent_in_neighbors.items() if nbrs))
-    if not parents:
-        pred_te = ols_te.copy()
-        selected_alpha: float | None = None
-    else:
-        stage1_tr_cols: list[np.ndarray] = []
-        stage1_te_cols: list[np.ndarray] = []
-        for parent in parents:
-            nbrs = tuple(sorted({int(n) for n in parent_in_neighbors[parent]}))
-            oof_p, pred_p = _stage1_oof_and_test(x_tr, x_te, parent, nbrs)
-            stage1_tr_cols.append(oof_p)
-            stage1_te_cols.append(pred_p)
-        z_tr = np.column_stack(stage1_tr_cols)
-        z_te = np.column_stack(stage1_te_cols)
-        fit_cpi = leak.fit_ridge_loocv(z_tr, y_tr - ols_tr, z_te, alphas=leak.RIDGE_ALPHAS)
-        selected_alpha = float(fit_cpi.selected_alpha)
-        pred_te = ols_te + fit_cpi.pred_test
-
-    mse_val = _mse(y_te, pred_te)
-    share_val = (
-        None
-        if (fold.regime == "noise" or mse_oracle is None)
-        else paired.recoverable_share(mse_ols, mse_val, mse_oracle)
-    )
-    return LinearRowReading(
+) -> TwoStageLinearReading:
+    """L.2stage (P9): returns not_applicable/no_mediated_path on every generator without computing."""
+    if generator is not None and generator not in lgr.A3_GENERATORS:
+        raise ValueError(f"unknown generator: {generator!r}")
+    return TwoStageLinearReading(
         row_name=row_name,
-        neighbor_nodes=parents,
-        selected_alpha=selected_alpha,
-        c_raw=1.0,
-        c=1.0,
-        pred_ols_start=ols_te,
-        pred_test=pred_te,
-        mse=mse_val,
-        mse_ols_start=mse_ols,
-        ratio_vs_ols=mse_val / mse_ols,
-        share=share_val,
+        status=STATUS_NOT_APPLICABLE,
+        reason=REASON_NO_MEDIATED_PATH,
+        generator=generator,
     )
 
 
