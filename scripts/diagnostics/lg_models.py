@@ -440,13 +440,43 @@ def extract_value_lags(x: Tensor, lags: int) -> Tensor:
 class ValueLagExtractor(nn.Module):
     """Parameter-free causal extractor turning ``[B, T, N, F]`` into ``[B, T, N, lags]``."""
 
-    def __init__(self, horizon: int) -> None:
+    mean: Tensor | None
+    scale: Tensor | None
+
+    def __init__(
+        self,
+        horizon: int,
+        *,
+        mean: Tensor | None = None,
+        scale: Tensor | None = None,
+    ) -> None:
         super().__init__()
         self.horizon = horizon
         self.lags = receptive_field(KERNEL_SIZE, dilations_for_horizon(horizon))
+        if (mean is None) != (scale is None):
+            raise ValueError("mean and scale must both be provided or both be None")
+        self.register_buffer("mean", None if mean is None else mean.detach().clone().to(torch.float32))
+        self.register_buffer("scale", None if scale is None else scale.detach().clone().to(torch.float32))
+
+    @classmethod
+    def from_train(cls, horizon: int, x_train: Tensor) -> ValueLagExtractor:
+        """Fit per-node channel-0 mean and population SD strictly on training rows."""
+        if x_train.dim() != 4 or x_train.shape[-1] < 1:
+            raise ValueError("expected x_train of shape [batch, time, nodes, features >= 1]")
+        vals = x_train[..., VALUE].to(torch.float64)
+        mean = vals.mean(dim=(0, 1))
+        sd = vals.std(dim=(0, 1), correction=0)
+        scale = torch.where(sd > 0, sd, torch.ones_like(sd))
+        return cls(horizon, mean=mean, scale=scale)
 
     def forward(self, x: Tensor) -> Tensor:
-        return extract_value_lags(x, self.lags)
+        if x.dim() != 4 or x.shape[-1] < 1:
+            raise ValueError("expected input of shape [batch, time, nodes, features >= 1]")
+        values = x[..., VALUE]
+        if self.mean is not None and self.scale is not None:
+            values = (values - self.mean) / self.scale
+        padded = functional.pad(values.permute(0, 2, 1), (self.lags - 1, 0))
+        return padded.unfold(-1, self.lags, 1).permute(0, 2, 1, 3)
 
 
 class DirectLagOutput(NamedTuple):
@@ -793,11 +823,13 @@ def _copy_matching_tensors(dst: nn.Module, src: nn.Module) -> None:
                 dst_tensor.copy_(src_tensor)
 
 
-def _build_encoder(spec: CellSpec, seed: int, v1_encoder: CausalTCN, cfg: syn.FitConfig) -> nn.Module:
+def _build_encoder(
+    spec: CellSpec, seed: int, v1_encoder: CausalTCN, cfg: syn.FitConfig, x_train: Tensor
+) -> nn.Module:
     if spec.encoder == "tcn" and spec.hidden == cfg.hidden:
         return v1_encoder
     if spec.encoder == "direct_lags":
-        return ValueLagExtractor(syn.HORIZON)
+        return ValueLagExtractor.from_train(syn.HORIZON, x_train)
     torch.manual_seed(lgs.stream_seed(f"encoder:{spec.encoder}:{spec.hidden}", seed))
     if spec.encoder == "tcn":
         enc: nn.Module = CausalTCN(syn.FEATURES, syn.HORIZON, spec.hidden)
@@ -865,7 +897,9 @@ def _build_readout(spec: CellSpec, seed: int, v1_decoder: MLPDecoder, cfg: syn.F
         _copy_matching_tensors(dec, v1_decoder)
         return dec
     if spec.readout == "hopwise_mlp":
-        return HopwiseMLPDecoder(spec.hidden, dropout=cfg.dropout)
+        dec = HopwiseMLPDecoder(spec.hidden, dropout=cfg.dropout)
+        _copy_matching_tensors(dec, v1_decoder)
+        return dec
     if spec.readout == "linear":
         skip_width = (
             receptive_field(KERNEL_SIZE, dilations_for_horizon(syn.HORIZON))
@@ -907,7 +941,7 @@ def build_cell(
     saved_rng = torch.get_rng_state()
 
     try:
-        encoder = _build_encoder(spec, seed, v1_encoder, cfg)
+        encoder = _build_encoder(spec, seed, v1_encoder, cfg, fold.x_train)
         rgat = _build_rgat(spec, seed, v1_rgat, cfg)
         decoder = _build_readout(spec, seed, v1_decoder, cfg)
     finally:

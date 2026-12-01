@@ -1,10 +1,12 @@
 """Unit tests for Wave 1 light-graph model components."""
 from __future__ import annotations
 
+import dataclasses
 import inspect
-import sys
-import unittest
 from pathlib import Path
+import sys
+from typing import cast
+import unittest
 
 import torch
 
@@ -13,7 +15,7 @@ sys.path.insert(0, str(PROJECT / "src"))
 sys.path.insert(0, str(PROJECT / "scripts" / "diagnostics"))
 
 from abacus_core.model import training  # noqa: E402
-from abacus_core.model.decoder import STGNN  # noqa: E402
+from abacus_core.model.decoder import MLPDecoder, STGNN  # noqa: E402
 from abacus_core.model.rgat import RGATStack, RelationalGraphAttention  # noqa: E402
 from abacus_core.model.tcn import CausalTCN  # noqa: E402
 import d066_synthetic as syn  # noqa: E402
@@ -649,6 +651,13 @@ class RegistryAndBuildCellTests(unittest.TestCase):
         subset_digest = lgm.registry_sha256(lgm.REGISTRY[:-1])
         self.assertNotEqual(digest1, subset_digest)
 
+        # Changing one cell option changes the registry hash.
+        mutated = tuple(
+            dataclasses.replace(s, options=(("out_weight_decay", 2.0),)) if s.name == "A0W" else s
+            for s in lgm.REGISTRY
+        )
+        self.assertNotEqual(digest1, lgm.registry_sha256(mutated))
+
     def test_non_network_cells_raise_on_build_cell(self) -> None:
         fold = lgs.from_d066(syn.make_fold(5, "noise", n_train=24, n_test=12))
         cfg = syn.FitConfig(epochs=2)
@@ -681,10 +690,15 @@ class RegistryAndBuildCellTests(unittest.TestCase):
             built[spec.name] = (model, head, rng_after)
             forward_shas[spec.name] = syn._state_sha256(model, head)
 
-        # Post-construction RNG state equals S (A00's state) for every built cell.
-        ref_rng = built["A00"][2]
+        # Capture the expected post-construction RNG state S independently by replaying d066's exact sequence.
+        torch.manual_seed(5)
+        _ = syn.build_head(cast(syn.Fold, fold))
+        _ = CausalTCN(syn.FEATURES, syn.HORIZON, cfg.hidden)
+        _ = RGATStack(cfg.hidden, dropout=cfg.dropout)
+        _ = MLPDecoder(cfg.hidden, dropout=cfg.dropout)
+        ref_rng = torch.get_rng_state().clone()
         for name, (_, _, rng_after) in built.items():
-            self.assertTrue(torch.equal(rng_after, ref_rng), f"RNG state diverged for {name}")
+            self.assertTrue(torch.equal(rng_after, ref_rng), f"RNG state diverged from d066 S for {name}")
 
         # R-GAT tensors hash-equal across every hidden-16 single-head free-weight 16->16 cell.
         rgat_keys = tuple(name for name, _ in built["A00"][0].rgat.named_parameters())
@@ -707,6 +721,14 @@ class RegistryAndBuildCellTests(unittest.TestCase):
         s_mlp_dec = built["S-mlp"][0].decoder
         assert isinstance(s_mlp_dec, lgm.ResidualMLPReadout)
         self.assertEqual(_module_sha(s_mlp_dec.mlp), ref_mlp_sha)
+
+        # A0H's name/shape-matching decoder tensors equal A00's bit for bit (hidden.bias, out.weight, out.bias).
+        a00_dec = built["A00"][0].decoder
+        a0h_dec = built["A0H"][0].decoder
+        assert isinstance(a00_dec, MLPDecoder) and isinstance(a0h_dec, lgm.HopwiseMLPDecoder)
+        self.assertTrue(torch.equal(a0h_dec.hidden.bias, a00_dec.hidden.bias))
+        self.assertTrue(torch.equal(a0h_dec.out.weight, a00_dec.out.weight))
+        self.assertTrue(torch.equal(a0h_dec.out.bias, a00_dec.out.bias))
 
         # TCN tensors equal across A00, A0W, A0S, A0H, A01 and all G cells.
         ref_tcn_sha = _module_sha(built["A00"][0].encoder)
@@ -761,6 +783,48 @@ class RegistryAndBuildCellTests(unittest.TestCase):
             self.assertTrue(torch.isfinite(out.pred).all(), spec.name)
             expected_zero = model.target_mean + lin[:, None]
             self.assertTrue(torch.equal(out_zero.pred, expected_zero), spec.name)
+
+    def test_s_direct_standardises_channel_0_from_train_rows_only(self) -> None:
+        base_fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        # Shift and scale training channel 0 per node so standardisation is measurably non-identity.
+        x_tr = base_fold.x_train.clone()
+        x_tr[..., 0] = x_tr[..., 0] * 3.5 + 10.0
+        x_te = base_fold.x_test.clone()
+        x_te_extreme = x_te.clone()
+        x_te_extreme[..., 0] = x_te_extreme[..., 0] * 100.0 - 500.0
+        fold_a = dataclasses.replace(base_fold, x_train=x_tr, x_test=x_te)
+        fold_b = dataclasses.replace(base_fold, x_train=x_tr, x_test=x_te_extreme)
+        cfg = syn.FitConfig(epochs=2)
+
+        spec = lgm.cell_spec("S-direct")
+        model_a, _, _ = lgm.build_cell(spec, fold_a, 5, cfg)
+        model_b, _, _ = lgm.build_cell(spec, fold_b, 5, cfg)
+        enc_a = model_a.encoder
+        enc_b = model_b.encoder
+        assert isinstance(enc_a, lgm.ValueLagExtractor) and isinstance(enc_b, lgm.ValueLagExtractor)
+        self.assertEqual(_param_count(enc_a), 0)
+        assert enc_a.mean is not None and enc_a.scale is not None
+        assert enc_b.mean is not None and enc_b.scale is not None
+
+        # Test-row values do not affect the standardisation buffers or encoded outputs on identical inputs.
+        self.assertTrue(torch.equal(enc_a.mean, enc_b.mean))
+        self.assertTrue(torch.equal(enc_a.scale, enc_b.scale))
+        self.assertTrue(torch.equal(enc_a(x_te), enc_b(x_te)))
+
+        # Train-only per-node standardisation gives mean ~ 0 and population SD ~ 1 on training lags at origin.
+        origin_lags = enc_a(x_tr)[:, -1, :, :]  # [B, N, 31]
+        torch.testing.assert_close(origin_lags.mean(dim=(0, 2)), torch.zeros(x_tr.shape[2]), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(
+            origin_lags.std(dim=(0, 2), correction=0), torch.ones(x_tr.shape[2]), atol=1e-5, rtol=1e-5
+        )
+
+        # Constant channel-0 node uses scale 1 (no NaN/Inf).
+        x_const = x_tr.clone()
+        x_const[:, :, 0, 0] = 7.0
+        enc_const = lgm.ValueLagExtractor.from_train(syn.HORIZON, x_const)
+        out_const = enc_const(x_const)
+        self.assertTrue(torch.isfinite(out_const).all())
+        self.assertTrue(torch.equal(out_const[:, :, 0, :], torch.zeros_like(out_const[:, :, 0, :])))
 
 
 class OptimizerGroupTests(unittest.TestCase):
