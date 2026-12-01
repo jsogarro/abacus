@@ -18,15 +18,33 @@ from typing import TypedDict, Unpack
 
 import numpy as np
 
-GENERATION_VERSION = "a3-rev9-v1"
+GENERATION_VERSION = "a3-rev11-a4-rev1-v1"
 
 T1_GENERATORS: tuple[str, ...] = ("known1hop", "twohop", "falseedge", "screened")
 A3_GENERATORS: tuple[str, ...] = (*T1_GENERATORS, "nonlin")
 SCREENED_LIKE: tuple[str, ...] = ("screened", "nonlin")
 REGIMES: tuple[str, ...] = ("noise", "moderate", "strong")
 SAMPLE_SIZES: tuple[int, ...] = (109, 218, 436)
-EXECUTABLE_TIERS: tuple[str, ...] = ("T1", "T2a", "T2b", "T3", "T4a")
-ALL_TIERS: tuple[str, ...] = ("T1", "T2a", "T2b", "T3", "T4a", "T4b", "T4c", "T4d")
+CONFIRM_SEEDS: tuple[int, ...] = tuple(range(11, 21))
+REPLICATION_SEEDS: tuple[int, ...] = tuple(range(21, 31))
+A3_BASE_TIERS: tuple[str, ...] = ("T1", "T2a", "T2b", "T3", "T4a")
+A4_PACKAGE_TIERS: tuple[str, ...] = ("PkgH", "PkgH-B", "PkgJ")
+REPLICATION_TIER = "A4-Rep"
+EXECUTABLE_TIERS: tuple[str, ...] = ("T1", "PkgH", "PkgH-B", "PkgJ")
+ALL_TIERS: tuple[str, ...] = (
+    "T1",
+    "PkgH",
+    "PkgH-B",
+    "PkgJ",
+    "A4-Rep",
+    "T2a",
+    "T2b",
+    "T3",
+    "T4a",
+    "T4b",
+    "T4c",
+    "T4d",
+)
 SEEDS = 10
 DRAWS = 3
 XFIT_FOLDS = 5
@@ -61,6 +79,35 @@ P11: Mapping[str, str] = MappingProxyType({
     "G": "t",
     "N": "x",
     "AB": "a1",
+})
+HSTAR: Mapping[str, str] = MappingProxyType({
+    **V1,
+    "E": "l1",
+    "R": "lin",
+    "G": "t",
+    "N": "x",
+    "AB": "a1",
+    "B": "b2",
+    "EA": "e1",
+    "AN": "rjt",
+})
+H_CHOICES: tuple[str, ...] = ("E", "R", "G", "N", "AB", "B", "EA", "AN")
+H_NEEDS_T: tuple[str, ...] = ("N", "B")
+_H_VARIANTS: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "E": ("dir", "l6"),
+    "D": ("d24", "d32"),
+    "H": ("h2c", "h2a", "h2g"),
+    "W": ("p10", "p30"),
+    "R": ("gam", "rml"),
+    "AN": ("frz", "rfz"),
+    "RN": ("r1",),
+    "EW": ("u1",),
+})
+_J_ARCHS: Mapping[str, tuple[str, str]] = MappingProxyType({
+    "v1": ("tcn", "mlp"),
+    "A10": ("l6", "mlp"),
+    "A01": ("tcn", "lin"),
+    "A11": ("l6", "lin"),
 })
 ARCH_FACTORS: tuple[str, ...] = ("E", "R", "S", "D", "AN", "NE", "I", "W", "RN")
 RANDOM_G: frozenset[str] = frozenset({"rand", "rk2", "rk3"})
@@ -139,6 +186,10 @@ APPLICABILITY_A3: Mapping[str, object] = MappingProxyType({
         "rjt": "rjt_head_fit",
     },
     "cuts_twohop_strong": {
+        "PkgH": (),
+        "PkgH-B": (),
+        "PkgJ": (),
+        "A4-Rep": (),
         "T2a": {"m": ("NC1", "NC2"), "t": ("NC1", "NC2"), "c": ("NC1",), "q": ()},
         "T2b": (),
         "T3": (),
@@ -148,6 +199,10 @@ APPLICABILITY_A3: Mapping[str, object] = MappingProxyType({
         "T4d": (),
     },
     "status_rules": {
+        "PkgH": {"status": "exploratory", "legacy_candidate": False},
+        "PkgH-B": {"status": "exploratory", "legacy_candidate": False},
+        "PkgJ": {"status": "exploratory", "legacy_candidate": False},
+        "A4-Rep": {"status": "exploratory", "legacy_candidate": False},
         "T2a": {"status": "exploratory", "legacy_candidate": False},
         "T2b": {"status": "exploratory", "legacy_candidate": False},
         "T3": {"status": "exploratory", "legacy_candidate": False},
@@ -792,7 +847,7 @@ def _build_t2_entries(tier: str, gcfg: Sequence[tuple[str, str, str]]) -> tuple[
                 status="exploratory",
                 sample_size=109,
                 generators=A3_GENERATORS,
-                executable=True,
+                executable=False,
                 kind="factorial",
             )
         )
@@ -830,7 +885,7 @@ def _build_t3_entries() -> tuple[CellEntry, ...]:
                 status="exploratory",
                 sample_size=109,
                 generators=A3_GENERATORS,
-                executable=True,
+                executable=False,
                 kind="factorial",
                 design_row=row_idx,
                 level_not_run=level_not_run(raw),
@@ -861,7 +916,7 @@ def _build_t4a_entries(known_ids: frozenset[str]) -> tuple[CellEntry, ...]:
                 status="exploratory",
                 sample_size=109,
                 generators=A3_GENERATORS,
-                executable=True,
+                executable=False,
                 kind="factorial",
             )
         )
@@ -878,7 +933,7 @@ def _build_t4a_entries(known_ids: frozenset[str]) -> tuple[CellEntry, ...]:
                 status="reference",
                 sample_size=109,
                 generators=A3_GENERATORS,
-                executable=True,
+                executable=False,
                 kind="gonly",
                 anchor=anchor_name,
             )
@@ -958,10 +1013,238 @@ def earlier_tier_canonical_strings() -> frozenset[str]:
     base = _base_tiers()
     return frozenset(
         c.canonical_str
-        for tier in EXECUTABLE_TIERS
+        for tier in A3_BASE_TIERS
         for c in base[tier]
         if c.kind not in ("reference_r1", "gonly")
     )
+
+
+def package_h_named_cells() -> Mapping[str, dict[str, str]]:
+    """Return the 41 named Package H cells (H*, leave-one-out, add-one-in, variants, controls)."""
+    cells: dict[str, dict[str, str]] = {"H*": make_levels(HSTAR)}
+    for fac in H_CHOICES:
+        cells[f"H*-{fac}"] = make_levels(HSTAR, **{fac: V1[fac]})
+        add: dict[str, str] = {fac: HSTAR[fac]}
+        if fac in H_NEEDS_T:
+            add["G"] = "t"
+        cells[f"v1+{fac}"] = make_levels(V1, **add)
+    cells["v1+G=t"] = make_levels(V1, G="t")
+    for fac, vals in _H_VARIANTS.items():
+        for val in vals:
+            cells[f"H*.{fac}={val}"] = make_levels(HSTAR, **{fac: val})
+    for s_val in ("w1", "w10", "w100"):
+        cells[f"H24.{s_val}"] = make_levels(HSTAR, R="mlp", S=s_val)
+    for g_val in ("c", "none", "zero", "q", "m"):
+        cells[f"H*.G={g_val}"] = make_levels(HSTAR, G=g_val)
+    return cells
+
+
+def package_j_named_cells() -> Mapping[str, dict[str, str]]:
+    """Return the 124 named Package J cells (arch x edge set, attention before EA, anchors/NE/RN)."""
+    cells: dict[str, dict[str, str]] = {}
+    for arch_name, (e_val, r_val) in _J_ARCHS.items():
+        for g_val in FACTORS["G"]:
+            cells[f"{arch_name}.G={g_val}"] = make_levels(E=e_val, R=r_val, G=g_val)
+    for g_val, n_val, ab_val, sc_val, ea_val in itertools.product(
+        ("c", "t"), FACTORS["N"], FACTORS["AB"], FACTORS["SC"], FACTORS["EA"]
+    ):
+        key = f"A11.G={g_val}.{n_val}.{ab_val}.{sc_val}.{ea_val}"
+        cells[key] = make_levels(E="l6", R="lin", G=g_val, N=n_val, AB=ab_val, SC=sc_val, EA=ea_val)
+    anchor_bases = {
+        "v1": dict(V1),
+        "A11m": make_levels(E="l6", R="lin", G="m"),
+        "A11t": make_levels(E="l6", R="lin", G="t"),
+    }
+    for base_name, base_lv in anchor_bases.items():
+        for fac, val in (("AN", "rfz"), ("AN", "rjt"), ("NE", "n1"), ("RN", "r1")):
+            cells[f"{base_name}.{fac}={val}"] = make_levels(base_lv, **{fac: val})
+    return cells
+
+
+def _dedup_package_entries(
+    tier: str, named_cells: Mapping[str, Mapping[str, str]]
+) -> tuple[CellEntry, ...]:
+    seen: dict[str, tuple[dict[str, str], tuple[str, ...]]] = {}
+    for raw in named_cells.values():
+        can = canonicalize(raw)
+        cstr = canonical_string(can)
+        if cstr not in seen:
+            seen[cstr] = (can, level_not_run(raw))
+    return tuple(
+        CellEntry(
+            tier=tier,
+            index=idx,
+            name=cstr,
+            canonical_str=cstr,
+            tuple_id=tuple_id(cstr),
+            levels=MappingProxyType(can),
+            status="exploratory",
+            sample_size=109,
+            generators=A3_GENERATORS,
+            executable=True,
+            kind="factorial",
+            level_not_run=lnr,
+        )
+        for idx, (cstr, (can, lnr)) in enumerate(seen.items())
+    )
+
+
+def _build_pkg_h_b_entries() -> tuple[CellEntry, ...]:
+    entries: list[CellEntry] = []
+    for bsize in (218, 436):
+        for raw in (HSTAR, V1):
+            can = canonicalize(raw)
+            cstr = canonical_string(can, sample_size=bsize)
+            entries.append(
+                CellEntry(
+                    tier="PkgH-B",
+                    index=len(entries),
+                    name=cstr,
+                    canonical_str=cstr,
+                    tuple_id=tuple_id(cstr),
+                    levels=MappingProxyType(can),
+                    status="exploratory",
+                    sample_size=bsize,
+                    generators=A3_GENERATORS,
+                    executable=True,
+                    kind="factorial",
+                    level_not_run=level_not_run(raw),
+                )
+            )
+    return tuple(entries)
+
+
+def _build_a4_replication_entries(
+    t1: Sequence[CellEntry],
+    pkg_h: Sequence[CellEntry],
+    pkg_hb: Sequence[CellEntry],
+    pkg_j: Sequence[CellEntry],
+) -> tuple[CellEntry, ...]:
+    seen: set[str] = set()
+    entries: list[CellEntry] = []
+    for cell in (*t1, *pkg_h, *pkg_hb, *pkg_j):
+        if cell.kind == "reference_r1" or cell.canonical_str in seen:
+            continue
+        seen.add(cell.canonical_str)
+        entries.append(
+            CellEntry(
+                tier=REPLICATION_TIER,
+                index=len(entries),
+                name=cell.canonical_str,
+                canonical_str=cell.canonical_str,
+                tuple_id=cell.tuple_id,
+                levels=cell.levels,
+                status="exploratory",
+                sample_size=cell.sample_size,
+                generators=A3_GENERATORS,
+                executable=False,
+                kind="factorial",
+                level_not_run=cell.level_not_run,
+            )
+        )
+    return tuple(entries)
+
+
+@lru_cache(maxsize=1)
+def _a4_tiers() -> Mapping[str, tuple[CellEntry, ...]]:
+    pkg_h = _dedup_package_entries("PkgH", package_h_named_cells())
+    pkg_hb = _build_pkg_h_b_entries()
+    pkg_j = _dedup_package_entries("PkgJ", package_j_named_cells())
+    a4_rep = _build_a4_replication_entries(_base_tiers()["T1"], pkg_h, pkg_hb, pkg_j)
+    return MappingProxyType({
+        "PkgH": pkg_h,
+        "PkgH-B": pkg_hb,
+        "PkgJ": pkg_j,
+        REPLICATION_TIER: a4_rep,
+    })
+
+
+@dataclass(frozen=True)
+class SealedLeadList:
+    """Committed lead list required before executing replication tier ``A4-Rep`` (seeds 21-30)."""
+
+    leads: tuple[str, ...]
+    discovery_manifest_sha256: str
+    lead_list_sha256: str
+
+
+def _lead_list_digest(leads: Sequence[str], discovery_manifest_sha256: str) -> str:
+    payload = {
+        "discovery_manifest_sha256": discovery_manifest_sha256,
+        "leads": sorted(set(leads)),
+    }
+    return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+
+
+def seal_lead_list(
+    leads: Sequence[str], *, discovery_manifest_sha256: str
+) -> SealedLeadList:
+    """Seal a non-empty list of A4 discovery lead canonical IDs against a discovery manifest."""
+    if not discovery_manifest_sha256.strip():
+        raise ValueError("discovery_manifest_sha256 must be non-empty")
+    unique = tuple(sorted(set(leads)))
+    if not unique:
+        raise ValueError("lead list must contain at least one lead canonical ID")
+    valid_ids = {c.canonical_str for c in _a4_tiers()[REPLICATION_TIER]}
+    unknown = [cid for cid in unique if cid not in valid_ids]
+    if unknown:
+        raise ValueError(f"unknown lead ID(s) not in A4 replication pool: {unknown[:3]}")
+    return SealedLeadList(
+        leads=unique,
+        discovery_manifest_sha256=discovery_manifest_sha256,
+        lead_list_sha256=_lead_list_digest(unique, discovery_manifest_sha256),
+    )
+
+
+def verify_sealed_lead_list(lead_list: SealedLeadList) -> None:
+    """Verify integrity and membership of a sealed replication lead list."""
+    if not lead_list.leads or not lead_list.discovery_manifest_sha256.strip():
+        raise ValueError("sealed lead list is empty or missing discovery_manifest_sha256")
+    expected = _lead_list_digest(lead_list.leads, lead_list.discovery_manifest_sha256)
+    if lead_list.lead_list_sha256 != expected:
+        raise ValueError("sealed lead list SHA-256 mismatch")
+    valid_ids = {c.canonical_str for c in _a4_tiers()[REPLICATION_TIER]}
+    unknown = [cid for cid in lead_list.leads if cid not in valid_ids]
+    if unknown:
+        raise ValueError(f"unknown lead ID(s) in sealed lead list: {unknown[:3]}")
+
+
+def build_replication_queue(
+    *,
+    lead_list: SealedLeadList | None = None,
+    seeds: Sequence[int] = REPLICATION_SEEDS,
+) -> tuple[tuple[int, CellEntry], ...]:
+    """Build the seeds 21-30 replication queue; refuses to execute without a valid sealed lead list."""
+    if lead_list is None:
+        raise ValueError("replication tier A4-Rep refuses to execute without a sealed lead list")
+    verify_sealed_lead_list(lead_list)
+    if tuple(int(s) for s in seeds) != REPLICATION_SEEDS:
+        raise ValueError(
+            f"replication queue requires exact REPLICATION_SEEDS {REPLICATION_SEEDS}, got {tuple(seeds)}"
+        )
+    lead_set = set(lead_list.leads)
+    out: list[tuple[int, CellEntry]] = []
+    for idx, cell in iter_tier(REPLICATION_TIER):
+        if cell.canonical_str not in lead_set:
+            continue
+        out.append((
+            idx,
+            CellEntry(
+                tier=cell.tier,
+                index=cell.index,
+                name=cell.name,
+                canonical_str=cell.canonical_str,
+                tuple_id=cell.tuple_id,
+                levels=cell.levels,
+                status=cell.status,
+                sample_size=cell.sample_size,
+                generators=cell.generators,
+                executable=True,
+                kind=cell.kind,
+                level_not_run=cell.level_not_run,
+            ),
+        ))
+    return tuple(out)
 
 
 # ---- Bounded-memory T4d canonical-shell DP and unranking ----
@@ -1134,8 +1417,10 @@ def _t4d_index() -> _T4dIndex:
 
 def tier_size(tier: str) -> int:
     """Total number of ``(index, CellEntry)`` records in ``tier``."""
-    if tier in EXECUTABLE_TIERS:
+    if tier in A3_BASE_TIERS:
         return len(_base_tiers()[tier])
+    if tier in (*A4_PACKAGE_TIERS, REPLICATION_TIER):
+        return len(_a4_tiers()[tier])
     if tier in ("T4b", "T4c"):
         return len(_t4b_t4c_tiers()[tier])
     if tier == "T4d":
@@ -1147,8 +1432,13 @@ def iter_tier(tier: str, *, start_index: int = 0) -> Iterator[tuple[int, CellEnt
     """Yield ``(index, CellEntry)`` for ``tier`` in fixed deterministic order from ``start_index``."""
     if start_index < 0:
         raise ValueError(f"start_index must be >= 0, got {start_index}")
-    if tier in EXECUTABLE_TIERS:
+    if tier in A3_BASE_TIERS:
         entries = _base_tiers()[tier]
+        for idx in range(start_index, len(entries)):
+            yield idx, entries[idx]
+        return
+    if tier in (*A4_PACKAGE_TIERS, REPLICATION_TIER):
+        entries = _a4_tiers()[tier]
         for idx in range(start_index, len(entries)):
             yield idx, entries[idx]
         return
@@ -1212,13 +1502,14 @@ def iter_t4d_chunks(
 def build_executable_queue(
     *, tiers: Sequence[str] = EXECUTABLE_TIERS
 ) -> tuple[tuple[int, CellEntry], ...]:
-    """Build the executable run queue; refuses T4b onward and any non-109 sample size."""
+    """Build the executable run queue for A4 (T1 + PkgH + PkgH-B + PkgJ only)."""
     out: list[tuple[int, CellEntry]] = []
     for tier in tiers:
         if tier not in EXECUTABLE_TIERS:
             raise ValueError(f"tier {tier!r} is outside executable ceiling {EXECUTABLE_TIERS}")
+        allowed_b = (218, 436) if tier == "PkgH-B" else (109,)
         for idx, cell in iter_tier(tier):
-            if not cell.executable or cell.sample_size != 109:
+            if not cell.executable or cell.sample_size not in allowed_b:
                 raise ValueError(f"non-executable cell in queue: {cell.tier}/{cell.name}")
             out.append((idx, cell))
     return tuple(out)
@@ -1277,6 +1568,11 @@ def registry_sha256(
         "factor_order": list(FACTOR_ORDER),
         "v1": dict(V1),
         "p11": dict(P11),
+        "hstar": dict(HSTAR),
+        "h_choices": list(H_CHOICES),
+        "h_needs_t": list(H_NEEDS_T),
+        "h_variants": {k: list(v) for k, v in _H_VARIANTS.items()},
+        "j_archs": {k: list(v) for k, v in _J_ARCHS.items()},
         "collapse_rules": dict(_COLLAPSE_RULES_META),
         "i3_at_b2": bool(i3_at_b2),
         "combination_definitions": dict(_COMBINATION_DEFS_META),
@@ -1286,6 +1582,11 @@ def registry_sha256(
             "screened_like": list(SCREENED_LIKE),
             "regimes": list(REGIMES),
             "sample_sizes": list(SAMPLE_SIZES),
+            "confirm_seeds": list(CONFIRM_SEEDS),
+            "replication_seeds": list(REPLICATION_SEEDS),
+            "a3_base_tiers": list(A3_BASE_TIERS),
+            "a4_package_tiers": list(A4_PACKAGE_TIERS),
+            "replication_tier": REPLICATION_TIER,
             "executable_tiers": list(EXECUTABLE_TIERS),
             "all_tiers": list(ALL_TIERS),
             "seeds": SEEDS,
@@ -1520,7 +1821,7 @@ def _apply_bundle_reads(
     for gen in A3_GENERATORS:
         row = {
             tier: int(reports[tier]["incremental_by_generator"][gen])  # type: ignore[index]
-            for tier in EXECUTABLE_TIERS
+            for tier in A3_BASE_TIERS
         }
         row["total"] = sum(row.values())
         row["t1_keys_read_by_later_tiers"] = SEEDS * sum(
@@ -1561,7 +1862,7 @@ def count_tiers(*, i3_at_b2: bool = False) -> dict[str, object]:
     out["panels"] = panels
     cum: dict[str, int] = {}
     running = 0
-    for tier in EXECUTABLE_TIERS:
+    for tier in A3_BASE_TIERS:
         running += int(all_reports[tier]["incremental"])  # type: ignore[arg-type]
         cum[tier] = running
     out["cumulative_incremental_B109"] = cum
@@ -1569,3 +1870,97 @@ def count_tiers(*, i3_at_b2: bool = False) -> dict[str, object]:
     out["id_count"] = len(sorted_ids)
     out["id_list_sha256"] = hashlib.sha256("\n".join(sorted_ids).encode("utf-8")).hexdigest()
     return out
+
+
+def _count_pkg_h_b(
+    pkg_hb: Sequence[CellEntry], *, i3_at_b2: bool
+) -> tuple[dict[str, object], set[FitKey]]:
+    h28_keys: set[FitKey] = set()
+    for bsize in (218, 436):
+        acc = _TierAccumulator(set())
+        for cell in pkg_hb:
+            if cell.sample_size == bsize:
+                acc.add_cell(cell, include_controls=True, i3_at_b2=i3_at_b2)
+        h28_keys |= acc.keys | acc.control_keys | _comparator_keys(bsize, i3_at_b2=i3_at_b2)
+    by_gen = Counter(k.generator for k in h28_keys)
+    by_kind = Counter(("cut" if "|" in k.edge_token else k.kind) for k in h28_keys)
+    rep: dict[str, object] = {
+        "cells": len(pkg_hb),
+        "incremental": SEEDS * len(h28_keys),
+        "incremental_by_kind": {k: SEEDS * v for k, v in sorted(by_kind.items())},
+        "incremental_by_generator": {g: SEEDS * by_gen[g] for g in A3_GENERATORS},
+    }
+    return rep, h28_keys
+
+
+def _count_a3_reuse_from_packages(
+    base: Mapping[str, tuple[CellEntry, ...]],
+    t1_keys: set[FitKey],
+    pkg_keys: set[FitKey],
+    *,
+    i3_at_b2: bool,
+) -> tuple[dict[str, int], int]:
+    _, a3_tiers_keys = _count_exploratory_tiers(base, t1_keys, i3_at_b2=i3_at_b2)
+    seen = set(t1_keys)
+    saved: dict[str, int] = {}
+    for tier in ("T2a", "T2b", "T3", "T4a"):
+        inc = a3_tiers_keys[tier] - seen
+        saved[tier] = SEEDS * len(inc & pkg_keys)
+        seen |= a3_tiers_keys[tier]
+    saved["total"] = sum(saved.values())
+    saved["package_keys_outside_A3_T1_T4a"] = SEEDS * len(pkg_keys - seen)
+    a3_exec_check = SEEDS * len(seen) + SEEDS * len(REGIMES)
+    return saved, a3_exec_check
+
+
+def count_a4_packages(*, i3_at_b2: bool = False) -> dict[str, object]:
+    """Compute exact per-package, per-generator, and A3-reuse counts matching A4 section 0/8."""
+    base = _base_tiers()
+    a4 = _a4_tiers()
+    t1_rep, t1_keys = _count_t1(base, i3_at_b2=i3_at_b2)
+    t1_ids = {c.canonical_str for c in base["T1"] if c.kind != "reference_r1"}
+    comp_nl = {k for k in _comparator_keys(109, i3_at_b2=i3_at_b2) if k.generator == "nonlin"}
+
+    h_acc = _TierAccumulator(set(t1_keys))
+    for cell in a4["PkgH"]:
+        h_acc.add_cell(cell, include_controls=True, i3_at_b2=i3_at_b2)
+    h_acc.control_keys |= comp_nl
+    h_ids = {c.canonical_str for c in a4["PkgH"]}
+    h_rep: dict[str, object] = {
+        **h_acc.summarize(len(a4["PkgH"])),
+        "named_cells": len(package_h_named_cells()),
+        "distinct_canonical_cells": len(h_ids),
+        "cells_also_in_T1": len(h_ids & t1_ids),
+    }
+
+    hb_rep, h28_keys = _count_pkg_h_b(a4["PkgH-B"], i3_at_b2=i3_at_b2)
+
+    j_acc = _TierAccumulator(t1_keys | h_acc.keys | h28_keys)
+    for cell in a4["PkgJ"]:
+        j_acc.add_cell(cell, include_controls=True, i3_at_b2=i3_at_b2)
+    j_ids = {c.canonical_str for c in a4["PkgJ"]}
+    j_rep: dict[str, object] = {
+        **j_acc.summarize(len(a4["PkgJ"])),
+        "named_cells": len(package_j_named_cells()),
+        "distinct_canonical_cells": len(j_ids),
+        "cells_also_in_T1": len(j_ids & t1_ids),
+        "cells_also_in_PkgH": len(j_ids & h_ids),
+    }
+
+    pkg_keys = h_acc.keys | h28_keys | j_acc.keys
+    total_inc = (
+        int(t1_rep["incremental"])  # type: ignore[arg-type]
+        + int(h_rep["incremental"])  # type: ignore[arg-type]
+        + int(hb_rep["incremental"])  # type: ignore[arg-type]
+        + int(j_rep["incremental"])  # type: ignore[arg-type]
+    )
+    a3_saved, a3_check = _count_a3_reuse_from_packages(base, t1_keys, pkg_keys, i3_at_b2=i3_at_b2)
+    return {
+        "T1": t1_rep,
+        "PkgH": h_rep,
+        "PkgH-B": hb_rep,
+        "PkgJ": j_rep,
+        "A4_total_incremental_incl_T1": total_inc,
+        "A3_fleet_reuse_same_class": a3_saved,
+        "A3_T1_T4a_check": a3_check,
+    }
