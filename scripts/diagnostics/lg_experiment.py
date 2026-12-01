@@ -422,6 +422,52 @@ class _FailedContext:
     seconds: float
 
 
+_NUMERICAL_FIT_ERRORS = (
+    np.linalg.LinAlgError,
+    FloatingPointError,
+    ArithmeticError,
+    ValueError,
+    RuntimeError,
+)
+
+
+def _check_closed_form_finite(pred_raw: np.ndarray, pred_cal: np.ndarray, mse_raw: float) -> None:
+    if not (bool(np.isfinite(pred_raw).all()) and bool(np.isfinite(pred_cal).all()) and math.isfinite(mse_raw)):
+        raise FloatingPointError("non-finite closed-form prediction output")
+
+
+def _control_failed_result(
+    cell: str,
+    fold: lgs.GraphFold,
+    seed: int,
+    base_arrays: tuple[str, str, np.ndarray, np.ndarray],
+    exc: Exception,
+    seconds: float,
+) -> CellResult:
+    cut_name, init_sha, pred_ols_start, pred_oracle = base_arrays
+    status = _STATUS_FAILED_NONFINITE if isinstance(exc, FloatingPointError) else _STATUS_FAILED_ERROR
+    return CellResult(
+        registry="control",
+        generator=fold.generator,
+        regime=fold.kind,
+        seed=seed,
+        cell=cell,
+        cut=cut_name,
+        fold_sha256=fold.fold_sha256,
+        y_test_sha256=fold.y_test_sha256,
+        init_sha=init_sha,
+        trained_sha=None,
+        status=status,
+        y_test=fold.y_test.copy(),
+        pred_ols_start=pred_ols_start.copy(),
+        pred_oracle=pred_oracle.copy(),
+        error_type=type(exc).__name__,
+        epoch_failed=None,
+        seconds=seconds,
+        peak_rss_bytes=_peak_rss_bytes(),
+    )
+
+
 def _failed_result(ctx: _FailedContext) -> CellResult:
     return CellResult(
         registry=ctx.spec.registry,
@@ -982,19 +1028,41 @@ def fit_gated(
     else:
         g_test_scaled = (c_f32 * base.g_test).astype(np.float32, copy=False)
         g_train_scaled = (c_f32 * base.g_train).astype(np.float32, copy=False)
-    # Match STGNN.forward float32 addition order so c=1 reproduces base.pred_raw bit for bit.
-    pred_raw = ((mean_f32 + scale_f32 * g_test_scaled) + base.linear_terms).astype(
-        np.float32, copy=False
-    )
-    pred_head_train = (mean_f32 + base.linear_terms_train).astype(np.float32, copy=False)
-    pred_cal, cal_alpha, cal_slope, cal_intercept = _calibrate_predictions(
-        fold, pred_head_train, base.pred_head, g_train_scaled, g_test_scaled
-    )
-    metrics = _score_metrics(
-        _ScoreInputs(
-            fold.kind, fold.y_test, base.pred_ols_start, base.pred_oracle, pred_raw, pred_cal
+    try:
+        # Match STGNN.forward float32 addition order so c=1 reproduces base.pred_raw bit for bit.
+        pred_raw = ((mean_f32 + scale_f32 * g_test_scaled) + base.linear_terms).astype(
+            np.float32, copy=False
         )
-    )
+        pred_head_train = (mean_f32 + base.linear_terms_train).astype(np.float32, copy=False)
+        pred_cal, cal_alpha, cal_slope, cal_intercept = _calibrate_predictions(
+            fold, pred_head_train, base.pred_head, g_train_scaled, g_test_scaled
+        )
+        metrics = _score_metrics(
+            _ScoreInputs(
+                fold.kind, fold.y_test, base.pred_ols_start, base.pred_oracle, pred_raw, pred_cal
+            )
+        )
+        _check_closed_form_finite(pred_raw, pred_cal, metrics.mse_raw)
+    except _NUMERICAL_FIT_ERRORS as exc:
+        return _failed_result(
+            _FailedContext(
+                spec=spec,
+                fold=fold,
+                seed=seed,
+                cut_name=base.cut,
+                init_sha=base.init_sha,
+                pred_ols_start=base.pred_ols_start.copy(),
+                pred_oracle=base.pred_oracle.copy(),
+                status=(
+                    _STATUS_FAILED_NONFINITE
+                    if isinstance(exc, FloatingPointError)
+                    else _STATUS_FAILED_ERROR
+                ),
+                error_type=type(exc).__name__,
+                epoch_failed=None,
+                seconds=time.monotonic() - t0,
+            )
+        )
     return CellResult(
         registry=spec.registry,
         generator=fold.generator,
@@ -1127,42 +1195,64 @@ def fit_ridge_reference(
     resid_tr = fold.y_train.astype(np.float64) - ols_tr.astype(np.float64)
     nbrs = _cpi_in_neighbors(fold)
 
-    if not nbrs:
-        g_train = np.zeros(len(fold.y_train), dtype=np.float32)
-        g_test = np.zeros(len(fold.y_test), dtype=np.float32)
-        oof_g: np.ndarray | None = np.zeros(len(fold.y_train), dtype=np.float64)
-        oof_r: np.ndarray | None = resid_tr.copy()
-        oof_s: np.ndarray | None = np.full(len(fold.y_train), scale_f64, dtype=np.float64)
-        c_raw, c_val = 0.0, 0.0
-    else:
-        feat_tr = _node_value_lags(fold.x_train, nbrs)
-        feat_te = _node_value_lags(fold.x_test, nbrs)
-        ridge_full = leak.fit_ridge_loocv(feat_tr, resid_tr, feat_te, alphas=leak.RIDGE_ALPHAS)
-        g_train = (_ridge_predict_train(ridge_full, feat_tr) / scale_f64).astype(np.float32)
-        g_test = (ridge_full.pred_test / scale_f64).astype(np.float32)
-        if fixed_c is not None:
-            oof_g, oof_r, oof_s = None, None, None
-            c_raw, c_val = float(fixed_c), float(fixed_c)
+    try:
+        if not nbrs:
+            g_train = np.zeros(len(fold.y_train), dtype=np.float32)
+            g_test = np.zeros(len(fold.y_test), dtype=np.float32)
+            oof_g: np.ndarray | None = np.zeros(len(fold.y_train), dtype=np.float64)
+            oof_r: np.ndarray | None = resid_tr.copy()
+            oof_s: np.ndarray | None = np.full(len(fold.y_train), scale_f64, dtype=np.float64)
+            c_raw, c_val = 0.0, 0.0
         else:
-            oof_g, oof_r, oof_s = _run_ridge_xfit(fold, XFIT_FOLDS)
-            c_raw, c_val = _compute_xfit_c(oof_g, oof_r, oof_s, C_SHRINK_MAX)
+            feat_tr = _node_value_lags(fold.x_train, nbrs)
+            feat_te = _node_value_lags(fold.x_test, nbrs)
+            ridge_full = leak.fit_ridge_loocv(feat_tr, resid_tr, feat_te, alphas=leak.RIDGE_ALPHAS)
+            g_train = (_ridge_predict_train(ridge_full, feat_tr) / scale_f64).astype(np.float32)
+            g_test = (ridge_full.pred_test / scale_f64).astype(np.float32)
+            if fixed_c is not None:
+                oof_g, oof_r, oof_s = None, None, None
+                c_raw, c_val = float(fixed_c), float(fixed_c)
+            else:
+                oof_g, oof_r, oof_s = _run_ridge_xfit(fold, XFIT_FOLDS)
+                c_raw, c_val = _compute_xfit_c(oof_g, oof_r, oof_s, C_SHRINK_MAX)
 
-    if c_val == 0.0 or not nbrs:
-        g_train_scaled = np.zeros_like(g_train)
-        g_test_scaled = np.zeros_like(g_test)
-        pred_raw = ols_te.copy()
-    else:
-        c_f32 = np.float32(c_val)
-        g_train_scaled = (c_f32 * g_train).astype(np.float32, copy=False)
-        g_test_scaled = (c_f32 * g_test).astype(np.float32, copy=False)
-        pred_raw = ((mean_f32 + scale_f32 * g_test_scaled) + lin_te).astype(np.float32, copy=False)
+        if c_val == 0.0 or not nbrs:
+            g_train_scaled = np.zeros_like(g_train)
+            g_test_scaled = np.zeros_like(g_test)
+            pred_raw = ols_te.copy()
+        else:
+            c_f32 = np.float32(c_val)
+            g_train_scaled = (c_f32 * g_train).astype(np.float32, copy=False)
+            g_test_scaled = (c_f32 * g_test).astype(np.float32, copy=False)
+            pred_raw = ((mean_f32 + scale_f32 * g_test_scaled) + lin_te).astype(np.float32, copy=False)
 
-    pred_cal, cal_alpha, cal_slope, cal_intercept = _calibrate_predictions(
-        fold, ols_tr, ols_te, g_train_scaled, g_test_scaled
-    )
-    metrics = _score_metrics(
-        _ScoreInputs(fold.kind, fold.y_test, ols_te, pred_oracle, pred_raw, pred_cal)
-    )
+        pred_cal, cal_alpha, cal_slope, cal_intercept = _calibrate_predictions(
+            fold, ols_tr, ols_te, g_train_scaled, g_test_scaled
+        )
+        metrics = _score_metrics(
+            _ScoreInputs(fold.kind, fold.y_test, ols_te, pred_oracle, pred_raw, pred_cal)
+        )
+        _check_closed_form_finite(pred_raw, pred_cal, metrics.mse_raw)
+    except _NUMERICAL_FIT_ERRORS as exc:
+        return _failed_result(
+            _FailedContext(
+                spec=spec,
+                fold=fold,
+                seed=seed,
+                cut_name="full",
+                init_sha=head_sha,
+                pred_ols_start=ols_te.copy(),
+                pred_oracle=pred_oracle.copy(),
+                status=(
+                    _STATUS_FAILED_NONFINITE
+                    if isinstance(exc, FloatingPointError)
+                    else _STATUS_FAILED_ERROR
+                ),
+                error_type=type(exc).__name__,
+                epoch_failed=None,
+                seconds=time.monotonic() - t0,
+            )
+        )
     return CellResult(
         registry=spec.registry,
         generator=fold.generator,
@@ -1243,15 +1333,26 @@ def fit_mc1(fold: lgs.GraphFold, seed: int, base: CellResult) -> CellResult:
 
     pred_head_tr = (np.float32(base.target_mean) + base.linear_terms_train).astype(np.float64)
     resid_tr = fold.y_train.astype(np.float64) - pred_head_tr
-    ridge_fit = leak.fit_ridge_loocv(
-        base.decoder_hidden_train, resid_tr, base.decoder_hidden_test, alphas=leak.RIDGE_ALPHAS
-    )
-    pred_raw = (base.pred_head.astype(np.float64) + ridge_fit.pred_test).astype(np.float64)
-    metrics = _score_metrics(
-        _ScoreInputs(
-            fold.kind, fold.y_test, base.pred_ols_start, base.pred_oracle, pred_raw, pred_raw
+    try:
+        ridge_fit = leak.fit_ridge_loocv(
+            base.decoder_hidden_train, resid_tr, base.decoder_hidden_test, alphas=leak.RIDGE_ALPHAS
         )
-    )
+        pred_raw = (base.pred_head.astype(np.float64) + ridge_fit.pred_test).astype(np.float64)
+        metrics = _score_metrics(
+            _ScoreInputs(
+                fold.kind, fold.y_test, base.pred_ols_start, base.pred_oracle, pred_raw, pred_raw
+            )
+        )
+        _check_closed_form_finite(pred_raw, pred_raw, metrics.mse_raw)
+    except _NUMERICAL_FIT_ERRORS as exc:
+        return _control_failed_result(
+            "MC1",
+            fold,
+            seed,
+            (base.cut, base.init_sha, base.pred_ols_start, base.pred_oracle),
+            exc,
+            time.monotonic() - t0,
+        )
     return CellResult(
         registry="control",
         generator=fold.generator,
@@ -1302,25 +1403,36 @@ def fit_pc3(fold: lgs.GraphFold, seed: int) -> CellResult:
     _, _, _, _, ols_tr, ols_te, head_sha = _ols_start_components(fold)
     pred_oracle = lgs.oracle_predict(fold)
     parents = _true_parent_nodes(fold)
-    if not parents:
-        pred_raw: np.ndarray = ols_te.copy()
-        cal_alpha: float | None = None
-        cal_intercept: float | None = None
-    else:
-        resid_tr = fold.y_train.astype(np.float64) - ols_tr.astype(np.float64)
-        ridge_fit = leak.fit_ridge_loocv(
-            _node_value_lags(fold.x_train, parents),
-            resid_tr,
-            _node_value_lags(fold.x_test, parents),
-            alphas=leak.RIDGE_ALPHAS,
-        )
-        pred_raw = (ols_te.astype(np.float64) + ridge_fit.pred_test).astype(np.float64)
-        cal_alpha = float(ridge_fit.selected_alpha)
-        cal_intercept = float(ridge_fit.intercept)
+    try:
+        if not parents:
+            pred_raw: np.ndarray = ols_te.copy()
+            cal_alpha: float | None = None
+            cal_intercept: float | None = None
+        else:
+            resid_tr = fold.y_train.astype(np.float64) - ols_tr.astype(np.float64)
+            ridge_fit = leak.fit_ridge_loocv(
+                _node_value_lags(fold.x_train, parents),
+                resid_tr,
+                _node_value_lags(fold.x_test, parents),
+                alphas=leak.RIDGE_ALPHAS,
+            )
+            pred_raw = (ols_te.astype(np.float64) + ridge_fit.pred_test).astype(np.float64)
+            cal_alpha = float(ridge_fit.selected_alpha)
+            cal_intercept = float(ridge_fit.intercept)
 
-    metrics = _score_metrics(
-        _ScoreInputs(fold.kind, fold.y_test, ols_te, pred_oracle, pred_raw, pred_raw)
-    )
+        metrics = _score_metrics(
+            _ScoreInputs(fold.kind, fold.y_test, ols_te, pred_oracle, pred_raw, pred_raw)
+        )
+        _check_closed_form_finite(pred_raw, pred_raw, metrics.mse_raw)
+    except _NUMERICAL_FIT_ERRORS as exc:
+        return _control_failed_result(
+            "PC3",
+            fold,
+            seed,
+            ("full", head_sha, ols_te, pred_oracle),
+            exc,
+            time.monotonic() - t0,
+        )
     return CellResult(
         registry="control",
         generator=fold.generator,
@@ -2600,13 +2712,14 @@ def inspect_checkpoints(
 
 @dataclass(frozen=True)
 class RunSummary:
-    """Counts returned by ``run_work_units``."""
+    """Counts returned by ``run_work_units`` and ``run_workers``."""
 
     executed: int
     skipped_committed: int
     skipped_held: int
     deferred: int
     corrupt: tuple[tuple[str, str], ...]
+    unresolved_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2970,7 +3083,7 @@ def run_work_units(
         after_stage_hook=after_stage_hook,
     )
 
-    executed = skipped_committed = skipped_held = deferred = 0
+    executed = skipped_committed = skipped_held = 0
     corrupt: list[tuple[str, str]] = []
     pending: list[WorkUnit] = list(units)
     remaining_per_fold: dict[FoldCacheKey, int] = {}
@@ -2978,17 +3091,22 @@ def run_work_units(
         fk = _fold_cache_key(u, n_test)
         remaining_per_fold[fk] = remaining_per_fold.get(fk, 0) + 1
 
-    for _pass in range(2):
+    while pending:
         next_pending: list[WorkUnit] = []
+        made_progress = False
         for unit in pending:
             fk = _fold_cache_key(unit, n_test)
             action, detail = _run_one_unit(env, unit)
             if action == "executed":
                 executed += 1
+                made_progress = True
             elif action == "skipped_committed":
                 skipped_committed += 1
+                made_progress = True
             elif action == "skipped_held":
                 skipped_held += 1
+                next_pending.append(unit)
+                continue
             elif action == "deferred":
                 next_pending.append(unit)
                 continue
@@ -2999,28 +3117,46 @@ def run_work_units(
             if remaining_per_fold[fk] <= 0:
                 _evict_fold(env, fk)
         pending = next_pending
-        if not pending:
+        if not pending or not made_progress:
             break
-    deferred = len(pending)
-    return RunSummary(executed, skipped_committed, skipped_held, deferred, tuple(corrupt))
+    unresolved = tuple(key_digest(_bind_unit(u, cfg, n_test), env.mc_id) for u in pending)
+    return RunSummary(
+        executed,
+        skipped_committed,
+        skipped_held,
+        len(unresolved),
+        tuple(corrupt),
+        unresolved,
+    )
 
 
 def _worker_entry(
-    payload: tuple[tuple[WorkUnit, ...], Path, syn.FitConfig, int, MachineClass],
+    payload: tuple[tuple[WorkUnit, ...], Path, tuple[lgm.CellSpec, ...], syn.FitConfig, int, MachineClass],
 ) -> RunSummary:
-    units, work_root, cfg, n_test, mc = payload
+    units, work_root, registry, cfg, n_test, mc = payload
     syn.configure_cpu()
-    return run_work_units(units, work_root, cfg=cfg, n_test=n_test, machine_class=mc)
+    return run_work_units(units, work_root, registry=registry, cfg=cfg, n_test=n_test, machine_class=mc)
 
 
 class RunWorkersKwargs(TypedDict, total=False):
     workers: int
+    registry: Sequence[lgm.CellSpec]
     cfg: syn.FitConfig
     n_test: int
     machine_class: MachineClass | None
 
 
-_RUN_WORKERS_KWARGS = frozenset({"workers", "cfg", "n_test", "machine_class"})
+_RUN_WORKERS_KWARGS = frozenset({"workers", "registry", "cfg", "n_test", "machine_class"})
+
+
+def _dedupe_corrupt(items: Sequence[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
+    seen: set[tuple[str, str]] = set()
+    out: list[tuple[str, str]] = []
+    for pair in items:
+        if pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+    return tuple(out)
 
 
 def run_workers(
@@ -3028,30 +3164,66 @@ def run_workers(
     work_root: Path,
     **kwargs: Unpack[RunWorkersKwargs],
 ) -> RunSummary:
-    """Run ``units`` across ``workers`` independent processes sharing per-key flock locks."""
+    """Run ``units`` across ``workers`` processes, then re-inspect and retry recoverable keys."""
     unknown = set(kwargs) - _RUN_WORKERS_KWARGS
     if unknown:
         raise TypeError(f"run_workers() got unexpected keyword argument(s): {sorted(unknown)}")
     workers = kwargs.get("workers", 1)
+    registry = tuple(kwargs.get("registry", lgm.REGISTRY))
     cfg = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG)
     n_test = kwargs.get("n_test", syn.N_TEST)
     mc = kwargs.get("machine_class") or detect_machine_class()
     if type(workers) is not int or workers < 1:
         raise ValueError(f"workers must be a positive integer, got {workers!r}")
-    if workers == 1:
-        return run_work_units(units, work_root, cfg=cfg, n_test=n_test, machine_class=mc)
+
+    wpath = Path(work_root)
     unit_tuple = tuple(units)
-    ctx = multiprocessing.get_context("spawn")
-    with ctx.Pool(processes=workers) as pool:
-        summaries = pool.map(
-            _worker_entry, [(unit_tuple, Path(work_root), cfg, n_test, mc)] * workers
+    if workers == 1:
+        summaries = [
+            run_work_units(unit_tuple, wpath, registry=registry, cfg=cfg, n_test=n_test, machine_class=mc)
+        ]
+    else:
+        ctx = multiprocessing.get_context("spawn")
+        with ctx.Pool(processes=workers) as pool:
+            summaries = pool.map(
+                _worker_entry, [(unit_tuple, wpath, registry, cfg, n_test, mc)] * workers
+            )
+
+    executed = sum(s.executed for s in summaries)
+    skipped_committed = sum(s.skipped_committed for s in summaries)
+    skipped_held = sum(s.skipped_held for s in summaries)
+    corrupt_items: list[tuple[str, str]] = [item for s in summaries for item in s.corrupt]
+
+    mc_id = machine_class_id(mc)
+    inspection = inspect_checkpoints(
+        unit_tuple, wpath, registry=registry, machine_class=mc, cfg=cfg, n_test=n_test
+    )
+    while inspection.missing_keys:
+        missing_set = set(inspection.missing_keys)
+        retry_units = [u for u in unit_tuple if key_digest(u, mc_id, cfg=cfg, n_test=n_test) in missing_set]
+        retry_summary = run_work_units(
+            retry_units, wpath, registry=registry, cfg=cfg, n_test=n_test, machine_class=mc
         )
+        executed += retry_summary.executed
+        skipped_committed += retry_summary.skipped_committed
+        skipped_held += retry_summary.skipped_held
+        corrupt_items.extend(retry_summary.corrupt)
+        inspection = inspect_checkpoints(
+            unit_tuple, wpath, registry=registry, machine_class=mc, cfg=cfg, n_test=n_test
+        )
+        if retry_summary.executed == 0 and retry_summary.skipped_committed == 0:
+            break
+
+    corrupt_items.extend(inspection.corrupt_keys)
+    corrupt_deduped = _dedupe_corrupt(corrupt_items)
+    unresolved = inspection.missing_keys
     return RunSummary(
-        executed=sum(s.executed for s in summaries),
-        skipped_committed=sum(s.skipped_committed for s in summaries),
-        skipped_held=sum(s.skipped_held for s in summaries),
-        deferred=max((s.deferred for s in summaries), default=0),
-        corrupt=tuple(item for s in summaries for item in s.corrupt),
+        executed=executed,
+        skipped_committed=skipped_committed,
+        skipped_held=skipped_held,
+        deferred=len(unresolved),
+        corrupt=corrupt_deduped,
+        unresolved_keys=unresolved,
     )
 
 
@@ -3062,21 +3234,26 @@ def _check_outside_repo(out_dir: Path) -> None:
         raise ValueError(f"refusing to write run output inside the git work tree: {out_dir}")
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point for parity and T1 matrix execution."""
+def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Light-graph synthetic experiment runner (T1 execution and parity)",
+        description="Light-graph synthetic experiment runner (T1 execution, parity and publish)",
         allow_abbrev=False,
     )
-    parser.add_argument("--experiment", choices=("parity", "matrix"), required=True)
+    parser.add_argument("--experiment", choices=("parity", "matrix", "publish"), required=True)
     parser.add_argument("--batch", choices=("primary", "secondary", "all"), default="all")
     parser.add_argument("--seeds", choices=("dev", "confirm"), default="dev")
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--work", type=Path, default=None)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--parity-receipt", type=Path, default=None)
     parser.add_argument("--image-id", type=str, default=None)
-    args = parser.parse_args(argv)
+    parser.add_argument("--allow-incomplete", action="store_true")
+    return parser
 
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point for parity, T1 matrix execution, and bundle publication."""
+    args = _build_cli_parser().parse_args(argv)
     syn.configure_cpu()
     mc = detect_machine_class(image_id=args.image_id)
     _check_outside_repo(args.out)
@@ -3084,6 +3261,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.experiment == "parity":
         validate_approved_image(mc)
         run_parity(args.out, machine_class=mc)
+        return 0
+
+    if args.experiment == "publish":
+        if args.work is None:
+            raise ValueError("publish requires --work DIR")
+        if args.seeds == "confirm":
+            validate_approved_image(mc)
+            pub_seeds: tuple[int, ...] = lgs.CONFIRM_SEEDS
+        else:
+            pub_seeds = lgs.DEV_SEEDS
+        publish(
+            args.work,
+            args.out,
+            seeds=pub_seeds,
+            machine_class=mc,
+            allow_incomplete=args.allow_incomplete,
+        )
         return 0
 
     if args.seeds == "confirm":
@@ -3097,7 +3291,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     units = enumerate_t1_work_units(seeds, batch=args.batch)
     summary = run_workers(units, args.out, workers=args.workers, machine_class=mc)
-    return 1 if summary.corrupt else 0
+    if summary.corrupt:
+        sys.stderr.write(f"corrupt keys ({len(summary.corrupt)}): {summary.corrupt}\n")
+    if summary.unresolved_keys:
+        sys.stderr.write(
+            f"unresolved keys ({len(summary.unresolved_keys)}): {summary.unresolved_keys}\n"
+        )
+    return 1 if (summary.corrupt or summary.unresolved_keys) else 0
 
 
 # ---------------------------------------------------------------------------

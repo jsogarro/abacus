@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import FrozenInstanceError, asdict, is_dataclass, replace
+import io
 import json
 import math
 import os
@@ -2829,6 +2830,149 @@ class PublishAndSummaryTests(unittest.TestCase):
         rows = _build_cell_rows(("A00", "A11"))
         with self.assertRaises(ValueError):
             lge.evaluate_gates(rows)
+
+    def test_workers_retry_held_and_deferred_and_cli_exits_nonzero_with_unresolved_keys(self) -> None:
+        sub_reg = tuple(lgm.cell_spec(n) for n in ("A00", "A0M"))
+        all_units = [
+            u
+            for u in lge.enumerate_t1_work_units(
+                (5,), registry=sub_reg, n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG
+            )
+            if u.generator == "known1hop" and u.regime == "strong"
+        ]
+        # 1. Depth-3 chain in reverse order: A0M NC1 -> A0M full -> (A00 full, A00 NC1, 5 inners) must all resolve.
+        chain = [
+            next(u for u in all_units if u.cell == "A0M" and u.cut == "NC1"),
+            next(u for u in all_units if u.cell == "A0M" and u.cut == "full" and u.kind == "derived"),
+            next(u for u in all_units if u.cell == "A00" and u.kind == "cut" and u.cut == "NC1"),
+            next(u for u in all_units if u.cell == "A00" and u.kind == "full"),
+            *[u for u in all_units if u.cell == "A0M" and u.kind == "inner"],
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp)
+            summary = lge.run_work_units(
+                chain, work_root, registry=sub_reg, cfg=_TINY_CFG, n_test=_N_TEST_TINY
+            )
+            self.assertEqual(summary.deferred, 0)
+            self.assertEqual(summary.executed, len(chain))
+
+        # 2. Held key released after sibling runs is retried and completes on pass 2.
+        u1 = next(u for u in all_units if u.cell == "A00" and u.kind == "full")
+        u2 = next(u for u in all_units if u.cell == "A00" and u.kind == "cut" and u.cut == "NC1")
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp)
+            orig_run = lge._run_one_unit
+            held_once = False
+
+            def _hold_first_then_release(env: object, unit: lge.WorkUnit) -> tuple[str, str | None]:
+                nonlocal held_once
+                if unit == u1 and not held_once:
+                    held_once = True
+                    return "skipped_held", None
+                return orig_run(env, unit)  # type: ignore[arg-type]
+
+            with mock.patch.object(lge, "_run_one_unit", side_effect=_hold_first_then_release):
+                s_retry = lge.run_work_units(
+                    [u1, u2], work_root, registry=sub_reg, cfg=_TINY_CFG, n_test=_N_TEST_TINY
+                )
+            self.assertEqual(s_retry.executed, 2)
+            self.assertEqual(s_retry.deferred, 0)
+
+        # 3. CLI returns nonzero and lists unresolved keys when a derived unit lacks its prerequisite.
+        mc1_unit = next(
+            u
+            for u in lge.enumerate_t1_work_units((5,), registry=sub_reg, n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG)
+            if u.generator == "known1hop" and u.regime == "strong" and u.cell == "MC1"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp)
+            stderr_buf = io.StringIO()
+            with (
+                mock.patch.object(lge, "enumerate_t1_work_units", return_value=(mc1_unit,)),
+                mock.patch.object(sys, "stderr", stderr_buf),
+            ):
+                rc = lge.main(["--experiment", "matrix", "--seeds", "dev", "--out", str(work_root)])
+            self.assertNotEqual(rc, 0)
+            self.assertIn("unresolved", stderr_buf.getvalue().lower())
+
+    def test_closed_form_ridge_numerical_error_commits_failed_row_and_continues(self) -> None:
+        sub_reg = tuple(lgm.cell_spec(n) for n in ("A00", "R1"))
+        units = [
+            u
+            for u in lge.enumerate_t1_work_units(
+                (5,), registry=sub_reg, n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG
+            )
+            if u.generator == "known1hop"
+            and u.regime == "strong"
+            and ((u.cell == "R1" and u.kind == "derived") or (u.cell == "PC3" and u.kind == "derived") or (u.cell == "A00" and u.kind == "full"))
+        ]
+        # Order R1 and PC3 BEFORE A00 so any unhandled ridge exception would abort before A00 runs.
+        ordered = [
+            next(u for u in units if u.cell == "R1"),
+            next(u for u in units if u.cell == "PC3"),
+            next(u for u in units if u.cell == "A00"),
+        ]
+        orig_ridge = lge.leak.fit_ridge_loocv
+        ridge_calls = 0
+
+        def _failing_ridge(*args: object, **kwargs: object) -> object:
+            nonlocal ridge_calls
+            ridge_calls += 1
+            if ridge_calls <= 2:
+                raise np.linalg.LinAlgError("SVD did not converge")
+            return orig_ridge(*args, **kwargs)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp)
+            with mock.patch.object(lge.leak, "fit_ridge_loocv", side_effect=_failing_ridge):
+                summary = lge.run_work_units(
+                    ordered, work_root, registry=sub_reg, cfg=_TINY_CFG, n_test=_N_TEST_TINY
+                )
+            self.assertEqual(summary.executed, 3)
+            self.assertEqual(summary.corrupt, ())
+            mc_id = lge.machine_class_id(lge.detect_machine_class())
+            r1_res = lge.load_checkpoint_result(lge.checkpoint_dir(work_root, lge.key_digest(ordered[0], mc_id)))
+            pc3_res = lge.load_checkpoint_result(lge.checkpoint_dir(work_root, lge.key_digest(ordered[1], mc_id)))
+            a00_res = lge.load_checkpoint_result(lge.checkpoint_dir(work_root, lge.key_digest(ordered[2], mc_id)))
+            for failed in (r1_res, pc3_res):
+                self.assertEqual(failed.status, "failed_error")
+                self.assertEqual(failed.error_type, "LinAlgError")
+                self.assertIsNone(failed.pred_raw)
+                self.assertIsNone(failed.pred_calibrated)
+                self.assertEqual(len(failed.y_test), _N_TEST_TINY)
+                self.assertEqual(len(failed.pred_ols_start), _N_TEST_TINY)
+                self.assertEqual(len(failed.pred_oracle), _N_TEST_TINY)
+            self.assertEqual(a00_res.status, "ok")
+
+    def test_cli_publish_subcommand_invokes_publish_with_configured_machine_class(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root = root / "work"
+            out_dir = root / "bundle"
+            called: dict[str, object] = {}
+
+            def _fake_publish(w: Path, o: Path, **kw: object) -> dict[str, object]:
+                called["work"] = w
+                called["out"] = o
+                called["kwargs"] = kw
+                return {}
+
+            with mock.patch.object(lge, "publish", side_effect=_fake_publish):
+                rc = lge.main([
+                    "--experiment",
+                    "publish",
+                    "--work",
+                    str(work_root),
+                    "--out",
+                    str(out_dir),
+                    "--seeds",
+                    "dev",
+                ])
+            self.assertEqual(rc, 0)
+            self.assertEqual(called["work"], work_root)
+            self.assertEqual(called["out"], out_dir)
+            mc = called["kwargs"]["machine_class"]  # type: ignore[index]
+            self.assertEqual(mc.thread_count, 1)
 
 
 if __name__ == "__main__":
