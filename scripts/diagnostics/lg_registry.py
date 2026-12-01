@@ -1207,279 +1207,136 @@ def _a4_tiers() -> Mapping[str, tuple[CellEntry, ...]]:
     })
 
 
-def _is_hex64(value: str) -> bool:
-    return len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+DEFAULT_N_TEST = 500
+DEFAULT_FIT_CONFIG: Mapping[str, object] = MappingProxyType({
+    "epochs": 20,
+    "lr": 3e-3,
+    "weight_decay": 1e-1,
+    "dropout": 0.1,
+    "hidden": 16,
+})
+_T1_BASE_CELLS: Mapping[str, str] = MappingProxyType({"A0M": "A00", "A0R": "A00", "A1M": "A11"})
 
 
-@dataclass(frozen=True)
-class LeadScope:
-    """Per-lead replication scope and exact fit-key support (A4 rev 3 section 4.8.5)."""
+@dataclass(frozen=True, slots=True)
+class T1ExecutionTemplate:
+    """Canonical T1 execution template preserving byte-identical legacy T1 checkpoint keys."""
 
-    lead_id: str
-    kind: str
     cell: str
-    generator: str
-    regime: str
-    fit_keys: tuple[FitKey, ...]
-    comparator: str | None = None
+    kind: str
+    cut: str
+    inner_split: int
+    n_train: int
+    repeat: int
 
 
-def _fit_keys_for_cell_scope(
-    entry: CellEntry, gen: str, regimes: Sequence[str], *, i3_at_b2: bool = A3_I3_B2
-) -> list[FitKey]:
-    keys: dict[FitKey, None] = {}
-    mv = matched_v1(entry.levels)
-    prim = make_levels(G="m") if gen in ("known1hop", "falseedge") else make_levels(G="c")
-    twin = canonicalize({**entry.levels, "G": "zero"})
-    for reg in regimes:
-        for lv in (entry.levels, mv, prim, twin):
-            pair = cell_fit_keys(lv, gen, reg, sample_size=entry.sample_size, i3_at_b2=i3_at_b2)
-            if pair is not None:
-                for fk in (*pair[0], *pair[1]):
-                    keys.setdefault(fk.base_key(), None)
-        head_an = "rjt" if entry.levels["AN"] == "rjt" else "jnt"
-        keys.setdefault(FitKey(entry.sample_size, gen, reg, "head", head_an, "-", 0, -1, 0), None)
-        keys.setdefault(FitKey(entry.sample_size, gen, reg, "head", "jnt", "-", 0, -1, 0), None)
-    return list(keys)
-
-
-class _LeadScopeKwargs(TypedDict, total=False):
-    comparator: str | None
-
-
-def _collect_lead_fit_keys(
-    pool: Mapping[str, CellEntry],
-    cell: str,
-    comparator: str | None,
-    target_gens: tuple[str, ...],
-    target_regimes: tuple[str, ...],
-) -> tuple[FitKey, ...]:
-    keys: dict[FitKey, None] = {}
-    targets = (pool[cell],) if comparator is None else (pool[cell], pool[comparator])
-    for gen in target_gens:
-        for entry in targets:
-            for fk in _fit_keys_for_cell_scope(entry, gen, target_regimes):
-                keys.setdefault(fk, None)
-    return tuple(keys)
-
-
-def make_lead_scope(
-    *,
-    lead_id: str,
-    kind: str,
-    cell: str,
-    generator: str,
-    regime: str,
-    **kwargs: Unpack[_LeadScopeKwargs],
-) -> LeadScope:
-    """Build a verified ``LeadScope`` with exact per-lead fit-key support for A4 rev 3."""
-    comparator = kwargs.get("comparator")
-    if not lead_id.strip():
-        raise ValueError("lead_id must be non-empty")
-    if kind not in ("cell", "effect"):
-        raise ValueError(f"lead kind must be 'cell' or 'effect', got {kind!r}")
-    if generator not in A3_GENERATORS:
-        raise ValueError(f"unknown generator {generator!r}")
-    if regime not in REGIMES:
-        raise ValueError(f"unknown regime {regime!r}")
-
-    pool = {c.canonical_str: c for c in _a4_tiers()[REPLICATION_TIER]}
-    if cell not in pool:
-        raise ValueError(f"unknown lead cell not in A4 replication pool: {cell!r}")
-    if comparator is not None and comparator not in pool:
-        raise ValueError(f"unknown comparator cell not in A4 replication pool: {comparator!r}")
-
-    target_regimes: tuple[str, ...] = REGIMES if kind == "cell" else tuple(dict.fromkeys((regime, "noise")))
-    target_gens: tuple[str, ...] = pool[cell].generators if kind == "cell" else (generator,)
-    return LeadScope(
-        lead_id=lead_id,
-        kind=kind,
-        cell=cell,
-        generator=generator,
-        regime=regime,
-        fit_keys=_collect_lead_fit_keys(pool, cell, comparator, target_gens, target_regimes),
-        comparator=comparator,
+def fit_key_canonical_str(fk: FitKey) -> str:
+    """Canonical JSON string of a base ``FitKey`` used in tier-independent checkpoint digests."""
+    base = fk.base_key()
+    return json.dumps(
+        [
+            base.sample_size,
+            base.generator,
+            base.regime,
+            base.kind,
+            base.model_cfg,
+            base.edge_token,
+            base.draw,
+            base.inner_split,
+        ],
+        separators=(",", ":"),
     )
 
 
-@dataclass(frozen=True)
-class SealedLeadList:
-    """Committed lead list required before executing replication tier ``A4-Rep`` (seeds 21-30)."""
-
-    leads: tuple[LeadScope, ...]
-    pkgh_manifest_sha256: str
-    pkgj_manifest_sha256: str
-    approval_digest: str
-    lead_list_sha256: str
-
-    def support_fit_keys(self) -> frozenset[FitKey]:
-        """Return the union of base fit keys (without seed) across all listed leads."""
-        return frozenset(fk.base_key() for ld in self.leads for fk in ld.fit_keys)
-
-
-def _lead_scope_payload(ld: LeadScope) -> dict[str, object]:
-    return {
-        "lead_id": ld.lead_id,
-        "kind": ld.kind,
-        "cell": ld.cell,
-        "comparator": ld.comparator,
-        "generator": ld.generator,
-        "regime": ld.regime,
-        "fit_keys": [
-            [
-                fk.sample_size,
-                fk.generator,
-                fk.regime,
-                fk.kind,
-                fk.model_cfg,
-                fk.edge_token,
-                fk.draw,
-                fk.inner_split,
-                fk.repeat,
-            ]
-            for fk in ld.fit_keys
-        ],
-    }
+def _add_t1_exec_template(
+    entry: CellEntry,
+    base_map: dict[FitKey, T1ExecutionTemplate],
+    rep_map: dict[FitKey, T1ExecutionTemplate],
+) -> None:
+    base_cell = _T1_BASE_CELLS.get(entry.name)
+    for gen in entry.generators:
+        exp = expand_cell_keys(entry, generators=(gen,), include_controls=False)
+        for fk in (*exp.own, *exp.required):
+            if fk.repeat > 0:
+                if entry.name == "G20" and gen == "twohop":
+                    rep_map[fk] = T1ExecutionTemplate("A00", "full", "full", -1, fk.sample_size, fk.repeat)
+                continue
+            base_k = fk.base_key()
+            if base_k in base_map:
+                continue
+            cut_name = fk.edge_token.split("|", 1)[1] if "|" in fk.edge_token else "full"
+            if gen == "known1hop" and fk.edge_token in {"none"} and "NC1" in entry.t1_cuts:
+                cut_name = "NC1"
+            kind = "cut" if cut_name != "full" else fk.kind
+            cell_name = base_cell if (kind == "full" and base_cell is not None) else entry.name
+            base_map[base_k] = T1ExecutionTemplate(
+                cell_name, kind, cut_name, fk.inner_split, fk.sample_size, 0
+            )
 
 
-def _lead_list_digest(
-    leads: Sequence[LeadScope],
-    pkgh_manifest_sha256: str,
-    pkgj_manifest_sha256: str,
-    approval_digest: str,
+@lru_cache(maxsize=1)
+def t1_execution_templates() -> tuple[Mapping[FitKey, T1ExecutionTemplate], Mapping[FitKey, T1ExecutionTemplate]]:
+    """Single source of truth mapping T1 FitKeys (base + G20 repeat) to T1 checkpoint templates."""
+    base_map: dict[FitKey, T1ExecutionTemplate] = {}
+    rep_map: dict[FitKey, T1ExecutionTemplate] = {}
+    for _, entry in iter_tier("T1"):
+        if entry.kind != "reference_r1":
+            _add_t1_exec_template(entry, base_map, rep_map)
+    for gen in T1_GENERATORS:
+        for reg in REGIMES:
+            hk = FitKey(109, gen, reg, "head", "jnt", "-", 0, -1, 0)
+            base_map[hk] = T1ExecutionTemplate("head_only", "head", "full", -1, 109, 0)
+    return MappingProxyType(base_map), MappingProxyType(rep_map)
+
+
+def execution_digest(
+    seed: int,
+    fit_key: FitKey,
+    machine_class: str,
+    *,
+    n_test: int = DEFAULT_N_TEST,
+    fit_config: Mapping[str, object] | None = None,
 ) -> str:
+    """Single canonical SHA-256 execution digest shared by runner and fleet."""
+    cfg_dict = dict(DEFAULT_FIT_CONFIG if fit_config is None else fit_config)
+    base_map, rep_map = t1_execution_templates()
+    base_k = fit_key.base_key()
+    tmpl = base_map.get(base_k) if fit_key.repeat == 0 else rep_map.get(fit_key)
+    if tmpl is not None:
+        fk_payload: dict[str, object] = {
+            "tier": "T1",
+            "n_train": tmpl.n_train,
+            "n_test": int(n_test),
+            "fit_config": cfg_dict,
+            "seed": int(seed),
+            "generator": fit_key.generator,
+            "regime": fit_key.regime,
+            "kind": tmpl.kind,
+            "cell": tmpl.cell,
+            "cut": tmpl.cut,
+            "inner_split": tmpl.inner_split,
+        }
+    else:
+        cut_name = fit_key.edge_token.split("|", 1)[1] if "|" in fit_key.edge_token else "full"
+        kind = "cut" if cut_name != "full" else fit_key.kind
+        fk_payload = {
+            "registry_fit_key": fit_key_canonical_str(base_k),
+            "n_train": fit_key.sample_size,
+            "n_test": int(n_test),
+            "fit_config": cfg_dict,
+            "seed": int(seed),
+            "generator": fit_key.generator,
+            "regime": fit_key.regime,
+            "kind": kind,
+            "draw": fit_key.draw,
+            "edge_token": fit_key.edge_token,
+            "inner_split": fit_key.inner_split,
+        }
     payload = {
-        "pkgh_manifest_sha256": pkgh_manifest_sha256,
-        "pkgj_manifest_sha256": pkgj_manifest_sha256,
-        "approval_digest": approval_digest,
-        "leads": [_lead_scope_payload(ld) for ld in sorted(leads, key=lambda x: x.lead_id)],
+        "execution_id": {"fit_key": fk_payload, "repeat": fit_key.repeat},
+        "machine_class_id": machine_class,
     }
     return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
-
-
-def _verify_lead_scope_fit_keys(ld: LeadScope) -> None:
-    expected = make_lead_scope(
-        lead_id=ld.lead_id,
-        kind=ld.kind,
-        cell=ld.cell,
-        generator=ld.generator,
-        regime=ld.regime,
-        comparator=ld.comparator,
-    )
-    if ld.fit_keys != expected.fit_keys:
-        raise ValueError(
-            f"lead {ld.lead_id!r} fit_keys disagree with recomputed registry scope"
-        )
-
-
-def seal_lead_list(
-    leads: Sequence[LeadScope],
-    *,
-    pkgh_manifest_sha256: str,
-    pkgj_manifest_sha256: str,
-    approval_digest: str,
-) -> SealedLeadList:
-    """Seal an A4 rev 3 lead list (empty list allowed) against both discovery manifests and approval."""
-    for label, val in (
-        ("pkgh_manifest_sha256", pkgh_manifest_sha256),
-        ("pkgj_manifest_sha256", pkgj_manifest_sha256),
-        ("approval_digest", approval_digest),
-    ):
-        if not _is_hex64(val):
-            raise ValueError(f"{label} must be a 64-char lowercase hex digest, got {val!r}")
-    ordered = tuple(sorted(leads, key=lambda ld: ld.lead_id))
-    lead_ids = [ld.lead_id for ld in ordered]
-    if len(set(lead_ids)) != len(lead_ids):
-        raise ValueError("duplicate lead_id in lead list")
-    for ld in ordered:
-        _verify_lead_scope_fit_keys(ld)
-    return SealedLeadList(
-        leads=ordered,
-        pkgh_manifest_sha256=pkgh_manifest_sha256,
-        pkgj_manifest_sha256=pkgj_manifest_sha256,
-        approval_digest=approval_digest,
-        lead_list_sha256=_lead_list_digest(
-            ordered, pkgh_manifest_sha256, pkgj_manifest_sha256, approval_digest
-        ),
-    )
-
-
-def verify_sealed_lead_list(
-    lead_list: SealedLeadList,
-    *,
-    expected_sha256: str | None = None,
-    expected_approval_digest: str | None = None,
-    expected_pkgh_sha256: str | None = None,
-    expected_pkgj_sha256: str | None = None,
-) -> None:
-    """Verify integrity, approval, discovery manifest bindings, and scope of a sealed lead list."""
-    for label, val in (
-        ("pkgh_manifest_sha256", lead_list.pkgh_manifest_sha256),
-        ("pkgj_manifest_sha256", lead_list.pkgj_manifest_sha256),
-        ("approval_digest", lead_list.approval_digest),
-        ("lead_list_sha256", lead_list.lead_list_sha256),
-    ):
-        if not _is_hex64(val):
-            raise ValueError(f"invalid {label} in sealed lead list: {val!r}")
-    expected = _lead_list_digest(
-        lead_list.leads,
-        lead_list.pkgh_manifest_sha256,
-        lead_list.pkgj_manifest_sha256,
-        lead_list.approval_digest,
-    )
-    if lead_list.lead_list_sha256 != expected:
-        raise ValueError("sealed lead list SHA-256 mismatch")
-    checks = (
-        ("expected_sha256", expected_sha256, lead_list.lead_list_sha256),
-        ("expected_approval_digest", expected_approval_digest, lead_list.approval_digest),
-        ("expected_pkgh_sha256", expected_pkgh_sha256, lead_list.pkgh_manifest_sha256),
-        ("expected_pkgj_sha256", expected_pkgj_sha256, lead_list.pkgj_manifest_sha256),
-    )
-    for label, want, actual in checks:
-        if want is not None and actual != want:
-            raise ValueError(f"sealed lead list {label} mismatch: {actual!r} != {want!r}")
-    for ld in lead_list.leads:
-        _verify_lead_scope_fit_keys(ld)
-
-
-def build_replication_queue(
-    *,
-    lead_list: SealedLeadList | None = None,
-    seeds: Sequence[int] = REPLICATION_SEEDS,
-) -> tuple[tuple[int, CellEntry], ...]:
-    """Build the seeds 21-30 replication queue; refuses to execute without a valid sealed lead list."""
-    if lead_list is None:
-        raise ValueError("replication tier A4-Rep refuses to execute without a sealed lead list")
-    verify_sealed_lead_list(lead_list)
-    if tuple(int(s) for s in seeds) != REPLICATION_SEEDS:
-        raise ValueError(
-            f"replication queue requires exact REPLICATION_SEEDS {REPLICATION_SEEDS}, got {tuple(seeds)}"
-        )
-    if not lead_list.leads:
-        return ()
-    lead_set = {ld.cell for ld in lead_list.leads}
-    out: list[tuple[int, CellEntry]] = []
-    for idx, cell in iter_tier(REPLICATION_TIER):
-        if cell.canonical_str not in lead_set:
-            continue
-        out.append((
-            idx,
-            CellEntry(
-                tier=cell.tier,
-                index=cell.index,
-                name=cell.name,
-                canonical_str=cell.canonical_str,
-                tuple_id=cell.tuple_id,
-                levels=cell.levels,
-                status=cell.status,
-                sample_size=cell.sample_size,
-                generators=cell.generators,
-                executable=True,
-                kind=cell.kind,
-                level_not_run=cell.level_not_run,
-            ),
-        ))
-    return tuple(out)
 
 
 # ---- Bounded-memory T4d canonical-shell DP and unranking ----

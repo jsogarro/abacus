@@ -3477,6 +3477,24 @@ def _authorize_fleet_confirm_unit(
     )
 
 
+def _authorize_box_ownership(
+    unit: WorkUnit,
+    mc_id: str | None,
+    assignment_table: object | None,
+    box_id: str | None,
+) -> None:
+    if assignment_table is None and box_id is None:
+        return
+    if assignment_table is None or not box_id:
+        raise ValueError("fleet ownership check requires both assignment_table and box_id")
+    if mc_id is None:
+        raise ValueError("fleet ownership check requires resolved machine_class_id")
+    import lg_fleet as lgf
+
+    table = cast(lgf.AssignmentTable, assignment_table)
+    lgf.assert_box_owns_key(table, box_id, key_digest(unit, mc_id))
+
+
 def _authorize_replication_unit(
     unit: WorkUnit,
     auth: ReplicationAuth | None,
@@ -3484,6 +3502,12 @@ def _authorize_replication_unit(
     *,
     dispatch_tier: str | None = None,
 ) -> None:
+    if unit.registry_fit_key:
+        actual_fk = _unit_actual_fit_key(unit)
+        if actual_fk is None:
+            raise ReplicationGateError(
+                f"registry unit {unit.cell!r} (seed {unit.seed}) has no verifiable effective FitKey"
+            )
     if unit.seed in _DEV_OR_CONFIRM_SEEDS:
         return
     eff_tier = dispatch_tier or unit.tier
@@ -3503,10 +3527,13 @@ def _authorize_work_batch(
     auth: ReplicationAuth | None,
     *,
     dispatch_tier: str | None = None,
+    box_scope: tuple[str, object | None, str | None] | None = None,
 ) -> _VerifiedReplicationState | None:
     verified = verify_replication_auth(auth) if auth is not None else None
+    mc_id, assign_tbl, box_id = box_scope if box_scope is not None else (None, None, None)
     for unit in units:
         _authorize_replication_unit(unit, auth, verified, dispatch_tier=dispatch_tier)
+        _authorize_box_ownership(unit, mc_id, assign_tbl, box_id)
     return verified
 
 
@@ -3528,6 +3555,8 @@ class _ExecEnv:
     replication_auth: ReplicationAuth | None = None
     replication_state: _VerifiedReplicationState | None = None
     dispatch_tier: str | None = None
+    assignment_table: object | None = None
+    box_id: str | None = None
 
 
 def _fold_cache_key(unit: WorkUnit, n_test: int | None = None) -> FoldCacheKey:
@@ -3838,6 +3867,7 @@ def _run_one_unit(env: _ExecEnv, unit: WorkUnit) -> tuple[str, str | None]:
     _authorize_replication_unit(
         unit, env.replication_auth, env.replication_state, dispatch_tier=env.dispatch_tier
     )
+    _authorize_box_ownership(unit, env.mc_id, env.assignment_table, env.box_id)
     fold = _get_fold(env, unit)
     if unit.kind == "inner":
         n_folds = (
@@ -3900,6 +3930,8 @@ class RunWorkUnitsKwargs(TypedDict, total=False):
     readings_hook: ReadingsHook | None
     replication_auth: ReplicationAuth | None
     dispatch_tier: str | None
+    assignment_table: object | None
+    box_id: str | None
 
 
 _RUN_WORK_KWARGS = frozenset({
@@ -3912,6 +3944,8 @@ _RUN_WORK_KWARGS = frozenset({
     "readings_hook",
     "replication_auth",
     "dispatch_tier",
+    "assignment_table",
+    "box_id",
 })
 
 
@@ -3965,9 +3999,17 @@ def run_work_units(
     readings_hook = kwargs.get("readings_hook", default_model_readings_hook)
     replication_auth = kwargs.get("replication_auth")
     dispatch_tier = kwargs.get("dispatch_tier")
+    assignment_table = kwargs.get("assignment_table")
+    box_id = kwargs.get("box_id")
+    mc_id = machine_class_id(mc)
 
     pending: list[WorkUnit] = [_bind_unit(u, cfg_override, n_test_override) for u in units]
-    rep_state = _authorize_work_batch(pending, replication_auth, dispatch_tier=dispatch_tier)
+    rep_state = _authorize_work_batch(
+        pending,
+        replication_auth,
+        dispatch_tier=dispatch_tier,
+        box_scope=(mc_id, assignment_table, box_id),
+    )
 
     app = build_applicability(registry)
     reg_sha = lgm.registry_sha256(registry)
@@ -3976,7 +4018,7 @@ def run_work_units(
     env = _ExecEnv(
         work_root=Path(work_root),
         mc=mc,
-        mc_id=machine_class_id(mc),
+        mc_id=mc_id,
         registry=registry,
         spec_by_name={s.name: s for s in registry},
         reg_sha=reg_sha,
@@ -3990,6 +4032,8 @@ def run_work_units(
         replication_auth=replication_auth,
         replication_state=rep_state,
         dispatch_tier=dispatch_tier,
+        assignment_table=assignment_table,
+        box_id=box_id,
     )
 
     executed = skipped_committed = skipped_held = 0
@@ -4029,11 +4073,13 @@ type _WorkerPayload = tuple[
     MachineClass,
     ReplicationAuth | None,
     str | None,
+    object | None,
+    str | None,
 ]
 
 
 def _worker_proc(summary_path: Path, payload: _WorkerPayload) -> None:
-    units, work_root, registry, cfg, n_test, mc, rep_auth, dispatch_tier = payload
+    units, work_root, registry, cfg, n_test, mc, rep_auth, dispatch_tier, assign_tbl, box_id = payload
     syn.configure_cpu()
     summary = run_work_units(
         units,
@@ -4044,6 +4090,8 @@ def _worker_proc(summary_path: Path, payload: _WorkerPayload) -> None:
         machine_class=mc,
         replication_auth=rep_auth,
         dispatch_tier=dispatch_tier,
+        assignment_table=assign_tbl,
+        box_id=box_id,
     )
     tmp_path = summary_path.with_suffix(f".tmp-{os.getpid()}")
     tmp_path.write_text(
@@ -4105,11 +4153,21 @@ class RunWorkersKwargs(TypedDict, total=False):
     machine_class: MachineClass | None
     replication_auth: ReplicationAuth | None
     dispatch_tier: str | None
+    assignment_table: object | None
+    box_id: str | None
 
 
-_RUN_WORKERS_KWARGS = frozenset(
-    {"workers", "registry", "cfg", "n_test", "machine_class", "replication_auth", "dispatch_tier"}
-)
+_RUN_WORKERS_KWARGS = frozenset({
+    "workers",
+    "registry",
+    "cfg",
+    "n_test",
+    "machine_class",
+    "replication_auth",
+    "dispatch_tier",
+    "assignment_table",
+    "box_id",
+})
 
 
 def _dedupe_corrupt(items: Sequence[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
@@ -4138,12 +4196,20 @@ def run_workers(
     mc = kwargs.get("machine_class") or detect_machine_class()
     rep_auth = kwargs.get("replication_auth")
     dispatch_tier = kwargs.get("dispatch_tier")
+    assign_tbl = kwargs.get("assignment_table")
+    box_id = kwargs.get("box_id")
     if type(workers) is not int or workers < 1:
         raise ValueError(f"workers must be a positive integer, got {workers!r}")
 
     wpath = Path(work_root)
-    unit_tuple = tuple(units)
-    _authorize_work_batch(unit_tuple, rep_auth, dispatch_tier=dispatch_tier)
+    mc_id = machine_class_id(mc)
+    unit_tuple = tuple(_bind_unit(u, cfg, n_test) for u in units)
+    _authorize_work_batch(
+        unit_tuple,
+        rep_auth,
+        dispatch_tier=dispatch_tier,
+        box_scope=(mc_id, assign_tbl, box_id),
+    )
     if workers == 1:
         summaries = [
             run_work_units(
@@ -4155,11 +4221,14 @@ def run_workers(
                 machine_class=mc,
                 replication_auth=rep_auth,
                 dispatch_tier=dispatch_tier,
+                assignment_table=assign_tbl,
+                box_id=box_id,
             )
         ]
     else:
         summaries = _spawn_workers(
-            workers, (unit_tuple, wpath, registry, cfg, n_test, mc, rep_auth, dispatch_tier)
+            workers,
+            (unit_tuple, wpath, registry, cfg, n_test, mc, rep_auth, dispatch_tier, assign_tbl, box_id),
         )
 
     executed = sum(s.executed for s in summaries)
@@ -4167,7 +4236,6 @@ def run_workers(
     skipped_held = sum(s.skipped_held for s in summaries)
     corrupt_items: list[tuple[str, str]] = [item for s in summaries for item in s.corrupt]
 
-    mc_id = machine_class_id(mc)
     inspection = inspect_checkpoints(
         unit_tuple, wpath, registry=registry, machine_class=mc, cfg=cfg, n_test=n_test
     )
@@ -4183,6 +4251,8 @@ def run_workers(
             machine_class=mc,
             replication_auth=rep_auth,
             dispatch_tier=dispatch_tier,
+            assignment_table=assign_tbl,
+            box_id=box_id,
         )
         executed += retry_summary.executed
         skipped_committed += retry_summary.skipped_committed
@@ -4233,6 +4303,8 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--t1-a3-manifest", type=Path, default=None)
     parser.add_argument("--prior-manifest", action="append", default=[])
     parser.add_argument("--incremental-only", action="store_true")
+    parser.add_argument("--box-id", type=str, default=None)
+    parser.add_argument("--assignment-table", type=Path, default=None)
     return parser
 
 
@@ -4293,8 +4365,42 @@ def _run_publish_cli(args: argparse.Namespace, mc: MachineClass) -> int:
     return 0
 
 
+def _resolve_fleet_cli_units(
+    args: argparse.Namespace,
+    seeds: Sequence[int],
+    mc: MachineClass,
+) -> tuple[tuple[WorkUnit, ...], object | None, str | None]:
+    if args.assignment_table is None and args.box_id is None:
+        if args.tier not in lgr.EXECUTABLE_TIERS:
+            raise ValueError(f"tier {args.tier!r} is not executable; allowed: {lgr.EXECUTABLE_TIERS}")
+        units = enumerate_tier_work_units(
+            args.tier, seeds, batch=args.batch, incremental_only=args.incremental_only
+        )
+        return units, None, None
+    if args.assignment_table is None or not args.box_id:
+        raise ValueError("fleet box execution requires both --assignment-table PATH and --box-id ID")
+    if args.tier not in ("T1", "T2a", "T2b", "T3", "T4a"):
+        raise ValueError(f"tier {args.tier!r} is not a valid fleet execution tier")
+    import lg_fleet as lgf
+
+    table = lgf.load_assignment_table(args.assignment_table)
+    mc_id = machine_class_id(mc)
+    expected_cls = table.placement.box_class(args.box_id)
+    if expected_cls != mc_id:
+        raise ValueError(
+            f"box {args.box_id!r} assigned machine_class {expected_cls!r} != host class {mc_id!r}"
+        )
+    seed_set = {int(s) for s in seeds}
+    box_units = tuple(
+        work_unit_for_fit_key(entry.fit_key, entry.seed, tier=entry.tier)
+        for entry in table.entries
+        if entry.box_id == args.box_id and entry.tier == args.tier and entry.seed in seed_set
+    )
+    return box_units, table, str(args.box_id)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point for parity, T1/A4 tier execution, and bundle publication."""
+    """CLI entry point for parity, T1/A4 tier execution, fleet box execution, and publication."""
     args = _build_cli_parser().parse_args(argv)
     syn.configure_cpu()
     mc = detect_machine_class(image_id=args.image_id)
@@ -4309,9 +4415,6 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.experiment == "publish":
         return _run_publish_cli(args, mc)
 
-    if args.tier not in lgr.EXECUTABLE_TIERS:
-        raise ValueError(f"tier {args.tier!r} is not executable; allowed: {lgr.EXECUTABLE_TIERS}")
-
     if args.seeds == "confirm":
         approved_path = _require_approved_images_path(args.approved_images)
         validate_approved_image(mc, approved_images=approved_path)
@@ -4322,10 +4425,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         seeds = lgs.DEV_SEEDS
 
-    units = enumerate_tier_work_units(
-        args.tier, seeds, batch=args.batch, incremental_only=args.incremental_only
+    units, assign_tbl, box_id = _resolve_fleet_cli_units(args, seeds, mc)
+    summary = run_workers(
+        units,
+        args.out,
+        workers=args.workers,
+        machine_class=mc,
+        dispatch_tier=args.tier,
+        assignment_table=assign_tbl,
+        box_id=box_id,
     )
-    summary = run_workers(units, args.out, workers=args.workers, machine_class=mc)
     if summary.corrupt:
         sys.stderr.write(f"corrupt keys ({len(summary.corrupt)}): {summary.corrupt}\n")
     if summary.unresolved_keys:
@@ -5920,17 +6029,7 @@ def _a4_registry_sha256(reg_sha: str, app_sha: str) -> str:
 
 
 def _fit_key_canonical_str(fk: lgr.FitKey) -> str:
-    payload = [
-        fk.sample_size,
-        fk.generator,
-        fk.regime,
-        fk.kind,
-        fk.model_cfg,
-        fk.edge_token,
-        fk.draw,
-        fk.inner_split,
-    ]
-    return json.dumps(payload, separators=(",", ":"))
+    return lgr.fit_key_canonical_str(fk)
 
 
 def _decode_g_from_edge_token(edge_token: str, generator: str) -> str:
@@ -6259,10 +6358,10 @@ def _verify_t1_a3_entry(
         )
     pinned_init = entry.get("init_sha")
     if isinstance(pinned_init, str) and pinned_init:
-        meta = cast(Mapping[str, object], json.loads((cdir / "meta.json").read_text(encoding="utf-8")))
-        if meta.get("init_sha") != pinned_init:
+        row_obj = cast(Mapping[str, object], json.loads((cdir / "row.json").read_text(encoding="utf-8")))
+        if row_obj.get("init_sha") != pinned_init:
             raise CorruptCheckpointError(
-                f"T1 key {mkey} init_sha {meta.get('init_sha')!r} != sealed {pinned_init!r}"
+                f"T1 key {mkey} init_sha {row_obj.get('init_sha')!r} != sealed {pinned_init!r}"
             )
     reading_hashes = cast(Mapping[str, str], t1_a3_manifest.get("reading_record_sha256", {}))
     if digest in reading_hashes:
@@ -6359,15 +6458,7 @@ def _compute_registry_unit_result(
         )
         return replace(res, registry="control", cell=unit.cell)
 
-    raw_levels = cast(dict[str, str], json.loads(unit.levels_json))
-    cut_arg = None if unit.cut == "full" else unit.cut
-    tok = unit.edge_token or lgr.edge_token(
-        unit.generator, unit.regime, raw_levels["G"], b2=raw_levels["B"] == "b2", cut=cut_arg
-    )
-    if tok is None:
-        raise ValueError(f"inapplicable edge token for {unit.cell!r} on {(unit.generator, unit.regime)}")
-    eff_u = lgm.fit_unit_config(raw_levels, unit.generator, tok, i3_at_b2=lgr.A3_I3_B2)
-    levels = {**eff_u, "G": _decode_g_from_edge_token(tok, unit.generator)}
+    levels = cast(dict[str, str], json.loads(unit.levels_json))
     spec = lgm.cell_spec_from_factors(levels, name=unit.cell, status="exploratory")
     target_fold = fold
     if unit.kind == "inner":
@@ -6459,6 +6550,59 @@ class SealT1A3Kwargs(TypedDict, total=False):
 _SEAL_T1_A3_KWARGS = frozenset({"work_root", "seeds", "cfg", "n_test"})
 
 
+def _read_t1_checkpoint_init_and_reading(work_root: Path, digest: str) -> tuple[str | None, str | None]:
+    cdir = checkpoint_dir(work_root, digest)
+    m_path = cdir / "meta.json"
+    row_path = cdir / "row.json"
+    init_sha: str | None = None
+    if m_path.is_file() and row_path.is_file():
+        meta_obj = cast(Mapping[str, object], json.loads(m_path.read_text(encoding="utf-8")))
+        row_bytes = row_path.read_bytes()
+        if hashlib.sha256(row_bytes).hexdigest() != str(meta_obj.get("row_sha256", "")):
+            raise PublishError(f"T1 checkpoint row_sha256 mismatch at {digest}")
+        row_obj = cast(Mapping[str, object], json.loads(row_bytes.decode("utf-8")))
+        init_val = row_obj.get("init_sha")
+        if isinstance(init_val, str) and init_val:
+            init_sha = init_val
+    r_path = cdir / "readings.json"
+    reading_sha = hashlib.sha256(r_path.read_bytes()).hexdigest() if r_path.is_file() else None
+    return init_sha, reading_sha
+
+
+def _build_t1_a3_key_map(
+    pub_seeds: tuple[int, ...],
+    mc_id: str,
+    cfg: syn.FitConfig,
+    n_test: int,
+    work_root: Path | None,
+) -> tuple[dict[str, dict[str, object]], dict[str, str]]:
+    t1_key_map: dict[str, dict[str, object]] = {}
+    reading_hashes: dict[str, str] = {}
+    all_t1_fks = (*_t1_fit_key_to_unit_template(), *_t1_repeat_fit_key_to_unit_template())
+    for fk in all_t1_fks:
+        for s in pub_seeds:
+            unit = _bind_unit(work_unit_for_fit_key(fk, s), cfg, n_test)
+            digest = key_digest(unit, mc_id)
+            rec: dict[str, object] = {
+                "key_digest": digest,
+                "cell": unit.cell,
+                "kind": unit.kind,
+                "cut": unit.cut,
+                "repeat": unit.repeat,
+                "generator": unit.generator,
+                "regime": unit.regime,
+                "seed": s,
+            }
+            if work_root is not None:
+                init_sha, reading_sha = _read_t1_checkpoint_init_and_reading(Path(work_root), digest)
+                if init_sha is not None:
+                    rec["init_sha"] = init_sha
+                if reading_sha is not None:
+                    reading_hashes[digest] = reading_sha
+            t1_key_map[_t1_map_key(fk, s)] = rec
+    return t1_key_map, reading_hashes
+
+
 def seal_t1_a3_manifest(
     t1_bundle_dir: Path,
     output_dir: Path,
@@ -6491,36 +6635,9 @@ def seal_t1_a3_manifest(
     )
     cfg = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG)
     n_test = kwargs.get("n_test", syn.N_TEST)
-    work_root = kwargs.get("work_root")
-
-    t1_key_map: dict[str, dict[str, object]] = {}
-    reading_hashes: dict[str, str] = {}
-    all_t1_fks = (*_t1_fit_key_to_unit_template(), *_t1_repeat_fit_key_to_unit_template())
-    for fk in all_t1_fks:
-        for s in pub_seeds:
-            unit = _bind_unit(work_unit_for_fit_key(fk, s), cfg, n_test)
-            digest = key_digest(unit, mc_id)
-            rec: dict[str, object] = {
-                "key_digest": digest,
-                "cell": unit.cell,
-                "kind": unit.kind,
-                "cut": unit.cut,
-                "repeat": unit.repeat,
-                "generator": unit.generator,
-                "regime": unit.regime,
-                "seed": s,
-            }
-            if work_root is not None:
-                cdir = checkpoint_dir(Path(work_root), digest)
-                m_path = cdir / "meta.json"
-                if m_path.is_file():
-                    meta_obj = cast(Mapping[str, object], json.loads(m_path.read_text(encoding="utf-8")))
-                    if isinstance(meta_obj.get("init_sha"), str):
-                        rec["init_sha"] = meta_obj["init_sha"]
-                r_path = cdir / "readings.json"
-                if r_path.is_file():
-                    reading_hashes[digest] = hashlib.sha256(r_path.read_bytes()).hexdigest()
-            t1_key_map[_t1_map_key(fk, s)] = rec
+    t1_key_map, reading_hashes = _build_t1_a3_key_map(
+        pub_seeds, mc_id, cfg, n_test, kwargs.get("work_root")
+    )
 
     out_path.mkdir(parents=True, exist_ok=True)
     map_rows = _t1_tuple_map_rows()

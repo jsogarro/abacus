@@ -1223,8 +1223,11 @@ class PlanCliTests(unittest.TestCase):
             by_box = {b["box_id"]: b for b in plan["per_box"]}
             self.assertTrue(by_box["known1hop:0"]["runs_t1_whole"])
             self.assertIn("--experiment run --tier T1", by_box["known1hop:0"]["command"])
+            self.assertIn("--box-id known1hop:0", by_box["known1hop:0"]["command"])
+            self.assertIn("--assignment-table", by_box["known1hop:0"]["command"])
             self.assertNotIn("run-panel", by_box["known1hop:0"]["command"])
             self.assertIn("--experiment run --tier T2a", by_box["screened:2"]["command"])
+            self.assertIn("--box-id screened:2", by_box["screened:2"]["command"])
             # Publisher on screened (same class as T1) waits for all 4 screened boxes + T1 box.
             scr_waits = plan["panel_publishers"]["screened"]["wait_for_archives"]
             self.assertEqual(
@@ -1274,6 +1277,97 @@ class PlanCliTests(unittest.TestCase):
             self.assertTrue(mix_by_box["screened:0"]["includes_t1_copies"])
             self.assertIn("--experiment run --tier T2a", mix_by_box["screened:0"]["command"])
             self.assertNotIn("twohop:0", mix_plan["panel_publishers"]["screened"]["wait_for_archives"])
+
+    def test_generated_fleet_command_executes_owned_keys_and_refuses_off_partition_before_fit(self) -> None:
+        import shlex
+        from unittest import mock
+
+        import lg_experiment as lge
+
+        mc = lge.detect_machine_class(image_id=lge.PINNED_ARM64_IMAGE_ID)
+        mc_id = lge.machine_class_id(mc)
+        placement = lgf.FleetPlacement(
+            panels={
+                "known1hop": lgf.PanelPlacement("known1hop", mc_id, 2),
+                "twohop": lgf.PanelPlacement("twohop", mc_id, 1),
+                "falseedge": lgf.PanelPlacement("falseedge", mc_id, 1),
+                "screened": lgf.PanelPlacement("screened", mc_id, 1),
+                "nonlin": lgf.PanelPlacement("nonlin", mc_id, 1),
+            },
+            t1_class=mc_id,
+        )
+        # Pick two distinct known1hop T2a keys so each box owns exactly one key.
+        k1h_keys: list[lgr.FitKey] = []
+        for _, entry in lgr.iter_tier("T2a"):
+            if "known1hop" not in entry.generators:
+                continue
+            exp = lgr.expand_cell_keys(entry, generators=("known1hop",), include_controls=False)
+            for fk in exp.own:
+                if fk.kind == "full" and fk not in k1h_keys:
+                    k1h_keys.append(fk)
+                if len(k1h_keys) >= 2:
+                    break
+            if len(k1h_keys) >= 2:
+                break
+        self.assertEqual(len(k1h_keys), 2)
+
+        table = lgf.build_assignment_table_from_keys(
+            placement,
+            panel_keys={"known1hop": [("T2a", 5, k1h_keys[0]), ("T2a", 5, k1h_keys[1])]},
+            run_id="cli-exec-test",
+            assignment_revision=1,
+        )
+        box0_entry = next(e for e in table.entries if e.box_id == "known1hop:0")
+        box1_entry = next(e for e in table.entries if e.box_id == "known1hop:1")
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            assign_path = lgf.save_assignment_table(table, base / "assignment.json")
+            reloaded = lgf.load_assignment_table(assign_path)
+            self.assertEqual(reloaded.table_sha256, table.table_sha256)
+
+            plan = lgf.build_fleet_plan(
+                placement, {mc_id: 1.0}, assignment_table_path=str(assign_path)
+            )
+            box0_row = next(b for b in plan["per_box"] if b["box_id"] == "known1hop:0")
+            t2a_cmd = next(
+                part.strip()
+                for part in str(box0_row["command"]).split("&&")
+                if "--tier T2a" in part
+            )
+            argv = shlex.split(t2a_cmd)[2:]
+            # Adapt work dir & seeds to dev seed 5 for fast isolated CLI execution.
+            argv = [
+                "dev" if tok == "confirm" else (str(base / "work") if tok.startswith("$ABACUS_") else tok)
+                for tok in argv
+            ]
+            argv.extend(["--image-id", lge.PINNED_ARM64_IMAGE_ID])
+
+            dispatched: list[str] = []
+
+            def _fake_workers(units: tuple[lge.WorkUnit, ...], _w: Path, **kw: object) -> lge.RunSummary:
+                self.assertEqual(kw["box_id"], "known1hop:0")
+                self.assertIsNotNone(kw["assignment_table"])
+                dispatched.extend(lge.key_digest(u, mc_id) for u in units)
+                return lge.RunSummary(len(units), 0, 0, 0, (), ())
+
+            with mock.patch.object(lge, "run_workers", side_effect=_fake_workers):
+                rc = lge.main(argv)
+            self.assertEqual(rc, 0)
+            self.assertEqual(dispatched, [box0_entry.key_digest])
+
+            # Passing box 1's off-partition key to box 0 is refused BEFORE fit_cell runs.
+            off_unit = lge.work_unit_for_fit_key(box1_entry.fit_key, 5, tier="T2a")
+            with mock.patch.object(lge, "fit_cell") as mock_fit:
+                with self.assertRaises(lgf.FleetError):
+                    lge.run_work_units(
+                        (off_unit,),
+                        base / "work",
+                        machine_class=mc,
+                        assignment_table=reloaded,
+                        box_id="known1hop:0",
+                    )
+                mock_fit.assert_not_called()
 
 
 if __name__ == "__main__":

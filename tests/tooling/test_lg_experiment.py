@@ -4339,17 +4339,31 @@ class PackagePublishTests(unittest.TestCase):
                 t1_dir, a3_meta, work_root=work, seeds=lgs.DEV_SEEDS, n_test=_N_TEST_TINY
             )
             self.assertIn(lge._t1_map_key(rep_fks[0], 5), a3_man["t1_key_map"])
-            # Tampering init_sha in sealed t1_key_map fails resolve_checkpoint_for_fit_key.
             a00_fk = next(
                 fk for fk, u in lge._t1_fit_key_to_unit_template().items()
                 if u.cell == "A00" and u.generator == "known1hop" and u.regime == "strong" and u.cut == "full"
             )
+            # Normal sealing must genuinely populate init_sha from validated row.json BEFORE tamper tests.
+            a00_entry = a3_man["t1_key_map"][lge._t1_map_key(a00_fk, 5)]
+            self.assertEqual(a00_entry.get("init_sha"), "a" * 64)
             bad_man = copy.deepcopy(a3_man)
             bad_man["t1_key_map"][lge._t1_map_key(a00_fk, 5)]["init_sha"] = "f" * 64
             with self.assertRaisesRegex(lge.CorruptCheckpointError, "init_sha"):
                 lge.resolve_checkpoint_for_fit_key(
                     work, a00_fk, 5, mc, n_test=_N_TEST_TINY, fold_cache=folds, t1_a3_manifest=bad_man
                 )
+            # Mismatched levels_json vs registry_fit_key on dev/discovery seeds (1..20) is refused pre-fit.
+            h_named = lgr.package_h_named_cells()
+            h_pair = lgr.cell_fit_keys(h_named["H*"], "screened", "strong", sample_size=syn.B)
+            assert h_pair is not None
+            good_u = lge.work_unit_for_fit_key(h_pair[0][0], 5)
+            bad_levels = json.loads(good_u.levels_json)
+            bad_levels["D"] = "d32"
+            mismatched_u = replace(good_u, levels_json=json.dumps(bad_levels, sort_keys=True))
+            with mock.patch.object(lge, "fit_cell") as mock_fit:
+                with self.assertRaises(lge.ReplicationGateError):
+                    lge.run_work_units((mismatched_u,), work, machine_class=mc, n_test=_N_TEST_TINY)
+                mock_fit.assert_not_called()
             # Removing key from t1_key_map also fails resolve_checkpoint_for_fit_key.
             missing_man = copy.deepcopy(a3_man)
             del missing_man["t1_key_map"][lge._t1_map_key(a00_fk, 5)]

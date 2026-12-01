@@ -23,15 +23,8 @@ import lg_registry as lgr
 
 CONFIRM_SEEDS: tuple[int, ...] = tuple(range(11, 21))
 FLEET_CONFIRM_SEEDS: tuple[int, ...] = tuple(range(31, 41))
-DEFAULT_N_TEST = 500
-DEFAULT_FIT_CONFIG: Mapping[str, object] = {
-    "epochs": 20,
-    "lr": 3e-3,
-    "weight_decay": 1e-1,
-    "dropout": 0.1,
-    "hidden": 16,
-}
-_T1_BASE_CELLS: Mapping[str, str] = {"A0M": "A00", "A0R": "A00", "A1M": "A11"}
+DEFAULT_N_TEST = lgr.DEFAULT_N_TEST
+DEFAULT_FIT_CONFIG = lgr.DEFAULT_FIT_CONFIG
 
 
 class FleetError(RuntimeError):
@@ -121,71 +114,6 @@ def _canonical_json_bytes(obj: object) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def _fit_key_canonical_str(fk: lgr.FitKey) -> str:
-    base = fk.base_key()
-    return json.dumps(
-        [
-            base.sample_size,
-            base.generator,
-            base.regime,
-            base.kind,
-            base.model_cfg,
-            base.edge_token,
-            base.draw,
-            base.inner_split,
-        ],
-        separators=(",", ":"),
-    )
-
-
-@dataclass(frozen=True, slots=True)
-class _T1Template:
-    cell: str
-    kind: str
-    cut: str
-    inner_split: int
-    n_train: int
-    repeat: int
-
-
-def _add_t1_entry_template(
-    entry: lgr.CellEntry,
-    base_map: dict[lgr.FitKey, _T1Template],
-    rep_map: dict[lgr.FitKey, _T1Template],
-) -> None:
-    base_cell = _T1_BASE_CELLS.get(entry.name)
-    for gen in entry.generators:
-        exp = lgr.expand_cell_keys(entry, generators=(gen,), include_controls=False)
-        for fk in (*exp.own, *exp.required):
-            if fk.repeat > 0:
-                if entry.name == "G20" and gen == "twohop":
-                    rep_map[fk] = _T1Template("A00", "full", "full", -1, fk.sample_size, fk.repeat)
-                continue
-            base_k = fk.base_key()
-            if base_k in base_map:
-                continue
-            cut_name = fk.edge_token.split("|", 1)[1] if "|" in fk.edge_token else "full"
-            if gen == "known1hop" and fk.edge_token in {"none"} and "NC1" in entry.t1_cuts:
-                cut_name = "NC1"
-            kind = "cut" if cut_name != "full" else fk.kind
-            cell_name = base_cell if (kind == "full" and base_cell is not None) else entry.name
-            base_map[base_k] = _T1Template(cell_name, kind, cut_name, fk.inner_split, fk.sample_size, 0)
-
-
-@lru_cache(maxsize=1)
-def _t1_execution_templates() -> tuple[Mapping[lgr.FitKey, _T1Template], Mapping[lgr.FitKey, _T1Template]]:
-    base_map: dict[lgr.FitKey, _T1Template] = {}
-    rep_map: dict[lgr.FitKey, _T1Template] = {}
-    for _, entry in lgr.iter_tier("T1"):
-        if entry.kind != "reference_r1":
-            _add_t1_entry_template(entry, base_map, rep_map)
-    for gen in lgr.T1_GENERATORS:
-        for reg in lgr.REGIMES:
-            hk = lgr.FitKey(109, gen, reg, "head", "jnt", "-", 0, -1, 0)
-            base_map[hk] = _T1Template("head_only", "head", "full", -1, 109, 0)
-    return base_map, rep_map
-
-
 def execution_digest(
     seed: int,
     fit_key: lgr.FitKey,
@@ -194,46 +122,8 @@ def execution_digest(
     n_test: int = DEFAULT_N_TEST,
     fit_config: Mapping[str, object] | None = None,
 ) -> str:
-    """Runner-identical SHA-256 execution digest matching ``lg_experiment.key_digest``."""
-    cfg_dict = dict(DEFAULT_FIT_CONFIG if fit_config is None else fit_config)
-    base_map, rep_map = _t1_execution_templates()
-    base_k = fit_key.base_key()
-    tmpl = base_map.get(base_k) if fit_key.repeat == 0 else rep_map.get(fit_key)
-    if tmpl is not None:
-        fk_payload: dict[str, object] = {
-            "tier": "T1",
-            "n_train": tmpl.n_train,
-            "n_test": int(n_test),
-            "fit_config": cfg_dict,
-            "seed": int(seed),
-            "generator": fit_key.generator,
-            "regime": fit_key.regime,
-            "kind": tmpl.kind,
-            "cell": tmpl.cell,
-            "cut": tmpl.cut,
-            "inner_split": tmpl.inner_split,
-        }
-    else:
-        cut_name = fit_key.edge_token.split("|", 1)[1] if "|" in fit_key.edge_token else "full"
-        kind = "cut" if cut_name != "full" else fit_key.kind
-        fk_payload = {
-            "registry_fit_key": _fit_key_canonical_str(base_k),
-            "n_train": fit_key.sample_size,
-            "n_test": int(n_test),
-            "fit_config": cfg_dict,
-            "seed": int(seed),
-            "generator": fit_key.generator,
-            "regime": fit_key.regime,
-            "kind": kind,
-            "draw": fit_key.draw,
-            "edge_token": fit_key.edge_token,
-            "inner_split": fit_key.inner_split,
-        }
-    payload = {
-        "execution_id": {"fit_key": fk_payload, "repeat": fit_key.repeat},
-        "machine_class_id": machine_class,
-    }
-    return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+    """Runner-identical SHA-256 execution digest delegated to ``lg_registry.execution_digest``."""
+    return lgr.execution_digest(seed, fit_key, machine_class, n_test=n_test, fit_config=fit_config)
 
 
 # ---- Frozen A4 import set (a4_imports.json, A3 rev 14 section 9) ----
@@ -688,6 +578,119 @@ def build_assignment_table_from_keys(
         run_id=run_id,
         assignment_revision=assignment_rev,
         a4_imports_sha256=None if a4_imports is None else a4_imports.imports_sha256,
+    )
+
+
+def save_assignment_table(table: AssignmentTable, path: Path) -> Path:
+    """Serialize a sealed ``AssignmentTable`` to JSON with its ``table_sha256``."""
+    out = Path(path)
+    payload: dict[str, object] = {
+        "schema_version": "fleet-assignment-v1",
+        "run_id": table.run_id,
+        "assignment_revision": table.assignment_revision,
+        "table_sha256": table.table_sha256,
+        "a4_imports_sha256": table.a4_imports_sha256,
+        "placement": {
+            "t1_class": table.placement.t1_class,
+            "t1_panel": table.placement.t1_panel,
+            "panels": {
+                gen: {
+                    "machine_class": table.placement.panels[gen].machine_class,
+                    "box_count": table.placement.panels[gen].box_count,
+                }
+                for gen in lgr.A3_GENERATORS
+            },
+        },
+        "entries": [
+            {
+                "key_digest": e.key_digest,
+                "generator": e.generator,
+                "machine_class": e.machine_class,
+                "box_index": e.box_index,
+                "box_id": e.box_id,
+                "tier": e.tier,
+                "seed": int(e.seed),
+                "is_t1_copy": e.is_t1_copy,
+                "fit_key": [
+                    e.fit_key.sample_size,
+                    e.fit_key.generator,
+                    e.fit_key.regime,
+                    e.fit_key.kind,
+                    e.fit_key.model_cfg,
+                    e.fit_key.edge_token,
+                    e.fit_key.draw,
+                    e.fit_key.inner_split,
+                    e.fit_key.repeat,
+                ],
+            }
+            for e in table.entries
+        ],
+    }
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return out
+
+
+def load_assignment_table(path: Path) -> AssignmentTable:
+    """Load and authenticate a sealed ``AssignmentTable`` JSON file."""
+    ipath = Path(path)
+    if not ipath.is_file():
+        raise FleetError(f"missing assignment table file: {ipath}")
+    data = cast(Mapping[str, object], json.loads(ipath.read_text(encoding="utf-8")))
+    raw_pl = cast(Mapping[str, object], data["placement"])
+    raw_panels = cast(Mapping[str, Mapping[str, object]], raw_pl["panels"])
+    panels = {
+        gen: PanelPlacement(
+            generator=gen,
+            machine_class=str(spec["machine_class"]),
+            box_count=int(cast(int, spec["box_count"])),
+        )
+        for gen, spec in raw_panels.items()
+    }
+    t1_panel = None if raw_pl.get("t1_panel") is None else str(raw_pl["t1_panel"])
+    placement = FleetPlacement(panels=panels, t1_class=str(raw_pl["t1_class"]), t1_panel=t1_panel)
+    entries: list[AssignmentEntry] = []
+    for item in cast(Sequence[Mapping[str, object]], data.get("entries", ())):
+        fk_raw = cast(Sequence[object], item["fit_key"])
+        fk = lgr.FitKey(
+            int(cast(int, fk_raw[0])),
+            str(fk_raw[1]),
+            str(fk_raw[2]),
+            str(fk_raw[3]),
+            str(fk_raw[4]),
+            str(fk_raw[5]),
+            int(cast(int, fk_raw[6])),
+            int(cast(int, fk_raw[7])),
+            int(cast(int, fk_raw[8])),
+        )
+        entries.append(
+            AssignmentEntry(
+                key_digest=str(item["key_digest"]),
+                generator=str(item["generator"]),
+                machine_class=str(item["machine_class"]),
+                box_index=int(cast(int, item["box_index"])),
+                box_id=str(item["box_id"]),
+                tier=str(item["tier"]),
+                seed=int(cast(int, item["seed"])),
+                fit_key=fk,
+                is_t1_copy=bool(item.get("is_t1_copy", False)),
+            )
+        )
+    digest_to_box, box_to_digests, table_sha = validate_assignment_entries(entries)
+    if table_sha != str(data.get("table_sha256", "")):
+        raise FleetError(
+            f"assignment table SHA-256 mismatch: {table_sha} != {data.get('table_sha256')!r}"
+        )
+    a4_sha = None if data.get("a4_imports_sha256") is None else str(data["a4_imports_sha256"])
+    return AssignmentTable(
+        placement=placement,
+        entries=tuple(entries),
+        digest_to_box=digest_to_box,
+        box_to_digests=box_to_digests,
+        table_sha256=table_sha,
+        run_id=str(data.get("run_id", "run-0")),
+        assignment_revision=int(cast(int, data.get("assignment_revision", 1))),
+        a4_imports_sha256=a4_sha,
     )
 
 
@@ -2199,11 +2202,24 @@ def _panel_wait_archives(
     return waits
 
 
-def _box_command_line(box: BoxSchedule, _box_count: int) -> str:
-    work_dir = f"$ABACUS_FLEET_WORK/{box.machine_class}/{box.generator}/box_{box.box_index}"
+def _box_command_line(
+    box: BoxSchedule,
+    _box_count: int,
+    *,
+    assignment_table_path: str = "$ABACUS_ASSIGNMENT_TABLE",
+    work_dir: str | None = None,
+    seeds_arg: str = "confirm",
+) -> str:
+    out_dir = (
+        f"$ABACUS_FLEET_WORK/{box.machine_class}/{box.generator}/box_{box.box_index}"
+        if work_dir is None
+        else work_dir
+    )
     tiers = ("T1", *TIERS_FIT) if box.runs_t1_whole else TIERS_FIT
     cmds = [
-        f"python scripts/diagnostics/lg_experiment.py --experiment run --tier {tier} --seeds confirm --out {work_dir}"
+        "python scripts/diagnostics/lg_experiment.py --experiment run "
+        f"--tier {tier} --seeds {seeds_arg} --box-id {box.box_id} "
+        f"--assignment-table {assignment_table_path} --out {out_dir}"
         for tier in tiers
     ]
     return " && ".join(cmds)
@@ -2217,6 +2233,7 @@ class _PlanOpts(TypedDict, total=False):
     a4_imports: A4ImportSet | None
     reuse_by_gen_tier: Mapping[str, Mapping[str, int]] | None
     reuse_class: str | None
+    assignment_table_path: str | None
 
 
 def build_fleet_plan(
@@ -2255,6 +2272,7 @@ def build_fleet_plan(
             "wait_for_archives": waits,
         }
 
+    assign_path = kwargs.get("assignment_table_path") or "$ABACUS_ASSIGNMENT_TABLE"
     per_box_rows: list[dict[str, object]] = []
     for box in quote.per_box:
         n_g = placement.panels[box.generator].box_count
@@ -2274,7 +2292,7 @@ def build_fleet_plan(
             "stop_h": round(box.stop_h, 3),
             "billed_cost": round(box.billed_cost, 2),
             "wait_for_archives": peer_waits,
-            "command": _box_command_line(box, n_g),
+            "command": _box_command_line(box, n_g, assignment_table_path=assign_path),
         })
 
     return {
