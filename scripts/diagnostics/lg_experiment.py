@@ -15,8 +15,10 @@ import multiprocessing
 import os
 from pathlib import Path
 import platform
+import re
 import resource
 import shutil
+import subprocess
 import sys
 import time
 from types import MappingProxyType
@@ -49,6 +51,7 @@ import lg_synthetic as lgs  # noqa: E402
 
 __all__ = (
     "APPLICABILITY",
+    "APPROVED_IMAGE_IDS",
     "CUT_MAX",
     "C_RESCALE_MAX",
     "C_SHRINK_MAX",
@@ -60,6 +63,9 @@ __all__ = (
     "PARITY_ATOL",
     "PARITY_EXPECTED_KEYS",
     "PARITY_RTOL",
+    "PINNED_ARM64_IMAGE_ID",
+    "PINNED_PAIRED_CSV_SHA256",
+    "PINNED_PAIRED_NPZ_SHA256",
     "SEEDS_POSITIVE_MIN",
     "VERDICT_FAIL",
     "VERDICT_FAILED_FIT",
@@ -116,6 +122,7 @@ __all__ = (
     "script_source_hashes",
     "state_sha256_with_buffers",
     "t1_fit_counts",
+    "validate_approved_image",
     "verify_parity_receipt",
 )
 
@@ -1932,15 +1939,42 @@ def _read_linux_cpuinfo() -> tuple[str, tuple[str, ...]]:
     return model or platform.processor() or "unknown", tuple(sorted(flags))
 
 
+PINNED_ARM64_IMAGE_ID = (
+    "sha256:16066c728bff70057b7b046db7695e9fb72ef8d2d549ffa8442a0b5311f8b0f9"
+)
+APPROVED_IMAGE_IDS: Mapping[str, frozenset[str]] = MappingProxyType({
+    "aarch64": frozenset({PINNED_ARM64_IMAGE_ID}),
+    "arm64": frozenset({PINNED_ARM64_IMAGE_ID}),
+    "x86_64": frozenset(),
+})
+PINNED_PAIRED_CSV_SHA256 = "1716e0f4352fc2cd97217a500024d550d8a4705552e62708ffcd50460ae69216"
+PINNED_PAIRED_NPZ_SHA256 = "8f55a53ce26d4ad53e9d2882c2c407a9384c2ea7a0768771d6cc0f030f59a4a0"
+_IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def validate_approved_image(mc: MachineClass) -> None:
+    """Require an approved architecture-specific image digest (A3 7.9, plan T0)."""
+    img = mc.image_id.strip()
+    if not img or not _IMAGE_ID_RE.match(img):
+        raise ValueError(
+            f"missing or malformed image_id {mc.image_id!r}; expected sha256:<64 hex chars>"
+        )
+    approved = APPROVED_IMAGE_IDS.get(mc.cpu_arch)
+    if not approved or img not in approved:
+        raise ValueError(
+            f"image_id {img!r} is not in approved digests for architecture {mc.cpu_arch!r}"
+        )
+
+
 def detect_machine_class(*, image_id: str | None = None) -> MachineClass:
     """Detect the current machine class for checkpoint isolation and receipts."""
     model, flags = _read_linux_cpuinfo()
-    resolved_image = image_id or os.environ.get("ABACUS_IMAGE_ID", "unpinned")
+    raw_image = image_id if image_id is not None else os.environ.get("ABACUS_IMAGE_ID", "")
     return MachineClass(
         cpu_arch=platform.machine(),
         cpu_model=model,
         isa_flags=flags,
-        image_id=resolved_image,
+        image_id=raw_image.strip(),
         torch_version=str(torch.__version__),
         thread_count=int(torch.get_num_threads()),
     )
@@ -2804,10 +2838,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     _check_outside_repo(args.out)
 
     if args.experiment == "parity":
+        validate_approved_image(mc)
         run_parity(args.out, machine_class=mc)
         return 0
 
     if args.seeds == "confirm":
+        validate_approved_image(mc)
         if args.parity_receipt is None:
             raise ValueError("confirm run requires --parity-receipt")
         verify_parity_receipt(args.parity_receipt, machine_class=mc)
@@ -2843,6 +2879,7 @@ class ParityKeyCheck:
     seed: int
     passed: bool
     bit_exact: bool
+    repeat_bit_exact: bool
     max_abs_err: float
     max_rel_err: float
 
@@ -2853,6 +2890,7 @@ class ParityReceipt:
 
     passed: bool
     all_bit_exact: bool
+    same_box_repeat_bit_exact: bool
     rtol: float
     atol: float
     base_commit: str
@@ -2861,7 +2899,19 @@ class ParityReceipt:
     machine_class_id: str
     script_hashes: Mapping[str, str]
     registry_sha256: str
+    paired_csv_sha256: str
+    paired_npz_sha256: str
+    fit_config: Mapping[str, object]
+    n_train: int
+    n_test: int
     keys: tuple[ParityKeyCheck, ...]
+
+
+def _bytes_equal_canonical(actual: np.ndarray, expected: np.ndarray) -> bool:
+    """Compare raw bytes in ``expected.dtype`` so signed zeros (+0.0 vs -0.0) are distinct."""
+    exp_c = np.ascontiguousarray(expected)
+    act_c = np.ascontiguousarray(actual, dtype=exp_c.dtype)
+    return act_c.shape == exp_c.shape and act_c.tobytes() == exp_c.tobytes()
 
 
 def _compare_array_parity(
@@ -2885,11 +2935,28 @@ def _compare_array_parity(
             f"{label}: exceeded tolerance at index {worst}: "
             f"|{a.flat[worst]!r} - {b.flat[worst]!r}| = {diff.flat[worst]!r} > {bound.flat[worst]!r}"
         )
-    bit_exact = bool(np.array_equal(a, b))
+    bit_exact = _bytes_equal_canonical(actual, expected)
     max_abs = float(diff.max()) if diff.size else 0.0
     nonzero = np.abs(b) > 0.0
     max_rel = float((diff[nonzero] / np.abs(b[nonzero])).max()) if bool(nonzero.any()) else 0.0
     return bit_exact, max_abs, max_rel
+
+
+def _assert_same_box_repeat(
+    prefix: str,
+    first: tuple[CellResult, CellResult],
+    repeat: tuple[CellResult, CellResult],
+) -> None:
+    for arm_label, r1, r2 in (("full", first[0], repeat[0]), ("head_only", first[1], repeat[1])):
+        if r1.status != _STATUS_OK or r2.status != _STATUS_OK:
+            raise ParityError(f"{prefix}.{arm_label}: same-box repeat failed ({r1.status}, {r2.status})")
+        if r1.init_sha != r2.init_sha or r1.trained_sha != r2.trained_sha:
+            raise ParityError(f"{prefix}.{arm_label}: same-box repeat state SHA mismatch")
+        for arr_name in ("y_test", "pred_ols_start", "pred_oracle", "pred_raw", "pred_calibrated"):
+            a1 = cast(np.ndarray, getattr(r1, arr_name))
+            a2 = cast(np.ndarray, getattr(r2, arr_name))
+            if a1.dtype != a2.dtype or not _bytes_equal_canonical(a1, a2):
+                raise ParityError(f"{prefix}.{arm_label}.{arr_name}: same-box repeat is not bit-exact")
 
 
 def _verify_one_parity_key(
@@ -2938,7 +3005,30 @@ def _verify_one_parity_key(
         all_exact = all_exact and exact
         max_abs = max(max_abs, a_err)
         max_rel = max(max_rel, r_err)
-    return ParityKeyCheck(kind, seed, True, all_exact, max_abs, max_rel)
+
+    full_rep = fit_cell(gfold, seed, a00, cfg=cfg, decoder_zero=False, rng="reference")
+    head_rep = fit_cell(gfold, seed, a00, cfg=cfg, decoder_zero=True, rng="reference")
+    _assert_same_box_repeat(prefix, (full_res, head_res), (full_rep, head_rep))
+    return ParityKeyCheck(kind, seed, True, all_exact, True, max_abs, max_rel)
+
+
+def _resolve_base_commit(explicit: str | None) -> str:
+    if explicit is not None:
+        return explicit.strip()
+    env_commit = os.environ.get("ABACUS_BASE_COMMIT", "").strip()
+    if env_commit:
+        return env_commit
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=PROJECT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.strip()
 
 
 class RunParityKwargs(TypedDict, total=False):
@@ -2949,7 +3039,7 @@ class RunParityKwargs(TypedDict, total=False):
     n_train: int
     n_test: int
     machine_class: MachineClass | None
-    base_commit: str
+    base_commit: str | None
 
 
 _RUN_PARITY_KWARGS = frozenset({
@@ -2971,6 +3061,7 @@ def _write_receipt_atomic(out_dir: Path, receipt: ParityReceipt) -> None:
     payload = {
         "passed": receipt.passed,
         "all_bit_exact": receipt.all_bit_exact,
+        "same_box_repeat_bit_exact": receipt.same_box_repeat_bit_exact,
         "rtol": receipt.rtol,
         "atol": receipt.atol,
         "base_commit": receipt.base_commit,
@@ -2979,6 +3070,11 @@ def _write_receipt_atomic(out_dir: Path, receipt: ParityReceipt) -> None:
         "machine_class_id": receipt.machine_class_id,
         "script_hashes": dict(receipt.script_hashes),
         "registry_sha256": receipt.registry_sha256,
+        "paired_csv_sha256": receipt.paired_csv_sha256,
+        "paired_npz_sha256": receipt.paired_npz_sha256,
+        "fit_config": dict(receipt.fit_config),
+        "n_train": receipt.n_train,
+        "n_test": receipt.n_test,
         "keys": [asdict(k) for k in receipt.keys],
     }
     tmp_path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
@@ -2997,15 +3093,20 @@ def run_parity(out_dir: Path, **kwargs: Unpack[RunParityKwargs]) -> ParityReceip
     n_train = kwargs.get("n_train", syn.B)
     n_test = kwargs.get("n_test", syn.N_TEST)
     mc = kwargs.get("machine_class") or detect_machine_class()
-    base_commit = kwargs.get("base_commit", "d981c410")
+    validate_approved_image(mc)
+    base_commit = _resolve_base_commit(kwargs.get("base_commit"))
 
-    with paired_csv.open("r", encoding="utf-8", newline="") as fh:
-        rows = list(csv.DictReader(fh))
+    csv_bytes = paired_csv.read_bytes()
+    npz_bytes = paired_npz.read_bytes()
+    csv_sha = hashlib.sha256(csv_bytes).hexdigest()
+    npz_sha = hashlib.sha256(npz_bytes).hexdigest()
+
+    rows = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
     actual_keys = tuple((r["fold"], int(r["seed"])) for r in rows)
     if actual_keys != expected_keys:
         raise ParityError(f"parity key order mismatch: actual={actual_keys} != expected={expected_keys}")
 
-    with np.load(paired_npz, allow_pickle=False) as npz:
+    with np.load(io.BytesIO(npz_bytes), allow_pickle=False) as npz:
         npz_arrays = {k: npz[k].copy() for k in npz.files}
 
     checks = tuple(
@@ -3014,6 +3115,7 @@ def run_parity(out_dir: Path, **kwargs: Unpack[RunParityKwargs]) -> ParityReceip
     receipt = ParityReceipt(
         passed=True,
         all_bit_exact=all(c.bit_exact for c in checks),
+        same_box_repeat_bit_exact=all(c.repeat_bit_exact for c in checks),
         rtol=PARITY_RTOL,
         atol=PARITY_ATOL,
         base_commit=base_commit,
@@ -3022,10 +3124,79 @@ def run_parity(out_dir: Path, **kwargs: Unpack[RunParityKwargs]) -> ParityReceip
         machine_class_id=machine_class_id(mc),
         script_hashes=script_source_hashes(),
         registry_sha256=lgm.registry_sha256(),
+        paired_csv_sha256=csv_sha,
+        paired_npz_sha256=npz_sha,
+        fit_config=asdict(cfg),
+        n_train=n_train,
+        n_test=n_test,
         keys=checks,
     )
     _write_receipt_atomic(Path(out_dir), receipt)
     return receipt
+
+
+def _check_receipt_provenance(data: Mapping[str, object], mc: MachineClass) -> MachineClass:
+    expected_mc_id = machine_class_id(mc)
+    if data.get("machine_class_id") != expected_mc_id:
+        raise ValueError(
+            f"parity receipt machine_class_id {data.get('machine_class_id')!r} "
+            f"does not match current machine class {expected_mc_id!r}"
+        )
+    mc_dict = cast(Mapping[str, object], data.get("machine_class"))
+    if not isinstance(mc_dict, Mapping):
+        raise ValueError("parity receipt missing machine_class record")
+    rec_mc = MachineClass(
+        cpu_arch=str(mc_dict["cpu_arch"]),
+        cpu_model=str(mc_dict["cpu_model"]),
+        isa_flags=tuple(str(f) for f in cast(Sequence[object], mc_dict["isa_flags"])),
+        image_id=str(mc_dict["image_id"]),
+        torch_version=str(mc_dict["torch_version"]),
+        thread_count=int(cast(int, mc_dict["thread_count"])),
+    )
+    if machine_class_id(rec_mc) != expected_mc_id or data.get("image_id") != mc.image_id:
+        raise ValueError("parity receipt machine_class or image_id disagrees with machine_class_id")
+    validate_approved_image(rec_mc)
+
+    provenance_checks = (
+        (data.get("script_hashes") != script_source_hashes(), "script_hashes do not match live sources"),
+        (data.get("registry_sha256") != lgm.registry_sha256(), "registry_sha256 does not match live T1 registry"),
+        (data.get("paired_csv_sha256") != PINNED_PAIRED_CSV_SHA256, "paired_csv_sha256 does not match pinned fixture"),
+        (data.get("paired_npz_sha256") != PINNED_PAIRED_NPZ_SHA256, "paired_npz_sha256 does not match pinned fixture"),
+        (data.get("fit_config") != asdict(syn.DEFAULT_FIT_CONFIG), "fit_config does not match DEFAULT_FIT_CONFIG"),
+        (data.get("n_train") != syn.B or data.get("n_test") != syn.N_TEST, "dimensions do not match production (B, N_TEST)"),
+    )
+    for failed, msg in provenance_checks:
+        if failed:
+            raise ValueError(f"parity receipt {msg}")
+    return rec_mc
+
+
+def _parse_and_check_receipt_keys(data: Mapping[str, object]) -> tuple[ParityKeyCheck, ...]:
+    raw_keys = data.get("keys")
+    if not isinstance(raw_keys, list):
+        raise ValueError("parity receipt missing keys list")
+    keys = tuple(
+        ParityKeyCheck(
+            fold=str(k["fold"]),
+            seed=int(k["seed"]),
+            passed=k.get("passed") is True,
+            bit_exact=bool(k["bit_exact"]),
+            repeat_bit_exact=k.get("repeat_bit_exact") is True,
+            max_abs_err=float(k["max_abs_err"]),
+            max_rel_err=float(k["max_rel_err"]),
+        )
+        for k in raw_keys
+    )
+    actual_order = tuple((k.fold, k.seed) for k in keys)
+    if actual_order != PARITY_EXPECTED_KEYS:
+        raise ValueError(
+            f"parity receipt keys ({len(actual_order)}) do not match exact ordered 15 historical keys"
+        )
+    if not all(k.passed for k in keys):
+        raise ValueError("parity receipt contains a non-passing key")
+    if not all(k.repeat_bit_exact for k in keys):
+        raise ValueError("parity receipt contains a key without bit-exact same-box repeat")
+    return keys
 
 
 def verify_parity_receipt(
@@ -3033,57 +3204,40 @@ def verify_parity_receipt(
     *,
     machine_class: MachineClass | None = None,
 ) -> ParityReceipt:
-    """Validate that ``receipt_path`` is a passing parity receipt for the current machine class."""
+    """Validate that ``receipt_path`` is a production passing parity receipt for the current machine class."""
     path = Path(receipt_path)
     if not path.is_file():
         raise ValueError(f"parity receipt not found: {path}")
+    mc = machine_class or detect_machine_class()
+    validate_approved_image(mc)
+
     data = json.loads(path.read_text(encoding="utf-8"))
     if data.get("passed") is not True:
         raise ValueError(f"parity receipt is not passing: {path}")
+    if data.get("same_box_repeat_bit_exact") is not True:
+        raise ValueError("parity receipt missing passing A3 same-box bit-exact repeat")
     if data.get("rtol") != PARITY_RTOL or data.get("atol") != PARITY_ATOL:
         raise ValueError("parity receipt tolerance does not match frozen PARITY_RTOL/PARITY_ATOL")
 
-    mc = machine_class or detect_machine_class()
-    expected_mc_id = machine_class_id(mc)
-    if data.get("machine_class_id") != expected_mc_id:
-        raise ValueError(
-            f"parity receipt machine_class_id {data.get('machine_class_id')!r} "
-            f"does not match current machine class {expected_mc_id!r}"
-        )
-    if data.get("script_hashes") != script_source_hashes():
-        raise ValueError("parity receipt script_hashes do not match live diagnostic scripts")
-
-    mc_dict = data["machine_class"]
-    rec_mc = MachineClass(
-        cpu_arch=str(mc_dict["cpu_arch"]),
-        cpu_model=str(mc_dict["cpu_model"]),
-        isa_flags=tuple(str(f) for f in mc_dict["isa_flags"]),
-        image_id=str(mc_dict["image_id"]),
-        torch_version=str(mc_dict["torch_version"]),
-        thread_count=int(mc_dict["thread_count"]),
-    )
-    keys = tuple(
-        ParityKeyCheck(
-            fold=str(k["fold"]),
-            seed=int(k["seed"]),
-            passed=bool(k["passed"]),
-            bit_exact=bool(k["bit_exact"]),
-            max_abs_err=float(k["max_abs_err"]),
-            max_rel_err=float(k["max_rel_err"]),
-        )
-        for k in data["keys"]
-    )
+    rec_mc = _check_receipt_provenance(data, mc)
+    keys = _parse_and_check_receipt_keys(data)
     return ParityReceipt(
         passed=True,
         all_bit_exact=bool(data["all_bit_exact"]),
+        same_box_repeat_bit_exact=True,
         rtol=float(data["rtol"]),
         atol=float(data["atol"]),
-        base_commit=str(data["base_commit"]),
+        base_commit=str(data.get("base_commit", "")),
         image_id=str(data["image_id"]),
         machine_class=rec_mc,
         machine_class_id=str(data["machine_class_id"]),
         script_hashes=dict(data["script_hashes"]),
         registry_sha256=str(data["registry_sha256"]),
+        paired_csv_sha256=str(data["paired_csv_sha256"]),
+        paired_npz_sha256=str(data["paired_npz_sha256"]),
+        fit_config=dict(data["fit_config"]),
+        n_train=int(data["n_train"]),
+        n_test=int(data["n_test"]),
         keys=keys,
     )
 

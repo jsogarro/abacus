@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import csv
-from dataclasses import FrozenInstanceError, is_dataclass, replace
+from dataclasses import FrozenInstanceError, asdict, is_dataclass, replace
 import json
 import math
 import os
@@ -1605,6 +1605,7 @@ def _boundary_and_beyond(val: float, rtol: float, atol: float) -> tuple[float, f
 class ParityTests(unittest.TestCase):
     def setUp(self) -> None:
         syn.configure_cpu()
+        self.pinned_mc = replace(lge.detect_machine_class(), image_id=lge.PINNED_ARM64_IMAGE_ID)
 
     def test_parity_passes_on_unmodified_tiny_fixture_and_writes_receipt(self) -> None:
         keys = (("noise", 5), ("strong", 5))
@@ -1620,17 +1621,19 @@ class ParityTests(unittest.TestCase):
                 cfg=_TINY_CFG,
                 n_train=_B_TINY,
                 n_test=_N_TEST_TINY,
+                machine_class=self.pinned_mc,
             )
             self.assertTrue(receipt.passed)
             self.assertTrue(receipt.all_bit_exact)
+            self.assertTrue(receipt.same_box_repeat_bit_exact)
             self.assertEqual(receipt.rtol, lge.PARITY_RTOL)
             self.assertEqual(receipt.atol, lge.PARITY_ATOL)
             self.assertEqual(lge.PARITY_RTOL, 1e-6)
             self.assertEqual(lge.PARITY_ATOL, 1e-7)
             receipt_file = out_dir / "receipt.json"
             self.assertTrue(receipt_file.is_file())
-            verified = lge.verify_parity_receipt(receipt_file)
-            self.assertEqual(verified.machine_class_id, receipt.machine_class_id)
+            with self.assertRaises(ValueError):
+                lge.verify_parity_receipt(receipt_file, machine_class=self.pinned_mc)
 
     def test_parity_fails_on_construction_order_reseed_and_dropped_head_mutations(self) -> None:
         keys = (("strong", 5),)
@@ -1668,6 +1671,7 @@ class ParityTests(unittest.TestCase):
                     cfg=_TINY_CFG,
                     n_train=_B_TINY,
                     n_test=_N_TEST_TINY,
+                    machine_class=self.pinned_mc,
                 )
 
             # Mutation 2: reseed per epoch even in reference mode.
@@ -1689,6 +1693,7 @@ class ParityTests(unittest.TestCase):
                     cfg=_TINY_CFG,
                     n_train=_B_TINY,
                     n_test=_N_TEST_TINY,
+                    machine_class=self.pinned_mc,
                 )
 
             # Mutation 3: drop the head from the optimizer.
@@ -1716,6 +1721,7 @@ class ParityTests(unittest.TestCase):
                     cfg=_TINY_CFG,
                     n_train=_B_TINY,
                     n_test=_N_TEST_TINY,
+                    machine_class=self.pinned_mc,
                 )
 
     def test_parity_fails_on_permuted_same_mse_array_and_wrong_key_order(self) -> None:
@@ -1741,6 +1747,7 @@ class ParityTests(unittest.TestCase):
                     cfg=_TINY_CFG,
                     n_train=_B_TINY,
                     n_test=_N_TEST_TINY,
+                    machine_class=self.pinned_mc,
                 )
 
             # Wrong key order in paired.csv (reversed rows).
@@ -1756,6 +1763,7 @@ class ParityTests(unittest.TestCase):
                     cfg=_TINY_CFG,
                     n_train=_B_TINY,
                     n_test=_N_TEST_TINY,
+                    machine_class=self.pinned_mc,
                 )
 
     def test_parity_tolerance_boundary_passes_at_bound_and_fails_one_ulp_beyond(self) -> None:
@@ -1787,6 +1795,7 @@ class ParityTests(unittest.TestCase):
                 cfg=_TINY_CFG,
                 n_train=_B_TINY,
                 n_test=_N_TEST_TINY,
+                machine_class=self.pinned_mc,
             )
             self.assertTrue(receipt_ok.passed)
             self.assertFalse(receipt_ok.all_bit_exact)
@@ -1804,6 +1813,7 @@ class ParityTests(unittest.TestCase):
                     cfg=_TINY_CFG,
                     n_train=_B_TINY,
                     n_test=_N_TEST_TINY,
+                    machine_class=self.pinned_mc,
                 )
 
     def test_confirm_cli_guards_receipt_machine_class_and_verification_dir(self) -> None:
@@ -1820,15 +1830,25 @@ class ParityTests(unittest.TestCase):
                 cfg=_TINY_CFG,
                 n_train=_B_TINY,
                 n_test=_N_TEST_TINY,
+                machine_class=self.pinned_mc,
             )
             receipt_path = parity_dir / "receipt.json"
 
             # Confirm without receipt raises.
             with self.assertRaises(ValueError):
-                lge.main(["--experiment", "matrix", "--seeds", "confirm", "--out", str(root / "m")])
+                lge.main([
+                    "--experiment",
+                    "matrix",
+                    "--seeds",
+                    "confirm",
+                    "--out",
+                    str(root / "m"),
+                    "--image-id",
+                    self.pinned_mc.image_id,
+                ])
 
             # Receipt from another machine class fails verification.
-            other_mc = replace(lge.detect_machine_class(), cpu_model="different-box")
+            other_mc = replace(self.pinned_mc, cpu_model="different-box")
             with self.assertRaises(ValueError):
                 lge.verify_parity_receipt(receipt_path, machine_class=other_mc)
 
@@ -1838,7 +1858,7 @@ class ParityTests(unittest.TestCase):
             payload["passed"] = False
             bad_receipt.write_text(json.dumps(payload), encoding="utf-8")
             with self.assertRaises(ValueError):
-                lge.verify_parity_receipt(bad_receipt)
+                lge.verify_parity_receipt(bad_receipt, machine_class=self.pinned_mc)
 
             # Refuses writing output anywhere inside the git work tree (general rule).
             for inside_path in (
@@ -1854,6 +1874,212 @@ class ParityTests(unittest.TestCase):
                         "--out",
                         str(inside_path),
                     ])
+
+    def test_parity_receipt_rejects_one_key_and_non_production_receipts_before_worker_launch(
+        self,
+    ) -> None:
+        keys = (("noise", 5),)
+        pinned_mc = replace(
+            lge.detect_machine_class(),
+            image_id=getattr(lge, "PINNED_ARM64_IMAGE_ID", "sha256:16066c728bff70057b7b046db7695e9fb72ef8d2d549ffa8442a0b5311f8b0f9"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, npz_path = _write_tiny_parity_fixture(root / "fix", keys)
+            parity_dir = root / "parity"
+            lge.run_parity(
+                parity_dir,
+                paired_csv=csv_path,
+                paired_npz=npz_path,
+                expected_keys=keys,
+                cfg=_TINY_CFG,
+                n_train=_B_TINY,
+                n_test=_N_TEST_TINY,
+                machine_class=pinned_mc,
+            )
+            receipt_path = parity_dir / "receipt.json"
+
+            # One-key tiny fixture receipt must be rejected on the matching machine before any worker runs.
+            with (
+                mock.patch.object(lge, "run_workers", side_effect=AssertionError("worker must not launch")),
+                self.assertRaises(ValueError),
+            ):
+                lge.main([
+                    "--experiment",
+                    "matrix",
+                    "--seeds",
+                    "confirm",
+                    "--out",
+                    str(root / "confirm_out"),
+                    "--parity-receipt",
+                    str(receipt_path),
+                    "--image-id",
+                    pinned_mc.image_id,
+                ])
+
+            # Build a complete production-identity receipt and verify it passes, then mutate each required field.
+            prod_payload = {
+                "passed": True,
+                "all_bit_exact": True,
+                "same_box_repeat_bit_exact": True,
+                "rtol": lge.PARITY_RTOL,
+                "atol": lge.PARITY_ATOL,
+                "base_commit": "d981c410",
+                "image_id": pinned_mc.image_id,
+                "machine_class": asdict(pinned_mc),
+                "machine_class_id": lge.machine_class_id(pinned_mc),
+                "script_hashes": lge.script_source_hashes(),
+                "registry_sha256": lgm.registry_sha256(),
+                "paired_csv_sha256": "1716e0f4352fc2cd97217a500024d550d8a4705552e62708ffcd50460ae69216",
+                "paired_npz_sha256": "8f55a53ce26d4ad53e9d2882c2c407a9384c2ea7a0768771d6cc0f030f59a4a0",
+                "fit_config": asdict(syn.DEFAULT_FIT_CONFIG),
+                "n_train": syn.B,
+                "n_test": syn.N_TEST,
+                "keys": [
+                    {
+                        "fold": kind,
+                        "seed": seed,
+                        "passed": True,
+                        "bit_exact": True,
+                        "repeat_bit_exact": True,
+                        "max_abs_err": 0.0,
+                        "max_rel_err": 0.0,
+                    }
+                    for kind, seed in lge.PARITY_EXPECTED_KEYS
+                ],
+            }
+            prod_path = root / "prod_receipt.json"
+            prod_path.write_text(json.dumps(prod_payload), encoding="utf-8")
+            verified = lge.verify_parity_receipt(prod_path, machine_class=pinned_mc)
+            self.assertEqual(len(verified.keys), 15)
+
+            mutations: list[tuple[str, dict[str, object]]] = [
+                ("reordered_keys", {**prod_payload, "keys": list(reversed(prod_payload["keys"]))}),
+                (
+                    "failed_single_key",
+                    {
+                        **prod_payload,
+                        "keys": [{**prod_payload["keys"][0], "passed": False}, *prod_payload["keys"][1:]],
+                    },
+                ),
+                ("missing_same_box_repeat", {**prod_payload, "same_box_repeat_bit_exact": False}),
+                ("wrong_csv_sha", {**prod_payload, "paired_csv_sha256": "0" * 64}),
+                ("wrong_npz_sha", {**prod_payload, "paired_npz_sha256": "0" * 64}),
+                ("wrong_fit_cfg", {**prod_payload, "fit_config": asdict(_TINY_CFG)}),
+                ("wrong_n_train", {**prod_payload, "n_train": _B_TINY}),
+                ("wrong_n_test", {**prod_payload, "n_test": _N_TEST_TINY}),
+                ("wrong_registry_sha", {**prod_payload, "registry_sha256": "0" * 64}),
+            ]
+            for label, mutated in mutations:
+                with self.subTest(mutation=label):
+                    mpath = root / f"bad_{label}.json"
+                    mpath.write_text(json.dumps(mutated), encoding="utf-8")
+                    with self.assertRaises(ValueError):
+                        lge.verify_parity_receipt(mpath, machine_class=pinned_mc)
+
+    def test_parity_same_box_repeat_failure_raises_parity_error(self) -> None:
+        keys = (("noise", 5),)
+        pinned_mc = replace(
+            lge.detect_machine_class(),
+            image_id=getattr(lge, "PINNED_ARM64_IMAGE_ID", "sha256:16066c728bff70057b7b046db7695e9fb72ef8d2d549ffa8442a0b5311f8b0f9"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, npz_path = _write_tiny_parity_fixture(root / "fix", keys)
+            orig_fit = lge.fit_cell
+            call_count = 0
+
+            def _drifting_repeat(*args: object, **kwargs: object) -> lge.CellResult:
+                nonlocal call_count
+                call_count += 1
+                res = orig_fit(*args, **kwargs)  # type: ignore[arg-type]
+                if call_count == 3 and res.pred_raw is not None:
+                    perturbed = res.pred_raw.copy()
+                    perturbed[0] = np.float32(float(perturbed[0]) + 1e-7)
+                    return replace(res, pred_raw=perturbed)
+                return res
+
+            with (
+                mock.patch.object(lge, "fit_cell", side_effect=_drifting_repeat),
+                self.assertRaises(lge.ParityError),
+            ):
+                lge.run_parity(
+                    root / "out_drift",
+                    paired_csv=csv_path,
+                    paired_npz=npz_path,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                    machine_class=pinned_mc,
+                )
+
+    def test_approved_image_digest_required_for_parity_and_confirm(self) -> None:
+        keys = (("noise", 5),)
+        base_mc = lge.detect_machine_class()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, npz_path = _write_tiny_parity_fixture(root / "fix", keys)
+            # Missing image digest (empty / unpinned) must be rejected.
+            for bad_img in ("", "unpinned", "sha256:" + "0" * 64):
+                bad_mc = replace(base_mc, image_id=bad_img)
+                with self.subTest(image_id=bad_img), self.assertRaises(ValueError):
+                    lge.run_parity(
+                        root / f"out_{bad_img[:6]}",
+                        paired_csv=csv_path,
+                        paired_npz=npz_path,
+                        expected_keys=keys,
+                        cfg=_TINY_CFG,
+                        n_train=_B_TINY,
+                        n_test=_N_TEST_TINY,
+                        machine_class=bad_mc,
+                    )
+
+            # Wrong architecture for the ARM64 pinned digest must also be rejected.
+            wrong_arch_mc = replace(
+                base_mc,
+                cpu_arch="x86_64",
+                image_id=lge.PINNED_ARM64_IMAGE_ID,
+            )
+            with self.assertRaises(ValueError):
+                lge.run_parity(
+                    root / "out_x86",
+                    paired_csv=csv_path,
+                    paired_npz=npz_path,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                    machine_class=wrong_arch_mc,
+                )
+
+            # Confirm and parity CLI refuse absent ABACUS_IMAGE_ID / --image-id.
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ABACUS_IMAGE_ID", None)
+                self.assertEqual(lge.detect_machine_class().image_id, "")
+                with self.assertRaises(ValueError):
+                    lge.main(["--experiment", "parity", "--out", str(root / "cli_p")])
+                with self.assertRaises(ValueError):
+                    lge.main([
+                        "--experiment",
+                        "matrix",
+                        "--seeds",
+                        "confirm",
+                        "--out",
+                        str(root / "cli_c"),
+                        "--parity-receipt",
+                        str(root / "missing.json"),
+                    ])
+
+    def test_parity_signed_zero_passes_tolerance_with_bit_exact_false(self) -> None:
+        actual = np.array([0.0, 1.5], dtype=np.float32)
+        expected = np.array([-0.0, 1.5], dtype=np.float64)
+        bit_exact, max_abs, max_rel = lge._compare_array_parity(
+            "signed_zero", actual, expected, (lge.PARITY_RTOL, lge.PARITY_ATOL)
+        )
+        self.assertFalse(bit_exact)
+        self.assertEqual(max_abs, 0.0)
+        self.assertEqual(max_rel, 0.0)
 
 
 def _seed_synthetic_checkpoints(
