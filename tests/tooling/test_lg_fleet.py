@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -171,6 +173,252 @@ class PlacementAndAssignmentTests(unittest.TestCase):
             if entry.is_t1_copy:
                 copies_by_gen[entry.generator] = copies_by_gen.get(entry.generator, 0) + 1
         self.assertEqual(copies_by_gen, {"twohop": 1030, "screened": 360})
+
+
+def _write_fake_checkpoint(root: Path, digest: str, payload: str) -> Path:
+    cdir = root / digest[:2] / digest
+    cdir.mkdir(parents=True, exist_ok=True)
+    (cdir / "result.json").write_text(
+        json.dumps({"key_digest": digest, "payload": payload}, sort_keys=True),
+        encoding="utf-8",
+    )
+    return cdir
+
+
+class SealedArchiveAndDeadBoxTests(unittest.TestCase):
+    """Piece 2: content-addressed sealed archives, cross-box wait, and dead-box revocation."""
+
+    def _two_box_table(self) -> tuple[lgf.FleetPlacement, lgf.AssignmentTable]:
+        placement = lgf.FleetPlacement(
+            panels={
+                "known1hop": lgf.PanelPlacement("known1hop", "cls_a", 1),
+                "twohop": lgf.PanelPlacement("twohop", "cls_a", 2),
+                "falseedge": lgf.PanelPlacement("falseedge", "cls_a", 1),
+                "screened": lgf.PanelPlacement("screened", "cls_b", 1),
+                "nonlin": lgf.PanelPlacement("nonlin", "cls_b", 1),
+            },
+            t1_class="cls_a",
+        )
+        panel_keys = {
+            gen: [(11, _make_key(gen, "strong", f"k{i}")) for i in range(4)]
+            for gen in lgr.A3_GENERATORS
+        }
+        table = lgf.build_assignment_table_from_keys(placement, panel_keys)
+        return placement, table
+
+    def test_archive_refuses_wrong_class_wrong_owner_duplicate_key_and_tampering(self) -> None:
+        _, table = self._two_box_table()
+        box0_keys = table.box_to_digests["twohop:0"]
+        box1_keys = table.box_to_digests["twohop:1"]
+        self.assertEqual(len(box0_keys), 2)
+        self.assertEqual(len(box1_keys), 2)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            b0_dir = base / "box0"
+            b1_dir = base / "box1"
+            arch_dir = base / "archives"
+            recv_dir = base / "receiver"
+            for d in box0_keys:
+                _write_fake_checkpoint(b0_dir, d, "b0_val")
+            for d in box1_keys:
+                _write_fake_checkpoint(b1_dir, d, "b1_val")
+
+            sealed0 = lgf.pack_box_archive(
+                "twohop:0", b0_dir, arch_dir, table, parity_receipt_digest="p" * 64
+            )
+            self.assertTrue(sealed0.archive_path.name.startswith(sealed0.archive_sha256))
+
+            # Wrong machine class refused.
+            with self.assertRaises(lgf.FleetError):
+                lgf.verify_and_import_archive(
+                    sealed0.archive_path,
+                    sealed0.manifest_path,
+                    recv_dir,
+                    table,
+                    expected_class="cls_b",
+                )
+
+            # Wrong owner claimed in manifest refused.
+            bad_owner_manifest = base / "bad_owner.json"
+            m_data = json.loads(sealed0.manifest_path.read_text(encoding="utf-8"))
+            m_data["box_id"] = "twohop:1"
+            bad_owner_manifest.write_text(json.dumps(m_data), encoding="utf-8")
+            with self.assertRaises(lgf.FleetError):
+                lgf.verify_and_import_archive(
+                    sealed0.archive_path,
+                    bad_owner_manifest,
+                    recv_dir,
+                    table,
+                    expected_class="cls_a",
+                )
+
+            # Valid import succeeds, and importing a duplicate archive holding the same keys fails.
+            imported: set[str] = set()
+            got = lgf.verify_and_import_archive(
+                sealed0.archive_path,
+                sealed0.manifest_path,
+                recv_dir,
+                table,
+                expected_class="cls_a",
+                imported_keys=imported,
+            )
+            self.assertEqual(set(got), set(box0_keys))
+            with self.assertRaises(lgf.FleetError):
+                lgf.verify_and_import_archive(
+                    sealed0.archive_path,
+                    sealed0.manifest_path,
+                    recv_dir,
+                    table,
+                    expected_class="cls_a",
+                    imported_keys=imported,
+                )
+
+            # 1-byte archive tampering fails verification.
+            tampered_arch = base / "tampered.tar.gz"
+            raw = bytearray(sealed0.archive_path.read_bytes())
+            raw[-1] ^= 0xFF
+            tampered_arch.write_bytes(bytes(raw))
+            with self.assertRaises(lgf.FleetError):
+                lgf.verify_and_import_archive(
+                    tampered_arch,
+                    sealed0.manifest_path,
+                    base / "recv2",
+                    table,
+                    expected_class="cls_a",
+                )
+
+    def test_cross_box_read_waits(self) -> None:
+        _, table = self._two_box_table()
+        box0_keys = table.box_to_digests["twohop:0"]
+        box1_keys = table.box_to_digests["twohop:1"]
+        all_twohop = (*box0_keys, *box1_keys)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            b0_dir = base / "host0"
+            b1_dir = base / "host1"
+            arch_dir = base / "archives"
+            for d in box0_keys:
+                _write_fake_checkpoint(b0_dir, d, "host0_val")
+            # Host 1 writes live uncommitted files; host 0 must still report pending, never read live dir.
+            for d in box1_keys:
+                _write_fake_checkpoint(b1_dir, d, "host1_live")
+
+            pending = lgf.resolve_cross_box_read(
+                all_twohop, "twohop:0", b0_dir, table, imported_boxes=()
+            )
+            self.assertEqual(pending.status, "pending")
+            self.assertEqual(pending.waiting_on_boxes, ("twohop:1",))
+            self.assertEqual(pending.checkpoint_dirs, {})
+
+            sealed1 = lgf.pack_box_archive(
+                "twohop:1", b1_dir, arch_dir, table, parity_receipt_digest="q" * 64
+            )
+            lgf.verify_and_import_archive(
+                sealed1.archive_path, sealed1.manifest_path, b0_dir, table, expected_class="cls_a"
+            )
+            ready = lgf.resolve_cross_box_read(
+                all_twohop, "twohop:0", b0_dir, table, imported_boxes=("twohop:1",)
+            )
+            self.assertEqual(ready.status, "ready")
+            self.assertEqual(ready.waiting_on_boxes, ())
+            self.assertEqual(set(ready.checkpoint_dirs), set(all_twohop))
+
+    def test_dead_box(self) -> None:
+        _, table = self._two_box_table()
+        box0_keys = table.box_to_digests["twohop:0"]
+        box1_keys = table.box_to_digests["twohop:1"]
+        all_twohop = (*box0_keys, *box1_keys)
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            host0 = base / "host0"
+            host1_dead = base / "host1_dead"
+            host1_repl = base / "host1_repl"
+            arch_dir = base / "archives"
+
+            for d in box0_keys:
+                _write_fake_checkpoint(host0, d, "from_box0")
+            # Dead box 1 dies mid-partition (writes only first key, then later finishes a stale archive).
+            _write_fake_checkpoint(host1_dead, box1_keys[0], "stale_dead")
+
+            ledger = lgf.RevocationLedger()
+            # Cross-class replacement is refused.
+            with self.assertRaises(lgf.FleetError):
+                ledger.revoke(
+                    table,
+                    revoked_box_id="twohop:1",
+                    replacement_box_id="twohop:1-repl",
+                    machine_class="cls_b",
+                    replacement_parity_digest="r" * 64,
+                    reason="host1 died mid-partition",
+                )
+
+            ledger = ledger.revoke(
+                table,
+                revoked_box_id="twohop:1",
+                replacement_box_id="twohop:1-repl",
+                machine_class="cls_a",
+                replacement_parity_digest="r" * 64,
+                reason="host1 died mid-partition",
+            )
+            # Before replacement seals, reading waits on the replacement box.
+            pending = lgf.resolve_cross_box_read(
+                all_twohop, "twohop:0", host0, table, imported_boxes=(), ledger=ledger
+            )
+            self.assertEqual(pending.status, "pending")
+            self.assertEqual(pending.waiting_on_boxes, ("twohop:1-repl",))
+
+            # Replacement fits every key of the revoked partition and seals with its own parity receipt.
+            for d in box1_keys:
+                _write_fake_checkpoint(host1_repl, d, "from_replacement")
+            sealed_repl = lgf.pack_box_archive(
+                "twohop:1-repl",
+                host1_repl,
+                arch_dir,
+                table,
+                parity_receipt_digest="r" * 64,
+                ledger=ledger,
+            )
+            imported: set[str] = set(box0_keys)
+            lgf.verify_and_import_archive(
+                sealed_repl.archive_path,
+                sealed_repl.manifest_path,
+                host0,
+                table,
+                expected_class="cls_a",
+                ledger=ledger,
+                imported_keys=imported,
+            )
+
+            ready = lgf.resolve_cross_box_read(
+                all_twohop,
+                "twohop:0",
+                host0,
+                table,
+                imported_boxes=("twohop:1-repl",),
+                ledger=ledger,
+            )
+            self.assertEqual(ready.status, "ready")
+            for d in box1_keys:
+                rec = json.loads((ready.checkpoint_dirs[d] / "result.json").read_text(encoding="utf-8"))
+                self.assertEqual(rec["payload"], "from_replacement")
+
+            # Dead box 1 comes back late, finishes its remaining key, and tries to pack/submit: refused.
+            _write_fake_checkpoint(host1_dead, box1_keys[1], "stale_dead")
+            late_archive = lgf.pack_box_archive(
+                "twohop:1", host1_dead, base / "late_arch", table, parity_receipt_digest="d" * 64
+            )
+            with self.assertRaises(lgf.FleetError):
+                lgf.verify_and_import_archive(
+                    late_archive.archive_path,
+                    late_archive.manifest_path,
+                    host0,
+                    table,
+                    expected_class="cls_a",
+                    ledger=ledger,
+                )
 
 
 if __name__ == "__main__":
