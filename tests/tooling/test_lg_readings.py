@@ -798,7 +798,91 @@ class Group3PackageHJTests(unittest.TestCase):
         self.assertEqual(row_ea_two.aoi.status, "identity_zero")
         self.assertFalse(row_ea_two.context_dependent)
 
-    def test_a4_rev3_frozen_effects_families_weights_and_artifact(self) -> None:
+    def test_context_dependent_excludes_g(self) -> None:
+        # A4 rev 4 section 2: G is excluded from context_dependent because loo_G+N+B changes G, N, B
+        # jointly while aoi_G changes G alone; even a purely additive response (G=+0.30, N+B=-0.50)
+        # yields opposite signs with both CIs excluding 0 and MUST NOT be labelled context_dependent.
+        seeds = lgr_read.CONFIRM_SEEDS
+        hstar_id = lgr.canonical_string(lgr_read.HSTAR_LEVELS)
+        v1_id = lgr.canonical_string(lgr.V1)
+        v1_gt_id = lgr.canonical_string(lgr.make_levels(lgr.V1, G="t"))
+        loo_g_id = lgr.canonical_string(lgr.make_levels(lgr_read.HSTAR_LEVELS, G=lgr.V1["G"]))
+        loo_e_id = lgr.canonical_string(lgr.make_levels(lgr_read.HSTAR_LEVELS, E=lgr.V1["E"]))
+        aoi_e_id = lgr.canonical_string(lgr.make_levels(lgr.V1, E=lgr_read.HSTAR_LEVELS["E"]))
+
+        outcomes: list[lgr_read.SeedOutcome] = []
+        for idx, s in enumerate(seeds):
+            fh = f"f_ctx_g_{s}"
+            base = 1.0 + 0.01 * idx
+            # Additive G: aoi_G = MSE(v1) - MSE(v1+G=t) = +0.30 > 0;
+            # loo_G+N+B = MSE(H*-G) - MSE(H*) = -0.20 < 0 (G=+0.30, N+B=-0.50).
+            # Non-G factor E: opposite wholly-nonzero signs -> context_dependent=True!
+            jitter = 0.005 * (idx % 3 - 1)
+            mses = {
+                hstar_id: base,
+                loo_g_id: base - 0.20 + jitter,
+                v1_id: base + 0.30,
+                v1_gt_id: base + jitter,
+                loo_e_id: base + 0.25 + jitter,  # loo_E = +0.25 (CI > 0)
+                aoi_e_id: base + 0.55 + jitter,  # aoi_E = MSE(v1) - MSE(v1+E) = -0.25 (CI < 0)
+            }
+            for cell_id, mv in mses.items():
+                outcomes.append(
+                    lgr_read.SeedOutcome(cell_id, "screened", "moderate", s, fh, "ok", mse=mv)
+                )
+
+        rows = lgr_read.build_package_h_loo_aoi_table(
+            outcomes, generators=("screened",), regimes=("moderate",)
+        )
+        by_fac = {r.choice: r for r in rows}
+        row_g = by_fac["G"]
+        self.assertEqual(row_g.loo_label, "G+N+B")
+        self.assertLess(row_g.loo.ci_high, 0.0)
+        self.assertGreater(row_g.aoi.ci_low, 0.0)
+        self.assertFalse(row_g.context_dependent)
+        self.assertTrue(by_fac["E"].context_dependent)
+
+    def test_coverage_effective(self) -> None:
+        # A4 rev 4 section 2: coverage checks effective levels, effects.json, and publication fields
+        # (never cell names alone).
+        h_cells = lgr_read.with_arm5_twins(lgr_read.package_h_named_cells())
+        j_cells = lgr_read.with_arm5_twins(lgr_read.package_j_named_cells())
+        b_cells = {
+            (f"{name}@b{b_sz}", b_sz): lv
+            for b_sz in lgr_read.B_BLOCK_SIZES
+            for name, lv in lgr_read.with_arm5_twins(lgr_read.B_BLOCK_CELLS).items()
+        }
+        all_cells = {
+            **{(k, 109): v for k, v in h_cells.items()},
+            **{(k, 109): v for k, v in j_cells.items()},
+            **b_cells,
+        }
+        effects = lgr_read.build_a4_effect_list(regimes=("moderate",))
+        pub_fields = set(lgr_read.A4_PUBLICATION_FIELDS)
+
+        # Full effective registry + effects + publication fields passes coverage.
+        lgr_read.verify_a4_coverage(all_cells, effects, pub_fields)
+
+        # Removing oracle_mse (H16) fails coverage!
+        with self.assertRaises(ValueError):
+            lgr_read.verify_a4_coverage(all_cells, effects, pub_fields - {"oracle_mse"})
+
+        # Removing diag_attn_perm (J14) fails coverage!
+        with self.assertRaises(ValueError):
+            lgr_read.verify_a4_coverage(all_cells, effects, pub_fields - {"diag_attn_perm"})
+
+        # Giving a named cell a wrong G level while keeping its name fails coverage!
+        bad_cells = dict(all_cells)
+        bad_cells[("A11.G=k2", 109)] = lgr.make_levels(E="l6", R="lin", G="c")
+        with self.assertRaises(ValueError):
+            lgr_read.verify_a4_coverage(bad_cells, effects, pub_fields)
+
+        # Dropping topk effects (J18/J19) fails coverage!
+        no_topk = tuple(e for e in effects if e.family != "topk")
+        with self.assertRaises(ValueError):
+            lgr_read.verify_a4_coverage(all_cells, no_topk, pub_fields)
+
+    def test_a4_rev4_frozen_effects_families_weights_and_artifact(self) -> None:
         effects = lgr_read.build_a4_effect_list(
             generators=("screened", "twohop", "known1hop"), regimes=("moderate",)
         )
@@ -813,6 +897,7 @@ class Group3PackageHJTests(unittest.TestCase):
                 "shrink",
                 "arch",
                 "graph",
+                "topk",
                 "attn",
                 "ea",
                 "var",
@@ -821,6 +906,17 @@ class Group3PackageHJTests(unittest.TestCase):
         )
         ids = {e.effect_id for e in effects}
         self.assertEqual(len(ids), len(effects))
+
+        # A4 rev 4 4.8.2: topk family (k2 vs rk2, k3 vs rk3, k2 vs none, k3 vs none) on screened/nonlin only.
+        topk_scr = {e.effect_id for e in effects if e.family == "topk" and e.generator == "screened"}
+        topk_nonscr = [e for e in effects if e.family == "topk" and e.generator != "screened"]
+        self.assertEqual(topk_nonscr, [])
+        for arch in ("v1", "A10", "A01", "A11"):
+            self.assertIn(f"PkgJ:topk:{arch}.k2_vs_rk2:screened:moderate", topk_scr)
+            self.assertIn(f"PkgJ:topk:{arch}.k3_vs_rk3:screened:moderate", topk_scr)
+            self.assertIn(f"PkgJ:topk:{arch}.k2_vs_none:screened:moderate", topk_scr)
+            self.assertIn(f"PkgJ:topk:{arch}.k3_vs_none:screened:moderate", topk_scr)
+        self.assertEqual(len(topk_scr), 16)
 
         # A4 rev 3 4.8.1: weights -1 on candidate A, +1 on reference B -> MSE(B) - MSE(A) > 0.
         self.assertTrue(all(e.weight_a == -1.0 and e.weight_b == 1.0 for e in effects))
@@ -1180,7 +1276,7 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
                 expected_seeds=lgr_read.REPLICATION_SEEDS,
             )
 
-    def test_lead_selection_a4_rev2_rules_and_all_disqualifiers(self) -> None:
+    def test_lead_selection_a4_rev4_rules_and_all_disqualifiers(self) -> None:
         hstar_can = lgr.canonical_string(lgr_read.HSTAR_LEVELS)
         a11t_can = lgr.canonical_string(lgr_read.A11T_LEVELS)
         g00_can = lgr.canonical_string(lgr.V1)
@@ -1216,28 +1312,28 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
         eff_failed = by_eid["PkgH:loo:E:screened:moderate"]
         eff_missing = by_eid["PkgH:loo:R:screened:moderate"]
         eff_wrong_seeds = by_eid["PkgH:loo:N:screened:moderate"]
-        eff_all_tied = by_eid["PkgH:loo:AB:screened:moderate"]
+        eff_mismatch = by_eid["PkgH:loo:AB:screened:moderate"]
 
         helpful10 = lgr_read.summarize_paired_deltas([0.10, 0.11, 0.09, 0.12, 0.10, 0.11, 0.09, 0.10, 0.11, 0.10])
         helpful9 = lgr_read.summarize_paired_deltas([0.10, 0.11, 0.09, 0.12, 0.10, 0.11, 0.09, 0.10, 0.11])
         helpful3 = lgr_read.summarize_paired_deltas([1.0, 1.0, 1.0])
 
         effect_results = (
-            lgr_read.EffectResult(eff_ok, helpful10, 0, lgr_read.CONFIRM_SEEDS, "ok", "matched_fold_sha256"),
+            lgr_read.EffectResult(eff_ok, helpful10, 0, lgr_read.CONFIRM_SEEDS, "ok", "matched_heldout_sha256"),
             # J contrast selected WITHOUT any unregistered extra primary-control gate!
-            lgr_read.EffectResult(eff_j_ok, helpful10, 0, lgr_read.CONFIRM_SEEDS, "ok", "matched_fold_sha256"),
+            lgr_read.EffectResult(eff_j_ok, helpful10, 0, lgr_read.CONFIRM_SEEDS, "ok", "matched_heldout_sha256"),
             # Blocked: X-N fails on nonlin.
-            lgr_read.EffectResult(eff_nl_xn, helpful10, 0, lgr_read.CONFIRM_SEEDS, "ok", "matched_fold_sha256"),
+            lgr_read.EffectResult(eff_nl_xn, helpful10, 0, lgr_read.CONFIRM_SEEDS, "ok", "matched_heldout_sha256"),
             # Blocked: strong regime (only moderate selects effect leads).
-            lgr_read.EffectResult(eff_strong, helpful10, 0, lgr_read.CONFIRM_SEEDS, "ok", "matched_fold_sha256"),
+            lgr_read.EffectResult(eff_strong, helpful10, 0, lgr_read.CONFIRM_SEEDS, "ok", "matched_heldout_sha256"),
             # Blocked: 1 failed fold on seeds 11-20 (Q9 no imputation).
-            lgr_read.EffectResult(eff_failed, helpful9, 1, lgr_read.CONFIRM_SEEDS, "ok", "matched_fold_sha256"),
+            lgr_read.EffectResult(eff_failed, helpful9, 1, lgr_read.CONFIRM_SEEDS, "ok", "matched_heldout_sha256"),
             # Blocked: only 3 matching folds [1,1,1] (missing folds).
-            lgr_read.EffectResult(eff_missing, helpful3, 0, (11, 12, 13), "ok", "matched_fold_sha256"),
+            lgr_read.EffectResult(eff_missing, helpful3, 0, (11, 12, 13), "ok", "matched_heldout_sha256"),
             # Blocked: wrong seed block (1..10 instead of 11..20).
-            lgr_read.EffectResult(eff_wrong_seeds, helpful10, 0, tuple(range(1, 11)), "ok", "matched_fold_sha256"),
-            # Blocked: tie reading is not_evaluable_all_tied.
-            lgr_read.EffectResult(eff_all_tied, helpful10, 0, lgr_read.CONFIRM_SEEDS, "not_evaluable_all_tied", "matched_fold_sha256"),
+            lgr_read.EffectResult(eff_wrong_seeds, helpful10, 0, tuple(range(1, 11)), "ok", "matched_heldout_sha256"),
+            # Blocked: heldout_mismatch (A4 rev 4 4.8.3 pairing check).
+            lgr_read.EffectResult(eff_mismatch, helpful10, 0, lgr_read.CONFIRM_SEEDS, "not_applicable", "heldout_mismatch"),
         )
         leads = lgr_read.select_discovery_leads(verdicts, effect_results=effect_results)
         lead_ids = {ld.lead_id for ld in leads}
@@ -1657,15 +1753,20 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
         self.assertEqual(effect_leads, [eff.effect_id])
 
     def test_effect_isolation(self) -> None:
-        # A4 rev 3 4.8.2 required test:
+        # A4 rev 4 4.8.2 required test:
         # (1) Only decoder helps (shrink effect = 0): decoder gives a lead, shrink gives NO lead.
         # (2) Only attention helps (EA effect = 0): attn gives a lead, ea gives NO lead.
+        # (3) k2 and rk2 (averaged over 3 draws within seed) tie and both beat c:
+        #     graph (k2_vs_c, rk2_vs_c) gives leads and topk (k2_vs_rk2) gives NO lead!
         effects = lgr_read.build_a4_effect_list(generators=("screened",), regimes=("moderate",))
         by_eid = {e.effect_id: e for e in effects}
         dec_eff = by_eid["PkgH:decoder:H*.R=mlp.S=s0_vs_H*:screened:moderate"]
         shr_eff = by_eid["PkgH:shrink:H24.w10_vs_H*.R=mlp.S=s0:screened:moderate"]
         attn_eff = by_eid["PkgJ:attn:A11.G=t.x.a1.gat.e0_vs_base:screened:moderate"]
         ea_eff = by_eid["PkgJ:ea:A11.G=t.x.a1.gat.e1_vs_e0:screened:moderate"]
+        k2_vs_c = by_eid["PkgJ:graph:A11.G=k2_vs_c:screened:moderate"]
+        rk2_vs_c = by_eid["PkgJ:graph:A11.G=rk2_vs_c:screened:moderate"]
+        k2_vs_rk2 = by_eid["PkgJ:topk:A11.k2_vs_rk2:screened:moderate"]
 
         g00_can = lgr.canonical_string(lgr.V1)
         seeds = lgr_read.CONFIRM_SEEDS
@@ -1676,34 +1777,62 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
             attn_eff.cell_b_canonical: 1.00,  # A11.G=t.pr.a0.gat.e0
             attn_eff.cell_a_canonical: 0.70,  # A11.G=t.x.a1.gat.e0 (attn helps!)
             ea_eff.cell_a_canonical: 0.70,  # A11.G=t.x.a1.gat.e1 (same MSE as e0 -> ea = 0!)
+            k2_vs_c.cell_b_canonical: 1.00,  # A11.G=c
+            k2_vs_c.cell_a_canonical: 0.75,  # A11.G=k2 (beats c by +0.25)
         }
+        rk2_can = k2_vs_rk2.cell_b_canonical
         outcomes: list[lgr_read.SeedOutcome] = []
         preds: dict[tuple[str, str, str, int, int], np.ndarray] = {}
         y_vec = np.zeros(4, dtype=np.float64)
         for s in seeds:
             for reg in ("noise", "moderate", "strong"):
                 fh = f"fiso_{reg}_{s}"
+                hh = f"hiso_{reg}_{s}"
                 outcomes.append(
                     lgr_read.SeedOutcome(
-                        g00_can, "screened", reg, s, fh, "ok", mse=1.01, ratio=1.01, share=None if reg == "noise" else 0.10
+                        g00_can, "screened", reg, s, fh, "ok", mse=1.01, ratio=1.01,
+                        share=None if reg == "noise" else 0.10, heldout_sha256=hh,
                     )
                 )
                 for cell_can, mod_mse in cells_mse.items():
                     mv = mod_mse if reg == "moderate" else 1.01
                     sh = None if reg == "noise" else 0.40
                     outcomes.append(
-                        lgr_read.SeedOutcome(cell_can, "screened", reg, s, fh, "ok", mse=mv, ratio=mv, share=sh)
+                        lgr_read.SeedOutcome(
+                            cell_can, "screened", reg, s, fh, "ok", mse=mv, ratio=mv,
+                            share=sh, heldout_sha256=hh,
+                        )
                     )
                     if reg == "moderate":
                         preds[(cell_can, "screened", "moderate", s, 109)] = np.full(4, math.sqrt(mod_mse))
+                # rk2: 3 draws within each seed whose mean is exactly 0.75 (ties k2, beats c by +0.25)!
+                if reg == "moderate":
+                    for draw_i, d_mse in enumerate((0.625, 0.75, 0.875)):
+                        outcomes.append(
+                            lgr_read.SeedOutcome(
+                                rk2_can, "screened", reg, s, fh, "ok", mse=d_mse, ratio=d_mse,
+                                share=0.40, heldout_sha256=hh, draw=draw_i,
+                            )
+                        )
+                    preds[(rk2_can, "screened", "moderate", s, 109)] = np.full(4, math.sqrt(0.75))
+                else:
+                    outcomes.append(
+                        lgr_read.SeedOutcome(
+                            rk2_can, "screened", reg, s, fh, "ok", mse=1.01, ratio=1.01,
+                            share=None if reg == "noise" else 0.40, heldout_sha256=hh,
+                        )
+                    )
 
+        verdict_cells = {**dict.fromkeys(cells_mse, ("screened",)), rk2_can: ("screened",)}
+        # Pass within-seed averaged outcomes to exploratory verdicts.
+        avg_outcomes = lgr_read.average_draw_outcomes(outcomes)
         verdicts = lgr_read.evaluate_exploratory_verdicts(
-            outcomes,
-            cell_generators=dict.fromkeys(cells_mse, ("screened",)),
+            avg_outcomes,
+            cell_generators=verdict_cells,
             control_for_generator={"screened": g00_can},
         )
         evals = lgr_read.evaluate_frozen_effects(
-            (dec_eff, shr_eff, attn_eff, ea_eff),
+            (dec_eff, shr_eff, attn_eff, ea_eff, k2_vs_c, rk2_vs_c, k2_vs_rk2),
             outcomes,
             y_test_by_fold={("screened", "moderate", s, 109): y_vec for s in seeds},
             pred_by_outcome=preds,
@@ -1717,52 +1846,116 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
         self.assertNotIn(shr_eff.effect_id, effect_leads)
         self.assertIn(attn_eff.effect_id, effect_leads)
         self.assertNotIn(ea_eff.effect_id, effect_leads)
+        self.assertIn(k2_vs_c.effect_id, effect_leads)
+        self.assertIn(rk2_vs_c.effect_id, effect_leads)
+        self.assertNotIn(k2_vs_rk2.effect_id, effect_leads)
+
+    def test_lead_reference_side(self) -> None:
+        # A4 rev 4 4.8.3 required test: substituting primary control for B changes the effect's
+        # interval and tie reading (which is computed on A vs B, never vs primary control) and fails audit.
+        effects = lgr_read.build_a4_effect_list(generators=("screened",), regimes=("moderate",))
+        eff = next(e for e in effects if e.effect_id == "PkgJ:graph:A11.G=t_vs_c:screened:moderate")
+        g00_can = lgr.canonical_string(lgr.V1)
+        self.assertNotEqual(eff.cell_b_canonical, g00_can)
+
+        seeds = lgr_read.CONFIRM_SEEDS
+        outcomes: list[lgr_read.SeedOutcome] = []
+        preds: dict[tuple[str, str, str, int, int], np.ndarray] = {}
+        y_vec = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+        for s in seeds:
+            fh = f"fref_{s}"
+            hh = f"href_{s}"
+            # A has MSE 0.25, B has MSE 1.00 (delta = +0.75), primary control G00 has MSE 2.25 (delta = +2.00).
+            outcomes.append(lgr_read.SeedOutcome(eff.cell_a_canonical, "screened", "moderate", s, fh, "ok", mse=0.25, heldout_sha256=hh))
+            outcomes.append(lgr_read.SeedOutcome(eff.cell_b_canonical, "screened", "moderate", s, fh, "ok", mse=1.00, heldout_sha256=hh))
+            outcomes.append(lgr_read.SeedOutcome(g00_can, "screened", "moderate", s, fh, "ok", mse=2.25, heldout_sha256=hh))
+            # A ties with B on 2 of 4 rows, but differs from G00 on all 4 rows.
+            preds[(eff.cell_a_canonical, "screened", "moderate", s, 109)] = y_vec + np.array([0.5, -0.5, 0.5, -0.5])
+            preds[(eff.cell_b_canonical, "screened", "moderate", s, 109)] = y_vec + np.array([0.5, -0.5, 1.32287566, -1.32287566])
+            preds[(g00_can, "screened", "moderate", s, 109)] = y_vec + np.array([1.5, -1.5, 1.5, -1.5])
+
+        y_map = {("screened", "moderate", s, 109): y_vec for s in seeds}
+        real_res = lgr_read.evaluate_frozen_effects(
+            (eff,), outcomes, y_test_by_fold=y_map, pred_by_outcome=preds
+        )[0]
+        self.assertAlmostEqual(real_res.summary.mean, 0.75, places=12)
+        self.assertEqual(len(real_res.tie_readings), 10)
+        self.assertTrue(all(t.n_tied == 2 for t in real_res.tie_readings))
+        # Real A-vs-B result passes audit.
+        lgr_read.audit_effect_result(real_res, outcomes, y_test_by_fold=y_map, pred_by_outcome=preds)
+
+        # Substituting primary control G00 for B gives a different interval (+2.00) and tie count (0) -> audit FAILS!
+        spoof_spec = lgr_read.EffectSpec(
+            effect_id=eff.effect_id,
+            package=eff.package,
+            family=eff.family,
+            cell_a_name=eff.cell_a_name,
+            cell_a_canonical=eff.cell_a_canonical,
+            cell_a_sample_size=eff.cell_a_sample_size,
+            cell_b_name="G00",
+            cell_b_canonical=g00_can,
+            cell_b_sample_size=109,
+            generator=eff.generator,
+            regime=eff.regime,
+        )
+        ctrl_res = lgr_read.evaluate_frozen_effects(
+            (spoof_spec,), outcomes, y_test_by_fold=y_map, pred_by_outcome=preds
+        )[0]
+        self.assertAlmostEqual(ctrl_res.summary.mean, 2.00, places=12)
+        self.assertTrue(all(t.n_tied == 0 for t in ctrl_res.tie_readings))
+        tampered_res = lgr_read.EffectResult(
+            spec=eff,
+            summary=ctrl_res.summary,
+            n_failed_seeds=ctrl_res.n_failed_seeds,
+            seeds_observed=ctrl_res.seeds_observed,
+            tie_status=ctrl_res.tie_status,
+            pairing_label=ctrl_res.pairing_label,
+            tie_readings=ctrl_res.tie_readings,
+        )
+        with self.assertRaises(ValueError):
+            lgr_read.audit_effect_result(tampered_res, outcomes, y_test_by_fold=y_map, pred_by_outcome=preds)
 
     def test_lead_unequal_heldout(self) -> None:
-        # A4 rev 3 4.8.3 required test: two known1hop size endpoints with different heldout_sha256
-        # whose forecast arrays coincide by position get not_applicable_different_heldout (never a tie reading),
-        # and the lead decision follows the interval alone.
+        # A4 rev 4 4.8.3 required test:
+        # (1) known1hop size effect with different heldout_sha256 keeps X-N and 10-fold conditions and gets no tie reading.
+        # (2) twohop effect with a heldout_sha256 mismatch gets heldout_mismatch and is NOT a lead!
         effects = lgr_read.build_a4_effect_list(
-            generators=("known1hop", "screened"), regimes=("moderate",)
+            generators=("known1hop", "twohop"), regimes=("moderate",)
         )
         by_eid = {e.effect_id: e for e in effects}
         k1h_size = by_eid["PkgJ:size:H*@b218_vs_b109:known1hop:moderate"]
-        scr_size = by_eid["PkgJ:size:H*@b218_vs_b109:screened:moderate"]
+        two_eff = by_eid["PkgJ:graph:A11.G=t_vs_c:twohop:moderate"]
         self.assertEqual(k1h_size.pairing, "different_heldout_rows")
-        self.assertEqual(scr_size.pairing, "matched_heldout_sha256")
+        self.assertEqual(two_eff.pairing, "matched_heldout_sha256")
 
         hstar_can = lgr.canonical_string(lgr_read.HSTAR_LEVELS)
         a00_can = lgr.canonical_string(lgr.make_levels(G="m"))
-        g00_can = lgr.canonical_string(lgr.V1)
         seeds = lgr_read.CONFIRM_SEEDS
 
-        # Build X-N passing verdicts for H*@218 on both generators (at B=109 verdicts carry X-N on canonical cell).
-        # Also test with H*@b218 canonical key for verdicts.
         verdict_outcomes = [
             *self._make_cell_and_ctrl_outcomes(hstar_can, a00_can, ("known1hop",), seeds, noise_ratio=1.01, ctrl_noise_ratio=1.01),
-            *self._make_cell_and_ctrl_outcomes(hstar_can, g00_can, ("screened",), seeds, noise_ratio=1.01, ctrl_noise_ratio=1.01),
+            *self._make_cell_and_ctrl_outcomes(two_eff.cell_a_canonical, a00_can, ("twohop",), seeds, noise_ratio=1.01, ctrl_noise_ratio=1.01),
         ]
         verdicts = lgr_read.evaluate_exploratory_verdicts(
             verdict_outcomes,
-            cell_generators={hstar_can: ("known1hop", "screened")},
-            control_for_generator={"known1hop": a00_can, "screened": g00_can},
+            cell_generators={hstar_can: ("known1hop",), two_eff.cell_a_canonical: ("twohop",)},
+            control_for_generator={"known1hop": a00_can, "twohop": a00_can},
         )
 
-        # Coinciding forecast arrays by position on both known1hop (different heldout_sha256) and screened (shared heldout_sha256).
         same_pred = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
         y_vec = np.array([1.5, 2.5, 3.5, 4.5], dtype=np.float64)
-        size_outcomes: list[lgr_read.SeedOutcome] = []
+        outcomes: list[lgr_read.SeedOutcome] = []
         preds: dict[tuple[str, str, str, int, int], np.ndarray] = {}
         y_by_fold: dict[tuple[str, str, int, int], np.ndarray] = {}
         for s in seeds:
-            # known1hop: different heldout_sha256, positive interval MSE(b109) - MSE(b218) = 0.20 > 0.
-            size_outcomes.append(
+            # known1hop size: different heldout_sha256 -> declared exception different_heldout_rows, no tie reading!
+            outcomes.append(
                 lgr_read.SeedOutcome(
                     k1h_size.cell_a_canonical, "known1hop", "moderate", s, f"k218_{s}", "ok",
                     mse=0.70, heldout_sha256=f"kh_a_{s}", sample_size=218,
                 )
             )
-            size_outcomes.append(
+            outcomes.append(
                 lgr_read.SeedOutcome(
                     k1h_size.cell_b_canonical, "known1hop", "moderate", s, f"k109_{s}", "ok",
                     mse=0.90, heldout_sha256=f"kh_b_{s}", sample_size=109,
@@ -1773,47 +1966,59 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
             y_by_fold[("known1hop", "moderate", s, 218)] = y_vec
             y_by_fold[("known1hop", "moderate", s, 109)] = y_vec
 
-            # screened: SHARED heldout_sha256 -> tie gate DOES apply; coinciding forecasts -> not_evaluable_all_tied -> NO lead!
-            size_outcomes.append(
+            # twohop effect with heldout_sha256 mismatch -> heldout_mismatch, NOT a lead!
+            outcomes.append(
                 lgr_read.SeedOutcome(
-                    scr_size.cell_a_canonical, "screened", "moderate", s, f"s218_{s}", "ok",
-                    mse=0.70, heldout_sha256=f"sh_shared_{s}", sample_size=218,
+                    two_eff.cell_a_canonical, "twohop", "moderate", s, f"tw_{s}", "ok",
+                    mse=0.60, heldout_sha256=f"tw_h_a_{s}", sample_size=109,
                 )
             )
-            size_outcomes.append(
+            outcomes.append(
                 lgr_read.SeedOutcome(
-                    scr_size.cell_b_canonical, "screened", "moderate", s, f"s109_{s}", "ok",
-                    mse=0.90, heldout_sha256=f"sh_shared_{s}", sample_size=109,
+                    two_eff.cell_b_canonical, "twohop", "moderate", s, f"tw_{s}", "ok",
+                    mse=0.95, heldout_sha256=f"tw_h_b_{s}", sample_size=109,
                 )
             )
-            preds[(scr_size.cell_a_canonical, "screened", "moderate", s, 218)] = same_pred.copy()
-            preds[(scr_size.cell_b_canonical, "screened", "moderate", s, 109)] = same_pred.copy()
-            y_by_fold[("screened", "moderate", s, 218)] = y_vec
-            y_by_fold[("screened", "moderate", s, 109)] = y_vec
+            preds[(two_eff.cell_a_canonical, "twohop", "moderate", s, 109)] = y_vec + 0.77
+            preds[(two_eff.cell_b_canonical, "twohop", "moderate", s, 109)] = y_vec + 0.97
+            y_by_fold[("twohop", "moderate", s, 109)] = y_vec
 
         evals = {
             r.spec.effect_id: r
             for r in lgr_read.evaluate_frozen_effects(
-                (k1h_size, scr_size),
-                size_outcomes,
+                (k1h_size, two_eff),
+                outcomes,
                 y_test_by_fold=y_by_fold,
                 pred_by_outcome=preds,
             )
         }
-        self.assertEqual(evals[k1h_size.effect_id].tie_status, "not_applicable_different_heldout")
         self.assertEqual(evals[k1h_size.effect_id].pairing_label, "different_heldout_rows")
-        self.assertEqual(evals[scr_size.effect_id].tie_status, "not_evaluable_all_tied")
-        self.assertEqual(evals[scr_size.effect_id].pairing_label, "matched_heldout_sha256")
+        self.assertEqual(evals[k1h_size.effect_id].tie_status, "not_applicable_different_heldout")
+        self.assertEqual(evals[k1h_size.effect_id].tie_readings, ())
+
+        self.assertEqual(evals[two_eff.effect_id].pairing_label, "heldout_mismatch")
+        self.assertEqual(evals[two_eff.effect_id].summary.status, "heldout_mismatch")
+        self.assertEqual(evals[two_eff.effect_id].tie_readings, ())
 
         leads = [
             ld
             for ld in lgr_read.select_discovery_leads(verdicts, effect_results=tuple(evals.values()))
             if ld.kind == "effect"
         ]
-        # known1hop size becomes a lead from the interval alone; screened shared-heldout all-tied is blocked!
+        # known1hop size becomes a lead; twohop heldout_mismatch is NOT a lead!
         self.assertEqual([ld.lead_id for ld in leads], [k1h_size.effect_id])
         self.assertTrue(any("B218|known1hop|moderate|" in fk for fk in leads[0].fit_key_support))
         self.assertTrue(any("B109|known1hop|moderate|" in fk for fk in leads[0].fit_key_support))
+
+        # known1hop size still enforces 10-fold condition (9/10 folds -> no lead).
+        missing_outcomes = [o for o in outcomes if not (o.generator == "known1hop" and o.seed == 20)]
+        evals_9 = lgr_read.evaluate_frozen_effects(
+            (k1h_size,), missing_outcomes, y_test_by_fold=y_by_fold, pred_by_outcome=preds
+        )
+        leads_9 = [
+            ld for ld in lgr_read.select_discovery_leads(verdicts, effect_results=evals_9) if ld.kind == "effect"
+        ]
+        self.assertEqual(leads_9, [])
 
     def test_holm_incomplete(self) -> None:
         # A4 rev 3 4.8.7 required test: two leads, one incomplete (9/10 folds) and one complete at p=.03:
