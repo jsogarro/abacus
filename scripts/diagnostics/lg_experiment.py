@@ -238,13 +238,6 @@ def _is_frozen_head(spec: lgm.CellSpec) -> bool:
     )
 
 
-def _find_named_param(model: nn.Module, target_name: str) -> nn.Parameter | None:
-    for name, param in model.named_parameters():
-        if name == target_name:
-            return param
-    return None
-
-
 def make_cell_optimizer(
     spec: lgm.CellSpec,
     model: STGNN,
@@ -252,42 +245,13 @@ def make_cell_optimizer(
     cfg: syn.FitConfig = syn.DEFAULT_FIT_CONFIG,
 ) -> torch.optim.AdamW:
     """Build AdamW groups matching production training plus cell-specific overrides."""
-    linear_heads: list[nn.Module] = [] if _is_frozen_head(spec) else [head]
-    groups = training.param_groups(
-        model,
-        linear_heads=linear_heads,
-        lr=cfg.lr,
-        weight_decay=cfg.weight_decay,
-    )
-    opts = dict(spec.options)
-
-    if opts.get("gamma_no_decay"):
-        gamma_params = [
-            p for name, p in model.named_parameters() if name == "gamma" or name.endswith(".gamma")
-        ]
-        gamma_ids = {id(p) for p in gamma_params}
-        decay_params = cast(list[nn.Parameter], groups[0]["params"])
-        no_decay_params = cast(list[nn.Parameter], groups[1]["params"])
-        groups[0]["params"] = [p for p in decay_params if id(p) not in gamma_ids]
-        no_decay_params.extend(gamma_params)
-
-    if spec.name == "A0W" or "out_weight_decay" in opts:
-        out_w = _find_named_param(model, "decoder.out.weight")
-        if out_w is None:
-            raise ValueError(f"cell {spec.name!r} requires decoder.out.weight for out_weight_decay")
-        decay_params = cast(list[nn.Parameter], groups[0]["params"])
-        groups[0]["params"] = [p for p in decay_params if p is not out_w]
-        out_wd = float(opts.get("out_weight_decay", OUT_WEIGHT_DECAY))
-        groups.append({"params": [out_w], "weight_decay": out_wd, "lr": cfg.lr})
-
-    return torch.optim.AdamW(groups, lr=cfg.lr)
+    return lgm.make_cell_optimizer(spec, model, head, cfg)
 
 
 def _edge_attr_for(edges: lgs.GraphEdges) -> Tensor | None:
     if edges.edge_q is None or edges.edge_sign is None:
         return None
-    neg_log_q = -torch.log10(edges.edge_q.clamp_min(1e-300))
-    return torch.stack([neg_log_q, edges.edge_sign], dim=-1).to(dtype=torch.float32)
+    return lgm.build_edge_attr(edges.edge_q, edges.edge_sign)
 
 
 def _forward_model(
@@ -492,6 +456,9 @@ def _train_model(
         for param in head.parameters():
             param.requires_grad_(False)
         head.eval()
+        # With both the head frozen and decoder zeroed, loss has no trainable parameters.
+        if ts.decoder_zero:
+            return
         with torch.no_grad():
             frozen_tr: Tensor | None = head(ftr).detach()
     else:

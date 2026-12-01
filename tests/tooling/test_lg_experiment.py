@@ -33,21 +33,6 @@ _B_TINY = 24
 _N_TEST_TINY = 12
 
 
-def _expect_missing_cell(cell_name: str):
-    """Mark a test expected-to-fail while ``cell_name`` is still pending in ``lg_models.REGISTRY``."""
-    if any(spec.name == cell_name for spec in lgm.REGISTRY):
-        return lambda fn: fn
-    return unittest.expectedFailure
-
-
-def _expect_missing_cells(cell_names: tuple[str, ...]):
-    """Mark a test expected-to-fail while any name in ``cell_names`` is absent from ``lg_models.REGISTRY``."""
-    present = {spec.name for spec in lgm.REGISTRY}
-    if all(name in present for name in cell_names):
-        return lambda fn: fn
-    return unittest.expectedFailure
-
-
 def _tiny_fold(generator: str, regime: str = "strong", seed: int = 5) -> lgs.GraphFold:
     if generator == "known1hop":
         d066_kind = "signal" if regime == "moderate" else regime
@@ -193,8 +178,12 @@ class FitCellTests(unittest.TestCase):
                 fte = torch.tensor(fold.f_test, dtype=torch.float32)
                 with torch.no_grad():
                     lin = head(fte)
-                    out_zero = model(fold.x_test, edges.edge_index, edges.edge_type, lin, decoder_zero=True)
-                    out_full = model(fold.x_test, edges.edge_index, edges.edge_type, lin, decoder_zero=False)
+                    out_zero = lge._forward_model(
+                        model, fold.x_test, edges, lin, decoder_zero=True
+                    )
+                    out_full = lge._forward_model(
+                        model, fold.x_test, edges, lin, decoder_zero=False
+                    )
                 expected = model.target_mean[0] + lin
                 self.assertTrue(torch.equal(out_zero.pred[:, 0], expected), spec.name)
                 self.assertFalse(torch.equal(out_full.pred[:, 0], expected), spec.name)
@@ -433,29 +422,39 @@ class FitCellTests(unittest.TestCase):
         self.assertIsNone(res.share_calibrated)
         self.assertIsNotNone(res.ratio)
 
-    @_expect_missing_cell("S-anchor")
     def test_s_anchor_leaves_head_state_dict_byte_identical(self) -> None:
-        """Pending cell S-anchor: head parameters stay frozen byte-for-byte after training."""
+        """S-anchor: head parameters stay frozen byte-for-byte after training."""
         fold = _tiny_fold("known1hop", "strong", seed=5)
         spec = lgm.cell_spec("S-anchor")
-        model_init, head_init, _ = lgm.build_cell(spec, fold, 5, _TINY_CFG)
-        del model_init
+        model, head, scale = lgm.build_cell(spec, fold, 5, _TINY_CFG)
         expected_head_bytes = {
-            k: v.detach().cpu().numpy().tobytes() for k, v in head_init.state_dict().items()
+            k: v.detach().cpu().numpy().tobytes() for k, v in head.state_dict().items()
         }
+        edges = lgs.edges_for(fold, spec.tiers)
+        lge._train_model(
+            model,
+            head,
+            fold,
+            edges,
+            lge._TrainSpec(5, spec, _TINY_CFG, False, "paired", scale),
+        )
+        after_head_bytes = {
+            k: v.detach().cpu().numpy().tobytes() for k, v in head.state_dict().items()
+        }
+        self.assertEqual(after_head_bytes, expected_head_bytes)
+
         res = lge.fit_cell(fold, 5, spec, cfg=_TINY_CFG)
         self.assertEqual(res.status, "ok")
         assert res.pred_head is not None
         np.testing.assert_array_equal(res.pred_head, res.pred_ols_start)
         # Re-verify through decoder_zero=True that forecast equals OLS-start head bit-for-bit.
         res_zero = lge.fit_cell(fold, 5, spec, cfg=_TINY_CFG, decoder_zero=True)
+        self.assertEqual(res_zero.status, "ok")
         assert res_zero.pred_raw is not None
         np.testing.assert_array_equal(res_zero.pred_raw, res_zero.pred_ols_start)
-        self.assertTrue(expected_head_bytes)
 
-    @_expect_missing_cell("A0W")
     def test_a0w_optimizer_isolates_decoder_out_weight_with_wd_1(self) -> None:
-        """Pending cell A0W: decoder.out.weight sits alone in an optimizer group with weight decay 1.0."""
+        """A0W: decoder.out.weight sits alone in an optimizer group with weight decay 1.0."""
         fold = _tiny_fold("known1hop", "strong", seed=5)
         spec = lgm.cell_spec("A0W")
         model, head, _ = lgm.build_cell(spec, fold, 5, _TINY_CFG)
@@ -850,30 +849,19 @@ class EvaluateGatesTests(unittest.TestCase):
         self.assertEqual(lge.C_RESCALE_MAX, 3.0)
         self.assertEqual(lge.OUT_WEIGHT_DECAY, 1.0)
 
+        self.assertEqual(len(lgm.REGISTRY), 29)
         self.assertEqual(set(lge.APPLICABILITY.keys()), {s.name for s in lgm.REGISTRY})
         sha1 = lge.applicability_sha256()
         sha2 = lge.applicability_sha256()
         self.assertEqual(len(sha1), 64)
         self.assertEqual(sha1, sha2)
 
-        # Verify build_applicability also handles the 6 pending cells dynamically once merged.
-        pending_specs = (
-            lgm.CellSpec("A0W", "architecture", "tcn", "mlp", "v1", "single", 16,
-                         ("known1hop", "twohop", "falseedge"), "A00", status="candidate"),
-            lgm.CellSpec("S-ea", "package", "linear6", "linear", "cross_abstain", "two", 16,
-                         ("screened",), "G00", status="secondary"),
-            lgm.CellSpec("S-anchor", "package", "linear6", "linear", "cross_abstain", "two", 16,
-                         ("known1hop", "twohop", "falseedge", "screened"),
-                         (("known1hop", "A00"), ("twohop", "G00"), ("falseedge", "A00"), ("screened", "G00")),
-                         status="secondary"),
-        )
-        ext_app = lge.build_applicability((*lgm.REGISTRY, *pending_specs))
-        self.assertEqual(ext_app["A0W"].path_cut, ("twohop", "NC1"))
-        self.assertEqual(ext_app["A0W"].bypass_cuts, (("known1hop", "NC1"), ("twohop", "NC1")))
-        self.assertIsNone(ext_app["S-ea"].path_cut)
-        self.assertEqual(ext_app["S-ea"].required_cuts, ())
-        self.assertIsNone(ext_app["S-anchor"].path_cut)
-        self.assertEqual(ext_app["S-anchor"].required_cuts, ())
+        self.assertEqual(lge.APPLICABILITY["A0W"].path_cut, ("twohop", "NC1"))
+        self.assertEqual(lge.APPLICABILITY["A0W"].bypass_cuts, (("known1hop", "NC1"), ("twohop", "NC1")))
+        self.assertIsNone(lge.APPLICABILITY["S-ea"].path_cut)
+        self.assertEqual(lge.APPLICABILITY["S-ea"].required_cuts, ())
+        self.assertIsNone(lge.APPLICABILITY["S-anchor"].path_cut)
+        self.assertEqual(lge.APPLICABILITY["S-anchor"].required_cuts, ())
 
     def test_r1_not_applicable_path_bypass_and_no_cut_keys(self) -> None:
         r1_keys = lge.required_keys_for_cell(lgm.cell_spec("R1"), lgs.CONFIRM_SEEDS)
@@ -1193,54 +1181,15 @@ class EvaluateGatesTests(unittest.TestCase):
         self.assertEqual(lge.evaluate_gates(cell_results), verdicts)
 
 
-def _full_29_registry() -> tuple[lgm.CellSpec, ...]:
-    """Synthetic 29-cell registry combining built cells with the 6 pending specs for count verification."""
-    all_gens = ("known1hop", "twohop", "falseedge", "screened")
-    pkg_ctrl = (
-        ("known1hop", "A00"),
-        ("twohop", "G00"),
-        ("falseedge", "A00"),
-        ("screened", "G00"),
-    )
-    pending = (
-        lgm.CellSpec("A0W", "architecture", "tcn", "mlp", "v1", "single", 16,
-                     ("known1hop", "twohop", "falseedge"), "A00",
-                     options=(("out_weight_decay", 1.0),), status="candidate"),
-        lgm.CellSpec("S-h2", "package", "linear6", "linear", "cross_abstain", "two", 16,
-                     all_gens, pkg_ctrl, status="secondary"),
-        lgm.CellSpec("S-b2", "package", "linear6", "linear", "cross_abstain", "two", 16,
-                     all_gens, pkg_ctrl, status="secondary"),
-        lgm.CellSpec("S-ea", "package", "linear6", "linear", "cross_abstain", "two", 16,
-                     ("screened",), "G00", status="secondary"),
-        lgm.CellSpec("S-direct", "package", "linear6", "linear", "cross_abstain", "two", 16,
-                     all_gens, pkg_ctrl, status="secondary"),
-        lgm.CellSpec("S-anchor", "package", "linear6", "linear", "cross_abstain", "two", 16,
-                     all_gens, pkg_ctrl, status="secondary"),
-    )
-    return (*lgm.REGISTRY, *pending)
-
-
 class ExecutionAndCheckpointsTests(unittest.TestCase):
     def setUp(self) -> None:
         syn.configure_cpu()
 
-    def test_t1_fit_counts_dynamic_and_full_29_pin(self) -> None:
-        live = lge.t1_fit_counts(lgm.REGISTRY)
-        self.assertEqual(live["repeat_sgd_fits"], 30)
-        self.assertEqual(live["sgd_fits"] - live["unique_sgd_fit_keys"], 30)
-
-        full = lge.t1_fit_counts(_full_29_registry())
-        self.assertEqual(full["sgd_fits"], 3400)
-        self.assertEqual(full["unique_sgd_fit_keys"], 3370)
-        self.assertEqual(full["repeat_sgd_fits"], 30)
-        self.assertEqual(full["max_fits_per_fold"], 50)
-
-    @_expect_missing_cells(lgm.PENDING_CONFIRMATION)
     def test_t1_live_registry_pin_3400_fits(self) -> None:
-        """Pending cells A0W, S-h2, S-b2, S-ea, S-direct, S-anchor: live REGISTRY reaches 3,400 fits."""
         live = lge.t1_fit_counts(lgm.REGISTRY)
         self.assertEqual(live["sgd_fits"], 3400)
         self.assertEqual(live["unique_sgd_fit_keys"], 3370)
+        self.assertEqual(live["repeat_sgd_fits"], 30)
         self.assertEqual(live["max_fits_per_fold"], 50)
 
     def test_work_unit_order_tier_seed_generator_regime_key(self) -> None:
