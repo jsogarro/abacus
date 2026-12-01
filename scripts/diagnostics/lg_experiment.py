@@ -15,8 +15,10 @@ import multiprocessing
 import os
 from pathlib import Path
 import platform
+import re
 import resource
 import shutil
+import subprocess
 import sys
 import time
 from types import MappingProxyType
@@ -49,6 +51,7 @@ import lg_synthetic as lgs  # noqa: E402
 
 __all__ = (
     "APPLICABILITY",
+    "APPROVED_IMAGE_IDS",
     "CUT_MAX",
     "C_RESCALE_MAX",
     "C_SHRINK_MAX",
@@ -60,6 +63,9 @@ __all__ = (
     "PARITY_ATOL",
     "PARITY_EXPECTED_KEYS",
     "PARITY_RTOL",
+    "PINNED_ARM64_IMAGE_ID",
+    "PINNED_PAIRED_CSV_SHA256",
+    "PINNED_PAIRED_NPZ_SHA256",
     "SEEDS_POSITIVE_MIN",
     "VERDICT_FAIL",
     "VERDICT_FAILED_FIT",
@@ -116,6 +122,7 @@ __all__ = (
     "script_source_hashes",
     "state_sha256_with_buffers",
     "t1_fit_counts",
+    "validate_approved_image",
     "verify_parity_receipt",
 )
 
@@ -413,6 +420,51 @@ class _FailedContext:
     error_type: str
     epoch_failed: int | None
     seconds: float
+
+
+_NUMERICAL_FIT_ERRORS = (
+    np.linalg.LinAlgError,
+    FloatingPointError,
+    ArithmeticError,
+    ValueError,
+    RuntimeError,
+)
+
+
+def _check_closed_form_finite(pred_raw: np.ndarray, pred_cal: np.ndarray, mse_raw: float) -> None:
+    if not (bool(np.isfinite(pred_raw).all()) and bool(np.isfinite(pred_cal).all()) and math.isfinite(mse_raw)):
+        raise FloatingPointError("non-finite closed-form prediction output")
+
+
+def _control_failed_result(
+    cell_seed: tuple[str, int, float],
+    fold: lgs.GraphFold,
+    base_arrays: tuple[str, str, np.ndarray, np.ndarray],
+    exc: Exception,
+) -> CellResult:
+    cell, seed, seconds = cell_seed
+    cut_name, init_sha, pred_ols_start, pred_oracle = base_arrays
+    status = _STATUS_FAILED_NONFINITE if isinstance(exc, FloatingPointError) else _STATUS_FAILED_ERROR
+    return CellResult(
+        registry="control",
+        generator=fold.generator,
+        regime=fold.kind,
+        seed=seed,
+        cell=cell,
+        cut=cut_name,
+        fold_sha256=fold.fold_sha256,
+        y_test_sha256=fold.y_test_sha256,
+        init_sha=init_sha,
+        trained_sha=None,
+        status=status,
+        y_test=fold.y_test.copy(),
+        pred_ols_start=pred_ols_start.copy(),
+        pred_oracle=pred_oracle.copy(),
+        error_type=type(exc).__name__,
+        epoch_failed=None,
+        seconds=seconds,
+        peak_rss_bytes=_peak_rss_bytes(),
+    )
 
 
 def _failed_result(ctx: _FailedContext) -> CellResult:
@@ -975,19 +1027,41 @@ def fit_gated(
     else:
         g_test_scaled = (c_f32 * base.g_test).astype(np.float32, copy=False)
         g_train_scaled = (c_f32 * base.g_train).astype(np.float32, copy=False)
-    # Match STGNN.forward float32 addition order so c=1 reproduces base.pred_raw bit for bit.
-    pred_raw = ((mean_f32 + scale_f32 * g_test_scaled) + base.linear_terms).astype(
-        np.float32, copy=False
-    )
-    pred_head_train = (mean_f32 + base.linear_terms_train).astype(np.float32, copy=False)
-    pred_cal, cal_alpha, cal_slope, cal_intercept = _calibrate_predictions(
-        fold, pred_head_train, base.pred_head, g_train_scaled, g_test_scaled
-    )
-    metrics = _score_metrics(
-        _ScoreInputs(
-            fold.kind, fold.y_test, base.pred_ols_start, base.pred_oracle, pred_raw, pred_cal
+    try:
+        # Match STGNN.forward float32 addition order so c=1 reproduces base.pred_raw bit for bit.
+        pred_raw = ((mean_f32 + scale_f32 * g_test_scaled) + base.linear_terms).astype(
+            np.float32, copy=False
         )
-    )
+        pred_head_train = (mean_f32 + base.linear_terms_train).astype(np.float32, copy=False)
+        pred_cal, cal_alpha, cal_slope, cal_intercept = _calibrate_predictions(
+            fold, pred_head_train, base.pred_head, g_train_scaled, g_test_scaled
+        )
+        metrics = _score_metrics(
+            _ScoreInputs(
+                fold.kind, fold.y_test, base.pred_ols_start, base.pred_oracle, pred_raw, pred_cal
+            )
+        )
+        _check_closed_form_finite(pred_raw, pred_cal, metrics.mse_raw)
+    except _NUMERICAL_FIT_ERRORS as exc:
+        return _failed_result(
+            _FailedContext(
+                spec=spec,
+                fold=fold,
+                seed=seed,
+                cut_name=base.cut,
+                init_sha=base.init_sha,
+                pred_ols_start=base.pred_ols_start.copy(),
+                pred_oracle=base.pred_oracle.copy(),
+                status=(
+                    _STATUS_FAILED_NONFINITE
+                    if isinstance(exc, FloatingPointError)
+                    else _STATUS_FAILED_ERROR
+                ),
+                error_type=type(exc).__name__,
+                epoch_failed=None,
+                seconds=time.monotonic() - t0,
+            )
+        )
     return CellResult(
         registry=spec.registry,
         generator=fold.generator,
@@ -1120,42 +1194,64 @@ def fit_ridge_reference(
     resid_tr = fold.y_train.astype(np.float64) - ols_tr.astype(np.float64)
     nbrs = _cpi_in_neighbors(fold)
 
-    if not nbrs:
-        g_train = np.zeros(len(fold.y_train), dtype=np.float32)
-        g_test = np.zeros(len(fold.y_test), dtype=np.float32)
-        oof_g: np.ndarray | None = np.zeros(len(fold.y_train), dtype=np.float64)
-        oof_r: np.ndarray | None = resid_tr.copy()
-        oof_s: np.ndarray | None = np.full(len(fold.y_train), scale_f64, dtype=np.float64)
-        c_raw, c_val = 0.0, 0.0
-    else:
-        feat_tr = _node_value_lags(fold.x_train, nbrs)
-        feat_te = _node_value_lags(fold.x_test, nbrs)
-        ridge_full = leak.fit_ridge_loocv(feat_tr, resid_tr, feat_te, alphas=leak.RIDGE_ALPHAS)
-        g_train = (_ridge_predict_train(ridge_full, feat_tr) / scale_f64).astype(np.float32)
-        g_test = (ridge_full.pred_test / scale_f64).astype(np.float32)
-        if fixed_c is not None:
-            oof_g, oof_r, oof_s = None, None, None
-            c_raw, c_val = float(fixed_c), float(fixed_c)
+    try:
+        if not nbrs:
+            g_train = np.zeros(len(fold.y_train), dtype=np.float32)
+            g_test = np.zeros(len(fold.y_test), dtype=np.float32)
+            oof_g: np.ndarray | None = np.zeros(len(fold.y_train), dtype=np.float64)
+            oof_r: np.ndarray | None = resid_tr.copy()
+            oof_s: np.ndarray | None = np.full(len(fold.y_train), scale_f64, dtype=np.float64)
+            c_raw, c_val = 0.0, 0.0
         else:
-            oof_g, oof_r, oof_s = _run_ridge_xfit(fold, XFIT_FOLDS)
-            c_raw, c_val = _compute_xfit_c(oof_g, oof_r, oof_s, C_SHRINK_MAX)
+            feat_tr = _node_value_lags(fold.x_train, nbrs)
+            feat_te = _node_value_lags(fold.x_test, nbrs)
+            ridge_full = leak.fit_ridge_loocv(feat_tr, resid_tr, feat_te, alphas=leak.RIDGE_ALPHAS)
+            g_train = (_ridge_predict_train(ridge_full, feat_tr) / scale_f64).astype(np.float32)
+            g_test = (ridge_full.pred_test / scale_f64).astype(np.float32)
+            if fixed_c is not None:
+                oof_g, oof_r, oof_s = None, None, None
+                c_raw, c_val = float(fixed_c), float(fixed_c)
+            else:
+                oof_g, oof_r, oof_s = _run_ridge_xfit(fold, XFIT_FOLDS)
+                c_raw, c_val = _compute_xfit_c(oof_g, oof_r, oof_s, C_SHRINK_MAX)
 
-    if c_val == 0.0 or not nbrs:
-        g_train_scaled = np.zeros_like(g_train)
-        g_test_scaled = np.zeros_like(g_test)
-        pred_raw = ols_te.copy()
-    else:
-        c_f32 = np.float32(c_val)
-        g_train_scaled = (c_f32 * g_train).astype(np.float32, copy=False)
-        g_test_scaled = (c_f32 * g_test).astype(np.float32, copy=False)
-        pred_raw = ((mean_f32 + scale_f32 * g_test_scaled) + lin_te).astype(np.float32, copy=False)
+        if c_val == 0.0 or not nbrs:
+            g_train_scaled = np.zeros_like(g_train)
+            g_test_scaled = np.zeros_like(g_test)
+            pred_raw = ols_te.copy()
+        else:
+            c_f32 = np.float32(c_val)
+            g_train_scaled = (c_f32 * g_train).astype(np.float32, copy=False)
+            g_test_scaled = (c_f32 * g_test).astype(np.float32, copy=False)
+            pred_raw = ((mean_f32 + scale_f32 * g_test_scaled) + lin_te).astype(np.float32, copy=False)
 
-    pred_cal, cal_alpha, cal_slope, cal_intercept = _calibrate_predictions(
-        fold, ols_tr, ols_te, g_train_scaled, g_test_scaled
-    )
-    metrics = _score_metrics(
-        _ScoreInputs(fold.kind, fold.y_test, ols_te, pred_oracle, pred_raw, pred_cal)
-    )
+        pred_cal, cal_alpha, cal_slope, cal_intercept = _calibrate_predictions(
+            fold, ols_tr, ols_te, g_train_scaled, g_test_scaled
+        )
+        metrics = _score_metrics(
+            _ScoreInputs(fold.kind, fold.y_test, ols_te, pred_oracle, pred_raw, pred_cal)
+        )
+        _check_closed_form_finite(pred_raw, pred_cal, metrics.mse_raw)
+    except _NUMERICAL_FIT_ERRORS as exc:
+        return _failed_result(
+            _FailedContext(
+                spec=spec,
+                fold=fold,
+                seed=seed,
+                cut_name="full",
+                init_sha=head_sha,
+                pred_ols_start=ols_te.copy(),
+                pred_oracle=pred_oracle.copy(),
+                status=(
+                    _STATUS_FAILED_NONFINITE
+                    if isinstance(exc, FloatingPointError)
+                    else _STATUS_FAILED_ERROR
+                ),
+                error_type=type(exc).__name__,
+                epoch_failed=None,
+                seconds=time.monotonic() - t0,
+            )
+        )
     return CellResult(
         registry=spec.registry,
         generator=fold.generator,
@@ -1236,15 +1332,24 @@ def fit_mc1(fold: lgs.GraphFold, seed: int, base: CellResult) -> CellResult:
 
     pred_head_tr = (np.float32(base.target_mean) + base.linear_terms_train).astype(np.float64)
     resid_tr = fold.y_train.astype(np.float64) - pred_head_tr
-    ridge_fit = leak.fit_ridge_loocv(
-        base.decoder_hidden_train, resid_tr, base.decoder_hidden_test, alphas=leak.RIDGE_ALPHAS
-    )
-    pred_raw = (base.pred_head.astype(np.float64) + ridge_fit.pred_test).astype(np.float64)
-    metrics = _score_metrics(
-        _ScoreInputs(
-            fold.kind, fold.y_test, base.pred_ols_start, base.pred_oracle, pred_raw, pred_raw
+    try:
+        ridge_fit = leak.fit_ridge_loocv(
+            base.decoder_hidden_train, resid_tr, base.decoder_hidden_test, alphas=leak.RIDGE_ALPHAS
         )
-    )
+        pred_raw = (base.pred_head.astype(np.float64) + ridge_fit.pred_test).astype(np.float64)
+        metrics = _score_metrics(
+            _ScoreInputs(
+                fold.kind, fold.y_test, base.pred_ols_start, base.pred_oracle, pred_raw, pred_raw
+            )
+        )
+        _check_closed_form_finite(pred_raw, pred_raw, metrics.mse_raw)
+    except _NUMERICAL_FIT_ERRORS as exc:
+        return _control_failed_result(
+            ("MC1", seed, time.monotonic() - t0),
+            fold,
+            (base.cut, base.init_sha, base.pred_ols_start, base.pred_oracle),
+            exc,
+        )
     return CellResult(
         registry="control",
         generator=fold.generator,
@@ -1295,25 +1400,34 @@ def fit_pc3(fold: lgs.GraphFold, seed: int) -> CellResult:
     _, _, _, _, ols_tr, ols_te, head_sha = _ols_start_components(fold)
     pred_oracle = lgs.oracle_predict(fold)
     parents = _true_parent_nodes(fold)
-    if not parents:
-        pred_raw: np.ndarray = ols_te.copy()
-        cal_alpha: float | None = None
-        cal_intercept: float | None = None
-    else:
-        resid_tr = fold.y_train.astype(np.float64) - ols_tr.astype(np.float64)
-        ridge_fit = leak.fit_ridge_loocv(
-            _node_value_lags(fold.x_train, parents),
-            resid_tr,
-            _node_value_lags(fold.x_test, parents),
-            alphas=leak.RIDGE_ALPHAS,
-        )
-        pred_raw = (ols_te.astype(np.float64) + ridge_fit.pred_test).astype(np.float64)
-        cal_alpha = float(ridge_fit.selected_alpha)
-        cal_intercept = float(ridge_fit.intercept)
+    try:
+        if not parents:
+            pred_raw: np.ndarray = ols_te.copy()
+            cal_alpha: float | None = None
+            cal_intercept: float | None = None
+        else:
+            resid_tr = fold.y_train.astype(np.float64) - ols_tr.astype(np.float64)
+            ridge_fit = leak.fit_ridge_loocv(
+                _node_value_lags(fold.x_train, parents),
+                resid_tr,
+                _node_value_lags(fold.x_test, parents),
+                alphas=leak.RIDGE_ALPHAS,
+            )
+            pred_raw = (ols_te.astype(np.float64) + ridge_fit.pred_test).astype(np.float64)
+            cal_alpha = float(ridge_fit.selected_alpha)
+            cal_intercept = float(ridge_fit.intercept)
 
-    metrics = _score_metrics(
-        _ScoreInputs(fold.kind, fold.y_test, ols_te, pred_oracle, pred_raw, pred_raw)
-    )
+        metrics = _score_metrics(
+            _ScoreInputs(fold.kind, fold.y_test, ols_te, pred_oracle, pred_raw, pred_raw)
+        )
+        _check_closed_form_finite(pred_raw, pred_raw, metrics.mse_raw)
+    except _NUMERICAL_FIT_ERRORS as exc:
+        return _control_failed_result(
+            ("PC3", seed, time.monotonic() - t0),
+            fold,
+            ("full", head_sha, ols_te, pred_oracle),
+            exc,
+        )
     return CellResult(
         registry="control",
         generator=fold.generator,
@@ -1850,11 +1964,12 @@ def evaluate_gates(
     indexed, seeds, eval_mode, cells_seen = _index_and_validate_rows(
         rows, spec_by_name, app, incomplete=incomplete
     )
+    missing_cells = [spec.name for spec in registry if spec.name not in cells_seen]
+    if missing_cells:
+        raise ValueError(f"missing required registry cell(s): {missing_cells}")
     ctx = _GateEvalContext(indexed, spec_by_name, app, seeds, eval_mode)
     verdicts: dict[str, GateVerdict] = {}
     for spec in registry:
-        if spec.name not in cells_seen:
-            continue
         leg, exp = _evaluate_one_cell(ctx, spec)
         verdicts[f"{spec.name}:legacy"] = leg
         verdicts[f"{spec.name}:exploratory"] = exp
@@ -1932,15 +2047,42 @@ def _read_linux_cpuinfo() -> tuple[str, tuple[str, ...]]:
     return model or platform.processor() or "unknown", tuple(sorted(flags))
 
 
+PINNED_ARM64_IMAGE_ID = (
+    "sha256:16066c728bff70057b7b046db7695e9fb72ef8d2d549ffa8442a0b5311f8b0f9"
+)
+APPROVED_IMAGE_IDS: Mapping[str, frozenset[str]] = MappingProxyType({
+    "aarch64": frozenset({PINNED_ARM64_IMAGE_ID}),
+    "arm64": frozenset({PINNED_ARM64_IMAGE_ID}),
+    "x86_64": frozenset(),
+})
+PINNED_PAIRED_CSV_SHA256 = "1716e0f4352fc2cd97217a500024d550d8a4705552e62708ffcd50460ae69216"
+PINNED_PAIRED_NPZ_SHA256 = "8f55a53ce26d4ad53e9d2882c2c407a9384c2ea7a0768771d6cc0f030f59a4a0"
+_IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+def validate_approved_image(mc: MachineClass) -> None:
+    """Require an approved architecture-specific image digest (A3 7.9, plan T0)."""
+    img = mc.image_id.strip()
+    if not img or not _IMAGE_ID_RE.match(img):
+        raise ValueError(
+            f"missing or malformed image_id {mc.image_id!r}; expected sha256:<64 hex chars>"
+        )
+    approved = APPROVED_IMAGE_IDS.get(mc.cpu_arch)
+    if not approved or img not in approved:
+        raise ValueError(
+            f"image_id {img!r} is not in approved digests for architecture {mc.cpu_arch!r}"
+        )
+
+
 def detect_machine_class(*, image_id: str | None = None) -> MachineClass:
     """Detect the current machine class for checkpoint isolation and receipts."""
     model, flags = _read_linux_cpuinfo()
-    resolved_image = image_id or os.environ.get("ABACUS_IMAGE_ID", "unpinned")
+    raw_image = image_id if image_id is not None else os.environ.get("ABACUS_IMAGE_ID", "")
     return MachineClass(
         cpu_arch=platform.machine(),
         cpu_model=model,
         isa_flags=flags,
-        image_id=resolved_image,
+        image_id=raw_image.strip(),
         torch_version=str(torch.__version__),
         thread_count=int(torch.get_num_threads()),
     )
@@ -1953,11 +2095,13 @@ def machine_class_id(mc: MachineClass) -> str:
 
 
 def script_source_hashes() -> dict[str, str]:
-    """SHA-256 digest of each diagnostic script governing execution."""
-    return {
+    """SHA-256 digest of each diagnostic script and ``src/abacus_core/model`` source file."""
+    hashes = {
         name: hashlib.sha256((_THIS_DIR / name).read_bytes()).hexdigest()
         for name in _SCRIPT_NAMES
     }
+    hashes.update(paired._model_source_hashes())
+    return hashes
 
 
 def cut_edges_for(generator: str, cut_name: str) -> frozenset[tuple[int, int]]:
@@ -1995,6 +2139,9 @@ def make_fold_for(
     raise ValueError(f"unknown generator {generator!r}")
 
 
+type FoldCacheKey = tuple[int, str, str, int, int]
+
+
 @dataclass(frozen=True)
 class WorkUnit:
     """One T1 work unit ``(seed, fit key, repeat)`` under A3 7.2."""
@@ -2010,16 +2157,32 @@ class WorkUnit:
     repeat: int = 0
     n_train: int = syn.B
     canonical_cell: str = ""
+    n_test: int = syn.N_TEST
+    fit_config: syn.FitConfig = syn.DEFAULT_FIT_CONFIG
 
     @property
     def is_sgd_fit(self) -> bool:
         return self.kind in {"head", "full", "inner", "cut"}
 
 
+def _bind_unit(
+    unit: WorkUnit,
+    cfg: syn.FitConfig | None = None,
+    n_test: int | None = None,
+) -> WorkUnit:
+    eff_cfg = unit.fit_config if cfg is None else cfg
+    eff_nt = unit.n_test if n_test is None else n_test
+    if eff_cfg == unit.fit_config and eff_nt == unit.n_test:
+        return unit
+    return replace(unit, n_test=eff_nt, fit_config=eff_cfg)
+
+
 def _fit_key_payload(unit: WorkUnit) -> dict[str, object]:
     return {
         "tier": unit.tier,
         "n_train": unit.n_train,
+        "n_test": unit.n_test,
+        "fit_config": asdict(unit.fit_config),
         "seed": unit.seed,
         "generator": unit.generator,
         "regime": unit.regime,
@@ -2046,9 +2209,16 @@ def execution_id_digest(unit: WorkUnit) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
-def key_digest(unit: WorkUnit, mc_id: str) -> str:
+def key_digest(
+    unit: WorkUnit,
+    mc_id: str,
+    *,
+    cfg: syn.FitConfig | None = None,
+    n_test: int | None = None,
+) -> str:
     """A3 7.2 key identity: SHA-256 of execution identity plus machine-class ID."""
-    payload = {"execution_id": _execution_id_payload(unit), "machine_class_id": mc_id}
+    eff = _bind_unit(unit, cfg, n_test)
+    payload = {"execution_id": _execution_id_payload(eff), "machine_class_id": mc_id}
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -2087,9 +2257,10 @@ def _append_spec_units(
     spec: lgm.CellSpec,
     fold_key: tuple[int, str, str],
     app: CellApplicability,
-    n_train: int,
+    dims: tuple[int, int, syn.FitConfig],
 ) -> None:
     seed, gen, reg = fold_key
+    n_train, n_test, cfg = dims
     opts = dict(spec.options)
     if spec.has_network:
         is_g20_repeat = spec.name == "G20" and gen == "twohop"
@@ -2104,17 +2275,30 @@ def _append_spec_units(
                 repeat=1 if is_g20_repeat else 0,
                 n_train=n_train,
                 canonical_cell="A00" if is_g20_repeat else spec.name,
+                n_test=n_test,
+                fit_config=cfg,
             )
         )
     else:
         if spec.base_cell is not None and "xfit_source" not in opts:
             n_folds = int(opts.get("xfit_folds", XFIT_FOLDS))
             buckets.inner.extend(
-                WorkUnit("T1", seed, gen, reg, spec.name, "inner", inner_split=k, n_train=n_train)
+                WorkUnit(
+                    "T1",
+                    seed,
+                    gen,
+                    reg,
+                    spec.name,
+                    "inner",
+                    inner_split=k,
+                    n_train=n_train,
+                    n_test=n_test,
+                    fit_config=cfg,
+                )
                 for k in range(n_folds)
             )
         buckets.derived.append(
-            WorkUnit("T1", seed, gen, reg, spec.name, "derived", n_train=n_train)
+            WorkUnit("T1", seed, gen, reg, spec.name, "derived", n_train=n_train, n_test=n_test, fit_config=cfg)
         )
 
     if reg != "strong":
@@ -2124,42 +2308,78 @@ def _append_spec_units(
             continue
         target = buckets.cut if spec.has_network else buckets.derived
         kind = "cut" if spec.has_network else "derived"
-        target.append(WorkUnit("T1", seed, gen, reg, spec.name, kind, cut=cut_name, n_train=n_train))
+        target.append(
+            WorkUnit(
+                "T1",
+                seed,
+                gen,
+                reg,
+                spec.name,
+                kind,
+                cut=cut_name,
+                n_train=n_train,
+                n_test=n_test,
+                fit_config=cfg,
+            )
+        )
 
 
 def _fold_work_units(
     fold_key: tuple[int, str, str],
     registry: Sequence[lgm.CellSpec],
     app: Mapping[str, CellApplicability],
-    batch_and_b: tuple[str, int],
+    batch_and_dims: tuple[str, int, int, syn.FitConfig],
 ) -> list[WorkUnit]:
     seed, gen, reg = fold_key
-    batch, n_train = batch_and_b
+    batch, n_train, n_test, cfg = batch_and_dims
+    dims = (n_train, n_test, cfg)
     buckets = _FoldBuckets([], [], [], [], [])
 
     if batch in {"all", "primary"}:
-        buckets.head.append(WorkUnit("T1", seed, gen, reg, "head_only", "head", n_train=n_train))
+        buckets.head.append(
+            WorkUnit("T1", seed, gen, reg, "head_only", "head", n_train=n_train, n_test=n_test, fit_config=cfg)
+        )
 
     for spec in registry:
         if _spec_in_batch(spec, batch) and gen in spec.generators:
-            _append_spec_units(buckets, spec, fold_key, app[spec.name], n_train)
+            _append_spec_units(buckets, spec, fold_key, app[spec.name], dims)
 
     if batch in {"all", "primary"}:
         if gen in {"known1hop", "twohop", "falseedge"} and any(s.name == "A00" for s in registry):
-            buckets.derived.append(WorkUnit("T1", seed, gen, reg, "MC1", "derived", n_train=n_train))
-        buckets.derived.append(WorkUnit("T1", seed, gen, reg, "PC3", "derived", n_train=n_train))
+            buckets.derived.append(
+                WorkUnit("T1", seed, gen, reg, "MC1", "derived", n_train=n_train, n_test=n_test, fit_config=cfg)
+            )
+        buckets.derived.append(
+            WorkUnit("T1", seed, gen, reg, "PC3", "derived", n_train=n_train, n_test=n_test, fit_config=cfg)
+        )
 
     return [*buckets.head, *buckets.full, *buckets.inner, *buckets.cut, *buckets.derived]
 
 
+class EnumerateUnitsKwargs(TypedDict, total=False):
+    registry: Sequence[lgm.CellSpec]
+    batch: str
+    n_train: int
+    n_test: int
+    cfg: syn.FitConfig
+
+
+_ENUM_UNITS_KWARGS = frozenset({"registry", "batch", "n_train", "n_test", "cfg"})
+
+
 def enumerate_t1_work_units(
     seeds: Sequence[int],
-    *,
-    registry: Sequence[lgm.CellSpec] = lgm.REGISTRY,
-    batch: str = "all",
-    n_train: int = syn.B,
+    **kwargs: Unpack[EnumerateUnitsKwargs],
 ) -> tuple[WorkUnit, ...]:
     """Enumerate T1 work units in A3 7.4 order: tier -> seed -> generator -> regime -> key."""
+    unknown = set(kwargs) - _ENUM_UNITS_KWARGS
+    if unknown:
+        raise TypeError(f"enumerate_t1_work_units() got unexpected keyword argument(s): {sorted(unknown)}")
+    registry = kwargs.get("registry", lgm.REGISTRY)
+    batch = kwargs.get("batch", "all")
+    n_train = kwargs.get("n_train", syn.B)
+    n_test = kwargs.get("n_test", syn.N_TEST)
+    cfg = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG)
     if batch not in _VALID_BATCHES:
         raise ValueError(f"batch must be one of {sorted(_VALID_BATCHES)}, got {batch!r}")
     app = build_applicability(registry)
@@ -2167,7 +2387,9 @@ def enumerate_t1_work_units(
     for seed in seeds:
         for gen in _GENERATORS_ORDER:
             for reg in _REGIMES:
-                units.extend(_fold_work_units((int(seed), gen, reg), registry, app, (batch, n_train)))
+                units.extend(
+                    _fold_work_units((int(seed), gen, reg), registry, app, (batch, n_train, n_test, cfg))
+                )
     return tuple(units)
 
 
@@ -2240,11 +2462,15 @@ class _ExpectedCheckpoint:
     mc_id: str
     registry_sha: str
     script_hashes: Mapping[str, str]
-    fold_sha: str | None = None
+    fold_sha: str
+    fit_config: Mapping[str, object]
+    n_train: int
+    n_test: int
 
 
 def _check_meta_integrity(
     meta: Mapping[str, object],
+    row: Mapping[str, object],
     row_bytes: bytes,
     arr_bytes: bytes,
     expected: _ExpectedCheckpoint,
@@ -2258,10 +2484,11 @@ def _check_meta_integrity(
             hashlib.sha256(arr_bytes).hexdigest() != meta.get("arrays_sha256"),
             "arrays.npz digest mismatch",
         ),
-        (
-            expected.fold_sha is not None and meta.get("fold_sha256") != expected.fold_sha,
-            "fold_sha256 mismatch",
-        ),
+        (meta.get("fold_sha256") != expected.fold_sha, "fold_sha256 mismatch"),
+        (row.get("fold_sha256") != expected.fold_sha, "row fold_sha256 mismatch"),
+        (meta.get("n_train") != expected.n_train, "n_train mismatch"),
+        (meta.get("n_test") != expected.n_test, "n_test mismatch"),
+        (meta.get("fit_config") != dict(expected.fit_config), "fit_config mismatch"),
     )
     for failed, msg in checks:
         if failed:
@@ -2289,7 +2516,7 @@ def _read_and_check_dir(cdir: Path, expected: _ExpectedCheckpoint) -> tuple[str,
         row_bytes = row_path.read_bytes()
         arr_bytes = arr_path.read_bytes()
         row = json.loads(row_bytes.decode("utf-8"))
-        integrity_err = _check_meta_integrity(meta, row_bytes, arr_bytes, expected)
+        integrity_err = _check_meta_integrity(meta, row, row_bytes, arr_bytes, expected)
         if integrity_err is not None:
             return "corrupt", integrity_err
         with np.load(arr_path, allow_pickle=False) as npz:
@@ -2329,6 +2556,7 @@ def _stage_and_commit_checkpoint(
     reg_sha, app_sha, s_hashes, after_stage_hook = commit_ctx
     mc_id = machine_class_id(mc)
     digest = key_digest(unit, mc_id)
+    fit_cfg_dict = asdict(unit.fit_config)
     cdir.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = cdir.parent / f".tmp-{digest}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     stage_dir.mkdir(parents=True, exist_ok=False)
@@ -2348,6 +2576,9 @@ def _stage_and_commit_checkpoint(
             "registry_sha256": reg_sha,
             "applicability_sha256": app_sha,
             "fold_sha256": result.fold_sha256,
+            "n_train": unit.n_train,
+            "n_test": unit.n_test,
+            "fit_config": fit_cfg_dict,
             "script_hashes": dict(s_hashes),
             "row_sha256": hashlib.sha256(row_bytes).hexdigest(),
             "arrays_sha256": hashlib.sha256(arr_bytes).hexdigest(),
@@ -2357,7 +2588,17 @@ def _stage_and_commit_checkpoint(
             json.dumps(meta, sort_keys=True, indent=2) + "\n", encoding="utf-8"
         )
         _assert_staged_valid(
-            stage_dir, _ExpectedCheckpoint(digest, mc_id, reg_sha, s_hashes, result.fold_sha256)
+            stage_dir,
+            _ExpectedCheckpoint(
+                digest,
+                mc_id,
+                reg_sha,
+                s_hashes,
+                result.fold_sha256,
+                fit_cfg_dict,
+                unit.n_train,
+                unit.n_test,
+            ),
         )
         if cdir.exists():
             stale_dir = cdir.parent / f".stale-{digest}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -2380,31 +2621,87 @@ class CheckpointInspection:
     corrupt_keys: tuple[tuple[str, str], ...]
 
 
+def _unit_expected_fold_sha(
+    unit: WorkUnit,
+    spec_by_name: Mapping[str, lgm.CellSpec],
+    fold_cache: dict[FoldCacheKey, lgs.GraphFold],
+    inner_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold],
+) -> str:
+    fk: FoldCacheKey = (unit.seed, unit.generator, unit.regime, unit.n_train, unit.n_test)
+    fold = fold_cache.get(fk)
+    if fold is None:
+        fold = make_fold_for(
+            unit.generator, unit.regime, unit.seed, n_train=unit.n_train, n_test=unit.n_test
+        )
+        fold_cache[fk] = fold
+    if unit.kind != "inner":
+        return fold.fold_sha256
+    spec = spec_by_name[unit.cell]
+    n_folds = int(dict(spec.options).get("xfit_folds", XFIT_FOLDS))
+    ik = (fk, unit.inner_split, n_folds)
+    inner = inner_cache.get(ik)
+    if inner is None:
+        inner = make_xfit_inner_fold(fold, unit.inner_split, n_folds)
+        inner_cache[ik] = inner
+    return inner.fold_sha256
+
+
+class InspectCheckpointsKwargs(TypedDict, total=False):
+    registry: Sequence[lgm.CellSpec]
+    machine_class: MachineClass | None
+    cfg: syn.FitConfig | None
+    n_test: int | None
+    fold_cache: dict[FoldCacheKey, lgs.GraphFold] | None
+
+
+_INSPECT_KWARGS = frozenset({"registry", "machine_class", "cfg", "n_test", "fold_cache"})
+
+
 def inspect_checkpoints(
     units: Sequence[WorkUnit],
     work_root: Path,
-    *,
-    registry: Sequence[lgm.CellSpec] = lgm.REGISTRY,
-    machine_class: MachineClass | None = None,
+    **kwargs: Unpack[InspectCheckpointsKwargs],
 ) -> CheckpointInspection:
     """Inspect checkpoints for ``units``, separating terminal rows, missing keys, and corrupt records."""
-    mc = machine_class or detect_machine_class()
+    unknown = set(kwargs) - _INSPECT_KWARGS
+    if unknown:
+        raise TypeError(f"inspect_checkpoints() got unexpected keyword argument(s): {sorted(unknown)}")
+    registry = tuple(kwargs.get("registry", lgm.REGISTRY))
+    mc = kwargs.get("machine_class") or detect_machine_class()
+    cfg_override = kwargs.get("cfg")
+    n_test_override = kwargs.get("n_test")
+    fold_cache: dict[FoldCacheKey, lgs.GraphFold] = (
+        {} if kwargs.get("fold_cache") is None else cast(dict[FoldCacheKey, lgs.GraphFold], kwargs["fold_cache"])
+    )
+    inner_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold] = {}
+
     mc_id = machine_class_id(mc)
     reg_sha = lgm.registry_sha256(registry)
     s_hashes = script_source_hashes()
+    spec_by_name = {s.name: s for s in registry}
     ok_count = 0
     failed_count = 0
     missing: list[str] = []
     corrupt: list[tuple[str, str]] = []
-    for unit in units:
+    for raw_unit in units:
+        unit = _bind_unit(raw_unit, cfg_override, n_test_override)
         digest = key_digest(unit, mc_id)
         cdir = checkpoint_dir(work_root, digest)
         if not cdir.exists():
             missing.append(digest)
             continue
-        state, reason = _read_and_check_dir(
-            cdir, _ExpectedCheckpoint(digest, mc_id, reg_sha, s_hashes)
+        fold_sha = _unit_expected_fold_sha(unit, spec_by_name, fold_cache, inner_cache)
+        expected = _ExpectedCheckpoint(
+            digest,
+            mc_id,
+            reg_sha,
+            s_hashes,
+            fold_sha,
+            asdict(unit.fit_config),
+            unit.n_train,
+            unit.n_test,
         )
+        state, reason = _read_and_check_dir(cdir, expected)
         if state != "valid":
             corrupt.append((digest, reason or state))
             continue
@@ -2424,13 +2721,14 @@ def inspect_checkpoints(
 
 @dataclass(frozen=True)
 class RunSummary:
-    """Counts returned by ``run_work_units``."""
+    """Counts returned by ``run_work_units`` and ``run_workers``."""
 
     executed: int
     skipped_committed: int
     skipped_held: int
     deferred: int
     corrupt: tuple[tuple[str, str], ...]
+    unresolved_keys: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -2445,29 +2743,87 @@ class _ExecEnv:
     script_hashes: Mapping[str, str]
     cfg: syn.FitConfig
     n_test: int
-    fold_cache: dict[tuple[int, str, str], lgs.GraphFold]
+    fold_cache: dict[FoldCacheKey, lgs.GraphFold]
+    inner_fold_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold]
     after_stage_hook: Callable[[Path], None] | None
 
 
+def _fold_cache_key(unit: WorkUnit, n_test: int) -> FoldCacheKey:
+    return (unit.seed, unit.generator, unit.regime, unit.n_train, n_test)
+
+
+def _fold_record_path(
+    work_root: Path, generator: str, regime: str, seed: int, dims: tuple[int, int]
+) -> Path:
+    n_train, n_test = dims
+    return work_root / "folds" / f"{generator}__{regime}__seed{seed}__b{n_train}__t{n_test}.json"
+
+
+def _write_prefit_fold_record(
+    work_root: Path, fold: lgs.GraphFold, seed: int, dims: tuple[int, int]
+) -> None:
+    target = _fold_record_path(work_root, fold.generator, fold.kind, seed, dims)
+    if target.is_file():
+        return
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = target.parent / f".tmp-{target.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    row = fold_metadata_row(fold, seed)
+    tmp_path.write_text(json.dumps(row, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(target)
+
+
 def _get_fold(env: _ExecEnv, unit: WorkUnit) -> lgs.GraphFold:
-    fk = (unit.seed, unit.generator, unit.regime)
+    fk = _fold_cache_key(unit, env.n_test)
     fold = env.fold_cache.get(fk)
     if fold is None:
         fold = make_fold_for(
             unit.generator, unit.regime, unit.seed, n_train=unit.n_train, n_test=env.n_test
         )
         env.fold_cache[fk] = fold
+    _write_prefit_fold_record(env.work_root, fold, unit.seed, (unit.n_train, env.n_test))
     return fold
 
 
-def _load_prereq(env: _ExecEnv, prereq: WorkUnit) -> CellResult | None:
-    digest = key_digest(prereq, env.mc_id)
-    cdir = checkpoint_dir(env.work_root, digest)
+def _get_inner_fold(
+    env: _ExecEnv, unit: WorkUnit, fold: lgs.GraphFold, n_folds: int
+) -> lgs.GraphFold:
+    fk = _fold_cache_key(unit, env.n_test)
+    ik = (fk, unit.inner_split, n_folds)
+    inner = env.inner_fold_cache.get(ik)
+    if inner is None:
+        inner = make_xfit_inner_fold(fold, unit.inner_split, n_folds)
+        env.inner_fold_cache[ik] = inner
+    return inner
+
+
+def _evict_fold(env: _ExecEnv, fk: FoldCacheKey) -> None:
+    env.fold_cache.pop(fk, None)
+    stale_inner = [ik for ik in env.inner_fold_cache if ik[0] == fk]
+    for ik in stale_inner:
+        env.inner_fold_cache.pop(ik, None)
+
+
+def _expected_for_unit(env: _ExecEnv, eff_unit: WorkUnit, fold_sha: str) -> _ExpectedCheckpoint:
+    digest = key_digest(eff_unit, env.mc_id)
+    return _ExpectedCheckpoint(
+        digest=digest,
+        mc_id=env.mc_id,
+        registry_sha=env.reg_sha,
+        script_hashes=env.script_hashes,
+        fold_sha=fold_sha,
+        fit_config=asdict(eff_unit.fit_config),
+        n_train=eff_unit.n_train,
+        n_test=eff_unit.n_test,
+    )
+
+
+def _load_prereq(env: _ExecEnv, prereq: WorkUnit, expected_fold_sha: str) -> CellResult | None:
+    eff = _bind_unit(prereq, env.cfg, env.n_test)
+    expected = _expected_for_unit(env, eff, expected_fold_sha)
+    cdir = checkpoint_dir(env.work_root, expected.digest)
     if not cdir.is_dir():
         return None
-    state, _ = _read_and_check_dir(
-        cdir, _ExpectedCheckpoint(digest, env.mc_id, env.reg_sha, env.script_hashes)
-    )
+    state, _ = _read_and_check_dir(cdir, expected)
     if state != "valid":
         return None
     return load_checkpoint_result(cdir)
@@ -2479,9 +2835,17 @@ def _assemble_gated_from_inners(
     if spec.base_cell is None:
         raise ValueError(f"gated spec {spec.name!r} has no base_cell")
     base_unit = WorkUnit(
-        unit.tier, unit.seed, unit.generator, unit.regime, spec.base_cell, "full", n_train=unit.n_train
+        unit.tier,
+        unit.seed,
+        unit.generator,
+        unit.regime,
+        spec.base_cell,
+        "full",
+        n_train=unit.n_train,
+        n_test=env.n_test,
+        fit_config=env.cfg,
     )
-    base_res = _load_prereq(env, base_unit)
+    base_res = _load_prereq(env, base_unit, fold.fold_sha256)
     if base_res is None:
         return None
 
@@ -2503,8 +2867,11 @@ def _assemble_gated_from_inners(
             "inner",
             inner_split=k,
             n_train=unit.n_train,
+            n_test=env.n_test,
+            fit_config=env.cfg,
         )
-        inner_res = _load_prereq(env, inner_unit)
+        inner_fold = _get_inner_fold(env, inner_unit, fold, n_folds)
+        inner_res = _load_prereq(env, inner_unit, inner_fold.fold_sha256)
         if inner_res is None:
             return None
         if inner_res.status != _STATUS_OK:
@@ -2542,7 +2909,10 @@ def _execute_gated_cut_unit(
             "cut",
             cut=unit.cut,
             n_train=unit.n_train,
+            n_test=env.n_test,
+            fit_config=env.cfg,
         ),
+        fold.fold_sha256,
     )
     full_gated = _load_prereq(
         env,
@@ -2554,7 +2924,10 @@ def _execute_gated_cut_unit(
             unit.cell,
             "derived",
             n_train=unit.n_train,
+            n_test=env.n_test,
+            fit_config=env.cfg,
         ),
+        fold.fold_sha256,
     )
     if base_cut is None or full_gated is None:
         return None
@@ -2572,8 +2945,17 @@ def _execute_derived_unit(env: _ExecEnv, unit: WorkUnit, fold: lgs.GraphFold) ->
         a00_res = _load_prereq(
             env,
             WorkUnit(
-                unit.tier, unit.seed, unit.generator, unit.regime, "A00", "full", n_train=unit.n_train
+                unit.tier,
+                unit.seed,
+                unit.generator,
+                unit.regime,
+                "A00",
+                "full",
+                n_train=unit.n_train,
+                n_test=env.n_test,
+                fit_config=env.cfg,
             ),
+            fold.fold_sha256,
         )
         return None if a00_res is None else fit_mc1(fold, unit.seed, a00_res)
 
@@ -2600,7 +2982,7 @@ def _compute_unit_result(env: _ExecEnv, unit: WorkUnit, fold: lgs.GraphFold) -> 
         if spec.base_cell is None:
             raise ValueError(f"inner unit cell {unit.cell!r} has no base_cell")
         n_folds = int(dict(spec.options).get("xfit_folds", XFIT_FOLDS))
-        inner_fold = make_xfit_inner_fold(fold, unit.inner_split, n_folds)
+        inner_fold = _get_inner_fold(env, unit, fold, n_folds)
         return fit_cell(inner_fold, unit.seed, env.spec_by_name[spec.base_cell], cfg=env.cfg)
     if unit.kind == "derived":
         return _execute_derived_unit(env, unit, fold)
@@ -2621,9 +3003,17 @@ def _probe_existing_checkpoint(
 
 
 def _run_one_unit(env: _ExecEnv, unit: WorkUnit) -> tuple[str, str | None]:
-    digest = key_digest(unit, env.mc_id)
+    eff_unit = _bind_unit(unit, env.cfg, env.n_test)
+    fold = _get_fold(env, eff_unit)
+    if eff_unit.kind == "inner":
+        spec = env.spec_by_name[eff_unit.cell]
+        n_folds = int(dict(spec.options).get("xfit_folds", XFIT_FOLDS))
+        fold_sha = _get_inner_fold(env, eff_unit, fold, n_folds).fold_sha256
+    else:
+        fold_sha = fold.fold_sha256
+    expected = _expected_for_unit(env, eff_unit, fold_sha)
+    digest = expected.digest
     cdir = checkpoint_dir(env.work_root, digest)
-    expected = _ExpectedCheckpoint(digest, env.mc_id, env.reg_sha, env.script_hashes)
 
     pre = _probe_existing_checkpoint(cdir, expected)
     if pre is not None:
@@ -2640,13 +3030,12 @@ def _run_one_unit(env: _ExecEnv, unit: WorkUnit) -> tuple[str, str | None]:
             recheck = _probe_existing_checkpoint(cdir, expected)
             if recheck is not None:
                 return recheck
-            fold = _get_fold(env, unit)
-            result = _compute_unit_result(env, unit, fold)
+            result = _compute_unit_result(env, eff_unit, fold)
             if result is None:
                 return "deferred", None
             _stage_and_commit_checkpoint(
                 cdir,
-                unit,
+                eff_unit,
                 result,
                 env.mc,
                 (env.reg_sha, env.app_sha, env.script_hashes, env.after_stage_hook),
@@ -2661,13 +3050,45 @@ class RunWorkUnitsKwargs(TypedDict, total=False):
     cfg: syn.FitConfig
     n_test: int
     machine_class: MachineClass | None
-    fold_cache: dict[tuple[int, str, str], lgs.GraphFold] | None
+    fold_cache: dict[FoldCacheKey, lgs.GraphFold] | None
     _after_stage_hook: Callable[[Path], None] | None
 
 
 _RUN_WORK_KWARGS = frozenset(
     {"registry", "cfg", "n_test", "machine_class", "fold_cache", "_after_stage_hook"}
 )
+
+
+def _run_work_pass(
+    env: _ExecEnv,
+    pending: Sequence[WorkUnit],
+    remaining_per_fold: dict[FoldCacheKey, int],
+) -> tuple[list[WorkUnit], tuple[int, int, int], list[tuple[str, str]], bool]:
+    next_pending: list[WorkUnit] = []
+    executed = skipped_committed = skipped_held = 0
+    corrupt: list[tuple[str, str]] = []
+    made_progress = False
+    for unit in pending:
+        fk = _fold_cache_key(unit, env.n_test)
+        action, detail = _run_one_unit(env, unit)
+        if action in {"skipped_held", "deferred"}:
+            if action == "skipped_held":
+                skipped_held += 1
+            next_pending.append(unit)
+            continue
+        if action == "executed":
+            executed += 1
+            made_progress = True
+        elif action == "skipped_committed":
+            skipped_committed += 1
+            made_progress = True
+        elif action == "corrupt":
+            key_part, _, msg = (detail or "").partition(":")
+            corrupt.append((key_part, msg))
+        remaining_per_fold[fk] -= 1
+        if remaining_per_fold[fk] <= 0:
+            _evict_fold(env, fk)
+    return next_pending, (executed, skipped_committed, skipped_held), corrupt, made_progress
 
 
 def run_work_units(
@@ -2699,50 +3120,66 @@ def run_work_units(
         cfg=cfg,
         n_test=n_test,
         fold_cache={} if fold_cache is None else fold_cache,
+        inner_fold_cache={},
         after_stage_hook=after_stage_hook,
     )
 
-    executed = skipped_committed = skipped_held = deferred = 0
+    executed = skipped_committed = skipped_held = 0
     corrupt: list[tuple[str, str]] = []
     pending: list[WorkUnit] = list(units)
-    for _pass in range(2):
-        next_pending: list[WorkUnit] = []
-        for unit in pending:
-            action, detail = _run_one_unit(env, unit)
-            if action == "executed":
-                executed += 1
-            elif action == "skipped_committed":
-                skipped_committed += 1
-            elif action == "skipped_held":
-                skipped_held += 1
-            elif action == "deferred":
-                next_pending.append(unit)
-            elif action == "corrupt":
-                key_part, _, msg = (detail or "").partition(":")
-                corrupt.append((key_part, msg))
-        pending = next_pending
-        if not pending:
+    remaining_per_fold: dict[FoldCacheKey, int] = {}
+    for u in pending:
+        fk = _fold_cache_key(u, n_test)
+        remaining_per_fold[fk] = remaining_per_fold.get(fk, 0) + 1
+
+    while pending:
+        pending, (ex, sc, sh), pass_corrupt, made_progress = _run_work_pass(
+            env, pending, remaining_per_fold
+        )
+        executed += ex
+        skipped_committed += sc
+        skipped_held += sh
+        corrupt.extend(pass_corrupt)
+        if not pending or not made_progress:
             break
-    deferred = len(pending)
-    return RunSummary(executed, skipped_committed, skipped_held, deferred, tuple(corrupt))
+    unresolved = tuple(key_digest(_bind_unit(u, cfg, n_test), env.mc_id) for u in pending)
+    return RunSummary(
+        executed,
+        skipped_committed,
+        skipped_held,
+        len(unresolved),
+        tuple(corrupt),
+        unresolved,
+    )
 
 
 def _worker_entry(
-    payload: tuple[tuple[WorkUnit, ...], Path, syn.FitConfig, int, MachineClass],
+    payload: tuple[tuple[WorkUnit, ...], Path, tuple[lgm.CellSpec, ...], syn.FitConfig, int, MachineClass],
 ) -> RunSummary:
-    units, work_root, cfg, n_test, mc = payload
+    units, work_root, registry, cfg, n_test, mc = payload
     syn.configure_cpu()
-    return run_work_units(units, work_root, cfg=cfg, n_test=n_test, machine_class=mc)
+    return run_work_units(units, work_root, registry=registry, cfg=cfg, n_test=n_test, machine_class=mc)
 
 
 class RunWorkersKwargs(TypedDict, total=False):
     workers: int
+    registry: Sequence[lgm.CellSpec]
     cfg: syn.FitConfig
     n_test: int
     machine_class: MachineClass | None
 
 
-_RUN_WORKERS_KWARGS = frozenset({"workers", "cfg", "n_test", "machine_class"})
+_RUN_WORKERS_KWARGS = frozenset({"workers", "registry", "cfg", "n_test", "machine_class"})
+
+
+def _dedupe_corrupt(items: Sequence[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
+    seen: set[tuple[str, str]] = set()
+    out: list[tuple[str, str]] = []
+    for pair in items:
+        if pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+    return tuple(out)
 
 
 def run_workers(
@@ -2750,30 +3187,66 @@ def run_workers(
     work_root: Path,
     **kwargs: Unpack[RunWorkersKwargs],
 ) -> RunSummary:
-    """Run ``units`` across ``workers`` independent processes sharing per-key flock locks."""
+    """Run ``units`` across ``workers`` processes, then re-inspect and retry recoverable keys."""
     unknown = set(kwargs) - _RUN_WORKERS_KWARGS
     if unknown:
         raise TypeError(f"run_workers() got unexpected keyword argument(s): {sorted(unknown)}")
     workers = kwargs.get("workers", 1)
+    registry = tuple(kwargs.get("registry", lgm.REGISTRY))
     cfg = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG)
     n_test = kwargs.get("n_test", syn.N_TEST)
     mc = kwargs.get("machine_class") or detect_machine_class()
     if type(workers) is not int or workers < 1:
         raise ValueError(f"workers must be a positive integer, got {workers!r}")
-    if workers == 1:
-        return run_work_units(units, work_root, cfg=cfg, n_test=n_test, machine_class=mc)
+
+    wpath = Path(work_root)
     unit_tuple = tuple(units)
-    ctx = multiprocessing.get_context("spawn")
-    with ctx.Pool(processes=workers) as pool:
-        summaries = pool.map(
-            _worker_entry, [(unit_tuple, Path(work_root), cfg, n_test, mc)] * workers
+    if workers == 1:
+        summaries = [
+            run_work_units(unit_tuple, wpath, registry=registry, cfg=cfg, n_test=n_test, machine_class=mc)
+        ]
+    else:
+        ctx = multiprocessing.get_context("spawn")
+        with ctx.Pool(processes=workers) as pool:
+            summaries = pool.map(
+                _worker_entry, [(unit_tuple, wpath, registry, cfg, n_test, mc)] * workers
+            )
+
+    executed = sum(s.executed for s in summaries)
+    skipped_committed = sum(s.skipped_committed for s in summaries)
+    skipped_held = sum(s.skipped_held for s in summaries)
+    corrupt_items: list[tuple[str, str]] = [item for s in summaries for item in s.corrupt]
+
+    mc_id = machine_class_id(mc)
+    inspection = inspect_checkpoints(
+        unit_tuple, wpath, registry=registry, machine_class=mc, cfg=cfg, n_test=n_test
+    )
+    while inspection.missing_keys:
+        missing_set = set(inspection.missing_keys)
+        retry_units = [u for u in unit_tuple if key_digest(u, mc_id, cfg=cfg, n_test=n_test) in missing_set]
+        retry_summary = run_work_units(
+            retry_units, wpath, registry=registry, cfg=cfg, n_test=n_test, machine_class=mc
         )
+        executed += retry_summary.executed
+        skipped_committed += retry_summary.skipped_committed
+        skipped_held += retry_summary.skipped_held
+        corrupt_items.extend(retry_summary.corrupt)
+        inspection = inspect_checkpoints(
+            unit_tuple, wpath, registry=registry, machine_class=mc, cfg=cfg, n_test=n_test
+        )
+        if retry_summary.executed == 0 and retry_summary.skipped_committed == 0:
+            break
+
+    corrupt_items.extend(inspection.corrupt_keys)
+    corrupt_deduped = _dedupe_corrupt(corrupt_items)
+    unresolved = inspection.missing_keys
     return RunSummary(
-        executed=sum(s.executed for s in summaries),
-        skipped_committed=sum(s.skipped_committed for s in summaries),
-        skipped_held=sum(s.skipped_held for s in summaries),
-        deferred=max((s.deferred for s in summaries), default=0),
-        corrupt=tuple(item for s in summaries for item in s.corrupt),
+        executed=executed,
+        skipped_committed=skipped_committed,
+        skipped_held=skipped_held,
+        deferred=len(unresolved),
+        corrupt=corrupt_deduped,
+        unresolved_keys=unresolved,
     )
 
 
@@ -2784,30 +3257,54 @@ def _check_outside_repo(out_dir: Path) -> None:
         raise ValueError(f"refusing to write run output inside the git work tree: {out_dir}")
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point for parity and T1 matrix execution."""
+def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Light-graph synthetic experiment runner (T1 execution and parity)",
+        description="Light-graph synthetic experiment runner (T1 execution, parity and publish)",
         allow_abbrev=False,
     )
-    parser.add_argument("--experiment", choices=("parity", "matrix"), required=True)
+    parser.add_argument("--experiment", choices=("parity", "matrix", "publish"), required=True)
     parser.add_argument("--batch", choices=("primary", "secondary", "all"), default="all")
     parser.add_argument("--seeds", choices=("dev", "confirm"), default="dev")
     parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--work", type=Path, default=None)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--parity-receipt", type=Path, default=None)
     parser.add_argument("--image-id", type=str, default=None)
-    args = parser.parse_args(argv)
+    parser.add_argument("--allow-incomplete", action="store_true")
+    return parser
 
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entry point for parity, T1 matrix execution, and bundle publication."""
+    args = _build_cli_parser().parse_args(argv)
     syn.configure_cpu()
     mc = detect_machine_class(image_id=args.image_id)
     _check_outside_repo(args.out)
 
     if args.experiment == "parity":
+        validate_approved_image(mc)
         run_parity(args.out, machine_class=mc)
         return 0
 
+    if args.experiment == "publish":
+        if args.work is None:
+            raise ValueError("publish requires --work DIR")
+        if args.seeds == "confirm":
+            validate_approved_image(mc)
+            pub_seeds: tuple[int, ...] = lgs.CONFIRM_SEEDS
+        else:
+            pub_seeds = lgs.DEV_SEEDS
+        publish(
+            args.work,
+            args.out,
+            seeds=pub_seeds,
+            machine_class=mc,
+            allow_incomplete=args.allow_incomplete,
+        )
+        return 0
+
     if args.seeds == "confirm":
+        validate_approved_image(mc)
         if args.parity_receipt is None:
             raise ValueError("confirm run requires --parity-receipt")
         verify_parity_receipt(args.parity_receipt, machine_class=mc)
@@ -2817,7 +3314,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     units = enumerate_t1_work_units(seeds, batch=args.batch)
     summary = run_workers(units, args.out, workers=args.workers, machine_class=mc)
-    return 1 if summary.corrupt else 0
+    if summary.corrupt:
+        sys.stderr.write(f"corrupt keys ({len(summary.corrupt)}): {summary.corrupt}\n")
+    if summary.unresolved_keys:
+        sys.stderr.write(
+            f"unresolved keys ({len(summary.unresolved_keys)}): {summary.unresolved_keys}\n"
+        )
+    return 1 if (summary.corrupt or summary.unresolved_keys) else 0
 
 
 # ---------------------------------------------------------------------------
@@ -2843,6 +3346,7 @@ class ParityKeyCheck:
     seed: int
     passed: bool
     bit_exact: bool
+    repeat_bit_exact: bool
     max_abs_err: float
     max_rel_err: float
 
@@ -2853,6 +3357,7 @@ class ParityReceipt:
 
     passed: bool
     all_bit_exact: bool
+    same_box_repeat_bit_exact: bool
     rtol: float
     atol: float
     base_commit: str
@@ -2861,7 +3366,19 @@ class ParityReceipt:
     machine_class_id: str
     script_hashes: Mapping[str, str]
     registry_sha256: str
+    paired_csv_sha256: str
+    paired_npz_sha256: str
+    fit_config: Mapping[str, object]
+    n_train: int
+    n_test: int
     keys: tuple[ParityKeyCheck, ...]
+
+
+def _bytes_equal_canonical(actual: np.ndarray, expected: np.ndarray) -> bool:
+    """Compare raw bytes in ``expected.dtype`` so signed zeros (+0.0 vs -0.0) are distinct."""
+    exp_c = np.ascontiguousarray(expected)
+    act_c = np.ascontiguousarray(actual, dtype=exp_c.dtype)
+    return act_c.shape == exp_c.shape and act_c.tobytes() == exp_c.tobytes()
 
 
 def _compare_array_parity(
@@ -2885,11 +3402,28 @@ def _compare_array_parity(
             f"{label}: exceeded tolerance at index {worst}: "
             f"|{a.flat[worst]!r} - {b.flat[worst]!r}| = {diff.flat[worst]!r} > {bound.flat[worst]!r}"
         )
-    bit_exact = bool(np.array_equal(a, b))
+    bit_exact = _bytes_equal_canonical(actual, expected)
     max_abs = float(diff.max()) if diff.size else 0.0
     nonzero = np.abs(b) > 0.0
     max_rel = float((diff[nonzero] / np.abs(b[nonzero])).max()) if bool(nonzero.any()) else 0.0
     return bit_exact, max_abs, max_rel
+
+
+def _assert_same_box_repeat(
+    prefix: str,
+    first: tuple[CellResult, CellResult],
+    repeat: tuple[CellResult, CellResult],
+) -> None:
+    for arm_label, r1, r2 in (("full", first[0], repeat[0]), ("head_only", first[1], repeat[1])):
+        if r1.status != _STATUS_OK or r2.status != _STATUS_OK:
+            raise ParityError(f"{prefix}.{arm_label}: same-box repeat failed ({r1.status}, {r2.status})")
+        if r1.init_sha != r2.init_sha or r1.trained_sha != r2.trained_sha:
+            raise ParityError(f"{prefix}.{arm_label}: same-box repeat state SHA mismatch")
+        for arr_name in ("y_test", "pred_ols_start", "pred_oracle", "pred_raw", "pred_calibrated"):
+            a1 = cast(np.ndarray, getattr(r1, arr_name))
+            a2 = cast(np.ndarray, getattr(r2, arr_name))
+            if a1.dtype != a2.dtype or not _bytes_equal_canonical(a1, a2):
+                raise ParityError(f"{prefix}.{arm_label}.{arr_name}: same-box repeat is not bit-exact")
 
 
 def _verify_one_parity_key(
@@ -2938,7 +3472,30 @@ def _verify_one_parity_key(
         all_exact = all_exact and exact
         max_abs = max(max_abs, a_err)
         max_rel = max(max_rel, r_err)
-    return ParityKeyCheck(kind, seed, True, all_exact, max_abs, max_rel)
+
+    full_rep = fit_cell(gfold, seed, a00, cfg=cfg, decoder_zero=False, rng="reference")
+    head_rep = fit_cell(gfold, seed, a00, cfg=cfg, decoder_zero=True, rng="reference")
+    _assert_same_box_repeat(prefix, (full_res, head_res), (full_rep, head_rep))
+    return ParityKeyCheck(kind, seed, True, all_exact, True, max_abs, max_rel)
+
+
+def _resolve_base_commit(explicit: str | None) -> str:
+    if explicit is not None:
+        return explicit.strip()
+    env_commit = os.environ.get("ABACUS_BASE_COMMIT", "").strip()
+    if env_commit:
+        return env_commit
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=PROJECT,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.strip()
 
 
 class RunParityKwargs(TypedDict, total=False):
@@ -2949,7 +3506,7 @@ class RunParityKwargs(TypedDict, total=False):
     n_train: int
     n_test: int
     machine_class: MachineClass | None
-    base_commit: str
+    base_commit: str | None
 
 
 _RUN_PARITY_KWARGS = frozenset({
@@ -2971,6 +3528,7 @@ def _write_receipt_atomic(out_dir: Path, receipt: ParityReceipt) -> None:
     payload = {
         "passed": receipt.passed,
         "all_bit_exact": receipt.all_bit_exact,
+        "same_box_repeat_bit_exact": receipt.same_box_repeat_bit_exact,
         "rtol": receipt.rtol,
         "atol": receipt.atol,
         "base_commit": receipt.base_commit,
@@ -2979,6 +3537,11 @@ def _write_receipt_atomic(out_dir: Path, receipt: ParityReceipt) -> None:
         "machine_class_id": receipt.machine_class_id,
         "script_hashes": dict(receipt.script_hashes),
         "registry_sha256": receipt.registry_sha256,
+        "paired_csv_sha256": receipt.paired_csv_sha256,
+        "paired_npz_sha256": receipt.paired_npz_sha256,
+        "fit_config": dict(receipt.fit_config),
+        "n_train": receipt.n_train,
+        "n_test": receipt.n_test,
         "keys": [asdict(k) for k in receipt.keys],
     }
     tmp_path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
@@ -2997,15 +3560,20 @@ def run_parity(out_dir: Path, **kwargs: Unpack[RunParityKwargs]) -> ParityReceip
     n_train = kwargs.get("n_train", syn.B)
     n_test = kwargs.get("n_test", syn.N_TEST)
     mc = kwargs.get("machine_class") or detect_machine_class()
-    base_commit = kwargs.get("base_commit", "d981c410")
+    validate_approved_image(mc)
+    base_commit = _resolve_base_commit(kwargs.get("base_commit"))
 
-    with paired_csv.open("r", encoding="utf-8", newline="") as fh:
-        rows = list(csv.DictReader(fh))
+    csv_bytes = paired_csv.read_bytes()
+    npz_bytes = paired_npz.read_bytes()
+    csv_sha = hashlib.sha256(csv_bytes).hexdigest()
+    npz_sha = hashlib.sha256(npz_bytes).hexdigest()
+
+    rows = list(csv.DictReader(io.StringIO(csv_bytes.decode("utf-8"))))
     actual_keys = tuple((r["fold"], int(r["seed"])) for r in rows)
     if actual_keys != expected_keys:
         raise ParityError(f"parity key order mismatch: actual={actual_keys} != expected={expected_keys}")
 
-    with np.load(paired_npz, allow_pickle=False) as npz:
+    with np.load(io.BytesIO(npz_bytes), allow_pickle=False) as npz:
         npz_arrays = {k: npz[k].copy() for k in npz.files}
 
     checks = tuple(
@@ -3014,6 +3582,7 @@ def run_parity(out_dir: Path, **kwargs: Unpack[RunParityKwargs]) -> ParityReceip
     receipt = ParityReceipt(
         passed=True,
         all_bit_exact=all(c.bit_exact for c in checks),
+        same_box_repeat_bit_exact=all(c.repeat_bit_exact for c in checks),
         rtol=PARITY_RTOL,
         atol=PARITY_ATOL,
         base_commit=base_commit,
@@ -3022,10 +3591,79 @@ def run_parity(out_dir: Path, **kwargs: Unpack[RunParityKwargs]) -> ParityReceip
         machine_class_id=machine_class_id(mc),
         script_hashes=script_source_hashes(),
         registry_sha256=lgm.registry_sha256(),
+        paired_csv_sha256=csv_sha,
+        paired_npz_sha256=npz_sha,
+        fit_config=asdict(cfg),
+        n_train=n_train,
+        n_test=n_test,
         keys=checks,
     )
     _write_receipt_atomic(Path(out_dir), receipt)
     return receipt
+
+
+def _check_receipt_provenance(data: Mapping[str, object], mc: MachineClass) -> MachineClass:
+    expected_mc_id = machine_class_id(mc)
+    if data.get("machine_class_id") != expected_mc_id:
+        raise ValueError(
+            f"parity receipt machine_class_id {data.get('machine_class_id')!r} "
+            f"does not match current machine class {expected_mc_id!r}"
+        )
+    mc_dict = cast(Mapping[str, object], data.get("machine_class"))
+    if not isinstance(mc_dict, Mapping):
+        raise TypeError("parity receipt missing machine_class mapping")
+    rec_mc = MachineClass(
+        cpu_arch=str(mc_dict["cpu_arch"]),
+        cpu_model=str(mc_dict["cpu_model"]),
+        isa_flags=tuple(str(f) for f in cast(Sequence[object], mc_dict["isa_flags"])),
+        image_id=str(mc_dict["image_id"]),
+        torch_version=str(mc_dict["torch_version"]),
+        thread_count=int(cast(int, mc_dict["thread_count"])),
+    )
+    if machine_class_id(rec_mc) != expected_mc_id or data.get("image_id") != mc.image_id:
+        raise ValueError("parity receipt machine_class or image_id disagrees with machine_class_id")
+    validate_approved_image(rec_mc)
+
+    provenance_checks = (
+        (data.get("script_hashes") != script_source_hashes(), "script_hashes do not match live sources"),
+        (data.get("registry_sha256") != lgm.registry_sha256(), "registry_sha256 does not match live T1 registry"),
+        (data.get("paired_csv_sha256") != PINNED_PAIRED_CSV_SHA256, "paired_csv_sha256 does not match pinned fixture"),
+        (data.get("paired_npz_sha256") != PINNED_PAIRED_NPZ_SHA256, "paired_npz_sha256 does not match pinned fixture"),
+        (data.get("fit_config") != asdict(syn.DEFAULT_FIT_CONFIG), "fit_config does not match DEFAULT_FIT_CONFIG"),
+        (data.get("n_train") != syn.B or data.get("n_test") != syn.N_TEST, "dimensions do not match production (B, N_TEST)"),
+    )
+    for failed, msg in provenance_checks:
+        if failed:
+            raise ValueError(f"parity receipt {msg}")
+    return rec_mc
+
+
+def _parse_and_check_receipt_keys(data: Mapping[str, object]) -> tuple[ParityKeyCheck, ...]:
+    raw_keys = data.get("keys")
+    if not isinstance(raw_keys, list):
+        raise TypeError("parity receipt missing keys list")
+    keys = tuple(
+        ParityKeyCheck(
+            fold=str(k["fold"]),
+            seed=int(k["seed"]),
+            passed=k.get("passed") is True,
+            bit_exact=bool(k["bit_exact"]),
+            repeat_bit_exact=k.get("repeat_bit_exact") is True,
+            max_abs_err=float(k["max_abs_err"]),
+            max_rel_err=float(k["max_rel_err"]),
+        )
+        for k in raw_keys
+    )
+    actual_order = tuple((k.fold, k.seed) for k in keys)
+    if actual_order != PARITY_EXPECTED_KEYS:
+        raise ValueError(
+            f"parity receipt keys ({len(actual_order)}) do not match exact ordered 15 historical keys"
+        )
+    if not all(k.passed for k in keys):
+        raise ValueError("parity receipt contains a non-passing key")
+    if not all(k.repeat_bit_exact for k in keys):
+        raise ValueError("parity receipt contains a key without bit-exact same-box repeat")
+    return keys
 
 
 def verify_parity_receipt(
@@ -3033,57 +3671,40 @@ def verify_parity_receipt(
     *,
     machine_class: MachineClass | None = None,
 ) -> ParityReceipt:
-    """Validate that ``receipt_path`` is a passing parity receipt for the current machine class."""
+    """Validate that ``receipt_path`` is a production passing parity receipt for the current machine class."""
     path = Path(receipt_path)
     if not path.is_file():
         raise ValueError(f"parity receipt not found: {path}")
+    mc = machine_class or detect_machine_class()
+    validate_approved_image(mc)
+
     data = json.loads(path.read_text(encoding="utf-8"))
     if data.get("passed") is not True:
         raise ValueError(f"parity receipt is not passing: {path}")
+    if data.get("same_box_repeat_bit_exact") is not True:
+        raise ValueError("parity receipt missing passing A3 same-box bit-exact repeat")
     if data.get("rtol") != PARITY_RTOL or data.get("atol") != PARITY_ATOL:
         raise ValueError("parity receipt tolerance does not match frozen PARITY_RTOL/PARITY_ATOL")
 
-    mc = machine_class or detect_machine_class()
-    expected_mc_id = machine_class_id(mc)
-    if data.get("machine_class_id") != expected_mc_id:
-        raise ValueError(
-            f"parity receipt machine_class_id {data.get('machine_class_id')!r} "
-            f"does not match current machine class {expected_mc_id!r}"
-        )
-    if data.get("script_hashes") != script_source_hashes():
-        raise ValueError("parity receipt script_hashes do not match live diagnostic scripts")
-
-    mc_dict = data["machine_class"]
-    rec_mc = MachineClass(
-        cpu_arch=str(mc_dict["cpu_arch"]),
-        cpu_model=str(mc_dict["cpu_model"]),
-        isa_flags=tuple(str(f) for f in mc_dict["isa_flags"]),
-        image_id=str(mc_dict["image_id"]),
-        torch_version=str(mc_dict["torch_version"]),
-        thread_count=int(mc_dict["thread_count"]),
-    )
-    keys = tuple(
-        ParityKeyCheck(
-            fold=str(k["fold"]),
-            seed=int(k["seed"]),
-            passed=bool(k["passed"]),
-            bit_exact=bool(k["bit_exact"]),
-            max_abs_err=float(k["max_abs_err"]),
-            max_rel_err=float(k["max_rel_err"]),
-        )
-        for k in data["keys"]
-    )
+    rec_mc = _check_receipt_provenance(data, mc)
+    keys = _parse_and_check_receipt_keys(data)
     return ParityReceipt(
         passed=True,
         all_bit_exact=bool(data["all_bit_exact"]),
+        same_box_repeat_bit_exact=True,
         rtol=float(data["rtol"]),
         atol=float(data["atol"]),
-        base_commit=str(data["base_commit"]),
+        base_commit=str(data.get("base_commit", "")),
         image_id=str(data["image_id"]),
         machine_class=rec_mc,
         machine_class_id=str(data["machine_class_id"]),
         script_hashes=dict(data["script_hashes"]),
         registry_sha256=str(data["registry_sha256"]),
+        paired_csv_sha256=str(data["paired_csv_sha256"]),
+        paired_npz_sha256=str(data["paired_npz_sha256"]),
+        fit_config=dict(data["fit_config"]),
+        n_train=int(data["n_train"]),
+        n_test=int(data["n_test"]),
         keys=keys,
     )
 
@@ -3309,9 +3930,9 @@ def _eval_factor_contrast(
     needed_cells = {c for a, _, b, _ in pairs for c in (a, b)}
     if not needed_cells.issubset(spec_by_name):
         verdict = VERDICT_NOT_APPLICABLE
-    elif pub_status == "DEV_COMPLETE":
+    elif pub_status in {"DEV_COMPLETE", "FIXTURE_DEV_COMPLETE"}:
         verdict = VERDICT_UNEVALUATED_DEV
-    elif pub_status.startswith("INCOMPLETE "):
+    elif pub_status.startswith(("INCOMPLETE ", "FIXTURE_INCOMPLETE ")):
         verdict = VERDICT_UNEVALUATED_INCOMPLETE
     else:
         sub_verdicts: list[str] = []
@@ -3511,20 +4132,32 @@ def render_a1_summaries(
     return csv_buf.getvalue(), "".join(md_parts)
 
 
+_HEX2_RE = re.compile(r"^[0-9a-f]{2}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
 def _scan_work_machine_classes(work_root: Path) -> set[str]:
     ck_root = work_root / "checkpoints"
     if not ck_root.is_dir():
         return set()
     classes: set[str] = set()
-    for meta_path in ck_root.glob("*/*/meta.json"):
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise PublishError(f"corrupt meta.json at {meta_path}: {exc}") from exc
-        mc_val = meta.get("machine_class_id")
-        if not isinstance(mc_val, str) or len(mc_val) != 64:
-            raise PublishError(f"invalid machine_class_id in {meta_path}")
-        classes.add(mc_val)
+    for shard_dir in sorted(ck_root.iterdir()):
+        if shard_dir.name.startswith(".") or not shard_dir.is_dir() or not _HEX2_RE.match(shard_dir.name):
+            continue
+        for key_dir in sorted(shard_dir.iterdir()):
+            if key_dir.name.startswith(".") or not key_dir.is_dir() or not _HEX64_RE.match(key_dir.name):
+                continue
+            meta_path = key_dir / "meta.json"
+            if not meta_path.is_file():
+                raise PublishError(f"missing meta.json in committed checkpoint {key_dir}")
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise PublishError(f"corrupt meta.json at {meta_path}: {exc}") from exc
+            mc_val = meta.get("machine_class_id")
+            if not isinstance(mc_val, str) or len(mc_val) != 64:
+                raise PublishError(f"invalid machine_class_id in {meta_path}")
+            classes.add(mc_val)
     return classes
 
 
@@ -3536,42 +4169,68 @@ class _SeedBlockScan:
     corrupt: tuple[tuple[str, str], ...]
 
 
-def _scan_seed_blocks(
-    work_root: Path,
-    seeds: tuple[int, ...],
-    registry: tuple[lgm.CellSpec, ...],
-    mc_id: str,
-    dims: tuple[int, str, Mapping[str, str]],
-) -> _SeedBlockScan:
-    n_train, reg_sha, s_hashes = dims
+@dataclass(frozen=True)
+class _ScanContext:
+    work_root: Path
+    registry: tuple[lgm.CellSpec, ...]
+    mc_id: str
+    n_train: int
+    n_test: int
+    cfg: syn.FitConfig
+    reg_sha: str
+    s_hashes: Mapping[str, str]
+    fold_cache: dict[FoldCacheKey, lgs.GraphFold]
+
+
+def _scan_seed_blocks(ctx: _ScanContext, seeds: tuple[int, ...]) -> _SeedBlockScan:
     complete: list[int] = []
     results_by_seed: dict[int, list[tuple[WorkUnit, CellResult]]] = {}
     missing_by_seed: dict[int, list[str]] = {}
     corrupt: list[tuple[str, str]] = []
+    spec_by_name = {s.name: s for s in ctx.registry}
+    inner_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold] = {}
 
     for seed in seeds:
-        pub_units = [
-            u
-            for u in enumerate_t1_work_units((seed,), registry=registry, batch="all", n_train=n_train)
-            if u.kind != "inner"
-        ]
+        all_units = enumerate_t1_work_units(
+            (seed,),
+            registry=ctx.registry,
+            batch="all",
+            n_train=ctx.n_train,
+            n_test=ctx.n_test,
+            cfg=ctx.cfg,
+        )
         seed_res: list[tuple[WorkUnit, CellResult]] = []
         seed_missing: list[str] = []
         seed_corrupt = False
-        for unit in pub_units:
-            digest = key_digest(unit, mc_id)
-            cdir = checkpoint_dir(work_root, digest)
+        for unit in all_units:
+            digest = key_digest(unit, ctx.mc_id)
+            cdir = checkpoint_dir(ctx.work_root, digest)
             if not cdir.is_dir():
-                seed_missing.append(f"{unit.generator}/{unit.regime}/seed{seed}/{unit.cell}/{unit.cut}")
+                label = (
+                    f"{unit.generator}/{unit.regime}/seed{seed}/{unit.cell}/inner{unit.inner_split}"
+                    if unit.kind == "inner"
+                    else f"{unit.generator}/{unit.regime}/seed{seed}/{unit.cell}/{unit.cut}"
+                )
+                seed_missing.append(label)
                 continue
-            state, reason = _read_and_check_dir(
-                cdir, _ExpectedCheckpoint(digest, mc_id, reg_sha, s_hashes)
+            fold_sha = _unit_expected_fold_sha(unit, spec_by_name, ctx.fold_cache, inner_cache)
+            expected = _ExpectedCheckpoint(
+                digest,
+                ctx.mc_id,
+                ctx.reg_sha,
+                ctx.s_hashes,
+                fold_sha,
+                asdict(ctx.cfg),
+                ctx.n_train,
+                ctx.n_test,
             )
+            state, reason = _read_and_check_dir(cdir, expected)
             if state != "valid":
                 corrupt.append((digest, reason or state))
                 seed_corrupt = True
                 continue
-            seed_res.append((unit, load_checkpoint_result(cdir)))
+            if unit.kind != "inner":
+                seed_res.append((unit, load_checkpoint_result(cdir)))
         if seed_missing:
             missing_by_seed[seed] = seed_missing
         elif not seed_corrupt:
@@ -3581,26 +4240,47 @@ def _scan_seed_blocks(
     return _SeedBlockScan(tuple(complete), results_by_seed, missing_by_seed, tuple(corrupt))
 
 
+def _is_full_t1_registry(registry: Sequence[lgm.CellSpec]) -> bool:
+    return (
+        tuple(s.name for s in registry) == tuple(s.name for s in lgm.REGISTRY)
+        and lgm.registry_sha256(registry) == lgm.registry_sha256(lgm.REGISTRY)
+    )
+
+
 def _resolve_publication_status(
-    scan: _SeedBlockScan, expected_seeds: tuple[int, ...], *, allow_incomplete: bool
+    scan: _SeedBlockScan,
+    expected_seeds: tuple[int, ...],
+    *,
+    is_full_t1: bool,
+    allow_incomplete: bool,
 ) -> tuple[str, tuple[int, ...], bool]:
+    if expected_seeds not in (lgs.CONFIRM_SEEDS, lgs.DEV_SEEDS):
+        raise PublishError(
+            f"expected_seeds {expected_seeds} must be canonical CONFIRM_SEEDS or DEV_SEEDS"
+        )
     if scan.corrupt:
         listed = ", ".join(f"{k} ({r})" for k, r in scan.corrupt[:5])
         raise PublishError(f"corrupt checkpoint record(s) refused: {listed}")
     k = len(scan.complete_seeds)
     total = len(expected_seeds)
     if k == total:
-        status = "DEV_COMPLETE" if expected_seeds == lgs.DEV_SEEDS else "COMPLETE"
+        if expected_seeds == lgs.DEV_SEEDS:
+            status = "DEV_COMPLETE" if is_full_t1 else "FIXTURE_DEV_COMPLETE"
+        else:
+            status = "COMPLETE" if is_full_t1 else "FIXTURE_COMPLETE"
         return status, scan.complete_seeds, False
     if not allow_incomplete:
         missing_flat = [m for ms in scan.missing_by_seed.values() for m in ms]
         sample = ", ".join(missing_flat[:5])
         raise PublishError(f"missing {len(missing_flat)} required key(s): {sample}")
+    if expected_seeds != lgs.CONFIRM_SEEDS:
+        raise PublishError("incomplete publication is only allowed for CONFIRM_SEEDS")
     if k == 0:
         raise PublishError("not_started / insufficient: 0 complete seed blocks")
     if k < 2:
         raise PublishError(f"insufficient complete seed blocks: {k}/{total} (need >= 2)")
-    return f"INCOMPLETE {k}/{total}", scan.complete_seeds, True
+    prefix = "INCOMPLETE" if is_full_t1 else "FIXTURE_INCOMPLETE"
+    return f"{prefix} {k}/{total}", scan.complete_seeds, True
 
 
 def _result_to_csv_row(res: CellResult) -> dict[str, str]:
@@ -3645,6 +4325,11 @@ def _verify_staged_row_arrays(
     arr_names: set[str],
     fold_meta: Mapping[str, str],
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    if (
+        row["fold_sha256"] != fold_meta["fold_sha256"]
+        or row["y_test_sha256"] != fold_meta["y_test_sha256"]
+    ):
+        raise PublishError(f"fold_sha256 or y_test_sha256 mismatch against folds.csv for {key}")
     want = _PUBLISHED_OK_ARRAYS if row["status"] == _STATUS_OK else _PUBLISHED_FAILED_ARRAYS
     for name in want:
         if _array_bundle_key(key, name) not in arr_names:
@@ -3661,6 +4346,43 @@ def _verify_staged_row_arrays(
         npz[_array_bundle_key(key, "pred_ols_start")],
         npz[_array_bundle_key(key, "pred_oracle")],
     )
+
+
+def _candidate_tier_empty(fold_meta: Mapping[str, str]) -> bool:
+    if fold_meta["generator"] != "screened":
+        return False
+    fb_count = int(fold_meta["edge_is_fallback_count"])
+    core_count = fb_count if fb_count > 0 else int(fold_meta["n_edges_q05"])
+    return int(fold_meta["n_edges_total"]) - core_count == 0
+
+
+def _verify_staged_identity_pairs(
+    ok_keys: AbstractSet[RowKey],
+    npz: Mapping[str, np.ndarray],
+    expected_folds: Mapping[tuple[str, str, int], Mapping[str, str]],
+) -> None:
+    for (gen, reg, seed), fmeta in expected_folds.items():
+        pairs: list[tuple[RowKey, RowKey]] = []
+        if gen == "twohop":
+            pairs.append((
+                ("graph", gen, reg, seed, "G20", "full"),
+                ("architecture", gen, reg, seed, "A00", "full"),
+            ))
+        elif _candidate_tier_empty(fmeta):
+            pairs.extend((
+                (("graph", gen, reg, seed, "G10", "full"), ("graph", gen, reg, seed, "G00", "full")),
+                (("graph", gen, reg, seed, "G11", "full"), ("graph", gen, reg, seed, "G01", "full")),
+            ))
+        for k_a, k_b in pairs:
+            if k_a not in ok_keys or k_b not in ok_keys:
+                continue
+            for arr_name in ("pred_raw", "pred_calibrated"):
+                a = npz[_array_bundle_key(k_a, arr_name)]
+                b = npz[_array_bundle_key(k_b, arr_name)]
+                if a.dtype != b.dtype or not _bytes_equal_canonical(a, b):
+                    raise PublishError(
+                        f"identity pair {k_a[4]} vs {k_b[4]} diverged on {(gen, reg, seed)} ({arr_name})"
+                    )
 
 
 def _verify_staged_ok_metrics(
@@ -3698,6 +4420,7 @@ def _reload_and_verify_staged(
         arr_names = set(npz.files)
         ref_ols: dict[tuple[str, str, int], np.ndarray] = {}
         ref_oracle: dict[tuple[str, str, int], np.ndarray] = {}
+        ok_keys: set[RowKey] = set()
         for row in reloaded_rows:
             key: RowKey = (
                 row["registry"],
@@ -3721,6 +4444,8 @@ def _reload_and_verify_staged(
                 ref_oracle[fid] = ora_arr.copy()
             if row["status"] == _STATUS_OK:
                 _verify_staged_ok_metrics(row, key, (y_arr, ols_arr, ora_arr), npz)
+                ok_keys.add(key)
+        _verify_staged_identity_pairs(ok_keys, npz, expected_folds)
     return reloaded_rows
 
 
@@ -3735,9 +4460,10 @@ class PublishKwargs(TypedDict, total=False):
     seeds: Sequence[int]
     registry: Sequence[lgm.CellSpec]
     machine_class: MachineClass | None
-    fold_cache: Mapping[tuple[int, str, str], lgs.GraphFold] | None
+    fold_cache: Mapping[FoldCacheKey, lgs.GraphFold] | None
     n_train: int
     n_test: int
+    cfg: syn.FitConfig
     allow_incomplete: bool
 
 
@@ -3748,6 +4474,7 @@ _PUBLISH_KWARGS = frozenset({
     "fold_cache",
     "n_train",
     "n_test",
+    "cfg",
     "allow_incomplete",
 })
 
@@ -3843,23 +4570,58 @@ def _build_manifest_dict(mi: _ManifestInputs) -> dict[str, object]:
 
 
 def _collect_fold_rows(
+    work_root: Path,
     pub_seeds: Sequence[int],
-    fold_cache: Mapping[tuple[int, str, str], lgs.GraphFold],
-    n_train: int,
-    n_test: int,
+    fold_cache: Mapping[FoldCacheKey, lgs.GraphFold],
+    dims: tuple[int, int],
 ) -> tuple[list[dict[str, str]], dict[tuple[str, str, int], dict[str, str]]]:
+    n_train, n_test = dims
     fold_rows: list[dict[str, str]] = []
     fold_by_id: dict[tuple[str, str, int], dict[str, str]] = {}
     for seed in pub_seeds:
         for gen in _GENERATORS_ORDER:
             for reg in _REGIMES:
-                fold = fold_cache.get((seed, gen, reg))
+                fold = fold_cache.get((seed, gen, reg, n_train, n_test))
                 if fold is None:
                     fold = make_fold_for(gen, reg, seed, n_train=n_train, n_test=n_test)
-                f_row = fold_metadata_row(fold, seed)
+                computed = fold_metadata_row(fold, seed)
+                rec_path = _fold_record_path(work_root, gen, reg, seed, dims)
+                if rec_path.is_file():
+                    try:
+                        recorded = cast(dict[str, str], json.loads(rec_path.read_text(encoding="utf-8")))
+                    except (OSError, ValueError) as exc:
+                        raise PublishError(f"corrupt pre-fit fold record {rec_path}: {exc}") from exc
+                    if recorded != computed:
+                        raise PublishError(
+                            f"pre-fit fold record {rec_path} disagrees with regenerated fold metadata"
+                        )
+                    f_row = recorded
+                else:
+                    f_row = computed
                 fold_rows.append(f_row)
                 fold_by_id[(gen, reg, seed)] = f_row
     return fold_rows, fold_by_id
+
+
+def _finalize_staged_bundle(
+    stage_dir: Path,
+    mi: _ManifestInputs,
+    *,
+    is_incomplete: bool,
+    is_full_t1: bool,
+) -> dict[str, object]:
+    manifest = _build_manifest_dict(mi)
+    (stage_dir / "manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    if is_incomplete:
+        marker_name = "INCOMPLETE"
+    elif is_full_t1:
+        marker_name = "COMPLETE"
+    else:
+        marker_name = "FIXTURE_COMPLETE"
+    (stage_dir / marker_name).write_text(f"{mi.pub_status}\n", encoding="utf-8")
+    return manifest
 
 
 def publish(
@@ -3881,8 +4643,9 @@ def publish(
     registry = tuple(kwargs.get("registry", lgm.REGISTRY))
     mc = kwargs.get("machine_class") or detect_machine_class()
     mc_id = machine_class_id(mc)
-    n_train = kwargs.get("n_train", syn.B)
-    n_test = kwargs.get("n_test", syn.N_TEST)
+    n_train, n_test = kwargs.get("n_train", syn.B), kwargs.get("n_test", syn.N_TEST)
+    cfg = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG)
+    fold_cache: dict[FoldCacheKey, lgs.GraphFold] = dict(kwargs.get("fold_cache") or {})
 
     seen_classes = _scan_work_machine_classes(work_path)
     if len(seen_classes) > 1 or (seen_classes and seen_classes != {mc_id}):
@@ -3892,12 +4655,15 @@ def publish(
 
     reg_sha = lgm.registry_sha256(registry)
     app = build_applicability(registry)
-    app_sha = applicability_sha256(app)
-    s_hashes = script_source_hashes()
+    app_sha, s_hashes = applicability_sha256(app), script_source_hashes()
+    is_full_t1 = _is_full_t1_registry(registry)
 
-    scan = _scan_seed_blocks(work_path, expected_seeds, registry, mc_id, (n_train, reg_sha, s_hashes))
+    scan = _scan_seed_blocks(
+        _ScanContext(work_path, registry, mc_id, n_train, n_test, cfg, reg_sha, s_hashes, fold_cache),
+        expected_seeds,
+    )
     pub_status, pub_seeds, is_incomplete = _resolve_publication_status(
-        scan, expected_seeds, allow_incomplete=kwargs.get("allow_incomplete", False)
+        scan, expected_seeds, is_full_t1=is_full_t1, allow_incomplete=kwargs.get("allow_incomplete", False)
     )
 
     reg_order = {spec.name: idx for idx, spec in enumerate(registry)}
@@ -3914,9 +4680,7 @@ def publish(
             r.cut,
         ),
     )
-    fold_rows, fold_by_id = _collect_fold_rows(
-        pub_seeds, dict(kwargs.get("fold_cache") or {}), n_train, n_test
-    )
+    fold_rows, fold_by_id = _collect_fold_rows(work_path, pub_seeds, fold_cache, (n_train, n_test))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = out_path.parent / f".tmp-publish-{out_path.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -3924,8 +4688,11 @@ def publish(
     try:
         _write_staged_tables(stage_dir, pub_results, fold_rows)
         reloaded_rows = _reload_and_verify_staged(stage_dir, fold_by_id)
-        gate_rows = [r for r in reloaded_rows if r["registry"] != "control"]
-        verdicts = evaluate_gates(gate_rows, registry=registry, incomplete=is_incomplete)
+        verdicts = evaluate_gates(
+            [r for r in reloaded_rows if r["registry"] != "control"],
+            registry=registry,
+            incomplete=is_incomplete,
+        )
         sum_csv, sum_md = render_a1_summaries(
             reloaded_rows,
             registry=registry,
@@ -3935,12 +4702,12 @@ def publish(
         )
         (stage_dir / "summary.csv").write_text(sum_csv, encoding="utf-8")
         (stage_dir / "summary.md").write_text(sum_md, encoding="utf-8")
-
         file_hashes = {
             fname: hashlib.sha256((stage_dir / fname).read_bytes()).hexdigest()
             for fname in ("rows.csv", "folds.csv", "arrays.npz", "summary.csv", "summary.md")
         }
-        manifest = _build_manifest_dict(
+        manifest = _finalize_staged_bundle(
+            stage_dir,
             _ManifestInputs(
                 pub_status,
                 expected_seeds,
@@ -3955,14 +4722,10 @@ def publish(
                 fold_rows,
                 file_hashes,
                 verdicts,
-            )
+            ),
+            is_incomplete=is_incomplete,
+            is_full_t1=is_full_t1,
         )
-        (stage_dir / "manifest.json").write_text(
-            json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
-        )
-        marker_name = "INCOMPLETE" if is_incomplete else "COMPLETE"
-        marker_text = f"{pub_status}\n" if is_incomplete else "COMPLETE\n"
-        (stage_dir / marker_name).write_text(marker_text, encoding="utf-8")
         stage_dir.rename(out_path)
     except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)

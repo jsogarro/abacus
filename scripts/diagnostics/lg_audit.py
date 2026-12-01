@@ -47,6 +47,39 @@ _EXPECTED_THRESHOLDS: dict[str, float | int] = {
 
 _GENERATORS_ORDER: tuple[str, ...] = ("known1hop", "twohop", "falseedge", "screened")
 _REGIMES: tuple[str, ...] = ("noise", "moderate", "strong")
+_CONFIRM_SEEDS: tuple[int, ...] = tuple(range(11, 21))
+_DEV_SEEDS: tuple[int, ...] = (5, 6)
+_FULL_T1_CELL_NAMES: tuple[str, ...] = (
+    "A00",
+    "A0M",
+    "A0R",
+    "A0W",
+    "A0S",
+    "A0H",
+    "A10",
+    "A01",
+    "A11",
+    "A11v",
+    "A11g",
+    "A1M",
+    "R1",
+    "G00",
+    "Gq10",
+    "G20",
+    "G10",
+    "G1X",
+    "G01",
+    "G11",
+    "P11",
+    "PL0",
+    "S-d32",
+    "S-h2",
+    "S-b2",
+    "S-ea",
+    "S-direct",
+    "S-anchor",
+    "S-mlp",
+)
 _VALID_STATUSES = frozenset({"ok", "failed_nonfinite", "failed_error"})
 _OK_ARRAYS: tuple[str, ...] = ("y_test", "pred_ols_start", "pred_oracle", "pred_raw", "pred_calibrated")
 _FAILED_ARRAYS: tuple[str, ...] = ("y_test", "pred_ols_start", "pred_oracle")
@@ -190,19 +223,82 @@ def _control_for_spec(spec: Mapping[str, object], generator: str) -> str | None:
     return mapping[generator]
 
 
+def _parse_incomplete_count(pub_status: str, prefix: str) -> int:
+    rest = pub_status.removeprefix(f"{prefix} ")
+    parts = rest.split("/")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        raise AuditError(f"malformed incomplete publication_status {pub_status!r}")
+    k, total = int(parts[0]), int(parts[1])
+    if total != len(_CONFIRM_SEEDS) or not (2 <= k < total):
+        raise AuditError(f"invalid incomplete seed count in {pub_status!r}")
+    return k
+
+
+def _require_exclusive_marker(bundle_dir: Path, required: str) -> None:
+    all_markers = ("COMPLETE", "FIXTURE_COMPLETE", "INCOMPLETE")
+    if not (bundle_dir / required).is_file():
+        raise AuditError(f"missing {required} marker in {bundle_dir}")
+    for other in all_markers:
+        if other != required and (bundle_dir / other).exists():
+            raise AuditError(f"conflicting marker {other} alongside {required} in {bundle_dir}")
+
+
+_COMPLETE_STATUS_RULES: Mapping[str, tuple[bool, tuple[int, ...], str]] = {
+    "COMPLETE": (True, _CONFIRM_SEEDS, "COMPLETE"),
+    "DEV_COMPLETE": (True, _DEV_SEEDS, "COMPLETE"),
+    "FIXTURE_COMPLETE": (False, _CONFIRM_SEEDS, "FIXTURE_COMPLETE"),
+    "FIXTURE_DEV_COMPLETE": (False, _DEV_SEEDS, "FIXTURE_COMPLETE"),
+}
+
+
+def _check_incomplete_marker(
+    bundle_dir: Path,
+    pub_status: str,
+    pub_seeds: tuple[int, ...],
+    *,
+    is_full_t1: bool,
+    allow_incomplete: bool,
+) -> None:
+    is_fixture = pub_status.startswith("FIXTURE_INCOMPLETE ")
+    if is_fixture and is_full_t1:
+        raise AuditError("FIXTURE_INCOMPLETE is only for reduced-registry fixtures")
+    if not is_fixture and not is_full_t1:
+        raise AuditError("official INCOMPLETE status requires the full 29-cell T1 registry")
+    k = _parse_incomplete_count(pub_status, "FIXTURE_INCOMPLETE" if is_fixture else "INCOMPLETE")
+    if len(pub_seeds) != k or not set(pub_seeds).issubset(set(_CONFIRM_SEEDS)):
+        raise AuditError(
+            f"{pub_status!r} published_seeds {pub_seeds} must be a {k}-seed subset of CONFIRM_SEEDS"
+        )
+    _require_exclusive_marker(bundle_dir, "INCOMPLETE")
+    if not allow_incomplete:
+        raise AuditError(f"refusing incomplete bundle ({pub_status}) without allow_incomplete=True")
+
+
 def _check_manifest_markers(
     bundle_dir: Path, manifest: Mapping[str, object], *, allow_incomplete: bool
 ) -> None:
     pub_status = str(manifest.get("publication_status", ""))
-    if pub_status.startswith("INCOMPLETE "):
-        if not (bundle_dir / "INCOMPLETE").is_file() or (bundle_dir / "COMPLETE").exists():
-            raise AuditError(f"incomplete bundle markers invalid for {pub_status!r}")
-        if not allow_incomplete:
-            raise AuditError(
-                f"refusing incomplete bundle ({pub_status}) without allow_incomplete=True"
-            )
-    elif not (bundle_dir / "COMPLETE").is_file():
-        raise AuditError(f"missing COMPLETE marker in {bundle_dir}")
+    registry = cast(Sequence[Mapping[str, object]], manifest.get("registry", ()))
+    is_full_t1 = tuple(str(s["name"]) for s in registry) == _FULL_T1_CELL_NAMES
+    raw_seeds = cast(Sequence[int], manifest.get("published_seeds", ()))
+    pub_seeds = tuple(sorted(int(s) for s in raw_seeds))
+    if len(pub_seeds) != len(set(pub_seeds)):
+        raise AuditError("duplicate seed in manifest published_seeds")
+
+    if pub_status in _COMPLETE_STATUS_RULES:
+        want_full, want_seeds, marker = _COMPLETE_STATUS_RULES[pub_status]
+        if is_full_t1 != want_full:
+            raise AuditError(f"publication_status {pub_status!r} disagrees with registry completeness")
+        if pub_seeds != want_seeds:
+            raise AuditError(f"{pub_status} bundle must hold seeds {want_seeds}, got {pub_seeds}")
+        _require_exclusive_marker(bundle_dir, marker)
+        return
+    if pub_status.startswith(("INCOMPLETE ", "FIXTURE_INCOMPLETE ")):
+        _check_incomplete_marker(
+            bundle_dir, pub_status, pub_seeds, is_full_t1=is_full_t1, allow_incomplete=allow_incomplete
+        )
+        return
+    raise AuditError(f"unrecognized publication_status {pub_status!r}")
 
 
 def _check_manifest_digests_and_files(bundle_dir: Path, manifest: Mapping[str, object]) -> None:
@@ -295,20 +391,65 @@ class _RecomputedRow:
     share: float | None
 
 
-def _check_diag_finiteness(row: Mapping[str, str], key: RowKey) -> None:
+_NEURAL_DIAG_COLS = frozenset({
+    "diag_rgat_skip_ratio",
+    "diag_edge_effect_ratio",
+    "diag_null_attn_mass",
+    "diag_cal_alpha",
+    "diag_cal_slope",
+    "diag_cal_intercept",
+})
+_GATED_DIAG_COLS = frozenset({
+    "diag_c_raw",
+    "diag_c",
+    "diag_cal_alpha",
+    "diag_cal_slope",
+    "diag_cal_intercept",
+})
+
+
+_CAL_DIAG_COLS = frozenset({"diag_cal_alpha", "diag_cal_intercept"})
+
+
+def _required_diag_cols(
+    key: RowKey, spec_by_name: Mapping[str, Mapping[str, object]]
+) -> frozenset[str]:
+    reg_name, _gen, regime, _seed, cell, _cut = key
+    if reg_name == "control":
+        control_map = {
+            "head_only": _NEURAL_DIAG_COLS,
+            "MC1": _CAL_DIAG_COLS,
+            "PC3": frozenset() if regime == "noise" else _CAL_DIAG_COLS,
+        }
+        return control_map.get(cell, frozenset())
+    spec = spec_by_name[cell]
+    if spec.get("base_cell") is None and spec.get("encoder") != "none":
+        return _NEURAL_DIAG_COLS | {"diag_gamma"} if spec.get("readout") == "gated_linear" else _NEURAL_DIAG_COLS
+    return _GATED_DIAG_COLS
+
+
+def _check_diag_finiteness(
+    row: Mapping[str, str],
+    key: RowKey,
+    spec_by_name: Mapping[str, Mapping[str, object]],
+) -> None:
     if row["status"] != "ok":
         return
+    required = _required_diag_cols(key, spec_by_name)
     for col in _DIAG_COLS:
         if col not in row:
             raise AuditError(f"missing diagnostic column {col} in rows.csv")
         raw = row[col]
-        if raw != "":
-            try:
-                fval = float(raw)
-            except ValueError as exc:
-                raise AuditError(f"non-numeric {col}={raw!r} on {key}") from exc
-            if not math.isfinite(fval):
-                raise AuditError(f"non-finite {col}={raw!r} on {key}")
+        if raw == "":
+            if col in required:
+                raise AuditError(f"missing required diagnostic {col} on {key}")
+            continue
+        try:
+            fval = float(raw)
+        except ValueError as exc:
+            raise AuditError(f"non-numeric {col}={raw!r} on {key}") from exc
+        if not math.isfinite(fval):
+            raise AuditError(f"non-finite {col}={raw!r} on {key}")
 
 
 def _verify_row_array_presence(status: str, key: RowKey, arr_names: set[str]) -> None:
@@ -359,11 +500,17 @@ def _verify_ok_row_metrics(
     return _RecomputedRow(key, "ok", ratio, share)
 
 
+@dataclass(frozen=True)
+class _RowCheckContext:
+    npz: Mapping[str, np.ndarray]
+    arr_names: set[str]
+    spec_by_name: Mapping[str, Mapping[str, object]]
+
+
 def _verify_one_row_arrays(
     row: Mapping[str, str],
     key: RowKey,
-    npz: Mapping[str, np.ndarray],
-    arr_names: set[str],
+    ctx: _RowCheckContext,
     fold_meta: Mapping[str, str],
 ) -> tuple[_RecomputedRow, np.ndarray, np.ndarray]:
     status = row["status"]
@@ -375,10 +522,10 @@ def _verify_one_row_arrays(
     ):
         raise AuditError(f"fold/y_test digest mismatch between rows.csv and folds.csv for {key}")
 
-    _verify_row_array_presence(status, key, arr_names)
-    y_arr = np.ascontiguousarray(npz[_array_key(key, "y_test")], dtype=np.float64)
-    ols_arr = npz[_array_key(key, "pred_ols_start")]
-    ora_arr = npz[_array_key(key, "pred_oracle")]
+    _verify_row_array_presence(status, key, ctx.arr_names)
+    y_arr = np.ascontiguousarray(ctx.npz[_array_key(key, "y_test")], dtype=np.float64)
+    ols_arr = ctx.npz[_array_key(key, "pred_ols_start")]
+    ora_arr = ctx.npz[_array_key(key, "pred_oracle")]
     if hashlib.sha256(y_arr.tobytes()).hexdigest() != fold_meta["y_test_sha256"]:
         raise AuditError(f"saved y_test digest disagrees with pre-fit digest for {key}")
 
@@ -398,11 +545,53 @@ def _verify_one_row_arrays(
                 raise AuditError(f"failed row must leave {col} empty: {key}")
         return _RecomputedRow(key, status, None, None), ols_arr, ora_arr
 
-    _check_diag_finiteness(row, key)
-    raw_arr = npz[_array_key(key, "pred_raw")]
-    cal_arr = npz[_array_key(key, "pred_calibrated")]
+    _check_diag_finiteness(row, key, ctx.spec_by_name)
+    raw_arr = ctx.npz[_array_key(key, "pred_raw")]
+    cal_arr = ctx.npz[_array_key(key, "pred_calibrated")]
     rec = _verify_ok_row_metrics(row, key, (y_arr, ols_arr, ora_arr, raw_arr, cal_arr))
     return rec, ols_arr, ora_arr
+
+
+def _candidate_tier_empty(fold_meta: Mapping[str, str]) -> bool:
+    if fold_meta["generator"] != "screened":
+        return False
+    fb_count = int(fold_meta["edge_is_fallback_count"])
+    core_count = fb_count if fb_count > 0 else int(fold_meta["n_edges_q05"])
+    return int(fold_meta["n_edges_total"]) - core_count == 0
+
+
+def _bytes_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    ac = np.ascontiguousarray(a)
+    bc = np.ascontiguousarray(b)
+    return ac.dtype == bc.dtype and ac.shape == bc.shape and ac.tobytes() == bc.tobytes()
+
+
+def _verify_identity_pairs(
+    recomputed: Mapping[RowKey, _RecomputedRow],
+    npz: Mapping[str, np.ndarray],
+    folds_by_id: Mapping[tuple[str, str, int], Mapping[str, str]],
+) -> None:
+    for (gen, reg, seed), fmeta in folds_by_id.items():
+        pairs: list[tuple[RowKey, RowKey]] = []
+        if gen == "twohop":
+            pairs.append((
+                ("graph", gen, reg, seed, "G20", "full"),
+                ("architecture", gen, reg, seed, "A00", "full"),
+            ))
+        elif _candidate_tier_empty(fmeta):
+            pairs.extend((
+                (("graph", gen, reg, seed, "G10", "full"), ("graph", gen, reg, seed, "G00", "full")),
+                (("graph", gen, reg, seed, "G11", "full"), ("graph", gen, reg, seed, "G01", "full")),
+            ))
+        for k_a, k_b in pairs:
+            ra, rb = recomputed.get(k_a), recomputed.get(k_b)
+            if ra is None or rb is None or ra.status != "ok" or rb.status != "ok":
+                continue
+            for arr_name in ("pred_raw", "pred_calibrated"):
+                if not _bytes_equal(npz[_array_key(k_a, arr_name)], npz[_array_key(k_b, arr_name)]):
+                    raise AuditError(
+                        f"identity pair {k_a[4]} vs {k_b[4]} diverged on {(gen, reg, seed)} ({arr_name})"
+                    )
 
 
 def _expected_keys(
@@ -460,12 +649,14 @@ def _verify_rows_and_arrays(
     with (bundle_dir / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
         raw_rows = list(csv.DictReader(fh))
 
+    registry = cast(Sequence[Mapping[str, object]], manifest["registry"])
+    spec_by_name = {str(s["name"]): s for s in registry}
     required = _expected_keys(manifest, folds_by_id)
     recomputed: dict[RowKey, _RecomputedRow] = {}
     fold_refs: dict[tuple[str, str, int], tuple[np.ndarray, np.ndarray]] = {}
 
     with np.load(bundle_dir / "arrays.npz", allow_pickle=False) as npz:
-        arr_names = set(npz.files)
+        ctx = _RowCheckContext(npz, set(npz.files), spec_by_name)
         for row in raw_rows:
             key: RowKey = (
                 row["registry"],
@@ -480,9 +671,10 @@ def _verify_rows_and_arrays(
             fid = (row["generator"], row["regime"], int(row["seed"]))
             if fid not in folds_by_id:
                 raise AuditError(f"row references unknown fold {fid}: {key}")
-            rec, ols_arr, ora_arr = _verify_one_row_arrays(row, key, npz, arr_names, folds_by_id[fid])
+            rec, ols_arr, ora_arr = _verify_one_row_arrays(row, key, ctx, folds_by_id[fid])
             _record_or_check_fold_refs(fid, ols_arr, ora_arr, fold_refs)
             recomputed[key] = rec
+        _verify_identity_pairs(recomputed, npz, folds_by_id)
 
     present = set(recomputed)
     missing = required - present
@@ -575,8 +767,10 @@ def _recompute_one_cell_verdicts(
             {"cell": name, "registry": reg_name, "status": status, "track": "exploratory", "gates": exp_g, "passed": False, "criterion_changed_post_result": True, "confirmatory": False},
         )
 
-    if pub_status == "DEV_COMPLETE" or pub_status.startswith("INCOMPLETE "):
-        uv = _V_UNEVAL_DEV if pub_status == "DEV_COMPLETE" else _V_UNEVAL_INC
+    if pub_status in {"DEV_COMPLETE", "FIXTURE_DEV_COMPLETE"} or pub_status.startswith(
+        ("INCOMPLETE ", "FIXTURE_INCOMPLETE ")
+    ):
+        uv = _V_UNEVAL_DEV if pub_status in {"DEV_COMPLETE", "FIXTURE_DEV_COMPLETE"} else _V_UNEVAL_INC
         leg_g = {
             "N1": uv if noise_gens else _V_NA,
             "N2": uv if noise_gens else _V_NA,
@@ -690,9 +884,9 @@ def _eval_contrast_row(
     needed = {c for a, _, b, _ in pairs for c in (a, b)}
     if not needed.issubset(spec_by_name):
         verdict = _V_NA
-    elif pub_status == "DEV_COMPLETE":
+    elif pub_status in {"DEV_COMPLETE", "FIXTURE_DEV_COMPLETE"}:
         verdict = _V_UNEVAL_DEV
-    elif pub_status.startswith("INCOMPLETE "):
+    elif pub_status.startswith(("INCOMPLETE ", "FIXTURE_INCOMPLETE ")):
         verdict = _V_UNEVAL_INC
     else:
         subs: list[str] = []

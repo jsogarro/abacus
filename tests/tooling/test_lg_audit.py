@@ -71,6 +71,70 @@ def _publish_confirm_fixture(
     return out_dir
 
 
+def _edit_pred_keeping_bundle_consistent(bundle: Path, prefix: str, delta: float) -> None:
+    """Perturb one row's predictions and refresh rows.csv, summaries, verdicts and manifest hashes."""
+    reg_name, gen, regime, seed_tok, cell, cut = prefix.split("__")
+    seed = int(seed_tok.removeprefix("seed"))
+    with np.load(bundle / "arrays.npz", allow_pickle=False) as npz:
+        arrs = {k: npz[k].copy() for k in npz.files}
+    alt = arrs[f"{prefix}__pred_raw"] + delta
+    arrs[f"{prefix}__pred_raw"] = alt
+    arrs[f"{prefix}__pred_calibrated"] = alt.copy()
+    _save_npz(bundle / "arrays.npz", arrs)
+
+    y = arrs[f"{prefix}__y_test"]
+    ols = arrs[f"{prefix}__pred_ols_start"]
+    ora = arrs[f"{prefix}__pred_oracle"]
+    m = lge._score_metrics(lge._ScoreInputs(regime, y, ols, ora, alt, alt))
+    with (bundle / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+        cols = list(rows[0].keys())
+    for r in rows:
+        if (r["registry"], r["generator"], r["regime"], int(r["seed"]), r["cell"], r["cut"]) == (
+            reg_name, gen, regime, seed, cell, cut
+        ):
+            r["mse_raw"] = lge._fmt_float(m.mse_raw)
+            r["mse_calibrated"] = lge._fmt_float(m.mse_calibrated)
+            r["ratio"] = lge._fmt_float(m.ratio)
+            r["ratio_calibrated"] = lge._fmt_float(m.ratio_calibrated)
+            r["share"] = lge._fmt_float(m.share)
+            r["share_calibrated"] = lge._fmt_float(m.share_calibrated)
+    with (bundle / "rows.csv").open("w", encoding="utf-8", newline="") as fh:
+        w = csv.DictWriter(fh, fieldnames=cols, lineterminator="\n")
+        w.writeheader()
+        w.writerows(rows)
+
+    mpath = bundle / "manifest.json"
+    manifest = json.loads(mpath.read_text(encoding="utf-8"))
+    sub_reg = tuple(lgm.cell_spec(str(s["name"])) for s in manifest["registry"])
+    verdicts = lge.evaluate_gates([r for r in rows if r["registry"] != "control"], registry=sub_reg)
+    sum_csv, sum_md = lge.render_a1_summaries(
+        rows,
+        registry=sub_reg,
+        verdicts=verdicts,
+        publication_status=str(manifest["publication_status"]),
+        seeds=tuple(int(s) for s in manifest["published_seeds"]),
+    )
+    (bundle / "summary.csv").write_text(sum_csv, encoding="utf-8")
+    (bundle / "summary.md").write_text(sum_md, encoding="utf-8")
+    manifest["verdicts"] = {
+        k: {
+            "cell": v.cell,
+            "registry": v.registry,
+            "status": v.status,
+            "track": v.track,
+            "gates": dict(v.gates),
+            "passed": v.passed,
+            "criterion_changed_post_result": v.criterion_changed_post_result,
+            "confirmatory": v.confirmatory,
+        }
+        for k, v in verdicts.items()
+    }
+    for fname in ("rows.csv", "folds.csv", "arrays.npz", "summary.csv", "summary.md"):
+        manifest["file_sha256"][fname] = hashlib.sha256((bundle / fname).read_bytes()).hexdigest()
+    mpath.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+
 class LgAuditTests(unittest.TestCase):
     def setUp(self) -> None:
         syn.configure_cpu()
@@ -107,13 +171,23 @@ class LgAuditTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = _publish_confirm_fixture(Path(tmp))
             report = lga.audit_bundle(bundle)
-            self.assertEqual(report.publication_status, "COMPLETE")
+            self.assertEqual(report.publication_status, "FIXTURE_COMPLETE")
             self.assertEqual(report.verdicts["R1:legacy"]["gates"]["Path"], "not_applicable")
             self.assertEqual(report.verdicts["R1:legacy"]["gates"]["Bypass"], "not_applicable")
             self.assertEqual(report.verdicts["Gq10:legacy"]["gates"]["Path"], "not_applicable")
             self.assertTrue(report.verdicts["A11:legacy"]["passed"])
             self.assertFalse(report.verdicts["R1:legacy"]["passed"])
             self.assertEqual(lga.main([str(bundle)]), 0)
+
+    def test_audit_passes_on_official_full_t1_registry_complete_bundle(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = _publish_confirm_fixture(
+                Path(tmp), cell_names=tuple(s.name for s in lgm.REGISTRY)
+            )
+            self.assertTrue((bundle / "COMPLETE").is_file())
+            report = lga.audit_bundle(bundle)
+            self.assertEqual(report.publication_status, "COMPLETE")
+            self.assertEqual(len(report.verdicts), 2 * len(lgm.REGISTRY))
 
     def test_audit_handles_terminal_failure_and_incomplete_bundle_rules(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -135,7 +209,7 @@ class LgAuditTests(unittest.TestCase):
             with self.assertRaises(lga.AuditError):
                 lga.audit_bundle(bundle_inc)
             rep_inc = lga.audit_bundle(bundle_inc, allow_incomplete=True)
-            self.assertEqual(rep_inc.publication_status, "INCOMPLETE 3/10")
+            self.assertEqual(rep_inc.publication_status, "FIXTURE_INCOMPLETE 3/10")
             self.assertEqual(rep_inc.verdicts["A11:legacy"]["gates"]["N1"], "unevaluated_incomplete")
 
     def test_audit_fails_on_permuted_y_test_alone_and_joint_permutation(self) -> None:
@@ -263,6 +337,67 @@ class LgAuditTests(unittest.TestCase):
             _refresh_file_sha(bundle, "arrays.npz")
             with self.assertRaises(lga.AuditError):
                 lga.audit_bundle(bundle)
+
+    def test_audit_enforces_official_complete_registry_and_seed_sets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. Reduced registry claiming official COMPLETE must be rejected by audit.
+            bundle = _publish_confirm_fixture(Path(tmp) / "sub", cell_names=("A00", "A11"))
+            mpath = bundle / "manifest.json"
+            manifest = json.loads(mpath.read_text(encoding="utf-8"))
+            manifest["publication_status"] = "COMPLETE"
+            mpath.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            (bundle / "COMPLETE").write_text("COMPLETE\n", encoding="utf-8")
+            if (bundle / "FIXTURE_COMPLETE").exists():
+                (bundle / "FIXTURE_COMPLETE").unlink()
+            with self.assertRaises(lga.AuditError):
+                lga.audit_bundle(bundle)
+
+    def test_audit_rejects_missing_required_diag_and_accepts_legitimately_empty_diag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            bundle = _publish_confirm_fixture(Path(tmp), cell_names=("A00", "A0M", "R1"))
+            lga.audit_bundle(bundle)
+
+            # Removing diag_c from a successful gated row (A0M) must fail audit.
+            with (bundle / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+                rows = list(csv.DictReader(fh))
+                cols = list(rows[0].keys())
+            target = next(r for r in rows if r["cell"] == "A0M" and r["status"] == "ok")
+            # Confirm A00 legitimately has empty diag_c and diag_gamma.
+            a00_row = next(r for r in rows if r["cell"] == "A00" and r["status"] == "ok")
+            self.assertEqual(a00_row["diag_gamma"], "")
+            target["diag_c"] = ""
+            with (bundle / "rows.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=cols, lineterminator="\n")
+                w.writeheader()
+                w.writerows(rows)
+            _refresh_file_sha(bundle, "rows.csv")
+            with self.assertRaises(lga.AuditError):
+                lga.audit_bundle(bundle)
+
+    def test_audit_rejects_divergent_identity_pairs_with_consistent_metrics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1. G20 vs A00 on twohop with internally consistent metrics/summaries.
+            bundle = _publish_confirm_fixture(
+                Path(tmp) / "g20", cell_names=("A00", "G00", "G20", "G10", "G01", "G11")
+            )
+            _edit_pred_keeping_bundle_consistent(
+                bundle, "graph__twohop__strong__seed11__G20__full", delta=0.05
+            )
+            with self.assertRaisesRegex(lga.AuditError, "identity"):
+                lga.audit_bundle(bundle)
+
+            # 2. G11 vs G01 on an empty-candidate screened fold with consistent metrics/summaries.
+            bundle2 = _publish_confirm_fixture(
+                Path(tmp) / "g11", cell_names=("G00", "G10", "G01", "G11")
+            )
+            with (bundle2 / "folds.csv").open("r", encoding="utf-8", newline="") as fh:
+                empty_fold = next(
+                    fr for fr in csv.DictReader(fh) if lge._candidate_tier_empty(fr)
+                )
+            p2 = f"graph__screened__{empty_fold['regime']}__seed{empty_fold['seed']}__G11__full"
+            _edit_pred_keeping_bundle_consistent(bundle2, p2, delta=0.05)
+            with self.assertRaisesRegex(lga.AuditError, "identity"):
+                lga.audit_bundle(bundle2)
 
 
 if __name__ == "__main__":
