@@ -92,6 +92,7 @@ __all__ = (
     "build_edge_attr",
     "build_edge_weights",
     "canon_factors",
+    "cell_fit_keys",
     "cell_param_groups",
     "cell_spec",
     "cell_spec_from_factors",
@@ -99,6 +100,7 @@ __all__ = (
     "edge_token",
     "extract_value_lags",
     "factor_cell_id",
+    "fit_unit_config",
     "make_cell_optimizer",
     "normalize_revin_channel_zero",
     "registry_sha256",
@@ -352,21 +354,36 @@ def build_edge_weights(edge_q: Tensor, edge_index: Tensor, nodes: int) -> tuple[
     return norm_w.to(torch.float32), ew_all_zero
 
 
-def _cyclic_shift_attention(attn: Tensor, group: Tensor) -> Tensor:
-    """Cyclically shift real-edge attention weights by +1 within each group of size >= 2."""
-    n_edges = int(group.shape[0])
-    if n_edges < 2:
-        return attn
+def _group_positions(group: Tensor) -> dict[int, list[int]]:
     by_group: dict[int, list[int]] = {}
     for pos, gid in enumerate(group.tolist()):
         by_group.setdefault(int(gid), []).append(pos)
-    perm = list(range(n_edges))
-    for positions in by_group.values():
-        if len(positions) >= 2:
-            shifted = positions[-1:] + positions[:-1]
-            for dst_pos, src_pos in zip(positions, shifted, strict=True):
-                perm[dst_pos] = src_pos
-    return attn[:, perm]
+    return by_group
+
+
+def _cyclic_shift_attention(
+    attn: Tensor, group: Tensor, live: Tensor | None = None
+) -> Tensor:
+    """Cyclically shift live real-edge attention weights by +1 within each group of size >= 2."""
+    n_edges = int(group.shape[0])
+    if n_edges < 2:
+        return attn
+    by_group = _group_positions(group)
+    if live is None or bool(live.all()):
+        perm = list(range(n_edges))
+        for positions in by_group.values():
+            if len(positions) >= 2:
+                for dst_pos, src_pos in zip(positions, positions[-1:] + positions[:-1], strict=True):
+                    perm[dst_pos] = src_pos
+        return attn[:, perm]
+    out = attn.clone()
+    for row_idx, row_live in enumerate(live.tolist()):
+        for positions in by_group.values():
+            active = [pos for pos in positions if row_live[pos]]
+            if len(active) >= 2:
+                for dst_pos, src_pos in zip(active, active[-1:] + active[:-1], strict=True):
+                    out[row_idx, dst_pos] = attn[row_idx, src_pos]
+    return out
 
 
 def _resolve_stack_head_plan(heads: int, head_mode: str | None) -> tuple[tuple[int, str], ...]:
@@ -655,7 +672,7 @@ class CrossRelationAttention(RelationalGraphAttention):
         if live is not None:
             score = score.masked_fill(~live, float("-inf"))
         attn = self._normalise(score, group, n_groups)
-        return _cyclic_shift_attention(attn, group) if permute_attention else attn
+        return _cyclic_shift_attention(attn, group, live) if permute_attention else attn
 
     def _apply_edge_weight(self, message: Tensor, edge_weight: Tensor | None) -> Tensor:
         if not self.use_edge_weights or edge_weight is None or message.shape[1] == 0:
@@ -689,8 +706,9 @@ class CrossRelationAttention(RelationalGraphAttention):
         group, n_groups = self._group_spec(target, edge_type, nodes)
 
         if self.heads == 1:
-            message = self._apply_edge_weight(projected[:, edge_type, source], edge_weight)
+            # Preserve T1 autograd accumulation order into projected (192b9ab8 parity).
             score = self._score_single_head(projected, source, target, edge_type)
+            message = self._apply_edge_weight(projected[:, edge_type, source], edge_weight)
             if edge_bias is not None:
                 score = score + edge_bias[None, :]
             attention = self._weights_from_scores(score, group, n_groups, live, permute_attention=permute_attention)
@@ -700,8 +718,9 @@ class CrossRelationAttention(RelationalGraphAttention):
 
         m = batch * time
         proj_h = projected.reshape(m, self.num_relations, nodes, self.heads, self.head_dim)
-        message_h = self._apply_edge_weight(proj_h[:, edge_type, source], edge_weight)
+        # Preserve T1 autograd accumulation order into projected (192b9ab8 parity).
         score_h = self._score_multi_head(proj_h, source, target, edge_type)
+        message_h = self._apply_edge_weight(proj_h[:, edge_type, source], edge_weight)
         if edge_bias is not None:
             score_h = score_h + edge_bias[None, :, None]
         if self.scoring == "sig":
@@ -715,7 +734,12 @@ class CrossRelationAttention(RelationalGraphAttention):
                 score_h.permute(0, 2, 1).reshape(m * self.heads, -1), group, n_groups
             )
             if permute_attention:
-                flat_attn = _cyclic_shift_attention(flat_attn, group)
+                live_h = (
+                    None
+                    if live is None
+                    else live.unsqueeze(1).expand(m, self.heads, -1).reshape(m * self.heads, -1)
+                )
+                flat_attn = _cyclic_shift_attention(flat_attn, group, live_h)
             attn_h = flat_attn.reshape(m, self.heads, -1).permute(0, 2, 1)
         weighted_h = self.dropout(attn_h).unsqueeze(-1) * message_h
         agg = weighted_h.mean(dim=2) if self.head_mode == "avg" else weighted_h.reshape(m, -1, self.proj_width)
@@ -982,6 +1006,7 @@ class DirectLagSTGNN(STGNN):
         linear_terms: Tensor | None = None,
         *,
         decoder_zero: bool = False,
+        permute_last_attention: bool = False,
     ) -> ModelOutput:
         if int(self.target_index.max()) >= x.shape[2]:
             raise ValueError("target_nodes refers to a node outside the panel")
@@ -995,7 +1020,13 @@ class DirectLagSTGNN(STGNN):
                 (h0.shape[0], h0.shape[2], rgat.hidden), dtype=h0.dtype, device=h0.device
             )
         else:
-            graph = rgat(h0, edge_index, edge_type, node_present_by_step(x[..., OBSERVED]))
+            graph = rgat(
+                h0,
+                edge_index,
+                edge_type,
+                node_present_by_step(x[..., OBSERVED]),
+                permute_last_attention=permute_last_attention,
+            )
             h2_origin = graph.h[:, origin]
         g = self.decoder(torch.cat([h0[:, origin], h2_origin], dim=-1))
         if decoder_zero:
@@ -1022,6 +1053,7 @@ class EdgeAttrSTGNN(STGNN):
         *,
         decoder_zero: bool = False,
         edge_attr: Tensor | None = None,
+        permute_last_attention: bool = False,
     ) -> ModelOutput:
         if int(self.target_index.max()) >= x.shape[2]:
             raise ValueError("target_nodes refers to a node outside the panel")
@@ -1032,7 +1064,14 @@ class EdgeAttrSTGNN(STGNN):
             h2 = torch.zeros_like(h0)
         else:
             rgat = cast(CrossRelationStack, self.rgat)
-            graph = rgat(h0, edge_index, edge_type, node_present_by_step(x[..., OBSERVED]), edge_attr=edge_attr)
+            graph = rgat(
+                h0,
+                edge_index,
+                edge_type,
+                node_present_by_step(x[..., OBSERVED]),
+                edge_attr=edge_attr,
+                permute_last_attention=permute_last_attention,
+            )
             h2 = graph.h
         origin = h0.shape[1] - 1
         g = self.decoder(torch.cat([h0[:, origin], h2[:, origin]], dim=-1))
@@ -1059,6 +1098,7 @@ class HopwiseSTGNN(STGNN):
         linear_terms: Tensor | None = None,
         *,
         decoder_zero: bool = False,
+        permute_last_attention: bool = False,
     ) -> ModelOutput:
         if int(self.target_index.max()) >= x.shape[2]:
             raise ValueError("target_nodes refers to a node outside the panel")
@@ -1070,7 +1110,14 @@ class HopwiseSTGNN(STGNN):
             zeros = torch.zeros_like(h0[:, origin])
             z = torch.cat([h0[:, origin], zeros, zeros], dim=-1)
         else:
-            graph = self.rgat(h0, edge_index, edge_type, node_present_by_step(x[..., OBSERVED]))
+            present = node_present_by_step(x[..., OBSERVED])
+            if permute_last_attention:
+                if isinstance(self.rgat, CrossRelationStack):
+                    graph = self.rgat(h0, edge_index, edge_type, present, permute_last_attention=True)
+                else:
+                    graph = _forward_v1_rgat_permuted(self.rgat, h0, edge_index, edge_type, present)
+            else:
+                graph = self.rgat(h0, edge_index, edge_type, present)
             z = torch.cat([h0[:, origin], graph.embeddings[0][:, origin], graph.embeddings[1][:, origin]], dim=-1)
         g = self.decoder(z)
         if decoder_zero:
@@ -1115,13 +1162,14 @@ def _forward_v1_rgat_permuted(
                 sends[:, edge_type, source] + receives[:, edge_type, target],
                 layer.negative_slope,
             )
+            live: Tensor | None = None
             if node_present is not None:
                 present = node_present.reshape(batch * time, nodes)
                 live = present[:, source] & present[:, target]
                 score = score.masked_fill(~live, float("-inf"))
             group = target.to(torch.int64) * layer.num_relations + edge_type.to(torch.int64)
             attn_flat = _cyclic_shift_attention(
-                _group_softmax(score, group, nodes * layer.num_relations), group
+                _group_softmax(score, group, nodes * layer.num_relations), group, live
             )
             weighted = layer.dropout(attn_flat).unsqueeze(-1) * projected[:, edge_type, source]
             out = layer.root(flat).index_add(1, target, weighted)
@@ -1555,7 +1603,7 @@ def unit_config(
     *,
     i3_at_b2: bool = False,
 ) -> dict[str, str]:
-    """Model config of the fitted unit after per-generator collapse and identity rules."""
+    """Effective-level unit config matching ``a3_count.unit_cfg`` (``S=xr -> xs``; base-fit key uses ``fit_unit_config``)."""
     u = canon_factors(factors)
     u.pop("G")
     if u["S"] == "xr":
@@ -1575,6 +1623,56 @@ def unit_config(
         # Identity I3: one live in-edge with no abstain yields weight 1 under gat, mean, and gv2.
         u["SC"] = "gat"
     return u
+
+
+def fit_unit_config(
+    factors: Mapping[str, str],
+    generator: str,
+    tok: str,
+    *,
+    i3_at_b2: bool = False,
+) -> dict[str, str]:
+    """Model config used in full and inner fit keys (Section 5: ``S in {xs, xr} -> s0``)."""
+    u = unit_config(factors, generator, tok, i3_at_b2=i3_at_b2)
+    if u["S"] == "xs":
+        u["S"] = "s0"
+    return u
+
+
+def _config_str(u: Mapping[str, str]) -> str:
+    return ".".join(u[k] for k in A3_FACTOR_ORDER if k != "G")
+
+
+def cell_fit_keys(
+    factors: Mapping[str, str],
+    generator: str,
+    regime: str,
+    *,
+    bsize: int = syn.B,
+    cuts: Sequence[str] = (),
+    i3_at_b2: bool = False,
+) -> tuple[list[tuple[int, str, str, str, str, str, int, int]], list[tuple[int, str, str, str, str, str, int, int]]] | None:
+    """Return ``(own, required)`` Section 5 fit keys for a cell on ``(generator, regime)``, or ``None`` if n/a."""
+    c = canon_factors(factors)
+    tok = edge_token(generator, regime, c["G"], c["B"] == "b2")
+    if tok is None:
+        return None
+    u_eff = unit_config(c, generator, tok, i3_at_b2=i3_at_b2)
+    base_cfg = _config_str(fit_unit_config(c, generator, tok, i3_at_b2=i3_at_b2))
+    draws = range(3) if c["G"] in A3_RANDOM_EDGES else (0,)
+    own: list[tuple[int, str, str, str, str, str, int, int]] = []
+    req: list[tuple[int, str, str, str, str, str, int, int]] = []
+    if u_eff["S"] == "xs":
+        own.extend((bsize, generator, regime, "inner", base_cfg, tok, d, k) for d in draws for k in range(5))
+        req.extend((bsize, generator, regime, "full", base_cfg, tok, d, -1) for d in draws)
+    else:
+        own.extend((bsize, generator, regime, "full", base_cfg, tok, d, -1) for d in draws)
+    for cut in cuts:
+        ct = edge_token(generator, regime, c["G"], c["B"] == "b2", cut)
+        if ct is not None:
+            cut_cfg = _config_str(fit_unit_config(c, generator, ct, i3_at_b2=i3_at_b2))
+            req.append((bsize, generator, regime, "full", cut_cfg, ct, 0, -1))
+    return own, req
 
 
 def _graph_options_from_factors(c: Mapping[str, str]) -> list[tuple[str, bool | int | float | str]]:
@@ -1707,7 +1805,8 @@ def _build_encoder(
         return v1_encoder
     opts = dict(spec.options)
     if spec.encoder == "direct_lags":
-        # Under RN=r1 the value channel is already window-standardised before the encoder.
+        # RN=r1 already standardises channel 0 per window before the encoder; keeping from_train would
+        # rescale constant windows and double-standardise, so RN=r1 uses the bare ValueLagExtractor.
         return ValueLagExtractor(syn.HORIZON) if opts.get("revin", False) else ValueLagExtractor.from_train(
             syn.HORIZON, x_train
         )
@@ -1748,6 +1847,30 @@ def _rgat_stream_tag(
     if temporal_conv:
         tag = f"{tag}:tc1"
     return tag
+
+
+def _pair_uncopied_roots(
+    rgat: nn.Module, spec: CellSpec, seed: int, cfg: syn.FitConfig
+) -> None:
+    """Pair uncopied ``root`` weights across aliases while preserving ``S-d32`` and ``S-direct`` T1 streams."""
+    ref_tag = f"rgat:{spec.encoder}:cross_abstain:{spec.hidden}:h1:bNone:e0"
+    torch.manual_seed(lgs.stream_seed(ref_tag, seed))
+    if spec.encoder == "direct_lags":
+        lags = receptive_field(KERNEL_SIZE, dilations_for_horizon(syn.HORIZON))
+        ref_rgat: nn.Module = DirectLagStack(lags=lags, hidden=spec.hidden, dropout=cfg.dropout, abstain=True)
+    else:
+        ref_rgat = CrossRelationStack(spec.hidden, dropout=cfg.dropout, abstain=True)
+    dst_layers = cast(nn.ModuleList, rgat.layers)
+    ref_layers = cast(nn.ModuleList, ref_rgat.layers)
+    with torch.no_grad():
+        for raw_dst, raw_ref in zip(dst_layers, ref_layers, strict=True):
+            dst_root = cast(nn.Linear, raw_dst.root)
+            ref_root = cast(nn.Linear, raw_ref.root)
+            # Only replace root tensors that v1_rgat (hidden x hidden) could not copy.
+            if tuple(dst_root.weight.shape) != (cfg.hidden, cfg.hidden):
+                dst_root.weight.copy_(ref_root.weight)
+            if tuple(dst_root.bias.shape) != (cfg.hidden,):
+                dst_root.bias.copy_(ref_root.bias)
 
 
 def _build_rgat(spec: CellSpec, seed: int, v1_rgat: RGATStack, cfg: syn.FitConfig) -> nn.Module:
@@ -1820,6 +1943,8 @@ def _build_rgat(spec: CellSpec, seed: int, v1_rgat: RGATStack, cfg: syn.FitConfi
     else:
         raise ValueError(f"unsupported attention {spec.attention!r}")
     _copy_matching_tensors(rgat, v1_rgat)
+    if num_bases is None and (spec.hidden != cfg.hidden or spec.encoder == "direct_lags"):
+        _pair_uncopied_roots(rgat, spec, seed, cfg)
     return rgat
 
 
@@ -1950,7 +2075,16 @@ def build_cell(
     elif int(opts.get("edge_dim", 0)) > 0:
         model_cls = EdgeAttrSTGNN
     else:
-        model_cls = STGNN
+        # A3STGNN preserves STGNN state_dict and forward bit-for-bit while exposing permute_last_attention.
+        model = A3STGNN(
+            cast(CausalTCN, encoder),
+            cast(RGATStack, rgat),
+            cast(MLPDecoder, decoder),
+            [syn.CPI],
+            scale,
+            graph_hidden=spec.hidden,
+        )
+        return model, head, scale
     model = model_cls(
         cast(CausalTCN, encoder),
         cast(RGATStack, rgat),

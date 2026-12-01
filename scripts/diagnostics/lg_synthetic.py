@@ -1066,7 +1066,11 @@ def build_inner_split_fold(
     train_indices: Sequence[int],
     val_indices: Sequence[int],
 ) -> GraphFold:
-    """Rebuild an inner cross-fit split strictly from ``train_indices`` (Section 7.3 anti-leak rule)."""
+    """Rebuild an inner cross-fit split strictly from ``train_indices`` (Section 7.3 anti-leak rule).
+
+    Inner-split candidate and null screens read the stored float32 ``fold.x_train`` tensor (whereas
+    outer folds screen their float64 draw arrays so T1 outer folds stay byte-identical).
+    """
     tr = np.asarray(train_indices, dtype=np.int64)
     va = np.asarray(val_indices, dtype=np.int64)
     if tr.ndim != 1 or va.ndim != 1 or tr.size == 0 or va.size == 0:

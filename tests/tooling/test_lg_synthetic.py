@@ -19,6 +19,7 @@ PROJECT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT / "scripts" / "diagnostics"))
 sys.path.insert(0, str(PROJECT / "src"))
 
+import d066_leakdown as leak  # noqa: E402
 import d066_synthetic as syn  # noqa: E402
 import lg_models as lgm  # noqa: E402
 import lg_synthetic as lg  # noqa: E402
@@ -1092,6 +1093,24 @@ class A3FoldSideTests(unittest.TestCase):
         val_idx = list(range(8))
         cfg = syn.FitConfig(epochs=2)
 
+        def _rebuild_outer_with_y(fold: lg.GraphFold, new_y: np.ndarray) -> lg.GraphFold:
+            if fold.generator in lg.SCREENED_LIKE_GENERATORS:
+                cand = fold.x_train[:, -1, 1:, 0].numpy().astype(np.float64)
+                st = lg.compute_screen_stats(fold.f_train, new_y, cand)
+                sc = lg._tiers_from_stats(st)
+                beta = lg._screened_beta(fold.kind)
+                ei, et, eit, eif, eq, es = lg.build_screened_edges(sc, beta)
+                return dataclasses.replace(
+                    fold, y_train=new_y, edge_index=ei, edge_tier=et,
+                    edge_is_true=eit, edge_is_fallback=eif, edge_q=eq, edge_sign=es, screen_stats=st,
+                )
+            if fold.generator == "falseedge":
+                null_c = fold.x_train[:, -1, 2:, 0].numpy().astype(np.float64)
+                nulls = lg.select_false_edge_nulls(fold.f_train, new_y, null_c)
+                ei = torch.tensor([[syn.NBR, *nulls], [syn.CPI] * 4], dtype=torch.int64)
+                return dataclasses.replace(fold, y_train=new_y, edge_index=ei)
+            return dataclasses.replace(fold, y_train=new_y)
+
         folds = (
             lg.from_d066(syn.make_fold(5, "strong", n_train=n_train, n_test=12)),
             lg.make_two_hop_fold(5, "strong", n_train=n_train, n_test=12),
@@ -1100,9 +1119,9 @@ class A3FoldSideTests(unittest.TestCase):
         )
         for fold in folds:
             y_pert = fold.y_train.copy()
-            # Perturb ONLY the omitted fifth's labels strongly (including flipping outer screen on screened).
+            # Perturb ONLY the omitted fifth's labels strongly and rebuild outer screen/null metadata.
             y_pert[val_idx] = y_pert[val_idx] + 50.0 * fold.x_train[val_idx, -1, 15, 0].numpy() + 100.0
-            fold_pert = dataclasses.replace(fold, y_train=y_pert)
+            fold_pert = _rebuild_outer_with_y(fold, y_pert)
 
             inner_a = lg.build_inner_split_fold(fold, train_idx, val_idx)
             inner_b = lg.build_inner_split_fold(fold_pert, train_idx, val_idx)
@@ -1110,11 +1129,17 @@ class A3FoldSideTests(unittest.TestCase):
             if inner_a.screen_stats is not None:
                 assert inner_b.screen_stats is not None
                 self.assertEqual(inner_a.screen_stats.sha256, inner_b.screen_stats.sha256)
-            # Random edges prefix uses inner split's own m in-degree, never outer degree.
             e_rand_a = lg.edges_for_a3(inner_a, "rand", seed=5, draw=0)
             e_rand_b = lg.edges_for_a3(inner_b, "rand", seed=5, draw=0)
             self.assertTrue(_edges_equal(e_rand_a, e_rand_b))
 
+            # Ridge alpha selected on inner training rows must be identical.
+            ra = leak.fit_ridge_loocv(inner_a.f_train, inner_a.y_train - float(inner_a.y_train.mean()), inner_a.f_test)
+            rb = leak.fit_ridge_loocv(inner_b.f_train, inner_b.y_train - float(inner_b.y_train.mean()), inner_b.f_test)
+            self.assertEqual(ra.selected_alpha, rb.selected_alpha)
+
+            e_inner = lg.edges_for(inner_a, "core")
+            f_val = torch.tensor(inner_a.f_test, dtype=torch.float32)
             for an_tok in ("jnt", "frz", "rfz", "rjt"):
                 spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "AN": an_tok})
                 m_a, h_a, s_a = lgm.build_cell(spec, inner_a, 5, cfg)
@@ -1124,30 +1149,36 @@ class A3FoldSideTests(unittest.TestCase):
                 for k in h_a.state_dict():
                     self.assertTrue(torch.equal(h_a.state_dict()[k], h_b.state_dict()[k]), f"{fold.generator}/{an_tok}")
                 self.assertTrue(torch.equal(m_a.target_mean, m_b.target_mean))
+                # Compare out-of-fold graph term g_i with a non-zero readout weight.
+                with torch.no_grad():
+                    m_a.decoder.out.weight.fill_(0.25)
+                    m_b.decoder.out.weight.fill_(0.25)
+                    m_a.eval()
+                    m_b.eval()
+                    out_a = m_a(inner_a.x_test, e_inner.edge_index, e_inner.edge_type, h_a(f_val))
+                    out_b = m_b(inner_b.x_test, e_inner.edge_index, e_inner.edge_type, h_b(f_val))
+                self.assertTrue(bool((out_a.g != 0).any()))
+                self.assertTrue(torch.equal(out_a.g, out_b.g))
+                self.assertTrue(torch.equal(out_a.pred, out_b.pred))
 
-        # Explicit outer-degree-change fixture: perturbing omitted labels changes outer m degree, not inner rand.
+        # Explicit outer-degree-change fixture: rebuild outer graph & stats on scr_changed so outer degree truly differs.
         scr = lg.make_screened_fold(6, "moderate", n_train=syn.B, n_test=12)
         tr_out, va_out = list(range(22, syn.B)), list(range(22))
-        cand_outer = scr.x_train[:, -1, 1:, 0].numpy().astype(np.float64)
         outer_deg_base = int(lg.edges_for(scr, "merged20").edge_index.shape[1])
         self.assertGreater(outer_deg_base, 1)
         y_boost = scr.y_train.copy()
-        # Huge omitted-label outlier drives outer BH to fallback (degree 1) while leaving inner split untouched.
         y_boost[va_out] = 1e4 * np.arange(1, len(va_out) + 1, dtype=np.float64)
-        scr_outer_stats = lg.compute_screen_stats(scr.f_train, y_boost, cand_outer)
-        scr_outer_tiers = lg.screen_tiers(
-            lg.residualise_on_head(scr.f_train, y_boost),
-            lg.residualise_on_head(scr.f_train, cand_outer),
-        )
-        outer_deg_changed = (len(scr_outer_tiers.core) if scr_outer_tiers.fallback is None else 1) + len(
-            scr_outer_tiers.candidate
-        )
+        scr_changed = _rebuild_outer_with_y(scr, y_boost)
+        outer_deg_changed = int(lg.edges_for(scr_changed, "merged20").edge_index.shape[1])
         self.assertNotEqual(outer_deg_base, outer_deg_changed)
-        self.assertNotEqual(scr.screen_stats.sha256 if scr.screen_stats else "", scr_outer_stats.sha256)
+        assert scr.screen_stats is not None and scr_changed.screen_stats is not None
+        self.assertNotEqual(scr.screen_stats.sha256, scr_changed.screen_stats.sha256)
 
-        scr_changed = dataclasses.replace(scr, y_train=y_boost)
         in_orig = lg.build_inner_split_fold(scr, tr_out, va_out)
         in_chgd = lg.build_inner_split_fold(scr_changed, tr_out, va_out)
+        assert in_orig.screen_stats is not None and in_chgd.screen_stats is not None
+        self.assertEqual(in_orig.screen_stats.sha256, in_chgd.screen_stats.sha256)
+        self.assertTrue(_edges_equal(lg.edges_for(in_orig, "two"), lg.edges_for(in_chgd, "two")))
         self.assertTrue(_edges_equal(
             lg.edges_for_a3(in_orig, "rand", seed=5, draw=0),
             lg.edges_for_a3(in_chgd, "rand", seed=5, draw=0),
@@ -1176,12 +1207,25 @@ class A3FoldSideTests(unittest.TestCase):
         probe_x = fold.x_test[:4]
         probe_f = torch.tensor(fold.f_test[:4], dtype=torch.float32)
         edges = lg.edges_for(in_a, "core")
+        # Non-zero readout ensures standardised lag features actually reach the probe prediction.
+        with torch.no_grad():
+            m_a.decoder.out.weight.fill_(0.25)
+            m_b.decoder.out.weight.fill_(0.25)
         m_a.eval()
         m_b.eval()
         with torch.no_grad():
-            p_a = m_a(probe_x, edges.edge_index, edges.edge_type, h_a(probe_f)).pred
-            p_b = m_b(probe_x, edges.edge_index, edges.edge_type, h_b(probe_f)).pred
-        self.assertTrue(torch.equal(p_a, p_b))
+            out_a = m_a(probe_x, edges.edge_index, edges.edge_type, h_a(probe_f))
+            out_b = m_b(probe_x, edges.edge_index, edges.edge_type, h_b(probe_f))
+        self.assertTrue(bool((out_a.g != 0).any()))
+        self.assertTrue(torch.equal(out_a.g, out_b.g))
+        self.assertTrue(torch.equal(out_a.pred, out_b.pred))
+        # Mutant check: reusing outer buffers fitted on fold_pert.x_train must change the prediction.
+        m_outer, _, _ = lgm.build_cell(spec, fold_pert, 5, cfg)
+        with torch.no_grad():
+            m_outer.decoder.out.weight.fill_(0.25)
+            m_outer.eval()
+            out_outer = m_outer(probe_x, edges.edge_index, edges.edge_type, h_a(probe_f))
+        self.assertFalse(torch.equal(out_a.pred, out_outer.pred))
 
 
 class NonlinGeneratorTests(unittest.TestCase):
@@ -1217,6 +1261,53 @@ class NonlinGeneratorTests(unittest.TestCase):
         p_str, o_str = lg.nonlin_planted_and_oracle(cand, "strong", a=a, a_s=a_s)
         np.testing.assert_allclose(p_str, expected_mod + a_s * expected_h6, atol=1e-15, rtol=0.0)
         np.testing.assert_array_equal(o_str, np.column_stack([expected_h, expected_h6]))
+
+        # 1b. Drive _draw_nonlin_split with controlled candidates & innovations and verify the full generated y equation.
+        n_fix = 4
+        s_fix = np.linspace(-1.0, 2.0, n_fix * syn.T, dtype=np.float64).reshape(n_fix, syn.T)
+        months_fix = np.array([0, 3, 6, 9], dtype=np.int64)
+        ang_fix = 2.0 * np.pi * months_fix / 12.0
+        eps_fix = np.array([0.5, -1.25, 0.75, -0.25], dtype=np.float64)
+
+        class _FixedDrawRng:
+            def __init__(self) -> None:
+                self.ar_idx = 0
+
+            def standard_normal(self, size: int | tuple[int, ...]) -> np.ndarray:
+                if isinstance(size, tuple):
+                    return np.zeros(size, dtype=np.float64)
+                return eps_fix.copy()
+
+            def integers(self, _low: int, _high: int, _size: int) -> np.ndarray:
+                return months_fix.copy()
+
+        def _fake_ar1(rng: object, _n: int, _steps: int, _rho: float) -> np.ndarray:
+            idx = rng.ar_idx  # type: ignore[attr-defined]
+            rng.ar_idx += 1  # type: ignore[attr-defined]
+            if idx == 0:
+                return s_fix.copy()
+            col = np.zeros((n_fix, syn.T), dtype=np.float64)
+            col[:, -1] = cand[:, idx - 1]
+            return col
+
+        base_y = (
+            0.7 * s_fix[:, -1]
+            + 0.5 * np.sin(ang_fix)
+            + 0.3 * np.cos(ang_fix)
+            + np.sqrt(syn.NOISE_VAR) * eps_fix
+        )
+        with mock.patch.object(syn, "_ar1", side_effect=_fake_ar1):
+            _, _, y_n, o_n, _, _ = lg._draw_nonlin_split(_FixedDrawRng(), n_fix, "noise", (0.0, 0.0))  # type: ignore[arg-type]
+            _, _, y_m, o_m, _, _ = lg._draw_nonlin_split(_FixedDrawRng(), n_fix, "moderate", (a, 0.0))  # type: ignore[arg-type]
+            _, _, y_s, o_s, _, _ = lg._draw_nonlin_split(_FixedDrawRng(), n_fix, "strong", (a, a_s))  # type: ignore[arg-type]
+        np.testing.assert_allclose(y_n, base_y, atol=1e-13, rtol=0.0)
+        np.testing.assert_allclose(y_m, base_y + expected_mod, atol=1e-13, rtol=0.0)
+        np.testing.assert_allclose(y_s, base_y + expected_mod + a_s * expected_h6, atol=1e-13, rtol=0.0)
+        # Dropping a * c4 * c5 from generated y would break the exact check above.
+        self.assertFalse(np.allclose(y_m, base_y + a * expected_h[:, :3].sum(axis=1)))
+        np.testing.assert_array_equal(o_n, np.empty((n_fix, 0)))
+        np.testing.assert_array_equal(o_m, expected_h)
+        np.testing.assert_array_equal(o_s, np.column_stack([expected_h, expected_h6]))
 
         # 2. Fixed seed reproduces fold bytes; noise has zero planted term; oracle matches planted terms.
         f1 = lg.make_nonlin_fold(5, "strong", amplitudes=(a, a_s), n_train=24, n_test=16)
