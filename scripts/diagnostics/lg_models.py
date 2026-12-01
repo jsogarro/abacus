@@ -1,4 +1,4 @@
-"""Light-graph model components and draft cell registry for the synthetic comparison harness."""
+"""Light-graph model components and 29-ID cell registry for the synthetic comparison harness."""
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -48,8 +48,6 @@ import lg_synthetic as lgs  # noqa: E402
 
 __all__ = (
     "OUT_WEIGHT_DECAY",
-    "PENDING_CONFIRMATION",
-    "PENDING_STATUS",
     "REGISTRY",
     "VALID_PC2_VARIANTS",
     "VALID_REGISTRIES",
@@ -59,6 +57,7 @@ __all__ = (
     "CrossRelationAttention",
     "CrossRelationStack",
     "DirectLagOutput",
+    "DirectLagSTGNN",
     "DirectLagStack",
     "EdgeAttrSTGNN",
     "GatedLinearReadout",
@@ -523,6 +522,45 @@ class DirectLagStack(nn.Module):
         return DirectLagOutput(h, skip_4d, tuple(attention), tuple(embeddings))
 
 
+class DirectLagSTGNN(STGNN):
+    """STGNN subclass concatenating raw value lags ``h0`` (width L) with ``h2`` (width H)."""
+
+    def forward(
+        self,
+        x: Tensor,
+        edge_index: Tensor,
+        edge_type: Tensor,
+        linear_terms: Tensor | None = None,
+        *,
+        decoder_zero: bool = False,
+    ) -> ModelOutput:
+        if int(self.target_index.max()) >= x.shape[2]:
+            raise ValueError("target_nodes refers to a node outside the panel")
+        h0 = self.encoder(x)
+        origin = h0.shape[1] - 1
+        graph: DirectLagOutput | None
+        rgat = cast(DirectLagStack, self.rgat)
+        if self.zero_graph:
+            graph = None
+            h2_origin = torch.zeros(
+                (h0.shape[0], h0.shape[2], rgat.hidden), dtype=h0.dtype, device=h0.device
+            )
+        else:
+            graph = rgat(h0, edge_index, edge_type, node_present_by_step(x[..., OBSERVED]))
+            h2_origin = graph.h[:, origin]
+        g = self.decoder(torch.cat([h0[:, origin], h2_origin], dim=-1))
+        if decoder_zero:
+            g = torch.zeros_like(g)
+        pred = self.target_mean + self.target_scale * g[:, self.target_index]
+        if linear_terms is not None:
+            if tuple(linear_terms.shape) != (x.shape[0],):
+                raise ValueError("linear_terms must have shape [batch]")
+            pred = torch.cat([pred[:, :1] + linear_terms[:, None], pred[:, 1:]], dim=1)
+        if graph is None:
+            return ModelOutput(pred, g, h0, (), ())
+        return ModelOutput(pred, g, h0, graph.attention, graph.embeddings)
+
+
 class EdgeAttrSTGNN(STGNN):
     """STGNN subclass forwarding continuous ``edge_attr`` into ``CrossRelationStack``."""
 
@@ -611,24 +649,6 @@ VALID_PC2_VARIANTS = frozenset({
     "zero_correction",
 })
 
-PENDING_CONFIRMATION: tuple[str, ...] = (
-    "A0W",
-    "S-h2",
-    "S-b2",
-    "S-ea",
-    "S-direct",
-    "S-anchor",
-)
-
-PENDING_STATUS: MappingProxyType[str, str] = MappingProxyType({
-    "A0W": "candidate",
-    "S-h2": "secondary",
-    "S-b2": "secondary",
-    "S-ea": "secondary",
-    "S-direct": "secondary",
-    "S-anchor": "secondary",
-})
-
 _ARCH_GENERATORS: tuple[str, ...] = ("known1hop", "twohop", "falseedge")
 _GRAPH_GENERATORS: tuple[str, ...] = ("screened", "twohop")
 _ALL_GENERATORS: tuple[str, ...] = ("known1hop", "twohop", "falseedge", "screened")
@@ -642,7 +662,7 @@ _PKG_CONTROLS: tuple[tuple[str, str], ...] = (
 
 @dataclass(frozen=True)
 class CellSpec:
-    """Draft specification of one light-graph cell."""
+    """Specification of one light-graph cell."""
 
     name: str
     registry: str
@@ -681,9 +701,9 @@ class CellSpec:
         return mapping[generator]
 
 
-# Draft registry of the 23 built IDs in plan table order (the 6 PENDING_CONFIRMATION IDs are omitted).
+# Full 29-ID registry in exact plan table order (13 architecture + 7 graph + 9 package).
 REGISTRY: tuple[CellSpec, ...] = (
-    # Architecture registry (12 built; A0W pending)
+    # Architecture registry (13 cells)
     CellSpec("A00", "architecture", "tcn", "mlp", "v1", "single", 16, _ARCH_GENERATORS, None,
              status="control", pc2_variant="standard"),
     CellSpec("A0M", "architecture", "tcn", "mlp", "v1", "single", 16, _ARCH_GENERATORS, "A00",
@@ -691,6 +711,8 @@ REGISTRY: tuple[CellSpec, ...] = (
     CellSpec("A0R", "architecture", "tcn", "mlp", "v1", "single", 16, _ARCH_GENERATORS, "A00",
              options=(("c_max", 3.0), ("xfit_folds", 5), ("xfit_source", "A0M")),
              status="candidate", pc2_variant="gated_c0", base_cell="A00"),
+    CellSpec("A0W", "architecture", "tcn", "mlp", "v1", "single", 16, _ARCH_GENERATORS, "A00",
+             options=(("out_weight_decay", OUT_WEIGHT_DECAY),), status="candidate", pc2_variant="standard"),
     CellSpec("A0S", "architecture", "sign_tcn", "mlp", "v1", "single", 16, _ARCH_GENERATORS, "A00",
              status="candidate", pc2_variant="standard"),
     CellSpec("A0H", "architecture", "tcn", "hopwise_mlp", "v1", "single", 16, _ARCH_GENERATORS, "A00",
@@ -709,7 +731,7 @@ REGISTRY: tuple[CellSpec, ...] = (
              options=(("c_max", 1.0), ("xfit_folds", 5)), status="candidate", pc2_variant="gated_c0", base_cell="A11"),
     CellSpec("R1", "architecture", "none", "ridge_loocv", "none", "single", 0, _ARCH_GENERATORS, "A00",
              options=(("c_max", 1.0), ("xfit_folds", 5)), status="reference", pc2_variant="zero_correction"),
-    # Graph registry (7 built)
+    # Graph registry (7 cells)
     CellSpec("G00", "graph", "tcn", "mlp", "v1", "core", 16, _GRAPH_GENERATORS, None,
              status="control", pc2_variant="standard"),
     CellSpec("Gq10", "graph", "tcn", "mlp", "v1", "merged10", 16, ("screened",), "G00",
@@ -724,13 +746,23 @@ REGISTRY: tuple[CellSpec, ...] = (
              status="candidate", pc2_variant="standard"),
     CellSpec("G11", "graph", "tcn", "mlp", "cross_abstain", "two", 16, _GRAPH_GENERATORS, "G00",
              status="candidate", pc2_variant="standard"),
-    # Package registry (4 built; S-h2, S-b2, S-ea, S-direct, S-anchor pending)
+    # Package registry (2 primary + 7 secondary)
     CellSpec("P11", "package", "linear6", "linear", "cross_abstain", "two", 16, _ALL_GENERATORS, _PKG_CONTROLS,
              status="candidate", pc2_variant="standard"),
     CellSpec("PL0", "package", "linear6", "linear", "v1", "core", 16, _GRAPH_GENERATORS, "G00",
              status="candidate", pc2_variant="standard"),
     CellSpec("S-d32", "package", "linear6", "linear", "cross_abstain", "two", 32, _ALL_GENERATORS, _PKG_CONTROLS,
              status="secondary", pc2_variant="standard"),
+    CellSpec("S-h2", "package", "linear6", "linear", "cross_abstain", "two", 16, _ALL_GENERATORS, _PKG_CONTROLS,
+             options=(("heads", 2),), status="secondary", pc2_variant="standard"),
+    CellSpec("S-b2", "package", "linear6", "linear", "cross_abstain", "two", 16, _ALL_GENERATORS, _PKG_CONTROLS,
+             options=(("num_bases", 2),), status="secondary", pc2_variant="standard"),
+    CellSpec("S-ea", "package", "linear6", "linear", "cross_abstain", "two", 16, ("screened",), "G00",
+             options=(("edge_dim", 2),), status="secondary", pc2_variant="standard"),
+    CellSpec("S-direct", "package", "direct_lags", "linear", "cross_abstain", "two", 16, _ALL_GENERATORS, _PKG_CONTROLS,
+             status="secondary", pc2_variant="standard"),
+    CellSpec("S-anchor", "package", "linear6", "linear", "cross_abstain", "two", 16, _ALL_GENERATORS, _PKG_CONTROLS,
+             options=(("freeze_head", True),), status="secondary", pc2_variant="frozen_head"),
     CellSpec("S-mlp", "package", "linear6", "residual_mlp", "cross_abstain", "two", 16, _ALL_GENERATORS, _PKG_CONTROLS,
              status="secondary", pc2_variant="dual_output"),
 )
@@ -745,7 +777,7 @@ def cell_spec(name: str) -> CellSpec:
 
 
 def registry_sha256(registry: Sequence[CellSpec] = REGISTRY) -> str:
-    """Stable SHA-256 digest over the draft registry's canonical JSON representation."""
+    """Stable SHA-256 digest over the registry's canonical JSON representation."""
     payload = [asdict(spec) for spec in registry]
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
     return hashlib.sha256(encoded).hexdigest()
@@ -764,6 +796,8 @@ def _copy_matching_tensors(dst: nn.Module, src: nn.Module) -> None:
 def _build_encoder(spec: CellSpec, seed: int, v1_encoder: CausalTCN, cfg: syn.FitConfig) -> nn.Module:
     if spec.encoder == "tcn" and spec.hidden == cfg.hidden:
         return v1_encoder
+    if spec.encoder == "direct_lags":
+        return ValueLagExtractor(syn.HORIZON)
     torch.manual_seed(lgs.stream_seed(f"encoder:{spec.encoder}:{spec.hidden}", seed))
     if spec.encoder == "tcn":
         enc: nn.Module = CausalTCN(syn.FEATURES, syn.HORIZON, spec.hidden)
@@ -780,16 +814,42 @@ def _build_encoder(spec: CellSpec, seed: int, v1_encoder: CausalTCN, cfg: syn.Fi
     raise ValueError(f"unsupported encoder {spec.encoder!r}")
 
 
-def _build_rgat(spec: CellSpec, seed: int, v1_rgat: RGATStack, cfg: syn.FitConfig) -> RGATStack:
-    if spec.attention == "v1" and spec.hidden == cfg.hidden:
+def _build_rgat(spec: CellSpec, seed: int, v1_rgat: RGATStack, cfg: syn.FitConfig) -> nn.Module:
+    opts = dict(spec.options)
+    heads = int(opts.get("heads", 1))
+    num_bases_raw = opts.get("num_bases")
+    num_bases = None if num_bases_raw is None else int(num_bases_raw)
+    edge_dim = int(opts.get("edge_dim", 0))
+    if (
+        spec.attention == "v1"
+        and spec.encoder != "direct_lags"
+        and spec.hidden == cfg.hidden
+        and heads == 1
+        and num_bases is None
+        and edge_dim == 0
+    ):
         return v1_rgat
-    torch.manual_seed(lgs.stream_seed(f"rgat:{spec.attention}:{spec.hidden}", seed))
-    if spec.attention == "v1":
-        rgat: RGATStack = RGATStack(spec.hidden, dropout=cfg.dropout)
-    elif spec.attention == "cross_no_abstain":
-        rgat = CrossRelationStack(spec.hidden, dropout=cfg.dropout, abstain=False)
-    elif spec.attention == "cross_abstain":
-        rgat = CrossRelationStack(spec.hidden, dropout=cfg.dropout, abstain=True)
+    stream_tag = f"rgat:{spec.encoder}:{spec.attention}:{spec.hidden}:h{heads}:b{num_bases}:e{edge_dim}"
+    torch.manual_seed(lgs.stream_seed(stream_tag, seed))
+    if spec.encoder == "direct_lags":
+        lags = receptive_field(KERNEL_SIZE, dilations_for_horizon(syn.HORIZON))
+        rgat: nn.Module = DirectLagStack(
+            lags=lags,
+            hidden=spec.hidden,
+            dropout=cfg.dropout,
+            abstain=spec.attention == "cross_abstain",
+        )
+    elif spec.attention == "v1":
+        rgat = RGATStack(spec.hidden, dropout=cfg.dropout)
+    elif spec.attention in ("cross_no_abstain", "cross_abstain"):
+        rgat = CrossRelationStack(
+            spec.hidden,
+            dropout=cfg.dropout,
+            abstain=spec.attention == "cross_abstain",
+            heads=heads,
+            num_bases=num_bases,
+            edge_dim=edge_dim,
+        )
     else:
         raise ValueError(f"unsupported attention {spec.attention!r}")
     _copy_matching_tensors(rgat, v1_rgat)
@@ -807,7 +867,12 @@ def _build_readout(spec: CellSpec, seed: int, v1_decoder: MLPDecoder, cfg: syn.F
     if spec.readout == "hopwise_mlp":
         return HopwiseMLPDecoder(spec.hidden, dropout=cfg.dropout)
     if spec.readout == "linear":
-        return LinearReadout(2 * spec.hidden)
+        skip_width = (
+            receptive_field(KERNEL_SIZE, dilations_for_horizon(syn.HORIZON))
+            if spec.encoder == "direct_lags"
+            else spec.hidden
+        )
+        return LinearReadout(skip_width + spec.hidden)
     if spec.readout == "gated_linear":
         return GatedLinearReadout(2 * spec.hidden)
     if spec.readout == "residual_mlp":
@@ -848,14 +913,22 @@ def build_cell(
     finally:
         torch.set_rng_state(saved_rng)
 
-    if dict(spec.options).get("freeze_head", False):
+    opts = dict(spec.options)
+    if opts.get("freeze_head", False):
         for param in head.parameters():
             param.requires_grad_(False)
 
-    model_cls: type[STGNN] = HopwiseSTGNN if spec.readout == "hopwise_mlp" else STGNN
+    if spec.readout == "hopwise_mlp":
+        model_cls: type[STGNN] = HopwiseSTGNN
+    elif spec.encoder == "direct_lags":
+        model_cls = DirectLagSTGNN
+    elif int(opts.get("edge_dim", 0)) > 0:
+        model_cls = EdgeAttrSTGNN
+    else:
+        model_cls = STGNN
     model = model_cls(
         cast(CausalTCN, encoder),
-        rgat,
+        cast(RGATStack, rgat),
         cast(MLPDecoder, decoder),
         [syn.CPI],
         scale,

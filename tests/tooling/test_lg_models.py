@@ -506,8 +506,11 @@ class DirectLagStackTests(unittest.TestCase):
     def test_output_and_skip_widths_16_and_31(self) -> None:
         torch.manual_seed(33)
         stack = lgm.DirectLagStack(lags=31, hidden=16, dropout=0.0, abstain=True)
-        self.assertEqual(tuple(stack.layers[0].weight.shape), (3, 31, 16))
-        self.assertEqual(tuple(stack.layers[1].weight.shape), (3, 16, 16))
+        l0, l1 = stack.layers[0], stack.layers[1]
+        assert isinstance(l0, lgm.CrossRelationAttention)
+        assert isinstance(l1, lgm.CrossRelationAttention)
+        self.assertEqual(tuple(l0.weight.shape), (3, 31, 16))
+        self.assertEqual(tuple(l1.weight.shape), (3, 16, 16))
 
         edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
         edge_type = torch.tensor([0, 1], dtype=torch.int64)
@@ -589,33 +592,19 @@ class RegistryAndBuildCellTests(unittest.TestCase):
     def setUp(self) -> None:
         syn.configure_cpu()
 
-    def test_draft_registry_order_pending_and_eligibility_counts(self) -> None:
+    def test_registry_names_equal_29_id_plan_table_and_eligibility_counts(self) -> None:
         self.assertIsInstance(lgm.REGISTRY, tuple)
-        self.assertEqual(len(lgm.REGISTRY), 23)
-        self.assertEqual(
-            lgm.PENDING_CONFIRMATION,
-            ("A0W", "S-h2", "S-b2", "S-ea", "S-direct", "S-anchor"),
-        )
+        self.assertEqual(len(lgm.REGISTRY), 29)
+        self.assertFalse(hasattr(lgm, "PENDING_CONFIRMATION"))
+        self.assertFalse(hasattr(lgm, "PENDING_STATUS"))
 
-        built_names = tuple(spec.name for spec in lgm.REGISTRY)
-        self.assertEqual(len(set(built_names)), 23)
-        self.assertTrue(set(built_names).isdisjoint(lgm.PENDING_CONFIRMATION))
-
-        # Built names preserve exact plan order with the 6 pending IDs omitted.
-        expected_built = tuple(n for n in self._PLAN_29_ORDER if n not in lgm.PENDING_CONFIRMATION)
-        self.assertEqual(built_names, expected_built)
-
-        # Merging REGISTRY names and PENDING_CONFIRMATION back in plan order recovers all 29 IDs.
-        all_29_set = set(built_names) | set(lgm.PENDING_CONFIRMATION)
-        merged_plan_order = tuple(n for n in self._PLAN_29_ORDER if n in all_29_set)
-        self.assertEqual(merged_plan_order, self._PLAN_29_ORDER)
-        self.assertEqual(len(all_29_set), 29)
+        names = tuple(spec.name for spec in lgm.REGISTRY)
+        self.assertEqual(names, self._PLAN_29_ORDER)
+        self.assertEqual(len(set(names)), 29)
 
         # Eligibility counts over all 29: 2 control, 19 candidate, 1 reference, 7 secondary.
-        statuses: dict[str, str] = {spec.name: spec.status for spec in lgm.REGISTRY}
-        statuses.update(lgm.PENDING_STATUS)
-        self.assertEqual(set(statuses.keys()), set(self._PLAN_29_ORDER))
-        counts = {s: sum(1 for v in statuses.values() if v == s) for s in ("control", "candidate", "reference", "secondary")}
+        statuses = [spec.status for spec in lgm.REGISTRY]
+        counts = {s: statuses.count(s) for s in ("control", "candidate", "reference", "secondary")}
         self.assertEqual(counts, {"control": 2, "candidate": 19, "reference": 1, "secondary": 7})
 
     def test_cell_spec_metadata_pc2_generators_and_control(self) -> None:
@@ -631,6 +620,7 @@ class RegistryAndBuildCellTests(unittest.TestCase):
 
         self.assertEqual(by_name["A11g"].pc2_variant, "gated_gamma")
         self.assertEqual(by_name["S-mlp"].pc2_variant, "dual_output")
+        self.assertEqual(by_name["S-anchor"].pc2_variant, "frozen_head")
         for gated_name, base in (("A0M", "A00"), ("A0R", "A00"), ("A1M", "A11")):
             self.assertEqual(by_name[gated_name].pc2_variant, "gated_c0")
             self.assertEqual(by_name[gated_name].base_cell, base)
@@ -639,12 +629,14 @@ class RegistryAndBuildCellTests(unittest.TestCase):
         self.assertIsNone(by_name["R1"].base_cell)
         self.assertFalse(by_name["R1"].has_network)
 
-        # P11 / S-d32 / S-mlp map known1hop/falseedge -> A00 and screened/twohop -> G00.
-        for pkg in ("P11", "S-d32", "S-mlp"):
+        # P11 / S-* (except S-ea) map known1hop/falseedge -> A00 and screened/twohop -> G00.
+        for pkg in ("P11", "S-d32", "S-h2", "S-b2", "S-direct", "S-anchor", "S-mlp"):
             self.assertEqual(by_name[pkg].control_for("known1hop"), "A00")
             self.assertEqual(by_name[pkg].control_for("falseedge"), "A00")
             self.assertEqual(by_name[pkg].control_for("screened"), "G00")
             self.assertEqual(by_name[pkg].control_for("twohop"), "G00")
+        self.assertEqual(by_name["S-ea"].generators, ("screened",))
+        self.assertEqual(by_name["S-ea"].control_for("screened"), "G00")
         self.assertEqual(by_name["Gq10"].generators, ("screened",))
         self.assertEqual(by_name["PL0"].generators, ("screened", "twohop"))
         self.assertEqual(by_name["PL0"].control_for("screened"), "G00")
@@ -679,7 +671,7 @@ class RegistryAndBuildCellTests(unittest.TestCase):
         fold = lgs.make_two_hop_fold(5, "strong", n_train=24, n_test=12)
         cfg = syn.FitConfig(epochs=2)
         neural_specs = tuple(s for s in lgm.REGISTRY if s.has_network)
-        self.assertEqual(len(neural_specs), 19)
+        self.assertEqual(len(neural_specs), 25)
 
         built: dict[str, tuple[STGNN, object, torch.Tensor]] = {}
         forward_shas: dict[str, str] = {}
@@ -694,30 +686,36 @@ class RegistryAndBuildCellTests(unittest.TestCase):
         for name, (_, _, rng_after) in built.items():
             self.assertTrue(torch.equal(rng_after, ref_rng), f"RNG state diverged for {name}")
 
-        # R-GAT tensors hash-equal across every hidden-16 single-head cell.
+        # R-GAT tensors hash-equal across every hidden-16 single-head free-weight 16->16 cell.
         rgat_keys = tuple(name for name, _ in built["A00"][0].rgat.named_parameters())
         ref_rgat_sha = _module_sha(built["A00"][0].rgat, rgat_keys)
         for spec in neural_specs:
-            if spec.hidden == 16:
+            opts = dict(spec.options)
+            if (
+                spec.hidden == 16
+                and opts.get("heads", 1) == 1
+                and opts.get("num_bases") is None
+                and spec.encoder != "direct_lags"
+            ):
                 sha = _module_sha(built[spec.name][0].rgat, rgat_keys)
                 self.assertEqual(sha, ref_rgat_sha, f"R-GAT mismatch on {spec.name}")
 
-        # MLP tensors equal across A00, A0S, A10 and all G cells (and S-mlp's parallel mlp).
+        # MLP tensors equal across A00, A0W, A0S, A10 and all G cells (and S-mlp's parallel mlp).
         ref_mlp_sha = _module_sha(built["A00"][0].decoder)
-        for name in ("A00", "A0S", "A10", "G00", "Gq10", "G20", "G10", "G1X", "G01", "G11"):
+        for name in ("A00", "A0W", "A0S", "A10", "G00", "Gq10", "G20", "G10", "G1X", "G01", "G11"):
             self.assertEqual(_module_sha(built[name][0].decoder), ref_mlp_sha, f"MLP mismatch on {name}")
         s_mlp_dec = built["S-mlp"][0].decoder
         assert isinstance(s_mlp_dec, lgm.ResidualMLPReadout)
         self.assertEqual(_module_sha(s_mlp_dec.mlp), ref_mlp_sha)
 
-        # TCN tensors equal across A00, A0S, A0H, A01 and all G cells.
+        # TCN tensors equal across A00, A0W, A0S, A0H, A01 and all G cells.
         ref_tcn_sha = _module_sha(built["A00"][0].encoder)
-        for name in ("A00", "A0S", "A0H", "A01", "G00", "Gq10", "G20", "G10", "G1X", "G01", "G11"):
+        for name in ("A00", "A0W", "A0S", "A0H", "A01", "G00", "Gq10", "G20", "G10", "G1X", "G01", "G11"):
             self.assertEqual(_module_sha(built[name][0].encoder), ref_tcn_sha, f"TCN mismatch on {name}")
 
         # Linear-6 encoder tensors equal across hidden-16 linear6 cells.
         ref_lin6_sha = _module_sha(built["A10"][0].encoder)
-        for name in ("A10", "A11", "A11g", "P11", "PL0", "S-mlp"):
+        for name in ("A10", "A11", "A11g", "P11", "PL0", "S-h2", "S-b2", "S-ea", "S-anchor", "S-mlp"):
             self.assertEqual(_module_sha(built[name][0].encoder), ref_lin6_sha, f"linear6 mismatch on {name}")
 
         # GatedLinearReadout (A11g) keeps non-zero default-init out.weight and out.bias with gamma=0.
@@ -749,11 +747,19 @@ class RegistryAndBuildCellTests(unittest.TestCase):
             self.assertIsInstance(model, STGNN)
             ftr = torch.tensor(fold.f_train, dtype=torch.float32)
             lin = head(ftr)
-            out = model(fold.x_train, edges.edge_index, edges.edge_type, lin)
+            if isinstance(model, lgm.EdgeAttrSTGNN):
+                assert edges.edge_q is not None and edges.edge_sign is not None
+                edge_attr = lgm.build_edge_attr(edges.edge_q, edges.edge_sign)
+                out = model(fold.x_train, edges.edge_index, edges.edge_type, lin, edge_attr=edge_attr)
+                out_zero = model(
+                    fold.x_train, edges.edge_index, edges.edge_type, lin, decoder_zero=True, edge_attr=edge_attr
+                )
+            else:
+                out = model(fold.x_train, edges.edge_index, edges.edge_type, lin)
+                out_zero = model(fold.x_train, edges.edge_index, edges.edge_type, lin, decoder_zero=True)
             self.assertEqual(tuple(out.pred.shape), (24, 1), spec.name)
             self.assertTrue(torch.isfinite(out.pred).all(), spec.name)
-            out_zero = model(fold.x_train, edges.edge_index, edges.edge_type, lin, decoder_zero=True)
-            expected_zero = (model.target_mean + lin[:, None])
+            expected_zero = model.target_mean + lin[:, None]
             self.assertTrue(torch.equal(out_zero.pred, expected_zero), spec.name)
 
 
@@ -765,12 +771,7 @@ class OptimizerGroupTests(unittest.TestCase):
         self.assertEqual(lgm.OUT_WEIGHT_DECAY, 1.0)
         fold = lgs.from_d066(syn.make_fold(5, "noise", n_train=24, n_test=12))
         cfg = syn.FitConfig(epochs=2)
-        a0w_spec = lgm.CellSpec(
-            "A0W", "architecture", "tcn", "mlp", "v1", "single", 16,
-            ("known1hop", "twohop", "falseedge"), "A00",
-            options=(("out_weight_decay", lgm.OUT_WEIGHT_DECAY),),
-            status="candidate", pc2_variant="standard",
-        )
+        a0w_spec = lgm.cell_spec("A0W")
         model, head, _ = lgm.build_cell(a0w_spec, fold, 5, cfg)
         opt = lgm.make_cell_optimizer(a0w_spec, model, head, cfg)
 
@@ -820,13 +821,7 @@ class OptimizerGroupTests(unittest.TestCase):
     def test_s_anchor_freezes_head_and_excludes_it_from_optimizer(self) -> None:
         fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
         cfg = syn.FitConfig(epochs=2)
-        s_anchor = lgm.CellSpec(
-            "S-anchor", "package", "linear6", "linear", "cross_abstain", "two", 16,
-            ("known1hop", "twohop", "falseedge", "screened"),
-            (("known1hop", "A00"), ("twohop", "G00"), ("falseedge", "A00"), ("screened", "G00")),
-            options=(("freeze_head", True),),
-            status="secondary", pc2_variant="frozen_head",
-        )
+        s_anchor = lgm.cell_spec("S-anchor")
         model, head, _ = lgm.build_cell(s_anchor, fold, 5, cfg)
         head_params = list(head.parameters())
         self.assertTrue(head_params)
@@ -846,7 +841,8 @@ class OptimizerGroupTests(unittest.TestCase):
 
         def step() -> torch.Tensor:
             out = model(fold.x_train, edges.edge_index, edges.edge_type, head(ftr))
-            return ((out.pred - ytr) ** 2).mean()
+            loss: torch.Tensor = ((out.pred - ytr) ** 2).mean()
+            return loss
 
         training.fit_fixed_epochs([model, head], step, opt, epochs=2)
         for k, before in head_before.items():
