@@ -18,7 +18,8 @@ from typing import TypedDict, Unpack
 
 import numpy as np
 
-GENERATION_VERSION = "a3-rev11-a4-rev1-v1"
+GENERATION_VERSION = "a3-rev12-a4-rev1-v1"
+A3_I3_B2: bool = True
 
 T1_GENERATORS: tuple[str, ...] = ("known1hop", "twohop", "falseedge", "screened")
 A3_GENERATORS: tuple[str, ...] = (*T1_GENERATORS, "nonlin")
@@ -223,7 +224,7 @@ _COLLAPSE_RULES_META: Mapping[str, object] = MappingProxyType({
     "C5": "R=gam -> I=z",
     "I1": "known1hop/falseedge G in {c,m,t} -> fold (or fold:2rel when G=t,B=b2), N=pr",
     "I2": "twohop G=m -> single relation matching A00",
-    "I3": "known1hop AB=a0 SC in {gat,mean,gv2} -> gat on fold (optional fold:2rel via i3_at_b2)",
+    "I3": "known1hop AB=a0 SC in {gat,mean,gv2} -> gat on fold and fold:2rel (A3_I3_B2=1 default)",
     "I4": "G=true on noise -> none",
     "I5": "G=true on known1hop signal -> fold",
     "I6": "known1hop NC1 -> none",
@@ -490,7 +491,7 @@ def unit_cfg(
     gen: str,
     tok: str,
     *,
-    i3_at_b2: bool = False,
+    i3_at_b2: bool = A3_I3_B2,
 ) -> dict[str, str]:
     """Effective fitted model configuration (without ``G``) after generator collapse rules."""
     u = canonicalize(levels)
@@ -560,7 +561,7 @@ def cell_fit_keys(
     sample_size = int(kwargs.get("sample_size", 109))
     cuts = tuple(kwargs.get("cuts", ()))
     repeat = int(kwargs.get("repeat", 0))
-    i3_at_b2 = bool(kwargs.get("i3_at_b2", False))
+    i3_at_b2 = bool(kwargs.get("i3_at_b2", A3_I3_B2))
     b2 = levels["B"] == "b2"
     tok = edge_token(gen, regime, levels["G"], b2=b2)
     if tok is None:
@@ -655,7 +656,7 @@ def expand_cell_keys(
     *,
     generators: Sequence[str] | None = None,
     include_controls: bool = True,
-    i3_at_b2: bool = False,
+    i3_at_b2: bool = A3_I3_B2,
 ) -> CellKeyExpansion:
     """Expand ``cell`` into ``(own, required, controls, cuts)`` fit keys, checking panel isolation."""
     target_gens = cell.generators if generators is None else tuple(generators)
@@ -1550,7 +1551,7 @@ def registry_sha256(
     *,
     t1_registry_sha: str | None = None,
     t1_applicability_sha: str | None = None,
-    i3_at_b2: bool = False,
+    i3_at_b2: bool = A3_I3_B2,
     generation_version: str = GENERATION_VERSION,
 ) -> str:
     """Hash T1 registry/applicability digests plus all A3 generation inputs (never an ID list)."""
@@ -1650,7 +1651,7 @@ class _TierAccumulator:
         }
 
 
-def _comparator_keys(sample_size: int = 109, *, i3_at_b2: bool = False) -> set[FitKey]:
+def _comparator_keys(sample_size: int = 109, *, i3_at_b2: bool = A3_I3_B2) -> set[FitKey]:
     keys: set[FitKey] = set()
     for gen in A3_GENERATORS:
         prim = make_levels(G="m") if gen in ("known1hop", "falseedge") else make_levels(G="c")
@@ -1669,7 +1670,7 @@ def _available_arm5_twins(
     pool: set[FitKey],
     *,
     sample_size: int = 109,
-    i3_at_b2: bool = False,
+    i3_at_b2: bool = A3_I3_B2,
 ) -> set[FitKey]:
     keys_read: set[FitKey] = set()
     for cell in cells:
@@ -1831,7 +1832,7 @@ def _apply_bundle_reads(
     return panels
 
 
-def count_tiers(*, i3_at_b2: bool = False) -> dict[str, object]:
+def count_tiers(*, i3_at_b2: bool = A3_I3_B2) -> dict[str, object]:
     """Compute exact per-tier and per-generator fit counts matching A3 section 0/5/11."""
     base = _base_tiers()
     t1_rep, t1_keys = _count_t1(base, i3_at_b2=i3_at_b2)
@@ -1913,7 +1914,7 @@ def _count_a3_reuse_from_packages(
     return saved, a3_exec_check
 
 
-def count_a4_packages(*, i3_at_b2: bool = False) -> dict[str, object]:
+def count_a4_packages(*, i3_at_b2: bool = A3_I3_B2) -> dict[str, object]:
     """Compute exact per-package, per-generator, and A3-reuse counts matching A4 section 0/8."""
     base = _base_tiers()
     a4 = _a4_tiers()

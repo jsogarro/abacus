@@ -88,21 +88,21 @@ _EXPECTED_TIER_COUNTS: dict[str, dict[str, object]] = {
         "cells_new": 4094,
         "xs_rows_with_derived_xr": 1024,
         "gross": 1382400,
-        "unique": 1467660,
+        "unique": 1467180,
         "reused": 13320,
-        "incremental": 1454340,
-        "incremental_control_only": 72270,
+        "incremental": 1453860,
+        "incremental_control_only": 71790,
         "incremental_control_only_head": 150,
         "incremental_matched_v1_by_generator": {
-            "known1hop": 2340,
+            "known1hop": 1860,
             "twohop": 7920,
             "falseedge": 2820,
             "screened": 29520,
             "nonlin": 29520,
         },
-        "incremental_by_kind": {"full": 686190, "head": 150, "inner": 768000},
+        "incremental_by_kind": {"full": 685710, "head": 150, "inner": 768000},
         "incremental_by_generator": {
-            "known1hop": 278760,
+            "known1hop": 278280,
             "twohop": 284370,
             "falseedge": 279270,
             "screened": 305970,
@@ -132,9 +132,9 @@ _EXPECTED_PANELS: dict[str, dict[str, int]] = {
         "T1": 900,
         "T2a": 15540,
         "T2b": 64710,
-        "T3": 278760,
+        "T3": 278280,
         "T4a": 690,
-        "total": 360600,
+        "total": 360120,
         "t1_keys_read_by_later_tiers": 780,
     },
     "twohop": {
@@ -240,8 +240,9 @@ class RegistryImportsAndIdentityTests(unittest.TestCase):
         self.assertEqual(len(h1), 64)
         self.assertNotEqual(h1, lgr.registry_sha256(t1_registry_sha="0" * 64, t1_applicability_sha=app_sha))
         self.assertNotEqual(h1, lgr.registry_sha256(t1_registry_sha=t1_sha, t1_applicability_sha="0" * 64))
+        self.assertTrue(lgr.A3_I3_B2)
         self.assertNotEqual(
-            h1, lgr.registry_sha256(t1_registry_sha=t1_sha, t1_applicability_sha=app_sha, i3_at_b2=True)
+            h1, lgr.registry_sha256(t1_registry_sha=t1_sha, t1_applicability_sha=app_sha, i3_at_b2=False)
         )
         self.assertNotEqual(
             h1,
@@ -405,8 +406,9 @@ class CountsStrengthAndEnumerationTests(unittest.TestCase):
                 )
         self.assertEqual(report["T4b@218"]["incremental"], 886260)
         self.assertEqual(report["T4b@436"]["incremental"], 886260)
-        self.assertEqual(report["T4c@218"]["incremental"], 1458210)
-        self.assertEqual(report["T4c@436"]["incremental"], 1458210)
+        self.assertEqual(report["T4c@218"]["incremental"], 1457730)
+        self.assertEqual(report["T4c@436"]["incremental"], 1457730)
+        self.assertEqual(sum(report["T3"]["incremental_matched_v1_by_generator"].values()), 71640)
         self.assertEqual(report["T4d"]["canonical_cells_full_factorial"], 103902912)
         self.assertEqual(report["T4d"]["earlier_tier_cells"], 8453)
         self.assertEqual(report["T4d"]["remaining_per_sample_size"], 103894459)
@@ -414,16 +416,16 @@ class CountsStrengthAndEnumerationTests(unittest.TestCase):
         self.assertEqual(report["panels"], _EXPECTED_PANELS)
         self.assertEqual(
             report["cumulative_incremental_B109"],
-            {"T1": 3400, "T2a": 276780, "T2b": 903090, "T3": 2357430, "T4a": 2361300},
+            {"T1": 3400, "T2a": 276780, "T2b": 903090, "T3": 2356950, "T4a": 2360820},
         )
         self.assertEqual(report["id_count"], 8453)
         self.assertEqual(report["id_list_sha256"], _EXPECTED_ID_LIST_SHA256)
 
-        # Wider I3 at b2 drops 480 fits from T3 without changing the canonical ID list.
-        report_b2 = lgr.count_tiers(i3_at_b2=True)
-        self.assertEqual(report_b2["T3"]["incremental"], 1454340 - 480)
-        self.assertEqual(report_b2["cumulative_incremental_B109"]["T4a"], 2360820)
-        self.assertEqual(report_b2["id_list_sha256"], _EXPECTED_ID_LIST_SHA256)
+        # Narrow I3 (i3_at_b2=False) adds back 480 fits to T3 without changing the canonical ID list.
+        report_narrow = lgr.count_tiers(i3_at_b2=False)
+        self.assertEqual(report_narrow["T3"]["incremental"], 1453860 + 480)
+        self.assertEqual(report_narrow["cumulative_incremental_B109"]["T4a"], 2361300)
+        self.assertEqual(report_narrow["id_list_sha256"], _EXPECTED_ID_LIST_SHA256)
 
     def test_first_and_last_1000_ids_deterministic_and_restart_cursor(self) -> None:
         for tier in lgr.ALL_TIERS:
@@ -618,7 +620,7 @@ class A4PackageTiersAndReplicationTests(unittest.TestCase):
                 "package_keys_outside_A3_T1_T4a": 8580,
             },
         )
-        self.assertEqual(rep["A3_T1_T4a_check"], 2361300)
+        self.assertEqual(rep["A3_T1_T4a_check"], 2360820)
 
     def test_replication_tier_refuses_execution_without_sealed_lead_list(self) -> None:
         self.assertEqual(lgr.REPLICATION_SEEDS, tuple(range(21, 31)))
