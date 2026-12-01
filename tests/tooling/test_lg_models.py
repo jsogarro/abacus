@@ -125,7 +125,7 @@ class ReadoutTests(unittest.TestCase):
             if isinstance(readout, lgm.GatedLinearReadout):
                 self.assertEqual(float(readout.gamma.detach()), 0.0)
                 self.assertTrue(bool((readout.out.weight.detach() != 0).any()))
-                self.assertIsNotNone(readout.gamma.grad)
+                assert readout.gamma.grad is not None
                 self.assertNotEqual(float(readout.gamma.grad), 0.0)
 
     def test_wrong_width_raises(self) -> None:
@@ -164,6 +164,7 @@ class CrossRelationAttentionTests(unittest.TestCase):
         with torch.no_grad():
             layer.attn_src.zero_()
             layer.attn_dst.zero_()
+        assert layer.abstain_logit is not None
         self.assertEqual(float(layer.abstain_logit.detach()), 0.0)
 
         x = torch.randn(2, 5, 3, 4)
@@ -295,7 +296,8 @@ class CrossRelationAttentionTests(unittest.TestCase):
         # Gradient flows to abstain_logit at init.
         out0, _ = layer(x, edge_index, edge_type)
         (out0[:, -1, 0] ** 2).mean().backward()
-        self.assertIsNotNone(layer.abstain_logit.grad)
+        assert layer.abstain_logit is not None
+        assert layer.abstain_logit.grad is not None
         self.assertNotEqual(float(layer.abstain_logit.grad), 0.0)
 
         # +20 saturates to full abstention (edge weights ~0, output ~root(x)).

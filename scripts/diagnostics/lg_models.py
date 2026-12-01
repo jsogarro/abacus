@@ -131,7 +131,8 @@ class ResidualMLPReadout(nn.Module):
     def forward(self, z: Tensor) -> Tensor:
         if z.shape[-1] != self.width:
             raise ValueError(f"expected readout input width {self.width}, got {z.shape[-1]}")
-        return self.linear(z) + self.mlp(z)
+        out: Tensor = self.linear(z) + self.mlp(z)
+        return out
 
 
 class HopwiseMLPDecoder(nn.Module):
