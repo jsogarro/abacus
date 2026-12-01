@@ -2640,29 +2640,60 @@ class CheckpointInspection:
     corrupt_keys: tuple[tuple[str, str], ...]
 
 
-def _unit_expected_fold_sha(
-    unit: WorkUnit,
-    spec_by_name: Mapping[str, lgm.CellSpec],
-    fold_cache: dict[FoldCacheKey, lgs.GraphFold],
-    inner_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold],
-) -> str:
-    fk: FoldCacheKey = (unit.seed, unit.generator, unit.regime, unit.n_train, unit.n_test)
-    fold = fold_cache.get(fk)
-    if fold is None:
-        fold = make_fold_for(
-            unit.generator, unit.regime, unit.seed, n_train=unit.n_train, n_test=unit.n_test
-        )
-        fold_cache[fk] = fold
-    if unit.kind != "inner":
-        return fold.fold_sha256
-    spec = spec_by_name[unit.cell]
-    n_folds = int(dict(spec.options).get("xfit_folds", XFIT_FOLDS))
-    ik = (fk, unit.inner_split, n_folds)
-    inner = inner_cache.get(ik)
-    if inner is None:
-        inner = make_xfit_inner_fold(fold, unit.inner_split, n_folds)
-        inner_cache[ik] = inner
-    return inner.fold_sha256
+class _StreamingFoldDigests:
+    """Compute outer/inner fold SHA-256 and fold metadata while keeping at most one outer fold live."""
+
+    def __init__(self, external_cache: Mapping[FoldCacheKey, lgs.GraphFold] | None = None) -> None:
+        self._external = external_cache
+        self._active_fk: FoldCacheKey | None = None
+        self._active_fold: lgs.GraphFold | None = None
+        self.outer_sha: dict[FoldCacheKey, str] = {}
+        self.outer_meta: dict[tuple[str, str, int], dict[str, str]] = {}
+        self.inner_sha: dict[tuple[FoldCacheKey, int, int], str] = {}
+
+    def _get_outer(self, unit: WorkUnit) -> lgs.GraphFold:
+        fk: FoldCacheKey = (unit.seed, unit.generator, unit.regime, unit.n_train, unit.n_test)
+        if self._external is not None and fk in self._external:
+            fold = self._external[fk]
+        elif self._active_fk == fk and self._active_fold is not None:
+            fold = self._active_fold
+        else:
+            # Drop the previous fold before allocating the next to keep peak live folds <= 1.
+            self._active_fold = None
+            self._active_fk = None
+            fold = make_fold_for(
+                unit.generator, unit.regime, unit.seed, n_train=unit.n_train, n_test=unit.n_test
+            )
+            self._active_fk = fk
+            self._active_fold = fold
+        if fk not in self.outer_sha:
+            self.outer_sha[fk] = fold.fold_sha256
+            self.outer_meta[(unit.generator, unit.regime, unit.seed)] = fold_metadata_row(
+                fold, unit.seed
+            )
+        return fold
+
+    def expected_fold_sha(
+        self, unit: WorkUnit, spec_by_name: Mapping[str, lgm.CellSpec]
+    ) -> str:
+        fk: FoldCacheKey = (unit.seed, unit.generator, unit.regime, unit.n_train, unit.n_test)
+        if unit.kind != "inner":
+            cached = self.outer_sha.get(fk)
+            return cached if cached is not None else self._get_outer(unit).fold_sha256
+        spec = spec_by_name[unit.cell]
+        n_folds = int(dict(spec.options).get("xfit_folds", XFIT_FOLDS))
+        ik = (fk, unit.inner_split, n_folds)
+        cached_inner = self.inner_sha.get(ik)
+        if cached_inner is not None:
+            return cached_inner
+        inner = make_xfit_inner_fold(self._get_outer(unit), unit.inner_split, n_folds)
+        sha = inner.fold_sha256
+        self.inner_sha[ik] = sha
+        return sha
+
+    def clear_active(self) -> None:
+        self._active_fold = None
+        self._active_fk = None
 
 
 class InspectCheckpointsKwargs(TypedDict, total=False):
@@ -2670,7 +2701,7 @@ class InspectCheckpointsKwargs(TypedDict, total=False):
     machine_class: MachineClass | None
     cfg: syn.FitConfig | None
     n_test: int | None
-    fold_cache: dict[FoldCacheKey, lgs.GraphFold] | None
+    fold_cache: Mapping[FoldCacheKey, lgs.GraphFold] | None
 
 
 _INSPECT_KWARGS = frozenset({"registry", "machine_class", "cfg", "n_test", "fold_cache"})
@@ -2689,10 +2720,7 @@ def inspect_checkpoints(
     mc = kwargs.get("machine_class") or detect_machine_class()
     cfg_override = kwargs.get("cfg")
     n_test_override = kwargs.get("n_test")
-    fold_cache: dict[FoldCacheKey, lgs.GraphFold] = (
-        {} if kwargs.get("fold_cache") is None else cast(dict[FoldCacheKey, lgs.GraphFold], kwargs["fold_cache"])
-    )
-    inner_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold] = {}
+    digests = _StreamingFoldDigests(kwargs.get("fold_cache"))
 
     mc_id = machine_class_id(mc)
     reg_sha = lgm.registry_sha256(registry)
@@ -2702,33 +2730,36 @@ def inspect_checkpoints(
     failed_count = 0
     missing: list[str] = []
     corrupt: list[tuple[str, str]] = []
-    for raw_unit in units:
-        unit = _bind_unit(raw_unit, cfg_override, n_test_override)
-        digest = key_digest(unit, mc_id)
-        cdir = checkpoint_dir(work_root, digest)
-        if not cdir.exists():
-            missing.append(digest)
-            continue
-        fold_sha = _unit_expected_fold_sha(unit, spec_by_name, fold_cache, inner_cache)
-        expected = _ExpectedCheckpoint(
-            digest,
-            mc_id,
-            reg_sha,
-            s_hashes,
-            fold_sha,
-            asdict(unit.fit_config),
-            unit.n_train,
-            unit.n_test,
-        )
-        state, reason = _read_and_check_dir(cdir, expected)
-        if state != "valid":
-            corrupt.append((digest, reason or state))
-            continue
-        row = json.loads((cdir / "row.json").read_text(encoding="utf-8"))
-        if row["status"] == _STATUS_OK:
-            ok_count += 1
-        else:
-            failed_count += 1
+    try:
+        for raw_unit in units:
+            unit = _bind_unit(raw_unit, cfg_override, n_test_override)
+            digest = key_digest(unit, mc_id)
+            cdir = checkpoint_dir(work_root, digest)
+            if not cdir.exists():
+                missing.append(digest)
+                continue
+            fold_sha = digests.expected_fold_sha(unit, spec_by_name)
+            expected = _ExpectedCheckpoint(
+                digest,
+                mc_id,
+                reg_sha,
+                s_hashes,
+                fold_sha,
+                asdict(unit.fit_config),
+                unit.n_train,
+                unit.n_test,
+            )
+            state, reason = _read_and_check_dir(cdir, expected)
+            if state != "valid":
+                corrupt.append((digest, reason or state))
+                continue
+            row = json.loads((cdir / "row.json").read_text(encoding="utf-8"))
+            if row["status"] == _STATUS_OK:
+                ok_count += 1
+            else:
+                failed_count += 1
+    finally:
+        digests.clear_active()
     return CheckpointInspection(
         total=len(units),
         terminal_ok=ok_count,
@@ -4257,6 +4288,7 @@ class _SeedBlockScan:
     results_by_seed: Mapping[int, list[tuple[WorkUnit, CellResult]]]
     missing_by_seed: Mapping[int, list[str]]
     corrupt: tuple[tuple[str, str], ...]
+    fold_meta_by_id: Mapping[tuple[str, str, int], dict[str, str]]
 
 
 @dataclass(frozen=True)
@@ -4269,7 +4301,7 @@ class _ScanContext:
     cfg: syn.FitConfig
     reg_sha: str
     s_hashes: Mapping[str, str]
-    fold_cache: dict[FoldCacheKey, lgs.GraphFold]
+    fold_cache: Mapping[FoldCacheKey, lgs.GraphFold] | None
 
 
 def _scan_seed_blocks(ctx: _ScanContext, seeds: tuple[int, ...]) -> _SeedBlockScan:
@@ -4278,56 +4310,61 @@ def _scan_seed_blocks(ctx: _ScanContext, seeds: tuple[int, ...]) -> _SeedBlockSc
     missing_by_seed: dict[int, list[str]] = {}
     corrupt: list[tuple[str, str]] = []
     spec_by_name = {s.name: s for s in ctx.registry}
-    inner_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold] = {}
+    digests = _StreamingFoldDigests(ctx.fold_cache)
 
-    for seed in seeds:
-        all_units = enumerate_t1_work_units(
-            (seed,),
-            registry=ctx.registry,
-            batch="all",
-            n_train=ctx.n_train,
-            n_test=ctx.n_test,
-            cfg=ctx.cfg,
-        )
-        seed_res: list[tuple[WorkUnit, CellResult]] = []
-        seed_missing: list[str] = []
-        seed_corrupt = False
-        for unit in all_units:
-            digest = key_digest(unit, ctx.mc_id)
-            cdir = checkpoint_dir(ctx.work_root, digest)
-            if not cdir.is_dir():
-                label = (
-                    f"{unit.generator}/{unit.regime}/seed{seed}/{unit.cell}/inner{unit.inner_split}"
-                    if unit.kind == "inner"
-                    else f"{unit.generator}/{unit.regime}/seed{seed}/{unit.cell}/{unit.cut}"
-                )
-                seed_missing.append(label)
-                continue
-            fold_sha = _unit_expected_fold_sha(unit, spec_by_name, ctx.fold_cache, inner_cache)
-            expected = _ExpectedCheckpoint(
-                digest,
-                ctx.mc_id,
-                ctx.reg_sha,
-                ctx.s_hashes,
-                fold_sha,
-                asdict(ctx.cfg),
-                ctx.n_train,
-                ctx.n_test,
+    try:
+        for seed in seeds:
+            all_units = enumerate_t1_work_units(
+                (seed,),
+                registry=ctx.registry,
+                batch="all",
+                n_train=ctx.n_train,
+                n_test=ctx.n_test,
+                cfg=ctx.cfg,
             )
-            state, reason = _read_and_check_dir(cdir, expected)
-            if state != "valid":
-                corrupt.append((digest, reason or state))
-                seed_corrupt = True
-                continue
-            if unit.kind != "inner":
-                seed_res.append((unit, load_checkpoint_result(cdir)))
-        if seed_missing:
-            missing_by_seed[seed] = seed_missing
-        elif not seed_corrupt:
-            complete.append(seed)
-            results_by_seed[seed] = seed_res
+            seed_res: list[tuple[WorkUnit, CellResult]] = []
+            seed_missing: list[str] = []
+            seed_corrupt = False
+            for unit in all_units:
+                digest = key_digest(unit, ctx.mc_id)
+                cdir = checkpoint_dir(ctx.work_root, digest)
+                if not cdir.is_dir():
+                    label = (
+                        f"{unit.generator}/{unit.regime}/seed{seed}/{unit.cell}/inner{unit.inner_split}"
+                        if unit.kind == "inner"
+                        else f"{unit.generator}/{unit.regime}/seed{seed}/{unit.cell}/{unit.cut}"
+                    )
+                    seed_missing.append(label)
+                    continue
+                fold_sha = digests.expected_fold_sha(unit, spec_by_name)
+                expected = _ExpectedCheckpoint(
+                    digest,
+                    ctx.mc_id,
+                    ctx.reg_sha,
+                    ctx.s_hashes,
+                    fold_sha,
+                    asdict(ctx.cfg),
+                    ctx.n_train,
+                    ctx.n_test,
+                )
+                state, reason = _read_and_check_dir(cdir, expected)
+                if state != "valid":
+                    corrupt.append((digest, reason or state))
+                    seed_corrupt = True
+                    continue
+                if unit.kind != "inner":
+                    seed_res.append((unit, load_checkpoint_result(cdir)))
+            if seed_missing:
+                missing_by_seed[seed] = seed_missing
+            elif not seed_corrupt:
+                complete.append(seed)
+                results_by_seed[seed] = seed_res
+    finally:
+        digests.clear_active()
 
-    return _SeedBlockScan(tuple(complete), results_by_seed, missing_by_seed, tuple(corrupt))
+    return _SeedBlockScan(
+        tuple(complete), results_by_seed, missing_by_seed, tuple(corrupt), digests.outer_meta
+    )
 
 
 def _is_full_t1_registry(registry: Sequence[lgm.CellSpec]) -> bool:
@@ -4662,8 +4699,9 @@ def _build_manifest_dict(mi: _ManifestInputs) -> dict[str, object]:
 def _collect_fold_rows(
     work_root: Path,
     pub_seeds: Sequence[int],
-    fold_cache: Mapping[FoldCacheKey, lgs.GraphFold],
+    fold_meta_by_id: Mapping[tuple[str, str, int], dict[str, str]],
     dims: tuple[int, int],
+    fold_cache: Mapping[FoldCacheKey, lgs.GraphFold] | None = None,
 ) -> tuple[list[dict[str, str]], dict[tuple[str, str, int], dict[str, str]]]:
     n_train, n_test = dims
     fold_rows: list[dict[str, str]] = []
@@ -4671,10 +4709,15 @@ def _collect_fold_rows(
     for seed in pub_seeds:
         for gen in _GENERATORS_ORDER:
             for reg in _REGIMES:
-                fold = fold_cache.get((seed, gen, reg, n_train, n_test))
-                if fold is None:
-                    fold = make_fold_for(gen, reg, seed, n_train=n_train, n_test=n_test)
-                computed = fold_metadata_row(fold, seed)
+                fid = (gen, reg, seed)
+                computed = fold_meta_by_id.get(fid)
+                if computed is None:
+                    fold = (
+                        fold_cache[(seed, gen, reg, n_train, n_test)]
+                        if fold_cache is not None and (seed, gen, reg, n_train, n_test) in fold_cache
+                        else make_fold_for(gen, reg, seed, n_train=n_train, n_test=n_test)
+                    )
+                    computed = fold_metadata_row(fold, seed)
                 rec_path = _fold_record_path(work_root, gen, reg, seed, dims)
                 if rec_path.is_file():
                     try:
@@ -4689,7 +4732,7 @@ def _collect_fold_rows(
                 else:
                     f_row = computed
                 fold_rows.append(f_row)
-                fold_by_id[(gen, reg, seed)] = f_row
+                fold_by_id[fid] = f_row
     return fold_rows, fold_by_id
 
 
@@ -4735,7 +4778,7 @@ def publish(
     mc_id = machine_class_id(mc)
     n_train, n_test = kwargs.get("n_train", syn.B), kwargs.get("n_test", syn.N_TEST)
     cfg = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG)
-    fold_cache: dict[FoldCacheKey, lgs.GraphFold] = dict(kwargs.get("fold_cache") or {})
+    fold_cache = kwargs.get("fold_cache")
 
     seen_classes = _scan_work_machine_classes(work_path)
     if len(seen_classes) > 1 or (seen_classes and seen_classes != {mc_id}):
@@ -4770,7 +4813,9 @@ def publish(
             r.cut,
         ),
     )
-    fold_rows, fold_by_id = _collect_fold_rows(work_path, pub_seeds, fold_cache, (n_train, n_test))
+    fold_rows, fold_by_id = _collect_fold_rows(
+        work_path, pub_seeds, scan.fold_meta_by_id, (n_train, n_test), fold_cache
+    )
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = out_path.parent / f".tmp-publish-{out_path.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}"

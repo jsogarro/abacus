@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import FrozenInstanceError, asdict, is_dataclass, replace
+import gc
 import io
 import json
 import math
@@ -17,6 +18,7 @@ import threading
 import time
 import unittest
 from unittest import mock
+import weakref
 
 import numpy as np
 import torch
@@ -3102,6 +3104,76 @@ class PublishAndSummaryTests(unittest.TestCase):
             self.assertEqual(called["out"], out_dir)
             mc = called["kwargs"]["machine_class"]  # type: ignore[index]
             self.assertEqual(mc.thread_count, 1)
+
+    def test_inspect_and_publish_stream_one_fold_at_a_time(self) -> None:
+        sub_reg = tuple(lgm.cell_spec(n) for n in ("A00", "A0M"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root = root / "work"
+            _seed_synthetic_checkpoints(work_root, sub_reg, lgs.DEV_SEEDS)
+            units = lge.enumerate_t1_work_units(
+                lgs.DEV_SEEDS, registry=sub_reg, batch="all", n_train=_B_TINY, n_test=_N_TEST_TINY
+            )
+
+            orig_outer = lge.make_fold_for
+            orig_inner = lge.make_xfit_inner_fold
+
+            def _run_tracked(fn: object) -> tuple[int, int, int]:
+                outer_refs: list[weakref.ref[lgs.GraphFold]] = []
+                inner_refs: list[weakref.ref[lgs.GraphFold]] = []
+                peak_outer = 0
+                peak_inner = 0
+                outer_calls = 0
+
+                def _track_outer(*args: object, **kwargs: object) -> lgs.GraphFold:
+                    nonlocal peak_outer, outer_calls
+                    gc.collect()
+                    live = sum(1 for r in outer_refs if r() is not None)
+                    peak_outer = max(peak_outer, live)
+                    outer_calls += 1
+                    f = orig_outer(*args, **kwargs)  # type: ignore[arg-type]
+                    outer_refs.append(weakref.ref(f))
+                    return f
+
+                def _track_inner(*args: object, **kwargs: object) -> lgs.GraphFold:
+                    nonlocal peak_inner
+                    gc.collect()
+                    live = sum(1 for r in inner_refs if r() is not None)
+                    peak_inner = max(peak_inner, live)
+                    f = orig_inner(*args, **kwargs)  # type: ignore[arg-type]
+                    inner_refs.append(weakref.ref(f))
+                    return f
+
+                with (
+                    mock.patch.object(lge, "make_fold_for", new=_track_outer),
+                    mock.patch.object(lge, "make_xfit_inner_fold", new=_track_inner),
+                ):
+                    fn()  # type: ignore[operator]
+                gc.collect()
+                self.assertEqual(sum(1 for r in outer_refs if r() is not None), 0)
+                self.assertEqual(sum(1 for r in inner_refs if r() is not None), 0)
+                return peak_outer, peak_inner, outer_calls
+
+            p_out_i, p_in_i, calls_i = _run_tracked(
+                lambda: lge.inspect_checkpoints(units, work_root, registry=sub_reg)
+            )
+            self.assertLessEqual(p_out_i, 1, f"inspect_checkpoints retained {p_out_i} live outer folds")
+            self.assertEqual(p_in_i, 0, f"inspect_checkpoints retained {p_in_i} live inner folds")
+            self.assertEqual(calls_i, 24)
+
+            p_out_p, p_in_p, calls_p = _run_tracked(
+                lambda: lge.publish(
+                    work_root,
+                    root / "out_stream",
+                    seeds=lgs.DEV_SEEDS,
+                    registry=sub_reg,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                )
+            )
+            self.assertLessEqual(p_out_p, 1, f"publish retained {p_out_p} live outer folds")
+            self.assertEqual(p_in_p, 0, f"publish retained {p_in_p} live inner folds")
+            self.assertEqual(calls_p, 24)
 
 
 if __name__ == "__main__":
