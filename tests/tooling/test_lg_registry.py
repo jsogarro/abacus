@@ -628,6 +628,20 @@ class A4PackageTiersAndReplicationTests(unittest.TestCase):
                 "independent_refit_share": 0.4288,
             },
         )
+        self.assertEqual(
+            rep["PkgJ_publication"],
+            {"unique": 18350, "reused": 6270, "incremental": 12080},
+        )
+        self.assertEqual(lgr.GENERATION_VERSION, "a3-rev12-a4-rev5-v1")
+        # A4 rev 5: every gatv2 cell has its matching SC=mean and G=none comparators in PkgJ.
+        pkgj_cstrs = {c.canonical_str for _, c in lgr.iter_tier("PkgJ")}
+        gv2_cells = [c for _, c in lgr.iter_tier("PkgJ") if c.levels["SC"] == "gv2"]
+        self.assertGreater(len(gv2_cells), 0)
+        for gv2_c in gv2_cells:
+            mean_cstr = lgr.canonical_string(lgr.canonicalize(lgr.make_levels(gv2_c.levels, SC="mean")))
+            none_cstr = lgr.canonical_string(lgr.canonicalize(lgr.make_levels(gv2_c.levels, G="none")))
+            self.assertIn(mean_cstr, pkgj_cstrs)
+            self.assertIn(none_cstr, pkgj_cstrs)
 
         self.assertEqual(
             rep["replication_ceiling"],

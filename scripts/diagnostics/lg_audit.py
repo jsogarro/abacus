@@ -1194,24 +1194,45 @@ def _pkg_array_key(row: Mapping[str, str], arr_name: str) -> str:
     )
 
 
+def _parse_pkg_incomplete_count(pub_status: str, prefix: str, expected_total: int) -> int:
+    rest = pub_status.removeprefix(f"{prefix} ")
+    parts = rest.split("/")
+    if len(parts) != 2 or not (parts[0].isdigit() and parts[1].isdigit()):
+        raise AuditError(f"malformed incomplete publication_status {pub_status!r}")
+    k, total = int(parts[0]), int(parts[1])
+    if total != expected_total or not (2 <= k < total):
+        raise AuditError(f"invalid incomplete seed count in {pub_status!r}")
+    return k
+
+
 def _check_pkg_manifest_markers(
     bundle_dir: Path, manifest: Mapping[str, object], *, allow_incomplete: bool
 ) -> None:
     pub_status = str(manifest.get("publication_status", ""))
     raw_seeds = cast(Sequence[int], manifest.get("published_seeds", ()))
     pub_seeds = tuple(sorted(int(s) for s in raw_seeds))
+    raw_exp = cast(Sequence[int] | None, manifest.get("expected_seeds"))
+    exp_seeds = tuple(sorted(int(s) for s in raw_exp)) if raw_exp is not None else _CONFIRM_SEEDS
     if len(pub_seeds) != len(set(pub_seeds)):
         raise AuditError("duplicate seed in package manifest published_seeds")
     if pub_status in _COMPLETE_STATUS_RULES:
         _, want_seeds, marker = _COMPLETE_STATUS_RULES[pub_status]
-        if pub_seeds != want_seeds:
+        if pub_status == "FIXTURE_COMPLETE":
+            if (
+                len(pub_seeds) < 2
+                or pub_seeds != exp_seeds
+                or not set(pub_seeds).issubset(set(_CONFIRM_SEEDS))
+            ):
+                raise AuditError(f"{pub_status} package invalid published_seeds {pub_seeds}")
+        elif pub_seeds != want_seeds:
             raise AuditError(f"{pub_status} package must hold seeds {want_seeds}, got {pub_seeds}")
         _require_exclusive_marker(bundle_dir, marker)
         return
     if pub_status.startswith(("INCOMPLETE ", "FIXTURE_INCOMPLETE ")):
         prefix = "FIXTURE_INCOMPLETE" if pub_status.startswith("FIXTURE_") else "INCOMPLETE"
-        k = _parse_incomplete_count(pub_status, prefix)
-        if len(pub_seeds) != k or not set(pub_seeds).issubset(set(_CONFIRM_SEEDS)):
+        expected_total = len(exp_seeds) if prefix == "FIXTURE_INCOMPLETE" else len(_CONFIRM_SEEDS)
+        k = _parse_pkg_incomplete_count(pub_status, prefix, expected_total)
+        if len(pub_seeds) != k or not set(pub_seeds).issubset(set(exp_seeds)) or not set(exp_seeds).issubset(set(_CONFIRM_SEEDS)):
             raise AuditError(f"{pub_status!r} published_seeds invalid: {pub_seeds}")
         _require_exclusive_marker(bundle_dir, "INCOMPLETE")
         if not allow_incomplete:

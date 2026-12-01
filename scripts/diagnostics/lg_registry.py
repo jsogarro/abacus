@@ -18,7 +18,7 @@ from typing import TypedDict, Unpack
 
 import numpy as np
 
-GENERATION_VERSION = "a3-rev12-a4-rev3-v1"
+GENERATION_VERSION = "a3-rev12-a4-rev5-v1"
 A3_I3_B2: bool = True
 
 T1_GENERATORS: tuple[str, ...] = ("known1hop", "twohop", "falseedge", "screened")
@@ -2020,7 +2020,7 @@ def _count_pkg_j_dependencies(
     j_acc: _TierAccumulator,
     *,
     i3_at_b2: bool,
-) -> dict[str, object]:
+) -> tuple[dict[str, object], dict[str, int]]:
     """Compute A4 rev 4 PkgJ dependency union including B-block size effects' B=109 reference side."""
     comp = _comparator_keys(109, i3_at_b2=i3_at_b2)
     ref_acc = _TierAccumulator(set())
@@ -2046,12 +2046,21 @@ def _count_pkg_j_dependencies(
     j_deps = j_acc.keys | j_acc.control_keys | jref
     h_all = (h_acc.keys | h_acc.control_keys | h28_keys) - t1_keys
     j_inc_execs = SEEDS * len(j_acc.keys - (t1_keys | h_acc.keys | h28_keys))
-    return {
-        "from_PkgH_B109": SEEDS * len((j_deps & h_all) - h28_keys),
-        "from_B_block": SEEDS * len(h28_keys),
-        "size_reference_keys_not_in_J_cells": SEEDS * len(jref - j_acc.keys - j_acc.control_keys),
-        "independent_refit_share": round(SEEDS * len((j_deps & h_all) | h28_keys) / j_inc_execs, 4),
-    }
+    j_pub = j_deps | h28_keys
+    prior_done = t1_keys | h_all
+    return (
+        {
+            "from_PkgH_B109": SEEDS * len((j_deps & h_all) - h28_keys),
+            "from_B_block": SEEDS * len(h28_keys),
+            "size_reference_keys_not_in_J_cells": SEEDS * len(jref - j_acc.keys - j_acc.control_keys),
+            "independent_refit_share": round(SEEDS * len((j_deps & h_all) | h28_keys) / j_inc_execs, 4),
+        },
+        {
+            "unique": SEEDS * len(j_pub),
+            "reused": SEEDS * len(j_pub & prior_done),
+            "incremental": SEEDS * len(j_pub - prior_done),
+        },
+    )
 
 
 def count_a4_packages(*, i3_at_b2: bool = A3_I3_B2) -> dict[str, object]:
@@ -2106,13 +2115,14 @@ def count_a4_packages(*, i3_at_b2: bool = A3_I3_B2) -> dict[str, object]:
         + int(j_rep["incremental"])  # type: ignore[arg-type]
     )
     a3_saved, a3_check = _count_a3_reuse_from_packages(base, t1_keys, pkg_keys, i3_at_b2=i3_at_b2)
-    pkgj_deps = _count_pkg_j_dependencies(t1_keys, h_acc, h28_keys, j_acc, i3_at_b2=i3_at_b2)
+    pkgj_deps, pkgj_pub = _count_pkg_j_dependencies(t1_keys, h_acc, h28_keys, j_acc, i3_at_b2=i3_at_b2)
     return {
         "T1": t1_rep,
         "PkgH": h_rep,
         "PkgH-B": hb_rep,
         "PkgJ": j_rep,
         "PkgJ_dependencies": pkgj_deps,
+        "PkgJ_publication": pkgj_pub,
         "replication_ceiling": {
             "B109_union": SEEDS * len(b109_union),
             "B_block": SEEDS * len(h28_keys),

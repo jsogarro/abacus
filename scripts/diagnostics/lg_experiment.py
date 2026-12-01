@@ -3013,6 +3013,8 @@ class ReplicationAuth:
     pkgj_manifest_path: Path
     lead_list_dir: Path | None = None
     fleet_lead_list_dir: Path | None = None
+    t1_a3_manifest_path: Path | None = None
+    work_root: Path | None = None
 
 
 class SealRunManifestKwargs(TypedDict, total=False):
@@ -3038,6 +3040,36 @@ def _is_hex64(value: str) -> bool:
     return isinstance(value, str) and len(value) == 64 and set(value).issubset(_HEX_CHARS)
 
 
+_REQUIRED_DISCOVERY_FILES: tuple[str, ...] = (
+    "rows.csv",
+    "folds.csv",
+    "arrays.npz",
+    "verdicts.json",
+    "effects.json",
+)
+
+
+def _verify_discovery_bundle_files(mpath: Path, data: Mapping[str, object], expected_tier: str) -> None:
+    bdir = mpath.parent
+    file_hashes = data.get("file_sha256")
+    if not isinstance(file_hashes, Mapping):
+        raise ReplicationGateError(f"{expected_tier} discovery manifest missing file_sha256")
+    for req_name in _REQUIRED_DISCOVERY_FILES:
+        if req_name not in file_hashes:
+            raise ReplicationGateError(
+                f"{expected_tier} discovery manifest missing required file hash {req_name!r}"
+            )
+    for fname, exp_sha in file_hashes.items():
+        fpath = bdir / str(fname)
+        if not fpath.is_file():
+            raise ReplicationGateError(f"{expected_tier} discovery bundle missing file {fname!r}")
+        if hashlib.sha256(fpath.read_bytes()).hexdigest() != str(exp_sha):
+            raise ReplicationGateError(f"{expected_tier} discovery bundle tampered file {fname!r}")
+    expected_eff = _a4_effects_sha256()
+    if str(data.get("effects_sha256", "")) != expected_eff or str(file_hashes.get("effects.json", "")) != expected_eff:
+        raise ReplicationGateError(f"{expected_tier} discovery bundle effects.json disagrees with frozen A4 effects")
+
+
 def _hash_discovery_manifest(path: Path, expected_tier: str) -> str:
     mpath = Path(path)
     if not mpath.is_file():
@@ -3051,23 +3083,67 @@ def _hash_discovery_manifest(path: Path, expected_tier: str) -> str:
         raise ReplicationGateError(
             f"discovery manifest {mpath} tier {data.get('tier')!r} != {expected_tier!r}"
         )
+    pub_status = str(data.get("publication_status", ""))
+    if not pub_status or pub_status == "TAMPERED":
+        raise ReplicationGateError(f"invalid publication_status {pub_status!r} in {mpath}")
+    _verify_discovery_bundle_files(mpath, data, expected_tier)
     return hashlib.sha256(raw).hexdigest()
+
+
+@functools.lru_cache(maxsize=1)
+def _frozen_effects_by_id() -> Mapping[str, object]:
+    import lg_readings as lgread
+
+    return MappingProxyType({e.effect_id: e for e in lgread.build_a4_effect_list()})
+
+
+@functools.lru_cache(maxsize=1)
+def _a4_discovery_cell_set() -> frozenset[str]:
+    cells: set[str] = set()
+    for t in ("PkgH", "PkgH-B", "PkgJ"):
+        for _, entry in lgr.iter_tier(t):
+            cells.add(entry.canonical_str)
+    return frozenset(cells)
+
+
+def _verify_one_effect_lead_frozen(ld: object) -> None:
+    import lg_readings as lgread
+
+    lead = cast(lgread.LeadSpec, ld)
+    spec_obj = _frozen_effects_by_id().get(lead.lead_id)
+    if spec_obj is None:
+        raise ReplicationGateError(
+            f"effect lead {lead.lead_id!r} is not in the frozen A4 effect list"
+        )
+    spec = cast(lgread.EffectSpec, spec_obj)
+    if (
+        lead.cell != spec.cell_a_canonical
+        or lead.comparator != spec.cell_b_canonical
+        or lead.generator != spec.generator
+        or lead.regime != spec.regime
+        or lead.sample_size_a != spec.cell_a_sample_size
+        or lead.sample_size_b != spec.cell_b_sample_size
+    ):
+        raise ReplicationGateError(
+            f"effect lead {lead.lead_id!r} endpoints/panel disagree with frozen A4 EffectSpec"
+        )
 
 
 def _verify_lead_list_supports(leads: Sequence[object]) -> None:
     import lg_readings as lgread
 
+    valid_cells = _a4_discovery_cell_set()
     for item in leads:
         ld = cast(lgread.LeadSpec, item)
         if ld.kind == "cell":
-            if not ld.cell.startswith("X."):
-                raise ReplicationGateError(f"non-canonical cell lead {ld.cell!r}")
-            expected = lgread.cell_fit_key_support(ld.cell, lgr.A3_GENERATORS)
+            if ld.cell not in valid_cells:
+                raise ReplicationGateError(f"cell lead {ld.cell!r} is not in A4 discovery packages")
+            gens = tuple(g for g in ld.generator.split(",") if g)
+            if not gens or not set(gens).issubset(set(lgr.A3_GENERATORS)):
+                raise ReplicationGateError(f"cell lead {ld.lead_id!r} has invalid generators {ld.generator!r}")
+            expected = lgread.cell_fit_key_support(ld.cell, gens, sample_size=ld.sample_size_a)
         elif ld.kind == "effect":
-            if not ld.cell.startswith("X.") or not ld.comparator.startswith("X."):
-                raise ReplicationGateError(
-                    f"non-canonical effect lead endpoints: {ld.cell!r} vs {ld.comparator!r}"
-                )
+            _verify_one_effect_lead_frozen(ld)
             expected = lgread.effect_fit_key_support(
                 ld.cell,
                 ld.comparator,
@@ -3086,7 +3162,7 @@ def _verify_lead_list_supports(leads: Sequence[object]) -> None:
 def _load_and_check_sealed_lead_list(
     lead_dir: Path,
     bundle_digests: Mapping[str, str],
-    eff_sha: str | None,
+    eff_sha: str,
     *,
     expected_seeds: tuple[int, ...] | None = None,
 ) -> tuple[str, str]:
@@ -3171,11 +3247,16 @@ def seal_run_manifest(
         "PkgH": _hash_discovery_manifest(discovery_manifests["PkgH"], "PkgH"),
         "PkgJ": _hash_discovery_manifest(discovery_manifests["PkgJ"], "PkgJ"),
     }
-    eff_sha = kwargs.get("effects_sha256")
+    frozen_eff_sha = _a4_effects_sha256()
+    req_eff_sha = kwargs.get("effects_sha256")
+    if req_eff_sha is not None and req_eff_sha != frozen_eff_sha:
+        raise ReplicationGateError(
+            f"effects_sha256 {req_eff_sha!r} disagrees with frozen A4 effects {frozen_eff_sha!r}"
+        )
     ldir = Path(lead_list_dir)
-    lead_sha, sealed_eff_sha = _load_and_check_sealed_lead_list(ldir, bundle_digests, eff_sha)
+    lead_sha, sealed_eff_sha = _load_and_check_sealed_lead_list(ldir, bundle_digests, frozen_eff_sha)
     fleet_o7, fleet_seeds, fleet_dir_str, fleet_sha, a4_imp_sha = _resolve_fleet_manifest_fields(
-        kwargs, bundle_digests, eff_sha
+        kwargs, bundle_digests, frozen_eff_sha
     )
 
     payload: dict[str, object] = {
@@ -3339,6 +3420,23 @@ def verify_replication_auth(auth: ReplicationAuth) -> _VerifiedReplicationState:
         "PkgH": _hash_discovery_manifest(auth.pkgh_manifest_path, "PkgH"),
         "PkgJ": _hash_discovery_manifest(auth.pkgj_manifest_path, "PkgJ"),
     }
+    if auth.t1_a3_manifest_path is not None:
+        import lg_audit as lga
+
+        try:
+            lga.audit_package_bundle(
+                auth.pkgh_manifest_path.parent,
+                t1_a3_manifest_path=auth.t1_a3_manifest_path,
+                work_root=auth.work_root,
+            )
+            lga.audit_package_bundle(
+                auth.pkgj_manifest_path.parent,
+                t1_a3_manifest_path=auth.t1_a3_manifest_path,
+                prior_bundle_dirs={"PkgH": auth.pkgh_manifest_path.parent},
+                work_root=auth.work_root,
+            )
+        except lga.AuditError as exc:
+            raise ReplicationGateError(f"discovery bundle audit failed: {exc}") from exc
     recorded_bundles = cast(Mapping[str, str], rm.get("discovery_bundle_digests", {}))
     if dict(recorded_bundles) != actual_bundles:
         raise ReplicationGateError(
@@ -3347,8 +3445,12 @@ def verify_replication_auth(auth: ReplicationAuth) -> _VerifiedReplicationState:
     approval_digest = str(rm.get("approval_digest", ""))
     if not _is_hex64(approval_digest):
         raise ReplicationGateError(f"invalid approval_digest in run manifest: {approval_digest!r}")
+    frozen_eff_sha = _a4_effects_sha256()
     eff_raw = rm.get("effects_sha256")
-    eff_sha = None if eff_raw is None else str(eff_raw)
+    if str(eff_raw or "") != frozen_eff_sha:
+        raise ReplicationGateError(
+            f"run manifest effects_sha256 {eff_raw!r} disagrees with frozen A4 effects {frozen_eff_sha!r}"
+        )
 
     a4_approval: object | None = None
     a4_tokens: frozenset[str] = frozenset()
@@ -3358,7 +3460,7 @@ def verify_replication_auth(auth: ReplicationAuth) -> _VerifiedReplicationState:
         if not ldir_raw or not _is_hex64(lead_sha):
             raise ReplicationGateError("run manifest missing lead_list_dir or lead_list_sha256")
         a4_approval, a4_tokens = _verify_one_lead_approval(
-            Path(str(ldir_raw)), lead_sha, approval_digest, actual_bundles, eff_sha
+            Path(str(ldir_raw)), lead_sha, approval_digest, actual_bundles, frozen_eff_sha
         )
 
     fleet_approval: object | None = None
@@ -3373,7 +3475,7 @@ def verify_replication_auth(auth: ReplicationAuth) -> _VerifiedReplicationState:
                 "run manifest missing fleet_lead_list_dir or fleet_lead_list_sha256 for O7"
             )
         fleet_approval, fleet_tokens = _verify_one_lead_approval(
-            Path(str(fdir_raw)), fleet_sha, approval_digest, actual_bundles, eff_sha
+            Path(str(fdir_raw)), fleet_sha, approval_digest, actual_bundles, frozen_eff_sha
         )
 
     return _VerifiedReplicationState(
@@ -4373,8 +4475,19 @@ def _resolve_fleet_cli_units(
     if args.assignment_table is None and args.box_id is None:
         if args.tier not in lgr.EXECUTABLE_TIERS:
             raise ValueError(f"tier {args.tier!r} is not executable; allowed: {lgr.EXECUTABLE_TIERS}")
+        inc_only = bool(args.incremental_only)
+        if args.tier == "PkgJ":
+            priors = _parse_prior_manifests(args.prior_manifest)
+            if "PkgH" not in priors:
+                raise ValueError(
+                    "PkgJ dispatch requires --prior-manifest PkgH=PATH pointing to sealed PkgH manifest.json"
+                )
+            _, prior_bundles = _verify_prior_package_manifests("PkgJ", priors, machine_class_id(mc))
+            if not prior_bundles["PkgH"].has_b_block:
+                raise ValueError("PkgJ dispatch requires sealed PkgH bundle to include B-block cells")
+            inc_only = True
         units = enumerate_tier_work_units(
-            args.tier, seeds, batch=args.batch, incremental_only=args.incremental_only
+            args.tier, seeds, batch=args.batch, incremental_only=inc_only
         )
         return units, None, None
     if args.assignment_table is None or not args.box_id:
@@ -6491,7 +6604,7 @@ def _compute_registry_unit_result(
 PACKAGE_TIERS: tuple[str, ...] = ("PkgH", "PkgH-B", "PkgJ")
 _T1_A3_MANIFEST_VERSION = "lg-t1-a3-manifest-v1"
 _PACKAGE_BUNDLE_SCHEMA_VERSION = "lg-package-bundle-v1"
-_PACKAGE_FOLD_COLS: tuple[str, ...] = ("n_train", *_FOLD_CSV_COLS)
+_PACKAGE_FOLD_COLS: tuple[str, ...] = ("n_train", "heldout_sha256", *_FOLD_CSV_COLS)
 _PACKAGE_ROW_COLS: tuple[str, ...] = (
     "role",
     "cell",
@@ -6506,6 +6619,7 @@ _PACKAGE_ROW_COLS: tuple[str, ...] = (
     "key_digest",
     "fold_sha256",
     "y_test_sha256",
+    "heldout_sha256",
     "status",
     "mse_raw",
     "mse_calibrated",
@@ -6735,34 +6849,92 @@ def _manifest_authenticated_digests(mdata: Mapping[str, object]) -> set[str]:
     return digests
 
 
+@dataclass(frozen=True)
+class _AuthenticatedPriorBundle:
+    tier: str
+    bundle_dir: Path
+    manifest_sha256: str
+    manifest: Mapping[str, object]
+    rows: tuple[dict[str, str], ...]
+    arrays: Mapping[str, np.ndarray]
+    authenticated_digests: frozenset[str]
+    published_seeds: tuple[int, ...]
+    skipped_seeds: tuple[int, ...]
+    has_b_block: bool
+
+
+def _verify_prior_bundle_files(ptier: str, bdir: Path, mdata: Mapping[str, object]) -> None:
+    file_hashes = mdata.get("file_sha256")
+    if not isinstance(file_hashes, Mapping):
+        raise PublishError(f"prior bundle {ptier} manifest missing file_sha256")
+    for req_file in _REQUIRED_DISCOVERY_FILES:
+        if req_file not in file_hashes:
+            raise PublishError(f"prior bundle {ptier} missing required file hash {req_file!r}")
+    for fname, exp_sha in file_hashes.items():
+        fpath = bdir / str(fname)
+        if not fpath.is_file():
+            raise PublishError(f"prior bundle {ptier} missing file {fname!r}")
+        if hashlib.sha256(fpath.read_bytes()).hexdigest() != str(exp_sha):
+            raise PublishError(f"prior bundle {ptier} file SHA-256 mismatch for {fname!r}")
+    if str(file_hashes.get("effects.json", "")) != _a4_effects_sha256():
+        raise PublishError(f"prior bundle {ptier} effects.json disagrees with frozen A4 effects")
+
+
+def _load_authenticated_prior_bundle(
+    ptier: str, mp: Path, mc_id: str
+) -> tuple[dict[str, str], _AuthenticatedPriorBundle]:
+    if not mp.is_file():
+        raise PublishError(f"missing prior bundle manifest for {ptier}: {mp}")
+    mbytes = mp.read_bytes()
+    mdata = cast(dict[str, object], json.loads(mbytes.decode("utf-8")))
+    if mdata.get("tier") != ptier:
+        raise PublishError(f"prior manifest tier mismatch: expected {ptier!r}, got {mdata.get('tier')!r}")
+    if mdata.get("machine_class_id") != mc_id:
+        raise PublishError(
+            f"prior bundle {ptier} machine_class_id {mdata.get('machine_class_id')!r} != {mc_id!r}"
+        )
+    bdir = mp.parent
+    _verify_prior_bundle_files(ptier, bdir, mdata)
+
+    with (bdir / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+        prior_rows = tuple(dict(r) for r in csv.DictReader(fh))
+    with np.load(bdir / "arrays.npz", allow_pickle=False) as npz:
+        prior_arrays = {k: np.asarray(npz[k]) for k in npz.files}
+    pub_seeds = tuple(int(s) for s in cast(Sequence[int], mdata.get("published_seeds", ())))
+    skipped = tuple(int(s) for s in cast(Sequence[int], mdata.get("skipped_incomplete_seeds", ())))
+    has_b = any(int(r["sample_size"]) > syn.B for r in prior_rows)
+    msha = hashlib.sha256(mbytes).hexdigest()
+    meta = {"manifest_sha256": msha, "machine_class_id": mc_id}
+    bundle = _AuthenticatedPriorBundle(
+        tier=ptier,
+        bundle_dir=bdir,
+        manifest_sha256=msha,
+        manifest=mdata,
+        rows=prior_rows,
+        arrays=prior_arrays,
+        authenticated_digests=frozenset(_manifest_authenticated_digests(mdata)),
+        published_seeds=pub_seeds,
+        skipped_seeds=skipped,
+        has_b_block=has_b,
+    )
+    return meta, bundle
+
+
 def _verify_prior_package_manifests(
     tier: str,
     prior_manifests: Mapping[str, Path] | None,
     mc_id: str,
-) -> tuple[dict[str, dict[str, str]], dict[str, set[str]]]:
+) -> tuple[dict[str, dict[str, str]], dict[str, _AuthenticatedPriorBundle]]:
     priors = dict(prior_manifests or {})
     if tier == "PkgJ" and "PkgH" not in priors:
         raise PublishError("PkgJ publication requires prior_manifests['PkgH'] pointing to PkgH manifest.json")
     verified: dict[str, dict[str, str]] = {}
-    prior_digests: dict[str, set[str]] = {}
+    bundles: dict[str, _AuthenticatedPriorBundle] = {}
     for ptier, ppath in sorted(priors.items()):
-        mp = Path(ppath)
-        if not mp.is_file():
-            raise PublishError(f"missing prior bundle manifest for {ptier}: {mp}")
-        mbytes = mp.read_bytes()
-        mdata = cast(dict[str, object], json.loads(mbytes.decode("utf-8")))
-        if mdata.get("tier") != ptier:
-            raise PublishError(f"prior manifest tier mismatch: expected {ptier!r}, got {mdata.get('tier')!r}")
-        if mdata.get("machine_class_id") != mc_id:
-            raise PublishError(
-                f"prior bundle {ptier} machine_class_id {mdata.get('machine_class_id')!r} != {mc_id!r}"
-            )
-        verified[ptier] = {
-            "manifest_sha256": hashlib.sha256(mbytes).hexdigest(),
-            "machine_class_id": mc_id,
-        }
-        prior_digests[ptier] = _manifest_authenticated_digests(mdata)
-    return verified, prior_digests
+        meta, bundle = _load_authenticated_prior_bundle(ptier, Path(ppath), mc_id)
+        verified[ptier] = meta
+        bundles[ptier] = bundle
+    return verified, bundles
 
 
 def _head_only_label_for_an(an_level: str) -> str:
@@ -6904,11 +7076,13 @@ def _requests_for_package_cell(cell: lgr.CellEntry) -> list[_PkgSpecRequest]:
 
 def _pkg_result_to_row(
     req: _PkgSpecRequest,
-    owner_tier: str,
-    digest: str,
+    owner_digest: tuple[str, str],
     res: CellResult,
     seed: int,
+    *,
+    heldout_sha256: str = "",
 ) -> dict[str, str]:
+    owner_tier, digest = owner_digest
     is_ok = res.status == _STATUS_OK
     return {
         "role": req.role,
@@ -6924,6 +7098,7 @@ def _pkg_result_to_row(
         "key_digest": digest,
         "fold_sha256": res.fold_sha256,
         "y_test_sha256": res.y_test_sha256,
+        "heldout_sha256": heldout_sha256,
         "status": res.status,
         "mse_raw": _fmt_float(res.mse_raw) if is_ok else "",
         "mse_calibrated": _fmt_float(res.mse_calibrated) if is_ok else "",
@@ -7195,7 +7370,16 @@ def _compute_closed_form_head_result(
     label = _head_only_label_for_an(anchor)
     digest = hashlib.sha256(
         json.dumps(
-            ["closed_form_head", anchor, fold.generator, fold.kind, seed, len(fold.y_train), len(fold.y_test)],
+            [
+                "closed_form_head",
+                anchor,
+                fold.generator,
+                fold.kind,
+                seed,
+                len(fold.y_train),
+                len(fold.y_test),
+                fold.fold_sha256,
+            ],
             separators=(",", ":"),
         ).encode("utf-8")
     ).hexdigest()
@@ -7404,10 +7588,11 @@ def _resolve_one_pkg_request(
         fk_fold = (seed, req.fit_key.generator, req.fit_key.regime, req.fit_key.sample_size, n_test)
         fold = fold_cache[fk_fold]
         res = _assemble_pkg_shrunk_result(fold, res, inner_res, req.s_level, req.cell_label)
+        base_digest = digest
         inner_digests = [str(d["key_digest"]) for r, d, _ in dep_records if r == "inner"]
         digest = hashlib.sha256(
             json.dumps(
-                ["shrunk_derived", req.s_level, digest, inner_digests],
+                ["shrunk_derived", req.s_level, base_digest, inner_digests],
                 separators=(",", ":"),
             ).encode("utf-8")
         ).hexdigest()
@@ -7417,6 +7602,7 @@ def _resolve_one_pkg_request(
                 {
                     "fit_key": _fit_key_canonical_str(req.fit_key.base_key()),
                     "key_digest": digest,
+                    "base_key_digest": base_digest,
                     "owner_tier": owner,
                     "seed": seed,
                     "s_level": req.s_level,
@@ -7426,6 +7612,79 @@ def _resolve_one_pkg_request(
             )
         )
     return res, digest, owner, dep_records
+
+
+def _collect_one_pkg_seed(
+    work_path: Path,
+    requests: Sequence[_PkgSpecRequest],
+    seed: int,
+    req_ctx: tuple[
+        MachineClass,
+        str,
+        syn.FitConfig,
+        int,
+        dict[FoldCacheKey, lgs.GraphFold],
+        dict[tuple[FoldCacheKey, int, int], lgs.GraphFold],
+        Mapping[str, object],
+        tuple[str, str, dict[str, str]],
+    ],
+    pending_shrunk: dict[str, set[str]],
+) -> tuple[
+    list[dict[str, str]],
+    dict[str, np.ndarray],
+    set[tuple[str, str, int, int]],
+    list[tuple[str, dict[str, object], str]],
+]:
+    _, _, _, n_test, fold_cache, _, _, _ = req_ctx
+    seed_rows: list[dict[str, str]] = []
+    seed_arrays: dict[str, np.ndarray] = {}
+    seed_fks: set[tuple[str, str, int, int]] = set()
+    seed_deps: list[tuple[str, dict[str, object], str]] = []
+    seen_seed: set[tuple[str, str, str, str, int, int, int, str]] = set()
+    for req in requests:
+        rkey = (
+            req.role, req.cell_label, req.fit_key.generator, req.fit_key.regime,
+            seed, req.fit_key.sample_size, req.fit_key.draw, req.fit_key.edge_token,
+        )
+        if rkey in seen_seed:
+            continue
+        seen_seed.add(rkey)
+        try:
+            res, digest, owner, dep_recs = _resolve_one_pkg_request(work_path, req, seed, req_ctx)
+        except _MissingInnerCheckpointError as miss:
+            # A4 rev 4 4.2: missing xs/xr inner checkpoint -> pending, never fall back to s0.
+            pending_shrunk.setdefault(miss.cell_label, set()).add(miss.digest)
+            continue
+        fk_fold: FoldCacheKey = (
+            seed, req.fit_key.generator, req.fit_key.regime, req.fit_key.sample_size, n_test
+        )
+        fold = fold_cache.get(fk_fold)
+        if fold is None:
+            fold = make_fold_for(
+                req.fit_key.generator,
+                req.fit_key.regime,
+                seed,
+                n_train=req.fit_key.sample_size,
+                n_test=n_test,
+            )
+            fold_cache[fk_fold] = fold
+        row = _pkg_result_to_row(
+            req, (owner, digest), res, seed, heldout_sha256=lgs.heldout_sha256(fold)
+        )
+        seed_rows.append(row)
+        seed_fks.add((req.fit_key.generator, req.fit_key.regime, seed, req.fit_key.sample_size))
+        if req.closed_form_head is not None:
+            fpref = f"fold_head__{req.fit_key.generator}__{req.fit_key.regime}__seed{seed}__b{req.fit_key.sample_size}"
+            seed_arrays[f"{fpref}__f_train"] = np.asarray(fold.f_train, dtype=np.float32)
+            seed_arrays[f"{fpref}__y_train"] = np.asarray(fold.y_train, dtype=np.float32)
+            seed_arrays[f"{fpref}__f_test"] = np.asarray(fold.f_test, dtype=np.float32)
+        for aname in (_PUBLISHED_OK_ARRAYS if res.status == _STATUS_OK else _PUBLISHED_FAILED_ARRAYS):
+            val = getattr(res, aname)
+            if val is None:
+                raise PublishError(f"missing array {aname} in checkpoint {digest}")
+            seed_arrays[_pkg_array_key(row, aname)] = np.asarray(val)
+        seed_deps.extend(dep_recs)
+    return seed_rows, seed_arrays, seed_fks, seed_deps
 
 
 def _resolve_pkg_seed_data(
@@ -7468,35 +7727,10 @@ def _resolve_pkg_seed_data(
     pending_shrunk: dict[str, set[str]] = {}
 
     for seed in pub_seeds:
-        seed_rows: list[dict[str, str]] = []
-        seed_arrays: dict[str, np.ndarray] = {}
-        seed_fks: set[tuple[str, str, int, int]] = set()
-        seed_deps: list[tuple[str, dict[str, object], str]] = []
-        seen_seed: set[tuple[str, str, str, str, int, int, int, str]] = set()
         try:
-            for req in requests:
-                rkey = (
-                    req.role, req.cell_label, req.fit_key.generator, req.fit_key.regime,
-                    seed, req.fit_key.sample_size, req.fit_key.draw, req.fit_key.edge_token,
-                )
-                if rkey in seen_seed:
-                    continue
-                seen_seed.add(rkey)
-                try:
-                    res, digest, owner, dep_recs = _resolve_one_pkg_request(work_path, req, seed, req_ctx)
-                except _MissingInnerCheckpointError as miss:
-                    # A4 rev 4 4.2: missing xs/xr inner checkpoint -> pending, never fall back to s0.
-                    pending_shrunk.setdefault(miss.cell_label, set()).add(miss.digest)
-                    continue
-                row = _pkg_result_to_row(req, owner, digest, res, seed)
-                seed_rows.append(row)
-                seed_fks.add((req.fit_key.generator, req.fit_key.regime, seed, req.fit_key.sample_size))
-                for aname in (_PUBLISHED_OK_ARRAYS if res.status == _STATUS_OK else _PUBLISHED_FAILED_ARRAYS):
-                    val = getattr(res, aname)
-                    if val is None:
-                        raise PublishError(f"missing array {aname} in checkpoint {digest}")
-                    seed_arrays[_pkg_array_key(row, aname)] = np.asarray(val)
-                seed_deps.extend(dep_recs)
+            seed_rows, seed_arrays, seed_fks, seed_deps = _collect_one_pkg_seed(
+                work_path, requests, seed, req_ctx, pending_shrunk
+            )
         except FileNotFoundError:
             if not allow_incomplete:
                 raise
@@ -7525,132 +7759,6 @@ def _resolve_pkg_seed_data(
     )
 
 
-def _resolve_one_b_size_dep(
-    work_path: Path,
-    b_cell: lgr.CellEntry,
-    pub_seeds: tuple[int, ...],
-    ctx: tuple[
-        MachineClass,
-        syn.FitConfig,
-        int,
-        dict[FoldCacheKey, lgs.GraphFold],
-        dict[tuple[FoldCacheKey, int, int], lgs.GraphFold],
-        Mapping[str, object],
-        tuple[str, str, Mapping[str, str]],
-    ],
-) -> tuple[dict[str, object], set[str]]:
-    mc, cfg, n_test, fold_cache, inner_cache, t1_a3, prov = ctx
-    mc_id = machine_class_id(mc)
-    requests = _requests_for_package_cell(b_cell)
-    seen: set[tuple[str, str, str, str, int, int, int, str]] = set()
-    resolved: set[str] = set()
-    missing: set[str] = set()
-    for seed in pub_seeds:
-        for req in requests:
-            rkey = (
-                req.role, req.cell_label, req.fit_key.generator, req.fit_key.regime,
-                seed, req.fit_key.sample_size, req.fit_key.draw, req.fit_key.edge_token,
-            )
-            if rkey in seen:
-                continue
-            seen.add(rkey)
-            eff_unit = _bind_unit(
-                work_unit_for_fit_key(req.fit_key, seed, levels=req.levels), cfg, n_test
-            )
-            digest = key_digest(eff_unit, mc_id)
-            try:
-                resolve_checkpoint_for_fit_key(
-                    work_path, req.fit_key, seed, mc,
-                    levels=req.levels, cfg=cfg, n_test=n_test,
-                    fold_cache=fold_cache, inner_cache=inner_cache, t1_a3_manifest=t1_a3,
-                    _provenance=prov,
-                )
-            except FileNotFoundError:
-                missing.add(digest)
-            except CorruptCheckpointError as exc:
-                raise PublishError(str(exc)) from exc
-            else:
-                resolved.add(digest)
-    entry: dict[str, object] = {
-        "b_cell": b_cell.canonical_str,
-        "status": "ok" if not missing else "pending",
-        "resolved_key_digests": sorted(resolved),
-        "missing_key_digests": sorted(missing),
-    }
-    return entry, resolved
-
-
-def _resolve_pkg_size_effect_deps(
-    work_path: Path,
-    cells: Sequence[lgr.CellEntry],
-    pub_seeds: tuple[int, ...],
-    ctx: tuple[
-        MachineClass,
-        syn.FitConfig,
-        int,
-        dict[FoldCacheKey, lgs.GraphFold],
-        Mapping[str, object],
-    ],
-) -> tuple[dict[str, dict[str, object]], set[str]]:
-    mc, cfg, n_test, fold_cache, t1_a3 = ctx
-    reg_sha = lgm.registry_sha256(lgm.REGISTRY)
-    app_sha = applicability_sha256(build_applicability(lgm.REGISTRY))
-    prov = (
-        reg_sha,
-        _a4_registry_sha256(reg_sha, app_sha),
-        script_source_hashes(),
-    )
-    by_levels = {
-        tuple(sorted(c.levels.items())): c.canonical_str
-        for c in cells
-        if c.sample_size == syn.B and c.levels["G"] != "zero"
-    }
-    b_matches: dict[str, list[lgr.CellEntry]] = {}
-    for _, b_cell in lgr.iter_tier("PkgH-B"):
-        if b_cell.levels["G"] == "zero":
-            continue
-        base_cstr = by_levels.get(tuple(sorted(b_cell.levels.items())))
-        if base_cstr is not None:
-            b_matches.setdefault(base_cstr, []).append(b_cell)
-
-    size_effects: dict[str, dict[str, object]] = {}
-    all_b_digests: set[str] = set()
-    inner_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold] = {}
-    full_ctx = (mc, cfg, n_test, fold_cache, inner_cache, t1_a3, prov)
-    for base_cstr, b_cells in sorted(b_matches.items()):
-        by_size: dict[str, dict[str, object]] = {}
-        for b_cell in sorted(b_cells, key=lambda c: c.sample_size):
-            rec, resolved = _resolve_one_b_size_dep(work_path, b_cell, pub_seeds, full_ctx)
-            by_size[str(b_cell.sample_size)] = rec
-            all_b_digests.update(resolved)
-        all_ok = all(rec["status"] == "ok" for rec in by_size.values())
-        size_effects[base_cstr] = {
-            "base_cell": base_cstr,
-            "status": "ok" if all_ok else "pending",
-            "by_sample_size": by_size,
-        }
-    return size_effects, all_b_digests
-
-
-def _resolve_pkg_pub_status(
-    expected_seeds: tuple[int, ...], *, is_full_pkg: bool, allow_incomplete: bool
-) -> tuple[str, str]:
-    if expected_seeds == lgs.DEV_SEEDS:
-        return ("DEV_COMPLETE" if is_full_pkg else "FIXTURE_DEV_COMPLETE"), (
-            "COMPLETE" if is_full_pkg else "FIXTURE_COMPLETE"
-        )
-    if expected_seeds == lgs.CONFIRM_SEEDS:
-        return ("COMPLETE" if is_full_pkg else "FIXTURE_COMPLETE"), (
-            "COMPLETE" if is_full_pkg else "FIXTURE_COMPLETE"
-        )
-    if allow_incomplete and 2 <= len(expected_seeds) < len(lgs.CONFIRM_SEEDS) and set(
-        expected_seeds
-    ).issubset(set(lgs.CONFIRM_SEEDS)):
-        prefix = "INCOMPLETE" if is_full_pkg else "FIXTURE_INCOMPLETE"
-        return f"{prefix} {len(expected_seeds)}/{len(lgs.CONFIRM_SEEDS)}", "INCOMPLETE"
-    raise PublishError(f"unsupported package seed set {expected_seeds}")
-
-
 def _collect_pkg_fold_rows(
     fold_keys: set[tuple[str, str, int, int]],
     fold_cache: Mapping[FoldCacheKey, lgs.GraphFold],
@@ -7664,7 +7772,13 @@ def _collect_pkg_fold_rows(
         fold = fold_cache.get((seed, gen, reg, n_train, n_test))
         if fold is None:
             fold = make_fold_for(gen, reg, seed, n_train=n_train, n_test=n_test)
-        out.append({"n_train": str(n_train), **fold_metadata_row(fold, seed)})
+        out.append(
+            {
+                "n_train": str(n_train),
+                "heldout_sha256": lgs.heldout_sha256(fold),
+                **fold_metadata_row(fold, seed),
+            }
+        )
     return out
 
 
@@ -7681,11 +7795,17 @@ def _build_effect_outcome_maps(
 
     grouped: dict[tuple[str, str, str, int, int], list[Mapping[str, str]]] = {}
     y_by_fold: dict[tuple[str, str, int, int], np.ndarray] = {}
+    seen_row_keys: set[tuple[str, str, str, int, int, int, str]] = set()
     for r in rows:
         if r["role"] not in {"cell", "primary_control", "matched_v1", "p11", "twin"}:
             continue
-        bsize, seed = int(r["sample_size"]), int(r["seed"])
-        gk = (r["canonical_str"], r["generator"], r["regime"], seed, bsize)
+        bsize, seed, draw = int(r["sample_size"]), int(r["seed"]), int(r["draw"])
+        base_cstr = r["canonical_str"].split("@", 1)[0]
+        rkey = (base_cstr, r["generator"], r["regime"], seed, bsize, draw, r["key_digest"])
+        if rkey in seen_row_keys:
+            continue
+        seen_row_keys.add(rkey)
+        gk = (base_cstr, r["generator"], r["regime"], seed, bsize)
         grouped.setdefault(gk, []).append(r)
         fk = (r["generator"], r["regime"], seed, bsize)
         if fk not in y_by_fold:
@@ -7704,6 +7824,9 @@ def _build_effect_outcome_maps(
         if all_ok:
             preds = [np.asarray(arrays[_pkg_array_key(r, "pred_raw")], dtype=np.float64) for r in drows]
             pred_map[(cstr, gen, reg, seed, bsize)] = preds[0] if len(preds) == 1 else np.mean(preds, axis=0)
+        h_sha = drows[0].get("heldout_sha256", "")
+        if not h_sha:
+            raise PublishError(f"row for {cstr} seed {seed} missing heldout_sha256")
         outcomes.append(
             lgread.SeedOutcome(
                 cell=cstr,
@@ -7715,7 +7838,7 @@ def _build_effect_outcome_maps(
                 mse=mse_v,
                 ratio=rat_v,
                 share=sh_v,
-                heldout_sha256=drows[0]["y_test_sha256"],
+                heldout_sha256=h_sha,
                 sample_size=bsize,
             )
         )
@@ -7723,22 +7846,34 @@ def _build_effect_outcome_maps(
 
 
 def _evaluate_pkg_frozen_effects(
+    tier: str,
     rows: Sequence[Mapping[str, str]],
     arrays: Mapping[str, np.ndarray],
     pub_seeds: tuple[int, ...],
+    *,
+    is_full_pkg: bool = False,
 ) -> tuple[bytes, str, dict[str, object]]:
     import lg_readings as lgread
 
-    effects = lgread.build_a4_effect_list()
-    eff_bytes = lgread.effects_json_bytes(effects)
-    eff_sha = lgread.effects_sha256(effects)
+    all_effects = lgread.build_a4_effect_list()
+    eff_bytes = lgread.effects_json_bytes(all_effects)
+    eff_sha = lgread.effects_sha256(all_effects)
+    pkg_effects = [e for e in all_effects if e.package == tier]
     outcomes, present, y_by_fold, pred_map = _build_effect_outcome_maps(rows, arrays)
     applicable = [
         e
-        for e in effects
+        for e in pkg_effects
         if (e.cell_a_canonical, e.cell_a_sample_size) in present
         and (e.cell_b_canonical, e.cell_b_sample_size) in present
     ]
+    if is_full_pkg and len(applicable) != len(pkg_effects):
+        missing = next(
+            e.effect_id
+            for e in pkg_effects
+            if (e.cell_a_canonical, e.cell_a_sample_size) not in present
+            or (e.cell_b_canonical, e.cell_b_sample_size) not in present
+        )
+        raise PublishError(f"full {tier} bundle missing endpoint(s) for frozen effect {missing!r}")
     evals = (
         lgread.evaluate_frozen_effects(
             applicable,
@@ -7750,7 +7885,9 @@ def _evaluate_pkg_frozen_effects(
         else ()
     )
     summary: dict[str, object] = {
-        "n_frozen_effects": len(effects),
+        "package": tier,
+        "n_frozen_effects": len(all_effects),
+        "n_package_effects": len(pkg_effects),
         "n_evaluated": len(evals),
         "evaluated": {
             ev.spec.effect_id: {
@@ -7761,11 +7898,228 @@ def _evaluate_pkg_frozen_effects(
                 "ci_high": ev.summary.ci_high,
                 "tie_status": ev.tie_status,
                 "pairing": ev.pairing_label,
+                "n_seeds": ev.summary.k,
             }
             for ev in evals
         },
     }
     return eff_bytes, eff_sha, summary
+
+
+def _assert_one_local_pkgh_row(
+    r: Mapping[str, str],
+    sr: Mapping[str, str] | None,
+    collected_arrays: Mapping[str, np.ndarray],
+    sealed_arrays: Mapping[str, np.ndarray],
+) -> None:
+    if sr is None:
+        raise PublishError(f"PkgJ reads PkgH key {r['key_digest']} absent from cited PkgH bundle")
+    if r["status"] != sr["status"]:
+        raise PublishError(
+            f"PkgJ live checkpoint {r['key_digest']} status {r['status']!r} != sealed PkgH {sr['status']!r}"
+        )
+    if r["status"] == _STATUS_OK:
+        local_pred = collected_arrays[_pkg_array_key(r, "pred_raw")]
+        sealed_pred = sealed_arrays.get(_pkg_array_key(sr, "pred_raw"))
+        if sealed_pred is None or not np.array_equal(local_pred, sealed_pred):
+            raise PublishError(
+                f"PkgJ live checkpoint {r['key_digest']} pred_raw disagrees with sealed PkgH bundle"
+            )
+
+
+def _verify_local_pkgh_rows_match_sealed(
+    collected: _PkgCollectedData, pkgh_bundle: _AuthenticatedPriorBundle
+) -> list[dict[str, str]]:
+    sealed_seed_set = set(pkgh_bundle.published_seeds)
+    sealed_by_key = {
+        (sr["generator"], sr["regime"], sr["seed"], sr["sample_size"], sr["draw"], sr["key_digest"]): sr
+        for sr in pkgh_bundle.rows
+    }
+    eval_local_rows: list[dict[str, str]] = []
+    unsealed_digests: set[str] = set()
+    for r in collected.rows:
+        if r["owner_tier"] not in {"PkgH", "PkgH-B"}:
+            eval_local_rows.append(r)
+            continue
+        if int(r["seed"]) not in sealed_seed_set:
+            unsealed_digests.add(r["key_digest"])
+            continue
+        sk = (r["generator"], r["regime"], r["seed"], r["sample_size"], r["draw"], r["key_digest"])
+        _assert_one_local_pkgh_row(r, sealed_by_key.get(sk), collected.arrays, pkgh_bundle.arrays)
+        eval_local_rows.append(r)
+    if unsealed_digests:
+        prior_map = cast(dict[str, list[str]], collected.deps["prior_tier_keys_read"])
+        for pt in ("PkgH", "PkgH-B"):
+            if pt in prior_map:
+                prior_map[pt] = [d for d in prior_map[pt] if d not in unsealed_digests]
+    return eval_local_rows
+
+
+def _copy_sealed_row_arrays(
+    row: Mapping[str, str],
+    src_arrays: Mapping[str, np.ndarray],
+    dst_arrays: dict[str, np.ndarray],
+) -> None:
+    needed = _PUBLISHED_OK_ARRAYS if row["status"] == _STATUS_OK else _PUBLISHED_FAILED_ARRAYS
+    for aname in needed:
+        akey = _pkg_array_key(row, aname)
+        if akey not in src_arrays:
+            raise PublishError(f"sealed PkgH bundle missing array {akey} for key {row['key_digest']}")
+        dst_arrays[akey] = np.asarray(src_arrays[akey])
+
+
+def _pkgj_effect_endpoint_specs() -> tuple[set[tuple[str, int]], dict[str, dict[int, str]]]:
+    import lg_readings as lgread
+
+    endpoints: set[tuple[str, int]] = set()
+    size_pairs: dict[str, dict[int, str]] = {}
+    for eff in lgread.build_a4_effect_list():
+        if eff.package != "PkgJ":
+            continue
+        endpoints.add((eff.cell_a_canonical, eff.cell_a_sample_size))
+        endpoints.add((eff.cell_b_canonical, eff.cell_b_sample_size))
+        if eff.family == "size":
+            size_pairs.setdefault(eff.cell_b_canonical, {})[eff.cell_a_sample_size] = eff.cell_a_canonical
+    return endpoints, size_pairs
+
+
+def _summarize_pkgj_size_effects(
+    size_pairs: Mapping[str, Mapping[int, str]],
+    b_rows_by_cell_size: Mapping[tuple[str, int], Sequence[Mapping[str, str]]],
+    missing_pre_seal: Sequence[int],
+) -> dict[str, dict[str, object]]:
+    size_effects: dict[str, dict[str, object]] = {}
+    for base_cstr, size_map in sorted(size_pairs.items()):
+        by_size: dict[str, dict[str, object]] = {}
+        for bsize, b_cstr in sorted(size_map.items()):
+            matched = b_rows_by_cell_size.get((b_cstr, bsize), ())
+            if not matched:
+                continue
+            by_size[str(bsize)] = {
+                "b_cell": b_cstr,
+                "status": "ok" if not missing_pre_seal else "pending",
+                "sealed_seeds": sorted({int(r["seed"]) for r in matched}),
+                "missing_pre_seal_seeds": list(missing_pre_seal),
+                "resolved_key_digests": sorted({r["key_digest"] for r in matched}),
+            }
+        if by_size:
+            all_ok = all(rec["status"] == "ok" for rec in by_size.values())
+            size_effects[base_cstr] = {
+                "base_cell": base_cstr,
+                "status": "ok" if all_ok else "pending",
+                "by_sample_size": by_size,
+            }
+    return size_effects
+
+
+def _merge_prior_tier_digests(
+    deps: Mapping[str, object], b109_digests: set[str], bblock_digests: set[str]
+) -> None:
+    prior_map = cast(dict[str, list[str]], deps["prior_tier_keys_read"])
+    if b109_digests:
+        prior_map["PkgH"] = sorted(set(prior_map.get("PkgH", ())) | b109_digests)
+    if bblock_digests:
+        prior_map["PkgH-B"] = sorted(set(prior_map.get("PkgH-B", ())) | bblock_digests)
+
+
+def _collect_pkgj_sealed_pkgh_refs(
+    pkgh_bundle: _AuthenticatedPriorBundle,
+    collected: _PkgCollectedData,
+    pub_seeds: tuple[int, ...],
+) -> tuple[list[dict[str, str]], list[dict[str, str]], dict[str, np.ndarray], dict[str, dict[str, object]]]:
+    eval_local_rows = _verify_local_pkgh_rows_match_sealed(collected, pkgh_bundle)
+    endpoints, size_pairs = _pkgj_effect_endpoint_specs()
+    allowed_seeds = set(pub_seeds) & set(pkgh_bundle.published_seeds)
+    ref_rows: list[dict[str, str]] = []
+    ref_arrays: dict[str, np.ndarray] = {}
+    b109_digests: set[str] = set()
+    bblock_digests: set[str] = set()
+    seen_ref: set[tuple[str, str, str, str, str, str, str]] = set()
+    b_rows_by_cell_size: dict[tuple[str, int], list[dict[str, str]]] = {}
+
+    for sr in pkgh_bundle.rows:
+        if int(sr["seed"]) not in allowed_seeds:
+            continue
+        bsize = int(sr["sample_size"])
+        cstr = sr["canonical_str"].split("@", 1)[0]
+        is_bblock, is_ref_ep = bsize > syn.B, (cstr, bsize) in endpoints
+        rk = (sr["role"], sr["cell"], sr["generator"], sr["regime"], sr["seed"], sr["sample_size"], sr["key_digest"])
+        if not (is_bblock or is_ref_ep) or rk in seen_ref:
+            continue
+        seen_ref.add(rk)
+        if is_bblock:
+            bblock_digests.add(sr["key_digest"])
+            if sr["role"] == "cell":
+                b_rows_by_cell_size.setdefault((cstr, bsize), []).append(sr)
+        elif sr["owner_tier"] == "PkgH":
+            b109_digests.add(sr["key_digest"])
+        if sr["role"] in {"cell", "primary_control", "matched_v1", "p11", "twin"} and is_ref_ep:
+            ref_rows.append(dict(sr))
+            _copy_sealed_row_arrays(sr, pkgh_bundle.arrays, ref_arrays)
+
+    _merge_prior_tier_digests(collected.deps, b109_digests, bblock_digests)
+    missing_pre_seal = sorted(s for s in pub_seeds if s not in set(pkgh_bundle.published_seeds))
+    size_effects = _summarize_pkgj_size_effects(size_pairs, b_rows_by_cell_size, missing_pre_seal)
+    return eval_local_rows, ref_rows, ref_arrays, size_effects
+
+
+def _verify_prior_reads_authenticated(
+    tier: str,
+    deps: Mapping[str, object],
+    prior_bundles: Mapping[str, _AuthenticatedPriorBundle],
+) -> None:
+    if tier != "PkgJ":
+        return
+    prior_map = cast(Mapping[str, Sequence[str]], deps.get("prior_tier_keys_read", {}))
+    pkgh_auth = prior_bundles["PkgH"].authenticated_digests if "PkgH" in prior_bundles else frozenset()
+    pkghb_auth = pkgh_auth | (
+        prior_bundles["PkgH-B"].authenticated_digests if "PkgH-B" in prior_bundles else frozenset()
+    )
+    missing_h = sorted(set(prior_map.get("PkgH", ())) - pkgh_auth)
+    if missing_h:
+        raise PublishError(
+            f"PkgJ reads {len(missing_h)} PkgH key(s) absent from cited PkgH bundle: {missing_h[0]}"
+        )
+    missing_b = sorted(set(prior_map.get("PkgH-B", ())) - pkghb_auth)
+    if missing_b:
+        raise PublishError(
+            f"PkgJ reads {len(missing_b)} B-block key(s) absent from cited PkgH/PkgH-B bundle: {missing_b[0]}"
+        )
+
+
+def _resolve_pkg_pub_status(
+    pub_seeds: tuple[int, ...],
+    expected_seeds: tuple[int, ...],
+    *,
+    is_full_pkg: bool,
+    allow_incomplete: bool,
+) -> tuple[str, str]:
+    if len(pub_seeds) < 2:
+        raise PublishError(
+            f"insufficient complete seed blocks ({len(pub_seeds)}/{len(expected_seeds)}, need k >= 2)"
+        )
+    if pub_seeds == lgs.DEV_SEEDS and expected_seeds == lgs.DEV_SEEDS:
+        return ("DEV_COMPLETE" if is_full_pkg else "FIXTURE_DEV_COMPLETE"), (
+            "COMPLETE" if is_full_pkg else "FIXTURE_COMPLETE"
+        )
+    if pub_seeds == lgs.CONFIRM_SEEDS and expected_seeds == lgs.CONFIRM_SEEDS:
+        return ("COMPLETE" if is_full_pkg else "FIXTURE_COMPLETE"), (
+            "COMPLETE" if is_full_pkg else "FIXTURE_COMPLETE"
+        )
+    if (
+        not is_full_pkg
+        and pub_seeds == expected_seeds
+        and set(expected_seeds).issubset(set(lgs.CONFIRM_SEEDS))
+    ):
+        return "FIXTURE_COMPLETE", "FIXTURE_COMPLETE"
+    if (
+        allow_incomplete
+        and 2 <= len(pub_seeds) < len(expected_seeds)
+        and set(expected_seeds).issubset(set(lgs.CONFIRM_SEEDS))
+    ):
+        prefix = "INCOMPLETE" if is_full_pkg else "FIXTURE_INCOMPLETE"
+        return f"{prefix} {len(pub_seeds)}/{len(expected_seeds)}", "INCOMPLETE"
+    raise PublishError(f"unsupported package seed set {pub_seeds} (expected {expected_seeds})")
 
 
 def _stage_and_commit_pkg_bundle(
@@ -7810,57 +8164,6 @@ def _stage_and_commit_pkg_bundle(
     return manifest
 
 
-def _verify_prior_reads_authenticated(
-    tier: str,
-    deps: Mapping[str, object],
-    prior_digests: Mapping[str, set[str]],
-) -> None:
-    if tier != "PkgJ":
-        return
-    prior_map = cast(Mapping[str, Sequence[str]], deps.get("prior_tier_keys_read", {}))
-    pkgh_auth = prior_digests.get("PkgH", set())
-    pkghb_auth = pkgh_auth | prior_digests.get("PkgH-B", set())
-    missing_h = sorted(set(prior_map.get("PkgH", ())) - pkgh_auth)
-    if missing_h:
-        raise PublishError(
-            f"PkgJ reads {len(missing_h)} PkgH key(s) absent from cited PkgH bundle: {missing_h[0]}"
-        )
-    missing_b = sorted(set(prior_map.get("PkgH-B", ())) - pkghb_auth)
-    if missing_b:
-        raise PublishError(
-            f"PkgJ reads {len(missing_b)} B-block key(s) absent from cited PkgH/PkgH-B bundle: {missing_b[0]}"
-        )
-
-
-def _attach_pkg_size_effects(
-    tier: str,
-    collected: _PkgCollectedData,
-    work_path: Path,
-    cells: Sequence[lgr.CellEntry],
-    ctx: tuple[
-        tuple[int, ...],
-        MachineClass,
-        syn.FitConfig,
-        int,
-        dict[FoldCacheKey, lgs.GraphFold],
-        Mapping[str, object],
-    ],
-) -> dict[str, object]:
-    if tier not in {"PkgH", "PkgJ"}:
-        return {}
-    has_b_in_cells = any(c.sample_size > syn.B for c in cells)
-    if tier == "PkgH" and not has_b_in_cells:
-        return {}
-    expected_seeds, mc, cfg, n_test, fold_cache, t1_a3 = ctx
-    size_effects, b_digests = _resolve_pkg_size_effect_deps(
-        work_path, cells, expected_seeds, (mc, cfg, n_test, fold_cache, t1_a3)
-    )
-    if tier == "PkgJ" and b_digests:
-        prior_map = cast(dict[str, list[str]], collected.deps["prior_tier_keys_read"])
-        prior_map["PkgH-B"] = sorted(set(prior_map.get("PkgH-B", ())) | b_digests)
-    return {"size_effects": size_effects} if (tier == "PkgJ" or size_effects) else {}
-
-
 def _verify_optional_effects_file(effects_path: Path | None, expected_sha: str) -> None:
     if effects_path is None:
         return
@@ -7889,13 +8192,12 @@ def _resolve_publish_cells(
     return cells, is_full
 
 
-def publish_package(
-    tier: str,
-    work_root: Path,
-    out_dir: Path,
-    **kwargs: Unpack[PublishPackageKwargs],
-) -> dict[str, object]:
-    """Atomically publish a verified A4 exploratory package bundle (``PkgH``, ``PkgH-B``, ``PkgJ``)."""
+def _validate_publish_package_inputs(
+    tier: str, work_root: Path, out_dir: Path, kwargs: PublishPackageKwargs
+) -> tuple[
+    Path, Path, MachineClass, str, dict[str, object], str,
+    dict[str, dict[str, str]], dict[str, _AuthenticatedPriorBundle],
+]:
     unknown = set(kwargs) - _PUBLISH_PKG_KWARGS
     if unknown:
         raise TypeError(f"publish_package() got unexpected keyword argument(s): {sorted(unknown)}")
@@ -7907,7 +8209,6 @@ def publish_package(
         raise FileExistsError(f"refusing to overwrite existing output directory: {out_path}")
     if "t1_a3_manifest" not in kwargs:
         raise PublishError("publish_package requires t1_a3_manifest pointing to t1_a3_manifest.json")
-
     work_path = Path(work_root)
     mc = kwargs.get("machine_class") or detect_machine_class()
     mc_id = machine_class_id(mc)
@@ -7916,7 +8217,6 @@ def publish_package(
         raise PublishError(
             f"mixed or mismatched machine classes in {work_path}: {sorted(seen_classes)} vs {mc_id}"
         )
-
     t1_a3, t1_a3_sha = verify_t1_a3_manifest(
         kwargs["t1_a3_manifest"], t1_bundle_dir=kwargs.get("t1_bundle_dir"), work_root=work_path
     )
@@ -7924,10 +8224,23 @@ def publish_package(
         raise PublishError(
             f"t1_a3_manifest machine_class_id {t1_a3.get('machine_class_id')!r} != {mc_id!r}"
         )
-    prior_verified, prior_digests = _verify_prior_package_manifests(
+    prior_verified, prior_bundles = _verify_prior_package_manifests(
         tier, kwargs.get("prior_manifests"), mc_id
     )
     _verify_optional_effects_file(kwargs.get("effects_path"), _a4_effects_sha256())
+    return work_path, out_path, mc, mc_id, t1_a3, t1_a3_sha, prior_verified, prior_bundles
+
+
+def publish_package(
+    tier: str,
+    work_root: Path,
+    out_dir: Path,
+    **kwargs: Unpack[PublishPackageKwargs],
+) -> dict[str, object]:
+    """Atomically publish a verified A4 exploratory package bundle (``PkgH``, ``PkgH-B``, ``PkgJ``)."""
+    (
+        work_path, out_path, mc, mc_id, t1_a3, t1_a3_sha, prior_verified, prior_bundles
+    ) = _validate_publish_package_inputs(tier, work_root, out_dir, kwargs)
 
     cells, is_full_pkg = _resolve_publish_cells(
         tier,
@@ -7952,12 +8265,19 @@ def publish_package(
 
     pub_seeds = collected.published_seeds
     pub_status, marker_name = _resolve_pkg_pub_status(
-        pub_seeds, is_full_pkg=is_full_pkg, allow_incomplete=allow_incomplete
+        pub_seeds, expected_seeds, is_full_pkg=is_full_pkg, allow_incomplete=allow_incomplete
     )
-    size_effect_fields = _attach_pkg_size_effects(
-        tier, collected, work_path, cells, (pub_seeds, mc, cfg, n_test, fold_cache, t1_a3)
-    )
-    _verify_prior_reads_authenticated(tier, collected.deps, prior_digests)
+    eval_rows: Sequence[Mapping[str, str]] = collected.rows
+    eval_arrays: Mapping[str, np.ndarray] = collected.arrays
+    size_effect_fields: dict[str, object] = {}
+    if tier == "PkgJ" and "PkgH" in prior_bundles:
+        eval_local, ref_rows, ref_arrays, size_effects = _collect_pkgj_sealed_pkgh_refs(
+            prior_bundles["PkgH"], collected, pub_seeds
+        )
+        eval_rows = [*eval_local, *ref_rows]
+        eval_arrays = {**collected.arrays, **ref_arrays}
+        size_effect_fields = {"size_effects": size_effects}
+    _verify_prior_reads_authenticated(tier, collected.deps, prior_bundles)
 
     cells_meta = [_pkg_cell_spec_dict(c) for c in cells]
     verdicts = _evaluate_package_verdicts(
@@ -7965,7 +8285,7 @@ def publish_package(
     )
     fold_rows = _collect_pkg_fold_rows(collected.fold_keys, fold_cache, n_test)
     effects_bytes, effects_sha, effects_summary = _evaluate_pkg_frozen_effects(
-        collected.rows, collected.arrays, pub_seeds
+        tier, eval_rows, eval_arrays, pub_seeds, is_full_pkg=(is_full_pkg and not allow_incomplete)
     )
     readings_hook = kwargs.get("readings_hook", default_package_readings_hook)
     reg_sha = lgm.registry_sha256(lgm.REGISTRY)
@@ -8015,6 +8335,7 @@ def publish_package(
                 "seed": int(fr["seed"]),
                 "fold_sha256": fr["fold_sha256"],
                 "y_test_sha256": fr["y_test_sha256"],
+                "heldout_sha256": fr["heldout_sha256"],
             }
             for fr in fold_rows
         ],
@@ -8033,6 +8354,119 @@ def publish_package(
     return _stage_and_commit_pkg_bundle(
         out_path, tier, collected, fold_rows, (manifest_base, verdicts, pub_status, marker_name, effects_bytes)
     )
+
+
+def _bundle_verdicts_to_readings(
+    manifest: Mapping[str, object],
+) -> dict[str, object]:
+    import lg_readings as lgread
+
+    seeds = tuple(int(s) for s in cast(Sequence[int], manifest.get("published_seeds", ())))
+    raw_v = cast(Mapping[str, Mapping[str, object]], manifest.get("verdicts", {}))
+    out: dict[str, object] = {}
+    for cstr, v in raw_v.items():
+        if v.get("verdict_status") == "pending":
+            continue
+        gates = cast(Mapping[str, str], v.get("gates", {}))
+        raw_pg = cast(
+            Mapping[str, Mapping[str, object]],
+            v.get("per_generator") or v.get("per_generator_gates") or {},
+        )
+        per_gen = {
+            g: {gk: str(gv) for gk, gv in gmap.items() if gk in ("X-M", "X-S", "X-N")}
+            for g, gmap in raw_pg.items()
+        }
+        exp_gates = {g: str(gates.get(g, VERDICT_NOT_EVALUABLE)) for g in ("X-M", "X-S", "X-N")}
+        leg_gates = {
+            g: str(gates.get(g, VERDICT_NOT_EVALUABLE))
+            for g in ("N1", "N2", "L-strong", "H-moderate", "Path", "Bypass")
+        }
+        out[cstr] = lgread.ExploratoryCellVerdict(
+            cell=cstr,
+            status=str(v.get("verdict_status", "")),
+            seeds=seeds,
+            exploratory_gates=exp_gates,
+            legacy_gates=leg_gates,
+            per_generator_gates=per_gen,
+            exploratory_supported=bool(v.get("exploratory_supported", False)),
+            legacy_candidate=False,
+        )
+    return out
+
+
+class BuildLeadListKwargs(TypedDict, total=False):
+    t1_a3_manifest_path: Path | None
+    work_root: Path | None
+    seed_blocks: tuple[tuple[int, ...], tuple[int, ...]] | None
+
+
+def build_lead_list(
+    pkgh_bundle_dir: Path,
+    pkgj_bundle_dir: Path,
+    output_dir: Path,
+    **kwargs: Unpack[BuildLeadListKwargs],
+) -> object:
+    """Audit sealed PkgH & PkgJ bundles, derive leads via ``select_discovery_leads``, and seal."""
+    import lg_audit as lga
+    import lg_readings as lgread
+
+    h_dir, j_dir = Path(pkgh_bundle_dir), Path(pkgj_bundle_dir)
+    t1_a3 = kwargs.get("t1_a3_manifest_path")
+    work_root = kwargs.get("work_root")
+    if t1_a3 is not None:
+        lga.audit_package_bundle(h_dir, t1_a3_manifest_path=t1_a3, work_root=work_root)
+        lga.audit_package_bundle(
+            j_dir,
+            t1_a3_manifest_path=t1_a3,
+            prior_bundle_dirs={"PkgH": h_dir},
+            work_root=work_root,
+        )
+    h_mpath = h_dir / "manifest.json"
+    j_mpath = j_dir / "manifest.json"
+    h_sha = _hash_discovery_manifest(h_mpath, "PkgH")
+    j_sha = _hash_discovery_manifest(j_mpath, "PkgJ")
+    h_man = cast(Mapping[str, object], json.loads(h_mpath.read_text(encoding="utf-8")))
+    j_man = cast(Mapping[str, object], json.loads(j_mpath.read_text(encoding="utf-8")))
+    mc_id = str(h_man["machine_class_id"])
+    _, h_bundle = _load_authenticated_prior_bundle("PkgH", h_mpath, mc_id)
+    _, j_bundle = _load_authenticated_prior_bundle("PkgJ", j_mpath, mc_id)
+
+    verdicts = {
+        **_bundle_verdicts_to_readings(h_man),
+        **_bundle_verdicts_to_readings(j_man),
+    }
+    all_rows = [*h_bundle.rows, *j_bundle.rows]
+    all_arrays = {**h_bundle.arrays, **j_bundle.arrays}
+    outcomes, present, y_by_fold, pred_map = _build_effect_outcome_maps(all_rows, all_arrays)
+    all_effects = lgread.build_a4_effect_list()
+    applicable = [
+        e
+        for e in all_effects
+        if (e.cell_a_canonical, e.cell_a_sample_size) in present
+        and (e.cell_b_canonical, e.cell_b_sample_size) in present
+    ]
+    effect_results = (
+        lgread.evaluate_frozen_effects(
+            applicable,
+            cast(Sequence[lgread.SeedOutcome], outcomes),
+            y_test_by_fold=y_by_fold,
+            pred_by_outcome=pred_map,
+        )
+        if applicable
+        else ()
+    )
+    leads = lgread.select_discovery_leads(
+        cast(Mapping[str, lgread.ExploratoryCellVerdict], verdicts),
+        effect_results=effect_results,
+    )
+    seed_blocks = kwargs.get("seed_blocks")
+    seal_kw: dict[str, object] = {
+        "effects_sha256": _a4_effects_sha256(),
+        "discovery_bundle_digests": {"PkgH": h_sha, "PkgJ": j_sha},
+    }
+    if seed_blocks is not None:
+        seal_kw["seed_blocks"] = seed_blocks
+    return lgread.seal_lead_list(Path(output_dir), leads, **seal_kw)  # type: ignore[arg-type]
 
 
 # ---------------------------------------------------------------------------

@@ -4626,14 +4626,93 @@ class PackagePublishTests(unittest.TestCase):
             self.assertEqual(inc_man["skipped_incomplete_seeds"], [11])
             self.assertEqual(inc_man["published_seeds"], list(range(12, 21)))
 
+    def test_pkgh_insufficient(self) -> None:
+        """A4 rev 5 sec 5: deleting a PkgH key on a 2-seed fixture yields insufficient (<2) and blocks PkgJ."""
+        h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+        hb_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH-B")}
+        j_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgJ")}
+        hstar_cstr = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR))
+        hstar_e6_cstr = lgr.canonical_string(lgr.canonicalize(lgr.package_h_named_cells()["H*.E=l6"]))
+        hstar_b218 = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR), sample_size=218)
+        a11t_b109 = lgr.canonical_string(lgr.canonicalize(lgr.A11T))
+
+        pkgh_cells = (h_by_cstr[hstar_cstr], h_by_cstr[hstar_e6_cstr], hb_by_cstr[hstar_b218])
+        pkgj_cells = (j_by_cstr[a11t_b109],)
+        seeds = (11, 12)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            t1_dir = root / "t1_bundle"
+            a3_meta = root / "t1_a3"
+            _, _, folds, mc = _seed_package_fixture(
+                work, seeds=seeds, pkgh_cells=pkgh_cells, pkgj_cells=pkgj_cells
+            )
+            mc_id = lge.machine_class_id(mc)
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, seeds)
+            lge.seal_t1_a3_manifest(
+                t1_dir, a3_meta, work_root=work, seeds=seeds, n_test=_N_TEST_TINY
+            )
+            a3_mpath = a3_meta / "t1_a3_manifest.json"
+
+            # Delete one PkgH B=109 H* checkpoint on seed 11 before PkgH seals -> only 1 complete block (<2).
+            h_pair = lgr.cell_fit_keys(lgr.HSTAR, "screened", "strong", sample_size=syn.B)
+            assert h_pair is not None
+            u_h = lge._bind_unit(
+                lge.work_unit_for_fit_key(h_pair[0][0], seeds[0], levels=lgr.HSTAR),
+                None,
+                _N_TEST_TINY,
+            )
+            shutil.rmtree(lge.checkpoint_dir(work, lge.key_digest(u_h, mc_id)))
+
+            pkgh_out = root / "pkgh_insufficient"
+            with self.assertRaisesRegex(lge.PublishError, "insufficient"):
+                lge.publish_package(
+                    "PkgH",
+                    work,
+                    pkgh_out,
+                    seeds=seeds,
+                    cells=pkgh_cells,
+                    t1_a3_manifest=a3_mpath,
+                    machine_class=mc,
+                    n_test=_N_TEST_TINY,
+                    fold_cache=folds,
+                    allow_incomplete=True,
+                )
+            # PkgH produced no bundle and no digest, so PkgJ refuses to start or publish.
+            self.assertFalse(pkgh_out.exists())
+            with self.assertRaises(lge.PublishError):
+                lge.publish_package(
+                    "PkgJ",
+                    work,
+                    root / "pkgj_blocked",
+                    seeds=seeds,
+                    cells=pkgj_cells,
+                    t1_a3_manifest=a3_mpath,
+                    prior_manifests={"PkgH": pkgh_out / "manifest.json"},
+                    machine_class=mc,
+                    n_test=_N_TEST_TINY,
+                    fold_cache=folds,
+                )
+            with self.assertRaises((lge.PublishError, ValueError)):
+                lge.main([
+                    "--experiment", "run", "--tier", "PkgJ", "--seeds", "dev",
+                    "--out", str(root / "work_cli"),
+                    "--prior-manifest", f"PkgH={pkgh_out / 'manifest.json'}",
+                ])
+
     def test_pkgj_dependency(self) -> None:
+        """A4 rev 5 sec 5: three-block fixture for PkgH->PkgJ refs, INCOMPLETE 2/3, and post-seal tamper."""
         import lg_audit as lga
+        import lg_readings as lgread
 
         h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
         hb_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH-B")}
         j_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgJ")}
         hstar_cstr = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR))
-        v1_gt_cstr = lgr.canonical_string(lgr.canonicalize(lgr.package_h_named_cells()["v1+G=t"]))
+        v1_g_cstr = lgr.canonical_string(lgr.canonicalize(lgr.package_h_named_cells()["v1+G"]))
+        hstar_b218 = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR), sample_size=218)
+        hstar_b436 = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR), sample_size=436)
         a11t_b109 = lgr.canonical_string(lgr.canonicalize(lgr.A11T))
         a11t_b218 = lgr.canonical_string(lgr.canonicalize(lgr.A11T), sample_size=218)
         a11t_b436 = lgr.canonical_string(lgr.canonicalize(lgr.A11T), sample_size=436)
@@ -4641,11 +4720,14 @@ class PackagePublishTests(unittest.TestCase):
 
         pkgh_cells = (
             h_by_cstr[hstar_cstr],
-            h_by_cstr[v1_gt_cstr],
+            h_by_cstr[v1_g_cstr],
+            hb_by_cstr[hstar_b218],
+            hb_by_cstr[hstar_b436],
             hb_by_cstr[a11t_b218],
             hb_by_cstr[a11t_b436],
         )
         pkgj_cells = (j_by_cstr[a11t_b109], j_by_cstr[a11_gc_cstr])
+        seeds = (11, 12, 13)
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
@@ -4654,38 +4736,43 @@ class PackagePublishTests(unittest.TestCase):
             a3_meta = root / "t1_a3"
             _, _, folds, mc = _seed_package_fixture(
                 work,
-                seeds=lgs.DEV_SEEDS,
+                seeds=seeds,
                 pkgh_cells=pkgh_cells,
                 pkgj_cells=pkgj_cells,
             )
             mc_id = lge.machine_class_id(mc)
-            _write_minimal_t1_bundle_manifest(t1_dir, mc, lgs.DEV_SEEDS)
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, seeds)
             lge.seal_t1_a3_manifest(
-                t1_dir, a3_meta, work_root=work, seeds=lgs.DEV_SEEDS, n_test=_N_TEST_TINY
+                t1_dir, a3_meta, work_root=work, seeds=seeds, n_test=_N_TEST_TINY
             )
             a3_mpath = a3_meta / "t1_a3_manifest.json"
 
-            # Seal PkgH (B-block included) before PkgJ.
+            # 1. Seal clean 3-block PkgH (including B-block) before PkgJ; verify PkgH evaluates only PkgH effects.
             pkgh_out = root / "pkgh_bundle"
-            lge.publish_package(
+            h_man = lge.publish_package(
                 "PkgH",
                 work,
                 pkgh_out,
-                seeds=lgs.DEV_SEEDS,
+                seeds=seeds,
                 cells=pkgh_cells,
                 t1_a3_manifest=a3_mpath,
                 machine_class=mc,
                 n_test=_N_TEST_TINY,
                 fold_cache=folds,
             )
+            lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work)
+            self.assertEqual(h_man["effects_summary"]["package"], "PkgH")
+            self.assertTrue(
+                all(eid.startswith("PkgH:") for eid in h_man["effects_summary"]["evaluated"])
+            )
 
-            # With all B=109, B=218, and B=436 checkpoints present, J9 size effects are ok.
+            # PkgJ evaluates BOTH H* and A11t frozen size effects from sealed PkgH outputs (intervals + pairing).
             pkgj_full = root / "pkgj_full"
             j_ok = lge.publish_package(
                 "PkgJ",
                 work,
                 pkgj_full,
-                seeds=lgs.DEV_SEEDS,
+                seeds=seeds,
                 cells=pkgj_cells,
                 t1_a3_manifest=a3_mpath,
                 prior_manifests={"PkgH": pkgh_out / "manifest.json"},
@@ -4693,79 +4780,164 @@ class PackagePublishTests(unittest.TestCase):
                 n_test=_N_TEST_TINY,
                 fold_cache=folds,
             )
-            se_ok = j_ok["size_effects"][a11t_b109]
-            self.assertEqual(se_ok["status"], "ok")
-            self.assertEqual(se_ok["by_sample_size"]["218"]["status"], "ok")
-            self.assertEqual(se_ok["by_sample_size"]["436"]["status"], "ok")
-            self.assertTrue(len(j_ok["dependencies"]["prior_tier_keys_read"]["PkgH-B"]) > 0)
-
-            # Remove one B=436 A11t checkpoint while keeping every B=109 and B=218 checkpoint.
-            a11t_436_pair = lgr.cell_fit_keys(lgr.A11T, "screened", "strong", sample_size=436)
-            assert a11t_436_pair is not None
-            fk_436 = a11t_436_pair[0][0]
-            u_436 = lge._bind_unit(
-                lge.work_unit_for_fit_key(fk_436, lgs.DEV_SEEDS[0], levels=lgr.A11T),
-                None,
-                _N_TEST_TINY,
-            )
-            missing_digest = lge.key_digest(u_436, mc_id)
-            shutil.rmtree(lge.checkpoint_dir(work, missing_digest))
-
-            pkgj_pending = root / "pkgj_pending"
-            j_pend = lge.publish_package(
-                "PkgJ",
-                work,
-                pkgj_pending,
-                seeds=lgs.DEV_SEEDS,
-                cells=pkgj_cells,
-                t1_a3_manifest=a3_mpath,
-                prior_manifests={"PkgH": pkgh_out / "manifest.json"},
-                machine_class=mc,
-                n_test=_N_TEST_TINY,
-                fold_cache=folds,
-            )
-            # Rest of PkgJ publishes cleanly and audits cleanly.
-            self.assertEqual(j_pend["publication_status"], "FIXTURE_DEV_COMPLETE")
-            self.assertIn(a11t_b109, j_pend["verdicts"])
-            self.assertIn(a11_gc_cstr, j_pend["verdicts"])
             lga.audit_package_bundle(
-                pkgj_pending,
+                pkgj_full,
                 t1_a3_manifest_path=a3_mpath,
                 prior_bundle_dirs={"PkgH": pkgh_out},
                 work_root=work,
             )
-            # J9's size effects stay pending with exact missing B=436 digest recorded.
-            se_pend = j_pend["size_effects"][a11t_b109]
-            self.assertEqual(se_pend["status"], "pending")
-            self.assertEqual(se_pend["by_sample_size"]["218"]["status"], "ok")
-            self.assertEqual(se_pend["by_sample_size"]["436"]["status"], "pending")
-            self.assertEqual(
-                se_pend["by_sample_size"]["436"]["missing_key_digests"], [missing_digest]
-            )
+            self.assertEqual(j_ok["size_effects"][hstar_cstr]["status"], "ok")
+            self.assertEqual(j_ok["size_effects"][a11t_b109]["status"], "ok")
+            self.assertTrue(len(j_ok["dependencies"]["prior_tier_keys_read"]["PkgH"]) > 0)
+            self.assertTrue(len(j_ok["dependencies"]["prior_tier_keys_read"]["PkgH-B"]) > 0)
+            evald = j_ok["effects_summary"]["evaluated"]
+            self.assertEqual(j_ok["effects_summary"]["package"], "PkgJ")
+            self.assertTrue(all(eid.startswith("PkgJ:") for eid in evald))
+            h_sz_id = "PkgJ:size:H*@b218_vs_b109:screened:strong"
+            a_sz_id = "PkgJ:size:A11t@b436_vs_b109:screened:strong"
+            k1h_sz_id = "PkgJ:size:H*@b218_vs_b109:known1hop:strong"
+            j_only_id = "PkgJ:graph:A11.G=t_vs_c:screened:moderate"
+            self.assertIn(h_sz_id, evald)
+            self.assertIn(a_sz_id, evald)
+            self.assertIn(k1h_sz_id, evald)
+            self.assertIn(j_only_id, evald)
+            self.assertEqual(evald[h_sz_id]["pairing"], lgread.EFFECT_PAIRING_SHARED)
+            self.assertEqual(evald[h_sz_id]["n_seeds"], 3)
+            self.assertIsNotNone(evald[h_sz_id]["ci_low"])
+            self.assertEqual(evald[k1h_sz_id]["pairing"], lgread.EFFECT_PAIRING_DIFFERENT)
+            self.assertEqual(evald[j_only_id]["n_seeds"], 3)
 
-            # Post-seal corruption of a B=218 A11t checkpoint must FAIL publication (not mark pending).
-            a11t_218_pair = lgr.cell_fit_keys(lgr.A11T, "screened", "strong", sample_size=218)
-            assert a11t_218_pair is not None
-            u_218 = lge._bind_unit(
-                lge.work_unit_for_fit_key(a11t_218_pair[0][0], lgs.DEV_SEEDS[0], levels=lgr.A11T),
+            # 2. A4 rev 5 sec 5: delete one B=109 H* key and one B=436 A11t key on seed 11 BEFORE PkgH seals.
+            h109_pair = lgr.cell_fit_keys(lgr.HSTAR, "screened", "strong", sample_size=syn.B)
+            a436_pair = lgr.cell_fit_keys(lgr.A11T, "screened", "strong", sample_size=436)
+            assert h109_pair is not None and a436_pair is not None
+            u_h109 = lge._bind_unit(
+                lge.work_unit_for_fit_key(h109_pair[0][0], seeds[0], levels=lgr.HSTAR),
                 None,
                 _N_TEST_TINY,
             )
-            cdir_218 = lge.checkpoint_dir(work, lge.key_digest(u_218, mc_id))
-            (cdir_218 / "meta.json").write_text("{corrupt json", encoding="utf-8")
+            u_a436 = lge._bind_unit(
+                lge.work_unit_for_fit_key(a436_pair[0][0], seeds[0], levels=lgr.A11T),
+                None,
+                _N_TEST_TINY,
+            )
+            cdir_h109 = lge.checkpoint_dir(work, lge.key_digest(u_h109, mc_id))
+            cdir_a436 = lge.checkpoint_dir(work, lge.key_digest(u_a436, mc_id))
+            bkp_h109, bkp_a436 = root / "bkp_h109", root / "bkp_a436"
+            shutil.copytree(cdir_h109, bkp_h109)
+            shutil.copytree(cdir_a436, bkp_a436)
+            shutil.rmtree(cdir_h109)
+            shutil.rmtree(cdir_a436)
+
+            pkgh_inc = root / "pkgh_inc"
+            h_inc = lge.publish_package(
+                "PkgH",
+                work,
+                pkgh_inc,
+                seeds=seeds,
+                cells=pkgh_cells,
+                t1_a3_manifest=a3_mpath,
+                machine_class=mc,
+                n_test=_N_TEST_TINY,
+                fold_cache=folds,
+                allow_incomplete=True,
+            )
+            self.assertEqual(h_inc["publication_status"], "FIXTURE_INCOMPLETE 2/3")
+            self.assertEqual(h_inc["skipped_incomplete_seeds"], [seeds[0]])
+            for vrec in h_inc["verdicts"].values():
+                self.assertEqual(
+                    vrec["gates"],
+                    {
+                        "X-M": "unevaluated_incomplete",
+                        "X-S": "unevaluated_incomplete",
+                        "X-N": "unevaluated_incomplete",
+                    },
+                )
+            lga.audit_package_bundle(
+                pkgh_inc, t1_a3_manifest_path=a3_mpath, work_root=work, allow_incomplete=True
+            )
+            # Restore surviving live checkpoints on seed 11; PkgJ must still read ONLY PkgH's sealed 2 seeds.
+            shutil.copytree(bkp_h109, cdir_h109)
+            shutil.copytree(bkp_a436, cdir_a436)
+            pkgj_inc = root / "pkgj_from_inc_pkgh"
+            j_inc = lge.publish_package(
+                "PkgJ",
+                work,
+                pkgj_inc,
+                seeds=seeds,
+                cells=pkgj_cells,
+                t1_a3_manifest=a3_mpath,
+                prior_manifests={"PkgH": pkgh_inc / "manifest.json"},
+                machine_class=mc,
+                n_test=_N_TEST_TINY,
+                fold_cache=folds,
+            )
+            lga.audit_package_bundle(
+                pkgj_inc,
+                t1_a3_manifest_path=a3_mpath,
+                prior_bundle_dirs={"PkgH": pkgh_inc},
+                work_root=work,
+            )
+            self.assertEqual(j_inc["size_effects"][hstar_cstr]["status"], "pending")
+            self.assertEqual(j_inc["size_effects"][a11t_b109]["status"], "pending")
+            self.assertEqual(
+                j_inc["size_effects"][a11t_b109]["by_sample_size"]["436"]["missing_pre_seal_seeds"],
+                [seeds[0]],
+            )
+            evald_inc = j_inc["effects_summary"]["evaluated"]
+            # PkgJ effects reading a PkgH key publish with 2 seeds (< 3, not lead-eligible).
+            self.assertEqual(evald_inc[h_sz_id]["n_seeds"], 2)
+            self.assertEqual(evald_inc[a_sz_id]["n_seeds"], 2)
+            # PkgJ effect reading NO PkgH key publishes with all 3 seeds and stays eligible.
+            self.assertEqual(evald_inc[j_only_id]["n_seeds"], 3)
+
+            # 3. Post-seal corruption of sealed PkgH arrays fails audit and PkgJ publication.
+            pkgh_tampered = root / "pkgh_tampered"
+            shutil.copytree(pkgh_out, pkgh_tampered)
+            with np.load(pkgh_tampered / "arrays.npz", allow_pickle=False) as npz:
+                arrs = {k: np.asarray(npz[k]).copy() for k in npz.files}
+            first_pred = next(k for k in arrs if k.endswith("__pred_raw"))
+            arrs[first_pred] = arrs[first_pred] + 0.25
+            (pkgh_tampered / "arrays.npz").write_bytes(lge._arrays_to_npz_bytes(arrs))
+            with self.assertRaises(lga.AuditError):
+                lga.audit_package_bundle(pkgh_tampered, t1_a3_manifest_path=a3_mpath, work_root=work)
             with self.assertRaises(lge.PublishError):
                 lge.publish_package(
                     "PkgJ",
                     work,
-                    root / "pkgj_corrupt_b218",
-                    seeds=lgs.DEV_SEEDS,
+                    root / "pkgj_after_tamper",
+                    seeds=seeds,
                     cells=pkgj_cells,
                     t1_a3_manifest=a3_mpath,
-                    prior_manifests={"PkgH": pkgh_out / "manifest.json"},
+                    prior_manifests={"PkgH": pkgh_tampered / "manifest.json"},
                     machine_class=mc,
                     n_test=_N_TEST_TINY,
                     fold_cache=folds,
                 )
+
+            # 4. Cross-size heldout_sha256 binds inputs + targets: identical y_test with altered X_test fails pairing.
+            f_109 = folds[(seeds[0], "screened", "strong", syn.B, _N_TEST_TINY)]
+            f_218 = folds[(seeds[0], "screened", "strong", 218, _N_TEST_TINY)]
+            self.assertEqual(lgs.heldout_sha256(f_109), lgs.heldout_sha256(f_218))
+            f_mut = replace(f_218, x_test=f_218.x_test + np.float32(1.0))
+            self.assertEqual(f_mut.y_test_sha256, f_109.y_test_sha256)
+            self.assertNotEqual(lgs.heldout_sha256(f_mut), lgs.heldout_sha256(f_109))
+            eff_spec = next(e for e in lgread.build_a4_effect_list() if e.effect_id == h_sz_id)
+            bad_outcomes = [
+                lgread.SeedOutcome(
+                    cell=hstar_cstr, generator="screened", regime="strong", seed=seeds[0],
+                    fold_sha256=f_109.fold_sha256, status="ok", mse=0.5, ratio=0.8, share=0.2,
+                    heldout_sha256=lgs.heldout_sha256(f_109), sample_size=syn.B,
+                ),
+                lgread.SeedOutcome(
+                    cell=hstar_cstr, generator="screened", regime="strong", seed=seeds[0],
+                    fold_sha256=f_mut.fold_sha256, status="ok", mse=0.4, ratio=0.7, share=0.3,
+                    heldout_sha256=lgs.heldout_sha256(f_mut), sample_size=218,
+                ),
+            ]
+            ev_bad = lgread.evaluate_frozen_effects((eff_spec,), bad_outcomes)[0]
+            self.assertEqual(ev_bad.pairing_label, lgread.STATUS_HELDOUT_MISMATCH)
+            self.assertEqual(ev_bad.summary.status, lgread.STATUS_HELDOUT_MISMATCH)
 
 
 class PackageCliTests(unittest.TestCase):
@@ -4788,6 +4960,46 @@ class PackageCliTests(unittest.TestCase):
                 run_calls.append((len(units), work_root))
                 return lge.RunSummary(0, 0, 0, 0, (), ())
 
+            # Prepare a real sealed PkgH bundle (with B-block) and one without B-block.
+            h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+            hb_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH-B")}
+            hstar_cstr = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR))
+            hstar_218 = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR), sample_size=218)
+            pkgh_work = root / "pkgh_work"
+            _, _, folds, mc = _seed_package_fixture(
+                pkgh_work,
+                seeds=lgs.DEV_SEEDS,
+                pkgh_cells=(h_by_cstr[hstar_cstr], hb_by_cstr[hstar_218]),
+                pkgj_cells=(),
+                mc=lge.detect_machine_class(),
+            )
+            _write_minimal_t1_bundle_manifest(root / "t1_b", mc, lgs.DEV_SEEDS)
+            lge.seal_t1_a3_manifest(
+                root / "t1_b", root / "t1_a3", work_root=pkgh_work, seeds=lgs.DEV_SEEDS, n_test=_N_TEST_TINY
+            )
+            a3_m = root / "t1_a3" / "t1_a3_manifest.json"
+            pkgh_with_b = root / "pkgh_with_b"
+            lge.publish_package(
+                "PkgH", pkgh_work, pkgh_with_b, seeds=lgs.DEV_SEEDS,
+                cells=(h_by_cstr[hstar_cstr], hb_by_cstr[hstar_218]),
+                t1_a3_manifest=a3_m, machine_class=mc, n_test=_N_TEST_TINY, fold_cache=folds,
+            )
+            pkgh_no_b = root / "pkgh_no_b"
+            lge.publish_package(
+                "PkgH", pkgh_work, pkgh_no_b, seeds=lgs.DEV_SEEDS,
+                cells=(h_by_cstr[hstar_cstr],),
+                t1_a3_manifest=a3_m, machine_class=mc, n_test=_N_TEST_TINY, fold_cache=folds,
+            )
+
+            # PkgJ without --prior-manifest PkgH=... or without B-block is refused pre-dispatch.
+            with self.assertRaises(ValueError):
+                lge.main(["--experiment", "run", "--tier", "PkgJ", "--seeds", "dev", "--out", str(out_dir)])
+            with self.assertRaises(ValueError):
+                lge.main([
+                    "--experiment", "run", "--tier", "PkgJ", "--seeds", "dev", "--out", str(out_dir),
+                    "--prior-manifest", f"PkgH={pkgh_no_b / 'manifest.json'}",
+                ])
+
             with (
                 mock.patch.object(lge, "enumerate_tier_work_units", side_effect=_fake_enum),
                 mock.patch.object(lge, "run_workers", side_effect=_fake_run),
@@ -4795,8 +5007,10 @@ class PackageCliTests(unittest.TestCase):
                 rc1 = lge.main([
                     "--experiment", "run", "--tier", "PkgH", "--seeds", "dev", "--out", str(out_dir)
                 ])
+                # Even without --incremental-only flag, PkgJ forces incremental_only=True.
                 rc2 = lge.main([
-                    "--experiment", "run", "--tier", "PkgJ", "--incremental-only", "--seeds", "dev", "--out", str(out_dir)
+                    "--experiment", "run", "--tier", "PkgJ", "--seeds", "dev", "--out", str(out_dir),
+                    "--prior-manifest", f"PkgH={pkgh_with_b / 'manifest.json'}",
                 ])
                 rc3 = lge.main([
                     "--experiment", "run", "--tier", "T1", "--seeds", "dev", "--out", str(out_dir)
@@ -5081,6 +5295,29 @@ class ReadingsHookIntegrationTests(unittest.TestCase):
 class ReplicationDispatchGateTests(unittest.TestCase):
     """Sol CRITICAL #1 & A4 rev 3 (4.8.6, 4.8.8): committed run-manifest & lg_readings dispatch gate."""
 
+    _shared_td: tempfile.TemporaryDirectory[str]
+    _pkgh_m: Path
+    _pkgj_m: Path
+    _bundle_digests: dict[str, str]
+    _a3_mpath: Path
+    _work_disc: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls._shared_td = tempfile.TemporaryDirectory()
+        root = Path(cls._shared_td.name)
+        (
+            cls._pkgh_m,
+            cls._pkgj_m,
+            cls._bundle_digests,
+            cls._a3_mpath,
+            cls._work_disc,
+        ) = cls._write_discovery_bundles(root)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls._shared_td.cleanup()
+
     @staticmethod
     def _hstar_rep_unit(gen: str, reg: str, seed: int = 21) -> lge.WorkUnit:
         pair = lgr.cell_fit_keys(lgr.HSTAR, gen, reg, sample_size=syn.B)
@@ -5089,22 +5326,66 @@ class ReplicationDispatchGateTests(unittest.TestCase):
         return lge.work_unit_for_fit_key(fk, seed, levels=lgr.HSTAR)
 
     @staticmethod
-    def _write_discovery_manifests(root: Path) -> tuple[Path, Path, dict[str, str]]:
-        pkgh_path = root / "pkgh" / "manifest.json"
-        pkgj_path = root / "pkgj" / "manifest.json"
-        pkgh_path.parent.mkdir(parents=True, exist_ok=True)
-        pkgj_path.parent.mkdir(parents=True, exist_ok=True)
-        pkgh_bytes = json.dumps({"tier": "PkgH", "publication_status": "COMPLETE"}, sort_keys=True).encode()
-        pkgj_bytes = json.dumps({"tier": "PkgJ", "publication_status": "COMPLETE"}, sort_keys=True).encode()
-        pkgh_path.write_bytes(pkgh_bytes)
-        pkgj_path.write_bytes(pkgj_bytes)
+    def _write_discovery_bundles(
+        root: Path,
+    ) -> tuple[Path, Path, dict[str, str], Path, Path]:
+        h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+        hb_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH-B")}
+        j_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgJ")}
+        hstar_cstr = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR))
+        v1_g_cstr = lgr.canonical_string(lgr.canonicalize(lgr.package_h_named_cells()["v1+G"]))
+        hstar_218 = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR), sample_size=218)
+        a11t_cstr = lgr.canonical_string(lgr.canonicalize(lgr.A11T))
+        work_disc = root / "work_disc"
+        pkgh_cells, pkgj_cells, folds, mc = _seed_package_fixture(
+            work_disc,
+            seeds=lgs.CONFIRM_SEEDS,
+            pkgh_cells=(h_by_cstr[hstar_cstr], h_by_cstr[v1_g_cstr], hb_by_cstr[hstar_218]),
+            pkgj_cells=(j_by_cstr[a11t_cstr],),
+        )
+        t1_dir = root / "t1_disc"
+        a3_meta = root / "t1_a3_disc"
+        _write_minimal_t1_bundle_manifest(t1_dir, mc, lgs.CONFIRM_SEEDS)
+        lge.seal_t1_a3_manifest(
+            t1_dir, a3_meta, work_root=work_disc, seeds=lgs.CONFIRM_SEEDS, n_test=_N_TEST_TINY
+        )
+        a3_mpath = a3_meta / "t1_a3_manifest.json"
+        pkgh_dir = root / "pkgh"
+        pkgj_dir = root / "pkgj"
+        lge.publish_package(
+            "PkgH",
+            work_disc,
+            pkgh_dir,
+            seeds=lgs.CONFIRM_SEEDS,
+            cells=pkgh_cells,
+            t1_a3_manifest=a3_mpath,
+            machine_class=mc,
+            n_test=_N_TEST_TINY,
+            fold_cache=folds,
+        )
+        lge.publish_package(
+            "PkgJ",
+            work_disc,
+            pkgj_dir,
+            seeds=lgs.CONFIRM_SEEDS,
+            cells=pkgj_cells,
+            t1_a3_manifest=a3_mpath,
+            prior_manifests={"PkgH": pkgh_dir / "manifest.json"},
+            machine_class=mc,
+            n_test=_N_TEST_TINY,
+            fold_cache=folds,
+        )
+        pkgh_path = pkgh_dir / "manifest.json"
+        pkgj_path = pkgj_dir / "manifest.json"
         return (
             pkgh_path,
             pkgj_path,
             {
-                "PkgH": hashlib.sha256(pkgh_bytes).hexdigest(),
-                "PkgJ": hashlib.sha256(pkgj_bytes).hexdigest(),
+                "PkgH": hashlib.sha256(pkgh_path.read_bytes()).hexdigest(),
+                "PkgJ": hashlib.sha256(pkgj_path.read_bytes()).hexdigest(),
             },
+            a3_mpath,
+            work_disc,
         )
 
     @staticmethod
@@ -5112,21 +5393,37 @@ class ReplicationDispatchGateTests(unittest.TestCase):
         import lg_readings as lgread
 
         hstar_cstr = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR))
-        comp_cstr = lgr.canonical_string(lgr.canonicalize(lgr.make_levels(G="c")))
-        support = lgread.effect_fit_key_support(hstar_cstr, comp_cstr, gen, reg)
+        spec = next(
+            e
+            for e in lgread.build_a4_effect_list()
+            if e.cell_a_canonical == hstar_cstr
+            and e.generator == gen
+            and e.regime == reg
+            and e.cell_a_sample_size == syn.B
+            and e.cell_b_sample_size == syn.B
+        )
+        support = lgread.effect_fit_key_support(
+            spec.cell_a_canonical,
+            spec.cell_b_canonical,
+            spec.generator,
+            spec.regime,
+            sample_sizes=(spec.cell_a_sample_size, spec.cell_b_sample_size),
+        )
         return lgread.LeadSpec(
-            lead_id=f"L1:{gen}:{reg}",
+            lead_id=spec.effect_id,
             kind="effect",
-            family="graph",
-            cell=hstar_cstr,
-            comparator=comp_cstr,
-            generator=gen,
-            regime=reg,
-            response="share",
+            family=spec.family,
+            cell=spec.cell_a_canonical,
+            comparator=spec.cell_b_canonical,
+            generator=spec.generator,
+            regime=spec.regime,
+            response=spec.response,
             expected_sign=1,
             discovery_estimate=0.05,
             discovery_ci_low=0.01,
             discovery_ci_high=0.09,
+            sample_size_a=spec.cell_a_sample_size,
+            sample_size_b=spec.cell_b_sample_size,
             fit_key_support=support,
         )
 
@@ -5144,7 +5441,9 @@ class ReplicationDispatchGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             work = root / "work"
-            pkgh_m, pkgj_m, bundle_digests = self._write_discovery_manifests(root)
+            pkgh_m, pkgj_m = self._pkgh_m, self._pkgj_m
+            bundle_digests = dict(self._bundle_digests)
+            a3_mpath, work_disc = self._a3_mpath, self._work_disc
 
             lead_dir = root / "leads_valid"
             lgread.seal_lead_list(
@@ -5166,6 +5465,8 @@ class ReplicationDispatchGateTests(unittest.TestCase):
                 run_manifest_path=rm_path,
                 pkgh_manifest_path=pkgh_m,
                 pkgj_manifest_path=pkgj_m,
+                t1_a3_manifest_path=a3_mpath,
+                work_root=work_disc,
             )
 
             # Case 1: seed 21-30 unit before lead digest / without ReplicationAuth refused everywhere.
@@ -5236,15 +5537,51 @@ class ReplicationDispatchGateTests(unittest.TestCase):
                     replication_auth=replace(valid_auth, lead_list_dir=rogue_dir),
                 )
 
-            # Case 3c: tampered PkgJ discovery manifest on disk is refused.
-            bad_pkgj = root / "pkgj_tampered" / "manifest.json"
-            bad_pkgj.parent.mkdir(parents=True, exist_ok=True)
-            bad_pkgj.write_text('{"tier":"PkgJ","publication_status":"TAMPERED"}\n', encoding="utf-8")
+            # Case 3c: tampered or missing files inside PkgJ discovery bundle are refused.
+            bad_pkgj_dir = root / "pkgj_tampered"
+            shutil.copytree(pkgj_m.parent, bad_pkgj_dir)
+            (bad_pkgj_dir / "rows.csv").unlink()
             with self.assertRaises(lge.ReplicationGateError):
                 lge.run_work_units(
                     (u_allowed,), work, machine_class=mc, n_test=_N_TEST_TINY,
-                    replication_auth=replace(valid_auth, pkgj_manifest_path=bad_pkgj),
+                    replication_auth=replace(valid_auth, pkgj_manifest_path=bad_pkgj_dir / "manifest.json"),
                 )
+            bad_pkgj_dir2 = root / "pkgj_tampered2"
+            shutil.copytree(pkgj_m.parent, bad_pkgj_dir2)
+            with (bad_pkgj_dir2 / "rows.csv").open("a", encoding="utf-8") as fh:
+                fh.write("# tamper\n")
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.run_work_units(
+                    (u_allowed,), work, machine_class=mc, n_test=_N_TEST_TINY,
+                    replication_auth=replace(valid_auth, pkgj_manifest_path=bad_pkgj_dir2 / "manifest.json"),
+                )
+
+            # Case 3d: fabricated effect lead outside frozen A4 effect list is refused at seal & verify.
+            fake_lead = replace(lead, lead_id="L1:screened:moderate")  # type: ignore[arg-type]
+            fake_lead_dir = root / "leads_fake"
+            lgread.seal_lead_list(
+                fake_lead_dir,
+                [fake_lead],
+                effects_sha256=eff_sha,
+                discovery_bundle_digests=bundle_digests,
+            )
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.seal_run_manifest(
+                    root / "rm_fake_lead.json",
+                    approved=True,
+                    approval_digest=approval_sha,
+                    lead_list_dir=fake_lead_dir,
+                    discovery_manifests={"PkgH": pkgh_m, "PkgJ": pkgj_m},
+                    effects_sha256=eff_sha,
+                )
+
+            # Case 3e: altered effects_sha256 in run_manifest.json is refused against frozen A4 effects.
+            rm_bad_eff = root / "rm_bad_eff.json"
+            rm_mut = json.loads(rm_path.read_text(encoding="utf-8"))
+            rm_mut["effects_sha256"] = "9" * 64
+            rm_bad_eff.write_text(json.dumps(rm_mut), encoding="utf-8")
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.verify_replication_auth(replace(valid_auth, run_manifest_path=rm_bad_eff))
 
             # Case 4: empty sealed lead list gives 0 dispatched fits and refuses any seed 21-30 unit.
             empty_dir = root / "leads_empty"
@@ -5292,6 +5629,37 @@ class ReplicationDispatchGateTests(unittest.TestCase):
             self.assertEqual(ok_summary.executed, 1)
             self.assertEqual(ok_summary.corrupt, ())
 
+    def test_build_lead_list_end_to_end(self) -> None:
+        approval_sha = "4" * 64
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkgh_m, pkgj_m = self._pkgh_m, self._pkgj_m
+            bundle_digests = dict(self._bundle_digests)
+            a3_mpath, work_disc = self._a3_mpath, self._work_disc
+            lead_dir = root / "built_leads"
+            sealed = lge.build_lead_list(
+                pkgh_m.parent,
+                pkgj_m.parent,
+                lead_dir,
+                t1_a3_manifest_path=a3_mpath,
+                work_root=work_disc,
+            )
+            self.assertEqual(sealed.discovery_bundle_digests, bundle_digests)  # type: ignore[attr-defined]
+            rm_path = root / "rm_built.json"
+            lge.seal_run_manifest(
+                rm_path,
+                approved=True,
+                approval_digest=approval_sha,
+                lead_list_dir=lead_dir,
+                discovery_manifests={"PkgH": pkgh_m, "PkgJ": pkgj_m},
+            )
+            state = lge.verify_replication_auth(
+                lge.ReplicationAuth(
+                    rm_path, pkgh_m, pkgj_m, t1_a3_manifest_path=a3_mpath, work_root=work_disc
+                )
+            )
+            self.assertIsNotNone(state.a4_approval)
+
     def test_fleet_confirmation_seeds(self) -> None:
         import lg_readings as lgread
 
@@ -5306,7 +5674,8 @@ class ReplicationDispatchGateTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             work = root / "work"
-            pkgh_m, pkgj_m, bundle_digests = self._write_discovery_manifests(root)
+            pkgh_m, pkgj_m = self._pkgh_m, self._pkgj_m
+            bundle_digests = dict(self._bundle_digests)
             a4_dir = root / "leads_a4"
             fleet_dir = root / "leads_fleet"
             lgread.seal_lead_list(
