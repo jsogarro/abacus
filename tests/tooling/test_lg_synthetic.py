@@ -1259,19 +1259,16 @@ class NonlinGeneratorTests(unittest.TestCase):
         self.assertEqual(int(lg.edges_for_a3(f1, "rk3", seed=5, draw=0).edge_index.shape[1]), 3)
 
     def test_nonlin_calibration_and_screen_record(self) -> None:
-        # On the spec's 0.05..1.50 grid at DEV_SEEDS, a=0.45 qualifies while a_s does not (half-normal variance ~0.34).
-        cal_default = lg.calibrate_nonlin_amplitudes(lg.DEV_SEEDS)
-        self.assertEqual(cal_default.a, 0.45)
-        self.assertIsNone(cal_default.a_s)
-        self.assertFalse(cal_default.qualified)
+        self.assertEqual(lg.NONLIN_AMP_GRID[0], 0.05)
+        self.assertEqual(lg.NONLIN_AMP_GRID[-1], 2.0)
+        self.assertEqual(len(lg.NONLIN_AMP_GRID), 40)
+        self.assertEqual(lg.NONLIN_AMPLITUDES, (0.45, 1.90))
 
-        # On an extended grid up to 2.00, both a and a_s qualify and satisfy exact minimality.
-        ext_grid = tuple(round(0.05 * i, 2) for i in range(1, 41))
-        cal = lg.calibrate_nonlin_amplitudes(lg.DEV_SEEDS, grid=ext_grid)
+        # Calibrating on DEV_SEEDS with the extended grid returns exactly the frozen NONLIN_AMPLITUDES.
+        cal = lg.calibrate_nonlin_amplitudes(lg.DEV_SEEDS)
         self.assertTrue(cal.qualified)
+        self.assertEqual((cal.a, cal.a_s), lg.NONLIN_AMPLITUDES)
         assert cal.a is not None and cal.a_s is not None
-        self.assertIn(cal.a, ext_grid)
-        self.assertIn(cal.a_s, ext_grid)
         assert cal.nonlin_moderate_gain is not None and cal.nonlin_strong_gain is not None
         self.assertGreaterEqual(cal.nonlin_moderate_gain, cal.screened_moderate_gain)
         self.assertGreaterEqual(
@@ -1279,28 +1276,32 @@ class NonlinGeneratorTests(unittest.TestCase):
             cal.screened_strong_gain - cal.screened_moderate_gain,
         )
         # Minimality: stepping one grid point lower fails the threshold.
-        idx_a = ext_grid.index(cal.a)
-        if idx_a > 0:
-            prev_a = ext_grid[idx_a - 1]
-            prev_gain = float(np.median([
-                lg.ols_start_mse(f) - lg.oracle_mse(f)
-                for f in (lg.make_nonlin_fold(s, "moderate", amplitudes=(prev_a, 0.0)) for s in lg.DEV_SEEDS)
-            ]))
-            self.assertLess(prev_gain, cal.screened_moderate_gain)
-        idx_as = ext_grid.index(cal.a_s)
-        if idx_as > 0:
-            prev_as = ext_grid[idx_as - 1]
-            prev_str_gain = float(np.median([
-                lg.ols_start_mse(f) - lg.oracle_mse(f)
-                for f in (lg.make_nonlin_fold(s, "strong", amplitudes=(cal.a, prev_as)) for s in lg.DEV_SEEDS)
-            ]))
-            self.assertLess(
-                prev_str_gain - cal.nonlin_moderate_gain,
-                cal.screened_strong_gain - cal.screened_moderate_gain,
-            )
+        idx_a = lg.NONLIN_AMP_GRID.index(cal.a)
+        prev_a = lg.NONLIN_AMP_GRID[idx_a - 1]
+        prev_gain = float(np.median([
+            lg.ols_start_mse(f) - lg.oracle_mse(f)
+            for f in (lg.make_nonlin_fold(s, "moderate", amplitudes=(prev_a, 0.0)) for s in lg.DEV_SEEDS)
+        ]))
+        self.assertLess(prev_gain, cal.screened_moderate_gain)
+        idx_as = lg.NONLIN_AMP_GRID.index(cal.a_s)
+        prev_as = lg.NONLIN_AMP_GRID[idx_as - 1]
+        prev_str_gain = float(np.median([
+            lg.ols_start_mse(f) - lg.oracle_mse(f)
+            for f in (lg.make_nonlin_fold(s, "strong", amplitudes=(cal.a, prev_as)) for s in lg.DEV_SEEDS)
+        ]))
+        self.assertLess(
+            prev_str_gain - cal.nonlin_moderate_gain,
+            cal.screened_strong_gain - cal.screened_moderate_gain,
+        )
 
-        rec = lg.run_nonlin_screen_record(seeds=lg.DEV_SEEDS, a=cal.a, a_s=cal.a_s)
+        # make_nonlin_fold uses NONLIN_AMPLITUDES by default.
+        f_def = lg.make_nonlin_fold(5, "strong", n_train=24, n_test=16)
+        f_exp = lg.make_nonlin_fold(5, "strong", amplitudes=lg.NONLIN_AMPLITUDES, n_train=24, n_test=16)
+        self.assertEqual(f_def.fold_sha256, f_exp.fold_sha256)
+
+        rec = lg.run_nonlin_screen_record(seeds=lg.DEV_SEEDS)
         self.assertEqual(rec["n_seeds"], 2)
+        self.assertEqual((rec["a"], rec["a_s"]), lg.NONLIN_AMPLITUDES)
         self.assertEqual(set(rec["regimes"]), {"noise", "moderate", "strong"})
         self.assertEqual(set(rec["regimes"]["moderate"]["parents"]), set(range(1, 6)))
         self.assertEqual(set(rec["regimes"]["strong"]["parents"]), set(range(1, 7)))

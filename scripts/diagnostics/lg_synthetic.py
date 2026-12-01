@@ -1140,7 +1140,8 @@ def build_inner_split_fold(
     ))
 
 
-NONLIN_AMP_GRID: tuple[float, ...] = tuple(round(0.05 * i, 2) for i in range(1, 31))
+NONLIN_AMP_GRID: tuple[float, ...] = tuple(round(0.05 * i, 2) for i in range(1, 41))
+NONLIN_AMPLITUDES: tuple[float, float] = (0.45, 1.90)
 
 
 @dataclass(frozen=True)
@@ -1213,7 +1214,7 @@ def make_nonlin_fold(
     seed: int,
     kind: str,
     *,
-    amplitudes: tuple[float, float] = (0.0, 0.0),
+    amplitudes: tuple[float, float] = NONLIN_AMPLITUDES,
     n_train: int = syn.B,
     n_test: int = syn.N_TEST,
 ) -> GraphFold:
@@ -1319,8 +1320,8 @@ def calibrate_nonlin_amplitudes(
 def run_nonlin_screen_record(
     seeds: Sequence[int] = SCREEN_CHECK_SEEDS,
     *,
-    a: float,
-    a_s: float,
+    a: float = NONLIN_AMPLITUDES[0],
+    a_s: float = NONLIN_AMPLITUDES[1],
 ) -> dict[str, Any]:
     """Pre-fit per-parent discovery rates (core and any tier <= .20) for ``nonlin`` (no band gate)."""
     seed_tuple = tuple(int(s) for s in seeds)
