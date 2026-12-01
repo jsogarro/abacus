@@ -453,5 +453,297 @@ class FitCellTests(unittest.TestCase):
         self.assertEqual(lge.OUT_WEIGHT_DECAY, 1.0)
 
 
+def _perturb_fifth_falseedge_fold(fold: lgs.GraphFold, k: int = 0) -> lgs.GraphFold:
+    """Perturb only y_train on fold k so outer falseedge selection changes while inner fold k is untouched."""
+    n_train = len(fold.y_train)
+    val_mask = (np.arange(n_train) % lge.XFIT_FOLDS) == k
+    y_train_new = fold.y_train.copy()
+    # Drive three arbitrary high-index null nodes (25, 26, 27) strongly on the omitted fifth only.
+    x_np = fold.x_train.detach().cpu().numpy()
+    signal = x_np[val_mask, -1, 25, 0] + x_np[val_mask, -1, 26, 0] + x_np[val_mask, -1, 27, 0]
+    y_train_new[val_mask] = y_train_new[val_mask] + 500.0 * signal
+
+    null_tr = x_np[:, -1, 2:, 0].astype(np.float64)
+    null_nodes = lgs.select_false_edge_nulls(fold.f_train, y_train_new, null_tr)
+    sources = (syn.NBR, *null_nodes)
+    edge_index = torch.tensor([list(sources), [syn.CPI] * 4], dtype=torch.int64)
+    return lgs._build_fold(lgs._FoldInputs(
+        x_train=fold.x_train,
+        x_test=fold.x_test,
+        f_train=fold.f_train,
+        f_test=fold.f_test,
+        y_train=y_train_new,
+        y_test=fold.y_test,
+        oracle_train=fold.oracle_train,
+        oracle_test=fold.oracle_test,
+        planted_test=fold.planted_test,
+        edge_index=edge_index,
+        edge_tier=fold.edge_tier,
+        edge_is_true=fold.edge_is_true,
+        edge_is_fallback=fold.edge_is_fallback,
+        edge_q=fold.edge_q,
+        edge_sign=fold.edge_sign,
+        kind=fold.kind,
+        generator=fold.generator,
+    ))
+
+
+class FitGatedAndControlsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_forced_c1_reproduces_base_pred_raw_and_c0_reproduces_pred_head(self) -> None:
+        fold = _tiny_fold("known1hop", "strong", seed=5)
+        base = lge.fit_cell(fold, 5, lgm.cell_spec("A00"), cfg=_TINY_CFG)
+        assert base.pred_raw is not None and base.pred_head is not None
+        for name in ("A0M", "A0R"):
+            spec = lgm.cell_spec(name)
+            res_c1 = lge.fit_gated(fold, 5, base, spec, cfg=_TINY_CFG, fixed_c=1.0)
+            res_c0 = lge.fit_gated(fold, 5, base, spec, cfg=_TINY_CFG, fixed_c=0.0)
+            self.assertEqual(res_c1.status, "ok")
+            self.assertEqual(res_c0.status, "ok")
+            assert res_c1.pred_raw is not None and res_c0.pred_raw is not None
+            np.testing.assert_array_equal(res_c1.pred_raw, base.pred_raw)
+            np.testing.assert_array_equal(res_c0.pred_raw, base.pred_head)
+
+        base_a11 = lge.fit_cell(fold, 5, lgm.cell_spec("A11"), cfg=_TINY_CFG)
+        assert base_a11.pred_raw is not None and base_a11.pred_head is not None
+        res_a1m_c0 = lge.fit_gated(
+            fold, 5, base_a11, lgm.cell_spec("A1M"), cfg=_TINY_CFG, fixed_c=0.0
+        )
+        assert res_a1m_c0.pred_raw is not None
+        np.testing.assert_array_equal(res_a1m_c0.pred_raw, base_a11.pred_head)
+
+    def test_a0m_and_a0r_share_one_c_raw_and_clip_to_their_bounds(self) -> None:
+        fold = _tiny_fold("known1hop", "strong", seed=5)
+        base = lge.fit_cell(fold, 5, lgm.cell_spec("A00"), cfg=_TINY_CFG)
+        a0m = lge.fit_gated(fold, 5, base, lgm.cell_spec("A0M"), cfg=_TINY_CFG)
+        self.assertEqual(a0m.status, "ok")
+        assert a0m.diag_c_raw is not None and a0m.diag_c is not None
+        assert a0m.xfit_oof_g is not None and a0m.xfit_oof_r is not None and a0m.xfit_oof_s is not None
+        self.assertGreaterEqual(a0m.diag_c, 0.0)
+        self.assertLessEqual(a0m.diag_c, lge.C_SHRINK_MAX)
+        self.assertEqual(a0m.xfit_oof_g.shape, (_B_TINY,))
+        self.assertEqual(a0m.xfit_oof_r.shape, (_B_TINY,))
+        self.assertEqual(a0m.xfit_oof_s.shape, (_B_TINY,))
+
+        # A0R reuses A0M's cross-fit intermediates with zero extra fit_cell calls.
+        with mock.patch.object(lge, "fit_cell", side_effect=AssertionError("unexpected refit")):
+            a0r = lge.fit_gated(
+                fold, 5, base, lgm.cell_spec("A0R"), cfg=_TINY_CFG, xfit_source=a0m
+            )
+        self.assertEqual(a0r.status, "ok")
+        assert a0r.diag_c_raw is not None and a0r.diag_c is not None
+        self.assertEqual(a0r.diag_c_raw, a0m.diag_c_raw)
+        self.assertGreaterEqual(a0r.diag_c, 0.0)
+        self.assertLessEqual(a0r.diag_c, lge.C_RESCALE_MAX)
+
+        # Synthetic OOF with c_raw = 2.0 clips to 1.0 for A0M and 2.0 for A0R; c_raw = 5.0 clips to 3.0.
+        oof_g = np.ones(_B_TINY, dtype=np.float64)
+        oof_s = np.ones(_B_TINY, dtype=np.float64)
+        for target_c_raw, exp_m, exp_r in ((2.0, 1.0, 2.0), (5.0, 1.0, 3.0), (-1.5, 0.0, 0.0)):
+            fake_src = replace(
+                a0m,
+                xfit_oof_g=oof_g,
+                xfit_oof_r=np.full(_B_TINY, target_c_raw, dtype=np.float64),
+                xfit_oof_s=oof_s,
+            )
+            m_res = lge.fit_gated(
+                fold, 5, base, lgm.cell_spec("A0M"), cfg=_TINY_CFG, xfit_source=fake_src
+            )
+            r_res = lge.fit_gated(
+                fold, 5, base, lgm.cell_spec("A0R"), cfg=_TINY_CFG, xfit_source=fake_src
+            )
+            self.assertEqual(m_res.diag_c_raw, target_c_raw)
+            self.assertEqual(r_res.diag_c_raw, target_c_raw)
+            self.assertEqual(m_res.diag_c, exp_m)
+            self.assertEqual(r_res.diag_c, exp_r)
+
+    def test_zero_denominator_gives_c_zero(self) -> None:
+        fold = _tiny_fold("known1hop", "strong", seed=5)
+        base = lge.fit_cell(fold, 5, lgm.cell_spec("A00"), cfg=_TINY_CFG)
+        assert base.pred_head is not None
+        zero_src = replace(
+            base,
+            xfit_oof_g=np.zeros(_B_TINY, dtype=np.float64),
+            xfit_oof_r=np.ones(_B_TINY, dtype=np.float64),
+            xfit_oof_s=np.ones(_B_TINY, dtype=np.float64),
+        )
+        res = lge.fit_gated(
+            fold, 5, base, lgm.cell_spec("A0M"), cfg=_TINY_CFG, xfit_source=zero_src
+        )
+        self.assertEqual(res.status, "ok")
+        self.assertEqual(res.diag_c_raw, 0.0)
+        self.assertEqual(res.diag_c, 0.0)
+        assert res.pred_raw is not None
+        np.testing.assert_array_equal(res.pred_raw, base.pred_head)
+
+    def test_guard_1_replacing_held_out_arrays_leaves_c_byte_identical(self) -> None:
+        fold = _tiny_fold("known1hop", "strong", seed=5)
+        fold_alt = _replace_test_arrays(fold, seed=777)
+        base1 = lge.fit_cell(fold, 5, lgm.cell_spec("A11"), cfg=_TINY_CFG)
+        base2 = lge.fit_cell(fold_alt, 5, lgm.cell_spec("A11"), cfg=_TINY_CFG)
+        g1 = lge.fit_gated(fold, 5, base1, lgm.cell_spec("A1M"), cfg=_TINY_CFG)
+        g2 = lge.fit_gated(fold_alt, 5, base2, lgm.cell_spec("A1M"), cfg=_TINY_CFG)
+        self.assertEqual(g1.diag_c_raw, g2.diag_c_raw)
+        self.assertEqual(g1.diag_c, g2.diag_c)
+
+        r1_a = lge.fit_ridge_reference(fold, 5)
+        r1_b = lge.fit_ridge_reference(fold_alt, 5)
+        self.assertEqual(r1_a.diag_c_raw, r1_b.diag_c_raw)
+        self.assertEqual(r1_a.diag_c, r1_b.diag_c)
+
+    def test_falseedge_omitted_fifth_perturbation_leaves_inner_split_byte_identical(self) -> None:
+        fold = _tiny_fold("falseedge", "strong", seed=5)
+        fold_pert = _perturb_fifth_falseedge_fold(fold, k=0)
+        # Confirm the perturbation actually changes the outer falseedge graph (otherwise reuse would hide).
+        self.assertFalse(
+            torch.equal(fold.edge_index, fold_pert.edge_index),
+            "perturbation failed to alter outer falseedge graph",
+        )
+
+        # Inner split k=0 must have byte-identical graph, head start, scale, and OOF g_i.
+        inner_a = lge.make_xfit_inner_fold(fold, k=0, n_folds=lge.XFIT_FOLDS)
+        inner_b = lge.make_xfit_inner_fold(fold_pert, k=0, n_folds=lge.XFIT_FOLDS)
+        self.assertTrue(torch.equal(inner_a.edge_index, inner_b.edge_index))
+
+        fit_a = lge.fit_cell(inner_a, 5, lgm.cell_spec("A11"), cfg=_TINY_CFG)
+        fit_b = lge.fit_cell(inner_b, 5, lgm.cell_spec("A11"), cfg=_TINY_CFG)
+        np.testing.assert_array_equal(fit_a.pred_ols_start, fit_b.pred_ols_start)
+        self.assertEqual(fit_a.target_scale, fit_b.target_scale)
+        assert fit_a.g_test is not None and fit_b.g_test is not None
+        np.testing.assert_array_equal(fit_a.g_test, fit_b.g_test)
+
+        # Verify the same test FAILS if the inner split reuses the outer graph.
+        reused_b = replace(inner_b, edge_index=fold_pert.edge_index)
+        fit_reused = lge.fit_cell(reused_b, 5, lgm.cell_spec("A11"), cfg=_TINY_CFG)
+        assert fit_reused.g_test is not None
+        self.assertFalse(np.array_equal(fit_a.g_test, fit_reused.g_test))
+
+        # End-to-end through fit_gated and fit_ridge_reference on split k=0 indices.
+        val_mask = (np.arange(_B_TINY) % lge.XFIT_FOLDS) == 0
+        base_a = lge.fit_cell(fold, 5, lgm.cell_spec("A11"), cfg=_TINY_CFG)
+        base_b = lge.fit_cell(fold_pert, 5, lgm.cell_spec("A11"), cfg=_TINY_CFG)
+        gated_a = lge.fit_gated(fold, 5, base_a, lgm.cell_spec("A1M"), cfg=_TINY_CFG)
+        gated_b = lge.fit_gated(fold_pert, 5, base_b, lgm.cell_spec("A1M"), cfg=_TINY_CFG)
+        assert gated_a.xfit_oof_g is not None and gated_b.xfit_oof_g is not None
+        assert gated_a.xfit_oof_s is not None and gated_b.xfit_oof_s is not None
+        np.testing.assert_array_equal(gated_a.xfit_oof_g[val_mask], gated_b.xfit_oof_g[val_mask])
+        np.testing.assert_array_equal(gated_a.xfit_oof_s[val_mask], gated_b.xfit_oof_s[val_mask])
+
+        r1_a = lge.fit_ridge_reference(fold, 5)
+        r1_b = lge.fit_ridge_reference(fold_pert, 5)
+        assert r1_a.xfit_oof_g is not None and r1_b.xfit_oof_g is not None
+        assert r1_a.xfit_oof_s is not None and r1_b.xfit_oof_s is not None
+        np.testing.assert_array_equal(r1_a.xfit_oof_g[val_mask], r1_b.xfit_oof_g[val_mask])
+        np.testing.assert_array_equal(r1_a.xfit_oof_s[val_mask], r1_b.xfit_oof_s[val_mask])
+
+    def test_failed_crossfit_model_marks_gated_failed_and_leaves_base_untouched(self) -> None:
+        fold = _tiny_fold("known1hop", "strong", seed=5)
+        base = lge.fit_cell(fold, 5, lgm.cell_spec("A00"), cfg=_TINY_CFG)
+        assert base.pred_raw is not None
+        base_pred_copy = base.pred_raw.copy()
+
+        orig_fit_cell = lge.fit_cell
+        calls = 0
+
+        def _fail_second_split(*args: object, **kwargs: object) -> lge.CellResult:
+            nonlocal calls
+            calls += 1
+            res = orig_fit_cell(*args, **kwargs)  # type: ignore[arg-type]
+            if calls == 2:
+                return replace(
+                    res,
+                    status="failed_nonfinite",
+                    trained_sha=None,
+                    pred_raw=None,
+                    pred_calibrated=None,
+                    mse_raw=None,
+                    ratio=None,
+                    share=None,
+                    error_type="FloatingPointError",
+                    epoch_failed=1,
+                )
+            return res
+
+        with mock.patch.object(lge, "fit_cell", side_effect=_fail_second_split):
+            gated = lge.fit_gated(fold, 5, base, lgm.cell_spec("A0M"), cfg=_TINY_CFG)
+
+        self.assertEqual(gated.status, "failed_nonfinite")
+        self.assertEqual(gated.error_type, "FloatingPointError")
+        self.assertIsNone(gated.pred_raw)
+        self.assertIsNone(gated.mse_raw)
+        self.assertEqual(base.status, "ok")
+        np.testing.assert_array_equal(base.pred_raw, base_pred_copy)
+
+    def test_r1_zero_correction_identity_and_frozen_cut_application(self) -> None:
+        # Empty-edge fold (no CPI in-neighbours): R1 forecast equals pred_ols_start bit-for-bit.
+        kh = _tiny_fold("known1hop", "strong", seed=5)
+        empty_fold = lgs._build_fold(lgs._FoldInputs(
+            x_train=kh.x_train,
+            x_test=kh.x_test,
+            f_train=kh.f_train,
+            f_test=kh.f_test,
+            y_train=kh.y_train,
+            y_test=kh.y_test,
+            oracle_train=kh.oracle_train,
+            oracle_test=kh.oracle_test,
+            planted_test=kh.planted_test,
+            edge_index=torch.empty((2, 0), dtype=torch.int64),
+            edge_tier=torch.empty((0,), dtype=torch.int64),
+            edge_is_true=torch.empty((0,), dtype=torch.bool),
+            edge_is_fallback=torch.empty((0,), dtype=torch.bool),
+            edge_q=None,
+            edge_sign=None,
+            kind=kh.kind,
+            generator=kh.generator,
+        ))
+        r1_empty = lge.fit_ridge_reference(empty_fold, 5)
+        self.assertEqual(r1_empty.status, "ok")
+        self.assertEqual(r1_empty.diag_c, 0.0)
+        assert r1_empty.pred_raw is not None
+        np.testing.assert_array_equal(r1_empty.pred_raw, r1_empty.pred_ols_start)
+
+        # Normal R1 with fixed_c=0.0 also equals pred_ols_start bit-for-bit.
+        r1_zero_c = lge.fit_ridge_reference(kh, 5, fixed_c=0.0)
+        assert r1_zero_c.pred_raw is not None
+        np.testing.assert_array_equal(r1_zero_c.pred_raw, r1_zero_c.pred_ols_start)
+
+        # Frozen cut application: A0M cut row inherits base's cut name and applies frozen c with 0 fits.
+        cut_base = lge.fit_cell(
+            kh, 5, lgm.cell_spec("A00"), cfg=_TINY_CFG, cut=frozenset({(1, 0)}), cut_name="NC1"
+        )
+        with mock.patch.object(lge, "fit_cell", side_effect=AssertionError("unexpected refit")):
+            cut_gated = lge.fit_gated(
+                kh, 5, cut_base, lgm.cell_spec("A0M"), cfg=_TINY_CFG, fixed_c=0.5
+            )
+        self.assertEqual(cut_gated.cut, "NC1")
+        self.assertEqual(cut_gated.diag_c, 0.5)
+
+    def test_mc1_and_pc3_controls_run_without_neural_refit(self) -> None:
+        kh = _tiny_fold("known1hop", "strong", seed=5)
+        base = lge.fit_cell(kh, 5, lgm.cell_spec("A00"), cfg=_TINY_CFG)
+        with mock.patch.object(lge, "fit_cell", side_effect=AssertionError("unexpected refit")):
+            mc1 = lge.fit_mc1(kh, 5, base)
+            pc3_kh = lge.fit_pc3(kh, 5)
+            pc3_th = lge.fit_pc3(_tiny_fold("twohop", "strong", seed=5), 5)
+            pc3_sc = lge.fit_pc3(_tiny_fold("screened", "moderate", seed=5), 5)
+            pc3_noise = lge.fit_pc3(_tiny_fold("known1hop", "noise", seed=5), 5)
+
+        self.assertEqual(mc1.cell, "MC1")
+        self.assertEqual(mc1.status, "ok")
+        self.assertIsNotNone(mc1.pred_raw)
+        self.assertIsNotNone(mc1.diag_cal_alpha)
+
+        for pc3_res in (pc3_kh, pc3_th, pc3_sc):
+            self.assertEqual(pc3_res.cell, "PC3")
+            self.assertEqual(pc3_res.status, "ok")
+            self.assertIsNotNone(pc3_res.pred_raw)
+            self.assertIsNotNone(pc3_res.diag_cal_alpha)
+
+        assert pc3_noise.pred_raw is not None
+        np.testing.assert_array_equal(pc3_noise.pred_raw, pc3_noise.pred_ols_start)
+
+
 if __name__ == "__main__":
     unittest.main()

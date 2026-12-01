@@ -27,7 +27,7 @@ if str(_THIS_DIR) not in sys.path:
 from abacus_core.model import training  # noqa: E402
 from abacus_core.model.ar_skip import ArHead, skip_concat  # noqa: E402
 from abacus_core.model.decoder import MLPDecoder, ModelOutput, STGNN  # noqa: E402
-from abacus_core.model.loss import TargetScale, supervised_loss  # noqa: E402
+from abacus_core.model.loss import TargetScale, fit_target_scale, supervised_loss  # noqa: E402
 from abacus_core.model.rgat import node_present_by_step  # noqa: E402
 from abacus_core.model.tensors import OBSERVED  # noqa: E402
 import d066_leakdown as leak  # noqa: E402
@@ -50,7 +50,12 @@ __all__ = (
     "X_NOISE_MAX",
     "CellResult",
     "fit_cell",
+    "fit_gated",
+    "fit_mc1",
+    "fit_pc3",
+    "fit_ridge_reference",
     "make_cell_optimizer",
+    "make_xfit_inner_fold",
     "state_sha256_with_buffers",
 )
 
@@ -649,3 +654,644 @@ def fit_cell(
                 seconds=time.monotonic() - t0,
             )
         )
+
+
+def make_xfit_inner_fold(
+    fold: lgs.GraphFold,
+    k: int,
+    n_folds: int = XFIT_FOLDS,
+) -> lgs.GraphFold:
+    """Build inner split ``k`` (row_index mod n_folds == k as validation), re-running label-dependent edges."""
+    if not 0 <= k < n_folds:
+        raise ValueError(f"split k must be in [0, {n_folds}), got {k}")
+    n_train = len(fold.y_train)
+    val_mask = (np.arange(n_train) % n_folds) == k
+    tr_mask = ~val_mask
+    tr_idx = torch.as_tensor(np.flatnonzero(tr_mask), dtype=torch.int64)
+    val_idx = torch.as_tensor(np.flatnonzero(val_mask), dtype=torch.int64)
+
+    x_tr = fold.x_train[tr_idx]
+    x_val = fold.x_train[val_idx]
+    f_tr = fold.f_train[tr_mask]
+    f_val = fold.f_train[val_mask]
+    y_tr = fold.y_train[tr_mask]
+    y_val = fold.y_train[val_mask]
+    o_tr = fold.oracle_train[tr_mask]
+    o_val = fold.oracle_train[val_mask]
+    planted_val = np.zeros(len(y_val), dtype=np.float64)
+
+    edge_index = fold.edge_index
+    edge_tier = fold.edge_tier
+    edge_is_true = fold.edge_is_true
+    edge_is_fallback = fold.edge_is_fallback
+    edge_q = fold.edge_q
+    edge_sign = fold.edge_sign
+
+    if fold.generator == "falseedge":
+        null_tr = x_tr[:, -1, 2:, 0].detach().cpu().numpy().astype(np.float64)
+        null_nodes = lgs.select_false_edge_nulls(f_tr, y_tr, null_tr)
+        sources = (syn.NBR, *null_nodes)
+        edge_index = torch.tensor([list(sources), [syn.CPI] * 4], dtype=torch.int64)
+        edge_tier = torch.zeros(4, dtype=torch.int64)
+        edge_is_true = torch.tensor([fold.kind != "noise", False, False, False], dtype=torch.bool)
+        edge_is_fallback = torch.zeros(4, dtype=torch.bool)
+        edge_q = None
+        edge_sign = None
+    elif fold.generator == "screened":
+        cand_tr = x_tr[:, -1, 1:, 0].detach().cpu().numpy().astype(np.float64)
+        resid_y = lgs.residualise_on_head(f_tr, y_tr)
+        resid_c = lgs.residualise_on_head(f_tr, cand_tr)
+        screen = lgs.screen_tiers(resid_y, resid_c)
+        edge_index, edge_tier, edge_is_true, edge_is_fallback, edge_q, edge_sign = (
+            lgs.build_screened_edges(screen, lgs._screened_beta(fold.kind))
+        )
+
+    return lgs._build_fold(
+        lgs._FoldInputs(
+            x_train=x_tr,
+            x_test=x_val,
+            f_train=f_tr,
+            f_test=f_val,
+            y_train=y_tr,
+            y_test=y_val,
+            oracle_train=o_tr,
+            oracle_test=o_val,
+            planted_test=planted_val,
+            edge_index=edge_index,
+            edge_tier=edge_tier,
+            edge_is_true=edge_is_true,
+            edge_is_fallback=edge_is_fallback,
+            edge_q=edge_q,
+            edge_sign=edge_sign,
+            kind=fold.kind,
+            generator=fold.generator,
+        )
+    )
+
+
+def _compute_xfit_c(
+    oof_g: np.ndarray,
+    oof_r: np.ndarray,
+    oof_s: np.ndarray,
+    c_max: float,
+) -> tuple[float, float]:
+    sg = oof_s.astype(np.float64) * oof_g.astype(np.float64)
+    denom = float(np.dot(sg, sg))
+    c_raw = 0.0 if denom == 0.0 else float(np.dot(oof_r.astype(np.float64), sg) / denom)
+    return c_raw, float(np.clip(c_raw, 0.0, c_max))
+
+
+@dataclass(frozen=True)
+class _XFitOutcome:
+    oof_g: np.ndarray | None
+    oof_r: np.ndarray | None
+    oof_s: np.ndarray | None
+    failed_status: str | None = None
+    error_type: str | None = None
+    epoch_failed: int | None = None
+
+
+def _run_neural_xfit(
+    fold: lgs.GraphFold,
+    seed: int,
+    base_spec: lgm.CellSpec,
+    n_folds: int,
+    cfg_and_rng: tuple[syn.FitConfig, str],
+) -> _XFitOutcome:
+    cfg, rng = cfg_and_rng
+    n_train = len(fold.y_train)
+    oof_g = np.empty(n_train, dtype=np.float64)
+    oof_r = np.empty(n_train, dtype=np.float64)
+    oof_s = np.empty(n_train, dtype=np.float64)
+    for k in range(n_folds):
+        val_mask = (np.arange(n_train) % n_folds) == k
+        inner = make_xfit_inner_fold(fold, k, n_folds)
+        inner_res = fit_cell(inner, seed, base_spec, cfg=cfg, rng=rng)
+        if inner_res.status != _STATUS_OK:
+            return _XFitOutcome(
+                None,
+                None,
+                None,
+                failed_status=inner_res.status,
+                error_type=inner_res.error_type,
+                epoch_failed=inner_res.epoch_failed,
+            )
+        if (
+            inner_res.g_test is None
+            or inner_res.pred_head is None
+            or inner_res.target_scale is None
+        ):
+            raise RuntimeError("ok inner fit missing required intermediates")
+        oof_g[val_mask] = inner_res.g_test.astype(np.float64)
+        oof_r[val_mask] = inner.y_test.astype(np.float64) - inner_res.pred_head.astype(np.float64)
+        oof_s[val_mask] = float(inner_res.target_scale)
+    return _XFitOutcome(oof_g, oof_r, oof_s)
+
+
+class FitGatedKwargs(TypedDict, total=False):
+    cfg: syn.FitConfig
+    rng: str
+    xfit_source: CellResult | None
+    fixed_c: float | None
+
+
+_FIT_GATED_KWARG_NAMES = frozenset({"cfg", "rng", "xfit_source", "fixed_c"})
+
+
+def _resolve_gated_c(
+    fold: lgs.GraphFold,
+    seed: int,
+    spec: lgm.CellSpec,
+    opts_tuple: tuple[syn.FitConfig, str, CellResult | None, float | None],
+) -> tuple[float, float, _XFitOutcome]:
+    cfg, rng, xfit_source, fixed_c = opts_tuple
+    opts = dict(spec.options)
+    c_max = float(opts.get("c_max", C_SHRINK_MAX))
+    n_folds = int(opts.get("xfit_folds", XFIT_FOLDS))
+    if fixed_c is not None:
+        return float(fixed_c), float(fixed_c), _XFitOutcome(None, None, None)
+    if xfit_source is not None:
+        if xfit_source.status != _STATUS_OK:
+            return (
+                0.0,
+                0.0,
+                _XFitOutcome(
+                    None,
+                    None,
+                    None,
+                    failed_status=xfit_source.status,
+                    error_type=xfit_source.error_type,
+                    epoch_failed=xfit_source.epoch_failed,
+                ),
+            )
+        if (
+            xfit_source.xfit_oof_g is None
+            or xfit_source.xfit_oof_r is None
+            or xfit_source.xfit_oof_s is None
+        ):
+            raise ValueError(f"xfit_source {xfit_source.cell!r} has no saved cross-fit intermediates")
+        c_raw, c_val = _compute_xfit_c(
+            xfit_source.xfit_oof_g, xfit_source.xfit_oof_r, xfit_source.xfit_oof_s, c_max
+        )
+        return (
+            c_raw,
+            c_val,
+            _XFitOutcome(
+                xfit_source.xfit_oof_g.copy(),
+                xfit_source.xfit_oof_r.copy(),
+                xfit_source.xfit_oof_s.copy(),
+            ),
+        )
+    if spec.base_cell is None:
+        raise ValueError(f"gated cell {spec.name!r} has no base_cell")
+    outcome = _run_neural_xfit(fold, seed, lgm.cell_spec(spec.base_cell), n_folds, (cfg, rng))
+    if outcome.failed_status is not None:
+        return 0.0, 0.0, outcome
+    if outcome.oof_g is None or outcome.oof_r is None or outcome.oof_s is None:
+        raise RuntimeError("missing cross-fit intermediates")
+    c_raw, c_val = _compute_xfit_c(outcome.oof_g, outcome.oof_r, outcome.oof_s, c_max)
+    return c_raw, c_val, outcome
+
+
+def fit_gated(
+    fold: lgs.GraphFold,
+    seed: int,
+    base: CellResult,
+    spec: lgm.CellSpec,
+    **kwargs: Unpack[FitGatedKwargs],
+) -> CellResult:
+    """Apply cross-fitted shrinkage/rescaling scalar ``c`` to ``base``'s saved intermediates."""
+    unknown = set(kwargs) - _FIT_GATED_KWARG_NAMES
+    if unknown:
+        raise TypeError(f"fit_gated() got unexpected keyword argument(s): {sorted(unknown)}")
+    if spec.base_cell is None:
+        raise ValueError(f"cell {spec.name!r} is not a gated cell (base_cell is None)")
+    cfg = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG)
+    rng = kwargs.get("rng", "paired")
+    xfit_source = kwargs.get("xfit_source")
+    fixed_c = kwargs.get("fixed_c")
+
+    t0 = time.monotonic()
+    if base.status != _STATUS_OK:
+        return _failed_result(
+            _FailedContext(
+                spec=spec,
+                fold=fold,
+                seed=seed,
+                cut_name=base.cut,
+                init_sha=base.init_sha,
+                pred_ols_start=base.pred_ols_start.copy(),
+                pred_oracle=base.pred_oracle.copy(),
+                status=base.status,
+                error_type=base.error_type or "BaseFailed",
+                epoch_failed=base.epoch_failed,
+                seconds=time.monotonic() - t0,
+            )
+        )
+    if (
+        base.g_train is None
+        or base.g_test is None
+        or base.linear_terms is None
+        or base.linear_terms_train is None
+        or base.pred_head is None
+        or base.target_mean is None
+        or base.target_scale is None
+    ):
+        raise ValueError(f"base result for {base.cell!r} is missing required intermediates")
+
+    c_raw, c_val, outcome = _resolve_gated_c(fold, seed, spec, (cfg, rng, xfit_source, fixed_c))
+    if outcome.failed_status is not None:
+        return _failed_result(
+            _FailedContext(
+                spec=spec,
+                fold=fold,
+                seed=seed,
+                cut_name=base.cut,
+                init_sha=base.init_sha,
+                pred_ols_start=base.pred_ols_start.copy(),
+                pred_oracle=base.pred_oracle.copy(),
+                status=outcome.failed_status,
+                error_type=outcome.error_type or "CrossFitFailed",
+                epoch_failed=outcome.epoch_failed,
+                seconds=time.monotonic() - t0,
+            )
+        )
+
+    mean_f32 = np.float32(base.target_mean)
+    scale_f32 = np.float32(base.target_scale)
+    c_f32 = np.float32(c_val)
+    if c_val == 0.0:
+        g_test_scaled = np.zeros_like(base.g_test)
+        g_train_scaled = np.zeros_like(base.g_train)
+    else:
+        g_test_scaled = (c_f32 * base.g_test).astype(np.float32, copy=False)
+        g_train_scaled = (c_f32 * base.g_train).astype(np.float32, copy=False)
+    # Match STGNN.forward float32 addition order so c=1 reproduces base.pred_raw bit for bit.
+    pred_raw = ((mean_f32 + scale_f32 * g_test_scaled) + base.linear_terms).astype(
+        np.float32, copy=False
+    )
+    pred_head_train = (mean_f32 + base.linear_terms_train).astype(np.float32, copy=False)
+    pred_cal, cal_alpha, cal_slope, cal_intercept = _calibrate_predictions(
+        fold, pred_head_train, base.pred_head, g_train_scaled, g_test_scaled
+    )
+    metrics = _score_metrics(
+        _ScoreInputs(
+            fold.kind, fold.y_test, base.pred_ols_start, base.pred_oracle, pred_raw, pred_cal
+        )
+    )
+    return CellResult(
+        registry=spec.registry,
+        generator=fold.generator,
+        regime=fold.kind,
+        seed=seed,
+        cell=spec.name,
+        cut=base.cut,
+        fold_sha256=fold.fold_sha256,
+        y_test_sha256=fold.y_test_sha256,
+        init_sha=base.init_sha,
+        trained_sha=base.trained_sha,
+        status=_STATUS_OK,
+        y_test=fold.y_test.copy(),
+        pred_ols_start=base.pred_ols_start.copy(),
+        pred_oracle=base.pred_oracle.copy(),
+        pred_raw=pred_raw,
+        pred_calibrated=pred_cal,
+        mse_raw=metrics.mse_raw,
+        mse_calibrated=metrics.mse_calibrated,
+        mse_ols_start=metrics.mse_ols_start,
+        mse_oracle=metrics.mse_oracle,
+        ratio=metrics.ratio,
+        ratio_calibrated=metrics.ratio_calibrated,
+        share=metrics.share,
+        share_calibrated=metrics.share_calibrated,
+        linear_terms=base.linear_terms.copy(),
+        linear_terms_train=base.linear_terms_train.copy(),
+        pred_head=base.pred_head.copy(),
+        g_train=g_train_scaled,
+        g_test=g_test_scaled,
+        target_mean=base.target_mean,
+        target_scale=base.target_scale,
+        xfit_oof_g=outcome.oof_g,
+        xfit_oof_r=outcome.oof_r,
+        xfit_oof_s=outcome.oof_s,
+        diag_c_raw=c_raw,
+        diag_c=c_val,
+        diag_cal_alpha=cal_alpha,
+        diag_cal_slope=cal_slope,
+        diag_cal_intercept=cal_intercept,
+        seconds=time.monotonic() - t0,
+        peak_rss_bytes=_peak_rss_bytes(),
+    )
+
+
+def _ols_start_components(
+    fold: lgs.GraphFold,
+) -> tuple[np.float32, np.float32, np.ndarray, np.ndarray, np.ndarray, np.ndarray, str]:
+    head = syn.build_head(cast(syn.Fold, fold))
+    y_t = torch.tensor(fold.y_train, dtype=torch.float32)
+    scale = fit_target_scale(y_t, list(range(len(y_t))))
+    mean_f32 = np.float32(scale.mean[0].item())
+    scale_f32 = np.float32(scale.scale[0].item())
+    ftr = torch.tensor(fold.f_train, dtype=torch.float32)
+    fte = torch.tensor(fold.f_test, dtype=torch.float32)
+    with torch.no_grad():
+        lin_tr = head(ftr).detach().cpu().numpy().astype(np.float32, copy=True)
+        lin_te = head(fte).detach().cpu().numpy().astype(np.float32, copy=True)
+    pred_tr = (mean_f32 + lin_tr).astype(np.float32, copy=False)
+    pred_te = (mean_f32 + lin_te).astype(np.float32, copy=False)
+    return mean_f32, scale_f32, lin_tr, lin_te, pred_tr, pred_te, syn._state_sha256(head)
+
+
+def _node_value_lags(x: Tensor, nodes: tuple[int, ...]) -> np.ndarray:
+    arr = x.detach().cpu().numpy().astype(np.float64)
+    return np.concatenate([arr[:, :, node, 0] for node in nodes], axis=1)
+
+
+def _cpi_in_neighbors(fold: lgs.GraphFold) -> tuple[int, ...]:
+    edges = lgs.edges_for(fold, "single")
+    return tuple(
+        sorted(
+            {
+                int(edges.edge_index[0, i])
+                for i in range(int(edges.edge_index.shape[1]))
+                if int(edges.edge_index[1, i]) == syn.CPI
+            }
+        )
+    )
+
+
+def _ridge_predict_train(ridge_fit: leak.RidgeProbeFit, x_train: np.ndarray) -> np.ndarray:
+    nonzero = ridge_fit.x_std > 0.0
+    z_tr = np.zeros_like(x_train, dtype=np.float64)
+    z_tr[:, nonzero] = (x_train[:, nonzero] - ridge_fit.x_mean[nonzero]) / ridge_fit.x_std[nonzero]
+    return ridge_fit.intercept + z_tr @ ridge_fit.slopes
+
+
+def _run_ridge_xfit(
+    fold: lgs.GraphFold, n_folds: int = XFIT_FOLDS
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    n_train = len(fold.y_train)
+    oof_g = np.zeros(n_train, dtype=np.float64)
+    oof_r = np.zeros(n_train, dtype=np.float64)
+    oof_s = np.ones(n_train, dtype=np.float64)
+    for k in range(n_folds):
+        val_mask = (np.arange(n_train) % n_folds) == k
+        inner = make_xfit_inner_fold(fold, k, n_folds)
+        _, inner_s_f32, _, _, inner_ols_tr, inner_ols_val, _ = _ols_start_components(inner)
+        inner_scale = float(inner_s_f32)
+        oof_s[val_mask] = inner_scale
+        oof_r[val_mask] = inner.y_test.astype(np.float64) - inner_ols_val.astype(np.float64)
+        nbrs = _cpi_in_neighbors(inner)
+        if not nbrs:
+            oof_g[val_mask] = 0.0
+            continue
+        inner_resid = inner.y_train.astype(np.float64) - inner_ols_tr.astype(np.float64)
+        ridge_k = leak.fit_ridge_loocv(
+            _node_value_lags(inner.x_train, nbrs),
+            inner_resid,
+            _node_value_lags(inner.x_test, nbrs),
+            alphas=leak.RIDGE_ALPHAS,
+        )
+        oof_g[val_mask] = ridge_k.pred_test / inner_scale
+    return oof_g, oof_r, oof_s
+
+
+def fit_ridge_reference(
+    fold: lgs.GraphFold,
+    seed: int,
+    *,
+    fixed_c: float | None = None,
+) -> CellResult:
+    """Closed-form ``R1`` reference: ridge-LOOCV on CPI in-neighbours' 31 lags times cross-fitted ``c``."""
+    t0 = time.monotonic()
+    spec = lgm.cell_spec("R1")
+    mean_f32, scale_f32, lin_tr, lin_te, ols_tr, ols_te, head_sha = _ols_start_components(fold)
+    pred_oracle = lgs.oracle_predict(fold)
+    scale_f64 = float(scale_f32)
+    resid_tr = fold.y_train.astype(np.float64) - ols_tr.astype(np.float64)
+    nbrs = _cpi_in_neighbors(fold)
+
+    if not nbrs:
+        g_train = np.zeros(len(fold.y_train), dtype=np.float32)
+        g_test = np.zeros(len(fold.y_test), dtype=np.float32)
+        oof_g: np.ndarray | None = np.zeros(len(fold.y_train), dtype=np.float64)
+        oof_r: np.ndarray | None = resid_tr.copy()
+        oof_s: np.ndarray | None = np.full(len(fold.y_train), scale_f64, dtype=np.float64)
+        c_raw, c_val = 0.0, 0.0
+    else:
+        feat_tr = _node_value_lags(fold.x_train, nbrs)
+        feat_te = _node_value_lags(fold.x_test, nbrs)
+        ridge_full = leak.fit_ridge_loocv(feat_tr, resid_tr, feat_te, alphas=leak.RIDGE_ALPHAS)
+        g_train = (_ridge_predict_train(ridge_full, feat_tr) / scale_f64).astype(np.float32)
+        g_test = (ridge_full.pred_test / scale_f64).astype(np.float32)
+        if fixed_c is not None:
+            oof_g, oof_r, oof_s = None, None, None
+            c_raw, c_val = float(fixed_c), float(fixed_c)
+        else:
+            oof_g, oof_r, oof_s = _run_ridge_xfit(fold, XFIT_FOLDS)
+            c_raw, c_val = _compute_xfit_c(oof_g, oof_r, oof_s, C_SHRINK_MAX)
+
+    if c_val == 0.0 or not nbrs:
+        g_train_scaled = np.zeros_like(g_train)
+        g_test_scaled = np.zeros_like(g_test)
+        pred_raw = ols_te.copy()
+    else:
+        c_f32 = np.float32(c_val)
+        g_train_scaled = (c_f32 * g_train).astype(np.float32, copy=False)
+        g_test_scaled = (c_f32 * g_test).astype(np.float32, copy=False)
+        pred_raw = ((mean_f32 + scale_f32 * g_test_scaled) + lin_te).astype(np.float32, copy=False)
+
+    pred_cal, cal_alpha, cal_slope, cal_intercept = _calibrate_predictions(
+        fold, ols_tr, ols_te, g_train_scaled, g_test_scaled
+    )
+    metrics = _score_metrics(
+        _ScoreInputs(fold.kind, fold.y_test, ols_te, pred_oracle, pred_raw, pred_cal)
+    )
+    return CellResult(
+        registry=spec.registry,
+        generator=fold.generator,
+        regime=fold.kind,
+        seed=seed,
+        cell=spec.name,
+        cut="full",
+        fold_sha256=fold.fold_sha256,
+        y_test_sha256=fold.y_test_sha256,
+        init_sha=head_sha,
+        trained_sha=head_sha,
+        status=_STATUS_OK,
+        y_test=fold.y_test.copy(),
+        pred_ols_start=ols_te,
+        pred_oracle=pred_oracle,
+        pred_raw=pred_raw,
+        pred_calibrated=pred_cal,
+        mse_raw=metrics.mse_raw,
+        mse_calibrated=metrics.mse_calibrated,
+        mse_ols_start=metrics.mse_ols_start,
+        mse_oracle=metrics.mse_oracle,
+        ratio=metrics.ratio,
+        ratio_calibrated=metrics.ratio_calibrated,
+        share=metrics.share,
+        share_calibrated=metrics.share_calibrated,
+        linear_terms=lin_te,
+        linear_terms_train=lin_tr,
+        pred_head=ols_te.copy(),
+        g_train=g_train_scaled,
+        g_test=g_test_scaled,
+        target_mean=float(mean_f32),
+        target_scale=float(scale_f32),
+        xfit_oof_g=oof_g,
+        xfit_oof_r=oof_r,
+        xfit_oof_s=oof_s,
+        diag_c_raw=c_raw,
+        diag_c=c_val,
+        diag_cal_alpha=cal_alpha,
+        diag_cal_slope=cal_slope,
+        diag_cal_intercept=cal_intercept,
+        seconds=time.monotonic() - t0,
+        peak_rss_bytes=_peak_rss_bytes(),
+    )
+
+
+def fit_mc1(fold: lgs.GraphFold, seed: int, base: CellResult) -> CellResult:
+    """Control ``MC1``: in-sample ridge-LOOCV refit of ``A00``'s final map on saved decoder hidden layer."""
+    t0 = time.monotonic()
+    if base.status != _STATUS_OK:
+        return CellResult(
+            registry="control",
+            generator=fold.generator,
+            regime=fold.kind,
+            seed=seed,
+            cell="MC1",
+            cut=base.cut,
+            fold_sha256=fold.fold_sha256,
+            y_test_sha256=fold.y_test_sha256,
+            init_sha=base.init_sha,
+            trained_sha=None,
+            status=base.status,
+            y_test=fold.y_test.copy(),
+            pred_ols_start=base.pred_ols_start.copy(),
+            pred_oracle=base.pred_oracle.copy(),
+            error_type=base.error_type or "BaseFailed",
+            epoch_failed=base.epoch_failed,
+            seconds=time.monotonic() - t0,
+            peak_rss_bytes=_peak_rss_bytes(),
+        )
+    if (
+        base.decoder_hidden_train is None
+        or base.decoder_hidden_test is None
+        or base.pred_head is None
+        or base.linear_terms_train is None
+        or base.target_mean is None
+    ):
+        raise ValueError("MC1 requires A00 saved decoder hidden activations and head intermediates")
+
+    pred_head_tr = (np.float32(base.target_mean) + base.linear_terms_train).astype(np.float64)
+    resid_tr = fold.y_train.astype(np.float64) - pred_head_tr
+    ridge_fit = leak.fit_ridge_loocv(
+        base.decoder_hidden_train, resid_tr, base.decoder_hidden_test, alphas=leak.RIDGE_ALPHAS
+    )
+    pred_raw = (base.pred_head.astype(np.float64) + ridge_fit.pred_test).astype(np.float64)
+    metrics = _score_metrics(
+        _ScoreInputs(
+            fold.kind, fold.y_test, base.pred_ols_start, base.pred_oracle, pred_raw, pred_raw
+        )
+    )
+    return CellResult(
+        registry="control",
+        generator=fold.generator,
+        regime=fold.kind,
+        seed=seed,
+        cell="MC1",
+        cut=base.cut,
+        fold_sha256=fold.fold_sha256,
+        y_test_sha256=fold.y_test_sha256,
+        init_sha=base.init_sha,
+        trained_sha=base.trained_sha,
+        status=_STATUS_OK,
+        y_test=fold.y_test.copy(),
+        pred_ols_start=base.pred_ols_start.copy(),
+        pred_oracle=base.pred_oracle.copy(),
+        pred_raw=pred_raw,
+        pred_calibrated=pred_raw.copy(),
+        mse_raw=metrics.mse_raw,
+        mse_calibrated=metrics.mse_calibrated,
+        mse_ols_start=metrics.mse_ols_start,
+        mse_oracle=metrics.mse_oracle,
+        ratio=metrics.ratio,
+        ratio_calibrated=metrics.ratio_calibrated,
+        share=metrics.share,
+        share_calibrated=metrics.share_calibrated,
+        diag_cal_alpha=float(ridge_fit.selected_alpha),
+        diag_cal_intercept=float(ridge_fit.intercept),
+        seconds=time.monotonic() - t0,
+        peak_rss_bytes=_peak_rss_bytes(),
+    )
+
+
+def _true_parent_nodes(fold: lgs.GraphFold) -> tuple[int, ...]:
+    if fold.kind == "noise":
+        return ()
+    if fold.generator in ("known1hop", "falseedge"):
+        return (syn.NBR,)
+    if fold.generator == "twohop":
+        return (4, 5)
+    if fold.generator == "screened":
+        return tuple(range(1, 7)) if fold.kind == "moderate" else tuple(range(1, 8))
+    raise ValueError(f"unknown generator {fold.generator!r}")
+
+
+def fit_pc3(fold: lgs.GraphFold, seed: int) -> CellResult:
+    """Control ``PC3``: closed-form ridge-LOOCV on the true parents' 31 raw value lags."""
+    t0 = time.monotonic()
+    _, _, _, _, ols_tr, ols_te, head_sha = _ols_start_components(fold)
+    pred_oracle = lgs.oracle_predict(fold)
+    parents = _true_parent_nodes(fold)
+    if not parents:
+        pred_raw: np.ndarray = ols_te.copy()
+        cal_alpha: float | None = None
+        cal_intercept: float | None = None
+    else:
+        resid_tr = fold.y_train.astype(np.float64) - ols_tr.astype(np.float64)
+        ridge_fit = leak.fit_ridge_loocv(
+            _node_value_lags(fold.x_train, parents),
+            resid_tr,
+            _node_value_lags(fold.x_test, parents),
+            alphas=leak.RIDGE_ALPHAS,
+        )
+        pred_raw = (ols_te.astype(np.float64) + ridge_fit.pred_test).astype(np.float64)
+        cal_alpha = float(ridge_fit.selected_alpha)
+        cal_intercept = float(ridge_fit.intercept)
+
+    metrics = _score_metrics(
+        _ScoreInputs(fold.kind, fold.y_test, ols_te, pred_oracle, pred_raw, pred_raw)
+    )
+    return CellResult(
+        registry="control",
+        generator=fold.generator,
+        regime=fold.kind,
+        seed=seed,
+        cell="PC3",
+        cut="full",
+        fold_sha256=fold.fold_sha256,
+        y_test_sha256=fold.y_test_sha256,
+        init_sha=head_sha,
+        trained_sha=head_sha,
+        status=_STATUS_OK,
+        y_test=fold.y_test.copy(),
+        pred_ols_start=ols_te,
+        pred_oracle=pred_oracle,
+        pred_raw=pred_raw,
+        pred_calibrated=pred_raw.copy(),
+        mse_raw=metrics.mse_raw,
+        mse_calibrated=metrics.mse_calibrated,
+        mse_ols_start=metrics.mse_ols_start,
+        mse_oracle=metrics.mse_oracle,
+        ratio=metrics.ratio,
+        ratio_calibrated=metrics.ratio_calibrated,
+        share=metrics.share,
+        share_calibrated=metrics.share_calibrated,
+        diag_cal_alpha=cal_alpha,
+        diag_cal_intercept=cal_intercept,
+        seconds=time.monotonic() - t0,
+        peak_rss_bytes=_peak_rss_bytes(),
+    )
