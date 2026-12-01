@@ -818,7 +818,7 @@ class RegistryAndBuildCellTests(unittest.TestCase):
             origin_lags.std(dim=(0, 2), correction=0), torch.ones(x_tr.shape[2]), atol=1e-5, rtol=1e-5
         )
 
-        # Constant channel-0 node uses scale 1 (no NaN/Inf).
+        # Zero-SD channels must fall back to scale 1 so standardisation stays finite.
         x_const = x_tr.clone()
         x_const[:, :, 0, 0] = 7.0
         enc_const = lgm.ValueLagExtractor.from_train(syn.HORIZON, x_const)
