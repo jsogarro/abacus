@@ -6,7 +6,7 @@ training, no reads under ``data/`` or ``verification/6a-*``).
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -100,14 +100,6 @@ def _ols_start_predict(
     return design_tr @ coef, design_te @ coef
 
 
-def _eval_ridge_on(fit: leak.RidgeProbeFit, x: np.ndarray) -> np.ndarray:
-    x64 = _as_2d_f64(x, "x")
-    nonzero = fit.x_std > 0.0
-    z = np.zeros_like(x64, dtype=np.float64)
-    z[:, nonzero] = (x64[:, nonzero] - fit.x_mean[nonzero]) / fit.x_std[nonzero]
-    return np.asarray(fit.intercept + z @ fit.slopes, dtype=np.float64)
-
-
 def _compute_xfit_c(
     oof_g: np.ndarray,
     oof_r: np.ndarray,
@@ -151,10 +143,12 @@ def summarize_paired_deltas(deltas: Sequence[float]) -> PairedSummary:
     n_pos = sum(1 for v in vals if v > 0.0)
     if k == 0:
         return PairedSummary(0, None, None, None, None, None, 0, STATUS_NOT_EVALUABLE)
-    mean_v = _exact_mean(vals)
+    is_constant = all(v == vals[0] for v in vals)
+    mean_v = vals[0] if is_constant else _exact_mean(vals)
     if k == 1:
         return PairedSummary(1, mean_v, None, None, None, None, n_pos, STATUS_NOT_EVALUABLE)
-    sd_v = float(np.std(np.asarray(vals, dtype=np.float64), ddof=1))
+    # Detect constant deltas before np.std so non-binary floats like [0.1, 0.1, 0.1] give exact 0 SD.
+    sd_v = 0.0 if is_constant else float(np.std(np.asarray(vals, dtype=np.float64), ddof=1))
     se_v = sd_v / math.sqrt(k)
     if k < MIN_INTERVAL_SEEDS:
         return PairedSummary(k, mean_v, sd_v, se_v, None, None, n_pos, STATUS_NOT_EVALUABLE)
@@ -184,19 +178,29 @@ class TieReading:
     status: str
 
 
+def _bitwise_equal_mask(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    raw_a = np.ascontiguousarray(a)
+    raw_b = np.ascontiguousarray(b)
+    if raw_a.dtype == raw_b.dtype and raw_a.dtype == np.float32:
+        return np.asarray(raw_a.view(np.uint32) == raw_b.view(np.uint32), dtype=bool)
+    f64_a = np.ascontiguousarray(raw_a, dtype=np.float64)
+    f64_b = np.ascontiguousarray(raw_b, dtype=np.float64)
+    return np.asarray(f64_a.view(np.uint64) == f64_b.view(np.uint64), dtype=bool)
+
+
 def compute_tie_reading(
     y_test: np.ndarray,
     pred_cell: np.ndarray,
     pred_comparator: np.ndarray,
 ) -> TieReading:
-    """Compute tie count, all-row delta, and differing-row delta for two saved forecasts."""
+    """Compute bitwise tie count, all-row delta, and differing-row delta for two saved forecasts."""
     y = _as_1d_f64(y_test, "y_test")
     cell = _as_1d_f64(pred_cell, "pred_cell")
     comp = _as_1d_f64(pred_comparator, "pred_comparator")
     if not (y.shape == cell.shape == comp.shape):
         raise ValueError(f"shape mismatch: y={y.shape}, cell={cell.shape}, comp={comp.shape}")
 
-    tied = np.asarray(pred_cell) == np.asarray(pred_comparator)
+    tied = _bitwise_equal_mask(pred_cell, pred_comparator)
     n_total = int(y.size)
     n_tied = int(np.sum(tied))
     n_diff = n_total - n_tied
@@ -282,6 +286,33 @@ class EncReading:
 
     lambda_hat: float | None
     status: str
+
+
+def arm5_twin_canonical(levels: Mapping[str, str], *, sample_size: int = 109) -> str:
+    """Canonical identity of a cell's own G=zero Arm 5 twin (keeping AN, NE, RN and all else)."""
+    return lgr.canonical_string(lgr.make_levels(levels, G="zero"), sample_size=sample_size)
+
+
+def compute_comb50_for_cell(
+    cell_levels: Mapping[str, str],
+    y_test: np.ndarray,
+    pred_cell: np.ndarray,
+    pred_control: np.ndarray,
+    *,
+    twin_canonical: str | None = None,
+    pred_arm5_twin: np.ndarray | None = None,
+    sample_size: int = 109,
+) -> Comb50Reading:
+    """Verify twin identity matches cell_levels' own G=zero twin before scoring comb50.arm5."""
+    expected_twin = arm5_twin_canonical(cell_levels, sample_size=sample_size)
+    if pred_arm5_twin is not None:
+        if twin_canonical != expected_twin:
+            raise ValueError(
+                f"Arm 5 twin mismatch: got {twin_canonical!r}, expected own twin {expected_twin!r}"
+            )
+    return compute_comb50_reading(
+        y_test, pred_cell, pred_control, pred_arm5_twin=pred_arm5_twin
+    )
 
 
 def compute_enc_reading(
@@ -377,9 +408,11 @@ def aggregate_comb50_draws(draws: Sequence[Comb50Reading]) -> AggregatedComb50Dr
     delta_cell = _exact_mean([d.delta_vs_cell for d in draws])
     arm5_ok = [d for d in draws if d.arm5_status == STATUS_OK and d.mse_comb_arm5 is not None]
     if len(arm5_ok) != len(draws):
-        return AggregatedComb50Draws(
-            len(draws), mse_comb, delta_ctrl, delta_cell, draws[0].arm5_status
+        first_non_ok = next(
+            (d.arm5_status for d in draws if d.arm5_status != STATUS_OK),
+            STATUS_NOT_RUN,
         )
+        return AggregatedComb50Draws(len(draws), mse_comb, delta_ctrl, delta_cell, first_non_ok)
     mse_arm5 = _exact_mean([float(d.mse_comb_arm5) for d in arm5_ok if d.mse_comb_arm5 is not None])
     return AggregatedComb50Draws(
         n_draws=len(draws),
@@ -400,14 +433,15 @@ def aggregate_comb50_draws(draws: Sequence[Comb50Reading]) -> AggregatedComb50Dr
 
 @dataclass(frozen=True)
 class CfInputs:
-    """Saved training/held-out activations and head predictions for cf.* readings."""
+    """Saved activations and raw trained-head outputs (excluding target_mean) for cf.* readings."""
 
     z_train: np.ndarray
     z_test: np.ndarray
     y_train: np.ndarray
     y_test: np.ndarray
-    pred_head_train: np.ndarray
-    pred_head_test: np.ndarray
+    head_train: np.ndarray
+    head_test: np.ndarray
+    target_mean: float
     target_scale: float
     mse_ols_start: float | None = None
     mse_oracle: float | None = None
@@ -430,21 +464,25 @@ class CfReading:
 
 
 def compute_cf_readings(inputs: CfInputs) -> dict[str, CfReading]:
-    """Compute cf.loo, cf.1e-4, cf.1e-1, cf.1e2 matching #246 E3's scaled-residual target."""
+    """Compute cf.loo, cf.1e-4, cf.1e-1, cf.1e2 matching #246 E3: (y - (mu + head)) / sd."""
+    if not math.isfinite(inputs.target_mean):
+        raise ValueError(f"target_mean must be finite, got {inputs.target_mean!r}")
     if not math.isfinite(inputs.target_scale) or inputs.target_scale <= 0.0:
         raise ValueError(f"target_scale must be finite and positive, got {inputs.target_scale!r}")
     z_tr = _as_2d_f64(inputs.z_train, "z_train")
     z_te = _as_2d_f64(inputs.z_test, "z_test")
     y_tr = _as_1d_f64(inputs.y_train, "y_train")
     y_te = _as_1d_f64(inputs.y_test, "y_test")
-    head_tr = _as_1d_f64(inputs.pred_head_train, "pred_head_train")
-    head_te = _as_1d_f64(inputs.pred_head_test, "pred_head_test")
+    head_tr = _as_1d_f64(inputs.head_train, "head_train")
+    head_te = _as_1d_f64(inputs.head_test, "head_test")
 
-    g_target_tr = (y_tr - head_tr) / inputs.target_scale
+    mu = float(inputs.target_mean)
+    sd = float(inputs.target_scale)
+    g_target_tr = (y_tr - (mu + head_tr)) / sd
     results: dict[str, CfReading] = {}
     for name, alphas in CF_ALPHA_SPECS.items():
         fit = leak.fit_ridge_loocv(z_tr, g_target_tr, z_te, alphas=alphas)
-        pred_te = head_te + inputs.target_scale * fit.pred_test
+        pred_te = mu + sd * fit.pred_test + head_te
         mse_val = _mse(y_te, pred_te)
         ratio_ols = None if inputs.mse_ols_start is None else mse_val / inputs.mse_ols_start
         share_val = (
@@ -468,7 +506,7 @@ def compute_cf_readings(inputs: CfInputs) -> dict[str, CfReading]:
 
 @dataclass(frozen=True)
 class ProbeInputs:
-    """Saved stage representations and fold targets for probe.pb.* and probe.e3.* readings."""
+    """Saved stage representations and fold targets (raw head_train/head_test without mu)."""
 
     stages_train: Mapping[str, np.ndarray]
     stages_test: Mapping[str, np.ndarray]
@@ -476,9 +514,10 @@ class ProbeInputs:
     y_test: np.ndarray
     pred_ols_start_train: np.ndarray
     pred_ols_start_test: np.ndarray
-    pred_head_train: np.ndarray
-    pred_head_test: np.ndarray
+    head_train: np.ndarray
+    head_test: np.ndarray
     pred_model_test: np.ndarray
+    target_mean: float
     target_scale: float
     mse_oracle: float | None = None
     regime: str = "moderate"
@@ -508,6 +547,8 @@ def _ordered_probe_stages(stages_train: Mapping[str, np.ndarray]) -> tuple[str, 
 
 def compute_probe_readings(inputs: ProbeInputs) -> dict[str, ProbeReading]:
     """Compute probe.pb.<stage> (first, per Q10) and probe.e3.<stage> over saved stage arrays."""
+    if not math.isfinite(inputs.target_mean):
+        raise ValueError(f"target_mean must be finite, got {inputs.target_mean!r}")
     if not math.isfinite(inputs.target_scale) or inputs.target_scale <= 0.0:
         raise ValueError(f"target_scale must be finite and positive, got {inputs.target_scale!r}")
     if set(inputs.stages_train) != set(inputs.stages_test):
@@ -517,14 +558,16 @@ def compute_probe_readings(inputs: ProbeInputs) -> dict[str, ProbeReading]:
     y_te = _as_1d_f64(inputs.y_test, "y_test")
     ols_tr = _as_1d_f64(inputs.pred_ols_start_train, "pred_ols_start_train")
     ols_te = _as_1d_f64(inputs.pred_ols_start_test, "pred_ols_start_test")
-    head_tr = _as_1d_f64(inputs.pred_head_train, "pred_head_train")
-    head_te = _as_1d_f64(inputs.pred_head_test, "pred_head_test")
+    head_tr = _as_1d_f64(inputs.head_train, "head_train")
+    head_te = _as_1d_f64(inputs.head_test, "head_test")
     mod_te = _as_1d_f64(inputs.pred_model_test, "pred_model_test")
 
+    mu = float(inputs.target_mean)
+    sd = float(inputs.target_scale)
     mse_ols = _mse(y_te, ols_te)
     mse_model = _mse(y_te, mod_te)
     pb_target_tr = y_tr - ols_tr
-    e3_target_tr = (y_tr - head_tr) / inputs.target_scale
+    e3_target_tr = (y_tr - (mu + head_tr)) / sd
     stages = _ordered_probe_stages(inputs.stages_train)
 
     out: dict[str, ProbeReading] = {}
@@ -556,7 +599,7 @@ def compute_probe_readings(inputs: ProbeInputs) -> dict[str, ProbeReading]:
         s_tr = _as_2d_f64(inputs.stages_train[stage], f"stages_train[{stage!r}]")
         s_te = _as_2d_f64(inputs.stages_test[stage], f"stages_test[{stage!r}]")
         fit_e3 = leak.fit_ridge_loocv(s_tr, e3_target_tr, s_te, alphas=leak.RIDGE_ALPHAS)
-        pred_e3 = head_te + inputs.target_scale * fit_e3.pred_test
+        pred_e3 = mu + sd * fit_e3.pred_test + head_te
         mse_e3 = _mse(y_te, pred_e3)
         out[f"probe.e3.{stage}"] = ProbeReading(
             name=f"probe.e3.{stage}",
@@ -644,42 +687,92 @@ def _resolve_ols_start(fold: LinearFoldArrays) -> tuple[np.ndarray, np.ndarray]:
     return _ols_start_predict(f_tr, y_tr, f_te)
 
 
-def _linear_xfit_c(
+_LABEL_INDEPENDENT_LINEAR_PREFIXES = ("L.par.true", "L.rand", "L.all")
+type InnerNeighborFn = Callable[[np.ndarray, np.ndarray, np.ndarray], Sequence[int]]
+
+
+def _resolve_split_nodes(
+    k: int,
+    tr_mask: np.ndarray,
+    arrays: tuple[np.ndarray, np.ndarray, np.ndarray],
+    outer_nodes: tuple[int, ...],
+    inner_spec: tuple[Sequence[Sequence[int]] | None, InnerNeighborFn | None],
+) -> tuple[int, ...]:
+    inner_nodes, inner_fn = inner_spec
+    if inner_fn is not None:
+        x_tr, f_tr, y_tr = arrays
+        return tuple(sorted({int(n) for n in inner_fn(x_tr[tr_mask], f_tr[tr_mask], y_tr[tr_mask])}))
+    if inner_nodes is not None:
+        return tuple(sorted({int(n) for n in inner_nodes[k]}))
+    return outer_nodes
+
+
+def linear_xfit_oof(
     fold: LinearFoldArrays,
     outer_nodes: tuple[int, ...],
-    inner_neighbor_nodes: Sequence[Sequence[int]] | None,
-) -> tuple[float, float]:
+    *,
+    inner_neighbor_nodes: Sequence[Sequence[int]] | None = None,
+    inner_neighbor_fn: InnerNeighborFn | None = None,
+) -> tuple[np.ndarray, tuple[tuple[int, ...], ...]]:
+    """Compute leak-free 5-fold out-of-fold ridge predictions and per-split selected neighbor sets."""
+    if inner_neighbor_nodes is not None and len(inner_neighbor_nodes) != XFIT_FOLDS:
+        raise ValueError(f"inner_neighbor_nodes must have length {XFIT_FOLDS}")
     y_tr = _as_1d_f64(fold.y_train, "y_train")
     f_tr = _as_2d_f64(fold.f_train, "f_train")
     x_tr = _to_numpy(fold.x_train)
     n_train = len(y_tr)
     oof_g = np.zeros(n_train, dtype=np.float64)
-    oof_r = np.zeros(n_train, dtype=np.float64)
-    oof_s = np.ones(n_train, dtype=np.float64)
     idx = np.arange(n_train)
+    split_nodes: list[tuple[int, ...]] = []
 
     for k in range(XFIT_FOLDS):
         val_mask = (idx % XFIT_FOLDS) == k
         tr_mask = ~val_mask
-        in_ols_tr, in_ols_val = _ols_start_predict(f_tr[tr_mask], y_tr[tr_mask], f_tr[val_mask])
-        oof_r[val_mask] = y_tr[val_mask] - in_ols_val
-        nodes_k = (
-            tuple(sorted(set(inner_neighbor_nodes[k])))
-            if inner_neighbor_nodes is not None
-            else outer_nodes
+        in_ols_tr, _ = _ols_start_predict(f_tr[tr_mask], y_tr[tr_mask], f_tr[val_mask])
+        nodes_k = _resolve_split_nodes(
+            k, tr_mask, (x_tr, f_tr, y_tr), outer_nodes, (inner_neighbor_nodes, inner_neighbor_fn)
         )
+        split_nodes.append(nodes_k)
         if not nodes_k:
             oof_g[val_mask] = 0.0
             continue
-        in_resid = y_tr[tr_mask] - in_ols_tr
         fit_k = leak.fit_ridge_loocv(
             _extract_value_lags(x_tr[tr_mask], nodes_k),
-            in_resid,
+            y_tr[tr_mask] - in_ols_tr,
             _extract_value_lags(x_tr[val_mask], nodes_k),
             alphas=leak.RIDGE_ALPHAS,
         )
         oof_g[val_mask] = fit_k.pred_test
+    return oof_g, tuple(split_nodes)
+
+
+def _linear_xfit_c(
+    fold: LinearFoldArrays,
+    outer_nodes: tuple[int, ...],
+    inner_neighbor_nodes: Sequence[Sequence[int]] | None,
+    inner_neighbor_fn: InnerNeighborFn | None = None,
+) -> tuple[float, float]:
+    y_tr = _as_1d_f64(fold.y_train, "y_train")
+    f_tr = _as_2d_f64(fold.f_train, "f_train")
+    n_train = len(y_tr)
+    oof_r = np.zeros(n_train, dtype=np.float64)
+    oof_s = np.ones(n_train, dtype=np.float64)
+    idx = np.arange(n_train)
+    for k in range(XFIT_FOLDS):
+        val_mask = (idx % XFIT_FOLDS) == k
+        _, in_ols_val = _ols_start_predict(f_tr[~val_mask], y_tr[~val_mask], f_tr[val_mask])
+        oof_r[val_mask] = y_tr[val_mask] - in_ols_val
+    oof_g, _ = linear_xfit_oof(
+        fold,
+        outer_nodes,
+        inner_neighbor_nodes=inner_neighbor_nodes,
+        inner_neighbor_fn=inner_neighbor_fn,
+    )
     return _compute_xfit_c(oof_g, oof_r, oof_s, C_SHRINK_MAX)
+
+
+def _requires_inner_neighbors(row_name: str) -> bool:
+    return not any(row_name.startswith(prefix) for prefix in _LABEL_INDEPENDENT_LINEAR_PREFIXES)
 
 
 def fit_linear_par_row(
@@ -688,15 +781,28 @@ def fit_linear_par_row(
     *,
     row_name: str = "L.par.c",
     inner_neighbor_nodes: Sequence[Sequence[int]] | None = None,
+    inner_neighbor_fn: InnerNeighborFn | None = None,
     fixed_c: float | None = None,
 ) -> LinearRowReading:
     """Plan R1 closed-form ridge-LOOCV on CPI in-neighbours' value lags times cross-fitted c."""
+    if (
+        fixed_c is None
+        and _requires_inner_neighbors(row_name)
+        and inner_neighbor_nodes is None
+        and inner_neighbor_fn is None
+    ):
+        raise ValueError(
+            f"{row_name!r} uses label-dependent edges; pass inner_neighbor_nodes or "
+            "inner_neighbor_fn so cross-fit splits never reuse outer-fold selections"
+        )
     y_tr = _as_1d_f64(fold.y_train, "y_train")
     y_te = _as_1d_f64(fold.y_test, "y_test")
     ols_tr, ols_te = _resolve_ols_start(fold)
     nodes = tuple(sorted({int(n) for n in neighbor_nodes}))
     mse_ols = _mse(y_te, ols_te)
-    mse_oracle = None if fold.pred_oracle is None else _mse(y_te, _as_1d_f64(fold.pred_oracle, "pred_oracle"))
+    mse_oracle = (
+        None if fold.pred_oracle is None else _mse(y_te, _as_1d_f64(fold.pred_oracle, "pred_oracle"))
+    )
 
     if not nodes:
         pred_te = ols_te.copy()
@@ -714,7 +820,7 @@ def fit_linear_par_row(
         if fixed_c is not None:
             c_raw, c_val = float(fixed_c), float(fixed_c)
         else:
-            c_raw, c_val = _linear_xfit_c(fold, nodes, inner_neighbor_nodes)
+            c_raw, c_val = _linear_xfit_c(fold, nodes, inner_neighbor_nodes, inner_neighbor_fn)
         pred_te = ols_te.copy() if c_val == 0.0 else ols_te + c_val * fit_full.pred_test
 
     mse_val = _mse(y_te, pred_te)
@@ -756,13 +862,26 @@ def fit_linear_rand_row(
     draw_neighbor_sets: Sequence[Sequence[int]],
     *,
     row_name: str = "L.rand",
+    inner_draw_neighbor_sets: Sequence[Sequence[Sequence[int]]] | None = None,
     fixed_c: float | None = None,
 ) -> LinearRandRowReading:
     """L.rand: R1 on each matched rk* draw, averaging the draws' losses (not averaged forecasts)."""
     if not draw_neighbor_sets:
         raise ValueError("draw_neighbor_sets must be non-empty")
+    if inner_draw_neighbor_sets is not None and len(inner_draw_neighbor_sets) != len(
+        draw_neighbor_sets
+    ):
+        raise ValueError("inner_draw_neighbor_sets must match length of draw_neighbor_sets")
     rows = tuple(
-        fit_linear_par_row(fold, nodes, row_name=f"{row_name}:draw{d}", fixed_c=fixed_c)
+        fit_linear_par_row(
+            fold,
+            nodes,
+            row_name=f"{row_name}:draw{d}",
+            inner_neighbor_nodes=(
+                None if inner_draw_neighbor_sets is None else inner_draw_neighbor_sets[d]
+            ),
+            fixed_c=fixed_c,
+        )
         for d, nodes in enumerate(draw_neighbor_sets)
     )
     mse_mean = _exact_mean([r.mse for r in rows])
@@ -780,18 +899,43 @@ def fit_linear_rand_row(
     )
 
 
+def _stage1_oof_and_test(
+    x_tr: np.ndarray,
+    x_te: np.ndarray,
+    parent: int,
+    nbrs: tuple[int, ...],
+) -> tuple[np.ndarray, np.ndarray]:
+    p_target_tr = x_tr[:, -1, parent, 0] if x_tr.ndim == 4 else x_tr[:, -1, parent]
+    feat_tr = _extract_value_lags(x_tr, nbrs)
+    feat_te = _extract_value_lags(x_te, nbrs)
+    # Cross-fit Stage 1 predictions on train so Stage 2 is trained on out-of-sample parent fits.
+    n_train = len(p_target_tr)
+    idx = np.arange(n_train)
+    oof_p = np.zeros(n_train, dtype=np.float64)
+    for k in range(XFIT_FOLDS):
+        val_mask = (idx % XFIT_FOLDS) == k
+        fit_k = leak.fit_ridge_loocv(
+            feat_tr[~val_mask], p_target_tr[~val_mask], feat_tr[val_mask], alphas=leak.RIDGE_ALPHAS
+        )
+        oof_p[val_mask] = fit_k.pred_test
+    fit_full = leak.fit_ridge_loocv(feat_tr, p_target_tr, feat_te, alphas=leak.RIDGE_ALPHAS)
+    return oof_p, fit_full.pred_test
+
+
 def fit_linear_two_stage_row(
     fold: LinearFoldArrays,
     parent_in_neighbors: Mapping[int, Sequence[int]],
     *,
     row_name: str = "L.2stage",
 ) -> LinearRowReading:
-    """L.2stage (twohop, P9): ridge of each parent on its in-neighbours' lags, then CPI on predicted parents."""
+    """L.2stage (P9): cross-fitted Stage 1 ridge of parent origin on in-neighbours, then Stage 2 CPI ridge."""
     y_tr = _as_1d_f64(fold.y_train, "y_train")
     y_te = _as_1d_f64(fold.y_test, "y_test")
     ols_tr, ols_te = _resolve_ols_start(fold)
     mse_ols = _mse(y_te, ols_te)
-    mse_oracle = None if fold.pred_oracle is None else _mse(y_te, _as_1d_f64(fold.pred_oracle, "pred_oracle"))
+    mse_oracle = (
+        None if fold.pred_oracle is None else _mse(y_te, _as_1d_f64(fold.pred_oracle, "pred_oracle"))
+    )
 
     x_tr = _to_numpy(fold.x_train)
     x_te = _to_numpy(fold.x_test)
@@ -804,12 +948,9 @@ def fit_linear_two_stage_row(
         stage1_te_cols: list[np.ndarray] = []
         for parent in parents:
             nbrs = tuple(sorted({int(n) for n in parent_in_neighbors[parent]}))
-            p_target_tr = x_tr[:, -1, parent, 0] if x_tr.ndim == 4 else x_tr[:, -1, parent]
-            feat_tr = _extract_value_lags(x_tr, nbrs)
-            feat_te = _extract_value_lags(x_te, nbrs)
-            fit_p = leak.fit_ridge_loocv(feat_tr, p_target_tr, feat_te, alphas=leak.RIDGE_ALPHAS)
-            stage1_tr_cols.append(_eval_ridge_on(fit_p, feat_tr))
-            stage1_te_cols.append(fit_p.pred_test)
+            oof_p, pred_p = _stage1_oof_and_test(x_tr, x_te, parent, nbrs)
+            stage1_tr_cols.append(oof_p)
+            stage1_te_cols.append(pred_p)
         z_tr = np.column_stack(stage1_tr_cols)
         z_te = np.column_stack(stage1_te_cols)
         fit_cpi = leak.fit_ridge_loocv(z_tr, y_tr - ols_tr, z_te, alphas=leak.RIDGE_ALPHAS)
@@ -1077,7 +1218,7 @@ _NOT_APPLICABLE_SUMMARY = PairedSummary(0, None, None, None, None, None, 0, STAT
 
 @dataclass(frozen=True)
 class SeedOutcome:
-    """Saved per-seed outcome record for one cell on one (generator, regime, seed)."""
+    """Saved per-seed outcome record for one cell on one (generator, regime, seed, sample_size)."""
 
     cell: str
     generator: str
@@ -1089,6 +1230,38 @@ class SeedOutcome:
     ratio: float | None = None
     share: float | None = None
     heldout_sha256: str | None = None
+    sample_size: int = 109
+
+
+def heldout_digest(x_test: np.ndarray, y_test: np.ndarray) -> str:
+    """SHA-256 digest over ordered held-out inputs and targets per A3 rule 8.2."""
+    x_arr = np.ascontiguousarray(_to_numpy(x_test), dtype=np.float64)
+    y_arr = np.ascontiguousarray(_as_1d_f64(y_test, "y_test"), dtype=np.float64)
+    h = hashlib.sha256()
+    h.update(f"x:{x_arr.shape}:".encode())
+    h.update(x_arr.tobytes())
+    h.update(f"y:{y_arr.shape}:".encode())
+    h.update(y_arr.tobytes())
+    return h.hexdigest()
+
+
+def _validate_pair_record(
+    row: SeedOutcome,
+    expected_seed: int,
+    expected_gen: str | None,
+    expected_regime: str | None,
+    expected_sample_size: int | None,
+) -> None:
+    if row.seed != expected_seed:
+        raise ValueError(f"seed key {expected_seed} disagrees with record seed {row.seed}")
+    if expected_gen is not None and row.generator != expected_gen:
+        raise ValueError(f"record generator {row.generator!r} != expected {expected_gen!r}")
+    if expected_regime is not None and row.regime != expected_regime:
+        raise ValueError(f"record regime {row.regime!r} != expected {expected_regime!r}")
+    if expected_sample_size is not None and row.sample_size != expected_sample_size:
+        raise ValueError(
+            f"record sample_size {row.sample_size} != expected {expected_sample_size}"
+        )
 
 
 def _metric_value(row: SeedOutcome, metric: str) -> float | None:
@@ -1121,12 +1294,14 @@ def _pair_seed_outcomes(
     metric: str = "mse",
     subtract_b_from_a: bool = True,
 ) -> tuple[PairedSummary, int]:
-    """Compute paired summary across common seeds, requiring identical fold_sha256."""
+    """Compute paired summary across common seeds, verifying identity and fold_sha256."""
     common_seeds = sorted(set(rows_a) & set(rows_b))
     deltas: list[float] = []
     n_failed = 0
     for seed in common_seeds:
         ra, rb = rows_a[seed], rows_b[seed]
+        _validate_pair_record(ra, seed, None, None, None)
+        _validate_pair_record(rb, seed, ra.generator, ra.regime, ra.sample_size)
         if ra.fold_sha256 != rb.fold_sha256:
             raise ValueError(
                 f"fold_sha256 mismatch at seed {seed}: {ra.fold_sha256!r} vs {rb.fold_sha256!r}"
@@ -1149,14 +1324,20 @@ def pair_cross_size_outcomes(
     rows_b: Mapping[int, SeedOutcome],
     *,
     generator: str,
+    regime: str | None = None,
+    sample_size_a: int | None = None,
+    sample_size_b: int | None = None,
     metric: str = "mse",
+    subtract_b_from_a: bool = True,
 ) -> tuple[PairedSummary, str, int]:
-    """Pair outcomes across sample sizes B per A3 rule 8.2 (heldout_sha256 or known1hop rule)."""
+    """Pair outcomes across sample sizes B per A3 rule 8.2 with full record identity checks."""
     common_seeds = sorted(set(rows_a) & set(rows_b))
     deltas: list[float] = []
     n_failed = 0
     for seed in common_seeds:
         ra, rb = rows_a[seed], rows_b[seed]
+        _validate_pair_record(ra, seed, generator, regime, sample_size_a)
+        _validate_pair_record(rb, seed, generator, ra.regime, sample_size_b)
         if generator != "known1hop" and (
             not ra.heldout_sha256 or ra.heldout_sha256 != rb.heldout_sha256
         ):
@@ -1170,7 +1351,7 @@ def pair_cross_size_outcomes(
         va, vb = _metric_value(ra, metric), _metric_value(rb, metric)
         if va is None or vb is None:
             continue
-        deltas.append(va - vb)
+        deltas.append((va - vb) if subtract_b_from_a else (vb - va))
 
     label = "different_heldout_rows" if generator == "known1hop" else "matched_heldout_sha256"
     if not deltas and n_failed > 0:

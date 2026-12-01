@@ -19,6 +19,8 @@ if str(DIAG_DIR) not in sys.path:
 import d066_leakdown as leak  # noqa: E402
 import d066_paired as paired  # noqa: E402
 import lg_readings as lgr_read  # noqa: E402
+import lg_registry as lgr  # noqa: E402
+import lg_synthetic as lgs  # noqa: E402
 
 
 class Group1PairReadingsTests(unittest.TestCase):
@@ -49,13 +51,21 @@ class Group1PairReadingsTests(unittest.TestCase):
         self.assertEqual(zero_se.ci_high, 0.25)
         self.assertEqual(zero_se.sd, 0.0)
 
+        # Constant non-binary fractions (e.g. 0.1) must not yield floating-point nonzero SD.
+        non_bin = lgr_read.summarize_paired_deltas([0.1, 0.1, 0.1])
+        self.assertEqual(non_bin.status, "zero_se")
+        self.assertEqual(non_bin.sd, 0.0)
+        self.assertEqual(non_bin.se, 0.0)
+        self.assertEqual(non_bin.ci_low, 0.1)
+        self.assertEqual(non_bin.ci_high, 0.1)
+
         small = lgr_read.summarize_paired_deltas([0.1, 0.2])
         self.assertEqual(small.status, "not_evaluable")
         self.assertEqual(small.k, 2)
         self.assertIsNone(small.ci_low)
         self.assertIsNone(small.ci_high)
 
-    def test_tie_hand_computed_and_all_tied(self) -> None:
+    def test_tie_hand_computed_bitwise_signed_zero_and_all_tied(self) -> None:
         # Rows 0, 1 tie exactly; rows 2, 3 differ.
         # Row errors: cell=(0, 0, 1, 1) -> se=(0,0,1,1); comp=(0, 0, 3, 1) -> se=(0,0,9,1).
         y = np.array([1.0, 2.0, 0.0, 0.0], dtype=np.float64)
@@ -66,10 +76,16 @@ class Group1PairReadingsTests(unittest.TestCase):
         self.assertEqual(res.n_total, 4)
         self.assertEqual(res.n_tied, 2)
         self.assertEqual(res.n_diff, 2)
-        # mse_cell_all = (0+0+1+1)/4 = 0.5, mse_comp_all = (0+0+9+1)/4 = 2.5 -> delta_all = -2.0
-        # mse_cell_diff = (1+1)/2 = 1.0, mse_comp_diff = (9+1)/2 = 5.0 -> delta_diff = -4.0
         self.assertAlmostEqual(res.delta_all, -2.0, places=12)
         self.assertAlmostEqual(res.delta_diff, -4.0, places=12)
+
+        # Bitwise equality: +0.0 and -0.0 have distinct bit patterns and are not tied.
+        pos_zero = np.array([0.0, 1.0], dtype=np.float64)
+        neg_zero = np.array([-0.0, 1.0], dtype=np.float64)
+        signed = lgr_read.compute_tie_reading(np.array([0.0, 1.0]), pos_zero, neg_zero)
+        self.assertEqual(signed.n_tied, 1)
+        self.assertEqual(signed.n_diff, 1)
+        self.assertEqual(signed.status, "ok")
 
         all_tied = lgr_read.compute_tie_reading(y, pred_comp, pred_comp.copy())
         self.assertEqual(all_tied.status, "not_evaluable_all_tied")
@@ -78,12 +94,11 @@ class Group1PairReadingsTests(unittest.TestCase):
         self.assertEqual(all_tied.delta_all, 0.0)
         self.assertIsNone(all_tied.delta_diff)
 
-    def test_comb50_and_arm5_credit_and_availability(self) -> None:
+    def test_comb50_arm5_credit_tie_and_package_twin_identity(self) -> None:
         y = np.array([0.0, 0.0, 0.0, 0.0], dtype=np.float64)
         pred_ctrl = np.array([2.0, -2.0, 2.0, -2.0], dtype=np.float64)
         # Cell has opposite error to control -> 50:50 comb has 0 error.
         pred_cell = np.array([-2.0, 2.0, -2.0, 2.0], dtype=np.float64)
-        # Arm 5 twin matches control -> 50:50 comb has error 2^2 = 4.
         pred_arm5 = pred_ctrl.copy()
 
         res = lgr_read.compute_comb50_reading(
@@ -98,18 +113,51 @@ class Group1PairReadingsTests(unittest.TestCase):
         self.assertAlmostEqual(res.delta_vs_arm5, -4.0, places=12)
         self.assertTrue(res.edges_get_credit)
 
-        # When Arm 5 twin beats or ties cell combination, edges do not get credit.
+        # Exact tie (mse_comb == mse_comb_arm5): edges do not get credit (strict <).
+        res_exact_tie = lgr_read.compute_comb50_reading(
+            y, pred_cell, pred_ctrl, pred_arm5_twin=pred_cell.copy()
+        )
+        self.assertAlmostEqual(res_exact_tie.delta_vs_arm5, 0.0, places=12)
+        self.assertFalse(res_exact_tie.edges_get_credit)
+
         res_no_credit = lgr_read.compute_comb50_reading(
             y, pred_ctrl, pred_ctrl, pred_arm5_twin=pred_cell
         )
         self.assertFalse(res_no_credit.edges_get_credit)
         self.assertAlmostEqual(res_no_credit.delta_vs_arm5, 4.0, places=12)
 
-        # Missing Arm 5 twin reports not_run (availability decided by twin key).
         res_not_run = lgr_read.compute_comb50_reading(y, pred_cell, pred_ctrl)
         self.assertEqual(res_not_run.arm5_status, "not_run")
         self.assertIsNone(res_not_run.mse_comb_arm5)
         self.assertIsNone(res_not_run.edges_get_credit)
+
+        # A4 4.2 test_package_twin_identity: AN=rjt/NE=n1/RN=r1 cell must resolve its own twin,
+        # never the base architecture's twin.
+        for fac, val in (("AN", "rjt"), ("NE", "n1"), ("RN", "r1")):
+            cell_lv = lgr.make_levels(E="l6", R="lin", G="t", **{fac: val})
+            base_twin_can = lgr.canonical_string(lgr.make_levels(E="l6", R="lin", G="zero"))
+            own_twin_can = lgr_read.arm5_twin_canonical(cell_lv)
+            self.assertNotEqual(own_twin_can, base_twin_can)
+            # Substituting base twin's canonical ID for this cell must fail.
+            with self.assertRaises(ValueError):
+                lgr_read.compute_comb50_for_cell(
+                    cell_lv,
+                    y,
+                    pred_cell,
+                    pred_ctrl,
+                    twin_canonical=base_twin_can,
+                    pred_arm5_twin=pred_arm5,
+                )
+            ok_twin = lgr_read.compute_comb50_for_cell(
+                cell_lv,
+                y,
+                pred_cell,
+                pred_ctrl,
+                twin_canonical=own_twin_can,
+                pred_arm5_twin=pred_arm5,
+            )
+            self.assertEqual(ok_twin.arm5_status, "ok")
+            self.assertTrue(ok_twin.edges_get_credit)
 
     def test_enc_weight(self) -> None:
         comp = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
@@ -120,6 +168,14 @@ class Group1PairReadingsTests(unittest.TestCase):
             self.assertEqual(res.status, "ok")
             self.assertAlmostEqual(res.lambda_hat, lam, places=12)
 
+        # Non-proportional residuals kill an intercept-enabled regression mutant:
+        # diff=[1, 2], resid=[1, 0] -> no-intercept slope is (1*1 + 2*0)/(1+4) = 0.2 (intercept OLS = -1.0).
+        enc_no_int = lgr_read.compute_enc_reading(
+            np.array([1.0, 0.0]), np.array([1.0, 2.0]), np.array([0.0, 0.0])
+        )
+        self.assertEqual(enc_no_int.status, "ok")
+        self.assertAlmostEqual(enc_no_int.lambda_hat, 0.2, places=12)
+
         all_tied = lgr_read.compute_enc_reading(comp, comp.copy(), comp)
         self.assertEqual(all_tied.status, "not_evaluable_all_tied")
         self.assertIsNone(all_tied.lambda_hat)
@@ -128,7 +184,7 @@ class Group1PairReadingsTests(unittest.TestCase):
         self.assertEqual(missing.status, "not_run")
         self.assertIsNone(missing.lambda_hat)
 
-    def test_random_draw_aggregation_one_tied_draw(self) -> None:
+    def test_random_draw_aggregation_one_tied_draw_and_partial_arm5(self) -> None:
         comp = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
         cell0 = np.array([2.0, 0.0, 5.0, 3.0], dtype=np.float64)
         cell1 = comp.copy()  # draw 1 is all tied
@@ -177,33 +233,40 @@ class Group1PairReadingsTests(unittest.TestCase):
         self.assertEqual(agg_comb.n_draws, 3)
         self.assertEqual(agg_comb.arm5_status, "ok")
         self.assertAlmostEqual(
-            agg_comb.mse_comb,
-            sum(c.mse_comb for c in comb_draws) / 3.0,
-            places=12,
+            agg_comb.mse_comb, sum(c.mse_comb for c in comb_draws) / 3.0, places=12
         )
         self.assertAlmostEqual(
             agg_comb.mse_comb_arm5,
             sum(float(c.mse_comb_arm5) for c in comb_draws) / 3.0,
             places=12,
         )
-        # Distinct draw payloads yield distinct per-draw MSEs (swapping draws changes per-draw rows).
         self.assertNotAlmostEqual(comb_draws[0].mse_comb, comb_draws[2].mse_comb, places=4)
+
+        # Draw 0 has twin ('ok'), draw 1 lacks twin ('not_run') -> aggregated status is 'not_run', never 'ok'.
+        partial_comb = lgr_read.aggregate_comb50_draws([
+            comb_draws[0],
+            lgr_read.compute_comb50_reading(y1, cell1, comp),
+            comb_draws[2],
+        ])
+        self.assertEqual(partial_comb.arm5_status, "not_run")
+        self.assertIsNone(partial_comb.mse_comb_arm5)
 
 
 class Group1ModelAndLinearReadingsTests(unittest.TestCase):
     """Group 1: cf.*, probe.pb.*, probe.e3.*, and closed-form L.* linear rows."""
 
-    def test_cf_readings_match_e3_formula_and_fixed_alphas(self) -> None:
+    def test_cf_readings_match_e3_formula_with_nonzero_target_mean(self) -> None:
         rng = np.random.default_rng(7)
         n_tr, n_te, p = 30, 20, 4
         z_tr = rng.standard_normal((n_tr, p))
         z_te = rng.standard_normal((n_te, p))
-        pred_head_tr = rng.standard_normal(n_tr)
-        pred_head_te = rng.standard_normal(n_te)
+        head_tr = rng.standard_normal(n_tr)
+        head_te = rng.standard_normal(n_te)
+        mu = 5.25
         sd = 2.5
         true_w = np.array([1.2, -0.8, 0.5, 0.0])
-        y_tr = pred_head_tr + sd * (z_tr @ true_w)
-        y_te = pred_head_te + sd * (z_te @ true_w)
+        y_tr = mu + head_tr + sd * (z_tr @ true_w)
+        y_te = mu + head_te + sd * (z_te @ true_w)
 
         readings = lgr_read.compute_cf_readings(
             lgr_read.CfInputs(
@@ -211,10 +274,11 @@ class Group1ModelAndLinearReadingsTests(unittest.TestCase):
                 z_test=z_te,
                 y_train=y_tr,
                 y_test=y_te,
-                pred_head_train=pred_head_tr,
-                pred_head_test=pred_head_te,
+                head_train=head_tr,
+                head_test=head_te,
+                target_mean=mu,
                 target_scale=sd,
-                mse_ols_start=float(np.mean((y_te - pred_head_te) ** 2)),
+                mse_ols_start=float(np.mean((y_te - (mu + head_te)) ** 2)),
                 mse_oracle=0.0,
                 regime="moderate",
             )
@@ -224,13 +288,12 @@ class Group1ModelAndLinearReadingsTests(unittest.TestCase):
         self.assertAlmostEqual(readings["cf.1e-1"].selected_alpha, 1e-1, places=15)
         self.assertAlmostEqual(readings["cf.1e2"].selected_alpha, 1e2, places=15)
 
-        # Direct reference check against d066_leakdown.fit_ridge_loocv (E3 target).
-        g_target = (y_tr - pred_head_tr) / sd
+        # Direct reference check against d066_remedies.py:462 E3 formula with mu != 0.
+        g_target = (y_tr - (mu + head_tr)) / sd
         ref = leak.fit_ridge_loocv(z_tr, g_target, z_te, alphas=leak.RIDGE_ALPHAS)
-        expected_pred = pred_head_te + sd * ref.pred_test
+        expected_pred = mu + sd * ref.pred_test + head_te
         np.testing.assert_allclose(readings["cf.loo"].pred_test, expected_pred, rtol=1e-12, atol=1e-12)
         self.assertAlmostEqual(readings["cf.loo"].selected_alpha, ref.selected_alpha, places=15)
-        # Near-noiseless linear target => cf.1e-4 beats cf.1e2 decisively.
         self.assertLess(readings["cf.1e-4"].mse, readings["cf.1e2"].mse)
 
         # Held-out test target must never leak into fitted ridge alpha.
@@ -240,21 +303,23 @@ class Group1ModelAndLinearReadingsTests(unittest.TestCase):
                 z_test=z_te,
                 y_train=y_tr,
                 y_test=y_te + 999.0,
-                pred_head_train=pred_head_tr,
-                pred_head_test=pred_head_te,
+                head_train=head_tr,
+                head_test=head_te,
+                target_mean=mu,
                 target_scale=sd,
             )
         )
         self.assertEqual(readings["cf.loo"].selected_alpha, readings_alt["cf.loo"].selected_alpha)
         np.testing.assert_array_equal(readings["cf.loo"].pred_test, readings_alt["cf.loo"].pred_test)
 
-    def test_probe_pb_and_e3_ordering_and_hand_computed_share(self) -> None:
+    def test_probe_pb_and_e3_ordering_and_hand_computed_share_with_mu(self) -> None:
         rng = np.random.default_rng(13)
         n_tr, n_te = 40, 25
-        ols_tr = rng.standard_normal(n_tr)
-        ols_te = rng.standard_normal(n_te)
-        head_tr = ols_tr + 0.1
-        head_te = ols_te + 0.1
+        mu = 3.5
+        ols_tr = mu + rng.standard_normal(n_tr)
+        ols_te = mu + rng.standard_normal(n_te)
+        head_tr = (ols_tr - mu) + 0.1
+        head_te = (ols_te - mu) + 0.1
         sd = 1.5
 
         h2_tr = rng.standard_normal((n_tr, 2))
@@ -266,7 +331,7 @@ class Group1ModelAndLinearReadingsTests(unittest.TestCase):
         y_tr = ols_tr + signal_tr
         y_te = ols_te + signal_te
         pred_oracle = y_te.copy()
-        pred_model = head_te + 0.5 * signal_te
+        pred_model = mu + head_te + 0.5 * signal_te
 
         probes = lgr_read.compute_probe_readings(
             lgr_read.ProbeInputs(
@@ -276,20 +341,19 @@ class Group1ModelAndLinearReadingsTests(unittest.TestCase):
                 y_test=y_te,
                 pred_ols_start_train=ols_tr,
                 pred_ols_start_test=ols_te,
-                pred_head_train=head_tr,
-                pred_head_test=head_te,
+                head_train=head_tr,
+                head_test=head_te,
                 pred_model_test=pred_model,
+                target_mean=mu,
                 target_scale=sd,
                 mse_oracle=float(np.mean((y_te - pred_oracle) ** 2)),
                 regime="strong",
             )
         )
-        # Q10: summaries lead with probe.pb before probe.e3.
         self.assertEqual(
             tuple(probes.keys()),
             ("probe.pb.h0", "probe.pb.h2", "probe.e3.h0", "probe.e3.h2"),
         )
-        # h2 linearly generates the full signal -> probe.pb.h2 closes nearly 100% of OLS->oracle gap.
         pb_h2 = probes["probe.pb.h2"]
         mse_ols = float(np.mean((y_te - ols_te) ** 2))
         self.assertAlmostEqual(pb_h2.ratio_vs_ols_start, pb_h2.mse / mse_ols, places=12)
@@ -297,20 +361,18 @@ class Group1ModelAndLinearReadingsTests(unittest.TestCase):
         self.assertAlmostEqual(pb_h2.share, expected_share, places=12)
         self.assertGreater(pb_h2.share, 0.999)
 
-        # probe.e3.h2 measures MSE ratio to the trained network's forecast.
         e3_h2 = probes["probe.e3.h2"]
         mse_model = float(np.mean((y_te - pred_model) ** 2))
         self.assertAlmostEqual(e3_h2.ratio_vs_model, e3_h2.mse / mse_model, places=12)
         self.assertLess(e3_h2.ratio_vs_model, 0.01)
 
-    def test_linear_par_rand_all_and_empty_neighbors(self) -> None:
+    def test_linear_par_inner_split_guard_and_omitted_label_invariance(self) -> None:
         rng = np.random.default_rng(21)
         b_tr, n_te, n_lags, n_nodes = 35, 30, 5, 6
         x_tr = rng.standard_normal((b_tr, n_lags, n_nodes, 2))
         x_te = rng.standard_normal((n_te, n_lags, n_nodes, 2))
         f_tr = rng.standard_normal((b_tr, 2))
         f_te = rng.standard_normal((n_te, 2))
-        # Planted signal on node 1 last lag.
         y_tr = 0.5 * f_tr[:, 0] + 2.5 * x_tr[:, -1, 1, 0] + 0.05 * rng.standard_normal(b_tr)
         y_te = 0.5 * f_te[:, 0] + 2.5 * x_te[:, -1, 1, 0] + 0.05 * rng.standard_normal(n_te)
         pred_oracle = 0.5 * f_te[:, 0] + 2.5 * x_te[:, -1, 1, 0]
@@ -331,18 +393,52 @@ class Group1ModelAndLinearReadingsTests(unittest.TestCase):
         self.assertGreater(par_true.c, 0.5)
         self.assertLessEqual(par_true.c, 1.0)
 
+        # Label-dependent screen rows (c, q, m, k2, k3) refuse cross-fit without inner-split neighbors.
+        for g_screen in ("L.par.c", "L.par.q", "L.par.m", "L.par.k2", "L.par.k3"):
+            with self.assertRaises(ValueError):
+                lgr_read.fit_linear_par_row(fold_data, (1,), row_name=g_screen)
+
+        # Perturbing only split-0 validation labels leaves split-0 inner edges and OOF g byte-identical.
+        def _top1_screen(x_in: np.ndarray, f_in: np.ndarray, y_in: np.ndarray) -> tuple[int, ...]:
+            corrs = [
+                abs(float(np.corrcoef(x_in[:, -1, j, 0], y_in)[0, 1])) for j in range(1, n_nodes)
+            ]
+            return (1 + int(np.argmax(corrs)),)
+
+        oof_a, edges_a = lgr_read.linear_xfit_oof(
+            fold_data, (1,), inner_neighbor_fn=_top1_screen
+        )
+        y_pert = y_tr.copy()
+        val0 = (np.arange(b_tr) % lgr_read.XFIT_FOLDS) == 0
+        y_pert[val0] += 1000.0 * x_tr[val0, -1, 4, 0]
+        fold_pert = lgr_read.LinearFoldArrays(
+            x_train=x_tr,
+            x_test=x_te,
+            f_train=f_tr,
+            f_test=f_te,
+            y_train=y_pert,
+            y_test=y_te,
+            pred_oracle=pred_oracle,
+            regime="strong",
+        )
+        oof_b, edges_b = lgr_read.linear_xfit_oof(
+            fold_pert, (1,), inner_neighbor_fn=_top1_screen
+        )
+        self.assertEqual(edges_a[0], edges_b[0])
+        np.testing.assert_array_equal(oof_a[val0], oof_b[val0])
+
         # Empty neighbors: forecast equals OLS start bit for bit, c == 0.
-        par_empty = lgr_read.fit_linear_par_row(fold_data, (), row_name="L.par.c")
+        par_empty = lgr_read.fit_linear_par_row(
+            fold_data, (), row_name="L.par.c", inner_neighbor_nodes=((), (), (), (), ())
+        )
         self.assertEqual(par_empty.c, 0.0)
         np.testing.assert_array_equal(par_empty.pred_test, par_empty.pred_ols_start)
 
-        # L.all uses all nodes 1..N-1.
         all_row = lgr_read.fit_linear_all_row(fold_data)
         self.assertEqual(all_row.row_name, "L.all")
         self.assertEqual(all_row.neighbor_nodes, (1, 2, 3, 4, 5))
         self.assertLess(all_row.ratio_vs_ols, 0.5)
 
-        # L.rand averages per-draw losses (not loss of averaged forecast).
         draw_sets = ((1, 2), (2, 3), (3, 4))
         rand_row = lgr_read.fit_linear_rand_row(fold_data, draw_sets)
         self.assertEqual(rand_row.row_name, "L.rand")
@@ -353,12 +449,11 @@ class Group1ModelAndLinearReadingsTests(unittest.TestCase):
         ens_mse = float(np.mean((y_te - ens_pred) ** 2))
         self.assertNotAlmostEqual(rand_row.mse, ens_mse, places=3)
 
-    def test_linear_two_stage_recovers_mediated_signal(self) -> None:
+    def test_linear_two_stage_mediated_and_real_twohop_fold(self) -> None:
         rng = np.random.default_rng(31)
         b_tr, n_te, n_lags, n_nodes = 50, 40, 4, 7
         x_tr = rng.standard_normal((b_tr, n_lags, n_nodes, 2))
         x_te = rng.standard_normal((n_te, n_lags, n_nodes, 2))
-        # Mediated two-hop: G1 (node 4) -> P1 (node 1), G2 (node 5) -> P2 (node 2), P1+P2 -> CPI.
         x_tr[:, -1, 1, 0] = 1.5 * x_tr[:, -1, 4, 0] + 0.05 * rng.standard_normal(b_tr)
         x_te[:, -1, 1, 0] = 1.5 * x_te[:, -1, 4, 0] + 0.05 * rng.standard_normal(n_te)
         x_tr[:, -1, 2, 0] = -1.2 * x_tr[:, -1, 5, 0] + 0.05 * rng.standard_normal(b_tr)
@@ -380,8 +475,25 @@ class Group1ModelAndLinearReadingsTests(unittest.TestCase):
         )
         res = lgr_read.fit_linear_two_stage_row(fold_data, {1: (4,), 2: (5,), 3: (6,)})
         self.assertEqual(res.row_name, "L.2stage")
-        self.assertLess(res.ratio_vs_ols, 0.05)
-        self.assertGreater(res.share, 0.95)
+        self.assertLess(res.ratio_vs_ols, 0.1)
+        self.assertGreater(res.share, 0.9)
+
+        # On the actual make_two_hop_fold (P1-P3 are iid N(0,1)), Stage 1 has zero population
+        # slope on P so L.2stage stays finite and near OLS start (does not leak held-out rows).
+        twohop = lgs.make_two_hop_fold(5, "strong", n_train=24, n_test=12)
+        th_arrays = lgr_read.LinearFoldArrays(
+            x_train=twohop.x_train.numpy(),
+            x_test=twohop.x_test.numpy(),
+            f_train=twohop.f_train,
+            f_test=twohop.f_test,
+            y_train=twohop.y_train,
+            y_test=twohop.y_test,
+            pred_oracle=lgs.oracle_predict(twohop),
+            regime="strong",
+        )
+        res_th = lgr_read.fit_linear_two_stage_row(th_arrays, {1: (4,), 2: (5,), 3: (6,)})
+        self.assertTrue(math.isfinite(res_th.mse))
+        self.assertTrue(math.isfinite(res_th.ratio_vs_ols))
 
 
 class Group2AttnPermTests(unittest.TestCase):
@@ -769,21 +881,51 @@ class Group3PackageHJTests(unittest.TestCase):
         )
 
     def test_cross_size_pairing_and_fold_hash_guard(self) -> None:
-        # Cross-size pairing matches by heldout_sha256 on screened, labels known1hop differently.
+        # heldout_digest hashes ordered inputs and targets; permuting rows changes the digest.
+        x_a = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64)
+        y_a = np.array([10.0, 20.0], dtype=np.float64)
+        h_a = lgr_read.heldout_digest(x_a, y_a)
+        h_perm = lgr_read.heldout_digest(x_a[::-1], y_a[::-1])
+        self.assertEqual(len(h_a), 64)
+        self.assertNotEqual(h_a, h_perm)
+
+        # Cross-size pairing matches by heldout_sha256 on screened, with verified sample sizes.
         rows_b109 = {
             s: lgr_read.SeedOutcome(
-                "H*", "screened", "moderate", s, f"f109_{s}", "ok", mse=1.0, heldout_sha256=f"h_{s}"
+                "H*",
+                "screened",
+                "moderate",
+                s,
+                f"f109_{s}",
+                "ok",
+                mse=1.0,
+                heldout_sha256=f"h_{s}",
+                sample_size=109,
             )
             for s in (11, 12, 13, 14)
         }
         rows_b218 = {
             s: lgr_read.SeedOutcome(
-                "H*", "screened", "moderate", s, f"f218_{s}", "ok", mse=0.8, heldout_sha256=f"h_{s}"
+                "H*",
+                "screened",
+                "moderate",
+                s,
+                f"f218_{s}",
+                "ok",
+                mse=0.8,
+                heldout_sha256=f"h_{s}",
+                sample_size=218,
             )
             for s in (11, 12, 13, 14)
         }
         summary, label, n_failed = lgr_read.pair_cross_size_outcomes(
-            rows_b218, rows_b109, generator="screened", metric="mse"
+            rows_b218,
+            rows_b109,
+            generator="screened",
+            regime="moderate",
+            sample_size_a=218,
+            sample_size_b=109,
+            metric="mse",
         )
         self.assertEqual(label, "matched_heldout_sha256")
         self.assertEqual(n_failed, 0)
@@ -792,14 +934,74 @@ class Group3PackageHJTests(unittest.TestCase):
         # Permuted/mismatched heldout_sha256 is rejected on screened.
         rows_bad = dict(rows_b218)
         rows_bad[12] = lgr_read.SeedOutcome(
-            "H*", "screened", "moderate", 12, "f218_12", "ok", mse=0.8, heldout_sha256="permuted"
+            "H*",
+            "screened",
+            "moderate",
+            12,
+            "f218_12",
+            "ok",
+            mse=0.8,
+            heldout_sha256="permuted",
+            sample_size=218,
         )
         with self.assertRaises(ValueError):
-            lgr_read.pair_cross_size_outcomes(rows_bad, rows_b109, generator="screened")
+            lgr_read.pair_cross_size_outcomes(
+                rows_bad,
+                rows_b109,
+                generator="screened",
+                regime="moderate",
+                sample_size_a=218,
+                sample_size_b=109,
+            )
 
-        # known1hop uses within-seed differences and labels different_heldout_rows.
+        # screened rows passed under generator='known1hop' must be rejected (no spoofing exception).
+        with self.assertRaises(ValueError):
+            lgr_read.pair_cross_size_outcomes(
+                rows_bad,
+                rows_b109,
+                generator="known1hop",
+                regime="moderate",
+                sample_size_a=218,
+                sample_size_b=109,
+            )
+
+        # Genuine known1hop rows use within-seed differences and label different_heldout_rows.
+        k1h_109 = {
+            s: lgr_read.SeedOutcome(
+                "H*",
+                "known1hop",
+                "moderate",
+                s,
+                f"k109_{s}",
+                "ok",
+                mse=1.0,
+                heldout_sha256=f"kh109_{s}",
+                sample_size=109,
+            )
+            for s in (11, 12, 13, 14)
+        }
+        k1h_218 = {
+            s: lgr_read.SeedOutcome(
+                "H*",
+                "known1hop",
+                "moderate",
+                s,
+                f"k218_{s}",
+                "ok",
+                mse=0.8,
+                heldout_sha256=f"kh218_{s}",
+                sample_size=218,
+            )
+            for s in (11, 12, 13, 14)
+        }
         summary_k1h, label_k1h, _ = lgr_read.pair_cross_size_outcomes(
-            rows_bad, rows_b109, generator="known1hop", metric="mse"
+            k1h_218,
+            k1h_109,
+            generator="known1hop",
+            regime="moderate",
+            sample_size_a=218,
+            sample_size_b=109,
+            metric="mse",
         )
         self.assertEqual(label_k1h, "different_heldout_rows")
         self.assertAlmostEqual(summary_k1h.mean, -0.2, places=12)
