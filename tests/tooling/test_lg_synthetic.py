@@ -1,6 +1,7 @@
 """Tests for light-graph synthetic fold generators, tiering and screen checks (T5, T6)."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import dataclasses
 import hashlib
 import inspect
@@ -32,9 +33,7 @@ def _edges_equal(a: lg.GraphEdges, b: lg.GraphEdges) -> bool:
         return False
     if (a.edge_sign is None) != (b.edge_sign is None):
         return False
-    if a.edge_sign is not None and not torch.equal(a.edge_sign, b.edge_sign):
-        return False
-    return True
+    return a.edge_sign is None or torch.equal(a.edge_sign, b.edge_sign)
 
 
 def _edge_pairs(edges: lg.GraphEdges) -> list[tuple[int, int]]:
@@ -62,12 +61,12 @@ class SeedAndStreamTests(unittest.TestCase):
         for i, a in enumerate(names):
             for b in names[i + 1 :]:
                 self.assertTrue(sets[a].isdisjoint(sets[b]), f"{a} and {b} overlap")
-        self.assertEqual(lg.PARITY_SEEDS, tuple(range(0, 5)))
+        self.assertEqual(lg.PARITY_SEEDS, tuple(range(5)))
         self.assertEqual(lg.DEV_SEEDS, (5, 6))
         self.assertEqual(lg.CONFIRM_SEEDS, tuple(range(11, 21)))
         self.assertEqual(lg.REPLICATION_SEEDS, tuple(range(21, 31)))
         self.assertEqual(lg.SCREEN_CHECK_SEEDS, tuple(range(1000, 1200)))
-        self.assertTrue(sets["confirm"].isdisjoint(set(range(0, 5))))
+        self.assertTrue(sets["confirm"].isdisjoint(set(range(5))))
 
 
 class FromD066Tests(unittest.TestCase):
@@ -579,8 +578,12 @@ class FalseEdgeFoldTests(unittest.TestCase):
             # Held-out invariance: replacing held-out rows with fresh draws leaves selection byte-identical.
             orig_stream_seed = lg.stream_seed
 
-            def alt_test_stream(component: str, seed: int) -> int:
-                return orig_stream_seed(component, 999 if component.endswith(":test") else seed)
+            def alt_test_stream(
+                component: str,
+                seed: int,
+                _orig: Callable[[str, int], int] = orig_stream_seed,
+            ) -> int:
+                return _orig(component, 999 if component.endswith(":test") else seed)
 
             with mock.patch.object(lg, "stream_seed", side_effect=alt_test_stream):
                 gf_alt = lg.make_false_edge_fold(5, kind, n_train=109, n_test=100)

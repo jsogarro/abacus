@@ -134,9 +134,8 @@ class ReadoutTests(unittest.TestCase):
         torch.manual_seed(12)
         for name, readout, width in self._make_readouts():
             for bad_width in (width - 1, width + 1):
-                with self.subTest(readout=name, bad_width=bad_width):
-                    with self.assertRaises(ValueError):
-                        readout(torch.randn(2, 3, bad_width))
+                with self.subTest(readout=name, bad_width=bad_width), self.assertRaises(ValueError):
+                    readout(torch.randn(2, 3, bad_width))
         hopwise = lgm.HopwiseMLPDecoder(16)
         with self.assertRaises(ValueError):
             hopwise(torch.randn(2, 3, 32))
@@ -471,9 +470,8 @@ class RegistryAndBuildCellTests(unittest.TestCase):
         cfg = syn.FitConfig(epochs=2)
         for name in ("R1", "A0M", "A0R", "A1M"):
             spec = lgm.cell_spec(name)
-            with self.subTest(cell=name):
-                with self.assertRaises(ValueError):
-                    lgm.build_cell(spec, fold, 5, cfg)
+            with self.subTest(cell=name), self.assertRaises(ValueError):
+                lgm.build_cell(spec, fold, 5, cfg)
 
     def test_a00_and_g00_init_sha_equal_d066_fit_arm(self) -> None:
         d066_fold = syn.make_fold(5, "strong", n_train=24, n_test=12)
