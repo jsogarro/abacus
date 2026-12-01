@@ -315,14 +315,138 @@ class CrossRelationAttentionTests(unittest.TestCase):
             torch.testing.assert_close(attn_neg, attn_ref, atol=1e-5, rtol=1e-5)
             torch.testing.assert_close(out_neg, out_ref, atol=1e-5, rtol=1e-5)
 
-    def test_deferred_options_not_present(self) -> None:
+    def test_keyword_only_options_signature(self) -> None:
+        expected = {"abstain": True, "heads": 1, "num_bases": None, "edge_dim": 0}
         for cls in (lgm.CrossRelationAttention, lgm.CrossRelationStack):
             params = inspect.signature(cls.__init__).parameters
-            self.assertIn("abstain", params)
-            self.assertEqual(params["abstain"].kind, inspect.Parameter.KEYWORD_ONLY)
-            self.assertIs(params["abstain"].default, True)
-            for deferred in ("heads", "num_bases", "edge_dim"):
-                self.assertNotIn(deferred, params, f"{cls.__name__} must not include deferred option {deferred}")
+            for name, default in expected.items():
+                self.assertIn(name, params, f"{cls.__name__} missing option {name}")
+                self.assertEqual(params[name].kind, inspect.Parameter.KEYWORD_ONLY)
+                self.assertEqual(params[name].default, default)
+
+    def test_heads_two_output_width_16_and_validation(self) -> None:
+        torch.manual_seed(26)
+        x = torch.randn(2, 4, 4, 16)
+        edge_index = torch.tensor([[1, 2, 3], [0, 0, 1]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1, 0], dtype=torch.int64)
+        present = torch.ones(2, 4, 4, dtype=torch.bool)
+        present[:, -1, 2] = False
+
+        layer_h2 = lgm.CrossRelationAttention(16, 16, num_relations=2, dropout=0.0, abstain=True, heads=2)
+        out_h2, attn_h2 = layer_h2(x, edge_index, edge_type, present)
+        self.assertEqual(tuple(out_h2.shape), (2, 4, 4, 16))
+        self.assertEqual(tuple(attn_h2.shape), (2, 4, 3))
+        self.assertTrue(torch.isfinite(out_h2).all())
+        self.assertTrue(torch.equal(attn_h2[:, -1, 1], torch.zeros(2)))
+
+        # Two heads of width 8 produce distinct outputs from single-head attention with identical weights.
+        layer_h1 = lgm.CrossRelationAttention(16, 16, num_relations=2, dropout=0.0, abstain=True, heads=1)
+        layer_h1.load_state_dict(layer_h2.state_dict())
+        out_h1, _ = layer_h1(x, edge_index, edge_type, present)
+        self.assertFalse(torch.allclose(out_h2[:, :, 0], out_h1[:, :, 0]))
+
+        stack_h2 = lgm.CrossRelationStack(16, dropout=0.0, num_relations=2, abstain=True, heads=2)
+        res = stack_h2(x, edge_index, edge_type, present)
+        self.assertEqual(tuple(res.h.shape), (2, 4, 4, 16))
+        self.assertTrue(torch.isfinite(res.h).all())
+
+        for bad_heads in (0, 3):
+            with self.subTest(bad_heads=bad_heads), self.assertRaises(ValueError):
+                lgm.CrossRelationAttention(16, 16, num_relations=2, heads=bad_heads)
+
+    def test_num_bases_two_has_two_basis_tensors_shared_across_root_core_candidate(self) -> None:
+        torch.manual_seed(27)
+        layer = lgm.CrossRelationAttention(8, 16, num_relations=3, dropout=0.0, abstain=True, num_bases=2)
+        assert layer.bases is not None
+        assert layer.basis_coeff is not None
+        assert layer.root_bias is not None
+        self.assertEqual(tuple(layer.bases.shape), (2, 8, 16))
+        self.assertEqual(len(layer.bases), 2)
+        self.assertEqual(tuple(layer.basis_coeff.shape), (4, 2))  # 3 relations + 1 root
+        param_names = {name for name, _ in layer.named_parameters()}
+        self.assertNotIn("weight", param_names)
+        self.assertNotIn("root.weight", param_names)
+
+        # Verify exact 1/3 formula using the two shared bases for root, core (0), candidate (1).
+        with torch.no_grad():
+            layer.attn_src.zero_()
+            layer.attn_dst.zero_()
+        x = torch.randn(2, 3, 3, 8)
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+        out, attn = layer(x, edge_index, edge_type)
+        torch.testing.assert_close(attn, torch.full((2, 3, 2), 1.0 / 3.0), atol=1e-6, rtol=1e-6)
+
+        w_all = torch.einsum("kb,bfo->kfo", layer.basis_coeff, layer.bases)
+        w_core, w_cand, w_root = w_all[0], w_all[1], w_all[3]
+        expected_root = x @ w_root + layer.root_bias
+        m_core = x[:, :, 1] @ w_core
+        m_cand = x[:, :, 2] @ w_cand
+        torch.testing.assert_close(out[:, :, 0], expected_root[:, :, 0] + (m_core + m_cand) / 3.0, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(out[:, :, 1:], expected_root[:, :, 1:], atol=1e-5, rtol=1e-5)
+
+        stack = lgm.CrossRelationStack(16, dropout=0.0, num_relations=3, abstain=True, num_bases=2)
+        stack_out = stack(torch.randn(2, 3, 3, 16), edge_index, edge_type)
+        self.assertEqual(tuple(stack_out.h.shape), (2, 3, 3, 16))
+        self.assertTrue(torch.isfinite(stack_out.h).all())
+
+        with self.assertRaises(ValueError):
+            lgm.CrossRelationAttention(8, 16, num_relations=3, num_bases=0)
+
+    def test_edge_dim_two_matches_edge_dim_zero_at_init_and_learns(self) -> None:
+        torch.manual_seed(28)
+        layer_ea = lgm.CrossRelationAttention(8, 8, num_relations=2, dropout=0.0, abstain=True, edge_dim=2)
+        layer_0 = lgm.CrossRelationAttention(8, 8, num_relations=2, dropout=0.0, abstain=True, edge_dim=0)
+        layer_0.load_state_dict({k: v for k, v in layer_ea.state_dict().items() if k != "edge_proj.weight"})
+        assert layer_ea.edge_proj is not None
+        self.assertIsNone(layer_ea.edge_proj.bias)
+        self.assertTrue(torch.equal(layer_ea.edge_proj.weight, torch.zeros(1, 2)))
+
+        x = torch.randn(2, 4, 3, 8)
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+        edge_attr = lgm.build_edge_attr(
+            torch.tensor([0.01, 0.15], dtype=torch.float64),
+            torch.tensor([1.0, -1.0], dtype=torch.float64),
+        )
+        self.assertEqual(tuple(edge_attr.shape), (2, 2))
+        torch.testing.assert_close(edge_attr[:, 0], torch.tensor([2.0, -torch.log10(torch.tensor(0.15))]), atol=1e-5, rtol=1e-5)
+
+        out_ea, attn_ea = layer_ea(x, edge_index, edge_type, edge_attr=edge_attr)
+        out_0, attn_0 = layer_0(x, edge_index, edge_type)
+        self.assertTrue(torch.equal(out_ea, out_0))
+        self.assertTrue(torch.equal(attn_ea, attn_0))
+
+        # Gradient flows to edge_proj.weight and non-zero weight changes attention.
+        (out_ea[:, -1, 0] ** 2).mean().backward()
+        assert layer_ea.edge_proj.weight.grad is not None
+        self.assertTrue(bool((layer_ea.edge_proj.weight.grad != 0).any()))
+
+        with torch.no_grad():
+            layer_ea.edge_proj.weight.fill_(1.5)
+            out_shifted, attn_shifted = layer_ea(x, edge_index, edge_type, edge_attr=edge_attr)
+            self.assertFalse(torch.allclose(attn_shifted, attn_0))
+            self.assertFalse(torch.allclose(out_shifted[:, :, 0], out_0[:, :, 0]))
+            # Absent source still receives exact 0 weight even with large edge_attr logits.
+            present = torch.ones(2, 4, 3, dtype=torch.bool)
+            present[:, -1, 1] = False
+            _, attn_masked = layer_ea(x, edge_index, edge_type, present, edge_attr=edge_attr)
+            self.assertTrue(torch.equal(attn_masked[:, -1, 0], torch.zeros(2)))
+
+        # Missing or mis-shaped edge_attr raises when edge_dim > 0 and E > 0.
+        with self.assertRaises(ValueError):
+            layer_ea(x, edge_index, edge_type)
+        with self.assertRaises(ValueError):
+            layer_ea(x, edge_index, edge_type, edge_attr=torch.zeros(2, 3))
+
+        # Stack propagates edge_attr identically to edge_dim=0 at init.
+        torch.manual_seed(29)
+        stack_ea = lgm.CrossRelationStack(8, dropout=0.0, num_relations=2, abstain=True, edge_dim=2)
+        stack_0 = lgm.CrossRelationStack(8, dropout=0.0, num_relations=2, abstain=True, edge_dim=0)
+        stack_0.load_state_dict({k: v for k, v in stack_ea.state_dict().items() if "edge_proj" not in k})
+        res_ea = stack_ea(x, edge_index, edge_type, edge_attr=edge_attr)
+        res_0 = stack_0(x, edge_index, edge_type)
+        self.assertTrue(torch.equal(res_ea.h, res_0.h))
 
 
 class SignPreservingTCNTests(unittest.TestCase):

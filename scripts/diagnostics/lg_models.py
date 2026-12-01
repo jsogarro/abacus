@@ -56,6 +56,7 @@ __all__ = (
     "CellSpec",
     "CrossRelationAttention",
     "CrossRelationStack",
+    "EdgeAttrSTGNN",
     "GatedLinearReadout",
     "HopwiseMLPDecoder",
     "HopwiseSTGNN",
@@ -63,6 +64,7 @@ __all__ = (
     "ResidualMLPReadout",
     "SignPreservingTCN",
     "build_cell",
+    "build_edge_attr",
     "cell_spec",
     "registry_sha256",
 )
@@ -181,8 +183,18 @@ class HopwiseMLPDecoder(nn.Module):
         return out.squeeze(-1)
 
 
+def build_edge_attr(edge_q: Tensor, edge_sign: Tensor) -> Tensor:
+    """Two-component edge attributes ``[-log10 q, sign(t)]`` for ``S-ea``."""
+    if edge_q.dim() != 1 or edge_q.shape != edge_sign.shape:
+        raise ValueError(
+            f"edge_q {tuple(edge_q.shape)} and edge_sign {tuple(edge_sign.shape)} must be 1-D with matching shape"
+        )
+    neg_log_q = -torch.log10(edge_q.to(torch.float64).clamp_min(1e-300))
+    return torch.stack([neg_log_q, edge_sign.to(torch.float64)], dim=-1).to(torch.float32)
+
+
 class CrossRelationAttention(RelationalGraphAttention):
-    """R-GAT layer normalised across relations per target, with an optional abstain slot."""
+    """R-GAT layer normalised across relations per target, with abstain, multi-head, basis, and edge_attr."""
 
     def __init__(
         self,
@@ -193,18 +205,108 @@ class CrossRelationAttention(RelationalGraphAttention):
         dropout: float = 0.0,
         negative_slope: float = 0.2,
         abstain: bool = True,
+        heads: int = 1,
+        num_bases: int | None = None,
+        edge_dim: int = 0,
     ) -> None:
-        super().__init__(
-            in_features,
-            out_features,
-            num_relations=num_relations,
-            dropout=dropout,
-            negative_slope=negative_slope,
-        )
+        if heads < 1 or out_features % heads != 0:
+            raise ValueError(f"out_features ({out_features}) must be divisible by heads ({heads}) >= 1")
+        if num_bases is not None and num_bases < 1:
+            raise ValueError(f"num_bases must be >= 1, got {num_bases}")
+        if edge_dim < 0:
+            raise ValueError(f"edge_dim must be >= 0, got {edge_dim}")
+
+        self.heads = heads
+        self.head_dim = out_features // heads
+        self.num_bases = num_bases
+        self.edge_dim = edge_dim
         self.abstain = abstain
+
+        if num_bases is None:
+            super().__init__(
+                in_features,
+                out_features,
+                num_relations=num_relations,
+                dropout=dropout,
+                negative_slope=negative_slope,
+            )
+            self.bases: nn.Parameter | None = None
+            self.basis_coeff: nn.Parameter | None = None
+            self.root_bias: nn.Parameter | None = None
+        else:
+            # Skip RelationalGraphAttention.__init__ so dead weight/root parameters are not registered.
+            nn.Module.__init__(self)
+            self.num_relations = num_relations
+            self.negative_slope = negative_slope
+            self.dropout = nn.Dropout(dropout)
+            self.bases = nn.Parameter(torch.empty(num_bases, in_features, out_features))
+            # One coefficient vector per edge relation plus one for the root transform.
+            self.basis_coeff = nn.Parameter(torch.empty(num_relations + 1, num_bases))
+            self.root_bias = nn.Parameter(torch.zeros(out_features))
+            self.attn_src = nn.Parameter(torch.empty(num_relations, out_features))
+            self.attn_dst = nn.Parameter(torch.empty(num_relations, out_features))
+            for basis in self.bases:
+                nn.init.xavier_uniform_(basis)
+            nn.init.xavier_uniform_(self.basis_coeff)
+            nn.init.xavier_uniform_(self.attn_src)
+            nn.init.xavier_uniform_(self.attn_dst)
+
         self.abstain_logit: nn.Parameter | None = (
             nn.Parameter(torch.zeros(())) if abstain else None
         )
+        self.edge_proj: nn.Linear | None = (
+            nn.Linear(edge_dim, 1, bias=False) if edge_dim > 0 else None
+        )
+        if self.edge_proj is not None:
+            nn.init.zeros_(self.edge_proj.weight)
+
+    def _resolve_weights(self, flat: Tensor) -> tuple[Tensor, Tensor]:
+        if self.bases is not None and self.basis_coeff is not None and self.root_bias is not None:
+            all_weights = torch.einsum("kb,bfo->kfo", self.basis_coeff, self.bases)
+            return all_weights[: self.num_relations], flat @ all_weights[self.num_relations] + self.root_bias
+        return self.weight, self.root(flat)
+
+    def _edge_bias(
+        self, edge_attr: Tensor | None, n_edges: int, dtype: torch.dtype, device: torch.device
+    ) -> Tensor | None:
+        if self.edge_proj is None:
+            return None
+        if n_edges == 0:
+            return torch.zeros(0, dtype=dtype, device=device)
+        if edge_attr is None:
+            raise ValueError("edge_attr is required when edge_dim > 0")
+        if tuple(edge_attr.shape) != (n_edges, self.edge_dim):
+            raise ValueError(f"expected edge_attr of shape ({n_edges}, {self.edge_dim}), got {tuple(edge_attr.shape)}")
+        bias: Tensor = self.edge_proj(edge_attr.to(dtype=dtype, device=device)).squeeze(-1)
+        return bias
+
+    def _live_mask(
+        self,
+        node_present: Tensor | None,
+        source: Tensor,
+        target: Tensor,
+        shape: tuple[int, int, int],
+    ) -> Tensor | None:
+        if node_present is None:
+            return None
+        if node_present.dtype != torch.bool:
+            raise ValueError("node_present must be a bool tensor")
+        if tuple(node_present.shape) != shape:
+            raise ValueError("node_present must have shape [batch, time, nodes]")
+        present = node_present.reshape(shape[0] * shape[1], shape[2])
+        return present[:, source] & present[:, target]
+
+    def _normalise(self, score: Tensor, target_group: Tensor, nodes: int) -> Tensor:
+        if self.abstain_logit is None:
+            return _group_softmax(score, target_group, nodes)
+        abstain_score = self.abstain_logit.expand(score.shape[0], nodes)
+        abstain_group = torch.arange(nodes, device=target_group.device, dtype=torch.int64)
+        # Abstain carries a zero message, so only the real-edge weights multiply messages.
+        return _group_softmax(
+            torch.cat([score, abstain_score], dim=1),
+            torch.cat([target_group, abstain_group]),
+            nodes,
+        )[:, : score.shape[1]]
 
     def forward(
         self,
@@ -212,6 +314,7 @@ class CrossRelationAttention(RelationalGraphAttention):
         edge_index: Tensor,
         edge_type: Tensor,
         node_present: Tensor | None = None,
+        edge_attr: Tensor | None = None,
     ) -> tuple[Tensor, Tensor]:
         if x.dim() != 4:
             raise ValueError("expected input of shape [batch, time, nodes, features]")
@@ -219,36 +322,48 @@ class CrossRelationAttention(RelationalGraphAttention):
         _check_graph(edge_index, edge_type, nodes, self.num_relations)
         source, target = edge_index[0], edge_index[1]
         flat = x.reshape(batch * time, nodes, features)
-        projected = torch.einsum("mnf,rfo->mrno", flat, self.weight)
-        sends = (projected * self.attn_src[:, None, :]).sum(-1)
-        receives = (projected * self.attn_dst[:, None, :]).sum(-1)
-        message = projected[:, edge_type, source]
-        score = functional.leaky_relu(
-            sends[:, edge_type, source] + receives[:, edge_type, target], self.negative_slope
-        )
-        if node_present is not None:
-            if node_present.dtype != torch.bool:
-                raise ValueError("node_present must be a bool tensor")
-            if tuple(node_present.shape) != (batch, time, nodes):
-                raise ValueError("node_present must have shape [batch, time, nodes]")
-            present = node_present.reshape(batch * time, nodes)
-            live = present[:, source] & present[:, target]
-            score = score.masked_fill(~live, float("-inf"))
+        rel_weight, root_out = self._resolve_weights(flat)
+        projected = torch.einsum("mnf,rfo->mrno", flat, rel_weight)
+        live = self._live_mask(node_present, source, target, (batch, time, nodes))
+        edge_bias = self._edge_bias(edge_attr, int(edge_index.shape[1]), projected.dtype, projected.device)
         target_group = target.to(torch.int64)
-        if self.abstain_logit is not None:
-            abstain_score = self.abstain_logit.expand(batch * time, nodes)
-            abstain_group = torch.arange(nodes, device=target.device, dtype=torch.int64)
-            # Abstain carries a zero message, so only the real-edge weights multiply messages.
-            attention = _group_softmax(
-                torch.cat([score, abstain_score], dim=1),
-                torch.cat([target_group, abstain_group]),
-                nodes,
-            )[:, : score.shape[1]]
-        else:
-            attention = _group_softmax(score, target_group, nodes)
-        weighted = self.dropout(attention).unsqueeze(-1) * message
-        out = self.root(flat).index_add(1, target, weighted)
-        return out.reshape(batch, time, nodes, -1), attention.reshape(batch, time, -1)
+
+        if self.heads == 1:
+            sends = (projected * self.attn_src[:, None, :]).sum(-1)
+            receives = (projected * self.attn_dst[:, None, :]).sum(-1)
+            message = projected[:, edge_type, source]
+            score = functional.leaky_relu(
+                sends[:, edge_type, source] + receives[:, edge_type, target], self.negative_slope
+            )
+            if edge_bias is not None:
+                score = score + edge_bias[None, :]
+            if live is not None:
+                score = score.masked_fill(~live, float("-inf"))
+            attention = self._normalise(score, target_group, nodes)
+            weighted = self.dropout(attention).unsqueeze(-1) * message
+            out = root_out.index_add(1, target, weighted)
+            return out.reshape(batch, time, nodes, -1), attention.reshape(batch, time, -1)
+
+        m = batch * time
+        proj_h = projected.reshape(m, self.num_relations, nodes, self.heads, self.head_dim)
+        src_h = self.attn_src.reshape(self.num_relations, self.heads, self.head_dim)
+        dst_h = self.attn_dst.reshape(self.num_relations, self.heads, self.head_dim)
+        sends_h = (proj_h * src_h[:, None, :, :]).sum(-1)
+        receives_h = (proj_h * dst_h[:, None, :, :]).sum(-1)
+        message_h = proj_h[:, edge_type, source]
+        score_h = functional.leaky_relu(
+            sends_h[:, edge_type, source] + receives_h[:, edge_type, target], self.negative_slope
+        )
+        if edge_bias is not None:
+            score_h = score_h + edge_bias[None, :, None]
+        if live is not None:
+            score_h = score_h.masked_fill(~live[:, :, None], float("-inf"))
+        attn_h = self._normalise(
+            score_h.permute(0, 2, 1).reshape(m * self.heads, -1), target_group, nodes
+        ).reshape(m, self.heads, -1).permute(0, 2, 1)
+        weighted_h = (self.dropout(attn_h).unsqueeze(-1) * message_h).reshape(m, -1, self.heads * self.head_dim)
+        out = root_out.index_add(1, target, weighted_h)
+        return out.reshape(batch, time, nodes, -1), attn_h.mean(dim=-1).reshape(batch, time, -1)
 
 
 class CrossRelationStack(RGATStack):
@@ -261,10 +376,16 @@ class CrossRelationStack(RGATStack):
         dropout: float = 0.0,
         num_relations: int = NUM_RELATIONS,
         abstain: bool = True,
+        heads: int = 1,
+        num_bases: int | None = None,
+        edge_dim: int = 0,
     ) -> None:
         # Skip RGATStack.__init__ so we do not consume RNG draws on discarded v1 layers.
         nn.Module.__init__(self)
         self.abstain = abstain
+        self.heads = heads
+        self.num_bases = num_bases
+        self.edge_dim = edge_dim
         self.layers = nn.ModuleList(
             CrossRelationAttention(
                 hidden,
@@ -272,10 +393,70 @@ class CrossRelationStack(RGATStack):
                 num_relations=num_relations,
                 dropout=dropout,
                 abstain=abstain,
+                heads=heads,
+                num_bases=num_bases,
+                edge_dim=edge_dim,
             )
             for _ in range(RGAT_LAYERS)
         )
         self.dropout = nn.Dropout(dropout)
+
+    def forward(
+        self,
+        h0: Tensor,
+        edge_index: Tensor,
+        edge_type: Tensor,
+        node_present: Tensor | None = None,
+        edge_attr: Tensor | None = None,
+    ) -> RGATOutput:
+        h = h0
+        attention: list[Tensor] = []
+        embeddings: list[Tensor] = []
+        for depth, layer in enumerate(self.layers):
+            h, alpha = layer(self.dropout(h), edge_index, edge_type, node_present, edge_attr)
+            attention.append(alpha)
+            if depth < len(self.layers) - 1:
+                h = functional.elu(h)
+            embeddings.append(h)
+        return RGATOutput(h, tuple(attention), tuple(embeddings))
+
+
+class EdgeAttrSTGNN(STGNN):
+    """STGNN subclass forwarding continuous ``edge_attr`` into ``CrossRelationStack``."""
+
+    def forward(
+        self,
+        x: Tensor,
+        edge_index: Tensor,
+        edge_type: Tensor,
+        linear_terms: Tensor | None = None,
+        *,
+        decoder_zero: bool = False,
+        edge_attr: Tensor | None = None,
+    ) -> ModelOutput:
+        if int(self.target_index.max()) >= x.shape[2]:
+            raise ValueError("target_nodes refers to a node outside the panel")
+        h0 = self.encoder(x)
+        graph: RGATOutput | None
+        if self.zero_graph:
+            graph = None
+            h2 = torch.zeros_like(h0)
+        else:
+            rgat = cast(CrossRelationStack, self.rgat)
+            graph = rgat(h0, edge_index, edge_type, node_present_by_step(x[..., OBSERVED]), edge_attr)
+            h2 = graph.h
+        origin = h0.shape[1] - 1
+        g = self.decoder(torch.cat([h0[:, origin], h2[:, origin]], dim=-1))
+        if decoder_zero:
+            g = torch.zeros_like(g)
+        pred = self.target_mean + self.target_scale * g[:, self.target_index]
+        if linear_terms is not None:
+            if tuple(linear_terms.shape) != (x.shape[0],):
+                raise ValueError("linear_terms must have shape [batch]")
+            pred = torch.cat([pred[:, :1] + linear_terms[:, None], pred[:, 1:]], dim=1)
+        if graph is None:
+            return ModelOutput(pred, g, h0, (), ())
+        return ModelOutput(pred, g, h0, graph.attention, graph.embeddings)
 
 
 class HopwiseSTGNN(STGNN):
