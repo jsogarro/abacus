@@ -20,6 +20,7 @@ import resource
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from types import MappingProxyType
 from typing import TypedDict, Unpack, cast
@@ -2741,15 +2742,13 @@ class _ExecEnv:
     reg_sha: str
     app_sha: str
     script_hashes: Mapping[str, str]
-    cfg: syn.FitConfig
-    n_test: int
     fold_cache: dict[FoldCacheKey, lgs.GraphFold]
     inner_fold_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold]
     after_stage_hook: Callable[[Path], None] | None
 
 
-def _fold_cache_key(unit: WorkUnit, n_test: int) -> FoldCacheKey:
-    return (unit.seed, unit.generator, unit.regime, unit.n_train, n_test)
+def _fold_cache_key(unit: WorkUnit, n_test: int | None = None) -> FoldCacheKey:
+    return (unit.seed, unit.generator, unit.regime, unit.n_train, unit.n_test if n_test is None else n_test)
 
 
 def _fold_record_path(
@@ -2773,21 +2772,21 @@ def _write_prefit_fold_record(
 
 
 def _get_fold(env: _ExecEnv, unit: WorkUnit) -> lgs.GraphFold:
-    fk = _fold_cache_key(unit, env.n_test)
+    fk = _fold_cache_key(unit)
     fold = env.fold_cache.get(fk)
     if fold is None:
         fold = make_fold_for(
-            unit.generator, unit.regime, unit.seed, n_train=unit.n_train, n_test=env.n_test
+            unit.generator, unit.regime, unit.seed, n_train=unit.n_train, n_test=unit.n_test
         )
         env.fold_cache[fk] = fold
-    _write_prefit_fold_record(env.work_root, fold, unit.seed, (unit.n_train, env.n_test))
+    _write_prefit_fold_record(env.work_root, fold, unit.seed, (unit.n_train, unit.n_test))
     return fold
 
 
 def _get_inner_fold(
     env: _ExecEnv, unit: WorkUnit, fold: lgs.GraphFold, n_folds: int
 ) -> lgs.GraphFold:
-    fk = _fold_cache_key(unit, env.n_test)
+    fk = _fold_cache_key(unit)
     ik = (fk, unit.inner_split, n_folds)
     inner = env.inner_fold_cache.get(ik)
     if inner is None:
@@ -2818,8 +2817,7 @@ def _expected_for_unit(env: _ExecEnv, eff_unit: WorkUnit, fold_sha: str) -> _Exp
 
 
 def _load_prereq(env: _ExecEnv, prereq: WorkUnit, expected_fold_sha: str) -> CellResult | None:
-    eff = _bind_unit(prereq, env.cfg, env.n_test)
-    expected = _expected_for_unit(env, eff, expected_fold_sha)
+    expected = _expected_for_unit(env, prereq, expected_fold_sha)
     cdir = checkpoint_dir(env.work_root, expected.digest)
     if not cdir.is_dir():
         return None
@@ -2842,8 +2840,8 @@ def _assemble_gated_from_inners(
         spec.base_cell,
         "full",
         n_train=unit.n_train,
-        n_test=env.n_test,
-        fit_config=env.cfg,
+        n_test=unit.n_test,
+        fit_config=unit.fit_config,
     )
     base_res = _load_prereq(env, base_unit, fold.fold_sha256)
     if base_res is None:
@@ -2867,15 +2865,15 @@ def _assemble_gated_from_inners(
             "inner",
             inner_split=k,
             n_train=unit.n_train,
-            n_test=env.n_test,
-            fit_config=env.cfg,
+            n_test=unit.n_test,
+            fit_config=unit.fit_config,
         )
         inner_fold = _get_inner_fold(env, inner_unit, fold, n_folds)
         inner_res = _load_prereq(env, inner_unit, inner_fold.fold_sha256)
         if inner_res is None:
             return None
         if inner_res.status != _STATUS_OK:
-            return fit_gated(fold, unit.seed, base_res, spec, cfg=env.cfg, xfit_source=inner_res)
+            return fit_gated(fold, unit.seed, base_res, spec, cfg=unit.fit_config, xfit_source=inner_res)
         if (
             inner_res.g_test is None
             or inner_res.pred_head is None
@@ -2890,7 +2888,7 @@ def _assemble_gated_from_inners(
         oof_s[val_mask] = float(inner_res.target_scale)
 
     oof_holder = replace(base_res, xfit_oof_g=oof_g, xfit_oof_r=oof_r, xfit_oof_s=oof_s)
-    return fit_gated(fold, unit.seed, base_res, spec, cfg=env.cfg, xfit_source=oof_holder)
+    return fit_gated(fold, unit.seed, base_res, spec, cfg=unit.fit_config, xfit_source=oof_holder)
 
 
 def _execute_gated_cut_unit(
@@ -2909,8 +2907,8 @@ def _execute_gated_cut_unit(
             "cut",
             cut=unit.cut,
             n_train=unit.n_train,
-            n_test=env.n_test,
-            fit_config=env.cfg,
+            n_test=unit.n_test,
+            fit_config=unit.fit_config,
         ),
         fold.fold_sha256,
     )
@@ -2924,16 +2922,16 @@ def _execute_gated_cut_unit(
             unit.cell,
             "derived",
             n_train=unit.n_train,
-            n_test=env.n_test,
-            fit_config=env.cfg,
+            n_test=unit.n_test,
+            fit_config=unit.fit_config,
         ),
         fold.fold_sha256,
     )
     if base_cut is None or full_gated is None:
         return None
     if full_gated.status != _STATUS_OK:
-        return fit_gated(fold, unit.seed, base_cut, spec, cfg=env.cfg, xfit_source=full_gated)
-    return fit_gated(fold, unit.seed, base_cut, spec, cfg=env.cfg, fixed_c=full_gated.diag_c)
+        return fit_gated(fold, unit.seed, base_cut, spec, cfg=unit.fit_config, xfit_source=full_gated)
+    return fit_gated(fold, unit.seed, base_cut, spec, cfg=unit.fit_config, fixed_c=full_gated.diag_c)
 
 
 def _execute_derived_unit(env: _ExecEnv, unit: WorkUnit, fold: lgs.GraphFold) -> CellResult | None:
@@ -2952,8 +2950,8 @@ def _execute_derived_unit(env: _ExecEnv, unit: WorkUnit, fold: lgs.GraphFold) ->
                 "A00",
                 "full",
                 n_train=unit.n_train,
-                n_test=env.n_test,
-                fit_config=env.cfg,
+                n_test=unit.n_test,
+                fit_config=unit.fit_config,
             ),
             fold.fold_sha256,
         )
@@ -2968,14 +2966,14 @@ def _execute_derived_unit(env: _ExecEnv, unit: WorkUnit, fold: lgs.GraphFold) ->
 def _compute_unit_result(env: _ExecEnv, unit: WorkUnit, fold: lgs.GraphFold) -> CellResult | None:
     if unit.kind == "head":
         head_spec = env.spec_by_name["A00"] if "A00" in env.spec_by_name else env.spec_by_name["G00"]
-        res = fit_cell(fold, unit.seed, head_spec, cfg=env.cfg, decoder_zero=True)
+        res = fit_cell(fold, unit.seed, head_spec, cfg=unit.fit_config, decoder_zero=True)
         return replace(res, registry="control", cell="head_only")
     if unit.kind == "full":
-        return fit_cell(fold, unit.seed, env.spec_by_name[unit.cell], cfg=env.cfg)
+        return fit_cell(fold, unit.seed, env.spec_by_name[unit.cell], cfg=unit.fit_config)
     if unit.kind == "cut":
         edges_cut = cut_edges_for(unit.generator, unit.cut)
         return fit_cell(
-            fold, unit.seed, env.spec_by_name[unit.cell], cfg=env.cfg, cut=edges_cut, cut_name=unit.cut
+            fold, unit.seed, env.spec_by_name[unit.cell], cfg=unit.fit_config, cut=edges_cut, cut_name=unit.cut
         )
     if unit.kind == "inner":
         spec = env.spec_by_name[unit.cell]
@@ -2983,7 +2981,7 @@ def _compute_unit_result(env: _ExecEnv, unit: WorkUnit, fold: lgs.GraphFold) -> 
             raise ValueError(f"inner unit cell {unit.cell!r} has no base_cell")
         n_folds = int(dict(spec.options).get("xfit_folds", XFIT_FOLDS))
         inner_fold = _get_inner_fold(env, unit, fold, n_folds)
-        return fit_cell(inner_fold, unit.seed, env.spec_by_name[spec.base_cell], cfg=env.cfg)
+        return fit_cell(inner_fold, unit.seed, env.spec_by_name[spec.base_cell], cfg=unit.fit_config)
     if unit.kind == "derived":
         return _execute_derived_unit(env, unit, fold)
     raise ValueError(f"unknown work unit kind {unit.kind!r}")
@@ -3003,15 +3001,14 @@ def _probe_existing_checkpoint(
 
 
 def _run_one_unit(env: _ExecEnv, unit: WorkUnit) -> tuple[str, str | None]:
-    eff_unit = _bind_unit(unit, env.cfg, env.n_test)
-    fold = _get_fold(env, eff_unit)
-    if eff_unit.kind == "inner":
-        spec = env.spec_by_name[eff_unit.cell]
+    fold = _get_fold(env, unit)
+    if unit.kind == "inner":
+        spec = env.spec_by_name[unit.cell]
         n_folds = int(dict(spec.options).get("xfit_folds", XFIT_FOLDS))
-        fold_sha = _get_inner_fold(env, eff_unit, fold, n_folds).fold_sha256
+        fold_sha = _get_inner_fold(env, unit, fold, n_folds).fold_sha256
     else:
         fold_sha = fold.fold_sha256
-    expected = _expected_for_unit(env, eff_unit, fold_sha)
+    expected = _expected_for_unit(env, unit, fold_sha)
     digest = expected.digest
     cdir = checkpoint_dir(env.work_root, digest)
 
@@ -3030,12 +3027,12 @@ def _run_one_unit(env: _ExecEnv, unit: WorkUnit) -> tuple[str, str | None]:
             recheck = _probe_existing_checkpoint(cdir, expected)
             if recheck is not None:
                 return recheck
-            result = _compute_unit_result(env, eff_unit, fold)
+            result = _compute_unit_result(env, unit, fold)
             if result is None:
                 return "deferred", None
             _stage_and_commit_checkpoint(
                 cdir,
-                eff_unit,
+                unit,
                 result,
                 env.mc,
                 (env.reg_sha, env.app_sha, env.script_hashes, env.after_stage_hook),
@@ -3047,8 +3044,8 @@ def _run_one_unit(env: _ExecEnv, unit: WorkUnit) -> tuple[str, str | None]:
 
 class RunWorkUnitsKwargs(TypedDict, total=False):
     registry: Sequence[lgm.CellSpec]
-    cfg: syn.FitConfig
-    n_test: int
+    cfg: syn.FitConfig | None
+    n_test: int | None
     machine_class: MachineClass | None
     fold_cache: dict[FoldCacheKey, lgs.GraphFold] | None
     _after_stage_hook: Callable[[Path], None] | None
@@ -3069,7 +3066,7 @@ def _run_work_pass(
     corrupt: list[tuple[str, str]] = []
     made_progress = False
     for unit in pending:
-        fk = _fold_cache_key(unit, env.n_test)
+        fk = _fold_cache_key(unit)
         action, detail = _run_one_unit(env, unit)
         if action in {"skipped_held", "deferred"}:
             if action == "skipped_held":
@@ -3101,8 +3098,8 @@ def run_work_units(
     if unknown:
         raise TypeError(f"run_work_units() got unexpected keyword argument(s): {sorted(unknown)}")
     registry = tuple(kwargs.get("registry", lgm.REGISTRY))
-    cfg = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG)
-    n_test = kwargs.get("n_test", syn.N_TEST)
+    cfg_override = kwargs.get("cfg")
+    n_test_override = kwargs.get("n_test")
     mc = kwargs.get("machine_class") or detect_machine_class()
     fold_cache = kwargs.get("fold_cache")
     after_stage_hook = kwargs.get("_after_stage_hook")
@@ -3117,8 +3114,6 @@ def run_work_units(
         reg_sha=lgm.registry_sha256(registry),
         app_sha=applicability_sha256(app),
         script_hashes=script_source_hashes(),
-        cfg=cfg,
-        n_test=n_test,
         fold_cache={} if fold_cache is None else fold_cache,
         inner_fold_cache={},
         after_stage_hook=after_stage_hook,
@@ -3126,10 +3121,10 @@ def run_work_units(
 
     executed = skipped_committed = skipped_held = 0
     corrupt: list[tuple[str, str]] = []
-    pending: list[WorkUnit] = list(units)
+    pending: list[WorkUnit] = [_bind_unit(u, cfg_override, n_test_override) for u in units]
     remaining_per_fold: dict[FoldCacheKey, int] = {}
     for u in pending:
-        fk = _fold_cache_key(u, n_test)
+        fk = _fold_cache_key(u)
         remaining_per_fold[fk] = remaining_per_fold.get(fk, 0) + 1
 
     while pending:
@@ -3142,7 +3137,7 @@ def run_work_units(
         corrupt.extend(pass_corrupt)
         if not pending or not made_progress:
             break
-    unresolved = tuple(key_digest(_bind_unit(u, cfg, n_test), env.mc_id) for u in pending)
+    unresolved = tuple(key_digest(u, env.mc_id) for u in pending)
     return RunSummary(
         executed,
         skipped_committed,
@@ -3153,19 +3148,79 @@ def run_work_units(
     )
 
 
-def _worker_entry(
-    payload: tuple[tuple[WorkUnit, ...], Path, tuple[lgm.CellSpec, ...], syn.FitConfig, int, MachineClass],
-) -> RunSummary:
+type _WorkerPayload = tuple[
+    tuple[WorkUnit, ...],
+    Path,
+    tuple[lgm.CellSpec, ...],
+    syn.FitConfig | None,
+    int | None,
+    MachineClass,
+]
+
+
+def _worker_proc(summary_path: Path, payload: _WorkerPayload) -> None:
     units, work_root, registry, cfg, n_test, mc = payload
     syn.configure_cpu()
-    return run_work_units(units, work_root, registry=registry, cfg=cfg, n_test=n_test, machine_class=mc)
+    summary = run_work_units(
+        units, work_root, registry=registry, cfg=cfg, n_test=n_test, machine_class=mc
+    )
+    tmp_path = summary_path.with_suffix(f".tmp-{os.getpid()}")
+    tmp_path.write_text(
+        json.dumps({
+            "executed": summary.executed,
+            "skipped_committed": summary.skipped_committed,
+            "skipped_held": summary.skipped_held,
+            "corrupt": [list(pair) for pair in summary.corrupt],
+        }),
+        encoding="utf-8",
+    )
+    tmp_path.replace(summary_path)
+
+
+def _spawn_workers(workers: int, payload: _WorkerPayload) -> list[RunSummary]:
+    ctx = multiprocessing.get_context("spawn")
+    summaries: list[RunSummary] = []
+    with tempfile.TemporaryDirectory(prefix="abacus-workers-") as tmp_dir:
+        tmp_root = Path(tmp_dir)
+        entries = [
+            (
+                tmp_root / f"worker_{idx}.json",
+                ctx.Process(target=_worker_proc, args=(tmp_root / f"worker_{idx}.json", payload)),
+            )
+            for idx in range(workers)
+        ]
+        try:
+            for _, proc in entries:
+                proc.start()
+            for _, proc in entries:
+                proc.join()
+        finally:
+            for _, proc in entries:
+                if proc.is_alive():
+                    proc.terminate()
+                    proc.join(timeout=5.0)
+        for spath, proc in entries:
+            # A killed worker (non-zero exitcode) leaves any unfinished keys for checkpoint re-inspection.
+            if proc.exitcode != 0 or not spath.is_file():
+                continue
+            data = json.loads(spath.read_text(encoding="utf-8"))
+            summaries.append(
+                RunSummary(
+                    executed=int(data["executed"]),
+                    skipped_committed=int(data["skipped_committed"]),
+                    skipped_held=int(data["skipped_held"]),
+                    deferred=0,
+                    corrupt=tuple((str(a), str(b)) for a, b in data["corrupt"]),
+                )
+            )
+    return summaries
 
 
 class RunWorkersKwargs(TypedDict, total=False):
     workers: int
     registry: Sequence[lgm.CellSpec]
-    cfg: syn.FitConfig
-    n_test: int
+    cfg: syn.FitConfig | None
+    n_test: int | None
     machine_class: MachineClass | None
 
 
@@ -3193,8 +3248,8 @@ def run_workers(
         raise TypeError(f"run_workers() got unexpected keyword argument(s): {sorted(unknown)}")
     workers = kwargs.get("workers", 1)
     registry = tuple(kwargs.get("registry", lgm.REGISTRY))
-    cfg = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG)
-    n_test = kwargs.get("n_test", syn.N_TEST)
+    cfg = kwargs.get("cfg")
+    n_test = kwargs.get("n_test")
     mc = kwargs.get("machine_class") or detect_machine_class()
     if type(workers) is not int or workers < 1:
         raise ValueError(f"workers must be a positive integer, got {workers!r}")
@@ -3206,11 +3261,7 @@ def run_workers(
             run_work_units(unit_tuple, wpath, registry=registry, cfg=cfg, n_test=n_test, machine_class=mc)
         ]
     else:
-        ctx = multiprocessing.get_context("spawn")
-        with ctx.Pool(processes=workers) as pool:
-            summaries = pool.map(
-                _worker_entry, [(unit_tuple, wpath, registry, cfg, n_test, mc)] * workers
-            )
+        summaries = _spawn_workers(workers, (unit_tuple, wpath, registry, cfg, n_test, mc))
 
     executed = sum(s.executed for s in summaries)
     skipped_committed = sum(s.skipped_committed for s in summaries)

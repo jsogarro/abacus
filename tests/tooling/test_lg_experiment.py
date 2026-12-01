@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -1664,18 +1665,140 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
             s1 = lge.run_work_units(prereqs, work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY)
             self.assertEqual(s1.executed, 6)
 
-            # Corrupt inner split 0's fold_sha256 in meta.json (keeping row/arrays hashes valid).
+            # 1. Corrupt inner split 0's fold_sha256 in meta.json (keeping row/arrays hashes valid).
             inner0 = next(u for u in prereqs if u.kind == "inner" and u.inner_split == 0)
             mc_id = lge.machine_class_id(lge.detect_machine_class())
             d_in0 = lge.key_digest(inner0, mc_id)
             cdir_in0 = lge.checkpoint_dir(work_root, d_in0)
             self.assertTrue(cdir_in0.is_dir())
-            meta = json.loads((cdir_in0 / "meta.json").read_text(encoding="utf-8"))
+            orig_in0_meta = (cdir_in0 / "meta.json").read_text(encoding="utf-8")
+            meta = json.loads(orig_in0_meta)
             meta["fold_sha256"] = "f" * 64
             (cdir_in0 / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
             s2 = lge.run_work_units([a0m_derived], work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY)
             self.assertEqual(s2.executed, 0)
             self.assertGreater(s2.deferred, 0)
+            (cdir_in0 / "meta.json").write_text(orig_in0_meta, encoding="utf-8")
+
+            # 2. Corrupt outer A00 full prerequisite's fold_sha256 in meta.json -> must also refuse.
+            a00_full = next(u for u in prereqs if u.cell == "A00" and u.kind == "full")
+            cdir_a00 = lge.checkpoint_dir(work_root, lge.key_digest(a00_full, mc_id))
+            self.assertTrue(cdir_a00.is_dir())
+            a00_meta = json.loads((cdir_a00 / "meta.json").read_text(encoding="utf-8"))
+            a00_meta["fold_sha256"] = "e" * 64
+            (cdir_a00 / "meta.json").write_text(json.dumps(a00_meta), encoding="utf-8")
+            s3 = lge.run_work_units([a0m_derived], work_root, cfg=_TINY_CFG, n_test=_N_TEST_TINY)
+            self.assertEqual(s3.executed, 0)
+            self.assertGreater(s3.deferred, 0)
+
+    def test_run_work_units_and_workers_honor_unit_bound_cfg_and_n_test(self) -> None:
+        sub_reg = tuple(lgm.cell_spec(n) for n in ("A00", "A11"))
+        units = [
+            u
+            for u in lge.enumerate_t1_work_units(
+                (5,), registry=sub_reg, n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG
+            )
+            if u.generator == "known1hop" and u.regime == "strong" and u.kind == "full"
+        ]
+        self.assertEqual(len(units), 2)
+        mc_id = lge.machine_class_id(lge.detect_machine_class())
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp)
+            # Calling run_work_units without cfg/n_test kwargs must preserve unit-bound values.
+            s1 = lge.run_work_units([units[0]], work_root, registry=sub_reg)
+            self.assertEqual(s1.executed, 1)
+            self.assertEqual(s1.corrupt, ())
+            chk1 = lge.inspect_checkpoints([units[0]], work_root, registry=sub_reg)
+            self.assertEqual(chk1.terminal_ok, 1)
+            self.assertEqual(chk1.missing_keys, ())
+            meta1 = json.loads(
+                (lge.checkpoint_dir(work_root, lge.key_digest(units[0], mc_id)) / "meta.json").read_text(
+                    encoding="utf-8"
+                )
+            )
+            self.assertEqual(meta1["fit_config"], asdict(_TINY_CFG))
+            self.assertEqual(meta1["n_test"], _N_TEST_TINY)
+
+            # Calling run_workers without cfg/n_test kwargs must likewise preserve unit-bound values.
+            s2 = lge.run_workers([units[1]], work_root, workers=1, registry=sub_reg)
+            self.assertEqual(s2.executed, 1)
+            self.assertEqual(s2.unresolved_keys, ())
+            chk2 = lge.inspect_checkpoints(units, work_root, registry=sub_reg)
+            self.assertEqual(chk2.terminal_ok, 2)
+            self.assertEqual(chk2.missing_keys, ())
+
+    def test_run_workers_recovers_when_spawned_worker_is_sigkilled(self) -> None:
+        sub_reg = tuple(lgm.cell_spec(n) for n in ("A00", "A01", "A11"))
+        units = [
+            u
+            for u in lge.enumerate_t1_work_units(
+                (5,), registry=sub_reg, n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG
+            )
+            if u.generator == "known1hop" and u.regime == "strong" and u.kind == "full"
+        ]
+        self.assertEqual(len(units), 3)
+
+        def _find_worker_children(ppid: int) -> list[int]:
+            out: list[int] = []
+            for entry in Path("/proc").iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    text = (entry / "status").read_text(encoding="utf-8")
+                    cmd = (entry / "cmdline").read_bytes()
+                except OSError:
+                    continue
+                if b"resource_tracker" in cmd:
+                    continue
+                for line in text.splitlines():
+                    if line.startswith("PPid:") and int(line.split()[1]) == ppid:
+                        out.append(int(entry.name))
+                        break
+            return sorted(out)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            work_root = Path(tmp)
+            killed_pids: list[int] = []
+            stop_watcher = threading.Event()
+            mypid = os.getpid()
+
+            def _killer() -> None:
+                deadline = time.monotonic() + 60.0
+                while not stop_watcher.is_set() and time.monotonic() < deadline:
+                    locks_dir = work_root / "locks"
+                    has_lock = locks_dir.exists() and any(locks_dir.rglob("*.lock"))
+                    kids = _find_worker_children(mypid)
+                    if has_lock and kids:
+                        try:
+                            os.kill(kids[0], signal.SIGKILL)
+                            killed_pids.append(kids[0])
+                            return
+                        except ProcessLookupError:
+                            pass
+                    time.sleep(0.05)
+
+            def _on_alarm(_signum: int, _frame: object) -> None:
+                raise TimeoutError("run_workers hung after spawned worker received SIGKILL")
+
+            watcher = threading.Thread(target=_killer, daemon=True)
+            prev_handler = signal.signal(signal.SIGALRM, _on_alarm)
+            signal.alarm(90)
+            watcher.start()
+            try:
+                summary = lge.run_workers(units, work_root, workers=2, registry=sub_reg)
+            finally:
+                signal.alarm(0)
+                signal.signal(signal.SIGALRM, prev_handler)
+                stop_watcher.set()
+                watcher.join(timeout=5.0)
+
+            self.assertEqual(len(killed_pids), 1, "watcher did not SIGKILL a spawned worker")
+            self.assertEqual(summary.corrupt, ())
+            self.assertEqual(summary.unresolved_keys, ())
+            chk = lge.inspect_checkpoints(units, work_root, registry=sub_reg)
+            self.assertEqual(chk.terminal_ok, 3)
+            self.assertEqual(chk.missing_keys, ())
+            self.assertEqual(chk.corrupt_keys, ())
 
     def test_fold_cache_keys_on_n_train_and_n_test_and_evicts_completed_folds(self) -> None:
         cache: dict[lge.FoldCacheKey, lgs.GraphFold] = {}
