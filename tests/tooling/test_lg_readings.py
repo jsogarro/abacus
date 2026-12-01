@@ -587,5 +587,224 @@ class Group2AttnPermTests(unittest.TestCase):
         self.assertNotAlmostEqual(xs_clip.mse_change, xr_clip.mse_change, places=4)
 
 
+class Group3PackageHJTests(unittest.TestCase):
+    """Group 3: Package H loo/aoi table and Package J comparisons."""
+
+    def test_package_h_constants_and_canonical_counts(self) -> None:
+        import lg_registry as lgr
+
+        self.assertEqual(
+            lgr.canonical_string(lgr_read.HSTAR_LEVELS),
+            "X.l1.lin.s0.t.x.a1.gat.d16.h1.b2.e1.u0.rjt.n0.z.t0.p0.r0",
+        )
+        self.assertEqual(lgr_read.H_CHOICES, ("E", "R", "G", "N", "AB", "B", "EA", "AN"))
+        named = lgr_read.package_h_named_cells()
+        self.assertEqual(len(named), 41)
+        distinct = {lgr.canonical_string(lv) for lv in named.values()}
+        self.assertEqual(len(distinct), 39)
+
+    def test_package_h_loo_aoi_table_intervals_collapse_and_interaction(self) -> None:
+        import lg_registry as lgr
+
+        seeds = tuple(range(11, 21))
+        hstar_id = lgr.canonical_string(lgr_read.HSTAR_LEVELS)
+        v1_id = lgr.canonical_string(lgr.V1)
+        v1_gt_id = lgr.canonical_string(lgr.make_levels(lgr.V1, G="t"))
+
+        # Build deterministic per-seed MSEs on screened/moderate (all 8 choices active)
+        # and on twohop/moderate (EA collapses -> identity_zero).
+        outcomes: list[lgr_read.SeedOutcome] = []
+        for gen in ("screened", "twohop"):
+            for s in seeds:
+                fhash = f"fold_{gen}_mod_{s}"
+                base_mse = 1.0 + 0.01 * (s - 11)
+                # H* has MSE = base - 0.30; v1 has base; v1+G=t has base - 0.05.
+                mses: dict[str, float] = {
+                    hstar_id: base_mse - 0.30,
+                    v1_id: base_mse,
+                    v1_gt_id: base_mse - 0.05,
+                }
+                for fac in lgr_read.H_CHOICES:
+                    loo_lv = lgr.make_levels(lgr_read.HSTAR_LEVELS, **{fac: lgr.V1[fac]})
+                    loo_id = lgr.canonical_string(loo_lv)
+                    aoi_base = lgr.make_levels(lgr.V1, G="t") if fac in lgr_read.H_NEEDS_T else lgr.V1
+                    aoi_lv = lgr.make_levels(aoi_base, **{fac: lgr_read.HSTAR_LEVELS[fac]})
+                    aoi_id = lgr.canonical_string(aoi_lv)
+                    jitter = 0.002 * ((s - 15.5) / 5.0)
+                    if fac == "E":
+                        # E helps both ways: loo_E = +0.10 + jitter, aoi_E = +0.08 + jitter -> no interaction.
+                        mses[loo_id] = mses[hstar_id] + 0.10 + jitter
+                        mses[aoi_id] = mses[v1_id] - (0.08 + jitter)
+                    elif fac == "R":
+                        # R helps inside H* (loo_R = +0.12) but hurts when added alone to v1 (aoi_R = -0.06) -> interaction!
+                        mses[loo_id] = mses[hstar_id] + 0.12 + jitter
+                        mses[aoi_id] = mses[v1_id] - (-0.06 + jitter)
+                    elif fac == "G":
+                        # Reverting G reverts N and B by C1; aoi_G is v1+G=t already set above.
+                        mses[loo_id] = mses[hstar_id] + 0.07 + jitter
+                    else:
+                        mses.setdefault(loo_id, mses[hstar_id] + 0.04 + jitter)
+                        base_ref = mses[v1_gt_id] if fac in lgr_read.H_NEEDS_T else mses[v1_id]
+                        mses.setdefault(aoi_id, base_ref - (0.03 + jitter))
+                for cell_id, mse_val in mses.items():
+                    outcomes.append(
+                        lgr_read.SeedOutcome(
+                            cell=cell_id,
+                            generator=gen,
+                            regime="moderate",
+                            seed=s,
+                            fold_sha256=fhash,
+                            status="ok",
+                            mse=mse_val,
+                        )
+                    )
+
+        rows = lgr_read.build_package_h_loo_aoi_table(
+            outcomes, generators=("screened", "twohop"), regimes=("moderate",)
+        )
+        by_key = {(r.generator, r.choice): r for r in rows}
+        self.assertEqual(len(rows), 16)
+
+        # E on screened: positive both ways, no interaction, exact mean and t-interval.
+        row_e = by_key[("screened", "E")]
+        self.assertEqual(row_e.loo.status, "ok")
+        self.assertEqual(row_e.aoi.status, "ok")
+        self.assertAlmostEqual(row_e.loo.mean, 0.10, places=10)
+        self.assertAlmostEqual(row_e.aoi.mean, 0.08, places=10)
+        self.assertGreater(row_e.loo.ci_low, 0.0)
+        self.assertGreater(row_e.aoi.ci_low, 0.0)
+        self.assertFalse(row_e.interaction)
+
+        # R on screened: opposite signs -> flagged interaction!
+        row_r = by_key[("screened", "R")]
+        self.assertAlmostEqual(row_r.loo.mean, 0.12, places=10)
+        self.assertAlmostEqual(row_r.aoi.mean, -0.06, places=10)
+        self.assertTrue(row_r.interaction)
+
+        # G on screened: reverting G also reverts N and B (recorded in level_not_run).
+        row_g = by_key[("screened", "G")]
+        self.assertEqual(row_g.loo_level_not_run, ("N", "B"))
+        self.assertAlmostEqual(row_g.aoi.mean, 0.05, places=10)
+
+        # N and B use v1+G=t as their add-one-in base.
+        self.assertEqual(by_key[("screened", "N")].aoi_base_cell, v1_gt_id)
+        self.assertEqual(by_key[("screened", "B")].aoi_base_cell, v1_gt_id)
+        self.assertEqual(by_key[("screened", "E")].aoi_base_cell, v1_id)
+
+        # EA on twohop collapses to base cell keys -> identity_zero with no fit needed.
+        row_ea_two = by_key[("twohop", "EA")]
+        self.assertEqual(row_ea_two.loo.status, "identity_zero")
+        self.assertEqual(row_ea_two.aoi.status, "identity_zero")
+        self.assertEqual(row_ea_two.loo.mean, 0.0)
+        self.assertEqual(row_ea_two.aoi.mean, 0.0)
+        self.assertFalse(row_ea_two.interaction)
+
+    def test_package_j_named_cells_order_and_comparisons(self) -> None:
+        import lg_registry as lgr
+
+        named = lgr_read.package_j_named_cells()
+        self.assertEqual(len(named), 124)
+        distinct = {lgr.canonical_string(lv) for lv in named.values()}
+        self.assertEqual(len(distinct), 89)
+
+        # Stage 1 (N, AB, SC) always precedes Stage 2 (EA) in Package J analysis order (J5).
+        specs_scr = lgr_read.package_j_comparison_specs("screened")
+        stages = [s.analysis_stage for s in specs_scr]
+        self.assertEqual(stages, sorted(stages))
+        self.assertIn(1, stages)
+        self.assertIn(2, stages)
+        stage2_groups = {s.group for s in specs_scr if s.analysis_stage == 2}
+        self.assertEqual(stage2_groups, {"edge_attr_stage2"})
+
+        # Screened-only G levels (q, k2, k3, rk2, rk3) are excluded from non-screened generators.
+        specs_two = lgr_read.package_j_comparison_specs("twohop")
+        two_ids = {s.comparison_id for s in specs_two}
+        self.assertNotIn("edge_set:A11:k2_vs_rk2", two_ids)
+        self.assertIn("edge_set:A11:k2_vs_rk2", {s.comparison_id for s in specs_scr})
+
+        # Evaluate hand-computed comparisons on twohop (including EA stage 2 -> identity_zero).
+        seeds = tuple(range(11, 21))
+        a11_t = lgr.canonical_string(lgr.make_levels(E="l6", R="lin", G="t"))
+        a11_c = lgr.canonical_string(lgr.make_levels(E="l6", R="lin", G="c"))
+        a11_t_ea = lgr.canonical_string(lgr.make_levels(E="l6", R="lin", G="t", EA="e1"))
+        v1_c = lgr.canonical_string(lgr.V1)
+        outcomes = []
+        for s in seeds:
+            fhash = f"fold_two_mod_{s}"
+            jitter = 0.005 * (s - 15.5)
+            outcomes.extend([
+                lgr_read.SeedOutcome(a11_t, "twohop", "moderate", s, fhash, "ok", mse=0.80 + jitter),
+                lgr_read.SeedOutcome(a11_c, "twohop", "moderate", s, fhash, "ok", mse=0.95 + jitter),
+                lgr_read.SeedOutcome(v1_c, "twohop", "moderate", s, fhash, "ok", mse=1.00 + jitter),
+                lgr_read.SeedOutcome(a11_t_ea, "twohop", "moderate", s, fhash, "ok", mse=0.80 + jitter),
+            ])
+
+        chosen_specs = [
+            s
+            for s in specs_two
+            if s.comparison_id in (
+                "edge_set:A11:t_vs_c",
+                "arch_effect:G=c:A11_vs_v1",
+                "edge_attr_stage2:A11.G=t.pr.a0.gat:e1_vs_e0",
+            )
+        ]
+        self.assertEqual(len(chosen_specs), 3)
+        results = lgr_read.evaluate_package_j_comparisons(
+            outcomes,
+            generator="twohop",
+            regime="moderate",
+            specs=chosen_specs,
+            metric="mse",
+        )
+        by_id = {r.comparison_id: r for r in results}
+        # MSE(A11.G=t) - MSE(A11.G=c) = 0.80 - 0.95 = -0.15 (negative = helpful for MSE).
+        self.assertEqual(by_id["edge_set:A11:t_vs_c"].helpful_sign, -1)
+        self.assertAlmostEqual(by_id["edge_set:A11:t_vs_c"].summary.mean, -0.15, places=10)
+        self.assertEqual(by_id["edge_set:A11:t_vs_c"].summary.status, "zero_se")
+        # Arch effect A11 vs v1 at G=c: 0.95 - 1.00 = -0.05.
+        self.assertAlmostEqual(by_id["arch_effect:G=c:A11_vs_v1"].summary.mean, -0.05, places=10)
+        # EA on twohop collapses -> identity_zero.
+        self.assertEqual(
+            by_id["edge_attr_stage2:A11.G=t.pr.a0.gat:e1_vs_e0"].summary.status,
+            "identity_zero",
+        )
+
+    def test_cross_size_pairing_and_fold_hash_guard(self) -> None:
+        # Cross-size pairing matches by heldout_sha256 on screened, labels known1hop differently.
+        rows_b109 = {
+            s: lgr_read.SeedOutcome(
+                "H*", "screened", "moderate", s, f"f109_{s}", "ok", mse=1.0, heldout_sha256=f"h_{s}"
+            )
+            for s in (11, 12, 13, 14)
+        }
+        rows_b218 = {
+            s: lgr_read.SeedOutcome(
+                "H*", "screened", "moderate", s, f"f218_{s}", "ok", mse=0.8, heldout_sha256=f"h_{s}"
+            )
+            for s in (11, 12, 13, 14)
+        }
+        summary, label, n_failed = lgr_read.pair_cross_size_outcomes(
+            rows_b218, rows_b109, generator="screened", metric="mse"
+        )
+        self.assertEqual(label, "matched_heldout_sha256")
+        self.assertEqual(n_failed, 0)
+        self.assertAlmostEqual(summary.mean, -0.2, places=12)
+
+        # Permuted/mismatched heldout_sha256 is rejected on screened.
+        rows_bad = dict(rows_b218)
+        rows_bad[12] = lgr_read.SeedOutcome(
+            "H*", "screened", "moderate", 12, "f218_12", "ok", mse=0.8, heldout_sha256="permuted"
+        )
+        with self.assertRaises(ValueError):
+            lgr_read.pair_cross_size_outcomes(rows_bad, rows_b109, generator="screened")
+
+        # known1hop uses within-seed differences and labels different_heldout_rows.
+        summary_k1h, label_k1h, _ = lgr_read.pair_cross_size_outcomes(
+            rows_bad, rows_b109, generator="known1hop", metric="mse"
+        )
+        self.assertEqual(label_k1h, "different_heldout_rows")
+        self.assertAlmostEqual(summary_k1h.mean, -0.2, places=12)
+
+
 if __name__ == "__main__":
     unittest.main()
