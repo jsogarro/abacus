@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
+import csv
 from dataclasses import asdict, dataclass, replace
 import fcntl
 import hashlib
@@ -56,6 +57,9 @@ __all__ = (
     "NOISE_PAIRED_TOL",
     "NO_HARM",
     "OUT_WEIGHT_DECAY",
+    "PARITY_ATOL",
+    "PARITY_EXPECTED_KEYS",
+    "PARITY_RTOL",
     "SEEDS_POSITIVE_MIN",
     "VERDICT_FAIL",
     "VERDICT_FAILED_FIT",
@@ -71,6 +75,9 @@ __all__ = (
     "CorruptCheckpointError",
     "GateVerdict",
     "MachineClass",
+    "ParityError",
+    "ParityKeyCheck",
+    "ParityReceipt",
     "RunSummary",
     "WorkUnit",
     "applicability_sha256",
@@ -98,11 +105,13 @@ __all__ = (
     "make_xfit_inner_fold",
     "required_keys",
     "required_keys_for_cell",
+    "run_parity",
     "run_work_units",
     "run_workers",
     "script_source_hashes",
     "state_sha256_with_buffers",
     "t1_fit_counts",
+    "verify_parity_receipt",
 )
 
 XFIT_FOLDS = 5
@@ -2807,17 +2816,288 @@ def main(argv: Sequence[str] | None = None) -> int:
     _check_not_verification_dir(args.out, args.seeds)
 
     if args.experiment == "parity":
-        raise NotImplementedError("parity runner is implemented in T10")
+        run_parity(args.out, machine_class=mc)
+        return 0
 
     if args.seeds == "confirm":
         if args.parity_receipt is None:
             raise ValueError("confirm run requires --parity-receipt")
-        raise ValueError("parity receipt verification requires T10")
+        verify_parity_receipt(args.parity_receipt, machine_class=mc)
+        seeds: tuple[int, ...] = lgs.CONFIRM_SEEDS
+    else:
+        seeds = lgs.DEV_SEEDS
 
-    seeds = lgs.DEV_SEEDS
     units = enumerate_t1_work_units(seeds, batch=args.batch)
     summary = run_workers(units, args.out, workers=args.workers, machine_class=mc)
     return 1 if summary.corrupt else 0
+
+
+# ---------------------------------------------------------------------------
+# T10: Parity gate and receipt verification
+# ---------------------------------------------------------------------------
+
+PARITY_RTOL = 1e-6
+PARITY_ATOL = 1e-7
+PARITY_EXPECTED_KEYS: tuple[tuple[str, int], ...] = tuple(
+    (kind, seed) for kind in paired.PAIRED_KINDS for seed in lgs.PARITY_SEEDS
+)
+
+
+class ParityError(RuntimeError):
+    """Hard stop raised when any parity key deviates beyond the frozen tolerance."""
+
+
+@dataclass(frozen=True)
+class ParityKeyCheck:
+    """Parity verification outcome for one ``(fold, seed)`` key."""
+
+    fold: str
+    seed: int
+    passed: bool
+    bit_exact: bool
+    max_abs_err: float
+    max_rel_err: float
+
+
+@dataclass(frozen=True)
+class ParityReceipt:
+    """Provenance receipt emitted by ``run_parity`` and checked before confirm runs."""
+
+    passed: bool
+    all_bit_exact: bool
+    rtol: float
+    atol: float
+    base_commit: str
+    image_id: str
+    machine_class: MachineClass
+    machine_class_id: str
+    script_hashes: Mapping[str, str]
+    registry_sha256: str
+    keys: tuple[ParityKeyCheck, ...]
+
+
+def _compare_array_parity(
+    label: str,
+    actual: np.ndarray,
+    expected: np.ndarray,
+    tols: tuple[float, float],
+) -> tuple[bool, float, float]:
+    rtol, atol = tols
+    a = np.asarray(actual, dtype=np.float64)
+    b = np.asarray(expected, dtype=np.float64)
+    if a.shape != b.shape:
+        raise ParityError(f"{label}: shape mismatch actual={a.shape} != expected={b.shape}")
+    if not (bool(np.isfinite(a).all()) and bool(np.isfinite(b).all())):
+        raise ParityError(f"{label}: non-finite values detected")
+    diff = np.abs(a - b)
+    bound = atol + rtol * np.abs(b)
+    if bool(np.any(diff > bound)):
+        worst = int(np.argmax(diff - bound))
+        raise ParityError(
+            f"{label}: exceeded tolerance at index {worst}: "
+            f"|{a.flat[worst]!r} - {b.flat[worst]!r}| = {diff.flat[worst]!r} > {bound.flat[worst]!r}"
+        )
+    bit_exact = bool(np.array_equal(a, b))
+    max_abs = float(diff.max()) if diff.size else 0.0
+    nonzero = np.abs(b) > 0.0
+    max_rel = float((diff[nonzero] / np.abs(b[nonzero])).max()) if bool(nonzero.any()) else 0.0
+    return bit_exact, max_abs, max_rel
+
+
+def _verify_one_parity_key(
+    row: Mapping[str, str],
+    npz_arrays: Mapping[str, np.ndarray],
+    cfg_dims: tuple[syn.FitConfig, int, int],
+) -> ParityKeyCheck:
+    cfg, n_train, n_test = cfg_dims
+    kind = row["fold"]
+    seed = int(row["seed"])
+    raw_fold = syn.make_fold(seed, kind, n_train=n_train, n_test=n_test)
+    actual_fold_sha = syn.fold_fingerprint(raw_fold)["combined"]
+    if actual_fold_sha != row["fold_combined_sha256"]:
+        raise ParityError(
+            f"{kind}_seed{seed}: fold_combined_sha256 mismatch "
+            f"{actual_fold_sha} != {row['fold_combined_sha256']}"
+        )
+
+    gfold = lgs.from_d066(raw_fold)
+    a00 = lgm.cell_spec("A00")
+    full_res = fit_cell(gfold, seed, a00, cfg=cfg, decoder_zero=False, rng="reference")
+    head_res = fit_cell(gfold, seed, a00, cfg=cfg, decoder_zero=True, rng="reference")
+    if full_res.status != _STATUS_OK or head_res.status != _STATUS_OK:
+        raise ParityError(f"{kind}_seed{seed}: parity fit failed ({full_res.status}, {head_res.status})")
+    if full_res.init_sha != row["init_state_sha256"] or head_res.init_sha != row["init_state_sha256"]:
+        raise ParityError(f"{kind}_seed{seed}: init_state_sha256 mismatch")
+
+    prefix = f"{kind}_seed{seed}"
+    tols = (PARITY_RTOL, PARITY_ATOL)
+    comparisons = (
+        ("mse_ols_start", np.asarray([full_res.mse_ols_start]), np.asarray([float(row["mse_ols_start"])])),
+        ("mse_head_only", np.asarray([head_res.mse_raw]), np.asarray([float(row["mse_head_only"])])),
+        ("mse_full", np.asarray([full_res.mse_raw]), np.asarray([float(row["mse_full"])])),
+        ("mse_oracle", np.asarray([full_res.mse_oracle]), np.asarray([float(row["mse_oracle"])])),
+        ("y_test", full_res.y_test, npz_arrays[f"{prefix}_y_test"]),
+        ("pred_ols_start", full_res.pred_ols_start, npz_arrays[f"{prefix}_pred_ols_start"]),
+        ("pred_head_only", cast(np.ndarray, head_res.pred_raw), npz_arrays[f"{prefix}_pred_head_only"]),
+        ("pred_full", cast(np.ndarray, full_res.pred_raw), npz_arrays[f"{prefix}_pred_full"]),
+        ("pred_oracle", full_res.pred_oracle, npz_arrays[f"{prefix}_pred_oracle"]),
+    )
+    all_exact = True
+    max_abs = 0.0
+    max_rel = 0.0
+    for name, act, exp in comparisons:
+        exact, a_err, r_err = _compare_array_parity(f"{prefix}.{name}", act, exp, tols)
+        all_exact = all_exact and exact
+        max_abs = max(max_abs, a_err)
+        max_rel = max(max_rel, r_err)
+    return ParityKeyCheck(kind, seed, True, all_exact, max_abs, max_rel)
+
+
+class RunParityKwargs(TypedDict, total=False):
+    paired_csv: Path
+    paired_npz: Path
+    expected_keys: Sequence[tuple[str, int]]
+    cfg: syn.FitConfig
+    n_train: int
+    n_test: int
+    machine_class: MachineClass | None
+    base_commit: str
+
+
+_RUN_PARITY_KWARGS = frozenset({
+    "paired_csv",
+    "paired_npz",
+    "expected_keys",
+    "cfg",
+    "n_train",
+    "n_test",
+    "machine_class",
+    "base_commit",
+})
+
+
+def _write_receipt_atomic(out_dir: Path, receipt: ParityReceipt) -> None:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target = out_dir / "receipt.json"
+    tmp_path = out_dir / f".tmp-receipt-{os.getpid()}-{uuid.uuid4().hex[:8]}.json"
+    payload = {
+        "passed": receipt.passed,
+        "all_bit_exact": receipt.all_bit_exact,
+        "rtol": receipt.rtol,
+        "atol": receipt.atol,
+        "base_commit": receipt.base_commit,
+        "image_id": receipt.image_id,
+        "machine_class": asdict(receipt.machine_class),
+        "machine_class_id": receipt.machine_class_id,
+        "script_hashes": dict(receipt.script_hashes),
+        "registry_sha256": receipt.registry_sha256,
+        "keys": [asdict(k) for k in receipt.keys],
+    }
+    tmp_path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    tmp_path.replace(target)
+
+
+def run_parity(out_dir: Path, **kwargs: Unpack[RunParityKwargs]) -> ParityReceipt:
+    """Refit every parity key through ``build_cell(A00)`` + ``fit_cell(..., rng='reference')``."""
+    unknown = set(kwargs) - _RUN_PARITY_KWARGS
+    if unknown:
+        raise TypeError(f"run_parity() got unexpected keyword argument(s): {sorted(unknown)}")
+    paired_csv = Path(kwargs.get("paired_csv", paired.DEFAULT_PAIRED_CSV))
+    paired_npz = Path(kwargs.get("paired_npz", paired.DEFAULT_PAIRED_PREDICTIONS))
+    expected_keys = tuple(kwargs.get("expected_keys", PARITY_EXPECTED_KEYS))
+    cfg = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG)
+    n_train = kwargs.get("n_train", syn.B)
+    n_test = kwargs.get("n_test", syn.N_TEST)
+    mc = kwargs.get("machine_class") or detect_machine_class()
+    base_commit = kwargs.get("base_commit", "d981c410")
+
+    with paired_csv.open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    actual_keys = tuple((r["fold"], int(r["seed"])) for r in rows)
+    if actual_keys != expected_keys:
+        raise ParityError(f"parity key order mismatch: actual={actual_keys} != expected={expected_keys}")
+
+    with np.load(paired_npz, allow_pickle=False) as npz:
+        npz_arrays = {k: npz[k].copy() for k in npz.files}
+
+    checks = tuple(
+        _verify_one_parity_key(row, npz_arrays, (cfg, n_train, n_test)) for row in rows
+    )
+    receipt = ParityReceipt(
+        passed=True,
+        all_bit_exact=all(c.bit_exact for c in checks),
+        rtol=PARITY_RTOL,
+        atol=PARITY_ATOL,
+        base_commit=base_commit,
+        image_id=mc.image_id,
+        machine_class=mc,
+        machine_class_id=machine_class_id(mc),
+        script_hashes=script_source_hashes(),
+        registry_sha256=lgm.registry_sha256(),
+        keys=checks,
+    )
+    _write_receipt_atomic(Path(out_dir), receipt)
+    return receipt
+
+
+def verify_parity_receipt(
+    receipt_path: Path,
+    *,
+    machine_class: MachineClass | None = None,
+) -> ParityReceipt:
+    """Validate that ``receipt_path`` is a passing parity receipt for the current machine class."""
+    path = Path(receipt_path)
+    if not path.is_file():
+        raise ValueError(f"parity receipt not found: {path}")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if data.get("passed") is not True:
+        raise ValueError(f"parity receipt is not passing: {path}")
+    if data.get("rtol") != PARITY_RTOL or data.get("atol") != PARITY_ATOL:
+        raise ValueError("parity receipt tolerance does not match frozen PARITY_RTOL/PARITY_ATOL")
+
+    mc = machine_class or detect_machine_class()
+    expected_mc_id = machine_class_id(mc)
+    if data.get("machine_class_id") != expected_mc_id:
+        raise ValueError(
+            f"parity receipt machine_class_id {data.get('machine_class_id')!r} "
+            f"does not match current machine class {expected_mc_id!r}"
+        )
+    if data.get("script_hashes") != script_source_hashes():
+        raise ValueError("parity receipt script_hashes do not match live diagnostic scripts")
+
+    mc_dict = data["machine_class"]
+    rec_mc = MachineClass(
+        cpu_arch=str(mc_dict["cpu_arch"]),
+        cpu_model=str(mc_dict["cpu_model"]),
+        isa_flags=tuple(str(f) for f in mc_dict["isa_flags"]),
+        image_id=str(mc_dict["image_id"]),
+        torch_version=str(mc_dict["torch_version"]),
+        thread_count=int(mc_dict["thread_count"]),
+    )
+    keys = tuple(
+        ParityKeyCheck(
+            fold=str(k["fold"]),
+            seed=int(k["seed"]),
+            passed=bool(k["passed"]),
+            bit_exact=bool(k["bit_exact"]),
+            max_abs_err=float(k["max_abs_err"]),
+            max_rel_err=float(k["max_rel_err"]),
+        )
+        for k in data["keys"]
+    )
+    return ParityReceipt(
+        passed=True,
+        all_bit_exact=bool(data["all_bit_exact"]),
+        rtol=float(data["rtol"]),
+        atol=float(data["atol"]),
+        base_commit=str(data["base_commit"]),
+        image_id=str(data["image_id"]),
+        machine_class=rec_mc,
+        machine_class_id=str(data["machine_class_id"]),
+        script_hashes=dict(data["script_hashes"]),
+        registry_sha256=str(data["registry_sha256"]),
+        keys=keys,
+    )
 
 
 if __name__ == "__main__":

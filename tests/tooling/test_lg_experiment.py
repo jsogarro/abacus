@@ -1,8 +1,10 @@
 """Unit tests for Wave 2 light-graph experiment runner: T7 fit_cell."""
 from __future__ import annotations
 
+import csv
 from dataclasses import FrozenInstanceError, is_dataclass, replace
 import json
+import math
 import os
 from pathlib import Path
 import signal
@@ -1600,6 +1602,306 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
             self.assertEqual(chk_bad.terminal_failed, 1)
             self.assertEqual(len(chk_bad.corrupt_keys), 1)
             self.assertEqual(chk_bad.corrupt_keys[0][0], d_ok)
+
+
+def _write_tiny_parity_fixture(
+    fixture_dir: Path,
+    keys: tuple[tuple[str, int], ...] = (("noise", 5), ("strong", 5)),
+) -> tuple[Path, Path]:
+    """Record a tiny paired fixture directly via d066_synthetic._fit_arm for T10 tests."""
+    fixture_dir.mkdir(parents=True, exist_ok=True)
+    csv_path = fixture_dir / "paired.csv"
+    npz_path = fixture_dir / "paired-predictions.npz"
+    rows: list[dict[str, object]] = []
+    arrays: dict[str, np.ndarray] = {}
+    for kind, seed in keys:
+        fold = syn.make_fold(seed, kind, n_train=_B_TINY, n_test=_N_TEST_TINY)
+        head_out = syn._fit_arm(fold, seed, _TINY_CFG, decoder_zero=True)
+        full_out = syn._fit_arm(fold, seed, _TINY_CFG, decoder_zero=False)
+        rows.append({
+            "fold": kind,
+            "seed": seed,
+            "mse_ols_start": full_out.result.mse_nested,
+            "mse_head_only": head_out.result.mse_model,
+            "mse_full": full_out.result.mse_model,
+            "mse_oracle": full_out.result.mse_oracle,
+            "init_state_sha256": full_out.init_state_sha256,
+            "fold_combined_sha256": full_out.fold_combined_sha256,
+        })
+        prefix = f"{kind}_seed{seed}"
+        arrays[f"{prefix}_y_test"] = fold.y_test.astype(np.float64, copy=True)
+        arrays[f"{prefix}_pred_ols_start"] = full_out.pred_ols_start.astype(np.float64, copy=True)
+        arrays[f"{prefix}_pred_head_only"] = head_out.pred_arm.astype(np.float64, copy=True)
+        arrays[f"{prefix}_pred_full"] = full_out.pred_arm.astype(np.float64, copy=True)
+        arrays[f"{prefix}_pred_oracle"] = full_out.pred_oracle.astype(np.float64, copy=True)
+
+    with csv_path.open("w", newline="", encoding="utf-8") as fh:
+        writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(rows)
+    np.savez(npz_path, **arrays)  # type: ignore[arg-type]
+    return csv_path, npz_path
+
+
+def _boundary_and_beyond(val: float, rtol: float, atol: float) -> tuple[float, float]:
+    """Return ``(at_boundary, one_ulp_beyond)`` for ``|x - val| <= atol + rtol * |val|``."""
+    tol = atol + rtol * abs(val)
+    cur = val + tol
+    while abs(cur - val) > tol:
+        cur = math.nextafter(cur, -math.inf)
+    while abs(math.nextafter(cur, math.inf) - val) <= tol:
+        cur = math.nextafter(cur, math.inf)
+    return cur, math.nextafter(cur, math.inf)
+
+
+class ParityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_parity_passes_on_unmodified_tiny_fixture_and_writes_receipt(self) -> None:
+        keys = (("noise", 5), ("strong", 5))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, npz_path = _write_tiny_parity_fixture(root / "fix", keys)
+            out_dir = root / "parity"
+            receipt = lge.run_parity(
+                out_dir,
+                paired_csv=csv_path,
+                paired_npz=npz_path,
+                expected_keys=keys,
+                cfg=_TINY_CFG,
+                n_train=_B_TINY,
+                n_test=_N_TEST_TINY,
+            )
+            self.assertTrue(receipt.passed)
+            self.assertTrue(receipt.all_bit_exact)
+            self.assertEqual(receipt.rtol, lge.PARITY_RTOL)
+            self.assertEqual(receipt.atol, lge.PARITY_ATOL)
+            self.assertEqual(lge.PARITY_RTOL, 1e-6)
+            self.assertEqual(lge.PARITY_ATOL, 1e-7)
+            receipt_file = out_dir / "receipt.json"
+            self.assertTrue(receipt_file.is_file())
+            verified = lge.verify_parity_receipt(receipt_file)
+            self.assertEqual(verified.machine_class_id, receipt.machine_class_id)
+
+    def test_parity_fails_on_construction_order_reseed_and_dropped_head_mutations(self) -> None:
+        keys = (("strong", 5),)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, npz_path = _write_tiny_parity_fixture(root / "fix", keys)
+
+            # Mutation 1: swap construction order in build_cell (decoder before rgat).
+            def _swapped_build(
+                spec: lgm.CellSpec, fold: lgs.GraphFold, seed: int, cfg: syn.FitConfig
+            ) -> tuple[torch.nn.Module, torch.nn.Module, object]:
+                from abacus_core.model.decoder import STGNN
+                from abacus_core.model.loss import fit_target_scale
+                from abacus_core.model.rgat import RGATStack
+                from abacus_core.model.tcn import CausalTCN
+
+                torch.manual_seed(seed)
+                head = syn.build_head(fold)  # type: ignore[arg-type]
+                y = torch.tensor(fold.y_train, dtype=torch.float32)[:, None]
+                scale = fit_target_scale(y[:, 0], list(range(len(y))))
+                enc = CausalTCN(syn.FEATURES, syn.HORIZON, cfg.hidden)
+                dec = MLPDecoder(cfg.hidden, dropout=cfg.dropout)
+                rgat = RGATStack(cfg.hidden, dropout=cfg.dropout)
+                return STGNN(enc, rgat, dec, [syn.CPI], scale), head, scale
+
+            with (
+                mock.patch.object(lgm, "build_cell", side_effect=_swapped_build),
+                self.assertRaises(lge.ParityError),
+            ):
+                lge.run_parity(
+                    root / "m1",
+                    paired_csv=csv_path,
+                    paired_npz=npz_path,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                )
+
+            # Mutation 2: reseed per epoch even in reference mode.
+            orig_fit = lge.fit_cell
+
+            def _reseeded_ref(*args: object, **kwargs: object) -> lge.CellResult:
+                kwargs["rng"] = "paired"
+                return orig_fit(*args, **kwargs)  # type: ignore[arg-type]
+
+            with (
+                mock.patch.object(lge, "fit_cell", side_effect=_reseeded_ref),
+                self.assertRaises(lge.ParityError),
+            ):
+                lge.run_parity(
+                    root / "m2",
+                    paired_csv=csv_path,
+                    paired_npz=npz_path,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                )
+
+            # Mutation 3: drop the head from the optimizer.
+            def _no_head_opt(
+                _spec: lgm.CellSpec,
+                model: torch.nn.Module,
+                _head: torch.nn.Module,
+                cfg: syn.FitConfig,
+            ) -> torch.optim.AdamW:
+                from abacus_core.model import training
+
+                return training.make_optimizer(
+                    model, linear_heads=(), lr=cfg.lr, weight_decay=cfg.weight_decay
+                )
+
+            with (
+                mock.patch.object(lge, "make_cell_optimizer", side_effect=_no_head_opt),
+                self.assertRaises(lge.ParityError),
+            ):
+                lge.run_parity(
+                    root / "m3",
+                    paired_csv=csv_path,
+                    paired_npz=npz_path,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                )
+
+    def test_parity_fails_on_permuted_same_mse_array_and_wrong_key_order(self) -> None:
+        keys = (("noise", 5), ("strong", 5))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, npz_path = _write_tiny_parity_fixture(root / "fix", keys)
+
+            # Reflect one prediction across y_test[0] so MSE is unchanged while ordered array differs.
+            with np.load(npz_path, allow_pickle=False) as npz:
+                arrs = {k: npz[k].copy() for k in npz.files}
+            y0 = float(arrs["strong_seed5_y_test"][0])
+            p0 = float(arrs["strong_seed5_pred_full"][0])
+            arrs["strong_seed5_pred_full"][0] = 2.0 * y0 - p0
+            perm_npz = root / "perm.npz"
+            np.savez(perm_npz, **arrs)  # type: ignore[arg-type]
+            with self.assertRaises(lge.ParityError):
+                lge.run_parity(
+                    root / "p_arr",
+                    paired_csv=csv_path,
+                    paired_npz=perm_npz,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                )
+
+            # Wrong key order in paired.csv (reversed rows).
+            lines = csv_path.read_text(encoding="utf-8").splitlines()
+            bad_csv = root / "reordered.csv"
+            bad_csv.write_text("\n".join([lines[0], lines[2], lines[1]]) + "\n", encoding="utf-8")
+            with self.assertRaises(lge.ParityError):
+                lge.run_parity(
+                    root / "p_ord",
+                    paired_csv=bad_csv,
+                    paired_npz=npz_path,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                )
+
+    def test_parity_tolerance_boundary_passes_at_bound_and_fails_one_ulp_beyond(self) -> None:
+        keys = (("strong", 5),)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, npz_path = _write_tiny_parity_fixture(root / "fix", keys)
+            with np.load(npz_path, allow_pickle=False) as npz:
+                base_arrs = {k: npz[k].copy() for k in npz.files}
+
+            # Exact boundary on prediction element [0]: note parity checks |actual - expected| <= atol + rtol*|expected|.
+            actual_val = float(base_arrs["strong_seed5_pred_full"][0])
+            at_bound, beyond = _boundary_and_beyond(actual_val, lge.PARITY_RTOL, lge.PARITY_ATOL)
+            # Check in the exact direction parity evaluates (|actual - expected| <= atol + rtol * |expected|).
+            while abs(actual_val - at_bound) > lge.PARITY_ATOL + lge.PARITY_RTOL * abs(at_bound):
+                at_bound = math.nextafter(at_bound, actual_val)
+            while abs(actual_val - beyond) <= lge.PARITY_ATOL + lge.PARITY_RTOL * abs(beyond):
+                beyond = math.nextafter(beyond, math.inf if beyond >= actual_val else -math.inf)
+
+            arrs_ok = {k: v.copy() for k, v in base_arrs.items()}
+            arrs_ok["strong_seed5_pred_full"][0] = at_bound
+            ok_npz = root / "ok_bound.npz"
+            np.savez(ok_npz, **arrs_ok)  # type: ignore[arg-type]
+            receipt_ok = lge.run_parity(
+                root / "out_ok",
+                paired_csv=csv_path,
+                paired_npz=ok_npz,
+                expected_keys=keys,
+                cfg=_TINY_CFG,
+                n_train=_B_TINY,
+                n_test=_N_TEST_TINY,
+            )
+            self.assertTrue(receipt_ok.passed)
+            self.assertFalse(receipt_ok.all_bit_exact)
+
+            arrs_bad = {k: v.copy() for k, v in base_arrs.items()}
+            arrs_bad["strong_seed5_pred_full"][0] = beyond
+            bad_npz = root / "bad_bound.npz"
+            np.savez(bad_npz, **arrs_bad)  # type: ignore[arg-type]
+            with self.assertRaises(lge.ParityError):
+                lge.run_parity(
+                    root / "out_bad",
+                    paired_csv=csv_path,
+                    paired_npz=bad_npz,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                )
+
+    def test_confirm_cli_guards_receipt_machine_class_and_verification_dir(self) -> None:
+        keys = (("noise", 5),)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, npz_path = _write_tiny_parity_fixture(root / "fix", keys)
+            parity_dir = root / "parity"
+            lge.run_parity(
+                parity_dir,
+                paired_csv=csv_path,
+                paired_npz=npz_path,
+                expected_keys=keys,
+                cfg=_TINY_CFG,
+                n_train=_B_TINY,
+                n_test=_N_TEST_TINY,
+            )
+            receipt_path = parity_dir / "receipt.json"
+
+            # Confirm without receipt raises.
+            with self.assertRaises(ValueError):
+                lge.main(["--experiment", "matrix", "--seeds", "confirm", "--out", str(root / "m")])
+
+            # Receipt from another machine class fails verification.
+            other_mc = replace(lge.detect_machine_class(), cpu_model="different-box")
+            with self.assertRaises(ValueError):
+                lge.verify_parity_receipt(receipt_path, machine_class=other_mc)
+
+            # Receipt with passed=False fails verification.
+            bad_receipt = root / "bad_receipt.json"
+            payload = json.loads(receipt_path.read_text(encoding="utf-8"))
+            payload["passed"] = False
+            bad_receipt.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                lge.verify_parity_receipt(bad_receipt)
+
+            # Refuses writing dev output under verification/.
+            with self.assertRaises(ValueError):
+                lge.main([
+                    "--experiment",
+                    "matrix",
+                    "--seeds",
+                    "dev",
+                    "--out",
+                    str(PROJECT / "verification" / "light-graph-dev"),
+                ])
 
 
 if __name__ == "__main__":
