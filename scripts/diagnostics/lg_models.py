@@ -47,13 +47,17 @@ import d066_synthetic as syn  # noqa: E402
 import lg_synthetic as lgs  # noqa: E402
 
 __all__ = (
+    "EDGE_Q_FLOOR",
     "HAR_WINDOWS",
     "OUT_WEIGHT_DECAY",
     "READOUT_I3_STD",
     "REGISTRY",
     "REVIN_EPS",
+    "VALID_HEAD_MODES",
+    "VALID_NORMALISATIONS",
     "VALID_PC2_VARIANTS",
     "VALID_REGISTRIES",
+    "VALID_SCORINGS",
     "VALID_STATUSES",
     "CausalLinearLagEncoder",
     "CellSpec",
@@ -75,6 +79,7 @@ __all__ = (
     "apply_readout_init",
     "build_cell",
     "build_edge_attr",
+    "build_edge_weights",
     "cell_param_groups",
     "cell_spec",
     "extract_value_lags",
@@ -83,9 +88,13 @@ __all__ = (
     "registry_sha256",
 )
 
+EDGE_Q_FLOOR: float = 1e-12
 HAR_WINDOWS: tuple[int, ...] = (1, 3, 6, 12)
 REVIN_EPS: float = 1e-8
 READOUT_I3_STD: float = 1e-3
+VALID_NORMALISATIONS = frozenset({"pr", "x"})
+VALID_SCORINGS = frozenset({"gat", "mean", "gv2", "sig"})
+VALID_HEAD_MODES = frozenset({"h1", "h2c", "h2a", "h2g"})
 
 
 class CausalLinearLagEncoder(nn.Module):
@@ -279,7 +288,7 @@ def apply_readout_init(decoder: nn.Module, init_mode: str) -> None:
     if init_mode != "i3":
         raise ValueError(f"unknown readout init_mode {init_mode!r}")
     if isinstance(decoder, GatedLinearReadout):
-        raise ValueError("I=i3 is not defined for GatedLinearReadout (collapse rule C5)")
+        raise TypeError("I=i3 is not defined for GatedLinearReadout (collapse rule C5)")
     targets: list[nn.Linear] = []
     if isinstance(decoder, ResidualMLPReadout):
         targets.append(decoder.linear.out)
@@ -288,7 +297,7 @@ def apply_readout_init(decoder: nn.Module, init_mode: str) -> None:
     elif isinstance(decoder, (MLPDecoder, FlexMLPDecoder, LinearReadout, HopwiseMLPDecoder)):
         targets.append(decoder.out)
     else:
-        raise ValueError(f"unsupported decoder type for apply_readout_init: {type(decoder).__name__}")
+        raise TypeError(f"unsupported decoder type for apply_readout_init: {type(decoder).__name__}")
     with torch.no_grad():
         for layer in targets:
             nn.init.normal_(layer.weight, mean=0.0, std=READOUT_I3_STD)
@@ -296,17 +305,83 @@ def apply_readout_init(decoder: nn.Module, init_mode: str) -> None:
 
 
 def build_edge_attr(edge_q: Tensor, edge_sign: Tensor) -> Tensor:
-    """Two-component edge attributes ``[-log10 q, sign(t)]`` for ``S-ea``."""
+    """Two-component edge attributes ``[-log10 max(q, 1e-12), sign(t)]`` for ``EA=e1``."""
     if edge_q.dim() != 1 or edge_q.shape != edge_sign.shape:
         raise ValueError(
             f"edge_q {tuple(edge_q.shape)} and edge_sign {tuple(edge_sign.shape)} must be 1-D with matching shape"
         )
-    neg_log_q = -torch.log10(edge_q.to(torch.float64).clamp_min(1e-300))
+    neg_log_q = -torch.log10(edge_q.to(torch.float64).clamp_min(EDGE_Q_FLOOR))
     return torch.stack([neg_log_q, edge_sign.to(torch.float64)], dim=-1).to(torch.float32)
 
 
+def build_edge_weights(edge_q: Tensor, edge_index: Tensor, nodes: int) -> tuple[Tensor, bool]:
+    """Per-target normalised message weights ``w / max(w)`` with ``w = -log10 max(q, 1e-12)``."""
+    if edge_q.dim() != 1 or edge_index.dim() != 2 or edge_index.shape[0] != 2:
+        raise ValueError("edge_q must be 1-D and edge_index must be [2, E]")
+    if int(edge_q.shape[0]) != int(edge_index.shape[1]):
+        raise ValueError("edge_q length must match edge_index edge count")
+    if edge_q.numel() == 0:
+        return torch.empty(0, dtype=torch.float32, device=edge_q.device), False
+    w = -torch.log10(edge_q.to(torch.float64).clamp_min(EDGE_Q_FLOOR))
+    target = edge_index[1].to(torch.int64)
+    max_w = torch.zeros(nodes, dtype=torch.float64, device=w.device)
+    max_w = max_w.scatter_reduce(0, target, w, reduce="amax", include_self=True)
+    denom = max_w[target]
+    pos = denom > 0.0
+    safe_denom = torch.where(pos, denom, torch.ones_like(denom))
+    norm_w = torch.where(pos, w / safe_denom, torch.zeros_like(w))
+    ew_all_zero = bool((denom == 0.0).any())
+    return norm_w.to(torch.float32), ew_all_zero
+
+
+def _cyclic_shift_attention(attn: Tensor, group: Tensor) -> Tensor:
+    """Cyclically shift real-edge attention weights by +1 within each group of size >= 2."""
+    n_edges = int(group.shape[0])
+    if n_edges < 2:
+        return attn
+    by_group: dict[int, list[int]] = {}
+    for pos, gid in enumerate(group.tolist()):
+        by_group.setdefault(int(gid), []).append(pos)
+    perm = list(range(n_edges))
+    for positions in by_group.values():
+        if len(positions) >= 2:
+            shifted = positions[-1:] + positions[:-1]
+            for dst_pos, src_pos in zip(positions, shifted, strict=True):
+                perm[dst_pos] = src_pos
+    return attn[:, perm]
+
+
+def _resolve_stack_head_plan(heads: int, head_mode: str | None) -> tuple[tuple[int, str], ...]:
+    if head_mode is None:
+        return ((heads, "concat"), (heads, "concat"))
+    if head_mode == "h1":
+        return ((1, "concat"), (1, "concat"))
+    if head_mode == "h2c":
+        return ((2, "concat"), (2, "concat"))
+    if head_mode == "h2a":
+        return ((2, "avg"), (2, "avg"))
+    if head_mode == "h2g":
+        return ((2, "concat"), (2, "avg"))
+    raise ValueError(f"unknown head_mode {head_mode!r}")
+
+
+class _CausalInterHopConv(nn.Module):
+    """Causal Conv1d(d, d, 3) applied over time on ``h1`` between graph hops (TC=t1)."""
+
+    def __init__(self, hidden: int, kernel_size: int = KERNEL_SIZE) -> None:
+        super().__init__()
+        self.left_pad = kernel_size - 1
+        self.conv = nn.Conv1d(hidden, hidden, kernel_size=kernel_size)
+
+    def forward(self, h: Tensor) -> Tensor:
+        batch, time, nodes, width = h.shape
+        series = h.permute(0, 2, 3, 1).reshape(batch * nodes, width, time)
+        out: Tensor = self.conv(functional.pad(series, (self.left_pad, 0)))
+        return out.reshape(batch, nodes, width, time).permute(0, 3, 1, 2)
+
+
 class CrossRelationAttention(RelationalGraphAttention):
-    """R-GAT layer normalised across relations per target, with abstain, multi-head, basis, and edge_attr."""
+    """Generalised R-GAT layer covering T1 and A3 graph flags; bit-identical to v1 at defaults."""
 
     def __init__(
         self,
@@ -320,21 +395,81 @@ class CrossRelationAttention(RelationalGraphAttention):
         heads: int = 1,
         num_bases: int | None = None,
         edge_dim: int = 0,
+        normalisation: str = "x",
+        scoring: str = "gat",
+        head_mode: str = "concat",
+        use_edge_weights: bool = False,
     ) -> None:
-        if heads < 1 or out_features % heads != 0:
-            raise ValueError(f"out_features ({out_features}) must be divisible by heads ({heads}) >= 1")
+        self._validate_init(
+            out_features=out_features,
+            abstain=abstain,
+            heads=heads,
+            num_bases=num_bases,
+            edge_dim=edge_dim,
+            normalisation=normalisation,
+            scoring=scoring,
+            head_mode=head_mode,
+        )
+        self.out_features = out_features
+        self.heads = heads
+        self.head_mode = head_mode
+        self.head_dim = out_features if head_mode == "avg" else out_features // heads
+        self.proj_width = self.heads * self.head_dim
+        self.num_bases = num_bases
+        self.edge_dim = edge_dim
+        self.abstain = abstain
+        self.normalisation = normalisation
+        self.scoring = scoring
+        self.use_edge_weights = use_edge_weights
+
+        self._init_weights(in_features, out_features, num_relations, dropout, negative_slope)
+        self.abstain_logit: nn.Parameter | None = (
+            nn.Parameter(torch.zeros(())) if abstain else None
+        )
+        self.edge_proj: nn.Linear | None = (
+            nn.Linear(edge_dim, 1, bias=False) if edge_dim > 0 else None
+        )
+        if self.edge_proj is not None:
+            nn.init.zeros_(self.edge_proj.weight)
+
+    @staticmethod
+    def _validate_init(
+        *,
+        out_features: int,
+        abstain: bool,
+        heads: int,
+        num_bases: int | None,
+        edge_dim: int,
+        normalisation: str,
+        scoring: str,
+        head_mode: str,
+    ) -> None:
+        if head_mode not in ("concat", "avg"):
+            raise ValueError(f"head_mode must be 'concat' or 'avg', got {head_mode!r}")
+        if heads < 1 or (head_mode == "concat" and out_features % heads != 0):
+            raise ValueError(f"invalid heads={heads} for out_features={out_features} and head_mode={head_mode!r}")
         if num_bases is not None and num_bases < 1:
             raise ValueError(f"num_bases must be >= 1, got {num_bases}")
         if edge_dim < 0:
             raise ValueError(f"edge_dim must be >= 0, got {edge_dim}")
+        if normalisation not in VALID_NORMALISATIONS:
+            raise ValueError(f"unknown normalisation {normalisation!r}")
+        if scoring not in VALID_SCORINGS:
+            raise ValueError(f"unknown scoring {scoring!r}")
+        if scoring == "mean" and (abstain or edge_dim > 0):
+            raise ValueError("SC=mean has no attention logits; abstain and edge_dim are not supported (C4)")
+        if scoring == "sig" and abstain:
+            raise ValueError("SC=sig uses unnormalised sigmoid gates; abstain is not supported (C3)")
 
-        self.heads = heads
-        self.head_dim = out_features // heads
-        self.num_bases = num_bases
-        self.edge_dim = edge_dim
-        self.abstain = abstain
-
-        if num_bases is None:
+    def _init_weights(
+        self,
+        in_features: int,
+        out_features: int,
+        num_relations: int,
+        dropout: float,
+        negative_slope: float,
+    ) -> None:
+        if self.num_bases is None and self.head_mode == "concat":
             super().__init__(
                 in_features,
                 out_features,
@@ -345,37 +480,58 @@ class CrossRelationAttention(RelationalGraphAttention):
             self.bases: nn.Parameter | None = None
             self.basis_coeff: nn.Parameter | None = None
             self.root_bias: nn.Parameter | None = None
+            if self.scoring == "mean":
+                self.register_parameter("attn_src", None)
+                self.register_parameter("attn_dst", None)
+            elif self.scoring == "gv2":
+                self.register_parameter("attn_dst", None)
+            return
+
+        # Skip RelationalGraphAttention.__init__ so dead weight/root parameters are not registered.
+        nn.Module.__init__(self)
+        self.num_relations = num_relations
+        self.negative_slope = negative_slope
+        self.dropout = nn.Dropout(dropout)
+        if self.num_bases is None:
+            self.weight = nn.Parameter(torch.empty(num_relations, in_features, self.proj_width))
+            self.root = nn.Linear(in_features, out_features)
+            for rel_w in self.weight:
+                nn.init.xavier_uniform_(rel_w)
+            self.bases = None
+            self.basis_coeff = None
+            self.root_bias = None
         else:
-            # Skip RelationalGraphAttention.__init__ so dead weight/root parameters are not registered.
-            nn.Module.__init__(self)
-            self.num_relations = num_relations
-            self.negative_slope = negative_slope
-            self.dropout = nn.Dropout(dropout)
-            self.bases = nn.Parameter(torch.empty(num_bases, in_features, out_features))
-            # One coefficient vector per edge relation plus one for the root transform.
-            self.basis_coeff = nn.Parameter(torch.empty(num_relations + 1, num_bases))
+            n_rel_mats = num_relations * (self.heads if self.head_mode == "avg" else 1)
+            self.bases = nn.Parameter(torch.empty(self.num_bases, in_features, out_features))
+            # One coefficient vector per relation (or relation-head under avg) plus one for the root.
+            self.basis_coeff = nn.Parameter(torch.empty(n_rel_mats + 1, self.num_bases))
             self.root_bias = nn.Parameter(torch.zeros(out_features))
-            self.attn_src = nn.Parameter(torch.empty(num_relations, out_features))
-            self.attn_dst = nn.Parameter(torch.empty(num_relations, out_features))
             for basis in self.bases:
                 nn.init.xavier_uniform_(basis)
             nn.init.xavier_uniform_(self.basis_coeff)
+        if self.scoring in ("gat", "sig"):
+            self.attn_src = nn.Parameter(torch.empty(num_relations, self.proj_width))
+            self.attn_dst = nn.Parameter(torch.empty(num_relations, self.proj_width))
             nn.init.xavier_uniform_(self.attn_src)
             nn.init.xavier_uniform_(self.attn_dst)
-
-        self.abstain_logit: nn.Parameter | None = (
-            nn.Parameter(torch.zeros(())) if abstain else None
-        )
-        self.edge_proj: nn.Linear | None = (
-            nn.Linear(edge_dim, 1, bias=False) if edge_dim > 0 else None
-        )
-        if self.edge_proj is not None:
-            nn.init.zeros_(self.edge_proj.weight)
+        elif self.scoring == "gv2":
+            self.attn_src = nn.Parameter(torch.empty(num_relations, self.proj_width))
+            nn.init.xavier_uniform_(self.attn_src)
+            self.register_parameter("attn_dst", None)
+        else:
+            self.register_parameter("attn_src", None)
+            self.register_parameter("attn_dst", None)
 
     def _resolve_weights(self, flat: Tensor) -> tuple[Tensor, Tensor]:
         if self.bases is not None and self.basis_coeff is not None and self.root_bias is not None:
             all_weights = torch.einsum("kb,bfo->kfo", self.basis_coeff, self.bases)
-            return all_weights[: self.num_relations], flat @ all_weights[self.num_relations] + self.root_bias
+            root_out = flat @ all_weights[-1] + self.root_bias
+            if self.head_mode == "avg":
+                rel_w = all_weights[:-1].reshape(
+                    self.num_relations, self.heads, flat.shape[-1], self.out_features
+                ).permute(0, 2, 1, 3).reshape(self.num_relations, flat.shape[-1], self.proj_width)
+                return rel_w, root_out
+            return all_weights[: self.num_relations], root_out
         return self.weight, self.root(flat)
 
     def _edge_bias(
@@ -408,17 +564,86 @@ class CrossRelationAttention(RelationalGraphAttention):
         present = node_present.reshape(shape[0] * shape[1], shape[2])
         return present[:, source] & present[:, target]
 
-    def _normalise(self, score: Tensor, target_group: Tensor, nodes: int) -> Tensor:
+    def _group_spec(self, target: Tensor, edge_type: Tensor, nodes: int) -> tuple[Tensor, int]:
+        t64 = target.to(torch.int64)
+        if self.normalisation == "pr":
+            return t64 * self.num_relations + edge_type.to(torch.int64), nodes * self.num_relations
+        return t64, nodes
+
+    def _normalise(self, score: Tensor, group: Tensor, n_groups: int) -> Tensor:
         if self.abstain_logit is None:
-            return _group_softmax(score, target_group, nodes)
-        abstain_score = self.abstain_logit.expand(score.shape[0], nodes)
-        abstain_group = torch.arange(nodes, device=target_group.device, dtype=torch.int64)
+            return _group_softmax(score, group, n_groups)
+        abstain_score = self.abstain_logit.expand(score.shape[0], n_groups)
+        abstain_group = torch.arange(n_groups, device=group.device, dtype=torch.int64)
         # Abstain carries a zero message, so only the real-edge weights multiply messages.
         return _group_softmax(
             torch.cat([score, abstain_score], dim=1),
-            torch.cat([target_group, abstain_group]),
-            nodes,
+            torch.cat([group, abstain_group]),
+            n_groups,
         )[:, : score.shape[1]]
+
+    def _score_single_head(
+        self, projected: Tensor, source: Tensor, target: Tensor, edge_type: Tensor
+    ) -> Tensor:
+        if self.scoring == "mean":
+            return torch.zeros((projected.shape[0], int(source.shape[0])), dtype=projected.dtype, device=projected.device)
+        if self.scoring == "gv2":
+            pair = functional.leaky_relu(
+                projected[:, edge_type, source] + projected[:, edge_type, target], self.negative_slope
+            )
+            return (pair * self.attn_src[edge_type][None, :, :]).sum(-1)
+        sends = (projected * self.attn_src[:, None, :]).sum(-1)
+        receives = (projected * self.attn_dst[:, None, :]).sum(-1)
+        return functional.leaky_relu(
+            sends[:, edge_type, source] + receives[:, edge_type, target], self.negative_slope
+        )
+
+    def _score_multi_head(
+        self, proj_h: Tensor, source: Tensor, target: Tensor, edge_type: Tensor
+    ) -> Tensor:
+        if self.scoring == "mean":
+            return torch.zeros(
+                (proj_h.shape[0], int(source.shape[0]), self.heads), dtype=proj_h.dtype, device=proj_h.device
+            )
+        src_h = self.attn_src.reshape(self.num_relations, self.heads, self.head_dim)
+        if self.scoring == "gv2":
+            pair = functional.leaky_relu(
+                proj_h[:, edge_type, source] + proj_h[:, edge_type, target], self.negative_slope
+            )
+            return (pair * src_h[edge_type][None, :, :, :]).sum(-1)
+        dst_h = self.attn_dst.reshape(self.num_relations, self.heads, self.head_dim)
+        sends_h = (proj_h * src_h[:, None, :, :]).sum(-1)
+        receives_h = (proj_h * dst_h[:, None, :, :]).sum(-1)
+        return functional.leaky_relu(
+            sends_h[:, edge_type, source] + receives_h[:, edge_type, target], self.negative_slope
+        )
+
+    def _weights_from_scores(
+        self,
+        score: Tensor,
+        group: Tensor,
+        n_groups: int,
+        live: Tensor | None,
+        *,
+        permute_attention: bool,
+    ) -> Tensor:
+        if self.scoring == "sig":
+            attn = torch.sigmoid(score)
+            if live is not None:
+                attn = attn.masked_fill(~live, 0.0)
+            return attn
+        if live is not None:
+            score = score.masked_fill(~live, float("-inf"))
+        attn = self._normalise(score, group, n_groups)
+        return _cyclic_shift_attention(attn, group) if permute_attention else attn
+
+    def _apply_edge_weight(self, message: Tensor, edge_weight: Tensor | None) -> Tensor:
+        if not self.use_edge_weights or edge_weight is None or message.shape[1] == 0:
+            return message
+        ew = edge_weight.to(dtype=message.dtype, device=message.device)
+        if message.dim() == 3:
+            return message * ew[None, :, None]
+        return message * ew[None, :, None, None]
 
     def forward(
         self,
@@ -426,7 +651,10 @@ class CrossRelationAttention(RelationalGraphAttention):
         edge_index: Tensor,
         edge_type: Tensor,
         node_present: Tensor | None = None,
+        *,
         edge_attr: Tensor | None = None,
+        edge_weight: Tensor | None = None,
+        permute_attention: bool = False,
     ) -> tuple[Tensor, Tensor]:
         if x.dim() != 4:
             raise ValueError("expected input of shape [batch, time, nodes, features]")
@@ -438,48 +666,45 @@ class CrossRelationAttention(RelationalGraphAttention):
         projected = torch.einsum("mnf,rfo->mrno", flat, rel_weight)
         live = self._live_mask(node_present, source, target, (batch, time, nodes))
         edge_bias = self._edge_bias(edge_attr, int(edge_index.shape[1]), projected.dtype, projected.device)
-        target_group = target.to(torch.int64)
+        group, n_groups = self._group_spec(target, edge_type, nodes)
 
         if self.heads == 1:
-            sends = (projected * self.attn_src[:, None, :]).sum(-1)
-            receives = (projected * self.attn_dst[:, None, :]).sum(-1)
-            message = projected[:, edge_type, source]
-            score = functional.leaky_relu(
-                sends[:, edge_type, source] + receives[:, edge_type, target], self.negative_slope
-            )
+            message = self._apply_edge_weight(projected[:, edge_type, source], edge_weight)
+            score = self._score_single_head(projected, source, target, edge_type)
             if edge_bias is not None:
                 score = score + edge_bias[None, :]
-            if live is not None:
-                score = score.masked_fill(~live, float("-inf"))
-            attention = self._normalise(score, target_group, nodes)
+            attention = self._weights_from_scores(score, group, n_groups, live, permute_attention=permute_attention)
             weighted = self.dropout(attention).unsqueeze(-1) * message
             out = root_out.index_add(1, target, weighted)
             return out.reshape(batch, time, nodes, -1), attention.reshape(batch, time, -1)
 
         m = batch * time
         proj_h = projected.reshape(m, self.num_relations, nodes, self.heads, self.head_dim)
-        src_h = self.attn_src.reshape(self.num_relations, self.heads, self.head_dim)
-        dst_h = self.attn_dst.reshape(self.num_relations, self.heads, self.head_dim)
-        sends_h = (proj_h * src_h[:, None, :, :]).sum(-1)
-        receives_h = (proj_h * dst_h[:, None, :, :]).sum(-1)
-        message_h = proj_h[:, edge_type, source]
-        score_h = functional.leaky_relu(
-            sends_h[:, edge_type, source] + receives_h[:, edge_type, target], self.negative_slope
-        )
+        message_h = self._apply_edge_weight(proj_h[:, edge_type, source], edge_weight)
+        score_h = self._score_multi_head(proj_h, source, target, edge_type)
         if edge_bias is not None:
             score_h = score_h + edge_bias[None, :, None]
-        if live is not None:
-            score_h = score_h.masked_fill(~live[:, :, None], float("-inf"))
-        attn_h = self._normalise(
-            score_h.permute(0, 2, 1).reshape(m * self.heads, -1), target_group, nodes
-        ).reshape(m, self.heads, -1).permute(0, 2, 1)
-        weighted_h = (self.dropout(attn_h).unsqueeze(-1) * message_h).reshape(m, -1, self.heads * self.head_dim)
-        out = root_out.index_add(1, target, weighted_h)
+        if self.scoring == "sig":
+            attn_h = torch.sigmoid(score_h)
+            if live is not None:
+                attn_h = attn_h.masked_fill(~live[:, :, None], 0.0)
+        else:
+            if live is not None:
+                score_h = score_h.masked_fill(~live[:, :, None], float("-inf"))
+            flat_attn = self._normalise(
+                score_h.permute(0, 2, 1).reshape(m * self.heads, -1), group, n_groups
+            )
+            if permute_attention:
+                flat_attn = _cyclic_shift_attention(flat_attn, group)
+            attn_h = flat_attn.reshape(m, self.heads, -1).permute(0, 2, 1)
+        weighted_h = self.dropout(attn_h).unsqueeze(-1) * message_h
+        agg = weighted_h.mean(dim=2) if self.head_mode == "avg" else weighted_h.reshape(m, -1, self.proj_width)
+        out = root_out.index_add(1, target, agg)
         return out.reshape(batch, time, nodes, -1), attn_h.mean(dim=-1).reshape(batch, time, -1)
 
 
 class CrossRelationStack(RGATStack):
-    """Two cross-relation R-GAT layers: ELU between them, none after."""
+    """Two generalised R-GAT layers: ELU (and optional TC=t1 conv) between them, none after."""
 
     def __init__(
         self,
@@ -491,13 +716,24 @@ class CrossRelationStack(RGATStack):
         heads: int = 1,
         num_bases: int | None = None,
         edge_dim: int = 0,
+        normalisation: str = "x",
+        scoring: str = "gat",
+        head_mode: str | None = None,
+        use_edge_weights: bool = False,
+        temporal_conv: bool = False,
     ) -> None:
         # Skip RGATStack.__init__ so we do not consume RNG draws on discarded v1 layers.
         nn.Module.__init__(self)
+        self.hidden = hidden
         self.abstain = abstain
         self.heads = heads
+        self.head_mode = head_mode
         self.num_bases = num_bases
         self.edge_dim = edge_dim
+        self.normalisation = normalisation
+        self.scoring = scoring
+        self.use_edge_weights = use_edge_weights
+        plan = _resolve_stack_head_plan(heads, head_mode)
         self.layers = nn.ModuleList(
             CrossRelationAttention(
                 hidden,
@@ -505,11 +741,18 @@ class CrossRelationStack(RGATStack):
                 num_relations=num_relations,
                 dropout=dropout,
                 abstain=abstain,
-                heads=heads,
+                heads=layer_heads,
                 num_bases=num_bases,
                 edge_dim=edge_dim,
+                normalisation=normalisation,
+                scoring=scoring,
+                head_mode=layer_mode,
+                use_edge_weights=use_edge_weights,
             )
-            for _ in range(RGAT_LAYERS)
+            for layer_heads, layer_mode in plan
+        )
+        self.inter_hop_conv: _CausalInterHopConv | None = (
+            _CausalInterHopConv(hidden) if temporal_conv else None
         )
         self.dropout = nn.Dropout(dropout)
 
@@ -519,16 +762,30 @@ class CrossRelationStack(RGATStack):
         edge_index: Tensor,
         edge_type: Tensor,
         node_present: Tensor | None = None,
+        *,
         edge_attr: Tensor | None = None,
+        edge_weight: Tensor | None = None,
+        permute_last_attention: bool = False,
     ) -> RGATOutput:
         h = h0
         attention: list[Tensor] = []
         embeddings: list[Tensor] = []
+        last = len(self.layers) - 1
         for depth, layer in enumerate(self.layers):
-            h, alpha = layer(self.dropout(h), edge_index, edge_type, node_present, edge_attr)
+            h, alpha = layer(
+                self.dropout(h),
+                edge_index,
+                edge_type,
+                node_present,
+                edge_attr=edge_attr,
+                edge_weight=edge_weight,
+                permute_attention=permute_last_attention and depth == last,
+            )
             attention.append(alpha)
-            if depth < len(self.layers) - 1:
+            if depth < last:
                 h = functional.elu(h)
+                if self.inter_hop_conv is not None:
+                    h = self.inter_hop_conv(h)
             embeddings.append(h)
         return RGATOutput(h, tuple(attention), tuple(embeddings))
 
@@ -592,7 +849,7 @@ class DirectLagOutput(NamedTuple):
 
 
 class DirectLagStack(nn.Module):
-    """Cross-relation stack reading raw value lags directly (``lags -> hidden -> hidden``)."""
+    """Generalised cross-relation stack reading raw value lags directly (``lags -> hidden -> hidden``)."""
 
     def __init__(
         self,
@@ -602,19 +859,41 @@ class DirectLagStack(nn.Module):
         dropout: float = 0.0,
         num_relations: int = NUM_RELATIONS,
         abstain: bool = True,
+        heads: int = 1,
+        num_bases: int | None = None,
+        edge_dim: int = 0,
+        normalisation: str = "x",
+        scoring: str = "gat",
+        head_mode: str | None = None,
+        use_edge_weights: bool = False,
+        temporal_conv: bool = False,
     ) -> None:
         super().__init__()
         self.lags = lags
         self.hidden = hidden
         self.abstain = abstain
-        self.layers = nn.ModuleList([
+        plan = _resolve_stack_head_plan(heads, head_mode)
+        in_widths = (lags, hidden)
+        self.layers = nn.ModuleList(
             CrossRelationAttention(
-                lags, hidden, num_relations=num_relations, dropout=dropout, abstain=abstain
-            ),
-            CrossRelationAttention(
-                hidden, hidden, num_relations=num_relations, dropout=dropout, abstain=abstain
-            ),
-        ])
+                in_w,
+                hidden,
+                num_relations=num_relations,
+                dropout=dropout,
+                abstain=abstain,
+                heads=layer_heads,
+                num_bases=num_bases,
+                edge_dim=edge_dim,
+                normalisation=normalisation,
+                scoring=scoring,
+                head_mode=layer_mode,
+                use_edge_weights=use_edge_weights,
+            )
+            for in_w, (layer_heads, layer_mode) in zip(in_widths, plan, strict=True)
+        )
+        self.inter_hop_conv: _CausalInterHopConv | None = (
+            _CausalInterHopConv(hidden) if temporal_conv else None
+        )
         self.dropout = nn.Dropout(dropout)
 
     def forward(
@@ -623,6 +902,10 @@ class DirectLagStack(nn.Module):
         edge_index: Tensor,
         edge_type: Tensor,
         node_present: Tensor | None = None,
+        *,
+        edge_attr: Tensor | None = None,
+        edge_weight: Tensor | None = None,
+        permute_last_attention: bool = False,
     ) -> DirectLagOutput:
         if x.dim() == 3:
             if x.shape[-1] != self.lags:
@@ -640,11 +923,22 @@ class DirectLagStack(nn.Module):
         h = skip_4d
         attention: list[Tensor] = []
         embeddings: list[Tensor] = []
+        last = len(self.layers) - 1
         for depth, layer in enumerate(self.layers):
-            h, alpha = layer(self.dropout(h), edge_index, edge_type, present_4d)
+            h, alpha = layer(
+                self.dropout(h),
+                edge_index,
+                edge_type,
+                present_4d,
+                edge_attr=edge_attr,
+                edge_weight=edge_weight,
+                permute_attention=permute_last_attention and depth == last,
+            )
             attention.append(alpha)
-            if depth < len(self.layers) - 1:
+            if depth < last:
                 h = functional.elu(h)
+                if self.inter_hop_conv is not None:
+                    h = self.inter_hop_conv(h)
             embeddings.append(h)
 
         if squeeze_time:
@@ -718,7 +1012,7 @@ class EdgeAttrSTGNN(STGNN):
             h2 = torch.zeros_like(h0)
         else:
             rgat = cast(CrossRelationStack, self.rgat)
-            graph = rgat(h0, edge_index, edge_type, node_present_by_step(x[..., OBSERVED]), edge_attr)
+            graph = rgat(h0, edge_index, edge_type, node_present_by_step(x[..., OBSERVED]), edge_attr=edge_attr)
             h2 = graph.h
         origin = h0.shape[1] - 1
         g = self.decoder(torch.cat([h0[:, origin], h2[:, origin]], dim=-1))

@@ -984,8 +984,162 @@ class HARAndInputNormTests(unittest.TestCase):
         self.assertTrue(torch.equal(res_i3.linear.out.bias, torch.zeros(1)))
         self.assertTrue(torch.equal(res_i3.mlp.out.bias, torch.zeros(1)))
 
-        with self.assertRaises(ValueError):
+        with self.assertRaises(TypeError):
             lgm.apply_readout_init(lgm.GatedLinearReadout(32), "i3")
+
+
+class GeneralisedGraphLayerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_pr_normalisation_matches_v1_multi_relation_and_pr_abstain(self) -> None:
+        x = torch.randn(2, 4, 4, 8)
+        edge_index = torch.tensor([[1, 2, 3], [0, 0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 0, 1], dtype=torch.int64)
+
+        torch.manual_seed(50)
+        v1 = RelationalGraphAttention(8, 8, num_relations=3, dropout=0.0)
+        torch.manual_seed(50)
+        pr = lgm.CrossRelationAttention(8, 8, num_relations=3, dropout=0.0, abstain=False, normalisation="pr")
+        out_v1, attn_v1 = v1(x, edge_index, edge_type)
+        out_pr, attn_pr = pr(x, edge_index, edge_type)
+        self.assertTrue(torch.equal(out_v1, out_pr))
+        self.assertTrue(torch.equal(attn_v1, attn_pr))
+
+        # With normalisation="pr" and abstain=True, each (target, relation) group gets its own abstain slot.
+        pr_ab = lgm.CrossRelationAttention(8, 8, num_relations=3, dropout=0.0, abstain=True, normalisation="pr")
+        with torch.no_grad():
+            pr_ab.attn_src.zero_()
+            pr_ab.attn_dst.zero_()
+        _, attn_ab = pr_ab(x, edge_index, edge_type)
+        # Rel 0 has 2 edges + 1 abstain -> 1/3 each; rel 1 has 1 edge + 1 abstain -> 1/2.
+        torch.testing.assert_close(attn_ab[:, :, 0], torch.full((2, 4), 1.0 / 3.0), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(attn_ab[:, :, 1], torch.full((2, 4), 1.0 / 3.0), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(attn_ab[:, :, 2], torch.full((2, 4), 0.5), atol=1e-6, rtol=1e-6)
+
+    def test_scoring_mean_gv2_sig(self) -> None:
+        torch.manual_seed(51)
+        x = torch.randn(2, 4, 4, 8)
+        edge_index = torch.tensor([[1, 2, 3], [0, 0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 0, 1], dtype=torch.int64)
+        present = torch.ones(2, 4, 4, dtype=torch.bool)
+        present[:, -1, 2] = False
+
+        # mean under pooled ("x"): 3 live edges at t=0 -> 1/3 each; 2 live edges at t=-1 -> 1/2 each, absent=0.
+        mean_x = lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=False, normalisation="x", scoring="mean")
+        out_mx, attn_mx = mean_x(x, edge_index, edge_type, present)
+        self.assertTrue(torch.isfinite(out_mx).all())
+        torch.testing.assert_close(attn_mx[:, 0], torch.full((2, 3), 1.0 / 3.0), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(attn_mx[:, -1], torch.tensor([[0.5, 0.0, 0.5], [0.5, 0.0, 0.5]]), atol=1e-6, rtol=1e-6)
+
+        with self.assertRaises(ValueError):
+            lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=True, scoring="mean")
+        with self.assertRaises(ValueError):
+            lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=False, edge_dim=2, scoring="mean")
+
+        # GATv2 tied-weight formula verified directly.
+        gv2 = lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=False, normalisation="x", scoring="gv2")
+        out_gv2, attn_gv2 = gv2(x, edge_index, edge_type)
+        self.assertTrue(torch.isfinite(out_gv2).all())
+        proj = torch.einsum("btnf,rfo->btrno", x, gv2.weight)
+        s0 = (gv2.attn_src[0] * torch.nn.functional.leaky_relu(proj[:, :, 0, 1] + proj[:, :, 0, 0], 0.2)).sum(-1)
+        s1 = (gv2.attn_src[0] * torch.nn.functional.leaky_relu(proj[:, :, 0, 2] + proj[:, :, 0, 0], 0.2)).sum(-1)
+        s2 = (gv2.attn_src[1] * torch.nn.functional.leaky_relu(proj[:, :, 1, 3] + proj[:, :, 1, 0], 0.2)).sum(-1)
+        expected_gv2 = torch.softmax(torch.stack([s0, s1, s2], dim=-1), dim=-1)
+        torch.testing.assert_close(attn_gv2, expected_gv2, atol=1e-6, rtol=1e-6)
+
+        # Sigmoid gate: independent per-edge sigmoid, absent=0, edge_attr added pre-sigmoid.
+        sig = lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=False, edge_dim=2, scoring="sig")
+        ea = torch.tensor([[2.0, 1.0], [1.0, -1.0], [0.5, 1.0]], dtype=torch.float32)
+        with torch.no_grad():
+            assert sig.edge_proj is not None
+            sig.edge_proj.weight.fill_(0.5)
+        out_sig, attn_sig = sig(x, edge_index, edge_type, present, edge_attr=ea)
+        self.assertTrue(torch.isfinite(out_sig).all())
+        self.assertTrue(torch.equal(attn_sig[:, -1, 1], torch.zeros(2)))
+        # Sigmoid weights are not forced to sum to 1.
+        self.assertFalse(torch.allclose(attn_sig[:, 0].sum(dim=-1), torch.ones(2)))
+
+        with self.assertRaises(ValueError):
+            lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=True, scoring="sig")
+
+    def test_head_modes_h2a_h2g_and_with_bases(self) -> None:
+        torch.manual_seed(52)
+        x = torch.randn(2, 4, 4, 16)
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+
+        for bases in (None, 2):
+            for mode in ("h2a", "h2g"):
+                stack = lgm.CrossRelationStack(
+                    16, num_relations=2, abstain=True, head_mode=mode, num_bases=bases
+                )
+                out = stack(x, edge_index, edge_type)
+                self.assertEqual(tuple(out.h.shape), (2, 4, 4, 16))
+                self.assertTrue(torch.isfinite(out.h).all())
+
+    def test_edge_weights_q_floor_and_all_zero_endpoint(self) -> None:
+        torch.manual_seed(53)
+        x = torch.randn(2, 4, 4, 8)
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+
+        # q = 0 is floored at 1e-12 -> -log10(q) == 12.0 (finite).
+        ea_inf = lgm.build_edge_attr(
+            torch.tensor([0.0, 0.01], dtype=torch.float64),
+            torch.tensor([1.0, -1.0], dtype=torch.float64),
+        )
+        torch.testing.assert_close(ea_inf[:, 0], torch.tensor([12.0, 2.0]), atol=1e-5, rtol=1e-5)
+
+        ew, all_zero = lgm.build_edge_weights(torch.tensor([0.01, 0.1], dtype=torch.float64), edge_index, 4)
+        self.assertFalse(all_zero)
+        torch.testing.assert_close(ew, torch.tensor([1.0, 0.5]), atol=1e-6, rtol=1e-6)
+
+        layer_ew = lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=True, use_edge_weights=True)
+        out_ew, attn_ew = layer_ew(x, edge_index, edge_type, edge_weight=ew)
+        self.assertTrue(torch.isfinite(out_ew).all())
+        self.assertTrue(torch.isfinite(attn_ew).all())
+
+        # When every in-edge has q = 1.0, norm weight is 0, ew_all_zero is True, and output equals no-edge output.
+        ew_zero, is_zero = lgm.build_edge_weights(torch.tensor([1.0, 1.0], dtype=torch.float64), edge_index, 4)
+        self.assertTrue(is_zero)
+        self.assertTrue(torch.equal(ew_zero, torch.zeros(2)))
+        out_zero_ew, _ = layer_ew(x, edge_index, edge_type, edge_weight=ew_zero)
+        empty_i = torch.empty((2, 0), dtype=torch.int64)
+        empty_t = torch.empty((0,), dtype=torch.int64)
+        out_no_edge, _ = layer_ew(x, empty_i, empty_t, edge_weight=torch.empty(0))
+        self.assertTrue(torch.equal(out_zero_ew, out_no_edge))
+
+    def test_temporal_conv_between_hops_and_causality(self) -> None:
+        torch.manual_seed(54)
+        x = torch.randn(2, 12, 4, 16)
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+        stack = lgm.CrossRelationStack(16, num_relations=2, abstain=True, temporal_conv=True)
+        self.assertIsNotNone(stack.inter_hop_conv)
+        base = stack(x, edge_index, edge_type).h
+        for t in (0, 3, 7, 10):
+            pert = x.clone()
+            pert[:, t + 1 :] = torch.randn_like(pert[:, t + 1 :]) * 50.0
+            self.assertTrue(torch.equal(base[:, : t + 1], stack(pert, edge_index, edge_type).h[:, : t + 1]))
+
+    def test_attn_perm_two_edge(self) -> None:
+        torch.manual_seed(55)
+        x = torch.randn(2, 3, 3, 8)
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+        layer = lgm.CrossRelationAttention(8, 8, num_relations=2, dropout=0.0, abstain=True)
+        out_base, attn_base = layer(x, edge_index, edge_type)
+        out_perm, attn_perm = layer(x, edge_index, edge_type, permute_attention=True)
+
+        # Unequal weights swapped; abstain weight (1 - sum) preserved.
+        self.assertFalse(torch.allclose(attn_base[:, :, 0], attn_base[:, :, 1]))
+        self.assertTrue(torch.equal(attn_perm[:, :, 0], attn_base[:, :, 1]))
+        self.assertTrue(torch.equal(attn_perm[:, :, 1], attn_base[:, :, 0]))
+        m0 = x[:, :, 1] @ layer.weight[0]
+        m1 = x[:, :, 2] @ layer.weight[1]
+        expected_delta = (attn_base[:, :, 1] - attn_base[:, :, 0]).unsqueeze(-1) * (m0 - m1)
+        torch.testing.assert_close(out_perm[:, :, 0] - out_base[:, :, 0], expected_delta, atol=1e-5, rtol=1e-5)
 
 
 if __name__ == "__main__":
