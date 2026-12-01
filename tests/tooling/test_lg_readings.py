@@ -383,5 +383,209 @@ class Group1ModelAndLinearReadingsTests(unittest.TestCase):
         self.assertGreater(res.share, 0.95)
 
 
+class Group2AttnPermTests(unittest.TestCase):
+    """Group 2: diag_attn_perm over saved attention arrays and permuted predictions."""
+
+    def test_attn_perm_two_edge(self) -> None:
+        # Two real in-edges into target 0 in relation 0, with unequal weights and messages.
+        edge_index = np.array([[1, 2], [0, 0]], dtype=np.int64)
+        edge_type = np.array([0, 0], dtype=np.int64)
+        # Saved attention weights [n_test, heads, E] and abstain weights [n_test, heads, 1].
+        attn = np.array([[[0.7, 0.2]], [[0.6, 0.3]]], dtype=np.float64)
+        abstain = np.array([[[0.1]], [[0.1]]], dtype=np.float64)
+        perm_attn, perm_abstain = lgr_read.permute_attention_weights(
+            attn, edge_index, edge_type, norm_mode="pr", abstain_weights=abstain
+        )
+        np.testing.assert_array_equal(
+            perm_attn, np.array([[[0.2, 0.7]], [[0.3, 0.6]]], dtype=np.float64)
+        )
+        # Abstain slot keeps its exact weight.
+        np.testing.assert_array_equal(perm_abstain, abstain)
+
+        # Hand-computed forecast change for unequal messages [10.0, 2.0] and target y = [7.4, 6.6].
+        messages = np.array([10.0, 2.0], dtype=np.float64)
+        pred_base = (attn[:, 0, :] @ messages)  # [7.4, 6.6]
+        pred_perm = (perm_attn[:, 0, :] @ messages)  # [3.4, 4.2]
+        y_test = pred_base.copy()
+        # Base MSE = 0.0; Perm MSE = mean([(7.4-3.4)^2, (6.6-4.2)^2]) = mean([16.0, 5.76]) = 10.88.
+        reading = lgr_read.compute_diag_attn_perm(
+            lgr_read.AttnPermInputs(
+                y_test=y_test,
+                edge_index=edge_index,
+                edge_type=edge_type,
+                norm_mode="pr",
+                attn_weights=attn,
+                pred_base=pred_base,
+                pred_perm=pred_perm,
+            )
+        )
+        self.assertEqual(reading.status, "ok")
+        self.assertEqual(reading.n_eligible_groups, 1)
+        self.assertEqual(reading.n_eligible_edges, 2)
+        self.assertAlmostEqual(reading.mse_base, 0.0, places=12)
+        self.assertAlmostEqual(reading.mse_perm, 10.88, places=12)
+        self.assertAlmostEqual(reading.mse_change, 10.88, places=12)
+
+        # 3-edge cyclic derangement: [w0, w1, w2] -> [w2, w0, w1] (no fixed point).
+        edge_index_3 = np.array([[1, 2, 3], [0, 0, 0]], dtype=np.int64)
+        edge_type_3 = np.array([0, 0, 0], dtype=np.int64)
+        attn_3 = np.array([0.5, 0.3, 0.2], dtype=np.float64)
+        perm_3, _ = lgr_read.permute_attention_weights(attn_3, edge_index_3, edge_type_3, norm_mode="pr")
+        np.testing.assert_array_equal(perm_3, np.array([0.2, 0.5, 0.3], dtype=np.float64))
+
+        # Two edges into target 0 in different relations: ineligible under pr, eligible under x.
+        edge_type_diff = np.array([0, 1], dtype=np.int64)
+        pr_res = lgr_read.compute_diag_attn_perm(
+            lgr_read.AttnPermInputs(
+                y_test=y_test,
+                edge_index=edge_index,
+                edge_type=edge_type_diff,
+                norm_mode="pr",
+                attn_weights=attn,
+                pred_base=pred_base,
+                pred_perm=pred_perm,
+            )
+        )
+        self.assertEqual(pr_res.status, "not_applicable_no_eligible_edge")
+        self.assertIsNone(pr_res.mse_change)
+
+        x_res = lgr_read.compute_diag_attn_perm(
+            lgr_read.AttnPermInputs(
+                y_test=y_test,
+                edge_index=edge_index,
+                edge_type=edge_type_diff,
+                norm_mode="x",
+                attn_weights=attn,
+                pred_base=pred_base,
+                pred_perm=pred_perm,
+            )
+        )
+        self.assertEqual(x_res.status, "ok")
+        self.assertAlmostEqual(x_res.mse_change, 10.88, places=12)
+
+    def test_attn_perm_not_applicable_cases(self) -> None:
+        y = np.array([1.0, 2.0], dtype=np.float64)
+        edge_index = np.array([[1, 2], [0, 0]], dtype=np.int64)
+        edge_type = np.array([0, 0], dtype=np.int64)
+        for sc in ("mean", "sig"):
+            res = lgr_read.compute_diag_attn_perm(
+                lgr_read.AttnPermInputs(
+                    y_test=y,
+                    edge_index=edge_index,
+                    edge_type=edge_type,
+                    sc_level=sc,
+                    pred_base=y,
+                    pred_perm=y + 1.0,
+                )
+            )
+            self.assertEqual(res.status, "not_applicable")
+            self.assertIsNone(res.mse_change)
+
+        for g in ("none", "zero"):
+            res = lgr_read.compute_diag_attn_perm(
+                lgr_read.AttnPermInputs(
+                    y_test=y,
+                    edge_index=np.zeros((2, 0), dtype=np.int64),
+                    edge_type=np.zeros((0,), dtype=np.int64),
+                    g_level=g,
+                    pred_base=y,
+                    pred_perm=y,
+                )
+            )
+            self.assertEqual(res.status, "not_applicable")
+            self.assertIsNone(res.mse_change)
+
+        single = lgr_read.compute_diag_attn_perm(
+            lgr_read.AttnPermInputs(
+                y_test=y,
+                edge_index=np.array([[1], [0]], dtype=np.int64),
+                edge_type=np.array([0], dtype=np.int64),
+                pred_base=y,
+                pred_perm=y,
+            )
+        )
+        self.assertEqual(single.status, "not_applicable_no_eligible_edge")
+        self.assertIsNone(single.mse_change)
+
+    def test_shrunk_cell_readings(self) -> None:
+        edge_index = np.array([[1, 2], [0, 0]], dtype=np.int64)
+        edge_type = np.array([0, 0], dtype=np.int64)
+        y_test = np.array([2.0, 4.0], dtype=np.float64)
+        pred_head = np.array([1.0, 1.0], dtype=np.float64)
+        scale = 2.0
+        g_base = np.array([0.5, 1.5], dtype=np.float64)  # pred_head + 2*1*g_base = [2.0, 4.0]
+        g_perm = np.array([0.0, 0.5], dtype=np.float64)  # pred_head + 2*1*g_perm = [1.0, 2.0]
+
+        # At c_raw = 0.0: xs gives exactly 0.0 while base s0 (c=1.0) is non-zero.
+        base_s0 = lgr_read.diag_attn_perm_for_shrunk_cell(
+            lgr_read.ShrunkAttnPermInputs(
+                y_test=y_test,
+                edge_index=edge_index,
+                edge_type=edge_type,
+                pred_head=pred_head,
+                target_scale=scale,
+                g_base=g_base,
+                g_perm=g_perm,
+                c_raw=0.0,
+                s_level="s0",
+            )
+        )
+        xs_zero = lgr_read.diag_attn_perm_for_shrunk_cell(
+            lgr_read.ShrunkAttnPermInputs(
+                y_test=y_test,
+                edge_index=edge_index,
+                edge_type=edge_type,
+                pred_head=pred_head,
+                target_scale=scale,
+                g_base=g_base,
+                g_perm=g_perm,
+                c_raw=0.0,
+                s_level="xs",
+            )
+        )
+        self.assertEqual(xs_zero.status, "ok")
+        self.assertEqual(xs_zero.c, 0.0)
+        self.assertEqual(xs_zero.mse_change, 0.0)
+        self.assertEqual(base_s0.c, 1.0)
+        # Base s0: mse_base = 0, mse_perm = mean([(2-1)^2, (4-2)^2]) = 2.5.
+        self.assertAlmostEqual(base_s0.mse_change, 2.5, places=12)
+
+        # At c_raw = 1.75: xs clips to 1.0, xr clips to 1.75 -> distinct hand-computed values.
+        xs_clip = lgr_read.diag_attn_perm_for_shrunk_cell(
+            lgr_read.ShrunkAttnPermInputs(
+                y_test=y_test,
+                edge_index=edge_index,
+                edge_type=edge_type,
+                pred_head=pred_head,
+                target_scale=scale,
+                g_base=g_base,
+                g_perm=g_perm,
+                c_raw=1.75,
+                s_level="xs",
+            )
+        )
+        xr_clip = lgr_read.diag_attn_perm_for_shrunk_cell(
+            lgr_read.ShrunkAttnPermInputs(
+                y_test=y_test,
+                edge_index=edge_index,
+                edge_type=edge_type,
+                pred_head=pred_head,
+                target_scale=scale,
+                g_base=g_base,
+                g_perm=g_perm,
+                c_raw=1.75,
+                s_level="xr",
+            )
+        )
+        self.assertEqual(xs_clip.c, 1.0)
+        self.assertEqual(xr_clip.c, 1.75)
+        self.assertAlmostEqual(xs_clip.mse_change, 2.5, places=12)
+        # xr (c=1.75): pred_base = [1+3.5*0.5, 1+3.5*1.5] = [2.75, 6.25] -> mse_base = mean([0.75^2, 2.25^2]) = 2.8125
+        # pred_perm = [1+0, 1+3.5*0.5] = [1.0, 2.75] -> mse_perm = mean([1.0^2, 1.25^2]) = 1.28125
+        # mse_change = 1.28125 - 2.8125 = -1.53125
+        self.assertAlmostEqual(xr_clip.mse_change, -1.53125, places=12)
+        self.assertNotAlmostEqual(xs_clip.mse_change, xr_clip.mse_change, places=4)
+
+
 if __name__ == "__main__":
     unittest.main()

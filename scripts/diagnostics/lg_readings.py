@@ -830,3 +830,207 @@ def fit_linear_two_stage_row(
         ratio_vs_ols=mse_val / mse_ols,
         share=share_val,
     )
+
+
+# ---------------------------------------------------------------------------
+# Group 2: diag_attn_perm over saved attention arrays and permuted predictions
+# ---------------------------------------------------------------------------
+
+_ATTN_PERM_INAPPLICABLE_SC = frozenset({"mean", "sig"})
+_ATTN_PERM_INAPPLICABLE_G = frozenset({"none", "zero"})
+
+
+def _normalize_edges(
+    edge_index: np.ndarray,
+    edge_type: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    ei = np.asarray(edge_index, dtype=np.int64)
+    if ei.ndim != 2 or ei.shape[0] != 2:
+        raise ValueError(f"edge_index must have shape [2, E], got {ei.shape}")
+    n_edges = int(ei.shape[1])
+    et = (
+        np.zeros(n_edges, dtype=np.int64)
+        if edge_type is None
+        else np.asarray(edge_type, dtype=np.int64)
+    )
+    if et.shape != (n_edges,):
+        raise ValueError(f"edge_type shape {et.shape} does not match E={n_edges}")
+    return ei, et
+
+
+def eligible_attention_groups(
+    edge_index: np.ndarray,
+    edge_type: np.ndarray | None = None,
+    *,
+    norm_mode: str = "pr",
+) -> tuple[tuple[int, ...], ...]:
+    """Return edge-index tuples (len >= 2) per attention group in edge-index order."""
+    if norm_mode not in ("pr", "x"):
+        raise ValueError(f"norm_mode must be 'pr' or 'x', got {norm_mode!r}")
+    ei, et = _normalize_edges(edge_index, edge_type)
+    groups: dict[tuple[int, ...], list[int]] = {}
+    for idx in range(int(ei.shape[1])):
+        dst = int(ei[1, idx])
+        key = (dst, int(et[idx])) if norm_mode == "pr" else (dst,)
+        groups.setdefault(key, []).append(idx)
+    return tuple(tuple(idxs) for idxs in groups.values() if len(idxs) >= 2)
+
+
+def permute_attention_weights(
+    attn_weights: np.ndarray,
+    edge_index: np.ndarray,
+    edge_type: np.ndarray | None = None,
+    *,
+    norm_mode: str = "pr",
+    abstain_weights: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray | None]:
+    """Cyclically shift real-edge attention weights by 1 within each eligible group; keep abstain."""
+    ei, et = _normalize_edges(edge_index, edge_type)
+    n_edges = int(ei.shape[1])
+    attn = np.asarray(attn_weights, dtype=np.float64)
+    if attn.ndim < 1 or attn.shape[-1] != n_edges:
+        raise ValueError(f"attn_weights last axis must equal E={n_edges}, got {attn.shape}")
+    if not np.isfinite(attn).all():
+        raise ValueError("attn_weights must be finite")
+
+    permuted = attn.copy()
+    for group in eligible_attention_groups(ei, et, norm_mode=norm_mode):
+        idx_arr = np.asarray(group, dtype=np.int64)
+        # Cyclic +1 shift in edge-index order is a deterministic derangement (no RNG seed).
+        permuted[..., idx_arr] = np.roll(attn[..., idx_arr], shift=1, axis=-1)
+
+    abstain_out: np.ndarray | None = None
+    if abstain_weights is not None:
+        abstain_arr = np.asarray(abstain_weights, dtype=np.float64)
+        if not np.isfinite(abstain_arr).all():
+            raise ValueError("abstain_weights must be finite")
+        abstain_out = abstain_arr.copy()
+    return permuted, abstain_out
+
+
+@dataclass(frozen=True)
+class AttnPermInputs:
+    """Saved arrays and graph metadata for diag_attn_perm (model forward hook lives in harness)."""
+
+    y_test: np.ndarray
+    edge_index: np.ndarray
+    edge_type: np.ndarray | None = None
+    sc_level: str = "gat"
+    g_level: str = "c"
+    norm_mode: str = "pr"
+    attn_weights: np.ndarray | None = None
+    pred_base: np.ndarray | None = None
+    pred_perm: np.ndarray | None = None
+    c: float = 1.0
+
+
+@dataclass(frozen=True)
+class ShrunkAttnPermInputs:
+    """Saved base/permuted graph-term vectors for cells sharing a fit (s0, xs, xr)."""
+
+    y_test: np.ndarray
+    edge_index: np.ndarray
+    edge_type: np.ndarray | None
+    pred_head: np.ndarray
+    target_scale: float
+    g_base: np.ndarray
+    g_perm: np.ndarray
+    c_raw: float
+    s_level: str
+    sc_level: str = "gat"
+    g_level: str = "c"
+    norm_mode: str = "pr"
+    attn_weights: np.ndarray | None = None
+
+
+@dataclass(frozen=True)
+class AttnPermReading:
+    """Held-out MSE change under deterministic cyclic attention permutation (J14)."""
+
+    status: str
+    mse_base: float | None
+    mse_perm: float | None
+    mse_change: float | None
+    n_eligible_groups: int
+    n_eligible_edges: int
+    c: float
+
+
+def compute_diag_attn_perm(inputs: AttnPermInputs) -> AttnPermReading:
+    """Compute diag_attn_perm MSE change from saved attention metadata and permuted predictions."""
+    y = _as_1d_f64(inputs.y_test, "y_test")
+    ei, et = _normalize_edges(inputs.edge_index, inputs.edge_type)
+    n_edges = int(ei.shape[1])
+
+    if (
+        inputs.sc_level in _ATTN_PERM_INAPPLICABLE_SC
+        or inputs.g_level in _ATTN_PERM_INAPPLICABLE_G
+        or n_edges == 0
+    ):
+        return AttnPermReading(STATUS_NOT_APPLICABLE, None, None, None, 0, 0, float(inputs.c))
+
+    if inputs.attn_weights is not None:
+        permute_attention_weights(inputs.attn_weights, ei, et, norm_mode=inputs.norm_mode)
+
+    groups = eligible_attention_groups(ei, et, norm_mode=inputs.norm_mode)
+    if not groups:
+        return AttnPermReading(STATUS_NO_ELIGIBLE_EDGE, None, None, None, 0, 0, float(inputs.c))
+
+    if inputs.pred_base is None or inputs.pred_perm is None:
+        raise ValueError("pred_base and pred_perm are required for eligible diag_attn_perm folds")
+    p_base = _as_1d_f64(inputs.pred_base, "pred_base")
+    p_perm = _as_1d_f64(inputs.pred_perm, "pred_perm")
+    if not (y.shape == p_base.shape == p_perm.shape):
+        raise ValueError(f"shape mismatch: y={y.shape}, base={p_base.shape}, perm={p_perm.shape}")
+
+    mse_base = _mse(y, p_base)
+    mse_perm = _mse(y, p_perm)
+    return AttnPermReading(
+        status=STATUS_OK,
+        mse_base=mse_base,
+        mse_perm=mse_perm,
+        mse_change=mse_perm - mse_base,
+        n_eligible_groups=len(groups),
+        n_eligible_edges=sum(len(g) for g in groups),
+        c=float(inputs.c),
+    )
+
+
+def _clip_c_for_s_level(c_raw: float, s_level: str) -> float:
+    if not math.isfinite(c_raw):
+        raise ValueError(f"c_raw must be finite, got {c_raw!r}")
+    if s_level == "xs":
+        return float(min(max(c_raw, 0.0), C_SHRINK_MAX))
+    if s_level == "xr":
+        return float(min(max(c_raw, 0.0), C_RESCALE_MAX))
+    return 1.0
+
+
+def diag_attn_perm_for_shrunk_cell(inputs: ShrunkAttnPermInputs) -> AttnPermReading:
+    """Assemble base/permuted forecasts with a cell's own frozen c before scoring diag_attn_perm."""
+    if not math.isfinite(inputs.target_scale) or inputs.target_scale <= 0.0:
+        raise ValueError(f"target_scale must be finite and positive, got {inputs.target_scale!r}")
+    c_val = _clip_c_for_s_level(inputs.c_raw, inputs.s_level)
+    head = _as_1d_f64(inputs.pred_head, "pred_head")
+    g_base = _as_1d_f64(inputs.g_base, "g_base")
+    g_perm = _as_1d_f64(inputs.g_perm, "g_perm")
+    if c_val == 0.0:
+        pred_base = head.copy()
+        pred_perm = head.copy()
+    else:
+        pred_base = head + inputs.target_scale * (c_val * g_base)
+        pred_perm = head + inputs.target_scale * (c_val * g_perm)
+    return compute_diag_attn_perm(
+        AttnPermInputs(
+            y_test=inputs.y_test,
+            edge_index=inputs.edge_index,
+            edge_type=inputs.edge_type,
+            sc_level=inputs.sc_level,
+            g_level=inputs.g_level,
+            norm_mode=inputs.norm_mode,
+            attn_weights=inputs.attn_weights,
+            pred_base=pred_base,
+            pred_perm=pred_perm,
+            c=c_val,
+        )
+    )
