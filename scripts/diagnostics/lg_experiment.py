@@ -2808,15 +2808,34 @@ def _fold_record_path(
 
 
 def _write_prefit_fold_record(
-    work_root: Path, fold: lgs.GraphFold, seed: int, dims: tuple[int, int]
+    work_root: Path,
+    fold: lgs.GraphFold,
+    seed: int,
+    dims: tuple[int, int],
+    script_hashes: Mapping[str, str] | None = None,
 ) -> None:
     target = _fold_record_path(work_root, fold.generator, fold.kind, seed, dims)
+    hashes = script_source_hashes() if script_hashes is None else dict(script_hashes)
+    row = fold_metadata_row(fold, seed)
     if target.is_file():
-        return
+        try:
+            existing = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            existing = None
+        if isinstance(existing, Mapping) and existing.get("script_hashes") == hashes:
+            if existing.get("row") == row:
+                return
+            raise CorruptCheckpointError(
+                f"pre-fit fold record {target} disagrees with regenerated fold under current script_hashes"
+            )
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = target.parent / f".tmp-{target.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
-    row = fold_metadata_row(fold, seed)
-    tmp_path.write_text(json.dumps(row, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    payload = {
+        "schema_version": _CHECKPOINT_SCHEMA_VERSION,
+        "script_hashes": hashes,
+        "row": row,
+    }
+    tmp_path.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
     tmp_path.replace(target)
 
 
@@ -2828,7 +2847,9 @@ def _get_fold(env: _ExecEnv, unit: WorkUnit) -> lgs.GraphFold:
             unit.generator, unit.regime, unit.seed, n_train=unit.n_train, n_test=unit.n_test
         )
         env.fold_cache[fk] = fold
-    _write_prefit_fold_record(env.work_root, fold, unit.seed, (unit.n_train, unit.n_test))
+    _write_prefit_fold_record(
+        env.work_root, fold, unit.seed, (unit.n_train, unit.n_test), env.script_hashes
+    )
     return fold
 
 
@@ -4374,11 +4395,25 @@ def _is_full_t1_registry(registry: Sequence[lgm.CellSpec]) -> bool:
     )
 
 
+def _is_official_t1_config(
+    registry: Sequence[lgm.CellSpec],
+    n_train: int,
+    n_test: int,
+    cfg: syn.FitConfig,
+) -> bool:
+    return (
+        _is_full_t1_registry(registry)
+        and n_train == syn.B
+        and n_test == syn.N_TEST
+        and cfg == syn.DEFAULT_FIT_CONFIG
+    )
+
+
 def _resolve_publication_status(
     scan: _SeedBlockScan,
     expected_seeds: tuple[int, ...],
     *,
-    is_full_t1: bool,
+    is_official: bool,
     allow_incomplete: bool,
 ) -> tuple[str, tuple[int, ...], bool]:
     if expected_seeds not in (lgs.CONFIRM_SEEDS, lgs.DEV_SEEDS):
@@ -4392,9 +4427,9 @@ def _resolve_publication_status(
     total = len(expected_seeds)
     if k == total:
         if expected_seeds == lgs.DEV_SEEDS:
-            status = "DEV_COMPLETE" if is_full_t1 else "FIXTURE_DEV_COMPLETE"
+            status = "DEV_COMPLETE" if is_official else "FIXTURE_DEV_COMPLETE"
         else:
-            status = "COMPLETE" if is_full_t1 else "FIXTURE_COMPLETE"
+            status = "COMPLETE" if is_official else "FIXTURE_COMPLETE"
         return status, scan.complete_seeds, False
     if not allow_incomplete:
         missing_flat = [m for ms in scan.missing_by_seed.values() for m in ms]
@@ -4406,7 +4441,7 @@ def _resolve_publication_status(
         raise PublishError("not_started / insufficient: 0 complete seed blocks")
     if k < 2:
         raise PublishError(f"insufficient complete seed blocks: {k}/{total} (need >= 2)")
-    prefix = "INCOMPLETE" if is_full_t1 else "FIXTURE_INCOMPLETE"
+    prefix = "INCOMPLETE" if is_official else "FIXTURE_INCOMPLETE"
     return f"{prefix} {k}/{total}", scan.complete_seeds, True
 
 
@@ -4537,10 +4572,78 @@ def _verify_staged_ok_metrics(
             raise PublishError(f"recomputed {col} mismatch for {key}")
 
 
+_DIAG_COLS: tuple[str, ...] = (
+    "diag_rgat_skip_ratio",
+    "diag_edge_effect_ratio",
+    "diag_null_attn_mass",
+    "diag_c_raw",
+    "diag_c",
+    "diag_gamma",
+    "diag_cal_alpha",
+    "diag_cal_slope",
+    "diag_cal_intercept",
+)
+_NEURAL_DIAG_COLS = frozenset({
+    "diag_rgat_skip_ratio",
+    "diag_edge_effect_ratio",
+    "diag_null_attn_mass",
+    "diag_cal_alpha",
+    "diag_cal_slope",
+    "diag_cal_intercept",
+})
+_GATED_DIAG_COLS = frozenset({
+    "diag_c_raw",
+    "diag_c",
+    "diag_cal_alpha",
+    "diag_cal_slope",
+    "diag_cal_intercept",
+})
+_CAL_DIAG_COLS = frozenset({"diag_cal_alpha", "diag_cal_intercept"})
+
+
+def _required_diag_cols(
+    key: RowKey, spec_by_name: Mapping[str, lgm.CellSpec]
+) -> frozenset[str]:
+    reg_name, _gen, regime, _seed, cell, _cut = key
+    if reg_name == "control":
+        control_map = {
+            "head_only": _NEURAL_DIAG_COLS,
+            "MC1": _CAL_DIAG_COLS,
+            "PC3": frozenset() if regime == "noise" else _CAL_DIAG_COLS,
+        }
+        return control_map.get(cell, frozenset())
+    spec = spec_by_name[cell]
+    if spec.has_network:
+        return _NEURAL_DIAG_COLS | {"diag_gamma"} if spec.readout == "gated_linear" else _NEURAL_DIAG_COLS
+    return _GATED_DIAG_COLS
+
+
+def _verify_staged_ok_diags(
+    row: Mapping[str, str],
+    key: RowKey,
+    spec_by_name: Mapping[str, lgm.CellSpec],
+) -> None:
+    required = _required_diag_cols(key, spec_by_name)
+    for col in _DIAG_COLS:
+        raw = row.get(col, "")
+        if raw == "":
+            if col in required:
+                raise PublishError(f"missing required diagnostic {col} on {key}")
+            continue
+        try:
+            fval = float(raw)
+        except ValueError as exc:
+            raise PublishError(f"non-numeric {col}={raw!r} on {key}") from exc
+        if not math.isfinite(fval):
+            raise PublishError(f"non-finite {col}={raw!r} on {key}")
+
+
 def _reload_and_verify_staged(
     stage_dir: Path,
     expected_folds: Mapping[tuple[str, str, int], dict[str, str]],
+    spec_by_name: Mapping[str, lgm.CellSpec] | None = None,
 ) -> list[dict[str, str]]:
+    specs = {s.name: s for s in lgm.REGISTRY} if spec_by_name is None else spec_by_name
     with (stage_dir / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
         reloaded_rows = list(csv.DictReader(fh))
     with np.load(stage_dir / "arrays.npz", allow_pickle=False) as npz:
@@ -4571,6 +4674,7 @@ def _reload_and_verify_staged(
                 ref_oracle[fid] = ora_arr.copy()
             if row["status"] == _STATUS_OK:
                 _verify_staged_ok_metrics(row, key, (y_arr, ols_arr, ora_arr), npz)
+                _verify_staged_ok_diags(row, key, specs)
                 ok_keys.add(key)
         _verify_staged_identity_pairs(ok_keys, npz, expected_folds)
     return reloaded_rows
@@ -4632,6 +4736,9 @@ class _ManifestInputs:
     pub_status: str
     expected_seeds: tuple[int, ...]
     pub_seeds: tuple[int, ...]
+    n_train: int
+    n_test: int
+    fit_config: Mapping[str, object]
     registry: tuple[lgm.CellSpec, ...]
     reg_sha: str
     app: Mapping[str, CellApplicability]
@@ -4652,6 +4759,9 @@ def _build_manifest_dict(mi: _ManifestInputs) -> dict[str, object]:
         "seed_kind": "dev" if mi.expected_seeds == lgs.DEV_SEEDS else "confirm",
         "expected_seeds": list(mi.expected_seeds),
         "published_seeds": list(mi.pub_seeds),
+        "n_train": mi.n_train,
+        "n_test": mi.n_test,
+        "fit_config": dict(mi.fit_config),
         "registry": [asdict(spec) for spec in mi.registry],
         "registry_sha256": mi.reg_sha,
         "applicability": [asdict(mi.app[spec.name]) for spec in mi.registry],
@@ -4696,13 +4806,37 @@ def _build_manifest_dict(mi: _ManifestInputs) -> dict[str, object]:
     }
 
 
+def _verify_prefit_fold_record(
+    rec_path: Path,
+    computed: Mapping[str, str],
+    expected_hashes: Mapping[str, str],
+) -> dict[str, str]:
+    if not rec_path.is_file():
+        raise PublishError(f"missing pre-fit fold record {rec_path}")
+    try:
+        recorded = json.loads(rec_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise PublishError(f"corrupt pre-fit fold record {rec_path}: {exc}") from exc
+    if not isinstance(recorded, Mapping):
+        raise PublishError(f"malformed pre-fit fold record {rec_path}")
+    if recorded.get("script_hashes") != dict(expected_hashes):
+        raise PublishError(f"stale pre-fit fold record {rec_path}: script_hashes mismatch")
+    rec_row = recorded.get("row")
+    if rec_row != computed:
+        raise PublishError(
+            f"pre-fit fold record {rec_path} disagrees with regenerated fold metadata"
+        )
+    return cast(dict[str, str], rec_row)
+
+
 def _collect_fold_rows(
     work_root: Path,
     pub_seeds: Sequence[int],
     fold_meta_by_id: Mapping[tuple[str, str, int], dict[str, str]],
-    dims: tuple[int, int],
+    dims_and_hashes: tuple[tuple[int, int], Mapping[str, str]],
     fold_cache: Mapping[FoldCacheKey, lgs.GraphFold] | None = None,
 ) -> tuple[list[dict[str, str]], dict[tuple[str, str, int], dict[str, str]]]:
+    dims, expected_hashes = dims_and_hashes
     n_train, n_test = dims
     fold_rows: list[dict[str, str]] = []
     fold_by_id: dict[tuple[str, str, int], dict[str, str]] = {}
@@ -4719,18 +4853,7 @@ def _collect_fold_rows(
                     )
                     computed = fold_metadata_row(fold, seed)
                 rec_path = _fold_record_path(work_root, gen, reg, seed, dims)
-                if rec_path.is_file():
-                    try:
-                        recorded = cast(dict[str, str], json.loads(rec_path.read_text(encoding="utf-8")))
-                    except (OSError, ValueError) as exc:
-                        raise PublishError(f"corrupt pre-fit fold record {rec_path}: {exc}") from exc
-                    if recorded != computed:
-                        raise PublishError(
-                            f"pre-fit fold record {rec_path} disagrees with regenerated fold metadata"
-                        )
-                    f_row = recorded
-                else:
-                    f_row = computed
+                f_row = _verify_prefit_fold_record(rec_path, computed, expected_hashes)
                 fold_rows.append(f_row)
                 fold_by_id[fid] = f_row
     return fold_rows, fold_by_id
@@ -4741,7 +4864,7 @@ def _finalize_staged_bundle(
     mi: _ManifestInputs,
     *,
     is_incomplete: bool,
-    is_full_t1: bool,
+    is_official: bool,
 ) -> dict[str, object]:
     manifest = _build_manifest_dict(mi)
     (stage_dir / "manifest.json").write_text(
@@ -4749,7 +4872,7 @@ def _finalize_staged_bundle(
     )
     if is_incomplete:
         marker_name = "INCOMPLETE"
-    elif is_full_t1:
+    elif is_official:
         marker_name = "COMPLETE"
     else:
         marker_name = "FIXTURE_COMPLETE"
@@ -4789,14 +4912,14 @@ def publish(
     reg_sha = lgm.registry_sha256(registry)
     app = build_applicability(registry)
     app_sha, s_hashes = applicability_sha256(app), script_source_hashes()
-    is_full_t1 = _is_full_t1_registry(registry)
+    is_official = _is_official_t1_config(registry, n_train, n_test, cfg)
 
     scan = _scan_seed_blocks(
         _ScanContext(work_path, registry, mc_id, n_train, n_test, cfg, reg_sha, s_hashes, fold_cache),
         expected_seeds,
     )
     pub_status, pub_seeds, is_incomplete = _resolve_publication_status(
-        scan, expected_seeds, is_full_t1=is_full_t1, allow_incomplete=kwargs.get("allow_incomplete", False)
+        scan, expected_seeds, is_official=is_official, allow_incomplete=kwargs.get("allow_incomplete", False)
     )
 
     reg_order = {spec.name: idx for idx, spec in enumerate(registry)}
@@ -4814,15 +4937,16 @@ def publish(
         ),
     )
     fold_rows, fold_by_id = _collect_fold_rows(
-        work_path, pub_seeds, scan.fold_meta_by_id, (n_train, n_test), fold_cache
+        work_path, pub_seeds, scan.fold_meta_by_id, ((n_train, n_test), s_hashes), fold_cache
     )
+    spec_by_name = {spec.name: spec for spec in registry}
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = out_path.parent / f".tmp-publish-{out_path.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
     stage_dir.mkdir(parents=True, exist_ok=False)
     try:
         _write_staged_tables(stage_dir, pub_results, fold_rows)
-        reloaded_rows = _reload_and_verify_staged(stage_dir, fold_by_id)
+        reloaded_rows = _reload_and_verify_staged(stage_dir, fold_by_id, spec_by_name)
         verdicts = evaluate_gates(
             [r for r in reloaded_rows if r["registry"] != "control"],
             registry=registry,
@@ -4847,6 +4971,9 @@ def publish(
                 pub_status,
                 expected_seeds,
                 pub_seeds,
+                n_train,
+                n_test,
+                asdict(cfg),
                 registry,
                 reg_sha,
                 app,
@@ -4859,7 +4986,7 @@ def publish(
                 verdicts,
             ),
             is_incomplete=is_incomplete,
-            is_full_t1=is_full_t1,
+            is_official=is_official,
         )
         stage_dir.rename(out_path)
     except BaseException:

@@ -2407,6 +2407,9 @@ def _seed_synthetic_checkpoints(
     mc: lge.MachineClass | None = None,
     failed_cell: tuple[int, str, str, str, str] | None = None,
     skip_predicate: object = None,
+    n_train: int = _B_TINY,
+    n_test: int = _N_TEST_TINY,
+    cfg: syn.FitConfig = syn.DEFAULT_FIT_CONFIG,
 ) -> dict[lge.FoldCacheKey, lgs.GraphFold]:
     """Commit schema-valid synthetic checkpoints (0 SGD) for fast publish/audit tests."""
     resolved_mc = mc or lge.detect_machine_class()
@@ -2420,14 +2423,17 @@ def _seed_synthetic_checkpoints(
     folds: dict[lge.FoldCacheKey, lgs.GraphFold] = {}
     inner_folds: dict[tuple[lge.FoldCacheKey, int, int], lgs.GraphFold] = {}
     units = lge.enumerate_t1_work_units(
-        seeds, registry=registry, batch="all", n_train=_B_TINY, n_test=_N_TEST_TINY
+        seeds, registry=registry, batch="all", n_train=n_train, n_test=n_test, cfg=cfg
     )
     for unit in units:
         if callable(skip_predicate) and skip_predicate(unit):
             continue
-        fk: lge.FoldCacheKey = (unit.seed, unit.generator, unit.regime, _B_TINY, _N_TEST_TINY)
+        fk: lge.FoldCacheKey = (unit.seed, unit.generator, unit.regime, n_train, n_test)
         if fk not in folds:
-            folds[fk] = _tiny_fold(unit.generator, unit.regime, seed=unit.seed)
+            folds[fk] = lge.make_fold_for(
+                unit.generator, unit.regime, unit.seed, n_train=n_train, n_test=n_test
+            )
+            lge._write_prefit_fold_record(work_root, folds[fk], unit.seed, (n_train, n_test))
         outer_fold = folds[fk]
         if unit.kind == "inner":
             n_folds = int(dict(spec_by_name[unit.cell].options).get("xfit_folds", lge.XFIT_FOLDS))
@@ -2934,6 +2940,57 @@ class PublishAndSummaryTests(unittest.TestCase):
                     n_test=_N_TEST_TINY,
                 )
 
+        # 2. G10 vs G00 on an empty-candidate screened fold diverging must also fail publish.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root = root / "work"
+            folds = _seed_synthetic_checkpoints(work_root, sub_reg, lgs.CONFIRM_SEEDS)
+            empty_fk = next(
+                fk
+                for fk, f in folds.items()
+                if fk[1] == "screened" and lge._candidate_tier_empty(lge.fold_metadata_row(f, fk[0]))
+            )
+            g10_unit = next(
+                u
+                for u in lge.enumerate_t1_work_units(
+                    lgs.CONFIRM_SEEDS, registry=sub_reg, n_train=_B_TINY, n_test=_N_TEST_TINY
+                )
+                if u.cell == "G10"
+                and u.generator == "screened"
+                and u.regime == empty_fk[2]
+                and u.seed == empty_fk[0]
+                and u.cut == "full"
+            )
+            cdir = lge.checkpoint_dir(work_root, lge.key_digest(g10_unit, mc_id))
+            res = lge.load_checkpoint_result(cdir)
+            assert res.pred_raw is not None
+            alt_pred = (res.pred_raw + 0.05).astype(np.float64)
+            m = lge._score_metrics(
+                lge._ScoreInputs(res.regime, res.y_test, res.pred_ols_start, res.pred_oracle, alt_pred, alt_pred)
+            )
+            alt_res = replace(
+                res,
+                pred_raw=alt_pred,
+                pred_calibrated=alt_pred.copy(),
+                mse_raw=m.mse_raw,
+                mse_calibrated=m.mse_calibrated,
+                ratio=m.ratio,
+                ratio_calibrated=m.ratio_calibrated,
+                share=m.share,
+                share_calibrated=m.share_calibrated,
+            )
+            lge._stage_and_commit_checkpoint(cdir, g10_unit, alt_res, mc, (reg_sha, app_sha, s_hashes, None))
+            with self.assertRaises(lge.PublishError):
+                lge.publish(
+                    work_root,
+                    root / "out_g10",
+                    seeds=lgs.CONFIRM_SEEDS,
+                    registry=sub_reg,
+                    fold_cache=folds,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                )
+
     def test_scan_work_machine_classes_ignores_dot_directories(self) -> None:
         sub_reg = tuple(lgm.cell_spec(n) for n in ("A00", "R1"))
         with tempfile.TemporaryDirectory() as tmp:
@@ -3174,6 +3231,167 @@ class PublishAndSummaryTests(unittest.TestCase):
             self.assertLessEqual(p_out_p, 1, f"publish retained {p_out_p} live outer folds")
             self.assertEqual(p_in_p, 0, f"publish retained {p_in_p} live inner folds")
             self.assertEqual(calls_p, 24)
+
+    def test_full_registry_tiny_fixture_is_not_official_and_prod_dims_are_official(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Full 29-cell registry with tiny dimensions must get FIXTURE_DEV_COMPLETE (never DEV_COMPLETE).
+            work_tiny = root / "work_tiny"
+            folds_tiny = _seed_synthetic_checkpoints(work_tiny, lgm.REGISTRY, lgs.DEV_SEEDS)
+            out_tiny = root / "out_tiny"
+            m_tiny = lge.publish(
+                work_tiny,
+                out_tiny,
+                seeds=lgs.DEV_SEEDS,
+                registry=lgm.REGISTRY,
+                fold_cache=folds_tiny,
+                n_train=_B_TINY,
+                n_test=_N_TEST_TINY,
+            )
+            self.assertEqual(m_tiny["publication_status"], "FIXTURE_DEV_COMPLETE")
+            self.assertEqual(m_tiny["n_train"], _B_TINY)
+            self.assertEqual(m_tiny["n_test"], _N_TEST_TINY)
+            self.assertEqual(m_tiny["fit_config"], asdict(syn.DEFAULT_FIT_CONFIG))
+            self.assertTrue((out_tiny / "FIXTURE_COMPLETE").is_file())
+            self.assertFalse((out_tiny / "COMPLETE").exists())
+
+            # 2. Full 29-cell registry with production dims & DEFAULT_FIT_CONFIG gets official DEV_COMPLETE.
+            work_prod = root / "work_prod"
+            folds_prod = _seed_synthetic_checkpoints(
+                work_prod, lgm.REGISTRY, lgs.DEV_SEEDS, n_train=syn.B, n_test=syn.N_TEST, cfg=syn.DEFAULT_FIT_CONFIG
+            )
+            out_prod = root / "out_prod"
+            m_prod = lge.publish(
+                work_prod,
+                out_prod,
+                seeds=lgs.DEV_SEEDS,
+                registry=lgm.REGISTRY,
+                fold_cache=folds_prod,
+                n_train=syn.B,
+                n_test=syn.N_TEST,
+                cfg=syn.DEFAULT_FIT_CONFIG,
+            )
+            self.assertEqual(m_prod["publication_status"], "DEV_COMPLETE")
+            self.assertTrue((out_prod / "COMPLETE").is_file())
+            self.assertFalse((out_prod / "FIXTURE_COMPLETE").exists())
+
+            # 3. Same 29 names with one altered option gets FIXTURE_DEV_COMPLETE even at production dims.
+            alt_reg = tuple(
+                replace(s, options=(("heads", 3),)) if s.name == "S-h2" else s
+                for s in lgm.REGISTRY
+            )
+            work_alt = root / "work_alt"
+            folds_alt = _seed_synthetic_checkpoints(
+                work_alt, alt_reg, lgs.DEV_SEEDS, n_train=syn.B, n_test=syn.N_TEST, cfg=syn.DEFAULT_FIT_CONFIG
+            )
+            out_alt = root / "out_alt"
+            m_alt = lge.publish(
+                work_alt,
+                out_alt,
+                seeds=lgs.DEV_SEEDS,
+                registry=alt_reg,
+                fold_cache=folds_alt,
+                n_train=syn.B,
+                n_test=syn.N_TEST,
+                cfg=syn.DEFAULT_FIT_CONFIG,
+            )
+            self.assertEqual(m_alt["publication_status"], "FIXTURE_DEV_COMPLETE")
+            self.assertTrue((out_alt / "FIXTURE_COMPLETE").is_file())
+
+    def test_prefit_fold_record_missing_fails_publish_and_stale_code_record_refreshes(self) -> None:
+        sub_reg = tuple(lgm.cell_spec(n) for n in ("A00", "R1"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root = root / "work"
+            folds = _seed_synthetic_checkpoints(work_root, sub_reg, lgs.DEV_SEEDS)
+
+            # 1. Deleting a pre-fit fold record must fail publish (no silent regeneration bypass).
+            rec = lge._fold_record_path(work_root, "known1hop", "strong", 5, (_B_TINY, _N_TEST_TINY))
+            self.assertTrue(rec.is_file())
+            orig_bytes = rec.read_bytes()
+            rec.unlink()
+            with self.assertRaisesRegex(lge.PublishError, "pre-fit fold record"):
+                lge.publish(
+                    work_root,
+                    root / "out_missing",
+                    seeds=lgs.DEV_SEEDS,
+                    registry=sub_reg,
+                    fold_cache=folds,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                )
+
+            # 2. A stale record from outdated script_hashes is refused by publish until refreshed by run_work_units.
+            rec.write_text(
+                json.dumps({"schema_version": 1, "script_hashes": {"lg_synthetic.py": "0" * 64}, "row": {}}),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(lge.PublishError, "pre-fit fold record"):
+                lge.publish(
+                    work_root,
+                    root / "out_stale",
+                    seeds=lgs.DEV_SEEDS,
+                    registry=sub_reg,
+                    fold_cache=folds,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                )
+
+            # Re-running a unit on that fold refreshes the stale record for current script_hashes.
+            u_r1 = next(
+                u
+                for u in lge.enumerate_t1_work_units(
+                    (5,), registry=sub_reg, n_train=_B_TINY, n_test=_N_TEST_TINY
+                )
+                if u.generator == "known1hop" and u.regime == "strong" and u.cell == "R1"
+            )
+            lge.run_work_units([u_r1], work_root, registry=sub_reg, fold_cache=dict(folds))
+            self.assertEqual(rec.read_bytes(), orig_bytes)
+            manifest = lge.publish(
+                work_root,
+                root / "out_refreshed",
+                seeds=lgs.DEV_SEEDS,
+                registry=sub_reg,
+                fold_cache=folds,
+                n_train=_B_TINY,
+                n_test=_N_TEST_TINY,
+            )
+            self.assertEqual(manifest["publication_status"], "FIXTURE_DEV_COMPLETE")
+
+    def test_publish_rejects_missing_required_diag_before_rename(self) -> None:
+        sub_reg = tuple(lgm.cell_spec(n) for n in ("A00", "A0M"))
+        mc = lge.detect_machine_class()
+        mc_id = lge.machine_class_id(mc)
+        reg_sha = lgm.registry_sha256(sub_reg)
+        app_sha = lge.applicability_sha256(lge.build_applicability(sub_reg))
+        s_hashes = lge.script_source_hashes()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root = root / "work"
+            folds = _seed_synthetic_checkpoints(work_root, sub_reg, lgs.DEV_SEEDS)
+            a0m_unit = next(
+                u
+                for u in lge.enumerate_t1_work_units(
+                    lgs.DEV_SEEDS, registry=sub_reg, n_train=_B_TINY, n_test=_N_TEST_TINY
+                )
+                if u.cell == "A0M" and u.kind == "derived" and u.cut == "full" and u.seed == 5
+            )
+            cdir = lge.checkpoint_dir(work_root, lge.key_digest(a0m_unit, mc_id))
+            res = lge.load_checkpoint_result(cdir)
+            bad_res = replace(res, diag_c=None)
+            lge._stage_and_commit_checkpoint(cdir, a0m_unit, bad_res, mc, (reg_sha, app_sha, s_hashes, None))
+            out_dir = root / "out_bad_diag"
+            with self.assertRaisesRegex(lge.PublishError, "diag_c"):
+                lge.publish(
+                    work_root,
+                    out_dir,
+                    seeds=lgs.DEV_SEEDS,
+                    registry=sub_reg,
+                    fold_cache=folds,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                )
+            self.assertFalse(out_dir.exists(), "failed staged publish must not leave output directory")
 
 
 if __name__ == "__main__":

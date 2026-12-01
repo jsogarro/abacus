@@ -80,6 +80,16 @@ _FULL_T1_CELL_NAMES: tuple[str, ...] = (
     "S-anchor",
     "S-mlp",
 )
+_FULL_T1_REGISTRY_SHA256 = "6a0064c1a6a83532f52ca06a6f3100b8ecd90ef3edb6ea35fbeea93407671191"
+_PROD_N_TRAIN = 109
+_PROD_N_TEST = 500
+_PROD_FIT_CONFIG: Mapping[str, object] = {
+    "epochs": 20,
+    "lr": 0.003,
+    "weight_decay": 0.1,
+    "dropout": 0.1,
+    "hidden": 16,
+}
 _VALID_STATUSES = frozenset({"ok", "failed_nonfinite", "failed_error"})
 _OK_ARRAYS: tuple[str, ...] = ("y_test", "pred_ols_start", "pred_oracle", "pred_raw", "pred_calibrated")
 _FAILED_ARRAYS: tuple[str, ...] = ("y_test", "pred_ols_start", "pred_oracle")
@@ -251,19 +261,42 @@ _COMPLETE_STATUS_RULES: Mapping[str, tuple[bool, tuple[int, ...], str]] = {
 }
 
 
+def _manifest_is_official(manifest: Mapping[str, object]) -> bool:
+    registry = cast(Sequence[Mapping[str, object]], manifest.get("registry", ()))
+    n_train = manifest.get("n_train")
+    n_test = manifest.get("n_test")
+    fit_cfg = manifest.get("fit_config")
+    if type(n_train) is not int or n_train <= 0 or type(n_test) is not int or n_test <= 0:
+        raise AuditError("manifest missing valid integer n_train / n_test")
+    if not isinstance(fit_cfg, Mapping):
+        raise AuditError("manifest missing fit_config mapping")
+    is_full_t1 = (
+        tuple(str(s["name"]) for s in registry) == _FULL_T1_CELL_NAMES
+        and manifest.get("registry_sha256") == _FULL_T1_REGISTRY_SHA256
+    )
+    return (
+        is_full_t1
+        and n_train == _PROD_N_TRAIN
+        and n_test == _PROD_N_TEST
+        and dict(fit_cfg) == dict(_PROD_FIT_CONFIG)
+    )
+
+
 def _check_incomplete_marker(
     bundle_dir: Path,
     pub_status: str,
     pub_seeds: tuple[int, ...],
     *,
-    is_full_t1: bool,
+    is_official: bool,
     allow_incomplete: bool,
 ) -> None:
     is_fixture = pub_status.startswith("FIXTURE_INCOMPLETE ")
-    if is_fixture and is_full_t1:
-        raise AuditError("FIXTURE_INCOMPLETE is only for reduced-registry fixtures")
-    if not is_fixture and not is_full_t1:
-        raise AuditError("official INCOMPLETE status requires the full 29-cell T1 registry")
+    if is_fixture and is_official:
+        raise AuditError("FIXTURE_INCOMPLETE is only for non-production or reduced-registry fixtures")
+    if not is_fixture and not is_official:
+        raise AuditError(
+            "official INCOMPLETE status requires canonical 29-cell T1 registry and production dimensions/config"
+        )
     k = _parse_incomplete_count(pub_status, "FIXTURE_INCOMPLETE" if is_fixture else "INCOMPLETE")
     if len(pub_seeds) != k or not set(pub_seeds).issubset(set(_CONFIRM_SEEDS)):
         raise AuditError(
@@ -278,24 +311,25 @@ def _check_manifest_markers(
     bundle_dir: Path, manifest: Mapping[str, object], *, allow_incomplete: bool
 ) -> None:
     pub_status = str(manifest.get("publication_status", ""))
-    registry = cast(Sequence[Mapping[str, object]], manifest.get("registry", ()))
-    is_full_t1 = tuple(str(s["name"]) for s in registry) == _FULL_T1_CELL_NAMES
+    is_official = _manifest_is_official(manifest)
     raw_seeds = cast(Sequence[int], manifest.get("published_seeds", ()))
     pub_seeds = tuple(sorted(int(s) for s in raw_seeds))
     if len(pub_seeds) != len(set(pub_seeds)):
         raise AuditError("duplicate seed in manifest published_seeds")
 
     if pub_status in _COMPLETE_STATUS_RULES:
-        want_full, want_seeds, marker = _COMPLETE_STATUS_RULES[pub_status]
-        if is_full_t1 != want_full:
-            raise AuditError(f"publication_status {pub_status!r} disagrees with registry completeness")
+        want_official, want_seeds, marker = _COMPLETE_STATUS_RULES[pub_status]
+        if is_official != want_official:
+            raise AuditError(
+                f"publication_status {pub_status!r} disagrees with canonical registry / production config"
+            )
         if pub_seeds != want_seeds:
             raise AuditError(f"{pub_status} bundle must hold seeds {want_seeds}, got {pub_seeds}")
         _require_exclusive_marker(bundle_dir, marker)
         return
     if pub_status.startswith(("INCOMPLETE ", "FIXTURE_INCOMPLETE ")):
         _check_incomplete_marker(
-            bundle_dir, pub_status, pub_seeds, is_full_t1=is_full_t1, allow_incomplete=allow_incomplete
+            bundle_dir, pub_status, pub_seeds, is_official=is_official, allow_incomplete=allow_incomplete
         )
         return
     raise AuditError(f"unrecognized publication_status {pub_status!r}")
