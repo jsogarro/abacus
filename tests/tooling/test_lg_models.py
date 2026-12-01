@@ -913,5 +913,80 @@ class OptimizerGroupTests(unittest.TestCase):
             self.assertTrue(torch.equal(head.state_dict()[k], before), f"head.{k} moved despite freeze")
 
 
+class HARAndInputNormTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_har_encoder_shape_means_causality_and_params(self) -> None:
+        torch.manual_seed(40)
+        enc = lgm.HARLagEncoder(in_features=6, hidden=16)
+        self.assertEqual(_param_count(enc), 4 * 6 * 16 + 16)
+        x = torch.randn(3, 31, 4, 6)
+        out = enc(x)
+        self.assertEqual(tuple(out.shape), (3, 31, 4, 16))
+
+        # Verify exact (1, 3, 6, 12)-step window means at the origin step with an identity linear map.
+        enc_id = lgm.HARLagEncoder(in_features=2, hidden=8)
+        with torch.no_grad():
+            enc_id.proj.weight.copy_(torch.eye(8))
+            enc_id.proj.bias.zero_()
+        x2 = torch.randn(2, 31, 3, 2)
+        got_origin = enc_id(x2)[:, -1]  # [2, 3, 8]
+        expected_parts = [x2[:, -w:].mean(dim=1) for w in (1, 3, 6, 12)]
+        torch.testing.assert_close(got_origin, torch.cat(expected_parts, dim=-1), atol=1e-6, rtol=1e-6)
+
+        # Causality guard 3: future steps > t do not change output at <= t.
+        base = enc(x)
+        for t in (0, 5, 11, 29):
+            pert = x.clone()
+            pert[:, t + 1 :] = torch.randn_like(pert[:, t + 1 :]) * 50.0
+            self.assertTrue(torch.equal(base[:, : t + 1], enc(pert)[:, : t + 1]))
+
+    def test_revin_channel_zero_preserves_other_channels_and_handles_constant_window(self) -> None:
+        torch.manual_seed(41)
+        x = torch.randn(3, 31, 4, 6)
+        x[:, :, :, 1] = 1.0
+        x[:, :, 2, 0] = 5.0   # constant observed node
+        x[:, :, 3, 1] = 0.0   # unobserved node throughout
+        normed = lgm.normalize_revin_channel_zero(x)
+        self.assertTrue(torch.isfinite(normed).all())
+        # Channels 1..5 are untouched bit-for-bit.
+        self.assertTrue(torch.equal(normed[..., 1:], x[..., 1:]))
+        # Non-constant nodes have zero mean and unit population SD across each window.
+        for node in (0, 1, 3):
+            v = normed[:, :, node, 0]
+            torch.testing.assert_close(v.mean(dim=1), torch.zeros(3), atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(v.std(dim=1, correction=0), torch.ones(3), atol=1e-5, rtol=1e-5)
+        # Constant window maps to exact zero while staying observed (ch 1 == 1.0).
+        self.assertTrue(torch.equal(normed[:, :, 2, 0], torch.zeros(3, 31)))
+        self.assertTrue(torch.equal(normed[:, :, 2, 1], torch.ones(3, 31)))
+        self.assertTrue(torch.equal(normed[:, :, 3, 1], torch.zeros(3, 31)))
+
+    def test_variable_skip_readouts_and_i3_init(self) -> None:
+        torch.manual_seed(42)
+        for d in (16, 24, 32):
+            flex = lgm.FlexMLPDecoder(31 + d, d)
+            res = lgm.ResidualMLPReadout(d, in_width=31 + d)
+            hop = lgm.HopwiseMLPDecoder(d, in_width=31 + 2 * d)
+            for mod, width in ((flex, 31 + d), (res, 31 + d), (hop, 31 + 2 * d)):
+                z = torch.randn(2, 4, width)
+                self.assertTrue(torch.equal(mod(z), torch.zeros(2, 4)))
+                with self.assertRaises(ValueError):
+                    mod(torch.randn(2, 4, width + 1))
+
+        # I=i3 initialises final output weight(s) with std=1e-3 and keeps bias zero.
+        res_i3 = lgm.ResidualMLPReadout(16)
+        torch.manual_seed(43)
+        lgm.apply_readout_init(res_i3, "i3")
+        self.assertTrue(bool((res_i3.linear.out.weight != 0).any()))
+        self.assertTrue(bool((res_i3.mlp.out.weight != 0).any()))
+        self.assertLess(float(res_i3.linear.out.weight.detach().abs().max()), 0.05)
+        self.assertTrue(torch.equal(res_i3.linear.out.bias, torch.zeros(1)))
+        self.assertTrue(torch.equal(res_i3.mlp.out.bias, torch.zeros(1)))
+
+        with self.assertRaises(ValueError):
+            lgm.apply_readout_init(lgm.GatedLinearReadout(32), "i3")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -47,8 +47,11 @@ import d066_synthetic as syn  # noqa: E402
 import lg_synthetic as lgs  # noqa: E402
 
 __all__ = (
+    "HAR_WINDOWS",
     "OUT_WEIGHT_DECAY",
+    "READOUT_I3_STD",
     "REGISTRY",
+    "REVIN_EPS",
     "VALID_PC2_VARIANTS",
     "VALID_REGISTRIES",
     "VALID_STATUSES",
@@ -60,21 +63,29 @@ __all__ = (
     "DirectLagSTGNN",
     "DirectLagStack",
     "EdgeAttrSTGNN",
+    "FlexMLPDecoder",
     "GatedLinearReadout",
+    "HARLagEncoder",
     "HopwiseMLPDecoder",
     "HopwiseSTGNN",
     "LinearReadout",
     "ResidualMLPReadout",
     "SignPreservingTCN",
     "ValueLagExtractor",
+    "apply_readout_init",
     "build_cell",
     "build_edge_attr",
     "cell_param_groups",
     "cell_spec",
     "extract_value_lags",
     "make_cell_optimizer",
+    "normalize_revin_channel_zero",
     "registry_sha256",
 )
+
+HAR_WINDOWS: tuple[int, ...] = (1, 3, 6, 12)
+REVIN_EPS: float = 1e-8
+READOUT_I3_STD: float = 1e-3
 
 
 class CausalLinearLagEncoder(nn.Module):
@@ -121,6 +132,51 @@ class SignPreservingTCN(CausalTCN):
         return hidden.reshape(batch, nodes, -1, time).permute(0, 3, 1, 2)
 
 
+class HARLagEncoder(nn.Module):
+    """Causal multi-horizon (1, 3, 6, 12) window means per channel followed by a linear map."""
+
+    def __init__(
+        self,
+        in_features: int,
+        hidden: int = HIDDEN_WIDTH,
+        *,
+        windows: tuple[int, ...] = HAR_WINDOWS,
+    ) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.hidden = hidden
+        self.windows = windows
+        self.proj = nn.Linear(len(windows) * in_features, hidden)
+
+    def forward(self, x: Tensor) -> Tensor:
+        if x.dim() != 4 or x.shape[-1] != self.in_features:
+            raise ValueError(f"expected input of shape [batch, time, nodes, {self.in_features}]")
+        time = x.shape[1]
+        zeros = torch.zeros((x.shape[0], 1, x.shape[2], x.shape[3]), dtype=x.dtype, device=x.device)
+        csum = torch.cat([zeros, x.cumsum(dim=1)], dim=1)
+        idx = torch.arange(1, time + 1, device=x.device)
+        parts: list[Tensor] = []
+        for w in self.windows:
+            start = (idx - w).clamp_min(0)
+            denom = (idx - start).to(x.dtype)[None, :, None, None]
+            parts.append((csum[:, 1:] - csum[:, start]) / denom)
+        out: Tensor = self.proj(torch.cat(parts, dim=-1))
+        return out
+
+
+def normalize_revin_channel_zero(x: Tensor) -> Tensor:
+    """Per-window, per-node standardisation of channel 0 only; sd < 1e-8 maps to 0."""
+    if x.dim() != 4 or x.shape[-1] < 1:
+        raise ValueError("expected input of shape [batch, time, nodes, features >= 1]")
+    vals = x[..., VALUE]
+    mean = vals.mean(dim=1, keepdim=True)
+    sd = vals.std(dim=1, correction=0, keepdim=True)
+    low_var = sd < REVIN_EPS
+    safe_sd = torch.where(low_var, torch.ones_like(sd), sd)
+    normed = torch.where(low_var, torch.zeros_like(vals), (vals - mean) / safe_sd)
+    return torch.cat([normed.unsqueeze(-1), x[..., 1:]], dim=-1)
+
+
 class LinearReadout(nn.Module):
     """Zero-initialised linear graph readout: ``[B, N, width]`` to ``[B, N]``."""
 
@@ -154,29 +210,13 @@ class GatedLinearReadout(nn.Module):
         return self.gamma * out.squeeze(-1)
 
 
-class ResidualMLPReadout(nn.Module):
-    """Sum of a zero-init linear readout and a parallel v1 MLPDecoder."""
+class FlexMLPDecoder(nn.Module):
+    """MLP decoder with configurable input width (e.g. ``31 + d`` for ``E=dir``), zero at init."""
 
-    def __init__(self, hidden: int, *, dropout: float = 0.0) -> None:
+    def __init__(self, in_width: int, hidden: int, *, dropout: float = 0.0) -> None:
         super().__init__()
-        self.width = 2 * hidden
-        self.linear = LinearReadout(2 * hidden)
-        self.mlp = MLPDecoder(hidden, dropout=dropout)
-
-    def forward(self, z: Tensor) -> Tensor:
-        if z.shape[-1] != self.width:
-            raise ValueError(f"expected readout input width {self.width}, got {z.shape[-1]}")
-        out: Tensor = self.linear(z) + self.mlp(z)
-        return out
-
-
-class HopwiseMLPDecoder(nn.Module):
-    """MLP decoder over ``[h0 || h1 || h2]``: ``[B, N, 3H]`` to ``[B, N]``, zero at init."""
-
-    def __init__(self, hidden: int, *, dropout: float = 0.0) -> None:
-        super().__init__()
-        self.width = 3 * hidden
-        self.hidden = nn.Linear(3 * hidden, hidden)
+        self.width = in_width
+        self.hidden = nn.Linear(in_width, hidden)
         self.out = nn.Linear(hidden, 1)
         self.dropout = nn.Dropout(dropout)
         nn.init.zeros_(self.out.weight)
@@ -188,6 +228,71 @@ class HopwiseMLPDecoder(nn.Module):
         hidden: Tensor = functional.elu(self.hidden(z))
         out: Tensor = self.out(self.dropout(hidden))
         return out.squeeze(-1)
+
+
+class ResidualMLPReadout(nn.Module):
+    """Sum of a zero-init linear readout and a parallel zero-init MLP decoder."""
+
+    def __init__(self, hidden: int, *, dropout: float = 0.0, in_width: int | None = None) -> None:
+        super().__init__()
+        width = 2 * hidden if in_width is None else in_width
+        self.width = width
+        self.linear = LinearReadout(width)
+        self.mlp: nn.Module = (
+            MLPDecoder(hidden, dropout=dropout)
+            if width == 2 * hidden
+            else FlexMLPDecoder(width, hidden, dropout=dropout)
+        )
+
+    def forward(self, z: Tensor) -> Tensor:
+        if z.shape[-1] != self.width:
+            raise ValueError(f"expected readout input width {self.width}, got {z.shape[-1]}")
+        out: Tensor = self.linear(z) + self.mlp(z)
+        return out
+
+
+class HopwiseMLPDecoder(nn.Module):
+    """MLP decoder over ``[h0 || h1 || h2]``: ``[B, N, in_width]`` to ``[B, N]``, zero at init."""
+
+    def __init__(self, hidden: int, *, dropout: float = 0.0, in_width: int | None = None) -> None:
+        super().__init__()
+        width = 3 * hidden if in_width is None else in_width
+        self.width = width
+        self.hidden = nn.Linear(width, hidden)
+        self.out = nn.Linear(hidden, 1)
+        self.dropout = nn.Dropout(dropout)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, z: Tensor) -> Tensor:
+        if z.shape[-1] != self.width:
+            raise ValueError(f"expected readout input width {self.width}, got {z.shape[-1]}")
+        hidden: Tensor = functional.elu(self.hidden(z))
+        out: Tensor = self.out(self.dropout(hidden))
+        return out.squeeze(-1)
+
+
+def apply_readout_init(decoder: nn.Module, init_mode: str) -> None:
+    """Apply readout output-layer initialisation: ``z`` (zero) or ``i3`` (N(0, 1e-3^2))."""
+    if init_mode == "z":
+        return
+    if init_mode != "i3":
+        raise ValueError(f"unknown readout init_mode {init_mode!r}")
+    if isinstance(decoder, GatedLinearReadout):
+        raise ValueError("I=i3 is not defined for GatedLinearReadout (collapse rule C5)")
+    targets: list[nn.Linear] = []
+    if isinstance(decoder, ResidualMLPReadout):
+        targets.append(decoder.linear.out)
+        if isinstance(decoder.mlp, (MLPDecoder, FlexMLPDecoder)):
+            targets.append(decoder.mlp.out)
+    elif isinstance(decoder, (MLPDecoder, FlexMLPDecoder, LinearReadout, HopwiseMLPDecoder)):
+        targets.append(decoder.out)
+    else:
+        raise ValueError(f"unsupported decoder type for apply_readout_init: {type(decoder).__name__}")
+    with torch.no_grad():
+        for layer in targets:
+            nn.init.normal_(layer.weight, mean=0.0, std=READOUT_I3_STD)
+            nn.init.zeros_(layer.bias)
 
 
 def build_edge_attr(edge_q: Tensor, edge_sign: Tensor) -> Tensor:
