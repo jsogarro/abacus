@@ -25,6 +25,7 @@
 !/scripts/diagnostics/d066_remedies.py
 !/scripts/diagnostics/d066_synthetic.py
 !/scripts/diagnostics/lg_audit.py
+!/scripts/diagnostics/lg_registry.py
 !/scripts/diagnostics/lg_experiment.py
 !/scripts/diagnostics/lg_models.py
 !/scripts/diagnostics/lg_synthetic.py
