@@ -33,6 +33,8 @@ SCREEN_CHECK_SEEDS: tuple[int, ...] = tuple(range(1000, 1200))
 TIER_CORE = 0
 TIER_CANDIDATE = 1
 VALID_TIERS = frozenset({"single", "core", "merged10", "merged20", "two"})
+VALID_A3_EDGE_SETS = frozenset({"c", "q", "m", "t", "none", "zero", "true", "rand", "k2", "k3", "rk2", "rk3"})
+SCREENED_LIKE_GENERATORS = frozenset({"screened", "nonlin"})
 
 TWOHOP_COEF: dict[str, float] = {"noise": 0.0, "moderate": 0.7, "strong": 1.4}
 _D066_KIND_TO_REGIME: dict[str, str] = {"noise": "noise", "signal": "moderate", "strong": "strong"}
@@ -66,6 +68,18 @@ class GraphEdges(NamedTuple):
 
 
 @dataclass(frozen=True)
+class ScreenStats:
+    """Train-only screen statistics for all 29 candidates (stored outside ``fold_sha256``)."""
+
+    candidates: tuple[int, ...]
+    t_stat: np.ndarray
+    p_val: np.ndarray
+    q_val: np.ndarray
+    sign: np.ndarray
+    sha256: str
+
+
+@dataclass(frozen=True)
 class GraphFold:
     x_train: Tensor
     x_test: Tensor
@@ -86,6 +100,7 @@ class GraphFold:
     generator: str
     fold_sha256: str
     y_test_sha256: str
+    screen_stats: ScreenStats | None = None
 
     def __post_init__(self) -> None:
         _validate_edge_structure(self.edge_index, self.edge_tier)
@@ -125,6 +140,7 @@ class _FoldInputs:
     edge_sign: Tensor | None
     kind: str
     generator: str
+    screen_stats: ScreenStats | None = None
 
 
 def _build_fold(parts: _FoldInputs) -> GraphFold:
@@ -170,7 +186,21 @@ def _build_fold(parts: _FoldInputs) -> GraphFold:
         generator=parts.generator,
         fold_sha256=h.hexdigest(),
         y_test_sha256=y_sha,
+        screen_stats=parts.screen_stats,
     )
+
+
+def heldout_sha256(fold: GraphFold) -> str:
+    """SHA-256 over the ordered held-out inputs and targets (used to pair cross-B contrasts)."""
+    h = hashlib.sha256()
+    h.update(f"generator={fold.generator};kind={fold.kind};".encode())
+    for name, val in (
+        ("x_test", fold.x_test),
+        ("f_test", fold.f_test),
+        ("y_test", np.ascontiguousarray(fold.y_test, dtype=np.float64)),
+    ):
+        _array_or_tensor_bytes(h, name, val)
+    return h.hexdigest()
 
 
 def oracle_predict(fold: GraphFold) -> np.ndarray:
@@ -183,6 +213,18 @@ def oracle_predict(fold: GraphFold) -> np.ndarray:
 
 def oracle_mse(fold: GraphFold) -> float:
     return syn._mse(oracle_predict(fold), fold.y_test)
+
+
+def ols_start_predict(fold: GraphFold) -> np.ndarray:
+    """Train-only OLS on ``[1, f_train]`` evaluated on the test rows."""
+    a = np.column_stack([np.ones(len(fold.y_train)), fold.f_train])
+    coef = np.linalg.lstsq(a, fold.y_train, rcond=None)[0]
+    b = np.column_stack([np.ones(len(fold.y_test)), fold.f_test])
+    return b @ coef
+
+
+def ols_start_mse(fold: GraphFold) -> float:
+    return syn._mse(ols_start_predict(fold), fold.y_test)
 
 
 def from_d066(fold: syn.Fold) -> GraphFold:
@@ -414,19 +456,51 @@ class TierScreen(NamedTuple):
     fallback: int | None
 
 
+def _screen_stats_from_t_p(t_stat: np.ndarray, p_vals: np.ndarray) -> ScreenStats:
+    t_arr = np.ascontiguousarray(t_stat, dtype=np.float64)
+    p_arr = np.ascontiguousarray(p_vals, dtype=np.float64)
+    q_arr = np.ascontiguousarray(bh_adjust(p_arr), dtype=np.float64)
+    sign_arr = np.ascontiguousarray(np.sign(t_arr), dtype=np.float64)
+    candidates = tuple(range(1, int(t_arr.shape[0]) + 1))
+    h = hashlib.sha256()
+    h.update(f"candidates={candidates};".encode())
+    for name, arr in (("t", t_arr), ("p", p_arr), ("q", q_arr), ("sign", sign_arr)):
+        _array_or_tensor_bytes(h, name, arr)
+    return ScreenStats(
+        candidates=candidates,
+        t_stat=t_arr,
+        p_val=p_arr,
+        q_val=q_arr,
+        sign=sign_arr,
+        sha256=h.hexdigest(),
+    )
+
+
+def _tiers_from_stats(stats: ScreenStats) -> TierScreen:
+    core = tuple(i for i in range(len(stats.q_val)) if stats.q_val[i] <= 0.05)
+    if core:
+        fallback: int | None = None
+        candidate = tuple(i for i in range(len(stats.q_val)) if 0.05 < stats.q_val[i] <= 0.20)
+    else:
+        fallback = int(np.argmin(stats.p_val))
+        candidate = tuple(i for i in range(len(stats.q_val)) if 0.05 < stats.q_val[i] <= 0.20 and i != fallback)
+    return TierScreen(q=stats.q_val, sign=stats.sign, core=core, candidate=candidate, fallback=fallback)
+
+
+def compute_screen_stats(
+    f_train: np.ndarray, y_train: np.ndarray, cand_train: np.ndarray
+) -> ScreenStats:
+    """Compute train-only ``ScreenStats`` for all candidate columns from one ``conditional_t_stats`` call."""
+    resid_y = residualise_on_head(f_train, y_train)
+    resid_c = residualise_on_head(f_train, cand_train)
+    t_stat, p_vals = conditional_t_stats(resid_y, resid_c)
+    return _screen_stats_from_t_p(t_stat, p_vals)
+
+
 def screen_tiers(resid_train: np.ndarray, cand_resid_train: np.ndarray) -> TierScreen:
     """BH tier screen over train-only residuals: core (q <= .05), candidate (.05 < q <= .20), or fallback."""
     t_stat, p_vals = conditional_t_stats(resid_train, cand_resid_train)
-    q = bh_adjust(p_vals)
-    sign = np.sign(t_stat)
-    core = tuple(i for i in range(len(q)) if q[i] <= 0.05)
-    if core:
-        fallback: int | None = None
-        candidate = tuple(i for i in range(len(q)) if 0.05 < q[i] <= 0.20)
-    else:
-        fallback = int(np.argmin(p_vals))
-        candidate = tuple(i for i in range(len(q)) if 0.05 < q[i] <= 0.20 and i != fallback)
-    return TierScreen(q=q, sign=sign, core=core, candidate=candidate, fallback=fallback)
+    return _tiers_from_stats(_screen_stats_from_t_p(t_stat, p_vals))
 
 
 def build_screened_edges(
@@ -515,9 +589,8 @@ def make_screened_fold(
     x_tr, f_tr, y_tr, o_tr, _, cand_tr = _draw_screened_split(rng_train, n_train, beta)
     x_te, f_te, y_te, o_te, planted_te, _ = _draw_screened_split(rng_test, n_test, beta)
 
-    resid_y = residualise_on_head(f_tr, y_tr)
-    resid_c = residualise_on_head(f_tr, cand_tr)
-    screen = screen_tiers(resid_y, resid_c)
+    stats = compute_screen_stats(f_tr, y_tr, cand_tr)
+    screen = _tiers_from_stats(stats)
     edge_index, edge_tier, edge_is_true, edge_is_fallback, edge_q, edge_sign = build_screened_edges(
         screen, beta
     )
@@ -539,6 +612,7 @@ def make_screened_fold(
         edge_sign=edge_sign,
         kind=kind,
         generator="screened",
+        screen_stats=stats,
     ))
 
 
@@ -852,4 +926,440 @@ def format_screen_check(result: ScreenCheckResult) -> str:
             band = f"<= {c.upper}"
         lines.append(f"| {c.name} | {c.observed:.4f} | {band} | {'PASS' if c.passed else 'MISS'} |")
     return "\n".join(lines) + "\n"
+
+
+def frozen_edge_universe(generator: str, n_nodes: int = syn.N) -> dict[int, tuple[int, ...]]:
+    """Frozen per-target source universe for A3 graph controls (Section 7.7)."""
+    if generator in ("screened", "nonlin", "known1hop", "falseedge"):
+        return {syn.CPI: tuple(range(1, n_nodes))}
+    if generator == "twohop":
+        return {tgt: tuple(src for src in range(n_nodes) if src != tgt) for tgt in range(4)}
+    raise ValueError(f"unknown generator {generator!r}")
+
+
+def random_edge_permutations(
+    generator: str,
+    regime: str,
+    seed: int,
+    draw: int,
+    *,
+    n_nodes: int = syn.N,
+) -> dict[int, tuple[int, ...]]:
+    """Label-free full permutation of each target's frozen universe per ``(generator, regime, seed, draw)``."""
+    universe = frozen_edge_universe(generator, n_nodes)
+    rng = np.random.default_rng(stream_seed(f"draw:{generator}:{regime}:{draw}", seed))
+    return {
+        tgt: tuple(int(v) for v in rng.permutation(universe[tgt]))
+        for tgt in sorted(universe)
+    }
+
+
+def top_k_sources(stats: ScreenStats, k: int) -> tuple[int, ...]:
+    """CPI's ``k`` largest ``|t|`` candidate nodes; ties (including ``±inf``) broken by lower index."""
+    if k < 1 or k > len(stats.candidates):
+        raise ValueError(f"k must be in [1, {len(stats.candidates)}], got {k}")
+    order = np.argsort(-np.abs(stats.t_stat), kind="mergesort")[:k]
+    return tuple(stats.candidates[int(idx)] for idx in order)
+
+
+def true_edge_pairs(generator: str, regime: str) -> tuple[tuple[int, int], ...]:
+    """Planted edges from the generator's true signal definition (never ``fold.edge_is_true``)."""
+    if regime == "noise":
+        return ()
+    if generator == "screened":
+        beta = _screened_beta(regime)
+        return tuple((int(idx) + 1, syn.CPI) for idx in np.flatnonzero(beta != 0.0))
+    if generator == "nonlin":
+        if regime == "moderate":
+            return tuple((node, syn.CPI) for node in range(1, 6))
+        if regime == "strong":
+            return tuple((node, syn.CPI) for node in range(1, 7))
+        raise ValueError(f"unknown nonlin regime {regime!r}")
+    if generator == "twohop":
+        return ((1, 0), (2, 0), (4, 1), (5, 2))
+    if generator in ("known1hop", "falseedge"):
+        return ((syn.NBR, syn.CPI),)
+    raise ValueError(f"unknown generator {generator!r}")
+
+
+def _assemble_single_rel_edges(
+    pairs: Sequence[tuple[int, int]],
+    *,
+    cut: AbstractSet[tuple[int, int]],
+    screened_like: bool,
+    stats: ScreenStats | None,
+) -> GraphEdges:
+    kept = sorted(p for p in pairs if p not in cut)
+    if not kept:
+        empty_i = torch.empty((2, 0), dtype=torch.int64)
+        empty_t = torch.empty((0,), dtype=torch.int64)
+        empty_f = torch.empty((0,), dtype=torch.float64) if screened_like else None
+        return GraphEdges(empty_i, empty_t, empty_f, empty_f)
+    edge_index = torch.tensor([[p[0] for p in kept], [p[1] for p in kept]], dtype=torch.int64)
+    edge_type = torch.zeros(len(kept), dtype=torch.int64)
+    if not screened_like:
+        return GraphEdges(edge_index, edge_type, None, None)
+    if stats is None:
+        raise ValueError("screen_stats is required to attach edge_q/edge_sign on screened-like folds")
+    edge_q = torch.tensor([float(stats.q_val[src - 1]) for src, _ in kept], dtype=torch.float64)
+    edge_sign = torch.tensor([float(stats.sign[src - 1]) for src, _ in kept], dtype=torch.float64)
+    return GraphEdges(edge_index, edge_type, edge_q, edge_sign)
+
+
+def _a3_control_pairs(
+    fold: GraphFold,
+    edge_set: str,
+    *,
+    seed: int | None,
+    draw: int,
+    stats: ScreenStats | None,
+) -> list[tuple[int, int]]:
+    if edge_set == "true":
+        return list(true_edge_pairs(fold.generator, fold.kind))
+    if edge_set in ("k2", "k3"):
+        if fold.generator not in SCREENED_LIKE_GENERATORS:
+            raise ValueError(f"edge_set={edge_set!r} is only defined on screened-like generators")
+        if stats is None:
+            raise ValueError(f"screen_stats is required for edge_set={edge_set!r}")
+        return [(src, syn.CPI) for src in top_k_sources(stats, 2 if edge_set == "k2" else 3)]
+    if seed is None:
+        raise ValueError(f"seed is required for random edge_set={edge_set!r}")
+    perms = random_edge_permutations(fold.generator, fold.kind, seed, draw, n_nodes=int(fold.x_train.shape[2]))
+    if edge_set in ("rk2", "rk3"):
+        if fold.generator not in SCREENED_LIKE_GENERATORS:
+            raise ValueError(f"edge_set={edge_set!r} is only defined on screened-like generators")
+        k = 2 if edge_set == "rk2" else 3
+        return [(src, syn.CPI) for src in perms[syn.CPI][:k]]
+    # edge_set == "rand": take per-target prefix matching this fit's own m graph in-degree.
+    m_edges = edges_for(fold, "merged20")
+    deg: dict[int, int] = dict.fromkeys(perms, 0)
+    for tgt in m_edges.edge_index[1].tolist():
+        if int(tgt) in deg:
+            deg[int(tgt)] += 1
+    return [(src, tgt) for tgt, count in sorted(deg.items()) for src in perms[tgt][:count]]
+
+
+def edges_for_a3(
+    fold: GraphFold,
+    edge_set: str,
+    *,
+    seed: int | None = None,
+    draw: int = 0,
+    cut: AbstractSet[tuple[int, int]] = frozenset(),
+) -> GraphEdges:
+    """Resolve any of Amendment A3's 12 ``G`` edge-set levels for ``fold`` (outer or inner split)."""
+    if edge_set not in VALID_A3_EDGE_SETS:
+        raise ValueError(f"unknown A3 edge_set {edge_set!r}")
+    tier_map = {"c": "core", "q": "merged10", "m": "merged20", "t": "two"}
+    if edge_set in tier_map:
+        return edges_for(fold, tier_map[edge_set], cut=cut)
+    screened_like = fold.generator in SCREENED_LIKE_GENERATORS
+    stats = fold.screen_stats
+    if edge_set in ("none", "zero"):
+        return _assemble_single_rel_edges((), cut=cut, screened_like=screened_like, stats=stats)
+    pairs = _a3_control_pairs(fold, edge_set, seed=seed, draw=draw, stats=stats)
+    return _assemble_single_rel_edges(pairs, cut=cut, screened_like=screened_like, stats=stats)
+
+
+def build_inner_split_fold(
+    fold: GraphFold,
+    train_indices: Sequence[int],
+    val_indices: Sequence[int],
+) -> GraphFold:
+    """Rebuild an inner cross-fit split strictly from ``train_indices`` (Section 7.3 anti-leak rule)."""
+    tr = np.asarray(train_indices, dtype=np.int64)
+    va = np.asarray(val_indices, dtype=np.int64)
+    if tr.ndim != 1 or va.ndim != 1 or tr.size == 0 or va.size == 0:
+        raise ValueError("train_indices and val_indices must be non-empty 1-D sequences")
+    if set(tr.tolist()) & set(va.tolist()):
+        raise ValueError("train_indices and val_indices must be disjoint")
+
+    tr_t = torch.tensor(tr, dtype=torch.int64)
+    va_t = torch.tensor(va, dtype=torch.int64)
+    x_tr = fold.x_train[tr_t].clone()
+    x_va = fold.x_train[va_t].clone()
+    f_tr = fold.f_train[tr].copy()
+    f_va = fold.f_train[va].copy()
+    y_tr = fold.y_train[tr].copy()
+    y_va = fold.y_train[va].copy()
+    o_tr = fold.oracle_train[tr].copy()
+    o_va = fold.oracle_train[va].copy()
+    planted_va = np.zeros(len(va), dtype=np.float64)
+
+    stats: ScreenStats | None = None
+    if fold.generator in SCREENED_LIKE_GENERATORS:
+        cand_tr = x_tr[:, -1, 1:, 0].numpy().astype(np.float64)
+        stats = compute_screen_stats(f_tr, y_tr, cand_tr)
+        screen = _tiers_from_stats(stats)
+        beta = (
+            _screened_beta(fold.kind)
+            if fold.generator == "screened"
+            else np.array(
+                [1.0 if (i + 1, syn.CPI) in set(true_edge_pairs("nonlin", fold.kind)) else 0.0 for i in range(syn.N - 1)],
+                dtype=np.float64,
+            )
+        )
+        edge_index, edge_tier, edge_is_true, edge_is_fallback, edge_q, edge_sign = build_screened_edges(screen, beta)
+    elif fold.generator == "falseedge":
+        null_tr = x_tr[:, -1, 2:, 0].numpy().astype(np.float64)
+        null_nodes = select_false_edge_nulls(f_tr, y_tr, null_tr)
+        sources = (syn.NBR, *null_nodes)
+        edge_index = torch.tensor([list(sources), [syn.CPI] * 4], dtype=torch.int64)
+        edge_tier = torch.zeros(4, dtype=torch.int64)
+        edge_is_true = torch.tensor([fold.kind != "noise", False, False, False], dtype=torch.bool)
+        edge_is_fallback = torch.zeros(4, dtype=torch.bool)
+        edge_q = None
+        edge_sign = None
+    else:
+        edge_index = fold.edge_index.clone()
+        edge_tier = fold.edge_tier.clone()
+        edge_is_true = fold.edge_is_true.clone()
+        edge_is_fallback = fold.edge_is_fallback.clone()
+        edge_q = None if fold.edge_q is None else fold.edge_q.clone()
+        edge_sign = None if fold.edge_sign is None else fold.edge_sign.clone()
+
+    return _build_fold(_FoldInputs(
+        x_train=x_tr,
+        x_test=x_va,
+        f_train=f_tr,
+        f_test=f_va,
+        y_train=y_tr,
+        y_test=y_va,
+        oracle_train=o_tr,
+        oracle_test=o_va,
+        planted_test=planted_va,
+        edge_index=edge_index,
+        edge_tier=edge_tier,
+        edge_is_true=edge_is_true,
+        edge_is_fallback=edge_is_fallback,
+        edge_q=edge_q,
+        edge_sign=edge_sign,
+        kind=fold.kind,
+        generator=fold.generator,
+        screen_stats=stats,
+    ))
+
+
+NONLIN_AMP_GRID: tuple[float, ...] = tuple(round(0.05 * i, 2) for i in range(1, 41))
+NONLIN_AMPLITUDES: tuple[float, float] = (0.45, 1.90)
+
+
+@dataclass(frozen=True)
+class NonlinCalibration:
+    """Deterministic zero-fit OLS amplitude calibration result for ``nonlin`` (Section 3)."""
+
+    a: float | None
+    a_s: float | None
+    qualified: bool
+    screened_moderate_gain: float
+    screened_strong_gain: float
+    nonlin_moderate_gain: float | None
+    nonlin_strong_gain: float | None
+    seeds: tuple[int, ...]
+
+
+def nonlin_planted_and_oracle(
+    cand_t: np.ndarray,
+    kind: str,
+    *,
+    a: float,
+    a_s: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute planted non-linear signal and exact oracle columns on candidate origin values ``c_1..c_29``."""
+    arr = np.asarray(cand_t, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] < 6:
+        raise ValueError(f"expected 2-D candidate matrix with >= 6 columns, got shape {arr.shape}")
+    n = arr.shape[0]
+    if kind == "noise":
+        return np.zeros(n, dtype=np.float64), np.empty((n, 0), dtype=np.float64)
+    if kind not in ("moderate", "strong"):
+        raise ValueError(f"unknown nonlin kind {kind!r}")
+    if a <= 0.0:
+        raise ValueError(f"nonlin amplitude a must be positive for kind={kind!r}, got {a}")
+    h1 = np.maximum(arr[:, 0], 0.0)
+    h2 = np.maximum(arr[:, 1], 0.0)
+    h3 = np.maximum(arr[:, 2], 0.0)
+    prod = arr[:, 3] * arr[:, 4]
+    planted = a * (h1 + h2 + h3 + prod)
+    if kind == "moderate":
+        return planted, np.column_stack([h1, h2, h3, prod])
+    if a_s <= 0.0:
+        raise ValueError(f"nonlin amplitude a_s must be positive for kind='strong', got {a_s}")
+    h6 = np.maximum(arr[:, 5], 0.0)
+    return planted + a_s * h6, np.column_stack([h1, h2, h3, prod, h6])
+
+
+def _draw_nonlin_split(
+    rng: np.random.Generator, n: int, kind: str, amplitudes: tuple[float, float]
+) -> tuple[Tensor, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    x = rng.standard_normal((n, syn.T, syn.N, syn.FEATURES))
+    s = syn._ar1(rng, n, syn.T, 0.8)
+    x[:, :, syn.CPI, 0] = s
+    for j in range(1, syn.N):
+        x[:, :, j, 0] = syn._ar1(rng, n, syn.T, 0.9)
+    sin1, cos1, sin2, cos2 = _calendar(rng, n)
+    for ch, v in zip(range(2, 6), (sin1, cos1, sin2, cos2), strict=True):
+        x[:, :, syn.CPI, ch] = v[:, None]
+    x[:, :, :, 1] = 1.0
+
+    cand_t = x[:, -1, 1:, 0].copy()
+    a, a_s = amplitudes
+    planted, oracle = nonlin_planted_and_oracle(cand_t, kind, a=a, a_s=a_s)
+    y = 0.7 * s[:, -1] + 0.5 * sin1 + 0.3 * cos1 + planted + np.sqrt(syn.NOISE_VAR) * rng.standard_normal(n)
+    feats = _head_columns(s, sin1, cos1, sin2, cos2)
+    return torch.tensor(x, dtype=torch.float32), feats, y, oracle, planted, cand_t
+
+
+def make_nonlin_fold(
+    seed: int,
+    kind: str,
+    *,
+    amplitudes: tuple[float, float] = NONLIN_AMPLITUDES,
+    n_train: int = syn.B,
+    n_test: int = syn.N_TEST,
+) -> GraphFold:
+    """Non-linear screened-like fold with three hinge terms and one pairwise product (Section 3)."""
+    if kind not in ("noise", "moderate", "strong"):
+        raise ValueError(f"unknown nonlin kind {kind!r}")
+    rng_train = np.random.default_rng(stream_seed("nonlin:train", seed))
+    rng_test = np.random.default_rng(stream_seed("nonlin:test", seed))
+    x_tr, f_tr, y_tr, o_tr, _, cand_tr = _draw_nonlin_split(rng_train, n_train, kind, amplitudes)
+    x_te, f_te, y_te, o_te, planted_te, _ = _draw_nonlin_split(rng_test, n_test, kind, amplitudes)
+
+    stats = compute_screen_stats(f_tr, y_tr, cand_tr)
+    screen = _tiers_from_stats(stats)
+    true_sources = {src for src, _ in true_edge_pairs("nonlin", kind)}
+    true_mask = np.array([1.0 if (i + 1) in true_sources else 0.0 for i in range(syn.N - 1)], dtype=np.float64)
+    edge_index, edge_tier, edge_is_true, edge_is_fallback, edge_q, edge_sign = build_screened_edges(
+        screen, true_mask
+    )
+    return _build_fold(_FoldInputs(
+        x_train=x_tr,
+        x_test=x_te,
+        f_train=f_tr,
+        f_test=f_te,
+        y_train=y_tr,
+        y_test=y_te,
+        oracle_train=o_tr,
+        oracle_test=o_te,
+        planted_test=planted_te,
+        edge_index=edge_index,
+        edge_tier=edge_tier,
+        edge_is_true=edge_is_true,
+        edge_is_fallback=edge_is_fallback,
+        edge_q=edge_q,
+        edge_sign=edge_sign,
+        kind=kind,
+        generator="nonlin",
+        screen_stats=stats,
+    ))
+
+
+def _median_ols_oracle_gain(folds: Sequence[GraphFold]) -> float:
+    return float(np.median([ols_start_mse(f) - oracle_mse(f) for f in folds]))
+
+
+def calibrate_nonlin_amplitudes(
+    seeds: Sequence[int] = DEV_SEEDS,
+    *,
+    grid: Sequence[float] = NONLIN_AMP_GRID,
+    n_train: int = syn.B,
+    n_test: int = syn.N_TEST,
+) -> NonlinCalibration:
+    """Select smallest grid ``(a, a_s)`` matching ``screened`` OLS-vs-oracle gains (zero fits)."""
+    seed_tuple = tuple(int(s) for s in seeds)
+    grid_tuple = tuple(float(v) for v in grid)
+    if not seed_tuple or not grid_tuple:
+        raise ValueError("seeds and grid must be non-empty")
+    scr_mod_gain = _median_ols_oracle_gain(
+        [make_screened_fold(s, "moderate", n_train=n_train, n_test=n_test) for s in seed_tuple]
+    )
+    scr_str_gain = _median_ols_oracle_gain(
+        [make_screened_fold(s, "strong", n_train=n_train, n_test=n_test) for s in seed_tuple]
+    )
+    target_diff = scr_str_gain - scr_mod_gain
+
+    chosen_a: float | None = None
+    nl_mod_gain: float | None = None
+    for cand_a in grid_tuple:
+        gain = _median_ols_oracle_gain(
+            [make_nonlin_fold(s, "moderate", amplitudes=(cand_a, 0.0), n_train=n_train, n_test=n_test) for s in seed_tuple]
+        )
+        if gain >= scr_mod_gain:
+            chosen_a = cand_a
+            nl_mod_gain = gain
+            break
+
+    chosen_as: float | None = None
+    nl_str_gain: float | None = None
+    if chosen_a is not None and nl_mod_gain is not None:
+        for cand_as in grid_tuple:
+            gain = _median_ols_oracle_gain(
+                [
+                    make_nonlin_fold(s, "strong", amplitudes=(chosen_a, cand_as), n_train=n_train, n_test=n_test)
+                    for s in seed_tuple
+                ]
+            )
+            if gain - nl_mod_gain >= target_diff:
+                chosen_as = cand_as
+                nl_str_gain = gain
+                break
+
+    return NonlinCalibration(
+        a=chosen_a,
+        a_s=chosen_as,
+        qualified=(chosen_a is not None and chosen_as is not None),
+        screened_moderate_gain=scr_mod_gain,
+        screened_strong_gain=scr_str_gain,
+        nonlin_moderate_gain=nl_mod_gain,
+        nonlin_strong_gain=nl_str_gain,
+        seeds=seed_tuple,
+    )
+
+
+def run_nonlin_screen_record(
+    seeds: Sequence[int] = SCREEN_CHECK_SEEDS,
+    *,
+    a: float = NONLIN_AMPLITUDES[0],
+    a_s: float = NONLIN_AMPLITUDES[1],
+) -> dict[str, Any]:
+    """Pre-fit per-parent discovery rates (core and any tier <= .20) for ``nonlin`` (no band gate)."""
+    seed_tuple = tuple(int(s) for s in seeds)
+    n_seeds = len(seed_tuple)
+    if n_seeds == 0:
+        raise ValueError("seeds must be non-empty")
+    regimes: dict[str, Any] = {}
+    for regime in ("noise", "moderate", "strong"):
+        parents = tuple(src for src, _ in true_edge_pairs("nonlin", regime))
+        core_hits = dict.fromkeys(parents, 0)
+        any_hits = dict.fromkeys(parents, 0)
+        any_q05 = 0
+        any_q20 = 0
+        n_fallback = 0
+        for s in seed_tuple:
+            fold = make_nonlin_fold(s, regime, amplitudes=(a, a_s), n_test=1)
+            if fold.edge_q is None:
+                raise ValueError(f"nonlin fold for seed {s} ({regime}) is missing edge_q")
+            q_np = fold.edge_q.numpy()
+            src_np = fold.edge_index[0].numpy()
+            m05 = q_np <= 0.05
+            m20 = q_np <= 0.20
+            any_q05 += int(bool(m05.any()))
+            any_q20 += int(bool(m20.any()))
+            n_fallback += int(bool(fold.edge_is_fallback.any()))
+            core_set = {int(src) for src in src_np[m05]}
+            any_set = {int(src) for src in src_np[m20]}
+            for p in parents:
+                core_hits[p] += int(p in core_set)
+                any_hits[p] += int(p in any_set)
+        regimes[regime] = {
+            "p_any_q05": any_q05 / n_seeds,
+            "p_any_q20": any_q20 / n_seeds,
+            "fallback_share": n_fallback / n_seeds,
+            "parents": {
+                p: {"core_rate": core_hits[p] / n_seeds, "any_tier_rate": any_hits[p] / n_seeds}
+                for p in parents
+            },
+        }
+    return {"seeds": seed_tuple, "n_seeds": n_seeds, "a": a, "a_s": a_s, "regimes": regimes}
 

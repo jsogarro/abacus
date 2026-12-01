@@ -1,7 +1,7 @@
 """Light-graph model components and 29-ID cell registry for the synthetic comparison harness."""
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 import hashlib
 import json
@@ -10,6 +10,7 @@ import sys
 from types import MappingProxyType
 from typing import NamedTuple, cast
 
+import numpy as np
 import torch
 from torch import Tensor, nn
 from torch.nn import functional
@@ -43,15 +44,32 @@ from abacus_core.model.tcn import (  # noqa: E402
     receptive_field,
 )
 from abacus_core.model.tensors import OBSERVED, VALUE  # noqa: E402
+import d066_leakdown as leak  # noqa: E402
 import d066_synthetic as syn  # noqa: E402
 import lg_synthetic as lgs  # noqa: E402
 
 __all__ = (
+    "A3_FACTORS",
+    "A3_FACTOR_ORDER",
+    "A3_GRAPH_INERT",
+    "A3_P11_FACTORS",
+    "A3_RANDOM_EDGES",
+    "A3_SCREENED_LIKE",
+    "A3_V1_FACTORS",
+    "EDGE_ATTR_Q_FLOOR",
+    "EDGE_Q_FLOOR",
+    "HAR_WINDOWS",
     "OUT_WEIGHT_DECAY",
+    "READOUT_I3_STD",
     "REGISTRY",
+    "REVIN_EPS",
+    "VALID_HEAD_MODES",
+    "VALID_NORMALISATIONS",
     "VALID_PC2_VARIANTS",
     "VALID_REGISTRIES",
+    "VALID_SCORINGS",
     "VALID_STATUSES",
+    "A3STGNN",
     "CausalLinearLagEncoder",
     "CellSpec",
     "CrossRelationAttention",
@@ -60,21 +78,41 @@ __all__ = (
     "DirectLagSTGNN",
     "DirectLagStack",
     "EdgeAttrSTGNN",
+    "FlexMLPDecoder",
     "GatedLinearReadout",
+    "HARLagEncoder",
     "HopwiseMLPDecoder",
     "HopwiseSTGNN",
     "LinearReadout",
     "ResidualMLPReadout",
     "SignPreservingTCN",
     "ValueLagExtractor",
+    "apply_readout_init",
     "build_cell",
     "build_edge_attr",
+    "build_edge_weights",
+    "canon_factors",
     "cell_param_groups",
     "cell_spec",
+    "cell_spec_from_factors",
+    "collapsed_factors",
+    "edge_token",
     "extract_value_lags",
+    "factor_cell_id",
     "make_cell_optimizer",
+    "normalize_revin_channel_zero",
     "registry_sha256",
+    "unit_config",
 )
+
+EDGE_ATTR_Q_FLOOR: float = 1e-300
+EDGE_Q_FLOOR: float = 1e-12
+HAR_WINDOWS: tuple[int, ...] = (1, 3, 6, 12)
+REVIN_EPS: float = 1e-8
+READOUT_I3_STD: float = 1e-3
+VALID_NORMALISATIONS = frozenset({"pr", "x"})
+VALID_SCORINGS = frozenset({"gat", "mean", "gv2", "sig"})
+VALID_HEAD_MODES = frozenset({"h1", "h2c", "h2a", "h2g"})
 
 
 class CausalLinearLagEncoder(nn.Module):
@@ -121,6 +159,51 @@ class SignPreservingTCN(CausalTCN):
         return hidden.reshape(batch, nodes, -1, time).permute(0, 3, 1, 2)
 
 
+class HARLagEncoder(nn.Module):
+    """Causal multi-horizon (1, 3, 6, 12) window means per channel followed by a linear map."""
+
+    def __init__(
+        self,
+        in_features: int,
+        hidden: int = HIDDEN_WIDTH,
+        *,
+        windows: tuple[int, ...] = HAR_WINDOWS,
+    ) -> None:
+        super().__init__()
+        self.in_features = in_features
+        self.hidden = hidden
+        self.windows = windows
+        self.proj = nn.Linear(len(windows) * in_features, hidden)
+
+    def forward(self, x: Tensor) -> Tensor:
+        if x.dim() != 4 or x.shape[-1] != self.in_features:
+            raise ValueError(f"expected input of shape [batch, time, nodes, {self.in_features}]")
+        time = x.shape[1]
+        zeros = torch.zeros((x.shape[0], 1, x.shape[2], x.shape[3]), dtype=x.dtype, device=x.device)
+        csum = torch.cat([zeros, x.cumsum(dim=1)], dim=1)
+        idx = torch.arange(1, time + 1, device=x.device)
+        parts: list[Tensor] = []
+        for w in self.windows:
+            start = (idx - w).clamp_min(0)
+            denom = (idx - start).to(x.dtype)[None, :, None, None]
+            parts.append((csum[:, 1:] - csum[:, start]) / denom)
+        out: Tensor = self.proj(torch.cat(parts, dim=-1))
+        return out
+
+
+def normalize_revin_channel_zero(x: Tensor) -> Tensor:
+    """Per-window, per-node standardisation of channel 0 only; sd < 1e-8 maps to 0."""
+    if x.dim() != 4 or x.shape[-1] < 1:
+        raise ValueError("expected input of shape [batch, time, nodes, features >= 1]")
+    vals = x[..., VALUE]
+    mean = vals.mean(dim=1, keepdim=True)
+    sd = vals.std(dim=1, correction=0, keepdim=True)
+    low_var = sd < REVIN_EPS
+    safe_sd = torch.where(low_var, torch.ones_like(sd), sd)
+    normed = torch.where(low_var, torch.zeros_like(vals), (vals - mean) / safe_sd)
+    return torch.cat([normed.unsqueeze(-1), x[..., 1:]], dim=-1)
+
+
 class LinearReadout(nn.Module):
     """Zero-initialised linear graph readout: ``[B, N, width]`` to ``[B, N]``."""
 
@@ -154,29 +237,13 @@ class GatedLinearReadout(nn.Module):
         return self.gamma * out.squeeze(-1)
 
 
-class ResidualMLPReadout(nn.Module):
-    """Sum of a zero-init linear readout and a parallel v1 MLPDecoder."""
+class FlexMLPDecoder(nn.Module):
+    """MLP decoder with configurable input width (e.g. ``31 + d`` for ``E=dir``), zero at init."""
 
-    def __init__(self, hidden: int, *, dropout: float = 0.0) -> None:
+    def __init__(self, in_width: int, hidden: int, *, dropout: float = 0.0) -> None:
         super().__init__()
-        self.width = 2 * hidden
-        self.linear = LinearReadout(2 * hidden)
-        self.mlp = MLPDecoder(hidden, dropout=dropout)
-
-    def forward(self, z: Tensor) -> Tensor:
-        if z.shape[-1] != self.width:
-            raise ValueError(f"expected readout input width {self.width}, got {z.shape[-1]}")
-        out: Tensor = self.linear(z) + self.mlp(z)
-        return out
-
-
-class HopwiseMLPDecoder(nn.Module):
-    """MLP decoder over ``[h0 || h1 || h2]``: ``[B, N, 3H]`` to ``[B, N]``, zero at init."""
-
-    def __init__(self, hidden: int, *, dropout: float = 0.0) -> None:
-        super().__init__()
-        self.width = 3 * hidden
-        self.hidden = nn.Linear(3 * hidden, hidden)
+        self.width = in_width
+        self.hidden = nn.Linear(in_width, hidden)
         self.out = nn.Linear(hidden, 1)
         self.dropout = nn.Dropout(dropout)
         nn.init.zeros_(self.out.weight)
@@ -190,18 +257,149 @@ class HopwiseMLPDecoder(nn.Module):
         return out.squeeze(-1)
 
 
+class ResidualMLPReadout(nn.Module):
+    """Sum of a zero-init linear readout and a parallel zero-init MLP decoder."""
+
+    def __init__(self, hidden: int, *, dropout: float = 0.0, in_width: int | None = None) -> None:
+        super().__init__()
+        width = 2 * hidden if in_width is None else in_width
+        self.width = width
+        self.linear = LinearReadout(width)
+        self.mlp: nn.Module = (
+            MLPDecoder(hidden, dropout=dropout)
+            if width == 2 * hidden
+            else FlexMLPDecoder(width, hidden, dropout=dropout)
+        )
+
+    def forward(self, z: Tensor) -> Tensor:
+        if z.shape[-1] != self.width:
+            raise ValueError(f"expected readout input width {self.width}, got {z.shape[-1]}")
+        out: Tensor = self.linear(z) + self.mlp(z)
+        return out
+
+
+class HopwiseMLPDecoder(nn.Module):
+    """MLP decoder over ``[h0 || h1 || h2]``: ``[B, N, in_width]`` to ``[B, N]``, zero at init."""
+
+    def __init__(self, hidden: int, *, dropout: float = 0.0, in_width: int | None = None) -> None:
+        super().__init__()
+        width = 3 * hidden if in_width is None else in_width
+        self.width = width
+        self.hidden = nn.Linear(width, hidden)
+        self.out = nn.Linear(hidden, 1)
+        self.dropout = nn.Dropout(dropout)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, z: Tensor) -> Tensor:
+        if z.shape[-1] != self.width:
+            raise ValueError(f"expected readout input width {self.width}, got {z.shape[-1]}")
+        hidden: Tensor = functional.elu(self.hidden(z))
+        out: Tensor = self.out(self.dropout(hidden))
+        return out.squeeze(-1)
+
+
+def apply_readout_init(decoder: nn.Module, init_mode: str) -> None:
+    """Apply readout output-layer initialisation: ``z`` (zero) or ``i3`` (N(0, 1e-3^2))."""
+    if init_mode == "z":
+        return
+    if init_mode != "i3":
+        raise ValueError(f"unknown readout init_mode {init_mode!r}")
+    if isinstance(decoder, GatedLinearReadout):
+        raise TypeError("I=i3 is not defined for GatedLinearReadout (collapse rule C5)")
+    targets: list[nn.Linear] = []
+    if isinstance(decoder, ResidualMLPReadout):
+        targets.append(decoder.linear.out)
+        if isinstance(decoder.mlp, (MLPDecoder, FlexMLPDecoder)):
+            targets.append(decoder.mlp.out)
+    elif isinstance(decoder, (MLPDecoder, FlexMLPDecoder, LinearReadout, HopwiseMLPDecoder)):
+        targets.append(decoder.out)
+    else:
+        raise TypeError(f"unsupported decoder type for apply_readout_init: {type(decoder).__name__}")
+    with torch.no_grad():
+        for layer in targets:
+            nn.init.normal_(layer.weight, mean=0.0, std=READOUT_I3_STD)
+            nn.init.zeros_(layer.bias)
+
+
 def build_edge_attr(edge_q: Tensor, edge_sign: Tensor) -> Tensor:
-    """Two-component edge attributes ``[-log10 q, sign(t)]`` for ``S-ea``."""
+    """Two-component edge attributes ``[-log10 max(q, 1e-300), sign(t)]`` matching T1 ``S-ea``."""
     if edge_q.dim() != 1 or edge_q.shape != edge_sign.shape:
         raise ValueError(
             f"edge_q {tuple(edge_q.shape)} and edge_sign {tuple(edge_sign.shape)} must be 1-D with matching shape"
         )
-    neg_log_q = -torch.log10(edge_q.to(torch.float64).clamp_min(1e-300))
+    neg_log_q = -torch.log10(edge_q.to(torch.float64).clamp_min(EDGE_ATTR_Q_FLOOR))
     return torch.stack([neg_log_q, edge_sign.to(torch.float64)], dim=-1).to(torch.float32)
 
 
+def build_edge_weights(edge_q: Tensor, edge_index: Tensor, nodes: int) -> tuple[Tensor, bool]:
+    """Per-target normalised message weights ``w / max(w)`` with ``w = -log10 max(q, 1e-12)``."""
+    if edge_q.dim() != 1 or edge_index.dim() != 2 or edge_index.shape[0] != 2:
+        raise ValueError("edge_q must be 1-D and edge_index must be [2, E]")
+    if int(edge_q.shape[0]) != int(edge_index.shape[1]):
+        raise ValueError("edge_q length must match edge_index edge count")
+    if edge_q.numel() == 0:
+        return torch.empty(0, dtype=torch.float32, device=edge_q.device), False
+    w = -torch.log10(edge_q.to(torch.float64).clamp_min(EDGE_Q_FLOOR))
+    target = edge_index[1].to(torch.int64)
+    max_w = torch.zeros(nodes, dtype=torch.float64, device=w.device)
+    max_w = max_w.scatter_reduce(0, target, w, reduce="amax", include_self=True)
+    denom = max_w[target]
+    pos = denom > 0.0
+    safe_denom = torch.where(pos, denom, torch.ones_like(denom))
+    norm_w = torch.where(pos, w / safe_denom, torch.zeros_like(w))
+    ew_all_zero = bool((denom == 0.0).any())
+    return norm_w.to(torch.float32), ew_all_zero
+
+
+def _cyclic_shift_attention(attn: Tensor, group: Tensor) -> Tensor:
+    """Cyclically shift real-edge attention weights by +1 within each group of size >= 2."""
+    n_edges = int(group.shape[0])
+    if n_edges < 2:
+        return attn
+    by_group: dict[int, list[int]] = {}
+    for pos, gid in enumerate(group.tolist()):
+        by_group.setdefault(int(gid), []).append(pos)
+    perm = list(range(n_edges))
+    for positions in by_group.values():
+        if len(positions) >= 2:
+            shifted = positions[-1:] + positions[:-1]
+            for dst_pos, src_pos in zip(positions, shifted, strict=True):
+                perm[dst_pos] = src_pos
+    return attn[:, perm]
+
+
+def _resolve_stack_head_plan(heads: int, head_mode: str | None) -> tuple[tuple[int, str], ...]:
+    if head_mode is None:
+        return ((heads, "concat"), (heads, "concat"))
+    if head_mode == "h1":
+        return ((1, "concat"), (1, "concat"))
+    if head_mode == "h2c":
+        return ((2, "concat"), (2, "concat"))
+    if head_mode == "h2a":
+        return ((2, "avg"), (2, "avg"))
+    if head_mode == "h2g":
+        return ((2, "concat"), (2, "avg"))
+    raise ValueError(f"unknown head_mode {head_mode!r}")
+
+
+class _CausalInterHopConv(nn.Module):
+    """Causal Conv1d(d, d, 3) applied over time on ``h1`` between graph hops (TC=t1)."""
+
+    def __init__(self, hidden: int, kernel_size: int = KERNEL_SIZE) -> None:
+        super().__init__()
+        self.left_pad = kernel_size - 1
+        self.conv = nn.Conv1d(hidden, hidden, kernel_size=kernel_size)
+
+    def forward(self, h: Tensor) -> Tensor:
+        batch, time, nodes, width = h.shape
+        series = h.permute(0, 2, 3, 1).reshape(batch * nodes, width, time)
+        out: Tensor = self.conv(functional.pad(series, (self.left_pad, 0)))
+        return out.reshape(batch, nodes, width, time).permute(0, 3, 1, 2)
+
+
 class CrossRelationAttention(RelationalGraphAttention):
-    """R-GAT layer normalised across relations per target, with abstain, multi-head, basis, and edge_attr."""
+    """Generalised R-GAT layer covering T1 and A3 graph flags; bit-identical to v1 at defaults."""
 
     def __init__(
         self,
@@ -215,21 +413,81 @@ class CrossRelationAttention(RelationalGraphAttention):
         heads: int = 1,
         num_bases: int | None = None,
         edge_dim: int = 0,
+        normalisation: str = "x",
+        scoring: str = "gat",
+        head_mode: str = "concat",
+        use_edge_weights: bool = False,
     ) -> None:
-        if heads < 1 or out_features % heads != 0:
-            raise ValueError(f"out_features ({out_features}) must be divisible by heads ({heads}) >= 1")
+        self._validate_init(
+            out_features=out_features,
+            abstain=abstain,
+            heads=heads,
+            num_bases=num_bases,
+            edge_dim=edge_dim,
+            normalisation=normalisation,
+            scoring=scoring,
+            head_mode=head_mode,
+        )
+        self.out_features = out_features
+        self.heads = heads
+        self.head_mode = head_mode
+        self.head_dim = out_features if head_mode == "avg" else out_features // heads
+        self.proj_width = self.heads * self.head_dim
+        self.num_bases = num_bases
+        self.edge_dim = edge_dim
+        self.abstain = abstain
+        self.normalisation = normalisation
+        self.scoring = scoring
+        self.use_edge_weights = use_edge_weights
+
+        self._init_weights(in_features, out_features, num_relations, dropout, negative_slope)
+        self.abstain_logit: nn.Parameter | None = (
+            nn.Parameter(torch.zeros(())) if abstain else None
+        )
+        self.edge_proj: nn.Linear | None = (
+            nn.Linear(edge_dim, 1, bias=False) if edge_dim > 0 else None
+        )
+        if self.edge_proj is not None:
+            nn.init.zeros_(self.edge_proj.weight)
+
+    @staticmethod
+    def _validate_init(
+        *,
+        out_features: int,
+        abstain: bool,
+        heads: int,
+        num_bases: int | None,
+        edge_dim: int,
+        normalisation: str,
+        scoring: str,
+        head_mode: str,
+    ) -> None:
+        if head_mode not in ("concat", "avg"):
+            raise ValueError(f"head_mode must be 'concat' or 'avg', got {head_mode!r}")
+        if heads < 1 or (head_mode == "concat" and out_features % heads != 0):
+            raise ValueError(f"invalid heads={heads} for out_features={out_features} and head_mode={head_mode!r}")
         if num_bases is not None and num_bases < 1:
             raise ValueError(f"num_bases must be >= 1, got {num_bases}")
         if edge_dim < 0:
             raise ValueError(f"edge_dim must be >= 0, got {edge_dim}")
+        if normalisation not in VALID_NORMALISATIONS:
+            raise ValueError(f"unknown normalisation {normalisation!r}")
+        if scoring not in VALID_SCORINGS:
+            raise ValueError(f"unknown scoring {scoring!r}")
+        if scoring == "mean" and (abstain or edge_dim > 0):
+            raise ValueError("SC=mean has no attention logits; abstain and edge_dim are not supported (C4)")
+        if scoring == "sig" and abstain:
+            raise ValueError("SC=sig uses unnormalised sigmoid gates; abstain is not supported (C3)")
 
-        self.heads = heads
-        self.head_dim = out_features // heads
-        self.num_bases = num_bases
-        self.edge_dim = edge_dim
-        self.abstain = abstain
-
-        if num_bases is None:
+    def _init_weights(
+        self,
+        in_features: int,
+        out_features: int,
+        num_relations: int,
+        dropout: float,
+        negative_slope: float,
+    ) -> None:
+        if self.num_bases is None and self.head_mode == "concat":
             super().__init__(
                 in_features,
                 out_features,
@@ -240,37 +498,60 @@ class CrossRelationAttention(RelationalGraphAttention):
             self.bases: nn.Parameter | None = None
             self.basis_coeff: nn.Parameter | None = None
             self.root_bias: nn.Parameter | None = None
+            if self.scoring == "mean":
+                self.register_parameter("attn_src", None)
+                self.register_parameter("attn_dst", None)
+            elif self.scoring == "gv2":
+                self.register_parameter("attn_dst", None)
+            return
+
+        # Skip RelationalGraphAttention.__init__ so dead weight/root parameters are not registered.
+        nn.Module.__init__(self)
+        self.num_relations = num_relations
+        self.negative_slope = negative_slope
+        self.dropout = nn.Dropout(dropout)
+        if self.num_bases is None:
+            self.weight = nn.Parameter(torch.empty(num_relations, in_features, self.proj_width))
+            self.root = nn.Linear(in_features, out_features)
+            for rel_w in self.weight:
+                nn.init.xavier_uniform_(rel_w)
+            self.bases = None
+            self.basis_coeff = None
+            self.root_bias = None
         else:
-            # Skip RelationalGraphAttention.__init__ so dead weight/root parameters are not registered.
-            nn.Module.__init__(self)
-            self.num_relations = num_relations
-            self.negative_slope = negative_slope
-            self.dropout = nn.Dropout(dropout)
-            self.bases = nn.Parameter(torch.empty(num_bases, in_features, out_features))
-            # One coefficient vector per edge relation plus one for the root transform.
-            self.basis_coeff = nn.Parameter(torch.empty(num_relations + 1, num_bases))
+            n_rel_mats = num_relations * (self.heads if self.head_mode == "avg" else 1)
+            self.bases = nn.Parameter(torch.empty(self.num_bases, in_features, out_features))
+            # One coefficient vector per relation (or relation-head under avg) plus one for the root.
+            self.basis_coeff = nn.Parameter(torch.empty(n_rel_mats + 1, self.num_bases))
             self.root_bias = nn.Parameter(torch.zeros(out_features))
-            self.attn_src = nn.Parameter(torch.empty(num_relations, out_features))
-            self.attn_dst = nn.Parameter(torch.empty(num_relations, out_features))
             for basis in self.bases:
                 nn.init.xavier_uniform_(basis)
             nn.init.xavier_uniform_(self.basis_coeff)
-            nn.init.xavier_uniform_(self.attn_src)
-            nn.init.xavier_uniform_(self.attn_dst)
-
-        self.abstain_logit: nn.Parameter | None = (
-            nn.Parameter(torch.zeros(())) if abstain else None
-        )
-        self.edge_proj: nn.Linear | None = (
-            nn.Linear(edge_dim, 1, bias=False) if edge_dim > 0 else None
-        )
-        if self.edge_proj is not None:
-            nn.init.zeros_(self.edge_proj.weight)
+        # Draw attn_src/attn_dst in the same RNG positions across scorers so later layers stay paired.
+        attn_src = nn.Parameter(torch.empty(num_relations, self.proj_width))
+        attn_dst = nn.Parameter(torch.empty(num_relations, self.proj_width))
+        nn.init.xavier_uniform_(attn_src)
+        nn.init.xavier_uniform_(attn_dst)
+        if self.scoring in ("gat", "sig"):
+            self.attn_src = attn_src
+            self.attn_dst = attn_dst
+        elif self.scoring == "gv2":
+            self.attn_src = attn_src
+            self.register_parameter("attn_dst", None)
+        else:
+            self.register_parameter("attn_src", None)
+            self.register_parameter("attn_dst", None)
 
     def _resolve_weights(self, flat: Tensor) -> tuple[Tensor, Tensor]:
         if self.bases is not None and self.basis_coeff is not None and self.root_bias is not None:
             all_weights = torch.einsum("kb,bfo->kfo", self.basis_coeff, self.bases)
-            return all_weights[: self.num_relations], flat @ all_weights[self.num_relations] + self.root_bias
+            root_out = flat @ all_weights[-1] + self.root_bias
+            if self.head_mode == "avg":
+                rel_w = all_weights[:-1].reshape(
+                    self.num_relations, self.heads, flat.shape[-1], self.out_features
+                ).permute(0, 2, 1, 3).reshape(self.num_relations, flat.shape[-1], self.proj_width)
+                return rel_w, root_out
+            return all_weights[: self.num_relations], root_out
         return self.weight, self.root(flat)
 
     def _edge_bias(
@@ -303,17 +584,86 @@ class CrossRelationAttention(RelationalGraphAttention):
         present = node_present.reshape(shape[0] * shape[1], shape[2])
         return present[:, source] & present[:, target]
 
-    def _normalise(self, score: Tensor, target_group: Tensor, nodes: int) -> Tensor:
+    def _group_spec(self, target: Tensor, edge_type: Tensor, nodes: int) -> tuple[Tensor, int]:
+        t64 = target.to(torch.int64)
+        if self.normalisation == "pr":
+            return t64 * self.num_relations + edge_type.to(torch.int64), nodes * self.num_relations
+        return t64, nodes
+
+    def _normalise(self, score: Tensor, group: Tensor, n_groups: int) -> Tensor:
         if self.abstain_logit is None:
-            return _group_softmax(score, target_group, nodes)
-        abstain_score = self.abstain_logit.expand(score.shape[0], nodes)
-        abstain_group = torch.arange(nodes, device=target_group.device, dtype=torch.int64)
+            return _group_softmax(score, group, n_groups)
+        abstain_score = self.abstain_logit.expand(score.shape[0], n_groups)
+        abstain_group = torch.arange(n_groups, device=group.device, dtype=torch.int64)
         # Abstain carries a zero message, so only the real-edge weights multiply messages.
         return _group_softmax(
             torch.cat([score, abstain_score], dim=1),
-            torch.cat([target_group, abstain_group]),
-            nodes,
+            torch.cat([group, abstain_group]),
+            n_groups,
         )[:, : score.shape[1]]
+
+    def _score_single_head(
+        self, projected: Tensor, source: Tensor, target: Tensor, edge_type: Tensor
+    ) -> Tensor:
+        if self.scoring == "mean":
+            return torch.zeros((projected.shape[0], int(source.shape[0])), dtype=projected.dtype, device=projected.device)
+        if self.scoring == "gv2":
+            pair = functional.leaky_relu(
+                projected[:, edge_type, source] + projected[:, edge_type, target], self.negative_slope
+            )
+            return (pair * self.attn_src[edge_type][None, :, :]).sum(-1)
+        sends = (projected * self.attn_src[:, None, :]).sum(-1)
+        receives = (projected * self.attn_dst[:, None, :]).sum(-1)
+        return functional.leaky_relu(
+            sends[:, edge_type, source] + receives[:, edge_type, target], self.negative_slope
+        )
+
+    def _score_multi_head(
+        self, proj_h: Tensor, source: Tensor, target: Tensor, edge_type: Tensor
+    ) -> Tensor:
+        if self.scoring == "mean":
+            return torch.zeros(
+                (proj_h.shape[0], int(source.shape[0]), self.heads), dtype=proj_h.dtype, device=proj_h.device
+            )
+        src_h = self.attn_src.reshape(self.num_relations, self.heads, self.head_dim)
+        if self.scoring == "gv2":
+            pair = functional.leaky_relu(
+                proj_h[:, edge_type, source] + proj_h[:, edge_type, target], self.negative_slope
+            )
+            return (pair * src_h[edge_type][None, :, :, :]).sum(-1)
+        dst_h = self.attn_dst.reshape(self.num_relations, self.heads, self.head_dim)
+        sends_h = (proj_h * src_h[:, None, :, :]).sum(-1)
+        receives_h = (proj_h * dst_h[:, None, :, :]).sum(-1)
+        return functional.leaky_relu(
+            sends_h[:, edge_type, source] + receives_h[:, edge_type, target], self.negative_slope
+        )
+
+    def _weights_from_scores(
+        self,
+        score: Tensor,
+        group: Tensor,
+        n_groups: int,
+        live: Tensor | None,
+        *,
+        permute_attention: bool,
+    ) -> Tensor:
+        if self.scoring == "sig":
+            attn = torch.sigmoid(score)
+            if live is not None:
+                attn = attn.masked_fill(~live, 0.0)
+            return attn
+        if live is not None:
+            score = score.masked_fill(~live, float("-inf"))
+        attn = self._normalise(score, group, n_groups)
+        return _cyclic_shift_attention(attn, group) if permute_attention else attn
+
+    def _apply_edge_weight(self, message: Tensor, edge_weight: Tensor | None) -> Tensor:
+        if not self.use_edge_weights or edge_weight is None or message.shape[1] == 0:
+            return message
+        ew = edge_weight.to(dtype=message.dtype, device=message.device)
+        if message.dim() == 3:
+            return message * ew[None, :, None]
+        return message * ew[None, :, None, None]
 
     def forward(
         self,
@@ -321,7 +671,10 @@ class CrossRelationAttention(RelationalGraphAttention):
         edge_index: Tensor,
         edge_type: Tensor,
         node_present: Tensor | None = None,
+        *,
         edge_attr: Tensor | None = None,
+        edge_weight: Tensor | None = None,
+        permute_attention: bool = False,
     ) -> tuple[Tensor, Tensor]:
         if x.dim() != 4:
             raise ValueError("expected input of shape [batch, time, nodes, features]")
@@ -333,48 +686,45 @@ class CrossRelationAttention(RelationalGraphAttention):
         projected = torch.einsum("mnf,rfo->mrno", flat, rel_weight)
         live = self._live_mask(node_present, source, target, (batch, time, nodes))
         edge_bias = self._edge_bias(edge_attr, int(edge_index.shape[1]), projected.dtype, projected.device)
-        target_group = target.to(torch.int64)
+        group, n_groups = self._group_spec(target, edge_type, nodes)
 
         if self.heads == 1:
-            sends = (projected * self.attn_src[:, None, :]).sum(-1)
-            receives = (projected * self.attn_dst[:, None, :]).sum(-1)
-            message = projected[:, edge_type, source]
-            score = functional.leaky_relu(
-                sends[:, edge_type, source] + receives[:, edge_type, target], self.negative_slope
-            )
+            message = self._apply_edge_weight(projected[:, edge_type, source], edge_weight)
+            score = self._score_single_head(projected, source, target, edge_type)
             if edge_bias is not None:
                 score = score + edge_bias[None, :]
-            if live is not None:
-                score = score.masked_fill(~live, float("-inf"))
-            attention = self._normalise(score, target_group, nodes)
+            attention = self._weights_from_scores(score, group, n_groups, live, permute_attention=permute_attention)
             weighted = self.dropout(attention).unsqueeze(-1) * message
             out = root_out.index_add(1, target, weighted)
             return out.reshape(batch, time, nodes, -1), attention.reshape(batch, time, -1)
 
         m = batch * time
         proj_h = projected.reshape(m, self.num_relations, nodes, self.heads, self.head_dim)
-        src_h = self.attn_src.reshape(self.num_relations, self.heads, self.head_dim)
-        dst_h = self.attn_dst.reshape(self.num_relations, self.heads, self.head_dim)
-        sends_h = (proj_h * src_h[:, None, :, :]).sum(-1)
-        receives_h = (proj_h * dst_h[:, None, :, :]).sum(-1)
-        message_h = proj_h[:, edge_type, source]
-        score_h = functional.leaky_relu(
-            sends_h[:, edge_type, source] + receives_h[:, edge_type, target], self.negative_slope
-        )
+        message_h = self._apply_edge_weight(proj_h[:, edge_type, source], edge_weight)
+        score_h = self._score_multi_head(proj_h, source, target, edge_type)
         if edge_bias is not None:
             score_h = score_h + edge_bias[None, :, None]
-        if live is not None:
-            score_h = score_h.masked_fill(~live[:, :, None], float("-inf"))
-        attn_h = self._normalise(
-            score_h.permute(0, 2, 1).reshape(m * self.heads, -1), target_group, nodes
-        ).reshape(m, self.heads, -1).permute(0, 2, 1)
-        weighted_h = (self.dropout(attn_h).unsqueeze(-1) * message_h).reshape(m, -1, self.heads * self.head_dim)
-        out = root_out.index_add(1, target, weighted_h)
+        if self.scoring == "sig":
+            attn_h = torch.sigmoid(score_h)
+            if live is not None:
+                attn_h = attn_h.masked_fill(~live[:, :, None], 0.0)
+        else:
+            if live is not None:
+                score_h = score_h.masked_fill(~live[:, :, None], float("-inf"))
+            flat_attn = self._normalise(
+                score_h.permute(0, 2, 1).reshape(m * self.heads, -1), group, n_groups
+            )
+            if permute_attention:
+                flat_attn = _cyclic_shift_attention(flat_attn, group)
+            attn_h = flat_attn.reshape(m, self.heads, -1).permute(0, 2, 1)
+        weighted_h = self.dropout(attn_h).unsqueeze(-1) * message_h
+        agg = weighted_h.mean(dim=2) if self.head_mode == "avg" else weighted_h.reshape(m, -1, self.proj_width)
+        out = root_out.index_add(1, target, agg)
         return out.reshape(batch, time, nodes, -1), attn_h.mean(dim=-1).reshape(batch, time, -1)
 
 
 class CrossRelationStack(RGATStack):
-    """Two cross-relation R-GAT layers: ELU between them, none after."""
+    """Two generalised R-GAT layers: ELU (and optional TC=t1 conv) between them, none after."""
 
     def __init__(
         self,
@@ -386,13 +736,24 @@ class CrossRelationStack(RGATStack):
         heads: int = 1,
         num_bases: int | None = None,
         edge_dim: int = 0,
+        normalisation: str = "x",
+        scoring: str = "gat",
+        head_mode: str | None = None,
+        use_edge_weights: bool = False,
+        temporal_conv: bool = False,
     ) -> None:
         # Skip RGATStack.__init__ so we do not consume RNG draws on discarded v1 layers.
         nn.Module.__init__(self)
+        self.hidden = hidden
         self.abstain = abstain
         self.heads = heads
+        self.head_mode = head_mode
         self.num_bases = num_bases
         self.edge_dim = edge_dim
+        self.normalisation = normalisation
+        self.scoring = scoring
+        self.use_edge_weights = use_edge_weights
+        plan = _resolve_stack_head_plan(heads, head_mode)
         self.layers = nn.ModuleList(
             CrossRelationAttention(
                 hidden,
@@ -400,11 +761,18 @@ class CrossRelationStack(RGATStack):
                 num_relations=num_relations,
                 dropout=dropout,
                 abstain=abstain,
-                heads=heads,
+                heads=layer_heads,
                 num_bases=num_bases,
                 edge_dim=edge_dim,
+                normalisation=normalisation,
+                scoring=scoring,
+                head_mode=layer_mode,
+                use_edge_weights=use_edge_weights,
             )
-            for _ in range(RGAT_LAYERS)
+            for layer_heads, layer_mode in plan
+        )
+        self.inter_hop_conv: _CausalInterHopConv | None = (
+            _CausalInterHopConv(hidden) if temporal_conv else None
         )
         self.dropout = nn.Dropout(dropout)
 
@@ -414,16 +782,30 @@ class CrossRelationStack(RGATStack):
         edge_index: Tensor,
         edge_type: Tensor,
         node_present: Tensor | None = None,
+        *,
         edge_attr: Tensor | None = None,
+        edge_weight: Tensor | None = None,
+        permute_last_attention: bool = False,
     ) -> RGATOutput:
         h = h0
         attention: list[Tensor] = []
         embeddings: list[Tensor] = []
+        last = len(self.layers) - 1
         for depth, layer in enumerate(self.layers):
-            h, alpha = layer(self.dropout(h), edge_index, edge_type, node_present, edge_attr)
+            h, alpha = layer(
+                self.dropout(h),
+                edge_index,
+                edge_type,
+                node_present,
+                edge_attr=edge_attr,
+                edge_weight=edge_weight,
+                permute_attention=permute_last_attention and depth == last,
+            )
             attention.append(alpha)
-            if depth < len(self.layers) - 1:
+            if depth < last:
                 h = functional.elu(h)
+                if self.inter_hop_conv is not None:
+                    h = self.inter_hop_conv(h)
             embeddings.append(h)
         return RGATOutput(h, tuple(attention), tuple(embeddings))
 
@@ -487,7 +869,7 @@ class DirectLagOutput(NamedTuple):
 
 
 class DirectLagStack(nn.Module):
-    """Cross-relation stack reading raw value lags directly (``lags -> hidden -> hidden``)."""
+    """Generalised cross-relation stack reading raw value lags directly (``lags -> hidden -> hidden``)."""
 
     def __init__(
         self,
@@ -497,19 +879,41 @@ class DirectLagStack(nn.Module):
         dropout: float = 0.0,
         num_relations: int = NUM_RELATIONS,
         abstain: bool = True,
+        heads: int = 1,
+        num_bases: int | None = None,
+        edge_dim: int = 0,
+        normalisation: str = "x",
+        scoring: str = "gat",
+        head_mode: str | None = None,
+        use_edge_weights: bool = False,
+        temporal_conv: bool = False,
     ) -> None:
         super().__init__()
         self.lags = lags
         self.hidden = hidden
         self.abstain = abstain
-        self.layers = nn.ModuleList([
+        plan = _resolve_stack_head_plan(heads, head_mode)
+        in_widths = (lags, hidden)
+        self.layers = nn.ModuleList(
             CrossRelationAttention(
-                lags, hidden, num_relations=num_relations, dropout=dropout, abstain=abstain
-            ),
-            CrossRelationAttention(
-                hidden, hidden, num_relations=num_relations, dropout=dropout, abstain=abstain
-            ),
-        ])
+                in_w,
+                hidden,
+                num_relations=num_relations,
+                dropout=dropout,
+                abstain=abstain,
+                heads=layer_heads,
+                num_bases=num_bases,
+                edge_dim=edge_dim,
+                normalisation=normalisation,
+                scoring=scoring,
+                head_mode=layer_mode,
+                use_edge_weights=use_edge_weights,
+            )
+            for in_w, (layer_heads, layer_mode) in zip(in_widths, plan, strict=True)
+        )
+        self.inter_hop_conv: _CausalInterHopConv | None = (
+            _CausalInterHopConv(hidden) if temporal_conv else None
+        )
         self.dropout = nn.Dropout(dropout)
 
     def forward(
@@ -518,6 +922,10 @@ class DirectLagStack(nn.Module):
         edge_index: Tensor,
         edge_type: Tensor,
         node_present: Tensor | None = None,
+        *,
+        edge_attr: Tensor | None = None,
+        edge_weight: Tensor | None = None,
+        permute_last_attention: bool = False,
     ) -> DirectLagOutput:
         if x.dim() == 3:
             if x.shape[-1] != self.lags:
@@ -535,11 +943,22 @@ class DirectLagStack(nn.Module):
         h = skip_4d
         attention: list[Tensor] = []
         embeddings: list[Tensor] = []
+        last = len(self.layers) - 1
         for depth, layer in enumerate(self.layers):
-            h, alpha = layer(self.dropout(h), edge_index, edge_type, present_4d)
+            h, alpha = layer(
+                self.dropout(h),
+                edge_index,
+                edge_type,
+                present_4d,
+                edge_attr=edge_attr,
+                edge_weight=edge_weight,
+                permute_attention=permute_last_attention and depth == last,
+            )
             attention.append(alpha)
-            if depth < len(self.layers) - 1:
+            if depth < last:
                 h = functional.elu(h)
+                if self.inter_hop_conv is not None:
+                    h = self.inter_hop_conv(h)
             embeddings.append(h)
 
         if squeeze_time:
@@ -613,7 +1032,7 @@ class EdgeAttrSTGNN(STGNN):
             h2 = torch.zeros_like(h0)
         else:
             rgat = cast(CrossRelationStack, self.rgat)
-            graph = rgat(h0, edge_index, edge_type, node_present_by_step(x[..., OBSERVED]), edge_attr)
+            graph = rgat(h0, edge_index, edge_type, node_present_by_step(x[..., OBSERVED]), edge_attr=edge_attr)
             h2 = graph.h
         origin = h0.shape[1] - 1
         g = self.decoder(torch.cat([h0[:, origin], h2[:, origin]], dim=-1))
@@ -666,10 +1085,176 @@ class HopwiseSTGNN(STGNN):
         return ModelOutput(pred, g, h0, graph.attention, graph.embeddings)
 
 
+def _forward_v1_rgat_permuted(
+    rgat: RGATStack,
+    h0: Tensor,
+    edge_index: Tensor,
+    edge_type: Tensor,
+    node_present: Tensor | None,
+) -> RGATOutput:
+    """Run a v1 ``RGATStack`` with cyclic attention permutation on its final layer."""
+    h = h0
+    attention: list[Tensor] = []
+    embeddings: list[Tensor] = []
+    last = len(rgat.layers) - 1
+    for depth, raw_layer in enumerate(rgat.layers):
+        layer = cast(RelationalGraphAttention, raw_layer)
+        inp = rgat.dropout(h)
+        if depth < last:
+            h, alpha = layer(inp, edge_index, edge_type, node_present)
+            h = functional.elu(h)
+        else:
+            batch, time, nodes, features = inp.shape
+            _check_graph(edge_index, edge_type, nodes, layer.num_relations)
+            source, target = edge_index[0], edge_index[1]
+            flat = inp.reshape(batch * time, nodes, features)
+            projected = torch.einsum("mnf,rfo->mrno", flat, layer.weight)
+            sends = (projected * layer.attn_src[:, None, :]).sum(-1)
+            receives = (projected * layer.attn_dst[:, None, :]).sum(-1)
+            score = functional.leaky_relu(
+                sends[:, edge_type, source] + receives[:, edge_type, target],
+                layer.negative_slope,
+            )
+            if node_present is not None:
+                present = node_present.reshape(batch * time, nodes)
+                live = present[:, source] & present[:, target]
+                score = score.masked_fill(~live, float("-inf"))
+            group = target.to(torch.int64) * layer.num_relations + edge_type.to(torch.int64)
+            attn_flat = _cyclic_shift_attention(
+                _group_softmax(score, group, nodes * layer.num_relations), group
+            )
+            weighted = layer.dropout(attn_flat).unsqueeze(-1) * projected[:, edge_type, source]
+            out = layer.root(flat).index_add(1, target, weighted)
+            h = out.reshape(batch, time, nodes, -1)
+            alpha = attn_flat.reshape(batch, time, -1)
+        attention.append(alpha)
+        embeddings.append(h)
+    return RGATOutput(h, tuple(attention), tuple(embeddings))
+
+
+class A3STGNN(STGNN):
+    """Generalised STGNN supporting all Amendment A3 factors while staying bit-identical to v1 at defaults."""
+
+    node_embedding: nn.Parameter | None
+
+    def __init__(
+        self,
+        encoder: CausalTCN,
+        rgat: RGATStack,
+        decoder: MLPDecoder,
+        target_nodes: Sequence[int],
+        scale: TargetScale,
+        *,
+        zero_graph: bool = False,
+        graph_hidden: int = HIDDEN_WIDTH,
+        hopwise: bool = False,
+        revin: bool = False,
+        node_embedding_shape: tuple[int, int] | None = None,
+    ) -> None:
+        super().__init__(encoder, rgat, decoder, target_nodes, scale, zero_graph=zero_graph)
+        self.graph_hidden = graph_hidden
+        self.hopwise = hopwise
+        self.revin = revin
+        if node_embedding_shape is not None:
+            self.node_embedding = nn.Parameter(torch.zeros(node_embedding_shape, dtype=torch.float32))
+        else:
+            self.register_parameter("node_embedding", None)
+
+    def _run_graph(
+        self,
+        h0: Tensor,
+        edge_index: Tensor,
+        edge_type: Tensor,
+        present: Tensor,
+        *,
+        edge_attr: Tensor | None,
+        edge_weight: Tensor | None,
+        permute_last_attention: bool,
+    ) -> RGATOutput | DirectLagOutput:
+        if isinstance(self.rgat, (CrossRelationStack, DirectLagStack)):
+            res: RGATOutput | DirectLagOutput = self.rgat(
+                h0,
+                edge_index,
+                edge_type,
+                present,
+                edge_attr=edge_attr,
+                edge_weight=edge_weight,
+                permute_last_attention=permute_last_attention,
+            )
+            return res
+        if permute_last_attention:
+            return _forward_v1_rgat_permuted(self.rgat, h0, edge_index, edge_type, present)
+        out: RGATOutput = self.rgat(h0, edge_index, edge_type, present)
+        return out
+
+    def forward(
+        self,
+        x: Tensor,
+        edge_index: Tensor,
+        edge_type: Tensor,
+        linear_terms: Tensor | None = None,
+        *,
+        decoder_zero: bool = False,
+        edge_attr: Tensor | None = None,
+        edge_weight: Tensor | None = None,
+        permute_last_attention: bool = False,
+    ) -> ModelOutput:
+        if int(self.target_index.max()) >= x.shape[2]:
+            raise ValueError("target_nodes refers to a node outside the panel")
+        # RN=r1 must not erase constant-1 OBSERVED channels before presence masking.
+        present = node_present_by_step(x[..., OBSERVED])
+        x_in = normalize_revin_channel_zero(x) if self.revin else x
+        h0: Tensor = self.encoder(x_in)
+        if self.node_embedding is not None:
+            if int(self.node_embedding.shape[0]) != x.shape[2]:
+                raise ValueError(
+                    f"node_embedding expects {int(self.node_embedding.shape[0])} nodes, got {x.shape[2]}"
+                )
+            h0 = h0 + self.node_embedding[None, None, :, :]
+        origin = h0.shape[1] - 1
+        graph: RGATOutput | DirectLagOutput | None
+        if self.zero_graph:
+            graph = None
+            zeros_d = torch.zeros(
+                (h0.shape[0], h0.shape[2], self.graph_hidden), dtype=h0.dtype, device=h0.device
+            )
+            z = torch.cat([h0[:, origin], zeros_d, zeros_d], dim=-1) if self.hopwise else torch.cat(
+                [h0[:, origin], zeros_d], dim=-1
+            )
+        else:
+            graph = self._run_graph(
+                h0,
+                edge_index,
+                edge_type,
+                present,
+                edge_attr=edge_attr,
+                edge_weight=edge_weight,
+                permute_last_attention=permute_last_attention,
+            )
+            if self.hopwise:
+                z = torch.cat(
+                    [h0[:, origin], graph.embeddings[0][:, origin], graph.embeddings[1][:, origin]],
+                    dim=-1,
+                )
+            else:
+                z = torch.cat([h0[:, origin], graph.h[:, origin]], dim=-1)
+        g = self.decoder(z)
+        if decoder_zero:
+            g = torch.zeros_like(g)
+        pred = self.target_mean + self.target_scale * g[:, self.target_index]
+        if linear_terms is not None:
+            if tuple(linear_terms.shape) != (x.shape[0],):
+                raise ValueError("linear_terms must have shape [batch]")
+            pred = torch.cat([pred[:, :1] + linear_terms[:, None], pred[:, 1:]], dim=1)
+        if graph is None:
+            return ModelOutput(pred, g, h0, (), ())
+        return ModelOutput(pred, g, h0, graph.attention, graph.embeddings)
+
+
 OUT_WEIGHT_DECAY: float = 1.0  # A0W: 10x WEIGHT_DECAY, fixed before any fit
 
 VALID_REGISTRIES = frozenset({"architecture", "graph", "package"})
-VALID_STATUSES = frozenset({"control", "candidate", "reference", "secondary"})
+VALID_STATUSES = frozenset({"control", "candidate", "reference", "secondary", "exploratory"})
 VALID_PC2_VARIANTS = frozenset({
     "standard",
     "gated_gamma",
@@ -799,6 +1384,298 @@ REGISTRY: tuple[CellSpec, ...] = (
 
 _REGISTRY_BY_NAME: MappingProxyType[str, CellSpec] = MappingProxyType({spec.name: spec for spec in REGISTRY})
 
+# Amendment A3 factor table (Section 3; first level of every factor is v1).
+A3_FACTORS: MappingProxyType[str, tuple[str, ...]] = MappingProxyType({
+    "E": ("tcn", "stc", "l6", "l1", "dir", "har"),
+    "R": ("mlp", "lin", "gam", "hop", "rml"),
+    "S": ("s0", "xs", "xr", "w1", "w10", "w100"),
+    "G": ("c", "q", "m", "t", "none", "zero", "true", "rand", "k2", "k3", "rk2", "rk3"),
+    "N": ("pr", "x"),
+    "AB": ("a0", "a1"),
+    "SC": ("gat", "mean", "gv2", "sig"),
+    "D": ("d16", "d24", "d32"),
+    "H": ("h1", "h2c", "h2a", "h2g"),
+    "B": ("b0", "b2"),
+    "EA": ("e0", "e1"),
+    "EW": ("u0", "u1"),
+    "AN": ("jnt", "frz", "rfz", "rjt"),
+    "NE": ("n0", "n1"),
+    "I": ("z", "i3"),
+    "TC": ("t0", "t1"),
+    "W": ("p0", "p10", "p30"),
+    "RN": ("r0", "r1"),
+})
+A3_FACTOR_ORDER: tuple[str, ...] = tuple(A3_FACTORS)
+A3_V1_FACTORS: MappingProxyType[str, str] = MappingProxyType({k: v[0] for k, v in A3_FACTORS.items()})
+A3_P11_FACTORS: MappingProxyType[str, str] = MappingProxyType({
+    **A3_V1_FACTORS,
+    "E": "l6",
+    "R": "lin",
+    "G": "t",
+    "N": "x",
+    "AB": "a1",
+})
+A3_GRAPH_INERT: MappingProxyType[str, str] = MappingProxyType({
+    "N": "pr",
+    "AB": "a0",
+    "SC": "gat",
+    "H": "h1",
+    "B": "b0",
+    "EA": "e0",
+    "EW": "u0",
+})
+A3_SCREENED_LIKE: tuple[str, ...] = ("screened", "nonlin")
+A3_RANDOM_EDGES: tuple[str, ...] = ("rand", "rk2", "rk3")
+
+_E_TO_ENCODER: MappingProxyType[str, str] = MappingProxyType({
+    "tcn": "tcn",
+    "stc": "sign_tcn",
+    "l6": "linear6",
+    "l1": "linear1",
+    "dir": "direct_lags",
+    "har": "har",
+})
+_R_TO_READOUT: MappingProxyType[str, str] = MappingProxyType({
+    "mlp": "mlp",
+    "lin": "linear",
+    "gam": "gated_linear",
+    "hop": "hopwise_mlp",
+    "rml": "residual_mlp",
+})
+_D_TO_HIDDEN: MappingProxyType[str, int] = MappingProxyType({"d16": 16, "d24": 24, "d32": 32})
+_S_TO_OUT_WD: MappingProxyType[str, float] = MappingProxyType({"w1": 1.0, "w10": 10.0, "w100": 100.0})
+_W_TO_GRAPH_WD: MappingProxyType[str, float] = MappingProxyType({"p0": 0.1, "p10": 10.0, "p30": 30.0})
+_G_TO_TIERS: MappingProxyType[str, str] = MappingProxyType({
+    "c": "core",
+    "q": "merged10",
+    "m": "merged20",
+    "t": "two",
+})
+_SCREENED_ONLY_G = frozenset({"q", "k2", "k3", "rk2", "rk3"})
+_TWO_REL_TOKENS = frozenset({"t", "t|NC1", "t|NC2", "fold:2rel"})
+
+
+def _validate_factors(factors: Mapping[str, str]) -> dict[str, str]:
+    missing = set(A3_FACTOR_ORDER) - set(factors)
+    extra = set(factors) - set(A3_FACTOR_ORDER)
+    if missing or extra:
+        raise ValueError(f"factor dict mismatch: missing={sorted(missing)}, extra={sorted(extra)}")
+    out: dict[str, str] = {}
+    for key in A3_FACTOR_ORDER:
+        val = factors[key]
+        if val not in A3_FACTORS[key]:
+            raise ValueError(f"invalid level {val!r} for factor {key!r}; expected one of {A3_FACTORS[key]}")
+        out[key] = val
+    return out
+
+
+def canon_factors(factors: Mapping[str, str]) -> dict[str, str]:
+    """Apply Amendment A3 definitional collapse rules C1-C5 (generator-independent)."""
+    c = _validate_factors(factors)
+    if c["G"] in ("none", "zero"):
+        c.update(A3_GRAPH_INERT)
+        if c["G"] == "zero":
+            c["TC"] = "t0"
+    if c["G"] != "t":
+        c["N"] = "pr"
+        c["B"] = "b0"
+    if c["SC"] == "sig":
+        c["N"] = "pr"
+        c["AB"] = "a0"
+    if c["SC"] == "mean":
+        c["AB"] = "a0"
+        c["EA"] = "e0"
+    if c["R"] == "gam":
+        c["I"] = "z"
+    return c
+
+
+def collapsed_factors(factors: Mapping[str, str]) -> tuple[str, ...]:
+    """Return factor names rewritten to base by C1-C5 (for ``level_not_run`` provenance)."""
+    raw = _validate_factors(factors)
+    can = canon_factors(raw)
+    return tuple(key for key in A3_FACTOR_ORDER if raw[key] != can[key])
+
+
+def factor_cell_id(factors: Mapping[str, str]) -> str:
+    """Canonical ``X.<E>.<R>...`` cell ID for an Amendment A3 factor dict."""
+    can = canon_factors(factors)
+    return "X." + ".".join(can[k] for k in A3_FACTOR_ORDER)
+
+
+def _edge_token_single_target(generator: str, regime: str, g: str, b2: bool, cut: str | None) -> str | None:
+    if g in _SCREENED_ONLY_G:
+        return None
+    if g == "true":
+        if regime == "noise":
+            return "none"
+        return "fold" if generator == "known1hop" else "nbr_only"
+    if g == "rand":
+        return "rand"
+    if cut == "NC1":
+        return "none"
+    return "fold:2rel" if (g == "t" and b2) else "fold"
+
+
+def _edge_token_twohop(regime: str, g: str, cut: str | None) -> str | None:
+    if g in _SCREENED_ONLY_G:
+        return None
+    if g == "true":
+        return "none" if regime == "noise" else "true"
+    if g == "rand":
+        return "rand"
+    return f"{g}|{cut}" if cut else g
+
+
+def edge_token(
+    generator: str,
+    regime: str,
+    g: str,
+    b2: bool,
+    cut: str | None = None,
+) -> str | None:
+    """Edge-set token actually fitted on ``(generator, regime)``; ``None`` if not applicable."""
+    if g not in A3_FACTORS["G"]:
+        raise ValueError(f"unknown edge-set level {g!r}")
+    if g in ("zero", "none"):
+        return g
+    if generator in ("known1hop", "falseedge"):
+        return _edge_token_single_target(generator, regime, g, b2, cut)
+    if generator == "twohop":
+        return _edge_token_twohop(regime, g, cut)
+    if generator in A3_SCREENED_LIKE:
+        return "none" if (g == "true" and regime == "noise") else g
+    raise ValueError(f"unknown generator {generator!r}")
+
+
+def unit_config(
+    factors: Mapping[str, str],
+    generator: str,
+    tok: str,
+    *,
+    i3_at_b2: bool = False,
+) -> dict[str, str]:
+    """Model config of the fitted unit after per-generator collapse and identity rules."""
+    u = canon_factors(factors)
+    u.pop("G")
+    if u["S"] == "xr":
+        u["S"] = "xs"
+    if tok in ("zero", "none"):
+        u.update(A3_GRAPH_INERT)
+        if tok == "zero":
+            u["TC"] = "t0"
+    if generator not in A3_SCREENED_LIKE:
+        u["EA"] = "e0"
+        u["EW"] = "u0"
+    if tok not in _TWO_REL_TOKENS or tok in ("fold", "fold:2rel"):
+        # Identity I1: one non-empty relation makes cross-relation softmax identical to per-relation.
+        u["N"] = "pr"
+    i3_tok = tok == "fold" or (i3_at_b2 and tok == "fold:2rel")
+    if generator == "known1hop" and i3_tok and u["AB"] == "a0" and u["SC"] in ("gat", "mean", "gv2"):
+        # Identity I3: one live in-edge with no abstain yields weight 1 under gat, mean, and gv2.
+        u["SC"] = "gat"
+    return u
+
+
+def _graph_options_from_factors(c: Mapping[str, str]) -> list[tuple[str, bool | int | float | str]]:
+    opts: list[tuple[str, bool | int | float | str]] = [("edge_set", c["G"])]
+    if c["G"] == "zero":
+        opts.append(("zero_graph", True))
+    if c["N"] != "pr":
+        opts.append(("normalisation", c["N"]))
+    if c["SC"] != "gat":
+        opts.append(("scoring", c["SC"]))
+    if c["H"] != "h1":
+        opts.append(("head_mode", c["H"]))
+        if c["H"] == "h2c":
+            opts.append(("heads", 2))
+    if c["B"] == "b2":
+        opts.append(("num_bases", 2))
+    if c["EA"] == "e1":
+        opts.append(("edge_dim", 2))
+    if c["EW"] == "u1":
+        opts.append(("use_edge_weights", True))
+    if c["TC"] == "t1":
+        opts.append(("temporal_conv", True))
+    return opts
+
+
+def _options_from_factors(c: Mapping[str, str]) -> list[tuple[str, bool | int | float | str]]:
+    opts = _graph_options_from_factors(c)
+    if c["S"] in ("xs", "xr"):
+        opts.extend((("shrink", c["S"]), ("c_max", 1.0 if c["S"] == "xs" else 3.0), ("xfit_folds", 5)))
+    elif c["S"] in _S_TO_OUT_WD:
+        opts.append(("out_weight_decay", _S_TO_OUT_WD[c["S"]]))
+    if c["R"] == "gam" and c["S"] not in _S_TO_OUT_WD:
+        opts.append(("gamma_no_decay", True))
+    if c["AN"] != "jnt":
+        opts.append(("anchor", c["AN"]))
+        if c["AN"] in ("frz", "rfz"):
+            opts.append(("freeze_head", True))
+    if c["NE"] == "n1":
+        opts.append(("node_embedding", True))
+    if c["I"] == "i3":
+        opts.append(("readout_init", "i3"))
+    if c["W"] != "p0":
+        opts.append(("graph_weight_decay", _W_TO_GRAPH_WD[c["W"]]))
+    if c["RN"] == "r1":
+        opts.append(("revin", True))
+    return opts
+
+
+def cell_spec_from_factors(
+    factors: Mapping[str, str],
+    *,
+    name: str | None = None,
+    canonicalize: bool = True,
+    generators: tuple[str, ...] = (*_ALL_GENERATORS, "nonlin"),
+    status: str = "exploratory",
+) -> CellSpec:
+    """Build a ``CellSpec`` from an Amendment A3 18-factor mapping."""
+    c = canon_factors(factors) if canonicalize else _validate_factors(factors)
+    opts = _options_from_factors(c)
+    is_v1_graph = (
+        c["N"] == "pr"
+        and c["AB"] == "a0"
+        and c["SC"] == "gat"
+        and c["H"] == "h1"
+        and c["B"] == "b0"
+        and c["EA"] == "e0"
+        and c["EW"] == "u0"
+        and c["TC"] == "t0"
+    )
+    if is_v1_graph:
+        attention = "v1"
+    else:
+        attention = "cross_abstain" if c["AB"] == "a1" else "cross_no_abstain"
+        if c["N"] == "pr":
+            opts.append(("normalisation", "pr"))
+    if c["AN"] in ("frz", "rfz"):
+        pc2_variant = "frozen_head"
+    elif c["R"] == "gam":
+        pc2_variant = "gated_gamma"
+    elif c["R"] == "rml":
+        pc2_variant = "dual_output"
+    elif c["S"] in ("xs", "xr"):
+        pc2_variant = "gated_c0"
+    else:
+        pc2_variant = "standard"
+    cell_name = name if name is not None else ("X." + ".".join(c[k] for k in A3_FACTOR_ORDER))
+    return CellSpec(
+        name=cell_name,
+        registry="package",
+        encoder=_E_TO_ENCODER[c["E"]],
+        readout=_R_TO_READOUT[c["R"]],
+        attention=attention,
+        tiers=_G_TO_TIERS.get(c["G"], "single"),
+        hidden=_D_TO_HIDDEN[c["D"]],
+        generators=generators,
+        control=None,
+        options=tuple(opts),
+        status=status,
+        pc2_variant=pc2_variant,
+    )
+
 
 def cell_spec(name: str) -> CellSpec:
     if name not in _REGISTRY_BY_NAME:
@@ -828,40 +1705,85 @@ def _build_encoder(
 ) -> nn.Module:
     if spec.encoder == "tcn" and spec.hidden == cfg.hidden:
         return v1_encoder
+    opts = dict(spec.options)
     if spec.encoder == "direct_lags":
-        return ValueLagExtractor.from_train(syn.HORIZON, x_train)
+        # Under RN=r1 the value channel is already window-standardised before the encoder.
+        return ValueLagExtractor(syn.HORIZON) if opts.get("revin", False) else ValueLagExtractor.from_train(
+            syn.HORIZON, x_train
+        )
     torch.manual_seed(lgs.stream_seed(f"encoder:{spec.encoder}:{spec.hidden}", seed))
     if spec.encoder == "tcn":
         enc: nn.Module = CausalTCN(syn.FEATURES, syn.HORIZON, spec.hidden)
         _copy_matching_tensors(enc, v1_encoder)
-        return enc
-    if spec.encoder == "sign_tcn":
+    elif spec.encoder == "sign_tcn":
         enc = SignPreservingTCN(syn.FEATURES, syn.HORIZON, spec.hidden)
         _copy_matching_tensors(enc, v1_encoder)
-        return enc
-    if spec.encoder == "linear6":
-        return CausalLinearLagEncoder(syn.FEATURES, syn.HORIZON, spec.hidden)
-    if spec.encoder == "linear1":
-        return CausalLinearLagEncoder(1, syn.HORIZON, spec.hidden)
-    raise ValueError(f"unsupported encoder {spec.encoder!r}")
+    elif spec.encoder == "linear6":
+        enc = CausalLinearLagEncoder(syn.FEATURES, syn.HORIZON, spec.hidden)
+    elif spec.encoder == "linear1":
+        enc = CausalLinearLagEncoder(1, syn.HORIZON, spec.hidden)
+    elif spec.encoder == "har":
+        enc = HARLagEncoder(syn.FEATURES, spec.hidden)
+    else:
+        raise ValueError(f"unsupported encoder {spec.encoder!r}")
+    return enc
+
+
+def _rgat_stream_tag(
+    spec: CellSpec,
+    *,
+    heads: int,
+    head_mode: str | None,
+    num_bases: int | None,
+    edge_dim: int,
+    temporal_conv: bool,
+) -> str:
+    # Keep T1 stream tags exact; map cross_no_abstain to v1 only when no T1 non-16 cell uses it.
+    attn_tag = "cross_abstain" if spec.attention == "cross_abstain" else "v1"
+    if spec.attention == "cross_no_abstain" and spec.name in _REGISTRY_BY_NAME:
+        attn_tag = spec.attention
+    tag = f"rgat:{spec.encoder}:{attn_tag}:{spec.hidden}:h{heads}:b{num_bases}:e{edge_dim}"
+    if head_mode in ("h2a", "h2g"):
+        tag = f"{tag}:hm{head_mode}"
+    if temporal_conv:
+        tag = f"{tag}:tc1"
+    return tag
 
 
 def _build_rgat(spec: CellSpec, seed: int, v1_rgat: RGATStack, cfg: syn.FitConfig) -> nn.Module:
     opts = dict(spec.options)
     heads = int(opts.get("heads", 1))
+    head_mode_raw = opts.get("head_mode")
+    head_mode = None if head_mode_raw is None else str(head_mode_raw)
     num_bases_raw = opts.get("num_bases")
     num_bases = None if num_bases_raw is None else int(num_bases_raw)
     edge_dim = int(opts.get("edge_dim", 0))
-    if (
+    normalisation = str(opts.get("normalisation", "pr" if spec.attention == "v1" else "x"))
+    scoring = str(opts.get("scoring", "gat"))
+    use_edge_weights = bool(opts.get("use_edge_weights", False))
+    temporal_conv = bool(opts.get("temporal_conv", False))
+    is_plain_v1 = (
         spec.attention == "v1"
         and spec.encoder != "direct_lags"
-        and spec.hidden == cfg.hidden
         and heads == 1
+        and head_mode in (None, "h1")
         and num_bases is None
         and edge_dim == 0
-    ):
+        and normalisation == "pr"
+        and scoring == "gat"
+        and not use_edge_weights
+        and not temporal_conv
+    )
+    if is_plain_v1 and spec.hidden == cfg.hidden:
         return v1_rgat
-    stream_tag = f"rgat:{spec.encoder}:{spec.attention}:{spec.hidden}:h{heads}:b{num_bases}:e{edge_dim}"
+    stream_tag = _rgat_stream_tag(
+        spec,
+        heads=heads,
+        head_mode=head_mode,
+        num_bases=num_bases,
+        edge_dim=edge_dim,
+        temporal_conv=temporal_conv,
+    )
     torch.manual_seed(lgs.stream_seed(stream_tag, seed))
     if spec.encoder == "direct_lags":
         lags = receptive_field(KERNEL_SIZE, dilations_for_horizon(syn.HORIZON))
@@ -870,8 +1792,16 @@ def _build_rgat(spec: CellSpec, seed: int, v1_rgat: RGATStack, cfg: syn.FitConfi
             hidden=spec.hidden,
             dropout=cfg.dropout,
             abstain=spec.attention == "cross_abstain",
+            heads=heads,
+            num_bases=num_bases,
+            edge_dim=edge_dim,
+            normalisation=normalisation,
+            scoring=scoring,
+            head_mode=head_mode,
+            use_edge_weights=use_edge_weights,
+            temporal_conv=temporal_conv,
         )
-    elif spec.attention == "v1":
+    elif is_plain_v1:
         rgat = RGATStack(spec.hidden, dropout=cfg.dropout)
     elif spec.attention in ("cross_no_abstain", "cross_abstain"):
         rgat = CrossRelationStack(
@@ -881,6 +1811,11 @@ def _build_rgat(spec: CellSpec, seed: int, v1_rgat: RGATStack, cfg: syn.FitConfi
             heads=heads,
             num_bases=num_bases,
             edge_dim=edge_dim,
+            normalisation=normalisation,
+            scoring=scoring,
+            head_mode=head_mode,
+            use_edge_weights=use_edge_weights,
+            temporal_conv=temporal_conv,
         )
     else:
         raise ValueError(f"unsupported attention {spec.attention!r}")
@@ -889,31 +1824,63 @@ def _build_rgat(spec: CellSpec, seed: int, v1_rgat: RGATStack, cfg: syn.FitConfi
 
 
 def _build_readout(spec: CellSpec, seed: int, v1_decoder: MLPDecoder, cfg: syn.FitConfig) -> nn.Module:
-    if spec.readout == "mlp" and spec.hidden == cfg.hidden:
+    opts = dict(spec.options)
+    readout_init = str(opts.get("readout_init", "z"))
+    skip_width = (
+        receptive_field(KERNEL_SIZE, dilations_for_horizon(syn.HORIZON))
+        if spec.encoder == "direct_lags"
+        else spec.hidden
+    )
+    if spec.readout == "mlp" and spec.hidden == cfg.hidden and skip_width == spec.hidden and readout_init == "z":
         return v1_decoder
     torch.manual_seed(lgs.stream_seed(f"readout:{spec.readout}:{spec.hidden}", seed))
+    dec: nn.Module
     if spec.readout == "mlp":
-        dec: nn.Module = MLPDecoder(spec.hidden, dropout=cfg.dropout)
-        _copy_matching_tensors(dec, v1_decoder)
-        return dec
-    if spec.readout == "hopwise_mlp":
-        dec = HopwiseMLPDecoder(spec.hidden, dropout=cfg.dropout)
-        _copy_matching_tensors(dec, v1_decoder)
-        return dec
-    if spec.readout == "linear":
-        skip_width = (
-            receptive_field(KERNEL_SIZE, dilations_for_horizon(syn.HORIZON))
-            if spec.encoder == "direct_lags"
-            else spec.hidden
+        dec = (
+            MLPDecoder(spec.hidden, dropout=cfg.dropout)
+            if skip_width == spec.hidden
+            else FlexMLPDecoder(skip_width + spec.hidden, spec.hidden, dropout=cfg.dropout)
         )
-        return LinearReadout(skip_width + spec.hidden)
-    if spec.readout == "gated_linear":
-        return GatedLinearReadout(2 * spec.hidden)
-    if spec.readout == "residual_mlp":
-        res = ResidualMLPReadout(spec.hidden, dropout=cfg.dropout)
+        _copy_matching_tensors(dec, v1_decoder)
+    elif spec.readout == "hopwise_mlp":
+        in_width = None if skip_width == spec.hidden else skip_width + 2 * spec.hidden
+        dec = HopwiseMLPDecoder(spec.hidden, dropout=cfg.dropout, in_width=in_width)
+        _copy_matching_tensors(dec, v1_decoder)
+    elif spec.readout == "linear":
+        dec = LinearReadout(skip_width + spec.hidden)
+    elif spec.readout == "gated_linear":
+        dec = GatedLinearReadout(skip_width + spec.hidden)
+    elif spec.readout == "residual_mlp":
+        in_width = None if skip_width == spec.hidden else skip_width + spec.hidden
+        res = ResidualMLPReadout(spec.hidden, dropout=cfg.dropout, in_width=in_width)
         _copy_matching_tensors(res.mlp, v1_decoder)
-        return res
-    raise ValueError(f"unsupported readout {spec.readout!r}")
+        dec = res
+    else:
+        raise ValueError(f"unsupported readout {spec.readout!r}")
+    if readout_init != "z":
+        torch.manual_seed(lgs.stream_seed(f"readout_init:{readout_init}:{spec.readout}:{spec.hidden}", seed))
+        apply_readout_init(dec, readout_init)
+    return dec
+
+
+def _apply_ridge_anchor(head: ArHead, fold: lgs.GraphFold) -> None:
+    """Initialise ``head.linear`` from pinned ``fit_ridge_loocv`` on the fold's training rows."""
+    mu = float(fold.y_train.mean())
+    fit = leak.fit_ridge_loocv(fold.f_train, fold.y_train - mu, fold.f_train[:1])
+    raw_w = np.where(fit.x_std > 0.0, fit.slopes / fit.x_std, 0.0)
+    raw_b = fit.intercept - float(np.dot(raw_w, fit.x_mean))
+    with torch.no_grad():
+        head.linear.weight.copy_(torch.tensor(raw_w, dtype=head.linear.weight.dtype).unsqueeze(0))
+        head.linear.bias.fill_(raw_b)
+
+
+def _needs_a3_stgnn(spec: CellSpec, opts: Mapping[str, bool | int | float | str]) -> bool:
+    if spec.name not in _REGISTRY_BY_NAME:
+        return True
+    return any(
+        opts.get(key)
+        for key in ("zero_graph", "revin", "node_embedding", "use_edge_weights", "temporal_conv")
+    )
 
 
 def build_cell(
@@ -948,9 +1915,33 @@ def build_cell(
         torch.set_rng_state(saved_rng)
 
     opts = dict(spec.options)
-    if opts.get("freeze_head", False):
+    anchor = str(opts.get("anchor", "frz" if opts.get("freeze_head", False) else "jnt"))
+    if anchor in ("rfz", "rjt"):
+        _apply_ridge_anchor(head, fold)
+    if anchor in ("frz", "rfz") or bool(opts.get("freeze_head", False)):
         for param in head.parameters():
             param.requires_grad_(False)
+
+    if _needs_a3_stgnn(spec, opts):
+        h0_width = (
+            receptive_field(KERNEL_SIZE, dilations_for_horizon(syn.HORIZON))
+            if spec.encoder == "direct_lags"
+            else spec.hidden
+        )
+        ne_shape = (int(fold.x_train.shape[2]), h0_width) if bool(opts.get("node_embedding", False)) else None
+        model: STGNN = A3STGNN(
+            cast(CausalTCN, encoder),
+            cast(RGATStack, rgat),
+            cast(MLPDecoder, decoder),
+            [syn.CPI],
+            scale,
+            zero_graph=bool(opts.get("zero_graph", False)),
+            graph_hidden=spec.hidden,
+            hopwise=spec.readout == "hopwise_mlp",
+            revin=bool(opts.get("revin", False)),
+            node_embedding_shape=ne_shape,
+        )
+        return model, head, scale
 
     if spec.readout == "hopwise_mlp":
         model_cls: type[STGNN] = HopwiseSTGNN
@@ -984,6 +1975,14 @@ def _pop_named_param(
     return target
 
 
+def _out_decay_param_names(spec: CellSpec) -> tuple[str, ...]:
+    if spec.readout == "residual_mlp":
+        return ("decoder.linear.out.weight", "decoder.mlp.out.weight")
+    if spec.readout == "gated_linear":
+        return ("decoder.out.weight", "decoder.gamma")
+    return ("decoder.out.weight",)
+
+
 def cell_param_groups(
     spec: CellSpec,
     model: STGNN,
@@ -992,21 +1991,22 @@ def cell_param_groups(
 ) -> list[dict[str, object]]:
     """Build AdamW parameter groups for ``spec``, applying cell-specific decay overrides."""
     opts = dict(spec.options)
-    freeze_head = bool(opts.get("freeze_head", False))
+    freeze_head = bool(opts.get("freeze_head", False)) or opts.get("anchor") in ("frz", "rfz")
+    graph_wd = float(opts.get("graph_weight_decay", cfg.weight_decay))
     groups = training.param_groups(
         model,
         linear_heads=() if freeze_head else [head],
         lr=cfg.lr,
-        weight_decay=cfg.weight_decay,
+        weight_decay=graph_wd,
     )
     if "out_weight_decay" in opts:
-        out_weight = _pop_named_param(groups, model, "decoder.out.weight")
+        out_params = [_pop_named_param(groups, model, name) for name in _out_decay_param_names(spec)]
         groups.append({
-            "params": [out_weight],
+            "params": out_params,
             "weight_decay": float(opts["out_weight_decay"]),
             "lr": cfg.lr,
         })
-    if opts.get("gamma_no_decay", False):
+    elif opts.get("gamma_no_decay", False):
         gamma = _pop_named_param(groups, model, "decoder.gamma")
         cast(list[nn.Parameter], groups[1]["params"]).append(gamma)
     return groups

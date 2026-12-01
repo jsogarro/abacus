@@ -1,13 +1,16 @@
 """Unit tests for Wave 1 light-graph model components."""
 from __future__ import annotations
 
+import copy
 import dataclasses
+import hashlib
 import inspect
 from pathlib import Path
 import sys
 from typing import cast
 import unittest
 
+import numpy as np
 import torch
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -18,6 +21,7 @@ from abacus_core.model import training  # noqa: E402
 from abacus_core.model.decoder import MLPDecoder, STGNN  # noqa: E402
 from abacus_core.model.rgat import RGATStack, RelationalGraphAttention  # noqa: E402
 from abacus_core.model.tcn import CausalTCN  # noqa: E402
+import d066_leakdown as leak  # noqa: E402
 import d066_synthetic as syn  # noqa: E402
 import lg_models as lgm  # noqa: E402
 import lg_synthetic as lgs  # noqa: E402
@@ -818,13 +822,61 @@ class RegistryAndBuildCellTests(unittest.TestCase):
             origin_lags.std(dim=(0, 2), correction=0), torch.ones(x_tr.shape[2]), atol=1e-5, rtol=1e-5
         )
 
-        # Constant channel-0 node uses scale 1 (no NaN/Inf).
+        # Zero-SD channels must fall back to scale 1 so standardisation stays finite.
         x_const = x_tr.clone()
         x_const[:, :, 0, 0] = 7.0
         enc_const = lgm.ValueLagExtractor.from_train(syn.HORIZON, x_const)
         out_const = enc_const(x_const)
         self.assertTrue(torch.isfinite(out_const).all())
         self.assertTrue(torch.equal(out_const[:, :, 0, :], torch.zeros_like(out_const[:, :, 0, :])))
+
+    def test_t1_init_digests_stable(self) -> None:
+        # Pinned SHA-256 init-state digests of all 25 T1 network cells from pre-A3 commit 192b9ab8 (seed 5, twohop strong).
+        expected: dict[str, str] = {
+            "A00": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "A0W": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "A0S": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "A0H": "ccc45647d4368aa999e523296f4bc197b42b36f5a7f2ed9f93e71452f90795d0",
+            "A10": "52219663edf318a177ac483c4d1889b75bee849c234b76a0b74ce69a6d86e43a",
+            "A01": "95ca2689d153749a16b6d9b6cb6a3453f1c05e10ac56fc5d1c3b7905ffb66cfe",
+            "A11": "cbad76dbad31e489c7081733226625e12482d7e17f47d3b29bdb088151552f69",
+            "A11v": "f4650990b83861dbb0091a723076add18423488839b29f0163971b4819eb7773",
+            "A11g": "fdce2b6af1b681c040df375f68379408bee1695afbe9e494ff067e277096d3da",
+            "G00": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "Gq10": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "G20": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "G10": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "G1X": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "G01": "12161590a2448e4ad3497335ca5717e7078acfb68cca9bba10077b4729c8a2d2",
+            "G11": "12161590a2448e4ad3497335ca5717e7078acfb68cca9bba10077b4729c8a2d2",
+            "P11": "ff666db41feca9b827d52a47f9cda6f6368fa7aba0fb54662ce0327725cabaa2",
+            "PL0": "cbad76dbad31e489c7081733226625e12482d7e17f47d3b29bdb088151552f69",
+            "S-d32": "537c3a1245edc70e6368fd704a5c8c9dc5e010b51d9b8847db5d1bb22e5d7be9",
+            "S-h2": "ff666db41feca9b827d52a47f9cda6f6368fa7aba0fb54662ce0327725cabaa2",
+            "S-b2": "a3e2700f5eb0326c369716f4cd95c7979c528a04bc0333aa9deb7ada3e5e0e42",
+            "S-ea": "476249224834586d3fd59662c69eeac43dc5578912d52adee2a44728f452e0ca",
+            "S-direct": "9450fcb9957a297ecd929325f6e11bc1c0871bc100645b6286cb5217946680c9",
+            "S-anchor": "ff666db41feca9b827d52a47f9cda6f6368fa7aba0fb54662ce0327725cabaa2",
+            "S-mlp": "dde2df1c9e254f48e7312c0bd6d30533d47b216f062eeaeb4eabda61200cbde4",
+        }
+        fold = lgs.make_two_hop_fold(5, "strong", n_train=24, n_test=12)
+        cfg = syn.FitConfig(epochs=2)
+        actual: dict[str, str] = {}
+        non_network: list[str] = []
+        for spec in lgm.REGISTRY:
+            if not spec.has_network:
+                non_network.append(spec.name)
+                continue
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            h = hashlib.sha256()
+            for prefix, mod in (("model", model), ("head", head)):
+                for key, val in sorted(mod.state_dict().items()):
+                    h.update(f"{prefix}.{key}".encode())
+                    h.update(val.detach().cpu().numpy().tobytes())
+            actual[spec.name] = h.hexdigest()
+        self.assertEqual(len(actual) + len(non_network), 29)
+        self.assertEqual(non_network, ["A0M", "A0R", "A1M", "R1"])
+        self.assertEqual(actual, expected)
 
 
 class OptimizerGroupTests(unittest.TestCase):
@@ -911,6 +963,1099 @@ class OptimizerGroupTests(unittest.TestCase):
         training.fit_fixed_epochs([model, head], step, opt, epochs=2)
         for k, before in head_before.items():
             self.assertTrue(torch.equal(head.state_dict()[k], before), f"head.{k} moved despite freeze")
+
+
+class HARAndInputNormTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_har_encoder_shape_means_causality_and_params(self) -> None:
+        torch.manual_seed(40)
+        enc = lgm.HARLagEncoder(in_features=6, hidden=16)
+        self.assertEqual(_param_count(enc), 4 * 6 * 16 + 16)
+        x = torch.randn(3, 31, 4, 6)
+        out = enc(x)
+        self.assertEqual(tuple(out.shape), (3, 31, 4, 16))
+
+        # Verify exact (1, 3, 6, 12)-step window means at the origin step with an identity linear map.
+        enc_id = lgm.HARLagEncoder(in_features=2, hidden=8)
+        with torch.no_grad():
+            enc_id.proj.weight.copy_(torch.eye(8))
+            enc_id.proj.bias.zero_()
+        x2 = torch.randn(2, 31, 3, 2)
+        got_origin = enc_id(x2)[:, -1]  # [2, 3, 8]
+        expected_parts = [x2[:, -w:].mean(dim=1) for w in (1, 3, 6, 12)]
+        torch.testing.assert_close(got_origin, torch.cat(expected_parts, dim=-1), atol=1e-6, rtol=1e-6)
+
+        # Causality guard 3: future steps > t do not change output at <= t.
+        base = enc(x)
+        for t in (0, 5, 11, 29):
+            pert = x.clone()
+            pert[:, t + 1 :] = torch.randn_like(pert[:, t + 1 :]) * 50.0
+            self.assertTrue(torch.equal(base[:, : t + 1], enc(pert)[:, : t + 1]))
+
+    def test_revin_channel_zero_preserves_other_channels_and_handles_constant_window(self) -> None:
+        torch.manual_seed(41)
+        x = torch.randn(3, 31, 4, 6)
+        x[:, :, :, 1] = 1.0
+        x[:, :, 2, 0] = 5.0   # constant observed node
+        x[:, :, 3, 1] = 0.0   # unobserved node throughout
+        normed = lgm.normalize_revin_channel_zero(x)
+        self.assertTrue(torch.isfinite(normed).all())
+        # Channels 1..5 are untouched bit-for-bit.
+        self.assertTrue(torch.equal(normed[..., 1:], x[..., 1:]))
+        # Non-constant nodes have zero mean and unit population SD across each window.
+        for node in (0, 1, 3):
+            v = normed[:, :, node, 0]
+            torch.testing.assert_close(v.mean(dim=1), torch.zeros(3), atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(v.std(dim=1, correction=0), torch.ones(3), atol=1e-5, rtol=1e-5)
+        # Constant window maps to exact zero while staying observed (ch 1 == 1.0).
+        self.assertTrue(torch.equal(normed[:, :, 2, 0], torch.zeros(3, 31)))
+        self.assertTrue(torch.equal(normed[:, :, 2, 1], torch.ones(3, 31)))
+        self.assertTrue(torch.equal(normed[:, :, 3, 1], torch.zeros(3, 31)))
+
+    def test_variable_skip_readouts_and_i3_init(self) -> None:
+        torch.manual_seed(42)
+        for d in (16, 24, 32):
+            flex = lgm.FlexMLPDecoder(31 + d, d)
+            res = lgm.ResidualMLPReadout(d, in_width=31 + d)
+            hop = lgm.HopwiseMLPDecoder(d, in_width=31 + 2 * d)
+            for mod, width in ((flex, 31 + d), (res, 31 + d), (hop, 31 + 2 * d)):
+                z = torch.randn(2, 4, width)
+                self.assertTrue(torch.equal(mod(z), torch.zeros(2, 4)))
+                with self.assertRaises(ValueError):
+                    mod(torch.randn(2, 4, width + 1))
+
+        # I=i3 initialises final output weight(s) with std=1e-3 and keeps bias zero.
+        res_i3 = lgm.ResidualMLPReadout(16)
+        torch.manual_seed(43)
+        lgm.apply_readout_init(res_i3, "i3")
+        assert isinstance(res_i3.mlp, (MLPDecoder, lgm.FlexMLPDecoder))
+        self.assertTrue(bool((res_i3.linear.out.weight != 0).any()))
+        self.assertTrue(bool((res_i3.mlp.out.weight != 0).any()))
+        self.assertLess(float(res_i3.linear.out.weight.detach().abs().max()), 0.05)
+        self.assertTrue(torch.equal(res_i3.linear.out.bias, torch.zeros(1)))
+        self.assertTrue(torch.equal(res_i3.mlp.out.bias, torch.zeros(1)))
+
+        with self.assertRaises(TypeError):
+            lgm.apply_readout_init(lgm.GatedLinearReadout(32), "i3")
+
+
+class GeneralisedGraphLayerTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_pr_normalisation_matches_v1_multi_relation_and_pr_abstain(self) -> None:
+        x = torch.randn(2, 4, 4, 8)
+        edge_index = torch.tensor([[1, 2, 3], [0, 0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 0, 1], dtype=torch.int64)
+
+        torch.manual_seed(50)
+        v1 = RelationalGraphAttention(8, 8, num_relations=3, dropout=0.0)
+        torch.manual_seed(50)
+        pr = lgm.CrossRelationAttention(8, 8, num_relations=3, dropout=0.0, abstain=False, normalisation="pr")
+        out_v1, attn_v1 = v1(x, edge_index, edge_type)
+        out_pr, attn_pr = pr(x, edge_index, edge_type)
+        self.assertTrue(torch.equal(out_v1, out_pr))
+        self.assertTrue(torch.equal(attn_v1, attn_pr))
+
+        # With normalisation="pr" and abstain=True, each (target, relation) group gets its own abstain slot.
+        pr_ab = lgm.CrossRelationAttention(8, 8, num_relations=3, dropout=0.0, abstain=True, normalisation="pr")
+        with torch.no_grad():
+            pr_ab.attn_src.zero_()
+            pr_ab.attn_dst.zero_()
+        _, attn_ab = pr_ab(x, edge_index, edge_type)
+        # Rel 0 has 2 edges + 1 abstain -> 1/3 each; rel 1 has 1 edge + 1 abstain -> 1/2.
+        torch.testing.assert_close(attn_ab[:, :, 0], torch.full((2, 4), 1.0 / 3.0), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(attn_ab[:, :, 1], torch.full((2, 4), 1.0 / 3.0), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(attn_ab[:, :, 2], torch.full((2, 4), 0.5), atol=1e-6, rtol=1e-6)
+
+    def test_scoring_mean_gv2_sig(self) -> None:
+        torch.manual_seed(51)
+        x = torch.randn(2, 4, 4, 8)
+        edge_index = torch.tensor([[1, 2, 3], [0, 0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 0, 1], dtype=torch.int64)
+        present = torch.ones(2, 4, 4, dtype=torch.bool)
+        present[:, -1, 2] = False
+
+        # mean under pooled ("x"): 3 live edges at t=0 -> 1/3 each; 2 live edges at t=-1 -> 1/2 each, absent=0.
+        mean_x = lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=False, normalisation="x", scoring="mean")
+        out_mx, attn_mx = mean_x(x, edge_index, edge_type, present)
+        self.assertTrue(torch.isfinite(out_mx).all())
+        torch.testing.assert_close(attn_mx[:, 0], torch.full((2, 3), 1.0 / 3.0), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(attn_mx[:, -1], torch.tensor([[0.5, 0.0, 0.5], [0.5, 0.0, 0.5]]), atol=1e-6, rtol=1e-6)
+
+        with self.assertRaises(ValueError):
+            lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=True, scoring="mean")
+        with self.assertRaises(ValueError):
+            lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=False, edge_dim=2, scoring="mean")
+
+        # GATv2 tied-weight formula verified directly.
+        gv2 = lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=False, normalisation="x", scoring="gv2")
+        out_gv2, attn_gv2 = gv2(x, edge_index, edge_type)
+        self.assertTrue(torch.isfinite(out_gv2).all())
+        proj = torch.einsum("btnf,rfo->btrno", x, gv2.weight)
+        s0 = (gv2.attn_src[0] * torch.nn.functional.leaky_relu(proj[:, :, 0, 1] + proj[:, :, 0, 0], 0.2)).sum(-1)
+        s1 = (gv2.attn_src[0] * torch.nn.functional.leaky_relu(proj[:, :, 0, 2] + proj[:, :, 0, 0], 0.2)).sum(-1)
+        s2 = (gv2.attn_src[1] * torch.nn.functional.leaky_relu(proj[:, :, 1, 3] + proj[:, :, 1, 0], 0.2)).sum(-1)
+        expected_gv2 = torch.softmax(torch.stack([s0, s1, s2], dim=-1), dim=-1)
+        torch.testing.assert_close(attn_gv2, expected_gv2, atol=1e-6, rtol=1e-6)
+
+        # Sigmoid gate: independent per-edge sigmoid, absent=0, edge_attr added pre-sigmoid.
+        sig = lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=False, edge_dim=2, scoring="sig")
+        ea = torch.tensor([[2.0, 1.0], [1.0, -1.0], [0.5, 1.0]], dtype=torch.float32)
+        with torch.no_grad():
+            assert sig.edge_proj is not None
+            sig.edge_proj.weight.fill_(0.5)
+        out_sig, attn_sig = sig(x, edge_index, edge_type, present, edge_attr=ea)
+        self.assertTrue(torch.isfinite(out_sig).all())
+        self.assertTrue(torch.equal(attn_sig[:, -1, 1], torch.zeros(2)))
+        # Sigmoid weights are not forced to sum to 1.
+        self.assertFalse(torch.allclose(attn_sig[:, 0].sum(dim=-1), torch.ones(2)))
+
+        with self.assertRaises(ValueError):
+            lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=True, scoring="sig")
+
+    def test_head_modes_h2a_h2g_and_with_bases(self) -> None:
+        torch.manual_seed(52)
+        x = torch.randn(2, 4, 4, 16)
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+
+        for bases in (None, 2):
+            for mode in ("h2a", "h2g"):
+                stack = lgm.CrossRelationStack(
+                    16, num_relations=2, abstain=True, head_mode=mode, num_bases=bases
+                )
+                out = stack(x, edge_index, edge_type)
+                self.assertEqual(tuple(out.h.shape), (2, 4, 4, 16))
+                self.assertTrue(torch.isfinite(out.h).all())
+
+    def test_edge_weights_q_floor_and_all_zero_endpoint(self) -> None:
+        torch.manual_seed(53)
+        x = torch.randn(2, 4, 4, 8)
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+
+        # EA uses T1's 1e-300 floor -> -log10(q) == 300.0 at q = 0 (A3 rev 11).
+        ea_inf = lgm.build_edge_attr(
+            torch.tensor([0.0, 0.01], dtype=torch.float64),
+            torch.tensor([1.0, -1.0], dtype=torch.float64),
+        )
+        torch.testing.assert_close(ea_inf[:, 0], torch.tensor([300.0, 2.0]), atol=1e-5, rtol=1e-5)
+
+        ew, all_zero = lgm.build_edge_weights(torch.tensor([0.01, 0.1], dtype=torch.float64), edge_index, 4)
+        self.assertFalse(all_zero)
+        torch.testing.assert_close(ew, torch.tensor([1.0, 0.5]), atol=1e-6, rtol=1e-6)
+
+        layer_ew = lgm.CrossRelationAttention(8, 8, num_relations=2, abstain=True, use_edge_weights=True)
+        out_ew, attn_ew = layer_ew(x, edge_index, edge_type, edge_weight=ew)
+        self.assertTrue(torch.isfinite(out_ew).all())
+        self.assertTrue(torch.isfinite(attn_ew).all())
+
+        # When every in-edge has q = 1.0, norm weight is 0, ew_all_zero is True, and output equals no-edge output.
+        ew_zero, is_zero = lgm.build_edge_weights(torch.tensor([1.0, 1.0], dtype=torch.float64), edge_index, 4)
+        self.assertTrue(is_zero)
+        self.assertTrue(torch.equal(ew_zero, torch.zeros(2)))
+        out_zero_ew, _ = layer_ew(x, edge_index, edge_type, edge_weight=ew_zero)
+        empty_i = torch.empty((2, 0), dtype=torch.int64)
+        empty_t = torch.empty((0,), dtype=torch.int64)
+        out_no_edge, _ = layer_ew(x, empty_i, empty_t, edge_weight=torch.empty(0))
+        self.assertTrue(torch.equal(out_zero_ew, out_no_edge))
+
+    def test_temporal_conv_between_hops_and_causality(self) -> None:
+        torch.manual_seed(54)
+        x = torch.randn(2, 12, 4, 16)
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+        stack = lgm.CrossRelationStack(16, num_relations=2, abstain=True, temporal_conv=True)
+        self.assertIsNotNone(stack.inter_hop_conv)
+        base = stack(x, edge_index, edge_type).h
+        for t in (0, 3, 7, 10):
+            pert = x.clone()
+            pert[:, t + 1 :] = torch.randn_like(pert[:, t + 1 :]) * 50.0
+            self.assertTrue(torch.equal(base[:, : t + 1], stack(pert, edge_index, edge_type).h[:, : t + 1]))
+
+    def test_attn_perm_two_edge(self) -> None:
+        torch.manual_seed(55)
+        x = torch.randn(2, 3, 3, 8)
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+        layer = lgm.CrossRelationAttention(8, 8, num_relations=2, dropout=0.0, abstain=True)
+        out_base, attn_base = layer(x, edge_index, edge_type)
+        out_perm, attn_perm = layer(x, edge_index, edge_type, permute_attention=True)
+
+        # Unequal weights swapped; abstain weight (1 - sum) preserved.
+        self.assertFalse(torch.allclose(attn_base[:, :, 0], attn_base[:, :, 1]))
+        self.assertTrue(torch.equal(attn_perm[:, :, 0], attn_base[:, :, 1]))
+        self.assertTrue(torch.equal(attn_perm[:, :, 1], attn_base[:, :, 0]))
+        m0 = x[:, :, 1] @ layer.weight[0]
+        m1 = x[:, :, 2] @ layer.weight[1]
+        expected_delta = (attn_base[:, :, 1] - attn_base[:, :, 0]).unsqueeze(-1) * (m0 - m1)
+        torch.testing.assert_close(out_perm[:, :, 0] - out_base[:, :, 0], expected_delta, atol=1e-5, rtol=1e-5)
+
+
+def _hand_adamw_step1(
+    w0: torch.Tensor, grad: torch.Tensor, *, lr: float, wd: float, eps: float = 1e-8
+) -> torch.Tensor:
+    # Step 1 of PyTorch AdamW (beta1=0.9, beta2=0.999): m_hat = grad, v_hat = grad**2.
+    decayed = w0 * (1.0 - lr * wd)
+    return decayed - lr * (grad / (grad.abs() + eps))
+
+
+class A3BuildAndOptimizerFactorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_optimizer_factors_membership_and_exact_one_step_adamw_update(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        cfg = syn.FitConfig(epochs=2)
+
+        # W in {p0, p10, p30}: graph-path weights decay at {0.1, 10, 30}; head stays at 0.01.
+        for w_tok, expected_wd in (("p0", 0.1), ("p10", 10.0), ("p30", 30.0)):
+            spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "W": w_tok})
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            opt = lgm.make_cell_optimizer(spec, model, head, cfg)
+            self.assertEqual(opt.param_groups[0]["weight_decay"], expected_wd)
+            self.assertEqual(opt.param_groups[2]["weight_decay"], training.LINEAR_HEAD_WEIGHT_DECAY)
+            # One-step exact AdamW check on a graph-path weight and head weight.
+            first_layer = cast(RelationalGraphAttention, model.rgat.layers[0])
+            p_graph = first_layer.root.weight
+            p_head = head.linear.weight
+            with torch.no_grad():
+                p_graph.fill_(2.0)
+                p_head.fill_(2.0)
+            p_graph.grad = torch.full_like(p_graph, 0.5)
+            p_head.grad = torch.full_like(p_head, 0.5)
+            w_g_before = p_graph.detach().clone()
+            w_h_before = p_head.detach().clone()
+            opt.step()
+            torch.testing.assert_close(
+                p_graph.detach(), _hand_adamw_step1(w_g_before, p_graph.grad, lr=cfg.lr, wd=expected_wd),
+                atol=1e-6, rtol=1e-6,
+            )
+            torch.testing.assert_close(
+                p_head.detach(),
+                _hand_adamw_step1(w_h_before, p_head.grad, lr=cfg.lr * training.LINEAR_HEAD_LR_RATIO, wd=0.01),
+                atol=1e-6, rtol=1e-6,
+            )
+            # Mutant check: W=p30 must not match wd=0.1.
+            if w_tok == "p30":
+                wrong = _hand_adamw_step1(w_g_before, p_graph.grad, lr=cfg.lr, wd=0.1)
+                self.assertFalse(torch.allclose(p_graph.detach(), wrong, atol=1e-4))
+
+        # S in {w1, w10, w100}: own group for decoder.out.weight (and gamma under R=gam; both outputs under R=rml).
+        for s_tok, expected_wd in (("w1", 1.0), ("w10", 10.0), ("w100", 100.0)):
+            spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "S": s_tok})
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            opt = lgm.make_cell_optimizer(spec, model, head, cfg)
+            out_w = model.decoder.out.weight
+            with torch.no_grad():
+                out_w.fill_(2.0)
+            out_w.grad = torch.full_like(out_w, 0.5)
+            w_before = out_w.detach().clone()
+            opt.step()
+            torch.testing.assert_close(
+                out_w.detach(), _hand_adamw_step1(w_before, out_w.grad, lr=cfg.lr, wd=expected_wd),
+                atol=1e-6, rtol=1e-6,
+            )
+            if s_tok == "w100":
+                wrong = _hand_adamw_step1(w_before, out_w.grad, lr=cfg.lr, wd=1.0)
+                self.assertFalse(torch.allclose(out_w.detach(), wrong, atol=1e-3))
+
+        # Under R=gam and S=w10, both out.weight and gamma sit in the wd=10 group.
+        gam_w10 = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "R": "gam", "S": "w10"})
+        m_gw, h_gw, _ = lgm.build_cell(gam_w10, fold, 5, cfg)
+        opt_gw = lgm.make_cell_optimizer(gam_w10, m_gw, h_gw, cfg)
+        assert isinstance(m_gw.decoder, lgm.GatedLinearReadout)
+        w10_groups = [g for g in opt_gw.param_groups if g["weight_decay"] == 10.0]
+        self.assertEqual(len(w10_groups), 1)
+        w10_ids = {id(p) for p in w10_groups[0]["params"]}
+        self.assertEqual(w10_ids, {id(m_gw.decoder.out.weight), id(m_gw.decoder.gamma)})
+
+        # Under R=rml and S=w10, both parallel output weights sit in the wd=10 group.
+        rml_w10 = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "R": "rml", "S": "w10"})
+        m_rw, h_rw, _ = lgm.build_cell(rml_w10, fold, 5, cfg)
+        opt_rw = lgm.make_cell_optimizer(rml_w10, m_rw, h_rw, cfg)
+        assert isinstance(m_rw.decoder, lgm.ResidualMLPReadout)
+        assert isinstance(m_rw.decoder.mlp, (MLPDecoder, lgm.FlexMLPDecoder))
+        rml_w10_groups = [g for g in opt_rw.param_groups if g["weight_decay"] == 10.0]
+        self.assertEqual(len(rml_w10_groups), 1)
+        self.assertEqual(
+            {id(p) for p in rml_w10_groups[0]["params"]},
+            {id(m_rw.decoder.linear.out.weight), id(m_rw.decoder.mlp.out.weight)},
+        )
+
+    def test_anchor_rfz_and_rjt_match_fit_ridge_loocv_and_freeze_rules(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        cfg = syn.FitConfig(epochs=2)
+        mu = float(fold.y_train.mean())
+        ridge_ref = leak.fit_ridge_loocv(fold.f_train, fold.y_train - mu, fold.f_test)
+        fte = torch.tensor(fold.f_test, dtype=torch.float32)
+
+        for an_tok, expect_frozen in (("rfz", True), ("rjt", False)):
+            spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "AN": an_tok})
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            self.assertEqual(all(not p.requires_grad for p in head.parameters()), expect_frozen)
+            got_pred = head(fte).detach().numpy()
+            np.testing.assert_allclose(got_pred, ridge_ref.pred_test, atol=1e-5, rtol=1e-5)
+
+            opt = lgm.make_cell_optimizer(spec, model, head, cfg)
+            opt_ids = {id(p) for g in opt.param_groups for p in g["params"]}
+            head_ids = {id(p) for p in head.parameters()}
+            if expect_frozen:
+                self.assertTrue(opt_ids.isdisjoint(head_ids))
+            else:
+                self.assertTrue(head_ids.issubset(opt_ids))
+
+    def test_every_a3_factor_level_builds_and_runs_forward_cleanly(self) -> None:
+        fold = lgs.make_screened_fold(5, "strong", n_train=24, n_test=12)
+        cfg = syn.FitConfig(epochs=2)
+        edges_t = lgs.edges_for(fold, "two")
+        assert edges_t.edge_q is not None and edges_t.edge_sign is not None
+        ea = lgm.build_edge_attr(edges_t.edge_q, edges_t.edge_sign)
+        ew, _ = lgm.build_edge_weights(edges_t.edge_q, edges_t.edge_index, fold.x_train.shape[2])
+        ftr = torch.tensor(fold.f_train, dtype=torch.float32)
+
+        for factor, levels in lgm.A3_FACTORS.items():
+            for level in levels:
+                if factor == "G" and level in ("q", "m", "true", "rand", "k2", "k3", "rk2", "rk3"):
+                    continue
+                base = dict(lgm.A3_V1_FACTORS)
+                if factor in ("N", "B"):
+                    base["G"] = "t"
+                base[factor] = level
+                spec = lgm.cell_spec_from_factors(base)
+                model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+                if isinstance(model, lgm.A3STGNN):
+                    out = model(
+                        fold.x_train, edges_t.edge_index, edges_t.edge_type, head(ftr),
+                        edge_attr=ea, edge_weight=ew,
+                    )
+                elif isinstance(model, lgm.EdgeAttrSTGNN):
+                    out = model(fold.x_train, edges_t.edge_index, edges_t.edge_type, head(ftr), edge_attr=ea)
+                else:
+                    out = model(fold.x_train, edges_t.edge_index, edges_t.edge_type, head(ftr))
+                self.assertEqual(tuple(out.pred.shape), (24, 1), f"{factor}={level}")
+                self.assertTrue(torch.isfinite(out.pred).all(), f"{factor}={level}")
+
+
+def _set_nonzero_readout_probe(decoder: torch.nn.Module) -> None:
+    with torch.no_grad():
+        if isinstance(decoder, lgm.ResidualMLPReadout):
+            decoder.linear.out.weight.fill_(0.25)
+            assert isinstance(decoder.mlp, (MLPDecoder, lgm.FlexMLPDecoder))
+            decoder.mlp.out.weight.fill_(0.25)
+        elif isinstance(decoder, lgm.GatedLinearReadout):
+            decoder.gamma.fill_(0.25)
+        elif isinstance(decoder, (MLPDecoder, lgm.FlexMLPDecoder, lgm.LinearReadout, lgm.HopwiseMLPDecoder)):
+            decoder.out.weight.fill_(0.25)
+
+
+def _reaching_init_digest(
+    model: STGNN,
+    head: torch.nn.Module,
+    fold: lgs.GraphFold,
+    edge_index: torch.Tensor,
+    edge_type: torch.Tensor,
+) -> str:
+    """SHA-256 of initial bytes of every parameter whose gradient is non-zero under a fixed probe readout."""
+    m_copy = copy.deepcopy(model).eval()
+    h_copy = copy.deepcopy(head).eval()
+    _set_nonzero_readout_probe(m_copy.decoder)
+    for p in list(m_copy.parameters()) + list(h_copy.parameters()):
+        p.requires_grad_(True)
+    ftr = torch.tensor(fold.f_train[:4], dtype=torch.float32)
+    out = m_copy(fold.x_train[:4], edge_index, edge_type, h_copy(ftr))
+    out.pred.sum().backward()
+
+    orig_params = dict(model.named_parameters())
+    orig_head = dict(head.named_parameters())
+    h = hashlib.sha256()
+    for name, p_copy in sorted(m_copy.named_parameters()):
+        if p_copy.grad is not None and bool((p_copy.grad != 0).any()):
+            h.update(f"model.{name}".encode())
+            h.update(orig_params[name].detach().cpu().numpy().tobytes())
+    for name, p_copy in sorted(h_copy.named_parameters()):
+        if p_copy.grad is not None and bool((p_copy.grad != 0).any()):
+            h.update(f"head.{name}".encode())
+            h.update(orig_head[name].detach().cpu().numpy().tobytes())
+    return h.hexdigest()
+
+
+def _train_and_predict_trace(
+    spec: lgm.CellSpec,
+    fold: lgs.GraphFold,
+    edge_index: torch.Tensor,
+    edge_type: torch.Tensor,
+    *,
+    seed: int = 5,
+    epochs: int = 2,
+    edge_attr: torch.Tensor | None = None,
+    edge_weight: torch.Tensor | None = None,
+) -> tuple[str, tuple[float, ...], torch.Tensor]:
+    cfg = syn.FitConfig(epochs=epochs)
+    model, head, _ = lgm.build_cell(spec, fold, seed, cfg)
+    init_hash = _reaching_init_digest(model, head, fold, edge_index, edge_type)
+    opt = lgm.make_cell_optimizer(spec, model, head, cfg)
+    ftr = torch.tensor(fold.f_train, dtype=torch.float32)
+    fte = torch.tensor(fold.f_test, dtype=torch.float32)
+    ytr = torch.tensor(fold.y_train, dtype=torch.float32)[:, None]
+
+    def _call(x: torch.Tensor, lin: torch.Tensor) -> torch.Tensor:
+        if isinstance(model, lgm.A3STGNN):
+            return model(x, edge_index, edge_type, lin, edge_attr=edge_attr, edge_weight=edge_weight).pred
+        if isinstance(model, lgm.EdgeAttrSTGNN):
+            return model(x, edge_index, edge_type, lin, edge_attr=edge_attr).pred
+        return model(x, edge_index, edge_type, lin).pred
+
+    losses = tuple(
+        training.fit_fixed_epochs(
+            [model, head],
+            lambda: torch.nn.functional.mse_loss(_call(fold.x_train, head(ftr)), ytr),
+            opt,
+            epochs=cfg.epochs,
+        )
+    )
+    model.eval()
+    head.eval()
+    with torch.no_grad():
+        pred = _call(fold.x_test, head(fte))
+    return init_hash, losses, pred
+
+
+class CollapseRulesAndIdentityAliasTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_collapse_rules_c1_through_c5_and_collapsed_factors(self) -> None:
+        v1 = dict(lgm.A3_V1_FACTORS)
+        # C1: G != t collapses N -> pr and B -> b0.
+        c1 = lgm.canon_factors({**v1, "G": "c", "N": "x", "B": "b2"})
+        self.assertEqual((c1["N"], c1["B"]), ("pr", "b0"))
+        self.assertEqual(lgm.collapsed_factors({**v1, "G": "c", "N": "x", "B": "b2"}), ("N", "B"))
+        # Under G=t, N=x and B=b2 survive.
+        c1_t = lgm.canon_factors({**v1, "G": "t", "N": "x", "B": "b2"})
+        self.assertEqual((c1_t["N"], c1_t["B"]), ("x", "b2"))
+
+        # C2: G in {none, zero} resets N, AB, SC, H, B, EA, EW; G=zero also resets TC.
+        dirty = {
+            **v1, "N": "x", "AB": "a1", "SC": "gv2", "H": "h2a",
+            "B": "b2", "EA": "e1", "EW": "u1", "TC": "t1",
+        }
+        c2_none = lgm.canon_factors({**dirty, "G": "none"})
+        c2_zero = lgm.canon_factors({**dirty, "G": "zero"})
+        for k, base_v in lgm.A3_GRAPH_INERT.items():
+            self.assertEqual(c2_none[k], base_v)
+            self.assertEqual(c2_zero[k], base_v)
+        self.assertEqual(c2_none["TC"], "t1")
+        self.assertEqual(c2_zero["TC"], "t0")
+
+        # C3: SC=sig collapses N -> pr and AB -> a0.
+        c3 = lgm.canon_factors({**v1, "G": "t", "N": "x", "AB": "a1", "SC": "sig"})
+        self.assertEqual((c3["N"], c3["AB"]), ("pr", "a0"))
+        self.assertEqual(lgm.collapsed_factors({**v1, "G": "t", "N": "x", "AB": "a1", "SC": "sig"}), ("N", "AB"))
+
+        # C4: SC=mean collapses AB -> a0 and EA -> e0 (EW=u1 survives).
+        c4 = lgm.canon_factors({**v1, "G": "t", "AB": "a1", "SC": "mean", "EA": "e1", "EW": "u1"})
+        self.assertEqual((c4["AB"], c4["EA"], c4["EW"]), ("a0", "e0", "u1"))
+        self.assertEqual(lgm.collapsed_factors({**v1, "G": "t", "AB": "a1", "SC": "mean", "EA": "e1"}), ("AB", "EA"))
+
+        # C5: R=gam collapses I -> z.
+        c5 = lgm.canon_factors({**v1, "R": "gam", "I": "i3"})
+        self.assertEqual(c5["I"], "z")
+        self.assertEqual(lgm.collapsed_factors({**v1, "R": "gam", "I": "i3"}), ("I",))
+
+    def test_edge_token_and_unit_config_per_generator(self) -> None:
+        v1 = dict(lgm.A3_V1_FACTORS)
+        for gen in ("known1hop", "falseedge", "twohop"):
+            for g in ("q", "k2", "k3", "rk2", "rk3"):
+                self.assertIsNone(lgm.edge_token(gen, "strong", g, b2=False))
+        for gen in ("screened", "nonlin"):
+            for g in lgm.A3_FACTORS["G"]:
+                self.assertIsNotNone(lgm.edge_token(gen, "strong", g, b2=False))
+            self.assertEqual(lgm.edge_token(gen, "noise", "true", b2=False), "none")
+
+        self.assertEqual(lgm.edge_token("known1hop", "strong", "true", b2=False), "fold")
+        self.assertEqual(lgm.edge_token("falseedge", "strong", "true", b2=False), "nbr_only")
+        self.assertEqual(lgm.edge_token("known1hop", "strong", "c", b2=False, cut="NC1"), "none")
+        self.assertEqual(lgm.edge_token("known1hop", "strong", "t", b2=True), "fold:2rel")
+        self.assertEqual(lgm.edge_token("known1hop", "strong", "t", b2=False), "fold")
+        self.assertEqual(lgm.edge_token("twohop", "strong", "t", b2=False, cut="NC2"), "t|NC2")
+        self.assertEqual(lgm.edge_token("twohop", "noise", "true", b2=False), "none")
+
+        # Per-generator unit_config rules: xr -> xs, EA/EW off screened-like, I1, I3.
+        u_xr = lgm.unit_config({**v1, "S": "xr", "EA": "e1", "EW": "u1"}, "twohop", "c")
+        self.assertEqual((u_xr["S"], u_xr["EA"], u_xr["EW"]), ("xs", "e0", "u0"))
+        u_nonlin = lgm.unit_config({**v1, "EA": "e1", "EW": "u1"}, "nonlin", "t")
+        self.assertEqual((u_nonlin["EA"], u_nonlin["EW"]), ("e1", "u1"))
+        u_i1 = lgm.unit_config({**v1, "G": "t", "N": "x"}, "known1hop", "fold")
+        self.assertEqual(u_i1["N"], "pr")
+        u_i3_b0 = lgm.unit_config({**v1, "SC": "gv2"}, "known1hop", "fold")
+        self.assertEqual(u_i3_b0["SC"], "gat")
+        u_i3_b2_off = lgm.unit_config({**v1, "G": "t", "B": "b2", "SC": "gv2"}, "known1hop", "fold:2rel", i3_at_b2=False)
+        u_i3_b2_on = lgm.unit_config({**v1, "G": "t", "B": "b2", "SC": "gv2"}, "known1hop", "fold:2rel", i3_at_b2=True)
+        self.assertEqual(u_i3_b2_off["SC"], "gv2")
+        self.assertEqual(u_i3_b2_on["SC"], "gat")
+
+    def _assert_bitwise_alias(
+        self,
+        trace_a: tuple[str, tuple[float, ...], torch.Tensor],
+        trace_b: tuple[str, tuple[float, ...], torch.Tensor],
+        label: str,
+    ) -> None:
+        hash_a, losses_a, pred_a = trace_a
+        hash_b, losses_b, pred_b = trace_b
+        self.assertEqual(hash_a, hash_b, f"{label}: init digest mismatch")
+        self.assertEqual(losses_a, losses_b, f"{label}: epoch loss mismatch")
+        self.assertTrue(torch.equal(pred_a, pred_b), f"{label}: held-out prediction mismatch")
+
+    def test_identity_i1_single_nonempty_relation_n_x_vs_pr(self) -> None:
+        for gen_name, fold in (
+            ("known1hop", lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))),
+            ("falseedge", lgs.make_false_edge_fold(5, "strong", n_train=24, n_test=12)),
+        ):
+            e_core = lgs.edges_for(fold, "core")
+            e_two = lgs.edges_for(fold, "two")
+            for ab in ("a0", "a1"):
+                spec_pr = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "t", "N": "pr", "AB": ab})
+                spec_x = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "t", "N": "x", "AB": ab})
+                tr_pr = _train_and_predict_trace(spec_pr, fold, e_core.edge_index, e_core.edge_type)
+                tr_x = _train_and_predict_trace(spec_x, fold, e_two.edge_index, e_two.edge_type)
+                self._assert_bitwise_alias(tr_pr, tr_x, f"I1 {gen_name} AB={ab}")
+            # With B=b2, basis composition changes the root transform so it must NOT match B=b0.
+            spec_b0 = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "t", "B": "b0"})
+            spec_b2 = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "t", "B": "b2"})
+            tr_b0 = _train_and_predict_trace(spec_b0, fold, e_two.edge_index, e_two.edge_type)
+            tr_b2 = _train_and_predict_trace(spec_b2, fold, e_two.edge_index, e_two.edge_type)
+            self.assertNotEqual(tr_b0[0], tr_b2[0])
+
+    def test_identity_i2_twohop_merged_equals_single_relation(self) -> None:
+        fold = lgs.make_two_hop_fold(5, "strong", n_train=24, n_test=12)
+        e_merged = lgs.edges_for(fold, "merged20")
+        e_single = lgs.edges_for(fold, "single")
+        spec_m = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "m"})
+        spec_a00 = lgm.cell_spec("A00")
+        tr_m = _train_and_predict_trace(spec_m, fold, e_merged.edge_index, e_merged.edge_type)
+        tr_a00 = _train_and_predict_trace(spec_a00, fold, e_single.edge_index, e_single.edge_type)
+        self._assert_bitwise_alias(tr_m, tr_a00, "I2 twohop G=m vs A00")
+
+    def test_identity_i3_known1hop_one_edge_scorers(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        edges = lgs.edges_for(fold, "core")
+        base_tr = _train_and_predict_trace(
+            lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "c", "SC": "gat"}),
+            fold, edges.edge_index, edges.edge_type,
+        )
+        for sc in ("mean", "gv2"):
+            tr = _train_and_predict_trace(
+                lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "c", "SC": sc}),
+                fold, edges.edge_index, edges.edge_type,
+            )
+            self._assert_bitwise_alias(base_tr, tr, f"I3 B=b0 SC={sc}")
+
+    def test_i3_b2_identity(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        edges = lgs.edges_for(fold, "two")
+        base_tr = _train_and_predict_trace(
+            lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "t", "B": "b2", "AB": "a0", "SC": "gat"}),
+            fold, edges.edge_index, edges.edge_type,
+        )
+        for sc in ("mean", "gv2"):
+            tr = _train_and_predict_trace(
+                lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "t", "B": "b2", "AB": "a0", "SC": sc}),
+                fold, edges.edge_index, edges.edge_type,
+            )
+            self._assert_bitwise_alias(base_tr, tr, f"I3 B=b2 SC={sc}")
+
+    def test_identities_i4_i5_i6_edge_set_aliases(self) -> None:
+        empty_i = torch.empty((2, 0), dtype=torch.int64)
+        empty_t = torch.empty((0,), dtype=torch.int64)
+
+        # I4: G=true on noise -> G=none.
+        noise_fold = lgs.from_d066(syn.make_fold(5, "noise", n_train=24, n_test=12))
+        spec_true = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "true"})
+        spec_none = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "none"})
+        self._assert_bitwise_alias(
+            _train_and_predict_trace(spec_true, noise_fold, empty_i, empty_t),
+            _train_and_predict_trace(spec_none, noise_fold, empty_i, empty_t),
+            "I4 G=true noise vs G=none",
+        )
+
+        # I5: G=true on known1hop signal -> fold's edge.
+        sig_fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        e_fold = lgs.edges_for(sig_fold, "core")
+        spec_c = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "c"})
+        self._assert_bitwise_alias(
+            _train_and_predict_trace(spec_true, sig_fold, e_fold.edge_index, e_fold.edge_type),
+            _train_and_predict_trace(spec_c, sig_fold, e_fold.edge_index, e_fold.edge_type),
+            "I5 G=true known1hop signal vs G=c",
+        )
+
+        # I6: NC1 cut on known1hop (empty edges) -> G=none.
+        self._assert_bitwise_alias(
+            _train_and_predict_trace(spec_c, sig_fold, empty_i, empty_t),
+            _train_and_predict_trace(spec_none, sig_fold, empty_i, empty_t),
+            "I6 NC1 on known1hop vs G=none",
+        )
+
+    def test_identity_i7_zero_graph_makes_graph_factors_inert(self) -> None:
+        fold = lgs.make_screened_fold(5, "strong", n_train=24, n_test=12)
+        edges = lgs.edges_for(fold, "two")
+        assert edges.edge_q is not None and edges.edge_sign is not None
+        ea = lgm.build_edge_attr(edges.edge_q, edges.edge_sign)
+        ew, _ = lgm.build_edge_weights(edges.edge_q, edges.edge_index, fold.x_train.shape[2])
+
+        base_spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "zero"}, canonicalize=False)
+        base_tr = _train_and_predict_trace(base_spec, fold, edges.edge_index, edges.edge_type)
+        variants = (
+            {"N": "x"}, {"AB": "a1"}, {"SC": "mean"}, {"SC": "gv2"}, {"SC": "sig"},
+            {"H": "h2c"}, {"H": "h2a"}, {"H": "h2g"}, {"B": "b2"},
+            {"EA": "e1"}, {"EW": "u1"}, {"TC": "t1"},
+        )
+        for override in variants:
+            spec = lgm.cell_spec_from_factors(
+                {**lgm.A3_V1_FACTORS, "G": "zero", **override}, canonicalize=False
+            )
+            tr = _train_and_predict_trace(
+                spec, fold, edges.edge_index, edges.edge_type, edge_attr=ea, edge_weight=ew
+            )
+            self._assert_bitwise_alias(base_tr, tr, f"I7 G=zero {override}")
+
+    def test_identity_i8_none_graph_makes_abstain_and_heads_inert(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        empty_i = torch.empty((2, 0), dtype=torch.int64)
+        empty_t = torch.empty((0,), dtype=torch.int64)
+        base_spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "none"}, canonicalize=False)
+        base_tr = _train_and_predict_trace(base_spec, fold, empty_i, empty_t)
+        for override in ({"AB": "a1"}, {"H": "h2c"}, {"H": "h2a"}, {"H": "h2g"}, {"AB": "a1", "H": "h2a"}):
+            spec = lgm.cell_spec_from_factors(
+                {**lgm.A3_V1_FACTORS, "G": "none", **override}, canonicalize=False
+            )
+            tr = _train_and_predict_trace(spec, fold, empty_i, empty_t)
+            self._assert_bitwise_alias(base_tr, tr, f"I8 G=none {override}")
+
+    def test_section3_combination_definitions(self) -> None:
+        fold = lgs.make_screened_fold(5, "strong", n_train=24, n_test=12)
+        cfg = syn.FitConfig(epochs=2)
+        v1 = dict(lgm.A3_V1_FACTORS)
+
+        # One-relation SC=gat builds RGATStack when AB=a0 and CrossRelationStack(abstain=True) when AB=a1.
+        m_a0, _, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "G": "c", "AB": "a0"}), fold, 5, cfg)
+        m_a1, _, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "G": "c", "AB": "a1"}), fold, 5, cfg)
+        self.assertIs(type(m_a0.rgat), RGATStack)
+        self.assertIsInstance(m_a1.rgat, lgm.CrossRelationStack)
+        self.assertTrue(m_a1.rgat.abstain)
+
+        # Root transform persists on every layer across H/SC/AB/EA/EW and is basis-composed under B=b2.
+        for override in ({"H": "h2a"}, {"SC": "mean"}, {"SC": "sig"}, {"EA": "e1"}, {"EW": "u1"}):
+            m, _, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "G": "t", **override}), fold, 5, cfg)
+            for raw_layer in m.rgat.layers:
+                layer = cast(lgm.CrossRelationAttention, raw_layer)
+                self.assertIsInstance(layer.root, torch.nn.Linear)
+        m_b2, _, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "G": "t", "B": "b2"}), fold, 5, cfg)
+        for raw_layer in m_b2.rgat.layers:
+            layer = cast(lgm.CrossRelationAttention, raw_layer)
+            self.assertIsNotNone(layer.bases)
+            self.assertIsNotNone(layer.basis_coeff)
+            assert layer.basis_coeff is not None
+            self.assertEqual(int(layer.basis_coeff.shape[0]), lgm.NUM_RELATIONS + 1)
+
+        # E=dir with NE=n1 allocates node_embedding of width 31 (h0 width, not d).
+        m_dir_ne, _, _ = lgm.build_cell(
+            lgm.cell_spec_from_factors({**v1, "E": "dir", "NE": "n1", "D": "d24"}), fold, 5, cfg
+        )
+        assert isinstance(m_dir_ne, lgm.A3STGNN) and m_dir_ne.node_embedding is not None
+        self.assertEqual(tuple(m_dir_ne.node_embedding.shape), (fold.x_train.shape[2], 31))
+
+
+class Section78IdentityTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_gamma_one_step_adamw_in_w_group_vs_mutant(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        cfg = syn.FitConfig(epochs=2)
+        spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "R": "gam", "S": "w10"})
+        model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+        opt = lgm.make_cell_optimizer(spec, model, head, cfg)
+        assert isinstance(model.decoder, lgm.GatedLinearReadout)
+        gamma = model.decoder.gamma
+        with torch.no_grad():
+            gamma.fill_(2.0)
+        gamma.grad = torch.full_like(gamma, 0.5)
+        before = gamma.detach().clone()
+        opt.step()
+        torch.testing.assert_close(
+            gamma.detach(), _hand_adamw_step1(before, gamma.grad, lr=cfg.lr, wd=10.0), atol=1e-6, rtol=1e-6
+        )
+        # Mutant leaving gamma out of the w* group (wd=0.0) must disagree.
+        mutant = _hand_adamw_step1(before, gamma.grad, lr=cfg.lr, wd=0.0)
+        self.assertFalse(torch.allclose(gamma.detach(), mutant, atol=1e-4))
+
+    def test_branch_live(self) -> None:
+        fold = lgs.make_screened_fold(5, "strong", n_train=24, n_test=12)
+        cfg = syn.FitConfig(epochs=2)
+        # Explicit multi-edge fixture guarantees competing in-edges into CPI even on tiny folds.
+        edge_index = torch.tensor([[1, 2, 3], [0, 0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 0, 1], dtype=torch.int64)
+        edge_q = torch.tensor([1e-4, 0.02, 0.15], dtype=torch.float64)
+        edge_sign = torch.tensor([1.0, -1.0, 1.0], dtype=torch.float64)
+        ea = lgm.build_edge_attr(edge_q, edge_sign)
+        ew, _ = lgm.build_edge_weights(edge_q, edge_index, fold.x_train.shape[2])
+        ftr = torch.tensor(fold.f_train[:6], dtype=torch.float32)
+        x = fold.x_train[:6]
+        v1 = dict(lgm.A3_V1_FACTORS)
+
+        def _eval_with_probe(
+            m: lgm.A3STGNN,
+            h: torch.nn.Module,
+            *,
+            attr: torch.Tensor | None = None,
+            weight: torch.Tensor | None = None,
+            apply_probe: bool = True,
+        ) -> torch.Tensor:
+            m.eval()
+            h.eval()
+            if apply_probe:
+                _set_nonzero_readout_probe(m.decoder)
+            torch.manual_seed(99)
+            return m(x, edge_index, edge_type, h(ftr), edge_attr=attr, edge_weight=weight).pred
+
+        # 1. R=gam: neutral gamma=0 matches zero correction bit-for-bit; non-zero gamma moves pred and gets grad.
+        m_gam, h_gam, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "R": "gam"}), fold, 5, cfg)
+        assert isinstance(m_gam, lgm.A3STGNN) and isinstance(m_gam.decoder, lgm.GatedLinearReadout)
+        p_zero = _eval_with_probe(m_gam, h_gam, apply_probe=False)
+        p_bypass = m_gam(x, edge_index, edge_type, h_gam(ftr), decoder_zero=True).pred
+        self.assertTrue(torch.equal(p_zero, p_bypass))
+        with torch.no_grad():
+            m_gam.decoder.gamma.fill_(0.5)
+        m_gam.zero_grad(set_to_none=True)
+        p_live = _eval_with_probe(m_gam, h_gam, apply_probe=False)
+        self.assertFalse(torch.equal(p_live, p_zero))
+        p_live.sum().backward()
+        assert m_gam.decoder.gamma.grad is not None
+        self.assertGreater(float(m_gam.decoder.gamma.grad.abs().sum()), 0.0)
+
+        # 2. R=rml: zeroed MLP branch equals R=lin bit-for-bit; non-zero MLP output moves pred and gets grad.
+        m_lin, h_lin, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "R": "lin"}), fold, 5, cfg)
+        m_rml, h_rml, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "R": "rml"}), fold, 5, cfg)
+        assert isinstance(m_lin, lgm.A3STGNN) and isinstance(m_rml, lgm.A3STGNN)
+        assert isinstance(m_lin.decoder, lgm.LinearReadout) and isinstance(m_rml.decoder, lgm.ResidualMLPReadout)
+        assert isinstance(m_rml.decoder.mlp, (MLPDecoder, lgm.FlexMLPDecoder))
+        with torch.no_grad():
+            m_lin.decoder.out.weight.fill_(0.2)
+            m_rml.decoder.linear.out.weight.fill_(0.2)
+            m_rml.decoder.mlp.out.weight.zero_()
+        p_lin = _eval_with_probe(m_lin, h_lin, apply_probe=False)
+        p_rml_neutral = _eval_with_probe(m_rml, h_rml, apply_probe=False)
+        self.assertTrue(torch.equal(p_lin, p_rml_neutral))
+        with torch.no_grad():
+            m_rml.decoder.mlp.out.weight.fill_(0.2)
+        m_rml.zero_grad(set_to_none=True)
+        p_rml_live = _eval_with_probe(m_rml, h_rml, apply_probe=False)
+        self.assertFalse(torch.equal(p_rml_live, p_rml_neutral))
+        p_rml_live.sum().backward()
+        assert m_rml.decoder.mlp.out.weight.grad is not None
+        self.assertGreater(float(m_rml.decoder.mlp.out.weight.grad.abs().sum()), 0.0)
+
+        # 3. EA=e1: zero edge_proj equals EA=e0 bit-for-bit; non-zero edge_proj moves pred and gets grad.
+        m_e0, h_e0, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "G": "t", "N": "x"}), fold, 5, cfg)
+        m_e1, h_e1, _ = lgm.build_cell(
+            lgm.cell_spec_from_factors({**v1, "G": "t", "N": "x", "EA": "e1"}), fold, 5, cfg
+        )
+        assert isinstance(m_e0, lgm.A3STGNN) and isinstance(m_e1, lgm.A3STGNN)
+        p_e0 = _eval_with_probe(m_e0, h_e0)
+        p_e1_neutral = _eval_with_probe(m_e1, h_e1, attr=ea)
+        self.assertTrue(torch.equal(p_e0, p_e1_neutral))
+        layer0 = cast(lgm.CrossRelationAttention, m_e1.rgat.layers[0])
+        assert layer0.edge_proj is not None
+        with torch.no_grad():
+            layer0.edge_proj.weight.fill_(0.4)
+        m_e1.zero_grad(set_to_none=True)
+        p_e1_live = _eval_with_probe(m_e1, h_e1, attr=ea)
+        self.assertFalse(torch.equal(p_e1_live, p_e1_neutral))
+        p_e1_live.sum().backward()
+        assert layer0.edge_proj.weight.grad is not None
+        self.assertGreater(float(layer0.edge_proj.weight.grad.abs().sum()), 0.0)
+
+        # 4. NE=n1: zero node_embedding equals NE=n0 bit-for-bit; non-zero NE moves pred and gets grad.
+        m_n0, h_n0, _ = lgm.build_cell(lgm.cell_spec_from_factors(v1), fold, 5, cfg)
+        m_n1, h_n1, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "NE": "n1"}), fold, 5, cfg)
+        assert isinstance(m_n0, lgm.A3STGNN) and isinstance(m_n1, lgm.A3STGNN) and m_n1.node_embedding is not None
+        p_n0 = _eval_with_probe(m_n0, h_n0)
+        p_n1_neutral = _eval_with_probe(m_n1, h_n1)
+        self.assertTrue(torch.equal(p_n0, p_n1_neutral))
+        with torch.no_grad():
+            m_n1.node_embedding.fill_(0.3)
+        m_n1.zero_grad(set_to_none=True)
+        p_n1_live = _eval_with_probe(m_n1, h_n1)
+        self.assertFalse(torch.equal(p_n1_live, p_n1_neutral))
+        p_n1_live.sum().backward()
+        assert m_n1.node_embedding.grad is not None
+        self.assertGreater(float(m_n1.node_embedding.grad.abs().sum()), 0.0)
+
+        # 5. TC=t1: identity conv equals TC=t0 bit-for-bit; non-identity conv moves pred and gets grad.
+        m_t0, h_t0, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "G": "t", "N": "x"}), fold, 5, cfg)
+        m_t1, h_t1, _ = lgm.build_cell(
+            lgm.cell_spec_from_factors({**v1, "G": "t", "N": "x", "TC": "t1"}), fold, 5, cfg
+        )
+        assert isinstance(m_t0, lgm.A3STGNN) and isinstance(m_t1, lgm.A3STGNN)
+        assert isinstance(m_t1.rgat, lgm.CrossRelationStack) and m_t1.rgat.inter_hop_conv is not None
+        conv = m_t1.rgat.inter_hop_conv.conv
+        with torch.no_grad():
+            conv.weight.zero_()
+            conv.bias.zero_()
+            for ch in range(conv.weight.shape[0]):
+                conv.weight[ch, ch, -1] = 1.0
+        p_t0 = _eval_with_probe(m_t0, h_t0)
+        p_t1_neutral = _eval_with_probe(m_t1, h_t1)
+        torch.testing.assert_close(p_t0, p_t1_neutral, atol=1e-6, rtol=1e-6)
+        with torch.no_grad():
+            conv.weight.add_(0.25)
+        m_t1.zero_grad(set_to_none=True)
+        p_t1_live = _eval_with_probe(m_t1, h_t1)
+        self.assertFalse(torch.equal(p_t1_live, p_t1_neutral))
+        p_t1_live.sum().backward()
+        assert conv.weight.grad is not None
+        self.assertGreater(float(conv.weight.grad.abs().sum()), 0.0)
+
+        # 6. EW=u1: unit weights equal EW=u0 bit-for-bit; non-uniform weights move pred.
+        m_u1, h_u1, _ = lgm.build_cell(
+            lgm.cell_spec_from_factors({**v1, "G": "t", "N": "x", "EW": "u1"}), fold, 5, cfg
+        )
+        assert isinstance(m_u1, lgm.A3STGNN)
+        ones_w = torch.ones_like(ew)
+        self.assertTrue(torch.equal(p_e0, _eval_with_probe(m_u1, h_u1, weight=ones_w)))
+        self.assertFalse(torch.equal(p_e0, _eval_with_probe(m_u1, h_u1, weight=ew)))
+
+        # 7. H=h2a / h2g: perturbing head 1 changes forecast and receives non-zero gradient.
+        for h_tok in ("h2a", "h2g"):
+            m_h, h_h, _ = lgm.build_cell(
+                lgm.cell_spec_from_factors({**v1, "G": "t", "N": "x", "H": h_tok}), fold, 5, cfg
+            )
+            assert isinstance(m_h, lgm.A3STGNN)
+            p_before = _eval_with_probe(m_h, h_h)
+            last_layer = cast(lgm.CrossRelationAttention, m_h.rgat.layers[1])
+            half = last_layer.weight.shape[-1] // 2
+            with torch.no_grad():
+                last_layer.weight[:, :, half:].add_(0.3)
+            m_h.zero_grad(set_to_none=True)
+            p_after = _eval_with_probe(m_h, h_h)
+            self.assertFalse(torch.equal(p_before, p_after), f"H={h_tok} head 1 perturbation inert")
+            p_after.sum().backward()
+            assert last_layer.weight.grad is not None
+            self.assertGreater(float(last_layer.weight.grad[:, :, half:].abs().sum()), 0.0)
+
+        # 8. I=i3: zeroing final maps equals I=z; non-zero I=i3 moves pred and gets grad.
+        m_z, h_z, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "I": "z"}), fold, 5, cfg)
+        m_i3, h_i3, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "I": "i3"}), fold, 5, cfg)
+        assert isinstance(m_z, lgm.A3STGNN) and isinstance(m_i3, lgm.A3STGNN)
+        p_z = _eval_with_probe(m_z, h_z, apply_probe=False)
+        p_i3 = _eval_with_probe(m_i3, h_i3, apply_probe=False)
+        self.assertFalse(torch.equal(p_z, p_i3))
+        p_i3.sum().backward()
+        assert m_i3.decoder.out.weight.grad is not None
+        self.assertGreater(float(m_i3.decoder.out.weight.grad.abs().sum()), 0.0)
+
+        # 9. Pair of non-base levels (EA=e1 + NE=n1 + TC=t1 + R=rml): each branch live together.
+        m_pair, h_pair, _ = lgm.build_cell(
+            lgm.cell_spec_from_factors({**v1, "G": "t", "N": "x", "EA": "e1", "NE": "n1", "TC": "t1", "R": "rml"}),
+            fold, 5, cfg,
+        )
+        assert isinstance(m_pair, lgm.A3STGNN) and m_pair.node_embedding is not None
+        assert isinstance(m_pair.rgat, lgm.CrossRelationStack) and m_pair.rgat.inter_hop_conv is not None
+        p_pair_base = _eval_with_probe(m_pair, h_pair, attr=ea)
+        with torch.no_grad():
+            m_pair.node_embedding.fill_(0.2)
+            pair_l0 = cast(lgm.CrossRelationAttention, m_pair.rgat.layers[0])
+            assert pair_l0.edge_proj is not None
+            pair_l0.edge_proj.weight.fill_(0.2)
+        m_pair.zero_grad(set_to_none=True)
+        p_pair_live = _eval_with_probe(m_pair, h_pair, attr=ea)
+        self.assertFalse(torch.equal(p_pair_base, p_pair_live))
+        p_pair_live.sum().backward()
+        assert m_pair.node_embedding.grad is not None and pair_l0.edge_proj.weight.grad is not None
+        assert m_pair.rgat.inter_hop_conv.conv.weight.grad is not None
+        self.assertGreater(float(m_pair.node_embedding.grad.abs().sum()), 0.0)
+        self.assertGreater(float(pair_l0.edge_proj.weight.grad.abs().sum()), 0.0)
+        self.assertGreater(float(m_pair.rgat.inter_hop_conv.conv.weight.grad.abs().sum()), 0.0)
+
+    def test_abstain_weight(self) -> None:
+        torch.manual_seed(60)
+        x = torch.randn(2, 3, 2, 8)
+        edge_index = torch.tensor([[1], [0]], dtype=torch.int64)
+        edge_type = torch.tensor([0], dtype=torch.int64)
+        layer = lgm.CrossRelationAttention(8, 8, num_relations=2, dropout=0.0, abstain=True)
+        mutant = lgm.CrossRelationAttention(8, 8, num_relations=2, dropout=0.0, abstain=False)
+        with torch.no_grad():
+            layer.attn_src.zero_()
+            layer.attn_dst.zero_()
+            assert layer.abstain_logit is not None
+            layer.abstain_logit.zero_()
+            mutant.weight.copy_(layer.weight)
+            mutant.root.weight.copy_(layer.root.weight)
+            mutant.root.bias.copy_(layer.root.bias)
+            mutant.attn_src.zero_()
+            mutant.attn_dst.zero_()
+
+        out_ab, attn_ab = layer(x, edge_index, edge_type)
+        out_mut, attn_mut = mutant(x, edge_index, edge_type)
+        # Score 0 + abstain logit 0 -> exact weight 1/2 and message m/2.
+        torch.testing.assert_close(attn_ab, torch.full_like(attn_ab, 0.5), atol=1e-7, rtol=1e-7)
+        root0 = layer.root(x[:, :, 0])
+        msg = x[:, :, 1] @ layer.weight[0]
+        torch.testing.assert_close(out_ab[:, :, 0], root0 + 0.5 * msg, atol=1e-6, rtol=1e-6)
+        # Slot-ignoring mutant gives weight 1.0 and disagrees.
+        torch.testing.assert_close(attn_mut, torch.ones_like(attn_mut), atol=1e-7, rtol=1e-7)
+        self.assertFalse(torch.allclose(out_ab[:, :, 0], out_mut[:, :, 0], atol=1e-4))
+
+    def test_bypass_all_readouts(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        edges = lgs.edges_for(fold, "core")
+        cfg = syn.FitConfig(epochs=2)
+        ftr = torch.tensor(fold.f_train[:8], dtype=torch.float32)
+        v1 = dict(lgm.A3_V1_FACTORS)
+
+        for r_tok in lgm.A3_FACTORS["R"]:
+            spec = lgm.cell_spec_from_factors({**v1, "R": r_tok, "I": "i3" if r_tok != "gam" else "z"})
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            _set_nonzero_readout_probe(model.decoder)
+            model.eval()
+            head.eval()
+            with torch.no_grad():
+                lin = head(ftr)
+                expected = model.target_mean + lin[:, None]
+                got = model(fold.x_train[:8], edges.edge_index, edges.edge_type, lin, decoder_zero=True).pred
+            self.assertTrue(torch.equal(got, expected), f"R={r_tok} bypass mismatch")
+
+    def test_skipped_graph_widths(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        cfg = syn.FitConfig(epochs=2)
+        empty_i = torch.empty((2, 0), dtype=torch.int64)
+        empty_t = torch.empty((0,), dtype=torch.int64)
+        ftr = torch.tensor(fold.f_train[:6], dtype=torch.float32)
+        v1 = dict(lgm.A3_V1_FACTORS)
+
+        for g_tok in ("zero", "none"):
+            for r_tok in lgm.A3_FACTORS["R"]:
+                for d_tok in lgm.A3_FACTORS["D"]:
+                    spec = lgm.cell_spec_from_factors({**v1, "E": "dir", "G": g_tok, "R": r_tok, "D": d_tok})
+                    model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+                    _set_nonzero_readout_probe(model.decoder)
+                    out = model(fold.x_train[:6], empty_i, empty_t, head(ftr))
+                    self.assertEqual(tuple(out.pred.shape), (6, 1), f"dir/{g_tok}/{r_tok}/{d_tok}")
+                    self.assertTrue(torch.isfinite(out.pred).all())
+                    out.pred.sum().backward()
+                    with torch.no_grad():
+                        lin = head(ftr)
+                        bypass = model(fold.x_train[:6], empty_i, empty_t, lin, decoder_zero=True).pred
+                        self.assertTrue(torch.equal(bypass, model.target_mean + lin[:, None]))
+
+    def test_edge_endpoints_and_edge_attr_t1_encoding(self) -> None:
+        fold = lgs.make_screened_fold(5, "strong", n_train=24, n_test=12)
+        cfg = syn.FitConfig(epochs=2)
+        ftr = torch.tensor(fold.f_train[:6], dtype=torch.float32)
+        x = fold.x_train[:6]
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+        empty_i = torch.empty((2, 0), dtype=torch.int64)
+        empty_t = torch.empty((0,), dtype=torch.int64)
+        v1 = dict(lgm.A3_V1_FACTORS)
+
+        # Endpoint 1: q = 0 (infinite |t|); Endpoint 2: all q = 1.
+        q_zero = torch.tensor([0.0, 1e-12], dtype=torch.float64)
+        q_ones = torch.tensor([1.0, 1.0], dtype=torch.float64)
+        signs = torch.tensor([1.0, 1.0], dtype=torch.float64)
+
+        ea_zero = lgm.build_edge_attr(q_zero, signs)
+        self.assertEqual(float(ea_zero[0, 0]), 300.0)
+        self.assertEqual(ea_zero.dtype, torch.float32)
+        ea_ones = lgm.build_edge_attr(q_ones, signs)
+        ew_zero, az_zero = lgm.build_edge_weights(q_zero, edge_index, x.shape[2])
+        ew_ones, az_ones = lgm.build_edge_weights(q_ones, edge_index, x.shape[2])
+        self.assertFalse(az_zero)
+        self.assertTrue(az_ones)
+
+        m_ea, h_ea, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "G": "t", "N": "x", "EA": "e1"}), fold, 5, cfg)
+        m_ew, h_ew, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "G": "t", "N": "x", "EW": "u1"}), fold, 5, cfg)
+        assert isinstance(m_ea, lgm.A3STGNN) and isinstance(m_ew, lgm.A3STGNN)
+        m_ea.eval()
+        m_ew.eval()
+        with torch.no_grad():
+            self.assertTrue(torch.isfinite(m_ea(x, edge_index, edge_type, h_ea(ftr), edge_attr=ea_zero).pred).all())
+            self.assertTrue(torch.isfinite(m_ea(x, edge_index, edge_type, h_ea(ftr), edge_attr=ea_ones).pred).all())
+            self.assertTrue(torch.isfinite(m_ew(x, edge_index, edge_type, h_ew(ftr), edge_weight=ew_zero).pred).all())
+            # All-q=1 EW=u1 forward pass matches no-edge forward pass bit-for-bit.
+            _set_nonzero_readout_probe(m_ew.decoder)
+            p_all_q1 = m_ew(x, edge_index, edge_type, h_ew(ftr), edge_weight=ew_ones).pred
+            p_no_edge = m_ew(x, empty_i, empty_t, h_ew(ftr), edge_weight=torch.empty(0)).pred
+            self.assertTrue(torch.equal(p_all_q1, p_no_edge))
+
+        # test_edge_attr_t1_encoding: competing edges q=0 vs q=1e-12 with non-zero edge_proj.
+        layer = lgm.CrossRelationAttention(8, 8, num_relations=2, dropout=0.0, abstain=False, edge_dim=2)
+        x_small = torch.randn(2, 3, 3, 8)
+        with torch.no_grad():
+            layer.attn_src.zero_()
+            layer.attn_dst.zero_()
+            assert layer.edge_proj is not None
+            layer.edge_proj.weight.copy_(torch.tensor([[0.01, 0.0]]))
+        _, attn_t1 = layer(x_small, edge_index, edge_type, edge_attr=ea_zero)
+        ea_capped12 = torch.tensor([[12.0, 1.0], [12.0, 1.0]], dtype=torch.float32)
+        _, attn_cap12 = layer(x_small, edge_index, edge_type, edge_attr=ea_capped12)
+        expected_w = torch.softmax(torch.tensor([3.0, 0.12]), dim=0)
+        torch.testing.assert_close(attn_t1[0, 0], expected_w, atol=1e-6, rtol=1e-6)
+        self.assertFalse(torch.allclose(attn_t1, attn_cap12, atol=1e-2))
+
+    def test_frozen_bytes(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        edges = lgs.edges_for(fold, "core")
+        cfg = syn.FitConfig(epochs=2)
+        ftr = torch.tensor(fold.f_train, dtype=torch.float32)
+        ytr = torch.tensor(fold.y_train, dtype=torch.float32)[:, None]
+
+        for an_tok, expect_unchanged in (("frz", True), ("rfz", True), ("jnt", False), ("rjt", False)):
+            spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "AN": an_tok})
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            before = {k: v.detach().cpu().numpy().tobytes() for k, v in head.state_dict().items()}
+            opt = lgm.make_cell_optimizer(spec, model, head, cfg)
+            training.fit_fixed_epochs(
+                [model, head],
+                lambda m=model, h=head: torch.nn.functional.mse_loss(
+                    m(fold.x_train, edges.edge_index, edges.edge_type, h(ftr)).pred, ytr
+                ),
+                opt,
+                epochs=cfg.epochs,
+            )
+            after = {k: v.detach().cpu().numpy().tobytes() for k, v in head.state_dict().items()}
+            self.assertEqual(before == after, expect_unchanged, f"AN={an_tok}")
+
+    def test_revin_presence_and_constant_window(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        cfg = syn.FitConfig(epochs=2)
+        # Node 1 observed with constant value 7.0; node 2 unobserved (OBSERVED == 0 throughout).
+        x = fold.x_train[:4].clone()
+        x[:, :, 1, 0] = 7.0
+        x[:, :, 1, 1] = 1.0
+        x[:, :, 2, 0] = 3.0
+        x[:, :, 2, 1] = 0.0
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 0], dtype=torch.int64)
+        ftr = torch.tensor(fold.f_train[:4], dtype=torch.float32)
+
+        # Direct encoder with RN=r1 maps constant observed node 1 to 0, keeps node 1 live, and masks node 2 absent.
+        for enc_tok in ("tcn", "dir"):
+            spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "E": enc_tok, "RN": "r1"})
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            model.eval()
+            with torch.no_grad():
+                out = model(x, edge_index, edge_type, head(ftr))
+            self.assertTrue(torch.isfinite(out.pred).all())
+            if enc_tok == "dir":
+                self.assertTrue(torch.equal(out.h0[:, :, 1, :], torch.zeros_like(out.h0[:, :, 1, :])))
+            # Node 1 (edge 0) stays present (weight 1.0); node 2 (edge 1) stays absent (weight 0.0).
+            torch.testing.assert_close(out.attention[0][:, :, 0], torch.ones(4, x.shape[1]), atol=1e-6, rtol=1e-6)
+            self.assertTrue(torch.equal(out.attention[0][:, :, 1], torch.zeros(4, x.shape[1])))
 
 
 if __name__ == "__main__":
