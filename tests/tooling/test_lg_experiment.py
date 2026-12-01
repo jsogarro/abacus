@@ -1805,12 +1805,11 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
             self.assertEqual(chk.corrupt_keys, ())
 
     def test_fold_cache_keys_on_n_train_and_n_test_and_evicts_completed_folds(self) -> None:
-        cache: dict[lge.FoldCacheKey, lgs.GraphFold] = {}
-        u_small = lge.WorkUnit("T1", 5, "known1hop", "strong", "A11", "full", n_train=24)
-        u_large = lge.WorkUnit("T1", 5, "known1hop", "strong", "A11", "full", n_train=30)
+        u_small = lge.WorkUnit("T1", 5, "known1hop", "strong", "A11", "full", n_train=24, n_test=12, fit_config=_TINY_CFG)
+        u_large = lge.WorkUnit("T1", 5, "known1hop", "strong", "A11", "full", n_train=30, n_test=12, fit_config=_TINY_CFG)
+        u_nt16 = lge.WorkUnit("T1", 5, "known1hop", "strong", "A11", "full", n_train=24, n_test=16, fit_config=_TINY_CFG)
         with tempfile.TemporaryDirectory() as tmp:
             work_root = Path(tmp)
-            # Run both sizes using the same cache dict; each must receive its exact dimensions.
             seen_shapes: list[tuple[int, int]] = []
             orig_fit = lge.fit_cell
 
@@ -1818,12 +1817,18 @@ class ExecutionAndCheckpointsTests(unittest.TestCase):
                 seen_shapes.append((len(fold.y_train), len(fold.y_test)))
                 return orig_fit(fold, *args, **kwargs)  # type: ignore[arg-type]
 
+            # Pre-populate cache with n_test=12 fold before running n_test=16 so n_test in key is exercised directly.
+            cache: dict[lge.FoldCacheKey, lgs.GraphFold] = {
+                (5, "known1hop", "strong", 24, 12): _tiny_fold("known1hop", "strong", seed=5),
+            }
             with mock.patch.object(lge, "fit_cell", side_effect=_record_fit):
-                lge.run_work_units([u_small, u_large], work_root, cfg=_TINY_CFG, n_test=12, fold_cache=cache)
-                lge.run_work_units([u_small], work_root, cfg=_TINY_CFG, n_test=16, fold_cache=cache)
+                lge.run_work_units([u_nt16], work_root, fold_cache=cache)
+                # Pre-populated n_test=12 entry stayed untouched while n_test=16 was built and evicted.
+                self.assertIn((5, "known1hop", "strong", 24, 12), cache)
+                self.assertNotIn((5, "known1hop", "strong", 24, 16), cache)
+                lge.run_work_units([u_small, u_large], work_root, fold_cache=cache)
 
-            self.assertEqual(seen_shapes, [(24, 12), (30, 12), (24, 16)])
-            # Completed folds must be evicted from the cache.
+            self.assertEqual(seen_shapes, [(24, 16), (24, 12), (30, 12)])
             self.assertEqual(len(cache), 0)
 
 
@@ -2486,6 +2491,7 @@ def _seed_synthetic_checkpoints(
     n_train: int = _B_TINY,
     n_test: int = _N_TEST_TINY,
     cfg: syn.FitConfig = syn.DEFAULT_FIT_CONFIG,
+    folds_override: dict[lge.FoldCacheKey, lgs.GraphFold] | None = None,
 ) -> dict[lge.FoldCacheKey, lgs.GraphFold]:
     """Commit schema-valid synthetic checkpoints (0 SGD) for fast publish/audit tests."""
     resolved_mc = mc or lge.detect_machine_class()
@@ -2496,7 +2502,8 @@ def _seed_synthetic_checkpoints(
     s_hashes = lge.script_source_hashes()
     spec_by_name = {s.name: s for s in registry}
 
-    folds: dict[lge.FoldCacheKey, lgs.GraphFold] = {}
+    folds: dict[lge.FoldCacheKey, lgs.GraphFold] = {} if folds_override is None else dict(folds_override)
+    recorded_folds: set[lge.FoldCacheKey] = set()
     inner_folds: dict[tuple[lge.FoldCacheKey, int, int], lgs.GraphFold] = {}
     units = lge.enumerate_t1_work_units(
         seeds, registry=registry, batch="all", n_train=n_train, n_test=n_test, cfg=cfg
@@ -2509,7 +2516,9 @@ def _seed_synthetic_checkpoints(
             folds[fk] = lge.make_fold_for(
                 unit.generator, unit.regime, unit.seed, n_train=n_train, n_test=n_test
             )
-            lge._write_prefit_fold_record(work_root, folds[fk], unit.seed, (n_train, n_test))
+        if fk not in recorded_folds:
+            lge._write_prefit_fold_record(work_root, folds[fk], unit.seed, (n_train, n_test), s_hashes)
+            recorded_folds.add(fk)
         outer_fold = folds[fk]
         if unit.kind == "inner":
             n_folds = int(dict(spec_by_name[unit.cell].options).get("xfit_folds", lge.XFIT_FOLDS))
@@ -2868,44 +2877,45 @@ class PublishAndSummaryTests(unittest.TestCase):
     def test_publish_refuses_missing_and_corrupt_inner_checkpoints_separately(self) -> None:
         sub_reg = tuple(lgm.cell_spec(n) for n in ("A00", "A0M"))
         units = lge.enumerate_t1_work_units(
-            lgs.DEV_SEEDS, registry=sub_reg, batch="all", n_train=_B_TINY, n_test=_N_TEST_TINY, cfg=_TINY_CFG
+            lgs.DEV_SEEDS, registry=sub_reg, batch="all", n_train=_B_TINY, n_test=_N_TEST_TINY
         )
         mc_id = lge.machine_class_id(lge.detect_machine_class())
         inner_unit = next(u for u in units if u.kind == "inner" and u.cell == "A0M" and u.inner_split == 0)
         d_inner = lge.key_digest(inner_unit, mc_id)
 
-        # 1. Deleting an inner checkpoint after A0M derived row commits must fail publish.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            work_root = root / "work"
-            lge.run_work_units(units, work_root, registry=sub_reg, cfg=_TINY_CFG, n_test=_N_TEST_TINY)
-            shutil.rmtree(lge.checkpoint_dir(work_root, d_inner))
+            work_base = root / "work_base"
+            folds = _seed_synthetic_checkpoints(work_base, sub_reg, lgs.DEV_SEEDS)
+
+            # 1. Deleting an inner checkpoint after A0M derived row commits must fail publish.
+            work_del = root / "work_del"
+            shutil.copytree(work_base, work_del)
+            shutil.rmtree(lge.checkpoint_dir(work_del, d_inner))
             with self.assertRaises(lge.PublishError):
                 lge.publish(
-                    work_root,
+                    work_del,
                     root / "out_del",
                     seeds=lgs.DEV_SEEDS,
                     registry=sub_reg,
+                    fold_cache=folds,
                     n_train=_B_TINY,
                     n_test=_N_TEST_TINY,
-                    cfg=_TINY_CFG,
                 )
 
-        # 2. Corrupting an inner checkpoint after A0M derived row commits must fail publish.
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            work_root = root / "work"
-            lge.run_work_units(units, work_root, registry=sub_reg, cfg=_TINY_CFG, n_test=_N_TEST_TINY)
-            (lge.checkpoint_dir(work_root, d_inner) / "arrays.npz").write_bytes(b"corrupt")
+            # 2. Corrupting an inner checkpoint after A0M derived row commits must fail publish.
+            work_corrupt = root / "work_corrupt"
+            shutil.copytree(work_base, work_corrupt)
+            (lge.checkpoint_dir(work_corrupt, d_inner) / "arrays.npz").write_bytes(b"corrupt")
             with self.assertRaises(lge.PublishError) as ctx:
                 lge.publish(
-                    work_root,
+                    work_corrupt,
                     root / "out_corrupt",
                     seeds=lgs.DEV_SEEDS,
                     registry=sub_reg,
+                    fold_cache=folds,
                     n_train=_B_TINY,
                     n_test=_N_TEST_TINY,
-                    cfg=_TINY_CFG,
                 )
             self.assertIn(d_inner, str(ctx.exception))
 
@@ -3330,6 +3340,16 @@ class PublishAndSummaryTests(unittest.TestCase):
             self.assertEqual(calls_p, 24)
 
     def test_full_registry_tiny_fixture_is_not_official_and_prod_dims_are_official(self) -> None:
+        alt_reg = tuple(
+            replace(s, options=(("heads", 3),)) if s.name == "S-h2" else s
+            for s in lgm.REGISTRY
+        )
+        self.assertTrue(lge._is_official_t1_config(lgm.REGISTRY, syn.B, syn.N_TEST, syn.DEFAULT_FIT_CONFIG))
+        self.assertFalse(lge._is_official_t1_config(lgm.REGISTRY, _B_TINY, syn.N_TEST, syn.DEFAULT_FIT_CONFIG))
+        self.assertFalse(lge._is_official_t1_config(lgm.REGISTRY, syn.B, _N_TEST_TINY, syn.DEFAULT_FIT_CONFIG))
+        self.assertFalse(lge._is_official_t1_config(lgm.REGISTRY, syn.B, syn.N_TEST, _TINY_CFG))
+        self.assertFalse(lge._is_official_t1_config(alt_reg, syn.B, syn.N_TEST, syn.DEFAULT_FIT_CONFIG))
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             # 1. Full 29-cell registry with tiny dimensions must get FIXTURE_DEV_COMPLETE (never DEV_COMPLETE).
@@ -3352,48 +3372,38 @@ class PublishAndSummaryTests(unittest.TestCase):
             self.assertTrue((out_tiny / "FIXTURE_COMPLETE").is_file())
             self.assertFalse((out_tiny / "COMPLETE").exists())
 
-            # 2. Full 29-cell registry with production dims & DEFAULT_FIT_CONFIG gets official DEV_COMPLETE.
-            work_prod = root / "work_prod"
-            folds_prod = _seed_synthetic_checkpoints(
-                work_prod, lgm.REGISTRY, lgs.DEV_SEEDS, n_train=syn.B, n_test=syn.N_TEST, cfg=syn.DEFAULT_FIT_CONFIG
-            )
-            out_prod = root / "out_prod"
-            m_prod = lge.publish(
-                work_prod,
-                out_prod,
-                seeds=lgs.DEV_SEEDS,
-                registry=lgm.REGISTRY,
-                fold_cache=folds_prod,
-                n_train=syn.B,
-                n_test=syn.N_TEST,
-                cfg=syn.DEFAULT_FIT_CONFIG,
-            )
+            # 2. Same 29 names with one altered option gets FIXTURE_DEV_COMPLETE even when dims match syn.B/N_TEST.
+            work_alt = root / "work_alt"
+            _seed_synthetic_checkpoints(work_alt, alt_reg, lgs.DEV_SEEDS, folds_override=folds_tiny)
+            out_alt = root / "out_alt"
+            with mock.patch.object(syn, "B", _B_TINY), mock.patch.object(syn, "N_TEST", _N_TEST_TINY):
+                m_alt = lge.publish(
+                    work_alt,
+                    out_alt,
+                    seeds=lgs.DEV_SEEDS,
+                    registry=alt_reg,
+                    fold_cache=folds_tiny,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                    cfg=syn.DEFAULT_FIT_CONFIG,
+                )
+                # 3. Canonical 29-cell registry matching production dims & DEFAULT_FIT_CONFIG gets official DEV_COMPLETE.
+                out_prod = root / "out_prod"
+                m_prod = lge.publish(
+                    work_tiny,
+                    out_prod,
+                    seeds=lgs.DEV_SEEDS,
+                    registry=lgm.REGISTRY,
+                    fold_cache=folds_tiny,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                    cfg=syn.DEFAULT_FIT_CONFIG,
+                )
+            self.assertEqual(m_alt["publication_status"], "FIXTURE_DEV_COMPLETE")
+            self.assertTrue((out_alt / "FIXTURE_COMPLETE").is_file())
             self.assertEqual(m_prod["publication_status"], "DEV_COMPLETE")
             self.assertTrue((out_prod / "COMPLETE").is_file())
             self.assertFalse((out_prod / "FIXTURE_COMPLETE").exists())
-
-            # 3. Same 29 names with one altered option gets FIXTURE_DEV_COMPLETE even at production dims.
-            alt_reg = tuple(
-                replace(s, options=(("heads", 3),)) if s.name == "S-h2" else s
-                for s in lgm.REGISTRY
-            )
-            work_alt = root / "work_alt"
-            folds_alt = _seed_synthetic_checkpoints(
-                work_alt, alt_reg, lgs.DEV_SEEDS, n_train=syn.B, n_test=syn.N_TEST, cfg=syn.DEFAULT_FIT_CONFIG
-            )
-            out_alt = root / "out_alt"
-            m_alt = lge.publish(
-                work_alt,
-                out_alt,
-                seeds=lgs.DEV_SEEDS,
-                registry=alt_reg,
-                fold_cache=folds_alt,
-                n_train=syn.B,
-                n_test=syn.N_TEST,
-                cfg=syn.DEFAULT_FIT_CONFIG,
-            )
-            self.assertEqual(m_alt["publication_status"], "FIXTURE_DEV_COMPLETE")
-            self.assertTrue((out_alt / "FIXTURE_COMPLETE").is_file())
 
     def test_prefit_fold_record_missing_fails_publish_and_stale_code_record_refreshes(self) -> None:
         sub_reg = tuple(lgm.cell_spec(n) for n in ("A00", "R1"))
