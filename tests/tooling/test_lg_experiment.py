@@ -342,7 +342,6 @@ class FitCellTests(unittest.TestCase):
         self.assertEqual(failed.pred_ols_start.shape, fold.y_test.shape)
         self.assertEqual(failed.pred_oracle.shape, fold.y_test.shape)
 
-        # Next cell still runs cleanly.
         ok = lge.fit_cell(fold, 5, lgm.cell_spec("A11"), cfg=_TINY_CFG)
         self.assertEqual(ok.status, "ok")
         self.assertIsNotNone(ok.pred_raw)
