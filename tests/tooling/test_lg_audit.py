@@ -507,6 +507,45 @@ class LgAuditTests(unittest.TestCase):
             with self.assertRaisesRegex(lga.AuditError, "identity"):
                 lga.audit_bundle(bundle3)
 
+            # 4. Status mismatch within an identity pair (G20 failed while A00 ok) must fail audit.
+            bundle4 = _publish_confirm_fixture(
+                Path(tmp) / "g20_st", cell_names=("A00", "G00", "G20")
+            )
+            with np.load(bundle4 / "arrays.npz", allow_pickle=False) as npz:
+                arrs4 = {k: npz[k].copy() for k in npz.files}
+            p4 = "graph__twohop__strong__seed11__G20__full"
+            del arrs4[f"{p4}__pred_raw"]
+            del arrs4[f"{p4}__pred_calibrated"]
+            _save_npz(bundle4 / "arrays.npz", arrs4)
+            with (bundle4 / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+                r4 = list(csv.DictReader(fh))
+                cols4 = list(r4[0].keys())
+            for r in r4:
+                if (
+                    r["cell"] == "G20"
+                    and r["generator"] == "twohop"
+                    and r["regime"] == "strong"
+                    and int(r["seed"]) == 11
+                    and r["cut"] == "full"
+                ):
+                    r["status"] = "failed_nonfinite"
+                    r["trained_sha"] = ""
+                    r["error_type"] = "FloatingPointError"
+                    r["epoch_failed"] = "1"
+                    for col in (
+                        "mse_raw", "mse_calibrated", "mse_ols_start", "mse_oracle",
+                        "ratio", "ratio_calibrated", "share", "share_calibrated",
+                    ):
+                        r[col] = ""
+            with (bundle4 / "rows.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=cols4, lineterminator="\n")
+                w.writeheader()
+                w.writerows(r4)
+            _refresh_file_sha(bundle4, "rows.csv")
+            _refresh_file_sha(bundle4, "arrays.npz")
+            with self.assertRaisesRegex(lga.AuditError, "identity"):
+                lga.audit_bundle(bundle4)
+
 
 if __name__ == "__main__":
     unittest.main()

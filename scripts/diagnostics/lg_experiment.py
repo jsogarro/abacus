@@ -108,6 +108,7 @@ __all__ = (
     "fold_metadata_row",
     "inspect_checkpoints",
     "key_digest",
+    "load_approved_images",
     "load_checkpoint_result",
     "lock_file_path",
     "machine_class_id",
@@ -2063,14 +2064,49 @@ PINNED_PAIRED_NPZ_SHA256 = "8f55a53ce26d4ad53e9d2882c2c407a9384c2ea7a0768771d6cc
 _IMAGE_ID_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 
 
-def validate_approved_image(mc: MachineClass) -> None:
-    """Require an approved architecture-specific image digest (A3 7.9, plan T0)."""
+def load_approved_images(path: Path) -> dict[str, frozenset[str]]:
+    """Load an external approved-images JSON mapping architecture -> sha256 digest(s)."""
+    target = Path(path)
+    _check_outside_repo(target)
+    if not target.is_file():
+        raise ValueError(f"approved-images file not found: {target}")
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"invalid approved-images JSON at {target}: {exc}") from exc
+    if not isinstance(raw, Mapping) or not raw:
+        raise ValueError(f"approved-images file {target} must be a non-empty JSON object")
+    out: dict[str, frozenset[str]] = {}
+    for arch, val in raw.items():
+        if not isinstance(arch, str) or not arch.strip():
+            raise ValueError(f"approved-images architecture key must be a non-empty string, got {arch!r}")
+        items = (val,) if isinstance(val, str) else tuple(val) if isinstance(val, list) else ()
+        if not items or not all(isinstance(d, str) and _IMAGE_ID_RE.match(d.strip()) for d in items):
+            raise ValueError(
+                f"approved-images entry for {arch!r} must be sha256:<64 hex chars> or list thereof"
+            )
+        out[arch.strip()] = frozenset(d.strip() for d in items)
+    return out
+
+
+def validate_approved_image(
+    mc: MachineClass,
+    *,
+    approved_images: Path | Mapping[str, frozenset[str]] | None = None,
+) -> None:
+    """Require an approved architecture-specific image digest (provenance guard; launcher supplies image_id)."""
     img = mc.image_id.strip()
     if not img or not _IMAGE_ID_RE.match(img):
         raise ValueError(
             f"missing or malformed image_id {mc.image_id!r}; expected sha256:<64 hex chars>"
         )
-    approved = APPROVED_IMAGE_IDS.get(mc.cpu_arch)
+    if approved_images is None:
+        table = APPROVED_IMAGE_IDS
+    elif isinstance(approved_images, Mapping):
+        table = approved_images
+    else:
+        table = load_approved_images(Path(approved_images))
+    approved = table.get(mc.cpu_arch)
     if not approved or img not in approved:
         raise ValueError(
             f"image_id {img!r} is not in approved digests for architecture {mc.cpu_arch!r}"
@@ -3391,8 +3427,18 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--parity-receipt", type=Path, default=None)
     parser.add_argument("--image-id", type=str, default=None)
+    parser.add_argument("--approved-images", type=Path, default=None)
     parser.add_argument("--allow-incomplete", action="store_true")
     return parser
+
+
+def _require_approved_images_path(cli_path: Path | None) -> Path:
+    if cli_path is not None:
+        return cli_path
+    env_path = os.environ.get("ABACUS_APPROVED_IMAGES", "").strip()
+    if env_path:
+        return Path(env_path)
+    raise ValueError("parity and confirm runs require --approved-images PATH (or ABACUS_APPROVED_IMAGES)")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -3403,15 +3449,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     _check_outside_repo(args.out)
 
     if args.experiment == "parity":
-        validate_approved_image(mc)
-        run_parity(args.out, machine_class=mc)
+        approved_path = _require_approved_images_path(args.approved_images)
+        validate_approved_image(mc, approved_images=approved_path)
+        run_parity(args.out, machine_class=mc, approved_images=approved_path)
         return 0
 
     if args.experiment == "publish":
         if args.work is None:
             raise ValueError("publish requires --work DIR")
         if args.seeds == "confirm":
-            validate_approved_image(mc)
+            approved_path = _require_approved_images_path(args.approved_images)
+            validate_approved_image(mc, approved_images=approved_path)
             pub_seeds: tuple[int, ...] = lgs.CONFIRM_SEEDS
         else:
             pub_seeds = lgs.DEV_SEEDS
@@ -3425,10 +3473,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.seeds == "confirm":
-        validate_approved_image(mc)
+        approved_path = _require_approved_images_path(args.approved_images)
+        validate_approved_image(mc, approved_images=approved_path)
         if args.parity_receipt is None:
             raise ValueError("confirm run requires --parity-receipt")
-        verify_parity_receipt(args.parity_receipt, machine_class=mc)
+        verify_parity_receipt(args.parity_receipt, machine_class=mc, approved_images=approved_path)
         seeds: tuple[int, ...] = lgs.CONFIRM_SEEDS
     else:
         seeds = lgs.DEV_SEEDS
@@ -3630,6 +3679,7 @@ class RunParityKwargs(TypedDict, total=False):
     machine_class: MachineClass | None
     base_commit: str | None
     box_id: str | None
+    approved_images: Path | Mapping[str, frozenset[str]] | None
 
 
 _RUN_PARITY_KWARGS = frozenset({
@@ -3642,6 +3692,7 @@ _RUN_PARITY_KWARGS = frozenset({
     "machine_class",
     "base_commit",
     "box_id",
+    "approved_images",
 })
 
 
@@ -3685,7 +3736,7 @@ def run_parity(out_dir: Path, **kwargs: Unpack[RunParityKwargs]) -> ParityReceip
     n_train = kwargs.get("n_train", syn.B)
     n_test = kwargs.get("n_test", syn.N_TEST)
     mc = kwargs.get("machine_class") or detect_machine_class()
-    validate_approved_image(mc)
+    validate_approved_image(mc, approved_images=kwargs.get("approved_images"))
     base_commit = _resolve_base_commit(kwargs.get("base_commit"))
     raw_box = kwargs.get("box_id")
     resolved_box = detect_box_id() if raw_box is None else raw_box.strip()
@@ -3733,7 +3784,10 @@ def run_parity(out_dir: Path, **kwargs: Unpack[RunParityKwargs]) -> ParityReceip
 
 
 def _check_receipt_provenance(
-    data: Mapping[str, object], mc: MachineClass, expected_box_id: str
+    data: Mapping[str, object],
+    mc: MachineClass,
+    expected_box_id: str,
+    approved_images: Path | Mapping[str, frozenset[str]] | None = None,
 ) -> MachineClass:
     expected_mc_id = machine_class_id(mc)
     if data.get("machine_class_id") != expected_mc_id:
@@ -3759,7 +3813,7 @@ def _check_receipt_provenance(
     )
     if machine_class_id(rec_mc) != expected_mc_id or data.get("image_id") != mc.image_id:
         raise ValueError("parity receipt machine_class or image_id disagrees with machine_class_id")
-    validate_approved_image(rec_mc)
+    validate_approved_image(rec_mc, approved_images=approved_images)
 
     provenance_checks = (
         (data.get("script_hashes") != script_source_hashes(), "script_hashes do not match live sources"),
@@ -3808,13 +3862,14 @@ def verify_parity_receipt(
     *,
     machine_class: MachineClass | None = None,
     box_id: str | None = None,
+    approved_images: Path | Mapping[str, frozenset[str]] | None = None,
 ) -> ParityReceipt:
     """Validate that ``receipt_path`` is a production passing parity receipt for this box and class."""
     path = Path(receipt_path)
     if not path.is_file():
         raise ValueError(f"parity receipt not found: {path}")
     mc = machine_class or detect_machine_class()
-    validate_approved_image(mc)
+    validate_approved_image(mc, approved_images=approved_images)
     expected_box_id = detect_box_id() if box_id is None else box_id.strip()
     if not expected_box_id:
         raise ValueError("box_id must be a non-empty string")
@@ -3827,7 +3882,7 @@ def verify_parity_receipt(
     if data.get("rtol") != PARITY_RTOL or data.get("atol") != PARITY_ATOL:
         raise ValueError("parity receipt tolerance does not match frozen PARITY_RTOL/PARITY_ATOL")
 
-    rec_mc = _check_receipt_provenance(data, mc, expected_box_id)
+    rec_mc = _check_receipt_provenance(data, mc, expected_box_id, approved_images)
     keys = _parse_and_check_receipt_keys(data)
     return ParityReceipt(
         passed=True,
@@ -4519,7 +4574,7 @@ def _candidate_tier_empty(fold_meta: Mapping[str, str]) -> bool:
 
 
 def _verify_staged_identity_pairs(
-    ok_keys: AbstractSet[RowKey],
+    status_by_key: Mapping[RowKey, str],
     npz: Mapping[str, np.ndarray],
     expected_folds: Mapping[tuple[str, str, int], Mapping[str, str]],
 ) -> None:
@@ -4536,7 +4591,14 @@ def _verify_staged_identity_pairs(
                 (("graph", gen, reg, seed, "G11", "full"), ("graph", gen, reg, seed, "G01", "full")),
             ))
         for k_a, k_b in pairs:
-            if k_a not in ok_keys or k_b not in ok_keys:
+            sa, sb = status_by_key.get(k_a), status_by_key.get(k_b)
+            if sa is None or sb is None:
+                continue
+            if sa != sb:
+                raise PublishError(
+                    f"identity pair {k_a[4]} vs {k_b[4]} status mismatch on {(gen, reg, seed)}: {sa} vs {sb}"
+                )
+            if sa != _STATUS_OK:
                 continue
             for arr_name in ("pred_raw", "pred_calibrated"):
                 a = npz[_array_bundle_key(k_a, arr_name)]
@@ -4650,7 +4712,7 @@ def _reload_and_verify_staged(
         arr_names = set(npz.files)
         ref_ols: dict[tuple[str, str, int], np.ndarray] = {}
         ref_oracle: dict[tuple[str, str, int], np.ndarray] = {}
-        ok_keys: set[RowKey] = set()
+        status_by_key: dict[RowKey, str] = {}
         for row in reloaded_rows:
             key: RowKey = (
                 row["registry"],
@@ -4672,11 +4734,11 @@ def _reload_and_verify_staged(
             else:
                 ref_ols[fid] = ols_arr.copy()
                 ref_oracle[fid] = ora_arr.copy()
+            status_by_key[key] = row["status"]
             if row["status"] == _STATUS_OK:
                 _verify_staged_ok_metrics(row, key, (y_arr, ols_arr, ora_arr), npz)
                 _verify_staged_ok_diags(row, key, specs)
-                ok_keys.add(key)
-        _verify_staged_identity_pairs(ok_keys, npz, expected_folds)
+        _verify_staged_identity_pairs(status_by_key, npz, expected_folds)
     return reloaded_rows
 
 

@@ -619,7 +619,14 @@ def _verify_identity_pairs(
             ))
         for k_a, k_b in pairs:
             ra, rb = recomputed.get(k_a), recomputed.get(k_b)
-            if ra is None or rb is None or ra.status != "ok" or rb.status != "ok":
+            if ra is None or rb is None:
+                continue
+            if ra.status != rb.status:
+                raise AuditError(
+                    f"identity pair {k_a[4]} vs {k_b[4]} status mismatch on {(gen, reg, seed)}: "
+                    f"{ra.status} vs {rb.status}"
+                )
+            if ra.status != "ok":
                 continue
             for arr_name in ("pred_raw", "pred_calibrated"):
                 if not _bytes_equal(npz[_array_key(k_a, arr_name)], npz[_array_key(k_b, arr_name)]):

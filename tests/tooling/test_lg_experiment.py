@@ -2095,6 +2095,11 @@ class ParityTests(unittest.TestCase):
         keys = (("noise", 5),)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            approved_path = root / "approved-images.json"
+            approved_path.write_text(
+                json.dumps({self.pinned_mc.cpu_arch: self.pinned_mc.image_id}),
+                encoding="utf-8",
+            )
             csv_path, npz_path = _write_tiny_parity_fixture(root / "fix", keys)
             parity_dir = root / "parity"
             lge.run_parity(
@@ -2106,6 +2111,7 @@ class ParityTests(unittest.TestCase):
                 n_train=_B_TINY,
                 n_test=_N_TEST_TINY,
                 machine_class=self.pinned_mc,
+                approved_images=approved_path,
             )
             receipt_path = parity_dir / "receipt.json"
 
@@ -2120,6 +2126,8 @@ class ParityTests(unittest.TestCase):
                     str(root / "m"),
                     "--image-id",
                     self.pinned_mc.image_id,
+                    "--approved-images",
+                    str(approved_path),
                 ])
 
             # Receipt from another machine class fails verification.
@@ -2175,6 +2183,10 @@ class ParityTests(unittest.TestCase):
             receipt_path = parity_dir / "receipt.json"
 
             # One-key tiny fixture receipt must be rejected on the matching machine before any worker runs.
+            approved_path = root / "approved-images.json"
+            approved_path.write_text(
+                json.dumps({pinned_mc.cpu_arch: pinned_mc.image_id}), encoding="utf-8"
+            )
             with (
                 mock.patch.object(lge, "run_workers", side_effect=AssertionError("worker must not launch")),
                 self.assertRaises(ValueError),
@@ -2190,6 +2202,8 @@ class ParityTests(unittest.TestCase):
                     str(receipt_path),
                     "--image-id",
                     pinned_mc.image_id,
+                    "--approved-images",
+                    str(approved_path),
                 ])
 
             # Build a complete production-identity receipt and verify it passes, then mutate each required field.
@@ -2332,14 +2346,26 @@ class ParityTests(unittest.TestCase):
                     machine_class=wrong_arch_mc,
                 )
 
-            # Confirm and parity CLI refuse absent ABACUS_IMAGE_ID / --image-id (with existing receipt file).
+            # Confirm and parity CLI refuse absent ABACUS_IMAGE_ID / --image-id (with existing receipt and approval file).
+            approved_path = root / "approved-images.json"
+            approved_path.write_text(
+                json.dumps({base_mc.cpu_arch: lge.PINNED_ARM64_IMAGE_ID}), encoding="utf-8"
+            )
             existing_receipt = root / "existing_receipt.json"
             existing_receipt.write_text("{}", encoding="utf-8")
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("ABACUS_IMAGE_ID", None)
+                os.environ.pop("ABACUS_APPROVED_IMAGES", None)
                 self.assertEqual(lge.detect_machine_class().image_id, "")
                 with self.assertRaisesRegex(ValueError, "image_id"):
-                    lge.main(["--experiment", "parity", "--out", str(root / "cli_p")])
+                    lge.main([
+                        "--experiment",
+                        "parity",
+                        "--out",
+                        str(root / "cli_p"),
+                        "--approved-images",
+                        str(approved_path),
+                    ])
                 with self.assertRaisesRegex(ValueError, "image_id"):
                     lge.main([
                         "--experiment",
@@ -2350,7 +2376,55 @@ class ParityTests(unittest.TestCase):
                         str(root / "cli_c"),
                         "--parity-receipt",
                         str(existing_receipt),
+                        "--approved-images",
+                        str(approved_path),
                     ])
+
+            # Approved-images JSON file: required by CLI, must live outside repo, rejects mismatched, approves x86_64.
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("ABACUS_APPROVED_IMAGES", None)
+                for cli_argv in (
+                    ["--experiment", "parity", "--out", str(root / "no_app_p"), "--image-id", lge.PINNED_ARM64_IMAGE_ID],
+                    [
+                        "--experiment", "matrix", "--seeds", "confirm", "--out", str(root / "no_app_c"),
+                        "--image-id", lge.PINNED_ARM64_IMAGE_ID, "--parity-receipt", str(existing_receipt),
+                    ],
+                    [
+                        "--experiment", "publish", "--seeds", "confirm", "--work", str(root / "w"),
+                        "--out", str(root / "no_app_pub"), "--image-id", lge.PINNED_ARM64_IMAGE_ID,
+                    ],
+                ):
+                    with self.assertRaisesRegex(ValueError, "approved-images"):
+                        lge.main(cli_argv)
+
+            # Missing file, inside-repo path, and mismatched digest all raise ValueError.
+            with self.assertRaisesRegex(ValueError, "not found"):
+                lge.load_approved_images(root / "nonexistent.json")
+            with self.assertRaisesRegex(ValueError, "inside the git work tree"):
+                lge.load_approved_images(PROJECT / "approved-images.json")
+
+            x86_digest = "sha256:" + "a" * 64
+            x86_other = "sha256:" + "b" * 64
+            x86_file = root / "x86-approved.json"
+            x86_file.write_text(json.dumps({"x86_64": x86_digest}), encoding="utf-8")
+            x86_mc_ok = replace(base_mc, cpu_arch="x86_64", image_id=x86_digest)
+            x86_mc_bad = replace(base_mc, cpu_arch="x86_64", image_id=x86_other)
+            with self.assertRaisesRegex(ValueError, "not in approved"):
+                lge.validate_approved_image(x86_mc_bad, approved_images=x86_file)
+            lge.validate_approved_image(x86_mc_ok, approved_images=x86_file)
+            x86_receipt = lge.run_parity(
+                root / "out_x86_ok",
+                paired_csv=csv_path,
+                paired_npz=npz_path,
+                expected_keys=keys,
+                cfg=_TINY_CFG,
+                n_train=_B_TINY,
+                n_test=_N_TEST_TINY,
+                machine_class=x86_mc_ok,
+                approved_images=x86_file,
+            )
+            self.assertTrue(x86_receipt.passed)
+            self.assertEqual(x86_receipt.image_id, x86_digest)
 
     def test_parity_signed_zero_passes_tolerance_with_bit_exact_false(self) -> None:
         actual = np.array([0.0, 1.5], dtype=np.float32)
@@ -2987,6 +3061,27 @@ class PublishAndSummaryTests(unittest.TestCase):
                     work_root,
                     root / "out_g10",
                     seeds=lgs.CONFIRM_SEEDS,
+                    registry=sub_reg,
+                    fold_cache=folds,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                )
+
+        # 3. Identity pair status mismatch (G20 failed while A00 ok on twohop) must fail publish.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            work_root = root / "work"
+            folds = _seed_synthetic_checkpoints(
+                work_root,
+                sub_reg,
+                lgs.DEV_SEEDS,
+                failed_cell=(5, "twohop", "strong", "G20", "full"),
+            )
+            with self.assertRaisesRegex(lge.PublishError, "identity pair"):
+                lge.publish(
+                    work_root,
+                    root / "out_g20_status",
+                    seeds=lgs.DEV_SEEDS,
                     registry=sub_reg,
                     fold_cache=folds,
                     n_train=_B_TINY,
