@@ -1189,6 +1189,9 @@ def diag_attn_perm_for_shrunk_cell(inputs: ShrunkAttnPermInputs) -> AttnPermRead
 HSTAR_LEVELS: Mapping[str, str] = MappingProxyType(
     lgr.make_levels(E="l1", R="lin", G="t", N="x", AB="a1", B="b2", EA="e1", AN="rjt")
 )
+H24_XR_LEVELS: Mapping[str, str] = MappingProxyType(
+    lgr.make_levels(HSTAR_LEVELS, R="mlp", S="xr")
+)
 H_CHOICES: tuple[str, ...] = ("E", "R", "G", "N", "AB", "B", "EA", "AN")
 H_NEEDS_T: frozenset[str] = frozenset({"N", "B"})
 
@@ -1199,6 +1202,15 @@ PACKAGE_J_ARCHS: Mapping[str, tuple[str, str]] = MappingProxyType({
     "A11": ("l6", "lin"),
 })
 A11T_LEVELS: Mapping[str, str] = MappingProxyType(lgr.make_levels(E="l6", R="lin", G="t"))
+B_BLOCK_CELLS: Mapping[str, Mapping[str, str]] = MappingProxyType({
+    "H*": HSTAR_LEVELS,
+    "v1": lgr.V1,
+    "A11t": A11T_LEVELS,
+})
+B_BLOCK_SIZES: tuple[int, ...] = (218, 436)
+EFFECTS_SCHEMA_VERSION = 1
+EFFECT_DIRECTION_HELPFUL = "mse_b_minus_mse_a_gt_0"
+EFFECT_RESPONSE_MSE = "held_out_mse"
 
 _SCREENED_ONLY_G = frozenset({"q", "k2", "k3", "rk2", "rk3"})
 _VALID_METRICS = frozenset({"mse", "ratio", "share"})
@@ -1364,15 +1376,33 @@ def cells_collapse_identical(
     levels_b: Mapping[str, str],
     generator: str,
     regime: str,
+    *,
+    sample_size_a: int = 109,
+    sample_size_b: int = 109,
 ) -> bool:
-    """Return True when two cells map to identical fit keys on (generator, regime)."""
-    keys_a = lgr.cell_fit_keys(lgr.canonicalize(levels_a), generator, regime)
-    keys_b = lgr.cell_fit_keys(lgr.canonicalize(levels_b), generator, regime)
+    """Return True iff two cells share identical fit keys AND forecast transform (e.g. xs != xr)."""
+    if sample_size_a != sample_size_b:
+        return False
+    can_a = lgr.canonicalize(levels_a)
+    can_b = lgr.canonicalize(levels_b)
+    # S=xs and S=xr share fit keys but apply different clipping multipliers (1.0 vs 3.0).
+    if can_a["S"] != can_b["S"]:
+        return False
+    keys_a = lgr.cell_fit_keys(can_a, generator, regime, sample_size=sample_size_a)
+    keys_b = lgr.cell_fit_keys(can_b, generator, regime, sample_size=sample_size_b)
     return keys_a is not None and keys_b is not None and keys_a == keys_b
 
 
+def with_arm5_twins(cells: Mapping[str, Mapping[str, str]]) -> dict[str, dict[str, str]]:
+    """Add each cell's own G=zero Arm 5 twin (keeping AN, NE, RN and all other settings)."""
+    out: dict[str, dict[str, str]] = {k: dict(v) for k, v in cells.items()}
+    for name, lv in cells.items():
+        out.setdefault(f"{name}~zero", lgr.make_levels(lv, G="zero"))
+    return out
+
+
 def package_h_named_cells() -> dict[str, dict[str, str]]:
-    """Return A4 section 2 Package H's 41 named cells (39 distinct canonical cells)."""
+    """Return A4 rev 2 Package H base cells (42 named; 84 named / 62 distinct with Arm 5 twins)."""
     cells: dict[str, dict[str, str]] = {"H*": dict(HSTAR_LEVELS)}
     for fac in H_CHOICES:
         cells[f"H*-{fac}"] = lgr.make_levels(HSTAR_LEVELS, **{fac: lgr.V1[fac]})
@@ -1384,7 +1414,7 @@ def package_h_named_cells() -> dict[str, dict[str, str]]:
     for fac, vals in _H_VARIANTS.items():
         for val in vals:
             cells[f"H*.{fac}={val}"] = lgr.make_levels(HSTAR_LEVELS, **{fac: val})
-    for s_val in ("w1", "w10", "w100"):
+    for s_val in ("w1", "w10", "w100", "xs"):
         cells[f"H24.{s_val}"] = lgr.make_levels(HSTAR_LEVELS, R="mlp", S=s_val)
     for g_val in ("c", "none", "zero", "q", "m"):
         cells[f"H*.G={g_val}"] = lgr.make_levels(HSTAR_LEVELS, G=g_val)
@@ -1393,9 +1423,10 @@ def package_h_named_cells() -> dict[str, dict[str, str]]:
 
 @dataclass(frozen=True)
 class LooAoiRow:
-    """One row of Package H's leave-one-out / add-one-in marginal contribution table."""
+    """One row of Package H's leave-one-out / add-one-in marginal contribution table (A4 rev 2)."""
 
     choice: str
+    loo_label: str
     generator: str
     regime: str
     hstar_cell: str
@@ -1405,12 +1436,26 @@ class LooAoiRow:
     aoi_cell: str
     loo: PairedSummary
     aoi: PairedSummary
-    interaction: bool
+    loo_n_failed: int
+    aoi_n_failed: int
+    context_dependent: bool
     helpful_sign: int = 1
 
 
-def _is_evaluable_summary(summary: PairedSummary) -> bool:
-    return summary.status in (STATUS_OK, STATUS_ZERO_SE) and summary.mean is not None
+def _ci_strictly_positive(summary: PairedSummary) -> bool:
+    return (
+        summary.status in (STATUS_OK, STATUS_ZERO_SE)
+        and summary.ci_low is not None
+        and summary.ci_low > 0.0
+    )
+
+
+def _ci_strictly_negative(summary: PairedSummary) -> bool:
+    return (
+        summary.status in (STATUS_OK, STATUS_ZERO_SE)
+        and summary.ci_high is not None
+        and summary.ci_high < 0.0
+    )
 
 
 def _build_one_loo_aoi_row(
@@ -1423,6 +1468,7 @@ def _build_one_loo_aoi_row(
     raw_loo = lgr.make_levels(HSTAR_LEVELS, **{choice: lgr.V1[choice]})
     loo_not_run = lgr.level_not_run(raw_loo)
     loo_can = lgr.canonical_string(raw_loo)
+    loo_label = "G+N+B" if choice == "G" else choice
 
     aoi_base_lv = lgr.make_levels(lgr.V1, G="t") if choice in H_NEEDS_T else dict(lgr.V1)
     aoi_base_can = lgr.canonical_string(aoi_base_lv)
@@ -1431,9 +1477,9 @@ def _build_one_loo_aoi_row(
 
     # Positive means choice helps: loo = MSE(H*-f) - MSE(H*), aoi = MSE(base) - MSE(v1+f).
     if cells_collapse_identical(raw_loo, HSTAR_LEVELS, generator, regime):
-        loo_sum = _IDENTITY_ZERO_SUMMARY
+        loo_sum, loo_n_failed = _IDENTITY_ZERO_SUMMARY, 0
     else:
-        loo_sum, _ = _pair_seed_outcomes(
+        loo_sum, loo_n_failed = _pair_seed_outcomes(
             indexed.get((loo_can, generator, regime), {}),
             indexed.get((hstar_can, generator, regime), {}),
             metric="mse",
@@ -1441,22 +1487,23 @@ def _build_one_loo_aoi_row(
         )
 
     if cells_collapse_identical(aoi_base_lv, aoi_lv, generator, regime):
-        aoi_sum = _IDENTITY_ZERO_SUMMARY
+        aoi_sum, aoi_n_failed = _IDENTITY_ZERO_SUMMARY, 0
     else:
-        aoi_sum, _ = _pair_seed_outcomes(
+        aoi_sum, aoi_n_failed = _pair_seed_outcomes(
             indexed.get((aoi_base_can, generator, regime), {}),
             indexed.get((aoi_can, generator, regime), {}),
             metric="mse",
             subtract_b_from_a=True,
         )
 
-    interaction = (
-        _is_evaluable_summary(loo_sum)
-        and _is_evaluable_summary(aoi_sum)
-        and (float(loo_sum.mean or 0.0) * float(aoi_sum.mean or 0.0) < 0.0)
+    # A4 rev 2: context_dependent iff both 95% intervals exclude 0 with opposite signs.
+    context_dep = (
+        (_ci_strictly_positive(loo_sum) and _ci_strictly_negative(aoi_sum))
+        or (_ci_strictly_negative(loo_sum) and _ci_strictly_positive(aoi_sum))
     )
     return LooAoiRow(
         choice=choice,
+        loo_label=loo_label,
         generator=generator,
         regime=regime,
         hstar_cell=hstar_can,
@@ -1466,7 +1513,9 @@ def _build_one_loo_aoi_row(
         aoi_cell=aoi_can,
         loo=loo_sum,
         aoi=aoi_sum,
-        interaction=interaction,
+        loo_n_failed=loo_n_failed,
+        aoi_n_failed=aoi_n_failed,
+        context_dependent=context_dep,
     )
 
 
@@ -1487,7 +1536,7 @@ def build_package_h_loo_aoi_table(
 
 
 def package_j_named_cells() -> dict[str, dict[str, str]]:
-    """Return A4 section 3 Package J's 124 named cells (89 distinct canonical cells)."""
+    """Return A4 rev 2 Package J base cells (124 named; 248 named / 97 distinct with Arm 5 twins)."""
     cells: dict[str, dict[str, str]] = {}
     for arch_name, (enc, rdt) in PACKAGE_J_ARCHS.items():
         for g_val in lgr.FACTORS["G"]:
@@ -1513,21 +1562,8 @@ def package_j_named_cells() -> dict[str, dict[str, str]]:
 
 
 @dataclass(frozen=True)
-class ComparisonSpec:
-    """One named Package J comparison pair with its J5 analysis stage."""
-
-    comparison_id: str
-    group: str
-    analysis_stage: int
-    cell_a_name: str
-    cell_a_levels: Mapping[str, str]
-    cell_b_name: str
-    cell_b_levels: Mapping[str, str]
-
-
-@dataclass(frozen=True)
 class ComparisonResult:
-    """Evaluated paired contrast (cell_a - cell_b) with interval and helpful direction."""
+    """Legacy rev 1 comparison record (retained for compatibility until Commit C cleanup)."""
 
     comparison_id: str
     group: str
@@ -1544,294 +1580,426 @@ class ComparisonResult:
     n_failed_seeds: int
 
 
+@dataclass(frozen=True)
+class EffectSpec:
+    """One frozen A4 rev 2 effect entry for effects.json (helpful = MSE(B) - MSE(A) > 0)."""
+
+    effect_id: str
+    package: str
+    family: str
+    cell_a_name: str
+    cell_a_canonical: str
+    cell_a_sample_size: int
+    cell_b_name: str
+    cell_b_canonical: str
+    cell_b_sample_size: int
+    generator: str
+    regime: str
+    weight_a: float = 1.0
+    weight_b: float = -1.0
+    direction: str = EFFECT_DIRECTION_HELPFUL
+    response: str = EFFECT_RESPONSE_MSE
+    analysis_stage: int = 1
+
+
+@dataclass(frozen=True)
+class EffectResult:
+    """Evaluated frozen A4 effect with exact pairing, failed count, seeds, and tie status."""
+
+    spec: EffectSpec
+    summary: PairedSummary
+    n_failed_seeds: int
+    seeds_observed: tuple[int, ...]
+    tie_status: str
+    pairing_label: str
+
+
 def _applicable_g_levels(generator: str) -> tuple[str, ...]:
     if generator in lgr.SCREENED_LIKE:
         return lgr.FACTORS["G"]
     return tuple(g for g in lgr.FACTORS["G"] if g not in _SCREENED_ONLY_G)
 
 
-def _j_arch_and_edge_specs(generator: str) -> list[ComparisonSpec]:
-    specs: list[ComparisonSpec] = []
-    g_levels = _applicable_g_levels(generator)
-    arch_pairs = (("A10", "v1"), ("A01", "v1"), ("A11", "v1"), ("A11", "A10"), ("A11", "A01"))
-    for g_val in g_levels:
-        for a_name, b_name in arch_pairs:
-            ea, ra = PACKAGE_J_ARCHS[a_name]
-            eb, rb = PACKAGE_J_ARCHS[b_name]
-            specs.append(
-                ComparisonSpec(
-                    comparison_id=f"arch_effect:G={g_val}:{a_name}_vs_{b_name}",
-                    group="arch_effect",
-                    analysis_stage=1,
-                    cell_a_name=f"{a_name}.G={g_val}",
-                    cell_a_levels=lgr.make_levels(E=ea, R=ra, G=g_val),
-                    cell_b_name=f"{b_name}.G={g_val}",
-                    cell_b_levels=lgr.make_levels(E=eb, R=rb, G=g_val),
-                )
-            )
+def _effect_entry(
+    meta: tuple[str, str, str],
+    ep_a: tuple[str, Mapping[str, str], int],
+    ep_b: tuple[str, Mapping[str, str], int],
+    panel: tuple[str, str],
+    *,
+    analysis_stage: int = 1,
+) -> EffectSpec:
+    effect_id, package, family = meta
+    name_a, lv_a, b_a = ep_a
+    name_b, lv_b, b_b = ep_b
+    gen, reg = panel
+    return EffectSpec(
+        effect_id=effect_id,
+        package=package,
+        family=family,
+        cell_a_name=name_a,
+        cell_a_canonical=lgr.canonical_string(lv_a),
+        cell_a_sample_size=b_a,
+        cell_b_name=name_b,
+        cell_b_canonical=lgr.canonical_string(lv_b),
+        cell_b_sample_size=b_b,
+        generator=gen,
+        regime=reg,
+        analysis_stage=analysis_stage,
+    )
 
-    edge_pairs: list[tuple[str, str]] = [
-        ("true", "c"),
-        ("true", "m"),
-        ("true", "t"),
-        ("t", "c"),
-        ("t", "m"),
-        ("c", "none"),
-        ("c", "zero"),
-        ("m", "none"),
-        ("m", "zero"),
-        ("t", "none"),
-        ("t", "zero"),
-        ("none", "zero"),
-        ("m", "rand"),
-        ("t", "rand"),
-        ("c", "rand"),
+
+def _a4_h_effects(gen: str, reg: str) -> list[EffectSpec]:
+    out: list[EffectSpec] = []
+    for fac in H_CHOICES:
+        loo_label = "G+N+B" if fac == "G" else fac
+        loo_lv = lgr.make_levels(HSTAR_LEVELS, **{fac: lgr.V1[fac]})
+        out.append(
+            _effect_entry(
+                (f"PkgH:loo:{loo_label}:{gen}:{reg}", "PkgH", "loo"),
+                ("H*", HSTAR_LEVELS, 109),
+                (f"H*-{fac}", loo_lv, 109),
+                (gen, reg),
+            )
+        )
+        aoi_base_name = "v1+G=t" if fac in H_NEEDS_T else "v1"
+        aoi_base_lv = lgr.make_levels(lgr.V1, G="t") if fac in H_NEEDS_T else dict(lgr.V1)
+        aoi_lv = lgr.make_levels(aoi_base_lv, **{fac: HSTAR_LEVELS[fac]})
+        out.append(
+            _effect_entry(
+                (f"PkgH:aoi:{fac}:{gen}:{reg}", "PkgH", "aoi"),
+                (f"v1+{fac}", aoi_lv, 109),
+                (aoi_base_name, aoi_base_lv, 109),
+                (gen, reg),
+            )
+        )
+
+    h_variants: list[tuple[str, Mapping[str, str]]] = [
+        (f"H*.{fac}={val}", lgr.make_levels(HSTAR_LEVELS, **{fac: val}))
+        for fac, vals in _H_VARIANTS.items()
+        for val in vals
     ]
-    if generator in lgr.SCREENED_LIKE:
-        edge_pairs.extend([("t", "q"), ("k2", "rk2"), ("k3", "rk3"), ("k2", "c"), ("k3", "c")])
+    h_variants.extend((f"H24.{s}", lgr.make_levels(HSTAR_LEVELS, R="mlp", S=s)) for s in ("w1", "w10", "w100", "xs"))
+    h_variants.append(("H24.xr", H24_XR_LEVELS))
+    h_variants.extend(
+        (f"H*.G={g}", lgr.make_levels(HSTAR_LEVELS, G=g))
+        for g in ("c", "none", "zero", "q", "m")
+        if g not in _SCREENED_ONLY_G or gen in lgr.SCREENED_LIKE
+    )
+    for var_name, var_lv in h_variants:
+        out.append(
+            _effect_entry(
+                (f"PkgH:h_variant:{var_name}_vs_H*:{gen}:{reg}", "PkgH", "h_variant"),
+                (var_name, var_lv, 109),
+                ("H*", HSTAR_LEVELS, 109),
+                (gen, reg),
+            )
+        )
+    return out
 
+
+def _a4_j_arch_graph_var_size_effects(gen: str, reg: str) -> list[EffectSpec]:
+    out: list[EffectSpec] = []
+    g_levels = _applicable_g_levels(gen)
+    for g_val in g_levels:
+        v1_lv = lgr.make_levels(E="tcn", R="mlp", G=g_val)
+        for arch_name in ("A10", "A01", "A11"):
+            enc, rdt = PACKAGE_J_ARCHS[arch_name]
+            out.append(
+                _effect_entry(
+                    (f"PkgJ:arch:{arch_name}_vs_v1:G={g_val}:{gen}:{reg}", "PkgJ", "arch"),
+                    (f"{arch_name}.G={g_val}", lgr.make_levels(E=enc, R=rdt, G=g_val), 109),
+                    (f"v1.G={g_val}", v1_lv, 109),
+                    (gen, reg),
+                )
+            )
     for arch_name, (enc, rdt) in PACKAGE_J_ARCHS.items():
-        for ga, gb in edge_pairs:
-            specs.append(
-                ComparisonSpec(
-                    comparison_id=f"edge_set:{arch_name}:{ga}_vs_{gb}",
-                    group="edge_set",
-                    analysis_stage=1,
-                    cell_a_name=f"{arch_name}.G={ga}",
-                    cell_a_levels=lgr.make_levels(E=enc, R=rdt, G=ga),
-                    cell_b_name=f"{arch_name}.G={gb}",
-                    cell_b_levels=lgr.make_levels(E=enc, R=rdt, G=gb),
+        base_c = lgr.make_levels(E=enc, R=rdt, G="c")
+        for g_val in g_levels:
+            if g_val == "c":
+                continue
+            out.append(
+                _effect_entry(
+                    (f"PkgJ:graph:{arch_name}.G={g_val}_vs_c:{gen}:{reg}", "PkgJ", "graph"),
+                    (f"{arch_name}.G={g_val}", lgr.make_levels(E=enc, R=rdt, G=g_val), 109),
+                    (f"{arch_name}.G=c", base_c, 109),
+                    (gen, reg),
                 )
             )
-    return specs
-
-
-def _j_sc_and_ab_specs() -> list[ComparisonSpec]:
-    stage1: list[ComparisonSpec] = []
-    seen: set[str] = set()
-    for g_val in ("c", "t"):
-        n_vals = lgr.FACTORS["N"] if g_val == "t" else ("pr",)
-        for n_val in n_vals:
-            for ab_val in lgr.FACTORS["AB"]:
-                base_gat = lgr.canonicalize(
-                    lgr.make_levels(E="l6", R="lin", G=g_val, N=n_val, AB=ab_val, SC="gat")
-                )
-                for sc_val in ("mean", "gv2", "sig"):
-                    cand = lgr.canonicalize(
-                        lgr.make_levels(E="l6", R="lin", G=g_val, N=n_val, AB=ab_val, SC=sc_val)
-                    )
-                    cid = f"attention_stage1:A11.G={g_val}.{n_val}.{ab_val}:{sc_val}_vs_gat"
-                    if cand["N"] == n_val and cand["AB"] == ab_val and cid not in seen:
-                        seen.add(cid)
-                        stage1.append(
-                            ComparisonSpec(
-                                cid,
-                                "attention_stage1",
-                                1,
-                                f"A11.G={g_val}.{n_val}.{ab_val}.{sc_val}.e0",
-                                cand,
-                                f"A11.G={g_val}.{n_val}.{ab_val}.gat.e0",
-                                base_gat,
-                            )
-                        )
-            for sc_val in ("gat", "gv2"):
-                a0_lv = lgr.canonicalize(
-                    lgr.make_levels(E="l6", R="lin", G=g_val, N=n_val, AB="a0", SC=sc_val)
-                )
-                a1_lv = lgr.canonicalize(
-                    lgr.make_levels(E="l6", R="lin", G=g_val, N=n_val, AB="a1", SC=sc_val)
-                )
-                cid = f"attention_stage1:A11.G={g_val}.{n_val}.{sc_val}:a1_vs_a0"
-                if cid not in seen:
-                    seen.add(cid)
-                    stage1.append(
-                        ComparisonSpec(
-                            cid,
-                            "attention_stage1",
-                            1,
-                            f"A11.G={g_val}.{n_val}.a1.{sc_val}.e0",
-                            a1_lv,
-                            f"A11.G={g_val}.{n_val}.a0.{sc_val}.e0",
-                            a0_lv,
-                        )
-                    )
-    return stage1
-
-
-def _j_norm_specs() -> list[ComparisonSpec]:
-    stage1: list[ComparisonSpec] = []
-    for sc_val in ("gat", "mean", "gv2"):
-        ab_vals = ("a0",) if sc_val == "mean" else lgr.FACTORS["AB"]
-        for ab_val in ab_vals:
-            pr_lv = lgr.canonicalize(
-                lgr.make_levels(E="l6", R="lin", G="t", N="pr", AB=ab_val, SC=sc_val)
-            )
-            x_lv = lgr.canonicalize(
-                lgr.make_levels(E="l6", R="lin", G="t", N="x", AB=ab_val, SC=sc_val)
-            )
-            stage1.append(
-                ComparisonSpec(
-                    f"attention_stage1:A11.G=t.{ab_val}.{sc_val}:x_vs_pr",
-                    "attention_stage1",
-                    1,
-                    f"A11.G=t.x.{ab_val}.{sc_val}.e0",
-                    x_lv,
-                    f"A11.G=t.pr.{ab_val}.{sc_val}.e0",
-                    pr_lv,
-                )
-            )
-    return stage1
-
-
-def _j_attention_stage1_specs() -> list[ComparisonSpec]:
-    return [*_j_sc_and_ab_specs(), *_j_norm_specs()]
-
-
-def _j_ea_stage2_specs() -> list[ComparisonSpec]:
-    stage2: list[ComparisonSpec] = []
-    seen: set[str] = set()
-    for g_val in ("c", "t"):
-        n_vals = lgr.FACTORS["N"] if g_val == "t" else ("pr",)
-        for n_val in n_vals:
-            for ab_val in lgr.FACTORS["AB"]:
-                for sc_val in ("gat", "gv2", "sig"):
-                    e0_lv = lgr.canonicalize(
-                        lgr.make_levels(
-                            E="l6", R="lin", G=g_val, N=n_val, AB=ab_val, SC=sc_val, EA="e0"
-                        )
-                    )
-                    e1_lv = lgr.canonicalize(
-                        lgr.make_levels(
-                            E="l6", R="lin", G=g_val, N=n_val, AB=ab_val, SC=sc_val, EA="e1"
-                        )
-                    )
-                    if e0_lv == e1_lv:
-                        continue
-                    prefix = f"A11.G={e0_lv['G']}.{e0_lv['N']}.{e0_lv['AB']}.{e0_lv['SC']}"
-                    cid = f"edge_attr_stage2:{prefix}:e1_vs_e0"
-                    if cid not in seen:
-                        seen.add(cid)
-                        stage2.append(
-                            ComparisonSpec(
-                                cid,
-                                "edge_attr_stage2",
-                                2,
-                                f"{prefix}.e1",
-                                e1_lv,
-                                f"{prefix}.e0",
-                                e0_lv,
-                            )
-                        )
-    return stage2
-
-
-def _j_anchor_and_primary_specs(generator: str) -> list[ComparisonSpec]:
-    specs: list[ComparisonSpec] = []
-    bases = {
+    var_bases = {
         "v1": dict(lgr.V1),
         "A11m": lgr.make_levels(E="l6", R="lin", G="m"),
         "A11t": dict(A11T_LEVELS),
     }
-    for base_name, base_lv in bases.items():
+    for base_name, base_lv in var_bases.items():
         for fac, val in (("AN", "rfz"), ("AN", "rjt"), ("NE", "n1"), ("RN", "r1")):
-            mod_lv = lgr.make_levels(base_lv, **{fac: val})
-            specs.append(
-                ComparisonSpec(
-                    comparison_id=f"anchor_embed_revin:{base_name}:{fac}={val}_vs_base",
-                    group="anchor_embed_revin",
-                    analysis_stage=1,
-                    cell_a_name=f"{base_name}.{fac}={val}",
-                    cell_a_levels=mod_lv,
-                    cell_b_name=base_name,
-                    cell_b_levels=base_lv,
+            out.append(
+                _effect_entry(
+                    (f"PkgJ:var:{base_name}.{fac}={val}_vs_{base_name}:{gen}:{reg}", "PkgJ", "var"),
+                    (f"{base_name}.{fac}={val}", lgr.make_levels(base_lv, **{fac: val}), 109),
+                    (base_name, base_lv, 109),
+                    (gen, reg),
                 )
             )
-
-    ctrl_name = lgr.primary_control_for(generator)
-    ctrl_lv = lgr.make_levels(G="m") if ctrl_name == "A00" else lgr.make_levels(G="c")
-    ctrl_can = lgr.canonical_string(ctrl_lv)
-    seen_primary: set[str] = {ctrl_can}
-    for name, lv in package_j_named_cells().items():
-        if generator not in lgr.SCREENED_LIKE and lv["G"] in _SCREENED_ONLY_G:
-            continue
-        can = lgr.canonical_string(lv)
-        if can in seen_primary:
-            continue
-        seen_primary.add(can)
-        specs.append(
-            ComparisonSpec(
-                comparison_id=f"primary_control:{name}_vs_{ctrl_name}",
-                group="primary_control",
-                analysis_stage=1,
-                cell_a_name=name,
-                cell_a_levels=lgr.canonicalize(lv),
-                cell_b_name=ctrl_name,
-                cell_b_levels=ctrl_lv,
+    for cell_name, cell_lv in B_BLOCK_CELLS.items():
+        for b_size in B_BLOCK_SIZES:
+            out.append(
+                _effect_entry(
+                    (f"PkgJ:size:{cell_name}@b{b_size}_vs_b109:{gen}:{reg}", "PkgJ", "size"),
+                    (f"{cell_name}@b{b_size}", cell_lv, b_size),
+                    (f"{cell_name}@b109", cell_lv, 109),
+                    (gen, reg),
+                )
             )
+    return out
+
+
+def _a4_j_attn_effects(gen: str, reg: str) -> list[EffectSpec]:
+    stage1: list[EffectSpec] = []
+    stage2: list[EffectSpec] = []
+    for g_val in ("c", "t"):
+        base_lv = lgr.canonicalize(
+            lgr.make_levels(E="l6", R="lin", G=g_val, N="pr", AB="a0", SC="gat", EA="e0")
         )
-    return specs
+        base_can = lgr.canonical_string(base_lv)
+        base_name = f"A11.G={g_val}.pr.a0.gat.e0"
+        seen: set[str] = {base_can}
+        for ea_val in lgr.FACTORS["EA"]:
+            for n_val in lgr.FACTORS["N"]:
+                for ab_val in lgr.FACTORS["AB"]:
+                    for sc_val in lgr.FACTORS["SC"]:
+                        cand_lv = lgr.canonicalize(
+                            lgr.make_levels(
+                                E="l6",
+                                R="lin",
+                                G=g_val,
+                                N=n_val,
+                                AB=ab_val,
+                                SC=sc_val,
+                                EA=ea_val,
+                            )
+                        )
+                        cand_can = lgr.canonical_string(cand_lv)
+                        if cand_can in seen:
+                            continue
+                        seen.add(cand_can)
+                        cand_name = (
+                            f"A11.G={cand_lv['G']}.{cand_lv['N']}.{cand_lv['AB']}."
+                            f"{cand_lv['SC']}.{cand_lv['EA']}"
+                        )
+                        st = 2 if cand_lv["EA"] == "e1" else 1
+                        spec = _effect_entry(
+                            (f"PkgJ:attn:{cand_name}_vs_base:{gen}:{reg}", "PkgJ", "attn"),
+                            (cand_name, cand_lv, 109),
+                            (base_name, base_lv, 109),
+                            (gen, reg),
+                            analysis_stage=st,
+                        )
+                        (stage2 if st == 2 else stage1).append(spec)
+    return [*stage1, *stage2]
 
 
-def package_j_comparison_specs(generator: str) -> tuple[ComparisonSpec, ...]:
-    """Return Package J comparisons ordered with Stage 1 (N/AB/SC/arch/edge) before Stage 2 (EA)."""
-    if generator not in lgr.A3_GENERATORS:
-        raise ValueError(f"unknown generator: {generator!r}")
-    arch_edge = _j_arch_and_edge_specs(generator)
-    attn_s1 = _j_attention_stage1_specs()
-    ea_s2 = _j_ea_stage2_specs()
-    anchor_primary = _j_anchor_and_primary_specs(generator)
-    return (*arch_edge, *attn_s1, *anchor_primary, *ea_s2)
+def build_a4_effect_list(
+    *,
+    generators: Sequence[str] = lgr.A3_GENERATORS,
+    regimes: Sequence[str] = lgr.REGIMES,
+) -> tuple[EffectSpec, ...]:
+    """Generate the complete frozen A4 rev 2 effect list (section 4.8.1-4.8.2)."""
+    all_effects: list[EffectSpec] = []
+    for gen in generators:
+        if gen not in lgr.A3_GENERATORS:
+            raise ValueError(f"unknown generator: {gen!r}")
+        for reg in regimes:
+            if reg not in lgr.REGIMES:
+                raise ValueError(f"unknown regime: {reg!r}")
+            all_effects.extend(_a4_h_effects(gen, reg))
+            all_effects.extend(_a4_j_arch_graph_var_size_effects(gen, reg))
+            all_effects.extend(_a4_j_attn_effects(gen, reg))
+    return tuple(all_effects)
 
 
-def evaluate_package_j_comparisons(
+def effects_json_bytes(effects: Sequence[EffectSpec]) -> bytes:
+    """Canonical JSON byte representation of effects.json for registry hashing."""
+    payload = {
+        "schema_version": EFFECTS_SCHEMA_VERSION,
+        "n_effects": len(effects),
+        "effects": [asdict(e) for e in effects],
+    }
+    return _canonical_json_bytes(payload)
+
+
+def effects_sha256(effects: Sequence[EffectSpec]) -> str:
+    """SHA-256 hex digest of the canonical effects.json payload."""
+    return hashlib.sha256(effects_json_bytes(effects)).hexdigest()
+
+
+def write_effects_artifact(
+    output_path: Path,
+    effects: Sequence[EffectSpec],
+) -> tuple[Path, str]:
+    """Write frozen effects.json outside the git worktree, refusing overwrite."""
+    out_path = Path(output_path)
+    _check_outside_repo(out_path)
+    if out_path.exists():
+        raise LeadListError(f"refusing to overwrite existing effects artifact: {out_path}")
+    raw = effects_json_bytes(effects)
+    digest = hashlib.sha256(raw).hexdigest()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = out_path.parent / f".stage.{out_path.name}.{digest[:12]}"
+    tmp_path.write_bytes(raw)
+    tmp_path.rename(out_path)
+    return out_path, digest
+
+
+def _parse_effect_spec(raw: Mapping[str, object]) -> EffectSpec:
+    try:
+        return EffectSpec(
+            effect_id=str(raw["effect_id"]),
+            package=str(raw["package"]),
+            family=str(raw["family"]),
+            cell_a_name=str(raw["cell_a_name"]),
+            cell_a_canonical=str(raw["cell_a_canonical"]),
+            cell_a_sample_size=int(cast(int, raw["cell_a_sample_size"])),
+            cell_b_name=str(raw["cell_b_name"]),
+            cell_b_canonical=str(raw["cell_b_canonical"]),
+            cell_b_sample_size=int(cast(int, raw["cell_b_sample_size"])),
+            generator=str(raw["generator"]),
+            regime=str(raw["regime"]),
+            weight_a=float(cast(float, raw["weight_a"])),
+            weight_b=float(cast(float, raw["weight_b"])),
+            direction=str(raw["direction"]),
+            response=str(raw["response"]),
+            analysis_stage=int(cast(int, raw["analysis_stage"])),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise LeadListError(f"malformed effect entry: {exc}") from exc
+
+
+def load_and_verify_effects_artifact(
+    effects_path: Path,
+    *,
+    expected_sha256: str,
+) -> tuple[EffectSpec, ...]:
+    """Load effects.json and verify its SHA-256 against the registry-committed digest."""
+    if not _is_hex64(expected_sha256):
+        raise LeadListError(f"expected_sha256 must be 64-hex, got {expected_sha256!r}")
+    epath = Path(effects_path)
+    if not epath.is_file():
+        raise LeadListError(f"missing frozen effects artifact: {epath}")
+    raw = epath.read_bytes()
+    actual = hashlib.sha256(raw).hexdigest()
+    if actual != expected_sha256:
+        raise LeadListError(
+            f"effects artifact modified: actual SHA-256 {actual!r} != expected {expected_sha256!r}"
+        )
+    payload = cast(dict[str, object], json.loads(raw.decode("utf-8")))
+    raw_effects = cast(Sequence[Mapping[str, object]], payload.get("effects", ()))
+    effects = tuple(_parse_effect_spec(e) for e in raw_effects)
+    if len(effects) != int(cast(int, payload.get("n_effects", -1))):
+        raise LeadListError("effects count disagrees with n_effects")
+    return effects
+
+
+def _levels_from_canonical(canonical_str: str) -> dict[str, str]:
+    base = canonical_str.split("@", 1)[0]
+    parts = base.split(".")
+    if len(parts) != 1 + len(lgr.FACTOR_ORDER) or parts[0] != "X":
+        raise ValueError(f"malformed canonical string: {canonical_str!r}")
+    return {fac: val for fac, val in zip(lgr.FACTOR_ORDER, parts[1:], strict=True)}
+
+
+def _index_outcomes_by_size(
+    outcomes: Sequence[SeedOutcome],
+) -> dict[tuple[str, str, str, int], dict[int, SeedOutcome]]:
+    indexed: dict[tuple[str, str, str, int], dict[int, SeedOutcome]] = {}
+    for row in outcomes:
+        key = (row.cell, row.generator, row.regime, row.sample_size)
+        by_seed = indexed.setdefault(key, {})
+        if row.seed in by_seed:
+            raise ValueError(f"duplicate SeedOutcome for {key} seed={row.seed}")
+        by_seed[row.seed] = row
+    return indexed
+
+
+def _derive_effect_tie_status(
+    spec: EffectSpec,
+    seeds: tuple[int, ...],
+    y_test_by_fold: Mapping[tuple[str, str, int, int], np.ndarray] | None,
+    pred_by_outcome: Mapping[tuple[str, str, str, int, int], np.ndarray] | None,
+) -> str:
+    if spec.cell_a_sample_size != spec.cell_b_sample_size:
+        return STATUS_OK if seeds else STATUS_NOT_EVALUABLE
+    if y_test_by_fold is None or pred_by_outcome is None or not seeds:
+        return STATUS_NOT_EVALUABLE
+    readings: list[TieReading] = []
+    for s in seeds:
+        y_vec = y_test_by_fold.get((spec.generator, spec.regime, s, spec.cell_a_sample_size))
+        pa = pred_by_outcome.get(
+            (spec.cell_a_canonical, spec.generator, spec.regime, s, spec.cell_a_sample_size)
+        )
+        pb = pred_by_outcome.get(
+            (spec.cell_b_canonical, spec.generator, spec.regime, s, spec.cell_b_sample_size)
+        )
+        if y_vec is None or pa is None or pb is None:
+            return STATUS_NOT_EVALUABLE
+        readings.append(compute_tie_reading(y_vec, pa, pb))
+    return STATUS_OK if any(r.status == STATUS_OK for r in readings) else STATUS_ALL_TIED
+
+
+def evaluate_frozen_effects(
+    effects: Sequence[EffectSpec],
     outcomes: Sequence[SeedOutcome],
     *,
-    generator: str,
-    regime: str,
-    specs: Sequence[ComparisonSpec] | None = None,
-    metric: str = "mse",
-) -> tuple[ComparisonResult, ...]:
-    """Evaluate Package J paired contrasts (cell_a - cell_b) with 95% intervals on saved outcomes."""
-    if metric not in _VALID_METRICS:
-        raise ValueError(f"unknown metric {metric!r}")
-    indexed = _index_outcomes(outcomes)
-    helpful_sign = 1 if metric == "share" else -1
-    chosen = package_j_comparison_specs(generator) if specs is None else tuple(specs)
-
-    results: list[ComparisonResult] = []
-    for spec in chosen:
-        can_a = lgr.canonical_string(spec.cell_a_levels)
-        can_b = lgr.canonical_string(spec.cell_b_levels)
-        keys_a = lgr.cell_fit_keys(lgr.canonicalize(spec.cell_a_levels), generator, regime)
-        keys_b = lgr.cell_fit_keys(lgr.canonicalize(spec.cell_b_levels), generator, regime)
+    y_test_by_fold: Mapping[tuple[str, str, int, int], np.ndarray] | None = None,
+    pred_by_outcome: Mapping[tuple[str, str, str, int, int], np.ndarray] | None = None,
+) -> tuple[EffectResult, ...]:
+    """Evaluate frozen A4 effects with direction MSE(B) - MSE(A) > 0 and exact pairing."""
+    indexed = _index_outcomes_by_size(outcomes)
+    results: list[EffectResult] = []
+    for spec in effects:
+        lv_a = _levels_from_canonical(spec.cell_a_canonical)
+        lv_b = _levels_from_canonical(spec.cell_b_canonical)
+        keys_a = lgr.cell_fit_keys(
+            lv_a, spec.generator, spec.regime, sample_size=spec.cell_a_sample_size
+        )
+        keys_b = lgr.cell_fit_keys(
+            lv_b, spec.generator, spec.regime, sample_size=spec.cell_b_sample_size
+        )
         if keys_a is None or keys_b is None:
-            summary, n_failed = _NOT_APPLICABLE_SUMMARY, 0
-        elif keys_a == keys_b:
-            summary, n_failed = _IDENTITY_ZERO_SUMMARY, 0
+            results.append(EffectResult(spec, _NOT_APPLICABLE_SUMMARY, 0, (), STATUS_NOT_APPLICABLE, "n/a"))
+            continue
+        if cells_collapse_identical(
+            lv_a,
+            lv_b,
+            spec.generator,
+            spec.regime,
+            sample_size_a=spec.cell_a_sample_size,
+            sample_size_b=spec.cell_b_sample_size,
+        ):
+            results.append(EffectResult(spec, _IDENTITY_ZERO_SUMMARY, 0, (), STATUS_ALL_TIED, "identity_zero"))
+            continue
+
+        rows_a = indexed.get((spec.cell_a_canonical, spec.generator, spec.regime, spec.cell_a_sample_size), {})
+        rows_b = indexed.get((spec.cell_b_canonical, spec.generator, spec.regime, spec.cell_b_sample_size), {})
+        common_seeds = tuple(sorted(set(rows_a) & set(rows_b)))
+        # Direction is always MSE(B) - MSE(A) > 0 (subtract_b_from_a=False computes vb - va).
+        if spec.cell_a_sample_size != spec.cell_b_sample_size:
+            summary, p_label, n_failed = pair_cross_size_outcomes(
+                rows_a,
+                rows_b,
+                generator=spec.generator,
+                regime=spec.regime,
+                sample_size_a=spec.cell_a_sample_size,
+                sample_size_b=spec.cell_b_sample_size,
+                metric="mse",
+                subtract_b_from_a=False,
+            )
         else:
             summary, n_failed = _pair_seed_outcomes(
-                indexed.get((can_a, generator, regime), {}),
-                indexed.get((can_b, generator, regime), {}),
-                metric=metric,
-                subtract_b_from_a=True,
+                rows_a, rows_b, metric="mse", subtract_b_from_a=False
             )
-        results.append(
-            ComparisonResult(
-                comparison_id=spec.comparison_id,
-                group=spec.group,
-                analysis_stage=spec.analysis_stage,
-                cell_a_name=spec.cell_a_name,
-                cell_a_canonical=can_a,
-                cell_b_name=spec.cell_b_name,
-                cell_b_canonical=can_b,
-                generator=generator,
-                regime=regime,
-                metric=metric,
-                helpful_sign=helpful_sign,
-                summary=summary,
-                n_failed_seeds=n_failed,
-            )
-        )
+            p_label = "matched_fold_sha256"
+        tie_status = _derive_effect_tie_status(spec, common_seeds, y_test_by_fold, pred_by_outcome)
+        results.append(EffectResult(spec, summary, n_failed, common_seeds, tie_status, p_label))
     return tuple(results)
 
 
