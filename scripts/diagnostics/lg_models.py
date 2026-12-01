@@ -21,11 +21,18 @@ from abacus_core.model.rgat import (  # noqa: E402
     _check_graph,
     _group_softmax,
 )
-from abacus_core.model.tcn import HIDDEN_WIDTH, KERNEL_SIZE, dilations_for_horizon, receptive_field  # noqa: E402
+from abacus_core.model.tcn import (  # noqa: E402
+    HIDDEN_WIDTH,
+    KERNEL_SIZE,
+    CausalTCN,
+    dilations_for_horizon,
+    receptive_field,
+)
 from abacus_core.model.tensors import VALUE  # noqa: E402
 
 __all__ = (
     "CausalLinearLagEncoder",
+    "SignPreservingTCN",
     "LinearReadout",
     "GatedLinearReadout",
     "ResidualMLPReadout",
@@ -61,6 +68,22 @@ class CausalLinearLagEncoder(nn.Module):
         series = x.permute(0, 2, 3, 1).reshape(batch * nodes, features, time)
         out: Tensor = self.conv(functional.pad(series, (self.left_pad, 0)))
         return out.reshape(batch, nodes, -1, time).permute(0, 3, 1, 2)
+
+
+class SignPreservingTCN(CausalTCN):
+    """CausalTCN with the final ReLU removed so negative activations survive."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        if x.dim() != 4:
+            raise ValueError("expected input of shape [batch, time, nodes, features]")
+        batch, time, nodes, features = x.shape
+        hidden = x.permute(0, 2, 3, 1).reshape(batch * nodes, features, time)
+        last = len(self.layers) - 1
+        for depth, layer in enumerate(self.layers):
+            hidden = layer(hidden)
+            if depth < last:
+                hidden = torch.relu(hidden)
+        return hidden.reshape(batch, nodes, -1, time).permute(0, 3, 1, 2)
 
 
 class LinearReadout(nn.Module):

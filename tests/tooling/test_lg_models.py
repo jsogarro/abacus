@@ -322,5 +322,56 @@ class CrossRelationAttentionTests(unittest.TestCase):
                 self.assertNotIn(deferred, params, f"{cls.__name__} must not include deferred option {deferred}")
 
 
+class SignPreservingTCNTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_state_dict_matches_causal_tcn(self) -> None:
+        torch.manual_seed(30)
+        base = CausalTCN(in_features=6, horizon=6, hidden=16)
+        torch.manual_seed(30)
+        sp = lgm.SignPreservingTCN(in_features=6, horizon=6, hidden=16)
+        self.assertIsInstance(sp, CausalTCN)
+        self.assertEqual(list(sp.state_dict().keys()), list(base.state_dict().keys()))
+        for key in base.state_dict():
+            self.assertEqual(sp.state_dict()[key].shape, base.state_dict()[key].shape)
+            self.assertTrue(torch.equal(sp.state_dict()[key], base.state_dict()[key]))
+        self.assertEqual(_param_count(sp), 2656)
+
+    def test_preserves_negative_entries_and_matches_causal_tcn_where_positive(self) -> None:
+        torch.manual_seed(31)
+        base = CausalTCN(in_features=6, horizon=6, hidden=16)
+        sp = lgm.SignPreservingTCN(in_features=6, horizon=6, hidden=16)
+        sp.load_state_dict(base.state_dict())
+
+        x = torch.randn(4, 31, 5, 6)
+        out_base = base(x)
+        out_sp = sp(x)
+        self.assertEqual(out_sp.shape, out_base.shape)
+        self.assertTrue(bool((out_sp < 0).any()), "SignPreservingTCN output had no negative entries")
+        positive = out_sp > 0
+        self.assertTrue(bool(positive.any()))
+        self.assertTrue(torch.equal(out_sp[positive], out_base[positive]))
+        self.assertTrue(torch.equal(torch.relu(out_sp), out_base))
+
+    def test_causality_guard_3(self) -> None:
+        torch.manual_seed(32)
+        sp = lgm.SignPreservingTCN(in_features=6, horizon=6, hidden=16)
+        x = torch.randn(2, 31, 3, 6)
+        base = sp(x)
+        for t in (0, 7, 15, 29):
+            perturbed = x.clone()
+            perturbed[:, t + 1 :, :, :] = torch.randn_like(perturbed[:, t + 1 :, :, :]) * 50.0
+            out = sp(perturbed)
+            self.assertTrue(torch.equal(base[:, : t + 1], out[:, : t + 1]), f"future leaked into t <= {t}")
+
+    def test_invalid_rank_raises_and_deferred_symbols_absent(self) -> None:
+        sp = lgm.SignPreservingTCN(in_features=6, horizon=6, hidden=16)
+        with self.assertRaises(ValueError):
+            sp(torch.randn(2, 31, 6))
+        for absent in ("DirectLagStack", "CellSpec", "REGISTRY", "build_cell"):
+            self.assertFalse(hasattr(lgm, absent), f"{absent} must not be implemented in Wave 1")
+
+
 if __name__ == "__main__":
     unittest.main()
