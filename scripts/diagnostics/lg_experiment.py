@@ -872,6 +872,7 @@ def make_xfit_inner_fold(
     edge_is_fallback = fold.edge_is_fallback
     edge_q = fold.edge_q
     edge_sign = fold.edge_sign
+    inner_screen_stats: lgs.ScreenStats | None = None
 
     if fold.generator == "falseedge":
         null_tr = x_tr[:, -1, 2:, 0].detach().cpu().numpy().astype(np.float64)
@@ -897,9 +898,7 @@ def make_xfit_inner_fold(
         edge_index, edge_tier, edge_is_true, edge_is_fallback, edge_q, edge_sign = (
             lgs.build_screened_edges(screen, true_mask)
         )
-        inner_screen_stats: lgs.ScreenStats | None = stats
-    else:
-        inner_screen_stats = None
+        inner_screen_stats = stats
 
     return lgs._build_fold(
         lgs._FoldInputs(
