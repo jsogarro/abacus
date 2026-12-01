@@ -3615,5 +3615,130 @@ class PackagePublishTests(unittest.TestCase):
                 )
 
 
+class PackageCliTests(unittest.TestCase):
+    """Piece 4: CLI --experiment run/publish --tier wiring and refusal gates."""
+
+    def test_cli_run_tier_wiring_and_refusals(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "work"
+            enum_calls: list[tuple[str, tuple[int, ...], bool]] = []
+            run_calls: list[tuple[int, Path]] = []
+
+            def _fake_enum(
+                tier: str, seeds: tuple[int, ...], *, batch: str = "all", incremental_only: bool = False
+            ) -> tuple[lge.WorkUnit, ...]:
+                enum_calls.append((tier, tuple(seeds), incremental_only))
+                return ()
+
+            def _fake_run(units: tuple[lge.WorkUnit, ...], work_root: Path, **kw: object) -> lge.RunSummary:
+                run_calls.append((len(units), work_root))
+                return lge.RunSummary(0, 0, 0, 0, (), ())
+
+            with (
+                mock.patch.object(lge, "enumerate_tier_work_units", side_effect=_fake_enum),
+                mock.patch.object(lge, "run_workers", side_effect=_fake_run),
+            ):
+                rc1 = lge.main([
+                    "--experiment", "run", "--tier", "PkgH", "--seeds", "dev", "--out", str(out_dir)
+                ])
+                rc2 = lge.main([
+                    "--experiment", "run", "--tier", "PkgJ", "--incremental-only", "--seeds", "dev", "--out", str(out_dir)
+                ])
+                rc3 = lge.main([
+                    "--experiment", "run", "--tier", "T1", "--seeds", "dev", "--out", str(out_dir)
+                ])
+            self.assertEqual((rc1, rc2, rc3), (0, 0, 0))
+            self.assertEqual(
+                enum_calls,
+                [
+                    ("PkgH", lgs.DEV_SEEDS, False),
+                    ("PkgJ", lgs.DEV_SEEDS, True),
+                    ("T1", lgs.DEV_SEEDS, False),
+                ],
+            )
+            self.assertEqual(len(run_calls), 3)
+
+            for bad_tier in ("T2a", "T2b", "T3", "T4a", "T4b", "T4c", "T4d", "A4-Rep"):
+                with self.assertRaises(ValueError):
+                    lge.main([
+                        "--experiment", "run", "--tier", bad_tier, "--seeds", "dev", "--out", str(out_dir)
+                    ])
+            with self.assertRaises(ValueError):
+                lge.main([
+                    "--experiment", "run", "--tier", "PkgH", "--seeds", "dev", "--out", str(PROJECT / "bad_out")
+                ])
+
+    def test_cli_publish_tier_wiring_and_refusals(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work_dir = root / "work"
+            out_dir = root / "bundle"
+            a3_path = root / "t1_a3_manifest.json"
+            pkgh_man = root / "pkgh" / "manifest.json"
+            pkg_calls: list[tuple[str, Path, Path, dict[str, object]]] = []
+            t1_calls: list[tuple[Path, Path]] = []
+
+            def _fake_pub_pkg(tier: str, w: Path, o: Path, **kw: object) -> dict[str, object]:
+                pkg_calls.append((tier, w, o, dict(kw)))
+                return {}
+
+            def _fake_pub_t1(w: Path, o: Path, **kw: object) -> dict[str, object]:
+                t1_calls.append((w, o))
+                return {}
+
+            with (
+                mock.patch.object(lge, "publish_package", side_effect=_fake_pub_pkg),
+                mock.patch.object(lge, "publish", side_effect=_fake_pub_t1),
+            ):
+                rc_h = lge.main([
+                    "--experiment", "publish", "--tier", "PkgH",
+                    "--work", str(work_dir), "--out", str(out_dir),
+                    "--t1-a3-manifest", str(a3_path), "--seeds", "dev",
+                ])
+                rc_j = lge.main([
+                    "--experiment", "publish", "--tier", "PkgJ",
+                    "--work", str(work_dir), "--out", str(out_dir),
+                    "--t1-a3-manifest", str(a3_path),
+                    "--prior-manifest", f"PkgH={pkgh_man}", "--seeds", "dev",
+                ])
+                rc_t1 = lge.main([
+                    "--experiment", "publish", "--tier", "T1",
+                    "--work", str(work_dir), "--out", str(out_dir), "--seeds", "dev",
+                ])
+            self.assertEqual((rc_h, rc_j, rc_t1), (0, 0, 0))
+            self.assertEqual(len(t1_calls), 1)
+            self.assertEqual(len(pkg_calls), 2)
+            self.assertEqual(pkg_calls[0][0], "PkgH")
+            self.assertEqual(pkg_calls[0][3]["t1_a3_manifest"], a3_path)
+            self.assertEqual(pkg_calls[1][0], "PkgJ")
+            self.assertEqual(pkg_calls[1][3]["prior_manifests"], {"PkgH": pkgh_man})
+
+            for bad_tier in ("T2a", "T3", "A4-Rep"):
+                with self.assertRaises(ValueError):
+                    lge.main([
+                        "--experiment", "publish", "--tier", bad_tier,
+                        "--work", str(work_dir), "--out", str(out_dir), "--seeds", "dev",
+                    ])
+            with self.assertRaises(ValueError):
+                lge.main([
+                    "--experiment", "publish", "--tier", "PkgH",
+                    "--work", str(work_dir), "--out", str(PROJECT / "bad_pub"),
+                    "--t1-a3-manifest", str(a3_path), "--seeds", "dev",
+                ])
+            with self.assertRaises(ValueError):
+                lge.main([
+                    "--experiment", "publish", "--tier", "PkgH",
+                    "--work", str(work_dir), "--out", str(out_dir), "--seeds", "dev",
+                ])
+            with self.assertRaises(ValueError):
+                lge.main([
+                    "--experiment", "publish", "--tier", "PkgJ",
+                    "--work", str(work_dir), "--out", str(out_dir),
+                    "--t1-a3-manifest", str(a3_path),
+                    "--prior-manifest", "malformed_no_eq", "--seeds", "dev",
+                ])
+
+
 if __name__ == "__main__":
     unittest.main()

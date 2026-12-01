@@ -3427,10 +3427,11 @@ def _check_outside_repo(out_dir: Path) -> None:
 
 def _build_cli_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Light-graph synthetic experiment runner (T1 execution, parity and publish)",
+        description="Light-graph synthetic experiment runner (T1 and A4 package execution, parity and publish)",
         allow_abbrev=False,
     )
-    parser.add_argument("--experiment", choices=("parity", "matrix", "publish"), required=True)
+    parser.add_argument("--experiment", choices=("parity", "matrix", "run", "publish"), required=True)
+    parser.add_argument("--tier", type=str, default="T1")
     parser.add_argument("--batch", choices=("primary", "secondary", "all"), default="all")
     parser.add_argument("--seeds", choices=("dev", "confirm"), default="dev")
     parser.add_argument("--workers", type=int, default=1)
@@ -3439,11 +3440,61 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--parity-receipt", type=Path, default=None)
     parser.add_argument("--image-id", type=str, default=None)
     parser.add_argument("--allow-incomplete", action="store_true")
+    parser.add_argument("--t1-a3-manifest", type=Path, default=None)
+    parser.add_argument("--prior-manifest", action="append", default=[])
+    parser.add_argument("--incremental-only", action="store_true")
     return parser
 
 
+def _parse_prior_manifests(items: Sequence[str]) -> dict[str, Path]:
+    priors: dict[str, Path] = {}
+    for raw in items:
+        if "=" not in raw:
+            raise ValueError(f"--prior-manifest must be TIER=PATH, got {raw!r}")
+        tier_name, path_str = raw.split("=", 1)
+        if not tier_name.strip() or not path_str.strip():
+            raise ValueError(f"--prior-manifest must be TIER=PATH, got {raw!r}")
+        priors[tier_name.strip()] = Path(path_str.strip())
+    return priors
+
+
+def _run_publish_cli(args: argparse.Namespace, mc: MachineClass) -> int:
+    if args.work is None:
+        raise ValueError("publish requires --work DIR")
+    if args.tier not in lgr.EXECUTABLE_TIERS:
+        raise ValueError(f"tier {args.tier!r} is not executable; allowed: {lgr.EXECUTABLE_TIERS}")
+    if args.seeds == "confirm":
+        validate_approved_image(mc)
+        pub_seeds: tuple[int, ...] = lgs.CONFIRM_SEEDS
+    else:
+        pub_seeds = lgs.DEV_SEEDS
+    if args.tier == "T1":
+        publish(
+            args.work,
+            args.out,
+            seeds=pub_seeds,
+            machine_class=mc,
+            allow_incomplete=args.allow_incomplete,
+        )
+        return 0
+    if args.t1_a3_manifest is None:
+        raise ValueError(f"package publish for {args.tier!r} requires --t1-a3-manifest PATH")
+    prior_map = _parse_prior_manifests(args.prior_manifest)
+    publish_package(
+        args.tier,
+        args.work,
+        args.out,
+        seeds=pub_seeds,
+        t1_a3_manifest=args.t1_a3_manifest,
+        prior_manifests=prior_map,
+        machine_class=mc,
+        allow_incomplete=args.allow_incomplete,
+    )
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point for parity, T1 matrix execution, and bundle publication."""
+    """CLI entry point for parity, T1/A4 tier execution, and bundle publication."""
     args = _build_cli_parser().parse_args(argv)
     syn.configure_cpu()
     mc = detect_machine_class(image_id=args.image_id)
@@ -3455,21 +3506,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if args.experiment == "publish":
-        if args.work is None:
-            raise ValueError("publish requires --work DIR")
-        if args.seeds == "confirm":
-            validate_approved_image(mc)
-            pub_seeds: tuple[int, ...] = lgs.CONFIRM_SEEDS
-        else:
-            pub_seeds = lgs.DEV_SEEDS
-        publish(
-            args.work,
-            args.out,
-            seeds=pub_seeds,
-            machine_class=mc,
-            allow_incomplete=args.allow_incomplete,
-        )
-        return 0
+        return _run_publish_cli(args, mc)
+
+    if args.tier not in lgr.EXECUTABLE_TIERS:
+        raise ValueError(f"tier {args.tier!r} is not executable; allowed: {lgr.EXECUTABLE_TIERS}")
 
     if args.seeds == "confirm":
         validate_approved_image(mc)
@@ -3480,7 +3520,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         seeds = lgs.DEV_SEEDS
 
-    units = enumerate_t1_work_units(seeds, batch=args.batch)
+    units = enumerate_tier_work_units(
+        args.tier, seeds, batch=args.batch, incremental_only=args.incremental_only
+    )
     summary = run_workers(units, args.out, workers=args.workers, machine_class=mc)
     if summary.corrupt:
         sys.stderr.write(f"corrupt keys ({len(summary.corrupt)}): {summary.corrupt}\n")
