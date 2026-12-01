@@ -706,7 +706,7 @@ class CrossRelationAttention(RelationalGraphAttention):
         group, n_groups = self._group_spec(target, edge_type, nodes)
 
         if self.heads == 1:
-            # Preserve T1 autograd accumulation order into projected (192b9ab8 parity).
+            # Score must run before message gather because autograd sums grads into projected in op-creation order (192b9ab8 parity).
             score = self._score_single_head(projected, source, target, edge_type)
             message = self._apply_edge_weight(projected[:, edge_type, source], edge_weight)
             if edge_bias is not None:
@@ -718,7 +718,7 @@ class CrossRelationAttention(RelationalGraphAttention):
 
         m = batch * time
         proj_h = projected.reshape(m, self.num_relations, nodes, self.heads, self.head_dim)
-        # Preserve T1 autograd accumulation order into projected (192b9ab8 parity).
+        # Score must run before message gather because autograd sums grads into projected in op-creation order (192b9ab8 parity).
         score_h = self._score_multi_head(proj_h, source, target, edge_type)
         message_h = self._apply_edge_weight(proj_h[:, edge_type, source], edge_weight)
         if edge_bias is not None:
