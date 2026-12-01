@@ -146,4 +146,18 @@ python3.12 scripts/diagnostics/d066_e_launch.py --dry-run --plan-file <plan-path
 | `remedies.csv` | 24 rows (20 run, 4 unrun) | `26e0d5f2f2087d7923ef2bf6ee2c05b29758b626a6912d620a5155e0983058ec` |
 | `e-predictions.npz` | 60 arrays × 500 rows | `4c791b39e81626c2f8171df3479ccbca02d3fe64d4606ea3f1421423cb0a5ab0` |
 
+## Light architecture screen
+
+A separate local screen of seven encoders and decoders on the same three folds and seeds 0–4 (`scripts/diagnostics/d066_light_stgnn.py`, `scripts/diagnostics/d066_light_synthetic.py`). It does not change `src/abacus_core/`. 420 fits, 2055.7 s, torch 2.8.0+cpu. In-harness V1 at `wd = 0.1` reproduces the Wave A′ V1 row to ±0.0007 (strong 0.0971 vs 0.0978, mid −0.0119 vs −0.0125, noise 1.0338 vs 1.0334). No variant is adopted. The readout, including what the screen can and cannot support, is `readoutrecommendation.md`.
+
+`light-manifest.json` records the hashes of the scripts that produced the CSVs. The copies in `scripts/diagnostics/` differ in path bootstrap only, so those script hashes do not match the published files. The CSV and summary hashes below match the manifest.
+
+| File | Role | SHA-256 |
+|---|---|---|
+| `light-results.csv` | 420 per-seed rows | `5dfbc7a80281351b78b8191ed9e428c56097c8e74c168fd431d8fd7636e5ec31` |
+| `light-mse.csv` | 84 per-cell rows | `2980de564d8a1f82b2978cefc81e65db834993826e9ab2ba5d7b8f395f77f2bb` |
+| `light-summary.md` | ranked table | `ace4f44c4ec22d90aae9c1d5e9e5d3cd08c365ea6f7286789f48a75b8a638561` |
+| `light-manifest.json` | run provenance | `3fa3fc4bf076be69285e5f2151992adb10387ac3557609335b0588d24ac9e493` |
+| `readoutrecommendation.md` | readout and v2 recommendation | `ee1643561fefe6e206adf9389fa51cc777c9521678197f8e79eec0fabbaa76bf` |
+
 Extended narrative analysis and internal decision records are kept outside the repository.

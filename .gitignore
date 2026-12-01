@@ -24,6 +24,8 @@
 !/scripts/diagnostics/d066_paired_launch.py
 !/scripts/diagnostics/d066_remedies.py
 !/scripts/diagnostics/d066_synthetic.py
+!/scripts/diagnostics/d066_light_stgnn.py
+!/scripts/diagnostics/d066_light_synthetic.py
 !/scripts/pre_push_check.py
 !/scripts/vast/
 !/scripts/vast/*.py
@@ -136,6 +138,7 @@
 !/tests/tooling/
 !/tests/tooling/*.py
 !/tests/tooling/test_d066_published.py
+!/tests/tooling/test_d066_light_stgnn.py
 !/tests/tooling_git/
 !/tests/tooling_git/*.py
 
@@ -228,6 +231,11 @@ data/derived-v5/*
 !/verification/d066-leakdown/e-manifest.json
 !/verification/d066-leakdown/e-predictions.npz
 !/verification/d066-leakdown/README.md
+!/verification/d066-leakdown/light-results.csv
+!/verification/d066-leakdown/light-mse.csv
+!/verification/d066-leakdown/light-summary.md
+!/verification/d066-leakdown/light-manifest.json
+!/verification/d066-leakdown/readoutrecommendation.md
 !/verification/v1-alfred-vintages/
 !/verification/v1-alfred-vintages/fetch_vintages.py
 !/verification/v1-alfred-vintages/fetch_first_obs.py
