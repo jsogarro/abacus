@@ -26,7 +26,9 @@ import lg_synthetic as lgs  # noqa: E402
 from tests.tooling.test_lg_experiment import (  # noqa: E402
     _B_TINY,
     _N_TEST_TINY,
+    _seed_package_fixture,
     _seed_synthetic_checkpoints,
+    _write_minimal_t1_bundle_manifest,
 )
 
 
@@ -398,6 +400,132 @@ class LgAuditTests(unittest.TestCase):
             _edit_pred_keeping_bundle_consistent(bundle2, p2, delta=0.05)
             with self.assertRaisesRegex(lga.AuditError, "identity"):
                 lga.audit_bundle(bundle2)
+
+
+class PackageAuditTests(unittest.TestCase):
+    """Piece 3 (A4 4c): standalone numpy-only audit of PkgH and PkgJ bundles."""
+
+    def test_audit_package_bundle_accepts_valid_pkgh_and_pkgj_and_rejects_tampering(self) -> None:
+        import lg_registry as lgr
+
+        h_named = lgr.package_h_named_cells()
+        v1_an_cstr = lgr.canonical_string(lgr.canonicalize(h_named["v1+AN"]))
+        hstar_cstr = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            t1_dir = root / "t1_bundle"
+            a3_meta = root / "t1_a3"
+            pkgh_cells, pkgj_cells, folds, mc = _seed_package_fixture(
+                work, seeds=lgs.CONFIRM_SEEDS, fail_nonlin_cstr=v1_an_cstr
+            )
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, lgs.CONFIRM_SEEDS)
+            lge.seal_t1_a3_manifest(
+                t1_dir, a3_meta, work_root=work, seeds=lgs.CONFIRM_SEEDS, n_test=_N_TEST_TINY
+            )
+            a3_mpath = a3_meta / "t1_a3_manifest.json"
+            pkgh_out = root / "pkgh"
+            pkgj_out = root / "pkgj"
+            lge.publish_package(
+                "PkgH",
+                work,
+                pkgh_out,
+                seeds=lgs.CONFIRM_SEEDS,
+                cells=pkgh_cells,
+                t1_a3_manifest=a3_mpath,
+                machine_class=mc,
+                n_test=_N_TEST_TINY,
+                fold_cache=folds,
+            )
+            lge.publish_package(
+                "PkgJ",
+                work,
+                pkgj_out,
+                seeds=lgs.CONFIRM_SEEDS,
+                cells=pkgj_cells,
+                t1_a3_manifest=a3_mpath,
+                prior_manifests={"PkgH": pkgh_out / "manifest.json"},
+                machine_class=mc,
+                n_test=_N_TEST_TINY,
+                fold_cache=folds,
+            )
+
+            # 1. Valid PkgH and PkgJ pass standalone audit.
+            rep_h = lga.audit_package_bundle(
+                pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work
+            )
+            rep_j = lga.audit_package_bundle(
+                pkgj_out,
+                t1_a3_manifest_path=a3_mpath,
+                prior_bundle_dirs={"PkgH": pkgh_out},
+                work_root=work,
+            )
+            self.assertEqual(rep_h.publication_status, "FIXTURE_COMPLETE")
+            self.assertEqual(rep_j.publication_status, "FIXTURE_COMPLETE")
+            self.assertTrue(rep_h.verdicts[hstar_cstr]["exploratory_supported"])
+            self.assertFalse(rep_h.verdicts[v1_an_cstr]["exploratory_supported"])
+
+            # 2. Tampering verdicts.json to claim legacy_candidate=True or exploratory_supported=True fails.
+            vpath = pkgh_out / "verdicts.json"
+            orig_v = vpath.read_text(encoding="utf-8")
+            mpath = pkgh_out / "manifest.json"
+            orig_m = mpath.read_text(encoding="utf-8")
+            bad_v = json.loads(orig_v)
+            bad_v[v1_an_cstr]["exploratory_supported"] = True
+            vpath.write_text(json.dumps(bad_v, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            _refresh_file_sha(pkgh_out, "verdicts.json")
+            with self.assertRaises(lga.AuditError):
+                lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work)
+            vpath.write_text(orig_v, encoding="utf-8")
+            mpath.write_text(orig_m, encoding="utf-8")
+
+            # 3. Missing applicable generator (deleting nonlin rows) fails audit.
+            rpath = pkgh_out / "rows.csv"
+            orig_rows = rpath.read_text(encoding="utf-8")
+            with rpath.open("r", encoding="utf-8", newline="") as fh:
+                all_r = list(csv.DictReader(fh))
+                cols = list(all_r[0].keys())
+            kept_r = [r for r in all_r if not (r["cell"] == hstar_cstr and r["generator"] == "nonlin")]
+            with rpath.open("w", encoding="utf-8", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=cols, lineterminator="\n")
+                w.writeheader()
+                w.writerows(kept_r)
+            _refresh_file_sha(pkgh_out, "rows.csv")
+            with self.assertRaises(lga.AuditError):
+                lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work)
+            rpath.write_text(orig_rows, encoding="utf-8")
+            mpath.write_text(orig_m, encoding="utf-8")
+
+            # 4. Substituted Arm 5 twin (v1's twin replacing v1.AN=rjt's own twin) fails audit (A4 4.2).
+            j_mpath = pkgj_out / "manifest.json"
+            orig_jm = j_mpath.read_text(encoding="utf-8")
+            bad_jm = json.loads(orig_jm)
+            v1_zero = lgr.canonical_string(lgr.canonicalize({**lgr.V1, "G": "zero"}))
+            for c_spec in bad_jm["cells"]:
+                if c_spec["canonical_str"] == v1_an_cstr:
+                    c_spec["twin_canonical_str"] = v1_zero
+            j_mpath.write_text(json.dumps(bad_jm, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(lga.AuditError, "twin"):
+                lga.audit_package_bundle(
+                    pkgj_out, t1_a3_manifest_path=a3_mpath, prior_bundle_dirs={"PkgH": pkgh_out}
+                )
+            j_mpath.write_text(orig_jm, encoding="utf-8")
+
+            # 5. Editing PkgH's manifest after sealing breaks PkgJ's prior-bundle SHA check.
+            mpath.write_text(orig_m + " ", encoding="utf-8")
+            with self.assertRaisesRegex(lga.AuditError, "PkgH"):
+                lga.audit_package_bundle(
+                    pkgj_out, t1_a3_manifest_path=a3_mpath, prior_bundle_dirs={"PkgH": pkgh_out}
+                )
+            mpath.write_text(orig_m, encoding="utf-8")
+
+            # 6. Tampering a T1 reading record authenticated by t1_a3_manifest fails audit.
+            a3_data = json.loads(a3_mpath.read_text(encoding="utf-8"))
+            d0 = next(iter(a3_data["reading_record_sha256"]))
+            t1_rpath = lge.checkpoint_dir(work, d0) / "readings.json"
+            t1_rpath.write_text('{"probe_t1_dummy": -1.0}\n', encoding="utf-8")
+            with self.assertRaisesRegex(lga.AuditError, "reading"):
+                lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work)
 
 
 if __name__ == "__main__":

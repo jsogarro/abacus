@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import csv
 from dataclasses import FrozenInstanceError, asdict, is_dataclass, replace
+import hashlib
 import io
 import json
 import math
@@ -3276,6 +3277,342 @@ class CrossTierReuseTests(unittest.TestCase):
             )
             assert a00_res.pred_raw is not None and g20_res.pred_raw is not None
             np.testing.assert_array_equal(a00_res.pred_raw, g20_res.pred_raw)
+
+
+def _collect_pkg_fixture_units(
+    cells: tuple[lgr.CellEntry, ...],
+    seeds: tuple[int, ...],
+    mc_id: str,
+    n_test: int,
+) -> dict[str, lge.WorkUnit]:
+    all_units: dict[str, lge.WorkUnit] = {}
+    for cell in cells:
+        exp = lgr.expand_cell_keys(cell, include_controls=True)
+        mv = lgr.matched_v1(cell.levels)
+        twin_lv = lgr.canonicalize({**cell.levels, "G": "zero"})
+        pairs: list[tuple[lgr.FitKey, dict[str, str] | None]] = [
+            (fk.base_key(), dict(cell.levels)) for fk in (*exp.own, *exp.required)
+        ]
+        pairs.extend((fk.base_key(), None if fk.kind == "head" else mv) for fk in exp.controls)
+        for gen in cell.generators:
+            prim = lgr.make_levels(G="m") if gen in ("known1hop", "falseedge") else lgr.make_levels(G="c")
+            for reg in lgr.REGIMES:
+                for lv in (prim, dict(lgr.P11), twin_lv):
+                    kp = lgr.cell_fit_keys(lv, gen, reg, sample_size=cell.sample_size)
+                    if kp is not None:
+                        pairs.extend((fk.base_key(), lv) for fk in (*kp[0], *kp[1]))
+                pairs.append((lgr.FitKey(cell.sample_size, gen, reg, "head", "jnt", "-", 0, -1, 0), None))
+        for seed in seeds:
+            for fk, lv in pairs:
+                u = lge._bind_unit(
+                    lge.work_unit_for_fit_key(fk, seed, levels=lv), syn.DEFAULT_FIT_CONFIG, n_test
+                )
+                all_units.setdefault(lge.key_digest(u, mc_id), u)
+    return all_units
+
+
+def _synthetic_pkg_cell_result(
+    u: lge.WorkUnit, fold: lgs.GraphFold, *, fail_nonlin_cstr: str | None
+) -> lge.CellResult:
+    y_test = fold.y_test.astype(np.float64, copy=True)
+    pred_ols = y_test + 1.0
+    pred_oracle = y_test + 0.5
+    is_ctrl = u.cell in {"A00", "G00", "head_only", "head_only_rjt"} or (
+        u.levels_json != ""
+        and json.loads(u.levels_json) in (lgr.make_levels(G="c"), lgr.make_levels(G="m"))
+    )
+    is_fail_nonlin = (
+        fail_nonlin_cstr is not None and u.generator == "nonlin" and u.cell == fail_nonlin_cstr
+    )
+    if u.regime == "noise":
+        err = 1.0 if is_ctrl else (1.05 if is_fail_nonlin else 1.002)
+    elif is_fail_nonlin:
+        err = 0.99
+    elif u.edge_token in {"zero"}:
+        offset = (int(hashlib.sha256(u.cell.encode()).hexdigest()[:4], 16) % 50) * 1e-4
+        err = 0.92 + offset
+    else:
+        err = 0.95 if is_ctrl else (0.80 + 0.01 * u.draw)
+    pred_raw = (y_test + err).astype(np.float64)
+    pred_cal = pred_raw.copy()
+    metrics = lge._score_metrics(
+        lge._ScoreInputs(u.regime, y_test, pred_ols, pred_oracle, pred_raw, pred_cal)
+    )
+    reg_lbl = "control" if u.kind == "head" else ("exploratory" if u.registry_fit_key else "architecture")
+    return lge.CellResult(
+        registry=reg_lbl,
+        generator=u.generator,
+        regime=u.regime,
+        seed=u.seed,
+        cell=u.cell,
+        cut=u.cut,
+        fold_sha256=fold.fold_sha256,
+        y_test_sha256=fold.y_test_sha256,
+        init_sha="a" * 64,
+        trained_sha="b" * 64,
+        status="ok",
+        y_test=y_test,
+        pred_ols_start=pred_ols,
+        pred_oracle=pred_oracle,
+        pred_raw=pred_raw,
+        pred_calibrated=pred_cal,
+        mse_raw=metrics.mse_raw,
+        mse_calibrated=metrics.mse_calibrated,
+        mse_ols_start=metrics.mse_ols_start,
+        mse_oracle=metrics.mse_oracle,
+        ratio=metrics.ratio,
+        ratio_calibrated=metrics.ratio_calibrated,
+        share=metrics.share,
+        share_calibrated=metrics.share_calibrated,
+        diag_rgat_skip_ratio=0.1,
+        diag_edge_effect_ratio=0.1,
+        diag_null_attn_mass=0.0,
+        diag_cal_alpha=0.1,
+        diag_cal_slope=1.0,
+        diag_cal_intercept=0.0,
+    )
+
+
+def _seed_package_fixture(
+    work_root: Path,
+    *,
+    seeds: tuple[int, ...] = lgs.CONFIRM_SEEDS,
+    mc: lge.MachineClass | None = None,
+    n_test: int = _N_TEST_TINY,
+    pkgh_cells: tuple[lgr.CellEntry, ...] | None = None,
+    pkgj_cells: tuple[lgr.CellEntry, ...] | None = None,
+    fail_nonlin_cstr: str | None = None,
+) -> tuple[
+    tuple[lgr.CellEntry, ...],
+    tuple[lgr.CellEntry, ...],
+    dict[lge.FoldCacheKey, lgs.GraphFold],
+    lge.MachineClass,
+]:
+    """Commit schema-valid synthetic checkpoints (0 SGD) for T1 + PkgH + PkgJ fixtures."""
+    resolved_mc = mc or lge.detect_machine_class(image_id=lge.PINNED_ARM64_IMAGE_ID)
+    mc_id = lge.machine_class_id(resolved_mc)
+    reg_sha = lgm.registry_sha256(lgm.REGISTRY)
+    app_sha = lge.applicability_sha256(lge.build_applicability(lgm.REGISTRY))
+    a4_reg_sha = lgr.registry_sha256(t1_registry_sha=reg_sha, t1_applicability_sha=app_sha)
+    s_hashes = lge.script_source_hashes()
+
+    h_named = lgr.package_h_named_cells()
+    j_named = lgr.package_j_named_cells()
+    h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+    j_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgJ")}
+    if pkgh_cells is None:
+        pkgh_cells = tuple(
+            h_by_cstr[lgr.canonical_string(lgr.canonicalize(h_named[n]))]
+            for n in ("H*", "v1+AN", "v1+G=t")
+        )
+    if pkgj_cells is None:
+        pkgj_cells = tuple(
+            j_by_cstr[lgr.canonical_string(lgr.canonicalize(j_named[n]))]
+            for n in ("A11.G=c", "v1.AN=rjt", "v1.G=rand")
+        )
+
+    all_units = _collect_pkg_fixture_units((*pkgh_cells, *pkgj_cells), seeds, mc_id, n_test)
+    folds: dict[lge.FoldCacheKey, lgs.GraphFold] = {}
+    for digest, u in all_units.items():
+        fk_fold: lge.FoldCacheKey = (u.seed, u.generator, u.regime, u.n_train, n_test)
+        if fk_fold not in folds:
+            folds[fk_fold] = lge.make_fold_for(
+                u.generator, u.regime, u.seed, n_train=u.n_train, n_test=n_test
+            )
+        res = _synthetic_pkg_cell_result(u, folds[fk_fold], fail_nonlin_cstr=fail_nonlin_cstr)
+        cdir = lge.checkpoint_dir(work_root, digest)
+        readings_payload = {"probe_t1_dummy": float(res.mse_raw or 0.0)} if not u.registry_fit_key else None
+        use_reg_sha = a4_reg_sha if u.registry_fit_key else reg_sha
+        lge._stage_and_commit_checkpoint(
+            cdir, u, res, resolved_mc, (use_reg_sha, app_sha, s_hashes, None, readings_payload)
+        )
+    return pkgh_cells, pkgj_cells, folds, resolved_mc
+
+
+def _write_minimal_t1_bundle_manifest(
+    t1_bundle_dir: Path, mc: lge.MachineClass, seeds: tuple[int, ...]
+) -> Path:
+    t1_bundle_dir.mkdir(parents=True, exist_ok=True)
+    reg_sha = lgm.registry_sha256(lgm.REGISTRY)
+    app_sha = lge.applicability_sha256(lge.build_applicability(lgm.REGISTRY))
+    manifest = {
+        "schema_version": "lg-checkpoint-v1",
+        "tier": "T1",
+        "publication_status": "COMPLETE" if seeds == lgs.CONFIRM_SEEDS else "DEV_COMPLETE",
+        "published_seeds": list(seeds),
+        "registry_sha256": reg_sha,
+        "applicability_sha256": app_sha,
+        "machine_class": asdict(mc),
+        "machine_class_id": lge.machine_class_id(mc),
+    }
+    mpath = t1_bundle_dir / "manifest.json"
+    mpath.write_text(json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    (t1_bundle_dir / "COMPLETE").write_text("COMPLETE\n", encoding="utf-8")
+    return mpath
+
+
+class PackagePublishTests(unittest.TestCase):
+    """Piece 3 (A4 4c): t1_a3_manifest, per-package exploratory publish, PkgJ->PkgH citation, verdicts."""
+
+    def test_seal_t1_a3_manifest_leaves_t1_bundle_untouched_and_detects_tampered_reading(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            t1_dir = root / "t1_bundle"
+            a3_meta = root / "t1_a3"
+            pkgh_cells, _, folds, mc = _seed_package_fixture(work, seeds=lgs.DEV_SEEDS)
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, lgs.DEV_SEEDS)
+            t1_snapshot = {p.name: p.read_bytes() for p in sorted(t1_dir.iterdir())}
+
+            # Cannot write t1_a3_manifest inside T1 bundle or inside repo.
+            with self.assertRaises(ValueError):
+                lge.seal_t1_a3_manifest(t1_dir, t1_dir, work_root=work, n_test=_N_TEST_TINY)
+            with self.assertRaises(ValueError):
+                lge.seal_t1_a3_manifest(t1_dir, PROJECT / "tmp_t1_a3", work_root=work, n_test=_N_TEST_TINY)
+
+            a3_manifest = lge.seal_t1_a3_manifest(
+                t1_dir, a3_meta, work_root=work, seeds=lgs.DEV_SEEDS, n_test=_N_TEST_TINY
+            )
+            # T1 bundle is strictly byte-identical.
+            self.assertEqual({p.name: p.read_bytes() for p in sorted(t1_dir.iterdir())}, t1_snapshot)
+            self.assertTrue((a3_meta / "t1_a3_manifest.json").is_file())
+            self.assertTrue((a3_meta / "t1_tuple_map.csv").is_file())
+            with (a3_meta / "t1_tuple_map.csv").open("r", encoding="utf-8", newline="") as fh:
+                map_rows = list(csv.DictReader(fh))
+            self.assertEqual(len(map_rows), 28)
+            self.assertTrue(len(a3_manifest["reading_record_sha256"]) > 0)
+
+            # Tampering one T1 checkpoint's readings.json fails verify_t1_a3_manifest and publish_package.
+            first_digest = next(iter(a3_manifest["reading_record_sha256"]))
+            r_path = lge.checkpoint_dir(work, first_digest) / "readings.json"
+            r_path.write_text('{"probe_t1_dummy": 999.0}\n', encoding="utf-8")
+            with self.assertRaises(lge.PublishError):
+                lge.verify_t1_a3_manifest(
+                    a3_meta / "t1_a3_manifest.json", t1_bundle_dir=t1_dir, work_root=work
+                )
+            with self.assertRaises((lge.PublishError, lge.CorruptCheckpointError)):
+                lge.publish_package(
+                    "PkgH",
+                    work,
+                    root / "pkgh_tampered",
+                    seeds=lgs.DEV_SEEDS,
+                    cells=pkgh_cells,
+                    t1_a3_manifest=a3_meta / "t1_a3_manifest.json",
+                    machine_class=mc,
+                    n_test=_N_TEST_TINY,
+                    fold_cache=folds,
+                )
+
+    def test_publish_package_pkgh_pkgj_verdicts_prior_citation_and_machine_class_checks(self) -> None:
+        h_named = lgr.package_h_named_cells()
+        v1_an_cstr = lgr.canonical_string(lgr.canonicalize(h_named["v1+AN"]))
+        hstar_cstr = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR))
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            t1_dir = root / "t1_bundle"
+            a3_meta = root / "t1_a3"
+            pkgh_cells, pkgj_cells, folds, mc = _seed_package_fixture(
+                work, seeds=lgs.CONFIRM_SEEDS, fail_nonlin_cstr=v1_an_cstr
+            )
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, lgs.CONFIRM_SEEDS)
+            lge.seal_t1_a3_manifest(
+                t1_dir, a3_meta, work_root=work, seeds=lgs.CONFIRM_SEEDS, n_test=_N_TEST_TINY
+            )
+            a3_mpath = a3_meta / "t1_a3_manifest.json"
+
+            # Refuses non-package tiers and output inside repo.
+            for bad_tier in ("T1", "T2a", "A4-Rep"):
+                with self.assertRaises(ValueError):
+                    lge.publish_package(
+                        bad_tier, work, root / f"bad_{bad_tier}", t1_a3_manifest=a3_mpath
+                    )
+            with self.assertRaises(ValueError):
+                lge.publish_package(
+                    "PkgH", work, PROJECT / "tmp_pkg", t1_a3_manifest=a3_mpath
+                )
+
+            # Publish PkgH with narrow readings_hook call point.
+            hook_seen: list[str] = []
+            pkgh_out = root / "pkgh_bundle"
+            h_manifest = lge.publish_package(
+                "PkgH",
+                work,
+                pkgh_out,
+                seeds=lgs.CONFIRM_SEEDS,
+                cells=pkgh_cells,
+                t1_a3_manifest=a3_mpath,
+                machine_class=mc,
+                n_test=_N_TEST_TINY,
+                fold_cache=folds,
+                readings_hook=lambda ctx: (hook_seen.append(str(ctx["tier"])), {"hook_ran": True})[1],
+            )
+            self.assertEqual(hook_seen, ["PkgH"])
+            self.assertEqual(h_manifest["tier"], "PkgH")
+            self.assertEqual(h_manifest["publication_status"], "FIXTURE_COMPLETE")
+            self.assertTrue((pkgh_out / "verdicts.json").is_file())
+            self.assertEqual(h_manifest["readings_summary"], {"hook_ran": True})
+
+            # A3 verdict rule: H* passes all 5 generators -> exploratory_supported=True, legacy_candidate=False.
+            h_verdicts = h_manifest["verdicts"]
+            self.assertTrue(h_verdicts[hstar_cstr]["exploratory_supported"])
+            self.assertFalse(h_verdicts[hstar_cstr]["legacy_candidate"])
+            self.assertEqual(h_verdicts[hstar_cstr]["status"], "exploratory")
+            self.assertIn("noise_102_pass", h_verdicts[hstar_cstr]["per_generator"]["nonlin"])
+            # v1+AN passes 4 generators but fails nonlin -> NEVER exploratory_supported.
+            self.assertFalse(h_verdicts[v1_an_cstr]["exploratory_supported"])
+            self.assertFalse(h_verdicts[v1_an_cstr]["legacy_candidate"])
+            self.assertEqual(h_verdicts[v1_an_cstr]["gates"]["X-N"], lge.VERDICT_FAIL)
+
+            # PkgJ MUST cite PkgH's manifest.
+            with self.assertRaises(lge.PublishError):
+                lge.publish_package(
+                    "PkgJ",
+                    work,
+                    root / "pkgj_no_prior",
+                    seeds=lgs.CONFIRM_SEEDS,
+                    cells=pkgj_cells,
+                    t1_a3_manifest=a3_mpath,
+                    machine_class=mc,
+                    n_test=_N_TEST_TINY,
+                    fold_cache=folds,
+                )
+
+            # Publish PkgJ citing PkgH's sealed manifest -> succeeds and records PkgH SHA-256.
+            pkgj_out = root / "pkgj_bundle"
+            j_manifest = lge.publish_package(
+                "PkgJ",
+                work,
+                pkgj_out,
+                seeds=lgs.CONFIRM_SEEDS,
+                cells=pkgj_cells,
+                t1_a3_manifest=a3_mpath,
+                prior_manifests={"PkgH": pkgh_out / "manifest.json"},
+                machine_class=mc,
+                n_test=_N_TEST_TINY,
+                fold_cache=folds,
+            )
+            pkgh_sha = hashlib.sha256((pkgh_out / "manifest.json").read_bytes()).hexdigest()
+            self.assertEqual(
+                j_manifest["prior_bundle_manifests"]["PkgH"]["manifest_sha256"], pkgh_sha
+            )
+            self.assertTrue(len(j_manifest["dependencies"]["t1_keys_read"]) > 0)
+            self.assertTrue(len(j_manifest["dependencies"]["prior_tier_keys_read"]["PkgH"]) > 0)
+
+            # Mixed machine class is refused.
+            other_mc = replace(mc, cpu_model="Other-Box-CPU")
+            with self.assertRaises(lge.PublishError):
+                lge.publish_package(
+                    "PkgH",
+                    work,
+                    root / "pkgh_wrong_mc",
+                    seeds=lgs.CONFIRM_SEEDS,
+                    cells=pkgh_cells,
+                    t1_a3_manifest=a3_mpath,
+                    machine_class=other_mc,
+                    n_test=_N_TEST_TINY,
+                    fold_cache=folds,
+                )
 
 
 if __name__ == "__main__":

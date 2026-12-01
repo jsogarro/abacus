@@ -24,6 +24,7 @@ __all__ = (
     "AuditError",
     "AuditReport",
     "audit_bundle",
+    "audit_package_bundle",
     "main",
 )
 
@@ -1130,6 +1131,523 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.write(f"AUDIT FAILED: {exc}\n")
         return 1
     return 0
+
+
+# ---------------------------------------------------------------------------
+# A4 4c: Standalone numpy-only auditor for exploratory package bundles
+# ---------------------------------------------------------------------------
+
+_PACKAGE_TIERS = frozenset({"PkgH", "PkgH-B", "PkgJ"})
+_PACKAGE_FILES: tuple[str, ...] = ("rows.csv", "folds.csv", "arrays.npz", "verdicts.json")
+_PACKAGE_SCHEMA_VERSION = "lg-package-bundle-v1"
+_T1_A3_SCHEMA_VERSION = "lg-t1-a3-manifest-v1"
+_A3_FACTOR_ORDER: tuple[str, ...] = (
+    "E", "R", "S", "G", "N", "AB", "SC", "D", "H", "B", "EA", "EW", "AN", "NE", "I", "TC", "W", "RN",
+)
+
+
+def _pkg_array_key(row: Mapping[str, str], arr_name: str) -> str:
+    return (
+        f"{row['role']}__{row['generator']}__{row['regime']}__seed{row['seed']}"
+        f"__b{row['sample_size']}__d{row['draw']}__{row['key_digest']}__{arr_name}"
+    )
+
+
+def _check_pkg_manifest_markers(
+    bundle_dir: Path, manifest: Mapping[str, object], *, allow_incomplete: bool
+) -> None:
+    pub_status = str(manifest.get("publication_status", ""))
+    raw_seeds = cast(Sequence[int], manifest.get("published_seeds", ()))
+    pub_seeds = tuple(sorted(int(s) for s in raw_seeds))
+    if len(pub_seeds) != len(set(pub_seeds)):
+        raise AuditError("duplicate seed in package manifest published_seeds")
+    if pub_status in _COMPLETE_STATUS_RULES:
+        _, want_seeds, marker = _COMPLETE_STATUS_RULES[pub_status]
+        if pub_seeds != want_seeds:
+            raise AuditError(f"{pub_status} package must hold seeds {want_seeds}, got {pub_seeds}")
+        _require_exclusive_marker(bundle_dir, marker)
+        return
+    if pub_status.startswith(("INCOMPLETE ", "FIXTURE_INCOMPLETE ")):
+        prefix = "FIXTURE_INCOMPLETE" if pub_status.startswith("FIXTURE_") else "INCOMPLETE"
+        k = _parse_incomplete_count(pub_status, prefix)
+        if len(pub_seeds) != k or not set(pub_seeds).issubset(set(_CONFIRM_SEEDS)):
+            raise AuditError(f"{pub_status!r} published_seeds invalid: {pub_seeds}")
+        _require_exclusive_marker(bundle_dir, "INCOMPLETE")
+        if not allow_incomplete:
+            raise AuditError(f"refusing incomplete package ({pub_status}) without allow_incomplete=True")
+        return
+    raise AuditError(f"unrecognized package publication_status {pub_status!r}")
+
+
+def _check_pkg_files_and_priors(
+    bundle_dir: Path, manifest: Mapping[str, object], tier: str
+) -> None:
+    recorded = cast(Mapping[str, str], manifest.get("file_sha256", {}))
+    for fname in _PACKAGE_FILES:
+        fpath = bundle_dir / fname
+        if not fpath.is_file():
+            raise AuditError(f"missing package bundle file {fname}")
+        if hashlib.sha256(fpath.read_bytes()).hexdigest() != recorded.get(fname):
+            raise AuditError(f"file_sha256 mismatch for {fname}")
+    priors = cast(Mapping[str, Mapping[str, str]], manifest.get("prior_bundle_manifests", {}))
+    if tier == "PkgJ" and "PkgH" not in priors:
+        raise AuditError("PkgJ manifest must cite PkgH in prior_bundle_manifests")
+    mc_id = str(manifest["machine_class_id"])
+    for ptier, pinfo in priors.items():
+        if pinfo.get("machine_class_id") != mc_id:
+            raise AuditError(f"prior bundle {ptier} machine_class_id disagrees with {tier}")
+
+
+def _check_pkg_manifest_and_files(
+    bundle_dir: Path, *, allow_incomplete: bool
+) -> dict[str, object]:
+    mpath = bundle_dir / "manifest.json"
+    if not mpath.is_file():
+        raise AuditError(f"missing manifest.json in {bundle_dir}")
+    manifest = cast(dict[str, object], json.loads(mpath.read_text(encoding="utf-8")))
+    if manifest.get("schema_version") != _PACKAGE_SCHEMA_VERSION:
+        raise AuditError(f"unexpected package schema_version {manifest.get('schema_version')!r}")
+    tier = str(manifest.get("tier", ""))
+    if tier not in _PACKAGE_TIERS:
+        raise AuditError(f"unexpected package tier {tier!r}")
+    _check_pkg_manifest_markers(bundle_dir, manifest, allow_incomplete=allow_incomplete)
+    if _canonical_sha256(manifest["machine_class"]) != manifest.get("machine_class_id"):
+        raise AuditError("package manifest machine_class_id does not match machine_class")
+    if manifest.get("thresholds") != _EXPECTED_THRESHOLDS:
+        raise AuditError("package manifest thresholds do not match pinned constants")
+    if not str(manifest.get("t1_a3_manifest_sha256", "")).strip():
+        raise AuditError("package manifest missing t1_a3_manifest_sha256")
+    _check_pkg_files_and_priors(bundle_dir, manifest, tier)
+    return manifest
+
+
+def _verify_t1_reading_records(t1_a3: Mapping[str, object], work_root: Path) -> None:
+    for digest, exp_sha in cast(
+        Mapping[str, str], t1_a3.get("reading_record_sha256", {})
+    ).items():
+        r_path = work_root / "checkpoints" / digest[:2] / digest / "readings.json"
+        if not r_path.is_file():
+            raise AuditError(f"missing T1 reading record for {digest}")
+        if hashlib.sha256(r_path.read_bytes()).hexdigest() != exp_sha:
+            raise AuditError(f"T1 reading record digest mismatch for {digest}")
+
+
+def _verify_pkg_t1_a3_citation(
+    manifest: Mapping[str, object], t1_a3_manifest_path: Path, work_root: Path | None
+) -> None:
+    mc_id = str(manifest["machine_class_id"])
+    mp = Path(t1_a3_manifest_path)
+    if not mp.is_file():
+        raise AuditError(f"missing t1_a3_manifest.json: {mp}")
+    mbytes = mp.read_bytes()
+    if hashlib.sha256(mbytes).hexdigest() != manifest.get("t1_a3_manifest_sha256"):
+        raise AuditError("t1_a3_manifest.json digest disagrees with package manifest")
+    t1_a3 = cast(dict[str, object], json.loads(mbytes.decode("utf-8")))
+    if t1_a3.get("schema_version") != _T1_A3_SCHEMA_VERSION:
+        raise AuditError("unexpected t1_a3_manifest schema_version")
+    if t1_a3.get("machine_class_id") != mc_id:
+        raise AuditError("t1_a3_manifest machine_class_id disagrees with package manifest")
+    map_path = mp.parent / "t1_tuple_map.csv"
+    if not map_path.is_file():
+        raise AuditError(f"missing t1_tuple_map.csv alongside {mp}")
+    if hashlib.sha256(map_path.read_bytes()).hexdigest() != t1_a3.get("t1_tuple_map_sha256"):
+        raise AuditError("t1_tuple_map.csv digest mismatch")
+    if work_root is not None:
+        _verify_t1_reading_records(t1_a3, Path(work_root))
+
+
+def _verify_pkg_prior_bundles(
+    manifest: Mapping[str, object], prior_bundle_dirs: Mapping[str, Path]
+) -> None:
+    mc_id = str(manifest["machine_class_id"])
+    priors = cast(Mapping[str, Mapping[str, str]], manifest.get("prior_bundle_manifests", {}))
+    for ptier, pdir in prior_bundle_dirs.items():
+        if ptier not in priors:
+            raise AuditError(f"prior bundle {ptier} not cited in manifest prior_bundle_manifests")
+        pm_path = Path(pdir) / "manifest.json"
+        if not pm_path.is_file():
+            raise AuditError(f"missing {ptier} manifest.json at {pm_path}")
+        pm_bytes = pm_path.read_bytes()
+        if hashlib.sha256(pm_bytes).hexdigest() != priors[ptier].get("manifest_sha256"):
+            raise AuditError(f"prior bundle {ptier} manifest SHA-256 mismatch")
+        pm_data = cast(dict[str, object], json.loads(pm_bytes.decode("utf-8")))
+        if pm_data.get("tier") != ptier or pm_data.get("machine_class_id") != mc_id:
+            raise AuditError(f"prior bundle {ptier} tier or machine_class_id mismatch")
+
+
+def _verify_pkg_external_citations(
+    manifest: Mapping[str, object],
+    *,
+    t1_a3_manifest_path: Path | None,
+    prior_bundle_dirs: Mapping[str, Path] | None,
+    work_root: Path | None,
+) -> None:
+    if t1_a3_manifest_path is not None:
+        _verify_pkg_t1_a3_citation(manifest, t1_a3_manifest_path, work_root)
+    if prior_bundle_dirs:
+        _verify_pkg_prior_bundles(manifest, prior_bundle_dirs)
+
+
+def _validate_pkg_fold_provenance(fr: Mapping[str, str], fid: tuple[str, str, int, int]) -> None:
+    fb_count = int(fr["edge_is_fallback_count"])
+    core_src = fr["core_source"]
+    gen = fr["generator"]
+    if gen in {"screened", "nonlin"}:
+        expected_src = "fallback" if fb_count > 0 else "discovery"
+        if core_src != expected_src:
+            raise AuditError(f"{gen} fold {fid} core_source={core_src!r} disagrees with fallback={fb_count}")
+    elif gen == "twohop" and (core_src != "planted" or fb_count != 0):
+        raise AuditError(f"twohop fold {fid} has invalid core_source/fallback")
+    elif gen in {"known1hop", "falseedge"} and (core_src != "single" or fb_count != 0):
+        raise AuditError(f"{gen} fold {fid} has invalid core_source/fallback")
+
+
+def _load_and_verify_pkg_folds(
+    bundle_dir: Path, manifest: Mapping[str, object]
+) -> dict[tuple[str, str, int, int], dict[str, str]]:
+    with (bundle_dir / "folds.csv").open("r", encoding="utf-8", newline="") as fh:
+        frows = list(csv.DictReader(fh))
+    folds_by_id: dict[tuple[str, str, int, int], dict[str, str]] = {}
+    for fr in frows:
+        fid = (fr["generator"], fr["regime"], int(fr["seed"]), int(fr["n_train"]))
+        if fid in folds_by_id:
+            raise AuditError(f"duplicate fold entry in folds.csv: {fid}")
+        _validate_pkg_fold_provenance(fr, fid)
+        folds_by_id[fid] = fr
+    manifest_folds = cast(Sequence[Mapping[str, object]], manifest["folds"])
+    if len(manifest_folds) != len(folds_by_id):
+        raise AuditError("folds.csv row count disagrees with package manifest folds")
+    for mf in manifest_folds:
+        fid = (
+            str(mf["generator"]),
+            str(mf["regime"]),
+            int(cast(int, mf["seed"])),
+            int(cast(int, mf["n_train"])),
+        )
+        if fid not in folds_by_id:
+            raise AuditError(f"package manifest fold missing from folds.csv: {fid}")
+        fm = folds_by_id[fid]
+        if fm["fold_sha256"] != mf["fold_sha256"] or fm["y_test_sha256"] != mf["y_test_sha256"]:
+            raise AuditError(f"fold digests in folds.csv disagree with manifest for {fid}")
+    return folds_by_id
+
+
+def _expected_twin_canonical(levels: Mapping[str, str], sample_size: int) -> str | None:
+    if levels.get("G") == "zero":
+        return None
+    twin = dict(levels)
+    twin.update({
+        "G": "zero",
+        "N": "pr",
+        "AB": "a0",
+        "SC": "gat",
+        "H": "h1",
+        "B": "b0",
+        "EA": "e0",
+        "EW": "u0",
+        "TC": "t0",
+    })
+    if twin.get("R") == "gam":
+        twin["I"] = "z"
+    base = "X." + ".".join(str(twin[k]) for k in _A3_FACTOR_ORDER)
+    return base if sample_size == 109 else f"{base}@b{sample_size}"
+
+
+def _verify_pkg_twin_specs(cells_meta: Sequence[Mapping[str, object]]) -> None:
+    for cspec in cells_meta:
+        levels = cast(Mapping[str, str], cspec["levels"])
+        bsize = int(cast(int, cspec["sample_size"]))
+        expected = _expected_twin_canonical(levels, bsize)
+        if cspec.get("twin_canonical_str") != expected:
+            raise AuditError(
+                f"twin identity mismatch for {cspec['canonical_str']}: "
+                f"got {cspec.get('twin_canonical_str')!r}, expected {expected!r}"
+            )
+
+
+def _verify_pkg_ok_metrics(
+    row: Mapping[str, str],
+    arrays: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray],
+) -> None:
+    y_arr, ols_arr, ora_arr, raw_arr, cal_arr = arrays
+    for arr in arrays:
+        if arr.shape != y_arr.shape or not bool(np.isfinite(arr).all()):
+            raise AuditError(f"invalid or non-finite array on {row['cell']}")
+    mse_raw, mse_cal = _mse(raw_arr, y_arr), _mse(cal_arr, y_arr)
+    mse_ols, mse_ora = _mse(ols_arr, y_arr), _mse(ora_arr, y_arr)
+    ratio, ratio_cal = mse_raw / mse_ols, mse_cal / mse_ols
+    share = None if row["regime"] == "noise" else _recoverable_share(mse_ols, mse_raw, mse_ora)
+    share_cal = None if row["regime"] == "noise" else _recoverable_share(mse_ols, mse_cal, mse_ora)
+    for col, val in (
+        ("mse_raw", mse_raw),
+        ("mse_calibrated", mse_cal),
+        ("mse_ols_start", mse_ols),
+        ("mse_oracle", mse_ora),
+        ("ratio", ratio),
+        ("ratio_calibrated", ratio_cal),
+        ("share", share),
+        ("share_calibrated", share_cal),
+    ):
+        if row[col] != _fmt_float(val):
+            raise AuditError(f"recomputed {col} mismatch on {row['cell']}: {row[col]!r} != {_fmt_float(val)!r}")
+
+
+def _verify_pkg_one_row(
+    row: Mapping[str, str],
+    npz: Mapping[str, np.ndarray],
+    arr_names: set[str],
+    fold_meta: Mapping[str, str],
+) -> tuple[np.ndarray, np.ndarray]:
+    status = row["status"]
+    if status not in _VALID_STATUSES:
+        raise AuditError(f"invalid status {status!r} in package rows.csv")
+    if row["fold_sha256"] != fold_meta["fold_sha256"] or row["y_test_sha256"] != fold_meta["y_test_sha256"]:
+        raise AuditError(f"fold/y_test digest mismatch on {row['cell']}")
+    want = _OK_ARRAYS if status == "ok" else _FAILED_ARRAYS
+    for name in want:
+        if _pkg_array_key(row, name) not in arr_names:
+            raise AuditError(f"missing array {name} for {row['cell']}")
+    y_arr = np.ascontiguousarray(npz[_pkg_array_key(row, "y_test")], dtype=np.float64)
+    ols_arr = npz[_pkg_array_key(row, "pred_ols_start")]
+    ora_arr = npz[_pkg_array_key(row, "pred_oracle")]
+    if hashlib.sha256(y_arr.tobytes()).hexdigest() != fold_meta["y_test_sha256"]:
+        raise AuditError(f"saved y_test digest disagrees with pre-fit digest for {row['cell']}")
+    if status != "ok":
+        if any(_pkg_array_key(row, f) in arr_names for f in ("pred_raw", "pred_calibrated")):
+            raise AuditError(f"failed row must not carry pred_raw/pred_calibrated: {row['cell']}")
+        empty_cols = ("mse_raw", "mse_calibrated", "mse_ols_start", "mse_oracle", "ratio", "ratio_calibrated", "share", "share_calibrated")
+        if any(row[col] != "" for col in empty_cols):
+            raise AuditError(f"failed row must leave metric columns empty: {row['cell']}")
+        return ols_arr, ora_arr
+
+    _verify_pkg_ok_metrics(
+        row, (y_arr, ols_arr, ora_arr, npz[_pkg_array_key(row, "pred_raw")], npz[_pkg_array_key(row, "pred_calibrated")])
+    )
+    return ols_arr, ora_arr
+
+
+def _check_pkg_required_roles(
+    manifest: Mapping[str, object],
+    present_roles: set[tuple[str, str, str, str, int, int]],
+) -> None:
+    pub_seeds = tuple(int(s) for s in cast(Sequence[int], manifest["published_seeds"]))
+    for cspec in cast(Sequence[Mapping[str, object]], manifest["cells"]):
+        bsize = int(cast(int, cspec["sample_size"]))
+        prim_map = cast(Mapping[str, str], cspec["primary_control_by_gen"])
+        mv_cstr = str(cspec["matched_v1_canonical_str"])
+        head_c = str(cspec["head_only_cell"])
+        twin_c = cast(str | None, cspec["twin_canonical_str"])
+        for gen in cast(Sequence[str], cspec["applicable_generators"]):
+            checks = [
+                ("primary_control", prim_map[gen]),
+                ("matched_v1", mv_cstr),
+                ("head_only", head_c),
+            ]
+            if twin_c is not None:
+                checks.append(("twin", twin_c))
+            for reg in _REGIMES:
+                for s in pub_seeds:
+                    for role, cname in checks:
+                        if (role, cname, str(gen), reg, s, bsize) not in present_roles:
+                            raise AuditError(f"missing required {role} row {cname} on {(gen, reg, s, bsize)}")
+
+
+def _verify_pkg_rows_and_arrays(
+    bundle_dir: Path,
+    manifest: Mapping[str, object],
+    folds_by_id: Mapping[tuple[str, str, int, int], dict[str, str]],
+) -> list[dict[str, str]]:
+    with (bundle_dir / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    fold_refs: dict[tuple[str, str, int, int], tuple[np.ndarray, np.ndarray]] = {}
+    seen_keys: set[tuple[str, str, str, str, int, int, int, str]] = set()
+    present_roles: set[tuple[str, str, str, str, int, int]] = set()
+    with np.load(bundle_dir / "arrays.npz", allow_pickle=False) as npz:
+        arr_names = set(npz.files)
+        for row in rows:
+            rk = (
+                row["role"], row["cell"], row["generator"], row["regime"],
+                int(row["seed"]), int(row["sample_size"]), int(row["draw"]), row["cut"],
+            )
+            if rk in seen_keys:
+                raise AuditError(f"duplicate row key in package rows.csv: {rk}")
+            seen_keys.add(rk)
+            fid = (row["generator"], row["regime"], int(row["seed"]), int(row["sample_size"]))
+            if fid not in folds_by_id:
+                raise AuditError(f"package row references unknown fold {fid}")
+            ols_arr, ora_arr = _verify_pkg_one_row(row, npz, arr_names, folds_by_id[fid])
+            if fid in fold_refs:
+                ref_ols, ref_ora = fold_refs[fid]
+                if not np.array_equal(ols_arr, ref_ols) or not np.array_equal(ora_arr, ref_ora):
+                    raise AuditError(f"pred_ols_start/pred_oracle differs across cells on fold {fid}")
+            else:
+                fold_refs[fid] = (ols_arr.copy(), ora_arr.copy())
+            present_roles.add((row["role"], row["cell"], row["generator"], row["regime"], int(row["seed"]), int(row["sample_size"])))
+    _check_pkg_required_roles(manifest, present_roles)
+    return rows
+
+
+def _agg_pkg_draws(rows: Sequence[Mapping[str, str]]) -> tuple[str, float | None, float | None]:
+    if not rows:
+        return "missing", None, None
+    if any(r["status"] != "ok" for r in rows):
+        return _V_FAILED_FIT, None, None
+    ratios = [float(r["ratio"]) for r in rows]
+    shares = [float(r["share"]) for r in rows if r["share"] != ""]
+    return "ok", _exact_mean(ratios), (_exact_mean(shares) if len(shares) == len(rows) else None)
+
+
+def _audit_pkg_share_gate(
+    cell_s: Sequence[tuple[str, float | None, float | None]],
+    ctrl_s: Sequence[tuple[str, float | None, float | None]],
+    *,
+    is_lift: bool,
+) -> str:
+    if any(st == "missing" for st, _, _ in (*cell_s, *ctrl_s)):
+        return "incomplete"
+    if any(st != "ok" for st, _, _ in (*cell_s, *ctrl_s)):
+        return _V_FAILED_FIT
+    deltas = [
+        float(cs) - float(ks)
+        for (_, _, cs), (_, _, ks) in zip(cell_s, ctrl_s, strict=True)
+        if cs is not None and ks is not None
+    ]
+    if len(deltas) < SEEDS_POSITIVE_MIN:
+        return _V_NOT_EVAL
+    mean_d = _exact_mean(deltas)
+    if is_lift:
+        return _V_PASS if (mean_d >= LIFT_MIN and sum(1 for d in deltas if d > 0.0) >= SEEDS_POSITIVE_MIN) else _V_FAIL
+    return _V_PASS if mean_d >= NO_HARM else _V_FAIL
+
+
+def _audit_pkg_noise_gate(
+    cell_s: Sequence[tuple[str, float | None, float | None]],
+    ctrl_s: Sequence[tuple[str, float | None, float | None]],
+) -> tuple[str, bool]:
+    if any(st == "missing" for st, _, _ in (*cell_s, *ctrl_s)):
+        return "incomplete", False
+    if any(st != "ok" for st, _, _ in (*cell_s, *ctrl_s)):
+        return _V_FAILED_FIT, False
+    c_rat = [float(cast(float, r)) for _, r, _ in cell_s]
+    k_rat = [float(cast(float, r)) for _, r, _ in ctrl_s]
+    mean_rat = _exact_mean(c_rat)
+    mean_diff = _exact_mean([c - k for c, k in zip(c_rat, k_rat, strict=True)])
+    return (
+        _V_PASS if (mean_rat <= X_NOISE_MAX and mean_diff <= NOISE_PAIRED_TOL) else _V_FAIL,
+        mean_rat <= NOISE_MAX,
+    )
+
+
+def _recompute_pkg_verdicts(
+    manifest: Mapping[str, object], rows: Sequence[Mapping[str, str]]
+) -> dict[str, dict[str, object]]:
+    by_key: dict[tuple[str, str, str, str, int, int], list[Mapping[str, str]]] = {}
+    for r in rows:
+        k = (r["role"], r["cell"], r["generator"], r["regime"], int(r["seed"]), int(r["sample_size"]))
+        by_key.setdefault(k, []).append(r)
+    pub_status = str(manifest["publication_status"])
+    pub_seeds = tuple(sorted(int(s) for s in cast(Sequence[int], manifest["published_seeds"])))
+    is_dev = pub_status in {"DEV_COMPLETE", "FIXTURE_DEV_COMPLETE"}
+    is_inc = pub_status.startswith(("INCOMPLETE ", "FIXTURE_INCOMPLETE "))
+    verdicts: dict[str, dict[str, object]] = {}
+
+    for cspec in cast(Sequence[Mapping[str, object]], manifest["cells"]):
+        cstr = str(cspec["canonical_str"])
+        bsize = int(cast(int, cspec["sample_size"]))
+        app_gens = tuple(str(g) for g in cast(Sequence[str], cspec["applicable_generators"]))
+        prim_by_gen = cast(Mapping[str, str], cspec["primary_control_by_gen"])
+        if is_dev or is_inc:
+            uv = _V_UNEVAL_DEV if is_dev else _V_UNEVAL_INC
+            verdicts[cstr] = {
+                "cell": cstr,
+                "status": "exploratory",
+                "legacy_candidate": False,
+                "criterion_changed_post_result": True,
+                "confirmatory": False,
+                "verdict_status": "unevaluated_dev" if is_dev else "incomplete",
+                "gates": {"X-M": uv, "X-S": uv, "X-N": uv},
+                "per_generator": {g: {"X-M": uv, "X-S": uv, "X-N": uv, "noise_102_pass": False} for g in app_gens},
+                "exploratory_supported": False,
+            }
+            continue
+
+        per_gen: dict[str, dict[str, object]] = {}
+        xm_l: list[str] = []
+        xs_l: list[str] = []
+        xn_l: list[str] = []
+        for g in app_gens:
+            kc = prim_by_gen[g]
+            xm = _audit_pkg_share_gate(
+                [_agg_pkg_draws(by_key.get(("cell", cstr, g, "moderate", s, bsize), ())) for s in pub_seeds],
+                [_agg_pkg_draws(by_key.get(("primary_control", kc, g, "moderate", s, bsize), ())) for s in pub_seeds],
+                is_lift=True,
+            )
+            xs = _audit_pkg_share_gate(
+                [_agg_pkg_draws(by_key.get(("cell", cstr, g, "strong", s, bsize), ())) for s in pub_seeds],
+                [_agg_pkg_draws(by_key.get(("primary_control", kc, g, "strong", s, bsize), ())) for s in pub_seeds],
+                is_lift=False,
+            )
+            xn, n102 = _audit_pkg_noise_gate(
+                [_agg_pkg_draws(by_key.get(("cell", cstr, g, "noise", s, bsize), ())) for s in pub_seeds],
+                [_agg_pkg_draws(by_key.get(("primary_control", kc, g, "noise", s, bsize), ())) for s in pub_seeds],
+            )
+            per_gen[g] = {"X-M": xm, "X-S": xs, "X-N": xn, "noise_102_pass": n102}
+            xm_l.append(xm)
+            xs_l.append(xs)
+            xn_l.append(xn)
+
+        gates = {
+            "X-M": "incomplete" if "incomplete" in xm_l else _combine_verdicts(xm_l),
+            "X-S": "incomplete" if "incomplete" in xs_l else _combine_verdicts(xs_l),
+            "X-N": "incomplete" if "incomplete" in xn_l else _combine_verdicts(xn_l),
+        }
+        v_status = "incomplete" if any(v in {"incomplete", _V_NOT_EVAL} for v in gates.values()) else "complete"
+        supported = v_status == "complete" and all(gates[k] == _V_PASS for k in ("X-M", "X-S", "X-N"))
+        verdicts[cstr] = {
+            "cell": cstr,
+            "status": "exploratory",
+            "legacy_candidate": False,
+            "criterion_changed_post_result": True,
+            "confirmatory": False,
+            "verdict_status": v_status,
+            "gates": gates,
+            "per_generator": per_gen,
+            "exploratory_supported": supported,
+        }
+    return verdicts
+
+
+def audit_package_bundle(
+    bundle_dir: Path,
+    *,
+    t1_a3_manifest_path: Path | None = None,
+    prior_bundle_dirs: Mapping[str, Path] | None = None,
+    work_root: Path | None = None,
+    allow_incomplete: bool = False,
+) -> AuditReport:
+    """Independently verify a published A4 exploratory package bundle (stdlib + numpy only)."""
+    root = Path(bundle_dir)
+    manifest = _check_pkg_manifest_and_files(root, allow_incomplete=allow_incomplete)
+    _verify_pkg_external_citations(
+        manifest,
+        t1_a3_manifest_path=t1_a3_manifest_path,
+        prior_bundle_dirs=prior_bundle_dirs,
+        work_root=work_root,
+    )
+    folds_by_id = _load_and_verify_pkg_folds(root, manifest)
+    _verify_pkg_twin_specs(cast(Sequence[Mapping[str, object]], manifest["cells"]))
+    rows = _verify_pkg_rows_and_arrays(root, manifest, folds_by_id)
+    verdicts = _recompute_pkg_verdicts(manifest, rows)
+    saved_verdicts = cast(dict[str, dict[str, object]], json.loads((root / "verdicts.json").read_text(encoding="utf-8")))
+    if verdicts != saved_verdicts or verdicts != manifest.get("verdicts"):
+        raise AuditError("recomputed exploratory package verdicts disagree with verdicts.json/manifest.json")
+    return AuditReport(
+        bundle_dir=root,
+        publication_status=str(manifest["publication_status"]),
+        n_rows=len(rows),
+        n_folds=len(folds_by_id),
+        verdicts=verdicts,
+    )
 
 
 if __name__ == "__main__":
