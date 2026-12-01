@@ -7,11 +7,15 @@ training, no reads under ``data/`` or ``verification/6a-*``).
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+import hashlib
+import json
 import math
 from pathlib import Path
+import shutil
 import sys
 from types import MappingProxyType
+from typing import cast
 
 import numpy as np
 from scipy import stats as scipy_stats
@@ -1643,3 +1647,680 @@ def evaluate_package_j_comparisons(
             )
         )
     return tuple(results)
+
+
+# ---------------------------------------------------------------------------
+# Group 4: Exploratory verdicts, pre-registered lead rule, Holm .05, sealed list
+# ---------------------------------------------------------------------------
+
+CONFIRM_SEEDS: tuple[int, ...] = tuple(range(11, 21))
+REPLICATION_SEEDS: tuple[int, ...] = tuple(range(21, 31))
+
+NOISE_MAX = 1.02
+X_NOISE_MAX = 1.035
+NOISE_PAIRED_TOL = 0.01
+LIFT_MIN = 0.05
+NO_HARM = -0.02
+SEEDS_POSITIVE_MIN = 8
+HOLM_ALPHA = 0.05
+
+VERDICT_PASS = "pass"
+VERDICT_FAIL = "fail"
+VERDICT_NOT_EVALUABLE = "not_evaluable"
+VERDICT_FAILED_FIT = "failed_fit"
+VERDICT_NOT_RUN = "not_run"
+
+LEAD_LIST_SCHEMA_VERSION = 1
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_HEX64_CHARS = frozenset("0123456789abcdef")
+
+
+class LeadListError(RuntimeError):
+    """Raised when a sealed lead-list artifact is missing, tampered, or mismatched."""
+
+
+@dataclass(frozen=True)
+class ExploratoryCellVerdict:
+    """A3/A4 exploratory cell verdict with 1.02 legacy gates reported beside 1.035."""
+
+    cell: str
+    status: str
+    seeds: tuple[int, ...]
+    exploratory_gates: Mapping[str, str]
+    legacy_gates: Mapping[str, str]
+    per_generator_gates: Mapping[str, Mapping[str, str]]
+    exploratory_supported: bool
+    legacy_candidate: bool = False
+    criterion_changed_post_result: bool = True
+    confirmatory: bool = False
+
+
+def _combine_gate_verdicts(verdicts: Sequence[str]) -> str:
+    if not verdicts:
+        return VERDICT_NOT_EVALUABLE
+    if VERDICT_FAILED_FIT in verdicts:
+        return VERDICT_FAILED_FIT
+    if VERDICT_FAIL in verdicts:
+        return VERDICT_FAIL
+    if VERDICT_NOT_EVALUABLE in verdicts:
+        return VERDICT_NOT_EVALUABLE
+    return VERDICT_PASS
+
+
+def _extract_exact_seed_series(
+    indexed: Mapping[tuple[str, str, str], dict[int, SeedOutcome]],
+    cell: str,
+    generator: str,
+    regime: str,
+    expected_seeds: tuple[int, ...],
+) -> tuple[SeedOutcome, ...]:
+    by_seed = indexed.get((cell, generator, regime))
+    if by_seed is None:
+        raise ValueError(f"missing outcomes for ({cell!r}, {generator!r}, {regime!r})")
+    observed = set(by_seed)
+    expected_set = set(expected_seeds)
+    if observed != expected_set:
+        raise ValueError(
+            f"seed set mismatch for ({cell!r}, {generator!r}, {regime!r}): "
+            f"observed={sorted(observed)} != expected={sorted(expected_set)}"
+        )
+    return tuple(by_seed[s] for s in expected_seeds)
+
+
+def _check_paired_hashes(
+    cell_rows: Sequence[SeedOutcome],
+    ctrl_rows: Sequence[SeedOutcome],
+) -> None:
+    for c_row, k_row in zip(cell_rows, ctrl_rows, strict=True):
+        if c_row.fold_sha256 != k_row.fold_sha256:
+            raise ValueError(
+                f"fold_sha256 mismatch at seed {c_row.seed}: "
+                f"{c_row.fold_sha256!r} vs {k_row.fold_sha256!r}"
+            )
+
+
+def _eval_noise_gates(
+    cell_rows: Sequence[SeedOutcome],
+    ctrl_rows: Sequence[SeedOutcome],
+) -> tuple[str, str, str]:
+    _check_paired_hashes(cell_rows, ctrl_rows)
+    if any(r.status != STATUS_OK or r.ratio is None for r in cell_rows):
+        return VERDICT_FAILED_FIT, VERDICT_FAILED_FIT, VERDICT_FAILED_FIT
+    c_ratios = [float(r.ratio) for r in cell_rows if r.ratio is not None]
+    mean_ratio = _exact_mean(c_ratios)
+    n1 = VERDICT_PASS if mean_ratio <= NOISE_MAX else VERDICT_FAIL
+    if any(r.status != STATUS_OK or r.ratio is None for r in ctrl_rows):
+        return n1, VERDICT_FAILED_FIT, VERDICT_FAILED_FIT
+    k_ratios = [float(r.ratio) for r in ctrl_rows if r.ratio is not None]
+    mean_diff = _exact_mean([c - k for c, k in zip(c_ratios, k_ratios, strict=True)])
+    n2 = VERDICT_PASS if mean_diff <= NOISE_PAIRED_TOL else VERDICT_FAIL
+    xn = VERDICT_PASS if (mean_ratio <= X_NOISE_MAX and n2 == VERDICT_PASS) else VERDICT_FAIL
+    return n1, n2, xn
+
+
+def _eval_share_gate(
+    cell_rows: Sequence[SeedOutcome],
+    ctrl_rows: Sequence[SeedOutcome],
+    *,
+    is_lift: bool,
+) -> str:
+    _check_paired_hashes(cell_rows, ctrl_rows)
+    if any(r.status != STATUS_OK for r in cell_rows) or any(
+        r.status != STATUS_OK for r in ctrl_rows
+    ):
+        return VERDICT_FAILED_FIT
+    deltas = [
+        float(c.share) - float(k.share)
+        for c, k in zip(cell_rows, ctrl_rows, strict=True)
+        if c.share is not None and k.share is not None
+    ]
+    if len(deltas) < SEEDS_POSITIVE_MIN:
+        return VERDICT_NOT_EVALUABLE
+    mean_delta = _exact_mean(deltas)
+    if is_lift:
+        n_pos = sum(1 for d in deltas if d > 0.0)
+        return (
+            VERDICT_PASS
+            if (mean_delta >= LIFT_MIN and n_pos >= SEEDS_POSITIVE_MIN)
+            else VERDICT_FAIL
+        )
+    return VERDICT_PASS if mean_delta >= NO_HARM else VERDICT_FAIL
+
+
+def evaluate_exploratory_verdicts(
+    outcomes: Sequence[SeedOutcome],
+    *,
+    cell_generators: Mapping[str, Sequence[str]],
+    control_for_generator: Mapping[str, str] | None = None,
+    expected_seeds: Sequence[int] = CONFIRM_SEEDS,
+) -> dict[str, ExploratoryCellVerdict]:
+    """Evaluate A3/A4 exploratory verdicts (X-M, X-S, X-N) with 1.02 legacy N1 beside 1.035."""
+    seeds_tuple = tuple(int(s) for s in expected_seeds)
+    if not seeds_tuple or len(set(seeds_tuple)) != len(seeds_tuple):
+        raise ValueError(f"expected_seeds must be non-empty unique ints, got {expected_seeds!r}")
+    indexed = _index_outcomes(outcomes)
+
+    verdicts: dict[str, ExploratoryCellVerdict] = {}
+    for cell, gens in cell_generators.items():
+        if not gens:
+            raise ValueError(f"cell {cell!r} must have at least one applicable generator")
+        per_gen: dict[str, Mapping[str, str]] = {}
+        for gen in gens:
+            ctrl = (
+                control_for_generator[gen]
+                if control_for_generator is not None and gen in control_for_generator
+                else lgr.primary_control_for(gen)
+            )
+            n_cell = _extract_exact_seed_series(indexed, cell, gen, "noise", seeds_tuple)
+            n_ctrl = _extract_exact_seed_series(indexed, ctrl, gen, "noise", seeds_tuple)
+            m_cell = _extract_exact_seed_series(indexed, cell, gen, "moderate", seeds_tuple)
+            m_ctrl = _extract_exact_seed_series(indexed, ctrl, gen, "moderate", seeds_tuple)
+            s_cell = _extract_exact_seed_series(indexed, cell, gen, "strong", seeds_tuple)
+            s_ctrl = _extract_exact_seed_series(indexed, ctrl, gen, "strong", seeds_tuple)
+
+            n1, n2, xn = _eval_noise_gates(n_cell, n_ctrl)
+            xm = _eval_share_gate(m_cell, m_ctrl, is_lift=True)
+            xs = _eval_share_gate(s_cell, s_ctrl, is_lift=False)
+            l_strong = _eval_share_gate(s_cell, s_ctrl, is_lift=True)
+            h_mod = _eval_share_gate(m_cell, m_ctrl, is_lift=False)
+            per_gen[gen] = MappingProxyType({
+                "N1": n1,
+                "N2": n2,
+                "X-N": xn,
+                "X-M": xm,
+                "X-S": xs,
+                "L-strong": l_strong,
+                "H-moderate": h_mod,
+            })
+
+        exp_gates = MappingProxyType({
+            gate: _combine_gate_verdicts([per_gen[g][gate] for g in gens])
+            for gate in ("X-M", "X-S", "X-N")
+        })
+        leg_gates = MappingProxyType({
+            "N1": _combine_gate_verdicts([per_gen[g]["N1"] for g in gens]),
+            "N2": _combine_gate_verdicts([per_gen[g]["N2"] for g in gens]),
+            "L-strong": _combine_gate_verdicts([per_gen[g]["L-strong"] for g in gens]),
+            "H-moderate": _combine_gate_verdicts([per_gen[g]["H-moderate"] for g in gens]),
+            "Path": VERDICT_NOT_RUN,
+            "Bypass": VERDICT_NOT_RUN,
+        })
+        supported = all(exp_gates[g] == VERDICT_PASS for g in ("X-M", "X-S", "X-N"))
+        verdicts[cell] = ExploratoryCellVerdict(
+            cell=cell,
+            status="exploratory",
+            seeds=seeds_tuple,
+            exploratory_gates=exp_gates,
+            legacy_gates=leg_gates,
+            per_generator_gates=MappingProxyType(per_gen),
+            exploratory_supported=supported,
+            legacy_candidate=False,
+            criterion_changed_post_result=True,
+            confirmatory=False,
+        )
+    return verdicts
+
+
+@dataclass(frozen=True)
+class LeadSpec:
+    """Frozen pre-registered lead specification committed before reading replication seeds 21-30."""
+
+    lead_id: str
+    kind: str
+    cell: str
+    comparator: str
+    generator: str
+    regime: str
+    response: str
+    expected_sign: int
+    discovery_estimate: float
+    discovery_ci_low: float | None
+    discovery_ci_high: float | None
+
+    def __post_init__(self) -> None:
+        if self.expected_sign not in (-1, 1):
+            raise ValueError(f"expected_sign must be -1 or 1, got {self.expected_sign!r}")
+        if not self.lead_id.strip():
+            raise ValueError("lead_id must be non-empty")
+
+
+def _interval_wholly_helpful(summary: PairedSummary, helpful_sign: int) -> bool:
+    if summary.status not in (STATUS_OK, STATUS_ZERO_SE):
+        return False
+    if summary.ci_low is None or summary.ci_high is None:
+        return False
+    return (summary.ci_low > 0.0) if helpful_sign == 1 else (summary.ci_high < 0.0)
+
+
+def _xn_passes(
+    verdicts: Mapping[str, ExploratoryCellVerdict],
+    cell: str,
+    generator: str,
+) -> bool:
+    verdict = verdicts.get(cell)
+    if verdict is None:
+        return False
+    gen_gates = verdict.per_generator_gates.get(generator)
+    return gen_gates is not None and gen_gates.get("X-N") == VERDICT_PASS
+
+
+def select_discovery_leads(
+    verdicts: Mapping[str, ExploratoryCellVerdict],
+    *,
+    loo_aoi_rows: Sequence[LooAoiRow] = (),
+    j_comparisons: Sequence[ComparisonResult] = (),
+    primary_control_by_cell_gen: Mapping[tuple[str, str], tuple[PairedSummary, int]] | None = None,
+) -> tuple[LeadSpec, ...]:
+    """Select leads on discovery seeds 11-20 per A4 section 4 item 7."""
+    leads: list[LeadSpec] = []
+    for cell, verdict in sorted(verdicts.items()):
+        if verdict.exploratory_supported:
+            leads.append(
+                LeadSpec(
+                    lead_id=f"cell:{cell}",
+                    kind="cell",
+                    cell=cell,
+                    comparator="primary_control",
+                    generator=",".join(sorted(verdict.per_generator_gates)),
+                    regime="all",
+                    response="exploratory_gates",
+                    expected_sign=1,
+                    discovery_estimate=1.0,
+                    discovery_ci_low=None,
+                    discovery_ci_high=None,
+                )
+            )
+
+    for row in loo_aoi_rows:
+        if row.regime != "moderate":
+            continue
+        if _interval_wholly_helpful(row.loo, row.helpful_sign) and _xn_passes(
+            verdicts, row.hstar_cell, row.generator
+        ):
+            leads.append(
+                LeadSpec(
+                    lead_id=f"loo:{row.choice}:{row.generator}:{row.regime}",
+                    kind="loo",
+                    cell=row.hstar_cell,
+                    comparator=row.loo_cell,
+                    generator=row.generator,
+                    regime=row.regime,
+                    response="mse",
+                    expected_sign=row.helpful_sign,
+                    discovery_estimate=float(row.loo.mean or 0.0),
+                    discovery_ci_low=row.loo.ci_low,
+                    discovery_ci_high=row.loo.ci_high,
+                )
+            )
+        if _interval_wholly_helpful(row.aoi, row.helpful_sign) and _xn_passes(
+            verdicts, row.aoi_cell, row.generator
+        ):
+            leads.append(
+                LeadSpec(
+                    lead_id=f"aoi:{row.choice}:{row.generator}:{row.regime}",
+                    kind="aoi",
+                    cell=row.aoi_cell,
+                    comparator=row.aoi_base_cell,
+                    generator=row.generator,
+                    regime=row.regime,
+                    response="mse",
+                    expected_sign=row.helpful_sign,
+                    discovery_estimate=float(row.aoi.mean or 0.0),
+                    discovery_ci_low=row.aoi.ci_low,
+                    discovery_ci_high=row.aoi.ci_high,
+                )
+            )
+
+    for comp in j_comparisons:
+        if comp.regime != "moderate":
+            continue
+        if not _interval_wholly_helpful(comp.summary, comp.helpful_sign):
+            continue
+        if not _xn_passes(verdicts, comp.cell_a_canonical, comp.generator):
+            continue
+        if comp.group != "primary_control":
+            if primary_control_by_cell_gen is None:
+                continue
+            pc_entry = primary_control_by_cell_gen.get((comp.cell_a_canonical, comp.generator))
+            if pc_entry is None or not _interval_wholly_helpful(pc_entry[0], pc_entry[1]):
+                continue
+        leads.append(
+            LeadSpec(
+                lead_id=f"j_contrast:{comp.comparison_id}:{comp.generator}:{comp.regime}",
+                kind="j_contrast",
+                cell=comp.cell_a_canonical,
+                comparator=comp.cell_b_canonical,
+                generator=comp.generator,
+                regime=comp.regime,
+                response=comp.metric,
+                expected_sign=comp.helpful_sign,
+                discovery_estimate=float(comp.summary.mean or 0.0),
+                discovery_ci_low=comp.summary.ci_low,
+                discovery_ci_high=comp.summary.ci_high,
+            )
+        )
+
+    return tuple(sorted(leads, key=lambda ld: ld.lead_id))
+
+
+@dataclass(frozen=True)
+class ReplicationInput:
+    """Replication-seed paired differences for one frozen lead."""
+
+    lead_id: str
+    seeds: tuple[int, ...]
+    deltas: Sequence[float]
+    expected_sign: int
+
+    def __post_init__(self) -> None:
+        if self.expected_sign not in (-1, 1):
+            raise ValueError(f"expected_sign must be -1 or 1, got {self.expected_sign!r}")
+
+
+@dataclass(frozen=True)
+class HolmLeadResult:
+    """One lead's one-sided replication t-test and Holm-adjusted decision."""
+
+    lead_id: str
+    k: int
+    mean_oriented: float | None
+    t_stat: float | None
+    p_value: float
+    p_adjusted: float
+    status: str
+
+
+def _one_sided_t_test(deltas: Sequence[float], expected_sign: int) -> tuple[int, float | None, float | None, float]:
+    vals = [float(expected_sign) * float(v) for v in deltas]
+    if any(not math.isfinite(v) for v in vals):
+        raise ValueError("replication deltas must be finite")
+    k = len(vals)
+    if k < 2:
+        return k, (_exact_mean(vals) if k == 1 else None), None, 1.0
+    mean_v = _exact_mean(vals)
+    sd_v = float(np.std(np.asarray(vals, dtype=np.float64), ddof=1))
+    if sd_v == 0.0:
+        if mean_v > 0.0:
+            return k, mean_v, math.inf, 0.0
+        return k, mean_v, (-math.inf if mean_v < 0.0 else 0.0), 1.0
+    t_stat = mean_v / (sd_v / math.sqrt(k))
+    p_val = float(scipy_stats.t.sf(t_stat, df=k - 1))
+    return k, mean_v, t_stat, p_val
+
+
+def holm_one_sided_test(
+    inputs: Sequence[ReplicationInput],
+    *,
+    alpha: float = HOLM_ALPHA,
+) -> tuple[HolmLeadResult, ...]:
+    """Holm step-down one-sided test at alpha across the frozen lead list (original sign)."""
+    if not (0.0 < alpha < 1.0):
+        raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
+    if not inputs:
+        return ()
+
+    raw_stats = [
+        (inp.lead_id, *_one_sided_t_test(inp.deltas, inp.expected_sign))
+        for inp in inputs
+    ]
+    m = len(raw_stats)
+    order = sorted(range(m), key=lambda i: (raw_stats[i][4], raw_stats[i][0]))
+    p_adj_by_idx: dict[int, float] = {}
+    running_max = 0.0
+    for rank, idx in enumerate(order):
+        scaled = (m - rank) * raw_stats[idx][4]
+        running_max = min(1.0, max(running_max, scaled))
+        p_adj_by_idx[idx] = running_max
+
+    out: list[HolmLeadResult] = []
+    for idx, (lead_id, k, mean_v, t_stat, p_val) in enumerate(raw_stats):
+        p_adj = p_adj_by_idx[idx]
+        replicated = k >= 2 and p_adj <= alpha
+        out.append(
+            HolmLeadResult(
+                lead_id=lead_id,
+                k=k,
+                mean_oriented=mean_v,
+                t_stat=t_stat,
+                p_value=p_val,
+                p_adjusted=p_adj,
+                status="replicated" if replicated else "not_replicated",
+            )
+        )
+    return tuple(out)
+
+
+def _check_outside_repo(path: Path) -> None:
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(_REPO_ROOT)
+    except ValueError:
+        return
+    raise LeadListError(f"refusing to write lead-list artifact inside git worktree: {resolved}")
+
+
+def _is_hex64(value: str) -> bool:
+    return len(value) == 64 and all(ch in _HEX64_CHARS for ch in value)
+
+
+def _canonical_json_bytes(obj: object) -> bytes:
+    return (json.dumps(obj, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+@dataclass(frozen=True)
+class SealedLeadList:
+    """Content-addressed sealed lead-list artifact committed before reading seeds 21-30."""
+
+    artifact_dir: Path
+    content_path: Path
+    manifest_path: Path
+    lead_list_sha256: str
+    source_bundle_sha256: str
+    discovery_seeds: tuple[int, ...]
+    replication_seeds: tuple[int, ...]
+    leads: tuple[LeadSpec, ...]
+
+
+def seal_lead_list(
+    artifact_dir: Path,
+    leads: Sequence[LeadSpec],
+    *,
+    source_bundle_sha256: str,
+    discovery_seeds: Sequence[int] = CONFIRM_SEEDS,
+    replication_seeds: Sequence[int] = REPLICATION_SEEDS,
+) -> SealedLeadList:
+    """Write a content-addressed sealed lead-list artifact and manifest atomically."""
+    if not _is_hex64(source_bundle_sha256):
+        raise LeadListError(f"source_bundle_sha256 must be 64-char hex, got {source_bundle_sha256!r}")
+    out_dir = Path(artifact_dir)
+    _check_outside_repo(out_dir)
+
+    disc_tuple = tuple(int(s) for s in discovery_seeds)
+    rep_tuple = tuple(int(s) for s in replication_seeds)
+    if set(disc_tuple) & set(rep_tuple):
+        raise LeadListError("discovery_seeds and replication_seeds must be disjoint")
+
+    sorted_leads = tuple(sorted(leads, key=lambda ld: ld.lead_id))
+    lead_ids = [ld.lead_id for ld in sorted_leads]
+    if len(set(lead_ids)) != len(lead_ids):
+        raise LeadListError("duplicate lead_id in lead list")
+
+    payload = {
+        "schema_version": LEAD_LIST_SCHEMA_VERSION,
+        "source_bundle_sha256": source_bundle_sha256,
+        "discovery_seeds": list(disc_tuple),
+        "replication_seeds": list(rep_tuple),
+        "leads": [asdict(ld) for ld in sorted_leads],
+    }
+    payload_bytes = _canonical_json_bytes(payload)
+    digest = hashlib.sha256(payload_bytes).hexdigest()
+    filename = f"lead_list.{digest}.json"
+    manifest = {
+        "schema_version": LEAD_LIST_SCHEMA_VERSION,
+        "lead_list_filename": filename,
+        "lead_list_sha256": digest,
+        "source_bundle_sha256": source_bundle_sha256,
+        "discovery_seeds": list(disc_tuple),
+        "replication_seeds": list(rep_tuple),
+        "n_leads": len(sorted_leads),
+    }
+    manifest_bytes = _canonical_json_bytes(manifest)
+
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = out_dir.parent / f".stage.{out_dir.name}.{digest[:12]}"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=False)
+    (stage_dir / filename).write_bytes(payload_bytes)
+    (stage_dir / "lead_list_manifest.json").write_bytes(manifest_bytes)
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    stage_dir.rename(out_dir)
+    return SealedLeadList(
+        artifact_dir=out_dir,
+        content_path=out_dir / filename,
+        manifest_path=out_dir / "lead_list_manifest.json",
+        lead_list_sha256=digest,
+        source_bundle_sha256=source_bundle_sha256,
+        discovery_seeds=disc_tuple,
+        replication_seeds=rep_tuple,
+        leads=sorted_leads,
+    )
+
+
+def _parse_lead_spec(raw: Mapping[str, object]) -> LeadSpec:
+    try:
+        return LeadSpec(
+            lead_id=str(raw["lead_id"]),
+            kind=str(raw["kind"]),
+            cell=str(raw["cell"]),
+            comparator=str(raw["comparator"]),
+            generator=str(raw["generator"]),
+            regime=str(raw["regime"]),
+            response=str(raw["response"]),
+            expected_sign=int(cast(int, raw["expected_sign"])),
+            discovery_estimate=float(cast(float, raw["discovery_estimate"])),
+            discovery_ci_low=(
+                None if raw["discovery_ci_low"] is None else float(cast(float, raw["discovery_ci_low"]))
+            ),
+            discovery_ci_high=(
+                None if raw["discovery_ci_high"] is None else float(cast(float, raw["discovery_ci_high"]))
+            ),
+        )
+    except (KeyError, TypeError, ValueError) as exc:
+        raise LeadListError(f"malformed lead entry in sealed lead list: {exc}") from exc
+
+
+def load_and_verify_lead_list(
+    artifact_dir: Path,
+    *,
+    expected_sha256: str | None = None,
+) -> SealedLeadList:
+    """Load and authenticate a content-addressed sealed lead-list artifact; refuse any tampering."""
+    bdir = Path(artifact_dir)
+    mpath = bdir / "lead_list_manifest.json"
+    if not mpath.is_file():
+        raise LeadListError(f"missing sealed lead-list manifest: {mpath}")
+    try:
+        manifest = cast(dict[str, object], json.loads(mpath.read_text(encoding="utf-8")))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise LeadListError(f"unreadable lead-list manifest {mpath}: {exc}") from exc
+
+    digest = str(manifest.get("lead_list_sha256", ""))
+    filename = str(manifest.get("lead_list_filename", ""))
+    if not _is_hex64(digest):
+        raise LeadListError(f"invalid lead_list_sha256 in manifest: {digest!r}")
+    if filename != f"lead_list.{digest}.json":
+        raise LeadListError(f"content filename {filename!r} does not match digest {digest!r}")
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise LeadListError(
+            f"sealed lead-list digest {digest!r} != committed expected_sha256 {expected_sha256!r}"
+        )
+
+    cpath = bdir / filename
+    if not cpath.is_file():
+        raise LeadListError(f"missing content-addressed lead list file: {cpath}")
+    content_bytes = cpath.read_bytes()
+    actual_digest = hashlib.sha256(content_bytes).hexdigest()
+    if actual_digest != digest:
+        raise LeadListError(
+            f"lead list modified after sealing: actual SHA-256 {actual_digest!r} != {digest!r}"
+        )
+
+    payload = cast(dict[str, object], json.loads(content_bytes.decode("utf-8")))
+    raw_leads = cast(Sequence[Mapping[str, object]], payload.get("leads", ()))
+    leads = tuple(_parse_lead_spec(entry) for entry in raw_leads)
+    if len(leads) != int(cast(int, manifest.get("n_leads", -1))):
+        raise LeadListError("lead count disagrees with manifest n_leads")
+    if len({ld.lead_id for ld in leads}) != len(leads):
+        raise LeadListError("duplicate lead_id in sealed lead list")
+
+    disc = tuple(int(s) for s in cast(Sequence[int], payload.get("discovery_seeds", ())))
+    rep = tuple(int(s) for s in cast(Sequence[int], payload.get("replication_seeds", ())))
+    src_sha = str(payload.get("source_bundle_sha256", ""))
+    if src_sha != str(manifest.get("source_bundle_sha256", "")):
+        raise LeadListError("source_bundle_sha256 disagrees between manifest and payload")
+    return SealedLeadList(
+        artifact_dir=bdir,
+        content_path=cpath,
+        manifest_path=mpath,
+        lead_list_sha256=digest,
+        source_bundle_sha256=src_sha,
+        discovery_seeds=disc,
+        replication_seeds=rep,
+        leads=leads,
+    )
+
+
+@dataclass(frozen=True)
+class ReplicationReport:
+    """Replication report over a verified sealed lead list (non-replicated leads never dropped)."""
+
+    lead_list_sha256: str
+    alpha: float
+    n_leads: int
+    n_replicated: int
+    n_not_replicated: int
+    results: tuple[HolmLeadResult, ...]
+
+
+def evaluate_replication(
+    lead_list_dir: Path,
+    replication_observations: Mapping[str, ReplicationInput],
+    *,
+    expected_sha256: str | None = None,
+    alpha: float = HOLM_ALPHA,
+) -> ReplicationReport:
+    """Verify the sealed lead list, enforce replication seed set, and run Holm one-sided .05."""
+    sealed = load_and_verify_lead_list(lead_list_dir, expected_sha256=expected_sha256)
+    expected_rep_set = set(sealed.replication_seeds)
+
+    ordered_inputs: list[ReplicationInput] = []
+    for lead in sealed.leads:
+        obs = replication_observations.get(lead.lead_id)
+        if obs is None:
+            ordered_inputs.append(
+                ReplicationInput(lead.lead_id, sealed.replication_seeds, (), lead.expected_sign)
+            )
+            continue
+        if set(obs.seeds) != expected_rep_set:
+            raise LeadListError(
+                f"lead {lead.lead_id!r} replication seeds {sorted(obs.seeds)} != "
+                f"sealed replication_seeds {sorted(expected_rep_set)}"
+            )
+        if obs.expected_sign != lead.expected_sign:
+            raise LeadListError(
+                f"lead {lead.lead_id!r} expected_sign {obs.expected_sign} != sealed {lead.expected_sign}"
+            )
+        ordered_inputs.append(obs)
+
+    holm_results = holm_one_sided_test(ordered_inputs, alpha=alpha)
+    n_rep = sum(1 for r in holm_results if r.status == "replicated")
+    return ReplicationReport(
+        lead_list_sha256=sealed.lead_list_sha256,
+        alpha=alpha,
+        n_leads=len(holm_results),
+        n_replicated=n_rep,
+        n_not_replicated=len(holm_results) - n_rep,
+        results=holm_results,
+    )
