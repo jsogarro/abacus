@@ -38,6 +38,7 @@ STATUS_IDENTITY_ZERO = "identity_zero"
 STATUS_FAILED_FIT = "failed_fit"
 STATUS_NOT_APPLICABLE = "not_applicable"
 STATUS_NO_ELIGIBLE_EDGE = "not_applicable_no_eligible_edge"
+STATUS_DIFF_HELDOUT = "not_applicable_different_heldout"
 
 INTERVAL_LABEL_POINTWISE_95 = "pointwise_unadjusted_95pct_t"
 MIN_INTERVAL_SEEDS = 3
@@ -1574,9 +1575,16 @@ def package_j_named_cells() -> dict[str, dict[str, str]]:
     return cells
 
 
+H24_BASE_LEVELS: Mapping[str, str] = MappingProxyType(
+    lgr.make_levels(HSTAR_LEVELS, R="mlp", S="s0")
+)
+EFFECT_PAIRING_SHARED = "matched_heldout_sha256"
+EFFECT_PAIRING_DIFFERENT = "different_heldout_rows"
+
+
 @dataclass(frozen=True)
 class EffectSpec:
-    """One frozen A4 rev 2 effect entry for effects.json (helpful = MSE(B) - MSE(A) > 0)."""
+    """One frozen A4 rev 3 effect entry for effects.json: weights (-1 on A, +1 on B) -> MSE(B)-MSE(A)>0."""
 
     effect_id: str
     package: str
@@ -1589,11 +1597,18 @@ class EffectSpec:
     cell_b_sample_size: int
     generator: str
     regime: str
-    weight_a: float = 1.0
-    weight_b: float = -1.0
+    weight_a: float = -1.0
+    weight_b: float = 1.0
     direction: str = EFFECT_DIRECTION_HELPFUL
     response: str = EFFECT_RESPONSE_MSE
+    pairing: str = EFFECT_PAIRING_SHARED
     analysis_stage: int = 1
+
+    def __post_init__(self) -> None:
+        if not (math.isfinite(self.weight_a) and math.isfinite(self.weight_b)):
+            raise ValueError("EffectSpec weights must be finite")
+        if self.pairing not in (EFFECT_PAIRING_SHARED, EFFECT_PAIRING_DIFFERENT):
+            raise ValueError(f"invalid EffectSpec pairing: {self.pairing!r}")
 
 
 @dataclass(frozen=True)
@@ -1626,6 +1641,11 @@ def _effect_entry(
     name_a, lv_a, b_a = ep_a
     name_b, lv_b, b_b = ep_b
     gen, reg = panel
+    pairing = (
+        EFFECT_PAIRING_DIFFERENT
+        if (family == "size" and gen == "known1hop")
+        else EFFECT_PAIRING_SHARED
+    )
     return EffectSpec(
         effect_id=effect_id,
         package=package,
@@ -1638,6 +1658,7 @@ def _effect_entry(
         cell_b_sample_size=b_b,
         generator=gen,
         regime=reg,
+        pairing=pairing,
         analysis_stage=analysis_stage,
     )
 
@@ -1672,8 +1693,6 @@ def _a4_h_effects(gen: str, reg: str) -> list[EffectSpec]:
         for fac, vals in _H_VARIANTS.items()
         for val in vals
     ]
-    h_variants.extend((f"H24.{s}", lgr.make_levels(HSTAR_LEVELS, R="mlp", S=s)) for s in ("w1", "w10", "w100", "xs"))
-    h_variants.append(("H24.xr", H24_XR_LEVELS))
     h_variants.extend(
         (f"H*.G={g}", lgr.make_levels(HSTAR_LEVELS, G=g))
         for g in ("c", "none", "zero", "q", "m")
@@ -1688,6 +1707,24 @@ def _a4_h_effects(gen: str, reg: str) -> list[EffectSpec]:
                 (gen, reg),
             )
         )
+    # A4 rev 3 4.8.2: decoder (H*.R=mlp.S=s0 vs H*) and shrink (H24.{w1,w10,w100,xs} vs H*.R=mlp.S=s0).
+    out.append(
+        _effect_entry(
+            (f"PkgH:decoder:H*.R=mlp.S=s0_vs_H*:{gen}:{reg}", "PkgH", "decoder"),
+            ("H*.R=mlp.S=s0", H24_BASE_LEVELS, 109),
+            ("H*", HSTAR_LEVELS, 109),
+            (gen, reg),
+        )
+    )
+    out.extend(
+        _effect_entry(
+            (f"PkgH:shrink:H24.{s_val}_vs_H*.R=mlp.S=s0:{gen}:{reg}", "PkgH", "shrink"),
+            (f"H24.{s_val}", lgr.make_levels(HSTAR_LEVELS, R="mlp", S=s_val), 109),
+            ("H*.R=mlp.S=s0", H24_BASE_LEVELS, 109),
+            (gen, reg),
+        )
+        for s_val in ("w1", "w10", "w100", "xs")
+    )
     return out
 
 
@@ -1748,48 +1785,52 @@ def _a4_j_arch_graph_var_size_effects(gen: str, reg: str) -> list[EffectSpec]:
 
 
 def _a4_j_attn_effects(gen: str, reg: str) -> list[EffectSpec]:
-    stage1: list[EffectSpec] = []
-    stage2: list[EffectSpec] = []
+    """A4 rev 3 4.8.2: attn (all at EA=e0 vs A11.pr.a0.gat.e0) and ea (e1 vs identical e0 twin)."""
+    attn_specs: list[EffectSpec] = []
+    ea_specs: list[EffectSpec] = []
     for g_val in ("c", "t"):
         base_lv = lgr.canonicalize(
             lgr.make_levels(E="l6", R="lin", G=g_val, N="pr", AB="a0", SC="gat", EA="e0")
         )
         base_can = lgr.canonical_string(base_lv)
         base_name = f"A11.G={g_val}.pr.a0.gat.e0"
-        seen: set[str] = {base_can}
-        for ea_val in lgr.FACTORS["EA"]:
-            for n_val in lgr.FACTORS["N"]:
-                for ab_val in lgr.FACTORS["AB"]:
-                    for sc_val in lgr.FACTORS["SC"]:
-                        cand_lv = lgr.canonicalize(
-                            lgr.make_levels(
-                                E="l6",
-                                R="lin",
-                                G=g_val,
-                                N=n_val,
-                                AB=ab_val,
-                                SC=sc_val,
-                                EA=ea_val,
+        seen_e0: set[str] = set()
+        for n_val in lgr.FACTORS["N"]:
+            for ab_val in lgr.FACTORS["AB"]:
+                for sc_val in lgr.FACTORS["SC"]:
+                    e0_lv = lgr.canonicalize(
+                        lgr.make_levels(
+                            E="l6", R="lin", G=g_val, N=n_val, AB=ab_val, SC=sc_val, EA="e0"
+                        )
+                    )
+                    e0_can = lgr.canonical_string(e0_lv)
+                    if e0_can in seen_e0:
+                        continue
+                    seen_e0.add(e0_can)
+                    stem = f"A11.G={e0_lv['G']}.{e0_lv['N']}.{e0_lv['AB']}.{e0_lv['SC']}"
+                    e0_name = f"{stem}.e0"
+                    if e0_can != base_can:
+                        attn_specs.append(
+                            _effect_entry(
+                                (f"PkgJ:attn:{e0_name}_vs_base:{gen}:{reg}", "PkgJ", "attn"),
+                                (e0_name, e0_lv, 109),
+                                (base_name, base_lv, 109),
+                                (gen, reg),
+                                analysis_stage=1,
                             )
                         )
-                        cand_can = lgr.canonical_string(cand_lv)
-                        if cand_can in seen:
-                            continue
-                        seen.add(cand_can)
-                        cand_name = (
-                            f"A11.G={cand_lv['G']}.{cand_lv['N']}.{cand_lv['AB']}."
-                            f"{cand_lv['SC']}.{cand_lv['EA']}"
-                        )
-                        st = 2 if cand_lv["EA"] == "e1" else 1
-                        spec = _effect_entry(
-                            (f"PkgJ:attn:{cand_name}_vs_base:{gen}:{reg}", "PkgJ", "attn"),
-                            (cand_name, cand_lv, 109),
-                            (base_name, base_lv, 109),
+                    e1_lv = lgr.canonicalize(lgr.make_levels(e0_lv, EA="e1"))
+                    e1_name = f"{stem}.e1"
+                    ea_specs.append(
+                        _effect_entry(
+                            (f"PkgJ:ea:{e1_name}_vs_e0:{gen}:{reg}", "PkgJ", "ea"),
+                            (e1_name, e1_lv, 109),
+                            (e0_name, e0_lv, 109),
                             (gen, reg),
-                            analysis_stage=st,
+                            analysis_stage=2,
                         )
-                        (stage2 if st == 2 else stage1).append(spec)
-    return [*stage1, *stage2]
+                    )
+    return [*attn_specs, *ea_specs]
 
 
 def build_a4_effect_list(
@@ -1862,6 +1903,7 @@ def _parse_effect_spec(raw: Mapping[str, object]) -> EffectSpec:
             weight_b=float(cast(float, raw["weight_b"])),
             direction=str(raw["direction"]),
             response=str(raw["response"]),
+            pairing=str(raw.get("pairing", EFFECT_PAIRING_SHARED)),
             analysis_stage=int(cast(int, raw["analysis_stage"])),
         )
     except (KeyError, TypeError, ValueError) as exc:
@@ -1914,19 +1956,29 @@ def _index_outcomes_by_size(
     return indexed
 
 
+def _is_different_heldout_effect(spec: EffectSpec) -> bool:
+    return (
+        spec.pairing == EFFECT_PAIRING_DIFFERENT
+        or (spec.cell_a_sample_size != spec.cell_b_sample_size and spec.generator == "known1hop")
+    )
+
+
 def _derive_effect_tie_status(
     spec: EffectSpec,
     seeds: tuple[int, ...],
     y_test_by_fold: Mapping[tuple[str, str, int, int], np.ndarray] | None,
     pred_by_outcome: Mapping[tuple[str, str, str, int, int], np.ndarray] | None,
 ) -> str:
-    if spec.cell_a_sample_size != spec.cell_b_sample_size:
-        return STATUS_OK if seeds else STATUS_NOT_EVALUABLE
+    # A4 rev 3 4.8.3: tie gate applies ONLY on shared heldout_sha256; never compare different held-out rows.
+    if _is_different_heldout_effect(spec):
+        return STATUS_DIFF_HELDOUT
     if y_test_by_fold is None or pred_by_outcome is None or not seeds:
         return STATUS_NOT_EVALUABLE
     readings: list[TieReading] = []
     for s in seeds:
         y_vec = y_test_by_fold.get((spec.generator, spec.regime, s, spec.cell_a_sample_size))
+        if y_vec is None:
+            y_vec = y_test_by_fold.get((spec.generator, spec.regime, s, spec.cell_b_sample_size))
         pa = pred_by_outcome.get(
             (spec.cell_a_canonical, spec.generator, spec.regime, s, spec.cell_a_sample_size)
         )
@@ -1939,6 +1991,43 @@ def _derive_effect_tie_status(
     return STATUS_OK if any(r.status == STATUS_OK for r in readings) else STATUS_ALL_TIED
 
 
+def _evaluate_weighted_effect_pairs(
+    spec: EffectSpec,
+    rows_a: Mapping[int, SeedOutcome],
+    rows_b: Mapping[int, SeedOutcome],
+) -> tuple[PairedSummary, str, int]:
+    common_seeds = sorted(set(rows_a) & set(rows_b))
+    same_size = spec.cell_a_sample_size == spec.cell_b_sample_size
+    diff_heldout = _is_different_heldout_effect(spec)
+    deltas: list[float] = []
+    n_failed = 0
+    for seed in common_seeds:
+        ra, rb = rows_a[seed], rows_b[seed]
+        _validate_pair_record(ra, seed, spec.generator, spec.regime, spec.cell_a_sample_size)
+        _validate_pair_record(rb, seed, spec.generator, spec.regime, spec.cell_b_sample_size)
+        if same_size:
+            if ra.fold_sha256 != rb.fold_sha256:
+                raise ValueError(
+                    f"fold_sha256 mismatch at seed {seed}: {ra.fold_sha256!r} vs {rb.fold_sha256!r}"
+                )
+        elif not diff_heldout and (not ra.heldout_sha256 or ra.heldout_sha256 != rb.heldout_sha256):
+            raise ValueError(
+                f"heldout_sha256 mismatch at seed {seed}: "
+                f"{ra.heldout_sha256!r} vs {rb.heldout_sha256!r}"
+            )
+        if ra.status != STATUS_OK or rb.status != STATUS_OK:
+            n_failed += 1
+            continue
+        va, vb = _metric_value(ra, "mse"), _metric_value(rb, "mse")
+        if va is None or vb is None:
+            continue
+        deltas.append(spec.weight_a * va + spec.weight_b * vb)
+    p_label = EFFECT_PAIRING_DIFFERENT if diff_heldout else EFFECT_PAIRING_SHARED
+    if not deltas and n_failed > 0:
+        return PairedSummary(0, None, None, None, None, None, 0, STATUS_FAILED_FIT), p_label, n_failed
+    return summarize_paired_deltas(deltas), p_label, n_failed
+
+
 def evaluate_frozen_effects(
     effects: Sequence[EffectSpec],
     outcomes: Sequence[SeedOutcome],
@@ -1946,7 +2035,7 @@ def evaluate_frozen_effects(
     y_test_by_fold: Mapping[tuple[str, str, int, int], np.ndarray] | None = None,
     pred_by_outcome: Mapping[tuple[str, str, str, int, int], np.ndarray] | None = None,
 ) -> tuple[EffectResult, ...]:
-    """Evaluate frozen A4 effects with direction MSE(B) - MSE(A) > 0 and exact pairing."""
+    """Evaluate frozen A4 rev 3 effects: weight_a * MSE(A) + weight_b * MSE(B) = MSE(B) - MSE(A) > 0."""
     indexed = _index_outcomes_by_size(outcomes)
     results: list[EffectResult] = []
     for spec in effects:
@@ -1974,25 +2063,7 @@ def evaluate_frozen_effects(
         rows_a = indexed.get((spec.cell_a_canonical, spec.generator, spec.regime, spec.cell_a_sample_size), {})
         rows_b = indexed.get((spec.cell_b_canonical, spec.generator, spec.regime, spec.cell_b_sample_size), {})
         common_seeds = tuple(sorted(set(rows_a) & set(rows_b)))
-        # Direction is always MSE(B) - MSE(A) > 0 (subtract_b_from_a=False computes vb - va).
-        if spec.cell_a_sample_size != spec.cell_b_sample_size:
-            summary, p_label, n_failed = pair_cross_size_outcomes(
-                rows_a,
-                rows_b,
-                CrossSizeSpec(
-                    generator=spec.generator,
-                    regime=spec.regime,
-                    sample_size_a=spec.cell_a_sample_size,
-                    sample_size_b=spec.cell_b_sample_size,
-                    metric="mse",
-                    subtract_b_from_a=False,
-                ),
-            )
-        else:
-            summary, n_failed = _pair_seed_outcomes(
-                rows_a, rows_b, metric="mse", subtract_b_from_a=False
-            )
-            p_label = "matched_fold_sha256"
+        summary, p_label, n_failed = _evaluate_weighted_effect_pairs(spec, rows_a, rows_b)
         tie_status = _derive_effect_tie_status(spec, common_seeds, y_test_by_fold, pred_by_outcome)
         results.append(EffectResult(spec, summary, n_failed, common_seeds, tie_status, p_label))
     return tuple(results)
@@ -2214,9 +2285,78 @@ def evaluate_exploratory_verdicts(
     return verdicts
 
 
+def fit_key_token(key: lgr.FitKey) -> str:
+    """Canonical seedless string token for one registry FitKey (includes B, gen, reg, kind, cfg, edges)."""
+    return (
+        f"B{key.sample_size}|{key.generator}|{key.regime}|{key.kind}|"
+        f"{key.model_cfg}|{key.edge_token}|d{key.draw}|k{key.inner_split}|r{key.repeat}"
+    )
+
+
+def _endpoint_fit_key_tokens(
+    levels: Mapping[str, str],
+    generator: str,
+    regime: str,
+    sample_size: int,
+) -> set[str]:
+    tokens: set[str] = set()
+    twin_lv = lgr.make_levels(levels, G="zero")
+    ctrl_name = lgr.primary_control_for(generator)
+    ctrl_lv = lgr.make_levels(G="m") if ctrl_name == "A00" else lgr.make_levels(G="c")
+    mv_lv = lgr.matched_v1(levels)
+    for lv in (levels, twin_lv, ctrl_lv, mv_lv):
+        pair = lgr.cell_fit_keys(lv, generator, regime, sample_size=sample_size)
+        if pair is None:
+            continue
+        for fk in (*pair[0], *pair[1]):
+            tokens.add(fit_key_token(fk))
+    head_tok = lgr.head_only_control(levels["AN"])
+    for h_cfg in (head_tok, "head_only"):
+        tokens.add(fit_key_token(lgr.FitKey(sample_size, generator, regime, "head", h_cfg, "-", 0, -1, 0)))
+    return tokens
+
+
+def effect_fit_key_support(
+    cell_a_canonical: str,
+    cell_b_canonical: str,
+    generator: str,
+    regime: str,
+    *,
+    sample_sizes: tuple[int, int] = (109, 109),
+) -> tuple[str, ...]:
+    """Return every seedless registry FitKey token an effect lead's replication test reads."""
+    size_a, size_b = sample_sizes
+    tokens = _endpoint_fit_key_tokens(_levels_from_canonical(cell_a_canonical), generator, regime, size_a)
+    tokens.update(
+        _endpoint_fit_key_tokens(_levels_from_canonical(cell_b_canonical), generator, regime, size_b)
+    )
+    return tuple(sorted(tokens))
+
+
+def cell_fit_key_support(
+    cell_canonical: str,
+    generators: Sequence[str],
+    *,
+    sample_size: int = 109,
+) -> tuple[str, ...]:
+    """Return every seedless registry FitKey token a cell lead's replication gate test reads."""
+    lv = _levels_from_canonical(cell_canonical)
+    tokens: set[str] = set()
+    for gen in generators:
+        for reg in lgr.REGIMES:
+            tokens.update(_endpoint_fit_key_tokens(lv, gen, reg, sample_size))
+    return tuple(sorted(tokens))
+
+
+def _safe_cell_fit_key_support(cell: str, generators: Sequence[str]) -> tuple[str, ...]:
+    if not cell.startswith("X."):
+        return ()
+    return cell_fit_key_support(cell, generators)
+
+
 @dataclass(frozen=True)
 class LeadSpec:
-    """Frozen pre-registered lead specification committed before reading replication seeds 21-30."""
+    """Frozen pre-registered lead specification with scope and seedless fit-key support (A4 4.8.5)."""
 
     lead_id: str
     kind: str
@@ -2232,6 +2372,7 @@ class LeadSpec:
     discovery_ci_high: float | None
     sample_size_a: int = 109
     sample_size_b: int = 109
+    fit_key_support: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if self.kind not in ("cell", "effect"):
@@ -2246,8 +2387,12 @@ def _xn_passes(
     verdicts: Mapping[str, ExploratoryCellVerdict],
     cell: str,
     generator: str,
+    *,
+    sample_size: int = 109,
 ) -> bool:
-    verdict = verdicts.get(cell)
+    verdict = (
+        verdicts.get(f"{cell}@{sample_size}") if sample_size != 109 else None
+    ) or verdicts.get(cell)
     if verdict is None or verdict.seeds != CONFIRM_SEEDS:
         return False
     gen_gates = verdict.per_generator_gates.get(generator)
@@ -2255,24 +2400,29 @@ def _xn_passes(
 
 
 def _select_cell_leads(verdicts: Mapping[str, ExploratoryCellVerdict]) -> list[LeadSpec]:
-    return [
-        LeadSpec(
-            lead_id=f"cell:{cell}",
-            kind="cell",
-            family="cell",
-            cell=cell,
-            comparator="primary_control",
-            generator=",".join(sorted(verdict.per_generator_gates)),
-            regime="all",
-            response="exploratory_gates",
-            expected_sign=1,
-            discovery_estimate=1.0,
-            discovery_ci_low=None,
-            discovery_ci_high=None,
+    leads: list[LeadSpec] = []
+    for cell, verdict in sorted(verdicts.items()):
+        if not verdict.exploratory_supported:
+            continue
+        gens = tuple(sorted(verdict.per_generator_gates))
+        leads.append(
+            LeadSpec(
+                lead_id=f"cell:{cell}",
+                kind="cell",
+                family="cell",
+                cell=cell,
+                comparator="primary_control",
+                generator=",".join(gens),
+                regime="all",
+                response="exploratory_gates",
+                expected_sign=1,
+                discovery_estimate=1.0,
+                discovery_ci_low=None,
+                discovery_ci_high=None,
+                fit_key_support=_safe_cell_fit_key_support(cell, gens),
+            )
         )
-        for cell, verdict in sorted(verdicts.items())
-        if verdict.exploratory_supported
-    ]
+    return leads
 
 
 def _effect_qualifies_as_lead(
@@ -2284,7 +2434,9 @@ def _effect_qualifies_as_lead(
         return False
     if not _ci_strictly_positive(res.summary):
         return False
-    if not _xn_passes(verdicts, spec.cell_a_canonical, spec.generator):
+    if not _xn_passes(
+        verdicts, spec.cell_a_canonical, spec.generator, sample_size=spec.cell_a_sample_size
+    ):
         return False
     if (
         res.summary.k != len(CONFIRM_SEEDS)
@@ -2292,7 +2444,9 @@ def _effect_qualifies_as_lead(
         or set(res.seeds_observed) != set(CONFIRM_SEEDS)
     ):
         return False
-    return res.tie_status == STATUS_OK
+    if res.tie_status == STATUS_OK:
+        return True
+    return res.tie_status == STATUS_DIFF_HELDOUT and _is_different_heldout_effect(spec)
 
 
 def _select_frozen_effect_leads(
@@ -2315,6 +2469,13 @@ def _select_frozen_effect_leads(
             discovery_ci_high=res.summary.ci_high,
             sample_size_a=res.spec.cell_a_sample_size,
             sample_size_b=res.spec.cell_b_sample_size,
+            fit_key_support=effect_fit_key_support(
+                res.spec.cell_a_canonical,
+                res.spec.cell_b_canonical,
+                res.spec.generator,
+                res.spec.regime,
+                sample_sizes=(res.spec.cell_a_sample_size, res.spec.cell_b_sample_size),
+            ),
         )
         for res in effect_results
         if _effect_qualifies_as_lead(res, verdicts)
@@ -2489,6 +2650,9 @@ class SealedLeadList:
     leads: tuple[LeadSpec, ...]
 
 
+REQUIRED_DISCOVERY_PACKAGES: tuple[str, ...] = ("PkgH", "PkgJ")
+
+
 def _validate_bundle_digests(digests: Mapping[str, str]) -> dict[str, str]:
     if not digests:
         raise LeadListError("discovery_bundle_digests must be non-empty")
@@ -2497,6 +2661,11 @@ def _validate_bundle_digests(digests: Mapping[str, str]) -> dict[str, str]:
         if not name.strip() or not _is_hex64(str(sha)):
             raise LeadListError(f"invalid discovery bundle digest for {name!r}: {sha!r}")
         out[str(name)] = str(sha)
+    missing = [pkg for pkg in REQUIRED_DISCOVERY_PACKAGES if pkg not in out]
+    if missing:
+        raise LeadListError(
+            f"discovery_bundle_digests must include both PkgH and PkgJ; missing {missing}"
+        )
     return out
 
 
@@ -2598,6 +2767,7 @@ def _parse_lead_spec(raw: Mapping[str, object]) -> LeadSpec:
             ),
             sample_size_a=int(cast(int, raw.get("sample_size_a", 109))),
             sample_size_b=int(cast(int, raw.get("sample_size_b", 109))),
+            fit_key_support=tuple(str(k) for k in cast(Sequence[str], raw.get("fit_key_support", ()))),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise LeadListError(f"malformed lead entry in sealed lead list: {exc}") from exc
@@ -2691,62 +2861,36 @@ def load_and_verify_lead_list(
 
 @dataclass(frozen=True)
 class ReplicationApproval:
-    """Committed user approval and sealed lead-list digest required to dispatch replication fits."""
+    """Committed user approval, lead-list digest, and both verified discovery bundle digests (A4 4.8.6)."""
 
     approved: bool
     approval_digest: str
     lead_list_sha256: str
     lead_list_dir: Path
+    verified_discovery_bundle_digests: Mapping[str, str]
     expected_effects_sha256: str | None = None
-    expected_discovery_bundle_digests: Mapping[str, str] | None = None
 
 
 ALL_REPLICATION_SEEDS: tuple[int, ...] = (*REPLICATION_SEEDS, *FLEET_REPLICATION_SEEDS)
 
 
-def _control_identifiers_for_generator(generator: str, *, sample_size: int = 109) -> set[str]:
-    ctrl_name = lgr.primary_control_for(generator)
-    ctrl_lv = lgr.make_levels(G="m") if ctrl_name == "A00" else lgr.make_levels(G="c")
-    return {
-        ctrl_name,
-        lgr.canonical_string(ctrl_lv),
-        lgr.canonical_string(ctrl_lv, sample_size=sample_size),
-    }
-
-
-def allowed_replication_cells_for_generator(
-    sealed: SealedLeadList,
-    generator: str,
-    *,
-    sample_size: int = 109,
-) -> frozenset[str]:
-    """Return every endpoint cell and primary control permitted on replication for ``generator``."""
-    allowed: set[str] = set()
+def allowed_replication_fit_keys(sealed: SealedLeadList) -> frozenset[str]:
+    """Union of seedless registry FitKey tokens across every listed lead's fit_key_support."""
+    out: set[str] = set()
     for lead in sealed.leads:
-        gens = tuple(g.strip() for g in lead.generator.split(",") if g.strip())
-        if generator not in gens:
-            continue
-        matched_size = False
-        if lead.sample_size_a == sample_size:
-            allowed.add(lead.cell)
-            allowed.add(lead.cell.split("@", 1)[0])
-            matched_size = True
-        if lead.kind == "effect" and lead.sample_size_b == sample_size:
-            allowed.add(lead.comparator)
-            allowed.add(lead.comparator.split("@", 1)[0])
-            matched_size = True
-        if matched_size:
-            allowed.update(_control_identifiers_for_generator(generator, sample_size=sample_size))
-    return frozenset(allowed)
+        out.update(lead.fit_key_support)
+    return frozenset(out)
 
 
 @dataclass(frozen=True)
 class DispatchRequest:
-    """Work-unit attributes checked by the A4 4.8.6 replication dispatch gate."""
+    """Work-unit attributes checked by the A4 rev 3 4.8.6 replication dispatch gate."""
 
     seed: int
     cell: str
     generator: str
+    regime: str = ""
+    registry_fit_key: lgr.FitKey | str | None = None
     canonical_cell: str = ""
     sample_size: int = 109
     unit_kind: str = ""
@@ -2758,13 +2902,44 @@ class _WorkUnitLike(Protocol):
     generator: str
 
 
+def _request_fit_key_candidates(request: DispatchRequest) -> set[str]:
+    if request.registry_fit_key is not None:
+        tok = (
+            fit_key_token(request.registry_fit_key)
+            if isinstance(request.registry_fit_key, lgr.FitKey)
+            else str(request.registry_fit_key)
+        )
+        return {tok}
+    if not request.regime:
+        return set()
+    if request.unit_kind == "head" and request.cell == "head_only":
+        return {
+            fit_key_token(
+                lgr.FitKey(request.sample_size, request.generator, request.regime, "head", cfg, "-", 0, -1, 0)
+            )
+            for cfg in ("head_only", "jnt", "rjt")
+        }
+    target = request.canonical_cell or request.cell
+    pair = (
+        lgr.cell_fit_keys(
+            _levels_from_canonical(target),
+            request.generator,
+            request.regime,
+            sample_size=request.sample_size,
+        )
+        if target.startswith("X.")
+        else None
+    )
+    return set() if pair is None else {fit_key_token(fk) for fk in (*pair[0], *pair[1])}
+
+
 def check_replication_dispatch(
     request: DispatchRequest,
     *,
     approval: ReplicationApproval | None,
     replication_seeds: Sequence[int] = ALL_REPLICATION_SEEDS,
 ) -> SealedLeadList | None:
-    """Enforce A4 4.8.6 dispatch gate: refuse any replication-block fit without approval and listed cell."""
+    """Enforce A4 rev 3 4.8.6 dispatch gate: approval, both discovery digests, and fit-key support."""
     seed = int(request.seed)
     if seed not in set(replication_seeds):
         return None
@@ -2774,27 +2949,22 @@ def check_replication_dispatch(
         )
     if not _is_hex64(approval.approval_digest):
         raise LeadListError(f"invalid approval_digest: {approval.approval_digest!r}")
+    verified_bundles = _validate_bundle_digests(approval.verified_discovery_bundle_digests)
     sealed = load_and_verify_lead_list(
         approval.lead_list_dir,
         expected_sha256=approval.lead_list_sha256,
         expected_effects_sha256=approval.expected_effects_sha256,
-        expected_discovery_bundle_digests=approval.expected_discovery_bundle_digests,
+        expected_discovery_bundle_digests=verified_bundles,
     )
     if seed not in set(sealed.replication_seeds):
         raise LeadListError(f"seed {seed} is not in sealed replication_seeds {sealed.replication_seeds}")
-    allowed = allowed_replication_cells_for_generator(
-        sealed, request.generator, sample_size=request.sample_size
-    )
-    if request.unit_kind == "head" and request.cell == "head_only" and allowed:
-        return sealed
-    candidates = {request.cell}
-    if request.canonical_cell:
-        candidates.add(request.canonical_cell)
-    if not (candidates & allowed):
+    allowed_fks = allowed_replication_fit_keys(sealed)
+    candidates = _request_fit_key_candidates(request)
+    if not candidates or not (candidates & allowed_fks):
         raise LeadListError(
-            f"refusing replication dispatch for unlisted cell {request.cell!r} "
-            f"(canonical={request.canonical_cell!r}, n_train={request.sample_size}) "
-            f"on generator {request.generator!r}"
+            f"refusing replication dispatch for unit cell={request.cell!r} "
+            f"gen={request.generator!r} reg={request.regime!r} B={request.sample_size}: "
+            "not in frozen leads' fit-key support"
         )
     return sealed
 
@@ -2810,11 +2980,30 @@ def verify_work_unit_for_replication(
         seed=int(unit.seed),
         cell=str(unit.cell),
         generator=str(unit.generator),
+        regime=str(getattr(unit, "regime", "")),
+        registry_fit_key=cast(
+            lgr.FitKey | str | None, getattr(unit, "registry_fit_key", None)
+        ),
         canonical_cell=str(getattr(unit, "canonical_cell", "")),
         sample_size=int(getattr(unit, "n_train", 109)),
         unit_kind=str(getattr(unit, "kind", "")),
     )
     return check_replication_dispatch(req, approval=approval, replication_seeds=replication_seeds)
+
+
+def check_fleet_confirmation_dispatch(seed: int) -> None:
+    """Enforce A4 rev 3 4.8.8: fleet confirmation runs only on fresh seeds 31-40 (refuses 21-30)."""
+    s = int(seed)
+    if s in set(REPLICATION_SEEDS) or s not in set(FLEET_REPLICATION_SEEDS):
+        raise LeadListError(
+            f"refusing fleet confirmation dispatch at seed={s}: "
+            f"fleet confirmation requires fresh seeds {FLEET_REPLICATION_SEEDS}"
+        )
+
+
+def verify_fleet_confirmation_unit(unit: _WorkUnitLike) -> None:
+    """Duck-typed fleet confirmation seed guard for A4 rev 3 4.8.8."""
+    check_fleet_confirmation_dispatch(int(unit.seed))
 
 
 @dataclass(frozen=True)
@@ -2823,6 +3012,7 @@ class ReplicationReport:
 
     lead_list_sha256: str
     alpha: float
+    n_dispatched_fit_keys: int
     n_effect_leads: int
     n_effects_replicated: int
     n_effects_not_replicated: int
@@ -2908,27 +3098,36 @@ def _evaluate_cell_lead_replications(
             CellReplicationResult(ld.lead_id, ld.cell, "gates_not_replicated", None)
             for ld in cell_leads
         )
-    cell_gens = {
-        ld.cell: tuple(g.strip() for g in ld.generator.split(",") if g.strip())
-        for ld in cell_leads
-    }
-    verdicts = evaluate_exploratory_verdicts(
-        cell_outcomes,
-        cell_generators=cell_gens,
-        control_for_generator=control_for_generator,
-        expected_seeds=rep_seeds,
-    )
-    return tuple(
-        CellReplicationResult(
-            lead_id=ld.lead_id,
-            cell=ld.cell,
-            status=(
-                "gates_replicated" if verdicts[ld.cell].exploratory_supported else "gates_not_replicated"
-            ),
-            verdict=verdicts[ld.cell],
+    rep_set = set(rep_seeds)
+    foreign_seeds = sorted({r.seed for r in cell_outcomes if r.seed not in rep_set})
+    if foreign_seeds:
+        raise ValueError(
+            f"cell replication outcomes contain out-of-block seeds {foreign_seeds} "
+            f"outside sealed replication_seeds {rep_seeds}"
         )
-        for ld in cell_leads
-    )
+    results: list[CellReplicationResult] = []
+    for ld in cell_leads:
+        gens = tuple(g.strip() for g in ld.generator.split(",") if g.strip())
+        try:
+            verdict = evaluate_exploratory_verdicts(
+                cell_outcomes,
+                cell_generators={ld.cell: gens},
+                control_for_generator=control_for_generator,
+                expected_seeds=rep_seeds,
+            )[ld.cell]
+        except ValueError:
+            # Missing fold on 21-30 counts as gates_not_replicated (A4 rev 3 4.8.7).
+            results.append(CellReplicationResult(ld.lead_id, ld.cell, "gates_not_replicated", None))
+            continue
+        results.append(
+            CellReplicationResult(
+                lead_id=ld.lead_id,
+                cell=ld.cell,
+                status="gates_replicated" if verdict.exploratory_supported else "gates_not_replicated",
+                verdict=verdict,
+            )
+        )
+    return tuple(results)
 
 
 @dataclass(frozen=True)
@@ -2974,6 +3173,7 @@ def evaluate_replication(
     return ReplicationReport(
         lead_list_sha256=sealed.lead_list_sha256,
         alpha=alpha,
+        n_dispatched_fit_keys=len(allowed_replication_fit_keys(sealed)),
         n_effect_leads=len(effect_results),
         n_effects_replicated=n_eff_rep,
         n_effects_not_replicated=len(effect_results) - n_eff_rep,
