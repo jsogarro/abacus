@@ -19,8 +19,8 @@ PROJECT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT / "scripts" / "diagnostics"))
 sys.path.insert(0, str(PROJECT / "src"))
 
-from abacus_core.model.loss import fit_target_scale  # noqa: E402
 import d066_synthetic as syn  # noqa: E402
+import lg_models as lgm  # noqa: E402
 import lg_synthetic as lg  # noqa: E402
 
 
@@ -280,20 +280,31 @@ class LeakageGuard1AndDigestTests(unittest.TestCase):
             gf,
             x_test=other.x_test,
             f_test=other.f_test,
-            y_test=other.y_test,
+            y_test=other.y_test + 100.0,
             oracle_test=other.oracle_test,
             planted_test=other.planted_test,
         )
-        h1, h2 = syn.build_head(gf), syn.build_head(swapped)
+        cfg = syn.FitConfig(epochs=2)
+        m1, h1, s1 = lgm.build_cell(lgm.cell_spec("A00"), gf, 5, cfg)
+        m2, h2, s2 = lgm.build_cell(lgm.cell_spec("A00"), swapped, 5, cfg)
+
         self.assertTrue(torch.equal(h1.linear.weight, h2.linear.weight))
         self.assertTrue(torch.equal(h1.linear.bias, h2.linear.bias))
-
-        y1 = torch.tensor(gf.y_train, dtype=torch.float32)
-        y2 = torch.tensor(swapped.y_train, dtype=torch.float32)
-        s1 = fit_target_scale(y1, list(range(len(y1))))
-        s2 = fit_target_scale(y2, list(range(len(y2))))
         self.assertTrue(torch.equal(s1.mean, s2.mean))
         self.assertTrue(torch.equal(s1.scale, s2.scale))
+        self.assertTrue(torch.equal(m1.target_mean, m2.target_mean))
+        self.assertTrue(torch.equal(m1.target_scale, m2.target_scale))
+
+        # Compare returned head and scale against independently computed train-only values.
+        y_tr_f32 = gf.y_train.astype(np.float32).astype(np.float64)
+        self.assertAlmostEqual(float(s1.mean[0]), float(np.mean(y_tr_f32)), places=6)
+        self.assertAlmostEqual(float(s1.scale[0]), float(np.std(y_tr_f32, ddof=0)), places=6)
+        self.assertGreater(abs(float(s1.mean[0]) - float(np.mean(np.concatenate([gf.y_train, swapped.y_test])))), 1.0)
+
+        design = np.column_stack([np.ones(len(gf.y_train), dtype=np.float64), gf.f_train])
+        coef, *_ = np.linalg.lstsq(design, gf.y_train - float(gf.y_train.mean()), rcond=None)
+        np.testing.assert_allclose(h1.linear.weight.detach().numpy().ravel(), coef[1:], atol=1e-5, rtol=1e-5)
+        self.assertAlmostEqual(float(h1.linear.bias.detach()[0]), float(coef[0]), places=5)
 
     def test_y_test_sha256_is_ordered_bytes_digest(self) -> None:
         gf = lg.make_two_hop_fold(5, "strong", n_train=24, n_test=20)
@@ -457,8 +468,86 @@ class BhAdjustAndScreenTiersTests(unittest.TestCase):
         self.assertEqual(e_m10.edge_type.tolist(), [0])
         self.assertAlmostEqual(float(e_m10.edge_q[0]), 0.18, places=12)
 
+    def test_nonfinite_residuals_raise(self) -> None:
+        rng = np.random.default_rng(77)
+        resid_y = rng.standard_normal(40)
+        cand = rng.standard_normal((40, 5))
+        for bad_val in (np.nan, np.inf, -np.inf):
+            bad_y = resid_y.copy()
+            bad_y[3] = bad_val
+            bad_c = cand.copy()
+            bad_c[5, 2] = bad_val
+            with self.subTest(target="resid_train", val=bad_val), self.assertRaises(ValueError):
+                lg.conditional_t_stats(bad_y, cand)
+            with self.subTest(target="cand_resid_train", val=bad_val), self.assertRaises(ValueError):
+                lg.conditional_t_stats(resid_y, bad_c)
+            with self.subTest(target="screen_tiers_y", val=bad_val), self.assertRaises(ValueError):
+                lg.screen_tiers(bad_y, cand)
+            with self.subTest(target="screen_tiers_c", val=bad_val), self.assertRaises(ValueError):
+                lg.screen_tiers(resid_y, bad_c)
+
+
+class _RecordingRng:
+    """Thin proxy over np.random.Generator recording the final 1-D standard_normal innovation draw."""
+
+    def __init__(self, inner: np.random.Generator) -> None:
+        self._inner = inner
+        self.last_1d: np.ndarray | None = None
+
+    def standard_normal(self, size: int | tuple[int, ...] | None = None) -> np.ndarray:
+        out = self._inner.standard_normal(size)
+        if isinstance(size, int):
+            self.last_1d = out.copy()
+        return out
+
+    def integers(self, *args: object, **kwargs: object) -> object:
+        return self._inner.integers(*args, **kwargs)  # type: ignore[call-overload]
+
 
 class ScreenedFoldTests(unittest.TestCase):
+    def test_base_label_equation_with_controlled_innovations_and_large_n(self) -> None:
+        real_default_rng = np.random.default_rng
+        for kind, beta_fn in (
+            ("noise", lambda x: np.zeros(x.shape[0], dtype=np.float64)),
+            ("moderate", lambda x: 0.22 * x[:, -1, 1:7, 0].sum(axis=1)),
+            ("strong", lambda x: 0.22 * x[:, -1, 1:7, 0].sum(axis=1) + 1.0 * x[:, -1, 7, 0]),
+        ):
+            recorders: list[_RecordingRng] = []
+
+            def make_rng(seed: int, _rec: list[_RecordingRng] = recorders) -> _RecordingRng:
+                rec = _RecordingRng(real_default_rng(seed))
+                _rec.append(rec)
+                return rec
+
+            with mock.patch.object(np.random, "default_rng", side_effect=make_rng):
+                gf = lg.make_screened_fold(5, kind, n_train=60, n_test=80)
+            self.assertEqual(len(recorders), 2)
+            for x_t, y_arr, rec in (
+                (gf.x_train, gf.y_train, recorders[0]),
+                (gf.x_test, gf.y_test, recorders[1]),
+            ):
+                assert rec.last_1d is not None
+                x_np = x_t.numpy().astype(np.float64)
+                expected = (
+                    0.7 * x_np[:, -1, 0, 0]
+                    + 0.5 * x_np[:, -1, 0, 2]
+                    + 0.3 * x_np[:, -1, 0, 3]
+                    + beta_fn(x_np)
+                    + np.sqrt(syn.NOISE_VAR) * rec.last_1d
+                )
+                np.testing.assert_allclose(y_arr, expected, atol=1e-5, rtol=1e-5)
+
+        # Large-n OLS check on noise fold verifies base coefficients and innovation SD independently.
+        big = lg.make_screened_fold(5, "noise", n_train=109, n_test=10_000)
+        x_te = big.x_test.numpy().astype(np.float64)
+        design = np.column_stack([
+            np.ones(len(big.y_test)), x_te[:, -1, 0, 0], x_te[:, -1, 0, 2], x_te[:, -1, 0, 3],
+        ])
+        coef, *_ = np.linalg.lstsq(design, big.y_test, rcond=None)
+        resid_sd = float(np.std(big.y_test - design @ coef, ddof=0))
+        np.testing.assert_allclose(coef, [0.0, 0.7, 0.5, 0.3], atol=0.04)
+        self.assertAlmostEqual(resid_sd, 0.8, delta=0.03)
+
     def test_frozen_label_equation_betas_and_oracle_per_regime(self) -> None:
         noise = lg.make_screened_fold(5, "noise", n_train=109, n_test=120)
         mod = lg.make_screened_fold(5, "moderate", n_train=109, n_test=120)
@@ -537,6 +626,54 @@ class ScreenedFoldTests(unittest.TestCase):
 
 
 class FalseEdgeFoldTests(unittest.TestCase):
+    def test_base_label_equation_and_neighbour_rho(self) -> None:
+        real_default_rng = np.random.default_rng
+        for kind, coef in (("noise", 0.0), ("moderate", 1.0), ("strong", 2.0)):
+            recorders: list[_RecordingRng] = []
+
+            def make_rng(seed: int, _rec: list[_RecordingRng] = recorders) -> _RecordingRng:
+                rec = _RecordingRng(real_default_rng(seed))
+                _rec.append(rec)
+                return rec
+
+            with mock.patch.object(np.random, "default_rng", side_effect=make_rng):
+                gf = lg.make_false_edge_fold(5, kind, n_train=60, n_test=80)
+            self.assertEqual(len(recorders), 2)
+            for x_t, y_arr, rec in (
+                (gf.x_train, gf.y_train, recorders[0]),
+                (gf.x_test, gf.y_test, recorders[1]),
+            ):
+                assert rec.last_1d is not None
+                x_np = x_t.numpy().astype(np.float64)
+                expected = (
+                    0.7 * x_np[:, -1, 0, 0]
+                    + 0.5 * x_np[:, -1, 0, 2]
+                    + 0.3 * x_np[:, -1, 0, 3]
+                    + coef * x_np[:, -1, 1, 0]
+                    + np.sqrt(syn.NOISE_VAR) * rec.last_1d
+                )
+                np.testing.assert_allclose(y_arr, expected, atol=1e-5, rtol=1e-5)
+
+        # Large-n OLS check on noise fold + lag-1 autocorrelation of node 1 channel 0.
+        big_noise = lg.make_false_edge_fold(5, "noise", n_train=109, n_test=10_000)
+        x_te = big_noise.x_test.numpy().astype(np.float64)
+        design = np.column_stack([
+            np.ones(len(big_noise.y_test)), x_te[:, -1, 0, 0], x_te[:, -1, 0, 2], x_te[:, -1, 0, 3],
+        ])
+        coef_ols, *_ = np.linalg.lstsq(design, big_noise.y_test, rcond=None)
+        resid_sd = float(np.std(big_noise.y_test - design @ coef_ols, ddof=0))
+        np.testing.assert_allclose(coef_ols, [0.0, 0.7, 0.5, 0.3], atol=0.04)
+        self.assertAlmostEqual(resid_sd, 0.8, delta=0.03)
+
+        big_mod = lg.make_false_edge_fold(5, "moderate", n_train=40, n_test=2000)
+        big_strong = lg.make_false_edge_fold(5, "strong", n_train=40, n_test=2000)
+        nbr_mod = big_mod.x_test[:, :, 1, 0].numpy().astype(np.float64)
+        nbr_strong = big_strong.x_test[:, :, 1, 0].numpy().astype(np.float64)
+        rho_mod = float(np.corrcoef(nbr_mod[:, :-1].ravel(), nbr_mod[:, 1:].ravel())[0, 1])
+        rho_strong = float(np.corrcoef(nbr_strong[:, :-1].ravel(), nbr_strong[:, 1:].ravel())[0, 1])
+        self.assertLess(abs(rho_mod), 0.05)
+        self.assertAlmostEqual(rho_strong, 0.9, delta=0.03)
+
     def test_four_edges_top_abs_t_nulls_and_held_out_invariance(self) -> None:
         for kind, coef in (("noise", 0.0), ("moderate", 1.0), ("strong", 2.0)):
             gf = lg.make_false_edge_fold(5, kind, n_train=109, n_test=100)
@@ -616,6 +753,199 @@ class ScreenCheckTests(unittest.TestCase):
         rendered = lg.format_screen_check(result)
         self.assertIn("Discoveries", rendered)
         self.assertIn("Fallback", rendered)
+
+    def test_per_seed_records_support_recall_and_fdp_split_by_fallback(self) -> None:
+        seeds = (1000, 1001, 1002, 1003, 1004)
+        result = lg.run_screen_check(seeds=seeds)
+        expected_true = {"noise": 0, "moderate": 6, "strong": 7}
+        for regime, n_true in expected_true.items():
+            per_seed = result.discoveries[regime]["per_seed"]
+            self.assertEqual(len(per_seed), len(seeds))
+            self.assertEqual([row["seed"] for row in per_seed], list(seeds))
+            self.assertEqual(
+                sum(int(row["is_fallback"]) for row in per_seed),
+                result.fallback[regime]["n_fallback"],
+            )
+            for row in per_seed:
+                self.assertEqual(row["n_true_parents"], n_true)
+                self.assertEqual(set(row["slices"].keys()), {"q05", "q10", "q20", "q05_20"})
+                for sl in row["slices"].values():
+                    self.assertGreaterEqual(sl["discoveries"], sl["true_discoveries"])
+                    self.assertGreaterEqual(sl["true_discoveries"], 0)
+            # Reconstructing mean FDP from per_seed matches discoveries[regime]["mean_fdp"] exactly.
+            for key in ("q05", "q10", "q20", "q05_20"):
+                fdps = [
+                    0.0
+                    if r["slices"][key]["discoveries"] == 0
+                    else (r["slices"][key]["discoveries"] - r["slices"][key]["true_discoveries"])
+                    / r["slices"][key]["discoveries"]
+                    for r in per_seed
+                ]
+                self.assertAlmostEqual(float(np.mean(fdps)), result.discoveries[regime]["mean_fdp"][key], places=12)
+
+    def test_band_bounds_pinned_and_boundary_failures_set_out_of_band(self) -> None:
+        expected_bounds: list[tuple[str, float | None, float | None]] = [
+            ("noise_any_q05", None, 0.09),
+            ("noise_any_q20", None, 0.275),
+            ("noise_fallback_share", 0.91, None),
+        ]
+        for node in range(1, 7):
+            expected_bounds.append((f"moderate_parent_{node}_core", 0.15, 0.60))
+            expected_bounds.append((f"moderate_parent_{node}_candidate", 0.15, 0.50))
+        expected_bounds.append(("strong_parent_7_core", 0.95, None))
+
+        result = lg.run_screen_check(seeds=(1000, 1001))
+        actual_bounds = [(c.name, c.lower, c.upper) for c in result.band_checks]
+        self.assertEqual(actual_bounds, expected_bounds)
+
+        def make_stats(
+            *,
+            n_q05: float = 0.09,
+            n_q20: float = 0.275,
+            n_fb: float = 0.91,
+            mod_core: dict[int, float] | None = None,
+            mod_cand: dict[int, float] | None = None,
+            strong7: float = 0.95,
+        ) -> tuple[dict[str, dict[str, object]], dict[str, dict[str, object]]]:
+            mc = dict.fromkeys(range(1, 7), 0.15) if mod_core is None else mod_core
+            md = dict.fromkeys(range(1, 7), 0.15) if mod_cand is None else mod_cand
+            disc: dict[str, dict[str, object]] = {
+                "noise": {"p_any_q05": n_q05, "p_any_q20": n_q20},
+                "moderate": {
+                    "parents": {
+                        n: {"core_rate": mc[n], "candidate_rate": md[n]} for n in range(1, 7)
+                    },
+                },
+                "strong": {"parents": {7: {"core_rate": strong7}}},
+            }
+            fb: dict[str, dict[str, object]] = {"noise": {"fallback_share": n_fb}, "moderate": {}, "strong": {}}
+            return disc, fb
+
+        # Inclusive lower/upper boundaries all pass.
+        disc_low, fb_low = make_stats()
+        with mock.patch.object(
+            lg, "_screen_regime_stats", side_effect=lambda reg, _s: (disc_low[reg], fb_low[reg])
+        ):
+            res_low = lg.run_screen_check(seeds=(1000,))
+        self.assertTrue(res_low.all_passed)
+        self.assertFalse(res_low.generator_out_of_band)
+
+        disc_hi, fb_hi = make_stats(
+            mod_core=dict.fromkeys(range(1, 7), 0.60),
+            mod_cand=dict.fromkeys(range(1, 7), 0.50),
+        )
+        with mock.patch.object(
+            lg, "_screen_regime_stats", side_effect=lambda reg, _s: (disc_hi[reg], fb_hi[reg])
+        ):
+            res_hi = lg.run_screen_check(seeds=(1000,))
+        self.assertTrue(res_hi.all_passed)
+        self.assertFalse(res_hi.generator_out_of_band)
+
+        # Each bound pushed just outside fails the exact named check and flips generator_out_of_band.
+        eps = 1e-9
+        cases: list[tuple[str, dict[str, object]]] = [
+            ("noise_any_q05", {"n_q05": 0.09 + eps}),
+            ("noise_any_q20", {"n_q20": 0.275 + eps}),
+            ("noise_fallback_share", {"n_fb": 0.91 - eps}),
+            ("strong_parent_7_core", {"strong7": 0.95 - eps}),
+        ]
+        for node in range(1, 7):
+            low_c = dict.fromkeys(range(1, 7), 0.30)
+            low_c[node] = 0.15 - eps
+            hi_c = dict.fromkeys(range(1, 7), 0.30)
+            hi_c[node] = 0.60 + eps
+            low_d = dict.fromkeys(range(1, 7), 0.30)
+            low_d[node] = 0.15 - eps
+            hi_d = dict.fromkeys(range(1, 7), 0.30)
+            hi_d[node] = 0.50 + eps
+            cases.extend([
+                (f"moderate_parent_{node}_core", {"mod_core": low_c}),
+                (f"moderate_parent_{node}_core", {"mod_core": hi_c}),
+                (f"moderate_parent_{node}_candidate", {"mod_cand": low_d}),
+                (f"moderate_parent_{node}_candidate", {"mod_cand": hi_d}),
+            ])
+        for expected_name, overrides in cases:
+            disc_f, fb_f = make_stats(**overrides)  # type: ignore[arg-type]
+            with (
+                self.subTest(failing=expected_name),
+                mock.patch.object(
+                    lg, "_screen_regime_stats", side_effect=lambda reg, _s, _d=disc_f, _f=fb_f: (_d[reg], _f[reg])
+                ),
+            ):
+                res_f = lg.run_screen_check(seeds=(1000,))
+                failed = [c.name for c in res_f.band_checks if not c.passed]
+                self.assertEqual(failed, [expected_name])
+                self.assertFalse(res_f.all_passed)
+                self.assertTrue(res_f.generator_out_of_band)
+
+    def test_accumulate_screen_fold_exact_rates_on_hand_built_folds(self) -> None:
+        base = lg.make_screened_fold(5, "moderate", n_train=24, n_test=4)
+        true_nodes = tuple(range(1, 7))
+        acc = lg._RegimeAccumulator(
+            true_nodes=true_nodes,
+            parent_core=dict.fromkeys(true_nodes, 0),
+            parent_cand=dict.fromkeys(true_nodes, 0),
+            parent_q_slice=dict.fromkeys(true_nodes, 0),
+            fdp_slices={"q05": [], "q10": [], "q20": [], "q05_20": []},
+        )
+
+        # Fold 0 (discovery core): 1 (true, q=.02, core), 8 (false, q=.04, core),
+        #                          2 (true, q=.08, cand), 9 (false, q=.15, cand).
+        f0 = dataclasses.replace(
+            base,
+            edge_index=torch.tensor([[1, 2, 8, 9], [0, 0, 0, 0]], dtype=torch.int64),
+            edge_tier=torch.tensor([0, 1, 0, 1], dtype=torch.int64),
+            edge_is_true=torch.tensor([True, True, False, False], dtype=torch.bool),
+            edge_is_fallback=torch.tensor([False, False, False, False], dtype=torch.bool),
+            edge_q=torch.tensor([0.02, 0.08, 0.04, 0.15], dtype=torch.float64),
+            edge_sign=torch.tensor([1.0, 1.0, -1.0, 1.0], dtype=torch.float64),
+        )
+        # Fold 1 (fallback core, true parent with q=.08): 3 (true, q=.08, core+fb), 10 (false, q=.18, cand).
+        f1 = dataclasses.replace(
+            base,
+            edge_index=torch.tensor([[3, 10], [0, 0]], dtype=torch.int64),
+            edge_tier=torch.tensor([0, 1], dtype=torch.int64),
+            edge_is_true=torch.tensor([True, False], dtype=torch.bool),
+            edge_is_fallback=torch.tensor([True, False], dtype=torch.bool),
+            edge_q=torch.tensor([0.08, 0.18], dtype=torch.float64),
+            edge_sign=torch.tensor([1.0, -1.0], dtype=torch.float64),
+        )
+        # Fold 2 (fallback core, false parent with q=.50): 11 (false, q=.50, core+fb).
+        f2 = dataclasses.replace(
+            base,
+            edge_index=torch.tensor([[11], [0]], dtype=torch.int64),
+            edge_tier=torch.tensor([0], dtype=torch.int64),
+            edge_is_true=torch.tensor([False], dtype=torch.bool),
+            edge_is_fallback=torch.tensor([True], dtype=torch.bool),
+            edge_q=torch.tensor([0.50], dtype=torch.float64),
+            edge_sign=torch.tensor([-1.0], dtype=torch.float64),
+        )
+
+        for seed, fold in ((1000, f0), (1001, f1), (1002, f2)):
+            lg._accumulate_screen_fold(acc, fold, "moderate", seed)
+
+        self.assertEqual(acc.any_q05, 1)
+        self.assertEqual(acc.any_q10, 2)
+        self.assertEqual(acc.any_q20, 2)
+        self.assertEqual(acc.n_fallback, 2)
+        self.assertEqual(acc.fallback_true, 1)
+        # Core is strictly q <= .05 (node 1 only; nodes 2 and 3 at q=.08 must NOT count as core).
+        self.assertEqual(acc.parent_core, {1: 1, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0})
+        # Candidate tier excludes fallback node 3.
+        self.assertEqual(acc.parent_cand, {1: 0, 2: 1, 3: 0, 4: 0, 5: 0, 6: 0})
+        # Raw (.05, .20] slice includes both node 2 and fallback node 3.
+        self.assertEqual(acc.parent_q_slice, {1: 0, 2: 1, 3: 1, 4: 0, 5: 0, 6: 0})
+
+        np.testing.assert_allclose(acc.fdp_slices["q05"], [0.5, 0.0, 0.0], atol=1e-12)
+        np.testing.assert_allclose(acc.fdp_slices["q10"], [1.0 / 3.0, 0.0, 0.0], atol=1e-12)
+        np.testing.assert_allclose(acc.fdp_slices["q20"], [0.5, 0.5, 0.0], atol=1e-12)
+        np.testing.assert_allclose(acc.fdp_slices["q05_20"], [0.5, 0.5, 0.0], atol=1e-12)
+
+        self.assertEqual([r["is_fallback"] for r in acc.per_seed], [False, True, True])
+        self.assertEqual(acc.per_seed[0]["slices"]["q05"], {"discoveries": 2, "true_discoveries": 1})
+        self.assertEqual(acc.per_seed[0]["slices"]["q10"], {"discoveries": 3, "true_discoveries": 2})
+        self.assertEqual(acc.per_seed[1]["slices"]["q10"], {"discoveries": 1, "true_discoveries": 1})
+        self.assertEqual(acc.per_seed[2]["slices"]["q20"], {"discoveries": 0, "true_discoveries": 0})
 
 
 if __name__ == "__main__":
