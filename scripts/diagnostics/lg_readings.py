@@ -503,7 +503,7 @@ class ProbeReading:
 def _ordered_probe_stages(stages_train: Mapping[str, np.ndarray]) -> tuple[str, ...]:
     known = [s for s in PROBE_STAGE_ORDER if s in stages_train]
     extra = sorted(s for s in stages_train if s not in PROBE_STAGE_ORDER)
-    return tuple((*known, *extra))
+    return (*known, *extra)
 
 
 def compute_probe_readings(inputs: ProbeInputs) -> dict[str, ProbeReading]:
@@ -694,7 +694,7 @@ def fit_linear_par_row(
     y_tr = _as_1d_f64(fold.y_train, "y_train")
     y_te = _as_1d_f64(fold.y_test, "y_test")
     ols_tr, ols_te = _resolve_ols_start(fold)
-    nodes = tuple(sorted(set(int(n) for n in neighbor_nodes)))
+    nodes = tuple(sorted({int(n) for n in neighbor_nodes}))
     mse_ols = _mse(y_te, ols_te)
     mse_oracle = None if fold.pred_oracle is None else _mse(y_te, _as_1d_f64(fold.pred_oracle, "pred_oracle"))
 
@@ -803,7 +803,7 @@ def fit_linear_two_stage_row(
         stage1_tr_cols: list[np.ndarray] = []
         stage1_te_cols: list[np.ndarray] = []
         for parent in parents:
-            nbrs = tuple(sorted(set(int(n) for n in parent_in_neighbors[parent])))
+            nbrs = tuple(sorted({int(n) for n in parent_in_neighbors[parent]}))
             p_target_tr = x_tr[:, -1, parent, 0] if x_tr.ndim == 4 else x_tr[:, -1, parent]
             feat_tr = _extract_value_lags(x_tr, nbrs)
             feat_te = _extract_value_lags(x_te, nbrs)
@@ -1157,12 +1157,13 @@ def pair_cross_size_outcomes(
     n_failed = 0
     for seed in common_seeds:
         ra, rb = rows_a[seed], rows_b[seed]
-        if generator != "known1hop":
-            if not ra.heldout_sha256 or ra.heldout_sha256 != rb.heldout_sha256:
-                raise ValueError(
-                    f"heldout_sha256 mismatch at seed {seed}: "
-                    f"{ra.heldout_sha256!r} vs {rb.heldout_sha256!r}"
-                )
+        if generator != "known1hop" and (
+            not ra.heldout_sha256 or ra.heldout_sha256 != rb.heldout_sha256
+        ):
+            raise ValueError(
+                f"heldout_sha256 mismatch at seed {seed}: "
+                f"{ra.heldout_sha256!r} vs {rb.heldout_sha256!r}"
+            )
         if ra.status != STATUS_OK or rb.status != STATUS_OK:
             n_failed += 1
             continue
@@ -1424,7 +1425,7 @@ def _j_arch_and_edge_specs(generator: str) -> list[ComparisonSpec]:
     return specs
 
 
-def _j_attention_stage1_specs() -> list[ComparisonSpec]:
+def _j_sc_and_ab_specs() -> list[ComparisonSpec]:
     stage1: list[ComparisonSpec] = []
     seen: set[str] = set()
     for g_val in ("c", "t"):
@@ -1438,10 +1439,8 @@ def _j_attention_stage1_specs() -> list[ComparisonSpec]:
                     cand = lgr.canonicalize(
                         lgr.make_levels(E="l6", R="lin", G=g_val, N=n_val, AB=ab_val, SC=sc_val)
                     )
-                    if cand["N"] != n_val or cand["AB"] != ab_val:
-                        continue
                     cid = f"attention_stage1:A11.G={g_val}.{n_val}.{ab_val}:{sc_val}_vs_gat"
-                    if cid not in seen:
+                    if cand["N"] == n_val and cand["AB"] == ab_val and cid not in seen:
                         seen.add(cid)
                         stage1.append(
                             ComparisonSpec(
@@ -1475,6 +1474,11 @@ def _j_attention_stage1_specs() -> list[ComparisonSpec]:
                             a0_lv,
                         )
                     )
+    return stage1
+
+
+def _j_norm_specs() -> list[ComparisonSpec]:
+    stage1: list[ComparisonSpec] = []
     for sc_val in ("gat", "mean", "gv2"):
         ab_vals = ("a0",) if sc_val == "mean" else lgr.FACTORS["AB"]
         for ab_val in ab_vals:
@@ -1484,21 +1488,22 @@ def _j_attention_stage1_specs() -> list[ComparisonSpec]:
             x_lv = lgr.canonicalize(
                 lgr.make_levels(E="l6", R="lin", G="t", N="x", AB=ab_val, SC=sc_val)
             )
-            cid = f"attention_stage1:A11.G=t.{ab_val}.{sc_val}:x_vs_pr"
-            if cid not in seen:
-                seen.add(cid)
-                stage1.append(
-                    ComparisonSpec(
-                        cid,
-                        "attention_stage1",
-                        1,
-                        f"A11.G=t.x.{ab_val}.{sc_val}.e0",
-                        x_lv,
-                        f"A11.G=t.pr.{ab_val}.{sc_val}.e0",
-                        pr_lv,
-                    )
+            stage1.append(
+                ComparisonSpec(
+                    f"attention_stage1:A11.G=t.{ab_val}.{sc_val}:x_vs_pr",
+                    "attention_stage1",
+                    1,
+                    f"A11.G=t.x.{ab_val}.{sc_val}.e0",
+                    x_lv,
+                    f"A11.G=t.pr.{ab_val}.{sc_val}.e0",
+                    pr_lv,
                 )
+            )
     return stage1
+
+
+def _j_attention_stage1_specs() -> list[ComparisonSpec]:
+    return [*_j_sc_and_ab_specs(), *_j_norm_specs()]
 
 
 def _j_ea_stage2_specs() -> list[ComparisonSpec]:
@@ -1594,7 +1599,7 @@ def package_j_comparison_specs(generator: str) -> tuple[ComparisonSpec, ...]:
     attn_s1 = _j_attention_stage1_specs()
     ea_s2 = _j_ea_stage2_specs()
     anchor_primary = _j_anchor_and_primary_specs(generator)
-    return tuple((*arch_edge, *attn_s1, *anchor_primary, *ea_s2))
+    return (*arch_edge, *attn_s1, *anchor_primary, *ea_s2)
 
 
 def evaluate_package_j_comparisons(
@@ -1664,11 +1669,13 @@ NO_HARM = -0.02
 SEEDS_POSITIVE_MIN = 8
 HOLM_ALPHA = 0.05
 
-VERDICT_PASS = "pass"
-VERDICT_FAIL = "fail"
-VERDICT_NOT_EVALUABLE = "not_evaluable"
-VERDICT_FAILED_FIT = "failed_fit"
-VERDICT_NOT_RUN = "not_run"
+(
+    VERDICT_PASS,
+    VERDICT_FAIL,
+    VERDICT_NOT_EVALUABLE,
+    VERDICT_FAILED_FIT,
+    VERDICT_NOT_RUN,
+) = ("pass", "fail", "not_evaluable", "failed_fit", "not_run")
 
 LEAD_LIST_SCHEMA_VERSION = 1
 _REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -1904,33 +1911,31 @@ def _xn_passes(
     return gen_gates is not None and gen_gates.get("X-N") == VERDICT_PASS
 
 
-def select_discovery_leads(
-    verdicts: Mapping[str, ExploratoryCellVerdict],
-    *,
-    loo_aoi_rows: Sequence[LooAoiRow] = (),
-    j_comparisons: Sequence[ComparisonResult] = (),
-    primary_control_by_cell_gen: Mapping[tuple[str, str], tuple[PairedSummary, int]] | None = None,
-) -> tuple[LeadSpec, ...]:
-    """Select leads on discovery seeds 11-20 per A4 section 4 item 7."""
-    leads: list[LeadSpec] = []
-    for cell, verdict in sorted(verdicts.items()):
-        if verdict.exploratory_supported:
-            leads.append(
-                LeadSpec(
-                    lead_id=f"cell:{cell}",
-                    kind="cell",
-                    cell=cell,
-                    comparator="primary_control",
-                    generator=",".join(sorted(verdict.per_generator_gates)),
-                    regime="all",
-                    response="exploratory_gates",
-                    expected_sign=1,
-                    discovery_estimate=1.0,
-                    discovery_ci_low=None,
-                    discovery_ci_high=None,
-                )
-            )
+def _select_cell_leads(verdicts: Mapping[str, ExploratoryCellVerdict]) -> list[LeadSpec]:
+    return [
+        LeadSpec(
+            lead_id=f"cell:{cell}",
+            kind="cell",
+            cell=cell,
+            comparator="primary_control",
+            generator=",".join(sorted(verdict.per_generator_gates)),
+            regime="all",
+            response="exploratory_gates",
+            expected_sign=1,
+            discovery_estimate=1.0,
+            discovery_ci_low=None,
+            discovery_ci_high=None,
+        )
+        for cell, verdict in sorted(verdicts.items())
+        if verdict.exploratory_supported
+    ]
 
+
+def _select_loo_aoi_leads(
+    verdicts: Mapping[str, ExploratoryCellVerdict],
+    loo_aoi_rows: Sequence[LooAoiRow],
+) -> list[LeadSpec]:
+    leads: list[LeadSpec] = []
     for row in loo_aoi_rows:
         if row.regime != "moderate":
             continue
@@ -1970,18 +1975,28 @@ def select_discovery_leads(
                     discovery_ci_high=row.aoi.ci_high,
                 )
             )
+    return leads
 
+
+def _select_j_contrast_leads(
+    verdicts: Mapping[str, ExploratoryCellVerdict],
+    j_comparisons: Sequence[ComparisonResult],
+    primary_control_by_cell_gen: Mapping[tuple[str, str], tuple[PairedSummary, int]] | None,
+) -> list[LeadSpec]:
+    leads: list[LeadSpec] = []
     for comp in j_comparisons:
-        if comp.regime != "moderate":
-            continue
-        if not _interval_wholly_helpful(comp.summary, comp.helpful_sign):
-            continue
-        if not _xn_passes(verdicts, comp.cell_a_canonical, comp.generator):
+        if (
+            comp.regime != "moderate"
+            or not _interval_wholly_helpful(comp.summary, comp.helpful_sign)
+            or not _xn_passes(verdicts, comp.cell_a_canonical, comp.generator)
+        ):
             continue
         if comp.group != "primary_control":
-            if primary_control_by_cell_gen is None:
-                continue
-            pc_entry = primary_control_by_cell_gen.get((comp.cell_a_canonical, comp.generator))
+            pc_entry = (
+                None
+                if primary_control_by_cell_gen is None
+                else primary_control_by_cell_gen.get((comp.cell_a_canonical, comp.generator))
+            )
             if pc_entry is None or not _interval_wholly_helpful(pc_entry[0], pc_entry[1]):
                 continue
         leads.append(
@@ -1999,7 +2014,22 @@ def select_discovery_leads(
                 discovery_ci_high=comp.summary.ci_high,
             )
         )
+    return leads
 
+
+def select_discovery_leads(
+    verdicts: Mapping[str, ExploratoryCellVerdict],
+    *,
+    loo_aoi_rows: Sequence[LooAoiRow] = (),
+    j_comparisons: Sequence[ComparisonResult] = (),
+    primary_control_by_cell_gen: Mapping[tuple[str, str], tuple[PairedSummary, int]] | None = None,
+) -> tuple[LeadSpec, ...]:
+    """Select leads on discovery seeds 11-20 per A4 section 4 item 7."""
+    leads = [
+        *_select_cell_leads(verdicts),
+        *_select_loo_aoi_leads(verdicts, loo_aoi_rows),
+        *_select_j_contrast_leads(verdicts, j_comparisons, primary_control_by_cell_gen),
+    ]
     return tuple(sorted(leads, key=lambda ld: ld.lead_id))
 
 
@@ -2211,13 +2241,10 @@ def _parse_lead_spec(raw: Mapping[str, object]) -> LeadSpec:
         raise LeadListError(f"malformed lead entry in sealed lead list: {exc}") from exc
 
 
-def load_and_verify_lead_list(
-    artifact_dir: Path,
-    *,
-    expected_sha256: str | None = None,
-) -> SealedLeadList:
-    """Load and authenticate a content-addressed sealed lead-list artifact; refuse any tampering."""
-    bdir = Path(artifact_dir)
+def _read_verified_manifest(
+    bdir: Path,
+    expected_sha256: str | None,
+) -> tuple[Path, dict[str, object], str, str]:
     mpath = bdir / "lead_list_manifest.json"
     if not mpath.is_file():
         raise LeadListError(f"missing sealed lead-list manifest: {mpath}")
@@ -2236,7 +2263,17 @@ def load_and_verify_lead_list(
         raise LeadListError(
             f"sealed lead-list digest {digest!r} != committed expected_sha256 {expected_sha256!r}"
         )
+    return mpath, manifest, digest, filename
 
+
+def load_and_verify_lead_list(
+    artifact_dir: Path,
+    *,
+    expected_sha256: str | None = None,
+) -> SealedLeadList:
+    """Load and authenticate a content-addressed sealed lead-list artifact; refuse any tampering."""
+    bdir = Path(artifact_dir)
+    mpath, manifest, digest, filename = _read_verified_manifest(bdir, expected_sha256)
     cpath = bdir / filename
     if not cpath.is_file():
         raise LeadListError(f"missing content-addressed lead list file: {cpath}")

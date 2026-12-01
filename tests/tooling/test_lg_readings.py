@@ -612,8 +612,6 @@ class Group3PackageHJTests(unittest.TestCase):
         v1_id = lgr.canonical_string(lgr.V1)
         v1_gt_id = lgr.canonical_string(lgr.make_levels(lgr.V1, G="t"))
 
-        # Build deterministic per-seed MSEs on screened/moderate (all 8 choices active)
-        # and on twohop/moderate (EA collapses -> identity_zero).
         outcomes: list[lgr_read.SeedOutcome] = []
         for gen in ("screened", "twohop"):
             for s in seeds:
