@@ -293,42 +293,97 @@ class EncReading:
     status: str
 
 
+def array_sha256(arr: np.ndarray) -> str:
+    """SHA-256 digest over a 1-D finite float64 forecast array (shape + raw IEEE-754 bytes)."""
+    vec = np.ascontiguousarray(_as_1d_f64(arr, "arr"), dtype=np.float64)
+    h = hashlib.sha256()
+    h.update(f"f64:{vec.shape}:".encode())
+    h.update(vec.tobytes())
+    return h.hexdigest()
+
+
 def arm5_twin_canonical(levels: Mapping[str, str], *, sample_size: int = 109) -> str:
     """Canonical identity of a cell's own G=zero Arm 5 twin (keeping AN, NE, RN and all else)."""
     return lgr.canonical_string(lgr.make_levels(levels, G="zero"), sample_size=sample_size)
 
 
 @dataclass(frozen=True)
+class CandidateForecastInput:
+    """Authenticated candidate forecast context for Arm 5 twin comb50 and encompassing checks."""
+
+    levels: Mapping[str, str]
+    y_test: np.ndarray
+    pred_cell: np.ndarray
+    pred_control: np.ndarray
+    sample_size: int = 109
+    fold_sha256: str = ""
+    heldout_sha256: str = ""
+
+
+@dataclass(frozen=True)
 class Arm5TwinInput:
-    """Verified G=zero Arm 5 twin prediction and canonical identity for comb50.arm5."""
+    """Authenticated G=zero Arm 5 twin checkpoint payload (identity, size, fold, held-out, digest)."""
 
     canonical: str
     pred: np.ndarray
-    sample_size: int = 109
+    sample_size: int
+    fold_sha256: str
+    heldout_sha256: str
+    pred_sha256: str
+
+
+def _authenticate_arm5_twin(
+    candidate: CandidateForecastInput,
+    arm5_twin: Arm5TwinInput,
+) -> None:
+    if arm5_twin.sample_size != candidate.sample_size:
+        raise ValueError(
+            f"Arm 5 twin sample_size {arm5_twin.sample_size} != candidate {candidate.sample_size}"
+        )
+    expected_twin = arm5_twin_canonical(candidate.levels, sample_size=candidate.sample_size)
+    if arm5_twin.canonical != expected_twin:
+        raise ValueError(
+            f"Arm 5 twin mismatch: got {arm5_twin.canonical!r}, expected own twin {expected_twin!r}"
+        )
+    if not candidate.fold_sha256 or arm5_twin.fold_sha256 != candidate.fold_sha256:
+        raise ValueError(
+            f"Arm 5 twin fold_sha256 {arm5_twin.fold_sha256!r} != candidate {candidate.fold_sha256!r}"
+        )
+    if not candidate.heldout_sha256 or arm5_twin.heldout_sha256 != candidate.heldout_sha256:
+        raise ValueError(
+            f"Arm 5 twin heldout_sha256 {arm5_twin.heldout_sha256!r} != "
+            f"candidate {candidate.heldout_sha256!r}"
+        )
+    actual_sha = array_sha256(arm5_twin.pred)
+    if arm5_twin.pred_sha256 != actual_sha:
+        raise ValueError(
+            f"Arm 5 twin payload digest mismatch: expected {arm5_twin.pred_sha256!r}, got {actual_sha!r}"
+        )
 
 
 def compute_comb50_for_cell(
-    cell_levels: Mapping[str, str],
-    y_test: np.ndarray,
-    pred_cell: np.ndarray,
-    pred_control: np.ndarray,
+    candidate: CandidateForecastInput,
     *,
     arm5_twin: Arm5TwinInput | None = None,
 ) -> Comb50Reading:
-    """Verify twin identity matches cell_levels' own G=zero twin before scoring comb50.arm5."""
+    """Authenticate twin key, size, fold/held-out hashes, and payload digest before comb50.arm5."""
     if arm5_twin is not None:
-        expected_twin = arm5_twin_canonical(cell_levels, sample_size=arm5_twin.sample_size)
-        if arm5_twin.canonical != expected_twin:
-            raise ValueError(
-                f"Arm 5 twin mismatch: got {arm5_twin.canonical!r}, "
-                f"expected own twin {expected_twin!r}"
-            )
+        _authenticate_arm5_twin(candidate, arm5_twin)
     return compute_comb50_reading(
-        y_test,
-        pred_cell,
-        pred_control,
+        candidate.y_test,
+        candidate.pred_cell,
+        candidate.pred_control,
         pred_arm5_twin=None if arm5_twin is None else arm5_twin.pred,
     )
+
+
+def compute_twin_enc_for_cell(
+    candidate: CandidateForecastInput,
+    arm5_twin: Arm5TwinInput,
+) -> EncReading:
+    """Authenticate twin checkpoint payload before computing twin encompassing reading (J12)."""
+    _authenticate_arm5_twin(candidate, arm5_twin)
+    return compute_enc_reading(candidate.y_test, candidate.pred_cell, arm5_twin.pred)
 
 
 def compute_enc_reading(
@@ -1212,11 +1267,34 @@ class SeedOutcome:
     heldout_sha256: str | None = None
     sample_size: int = 109
     draw: int | None = None
+    n_draws_observed: int | None = None
+
+
+def _expected_draws_for_cell(cell: str) -> int:
+    if not cell.startswith("X."):
+        return 1
+    return lgr.DRAWS if _levels_from_canonical(cell)["G"] in lgr.RANDOM_G else 1
+
+
+def _failed_draw_outcome(first: SeedOutcome) -> SeedOutcome:
+    return SeedOutcome(
+        cell=first.cell,
+        generator=first.generator,
+        regime=first.regime,
+        seed=first.seed,
+        fold_sha256=first.fold_sha256,
+        status=STATUS_FAILED_FIT,
+        heldout_sha256=first.heldout_sha256,
+        sample_size=first.sample_size,
+    )
 
 
 def _average_seed_draws(rows: Sequence[SeedOutcome]) -> SeedOutcome:
     first = rows[0]
+    expected_draws = _expected_draws_for_cell(first.cell)
     if len(rows) == 1 and first.draw is None:
+        if first.n_draws_observed is not None and first.n_draws_observed != expected_draws:
+            return _failed_draw_outcome(first)
         return first
     draws = [r.draw for r in rows]
     if any(d is None for d in draws) or len(set(draws)) != len(draws):
@@ -1228,17 +1306,8 @@ def _average_seed_draws(rows: Sequence[SeedOutcome]) -> SeedOutcome:
         raise ValueError(f"fold_sha256 mismatch across random draws at seed={first.seed}")
     if any(r.heldout_sha256 != first.heldout_sha256 for r in rows):
         raise ValueError(f"heldout_sha256 mismatch across random draws at seed={first.seed}")
-    if any(r.status != STATUS_OK for r in rows):
-        return SeedOutcome(
-            cell=first.cell,
-            generator=first.generator,
-            regime=first.regime,
-            seed=first.seed,
-            fold_sha256=first.fold_sha256,
-            status=STATUS_FAILED_FIT,
-            heldout_sha256=first.heldout_sha256,
-            sample_size=first.sample_size,
-        )
+    if set(draws) != set(range(expected_draws)) or any(r.status != STATUS_OK for r in rows):
+        return _failed_draw_outcome(first)
     mses = [float(r.mse) for r in rows if r.mse is not None]
     ratios = [float(r.ratio) for r in rows if r.ratio is not None]
     shares = [float(r.share) for r in rows if r.share is not None]
@@ -1254,6 +1323,7 @@ def _average_seed_draws(rows: Sequence[SeedOutcome]) -> SeedOutcome:
         share=_exact_mean(shares) if len(shares) == len(rows) else None,
         heldout_sha256=first.heldout_sha256,
         sample_size=first.sample_size,
+        n_draws_observed=len(rows),
     )
 
 
@@ -1992,9 +2062,12 @@ def _index_outcomes_by_size(
 
 
 def _is_different_heldout_effect(spec: EffectSpec) -> bool:
+    """True ONLY for registered cross-size known1hop size effects (A4 rev 4 4.8.3)."""
     return (
-        spec.pairing == EFFECT_PAIRING_DIFFERENT
-        or (spec.cell_a_sample_size != spec.cell_b_sample_size and spec.generator == "known1hop")
+        spec.family == "size"
+        and spec.generator == "known1hop"
+        and spec.cell_a_sample_size != spec.cell_b_sample_size
+        and spec.pairing == EFFECT_PAIRING_DIFFERENT
     )
 
 
@@ -2004,43 +2077,111 @@ def _pair_has_heldout_mismatch(
     *,
     same_size: bool,
 ) -> bool:
-    if same_size:
-        if ra.fold_sha256 != rb.fold_sha256:
-            return True
-        if ra.heldout_sha256 is not None or rb.heldout_sha256 is not None:
-            return ra.heldout_sha256 != rb.heldout_sha256
-        return False
+    if same_size and ra.fold_sha256 != rb.fold_sha256:
+        return True
     return not ra.heldout_sha256 or ra.heldout_sha256 != rb.heldout_sha256
+
+
+@dataclass(frozen=True)
+class EffectForecasts:
+    """Held-out targets and per-endpoint / per-draw forecast maps for A-vs-B tie readings."""
+
+    y_test_by_fold: Mapping[tuple[str, str, int, int], np.ndarray] | None = None
+    pred_by_outcome: Mapping[tuple[str, str, str, int, int], np.ndarray] | None = None
+    pred_by_draw: Mapping[tuple[str, str, str, int, int, int], np.ndarray] | None = None
+
+
+def _seed_draw_tie_reading(
+    spec: EffectSpec,
+    seed: int,
+    y_vec: np.ndarray,
+    forecasts: EffectForecasts,
+    draw_counts: tuple[int, int],
+) -> TieReading | None:
+    n_a, n_b = draw_counts
+    p_map, d_map = forecasts.pred_by_outcome, forecasts.pred_by_draw
+    if d_map is None:
+        return None
+    draw_ties: list[TieReading] = []
+    for d in range(max(n_a, n_b)):
+        pa = (
+            d_map.get((spec.cell_a_canonical, spec.generator, spec.regime, seed, spec.cell_a_sample_size, d))
+            if n_a > 1
+            else (
+                None
+                if p_map is None
+                else p_map.get((spec.cell_a_canonical, spec.generator, spec.regime, seed, spec.cell_a_sample_size))
+            )
+        )
+        pb = (
+            d_map.get((spec.cell_b_canonical, spec.generator, spec.regime, seed, spec.cell_b_sample_size, d))
+            if n_b > 1
+            else (
+                None
+                if p_map is None
+                else p_map.get((spec.cell_b_canonical, spec.generator, spec.regime, seed, spec.cell_b_sample_size))
+            )
+        )
+        if pa is None or pb is None:
+            return None
+        draw_ties.append(compute_tie_reading(y_vec, pa, pb))
+    agg = aggregate_tie_draws(draw_ties)
+    return TieReading(
+        n_total=sum(t.n_total for t in draw_ties),
+        n_tied=agg.n_tied_total,
+        n_diff=sum(t.n_diff for t in draw_ties),
+        mse_cell_all=_exact_mean([t.mse_cell_all for t in draw_ties]),
+        mse_comparator_all=_exact_mean([t.mse_comparator_all for t in draw_ties]),
+        delta_all=agg.delta_all,
+        delta_diff=agg.delta_diff,
+        status=agg.status,
+    )
+
+
+def _seed_tie_reading_from_forecasts(
+    spec: EffectSpec,
+    seed: int,
+    forecasts: EffectForecasts,
+) -> TieReading | None:
+    y_map = forecasts.y_test_by_fold
+    if y_map is None:
+        return None
+    y_vec = y_map.get((spec.generator, spec.regime, seed, spec.cell_a_sample_size))
+    if y_vec is None:
+        y_vec = y_map.get((spec.generator, spec.regime, seed, spec.cell_b_sample_size))
+    if y_vec is None:
+        return None
+    n_a = _expected_draws_for_cell(spec.cell_a_canonical)
+    n_b = _expected_draws_for_cell(spec.cell_b_canonical)
+    if forecasts.pred_by_draw is not None and (n_a > 1 or n_b > 1):
+        return _seed_draw_tie_reading(spec, seed, y_vec, forecasts, (n_a, n_b))
+    p_map = forecasts.pred_by_outcome
+    if p_map is None:
+        return None
+    pa = p_map.get((spec.cell_a_canonical, spec.generator, spec.regime, seed, spec.cell_a_sample_size))
+    pb = p_map.get((spec.cell_b_canonical, spec.generator, spec.regime, seed, spec.cell_b_sample_size))
+    return None if (pa is None or pb is None) else compute_tie_reading(y_vec, pa, pb)
 
 
 def _derive_effect_tie_readings(
     spec: EffectSpec,
     seeds: tuple[int, ...],
     pairing_label: str,
-    y_test_by_fold: Mapping[tuple[str, str, int, int], np.ndarray] | None,
-    pred_by_outcome: Mapping[tuple[str, str, str, int, int], np.ndarray] | None,
+    forecasts: EffectForecasts,
 ) -> tuple[str, tuple[TieReading, ...]]:
-    """Compute J11 tie reading on an effect's own A vs B forecasts (never on different/mismatched rows)."""
+    """Compute J11 tie reading on an effect's own A vs B forecasts (per-draw before aggregation)."""
     if pairing_label == EFFECT_PAIRING_DIFFERENT:
         return STATUS_DIFF_HELDOUT, ()
     if pairing_label == STATUS_HELDOUT_MISMATCH:
         return STATUS_NOT_APPLICABLE, ()
-    if y_test_by_fold is None or pred_by_outcome is None or not seeds:
+    if forecasts.y_test_by_fold is None or not seeds:
         return STATUS_NOT_EVALUABLE, ()
     readings: list[TieReading] = []
     for s in seeds:
-        y_vec = y_test_by_fold.get((spec.generator, spec.regime, s, spec.cell_a_sample_size))
-        if y_vec is None:
-            y_vec = y_test_by_fold.get((spec.generator, spec.regime, s, spec.cell_b_sample_size))
-        pa = pred_by_outcome.get(
-            (spec.cell_a_canonical, spec.generator, spec.regime, s, spec.cell_a_sample_size)
-        )
-        pb = pred_by_outcome.get(
-            (spec.cell_b_canonical, spec.generator, spec.regime, s, spec.cell_b_sample_size)
-        )
-        if y_vec is None or pa is None or pb is None:
+        reading = _seed_tie_reading_from_forecasts(spec, s, forecasts)
+        if reading is None:
             return STATUS_NOT_EVALUABLE, ()
-        readings.append(compute_tie_reading(y_vec, pa, pb))
+        readings.append(reading)
     status = STATUS_OK if any(r.status == STATUS_OK for r in readings) else STATUS_ALL_TIED
     return status, tuple(readings)
 
@@ -2080,9 +2221,11 @@ def evaluate_frozen_effects(
     *,
     y_test_by_fold: Mapping[tuple[str, str, int, int], np.ndarray] | None = None,
     pred_by_outcome: Mapping[tuple[str, str, str, int, int], np.ndarray] | None = None,
+    pred_by_draw: Mapping[tuple[str, str, str, int, int, int], np.ndarray] | None = None,
 ) -> tuple[EffectResult, ...]:
     """Evaluate frozen A4 rev 4 effects: weight_a * MSE(A) + weight_b * MSE(B) = MSE(B) - MSE(A) > 0."""
     indexed = _index_outcomes_by_size(outcomes)
+    forecasts = EffectForecasts(y_test_by_fold, pred_by_outcome, pred_by_draw)
     results: list[EffectResult] = []
     for spec in effects:
         lv_a = _levels_from_canonical(spec.cell_a_canonical)
@@ -2110,13 +2253,31 @@ def evaluate_frozen_effects(
         rows_b = indexed.get((spec.cell_b_canonical, spec.generator, spec.regime, spec.cell_b_sample_size), {})
         common_seeds = tuple(sorted(set(rows_a) & set(rows_b)))
         summary, p_label, n_failed = _evaluate_weighted_effect_pairs(spec, rows_a, rows_b)
-        tie_status, tie_readings = _derive_effect_tie_readings(
-            spec, common_seeds, p_label, y_test_by_fold, pred_by_outcome
-        )
+        tie_status, tie_readings = _derive_effect_tie_readings(spec, common_seeds, p_label, forecasts)
         results.append(
             EffectResult(spec, summary, n_failed, common_seeds, tie_status, p_label, tie_readings)
         )
     return tuple(results)
+
+
+def frozen_effects_by_id(
+    frozen_effects: Sequence[EffectSpec] | None = None,
+    *,
+    effects_path: Path | None = None,
+    expected_sha256: str | None = None,
+) -> Mapping[str, EffectSpec]:
+    """Load and authenticate frozen A4 EffectSpecs keyed by effect_id."""
+    if effects_path is not None:
+        if expected_sha256 is None:
+            raise LeadListError("expected_sha256 is required when loading effects_path")
+        effs = load_and_verify_effects_artifact(effects_path, expected_sha256=expected_sha256)
+    else:
+        effs = build_a4_effect_list() if frozen_effects is None else tuple(frozen_effects)
+        if expected_sha256 is not None and effects_sha256(effs) != expected_sha256:
+            raise LeadListError(
+                f"frozen effects digest {effects_sha256(effs)!r} != expected {expected_sha256!r}"
+            )
+    return MappingProxyType({e.effect_id: e for e in effs})
 
 
 def _opt_float_close(a: float | None, b: float | None) -> bool:
@@ -2129,15 +2290,24 @@ def audit_effect_result(
     result: EffectResult,
     outcomes: Sequence[SeedOutcome],
     *,
-    y_test_by_fold: Mapping[tuple[str, str, int, int], np.ndarray] | None = None,
-    pred_by_outcome: Mapping[tuple[str, str, str, int, int], np.ndarray] | None = None,
+    forecasts: EffectForecasts | None = None,
+    frozen_effects: Sequence[EffectSpec] | None = None,
 ) -> None:
-    """Recompute an effect's interval and A-vs-B tie readings from its declared endpoints and reject tampering."""
+    """Resolve effect_id against frozen effects.json, recompute interval & A-vs-B ties, reject tampering."""
+    reg_map = frozen_effects_by_id(frozen_effects)
+    canonical_spec = reg_map.get(result.spec.effect_id)
+    if canonical_spec is None or result.spec != canonical_spec:
+        raise ValueError(
+            f"effect definition mismatch for {result.spec.effect_id!r}: "
+            "does not match frozen registry EffectSpec"
+        )
+    fc = EffectForecasts() if forecasts is None else forecasts
     expected = evaluate_frozen_effects(
-        (result.spec,),
+        (canonical_spec,),
         outcomes,
-        y_test_by_fold=y_test_by_fold,
-        pred_by_outcome=pred_by_outcome,
+        y_test_by_fold=fc.y_test_by_fold,
+        pred_by_outcome=fc.pred_by_outcome,
+        pred_by_draw=fc.pred_by_draw,
     )[0]
     if (
         result.pairing_label != expected.pairing_label
@@ -2179,97 +2349,188 @@ A4_PUBLICATION_FIELDS: frozenset[str] = frozenset(
 
 
 @dataclass(frozen=True)
+class PublicationCoverageSample:
+    """Emitted cell and effect publication rows checked by verify_a4_coverage."""
+
+    cell_rows: Sequence[Mapping[str, object]]
+    effect_rows: Sequence[Mapping[str, object]]
+
+
+@dataclass(frozen=True)
+class EffectEndpointReq:
+    """Exact frozen-endpoint coverage requirement across applicable generator panels."""
+
+    family: str
+    cell_a_canonical: str
+    cell_a_sample_size: int
+    cell_b_canonical: str
+    cell_b_sample_size: int
+    generators: tuple[str, ...] = lgr.A3_GENERATORS
+
+
+@dataclass(frozen=True)
 class SuggestionCoverageSpec:
     """A4 rev 4 section 2 effective coverage requirement for one H/J suggestion ID."""
 
     suggestion_id: str
-    required_effective_cells: tuple[tuple[str, int], ...] = ()
-    required_effects: tuple[tuple[str, str], ...] = ()
-    required_publication_fields: tuple[str, ...] = ()
+    required_effective_cells: tuple[tuple[str, int, tuple[str, ...]], ...] = ()
+    required_effects: tuple[EffectEndpointReq, ...] = ()
+    required_cell_fields: tuple[str, ...] = ()
+    required_effect_fields: tuple[str, ...] = ()
 
 
-def _eff_cell(levels: Mapping[str, str], sample_size: int = 109) -> tuple[str, int]:
-    return (lgr.canonical_string(levels), sample_size)
+def _eff_cell(
+    levels: Mapping[str, str],
+    sample_size: int = 109,
+    generators: tuple[str, ...] = lgr.A3_GENERATORS,
+) -> tuple[str, int, tuple[str, ...]]:
+    return (lgr.canonical_string(levels), sample_size, generators)
+
+
+def _eff_req(
+    family: str,
+    lv_a: Mapping[str, str],
+    lv_b: Mapping[str, str],
+    *,
+    sizes: tuple[int, int] = (109, 109),
+    generators: tuple[str, ...] = lgr.A3_GENERATORS,
+) -> EffectEndpointReq:
+    return EffectEndpointReq(
+        family=family,
+        cell_a_canonical=lgr.canonical_string(lv_a),
+        cell_a_sample_size=sizes[0],
+        cell_b_canonical=lgr.canonical_string(lv_b),
+        cell_b_sample_size=sizes[1],
+        generators=generators,
+    )
 
 
 def build_a4_coverage_specs() -> Mapping[str, SuggestionCoverageSpec]:
-    """Map every applicable H/J suggestion to required effective cell tuples, effects, and pub fields."""
+    """Map every applicable H/J suggestion to per-panel effective cells, exact endpoints, and emitted fields."""
     hstar = HSTAR_LEVELS
+    scr = tuple(lgr.SCREENED_LIKE)
+    v1_t = lgr.make_levels(lgr.V1, G="t")
     a11_m = lgr.make_levels(E="l6", R="lin", G="m")
     a11_c = lgr.make_levels(E="l6", R="lin", G="c")
+    a11_none = lgr.make_levels(E="l6", R="lin", G="none")
+    a11_k2 = lgr.make_levels(E="l6", R="lin", G="k2")
+    a11_rk2 = lgr.make_levels(E="l6", R="lin", G="rk2")
+    a11_k3 = lgr.make_levels(E="l6", R="lin", G="k3")
+    a11_rk3 = lgr.make_levels(E="l6", R="lin", G="rk3")
     specs = (
-        SuggestionCoverageSpec("H1", (_eff_cell(lgr.make_levels(hstar, E="dir")),), (("h_variant", "H*.E=dir"),)),
-        SuggestionCoverageSpec("H2", (_eff_cell(hstar), _eff_cell(lgr.make_levels(hstar, E="l6"))), (("loo", ":E:"),)),
-        SuggestionCoverageSpec("H3", (_eff_cell(hstar), _eff_cell(lgr.make_levels(hstar, RN="r1"))), (("h_variant", "H*.RN=r1"),)),
-        SuggestionCoverageSpec("H4", (_eff_cell(hstar),), (("loo", ":R:"),)),
-        SuggestionCoverageSpec("H5", (_eff_cell(hstar),), (("loo", ":G+N+B:"), ("aoi", ":G:"))),
-        SuggestionCoverageSpec("H6", (_eff_cell(hstar),), (("loo", ":AB:"), ("aoi", ":AB:"))),
-        SuggestionCoverageSpec("H7", (_eff_cell(hstar),), (("loo", ":N:"), ("aoi", ":N:"))),
+        SuggestionCoverageSpec("H1", (_eff_cell(lgr.make_levels(hstar, E="dir")),), (_eff_req("h_variant", lgr.make_levels(hstar, E="dir"), hstar),)),
+        SuggestionCoverageSpec("H2", (_eff_cell(hstar), _eff_cell(lgr.make_levels(hstar, E="l6"))), (_eff_req("loo", hstar, lgr.make_levels(hstar, E=lgr.V1["E"])),)),
+        SuggestionCoverageSpec("H3", (_eff_cell(hstar), _eff_cell(lgr.make_levels(hstar, RN="r1"))), (_eff_req("h_variant", lgr.make_levels(hstar, RN="r1"), hstar),)),
+        SuggestionCoverageSpec("H4", (_eff_cell(hstar),), (_eff_req("loo", hstar, lgr.make_levels(hstar, R=lgr.V1["R"])),)),
+        SuggestionCoverageSpec("H5", (_eff_cell(hstar),), (_eff_req("loo", hstar, lgr.make_levels(hstar, G=lgr.V1["G"])), _eff_req("aoi", v1_t, lgr.V1))),
+        SuggestionCoverageSpec("H6", (_eff_cell(hstar),), (_eff_req("loo", hstar, lgr.make_levels(hstar, AB=lgr.V1["AB"])), _eff_req("aoi", lgr.make_levels(lgr.V1, AB=hstar["AB"]), lgr.V1))),
+        SuggestionCoverageSpec("H7", (_eff_cell(hstar),), (_eff_req("loo", hstar, lgr.make_levels(hstar, N=lgr.V1["N"])), _eff_req("aoi", lgr.make_levels(v1_t, N=hstar["N"]), v1_t))),
         SuggestionCoverageSpec("H8", (_eff_cell(lgr.make_levels(hstar, D="d24")), _eff_cell(lgr.make_levels(hstar, D="d32")))),
         SuggestionCoverageSpec("H9", (_eff_cell(lgr.make_levels(hstar, H="h2c")), _eff_cell(lgr.make_levels(hstar, H="h2a")), _eff_cell(lgr.make_levels(hstar, H="h2g")))),
-        SuggestionCoverageSpec("H10", (_eff_cell(hstar),), (("loo", ":B:"), ("aoi", ":B:"))),
-        SuggestionCoverageSpec("H11", (_eff_cell(hstar),), (("loo", ":EA:"), ("aoi", ":EA:"))),
+        SuggestionCoverageSpec("H10", (_eff_cell(hstar),), (_eff_req("loo", hstar, lgr.make_levels(hstar, B=lgr.V1["B"])), _eff_req("aoi", lgr.make_levels(v1_t, B=hstar["B"]), v1_t))),
+        SuggestionCoverageSpec("H11", (_eff_cell(hstar),), (_eff_req("loo", hstar, lgr.make_levels(hstar, EA=lgr.V1["EA"]), generators=scr),)),
         SuggestionCoverageSpec("H12", (_eff_cell(hstar), _eff_cell(lgr.make_levels(hstar, AN="frz")), _eff_cell(lgr.make_levels(hstar, AN="rfz")))),
-        SuggestionCoverageSpec("H14", (_eff_cell(lgr.make_levels(hstar, R="gam")),), (("h_variant", "H*.R=gam"),)),
+        SuggestionCoverageSpec("H14", (_eff_cell(lgr.make_levels(hstar, R="gam")),), (_eff_req("h_variant", lgr.make_levels(hstar, R="gam"), hstar),)),
         SuggestionCoverageSpec("H15", (_eff_cell(lgr.make_levels(hstar, W="p10")), _eff_cell(lgr.make_levels(hstar, W="p30")))),
         SuggestionCoverageSpec("H16", (), (), ("head_only_mse", "oracle_mse")),
         SuggestionCoverageSpec("H19", (_eff_cell(lgr.make_levels(hstar, G="c")), _eff_cell(hstar), _eff_cell(lgr.make_levels(hstar, G="none")))),
-        SuggestionCoverageSpec("H20", (_eff_cell(lgr.make_levels(hstar, R="rml")),), (("h_variant", "H*.R=rml"),)),
-        SuggestionCoverageSpec("H22", (_eff_cell(lgr.make_levels(hstar, G="q")),), (("h_variant", "H*.G=q"),)),
+        SuggestionCoverageSpec("H20", (_eff_cell(lgr.make_levels(hstar, R="rml")),), (_eff_req("h_variant", lgr.make_levels(hstar, R="rml"), hstar),)),
+        SuggestionCoverageSpec("H22", (_eff_cell(lgr.make_levels(hstar, G="q"), 109, scr),), (_eff_req("h_variant", lgr.make_levels(hstar, G="q"), hstar, generators=scr),)),
         SuggestionCoverageSpec(
             "H24",
             tuple(_eff_cell(lgr.make_levels(hstar, R="mlp", S=s)) for s in ("w1", "w10", "w100", "xs")),
-            (("decoder", "H*.R=mlp.S=s0_vs_H*"), ("shrink", "H24.xs_vs_H*.R=mlp.S=s0")),
+            (_eff_req("decoder", H24_BASE_LEVELS, hstar), _eff_req("shrink", lgr.make_levels(hstar, R="mlp", S="xs"), H24_BASE_LEVELS)),
             ("cf.ridge", "H24.xs", "H24.xr"),
         ),
-        SuggestionCoverageSpec("H26", (_eff_cell(lgr.make_levels(hstar, G="m")),), (("h_variant", "H*.G=m"),)),
-        SuggestionCoverageSpec("H28", (_eff_cell(hstar, 218), _eff_cell(hstar, 436)), (("size", "H*@b218_vs_b109"), ("size", "H*@b436_vs_b109"))),
-        SuggestionCoverageSpec("H31", (_eff_cell(lgr.make_levels(hstar, EW="u1")),), (("h_variant", "H*.EW=u1"),)),
-        SuggestionCoverageSpec("J2", (_eff_cell(a11_m),), (("arch", "A11_vs_v1"),)),
-        SuggestionCoverageSpec("J4", (_eff_cell(A11T_LEVELS),), (("graph", "A11.G=t_vs_c"),)),
-        SuggestionCoverageSpec("J5", (_eff_cell(lgr.make_levels(a11_c, EA="e1")),), (("attn", "A11.G=c."), ("ea", ".e1_vs_e0"))),
-        SuggestionCoverageSpec("J9", (_eff_cell(A11T_LEVELS, 218), _eff_cell(A11T_LEVELS, 436)), (("size", "A11t@b218_vs_b109"), ("size", "A11t@b436_vs_b109"))),
-        SuggestionCoverageSpec("J11", (), (), ("tie",)),
+        SuggestionCoverageSpec("H26", (_eff_cell(lgr.make_levels(hstar, G="m")),), (_eff_req("h_variant", lgr.make_levels(hstar, G="m"), hstar),)),
+        SuggestionCoverageSpec("H28", (_eff_cell(hstar, 218), _eff_cell(hstar, 436)), (_eff_req("size", hstar, hstar, sizes=(218, 109)), _eff_req("size", hstar, hstar, sizes=(436, 109)))),
+        SuggestionCoverageSpec("H31", (_eff_cell(lgr.make_levels(hstar, EW="u1")),), (_eff_req("h_variant", lgr.make_levels(hstar, EW="u1"), hstar),)),
+        SuggestionCoverageSpec("J2", (_eff_cell(a11_m),), (_eff_req("arch", a11_m, lgr.make_levels(G="m")),)),
+        SuggestionCoverageSpec("J4", (_eff_cell(A11T_LEVELS),), (_eff_req("graph", A11T_LEVELS, a11_c),)),
+        SuggestionCoverageSpec("J5", (_eff_cell(lgr.make_levels(a11_c, EA="e1"), 109, scr),), (_eff_req("ea", lgr.make_levels(a11_c, EA="e1"), a11_c, generators=scr),)),
+        SuggestionCoverageSpec("J9", (_eff_cell(A11T_LEVELS, 218), _eff_cell(A11T_LEVELS, 436)), (_eff_req("size", A11T_LEVELS, A11T_LEVELS, sizes=(218, 109)), _eff_req("size", A11T_LEVELS, A11T_LEVELS, sizes=(436, 109)))),
+        SuggestionCoverageSpec("J11", (), (), (), ("tie",)),
         SuggestionCoverageSpec("J12", (_eff_cell(lgr.make_levels(hstar, G="zero")), _eff_cell(lgr.make_levels(A11T_LEVELS, G="zero"))), (), ("comb50", "comb50.arm5", "enc")),
-        SuggestionCoverageSpec("J13", (_eff_cell(lgr.make_levels(a11_c, G="none")), _eff_cell(lgr.make_levels(a11_c, G="zero")))),
+        SuggestionCoverageSpec("J13", (_eff_cell(a11_none), _eff_cell(lgr.make_levels(a11_c, G="zero")))),
         SuggestionCoverageSpec("J14", (), (), ("diag_attn_perm",)),
         SuggestionCoverageSpec("J15", (_eff_cell(lgr.make_levels(a11_c, G="true")), _eff_cell(lgr.make_levels(a11_c, G="rand")))),
-        SuggestionCoverageSpec("J17", (), (("graph", ":nonlin:"),)),
-        SuggestionCoverageSpec("J18", (_eff_cell(lgr.make_levels(a11_c, G="k2")), _eff_cell(lgr.make_levels(a11_c, G="rk2"))), (("topk", "A11.k2_vs_rk2"), ("topk", "A11.k2_vs_none"))),
-        SuggestionCoverageSpec("J19", (_eff_cell(lgr.make_levels(a11_c, G="k3")), _eff_cell(lgr.make_levels(a11_c, G="rk3"))), (("topk", "A11.k3_vs_rk3"), ("topk", "A11.k3_vs_none"))),
-        SuggestionCoverageSpec("J20", (_eff_cell(lgr.make_levels(a11_c, G="q")),), (("graph", "A11.G=q_vs_c"),)),
+        SuggestionCoverageSpec("J17", (), (_eff_req("graph", A11T_LEVELS, a11_c, generators=("nonlin",)),)),
+        SuggestionCoverageSpec("J18", (_eff_cell(a11_k2, 109, scr), _eff_cell(a11_rk2, 109, scr)), (_eff_req("topk", a11_k2, a11_rk2, generators=scr), _eff_req("topk", a11_k2, a11_none, generators=scr))),
+        SuggestionCoverageSpec("J19", (_eff_cell(a11_k3, 109, scr), _eff_cell(a11_rk3, 109, scr)), (_eff_req("topk", a11_k3, a11_rk3, generators=scr), _eff_req("topk", a11_k3, a11_none, generators=scr))),
+        SuggestionCoverageSpec("J20", (_eff_cell(lgr.make_levels(a11_c, G="q"), 109, scr),), (_eff_req("graph", lgr.make_levels(a11_c, G="q"), a11_c, generators=scr),)),
         SuggestionCoverageSpec("J21", (_eff_cell(lgr.make_levels(a11_c, SC="mean")), _eff_cell(lgr.make_levels(a11_c, SC="gv2")), _eff_cell(lgr.make_levels(a11_c, SC="sig")))),
-        SuggestionCoverageSpec("J22", (_eff_cell(lgr.make_levels(A11T_LEVELS, AN="rfz")), _eff_cell(lgr.make_levels(A11T_LEVELS, AN="rjt"))), (("var", "A11t.AN=rjt"),), ("R1", "L.par", "L.rand", "L.all")),
-        SuggestionCoverageSpec("J26", (_eff_cell(lgr.make_levels(A11T_LEVELS, NE="n1")),), (("var", "A11t.NE=n1"),)),
-        SuggestionCoverageSpec("J27", (_eff_cell(lgr.make_levels(A11T_LEVELS, RN="r1")),), (("var", "A11t.RN=r1"),)),
+        SuggestionCoverageSpec("J22", (_eff_cell(lgr.make_levels(A11T_LEVELS, AN="rfz")), _eff_cell(lgr.make_levels(A11T_LEVELS, AN="rjt"))), (_eff_req("var", lgr.make_levels(A11T_LEVELS, AN="rjt"), A11T_LEVELS),), ("R1", "L.par", "L.rand", "L.all")),
+        SuggestionCoverageSpec("J26", (_eff_cell(lgr.make_levels(A11T_LEVELS, NE="n1")),), (_eff_req("var", lgr.make_levels(A11T_LEVELS, NE="n1"), A11T_LEVELS),)),
+        SuggestionCoverageSpec("J27", (_eff_cell(lgr.make_levels(A11T_LEVELS, RN="r1")),), (_eff_req("var", lgr.make_levels(A11T_LEVELS, RN="r1"), A11T_LEVELS),)),
     )
     return MappingProxyType({s.suggestion_id: s for s in specs})
+
+
+def _check_spec_coverage(
+    sid: str,
+    spec: SuggestionCoverageSpec,
+    effective_by_panel: Mapping[tuple[str, int, str], bool],
+    effect_keys: frozenset[tuple[str, str, int, str, int, str]],
+    emitted_fields: tuple[set[str], set[str]],
+) -> list[str]:
+    cell_fields, eff_fields = emitted_fields
+    missing: list[str] = []
+    for can, b_sz, gens in spec.required_effective_cells:
+        missing.extend(
+            f"{sid}: missing effective cell ({can}, B={b_sz}, gen={g})"
+            for g in gens
+            if not effective_by_panel.get((can, b_sz, g), False)
+        )
+    for req in spec.required_effects:
+        missing.extend(
+            f"{sid}: missing frozen effect {req.family} {req.cell_a_canonical}@B{req.cell_a_sample_size} vs "
+            f"{req.cell_b_canonical}@B{req.cell_b_sample_size} on {g}"
+            for g in req.generators
+            if (
+                req.family,
+                req.cell_a_canonical,
+                req.cell_a_sample_size,
+                req.cell_b_canonical,
+                req.cell_b_sample_size,
+                g,
+            )
+            not in effect_keys
+        )
+    missing.extend(
+        f"{sid}: missing emitted cell publication field {f!r}"
+        for f in spec.required_cell_fields
+        if f not in cell_fields
+    )
+    missing.extend(
+        f"{sid}: missing emitted effect publication field {f!r}"
+        for f in spec.required_effect_fields
+        if f not in eff_fields
+    )
+    return missing
 
 
 def verify_a4_coverage(
     package_cells: Mapping[tuple[str, int], Mapping[str, str]],
     effects: Sequence[EffectSpec],
-    publication_fields: Sequence[str] | frozenset[str] | set[str],
+    publication_sample: PublicationCoverageSample,
 ) -> None:
-    """Verify A4 rev 4 coverage by effective canonical cell tuples, frozen effects, and pub fields."""
-    effective_cells = {(lgr.canonical_string(lv), int(b)) for (_, b), lv in package_cells.items()}
-    pub_set = set(publication_fields)
+    """Verify A4 rev 4 coverage per applicable panel, exact frozen endpoints, and emitted rows."""
+    effective_by_panel: dict[tuple[str, int, str], bool] = {}
+    for (_, b_sz), lv in package_cells.items():
+        can = lgr.canonical_string(lv)
+        for gen in lgr.A3_GENERATORS:
+            if lgr.cell_fit_keys(lv, gen, "moderate", sample_size=int(b_sz)) is not None:
+                effective_by_panel[(can, int(b_sz), gen)] = True
+    effect_keys = frozenset(
+        (e.family, e.cell_a_canonical, e.cell_a_sample_size, e.cell_b_canonical, e.cell_b_sample_size, e.generator)
+        for e in effects
+    )
+    cell_fields = {k for row in publication_sample.cell_rows for k, v in row.items() if v is not None}
+    eff_fields = {k for row in publication_sample.effect_rows for k, v in row.items() if v is not None}
     missing: list[str] = []
     for sid, spec in build_a4_coverage_specs().items():
         missing.extend(
-            f"{sid}: missing effective cell {eff_cell}"
-            for eff_cell in spec.required_effective_cells
-            if eff_cell not in effective_cells
-        )
-        missing.extend(
-            f"{sid}: missing effect family={family!r} token={token!r}"
-            for family, token in spec.required_effects
-            if not any(e.family == family and token in e.effect_id for e in effects)
-        )
-        missing.extend(
-            f"{sid}: missing publication field {field!r}"
-            for field in spec.required_publication_fields
-            if field not in pub_set
+            _check_spec_coverage(sid, spec, effective_by_panel, effect_keys, (cell_fields, eff_fields))
         )
     if missing:
         raise ValueError("A4 effective coverage failed: " + "; ".join(missing))
@@ -2499,27 +2760,70 @@ def fit_key_token(key: lgr.FitKey) -> str:
     )
 
 
+HEAD_RULE_TO_MODEL_CFG: Mapping[str, str | None] = MappingProxyType(
+    {
+        "t1_head_fit": "jnt",
+        "rjt_head_fit": "rjt",
+        "closed_form_ols": None,
+        "closed_form_ridge": None,
+    }
+)
+
+
+def executable_head_fit_key(
+    an_level: str,
+    sample_size: int,
+    generator: str,
+    regime: str,
+) -> lgr.FitKey | None:
+    """Map anchor level AN to its executable head FitKey (None for closed-form frz/rfz)."""
+    rule = lgr.head_only_control(an_level)
+    cfg = HEAD_RULE_TO_MODEL_CFG[rule]
+    if cfg is None:
+        return None
+    return lgr.FitKey(sample_size, generator, regime, "head", cfg, "-", 0, -1, 0)
+
+
+def endpoint_dependency_fit_keys(
+    levels: Mapping[str, str],
+    generator: str,
+    regime: str,
+    *,
+    sample_size: int = 109,
+    i3_at_b2: bool = lgr.A3_I3_B2,
+) -> tuple[lgr.FitKey, ...]:
+    """Expand one endpoint's full package dependency FitKeys (own, twin, primary, matched-v1, P11, heads)."""
+    keys: dict[lgr.FitKey, None] = {}
+    twin_lv = lgr.make_levels(levels, G="zero")
+    ctrl_name = lgr.primary_control_for(generator)
+    ctrl_lv = lgr.make_levels(G="m") if ctrl_name == "A00" else lgr.make_levels(G="c")
+    mv_lv = lgr.matched_v1(levels)
+    p11_lv = dict(lgr.P11)
+    for lv in (levels, twin_lv, ctrl_lv, mv_lv, p11_lv):
+        pair = lgr.cell_fit_keys(
+            lv, generator, regime, sample_size=sample_size, i3_at_b2=i3_at_b2
+        )
+        if pair is not None:
+            for fk in (*pair[0], *pair[1]):
+                keys.setdefault(fk.base_key(), None)
+        head_fk = executable_head_fit_key(lv["AN"], sample_size, generator, regime)
+        if head_fk is not None:
+            keys.setdefault(head_fk, None)
+    return tuple(keys)
+
+
 def _endpoint_fit_key_tokens(
     levels: Mapping[str, str],
     generator: str,
     regime: str,
     sample_size: int,
 ) -> set[str]:
-    tokens: set[str] = set()
-    twin_lv = lgr.make_levels(levels, G="zero")
-    ctrl_name = lgr.primary_control_for(generator)
-    ctrl_lv = lgr.make_levels(G="m") if ctrl_name == "A00" else lgr.make_levels(G="c")
-    mv_lv = lgr.matched_v1(levels)
-    for lv in (levels, twin_lv, ctrl_lv, mv_lv):
-        pair = lgr.cell_fit_keys(lv, generator, regime, sample_size=sample_size)
-        if pair is None:
-            continue
-        for fk in (*pair[0], *pair[1]):
-            tokens.add(fit_key_token(fk))
-    head_tok = lgr.head_only_control(levels["AN"])
-    for h_cfg in (head_tok, "head_only"):
-        tokens.add(fit_key_token(lgr.FitKey(sample_size, generator, regime, "head", h_cfg, "-", 0, -1, 0)))
-    return tokens
+    return {
+        fit_key_token(fk)
+        for fk in endpoint_dependency_fit_keys(
+            levels, generator, regime, sample_size=sample_size
+        )
+    }
 
 
 def effect_fit_key_support(
@@ -2596,9 +2900,13 @@ def _xn_passes(
     *,
     sample_size: int = 109,
 ) -> bool:
-    verdict = (
-        verdicts.get(f"{cell}@{sample_size}") if sample_size != 109 else None
-    ) or verdicts.get(cell)
+    """Require affirmative X-N pass at endpoint A's exact sample size (never borrow B=109)."""
+    key = (
+        lgr.canonical_string(_levels_from_canonical(cell), sample_size=sample_size)
+        if sample_size != 109 and cell.startswith("X.")
+        else (f"{cell}@b{sample_size}" if sample_size != 109 else cell)
+    )
+    verdict = verdicts.get(key)
     if verdict is None or verdict.seeds != CONFIRM_SEEDS:
         return False
     gen_gates = verdict.per_generator_gates.get(generator)
@@ -2693,18 +3001,68 @@ def select_discovery_leads(
     verdicts: Mapping[str, ExploratoryCellVerdict],
     *,
     effect_results: Sequence[EffectResult] = (),
+    frozen_effects: Sequence[EffectSpec] | None = None,
+    effects_path: Path | None = None,
+    expected_effects_sha256: str | None = None,
 ) -> tuple[LeadSpec, ...]:
-    """Select cell and frozen-effect leads on exact CONFIRM_SEEDS 11-20 per A4 rev 2 4.8.3-4.8.4."""
+    """Select cell and frozen-effect leads on exact CONFIRM_SEEDS 11-20 bound to frozen effects.json."""
     for cell, verdict in verdicts.items():
         if verdict.seeds != CONFIRM_SEEDS:
             raise ValueError(
                 f"discovery verdicts for {cell!r} used seeds {verdict.seeds} != CONFIRM_SEEDS"
             )
+    if effect_results:
+        reg_map = frozen_effects_by_id(
+            frozen_effects, effects_path=effects_path, expected_sha256=expected_effects_sha256
+        )
+        for res in effect_results:
+            canonical_spec = reg_map.get(res.spec.effect_id)
+            if canonical_spec is None or res.spec != canonical_spec:
+                raise LeadListError(
+                    f"effect result {res.spec.effect_id!r} does not match frozen effects.json"
+                )
     leads = [
         *_select_cell_leads(verdicts),
         *_select_frozen_effect_leads(verdicts, effect_results),
     ]
     return tuple(sorted(leads, key=lambda ld: ld.lead_id))
+
+
+def verify_lead_list_against_frozen_effects(
+    sealed: SealedLeadList,
+    *,
+    frozen_effects: Sequence[EffectSpec] | None = None,
+    effects_path: Path | None = None,
+    expected_effects_sha256: str | None = None,
+) -> None:
+    """Verify every effect lead in a sealed lead list matches its frozen registry EffectSpec."""
+    reg_map = frozen_effects_by_id(
+        frozen_effects, effects_path=effects_path, expected_sha256=expected_effects_sha256
+    )
+    eff_list = tuple(reg_map.values())
+    if sealed.effects_sha256 != effects_sha256(eff_list):
+        raise LeadListError(
+            f"sealed lead list effects_sha256 {sealed.effects_sha256!r} != "
+            f"frozen registry {effects_sha256(eff_list)!r}"
+        )
+    for ld in sealed.leads:
+        if ld.kind != "effect":
+            continue
+        spec = reg_map.get(ld.lead_id)
+        if spec is None:
+            raise LeadListError(f"sealed effect lead {ld.lead_id!r} is not in frozen effects.json")
+        if (
+            ld.family != spec.family
+            or ld.cell != spec.cell_a_canonical
+            or ld.comparator != spec.cell_b_canonical
+            or ld.generator != spec.generator
+            or ld.regime != spec.regime
+            or ld.sample_size_a != spec.cell_a_sample_size
+            or ld.sample_size_b != spec.cell_b_sample_size
+        ):
+            raise LeadListError(
+                f"sealed effect lead {ld.lead_id!r} endpoints/scope disagree with frozen effects.json"
+            )
 
 
 @dataclass(frozen=True)
@@ -3119,12 +3477,13 @@ def _request_fit_key_candidates(request: DispatchRequest) -> set[str]:
         return {tok}
     if not request.regime:
         return set()
-    if request.unit_kind == "head" and request.cell == "head_only":
+    if request.unit_kind == "head" and request.cell in ("head_only", "jnt", "rjt"):
+        cfgs = ("jnt", "rjt") if request.cell == "head_only" else (request.cell,)
         return {
             fit_key_token(
                 lgr.FitKey(request.sample_size, request.generator, request.regime, "head", cfg, "-", 0, -1, 0)
             )
-            for cfg in ("head_only", "jnt", "rjt")
+            for cfg in cfgs
         }
     target = request.canonical_cell or request.cell
     pair = (
@@ -3230,6 +3589,14 @@ class ReplicationReport:
     cell_results: tuple[CellReplicationResult, ...]
 
 
+def _is_different_heldout_lead(lead: LeadSpec) -> bool:
+    return (
+        lead.family == "size"
+        and lead.generator == "known1hop"
+        and lead.sample_size_a != lead.sample_size_b
+    )
+
+
 def _reconstruct_effect_from_outcomes(
     lead: LeadSpec,
     rep_seeds: tuple[int, ...],
@@ -3240,20 +3607,17 @@ def _reconstruct_effect_from_outcomes(
     deltas: list[float] = []
     valid_seeds: list[int] = []
     same_size = lead.sample_size_a == lead.sample_size_b
+    diff_heldout = _is_different_heldout_lead(lead)
     for s in rep_seeds:
         ra, rb = rows_a.get(s), rows_b.get(s)
         if ra is None or rb is None:
             continue
         _validate_pair_record(ra, s, lead.generator, lead.regime, lead.sample_size_a)
         _validate_pair_record(rb, s, lead.generator, lead.regime, lead.sample_size_b)
-        if same_size:
-            if ra.fold_sha256 != rb.fold_sha256:
-                raise LeadListError(f"fold_sha256 mismatch for {lead.lead_id!r} at seed {s}")
-        elif lead.generator != "known1hop":
-            if ra.heldout_sha256 is None or rb.heldout_sha256 is None:
-                raise LeadListError(f"missing heldout_sha256 for cross-size {lead.lead_id!r} seed {s}")
-            if ra.heldout_sha256 != rb.heldout_sha256:
-                raise LeadListError(f"heldout_sha256 mismatch for {lead.lead_id!r} at seed {s}")
+        if not diff_heldout and _pair_has_heldout_mismatch(ra, rb, same_size=same_size):
+            raise LeadListError(
+                f"heldout/fold pairing mismatch for replication lead {lead.lead_id!r} at seed {s}"
+            )
         if ra.status != STATUS_OK or rb.status != STATUS_OK:
             continue
         va, vb = _metric_value(ra, "mse"), _metric_value(rb, "mse")
@@ -3266,30 +3630,15 @@ def _reconstruct_effect_from_outcomes(
 def _build_effect_replication_inputs(
     effect_leads: Sequence[LeadSpec],
     rep_seeds: tuple[int, ...],
-    effect_observations: Mapping[str, ReplicationInput] | None,
     effect_outcomes: Sequence[SeedOutcome] | None,
 ) -> list[ReplicationInput]:
     indexed_out = None if effect_outcomes is None else _index_outcomes_by_size(effect_outcomes)
-    expected_set = set(rep_seeds)
-    inputs: list[ReplicationInput] = []
-    for lead in effect_leads:
-        if effect_observations is not None and lead.lead_id in effect_observations:
-            obs = effect_observations[lead.lead_id]
-            if set(obs.seeds) != expected_set:
-                raise LeadListError(
-                    f"lead {lead.lead_id!r} replication seeds {sorted(obs.seeds)} != "
-                    f"sealed replication_seeds {sorted(expected_set)}"
-                )
-            if obs.expected_sign != lead.expected_sign:
-                raise LeadListError(
-                    f"lead {lead.lead_id!r} expected_sign {obs.expected_sign} != sealed {lead.expected_sign}"
-                )
-            inputs.append(obs)
-        elif indexed_out is not None:
-            inputs.append(_reconstruct_effect_from_outcomes(lead, rep_seeds, indexed_out))
-        else:
-            inputs.append(ReplicationInput(lead.lead_id, (), (), lead.expected_sign))
-    return inputs
+    return [
+        _reconstruct_effect_from_outcomes(lead, rep_seeds, indexed_out)
+        if indexed_out is not None
+        else ReplicationInput(lead.lead_id, (), (), lead.expected_sign)
+        for lead in effect_leads
+    ]
 
 
 def _evaluate_cell_lead_replications(
@@ -3339,9 +3688,8 @@ def _evaluate_cell_lead_replications(
 
 @dataclass(frozen=True)
 class ReplicationEvidence:
-    """Replication-block observations for frozen effect leads and cell leads."""
+    """Replication-block endpoint outcomes for frozen effect leads and cell leads (no raw delta overrides)."""
 
-    effect_observations: Mapping[str, ReplicationInput] | None = None
     effect_outcomes: Sequence[SeedOutcome] | None = None
     cell_outcomes: Sequence[SeedOutcome] | None = None
     control_for_generator: Mapping[str, str] | None = None
@@ -3362,7 +3710,6 @@ def evaluate_replication(
     eff_inputs = _build_effect_replication_inputs(
         effect_leads,
         sealed.replication_seeds,
-        evidence.effect_observations,
         evidence.effect_outcomes,
     )
     # Require all 10 replication folds ok on effect leads; incomplete effects stay in Holm with p=1.0.
