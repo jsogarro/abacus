@@ -15,7 +15,7 @@ from pathlib import Path
 import shutil
 import sys
 from types import MappingProxyType
-from typing import cast
+from typing import Protocol, cast
 
 import numpy as np
 from scipy import stats as scipy_stats
@@ -293,25 +293,36 @@ def arm5_twin_canonical(levels: Mapping[str, str], *, sample_size: int = 109) ->
     return lgr.canonical_string(lgr.make_levels(levels, G="zero"), sample_size=sample_size)
 
 
+@dataclass(frozen=True)
+class Arm5TwinInput:
+    """Verified G=zero Arm 5 twin prediction and canonical identity for comb50.arm5."""
+
+    canonical: str
+    pred: np.ndarray
+    sample_size: int = 109
+
+
 def compute_comb50_for_cell(
     cell_levels: Mapping[str, str],
     y_test: np.ndarray,
     pred_cell: np.ndarray,
     pred_control: np.ndarray,
     *,
-    twin_canonical: str | None = None,
-    pred_arm5_twin: np.ndarray | None = None,
-    sample_size: int = 109,
+    arm5_twin: Arm5TwinInput | None = None,
 ) -> Comb50Reading:
     """Verify twin identity matches cell_levels' own G=zero twin before scoring comb50.arm5."""
-    expected_twin = arm5_twin_canonical(cell_levels, sample_size=sample_size)
-    if pred_arm5_twin is not None:
-        if twin_canonical != expected_twin:
+    if arm5_twin is not None:
+        expected_twin = arm5_twin_canonical(cell_levels, sample_size=arm5_twin.sample_size)
+        if arm5_twin.canonical != expected_twin:
             raise ValueError(
-                f"Arm 5 twin mismatch: got {twin_canonical!r}, expected own twin {expected_twin!r}"
+                f"Arm 5 twin mismatch: got {arm5_twin.canonical!r}, "
+                f"expected own twin {expected_twin!r}"
             )
     return compute_comb50_reading(
-        y_test, pred_cell, pred_control, pred_arm5_twin=pred_arm5_twin
+        y_test,
+        pred_cell,
+        pred_control,
+        pred_arm5_twin=None if arm5_twin is None else arm5_twin.pred,
     )
 
 
@@ -780,20 +791,16 @@ def fit_linear_par_row(
     neighbor_nodes: Sequence[int],
     *,
     row_name: str = "L.par.c",
-    inner_neighbor_nodes: Sequence[Sequence[int]] | None = None,
-    inner_neighbor_fn: InnerNeighborFn | None = None,
+    inner_neighbors: Sequence[Sequence[int]] | InnerNeighborFn | None = None,
     fixed_c: float | None = None,
 ) -> LinearRowReading:
     """Plan R1 closed-form ridge-LOOCV on CPI in-neighbours' value lags times cross-fitted c."""
-    if (
-        fixed_c is None
-        and _requires_inner_neighbors(row_name)
-        and inner_neighbor_nodes is None
-        and inner_neighbor_fn is None
-    ):
+    inner_neighbor_nodes = None if callable(inner_neighbors) else inner_neighbors
+    inner_neighbor_fn = inner_neighbors if callable(inner_neighbors) else None
+    if fixed_c is None and _requires_inner_neighbors(row_name) and inner_neighbors is None:
         raise ValueError(
-            f"{row_name!r} uses label-dependent edges; pass inner_neighbor_nodes or "
-            "inner_neighbor_fn so cross-fit splits never reuse outer-fold selections"
+            f"{row_name!r} uses label-dependent edges; pass inner_neighbors (5 per-split "
+            "sequences or an InnerNeighborFn) so cross-fit splits never reuse outer-fold selections"
         )
     y_tr = _as_1d_f64(fold.y_train, "y_train")
     y_te = _as_1d_f64(fold.y_test, "y_test")
@@ -877,7 +884,7 @@ def fit_linear_rand_row(
             fold,
             nodes,
             row_name=f"{row_name}:draw{d}",
-            inner_neighbor_nodes=(
+            inner_neighbors=(
                 None if inner_draw_neighbor_sets is None else inner_draw_neighbor_sets[d]
             ),
             fixed_c=fixed_c,
@@ -1331,16 +1338,22 @@ def _pair_seed_outcomes(
     return summarize_paired_deltas(deltas), n_failed
 
 
+@dataclass(frozen=True)
+class CrossSizeSpec:
+    """Identity and pairing specification for cross-sample-size comparisons (B-block)."""
+
+    generator: str
+    regime: str | None = None
+    sample_size_a: int | None = None
+    sample_size_b: int | None = None
+    metric: str = "mse"
+    subtract_b_from_a: bool = True
+
+
 def pair_cross_size_outcomes(
     rows_a: Mapping[int, SeedOutcome],
     rows_b: Mapping[int, SeedOutcome],
-    *,
-    generator: str,
-    regime: str | None = None,
-    sample_size_a: int | None = None,
-    sample_size_b: int | None = None,
-    metric: str = "mse",
-    subtract_b_from_a: bool = True,
+    spec: CrossSizeSpec,
 ) -> tuple[PairedSummary, str, int]:
     """Pair outcomes across sample sizes B per A3 rule 8.2 with full record identity checks."""
     common_seeds = sorted(set(rows_a) & set(rows_b))
@@ -1348,9 +1361,9 @@ def pair_cross_size_outcomes(
     n_failed = 0
     for seed in common_seeds:
         ra, rb = rows_a[seed], rows_b[seed]
-        _validate_pair_record(ra, seed, generator, regime, sample_size_a)
-        _validate_pair_record(rb, seed, generator, ra.regime, sample_size_b)
-        if generator != "known1hop" and (
+        _validate_pair_record(ra, seed, spec.generator, spec.regime, spec.sample_size_a)
+        _validate_pair_record(rb, seed, spec.generator, ra.regime, spec.sample_size_b)
+        if spec.generator != "known1hop" and (
             not ra.heldout_sha256 or ra.heldout_sha256 != rb.heldout_sha256
         ):
             raise ValueError(
@@ -1360,12 +1373,12 @@ def pair_cross_size_outcomes(
         if ra.status != STATUS_OK or rb.status != STATUS_OK:
             n_failed += 1
             continue
-        va, vb = _metric_value(ra, metric), _metric_value(rb, metric)
+        va, vb = _metric_value(ra, spec.metric), _metric_value(rb, spec.metric)
         if va is None or vb is None:
             continue
-        deltas.append((va - vb) if subtract_b_from_a else (vb - va))
+        deltas.append((va - vb) if spec.subtract_b_from_a else (vb - va))
 
-    label = "different_heldout_rows" if generator == "known1hop" else "matched_heldout_sha256"
+    label = "different_heldout_rows" if spec.generator == "known1hop" else "matched_heldout_sha256"
     if not deltas and n_failed > 0:
         return PairedSummary(0, None, None, None, None, None, 0, STATUS_FAILED_FIT), label, n_failed
     return summarize_paired_deltas(deltas), label, n_failed
@@ -1377,10 +1390,10 @@ def cells_collapse_identical(
     generator: str,
     regime: str,
     *,
-    sample_size_a: int = 109,
-    sample_size_b: int = 109,
+    sample_sizes: tuple[int, int] = (109, 109),
 ) -> bool:
     """Return True iff two cells share identical fit keys AND forecast transform (e.g. xs != xr)."""
+    sample_size_a, sample_size_b = sample_sizes
     if sample_size_a != sample_size_b:
         return False
     can_a = lgr.canonicalize(levels_a)
@@ -1562,25 +1575,6 @@ def package_j_named_cells() -> dict[str, dict[str, str]]:
 
 
 @dataclass(frozen=True)
-class ComparisonResult:
-    """Legacy rev 1 comparison record (retained for compatibility until Commit C cleanup)."""
-
-    comparison_id: str
-    group: str
-    analysis_stage: int
-    cell_a_name: str
-    cell_a_canonical: str
-    cell_b_name: str
-    cell_b_canonical: str
-    generator: str
-    regime: str
-    metric: str
-    helpful_sign: int
-    summary: PairedSummary
-    n_failed_seeds: int
-
-
-@dataclass(frozen=True)
 class EffectSpec:
     """One frozen A4 rev 2 effect entry for effects.json (helpful = MSE(B) - MSE(A) > 0)."""
 
@@ -1741,15 +1735,15 @@ def _a4_j_arch_graph_var_size_effects(gen: str, reg: str) -> list[EffectSpec]:
                 )
             )
     for cell_name, cell_lv in B_BLOCK_CELLS.items():
-        for b_size in B_BLOCK_SIZES:
-            out.append(
-                _effect_entry(
-                    (f"PkgJ:size:{cell_name}@b{b_size}_vs_b109:{gen}:{reg}", "PkgJ", "size"),
-                    (f"{cell_name}@b{b_size}", cell_lv, b_size),
-                    (f"{cell_name}@b109", cell_lv, 109),
-                    (gen, reg),
-                )
+        out.extend(
+            _effect_entry(
+                (f"PkgJ:size:{cell_name}@b{b_size}_vs_b109:{gen}:{reg}", "PkgJ", "size"),
+                (f"{cell_name}@b{b_size}", cell_lv, b_size),
+                (f"{cell_name}@b109", cell_lv, 109),
+                (gen, reg),
             )
+            for b_size in B_BLOCK_SIZES
+        )
     return out
 
 
@@ -1904,7 +1898,7 @@ def _levels_from_canonical(canonical_str: str) -> dict[str, str]:
     parts = base.split(".")
     if len(parts) != 1 + len(lgr.FACTOR_ORDER) or parts[0] != "X":
         raise ValueError(f"malformed canonical string: {canonical_str!r}")
-    return {fac: val for fac, val in zip(lgr.FACTOR_ORDER, parts[1:], strict=True)}
+    return dict(zip(lgr.FACTOR_ORDER, parts[1:], strict=True))
 
 
 def _index_outcomes_by_size(
@@ -1972,8 +1966,7 @@ def evaluate_frozen_effects(
             lv_b,
             spec.generator,
             spec.regime,
-            sample_size_a=spec.cell_a_sample_size,
-            sample_size_b=spec.cell_b_sample_size,
+            sample_sizes=(spec.cell_a_sample_size, spec.cell_b_sample_size),
         ):
             results.append(EffectResult(spec, _IDENTITY_ZERO_SUMMARY, 0, (), STATUS_ALL_TIED, "identity_zero"))
             continue
@@ -1986,12 +1979,14 @@ def evaluate_frozen_effects(
             summary, p_label, n_failed = pair_cross_size_outcomes(
                 rows_a,
                 rows_b,
-                generator=spec.generator,
-                regime=spec.regime,
-                sample_size_a=spec.cell_a_sample_size,
-                sample_size_b=spec.cell_b_sample_size,
-                metric="mse",
-                subtract_b_from_a=False,
+                CrossSizeSpec(
+                    generator=spec.generator,
+                    regime=spec.regime,
+                    sample_size_a=spec.cell_a_sample_size,
+                    sample_size_b=spec.cell_b_sample_size,
+                    metric="mse",
+                    subtract_b_from_a=False,
+                ),
             )
         else:
             summary, n_failed = _pair_seed_outcomes(
@@ -2009,6 +2004,8 @@ def evaluate_frozen_effects(
 
 CONFIRM_SEEDS: tuple[int, ...] = tuple(range(11, 21))
 REPLICATION_SEEDS: tuple[int, ...] = tuple(range(21, 31))
+FLEET_REPLICATION_SEEDS: tuple[int, ...] = tuple(range(31, 41))
+_ALLOWED_REPLICATION_BLOCKS = frozenset({REPLICATION_SEEDS, FLEET_REPLICATION_SEEDS})
 
 NOISE_MAX = 1.02
 X_NOISE_MAX = 1.035
@@ -2223,6 +2220,7 @@ class LeadSpec:
 
     lead_id: str
     kind: str
+    family: str
     cell: str
     comparator: str
     generator: str
@@ -2232,20 +2230,16 @@ class LeadSpec:
     discovery_estimate: float
     discovery_ci_low: float | None
     discovery_ci_high: float | None
+    sample_size_a: int = 109
+    sample_size_b: int = 109
 
     def __post_init__(self) -> None:
+        if self.kind not in ("cell", "effect"):
+            raise ValueError(f"lead kind must be 'cell' or 'effect', got {self.kind!r}")
         if self.expected_sign not in (-1, 1):
             raise ValueError(f"expected_sign must be -1 or 1, got {self.expected_sign!r}")
         if not self.lead_id.strip():
             raise ValueError("lead_id must be non-empty")
-
-
-def _interval_wholly_helpful(summary: PairedSummary, helpful_sign: int) -> bool:
-    if summary.status not in (STATUS_OK, STATUS_ZERO_SE):
-        return False
-    if summary.ci_low is None or summary.ci_high is None:
-        return False
-    return (summary.ci_low > 0.0) if helpful_sign == 1 else (summary.ci_high < 0.0)
 
 
 def _xn_passes(
@@ -2254,7 +2248,7 @@ def _xn_passes(
     generator: str,
 ) -> bool:
     verdict = verdicts.get(cell)
-    if verdict is None:
+    if verdict is None or verdict.seeds != CONFIRM_SEEDS:
         return False
     gen_gates = verdict.per_generator_gates.get(generator)
     return gen_gates is not None and gen_gates.get("X-N") == VERDICT_PASS
@@ -2265,6 +2259,7 @@ def _select_cell_leads(verdicts: Mapping[str, ExploratoryCellVerdict]) -> list[L
         LeadSpec(
             lead_id=f"cell:{cell}",
             kind="cell",
+            family="cell",
             cell=cell,
             comparator="primary_control",
             generator=",".join(sorted(verdict.per_generator_gates)),
@@ -2280,111 +2275,73 @@ def _select_cell_leads(verdicts: Mapping[str, ExploratoryCellVerdict]) -> list[L
     ]
 
 
-def _select_loo_aoi_leads(
+def _effect_qualifies_as_lead(
+    res: EffectResult,
     verdicts: Mapping[str, ExploratoryCellVerdict],
-    loo_aoi_rows: Sequence[LooAoiRow],
-) -> list[LeadSpec]:
-    leads: list[LeadSpec] = []
-    for row in loo_aoi_rows:
-        if row.regime != "moderate":
-            continue
-        if _interval_wholly_helpful(row.loo, row.helpful_sign) and _xn_passes(
-            verdicts, row.hstar_cell, row.generator
-        ):
-            leads.append(
-                LeadSpec(
-                    lead_id=f"loo:{row.choice}:{row.generator}:{row.regime}",
-                    kind="loo",
-                    cell=row.hstar_cell,
-                    comparator=row.loo_cell,
-                    generator=row.generator,
-                    regime=row.regime,
-                    response="mse",
-                    expected_sign=row.helpful_sign,
-                    discovery_estimate=float(row.loo.mean or 0.0),
-                    discovery_ci_low=row.loo.ci_low,
-                    discovery_ci_high=row.loo.ci_high,
-                )
-            )
-        if _interval_wholly_helpful(row.aoi, row.helpful_sign) and _xn_passes(
-            verdicts, row.aoi_cell, row.generator
-        ):
-            leads.append(
-                LeadSpec(
-                    lead_id=f"aoi:{row.choice}:{row.generator}:{row.regime}",
-                    kind="aoi",
-                    cell=row.aoi_cell,
-                    comparator=row.aoi_base_cell,
-                    generator=row.generator,
-                    regime=row.regime,
-                    response="mse",
-                    expected_sign=row.helpful_sign,
-                    discovery_estimate=float(row.aoi.mean or 0.0),
-                    discovery_ci_low=row.aoi.ci_low,
-                    discovery_ci_high=row.aoi.ci_high,
-                )
-            )
-    return leads
+) -> bool:
+    spec = res.spec
+    if spec.regime != "moderate":
+        return False
+    if not _ci_strictly_positive(res.summary):
+        return False
+    if not _xn_passes(verdicts, spec.cell_a_canonical, spec.generator):
+        return False
+    if (
+        res.summary.k != len(CONFIRM_SEEDS)
+        or res.n_failed_seeds != 0
+        or set(res.seeds_observed) != set(CONFIRM_SEEDS)
+    ):
+        return False
+    return res.tie_status == STATUS_OK
 
 
-def _select_j_contrast_leads(
+def _select_frozen_effect_leads(
     verdicts: Mapping[str, ExploratoryCellVerdict],
-    j_comparisons: Sequence[ComparisonResult],
-    primary_control_by_cell_gen: Mapping[tuple[str, str], tuple[PairedSummary, int]] | None,
+    effect_results: Sequence[EffectResult],
 ) -> list[LeadSpec]:
-    leads: list[LeadSpec] = []
-    for comp in j_comparisons:
-        if (
-            comp.regime != "moderate"
-            or not _interval_wholly_helpful(comp.summary, comp.helpful_sign)
-            or not _xn_passes(verdicts, comp.cell_a_canonical, comp.generator)
-        ):
-            continue
-        if comp.group != "primary_control":
-            pc_entry = (
-                None
-                if primary_control_by_cell_gen is None
-                else primary_control_by_cell_gen.get((comp.cell_a_canonical, comp.generator))
-            )
-            if pc_entry is None or not _interval_wholly_helpful(pc_entry[0], pc_entry[1]):
-                continue
-        leads.append(
-            LeadSpec(
-                lead_id=f"j_contrast:{comp.comparison_id}:{comp.generator}:{comp.regime}",
-                kind="j_contrast",
-                cell=comp.cell_a_canonical,
-                comparator=comp.cell_b_canonical,
-                generator=comp.generator,
-                regime=comp.regime,
-                response=comp.metric,
-                expected_sign=comp.helpful_sign,
-                discovery_estimate=float(comp.summary.mean or 0.0),
-                discovery_ci_low=comp.summary.ci_low,
-                discovery_ci_high=comp.summary.ci_high,
-            )
+    return [
+        LeadSpec(
+            lead_id=res.spec.effect_id,
+            kind="effect",
+            family=res.spec.family,
+            cell=res.spec.cell_a_canonical,
+            comparator=res.spec.cell_b_canonical,
+            generator=res.spec.generator,
+            regime=res.spec.regime,
+            response=res.spec.response,
+            expected_sign=1,
+            discovery_estimate=float(res.summary.mean or 0.0),
+            discovery_ci_low=res.summary.ci_low,
+            discovery_ci_high=res.summary.ci_high,
+            sample_size_a=res.spec.cell_a_sample_size,
+            sample_size_b=res.spec.cell_b_sample_size,
         )
-    return leads
+        for res in effect_results
+        if _effect_qualifies_as_lead(res, verdicts)
+    ]
 
 
 def select_discovery_leads(
     verdicts: Mapping[str, ExploratoryCellVerdict],
     *,
-    loo_aoi_rows: Sequence[LooAoiRow] = (),
-    j_comparisons: Sequence[ComparisonResult] = (),
-    primary_control_by_cell_gen: Mapping[tuple[str, str], tuple[PairedSummary, int]] | None = None,
+    effect_results: Sequence[EffectResult] = (),
 ) -> tuple[LeadSpec, ...]:
-    """Select leads on discovery seeds 11-20 per A4 section 4 item 7."""
+    """Select cell and frozen-effect leads on exact CONFIRM_SEEDS 11-20 per A4 rev 2 4.8.3-4.8.4."""
+    for cell, verdict in verdicts.items():
+        if verdict.seeds != CONFIRM_SEEDS:
+            raise ValueError(
+                f"discovery verdicts for {cell!r} used seeds {verdict.seeds} != CONFIRM_SEEDS"
+            )
     leads = [
         *_select_cell_leads(verdicts),
-        *_select_loo_aoi_leads(verdicts, loo_aoi_rows),
-        *_select_j_contrast_leads(verdicts, j_comparisons, primary_control_by_cell_gen),
+        *_select_frozen_effect_leads(verdicts, effect_results),
     ]
     return tuple(sorted(leads, key=lambda ld: ld.lead_id))
 
 
 @dataclass(frozen=True)
 class ReplicationInput:
-    """Replication-seed paired differences for one frozen lead."""
+    """Replication-seed paired differences for one frozen effect lead (one delta per unique seed)."""
 
     lead_id: str
     seeds: tuple[int, ...]
@@ -2394,11 +2351,18 @@ class ReplicationInput:
     def __post_init__(self) -> None:
         if self.expected_sign not in (-1, 1):
             raise ValueError(f"expected_sign must be -1 or 1, got {self.expected_sign!r}")
+        if len(set(self.seeds)) != len(self.seeds):
+            raise ValueError(f"duplicate seeds in ReplicationInput for {self.lead_id!r}")
+        if len(self.deltas) != len(self.seeds):
+            raise ValueError(
+                f"ReplicationInput for {self.lead_id!r} has {len(self.deltas)} deltas "
+                f"for {len(self.seeds)} seeds"
+            )
 
 
 @dataclass(frozen=True)
 class HolmLeadResult:
-    """One lead's one-sided replication t-test and Holm-adjusted decision."""
+    """One effect lead's one-sided replication t-test and Holm-adjusted decision."""
 
     lead_id: str
     k: int
@@ -2409,15 +2373,29 @@ class HolmLeadResult:
     status: str
 
 
-def _one_sided_t_test(deltas: Sequence[float], expected_sign: int) -> tuple[int, float | None, float | None, float]:
+@dataclass(frozen=True)
+class CellReplicationResult:
+    """One cell lead's A3 gate-conjunction replication outcome (outside Holm, A4 4.8.7)."""
+
+    lead_id: str
+    cell: str
+    status: str
+    verdict: ExploratoryCellVerdict | None
+
+
+def _one_sided_t_test(
+    deltas: Sequence[float],
+    expected_sign: int,
+) -> tuple[int, float | None, float | None, float]:
     vals = [float(expected_sign) * float(v) for v in deltas]
     if any(not math.isfinite(v) for v in vals):
         raise ValueError("replication deltas must be finite")
     k = len(vals)
     if k < 2:
         return k, (_exact_mean(vals) if k == 1 else None), None, 1.0
-    mean_v = _exact_mean(vals)
-    sd_v = float(np.std(np.asarray(vals, dtype=np.float64), ddof=1))
+    is_constant = all(v == vals[0] for v in vals)
+    mean_v = vals[0] if is_constant else _exact_mean(vals)
+    sd_v = 0.0 if is_constant else float(np.std(np.asarray(vals, dtype=np.float64), ddof=1))
     if sd_v == 0.0:
         if mean_v > 0.0:
             return k, mean_v, math.inf, 0.0
@@ -2427,34 +2405,44 @@ def _one_sided_t_test(deltas: Sequence[float], expected_sign: int) -> tuple[int,
     return k, mean_v, t_stat, p_val
 
 
+def holm_adjust_pvalues(p_values: Sequence[float]) -> tuple[float, ...]:
+    """Holm step-down adjusted p-values (monotonic running maximum, clipped to [0, 1])."""
+    if not p_values:
+        return ()
+    m = len(p_values)
+    order = sorted(range(m), key=lambda i: p_values[i])
+    adjusted = [1.0] * m
+    running_max = 0.0
+    for rank, idx in enumerate(order):
+        scaled = (m - rank) * float(p_values[idx])
+        running_max = min(1.0, max(running_max, scaled))
+        adjusted[idx] = running_max
+    return tuple(adjusted)
+
+
 def holm_one_sided_test(
     inputs: Sequence[ReplicationInput],
     *,
     alpha: float = HOLM_ALPHA,
+    min_folds: int = 2,
 ) -> tuple[HolmLeadResult, ...]:
-    """Holm step-down one-sided test at alpha across the frozen lead list (original sign)."""
+    """Holm step-down one-sided test at alpha across frozen effect leads (original sign)."""
     if not (0.0 < alpha < 1.0):
         raise ValueError(f"alpha must be in (0, 1), got {alpha!r}")
     if not inputs:
         return ()
 
-    raw_stats = [
-        (inp.lead_id, *_one_sided_t_test(inp.deltas, inp.expected_sign))
-        for inp in inputs
-    ]
-    m = len(raw_stats)
-    order = sorted(range(m), key=lambda i: (raw_stats[i][4], raw_stats[i][0]))
-    p_adj_by_idx: dict[int, float] = {}
-    running_max = 0.0
-    for rank, idx in enumerate(order):
-        scaled = (m - rank) * raw_stats[idx][4]
-        running_max = min(1.0, max(running_max, scaled))
-        p_adj_by_idx[idx] = running_max
+    raw_stats: list[tuple[str, int, float | None, float | None, float]] = []
+    for inp in inputs:
+        if len(inp.deltas) < min_folds:
+            raw_stats.append((inp.lead_id, len(inp.deltas), None, None, 1.0))
+        else:
+            raw_stats.append((inp.lead_id, *_one_sided_t_test(inp.deltas, inp.expected_sign)))
 
+    p_adj_all = holm_adjust_pvalues([row[4] for row in raw_stats])
     out: list[HolmLeadResult] = []
-    for idx, (lead_id, k, mean_v, t_stat, p_val) in enumerate(raw_stats):
-        p_adj = p_adj_by_idx[idx]
-        replicated = k >= 2 and p_adj <= alpha
+    for (lead_id, k, mean_v, t_stat, p_val), p_adj in zip(raw_stats, p_adj_all, strict=True):
+        replicated = k >= min_folds and p_adj <= alpha
         out.append(
             HolmLeadResult(
                 lead_id=lead_id,
@@ -2488,36 +2476,57 @@ def _canonical_json_bytes(obj: object) -> bytes:
 
 @dataclass(frozen=True)
 class SealedLeadList:
-    """Content-addressed sealed lead-list artifact committed before reading seeds 21-30."""
+    """Content-addressed sealed leads.json artifact bound to effects.json and discovery bundles."""
 
     artifact_dir: Path
     content_path: Path
     manifest_path: Path
     lead_list_sha256: str
-    source_bundle_sha256: str
+    effects_sha256: str
+    discovery_bundle_digests: Mapping[str, str]
     discovery_seeds: tuple[int, ...]
     replication_seeds: tuple[int, ...]
     leads: tuple[LeadSpec, ...]
+
+
+def _validate_bundle_digests(digests: Mapping[str, str]) -> dict[str, str]:
+    if not digests:
+        raise LeadListError("discovery_bundle_digests must be non-empty")
+    out: dict[str, str] = {}
+    for name, sha in sorted(digests.items()):
+        if not name.strip() or not _is_hex64(str(sha)):
+            raise LeadListError(f"invalid discovery bundle digest for {name!r}: {sha!r}")
+        out[str(name)] = str(sha)
+    return out
 
 
 def seal_lead_list(
     artifact_dir: Path,
     leads: Sequence[LeadSpec],
     *,
-    source_bundle_sha256: str,
-    discovery_seeds: Sequence[int] = CONFIRM_SEEDS,
-    replication_seeds: Sequence[int] = REPLICATION_SEEDS,
+    effects_sha256: str,
+    discovery_bundle_digests: Mapping[str, str],
+    seed_blocks: tuple[Sequence[int], Sequence[int]] = (CONFIRM_SEEDS, REPLICATION_SEEDS),
 ) -> SealedLeadList:
-    """Write a content-addressed sealed lead-list artifact and manifest atomically."""
-    if not _is_hex64(source_bundle_sha256):
-        raise LeadListError(f"source_bundle_sha256 must be 64-char hex, got {source_bundle_sha256!r}")
-    out_dir = Path(artifact_dir)
-    _check_outside_repo(out_dir)
+    """Write a content-addressed sealed leads artifact atomically, refusing overwrite."""
+    if not _is_hex64(effects_sha256):
+        raise LeadListError(f"effects_sha256 must be 64-char hex, got {effects_sha256!r}")
+    bundles = _validate_bundle_digests(discovery_bundle_digests)
 
+    discovery_seeds, replication_seeds = seed_blocks
     disc_tuple = tuple(int(s) for s in discovery_seeds)
     rep_tuple = tuple(int(s) for s in replication_seeds)
-    if set(disc_tuple) & set(rep_tuple):
-        raise LeadListError("discovery_seeds and replication_seeds must be disjoint")
+    if disc_tuple != CONFIRM_SEEDS:
+        raise LeadListError(f"discovery_seeds must be CONFIRM_SEEDS 11..20, got {disc_tuple}")
+    if rep_tuple not in _ALLOWED_REPLICATION_BLOCKS:
+        raise LeadListError(
+            f"replication_seeds must be 21..30 or 31..40, got {rep_tuple}"
+        )
+
+    out_dir = Path(artifact_dir)
+    _check_outside_repo(out_dir)
+    if out_dir.exists():
+        raise LeadListError(f"refusing to overwrite existing sealed lead list: {out_dir}")
 
     sorted_leads = tuple(sorted(leads, key=lambda ld: ld.lead_id))
     lead_ids = [ld.lead_id for ld in sorted_leads]
@@ -2526,19 +2535,21 @@ def seal_lead_list(
 
     payload = {
         "schema_version": LEAD_LIST_SCHEMA_VERSION,
-        "source_bundle_sha256": source_bundle_sha256,
+        "effects_sha256": effects_sha256,
+        "discovery_bundle_digests": bundles,
         "discovery_seeds": list(disc_tuple),
         "replication_seeds": list(rep_tuple),
         "leads": [asdict(ld) for ld in sorted_leads],
     }
     payload_bytes = _canonical_json_bytes(payload)
     digest = hashlib.sha256(payload_bytes).hexdigest()
-    filename = f"lead_list.{digest}.json"
+    filename = f"leads.{digest}.json"
     manifest = {
         "schema_version": LEAD_LIST_SCHEMA_VERSION,
         "lead_list_filename": filename,
         "lead_list_sha256": digest,
-        "source_bundle_sha256": source_bundle_sha256,
+        "effects_sha256": effects_sha256,
+        "discovery_bundle_digests": bundles,
         "discovery_seeds": list(disc_tuple),
         "replication_seeds": list(rep_tuple),
         "n_leads": len(sorted_leads),
@@ -2552,15 +2563,14 @@ def seal_lead_list(
     stage_dir.mkdir(parents=True, exist_ok=False)
     (stage_dir / filename).write_bytes(payload_bytes)
     (stage_dir / "lead_list_manifest.json").write_bytes(manifest_bytes)
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
     stage_dir.rename(out_dir)
     return SealedLeadList(
         artifact_dir=out_dir,
         content_path=out_dir / filename,
         manifest_path=out_dir / "lead_list_manifest.json",
         lead_list_sha256=digest,
-        source_bundle_sha256=source_bundle_sha256,
+        effects_sha256=effects_sha256,
+        discovery_bundle_digests=MappingProxyType(bundles),
         discovery_seeds=disc_tuple,
         replication_seeds=rep_tuple,
         leads=sorted_leads,
@@ -2572,6 +2582,7 @@ def _parse_lead_spec(raw: Mapping[str, object]) -> LeadSpec:
         return LeadSpec(
             lead_id=str(raw["lead_id"]),
             kind=str(raw["kind"]),
+            family=str(raw["family"]),
             cell=str(raw["cell"]),
             comparator=str(raw["comparator"]),
             generator=str(raw["generator"]),
@@ -2585,6 +2596,8 @@ def _parse_lead_spec(raw: Mapping[str, object]) -> LeadSpec:
             discovery_ci_high=(
                 None if raw["discovery_ci_high"] is None else float(cast(float, raw["discovery_ci_high"]))
             ),
+            sample_size_a=int(cast(int, raw.get("sample_size_a", 109))),
+            sample_size_b=int(cast(int, raw.get("sample_size_b", 109))),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise LeadListError(f"malformed lead entry in sealed lead list: {exc}") from exc
@@ -2592,8 +2605,10 @@ def _parse_lead_spec(raw: Mapping[str, object]) -> LeadSpec:
 
 def _read_verified_manifest(
     bdir: Path,
-    expected_sha256: str | None,
+    expected_sha256: str,
 ) -> tuple[Path, dict[str, object], str, str]:
+    if not _is_hex64(expected_sha256):
+        raise LeadListError(f"expected_sha256 must be 64-char hex, got {expected_sha256!r}")
     mpath = bdir / "lead_list_manifest.json"
     if not mpath.is_file():
         raise LeadListError(f"missing sealed lead-list manifest: {mpath}")
@@ -2604,23 +2619,23 @@ def _read_verified_manifest(
 
     digest = str(manifest.get("lead_list_sha256", ""))
     filename = str(manifest.get("lead_list_filename", ""))
-    if not _is_hex64(digest):
-        raise LeadListError(f"invalid lead_list_sha256 in manifest: {digest!r}")
-    if filename != f"lead_list.{digest}.json":
-        raise LeadListError(f"content filename {filename!r} does not match digest {digest!r}")
-    if expected_sha256 is not None and digest != expected_sha256:
+    if not _is_hex64(digest) or digest != expected_sha256:
         raise LeadListError(
             f"sealed lead-list digest {digest!r} != committed expected_sha256 {expected_sha256!r}"
         )
+    if filename != f"leads.{digest}.json":
+        raise LeadListError(f"content filename {filename!r} does not match digest {digest!r}")
     return mpath, manifest, digest, filename
 
 
 def load_and_verify_lead_list(
     artifact_dir: Path,
     *,
-    expected_sha256: str | None = None,
+    expected_sha256: str,
+    expected_effects_sha256: str | None = None,
+    expected_discovery_bundle_digests: Mapping[str, str] | None = None,
 ) -> SealedLeadList:
-    """Load and authenticate a content-addressed sealed lead-list artifact; refuse any tampering."""
+    """Authenticate a sealed lead-list artifact against an independently committed SHA-256."""
     bdir = Path(artifact_dir)
     mpath, manifest, digest, filename = _read_verified_manifest(bdir, expected_sha256)
     cpath = bdir / filename
@@ -2643,15 +2658,31 @@ def load_and_verify_lead_list(
 
     disc = tuple(int(s) for s in cast(Sequence[int], payload.get("discovery_seeds", ())))
     rep = tuple(int(s) for s in cast(Sequence[int], payload.get("replication_seeds", ())))
-    src_sha = str(payload.get("source_bundle_sha256", ""))
-    if src_sha != str(manifest.get("source_bundle_sha256", "")):
-        raise LeadListError("source_bundle_sha256 disagrees between manifest and payload")
+    if disc != CONFIRM_SEEDS or rep not in _ALLOWED_REPLICATION_BLOCKS:
+        raise LeadListError(f"invalid seed blocks in sealed lead list: disc={disc}, rep={rep}")
+    eff_sha = str(payload.get("effects_sha256", ""))
+    if not _is_hex64(eff_sha) or eff_sha != str(manifest.get("effects_sha256", "")):
+        raise LeadListError("effects_sha256 disagrees between manifest and payload")
+    if expected_effects_sha256 is not None and eff_sha != expected_effects_sha256:
+        raise LeadListError(
+            f"effects_sha256 {eff_sha!r} != committed expected_effects_sha256 {expected_effects_sha256!r}"
+        )
+    bundles = _validate_bundle_digests(
+        cast(Mapping[str, str], payload.get("discovery_bundle_digests", {}))
+    )
+    if bundles != manifest.get("discovery_bundle_digests"):
+        raise LeadListError("discovery_bundle_digests disagree between manifest and payload")
+    if expected_discovery_bundle_digests is not None and bundles != dict(
+        expected_discovery_bundle_digests
+    ):
+        raise LeadListError("discovery_bundle_digests disagree with committed publication digests")
     return SealedLeadList(
         artifact_dir=bdir,
         content_path=cpath,
         manifest_path=mpath,
         lead_list_sha256=digest,
-        source_bundle_sha256=src_sha,
+        effects_sha256=eff_sha,
+        discovery_bundle_digests=MappingProxyType(bundles),
         discovery_seeds=disc,
         replication_seeds=rep,
         leads=leads,
@@ -2659,54 +2690,296 @@ def load_and_verify_lead_list(
 
 
 @dataclass(frozen=True)
+class ReplicationApproval:
+    """Committed user approval and sealed lead-list digest required to dispatch replication fits."""
+
+    approved: bool
+    approval_digest: str
+    lead_list_sha256: str
+    lead_list_dir: Path
+    expected_effects_sha256: str | None = None
+    expected_discovery_bundle_digests: Mapping[str, str] | None = None
+
+
+ALL_REPLICATION_SEEDS: tuple[int, ...] = (*REPLICATION_SEEDS, *FLEET_REPLICATION_SEEDS)
+
+
+def _control_identifiers_for_generator(generator: str, *, sample_size: int = 109) -> set[str]:
+    ctrl_name = lgr.primary_control_for(generator)
+    ctrl_lv = lgr.make_levels(G="m") if ctrl_name == "A00" else lgr.make_levels(G="c")
+    return {
+        ctrl_name,
+        lgr.canonical_string(ctrl_lv),
+        lgr.canonical_string(ctrl_lv, sample_size=sample_size),
+    }
+
+
+def allowed_replication_cells_for_generator(
+    sealed: SealedLeadList,
+    generator: str,
+    *,
+    sample_size: int = 109,
+) -> frozenset[str]:
+    """Return every endpoint cell and primary control permitted on replication for ``generator``."""
+    allowed: set[str] = set()
+    for lead in sealed.leads:
+        gens = tuple(g.strip() for g in lead.generator.split(",") if g.strip())
+        if generator not in gens:
+            continue
+        matched_size = False
+        if lead.sample_size_a == sample_size:
+            allowed.add(lead.cell)
+            allowed.add(lead.cell.split("@", 1)[0])
+            matched_size = True
+        if lead.kind == "effect" and lead.sample_size_b == sample_size:
+            allowed.add(lead.comparator)
+            allowed.add(lead.comparator.split("@", 1)[0])
+            matched_size = True
+        if matched_size:
+            allowed.update(_control_identifiers_for_generator(generator, sample_size=sample_size))
+    return frozenset(allowed)
+
+
+@dataclass(frozen=True)
+class DispatchRequest:
+    """Work-unit attributes checked by the A4 4.8.6 replication dispatch gate."""
+
+    seed: int
+    cell: str
+    generator: str
+    canonical_cell: str = ""
+    sample_size: int = 109
+    unit_kind: str = ""
+
+
+class _WorkUnitLike(Protocol):
+    seed: int
+    cell: str
+    generator: str
+
+
+def check_replication_dispatch(
+    request: DispatchRequest,
+    *,
+    approval: ReplicationApproval | None,
+    replication_seeds: Sequence[int] = ALL_REPLICATION_SEEDS,
+) -> SealedLeadList | None:
+    """Enforce A4 4.8.6 dispatch gate: refuse any replication-block fit without approval and listed cell."""
+    seed = int(request.seed)
+    if seed not in set(replication_seeds):
+        return None
+    if approval is None or not approval.approved:
+        raise LeadListError(
+            f"refusing replication dispatch at seed={seed}: user approval is not recorded"
+        )
+    if not _is_hex64(approval.approval_digest):
+        raise LeadListError(f"invalid approval_digest: {approval.approval_digest!r}")
+    sealed = load_and_verify_lead_list(
+        approval.lead_list_dir,
+        expected_sha256=approval.lead_list_sha256,
+        expected_effects_sha256=approval.expected_effects_sha256,
+        expected_discovery_bundle_digests=approval.expected_discovery_bundle_digests,
+    )
+    if seed not in set(sealed.replication_seeds):
+        raise LeadListError(f"seed {seed} is not in sealed replication_seeds {sealed.replication_seeds}")
+    allowed = allowed_replication_cells_for_generator(
+        sealed, request.generator, sample_size=request.sample_size
+    )
+    if request.unit_kind == "head" and request.cell == "head_only" and allowed:
+        return sealed
+    candidates = {request.cell}
+    if request.canonical_cell:
+        candidates.add(request.canonical_cell)
+    if not (candidates & allowed):
+        raise LeadListError(
+            f"refusing replication dispatch for unlisted cell {request.cell!r} "
+            f"(canonical={request.canonical_cell!r}, n_train={request.sample_size}) "
+            f"on generator {request.generator!r}"
+        )
+    return sealed
+
+
+def verify_work_unit_for_replication(
+    unit: _WorkUnitLike,
+    *,
+    approval: ReplicationApproval | None,
+    replication_seeds: Sequence[int] = ALL_REPLICATION_SEEDS,
+) -> SealedLeadList | None:
+    """Duck-typed replication dispatch guard for lg_experiment.WorkUnit execution boundaries."""
+    req = DispatchRequest(
+        seed=int(unit.seed),
+        cell=str(unit.cell),
+        generator=str(unit.generator),
+        canonical_cell=str(getattr(unit, "canonical_cell", "")),
+        sample_size=int(getattr(unit, "n_train", 109)),
+        unit_kind=str(getattr(unit, "kind", "")),
+    )
+    return check_replication_dispatch(req, approval=approval, replication_seeds=replication_seeds)
+
+
+@dataclass(frozen=True)
 class ReplicationReport:
-    """Replication report over a verified sealed lead list (non-replicated leads never dropped)."""
+    """Replication report keeping effect leads (Holm) and cell leads (A3 gates) strictly apart."""
 
     lead_list_sha256: str
     alpha: float
-    n_leads: int
-    n_replicated: int
-    n_not_replicated: int
-    results: tuple[HolmLeadResult, ...]
+    n_effect_leads: int
+    n_effects_replicated: int
+    n_effects_not_replicated: int
+    effect_results: tuple[HolmLeadResult, ...]
+    n_cell_leads: int
+    n_cells_replicated: int
+    n_cells_not_replicated: int
+    cell_results: tuple[CellReplicationResult, ...]
+
+
+def _reconstruct_effect_from_outcomes(
+    lead: LeadSpec,
+    rep_seeds: tuple[int, ...],
+    indexed_out: Mapping[tuple[str, str, str, int], dict[int, SeedOutcome]],
+) -> ReplicationInput:
+    rows_a = indexed_out.get((lead.cell, lead.generator, lead.regime, lead.sample_size_a), {})
+    rows_b = indexed_out.get((lead.comparator, lead.generator, lead.regime, lead.sample_size_b), {})
+    deltas: list[float] = []
+    valid_seeds: list[int] = []
+    same_size = lead.sample_size_a == lead.sample_size_b
+    for s in rep_seeds:
+        ra, rb = rows_a.get(s), rows_b.get(s)
+        if ra is None or rb is None:
+            continue
+        _validate_pair_record(ra, s, lead.generator, lead.regime, lead.sample_size_a)
+        _validate_pair_record(rb, s, lead.generator, lead.regime, lead.sample_size_b)
+        if same_size:
+            if ra.fold_sha256 != rb.fold_sha256:
+                raise LeadListError(f"fold_sha256 mismatch for {lead.lead_id!r} at seed {s}")
+        elif lead.generator != "known1hop":
+            if ra.heldout_sha256 is None or rb.heldout_sha256 is None:
+                raise LeadListError(f"missing heldout_sha256 for cross-size {lead.lead_id!r} seed {s}")
+            if ra.heldout_sha256 != rb.heldout_sha256:
+                raise LeadListError(f"heldout_sha256 mismatch for {lead.lead_id!r} at seed {s}")
+        if ra.status != STATUS_OK or rb.status != STATUS_OK:
+            continue
+        va, vb = _metric_value(ra, "mse"), _metric_value(rb, "mse")
+        if va is not None and vb is not None:
+            deltas.append(vb - va)
+            valid_seeds.append(s)
+    return ReplicationInput(lead.lead_id, tuple(valid_seeds), deltas, lead.expected_sign)
+
+
+def _build_effect_replication_inputs(
+    effect_leads: Sequence[LeadSpec],
+    rep_seeds: tuple[int, ...],
+    effect_observations: Mapping[str, ReplicationInput] | None,
+    effect_outcomes: Sequence[SeedOutcome] | None,
+) -> list[ReplicationInput]:
+    indexed_out = None if effect_outcomes is None else _index_outcomes_by_size(effect_outcomes)
+    expected_set = set(rep_seeds)
+    inputs: list[ReplicationInput] = []
+    for lead in effect_leads:
+        if effect_observations is not None and lead.lead_id in effect_observations:
+            obs = effect_observations[lead.lead_id]
+            if set(obs.seeds) != expected_set:
+                raise LeadListError(
+                    f"lead {lead.lead_id!r} replication seeds {sorted(obs.seeds)} != "
+                    f"sealed replication_seeds {sorted(expected_set)}"
+                )
+            if obs.expected_sign != lead.expected_sign:
+                raise LeadListError(
+                    f"lead {lead.lead_id!r} expected_sign {obs.expected_sign} != sealed {lead.expected_sign}"
+                )
+            inputs.append(obs)
+        elif indexed_out is not None:
+            inputs.append(_reconstruct_effect_from_outcomes(lead, rep_seeds, indexed_out))
+        else:
+            inputs.append(ReplicationInput(lead.lead_id, (), (), lead.expected_sign))
+    return inputs
+
+
+def _evaluate_cell_lead_replications(
+    cell_leads: Sequence[LeadSpec],
+    rep_seeds: tuple[int, ...],
+    cell_outcomes: Sequence[SeedOutcome] | None,
+    control_for_generator: Mapping[str, str] | None,
+) -> tuple[CellReplicationResult, ...]:
+    if not cell_leads:
+        return ()
+    if cell_outcomes is None:
+        return tuple(
+            CellReplicationResult(ld.lead_id, ld.cell, "gates_not_replicated", None)
+            for ld in cell_leads
+        )
+    cell_gens = {
+        ld.cell: tuple(g.strip() for g in ld.generator.split(",") if g.strip())
+        for ld in cell_leads
+    }
+    verdicts = evaluate_exploratory_verdicts(
+        cell_outcomes,
+        cell_generators=cell_gens,
+        control_for_generator=control_for_generator,
+        expected_seeds=rep_seeds,
+    )
+    return tuple(
+        CellReplicationResult(
+            lead_id=ld.lead_id,
+            cell=ld.cell,
+            status=(
+                "gates_replicated" if verdicts[ld.cell].exploratory_supported else "gates_not_replicated"
+            ),
+            verdict=verdicts[ld.cell],
+        )
+        for ld in cell_leads
+    )
+
+
+@dataclass(frozen=True)
+class ReplicationEvidence:
+    """Replication-block observations for frozen effect leads and cell leads."""
+
+    effect_observations: Mapping[str, ReplicationInput] | None = None
+    effect_outcomes: Sequence[SeedOutcome] | None = None
+    cell_outcomes: Sequence[SeedOutcome] | None = None
+    control_for_generator: Mapping[str, str] | None = None
 
 
 def evaluate_replication(
     lead_list_dir: Path,
-    replication_observations: Mapping[str, ReplicationInput],
     *,
-    expected_sha256: str | None = None,
+    expected_sha256: str,
+    evidence: ReplicationEvidence,
     alpha: float = HOLM_ALPHA,
 ) -> ReplicationReport:
-    """Verify the sealed lead list, enforce replication seed set, and run Holm one-sided .05."""
+    """Authenticate sealed lead list, test effect leads via Holm .05 (10/10 folds) and cell leads via A3 gates."""
     sealed = load_and_verify_lead_list(lead_list_dir, expected_sha256=expected_sha256)
-    expected_rep_set = set(sealed.replication_seeds)
+    effect_leads = tuple(ld for ld in sealed.leads if ld.kind == "effect")
+    cell_leads = tuple(ld for ld in sealed.leads if ld.kind == "cell")
 
-    ordered_inputs: list[ReplicationInput] = []
-    for lead in sealed.leads:
-        obs = replication_observations.get(lead.lead_id)
-        if obs is None:
-            ordered_inputs.append(
-                ReplicationInput(lead.lead_id, sealed.replication_seeds, (), lead.expected_sign)
-            )
-            continue
-        if set(obs.seeds) != expected_rep_set:
-            raise LeadListError(
-                f"lead {lead.lead_id!r} replication seeds {sorted(obs.seeds)} != "
-                f"sealed replication_seeds {sorted(expected_rep_set)}"
-            )
-        if obs.expected_sign != lead.expected_sign:
-            raise LeadListError(
-                f"lead {lead.lead_id!r} expected_sign {obs.expected_sign} != sealed {lead.expected_sign}"
-            )
-        ordered_inputs.append(obs)
-
-    holm_results = holm_one_sided_test(ordered_inputs, alpha=alpha)
-    n_rep = sum(1 for r in holm_results if r.status == "replicated")
+    eff_inputs = _build_effect_replication_inputs(
+        effect_leads,
+        sealed.replication_seeds,
+        evidence.effect_observations,
+        evidence.effect_outcomes,
+    )
+    # Require all 10 replication folds ok on effect leads; incomplete effects stay in Holm with p=1.0.
+    effect_results = holm_one_sided_test(
+        eff_inputs, alpha=alpha, min_folds=len(sealed.replication_seeds)
+    )
+    cell_results = _evaluate_cell_lead_replications(
+        cell_leads,
+        sealed.replication_seeds,
+        evidence.cell_outcomes,
+        evidence.control_for_generator,
+    )
+    n_eff_rep = sum(1 for r in effect_results if r.status == "replicated")
+    n_cell_rep = sum(1 for r in cell_results if r.status == "gates_replicated")
     return ReplicationReport(
         lead_list_sha256=sealed.lead_list_sha256,
         alpha=alpha,
-        n_leads=len(holm_results),
-        n_replicated=n_rep,
-        n_not_replicated=len(holm_results) - n_rep,
-        results=holm_results,
+        n_effect_leads=len(effect_results),
+        n_effects_replicated=n_eff_rep,
+        n_effects_not_replicated=len(effect_results) - n_eff_rep,
+        effect_results=effect_results,
+        n_cell_leads=len(cell_results),
+        n_cells_replicated=n_cell_rep,
+        n_cells_not_replicated=len(cell_results) - n_cell_rep,
+        cell_results=cell_results,
     )

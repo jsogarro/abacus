@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import math
 from pathlib import Path
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -145,16 +147,14 @@ class Group1PairReadingsTests(unittest.TestCase):
                     y,
                     pred_cell,
                     pred_ctrl,
-                    twin_canonical=base_twin_can,
-                    pred_arm5_twin=pred_arm5,
+                    arm5_twin=lgr_read.Arm5TwinInput(base_twin_can, pred_arm5),
                 )
             ok_twin = lgr_read.compute_comb50_for_cell(
                 cell_lv,
                 y,
                 pred_cell,
                 pred_ctrl,
-                twin_canonical=own_twin_can,
-                pred_arm5_twin=pred_arm5,
+                arm5_twin=lgr_read.Arm5TwinInput(own_twin_can, pred_arm5),
             )
             self.assertEqual(ok_twin.arm5_status, "ok")
             self.assertTrue(ok_twin.edges_get_credit)
@@ -429,7 +429,7 @@ class Group1ModelAndLinearReadingsTests(unittest.TestCase):
 
         # Empty neighbors: forecast equals OLS start bit for bit, c == 0.
         par_empty = lgr_read.fit_linear_par_row(
-            fold_data, (), row_name="L.par.c", inner_neighbor_nodes=((), (), (), (), ())
+            fold_data, (), row_name="L.par.c", inner_neighbors=((), (), (), (), ())
         )
         self.assertEqual(par_empty.c, 0.0)
         np.testing.assert_array_equal(par_empty.pred_test, par_empty.pred_ols_start)
@@ -894,12 +894,14 @@ class Group3PackageHJTests(unittest.TestCase):
                 lgr_read.load_and_verify_effects_artifact(written, expected_sha256=digest)
 
         # Evaluate frozen effects: delta = MSE(B) - MSE(A) > 0 means A helps.
-        target_eff = [e for e in effects if e.effect_id == "PkgJ:graph:A11.G=t_vs_c:twohop:moderate"][0]
-        ea_two = [
+        target_eff = next(
+            e for e in effects if e.effect_id == "PkgJ:graph:A11.G=t_vs_c:twohop:moderate"
+        )
+        ea_two = next(
             e
             for e in effects
             if e.effect_id == "PkgJ:attn:A11.G=t.pr.a0.gat.e1_vs_base:twohop:moderate"
-        ][0]
+        )
         seeds = lgr_read.CONFIRM_SEEDS
         outcomes = []
         preds = {}
@@ -968,11 +970,13 @@ class Group3PackageHJTests(unittest.TestCase):
         summary, label, n_failed = lgr_read.pair_cross_size_outcomes(
             rows_b218,
             rows_b109,
-            generator="screened",
-            regime="moderate",
-            sample_size_a=218,
-            sample_size_b=109,
-            metric="mse",
+            lgr_read.CrossSizeSpec(
+                generator="screened",
+                regime="moderate",
+                sample_size_a=218,
+                sample_size_b=109,
+                metric="mse",
+            ),
         )
         self.assertEqual(label, "matched_heldout_sha256")
         self.assertEqual(n_failed, 0)
@@ -995,10 +999,12 @@ class Group3PackageHJTests(unittest.TestCase):
             lgr_read.pair_cross_size_outcomes(
                 rows_bad,
                 rows_b109,
-                generator="screened",
-                regime="moderate",
-                sample_size_a=218,
-                sample_size_b=109,
+                lgr_read.CrossSizeSpec(
+                    generator="screened",
+                    regime="moderate",
+                    sample_size_a=218,
+                    sample_size_b=109,
+                ),
             )
 
         # screened rows passed under generator='known1hop' must be rejected (no spoofing exception).
@@ -1006,10 +1012,12 @@ class Group3PackageHJTests(unittest.TestCase):
             lgr_read.pair_cross_size_outcomes(
                 rows_bad,
                 rows_b109,
-                generator="known1hop",
-                regime="moderate",
-                sample_size_a=218,
-                sample_size_b=109,
+                lgr_read.CrossSizeSpec(
+                    generator="known1hop",
+                    regime="moderate",
+                    sample_size_a=218,
+                    sample_size_b=109,
+                ),
             )
 
         # Genuine known1hop rows use within-seed differences and label different_heldout_rows.
@@ -1044,11 +1052,13 @@ class Group3PackageHJTests(unittest.TestCase):
         summary_k1h, label_k1h, _ = lgr_read.pair_cross_size_outcomes(
             k1h_218,
             k1h_109,
-            generator="known1hop",
-            regime="moderate",
-            sample_size_a=218,
-            sample_size_b=109,
-            metric="mse",
+            lgr_read.CrossSizeSpec(
+                generator="known1hop",
+                regime="moderate",
+                sample_size_a=218,
+                sample_size_b=109,
+                metric="mse",
+            ),
         )
         self.assertEqual(label_k1h, "different_heldout_rows")
         self.assertAlmostEqual(summary_k1h.mean, -0.2, places=12)
@@ -1068,6 +1078,7 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
         ctrl_noise_ratio: float = 1.025,
         mod_share_delta: float = 0.08,
         strong_share_delta: float = 0.01,
+        include_ctrl: bool = True,
     ) -> list[lgr_read.SeedOutcome]:
         out: list[lgr_read.SeedOutcome] = []
         for gen in generators:
@@ -1088,12 +1099,13 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
                     out.append(
                         lgr_read.SeedOutcome(cell, gen, reg, s, fhash, "ok", mse=c_rat, ratio=c_rat, share=c_sh)
                     )
-                    out.append(
-                        lgr_read.SeedOutcome(ctrl, gen, reg, s, fhash, "ok", mse=k_rat, ratio=k_rat, share=k_sh)
-                    )
+                    if include_ctrl:
+                        out.append(
+                            lgr_read.SeedOutcome(ctrl, gen, reg, s, fhash, "ok", mse=k_rat, ratio=k_rat, share=k_sh)
+                        )
         return out
 
-    def test_exploratory_verdict_1035_beside_102_and_seed_set_binding(self) -> None:
+    def test_exploratory_verdict_1035_beside_102_n2_clause_and_seed_binding(self) -> None:
         # noise_ratio = 1.03: fails legacy N1 (<= 1.02) but passes exploratory X-N (<= 1.035 & N2 <= 0.01).
         gens = ("screened", "nonlin")
         outcomes = self._make_cell_and_ctrl_outcomes(
@@ -1113,9 +1125,23 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
         self.assertEqual(v.exploratory_gates["X-M"], "pass")
         self.assertEqual(v.exploratory_gates["X-S"], "pass")
         self.assertEqual(v.exploratory_gates["X-N"], "pass")
-        # Legacy N1 (<= 1.02) is reported beside 1.035 and fails here.
         self.assertEqual(v.legacy_gates["N1"], "fail")
         self.assertEqual(v.legacy_gates["N2"], "pass")
+
+        # Kills xn_102 mutant: ratio 1.015 <= 1.02 & <= 1.035, but diff 0.015 > 0.01 fails N2 and X-N!
+        n2_fail_out = self._make_cell_and_ctrl_outcomes(
+            "H*", "G00", ("screened",), lgr_read.CONFIRM_SEEDS, noise_ratio=1.015, ctrl_noise_ratio=1.000
+        )
+        v_n2 = lgr_read.evaluate_exploratory_verdicts(
+            n2_fail_out,
+            cell_generators={"H*": ("screened",)},
+            control_for_generator={"screened": "G00"},
+            expected_seeds=lgr_read.CONFIRM_SEEDS,
+        )["H*"]
+        self.assertEqual(v_n2.legacy_gates["N1"], "pass")
+        self.assertEqual(v_n2.legacy_gates["N2"], "fail")
+        self.assertEqual(v_n2.exploratory_gates["X-N"], "fail")
+        self.assertFalse(v_n2.exploratory_supported)
 
         # test_gate_seed_set: replication accepts 21..30 and rejects 1 discovery seed substituted.
         rep_outcomes = self._make_cell_and_ctrl_outcomes(
@@ -1139,187 +1165,526 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
                 expected_seeds=lgr_read.REPLICATION_SEEDS,
             )
 
-    def test_lead_selection_and_xn_guard(self) -> None:
-        # Cell H* is exploratory_supported on screened, fails X-N on nonlin.
+    def test_lead_selection_a4_rev2_rules_and_all_disqualifiers(self) -> None:
+        hstar_can = lgr.canonical_string(lgr_read.HSTAR_LEVELS)
+        a11t_can = lgr.canonical_string(lgr_read.A11T_LEVELS)
+        g00_can = lgr.canonical_string(lgr.V1)
         scr_ok = self._make_cell_and_ctrl_outcomes(
-            "H*", "G00", ("screened",), lgr_read.CONFIRM_SEEDS, noise_ratio=1.03, ctrl_noise_ratio=1.025
+            hstar_can, g00_can, ("screened",), lgr_read.CONFIRM_SEEDS, noise_ratio=1.03, ctrl_noise_ratio=1.025
         )
         nl_fail_xn = self._make_cell_and_ctrl_outcomes(
-            "H*", "G00", ("nonlin",), lgr_read.CONFIRM_SEEDS, noise_ratio=1.05, ctrl_noise_ratio=1.02
+            hstar_can, g00_can, ("nonlin",), lgr_read.CONFIRM_SEEDS, noise_ratio=1.05, ctrl_noise_ratio=1.02
+        )
+        a11t_ok = self._make_cell_and_ctrl_outcomes(
+            a11t_can,
+            g00_can,
+            ("screened",),
+            lgr_read.CONFIRM_SEEDS,
+            noise_ratio=1.02,
+            ctrl_noise_ratio=1.02,
+            include_ctrl=False,
         )
         verdicts = lgr_read.evaluate_exploratory_verdicts(
-            [*scr_ok, *nl_fail_xn],
-            cell_generators={"H*": ("screened", "nonlin")},
-            control_for_generator={"screened": "G00", "nonlin": "G00"},
+            [*scr_ok, *nl_fail_xn, *a11t_ok],
+            cell_generators={hstar_can: ("screened", "nonlin"), a11t_can: ("screened",)},
+            control_for_generator={"screened": g00_can, "nonlin": g00_can},
         )
-        self.assertFalse(verdicts["H*"].exploratory_supported)
-        self.assertEqual(verdicts["H*"].per_generator_gates["screened"]["X-N"], "pass")
-        self.assertEqual(verdicts["H*"].per_generator_gates["nonlin"]["X-N"], "fail")
+        # Filter down to representative frozen effects from build_a4_effect_list.
+        all_effs = lgr_read.build_a4_effect_list(
+            generators=("screened", "nonlin"), regimes=("moderate", "strong")
+        )
+        by_eid = {e.effect_id: e for e in all_effs}
+        eff_ok = by_eid["PkgH:loo:G+N+B:screened:moderate"]
+        eff_j_ok = by_eid["PkgJ:graph:A11.G=t_vs_c:screened:moderate"]
+        eff_nl_xn = by_eid["PkgH:loo:G+N+B:nonlin:moderate"]
+        eff_strong = by_eid["PkgH:loo:G+N+B:screened:strong"]
+        eff_failed = by_eid["PkgH:loo:E:screened:moderate"]
+        eff_missing = by_eid["PkgH:loo:R:screened:moderate"]
+        eff_wrong_seeds = by_eid["PkgH:loo:N:screened:moderate"]
+        eff_all_tied = by_eid["PkgH:loo:AB:screened:moderate"]
 
-        # Helpful marginal on screened moderate (X-N pass -> selected),
-        # helpful marginal on nonlin moderate (X-N fail -> rejected),
-        # helpful marginal on screened strong (not moderate -> rejected).
-        helpful_sum = lgr_read.summarize_paired_deltas([0.10, 0.11, 0.09, 0.12, 0.10, 0.11, 0.09, 0.10, 0.11, 0.10])
-        null_sum = lgr_read.summarize_paired_deltas([-0.05, 0.05, -0.02, 0.02, 0.0, 0.01, -0.01, 0.03, -0.03, 0.0])
-        loo_rows = (
-            lgr_read.LooAoiRow("E", "E", "screened", "moderate", "H*", "H*-E", (), "v1", "v1+E", helpful_sum, null_sum, 0, 0, False),
-            lgr_read.LooAoiRow("E", "E", "nonlin", "moderate", "H*", "H*-E", (), "v1", "v1+E", helpful_sum, null_sum, 0, 0, False),
-            lgr_read.LooAoiRow("E", "E", "screened", "strong", "H*", "H*-E", (), "v1", "v1+E", helpful_sum, null_sum, 0, 0, False),
+        helpful10 = lgr_read.summarize_paired_deltas([0.10, 0.11, 0.09, 0.12, 0.10, 0.11, 0.09, 0.10, 0.11, 0.10])
+        helpful9 = lgr_read.summarize_paired_deltas([0.10, 0.11, 0.09, 0.12, 0.10, 0.11, 0.09, 0.10, 0.11])
+        helpful3 = lgr_read.summarize_paired_deltas([1.0, 1.0, 1.0])
+
+        effect_results = (
+            lgr_read.EffectResult(eff_ok, helpful10, 0, lgr_read.CONFIRM_SEEDS, "ok", "matched_fold_sha256"),
+            # J contrast selected WITHOUT any unregistered extra primary-control gate!
+            lgr_read.EffectResult(eff_j_ok, helpful10, 0, lgr_read.CONFIRM_SEEDS, "ok", "matched_fold_sha256"),
+            # Blocked: X-N fails on nonlin.
+            lgr_read.EffectResult(eff_nl_xn, helpful10, 0, lgr_read.CONFIRM_SEEDS, "ok", "matched_fold_sha256"),
+            # Blocked: strong regime (only moderate selects effect leads).
+            lgr_read.EffectResult(eff_strong, helpful10, 0, lgr_read.CONFIRM_SEEDS, "ok", "matched_fold_sha256"),
+            # Blocked: 1 failed fold on seeds 11-20 (Q9 no imputation).
+            lgr_read.EffectResult(eff_failed, helpful9, 1, lgr_read.CONFIRM_SEEDS, "ok", "matched_fold_sha256"),
+            # Blocked: only 3 matching folds [1,1,1] (missing folds).
+            lgr_read.EffectResult(eff_missing, helpful3, 0, (11, 12, 13), "ok", "matched_fold_sha256"),
+            # Blocked: wrong seed block (1..10 instead of 11..20).
+            lgr_read.EffectResult(eff_wrong_seeds, helpful10, 0, tuple(range(1, 11)), "ok", "matched_fold_sha256"),
+            # Blocked: tie reading is not_evaluable_all_tied.
+            lgr_read.EffectResult(eff_all_tied, helpful10, 0, lgr_read.CONFIRM_SEEDS, "not_evaluable_all_tied", "matched_fold_sha256"),
         )
-        j_helpful_mse = lgr_read.summarize_paired_deltas([-0.10, -0.11, -0.09, -0.12, -0.10, -0.11, -0.09, -0.10, -0.11, -0.10])
-        j_comps = (
-            lgr_read.ComparisonResult(
-                "primary_control:H*_vs_G00",
-                "primary_control",
-                1,
-                "H*",
-                "H*",
-                "G00",
-                "G00",
-                "screened",
-                "moderate",
-                "mse",
-                -1,
-                j_helpful_mse,
-                0,
-            ),
-        )
-        leads = lgr_read.select_discovery_leads(
-            verdicts, loo_aoi_rows=loo_rows, j_comparisons=j_comps
-        )
+        leads = lgr_read.select_discovery_leads(verdicts, effect_results=effect_results)
         lead_ids = {ld.lead_id for ld in leads}
-        self.assertEqual(lead_ids, {"loo:E:screened:moderate", "j_contrast:primary_control:H*_vs_G00:screened:moderate"})
+        self.assertEqual(
+            lead_ids,
+            {
+                f"cell:{a11t_can}",
+                "PkgH:loo:G+N+B:screened:moderate",
+                "PkgJ:graph:A11.G=t_vs_c:screened:moderate",
+            },
+        )
 
-    def test_holm_one_sided_05_step_down_and_sign_check(self) -> None:
-        # Three frozen leads:
-        # L1: strong positive in expected sign (+1) -> p << 0.05/3 -> replicated
-        # L2: moderate positive -> p around 0.020 <= 0.05/2 = 0.025 -> replicated
-        # L3: wrong sign (negative when expected +1) -> p > 0.5 -> not_replicated (never dropped)
-        l1 = lgr_read.ReplicationInput("L1", lgr_read.REPLICATION_SEEDS, [0.50, 0.55, 0.48, 0.52, 0.51, 0.49, 0.53, 0.50, 0.52, 0.51], expected_sign=1)
-        # Choose L2 with t ≈ 2.38, df=9 -> one-sided p ≈ 0.0206 (<= 0.025, > 0.0167).
+        # Wrong seed block on verdicts itself raises ValueError.
+        rep_verdicts = lgr_read.evaluate_exploratory_verdicts(
+            self._make_cell_and_ctrl_outcomes(
+                a11t_can, g00_can, ("screened",), lgr_read.REPLICATION_SEEDS
+            ),
+            cell_generators={a11t_can: ("screened",)},
+            control_for_generator={"screened": g00_can},
+            expected_seeds=lgr_read.REPLICATION_SEEDS,
+        )
+        with self.assertRaises(ValueError):
+            lgr_read.select_discovery_leads(rep_verdicts, effect_results=())
+
+    def test_lead_identical_endpoints(self) -> None:
+        # A4 4.8.3 required test: two endpoints with identical forecasts, each beating primary
+        # control and passing X-N, give interval [0, 0] and tie=not_evaluable_all_tied -> NO lead!
+        hstar_can = lgr.canonical_string(lgr_read.HSTAR_LEVELS)
+        loo_e_can = lgr.canonical_string(lgr.make_levels(lgr_read.HSTAR_LEVELS, E=lgr.V1["E"]))
+        a11t_can = lgr.canonical_string(lgr_read.A11T_LEVELS)
+        a11c_can = lgr.canonical_string(lgr.make_levels(E="l6", R="lin", G="c"))
+        g00_can = lgr.canonical_string(lgr.V1)
+        seeds = lgr_read.CONFIRM_SEEDS
+
+        # Both endpoints beat primary control and pass X-N (noise_ratio=1.01, mod_share_delta=+0.15).
+        outcomes: list[lgr_read.SeedOutcome] = []
+        for cell in (hstar_can, loo_e_can, a11t_can, a11c_can):
+            for reg in ("noise", "moderate", "strong"):
+                for s in seeds:
+                    fhash = f"f_id_{reg}_{s}"
+                    mse_v = 1.01 if reg == "noise" else 0.70
+                    sh_v = None if reg == "noise" else 0.35
+                    outcomes.append(
+                        lgr_read.SeedOutcome(cell, "screened", reg, s, fhash, "ok", mse=mse_v, ratio=mse_v, share=sh_v)
+                    )
+        for reg in ("noise", "moderate", "strong"):
+            for s in seeds:
+                fhash = f"f_id_{reg}_{s}"
+                mse_v = 1.01 if reg == "noise" else 0.90
+                sh_v = None if reg == "noise" else 0.20
+                outcomes.append(
+                    lgr_read.SeedOutcome(g00_can, "screened", reg, s, fhash, "ok", mse=mse_v, ratio=mse_v, share=sh_v)
+                )
+
+        verdicts = lgr_read.evaluate_exploratory_verdicts(
+            outcomes,
+            cell_generators={
+                hstar_can: ("screened",),
+                loo_e_can: ("screened",),
+                a11t_can: ("screened",),
+                a11c_can: ("screened",),
+            },
+            control_for_generator={"screened": g00_can},
+        )
+        all_effs = lgr_read.build_a4_effect_list(generators=("screened",), regimes=("moderate",))
+        by_eid = {e.effect_id: e for e in all_effs}
+        eff_h = by_eid["PkgH:loo:E:screened:moderate"]
+        eff_j = by_eid["PkgJ:graph:A11.G=t_vs_c:screened:moderate"]
+
+        identical_pred = np.array([1.0, 2.0, 3.0, 4.0], dtype=np.float64)
+        y_vec = np.array([1.5, 2.5, 3.5, 4.5], dtype=np.float64)
+        preds = {
+            (cell, "screened", "moderate", s, 109): identical_pred.copy()
+            for cell in (hstar_can, loo_e_can, a11t_can, a11c_can)
+            for s in seeds
+        }
+        evals = lgr_read.evaluate_frozen_effects(
+            (eff_h, eff_j),
+            outcomes,
+            y_test_by_fold={("screened", "moderate", s, 109): y_vec for s in seeds},
+            pred_by_outcome=preds,
+        )
+        for ev in evals:
+            self.assertEqual(ev.summary.status, "zero_se")
+            self.assertEqual(ev.summary.ci_low, 0.0)
+            self.assertEqual(ev.summary.ci_high, 0.0)
+            self.assertEqual(ev.tie_status, "not_evaluable_all_tied")
+
+        # Even if tie_status were forced 'ok', [0, 0] is NOT strictly above 0 (kills ci_ge mutant!).
+        forced_ok_tie = tuple(
+            lgr_read.EffectResult(ev.spec, ev.summary, 0, seeds, "ok", "matched_fold_sha256")
+            for ev in evals
+        )
+        effect_leads_real = [
+            ld for ld in lgr_read.select_discovery_leads(verdicts, effect_results=evals) if ld.kind == "effect"
+        ]
+        effect_leads_forced = [
+            ld for ld in lgr_read.select_discovery_leads(verdicts, effect_results=forced_ok_tie) if ld.kind == "effect"
+        ]
+        self.assertEqual(effect_leads_real, [])
+        self.assertEqual(effect_leads_forced, [])
+
+    def test_holm_one_sided_05_running_max_zero_sd_and_sign_check(self) -> None:
+        # Directly kills holm_nomax mutant: raw p=[.021, .022, .80] -> adjusted MUST be [.063, .063, .80]!
+        adj = lgr_read.holm_adjust_pvalues((0.021, 0.022, 0.80))
+        self.assertAlmostEqual(adj[0], 0.063, places=12)
+        self.assertAlmostEqual(adj[1], 0.063, places=12)
+        self.assertAlmostEqual(adj[2], 0.80, places=12)
+
+        # End-to-end holm_one_sided_test with p1≈0.021, p2≈0.022, p3>0.5 -> p2 stays >0.05 via running max!
         l2_base = np.array([-1.0, -0.7, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.9, 1.2], dtype=np.float64)
         l2_base = (l2_base - l2_base.mean()) / l2_base.std(ddof=1)
-        l2_vals = (2.38 / math.sqrt(10.0)) + l2_base
-        l2 = lgr_read.ReplicationInput("L2", lgr_read.REPLICATION_SEEDS, l2_vals.tolist(), expected_sign=1)
-        l3 = lgr_read.ReplicationInput("L3", lgr_read.REPLICATION_SEEDS, [-0.4, -0.5, -0.3, -0.45, -0.35, -0.42, -0.38, -0.41, -0.39, -0.44], expected_sign=1)
+        t_021 = float(scipy_stats.t.isf(0.021, df=9))
+        t_022 = float(scipy_stats.t.isf(0.022, df=9))
+        p_021 = lgr_read.ReplicationInput("P1", lgr_read.REPLICATION_SEEDS, ((t_021 / math.sqrt(10.0)) + l2_base).tolist(), expected_sign=1)
+        p_022 = lgr_read.ReplicationInput("P2", lgr_read.REPLICATION_SEEDS, ((t_022 / math.sqrt(10.0)) + l2_base).tolist(), expected_sign=1)
+        p_neg = lgr_read.ReplicationInput("P3", lgr_read.REPLICATION_SEEDS, [-0.4] * 10, expected_sign=1)
+        holm_mono = {r.lead_id: r for r in lgr_read.holm_one_sided_test((p_021, p_022, p_neg), alpha=0.05)}
+        self.assertAlmostEqual(holm_mono["P1"].p_adjusted, 0.063, places=4)
+        self.assertAlmostEqual(holm_mono["P2"].p_adjusted, 0.063, places=4)
+        self.assertEqual(holm_mono["P2"].status, "not_replicated")
 
-        holm = lgr_read.holm_one_sided_test((l1, l2, l3), alpha=0.05)
-        by_id = {r.lead_id: r for r in holm}
-        self.assertEqual(len(holm), 3)
-        self.assertEqual(by_id["L1"].status, "replicated")
-        self.assertEqual(by_id["L2"].status, "replicated")
-        self.assertEqual(by_id["L3"].status, "not_replicated")
-        self.assertGreater(by_id["L3"].p_value, 0.5)
-        self.assertLessEqual(by_id["L2"].p_adjusted, 0.05)
+        # Kills sd_zero_p mutant: constant positive non-binary [0.1]*10 -> p_value == 0.0 -> replicated!
+        c_pos = lgr_read.ReplicationInput("Z_POS", lgr_read.REPLICATION_SEEDS, [0.1] * 10, expected_sign=1)
+        c_zero = lgr_read.ReplicationInput("Z_ZERO", lgr_read.REPLICATION_SEEDS, [0.0] * 10, expected_sign=1)
+        holm_z = {r.lead_id: r for r in lgr_read.holm_one_sided_test((c_pos, c_zero), alpha=0.05)}
+        self.assertEqual(holm_z["Z_POS"].p_value, 0.0)
+        self.assertEqual(holm_z["Z_POS"].status, "replicated")
+        self.assertEqual(holm_z["Z_ZERO"].p_value, 1.0)
+        self.assertEqual(holm_z["Z_ZERO"].status, "not_replicated")
 
-        # Verify step-down stop: if L1 fails (p=0.03 > 0.05/3), L2 (p=0.035) cannot replicate either.
-        l1_weak = lgr_read.ReplicationInput("L1", lgr_read.REPLICATION_SEEDS, ((2.15 / math.sqrt(10.0)) + l2_base).tolist(), expected_sign=1)
-        l2_weak = lgr_read.ReplicationInput("L2", lgr_read.REPLICATION_SEEDS, ((2.05 / math.sqrt(10.0)) + l2_base).tolist(), expected_sign=1)
-        holm_stop = lgr_read.holm_one_sided_test((l1_weak, l2_weak, l3), alpha=0.05)
-        self.assertTrue(all(r.status == "not_replicated" for r in holm_stop))
+        # ReplicationInput rejects mismatched seeds/deltas length (cannot advertise 10 seeds with 2 deltas).
+        with self.assertRaises(ValueError):
+            lgr_read.ReplicationInput("BAD", lgr_read.REPLICATION_SEEDS, [1.0, 1.0], expected_sign=1)
 
-    def test_sealed_lead_list_and_tamper_refusal(self) -> None:
+    def test_sealed_lead_list_no_overwrite_outside_repo_and_tamper_refusal(self) -> None:
+        hstar_can = lgr.canonical_string(lgr_read.HSTAR_LEVELS)
+        loo_e_can = lgr.canonical_string(lgr.make_levels(lgr_read.HSTAR_LEVELS, E=lgr.V1["E"]))
+        a11t_can = lgr.canonical_string(lgr_read.A11T_LEVELS)
+        g00_can = lgr.canonical_string(lgr.V1)
+        effects_sha = "b" * 64
+        bundle_digests = {"PkgH": "a" * 64, "PkgJ": "c" * 64}
+
         leads = (
             lgr_read.LeadSpec(
-                lead_id="loo:E:screened:moderate",
-                kind="loo",
-                cell="H*",
-                comparator="H*-E",
+                lead_id=f"cell:{a11t_can}",
+                kind="cell",
+                family="cell",
+                cell=a11t_can,
+                comparator="primary_control",
+                generator="screened",
+                regime="all",
+                response="exploratory_gates",
+                expected_sign=1,
+                discovery_estimate=1.0,
+                discovery_ci_low=None,
+                discovery_ci_high=None,
+            ),
+            lgr_read.LeadSpec(
+                lead_id="PkgH:loo:E:screened:moderate",
+                kind="effect",
+                family="loo",
+                cell=hstar_can,
+                comparator=loo_e_can,
                 generator="screened",
                 regime="moderate",
-                response="mse",
+                response="held_out_mse",
                 expected_sign=1,
                 discovery_estimate=0.10,
                 discovery_ci_low=0.06,
                 discovery_ci_high=0.14,
             ),
             lgr_read.LeadSpec(
-                lead_id="j_contrast:A11_vs_G00:screened:moderate",
-                kind="j_contrast",
-                cell="A11",
-                comparator="G00",
+                lead_id="PkgJ:graph:A11.G=t_vs_c:screened:moderate",
+                kind="effect",
+                family="graph",
+                cell=a11t_can,
+                comparator=lgr.canonical_string(lgr.make_levels(E="l6", R="lin", G="c")),
                 generator="screened",
                 regime="moderate",
-                response="mse",
-                expected_sign=-1,
-                discovery_estimate=-0.12,
-                discovery_ci_low=-0.16,
-                discovery_ci_high=-0.08,
+                response="held_out_mse",
+                expected_sign=1,
+                discovery_estimate=0.12,
+                discovery_ci_low=0.08,
+                discovery_ci_high=0.16,
             ),
         )
-        rep_obs = {
-            "loo:E:screened:moderate": lgr_read.ReplicationInput(
-                "loo:E:screened:moderate",
-                lgr_read.REPLICATION_SEEDS,
-                [0.12, 0.10, 0.11, 0.09, 0.13, 0.11, 0.10, 0.12, 0.11, 0.10],
-                expected_sign=1,
-            ),
-            "j_contrast:A11_vs_G00:screened:moderate": lgr_read.ReplicationInput(
-                "j_contrast:A11_vs_G00:screened:moderate",
-                lgr_read.REPLICATION_SEEDS,
-                [0.02, 0.01, -0.01, 0.03, 0.00, 0.02, 0.01, -0.02, 0.01, 0.02],
-                expected_sign=-1,
-            ),
-        }
 
+        # Kills outside_repo mutant: refusing to seal inside git worktree.
+        with self.assertRaises(lgr_read.LeadListError):
+            lgr_read.seal_lead_list(
+                PROJECT / "_forbidden_lead_dir",
+                leads,
+                effects_sha256=effects_sha,
+                discovery_bundle_digests=bundle_digests,
+            )
+
+        # Rejects non-reserved seed blocks (e.g. replication seeds 1..10).
         with tempfile.TemporaryDirectory() as tmp:
             tdir = Path(tmp)
-            # Replication must refuse without a sealed lead list.
             with self.assertRaises(lgr_read.LeadListError):
-                lgr_read.evaluate_replication(tdir / "missing", rep_obs)
+                lgr_read.seal_lead_list(
+                    tdir / "bad_seeds",
+                    leads,
+                    effects_sha256=effects_sha,
+                    discovery_bundle_digests=bundle_digests,
+                    seed_blocks=(lgr_read.CONFIRM_SEEDS, tuple(range(1, 11))),
+                )
 
             sealed_dir = tdir / "leads_sealed"
             sealed = lgr_read.seal_lead_list(
                 sealed_dir,
                 leads,
-                source_bundle_sha256="a" * 64,
+                effects_sha256=effects_sha,
+                discovery_bundle_digests=bundle_digests,
             )
             self.assertEqual(len(sealed.lead_list_sha256), 64)
-            content_path = sealed_dir / f"lead_list.{sealed.lead_list_sha256}.json"
-            self.assertTrue(content_path.is_file())
+            self.assertTrue(sealed.content_path.is_file())
 
-            # Valid sealed lead list executes replication and reports both leads (never dropped).
-            report = lgr_read.evaluate_replication(
-                sealed_dir, rep_obs, expected_sha256=sealed.lead_list_sha256
-            )
-            self.assertEqual(report.lead_list_sha256, sealed.lead_list_sha256)
-            self.assertEqual(report.n_leads, 2)
-            self.assertEqual(report.n_replicated, 1)
-            self.assertEqual(report.n_not_replicated, 1)
-            res_by_id = {r.lead_id: r for r in report.results}
-            self.assertEqual(res_by_id["loo:E:screened:moderate"].status, "replicated")
-            self.assertEqual(res_by_id["j_contrast:A11_vs_G00:screened:moderate"].status, "not_replicated")
-
-            # Substituting a discovery seed into replication observations is refused.
-            bad_rep = dict(rep_obs)
-            bad_rep["loo:E:screened:moderate"] = lgr_read.ReplicationInput(
-                "loo:E:screened:moderate",
-                (11, *range(22, 31)),
-                [0.12] * 10,
-                expected_sign=1,
-            )
+            # Refuses to overwrite an existing sealed lead list directory!
             with self.assertRaises(lgr_read.LeadListError):
-                lgr_read.evaluate_replication(sealed_dir, bad_rep)
-
-            # Tampering with the sealed content-addressed lead list after sealing is refused!
-            tampered_text = content_path.read_text(encoding="utf-8").replace("0.1", "0.9", 1)
-            content_path.write_text(tampered_text, encoding="utf-8")
-            with self.assertRaises(lgr_read.LeadListError):
-                lgr_read.load_and_verify_lead_list(sealed_dir)
-            with self.assertRaises(lgr_read.LeadListError):
-                lgr_read.evaluate_replication(sealed_dir, rep_obs)
-
-            # Even re-sealing to a different lead list is refused when checked against committed SHA-256!
-            re_sealed_dir = tdir / "leads_resealed"
-            lgr_read.seal_lead_list(
-                re_sealed_dir,
-                leads[:1],
-                source_bundle_sha256="a" * 64,
-            )
-            with self.assertRaises(lgr_read.LeadListError):
-                lgr_read.evaluate_replication(
-                    re_sealed_dir, rep_obs, expected_sha256=sealed.lead_list_sha256
+                lgr_read.seal_lead_list(
+                    sealed_dir,
+                    leads[:1],
+                    effects_sha256=effects_sha,
+                    discovery_bundle_digests=bundle_digests,
                 )
+
+            # Separate cell leads (outside Holm!) from effect leads (Holm m=2, NOT m=3!).
+            # Engineer effect 1 p≈0.020 (< 0.05/2 = 0.025, > 0.05/3 = 0.0167!):
+            # If cell lead inflated Holm to m=3, effect 1 would wrongly fail!
+            l2_base = np.array([-1.0, -0.7, -0.4, -0.2, 0.0, 0.2, 0.4, 0.6, 0.9, 1.2], dtype=np.float64)
+            l2_base = (l2_base - l2_base.mean()) / l2_base.std(ddof=1)
+            t_020 = float(scipy_stats.t.isf(0.020, df=9))
+            eff_obs = {
+                "PkgH:loo:E:screened:moderate": lgr_read.ReplicationInput(
+                    "PkgH:loo:E:screened:moderate",
+                    lgr_read.REPLICATION_SEEDS,
+                    ((t_020 / math.sqrt(10.0)) + l2_base).tolist(),
+                    expected_sign=1,
+                ),
+                # Missing/incomplete effect lead stays in Holm (m=2) as not_replicated!
+            }
+            cell_rep_out = self._make_cell_and_ctrl_outcomes(
+                a11t_can, g00_can, ("screened",), lgr_read.REPLICATION_SEEDS
+            )
+            report = lgr_read.evaluate_replication(
+                sealed_dir,
+                expected_sha256=sealed.lead_list_sha256,
+                evidence=lgr_read.ReplicationEvidence(
+                    effect_observations=eff_obs,
+                    cell_outcomes=cell_rep_out,
+                    control_for_generator={"screened": g00_can},
+                ),
+            )
+            self.assertEqual(report.n_effect_leads, 2)
+            self.assertEqual(report.n_effects_replicated, 1)
+            self.assertEqual(report.n_effects_not_replicated, 1)
+            eff_by_id = {r.lead_id: r for r in report.effect_results}
+            self.assertEqual(eff_by_id["PkgH:loo:E:screened:moderate"].status, "replicated")
+            self.assertEqual(
+                eff_by_id["PkgJ:graph:A11.G=t_vs_c:screened:moderate"].status, "not_replicated"
+            )
+            self.assertEqual(report.n_cell_leads, 1)
+            self.assertEqual(report.n_cells_replicated, 1)
+            self.assertEqual(report.cell_results[0].status, "gates_replicated")
+
+            # Also verify evaluate_replication reconstructing deltas from paired effect_outcomes:
+            # effect 1 has 10/10 ok folds (replicates); effect 2 has 1 failed fold (9/10) -> stays in Holm m=2 with p=1.0!
+            a11c_can = lgr.canonical_string(lgr.make_levels(E="l6", R="lin", G="c"))
+            rep_eff_outcomes: list[lgr_read.SeedOutcome] = []
+            for idx, s in enumerate(lgr_read.REPLICATION_SEEDS):
+                fhash = f"f_rep_eff_{s}"
+                rep_eff_outcomes.append(
+                    lgr_read.SeedOutcome(hstar_can, "screened", "moderate", s, fhash, "ok", mse=0.70)
+                )
+                rep_eff_outcomes.append(
+                    lgr_read.SeedOutcome(
+                        loo_e_can, "screened", "moderate", s, fhash, "ok", mse=0.80 + 0.005 * (idx % 3)
+                    )
+                )
+                rep_eff_outcomes.append(
+                    lgr_read.SeedOutcome(
+                        a11t_can,
+                        "screened",
+                        "moderate",
+                        s,
+                        fhash,
+                        "failed_fit" if s == 25 else "ok",
+                        mse=None if s == 25 else 0.70,
+                    )
+                )
+                rep_eff_outcomes.append(
+                    lgr_read.SeedOutcome(a11c_can, "screened", "moderate", s, fhash, "ok", mse=0.95)
+                )
+            rep_from_out = lgr_read.evaluate_replication(
+                sealed_dir,
+                expected_sha256=sealed.lead_list_sha256,
+                evidence=lgr_read.ReplicationEvidence(
+                    effect_outcomes=rep_eff_outcomes,
+                    cell_outcomes=cell_rep_out,
+                    control_for_generator={"screened": g00_can},
+                ),
+            )
+            by_out_id = {r.lead_id: r for r in rep_from_out.effect_results}
+            self.assertEqual(rep_from_out.n_effect_leads, 2)
+            self.assertEqual(by_out_id["PkgH:loo:E:screened:moderate"].status, "replicated")
+            self.assertEqual(by_out_id["PkgH:loo:E:screened:moderate"].k, 10)
+            self.assertEqual(by_out_id["PkgJ:graph:A11.G=t_vs_c:screened:moderate"].status, "not_replicated")
+            self.assertEqual(by_out_id["PkgJ:graph:A11.G=t_vs_c:screened:moderate"].k, 9)
+            self.assertEqual(by_out_id["PkgJ:graph:A11.G=t_vs_c:screened:moderate"].p_value, 1.0)
+            self.assertEqual(rep_from_out.cell_results[0].status, "gates_replicated")
+
+            # Committed effects_sha256 and discovery_bundle_digests mismatches are refused on load.
+            with self.assertRaises(lgr_read.LeadListError):
+                lgr_read.load_and_verify_lead_list(
+                    sealed_dir,
+                    expected_sha256=sealed.lead_list_sha256,
+                    expected_effects_sha256="9" * 64,
+                )
+            with self.assertRaises(lgr_read.LeadListError):
+                lgr_read.load_and_verify_lead_list(
+                    sealed_dir,
+                    expected_sha256=sealed.lead_list_sha256,
+                    expected_discovery_bundle_digests={"PkgH": "9" * 64},
+                )
+
+            # Kills n_leads mutant: editing manifest n_leads while leaving content intact is refused!
+            manifest = json.loads(sealed.manifest_path.read_text(encoding="utf-8"))
+            manifest["n_leads"] = 99
+            sealed.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            with self.assertRaises(lgr_read.LeadListError):
+                lgr_read.load_and_verify_lead_list(
+                    sealed_dir, expected_sha256=sealed.lead_list_sha256
+                )
+
+            # Restore manifest and tamper content file -> refused!
+            manifest["n_leads"] = 3
+            sealed.manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+            tampered = sealed.content_path.read_text(encoding="utf-8").replace("0.1", "0.9", 1)
+            sealed.content_path.write_text(tampered, encoding="utf-8")
+            with self.assertRaises(lgr_read.LeadListError):
+                lgr_read.load_and_verify_lead_list(
+                    sealed_dir, expected_sha256=sealed.lead_list_sha256
+                )
+
+    def test_replication_dispatch_gate(self) -> None:
+        # A4 4.8.6 required test: seed 21-30 unit refused without approval/digest or for unlisted cell.
+        hstar_can = lgr.canonical_string(lgr_read.HSTAR_LEVELS)
+        loo_e_can = lgr.canonical_string(lgr.make_levels(lgr_read.HSTAR_LEVELS, E=lgr.V1["E"]))
+        unlisted_can = lgr.canonical_string(lgr.make_levels(E="stc", R="hop", G="m"))
+        g00_can = lgr.canonical_string(lgr.V1)
+
+        lead = lgr_read.LeadSpec(
+            lead_id="PkgH:loo:E:screened:moderate",
+            kind="effect",
+            family="loo",
+            cell=hstar_can,
+            comparator=loo_e_can,
+            generator="screened",
+            regime="moderate",
+            response="held_out_mse",
+            expected_sign=1,
+            discovery_estimate=0.10,
+            discovery_ci_low=0.06,
+            discovery_ci_high=0.14,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            sealed_dir = Path(tmp) / "sealed_leads"
+            sealed = lgr_read.seal_lead_list(
+                sealed_dir,
+                (lead,),
+                effects_sha256="b" * 64,
+                discovery_bundle_digests={"PkgH": "a" * 64},
+            )
+            good_approval = lgr_read.ReplicationApproval(
+                approved=True,
+                approval_digest="d" * 64,
+                lead_list_sha256=sealed.lead_list_sha256,
+                lead_list_dir=sealed_dir,
+            )
+
+            # Discovery seed 11 allowed without replication approval.
+            unit_disc = SimpleNamespace(seed=11, cell=unlisted_can, generator="screened")
+            self.assertIsNone(lgr_read.verify_work_unit_for_replication(unit_disc, approval=None))
+
+            # Seed 21 without approval -> refused!
+            unit_rep_h = SimpleNamespace(seed=21, cell=hstar_can, generator="screened")
+            with self.assertRaises(lgr_read.LeadListError):
+                lgr_read.verify_work_unit_for_replication(unit_rep_h, approval=None)
+
+            # Seed 21 with approved=False -> refused!
+            unapproved = lgr_read.ReplicationApproval(
+                approved=False,
+                approval_digest="d" * 64,
+                lead_list_sha256=sealed.lead_list_sha256,
+                lead_list_dir=sealed_dir,
+            )
+            with self.assertRaises(lgr_read.LeadListError):
+                lgr_read.verify_work_unit_for_replication(unit_rep_h, approval=unapproved)
+
+            # Seed 21 with wrong committed digest -> refused!
+            wrong_digest = lgr_read.ReplicationApproval(
+                approved=True,
+                approval_digest="d" * 64,
+                lead_list_sha256="f" * 64,
+                lead_list_dir=sealed_dir,
+            )
+            with self.assertRaises(lgr_read.LeadListError):
+                lgr_read.verify_work_unit_for_replication(unit_rep_h, approval=wrong_digest)
+
+            # Seed 21 for unlisted cell -> refused!
+            unit_unlisted = SimpleNamespace(seed=21, cell=unlisted_can, generator="screened")
+            with self.assertRaises(lgr_read.LeadListError):
+                lgr_read.verify_work_unit_for_replication(unit_unlisted, approval=good_approval)
+
+            # Seed 21 for listed cell on WRONG generator -> refused!
+            unit_wrong_gen = SimpleNamespace(seed=21, cell=hstar_can, generator="twohop")
+            with self.assertRaises(lgr_read.LeadListError):
+                lgr_read.verify_work_unit_for_replication(unit_wrong_gen, approval=good_approval)
+
+            # Seed 21 for endpoint A, endpoint B, primary control, and shared head on listed generator -> allowed!
+            for allowed_cell in (hstar_can, loo_e_can, "G00", g00_can):
+                u = SimpleNamespace(seed=21, cell=allowed_cell, generator="screened")
+                verified = lgr_read.verify_work_unit_for_replication(u, approval=good_approval)
+                self.assertEqual(verified.lead_list_sha256, sealed.lead_list_sha256)
+
+            # WorkUnit passing short name in .cell and canonical string in .canonical_cell -> allowed!
+            u_short = SimpleNamespace(
+                seed=21, cell="H*", canonical_cell=hstar_can, generator="screened", n_train=109, kind="full"
+            )
+            self.assertEqual(
+                lgr_read.verify_work_unit_for_replication(u_short, approval=good_approval).lead_list_sha256,
+                sealed.lead_list_sha256,
+            )
+
+            # Shared head_only allowed on listed generator, refused on unlisted generator!
+            u_head_ok = SimpleNamespace(
+                seed=21, cell="head_only", generator="screened", n_train=109, kind="head"
+            )
+            self.assertIsNotNone(
+                lgr_read.verify_work_unit_for_replication(u_head_ok, approval=good_approval)
+            )
+            u_head_bad = SimpleNamespace(
+                seed=21, cell="head_only", generator="twohop", n_train=109, kind="head"
+            )
+            with self.assertRaises(lgr_read.LeadListError):
+                lgr_read.verify_work_unit_for_replication(u_head_bad, approval=good_approval)
+
+            # Wrong sample size (n_train=218 when lead is at 109) -> refused!
+            u_wrong_size = SimpleNamespace(
+                seed=21, cell=hstar_can, generator="screened", n_train=218, kind="full"
+            )
+            with self.assertRaises(lgr_read.LeadListError):
+                lgr_read.verify_work_unit_for_replication(u_wrong_size, approval=good_approval)
+
+            # Fleet replication seed 31 refused without approval AND refused when sealed list is 21..30!
+            u_seed31 = SimpleNamespace(seed=31, cell=hstar_can, generator="screened")
+            with self.assertRaises(lgr_read.LeadListError):
+                lgr_read.verify_work_unit_for_replication(u_seed31, approval=None)
+            with self.assertRaises(lgr_read.LeadListError):
+                lgr_read.verify_work_unit_for_replication(u_seed31, approval=good_approval)
 
 
 if __name__ == "__main__":
