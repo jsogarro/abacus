@@ -1,15 +1,17 @@
 """Experiment runner for the light-graph synthetic study (T7, T7b, T8)."""
 from __future__ import annotations
 
-from collections.abc import Set as AbstractSet
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence, Set as AbstractSet
+from dataclasses import asdict, dataclass
 import hashlib
 import inspect
+import json
 import math
 from pathlib import Path
 import resource
 import sys
 import time
+from types import MappingProxyType
 from typing import TypedDict, Unpack, cast
 
 import numpy as np
@@ -37,6 +39,7 @@ import lg_models as lgm  # noqa: E402
 import lg_synthetic as lgs  # noqa: E402
 
 __all__ = (
+    "APPLICABILITY",
     "CUT_MAX",
     "C_RESCALE_MAX",
     "C_SHRINK_MAX",
@@ -46,9 +49,20 @@ __all__ = (
     "NO_HARM",
     "OUT_WEIGHT_DECAY",
     "SEEDS_POSITIVE_MIN",
+    "VERDICT_FAIL",
+    "VERDICT_FAILED_FIT",
+    "VERDICT_NOT_APPLICABLE",
+    "VERDICT_NOT_EVALUABLE",
+    "VERDICT_PASS",
+    "VERDICT_UNEVALUATED_DEV",
     "XFIT_FOLDS",
     "X_NOISE_MAX",
+    "CellApplicability",
     "CellResult",
+    "GateVerdict",
+    "applicability_sha256",
+    "build_applicability",
+    "evaluate_gates",
     "fit_cell",
     "fit_gated",
     "fit_mc1",
@@ -56,6 +70,8 @@ __all__ = (
     "fit_ridge_reference",
     "make_cell_optimizer",
     "make_xfit_inner_fold",
+    "required_keys",
+    "required_keys_for_cell",
     "state_sha256_with_buffers",
 )
 
@@ -76,6 +92,26 @@ _VALID_RNG_MODES = frozenset({"paired", "reference"})
 _STATUS_OK = "ok"
 _STATUS_FAILED_NONFINITE = "failed_nonfinite"
 _STATUS_FAILED_ERROR = "failed_error"
+_VALID_STATUSES = frozenset({_STATUS_OK, _STATUS_FAILED_NONFINITE, _STATUS_FAILED_ERROR})
+_REGIMES: tuple[str, ...] = ("noise", "moderate", "strong")
+
+(
+    VERDICT_PASS,
+    VERDICT_FAIL,
+    VERDICT_NOT_EVALUABLE,
+    VERDICT_FAILED_FIT,
+    VERDICT_UNEVALUATED_DEV,
+    VERDICT_NOT_APPLICABLE,
+) = (
+    "pass",
+    "fail",
+    "not_evaluable",
+    "failed_fit",
+    "unevaluated_dev",
+    "not_applicable",
+)
+
+type RowKey = tuple[str, str, str, int, str, str]
 
 
 @dataclass(frozen=True)
@@ -1295,3 +1331,504 @@ def fit_pc3(fold: lgs.GraphFold, seed: int) -> CellResult:
         seconds=time.monotonic() - t0,
         peak_rss_bytes=_peak_rss_bytes(),
     )
+
+
+@dataclass(frozen=True)
+class CellApplicability:
+    """Frozen gate and cut applicability entry for one registry cell."""
+
+    cell: str
+    registry: str
+    status: str
+    generators: tuple[str, ...]
+    noise_generators: tuple[str, ...]
+    signal_generators: tuple[str, ...]
+    path_cut: tuple[str, str] | None
+    bypass_cuts: tuple[tuple[str, str], ...]
+    required_cuts: tuple[tuple[str, str], ...]
+
+
+def _applicability_for_spec(spec: lgm.CellSpec) -> CellApplicability:
+    if spec.status == "control":
+        req_cuts: tuple[tuple[str, str], ...] = (
+            (("known1hop", "NC1"), ("twohop", "NC1")) if spec.name == "A00" else ()
+        )
+        return CellApplicability(
+            spec.name, spec.registry, spec.status, spec.generators, (), (), None, (), req_cuts
+        )
+
+    path_cut: tuple[str, str] | None = None
+    bypass_cuts: tuple[tuple[str, str], ...] = ()
+    required_cuts: tuple[tuple[str, str], ...] = ()
+
+    if spec.status in {"secondary", "reference"}:
+        pass
+    elif spec.registry == "architecture":
+        path_cut = ("twohop", "NC1")
+        bypass_cuts = (("known1hop", "NC1"), ("twohop", "NC1"))
+        required_cuts = bypass_cuts
+    elif spec.registry == "graph":
+        if spec.tiers in ("merged20", "two"):
+            path_cut = ("twohop", "NC2")
+            required_cuts = (("twohop", "NC2"),)
+    elif spec.name == "P11":
+        path_cut = ("twohop", "NC2")
+        bypass_cuts = (("twohop", "NC1"),)
+        required_cuts = (("twohop", "NC1"), ("twohop", "NC2"))
+    elif spec.name == "PL0":
+        path_cut = ("twohop", "NC1")
+        bypass_cuts = (("twohop", "NC1"),)
+        required_cuts = (("twohop", "NC1"),)
+    else:
+        raise ValueError(f"no applicability rule defined for cell {spec.name!r}")
+
+    return CellApplicability(
+        spec.name,
+        spec.registry,
+        spec.status,
+        spec.generators,
+        spec.generators,
+        spec.generators,
+        path_cut,
+        bypass_cuts,
+        required_cuts,
+    )
+
+
+def build_applicability(
+    registry: Sequence[lgm.CellSpec] = lgm.REGISTRY,
+) -> MappingProxyType[str, CellApplicability]:
+    """Derive the applicability table as data from whatever ``registry`` holds."""
+    return MappingProxyType({spec.name: _applicability_for_spec(spec) for spec in registry})
+
+
+APPLICABILITY: MappingProxyType[str, CellApplicability] = build_applicability(lgm.REGISTRY)
+
+
+def applicability_sha256(
+    applicability: Mapping[str, CellApplicability] = APPLICABILITY,
+) -> str:
+    """Stable SHA-256 digest over the applicability table's canonical JSON representation."""
+    payload = [asdict(applicability[name]) for name in applicability]
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def required_keys_for_cell(
+    spec: lgm.CellSpec,
+    seeds: Sequence[int],
+    applicability: Mapping[str, CellApplicability] = APPLICABILITY,
+) -> tuple[RowKey, ...]:
+    """All required ``(registry, generator, regime, seed, cell, cut)`` keys for one cell."""
+    app = applicability[spec.name]
+    keys: list[RowKey] = [
+        (spec.registry, gen, reg, int(seed), spec.name, "full")
+        for gen in spec.generators
+        for reg in _REGIMES
+        for seed in seeds
+    ]
+    keys.extend(
+        (spec.registry, gen, "strong", int(seed), spec.name, cut_name)
+        for gen, cut_name in app.required_cuts
+        for seed in seeds
+    )
+    return tuple(keys)
+
+
+def required_keys(
+    seeds: Sequence[int],
+    registry: Sequence[lgm.CellSpec] = lgm.REGISTRY,
+) -> set[RowKey]:
+    """All required row keys across ``registry`` and ``seeds``."""
+    app = build_applicability(registry)
+    out: set[RowKey] = set()
+    for spec in registry:
+        out.update(required_keys_for_cell(spec, seeds, app))
+    return out
+
+
+@dataclass(frozen=True)
+class GateVerdict:
+    """Verdict record for one cell on either the legacy or exploratory track."""
+
+    cell: str
+    registry: str
+    status: str
+    track: str
+    gates: Mapping[str, str]
+    passed: bool
+    criterion_changed_post_result: bool
+    confirmatory: bool
+
+
+@dataclass(frozen=True)
+class _RowView:
+    key: RowKey
+    fold_sha256: str
+    status: str
+    ratio: float | None
+    share: float | None
+
+
+def _opt_float(val: object) -> float | None:
+    if val is None or val == "":
+        return None
+    if isinstance(val, (int, float, np.floating, np.integer)):
+        fval = float(val)
+        return None if math.isnan(fval) else fval
+    if isinstance(val, str):
+        fval = float(val)
+        return None if math.isnan(fval) else fval
+    raise ValueError(f"expected numeric or None, got {val!r}")
+
+
+def _to_row_view(row: CellResult | Mapping[str, object]) -> _RowView:
+    if isinstance(row, CellResult):
+        key: RowKey = (row.registry, row.generator, row.regime, int(row.seed), row.cell, row.cut)
+        return _RowView(key, row.fold_sha256, row.status, row.ratio, row.share)
+    key = (
+        str(row["registry"]),
+        str(row["generator"]),
+        str(row["regime"]),
+        int(cast(int | str, row["seed"])),
+        str(row["cell"]),
+        str(row["cut"]),
+    )
+    status = str(row["status"])
+    return _RowView(
+        key=key,
+        fold_sha256=str(row["fold_sha256"]),
+        status=status,
+        ratio=_opt_float(row.get("ratio")),
+        share=_opt_float(row.get("share")),
+    )
+
+
+def _validate_row_against_spec(
+    rv: _RowView,
+    spec_by_name: Mapping[str, lgm.CellSpec],
+    app: Mapping[str, CellApplicability],
+) -> None:
+    if rv.status not in _VALID_STATUSES:
+        raise ValueError(f"invalid status {rv.status!r} for key {rv.key}")
+    reg_name, gen, regime, _seed, cell, cut = rv.key
+    if cell not in spec_by_name:
+        raise ValueError(f"extra key for unknown cell {cell!r}: {rv.key}")
+    spec = spec_by_name[cell]
+    if reg_name != spec.registry or gen not in spec.generators or regime not in _REGIMES:
+        raise ValueError(f"extra key outside cell spec: {rv.key}")
+    if cut != "full" and (regime != "strong" or (gen, cut) not in app[cell].required_cuts):
+        raise ValueError(f"extra cut key not in applicability table: {rv.key}")
+
+
+def _resolve_bundle_seeds(seeds_seen: set[int]) -> tuple[tuple[int, ...], bool]:
+    if seeds_seen == set(lgs.CONFIRM_SEEDS):
+        return lgs.CONFIRM_SEEDS, False
+    if seeds_seen == set(lgs.DEV_SEEDS):
+        return lgs.DEV_SEEDS, True
+    raise ValueError(
+        f"unexpected seed set {sorted(seeds_seen)}; expected CONFIRM_SEEDS or DEV_SEEDS"
+    )
+
+
+def _check_control_keys(
+    indexed: Mapping[RowKey, _RowView],
+    spec: lgm.CellSpec,
+    spec_by_name: Mapping[str, lgm.CellSpec],
+    seeds: tuple[int, ...],
+) -> None:
+    if spec.status == "control":
+        return
+    for gen in spec.generators:
+        ctrl_name = spec.control_for(gen)
+        if ctrl_name is None or ctrl_name not in spec_by_name:
+            raise ValueError(f"missing control spec for {spec.name!r} on {gen!r}")
+        ctrl_spec = spec_by_name[ctrl_name]
+        for reg in _REGIMES:
+            for seed in seeds:
+                ckey: RowKey = (ctrl_spec.registry, gen, reg, seed, ctrl_name, "full")
+                if ckey not in indexed:
+                    raise ValueError(f"missing control key {ckey} required by {spec.name!r}")
+
+
+def _index_and_validate_rows(
+    rows: Sequence[CellResult | Mapping[str, object]],
+    spec_by_name: Mapping[str, lgm.CellSpec],
+    app: Mapping[str, CellApplicability],
+) -> tuple[dict[RowKey, _RowView], tuple[int, ...], bool, list[str]]:
+    if not rows:
+        raise ValueError("rows must be non-empty")
+
+    indexed: dict[RowKey, _RowView] = {}
+    fold_hashes: dict[tuple[str, str, int], str] = {}
+    seeds_seen: set[int] = set()
+    cells_seen: list[str] = []
+    cells_seen_set: set[str] = set()
+
+    for raw in rows:
+        rv = _to_row_view(raw)
+        if rv.key in indexed:
+            raise ValueError(f"duplicate row key {rv.key}")
+        _validate_row_against_spec(rv, spec_by_name, app)
+        _, gen, regime, seed, cell, _ = rv.key
+        fold_id = (gen, regime, seed)
+        prev_hash = fold_hashes.get(fold_id)
+        if prev_hash is not None and prev_hash != rv.fold_sha256:
+            raise ValueError(
+                f"fold_sha256 mismatch for {fold_id}: {prev_hash!r} vs {rv.fold_sha256!r}"
+            )
+        fold_hashes[fold_id] = rv.fold_sha256
+        indexed[rv.key] = rv
+        seeds_seen.add(seed)
+        if cell not in cells_seen_set:
+            cells_seen_set.add(cell)
+            cells_seen.append(cell)
+
+    seeds, is_dev = _resolve_bundle_seeds(seeds_seen)
+    for cell in cells_seen:
+        spec = spec_by_name[cell]
+        for req_key in required_keys_for_cell(spec, seeds, app):
+            if req_key not in indexed:
+                raise ValueError(f"missing required key {req_key}")
+        _check_control_keys(indexed, spec, spec_by_name, seeds)
+
+    return indexed, seeds, is_dev, cells_seen
+
+
+def _exact_mean(values: Sequence[float]) -> float:
+    """Compensated float64 mean so exact boundary values (e.g. nextafter(1.02, inf)) do not round down."""
+    return math.fsum(values) / len(values)
+
+
+def _combine_verdicts(verdicts: Sequence[str]) -> str:
+    if not verdicts:
+        return VERDICT_NOT_APPLICABLE
+    if VERDICT_FAILED_FIT in verdicts:
+        return VERDICT_FAILED_FIT
+    if VERDICT_FAIL in verdicts:
+        return VERDICT_FAIL
+    if VERDICT_NOT_EVALUABLE in verdicts:
+        return VERDICT_NOT_EVALUABLE
+    return VERDICT_PASS
+
+
+def _eval_paired_share_gate(
+    cell_rows: Sequence[_RowView],
+    ref_rows: Sequence[_RowView],
+    *,
+    is_lift: bool,
+) -> str:
+    if any(r.status != _STATUS_OK for r in cell_rows) or any(
+        r.status != _STATUS_OK for r in ref_rows
+    ):
+        return VERDICT_FAILED_FIT
+    deltas: list[float] = []
+    for c_row, r_row in zip(cell_rows, ref_rows, strict=True):
+        if c_row.share is not None and r_row.share is not None:
+            deltas.append(float(c_row.share) - float(r_row.share))
+    if len(deltas) < SEEDS_POSITIVE_MIN:
+        return VERDICT_NOT_EVALUABLE
+    mean_delta = _exact_mean(deltas)
+    if is_lift:
+        n_pos = sum(1 for d in deltas if d > 0.0)
+        return (
+            VERDICT_PASS
+            if (mean_delta >= LIFT_MIN and n_pos >= SEEDS_POSITIVE_MIN)
+            else VERDICT_FAIL
+        )
+    return VERDICT_PASS if mean_delta >= NO_HARM else VERDICT_FAIL
+
+
+def _eval_noise_for_gen(
+    cell_rows: Sequence[_RowView],
+    ctrl_rows: Sequence[_RowView],
+) -> tuple[str, str, str]:
+    cell_failed = any(r.status != _STATUS_OK for r in cell_rows)
+    ctrl_failed = any(r.status != _STATUS_OK for r in ctrl_rows)
+    if cell_failed:
+        return VERDICT_FAILED_FIT, VERDICT_FAILED_FIT, VERDICT_FAILED_FIT
+    c_ratios = [float(cast(float, r.ratio)) for r in cell_rows]
+    mean_ratio = _exact_mean(c_ratios)
+    n1 = VERDICT_PASS if mean_ratio <= NOISE_MAX else VERDICT_FAIL
+    if ctrl_failed:
+        return n1, VERDICT_FAILED_FIT, VERDICT_FAILED_FIT
+    ctrl_ratios = [float(cast(float, r.ratio)) for r in ctrl_rows]
+    mean_diff = _exact_mean([c - k for c, k in zip(c_ratios, ctrl_ratios, strict=True)])
+    n2 = VERDICT_PASS if mean_diff <= NOISE_PAIRED_TOL else VERDICT_FAIL
+    xn = VERDICT_PASS if (mean_ratio <= X_NOISE_MAX and n2 == VERDICT_PASS) else VERDICT_FAIL
+    return n1, n2, xn
+
+
+def _eval_bypass_for_cut(cut_rows: Sequence[_RowView]) -> str:
+    if any(r.status != _STATUS_OK for r in cut_rows):
+        return VERDICT_FAILED_FIT
+    valid = [float(r.share) for r in cut_rows if r.share is not None]
+    if len(valid) < SEEDS_POSITIVE_MIN:
+        return VERDICT_NOT_EVALUABLE
+    mean_share = _exact_mean(valid)
+    return VERDICT_PASS if mean_share <= CUT_MAX else VERDICT_FAIL
+
+
+@dataclass(frozen=True)
+class _GateEvalContext:
+    indexed: Mapping[RowKey, _RowView]
+    spec_by_name: Mapping[str, lgm.CellSpec]
+    app: Mapping[str, CellApplicability]
+    seeds: tuple[int, ...]
+    is_dev: bool
+
+
+def _cell_series(
+    ctx: _GateEvalContext, spec: lgm.CellSpec, gen: str, reg: str, cut: str = "full"
+) -> tuple[_RowView, ...]:
+    return tuple(ctx.indexed[(spec.registry, gen, reg, s, spec.name, cut)] for s in ctx.seeds)
+
+
+def _ctrl_series(
+    ctx: _GateEvalContext, spec: lgm.CellSpec, gen: str, reg: str
+) -> tuple[_RowView, ...]:
+    ctrl_name = spec.control_for(gen)
+    if ctrl_name is None:
+        raise ValueError(f"cell {spec.name!r} has no control for {gen!r}")
+    ctrl_spec = ctx.spec_by_name[ctrl_name]
+    return _cell_series(ctx, ctrl_spec, gen, reg, "full")
+
+
+def _evaluate_one_cell(
+    ctx: _GateEvalContext, spec: lgm.CellSpec
+) -> tuple[GateVerdict, GateVerdict]:
+    app = ctx.app[spec.name]
+    if spec.status == "control":
+        leg_gates = MappingProxyType(
+            dict.fromkeys(("N1", "N2", "L-strong", "H-moderate", "Path", "Bypass"), VERDICT_NOT_APPLICABLE)
+        )
+        exp_gates = MappingProxyType(dict.fromkeys(("X-M", "X-S", "X-N"), VERDICT_NOT_APPLICABLE))
+        return (
+            GateVerdict(spec.name, spec.registry, spec.status, "legacy", leg_gates, False, False, True),
+            GateVerdict(spec.name, spec.registry, spec.status, "exploratory", exp_gates, False, True, False),
+        )
+
+    if ctx.is_dev:
+        leg_gates = MappingProxyType({
+            "N1": VERDICT_UNEVALUATED_DEV if app.noise_generators else VERDICT_NOT_APPLICABLE,
+            "N2": VERDICT_UNEVALUATED_DEV if app.noise_generators else VERDICT_NOT_APPLICABLE,
+            "L-strong": VERDICT_UNEVALUATED_DEV if app.signal_generators else VERDICT_NOT_APPLICABLE,
+            "H-moderate": VERDICT_UNEVALUATED_DEV if app.signal_generators else VERDICT_NOT_APPLICABLE,
+            "Path": VERDICT_UNEVALUATED_DEV if app.path_cut is not None else VERDICT_NOT_APPLICABLE,
+            "Bypass": VERDICT_UNEVALUATED_DEV if app.bypass_cuts else VERDICT_NOT_APPLICABLE,
+        })
+        exp_gates = MappingProxyType({
+            "X-M": VERDICT_UNEVALUATED_DEV if app.signal_generators else VERDICT_NOT_APPLICABLE,
+            "X-S": VERDICT_UNEVALUATED_DEV if app.signal_generators else VERDICT_NOT_APPLICABLE,
+            "X-N": VERDICT_UNEVALUATED_DEV if app.noise_generators else VERDICT_NOT_APPLICABLE,
+        })
+        return (
+            GateVerdict(spec.name, spec.registry, spec.status, "legacy", leg_gates, False, False, True),
+            GateVerdict(spec.name, spec.registry, spec.status, "exploratory", exp_gates, False, True, False),
+        )
+
+    noise_triples = [
+        _eval_noise_for_gen(_cell_series(ctx, spec, gen, "noise"), _ctrl_series(ctx, spec, gen, "noise"))
+        for gen in app.noise_generators
+    ]
+    n1 = _combine_verdicts([t[0] for t in noise_triples])
+    n2 = _combine_verdicts([t[1] for t in noise_triples])
+    xn = _combine_verdicts([t[2] for t in noise_triples])
+
+    l_strong = _combine_verdicts([
+        _eval_paired_share_gate(
+            _cell_series(ctx, spec, gen, "strong"), _ctrl_series(ctx, spec, gen, "strong"), is_lift=True
+        )
+        for gen in app.signal_generators
+    ])
+    h_moderate = _combine_verdicts([
+        _eval_paired_share_gate(
+            _cell_series(ctx, spec, gen, "moderate"),
+            _ctrl_series(ctx, spec, gen, "moderate"),
+            is_lift=False,
+        )
+        for gen in app.signal_generators
+    ])
+    xm = _combine_verdicts([
+        _eval_paired_share_gate(
+            _cell_series(ctx, spec, gen, "moderate"),
+            _ctrl_series(ctx, spec, gen, "moderate"),
+            is_lift=True,
+        )
+        for gen in app.signal_generators
+    ])
+    xs = _combine_verdicts([
+        _eval_paired_share_gate(
+            _cell_series(ctx, spec, gen, "strong"),
+            _ctrl_series(ctx, spec, gen, "strong"),
+            is_lift=False,
+        )
+        for gen in app.signal_generators
+    ])
+
+    if app.path_cut is None:
+        path_v = VERDICT_NOT_APPLICABLE
+    else:
+        p_gen, p_cut = app.path_cut
+        path_v = _eval_paired_share_gate(
+            _cell_series(ctx, spec, p_gen, "strong", "full"),
+            _cell_series(ctx, spec, p_gen, "strong", p_cut),
+            is_lift=True,
+        )
+
+    bypass_v = _combine_verdicts([
+        _eval_bypass_for_cut(_cell_series(ctx, spec, b_gen, "strong", b_cut))
+        for b_gen, b_cut in app.bypass_cuts
+    ])
+
+    leg_dict = {
+        "N1": n1,
+        "N2": n2,
+        "L-strong": l_strong,
+        "H-moderate": h_moderate,
+        "Path": path_v,
+        "Bypass": bypass_v,
+    }
+    exp_dict = {"X-M": xm, "X-S": xs, "X-N": xn}
+    applicable_leg = [v for v in leg_dict.values() if v != VERDICT_NOT_APPLICABLE]
+    leg_passed = (
+        spec.status == "candidate"
+        and bool(applicable_leg)
+        and all(v == VERDICT_PASS for v in applicable_leg)
+    )
+    exp_passed = all(v == VERDICT_PASS for v in exp_dict.values())
+    return (
+        GateVerdict(
+            spec.name, spec.registry, spec.status, "legacy", MappingProxyType(leg_dict), leg_passed, False, True
+        ),
+        GateVerdict(
+            spec.name,
+            spec.registry,
+            spec.status,
+            "exploratory",
+            MappingProxyType(exp_dict),
+            exp_passed,
+            True,
+            False,
+        ),
+    )
+
+
+def evaluate_gates(
+    rows: Sequence[CellResult | Mapping[str, object]],
+    *,
+    registry: Sequence[lgm.CellSpec] = lgm.REGISTRY,
+) -> dict[str, GateVerdict]:
+    """Pure gate evaluator returning separate legacy and exploratory verdicts per cell."""
+    spec_by_name = {spec.name: spec for spec in registry}
+    app = build_applicability(registry)
+    indexed, seeds, is_dev, cells_seen = _index_and_validate_rows(rows, spec_by_name, app)
+    ctx = _GateEvalContext(indexed, spec_by_name, app, seeds, is_dev)
+    verdicts: dict[str, GateVerdict] = {}
+    for spec in registry:
+        if spec.name not in cells_seen:
+            continue
+        leg, exp = _evaluate_one_cell(ctx, spec)
+        verdicts[f"{spec.name}:legacy"] = leg
+        verdicts[f"{spec.name}:exploratory"] = exp
+    return verdicts

@@ -745,5 +745,437 @@ class FitGatedAndControlsTests(unittest.TestCase):
         np.testing.assert_array_equal(pc3_noise.pred_raw, pc3_noise.pred_ols_start)
 
 
+def _fold_hash(generator: str, regime: str, seed: int) -> str:
+    return f"fold-{generator}-{regime}-{seed:02d}"
+
+
+def _make_row(
+    spec: lgm.CellSpec,
+    generator: str,
+    regime: str,
+    seed: int,
+    *,
+    cut: str = "full",
+    ratio: float | None = 1.00,
+    share: float | None = 0.20,
+    status: str = "ok",
+    fold_sha256: str | None = None,
+    diag_c: float | None = 0.5,
+) -> dict[str, object]:
+    if status != "ok":
+        ratio = None
+        share = None
+    elif regime == "noise":
+        share = None
+    return {
+        "registry": spec.registry,
+        "generator": generator,
+        "regime": regime,
+        "seed": seed,
+        "cell": spec.name,
+        "cut": cut,
+        "fold_sha256": fold_sha256 or _fold_hash(generator, regime, seed),
+        "status": status,
+        "ratio": ratio,
+        "share": share,
+        "diag_c": diag_c,
+    }
+
+
+def _build_cell_rows(
+    cell_names: tuple[str, ...],
+    seeds: tuple[int, ...] = lgs.CONFIRM_SEEDS,
+    *,
+    ratio_by_cell: dict[str, float] | None = None,
+    share_by_cell_regime: dict[tuple[str, str], float] | None = None,
+    cut_share_by_cell: dict[str, float] | None = None,
+) -> list[dict[str, object]]:
+    """Build a complete valid row set for ``cell_names`` using ``lge.APPLICABILITY``."""
+    ratios = ratio_by_cell or {}
+    shares = share_by_cell_regime or {}
+    cut_shares = cut_share_by_cell or {}
+    rows: list[dict[str, object]] = []
+    for name in cell_names:
+        spec = lgm.cell_spec(name)
+        app = lge.APPLICABILITY[name]
+        for gen in spec.generators:
+            for reg in ("noise", "moderate", "strong"):
+                for seed in seeds:
+                    r_val = ratios.get(name, 1.00)
+                    s_val = shares.get((name, reg), 0.10 if spec.status == "control" else 0.25)
+                    rows.append(_make_row(spec, gen, reg, seed, cut="full", ratio=r_val, share=s_val))
+        for gen, cut_name in app.required_cuts:
+            rows.extend(
+                _make_row(
+                    spec,
+                    gen,
+                    "strong",
+                    seed,
+                    cut=cut_name,
+                    ratio=1.00,
+                    share=cut_shares.get(name, 0.005),
+                )
+                for seed in seeds
+            )
+    return rows
+
+
+class EvaluateGatesTests(unittest.TestCase):
+    def test_thresholds_pinned_and_applicability_covers_registry_plus_pending(self) -> None:
+        self.assertEqual(lge.NOISE_MAX, 1.02)
+        self.assertEqual(lge.X_NOISE_MAX, 1.035)
+        self.assertEqual(lge.NOISE_PAIRED_TOL, 0.01)
+        self.assertEqual(lge.LIFT_MIN, 0.05)
+        self.assertEqual(lge.NO_HARM, -0.02)
+        self.assertEqual(lge.SEEDS_POSITIVE_MIN, 8)
+        self.assertEqual(lge.CUT_MAX, 0.02)
+        self.assertEqual(lge.XFIT_FOLDS, 5)
+        self.assertEqual(lge.C_SHRINK_MAX, 1.0)
+        self.assertEqual(lge.C_RESCALE_MAX, 3.0)
+        self.assertEqual(lge.OUT_WEIGHT_DECAY, 1.0)
+
+        self.assertEqual(set(lge.APPLICABILITY.keys()), {s.name for s in lgm.REGISTRY})
+        sha1 = lge.applicability_sha256()
+        sha2 = lge.applicability_sha256()
+        self.assertEqual(len(sha1), 64)
+        self.assertEqual(sha1, sha2)
+
+        # Verify build_applicability also handles the 6 pending cells dynamically once merged.
+        pending_specs = (
+            lgm.CellSpec("A0W", "architecture", "tcn", "mlp", "v1", "single", 16,
+                         ("known1hop", "twohop", "falseedge"), "A00", status="candidate"),
+            lgm.CellSpec("S-ea", "package", "linear6", "linear", "cross_abstain", "two", 16,
+                         ("screened",), "G00", status="secondary"),
+            lgm.CellSpec("S-anchor", "package", "linear6", "linear", "cross_abstain", "two", 16,
+                         ("known1hop", "twohop", "falseedge", "screened"),
+                         (("known1hop", "A00"), ("twohop", "G00"), ("falseedge", "A00"), ("screened", "G00")),
+                         status="secondary"),
+        )
+        ext_app = lge.build_applicability((*lgm.REGISTRY, *pending_specs))
+        self.assertEqual(ext_app["A0W"].path_cut, ("twohop", "NC1"))
+        self.assertEqual(ext_app["A0W"].bypass_cuts, (("known1hop", "NC1"), ("twohop", "NC1")))
+        self.assertIsNone(ext_app["S-ea"].path_cut)
+        self.assertEqual(ext_app["S-ea"].required_cuts, ())
+        self.assertIsNone(ext_app["S-anchor"].path_cut)
+        self.assertEqual(ext_app["S-anchor"].required_cuts, ())
+
+    def test_r1_not_applicable_path_bypass_and_no_cut_keys(self) -> None:
+        r1_keys = lge.required_keys_for_cell(lgm.cell_spec("R1"), lgs.CONFIRM_SEEDS)
+        self.assertTrue(all(key[5] == "full" for key in r1_keys))
+        self.assertEqual(len(r1_keys), 3 * 3 * 10)
+
+        rows = _build_cell_rows(
+            ("A00", "R1"),
+            ratio_by_cell={"A00": 1.00, "R1": 1.005},
+            share_by_cell_regime={
+                ("A00", "moderate"): 0.10,
+                ("A00", "strong"): 0.10,
+                ("R1", "moderate"): 0.20,
+                ("R1", "strong"): 0.25,
+            },
+        )
+        verdicts = lge.evaluate_gates(rows)
+        leg = verdicts["R1:legacy"]
+        exp = verdicts["R1:exploratory"]
+        self.assertEqual(leg.gates["Path"], lge.VERDICT_NOT_APPLICABLE)
+        self.assertEqual(leg.gates["Bypass"], lge.VERDICT_NOT_APPLICABLE)
+        for gate in ("N1", "N2", "L-strong", "H-moderate"):
+            self.assertEqual(leg.gates[gate], lge.VERDICT_PASS, gate)
+        # Reference cell never gets the legacy-candidate flag.
+        self.assertFalse(leg.passed)
+        self.assertFalse(leg.criterion_changed_post_result)
+        self.assertTrue(leg.confirmatory)
+        self.assertTrue(exp.passed)
+        self.assertTrue(exp.criterion_changed_post_result)
+        self.assertFalse(exp.confirmatory)
+
+    def test_gq10_g01_and_not_applicable_never_fails_legacy_candidate(self) -> None:
+        rows = _build_cell_rows(
+            ("G00", "Gq10", "G01", "G11"),
+            ratio_by_cell={"G00": 1.00, "Gq10": 1.005, "G01": 1.005, "G11": 1.005},
+            share_by_cell_regime={
+                ("G00", "moderate"): 0.10,
+                ("G00", "strong"): 0.10,
+                ("Gq10", "moderate"): 0.20,
+                ("Gq10", "strong"): 0.25,
+                ("G01", "moderate"): 0.20,
+                ("G01", "strong"): 0.25,
+                ("G11", "moderate"): 0.20,
+                ("G11", "strong"): 0.25,
+            },
+        )
+        verdicts = lge.evaluate_gates(rows)
+        for name in ("Gq10", "G01"):
+            leg = verdicts[f"{name}:legacy"]
+            self.assertEqual(leg.gates["Path"], lge.VERDICT_NOT_APPLICABLE, name)
+            self.assertEqual(leg.gates["Bypass"], lge.VERDICT_NOT_APPLICABLE, name)
+            self.assertEqual(leg.gates["N1"], lge.VERDICT_PASS, name)
+            self.assertEqual(leg.gates["N2"], lge.VERDICT_PASS, name)
+            self.assertEqual(leg.gates["L-strong"], lge.VERDICT_PASS, name)
+            self.assertEqual(leg.gates["H-moderate"], lge.VERDICT_PASS, name)
+            self.assertTrue(leg.passed, f"not_applicable turned {name} legacy verdict to False")
+
+        g11_leg = verdicts["G11:legacy"]
+        self.assertEqual(g11_leg.gates["Path"], lge.VERDICT_PASS)
+        self.assertEqual(g11_leg.gates["Bypass"], lge.VERDICT_NOT_APPLICABLE)
+        self.assertTrue(g11_leg.passed)
+
+    def test_extra_r1_cut_row_and_missing_a11_cut_row_each_raise(self) -> None:
+        rows_r1 = _build_cell_rows(("A00", "R1"))
+        rows_r1.append(_make_row(lgm.cell_spec("R1"), "twohop", "strong", 11, cut="NC1"))
+        with self.assertRaises(ValueError):
+            lge.evaluate_gates(rows_r1)
+
+        rows_a11 = _build_cell_rows(("A00", "A11"))
+        trimmed = [
+            r for r in rows_a11
+            if not (r["cell"] == "A11" and r["generator"] == "twohop" and r["cut"] == "NC1" and r["seed"] == 11)
+        ]
+        self.assertEqual(len(trimmed), len(rows_a11) - 1)
+        with self.assertRaises(ValueError):
+            lge.evaluate_gates(trimmed)
+
+    def test_dev_bundle_returns_unevaluated_dev_for_applicable_gates(self) -> None:
+        rows = _build_cell_rows(("A00", "A11", "R1"), seeds=lgs.DEV_SEEDS)
+        verdicts = lge.evaluate_gates(rows)
+        a11_leg = verdicts["A11:legacy"]
+        for gate in ("N1", "N2", "L-strong", "H-moderate", "Path", "Bypass"):
+            self.assertEqual(a11_leg.gates[gate], lge.VERDICT_UNEVALUATED_DEV, gate)
+        self.assertFalse(a11_leg.passed)
+
+        a11_exp = verdicts["A11:exploratory"]
+        for gate in ("X-M", "X-S", "X-N"):
+            self.assertEqual(a11_exp.gates[gate], lge.VERDICT_UNEVALUATED_DEV, gate)
+        self.assertFalse(a11_exp.passed)
+        self.assertTrue(a11_exp.criterion_changed_post_result)
+
+        r1_leg = verdicts["R1:legacy"]
+        self.assertEqual(r1_leg.gates["Path"], lge.VERDICT_NOT_APPLICABLE)
+        self.assertEqual(r1_leg.gates["Bypass"], lge.VERDICT_NOT_APPLICABLE)
+        self.assertEqual(r1_leg.gates["N1"], lge.VERDICT_UNEVALUATED_DEV)
+
+    def test_ten_diffs_of_minus_001_pass_no_harm_and_fail_lift(self) -> None:
+        rows = _build_cell_rows(
+            ("A00", "A11"),
+            share_by_cell_regime={
+                ("A00", "moderate"): 0.20,
+                ("A00", "strong"): 0.20,
+                ("A11", "moderate"): 0.19,
+                ("A11", "strong"): 0.19,
+            },
+        )
+        verdicts = lge.evaluate_gates(rows)
+        self.assertEqual(verdicts["A11:legacy"].gates["H-moderate"], lge.VERDICT_PASS)
+        self.assertEqual(verdicts["A11:legacy"].gates["L-strong"], lge.VERDICT_FAIL)
+        self.assertEqual(verdicts["A11:exploratory"].gates["X-S"], lge.VERDICT_PASS)
+        self.assertEqual(verdicts["A11:exploratory"].gates["X-M"], lge.VERDICT_FAIL)
+
+    def test_invalid_oracle_gaps_0_1_2_evaluate_and_3_gives_not_evaluable(self) -> None:
+        for n_invalid, expected in (
+            (0, lge.VERDICT_PASS),
+            (1, lge.VERDICT_PASS),
+            (2, lge.VERDICT_PASS),
+            (3, lge.VERDICT_NOT_EVALUABLE),
+        ):
+            rows = _build_cell_rows(
+                ("G00", "Gq10"),
+                share_by_cell_regime={
+                    ("G00", "moderate"): 0.10,
+                    ("G00", "strong"): 0.10,
+                    ("Gq10", "moderate"): 0.20,
+                    ("Gq10", "strong"): 0.25,
+                },
+            )
+            bad_seeds = set(lgs.CONFIRM_SEEDS[:n_invalid])
+            for r in rows:
+                if r["regime"] == "strong" and r["seed"] in bad_seeds:
+                    r["share"] = None
+            verdicts = lge.evaluate_gates(rows)
+            self.assertEqual(verdicts["Gq10:legacy"].gates["L-strong"], expected, f"n_invalid={n_invalid}")
+            self.assertEqual(verdicts["Gq10:exploratory"].gates["X-S"], expected, f"n_invalid={n_invalid}")
+
+    def test_eight_valid_seeds_with_seven_positive_fails_lift(self) -> None:
+        rows = _build_cell_rows(
+            ("G00", "Gq10"),
+            share_by_cell_regime={
+                ("G00", "moderate"): 0.10,
+                ("G00", "strong"): 0.10,
+                ("Gq10", "moderate"): 0.20,
+                ("Gq10", "strong"): 0.30,
+            },
+        )
+        # 2 invalid oracle gaps -> 8 valid seeds; flip 1 valid seed negative so 7/8 positive, mean still > 0.05.
+        for r in rows:
+            if r["regime"] == "strong" and r["seed"] in (11, 12):
+                r["share"] = None
+            elif r["cell"] == "Gq10" and r["regime"] == "strong" and r["seed"] == 13:
+                r["share"] = 0.09
+        verdicts = lge.evaluate_gates(rows)
+        self.assertEqual(verdicts["Gq10:legacy"].gates["L-strong"], lge.VERDICT_FAIL)
+
+    def test_duplicate_missing_extra_and_fold_hash_mismatch_raise(self) -> None:
+        base_rows = _build_cell_rows(("G00", "Gq10"))
+
+        # Duplicate seed.
+        with self.assertRaises(ValueError):
+            lge.evaluate_gates([*base_rows, dict(base_rows[0])])
+
+        # Missing seed.
+        with self.assertRaises(ValueError):
+            lge.evaluate_gates([r for r in base_rows if not (r["cell"] == "Gq10" and r["seed"] == 20)])
+
+        # Extra key (wrong generator for Gq10).
+        extra = _make_row(lgm.cell_spec("Gq10"), "twohop", "strong", 11)
+        with self.assertRaises(ValueError):
+            lge.evaluate_gates([*base_rows, extra])
+
+        # Fold-hash mismatch within a pair.
+        mismatched = [dict(r) for r in base_rows]
+        for r in mismatched:
+            if r["cell"] == "Gq10" and r["regime"] == "strong" and r["seed"] == 11:
+                r["fold_sha256"] = "different-fold-hash"
+        with self.assertRaises(ValueError):
+            lge.evaluate_gates(mismatched)
+
+    def test_failed_fit_affects_only_its_contrasts_and_leaves_other_cells_unchanged(self) -> None:
+        rows = _build_cell_rows(
+            ("A00", "A01", "A11"),
+            ratio_by_cell={"A00": 1.00, "A01": 1.00, "A11": 1.00},
+            share_by_cell_regime={
+                ("A00", "moderate"): 0.10,
+                ("A00", "strong"): 0.10,
+                ("A01", "moderate"): 0.20,
+                ("A01", "strong"): 0.25,
+                ("A11", "moderate"): 0.20,
+                ("A11", "strong"): 0.25,
+            },
+        )
+        for r in rows:
+            if (
+                r["cell"] == "A11"
+                and r["generator"] == "known1hop"
+                and r["regime"] == "strong"
+                and r["cut"] == "full"
+                and r["seed"] == 11
+            ):
+                r["status"] = "failed_nonfinite"
+                r["ratio"] = None
+                r["share"] = None
+
+        verdicts = lge.evaluate_gates(rows)
+        self.assertEqual(verdicts["A11:legacy"].gates["L-strong"], lge.VERDICT_FAILED_FIT)
+        self.assertEqual(verdicts["A11:exploratory"].gates["X-S"], lge.VERDICT_FAILED_FIT)
+        self.assertEqual(verdicts["A11:legacy"].gates["N1"], lge.VERDICT_PASS)
+        self.assertFalse(verdicts["A11:legacy"].passed)
+        # Other cell A01 is completely unaffected.
+        self.assertTrue(verdicts["A01:legacy"].passed)
+        self.assertTrue(verdicts["A01:exploratory"].passed)
+
+    def test_noise_boundaries_and_exploratory_never_changes_legacy(self) -> None:
+        next_above_102 = float(np.nextafter(1.02, np.inf))
+        next_above_1035 = float(np.nextafter(1.035, np.inf))
+        cases = (
+            # Noise ratio boundary checks: cell ratio, control ratio, N1, N2, X-N, legacy pass, exploratory pass.
+            (1.02, 1.015, lge.VERDICT_PASS, lge.VERDICT_PASS, lge.VERDICT_PASS, True, True),
+            (next_above_102, 1.015, lge.VERDICT_FAIL, lge.VERDICT_PASS, lge.VERDICT_PASS, False, True),
+            (1.03, 1.025, lge.VERDICT_FAIL, lge.VERDICT_PASS, lge.VERDICT_PASS, False, True),
+            (1.035, 1.030, lge.VERDICT_FAIL, lge.VERDICT_PASS, lge.VERDICT_PASS, False, True),
+            (next_above_1035, 1.030, lge.VERDICT_FAIL, lge.VERDICT_PASS, lge.VERDICT_FAIL, False, False),
+            (1.036, 1.030, lge.VERDICT_FAIL, lge.VERDICT_PASS, lge.VERDICT_FAIL, False, False),
+            # 1.03 <= 1.035 but fails N2 (diff = 0.02 > 0.01) -> X-N must also fail.
+            (1.03, 1.01, lge.VERDICT_FAIL, lge.VERDICT_FAIL, lge.VERDICT_FAIL, False, False),
+        )
+        for c_rat, ctrl_rat, exp_n1, exp_n2, exp_xn, exp_leg, exp_expl in cases:
+            with self.subTest(cell_ratio=c_rat, ctrl_ratio=ctrl_rat):
+                rows = _build_cell_rows(
+                    ("G00", "Gq10"),
+                    ratio_by_cell={"G00": ctrl_rat, "Gq10": c_rat},
+                    share_by_cell_regime={
+                        ("G00", "moderate"): 0.10,
+                        ("G00", "strong"): 0.10,
+                        ("Gq10", "moderate"): 0.20,
+                        ("Gq10", "strong"): 0.25,
+                    },
+                )
+                verdicts = lge.evaluate_gates(rows)
+                leg = verdicts["Gq10:legacy"]
+                exp = verdicts["Gq10:exploratory"]
+                self.assertEqual(leg.gates["N1"], exp_n1)
+                self.assertEqual(leg.gates["N2"], exp_n2)
+                self.assertEqual(exp.gates["X-N"], exp_xn)
+                self.assertEqual(leg.passed, exp_leg)
+                self.assertEqual(exp.passed, exp_expl)
+                self.assertTrue(exp.criterion_changed_post_result)
+                self.assertFalse(exp.confirmatory)
+
+    def test_evaluate_gates_pure_order_invariant_and_ignores_diag_columns(self) -> None:
+        rows = _build_cell_rows(
+            ("A00", "A11"),
+            ratio_by_cell={"A00": 1.00, "A11": 1.01},
+            share_by_cell_regime={
+                ("A00", "moderate"): 0.10,
+                ("A00", "strong"): 0.10,
+                ("A11", "moderate"): 0.20,
+                ("A11", "strong"): 0.25,
+            },
+        )
+        v1 = lge.evaluate_gates(rows)
+        reversed_rows = [dict(r, diag_c=999.0) for r in reversed(rows)]
+        v2 = lge.evaluate_gates(reversed_rows)
+        self.assertEqual(v1, v2)
+
+    def test_package_secondary_applicability_and_cell_result_inputs(self) -> None:
+        rows = _build_cell_rows(
+            ("A00", "G00", "P11", "PL0", "S-d32"),
+            ratio_by_cell={"A00": 1.00, "G00": 1.00, "P11": 1.005, "PL0": 1.005, "S-d32": 1.005},
+            share_by_cell_regime={
+                ("A00", "moderate"): 0.10,
+                ("A00", "strong"): 0.10,
+                ("G00", "moderate"): 0.10,
+                ("G00", "strong"): 0.10,
+                ("P11", "moderate"): 0.20,
+                ("P11", "strong"): 0.25,
+                ("PL0", "moderate"): 0.20,
+                ("PL0", "strong"): 0.25,
+                ("S-d32", "moderate"): 0.20,
+                ("S-d32", "strong"): 0.25,
+            },
+        )
+        verdicts = lge.evaluate_gates(rows)
+        self.assertTrue(verdicts["P11:legacy"].passed)
+        self.assertTrue(verdicts["PL0:legacy"].passed)
+        # Secondary cell gets not_applicable for Path/Bypass and never the legacy-candidate flag.
+        sd32_leg = verdicts["S-d32:legacy"]
+        self.assertEqual(sd32_leg.gates["Path"], lge.VERDICT_NOT_APPLICABLE)
+        self.assertEqual(sd32_leg.gates["Bypass"], lge.VERDICT_NOT_APPLICABLE)
+        self.assertFalse(sd32_leg.passed)
+        self.assertTrue(verdicts["S-d32:exploratory"].passed)
+
+        # Also verify evaluate_gates accepts CellResult objects directly.
+        dummy_y = np.zeros(2, dtype=np.float64)
+        cell_results = [
+            lge.CellResult(
+                registry=str(r["registry"]),
+                generator=str(r["generator"]),
+                regime=str(r["regime"]),
+                seed=int(r["seed"]),  # type: ignore[arg-type]
+                cell=str(r["cell"]),
+                cut=str(r["cut"]),
+                fold_sha256=str(r["fold_sha256"]),
+                y_test_sha256="y-sha",
+                init_sha="init-sha",
+                trained_sha="trained-sha",
+                status=str(r["status"]),
+                y_test=dummy_y,
+                pred_ols_start=dummy_y,
+                pred_oracle=dummy_y,
+                ratio=r["ratio"],  # type: ignore[arg-type]
+                share=r["share"],  # type: ignore[arg-type]
+            )
+            for r in rows
+        ]
+        self.assertEqual(lge.evaluate_gates(cell_results), verdicts)
+
+
 if __name__ == "__main__":
     unittest.main()
