@@ -94,6 +94,8 @@ __all__ = (
     "PublishError",
     "ReadingHookContext",
     "ReadingsHook",
+    "ReplicationAuth",
+    "ReplicationGateError",
     "RunSummary",
     "WorkUnit",
     "applicability_sha256",
@@ -141,6 +143,7 @@ __all__ = (
     "tier_key_owner",
     "validate_approved_image",
     "verify_parity_receipt",
+    "verify_replication_auth",
     "verify_t1_a3_manifest",
     "work_unit_for_fit_key",
 )
@@ -2987,6 +2990,161 @@ class RunSummary:
     unresolved_keys: tuple[str, ...] = ()
 
 
+_REPLICATION_SEED_SET: frozenset[int] = frozenset(lgr.REPLICATION_SEEDS)
+_FLEET_CONFIRM_TIERS: frozenset[str] = frozenset({"T2a", "T2b", "T3", "T4a", "T4b", "T4c", "T4d"})
+_HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
+
+
+class ReplicationGateError(ValueError):
+    """Raised when a replication-seed (21-30) unit fails A4 4.8.6/4.8.8 authorization."""
+
+
+@dataclass(frozen=True)
+class ReplicationAuth:
+    """Committed approval and sealed lead-list credentials required for seeds 21-30."""
+
+    lead_list: lgr.SealedLeadList | Path
+    approval_digest: str
+    expected_lead_list_sha256: str
+    expected_pkgh_manifest_sha256: str | None = None
+    expected_pkgj_manifest_sha256: str | None = None
+
+
+def _is_hex64(value: str) -> bool:
+    return isinstance(value, str) and len(value) == 64 and set(value).issubset(_HEX_CHARS)
+
+
+def _parse_fit_key_canonical_str(fk_str: str) -> lgr.FitKey | None:
+    try:
+        raw = json.loads(fk_str)
+    except ValueError:
+        return None
+    if not isinstance(raw, list) or len(raw) != 8:
+        return None
+    try:
+        return lgr.FitKey(
+            int(raw[0]), str(raw[1]), str(raw[2]), str(raw[3]),
+            str(raw[4]), str(raw[5]), int(raw[6]), int(raw[7]), 0,
+        )
+    except (TypeError, ValueError):
+        return None
+
+
+@functools.lru_cache(maxsize=1)
+def _t1_unit_to_base_fit_key() -> Mapping[tuple[str, str, str, str, str, int, int], lgr.FitKey]:
+    return MappingProxyType({
+        (u.generator, u.regime, u.cell, u.kind, u.cut, u.inner_split, u.n_train): fk.base_key()
+        for fk, u in _t1_fit_key_to_unit_template().items()
+    })
+
+
+def _unit_base_fit_key(unit: WorkUnit) -> lgr.FitKey | None:
+    if unit.registry_fit_key:
+        return _parse_fit_key_canonical_str(unit.registry_fit_key)
+    key = (unit.generator, unit.regime, unit.cell, unit.kind, unit.cut, unit.inner_split, unit.n_train)
+    return _t1_unit_to_base_fit_key().get(key)
+
+
+def _verify_disk_lead_list(auth: ReplicationAuth, lead_dir: Path) -> frozenset[lgr.FitKey]:
+    import lg_readings as lgread
+
+    try:
+        sealed = lgread.load_and_verify_lead_list(
+            lead_dir, expected_sha256=auth.expected_lead_list_sha256
+        )
+    except (lgread.LeadListError, OSError, ValueError) as exc:
+        raise ReplicationGateError(f"on-disk sealed lead list failed verification: {exc}") from exc
+
+    if (
+        auth.expected_pkgh_manifest_sha256 is not None
+        and auth.expected_pkgj_manifest_sha256 is None
+        and sealed.source_bundle_sha256 != auth.expected_pkgh_manifest_sha256
+    ):
+        raise ReplicationGateError(
+            "on-disk sealed lead list source_bundle_sha256 disagrees with expected_pkgh_manifest_sha256"
+        )
+    pool = {c.canonical_str for _, c in lgr.iter_tier(lgr.REPLICATION_TIER)}
+    allowed: set[lgr.FitKey] = set()
+    for ld in sealed.leads:
+        scope_kind = "cell" if ld.kind == "cell" else "effect"
+        comp = ld.comparator if ld.comparator in pool else None
+        try:
+            scope = lgr.make_lead_scope(
+                lead_id=ld.lead_id,
+                kind=scope_kind,
+                cell=ld.cell,
+                generator=ld.generator,
+                regime=ld.regime,
+                comparator=comp,
+            )
+        except ValueError as exc:
+            raise ReplicationGateError(f"invalid lead scope in on-disk lead list: {exc}") from exc
+        allowed.update(fk.base_key() for fk in scope.fit_keys)
+    return frozenset(allowed)
+
+
+def verify_replication_auth(auth: ReplicationAuth) -> frozenset[lgr.FitKey]:
+    """Authenticate ``ReplicationAuth`` and return the authorized base ``FitKey`` support."""
+    if not _is_hex64(auth.approval_digest):
+        raise ReplicationGateError(f"invalid approval_digest: {auth.approval_digest!r}")
+    if not _is_hex64(auth.expected_lead_list_sha256):
+        raise ReplicationGateError(
+            f"invalid expected_lead_list_sha256: {auth.expected_lead_list_sha256!r}"
+        )
+    if isinstance(auth.lead_list, lgr.SealedLeadList):
+        try:
+            lgr.verify_sealed_lead_list(
+                auth.lead_list,
+                expected_sha256=auth.expected_lead_list_sha256,
+                expected_approval_digest=auth.approval_digest,
+                expected_pkgh_sha256=auth.expected_pkgh_manifest_sha256,
+                expected_pkgj_sha256=auth.expected_pkgj_manifest_sha256,
+            )
+        except ValueError as exc:
+            raise ReplicationGateError(str(exc)) from exc
+        return auth.lead_list.support_fit_keys()
+    if isinstance(auth.lead_list, (Path, str)):
+        return _verify_disk_lead_list(auth, Path(auth.lead_list))
+    raise ReplicationGateError(f"unsupported lead_list type: {type(auth.lead_list).__name__}")
+
+
+def _authorize_replication_unit(
+    unit: WorkUnit,
+    auth: ReplicationAuth | None,
+    allowed_keys: frozenset[lgr.FitKey] | None = None,
+) -> None:
+    if unit.seed not in _REPLICATION_SEED_SET:
+        return
+    if unit.tier in _FLEET_CONFIRM_TIERS:
+        raise ReplicationGateError(
+            f"fleet confirmation tier {unit.tier!r} refuses replication seed {unit.seed} (use seeds 31-40)"
+        )
+    if auth is None:
+        raise ReplicationGateError(
+            f"replication seed {unit.seed} unit {unit.cell!r} refused without verified ReplicationAuth"
+        )
+    keys = verify_replication_auth(auth) if allowed_keys is None else allowed_keys
+    if not keys:
+        raise ReplicationGateError(
+            f"sealed lead list is empty; replication seed {unit.seed} unit {unit.cell!r} refused"
+        )
+    fk = _unit_base_fit_key(unit)
+    if fk is None or fk not in keys:
+        raise ReplicationGateError(
+            f"replication seed {unit.seed} unit ({unit.cell!r}, {unit.generator!r}, {unit.regime!r}) "
+            "is outside the verified sealed lead list fit-key support"
+        )
+
+
+def _authorize_work_batch(
+    units: Sequence[WorkUnit], auth: ReplicationAuth | None
+) -> frozenset[lgr.FitKey] | None:
+    allowed = verify_replication_auth(auth) if auth is not None else None
+    for unit in units:
+        _authorize_replication_unit(unit, auth, allowed)
+    return allowed
+
+
 @dataclass(frozen=True)
 class _ExecEnv:
     work_root: Path
@@ -3002,6 +3160,8 @@ class _ExecEnv:
     after_stage_hook: Callable[[Path], None] | None
     a4_reg_sha: str = ""
     readings_hook: ReadingsHook | None = None
+    replication_auth: ReplicationAuth | None = None
+    replication_allowed_keys: frozenset[lgr.FitKey] | None = None
 
 
 def _fold_cache_key(unit: WorkUnit, n_test: int | None = None) -> FoldCacheKey:
@@ -3309,6 +3469,7 @@ def _probe_existing_checkpoint(
 
 
 def _run_one_unit(env: _ExecEnv, unit: WorkUnit) -> tuple[str, str | None]:
+    _authorize_replication_unit(unit, env.replication_auth, env.replication_allowed_keys)
     fold = _get_fold(env, unit)
     if unit.kind == "inner":
         n_folds = (
@@ -3369,11 +3530,19 @@ class RunWorkUnitsKwargs(TypedDict, total=False):
     fold_cache: dict[FoldCacheKey, lgs.GraphFold] | None
     _after_stage_hook: Callable[[Path], None] | None
     readings_hook: ReadingsHook | None
+    replication_auth: ReplicationAuth | None
 
 
-_RUN_WORK_KWARGS = frozenset(
-    {"registry", "cfg", "n_test", "machine_class", "fold_cache", "_after_stage_hook", "readings_hook"}
-)
+_RUN_WORK_KWARGS = frozenset({
+    "registry",
+    "cfg",
+    "n_test",
+    "machine_class",
+    "fold_cache",
+    "_after_stage_hook",
+    "readings_hook",
+    "replication_auth",
+})
 
 
 def _run_work_pass(
@@ -3424,6 +3593,10 @@ def run_work_units(
     fold_cache = kwargs.get("fold_cache")
     after_stage_hook = kwargs.get("_after_stage_hook")
     readings_hook = kwargs.get("readings_hook", default_model_readings_hook)
+    replication_auth = kwargs.get("replication_auth")
+
+    pending: list[WorkUnit] = [_bind_unit(u, cfg_override, n_test_override) for u in units]
+    allowed_rep_keys = _authorize_work_batch(pending, replication_auth)
 
     app = build_applicability(registry)
     reg_sha = lgm.registry_sha256(registry)
@@ -3443,11 +3616,12 @@ def run_work_units(
         after_stage_hook=after_stage_hook,
         a4_reg_sha=a4_reg_sha,
         readings_hook=readings_hook,
+        replication_auth=replication_auth,
+        replication_allowed_keys=allowed_rep_keys,
     )
 
     executed = skipped_committed = skipped_held = 0
     corrupt: list[tuple[str, str]] = []
-    pending: list[WorkUnit] = [_bind_unit(u, cfg_override, n_test_override) for u in units]
     remaining_per_fold: dict[FoldCacheKey, int] = {}
     for u in pending:
         fk = _fold_cache_key(u)
@@ -3481,14 +3655,21 @@ type _WorkerPayload = tuple[
     syn.FitConfig | None,
     int | None,
     MachineClass,
+    ReplicationAuth | None,
 ]
 
 
 def _worker_proc(summary_path: Path, payload: _WorkerPayload) -> None:
-    units, work_root, registry, cfg, n_test, mc = payload
+    units, work_root, registry, cfg, n_test, mc, rep_auth = payload
     syn.configure_cpu()
     summary = run_work_units(
-        units, work_root, registry=registry, cfg=cfg, n_test=n_test, machine_class=mc
+        units,
+        work_root,
+        registry=registry,
+        cfg=cfg,
+        n_test=n_test,
+        machine_class=mc,
+        replication_auth=rep_auth,
     )
     tmp_path = summary_path.with_suffix(f".tmp-{os.getpid()}")
     tmp_path.write_text(
@@ -3548,9 +3729,12 @@ class RunWorkersKwargs(TypedDict, total=False):
     cfg: syn.FitConfig | None
     n_test: int | None
     machine_class: MachineClass | None
+    replication_auth: ReplicationAuth | None
 
 
-_RUN_WORKERS_KWARGS = frozenset({"workers", "registry", "cfg", "n_test", "machine_class"})
+_RUN_WORKERS_KWARGS = frozenset(
+    {"workers", "registry", "cfg", "n_test", "machine_class", "replication_auth"}
+)
 
 
 def _dedupe_corrupt(items: Sequence[tuple[str, str]]) -> tuple[tuple[str, str], ...]:
@@ -3577,17 +3761,27 @@ def run_workers(
     cfg = kwargs.get("cfg")
     n_test = kwargs.get("n_test")
     mc = kwargs.get("machine_class") or detect_machine_class()
+    rep_auth = kwargs.get("replication_auth")
     if type(workers) is not int or workers < 1:
         raise ValueError(f"workers must be a positive integer, got {workers!r}")
 
     wpath = Path(work_root)
     unit_tuple = tuple(units)
+    _authorize_work_batch(unit_tuple, rep_auth)
     if workers == 1:
         summaries = [
-            run_work_units(unit_tuple, wpath, registry=registry, cfg=cfg, n_test=n_test, machine_class=mc)
+            run_work_units(
+                unit_tuple,
+                wpath,
+                registry=registry,
+                cfg=cfg,
+                n_test=n_test,
+                machine_class=mc,
+                replication_auth=rep_auth,
+            )
         ]
     else:
-        summaries = _spawn_workers(workers, (unit_tuple, wpath, registry, cfg, n_test, mc))
+        summaries = _spawn_workers(workers, (unit_tuple, wpath, registry, cfg, n_test, mc, rep_auth))
 
     executed = sum(s.executed for s in summaries)
     skipped_committed = sum(s.skipped_committed for s in summaries)
@@ -3602,7 +3796,13 @@ def run_workers(
         missing_set = set(inspection.missing_keys)
         retry_units = [u for u in unit_tuple if key_digest(u, mc_id, cfg=cfg, n_test=n_test) in missing_set]
         retry_summary = run_work_units(
-            retry_units, wpath, registry=registry, cfg=cfg, n_test=n_test, machine_class=mc
+            retry_units,
+            wpath,
+            registry=registry,
+            cfg=cfg,
+            n_test=n_test,
+            machine_class=mc,
+            replication_auth=rep_auth,
         )
         executed += retry_summary.executed
         skipped_committed += retry_summary.skipped_committed
@@ -5452,8 +5652,8 @@ def work_unit_for_fit_key(
 
 def _tier_comparator_fit_keys(tier: str) -> list[tuple[lgr.FitKey, Mapping[str, str] | None]]:
     out: list[tuple[lgr.FitKey, Mapping[str, str] | None]] = []
-    if tier == "PkgH":
-        gens: tuple[str, ...] = ("nonlin",)
+    if tier in {"PkgH", "PkgJ"}:
+        gens = lgr.A3_GENERATORS
         bsizes: tuple[int, ...] = (syn.B,)
     elif tier == "PkgH-B":
         gens = lgr.A3_GENERATORS
@@ -6382,6 +6582,109 @@ def _resolve_pkg_seed_data(
     return _PkgCollectedData(rows, arrays, deps, fold_keys)
 
 
+def _resolve_one_b_size_dep(
+    work_path: Path,
+    b_cell: lgr.CellEntry,
+    pub_seeds: tuple[int, ...],
+    ctx: tuple[
+        MachineClass,
+        syn.FitConfig,
+        int,
+        dict[FoldCacheKey, lgs.GraphFold],
+        dict[tuple[FoldCacheKey, int, int], lgs.GraphFold],
+        Mapping[str, object],
+        tuple[str, str, Mapping[str, str]],
+    ],
+) -> tuple[dict[str, object], set[str]]:
+    mc, cfg, n_test, fold_cache, inner_cache, t1_a3, prov = ctx
+    mc_id = machine_class_id(mc)
+    requests = _requests_for_package_cell(b_cell)
+    seen: set[tuple[str, str, str, str, int, int, int, str]] = set()
+    resolved: set[str] = set()
+    missing: set[str] = set()
+    for seed in pub_seeds:
+        for req in requests:
+            rkey = (
+                req.role, req.cell_label, req.fit_key.generator, req.fit_key.regime,
+                seed, req.fit_key.sample_size, req.fit_key.draw, req.fit_key.edge_token,
+            )
+            if rkey in seen:
+                continue
+            seen.add(rkey)
+            eff_unit = _bind_unit(
+                work_unit_for_fit_key(req.fit_key, seed, levels=req.levels), cfg, n_test
+            )
+            digest = key_digest(eff_unit, mc_id)
+            try:
+                resolve_checkpoint_for_fit_key(
+                    work_path, req.fit_key, seed, mc,
+                    levels=req.levels, cfg=cfg, n_test=n_test,
+                    fold_cache=fold_cache, inner_cache=inner_cache, t1_a3_manifest=t1_a3,
+                    _provenance=prov,
+                )
+            except FileNotFoundError:
+                missing.add(digest)
+            except CorruptCheckpointError as exc:
+                raise PublishError(str(exc)) from exc
+            else:
+                resolved.add(digest)
+    entry: dict[str, object] = {
+        "b_cell": b_cell.canonical_str,
+        "status": "ok" if not missing else "pending",
+        "resolved_key_digests": sorted(resolved),
+        "missing_key_digests": sorted(missing),
+    }
+    return entry, resolved
+
+
+def _resolve_pkg_size_effect_deps(
+    work_path: Path,
+    cells: Sequence[lgr.CellEntry],
+    pub_seeds: tuple[int, ...],
+    ctx: tuple[
+        MachineClass,
+        syn.FitConfig,
+        int,
+        dict[FoldCacheKey, lgs.GraphFold],
+        Mapping[str, object],
+    ],
+) -> tuple[dict[str, dict[str, object]], set[str]]:
+    mc, cfg, n_test, fold_cache, t1_a3 = ctx
+    reg_sha = lgm.registry_sha256(lgm.REGISTRY)
+    app_sha = applicability_sha256(build_applicability(lgm.REGISTRY))
+    prov = (
+        reg_sha,
+        lgr.registry_sha256(t1_registry_sha=reg_sha, t1_applicability_sha=app_sha),
+        script_source_hashes(),
+    )
+    by_levels = {tuple(sorted(c.levels.items())): c.canonical_str for c in cells if c.levels["G"] != "zero"}
+    b_matches: dict[str, list[lgr.CellEntry]] = {}
+    for _, b_cell in lgr.iter_tier("PkgH-B"):
+        if b_cell.levels["G"] == "zero":
+            continue
+        base_cstr = by_levels.get(tuple(sorted(b_cell.levels.items())))
+        if base_cstr is not None:
+            b_matches.setdefault(base_cstr, []).append(b_cell)
+
+    size_effects: dict[str, dict[str, object]] = {}
+    all_b_digests: set[str] = set()
+    inner_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold] = {}
+    full_ctx = (mc, cfg, n_test, fold_cache, inner_cache, t1_a3, prov)
+    for base_cstr, b_cells in sorted(b_matches.items()):
+        by_size: dict[str, dict[str, object]] = {}
+        for b_cell in sorted(b_cells, key=lambda c: c.sample_size):
+            rec, resolved = _resolve_one_b_size_dep(work_path, b_cell, pub_seeds, full_ctx)
+            by_size[str(b_cell.sample_size)] = rec
+            all_b_digests.update(resolved)
+        all_ok = all(rec["status"] == "ok" for rec in by_size.values())
+        size_effects[base_cstr] = {
+            "base_cell": base_cstr,
+            "status": "ok" if all_ok else "pending",
+            "by_sample_size": by_size,
+        }
+    return size_effects, all_b_digests
+
+
 def _resolve_pkg_pub_status(
     expected_seeds: tuple[int, ...], *, is_full_pkg: bool, allow_incomplete: bool
 ) -> tuple[str, str]:
@@ -6452,6 +6755,32 @@ def _stage_and_commit_pkg_bundle(
     return manifest
 
 
+def _attach_pkg_size_effects(
+    tier: str,
+    collected: _PkgCollectedData,
+    work_path: Path,
+    cells: Sequence[lgr.CellEntry],
+    ctx: tuple[
+        tuple[int, ...],
+        MachineClass,
+        syn.FitConfig,
+        int,
+        dict[FoldCacheKey, lgs.GraphFold],
+        Mapping[str, object],
+    ],
+) -> dict[str, object]:
+    if tier != "PkgJ":
+        return {}
+    expected_seeds, mc, cfg, n_test, fold_cache, t1_a3 = ctx
+    size_effects, b_digests = _resolve_pkg_size_effect_deps(
+        work_path, cells, expected_seeds, (mc, cfg, n_test, fold_cache, t1_a3)
+    )
+    if b_digests:
+        prior_map = cast(dict[str, list[str]], collected.deps["prior_tier_keys_read"])
+        prior_map["PkgH-B"] = sorted(set(prior_map.get("PkgH-B", ())) | b_digests)
+    return {"size_effects": size_effects}
+
+
 def publish_package(
     tier: str,
     work_root: Path,
@@ -6506,6 +6835,10 @@ def publish_package(
     except (FileNotFoundError, CorruptCheckpointError) as exc:
         raise PublishError(str(exc)) from exc
 
+    size_effect_fields = _attach_pkg_size_effects(
+        tier, collected, work_path, cells, (expected_seeds, mc, cfg, n_test, fold_cache, t1_a3)
+    )
+
     cells_meta = [_pkg_cell_spec_dict(c) for c in cells]
     verdicts = _evaluate_package_verdicts(cells_meta, collected.rows, expected_seeds, pub_status)
     fold_rows = _collect_pkg_fold_rows(collected.fold_keys, fold_cache, n_test)
@@ -6527,6 +6860,7 @@ def publish_package(
         "prior_bundle_manifests": prior_verified,
         "cells": cells_meta,
         "dependencies": collected.deps,
+        **size_effect_fields,
         "thresholds": {
             "NOISE_MAX": NOISE_MAX,
             "X_NOISE_MAX": X_NOISE_MAX,
