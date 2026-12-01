@@ -215,6 +215,18 @@ def oracle_mse(fold: GraphFold) -> float:
     return syn._mse(oracle_predict(fold), fold.y_test)
 
 
+def ols_start_predict(fold: GraphFold) -> np.ndarray:
+    """Train-only OLS on ``[1, f_train]`` evaluated on the test rows."""
+    a = np.column_stack([np.ones(len(fold.y_train)), fold.f_train])
+    coef = np.linalg.lstsq(a, fold.y_train, rcond=None)[0]
+    b = np.column_stack([np.ones(len(fold.y_test)), fold.f_test])
+    return b @ coef
+
+
+def ols_start_mse(fold: GraphFold) -> float:
+    return syn._mse(ols_start_predict(fold), fold.y_test)
+
+
 def from_d066(fold: syn.Fold) -> GraphFold:
     """Wrap an unchanged ``d066_synthetic.Fold`` as a ``known1hop`` ``GraphFold``."""
     if fold.kind not in _D066_KIND_TO_REGIME:
@@ -1126,4 +1138,227 @@ def build_inner_split_fold(
         generator=fold.generator,
         screen_stats=stats,
     ))
+
+
+NONLIN_AMP_GRID: tuple[float, ...] = tuple(round(0.05 * i, 2) for i in range(1, 31))
+
+
+@dataclass(frozen=True)
+class NonlinCalibration:
+    """Deterministic zero-fit OLS amplitude calibration result for ``nonlin`` (Section 3)."""
+
+    a: float | None
+    a_s: float | None
+    qualified: bool
+    screened_moderate_gain: float
+    screened_strong_gain: float
+    nonlin_moderate_gain: float | None
+    nonlin_strong_gain: float | None
+    seeds: tuple[int, ...]
+
+
+def nonlin_planted_and_oracle(
+    cand_t: np.ndarray,
+    kind: str,
+    *,
+    a: float,
+    a_s: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute planted non-linear signal and exact oracle columns on candidate origin values ``c_1..c_29``."""
+    arr = np.asarray(cand_t, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] < 6:
+        raise ValueError(f"expected 2-D candidate matrix with >= 6 columns, got shape {arr.shape}")
+    n = arr.shape[0]
+    if kind == "noise":
+        return np.zeros(n, dtype=np.float64), np.empty((n, 0), dtype=np.float64)
+    if kind not in ("moderate", "strong"):
+        raise ValueError(f"unknown nonlin kind {kind!r}")
+    if a <= 0.0:
+        raise ValueError(f"nonlin amplitude a must be positive for kind={kind!r}, got {a}")
+    h1 = np.maximum(arr[:, 0], 0.0)
+    h2 = np.maximum(arr[:, 1], 0.0)
+    h3 = np.maximum(arr[:, 2], 0.0)
+    prod = arr[:, 3] * arr[:, 4]
+    planted = a * (h1 + h2 + h3 + prod)
+    if kind == "moderate":
+        return planted, np.column_stack([h1, h2, h3, prod])
+    if a_s <= 0.0:
+        raise ValueError(f"nonlin amplitude a_s must be positive for kind='strong', got {a_s}")
+    h6 = np.maximum(arr[:, 5], 0.0)
+    return planted + a_s * h6, np.column_stack([h1, h2, h3, prod, h6])
+
+
+def _draw_nonlin_split(
+    rng: np.random.Generator, n: int, kind: str, amplitudes: tuple[float, float]
+) -> tuple[Tensor, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    x = rng.standard_normal((n, syn.T, syn.N, syn.FEATURES))
+    s = syn._ar1(rng, n, syn.T, 0.8)
+    x[:, :, syn.CPI, 0] = s
+    for j in range(1, syn.N):
+        x[:, :, j, 0] = syn._ar1(rng, n, syn.T, 0.9)
+    sin1, cos1, sin2, cos2 = _calendar(rng, n)
+    for ch, v in zip(range(2, 6), (sin1, cos1, sin2, cos2), strict=True):
+        x[:, :, syn.CPI, ch] = v[:, None]
+    x[:, :, :, 1] = 1.0
+
+    cand_t = x[:, -1, 1:, 0].copy()
+    a, a_s = amplitudes
+    planted, oracle = nonlin_planted_and_oracle(cand_t, kind, a=a, a_s=a_s)
+    y = 0.7 * s[:, -1] + 0.5 * sin1 + 0.3 * cos1 + planted + np.sqrt(syn.NOISE_VAR) * rng.standard_normal(n)
+    feats = _head_columns(s, sin1, cos1, sin2, cos2)
+    return torch.tensor(x, dtype=torch.float32), feats, y, oracle, planted, cand_t
+
+
+def make_nonlin_fold(
+    seed: int,
+    kind: str,
+    *,
+    amplitudes: tuple[float, float] = (0.0, 0.0),
+    n_train: int = syn.B,
+    n_test: int = syn.N_TEST,
+) -> GraphFold:
+    """Non-linear screened-like fold with three hinge terms and one pairwise product (Section 3)."""
+    if kind not in ("noise", "moderate", "strong"):
+        raise ValueError(f"unknown nonlin kind {kind!r}")
+    rng_train = np.random.default_rng(stream_seed("nonlin:train", seed))
+    rng_test = np.random.default_rng(stream_seed("nonlin:test", seed))
+    x_tr, f_tr, y_tr, o_tr, _, cand_tr = _draw_nonlin_split(rng_train, n_train, kind, amplitudes)
+    x_te, f_te, y_te, o_te, planted_te, _ = _draw_nonlin_split(rng_test, n_test, kind, amplitudes)
+
+    stats = compute_screen_stats(f_tr, y_tr, cand_tr)
+    screen = _tiers_from_stats(stats)
+    true_sources = {src for src, _ in true_edge_pairs("nonlin", kind)}
+    true_mask = np.array([1.0 if (i + 1) in true_sources else 0.0 for i in range(syn.N - 1)], dtype=np.float64)
+    edge_index, edge_tier, edge_is_true, edge_is_fallback, edge_q, edge_sign = build_screened_edges(
+        screen, true_mask
+    )
+    return _build_fold(_FoldInputs(
+        x_train=x_tr,
+        x_test=x_te,
+        f_train=f_tr,
+        f_test=f_te,
+        y_train=y_tr,
+        y_test=y_te,
+        oracle_train=o_tr,
+        oracle_test=o_te,
+        planted_test=planted_te,
+        edge_index=edge_index,
+        edge_tier=edge_tier,
+        edge_is_true=edge_is_true,
+        edge_is_fallback=edge_is_fallback,
+        edge_q=edge_q,
+        edge_sign=edge_sign,
+        kind=kind,
+        generator="nonlin",
+        screen_stats=stats,
+    ))
+
+
+def _median_ols_oracle_gain(folds: Sequence[GraphFold]) -> float:
+    return float(np.median([ols_start_mse(f) - oracle_mse(f) for f in folds]))
+
+
+def calibrate_nonlin_amplitudes(
+    seeds: Sequence[int] = DEV_SEEDS,
+    *,
+    grid: Sequence[float] = NONLIN_AMP_GRID,
+    n_train: int = syn.B,
+    n_test: int = syn.N_TEST,
+) -> NonlinCalibration:
+    """Select smallest grid ``(a, a_s)`` matching ``screened`` OLS-vs-oracle gains (zero fits)."""
+    seed_tuple = tuple(int(s) for s in seeds)
+    grid_tuple = tuple(float(v) for v in grid)
+    if not seed_tuple or not grid_tuple:
+        raise ValueError("seeds and grid must be non-empty")
+    scr_mod_gain = _median_ols_oracle_gain(
+        [make_screened_fold(s, "moderate", n_train=n_train, n_test=n_test) for s in seed_tuple]
+    )
+    scr_str_gain = _median_ols_oracle_gain(
+        [make_screened_fold(s, "strong", n_train=n_train, n_test=n_test) for s in seed_tuple]
+    )
+    target_diff = scr_str_gain - scr_mod_gain
+
+    chosen_a: float | None = None
+    nl_mod_gain: float | None = None
+    for cand_a in grid_tuple:
+        gain = _median_ols_oracle_gain(
+            [make_nonlin_fold(s, "moderate", amplitudes=(cand_a, 0.0), n_train=n_train, n_test=n_test) for s in seed_tuple]
+        )
+        if gain >= scr_mod_gain:
+            chosen_a = cand_a
+            nl_mod_gain = gain
+            break
+
+    chosen_as: float | None = None
+    nl_str_gain: float | None = None
+    if chosen_a is not None and nl_mod_gain is not None:
+        for cand_as in grid_tuple:
+            gain = _median_ols_oracle_gain(
+                [
+                    make_nonlin_fold(s, "strong", amplitudes=(chosen_a, cand_as), n_train=n_train, n_test=n_test)
+                    for s in seed_tuple
+                ]
+            )
+            if gain - nl_mod_gain >= target_diff:
+                chosen_as = cand_as
+                nl_str_gain = gain
+                break
+
+    return NonlinCalibration(
+        a=chosen_a,
+        a_s=chosen_as,
+        qualified=(chosen_a is not None and chosen_as is not None),
+        screened_moderate_gain=scr_mod_gain,
+        screened_strong_gain=scr_str_gain,
+        nonlin_moderate_gain=nl_mod_gain,
+        nonlin_strong_gain=nl_str_gain,
+        seeds=seed_tuple,
+    )
+
+
+def run_nonlin_screen_record(
+    seeds: Sequence[int] = SCREEN_CHECK_SEEDS,
+    *,
+    a: float,
+    a_s: float,
+) -> dict[str, Any]:
+    """Pre-fit per-parent discovery rates (core and any tier <= .20) for ``nonlin`` (no band gate)."""
+    seed_tuple = tuple(int(s) for s in seeds)
+    n_seeds = len(seed_tuple)
+    if n_seeds == 0:
+        raise ValueError("seeds must be non-empty")
+    regimes: dict[str, Any] = {}
+    for regime in ("noise", "moderate", "strong"):
+        parents = tuple(src for src, _ in true_edge_pairs("nonlin", regime))
+        core_hits = dict.fromkeys(parents, 0)
+        any_hits = dict.fromkeys(parents, 0)
+        any_q05 = 0
+        any_q20 = 0
+        n_fallback = 0
+        for s in seed_tuple:
+            fold = make_nonlin_fold(s, regime, amplitudes=(a, a_s), n_test=1)
+            if fold.edge_q is None:
+                raise ValueError(f"nonlin fold for seed {s} ({regime}) is missing edge_q")
+            q_np = fold.edge_q.numpy()
+            src_np = fold.edge_index[0].numpy()
+            m05 = q_np <= 0.05
+            m20 = q_np <= 0.20
+            any_q05 += int(bool(m05.any()))
+            any_q20 += int(bool(m20.any()))
+            n_fallback += int(bool(fold.edge_is_fallback.any()))
+            core_set = {int(src) for src in src_np[m05]}
+            any_set = {int(src) for src in src_np[m20]}
+            for p in parents:
+                core_hits[p] += int(p in core_set)
+                any_hits[p] += int(p in any_set)
+        regimes[regime] = {
+            "p_any_q05": any_q05 / n_seeds,
+            "p_any_q20": any_q20 / n_seeds,
+            "fallback_share": n_fallback / n_seeds,
+            "parents": {
+                p: {"core_rate": core_hits[p] / n_seeds, "any_tier_rate": any_hits[p] / n_seeds}
+                for p in parents
+            },
+        }
+    return {"seeds": seed_tuple, "n_seeds": n_seeds, "a": a, "a_s": a_s, "regimes": regimes}
 

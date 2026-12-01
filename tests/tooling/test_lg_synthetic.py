@@ -1184,6 +1184,128 @@ class A3FoldSideTests(unittest.TestCase):
         self.assertTrue(torch.equal(p_a, p_b))
 
 
+class NonlinGeneratorTests(unittest.TestCase):
+    def test_nonlin_generator(self) -> None:
+        # 1. Exact planted formula on a fixed candidate array (catches dropping c4*c5 from y).
+        cand = np.zeros((4, syn.N - 1), dtype=np.float64)
+        cand[:, 0] = np.array([-2.0, 0.5, 1.5, -0.1])
+        cand[:, 1] = np.array([1.0, -3.0, 2.0, 0.0])
+        cand[:, 2] = np.array([0.0, 0.25, -1.0, 3.0])
+        cand[:, 3] = np.array([2.0, -1.5, 0.5, -2.0])
+        cand[:, 4] = np.array([3.0, 2.0, -4.0, -1.5])
+        cand[:, 5] = np.array([-0.5, 4.0, 0.0, 1.25])
+        a, a_s = 0.35, 0.80
+
+        p_noise, o_noise = lg.nonlin_planted_and_oracle(cand, "noise", a=0.0, a_s=0.0)
+        np.testing.assert_array_equal(p_noise, np.zeros(4))
+        self.assertEqual(o_noise.shape, (4, 0))
+
+        expected_h = np.column_stack([
+            np.maximum(cand[:, 0], 0.0),
+            np.maximum(cand[:, 1], 0.0),
+            np.maximum(cand[:, 2], 0.0),
+            cand[:, 3] * cand[:, 4],
+        ])
+        expected_mod = a * expected_h.sum(axis=1)
+        p_mod, o_mod = lg.nonlin_planted_and_oracle(cand, "moderate", a=a, a_s=0.0)
+        np.testing.assert_allclose(p_mod, expected_mod, atol=1e-15, rtol=0.0)
+        np.testing.assert_array_equal(o_mod, expected_h)
+        # Verify the product term actually contributes to p_mod (not silently dropped).
+        self.assertFalse(np.allclose(p_mod, a * expected_h[:, :3].sum(axis=1)))
+
+        expected_h6 = np.maximum(cand[:, 5], 0.0)
+        p_str, o_str = lg.nonlin_planted_and_oracle(cand, "strong", a=a, a_s=a_s)
+        np.testing.assert_allclose(p_str, expected_mod + a_s * expected_h6, atol=1e-15, rtol=0.0)
+        np.testing.assert_array_equal(o_str, np.column_stack([expected_h, expected_h6]))
+
+        # 2. Fixed seed reproduces fold bytes; noise has zero planted term; oracle matches planted terms.
+        f1 = lg.make_nonlin_fold(5, "strong", amplitudes=(a, a_s), n_train=24, n_test=16)
+        f2 = lg.make_nonlin_fold(5, "strong", amplitudes=(a, a_s), n_train=24, n_test=16)
+        self.assertEqual(f1.generator, "nonlin")
+        self.assertEqual(f1.fold_sha256, f2.fold_sha256)
+        assert f1.screen_stats is not None and f2.screen_stats is not None
+        self.assertEqual(f1.screen_stats.sha256, f2.screen_stats.sha256)
+
+        f_noise = lg.make_nonlin_fold(5, "noise", n_train=24, n_test=16)
+        np.testing.assert_array_equal(f_noise.planted_test, np.zeros(16))
+        self.assertEqual(f_noise.oracle_train.shape, (24, 0))
+        self.assertEqual(f_noise.oracle_test.shape, (16, 0))
+
+        # Recompute oracle columns and planted_test directly from x_test channel 0 at the last lag.
+        cand_te = f1.x_test[:, -1, 1:, 0].numpy().astype(np.float64)
+        ref_planted, ref_oracle = lg.nonlin_planted_and_oracle(cand_te, "strong", a=a, a_s=a_s)
+        np.testing.assert_allclose(f1.oracle_test, ref_oracle, atol=1e-6, rtol=1e-6)
+        np.testing.assert_allclose(f1.planted_test, ref_planted, atol=1e-6, rtol=1e-6)
+
+        # 3. Held-out digest identical across B = 109, 218, 436.
+        ho_109 = lg.heldout_sha256(lg.make_nonlin_fold(5, "moderate", amplitudes=(a, 0.0), n_train=109, n_test=16))
+        ho_218 = lg.heldout_sha256(lg.make_nonlin_fold(5, "moderate", amplitudes=(a, 0.0), n_train=218, n_test=16))
+        ho_436 = lg.heldout_sha256(lg.make_nonlin_fold(5, "moderate", amplitudes=(a, 0.0), n_train=436, n_test=16))
+        self.assertEqual(ho_109, ho_218)
+        self.assertEqual(ho_109, ho_436)
+
+        # 4. Shares no RNG stream with screened at the same seed.
+        scr = lg.make_screened_fold(5, "strong", n_train=24, n_test=16)
+        self.assertFalse(torch.equal(f1.x_train, scr.x_train))
+        self.assertFalse(torch.equal(f1.x_test, scr.x_test))
+        self.assertNotEqual(lg.heldout_sha256(f1), lg.heldout_sha256(scr))
+
+        # 5. G=true gives planted parents (1..5 moderate, 1..6 strong, empty noise) and A3 graph controls work.
+        f_mod = lg.make_nonlin_fold(5, "moderate", amplitudes=(a, 0.0), n_train=24, n_test=16)
+        self.assertEqual(_edge_pairs(lg.edges_for_a3(f_mod, "true")), [(i, 0) for i in range(1, 6)])
+        self.assertEqual(_edge_pairs(lg.edges_for_a3(f1, "true")), [(i, 0) for i in range(1, 7)])
+        self.assertEqual(_edge_pairs(lg.edges_for_a3(f_noise, "true")), [])
+        self.assertEqual(int(lg.edges_for_a3(f1, "k2").edge_index.shape[1]), 2)
+        self.assertEqual(int(lg.edges_for_a3(f1, "rk3", seed=5, draw=0).edge_index.shape[1]), 3)
+
+    def test_nonlin_calibration_and_screen_record(self) -> None:
+        # On the spec's 0.05..1.50 grid at DEV_SEEDS, a=0.45 qualifies while a_s does not (half-normal variance ~0.34).
+        cal_default = lg.calibrate_nonlin_amplitudes(lg.DEV_SEEDS)
+        self.assertEqual(cal_default.a, 0.45)
+        self.assertIsNone(cal_default.a_s)
+        self.assertFalse(cal_default.qualified)
+
+        # On an extended grid up to 2.00, both a and a_s qualify and satisfy exact minimality.
+        ext_grid = tuple(round(0.05 * i, 2) for i in range(1, 41))
+        cal = lg.calibrate_nonlin_amplitudes(lg.DEV_SEEDS, grid=ext_grid)
+        self.assertTrue(cal.qualified)
+        assert cal.a is not None and cal.a_s is not None
+        self.assertIn(cal.a, ext_grid)
+        self.assertIn(cal.a_s, ext_grid)
+        assert cal.nonlin_moderate_gain is not None and cal.nonlin_strong_gain is not None
+        self.assertGreaterEqual(cal.nonlin_moderate_gain, cal.screened_moderate_gain)
+        self.assertGreaterEqual(
+            cal.nonlin_strong_gain - cal.nonlin_moderate_gain,
+            cal.screened_strong_gain - cal.screened_moderate_gain,
+        )
+        # Minimality: stepping one grid point lower fails the threshold.
+        idx_a = ext_grid.index(cal.a)
+        if idx_a > 0:
+            prev_a = ext_grid[idx_a - 1]
+            prev_gain = float(np.median([
+                lg.ols_start_mse(f) - lg.oracle_mse(f)
+                for f in (lg.make_nonlin_fold(s, "moderate", amplitudes=(prev_a, 0.0)) for s in lg.DEV_SEEDS)
+            ]))
+            self.assertLess(prev_gain, cal.screened_moderate_gain)
+        idx_as = ext_grid.index(cal.a_s)
+        if idx_as > 0:
+            prev_as = ext_grid[idx_as - 1]
+            prev_str_gain = float(np.median([
+                lg.ols_start_mse(f) - lg.oracle_mse(f)
+                for f in (lg.make_nonlin_fold(s, "strong", amplitudes=(cal.a, prev_as)) for s in lg.DEV_SEEDS)
+            ]))
+            self.assertLess(
+                prev_str_gain - cal.nonlin_moderate_gain,
+                cal.screened_strong_gain - cal.screened_moderate_gain,
+            )
+
+        rec = lg.run_nonlin_screen_record(seeds=lg.DEV_SEEDS, a=cal.a, a_s=cal.a_s)
+        self.assertEqual(rec["n_seeds"], 2)
+        self.assertEqual(set(rec["regimes"]), {"noise", "moderate", "strong"})
+        self.assertEqual(set(rec["regimes"]["moderate"]["parents"]), set(range(1, 6)))
+        self.assertEqual(set(rec["regimes"]["strong"]["parents"]), set(range(1, 7)))
+
+
 if __name__ == "__main__":
     unittest.main()
 
