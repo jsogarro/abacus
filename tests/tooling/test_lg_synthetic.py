@@ -948,6 +948,242 @@ class ScreenCheckTests(unittest.TestCase):
         self.assertEqual(acc.per_seed[2]["slices"]["q20"], {"discoveries": 0, "true_discoveries": 0})
 
 
+class A3FoldSideTests(unittest.TestCase):
+    def test_screen_stats_matches_screen_and_excluded_from_fold_sha256(self) -> None:
+        fold = lg.make_screened_fold(5, "strong", n_train=40, n_test=12)
+        self.assertIsNotNone(fold.screen_stats)
+        assert fold.screen_stats is not None
+        self.assertEqual(fold.screen_stats.candidates, tuple(range(1, syn.N)))
+        self.assertEqual(fold.screen_stats.t_stat.shape, (syn.N - 1,))
+        self.assertEqual(fold.screen_stats.p_val.shape, (syn.N - 1,))
+        self.assertEqual(fold.screen_stats.q_val.shape, (syn.N - 1,))
+        self.assertEqual(fold.screen_stats.sign.shape, (syn.N - 1,))
+        self.assertEqual(len(fold.screen_stats.sha256), 64)
+
+        # Selected fold edges must agree bit-for-bit with screen_stats on the same candidates.
+        assert fold.edge_q is not None and fold.edge_sign is not None
+        for i in range(fold.edge_index.shape[1]):
+            src = int(fold.edge_index[0, i])
+            self.assertEqual(float(fold.edge_q[i]), float(fold.screen_stats.q_val[src - 1]))
+            self.assertEqual(float(fold.edge_sign[i]), float(fold.screen_stats.sign[src - 1]))
+
+        # screen_stats is NOT part of fold_sha256, preserving T1 fold digests unchanged.
+        without_stats = lg._build_fold(lg._FoldInputs(
+            x_train=fold.x_train, x_test=fold.x_test, f_train=fold.f_train, f_test=fold.f_test,
+            y_train=fold.y_train, y_test=fold.y_test, oracle_train=fold.oracle_train,
+            oracle_test=fold.oracle_test, planted_test=fold.planted_test,
+            edge_index=fold.edge_index, edge_tier=fold.edge_tier, edge_is_true=fold.edge_is_true,
+            edge_is_fallback=fold.edge_is_fallback, edge_q=fold.edge_q, edge_sign=fold.edge_sign,
+            kind=fold.kind, generator=fold.generator,
+        ))
+        self.assertEqual(fold.fold_sha256, without_stats.fold_sha256)
+
+    def test_heldout_sha256_invariant_to_n_train_and_sensitive_to_permutation(self) -> None:
+        for make_fn in (lg.make_screened_fold, lg.make_two_hop_fold, lg.make_false_edge_fold):
+            f_small = make_fn(5, "moderate", n_train=24, n_test=16)
+            f_large = make_fn(5, "moderate", n_train=48, n_test=16)
+            self.assertEqual(lg.heldout_sha256(f_small), lg.heldout_sha256(f_large))
+            perm = np.arange(16)[::-1].copy()
+            permuted = dataclasses.replace(
+                f_small,
+                x_test=f_small.x_test[torch.tensor(perm, dtype=torch.int64)],
+                f_test=f_small.f_test[perm],
+                y_test=f_small.y_test[perm],
+            )
+            self.assertNotEqual(lg.heldout_sha256(f_small), lg.heldout_sha256(permuted))
+
+    def test_frozen_universes_and_label_free_random_permutations(self) -> None:
+        for gen in ("screened", "nonlin", "known1hop", "falseedge"):
+            uni = lg.frozen_edge_universe(gen)
+            self.assertEqual(tuple(uni.keys()), (0,))
+            self.assertEqual(uni[0], tuple(range(1, syn.N)))
+        uni_two = lg.frozen_edge_universe("twohop")
+        self.assertEqual(tuple(uni_two.keys()), (0, 1, 2, 3))
+        for tgt, srcs in uni_two.items():
+            self.assertEqual(len(srcs), syn.N - 1)
+            self.assertNotIn(tgt, srcs)
+
+        # Permutations depend only on (generator, regime, seed, draw) via stream_seed("draw:...").
+        p0 = lg.random_edge_permutations("screened", "moderate", 5, 0)
+        p0_again = lg.random_edge_permutations("screened", "moderate", 5, 0)
+        p1 = lg.random_edge_permutations("screened", "moderate", 5, 1)
+        self.assertEqual(p0, p0_again)
+        self.assertNotEqual(p0, p1)
+        self.assertEqual(sorted(p0[0]), list(range(1, syn.N)))
+
+        # Per-fit prefixes: rand matches m in-degree per target; rk2/rk3 take fixed prefix 2/3 into CPI.
+        fold_scr = lg.make_screened_fold(5, "strong", n_train=40, n_test=12)
+        m_deg = int(lg.edges_for(fold_scr, "merged20").edge_index.shape[1])
+        e_rand = lg.edges_for_a3(fold_scr, "rand", seed=5, draw=0)
+        self.assertEqual(int(e_rand.edge_index.shape[1]), m_deg)
+        perm_scr = lg.random_edge_permutations("screened", "strong", 5, 0)[0]
+        self.assertEqual(sorted(e_rand.edge_index[0].tolist()), sorted(perm_scr[:m_deg]))
+        e_rk2 = lg.edges_for_a3(fold_scr, "rk2", seed=5, draw=0)
+        e_rk3 = lg.edges_for_a3(fold_scr, "rk3", seed=5, draw=0)
+        self.assertEqual(sorted(e_rk2.edge_index[0].tolist()), sorted(perm_scr[:2]))
+        self.assertEqual(sorted(e_rk3.edge_index[0].tolist()), sorted(perm_scr[:3]))
+        assert e_rk2.edge_q is not None and fold_scr.screen_stats is not None
+        for i in range(2):
+            src = int(e_rk2.edge_index[0, i])
+            self.assertEqual(float(e_rk2.edge_q[i]), float(fold_scr.screen_stats.q_val[src - 1]))
+
+        # twohop rand preserves per-target in-degree of m graph across targets 0, 1, 2, 3.
+        fold_two = lg.make_two_hop_fold(5, "strong", n_train=24, n_test=12)
+        e_two_rand = lg.edges_for_a3(fold_two, "rand", seed=5, draw=0)
+        tgts = e_two_rand.edge_index[1].tolist()
+        self.assertEqual((tgts.count(0), tgts.count(1), tgts.count(2), tgts.count(3)), (3, 1, 1, 1))
+        self.assertIsNone(e_two_rand.edge_q)
+
+    def test_top_k_tie_breaking_including_multiple_infinities(self) -> None:
+        t = np.zeros(syn.N - 1, dtype=np.float64)
+        # Multiple +/-inf ties at candidate indices 4, 1, 7 (nodes 5, 2, 8) -> lower index wins: nodes 2, 5, 8.
+        t[4] = np.inf
+        t[1] = -np.inf
+        t[7] = np.inf
+        t[0] = 5.0
+        stats = lg.ScreenStats(
+            candidates=tuple(range(1, syn.N)),
+            t_stat=t,
+            p_val=np.zeros(syn.N - 1, dtype=np.float64),
+            q_val=np.zeros(syn.N - 1, dtype=np.float64),
+            sign=np.sign(t),
+            sha256="0" * 64,
+        )
+        self.assertEqual(lg.top_k_sources(stats, 2), (2, 5))
+        self.assertEqual(lg.top_k_sources(stats, 3), (2, 5, 8))
+
+        # Finite ties: equal |t| = 3.0 at indices 9, 2, 5 -> nodes 3, 6, 10.
+        t_fin = np.zeros(syn.N - 1, dtype=np.float64)
+        t_fin[9] = -3.0
+        t_fin[2] = 3.0
+        t_fin[5] = -3.0
+        stats_fin = dataclasses.replace(stats, t_stat=t_fin, sign=np.sign(t_fin))
+        self.assertEqual(lg.top_k_sources(stats_fin, 2), (3, 6))
+        self.assertEqual(lg.top_k_sources(stats_fin, 3), (3, 6, 10))
+
+    def test_g_true_reads_generator_beta_not_edge_is_true(self) -> None:
+        # On a tiny screened moderate fold, BH screen misses some of nodes 1..6, yet G=true returns all 1..6.
+        fold_mod = lg.make_screened_fold(5, "moderate", n_train=24, n_test=12)
+        self.assertLess(int(fold_mod.edge_is_true.sum()), 6)
+        e_true_mod = lg.edges_for_a3(fold_mod, "true")
+        self.assertEqual(_edge_pairs(e_true_mod), [(i, 0) for i in range(1, 7)])
+
+        fold_str = lg.make_screened_fold(5, "strong", n_train=24, n_test=12)
+        self.assertEqual(_edge_pairs(lg.edges_for_a3(fold_str, "true")), [(i, 0) for i in range(1, 8)])
+
+        fold_noise = lg.make_screened_fold(5, "noise", n_train=24, n_test=12)
+        self.assertEqual(_edge_pairs(lg.edges_for_a3(fold_noise, "true")), [])
+
+        fold_two = lg.make_two_hop_fold(5, "strong", n_train=24, n_test=12)
+        self.assertEqual(_edge_pairs(lg.edges_for_a3(fold_two, "true")), [(1, 0), (2, 0), (4, 1), (5, 2)])
+        self.assertEqual(_edge_pairs(lg.edges_for_a3(lg.make_two_hop_fold(5, "noise", n_train=24, n_test=12), "true")), [])
+
+        fold_fe = lg.make_false_edge_fold(5, "strong", n_train=24, n_test=12)
+        self.assertEqual(_edge_pairs(lg.edges_for_a3(fold_fe, "true")), [(1, 0)])
+        self.assertEqual(_edge_pairs(lg.edges_for_a3(lg.make_false_edge_fold(5, "noise", n_train=24, n_test=12), "true")), [])
+
+        fold_k1 = lg.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        self.assertEqual(_edge_pairs(lg.edges_for_a3(fold_k1, "true")), [(1, 0)])
+        self.assertEqual(_edge_pairs(lg.edges_for_a3(lg.from_d066(syn.make_fold(5, "noise", n_train=24, n_test=12)), "true")), [])
+
+    def test_section73_inner_split_omitted_label_and_outer_degree_invariance(self) -> None:
+        n_train = 40
+        train_idx = list(range(8, n_train))
+        val_idx = list(range(8))
+        cfg = syn.FitConfig(epochs=2)
+
+        folds = (
+            lg.from_d066(syn.make_fold(5, "strong", n_train=n_train, n_test=12)),
+            lg.make_two_hop_fold(5, "strong", n_train=n_train, n_test=12),
+            lg.make_false_edge_fold(5, "strong", n_train=n_train, n_test=12),
+            lg.make_screened_fold(5, "moderate", n_train=n_train, n_test=12),
+        )
+        for fold in folds:
+            y_pert = fold.y_train.copy()
+            # Perturb ONLY the omitted fifth's labels strongly (including flipping outer screen on screened).
+            y_pert[val_idx] = y_pert[val_idx] + 50.0 * fold.x_train[val_idx, -1, 15, 0].numpy() + 100.0
+            fold_pert = dataclasses.replace(fold, y_train=y_pert)
+
+            inner_a = lg.build_inner_split_fold(fold, train_idx, val_idx)
+            inner_b = lg.build_inner_split_fold(fold_pert, train_idx, val_idx)
+            self.assertTrue(_edges_equal(lg.edges_for(inner_a, "two"), lg.edges_for(inner_b, "two")))
+            if inner_a.screen_stats is not None:
+                assert inner_b.screen_stats is not None
+                self.assertEqual(inner_a.screen_stats.sha256, inner_b.screen_stats.sha256)
+            # Random edges prefix uses inner split's own m in-degree, never outer degree.
+            e_rand_a = lg.edges_for_a3(inner_a, "rand", seed=5, draw=0)
+            e_rand_b = lg.edges_for_a3(inner_b, "rand", seed=5, draw=0)
+            self.assertTrue(_edges_equal(e_rand_a, e_rand_b))
+
+            for an_tok in ("jnt", "frz", "rfz", "rjt"):
+                spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "AN": an_tok})
+                m_a, h_a, s_a = lgm.build_cell(spec, inner_a, 5, cfg)
+                m_b, h_b, s_b = lgm.build_cell(spec, inner_b, 5, cfg)
+                self.assertTrue(torch.equal(s_a.mean, s_b.mean))
+                self.assertTrue(torch.equal(s_a.scale, s_b.scale))
+                for k in h_a.state_dict():
+                    self.assertTrue(torch.equal(h_a.state_dict()[k], h_b.state_dict()[k]), f"{fold.generator}/{an_tok}")
+                self.assertTrue(torch.equal(m_a.target_mean, m_b.target_mean))
+
+        # Explicit outer-degree-change fixture: perturbing omitted labels changes outer m degree, not inner rand.
+        scr = lg.make_screened_fold(6, "moderate", n_train=syn.B, n_test=12)
+        tr_out, va_out = list(range(22, syn.B)), list(range(22))
+        cand_outer = scr.x_train[:, -1, 1:, 0].numpy().astype(np.float64)
+        outer_deg_base = int(lg.edges_for(scr, "merged20").edge_index.shape[1])
+        self.assertGreater(outer_deg_base, 1)
+        y_boost = scr.y_train.copy()
+        # Huge omitted-label outlier drives outer BH to fallback (degree 1) while leaving inner split untouched.
+        y_boost[va_out] = 1e4 * np.arange(1, len(va_out) + 1, dtype=np.float64)
+        scr_outer_stats = lg.compute_screen_stats(scr.f_train, y_boost, cand_outer)
+        scr_outer_tiers = lg.screen_tiers(
+            lg.residualise_on_head(scr.f_train, y_boost),
+            lg.residualise_on_head(scr.f_train, cand_outer),
+        )
+        outer_deg_changed = (len(scr_outer_tiers.core) if scr_outer_tiers.fallback is None else 1) + len(
+            scr_outer_tiers.candidate
+        )
+        self.assertNotEqual(outer_deg_base, outer_deg_changed)
+        self.assertNotEqual(scr.screen_stats.sha256 if scr.screen_stats else "", scr_outer_stats.sha256)
+
+        scr_changed = dataclasses.replace(scr, y_train=y_boost)
+        in_orig = lg.build_inner_split_fold(scr, tr_out, va_out)
+        in_chgd = lg.build_inner_split_fold(scr_changed, tr_out, va_out)
+        self.assertTrue(_edges_equal(
+            lg.edges_for_a3(in_orig, "rand", seed=5, draw=0),
+            lg.edges_for_a3(in_chgd, "rand", seed=5, draw=0),
+        ))
+
+    def test_inner_lag_buffers(self) -> None:
+        # Perturbing ONLY the omitted fifth's inputs must leave split k's ValueLagExtractor buffers & probe pred byte-identical.
+        fold = lg.make_screened_fold(5, "strong", n_train=40, n_test=12)
+        train_idx = list(range(8, 40))
+        val_idx = list(range(8))
+        x_pert = fold.x_train.clone()
+        x_pert[val_idx] = x_pert[val_idx] * 25.0 + 100.0
+        fold_pert = dataclasses.replace(fold, x_train=x_pert)
+
+        in_a = lg.build_inner_split_fold(fold, train_idx, val_idx)
+        in_b = lg.build_inner_split_fold(fold_pert, train_idx, val_idx)
+        spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "E": "dir", "R": "lin"})
+        cfg = syn.FitConfig(epochs=2)
+        m_a, h_a, _ = lgm.build_cell(spec, in_a, 5, cfg)
+        m_b, h_b, _ = lgm.build_cell(spec, in_b, 5, cfg)
+        assert isinstance(m_a.encoder, lgm.ValueLagExtractor) and isinstance(m_b.encoder, lgm.ValueLagExtractor)
+        assert m_a.encoder.mean is not None and m_b.encoder.mean is not None
+        assert m_a.encoder.scale is not None and m_b.encoder.scale is not None
+        self.assertTrue(torch.equal(m_a.encoder.mean, m_b.encoder.mean))
+        self.assertTrue(torch.equal(m_a.encoder.scale, m_b.encoder.scale))
+        probe_x = fold.x_test[:4]
+        probe_f = torch.tensor(fold.f_test[:4], dtype=torch.float32)
+        edges = lg.edges_for(in_a, "core")
+        m_a.eval()
+        m_b.eval()
+        with torch.no_grad():
+            p_a = m_a(probe_x, edges.edge_index, edges.edge_type, h_a(probe_f)).pred
+            p_b = m_b(probe_x, edges.edge_index, edges.edge_type, h_b(probe_f)).pred
+        self.assertTrue(torch.equal(p_a, p_b))
+
+
 if __name__ == "__main__":
     unittest.main()
 
