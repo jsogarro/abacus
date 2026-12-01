@@ -39,6 +39,7 @@ STATUS_FAILED_FIT = "failed_fit"
 STATUS_NOT_APPLICABLE = "not_applicable"
 STATUS_NO_ELIGIBLE_EDGE = "not_applicable_no_eligible_edge"
 STATUS_DIFF_HELDOUT = "not_applicable_different_heldout"
+STATUS_HELDOUT_MISMATCH = "heldout_mismatch"
 
 INTERVAL_LABEL_POINTWISE_95 = "pointwise_unadjusted_95pct_t"
 MIN_INTERVAL_SEEDS = 3
@@ -87,6 +88,9 @@ def _mse(y: np.ndarray, pred: np.ndarray) -> float:
 
 
 def _exact_mean(values: Sequence[float]) -> float:
+    first = float(values[0])
+    if all(float(v) == first for v in values):
+        return first
     return math.fsum(values) / len(values)
 
 
@@ -1189,6 +1193,7 @@ _H_VARIANTS: Mapping[str, tuple[str, ...]] = MappingProxyType({
 })
 _IDENTITY_ZERO_SUMMARY = PairedSummary(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, STATUS_IDENTITY_ZERO)
 _NOT_APPLICABLE_SUMMARY = PairedSummary(0, None, None, None, None, None, 0, STATUS_NOT_APPLICABLE)
+_HELDOUT_MISMATCH_SUMMARY = PairedSummary(0, None, None, None, None, None, 0, STATUS_HELDOUT_MISMATCH)
 
 
 @dataclass(frozen=True)
@@ -1206,6 +1211,59 @@ class SeedOutcome:
     share: float | None = None
     heldout_sha256: str | None = None
     sample_size: int = 109
+    draw: int | None = None
+
+
+def _average_seed_draws(rows: Sequence[SeedOutcome]) -> SeedOutcome:
+    first = rows[0]
+    if len(rows) == 1 and first.draw is None:
+        return first
+    draws = [r.draw for r in rows]
+    if any(d is None for d in draws) or len(set(draws)) != len(draws):
+        raise ValueError(
+            f"duplicate or mixed draw records for ({first.cell!r}, {first.generator!r}, "
+            f"{first.regime!r}, seed={first.seed}, B={first.sample_size})"
+        )
+    if any(r.fold_sha256 != first.fold_sha256 for r in rows):
+        raise ValueError(f"fold_sha256 mismatch across random draws at seed={first.seed}")
+    if any(r.heldout_sha256 != first.heldout_sha256 for r in rows):
+        raise ValueError(f"heldout_sha256 mismatch across random draws at seed={first.seed}")
+    if any(r.status != STATUS_OK for r in rows):
+        return SeedOutcome(
+            cell=first.cell,
+            generator=first.generator,
+            regime=first.regime,
+            seed=first.seed,
+            fold_sha256=first.fold_sha256,
+            status=STATUS_FAILED_FIT,
+            heldout_sha256=first.heldout_sha256,
+            sample_size=first.sample_size,
+        )
+    mses = [float(r.mse) for r in rows if r.mse is not None]
+    ratios = [float(r.ratio) for r in rows if r.ratio is not None]
+    shares = [float(r.share) for r in rows if r.share is not None]
+    return SeedOutcome(
+        cell=first.cell,
+        generator=first.generator,
+        regime=first.regime,
+        seed=first.seed,
+        fold_sha256=first.fold_sha256,
+        status=STATUS_OK,
+        mse=_exact_mean(mses) if len(mses) == len(rows) else None,
+        ratio=_exact_mean(ratios) if len(ratios) == len(rows) else None,
+        share=_exact_mean(shares) if len(shares) == len(rows) else None,
+        heldout_sha256=first.heldout_sha256,
+        sample_size=first.sample_size,
+    )
+
+
+def average_draw_outcomes(outcomes: Sequence[SeedOutcome]) -> tuple[SeedOutcome, ...]:
+    """Average multi-draw random-edge outcomes (rk2/rk3/rand) within each seed per A3 random-draw rule."""
+    grouped: dict[tuple[str, str, str, int, int], list[SeedOutcome]] = {}
+    for row in outcomes:
+        key = (row.cell, row.generator, row.regime, row.seed, row.sample_size)
+        grouped.setdefault(key, []).append(row)
+    return tuple(_average_seed_draws(rows) for rows in grouped.values())
 
 
 def heldout_digest(x_test: np.ndarray, y_test: np.ndarray) -> str:
@@ -1465,10 +1523,14 @@ def _build_one_loo_aoi_row(
             subtract_b_from_a=True,
         )
 
-    # A4 rev 2: context_dependent iff both 95% intervals exclude 0 with opposite signs.
+    # A4 rev 4 section 2: G is excluded from context_dependent (LOO changes G+N+B, AOI changes G alone).
     context_dep = (
-        (_ci_strictly_positive(loo_sum) and _ci_strictly_negative(aoi_sum))
-        or (_ci_strictly_negative(loo_sum) and _ci_strictly_positive(aoi_sum))
+        False
+        if choice == "G"
+        else (
+            (_ci_strictly_positive(loo_sum) and _ci_strictly_negative(aoi_sum))
+            or (_ci_strictly_negative(loo_sum) and _ci_strictly_positive(aoi_sum))
+        )
     )
     return LooAoiRow(
         choice=choice,
@@ -1568,7 +1630,7 @@ class EffectSpec:
 
 @dataclass(frozen=True)
 class EffectResult:
-    """Evaluated frozen A4 effect with exact pairing, failed count, seeds, and tie status."""
+    """Evaluated frozen A4 effect with exact pairing, failed count, seeds, and A-vs-B tie readings."""
 
     spec: EffectSpec
     summary: PairedSummary
@@ -1576,6 +1638,7 @@ class EffectResult:
     seeds_observed: tuple[int, ...]
     tie_status: str
     pairing_label: str
+    tie_readings: tuple[TieReading, ...] = ()
 
 
 def _applicable_g_levels(generator: str) -> tuple[str, ...]:
@@ -1788,12 +1851,30 @@ def _a4_j_attn_effects(gen: str, reg: str) -> list[EffectSpec]:
     return [*attn_specs, *ea_specs]
 
 
+def _a4_j_topk_effects(gen: str, reg: str) -> list[EffectSpec]:
+    """A4 rev 4 4.8.2: topk family (k2 vs rk2, k3 vs rk3, k2/k3 vs none) on screened/nonlin."""
+    if gen not in lgr.SCREENED_LIKE:
+        return []
+    out: list[EffectSpec] = []
+    for arch_name, (enc, rdt) in PACKAGE_J_ARCHS.items():
+        for g_a, g_b in (("k2", "rk2"), ("k3", "rk3"), ("k2", "none"), ("k3", "none")):
+            out.append(
+                _effect_entry(
+                    (f"PkgJ:topk:{arch_name}.{g_a}_vs_{g_b}:{gen}:{reg}", "PkgJ", "topk"),
+                    (f"{arch_name}.G={g_a}", lgr.make_levels(E=enc, R=rdt, G=g_a), 109),
+                    (f"{arch_name}.G={g_b}", lgr.make_levels(E=enc, R=rdt, G=g_b), 109),
+                    (gen, reg),
+                )
+            )
+    return out
+
+
 def build_a4_effect_list(
     *,
     generators: Sequence[str] = lgr.A3_GENERATORS,
     regimes: Sequence[str] = lgr.REGIMES,
 ) -> tuple[EffectSpec, ...]:
-    """Generate the complete frozen A4 rev 2 effect list (section 4.8.1-4.8.2)."""
+    """Generate the complete frozen A4 rev 4 effect list (section 4.8.1-4.8.2)."""
     all_effects: list[EffectSpec] = []
     for gen in generators:
         if gen not in lgr.A3_GENERATORS:
@@ -1803,6 +1884,7 @@ def build_a4_effect_list(
                 raise ValueError(f"unknown regime: {reg!r}")
             all_effects.extend(_a4_h_effects(gen, reg))
             all_effects.extend(_a4_j_arch_graph_var_size_effects(gen, reg))
+            all_effects.extend(_a4_j_topk_effects(gen, reg))
             all_effects.extend(_a4_j_attn_effects(gen, reg))
     return tuple(all_effects)
 
@@ -1901,13 +1983,11 @@ def _levels_from_canonical(canonical_str: str) -> dict[str, str]:
 def _index_outcomes_by_size(
     outcomes: Sequence[SeedOutcome],
 ) -> dict[tuple[str, str, str, int], dict[int, SeedOutcome]]:
+    averaged = average_draw_outcomes(outcomes)
     indexed: dict[tuple[str, str, str, int], dict[int, SeedOutcome]] = {}
-    for row in outcomes:
+    for row in averaged:
         key = (row.cell, row.generator, row.regime, row.sample_size)
-        by_seed = indexed.setdefault(key, {})
-        if row.seed in by_seed:
-            raise ValueError(f"duplicate SeedOutcome for {key} seed={row.seed}")
-        by_seed[row.seed] = row
+        indexed.setdefault(key, {})[row.seed] = row
     return indexed
 
 
@@ -1918,17 +1998,35 @@ def _is_different_heldout_effect(spec: EffectSpec) -> bool:
     )
 
 
-def _derive_effect_tie_status(
+def _pair_has_heldout_mismatch(
+    ra: SeedOutcome,
+    rb: SeedOutcome,
+    *,
+    same_size: bool,
+) -> bool:
+    if same_size:
+        if ra.fold_sha256 != rb.fold_sha256:
+            return True
+        if ra.heldout_sha256 is not None or rb.heldout_sha256 is not None:
+            return ra.heldout_sha256 != rb.heldout_sha256
+        return False
+    return not ra.heldout_sha256 or ra.heldout_sha256 != rb.heldout_sha256
+
+
+def _derive_effect_tie_readings(
     spec: EffectSpec,
     seeds: tuple[int, ...],
+    pairing_label: str,
     y_test_by_fold: Mapping[tuple[str, str, int, int], np.ndarray] | None,
     pred_by_outcome: Mapping[tuple[str, str, str, int, int], np.ndarray] | None,
-) -> str:
-    # A4 rev 3 4.8.3: tie gate applies ONLY on shared heldout_sha256; never compare different held-out rows.
-    if _is_different_heldout_effect(spec):
-        return STATUS_DIFF_HELDOUT
+) -> tuple[str, tuple[TieReading, ...]]:
+    """Compute J11 tie reading on an effect's own A vs B forecasts (never on different/mismatched rows)."""
+    if pairing_label == EFFECT_PAIRING_DIFFERENT:
+        return STATUS_DIFF_HELDOUT, ()
+    if pairing_label == STATUS_HELDOUT_MISMATCH:
+        return STATUS_NOT_APPLICABLE, ()
     if y_test_by_fold is None or pred_by_outcome is None or not seeds:
-        return STATUS_NOT_EVALUABLE
+        return STATUS_NOT_EVALUABLE, ()
     readings: list[TieReading] = []
     for s in seeds:
         y_vec = y_test_by_fold.get((spec.generator, spec.regime, s, spec.cell_a_sample_size))
@@ -1941,9 +2039,10 @@ def _derive_effect_tie_status(
             (spec.cell_b_canonical, spec.generator, spec.regime, s, spec.cell_b_sample_size)
         )
         if y_vec is None or pa is None or pb is None:
-            return STATUS_NOT_EVALUABLE
+            return STATUS_NOT_EVALUABLE, ()
         readings.append(compute_tie_reading(y_vec, pa, pb))
-    return STATUS_OK if any(r.status == STATUS_OK for r in readings) else STATUS_ALL_TIED
+    status = STATUS_OK if any(r.status == STATUS_OK for r in readings) else STATUS_ALL_TIED
+    return status, tuple(readings)
 
 
 def _evaluate_weighted_effect_pairs(
@@ -1960,16 +2059,8 @@ def _evaluate_weighted_effect_pairs(
         ra, rb = rows_a[seed], rows_b[seed]
         _validate_pair_record(ra, seed, spec.generator, spec.regime, spec.cell_a_sample_size)
         _validate_pair_record(rb, seed, spec.generator, spec.regime, spec.cell_b_sample_size)
-        if same_size:
-            if ra.fold_sha256 != rb.fold_sha256:
-                raise ValueError(
-                    f"fold_sha256 mismatch at seed {seed}: {ra.fold_sha256!r} vs {rb.fold_sha256!r}"
-                )
-        elif not diff_heldout and (not ra.heldout_sha256 or ra.heldout_sha256 != rb.heldout_sha256):
-            raise ValueError(
-                f"heldout_sha256 mismatch at seed {seed}: "
-                f"{ra.heldout_sha256!r} vs {rb.heldout_sha256!r}"
-            )
+        if not diff_heldout and _pair_has_heldout_mismatch(ra, rb, same_size=same_size):
+            return _HELDOUT_MISMATCH_SUMMARY, STATUS_HELDOUT_MISMATCH, n_failed
         if ra.status != STATUS_OK or rb.status != STATUS_OK:
             n_failed += 1
             continue
@@ -1990,7 +2081,7 @@ def evaluate_frozen_effects(
     y_test_by_fold: Mapping[tuple[str, str, int, int], np.ndarray] | None = None,
     pred_by_outcome: Mapping[tuple[str, str, str, int, int], np.ndarray] | None = None,
 ) -> tuple[EffectResult, ...]:
-    """Evaluate frozen A4 rev 3 effects: weight_a * MSE(A) + weight_b * MSE(B) = MSE(B) - MSE(A) > 0."""
+    """Evaluate frozen A4 rev 4 effects: weight_a * MSE(A) + weight_b * MSE(B) = MSE(B) - MSE(A) > 0."""
     indexed = _index_outcomes_by_size(outcomes)
     results: list[EffectResult] = []
     for spec in effects:
@@ -2019,9 +2110,169 @@ def evaluate_frozen_effects(
         rows_b = indexed.get((spec.cell_b_canonical, spec.generator, spec.regime, spec.cell_b_sample_size), {})
         common_seeds = tuple(sorted(set(rows_a) & set(rows_b)))
         summary, p_label, n_failed = _evaluate_weighted_effect_pairs(spec, rows_a, rows_b)
-        tie_status = _derive_effect_tie_status(spec, common_seeds, y_test_by_fold, pred_by_outcome)
-        results.append(EffectResult(spec, summary, n_failed, common_seeds, tie_status, p_label))
+        tie_status, tie_readings = _derive_effect_tie_readings(
+            spec, common_seeds, p_label, y_test_by_fold, pred_by_outcome
+        )
+        results.append(
+            EffectResult(spec, summary, n_failed, common_seeds, tie_status, p_label, tie_readings)
+        )
     return tuple(results)
+
+
+def _opt_float_close(a: float | None, b: float | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return math.isclose(a, b, rel_tol=1e-9, abs_tol=1e-12)
+
+
+def audit_effect_result(
+    result: EffectResult,
+    outcomes: Sequence[SeedOutcome],
+    *,
+    y_test_by_fold: Mapping[tuple[str, str, int, int], np.ndarray] | None = None,
+    pred_by_outcome: Mapping[tuple[str, str, str, int, int], np.ndarray] | None = None,
+) -> None:
+    """Recompute an effect's interval and A-vs-B tie readings from its declared endpoints and reject tampering."""
+    expected = evaluate_frozen_effects(
+        (result.spec,),
+        outcomes,
+        y_test_by_fold=y_test_by_fold,
+        pred_by_outcome=pred_by_outcome,
+    )[0]
+    if (
+        result.pairing_label != expected.pairing_label
+        or result.summary.status != expected.summary.status
+        or result.summary.k != expected.summary.k
+        or not _opt_float_close(result.summary.mean, expected.summary.mean)
+        or not _opt_float_close(result.summary.ci_low, expected.summary.ci_low)
+        or not _opt_float_close(result.summary.ci_high, expected.summary.ci_high)
+    ):
+        raise ValueError(
+            f"effect audit failed for {result.spec.effect_id!r}: "
+            f"published summary={result.summary} != recomputed={expected.summary}"
+        )
+    if result.tie_status != expected.tie_status or result.tie_readings != expected.tie_readings:
+        raise ValueError(
+            f"effect tie audit failed for {result.spec.effect_id!r}: "
+            "published tie readings disagree with A-vs-B recomputation"
+        )
+
+
+A4_PUBLICATION_FIELDS: frozenset[str] = frozenset(
+    {
+        "head_only_mse",
+        "oracle_mse",
+        "tie",
+        "comb50",
+        "comb50.arm5",
+        "enc",
+        "diag_attn_perm",
+        "cf.ridge",
+        "H24.xs",
+        "H24.xr",
+        "R1",
+        "L.par",
+        "L.rand",
+        "L.all",
+    }
+)
+
+
+@dataclass(frozen=True)
+class SuggestionCoverageSpec:
+    """A4 rev 4 section 2 effective coverage requirement for one H/J suggestion ID."""
+
+    suggestion_id: str
+    required_effective_cells: tuple[tuple[str, int], ...] = ()
+    required_effects: tuple[tuple[str, str], ...] = ()
+    required_publication_fields: tuple[str, ...] = ()
+
+
+def _eff_cell(levels: Mapping[str, str], sample_size: int = 109) -> tuple[str, int]:
+    return (lgr.canonical_string(levels), sample_size)
+
+
+def build_a4_coverage_specs() -> Mapping[str, SuggestionCoverageSpec]:
+    """Map every applicable H/J suggestion to required effective cell tuples, effects, and pub fields."""
+    hstar = HSTAR_LEVELS
+    a11_m = lgr.make_levels(E="l6", R="lin", G="m")
+    a11_c = lgr.make_levels(E="l6", R="lin", G="c")
+    specs = (
+        SuggestionCoverageSpec("H1", (_eff_cell(lgr.make_levels(hstar, E="dir")),), (("h_variant", "H*.E=dir"),)),
+        SuggestionCoverageSpec("H2", (_eff_cell(hstar), _eff_cell(lgr.make_levels(hstar, E="l6"))), (("loo", ":E:"),)),
+        SuggestionCoverageSpec("H3", (_eff_cell(hstar), _eff_cell(lgr.make_levels(hstar, RN="r1"))), (("h_variant", "H*.RN=r1"),)),
+        SuggestionCoverageSpec("H4", (_eff_cell(hstar),), (("loo", ":R:"),)),
+        SuggestionCoverageSpec("H5", (_eff_cell(hstar),), (("loo", ":G+N+B:"), ("aoi", ":G:"))),
+        SuggestionCoverageSpec("H6", (_eff_cell(hstar),), (("loo", ":AB:"), ("aoi", ":AB:"))),
+        SuggestionCoverageSpec("H7", (_eff_cell(hstar),), (("loo", ":N:"), ("aoi", ":N:"))),
+        SuggestionCoverageSpec("H8", (_eff_cell(lgr.make_levels(hstar, D="d24")), _eff_cell(lgr.make_levels(hstar, D="d32")))),
+        SuggestionCoverageSpec("H9", (_eff_cell(lgr.make_levels(hstar, H="h2c")), _eff_cell(lgr.make_levels(hstar, H="h2a")), _eff_cell(lgr.make_levels(hstar, H="h2g")))),
+        SuggestionCoverageSpec("H10", (_eff_cell(hstar),), (("loo", ":B:"), ("aoi", ":B:"))),
+        SuggestionCoverageSpec("H11", (_eff_cell(hstar),), (("loo", ":EA:"), ("aoi", ":EA:"))),
+        SuggestionCoverageSpec("H12", (_eff_cell(hstar), _eff_cell(lgr.make_levels(hstar, AN="frz")), _eff_cell(lgr.make_levels(hstar, AN="rfz")))),
+        SuggestionCoverageSpec("H14", (_eff_cell(lgr.make_levels(hstar, R="gam")),), (("h_variant", "H*.R=gam"),)),
+        SuggestionCoverageSpec("H15", (_eff_cell(lgr.make_levels(hstar, W="p10")), _eff_cell(lgr.make_levels(hstar, W="p30")))),
+        SuggestionCoverageSpec("H16", (), (), ("head_only_mse", "oracle_mse")),
+        SuggestionCoverageSpec("H19", (_eff_cell(lgr.make_levels(hstar, G="c")), _eff_cell(hstar), _eff_cell(lgr.make_levels(hstar, G="none")))),
+        SuggestionCoverageSpec("H20", (_eff_cell(lgr.make_levels(hstar, R="rml")),), (("h_variant", "H*.R=rml"),)),
+        SuggestionCoverageSpec("H22", (_eff_cell(lgr.make_levels(hstar, G="q")),), (("h_variant", "H*.G=q"),)),
+        SuggestionCoverageSpec(
+            "H24",
+            tuple(_eff_cell(lgr.make_levels(hstar, R="mlp", S=s)) for s in ("w1", "w10", "w100", "xs")),
+            (("decoder", "H*.R=mlp.S=s0_vs_H*"), ("shrink", "H24.xs_vs_H*.R=mlp.S=s0")),
+            ("cf.ridge", "H24.xs", "H24.xr"),
+        ),
+        SuggestionCoverageSpec("H26", (_eff_cell(lgr.make_levels(hstar, G="m")),), (("h_variant", "H*.G=m"),)),
+        SuggestionCoverageSpec("H28", (_eff_cell(hstar, 218), _eff_cell(hstar, 436)), (("size", "H*@b218_vs_b109"), ("size", "H*@b436_vs_b109"))),
+        SuggestionCoverageSpec("H31", (_eff_cell(lgr.make_levels(hstar, EW="u1")),), (("h_variant", "H*.EW=u1"),)),
+        SuggestionCoverageSpec("J2", (_eff_cell(a11_m),), (("arch", "A11_vs_v1"),)),
+        SuggestionCoverageSpec("J4", (_eff_cell(A11T_LEVELS),), (("graph", "A11.G=t_vs_c"),)),
+        SuggestionCoverageSpec("J5", (_eff_cell(lgr.make_levels(a11_c, EA="e1")),), (("attn", "A11.G=c."), ("ea", ".e1_vs_e0"))),
+        SuggestionCoverageSpec("J9", (_eff_cell(A11T_LEVELS, 218), _eff_cell(A11T_LEVELS, 436)), (("size", "A11t@b218_vs_b109"), ("size", "A11t@b436_vs_b109"))),
+        SuggestionCoverageSpec("J11", (), (), ("tie",)),
+        SuggestionCoverageSpec("J12", (_eff_cell(lgr.make_levels(hstar, G="zero")), _eff_cell(lgr.make_levels(A11T_LEVELS, G="zero"))), (), ("comb50", "comb50.arm5", "enc")),
+        SuggestionCoverageSpec("J13", (_eff_cell(lgr.make_levels(a11_c, G="none")), _eff_cell(lgr.make_levels(a11_c, G="zero")))),
+        SuggestionCoverageSpec("J14", (), (), ("diag_attn_perm",)),
+        SuggestionCoverageSpec("J15", (_eff_cell(lgr.make_levels(a11_c, G="true")), _eff_cell(lgr.make_levels(a11_c, G="rand")))),
+        SuggestionCoverageSpec("J17", (), (("graph", ":nonlin:"),)),
+        SuggestionCoverageSpec("J18", (_eff_cell(lgr.make_levels(a11_c, G="k2")), _eff_cell(lgr.make_levels(a11_c, G="rk2"))), (("topk", "A11.k2_vs_rk2"), ("topk", "A11.k2_vs_none"))),
+        SuggestionCoverageSpec("J19", (_eff_cell(lgr.make_levels(a11_c, G="k3")), _eff_cell(lgr.make_levels(a11_c, G="rk3"))), (("topk", "A11.k3_vs_rk3"), ("topk", "A11.k3_vs_none"))),
+        SuggestionCoverageSpec("J20", (_eff_cell(lgr.make_levels(a11_c, G="q")),), (("graph", "A11.G=q_vs_c"),)),
+        SuggestionCoverageSpec("J21", (_eff_cell(lgr.make_levels(a11_c, SC="mean")), _eff_cell(lgr.make_levels(a11_c, SC="gv2")), _eff_cell(lgr.make_levels(a11_c, SC="sig")))),
+        SuggestionCoverageSpec("J22", (_eff_cell(lgr.make_levels(A11T_LEVELS, AN="rfz")), _eff_cell(lgr.make_levels(A11T_LEVELS, AN="rjt"))), (("var", "A11t.AN=rjt"),), ("R1", "L.par", "L.rand", "L.all")),
+        SuggestionCoverageSpec("J26", (_eff_cell(lgr.make_levels(A11T_LEVELS, NE="n1")),), (("var", "A11t.NE=n1"),)),
+        SuggestionCoverageSpec("J27", (_eff_cell(lgr.make_levels(A11T_LEVELS, RN="r1")),), (("var", "A11t.RN=r1"),)),
+    )
+    return MappingProxyType({s.suggestion_id: s for s in specs})
+
+
+def verify_a4_coverage(
+    package_cells: Mapping[tuple[str, int], Mapping[str, str]],
+    effects: Sequence[EffectSpec],
+    publication_fields: Sequence[str] | frozenset[str] | set[str],
+) -> None:
+    """Verify A4 rev 4 coverage by effective canonical cell tuples, frozen effects, and pub fields."""
+    effective_cells = {(lgr.canonical_string(lv), int(b)) for (_, b), lv in package_cells.items()}
+    pub_set = set(publication_fields)
+    missing: list[str] = []
+    for sid, spec in build_a4_coverage_specs().items():
+        missing.extend(
+            f"{sid}: missing effective cell {eff_cell}"
+            for eff_cell in spec.required_effective_cells
+            if eff_cell not in effective_cells
+        )
+        missing.extend(
+            f"{sid}: missing effect family={family!r} token={token!r}"
+            for family, token in spec.required_effects
+            if not any(e.family == family and token in e.effect_id for e in effects)
+        )
+        missing.extend(
+            f"{sid}: missing publication field {field!r}"
+            for field in spec.required_publication_fields
+            if field not in pub_set
+        )
+    if missing:
+        raise ValueError("A4 effective coverage failed: " + "; ".join(missing))
 
 
 # ---------------------------------------------------------------------------
@@ -2384,6 +2635,7 @@ def _effect_qualifies_as_lead(
     res: EffectResult,
     verdicts: Mapping[str, ExploratoryCellVerdict],
 ) -> bool:
+    """A4 rev 4 4.8.3: strictly positive moderate CI, X-N pass on A, 10/10 ok folds, pairing check."""
     spec = res.spec
     if spec.regime != "moderate":
         return False
@@ -2399,9 +2651,9 @@ def _effect_qualifies_as_lead(
         or set(res.seeds_observed) != set(CONFIRM_SEEDS)
     ):
         return False
-    if res.tie_status == STATUS_OK:
+    if res.pairing_label == EFFECT_PAIRING_SHARED:
         return True
-    return res.tie_status == STATUS_DIFF_HELDOUT and _is_different_heldout_effect(spec)
+    return res.pairing_label == EFFECT_PAIRING_DIFFERENT and _is_different_heldout_effect(spec)
 
 
 def _select_frozen_effect_leads(
