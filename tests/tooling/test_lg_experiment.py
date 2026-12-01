@@ -3096,5 +3096,187 @@ class RegistryWiringWorkUnitTests(unittest.TestCase):
             self.assertIn("probe_dummy", saved_r)
 
 
+class CrossTierReuseTests(unittest.TestCase):
+    """Piece 2 (A4 Finding 1): tier-independent reuse across T1 -> PkgH -> PkgH-B -> PkgJ."""
+
+    def test_shared_fit_executes_once_across_t1_pkgh_pkgj_draws_distinct_and_repeat_runs(self) -> None:
+        cfg = syn.FitConfig(epochs=1, lr=3e-3, hidden=16, dropout=0.0)
+        mc = lge.detect_machine_class(image_id=lge.PINNED_ARM64_IMAGE_ID)
+        mc_id = lge.machine_class_id(mc)
+
+        # G10 on screened strong is shared across T1 (G10), PkgH (v1+G=t), and PkgJ (v1.G=t).
+        g10_fk = lgr.FitKey(
+            109,
+            "screened",
+            "strong",
+            "full",
+            ".".join(lgr.canonicalize(lgr.make_levels(G="t"))[k] for k in lgr.FACTOR_ORDER if k != "G"),
+            "t",
+            0,
+            -1,
+            0,
+        )
+        # v1.AN=rjt on screened strong is shared across PkgH (v1+AN) and PkgJ (v1.AN=rjt).
+        rjt_lv = lgr.make_levels(AN="rjt")
+        rjt_fk = lgr.FitKey(
+            109,
+            "screened",
+            "strong",
+            "full",
+            ".".join(lgr.canonicalize(rjt_lv)[k] for k in lgr.FACTOR_ORDER if k != "G"),
+            "c",
+            0,
+            -1,
+            0,
+        )
+        hstar_218_fk = lgr.FitKey(
+            218,
+            "screened",
+            "strong",
+            "full",
+            ".".join(lgr.canonicalize(lgr.HSTAR)[k] for k in lgr.FACTOR_ORDER if k != "G"),
+            "t",
+            0,
+            -1,
+            0,
+        )
+        rand_fks = tuple(
+            lgr.FitKey(
+                109,
+                "screened",
+                "strong",
+                "full",
+                ".".join(lgr.V1[k] for k in lgr.FACTOR_ORDER if k != "G"),
+                "rand",
+                d,
+                -1,
+                0,
+            )
+            for d in range(3)
+        )
+
+        self.assertEqual(lge.tier_key_owner(g10_fk), "T1")
+        self.assertEqual(lge.tier_key_owner(rjt_fk), "PkgH")
+        self.assertEqual(lge.tier_key_owner(hstar_218_fk), "PkgH-B")
+        self.assertEqual(lge.tier_key_owner(rand_fks[0]), "PkgJ")
+
+        # Resolve the same shared G10 unit from T1, PkgH, and PkgJ enumerators: identical key_digest.
+        t1_units = lge.enumerate_tier_work_units("T1", (5,))
+        pkgh_units = lge.enumerate_tier_work_units("PkgH", (5,))
+        pkgj_units = lge.enumerate_tier_work_units("PkgJ", (5,))
+
+        u_g10_t1 = next(
+            u for u in t1_units if u.cell == "G10" and u.generator == "screened" and u.regime == "strong"
+        )
+        u_g10_h = next(
+            u for u in pkgh_units if lge.key_digest(u, mc_id) == lge.key_digest(u_g10_t1, mc_id)
+        )
+        u_g10_j = next(
+            u for u in pkgj_units if lge.key_digest(u, mc_id) == lge.key_digest(u_g10_t1, mc_id)
+        )
+        self.assertEqual(u_g10_t1, u_g10_h)
+        self.assertEqual(u_g10_t1, u_g10_j)
+
+        # Incremental-only PkgH and PkgJ exclude keys already owned by earlier tiers.
+        pkgh_inc_digests = {
+            lge.key_digest(u, mc_id)
+            for u in lge.enumerate_tier_work_units("PkgH", (5,), incremental_only=True)
+        }
+        pkgj_inc_digests = {
+            lge.key_digest(u, mc_id)
+            for u in lge.enumerate_tier_work_units("PkgJ", (5,), incremental_only=True)
+        }
+        self.assertNotIn(lge.key_digest(u_g10_t1, mc_id), pkgh_inc_digests)
+        self.assertNotIn(lge.key_digest(u_g10_t1, mc_id), pkgj_inc_digests)
+
+        u_rjt_h = lge.work_unit_for_fit_key(rjt_fk, 5, levels=rjt_lv)
+        u_rjt_j = lge.work_unit_for_fit_key(rjt_fk, 5, levels=rjt_lv)
+        self.assertEqual(lge.key_digest(u_rjt_h, mc_id), lge.key_digest(u_rjt_j, mc_id))
+        self.assertIn(lge.key_digest(u_rjt_h, mc_id), pkgh_inc_digests)
+        self.assertNotIn(lge.key_digest(u_rjt_j, mc_id), pkgj_inc_digests)
+
+        # T1 deliberate repeat: A00 (repeat=0) and G20 (repeat=1) on twohop strong.
+        u_a00 = next(
+            u for u in t1_units if u.cell == "A00" and u.generator == "twohop" and u.regime == "strong" and u.cut == "full"
+        )
+        u_g20_rep = next(
+            u for u in t1_units if u.cell == "G20" and u.generator == "twohop" and u.regime == "strong" and u.cut == "full"
+        )
+        self.assertEqual(u_g20_rep.repeat, 1)
+
+        rand_units = tuple(
+            lge.work_unit_for_fit_key(fk, 5, levels=lgr.make_levels(G="rand")) for fk in rand_fks
+        )
+        self.assertEqual(len({lge.key_digest(u, mc_id) for u in rand_units}), 3)
+
+        fit_calls: list[tuple[str, str]] = []
+        orig_fit_cell = lge.fit_cell
+
+        def _counting_fit_cell(
+            fold: lgs.GraphFold, seed: int, spec: lgm.CellSpec, **kw: object
+        ) -> lge.CellResult:
+            fit_calls.append((spec.name, fold.generator))
+            return orig_fit_cell(fold, seed, spec, **kw)  # type: ignore[arg-type]
+
+        with tempfile.TemporaryDirectory() as td, mock.patch.object(
+            lge, "fit_cell", side_effect=_counting_fit_cell
+        ):
+            work = Path(td) / "work"
+            # Run T1 subset (G10 + A00 + G20 repeat) -> 3 executions.
+            s_t1 = lge.run_work_units(
+                (u_g10_t1, u_a00, u_g20_rep), work, cfg=cfg, n_test=16, machine_class=mc
+            )
+            self.assertEqual((s_t1.executed, s_t1.skipped_committed), (3, 0))
+
+            # Run PkgH subset (shared G10 + new v1.AN=rjt) -> G10 skipped, rjt executed.
+            s_h = lge.run_work_units(
+                (u_g10_h, u_rjt_h), work, cfg=cfg, n_test=16, machine_class=mc
+            )
+            self.assertEqual((s_h.executed, s_h.skipped_committed), (1, 1))
+
+            # Run PkgJ subset (shared G10 + shared v1.AN=rjt + 3 random draws) -> 2 skipped, 3 executed.
+            s_j = lge.run_work_units(
+                (u_g10_j, u_rjt_j, *rand_units), work, cfg=cfg, n_test=16, machine_class=mc
+            )
+            self.assertEqual((s_j.executed, s_j.skipped_committed), (3, 2))
+            self.assertEqual(len(fit_calls), 7)
+
+            # Verify resolve_checkpoint_for_fit_key authenticates manifest, fold, and machine class.
+            resolved_unit, resolved_dir = lge.resolve_checkpoint_for_fit_key(
+                work, g10_fk, 5, mc, cfg=cfg, n_test=16
+            )
+            self.assertEqual(resolved_unit.cell, "G10")
+            self.assertTrue((resolved_dir / "meta.json").is_file())
+
+            # Foreign machine class is refused (missing or substituted checkpoint).
+            other_mc = replace(mc, cpu_model="Foreign-CPU-Model")
+            other_mc_id = lge.machine_class_id(other_mc)
+            with self.assertRaises(FileNotFoundError):
+                lge.resolve_checkpoint_for_fit_key(work, g10_fk, 5, other_mc, cfg=cfg, n_test=16)
+            forged_digest = lge.key_digest(u_g10_t1, other_mc_id, cfg=cfg, n_test=16)
+            forged_dir = lge.checkpoint_dir(work, forged_digest)
+            forged_dir.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copytree(resolved_dir, forged_dir)
+            with self.assertRaises(lge.CorruptCheckpointError):
+                lge.resolve_checkpoint_for_fit_key(work, g10_fk, 5, other_mc, cfg=cfg, n_test=16)
+
+            # run_workers / inspect_checkpoints validates registry units without stale_registry errors.
+            w_summary = lge.run_workers(
+                (u_g10_j, u_rjt_j, *rand_units), work, workers=1, cfg=cfg, n_test=16, machine_class=mc
+            )
+            self.assertEqual((w_summary.executed, w_summary.skipped_committed), (0, 5))
+            self.assertEqual(w_summary.corrupt, ())
+            self.assertEqual(w_summary.unresolved_keys, ())
+
+            a00_res = lge.load_checkpoint_result(
+                lge.checkpoint_dir(work, lge.key_digest(u_a00, mc_id, cfg=cfg, n_test=16))
+            )
+            g20_res = lge.load_checkpoint_result(
+                lge.checkpoint_dir(work, lge.key_digest(u_g20_rep, mc_id, cfg=cfg, n_test=16))
+            )
+            assert a00_res.pred_raw is not None and g20_res.pred_raw is not None
+            np.testing.assert_array_equal(a00_res.pred_raw, g20_res.pred_raw)
+
+
 if __name__ == "__main__":
     unittest.main()

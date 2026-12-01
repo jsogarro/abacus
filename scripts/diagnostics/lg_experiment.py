@@ -2738,8 +2738,11 @@ def _unit_expected_fold_sha(
         fold_cache[fk] = fold
     if unit.kind != "inner":
         return fold.fold_sha256
-    spec = spec_by_name[unit.cell]
-    n_folds = int(dict(spec.options).get("xfit_folds", XFIT_FOLDS))
+    n_folds = (
+        XFIT_FOLDS
+        if unit.registry_fit_key
+        else int(dict(spec_by_name[unit.cell].options).get("xfit_folds", XFIT_FOLDS))
+    )
     ik = (fk, unit.inner_split, n_folds)
     inner = inner_cache.get(ik)
     if inner is None:
@@ -2779,6 +2782,8 @@ def inspect_checkpoints(
 
     mc_id = machine_class_id(mc)
     reg_sha = lgm.registry_sha256(registry)
+    app_sha = applicability_sha256(build_applicability(registry))
+    a4_reg_sha = lgr.registry_sha256(t1_registry_sha=reg_sha, t1_applicability_sha=app_sha)
     s_hashes = script_source_hashes()
     spec_by_name = {s.name: s for s in registry}
     ok_count = 0
@@ -2793,10 +2798,11 @@ def inspect_checkpoints(
             missing.append(digest)
             continue
         fold_sha = _unit_expected_fold_sha(unit, spec_by_name, fold_cache, inner_cache)
+        expected_reg_sha = a4_reg_sha if unit.registry_fit_key else reg_sha
         expected = _ExpectedCheckpoint(
             digest,
             mc_id,
-            reg_sha,
+            expected_reg_sha,
             s_hashes,
             fold_sha,
             asdict(unit.fit_config),
@@ -5095,6 +5101,126 @@ def _owned_fit_keys_before(tier: str) -> set[lgr.FitKey]:
             continue
         owned.update(fk for fk, _ in _collect_tier_fit_keys(prev))
     return owned
+
+
+@functools.lru_cache(maxsize=1)
+def _executable_tier_key_owners() -> Mapping[lgr.FitKey, str]:
+    owners: dict[lgr.FitKey, str] = {}
+    for fk in _t1_fit_key_to_unit_template():
+        owners.setdefault(fk, "T1")
+    for tier in lgr.EXECUTABLE_TIERS:
+        if tier == "T1":
+            continue
+        for fk, _ in _collect_tier_fit_keys(tier):
+            owners.setdefault(fk, tier)
+    return MappingProxyType(owners)
+
+
+def tier_key_owner(fit_key: lgr.FitKey) -> str:
+    """Return the first executable tier that owns ``fit_key``."""
+    owner = _executable_tier_key_owners().get(fit_key.base_key())
+    if owner is None:
+        raise ValueError(f"fit key is not owned by any executable tier: {fit_key}")
+    return owner
+
+
+class ResolveCheckpointKwargs(TypedDict, total=False):
+    levels: Mapping[str, str] | None
+    cfg: syn.FitConfig
+    n_test: int
+    registry: Sequence[lgm.CellSpec]
+    fold_cache: dict[FoldCacheKey, lgs.GraphFold] | None
+    inner_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold] | None
+    t1_a3_manifest: Mapping[str, object] | None
+
+
+_RESOLVE_CKPT_KWARGS = frozenset({
+    "levels",
+    "cfg",
+    "n_test",
+    "registry",
+    "fold_cache",
+    "inner_cache",
+    "t1_a3_manifest",
+})
+
+
+def _verify_t1_a3_reading_hash(
+    cdir: Path, digest: str, mc_id: str, t1_a3_manifest: Mapping[str, object]
+) -> None:
+    if t1_a3_manifest.get("machine_class_id") != mc_id:
+        raise CorruptCheckpointError(
+            f"t1_a3_manifest machine_class_id mismatch: {t1_a3_manifest.get('machine_class_id')} != {mc_id}"
+        )
+    reading_hashes = cast(Mapping[str, str], t1_a3_manifest.get("reading_record_sha256", {}))
+    if digest in reading_hashes:
+        r_path = cdir / "readings.json"
+        if not r_path.is_file():
+            raise CorruptCheckpointError(f"missing T1 readings.json authenticated by t1_a3_manifest: {digest}")
+        actual_sha = hashlib.sha256(r_path.read_bytes()).hexdigest()
+        if actual_sha != reading_hashes[digest]:
+            raise CorruptCheckpointError(f"T1 readings.json digest mismatch against t1_a3_manifest: {digest}")
+
+
+def resolve_checkpoint_for_fit_key(
+    work_root: Path,
+    fit_key: lgr.FitKey,
+    seed: int,
+    mc: MachineClass,
+    **kwargs: Unpack[ResolveCheckpointKwargs],
+) -> tuple[WorkUnit, Path]:
+    """Resolve and authenticate the producing checkpoint directory for ``fit_key`` on ``mc``."""
+    unknown = set(kwargs) - _RESOLVE_CKPT_KWARGS
+    if unknown:
+        raise TypeError(
+            f"resolve_checkpoint_for_fit_key() got unexpected keyword argument(s): {sorted(unknown)}"
+        )
+    levels = kwargs.get("levels")
+    cfg = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG)
+    n_test = kwargs.get("n_test", syn.N_TEST)
+    registry = tuple(kwargs.get("registry", lgm.REGISTRY))
+    fold_cache: dict[FoldCacheKey, lgs.GraphFold] = (
+        {} if kwargs.get("fold_cache") is None else cast(dict[FoldCacheKey, lgs.GraphFold], kwargs["fold_cache"])
+    )
+    inner_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold] = (
+        {}
+        if kwargs.get("inner_cache") is None
+        else cast(dict[tuple[FoldCacheKey, int, int], lgs.GraphFold], kwargs["inner_cache"])
+    )
+    t1_a3_manifest = kwargs.get("t1_a3_manifest")
+
+    eff_unit = _bind_unit(work_unit_for_fit_key(fit_key, seed, levels=levels), cfg, n_test)
+    mc_id = machine_class_id(mc)
+    digest = key_digest(eff_unit, mc_id)
+    cdir = checkpoint_dir(Path(work_root), digest)
+    if not cdir.exists():
+        raise FileNotFoundError(f"missing checkpoint for {fit_key} seed={seed}: {cdir}")
+
+    spec_by_name = {s.name: s for s in registry}
+    fold_sha = _unit_expected_fold_sha(eff_unit, spec_by_name, fold_cache, inner_cache)
+    reg_sha = lgm.registry_sha256(registry)
+    app_sha = applicability_sha256(build_applicability(registry))
+    expected_reg_sha = (
+        lgr.registry_sha256(t1_registry_sha=reg_sha, t1_applicability_sha=app_sha)
+        if eff_unit.registry_fit_key
+        else reg_sha
+    )
+    expected = _ExpectedCheckpoint(
+        digest,
+        mc_id,
+        expected_reg_sha,
+        script_source_hashes(),
+        fold_sha,
+        asdict(eff_unit.fit_config),
+        eff_unit.n_train,
+        eff_unit.n_test,
+    )
+    state, reason = _read_and_check_dir(cdir, expected)
+    if state != "valid":
+        raise CorruptCheckpointError(f"checkpoint {digest} invalid ({state}): {reason}")
+    if t1_a3_manifest is not None and not eff_unit.registry_fit_key:
+        _verify_t1_a3_reading_hash(cdir, digest, mc_id, t1_a3_manifest)
+    return eff_unit, cdir
 
 
 def _compute_registry_unit_result(
