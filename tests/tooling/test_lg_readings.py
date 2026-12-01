@@ -987,7 +987,7 @@ class Group3PackageHJTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             lgr_read.verify_a4_coverage(all_cells, swapped_effs, pub_sample)
 
-    def test_a4_rev4_frozen_effects_families_weights_and_artifact(self) -> None:
+    def test_a4_rev5_frozen_effects_families_weights_and_artifact(self) -> None:
         effects = lgr_read.build_a4_effect_list(
             generators=("screened", "twohop", "known1hop"), regimes=("moderate",)
         )
@@ -998,11 +998,14 @@ class Group3PackageHJTests(unittest.TestCase):
                 "loo",
                 "aoi",
                 "h_variant",
+                "tiers",
+                "relax",
                 "decoder",
                 "shrink",
                 "arch",
                 "graph",
                 "topk",
+                "gatv2",
                 "attn",
                 "ea",
                 "var",
@@ -1011,6 +1014,35 @@ class Group3PackageHJTests(unittest.TestCase):
         )
         ids = {e.effect_id for e in effects}
         self.assertEqual(len(ids), len(effects))
+
+        # A4 rev 5 4.8.2: tiers (H22: H* vs H*.G=q, label 't vs q (with N, B)') and relax (H26: q vs c) on screened/nonlin.
+        tiers_scr = [e for e in effects if e.family == "tiers" and e.generator == "screened"]
+        relax_scr = [e for e in effects if e.family == "relax" and e.generator == "screened"]
+        self.assertEqual(len(tiers_scr), 1)
+        self.assertEqual(len(relax_scr), 1)
+        self.assertEqual(tiers_scr[0].label, "t vs q (with N, B)")
+        self.assertEqual(tiers_scr[0].cell_a_canonical, lgr.canonical_string(lgr_read.HSTAR_LEVELS))
+        self.assertEqual(
+            tiers_scr[0].cell_b_canonical,
+            lgr.canonical_string(lgr.make_levels(lgr_read.HSTAR_LEVELS, G="q")),
+        )
+        self.assertEqual(
+            relax_scr[0].cell_a_canonical,
+            lgr.canonical_string(lgr.make_levels(lgr_read.HSTAR_LEVELS, G="q")),
+        )
+        self.assertEqual(
+            relax_scr[0].cell_b_canonical,
+            lgr.canonical_string(lgr.make_levels(lgr_read.HSTAR_LEVELS, G="c")),
+        )
+        self.assertEqual([e for e in effects if e.family in ("tiers", "relax") and e.generator != "screened"], [])
+
+        # A4 rev 5 4.8.2: gatv2 pairs (gv2 vs mean and gv2 vs none at identical arch/G/N/AB/EA).
+        gatv2_scr = [e for e in effects if e.family == "gatv2" and e.generator == "screened"]
+        self.assertTrue(gatv2_scr)
+        self.assertIn("PkgJ:gatv2:A11.G=c.pr.a0.e0.gv2_vs_mean:screened:moderate", ids)
+        self.assertIn("PkgJ:gatv2:A11.G=c.pr.a0.e0.gv2_vs_none:screened:moderate", ids)
+        self.assertIn("PkgJ:gatv2:A11.G=t.x.a1.e1.gv2_vs_mean:screened:moderate", ids)
+        self.assertIn("PkgJ:gatv2:A11.G=t.x.a1.e1.gv2_vs_none:screened:moderate", ids)
 
         # A4 rev 4 4.8.2: topk family (k2 vs rk2, k3 vs rk3, k2 vs none, k3 vs none) on screened/nonlin only.
         topk_scr = {e.effect_id for e in effects if e.family == "topk" and e.generator == "screened"}
@@ -1053,10 +1085,10 @@ class Group3PackageHJTests(unittest.TestCase):
                 "H24.xs": "H*.R=mlp.S=s0",
             },
         )
-        # H24 cells are isolated in shrink/decoder, NOT duplicated in h_variant.
+        # H24 cells and H22/H26 G=q are isolated in shrink/decoder/tiers/relax, NOT duplicated in h_variant.
         hvar_scr = {e.cell_a_name for e in effects if e.family == "h_variant" and e.generator == "screened"}
         self.assertIn("H*.E=dir", hvar_scr)
-        self.assertTrue(hvar_scr.isdisjoint({"H24.w1", "H24.w10", "H24.w100", "H24.xs"}))
+        self.assertTrue(hvar_scr.isdisjoint({"H24.w1", "H24.w10", "H24.w100", "H24.xs", "H*.G=q"}))
         # 3. J arch: A10/A01/A11 against v1 at same G (no A11_vs_A10).
         arch_effects = [e for e in effects if e.family == "arch"]
         self.assertTrue(all(e.cell_b_name.startswith("v1.G=") for e in arch_effects))
@@ -2485,6 +2517,306 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
             )
             self.assertEqual(c_rep.n_cell_leads, 1)
             self.assertEqual(c_rep.cell_results[0].status, "gates_not_replicated")
+
+    def test_h22_h26_direction(self) -> None:
+        # A4 rev 5 4.8.2 required test:
+        # With losses ordered t < q < c and X-N passing, BOTH tiers (t vs q) and relax (q vs c) are leads;
+        # reversing the order (t > q > c) rejects BOTH!
+        effects = lgr_read.build_a4_effect_list(generators=("screened",), regimes=("moderate",))
+        by_eid = {e.effect_id: e for e in effects}
+        tiers_eff = by_eid["PkgH:tiers:t_vs_q_with_N_B:screened:moderate"]
+        relax_eff = by_eid["PkgH:relax:H*.G=q_vs_H*.G=c:screened:moderate"]
+        self.assertEqual(tiers_eff.label, "t vs q (with N, B)")
+
+        t_can = tiers_eff.cell_a_canonical
+        q_can = tiers_eff.cell_b_canonical
+        c_can = relax_eff.cell_b_canonical
+        g00_can = lgr.canonical_string(lgr.V1)
+        seeds = lgr_read.CONFIRM_SEEDS
+        y_vec = np.zeros(4, dtype=np.float64)
+        y_map = {("screened", "moderate", s, 109): y_vec for s in seeds}
+
+        def _run_order(mse_t: float, mse_q: float, mse_c: float) -> tuple[dict[str, lgr_read.EffectResult], set[str]]:
+            out: list[lgr_read.SeedOutcome] = []
+            pr: dict[tuple[str, str, str, int, int], np.ndarray] = {}
+            for s in seeds:
+                for reg in ("noise", "moderate", "strong"):
+                    fh = f"fh22_{reg}_{s}"
+                    hh = f"hh22_{reg}_{s}"
+                    out.append(
+                        lgr_read.SeedOutcome(
+                            g00_can, "screened", reg, s, fh, "ok", mse=1.01, ratio=1.01,
+                            share=None if reg == "noise" else 0.10, heldout_sha256=hh,
+                        )
+                    )
+                    for cell_can, mod_m in ((t_can, mse_t), (q_can, mse_q), (c_can, mse_c)):
+                        mv = mod_m if reg == "moderate" else 1.01
+                        out.append(
+                            lgr_read.SeedOutcome(
+                                cell_can, "screened", reg, s, fh, "ok", mse=mv, ratio=mv,
+                                share=None if reg == "noise" else 0.40, heldout_sha256=hh,
+                            )
+                        )
+                        if reg == "moderate":
+                            pr[(cell_can, "screened", "moderate", s, 109)] = np.full(4, math.sqrt(mod_m))
+            verdicts = lgr_read.evaluate_exploratory_verdicts(
+                out,
+                cell_generators={t_can: ("screened",), q_can: ("screened",), c_can: ("screened",)},
+                control_for_generator={"screened": g00_can},
+            )
+            ev = lgr_read.evaluate_frozen_effects(
+                (tiers_eff, relax_eff), out, y_test_by_fold=y_map, pred_by_outcome=pr
+            )
+            ev_map = {r.spec.effect_id: r for r in ev}
+            leads = {
+                ld.lead_id
+                for ld in lgr_read.select_discovery_leads(verdicts, effect_results=ev)
+                if ld.kind == "effect"
+            }
+            return ev_map, leads
+
+        ev_fwd, leads_fwd = _run_order(0.60, 0.80, 1.00)
+        self.assertAlmostEqual(ev_fwd[tiers_eff.effect_id].summary.mean, 0.20, places=12)
+        self.assertAlmostEqual(ev_fwd[relax_eff.effect_id].summary.mean, 0.20, places=12)
+        self.assertEqual(leads_fwd, {tiers_eff.effect_id, relax_eff.effect_id})
+
+        ev_rev, leads_rev = _run_order(1.00, 0.80, 0.60)
+        self.assertAlmostEqual(ev_rev[tiers_eff.effect_id].summary.mean, -0.20, places=12)
+        self.assertAlmostEqual(ev_rev[relax_eff.effect_id].summary.mean, -0.20, places=12)
+        self.assertEqual(leads_rev, set())
+
+    def test_joint_criteria(self) -> None:
+        # A4 rev 5 4.8.2 required test:
+        # Frozen conjunctions topk_supported (k-vs-rk AND k-vs-none) and gatv2_supported
+        # (gv2-vs-mean AND gv2-vs-none). One-win-only is NEVER supported; both wins give supported.
+        # In replication, a conjunction replicates ONLY if BOTH pairs replicate under Holm!
+        effects = lgr_read.build_a4_effect_list(generators=("screened",), regimes=("moderate",))
+        by_eid = {e.effect_id: e for e in effects}
+        k2_rk2 = by_eid["PkgJ:topk:A11.k2_vs_rk2:screened:moderate"]
+        k2_none = by_eid["PkgJ:topk:A11.k2_vs_none:screened:moderate"]
+        gv2_mean = by_eid["PkgJ:gatv2:A11.G=c.pr.a0.e0.gv2_vs_mean:screened:moderate"]
+        gv2_none = by_eid["PkgJ:gatv2:A11.G=c.pr.a0.e0.gv2_vs_none:screened:moderate"]
+
+        g00_can = lgr.canonical_string(lgr.V1)
+        seeds = lgr_read.CONFIRM_SEEDS
+        y_vec = np.zeros(4, dtype=np.float64)
+        y_map = {("screened", "moderate", s, 109): y_vec for s in seeds}
+
+        def _disc_leads(
+            mse_k2: float, mse_rk2: float, mse_none: float, mse_gv2: float, mse_mean: float
+        ) -> tuple[lgr_read.LeadSpec, ...]:
+            cell_mses = {
+                k2_rk2.cell_a_canonical: mse_k2,
+                k2_none.cell_b_canonical: mse_none,
+                gv2_mean.cell_a_canonical: mse_gv2,
+                gv2_mean.cell_b_canonical: mse_mean,
+            }
+            rk2_can = k2_rk2.cell_b_canonical
+            out: list[lgr_read.SeedOutcome] = []
+            pr: dict[tuple[str, str, str, int, int], np.ndarray] = {}
+            for s in seeds:
+                for reg in ("noise", "moderate", "strong"):
+                    fh = f"fjc_{reg}_{s}"
+                    hh = f"hjc_{reg}_{s}"
+                    out.append(
+                        lgr_read.SeedOutcome(
+                            g00_can, "screened", reg, s, fh, "ok", mse=1.01, ratio=1.01,
+                            share=None if reg == "noise" else 0.10, heldout_sha256=hh,
+                        )
+                    )
+                    for can, mod_m in cell_mses.items():
+                        mv = mod_m if reg == "moderate" else 1.01
+                        out.append(
+                            lgr_read.SeedOutcome(
+                                can, "screened", reg, s, fh, "ok", mse=mv, ratio=mv,
+                                share=None if reg == "noise" else 0.40, heldout_sha256=hh,
+                            )
+                        )
+                        if reg == "moderate":
+                            pr[(can, "screened", "moderate", s, 109)] = np.full(4, math.sqrt(mod_m))
+                    if reg == "moderate":
+                        out.extend(
+                            lgr_read.SeedOutcome(
+                                rk2_can, "screened", reg, s, fh, "ok", mse=mse_rk2, ratio=mse_rk2,
+                                share=0.40, heldout_sha256=hh, draw=d_i,
+                            )
+                            for d_i in range(3)
+                        )
+                        pr[(rk2_can, "screened", "moderate", s, 109)] = np.full(4, math.sqrt(mse_rk2))
+                    else:
+                        out.append(
+                            lgr_read.SeedOutcome(
+                                rk2_can, "screened", reg, s, fh, "ok", mse=1.01, ratio=1.01,
+                                share=None if reg == "noise" else 0.40, heldout_sha256=hh,
+                            )
+                        )
+            verdicts = lgr_read.evaluate_exploratory_verdicts(
+                lgr_read.average_draw_outcomes(out),
+                cell_generators={**dict.fromkeys(cell_mses, ("screened",)), rk2_can: ("screened",)},
+                control_for_generator={"screened": g00_can},
+            )
+            ev = lgr_read.evaluate_frozen_effects(
+                (k2_rk2, k2_none, gv2_mean, gv2_none), out, y_test_by_fold=y_map, pred_by_outcome=pr
+            )
+            return lgr_read.select_discovery_leads(verdicts, effect_results=ev)
+
+        # Case 1: top-k ties rk2 while beating none; gv2 beats none while tying mean -> NEITHER supported!
+        leads_one_win = _disc_leads(mse_k2=0.75, mse_rk2=0.75, mse_none=1.00, mse_gv2=0.75, mse_mean=0.75)
+        self.assertFalse(lgr_read.topk_supported(leads_one_win, "A11", "screened", "k2"))
+        self.assertFalse(lgr_read.gatv2_supported(leads_one_win, "A11", "screened", "c"))
+
+        # Case 2: reverse one-win-only (k2 beats rk2, ties none; gv2 beats mean, ties none) -> NEITHER supported!
+        leads_other_win = _disc_leads(mse_k2=0.75, mse_rk2=1.00, mse_none=0.75, mse_gv2=0.75, mse_mean=1.00)
+        self.assertFalse(lgr_read.topk_supported(leads_other_win, "A11", "screened", "k2"))
+        self.assertFalse(lgr_read.gatv2_supported(leads_other_win, "A11", "screened", "c"))
+
+        # Case 3: BOTH wins for top-k AND BOTH wins for gatv2 -> BOTH supported!
+        leads_both = _disc_leads(mse_k2=0.60, mse_rk2=0.85, mse_none=1.00, mse_gv2=0.60, mse_mean=0.85)
+        self.assertTrue(lgr_read.topk_supported(leads_both, "A11", "screened", "k2"))
+        self.assertTrue(lgr_read.gatv2_supported(leads_both, "A11", "screened", "c"))
+        disc_jc = {d.spec.criterion_id: d for d in lgr_read.evaluate_joint_criteria_discovery(leads_both)}
+        self.assertTrue(disc_jc["topk_supported:A11:screened:k2"].supported)
+        self.assertTrue(disc_jc["gatv2_supported:A11:screened:c:pr.a0.e0"].supported)
+
+        # Case 4: Cross-(N, AB, EA) mismatch on G=t (one cell wins gv2_vs_mean, ANOTHER wins gv2_vs_none) -> NOT supported!
+        t_mean_a = by_eid["PkgJ:gatv2:A11.G=t.pr.a0.e0.gv2_vs_mean:screened:moderate"]
+        t_none_b = by_eid["PkgJ:gatv2:A11.G=t.x.a1.e1.gv2_vs_none:screened:moderate"]
+        cross_stem_leads = (
+            lgr_read.LeadSpec(
+                t_mean_a.effect_id, "effect", "gatv2", t_mean_a.cell_a_canonical, t_mean_a.cell_b_canonical,
+                "screened", "moderate", "held_out_mse", 1, 0.2, 0.1, 0.3,
+            ),
+            lgr_read.LeadSpec(
+                t_none_b.effect_id, "effect", "gatv2", t_none_b.cell_a_canonical, t_none_b.cell_b_canonical,
+                "screened", "moderate", "held_out_mse", 1, 0.2, 0.1, 0.3,
+            ),
+        )
+        self.assertFalse(lgr_read.gatv2_supported(cross_stem_leads, "A11", "screened", "t"))
+
+        # Replication under Holm: conjunction replicates ONLY if BOTH pairs replicate under Holm!
+        eff_leads = tuple(ld for ld in leads_both if ld.kind == "effect")
+        eff_sha = lgr_read.effects_sha256(lgr_read.build_a4_effect_list())
+        both_digests = {"PkgH": "a" * 64, "PkgJ": "c" * 64}
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "jc_rep"
+            sealed = lgr_read.seal_lead_list(
+                sdir, eff_leads, effects_sha256=eff_sha, discovery_bundle_digests=both_digests
+            )
+            # In replication: gv2 beats BOTH mean and none; k2 beats none ONLY (ties rk2) ->
+            # gatv2_supported replicates, topk_supported does NOT!
+            rep_out: list[lgr_read.SeedOutcome] = []
+            for s in lgr_read.REPLICATION_SEEDS:
+                fh = f"fjc_rep_{s}"
+                hh = f"hjc_rep_{s}"
+                rep_out.append(lgr_read.SeedOutcome(k2_rk2.cell_a_canonical, "screened", "moderate", s, fh, "ok", mse=0.60, heldout_sha256=hh))
+                rep_out.extend(
+                    lgr_read.SeedOutcome(k2_rk2.cell_b_canonical, "screened", "moderate", s, fh, "ok", mse=0.60, heldout_sha256=hh, draw=d_i)
+                    for d_i in range(3)
+                )
+                rep_out.append(lgr_read.SeedOutcome(k2_none.cell_b_canonical, "screened", "moderate", s, fh, "ok", mse=1.00, heldout_sha256=hh))
+                rep_out.append(lgr_read.SeedOutcome(gv2_mean.cell_a_canonical, "screened", "moderate", s, fh, "ok", mse=0.60, heldout_sha256=hh))
+                rep_out.append(lgr_read.SeedOutcome(gv2_mean.cell_b_canonical, "screened", "moderate", s, fh, "ok", mse=0.90, heldout_sha256=hh))
+            rep = lgr_read.evaluate_replication(
+                sdir,
+                expected_sha256=sealed.lead_list_sha256,
+                evidence=lgr_read.ReplicationEvidence(effect_outcomes=rep_out),
+            )
+            self.assertFalse(lgr_read.topk_supported(rep, "A11", "screened", "k2"))
+            self.assertTrue(lgr_read.gatv2_supported(rep, "A11", "screened", "c"))
+            rep_jc = {d.spec.criterion_id: d for d in rep.joint_criteria}
+            self.assertFalse(rep_jc["topk_supported:A11:screened:k2"].supported)
+            self.assertTrue(rep_jc["gatv2_supported:A11:screened:c:pr.a0.e0"].supported)
+
+    def test_lead_training_fold(self) -> None:
+        # A4 rev 5 4.8.3 required test: identical held-out bytes (same heldout_sha256), different
+        # training-fold digests (different fold_sha256), and an otherwise positive effect give
+        # fold_mismatch and NO lead (in discovery and replication alike)!
+        effects = lgr_read.build_a4_effect_list(generators=("screened",), regimes=("moderate",))
+        eff = next(e for e in effects if e.effect_id == "PkgJ:graph:A11.G=t_vs_c:screened:moderate")
+        g00_can = lgr.canonical_string(lgr.V1)
+        seeds = lgr_read.CONFIRM_SEEDS
+
+        verdicts = lgr_read.evaluate_exploratory_verdicts(
+            self._make_cell_and_ctrl_outcomes(
+                eff.cell_a_canonical, g00_can, ("screened",), seeds, noise_ratio=1.01, ctrl_noise_ratio=1.01
+            ),
+            cell_generators={eff.cell_a_canonical: ("screened",)},
+            control_for_generator={"screened": g00_can},
+        )
+        x_te = np.array([[1.0, 2.0], [3.0, 4.0]], dtype=np.float64)
+        y_te = np.array([1.0, 2.0], dtype=np.float64)
+        same_hh = lgr_read.heldout_digest(x_te, y_te)
+        outcomes: list[lgr_read.SeedOutcome] = []
+        preds: dict[tuple[str, str, str, int, int], np.ndarray] = {}
+        y_map: dict[tuple[str, str, int, int], np.ndarray] = {}
+        for s in seeds:
+            # Identical held-out digest, DIFFERENT training-fold digests!
+            outcomes.append(
+                lgr_read.SeedOutcome(
+                    eff.cell_a_canonical, "screened", "moderate", s, f"train_fold_A_{s}", "ok",
+                    mse=0.50, heldout_sha256=same_hh,
+                )
+            )
+            outcomes.append(
+                lgr_read.SeedOutcome(
+                    eff.cell_b_canonical, "screened", "moderate", s, f"train_fold_B_{s}", "ok",
+                    mse=1.00, heldout_sha256=same_hh,
+                )
+            )
+            preds[(eff.cell_a_canonical, "screened", "moderate", s, 109)] = y_te + 0.70710678
+            preds[(eff.cell_b_canonical, "screened", "moderate", s, 109)] = y_te + 1.0
+            y_map[("screened", "moderate", s, 109)] = y_te
+
+        res = lgr_read.evaluate_frozen_effects(
+            (eff,), outcomes, y_test_by_fold=y_map, pred_by_outcome=preds
+        )[0]
+        self.assertEqual(res.pairing_label, "fold_mismatch")
+        self.assertEqual(res.summary.status, "fold_mismatch")
+        self.assertEqual(res.tie_readings, ())
+        eff_leads = [
+            ld for ld in lgr_read.select_discovery_leads(verdicts, effect_results=(res,)) if ld.kind == "effect"
+        ]
+        self.assertEqual(eff_leads, [])
+
+        # Same training-fold mismatch during replication is also refused with fold_mismatch!
+        lead = lgr_read.LeadSpec(
+            lead_id=eff.effect_id,
+            kind="effect",
+            family=eff.family,
+            cell=eff.cell_a_canonical,
+            comparator=eff.cell_b_canonical,
+            generator=eff.generator,
+            regime=eff.regime,
+            response=eff.response,
+            expected_sign=1,
+            discovery_estimate=0.5,
+            discovery_ci_low=0.4,
+            discovery_ci_high=0.6,
+            fit_key_support=lgr_read.effect_fit_key_support(
+                eff.cell_a_canonical, eff.cell_b_canonical, eff.generator, eff.regime
+            ),
+        )
+        rep_out = [
+            lgr_read.SeedOutcome(
+                o.cell, o.generator, o.regime, o.seed + 10, o.fold_sha256, o.status,
+                mse=o.mse, heldout_sha256=o.heldout_sha256,
+            )
+            for o in outcomes
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "fold_mm_rep"
+            sealed = lgr_read.seal_lead_list(
+                sdir,
+                (lead,),
+                effects_sha256=lgr_read.effects_sha256(lgr_read.build_a4_effect_list()),
+                discovery_bundle_digests={"PkgH": "a" * 64, "PkgJ": "c" * 64},
+            )
+            with self.assertRaisesRegex(lgr_read.LeadListError, "fold_mismatch"):
+                lgr_read.evaluate_replication(
+                    sdir,
+                    expected_sha256=sealed.lead_list_sha256,
+                    evidence=lgr_read.ReplicationEvidence(effect_outcomes=rep_out),
+                )
 
     def test_fleet_confirmation_seeds(self) -> None:
         # A4 rev 3 4.8.8 required test: every fleet confirmation runs on fresh seeds 31-40;

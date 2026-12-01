@@ -40,6 +40,7 @@ STATUS_NOT_APPLICABLE = "not_applicable"
 STATUS_NO_ELIGIBLE_EDGE = "not_applicable_no_eligible_edge"
 STATUS_DIFF_HELDOUT = "not_applicable_different_heldout"
 STATUS_HELDOUT_MISMATCH = "heldout_mismatch"
+STATUS_FOLD_MISMATCH = "fold_mismatch"
 
 INTERVAL_LABEL_POINTWISE_95 = "pointwise_unadjusted_95pct_t"
 MIN_INTERVAL_SEEDS = 3
@@ -1249,6 +1250,7 @@ _H_VARIANTS: Mapping[str, tuple[str, ...]] = MappingProxyType({
 _IDENTITY_ZERO_SUMMARY = PairedSummary(0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, STATUS_IDENTITY_ZERO)
 _NOT_APPLICABLE_SUMMARY = PairedSummary(0, None, None, None, None, None, 0, STATUS_NOT_APPLICABLE)
 _HELDOUT_MISMATCH_SUMMARY = PairedSummary(0, None, None, None, None, None, 0, STATUS_HELDOUT_MISMATCH)
+_FOLD_MISMATCH_SUMMARY = PairedSummary(0, None, None, None, None, None, 0, STATUS_FOLD_MISMATCH)
 
 
 @dataclass(frozen=True)
@@ -1690,6 +1692,7 @@ class EffectSpec:
     response: str = EFFECT_RESPONSE_MSE
     pairing: str = EFFECT_PAIRING_SHARED
     analysis_stage: int = 1
+    label: str = ""
 
     def __post_init__(self) -> None:
         if not (math.isfinite(self.weight_a) and math.isfinite(self.weight_b)):
@@ -1723,12 +1726,13 @@ def _effect_entry(
     ep_b: tuple[str, Mapping[str, str], int],
     panel: tuple[str, str],
     *,
-    analysis_stage: int = 1,
+    stage_label: tuple[int, str] = (1, ""),
 ) -> EffectSpec:
     effect_id, package, family = meta
     name_a, lv_a, b_a = ep_a
     name_b, lv_b, b_b = ep_b
     gen, reg = panel
+    analysis_stage, label = stage_label
     pairing = (
         EFFECT_PAIRING_DIFFERENT
         if (family == "size" and gen == "known1hop")
@@ -1748,6 +1752,7 @@ def _effect_entry(
         regime=reg,
         pairing=pairing,
         analysis_stage=analysis_stage,
+        label=label,
     )
 
 
@@ -1783,7 +1788,7 @@ def _a4_h_effects(gen: str, reg: str) -> list[EffectSpec]:
     ]
     h_variants.extend(
         (f"H*.G={g}", lgr.make_levels(HSTAR_LEVELS, G=g))
-        for g in ("c", "none", "zero", "q", "m")
+        for g in ("c", "none", "zero", "m")
         if g not in _SCREENED_ONLY_G or gen in lgr.SCREENED_LIKE
     )
     for var_name, var_lv in h_variants:
@@ -1793,6 +1798,28 @@ def _a4_h_effects(gen: str, reg: str) -> list[EffectSpec]:
                 (var_name, var_lv, 109),
                 ("H*", HSTAR_LEVELS, 109),
                 (gen, reg),
+            )
+        )
+    # A4 rev 5 4.8.2: H22 tiers (A=H* vs B=H*.G=q) and H26 relax (A=H*.G=q vs B=H*.G=c).
+    if gen in lgr.SCREENED_LIKE:
+        hstar_q = lgr.make_levels(HSTAR_LEVELS, G="q")
+        hstar_c = lgr.make_levels(HSTAR_LEVELS, G="c")
+        out.append(
+            _effect_entry(
+                (f"PkgH:tiers:t_vs_q_with_N_B:{gen}:{reg}", "PkgH", "tiers"),
+                ("H*", HSTAR_LEVELS, 109),
+                ("H*.G=q", hstar_q, 109),
+                (gen, reg),
+                stage_label=(1, "t vs q (with N, B)"),
+            )
+        )
+        out.append(
+            _effect_entry(
+                (f"PkgH:relax:H*.G=q_vs_H*.G=c:{gen}:{reg}", "PkgH", "relax"),
+                ("H*.G=q", hstar_q, 109),
+                ("H*.G=c", hstar_c, 109),
+                (gen, reg),
+                stage_label=(1, "q vs c"),
             )
         )
     # A4 rev 3 4.8.2: decoder (H*.R=mlp.S=s0 vs H*) and shrink (H24.{w1,w10,w100,xs} vs H*.R=mlp.S=s0).
@@ -1904,7 +1931,7 @@ def _a4_j_attn_effects(gen: str, reg: str) -> list[EffectSpec]:
                                 (e0_name, e0_lv, 109),
                                 (base_name, base_lv, 109),
                                 (gen, reg),
-                                analysis_stage=1,
+                                stage_label=(1, ""),
                             )
                         )
                     e1_lv = lgr.canonicalize(lgr.make_levels(e0_lv, EA="e1"))
@@ -1915,7 +1942,7 @@ def _a4_j_attn_effects(gen: str, reg: str) -> list[EffectSpec]:
                             (e1_name, e1_lv, 109),
                             (e0_name, e0_lv, 109),
                             (gen, reg),
-                            analysis_stage=2,
+                            stage_label=(2, ""),
                         )
                     )
     return [*attn_specs, *ea_specs]
@@ -1939,12 +1966,52 @@ def _a4_j_topk_effects(gen: str, reg: str) -> list[EffectSpec]:
     return out
 
 
+def _a4_j_gatv2_effects(gen: str, reg: str) -> list[EffectSpec]:
+    """A4 rev 5 4.8.2: gatv2 pairs (SC=gv2 vs SC=mean and vs G=none) at same arch/G/N/AB/EA."""
+    out: list[EffectSpec] = []
+    ea_vals = lgr.FACTORS["EA"] if gen in lgr.SCREENED_LIKE else ("e0",)
+    for g_val in ("c", "t"):
+        seen_gv2: set[str] = set()
+        for n_val in lgr.FACTORS["N"]:
+            for ab_val in lgr.FACTORS["AB"]:
+                for ea_val in ea_vals:
+                    gv2_lv = lgr.canonicalize(
+                        lgr.make_levels(
+                            E="l6", R="lin", G=g_val, N=n_val, AB=ab_val, SC="gv2", EA=ea_val
+                        )
+                    )
+                    gv2_can = lgr.canonical_string(gv2_lv)
+                    if gv2_can in seen_gv2:
+                        continue
+                    seen_gv2.add(gv2_can)
+                    stem = f"A11.G={gv2_lv['G']}.{gv2_lv['N']}.{gv2_lv['AB']}.{gv2_lv['EA']}"
+                    mean_lv = lgr.canonicalize(lgr.make_levels(gv2_lv, SC="mean"))
+                    none_lv = lgr.canonicalize(lgr.make_levels(gv2_lv, G="none"))
+                    out.append(
+                        _effect_entry(
+                            (f"PkgJ:gatv2:{stem}.gv2_vs_mean:{gen}:{reg}", "PkgJ", "gatv2"),
+                            (f"{stem}.gv2", gv2_lv, 109),
+                            (f"{stem}.mean", mean_lv, 109),
+                            (gen, reg),
+                        )
+                    )
+                    out.append(
+                        _effect_entry(
+                            (f"PkgJ:gatv2:{stem}.gv2_vs_none:{gen}:{reg}", "PkgJ", "gatv2"),
+                            (f"{stem}.gv2", gv2_lv, 109),
+                            ("A11.G=none", none_lv, 109),
+                            (gen, reg),
+                        )
+                    )
+    return out
+
+
 def build_a4_effect_list(
     *,
     generators: Sequence[str] = lgr.A3_GENERATORS,
     regimes: Sequence[str] = lgr.REGIMES,
 ) -> tuple[EffectSpec, ...]:
-    """Generate the complete frozen A4 rev 4 effect list (section 4.8.1-4.8.2)."""
+    """Generate the complete frozen A4 rev 5 effect list (section 4.8.1-4.8.2)."""
     all_effects: list[EffectSpec] = []
     for gen in generators:
         if gen not in lgr.A3_GENERATORS:
@@ -1955,6 +2022,7 @@ def build_a4_effect_list(
             all_effects.extend(_a4_h_effects(gen, reg))
             all_effects.extend(_a4_j_arch_graph_var_size_effects(gen, reg))
             all_effects.extend(_a4_j_topk_effects(gen, reg))
+            all_effects.extend(_a4_j_gatv2_effects(gen, reg))
             all_effects.extend(_a4_j_attn_effects(gen, reg))
     return tuple(all_effects)
 
@@ -2012,6 +2080,7 @@ def _parse_effect_spec(raw: Mapping[str, object]) -> EffectSpec:
             response=str(raw["response"]),
             pairing=str(raw.get("pairing", EFFECT_PAIRING_SHARED)),
             analysis_stage=int(cast(int, raw["analysis_stage"])),
+            label=str(raw.get("label", "")),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise LeadListError(f"malformed effect entry: {exc}") from exc
@@ -2071,15 +2140,18 @@ def _is_different_heldout_effect(spec: EffectSpec) -> bool:
     )
 
 
-def _pair_has_heldout_mismatch(
+def _pair_mismatch_status(
     ra: SeedOutcome,
     rb: SeedOutcome,
     *,
     same_size: bool,
-) -> bool:
-    if same_size and ra.fold_sha256 != rb.fold_sha256:
-        return True
-    return not ra.heldout_sha256 or ra.heldout_sha256 != rb.heldout_sha256
+) -> str | None:
+    """Return 'heldout_mismatch' or 'fold_mismatch' when a pair violates A4 rev 5 4.8.3 pairing."""
+    if not ra.heldout_sha256 or ra.heldout_sha256 != rb.heldout_sha256:
+        return STATUS_HELDOUT_MISMATCH
+    if same_size and (not ra.fold_sha256 or ra.fold_sha256 != rb.fold_sha256):
+        return STATUS_FOLD_MISMATCH
+    return None
 
 
 @dataclass(frozen=True)
@@ -2172,7 +2244,7 @@ def _derive_effect_tie_readings(
     """Compute J11 tie reading on an effect's own A vs B forecasts (per-draw before aggregation)."""
     if pairing_label == EFFECT_PAIRING_DIFFERENT:
         return STATUS_DIFF_HELDOUT, ()
-    if pairing_label == STATUS_HELDOUT_MISMATCH:
+    if pairing_label in (STATUS_HELDOUT_MISMATCH, STATUS_FOLD_MISMATCH):
         return STATUS_NOT_APPLICABLE, ()
     if forecasts.y_test_by_fold is None or not seeds:
         return STATUS_NOT_EVALUABLE, ()
@@ -2200,8 +2272,12 @@ def _evaluate_weighted_effect_pairs(
         ra, rb = rows_a[seed], rows_b[seed]
         _validate_pair_record(ra, seed, spec.generator, spec.regime, spec.cell_a_sample_size)
         _validate_pair_record(rb, seed, spec.generator, spec.regime, spec.cell_b_sample_size)
-        if not diff_heldout and _pair_has_heldout_mismatch(ra, rb, same_size=same_size):
-            return _HELDOUT_MISMATCH_SUMMARY, STATUS_HELDOUT_MISMATCH, n_failed
+        if not diff_heldout:
+            mismatch = _pair_mismatch_status(ra, rb, same_size=same_size)
+            if mismatch == STATUS_HELDOUT_MISMATCH:
+                return _HELDOUT_MISMATCH_SUMMARY, STATUS_HELDOUT_MISMATCH, n_failed
+            if mismatch == STATUS_FOLD_MISMATCH:
+                return _FOLD_MISMATCH_SUMMARY, STATUS_FOLD_MISMATCH, n_failed
         if ra.status != STATUS_OK or rb.status != STATUS_OK:
             n_failed += 1
             continue
@@ -2435,14 +2511,21 @@ def build_a4_coverage_specs() -> Mapping[str, SuggestionCoverageSpec]:
         SuggestionCoverageSpec("H16", (), (), ("head_only_mse", "oracle_mse")),
         SuggestionCoverageSpec("H19", (_eff_cell(lgr.make_levels(hstar, G="c")), _eff_cell(hstar), _eff_cell(lgr.make_levels(hstar, G="none")))),
         SuggestionCoverageSpec("H20", (_eff_cell(lgr.make_levels(hstar, R="rml")),), (_eff_req("h_variant", lgr.make_levels(hstar, R="rml"), hstar),)),
-        SuggestionCoverageSpec("H22", (_eff_cell(lgr.make_levels(hstar, G="q"), 109, scr),), (_eff_req("h_variant", lgr.make_levels(hstar, G="q"), hstar, generators=scr),)),
+        SuggestionCoverageSpec("H22", (_eff_cell(lgr.make_levels(hstar, G="q"), 109, scr),), (_eff_req("tiers", hstar, lgr.make_levels(hstar, G="q"), generators=scr),)),
         SuggestionCoverageSpec(
             "H24",
             tuple(_eff_cell(lgr.make_levels(hstar, R="mlp", S=s)) for s in ("w1", "w10", "w100", "xs")),
             (_eff_req("decoder", H24_BASE_LEVELS, hstar), _eff_req("shrink", lgr.make_levels(hstar, R="mlp", S="xs"), H24_BASE_LEVELS)),
             ("cf.ridge", "H24.xs", "H24.xr"),
         ),
-        SuggestionCoverageSpec("H26", (_eff_cell(lgr.make_levels(hstar, G="m")),), (_eff_req("h_variant", lgr.make_levels(hstar, G="m"), hstar),)),
+        SuggestionCoverageSpec(
+            "H26",
+            (_eff_cell(lgr.make_levels(hstar, G="m")), _eff_cell(lgr.make_levels(hstar, G="q"), 109, scr)),
+            (
+                _eff_req("relax", lgr.make_levels(hstar, G="q"), lgr.make_levels(hstar, G="c"), generators=scr),
+                _eff_req("h_variant", lgr.make_levels(hstar, G="m"), hstar),
+            ),
+        ),
         SuggestionCoverageSpec("H28", (_eff_cell(hstar, 218), _eff_cell(hstar, 436)), (_eff_req("size", hstar, hstar, sizes=(218, 109)), _eff_req("size", hstar, hstar, sizes=(436, 109)))),
         SuggestionCoverageSpec("H31", (_eff_cell(lgr.make_levels(hstar, EW="u1")),), (_eff_req("h_variant", lgr.make_levels(hstar, EW="u1"), hstar),)),
         SuggestionCoverageSpec("J2", (_eff_cell(a11_m),), (_eff_req("arch", a11_m, lgr.make_levels(G="m")),)),
@@ -2458,7 +2541,14 @@ def build_a4_coverage_specs() -> Mapping[str, SuggestionCoverageSpec]:
         SuggestionCoverageSpec("J18", (_eff_cell(a11_k2, 109, scr), _eff_cell(a11_rk2, 109, scr)), (_eff_req("topk", a11_k2, a11_rk2, generators=scr), _eff_req("topk", a11_k2, a11_none, generators=scr))),
         SuggestionCoverageSpec("J19", (_eff_cell(a11_k3, 109, scr), _eff_cell(a11_rk3, 109, scr)), (_eff_req("topk", a11_k3, a11_rk3, generators=scr), _eff_req("topk", a11_k3, a11_none, generators=scr))),
         SuggestionCoverageSpec("J20", (_eff_cell(lgr.make_levels(a11_c, G="q"), 109, scr),), (_eff_req("graph", lgr.make_levels(a11_c, G="q"), a11_c, generators=scr),)),
-        SuggestionCoverageSpec("J21", (_eff_cell(lgr.make_levels(a11_c, SC="mean")), _eff_cell(lgr.make_levels(a11_c, SC="gv2")), _eff_cell(lgr.make_levels(a11_c, SC="sig")))),
+        SuggestionCoverageSpec(
+            "J21",
+            (_eff_cell(lgr.make_levels(a11_c, SC="mean")), _eff_cell(lgr.make_levels(a11_c, SC="gv2")), _eff_cell(lgr.make_levels(a11_c, SC="sig"))),
+            (
+                _eff_req("gatv2", lgr.make_levels(a11_c, SC="gv2"), lgr.make_levels(a11_c, SC="mean")),
+                _eff_req("gatv2", lgr.make_levels(a11_c, SC="gv2"), a11_none),
+            ),
+        ),
         SuggestionCoverageSpec("J22", (_eff_cell(lgr.make_levels(A11T_LEVELS, AN="rfz")), _eff_cell(lgr.make_levels(A11T_LEVELS, AN="rjt"))), (_eff_req("var", lgr.make_levels(A11T_LEVELS, AN="rjt"), A11T_LEVELS),), ("R1", "L.par", "L.rand", "L.all")),
         SuggestionCoverageSpec("J26", (_eff_cell(lgr.make_levels(A11T_LEVELS, NE="n1")),), (_eff_req("var", lgr.make_levels(A11T_LEVELS, NE="n1"), A11T_LEVELS),)),
         SuggestionCoverageSpec("J27", (_eff_cell(lgr.make_levels(A11T_LEVELS, RN="r1")),), (_eff_req("var", lgr.make_levels(A11T_LEVELS, RN="r1"), A11T_LEVELS),)),
@@ -3573,6 +3663,194 @@ def verify_fleet_confirmation_unit(unit: _WorkUnitLike) -> None:
 
 
 @dataclass(frozen=True)
+class JointCriterionSpec:
+    """Frozen A4 rev 5 4.8.2 conjunction criterion (topk_supported / gatv2_supported)."""
+
+    criterion_id: str
+    family: str
+    arch: str
+    generator: str
+    variant: str
+    sub_key: str
+    pair_effect_ids: tuple[str, str]
+
+
+@dataclass(frozen=True)
+class JointCriterionDecision:
+    """Discovery or Holm-replication decision for one frozen A4 rev 5 conjunction."""
+
+    spec: JointCriterionSpec
+    stage: str
+    supported: bool
+    satisfied_effect_ids: tuple[str, ...]
+    missing_effect_ids: tuple[str, ...]
+
+
+def _topk_joint_criteria_for_gen(gen: str) -> list[JointCriterionSpec]:
+    if gen not in lgr.SCREENED_LIKE:
+        return []
+    return [
+        JointCriterionSpec(
+            criterion_id=f"topk_supported:{arch_name}:{gen}:{k_val}",
+            family="topk",
+            arch=arch_name,
+            generator=gen,
+            variant=k_val,
+            sub_key="",
+            pair_effect_ids=(
+                f"PkgJ:topk:{arch_name}.{k_val}_vs_r{k_val}:{gen}:moderate",
+                f"PkgJ:topk:{arch_name}.{k_val}_vs_none:{gen}:moderate",
+            ),
+        )
+        for arch_name in PACKAGE_J_ARCHS
+        for k_val in ("k2", "k3")
+    ]
+
+
+def _gatv2_joint_criteria_for_gen(gen: str) -> list[JointCriterionSpec]:
+    out: list[JointCriterionSpec] = []
+    ea_vals = lgr.FACTORS["EA"] if gen in lgr.SCREENED_LIKE else ("e0",)
+    for g_val in ("c", "t"):
+        seen: set[str] = set()
+        for n_val in lgr.FACTORS["N"]:
+            for ab_val in lgr.FACTORS["AB"]:
+                for ea_val in ea_vals:
+                    lv = lgr.canonicalize(
+                        lgr.make_levels(
+                            E="l6", R="lin", G=g_val, N=n_val, AB=ab_val, SC="gv2", EA=ea_val
+                        )
+                    )
+                    can = lgr.canonical_string(lv)
+                    if can in seen:
+                        continue
+                    seen.add(can)
+                    sub_key = f"{lv['N']}.{lv['AB']}.{lv['EA']}"
+                    stem = f"A11.G={lv['G']}.{sub_key}"
+                    out.append(
+                        JointCriterionSpec(
+                            criterion_id=f"gatv2_supported:A11:{gen}:{lv['G']}:{sub_key}",
+                            family="gatv2",
+                            arch="A11",
+                            generator=gen,
+                            variant=lv["G"],
+                            sub_key=sub_key,
+                            pair_effect_ids=(
+                                f"PkgJ:gatv2:{stem}.gv2_vs_mean:{gen}:moderate",
+                                f"PkgJ:gatv2:{stem}.gv2_vs_none:{gen}:moderate",
+                            ),
+                        )
+                    )
+    return out
+
+
+def build_a4_joint_criteria(
+    *,
+    generators: Sequence[str] = lgr.A3_GENERATORS,
+) -> tuple[JointCriterionSpec, ...]:
+    """Enumerate every frozen topk_supported and gatv2_supported conjunction (A4 rev 5 4.8.2)."""
+    out: list[JointCriterionSpec] = []
+    for gen in generators:
+        if gen not in lgr.A3_GENERATORS:
+            raise ValueError(f"unknown generator: {gen!r}")
+        out.extend(_topk_joint_criteria_for_gen(gen))
+        out.extend(_gatv2_joint_criteria_for_gen(gen))
+    return tuple(out)
+
+
+def _eval_joint_specs(
+    specs: Sequence[JointCriterionSpec],
+    stage: str,
+    active_ids: frozenset[str],
+) -> tuple[JointCriterionDecision, ...]:
+    decisions: list[JointCriterionDecision] = []
+    for spec in specs:
+        sat = tuple(eid for eid in spec.pair_effect_ids if eid in active_ids)
+        miss = tuple(eid for eid in spec.pair_effect_ids if eid not in active_ids)
+        decisions.append(JointCriterionDecision(spec, stage, len(miss) == 0, sat, miss))
+    return tuple(decisions)
+
+
+def evaluate_joint_criteria_discovery(
+    leads: Sequence[LeadSpec] | SealedLeadList,
+    *,
+    criteria: Sequence[JointCriterionSpec] | None = None,
+) -> tuple[JointCriterionDecision, ...]:
+    """Evaluate frozen A4 rev 5 conjunctions on discovery leads (both pairs must be leads)."""
+    lead_seq = leads.leads if isinstance(leads, SealedLeadList) else leads
+    active = frozenset(ld.lead_id for ld in lead_seq if ld.kind == "effect")
+    specs = build_a4_joint_criteria() if criteria is None else tuple(criteria)
+    return _eval_joint_specs(specs, "discovery", active)
+
+
+def evaluate_joint_criteria_replication(
+    effect_results: Sequence[HolmLeadResult],
+    *,
+    criteria: Sequence[JointCriterionSpec] | None = None,
+) -> tuple[JointCriterionDecision, ...]:
+    """Evaluate frozen A4 rev 5 conjunctions on Holm replication (both pairs must replicate)."""
+    active = frozenset(r.lead_id for r in effect_results if r.status == "replicated")
+    specs = build_a4_joint_criteria() if criteria is None else tuple(criteria)
+    return _eval_joint_specs(specs, "replication", active)
+
+
+def _active_effect_ids(
+    source: Sequence[LeadSpec] | SealedLeadList | ReplicationReport,
+) -> frozenset[str]:
+    if isinstance(source, ReplicationReport):
+        return frozenset(r.lead_id for r in source.effect_results if r.status == "replicated")
+    lead_seq = source.leads if isinstance(source, SealedLeadList) else source
+    return frozenset(ld.lead_id for ld in lead_seq if ld.kind == "effect")
+
+
+def topk_supported(
+    source: Sequence[LeadSpec] | SealedLeadList | ReplicationReport,
+    arch: str,
+    generator: str,
+    k: str,
+) -> bool:
+    """True iff BOTH k-vs-rk AND k-vs-none are leads (discovery) or Holm-replicated (replication)."""
+    if arch not in PACKAGE_J_ARCHS:
+        raise ValueError(f"unknown Package J arch: {arch!r}")
+    if generator not in lgr.A3_GENERATORS:
+        raise ValueError(f"unknown generator: {generator!r}")
+    if k not in ("k2", "k3"):
+        raise ValueError(f"k must be 'k2' or 'k3', got {k!r}")
+    if generator not in lgr.SCREENED_LIKE:
+        return False
+    active = _active_effect_ids(source)
+    return (
+        f"PkgJ:topk:{arch}.{k}_vs_r{k}:{generator}:moderate" in active
+        and f"PkgJ:topk:{arch}.{k}_vs_none:{generator}:moderate" in active
+    )
+
+
+def gatv2_supported(
+    source: Sequence[LeadSpec] | SealedLeadList | ReplicationReport,
+    arch: str,
+    generator: str,
+    g_level: str,
+    *,
+    sub_key: str | None = None,
+) -> bool:
+    """True iff BOTH gv2-vs-mean AND gv2-vs-none hold for one matched (arch, gen, G, N, AB, EA)."""
+    if arch not in PACKAGE_J_ARCHS:
+        raise ValueError(f"unknown Package J arch: {arch!r}")
+    if generator not in lgr.A3_GENERATORS:
+        raise ValueError(f"unknown generator: {generator!r}")
+    if g_level not in lgr.FACTORS["G"]:
+        raise ValueError(f"unknown G level: {g_level!r}")
+    active = _active_effect_ids(source)
+    for spec in build_a4_joint_criteria(generators=(generator,)):
+        if spec.family != "gatv2" or spec.arch != arch or spec.variant != g_level:
+            continue
+        if sub_key is not None and spec.sub_key != sub_key:
+            continue
+        if all(eid in active for eid in spec.pair_effect_ids):
+            return True
+    return False
+
+
+@dataclass(frozen=True)
 class ReplicationReport:
     """Replication report keeping effect leads (Holm) and cell leads (A3 gates) strictly apart."""
 
@@ -3587,6 +3865,7 @@ class ReplicationReport:
     n_cells_replicated: int
     n_cells_not_replicated: int
     cell_results: tuple[CellReplicationResult, ...]
+    joint_criteria: tuple[JointCriterionDecision, ...] = ()
 
 
 def _is_different_heldout_lead(lead: LeadSpec) -> bool:
@@ -3614,10 +3893,12 @@ def _reconstruct_effect_from_outcomes(
             continue
         _validate_pair_record(ra, s, lead.generator, lead.regime, lead.sample_size_a)
         _validate_pair_record(rb, s, lead.generator, lead.regime, lead.sample_size_b)
-        if not diff_heldout and _pair_has_heldout_mismatch(ra, rb, same_size=same_size):
-            raise LeadListError(
-                f"heldout/fold pairing mismatch for replication lead {lead.lead_id!r} at seed {s}"
-            )
+        if not diff_heldout:
+            mismatch = _pair_mismatch_status(ra, rb, same_size=same_size)
+            if mismatch is not None:
+                raise LeadListError(
+                    f"{mismatch} for replication lead {lead.lead_id!r} at seed {s}"
+                )
         if ra.status != STATUS_OK or rb.status != STATUS_OK:
             continue
         va, vb = _metric_value(ra, "mse"), _metric_value(rb, "mse")
@@ -3736,4 +4017,5 @@ def evaluate_replication(
         n_cells_replicated=n_cell_rep,
         n_cells_not_replicated=len(cell_results) - n_cell_rep,
         cell_results=cell_results,
+        joint_criteria=evaluate_joint_criteria_replication(effect_results),
     )
