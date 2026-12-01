@@ -3,7 +3,7 @@
 Arm 2 keeps Arm 1's folds, horizons, floors, candidate family and Granger and
 neural machinery, and changes the transform: eligible series enter as fractional
 differences of their **represented level** rather than Arm 1's first difference.
-DU-014 (superseding D-110's class filter and percentile cap): every node except
+DU-020 (superseding D-110's class filter and percentile cap): every node except
 the headline price index is eligible, ``L_max`` is the 1990+ADF ceiling 92, and
 the training label stays Arm 1's inflation, pi^h.  Headline CPI
 (:data:`ARM1_INFLATION_SERIES`) is already that inflation: its node is the
@@ -98,7 +98,7 @@ ADF_MIN_OBSERVATIONS: Final[int] = 28
 #: V-7 freeze window length in months (1990-01 through 1999-12).
 FREEZE_WINDOW_MONTHS: Final[int] = 120
 
-#: DU-014's lookback cap: freeze window minus the ADF observation floor.
+#: DU-020's lookback cap: freeze window minus the ADF observation floor.
 L_MAX: Final[int] = FREEZE_WINDOW_MONTHS - ADF_MIN_OBSERVATIONS
 
 #: Headline CPI. Arm 1 already stores its inflation representation, so the FFD
@@ -114,7 +114,7 @@ _MAX_WEIGHT_TERMS: Final[int] = 100_000
 
 #: The freeze document's one-sentence statement of the rule it implements.
 _RULE: Final[str] = (
-    "A-6.3 steps 1-3 as recorded in DU-014: CPIAUCNS is held at Arm 1's log change "
+    "A-6.3 steps 1-3 as recorded in DU-020: CPIAUCNS is held at Arm 1's log change "
     "and is not searched; step 1 measures each other series' natural d* and l* as the "
     "smallest grid d whose ADF p < 0.05; L_max is 92 (120 freeze months minus "
     "ADF_MIN_OBSERVATIONS); step 2 takes d* = min{d : ADF rejects at d and "
@@ -365,7 +365,7 @@ def arm2_determination(
             natural[name] = _natural(values, tau)
 
     # No searched series leaves every column on the d = 1 fallback; the cap is
-    # still the DU-014 constant so a later freeze cannot silently change it.
+    # still the DU-020 constant so a later freeze cannot silently change it.
     l_max = float(L_MAX) if searched else math.nan
 
     series: dict[str, dict[str, object]] = {}

@@ -5,7 +5,7 @@ every expectation below is computed here, from ``scipy.stats.spearmanr`` and
 this file's own alignment, ranking and top-k code.  No project code feeds the
 reference path, so a bug shared with the estimator cannot hide behind it.
 
-The rule under test (DU-015; top-k remains as a test helper):
+The rule under test (DU-016; top-k remains as a test helper):
 
     1. Score: the Spearman correlation of ``cause`` at t-1 with ``effect`` at t
    over the fold's training months, pairwise complete.  Fewer than 30 complete
@@ -348,7 +348,7 @@ class EdgeCaseTests(unittest.TestCase):
 
 
 class BhTests(unittest.TestCase):
-    """DU-015: BH on Spearman p-values, not a density match to Arm 1."""
+    """DU-016: BH on Spearman p-values, not a density match to Arm 1."""
 
     def test_bh_keeps_the_planted_small_p_values(self) -> None:
         p_values = (0.001, 0.90, 0.002, 0.80)

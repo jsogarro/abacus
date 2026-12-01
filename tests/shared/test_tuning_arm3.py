@@ -1,4 +1,4 @@
-"""Arm 3: independent BH on lag-1 Spearman p-values (DU-015).
+"""Arm 3: independent BH on lag-1 Spearman p-values (DU-016).
 
 Every expectation here is a rule stated in ``tests/shared/test_arm3_spearman_oracle.py``
 applied to a hand-built ``GraphRecord``: the family is the record's candidate

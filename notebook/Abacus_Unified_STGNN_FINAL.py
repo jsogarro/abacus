@@ -941,7 +941,7 @@ import hashlib
 
 from abacus_core.tuning.ffd import arm2_determination
 
-ARM2_FFD_CONFIG_SHA256 = "1938bdae953cfd4ef79c3ec44836a92133aab799cb2edd6d08a2ef27ec0588a9"
+ARM2_FFD_CONFIG_SHA256 = "61b602b0ebaed7cec244e3e08ce3874793c0f512044cf5f63e10326373105b5e"
 
 _arm2_text = (t114a_PROJECT_ROOT / "config/frozen_arm2_ffd_v1.json").read_text(encoding="utf-8")
 ARM2_FFD_CONFIG = json.loads(_arm2_text)

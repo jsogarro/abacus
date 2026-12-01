@@ -1,13 +1,13 @@
 """Arm 3 of the graph ablation: independent BH on lag-1 Spearman.
 
 Arm 3 keeps Arm 1's fold, horizon, floor and candidate family and replaces
-only the estimator.  DU-015 (superseding D-112 and PR-8.2): the graph is the
+only the estimator.  DU-016 (superseding D-112 and PR-8.2): the graph is the
 BH survivors of the lag-1 Spearman p-values over that family, at
 ``q = BH_Q = 0.05``.  Empty after BH uses D-028's ``fallback_edgeset`` on Arm
 3's own ``z``, wrapped ``arm="arm3"``.  Arm 1's survivor count is reported as
 a fact and never selects edges.
 
-The scoring rule is fixed (issues #116, #117, DU-015):
+The scoring rule is fixed (issues #116, #117, DU-016):
 
 1. score each candidate pair by the lag-1 Spearman of ``cause`` with
    ``effect`` over the fold's training rows, pairwise complete, keeping a
@@ -170,7 +170,7 @@ def top_k_edges(
     alphabetically and the result cannot depend on the family's order.  ``k``
     past the number of scored pairs keeps everything scored and sets
     ``short``; ``k == 0`` is the shared-fallback marker, with no edges, a NaN
-    threshold and no ties.  Unused by :func:`arm3_graph` after DU-015.
+    threshold and no ties.  Unused by :func:`arm3_graph` after DU-016.
     """
     if isinstance(k, bool) or not isinstance(k, int) or k < 0:
         raise ValueError("k must be a non-negative integer")

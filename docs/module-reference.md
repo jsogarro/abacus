@@ -5397,7 +5397,7 @@ data.
 
 ### tuning/ffd.py — Task 3.1.5
 
-Arm 2 of the graph ablation (DU-014, A-6.3 steps 1-3): MLDP fractional
+Arm 2 of the graph ablation (DU-020, A-6.3 steps 1-3): MLDP fractional
 differencing of represented levels. Arm 2 keeps Arm 1's folds, horizons, floors,
 candidate family and Granger and neural machinery and changes the transform —
 every node except headline CPI is eligible, FFD is of the represented level
@@ -5421,7 +5421,7 @@ freeze document itself is written by `scripts/task_3_1_5_freeze_arm2.py`.
   this many of its own observed months before it is searched.
 - `FREEZE_WINDOW_MONTHS: Final[int] = 120`: the V-7 freeze window 1990-01
   through 1999-12.
-- `L_MAX: Final[int] = 92`: DU-014's lookback cap, `FREEZE_WINDOW_MONTHS -
+- `L_MAX: Final[int] = 92`: DU-020's lookback cap, `FREEZE_WINDOW_MONTHS -
   ADF_MIN_OBSERVATIONS`. Not a percentile.
 - `ARM1_INFLATION_SERIES: Final[tuple[str, ...]] = ("CPIAUCNS",)`: headline
   CPI. The search does not run, and `apply_arm2` does not replace Arm 1's
@@ -5491,7 +5491,7 @@ freeze document itself is written by `scripts/task_3_1_5_freeze_arm2.py`.
   records `CPIAUCNS` with reason `inflation_representation`
   (`src/abacus_core/tuning/ffd.py:356`) and `apply_arm2` skips that name
   (`src/abacus_core/tuning/ffd.py:466`).
-- **`L_max` is the DU-014 constant 92.** `arm2_determination` writes
+- **`L_max` is the DU-020 constant 92.** `arm2_determination` writes
   `float(L_MAX)` (`src/abacus_core/tuning/ffd.py:369`); it is not a percentile
   of the sample. On this grid `l*(0.70)=97` is freeze-infeasible and
   `l*(0.75)=79` is the longest admitted memory.
@@ -5519,7 +5519,7 @@ panel.
 
 ### tuning/arm3.py — Tasks 3.3.1, 3.3.2
 
-Arm 3 of the graph ablation (DU-015, issues #116, #117). Arm 3 keeps Arm 1's
+Arm 3 of the graph ablation (DU-016, issues #116, #117). Arm 3 keeps Arm 1's
 fold, horizon, floor and candidate family and replaces only the estimator —
 independent BH on lag-1 Spearman p-values at `q = BH_Q = 0.05`. Empty after
 BH is D-028 `fallback_edgeset` on Arm 3's own `z`, tagged `arm="arm3"`. It
@@ -5540,7 +5540,7 @@ Spearman: the caller supplies `corr`, `fdr` (the notebook's `bh_select`) and
   per-key report dict.
 - `class RankedEdges(edges, threshold, ties_at_threshold, short,
   fallback_shared, n_scored_pairs)`: one family's top-`k` ranking. Unused by
-  `arm3_graph` after DU-015.
+  `arm3_graph` after DU-016.
 - `class Arm3Graph(edgeset, edge_index, report)`: one key's graph — the
   `EdgeSet` contract object, the tensors `model.edges.build_edge_index`
   builds from it, and the plain-dict report of facts.
