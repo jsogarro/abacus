@@ -535,5 +535,157 @@ class PricingAndStopConditionTests(unittest.TestCase):
             self.assertIn("wall", wall_text.lower())
 
 
+def _gate_rows(cell: str, gen: str, outcomes: dict[str, str]) -> list[dict[str, str]]:
+    reg_by_gate = {
+        "N1": "noise",
+        "N2": "noise",
+        "L-strong": "strong",
+        "H-moderate": "moderate",
+        "X-M": "moderate",
+        "X-S": "strong",
+        "X-N": "noise",
+    }
+    return [
+        {"cell": cell, "generator": gen, "gate": gate, "regime": reg_by_gate[gate], "result": res}
+        for gate, res in outcomes.items()
+    ]
+
+
+class CrossPanelVerdictTests(unittest.TestCase):
+    """Piece 4: authenticated cross-panel verdicts artifact (A3 rev 11 section 6)."""
+
+    _ALL_PASS: dict[str, str] = {
+        "N1": "pass",
+        "N2": "pass",
+        "L-strong": "pass",
+        "H-moderate": "pass",
+        "X-M": "pass",
+        "X-S": "pass",
+        "X-N": "pass",
+    }
+
+    def test_verdict_failing_panel(self) -> None:
+        cell_id = "X.l6.lin.s0.q.pr.a0.gat.d16.h1.b0.e0.u0.jnt.n0.z.t0.p0.r0"
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            scr = lgf.seal_panel_gate_bundle(
+                base / "panel_screened",
+                "T2a",
+                "screened",
+                _gate_rows(cell_id, "screened", self._ALL_PASS),
+                machine_class_id="cls_scr",
+                parity_receipt_sha256="a" * 64,
+            )
+            fail_nonlin = {**self._ALL_PASS, "X-M": "fail"}
+            nl = lgf.seal_panel_gate_bundle(
+                base / "panel_nonlin",
+                "T2a",
+                "nonlin",
+                _gate_rows(cell_id, "nonlin", fail_nonlin),
+                machine_class_id="cls_nl",
+                parity_receipt_sha256="b" * 64,
+            )
+            res = lgf.publish_tier_verdicts(
+                "T2a",
+                {"screened": scr, "nonlin": nl},
+                base / "verdicts_out",
+                cell_applicability={cell_id: ("screened", "nonlin")},
+            )
+            cell_v = res.verdicts[cell_id]
+            self.assertEqual(cell_v["exploratory_gates"]["X-M"], "fail")
+            self.assertEqual(cell_v["exploratory_gates"]["X-S"], "pass")
+            self.assertFalse(cell_v["exploratory_supported"])
+            self.assertFalse(cell_v["legacy_candidate"])
+            self.assertEqual(res.manifest["panels"]["screened"]["machine_class_id"], "cls_scr")
+            self.assertEqual(res.manifest["panels"]["nonlin"]["parity_receipt_sha256"], "b" * 64)
+
+    def test_verdict_missing_panel(self) -> None:
+        cell_id = "X.l6.lin.s0.q.pr.a0.gat.d16.h1.b0.e0.u0.jnt.n0.z.t0.p0.r0"
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            scr = lgf.seal_panel_gate_bundle(
+                base / "panel_screened",
+                "T2a",
+                "screened",
+                _gate_rows(cell_id, "screened", self._ALL_PASS),
+                machine_class_id="cls_scr",
+                parity_receipt_sha256="a" * 64,
+            )
+            # nonlin panel bundle is absent -> every cross-panel gate is incomplete, never supported.
+            res = lgf.publish_tier_verdicts(
+                "T2a",
+                {"screened": scr},
+                base / "verdicts_missing",
+                cell_applicability={cell_id: ("screened", "nonlin")},
+            )
+            cell_v = res.verdicts[cell_id]
+            self.assertEqual(cell_v["status"], "incomplete")
+            self.assertEqual(cell_v["exploratory_gates"]["X-M"], "incomplete")
+            self.assertFalse(cell_v["exploratory_supported"])
+
+            # Present panel with not_evaluable gate also gives incomplete and never supported.
+            ne_nonlin = {**self._ALL_PASS, "X-S": "not_evaluable"}
+            nl = lgf.seal_panel_gate_bundle(
+                base / "panel_nonlin",
+                "T2a",
+                "nonlin",
+                _gate_rows(cell_id, "nonlin", ne_nonlin),
+                machine_class_id="cls_nl",
+                parity_receipt_sha256="b" * 64,
+            )
+            res_ne = lgf.publish_tier_verdicts(
+                "T2a",
+                {"screened": scr, "nonlin": nl},
+                base / "verdicts_ne",
+                cell_applicability={cell_id: ("screened", "nonlin")},
+            )
+            self.assertEqual(res_ne.verdicts[cell_id]["exploratory_gates"]["X-S"], "incomplete")
+            self.assertFalse(res_ne.verdicts[cell_id]["exploratory_supported"])
+
+    def test_verdict_tampered_panel_and_all_pass_authentication(self) -> None:
+        cell_id = "X.l6.lin.s0.q.pr.a0.gat.d16.h1.b0.e0.u0.jnt.n0.z.t0.p0.r0"
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            scr = lgf.seal_panel_gate_bundle(
+                base / "panel_screened",
+                "T2a",
+                "screened",
+                _gate_rows(cell_id, "screened", self._ALL_PASS),
+                machine_class_id="cls_scr",
+                parity_receipt_sha256="a" * 64,
+            )
+            nl = lgf.seal_panel_gate_bundle(
+                base / "panel_nonlin",
+                "T2a",
+                "nonlin",
+                _gate_rows(cell_id, "nonlin", self._ALL_PASS),
+                machine_class_id="cls_nl",
+                parity_receipt_sha256="b" * 64,
+            )
+            # Clean all-pass across two distinct classes -> authenticated and exploratory_supported.
+            ok_res = lgf.publish_tier_verdicts(
+                "T2a",
+                {"screened": scr, "nonlin": nl},
+                base / "verdicts_ok",
+                cell_applicability={cell_id: ("screened", "nonlin")},
+            )
+            self.assertTrue(ok_res.verdicts[cell_id]["exploratory_supported"])
+            self.assertEqual(ok_res.verdicts[cell_id]["status"], "supported")
+            self.assertTrue((base / "verdicts_ok" / "verdicts_manifest.json").is_file())
+
+            # Tamper 1 byte in nonlin's gate_results.json after sealing -> authentication fails, no output.
+            gpath = nl / "gate_results.json"
+            gpath.write_text(gpath.read_text(encoding="utf-8") + " ", encoding="utf-8")
+            tampered_out = base / "verdicts_tampered"
+            with self.assertRaises(lgf.FleetError):
+                lgf.publish_tier_verdicts(
+                    "T2a",
+                    {"screened": scr, "nonlin": nl},
+                    tampered_out,
+                    cell_applicability={cell_id: ("screened", "nonlin")},
+                )
+            self.assertFalse(tampered_out.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

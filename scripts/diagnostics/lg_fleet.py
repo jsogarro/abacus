@@ -911,3 +911,288 @@ def check_stop_conditions(
         with lpath.open("a", encoding="utf-8") as fh:
             fh.write(f"STOP_CONDITION: {msg}\n")
     raise StopConditionError(msg)
+
+
+# ---- Piece 4: Authenticated cross-panel verdicts artifact ----
+
+_G_PASS, _G_FAIL, _G_FAILED_FIT, _G_NOT_EVAL, _G_NOT_RUN, _G_NA, _G_INCOMPLETE = (
+    "pass",
+    "fail",
+    "failed_fit",
+    "not_evaluable",
+    "not_run",
+    "not_applicable",
+    "incomplete",
+)
+_VALID_PANEL_RESULTS: frozenset[str] = frozenset({
+    _G_PASS,
+    _G_FAIL,
+    _G_FAILED_FIT,
+    _G_NOT_EVAL,
+    _G_NOT_RUN,
+    _G_NA,
+})
+_EXPLORATORY_GATES: tuple[str, ...] = ("X-M", "X-S", "X-N")
+_LEGACY_GATES: tuple[str, ...] = ("N1", "N2", "L-strong", "H-moderate", "Path", "Bypass")
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+
+
+def _check_outside_repo(path: Path) -> None:
+    resolved = path.resolve()
+    try:
+        resolved.relative_to(_REPO_ROOT)
+    except ValueError:
+        return
+    raise FleetError(f"refusing to write verdicts inside git worktree: {resolved}")
+
+
+class _SealPanelOpts(TypedDict, total=False):
+    machine_class_id: str
+    parity_receipt_sha256: str
+    publication_status: str
+
+
+def seal_panel_gate_bundle(
+    bundle_dir: Path,
+    tier: str,
+    generator: str,
+    gate_results: Sequence[Mapping[str, str]],
+    **kwargs: Unpack[_SealPanelOpts],
+) -> Path:
+    """Seal a per-generator panel gate-results bundle for cross-panel verdict aggregation."""
+    m_class = str(kwargs.get("machine_class_id", ""))
+    parity_sha = str(kwargs.get("parity_receipt_sha256", ""))
+    pub_status = str(kwargs.get("publication_status", "COMPLETE"))
+    if generator not in lgr.A3_GENERATORS:
+        raise FleetError(f"unknown generator: {generator!r}")
+    if not m_class.strip() or not parity_sha.strip():
+        raise FleetError("panel bundle requires non-empty machine_class_id and parity_receipt_sha256")
+    for row in gate_results:
+        if row.get("generator") != generator:
+            raise FleetError(f"gate row generator {row.get('generator')!r} != bundle {generator!r}")
+        if row.get("result") not in _VALID_PANEL_RESULTS:
+            raise FleetError(f"invalid panel gate result: {row.get('result')!r}")
+
+    bdir = Path(bundle_dir)
+    _check_outside_repo(bdir)
+    bdir.mkdir(parents=True, exist_ok=True)
+    gates_bytes = (json.dumps(list(gate_results), indent=2, sort_keys=True) + "\n").encode("utf-8")
+    (bdir / "gate_results.json").write_bytes(gates_bytes)
+    manifest = {
+        "tier": tier,
+        "generator": generator,
+        "machine_class_id": m_class,
+        "parity_receipt_sha256": parity_sha,
+        "publication_status": pub_status,
+        "file_sha256": {"gate_results.json": hashlib.sha256(gates_bytes).hexdigest()},
+    }
+    (bdir / "manifest.json").write_text(
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+    )
+    return bdir
+
+
+@dataclass(frozen=True)
+class _AuthenticatedPanel:
+    generator: str
+    manifest_sha256: str
+    machine_class_id: str
+    parity_receipt_sha256: str
+    complete: bool
+    results_by_cell_gate: Mapping[tuple[str, str], str]
+
+
+def _verify_panel_files(
+    bundle_dir: Path, expected_gen: str, file_hashes: Mapping[str, str]
+) -> None:
+    if "gate_results.json" not in file_hashes:
+        raise FleetError(f"panel bundle {expected_gen!r} manifest does not hash gate_results.json")
+    for fname, expected_sha in file_hashes.items():
+        fpath = bundle_dir / fname
+        if not fpath.is_file():
+            raise FleetError(f"panel bundle {expected_gen!r} missing file {fname!r}")
+        actual_sha = hashlib.sha256(fpath.read_bytes()).hexdigest()
+        if actual_sha != expected_sha:
+            raise FleetError(
+                f"panel bundle {expected_gen!r} authentication failed: {fname!r} tampered"
+            )
+
+
+def _parse_panel_gate_rows(bundle_dir: Path, expected_gen: str) -> dict[tuple[str, str], str]:
+    raw_rows = cast(
+        Sequence[Mapping[str, str]],
+        json.loads((bundle_dir / "gate_results.json").read_text(encoding="utf-8")),
+    )
+    by_cg: dict[tuple[str, str], str] = {}
+    for row in raw_rows:
+        if row.get("generator") != expected_gen:
+            raise FleetError(
+                f"panel {expected_gen!r} contains foreign generator {row.get('generator')!r}"
+            )
+        res = str(row.get("result", ""))
+        if res not in _VALID_PANEL_RESULTS:
+            raise FleetError(f"invalid panel gate result {res!r} in {expected_gen!r}")
+        by_cg[(str(row["cell"]), str(row["gate"]))] = res
+    return by_cg
+
+
+def _authenticate_panel_bundle(tier: str, expected_gen: str, bundle_dir: Path) -> _AuthenticatedPanel:
+    bdir = Path(bundle_dir)
+    mpath = bdir / "manifest.json"
+    if not mpath.is_file():
+        raise FleetError(f"missing manifest.json in panel bundle {bdir}")
+    manifest_bytes = mpath.read_bytes()
+    manifest_sha = hashlib.sha256(manifest_bytes).hexdigest()
+    manifest = cast(dict[str, object], json.loads(manifest_bytes.decode("utf-8")))
+
+    if str(manifest.get("tier", "")) != tier:
+        raise FleetError(f"panel bundle tier {manifest.get('tier')!r} != expected {tier!r}")
+    if str(manifest.get("generator", "")) != expected_gen:
+        raise FleetError(
+            f"panel bundle generator {manifest.get('generator')!r} != expected {expected_gen!r}"
+        )
+    m_class = str(manifest.get("machine_class_id", ""))
+    parity_sha = str(manifest.get("parity_receipt_sha256", ""))
+    if not m_class.strip() or not parity_sha.strip():
+        raise FleetError(f"panel bundle {expected_gen!r} missing machine_class_id or parity digest")
+
+    file_hashes = cast(Mapping[str, str], manifest.get("file_sha256", {}))
+    _verify_panel_files(bdir, expected_gen, file_hashes)
+    by_cg = _parse_panel_gate_rows(bdir, expected_gen)
+    return _AuthenticatedPanel(
+        generator=expected_gen,
+        manifest_sha256=manifest_sha,
+        machine_class_id=m_class,
+        parity_receipt_sha256=parity_sha,
+        complete=(str(manifest.get("publication_status", "")) == "COMPLETE"),
+        results_by_cell_gate=by_cg,
+    )
+
+
+def _combine_panel_gate(
+    cell_id: str,
+    gate: str,
+    applicable_gens: Sequence[str],
+    verified: Mapping[str, _AuthenticatedPanel],
+) -> str:
+    outcomes: list[str] = []
+    has_missing_or_incomplete = False
+    for gen in applicable_gens:
+        panel = verified.get(gen)
+        if panel is None or not panel.complete:
+            has_missing_or_incomplete = True
+            continue
+        val = panel.results_by_cell_gate.get((cell_id, gate))
+        if val is None or val == _G_NOT_EVAL:
+            has_missing_or_incomplete = True
+            continue
+        outcomes.append(val)
+
+    if any(v in (_G_FAIL, _G_FAILED_FIT) for v in outcomes):
+        return _G_FAIL
+    if has_missing_or_incomplete or not applicable_gens:
+        return _G_INCOMPLETE
+    if all(v == _G_NA for v in outcomes):
+        return _G_NA
+    if all(v in (_G_NOT_RUN, _G_NA) for v in outcomes):
+        return _G_NOT_RUN
+    return _G_PASS if all(v == _G_PASS for v in outcomes) else _G_INCOMPLETE
+
+
+def _evaluate_cell_verdict(
+    cell_id: str,
+    applicable_gens: Sequence[str],
+    verified: Mapping[str, _AuthenticatedPanel],
+) -> dict[str, object]:
+    app_sorted = tuple(sorted(set(applicable_gens)))
+    present_complete = tuple(
+        g for g in app_sorted if g in verified and verified[g].complete
+    )
+    missing_gens = tuple(g for g in app_sorted if g not in present_complete)
+
+    exp_gates = {
+        g: _combine_panel_gate(cell_id, g, app_sorted, verified) for g in _EXPLORATORY_GATES
+    }
+    leg_gates = {
+        g: _combine_panel_gate(cell_id, g, app_sorted, verified) for g in _LEGACY_GATES
+    }
+    exact_set = len(missing_gens) == 0 and len(app_sorted) > 0
+    supported = exact_set and all(exp_gates[g] == _G_PASS for g in _EXPLORATORY_GATES)
+    if not exact_set or any(exp_gates[g] == _G_INCOMPLETE for g in _EXPLORATORY_GATES):
+        status = _G_INCOMPLETE
+    elif supported:
+        status = "supported"
+    else:
+        status = "not_supported"
+    return {
+        "cell": cell_id,
+        "applicable_generators": list(app_sorted),
+        "missing_generators": list(missing_gens),
+        "exploratory_gates": exp_gates,
+        "legacy_gates": leg_gates,
+        "exploratory_supported": supported,
+        "legacy_candidate": False,
+        "status": status,
+    }
+
+
+@dataclass(frozen=True)
+class TierVerdictsArtifact:
+    """Sealed cross-panel verdicts artifact for one tier."""
+
+    output_dir: Path
+    verdicts: Mapping[str, dict[str, object]]
+    manifest: Mapping[str, object]
+
+
+def publish_tier_verdicts(
+    tier: str,
+    panel_bundles: Mapping[str, Path],
+    output_dir: Path,
+    *,
+    cell_applicability: Mapping[str, Sequence[str]],
+) -> TierVerdictsArtifact:
+    """Re-hash every panel bundle, combine booleans cross-panel, and seal verdicts artifact."""
+    out_dir = Path(output_dir)
+    _check_outside_repo(out_dir)
+
+    verified: dict[str, _AuthenticatedPanel] = {}
+    for gen, bdir in sorted(panel_bundles.items()):
+        verified[gen] = _authenticate_panel_bundle(tier, gen, Path(bdir))
+
+    verdicts = {
+        cell_id: _evaluate_cell_verdict(cell_id, cell_applicability[cell_id], verified)
+        for cell_id in sorted(cell_applicability)
+    }
+    verdicts_bytes = (json.dumps(verdicts, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    verdicts_sha = hashlib.sha256(verdicts_bytes).hexdigest()
+
+    expected_gens = sorted({g for gens in cell_applicability.values() for g in gens})
+    manifest: dict[str, object] = {
+        "tier": tier,
+        "expected_generators": expected_gens,
+        "verified_generators": sorted(verified),
+        "verdicts_sha256": verdicts_sha,
+        "panels": {
+            gen: {
+                "manifest_sha256": p.manifest_sha256,
+                "machine_class_id": p.machine_class_id,
+                "parity_receipt_sha256": p.parity_receipt_sha256,
+                "complete": p.complete,
+            }
+            for gen, p in sorted(verified.items())
+        },
+    }
+    manifest_bytes = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
+
+    out_dir.parent.mkdir(parents=True, exist_ok=True)
+    stage_dir = out_dir.parent / f".stage.{out_dir.name}"
+    if stage_dir.exists():
+        shutil.rmtree(stage_dir)
+    stage_dir.mkdir(parents=True, exist_ok=False)
+    (stage_dir / "verdicts.json").write_bytes(verdicts_bytes)
+    (stage_dir / "verdicts_manifest.json").write_bytes(manifest_bytes)
+    if out_dir.exists():
+        shutil.rmtree(out_dir)
+    stage_dir.rename(out_dir)
+    return TierVerdictsArtifact(out_dir, verdicts, manifest)
