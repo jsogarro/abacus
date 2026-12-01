@@ -437,13 +437,12 @@ def _check_closed_form_finite(pred_raw: np.ndarray, pred_cal: np.ndarray, mse_ra
 
 
 def _control_failed_result(
-    cell: str,
+    cell_seed: tuple[str, int, float],
     fold: lgs.GraphFold,
-    seed: int,
     base_arrays: tuple[str, str, np.ndarray, np.ndarray],
     exc: Exception,
-    seconds: float,
 ) -> CellResult:
+    cell, seed, seconds = cell_seed
     cut_name, init_sha, pred_ols_start, pred_oracle = base_arrays
     status = _STATUS_FAILED_NONFINITE if isinstance(exc, FloatingPointError) else _STATUS_FAILED_ERROR
     return CellResult(
@@ -1346,12 +1345,10 @@ def fit_mc1(fold: lgs.GraphFold, seed: int, base: CellResult) -> CellResult:
         _check_closed_form_finite(pred_raw, pred_raw, metrics.mse_raw)
     except _NUMERICAL_FIT_ERRORS as exc:
         return _control_failed_result(
-            "MC1",
+            ("MC1", seed, time.monotonic() - t0),
             fold,
-            seed,
             (base.cut, base.init_sha, base.pred_ols_start, base.pred_oracle),
             exc,
-            time.monotonic() - t0,
         )
     return CellResult(
         registry="control",
@@ -1426,12 +1423,10 @@ def fit_pc3(fold: lgs.GraphFold, seed: int) -> CellResult:
         _check_closed_form_finite(pred_raw, pred_raw, metrics.mse_raw)
     except _NUMERICAL_FIT_ERRORS as exc:
         return _control_failed_result(
-            "PC3",
+            ("PC3", seed, time.monotonic() - t0),
             fold,
-            seed,
             ("full", head_sha, ols_te, pred_oracle),
             exc,
-            time.monotonic() - t0,
         )
     return CellResult(
         registry="control",
@@ -2361,16 +2356,30 @@ def _fold_work_units(
     return [*buckets.head, *buckets.full, *buckets.inner, *buckets.cut, *buckets.derived]
 
 
+class EnumerateUnitsKwargs(TypedDict, total=False):
+    registry: Sequence[lgm.CellSpec]
+    batch: str
+    n_train: int
+    n_test: int
+    cfg: syn.FitConfig
+
+
+_ENUM_UNITS_KWARGS = frozenset({"registry", "batch", "n_train", "n_test", "cfg"})
+
+
 def enumerate_t1_work_units(
     seeds: Sequence[int],
-    *,
-    registry: Sequence[lgm.CellSpec] = lgm.REGISTRY,
-    batch: str = "all",
-    n_train: int = syn.B,
-    n_test: int = syn.N_TEST,
-    cfg: syn.FitConfig = syn.DEFAULT_FIT_CONFIG,
+    **kwargs: Unpack[EnumerateUnitsKwargs],
 ) -> tuple[WorkUnit, ...]:
     """Enumerate T1 work units in A3 7.4 order: tier -> seed -> generator -> regime -> key."""
+    unknown = set(kwargs) - _ENUM_UNITS_KWARGS
+    if unknown:
+        raise TypeError(f"enumerate_t1_work_units() got unexpected keyword argument(s): {sorted(unknown)}")
+    registry = kwargs.get("registry", lgm.REGISTRY)
+    batch = kwargs.get("batch", "all")
+    n_train = kwargs.get("n_train", syn.B)
+    n_test = kwargs.get("n_test", syn.N_TEST)
+    cfg = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG)
     if batch not in _VALID_BATCHES:
         raise ValueError(f"batch must be one of {sorted(_VALID_BATCHES)}, got {batch!r}")
     app = build_applicability(registry)
@@ -3050,6 +3059,38 @@ _RUN_WORK_KWARGS = frozenset(
 )
 
 
+def _run_work_pass(
+    env: _ExecEnv,
+    pending: Sequence[WorkUnit],
+    remaining_per_fold: dict[FoldCacheKey, int],
+) -> tuple[list[WorkUnit], tuple[int, int, int], list[tuple[str, str]], bool]:
+    next_pending: list[WorkUnit] = []
+    executed = skipped_committed = skipped_held = 0
+    corrupt: list[tuple[str, str]] = []
+    made_progress = False
+    for unit in pending:
+        fk = _fold_cache_key(unit, env.n_test)
+        action, detail = _run_one_unit(env, unit)
+        if action in {"skipped_held", "deferred"}:
+            if action == "skipped_held":
+                skipped_held += 1
+            next_pending.append(unit)
+            continue
+        if action == "executed":
+            executed += 1
+            made_progress = True
+        elif action == "skipped_committed":
+            skipped_committed += 1
+            made_progress = True
+        elif action == "corrupt":
+            key_part, _, msg = (detail or "").partition(":")
+            corrupt.append((key_part, msg))
+        remaining_per_fold[fk] -= 1
+        if remaining_per_fold[fk] <= 0:
+            _evict_fold(env, fk)
+    return next_pending, (executed, skipped_committed, skipped_held), corrupt, made_progress
+
+
 def run_work_units(
     units: Sequence[WorkUnit],
     work_root: Path,
@@ -3092,31 +3133,13 @@ def run_work_units(
         remaining_per_fold[fk] = remaining_per_fold.get(fk, 0) + 1
 
     while pending:
-        next_pending: list[WorkUnit] = []
-        made_progress = False
-        for unit in pending:
-            fk = _fold_cache_key(unit, n_test)
-            action, detail = _run_one_unit(env, unit)
-            if action == "executed":
-                executed += 1
-                made_progress = True
-            elif action == "skipped_committed":
-                skipped_committed += 1
-                made_progress = True
-            elif action == "skipped_held":
-                skipped_held += 1
-                next_pending.append(unit)
-                continue
-            elif action == "deferred":
-                next_pending.append(unit)
-                continue
-            elif action == "corrupt":
-                key_part, _, msg = (detail or "").partition(":")
-                corrupt.append((key_part, msg))
-            remaining_per_fold[fk] -= 1
-            if remaining_per_fold[fk] <= 0:
-                _evict_fold(env, fk)
-        pending = next_pending
+        pending, (ex, sc, sh), pass_corrupt, made_progress = _run_work_pass(
+            env, pending, remaining_per_fold
+        )
+        executed += ex
+        skipped_committed += sc
+        skipped_held += sh
+        corrupt.extend(pass_corrupt)
         if not pending or not made_progress:
             break
     unresolved = tuple(key_digest(_bind_unit(u, cfg, n_test), env.mc_id) for u in pending)
@@ -3588,7 +3611,7 @@ def _check_receipt_provenance(data: Mapping[str, object], mc: MachineClass) -> M
         )
     mc_dict = cast(Mapping[str, object], data.get("machine_class"))
     if not isinstance(mc_dict, Mapping):
-        raise ValueError("parity receipt missing machine_class record")
+        raise TypeError("parity receipt missing machine_class mapping")
     rec_mc = MachineClass(
         cpu_arch=str(mc_dict["cpu_arch"]),
         cpu_model=str(mc_dict["cpu_model"]),
@@ -3618,7 +3641,7 @@ def _check_receipt_provenance(data: Mapping[str, object], mc: MachineClass) -> M
 def _parse_and_check_receipt_keys(data: Mapping[str, object]) -> tuple[ParityKeyCheck, ...]:
     raw_keys = data.get("keys")
     if not isinstance(raw_keys, list):
-        raise ValueError("parity receipt missing keys list")
+        raise TypeError("parity receipt missing keys list")
     keys = tuple(
         ParityKeyCheck(
             fold=str(k["fold"]),
@@ -4580,6 +4603,27 @@ def _collect_fold_rows(
     return fold_rows, fold_by_id
 
 
+def _finalize_staged_bundle(
+    stage_dir: Path,
+    mi: _ManifestInputs,
+    *,
+    is_incomplete: bool,
+    is_full_t1: bool,
+) -> dict[str, object]:
+    manifest = _build_manifest_dict(mi)
+    (stage_dir / "manifest.json").write_text(
+        json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+    )
+    if is_incomplete:
+        marker_name = "INCOMPLETE"
+    elif is_full_t1:
+        marker_name = "COMPLETE"
+    else:
+        marker_name = "FIXTURE_COMPLETE"
+    (stage_dir / marker_name).write_text(f"{mi.pub_status}\n", encoding="utf-8")
+    return manifest
+
+
 def publish(
     work_root: Path,
     out_dir: Path,
@@ -4599,8 +4643,7 @@ def publish(
     registry = tuple(kwargs.get("registry", lgm.REGISTRY))
     mc = kwargs.get("machine_class") or detect_machine_class()
     mc_id = machine_class_id(mc)
-    n_train = kwargs.get("n_train", syn.B)
-    n_test = kwargs.get("n_test", syn.N_TEST)
+    n_train, n_test = kwargs.get("n_train", syn.B), kwargs.get("n_test", syn.N_TEST)
     cfg = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG)
     fold_cache: dict[FoldCacheKey, lgs.GraphFold] = dict(kwargs.get("fold_cache") or {})
 
@@ -4612,8 +4655,7 @@ def publish(
 
     reg_sha = lgm.registry_sha256(registry)
     app = build_applicability(registry)
-    app_sha = applicability_sha256(app)
-    s_hashes = script_source_hashes()
+    app_sha, s_hashes = applicability_sha256(app), script_source_hashes()
     is_full_t1 = _is_full_t1_registry(registry)
 
     scan = _scan_seed_blocks(
@@ -4621,10 +4663,7 @@ def publish(
         expected_seeds,
     )
     pub_status, pub_seeds, is_incomplete = _resolve_publication_status(
-        scan,
-        expected_seeds,
-        is_full_t1=is_full_t1,
-        allow_incomplete=kwargs.get("allow_incomplete", False),
+        scan, expected_seeds, is_full_t1=is_full_t1, allow_incomplete=kwargs.get("allow_incomplete", False)
     )
 
     reg_order = {spec.name: idx for idx, spec in enumerate(registry)}
@@ -4649,8 +4688,11 @@ def publish(
     try:
         _write_staged_tables(stage_dir, pub_results, fold_rows)
         reloaded_rows = _reload_and_verify_staged(stage_dir, fold_by_id)
-        gate_rows = [r for r in reloaded_rows if r["registry"] != "control"]
-        verdicts = evaluate_gates(gate_rows, registry=registry, incomplete=is_incomplete)
+        verdicts = evaluate_gates(
+            [r for r in reloaded_rows if r["registry"] != "control"],
+            registry=registry,
+            incomplete=is_incomplete,
+        )
         sum_csv, sum_md = render_a1_summaries(
             reloaded_rows,
             registry=registry,
@@ -4660,12 +4702,12 @@ def publish(
         )
         (stage_dir / "summary.csv").write_text(sum_csv, encoding="utf-8")
         (stage_dir / "summary.md").write_text(sum_md, encoding="utf-8")
-
         file_hashes = {
             fname: hashlib.sha256((stage_dir / fname).read_bytes()).hexdigest()
             for fname in ("rows.csv", "folds.csv", "arrays.npz", "summary.csv", "summary.md")
         }
-        manifest = _build_manifest_dict(
+        manifest = _finalize_staged_bundle(
+            stage_dir,
             _ManifestInputs(
                 pub_status,
                 expected_seeds,
@@ -4680,18 +4722,10 @@ def publish(
                 fold_rows,
                 file_hashes,
                 verdicts,
-            )
+            ),
+            is_incomplete=is_incomplete,
+            is_full_t1=is_full_t1,
         )
-        (stage_dir / "manifest.json").write_text(
-            json.dumps(manifest, sort_keys=True, indent=2) + "\n", encoding="utf-8"
-        )
-        if is_incomplete:
-            marker_name = "INCOMPLETE"
-        elif is_full_t1:
-            marker_name = "COMPLETE"
-        else:
-            marker_name = "FIXTURE_COMPLETE"
-        (stage_dir / marker_name).write_text(f"{pub_status}\n", encoding="utf-8")
         stage_dir.rename(out_path)
     except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)

@@ -243,6 +243,37 @@ def _require_exclusive_marker(bundle_dir: Path, required: str) -> None:
             raise AuditError(f"conflicting marker {other} alongside {required} in {bundle_dir}")
 
 
+_COMPLETE_STATUS_RULES: Mapping[str, tuple[bool, tuple[int, ...], str]] = {
+    "COMPLETE": (True, _CONFIRM_SEEDS, "COMPLETE"),
+    "DEV_COMPLETE": (True, _DEV_SEEDS, "COMPLETE"),
+    "FIXTURE_COMPLETE": (False, _CONFIRM_SEEDS, "FIXTURE_COMPLETE"),
+    "FIXTURE_DEV_COMPLETE": (False, _DEV_SEEDS, "FIXTURE_COMPLETE"),
+}
+
+
+def _check_incomplete_marker(
+    bundle_dir: Path,
+    pub_status: str,
+    pub_seeds: tuple[int, ...],
+    *,
+    is_full_t1: bool,
+    allow_incomplete: bool,
+) -> None:
+    is_fixture = pub_status.startswith("FIXTURE_INCOMPLETE ")
+    if is_fixture and is_full_t1:
+        raise AuditError("FIXTURE_INCOMPLETE is only for reduced-registry fixtures")
+    if not is_fixture and not is_full_t1:
+        raise AuditError("official INCOMPLETE status requires the full 29-cell T1 registry")
+    k = _parse_incomplete_count(pub_status, "FIXTURE_INCOMPLETE" if is_fixture else "INCOMPLETE")
+    if len(pub_seeds) != k or not set(pub_seeds).issubset(set(_CONFIRM_SEEDS)):
+        raise AuditError(
+            f"{pub_status!r} published_seeds {pub_seeds} must be a {k}-seed subset of CONFIRM_SEEDS"
+        )
+    _require_exclusive_marker(bundle_dir, "INCOMPLETE")
+    if not allow_incomplete:
+        raise AuditError(f"refusing incomplete bundle ({pub_status}) without allow_incomplete=True")
+
+
 def _check_manifest_markers(
     bundle_dir: Path, manifest: Mapping[str, object], *, allow_incomplete: bool
 ) -> None:
@@ -254,48 +285,20 @@ def _check_manifest_markers(
     if len(pub_seeds) != len(set(pub_seeds)):
         raise AuditError("duplicate seed in manifest published_seeds")
 
-    if pub_status == "COMPLETE":
-        if not is_full_t1:
-            raise AuditError("official COMPLETE status requires the full 29-cell T1 registry")
-        if pub_seeds != _CONFIRM_SEEDS:
-            raise AuditError(f"COMPLETE bundle must hold exact CONFIRM_SEEDS, got {pub_seeds}")
-        _require_exclusive_marker(bundle_dir, "COMPLETE")
-    elif pub_status == "DEV_COMPLETE":
-        if not is_full_t1:
-            raise AuditError("official DEV_COMPLETE status requires the full 29-cell T1 registry")
-        if pub_seeds != _DEV_SEEDS:
-            raise AuditError(f"DEV_COMPLETE bundle must hold exact DEV_SEEDS, got {pub_seeds}")
-        _require_exclusive_marker(bundle_dir, "COMPLETE")
-    elif pub_status == "FIXTURE_COMPLETE":
-        if is_full_t1:
-            raise AuditError("FIXTURE_COMPLETE status is only for reduced-registry fixtures")
-        if pub_seeds != _CONFIRM_SEEDS:
-            raise AuditError(f"FIXTURE_COMPLETE bundle must hold CONFIRM_SEEDS, got {pub_seeds}")
-        _require_exclusive_marker(bundle_dir, "FIXTURE_COMPLETE")
-    elif pub_status == "FIXTURE_DEV_COMPLETE":
-        if is_full_t1:
-            raise AuditError("FIXTURE_DEV_COMPLETE status is only for reduced-registry fixtures")
-        if pub_seeds != _DEV_SEEDS:
-            raise AuditError(f"FIXTURE_DEV_COMPLETE bundle must hold DEV_SEEDS, got {pub_seeds}")
-        _require_exclusive_marker(bundle_dir, "FIXTURE_COMPLETE")
-    elif pub_status.startswith(("INCOMPLETE ", "FIXTURE_INCOMPLETE ")):
-        is_fixture = pub_status.startswith("FIXTURE_INCOMPLETE ")
-        if is_fixture and is_full_t1:
-            raise AuditError("FIXTURE_INCOMPLETE is only for reduced-registry fixtures")
-        if not is_fixture and not is_full_t1:
-            raise AuditError("official INCOMPLETE status requires the full 29-cell T1 registry")
-        k = _parse_incomplete_count(pub_status, "FIXTURE_INCOMPLETE" if is_fixture else "INCOMPLETE")
-        if len(pub_seeds) != k or not set(pub_seeds).issubset(set(_CONFIRM_SEEDS)):
-            raise AuditError(
-                f"{pub_status!r} published_seeds {pub_seeds} must be a {k}-seed subset of CONFIRM_SEEDS"
-            )
-        _require_exclusive_marker(bundle_dir, "INCOMPLETE")
-        if not allow_incomplete:
-            raise AuditError(
-                f"refusing incomplete bundle ({pub_status}) without allow_incomplete=True"
-            )
-    else:
-        raise AuditError(f"unrecognized publication_status {pub_status!r}")
+    if pub_status in _COMPLETE_STATUS_RULES:
+        want_full, want_seeds, marker = _COMPLETE_STATUS_RULES[pub_status]
+        if is_full_t1 != want_full:
+            raise AuditError(f"publication_status {pub_status!r} disagrees with registry completeness")
+        if pub_seeds != want_seeds:
+            raise AuditError(f"{pub_status} bundle must hold seeds {want_seeds}, got {pub_seeds}")
+        _require_exclusive_marker(bundle_dir, marker)
+        return
+    if pub_status.startswith(("INCOMPLETE ", "FIXTURE_INCOMPLETE ")):
+        _check_incomplete_marker(
+            bundle_dir, pub_status, pub_seeds, is_full_t1=is_full_t1, allow_incomplete=allow_incomplete
+        )
+        return
+    raise AuditError(f"unrecognized publication_status {pub_status!r}")
 
 
 def _check_manifest_digests_and_files(bundle_dir: Path, manifest: Mapping[str, object]) -> None:
@@ -405,23 +408,23 @@ _GATED_DIAG_COLS = frozenset({
 })
 
 
+_CAL_DIAG_COLS = frozenset({"diag_cal_alpha", "diag_cal_intercept"})
+
+
 def _required_diag_cols(
     key: RowKey, spec_by_name: Mapping[str, Mapping[str, object]]
 ) -> frozenset[str]:
     reg_name, _gen, regime, _seed, cell, _cut = key
     if reg_name == "control":
-        if cell == "head_only":
-            return _NEURAL_DIAG_COLS
-        if cell == "MC1":
-            return frozenset({"diag_cal_alpha", "diag_cal_intercept"})
-        if cell == "PC3":
-            return frozenset() if regime == "noise" else frozenset({"diag_cal_alpha", "diag_cal_intercept"})
-        return frozenset()
+        control_map = {
+            "head_only": _NEURAL_DIAG_COLS,
+            "MC1": _CAL_DIAG_COLS,
+            "PC3": frozenset() if regime == "noise" else _CAL_DIAG_COLS,
+        }
+        return control_map.get(cell, frozenset())
     spec = spec_by_name[cell]
     if spec.get("base_cell") is None and spec.get("encoder") != "none":
-        if spec.get("readout") == "gated_linear":
-            return _NEURAL_DIAG_COLS | {"diag_gamma"}
-        return _NEURAL_DIAG_COLS
+        return _NEURAL_DIAG_COLS | {"diag_gamma"} if spec.get("readout") == "gated_linear" else _NEURAL_DIAG_COLS
     return _GATED_DIAG_COLS
 
 
