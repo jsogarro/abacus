@@ -1,6 +1,7 @@
 """Unit tests for Wave 1 light-graph model components."""
 from __future__ import annotations
 
+import inspect
 import sys
 import unittest
 from pathlib import Path
@@ -11,6 +12,7 @@ PROJECT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(PROJECT / "src"))
 sys.path.insert(0, str(PROJECT / "scripts" / "diagnostics"))
 
+from abacus_core.model.rgat import RGATStack, RelationalGraphAttention  # noqa: E402
 from abacus_core.model.tcn import CausalTCN  # noqa: E402
 import d066_synthetic as syn  # noqa: E402
 import lg_models as lgm  # noqa: E402
@@ -150,6 +152,174 @@ class ReadoutTests(unittest.TestCase):
         with torch.no_grad():
             gated.gamma.fill_(1.5)
         torch.testing.assert_close(gated(z), 1.5 * gated.out(z).squeeze(-1), atol=0.0, rtol=0.0)
+
+
+class CrossRelationAttentionTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_exact_one_third_case(self) -> None:
+        torch.manual_seed(20)
+        layer = lgm.CrossRelationAttention(4, 6, num_relations=3, dropout=0.0, abstain=True)
+        with torch.no_grad():
+            layer.attn_src.zero_()
+            layer.attn_dst.zero_()
+        self.assertEqual(float(layer.abstain_logit.detach()), 0.0)
+
+        x = torch.randn(2, 5, 3, 4)
+        # Target 0 receives two in-edges in different relations: 1->0 (rel 0) and 2->0 (rel 1).
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+        out, attn = layer(x, edge_index, edge_type)
+
+        expected_weight = torch.full((2, 5, 2), 1.0 / 3.0)
+        torch.testing.assert_close(attn, expected_weight, atol=1e-6, rtol=1e-6)
+        abstain_weight = 1.0 - attn.sum(dim=-1)
+        torch.testing.assert_close(abstain_weight, torch.full((2, 5), 1.0 / 3.0), atol=1e-6, rtol=1e-6)
+
+        m1 = x[:, :, 1] @ layer.weight[0]
+        m2 = x[:, :, 2] @ layer.weight[1]
+        expected_target0 = layer.root(x)[:, :, 0] + (m1 + m2) / 3.0
+        torch.testing.assert_close(out[:, :, 0], expected_target0, atol=1e-6, rtol=1e-6)
+        # Nodes 1 and 2 have no in-edges: output equals root(x) exactly.
+        self.assertTrue(torch.equal(out[:, :, 1:], layer.root(x)[:, :, 1:]))
+        self.assertIsInstance(layer, RelationalGraphAttention)
+
+        # Without abstain, the same two cross-relation edges share 1/2 each (not 1.0 per relation).
+        no_abstain = lgm.CrossRelationAttention(4, 6, num_relations=3, dropout=0.0, abstain=False)
+        no_abstain.load_state_dict({k: v for k, v in layer.state_dict().items() if k != "abstain_logit"})
+        out_half, attn_half = no_abstain(x, edge_index, edge_type)
+        torch.testing.assert_close(attn_half, torch.full((2, 5, 2), 0.5), atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(out_half[:, :, 0], layer.root(x)[:, :, 0] + 0.5 * (m1 + m2), atol=1e-6, rtol=1e-6)
+
+    def test_v1_bit_identity_with_abstain_false_on_one_relation(self) -> None:
+        edge_index = torch.tensor([[1, 2, 3, 2], [0, 0, 0, 1]], dtype=torch.int64)
+        edge_type = torch.zeros(4, dtype=torch.int64)
+        x = torch.randn(3, 6, 4, 8)
+        present = torch.ones(3, 6, 4, dtype=torch.bool)
+        present[0, :2, 2] = False
+
+        torch.manual_seed(21)
+        v1_layer = RelationalGraphAttention(8, 8, num_relations=3, dropout=0.1)
+        torch.manual_seed(21)
+        cr_layer = lgm.CrossRelationAttention(8, 8, num_relations=3, dropout=0.1, abstain=False)
+        self.assertEqual(list(cr_layer.state_dict().keys()), list(v1_layer.state_dict().keys()))
+        self.assertIsNone(cr_layer.abstain_logit)
+
+        # Eval mode bit-identity.
+        v1_layer.eval()
+        cr_layer.eval()
+        out_v1, attn_v1 = v1_layer(x, edge_index, edge_type, present)
+        out_cr, attn_cr = cr_layer(x, edge_index, edge_type, present)
+        self.assertTrue(torch.equal(out_v1, out_cr))
+        self.assertTrue(torch.equal(attn_v1, attn_cr))
+
+        # Train mode with dropout under identical RNG seed.
+        v1_layer.train()
+        cr_layer.train()
+        torch.manual_seed(99)
+        out_v1_tr, attn_v1_tr = v1_layer(x, edge_index, edge_type, present)
+        torch.manual_seed(99)
+        out_cr_tr, attn_cr_tr = cr_layer(x, edge_index, edge_type, present)
+        self.assertTrue(torch.equal(out_v1_tr, out_cr_tr))
+        self.assertTrue(torch.equal(attn_v1_tr, attn_cr_tr))
+
+        # Full 2-layer stack bit-identity.
+        torch.manual_seed(22)
+        v1_stack = RGATStack(8, dropout=0.1, num_relations=3)
+        torch.manual_seed(22)
+        cr_stack = lgm.CrossRelationStack(8, dropout=0.1, num_relations=3, abstain=False)
+        v1_stack.eval()
+        cr_stack.eval()
+        res_v1 = v1_stack(x, edge_index, edge_type, present)
+        res_cr = cr_stack(x, edge_index, edge_type, present)
+        self.assertTrue(torch.equal(res_v1.h, res_cr.h))
+        for a, b in zip(res_v1.attention, res_cr.attention, strict=True):
+            self.assertTrue(torch.equal(a, b))
+        for a, b in zip(res_v1.embeddings, res_cr.embeddings, strict=True):
+            self.assertTrue(torch.equal(a, b))
+
+    def test_zero_in_edge_target_and_empty_graph_no_nan(self) -> None:
+        torch.manual_seed(23)
+        x = torch.randn(2, 4, 4, 6)
+        empty_index = torch.empty((2, 0), dtype=torch.int64)
+        empty_type = torch.empty((0,), dtype=torch.int64)
+        partial_index = torch.tensor([[2], [1]], dtype=torch.int64)  # node 0 (CPI) has 0 in-edges
+        partial_type = torch.tensor([0], dtype=torch.int64)
+
+        for abstain in (True, False):
+            layer = lgm.CrossRelationAttention(6, 6, num_relations=2, dropout=0.0, abstain=abstain)
+            out_empty, attn_empty = layer(x, empty_index, empty_type)
+            self.assertEqual(tuple(attn_empty.shape), (2, 4, 0))
+            self.assertTrue(torch.isfinite(out_empty).all())
+            self.assertTrue(torch.equal(out_empty, layer.root(x)))
+
+            out_part, attn_part = layer(x, partial_index, partial_type)
+            self.assertTrue(torch.isfinite(out_part).all())
+            self.assertTrue(torch.isfinite(attn_part).all())
+            self.assertTrue(torch.equal(out_part[:, :, 0], layer.root(x)[:, :, 0]))
+
+            stack = lgm.CrossRelationStack(6, dropout=0.0, num_relations=2, abstain=abstain)
+            stack_out = stack(x, empty_index, empty_type)
+            self.assertTrue(torch.isfinite(stack_out.h).all())
+
+    def test_absent_source_gets_weight_zero(self) -> None:
+        torch.manual_seed(24)
+        x = torch.randn(2, 4, 3, 6)
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+        present = torch.ones(2, 4, 3, dtype=torch.bool)
+        present[:, -1, 2] = False  # candidate source 2 absent at origin step
+        present[0, 0, 1] = False
+        present[0, 0, 2] = False   # both sources absent at (0, 0)
+
+        for abstain in (True, False):
+            layer = lgm.CrossRelationAttention(6, 6, num_relations=2, dropout=0.0, abstain=abstain)
+            out, attn = layer(x, edge_index, edge_type, present)
+            self.assertTrue(torch.isfinite(out).all())
+            self.assertTrue(torch.isfinite(attn).all())
+            self.assertTrue(torch.equal(attn[:, -1, 1], torch.zeros(2)))
+            self.assertTrue(torch.equal(attn[0, 0], torch.zeros(2)))
+            self.assertTrue(torch.equal(out[0, 0, 0], layer.root(x)[0, 0, 0]))
+
+    def test_abstain_logit_saturation_and_gradient(self) -> None:
+        torch.manual_seed(25)
+        x = torch.randn(2, 4, 3, 6)
+        edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 1], dtype=torch.int64)
+
+        layer = lgm.CrossRelationAttention(6, 6, num_relations=2, dropout=0.0, abstain=True)
+        no_abstain = lgm.CrossRelationAttention(6, 6, num_relations=2, dropout=0.0, abstain=False)
+        no_abstain.load_state_dict({k: v for k, v in layer.state_dict().items() if k != "abstain_logit"})
+
+        # Gradient flows to abstain_logit at init.
+        out0, _ = layer(x, edge_index, edge_type)
+        (out0[:, -1, 0] ** 2).mean().backward()
+        self.assertIsNotNone(layer.abstain_logit.grad)
+        self.assertNotEqual(float(layer.abstain_logit.grad), 0.0)
+
+        # +20 saturates to full abstention (edge weights ~0, output ~root(x)).
+        with torch.no_grad():
+            layer.abstain_logit.fill_(20.0)
+            out_pos, attn_pos = layer(x, edge_index, edge_type)
+            self.assertLess(float(attn_pos.max()), 1e-5)
+            torch.testing.assert_close(out_pos, layer.root(x), atol=1e-4, rtol=1e-4)
+
+            # -20 saturates to no abstention (matches abstain=False).
+            layer.abstain_logit.fill_(-20.0)
+            out_neg, attn_neg = layer(x, edge_index, edge_type)
+            out_ref, attn_ref = no_abstain(x, edge_index, edge_type)
+            torch.testing.assert_close(attn_neg, attn_ref, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(out_neg, out_ref, atol=1e-5, rtol=1e-5)
+
+    def test_deferred_options_not_present(self) -> None:
+        for cls in (lgm.CrossRelationAttention, lgm.CrossRelationStack):
+            params = inspect.signature(cls.__init__).parameters
+            self.assertIn("abstain", params)
+            self.assertEqual(params["abstain"].kind, inspect.Parameter.KEYWORD_ONLY)
+            self.assertIs(params["abstain"].default, True)
+            for deferred in ("heads", "num_bases", "edge_dim"):
+                self.assertNotIn(deferred, params, f"{cls.__name__} must not include deferred option {deferred}")
 
 
 if __name__ == "__main__":
