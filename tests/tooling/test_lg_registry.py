@@ -532,11 +532,20 @@ class A4PackageTiersAndReplicationTests(unittest.TestCase):
             lgr.canonical_string(lgr.HSTAR),
             "X.l1.lin.s0.t.x.a1.gat.d16.h1.b2.e1.u0.rjt.n0.z.t0.p0.r0",
         )
-        self.assertEqual(len(lgr.package_h_named_cells()), 41)
-        self.assertEqual(lgr.tier_size("PkgH"), 39)
-        self.assertEqual(lgr.tier_size("PkgH-B"), 4)
-        self.assertEqual(len(lgr.package_j_named_cells()), 124)
-        self.assertEqual(lgr.tier_size("PkgJ"), 89)
+        h_named = lgr.package_h_named_cells()
+        j_named = lgr.package_j_named_cells()
+        self.assertEqual(len(h_named), 84)
+        self.assertIn("H24.xs", h_named)
+        self.assertIn("H*~zero", h_named)
+        self.assertEqual(lgr.tier_size("PkgH"), 62)
+        self.assertEqual(lgr.tier_size("PkgH-B"), 12)
+        self.assertEqual(len(j_named), 248)
+        self.assertIn("v1.AN=rjt~zero", j_named)
+        self.assertEqual(lgr.tier_size("PkgJ"), 97)
+
+        for sid, names in lgr.A4_COVERAGE.items():
+            pool = h_named if sid.startswith("H") else j_named
+            self.assertTrue(all(n in pool for n in names), f"missing coverage for {sid}: {names}")
 
         pkg_h = [c for _, c in lgr.iter_tier("PkgH")]
         self.assertEqual(pkg_h[0].canonical_str, lgr.canonical_string(lgr.HSTAR))
@@ -547,18 +556,17 @@ class A4PackageTiersAndReplicationTests(unittest.TestCase):
         self.assertEqual(app_h0["gates"]["Bypass"], "not_run")
 
         pkg_hb = [c for _, c in lgr.iter_tier("PkgH-B")]
-        self.assertEqual(
-            [c.canonical_str for c in pkg_hb],
-            [
-                lgr.canonical_string(lgr.HSTAR, sample_size=218),
-                lgr.canonical_string(lgr.V1, sample_size=218),
-                lgr.canonical_string(lgr.HSTAR, sample_size=436),
-                lgr.canonical_string(lgr.V1, sample_size=436),
-            ],
-        )
+        a11t = lgr.make_levels(E="l6", R="lin", G="t")
+        expected_hb = [
+            lgr.canonical_string(lgr.canonicalize(cc), sample_size=b)
+            for b in (218, 436)
+            for base in (lgr.HSTAR, lgr.V1, a11t)
+            for cc in (base, lgr.make_levels(base, G="zero"))
+        ]
+        self.assertEqual([c.canonical_str for c in pkg_hb], expected_hb)
 
         pkg_j = [c for _, c in lgr.iter_tier("PkgJ")]
-        self.assertEqual(len({c.canonical_str for c in pkg_j}), 89)
+        self.assertEqual(len({c.canonical_str for c in pkg_j}), 97)
         self.assertTrue(all(c.status == "exploratory" and c.executable for c in pkg_j))
 
     def test_a4_counts_pinned_per_package_generator_and_a3_reuse(self) -> None:
@@ -570,54 +578,62 @@ class A4PackageTiersAndReplicationTests(unittest.TestCase):
             {"known1hop": 900, "twohop": 1180, "falseedge": 810, "screened": 510, "nonlin": 0},
         )
 
-        self.assertEqual(rep["PkgH"]["cells"], 39)
-        self.assertEqual(rep["PkgH"]["named_cells"], 41)
+        self.assertEqual(rep["PkgH"]["cells"], 62)
+        self.assertEqual(rep["PkgH"]["named_cells"], 84)
         self.assertEqual(rep["PkgH"]["cells_also_in_T1"], 3)
-        self.assertEqual(rep["PkgH"]["gross"], 5760)
-        self.assertEqual(rep["PkgH"]["unique"], 7050)
-        self.assertEqual(rep["PkgH"]["reused"], 400)
-        self.assertEqual(rep["PkgH"]["incremental"], 6650)
-        self.assertEqual(rep["PkgH"]["incremental_control_only"], 1700)
+        self.assertEqual(rep["PkgH"]["gross"], 10710)
+        self.assertEqual(rep["PkgH"]["unique"], 11790)
+        self.assertEqual(rep["PkgH"]["reused"], 640)
+        self.assertEqual(rep["PkgH"]["incremental"], 11150)
+        self.assertEqual(rep["PkgH"]["incremental_control_only"], 1550)
         self.assertEqual(rep["PkgH"]["incremental_control_only_head"], 180)
-        self.assertEqual(rep["PkgH"]["incremental_by_kind"], {"full": 6470, "head": 180})
+        self.assertEqual(
+            rep["PkgH"]["incremental_matched_v1_by_generator"],
+            {"known1hop": 140, "twohop": 240, "falseedge": 150, "screened": 390, "nonlin": 450},
+        )
+        self.assertEqual(rep["PkgH"]["incremental_by_kind"], {"full": 9470, "head": 180, "inner": 1500})
         self.assertEqual(
             rep["PkgH"]["incremental_by_generator"],
-            {"known1hop": 1070, "twohop": 1260, "falseedge": 1080, "screened": 1530, "nonlin": 1710},
+            {"known1hop": 1970, "twohop": 2160, "falseedge": 1980, "screened": 2430, "nonlin": 2610},
         )
 
-        self.assertEqual(rep["PkgH-B"]["cells"], 4)
-        self.assertEqual(rep["PkgH-B"]["incremental"], 1800)
-        self.assertEqual(
-            rep["PkgH-B"]["incremental_by_generator"],
-            {"known1hop": 360, "twohop": 360, "falseedge": 360, "screened": 360, "nonlin": 360},
-        )
+        self.assertEqual(rep["PkgH-B"]["cells"], 12)
+        self.assertEqual(rep["PkgH-B"]["incremental"], 3180)
+        self.assertEqual(rep["PkgH-B"]["by_B"], {218: 1590, 436: 1590})
 
-        self.assertEqual(rep["PkgJ"]["cells"], 89)
-        self.assertEqual(rep["PkgJ"]["named_cells"], 124)
+        self.assertEqual(rep["PkgJ"]["cells"], 97)
+        self.assertEqual(rep["PkgJ"]["named_cells"], 248)
         self.assertEqual(rep["PkgJ"]["cells_also_in_T1"], 10)
-        self.assertEqual(rep["PkgJ"]["cells_also_in_PkgH"], 3)
-        self.assertEqual(rep["PkgJ"]["gross"], 13710)
-        self.assertEqual(rep["PkgJ"]["unique"], 13370)
-        self.assertEqual(rep["PkgJ"]["reused"], 2040)
-        self.assertEqual(rep["PkgJ"]["incremental"], 11330)
+        self.assertEqual(rep["PkgJ"]["cells_also_in_PkgH"], 7)
+        self.assertEqual(rep["PkgJ"]["gross"], 14910)
+        self.assertEqual(rep["PkgJ"]["unique"], 14720)
+        self.assertEqual(rep["PkgJ"]["reused"], 2640)
+        self.assertEqual(rep["PkgJ"]["incremental"], 12080)
         self.assertEqual(rep["PkgJ"]["incremental_control_only"], 1950)
         self.assertEqual(rep["PkgJ"]["incremental_control_only_head"], 0)
-        self.assertEqual(rep["PkgJ"]["incremental_by_kind"], {"full": 11330})
+        self.assertEqual(rep["PkgJ"]["incremental_by_kind"], {"full": 12080})
         self.assertEqual(
             rep["PkgJ"]["incremental_by_generator"],
-            {"known1hop": 840, "twohop": 1850, "falseedge": 1070, "screened": 3710, "nonlin": 3860},
+            {"known1hop": 990, "twohop": 2000, "falseedge": 1220, "screened": 3860, "nonlin": 4010},
         )
+        self.assertEqual(rep["PkgJ"]["reads_from_PkgH"], 1550)
+        self.assertEqual(rep["PkgJ"]["independent_refit_share"], 0.1283)
+        self.assertEqual(rep["PkgJ"]["dependency_reads_from_B_block"], 3180)
 
-        self.assertEqual(rep["A4_total_incremental_incl_T1"], 23180)
+        self.assertEqual(
+            rep["replication_ceiling"],
+            {"B109_union": 24320, "B_block": 3180, "total": 27500, "of_which_from_T1_on_11_20": 1090},
+        )
+        self.assertEqual(rep["A4_total_incremental_incl_T1"], 29810)
         self.assertEqual(
             rep["A3_fleet_reuse_same_class"],
             {
                 "T2a": 1710,
-                "T2b": 5200,
+                "T2b": 5500,
                 "T3": 3300,
                 "T4a": 990,
-                "total": 11200,
-                "package_keys_outside_A3_T1_T4a": 8580,
+                "total": 11500,
+                "package_keys_outside_A3_T1_T4a": 14910,
             },
         )
         self.assertEqual(rep["A3_T1_T4a_check"], 2360820)
@@ -634,30 +650,79 @@ class A4PackageTiersAndReplicationTests(unittest.TestCase):
 
         hstar_id = lgr.canonical_string(lgr.HSTAR)
         v1_218_id = lgr.canonical_string(lgr.V1, sample_size=218)
-        sealed = lgr.seal_lead_list((hstar_id, v1_218_id), discovery_manifest_sha256="d" * 64)
+        lead_h = lgr.make_lead_scope(
+            lead_id="cell:H*:screened:moderate",
+            kind="cell",
+            cell=hstar_id,
+            generator="screened",
+            regime="moderate",
+        )
+        lead_b = lgr.make_lead_scope(
+            lead_id="effect:v1_b218:twohop:moderate",
+            kind="effect",
+            cell=v1_218_id,
+            generator="twohop",
+            regime="moderate",
+            comparator=lgr.canonical_string(lgr.V1),
+        )
+        pkgh_sha, pkgj_sha, approval = "a" * 64, "b" * 64, "c" * 64
 
-        # Tampered digest refused.
+        # Missing approval or manifest digests refused.
+        with self.assertRaises(ValueError):
+            lgr.seal_lead_list(
+                (lead_h,), pkgh_manifest_sha256=pkgh_sha, pkgj_manifest_sha256=pkgj_sha, approval_digest=""
+            )
+        with self.assertRaises(ValueError):
+            lgr.seal_lead_list(
+                (lead_h,), pkgh_manifest_sha256="bad", pkgj_manifest_sha256=pkgj_sha, approval_digest=approval
+            )
+
+        # Empty lead list IS valid (A4 rev 3 sec 4.8.5) and yields zero dispatched cells.
+        empty_sealed = lgr.seal_lead_list(
+            (), pkgh_manifest_sha256=pkgh_sha, pkgj_manifest_sha256=pkgj_sha, approval_digest=approval
+        )
+        self.assertEqual(lgr.build_replication_queue(lead_list=empty_sealed), ())
+        self.assertEqual(empty_sealed.support_fit_keys(), frozenset())
+
+        sealed = lgr.seal_lead_list(
+            (lead_h, lead_b),
+            pkgh_manifest_sha256=pkgh_sha,
+            pkgj_manifest_sha256=pkgj_sha,
+            approval_digest=approval,
+        )
+        # Tampered digest or mismatched approval / manifest digests refused.
         tampered = lgr.SealedLeadList(
             leads=sealed.leads,
-            discovery_manifest_sha256=sealed.discovery_manifest_sha256,
+            pkgh_manifest_sha256=sealed.pkgh_manifest_sha256,
+            pkgj_manifest_sha256=sealed.pkgj_manifest_sha256,
+            approval_digest=sealed.approval_digest,
             lead_list_sha256="0" * 64,
         )
         with self.assertRaises(ValueError):
             lgr.build_replication_queue(lead_list=tampered)
+        with self.assertRaises(ValueError):
+            lgr.verify_sealed_lead_list(sealed, expected_approval_digest="f" * 64)
+        with self.assertRaises(ValueError):
+            lgr.verify_sealed_lead_list(sealed, expected_pkgh_sha256="f" * 64)
 
         # Substituting any discovery seed (11-20) into replication seeds is refused.
         with self.assertRaises(ValueError):
             lgr.build_replication_queue(lead_list=sealed, seeds=(11, *range(22, 31)))
 
-        # Unknown lead ID is refused.
+        # Unknown lead cell is refused.
         with self.assertRaises(ValueError):
-            lgr.seal_lead_list(("X.nonexistent",), discovery_manifest_sha256="d" * 64)
+            lgr.make_lead_scope(
+                lead_id="bad", kind="cell", cell="X.nonexistent", generator="screened", regime="moderate"
+            )
 
-        # Valid sealed lead list + exact seeds 21-30 builds the replication queue.
+        # Valid sealed lead list builds scoped replication queue & fit-key support.
         queue = lgr.build_replication_queue(lead_list=sealed)
         self.assertEqual(len(queue), 2)
         self.assertEqual({c.canonical_str for _, c in queue}, {hstar_id, v1_218_id})
         self.assertTrue(all(c.tier == "A4-Rep" and c.executable for _, c in queue))
+        support = sealed.support_fit_keys()
+        self.assertTrue(any(k.generator == "screened" for k in support))
+        self.assertFalse(any(k.generator == "nonlin" for k in support))
 
 
 if __name__ == "__main__":

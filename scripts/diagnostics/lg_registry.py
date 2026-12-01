@@ -18,7 +18,7 @@ from typing import TypedDict, Unpack
 
 import numpy as np
 
-GENERATION_VERSION = "a3-rev12-a4-rev1-v1"
+GENERATION_VERSION = "a3-rev12-a4-rev3-v1"
 A3_I3_B2: bool = True
 
 T1_GENERATORS: tuple[str, ...] = ("known1hop", "twohop", "falseedge", "screened")
@@ -1020,8 +1020,54 @@ def earlier_tier_canonical_strings() -> frozenset[str]:
     )
 
 
+def _with_twins(cells: Mapping[str, Mapping[str, str]]) -> dict[str, dict[str, str]]:
+    out = {k: dict(v) for k, v in cells.items()}
+    for name, lv in cells.items():
+        out.setdefault(f"{name}~zero", make_levels(lv, G="zero"))
+    return out
+
+
+A11T: Mapping[str, str] = MappingProxyType(make_levels(E="l6", R="lin", G="t"))
+
+A4_COVERAGE: Mapping[str, tuple[str, ...]] = MappingProxyType({
+    "H1": ("H*.E=dir",),
+    "H2": ("H*", "H*.E=l6"),
+    "H3": ("H*.RN=r1",),
+    "H4": ("H*",),
+    "H5": ("H*-G", "v1+G"),
+    "H6": ("H*-AB", "v1+AB"),
+    "H7": ("H*-N", "v1+N"),
+    "H8": ("H*.D=d24", "H*.D=d32"),
+    "H9": ("H*.H=h2c", "H*.H=h2a", "H*.H=h2g"),
+    "H10": ("H*-B", "v1+B"),
+    "H11": ("H*-EA", "v1+EA"),
+    "H12": ("H*-AN", "v1+AN", "H*.AN=frz", "H*.AN=rfz"),
+    "H14": ("H*.R=gam",),
+    "H15": ("H*.W=p10", "H*.W=p30"),
+    "H16": (),
+    "H19": ("H*.G=c", "H*.G=none", "H*.G=zero"),
+    "H20": ("H*.R=rml",),
+    "H22": ("H*.G=q",),
+    "H24": ("H24.w1", "H24.w10", "H24.w100", "H24.xs"),
+    "H26": ("H*.G=q", "H*.G=m"),
+    "H31": ("H*.EW=u1",),
+    "J2": ("v1.G=m", "A10.G=m", "A01.G=m", "A11.G=m"),
+    "J4": ("A11.G=t", "v1.G=t"),
+    "J5": ("A11.G=t.x.a1.gat.e1",),
+    "J13": ("A11.G=true", "A11.G=none", "A11.G=zero"),
+    "J15": ("A11.G=none",),
+    "J18": ("A11.G=k2", "A11.G=k3"),
+    "J19": ("A11.G=rk2", "A11.G=rk3"),
+    "J20": ("A11.G=rand",),
+    "J21": ("A11.G=t.pr.a0.mean.e0", "A11.G=t.pr.a0.gv2.e0"),
+    "J22": ("A11t.AN=rfz", "A11t.AN=rjt"),
+    "J26": ("A11t.NE=n1",),
+    "J27": ("A11t.RN=r1",),
+})
+
+
 def package_h_named_cells() -> Mapping[str, dict[str, str]]:
-    """Return the 41 named Package H cells (H*, leave-one-out, add-one-in, variants, controls)."""
+    """Return the 84 named Package H cells (H*, loo/aoi, variants, H24.xs, per-cell Arm 5 twins)."""
     cells: dict[str, dict[str, str]] = {"H*": make_levels(HSTAR)}
     for fac in H_CHOICES:
         cells[f"H*-{fac}"] = make_levels(HSTAR, **{fac: V1[fac]})
@@ -1033,15 +1079,15 @@ def package_h_named_cells() -> Mapping[str, dict[str, str]]:
     for fac, vals in _H_VARIANTS.items():
         for val in vals:
             cells[f"H*.{fac}={val}"] = make_levels(HSTAR, **{fac: val})
-    for s_val in ("w1", "w10", "w100"):
+    for s_val in ("w1", "w10", "w100", "xs"):
         cells[f"H24.{s_val}"] = make_levels(HSTAR, R="mlp", S=s_val)
     for g_val in ("c", "none", "zero", "q", "m"):
         cells[f"H*.G={g_val}"] = make_levels(HSTAR, G=g_val)
-    return cells
+    return _with_twins(cells)
 
 
 def package_j_named_cells() -> Mapping[str, dict[str, str]]:
-    """Return the 124 named Package J cells (arch x edge set, attention before EA, anchors/NE/RN)."""
+    """Return the 248 named Package J cells (arch x edge set, attn/EA, anchors/NE/RN, per-cell twins)."""
     cells: dict[str, dict[str, str]] = {}
     for arch_name, (e_val, r_val) in _J_ARCHS.items():
         for g_val in FACTORS["G"]:
@@ -1059,7 +1105,7 @@ def package_j_named_cells() -> Mapping[str, dict[str, str]]:
     for base_name, base_lv in anchor_bases.items():
         for fac, val in (("AN", "rfz"), ("AN", "rjt"), ("NE", "n1"), ("RN", "r1")):
             cells[f"{base_name}.{fac}={val}"] = make_levels(base_lv, **{fac: val})
-    return cells
+    return _with_twins(cells)
 
 
 def _dedup_package_entries(
@@ -1093,25 +1139,26 @@ def _dedup_package_entries(
 def _build_pkg_h_b_entries() -> tuple[CellEntry, ...]:
     entries: list[CellEntry] = []
     for bsize in (218, 436):
-        for raw in (HSTAR, V1):
-            can = canonicalize(raw)
-            cstr = canonical_string(can, sample_size=bsize)
-            entries.append(
-                CellEntry(
-                    tier="PkgH-B",
-                    index=len(entries),
-                    name=cstr,
-                    canonical_str=cstr,
-                    tuple_id=tuple_id(cstr),
-                    levels=MappingProxyType(can),
-                    status="exploratory",
-                    sample_size=bsize,
-                    generators=A3_GENERATORS,
-                    executable=True,
-                    kind="factorial",
-                    level_not_run=level_not_run(raw),
+        for base in (HSTAR, V1, A11T):
+            for raw in (base, make_levels(base, G="zero")):
+                can = canonicalize(raw)
+                cstr = canonical_string(can, sample_size=bsize)
+                entries.append(
+                    CellEntry(
+                        tier="PkgH-B",
+                        index=len(entries),
+                        name=cstr,
+                        canonical_str=cstr,
+                        tuple_id=tuple_id(cstr),
+                        levels=MappingProxyType(can),
+                        status="exploratory",
+                        sample_size=bsize,
+                        generators=A3_GENERATORS,
+                        executable=True,
+                        kind="factorial",
+                        level_not_run=level_not_run(raw),
+                    )
                 )
-            )
     return tuple(entries)
 
 
@@ -1160,54 +1207,219 @@ def _a4_tiers() -> Mapping[str, tuple[CellEntry, ...]]:
     })
 
 
+def _is_hex64(value: str) -> bool:
+    return len(value) == 64 and all(ch in "0123456789abcdef" for ch in value)
+
+
+@dataclass(frozen=True)
+class LeadScope:
+    """Per-lead replication scope and exact fit-key support (A4 rev 3 section 4.8.5)."""
+
+    lead_id: str
+    kind: str
+    cell: str
+    generator: str
+    regime: str
+    fit_keys: tuple[FitKey, ...]
+    comparator: str | None = None
+
+
+def _fit_keys_for_cell_scope(
+    entry: CellEntry, gen: str, regimes: Sequence[str], *, i3_at_b2: bool = A3_I3_B2
+) -> list[FitKey]:
+    keys: dict[FitKey, None] = {}
+    mv = matched_v1(entry.levels)
+    prim = make_levels(G="m") if gen in ("known1hop", "falseedge") else make_levels(G="c")
+    twin = canonicalize({**entry.levels, "G": "zero"})
+    for reg in regimes:
+        for lv in (entry.levels, mv, prim, twin):
+            pair = cell_fit_keys(lv, gen, reg, sample_size=entry.sample_size, i3_at_b2=i3_at_b2)
+            if pair is not None:
+                for fk in (*pair[0], *pair[1]):
+                    keys.setdefault(fk.base_key(), None)
+        head_an = "rjt" if entry.levels["AN"] == "rjt" else "jnt"
+        keys.setdefault(FitKey(entry.sample_size, gen, reg, "head", head_an, "-", 0, -1, 0), None)
+        keys.setdefault(FitKey(entry.sample_size, gen, reg, "head", "jnt", "-", 0, -1, 0), None)
+    return list(keys)
+
+
+class _LeadScopeKwargs(TypedDict, total=False):
+    comparator: str | None
+
+
+def make_lead_scope(
+    *,
+    lead_id: str,
+    kind: str,
+    cell: str,
+    generator: str,
+    regime: str,
+    **kwargs: Unpack[_LeadScopeKwargs],
+) -> LeadScope:
+    """Build a verified ``LeadScope`` with exact per-lead fit-key support for A4 rev 3."""
+    comparator = kwargs.get("comparator")
+    if not lead_id.strip():
+        raise ValueError("lead_id must be non-empty")
+    if kind not in ("cell", "effect"):
+        raise ValueError(f"lead kind must be 'cell' or 'effect', got {kind!r}")
+    if generator not in A3_GENERATORS:
+        raise ValueError(f"unknown generator {generator!r}")
+    if regime not in REGIMES:
+        raise ValueError(f"unknown regime {regime!r}")
+
+    pool = {c.canonical_str: c for c in _a4_tiers()[REPLICATION_TIER]}
+    if cell not in pool:
+        raise ValueError(f"unknown lead cell not in A4 replication pool: {cell!r}")
+    if comparator is not None and comparator not in pool:
+        raise ValueError(f"unknown comparator cell not in A4 replication pool: {comparator!r}")
+
+    target_regimes: tuple[str, ...] = REGIMES if kind == "cell" else tuple(dict.fromkeys((regime, "noise")))
+    keys: dict[FitKey, None] = {}
+    for fk in _fit_keys_for_cell_scope(pool[cell], generator, target_regimes):
+        keys.setdefault(fk, None)
+    if comparator is not None:
+        for fk in _fit_keys_for_cell_scope(pool[comparator], generator, target_regimes):
+            keys.setdefault(fk, None)
+    return LeadScope(
+        lead_id=lead_id,
+        kind=kind,
+        cell=cell,
+        generator=generator,
+        regime=regime,
+        fit_keys=tuple(keys),
+        comparator=comparator,
+    )
+
+
 @dataclass(frozen=True)
 class SealedLeadList:
     """Committed lead list required before executing replication tier ``A4-Rep`` (seeds 21-30)."""
 
-    leads: tuple[str, ...]
-    discovery_manifest_sha256: str
+    leads: tuple[LeadScope, ...]
+    pkgh_manifest_sha256: str
+    pkgj_manifest_sha256: str
+    approval_digest: str
     lead_list_sha256: str
 
+    def support_fit_keys(self) -> frozenset[FitKey]:
+        """Return the union of base fit keys (without seed) across all listed leads."""
+        return frozenset(fk.base_key() for ld in self.leads for fk in ld.fit_keys)
 
-def _lead_list_digest(leads: Sequence[str], discovery_manifest_sha256: str) -> str:
+
+def _lead_scope_payload(ld: LeadScope) -> dict[str, object]:
+    return {
+        "lead_id": ld.lead_id,
+        "kind": ld.kind,
+        "cell": ld.cell,
+        "comparator": ld.comparator,
+        "generator": ld.generator,
+        "regime": ld.regime,
+        "fit_keys": [
+            [
+                fk.sample_size,
+                fk.generator,
+                fk.regime,
+                fk.kind,
+                fk.model_cfg,
+                fk.edge_token,
+                fk.draw,
+                fk.inner_split,
+                fk.repeat,
+            ]
+            for fk in ld.fit_keys
+        ],
+    }
+
+
+def _lead_list_digest(
+    leads: Sequence[LeadScope],
+    pkgh_manifest_sha256: str,
+    pkgj_manifest_sha256: str,
+    approval_digest: str,
+) -> str:
     payload = {
-        "discovery_manifest_sha256": discovery_manifest_sha256,
-        "leads": sorted(set(leads)),
+        "pkgh_manifest_sha256": pkgh_manifest_sha256,
+        "pkgj_manifest_sha256": pkgj_manifest_sha256,
+        "approval_digest": approval_digest,
+        "leads": [_lead_scope_payload(ld) for ld in sorted(leads, key=lambda x: x.lead_id)],
     }
     return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
 
 
 def seal_lead_list(
-    leads: Sequence[str], *, discovery_manifest_sha256: str
+    leads: Sequence[LeadScope],
+    *,
+    pkgh_manifest_sha256: str,
+    pkgj_manifest_sha256: str,
+    approval_digest: str,
 ) -> SealedLeadList:
-    """Seal a non-empty list of A4 discovery lead canonical IDs against a discovery manifest."""
-    if not discovery_manifest_sha256.strip():
-        raise ValueError("discovery_manifest_sha256 must be non-empty")
-    unique = tuple(sorted(set(leads)))
-    if not unique:
-        raise ValueError("lead list must contain at least one lead canonical ID")
+    """Seal an A4 rev 3 lead list (empty list allowed) against both discovery manifests and approval."""
+    for label, val in (
+        ("pkgh_manifest_sha256", pkgh_manifest_sha256),
+        ("pkgj_manifest_sha256", pkgj_manifest_sha256),
+        ("approval_digest", approval_digest),
+    ):
+        if not _is_hex64(val):
+            raise ValueError(f"{label} must be a 64-char lowercase hex digest, got {val!r}")
+    ordered = tuple(sorted(leads, key=lambda ld: ld.lead_id))
+    lead_ids = [ld.lead_id for ld in ordered]
+    if len(set(lead_ids)) != len(lead_ids):
+        raise ValueError("duplicate lead_id in lead list")
     valid_ids = {c.canonical_str for c in _a4_tiers()[REPLICATION_TIER]}
-    unknown = [cid for cid in unique if cid not in valid_ids]
-    if unknown:
-        raise ValueError(f"unknown lead ID(s) not in A4 replication pool: {unknown[:3]}")
+    for ld in ordered:
+        if ld.cell not in valid_ids:
+            raise ValueError(f"unknown lead cell not in A4 replication pool: {ld.cell!r}")
+        if ld.comparator is not None and ld.comparator not in valid_ids:
+            raise ValueError(f"unknown lead comparator not in A4 replication pool: {ld.comparator!r}")
     return SealedLeadList(
-        leads=unique,
-        discovery_manifest_sha256=discovery_manifest_sha256,
-        lead_list_sha256=_lead_list_digest(unique, discovery_manifest_sha256),
+        leads=ordered,
+        pkgh_manifest_sha256=pkgh_manifest_sha256,
+        pkgj_manifest_sha256=pkgj_manifest_sha256,
+        approval_digest=approval_digest,
+        lead_list_sha256=_lead_list_digest(
+            ordered, pkgh_manifest_sha256, pkgj_manifest_sha256, approval_digest
+        ),
     )
 
 
-def verify_sealed_lead_list(lead_list: SealedLeadList) -> None:
-    """Verify integrity and membership of a sealed replication lead list."""
-    if not lead_list.leads or not lead_list.discovery_manifest_sha256.strip():
-        raise ValueError("sealed lead list is empty or missing discovery_manifest_sha256")
-    expected = _lead_list_digest(lead_list.leads, lead_list.discovery_manifest_sha256)
+def verify_sealed_lead_list(
+    lead_list: SealedLeadList,
+    *,
+    expected_sha256: str | None = None,
+    expected_approval_digest: str | None = None,
+    expected_pkgh_sha256: str | None = None,
+    expected_pkgj_sha256: str | None = None,
+) -> None:
+    """Verify integrity, approval, discovery manifest bindings, and scope of a sealed lead list."""
+    for label, val in (
+        ("pkgh_manifest_sha256", lead_list.pkgh_manifest_sha256),
+        ("pkgj_manifest_sha256", lead_list.pkgj_manifest_sha256),
+        ("approval_digest", lead_list.approval_digest),
+        ("lead_list_sha256", lead_list.lead_list_sha256),
+    ):
+        if not _is_hex64(val):
+            raise ValueError(f"invalid {label} in sealed lead list: {val!r}")
+    expected = _lead_list_digest(
+        lead_list.leads,
+        lead_list.pkgh_manifest_sha256,
+        lead_list.pkgj_manifest_sha256,
+        lead_list.approval_digest,
+    )
     if lead_list.lead_list_sha256 != expected:
         raise ValueError("sealed lead list SHA-256 mismatch")
+    checks = (
+        ("expected_sha256", expected_sha256, lead_list.lead_list_sha256),
+        ("expected_approval_digest", expected_approval_digest, lead_list.approval_digest),
+        ("expected_pkgh_sha256", expected_pkgh_sha256, lead_list.pkgh_manifest_sha256),
+        ("expected_pkgj_sha256", expected_pkgj_sha256, lead_list.pkgj_manifest_sha256),
+    )
+    for label, want, actual in checks:
+        if want is not None and actual != want:
+            raise ValueError(f"sealed lead list {label} mismatch: {actual!r} != {want!r}")
     valid_ids = {c.canonical_str for c in _a4_tiers()[REPLICATION_TIER]}
-    unknown = [cid for cid in lead_list.leads if cid not in valid_ids]
-    if unknown:
-        raise ValueError(f"unknown lead ID(s) in sealed lead list: {unknown[:3]}")
+    for ld in lead_list.leads:
+        if ld.cell not in valid_ids:
+            raise ValueError(f"unknown lead cell in sealed lead list: {ld.cell!r}")
 
 
 def build_replication_queue(
@@ -1223,7 +1435,9 @@ def build_replication_queue(
         raise ValueError(
             f"replication queue requires exact REPLICATION_SEEDS {REPLICATION_SEEDS}, got {tuple(seeds)}"
         )
-    lead_set = set(lead_list.leads)
+    if not lead_list.leads:
+        return ()
+    lead_set = {ld.cell for ld in lead_list.leads}
     out: list[tuple[int, CellEntry]] = []
     for idx, cell in iter_tier(REPLICATION_TIER):
         if cell.canonical_str not in lead_set:
@@ -1570,6 +1784,8 @@ def registry_sha256(
         "v1": dict(V1),
         "p11": dict(P11),
         "hstar": dict(HSTAR),
+        "a11t": dict(A11T),
+        "a4_coverage": {k: list(v) for k, v in A4_COVERAGE.items()},
         "h_choices": list(H_CHOICES),
         "h_needs_t": list(H_NEEDS_T),
         "h_variants": {k: list(v) for k, v in _H_VARIANTS.items()},
@@ -1877,17 +2093,21 @@ def _count_pkg_h_b(
     pkg_hb: Sequence[CellEntry], *, i3_at_b2: bool
 ) -> tuple[dict[str, object], set[FitKey]]:
     h28_keys: set[FitKey] = set()
+    by_b: dict[int, int] = {}
     for bsize in (218, 436):
         acc = _TierAccumulator(set())
         for cell in pkg_hb:
             if cell.sample_size == bsize:
                 acc.add_cell(cell, include_controls=True, i3_at_b2=i3_at_b2)
-        h28_keys |= acc.keys | acc.control_keys | _comparator_keys(bsize, i3_at_b2=i3_at_b2)
+        b_keys = acc.keys | acc.control_keys | _comparator_keys(bsize, i3_at_b2=i3_at_b2)
+        by_b[bsize] = SEEDS * len(b_keys)
+        h28_keys |= b_keys
     by_gen = Counter(k.generator for k in h28_keys)
     by_kind = Counter(("cut" if "|" in k.edge_token else k.kind) for k in h28_keys)
     rep: dict[str, object] = {
         "cells": len(pkg_hb),
         "incremental": SEEDS * len(h28_keys),
+        "by_B": by_b,
         "incremental_by_kind": {k: SEEDS * v for k, v in sorted(by_kind.items())},
         "incremental_by_generator": {g: SEEDS * by_gen[g] for g in A3_GENERATORS},
     }
@@ -1915,17 +2135,17 @@ def _count_a3_reuse_from_packages(
 
 
 def count_a4_packages(*, i3_at_b2: bool = A3_I3_B2) -> dict[str, object]:
-    """Compute exact per-package, per-generator, and A3-reuse counts matching A4 section 0/8."""
+    """Compute exact per-package, per-generator, replication-ceiling, and A3-reuse counts (A4 rev 3)."""
     base = _base_tiers()
     a4 = _a4_tiers()
     t1_rep, t1_keys = _count_t1(base, i3_at_b2=i3_at_b2)
     t1_ids = {c.canonical_str for c in base["T1"] if c.kind != "reference_r1"}
-    comp_nl = {k for k in _comparator_keys(109, i3_at_b2=i3_at_b2) if k.generator == "nonlin"}
+    comp = _comparator_keys(109, i3_at_b2=i3_at_b2)
 
     h_acc = _TierAccumulator(set(t1_keys))
     for cell in a4["PkgH"]:
         h_acc.add_cell(cell, include_controls=True, i3_at_b2=i3_at_b2)
-    h_acc.control_keys |= comp_nl
+    h_acc.control_keys |= comp
     h_ids = {c.canonical_str for c in a4["PkgH"]}
     h_rep: dict[str, object] = {
         **h_acc.summarize(len(a4["PkgH"])),
@@ -1936,19 +2156,29 @@ def count_a4_packages(*, i3_at_b2: bool = A3_I3_B2) -> dict[str, object]:
 
     hb_rep, h28_keys = _count_pkg_h_b(a4["PkgH-B"], i3_at_b2=i3_at_b2)
 
-    j_acc = _TierAccumulator(t1_keys | h_acc.keys | h28_keys)
+    done_h = t1_keys | h_acc.keys | h28_keys
+    j_acc = _TierAccumulator(done_h)
     for cell in a4["PkgJ"]:
         j_acc.add_cell(cell, include_controls=True, i3_at_b2=i3_at_b2)
+    j_acc.control_keys |= comp
     j_ids = {c.canonical_str for c in a4["PkgJ"]}
+    j_summary = j_acc.summarize(len(a4["PkgJ"]))
+    h_made = (h_acc.keys | h28_keys) - t1_keys
+    j_reads_from_h = len(j_acc.keys & h_made)
+    j_inc_keys = len(j_acc.keys - done_h)
     j_rep: dict[str, object] = {
-        **j_acc.summarize(len(a4["PkgJ"])),
+        **j_summary,
         "named_cells": len(package_j_named_cells()),
         "distinct_canonical_cells": len(j_ids),
+        "reads_from_PkgH": SEEDS * j_reads_from_h,
+        "independent_refit_share": round(j_reads_from_h / j_inc_keys, 4),
         "cells_also_in_T1": len(j_ids & t1_ids),
         "cells_also_in_PkgH": len(j_ids & h_ids),
+        "dependency_reads_from_B_block": SEEDS * len(h28_keys),
     }
 
-    pkg_keys = h_acc.keys | h28_keys | j_acc.keys
+    b109_union = h_acc.keys | j_acc.keys
+    pkg_keys = b109_union | h28_keys
     total_inc = (
         int(t1_rep["incremental"])  # type: ignore[arg-type]
         + int(h_rep["incremental"])  # type: ignore[arg-type]
@@ -1961,6 +2191,12 @@ def count_a4_packages(*, i3_at_b2: bool = A3_I3_B2) -> dict[str, object]:
         "PkgH": h_rep,
         "PkgH-B": hb_rep,
         "PkgJ": j_rep,
+        "replication_ceiling": {
+            "B109_union": SEEDS * len(b109_union),
+            "B_block": SEEDS * len(h28_keys),
+            "total": SEEDS * len(pkg_keys),
+            "of_which_from_T1_on_11_20": SEEDS * len(b109_union & t1_keys),
+        },
         "A4_total_incremental_incl_T1": total_inc,
         "A3_fleet_reuse_same_class": a3_saved,
         "A3_T1_T4a_check": a3_check,
