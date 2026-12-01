@@ -5365,6 +5365,20 @@ class ReplicationDispatchGateTests(unittest.TestCase):
                     replication_auth=auth_o7, dispatch_tier="T2a", readings_hook=None,
                 )
             self.assertEqual(ok_fleet.executed, 1)
+            self.assertEqual(lge.read_fleet_confirm_seeds(rm_o7), lge.FLEET_CONFIRM_SEEDS)
+
+            # Removing or altering fleet_confirm_seeds in run_manifest.json refuses dispatch.
+            rm_mut = root / "rm_o7_mut.json"
+            rm_data = json.loads(rm_o7.read_text(encoding="utf-8"))
+            rm_data["fleet_confirm_seeds"] = None
+            rm_mut.write_text(json.dumps(rm_data), encoding="utf-8")
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.run_work_units(
+                    (u_seed31,), work, machine_class=mc, n_test=_N_TEST_TINY,
+                    replication_auth=lge.ReplicationAuth(rm_mut, pkgh_m, pkgj_m),
+                    dispatch_tier="T2a",
+                    readings_hook=None,
+                )
 
 
 if __name__ == "__main__":

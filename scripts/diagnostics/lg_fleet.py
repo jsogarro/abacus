@@ -22,6 +22,16 @@ from typing import TypedDict, Unpack, cast
 import lg_registry as lgr
 
 CONFIRM_SEEDS: tuple[int, ...] = tuple(range(11, 21))
+FLEET_CONFIRM_SEEDS: tuple[int, ...] = tuple(range(31, 41))
+DEFAULT_N_TEST = 500
+DEFAULT_FIT_CONFIG: Mapping[str, object] = {
+    "epochs": 20,
+    "lr": 3e-3,
+    "weight_decay": 1e-1,
+    "dropout": 0.1,
+    "hidden": 16,
+}
+_T1_BASE_CELLS: Mapping[str, str] = {"A0M": "A00", "A0R": "A00", "A1M": "A11"}
 
 
 class FleetError(RuntimeError):
@@ -111,22 +121,331 @@ def _canonical_json_bytes(obj: object) -> bytes:
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def execution_digest(seed: int, fit_key: lgr.FitKey, machine_class: str) -> str:
-    """SHA-256 of execution identity ``(seed, fit_key, repeat)`` plus ``machine_class``."""
-    payload = [
-        int(seed),
-        fit_key.sample_size,
-        fit_key.generator,
-        fit_key.regime,
-        fit_key.kind,
-        fit_key.model_cfg,
-        fit_key.edge_token,
-        fit_key.draw,
-        fit_key.inner_split,
-        fit_key.repeat,
-        machine_class,
-    ]
+def _fit_key_canonical_str(fk: lgr.FitKey) -> str:
+    base = fk.base_key()
+    return json.dumps(
+        [
+            base.sample_size,
+            base.generator,
+            base.regime,
+            base.kind,
+            base.model_cfg,
+            base.edge_token,
+            base.draw,
+            base.inner_split,
+        ],
+        separators=(",", ":"),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _T1Template:
+    cell: str
+    kind: str
+    cut: str
+    inner_split: int
+    n_train: int
+    repeat: int
+
+
+def _add_t1_entry_template(
+    entry: lgr.CellEntry,
+    base_map: dict[lgr.FitKey, _T1Template],
+    rep_map: dict[lgr.FitKey, _T1Template],
+) -> None:
+    base_cell = _T1_BASE_CELLS.get(entry.name)
+    for gen in entry.generators:
+        exp = lgr.expand_cell_keys(entry, generators=(gen,), include_controls=False)
+        for fk in (*exp.own, *exp.required):
+            if fk.repeat > 0:
+                if entry.name == "G20" and gen == "twohop":
+                    rep_map[fk] = _T1Template("A00", "full", "full", -1, fk.sample_size, fk.repeat)
+                continue
+            base_k = fk.base_key()
+            if base_k in base_map:
+                continue
+            cut_name = fk.edge_token.split("|", 1)[1] if "|" in fk.edge_token else "full"
+            if gen == "known1hop" and fk.edge_token in {"none"} and "NC1" in entry.t1_cuts:
+                cut_name = "NC1"
+            kind = "cut" if cut_name != "full" else fk.kind
+            cell_name = base_cell if (kind == "full" and base_cell is not None) else entry.name
+            base_map[base_k] = _T1Template(cell_name, kind, cut_name, fk.inner_split, fk.sample_size, 0)
+
+
+@lru_cache(maxsize=1)
+def _t1_execution_templates() -> tuple[Mapping[lgr.FitKey, _T1Template], Mapping[lgr.FitKey, _T1Template]]:
+    base_map: dict[lgr.FitKey, _T1Template] = {}
+    rep_map: dict[lgr.FitKey, _T1Template] = {}
+    for _, entry in lgr.iter_tier("T1"):
+        if entry.kind != "reference_r1":
+            _add_t1_entry_template(entry, base_map, rep_map)
+    for gen in lgr.T1_GENERATORS:
+        for reg in lgr.REGIMES:
+            hk = lgr.FitKey(109, gen, reg, "head", "jnt", "-", 0, -1, 0)
+            base_map[hk] = _T1Template("head_only", "head", "full", -1, 109, 0)
+    return base_map, rep_map
+
+
+def execution_digest(
+    seed: int,
+    fit_key: lgr.FitKey,
+    machine_class: str,
+    *,
+    n_test: int = DEFAULT_N_TEST,
+    fit_config: Mapping[str, object] | None = None,
+) -> str:
+    """Runner-identical SHA-256 execution digest matching ``lg_experiment.key_digest``."""
+    cfg_dict = dict(DEFAULT_FIT_CONFIG if fit_config is None else fit_config)
+    base_map, rep_map = _t1_execution_templates()
+    base_k = fit_key.base_key()
+    tmpl = base_map.get(base_k) if fit_key.repeat == 0 else rep_map.get(fit_key)
+    if tmpl is not None:
+        fk_payload: dict[str, object] = {
+            "tier": "T1",
+            "n_train": tmpl.n_train,
+            "n_test": int(n_test),
+            "fit_config": cfg_dict,
+            "seed": int(seed),
+            "generator": fit_key.generator,
+            "regime": fit_key.regime,
+            "kind": tmpl.kind,
+            "cell": tmpl.cell,
+            "cut": tmpl.cut,
+            "inner_split": tmpl.inner_split,
+        }
+    else:
+        cut_name = fit_key.edge_token.split("|", 1)[1] if "|" in fit_key.edge_token else "full"
+        kind = "cut" if cut_name != "full" else fit_key.kind
+        fk_payload = {
+            "registry_fit_key": _fit_key_canonical_str(base_k),
+            "n_train": fit_key.sample_size,
+            "n_test": int(n_test),
+            "fit_config": cfg_dict,
+            "seed": int(seed),
+            "generator": fit_key.generator,
+            "regime": fit_key.regime,
+            "kind": kind,
+            "draw": fit_key.draw,
+            "edge_token": fit_key.edge_token,
+            "inner_split": fit_key.inner_split,
+        }
+    payload = {
+        "execution_id": {"fit_key": fk_payload, "repeat": fit_key.repeat},
+        "machine_class_id": machine_class,
+    }
     return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+
+
+# ---- Frozen A4 import set (a4_imports.json, A3 rev 14 section 9) ----
+
+
+@dataclass(frozen=True, slots=True)
+class A4ImportEntry:
+    """One sealed A4 package fit imported into a same-class fleet run."""
+
+    generator: str
+    tier: str
+    machine_class: str
+    seed: int
+    fit_key: lgr.FitKey
+    key_digest: str
+    source_bundle: str
+    checkpoint_sha256: str
+
+
+@dataclass(frozen=True)
+class A4ImportSet:
+    """Verified frozen A4 import set consumed by assignment, pricing, and publication."""
+
+    machine_class: str
+    pkgh_manifest_sha256: str
+    pkgj_manifest_sha256: str
+    entries: tuple[A4ImportEntry, ...]
+    digests: frozenset[str]
+    counts_by_gen_tier: Mapping[str, Mapping[str, int]]
+    imports_sha256: str
+
+
+def hash_checkpoint_dir(checkpoint_dir: Path) -> str:
+    """Deterministic SHA-256 over all files inside one committed checkpoint directory."""
+    cdir = Path(checkpoint_dir)
+    if not cdir.is_dir():
+        raise FleetError(f"missing checkpoint directory: {cdir}")
+    files = sorted(p for p in cdir.rglob("*") if p.is_file())
+    if not files:
+        raise FleetError(f"empty checkpoint directory: {cdir}")
+    pairs = [
+        [p.relative_to(cdir).as_posix(), hashlib.sha256(p.read_bytes()).hexdigest()]
+        for p in files
+    ]
+    return hashlib.sha256(_canonical_json_bytes(pairs)).hexdigest()
+
+
+def _hash_a4_manifest(path: Path, expected_tier: str) -> str:
+    mpath = Path(path)
+    if not mpath.is_file():
+        raise FleetError(f"missing {expected_tier} manifest for a4_imports: {mpath}")
+    raw = mpath.read_bytes()
+    data = cast(Mapping[str, object], json.loads(raw.decode("utf-8")))
+    if str(data.get("tier", "")) != expected_tier:
+        raise FleetError(f"expected {expected_tier} manifest at {mpath}, got tier={data.get('tier')!r}")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def _build_a4_import_set(
+    machine_class: str,
+    pkgh_sha: str,
+    pkgj_sha: str,
+    entries: Sequence[A4ImportEntry],
+    imports_sha: str,
+) -> A4ImportSet:
+    seen: set[str] = set()
+    counts: dict[str, dict[str, int]] = {}
+    for entry in entries:
+        if entry.machine_class != machine_class:
+            raise FleetError(
+                f"a4_imports entry {entry.key_digest} class {entry.machine_class!r} != {machine_class!r}"
+            )
+        if entry.source_bundle not in {"PkgH", "PkgJ"}:
+            raise FleetError(f"invalid a4_imports source_bundle {entry.source_bundle!r}")
+        if entry.key_digest in seen:
+            raise FleetError(f"duplicate key_digest in a4_imports: {entry.key_digest}")
+        seen.add(entry.key_digest)
+        per_tier = counts.setdefault(entry.generator, {})
+        per_tier[entry.tier] = per_tier.get(entry.tier, 0) + 1
+    return A4ImportSet(
+        machine_class=machine_class,
+        pkgh_manifest_sha256=pkgh_sha,
+        pkgj_manifest_sha256=pkgj_sha,
+        entries=tuple(entries),
+        digests=frozenset(seen),
+        counts_by_gen_tier=counts,
+        imports_sha256=imports_sha,
+    )
+
+
+def seal_a4_imports(
+    output_path: Path,
+    *,
+    machine_class: str,
+    pkgh_manifest_path: Path,
+    pkgj_manifest_path: Path,
+    entries: Sequence[A4ImportEntry],
+) -> A4ImportSet:
+    """Write and seal ``a4_imports.json`` citing PkgH and PkgJ manifest SHA-256s."""
+    pkgh_sha = _hash_a4_manifest(pkgh_manifest_path, "PkgH")
+    pkgj_sha = _hash_a4_manifest(pkgj_manifest_path, "PkgJ")
+    sorted_entries = sorted(
+        entries, key=lambda e: (e.generator, e.tier, e.seed, e.key_digest)
+    )
+    payload = {
+        "schema_version": "a4-imports-v1",
+        "machine_class": machine_class,
+        "pkgh_manifest_sha256": pkgh_sha,
+        "pkgj_manifest_sha256": pkgj_sha,
+        "entries": [
+            {
+                "generator": e.generator,
+                "tier": e.tier,
+                "machine_class": e.machine_class,
+                "seed": int(e.seed),
+                "fit_key": [
+                    e.fit_key.sample_size,
+                    e.fit_key.generator,
+                    e.fit_key.regime,
+                    e.fit_key.kind,
+                    e.fit_key.model_cfg,
+                    e.fit_key.edge_token,
+                    e.fit_key.draw,
+                    e.fit_key.inner_split,
+                    e.fit_key.repeat,
+                ],
+                "key_digest": e.key_digest,
+                "source_bundle": e.source_bundle,
+                "checkpoint_sha256": e.checkpoint_sha256,
+            }
+            for e in sorted_entries
+        ],
+    }
+    raw = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    imports_sha = hashlib.sha256(raw).hexdigest()
+    imp_set = _build_a4_import_set(machine_class, pkgh_sha, pkgj_sha, sorted_entries, imports_sha)
+    out = Path(output_path)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_bytes(raw)
+    return imp_set
+
+
+def load_and_verify_a4_imports(
+    imports_path: Path,
+    *,
+    pkgh_manifest_path: Path,
+    pkgj_manifest_path: Path,
+    expected_sha256: str | None = None,
+) -> A4ImportSet:
+    """Load ``a4_imports.json`` and verify its digest and cited PkgH/PkgJ manifests."""
+    ipath = Path(imports_path)
+    if not ipath.is_file():
+        raise FleetError(f"missing a4_imports file: {ipath}")
+    raw = ipath.read_bytes()
+    actual_sha = hashlib.sha256(raw).hexdigest()
+    if expected_sha256 is not None and actual_sha != expected_sha256:
+        raise FleetError(f"a4_imports SHA-256 mismatch: {actual_sha} != {expected_sha256}")
+    data = cast(Mapping[str, object], json.loads(raw.decode("utf-8")))
+    pkgh_sha = _hash_a4_manifest(pkgh_manifest_path, "PkgH")
+    pkgj_sha = _hash_a4_manifest(pkgj_manifest_path, "PkgJ")
+    if str(data.get("pkgh_manifest_sha256", "")) != pkgh_sha:
+        raise FleetError("a4_imports pkgh_manifest_sha256 disagrees with PkgH manifest")
+    if str(data.get("pkgj_manifest_sha256", "")) != pkgj_sha:
+        raise FleetError("a4_imports pkgj_manifest_sha256 disagrees with PkgJ manifest")
+    m_class = str(data.get("machine_class", ""))
+    parsed: list[A4ImportEntry] = []
+    for item in cast(Sequence[Mapping[str, object]], data.get("entries", ())):
+        fk_raw = cast(Sequence[object], item["fit_key"])
+        fk = lgr.FitKey(
+            int(cast(int, fk_raw[0])),
+            str(fk_raw[1]),
+            str(fk_raw[2]),
+            str(fk_raw[3]),
+            str(fk_raw[4]),
+            str(fk_raw[5]),
+            int(cast(int, fk_raw[6])),
+            int(cast(int, fk_raw[7])),
+            int(cast(int, fk_raw[8])),
+        )
+        parsed.append(
+            A4ImportEntry(
+                generator=str(item["generator"]),
+                tier=str(item["tier"]),
+                machine_class=str(item["machine_class"]),
+                seed=int(cast(int, item["seed"])),
+                fit_key=fk,
+                key_digest=str(item["key_digest"]),
+                source_bundle=str(item["source_bundle"]),
+                checkpoint_sha256=str(item["checkpoint_sha256"]),
+            )
+        )
+    return _build_a4_import_set(m_class, pkgh_sha, pkgj_sha, parsed, actual_sha)
+
+
+def resolve_a4_imported_checkpoint(
+    a4_imports: A4ImportSet,
+    key_digest: str,
+    a4_checkpoint_root: Path,
+) -> Path:
+    """Verify and return an imported A4 checkpoint directory; fail on missing or altered bytes."""
+    match = next((e for e in a4_imports.entries if e.key_digest == key_digest), None)
+    if match is None:
+        raise FleetError(f"key {key_digest} is not in frozen a4_imports set")
+    cdir = Path(a4_checkpoint_root) / key_digest[:2] / key_digest
+    if not cdir.is_dir():
+        raise FleetError(f"imported A4 checkpoint missing (refusing refit): {cdir}")
+    actual_sha = hash_checkpoint_dir(cdir)
+    if actual_sha != match.checkpoint_sha256:
+        raise FleetError(
+            f"imported A4 checkpoint altered for {key_digest}: {actual_sha} != {match.checkpoint_sha256}"
+        )
+    return cdir
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +472,29 @@ class AssignmentTable:
     digest_to_box: Mapping[str, str]
     box_to_digests: Mapping[str, tuple[str, ...]]
     table_sha256: str
+    run_id: str = "run-0"
+    assignment_revision: int = 1
+    a4_imports_sha256: str | None = None
+
+    def slice_digests(self, box_id: str, tier: str, seed: int) -> tuple[str, ...]:
+        """Sorted key digests statically assigned to ``(box_id, tier, seed)``."""
+        return tuple(
+            sorted(
+                e.key_digest
+                for e in self.entries
+                if e.box_id == box_id and e.tier == tier and e.seed == int(seed)
+            )
+        )
+
+    def box_slices(self, box_id: str) -> tuple[tuple[str, int], ...]:
+        """Sorted distinct ``(tier, seed)`` slices statically assigned to ``box_id``."""
+        return tuple(sorted({(e.tier, e.seed) for e in self.entries if e.box_id == box_id}))
+
+    def tier_seed_boxes(self, tier: str, seed: int) -> tuple[str, ...]:
+        """Sorted static box IDs owning at least one key in ``(tier, seed)``."""
+        return tuple(
+            sorted({e.box_id for e in self.entries if e.tier == tier and e.seed == int(seed)})
+        )
 
 
 def validate_assignment_entries(
@@ -171,7 +513,7 @@ def validate_assignment_entries(
         by_box.setdefault(entry.box_id, []).append(entry.key_digest)
 
     sorted_rows = sorted(
-        (e.key_digest, e.box_id, e.machine_class, e.generator, e.tier, e.is_t1_copy)
+        (e.key_digest, e.box_id, e.machine_class, e.generator, e.tier, e.seed, e.is_t1_copy)
         for e in entries
     )
     table_sha = hashlib.sha256(_canonical_json_bytes(sorted_rows)).hexdigest()
@@ -188,9 +530,25 @@ def assert_box_owns_key(table: AssignmentTable, box_id: str, key_digest: str) ->
         raise FleetError(f"box {box_id!r} refused key {key_digest} owned by {owner!r}")
 
 
+_PanelKeyItem = tuple[int, lgr.FitKey] | tuple[str, int, lgr.FitKey]
+
+
+class _BuildTableOpts(TypedDict, total=False):
+    t1_keys: Sequence[tuple[int, lgr.FitKey]]
+    t1_reads_by_gen: Mapping[str, Sequence[tuple[int, lgr.FitKey]]] | None
+    run_id: str
+    assignment_revision: int
+    a4_imports: A4ImportSet | None
+    n_test: int
+    fit_config: Mapping[str, object] | None
+
+
 def _build_t1_whole_entries(
     placement: FleetPlacement,
     t1_keys: Sequence[tuple[int, lgr.FitKey]],
+    *,
+    n_test: int,
+    fit_config: Mapping[str, object] | None,
 ) -> list[AssignmentEntry]:
     t1_box = placement.t1_box_id()
     t1_cls = placement.t1_class
@@ -198,7 +556,7 @@ def _build_t1_whole_entries(
     for seed, fk in t1_keys:
         if fk.generator not in lgr.T1_GENERATORS:
             raise FleetError(f"T1 execution key has non-T1 generator {fk.generator!r}")
-        dig = execution_digest(seed, fk, t1_cls)
+        dig = execution_digest(seed, fk, t1_cls, n_test=n_test, fit_config=fit_config)
         if dig in by_digest:
             raise FleetError(f"duplicate T1 execution digest: {dig}")
         by_digest[dig] = (int(seed), fk)
@@ -218,36 +576,57 @@ def _build_t1_whole_entries(
     ]
 
 
+def _unpack_panel_key(item: _PanelKeyItem) -> tuple[str, int, lgr.FitKey]:
+    if len(item) == 3:
+        tier, seed, fk = item
+        return str(tier), int(seed), fk
+    seed, fk = item
+    return "A3", int(seed), fk
+
+
+@dataclass(frozen=True, slots=True)
+class _DigestSpec:
+    n_test: int
+    fit_config: Mapping[str, object] | None
+    skip_digests: frozenset[str] = frozenset()
+
+
 def _build_panel_entries(
     panel: PanelPlacement,
-    keys: Sequence[tuple[int, lgr.FitKey]],
+    keys: Sequence[_PanelKeyItem],
     off_class_copies: Sequence[tuple[int, lgr.FitKey]],
+    dspec: _DigestSpec,
 ) -> list[AssignmentEntry]:
     gen = panel.generator
     cls = panel.machine_class
-    by_digest: dict[str, tuple[int, lgr.FitKey, bool]] = {}
-    for seed, fk in keys:
+    by_digest: dict[str, tuple[str, int, lgr.FitKey, bool]] = {}
+    for item in keys:
+        tier, seed, fk = _unpack_panel_key(item)
         if fk.generator != gen:
             raise FleetError(
                 f"cross-generator key in panel {gen!r}: fit key carries generator={fk.generator!r}"
             )
-        dig = execution_digest(seed, fk, cls)
+        dig = execution_digest(seed, fk, cls, n_test=dspec.n_test, fit_config=dspec.fit_config)
+        if dig in dspec.skip_digests:
+            continue
         if dig in by_digest:
             raise FleetError(f"duplicate panel key digest in {gen!r}: {dig}")
-        by_digest[dig] = (int(seed), fk, False)
+        by_digest[dig] = (tier, seed, fk, False)
 
     for seed, fk in off_class_copies:
         if fk.generator != gen:
             raise FleetError(
                 f"cross-generator T1 copy in panel {gen!r}: got generator={fk.generator!r}"
             )
-        dig = execution_digest(seed, fk, cls)
+        dig = execution_digest(seed, fk, cls, n_test=dspec.n_test, fit_config=dspec.fit_config)
+        if dig in dspec.skip_digests:
+            continue
         if dig in by_digest:
             raise FleetError(f"off-class T1 copy collides with panel key in {gen!r}: {dig}")
-        by_digest[dig] = (int(seed), fk, True)
+        by_digest[dig] = ("T2a", int(seed), fk, True)
 
     out: list[AssignmentEntry] = []
-    for idx, (dig, (seed, fk, is_copy)) in enumerate(sorted(by_digest.items())):
+    for idx, (dig, (tier, seed, fk, is_copy)) in enumerate(sorted(by_digest.items())):
         box_idx = idx % panel.box_count
         out.append(
             AssignmentEntry(
@@ -256,7 +635,7 @@ def _build_panel_entries(
                 machine_class=cls,
                 box_index=box_idx,
                 box_id=f"{gen}:{box_idx}",
-                tier="T1" if is_copy else "A3",
+                tier=tier,
                 seed=seed,
                 fit_key=fk,
                 is_t1_copy=is_copy,
@@ -267,18 +646,37 @@ def _build_panel_entries(
 
 def build_assignment_table_from_keys(
     placement: FleetPlacement,
-    panel_keys: Mapping[str, Sequence[tuple[int, lgr.FitKey]]],
-    *,
-    t1_keys: Sequence[tuple[int, lgr.FitKey]] = (),
-    t1_reads_by_gen: Mapping[str, Sequence[tuple[int, lgr.FitKey]]] | None = None,
+    panel_keys: Mapping[str, Sequence[_PanelKeyItem]],
+    **kwargs: Unpack[_BuildTableOpts],
 ) -> AssignmentTable:
     """Build and seal a static assignment table from explicit T1 and per-panel execution keys."""
-    entries: list[AssignmentEntry] = _build_t1_whole_entries(placement, t1_keys)
-    reads_map = t1_reads_by_gen or {}
+    t1_keys = kwargs.get("t1_keys", ())
+    reads_map = kwargs.get("t1_reads_by_gen") or {}
+    run_id = str(kwargs.get("run_id", "run-0"))
+    assignment_rev = int(kwargs.get("assignment_revision", 1))
+    a4_imports = kwargs.get("a4_imports")
+    n_test = int(kwargs.get("n_test", DEFAULT_N_TEST))
+    fit_config = kwargs.get("fit_config")
+
+    entries: list[AssignmentEntry] = _build_t1_whole_entries(
+        placement, t1_keys, n_test=n_test, fit_config=fit_config
+    )
     for gen in lgr.A3_GENERATORS:
         panel = placement.panels[gen]
         copies = () if panel.machine_class == placement.t1_class else reads_map.get(gen, ())
-        entries.extend(_build_panel_entries(panel, panel_keys.get(gen, ()), copies))
+        skip = (
+            a4_imports.digests
+            if (a4_imports is not None and panel.machine_class == a4_imports.machine_class)
+            else frozenset()
+        )
+        entries.extend(
+            _build_panel_entries(
+                panel,
+                panel_keys.get(gen, ()),
+                copies,
+                _DigestSpec(n_test, fit_config, skip),
+            )
+        )
 
     digest_to_box, box_to_digests, table_sha = validate_assignment_entries(entries)
     return AssignmentTable(
@@ -287,6 +685,9 @@ def build_assignment_table_from_keys(
         digest_to_box=digest_to_box,
         box_to_digests=box_to_digests,
         table_sha256=table_sha,
+        run_id=run_id,
+        assignment_revision=assignment_rev,
+        a4_imports_sha256=None if a4_imports is None else a4_imports.imports_sha256,
     )
 
 
@@ -340,6 +741,8 @@ def build_t1_assignment_table(
     placement: FleetPlacement,
     *,
     seeds: Sequence[int] = CONFIRM_SEEDS,
+    run_id: str = "run-0",
+    assignment_revision: int = 1,
 ) -> AssignmentTable:
     """Assign all 3,400 T1 executions to the T1 box plus off-class T1 copies per off-class panel."""
     t1_exec, reads_by_gen = _t1_base_and_later_reads()
@@ -353,44 +756,190 @@ def build_t1_assignment_table(
         panel_keys={},
         t1_keys=t1_seeded,
         t1_reads_by_gen=copies_seeded,
+        run_id=run_id,
+        assignment_revision=assignment_revision,
     )
 
 
-# ---- Piece 2: Revocation ledger, sealed archives, and cross-box read wait ----
+# ---- Piece 2: Coordinator acceptance, revocation ledger, sealed slice archives, cross-box reads ----
+
+_WHOLE_BOX_TIER = "ALL"
+_WHOLE_BOX_SEED = 0
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptanceRecord:
+    """Coordinator-recorded acceptance of one pulled archive for ``(run, rev, box, tier, seed)``."""
+
+    run_id: str
+    assignment_revision: int
+    box_id: str
+    tier: str
+    seed: int
+    archive_sha256: str
+    host_key_fingerprint: str
+
+
+class _AcceptOpts(TypedDict, total=False):
+    box_id: str
+    tier: str
+    seed: int
+    host_key_fingerprint: str
+    expected_host_key: str | None
+    ledger: RevocationLedger | None
+    a4_imports: A4ImportSet | None
+
+
+@dataclass(frozen=True)
+class CoordinatorAcceptanceLedger:
+    """Append-only coordinator pull/verify/accept ledger (A3 rev 13/14 section 7.2)."""
+
+    records: tuple[AcceptanceRecord, ...] = ()
+
+    def get(
+        self, run_id: str, assignment_revision: int, box_id: str, tier: str, seed: int
+    ) -> AcceptanceRecord | None:
+        for rec in self.records:
+            if (
+                rec.run_id == run_id
+                and rec.assignment_revision == assignment_revision
+                and rec.box_id == box_id
+                and rec.tier == tier
+                and rec.seed == int(seed)
+            ):
+                return rec
+        return None
+
+    def accepted_slices_for_box(
+        self, run_id: str, assignment_revision: int, box_id: str
+    ) -> tuple[tuple[str, int], ...]:
+        return tuple(
+            sorted(
+                {
+                    (rec.tier, rec.seed)
+                    for rec in self.records
+                    if rec.run_id == run_id
+                    and rec.assignment_revision == assignment_revision
+                    and rec.box_id == box_id
+                    and rec.tier != _WHOLE_BOX_TIER
+                }
+            )
+        )
+
+    def accept_slice(
+        self,
+        archive_path: Path,
+        manifest_path: Path,
+        table: AssignmentTable,
+        **kwargs: Unpack[_AcceptOpts],
+    ) -> CoordinatorAcceptanceLedger:
+        """Independently hash a coordinator-pulled archive and record its acceptance."""
+        box_id = str(kwargs["box_id"])
+        tier = str(kwargs.get("tier", _WHOLE_BOX_TIER))
+        seed = int(kwargs.get("seed", _WHOLE_BOX_SEED))
+        host_fp = str(kwargs.get("host_key_fingerprint", ""))
+        exp_host = kwargs.get("expected_host_key")
+        ledger = kwargs.get("ledger") or RevocationLedger()
+        a4_imports = kwargs.get("a4_imports")
+
+        if not host_fp.strip():
+            raise FleetError(f"coordinator pull for {box_id!r} requires host_key_fingerprint")
+        if exp_host is not None and host_fp != exp_host:
+            raise FleetError(
+                f"host key mismatch pulling {box_id!r}: got {host_fp!r}, expected {exp_host!r}"
+            )
+        raw_arch = Path(archive_path).read_bytes()
+        actual_sha = hashlib.sha256(raw_arch).hexdigest()
+        manifest = cast(dict[str, object], json.loads(Path(manifest_path).read_text(encoding="utf-8")))
+        if str(manifest.get("archive_sha256", "")) != actual_sha:
+            raise FleetError(f"pulled archive SHA-256 mismatch for {box_id!r} ({tier}, seed {seed})")
+        if str(manifest.get("run_id", "")) != table.run_id:
+            raise FleetError("pulled archive run_id disagrees with assignment table")
+        if int(cast(int, manifest.get("assignment_revision", -1))) != table.assignment_revision:
+            raise FleetError("pulled archive assignment_revision disagrees with assignment table")
+        if str(manifest.get("box_id", "")) != box_id:
+            raise FleetError(f"pulled archive box_id {manifest.get('box_id')!r} != {box_id!r}")
+        if str(manifest.get("tier", "")) != tier or int(cast(int, manifest.get("seed", -1))) != seed:
+            raise FleetError(
+                f"pulled archive slice ({manifest.get('tier')!r}, {manifest.get('seed')!r}) "
+                f"!= expected ({tier!r}, {seed})"
+            )
+        expected_class = ledger.expected_class_for_box(table, box_id)
+        _validate_slice_manifest(
+            manifest,
+            _SliceVerifyCtx(table, expected_class, ledger, tier, seed, a4_imports),
+        )
+        _read_verified_archive_members(Path(archive_path), manifest)
+
+        existing = self.get(table.run_id, table.assignment_revision, box_id, tier, seed)
+        if existing is not None:
+            if existing.archive_sha256 == actual_sha:
+                return self
+            raise FleetError(
+                f"slice ({box_id!r}, {tier!r}, {seed}) already accepted with digest {existing.archive_sha256}"
+            )
+        rec = AcceptanceRecord(
+            run_id=table.run_id,
+            assignment_revision=table.assignment_revision,
+            box_id=box_id,
+            tier=tier,
+            seed=seed,
+            archive_sha256=actual_sha,
+            host_key_fingerprint=host_fp,
+        )
+        return CoordinatorAcceptanceLedger((*self.records, rec))
 
 
 @dataclass(frozen=True)
 class RevocationRecord:
-    """Append-only revocation transferring one dead box's partition to one same-class replacement."""
+    """Append-only revocation transferring one dead box's unaccepted slices to a same-class replacement."""
 
     revoked_box_id: str
     replacement_box_id: str
     machine_class: str
     replacement_parity_digest: str
     reason: str
+    accepted_slices: tuple[tuple[str, int], ...] = ()
 
 
-class _RevokeKwargs(TypedDict):
+class _RevokeKwargs(TypedDict, total=False):
     revoked_box_id: str
     replacement_box_id: str
     machine_class: str
     replacement_parity_digest: str
     reason: str
+    acceptance_ledger: CoordinatorAcceptanceLedger | None
 
 
 @dataclass(frozen=True)
 class RevocationLedger:
-    """Append-only revocation ledger for dead boxes."""
+    """Append-only revocation ledger for dead boxes (preserving coordinator-accepted slices)."""
 
     records: tuple[RevocationRecord, ...] = ()
 
     def is_revoked(self, box_id: str) -> bool:
         return any(r.revoked_box_id == box_id for r in self.records)
 
+    def is_revoked_for_slice(self, box_id: str, tier: str, seed: int) -> bool:
+        for rec in self.records:
+            if rec.revoked_box_id == box_id:
+                return (tier, int(seed)) not in rec.accepted_slices
+        return False
+
     def effective_owner(self, orig_box_id: str) -> str:
         cur = orig_box_id
         for rec in self.records:
             if rec.revoked_box_id == cur:
+                cur = rec.replacement_box_id
+        return cur
+
+    def effective_owner_for_slice(self, orig_box_id: str, tier: str, seed: int) -> str:
+        cur = orig_box_id
+        target = (tier, int(seed))
+        for rec in self.records:
+            if rec.revoked_box_id == cur:
+                if target in rec.accepted_slices:
+                    return cur
                 cur = rec.replacement_box_id
         return cur
 
@@ -413,23 +962,41 @@ class RevocationLedger:
                 return rec.replacement_parity_digest
         return None
 
+    def expected_keys_for_slice(
+        self, table: AssignmentTable, box_id: str, tier: str, seed: int
+    ) -> tuple[str, ...]:
+        if tier == _WHOLE_BOX_TIER:
+            return self.expected_keys_for_box(table, box_id)
+        if self.is_revoked_for_slice(box_id, tier, seed):
+            raise FleetError(f"box {box_id!r} is revoked for slice ({tier!r}, seed {seed})")
+        keys = [
+            e.key_digest
+            for e in table.entries
+            if e.tier == tier
+            and e.seed == int(seed)
+            and self.effective_owner_for_slice(e.box_id, tier, seed) == box_id
+        ]
+        return tuple(sorted(keys))
+
     def expected_keys_for_box(self, table: AssignmentTable, box_id: str) -> tuple[str, ...]:
         if self.is_revoked(box_id):
             raise FleetError(f"box {box_id!r} is revoked")
-        keys: list[str] = []
-        for orig_box, digests in table.box_to_digests.items():
-            if self.effective_owner(orig_box) == box_id:
-                keys.extend(digests)
+        keys = [
+            e.key_digest
+            for e in table.entries
+            if self.effective_owner_for_slice(e.box_id, e.tier, e.seed) == box_id
+        ]
         return tuple(sorted(keys))
 
     def revoke(
         self, table: AssignmentTable, **kwargs: Unpack[_RevokeKwargs]
     ) -> RevocationLedger:
-        revoked_id = kwargs["revoked_box_id"]
-        repl_id = kwargs["replacement_box_id"]
-        m_class = kwargs["machine_class"]
-        parity_dig = kwargs["replacement_parity_digest"]
-        reason = kwargs["reason"]
+        revoked_id = str(kwargs["revoked_box_id"])
+        repl_id = str(kwargs["replacement_box_id"])
+        m_class = str(kwargs["machine_class"])
+        parity_dig = str(kwargs["replacement_parity_digest"])
+        reason = str(kwargs["reason"])
+        acc_ledger = kwargs.get("acceptance_ledger")
         if not parity_dig.strip():
             raise FleetError("replacement box requires a non-empty parity_receipt_digest")
         if self.is_revoked(revoked_id):
@@ -444,13 +1011,20 @@ class RevocationLedger:
             raise FleetError(
                 f"replacement box class {m_class!r} != revoked box class {orig_class!r}"
             )
-        rec = RevocationRecord(revoked_id, repl_id, m_class, parity_dig, reason)
+        accepted = (
+            ()
+            if acc_ledger is None
+            else acc_ledger.accepted_slices_for_box(
+                table.run_id, table.assignment_revision, revoked_id
+            )
+        )
+        rec = RevocationRecord(revoked_id, repl_id, m_class, parity_dig, reason, accepted)
         return RevocationLedger((*self.records, rec))
 
 
 @dataclass(frozen=True)
 class SealedArchive:
-    """Content-addressed tar.gz archive and manifest for one box's committed checkpoints."""
+    """Content-addressed tar.gz archive and manifest for one box or slice's committed checkpoints."""
 
     archive_path: Path
     manifest_path: Path
@@ -461,12 +1035,15 @@ class SealedArchive:
 class _PackOpts(TypedDict, total=False):
     parity_receipt_digest: str
     ledger: RevocationLedger | None
+    a4_imports: A4ImportSet | None
 
 
 class _ImportOpts(TypedDict, total=False):
     expected_class: str
+    acceptance_ledger: CoordinatorAcceptanceLedger
     ledger: RevocationLedger | None
     imported_keys: set[str] | None
+    a4_imports: A4ImportSet | None
 
 
 def _collect_checkpoint_files(
@@ -506,33 +1083,82 @@ def _build_deterministic_targz(files: Mapping[str, bytes]) -> bytes:
     return buf.getvalue()
 
 
-def pack_box_archive(
+def _verify_keys_owned_and_not_imported(
+    table: AssignmentTable,
     box_id: str,
+    keys: Sequence[str],
+    ledger: RevocationLedger,
+    a4_imports: A4ImportSet | None,
+) -> None:
+    if a4_imports is not None:
+        imp_overlap = set(keys) & a4_imports.digests
+        if imp_overlap:
+            raise FleetError(f"box {box_id!r} archive includes A4-imported key {sorted(imp_overlap)[0]}")
+    if not ledger.records:
+        for dig in keys:
+            assert_box_owns_key(table, box_id, dig)
+
+
+class _SlicePackOpts(TypedDict, total=False):
+    tier: str
+    seed: int
+    parity_receipt_digest: str
+    ledger: RevocationLedger | None
+    a4_imports: A4ImportSet | None
+
+
+@dataclass(frozen=True, slots=True)
+class _SliceTarget:
+    box_id: str
+    tier: str
+    seed: int
+
+
+@dataclass(frozen=True, slots=True)
+class _SliceVerifyCtx:
+    table: AssignmentTable
+    expected_class: str
+    ledger: RevocationLedger
+    tier: str
+    seed: int
+    a4_imports: A4ImportSet | None
+
+
+def _pack_archive_impl(
+    target: _SliceTarget,
     checkpoint_root: Path,
     output_dir: Path,
     table: AssignmentTable,
-    **kwargs: Unpack[_PackOpts],
+    opts: _SlicePackOpts,
 ) -> SealedArchive:
-    """Pack a box's committed checkpoints into a content-addressed archive with manifest."""
-    parity_digest = str(kwargs.get("parity_receipt_digest", ""))
-    ledger = kwargs.get("ledger") or RevocationLedger()
+    box_id, tier, seed = target.box_id, target.tier, target.seed
+    parity_digest = str(opts.get("parity_receipt_digest", ""))
+    ledger = opts.get("ledger") or RevocationLedger()
+    a4_imports = opts.get("a4_imports")
     if not parity_digest.strip():
         raise FleetError(f"box {box_id!r} cannot seal archive without parity_receipt_digest")
-    if ledger.is_revoked(box_id):
+    if ledger.is_revoked_for_slice(box_id, tier, seed) if tier != _WHOLE_BOX_TIER else ledger.is_revoked(box_id):
         raise FleetError(f"revoked box {box_id!r} cannot pack a new archive")
     expected_parity = ledger.expected_parity_for_box(box_id)
     if expected_parity is not None and parity_digest != expected_parity:
         raise FleetError(f"box {box_id!r} parity_receipt_digest mismatches revocation ledger")
 
     m_class = ledger.expected_class_for_box(table, box_id)
-    expected_keys = ledger.expected_keys_for_box(table, box_id)
+    expected_keys = ledger.expected_keys_for_slice(table, box_id, tier, seed)
+    if not expected_keys:
+        raise FleetError(f"no assigned keys for ({box_id!r}, {tier!r}, seed {seed})")
+    _verify_keys_owned_and_not_imported(table, box_id, expected_keys, ledger, a4_imports)
     files = _collect_checkpoint_files(Path(checkpoint_root), expected_keys)
     archive_bytes = _build_deterministic_targz(files)
     archive_sha = hashlib.sha256(archive_bytes).hexdigest()
 
     file_hashes = {rel: hashlib.sha256(raw).hexdigest() for rel, raw in sorted(files.items())}
     manifest: dict[str, object] = {
+        "run_id": table.run_id,
+        "assignment_revision": table.assignment_revision,
         "box_id": box_id,
+        "tier": tier,
+        "seed": int(seed),
         "machine_class": m_class,
         "parity_receipt_digest": parity_digest,
         "table_sha256": table.table_sha256,
@@ -549,31 +1175,86 @@ def pack_box_archive(
     return SealedArchive(arch_path, man_path, archive_sha, manifest)
 
 
-def _validate_archive_manifest(
-    manifest: Mapping[str, object],
+def pack_slice_archive(
+    box_id: str,
+    checkpoint_root: Path,
+    output_dir: Path,
     table: AssignmentTable,
-    expected_class: str,
-    ledger: RevocationLedger,
-) -> tuple[str, tuple[str, ...]]:
-    box_id = str(manifest.get("box_id", ""))
-    if ledger.is_revoked(box_id):
+    **kwargs: Unpack[_SlicePackOpts],
+) -> SealedArchive:
+    """Pack one ``(box_id, tier, seed)`` slice into a content-addressed archive with manifest."""
+    tier = str(kwargs["tier"])
+    seed = int(kwargs["seed"])
+    if tier == _WHOLE_BOX_TIER:
+        raise FleetError(f"invalid slice tier: {tier!r}")
+    return _pack_archive_impl(
+        _SliceTarget(box_id, tier, seed), checkpoint_root, output_dir, table, kwargs
+    )
+
+
+def pack_box_archive(
+    box_id: str,
+    checkpoint_root: Path,
+    output_dir: Path,
+    table: AssignmentTable,
+    **kwargs: Unpack[_PackOpts],
+) -> SealedArchive:
+    """Pack a box's committed checkpoints into a content-addressed archive with manifest."""
+    slice_opts: _SlicePackOpts = {
+        "parity_receipt_digest": str(kwargs.get("parity_receipt_digest", "")),
+        "ledger": kwargs.get("ledger"),
+        "a4_imports": kwargs.get("a4_imports"),
+    }
+    return _pack_archive_impl(
+        _SliceTarget(box_id, _WHOLE_BOX_TIER, _WHOLE_BOX_SEED),
+        checkpoint_root,
+        output_dir,
+        table,
+        slice_opts,
+    )
+
+
+def _check_slice_metadata(
+    manifest: Mapping[str, object], box_id: str, ctx: _SliceVerifyCtx
+) -> None:
+    if (
+        ctx.ledger.is_revoked_for_slice(box_id, ctx.tier, ctx.seed)
+        if ctx.tier != _WHOLE_BOX_TIER
+        else ctx.ledger.is_revoked(box_id)
+    ):
         raise FleetError(f"refusing archive from revoked box {box_id!r}")
-    if str(manifest.get("table_sha256", "")) != table.table_sha256:
-        raise FleetError("archive table_sha256 disagrees with sealed assignment table")
+    if (
+        str(manifest.get("run_id", "")) != ctx.table.run_id
+        or int(cast(int, manifest.get("assignment_revision", -1))) != ctx.table.assignment_revision
+        or str(manifest.get("table_sha256", "")) != ctx.table.table_sha256
+    ):
+        raise FleetError("archive run/table binding disagrees with sealed assignment table")
     parity_dig = str(manifest.get("parity_receipt_digest", ""))
     if not parity_dig.strip():
         raise FleetError(f"archive for {box_id!r} missing parity_receipt_digest")
-    req_parity = ledger.expected_parity_for_box(box_id)
+    req_parity = ctx.ledger.expected_parity_for_box(box_id)
     if req_parity is not None and parity_dig != req_parity:
         raise FleetError(f"archive parity_receipt_digest mismatches ledger for {box_id!r}")
+
+
+def _validate_slice_manifest(
+    manifest: Mapping[str, object],
+    ctx: _SliceVerifyCtx,
+) -> tuple[str, tuple[str, ...]]:
+    box_id = str(manifest.get("box_id", ""))
+    _check_slice_metadata(manifest, box_id, ctx)
     m_class = str(manifest.get("machine_class", ""))
-    owner_class = ledger.expected_class_for_box(table, box_id)
-    if m_class != expected_class or m_class != owner_class:
+    owner_class = ctx.ledger.expected_class_for_box(ctx.table, box_id)
+    if m_class != ctx.expected_class or m_class != owner_class:
         raise FleetError(
-            f"archive machine_class {m_class!r} disagrees with expected {expected_class!r}"
+            f"archive machine_class {m_class!r} disagrees with expected {ctx.expected_class!r}"
         )
-    expected_keys = ledger.expected_keys_for_box(table, box_id)
+    expected_keys = ctx.ledger.expected_keys_for_slice(ctx.table, box_id, ctx.tier, ctx.seed)
     claimed_keys = tuple(str(k) for k in cast(Sequence[object], manifest.get("key_digests", ())))
+    if ctx.a4_imports is not None:
+        imp_bad = set(claimed_keys) & ctx.a4_imports.digests
+        if imp_bad:
+            raise FleetError(f"archive for {box_id!r} includes A4-imported key {sorted(imp_bad)[0]}")
     if len(claimed_keys) != len(set(claimed_keys)) or set(claimed_keys) != set(expected_keys):
         raise FleetError(f"archive key_digests do not match assignment for box {box_id!r}")
     return box_id, expected_keys
@@ -640,20 +1321,42 @@ def _stage_and_commit_checkpoints(
         stage_dir.rename(final_dir)
 
 
-def verify_and_import_archive(
+def verify_and_import_slice(
     archive_path: Path,
     manifest_path: Path,
     dest_checkpoint_root: Path,
     table: AssignmentTable,
     **kwargs: Unpack[_ImportOpts],
 ) -> tuple[str, ...]:
-    """Verify a box's sealed archive and atomically import its checkpoints."""
+    """Verify a coordinator-accepted slice archive and atomically import its checkpoints."""
     expected_class = str(kwargs["expected_class"])
+    acc_ledger = kwargs.get("acceptance_ledger")
+    if acc_ledger is None:
+        raise FleetError("importing any archive requires coordinator acceptance_ledger")
     ledger = kwargs.get("ledger") or RevocationLedger()
     imported_keys = kwargs.get("imported_keys")
+    a4_imports = kwargs.get("a4_imports")
 
     manifest = cast(dict[str, object], json.loads(Path(manifest_path).read_text(encoding="utf-8")))
-    _, expected_keys = _validate_archive_manifest(manifest, table, expected_class, ledger)
+    box_id = str(manifest.get("box_id", ""))
+    tier = str(manifest.get("tier", ""))
+    seed = int(cast(int, manifest.get("seed", -1)))
+    rec = acc_ledger.get(table.run_id, table.assignment_revision, box_id, tier, seed)
+    if rec is None:
+        raise FleetError(
+            f"refusing unaccepted archive for ({table.run_id!r}, rev {table.assignment_revision}, "
+            f"{box_id!r}, {tier!r}, seed {seed}): no coordinator acceptance record"
+        )
+    actual_sha = hashlib.sha256(Path(archive_path).read_bytes()).hexdigest()
+    if actual_sha != rec.archive_sha256:
+        raise FleetError(
+            f"archive digest {actual_sha} disagrees with coordinator acceptance {rec.archive_sha256}"
+        )
+
+    _, expected_keys = _validate_slice_manifest(
+        manifest,
+        _SliceVerifyCtx(table, expected_class, ledger, tier, seed, a4_imports),
+    )
     if imported_keys is not None:
         overlap = set(expected_keys) & imported_keys
         if overlap:
@@ -665,6 +1368,58 @@ def verify_and_import_archive(
     if imported_keys is not None:
         imported_keys.update(expected_keys)
     return expected_keys
+
+
+def verify_and_import_archive(
+    archive_path: Path,
+    manifest_path: Path,
+    dest_checkpoint_root: Path,
+    table: AssignmentTable,
+    **kwargs: Unpack[_ImportOpts],
+) -> tuple[str, ...]:
+    """Verify a coordinator-accepted box archive and atomically import its checkpoints."""
+    return verify_and_import_slice(
+        archive_path, manifest_path, dest_checkpoint_root, table, **kwargs
+    )
+
+
+def publishable_seeds_for_tier(
+    table: AssignmentTable,
+    tier: str,
+    acceptance_ledger: CoordinatorAcceptanceLedger,
+    *,
+    ledger: RevocationLedger | None = None,
+    seeds: Sequence[int] = CONFIRM_SEEDS,
+) -> tuple[tuple[int, ...], tuple[int, ...], str]:
+    """Return ``(complete_seeds, incomplete_seeds, publication_status)`` for ``tier``."""
+    rev = ledger or RevocationLedger()
+    complete: list[int] = []
+    incomplete: list[int] = []
+    for seed in seeds:
+        orig_boxes = table.tier_seed_boxes(tier, int(seed))
+        if not orig_boxes:
+            incomplete.append(int(seed))
+            continue
+        owners = {rev.effective_owner_for_slice(b, tier, int(seed)) for b in orig_boxes}
+        if all(
+            acceptance_ledger.get(table.run_id, table.assignment_revision, o, tier, int(seed))
+            is not None
+            for o in owners
+        ):
+            complete.append(int(seed))
+        else:
+            incomplete.append(int(seed))
+    total = len(seeds)
+    k = len(complete)
+    if k == total and total > 0:
+        status = "COMPLETE"
+    elif k >= 2:
+        status = f"INCOMPLETE {k}/{total}"
+    elif k == 1:
+        status = "insufficient"
+    else:
+        status = "not_started"
+    return tuple(complete), tuple(incomplete), status
 
 
 @dataclass(frozen=True)
@@ -679,6 +1434,8 @@ class CrossBoxReadStatus:
 class _ReadOpts(TypedDict, total=False):
     imported_boxes: Sequence[str]
     ledger: RevocationLedger | None
+    a4_imports: A4ImportSet | None
+    a4_checkpoint_root: Path | None
 
 
 def resolve_cross_box_read(
@@ -691,12 +1448,18 @@ def resolve_cross_box_read(
     """Return ``pending`` while any remote owner is unsealed; ``ready`` once all are imported."""
     active_ledger = kwargs.get("ledger") or RevocationLedger()
     imported_set = set(kwargs.get("imported_boxes", ()))
+    a4_imports = kwargs.get("a4_imports")
+    a4_root = kwargs.get("a4_checkpoint_root")
+    entry_by_digest = {e.key_digest: e for e in table.entries}
+
     waiting: set[str] = set()
     for digest in required_digests:
-        orig_owner = table.digest_to_box.get(digest)
-        if orig_owner is None:
+        if a4_imports is not None and digest in a4_imports.digests:
+            continue
+        entry = entry_by_digest.get(digest)
+        if entry is None:
             raise FleetError(f"required key {digest} not found in assignment table")
-        owner = active_ledger.effective_owner(orig_owner)
+        owner = active_ledger.effective_owner_for_slice(entry.box_id, entry.tier, entry.seed)
         if owner != local_box_id and owner not in imported_set:
             waiting.add(owner)
     if waiting:
@@ -705,6 +1468,11 @@ def resolve_cross_box_read(
     root = Path(local_checkpoint_root)
     paths: dict[str, Path] = {}
     for digest in required_digests:
+        if a4_imports is not None and digest in a4_imports.digests:
+            if a4_root is None:
+                raise FleetError(f"a4_checkpoint_root required to resolve imported key {digest}")
+            paths[digest] = resolve_a4_imported_checkpoint(a4_imports, digest, a4_root)
+            continue
         cdir = root / digest[:2] / digest
         if not cdir.is_dir():
             raise FleetError(f"missing verified checkpoint {digest} in {root}")
@@ -712,7 +1480,7 @@ def resolve_cross_box_read(
     return CrossBoxReadStatus("ready", (), paths)
 
 
-# ---- Piece 3: Per-box schedule pricing and stop conditions ----
+# ---- Piece 3: Per-box schedule pricing and stop conditions (A3 rev 14) ----
 
 S_FIT = 11.0
 W_BOX = 192
@@ -722,17 +1490,70 @@ T_PULL = 0.15
 T_PARITY = 60.0 * S_FIT / 3600.0
 T_BENCH = 240.0 * S_FIT / 3600.0 + 3.0 * S_FIT / 3600.0
 T_SEAL = 0.05
+T_SLICE = 0.01
+T_PULL_ACCEPT = 0.01
+T_DECIDE = 0.01
+SEEDS_PER_TIER = 10
+TIERS_FIT: tuple[str, ...] = ("T2a", "T2b", "T3", "T4a")
 T1_EXEC = 3400
 T1_MAX_SHARD = 50
 BUDGET_LIMIT_USD = 500.0
 WALL_MULTIPLIER_LIMIT = 2.0
 
 DEFAULT_PANEL_COUNTS: Mapping[str, Mapping[str, int]] = {
-    "known1hop": {"T1": 900, "total": 360600, "t1_keys_read_by_later_tiers": 780},
-    "twohop": {"T1": 1150, "total": 442500, "t1_keys_read_by_later_tiers": 1030},
-    "falseedge": {"T1": 810, "total": 372000, "t1_keys_read_by_later_tiers": 690},
-    "screened": {"T1": 510, "total": 593160, "t1_keys_read_by_later_tiers": 360},
-    "nonlin": {"T1": 0, "total": 593010, "t1_keys_read_by_later_tiers": 0},
+    "known1hop": {
+        "T1": 900,
+        "T2a": 15540,
+        "T2b": 64710,
+        "T3": 278280,
+        "T4a": 690,
+        "total": 360120,
+        "t1_keys_read_by_later_tiers": 780,
+    },
+    "twohop": {
+        "T1": 1150,
+        "T2a": 80600,
+        "T2b": 75600,
+        "T3": 284370,
+        "T4a": 780,
+        "total": 442500,
+        "t1_keys_read_by_later_tiers": 1030,
+    },
+    "falseedge": {
+        "T1": 810,
+        "T2a": 15540,
+        "T2b": 75600,
+        "T3": 279270,
+        "T4a": 780,
+        "total": 372000,
+        "t1_keys_read_by_later_tiers": 690,
+    },
+    "screened": {
+        "T1": 510,
+        "T2a": 80670,
+        "T2b": 205200,
+        "T3": 305970,
+        "T4a": 810,
+        "total": 593160,
+        "t1_keys_read_by_later_tiers": 360,
+    },
+    "nonlin": {
+        "T1": 0,
+        "T2a": 81030,
+        "T2b": 205200,
+        "T3": 305970,
+        "T4a": 810,
+        "total": 593010,
+        "t1_keys_read_by_later_tiers": 0,
+    },
+}
+
+DEFAULT_A4_REUSE_COUNTS: Mapping[str, Mapping[str, int]] = {
+    "known1hop": {"T2a": 60, "T2b": 620, "T3": 270, "T4a": 150},
+    "twohop": {"T2a": 330, "T2b": 740, "T3": 570, "T4a": 210},
+    "falseedge": {"T2a": 60, "T2b": 740, "T3": 300, "T4a": 210},
+    "screened": {"T2a": 480, "T2b": 1700, "T3": 1080, "T4a": 210},
+    "nonlin": {"T2a": 780, "T2b": 1700, "T3": 1080, "T4a": 210},
 }
 
 
@@ -742,16 +1563,23 @@ class StopConditionError(FleetError):
 
 @dataclass(frozen=True)
 class ScheduleTiming:
-    """Timing and throughput parameters for per-box schedule pricing."""
+    """Timing and throughput parameters for A3 rev 14 per-box schedule pricing."""
 
     s_fit: float = S_FIT
+    w_box: int = W_BOX
     fits_per_box_h: float = FITS_PER_BOX_H
     t_pull: float = T_PULL
     t_parity: float = T_PARITY
     t_bench: float = T_BENCH
-    t_seal: float = T_SEAL
+    t_slice: float = T_SLICE
+    t_pull_accept: float = T_PULL_ACCEPT
+    t_decide: float = T_DECIDE
     t1_exec: int = T1_EXEC
     t1_max_shard: int = T1_MAX_SHARD
+    seeds: int = SEEDS_PER_TIER
+    t1_barrier: bool = False
+    foreground_seal: bool = False
+    panel_barrier: bool = True
 
 
 @dataclass(frozen=True)
@@ -776,8 +1604,10 @@ class ScheduleQuote:
     """Complete per-box cost and wall-time projection for a placement."""
 
     wall_h: float
+    wall_h_precise: float
     cost: int
     cost_exact: float
+    under_500: bool
     boxes: int
     per_box: tuple[BoxSchedule, ...]
     panel_walls_h: Mapping[str, float]
@@ -800,71 +1630,152 @@ def _validate_rates(placement: FleetPlacement, rates: object) -> dict[str, float
     return validated
 
 
+def _box_tier_end(start_h: float, fits_box: float, tm: ScheduleTiming, rate: float) -> float:
+    t = start_h
+    seal_end = start_h
+    n_seeds = max(1, tm.seeds)
+    per_seed_h = fits_box / n_seeds / rate
+    for _ in range(n_seeds):
+        t += per_seed_h
+        if tm.foreground_seal:
+            t += tm.t_slice
+            seal_end = t
+        else:
+            seal_end = max(t, seal_end) + tm.t_slice
+    return max(t, seal_end) + tm.t_pull_accept
+
+
+class _PriceOpts(TypedDict, total=False):
+    panel_counts: Mapping[str, Mapping[str, int]] | None
+    timing: ScheduleTiming | None
+    a4_imports: A4ImportSet | None
+    reuse_by_gen_tier: Mapping[str, Mapping[str, int]] | None
+    reuse_class: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class _PricePanelCtx:
+    placement: FleetPlacement
+    rate_map: Mapping[str, float]
+    timing: ScheduleTiming
+    eff_rate: float
+    fixed_h: float
+    t1_h: float
+    t1_box: str
+    reuse_map: Mapping[str, Mapping[str, int]] | None
+    reuse_cls: str | None
+
+
+def _price_panel_boxes(
+    gen: str, p_info: Mapping[str, int], ctx: _PricePanelCtx
+) -> tuple[list[BoxSchedule], float]:
+    panel = ctx.placement.panels[gen]
+    cls = panel.machine_class
+    off_class = cls != ctx.placement.t1_class
+    n_boxes = panel.box_count
+    tm = ctx.timing
+
+    starts: list[float] = []
+    for b_idx in range(n_boxes):
+        t0 = ctx.fixed_h + (ctx.t1_h if tm.t1_barrier else 0.0)
+        if f"{gen}:{b_idx}" == ctx.t1_box and not tm.t1_barrier:
+            t0 += ctx.t1_h
+        starts.append(t0)
+
+    ts = list(starts)
+    total_panel_fits = 0.0
+    for tier in TIERS_FIT:
+        reuse_n = (
+            int(ctx.reuse_map.get(gen, {}).get(tier, 0))
+            if (ctx.reuse_map is not None and cls == ctx.reuse_cls)
+            else 0
+        )
+        tier_fits = max(0, int(p_info[tier]) - reuse_n)
+        if tier == "T2a" and off_class:
+            tier_fits += int(p_info["t1_keys_read_by_later_tiers"])
+        total_panel_fits += tier_fits
+        ends = [_box_tier_end(t, tier_fits / n_boxes, tm, ctx.eff_rate) for t in ts]
+        if tm.panel_barrier:
+            barrier_end = max(ends) + tm.t_decide
+            ts = [barrier_end] * n_boxes
+        else:
+            ts = [e + tm.t_decide for e in ends]
+
+    boxes: list[BoxSchedule] = []
+    for b_idx in range(n_boxes):
+        box_id = f"{gen}:{b_idx}"
+        runs_t1 = box_id == ctx.t1_box
+        stop_h = ts[b_idx]
+        boxes.append(
+            BoxSchedule(
+                box_id=box_id,
+                generator=gen,
+                machine_class=cls,
+                box_index=b_idx,
+                fits=(total_panel_fits / n_boxes) + (tm.t1_exec if runs_t1 else 0),
+                runs_t1_whole=runs_t1,
+                includes_t1_copies=off_class and p_info["t1_keys_read_by_later_tiers"] > 0,
+                fit_start_h=round(ctx.fixed_h, 3),
+                stop_h=stop_h,
+                rate_per_h=ctx.rate_map[cls],
+                billed_cost=ctx.rate_map[cls] * stop_h,
+            )
+        )
+    return boxes, max(ts)
+
+
 def price_schedule(
     placement: FleetPlacement,
     rates: Mapping[str, float],
-    *,
-    panel_counts: Mapping[str, Mapping[str, int]] | None = None,
-    timing: ScheduleTiming | None = None,
+    **kwargs: Unpack[_PriceOpts],
 ) -> ScheduleQuote:
-    """Price the executable queue box by box at per-class hourly rates."""
+    """Price the executable queue box by box on the A3 rev 14 seed-slice schedule."""
     rate_map = _validate_rates(placement, rates)
-    counts = DEFAULT_PANEL_COUNTS if panel_counts is None else panel_counts
-    tm = ScheduleTiming() if timing is None else timing
+    raw_counts = kwargs.get("panel_counts")
+    counts = DEFAULT_PANEL_COUNTS if raw_counts is None else raw_counts
+    raw_tm = kwargs.get("timing")
+    tm = ScheduleTiming() if raw_tm is None else raw_tm
 
-    t1_box = placement.t1_box_id()
-    fit_start = tm.t_pull + tm.t_parity + tm.t_bench
+    a4_imports = kwargs.get("a4_imports")
+    reuse_map = kwargs.get("reuse_by_gen_tier")
+    reuse_cls = kwargs.get("reuse_class")
+    if a4_imports is not None:
+        reuse_map = a4_imports.counts_by_gen_tier
+        reuse_cls = a4_imports.machine_class
+    elif reuse_map is not None and reuse_cls is None:
+        reuse_cls = placement.t1_class
+
+    eff_rate = tm.fits_per_box_h if tm.foreground_seal else tm.fits_per_box_h * (tm.w_box - 1) / tm.w_box
+    fixed = tm.t_pull + tm.t_parity + tm.t_bench
+    t1_h = (
+        0.0
+        if (tm.t1_exec == 0 and tm.t1_max_shard == 0)
+        else max(tm.t1_exec / eff_rate, tm.t1_max_shard * tm.s_fit / 3600.0)
+        + tm.t_slice
+        + tm.t_pull_accept
+        + tm.t_decide
+    )
+    ctx = _PricePanelCtx(
+        placement, rate_map, tm, eff_rate, fixed, t1_h, placement.t1_box_id(), reuse_map, reuse_cls
+    )
     per_box: list[BoxSchedule] = []
     panel_walls: dict[str, float] = {}
     cost_by_class: dict[str, float] = {}
-
     for gen in lgr.A3_GENERATORS:
-        panel = placement.panels[gen]
-        p_info = counts[gen]
-        cls = panel.machine_class
-        off_class = cls != placement.t1_class
-        panel_fits = p_info["total"] - p_info["T1"]
-        if off_class:
-            panel_fits += p_info["t1_keys_read_by_later_tiers"]
-
-        p_max_stop = 0.0
-        for b_idx in range(panel.box_count):
-            box_id = f"{gen}:{b_idx}"
-            runs_t1 = box_id == t1_box
-            share = panel_fits / panel.box_count
-            fit_h = share / tm.fits_per_box_h
-            if runs_t1:
-                fit_h = max(
-                    fit_h + tm.t1_exec / tm.fits_per_box_h,
-                    tm.t1_max_shard * tm.s_fit / 3600.0,
-                )
-            stop_h = round(fit_start + fit_h + tm.t_seal, 3)
-            billed = rate_map[cls] * stop_h
-            p_max_stop = max(p_max_stop, stop_h)
-            cost_by_class[cls] = cost_by_class.get(cls, 0.0) + billed
-            per_box.append(
-                BoxSchedule(
-                    box_id=box_id,
-                    generator=gen,
-                    machine_class=cls,
-                    box_index=b_idx,
-                    fits=share + (tm.t1_exec if runs_t1 else 0),
-                    runs_t1_whole=runs_t1,
-                    includes_t1_copies=off_class and p_info["t1_keys_read_by_later_tiers"] > 0,
-                    fit_start_h=round(fit_start, 3),
-                    stop_h=stop_h,
-                    rate_per_h=rate_map[cls],
-                    billed_cost=billed,
-                )
-            )
-        panel_walls[gen] = p_max_stop
+        gen_boxes, p_wall = _price_panel_boxes(gen, counts[gen], ctx)
+        panel_walls[gen] = p_wall
+        for box in gen_boxes:
+            cost_by_class[box.machine_class] = cost_by_class.get(box.machine_class, 0.0) + box.billed_cost
+            per_box.append(box)
 
     cost_exact = sum(b.billed_cost for b in per_box)
-    wall_h = round(max(b.stop_h for b in per_box), 2)
+    max_stop = max(b.stop_h for b in per_box)
     return ScheduleQuote(
-        wall_h=wall_h,
+        wall_h=round(max_stop, 2),
+        wall_h_precise=round(max_stop, 3),
         cost=round(cost_exact),
         cost_exact=cost_exact,
+        under_500=cost_exact < BUDGET_LIMIT_USD,
         boxes=len(per_box),
         per_box=tuple(per_box),
         panel_walls_h=panel_walls,
@@ -882,17 +1793,17 @@ class _StopOpts(TypedDict, total=False):
 def check_stop_conditions(
     quote: ScheduleQuote, **kwargs: Unpack[_StopOpts]
 ) -> None:
-    """Halt and optionally log if projected cost > $500 or any panel wall > 2x planned."""
+    """Halt and optionally log if unrounded projected cost >= $500 or any panel wall > 2x planned."""
     budget_limit = float(kwargs.get("budget_limit", BUDGET_LIMIT_USD))
     wall_mult = float(kwargs.get("wall_multiplier", WALL_MULTIPLIER_LIMIT))
     planned = kwargs.get("planned_panel_walls")
     log_path = kwargs.get("log_path")
 
     reasons: list[str] = []
-    if quote.cost_exact > budget_limit or quote.cost > budget_limit:
+    if quote.cost_exact >= budget_limit:
         reasons.append(
-            f"projected total cost ${quote.cost_exact:.2f} (rounded ${quote.cost}) "
-            f"exceeds budget limit ${budget_limit:.2f}"
+            f"projected unrounded total cost ${quote.cost_exact:.3f} (rounded ${quote.cost}) "
+            f"reaches/exceeds budget limit ${budget_limit:.2f}"
         )
     if planned is not None:
         for gen, actual_wall in sorted(quote.panel_walls_h.items()):
@@ -1147,16 +2058,49 @@ class TierVerdictsArtifact:
     manifest: Mapping[str, object]
 
 
+def read_recorded_fleet_confirm_seeds(run_manifest_path: Path) -> tuple[int, ...]:
+    """Read the single recorded ``fleet_confirm_seeds`` block from ``run_manifest.json``."""
+    mpath = Path(run_manifest_path)
+    if not mpath.is_file():
+        raise FleetError(f"missing run manifest: {mpath}")
+    data = cast(Mapping[str, object], json.loads(mpath.read_text(encoding="utf-8")))
+    raw = data.get("fleet_confirm_seeds")
+    if not isinstance(raw, list) or not raw:
+        raise FleetError("run manifest does not record fleet_confirm_seeds")
+    seeds = tuple(int(s) for s in raw)
+    if seeds != FLEET_CONFIRM_SEEDS:
+        raise FleetError(
+            f"recorded fleet_confirm_seeds {seeds} disagrees with expected {FLEET_CONFIRM_SEEDS}"
+        )
+    return seeds
+
+
+class _VerdictsOpts(TypedDict, total=False):
+    cell_applicability: Mapping[str, Sequence[str]]
+    run_manifest_path: Path | None
+    published_seeds: Sequence[int] | None
+
+
 def publish_tier_verdicts(
     tier: str,
     panel_bundles: Mapping[str, Path],
     output_dir: Path,
-    *,
-    cell_applicability: Mapping[str, Sequence[str]],
+    **kwargs: Unpack[_VerdictsOpts],
 ) -> TierVerdictsArtifact:
     """Re-hash every panel bundle, combine booleans cross-panel, and seal verdicts artifact."""
+    cell_applicability = kwargs["cell_applicability"]
+    run_manifest_path = kwargs.get("run_manifest_path")
+    published_seeds = kwargs.get("published_seeds")
     out_dir = Path(output_dir)
     _check_outside_repo(out_dir)
+
+    recorded_fcs: tuple[int, ...] | None = None
+    if run_manifest_path is not None:
+        recorded_fcs = read_recorded_fleet_confirm_seeds(run_manifest_path)
+        if published_seeds is None or tuple(int(s) for s in published_seeds) != recorded_fcs:
+            raise FleetError(
+                f"verdict published_seeds {published_seeds!r} != recorded fleet_confirm_seeds {recorded_fcs}"
+            )
 
     verified: dict[str, _AuthenticatedPanel] = {}
     for gen, bdir in sorted(panel_bundles.items()):
@@ -1175,6 +2119,7 @@ def publish_tier_verdicts(
         "expected_generators": expected_gens,
         "verified_generators": sorted(verified),
         "verdicts_sha256": verdicts_sha,
+        "fleet_confirm_seeds": None if recorded_fcs is None else list(recorded_fcs),
         "panels": {
             gen: {
                 "manifest_sha256": p.manifest_sha256,
@@ -1254,20 +2199,14 @@ def _panel_wait_archives(
     return waits
 
 
-def _box_command_line(box: BoxSchedule, box_count: int) -> str:
-    parts = [
-        "python scripts/diagnostics/lg_experiment.py run-panel",
-        f"--panel {box.generator}",
-        f"--machine-class {box.machine_class}",
-        f"--box-index {box.box_index}",
-        f"--box-count {box_count}",
-        "--tiers T2a,T2b,T3,T4a",
+def _box_command_line(box: BoxSchedule, _box_count: int) -> str:
+    work_dir = f"$ABACUS_FLEET_WORK/{box.machine_class}/{box.generator}/box_{box.box_index}"
+    tiers = ("T1", *TIERS_FIT) if box.runs_t1_whole else TIERS_FIT
+    cmds = [
+        f"python scripts/diagnostics/lg_experiment.py --experiment run --tier {tier} --seeds confirm --out {work_dir}"
+        for tier in tiers
     ]
-    if box.runs_t1_whole:
-        parts.append("--run-t1-whole")
-    if box.includes_t1_copies:
-        parts.append("--include-t1-copies")
-    return " ".join(parts)
+    return " && ".join(cmds)
 
 
 class _PlanOpts(TypedDict, total=False):
@@ -1275,6 +2214,9 @@ class _PlanOpts(TypedDict, total=False):
     budget_limit: float
     panel_counts: Mapping[str, Mapping[str, int]] | None
     timing: ScheduleTiming | None
+    a4_imports: A4ImportSet | None
+    reuse_by_gen_tier: Mapping[str, Mapping[str, int]] | None
+    reuse_class: str | None
 
 
 def build_fleet_plan(
@@ -1285,7 +2227,13 @@ def build_fleet_plan(
     """Produce offline per-box commands, archive waits, and stop-checked pricing."""
     panel_counts = kwargs.get("panel_counts") or DEFAULT_PANEL_COUNTS
     quote = price_schedule(
-        placement, rates, panel_counts=panel_counts, timing=kwargs.get("timing")
+        placement,
+        rates,
+        panel_counts=panel_counts,
+        timing=kwargs.get("timing"),
+        a4_imports=kwargs.get("a4_imports"),
+        reuse_by_gen_tier=kwargs.get("reuse_by_gen_tier"),
+        reuse_class=kwargs.get("reuse_class"),
     )
     stop_ok = True
     stop_reason: str | None = None
@@ -1323,7 +2271,7 @@ def build_fleet_plan(
             "runs_t1_whole": box.runs_t1_whole,
             "includes_t1_copies": box.includes_t1_copies,
             "fit_start_h": box.fit_start_h,
-            "stop_h": box.stop_h,
+            "stop_h": round(box.stop_h, 3),
             "billed_cost": round(box.billed_cost, 2),
             "wait_for_archives": peer_waits,
             "command": _box_command_line(box, n_g),
@@ -1334,9 +2282,12 @@ def build_fleet_plan(
         "t1_box_id": placement.t1_box_id(),
         "boxes": quote.boxes,
         "wall_h": quote.wall_h,
+        "wall_h_precise": quote.wall_h_precise,
         "cost": quote.cost,
         "cost_exact": round(quote.cost_exact, 2),
-        "panel_walls_h": dict(quote.panel_walls_h),
+        "cost_unrounded": quote.cost_exact,
+        "under_500": quote.under_500,
+        "panel_walls_h": {k: round(v, 3) for k, v in quote.panel_walls_h.items()},
         "cost_by_class": {k: round(v, 2) for k, v in sorted(quote.cost_by_class.items())},
         "stop_ok": stop_ok,
         "stop_reason": stop_reason,

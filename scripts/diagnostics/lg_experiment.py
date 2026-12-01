@@ -2992,8 +2992,9 @@ class RunSummary:
 
 
 _DEV_OR_CONFIRM_SEEDS: frozenset[int] = frozenset((*lgs.DEV_SEEDS, *lgs.CONFIRM_SEEDS))
+FLEET_CONFIRM_SEEDS: tuple[int, ...] = tuple(range(31, 41))
 _REPLICATION_SEED_SET: frozenset[int] = frozenset(lgr.REPLICATION_SEEDS)
-_FLEET_REPLICATION_SEED_SET: frozenset[int] = frozenset(range(31, 41))
+_FLEET_REPLICATION_SEED_SET: frozenset[int] = frozenset(FLEET_CONFIRM_SEEDS)
 _FLEET_CONFIRM_TIERS: frozenset[str] = frozenset({"T2a", "T2b", "T3", "T4a", "T4b", "T4c", "T4d"})
 _HEX_CHARS: frozenset[str] = frozenset("0123456789abcdef")
 _RUN_MANIFEST_SCHEMA_VERSION = "lg-run-manifest-v1"
@@ -3018,10 +3019,18 @@ class SealRunManifestKwargs(TypedDict, total=False):
     effects_sha256: str | None
     fleet_o7_approved: bool
     fleet_lead_list_dir: Path | None
+    fleet_confirm_seeds: Sequence[int] | None
+    a4_imports_path: Path | None
 
 
 _SEAL_RUN_MANIFEST_KWARGS = frozenset(
-    {"effects_sha256", "fleet_o7_approved", "fleet_lead_list_dir"}
+    {
+        "effects_sha256",
+        "fleet_o7_approved",
+        "fleet_lead_list_dir",
+        "fleet_confirm_seeds",
+        "a4_imports_path",
+    }
 )
 
 
@@ -3074,6 +3083,71 @@ def _verify_lead_list_supports(leads: Sequence[object]) -> None:
             )
 
 
+def _load_and_check_sealed_lead_list(
+    lead_dir: Path,
+    bundle_digests: Mapping[str, str],
+    eff_sha: str | None,
+    *,
+    expected_seeds: tuple[int, ...] | None = None,
+) -> tuple[str, str]:
+    import lg_readings as lgread
+
+    ldir = Path(lead_dir)
+    lmpath = ldir / "lead_list_manifest.json"
+    if not lmpath.is_file():
+        raise ReplicationGateError(f"missing lead_list_manifest.json in {ldir}")
+    lm = cast(Mapping[str, object], json.loads(lmpath.read_text(encoding="utf-8")))
+    lead_sha = str(lm.get("lead_list_sha256", ""))
+    try:
+        sealed = lgread.load_and_verify_lead_list(
+            ldir,
+            expected_sha256=lead_sha,
+            expected_effects_sha256=eff_sha,
+            expected_discovery_bundle_digests=bundle_digests,
+        )
+    except (lgread.LeadListError, OSError, ValueError) as exc:
+        raise ReplicationGateError(str(exc)) from exc
+    if expected_seeds is not None and sealed.replication_seeds != expected_seeds:
+        raise ReplicationGateError(
+            f"fleet lead list must target seeds {expected_seeds}, got {sealed.replication_seeds}"
+        )
+    _verify_lead_list_supports(sealed.leads)
+    return sealed.lead_list_sha256, sealed.effects_sha256
+
+
+def _resolve_fleet_manifest_fields(
+    kwargs: SealRunManifestKwargs,
+    bundle_digests: Mapping[str, str],
+    eff_sha: str | None,
+) -> tuple[bool, tuple[int, ...] | None, str | None, str | None, str | None]:
+    fleet_o7 = bool(kwargs.get("fleet_o7_approved", False))
+    fleet_dir = kwargs.get("fleet_lead_list_dir")
+    raw_fcs = kwargs.get("fleet_confirm_seeds")
+    fleet_seeds: tuple[int, ...] | None = (
+        tuple(int(s) for s in raw_fcs)
+        if raw_fcs is not None
+        else (FLEET_CONFIRM_SEEDS if fleet_o7 else None)
+    )
+    if fleet_seeds is not None and fleet_seeds != FLEET_CONFIRM_SEEDS:
+        raise ReplicationGateError(
+            f"fleet_confirm_seeds must equal {FLEET_CONFIRM_SEEDS}, got {fleet_seeds}"
+        )
+    fleet_sha: str | None = None
+    if fleet_dir is not None:
+        fleet_sha, _ = _load_and_check_sealed_lead_list(
+            Path(fleet_dir), bundle_digests, eff_sha, expected_seeds=fleet_seeds or FLEET_CONFIRM_SEEDS
+        )
+    a4_imp_path = kwargs.get("a4_imports_path")
+    a4_imp_sha: str | None = None
+    if a4_imp_path is not None:
+        ipath = Path(a4_imp_path)
+        if not ipath.is_file():
+            raise ReplicationGateError(f"missing a4_imports.json: {ipath}")
+        a4_imp_sha = hashlib.sha256(ipath.read_bytes()).hexdigest()
+    fleet_dir_str = None if fleet_dir is None else str(Path(fleet_dir).resolve())
+    return fleet_o7, fleet_seeds, fleet_dir_str, fleet_sha, a4_imp_sha
+
+
 def seal_run_manifest(
     output_path: Path,
     *,
@@ -3084,8 +3158,6 @@ def seal_run_manifest(
     **kwargs: Unpack[SealRunManifestKwargs],
 ) -> dict[str, object]:
     """Commit ``run_manifest.json`` binding user approval, discovery manifests, and sealed lead list."""
-    import lg_readings as lgread
-
     unknown = set(kwargs) - _SEAL_RUN_MANIFEST_KWARGS
     if unknown:
         raise TypeError(f"seal_run_manifest() got unexpected keyword argument(s): {sorted(unknown)}")
@@ -3099,60 +3171,26 @@ def seal_run_manifest(
         "PkgH": _hash_discovery_manifest(discovery_manifests["PkgH"], "PkgH"),
         "PkgJ": _hash_discovery_manifest(discovery_manifests["PkgJ"], "PkgJ"),
     }
-    ldir = Path(lead_list_dir)
-    lmpath = ldir / "lead_list_manifest.json"
-    if not lmpath.is_file():
-        raise ReplicationGateError(f"missing lead_list_manifest.json in {ldir}")
-    lm = cast(Mapping[str, object], json.loads(lmpath.read_text(encoding="utf-8")))
-    lead_sha = str(lm.get("lead_list_sha256", ""))
     eff_sha = kwargs.get("effects_sha256")
-    try:
-        sealed = lgread.load_and_verify_lead_list(
-            ldir,
-            expected_sha256=lead_sha,
-            expected_effects_sha256=eff_sha,
-            expected_discovery_bundle_digests=bundle_digests,
-        )
-    except (lgread.LeadListError, OSError, ValueError) as exc:
-        raise ReplicationGateError(str(exc)) from exc
-    _verify_lead_list_supports(sealed.leads)
-
-    fleet_o7 = bool(kwargs.get("fleet_o7_approved", False))
-    fleet_dir = kwargs.get("fleet_lead_list_dir")
-    fleet_sha: str | None = None
-    if fleet_dir is not None:
-        fdir = Path(fleet_dir)
-        fmpath = fdir / "lead_list_manifest.json"
-        if not fmpath.is_file():
-            raise ReplicationGateError(f"missing fleet lead_list_manifest.json in {fdir}")
-        fm = cast(Mapping[str, object], json.loads(fmpath.read_text(encoding="utf-8")))
-        fleet_sha = str(fm.get("lead_list_sha256", ""))
-        try:
-            fsealed = lgread.load_and_verify_lead_list(
-                fdir,
-                expected_sha256=fleet_sha,
-                expected_effects_sha256=eff_sha,
-                expected_discovery_bundle_digests=bundle_digests,
-            )
-        except (lgread.LeadListError, OSError, ValueError) as exc:
-            raise ReplicationGateError(str(exc)) from exc
-        if fsealed.replication_seeds != tuple(range(31, 41)):
-            raise ReplicationGateError(
-                f"fleet lead list must target seeds 31-40, got {fsealed.replication_seeds}"
-            )
-        _verify_lead_list_supports(fsealed.leads)
+    ldir = Path(lead_list_dir)
+    lead_sha, sealed_eff_sha = _load_and_check_sealed_lead_list(ldir, bundle_digests, eff_sha)
+    fleet_o7, fleet_seeds, fleet_dir_str, fleet_sha, a4_imp_sha = _resolve_fleet_manifest_fields(
+        kwargs, bundle_digests, eff_sha
+    )
 
     payload: dict[str, object] = {
         "schema_version": _RUN_MANIFEST_SCHEMA_VERSION,
         "approved": bool(approved),
         "approval_digest": approval_digest,
         "lead_list_dir": str(ldir.resolve()),
-        "lead_list_sha256": sealed.lead_list_sha256,
-        "effects_sha256": sealed.effects_sha256,
+        "lead_list_sha256": lead_sha,
+        "effects_sha256": sealed_eff_sha,
         "discovery_bundle_digests": bundle_digests,
         "fleet_o7_approved": fleet_o7,
-        "fleet_lead_list_dir": None if fleet_dir is None else str(Path(fleet_dir).resolve()),
+        "fleet_confirm_seeds": None if fleet_seeds is None else list(fleet_seeds),
+        "fleet_lead_list_dir": fleet_dir_str,
         "fleet_lead_list_sha256": fleet_sha,
+        "a4_imports_sha256": a4_imp_sha,
     }
     out.parent.mkdir(parents=True, exist_ok=True)
     tmp = out.parent / f".tmp-{out.name}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
@@ -3232,6 +3270,21 @@ class _VerifiedReplicationState:
     a4_allowed_tokens: frozenset[str]
     fleet_approval: object | None
     fleet_allowed_tokens: frozenset[str]
+    fleet_confirm_seeds: tuple[int, ...] | None = None
+
+
+def read_fleet_confirm_seeds(run_manifest_path: Path) -> tuple[int, ...]:
+    """Read the single recorded ``fleet_confirm_seeds`` block from ``run_manifest.json``."""
+    rm = _load_run_manifest_file(run_manifest_path)
+    raw = rm.get("fleet_confirm_seeds")
+    if not isinstance(raw, list) or not raw:
+        raise ReplicationGateError("run manifest does not record fleet_confirm_seeds")
+    seeds = tuple(int(s) for s in raw)
+    if seeds != FLEET_CONFIRM_SEEDS:
+        raise ReplicationGateError(
+            f"recorded fleet_confirm_seeds {seeds} disagrees with {FLEET_CONFIRM_SEEDS}"
+        )
+    return seeds
 
 
 def _load_run_manifest_file(path: Path) -> Mapping[str, object]:
@@ -3310,7 +3363,9 @@ def verify_replication_auth(auth: ReplicationAuth) -> _VerifiedReplicationState:
 
     fleet_approval: object | None = None
     fleet_tokens: frozenset[str] = frozenset()
+    fleet_seeds: tuple[int, ...] | None = None
     if bool(rm.get("fleet_o7_approved")):
+        fleet_seeds = read_fleet_confirm_seeds(auth.run_manifest_path)
         fdir_raw = auth.fleet_lead_list_dir or rm.get("fleet_lead_list_dir")
         fleet_sha = str(rm.get("fleet_lead_list_sha256", ""))
         if not fdir_raw or not _is_hex64(fleet_sha):
@@ -3321,7 +3376,9 @@ def verify_replication_auth(auth: ReplicationAuth) -> _VerifiedReplicationState:
             Path(str(fdir_raw)), fleet_sha, approval_digest, actual_bundles, eff_sha
         )
 
-    return _VerifiedReplicationState(a4_approval, a4_tokens, fleet_approval, fleet_tokens)
+    return _VerifiedReplicationState(
+        a4_approval, a4_tokens, fleet_approval, fleet_tokens, fleet_seeds
+    )
 
 
 def _check_replication_via_readings(
@@ -3402,9 +3459,13 @@ def _authorize_fleet_confirm_unit(
             f"fleet confirmation seed {unit.seed} refused without committed O7 ReplicationAuth"
         )
     verified = verify_replication_auth(auth) if state is None else state
-    if verified.fleet_approval is None:
+    if verified.fleet_approval is None or verified.fleet_confirm_seeds is None:
         raise ReplicationGateError(
-            f"fleet confirmation seed {unit.seed} refused: O7 not approved or A3 lead list missing"
+            f"fleet confirmation seed {unit.seed} refused: O7 not approved, fleet_confirm_seeds missing, or A3 lead list missing"
+        )
+    if unit.seed not in verified.fleet_confirm_seeds:
+        raise ReplicationGateError(
+            f"fleet confirmation seed {unit.seed} is outside recorded fleet_confirm_seeds {verified.fleet_confirm_seeds}"
         )
     actual_fk = _unit_actual_fit_key(unit)
     if actual_fk is None:
@@ -3412,7 +3473,7 @@ def _authorize_fleet_confirm_unit(
             f"fleet confirmation seed {unit.seed} unit {unit.cell!r} has no verifiable registry FitKey"
         )
     _check_replication_via_readings(
-        unit, actual_fk, verified.fleet_approval, tuple(range(31, 41))
+        unit, actual_fk, verified.fleet_approval, verified.fleet_confirm_seeds
     )
 
 
