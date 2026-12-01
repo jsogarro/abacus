@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import contextlib
+import io
 import json
 from pathlib import Path
 import sys
@@ -685,6 +687,101 @@ class CrossPanelVerdictTests(unittest.TestCase):
                     cell_applicability={cell_id: ("screened", "nonlin")},
                 )
             self.assertFalse(tampered_out.exists())
+
+
+class PlanCliTests(unittest.TestCase):
+    """Piece 5: offline plan CLI printing per-box commands, archive waits, and cost/wall."""
+
+    def _write_placement_json(
+        self,
+        path: Path,
+        counts: tuple[int, int, int, int, int],
+        rates: dict[str, float],
+        *,
+        classes: dict[str, str] | None = None,
+        t1_class: str = "A",
+    ) -> Path:
+        cls_map = classes or dict.fromkeys(lgr.A3_GENERATORS, "A")
+        payload = {
+            "t1_class": t1_class,
+            "panels": {
+                gen: {"machine_class": cls_map[gen], "box_count": n}
+                for gen, n in zip(lgr.A3_GENERATORS, counts, strict=True)
+            },
+            "rates": rates,
+        }
+        path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        return path
+
+    def test_plan_cli_outputs_commands_waits_and_pricing_without_network(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            p17_path = self._write_placement_json(base / "p17.json", (3, 3, 3, 4, 4), {"A": 8.0})
+
+            out_json = io.StringIO()
+            with contextlib.redirect_stdout(out_json):
+                rc = lgf.main(["plan", "--placement", str(p17_path), "--json"])
+            self.assertEqual(rc, 0)
+            plan = json.loads(out_json.getvalue())
+            self.assertEqual(plan["cost"], 487)
+            self.assertEqual(plan["wall_h"], 3.75)
+            self.assertTrue(plan["stop_ok"])
+            self.assertEqual(len(plan["per_box"]), 17)
+
+            by_box = {b["box_id"]: b for b in plan["per_box"]}
+            self.assertTrue(by_box["known1hop:0"]["runs_t1_whole"])
+            self.assertIn("--run-t1-whole", by_box["known1hop:0"]["command"])
+            self.assertIn("--panel screened", by_box["screened:2"]["command"])
+            self.assertIn("--box-index 2 --box-count 4", by_box["screened:2"]["command"])
+            # Publisher on screened (same class as T1) waits for all 4 screened boxes + T1 box.
+            scr_waits = plan["panel_publishers"]["screened"]["wait_for_archives"]
+            self.assertEqual(
+                set(scr_waits),
+                {"screened:0", "screened:1", "screened:2", "screened:3", "known1hop:0"},
+            )
+
+            # Human-readable text output also works and exits 0.
+            out_txt = io.StringIO()
+            with contextlib.redirect_stdout(out_txt):
+                rc_txt = lgf.main(["plan", "--placement", str(p17_path)])
+            self.assertEqual(rc_txt, 0)
+            txt = out_txt.getvalue()
+            self.assertIn("$487", txt)
+            self.assertIn("3.75", txt)
+            self.assertIn("screened:0", txt)
+
+            # Over-budget 20-box $8/h placement exits non-zero and reports stop reason ($514).
+            p20_path = self._write_placement_json(base / "p20.json", (3, 4, 3, 5, 5), {"A": 8.0})
+            out_over = io.StringIO()
+            with contextlib.redirect_stdout(out_over):
+                rc_over = lgf.main(["plan", "--placement", str(p20_path), "--json"])
+            self.assertNotEqual(rc_over, 0)
+            over_plan = json.loads(out_over.getvalue())
+            self.assertEqual(over_plan["cost"], 514)
+            self.assertFalse(over_plan["stop_ok"])
+            self.assertIn("500", str(over_plan["stop_reason"]))
+
+            # Mixed-class placement: off-class panels wait only for their own boxes (they refit T1 copies).
+            mix_rates = {"c_k1h": 3.0, "c_two": 5.0, "c_false": 3.0, "c_scr": 8.0, "c_nl": 6.0}
+            mix_cls = dict(zip(lgr.A3_GENERATORS, mix_rates, strict=True))
+            p_mix = self._write_placement_json(
+                base / "pmix.json",
+                (3, 3, 3, 4, 4),
+                mix_rates,
+                classes=mix_cls,
+                t1_class="c_two",
+            )
+            out_mix = io.StringIO()
+            with contextlib.redirect_stdout(out_mix):
+                rc_mix = lgf.main(["plan", "--placement", str(p_mix), "--json"])
+            self.assertEqual(rc_mix, 0)
+            mix_plan = json.loads(out_mix.getvalue())
+            self.assertEqual(mix_plan["cost"], 325)
+            mix_by_box = {b["box_id"]: b for b in mix_plan["per_box"]}
+            self.assertTrue(mix_by_box["twohop:0"]["runs_t1_whole"])
+            self.assertTrue(mix_by_box["screened:0"]["includes_t1_copies"])
+            self.assertIn("--include-t1-copies", mix_by_box["screened:0"]["command"])
+            self.assertNotIn("twohop:0", mix_plan["panel_publishers"]["screened"]["wait_for_archives"])
 
 
 if __name__ == "__main__":

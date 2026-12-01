@@ -5,6 +5,7 @@ Pure stdlib + lg_registry; never contacts cloud APIs, stores credentials, or imp
 
 from __future__ import annotations
 
+import argparse
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
@@ -14,6 +15,7 @@ import io
 import json
 from pathlib import Path
 import shutil
+import sys
 import tarfile
 from typing import TypedDict, Unpack, cast
 
@@ -1196,3 +1198,192 @@ def publish_tier_verdicts(
         shutil.rmtree(out_dir)
     stage_dir.rename(out_dir)
     return TierVerdictsArtifact(out_dir, verdicts, manifest)
+
+
+# ---- Piece 5: Offline plan CLI ----
+
+
+@dataclass(frozen=True)
+class PlacementFileConfig:
+    """Parsed placement JSON configuration for offline fleet planning."""
+
+    placement: FleetPlacement
+    rates: Mapping[str, float]
+    planned_panel_walls: Mapping[str, float] | None
+    budget_limit: float
+
+
+def load_placement_file(path: Path) -> PlacementFileConfig:
+    """Load and validate a fleet placement JSON file."""
+    raw = cast(dict[str, object], json.loads(Path(path).read_text(encoding="utf-8")))
+    raw_panels = cast(Mapping[str, Mapping[str, object]], raw["panels"])
+    panels = {
+        gen: PanelPlacement(
+            generator=gen,
+            machine_class=str(spec["machine_class"]),
+            box_count=int(cast(int, spec["box_count"])),
+        )
+        for gen, spec in raw_panels.items()
+    }
+    t1_panel = None if raw.get("t1_panel") is None else str(raw["t1_panel"])
+    placement = FleetPlacement(panels=panels, t1_class=str(raw["t1_class"]), t1_panel=t1_panel)
+    raw_rates = cast(Mapping[str, object], raw["rates"])
+    rates = {str(k): float(cast(float | int, v)) for k, v in raw_rates.items()}
+    raw_walls = raw.get("planned_panel_walls")
+    planned_walls = (
+        None
+        if raw_walls is None
+        else {
+            str(k): float(cast(float | int, v))
+            for k, v in cast(Mapping[str, object], raw_walls).items()
+        }
+    )
+    budget = float(cast(float | int, raw.get("budget_limit", BUDGET_LIMIT_USD)))
+    return PlacementFileConfig(placement, rates, planned_walls, budget)
+
+
+def _panel_wait_archives(
+    placement: FleetPlacement, gen: str, panel_counts: Mapping[str, Mapping[str, int]]
+) -> list[str]:
+    panel = placement.panels[gen]
+    waits = [f"{gen}:{idx}" for idx in range(panel.box_count)]
+    t1_box = placement.t1_box_id()
+    reads_t1 = panel_counts[gen]["t1_keys_read_by_later_tiers"] > 0
+    if panel.machine_class == placement.t1_class and reads_t1 and t1_box not in waits:
+        waits.append(t1_box)
+    return waits
+
+
+def _box_command_line(box: BoxSchedule, box_count: int) -> str:
+    parts = [
+        "python scripts/diagnostics/lg_experiment.py run-panel",
+        f"--panel {box.generator}",
+        f"--machine-class {box.machine_class}",
+        f"--box-index {box.box_index}",
+        f"--box-count {box_count}",
+        "--tiers T2a,T2b,T3,T4a",
+    ]
+    if box.runs_t1_whole:
+        parts.append("--run-t1-whole")
+    if box.includes_t1_copies:
+        parts.append("--include-t1-copies")
+    return " ".join(parts)
+
+
+class _PlanOpts(TypedDict, total=False):
+    planned_panel_walls: Mapping[str, float] | None
+    budget_limit: float
+    panel_counts: Mapping[str, Mapping[str, int]] | None
+    timing: ScheduleTiming | None
+
+
+def build_fleet_plan(
+    placement: FleetPlacement,
+    rates: Mapping[str, float],
+    **kwargs: Unpack[_PlanOpts],
+) -> dict[str, object]:
+    """Produce offline per-box commands, archive waits, and stop-checked pricing."""
+    panel_counts = kwargs.get("panel_counts") or DEFAULT_PANEL_COUNTS
+    quote = price_schedule(
+        placement, rates, panel_counts=panel_counts, timing=kwargs.get("timing")
+    )
+    stop_ok = True
+    stop_reason: str | None = None
+    try:
+        check_stop_conditions(
+            quote,
+            planned_panel_walls=kwargs.get("planned_panel_walls"),
+            budget_limit=float(kwargs.get("budget_limit", BUDGET_LIMIT_USD)),
+        )
+    except StopConditionError as exc:
+        stop_ok = False
+        stop_reason = str(exc)
+
+    panel_publishers: dict[str, dict[str, object]] = {}
+    for gen in lgr.A3_GENERATORS:
+        waits = _panel_wait_archives(placement, gen, panel_counts)
+        panel_publishers[gen] = {
+            "machine_class": placement.panels[gen].machine_class,
+            "wait_for_archives": waits,
+        }
+
+    per_box_rows: list[dict[str, object]] = []
+    for box in quote.per_box:
+        n_g = placement.panels[box.generator].box_count
+        peer_waits = [
+            w for w in panel_publishers[box.generator]["wait_for_archives"] if w != box.box_id
+        ]
+        per_box_rows.append({
+            "box_id": box.box_id,
+            "generator": box.generator,
+            "machine_class": box.machine_class,
+            "box_index": box.box_index,
+            "box_count": n_g,
+            "key_partition": f"digest_idx % {n_g} == {box.box_index}",
+            "runs_t1_whole": box.runs_t1_whole,
+            "includes_t1_copies": box.includes_t1_copies,
+            "fit_start_h": box.fit_start_h,
+            "stop_h": box.stop_h,
+            "billed_cost": round(box.billed_cost, 2),
+            "wait_for_archives": peer_waits,
+            "command": _box_command_line(box, n_g),
+        })
+
+    return {
+        "t1_class": placement.t1_class,
+        "t1_box_id": placement.t1_box_id(),
+        "boxes": quote.boxes,
+        "wall_h": quote.wall_h,
+        "cost": quote.cost,
+        "cost_exact": round(quote.cost_exact, 2),
+        "panel_walls_h": dict(quote.panel_walls_h),
+        "cost_by_class": {k: round(v, 2) for k, v in sorted(quote.cost_by_class.items())},
+        "stop_ok": stop_ok,
+        "stop_reason": stop_reason,
+        "panel_publishers": panel_publishers,
+        "per_box": per_box_rows,
+    }
+
+
+def _format_fleet_plan_text(plan: Mapping[str, object]) -> str:
+    lines = [
+        f"Fleet plan: {plan['boxes']} boxes | wall {plan['wall_h']} h | cost ${plan['cost']} "
+        f"(exact ${plan['cost_exact']}) | T1 box {plan['t1_box_id']} ({plan['t1_class']})",
+        f"Stop check: {'OK' if plan['stop_ok'] else 'HALT - ' + str(plan['stop_reason'])}",
+    ]
+    for row in cast(Sequence[Mapping[str, object]], plan["per_box"]):
+        waits = ",".join(cast(Sequence[str], row["wait_for_archives"])) or "none"
+        lines.append(
+            f"  {row['box_id']} [{row['machine_class']}] stop={row['stop_h']}h "
+            f"(${row['billed_cost']}) waits=[{waits}] :: {row['command']}"
+        )
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Offline fleet CLI entrypoint."""
+    parser = argparse.ArgumentParser(prog="lg_fleet", description="Amendment A3 offline fleet CLI")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p_plan = sub.add_parser("plan", help="Print per-box commands, waits, and cost/wall projection")
+    p_plan.add_argument("--placement", required=True, type=Path, help="Path to placement JSON")
+    p_plan.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.cmd == "plan":
+        cfg = load_placement_file(args.placement)
+        plan = build_fleet_plan(
+            cfg.placement,
+            cfg.rates,
+            planned_panel_walls=cfg.planned_panel_walls,
+            budget_limit=cfg.budget_limit,
+        )
+        if args.as_json:
+            sys.stdout.write(json.dumps(plan, indent=2, sort_keys=True) + "\n")
+        else:
+            sys.stdout.write(_format_fleet_plan_text(plan) + "\n")
+        return 0 if plan["stop_ok"] else 2
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
