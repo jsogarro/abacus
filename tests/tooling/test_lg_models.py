@@ -8,6 +8,7 @@ import sys
 from typing import cast
 import unittest
 
+import numpy as np
 import torch
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -18,6 +19,7 @@ from abacus_core.model import training  # noqa: E402
 from abacus_core.model.decoder import MLPDecoder, STGNN  # noqa: E402
 from abacus_core.model.rgat import RGATStack, RelationalGraphAttention  # noqa: E402
 from abacus_core.model.tcn import CausalTCN  # noqa: E402
+import d066_leakdown as leak  # noqa: E402
 import d066_synthetic as syn  # noqa: E402
 import lg_models as lgm  # noqa: E402
 import lg_synthetic as lgs  # noqa: E402
@@ -978,6 +980,7 @@ class HARAndInputNormTests(unittest.TestCase):
         res_i3 = lgm.ResidualMLPReadout(16)
         torch.manual_seed(43)
         lgm.apply_readout_init(res_i3, "i3")
+        assert isinstance(res_i3.mlp, (MLPDecoder, lgm.FlexMLPDecoder))
         self.assertTrue(bool((res_i3.linear.out.weight != 0).any()))
         self.assertTrue(bool((res_i3.mlp.out.weight != 0).any()))
         self.assertLess(float(res_i3.linear.out.weight.detach().abs().max()), 0.05)
@@ -1084,12 +1087,12 @@ class GeneralisedGraphLayerTests(unittest.TestCase):
         edge_index = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
         edge_type = torch.tensor([0, 1], dtype=torch.int64)
 
-        # q = 0 is floored at 1e-12 -> -log10(q) == 12.0 (finite).
+        # EA uses T1's 1e-300 floor -> -log10(q) == 300.0 at q = 0 (A3 rev 11).
         ea_inf = lgm.build_edge_attr(
             torch.tensor([0.0, 0.01], dtype=torch.float64),
             torch.tensor([1.0, -1.0], dtype=torch.float64),
         )
-        torch.testing.assert_close(ea_inf[:, 0], torch.tensor([12.0, 2.0]), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(ea_inf[:, 0], torch.tensor([300.0, 2.0]), atol=1e-5, rtol=1e-5)
 
         ew, all_zero = lgm.build_edge_weights(torch.tensor([0.01, 0.1], dtype=torch.float64), edge_index, 4)
         self.assertFalse(all_zero)
@@ -1140,6 +1143,151 @@ class GeneralisedGraphLayerTests(unittest.TestCase):
         m1 = x[:, :, 2] @ layer.weight[1]
         expected_delta = (attn_base[:, :, 1] - attn_base[:, :, 0]).unsqueeze(-1) * (m0 - m1)
         torch.testing.assert_close(out_perm[:, :, 0] - out_base[:, :, 0], expected_delta, atol=1e-5, rtol=1e-5)
+
+
+def _hand_adamw_step1(
+    w0: torch.Tensor, grad: torch.Tensor, *, lr: float, wd: float, eps: float = 1e-8
+) -> torch.Tensor:
+    # Step 1 of PyTorch AdamW (beta1=0.9, beta2=0.999): m_hat = grad, v_hat = grad**2.
+    decayed = w0 * (1.0 - lr * wd)
+    return decayed - lr * (grad / (grad.abs() + eps))
+
+
+class A3BuildAndOptimizerFactorTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_optimizer_factors_membership_and_exact_one_step_adamw_update(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        cfg = syn.FitConfig(epochs=2)
+
+        # W in {p0, p10, p30}: graph-path weights decay at {0.1, 10, 30}; head stays at 0.01.
+        for w_tok, expected_wd in (("p0", 0.1), ("p10", 10.0), ("p30", 30.0)):
+            spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "W": w_tok})
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            opt = lgm.make_cell_optimizer(spec, model, head, cfg)
+            self.assertEqual(opt.param_groups[0]["weight_decay"], expected_wd)
+            self.assertEqual(opt.param_groups[2]["weight_decay"], training.LINEAR_HEAD_WEIGHT_DECAY)
+            # One-step exact AdamW check on a graph-path weight and head weight.
+            first_layer = cast(RelationalGraphAttention, model.rgat.layers[0])
+            p_graph = first_layer.root.weight
+            p_head = head.linear.weight
+            with torch.no_grad():
+                p_graph.fill_(2.0)
+                p_head.fill_(2.0)
+            p_graph.grad = torch.full_like(p_graph, 0.5)
+            p_head.grad = torch.full_like(p_head, 0.5)
+            w_g_before = p_graph.detach().clone()
+            w_h_before = p_head.detach().clone()
+            opt.step()
+            torch.testing.assert_close(
+                p_graph.detach(), _hand_adamw_step1(w_g_before, p_graph.grad, lr=cfg.lr, wd=expected_wd),
+                atol=1e-6, rtol=1e-6,
+            )
+            torch.testing.assert_close(
+                p_head.detach(),
+                _hand_adamw_step1(w_h_before, p_head.grad, lr=cfg.lr * training.LINEAR_HEAD_LR_RATIO, wd=0.01),
+                atol=1e-6, rtol=1e-6,
+            )
+            # Mutant check: W=p30 must not match wd=0.1.
+            if w_tok == "p30":
+                wrong = _hand_adamw_step1(w_g_before, p_graph.grad, lr=cfg.lr, wd=0.1)
+                self.assertFalse(torch.allclose(p_graph.detach(), wrong, atol=1e-4))
+
+        # S in {w1, w10, w100}: own group for decoder.out.weight (and gamma under R=gam; both outputs under R=rml).
+        for s_tok, expected_wd in (("w1", 1.0), ("w10", 10.0), ("w100", 100.0)):
+            spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "S": s_tok})
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            opt = lgm.make_cell_optimizer(spec, model, head, cfg)
+            out_w = model.decoder.out.weight
+            with torch.no_grad():
+                out_w.fill_(2.0)
+            out_w.grad = torch.full_like(out_w, 0.5)
+            w_before = out_w.detach().clone()
+            opt.step()
+            torch.testing.assert_close(
+                out_w.detach(), _hand_adamw_step1(w_before, out_w.grad, lr=cfg.lr, wd=expected_wd),
+                atol=1e-6, rtol=1e-6,
+            )
+            if s_tok == "w100":
+                wrong = _hand_adamw_step1(w_before, out_w.grad, lr=cfg.lr, wd=1.0)
+                self.assertFalse(torch.allclose(out_w.detach(), wrong, atol=1e-3))
+
+        # Under R=gam and S=w10, both out.weight and gamma sit in the wd=10 group.
+        gam_w10 = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "R": "gam", "S": "w10"})
+        m_gw, h_gw, _ = lgm.build_cell(gam_w10, fold, 5, cfg)
+        opt_gw = lgm.make_cell_optimizer(gam_w10, m_gw, h_gw, cfg)
+        assert isinstance(m_gw.decoder, lgm.GatedLinearReadout)
+        w10_groups = [g for g in opt_gw.param_groups if g["weight_decay"] == 10.0]
+        self.assertEqual(len(w10_groups), 1)
+        w10_ids = {id(p) for p in w10_groups[0]["params"]}
+        self.assertEqual(w10_ids, {id(m_gw.decoder.out.weight), id(m_gw.decoder.gamma)})
+
+        # Under R=rml and S=w10, both parallel output weights sit in the wd=10 group.
+        rml_w10 = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "R": "rml", "S": "w10"})
+        m_rw, h_rw, _ = lgm.build_cell(rml_w10, fold, 5, cfg)
+        opt_rw = lgm.make_cell_optimizer(rml_w10, m_rw, h_rw, cfg)
+        assert isinstance(m_rw.decoder, lgm.ResidualMLPReadout)
+        assert isinstance(m_rw.decoder.mlp, (MLPDecoder, lgm.FlexMLPDecoder))
+        rml_w10_groups = [g for g in opt_rw.param_groups if g["weight_decay"] == 10.0]
+        self.assertEqual(len(rml_w10_groups), 1)
+        self.assertEqual(
+            {id(p) for p in rml_w10_groups[0]["params"]},
+            {id(m_rw.decoder.linear.out.weight), id(m_rw.decoder.mlp.out.weight)},
+        )
+
+    def test_anchor_rfz_and_rjt_match_fit_ridge_loocv_and_freeze_rules(self) -> None:
+        fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        cfg = syn.FitConfig(epochs=2)
+        mu = float(fold.y_train.mean())
+        ridge_ref = leak.fit_ridge_loocv(fold.f_train, fold.y_train - mu, fold.f_test)
+        fte = torch.tensor(fold.f_test, dtype=torch.float32)
+
+        for an_tok, expect_frozen in (("rfz", True), ("rjt", False)):
+            spec = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "AN": an_tok})
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            self.assertEqual(all(not p.requires_grad for p in head.parameters()), expect_frozen)
+            got_pred = head(fte).detach().numpy()
+            np.testing.assert_allclose(got_pred, ridge_ref.pred_test, atol=1e-5, rtol=1e-5)
+
+            opt = lgm.make_cell_optimizer(spec, model, head, cfg)
+            opt_ids = {id(p) for g in opt.param_groups for p in g["params"]}
+            head_ids = {id(p) for p in head.parameters()}
+            if expect_frozen:
+                self.assertTrue(opt_ids.isdisjoint(head_ids))
+            else:
+                self.assertTrue(head_ids.issubset(opt_ids))
+
+    def test_every_a3_factor_level_builds_and_runs_forward_cleanly(self) -> None:
+        fold = lgs.make_screened_fold(5, "strong", n_train=24, n_test=12)
+        cfg = syn.FitConfig(epochs=2)
+        edges_t = lgs.edges_for(fold, "two")
+        assert edges_t.edge_q is not None and edges_t.edge_sign is not None
+        ea = lgm.build_edge_attr(edges_t.edge_q, edges_t.edge_sign)
+        ew, _ = lgm.build_edge_weights(edges_t.edge_q, edges_t.edge_index, fold.x_train.shape[2])
+        ftr = torch.tensor(fold.f_train, dtype=torch.float32)
+
+        for factor, levels in lgm.A3_FACTORS.items():
+            for level in levels:
+                if factor == "G" and level in ("q", "m", "true", "rand", "k2", "k3", "rk2", "rk3"):
+                    continue
+                base = dict(lgm.A3_V1_FACTORS)
+                if factor in ("N", "B"):
+                    base["G"] = "t"
+                base[factor] = level
+                spec = lgm.cell_spec_from_factors(base)
+                model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+                if isinstance(model, lgm.A3STGNN):
+                    out = model(
+                        fold.x_train, edges_t.edge_index, edges_t.edge_type, head(ftr),
+                        edge_attr=ea, edge_weight=ew,
+                    )
+                elif isinstance(model, lgm.EdgeAttrSTGNN):
+                    out = model(fold.x_train, edges_t.edge_index, edges_t.edge_type, head(ftr), edge_attr=ea)
+                else:
+                    out = model(fold.x_train, edges_t.edge_index, edges_t.edge_type, head(ftr))
+                self.assertEqual(tuple(out.pred.shape), (24, 1), f"{factor}={level}")
+                self.assertTrue(torch.isfinite(out.pred).all(), f"{factor}={level}")
 
 
 if __name__ == "__main__":
