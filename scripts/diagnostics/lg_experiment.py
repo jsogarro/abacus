@@ -5857,18 +5857,33 @@ def _fit_key_canonical_str(fk: lgr.FitKey) -> str:
     return json.dumps(payload, separators=(",", ":"))
 
 
+def _decode_g_from_edge_token(edge_token: str, generator: str) -> str:
+    tok_base = edge_token.split("|", 1)[0]
+    if tok_base == "fold":
+        return "m" if generator in ("known1hop", "falseedge") else "c"
+    if tok_base == "fold:2rel":
+        return "t"
+    if tok_base == "nbr_only":
+        return "true"
+    return tok_base
+
+
 def _levels_from_fit_key(fk: lgr.FitKey, explicit: Mapping[str, str] | None = None) -> dict[str, str]:
-    if explicit is not None:
-        return lgr.canonicalize(explicit)
+    """Decode the collapsed effective 18-factor levels directly from ``fk`` (never uncollapsed overrides)."""
     parts = fk.model_cfg.split(".")
     non_g = [k for k in lgr.FACTOR_ORDER if k != "G"]
     if len(parts) != len(non_g):
         raise ValueError(f"cannot decode model_cfg {fk.model_cfg!r}")
     lv = dict(zip(non_g, parts, strict=True))
-    tok_base = fk.edge_token.split("|", 1)[0]
-    g_map = {"fold": "m", "fold:2rel": "t", "nbr_only": "true"}
-    lv["G"] = g_map.get(tok_base, tok_base)
-    return lgr.canonicalize(lv)
+    lv["G"] = _decode_g_from_edge_token(fk.edge_token, fk.generator)
+    if explicit is not None:
+        exp_u = lgm.fit_unit_config(explicit, fk.generator, fk.edge_token, i3_at_b2=lgr.A3_I3_B2)
+        exp_cfg = ".".join(exp_u[k] for k in non_g)
+        if exp_cfg != fk.model_cfg:
+            raise ValueError(
+                f"explicit levels collapse to {exp_cfg!r}, disagreeing with FitKey.model_cfg {fk.model_cfg!r}"
+            )
+    return lv
 
 
 def _add_t1_entry_templates(entry: lgr.CellEntry, mapping: dict[lgr.FitKey, WorkUnit]) -> None:
@@ -6212,7 +6227,15 @@ def _compute_registry_unit_result(
         )
         return replace(res, registry="control", cell=unit.cell)
 
-    levels = cast(dict[str, str], json.loads(unit.levels_json))
+    raw_levels = cast(dict[str, str], json.loads(unit.levels_json))
+    cut_arg = None if unit.cut == "full" else unit.cut
+    tok = unit.edge_token or lgr.edge_token(
+        unit.generator, unit.regime, raw_levels["G"], b2=raw_levels["B"] == "b2", cut=cut_arg
+    )
+    if tok is None:
+        raise ValueError(f"inapplicable edge token for {unit.cell!r} on {(unit.generator, unit.regime)}")
+    eff_u = lgm.fit_unit_config(raw_levels, unit.generator, tok, i3_at_b2=lgr.A3_I3_B2)
+    levels = {**eff_u, "G": _decode_g_from_edge_token(tok, unit.generator)}
     spec = lgm.cell_spec_from_factors(levels, name=unit.cell, status="exploratory")
     target_fold = fold
     if unit.kind == "inner":

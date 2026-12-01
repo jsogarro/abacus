@@ -3635,6 +3635,79 @@ class RegistryWiringWorkUnitTests(unittest.TestCase):
             saved_r = json.loads((h_dir / "readings.json").read_text(encoding="utf-8"))
             self.assertIn("probe_dummy", saved_r)
 
+    def test_package_effective_key_collapses_ea_ew_and_s_and_is_order_independent(self) -> None:
+        cfg = syn.FitConfig(epochs=1, lr=3e-3, hidden=16, dropout=0.0)
+        mc = lge.detect_machine_class(image_id=lge.PINNED_ARM64_IMAGE_ID)
+        mc_id = lge.machine_class_id(mc)
+        h_named = lgr.package_h_named_cells()
+        hstar_e0 = lgr.canonicalize({**lgr.HSTAR, "EA": "e0"})
+        hstar_ew = lgr.canonicalize(h_named["H*.EW=u1"])
+        hstar_d32 = lgr.canonicalize(h_named["H*.D=d32"])
+        h24_xs = lgr.canonicalize(h_named["H24.xs"])
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            # 1. H* (EA=e1) and H*+EW (EA=e1, EW=u1) on known1hop, twohop, falseedge:
+            #    must collapse to EA=e0, EW=u0, fit with status=='ok', and be bit-identical to EA=e0
+            #    regardless of whether levels= is passed or None.
+            for gen in ("known1hop", "twohop", "falseedge"):
+                pair_h = lgr.cell_fit_keys(lgr.HSTAR, gen, "strong", sample_size=syn.B)
+                pair_ew = lgr.cell_fit_keys(hstar_ew, gen, "strong", sample_size=syn.B)
+                assert pair_h is not None and pair_ew is not None
+                fk = pair_h[0][0]
+                self.assertEqual(fk, pair_ew[0][0])
+
+                u_explicit = lge.work_unit_for_fit_key(fk, 5, levels=lgr.HSTAR)
+                u_from_key = lge.work_unit_for_fit_key(fk, 5)
+                u_e0 = lge.work_unit_for_fit_key(fk, 5, levels=hstar_e0)
+                u_ew = lge.work_unit_for_fit_key(fk, 5, levels=hstar_ew)
+                self.assertEqual(u_explicit, u_from_key)
+                self.assertEqual(u_explicit, u_e0)
+                self.assertEqual(u_explicit, u_ew)
+
+                w_a = root / f"w_{gen}_exp"
+                w_b = root / f"w_{gen}_key"
+                lge.run_work_units((u_explicit,), w_a, cfg=cfg, n_test=16, machine_class=mc, readings_hook=None)
+                lge.run_work_units((u_from_key,), w_b, cfg=cfg, n_test=16, machine_class=mc, readings_hook=None)
+                d = lge.key_digest(u_explicit, mc_id, cfg=cfg, n_test=16)
+                r_a = lge.load_checkpoint_result(lge.checkpoint_dir(w_a, d))
+                r_b = lge.load_checkpoint_result(lge.checkpoint_dir(w_b, d))
+                self.assertEqual(r_a.status, "ok", msg=f"{gen}: {r_a.error_type}")
+                self.assertEqual(r_a.init_sha, r_b.init_sha)
+                self.assertEqual(r_a.trained_sha, r_b.trained_sha)
+                assert r_a.pred_raw is not None and r_b.pred_raw is not None
+                np.testing.assert_array_equal(r_a.pred_raw, r_b.pred_raw)
+
+            # 2. Sol's repro: H*.D=d32 on known1hop (EA=e1 -> e0, B=b2 active) built with explicit
+            #    levels vs key-only must have identical init_sha, trained_sha, and pred_raw.
+            pair_d32 = lgr.cell_fit_keys(hstar_d32, "known1hop", "strong", sample_size=syn.B)
+            assert pair_d32 is not None
+            fk_d32 = pair_d32[0][0]
+            u_d32_exp = lge.work_unit_for_fit_key(fk_d32, 5, levels=hstar_d32)
+            u_d32_key = lge.work_unit_for_fit_key(fk_d32, 5)
+            self.assertEqual(u_d32_exp, u_d32_key)
+            self.assertEqual(json.loads(u_d32_exp.levels_json)["EA"], "e0")
+            w_d1, w_d2 = root / "w_d32_1", root / "w_d32_2"
+            lge.run_work_units((u_d32_exp,), w_d1, cfg=cfg, n_test=16, machine_class=mc, readings_hook=None)
+            lge.run_work_units((u_d32_key,), w_d2, cfg=cfg, n_test=16, machine_class=mc, readings_hook=None)
+            d_d32 = lge.key_digest(u_d32_exp, mc_id, cfg=cfg, n_test=16)
+            r_d1 = lge.load_checkpoint_result(lge.checkpoint_dir(w_d1, d_d32))
+            r_d2 = lge.load_checkpoint_result(lge.checkpoint_dir(w_d2, d_d32))
+            self.assertEqual(r_d1.status, "ok")
+            self.assertEqual(r_d1.init_sha, r_d2.init_sha)
+            self.assertEqual(r_d1.trained_sha, r_d2.trained_sha)
+            assert r_d1.pred_raw is not None and r_d2.pred_raw is not None
+            np.testing.assert_array_equal(r_d1.pred_raw, r_d2.pred_raw)
+
+            # 3. H24.xs required full key must build with S=s0, not S=xs.
+            pair_xs = lgr.cell_fit_keys(h24_xs, "screened", "strong", sample_size=syn.B)
+            assert pair_xs is not None
+            fk_xs_full = pair_xs[1][0]
+            u_xs_exp = lge.work_unit_for_fit_key(fk_xs_full, 5, levels=h24_xs)
+            u_xs_key = lge.work_unit_for_fit_key(fk_xs_full, 5)
+            self.assertEqual(u_xs_exp, u_xs_key)
+            self.assertEqual(json.loads(u_xs_exp.levels_json)["S"], "s0")
+
 
 class CrossTierReuseTests(unittest.TestCase):
     """Piece 2 (A4 Finding 1): tier-independent reuse across T1 -> PkgH -> PkgH-B -> PkgJ."""
