@@ -5,6 +5,7 @@ import copy
 import dataclasses
 import hashlib
 import inspect
+import json
 from pathlib import Path
 import sys
 from typing import cast
@@ -831,52 +832,220 @@ class RegistryAndBuildCellTests(unittest.TestCase):
         self.assertTrue(torch.equal(out_const[:, :, 0, :], torch.zeros_like(out_const[:, :, 0, :])))
 
     def test_t1_init_digests_stable(self) -> None:
-        # Pinned SHA-256 init-state digests of all 25 T1 network cells from pre-A3 commit 192b9ab8 (seed 5, twohop strong).
-        expected: dict[str, str] = {
-            "A00": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
-            "A0W": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
-            "A0S": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
-            "A0H": "ccc45647d4368aa999e523296f4bc197b42b36f5a7f2ed9f93e71452f90795d0",
-            "A10": "52219663edf318a177ac483c4d1889b75bee849c234b76a0b74ce69a6d86e43a",
-            "A01": "95ca2689d153749a16b6d9b6cb6a3453f1c05e10ac56fc5d1c3b7905ffb66cfe",
-            "A11": "cbad76dbad31e489c7081733226625e12482d7e17f47d3b29bdb088151552f69",
-            "A11v": "f4650990b83861dbb0091a723076add18423488839b29f0163971b4819eb7773",
-            "A11g": "fdce2b6af1b681c040df375f68379408bee1695afbe9e494ff067e277096d3da",
-            "G00": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
-            "Gq10": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
-            "G20": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
-            "G10": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
-            "G1X": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
-            "G01": "12161590a2448e4ad3497335ca5717e7078acfb68cca9bba10077b4729c8a2d2",
-            "G11": "12161590a2448e4ad3497335ca5717e7078acfb68cca9bba10077b4729c8a2d2",
-            "P11": "ff666db41feca9b827d52a47f9cda6f6368fa7aba0fb54662ce0327725cabaa2",
-            "PL0": "cbad76dbad31e489c7081733226625e12482d7e17f47d3b29bdb088151552f69",
-            "S-d32": "537c3a1245edc70e6368fd704a5c8c9dc5e010b51d9b8847db5d1bb22e5d7be9",
-            "S-h2": "ff666db41feca9b827d52a47f9cda6f6368fa7aba0fb54662ce0327725cabaa2",
-            "S-b2": "a3e2700f5eb0326c369716f4cd95c7979c528a04bc0333aa9deb7ada3e5e0e42",
-            "S-ea": "476249224834586d3fd59662c69eeac43dc5578912d52adee2a44728f452e0ca",
-            "S-direct": "9450fcb9957a297ecd929325f6e11bc1c0871bc100645b6286cb5217946680c9",
-            "S-anchor": "ff666db41feca9b827d52a47f9cda6f6368fa7aba0fb54662ce0327725cabaa2",
-            "S-mlp": "dde2df1c9e254f48e7312c0bd6d30533d47b216f062eeaeb4eabda61200cbde4",
+        # Pinned SHA-256 init-state and 3-epoch trained (losses + held-out pred) digests from pre-A3
+        # commit 192b9ab8 for all 71 (T1 network cell, applicable generator) pairs (dev seed 5, n_train=40).
+        expected_init: dict[str, str] = {
+            "A00:known1hop": "549810beebd199253e53dc45a80b8e67c52ad7cfdc10899a9821ac3c58bd1982",
+            "A00:twohop": "6fccd99f06503faa87ffb9786a7bccf637705efd05acb3248083c164dc40aa0e",
+            "A00:falseedge": "22a5aaa5ca03feee103e957e25cd7ae61401b9a9b81f1ca8fa830f78104f4a97",
+            "A0W:known1hop": "549810beebd199253e53dc45a80b8e67c52ad7cfdc10899a9821ac3c58bd1982",
+            "A0W:twohop": "6fccd99f06503faa87ffb9786a7bccf637705efd05acb3248083c164dc40aa0e",
+            "A0W:falseedge": "22a5aaa5ca03feee103e957e25cd7ae61401b9a9b81f1ca8fa830f78104f4a97",
+            "A0S:known1hop": "549810beebd199253e53dc45a80b8e67c52ad7cfdc10899a9821ac3c58bd1982",
+            "A0S:twohop": "6fccd99f06503faa87ffb9786a7bccf637705efd05acb3248083c164dc40aa0e",
+            "A0S:falseedge": "22a5aaa5ca03feee103e957e25cd7ae61401b9a9b81f1ca8fa830f78104f4a97",
+            "A0H:known1hop": "8a02ce8d8bb92aba040b9bbdad45533f396dfd1a021956e674ef74352e80d8b4",
+            "A0H:twohop": "c158137fec82e6bf22cdac403a006724351347362e7b5c53ae74e7fe63ae0319",
+            "A0H:falseedge": "54ff2d74b055bca143573489e3627a3a7e8e11e6cd52b97b93944fc6009b458b",
+            "A10:known1hop": "7668e304590283f59eb6a73ad6f24d480128c37ef15278f703013a85bde020f8",
+            "A10:twohop": "4fae54c09ee290fff066af4c42e6b522044a19c45168f0c11972aa6352a7f9e3",
+            "A10:falseedge": "9bbbb79573ec8cbd78cb4a7a795ef939608446f58304e8f023c3b85be2a8148e",
+            "A01:known1hop": "a5c0225ffffdc9089a9861dbd25932b3baef56228182ca3d032cc544d276c639",
+            "A01:twohop": "a541e850a4e1fc1ce55e684f2cdb388c4d92abbafff44f6cb1866eca7d9c9325",
+            "A01:falseedge": "28700669696a3cb38a5092e0799784f636f72497245eaae7fccff8dc897969ba",
+            "A11:known1hop": "06b161f5b8f617b9344cd9669de14a2e640eb9c769c49ae005b825727123d5f2",
+            "A11:twohop": "f85c2498b3fe6a47717ade737fa06a4546de4f357351525bcaf6b893c5bd0339",
+            "A11:falseedge": "7d5b330f61c59843354d4a94596516e72fdf80f797068438479a9e59409ecd93",
+            "A11v:known1hop": "380eaff46cb8bb8b56eaf32ddb6a273ea282cb85c632bf254b5388aabf461e41",
+            "A11v:twohop": "5ec67c45b4fc8faa278a56c28e7407f30e181546ae5715e6c940a45d89cfaca2",
+            "A11v:falseedge": "6d873e27145b7665262ead331989451272620b618c72c0b58e157318268c6d56",
+            "A11g:known1hop": "2344552492db936f14835d50185ee068f983485dcaad987391be8ac0d4081863",
+            "A11g:twohop": "bd16decf7904e4048b51473333ed107fe60ebe9274148fab993acbb544a4d967",
+            "A11g:falseedge": "e461c179c01ac7760f5d16dfed58ada0015d7eefc75657a7de9551d8a7194403",
+            "G00:screened": "21cab4173e1d1fa8927e3809a11b7ce641b08253cc6a6ce3f1e0633e287c1125",
+            "G00:twohop": "6fccd99f06503faa87ffb9786a7bccf637705efd05acb3248083c164dc40aa0e",
+            "Gq10:screened": "21cab4173e1d1fa8927e3809a11b7ce641b08253cc6a6ce3f1e0633e287c1125",
+            "G20:screened": "21cab4173e1d1fa8927e3809a11b7ce641b08253cc6a6ce3f1e0633e287c1125",
+            "G20:twohop": "6fccd99f06503faa87ffb9786a7bccf637705efd05acb3248083c164dc40aa0e",
+            "G10:screened": "21cab4173e1d1fa8927e3809a11b7ce641b08253cc6a6ce3f1e0633e287c1125",
+            "G10:twohop": "6fccd99f06503faa87ffb9786a7bccf637705efd05acb3248083c164dc40aa0e",
+            "G1X:screened": "21cab4173e1d1fa8927e3809a11b7ce641b08253cc6a6ce3f1e0633e287c1125",
+            "G1X:twohop": "6fccd99f06503faa87ffb9786a7bccf637705efd05acb3248083c164dc40aa0e",
+            "G01:screened": "f5f8ce5ac870bfc3ce103e45fb66785c5c08cbf5bbb1329d869983c70236530b",
+            "G01:twohop": "adb47860b2d4586b723934400be50f7d172fe0e55fd906feb2cb1cb627dd0865",
+            "G11:screened": "f5f8ce5ac870bfc3ce103e45fb66785c5c08cbf5bbb1329d869983c70236530b",
+            "G11:twohop": "adb47860b2d4586b723934400be50f7d172fe0e55fd906feb2cb1cb627dd0865",
+            "P11:known1hop": "421a19e23984d13dd39e9e6bc016052adbced4a8eda9d3e35767f3da9ff87e46",
+            "P11:twohop": "9c5ebd9e8d36994bb49c1df87607672d3a19d00f62cc7a6969a0650a6092cd0e",
+            "P11:falseedge": "892c684ab7e8ff681cfed91d44834125c6de1e6d65f6c8af7bbdf0c105166a7a",
+            "P11:screened": "f4c5910717980ef59e632b757085c248435a35454c349fd2cdea7b861d19a36f",
+            "PL0:screened": "de041bfa268073e63df5155188f39cec1d96f4d4e96d285cd504d4a57709f179",
+            "PL0:twohop": "f85c2498b3fe6a47717ade737fa06a4546de4f357351525bcaf6b893c5bd0339",
+            "S-d32:known1hop": "a65ddec634ac20efca627fd533ab9f798f7c60c929df1b2ecca84afe0830d44f",
+            "S-d32:twohop": "e4dc2a6655101d2effee49314505656cd1b4fd8806024b31d9af090495e6ad8d",
+            "S-d32:falseedge": "eaf540f5923b5840f688556b2f093424d4de5f3045f59e4ff988d9342e6880fd",
+            "S-d32:screened": "a0e339bfd8bbd1491f34db6cee8267ff7c8359a7c05721e19ec768d471267af1",
+            "S-h2:known1hop": "421a19e23984d13dd39e9e6bc016052adbced4a8eda9d3e35767f3da9ff87e46",
+            "S-h2:twohop": "9c5ebd9e8d36994bb49c1df87607672d3a19d00f62cc7a6969a0650a6092cd0e",
+            "S-h2:falseedge": "892c684ab7e8ff681cfed91d44834125c6de1e6d65f6c8af7bbdf0c105166a7a",
+            "S-h2:screened": "f4c5910717980ef59e632b757085c248435a35454c349fd2cdea7b861d19a36f",
+            "S-b2:known1hop": "ec50c50aa2bb316f93cb287875902cb1b5ab39f0cfc38b8d68ef58c633e99703",
+            "S-b2:twohop": "bc719dbafbc6c7ab3bdcc990d133b9988501cd379065521ad1ef953ec0541716",
+            "S-b2:falseedge": "5a5c6ae6f9f4727842c855600f878c853d444eeae6cdc8c4b6a2e1334e02b36a",
+            "S-b2:screened": "5b998d1cffdacf0e63bc5b15d1f88ca8b8eaa6637e91c91348e415435933a8a0",
+            "S-ea:screened": "10465ecde056d86ff3c3f5498afda756dd9f83817aa2ecefc6893ac29e8d3651",
+            "S-direct:known1hop": "5db3ac1ef498d312e1a33ec9610d21e500c8712264b4d775173f2de6eecea489",
+            "S-direct:twohop": "ffbfe8d2de8bd6843895ef083622c7f2adbcf1afda8bda0c4ed191f35fbeff60",
+            "S-direct:falseedge": "d26362edd2574be98eda8e8d7815328dfc4bb4d62e51dae31611ef1b092bf661",
+            "S-direct:screened": "905d0af177366f0547d8e39e68910d60762250cecad7a417a37118c6a57fdbe3",
+            "S-anchor:known1hop": "421a19e23984d13dd39e9e6bc016052adbced4a8eda9d3e35767f3da9ff87e46",
+            "S-anchor:twohop": "9c5ebd9e8d36994bb49c1df87607672d3a19d00f62cc7a6969a0650a6092cd0e",
+            "S-anchor:falseedge": "892c684ab7e8ff681cfed91d44834125c6de1e6d65f6c8af7bbdf0c105166a7a",
+            "S-anchor:screened": "f4c5910717980ef59e632b757085c248435a35454c349fd2cdea7b861d19a36f",
+            "S-mlp:known1hop": "06b3cd98d386d576a2aa882d83c9916206893bfb7a467e50da778daefe4ca84c",
+            "S-mlp:twohop": "4721005b66fafc51e025ca0d916e7b3f9e0b58640f1e63cbd245e901e32977ea",
+            "S-mlp:falseedge": "128072e99d77f7ee1745772d1399a6c29a8eff5b57f7e697d1325f01fd3ecdd4",
+            "S-mlp:screened": "c119f1e8f9b2945bcd7bcd88d400142f243813165e76c933d90e061ccf1b8bd6",
         }
-        fold = lgs.make_two_hop_fold(5, "strong", n_train=24, n_test=12)
-        cfg = syn.FitConfig(epochs=2)
-        actual: dict[str, str] = {}
+        expected_trained: dict[str, str] = {
+            "A00:known1hop": "7dafda828bd803aa14d6be62189e044cf77d4bc7c1cac8f0019521cb82148fac",
+            "A00:twohop": "5b60828d62165a8a961485bd5d923fe04a9abe1b39cc7b4c54ce174ed1cf5b30",
+            "A00:falseedge": "0b9ebf06ea62b3cfed14013d551d6186e1f0c17bd3967518abcd1fe8ea6f4103",
+            "A0W:known1hop": "aff11f0c8089995512d3db9089cb0406efdb69a4be5da18e1b9f509da954f2ec",
+            "A0W:twohop": "3193a36e4b7796abe4cb8d62713a292f3ad408eb48cc11cd2e5964d54bb0422e",
+            "A0W:falseedge": "e33766db558b3a9b536b55db652b4608ff58f526557c4664bbd3d823e0ea0b5e",
+            "A0S:known1hop": "bd427e8b605090f23b8f8957e4b386126114bf345d88523943f2abfc42ccb0c7",
+            "A0S:twohop": "5a158df949ccead1737427e04203cea1765f752b21f72585e3b41c9227d63796",
+            "A0S:falseedge": "9e5a6b456e751046952128d206ffa0f3d951beeed6f59e1732db628c55f66d9a",
+            "A0H:known1hop": "d370e3a815c358650d148328912be4d2c7a2623708960473ef5fddb205cd8965",
+            "A0H:twohop": "940a4a39158d8d7249e4185bd5904dd076d6e5a497d98218ba610de7b2b80433",
+            "A0H:falseedge": "d5e639d590bd5e5c88b93f6d161ff9147841d41e8fa08bfe5841a5f683194eca",
+            "A10:known1hop": "56299c3d6d3966dcc0aee49b42a3b901ab379bba6f6a340f09bfdf4550bb9384",
+            "A10:twohop": "75223d0a4d2ef0886355d2e0ecf842e62ba40dddb4833a4574362ae745447d49",
+            "A10:falseedge": "fec80f35bf3278de7a6b5d31de4cdf3afe4030e1ace679fa7eeafc4f4a6b70db",
+            "A01:known1hop": "66bb5050189b9ae248c2bc8416cecf3b7015f53e50513cf074ad70f66961877b",
+            "A01:twohop": "7528ca430c7a8fec4a15e091138e393483b2b5c3e516b2dd74e8883e38f25381",
+            "A01:falseedge": "bcfb1969632db5c9ab0087cc6073e21b4f28538a68965e9bec8fb585fe5a5412",
+            "A11:known1hop": "cd50d996182b323ed9b3d90aa9f1e80a78a21fe77f061fff490136d65d7edc3c",
+            "A11:twohop": "578dcefff9000fe60b5d1645ce606722bcdf4060c93de3465d3bdeb52ae04b48",
+            "A11:falseedge": "c31b85b42e0c55b4a011f4176166f4cd8201e4a1e3da9a66a18f53c0954632b6",
+            "A11v:known1hop": "424ea0fac92c2ab7e91a1d17861fe96d03db4f815891c6e676dec6c5e743371d",
+            "A11v:twohop": "f1c0925530bd24e2b27fbd706041246ffe79d889668c9bdafe8ffc475c588c38",
+            "A11v:falseedge": "c8dfcaa507064ede5dbfc12e93d48512b4cb8602b001caa0aedc097be47c6178",
+            "A11g:known1hop": "03b75b3a736327a2936e5c51e0d2504d3d7f0e91842c7ee8630f96f1bbd5b504",
+            "A11g:twohop": "6b9820d87a3265088a636ebcda9899966e34648a0dffc725c0a8571c135dea29",
+            "A11g:falseedge": "d68ec260e98b9e608ea7af63192bb2fb00ba8930595256ed5e4f574b44aa4309",
+            "G00:screened": "d12f076ed1ab8cff7365d347db55aab2491ad46394415cff2d43d23721eb6dd2",
+            "G00:twohop": "7567a946812d69bd6c9217392799a57bde956f0ef2b8dc45693c6445ed0730f2",
+            "Gq10:screened": "d12f076ed1ab8cff7365d347db55aab2491ad46394415cff2d43d23721eb6dd2",
+            "G20:screened": "d12f076ed1ab8cff7365d347db55aab2491ad46394415cff2d43d23721eb6dd2",
+            "G20:twohop": "5b60828d62165a8a961485bd5d923fe04a9abe1b39cc7b4c54ce174ed1cf5b30",
+            "G10:screened": "d12f076ed1ab8cff7365d347db55aab2491ad46394415cff2d43d23721eb6dd2",
+            "G10:twohop": "4de3ec177fb88f70df23a006db50fbd0c2bf723bbc35a7cbf789a9ce9c194f76",
+            "G1X:screened": "d12f076ed1ab8cff7365d347db55aab2491ad46394415cff2d43d23721eb6dd2",
+            "G1X:twohop": "481967d5afed410d1f9c405bcb5cde9816dc429c23d8f616c6dd315474dc40f2",
+            "G01:screened": "efd158c0a1bd339b6fa8c99a471ed7b832a6adaabf7ed7c62464ba7978be26c9",
+            "G01:twohop": "31e9f103117f4167cc366cd1db24635bf4632efe06ebe256da80928aa913b1b3",
+            "G11:screened": "efd158c0a1bd339b6fa8c99a471ed7b832a6adaabf7ed7c62464ba7978be26c9",
+            "G11:twohop": "3d25c1e480ac6b74f1e09017a122b4ec42742933795ee5dd665471f4ca70e621",
+            "P11:known1hop": "cae034ac8921433f3f7772ae5869ddc15e4fa08b1894445a4bec4303a92ca7c5",
+            "P11:twohop": "c7b1a996315082079b8fd06a9c6a19bb57874cf957d05a7c161c89367c525367",
+            "P11:falseedge": "f6df3d01f392192fd64053a0f5dec5bff6eecb30691fa4e91c5ccfcfa34173c6",
+            "P11:screened": "0c0883e49e354485865510626ec9579e82e4a2496b480e0e9d537c2f82653555",
+            "PL0:screened": "4491bde063a1b755aaabeb2287f57ccb89507c67445f9e3dce89e0983d2df386",
+            "PL0:twohop": "c1d688574e22a484738c92ca25925d46c76dba615c1a4faafca1b1bb59b2767b",
+            "S-d32:known1hop": "d30fc4a655b0563a89c497b3a4676ff0ee6c23fb39221c908ab4328dd3fa0f83",
+            "S-d32:twohop": "f1740466153d7c42ab497e67976778169ddc24a2ea72c9f7cc173e73d73802a9",
+            "S-d32:falseedge": "f7b36780bfaefac9662841c0fb6423f65a50c720c080fbe4321a1b2c1092d79a",
+            "S-d32:screened": "7b8ae273483d9ac0d274a1289c7ebdf4f180f6051e6b6fa6c79ab72deed3a6cb",
+            "S-h2:known1hop": "d7d95bfed924edcb25264dc68164e8ffb85a3b9d0bb0881a8d8ba879709b19ce",
+            "S-h2:twohop": "7e57e0cecceebe73e9e79db90ceec13198210df5500fdea1075493ddff1948a0",
+            "S-h2:falseedge": "8cf6948c5e8e7588811e00cb956d1a0e59e8582fdab96df190c72f624e81615f",
+            "S-h2:screened": "bbdec5fc925d815dc326c9b09990652594fcbd921f725a07726fcf6872ed30a1",
+            "S-b2:known1hop": "b7f51d2804eb4a00b9780a09f7828480ae856c35e49408d9fa972f1c1365e9c8",
+            "S-b2:twohop": "34cc747503a3a7b614559c391fc18274605ee89d2f48f01798b53e5aacb088ab",
+            "S-b2:falseedge": "91f174b2e96ea26e415793bacf49ebc8f3d4b7902fed8f46a21a49246fd23874",
+            "S-b2:screened": "4c60ca7a1bdfabd309d2ad2ff6089fb957ba25e405f241d998a5cbc4469e54ca",
+            "S-ea:screened": "c3efd73dbf4b3799d7bd087f366f52e17e717b31110a9058ac46bfd2ec175162",
+            "S-direct:known1hop": "8b8d8e25840984b6f438cafe6bb5ffdbbe5fead5672a8636f9f8336b77400f92",
+            "S-direct:twohop": "9ef6b6ec95c10b75ae8053e2a59abb538dd05d7aca0fe131578783f5b561dfe0",
+            "S-direct:falseedge": "19879c180171289121dcb16aa37041da80a934487ab48a4ffcfb9209b194587a",
+            "S-direct:screened": "ae9987e0d89beade5f9066d1c1b1ab289061279dee12bbd6e83079a89d8130f4",
+            "S-anchor:known1hop": "ee50e59db032570f8512f8f3b1c4c3e0a94c9d411786a0d6a4a46b9405492659",
+            "S-anchor:twohop": "e55552c63233aeb901eafb1481b5d5fa22e0e9eeb7a7f8bc071528d3ce5800bd",
+            "S-anchor:falseedge": "c5ab1f05049ab21b96b1b39b44b6518cf5631b8cd4e6c898efb7ca4977399f5d",
+            "S-anchor:screened": "fc5d5230058e6f08349204cacbaf97140e2daa11c0c60c8a2f80196e377eb0ad",
+            "S-mlp:known1hop": "bb23acf4cd6d5973fa712f6a4554253ab1fba3d012534488b220111805cd3347",
+            "S-mlp:twohop": "1590e73449f0549d3f1cbf1f06b63da60fcf6febba64df4f332e8cf0557b5ed5",
+            "S-mlp:falseedge": "4a1c106efc9779521e788e92b5fdd664cba2b4576468d9f81105f4b89b60bd6b",
+            "S-mlp:screened": "2afffa9191d47ced59ca3df0f11ff3073e0cf3c430dd530f412025493b978af4",
+        }
+        folds = {
+            "known1hop": lgs.from_d066(syn.make_fold(5, "strong", n_train=40, n_test=12)),
+            "twohop": lgs.make_two_hop_fold(5, "strong", n_train=40, n_test=12),
+            "falseedge": lgs.make_false_edge_fold(5, "strong", n_train=40, n_test=12),
+            "screened": lgs.make_screened_fold(5, "strong", n_train=40, n_test=12),
+        }
+        cfg = syn.FitConfig(epochs=3)
+        actual_init: dict[str, str] = {}
+        actual_trained: dict[str, str] = {}
         non_network: list[str] = []
         for spec in lgm.REGISTRY:
             if not spec.has_network:
                 non_network.append(spec.name)
                 continue
-            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
-            h = hashlib.sha256()
-            for prefix, mod in (("model", model), ("head", head)):
-                for key, val in sorted(mod.state_dict().items()):
-                    h.update(f"{prefix}.{key}".encode())
-                    h.update(val.detach().cpu().numpy().tobytes())
-            actual[spec.name] = h.hexdigest()
-        self.assertEqual(len(actual) + len(non_network), 29)
+            for gen in spec.generators:
+                fold = folds[gen]
+                edges = lgs.edges_for(fold, spec.tiers)
+                ea = (
+                    lgm.build_edge_attr(edges.edge_q, edges.edge_sign)
+                    if int(dict(spec.options).get("edge_dim", 0)) > 0
+                    else None
+                )
+                model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+                hi = hashlib.sha256()
+                for prefix, mod in (("model", model), ("head", head)):
+                    for key, val in sorted(mod.state_dict().items()):
+                        hi.update(f"{prefix}.{key}".encode())
+                        hi.update(val.detach().cpu().numpy().tobytes())
+                pair_key = f"{spec.name}:{gen}"
+                actual_init[pair_key] = hi.hexdigest()
+
+                opt = lgm.make_cell_optimizer(spec, model, head, cfg)
+                ftr = torch.tensor(fold.f_train, dtype=torch.float32)
+                fte = torch.tensor(fold.f_test, dtype=torch.float32)
+                ytr = torch.tensor(fold.y_train, dtype=torch.float32)[:, None]
+
+                def _call(
+                    x: torch.Tensor,
+                    lin: torch.Tensor,
+                    m: STGNN = model,
+                    e: lgs.GraphEdges = edges,
+                    attr: torch.Tensor | None = ea,
+                ) -> torch.Tensor:
+                    if attr is not None and isinstance(m, (lgm.EdgeAttrSTGNN, lgm.A3STGNN)):
+                        return m(x, e.edge_index, e.edge_type, lin, edge_attr=attr).pred
+                    return m(x, e.edge_index, e.edge_type, lin).pred
+
+                losses = training.fit_fixed_epochs(
+                    [model, head],
+                    lambda x=fold.x_train, h=head, f=ftr, y=ytr, c=_call: torch.nn.functional.mse_loss(c(x, h(f)), y),
+                    opt,
+                    epochs=cfg.epochs,
+                )
+                model.eval()
+                head.eval()
+                with torch.no_grad():
+                    pred = _call(fold.x_test, head(fte))
+                ht = hashlib.sha256()
+                ht.update(json.dumps(losses).encode())
+                ht.update(pred.detach().cpu().numpy().tobytes())
+                actual_trained[pair_key] = ht.hexdigest()
+
         self.assertEqual(non_network, ["A0M", "A0R", "A1M", "R1"])
-        self.assertEqual(actual, expected)
+        self.assertEqual(len(actual_init), 71)
+        self.assertEqual(actual_init, expected_init)
+        self.assertEqual(actual_trained, expected_trained)
 
 
 class OptimizerGroupTests(unittest.TestCase):
@@ -1569,34 +1738,54 @@ class CollapseRulesAndIdentityAliasTests(unittest.TestCase):
             self._assert_bitwise_alias(base_tr, tr, f"I3 B=b2 SC={sc}")
 
     def test_identities_i4_i5_i6_edge_set_aliases(self) -> None:
-        empty_i = torch.empty((2, 0), dtype=torch.int64)
-        empty_t = torch.empty((0,), dtype=torch.int64)
+        v1 = dict(lgm.A3_V1_FACTORS)
+        spec_true = lgm.cell_spec_from_factors({**v1, "G": "true"})
+        spec_none = lgm.cell_spec_from_factors({**v1, "G": "none"})
+        spec_c = lgm.cell_spec_from_factors({**v1, "G": "c"})
 
-        # I4: G=true on noise -> G=none.
-        noise_fold = lgs.from_d066(syn.make_fold(5, "noise", n_train=24, n_test=12))
-        spec_true = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "true"})
-        spec_none = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "none"})
-        self._assert_bitwise_alias(
-            _train_and_predict_trace(spec_true, noise_fold, empty_i, empty_t),
-            _train_and_predict_trace(spec_none, noise_fold, empty_i, empty_t),
-            "I4 G=true noise vs G=none",
+        # I4: G=true on noise resolves independently through edges_for_a3 to empty edges -> G=none.
+        noise_folds = (
+            lgs.from_d066(syn.make_fold(5, "noise", n_train=24, n_test=12)),
+            lgs.make_two_hop_fold(5, "noise", n_train=24, n_test=12),
+            lgs.make_false_edge_fold(5, "noise", n_train=24, n_test=12),
+            lgs.make_screened_fold(5, "noise", n_train=24, n_test=12),
+            lgs.make_nonlin_fold(5, "noise", n_train=24, n_test=12),
         )
+        for nf in noise_folds:
+            e_true = lgs.edges_for_a3(nf, "true")
+            e_none = lgs.edges_for_a3(nf, "none")
+            self.assertEqual(int(e_true.edge_index.shape[1]), 0)
+            self._assert_bitwise_alias(
+                _train_and_predict_trace(spec_true, nf, e_true.edge_index, e_true.edge_type),
+                _train_and_predict_trace(spec_none, nf, e_none.edge_index, e_none.edge_type),
+                f"I4 {nf.generator} noise G=true vs G=none",
+            )
 
-        # I5: G=true on known1hop signal -> fold's edge.
+        # I5: G=true on known1hop signal resolves independently to fold's edge -> G=c.
         sig_fold = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
-        e_fold = lgs.edges_for(sig_fold, "core")
-        spec_c = lgm.cell_spec_from_factors({**lgm.A3_V1_FACTORS, "G": "c"})
+        e_sig_true = lgs.edges_for_a3(sig_fold, "true")
+        e_sig_c = lgs.edges_for_a3(sig_fold, "c")
         self._assert_bitwise_alias(
-            _train_and_predict_trace(spec_true, sig_fold, e_fold.edge_index, e_fold.edge_type),
-            _train_and_predict_trace(spec_c, sig_fold, e_fold.edge_index, e_fold.edge_type),
+            _train_and_predict_trace(spec_true, sig_fold, e_sig_true.edge_index, e_sig_true.edge_type),
+            _train_and_predict_trace(spec_c, sig_fold, e_sig_c.edge_index, e_sig_c.edge_type),
             "I5 G=true known1hop signal vs G=c",
         )
 
-        # I6: NC1 cut on known1hop (empty edges) -> G=none.
+        # I6: NC1 cut on known1hop resolves independently via cut={(1, 0)} -> G=none (incl. E=dir AB=a1).
+        e_nc1 = lgs.edges_for_a3(sig_fold, "c", cut=frozenset({(1, 0)}))
+        e_sig_none = lgs.edges_for_a3(sig_fold, "none")
+        self.assertEqual(int(e_nc1.edge_index.shape[1]), 0)
         self._assert_bitwise_alias(
-            _train_and_predict_trace(spec_c, sig_fold, empty_i, empty_t),
-            _train_and_predict_trace(spec_none, sig_fold, empty_i, empty_t),
+            _train_and_predict_trace(spec_c, sig_fold, e_nc1.edge_index, e_nc1.edge_type),
+            _train_and_predict_trace(spec_none, sig_fold, e_sig_none.edge_index, e_sig_none.edge_type),
             "I6 NC1 on known1hop vs G=none",
+        )
+        spec_dir_c_a1 = lgm.cell_spec_from_factors({**v1, "E": "dir", "G": "c", "AB": "a1"})
+        spec_dir_none = lgm.cell_spec_from_factors({**v1, "E": "dir", "G": "none"})
+        self._assert_bitwise_alias(
+            _train_and_predict_trace(spec_dir_c_a1, sig_fold, e_nc1.edge_index, e_nc1.edge_type),
+            _train_and_predict_trace(spec_dir_none, sig_fold, e_sig_none.edge_index, e_sig_none.edge_type),
+            "I6 E=dir AB=a1 NC1 on known1hop vs G=none",
         )
 
     def test_identity_i7_zero_graph_makes_graph_factors_inert(self) -> None:
@@ -1847,7 +2036,7 @@ class Section78IdentityTests(unittest.TestCase):
             assert last_layer.weight.grad is not None
             self.assertGreater(float(last_layer.weight.grad[:, :, half:].abs().sum()), 0.0)
 
-        # 8. I=i3: zeroing final maps equals I=z; non-zero I=i3 moves pred and gets grad.
+        # 8. I=i3: zeroing final maps equals I=z bitwise; non-zero I=i3 moves pred and gets grad.
         m_z, h_z, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "I": "z"}), fold, 5, cfg)
         m_i3, h_i3, _ = lgm.build_cell(lgm.cell_spec_from_factors({**v1, "I": "i3"}), fold, 5, cfg)
         assert isinstance(m_z, lgm.A3STGNN) and isinstance(m_i3, lgm.A3STGNN)
@@ -1857,29 +2046,105 @@ class Section78IdentityTests(unittest.TestCase):
         p_i3.sum().backward()
         assert m_i3.decoder.out.weight.grad is not None
         self.assertGreater(float(m_i3.decoder.out.weight.grad.abs().sum()), 0.0)
+        with torch.no_grad():
+            m_i3.decoder.out.weight.zero_()
+        self.assertTrue(torch.equal(_eval_with_probe(m_i3, h_i3, apply_probe=False), p_z))
 
-        # 9. Pair of non-base levels (EA=e1 + NE=n1 + TC=t1 + R=rml): each branch live together.
-        m_pair, h_pair, _ = lgm.build_cell(
+        # 9. Pairwise non-base combinations: perturb ONE branch at a time and assert both pred delta and nonzero grad.
+        def _assert_one_branch_live(
+            m: lgm.A3STGNN,
+            h: torch.nn.Module,
+            param: torch.nn.Parameter,
+            delta: float,
+            *,
+            attr: torch.Tensor | None = None,
+            weight: torch.Tensor | None = None,
+            apply_probe: bool = True,
+            label: str,
+        ) -> None:
+            saved = param.detach().clone()
+            p0 = _eval_with_probe(m, h, attr=attr, weight=weight, apply_probe=apply_probe)
+            with torch.no_grad():
+                param.add_(delta)
+            m.zero_grad(set_to_none=True)
+            p1 = _eval_with_probe(m, h, attr=attr, weight=weight, apply_probe=apply_probe)
+            self.assertFalse(torch.equal(p0, p1), f"{label}: forecast unchanged")
+            p1.sum().backward()
+            assert param.grad is not None, f"{label}: missing gradient"
+            self.assertGreater(float(param.grad.abs().sum()), 0.0, f"{label}: zero gradient")
+            with torch.no_grad():
+                param.copy_(saved)
+
+        # (a) EA=e1 + NE=n1 + TC=t1 + R=rml: test NE, EA, TC, and rml MLP output strictly one at a time.
+        m_combo, h_combo, _ = lgm.build_cell(
             lgm.cell_spec_from_factors({**v1, "G": "t", "N": "x", "EA": "e1", "NE": "n1", "TC": "t1", "R": "rml"}),
             fold, 5, cfg,
         )
-        assert isinstance(m_pair, lgm.A3STGNN) and m_pair.node_embedding is not None
-        assert isinstance(m_pair.rgat, lgm.CrossRelationStack) and m_pair.rgat.inter_hop_conv is not None
-        p_pair_base = _eval_with_probe(m_pair, h_pair, attr=ea)
-        with torch.no_grad():
-            m_pair.node_embedding.fill_(0.2)
-            pair_l0 = cast(lgm.CrossRelationAttention, m_pair.rgat.layers[0])
-            assert pair_l0.edge_proj is not None
-            pair_l0.edge_proj.weight.fill_(0.2)
-        m_pair.zero_grad(set_to_none=True)
-        p_pair_live = _eval_with_probe(m_pair, h_pair, attr=ea)
-        self.assertFalse(torch.equal(p_pair_base, p_pair_live))
-        p_pair_live.sum().backward()
-        assert m_pair.node_embedding.grad is not None and pair_l0.edge_proj.weight.grad is not None
-        assert m_pair.rgat.inter_hop_conv.conv.weight.grad is not None
-        self.assertGreater(float(m_pair.node_embedding.grad.abs().sum()), 0.0)
-        self.assertGreater(float(pair_l0.edge_proj.weight.grad.abs().sum()), 0.0)
-        self.assertGreater(float(m_pair.rgat.inter_hop_conv.conv.weight.grad.abs().sum()), 0.0)
+        assert isinstance(m_combo, lgm.A3STGNN) and m_combo.node_embedding is not None
+        assert isinstance(m_combo.rgat, lgm.CrossRelationStack) and m_combo.rgat.inter_hop_conv is not None
+        assert isinstance(m_combo.decoder, lgm.ResidualMLPReadout)
+        assert isinstance(m_combo.decoder.mlp, (MLPDecoder, lgm.FlexMLPDecoder))
+        combo_l0 = cast(lgm.CrossRelationAttention, m_combo.rgat.layers[0])
+        assert combo_l0.edge_proj is not None
+        _assert_one_branch_live(m_combo, h_combo, m_combo.node_embedding, 0.25, attr=ea, label="combo/NE")
+        _assert_one_branch_live(m_combo, h_combo, combo_l0.edge_proj.weight, 0.4, attr=ea, label="combo/EA")
+        _assert_one_branch_live(
+            m_combo, h_combo, m_combo.rgat.inter_hop_conv.conv.weight, 0.25, attr=ea, label="combo/TC"
+        )
+        _assert_one_branch_live(
+            m_combo, h_combo, m_combo.decoder.mlp.out.weight, 0.25, attr=ea, apply_probe=False, label="combo/rml_mlp"
+        )
+
+        # (b) EW x multi-head (4-D ew[None,:,None,None] path) and EA x h2a/h2g.
+        for h_tok in ("h2c", "h2a", "h2g"):
+            m_mh, h_mh, _ = lgm.build_cell(
+                lgm.cell_spec_from_factors({**v1, "G": "t", "N": "x", "H": h_tok, "EA": "e1", "EW": "u1"}),
+                fold, 5, cfg,
+            )
+            assert isinstance(m_mh, lgm.A3STGNN)
+            p_ones = _eval_with_probe(m_mh, h_mh, attr=ea, weight=ones_w)
+            p_ew = _eval_with_probe(m_mh, h_mh, attr=ea, weight=ew)
+            self.assertFalse(torch.equal(p_ones, p_ew), f"EW x {h_tok} inert")
+            mh_l0 = cast(lgm.CrossRelationAttention, m_mh.rgat.layers[0])
+            assert mh_l0.edge_proj is not None
+            _assert_one_branch_live(m_mh, h_mh, mh_l0.edge_proj.weight, 0.4, attr=ea, weight=ew, label=f"EA x {h_tok}")
+
+        # (c) EA x SC in {gv2, sig}.
+        for sc_tok in ("gv2", "sig"):
+            m_sc, h_sc, _ = lgm.build_cell(
+                lgm.cell_spec_from_factors({**v1, "G": "t", "SC": sc_tok, "EA": "e1"}), fold, 5, cfg
+            )
+            assert isinstance(m_sc, lgm.A3STGNN)
+            sc_l0 = cast(lgm.CrossRelationAttention, m_sc.rgat.layers[0])
+            assert sc_l0.edge_proj is not None
+            _assert_one_branch_live(m_sc, h_sc, sc_l0.edge_proj.weight, 0.4, attr=ea, label=f"EA x {sc_tok}")
+
+        # (d) NE x E=dir, R=gam x S=w10, I=i3 x R=rml, RN=r1 x E=har.
+        m_dn, h_dn, _ = lgm.build_cell(
+            lgm.cell_spec_from_factors({**v1, "E": "dir", "NE": "n1"}), fold, 5, cfg
+        )
+        assert isinstance(m_dn, lgm.A3STGNN) and m_dn.node_embedding is not None
+        _assert_one_branch_live(m_dn, h_dn, m_dn.node_embedding, 0.25, label="NE x E=dir")
+
+        m_gw, h_gw, _ = lgm.build_cell(
+            lgm.cell_spec_from_factors({**v1, "R": "gam", "S": "w10"}), fold, 5, cfg
+        )
+        assert isinstance(m_gw, lgm.A3STGNN) and isinstance(m_gw.decoder, lgm.GatedLinearReadout)
+        _assert_one_branch_live(m_gw, h_gw, m_gw.decoder.gamma, 0.5, apply_probe=False, label="R=gam x S=w10")
+
+        m_ir, h_ir, _ = lgm.build_cell(
+            lgm.cell_spec_from_factors({**v1, "R": "rml", "I": "i3"}), fold, 5, cfg
+        )
+        assert isinstance(m_ir, lgm.A3STGNN) and isinstance(m_ir.decoder, lgm.ResidualMLPReadout)
+        assert isinstance(m_ir.decoder.mlp, (MLPDecoder, lgm.FlexMLPDecoder))
+        _assert_one_branch_live(m_ir, h_ir, m_ir.decoder.linear.out.weight, 0.2, apply_probe=False, label="I=i3 x rml_lin")
+        _assert_one_branch_live(m_ir, h_ir, m_ir.decoder.mlp.out.weight, 0.2, apply_probe=False, label="I=i3 x rml_mlp")
+
+        m_rh, h_rh, _ = lgm.build_cell(
+            lgm.cell_spec_from_factors({**v1, "E": "har", "RN": "r1"}), fold, 5, cfg
+        )
+        assert isinstance(m_rh, lgm.A3STGNN) and isinstance(m_rh.encoder, lgm.HARLagEncoder)
+        _assert_one_branch_live(m_rh, h_rh, m_rh.encoder.proj.weight, 0.2, label="RN=r1 x E=har")
 
     def test_abstain_weight(self) -> None:
         torch.manual_seed(60)

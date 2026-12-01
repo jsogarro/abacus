@@ -1866,9 +1866,10 @@ def _pair_uncopied_roots(
         for raw_dst, raw_ref in zip(dst_layers, ref_layers, strict=True):
             dst_root = cast(nn.Linear, raw_dst.root)
             ref_root = cast(nn.Linear, raw_ref.root)
-            # Only replace roots that v1_rgat (hidden x hidden) could not copy.
+            # Only replace root tensors that v1_rgat (hidden x hidden) could not copy.
             if tuple(dst_root.weight.shape) != (cfg.hidden, cfg.hidden):
                 dst_root.weight.copy_(ref_root.weight)
+            if tuple(dst_root.bias.shape) != (cfg.hidden,):
                 dst_root.bias.copy_(ref_root.bias)
 
 
