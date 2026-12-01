@@ -28,6 +28,7 @@ from abacus_core.model.decoder import MLPDecoder  # noqa: E402
 import d066_synthetic as syn  # noqa: E402
 import lg_experiment as lge  # noqa: E402
 import lg_models as lgm  # noqa: E402
+import lg_registry as lgr  # noqa: E402
 import lg_synthetic as lgs  # noqa: E402
 
 _TINY_CFG = syn.FitConfig(epochs=2)
@@ -2973,6 +2974,126 @@ class PublishAndSummaryTests(unittest.TestCase):
             self.assertEqual(called["out"], out_dir)
             mc = called["kwargs"]["machine_class"]  # type: ignore[index]
             self.assertEqual(mc.thread_count, 1)
+
+
+class RegistryWiringWorkUnitTests(unittest.TestCase):
+    """Piece 1 (A4 4a): registry-driven work units, T1 byte-identity, A3 builder & readings hook."""
+
+    def test_t1_registry_work_units_are_byte_identical_to_t1_enumerator(self) -> None:
+        mc = lge.detect_machine_class(image_id=lge.PINNED_ARM64_IMAGE_ID)
+        mc_id = lge.machine_class_id(mc)
+        legacy_units = lge.enumerate_t1_work_units((5,))
+        reg_units = lge.enumerate_tier_work_units("T1", (5,))
+        self.assertEqual(len(reg_units), len(legacy_units))
+        for u_reg, u_leg in zip(reg_units, legacy_units, strict=True):
+            self.assertEqual(u_reg, u_leg)
+            self.assertEqual(lge.fit_key_digest(u_reg), lge.fit_key_digest(u_leg))
+            self.assertEqual(lge.execution_id_digest(u_reg), lge.execution_id_digest(u_leg))
+            self.assertEqual(lge.key_digest(u_reg, mc_id), lge.key_digest(u_leg, mc_id))
+        repeats = [u for u in reg_units if u.repeat == 1]
+        self.assertEqual(len(repeats), 3)
+        self.assertTrue(all(u.cell == "G20" and u.generator == "twohop" for u in repeats))
+
+    def test_registry_work_units_for_package_tiers_and_non_executable_refusal(self) -> None:
+        mc_id = lge.machine_class_id(lge.detect_machine_class(image_id=lge.PINNED_ARM64_IMAGE_ID))
+        for bad_tier in ("T2a", "T2b", "T3", "T4a", "T4b", "T4c", "T4d", "A4-Rep"):
+            with self.assertRaises(ValueError):
+                lge.enumerate_tier_work_units(bad_tier, (5,))
+
+        pkg_h = lge.enumerate_tier_work_units("PkgH", (5,))
+        pkg_hb = lge.enumerate_tier_work_units("PkgH-B", (5,))
+        pkg_j = lge.enumerate_tier_work_units("PkgJ", (5,))
+
+        self.assertTrue(any(u.kind == "head" and u.cell == "head_only_rjt" for u in pkg_h))
+        self.assertTrue(any(u.generator == "nonlin" and u.kind == "head" for u in pkg_h))
+        self.assertEqual({u.n_train for u in pkg_hb}, {218, 436})
+
+        rand_units = [
+            u
+            for u in pkg_j
+            if u.generator == "screened"
+            and u.regime == "strong"
+            and u.edge_token == "rand"
+            and u.registry_fit_key != ""
+        ]
+        by_cfg: dict[str, set[int]] = {}
+        digests_by_cfg: dict[str, set[str]] = {}
+        for u in rand_units:
+            by_cfg.setdefault(u.canonical_cell, set()).add(u.draw)
+            digests_by_cfg.setdefault(u.canonical_cell, set()).add(lge.key_digest(u, mc_id))
+        self.assertTrue(any(draws == {0, 1, 2} for draws in by_cfg.values()))
+        for cfg_key, draws in by_cfg.items():
+            self.assertEqual(len(digests_by_cfg[cfg_key]), len(draws))
+
+    def test_package_cell_fits_with_a3_builder_nonlin_rjt_head_and_readings_hook(self) -> None:
+        cfg = _TINY_CFG
+        mc = lge.detect_machine_class(image_id=lge.PINNED_ARM64_IMAGE_ID)
+        hstar_unit = lge.work_unit_for_fit_key(
+            lgr.FitKey(
+                24,
+                "nonlin",
+                "strong",
+                "full",
+                ".".join(lgr.canonicalize(lgr.HSTAR)[k] for k in lgr.FACTOR_ORDER if k != "G"),
+                "t",
+                0,
+                -1,
+                0,
+            ),
+            seed=5,
+            levels=lgr.HSTAR,
+        )
+        v1_unit = lge.work_unit_for_fit_key(
+            lgr.FitKey(
+                24,
+                "nonlin",
+                "strong",
+                "full",
+                ".".join(lgr.V1[k] for k in lgr.FACTOR_ORDER if k != "G"),
+                "c",
+                0,
+                -1,
+                0,
+            ),
+            seed=5,
+            levels=lgr.V1,
+        )
+        rjt_head = lge.work_unit_for_fit_key(
+            lgr.FitKey(24, "nonlin", "strong", "head", "rjt", "-", 0, -1, 0),
+            seed=5,
+        )
+
+        hook_calls: list[str] = []
+
+        def _fake_readings_hook(ctx: lge.ReadingHookContext) -> dict[str, object]:
+            hook_calls.append(ctx.spec.name)
+            return {"probe_dummy": float(ctx.result.mse_raw or 0.0)}
+
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "work"
+            summary = lge.run_work_units(
+                (hstar_unit, v1_unit, rjt_head),
+                work,
+                cfg=cfg,
+                n_test=16,
+                machine_class=mc,
+                readings_hook=_fake_readings_hook,
+            )
+            self.assertEqual(summary.executed, 3)
+            self.assertEqual(summary.corrupt, ())
+            self.assertEqual(len(hook_calls), 3)
+
+            mc_id = lge.machine_class_id(mc)
+            h_dir = lge.checkpoint_dir(work, lge.key_digest(hstar_unit, mc_id, cfg=cfg, n_test=16))
+            v_dir = lge.checkpoint_dir(work, lge.key_digest(v1_unit, mc_id, cfg=cfg, n_test=16))
+            h_res = lge.load_checkpoint_result(h_dir)
+            v_res = lge.load_checkpoint_result(v_dir)
+            self.assertEqual(h_res.status, "ok")
+            self.assertEqual(v_res.status, "ok")
+            np.testing.assert_array_equal(h_res.pred_ols_start, v_res.pred_ols_start)
+            self.assertTrue((h_dir / "readings.json").is_file())
+            saved_r = json.loads((h_dir / "readings.json").read_text(encoding="utf-8"))
+            self.assertIn("probe_dummy", saved_r)
 
 
 if __name__ == "__main__":

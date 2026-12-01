@@ -6,6 +6,7 @@ from collections.abc import Callable, Mapping, Sequence, Set as AbstractSet
 import csv
 from dataclasses import asdict, dataclass, replace
 import fcntl
+import functools
 import hashlib
 import inspect
 import io
@@ -47,6 +48,7 @@ import d066_leakdown as leak  # noqa: E402
 import d066_paired as paired  # noqa: E402
 import d066_synthetic as syn  # noqa: E402
 import lg_models as lgm  # noqa: E402
+import lg_registry as lgr  # noqa: E402
 import lg_synthetic as lgs  # noqa: E402
 
 __all__ = (
@@ -276,6 +278,23 @@ def _forward_model(
     *,
     decoder_zero: bool,
 ) -> ModelOutput:
+    if isinstance(model, lgm.A3STGNN):
+        rgat = model.rgat
+        edge_dim = int(getattr(rgat, "edge_dim", 0))
+        use_ew = bool(getattr(rgat, "use_edge_weights", False))
+        e_attr = _edge_attr_for(edges) if edge_dim > 0 else None
+        e_weight: Tensor | None = None
+        if use_ew and edges.edge_q is not None:
+            e_weight, _ = lgm.build_edge_weights(edges.edge_q, edges.edge_index, int(x.shape[2]))
+        return model(
+            x,
+            edges.edge_index,
+            edges.edge_type,
+            linear_terms,
+            decoder_zero=decoder_zero,
+            edge_attr=e_attr,
+            edge_weight=e_weight,
+        )
     if "edge_attr" in inspect.signature(model.forward).parameters:
         edge_attr = _edge_attr_for(edges)
         if edge_attr is not None:
@@ -560,15 +579,43 @@ def _check_finite_eval(
         raise FloatingPointError("non-finite evaluation output")
 
 
+@dataclass(frozen=True)
+class ReadingHookContext:
+    """Narrow context passed to an external readings callback while the model is still in memory."""
+
+    model: STGNN
+    head: ArHead
+    fold: lgs.GraphFold
+    edges: lgs.GraphEdges
+    spec: lgm.CellSpec
+    seed: int
+    result: CellResult
+
+
+ReadingsHook = Callable[[ReadingHookContext], Mapping[str, object]]
+
+
 class FitCellKwargs(TypedDict, total=False):
     decoder_zero: bool
     cut: AbstractSet[tuple[int, int]]
     rng: str
     cfg: syn.FitConfig
     cut_name: str
+    edges_override: lgs.GraphEdges | None
+    readings_hook: ReadingsHook | None
+    readings_out: dict[str, object] | None
 
 
-_FIT_CELL_KWARG_NAMES = frozenset({"decoder_zero", "cut", "rng", "cfg", "cut_name"})
+_FIT_CELL_KWARG_NAMES = frozenset({
+    "decoder_zero",
+    "cut",
+    "rng",
+    "cfg",
+    "cut_name",
+    "edges_override",
+    "readings_hook",
+    "readings_out",
+})
 
 
 @dataclass(frozen=True)
@@ -689,16 +736,21 @@ def fit_cell(
         raise ValueError(f"cell {spec.name!r} has no neural network to fit via fit_cell")
 
     t0 = time.monotonic()
-    edges = lgs.edges_for(fold, spec.tiers, cut=cut)
+    edges_override = kwargs.get("edges_override")
+    edges = lgs.edges_for(fold, spec.tiers, cut=cut) if edges_override is None else edges_override
     model, head, scale = lgm.build_cell(spec, fold, seed, cfg)
     init_sha = syn._state_sha256(model, head)
 
     fte = torch.tensor(fold.f_test, dtype=torch.float32)
     mean_f32 = np.float32(scale.mean[0].item())
     scale_f32 = np.float32(scale.scale[0].item())
+    opts_map = dict(spec.options)
+    ols_head = syn.build_head(cast(syn.Fold, fold)) if opts_map.get("anchor") in ("rfz", "rjt") else head
     with torch.no_grad():
-        pred_ols_start = (mean_f32 + head(fte).detach().cpu().numpy()).copy()
+        pred_ols_start = (mean_f32 + ols_head(fte).detach().cpu().numpy()).copy()
     pred_oracle = lgs.oracle_predict(fold)
+    readings_hook = kwargs.get("readings_hook")
+    readings_out = kwargs.get("readings_out")
 
     try:
         _train_model(
@@ -715,7 +767,7 @@ def fit_cell(
                 scale=scale,
             ),
         )
-        return _evaluate_trained_cell(
+        res = _evaluate_trained_cell(
             model,
             head,
             _EvalSpec(
@@ -755,6 +807,14 @@ def fit_cell(
                 seconds=time.monotonic() - t0,
             )
         )
+    else:
+        if readings_hook is not None and res.status == _STATUS_OK:
+            extra_readings = readings_hook(
+                ReadingHookContext(model, head, fold, edges, spec, seed, res)
+            )
+            if readings_out is not None:
+                readings_out.update(extra_readings)
+        return res
 
 
 def make_xfit_inner_fold(
@@ -2136,6 +2196,8 @@ def make_fold_for(
         return lgs.make_false_edge_fold(seed, regime, n_train=n_train, n_test=n_test)
     if generator == "screened":
         return lgs.make_screened_fold(seed, regime, n_train=n_train, n_test=n_test)
+    if generator == "nonlin":
+        return lgs.make_nonlin_fold(seed, regime, n_train=n_train, n_test=n_test)
     raise ValueError(f"unknown generator {generator!r}")
 
 
@@ -2144,7 +2206,7 @@ type FoldCacheKey = tuple[int, str, str, int, int]
 
 @dataclass(frozen=True)
 class WorkUnit:
-    """One T1 work unit ``(seed, fit key, repeat)`` under A3 7.2."""
+    """One work unit ``(seed, fit key, repeat)`` under A3 7.2."""
 
     tier: str
     seed: int
@@ -2159,6 +2221,10 @@ class WorkUnit:
     canonical_cell: str = ""
     n_test: int = syn.N_TEST
     fit_config: syn.FitConfig = syn.DEFAULT_FIT_CONFIG
+    draw: int = 0
+    edge_token: str = ""
+    registry_fit_key: str = ""
+    levels_json: str = ""
 
     @property
     def is_sgd_fit(self) -> bool:
@@ -2178,6 +2244,21 @@ def _bind_unit(
 
 
 def _fit_key_payload(unit: WorkUnit) -> dict[str, object]:
+    if unit.registry_fit_key:
+        # Tier-independent effective identity so shared keys resolve to one checkpoint across tiers.
+        return {
+            "registry_fit_key": unit.registry_fit_key,
+            "n_train": unit.n_train,
+            "n_test": unit.n_test,
+            "fit_config": asdict(unit.fit_config),
+            "seed": unit.seed,
+            "generator": unit.generator,
+            "regime": unit.regime,
+            "kind": unit.kind,
+            "draw": unit.draw,
+            "edge_token": unit.edge_token,
+            "inner_split": unit.inner_split,
+        }
     return {
         "tier": unit.tier,
         "n_train": unit.n_train,
@@ -2519,6 +2600,12 @@ def _read_and_check_dir(cdir: Path, expected: _ExpectedCheckpoint) -> tuple[str,
         integrity_err = _check_meta_integrity(meta, row, row_bytes, arr_bytes, expected)
         if integrity_err is not None:
             return "corrupt", integrity_err
+        if "readings_sha256" in meta:
+            r_path = cdir / "readings.json"
+            if not r_path.is_file():
+                return "corrupt", "missing readings.json"
+            if hashlib.sha256(r_path.read_bytes()).hexdigest() != meta["readings_sha256"]:
+                return "corrupt", "readings.json digest mismatch"
         with np.load(arr_path, allow_pickle=False) as npz:
             arr_names = set(npz.files)
             loaded = {k: npz[k] for k in arr_names}
@@ -2551,9 +2638,15 @@ def _stage_and_commit_checkpoint(
     unit: WorkUnit,
     result: CellResult,
     mc: MachineClass,
-    commit_ctx: tuple[str, str, Mapping[str, str], Callable[[Path], None] | None],
+    commit_ctx: tuple[object, ...],
 ) -> None:
-    reg_sha, app_sha, s_hashes, after_stage_hook = commit_ctx
+    reg_sha = cast(str, commit_ctx[0])
+    app_sha = cast(str, commit_ctx[1])
+    s_hashes = cast(Mapping[str, str], commit_ctx[2])
+    after_stage_hook = cast(Callable[[Path], None] | None, commit_ctx[3])
+    readings_payload = (
+        cast(Mapping[str, object] | None, commit_ctx[4]) if len(commit_ctx) > 4 else None
+    )
     mc_id = machine_class_id(mc)
     digest = key_digest(unit, mc_id)
     fit_cfg_dict = asdict(unit.fit_config)
@@ -2565,9 +2658,16 @@ def _stage_and_commit_checkpoint(
         arr_bytes = _arrays_to_npz_bytes(arrays)
         (stage_dir / "row.json").write_bytes(row_bytes)
         (stage_dir / "arrays.npz").write_bytes(arr_bytes)
+        readings_sha: str | None = None
+        if readings_payload is not None:
+            r_bytes = (
+                json.dumps(dict(readings_payload), sort_keys=True, indent=2) + "\n"
+            ).encode("utf-8")
+            (stage_dir / "readings.json").write_bytes(r_bytes)
+            readings_sha = hashlib.sha256(r_bytes).hexdigest()
         if after_stage_hook is not None:
             after_stage_hook(stage_dir)
-        meta = {
+        meta: dict[str, object] = {
             "schema_version": _CHECKPOINT_SCHEMA_VERSION,
             "key_digest": digest,
             "execution_id": _execution_id_payload(unit),
@@ -2584,6 +2684,8 @@ def _stage_and_commit_checkpoint(
             "arrays_sha256": hashlib.sha256(arr_bytes).hexdigest(),
             "status": result.status,
         }
+        if readings_sha is not None:
+            meta["readings_sha256"] = readings_sha
         (stage_dir / "meta.json").write_text(
             json.dumps(meta, sort_keys=True, indent=2) + "\n", encoding="utf-8"
         )
@@ -2746,6 +2848,8 @@ class _ExecEnv:
     fold_cache: dict[FoldCacheKey, lgs.GraphFold]
     inner_fold_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold]
     after_stage_hook: Callable[[Path], None] | None
+    a4_reg_sha: str = ""
+    readings_hook: ReadingsHook | None = None
 
 
 def _fold_cache_key(unit: WorkUnit, n_test: int) -> FoldCacheKey:
@@ -2805,10 +2909,11 @@ def _evict_fold(env: _ExecEnv, fk: FoldCacheKey) -> None:
 
 def _expected_for_unit(env: _ExecEnv, eff_unit: WorkUnit, fold_sha: str) -> _ExpectedCheckpoint:
     digest = key_digest(eff_unit, env.mc_id)
+    reg_sha = env.a4_reg_sha if (eff_unit.registry_fit_key and env.a4_reg_sha) else env.reg_sha
     return _ExpectedCheckpoint(
         digest=digest,
         mc_id=env.mc_id,
-        registry_sha=env.reg_sha,
+        registry_sha=reg_sha,
         script_hashes=env.script_hashes,
         fold_sha=fold_sha,
         fit_config=asdict(eff_unit.fit_config),
@@ -2965,17 +3070,46 @@ def _execute_derived_unit(env: _ExecEnv, unit: WorkUnit, fold: lgs.GraphFold) ->
     return _execute_gated_cut_unit(env, unit, fold, spec)
 
 
-def _compute_unit_result(env: _ExecEnv, unit: WorkUnit, fold: lgs.GraphFold) -> CellResult | None:
+def _compute_unit_result(
+    env: _ExecEnv,
+    unit: WorkUnit,
+    fold: lgs.GraphFold,
+    readings_out: dict[str, object] | None = None,
+) -> CellResult | None:
+    if unit.registry_fit_key:
+        return _compute_registry_unit_result(env, unit, fold, readings_out)
     if unit.kind == "head":
         head_spec = env.spec_by_name["A00"] if "A00" in env.spec_by_name else env.spec_by_name["G00"]
-        res = fit_cell(fold, unit.seed, head_spec, cfg=env.cfg, decoder_zero=True)
+        res = fit_cell(
+            fold,
+            unit.seed,
+            head_spec,
+            cfg=env.cfg,
+            decoder_zero=True,
+            readings_hook=env.readings_hook,
+            readings_out=readings_out,
+        )
         return replace(res, registry="control", cell="head_only")
     if unit.kind == "full":
-        return fit_cell(fold, unit.seed, env.spec_by_name[unit.cell], cfg=env.cfg)
+        return fit_cell(
+            fold,
+            unit.seed,
+            env.spec_by_name[unit.cell],
+            cfg=env.cfg,
+            readings_hook=env.readings_hook,
+            readings_out=readings_out,
+        )
     if unit.kind == "cut":
         edges_cut = cut_edges_for(unit.generator, unit.cut)
         return fit_cell(
-            fold, unit.seed, env.spec_by_name[unit.cell], cfg=env.cfg, cut=edges_cut, cut_name=unit.cut
+            fold,
+            unit.seed,
+            env.spec_by_name[unit.cell],
+            cfg=env.cfg,
+            cut=edges_cut,
+            cut_name=unit.cut,
+            readings_hook=env.readings_hook,
+            readings_out=readings_out,
         )
     if unit.kind == "inner":
         spec = env.spec_by_name[unit.cell]
@@ -3006,8 +3140,11 @@ def _run_one_unit(env: _ExecEnv, unit: WorkUnit) -> tuple[str, str | None]:
     eff_unit = _bind_unit(unit, env.cfg, env.n_test)
     fold = _get_fold(env, eff_unit)
     if eff_unit.kind == "inner":
-        spec = env.spec_by_name[eff_unit.cell]
-        n_folds = int(dict(spec.options).get("xfit_folds", XFIT_FOLDS))
+        n_folds = (
+            XFIT_FOLDS
+            if eff_unit.registry_fit_key
+            else int(dict(env.spec_by_name[eff_unit.cell].options).get("xfit_folds", XFIT_FOLDS))
+        )
         fold_sha = _get_inner_fold(env, eff_unit, fold, n_folds).fold_sha256
     else:
         fold_sha = fold.fold_sha256
@@ -3030,15 +3167,23 @@ def _run_one_unit(env: _ExecEnv, unit: WorkUnit) -> tuple[str, str | None]:
             recheck = _probe_existing_checkpoint(cdir, expected)
             if recheck is not None:
                 return recheck
-            result = _compute_unit_result(env, eff_unit, fold)
+            readings_out: dict[str, object] = {}
+            result = _compute_unit_result(env, eff_unit, fold, readings_out)
             if result is None:
                 return "deferred", None
+            commit_reg_sha = expected.registry_sha
             _stage_and_commit_checkpoint(
                 cdir,
                 eff_unit,
                 result,
                 env.mc,
-                (env.reg_sha, env.app_sha, env.script_hashes, env.after_stage_hook),
+                (
+                    commit_reg_sha,
+                    env.app_sha,
+                    env.script_hashes,
+                    env.after_stage_hook,
+                    readings_out if readings_out else None,
+                ),
             )
             return "executed", None
         finally:
@@ -3052,10 +3197,11 @@ class RunWorkUnitsKwargs(TypedDict, total=False):
     machine_class: MachineClass | None
     fold_cache: dict[FoldCacheKey, lgs.GraphFold] | None
     _after_stage_hook: Callable[[Path], None] | None
+    readings_hook: ReadingsHook | None
 
 
 _RUN_WORK_KWARGS = frozenset(
-    {"registry", "cfg", "n_test", "machine_class", "fold_cache", "_after_stage_hook"}
+    {"registry", "cfg", "n_test", "machine_class", "fold_cache", "_after_stage_hook", "readings_hook"}
 )
 
 
@@ -3106,22 +3252,28 @@ def run_work_units(
     mc = kwargs.get("machine_class") or detect_machine_class()
     fold_cache = kwargs.get("fold_cache")
     after_stage_hook = kwargs.get("_after_stage_hook")
+    readings_hook = kwargs.get("readings_hook")
 
     app = build_applicability(registry)
+    reg_sha = lgm.registry_sha256(registry)
+    app_sha = applicability_sha256(app)
+    a4_reg_sha = lgr.registry_sha256(t1_registry_sha=reg_sha, t1_applicability_sha=app_sha)
     env = _ExecEnv(
         work_root=Path(work_root),
         mc=mc,
         mc_id=machine_class_id(mc),
         registry=registry,
         spec_by_name={s.name: s for s in registry},
-        reg_sha=lgm.registry_sha256(registry),
-        app_sha=applicability_sha256(app),
+        reg_sha=reg_sha,
+        app_sha=app_sha,
         script_hashes=script_source_hashes(),
         cfg=cfg,
         n_test=n_test,
         fold_cache={} if fold_cache is None else fold_cache,
         inner_fold_cache={},
         after_stage_hook=after_stage_hook,
+        a4_reg_sha=a4_reg_sha,
+        readings_hook=readings_hook,
     )
 
     executed = skipped_committed = skipped_held = 0
@@ -3848,7 +4000,7 @@ def fold_metadata_row(fold: lgs.GraphFold, seed: int) -> dict[str, str]:
         core_source = "single"
     elif fold.generator == "twohop":
         core_source = "planted"
-    elif fold.generator == "screened":
+    elif fold.generator in {"screened", "nonlin"}:
         core_source = "fallback" if fb_count > 0 else "discovery"
     else:
         raise ValueError(f"unknown generator {fold.generator!r}")
@@ -4731,6 +4883,266 @@ def publish(
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
     return manifest
+
+
+# ---------------------------------------------------------------------------
+# A4 Wiring: Registry-driven work units, cross-tier key reuse, A3 cell execution
+# ---------------------------------------------------------------------------
+
+
+def _fit_key_canonical_str(fk: lgr.FitKey) -> str:
+    payload = [
+        fk.sample_size,
+        fk.generator,
+        fk.regime,
+        fk.kind,
+        fk.model_cfg,
+        fk.edge_token,
+        fk.draw,
+        fk.inner_split,
+    ]
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def _levels_from_fit_key(fk: lgr.FitKey, explicit: Mapping[str, str] | None = None) -> dict[str, str]:
+    if explicit is not None:
+        return lgr.canonicalize(explicit)
+    parts = fk.model_cfg.split(".")
+    non_g = [k for k in lgr.FACTOR_ORDER if k != "G"]
+    if len(parts) != len(non_g):
+        raise ValueError(f"cannot decode model_cfg {fk.model_cfg!r}")
+    lv = dict(zip(non_g, parts, strict=True))
+    tok_base = fk.edge_token.split("|", 1)[0]
+    g_map = {"fold": "m", "fold:2rel": "t", "nbr_only": "true"}
+    lv["G"] = g_map.get(tok_base, tok_base)
+    return lgr.canonicalize(lv)
+
+
+def _add_t1_entry_templates(entry: lgr.CellEntry, mapping: dict[lgr.FitKey, WorkUnit]) -> None:
+    spec = lgm.cell_spec(entry.name)
+    for gen in entry.generators:
+        exp = lgr.expand_cell_keys(entry, generators=(gen,), include_controls=False)
+        for fk in (*exp.own, *exp.required):
+            base_k = fk.base_key()
+            if fk.repeat != 0 or base_k in mapping:
+                continue
+            cut_name = fk.edge_token.split("|", 1)[1] if "|" in fk.edge_token else "full"
+            if gen == "known1hop" and fk.edge_token in {"none"} and "NC1" in entry.t1_cuts:
+                cut_name = "NC1"
+            kind = "cut" if cut_name != "full" else fk.kind
+            cell_name = spec.base_cell if (kind == "full" and spec.base_cell is not None) else spec.name
+            mapping[base_k] = WorkUnit(
+                tier="T1",
+                seed=0,
+                generator=gen,
+                regime=fk.regime,
+                cell=cell_name,
+                kind=kind,
+                cut=cut_name,
+                inner_split=fk.inner_split,
+                repeat=0,
+                n_train=fk.sample_size,
+                canonical_cell=cell_name,
+            )
+
+
+@functools.lru_cache(maxsize=1)
+def _t1_fit_key_to_unit_template() -> Mapping[lgr.FitKey, WorkUnit]:
+    """Map every T1 base FitKey (repeat=0) to its exact T1 WorkUnit template (seed=0)."""
+    mapping: dict[lgr.FitKey, WorkUnit] = {}
+    for _, entry in lgr.iter_tier("T1"):
+        if entry.kind != "reference_r1":
+            _add_t1_entry_templates(entry, mapping)
+    for gen in lgr.T1_GENERATORS:
+        for reg in lgr.REGIMES:
+            hk = lgr.FitKey(syn.B, gen, reg, "head", "jnt", "-", 0, -1, 0)
+            mapping[hk] = WorkUnit("T1", 0, gen, reg, "head_only", "head", n_train=syn.B)
+    return MappingProxyType(mapping)
+
+
+def work_unit_for_fit_key(
+    fit_key: lgr.FitKey,
+    seed: int,
+    *,
+    levels: Mapping[str, str] | None = None,
+) -> WorkUnit:
+    """Resolve a registry ``FitKey`` to its producing ``WorkUnit`` (T1 exact or tier-independent)."""
+    t1_map = _t1_fit_key_to_unit_template()
+    base_k = fit_key.base_key()
+    if fit_key.repeat == 0 and base_k in t1_map:
+        return replace(t1_map[base_k], seed=int(seed))
+
+    fk_str = _fit_key_canonical_str(base_k)
+    if fit_key.kind == "head":
+        cell_name = "head_only_rjt" if fit_key.model_cfg == "rjt" else "head_only"
+        return WorkUnit(
+            tier="registry",
+            seed=int(seed),
+            generator=fit_key.generator,
+            regime=fit_key.regime,
+            cell=cell_name,
+            kind="head",
+            cut="full",
+            inner_split=-1,
+            repeat=fit_key.repeat,
+            n_train=fit_key.sample_size,
+            canonical_cell=cell_name,
+            draw=fit_key.draw,
+            edge_token=fit_key.edge_token,
+            registry_fit_key=fk_str,
+        )
+
+    lv = _levels_from_fit_key(fit_key, levels)
+    base_cstr = lgr.canonical_string(lv, sample_size=syn.B)
+    cstr = base_cstr if fit_key.sample_size == syn.B else f"{base_cstr}@b{fit_key.sample_size}"
+    cut_name = fit_key.edge_token.split("|", 1)[1] if "|" in fit_key.edge_token else "full"
+    kind = "cut" if cut_name != "full" else fit_key.kind
+    return WorkUnit(
+        tier="registry",
+        seed=int(seed),
+        generator=fit_key.generator,
+        regime=fit_key.regime,
+        cell=cstr,
+        kind=kind,
+        cut=cut_name,
+        inner_split=fit_key.inner_split,
+        repeat=fit_key.repeat,
+        n_train=fit_key.sample_size,
+        canonical_cell=fit_key.model_cfg,
+        draw=fit_key.draw,
+        edge_token=fit_key.edge_token,
+        registry_fit_key=fk_str,
+        levels_json=json.dumps(lv, sort_keys=True, separators=(",", ":")),
+    )
+
+
+def _tier_comparator_fit_keys(tier: str) -> list[tuple[lgr.FitKey, Mapping[str, str] | None]]:
+    out: list[tuple[lgr.FitKey, Mapping[str, str] | None]] = []
+    if tier == "PkgH":
+        gens: tuple[str, ...] = ("nonlin",)
+        bsizes: tuple[int, ...] = (syn.B,)
+    elif tier == "PkgH-B":
+        gens = lgr.A3_GENERATORS
+        bsizes = (218, 436)
+    else:
+        return out
+
+    for bsize in bsizes:
+        for gen in gens:
+            prim = lgr.make_levels(G="m") if gen in ("known1hop", "falseedge") else lgr.make_levels(G="c")
+            for reg in lgr.REGIMES:
+                for lv in (prim, dict(lgr.P11)):
+                    pair = lgr.cell_fit_keys(lv, gen, reg, sample_size=bsize)
+                    if pair is not None:
+                        out.extend((fk, lv) for fk in (*pair[0], *pair[1]))
+                out.append((lgr.FitKey(bsize, gen, reg, "head", "jnt", "-", 0, -1, 0), None))
+    return out
+
+
+def _collect_tier_fit_keys(tier: str) -> list[tuple[lgr.FitKey, Mapping[str, str] | None]]:
+    ordered: dict[lgr.FitKey, Mapping[str, str] | None] = {}
+    for _, cell in lgr.iter_tier(tier):
+        exp = lgr.expand_cell_keys(cell, include_controls=True)
+        for fk in (*exp.own, *exp.required):
+            ordered.setdefault(fk.base_key(), cell.levels)
+        mv = lgr.matched_v1(cell.levels) if cell.levels else None
+        for fk in exp.controls:
+            ordered.setdefault(fk.base_key(), None if fk.kind == "head" else mv)
+    for fk, lv in _tier_comparator_fit_keys(tier):
+        ordered.setdefault(fk.base_key(), lv)
+    return list(ordered.items())
+
+
+def enumerate_tier_work_units(
+    tier: str,
+    seeds: Sequence[int],
+    *,
+    batch: str = "all",
+    n_train: int = syn.B,
+    incremental_only: bool = False,
+) -> tuple[WorkUnit, ...]:
+    """Enumerate work units for any executable tier from ``lg_registry``."""
+    if tier not in lgr.EXECUTABLE_TIERS:
+        raise ValueError(f"tier {tier!r} is not executable; allowed: {lgr.EXECUTABLE_TIERS}")
+    if tier == "T1":
+        t1_specs = tuple(lgm.cell_spec(cell.name) for _, cell in lgr.iter_tier("T1"))
+        return enumerate_t1_work_units(seeds, registry=t1_specs, batch=batch, n_train=n_train)
+
+    prior_keys: set[lgr.FitKey] = set()
+    if incremental_only:
+        prior_keys = _owned_fit_keys_before(tier)
+
+    key_items = _collect_tier_fit_keys(tier)
+    if incremental_only:
+        key_items = [(fk, lv) for fk, lv in key_items if fk not in prior_keys]
+
+    units: list[WorkUnit] = []
+    for seed in seeds:
+        for gen in lgr.A3_GENERATORS:
+            for reg in lgr.REGIMES:
+                for fk, lv in key_items:
+                    if fk.generator == gen and fk.regime == reg:
+                        units.append(work_unit_for_fit_key(fk, int(seed), levels=lv))
+    return tuple(units)
+
+
+def _owned_fit_keys_before(tier: str) -> set[lgr.FitKey]:
+    owned: set[lgr.FitKey] = set(_t1_fit_key_to_unit_template())
+    for prev in lgr.EXECUTABLE_TIERS:
+        if prev == tier:
+            break
+        if prev == "T1":
+            continue
+        owned.update(fk for fk, _ in _collect_tier_fit_keys(prev))
+    return owned
+
+
+def _compute_registry_unit_result(
+    env: _ExecEnv,
+    unit: WorkUnit,
+    fold: lgs.GraphFold,
+    readings_out: dict[str, object] | None,
+) -> CellResult:
+    if unit.kind == "head":
+        anchor = "rjt" if unit.cell == "head_only_rjt" else "jnt"
+        head_spec = lgm.cell_spec_from_factors(
+            lgr.make_levels(AN=anchor), name=unit.cell, status="exploratory"
+        )
+        res = fit_cell(
+            fold,
+            unit.seed,
+            head_spec,
+            cfg=env.cfg,
+            decoder_zero=True,
+            readings_hook=env.readings_hook,
+            readings_out=readings_out,
+        )
+        return replace(res, registry="control", cell=unit.cell)
+
+    levels = cast(dict[str, str], json.loads(unit.levels_json))
+    spec = lgm.cell_spec_from_factors(levels, name=unit.cell, status="exploratory")
+    target_fold = fold
+    if unit.kind == "inner":
+        target_fold = _get_inner_fold(env, unit, fold, XFIT_FOLDS)
+    cut_edges = cut_edges_for(unit.generator, unit.cut) if unit.cut != "full" else frozenset()
+    edges = lgs.edges_for_a3(
+        target_fold,
+        levels["G"],
+        seed=unit.seed,
+        draw=unit.draw,
+        cut=cut_edges,
+    )
+    return fit_cell(
+        target_fold,
+        unit.seed,
+        spec,
+        cfg=env.cfg,
+        cut=cut_edges,
+        cut_name=unit.cut,
+        edges_override=edges,
+        readings_hook=env.readings_hook,
+        readings_out=readings_out,
+    )
 
 
 if __name__ == "__main__":
