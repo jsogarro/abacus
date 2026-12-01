@@ -830,6 +830,54 @@ class RegistryAndBuildCellTests(unittest.TestCase):
         self.assertTrue(torch.isfinite(out_const).all())
         self.assertTrue(torch.equal(out_const[:, :, 0, :], torch.zeros_like(out_const[:, :, 0, :])))
 
+    def test_t1_init_digests_stable(self) -> None:
+        # Pinned SHA-256 init-state digests of all 25 T1 network cells from pre-A3 commit 192b9ab8 (seed 5, twohop strong).
+        expected: dict[str, str] = {
+            "A00": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "A0W": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "A0S": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "A0H": "ccc45647d4368aa999e523296f4bc197b42b36f5a7f2ed9f93e71452f90795d0",
+            "A10": "52219663edf318a177ac483c4d1889b75bee849c234b76a0b74ce69a6d86e43a",
+            "A01": "95ca2689d153749a16b6d9b6cb6a3453f1c05e10ac56fc5d1c3b7905ffb66cfe",
+            "A11": "cbad76dbad31e489c7081733226625e12482d7e17f47d3b29bdb088151552f69",
+            "A11v": "f4650990b83861dbb0091a723076add18423488839b29f0163971b4819eb7773",
+            "A11g": "fdce2b6af1b681c040df375f68379408bee1695afbe9e494ff067e277096d3da",
+            "G00": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "Gq10": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "G20": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "G10": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "G1X": "4209415388ab6fb4a36c32101a840fb1e88c0f8d9f3da6e85e7b840fd1ce5c2a",
+            "G01": "12161590a2448e4ad3497335ca5717e7078acfb68cca9bba10077b4729c8a2d2",
+            "G11": "12161590a2448e4ad3497335ca5717e7078acfb68cca9bba10077b4729c8a2d2",
+            "P11": "ff666db41feca9b827d52a47f9cda6f6368fa7aba0fb54662ce0327725cabaa2",
+            "PL0": "cbad76dbad31e489c7081733226625e12482d7e17f47d3b29bdb088151552f69",
+            "S-d32": "537c3a1245edc70e6368fd704a5c8c9dc5e010b51d9b8847db5d1bb22e5d7be9",
+            "S-h2": "ff666db41feca9b827d52a47f9cda6f6368fa7aba0fb54662ce0327725cabaa2",
+            "S-b2": "a3e2700f5eb0326c369716f4cd95c7979c528a04bc0333aa9deb7ada3e5e0e42",
+            "S-ea": "476249224834586d3fd59662c69eeac43dc5578912d52adee2a44728f452e0ca",
+            "S-direct": "9450fcb9957a297ecd929325f6e11bc1c0871bc100645b6286cb5217946680c9",
+            "S-anchor": "ff666db41feca9b827d52a47f9cda6f6368fa7aba0fb54662ce0327725cabaa2",
+            "S-mlp": "dde2df1c9e254f48e7312c0bd6d30533d47b216f062eeaeb4eabda61200cbde4",
+        }
+        fold = lgs.make_two_hop_fold(5, "strong", n_train=24, n_test=12)
+        cfg = syn.FitConfig(epochs=2)
+        actual: dict[str, str] = {}
+        non_network: list[str] = []
+        for spec in lgm.REGISTRY:
+            if not spec.has_network:
+                non_network.append(spec.name)
+                continue
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            h = hashlib.sha256()
+            for prefix, mod in (("model", model), ("head", head)):
+                for key, val in sorted(mod.state_dict().items()):
+                    h.update(f"{prefix}.{key}".encode())
+                    h.update(val.detach().cpu().numpy().tobytes())
+            actual[spec.name] = h.hexdigest()
+        self.assertEqual(len(actual) + len(non_network), 29)
+        self.assertEqual(non_network, ["A0M", "A0R", "A1M", "R1"])
+        self.assertEqual(actual, expected)
+
 
 class OptimizerGroupTests(unittest.TestCase):
     def setUp(self) -> None:
