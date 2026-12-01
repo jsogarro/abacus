@@ -708,3 +708,206 @@ def resolve_cross_box_read(
             raise FleetError(f"missing verified checkpoint {digest} in {root}")
         paths[digest] = cdir
     return CrossBoxReadStatus("ready", (), paths)
+
+
+# ---- Piece 3: Per-box schedule pricing and stop conditions ----
+
+S_FIT = 11.0
+W_BOX = 192
+ETA = 0.9
+FITS_PER_BOX_H = W_BOX * ETA / S_FIT * 3600.0
+T_PULL = 0.15
+T_PARITY = 60.0 * S_FIT / 3600.0
+T_BENCH = 240.0 * S_FIT / 3600.0 + 3.0 * S_FIT / 3600.0
+T_SEAL = 0.05
+T1_EXEC = 3400
+T1_MAX_SHARD = 50
+BUDGET_LIMIT_USD = 500.0
+WALL_MULTIPLIER_LIMIT = 2.0
+
+DEFAULT_PANEL_COUNTS: Mapping[str, Mapping[str, int]] = {
+    "known1hop": {"T1": 900, "total": 360600, "t1_keys_read_by_later_tiers": 780},
+    "twohop": {"T1": 1150, "total": 442500, "t1_keys_read_by_later_tiers": 1030},
+    "falseedge": {"T1": 810, "total": 372000, "t1_keys_read_by_later_tiers": 690},
+    "screened": {"T1": 510, "total": 593160, "t1_keys_read_by_later_tiers": 360},
+    "nonlin": {"T1": 0, "total": 593010, "t1_keys_read_by_later_tiers": 0},
+}
+
+
+class StopConditionError(FleetError):
+    """Raised when a projected schedule breaches the budget or wall-time stop rule."""
+
+
+@dataclass(frozen=True)
+class ScheduleTiming:
+    """Timing and throughput parameters for per-box schedule pricing."""
+
+    s_fit: float = S_FIT
+    fits_per_box_h: float = FITS_PER_BOX_H
+    t_pull: float = T_PULL
+    t_parity: float = T_PARITY
+    t_bench: float = T_BENCH
+    t_seal: float = T_SEAL
+    t1_exec: int = T1_EXEC
+    t1_max_shard: int = T1_MAX_SHARD
+
+
+@dataclass(frozen=True)
+class BoxSchedule:
+    """Billed schedule for one box."""
+
+    box_id: str
+    generator: str
+    machine_class: str
+    box_index: int
+    fits: float
+    runs_t1_whole: bool
+    includes_t1_copies: bool
+    fit_start_h: float
+    stop_h: float
+    rate_per_h: float
+    billed_cost: float
+
+
+@dataclass(frozen=True)
+class ScheduleQuote:
+    """Complete per-box cost and wall-time projection for a placement."""
+
+    wall_h: float
+    cost: int
+    cost_exact: float
+    boxes: int
+    per_box: tuple[BoxSchedule, ...]
+    panel_walls_h: Mapping[str, float]
+    cost_by_class: Mapping[str, float]
+
+
+def _validate_rates(placement: FleetPlacement, rates: object) -> dict[str, float]:
+    if not isinstance(rates, Mapping):
+        raise FleetError("rates must be a per-class mapping {machine_class: usd_per_hour}")
+    classes = {placement.panels[g].machine_class for g in lgr.A3_GENERATORS}
+    missing = sorted(cls for cls in classes if cls not in rates)
+    if missing:
+        raise FleetError(f"missing hourly rate(s) for machine class(es): {missing}")
+    validated: dict[str, float] = {}
+    for cls in classes:
+        val = float(rates[cls])
+        if val <= 0.0:
+            raise FleetError(f"hourly rate for class {cls!r} must be positive, got {val}")
+        validated[cls] = val
+    return validated
+
+
+def price_schedule(
+    placement: FleetPlacement,
+    rates: Mapping[str, float],
+    *,
+    panel_counts: Mapping[str, Mapping[str, int]] | None = None,
+    timing: ScheduleTiming | None = None,
+) -> ScheduleQuote:
+    """Price the executable queue box by box at per-class hourly rates."""
+    rate_map = _validate_rates(placement, rates)
+    counts = DEFAULT_PANEL_COUNTS if panel_counts is None else panel_counts
+    tm = ScheduleTiming() if timing is None else timing
+
+    t1_box = placement.t1_box_id()
+    fit_start = tm.t_pull + tm.t_parity + tm.t_bench
+    per_box: list[BoxSchedule] = []
+    panel_walls: dict[str, float] = {}
+    cost_by_class: dict[str, float] = {}
+
+    for gen in lgr.A3_GENERATORS:
+        panel = placement.panels[gen]
+        p_info = counts[gen]
+        cls = panel.machine_class
+        off_class = cls != placement.t1_class
+        panel_fits = p_info["total"] - p_info["T1"]
+        if off_class:
+            panel_fits += p_info["t1_keys_read_by_later_tiers"]
+
+        p_max_stop = 0.0
+        for b_idx in range(panel.box_count):
+            box_id = f"{gen}:{b_idx}"
+            runs_t1 = box_id == t1_box
+            share = panel_fits / panel.box_count
+            fit_h = share / tm.fits_per_box_h
+            if runs_t1:
+                fit_h = max(
+                    fit_h + tm.t1_exec / tm.fits_per_box_h,
+                    tm.t1_max_shard * tm.s_fit / 3600.0,
+                )
+            stop_h = round(fit_start + fit_h + tm.t_seal, 3)
+            billed = rate_map[cls] * stop_h
+            p_max_stop = max(p_max_stop, stop_h)
+            cost_by_class[cls] = cost_by_class.get(cls, 0.0) + billed
+            per_box.append(
+                BoxSchedule(
+                    box_id=box_id,
+                    generator=gen,
+                    machine_class=cls,
+                    box_index=b_idx,
+                    fits=share + (tm.t1_exec if runs_t1 else 0),
+                    runs_t1_whole=runs_t1,
+                    includes_t1_copies=off_class and p_info["t1_keys_read_by_later_tiers"] > 0,
+                    fit_start_h=round(fit_start, 3),
+                    stop_h=stop_h,
+                    rate_per_h=rate_map[cls],
+                    billed_cost=billed,
+                )
+            )
+        panel_walls[gen] = p_max_stop
+
+    cost_exact = sum(b.billed_cost for b in per_box)
+    wall_h = round(max(b.stop_h for b in per_box), 2)
+    return ScheduleQuote(
+        wall_h=wall_h,
+        cost=round(cost_exact),
+        cost_exact=cost_exact,
+        boxes=len(per_box),
+        per_box=tuple(per_box),
+        panel_walls_h=panel_walls,
+        cost_by_class=cost_by_class,
+    )
+
+
+class _StopOpts(TypedDict, total=False):
+    planned_panel_walls: Mapping[str, float] | None
+    budget_limit: float
+    wall_multiplier: float
+    log_path: Path | None
+
+
+def check_stop_conditions(
+    quote: ScheduleQuote, **kwargs: Unpack[_StopOpts]
+) -> None:
+    """Halt and optionally log if projected cost > $500 or any panel wall > 2x planned."""
+    budget_limit = float(kwargs.get("budget_limit", BUDGET_LIMIT_USD))
+    wall_mult = float(kwargs.get("wall_multiplier", WALL_MULTIPLIER_LIMIT))
+    planned = kwargs.get("planned_panel_walls")
+    log_path = kwargs.get("log_path")
+
+    reasons: list[str] = []
+    if quote.cost_exact > budget_limit or quote.cost > budget_limit:
+        reasons.append(
+            f"projected total cost ${quote.cost_exact:.2f} (rounded ${quote.cost}) "
+            f"exceeds budget limit ${budget_limit:.2f}"
+        )
+    if planned is not None:
+        for gen, actual_wall in sorted(quote.panel_walls_h.items()):
+            if gen not in planned:
+                continue
+            limit_h = wall_mult * float(planned[gen])
+            if actual_wall > limit_h:
+                reasons.append(
+                    f"panel {gen!r} projected wall {actual_wall:.4f}h exceeds "
+                    f"{wall_mult}x planned wall ({limit_h:.4f}h)"
+                )
+    if not reasons:
+        return
+    msg = "; ".join(reasons)
+    if log_path is not None:
+        lpath = Path(log_path)
+        lpath.parent.mkdir(parents=True, exist_ok=True)
+        with lpath.open("a", encoding="utf-8") as fh:
+            fh.write(f"STOP_CONDITION: {msg}\n")
+    raise StopConditionError(msg)

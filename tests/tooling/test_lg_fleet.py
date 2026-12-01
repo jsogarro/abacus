@@ -421,5 +421,119 @@ class SealedArchiveAndDeadBoxTests(unittest.TestCase):
                 )
 
 
+class PricingAndStopConditionTests(unittest.TestCase):
+    """Piece 3: per-box schedule pricing, section 9 worked numbers, and stop conditions."""
+
+    def _one_class_placement(self, counts: tuple[int, int, int, int, int]) -> lgf.FleetPlacement:
+        return lgf.FleetPlacement(
+            panels={
+                gen: lgf.PanelPlacement(gen, "A", n)
+                for gen, n in zip(lgr.A3_GENERATORS, counts, strict=True)
+            },
+            t1_class="A",
+        )
+
+    def test_schedule_pricing(self) -> None:
+        # Section 9 one-class worked numbers.
+        q17 = lgf.price_schedule(self._one_class_placement((3, 3, 3, 4, 4)), {"A": 8.0})
+        self.assertEqual(q17.cost, 487)
+        self.assertEqual(q17.wall_h, 3.75)
+        self.assertEqual(q17.boxes, 17)
+        lgf.check_stop_conditions(q17)
+
+        q20 = lgf.price_schedule(self._one_class_placement((3, 4, 3, 5, 5)), {"A": 8.0})
+        self.assertEqual(q20.cost, 514)
+        self.assertEqual(q20.wall_h, 3.31)
+        with self.assertRaises(lgf.StopConditionError):
+            lgf.check_stop_conditions(q20)
+
+        q25 = lgf.price_schedule(self._one_class_placement((4, 5, 4, 6, 6)), {"A": 3.0})
+        self.assertEqual(q25.cost, 210)
+        self.assertEqual(q25.wall_h, 2.87)
+        self.assertEqual(round(q25.wall_h, 1), 2.9)
+        lgf.check_stop_conditions(q25)
+
+        # Section 9 five-class mixed-rate worked numbers (T1 on twohop's class).
+        mixed_rates = {"c_k1h": 3.0, "c_two": 5.0, "c_false": 3.0, "c_scr": 8.0, "c_nl": 6.0}
+        cls_map = dict(zip(lgr.A3_GENERATORS, mixed_rates, strict=True))
+        p12 = lgf.FleetPlacement(
+            panels={
+                g: lgf.PanelPlacement(g, cls_map[g], n)
+                for g, n in zip(lgr.A3_GENERATORS, (2, 2, 2, 3, 3), strict=True)
+            },
+            t1_class="c_two",
+        )
+        q12_mix = lgf.price_schedule(p12, mixed_rates)
+        self.assertEqual(q12_mix.cost, 297)
+        self.assertEqual(q12_mix.wall_h, 5.09)
+        self.assertEqual(round(q12_mix.wall_h, 1), 5.1)
+
+        p17_mix = lgf.FleetPlacement(
+            panels={
+                g: lgf.PanelPlacement(g, cls_map[g], n)
+                for g, n in zip(lgr.A3_GENERATORS, (3, 3, 3, 4, 4), strict=True)
+            },
+            t1_class="c_two",
+        )
+        q17_mix = lgf.price_schedule(p17_mix, mixed_rates)
+        self.assertEqual(q17_mix.cost, 325)
+        self.assertEqual(round(q17_mix.wall_h, 1), 3.8)
+
+        # Near-$500 mixed-rate fixture (~$495): omitting off-class T1 copies, T1 3,400 execs,
+        # or billed benchmark wait each understates the true schedule cost.
+        near_rates = {k: v * (495.0 / 325.0) for k, v in mixed_rates.items()}
+        q_true = lgf.price_schedule(p17_mix, near_rates)
+        self.assertEqual(q_true.cost, 495)
+        lgf.check_stop_conditions(q_true)
+
+        no_copies_panels = {
+            g: {**vals, "t1_keys_read_by_later_tiers": 0}
+            for g, vals in lgf.DEFAULT_PANEL_COUNTS.items()
+        }
+        q_no_copies = lgf.price_schedule(p17_mix, near_rates, panel_counts=no_copies_panels)
+        self.assertLess(q_no_copies.cost_exact, q_true.cost_exact)
+
+        q_no_t1 = lgf.price_schedule(
+            p17_mix, near_rates, timing=lgf.ScheduleTiming(t1_exec=0, t1_max_shard=0)
+        )
+        self.assertLess(q_no_t1.cost_exact, q_true.cost_exact)
+
+        q_no_bench = lgf.price_schedule(
+            p17_mix, near_rates, timing=lgf.ScheduleTiming(t_bench=0.0)
+        )
+        self.assertLess(q_no_bench.cost_exact, q_true.cost_exact)
+
+        # Pricing a mixed-class placement with a single rate or missing class rate is refused.
+        with self.assertRaises(lgf.FleetError):
+            lgf.price_schedule(p17_mix, 3.0)  # type: ignore[arg-type]
+        with self.assertRaises(lgf.FleetError):
+            lgf.price_schedule(p17_mix, {"c_k1h": 3.0})
+
+    def test_stop_conditions(self) -> None:
+        p17 = self._one_class_placement((3, 3, 3, 4, 4))
+        with tempfile.TemporaryDirectory() as td:
+            log_path = Path(td) / "run.log"
+
+            # $501 projected cost halts and logs reason.
+            q_over = lgf.price_schedule(p17, {"A": 8.0 * (501.0 / 487.0)})
+            self.assertEqual(q_over.cost, 501)
+            with self.assertRaises(lgf.StopConditionError):
+                lgf.check_stop_conditions(q_over, log_path=log_path)
+            log_text = log_path.read_text(encoding="utf-8")
+            self.assertIn("budget", log_text.lower())
+
+            # Panel wall at 2x planned + 1 second halts and logs reason.
+            log_wall = Path(td) / "wall.log"
+            q_ok = lgf.price_schedule(p17, {"A": 8.0})
+            scr_wall = q_ok.panel_walls_h["screened"]
+            planned = {g: q_ok.panel_walls_h[g] for g in lgr.A3_GENERATORS}
+            planned["screened"] = (scr_wall - (1.0 / 3600.0)) / 2.0
+            with self.assertRaises(lgf.StopConditionError):
+                lgf.check_stop_conditions(q_ok, planned_panel_walls=planned, log_path=log_wall)
+            wall_text = log_wall.read_text(encoding="utf-8")
+            self.assertIn("screened", wall_text)
+            self.assertIn("wall", wall_text.lower())
+
+
 if __name__ == "__main__":
     unittest.main()
