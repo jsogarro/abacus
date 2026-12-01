@@ -2197,6 +2197,7 @@ class ParityTests(unittest.TestCase):
                 "atol": lge.PARITY_ATOL,
                 "base_commit": "d981c410",
                 "image_id": pinned_mc.image_id,
+                "box_id": lge.detect_box_id(),
                 "machine_class": asdict(pinned_mc),
                 "machine_class_id": lge.machine_class_id(pinned_mc),
                 "script_hashes": lge.script_source_hashes(),
@@ -2223,6 +2224,7 @@ class ParityTests(unittest.TestCase):
             prod_path.write_text(json.dumps(prod_payload), encoding="utf-8")
             verified = lge.verify_parity_receipt(prod_path, machine_class=pinned_mc)
             self.assertEqual(len(verified.keys), 15)
+            self.assertEqual(verified.box_id, lge.detect_box_id())
 
             mutations: list[tuple[str, dict[str, object]]] = [
                 ("reordered_keys", {**prod_payload, "keys": list(reversed(prod_payload["keys"]))}),
@@ -2234,6 +2236,8 @@ class ParityTests(unittest.TestCase):
                     },
                 ),
                 ("missing_same_box_repeat", {**prod_payload, "same_box_repeat_bit_exact": False}),
+                ("different_box_same_class", {**prod_payload, "box_id": "1" * 64}),
+                ("missing_box_id", {k: v for k, v in prod_payload.items() if k != "box_id"}),
                 ("wrong_csv_sha", {**prod_payload, "paired_csv_sha256": "0" * 64}),
                 ("wrong_npz_sha", {**prod_payload, "paired_npz_sha256": "0" * 64}),
                 ("wrong_fit_cfg", {**prod_payload, "fit_config": asdict(_TINY_CFG)}),
@@ -2324,13 +2328,15 @@ class ParityTests(unittest.TestCase):
                     machine_class=wrong_arch_mc,
                 )
 
-            # Confirm and parity CLI refuse absent ABACUS_IMAGE_ID / --image-id.
+            # Confirm and parity CLI refuse absent ABACUS_IMAGE_ID / --image-id (with existing receipt file).
+            existing_receipt = root / "existing_receipt.json"
+            existing_receipt.write_text("{}", encoding="utf-8")
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("ABACUS_IMAGE_ID", None)
                 self.assertEqual(lge.detect_machine_class().image_id, "")
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "image_id"):
                     lge.main(["--experiment", "parity", "--out", str(root / "cli_p")])
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "image_id"):
                     lge.main([
                         "--experiment",
                         "matrix",
@@ -2339,7 +2345,7 @@ class ParityTests(unittest.TestCase):
                         "--out",
                         str(root / "cli_c"),
                         "--parity-receipt",
-                        str(root / "missing.json"),
+                        str(existing_receipt),
                     ])
 
     def test_parity_signed_zero_passes_tolerance_with_bit_exact_false(self) -> None:

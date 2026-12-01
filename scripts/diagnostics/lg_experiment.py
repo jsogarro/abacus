@@ -18,6 +18,7 @@ import platform
 import re
 import resource
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -93,6 +94,7 @@ __all__ = (
     "build_applicability",
     "checkpoint_dir",
     "cut_edges_for",
+    "detect_box_id",
     "detect_machine_class",
     "enumerate_t1_work_units",
     "evaluate_gates",
@@ -2075,6 +2077,22 @@ def validate_approved_image(mc: MachineClass) -> None:
         )
 
 
+def detect_box_id() -> str:
+    """Per-box SHA-256 fingerprint from Linux boot/machine IDs, stable across container runs on one box."""
+    parts: list[str] = []
+    for label, path in (
+        ("boot_id", Path("/proc/sys/kernel/random/boot_id")),
+        ("machine_id", Path("/etc/machine-id")),
+    ):
+        if path.is_file():
+            val = path.read_text(encoding="utf-8", errors="replace").strip()
+            if val:
+                parts.append(f"{label}={val}")
+    if not parts:
+        parts.append(f"hostname={socket.gethostname()}")
+    return hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
 def detect_machine_class(*, image_id: str | None = None) -> MachineClass:
     """Detect the current machine class for checkpoint isolation and receipts."""
     model, flags = _read_linux_cpuinfo()
@@ -3413,6 +3431,7 @@ class ParityReceipt:
     atol: float
     base_commit: str
     image_id: str
+    box_id: str
     machine_class: MachineClass
     machine_class_id: str
     script_hashes: Mapping[str, str]
@@ -3558,6 +3577,7 @@ class RunParityKwargs(TypedDict, total=False):
     n_test: int
     machine_class: MachineClass | None
     base_commit: str | None
+    box_id: str | None
 
 
 _RUN_PARITY_KWARGS = frozenset({
@@ -3569,6 +3589,7 @@ _RUN_PARITY_KWARGS = frozenset({
     "n_test",
     "machine_class",
     "base_commit",
+    "box_id",
 })
 
 
@@ -3584,6 +3605,7 @@ def _write_receipt_atomic(out_dir: Path, receipt: ParityReceipt) -> None:
         "atol": receipt.atol,
         "base_commit": receipt.base_commit,
         "image_id": receipt.image_id,
+        "box_id": receipt.box_id,
         "machine_class": asdict(receipt.machine_class),
         "machine_class_id": receipt.machine_class_id,
         "script_hashes": dict(receipt.script_hashes),
@@ -3613,6 +3635,10 @@ def run_parity(out_dir: Path, **kwargs: Unpack[RunParityKwargs]) -> ParityReceip
     mc = kwargs.get("machine_class") or detect_machine_class()
     validate_approved_image(mc)
     base_commit = _resolve_base_commit(kwargs.get("base_commit"))
+    raw_box = kwargs.get("box_id")
+    resolved_box = detect_box_id() if raw_box is None else raw_box.strip()
+    if not resolved_box:
+        raise ValueError("box_id must be a non-empty string")
 
     csv_bytes = paired_csv.read_bytes()
     npz_bytes = paired_npz.read_bytes()
@@ -3638,6 +3664,7 @@ def run_parity(out_dir: Path, **kwargs: Unpack[RunParityKwargs]) -> ParityReceip
         atol=PARITY_ATOL,
         base_commit=base_commit,
         image_id=mc.image_id,
+        box_id=resolved_box,
         machine_class=mc,
         machine_class_id=machine_class_id(mc),
         script_hashes=script_source_hashes(),
@@ -3653,12 +3680,19 @@ def run_parity(out_dir: Path, **kwargs: Unpack[RunParityKwargs]) -> ParityReceip
     return receipt
 
 
-def _check_receipt_provenance(data: Mapping[str, object], mc: MachineClass) -> MachineClass:
+def _check_receipt_provenance(
+    data: Mapping[str, object], mc: MachineClass, expected_box_id: str
+) -> MachineClass:
     expected_mc_id = machine_class_id(mc)
     if data.get("machine_class_id") != expected_mc_id:
         raise ValueError(
             f"parity receipt machine_class_id {data.get('machine_class_id')!r} "
             f"does not match current machine class {expected_mc_id!r}"
+        )
+    if data.get("box_id") != expected_box_id:
+        raise ValueError(
+            f"parity receipt box_id {data.get('box_id')!r} does not match current box "
+            f"{expected_box_id!r}; every box requires its own parity receipt"
         )
     mc_dict = cast(Mapping[str, object], data.get("machine_class"))
     if not isinstance(mc_dict, Mapping):
@@ -3721,13 +3755,17 @@ def verify_parity_receipt(
     receipt_path: Path,
     *,
     machine_class: MachineClass | None = None,
+    box_id: str | None = None,
 ) -> ParityReceipt:
-    """Validate that ``receipt_path`` is a production passing parity receipt for the current machine class."""
+    """Validate that ``receipt_path`` is a production passing parity receipt for this box and class."""
     path = Path(receipt_path)
     if not path.is_file():
         raise ValueError(f"parity receipt not found: {path}")
     mc = machine_class or detect_machine_class()
     validate_approved_image(mc)
+    expected_box_id = detect_box_id() if box_id is None else box_id.strip()
+    if not expected_box_id:
+        raise ValueError("box_id must be a non-empty string")
 
     data = json.loads(path.read_text(encoding="utf-8"))
     if data.get("passed") is not True:
@@ -3737,7 +3775,7 @@ def verify_parity_receipt(
     if data.get("rtol") != PARITY_RTOL or data.get("atol") != PARITY_ATOL:
         raise ValueError("parity receipt tolerance does not match frozen PARITY_RTOL/PARITY_ATOL")
 
-    rec_mc = _check_receipt_provenance(data, mc)
+    rec_mc = _check_receipt_provenance(data, mc, expected_box_id)
     keys = _parse_and_check_receipt_keys(data)
     return ParityReceipt(
         passed=True,
@@ -3747,6 +3785,7 @@ def verify_parity_receipt(
         atol=float(data["atol"]),
         base_commit=str(data.get("base_commit", "")),
         image_id=str(data["image_id"]),
+        box_id=str(data["box_id"]),
         machine_class=rec_mc,
         machine_class_id=str(data["machine_class_id"]),
         script_hashes=dict(data["script_hashes"]),
