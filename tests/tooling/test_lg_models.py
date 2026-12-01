@@ -2058,5 +2058,149 @@ class Section78IdentityTests(unittest.TestCase):
             self.assertTrue(torch.equal(out.attention[0][:, :, 1], torch.zeros(4, x.shape[1])))
 
 
+class Wave3SolReviewFixTests(unittest.TestCase):
+    def setUp(self) -> None:
+        syn.configure_cpu()
+
+    def test_finding1_root_pairing_across_e_dir_and_d24_d32_aliases(self) -> None:
+        v1 = dict(lgm.A3_V1_FACTORS)
+        # Finding #1a: E=dir, G=true, AB=a1 on noise must match E=dir, G=none bitwise (I4).
+        noise_scr = lgs.make_screened_fold(5, "noise", n_train=24, n_test=12)
+        e_true = lgs.edges_for_a3(noise_scr, "true")
+        e_none = lgs.edges_for_a3(noise_scr, "none")
+        spec_dir_true_a1 = lgm.cell_spec_from_factors({**v1, "E": "dir", "G": "true", "AB": "a1"})
+        spec_dir_none = lgm.cell_spec_from_factors({**v1, "E": "dir", "G": "none"})
+        tr_a = _train_and_predict_trace(spec_dir_true_a1, noise_scr, e_true.edge_index, e_true.edge_type)
+        tr_b = _train_and_predict_trace(spec_dir_none, noise_scr, e_none.edge_index, e_none.edge_type)
+        self.assertEqual(tr_a[0], tr_b[0])
+        self.assertEqual(tr_a[1], tr_b[1])
+        self.assertTrue(torch.equal(tr_a[2], tr_b[2]))
+
+        # Finding #1b: I8 at d24 and d32 across AB=a1 and H in {h2c, h2a, h2g} must match base G=none bitwise.
+        k1 = lgs.from_d066(syn.make_fold(5, "strong", n_train=24, n_test=12))
+        empty_i = torch.empty((2, 0), dtype=torch.int64)
+        empty_t = torch.empty((0,), dtype=torch.int64)
+        for d_tok in ("d24", "d32"):
+            base_spec = lgm.cell_spec_from_factors({**v1, "G": "none", "D": d_tok}, canonicalize=False)
+            base_tr = _train_and_predict_trace(base_spec, k1, empty_i, empty_t)
+            for override in ({"AB": "a1"}, {"H": "h2c"}, {"H": "h2a"}, {"H": "h2g"}):
+                spec = lgm.cell_spec_from_factors(
+                    {**v1, "G": "none", "D": d_tok, **override}, canonicalize=False
+                )
+                tr = _train_and_predict_trace(spec, k1, empty_i, empty_t)
+                self.assertEqual(base_tr[0], tr[0], f"I8 {d_tok} {override}: init digest mismatch")
+                self.assertEqual(base_tr[1], tr[1], f"I8 {d_tok} {override}: epoch loss mismatch")
+                self.assertTrue(torch.equal(base_tr[2], tr[2]), f"I8 {d_tok} {override}: pred mismatch")
+
+    def test_finding2_fit_unit_config_and_cell_fit_keys_share_s0_base(self) -> None:
+        v1 = dict(lgm.A3_V1_FACTORS)
+        f_s0 = {**v1, "G": "c", "S": "s0"}
+        f_xs = {**v1, "G": "c", "S": "xs"}
+        f_xr = {**v1, "G": "c", "S": "xr"}
+
+        # fit_unit_config normalises xs and xr to s0 so base full and inner fits share the s0 config.
+        self.assertEqual(lgm.fit_unit_config(f_xs, "screened", "c"), lgm.fit_unit_config(f_s0, "screened", "c"))
+        self.assertEqual(lgm.fit_unit_config(f_xr, "screened", "c"), lgm.fit_unit_config(f_s0, "screened", "c"))
+        self.assertEqual(lgm.fit_unit_config(f_xs, "screened", "c")["S"], "s0")
+
+        # cell_fit_keys: xs and xr require s0's exact full key and share identical inner keys with S=s0.
+        keys_s0 = lgm.cell_fit_keys(f_s0, "screened", "strong")
+        keys_xs = lgm.cell_fit_keys(f_xs, "screened", "strong")
+        keys_xr = lgm.cell_fit_keys(f_xr, "screened", "strong")
+        assert keys_s0 is not None and keys_xs is not None and keys_xr is not None
+        own_s0, req_s0 = keys_s0
+        own_xs, req_xs = keys_xs
+        own_xr, req_xr = keys_xr
+        self.assertEqual(req_s0, [])
+        self.assertEqual(req_xs, own_s0)
+        self.assertEqual(req_xr, own_s0)
+        self.assertEqual(own_xs, own_xr)
+        self.assertEqual(len(own_xs), 5)
+        self.assertTrue(all(k[3] == "inner" and k[4] == own_s0[0][4] for k in own_xs))
+
+        # Reading clipping bounds stay distinct on CellSpec (xs: 1.0, xr: 3.0).
+        self.assertEqual(dict(lgm.cell_spec_from_factors(f_xs).options)["c_max"], 1.0)
+        self.assertEqual(dict(lgm.cell_spec_from_factors(f_xr).options)["c_max"], 3.0)
+
+    def test_finding4_live_t1_models_permute_last_hop_only_with_hand_computed_forecast(self) -> None:
+        fold = lgs.make_screened_fold(5, "strong", n_train=24, n_test=8)
+        cfg = syn.FitConfig(epochs=2)
+        # Two competing in-edges in relation 0 into CPI (plus an edge into node 1 so hop-1 permutation would differ).
+        edge_index = torch.tensor([[1, 2, 3], [0, 0, 1]], dtype=torch.int64)
+        edge_type = torch.tensor([0, 0, 0], dtype=torch.int64)
+        edge_q = torch.tensor([1e-4, 0.02, 0.01], dtype=torch.float64)
+        edge_sign = torch.tensor([1.0, -1.0, 1.0], dtype=torch.float64)
+        ea = lgm.build_edge_attr(edge_q, edge_sign)
+        x_te = fold.x_test[:4]
+        lin_te = torch.tensor(fold.f_test[:4], dtype=torch.float32)
+
+        for cell_name in ("G00", "P11", "S-ea", "A0H", "S-direct"):
+            spec = lgm.cell_spec(cell_name)
+            model, head, _ = lgm.build_cell(spec, fold, 5, cfg)
+            _set_nonzero_readout_probe(model.decoder)
+            model.eval()
+            head.eval()
+            with torch.no_grad():
+                lin = head(lin_te)
+                if isinstance(model, lgm.EdgeAttrSTGNN):
+                    base_out = model(x_te, edge_index, edge_type, lin, edge_attr=ea)
+                    perm_out = model(x_te, edge_index, edge_type, lin, edge_attr=ea, permute_last_attention=True)
+                else:
+                    base_out = model(x_te, edge_index, edge_type, lin)
+                    perm_out = model(x_te, edge_index, edge_type, lin, permute_last_attention=True)
+
+                # Hop 1 must be strictly unchanged; hop 2 attention on edges 0 and 1 must be swapped.
+                self.assertTrue(torch.equal(base_out.attention[0], perm_out.attention[0]), f"{cell_name}: hop 1 changed")
+                self.assertTrue(torch.equal(base_out.embeddings[0], perm_out.embeddings[0]), f"{cell_name}: h1 changed")
+                self.assertTrue(torch.equal(perm_out.attention[1][:, :, 0], base_out.attention[1][:, :, 1]), cell_name)
+                self.assertTrue(torch.equal(perm_out.attention[1][:, :, 1], base_out.attention[1][:, :, 0]), cell_name)
+                self.assertFalse(torch.equal(base_out.pred, perm_out.pred), f"{cell_name}: forecast unchanged")
+
+                # Hand-compute the last-hop permuted forecast from base h1 and swapped layer-2 attention.
+                h1 = base_out.embeddings[0]
+                layer2 = cast(RelationalGraphAttention, model.rgat.layers[1])
+                m0 = h1[:, :, 1] @ layer2.weight[0]
+                m1 = h1[:, :, 2] @ layer2.weight[0]
+                a0_base = base_out.attention[1][:, :, 0]
+                a1_base = base_out.attention[1][:, :, 1]
+                h2_expected = base_out.embeddings[1].clone()
+                h2_expected[:, :, 0] = h2_expected[:, :, 0] + (a1_base - a0_base).unsqueeze(-1) * (m0 - m1)
+                origin = base_out.h0.shape[1] - 1
+                if cell_name == "A0H":
+                    z_exp = torch.cat([base_out.h0[:, origin], h1[:, origin], h2_expected[:, origin]], dim=-1)
+                else:
+                    z_exp = torch.cat([base_out.h0[:, origin], h2_expected[:, origin]], dim=-1)
+                g_exp = model.decoder(z_exp)
+                pred_exp = model.target_mean + model.target_scale * g_exp[:, model.target_index]
+                pred_exp = torch.cat([pred_exp[:, :1] + lin[:, None], pred_exp[:, 1:]], dim=1)
+                torch.testing.assert_close(perm_out.pred, pred_exp, atol=1e-5, rtol=1e-5)
+
+        # Opus MEDIUM #2 & LOW #4: with <= 1 live edge per group, v1 permuted path equals RGATStack bitwise,
+        # and absent edges are never shifted into live slots.
+        m_g00, h_g00, _ = lgm.build_cell(lgm.cell_spec("G00"), fold, 5, cfg)
+        _set_nonzero_readout_probe(m_g00.decoder)
+        m_g00.eval()
+        h_g00.eval()
+        e_single_i = torch.tensor([[1, 2], [0, 0]], dtype=torch.int64)
+        e_single_t = torch.tensor([0, 1], dtype=torch.int64)  # 1 edge per relation -> no eligible pr group
+        with torch.no_grad():
+            lin = h_g00(lin_te)
+            out_reg = m_g00(x_te, e_single_i, e_single_t, lin)
+            out_perm = m_g00(x_te, e_single_i, e_single_t, lin, permute_last_attention=True)
+            self.assertTrue(torch.equal(out_reg.pred, out_perm.pred))
+            self.assertTrue(torch.equal(out_reg.attention[1], out_perm.attention[1]))
+
+            # 2-edge same-group fixture where node 2 is absent on row 0: only 1 live edge on row 0 -> no shift.
+            x_abs = x_te.clone()
+            x_abs[0, :, 2, 1] = 0.0
+            e_same_t = torch.tensor([0, 0], dtype=torch.int64)
+            out_abs_base = m_g00(x_abs, e_single_i, e_same_t, lin)
+            out_abs_perm = m_g00(x_abs, e_single_i, e_same_t, lin, permute_last_attention=True)
+            self.assertTrue(torch.equal(out_abs_base.attention[1][0], out_abs_perm.attention[1][0]))
+            self.assertTrue(torch.equal(out_abs_perm.attention[1][0, :, 1], torch.zeros(x_abs.shape[1])))
+            # On row 1 (both live), weights swap.
+            self.assertTrue(torch.equal(out_abs_perm.attention[1][1, :, 0], out_abs_base.attention[1][1, :, 1]))
+
+
 if __name__ == "__main__":
     unittest.main()
