@@ -250,6 +250,28 @@ def _read_checkpoint_meta(cdir: Path) -> tuple[dict[str, object], str]:
     return meta, hashlib.sha256(meta_bytes).hexdigest()
 
 
+def _verify_checkpoint_payload_digests(cdir: Path, meta: Mapping[str, object]) -> None:
+    """Verify row.json, arrays.npz, and optional readings.json digests against meta.json."""
+    for fname, field in (("row.json", "row_sha256"), ("arrays.npz", "arrays_sha256")):
+        fpath = cdir / fname
+        if not fpath.is_file():
+            raise FitPinError(f"checkpoint {cdir.name} missing {fname}")
+        exp = meta.get(field)
+        if not _is_hex64(exp) or hashlib.sha256(fpath.read_bytes()).hexdigest() != exp:
+            raise FitPinError(f"checkpoint {cdir.name} {fname} digest disagrees with meta.json {field}")
+    r_path = cdir / "readings.json"
+    if "readings_sha256" in meta:
+        exp_r = meta.get("readings_sha256")
+        if not r_path.is_file():
+            raise FitPinError(f"checkpoint {cdir.name} missing readings.json")
+        if not _is_hex64(exp_r) or hashlib.sha256(r_path.read_bytes()).hexdigest() != exp_r:
+            raise FitPinError(f"checkpoint {cdir.name} readings.json digest disagrees with meta.json")
+    elif r_path.is_file():
+        raise FitPinError(
+            f"checkpoint {cdir.name} has unexpected readings.json without readings_sha256 in meta.json"
+        )
+
+
 @functools.lru_cache(maxsize=1)
 def _tier_key_owners() -> Mapping[object, str]:
     """Pure-registry first-tier owner map (stdlib only, no PyTorch import)."""
@@ -377,6 +399,7 @@ def build_fit_revision_manifest(
     meta_digests: dict[str, str] = {}
 
     for cdir, meta, meta_sha, tier, _, is_a4 in entries:
+        _verify_checkpoint_payload_digests(cdir, meta)
         mc_val = cast(str, meta["machine_class_id"])
         seen_mc.add(mc_val)
 
@@ -973,6 +996,7 @@ def _collect_verified_pinned_items(
             raise FitPinError(f"pinned checkpoint {kd} machine_class_id disagrees with manifest")
         if not manifest.matches_checkpoint_provenance(meta):
             raise FitPinError(f"pinned checkpoint {kd} provenance disagrees with manifest")
+        _verify_checkpoint_payload_digests(cdir, meta)
         exec_id = cast(Mapping[str, object], meta["execution_id"])
         fit_key = exec_id.get("fit_key")
         if not isinstance(fit_key, Mapping):
@@ -1234,18 +1258,39 @@ def verify_refit_check_receipt(
             f"refit-check receipt {rpath} sampled_key_digests disagrees with deterministic sample for rng_seed={rng_seed}"
         )
 
+    expected_tiers_sampled = sorted({it.tier for it in expected_sample})
+    expected_strata_present = [[t, k] for t, k in sorted({(it.tier, it.kind) for it in pinned_items})]
+    expected_strata_sampled = [[t, k] for t, k in sorted({(it.tier, it.kind) for it in expected_sample})]
+    if data.get("tiers_present") != list(manifest.tiers_present):
+        raise FitPinError(f"refit-check receipt {rpath} tiers_present disagrees with manifest")
+    if data.get("tiers_sampled") != expected_tiers_sampled:
+        raise FitPinError(f"refit-check receipt {rpath} tiers_sampled disagrees with deterministic sample")
+    if data.get("strata_present") != expected_strata_present:
+        raise FitPinError(f"refit-check receipt {rpath} strata_present disagrees with pinned checkpoints")
+    if data.get("strata_sampled") != expected_strata_sampled:
+        raise FitPinError(f"refit-check receipt {rpath} strata_sampled disagrees with deterministic sample")
+
     seen_tiers: set[str] = set()
     result_keys: list[str] = []
-    for entry in results:
+    for entry, expected_item in zip(results, expected_sample, strict=True):
         if not isinstance(entry, Mapping):
             raise FitPinError(f"malformed result entry in {rpath}")
         kd = entry.get("key_digest")
-        if not _is_hex64(kd) or entry.get("passed") is not True or entry.get("mismatched_arrays"):
+        if (
+            not _is_hex64(kd)
+            or kd != expected_item.key_digest
+            or entry.get("passed") is not True
+            or entry.get("reason") is not None
+            or entry.get("mismatched_arrays") != []
+        ):
             raise FitPinError(f"non-passing or malformed key entry {kd!r} in {rpath}")
+        if entry.get("tier") != expected_item.tier or entry.get("kind") != expected_item.kind:
+            raise FitPinError(
+                f"refit-check receipt {rpath} entry {kd} claims ({entry.get('tier')!r}, {entry.get('kind')!r}), "
+                f"expected ({expected_item.tier!r}, {expected_item.kind!r})"
+            )
         result_keys.append(cast(str, kd))
-        tier = entry.get("tier")
-        if isinstance(tier, str) and tier:
-            seen_tiers.add(tier)
+        seen_tiers.add(expected_item.tier)
         cdir = resolved_work / "checkpoints" / cast(str, kd)[:2] / cast(str, kd)
         for fname, field in (
             ("meta.json", "stored_meta_sha256"),
@@ -1258,6 +1303,17 @@ def verify_refit_check_receipt(
             if hashlib.sha256(fpath.read_bytes()).hexdigest() != entry.get(field):
                 raise FitPinError(
                     f"sampled checkpoint {kd} {fname} changed after refit-check receipt was written"
+                )
+        row_obj = cast(Mapping[str, object], json.loads((cdir / "row.json").read_text(encoding="utf-8")))
+        for row_field, stored_field, live_field in (
+            ("status", "stored_status", "live_status"),
+            ("init_sha", "stored_init_sha", "live_init_sha"),
+            ("trained_sha", "stored_trained_sha", "live_trained_sha"),
+        ):
+            expected_val = row_obj.get(row_field)
+            if entry.get(stored_field) != expected_val or entry.get(live_field) != expected_val:
+                raise FitPinError(
+                    f"refit-check receipt {rpath} entry {kd} {stored_field}/{live_field} disagrees with row.json"
                 )
         meta_obj = cast(Mapping[str, object], json.loads((cdir / "meta.json").read_text(encoding="utf-8")))
         if "readings_sha256" in meta_obj or "stored_readings_sha256" in entry:

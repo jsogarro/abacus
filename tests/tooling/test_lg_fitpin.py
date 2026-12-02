@@ -747,6 +747,9 @@ class FitRevisionPinTests(unittest.TestCase):
                 })
             reg_sha = lgm.registry_sha256(lgm.REGISTRY)
             app_sha = lge.applicability_sha256(lge.build_applicability(lgm.REGISTRY))
+            all_entries = lgfp._scan_work_checkpoints(work)
+            strata_present = [[t, k] for t, k in sorted({(t, k) for _, _, _, t, k, _ in all_entries})]
+            strata_sampled = [[t, k] for t, k in sorted({(item.tier, item.kind) for item in sampled})]
             rpayload = {
                 "schema_version": lgfp.REFIT_CHECK_RECEIPT_SCHEMA,
                 "fit_revision_manifest_sha256": manifest_sha,
@@ -756,6 +759,8 @@ class FitRevisionPinTests(unittest.TestCase):
                 "sample_size": len(sampled),
                 "tiers_present": list(manifest_obj.tiers_present),
                 "tiers_sampled": sorted({r["tier"] for r in results}),
+                "strata_present": strata_present,
+                "strata_sampled": strata_sampled,
                 "live_script_hashes": lge.script_source_hashes(),
                 "live_lg_registry_sha256": lgfp.live_lg_registry_sha256(),
                 "live_registry_sha256": {
@@ -1588,6 +1593,9 @@ class FitRevisionPinTests(unittest.TestCase):
                 results.append(entry)
             reg_sha = lgm.registry_sha256(lgm.REGISTRY)
             app_sha = lge.applicability_sha256(lge.build_applicability(lgm.REGISTRY))
+            all_entries = lgfp._scan_work_checkpoints(work)
+            strata_present = [[t, k] for t, k in sorted({(t, k) for _, _, _, t, k, _ in all_entries})]
+            strata_sampled = [[t, k] for t, k in sorted({(item.tier, item.kind) for item in sampled})]
             rpayload = {
                 "schema_version": lgfp.REFIT_CHECK_RECEIPT_SCHEMA,
                 "fit_revision_manifest_sha256": manifest_sha,
@@ -1597,6 +1605,8 @@ class FitRevisionPinTests(unittest.TestCase):
                 "sample_size": len(sampled),
                 "tiers_present": list(manifest_obj.tiers_present),
                 "tiers_sampled": sorted({str(r["tier"]) for r in results}),
+                "strata_present": strata_present,
+                "strata_sampled": strata_sampled,
                 "live_script_hashes": lge.script_source_hashes(),
                 "live_lg_registry_sha256": lgfp.live_lg_registry_sha256(),
                 "live_registry_sha256": {
@@ -1741,6 +1751,121 @@ class FitRevisionPinTests(unittest.TestCase):
                 refit_check_receipt=rpath,
             )
             self.assertIsNotNone(ev)
+
+    def test_sol1_rejects_mislabeled_tier_mismatched_live_status_and_unsampled_payload_tamper(
+        self,
+    ) -> None:
+        """Sol CRITICAL 1: receipt entry labels/shas & unsampled checkpoint payloads are verified."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = self._copy_pinned_work(root / "work")
+            out_dir = root / "refit_out"
+            receipt, _ = lgfp.run_refit_check(
+                work,
+                out_dir,
+                sample_size=50,
+                rng_seed=19,
+                registry=_SUB_REG,
+                machine_class=self._mc,
+                fold_cache=self._fold_cache,
+            )
+            self.assertTrue(receipt["passed"])
+            mpath = out_dir / "fit_revision_manifest.json"
+            rpath = out_dir / "refit_check_receipt.json"
+            mc_id = lge.machine_class_id(self._mc)
+            live_scripts = lge.script_source_hashes()
+            reg_sha = lgm.registry_sha256(_SUB_REG)
+            a4_reg_sha = lge._a4_registry_sha256(
+                reg_sha, lge.applicability_sha256(lge.build_applicability(_SUB_REG))
+            )
+
+            def _verify_custom_receipt(mutator) -> None:
+                payload = json.loads(rpath.read_text(encoding="utf-8"))
+                mutator(payload)
+                bad_rpath = root / "bad_receipt.json"
+                bad_rpath.write_text(json.dumps(payload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(lgfp.FitPinError):
+                    lgfp.verify_refit_check_receipt(
+                        mpath,
+                        bad_rpath,
+                        work_root=work,
+                        machine_class_id=mc_id,
+                        live_script_hashes=live_scripts,
+                        live_t1_reg_sha=reg_sha,
+                        live_a4_reg_sha=a4_reg_sha,
+                    )
+
+            # (a) Relabeling entry tier (Sol's probe: T1 checkpoint relabeled as PkgJ) -> rejected.
+            _verify_custom_receipt(lambda d: d["results"][0].__setitem__("tier", "PkgJ"))
+            # (b) Relabeling entry kind -> rejected.
+            _verify_custom_receipt(lambda d: d["results"][0].__setitem__("kind", "inner"))
+            # (c) Non-null reason on a passing entry -> rejected.
+            _verify_custom_receipt(lambda d: d["results"][0].__setitem__("reason", "forged"))
+            # (d) Live init/trained/status fields disagreeing with stored row -> rejected.
+            _verify_custom_receipt(lambda d: d["results"][0].__setitem__("live_init_sha", "0" * 64))
+            _verify_custom_receipt(lambda d: d["results"][0].__setitem__("live_trained_sha", "0" * 64))
+            _verify_custom_receipt(lambda d: d["results"][0].__setitem__("live_status", "failed"))
+            # (e) Tampering tiers_sampled or strata_sampled -> rejected.
+            _verify_custom_receipt(lambda d: d.__setitem__("tiers_sampled", ["PkgJ"]))
+            _verify_custom_receipt(lambda d: d.__setitem__("strata_sampled", [["PkgJ", "full"]]))
+
+            # (f) Tampering an unsampled checkpoint's arrays.npz WITHOUT updating meta.json -> rejected.
+            sampled_set = set(receipt["sampled_key_digests"])
+            unsampled_cdir = next(
+                c for c in _iter_checkpoint_dirs(work) if c.name not in sampled_set
+            )
+            work_bad_arr = root / "work_bad_arr"
+            shutil.copytree(work, work_bad_arr)
+            bad_arr_path = lge.checkpoint_dir(work_bad_arr, unsampled_cdir.name) / "arrays.npz"
+            bad_arr_path.write_bytes(bad_arr_path.read_bytes() + b"\x00")
+            with self.assertRaises(lgfp.FitPinError):
+                lgfp.verify_refit_check_receipt(
+                    mpath,
+                    rpath,
+                    work_root=work_bad_arr,
+                    machine_class_id=mc_id,
+                    live_script_hashes=live_scripts,
+                    live_t1_reg_sha=reg_sha,
+                    live_a4_reg_sha=a4_reg_sha,
+                )
+            with self.assertRaises(lgfp.FitPinError):
+                lgfp.build_fit_revision_manifest(work_bad_arr)
+
+            # (g) Tampering an unsampled checkpoint's row.json WITHOUT updating meta.json -> rejected.
+            work_bad_row = root / "work_bad_row"
+            shutil.copytree(work, work_bad_row)
+            bad_row_path = lge.checkpoint_dir(work_bad_row, unsampled_cdir.name) / "row.json"
+            bad_row_path.write_text(bad_row_path.read_text(encoding="utf-8") + " ", encoding="utf-8")
+            with self.assertRaises(lgfp.FitPinError):
+                lgfp.verify_refit_check_receipt(
+                    mpath,
+                    rpath,
+                    work_root=work_bad_row,
+                    machine_class_id=mc_id,
+                    live_script_hashes=live_scripts,
+                    live_t1_reg_sha=reg_sha,
+                    live_a4_reg_sha=a4_reg_sha,
+                )
+
+            # (h) Tampering an unsampled checkpoint's readings.json (or injecting unauthenticated one) -> rejected.
+            work_bad_readings = root / "work_bad_readings"
+            shutil.copytree(work, work_bad_readings)
+            r_cdir = lge.checkpoint_dir(work_bad_readings, unsampled_cdir.name)
+            r_file = r_cdir / "readings.json"
+            if r_file.is_file():
+                r_file.write_text('{"tampered": true}\n', encoding="utf-8")
+            else:
+                r_file.write_text('{"injected": true}\n', encoding="utf-8")
+            with self.assertRaises(lgfp.FitPinError):
+                lgfp.verify_refit_check_receipt(
+                    mpath,
+                    rpath,
+                    work_root=work_bad_readings,
+                    machine_class_id=mc_id,
+                    live_script_hashes=live_scripts,
+                    live_t1_reg_sha=reg_sha,
+                    live_a4_reg_sha=a4_reg_sha,
+                )
 
 
 if __name__ == "__main__":
