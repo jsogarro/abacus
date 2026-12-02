@@ -57,6 +57,7 @@ Concrete extremes: `noise` seed 0 L2 (`1.013035`) to seed 3 L5 (`1.063657`); `si
 | `B8_forecast` | L111, 131, 151, 171, 191 | 0.097835 [0.061405, 0.164918] | 0.000000 | 1.033378 |
 
 - The largest consecutive drop is `B1_input -> B2_tcn_h0_nbr` (`0.586659`), with a secondary drop at `B6_decoder_hidden_cpi -> B7_g_cpi_raw` (`0.136787`, split into `0.030051` for `B6 -> B7_calibrated` and `0.106736` for `B7_calibrated -> B7_raw`). Trained `B2` exceeds untrained `B2` by `+0.218949`, confirming learned gain at that readout.
+- **`B1_input` is NBR channel 0 only** (the neighbour series, 31 steps). `B2_tcn_h0_nbr` is the TCN state, and the TCN receives all six NBR channels. Channel 0 is the series, channel 1 is the present flag, and channels 2–5 are `N(0, 1)` draws from `make_fold`. The 0.829 → 0.242 drop mixes TCN compression with inputs `B1` never sees. No six-channel `B1` control was fit.
 - **Readout drop vs. information loss:** These drops measure conditional linear readout recovery from fixed-scaler ridge probes fit on 109 training rows (whose trained noise-fold ratios inflate to `1.236–1.287`); they do not prove that intermediate representations destroyed information.
 - Because `noise` `full / head_only` mean is `1.033390 > 1.02`, Phase B carries a `noise_parity_failure` label.
 
@@ -148,16 +149,18 @@ python3.12 scripts/diagnostics/d066_e_launch.py --dry-run --plan-file <plan-path
 
 ## Light architecture screen
 
-A separate local screen of seven encoders and decoders on the same three folds and seeds 0–4 (`scripts/diagnostics/d066_light_stgnn.py`, `scripts/diagnostics/d066_light_synthetic.py`). It does not change `src/abacus_core/`. 420 fits, 2055.7 s, torch 2.8.0+cpu. In-harness V1 at `wd = 0.1` reproduces the Wave A′ V1 row to ±0.0007 (strong 0.0971 vs 0.0978, mid −0.0119 vs −0.0125, noise 1.0338 vs 1.0334). No variant is adopted. The readout, including what the screen can and cannot support, is `readoutrecommendation.md`.
+A separate local screen of seven encoders and decoders on the same three folds and seeds 0–4 (`scripts/diagnostics/d066_light_stgnn.py`, `scripts/diagnostics/d066_light_synthetic.py`). It does not change `src/abacus_core/`. 420 fits, 2055.7 s, torch 2.8.0+cpu, Windows / Anaconda Python 3.12.11. In-harness V1 at `wd = 0.1` reproduces the Wave A′ V1 row within 0.0008 (strong 0.0971 vs 0.0978, mid −0.0119 vs −0.0125, noise 1.0338 vs 1.0334). The interim lock, which Part 2 can still amend, is `readoutrecommendation.md`: `L1_lin3_rgat1`, `wd` not pinned, `L0` provisional.
 
-`light-manifest.json` records the hashes of the scripts that produced the CSVs. The copies in `scripts/diagnostics/` differ in path bootstrap only, so those script hashes do not match the published files. The CSV and summary hashes below match the manifest.
+The screen's `make_fold(0, "noise")` fingerprint is `4bb4efdf915c141ca147e352c60bb28f8226f6399df540bb8ba0deb617f555c9`. `paired-manifest.json` records the pinned-image fingerprint `4dc9982eede9f6680ced950e48f2e51a5695ca44a9e458b2e8839082001d6712` at `fold_fingerprints.noise_seed0.combined`. Those two hashes are different environments. This amendment does not make them match.
+
+`light-manifest.json` is the run record. Its `script_sha256` and `light_stgnn_sha256` are the pre-commit scripts that produced the CSVs (`9dd9e499…`, `b9c83f48…`). They match neither the LF nor the CRLF bytes of the committed scripts. The CSV byte hashes below match that manifest. `light-summary.md` and `readoutrecommendation.md` were amended after the run, so their manifest entries (`ace4f44c…` for the summary, which is the CRLF hash of the unamended file) are the run-time bytes, not the files in this commit. LF SHA-256 below normalises newlines to `\n`.
 
 | File | Role | SHA-256 |
 |---|---|---|
-| `light-results.csv` | 420 per-seed rows | `5dfbc7a80281351b78b8191ed9e428c56097c8e74c168fd431d8fd7636e5ec31` |
-| `light-mse.csv` | 84 per-cell rows | `2980de564d8a1f82b2978cefc81e65db834993826e9ab2ba5d7b8f395f77f2bb` |
-| `light-summary.md` | ranked table | `ace4f44c4ec22d90aae9c1d5e9e5d3cd08c365ea6f7286789f48a75b8a638561` |
-| `light-manifest.json` | run provenance | `3fa3fc4bf076be69285e5f2151992adb10387ac3557609335b0588d24ac9e493` |
-| `readoutrecommendation.md` | readout and v2 recommendation | `ee1643561fefe6e206adf9389fa51cc777c9521678197f8e79eec0fabbaa76bf` |
-
-Extended narrative analysis and internal decision records are kept outside the repository.
+| `light-results.csv` | 420 per-seed rows, bytes as committed (CRLF, `text` disabled) | `5dfbc7a80281351b78b8191ed9e428c56097c8e74c168fd431d8fd7636e5ec31` |
+| `light-mse.csv` | 84 per-cell rows, bytes as committed (CRLF) | `2980de564d8a1f82b2978cefc81e65db834993826e9ab2ba5d7b8f395f77f2bb` |
+| `light-manifest.json` | run provenance, LF | `f2c3e535f7b9a99a4043c02972afdb577ff9ec4f5e410225165b6a85ee3adcaf` |
+| `light-summary.md` | ranked table, amended, LF | `2cd0b1705e15b696596a60e0b0748429c917fc22af0148e0900d0a2ee18de306` |
+| `readoutrecommendation.md` | interim lock, LF | `1db3909ba51071a9e49e7fda6e84e003d45a075941bcf972056a352671345867` |
+| `scripts/diagnostics/d066_light_synthetic.py` | committed script, LF | `7e2eda0c3ce332aab01ab9c2413ed353df7116311e284d98c8307505432f9cc4` |
+| `scripts/diagnostics/d066_light_stgnn.py` | committed model, LF | `8aa26051829788b4c98b86b08d9127e65f7a70ad3ffc3a4207df5915aa7d0951` |

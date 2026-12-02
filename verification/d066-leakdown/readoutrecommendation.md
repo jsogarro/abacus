@@ -1,58 +1,115 @@
-# Light ST-GNN Synthetic Run — Readout & v2 Recommendation
+# Light ST-GNN Synthetic Run — Interim v2 Lock
 
-> **Status:** readout and recommendation, not a decision. No variant has been
-> selected and nothing has been promoted. This file exists so anyone
-> implementing the downstream v2 probe has the full evidence, the full caveat
-> set, and the exact validation specification in one place.
+> **Status:** interim lock, not a registration. `L1_lin3_rgat1` is the working
+> v2 architecture. Part 2 (a lagged-synthetic gate, then a training-budget
+> gate) has not been run and can amend this lock. Nothing here is merged or
+> registered.
 >
-> **Scope:** the run was produced locally. This copy is the published record on
-> `diag/d066-leakdown`. The CSVs, summary, and manifest are in this directory.
-> The code is `scripts/diagnostics/d066_light_stgnn.py` and
-> `scripts/diagnostics/d066_light_synthetic.py`; the contract tests are
-> `tests/tooling/test_d066_light_stgnn.py`. `src/abacus_core/` is unchanged.
-> `test-light-stgnn.log` was not committed: the tests passed before the sweep
-> and were not re-run after it (§3.3). `light-manifest.json` hashes the local
-> run scripts, not these path-adjusted copies.
+> **Scope:** the 420-fit screen was produced locally on Windows / Anaconda
+> Python 3.12.11. This copy is the published record on `diag/d066-leakdown`.
+> The CSVs, summary, and run manifest are in this directory. The code is
+> `scripts/diagnostics/d066_light_stgnn.py` and
+> `scripts/diagnostics/d066_light_synthetic.py`. The tests are
+> `tests/tooling/test_d066_light_stgnn.py` (fourteen tests: the variant
+> contract plus the published-artifact checks). `src/abacus_core/` is unchanged.
+> No run log was committed.
 
 ---
 
-## 1. Executive summary
+## 1. Interim lock
 
-The run is a **sound architecture screen**. One provenance gap is real
-(unexplained fold-hash mismatch); the other is weaker than first reported (the
-tests did pass, their record is missing).
+**Architecture.** `L1_lin3_rgat1`: lag-linear encoder, one R-GAT layer, linear
+decoder. `wd` is not pinned.
 
-1. **Harness is trustworthy.** In-harness V1 reproduces PR #246's recorded V1
-   to **±0.0007** on all three metrics.
-2. **The light family recovers more synthetic signal than V1**, at production
-   decay, but the noise cost is **not uniform across the family** and must be
-   read per variant, not as one number:
+**`L1` validation surface**, selected by the registered validation metric,
+then frozen, then tested once:
 
-   | Variant | noise @ `wd=0.1` | excess vs bar |
-   |---|---:|---:|
-   | `L1_mlp` | 1.0346 | **+0.0008** |
-   | `L0_raw_rgat1` | 1.0357 | **+0.0019** |
-   | `L1_lin3_rgat1` | 1.0599 | **+0.0261** |
-   | `L2_lin3_rgat2` | 1.1008 | **+0.0670** |
+| Knob | Values |
+|---|---|
+| `wd` | `{0.1, 1.0, 3.0}` |
+| `lags` | `{3, 6, 12}` — maximum delays **2, 5, and 11**. `lags=L` is a causal kernel over delays `0 … L−1` |
+| `hidden` | `{6, 8, 16}` |
+| dropout | `{0.1, 0.0}` |
+| `lr` | the registered learning-rate sweep |
 
-   The first two are inside seed noise and are not real failures. The primary
-   `L1` (+0.026) and `L2` (+0.067) are materially larger and are **not**
-   dismissible the same way. Separately, four cells retain real signal at an
-   absolute `≤ 1.02` noise ratio, and `L0@1` / `L0@3` beat V1 on mid **and**
-   clear the V1-relative bar (§4.5, §4.6).
-3. **Two red herrings are dead:** decoder nonlinearity and R-GAT depth are
-   irrelevant (inside seed noise). The **graph channel** is the only
-   separable contributor. The **encoder** is directionally supported but not
-   a controlled contrast (see §4.3 and §6).
-4. **The decisive caveat:** the synthetic signal is **contemporaneous**, so
-   the run structurally cannot punish a short lag window. The synthetic
-   winner (`L0`) has **zero** temporal context into the graph. On real data
-   this is a blind spot the synthetic task cannot see.
+**Pinned, and not reopened in validation:** one R-GAT layer, linear decoder,
+`head_wd = 0.01`, `epochs = 20`. The pin is the paired trade-off in §1.3.
+The budget gate in §9 can still hold the whole promotion. It is not a second
+architecture sweep.
 
-**Recommendation:** promote **`L1_lin3_rgat1` as primary** and **`L0_raw_rgat1`
-as the aggressive twin** for a real-data v2 validation probe — never as "the
-new architecture." Keep the **lag window** as a v2-validation decision, because
-it is the one axis the synthetic run cannot be trusted on.
+**`L0_raw_rgat1`:** provisionally dropped. No validation slot. Its zero
+temporal context is inconsistent with a lag-based Granger graph and is
+untested on real data. That is not a proof that `L0` is wrong. The lag gate
+in §9 tests it.
+
+**Dropped outright:** `L1_mlp`, `L2_lin3_rgat2`, `L1_nograph`, `V1_H8`.
+
+### 1.1 The screen does not select `wd`
+
+Wave E's `≤ 1.02` bar rejected `E1` (noise 1.0556). The v2 screen does not
+select `wd`. The screen-time bars — absolute `≤ 1.02`, and the in-harness
+`V1@0.1` ratio 1.0338 — are diagnostics. The final selection rule is the
+registered validation metric. No cell is pre-committed to a `wd`.
+
+### 1.2 Why `L1` at an unpinned `wd`
+
+Means are the five seeds 0–4 in `light-mse.csv`. Recovery is
+`(MSE_OLS − MSE_model) / (MSE_OLS − MSE_oracle)`.
+
+`L1@0.1` versus `V1@0.1`: noise MSE 0.73745 versus 0.72185 (**+2.2%** MSE;
+the noise ratios are 1.0599 versus 1.0338, a **+2.5%** ratio gap). That buys
+mid MSE 1.63810 versus 1.91091 (**−14%**) and strong MSE 3.48634 versus
+4.60428 (**−24%**). In recovery the gains are **+0.226 mid** and **+0.264
+strong**, against a noise-ratio gap of **+0.026**. Per seed the mid and strong
+gains are positive in 5/5. The noise-ratio gap is positive in 3/5 (mean
++0.0261, min −0.0314, max +0.1234).
+
+`wd` is a signal/noise dial, so the screen does not set it. Inside `L1`,
+strong recovery falls 0.3614 → 0.3331 → 0.2752 → 0.1327 across
+`wd ∈ {0.1, 1, 3, 10}`, and the noise ratio falls 1.0599 → 1.0490 → 1.0309 →
+1.0044. `V1`'s mid recovery is about 0 by `wd=3` (−0.0119 → −0.0063 → +0.0004
+→ +0.0001). Its strong recovery is still 0.048 at `wd=3` and 0.006 at
+`wd=10`.
+
+The cross-`wd` pair is only that illustration. `L1_mlp@3` has noise MSE
+0.70663, mid 1.75294, strong 4.19020, against `L1@0.1`. It changes the decoder
+and `wd` together. It is not the reason the MLP is dropped.
+
+### 1.3 Pinned contrasts, per seed at `wd=0.1`
+
+Left minus right. Positive means the left cell is higher. For recovery, higher
+is more signal. For the noise ratio, higher is noisier.
+
+| Contrast | mid recovery | strong recovery | noise ratio |
+|---|---|---|---|
+| MLP − linear (`L1_mlp` − `L1`) | mean −0.0403, 1/5 positive, min −0.0871, max +0.0127 | mean −0.0799, **0/5 positive** (linear wins 5/5), min −0.1358, max −0.0577 | mean −0.0253, **4/5 negative** (MLP quieter), min −0.0592, max +0.0010 |
+| 2-layer − 1-layer (`L2` − `L1`) | mean +0.0302, 3/5 positive, min −0.0663, max +0.0959 | mean +0.0552, **5/5 positive**, min +0.0389, max +0.0618 | mean +0.0409, **4/5 positive**, min −0.0050, max +0.1405 |
+| `L1` − `L1_nograph` | mean +0.2146, 5/5 positive, min +0.0681, max +0.2806 | mean +0.3615, 5/5 positive | mean +0.0602, 4/5 positive |
+
+The MLP is dropped because, at matched `wd=0.1`, the linear decoder wins
+strong in 5/5. The second R-GAT layer adds strong recovery in 5/5 and costs
+noise in 4/5. The synthetic graph has a single `NBR→CPI` edge, so there is
+no 2-hop path and the depth evidence is 1-hop only. One layer and the linear
+decoder are pinned. Validation does not reopen them.
+
+`L0@0.1` minus `L0@1` is positive on mid in 5/5 (mean +0.0214, min +0.0128,
+max +0.0268). The old range-overlap test called those two cells inseparable.
+Separability is the within-seed difference.
+
+At matched `wd`, 15 of the 16 graph-bearing light cells (`L0`, `L1`, `L2`,
+`L1_mlp` × four decays) are noisier than `V1`. The exception is `L1_mlp@10`.
+
+### 1.4 What this screen does not show
+
+The TCN underperforms `L1` under the frozen 20-step budget (`lr=3e-3`,
+zero-initialised decoder). That is a package comparison, not a demonstration
+that the TCN destroyed information. The budget gate in §9 confirms or
+overturns it.
+
+`g_test_abs` in `light-results.csv` is the mean of `|g|` over all 30 nodes.
+Only CPI is predicted, so that mean is not the CPI decoder output. The
+no-graph check in §4.4 uses this all-node figure. CPI-only `|g|` is not in
+the published files. Part 2 logs it as `g_cpi_abs`.
 
 ---
 
@@ -62,462 +119,248 @@ it is the one axis the synthetic run cannot be trusted on.
 |---|---|
 | Fits | **420** = 7 variants × 4 `wd` × 3 kinds × 5 seeds |
 | Wall time | **2055.7 s** (~34 min) |
-| Environment | Python 3.12.11, **torch 2.8.0+cpu** (the pinned version), numpy 2.0.2 |
+| Environment | Python 3.12.11 (Anaconda, Windows), **torch 2.8.0+cpu**, numpy 2.0.2 |
 | Variants | `L0_raw_rgat1`, `L1_lin3_rgat1`, `L2_lin3_rgat2`, `L1_mlp`, `L1_nograph`, `V1`, `V1_H8` |
 | Grid | `body_wd ∈ {0.1, 1.0, 3.0, 10.0}`, `head_wd = 0.01`, `lr = 3e-3`, `epochs = 20` |
-| Kinds | `noise` (COEF 0.0), `signal` (1.0), `strong` (2.0) |
+| Light dropout | `0.0` on every light variant. `V1` and `V1_H8` use `0.1` |
+| Kinds | `noise` (coefficient 0), `signal` (1), `strong` (2) |
 
-**Artefacts** (all in `_lightrevisedNNdesign/`, hashes in `light-manifest.json`):
+Published files in this directory: `light-results.csv` (420 per-seed rows),
+`light-mse.csv` (84 cell means), `light-summary.md`, `light-manifest.json`.
+`light-manifest.json` hashes the scripts that produced the run. Those hashes
+do not match the committed files. The README lists both.
 
-| File | Purpose |
-|---|---|
-| `light-results.csv` | 420 per-seed rows; complete record |
-| `light-mse.csv` | 84 per-cell rows; raw MSE preserved for retrieval |
-| `light-summary.md` | ranked table, reference rows, commentary |
-| `light-manifest.json` | SHA-256 of script + CSVs + summary, grid, environment, bar |
-| `light_stgnn.py` / `test_light_stgnn.py` / `run_light_synthetic.py` | implementation |
-
-CSV integrity verified: 420 unique `(variant, wd, kind, seed)` rows, no
-duplicates, no missing seeds; `recoverable_share` is null on exactly the 140
-`noise` rows (by design — recoverable is undefined when there is no oracle-OLS
-gap).
+420 unique `(variant, wd, kind, seed)` rows. `recoverable_share` is null on
+the 140 `noise` rows.
 
 ---
 
-## 3. Trust verdict
+## 3. Trust
 
-### 3.1 Harness reproduction — near-exact
+### 3.1 Harness reproduction
 
-| Metric | In-harness V1@0.1 | PR #246 recorded | Δ |
+| Metric | In-harness V1@0.1 | Wave A′ recorded | Δ |
 |---|---:|---:|---:|
 | strong recoverable | 0.0971 | 0.0978 | **−0.0007** |
 | mid recoverable | −0.0119 | −0.0125 | **+0.0006** |
 | noise ratio | 1.0338 | 1.0334 | **+0.0004** |
 
-This is a near-exact reproduction. It is the strongest evidence the run is
-valid.
+The in-harness `V1` agrees with Wave A′ within 0.0008 on all three metrics.
+That is why the screen can be compared with Wave A′. It does not make the
+fold arrays byte-identical.
 
-### 3.2 Gap 1 — fold fingerprint hash mismatches
+### 3.2 Fold fingerprint
 
-The plan's Step 2 test 6 skipped (per plan) because
-`paired-manifest.json` has no `fold_combined_sha256` key. The recorded nested
-hash and the freshly computed one differ:
+`paired-manifest.json` stores the pinned-image fingerprint at
+`fold_fingerprints.noise_seed0.combined` = `4dc9982e…`. The screen's own
+`make_fold`, on the Windows environment that ran it, produced `4bb4efdf…`.
+That value is what `light-results.csv` records. The gap is the environment.
+This amendment does not close it, and it does not rewrite either hash.
+`test_06_fold_fingerprint_parity` compares a live `make_fold(0, "noise")`
+with `4dc9982e…`. That passes in the pinned image and fails on the Windows
+environment that produced the screen.
 
-- recorded `fold_fingerprints.noise_seed0.combined` = `4dc9982e…`
-- current `make_fold` = `4bb4efdf…`
+### 3.3 Tests
 
-**Interpretation: suggests definitional, not data — but this is unproven.** A
-±0.0007 reproduction on three metrics makes a data difference very unlikely:
-if the folds differed materially, V1 could not land that close. But matching
-V1 does **not** prove the arrays are byte-identical, and the recorded manifest
-came from an uncommitted generator, so the hash definitions are not known to
-be comparable.
-
-**Action before any downstream decision:** explain the difference and record
-the explanation. Do not treat the run as invalid — the reproduction is the
-higher-quality evidence — but do not record the mismatch as resolved until the
-hash definitions are reconciled.
-
-### 3.3 Gap 2 — unit-test result was not in the manifest
-
-The plan required the 11 contract tests at 100% pass (Step 4 item 1). They
-**passed before the sweep**, and a transcript copy now exists at
-`test-light-stgnn.log`. What was missing is the record: the log is **not**
-referenced in `light-manifest.json`, and the tests were not re-run after the
-sweep.
-
-This is a weaker gap than "unverified harness" — the tests did pass. It is
-still a provenance defect: a reader of the manifest cannot see that they ran.
-
-**Action:** add the `test-light-stgnn.log` SHA-256 to `light-manifest.json`,
-and re-run the tests once to confirm the committed code still passes. This is
-a provenance requirement, not a formality.
+The contract tests live in `tests/tooling/test_d066_light_stgnn.py`. No
+`test-light-stgnn.log` was committed, and `light-manifest.json` does not
+reference one. Re-run the file on the committed code; do not treat a missing
+transcript as a passed run.
 
 ---
 
 ## 4. Results readout
 
-Bar: `V1@wd=0.1` noise ratio = **1.0338**. 21 of 28 cells pass.
+The tables below are the screen. The `V1@0.1` bar (1.0338) and the absolute
+`≤ 1.02` column are diagnostics (§1.1). They do not select the architecture
+or `wd`.
 
-### 4.1 The head-to-head at production decay (`wd = 0.1`)
+### 4.1 Head-to-head at `wd = 0.1`
 
-| Variant | mid rec | strong rec | noise ratio | excess vs bar | filter | params | params/row |
-|---|---:|---:|---:|---:|---|---:|---:|
-| `L0_raw_rgat1` | **0.3565** [0.214, 0.439] | 0.2823 [0.154, 0.343] | 1.0357 [1.005, 1.131] | **+0.0019** | ❌ | 199 | 1.83 |
-| `L1_lin3_rgat1` | 0.2145 [0.068, 0.281] | 0.3614 [0.306, 0.392] | 1.0599 | **+0.0261** | ❌ | 481 | 4.41 |
-| `L2_lin3_rgat2` | 0.2447 [0.002, 0.349] | **0.4167** [0.368, 0.452] | 1.1008 | **+0.0670** | ❌ | 793 | 7.28 |
-| `L1_mlp` | 0.1742 | 0.2815 | 1.0346 | **+0.0008** | ❌ | 609 | 5.59 |
-| `L1_nograph` | −0.0001 | −0.0001 | 0.9997 | −0.0341 | ✅ | 481 | 4.41 |
-| `V1` (incumbent) | −0.0119 [−0.072, 0.010] | 0.0971 [0.060, 0.164] | 1.0338 | 0.0000 | ✅ (the bar) | 5,473 | 50.21 |
-| `V1_H8` | 0.0005 | 0.0086 | 1.0008 | −0.0330 | ✅ | 1,521 | 13.95 |
+| Variant | mid rec | strong rec | noise ratio | excess vs 1.0338 | params |
+|---|---:|---:|---:|---:|---:|
+| `L0_raw_rgat1` | **0.3565** [0.214, 0.439] | 0.2823 [0.154, 0.343] | 1.0357 [1.005, 1.131] | +0.0019 | 199 |
+| `L1_lin3_rgat1` | 0.2145 [0.068, 0.281] | 0.3614 [0.306, 0.392] | 1.0599 | +0.0261 | 481 |
+| `L2_lin3_rgat2` | 0.2447 [0.002, 0.349] | **0.4167** [0.368, 0.452] | 1.1008 | +0.0670 | 793 |
+| `L1_mlp` | 0.1742 | 0.2815 | 1.0346 | +0.0008 | 609 |
+| `L1_nograph` | −0.0001 | −0.0001 | 0.9997 | −0.0341 | 481 |
+| `V1` | −0.0119 [−0.072, 0.010] | 0.0971 [0.060, 0.164] | 1.0338 | 0 | 5,473 |
+| `V1_H8` | 0.0005 | 0.0086 | 1.0008 | −0.0330 | 1,521 |
 
-Two readings side by side:
+Every graph-bearing light variant beats `V1` on mid and on strong at this
+decay. `L1_nograph` and `V1_H8` pass the diagnostic noise bar and recover
+about nothing. The per-seed reading of the `L1` noise gap is in §1.2, not in
+the excess column alone.
 
-- **On signal:** every graph-bearing light variant beats V1. `L0` leads mid
-  (+0.37 over V1); `L2` leads strong (+0.32).
-- **On noise:** every architecture that recovers signal is noisier than V1;
-  every architecture that passes the noise bar (`L1_nograph`, `V1_H8`)
-  recovers **nothing**. The size of the noise penalty differs sharply —
-  `L0` and `L1_mlp` by under 0.002, `L1` by 0.026, `L2` by 0.067.
+### 4.2 Cells that clear a diagnostic noise bar and still recover signal
 
-**At `wd = 0.1` there is no point that both beats V1 on signal and passes the
-noise bar.** The frontier is real and the trade is steep. **It is not,
-however, a global impossibility** — see §4.6: `L0@1` and `L0@3` do both.
-
-### 4.2 The noise filter: a false cliff for `L0` and `L1_mlp`, real for `L1` and `L2`
-
-The excess over the bar is **not one number**:
-
-| Variant | Excess | Read |
-|---|---:|---|
-| `L1_mlp` | +0.0008 | Inside seed noise — not a failure |
-| `L0_raw_rgat1` | +0.0019 | Inside seed noise — not a failure |
-| `L1_lin3_rgat1` | +0.0261 | **Material** — ~13× larger than `L0`'s |
-| `L2_lin3_rgat2` | +0.0670 | **Material** — ~35× larger |
-
-For **`L0`**, the argument is strong: it "fails" by **0.0019** against a seed
-spread of ~0.05–0.13, while its mid win over V1 (+0.37) is separated by
-**0.20 with no range overlap**. A discrete pass/fail at 1.0338 is passing
-judgment on the fifth decimal of a quantity measured to the second, and the
-filter would reject a real signal gain on a difference that is itself
-statistical noise. **The same defence does not extend to `L1` or `L2`** — a
-0.026 or 0.067 excess is a genuine noise cost and must be stated as one.
-
-So: do not let the ❌ column alone drive the decision, but do not treat all
-four ❌ cells as equivalent either. Two are rounding; two are real.
-
-### 4.3 Attribution deltas at `wd = 0.1` (the only single-variable contrasts)
-
-| Contrast | Δ mid rec | Separable from seed noise? |
-|---|---:|---|
-| `L1_mlp` − `L1_lin3_rgat1` (decoder class) | −0.0403 | **No** — ranges overlap |
-| `L1_lin3_rgat1` − `L1_nograph` (graph) | **+0.2146** | **Yes** |
-| `L1_lin3_rgat1` − `L2_lin3_rgat2` (R-GAT depth) | −0.0302 | **No** — ranges overlap |
-
-- **The graph is the only separable contributor.** The entire learned signal
-  travels through the R-GAT channel.
-- **Decoder nonlinearity does not matter.** The MLP is not the binding
-  constraint; PR #246's `23% → 10%` MLP squeeze is not where signal dies.
-- **R-GAT depth does not matter.** One layer suffices.
-
-**Not a controlled contrast: `L0` vs `L1`.** This pair changes **both** the
-lag window and the hidden width (`L0` is identity, `H=6`; `L1` is `lags=3`,
-`H=8`), and their seed ranges overlap on mid and strong. The evidence that the
-TCN encoder is lossy is **directional** — V1's mid recoverable is negative
-while every light variant's is positive, a gap far larger than any seed spread
-— but it is a **package** contrast against V1, not a clean encoder ablation.
-No cell in this run isolates the encoder alone.
-
-### 4.4 `L1_nograph ≡ OLS` — expected and diagnostic
-
-`L1_nograph` reproduces OLS to four decimals at **every** `wd` (0.1 through
-10), and its decoder output is **~53× smaller** than the same architecture
-with the graph at `wd=0.1` on `signal` (`g_test_abs` **0.0011** vs **0.0578**).
-
-This is not a bug. The synthetic signal is the **neighbour term**, reachable
-only through the graph. Without the graph the decoder has nothing to learn
-beyond the AR head, which is already OLS-equivalent. It is a *consistency
-check*, not a discovery — and it is the cleanest confirmation that the graph
-channel is doing the only real work on this generator.
-
-### 4.5 Weight decay is monotone and blunt
-
-Higher `wd` kills noise **and** signal together, in every variant. V1 itself
-collapses to OLS by `wd = 3` (mid −0.0119 → −0.0063 → +0.0004 → +0.0001).
-
-**There is no weight decay that keeps the signal without the noise.** `wd`
-acts on `g`, which bundles signal and noise inseparably. The only place to
-separate them is **upstream** — graph sparsity or aggregation — not downstream
-in the decay.
-
-**Several cells, not one, combine real signal recovery with an absolute
-`≤ 1.02` noise ratio:**
+Absolute noise ratio `≤ 1.02`:
 
 | Cell | mid rec | strong rec | noise |
 |---|---:|---:|---:|
-| `L0@wd=10` | **0.1735** | 0.1331 | 1.0082 |
-| `L1_mlp@wd=3` | 0.1212 | **0.1969** | 1.0131 |
+| `L0@wd=10` | 0.1735 | 0.1331 | 1.0082 |
+| `L1_mlp@wd=3` | 0.1212 | 0.1969 | 1.0131 |
 | `L2@wd=10` | 0.0830 | 0.1192 | 1.0058 |
 | `L1_lin3_rgat1@wd=10` | 0.0823 | 0.1327 | 1.0044 |
+| `L1_mlp@wd=10` | 0.0450 | 0.0741 | 0.9994 |
 
-(`L1_nograph` and `V1_H8` also pass the absolute bar at every `wd`, but
-recover ≈0 — they are not signal-bearing.)
+`L0@wd=1` (mid 0.3351, noise 1.0320) and `L0@wd=3` (mid 0.2914, noise 1.0246)
+beat `V1` on mid and sit under the 1.0338 diagnostic. They do not clear
+`≤ 1.02`. These cells are evidence about the dial. They are not candidates.
+`L0` has no validation slot unless the lag gate adds one.
 
-So the frontier **does** retain reduced signal at acceptable noise — it is
-steep, not impassable. But the retained signal is roughly **half** its
-`wd = 0.1` value at best (`L0` 0.3565 → 0.1735), and the ordering of cells
-changes with `wd`, which is why `wd` must be pinned rather than tuned on the
-synthetic result.
+### 4.3 `L1_nograph` matches OLS
 
-### 4.6 The V1-relative bar is not a global veto
-
-Two cells beat V1 on mid **and** clear the V1-relative filter, contradicting a
-reading of §4.1 that "nothing does both":
-
-| Cell | mid rec | noise | vs bar |
-|---|---:|---:|---|
-| `L0@wd=1` | **0.3351** | 1.0320 | ✅ (−0.0018) |
-| `L0@wd=3` | 0.2914 | 1.0246 | ✅ (−0.0092) |
-
-Both are well above V1's −0.0119 mid and both sit below the 1.0338 bar. The
-§4.1 statement holds **at `wd = 0.1` only**; at higher decay `L0` clears both
-criteria. This is a further reason the 0.0019 "failure" at `wd = 0.1` should
-not be treated as disqualifying — the same architecture passes cleanly one
-step away.
+`L1_nograph` reproduces OLS across `wd` 0.1 through 10. On `signal` at
+`wd=0.1`, its all-node mean `|g|` is 0.0011 against 0.0578 for `L1`. That
+figure is the 30-node mean, not CPI-only `|g|`. The neighbour term is the
+only planted signal, and it is reachable only through the graph. The check
+confirms the graph channel on this generator. It does not answer Arm 4/5 on
+real data.
 
 ---
 
-## 5. The temporal blind spot — the correction that must be absorbed
+## 5. Lag window
 
-### 5.1 What it is
+`y` depends on the neighbour at the origin step. A contemporaneous generator
+cannot punish an encoder that ignores history.
 
-The synthetic generator makes `y` a function of CPI's own features **plus a
-current-month neighbour term**, and the oracle regresses on
-`[1, f_own, f_nbr]`. The signal is therefore **contemporaneous
-cross-section**.
+`lags=L` reads delays `0 … L−1` (L steps ending at the origin).
 
-The lag window is how many months of each node's history enter the graph:
-
-| Variant | Encoder | Lag window into the graph |
+| Variant | Encoder | Delays that reach the graph |
 |---|---|---|
-| `V1` | TCN, dilations (1,2,4,8) | **24–31 months** |
-| `L1_lin3_rgat1` | `LagLinearEncoder(lags=3)` | **3 months** |
-| `L0_raw_rgat1` | identity (`lags=1`) | **0 months (current month only)** |
+| `V1` | TCN, dilations (1, 2, 4, 8) | up to 24–31 steps |
+| `L1_lin3_rgat1` | `LagLinearEncoder(lags=3)` | **0, 1, and 2** |
+| `L0_raw_rgat1` | identity (`lags=1`) | **0 only** |
 
-CPI's **own** history is safe in every variant — the AR head carries
-`d0,d1,d2, c6/c12, sd12, Fourier`. The blind spot is exclusively the
-**cross-series channel**: other nodes' histories reaching CPI through the
-graph.
-
-### 5.2 Why the synthetic run cannot see it
-
-The synthetic task has **no lagged signal to hide**. A generator whose truth
-is contemporaneous cannot punish an architecture that ignores history. So:
-
-- "The encoder is the bottleneck" is **half true**: the TCN is lossy (PR #246
-  confirmed), but replacing it with 1–3 lags trades encoder loss for a **lag
-  blind spot** the generator is structurally incapable of detecting.
-- `L0`'s synthetic win is therefore **partly an artefact** of the generator,
-  not evidence that zero temporal context is right for real CPI.
-
-On real data, cross-series transmission is lagged (energy → CPI, rates →
-activity, over 6–12 months). A 3-month window — let alone zero — may be far
-too short.
-
-### 5.3 Why L0 cannot be fixed on this axis
-
-`L0`'s identity encoder **freezes `lags=1` and `H=6`** — there is no lag knob
-and no width knob. The levers it does have are `dropout` (swept `{0.1, 0.0}`),
-`lr` (tuned as v1 did) and `wd` (pinned at 0.1). **None of those three touches
-the temporal channel.** Dropping out attention weights, re-scaling the step
-size, or shrinking `g` toward zero cannot give the graph access to a month it
-never receives.
-
-So the statement is not "nothing in `L0` is tunable" — it is that **nothing
-tunable in `L0` can widen the lag window.** **Selecting `L0` means committing
-to zero temporal context with no validation lever on it.**
-
-Only `L1` (or a mid-lag variant) can have its lag window swept in validation.
-This is a decisive, concrete reason `L1` is the primary candidate.
+CPI's own history is in the AR head on every variant. The blind spot is other
+nodes' history. `L0` cannot widen that window: identity fixes `lags=1` and
+`H=6`. `L1`'s validation grid `{3, 6, 12}` covers maximum delays 2, 5, and
+11, not 3, 6, and 12.
 
 ---
 
-## 6. What the synthetic run can and cannot support
+## 6. What the screen can support
 
-**Can support (portable):**
+1. In-harness `V1` matches Wave A′ within 0.0008.
+2. At matched `wd=0.1`, the linear decoder beats the MLP on strong in 5/5.
+   The MLP is quieter in 4/5. The linear decoder is the pin. The MLP is out.
+3. A second R-GAT layer adds strong recovery in 5/5 and noise in 4/5, on a
+   graph with no 2-hop path. One layer is the pin. `L2` is out.
+4. The graph channel carries the planted signal (`L1` minus `L1_nograph`,
+   5/5 on mid and strong).
+5. Under the frozen 20-step budget, `L1` beats `V1` on mid and strong in 5/5.
+   The TCN sentence stops there until the budget gate.
+6. `wd` moves signal and noise together inside a variant. It is a validation
+   knob, not a cell the screen pre-commits.
 
-1. The harness is sound (V1 ±0.0007).
-2. Decoder nonlinearity is irrelevant — drop it from v2.
-3. R-GAT depth is irrelevant — pin one layer in v2.
-4. The TCN is a bottleneck — replacing it is justified **directionally**
-   (V1's mid recoverable is negative; every light variant's is positive, a gap
-   far larger than any seed spread). This is a **package** contrast against
-   V1, not a controlled encoder ablation: `L0` vs `L1` changes lags **and**
-   width, and their seed ranges overlap on mid and strong.
-5. The light family recovers more synthetic signal than V1 at `wd = 0.1` — but
-   the noise cost is **per-variant, not uniform**: `L1_mlp` +0.0008,
-   `L0` +0.0019, `L1` +0.0261, `L2` +0.0670. Do not describe the family as
-   "roughly equal noise."
-6. Several cells retain real signal at an absolute `≤ 1.02` noise ratio
-   (`L0@10`, `L1_mlp@3`, `L2@10`, `L1@10`), and `L0@1` / `L0@3` beat V1 on mid
-   **and** clear the V1-relative bar (§4.5, §4.6).
-
-**Cannot support (must not be claimed):**
-
-1. That the light model forecasts **real CPI** better. `B = 109`, synthetic
-   generator, known oracle.
-2. That `dropout = 0.0` is safe on real data. No single-variable dropout
-   evidence exists; real data has a generalization gap synthetic lacks.
-3. That the **graph** adds value on real data. The generator puts the signal
-   in the neighbour channel by construction, so the graph is guaranteed to
-   matter here. Real-data graph value is the **Arm 4/5** question, answered
-   separately.
-4. That any specific lag window is correct. The generator is contemporaneous;
-   the window is the least trustworthy axis.
-5. That `L0` is better than `L1` on real data. `L0`'s edge is partly an
-   artefact.
-6. That the fold arrays are **byte-identical** to PR #246's. V1 reproduces to
-   ±0.0007, which makes a material data difference very unlikely, but the hash
-   mismatch is unexplained and the recorded manifest came from an uncommitted
-   generator.
-7. That the 11 contract tests were re-run **after** the sweep. They passed
-   before it; the transcript exists at `test-light-stgnn.log` but is not
-   referenced in `light-manifest.json`.
+It cannot support a claim about real CPI, a real-data graph effect, a correct
+lag window, byte-identical folds across the Windows run and the pinned image,
+or a CPI-only reading of `g_test_abs`.
 
 ---
 
-## 7. Recommendation — the v2 "chisel" probe
+## 7. Validation surface
 
-### 7.1 Candidates: trim seven → two (plus the incumbent)
+One model, `L1_lin3_rgat1`. The screen's light cells used dropout 0.0 and
+`hidden=8`. Validation adds dropout 0.1 and the widths below. `hidden=8` is
+the screened width. `6` and `16` were not screened on `L1`.
 
-| Role | Variant | Params | Position |
-|---|---|---|---|
-| Reference | `V1` | 5,473 | incumbent; v2 must beat it |
-| **Primary** | `L1_lin3_rgat1` | 481 | conservative; retains a minimal temporal channel |
-| **Aggressive** | `L0_raw_rgat1` | 199 | synthetic-optimal; temporally blind |
-
-Dropped and why:
-
-- `L2_lin3_rgat2` — depth is a settled red herring **and** it carries the
-  largest noise penalty of the family (+0.0670). Its mid/strong point
-  estimates are higher than `L1`'s, but the mid gap (−0.0302) is inside seed
-  noise and the ranges overlap heavily ([0.002, 0.349] vs [0.068, 0.281]).
-  L1 therefore dominates it on the two settled axes (noise, capacity) while
-  the signal difference is a coin flip. **If you want it settled on real
-  data, carry L2 as an optional third candidate** — depth is the cheapest knob
-  to sweep, and this run cannot exclude a small real advantage on `strong`.
-- `L1_mlp` — decoder nonlinearity is a settled red herring, **and** it is
-  dominated: worse on both mid (0.1742 vs 0.2145) and strong (0.2815 vs
-  0.3614) than `L1`, with +128 params, and its only gain (noise +0.0008 vs
-  +0.0261) is inside the seed spread.
-- `L1_nograph` — no-graph control; belongs to the **Arm 5** rerun, not the
-  architecture probe.
-- `V1_H8` — capacity control; served its purpose in the synthetic run, not
-  needed in v2.
-
-### 7.2 Optional addition: a mid-lag variant
-
-Add one light variant with `lags ∈ {6, 12}`. The synthetic run cannot see
-lagged transmission; this is the only new knob, and it exists precisely so v2
-validation can discover that real CPI needs more than 3 months of neighbour
-history. Without it, you will not know until the test run — too late.
-
-### 7.3 What "all else equal as v1" actually requires
-
-| Axis | Decision | Reason |
+| Hyperparameter | Sweep | Fixed? |
 |---|---|---|
-| `wd` | **Pin 0.1** (production value, D-064) | The `L0`/`L1_mlp` noise excess (0.002) is inside seed noise, and `L0@1`/`L0@3` beat V1 **and** clear the bar. But `L1`'s excess is +0.026 and `L2`'s +0.067 — carry that noise cost knowingly. No `wd` change is justified from synthetic evidence |
-| dropout | **0.1 for the head-to-head** (ablate 0.0 inside v2 if desired) | v1 runs 0.1; keep the regularization axis equal; real data has a generalization gap |
-| `lr` | **Tuned in validation** | v1 tuned lr (D-051); v2 must, too |
-| validation | **Re-run fully** | v2 is a new model; it needs its own hyperparameter selection |
-| Arm 4/5 | **Re-run for v2** | Same logic as v1 — this is the graph-value answer, separate from the architecture probe |
+| `wd` | `{0.1, 1.0, 3.0}` | no |
+| `lags` | `{3, 6, 12}` (max delays 2, 5, 11) | no |
+| `hidden` | `{6, 8, 16}` | no |
+| dropout | `{0.1, 0.0}` | no |
+| `lr` | registered sweep | no |
+| R-GAT layers | 1 | yes |
+| decoder | linear | yes |
+| `head_wd` | 0.01 | yes |
+| `epochs` | 20 | yes, unless §9 holds the promotion |
 
-**Do not re-sweep in v2:** R-GAT depth (pin 1), decoder class (pin linear),
-`head_wd = 0.01`, `epochs = 20`. The synthetic run settled these.
+Selection uses the registered validation metric. Freeze, then test once.
 
----
-
-## 8. v2 validation — exactly what must be tuned
-
-This is the hyperparameter surface for the v2 validation run, **per variant**.
-Selection happens on validation, before freeze, never on test — the same
-protocol v1 used (D-051: "only lr, width, dropout and λ are tuned").
-
-### 8.1 `L1_lin3_rgat1` (primary) — four tunables
-
-| Hyperparameter | Values to sweep | Note |
-|---|---|---|
-| **`lags`** (lag window) | **`{3, 6, 12}`** | **The blind-spot knob.** 3 is synthetic-tested; 6/12 untested. This is the sweep that matters most |
-| **`hidden` (H)** | **`{6, 8, 16}`** | Width knob; 8 is synthetic-tested |
-| **dropout** | **`{0.1, 0.0}`** | 0.1 recommended to match v1; 0.0 is synthetic-tested |
-| **`lr`** | tuned as v1 did | v1 tuned lr; replicate the protocol |
-
-**Fixed (do not tune):** `wd = 0.1`, `head_wd = 0.01`, `epochs = 20`,
-1-layer R-GAT, linear decoder.
-
-### 8.2 `L0_raw_rgat1` (aggressive) — effectively fixed
-
-The identity encoder forces `lags = 1, H = 6`. Therefore:
-
-| Hyperparameter | Value | Note |
-|---|---|---|
-| `lags` | **1 (fixed)** | identity; no knob |
-| `hidden` | **6 (fixed)** | identity; no knob |
-| dropout | `{0.1, 0.0}` | only architecture-adjacent lever |
-| `lr` | tuned as v1 did | |
-| `wd` | 0.1 (pinned) | |
-
-**Consequence:** `L0` cannot be tuned on the temporal blind spot at all. If
-you want any validation control over the lag window, `L1` (or a mid-lag
-variant) **must** be in the candidate set. `L0` alone commits you to zero
-temporal context with no way back.
-
-### 8.3 Selection metric
-
-Pick by the registered validation metric v1 used (MASE / the validation-run
-headline), on the validation folds, for the architecture probe. Freeze the
-winning configuration, then run test **once**. No test-set tuning.
+`L1_nograph` is the Arm 5 control, not an architecture candidate. `V1_H8`
+was the capacity control on this screen and is not carried forward.
 
 ---
 
-## 9. Operational scope — what promotion costs
+## 8. What promotion will cost, after Part 2
 
-Promotion is a real `src/abacus_core/model` change, not a notebook-local
-tweak:
-
-1. **Move code into `src/abacus_core/model/`.** `LagLinearEncoder`,
-   `LinearDecoder`, `LightRGATStack`, `build_light_stgnn` move from
-   `_lightrevisedNNdesign/light_stgnn.py`. Notebooks call functions; they do
-   not define them (repo rule).
-2. **Top-level `src` edit stales every `data/derived-v5/*.manifest.json`** →
-   fresh `materialize --output-root`, never a hand-patched hash.
-3. **Registration:** new freeze (`freeze_id` suffixed `-v2`), a D/DU row
-   disclosing the architecture change and the synthetic evidence, and the
-   prereg snapshot discipline.
-4. **Docs + tests + gitignore:** `docs/module-reference.md` for every public
-   name, unit tests, `.gitignore` negations (deny-all `*`), and the full
-   pre-push gate (`reviewing-code`, `documenting-code`, `finding-dead-code`).
+Not in this amendment. When the lock survives Part 2, promotion is a
+`src/abacus_core/model` change: move `LagLinearEncoder`, `LinearDecoder`,
+`LightRGATStack`, and the factory; regenerate `data/derived-v5` into a fresh
+output root; register a new freeze and a D/DU row; document every public name.
 
 ---
 
-## 10. Artifact & provenance checklist (before any downstream work)
+## 9. Part 2 — not run
 
-- [ ] Explain the **fingerprint hash mismatch** (definitional vs data) and
-      record the reconciliation. A ±0.0007 reproduction argues definitional but
-      does not prove it — do not mark resolved until the hash definitions are
-      compared.
-- [ ] Re-run `test_light_stgnn.py` once on the committed code and record the
-      result. The pre-sweep transcript exists at `test-light-stgnn.log`; what
-      is missing is a run **after** the sweep and a manifest reference.
-- [ ] Append the `test-light-stgnn.log` SHA-256 to `light-manifest.json` so a
-      reader can see the tests ran.
-- [ ] Confirm `light-manifest.json` hashes still match the three CSVs and the
-      summary after any re-run.
-- [ ] Record the **decision of record** (which variant, if any, is promoted)
-      in the plan, with the owner's explicit confirmation — not in this readout.
-- [ ] When promotion happens, capture the v2 freeze id, the D/DU row id, the
-      new manifest digests, and the validation selection in one place so the
-      v2 run is reproducible from the same evidence this file provides.
+These gates run after this interim lock. Either one can amend §1. Rule 3
+dominates rule 1: if `L1` fails inside its window, the gate stops, including
+when `L0` only ties it at zero.
+
+### 9.1 Lagged neighbour
+
+Change only the outcome term, to `coef * nbr[t−k]`, and point the oracle
+neighbour column at the same lag. Leave `x[:, :, NBR, 0]` as the raw series.
+`k=0` stays the current generator, so existing folds are unchanged in the
+environment that built them. `k ∈ {1, 2, 6}`: delays 1 and 2 are inside
+`L1`'s kernel, delay 6 is outside it.
+
+Cells: `L0`, `L1`, `V1`. `wd ∈ {0.1, 1.0}`. Kinds: `noise`, `signal`,
+`strong`. Seeds 0–4. 270 fits. Log `g_cpi_abs = mean(|g[:, CPI]|)`.
+
+The **signal** kind decides. Its neighbour is iid, so a blind model cannot
+ride `nbr[t]` onto `nbr[t−k]`. The strong kind is AR(1) with ρ = 0.9, and a
+blind `L0` still correlates with the lagged neighbour at `0.9^k`. The noise
+kind has coefficient 0 and decides nothing.
+
+On the signal kind, per seed, recoverable share:
+
+1. Add `L0` to validation only if it beats or ties `L1` at both `k=1` and
+   `k=2`, in a majority of the five seeds at each. Its surface would be `wd`,
+   dropout, and `lr`, with no `lags` or `hidden` knob.
+2. Any other `L0` pattern, including a split across `k=1` and `k=2`, leaves
+   `L0` dropped.
+3. If `L1` loses its recovery at `k=1` or `k=2`, stop. The encoder failed
+   inside its own window. Do not add `L0` on a tie, including a 0=0 tie.
+4. `L1` recovering at `k=1` and `k=2` and failing at `k=6` is the window
+   working. The lags grid does not change.
+5. `L1` recovering at `k=6` on the signal kind stops the gate. Treat that as
+   leakage or a bug.
+
+### 9.2 Budget
+
+`V1@0.1` and `L1@0.1`, seeds 0–4, all three kinds. Four runs: each model at
+200 epochs with `lr=3e-3`, and each model at 20 epochs with `lr=3e-2`. 120
+fits. Score the last epoch, and keep the epoch curve.
+
+Screen baselines at 20 epochs and `lr=3e-3`: mid recovery 0.2145 versus
+−0.0119, strong 0.3614 versus 0.0971.
+
+Hold the light direction only if, on final weights, `V1` matches or beats
+`L1` on mid or on strong in a majority of the five seeds. A smaller `L1`
+lead confirms §1. A diverged `lr=3e-2` run is uninformative, not a hold. A
+peak mid-curve that is gone by the last epoch is not a hold. The last-epoch
+rule is the decision. The curve is the record of it.
 
 ---
 
-## 11. Downstream sequence (suggested)
+## 10. Provenance already recorded
 
-1. Close the two provenance gaps (§3.2, §3.3).
-2. Owner confirms promotion of `L1` (primary) + `L0` (aggressive) + optional
-   mid-lag variant.
-3. Implement in `src/abacus_core/model/`, regenerate manifests, register
-   freeze + D row.
-4. **v2 validation:** sweep §8 surfaces; select; freeze.
-5. **v2 test:** run once.
-6. **v2 Arm 4/5 rerun:** answer the graph-value question for v2, mirroring
-   the v1 Arm 4/5 logic.
+- Windows `make_fold` fingerprint `4bb4efdf…` versus pinned-image
+  `4dc9982e…`, with in-harness `V1` inside 0.0008. Not reconciled.
+- `light-manifest.json` keeps the hashes of the scripts and the summary as
+  the run wrote them. The committed files differ. CSV byte hashes still match
+  that manifest. See the README.
+- `g_test_abs` is all-node. `g_cpi_abs` waits on Part 2.
+- The budget comment is open until §9.2.
 
 ---
 
-## 12. One-line answer
+## 11. One-line answer
 
-Promote **`L1_lin3_rgat1`** (with `L0_raw_rgat1` as the aggressive twin) as
-the v2 chisel — a real-data probe, never a settled claim — and keep the
-**lag window** as a v2-validation decision, because it is the one axis this
-synthetic run is structurally incapable of measuring.
+Interim v2 architecture: **`L1_lin3_rgat1`**, one R-GAT layer, linear
+decoder, `wd` and the lag window chosen in validation. `L0` stays out unless
+the lag gate adds it. The budget gate can still hold this promotion.

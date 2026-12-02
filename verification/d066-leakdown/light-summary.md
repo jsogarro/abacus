@@ -1,5 +1,7 @@
 # Light ST-GNN local synthetic summary
 
+The V1-relative filter below is the screen's own diagnostic. It does not select `wd` or the architecture. The interim lock is `readoutrecommendation.md`: `L1_lin3_rgat1`, `wd` unpinned, `L0` provisional.
+
 **Noise filter bar:** V1@wd=0.1 noise ratio = 1.0338 (in-harness, this run). A cell passes when its 5-seed mean noise ratio is at or below this number.
 
 Wall time: 2055.7s. Fits: 420. Filter cleared by 21 of 28 cells.
@@ -65,13 +67,14 @@ In-harness V1@wd=0.1 (this run): strong 0.0971 [0.0599, 0.1639], mid -0.0119 [-0
 ### 4.4 Commentary
 
 1. Leading cell is challenger `L0_raw_rgat1` at wd=0.1. Vs in-harness V1@0.1: mid +0.3684 (0.3565 [0.2141, 0.4391] vs -0.0119 [-0.0723, 0.0098]), strong +0.1852 (0.2823 [0.1542, 0.3433] vs 0.0971 [0.0599, 0.1639]). Filter ❌.
-2. The top two cells **overlap on mid rec seed ranges** (L0_raw_rgat1@0.1 0.3565 [0.2141, 0.4391] vs L0_raw_rgat1@1 0.3351 [0.2014, 0.4122]). The ranking cannot separate them; nominate neither.
+2. Top two cells, per seed (`L0_raw_rgat1`@0.1 minus `L0_raw_rgat1`@1): mid mean +0.0214, 5/5 positive, min +0.0128, max +0.0268; strong mean +0.0176, 5/5 positive, min +0.0075, max +0.0219; noise ratio mean +0.0037, 5/5 positive, min +0.0002, max +0.0127. Separability is this within-seed difference, not whether the five-seed ranges overlap. This does not promote `L0`.
 3. Capacity: leader `L0_raw_rgat1` has 199 params (1.83 per row) vs V1 50.21 per row (~41 from Part 1) and V1_H8 13.95 per row (~13).
 4. Package caveat: the headline V1-vs-light comparison moves encoder depth, hidden width, decoder nonlinearity **and dropout** (0.1 on V1/V1_H8, 0.0 on light). It is a package comparison. Only L1_mlp vs L1_lin3_rgat1 (decoder), L1_lin3_rgat1 vs L1_nograph (graph), and L1_lin3_rgat1 vs L2_lin3_rgat2 (R-GAT depth) are single-variable.
-5. Attribution deltas at wd=0.1 (equal decay):
-   - L1_mlp − L1_lin3_rgat1 at wd=0.1: mid rec -0.0403 (0.1742 [0.0811, 0.2178] vs 0.2145 [0.0684, 0.2809]); the gap overlaps the seed ranges.
-   - L1_lin3_rgat1 − L1_nograph at wd=0.1: mid rec +0.2146 (0.2145 [0.0684, 0.2809] vs -0.0001 [-0.0008, 0.0003]); the gap is larger than the seed ranges.
-   - L1_lin3_rgat1 − L2_lin3_rgat2 at wd=0.1: mid rec -0.0302 (0.2145 [0.0684, 0.2809] vs 0.2447 [0.0020, 0.3494]); the gap overlaps the seed ranges.
+5. Attribution at wd=0.1, per seed (left minus right; mean, sign count, min, max). Range overlap is not the separability test.
+   - L1_mlp minus L1_lin3_rgat1 (decoder): mid mean -0.0403, 1/5 positive, min -0.0871, max +0.0127; strong mean -0.0799, 0/5 positive, min -0.1358, max -0.0577; noise mean -0.0253, 4/5 negative, min -0.0592, max +0.0010.
+   - L1_lin3_rgat1 minus L1_nograph (graph): mid mean +0.2146, 5/5 positive, min +0.0681, max +0.2806; strong mean +0.3615, 5/5 positive, min +0.3060, max +0.3927; noise mean +0.0602, 4/5 positive, min -0.0013, max +0.1361.
+   - L2_lin3_rgat2 minus L1_lin3_rgat1 (R-GAT depth): mid mean +0.0302, 3/5 positive, min -0.0663, max +0.0959; strong mean +0.0552, 5/5 positive, min +0.0389, max +0.0618; noise mean +0.0409, 4/5 positive, min -0.0050, max +0.1405.
+   - Same-wd noise: 15 of 16 graph-bearing cells (L0, L1, L2, L1_mlp at four decays) are noisier than V1 at the matched decay. The exception is L1_mlp@10.
 6. Same-wd reading for the leading challenger: noise vs V1 at wd=0.1 is ❌ (leader 1.0357 [1.0047, 1.1309]).
 7. Filter: 21 cell(s) at or below V1@wd=0.1. Diagnostic `vs 1.02` is not the filter; V1's recorded 1.0334 fails it too.
 

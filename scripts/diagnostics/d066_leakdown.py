@@ -746,6 +746,9 @@ def _probe_model_stages(
     r_train = ctx.fold.y_train - ctx.ols_start_train
     rep_tr = _extract_representations(model, active_head, ctx.fold.x_train, ctx.fold.f_train)
     rep_te = _extract_representations(model, active_head, ctx.fold.x_test, ctx.fold.f_test)
+    # B1 is NBR channel 0 only (the neighbour series, all 31 steps). B2's TCN sees
+    # all six NBR channels: 0 is that series, 1 is the present flag, and 2–5 are
+    # the generator's N(0, 1) draws. The B1→B2 drop mixes those extra inputs in.
     rep_tr["B1_input"] = ctx.fold.x_train[:, :, syn.NBR, 0].detach().cpu().numpy().astype(np.float64)
     rep_te["B1_input"] = ctx.fold.x_test[:, :, syn.NBR, 0].detach().cpu().numpy().astype(np.float64)
     target_scale = float(model.target_scale[0])

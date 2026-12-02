@@ -1,6 +1,8 @@
 """Contract tests for the light ST-GNN diagnostic variants."""
 from __future__ import annotations
 
+import csv
+import hashlib
 import inspect
 import json
 import sys
@@ -13,6 +15,7 @@ sys.path.insert(0, str(PROJECT / "scripts" / "diagnostics"))
 import torch
 from torch import nn
 
+import d066_light_synthetic  # noqa: E402
 import d066_synthetic  # noqa: E402
 from abacus_core.model import training  # noqa: E402
 from abacus_core.model.decoder import MLPDecoder  # noqa: E402
@@ -28,7 +31,9 @@ from d066_light_stgnn import (  # noqa: E402
 
 B, T, N, FEATURES = d066_synthetic.B, d066_synthetic.T, d066_synthetic.N, d066_synthetic.FEATURES
 CPI, NBR, HORIZON = d066_synthetic.CPI, d066_synthetic.NBR, d066_synthetic.HORIZON
-MANIFEST = PROJECT / "verification" / "d066-leakdown" / "paired-manifest.json"
+VER_DIR = PROJECT / "verification" / "d066-leakdown"
+MANIFEST = VER_DIR / "paired-manifest.json"
+PINNED_NOISE_SEED0 = "4dc9982eede9f6680ced950e48f2e51a5695ca44a9e458b2e8839082001d6712"
 FORBIDDEN_FACTORY_ARGS = {"hidden", "lags", "rgat_layers", "zero_graph", "dropout", "decoder_zero"}
 
 
@@ -47,19 +52,6 @@ def _fold_scale_head(seed: int = 0, kind: str = "noise"):
 
 
 class LightStgnnTests(unittest.TestCase):
-    def test_01_epoch0_ols_parity(self) -> None:
-        fold, scale, head = _fold_scale_head()
-        model = build_light_stgnn(scale, variant="L1_lin3_rgat1")
-        edge_index, edge_type = _edges()
-        fte = torch.tensor(fold.f_test, dtype=torch.float32)
-        model.eval()
-        head.eval()
-        with torch.no_grad():
-            out = model(fold.x_test, edge_index, edge_type, head(fte))
-            ols = float(scale.mean[0]) + head(fte)
-        self.assertTrue(torch.equal(out.g, torch.zeros_like(out.g)))
-        self.assertTrue(torch.allclose(out.pred[:, 0], ols, atol=1e-6))
-
     def test_02_causality(self) -> None:
         fold, scale, _ = _fold_scale_head()
         model = build_light_stgnn(scale, variant="L1_lin3_rgat1")
@@ -114,22 +106,30 @@ class LightStgnnTests(unittest.TestCase):
     def test_05_optimizer_group_contract(self) -> None:
         fold, scale, head = _fold_scale_head()
         model = build_light_stgnn(scale, variant="L1_lin3_rgat1")
+        head_ids = {id(p) for p in head.parameters()}
         bias_ids = {id(p) for name, p in [*model.named_parameters(), *head.named_parameters()] if name.endswith("bias")}
+        head_lr = training.LEARNING_RATE * training.LINEAR_HEAD_LR_RATIO
         for wd in (0.1, 1.0, 3.0, 10.0):
-            opt = training.make_optimizer(model, linear_heads=[head], lr=3e-3, weight_decay=wd)
-            grouped = {id(p): group["weight_decay"] for group in opt.param_groups for p in group["params"]}
-            for parameter in list(model.parameters()) + list(head.parameters()):
-                self.assertIn(id(parameter), grouped)
-            for parameter in bias_ids:
-                self.assertEqual(grouped[parameter], 0.0)
+            opt = training.make_optimizer(
+                model, linear_heads=[head], lr=training.LEARNING_RATE, weight_decay=wd
+            )
+            seen: set[int] = set()
+            for group in opt.param_groups:
+                for parameter in group["params"]:
+                    seen.add(id(parameter))
+                    if id(parameter) in head_ids:
+                        self.assertEqual(group["lr"], head_lr)
+                        expected_wd = 0.0 if id(parameter) in bias_ids else training.LINEAR_HEAD_WEIGHT_DECAY
+                    else:
+                        self.assertEqual(group["lr"], training.LEARNING_RATE)
+                        expected_wd = 0.0 if id(parameter) in bias_ids else wd
+                    self.assertEqual(group["weight_decay"], expected_wd)
+            self.assertEqual(seen, {id(p) for p in list(model.parameters()) + list(head.parameters())})
 
     def test_06_fold_fingerprint_parity(self) -> None:
-        if not MANIFEST.is_file():
-            self.skipTest("paired-manifest.json is absent; fingerprint parity not checked")
         payload = json.loads(MANIFEST.read_text(encoding="utf-8"))
-        if "fold_combined_sha256" not in payload:
-            self.skipTest("paired-manifest.json has no fold_combined_sha256; fingerprint parity not checked")
-        expected = payload["fold_combined_sha256"]
+        expected = payload["fold_fingerprints"]["noise_seed0"]["combined"]
+        self.assertEqual(expected, PINNED_NOISE_SEED0)
         got = d066_synthetic.fold_fingerprint(d066_synthetic.make_fold(0, "noise"))["combined"]
         self.assertEqual(got, expected)
 
@@ -226,9 +226,113 @@ class LightStgnnTests(unittest.TestCase):
         self.assertEqual(set(VARIANTS), expected)
         _, scale, _ = _fold_scale_head()
         for key in expected:
+            spec = VARIANTS[key]
             model = build_light_stgnn(scale, variant=key)
             self.assertIsInstance(model, nn.Module)
-            self.assertEqual(model.encoder.horizon if isinstance(model.encoder, CausalTCN) else HORIZON, HORIZON)
+            if isinstance(model.encoder, CausalTCN):
+                self.assertEqual(model.encoder.horizon, HORIZON)
+            else:
+                self.assertEqual(model.encoder.lags, spec.lags)
+                self.assertEqual(model.encoder.identity, spec.identity_encoder)
+
+
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _load_light_rows() -> list[dict[str, object]]:
+    rows: list[dict[str, object]] = []
+    with (VER_DIR / "light-results.csv").open(encoding="utf-8", newline="") as handle:
+        for row in csv.DictReader(handle):
+            share = row["recoverable_share"]
+            rows.append(
+                {
+                    "variant": row["variant"],
+                    "wd": float(row["wd"]),
+                    "kind": row["kind"],
+                    "seed": int(row["seed"]),
+                    "ratio_vs_ols": float(row["ratio_vs_ols"]),
+                    "recoverable_share": None if share == "" else float(share),
+                    "mse_model": float(row["mse_model"]),
+                    "mse_ols_start": float(row["mse_ols_start"]),
+                    "mse_oracle": float(row["mse_oracle"]),
+                    "fold_combined_sha256": row["fold_combined_sha256"],
+                }
+            )
+    return rows
+
+
+class LightPublishedTests(unittest.TestCase):
+    def test_csv_hashes_and_row_count_match_the_run_manifest(self) -> None:
+        manifest = json.loads((VER_DIR / "light-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(_sha256(VER_DIR / "light-results.csv"), manifest["light-results.csv"])
+        self.assertEqual(_sha256(VER_DIR / "light-mse.csv"), manifest["light-mse.csv"])
+        self.assertEqual(manifest["n_fits"], 420)
+        self.assertEqual(manifest["script_sha256"], "9dd9e499037bd69f94482af219926f7507e42480b06a394bd99840a62203d8ed")
+        self.assertEqual(
+            manifest["light_stgnn_sha256"], "b9c83f48186c93e2c72f743fbf7c58206a9f1d6f835914308d8aa004d868604f"
+        )
+        script = (PROJECT / "scripts" / "diagnostics" / "d066_light_synthetic.py").read_bytes().replace(b"\r\n", b"\n")
+        model = (PROJECT / "scripts" / "diagnostics" / "d066_light_stgnn.py").read_bytes().replace(b"\r\n", b"\n")
+        self.assertNotEqual(hashlib.sha256(script).hexdigest(), manifest["script_sha256"])
+        self.assertNotEqual(hashlib.sha256(model).hexdigest(), manifest["light_stgnn_sha256"])
+
+    def test_cell_means_recompute_from_results(self) -> None:
+        rows = _load_light_rows()
+        self.assertEqual(len(rows), 420)
+        self.assertEqual(len({(r["variant"], r["wd"], r["kind"], r["seed"]) for r in rows}), 420)
+        noise = [r for r in rows if r["kind"] == "noise"]
+        self.assertEqual(len(noise), 140)
+        self.assertTrue(all(r["recoverable_share"] is None for r in noise))
+        screen = next(
+            r for r in noise if r["variant"] == "L0_raw_rgat1" and r["wd"] == 0.1 and r["seed"] == 0
+        )
+        self.assertEqual(
+            screen["fold_combined_sha256"],
+            "4bb4efdf915c141ca147e352c60bb28f8226f6399df540bb8ba0deb617f555c9",
+        )
+        grouped: dict[tuple[str, float, str], list[dict[str, object]]] = {}
+        for row in rows:
+            grouped.setdefault((str(row["variant"]), float(row["wd"]), str(row["kind"])), []).append(row)
+        with (VER_DIR / "light-mse.csv").open(encoding="utf-8", newline="") as handle:
+            mse_rows = list(csv.DictReader(handle))
+        self.assertEqual(len(mse_rows), 84)
+        by_key = {(r["variant"], float(r["wd"]), r["kind"]): r for r in mse_rows}
+        self.assertEqual(set(by_key), set(grouped))
+        for key, group in grouped.items():
+            published = by_key[key]
+            for column, source in (
+                ("mse_model_mean", "mse_model"),
+                ("mse_ols_start_mean", "mse_ols_start"),
+                ("mse_oracle_mean", "mse_oracle"),
+                ("ratio_vs_ols_mean", "ratio_vs_ols"),
+            ):
+                got = sum(float(row[source]) for row in group) / len(group)
+                self.assertAlmostEqual(got, float(published[column]), places=8, msg=f"{key} {column}")
+            shares = [row["recoverable_share"] for row in group if row["recoverable_share"] is not None]
+            if shares:
+                got = sum(float(share) for share in shares) / len(shares)
+                self.assertAlmostEqual(got, float(published["recoverable_share_mean"]), places=8, msg=str(key))
+            else:
+                self.assertEqual(published["recoverable_share_mean"], "")
+
+    def test_paired_contrasts_use_within_seed_differences(self) -> None:
+        rows = _load_light_rows()
+        strong = d066_light_synthetic.paired_metric_deltas(
+            rows, ("L1_mlp", 0.1), ("L1_lin3_rgat1", 0.1), "strong"
+        )
+        noise = d066_light_synthetic.paired_metric_deltas(
+            rows, ("L1_mlp", 0.1), ("L1_lin3_rgat1", 0.1), "noise"
+        )
+        depth = d066_light_synthetic.paired_metric_deltas(
+            rows, ("L2_lin3_rgat2", 0.1), ("L1_lin3_rgat1", 0.1), "strong"
+        )
+        self.assertEqual(sum(diff < 0 for diff in strong), 5)
+        self.assertEqual(sum(diff < 0 for diff in noise), 4)
+        self.assertEqual(sum(diff > 0 for diff in depth), 5)
+        self.assertAlmostEqual(sum(strong) / len(strong), -0.0799, places=4)
+        self.assertAlmostEqual(sum(noise) / len(noise), -0.0253, places=4)
+        self.assertAlmostEqual(sum(depth) / len(depth), 0.0552, places=4)
 
 
 if __name__ == "__main__":

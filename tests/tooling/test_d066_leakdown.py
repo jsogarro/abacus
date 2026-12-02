@@ -174,7 +174,7 @@ class NoRealDataAccessTests(unittest.TestCase):
 class NoRealDataTests(unittest.TestCase):
     def test_scripts_do_not_name_real_data(self) -> None:
         for path in (PROJECT / "scripts" / "diagnostics").glob("d066_*.py"):
-            text = path.read_text()
+            text = path.read_text(encoding="utf-8")
             for banned in ('"data"', "'data'", "/data/", "verification/6a", "6a-arm1", "read_csv", "read_parquet"):
                 self.assertNotIn(banned, text, f"{path.name} mentions {banned}")
 

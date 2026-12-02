@@ -1,7 +1,7 @@
 """Paired synthetic sweep for the seven light ST-GNN variants.
 
-No file under ``data/`` or ``verification/6a-*`` is read. Outputs land in
-``verification/d066-leakdown/``.
+No file under ``data/`` or ``verification/`` is read: everything is drawn from a seeded
+generator. Outputs land in ``verification/d066-leakdown/``.
 """
 from __future__ import annotations
 
@@ -217,7 +217,7 @@ def _csv_cell(value: object) -> object:
     return value
 
 
-def _aggregate(rows: list[dict[str, object]]) -> list[dict[str, object]]:
+def _aggregate(rows: list[dict[str, object]]) -> tuple[list[dict[str, object]], float]:
     grouped: dict[tuple[str, float], dict[str, list[float]]] = defaultdict(
         lambda: {"signal": [], "strong": [], "noise": [], "params": []}
     )
@@ -307,22 +307,52 @@ def _write_mse_csv(path: Path, rows: list[dict[str, object]]) -> None:
             )
 
 
-def _pair_delta(cells: list[dict[str, object]], left: str, right: str, wd: float) -> str:
-    by_key = {(c["variant"], c["wd"]): c for c in cells}
-    a, b = by_key[(left, wd)], by_key[(right, wd)]
-    delta = a["mid_mean"] - b["mid_mean"]
-    overlap = not (a["mid_hi"] < b["mid_lo"] or b["mid_hi"] < a["mid_lo"])
-    spread = "overlaps the seed ranges" if overlap else "is larger than the seed ranges"
+def paired_metric_deltas(
+    rows: list[dict[str, object]],
+    left: tuple[str, float],
+    right: tuple[str, float],
+    kind: str,
+) -> list[float]:
+    """Per-seed left-minus-right on one kind. Noise uses the OLS ratio; other kinds use recoverable share."""
+    if kind not in KINDS:
+        raise ValueError(f"unknown kind {kind!r}")
+
+    def _value(row: dict[str, object]) -> float:
+        if kind == "noise":
+            return float(row["ratio_vs_ols"])
+        if row["recoverable_share"] is None or row["recoverable_share"] == "":
+            raise ValueError(f"recoverable share missing for {kind}")
+        return float(row["recoverable_share"])
+
+    def _by_seed(variant: str, wd: float) -> dict[int, float]:
+        found = {
+            int(row["seed"]): _value(row)
+            for row in rows
+            if row["variant"] == variant and float(row["wd"]) == wd and row["kind"] == kind
+        }
+        if set(found) != set(SEEDS):
+            raise ValueError(f"{variant}@{wd:g} {kind} does not cover seeds {list(SEEDS)}")
+        return found
+
+    left_seeds = _by_seed(*left)
+    right_seeds = _by_seed(*right)
+    return [left_seeds[seed] - right_seeds[seed] for seed in SEEDS]
+
+
+def _fmt_paired(label: str, diffs: list[float]) -> str:
+    mean = sum(diffs) / len(diffs)
+    positive = sum(diff > 0 for diff in diffs)
+    negative = sum(diff < 0 for diff in diffs)
     return (
-        f"{left} − {right} at wd={wd:g}: mid rec {delta:+.4f} "
-        f"({_fmt(a['mid_mean'], a['mid_lo'], a['mid_hi'])} vs "
-        f"{_fmt(b['mid_mean'], b['mid_lo'], b['mid_hi'])}); the gap {spread}."
+        f"{label}: mean {mean:+.4f}, {positive}/{len(diffs)} positive, "
+        f"{negative}/{len(diffs)} negative, min {min(diffs):+.4f}, max {max(diffs):+.4f}"
     )
 
 
 def _write_summary(
     path: Path,
     cells: list[dict[str, object]],
+    rows: list[dict[str, object]],
     v1_bar: float,
     fingerprint: str,
     wall_s: float,
@@ -331,7 +361,6 @@ def _write_summary(
     passed = [c for c in cells if c["filter_pass"]]
     leader = cells[0]
     runner_up = cells[1]
-    mid_overlap = not (leader["mid_hi"] < runner_up["mid_lo"] or runner_up["mid_hi"] < leader["mid_lo"])
     lines = [
         "# Light ST-GNN local synthetic summary",
         "",
@@ -412,18 +441,20 @@ def _write_summary(
             f"{_fmt(v1_prod['strong_mean'], v1_prod['strong_lo'], v1_prod['strong_hi'])}). "
             f"Filter {_mark(leader['filter_pass'])}."
         )
-    if mid_overlap:
-        lines.append(
-            f"2. The top two cells **overlap on mid rec seed ranges** "
-            f"({leader['variant']}@{leader['wd']:g} {_fmt(leader['mid_mean'], leader['mid_lo'], leader['mid_hi'])} vs "
-            f"{runner_up['variant']}@{runner_up['wd']:g} {_fmt(runner_up['mid_mean'], runner_up['mid_lo'], runner_up['mid_hi'])}). "
-            "The ranking cannot separate them; nominate neither."
+    top_pair = []
+    for kind, unit in (("signal", "mid rec"), ("strong", "strong rec"), ("noise", "noise ratio")):
+        diffs = paired_metric_deltas(
+            rows,
+            (str(leader["variant"]), float(leader["wd"])),
+            (str(runner_up["variant"]), float(runner_up["wd"])),
+            kind,
         )
-    else:
-        lines.append(
-            f"2. The top two cells do **not** overlap on mid rec seed ranges "
-            f"({leader['variant']}@{leader['wd']:g} vs {runner_up['variant']}@{runner_up['wd']:g})."
-        )
+        top_pair.append(_fmt_paired(f"{unit}", diffs))
+    lines.append(
+        f"2. Top two cells, per seed (`{leader['variant']}`@{leader['wd']:g} minus "
+        f"`{runner_up['variant']}`@{runner_up['wd']:g}): " + "; ".join(top_pair) + ". "
+        "Separability is this within-seed difference, not whether the five-seed ranges overlap."
+    )
     v1_params = next(c["params_per_row"] for c in cells if c["variant"] == "V1")
     v1h8_params = next(c["params_per_row"] for c in cells if c["variant"] == "V1_H8")
     lines.append(
@@ -437,10 +468,20 @@ def _write_summary(
         "comparison. Only L1_mlp vs L1_lin3_rgat1 (decoder), L1_lin3_rgat1 vs L1_nograph (graph), "
         "and L1_lin3_rgat1 vs L2_lin3_rgat2 (R-GAT depth) are single-variable."
     )
-    lines.append("5. Attribution deltas at wd=0.1 (equal decay):")
-    lines.append("   - " + _pair_delta(cells, "L1_mlp", "L1_lin3_rgat1", 0.1))
-    lines.append("   - " + _pair_delta(cells, "L1_lin3_rgat1", "L1_nograph", 0.1))
-    lines.append("   - " + _pair_delta(cells, "L1_lin3_rgat1", "L2_lin3_rgat2", 0.1))
+    lines.append(
+        "5. Attribution at wd=0.1, per seed (mean, sign count, min, max). "
+        "Range overlap is not the separability test."
+    )
+    for label, left, right in (
+        ("L1_mlp minus L1_lin3_rgat1 (decoder)", "L1_mlp", "L1_lin3_rgat1"),
+        ("L1_lin3_rgat1 minus L1_nograph (graph)", "L1_lin3_rgat1", "L1_nograph"),
+        ("L2_lin3_rgat2 minus L1_lin3_rgat1 (R-GAT depth)", "L2_lin3_rgat2", "L1_lin3_rgat1"),
+    ):
+        parts = [
+            _fmt_paired(unit, paired_metric_deltas(rows, (left, 0.1), (right, 0.1), kind))
+            for kind, unit in (("signal", "mid"), ("strong", "strong"), ("noise", "noise"))
+        ]
+        lines.append(f"   - {label}: " + "; ".join(parts) + ".")
     if leader["variant"] != "V1":
         lines.append(
             f"6. Same-wd reading for the leading challenger: noise vs V1 at wd={leader['wd']:g} is "
@@ -508,7 +549,7 @@ def main() -> int:
     wall_s = time.monotonic() - start
     cells, v1_bar = _aggregate(rows)
     _write_mse_csv(mse_path, rows)
-    _write_summary(summary_path, cells, v1_bar, fingerprint, wall_s)
+    _write_summary(summary_path, cells, rows, v1_bar, fingerprint, wall_s)
     manifest = {
         "imported_from_d066_synthetic": IMPORTED_FROM_D066,
         "script_sha256": _file_sha256(Path(__file__)),
