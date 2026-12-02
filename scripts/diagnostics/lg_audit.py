@@ -10,6 +10,7 @@ import argparse
 from collections.abc import Mapping, Sequence
 import csv
 from dataclasses import asdict, dataclass
+import functools
 import hashlib
 import io
 import json
@@ -83,6 +84,7 @@ _FULL_T1_CELL_NAMES: tuple[str, ...] = (
     "S-mlp",
 )
 _FULL_T1_REGISTRY_SHA256 = "6a0064c1a6a83532f52ca06a6f3100b8ecd90ef3edb6ea35fbeea93407671191"
+_FULL_T1_APPLICABILITY_SHA256 = "a8093a129ed71d4c9f7a54b552b7aba870ed137b3e03167b7b24c8bbf5815c9c"
 _PROD_N_TRAIN = 109
 _PROD_N_TEST = 500
 _PROD_FIT_CONFIG: Mapping[str, object] = {
@@ -1275,6 +1277,27 @@ def _check_pkg_files_and_priors(
             raise AuditError(f"prior bundle {ptier} machine_class_id disagrees with {tier}")
 
 
+@functools.lru_cache(maxsize=1)
+def _frozen_a4_effects() -> tuple[object, ...]:
+    _import_lg_readings()
+    import lg_readings as lgread
+
+    return tuple(lgread.build_a4_effect_list())
+
+
+@functools.lru_cache(maxsize=1)
+def _expected_a4_registry_sha256() -> str:
+    _import_lg_readings()
+    import lg_readings as lgread
+    import lg_registry as lgr
+
+    return lgr.registry_sha256(
+        t1_registry_sha=_FULL_T1_REGISTRY_SHA256,
+        t1_applicability_sha=_FULL_T1_APPLICABILITY_SHA256,
+        effects_sha=lgread.effects_sha256(cast(Sequence[lgread.EffectSpec], _frozen_a4_effects())),
+    )
+
+
 def _check_pkg_manifest_and_files(
     bundle_dir: Path, *, allow_incomplete: bool
 ) -> dict[str, object]:
@@ -1290,6 +1313,12 @@ def _check_pkg_manifest_and_files(
     _check_pkg_manifest_markers(bundle_dir, manifest, allow_incomplete=allow_incomplete)
     if _canonical_sha256(manifest["machine_class"]) != manifest.get("machine_class_id"):
         raise AuditError("package manifest machine_class_id does not match machine_class")
+    expected_reg_sha = _expected_a4_registry_sha256()
+    if manifest.get("registry_sha256") != expected_reg_sha:
+        raise AuditError(
+            f"package manifest registry_sha256 {manifest.get('registry_sha256')!r} "
+            f"disagrees with frozen A4 registry {expected_reg_sha!r}"
+        )
     if manifest.get("thresholds") != _EXPECTED_THRESHOLDS:
         raise AuditError("package manifest thresholds do not match pinned constants")
     if not str(manifest.get("t1_a3_manifest_sha256", "")).strip():
@@ -2175,6 +2204,7 @@ def _verify_one_work_checkpoint_row(
     *,
     mc_id: str,
     t1_key_map: Mapping[str, Mapping[str, object]] | None,
+    ckpt_loader: object | None = None,
 ) -> None:
     d = r["key_digest"]
     row_s, expected_fk, _ = _expected_fit_keys_for_row(r)
@@ -2187,7 +2217,9 @@ def _verify_one_work_checkpoint_row(
         if r["owner_tier"] == tier:
             raise AuditError(f"post-seal checkpoint corruption for key {d}: checkpoint directory missing")
         return
-    meta, _, ckpt_arr = _load_verified_checkpoint(wpath, d)
+    meta, _, ckpt_arr = (
+        ckpt_loader(d) if callable(ckpt_loader) else _load_verified_checkpoint(wpath, d)
+    )
     y_len = int(np.asarray(npz[_pkg_array_key(r, "y_test")]).size)
     _authenticate_checkpoint_identity(
         meta,
@@ -2265,6 +2297,13 @@ def _verify_pkg_shrunk_and_checkpoints(
     shrunk_digests = set(shrunk_by_digest)
     tier = str(manifest["tier"])
     checked_rows: set[tuple[str, str, str, str, str, str, str, str]] = set()
+    ckpt_cache: dict[str, tuple[Mapping[str, object], Mapping[str, object], dict[str, np.ndarray]]] = {}
+
+    def _get_ckpt(d: str) -> tuple[Mapping[str, object], Mapping[str, object], dict[str, np.ndarray]]:
+        if d not in ckpt_cache:
+            ckpt_cache[d] = _load_verified_checkpoint(wpath, d)
+        return ckpt_cache[d]
+
     with np.load(bundle_dir / "arrays.npz", allow_pickle=False) as npz:
         for rec in shrunk_deps:
             _verify_one_shrunk_dep(
@@ -2282,7 +2321,7 @@ def _verify_pkg_shrunk_and_checkpoints(
                 continue
             checked_rows.add(r_id)
             _verify_one_work_checkpoint_row(
-                wpath, r, tier, npz, mc_id=mc_id, t1_key_map=t1_key_map
+                wpath, r, tier, npz, mc_id=mc_id, t1_key_map=t1_key_map, ckpt_loader=_get_ckpt
             )
 
 

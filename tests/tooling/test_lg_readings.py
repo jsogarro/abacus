@@ -3386,6 +3386,44 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
             self.assertTrue(rep_jc["gatv2_joint(SC+EA):A11:screened:c:pr.a0.e1"].supported)
             self.assertFalse(rep_jc["gatv2_supported:A11:screened:c:pr.a0.e0"].supported)
 
+    def test_verify_lead_list_rejects_wrong_expected_sign(self) -> None:
+        # Sol HIGH 4: verify_lead_list_against_frozen_effects must enforce expected_sign == +1.
+        eff = next(
+            e for e in lgr_read.build_a4_effect_list(generators=("screened",), regimes=("moderate",))
+            if e.family == "graph"
+        )
+        bad_sign_lead = lgr_read.LeadSpec(
+            lead_id=eff.effect_id,
+            kind="effect",
+            family=eff.family,
+            cell=eff.cell_a_canonical,
+            comparator=eff.cell_b_canonical,
+            generator=eff.generator,
+            regime=eff.regime,
+            response=eff.response,
+            expected_sign=-1,
+            discovery_estimate=0.2,
+            discovery_ci_low=0.1,
+            discovery_ci_high=0.3,
+            sample_size_a=eff.cell_a_sample_size,
+            sample_size_b=eff.cell_b_sample_size,
+            fit_key_support=lgr_read.effect_fit_key_support(
+                eff.cell_a_canonical, eff.cell_b_canonical, eff.generator, eff.regime,
+                sample_sizes=(eff.cell_a_sample_size, eff.cell_b_sample_size),
+            ),
+        )
+        eff_sha = lgr_read.effects_sha256(lgr_read.build_a4_effect_list())
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "bad_sign"
+            sealed = lgr_read.seal_lead_list(
+                sdir,
+                (bad_sign_lead,),
+                effects_sha256=eff_sha,
+                discovery_bundle_digests={"PkgH": "a" * 64, "PkgJ": "b" * 64},
+            )
+            with self.assertRaisesRegex(lgr_read.LeadListError, "expected_sign"):
+                lgr_read.verify_lead_list_against_frozen_effects(sealed, expected_effects_sha256=eff_sha)
+
 
 if __name__ == "__main__":
     unittest.main()

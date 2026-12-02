@@ -3237,6 +3237,10 @@ def verify_lead_list_against_frozen_effects(
             f"frozen registry {effects_sha256(eff_list)!r}"
         )
     for ld in sealed.leads:
+        if ld.expected_sign != 1:
+            raise LeadListError(
+                f"sealed lead {ld.lead_id!r} expected_sign {ld.expected_sign!r} disagrees with frozen A4 sign +1"
+            )
         if ld.kind != "effect":
             continue
         spec = reg_map.get(ld.lead_id)

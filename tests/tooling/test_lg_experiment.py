@@ -6052,7 +6052,11 @@ class ReplicationDispatchGateTests(unittest.TestCase):
         mc = lge.detect_machine_class(image_id=lge.PINNED_ARM64_IMAGE_ID)
         lead = self._make_hstar_effect_lead("screened", "moderate")
         u_allowed = self._hstar_rep_unit("screened", "moderate", seed=21)
-        u_wrong_gen = self._hstar_rep_unit("nonlin", "moderate", seed=21)
+        # Unselected cell (H*.D=d32) not in any derived discovery lead's support.
+        d32_lv = lgr.package_h_named_cells()["H*.D=d32"]
+        d32_pair = lgr.cell_fit_keys(d32_lv, "screened", "moderate", sample_size=syn.B)
+        assert d32_pair is not None
+        u_wrong_gen = lge.work_unit_for_fit_key(d32_pair[0][0], 21, levels=d32_lv)
         u_t1_rep = lge.WorkUnit("T1", 21, "screened", "moderate", "A00", "full")
 
         with tempfile.TemporaryDirectory() as td:
@@ -6063,11 +6067,12 @@ class ReplicationDispatchGateTests(unittest.TestCase):
             a3_mpath, work_disc = self._a3_mpath, self._work_disc
 
             lead_dir = root / "leads_valid"
-            lgread.seal_lead_list(
+            lge.build_lead_list(
+                pkgh_m.parent,
+                pkgj_m.parent,
                 lead_dir,
-                [lead],  # type: ignore[list-item]
-                effects_sha256=eff_sha,
-                discovery_bundle_digests=bundle_digests,
+                t1_a3_manifest_path=a3_mpath,
+                work_root=work_disc,
             )
             rm_path = root / "run_manifest.json"
             lge.seal_run_manifest(
@@ -6077,6 +6082,8 @@ class ReplicationDispatchGateTests(unittest.TestCase):
                 lead_list_dir=lead_dir,
                 discovery_manifests={"PkgH": pkgh_m, "PkgJ": pkgj_m},
                 effects_sha256=eff_sha,
+                t1_a3_manifest_path=a3_mpath,
+                work_root=work_disc,
             )
             valid_auth = lge.ReplicationAuth(
                 run_manifest_path=rm_path,
@@ -6200,24 +6207,83 @@ class ReplicationDispatchGateTests(unittest.TestCase):
             with self.assertRaises(lge.ReplicationGateError):
                 lge.verify_replication_auth(replace(valid_auth, run_manifest_path=rm_bad_eff))
 
-            # Case 4: empty sealed lead list gives 0 dispatched fits and refuses any seed 21-30 unit.
-            empty_dir = root / "leads_empty"
-            lgread.seal_lead_list(
-                empty_dir,
-                [],
-                effects_sha256=eff_sha,
-                discovery_bundle_digests=bundle_digests,
+            # Case 4: empty sealed lead list (derived from zero-lead discovery bundles) gives 0
+            # dispatched fits and refuses any seed 21-30 unit.
+            h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+            j_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgJ")}
+            h_zero = lgr.canonical_string(lgr.canonicalize({**lgr.HSTAR, "G": "zero"}))
+            v1_zero = lgr.canonical_string(lgr.canonicalize({**lgr.V1, "G": "zero"}))
+            j_zero = lgr.canonical_string(lgr.canonicalize({**lgr.A11T, "G": "zero"}))
+            empty_work = root / "work_empty_disc"
+            orig_synth = _synthetic_pkg_cell_result
+
+            def _all_fail_noise(
+                u: lge.WorkUnit, fold: lgs.GraphFold, *, fail_nonlin_cstr: str | None
+            ) -> lge.CellResult:
+                is_ctrl = u.cell in {"A00", "G00", "head_only", "head_only_rjt"} or (
+                    u.levels_json != ""
+                    and json.loads(u.levels_json) in (lgr.make_levels(G="c"), lgr.make_levels(G="m"))
+                )
+                return orig_synth(
+                    u,
+                    fold,
+                    fail_nonlin_cstr=None if is_ctrl else u.cell,
+                ) if u.generator == "nonlin" else (
+                    orig_synth(replace(u, generator="nonlin"), fold, fail_nonlin_cstr=u.cell)
+                    if (not is_ctrl and u.regime == "noise")
+                    else orig_synth(u, fold, fail_nonlin_cstr=None)
+                )
+
+            def _all_fail_noise_clean(
+                u: lge.WorkUnit, fold: lgs.GraphFold, *, fail_nonlin_cstr: str | None
+            ) -> lge.CellResult:
+                res = _all_fail_noise(u, fold, fail_nonlin_cstr=fail_nonlin_cstr)
+                return replace(res, generator=u.generator)
+
+            with mock.patch(f"{__name__}._synthetic_pkg_cell_result", side_effect=_all_fail_noise_clean):
+                ec_h, ec_j, efolds, emc = _seed_package_fixture(
+                    empty_work,
+                    seeds=lgs.CONFIRM_SEEDS,
+                    pkgh_cells=(h_by_cstr[h_zero], h_by_cstr[v1_zero]),
+                    pkgj_cells=(j_by_cstr[j_zero],),
+                )
+            et1_dir = root / "t1_empty"
+            ea3_dir = root / "t1_a3_empty"
+            _write_minimal_t1_bundle_manifest(et1_dir, emc, lgs.CONFIRM_SEEDS)
+            lge.seal_t1_a3_manifest(
+                et1_dir, ea3_dir, work_root=empty_work, seeds=lgs.CONFIRM_SEEDS, n_test=_N_TEST_TINY
             )
+            ea3_mpath = ea3_dir / "t1_a3_manifest.json"
+            eh_dir, ej_dir = root / "pkgh_empty", root / "pkgj_empty"
+            lge.publish_package(
+                "PkgH", empty_work, eh_dir, seeds=lgs.CONFIRM_SEEDS, cells=ec_h,
+                t1_a3_manifest=ea3_mpath, machine_class=emc, n_test=_N_TEST_TINY, fold_cache=efolds,
+            )
+            lge.publish_package(
+                "PkgJ", empty_work, ej_dir, seeds=lgs.CONFIRM_SEEDS, cells=ec_j,
+                t1_a3_manifest=ea3_mpath, prior_manifests={"PkgH": eh_dir / "manifest.json"},
+                machine_class=emc, n_test=_N_TEST_TINY, fold_cache=efolds,
+            )
+            empty_dir = root / "leads_empty"
+            empty_sealed = lge.build_lead_list(
+                eh_dir, ej_dir, empty_dir, t1_a3_manifest_path=ea3_mpath, work_root=empty_work
+            )
+            self.assertEqual(empty_sealed.leads, ())  # type: ignore[attr-defined]
             empty_rm = root / "run_manifest_empty.json"
             lge.seal_run_manifest(
                 empty_rm,
                 approved=True,
                 approval_digest=approval_sha,
                 lead_list_dir=empty_dir,
-                discovery_manifests={"PkgH": pkgh_m, "PkgJ": pkgj_m},
+                discovery_manifests={"PkgH": eh_dir / "manifest.json", "PkgJ": ej_dir / "manifest.json"},
                 effects_sha256=eff_sha,
+                t1_a3_manifest_path=ea3_mpath,
+                work_root=empty_work,
             )
-            empty_auth = lge.ReplicationAuth(empty_rm, pkgh_m, pkgj_m)
+            empty_auth = lge.ReplicationAuth(
+                empty_rm, eh_dir / "manifest.json", ej_dir / "manifest.json",
+                t1_a3_manifest_path=ea3_mpath, work_root=empty_work,
+            )
             empty_summary = lge.run_work_units(
                 (), work, machine_class=mc, n_test=_N_TEST_TINY, replication_auth=empty_auth
             )
@@ -6307,8 +6373,9 @@ class ReplicationDispatchGateTests(unittest.TestCase):
             bundle_digests = dict(self._bundle_digests)
             a4_dir = root / "leads_a4"
             fleet_dir = root / "leads_fleet"
-            lgread.seal_lead_list(
-                a4_dir, [lead], effects_sha256=eff_sha, discovery_bundle_digests=bundle_digests  # type: ignore[list-item]
+            lge.build_lead_list(
+                pkgh_m.parent, pkgj_m.parent, a4_dir,
+                t1_a3_manifest_path=self._a3_mpath, work_root=self._work_disc,
             )
             lgread.seal_lead_list(
                 fleet_dir,
@@ -6605,6 +6672,108 @@ class ReplicationDispatchGateTests(unittest.TestCase):
             eff_res = report["effect_results"][0]  # type: ignore[index]
             self.assertEqual(eff_res["lead_id"], eff.effect_id)
             self.assertEqual(eff_res["k"], len(lgr.REPLICATION_SEEDS))
+
+    def test_seal_and_verify_require_audited_discovery_selection_and_registry_sha(self) -> None:
+        # Sol HIGH 4 + Opus M4 + Frozen-registry binding:
+        # 1. Separately assembled lead list (ineligible lead added, eligible lead omitted, or flipped sign)
+        #    is rejected by BOTH seal_run_manifest and verify_replication_auth.
+        # 2. build_lead_list audits both discovery bundles even when t1_a3_manifest_path is omitted.
+        # 3. Discovery manifest with tampered registry_sha256 is rejected.
+        import lg_readings as lgread
+
+        approval_sha = "5" * 64
+        eff_sha = lgread.effects_sha256(lgread.build_a4_effect_list())
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            pkgh_m, pkgj_m = self._pkgh_m, self._pkgj_m
+            bundle_digests = dict(self._bundle_digests)
+            a3_mpath, work_disc = self._a3_mpath, self._work_disc
+
+            # Derive canonical discovery lead list.
+            real_dir = root / "leads_real"
+            real_sealed = lge.build_lead_list(
+                pkgh_m.parent, pkgj_m.parent, real_dir,
+                t1_a3_manifest_path=a3_mpath, work_root=work_disc,
+            )
+            real_leads = tuple(real_sealed.leads)  # type: ignore[attr-defined]
+            self.assertGreater(len(real_leads), 1)
+
+            # (a) Omitting one eligible discovery lead is rejected at seal_run_manifest.
+            omit_dir = root / "leads_omit"
+            lgread.seal_lead_list(
+                omit_dir, real_leads[:-1],
+                effects_sha256=eff_sha, discovery_bundle_digests=bundle_digests,
+            )
+            with self.assertRaisesRegex(lge.ReplicationGateError, "discovery"):
+                lge.seal_run_manifest(
+                    root / "rm_omit.json", approved=True, approval_digest=approval_sha,
+                    lead_list_dir=omit_dir, discovery_manifests={"PkgH": pkgh_m, "PkgJ": pkgj_m},
+                )
+
+            # (b) Adding an ineligible frozen effect lead is rejected at seal_run_manifest AND verify_replication_auth.
+            extra_lead = self._make_hstar_effect_lead("screened", "moderate")
+            extra_dir = root / "leads_extra"
+            extra_sealed = lgread.seal_lead_list(
+                extra_dir, (*real_leads, extra_lead),  # type: ignore[arg-type]
+                effects_sha256=eff_sha, discovery_bundle_digests=bundle_digests,
+            )
+            with self.assertRaisesRegex(lge.ReplicationGateError, "discovery"):
+                lge.seal_run_manifest(
+                    root / "rm_extra.json", approved=True, approval_digest=approval_sha,
+                    lead_list_dir=extra_dir, discovery_manifests={"PkgH": pkgh_m, "PkgJ": pkgj_m},
+                )
+            # Even if a hand-crafted run_manifest.json points to extra_dir, verify_replication_auth rejects it!
+            forged_rm = root / "rm_forged_extra.json"
+            forged_rm.write_text(
+                json.dumps(
+                    {
+                        "schema_version": lge._RUN_MANIFEST_SCHEMA_VERSION,
+                        "approved": True,
+                        "approval_digest": approval_sha,
+                        "lead_list_dir": str(extra_dir.resolve()),
+                        "lead_list_sha256": extra_sealed.lead_list_sha256,
+                        "effects_sha256": eff_sha,
+                        "discovery_bundle_digests": bundle_digests,
+                        "fleet_o7_approved": False,
+                        "fleet_confirm_seeds": None,
+                        "fleet_lead_list_dir": None,
+                        "fleet_lead_list_sha256": None,
+                        "a4_imports_sha256": None,
+                    },
+                    sort_keys=True,
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(lge.ReplicationGateError, "discovery"):
+                lge.verify_replication_auth(
+                    lge.ReplicationAuth(
+                        forged_rm, pkgh_m, pkgj_m, t1_a3_manifest_path=a3_mpath, work_root=work_disc
+                    )
+                )
+
+            # (c) build_lead_list without t1_a3_manifest_path still runs semantic bundle audit and catches tampered verdicts!
+            bad_h = root / "pkgh_bad_verdict"
+            shutil.copytree(pkgh_m.parent, bad_h)
+            v_obj = json.loads((bad_h / "verdicts.json").read_text(encoding="utf-8"))
+            first_c = next(iter(v_obj))
+            v_obj[first_c]["exploratory_supported"] = not bool(v_obj[first_c]["exploratory_supported"])
+            (bad_h / "verdicts.json").write_text(json.dumps(v_obj, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            m_obj = json.loads((bad_h / "manifest.json").read_text(encoding="utf-8"))
+            m_obj["verdicts"] = v_obj
+            m_obj["file_sha256"]["verdicts.json"] = hashlib.sha256((bad_h / "verdicts.json").read_bytes()).hexdigest()
+            (bad_h / "manifest.json").write_text(json.dumps(m_obj, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(Exception):
+                lge.build_lead_list(bad_h, pkgj_m.parent, root / "leads_from_bad")
+
+            # (d) Tampered registry_sha256 in discovery manifest is refused by _hash_discovery_manifest.
+            bad_reg_h = root / "pkgh_bad_reg"
+            shutil.copytree(pkgh_m.parent, bad_reg_h)
+            mr = json.loads((bad_reg_h / "manifest.json").read_text(encoding="utf-8"))
+            mr["registry_sha256"] = "0" * 64
+            (bad_reg_h / "manifest.json").write_text(json.dumps(mr, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(lge.ReplicationGateError, "registry_sha256"):
+                lge._hash_discovery_manifest(bad_reg_h / "manifest.json", "PkgH")
 
 
 if __name__ == "__main__":

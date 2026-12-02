@@ -3026,6 +3026,8 @@ class SealRunManifestKwargs(TypedDict, total=False):
     fleet_lead_list_dir: Path | None
     fleet_confirm_seeds: Sequence[int] | None
     a4_imports_path: Path | None
+    t1_a3_manifest_path: Path | None
+    work_root: Path | None
 
 
 _SEAL_RUN_MANIFEST_KWARGS = frozenset(
@@ -3035,6 +3037,8 @@ _SEAL_RUN_MANIFEST_KWARGS = frozenset(
         "fleet_lead_list_dir",
         "fleet_confirm_seeds",
         "a4_imports_path",
+        "t1_a3_manifest_path",
+        "work_root",
     }
 )
 
@@ -3071,6 +3075,14 @@ def _verify_discovery_bundle_files(mpath: Path, data: Mapping[str, object], expe
     expected_eff = _a4_effects_sha256()
     if str(data.get("effects_sha256", "")) != expected_eff or str(file_hashes.get("effects.json", "")) != expected_eff:
         raise ReplicationGateError(f"{expected_tier} discovery bundle effects.json disagrees with frozen A4 effects")
+    reg_sha = lgm.registry_sha256(lgm.REGISTRY)
+    app_sha = applicability_sha256(build_applicability(lgm.REGISTRY))
+    expected_reg = _a4_registry_sha256(reg_sha, app_sha)
+    if str(data.get("registry_sha256", "")) != expected_reg:
+        raise ReplicationGateError(
+            f"{expected_tier} discovery bundle registry_sha256 {data.get('registry_sha256')!r} "
+            f"disagrees with frozen A4 registry {expected_reg!r}"
+        )
 
 
 def _hash_discovery_manifest(path: Path, expected_tier: str) -> str:
@@ -3131,12 +3143,27 @@ def _verify_lead_list_supports(leads: Sequence[object]) -> None:
             )
 
 
+def _assert_leads_match_discovery(
+    submitted: Sequence[object], expected: Sequence[object]
+) -> None:
+    if tuple(submitted) != tuple(expected):
+        import lg_readings as lgread
+
+        sub_ids = {cast(lgread.LeadSpec, ld).lead_id for ld in submitted}
+        exp_ids = {cast(lgread.LeadSpec, ld).lead_id for ld in expected}
+        raise ReplicationGateError(
+            "sealed lead list disagrees with audited discovery selection "
+            f"(extra={sorted(sub_ids - exp_ids)}, missing={sorted(exp_ids - sub_ids)})"
+        )
+
+
 def _load_and_check_sealed_lead_list(
     lead_dir: Path,
     bundle_digests: Mapping[str, str],
     eff_sha: str,
     *,
     expected_seeds: tuple[int, ...] | None = None,
+    expected_leads: Sequence[object] | None = None,
 ) -> tuple[str, str]:
     import lg_readings as lgread
 
@@ -3161,6 +3188,8 @@ def _load_and_check_sealed_lead_list(
             f"fleet lead list must target seeds {expected_seeds}, got {sealed.replication_seeds}"
         )
     _verify_lead_list_supports(sealed.leads)
+    if expected_leads is not None:
+        _assert_leads_match_discovery(sealed.leads, expected_leads)
     return sealed.lead_list_sha256, sealed.effects_sha256
 
 
@@ -3216,10 +3245,12 @@ def seal_run_manifest(
         raise ReplicationGateError(f"invalid approval_digest: {approval_digest!r}")
     if "PkgH" not in discovery_manifests or "PkgJ" not in discovery_manifests:
         raise ReplicationGateError("discovery_manifests must include both 'PkgH' and 'PkgJ'")
-    bundle_digests = {
-        "PkgH": _hash_discovery_manifest(discovery_manifests["PkgH"], "PkgH"),
-        "PkgJ": _hash_discovery_manifest(discovery_manifests["PkgJ"], "PkgJ"),
-    }
+    derived_leads, bundle_digests = _derive_discovery_leads(
+        discovery_manifests["PkgH"],
+        discovery_manifests["PkgJ"],
+        t1_a3_manifest_path=kwargs.get("t1_a3_manifest_path"),
+        work_root=kwargs.get("work_root"),
+    )
     frozen_eff_sha = _a4_effects_sha256()
     req_eff_sha = kwargs.get("effects_sha256")
     if req_eff_sha is not None and req_eff_sha != frozen_eff_sha:
@@ -3227,7 +3258,9 @@ def seal_run_manifest(
             f"effects_sha256 {req_eff_sha!r} disagrees with frozen A4 effects {frozen_eff_sha!r}"
         )
     ldir = Path(lead_list_dir)
-    lead_sha, sealed_eff_sha = _load_and_check_sealed_lead_list(ldir, bundle_digests, frozen_eff_sha)
+    lead_sha, sealed_eff_sha = _load_and_check_sealed_lead_list(
+        ldir, bundle_digests, frozen_eff_sha, expected_leads=derived_leads
+    )
     fleet_o7, fleet_seeds, fleet_dir_str, fleet_sha, a4_imp_sha = _resolve_fleet_manifest_fields(
         kwargs, bundle_digests, frozen_eff_sha
     )
@@ -3379,6 +3412,8 @@ def _verify_one_lead_approval(
     approval_digest: str,
     bundle_digests: Mapping[str, str],
     eff_sha: str | None,
+    *,
+    expected_leads: Sequence[object] | None = None,
 ) -> tuple[object, frozenset[str]]:
     import lg_readings as lgread
 
@@ -3393,6 +3428,8 @@ def _verify_one_lead_approval(
     except (lgread.LeadListError, OSError, ValueError) as exc:
         raise ReplicationGateError(str(exc)) from exc
     _verify_lead_list_supports(sealed.leads)
+    if expected_leads is not None:
+        _assert_leads_match_discovery(sealed.leads, expected_leads)
     approval = lgread.ReplicationApproval(
         approved=True,
         approval_digest=approval_digest,
@@ -3407,27 +3444,12 @@ def _verify_one_lead_approval(
 def verify_replication_auth(auth: ReplicationAuth) -> _VerifiedReplicationState:
     """Authenticate committed run manifest, both discovery bundles, and sealed lead list(s)."""
     rm = _load_run_manifest_file(auth.run_manifest_path)
-    actual_bundles = {
-        "PkgH": _hash_discovery_manifest(auth.pkgh_manifest_path, "PkgH"),
-        "PkgJ": _hash_discovery_manifest(auth.pkgj_manifest_path, "PkgJ"),
-    }
-    if auth.t1_a3_manifest_path is not None:
-        import lg_audit as lga
-
-        try:
-            lga.audit_package_bundle(
-                auth.pkgh_manifest_path.parent,
-                t1_a3_manifest_path=auth.t1_a3_manifest_path,
-                work_root=auth.work_root,
-            )
-            lga.audit_package_bundle(
-                auth.pkgj_manifest_path.parent,
-                t1_a3_manifest_path=auth.t1_a3_manifest_path,
-                prior_bundle_dirs={"PkgH": auth.pkgh_manifest_path.parent},
-                work_root=auth.work_root,
-            )
-        except lga.AuditError as exc:
-            raise ReplicationGateError(f"discovery bundle audit failed: {exc}") from exc
+    derived_leads, actual_bundles = _derive_discovery_leads(
+        auth.pkgh_manifest_path,
+        auth.pkgj_manifest_path,
+        t1_a3_manifest_path=auth.t1_a3_manifest_path,
+        work_root=auth.work_root,
+    )
     recorded_bundles = cast(Mapping[str, str], rm.get("discovery_bundle_digests", {}))
     if dict(recorded_bundles) != actual_bundles:
         raise ReplicationGateError(
@@ -3451,7 +3473,12 @@ def verify_replication_auth(auth: ReplicationAuth) -> _VerifiedReplicationState:
         if not ldir_raw or not _is_hex64(lead_sha):
             raise ReplicationGateError("run manifest missing lead_list_dir or lead_list_sha256")
         a4_approval, a4_tokens = _verify_one_lead_approval(
-            Path(str(ldir_raw)), lead_sha, approval_digest, actual_bundles, frozen_eff_sha
+            Path(str(ldir_raw)),
+            lead_sha,
+            approval_digest,
+            actual_bundles,
+            frozen_eff_sha,
+            expected_leads=derived_leads,
         )
 
     fleet_approval: object | None = None
@@ -8520,7 +8547,7 @@ def _bundle_verdicts_to_readings(
     raw_v = cast(Mapping[str, Mapping[str, object]], manifest.get("verdicts", {}))
     out: dict[str, object] = {}
     for cstr, v in raw_v.items():
-        if v.get("verdict_status") == "pending":
+        if v.get("verdict_status") in ("pending", VERDICT_UNEVALUATED_INCOMPLETE) or seeds != lgs.CONFIRM_SEEDS:
             continue
         gates = cast(Mapping[str, str], v.get("gates", {}))
         raw_pg = cast(
@@ -8553,38 +8580,51 @@ class BuildLeadListKwargs(TypedDict, total=False):
     t1_a3_manifest_path: Path | None
     work_root: Path | None
     seed_blocks: tuple[tuple[int, ...], tuple[int, ...]] | None
+    allow_incomplete: bool
 
 
-def build_lead_list(
-    pkgh_bundle_dir: Path,
-    pkgj_bundle_dir: Path,
-    output_dir: Path,
-    **kwargs: Unpack[BuildLeadListKwargs],
-) -> object:
-    """Audit sealed PkgH & PkgJ bundles, derive leads via ``select_discovery_leads``, and seal."""
+def _derive_discovery_leads(
+    pkgh_manifest_path: Path,
+    pkgj_manifest_path: Path,
+    *,
+    t1_a3_manifest_path: Path | None = None,
+    work_root: Path | None = None,
+    allow_incomplete: bool = False,
+) -> tuple[tuple[object, ...], dict[str, str]]:
+    """Audit both sealed discovery bundles and derive the exact pre-registered lead list."""
     import lg_audit as lga
     import lg_readings as lgread
 
-    h_dir, j_dir = Path(pkgh_bundle_dir), Path(pkgj_bundle_dir)
-    t1_a3 = kwargs.get("t1_a3_manifest_path")
-    work_root = kwargs.get("work_root")
-    if t1_a3 is not None:
-        lga.audit_package_bundle(h_dir, t1_a3_manifest_path=t1_a3, work_root=work_root)
-        lga.audit_package_bundle(
-            j_dir,
-            t1_a3_manifest_path=t1_a3,
-            prior_bundle_dirs={"PkgH": h_dir},
-            work_root=work_root,
-        )
-    h_mpath = h_dir / "manifest.json"
-    j_mpath = j_dir / "manifest.json"
+    h_mpath = Path(pkgh_manifest_path)
+    j_mpath = Path(pkgj_manifest_path)
     h_sha = _hash_discovery_manifest(h_mpath, "PkgH")
     j_sha = _hash_discovery_manifest(j_mpath, "PkgJ")
+    h_dir, j_dir = h_mpath.parent, j_mpath.parent
+    try:
+        lga.audit_package_bundle(
+            h_dir,
+            t1_a3_manifest_path=t1_a3_manifest_path,
+            work_root=work_root,
+            allow_incomplete=allow_incomplete,
+        )
+        lga.audit_package_bundle(
+            j_dir,
+            t1_a3_manifest_path=t1_a3_manifest_path,
+            prior_bundle_dirs={"PkgH": h_dir},
+            work_root=work_root,
+            allow_incomplete=allow_incomplete,
+        )
+    except lga.AuditError as exc:
+        raise ReplicationGateError(f"discovery bundle audit failed: {exc}") from exc
+
     h_man = cast(Mapping[str, object], json.loads(h_mpath.read_text(encoding="utf-8")))
     j_man = cast(Mapping[str, object], json.loads(j_mpath.read_text(encoding="utf-8")))
     mc_id = str(h_man["machine_class_id"])
-    _, h_bundle = _load_authenticated_prior_bundle("PkgH", h_mpath, mc_id)
-    _, j_bundle = _load_authenticated_prior_bundle("PkgJ", j_mpath, mc_id)
+    try:
+        _, h_bundle = _load_authenticated_prior_bundle("PkgH", h_mpath, mc_id)
+        _, j_bundle = _load_authenticated_prior_bundle("PkgJ", j_mpath, mc_id)
+    except PublishError as exc:
+        raise ReplicationGateError(str(exc)) from exc
 
     verdicts = {
         **_bundle_verdicts_to_readings(h_man),
@@ -8602,6 +8642,20 @@ def build_lead_list(
         if (e.cell_a_canonical, e.cell_a_sample_size) in present
         and (e.cell_b_canonical, e.cell_b_sample_size) in present
     ]
+    both_full_complete = (
+        str(h_man.get("publication_status", "")) == "COMPLETE"
+        and str(j_man.get("publication_status", "")) == "COMPLETE"
+    )
+    if both_full_complete and len(applicable) != len(all_effects):
+        missing = next(
+            e.effect_id
+            for e in all_effects
+            if (e.cell_a_canonical, e.cell_a_sample_size) not in present
+            or (e.cell_b_canonical, e.cell_b_sample_size) not in present
+        )
+        raise ReplicationGateError(
+            f"COMPLETE discovery bundles missing endpoint(s) for frozen effect {missing!r}"
+        )
     effect_results = (
         lgread.evaluate_frozen_effects(
             applicable,
@@ -8617,16 +8671,38 @@ def build_lead_list(
         cast(Mapping[str, lgread.ExploratoryCellVerdict], verdicts),
         effect_results=effect_results,
     )
+    return tuple(leads), {"PkgH": h_sha, "PkgJ": j_sha}
+
+
+def build_lead_list(
+    pkgh_bundle_dir: Path,
+    pkgj_bundle_dir: Path,
+    output_dir: Path,
+    **kwargs: Unpack[BuildLeadListKwargs],
+) -> object:
+    """Audit sealed PkgH & PkgJ bundles, derive leads via ``select_discovery_leads``, and seal."""
+    import lg_readings as lgread
+
+    h_dir, j_dir = Path(pkgh_bundle_dir), Path(pkgj_bundle_dir)
+    leads, bundle_digests = _derive_discovery_leads(
+        h_dir / "manifest.json",
+        j_dir / "manifest.json",
+        t1_a3_manifest_path=kwargs.get("t1_a3_manifest_path"),
+        work_root=kwargs.get("work_root"),
+        allow_incomplete=bool(kwargs.get("allow_incomplete", False)),
+    )
     seed_blocks = kwargs.get("seed_blocks")
     seal_kw: dict[str, object] = {
         "effects_sha256": _a4_effects_sha256(),
-        "discovery_bundle_digests": {"PkgH": h_sha, "PkgJ": j_sha},
+        "discovery_bundle_digests": bundle_digests,
     }
     if seed_blocks is not None:
         seal_kw["seed_blocks"] = seed_blocks
     out_dir = Path(output_dir)
     sealed = lgread.seal_lead_list(out_dir, leads, **seal_kw)  # type: ignore[arg-type]
-    jc_disc = _serialize_joint_criteria(lgread.evaluate_joint_criteria_discovery(leads))
+    jc_disc = _serialize_joint_criteria(
+        lgread.evaluate_joint_criteria_discovery(cast(Sequence[lgread.LeadSpec], leads))
+    )
     (out_dir / "joint_criteria_discovery.json").write_text(
         json.dumps(jc_disc, sort_keys=True, indent=2) + "\n", encoding="utf-8"
     )

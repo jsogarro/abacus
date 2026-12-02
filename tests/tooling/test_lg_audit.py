@@ -1162,6 +1162,15 @@ class PackageAuditTests(unittest.TestCase):
             with self.assertRaisesRegex(lga.AuditError, "head_only_cell"):
                 lga.audit_package_bundle(b_hd, t1_a3_manifest_path=a3_mpath, work_root=work)
 
+            # Attack 5 (Sol Prior HIGH - Frozen-registry binding): tampered registry_sha256 fails audit.
+            b_reg = root / "tamper_reg_sha"
+            shutil.copytree(pkgh_out, b_reg)
+            man_reg = json.loads((b_reg / "manifest.json").read_text(encoding="utf-8"))
+            man_reg["registry_sha256"] = "0" * 64
+            (b_reg / "manifest.json").write_text(json.dumps(man_reg, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(lga.AuditError, "registry_sha256"):
+                lga.audit_package_bundle(b_reg, t1_a3_manifest_path=a3_mpath, work_root=work)
+
 
 if __name__ == "__main__":
     unittest.main()
