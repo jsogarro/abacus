@@ -1171,6 +1171,196 @@ class PackageAuditTests(unittest.TestCase):
             with self.assertRaisesRegex(lga.AuditError, "registry_sha256"):
                 lga.audit_package_bundle(b_reg, t1_a3_manifest_path=a3_mpath, work_root=work)
 
+    def test_sol4_ordinary_load_and_audit_reject_tampered_execution_id(self) -> None:
+        """Sol HIGH 4: recompute execution_id digest on ordinary checkpoint load and audit load."""
+        import lg_registry as lgr
+
+        h_named = lgr.package_h_named_cells()
+        h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+        hstar_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H*"]))
+        seeds = (11, 12)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            _, _, folds, mc = _seed_package_fixture(
+                work, seeds=seeds, pkgh_cells=(h_by_cstr[hstar_cstr],), pkgj_cells=()
+            )
+            pair = lgr.cell_fit_keys(h_named["H*"], "screened", "moderate", sample_size=syn.B)
+            assert pair is not None
+            fk = pair[0][0]
+            eff_u, cdir = lge.resolve_checkpoint_for_fit_key(
+                work, fk, seeds[0], mc, n_test=_N_TEST_TINY, fold_cache=folds
+            )
+            digest = cdir.name
+
+            # Tamper embedded execution_id while keeping key_digest and file hashes intact.
+            meta_path = cdir / "meta.json"
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            meta["execution_id"]["repeat"] = int(meta["execution_id"].get("repeat", 0)) + 99
+            meta_path.write_text(json.dumps(meta, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+            insp = lge.inspect_checkpoints(
+                (eff_u,), work, machine_class=mc, n_test=_N_TEST_TINY, fold_cache=folds
+            )
+            self.assertEqual(len(insp.corrupt_keys), 1)
+            self.assertIn("execution_id", insp.corrupt_keys[0][1])
+
+            with self.assertRaises(lge.CorruptCheckpointError):
+                lge.resolve_checkpoint_for_fit_key(
+                    work, fk, seeds[0], mc, n_test=_N_TEST_TINY, fold_cache=folds
+                )
+
+            with self.assertRaisesRegex(lga.AuditError, "execution_id"):
+                lga._load_verified_checkpoint(work, digest)
+
+    def test_sol5_row_identity_split_and_t1_key_map_required(self) -> None:
+        """Sol HIGH 5: reject cell/canonical_str split and require t1_key_map for reused T1 keys."""
+        import lg_registry as lgr
+
+        h_named = lgr.package_h_named_cells()
+        h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+        hstar_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H*"]))
+        jnt_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H*-AN"]))
+        cells = (h_by_cstr[hstar_cstr], h_by_cstr[jnt_cstr])
+        seeds = (11, 12)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            t1_dir = root / "t1_bundle"
+            a3_meta = root / "t1_a3"
+            _, _, folds, mc = _seed_package_fixture(work, seeds=seeds, pkgh_cells=cells, pkgj_cells=())
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, seeds)
+            lge.seal_t1_a3_manifest(t1_dir, a3_meta, work_root=work, seeds=seeds, n_test=_N_TEST_TINY)
+            a3_mpath = a3_meta / "t1_a3_manifest.json"
+            pkgh_out = root / "pkgh"
+            lge.publish_package(
+                "PkgH", work, pkgh_out, seeds=seeds, cells=cells,
+                t1_a3_manifest=a3_mpath, machine_class=mc, n_test=_N_TEST_TINY, fold_cache=folds,
+                readings_hook=None,
+            )
+            lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            # (a) Twin row keeps cell=H*_twin while canonical_str, digest, and arrays belong to jnt_twin.
+            b_split = root / "tamper_split_twin"
+            shutil.copytree(pkgh_out, b_split)
+            with (b_split / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+                rows_s = list(csv.DictReader(fh))
+                cols = list(rows_s[0].keys())
+            with np.load(b_split / "arrays.npz", allow_pickle=False) as npz:
+                arrs_s = {k: np.asarray(npz[k]).copy() for k in npz.files}
+            man_s = json.loads((b_split / "manifest.json").read_text(encoding="utf-8"))
+            hstar_twin_cstr = lgr.canonical_string(lgr.canonicalize({**h_named["H*"], "G": "zero"}))
+            jnt_twin_cstr = lgr.canonical_string(lgr.canonicalize({**h_named["H*-AN"], "G": "zero"}))
+            dst_r = next(
+                r for r in rows_s
+                if r["role"] == "twin" and r["cell"] == hstar_twin_cstr
+                and r["generator"] == "screened" and r["regime"] == "moderate" and r["seed"] == "11"
+            )
+            src_r = next(
+                r for r in rows_s
+                if r["role"] == "twin" and r["cell"] == jnt_twin_cstr
+                and r["generator"] == "screened" and r["regime"] == "moderate" and r["seed"] == "11"
+            )
+            old_d, new_d = dst_r["key_digest"], src_r["key_digest"]
+            for aname in ("y_test", "pred_ols_start", "pred_oracle", "pred_raw", "pred_calibrated"):
+                old_k = lga._pkg_array_key(dst_r, aname)
+                src_k = lga._pkg_array_key(src_r, aname)
+                dst_tmp = {**dst_r, "key_digest": new_d}
+                arrs_s[lga._pkg_array_key(dst_tmp, aname)] = arrs_s[src_k].copy()
+                if old_k in arrs_s and old_k != lga._pkg_array_key(dst_tmp, aname):
+                    del arrs_s[old_k]
+            dst_r["canonical_str"] = jnt_twin_cstr
+            dst_r["key_digest"] = new_d
+            for col in ("mse_raw", "mse_calibrated", "ratio", "ratio_calibrated", "share", "share_calibrated"):
+                dst_r[col] = src_r[col]
+            # Direct helper check must fail on cell != canonical_str.
+            with self.assertRaises(lga.AuditError):
+                lga._expected_fit_keys_for_row(dst_r)
+            man_s["dependencies"]["twin_keys"] = [
+                rec for rec in man_s["dependencies"]["twin_keys"] if rec["key_digest"] != old_d
+            ]
+            with (b_split / "rows.csv").open("w", encoding="utf-8", newline="") as fh:
+                w = csv.DictWriter(fh, fieldnames=cols, lineterminator="\n")
+                w.writeheader()
+                w.writerows(rows_s)
+            (b_split / "arrays.npz").write_bytes(lge._arrays_to_npz_bytes(arrs_s))
+            for fname in ("rows.csv", "arrays.npz"):
+                man_s["file_sha256"][fname] = hashlib.sha256((b_split / fname).read_bytes()).hexdigest()
+            (b_split / "manifest.json").write_text(json.dumps(man_s, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaises(lga.AuditError):
+                lga.audit_package_bundle(b_split, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            # (b) Reused T1 key without t1_a3_manifest_path (t1_key_map=None) must be refused.
+            with (pkgh_out / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+                orig_rows = list(csv.DictReader(fh))
+            t1_row = next(r for r in orig_rows if r["owner_tier"] == "T1")
+            t1_meta, _, _ = lga._load_verified_checkpoint(work, t1_row["key_digest"])
+            _, t1_fk, _ = lga._expected_fit_keys_for_row(t1_row)
+            with self.assertRaisesRegex(lga.AuditError, "t1_key_map|t1_a3_manifest"):
+                lga._authenticate_checkpoint_identity(
+                    t1_meta,
+                    t1_row["key_digest"],
+                    t1_fk,
+                    int(t1_row["seed"]),
+                    lge.machine_class_id(mc),
+                    owner_tier="T1",
+                    t1_key_map=None,
+                )
+            with self.assertRaisesRegex(lga.AuditError, "t1_key_map|t1_a3_manifest"):
+                lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=None, work_root=work)
+
+    def test_m3_audit_checks_provenance_of_shrunk_base_and_inner_checkpoints(self) -> None:
+        """Opus M3 / Sol HIGH 3: shrunk base and inner checkpoints must pass provenance check."""
+        import lg_registry as lgr
+
+        h_named = lgr.package_h_named_cells()
+        h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+        xs_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H24.xs"]))
+        cells = (h_by_cstr[xs_cstr],)
+        seeds = (11, 12)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            t1_dir = root / "t1_bundle"
+            a3_meta = root / "t1_a3"
+            _, _, folds, mc = _seed_package_fixture(work, seeds=seeds, pkgh_cells=cells, pkgj_cells=())
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, seeds)
+            lge.seal_t1_a3_manifest(t1_dir, a3_meta, work_root=work, seeds=seeds, n_test=_N_TEST_TINY)
+            a3_mpath = a3_meta / "t1_a3_manifest.json"
+            pkgh_out = root / "pkgh"
+            lge.publish_package(
+                "PkgH", work, pkgh_out, seeds=seeds, cells=cells,
+                t1_a3_manifest=a3_mpath, machine_class=mc, n_test=_N_TEST_TINY, fold_cache=folds,
+            )
+            lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            man = json.loads((pkgh_out / "manifest.json").read_text(encoding="utf-8"))
+            s_rec = next(rec for rec in man["dependencies"]["own_keys"] if rec.get("s_level") == "xs")
+            base_d = s_rec["base_key_digest"]
+            inner_d = s_rec["inner_key_digests"][0]
+
+            # (a) Unauthorized script_hashes on shrunk BASE checkpoint -> refused.
+            work_bad_base = root / "work_bad_base"
+            shutil.copytree(work, work_bad_base)
+            bm_path = lge.checkpoint_dir(work_bad_base, base_d) / "meta.json"
+            bm = json.loads(bm_path.read_text(encoding="utf-8"))
+            bm["script_hashes"]["lg_experiment.py"] = "a" * 64
+            bm_path.write_text(json.dumps(bm, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(lga.AuditError, "provenance|receipt"):
+                lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work_bad_base)
+
+            # (b) Unauthorized script_hashes on shrunk INNER checkpoint -> refused.
+            work_bad_inner = root / "work_bad_inner"
+            shutil.copytree(work, work_bad_inner)
+            im_path = lge.checkpoint_dir(work_bad_inner, inner_d) / "meta.json"
+            im = json.loads(im_path.read_text(encoding="utf-8"))
+            im["script_hashes"]["lg_experiment.py"] = "a" * 64
+            im_path.write_text(json.dumps(im, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(lga.AuditError, "provenance|receipt"):
+                lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work_bad_inner)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1527,6 +1527,26 @@ def _verify_pkg_twin_specs(cells_meta: Sequence[Mapping[str, object]]) -> None:
     for cspec in cells_meta:
         levels = cast(Mapping[str, str], cspec["levels"])
         bsize = int(cast(int, cspec["sample_size"]))
+        expected_cstr = lgr.canonical_string(lgr.canonicalize(levels), sample_size=bsize)
+        if cspec.get("canonical_str") != expected_cstr:
+            raise AuditError(
+                f"cell canonical_str mismatch: got {cspec.get('canonical_str')!r}, expected {expected_cstr!r}"
+            )
+        expected_mv = lgr.canonical_string(lgr.matched_v1(levels), sample_size=bsize)
+        if cspec.get("matched_v1_canonical_str") != expected_mv:
+            raise AuditError(
+                f"matched_v1_canonical_str mismatch for {expected_cstr}: "
+                f"got {cspec.get('matched_v1_canonical_str')!r}, expected {expected_mv!r}"
+            )
+        prim_map = cast(Mapping[str, str], cspec.get("primary_control_by_gen", {}))
+        for gen in cast(Sequence[str], cspec.get("applicable_generators", ())):
+            prim_lv = lgr.make_levels(G="m") if gen in ("known1hop", "falseedge") else lgr.V1
+            expected_prim = lgr.canonical_string(prim_lv, sample_size=bsize)
+            if prim_map.get(gen) != expected_prim:
+                raise AuditError(
+                    f"primary_control_by_gen[{gen!r}] mismatch for {expected_cstr}: "
+                    f"got {prim_map.get(gen)!r}, expected {expected_prim!r}"
+                )
         expected = _expected_twin_canonical(levels, bsize)
         if cspec.get("twin_canonical_str") != expected:
             raise AuditError(
@@ -1810,17 +1830,18 @@ def _load_pkgh_sealed_seeds(
     return frozenset(int(s) for s in cast(Sequence[int], h_man.get("published_seeds", ())))
 
 
-def _check_pkg_required_roles(
+def _expected_pkg_roles(
     manifest: Mapping[str, object],
-    present_roles: set[tuple[str, str, str, str, int, int]],
     *,
     pkgh_sealed_seeds: frozenset[int] | None = None,
-) -> None:
+) -> tuple[set[tuple[str, str, str, str, int, int]], set[tuple[str, str, str, str, int, int]]]:
     _import_lg_readings()
     import lg_registry as lgr
 
     pub_seeds = tuple(int(s) for s in cast(Sequence[int], manifest["published_seeds"]))
     pending_shrunk = cast(Mapping[str, object], manifest.get("pending_shrunk_cells", {}))
+    required: set[tuple[str, str, str, str, int, int]] = set()
+    forbidden_unsealed: set[tuple[str, str, str, str, int, int]] = set()
     for cspec in cast(Sequence[Mapping[str, object]], manifest["cells"]):
         cstr = str(cspec["canonical_str"])
         bsize = int(cast(int, cspec["sample_size"]))
@@ -1843,19 +1864,45 @@ def _check_pkg_required_roles(
             for reg in _REGIMES:
                 for s in pub_seeds:
                     for role, cname in checks:
+                        rkey = (role, cname, str(gen), reg, s, bsize)
                         unsealed_h = (
                             pkgh_sealed_seeds is not None
                             and s not in pkgh_sealed_seeds
                             and _audit_role_uses_pkgh(role, cname, str(gen), reg, bsize)
                         )
-                        is_present = (role, cname, str(gen), reg, s, bsize) in present_roles
                         if unsealed_h:
-                            if is_present:
-                                raise AuditError(
-                                    f"unsealed PkgH {role} row {cname} leaked into PkgJ on {(gen, reg, s, bsize)}"
-                                )
-                        elif not is_present:
-                            raise AuditError(f"missing required {role} row {cname} on {(gen, reg, s, bsize)}")
+                            forbidden_unsealed.add(rkey)
+                        else:
+                            required.add(rkey)
+    return required, forbidden_unsealed
+
+
+def _check_pkg_required_roles(
+    manifest: Mapping[str, object],
+    present_roles: set[tuple[str, str, str, str, int, int]],
+    *,
+    pkgh_sealed_seeds: frozenset[int] | None = None,
+) -> None:
+    required, forbidden_unsealed = _expected_pkg_roles(manifest, pkgh_sealed_seeds=pkgh_sealed_seeds)
+    leaked = sorted(present_roles & forbidden_unsealed)
+    if leaked:
+        role, cname, gen, reg, s, bsize = leaked[0]
+        raise AuditError(
+            f"unsealed PkgH {role} row {cname} leaked into PkgJ on {(gen, reg, s, bsize)}"
+        )
+    missing = sorted(required - present_roles)
+    if missing:
+        role, cname, gen, reg, s, bsize = missing[0]
+        raise AuditError(f"missing required {role} row {cname} on {(gen, reg, s, bsize)}")
+    unexpected = sorted(present_roles - required)
+    if unexpected:
+        role, cname, gen, reg, s, bsize = unexpected[0]
+        pending_shrunk = cast(Mapping[str, object], manifest.get("pending_shrunk_cells", {}))
+        if cname in pending_shrunk:
+            raise AuditError(
+                f"pending_shrunk_cells lists {cname} but {role} row is present on {(gen, reg, s, bsize)}"
+            )
+        raise AuditError(f"unexpected {role} row {cname} outside package spec on {(gen, reg, s, bsize)}")
 
 
 def _verify_pkg_rows_and_arrays(
@@ -1873,6 +1920,11 @@ def _verify_pkg_rows_and_arrays(
     with np.load(bundle_dir / "arrays.npz", allow_pickle=False) as npz:
         arr_names = set(npz.files)
         for row in rows:
+            if row["cell"] != row["canonical_str"]:
+                raise AuditError(
+                    f"row identity mismatch on role={row['role']!r}: "
+                    f"cell={row['cell']!r} != canonical_str={row['canonical_str']!r}"
+                )
             rk = (
                 row["role"], row["cell"], row["generator"], row["regime"],
                 int(row["seed"]), int(row["sample_size"]), int(row["draw"]), row["cut"],
@@ -2135,12 +2187,33 @@ def _load_verified_checkpoint(
         if not (cdir / fname).is_file():
             raise AuditError(f"post-seal checkpoint corruption for key {digest}: missing {fname}")
     meta = cast(dict[str, object], json.loads((cdir / "meta.json").read_text(encoding="utf-8")))
+    if meta.get("key_digest") != digest:
+        raise AuditError(f"post-seal checkpoint corruption for key {digest}: key_digest mismatch")
+    exec_id = meta.get("execution_id")
+    mc_id = meta.get("machine_class_id")
+    if not isinstance(exec_id, Mapping) or not _is_hex64(mc_id):
+        raise AuditError(f"post-seal checkpoint corruption for key {digest}: invalid execution_id or machine_class_id")
+    recomp_self = hashlib.sha256(
+        json.dumps(
+            {"execution_id": exec_id, "machine_class_id": mc_id},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    if recomp_self != digest:
+        raise AuditError(f"post-seal checkpoint corruption for key {digest}: execution_id digest mismatch")
     row_bytes = (cdir / "row.json").read_bytes()
     arr_bytes = (cdir / "arrays.npz").read_bytes()
     if hashlib.sha256(row_bytes).hexdigest() != meta.get("row_sha256"):
         raise AuditError(f"post-seal checkpoint corruption for key {digest}: row_sha256 mismatch")
     if hashlib.sha256(arr_bytes).hexdigest() != meta.get("arrays_sha256"):
         raise AuditError(f"post-seal checkpoint corruption for key {digest}: arrays_sha256 mismatch")
+    if "readings_sha256" in meta:
+        r_path = cdir / "readings.json"
+        if not r_path.is_file():
+            raise AuditError(f"post-seal checkpoint corruption for key {digest}: missing readings.json")
+        if hashlib.sha256(r_path.read_bytes()).hexdigest() != meta.get("readings_sha256"):
+            raise AuditError(f"post-seal checkpoint corruption for key {digest}: readings_sha256 mismatch")
     row = cast(dict[str, object], json.loads(row_bytes.decode("utf-8")))
     with np.load(cdir / "arrays.npz", allow_pickle=False) as npz:
         arrays = {k: np.asarray(npz[k]) for k in npz.files}
@@ -2204,6 +2277,10 @@ def _expected_fit_keys_for_row(
     reg = r["regime"]
     bsize = int(r["sample_size"])
     draw = int(r["draw"])
+    if r["cell"] != r["canonical_str"]:
+        raise AuditError(
+            f"row identity mismatch on role={role!r}: cell={r['cell']!r} != canonical_str={r['canonical_str']!r}"
+        )
     if role == "head_only":
         if r["cell"] not in ("head_only", "head_only_rjt"):
             raise AuditError(f"unexpected non-closed-form head_only cell {r['cell']!r}")
@@ -2213,6 +2290,11 @@ def _expected_fit_keys_for_row(
         lv = lgread._levels_from_canonical(r["canonical_str"])
     except ValueError as exc:
         raise AuditError(f"malformed canonical_str {r['canonical_str']!r} on row: {exc}") from exc
+    expected_cstr = lgr.canonical_string(lgr.canonicalize(lv), sample_size=bsize)
+    if r["canonical_str"] != expected_cstr:
+        raise AuditError(
+            f"non-canonical row identity {r['canonical_str']!r} != expected {expected_cstr!r} for B={bsize}"
+        )
     pair = lgr.cell_fit_keys(lv, gen, reg, sample_size=bsize)
     if pair is None:
         raise AuditError(
@@ -2279,7 +2361,15 @@ def _authenticate_checkpoint_identity(
         )
     fk_str = lgr.fit_key_canonical_str(fk.base_key())
     t1_mkey = f"{fk_str}@s{seed}" if fk.repeat == 0 else f"{fk_str}|r{fk.repeat}@s{seed}"
-    if t1_key_map is not None and (owner_tier == "T1" or t1_mkey in t1_key_map):
+    fk_payload = exec_id.get("fit_key")
+    if not isinstance(fk_payload, Mapping):
+        raise AuditError(f"checkpoint {digest} execution_id missing fit_key mapping")
+    needs_t1_map = owner_tier == "T1" or "registry_fit_key" not in fk_payload
+    if needs_t1_map:
+        if t1_key_map is None:
+            raise AuditError(
+                f"T1 checkpoint {digest} for {t1_mkey} requires authenticated t1_a3_manifest t1_key_map"
+            )
         entry = t1_key_map.get(t1_mkey)
         if entry is None:
             raise AuditError(f"T1 key {t1_mkey} absent from sealed t1_a3_manifest t1_key_map")
@@ -2287,9 +2377,12 @@ def _authenticate_checkpoint_identity(
             raise AuditError(
                 f"T1 checkpoint {digest} disagrees with sealed t1_key_map {entry.get('key_digest')!r} for {t1_mkey}"
             )
-    fk_payload = exec_id.get("fit_key")
-    if not isinstance(fk_payload, Mapping):
-        raise AuditError(f"checkpoint {digest} execution_id missing fit_key mapping")
+    elif t1_key_map is not None and t1_mkey in t1_key_map:
+        entry = t1_key_map[t1_mkey]
+        if entry.get("key_digest") != digest:
+            raise AuditError(
+                f"T1 checkpoint {digest} disagrees with sealed t1_key_map {entry.get('key_digest')!r} for {t1_mkey}"
+            )
     if "registry_fit_key" in fk_payload:
         kind = "cut" if "|" in fk.edge_token else fk.kind
         expected_exec = {
@@ -2320,10 +2413,26 @@ def _authenticate_checkpoint_identity(
                 f"checkpoint {digest} execution_id disagrees with expected FitKey {fk_str} "
                 f"(expected digest {expected_digest})"
             )
-    elif owner_tier != "T1" and (t1_key_map is None or t1_mkey not in t1_key_map):
-        raise AuditError(
-            f"non-T1 checkpoint {digest} missing registry_fit_key binding for {fk_str}"
+
+
+def _check_audit_ckpt_provenance(
+    manifest: Mapping[str, object] | None,
+    meta: Mapping[str, object],
+    fit_pin: object | None,
+) -> None:
+    if manifest is None:
+        return
+    this_dir = str(Path(__file__).resolve().parent)
+    if this_dir not in sys.path:
+        sys.path.insert(0, this_dir)
+    import lg_fitpin as lgfp
+
+    try:
+        lgfp.verify_audit_checkpoint_provenance(
+            manifest, meta, cast(lgfp.VerifiedFitPin | None, fit_pin)
         )
+    except lgfp.FitPinError as exc:
+        raise AuditError(str(exc)) from exc
 
 
 def _verify_one_shrunk_dep(
@@ -2334,6 +2443,8 @@ def _verify_one_shrunk_dep(
     *,
     mc_id: str,
     t1_key_map: Mapping[str, Mapping[str, object]] | None,
+    manifest: Mapping[str, object] | None = None,
+    fit_pin: object | None = None,
 ) -> None:
     digest = str(rec["key_digest"])
     s_level = str(rec["s_level"])
@@ -2350,7 +2461,10 @@ def _verify_one_shrunk_dep(
         )
     matched_rows = rows_by_digest.get(digest, ())
     base_meta, _, _ = _load_verified_checkpoint(work_root, base_d)
+    _check_audit_ckpt_provenance(manifest, base_meta, fit_pin)
     inner_metas = [_load_verified_checkpoint(work_root, d)[0] for d in inners]
+    for imeta in inner_metas:
+        _check_audit_ckpt_provenance(manifest, imeta, fit_pin)
     for r in matched_rows:
         row_s, base_fk, inner_fks = _expected_fit_keys_for_row(r)
         if row_s != s_level:
@@ -2409,18 +2523,7 @@ def _verify_one_work_checkpoint_row(
     meta, _, ckpt_arr = (
         ckpt_loader(d) if callable(ckpt_loader) else _load_verified_checkpoint(wpath, d)
     )
-    if manifest is not None:
-        this_dir = str(Path(__file__).resolve().parent)
-        if this_dir not in sys.path:
-            sys.path.insert(0, this_dir)
-        import lg_fitpin as lgfp
-
-        try:
-            lgfp.verify_audit_checkpoint_provenance(
-                manifest, meta, cast(lgfp.VerifiedFitPin | None, fit_pin)
-            )
-        except lgfp.FitPinError as exc:
-            raise AuditError(str(exc)) from exc
+    _check_audit_ckpt_provenance(manifest, meta, fit_pin)
     y_len = int(np.asarray(npz[_pkg_array_key(r, "y_test")]).size)
     _authenticate_checkpoint_identity(
         meta,
@@ -2509,7 +2612,14 @@ def _verify_pkg_shrunk_and_checkpoints(
     with np.load(bundle_dir / "arrays.npz", allow_pickle=False) as npz:
         for rec in shrunk_deps:
             _verify_one_shrunk_dep(
-                wpath, rec, rows_by_digest, npz, mc_id=mc_id, t1_key_map=t1_key_map
+                wpath,
+                rec,
+                rows_by_digest,
+                npz,
+                mc_id=mc_id,
+                t1_key_map=t1_key_map,
+                manifest=manifest,
+                fit_pin=fit_pin,
             )
         for r in rows:
             d = r["key_digest"]

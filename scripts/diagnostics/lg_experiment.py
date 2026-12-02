@@ -2654,9 +2654,20 @@ def _check_meta_integrity(
     arr_bytes: bytes,
     expected: _ExpectedCheckpoint,
 ) -> str | None:
+    exec_id = meta.get("execution_id")
+    if not isinstance(exec_id, Mapping):
+        return "missing execution_id"
+    recomp_digest = hashlib.sha256(
+        json.dumps(
+            {"execution_id": exec_id, "machine_class_id": expected.mc_id},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
     checks = (
         (meta.get("schema_version") != _CHECKPOINT_SCHEMA_VERSION, "unexpected schema_version"),
         (meta.get("key_digest") != expected.digest, "key_digest mismatch"),
+        (recomp_digest != expected.digest, "execution_id digest mismatch"),
         (meta.get("machine_class_id") != expected.mc_id, "machine_class_id mismatch"),
         (hashlib.sha256(row_bytes).hexdigest() != meta.get("row_sha256"), "row.json digest mismatch"),
         (
