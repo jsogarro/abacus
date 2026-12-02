@@ -3112,7 +3112,6 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
                 noise_ratio=1.01, ctrl_noise_ratio=1.01,
             )
         ]
-        # Add failing B=109 rows to prove B=218 evaluation does not read B=109!
         disc_out_109 = self._make_cell_and_ctrl_outcomes(
             a11t_base, g00_can, ("screened",), lgr_read.CONFIRM_SEEDS,
             noise_ratio=1.50, ctrl_noise_ratio=1.01,
