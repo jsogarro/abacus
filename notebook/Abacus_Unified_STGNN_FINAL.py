@@ -931,6 +931,44 @@ print(f"1.1.4a-B2 ok recomputed flags match {core_sha}")
 print(f"1.1.4a-B2 tamper hash {_tampered_sha}")
 
 
+# In[ ]:
+
+
+# 3.1.5-V7 recompute the Arm 2 d*/L_max determination and assert it against the hash-pinned JSON.
+# Mirrors 1.1.4a-B2: it recomputes with the same module on the same pre-2000 history and does not write
+# the frozen file. The pin covers the canonical JSON, exactly as FROZEN_CONFIG_SHA256 does for Arm 1.
+import hashlib
+
+from abacus_core.tuning.ffd import arm2_determination
+
+ARM2_FFD_CONFIG_SHA256 = "299dfc4f9ebcb25d1683695d71a907a812eca94c2e11f65f07fb324771593797"
+
+_arm2_text = (t114a_PROJECT_ROOT / "config/frozen_arm2_ffd_v1.json").read_text(encoding="utf-8")
+ARM2_FFD_CONFIG = json.loads(_arm2_text)
+_arm2_sha = hashlib.sha256(canonical_config(ARM2_FFD_CONFIG).encode("utf-8")).hexdigest()
+assert _arm2_sha == ARM2_FFD_CONFIG_SHA256, f"Arm 2 FFD config hash {_arm2_sha} != {ARM2_FFD_CONFIG_SHA256}"
+assert ARM2_FFD_CONFIG["statsmodels"] == "0.14.6"
+assert ARM2_FFD_CONFIG["target"] == "CPIAUCNS"
+assert ARM2_FFD_CONFIG["window"] == ["1990-01", "1999-12"]
+_arm2_eligible = {_series: True for _series in _nodes}
+assert sum(_arm2_eligible.values()) == 30
+assert len(_nodes) == 30
+_arm2_recomputed = arm2_determination(_levels, eligible=_arm2_eligible)
+assert _arm2_recomputed["series"] == ARM2_FFD_CONFIG["series"]
+assert _arm2_recomputed["l_max"] == ARM2_FFD_CONFIG["l_max"]
+assert _arm2_recomputed["l_max"] == 92
+assert _arm2_recomputed["tau"] == ARM2_FFD_CONFIG["tau"]
+assert _arm2_recomputed["grid"] == ARM2_FFD_CONFIG["grid"]
+_arm2_cpi = ARM2_FFD_CONFIG["series"][ARM2_FFD_CONFIG["target"]]
+assert _arm2_cpi["reason"] == "inflation_representation"
+assert _arm2_cpi["d"] == 1.0
+_arm2_tampered = json.loads(canonical_config(ARM2_FFD_CONFIG))
+_arm2_tampered["series"]["PPIACO"]["d"] = 1.0 if _arm2_tampered["series"]["PPIACO"]["d"] < 1.0 else 0.8
+assert hashlib.sha256(canonical_config(_arm2_tampered).encode("utf-8")).hexdigest() != ARM2_FFD_CONFIG_SHA256
+print(f"3.1.5-V7 ok: {ARM2_FFD_CONFIG['headline_text']}")
+print(f"3.1.5-V7 pin {ARM2_FFD_CONFIG_SHA256} l_max {ARM2_FFD_CONFIG['l_max']} CPIAUCNS held at its Arm 1 log change")
+
+
 # ## Step 2.1 - Temporal slicing and leakage control
 
 # In[ ]:
@@ -1969,7 +2007,7 @@ def t312_fold_inputs(fold_id):
             f"t312_cpi fold {fold_id} h {h} compared {compared} "
             f"exact_match {exact} explained_revision {explained} unexplained {unexplained}"
         )
-    return z, d, proxy, lines, compared_by_h
+    return z, d, proxy, lines, compared_by_h, rep
 
 
 def t312_family(key, ref_cache=None):
@@ -2244,6 +2282,7 @@ print("t312_demos_ok")
 t312_z_by_fold = {}
 t312_d_by_fold = {}
 t312_proxy_by_fold = {}
+t312_rep_by_fold = {}
 t312_cpi_compared = {}
 t312_fd_cpi = first_disclosed(cpi_level_events)
 t312_fd_cpi = t312_fd_cpi.loc[t312_fd_cpi["series"].eq("CPIAUCNS")].set_index("period_end").sort_index()
@@ -2252,6 +2291,7 @@ t312_fd_level.index = pd.PeriodIndex(t312_fd_level.index, freq="M")
 
 for t312_fold_id, t312_item in enumerate(parallel_map(t312_fold_inputs, range(len(FOLD_ASOF)), GRAPH_WORKERS)):
     t312_z_by_fold[t312_fold_id], t312_d_by_fold[t312_fold_id], t312_proxy_by_fold[t312_fold_id] = t312_item[:3]
+    t312_rep_by_fold[t312_fold_id] = t312_item[5]
     for t312_line in t312_item[3]:
         print(t312_line)
     for t312_h, t312_n in t312_item[4].items():
@@ -3718,13 +3758,18 @@ print("invariant_3 pass: train origins", len(t423_train), "test origins", len(t4
 
 
 # ---- real panels: every origin reads the history as known at that origin
-def t423_frame(asof):
-    """Transformed history as known at ``asof``, and the series DU-001 proxied to build it."""
+def t423_frame(asof, transform=None):
+    """Transformed history as known at ``asof``, and the series DU-001 proxied to build it.
+
+    ``transform`` defaults to Arm 1's applicator; Arm 2 passes its own, so one frame
+    builder serves both arms and neither transform is applied twice.
+    """
     history, flags = monthly_history_asof(
         t311_events_by_series, asof, t311_policies, t311_first_vintages, fallback=True,
     )
     history = history.loc[:asof.to_period("M")]
-    transformed = apply_arm1(represent_levels(history, t311_policies), t311_flags)
+    levels = represent_levels(history, t311_policies)
+    transformed = apply_arm1(levels, t311_flags) if transform is None else transform(levels)
     proxied = flags.groupby("series")["vintage_proxy"].any() if len(flags) else pd.Series(dtype=bool)
     return transformed.reindex(t423_grid)[t312_nodes], sorted(proxied.index[proxied.to_numpy(dtype=bool)])
 
@@ -5956,12 +6001,15 @@ from abacus_core.experiment_contracts import EdgeSet, last_label_eligible_origin
 from abacus_core.model.device import device_class
 from abacus_core.model.graph_parallel import build_fixedb_refs, fit_workers, parallel_map
 from abacus_core.model.aux_labels import build_auxiliary_labels
+from abacus_core.model.edges import build_edge_index
 from abacus_core.model.run_specs import DF_FLOOR, VALIDATION_SEEDS, RunSpec
 from abacus_core.model.walkforward import (
     batches_for_shared_inputs, build_joint_fold_inputs_from_histories, cuda_determinism, cuda_preflight,
     device_timing, ensemble, map_forked, run_matrix,
 )
 from abacus_core.timing import VALIDATION_LABEL_BOUND
+from abacus_core.tuning.ffd import absent_series, apply_arm2
+from abacus_core.tuning.arm3 import arm3_graph
 from abacus_core.tuning.bundle import fold_graph_from_record
 from abacus_core.tuning.graph import PairFamilyInputs, build_graphs_for_floors, fixedb_keys_for, load_graph_definitions
 from abacus_core.tuning import controls
@@ -5978,9 +6026,10 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         raise ValueError("ABACUS_6A_ARMS must name at least one arm, not an empty entry")
     if len(set(T6A_ARMS)) != len(T6A_ARMS):
         raise ValueError(f"ABACUS_6A_ARMS repeats an arm: {T6A_ARMS}")
-    if not set(T6A_ARMS) <= {"arm1", "arm4", "arm5"}:
-        t6a_unknown = sorted(set(T6A_ARMS) - {"arm1", "arm4", "arm5"})
-        raise ValueError(f"ABACUS_6A_ARMS names arms this build does not run: {t6a_unknown}; use arm1, arm4 or arm5")
+    if not set(T6A_ARMS) <= {"arm1", "arm2", "arm3", "arm4", "arm5"}:
+        t6a_unknown = sorted(set(T6A_ARMS) - {"arm1", "arm2", "arm3", "arm4", "arm5"})
+        raise ValueError(
+            f"ABACUS_6A_ARMS names arms this build does not run: {t6a_unknown}; use arm1, arm2, arm3, arm4 or arm5")
     if T6A_PERIOD == "validation" and T6A_ARMS != ("arm1",):
         raise ValueError("the graph controls are test-only: ABACUS_6A_PERIOD=validation runs arm1 alone")
     # DU-008 and Amendment 4 make the registered run CUDA-only, so the default is the
@@ -6043,14 +6092,24 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             "6a.EXE needs an output root: set ABACUS_6A_ROOT so the 6a-root cell claims it "
             "before any frame is built; a run that writes nothing is refused"
         )
-    if any(s.df_floor != DF_FLOOR and s.arm not in ("arm1", "arm4", "arm5") for s in t6a_full_specs):
-        raise ValueError("6a.EXE builds a floor other than 30 for arm1 only")
+    # Every arm this build runs inherits Arm 1's frozen floor (DU-007), so a non-30 floor is allowed for
+    # each of them; the guard stays so a future arm cannot arrive at a floor nobody built a graph for.
+    if any(s.df_floor != DF_FLOOR and s.arm not in ("arm1", "arm2", "arm3", "arm4", "arm5") for s in t6a_full_specs):
+        raise ValueError("6a.EXE builds a floor other than 30 for the arms this build runs")
+    t6a_arm2 = "arm2" in T6A_ARMS
+    t6a_arm3 = "arm3" in T6A_ARMS
     t6a_extra_floors = sorted({s.df_floor for s in t6a_full_specs if s.df_floor != DF_FLOOR})
+    # EDGE_INDEX holds floor 30 and Arm 1's raw survivors are not kept as a GraphRecord there, so an
+    # Arm 3 run rebuilds floor 30 for its keys and asserts it against the pinned EDGE_INDEX below.
+    t6a_graph_floors = sorted(set(t6a_extra_floors) | ({DF_FLOOR} if t6a_arm3 else set()))
     t6a_graph_at = {}
     t6a_graph_records = {}
-    if t6a_extra_floors:                                              # EDGE_INDEX holds floor 30; a frozen 15 or 20 is built for the folds being fit
+    t6a_definitions = None
+    if t6a_graph_floors or t6a_arm2:                                  # one definition load for every graph this cell builds
         t6a_definitions = load_graph_definitions()
-        t6a_pair_keys = sorted({(s.horizon, s.fold_id) for s in t6a_full_specs if s.df_floor != DF_FLOOR})
+    if t6a_graph_floors:                                              # a frozen 15 or 20, and floor 30 for Arm 3's k
+        t6a_pair_keys = sorted({(s.horizon, s.fold_id) for s in t6a_full_specs
+                                if s.df_floor != DF_FLOOR or (t6a_arm3 and s.df_floor == DF_FLOOR)})
         t6a_pairs = {
             (h, fold_id): PairFamilyInputs(
                 changes=t312_d_by_fold[fold_id], standardized=t312_z_by_fold[fold_id],
@@ -6065,26 +6124,39 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         )
         t6a_refs = build_fixedb_refs(set().union(*t6a_found), fixedb_reference, GRAPH_WORKERS, FIXEDB_REF)
         t6a_built = parallel_map(
-            lambda key: build_graphs_for_floors(t6a_pairs[key], t6a_definitions, ref_cache=t6a_refs),
+            lambda key: build_graphs_for_floors(
+                t6a_pairs[key], t6a_definitions, floors=tuple(t6a_graph_floors), ref_cache=t6a_refs),
             t6a_pair_keys, GRAPH_WORKERS,
         )
         for t6a_group in t6a_built:
             for t6a_record in t6a_group:
-                if t6a_record.floor in t6a_extra_floors:
-                    t6a_graph_records[(t6a_record.horizon, t6a_record.fold_id, t6a_record.floor)] = t6a_record
-                    t6a_graph_at[(t6a_record.horizon, t6a_record.fold_id, t6a_record.floor)] = fold_graph_from_record(
-                        t6a_record, t312_nodes,
-                    )
+                t6a_graph_records[(t6a_record.horizon, t6a_record.fold_id, t6a_record.floor)] = t6a_record
+                t6a_graph_at[(t6a_record.horizon, t6a_record.fold_id, t6a_record.floor)] = fold_graph_from_record(
+                    t6a_record, t312_nodes,
+                )
+    if t6a_arm3:                                                      # the rebuild must reproduce the pinned Arm 1 graph before Arm 3 reads k
+        for t6a_h, t6a_fold_id, t6a_floor in sorted(t6a_graph_records):
+            if t6a_floor != DF_FLOOR:
+                continue
+            t6a_rebuilt = t6a_graph_at[(t6a_h, t6a_fold_id, t6a_floor)]
+            t6a_pinned = EDGE_INDEX[EdgeKey("arm1", t6a_h, t6a_fold_id, len(t312_nodes))]
+            if (controls.digest_of_graph(t6a_rebuilt.edge_index, t6a_rebuilt.edge_type, tuple(t312_nodes))
+                    != controls.digest_of_graph(t6a_pinned.edge_index, t6a_pinned.edge_type, tuple(t312_nodes))):
+                raise AssertionError(
+                    f"STOP-6A-ARM3: the floor-30 rebuild of Arm 1 h={t6a_h} fold={t6a_fold_id} does not "
+                    "reproduce the pinned EDGE_INDEX graph")
     t6a_admissible = candidate_pairs(t312_nodes, t312_overlap)[0]     # the one D-033 family; the rewire never enumerates another
-    t6a_controls = tuple(arm for arm in T6A_ARMS if arm != "arm1")
-    if t6a_controls:                                                  # the pre-fit hard stop: no control fit before this passes
+    # Arm 3 takes Arm 1's source graph, so it needs the same digest hard stop as Arm 4; Arms 2 and 5 do not.
+    t6a_digest_arms = tuple(arm for arm in T6A_ARMS if arm in ("arm3", "arm4"))
+    t6a_controls = tuple(arm for arm in T6A_ARMS if arm in ("arm4", "arm5"))
+    if t6a_digest_arms:                                               # the pre-fit hard stop: no digest arm fits before this passes
         t6a_handoff = resolve_arm1_handoff(require_digest=True)        # ABACUS_6A_ARM1_DIGEST, or the argument; no default
         if t6a_handoff.digest is None:                                # require_digest=True already refuses this
             raise RuntimeError("STOP-6A-EXE: resolve_arm1_handoff returned no digest path")
         t6a_arm1_digest = read_arm1_digest(t6a_handoff.digest)
         t6a_rebuilt = {}
         for t6a_spec in t6a_full_specs:
-            if t6a_spec.arm not in t6a_controls:
+            if t6a_spec.arm not in t6a_digest_arms:
                 continue
             t6a_graph_key = (t6a_spec.horizon, t6a_spec.fold_id, t6a_spec.df_floor)
             t6a_source = (EDGE_INDEX[EdgeKey("arm1", t6a_spec.horizon, t6a_spec.fold_id, len(t312_nodes))]
@@ -6092,20 +6164,20 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
             t6a_rebuilt[t6a_graph_key] = (t6a_source.edge_index, t6a_source.edge_type, tuple(t312_nodes))
         check_arm1_source_graphs(t6a_rebuilt, t6a_arm1_digest, freeze_digest=t6a_freeze.freeze_digest,
                                  control_device_class=controls.worker_device_class(T6A_DEVICE))
+    def t6a_arm1_source(h, fold_id, floor):
+        if floor == DF_FLOOR:
+            entry = EDGE_CACHE[(fold_id, h)]
+            return (entry["edgeset"], EDGE_INDEX[EdgeKey("arm1", h, fold_id, len(t312_nodes))],
+                    bool(entry["record"]["fallback"]))
+        record = t6a_graph_records[(h, fold_id, floor)]
+        source = controls.source_edgeset(
+            record, fold=t312_folds[h][fold_id], horizon=h, excluded_pairs=t312_overlap,
+        )
+        return source, t6a_graph_at[(h, fold_id, floor)], bool(record.fallback)
+
     t6a_control_graphs = {}
     t6a_rewire_report = []
     if t6a_controls:
-        def t6a_arm1_source(h, fold_id, floor):
-            if floor == DF_FLOOR:
-                entry = EDGE_CACHE[(fold_id, h)]
-                return (entry["edgeset"], EDGE_INDEX[EdgeKey("arm1", h, fold_id, len(t312_nodes))],
-                        bool(entry["record"]["fallback"]))
-            record = t6a_graph_records[(h, fold_id, floor)]
-            source = controls.source_edgeset(
-                record, fold=t312_folds[h][fold_id], horizon=h, excluded_pairs=t312_overlap,
-            )
-            return source, t6a_graph_at[(h, fold_id, floor)], bool(record.fallback)
-
         for t6a_key in sorted({(s.horizon, s.fold_id, s.df_floor, s.arm)
                                for s in t6a_full_specs if s.arm in t6a_controls}):
             t6a_h, t6a_fold_id, t6a_floor, t6a_arm = t6a_key
@@ -6122,11 +6194,70 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
                 )
             t6a_control_graphs[t6a_key] = t6a_graph.edge_index
             t6a_rewire_report.append(t6a_graph.report)
+    if t6a_controls and t6a_rewire_report:
         controls.write_rewire_report(
             t6a_out / "rewire_report.json", t6a_rewire_report,
             freeze_digest=t6a_freeze.freeze_digest, period=T6A_PERIOD,
             arms=t6a_controls, node_ids=t312_nodes,
         )
+    t6a_arm2_absent = {}
+    t6a_arm2_records = {}
+    t6a_arm2_graphs = {}
+    t6a_arm2_report = []
+    if t6a_arm2:
+        t6a_arm2_obs_start = {name: t312_rep_by_fold[0][name].first_valid_index() for name in t312_nodes}
+        t6a_arm2_floors = tuple(sorted({s.df_floor for s in t6a_full_specs if s.arm == "arm2"}))
+        t6a_arm2_keys = sorted({(s.horizon, s.fold_id) for s in t6a_full_specs if s.arm == "arm2"})
+        t6a_arm2_pairs = {}
+        for t6a_h, t6a_fold_id in t6a_arm2_keys:                      # D-111: the A-5 mask is per fold, on Arm 2's own inputs
+            t6a_fold = t312_folds[t6a_h][t6a_fold_id]
+            t6a_absent = absent_series(ARM2_FFD_CONFIG, t6a_arm2_obs_start, t6a_fold.train_start.to_period("M"))
+            t6a_arm2_absent[(t6a_h, t6a_fold_id)] = t6a_absent
+            t6a_z2 = apply_arm2(t312_rep_by_fold[t6a_fold_id], t312_z_by_fold[t6a_fold_id], ARM2_FFD_CONFIG)
+            t6a_present = tuple(name for name in t312_nodes if name not in t6a_absent)
+            t6a_arm2_pairs[(t6a_h, t6a_fold_id)] = PairFamilyInputs(
+                changes=t312_d_by_fold[t6a_fold_id], standardized=t6a_z2[list(t6a_present)],
+                fold=t6a_fold, horizon=t6a_h, nodes=t6a_present,
+                overlap_pairs=tuple(pair for pair in t312_overlap if set(pair) <= set(t6a_present)),
+                cpi_id=CPI_NODE,
+            )
+        t6a_found2 = parallel_map(
+            lambda key: fixedb_keys_for(t6a_arm2_pairs[key], t6a_definitions), t6a_arm2_keys, GRAPH_WORKERS,
+        )
+        t6a_refs2 = build_fixedb_refs(set().union(*t6a_found2), fixedb_reference, GRAPH_WORKERS, FIXEDB_REF)
+        t6a_built2 = parallel_map(
+            lambda key: build_graphs_for_floors(
+                t6a_arm2_pairs[key], t6a_definitions, floors=t6a_arm2_floors, ref_cache=t6a_refs2),
+            t6a_arm2_keys, GRAPH_WORKERS,
+        )
+        for t6a_group in t6a_built2:                                  # Arm 2 has no EDGE_INDEX entry: every floor is built here
+            for t6a_record in t6a_group:
+                t6a_key = (t6a_record.horizon, t6a_record.fold_id, t6a_record.floor)
+                t6a_absent = t6a_arm2_absent[(t6a_record.horizon, t6a_record.fold_id)]
+                t6a_edgeset = controls.source_edgeset(
+                    t6a_record, fold=t312_folds[t6a_record.horizon][t6a_record.fold_id],
+                    horizon=t6a_record.horizon, excluded_pairs=t312_overlap, arm="arm2",
+                )
+                t6a_arm2_records[t6a_key] = t6a_record
+                t6a_arm2_graphs[t6a_key] = build_edge_index(
+                    t6a_edgeset, t312_nodes, present=tuple(name not in t6a_absent for name in t312_nodes),
+                )
+        print("6a.EXE arm2 graphs:", len(t6a_arm2_graphs), "over", len(t6a_arm2_keys), "keys", flush=True)
+    t6a_arm3_graphs = {}
+    t6a_arm3_report = []
+    if t6a_arm3:
+        for t6a_key in sorted({(s.horizon, s.fold_id, s.df_floor) for s in t6a_full_specs if s.arm == "arm3"}):
+            t6a_h, t6a_fold_id, t6a_floor = t6a_key
+            t6a_fold = t312_folds[t6a_h][t6a_fold_id]
+            t6a_graph3 = arm3_graph(
+                record=t6a_graph_records[t6a_key], z=t312_z_by_fold[t6a_fold_id], fold=t6a_fold,
+                horizon=t6a_h, nodes=t312_nodes, overlap_pairs=t312_overlap,
+                rows=granger_rows(t6a_fold, t6a_h), corr=lead_lag_spearman,
+                fdr=bh_select, fallback=fallback_edgeset,
+            )
+            t6a_arm3_graphs[t6a_key] = t6a_graph3.edge_index
+            t6a_arm3_report.append(t6a_graph3.report)
+        print("6a.EXE arm3 graphs:", len(t6a_arm3_graphs), flush=True)
     t6a_clock = {"start": time.perf_counter()}
     if not all(f.month_ends == tuple(month_ends) for h in HORIZONS for f in t312_folds[h]):   # one grid
         raise ValueError("every fold must share the one month grid")
@@ -6158,15 +6289,44 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         raise ValueError("forecast_all needs auxiliary labels, and none were built for one of its folds")
     t6a_frames = dict(zip(t6a_needed, map_forked(lambda p: t423_frame(month_ends[p])[0], t6a_needed, T6A_WORKERS)))
     t6a_clock["frames"] = time.perf_counter()
-    print("6a.EXE frames:", len(t6a_frames), "in", round(t6a_clock["frames"] - t6a_clock["start"]), "s", flush=True)
+    t6a_frames_arm2 = {}
+    t6a_arm2_frame_start = t6a_clock["frames"]
+    if t6a_arm2:                                                      # Arm 2's own transform, on the same one-sided as-of history
+        t6a_arm2_transform = lambda levels: apply_arm2(levels, apply_arm1(levels, t311_flags), ARM2_FFD_CONFIG)
+        t6a_frames_arm2 = dict(zip(
+            t6a_needed,
+            map_forked(
+                lambda p: t423_frame(month_ends[p], transform=t6a_arm2_transform)[0], t6a_needed, T6A_WORKERS,
+            ),
+        ))
+        t6a_clock["frames"] = time.perf_counter()                     # both frame passes together are the frames stage
+    print("6a.EXE frames:", len(t6a_frames), "in", round(t6a_arm2_frame_start - t6a_clock["start"]), "s", flush=True)
+    if t6a_arm2:
+        print("6a.EXE arm2 frames:", len(t6a_frames_arm2), "in",
+              round(t6a_clock["frames"] - t6a_arm2_frame_start), "s", flush=True)
 
     def t6a_inputs_for(key, floor, head):
         h, fold_id, arm = key
         fold = t312_folds[h][fold_id]
-        scaler = fit_node_scaler(t6a_frames[fold.test_positions[0]], t312_nodes, fold.train_positions)   # D-022
-        panels = {p: build_panel_tensor(t6a_frames[p], t312_nodes, t423_seasonal, scaler)
+        t6a_absent = t6a_arm2_absent.get((h, fold_id), ()) if arm == "arm2" else ()
+        t6a_arm_frames = t6a_frames_arm2 if arm == "arm2" else t6a_frames
+
+        def t6a_frame_at(position):                                   # D-111: the mask is a per-fold copy, never a mutation
+            frame = t6a_arm_frames[position]
+            if not t6a_absent:
+                return frame
+            masked = frame.copy()
+            masked.loc[:, list(t6a_absent)] = np.nan
+            return masked
+
+        scaler = fit_node_scaler(t6a_frame_at(fold.test_positions[0]), t312_nodes, fold.train_positions)   # D-022
+        panels = {p: build_panel_tensor(t6a_frame_at(p), t312_nodes, t423_seasonal, scaler)
                   for p in (*fold.train_positions, *fold.test_positions)}
-        if arm in ("arm4", "arm5"):
+        if arm == "arm2":
+            graph = t6a_arm2_graphs[(h, fold_id, floor)]
+        elif arm == "arm3":
+            graph = t6a_arm3_graphs[(h, fold_id, floor)]
+        elif arm in ("arm4", "arm5"):
             graph = t6a_control_graphs[(h, fold_id, floor, arm)]
         elif floor == DF_FLOOR:
             graph = EDGE_INDEX[EdgeKey("arm1", h, fold_id, len(t312_nodes))]
@@ -6256,6 +6416,42 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     print("6a.EXE timing:", json.dumps(t6a_timing))
     print("6a.EXE:", len(t6a_full_ensemble), "seed-ensemble forecasts over", len(t6a_folds), "horizon-fold pairs x",
           len(T6A_CASES), "case x", len(T6A_ARMS), "arm(s)")
+    if T6A_ROOT is not None and t6a_arm2:                             # the Arm 2 diagnostic fields of 3.4.2 (ext), facts only
+        for t6a_key in sorted({(s.horizon, s.fold_id, s.df_floor) for s in t6a_full_specs if s.arm == "arm2"}):
+            t6a_h, t6a_fold_id, t6a_floor = t6a_key
+            t6a_record = t6a_arm2_records[t6a_key]
+            t6a_absent = t6a_arm2_absent[(t6a_h, t6a_fold_id)]
+            t6a_arm1_edges = (tuple(EDGE_CACHE[(t6a_fold_id, t6a_h)]["edgeset"].edges) if t6a_floor == DF_FLOOR
+                              else tuple(t6a_graph_records[t6a_key].final_edges))
+            t6a_arm2_report.append({
+                "arm": "arm2", "horizon": t6a_h, "fold_id": t6a_fold_id, "floor": t6a_floor,
+                "n_survivors": len(t6a_record.raw_survivors),
+                "fallback": bool(t6a_record.fallback),
+                "absent_series": list(t6a_absent),
+                "n_edges": int(t6a_arm2_graphs[t6a_key].edge_index.shape[1]),
+                "graph_digest": controls.digest_of_graph(
+                    t6a_arm2_graphs[t6a_key].edge_index, t6a_arm2_graphs[t6a_key].edge_type, tuple(t312_nodes)),
+                "jaccard_vs_arm1": float(edge_jaccard(t6a_record.final_edges, t6a_arm1_edges)),
+                "n_changed_columns": int(sum(
+                    1 for name in t312_nodes
+                    if ARM2_FFD_CONFIG["series"][name]["eligible"]
+                    and ARM2_FFD_CONFIG["series"][name]["d"] < 1.0 and name not in t6a_absent)),
+            })
+        controls.write_rewire_report(
+            t6a_out / "arm2_report.json", t6a_arm2_report,
+            freeze_digest=t6a_freeze_digest, period=T6A_PERIOD, arms=("arm2",), node_ids=t312_nodes,
+            schema="abacus-arm2-report-v1",
+            extra={"frozen_config_sha256": ARM2_FFD_CONFIG_SHA256, "l_max": float(ARM2_FFD_CONFIG["l_max"]),
+                   "code_commit": t6a_commit},
+        )
+        print("6a.EXE arm2 report:", t6a_out / "arm2_report.json", "with", len(t6a_arm2_report), "keys")
+    if T6A_ROOT is not None and t6a_arm3:
+        controls.write_rewire_report(
+            t6a_out / "arm3_report.json", t6a_arm3_report,
+            freeze_digest=t6a_freeze_digest, period=T6A_PERIOD, arms=("arm3",), node_ids=t312_nodes,
+            schema="abacus-arm3-report-v1", extra={"code_commit": t6a_commit},
+        )
+        print("6a.EXE arm3 report:", t6a_out / "arm3_report.json", "with", len(t6a_arm3_report), "keys")
     if T6A_ROOT is not None:
         (t6a_out / "timing.json").write_text(json.dumps(t6a_timing, indent=2) + "\n")
         pd.DataFrame([vars(e) for e in t6a_full_ensemble]).to_csv(t6a_out / "ensemble.csv", index=False)
@@ -7536,4 +7732,111 @@ else:
     t6b_attribution_path.write_text(json.dumps(dataclasses.asdict(t6b_report), indent=2, sort_keys=True) + "\n")
     print("6b.ATTRIBUTION: wrote", t6b_attribution_path, "with", len(t6b_degenerate_keys), "degenerate and",
           len(t6b_report.low_change_keys), "low-change keys")
+
+
+# In[ ]:
+
+
+# 6b.ARM23-COMPARE-run: the read-only, DESCRIPTIVE comparison of Arm 1 against Arm 2 and Arm 3
+# (plan section 3, the #87 analogue). PR-8.1 registers no gate for Arms 2 and 3, so this emits no
+# verdict: each pair reports its adjusted MASE, the signed median-MASE difference (comparator minus
+# Arm 1, so positive means Arm 1 is lower), the Giacomini-White direction and p-value, n_eff and
+# coverage, each on its own intersection of required origins. Off unless ABACUS_6A_ARM23_COMPARE=1.
+# It reads the saved test panels -- Arm 1's under ABACUS_6A_ARM1_ROOTS, the comparators' under
+# ABACUS_6A_ROOT -- fits nothing, needs no GPU and runs no Granger work.
+import json
+import os
+from pathlib import Path
+
+import pandas as pd
+
+from abacus_core import attribution
+from abacus_core.model.artefacts import read_panel
+from abacus_core.tuning.handoff import resolve_arm1_handoff
+from abacus_core.tuning.oos import load_authority
+
+if os.environ.get("ABACUS_6A_ARM23_COMPARE") != "1":
+    print("6b.ARM23-COMPARE: skipped; set ABACUS_6A_ARM23_COMPARE=1 with ABACUS_6A_ARM1_ROOTS, "
+          "ABACUS_6A_ROOT, ABACUS_6A_FREEZE and ABACUS_6A_EXPECT after the Arm 2 and Arm 3 run")
+else:
+    t6b23_missing = [name for name in ("ABACUS_6A_ROOT", "ABACUS_6A_FREEZE", "ABACUS_6A_EXPECT")
+                     if not os.environ.get(name)]
+    if t6b23_missing:
+        raise RuntimeError(f"STOP-6B-ARM23: set {t6b23_missing}")
+    t6b23_handoff = resolve_arm1_handoff(require_roots=True)
+    t6b23_root = Path(os.environ["ABACUS_6A_ROOT"])
+    t6b23_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+    t6b23_arm1_panels = [root / "panels" / attribution.ARM_MODEL_IDS["arm1"]
+                         for root in t6b23_handoff.roots
+                         if (root / "panels" / attribution.ARM_MODEL_IDS["arm1"]).is_dir()]
+    if len(t6b23_arm1_panels) != 1:
+        raise RuntimeError(
+            f"STOP-6B-ARM23: expected exactly one Arm 1 panel under the Arm 1 root(s), found {len(t6b23_arm1_panels)}")
+    t6b23_stored = {"arm1": read_panel(t6b23_arm1_panels[0], freeze_digest=t6b23_freeze.freeze_digest)}
+    t6b23_available = {}
+    for t6b23_arm in attribution.COMPARATOR_ARMS:                      # a missing arm (owner no-go) is skipped, not a crash
+        t6b23_panel_dir = t6b23_root / "panels" / attribution.ARM_MODEL_IDS[t6b23_arm]
+        t6b23_available[t6b23_arm] = t6b23_panel_dir.is_dir()
+        if not t6b23_available[t6b23_arm]:
+            print(f"6b.ARM23-COMPARE: skipping {t6b23_arm}, no panel at {t6b23_panel_dir}")
+    t6b23_comparators = attribution.select_comparator_arms(t6b23_available)
+    for t6b23_arm in t6b23_comparators:
+        t6b23_stored[t6b23_arm] = read_panel(
+            t6b23_root / "panels" / attribution.ARM_MODEL_IDS[t6b23_arm], freeze_digest=t6b23_freeze.freeze_digest)
+    t6b23_panels = {
+        t6b23_arm: attribution.ArmPanel(
+            arm=t6b23_arm, panel=t6b23_stored[t6b23_arm].panel, manifest=t6b23_stored[t6b23_arm].manifest,
+            node_ids=tuple(t312_nodes), seeds=SEEDS)
+        for t6b23_arm in ("arm1", *t6b23_comparators)
+    }
+    t6b23_test_ids = {h: set(t6a_test_ids[h]) for h in HORIZONS}
+    t6b23_required_origins = pd.DataFrame(
+        [(fold.fold_id, h, origin) for h in HORIZONS for fold in t312_folds[h] if fold.fold_id in t6b23_test_ids[h]
+         for origin in fold.test_origins],
+        columns=["fold_id", "h", "origin"],
+    )
+    t6b23_absent = []
+    t6b23_arm2_report = t6b23_root / "arm2_report.json"
+    if t6b23_arm2_report.is_file():
+        t6b23_document = json.loads(t6b23_arm2_report.read_text(encoding="utf-8"))
+        if t6b23_document.get("schema") != "abacus-arm2-report-v1":
+            raise RuntimeError(f"STOP-6B-ARM23: {t6b23_arm2_report} is not an abacus-arm2-report-v1 report")
+        if t6b23_document.get("freeze_digest") != t6b23_freeze.freeze_digest:
+            raise RuntimeError("STOP-6B-ARM23: the Arm 2 report records a different freeze")
+        t6b23_absent = [
+            {"horizon": int(entry["horizon"]), "fold_id": int(entry["fold_id"]),
+             "absent_series": list(entry["absent_series"])}
+            for entry in t6b23_document["keys"]
+        ]
+    t6b23_records = []
+    for t6b23_arm in t6b23_comparators:
+        t6b23_rows = attribution.compare_arm_pair_panels(
+            arm1=t6b23_panels["arm1"], comparator=t6b23_panels[t6b23_arm],
+            mase_reference=t6b23_stored["arm1"].mase_reference,
+            required_origins=t6b23_required_origins,
+        )
+        t6b23_records.extend(attribution.comparison_records(t6b23_rows))
+    for t6b23_row in t6b23_records:
+        print(f"6b.ARM23-COMPARE arm1 vs {t6b23_row['comparator_arm']} {t6b23_row['case']} "
+              f"h={t6b23_row['horizon']} delta_median={t6b23_row['adjusted_mase_delta_median']} "
+              f"gw={t6b23_row['gw_direction']}/{t6b23_row['gw_status']} n_eff={t6b23_row['n_eff']} "
+              f"paired={t6b23_row['paired_origins']}")
+    if any(record["absent_series"] for record in t6b23_absent):
+        print("6b.ARM23-COMPARE arm2 keys with an absent series:",
+              [(record["horizon"], record["fold_id"]) for record in t6b23_absent
+               if record["absent_series"]])
+    t6b23_document = {
+        "schema": "abacus-arm23-comparison-v1",
+        "gate": "none: PR-8.1 registers no gate for arm2 or arm3; this comparison is descriptive",
+        "freeze_digest": t6b23_freeze.freeze_digest,
+        "period": "test",
+        "arm1_manifest": t6b23_panels["arm1"].manifest,
+        "comparator_manifests": {arm: t6b23_panels[arm].manifest for arm in t6b23_comparators},
+        "skipped_comparators": [arm for arm in attribution.COMPARATOR_ARMS if arm not in t6b23_comparators],
+        "arm2_absent_series": t6b23_absent,
+        "keys": t6b23_records,
+    }
+    t6b23_path = t6b23_root / "arm23_comparison.json"
+    t6b23_path.write_text(json.dumps(t6b23_document, indent=2, sort_keys=True, default=str) + "\n", encoding="utf-8")
+    print("6b.ARM23-COMPARE: wrote", t6b23_path, "with", len(t6b23_records), "descriptive rows and no verdict")
 

@@ -4297,9 +4297,12 @@ refused rather than reported as an empirical attribution.
 
 - `ArmName`, `ControlArm`, `AttributionVariantLabel`, `GraphKey` (the
   `(horizon, fold_id, floor)` triple), `ARM_ORDER`, `CONTROL_ARMS`,
-  `ARM_MODEL_IDS` (`stgnn`, `stgnn-arm4`, `stgnn-arm5`), `CASES` (both
-  supervision arms, never a subset — dropping one would be selecting the
-  better case) and `LOW_CHANGE_THRESHOLD = 0.5`.
+  `COMPARATOR_ARMS` (`("arm2", "arm3")` — the arms
+  `compare_arm_pair_panels` may take as comparators; PR-8.1 registers no gate
+  for them), `ARM_MODEL_IDS` (`stgnn`, `stgnn-arm2`, `stgnn-arm3`,
+  `stgnn-arm4`, `stgnn-arm5`), `CASES` (both supervision arms, never a subset
+  — dropping one would be selecting the better case) and
+  `LOW_CHANGE_THRESHOLD = 0.5`.
 - `class ArmPanel(arm, panel, manifest, node_ids, seeds)`: one already-read
   arm panel plus the identity its reader verified. The panel already carries
   the five-seed ensemble mean (A-14: average the seeds' predictions first,
@@ -4321,6 +4324,14 @@ refused rather than reported as an empirical attribution.
   `control − Arm 1`, so a positive value means Arm 1's adjusted MASE is
   lower. `gate_reasons` carries the bare #225 reason tokens — advisory at
   h ≠ 6, the gate input at h = 6.
+- `class PairComparison(case, horizon, comparator_arm, report, gw,
+  adjusted_mase_delta_median, adjusted_mase_delta_mean)`: one Arm 1 vs one
+  comparator arm (Arm 2 or Arm 3) at one `(case, h)` — facts, never a verdict.
+  `report` is the landed pair record for that pair's own intersection of the
+  two arms with the required origins, and `gw` its single GW record bound to
+  those same keys. The deltas are `comparator − Arm 1`, so a positive value
+  means Arm 1's adjusted MASE is lower. There is no gate field: PR-8.1
+  registers no gate for Arm 2 or Arm 3.
 - `class CaseAttribution(case, horizon, members, pairs, gate, gate_reasons)`:
   one case at one horizon — both contrasts, each on its own intersection,
   and at h = 6 its gate. `gate` is `None` at every other horizon; a variant
@@ -4348,6 +4359,29 @@ refused rather than reported as an empirical attribution.
   then returns the headline and both sensitivities. It raises `ValueError`
   naming the offending arm, manifest field or key instead of returning a
   partial result that could be read as a pass.
+- `compare_arm_pair_panels(*, arm1, comparator, mase_reference,
+  required_origins, horizons=SUPPORTED_HORIZONS, expected_seeds=OOS_SEEDS) ->
+  tuple[PairComparison, ...]`: the descriptive comparison. `arm1` is the
+  reference model and `comparator` is Arm 2 or Arm 3 (any other arm is
+  refused); each `ArmPanel` covers both supervision cases. Each pair is
+  evaluated on **its own** intersection of the two arms with the required
+  origins, so one arm's missing origin cannot shrink another contrast, and
+  the numeric half is `inference.compare_arm_pair`'s whole. It validates both
+  panels' identity (one freeze, node order, per-cell configuration, period and
+  complete seed lineage) and raises `ValueError` naming the offending arm,
+  manifest field or key. It never returns a partial result.
+- `select_comparator_arms(available) -> tuple[str, ...]`: the registered
+  comparator arms whose panel the caller found, in registration order.
+  `available` is a mapping of arm id to a boolean; a missing Arm 2 panel
+  (the owner no-go'd that GPU run) is skipped. An empty selection or an
+  unknown arm is a `ValueError` — the comparison will not invent a result
+  from the arm that remains. This function does no I/O.
+- `comparison_records(rows) -> list[dict[str, object]]`: the JSON-ready
+  record per comparison — `case`, `horizon`, `comparator_arm`, both
+  `model_id`/`control_id`, both sides' pair-bound adjusted MASE statistics,
+  the two deltas, the GW record bound to the same keys, the two row counts,
+  `paired_origins` and the fixed `gate` token that says no gate exists. No
+  key holds `pass` or `fail`.
 
 ### Invariants
 
@@ -4383,10 +4417,16 @@ refused rather than reported as an empirical attribution.
   with degenerate keys excluded and again with low-change keys (fraction
   under 50%) excluded. Those variants are descriptive: they never replace
   the headline and never gate, and every degenerate key is flagged.
+- **The landed verdict is untouched, and the new pair issues none.** The
+  Arm 1/4/5 report is byte-for-byte what it was before Arm 2 and Arm 3
+  existed (`tests/shared/test_attribution.py:279` asserts the byte-identical
+  report), and `compare_arm_pair_panels`/`comparison_records` produce facts
+  with no `pass`/`fail` key — PR-8.1 registers no gate for Arm 2 or Arm 3, so
+  neither can be read as one.
 
 ### Tests
 
-`tests/shared/test_attribution.py` (37 cases, four classes):
+`tests/shared/test_attribution.py` (55 cases, five classes):
 `AttributionGateTests` pins the h = 6 conjunction — both wins pass, either
 MASE tie or loss fails, an unresolved or non-estimable GW cannot pass, `fail`
 beats `not_established`, h = 1/3 report without a verdict and h = 12 is
@@ -4400,6 +4440,14 @@ they never replace the headline and never gate, and the flagged keys;
 or partial manifest, an incomplete seed lineage, a wrong freeze or node
 order, a missing reference row, a non-positive denominator, a graph key
 outside the design and a requested key without a changed fraction.
+`AttributionComparatorTests` pins the Arm 1 vs Arm 2/Arm 3 comparison: the
+Arm 1/4/5 report stays byte-identical, a missing comparator panel is skipped
+and an empty selection is refused (`select_comparator_arms`), each pair uses its own intersection,
+the deltas are `comparator − Arm 1` both ways, the GW record is bound to the
+same keys, no record carries a verdict, both cases and all four horizons are
+reported without pooling, the records are JSON-serialisable, and a malformed
+panel, Arm 1 as a comparator, a wrong freeze, a non-positive MASE scale, an
+incomplete seed ensemble or a wrong node order is refused.
 
 ---
 
@@ -5309,11 +5357,14 @@ data.
   canonical empty graph (`edge_index` `[2, 0]`, `edge_type` `[0]`, keyed to
   `ZERO_GRAPH_ARM`). The floor does not affect the graph but is validated
   here, so a spec wired to an unapproved floor is caught before a fit.
-- `source_edgeset(record, *, fold, horizon, excluded_pairs=()) -> EdgeSet`:
-  the actual Arm 1 `EdgeSet` behind a `GraphRecord`. It preserves the
-  record's estimator and lag order, so a Spearman fallback stays
+- `source_edgeset(record, *, fold, horizon, excluded_pairs=(), arm: str =
+  "arm1") -> EdgeSet`: the actual Arm 1 `EdgeSet` behind a `GraphRecord`. It
+  preserves the record's estimator and lag order, so a Spearman fallback stays
   `estimator="correlation"` and `lag_order=1`; the record's fallback flag is
-  passed separately because it is not an `EdgeSet` field.
+  passed separately because it is not an `EdgeSet` field. `arm` is the label
+  the resulting `EdgeSet` carries — `"arm1"` for the control preflight, and
+  Arm 2 and Arm 3 pass their own so a report names the arm that produced the
+  edges.
 - `class ControlGraph(arm, edge_index, report)`: one Arm 4/5 graph and its
   per-key provenance report.
 - `control_graph(arm, *, node_ids, horizon, fold_id, floor, source=None,
@@ -5326,9 +5377,12 @@ data.
   `changed_fraction`, `degenerate`, `low_change` and `empty_graph`. Arm 1 is
   refused because it is not a control.
 - `write_rewire_report(path, entries, *, freeze_digest, period, arms,
-  node_ids) -> Path`: writes `REWIRE_REPORT_SCHEMA`, the freeze digest, the
-  period, the control arms, the node order and the sorted per-key reports
-  beside the control fits.
+  node_ids, schema: str = REWIRE_REPORT_SCHEMA, extra: Mapping[str, object] |
+  None = None) -> Path`: writes the schema tag, the freeze digest, the
+  period, the arms, the node order and the sorted per-key reports beside the
+  fits. The Arm 2 and Arm 3 reports reuse this writer through `schema` (their
+  own tag) and `extra` (their own top-level facts); `extra` may not overwrite
+  a reserved key.
 - `worker_device_class(device) -> dict`: runs `device_class` in a spawned
   worker rather than the notebook parent, so the pre-fit class check reflects
   the process that will fit.
@@ -5340,6 +5394,178 @@ data.
   `low_change_count`). `LOW_CHANGE_THRESHOLD = 0.50` is the descriptive
   "low-change" label; no percentage gates anything.
 
+
+### tuning/ffd.py — Task 3.1.5
+
+Arm 2 of the graph ablation (DU-017, A-6.3 steps 1-3): MLDP fractional
+differencing of represented levels. Arm 2 keeps Arm 1's folds, horizons, floors,
+candidate family and Granger and neural machinery and changes the transform —
+every node except headline CPI is eligible, FFD is of the represented level
+(never the headline index, never π^h), and the training label stays π^h.
+Headline CPI stays at Arm 1's one-month log change. The module owns the
+operator, the ADF decision, the one-time `d*`/`l*`/`L_max` determination, the
+application of that freeze to a panel, and the exact invert / convert / walk
+helpers. It deliberately does not take a second logarithm (the caller hands in
+`represent_levels` output), does not FFD π^h, does not impute, interpolate,
+look ahead or invert with a lag, and does not read a file, materialize data or
+fit anything — importing it does no work beyond binding its constants. The
+freeze document itself is written by `scripts/task_3_1_5_freeze_arm2.py`.
+
+### Public API
+
+- `TAU: Final[float] = 1e-4`: the MLDP truncation threshold — the first weight
+  below it, in absolute value, ends the expansion.
+- `D_GRID: Final[tuple[float, ...]] = tuple(round(index / 20, 2) for index in
+  range(21))`: the frozen search grid `0.00, 0.05, …, 1.00`.
+- `MIN_HISTORY_MONTHS: Final[int] = 84`: D-110's history floor — a series needs
+  this many of its own observed months before it is searched.
+- `FREEZE_WINDOW_MONTHS: Final[int] = 120`: the V-7 freeze window 1990-01
+  through 1999-12.
+- `L_MAX: Final[int] = 92`: DU-017's lookback cap, `FREEZE_WINDOW_MONTHS -
+  ADF_MIN_OBSERVATIONS`. Not a percentile.
+- `ARM1_INFLATION_SERIES: Final[tuple[str, ...]] = ("CPIAUCNS",)`: headline
+  CPI. The search does not run, and `apply_arm2` does not replace Arm 1's
+  column.
+- `ADF_MAXLAG: Final[int] = 12`, `ADF_ALPHA: Final[float] = 0.05`: the ADF lag
+  ceiling and the decision rule (reject iff `p < 0.05`), identical to the
+  notebook's `arm1_determination`.
+- `ADF_MIN_OBSERVATIONS: Final[int] = 28`: D-110's usable-observation floor for
+  an ADF call on an FFD series.
+- `FREEZE_SCHEMA: Final[str] = "abacus-arm2-ffd-freeze-v1"`: the schema tag of
+  the document `arm2_determination` returns.
+- `ffd_weights(d: float, tau: float = TAU) -> tuple[float, ...]`: `w_0 … w_l*`
+  for the expansion at `d`, ending with the first weight below `tau`, so the
+  tuple's length is `l* + 1`. Refuses a `d` outside the grid.
+- `ffd_series(values: pd.Series[float], d: float, tau: float = TAU) ->
+  pd.Series[float]`: the weighted sum of `values` shifted back to `l*`, with
+  the index and name the caller supplied.
+- `adf_rejects(values: pd.Series[float]) -> bool | None`: `p < ADF_ALPHA`, or
+  `None` where D-110 calls the test infeasible.
+- `natural_determination(values: pd.Series[float]) -> dict[str, object]`: step
+  1 for one series — `history_months`, `natural_d`, `natural_l`, the
+  `feasible`/`infeasible` partition of the grid and every `adf_p` it obtained.
+- `arm2_determination(levels: pd.DataFrame, *, eligible: Mapping[str, bool],
+  tau: float = TAU) -> dict[str, object]`: the two-pass determination as the
+  freeze document — `schema`, `tau`, `grid`, `l_max`, `rule`, a per-series
+  entry and the `headline` counts. `eligible` must name exactly the frame's
+  columns.
+- `apply_arm2(levels: pd.DataFrame, arm1_applied: pd.DataFrame, config:
+  Mapping[str, object]) -> pd.DataFrame`: Arm 1's panel with the eligible
+  `d < 1` columns replaced; neither input is mutated.
+- `absent_series(config: Mapping[str, object], observation_starts:
+  Mapping[str, pd.Period], window_start: pd.Period) -> tuple[str, ...]`: the
+  A-5/PR-4.5 trigger — sorted names of transformed series whose first training
+  month falls before `start + l`.
+- `invert_ffd_step(z_hat: float, lags: Sequence[float], weights: Sequence[float])
+  -> float`: one exact undo, `L_t = z_t − Σ_{k≥1} w_k L_{t−k}` with `w_0 = 1`.
+  No padding and no last-observation carry-forward.
+- `pi_h_from_log(level_hat: float, level_origin: float, horizon: int) -> float`:
+  registered π^h, `(1200/h)[L̂_{t+h} − L_t]`.
+- `extend_walk_panel(panel, *, cpi, origin, extra_log_cpi, d, tau=TAU) ->
+  pd.DataFrame`: one walk step's feature frame — only CPI is extended; later
+  predictor months are absent (no LOCF).
+- `walk_arm2_h1(log_cpi_through_t, *, horizon, d, one_step, tau=TAU) ->
+  tuple[float, float]`: walk `horizon` one-step FFD forecasts from a single
+  origin and return `(L_{t+h}, π^h)`.
+
+### Invariants
+
+- **Invariant 13's two ends hold by construction.** The recursion
+  `w_k = -w_{k-1} * (d - k + 1) / k` at `src/abacus_core/tuning/ffd.py:151` gives
+  `(1.0, -1.0, 0.0)` at `d = 1` — the exact first difference — and
+  `(1.0, -0.0)` at `d = 0`, the identity (`src/abacus_core/tuning/ffd.py:143`).
+- **No look-ahead.** Every lag enters through `values.shift(lag)`
+  (`src/abacus_core/tuning/ffd.py:174`), so a value at `t` depends on `t` and earlier
+  only; there is no centring and no forward fill.
+- **The burn-in is explicit and exact.** The first `l*` rows are set to NaN
+  rather than left to fall out of the shift
+  (`src/abacus_core/tuning/ffd.py:175`), and a NaN anywhere in a row's window makes
+  that row NaN — nothing is imputed.
+- **An infeasible ADF is a recorded non-rejection, not a failure.** Fewer than
+  `ADF_MIN_OBSERVATIONS` usable observations returns `None`
+  (`src/abacus_core/tuning/ffd.py:198`), as does statsmodels' "maxlag must be less
+  than …" / "sample size is too short" `ValueError`
+  (`src/abacus_core/tuning/ffd.py:208`); the grid point is recorded under
+  `infeasible` and the search continues. Any other ADF failure raises.
+- **Headline CPI is not fractionally differenced.** `arm2_determination`
+  records `CPIAUCNS` with reason `inflation_representation`
+  (`src/abacus_core/tuning/ffd.py:356`) and `apply_arm2` skips that name
+  (`src/abacus_core/tuning/ffd.py:466`).
+- **`L_max` is the DU-017 constant 92.** `arm2_determination` writes
+  `float(L_MAX)` (`src/abacus_core/tuning/ffd.py:369`); it is not a percentile
+  of the sample. On this grid `l*(0.70)=97` is freeze-infeasible and
+  `l*(0.75)=79` is the longest admitted memory.
+- **`d = 1` keeps Arm 1's column.** Only a series that is both eligible and at
+  `d < 1` is transformed (`src/abacus_core/tuning/ffd.py:469`) and the result starts
+  as a copy of Arm 1's frame (`src/abacus_core/tuning/ffd.py:473`), so a `d = 1`
+  series never picks up an FFD burn-in and every other column stays Arm 1's,
+  bit for bit. `d = 0` replaces Arm 1's difference with the represented level.
+- **The walk does not carry predictors forward.** `extend_walk_panel` blanks
+  every non-CPI column after the origin (`src/abacus_core/tuning/ffd.py:557`);
+  `walk_arm2_h1` inverts only with origin-known and previously inverted log CPI.
+
+### Tests
+
+`tests/shared/test_ffd.py`: `OperatorTests` pins the weight recursion at both
+ends of the grid, the grid refusal and the operator's NaN and burn-in
+behaviour; `AdfDecisionTests` pins the reject/refuse decision and the
+infeasible readings; `DeterminationTests` pins the two passes, the history
+floor, `L_max = 92` and `cap_binding`; `ApplicationTests` pins that only
+eligible `d < 1` columns move, including `d* = 0` replacing a difference with
+the represented level; `AbsenceTests` pins the closed window boundary;
+`InvertTests` pins exact invert round-trip, the registered π^h convert, the
+walk information set, and that a future predictor cannot change the walk
+panel.
+
+### tuning/arm3.py — Tasks 3.3.1, 3.3.2
+
+Arm 3 of the graph ablation (DU-016, issues #116, #117). Arm 3 keeps Arm 1's
+fold, horizon, floor and candidate family and replaces only the estimator —
+independent BH on lag-1 Spearman p-values at `q = BH_Q = 0.05`. Empty after
+BH is D-028 `fallback_edgeset` on Arm 3's own `z`, tagged `arm="arm3"`. It
+does not re-estimate Arm 1, does not use Arm 1's survivor count to select
+edges, does not share Arm 1's fallback graph, and copies neither BH nor
+Spearman: the caller supplies `corr`, `fdr` (the notebook's `bh_select`) and
+`fallback`. `top_k_edges` remains for tests and is unused by `arm3_graph`.
+
+- `SPEARMAN_LAG: Final[int] = 1`: the lag the frozen rule prescribes,
+  `cause[t-1]` against `effect[t]`.
+- `MIN_OBSERVATIONS: Final[int] = 30`: the floor the module is matched
+  against — the notebook's `MIN_CORR_OBS` and
+  `registry.FALLBACK_MIN_OBSERVATIONS`. Arm 3 never applies it, because
+  `corr` owns the floor; the constant is stated here so a drift is visible in
+  one place.
+- `BH_Q`: re-exported from `tuning.registry` (`0.05`).
+- `REPORT_SCHEMA: Final[str] = "abacus-arm3-report-v1"`: the schema tag of the
+  per-key report dict.
+- `class RankedEdges(edges, threshold, ties_at_threshold, short,
+  fallback_shared, n_scored_pairs)`: one family's top-`k` ranking. Unused by
+  `arm3_graph` after DU-016.
+- `class Arm3Graph(edgeset, edge_index, report)`: one key's graph — the
+  `EdgeSet` contract object, the tensors `model.edges.build_edge_index`
+  builds from it, and the plain-dict report of facts.
+- `spearman_scores(...) -> dict[tuple[str, str], tuple[float, float, int]]`:
+  scores every pair in `family`, keeping `(rho, p, n)`. A pair `corr` cannot
+  score stays in the ledger with a non-finite p rather than being dropped.
+- `top_k_edges(scores, k) -> RankedEdges`: rank by `(-abs(rho), cause,
+  effect)`, keep the first `k`. Unused by `arm3_graph`.
+- `arm3_graph(*, record, z, fold, horizon, nodes, overlap_pairs, rows, corr,
+  fdr, fallback) -> Arm3Graph`: BH on finite Spearman p-values of
+  `record.candidates`; empty after BH calls `fallback` on this `z` and tags
+  the EdgeSet `arm="arm3"`. `n_arm1_survivors` is a report fact.
+- **Selection is BH, not top-k.** `_bh_survivors` feeds finite p-values to
+  `fdr` (`src/abacus_core/tuning/arm3.py:196`) and keeps survivors in sorted
+  pair order (`src/abacus_core/tuning/arm3.py:202`).
+- **Empty after BH is Arm 3's own D-028.** `arm3_graph` never returns
+  Arm 1's EdgeSet (`src/abacus_core/tuning/arm3.py:254`).
+- **The family is `record.candidates`.** One family, not two
+  (`src/abacus_core/tuning/arm3.py:250`).
+- Tests: `tests/shared/test_tuning_arm3.py` pins BH selection, own fallback
+  tagged `arm="arm3"`, that `k` does not select edges, the `EdgeSet` fields
+  and the contract refusals; `tests/shared/test_arm3_spearman_oracle.py` is
+  the independent oracle — planted Spearman, independent BH, ranking helper,
+  and agreement against `spearman_scores`.
+
 ### Tests
 
 `tests/shared/test_tuning_protocol.py` (34 tests), `test_tuning_selection.py`
@@ -5347,7 +5573,8 @@ data.
 `test_tuning_registry.py` (47), `test_tuning_graph.py` (32),
 `test_tuning_providers.py` (20), `test_tuning_benchmarks.py` (48) and
 `test_tuning_freeze.py` (81), `test_tuning_oos.py` (13),
-`test_tuning_handoff.py` (33) and `test_tuning_controls.py` (75) — 450 tests.
+`test_tuning_handoff.py` (33), `test_tuning_controls.py` (75),
+`test_tuning_arm3.py` (14) and `test_arm3_spearman_oracle.py` (21) — 485 tests.
 The search suite runs the baseline and both de-escalation records through the
 same `run_plan` and requires the fit counts the record implies rather than a
 literal; the staged suite drives `run_staged_search` with a synthetic runner and

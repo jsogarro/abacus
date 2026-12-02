@@ -548,6 +548,7 @@ def source_edgeset(
     fold: FoldWindow,
     horizon: int,
     excluded_pairs: Sequence[Edge] = (),
+    arm: str = "arm1",
 ) -> EdgeSet:
     """The actual Arm 1 ``EdgeSet`` behind a ``GraphRecord``, provenance included.
 
@@ -561,7 +562,7 @@ def source_edgeset(
         fold=fold,
         edges=tuple((str(edge[0]), str(edge[1])) for edge in raw_edges),
         estimator=str(getattr(record, "estimator")),
-        arm="arm1",
+        arm=arm,
         lag_order=int(cast(int, getattr(record, "lag_order"))),
         estimation_start=fold.train_start,
         estimation_end=last_label_eligible_origin(fold, horizon),
@@ -668,8 +669,13 @@ def write_rewire_report(
     period: str,
     arms: Sequence[str],
     node_ids: Sequence[str],
+    schema: str = REWIRE_REPORT_SCHEMA,
+    extra: Mapping[str, object] | None = None,
 ) -> Path:
-    """Write the per-key Arm 4/5 provenance report and return its path."""
+    """Write the per-key Arm 4/5 provenance report and return its path.
+
+    The Arm 2 and Arm 3 reports reuse this writer through ``schema`` and ``extra``.
+    """
     target = Path(path)
     ordered = sorted(
         entries,
@@ -678,14 +684,19 @@ def write_rewire_report(
             int(str(entry["floor"])), str(entry["arm"]),
         ),
     )
-    document = {
-        "schema": REWIRE_REPORT_SCHEMA,
+    document: dict[str, object] = {
+        "schema": str(schema),
         "freeze_digest": _require_digest(freeze_digest, "freeze_digest"),
         "period": str(period),
         "arms": [str(arm) for arm in arms],
         "node_ids": [str(node) for node in node_ids],
         "keys": ordered,
     }
+    if extra is not None:
+        reserved = sorted(set(extra) & {"schema", "freeze_digest", "period", "arms", "node_ids", "keys"})
+        if reserved:
+            raise ValueError(f"extra may not overwrite {reserved}")
+        document.update(extra)
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text(json.dumps(document, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return target

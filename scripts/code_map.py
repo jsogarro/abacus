@@ -87,7 +87,9 @@ def imported_modules(node: ast.AST, module: str, is_package: bool) -> set[str]:
 
 
 def files(root: Path, patterns: tuple[str, ...]) -> list[str]:
-    return sorted({str(p.relative_to(root)) for pattern in patterns for p in root.glob(pattern)})
+    # POSIX separators everywhere: the module-reference headings and the `changed`
+    # list from git both use "/", so a Windows checkout must not answer with "\".
+    return sorted({p.relative_to(root).as_posix() for pattern in patterns for p in root.glob(pattern)})
 
 
 def parse(root: Path, path: str) -> ast.Module:
@@ -258,7 +260,7 @@ def docs_report(root: Path) -> tuple[list[str], list[Definition]]:
     missing_modules: list[str] = []
     undocumented: list[Definition] = []
     for path, tree in sorted(trees.items()):
-        text = sections.get(path, sections.get(str(Path(path).parent) + "/"))
+        text = sections.get(path, sections.get(Path(path).parent.as_posix() + "/"))
         if text is None:
             missing_modules.append(path)
             continue
