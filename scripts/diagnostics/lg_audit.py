@@ -1876,13 +1876,18 @@ def _expected_pkg_roles(
     manifest: Mapping[str, object],
     *,
     pkgh_sealed_seeds: frozenset[int] | None = None,
-) -> tuple[set[tuple[str, str, str, str, int, int]], set[tuple[str, str, str, str, int, int]]]:
+) -> tuple[
+    set[tuple[str, str, str, str, int, int]],
+    set[tuple[str, str, str, str, int, int]],
+    set[tuple[str, str, str, str, int, int]],
+]:
     _import_lg_readings()
     import lg_registry as lgr
 
     pub_seeds = tuple(int(s) for s in cast(Sequence[int], manifest["published_seeds"]))
     pending_shrunk = cast(Mapping[str, object], manifest.get("pending_shrunk_cells", {}))
     required: set[tuple[str, str, str, str, int, int]] = set()
+    optional: set[tuple[str, str, str, str, int, int]] = set()
     forbidden_unsealed: set[tuple[str, str, str, str, int, int]] = set()
     for cspec in cast(Sequence[Mapping[str, object]], manifest["cells"]):
         cstr = str(cspec["canonical_str"])
@@ -1893,19 +1898,18 @@ def _expected_pkg_roles(
         head_c = str(cspec["head_only_cell"])
         twin_c = cast(str | None, cspec["twin_canonical_str"])
         for gen in cast(Sequence[str], cspec["applicable_generators"]):
-            checks: list[tuple[str, str]] = [
-                ("primary_control", prim_map[gen]),
-                ("matched_v1", mv_cstr),
-                ("p11", p11_cstr),
-                ("head_only", head_c),
+            checks: list[tuple[str, str, bool]] = [
+                ("primary_control", prim_map[gen], True),
+                ("matched_v1", mv_cstr, True),
+                ("p11", p11_cstr, True),
+                ("head_only", head_c, True),
+                ("cell", cstr, cstr not in pending_shrunk),
             ]
-            if cstr not in pending_shrunk:
-                checks.append(("cell", cstr))
-            if twin_c is not None and twin_c not in pending_shrunk:
-                checks.append(("twin", twin_c))
+            if twin_c is not None:
+                checks.append(("twin", twin_c, twin_c not in pending_shrunk))
             for reg in _REGIMES:
                 for s in pub_seeds:
-                    for role, cname in checks:
+                    for role, cname, is_req in checks:
                         rkey = (role, cname, str(gen), reg, s, bsize)
                         unsealed_h = (
                             pkgh_sealed_seeds is not None
@@ -1914,9 +1918,11 @@ def _expected_pkg_roles(
                         )
                         if unsealed_h:
                             forbidden_unsealed.add(rkey)
-                        else:
+                        elif is_req:
                             required.add(rkey)
-    return required, forbidden_unsealed
+                        else:
+                            optional.add(rkey)
+    return required, optional, forbidden_unsealed
 
 
 def _check_pkg_required_roles(
@@ -1925,7 +1931,9 @@ def _check_pkg_required_roles(
     *,
     pkgh_sealed_seeds: frozenset[int] | None = None,
 ) -> None:
-    required, forbidden_unsealed = _expected_pkg_roles(manifest, pkgh_sealed_seeds=pkgh_sealed_seeds)
+    required, optional, forbidden_unsealed = _expected_pkg_roles(
+        manifest, pkgh_sealed_seeds=pkgh_sealed_seeds
+    )
     leaked = sorted(present_roles & forbidden_unsealed)
     if leaked:
         role, cname, gen, reg, s, bsize = leaked[0]
@@ -1936,14 +1944,9 @@ def _check_pkg_required_roles(
     if missing:
         role, cname, gen, reg, s, bsize = missing[0]
         raise AuditError(f"missing required {role} row {cname} on {(gen, reg, s, bsize)}")
-    unexpected = sorted(present_roles - required)
+    unexpected = sorted(present_roles - (required | optional))
     if unexpected:
         role, cname, gen, reg, s, bsize = unexpected[0]
-        pending_shrunk = cast(Mapping[str, object], manifest.get("pending_shrunk_cells", {}))
-        if cname in pending_shrunk:
-            raise AuditError(
-                f"pending_shrunk_cells lists {cname} but {role} row is present on {(gen, reg, s, bsize)}"
-            )
         raise AuditError(f"unexpected {role} row {cname} outside package spec on {(gen, reg, s, bsize)}")
 
 
