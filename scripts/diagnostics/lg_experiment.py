@@ -102,6 +102,7 @@ __all__ = (
     "WorkUnit",
     "applicability_sha256",
     "build_applicability",
+    "build_replication_evidence",
     "checkpoint_dir",
     "cut_edges_for",
     "default_model_readings_hook",
@@ -7962,6 +7963,8 @@ def _serialize_joint_criteria(decisions: Sequence[object]) -> list[dict[str, obj
                 "arch": dec.spec.arch,
                 "generator": dec.spec.generator,
                 "variant": dec.spec.variant,
+                "changed_settings": list(dec.spec.changed_settings),
+                "scorer_specific": bool(dec.spec.scorer_specific),
                 "stage": dec.stage,
                 "supported": bool(dec.supported),
                 "satisfied_effects": list(dec.satisfied_effect_ids),
@@ -8626,21 +8629,206 @@ def build_lead_list(
     return sealed
 
 
+def _load_rep_outcomes_for_endpoint(
+    work_path: Path,
+    cstr: str,
+    gen_reg_b: tuple[str, str, int],
+    seeds: tuple[int, ...],
+    ctx: tuple[
+        MachineClass,
+        syn.FitConfig,
+        int,
+        dict[FoldCacheKey, lgs.GraphFold],
+        dict[tuple[FoldCacheKey, int, int], lgs.GraphFold],
+        tuple[str, str, Mapping[str, str]],
+    ],
+) -> list[object]:
+    import lg_readings as lgread
+
+    gen, reg, bsize = gen_reg_b
+    mc, cfg, n_test, fold_cache, inner_cache, prov = ctx
+    base_cstr = cstr.split("@", 1)[0]
+    lv = lgread._levels_from_canonical(base_cstr)
+    reqs = _requests_for_levels(("cell", base_cstr), lv, gen, reg, bsize)
+    out: list[object] = []
+    for seed in seeds:
+        fk_fold: FoldCacheKey = (seed, gen, reg, bsize, n_test)
+        fold = fold_cache.get(fk_fold)
+        if fold is None:
+            fold = make_fold_for(gen, reg, seed, n_train=bsize, n_test=n_test)
+            fold_cache[fk_fold] = fold
+        h_sha = lgread.heldout_digest(fold.x_test, fold.y_test)
+        for req in reqs:
+            try:
+                _, cdir = resolve_checkpoint_for_fit_key(
+                    work_path,
+                    req.fit_key,
+                    seed,
+                    mc,
+                    levels=req.levels,
+                    cfg=cfg,
+                    n_test=n_test,
+                    fold_cache=fold_cache,
+                    inner_cache=inner_cache,
+                    _provenance=prov,
+                )
+                res = load_checkpoint_result(cdir)
+                if req.inner_fit_keys:
+                    inners = []
+                    for ifk in req.inner_fit_keys:
+                        _, idir = resolve_checkpoint_for_fit_key(
+                            work_path,
+                            ifk,
+                            seed,
+                            mc,
+                            levels=req.levels,
+                            cfg=cfg,
+                            n_test=n_test,
+                            fold_cache=fold_cache,
+                            inner_cache=inner_cache,
+                            _provenance=prov,
+                        )
+                        inners.append(load_checkpoint_result(idir))
+                    res = _assemble_pkg_shrunk_result(fold, res, inners, req.s_level, base_cstr)
+            except FileNotFoundError:
+                continue
+            is_ok = res.status == _STATUS_OK
+            out.append(
+                lgread.SeedOutcome(
+                    cell=base_cstr,
+                    generator=gen,
+                    regime=reg,
+                    seed=seed,
+                    fold_sha256=res.fold_sha256,
+                    status=_STATUS_OK if is_ok else VERDICT_FAILED_FIT,
+                    mse=res.mse_raw if is_ok else None,
+                    ratio=res.ratio if is_ok else None,
+                    share=res.share if is_ok else None,
+                    heldout_sha256=h_sha,
+                    sample_size=bsize,
+                    draw=req.fit_key.draw,
+                )
+            )
+    return out
+
+
+def build_replication_evidence(
+    lead_list_dir: Path,
+    work_root: Path,
+    *,
+    expected_sha256: str,
+    machine_class: MachineClass | None = None,
+    cfg: syn.FitConfig = syn.DEFAULT_FIT_CONFIG,
+    n_test: int = syn.N_TEST,
+    fold_cache: dict[FoldCacheKey, lgs.GraphFold] | None = None,
+) -> object:
+    """Build ``lg_readings.ReplicationEvidence`` directly from committed replication checkpoints."""
+    import lg_readings as lgread
+
+    sealed = lgread.load_and_verify_lead_list(Path(lead_list_dir), expected_sha256=expected_sha256)
+    mc = machine_class or detect_machine_class()
+    reg_sha = lgm.registry_sha256(lgm.REGISTRY)
+    app_sha = applicability_sha256(build_applicability(lgm.REGISTRY))
+    prov = (reg_sha, _a4_registry_sha256(reg_sha, app_sha), script_source_hashes())
+    fcache: dict[FoldCacheKey, lgs.GraphFold] = {} if fold_cache is None else fold_cache
+    ctx = (mc, cfg, n_test, fcache, {}, prov)
+    wpath = Path(work_root)
+
+    eff_specs: set[tuple[str, str, str, int]] = set()
+    for ld in sealed.leads:
+        if ld.kind != "effect":
+            continue
+        eff_specs.add((ld.cell.split("@", 1)[0], ld.generator, ld.regime, ld.sample_size_a))
+        eff_specs.add((ld.comparator.split("@", 1)[0], ld.generator, ld.regime, ld.sample_size_b))
+    eff_outcomes: list[object] = []
+    for cstr, gen, reg, bsize in sorted(eff_specs):
+        eff_outcomes.extend(
+            _load_rep_outcomes_for_endpoint(wpath, cstr, (gen, reg, bsize), sealed.replication_seeds, ctx)
+        )
+
+    cell_specs: set[tuple[str, str, str, int]] = set()
+    ctrl_for_gen: dict[str, str] = {}
+    for ld in sealed.leads:
+        if ld.kind != "cell":
+            continue
+        base_cstr = ld.cell.split("@", 1)[0]
+        for gen in (g.strip() for g in ld.generator.split(",") if g.strip()):
+            ctrl_cstr = lgr.canonical_string(_primary_control_levels(gen))
+            ctrl_for_gen[gen] = ctrl_cstr
+            for reg in lgr.REGIMES:
+                cell_specs.add((base_cstr, gen, reg, ld.sample_size_a))
+                cell_specs.add((ctrl_cstr, gen, reg, ld.sample_size_a))
+    cell_outcomes: list[object] = []
+    for cstr, gen, reg, bsize in sorted(cell_specs):
+        cell_outcomes.extend(
+            _load_rep_outcomes_for_endpoint(wpath, cstr, (gen, reg, bsize), sealed.replication_seeds, ctx)
+        )
+
+    return lgread.ReplicationEvidence(
+        effect_outcomes=cast(Sequence[lgread.SeedOutcome], eff_outcomes) if eff_specs else None,
+        cell_outcomes=cast(Sequence[lgread.SeedOutcome], cell_outcomes) if cell_specs else None,
+        control_for_generator=ctrl_for_gen or None,
+    )
+
+
+def _serialize_cell_rep_result(res: object) -> dict[str, object]:
+    import lg_readings as lgread
+
+    r = cast(lgread.CellReplicationResult, res)
+    v = r.verdict
+    verdict_dict: dict[str, object] | None = None
+    if v is not None:
+        verdict_dict = {
+            "cell": v.cell,
+            "status": v.status,
+            "seeds": list(v.seeds),
+            "exploratory_gates": dict(v.exploratory_gates),
+            "legacy_gates": dict(v.legacy_gates),
+            "per_generator_gates": {g: dict(gm) for g, gm in v.per_generator_gates.items()},
+            "exploratory_supported": bool(v.exploratory_supported),
+            "legacy_candidate": bool(v.legacy_candidate),
+        }
+    return {
+        "lead_id": r.lead_id,
+        "cell": r.cell,
+        "status": r.status,
+        "verdict": verdict_dict,
+    }
+
+
 def evaluate_replication_report(
     lead_list_dir: Path,
     *,
     expected_sha256: str,
-    evidence: object,
+    evidence: object | None = None,
+    work_root: Path | None = None,
+    machine_class: MachineClass | None = None,
+    cfg: syn.FitConfig = syn.DEFAULT_FIT_CONFIG,
+    n_test: int = syn.N_TEST,
+    fold_cache: dict[FoldCacheKey, lgs.GraphFold] | None = None,
     alpha: float | None = None,
 ) -> dict[str, object]:
     """Run Holm replication + cell gates + A4 rev 5 joint criteria (topk_supported, gatv2_supported)."""
     import lg_readings as lgread
 
+    resolved_ev = evidence
+    if resolved_ev is None:
+        if work_root is None:
+            raise ValueError("evaluate_replication_report requires either evidence or work_root")
+        resolved_ev = build_replication_evidence(
+            lead_list_dir,
+            work_root,
+            expected_sha256=expected_sha256,
+            machine_class=machine_class,
+            cfg=cfg,
+            n_test=n_test,
+            fold_cache=fold_cache,
+        )
     use_alpha = lgread.HOLM_ALPHA if alpha is None else float(alpha)
     report = lgread.evaluate_replication(
         Path(lead_list_dir),
         expected_sha256=expected_sha256,
-        evidence=cast(lgread.ReplicationEvidence, evidence),
+        evidence=cast(lgread.ReplicationEvidence, resolved_ev),
         alpha=use_alpha,
     )
     jc = lgread.evaluate_joint_criteria_replication(report.effect_results)
@@ -8655,13 +8843,18 @@ def evaluate_replication_report(
         "n_cell_leads": report.n_cell_leads,
         "n_cells_replicated": report.n_cells_replicated,
         "n_cells_not_replicated": report.n_cells_not_replicated,
-        "cell_results": [asdict(r) for r in report.cell_results],
+        "cell_results": [_serialize_cell_rep_result(r) for r in report.cell_results],
         "joint_criteria": _serialize_joint_criteria(jc),
         "topk_supported": [
             d.spec.criterion_id for d in jc if d.spec.family == "topk" and d.supported
         ],
         "gatv2_supported": [
-            d.spec.criterion_id for d in jc if d.spec.family == "gatv2" and d.supported
+            d.spec.criterion_id
+            for d in jc
+            if d.spec.family == "gatv2" and d.spec.scorer_specific and d.supported
+        ],
+        "gatv2_joint_supported": [
+            d.spec.criterion_id for d in jc if d.spec.family == "gatv2_joint" and d.supported
         ],
     }
 

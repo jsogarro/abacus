@@ -1291,10 +1291,16 @@ def _failed_draw_outcome(first: SeedOutcome) -> SeedOutcome:
     )
 
 
-def _average_seed_draws(rows: Sequence[SeedOutcome]) -> SeedOutcome:
+def _average_seed_draws(
+    rows: Sequence[SeedOutcome],
+    *,
+    require_explicit_draw_count: bool = False,
+) -> SeedOutcome:
     first = rows[0]
     expected_draws = _expected_draws_for_cell(first.cell)
     if len(rows) == 1 and first.draw is None:
+        if require_explicit_draw_count and expected_draws > 1 and first.n_draws_observed != expected_draws:
+            return _failed_draw_outcome(first)
         if first.n_draws_observed is not None and first.n_draws_observed != expected_draws:
             return _failed_draw_outcome(first)
         return first
@@ -1329,13 +1335,44 @@ def _average_seed_draws(rows: Sequence[SeedOutcome]) -> SeedOutcome:
     )
 
 
-def average_draw_outcomes(outcomes: Sequence[SeedOutcome]) -> tuple[SeedOutcome, ...]:
+def average_draw_outcomes(
+    outcomes: Sequence[SeedOutcome],
+    *,
+    require_explicit_draw_count: bool = False,
+) -> tuple[SeedOutcome, ...]:
     """Average multi-draw random-edge outcomes (rk2/rk3/rand) within each seed per A3 random-draw rule."""
     grouped: dict[tuple[str, str, str, int, int], list[SeedOutcome]] = {}
     for row in outcomes:
-        key = (row.cell, row.generator, row.regime, row.seed, row.sample_size)
-        grouped.setdefault(key, []).append(row)
-    return tuple(_average_seed_draws(rows) for rows in grouped.values())
+        base_cell, eff_size = _parse_cell_and_size(row.cell, default_size=row.sample_size)
+        if base_cell != row.cell and eff_size != row.sample_size:
+            raise ValueError(
+                f"cell suffix sample size {eff_size} disagrees with row.sample_size {row.sample_size}"
+            )
+        norm_row = (
+            row
+            if row.cell == base_cell
+            else SeedOutcome(
+                cell=base_cell,
+                generator=row.generator,
+                regime=row.regime,
+                seed=row.seed,
+                fold_sha256=row.fold_sha256,
+                status=row.status,
+                mse=row.mse,
+                ratio=row.ratio,
+                share=row.share,
+                heldout_sha256=row.heldout_sha256,
+                sample_size=eff_size,
+                draw=row.draw,
+                n_draws_observed=row.n_draws_observed,
+            )
+        )
+        key = (base_cell, row.generator, row.regime, row.seed, eff_size)
+        grouped.setdefault(key, []).append(norm_row)
+    return tuple(
+        _average_seed_draws(rows, require_explicit_draw_count=require_explicit_draw_count)
+        for rows in grouped.values()
+    )
 
 
 def heldout_digest(x_test: np.ndarray, y_test: np.ndarray) -> str:
@@ -2111,6 +2148,20 @@ def load_and_verify_effects_artifact(
     return effects
 
 
+def _parse_cell_and_size(cell: str, default_size: int = 109) -> tuple[str, int]:
+    """Split optional ``@b<N>`` sample-size suffix from a cell key or canonical string."""
+    if "@b" not in cell:
+        return cell, int(default_size)
+    base, suffix = cell.rsplit("@b", 1)
+    try:
+        parsed = int(suffix)
+    except ValueError as exc:
+        raise ValueError(f"malformed sample-size suffix on cell {cell!r}") from exc
+    if parsed <= 0:
+        raise ValueError(f"sample size must be positive on cell {cell!r}")
+    return base, parsed
+
+
 def _levels_from_canonical(canonical_str: str) -> dict[str, str]:
     base = canonical_str.split("@", 1)[0]
     parts = base.split(".")
@@ -2121,8 +2172,12 @@ def _levels_from_canonical(canonical_str: str) -> dict[str, str]:
 
 def _index_outcomes_by_size(
     outcomes: Sequence[SeedOutcome],
+    *,
+    require_explicit_draw_count: bool = False,
 ) -> dict[tuple[str, str, str, int], dict[int, SeedOutcome]]:
-    averaged = average_draw_outcomes(outcomes)
+    averaged = average_draw_outcomes(
+        outcomes, require_explicit_draw_count=require_explicit_draw_count
+    )
     indexed: dict[tuple[str, str, str, int], dict[int, SeedOutcome]] = {}
     for row in averaged:
         key = (row.cell, row.generator, row.regime, row.sample_size)
@@ -2689,20 +2744,24 @@ def _combine_gate_verdicts(verdicts: Sequence[str]) -> str:
 
 
 def _extract_exact_seed_series(
-    indexed: Mapping[tuple[str, str, str], dict[int, SeedOutcome]],
+    indexed: Mapping[tuple[str, str, str, int], dict[int, SeedOutcome]],
     cell: str,
     generator: str,
     regime: str,
     expected_seeds: tuple[int, ...],
+    *,
+    sample_size: int = 109,
 ) -> tuple[SeedOutcome, ...]:
-    by_seed = indexed.get((cell, generator, regime))
+    by_seed = indexed.get((cell, generator, regime, sample_size))
     if by_seed is None:
-        raise ValueError(f"missing outcomes for ({cell!r}, {generator!r}, {regime!r})")
+        raise ValueError(
+            f"missing outcomes for ({cell!r}, {generator!r}, {regime!r}, B={sample_size})"
+        )
     observed = set(by_seed)
     expected_set = set(expected_seeds)
     if observed != expected_set:
         raise ValueError(
-            f"seed set mismatch for ({cell!r}, {generator!r}, {regime!r}): "
+            f"seed set mismatch for ({cell!r}, {generator!r}, {regime!r}, B={sample_size}): "
             f"observed={sorted(observed)} != expected={sorted(expected_set)}"
         )
     return tuple(by_seed[s] for s in expected_seeds)
@@ -2768,36 +2827,61 @@ def _eval_share_gate(
     return VERDICT_PASS if mean_delta >= NO_HARM else VERDICT_FAIL
 
 
+def _default_primary_control_canonical(generator: str) -> str:
+    lv = lgr.make_levels(G="m") if generator in ("known1hop", "falseedge") else lgr.V1
+    return lgr.canonical_string(lv)
+
+
 def evaluate_exploratory_verdicts(
     outcomes: Sequence[SeedOutcome],
     *,
     cell_generators: Mapping[str, Sequence[str]],
     control_for_generator: Mapping[str, str] | None = None,
     expected_seeds: Sequence[int] = CONFIRM_SEEDS,
+    require_explicit_draw_count: bool = False,
 ) -> dict[str, ExploratoryCellVerdict]:
     """Evaluate A3/A4 exploratory verdicts (X-M, X-S, X-N) with 1.02 legacy N1 beside 1.035."""
     seeds_tuple = tuple(int(s) for s in expected_seeds)
     if not seeds_tuple or len(set(seeds_tuple)) != len(seeds_tuple):
         raise ValueError(f"expected_seeds must be non-empty unique ints, got {expected_seeds!r}")
-    indexed = _index_outcomes(outcomes)
+    indexed = _index_outcomes_by_size(
+        outcomes, require_explicit_draw_count=require_explicit_draw_count
+    )
 
     verdicts: dict[str, ExploratoryCellVerdict] = {}
     for cell, gens in cell_generators.items():
         if not gens:
             raise ValueError(f"cell {cell!r} must have at least one applicable generator")
+        base_cell, bsize = _parse_cell_and_size(cell)
         per_gen: dict[str, Mapping[str, str]] = {}
         for gen in gens:
-            ctrl = (
-                control_for_generator[gen]
-                if control_for_generator is not None and gen in control_for_generator
-                else lgr.primary_control_for(gen)
+            if control_for_generator is not None and gen in control_for_generator:
+                ctrl, _ = _parse_cell_and_size(control_for_generator[gen])
+            else:
+                ctrl_short = lgr.primary_control_for(gen)
+                ctrl = (
+                    ctrl_short
+                    if (ctrl_short, gen, "noise", bsize) in indexed
+                    else _default_primary_control_canonical(gen)
+                )
+            n_cell = _extract_exact_seed_series(
+                indexed, base_cell, gen, "noise", seeds_tuple, sample_size=bsize
             )
-            n_cell = _extract_exact_seed_series(indexed, cell, gen, "noise", seeds_tuple)
-            n_ctrl = _extract_exact_seed_series(indexed, ctrl, gen, "noise", seeds_tuple)
-            m_cell = _extract_exact_seed_series(indexed, cell, gen, "moderate", seeds_tuple)
-            m_ctrl = _extract_exact_seed_series(indexed, ctrl, gen, "moderate", seeds_tuple)
-            s_cell = _extract_exact_seed_series(indexed, cell, gen, "strong", seeds_tuple)
-            s_ctrl = _extract_exact_seed_series(indexed, ctrl, gen, "strong", seeds_tuple)
+            n_ctrl = _extract_exact_seed_series(
+                indexed, ctrl, gen, "noise", seeds_tuple, sample_size=bsize
+            )
+            m_cell = _extract_exact_seed_series(
+                indexed, base_cell, gen, "moderate", seeds_tuple, sample_size=bsize
+            )
+            m_ctrl = _extract_exact_seed_series(
+                indexed, ctrl, gen, "moderate", seeds_tuple, sample_size=bsize
+            )
+            s_cell = _extract_exact_seed_series(
+                indexed, base_cell, gen, "strong", seeds_tuple, sample_size=bsize
+            )
+            s_ctrl = _extract_exact_seed_series(
+                indexed, ctrl, gen, "strong", seeds_tuple, sample_size=bsize
+            )
 
             n1, n2, xn = _eval_noise_gates(n_cell, n_ctrl)
             xm = _eval_share_gate(m_cell, m_ctrl, is_lift=True)
@@ -2937,21 +3021,35 @@ def cell_fit_key_support(
     cell_canonical: str,
     generators: Sequence[str],
     *,
-    sample_size: int = 109,
+    sample_size: int | None = None,
 ) -> tuple[str, ...]:
     """Return every seedless registry FitKey token a cell lead's replication gate test reads."""
+    _, parsed_size = _parse_cell_and_size(cell_canonical)
+    if sample_size is None:
+        eff_size = parsed_size
+    else:
+        eff_size = int(sample_size)
+        if "@b" in cell_canonical and eff_size != parsed_size:
+            raise ValueError(
+                f"cell {cell_canonical!r} suffix size {parsed_size} disagrees with sample_size={eff_size}"
+            )
     lv = _levels_from_canonical(cell_canonical)
     tokens: set[str] = set()
     for gen in generators:
         for reg in lgr.REGIMES:
-            tokens.update(_endpoint_fit_key_tokens(lv, gen, reg, sample_size))
+            tokens.update(_endpoint_fit_key_tokens(lv, gen, reg, eff_size))
     return tuple(sorted(tokens))
 
 
-def _safe_cell_fit_key_support(cell: str, generators: Sequence[str]) -> tuple[str, ...]:
+def _safe_cell_fit_key_support(
+    cell: str,
+    generators: Sequence[str],
+    *,
+    sample_size: int | None = None,
+) -> tuple[str, ...]:
     if not cell.startswith("X."):
         return ()
-    return cell_fit_key_support(cell, generators)
+    return cell_fit_key_support(cell, generators, sample_size=sample_size)
 
 
 @dataclass(frozen=True)
@@ -3009,6 +3107,7 @@ def _select_cell_leads(verdicts: Mapping[str, ExploratoryCellVerdict]) -> list[L
         if not verdict.exploratory_supported:
             continue
         gens = tuple(sorted(verdict.per_generator_gates))
+        _, bsize = _parse_cell_and_size(cell)
         leads.append(
             LeadSpec(
                 lead_id=f"cell:{cell}",
@@ -3023,7 +3122,9 @@ def _select_cell_leads(verdicts: Mapping[str, ExploratoryCellVerdict]) -> list[L
                 discovery_estimate=1.0,
                 discovery_ci_low=None,
                 discovery_ci_high=None,
-                fit_key_support=_safe_cell_fit_key_support(cell, gens),
+                sample_size_a=bsize,
+                sample_size_b=bsize,
+                fit_key_support=_safe_cell_fit_key_support(cell, gens, sample_size=bsize),
             )
         )
     return leads
@@ -3163,6 +3264,7 @@ class ReplicationInput:
     seeds: tuple[int, ...]
     deltas: Sequence[float]
     expected_sign: int
+    diagnostic_status: str | None = None
 
     def __post_init__(self) -> None:
         if self.expected_sign not in (-1, 1):
@@ -3248,17 +3350,26 @@ def holm_one_sided_test(
     if not inputs:
         return ()
 
-    raw_stats: list[tuple[str, int, float | None, float | None, float]] = []
+    raw_stats: list[tuple[str, int, float | None, float | None, float, str | None]] = []
     for inp in inputs:
-        if len(inp.deltas) < min_folds:
-            raw_stats.append((inp.lead_id, len(inp.deltas), None, None, 1.0))
+        if inp.diagnostic_status is not None:
+            raw_stats.append((inp.lead_id, 0, None, None, 1.0, inp.diagnostic_status))
+        elif len(inp.deltas) < min_folds:
+            raw_stats.append((inp.lead_id, len(inp.deltas), None, None, 1.0, None))
         else:
-            raw_stats.append((inp.lead_id, *_one_sided_t_test(inp.deltas, inp.expected_sign)))
+            raw_stats.append((inp.lead_id, *_one_sided_t_test(inp.deltas, inp.expected_sign), None))
 
     p_adj_all = holm_adjust_pvalues([row[4] for row in raw_stats])
     out: list[HolmLeadResult] = []
-    for (lead_id, k, mean_v, t_stat, p_val), p_adj in zip(raw_stats, p_adj_all, strict=True):
-        replicated = k >= min_folds and p_adj <= alpha
+    for (lead_id, k, mean_v, t_stat, p_val, diag_status), p_adj in zip(
+        raw_stats, p_adj_all, strict=True
+    ):
+        replicated = diag_status is None and k >= min_folds and p_adj <= alpha
+        status = (
+            diag_status
+            if diag_status is not None
+            else ("replicated" if replicated else "not_replicated")
+        )
         out.append(
             HolmLeadResult(
                 lead_id=lead_id,
@@ -3267,7 +3378,7 @@ def holm_one_sided_test(
                 t_stat=t_stat,
                 p_value=p_val,
                 p_adjusted=p_adj,
-                status="replicated" if replicated else "not_replicated",
+                status=status,
             )
         )
     return tuple(out)
@@ -3673,6 +3784,8 @@ class JointCriterionSpec:
     variant: str
     sub_key: str
     pair_effect_ids: tuple[str, str]
+    changed_settings: tuple[str, ...] = ()
+    scorer_specific: bool = True
 
 
 @dataclass(frozen=True)
@@ -3724,12 +3837,20 @@ def _gatv2_joint_criteria_for_gen(gen: str) -> list[JointCriterionSpec]:
                     if can in seen:
                         continue
                     seen.add(can)
+                    mean_lv = lgr.canonicalize(lgr.make_levels(lv, SC="mean"))
+                    changed = tuple(k for k in lgr.FACTOR_ORDER if lv[k] != mean_lv[k])
+                    is_scorer_only = changed == ("SC",)
                     sub_key = f"{lv['N']}.{lv['AB']}.{lv['EA']}"
                     stem = f"A11.G={lv['G']}.{sub_key}"
+                    cid = (
+                        f"gatv2_supported:A11:{gen}:{lv['G']}:{sub_key}"
+                        if is_scorer_only
+                        else f"gatv2_joint({'+'.join(changed)}):A11:{gen}:{lv['G']}:{sub_key}"
+                    )
                     out.append(
                         JointCriterionSpec(
-                            criterion_id=f"gatv2_supported:A11:{gen}:{lv['G']}:{sub_key}",
-                            family="gatv2",
+                            criterion_id=cid,
+                            family="gatv2" if is_scorer_only else "gatv2_joint",
                             arch="A11",
                             generator=gen,
                             variant=lv["G"],
@@ -3738,6 +3859,8 @@ def _gatv2_joint_criteria_for_gen(gen: str) -> list[JointCriterionSpec]:
                                 f"PkgJ:gatv2:{stem}.gv2_vs_mean:{gen}:moderate",
                                 f"PkgJ:gatv2:{stem}.gv2_vs_none:{gen}:moderate",
                             ),
+                            changed_settings=changed,
+                            scorer_specific=is_scorer_only,
                         )
                     )
     return out
@@ -3832,7 +3955,7 @@ def gatv2_supported(
     *,
     sub_key: str | None = None,
 ) -> bool:
-    """True iff BOTH gv2-vs-mean AND gv2-vs-none hold for one matched (arch, gen, G, N, AB, EA)."""
+    """True iff BOTH gv2-vs-mean AND gv2-vs-none hold for one scorer-specific (effective a0/e0) pair."""
     if arch not in PACKAGE_J_ARCHS:
         raise ValueError(f"unknown Package J arch: {arch!r}")
     if generator not in lgr.A3_GENERATORS:
@@ -3841,7 +3964,12 @@ def gatv2_supported(
         raise ValueError(f"unknown G level: {g_level!r}")
     active = _active_effect_ids(source)
     for spec in build_a4_joint_criteria(generators=(generator,)):
-        if spec.family != "gatv2" or spec.arch != arch or spec.variant != g_level:
+        if (
+            spec.family != "gatv2"
+            or not spec.scorer_specific
+            or spec.arch != arch
+            or spec.variant != g_level
+        ):
             continue
         if sub_key is not None and spec.sub_key != sub_key:
             continue
@@ -3881,8 +4009,10 @@ def _reconstruct_effect_from_outcomes(
     rep_seeds: tuple[int, ...],
     indexed_out: Mapping[tuple[str, str, str, int], dict[int, SeedOutcome]],
 ) -> ReplicationInput:
-    rows_a = indexed_out.get((lead.cell, lead.generator, lead.regime, lead.sample_size_a), {})
-    rows_b = indexed_out.get((lead.comparator, lead.generator, lead.regime, lead.sample_size_b), {})
+    cell_a, _ = _parse_cell_and_size(lead.cell, default_size=lead.sample_size_a)
+    cell_b, _ = _parse_cell_and_size(lead.comparator, default_size=lead.sample_size_b)
+    rows_a = indexed_out.get((cell_a, lead.generator, lead.regime, lead.sample_size_a), {})
+    rows_b = indexed_out.get((cell_b, lead.generator, lead.regime, lead.sample_size_b), {})
     deltas: list[float] = []
     valid_seeds: list[int] = []
     same_size = lead.sample_size_a == lead.sample_size_b
@@ -3896,8 +4026,8 @@ def _reconstruct_effect_from_outcomes(
         if not diff_heldout:
             mismatch = _pair_mismatch_status(ra, rb, same_size=same_size)
             if mismatch is not None:
-                raise LeadListError(
-                    f"{mismatch} for replication lead {lead.lead_id!r} at seed {s}"
+                return ReplicationInput(
+                    lead.lead_id, (), (), lead.expected_sign, diagnostic_status=mismatch
                 )
         if ra.status != STATUS_OK or rb.status != STATUS_OK:
             continue
@@ -3913,7 +4043,11 @@ def _build_effect_replication_inputs(
     rep_seeds: tuple[int, ...],
     effect_outcomes: Sequence[SeedOutcome] | None,
 ) -> list[ReplicationInput]:
-    indexed_out = None if effect_outcomes is None else _index_outcomes_by_size(effect_outcomes)
+    indexed_out = (
+        None
+        if effect_outcomes is None
+        else _index_outcomes_by_size(effect_outcomes, require_explicit_draw_count=True)
+    )
     return [
         _reconstruct_effect_from_outcomes(lead, rep_seeds, indexed_out)
         if indexed_out is not None
@@ -3945,13 +4079,19 @@ def _evaluate_cell_lead_replications(
     results: list[CellReplicationResult] = []
     for ld in cell_leads:
         gens = tuple(g.strip() for g in ld.generator.split(",") if g.strip())
+        cell_key = (
+            ld.cell
+            if ("@b" in ld.cell or ld.sample_size_a == 109)
+            else f"{ld.cell}@b{ld.sample_size_a}"
+        )
         try:
             verdict = evaluate_exploratory_verdicts(
                 cell_outcomes,
-                cell_generators={ld.cell: gens},
+                cell_generators={cell_key: gens},
                 control_for_generator=control_for_generator,
                 expected_seeds=rep_seeds,
-            )[ld.cell]
+                require_explicit_draw_count=True,
+            )[cell_key]
         except ValueError:
             # Missing fold on 21-30 counts as gates_not_replicated (A4 rev 3 4.8.7).
             results.append(CellReplicationResult(ld.lead_id, ld.cell, "gates_not_replicated", None))

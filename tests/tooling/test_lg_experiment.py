@@ -6386,6 +6386,82 @@ class ReplicationDispatchGateTests(unittest.TestCase):
             self.assertIn("topk_supported:A11:screened:k2", rep_both["topk_supported"])  # type: ignore[operator]
             self.assertEqual(rep_both["gatv2_supported"], [])
 
+    def test_build_replication_evidence_from_real_checkpoints(self) -> None:
+        # Opus M6: wire ReplicationEvidence builder to real checkpoints, covering effect leads,
+        # B-block (@b218) cell leads, and multi-draw (rk2) cell leads end-to-end.
+        import lg_readings as lgread
+
+        hb_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH-B")}
+        j_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgJ")}
+        a11t_218 = lgr.canonical_string(lgr.canonicalize(lgr.A11T), sample_size=218)
+        rk2_cstr = lgr.canonical_string(lgr.make_levels(E="l6", R="lin", G="rk2"))
+        eff = next(
+            e
+            for e in lgread.build_a4_effect_list(generators=("screened",), regimes=("moderate",))
+            if e.effect_id == "PkgJ:topk:A11.k2_vs_rk2:screened:moderate"
+        )
+        k2_entry = j_by_cstr[eff.cell_a_canonical]
+        rk2_entry = j_by_cstr[rk2_cstr]
+        a11t_218_entry = hb_by_cstr[a11t_218]
+
+        cell_lead_218 = lgread.LeadSpec(
+            lead_id=f"cell:{a11t_218}", kind="cell", family="cell",
+            cell=a11t_218, comparator="primary_control", generator="screened", regime="all",
+            response="exploratory_gates", expected_sign=1, discovery_estimate=1.0,
+            discovery_ci_low=None, discovery_ci_high=None, sample_size_a=218, sample_size_b=218,
+            fit_key_support=lgread.cell_fit_key_support(a11t_218, ("screened",)),
+        )
+        cell_lead_rk2 = lgread.LeadSpec(
+            lead_id=f"cell:{rk2_cstr}", kind="cell", family="cell",
+            cell=rk2_cstr, comparator="primary_control", generator="screened", regime="all",
+            response="exploratory_gates", expected_sign=1, discovery_estimate=1.0,
+            discovery_ci_low=None, discovery_ci_high=None,
+            fit_key_support=lgread.cell_fit_key_support(rk2_cstr, ("screened",)),
+        )
+        eff_lead = lgread.LeadSpec(
+            lead_id=eff.effect_id, kind="effect", family=eff.family,
+            cell=eff.cell_a_canonical, comparator=eff.cell_b_canonical,
+            generator=eff.generator, regime=eff.regime, response=eff.response,
+            expected_sign=1, discovery_estimate=0.2, discovery_ci_low=0.1, discovery_ci_high=0.3,
+            sample_size_a=eff.cell_a_sample_size, sample_size_b=eff.cell_b_sample_size,
+            fit_key_support=lgread.effect_fit_key_support(
+                eff.cell_a_canonical, eff.cell_b_canonical, eff.generator, eff.regime,
+                sample_sizes=(eff.cell_a_sample_size, eff.cell_b_sample_size),
+            ),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work_rep = root / "work_rep"
+            _, _, folds, mc = _seed_package_fixture(
+                work_rep,
+                seeds=lgr.REPLICATION_SEEDS,
+                pkgh_cells=(a11t_218_entry,),
+                pkgj_cells=(k2_entry, rk2_entry),
+            )
+            ldir = root / "leads_real"
+            sealed = lgread.seal_lead_list(
+                ldir,
+                (cell_lead_218, cell_lead_rk2, eff_lead),
+                effects_sha256=lgread.effects_sha256(lgread.build_a4_effect_list()),
+                discovery_bundle_digests=dict(self._bundle_digests),
+            )
+            report = lge.evaluate_replication_report(
+                ldir,
+                expected_sha256=sealed.lead_list_sha256,
+                work_root=work_rep,
+                machine_class=mc,
+                n_test=_N_TEST_TINY,
+                fold_cache=folds,
+            )
+            self.assertEqual(report["n_effect_leads"], 1)
+            self.assertEqual(report["n_cell_leads"], 2)
+            cell_by_id = {c["lead_id"]: c for c in report["cell_results"]}  # type: ignore[union-attr]
+            self.assertEqual(cell_by_id[cell_lead_218.lead_id]["status"], "gates_replicated")
+            self.assertEqual(cell_by_id[cell_lead_rk2.lead_id]["status"], "gates_replicated")
+            eff_res = report["effect_results"][0]  # type: ignore[index]
+            self.assertEqual(eff_res["lead_id"], eff.effect_id)
+            self.assertEqual(eff_res["k"], len(lgr.REPLICATION_SEEDS))
+
 
 if __name__ == "__main__":
     unittest.main()

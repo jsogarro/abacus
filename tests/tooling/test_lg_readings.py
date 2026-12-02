@@ -1792,7 +1792,8 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
             self.assertEqual(rep_from_out.n_cells_replicated, 1)
             self.assertEqual(rep_from_out.cell_results[0].status, "gates_replicated")
 
-            # Sol HIGH (:2001): absent OR mismatched heldout_sha256 on same-size replication is refused!
+            # Sol HIGH 8 / Opus M5: absent OR mismatched heldout_sha256 on same-size replication
+            # marks the affected lead heldout_mismatch with p=1.0 without aborting Holm.
             absent_hh_out = [
                 lgr_read.SeedOutcome(
                     o.cell, o.generator, o.regime, o.seed, o.fold_sha256, o.status,
@@ -1800,12 +1801,15 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
                 )
                 for o in rep_eff_outcomes
             ]
-            with self.assertRaises(lgr_read.LeadListError):
-                lgr_read.evaluate_replication(
-                    sealed_dir,
-                    expected_sha256=sealed.lead_list_sha256,
-                    evidence=lgr_read.ReplicationEvidence(effect_outcomes=absent_hh_out),
-                )
+            rep_absent = lgr_read.evaluate_replication(
+                sealed_dir,
+                expected_sha256=sealed.lead_list_sha256,
+                evidence=lgr_read.ReplicationEvidence(effect_outcomes=absent_hh_out),
+            )
+            self.assertEqual(rep_absent.n_effect_leads, 2)
+            self.assertEqual(rep_absent.n_effects_replicated, 0)
+            self.assertTrue(all(r.status == "heldout_mismatch" and r.p_value == 1.0 for r in rep_absent.effect_results))
+
             mismatch_hh_out = [
                 lgr_read.SeedOutcome(
                     o.cell, o.generator, o.regime, o.seed, o.fold_sha256, o.status,
@@ -1814,12 +1818,15 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
                 )
                 for o in rep_eff_outcomes
             ]
-            with self.assertRaises(lgr_read.LeadListError):
-                lgr_read.evaluate_replication(
-                    sealed_dir,
-                    expected_sha256=sealed.lead_list_sha256,
-                    evidence=lgr_read.ReplicationEvidence(effect_outcomes=mismatch_hh_out),
-                )
+            rep_mismatch = lgr_read.evaluate_replication(
+                sealed_dir,
+                expected_sha256=sealed.lead_list_sha256,
+                evidence=lgr_read.ReplicationEvidence(effect_outcomes=mismatch_hh_out),
+            )
+            by_mm_id = {r.lead_id: r for r in rep_mismatch.effect_results}
+            self.assertEqual(by_mm_id["PkgH:loo:E:screened:moderate"].status, "heldout_mismatch")
+            self.assertEqual(by_mm_id["PkgH:loo:E:screened:moderate"].p_value, 1.0)
+            self.assertEqual(by_mm_id["PkgJ:graph:A11.G=t_vs_c:screened:moderate"].status, "not_replicated")
 
             # Committed effects_sha256 and discovery_bundle_digests mismatches are refused on load.
             with self.assertRaises(lgr_read.LeadListError):
@@ -2811,12 +2818,16 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
                 effects_sha256=lgr_read.effects_sha256(lgr_read.build_a4_effect_list()),
                 discovery_bundle_digests={"PkgH": "a" * 64, "PkgJ": "c" * 64},
             )
-            with self.assertRaisesRegex(lgr_read.LeadListError, "fold_mismatch"):
-                lgr_read.evaluate_replication(
-                    sdir,
-                    expected_sha256=sealed.lead_list_sha256,
-                    evidence=lgr_read.ReplicationEvidence(effect_outcomes=rep_out),
-                )
+            rep_mm = lgr_read.evaluate_replication(
+                sdir,
+                expected_sha256=sealed.lead_list_sha256,
+                evidence=lgr_read.ReplicationEvidence(effect_outcomes=rep_out),
+            )
+            self.assertEqual(rep_mm.n_effect_leads, 1)
+            self.assertEqual(rep_mm.n_effects_replicated, 0)
+            self.assertEqual(rep_mm.effect_results[0].status, "fold_mismatch")
+            self.assertEqual(rep_mm.effect_results[0].p_value, 1.0)
+            self.assertEqual(rep_mm.effect_results[0].p_adjusted, 1.0)
 
     def test_fleet_confirmation_seeds(self) -> None:
         # A4 rev 3 4.8.8 required test: every fleet confirmation runs on fresh seeds 31-40;
@@ -3077,6 +3088,303 @@ class Group4VerdictsLeadsAndReplicationTests(unittest.TestCase):
             self.assertEqual(empty_rep.n_effect_leads, 0)
             self.assertEqual(empty_rep.n_cell_leads, 0)
             self.assertEqual(empty_rep.n_dispatched_fit_keys, 0)
+
+    def test_bblock_cell_lead_support_and_replication_gates(self) -> None:
+        # Sol HIGH 7 / Opus H1 / Opus M6: B-block cell leads carry @b218 into sample_size_a,
+        # fit_key_support, and cell-gate replication; multi-draw random cells average cleanly;
+        # pre-aggregated random outcomes without explicit complete draw count fail in replication.
+        a11t_218 = lgr.canonical_string(lgr_read.A11T_LEVELS, sample_size=218)
+        a11t_base = lgr.canonical_string(lgr_read.A11T_LEVELS)
+        g00_can = lgr.canonical_string(lgr.V1)
+        sup_218 = lgr_read.cell_fit_key_support(a11t_218, ("screened",))
+        self.assertTrue(len(sup_218) > 0)
+        self.assertTrue(all(tok.startswith("B218|") for tok in sup_218))
+
+        # Construct passing B=218 discovery verdict and select cell lead.
+        disc_out_218 = [
+            lgr_read.SeedOutcome(
+                o.cell, o.generator, o.regime, o.seed, f"{o.fold_sha256}_b218", o.status,
+                mse=o.mse, ratio=o.ratio, share=o.share, heldout_sha256=f"{o.heldout_sha256}_b218",
+                sample_size=218,
+            )
+            for o in self._make_cell_and_ctrl_outcomes(
+                a11t_base, g00_can, ("screened",), lgr_read.CONFIRM_SEEDS,
+                noise_ratio=1.01, ctrl_noise_ratio=1.01,
+            )
+        ]
+        # Add failing B=109 rows to prove B=218 evaluation does not read B=109!
+        disc_out_109 = self._make_cell_and_ctrl_outcomes(
+            a11t_base, g00_can, ("screened",), lgr_read.CONFIRM_SEEDS,
+            noise_ratio=1.50, ctrl_noise_ratio=1.01,
+        )
+        verdicts = lgr_read.evaluate_exploratory_verdicts(
+            [*disc_out_218, *disc_out_109],
+            cell_generators={a11t_218: ("screened",)},
+            control_for_generator={"screened": g00_can},
+        )
+        self.assertTrue(verdicts[a11t_218].exploratory_supported)
+        leads = lgr_read.select_discovery_leads(verdicts)
+        cell_lead = next(ld for ld in leads if ld.kind == "cell" and ld.cell == a11t_218)
+        self.assertEqual(cell_lead.sample_size_a, 218)
+        self.assertEqual(cell_lead.sample_size_b, 218)
+        self.assertTrue(all(tok.startswith("B218|") for tok in cell_lead.fit_key_support))
+
+        # Multi-draw random cell lead (rk2) in replication.
+        rk2_can = lgr.canonical_string(lgr.make_levels(E="l6", R="lin", G="rk2"))
+        rk2_disc_out: list[lgr_read.SeedOutcome] = []
+        for s in lgr_read.CONFIRM_SEEDS:
+            for reg in lgr.REGIMES:
+                fh, hh = f"f_rk_{reg}_{s}", f"h_rk_{reg}_{s}"
+                rk2_disc_out.append(
+                    lgr_read.SeedOutcome(
+                        g00_can, "screened", reg, s, fh, "ok", mse=1.0, ratio=1.01,
+                        share=None if reg == "noise" else 0.10, heldout_sha256=hh,
+                    )
+                )
+                for d_i in range(3):
+                    rk2_disc_out.append(
+                        lgr_read.SeedOutcome(
+                            rk2_can, "screened", reg, s, fh, "ok", mse=0.8, ratio=1.01,
+                            share=None if reg == "noise" else 0.30, heldout_sha256=hh, draw=d_i,
+                        )
+                    )
+        rk2_verdicts = lgr_read.evaluate_exploratory_verdicts(
+            rk2_disc_out, cell_generators={rk2_can: ("screened",)},
+        )
+        self.assertTrue(rk2_verdicts[rk2_can].exploratory_supported)
+        rk2_lead = lgr_read.select_discovery_leads(rk2_verdicts)[0]
+
+        rep_218 = [
+            lgr_read.SeedOutcome(
+                o.cell, o.generator, o.regime, o.seed + 10, o.fold_sha256, o.status,
+                mse=o.mse, ratio=o.ratio, share=o.share, heldout_sha256=o.heldout_sha256,
+                sample_size=218,
+            )
+            for o in disc_out_218
+        ]
+        rep_rk2 = [
+            lgr_read.SeedOutcome(
+                o.cell, o.generator, o.regime, o.seed + 10, o.fold_sha256, o.status,
+                mse=o.mse, ratio=o.ratio, share=o.share, heldout_sha256=o.heldout_sha256,
+                draw=o.draw,
+            )
+            for o in rk2_disc_out
+        ]
+        eff_sha = lgr_read.effects_sha256(lgr_read.build_a4_effect_list())
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "bblock_rk2_leads"
+            sealed = lgr_read.seal_lead_list(
+                sdir,
+                (cell_lead, rk2_lead),
+                effects_sha256=eff_sha,
+                discovery_bundle_digests={"PkgH": "a" * 64, "PkgJ": "b" * 64},
+            )
+            rep = lgr_read.evaluate_replication(
+                sdir,
+                expected_sha256=sealed.lead_list_sha256,
+                evidence=lgr_read.ReplicationEvidence(cell_outcomes=[*rep_218, *rep_rk2]),
+            )
+            by_id = {r.lead_id: r for r in rep.cell_results}
+            self.assertEqual(by_id[cell_lead.lead_id].status, "gates_replicated")
+            self.assertEqual(by_id[rk2_lead.lead_id].status, "gates_replicated")
+
+            # Pre-aggregated rk2 outcome with neither draw IDs nor explicit n_draws_observed must fail replication.
+            pre_agg_rk2 = [
+                lgr_read.SeedOutcome(
+                    o.cell, o.generator, o.regime, o.seed, o.fold_sha256, o.status,
+                    mse=o.mse, ratio=o.ratio, share=o.share, heldout_sha256=o.heldout_sha256,
+                )
+                for o in rep_rk2
+                if o.cell == g00_can or o.draw == 0
+            ]
+            rep_no_draws = lgr_read.evaluate_replication(
+                sdir,
+                expected_sha256=sealed.lead_list_sha256,
+                evidence=lgr_read.ReplicationEvidence(cell_outcomes=[*rep_218, *pre_agg_rk2]),
+            )
+            by_id_nd = {r.lead_id: r for r in rep_no_draws.cell_results}
+            self.assertEqual(by_id_nd[rk2_lead.lead_id].status, "gates_not_replicated")
+
+    def test_replication_fold_mismatch_retains_lead_and_holm_family_size(self) -> None:
+        # Sol HIGH 8 / Opus M5: one fold_mismatch lead in replication does not abort Holm;
+        # it stays in the family with diagnostic status and p=1.0 so m is preserved.
+        effects = lgr_read.build_a4_effect_list(generators=("screened",), regimes=("moderate",))
+        e1 = next(e for e in effects if e.family == "graph")
+        e2 = next(
+            e for e in effects
+            if e.family == "arch"
+            and {e.cell_a_canonical, e.cell_b_canonical}.isdisjoint({e1.cell_a_canonical, e1.cell_b_canonical})
+        )
+        leads = tuple(
+            lgr_read.LeadSpec(
+                lead_id=ef.effect_id,
+                kind="effect",
+                family=ef.family,
+                cell=ef.cell_a_canonical,
+                comparator=ef.cell_b_canonical,
+                generator=ef.generator,
+                regime=ef.regime,
+                response=ef.response,
+                expected_sign=1,
+                discovery_estimate=0.5,
+                discovery_ci_low=0.3,
+                discovery_ci_high=0.7,
+                fit_key_support=lgr_read.effect_fit_key_support(
+                    ef.cell_a_canonical, ef.cell_b_canonical, ef.generator, ef.regime
+                ),
+            )
+            for ef in (e1, e2)
+        )
+        # e2 deltas chosen so one-sided p ~ 0.03 (between 0.025 and 0.05): passes at m=1, fails at m=2!
+        e2_deltas = (0.4, -0.2, 0.3, 0.1, 0.45, -0.15, 0.2, 0.25, -0.05, 0.15)
+        rep_out: list[lgr_read.SeedOutcome] = []
+        for idx, s in enumerate(lgr_read.REPLICATION_SEEDS):
+            hh = f"hh_{s}"
+            # e1 has fold_mismatch on seed 21.
+            rep_out.append(
+                lgr_read.SeedOutcome(
+                    e1.cell_a_canonical, e1.generator, e1.regime, s,
+                    f"fa_{s}" if s == 21 else f"f_{s}", "ok", mse=0.5, heldout_sha256=hh,
+                )
+            )
+            rep_out.append(
+                lgr_read.SeedOutcome(
+                    e1.cell_b_canonical, e1.generator, e1.regime, s,
+                    f"fb_{s}" if s == 21 else f"f_{s}", "ok", mse=1.0, heldout_sha256=hh,
+                )
+            )
+            rep_out.append(
+                lgr_read.SeedOutcome(
+                    e2.cell_a_canonical, e2.generator, e2.regime, s,
+                    f"f_{s}", "ok", mse=1.0 - e2_deltas[idx], heldout_sha256=hh,
+                )
+            )
+            rep_out.append(
+                lgr_read.SeedOutcome(
+                    e2.cell_b_canonical, e2.generator, e2.regime, s,
+                    f"f_{s}", "ok", mse=1.0, heldout_sha256=hh,
+                )
+            )
+        eff_sha = lgr_read.effects_sha256(lgr_read.build_a4_effect_list())
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "holm_mm"
+            sealed = lgr_read.seal_lead_list(
+                sdir,
+                leads,
+                effects_sha256=eff_sha,
+                discovery_bundle_digests={"PkgH": "a" * 64, "PkgJ": "b" * 64},
+            )
+            rep = lgr_read.evaluate_replication(
+                sdir,
+                expected_sha256=sealed.lead_list_sha256,
+                evidence=lgr_read.ReplicationEvidence(effect_outcomes=rep_out),
+            )
+            by_id = {r.lead_id: r for r in rep.effect_results}
+            self.assertEqual(len(rep.effect_results), 2)
+            self.assertEqual(by_id[e1.effect_id].status, "fold_mismatch")
+            self.assertEqual(by_id[e1.effect_id].p_value, 1.0)
+            self.assertEqual(by_id[e1.effect_id].p_adjusted, 1.0)
+            self.assertGreater(by_id[e2.effect_id].p_value, 0.025)
+            self.assertLess(by_id[e2.effect_id].p_value, 0.05)
+            self.assertAlmostEqual(by_id[e2.effect_id].p_adjusted, 2.0 * by_id[e2.effect_id].p_value, places=12)
+            self.assertEqual(by_id[e2.effect_id].status, "not_replicated")
+
+            # When e2 has very small p (< 0.001), e2 STILL replicates despite e1's fold_mismatch!
+            rep_out_strong = [
+                lgr_read.SeedOutcome(
+                    o.cell, o.generator, o.regime, o.seed, o.fold_sha256, o.status,
+                    mse=0.5 if o.cell == e2.cell_a_canonical else o.mse,
+                    heldout_sha256=o.heldout_sha256,
+                )
+                for o in rep_out
+            ]
+            rep2 = lgr_read.evaluate_replication(
+                sdir,
+                expected_sha256=sealed.lead_list_sha256,
+                evidence=lgr_read.ReplicationEvidence(effect_outcomes=rep_out_strong),
+            )
+            by_id2 = {r.lead_id: r for r in rep2.effect_results}
+            self.assertEqual(by_id2[e1.effect_id].status, "fold_mismatch")
+            self.assertEqual(by_id2[e2.effect_id].status, "replicated")
+
+    def test_gatv2_ea_only_does_not_establish_scorer_specific_support(self) -> None:
+        # Astra HIGH 3: when only EA=e1 helps (gv2 with EA=e1 beats mean and none, while
+        # gv2 with EA=e0 ties mean), scorer-specific gatv2_supported MUST be False in both
+        # discovery and replication, and the joint win is labelled with changed settings (SC, EA).
+        by_eid = {
+            e.effect_id: e
+            for e in lgr_read.build_a4_effect_list(generators=("screened",), regimes=("moderate",))
+        }
+        e1_mean = by_eid["PkgJ:gatv2:A11.G=c.pr.a0.e1.gv2_vs_mean:screened:moderate"]
+        e1_none = by_eid["PkgJ:gatv2:A11.G=c.pr.a0.e1.gv2_vs_none:screened:moderate"]
+        e0_mean = by_eid["PkgJ:gatv2:A11.G=c.pr.a0.e0.gv2_vs_mean:screened:moderate"]
+        e0_none = by_eid["PkgJ:gatv2:A11.G=c.pr.a0.e0.gv2_vs_none:screened:moderate"]
+        g00_can = lgr.canonical_string(lgr.V1)
+
+        def _build_ea_only_outcomes(seeds: tuple[int, ...]) -> list[lgr_read.SeedOutcome]:
+            cell_mses = {
+                e1_mean.cell_a_canonical: 0.60,  # EA=e1 helps!
+                e0_mean.cell_a_canonical: 1.00,  # SC=gv2 alone ties SC=mean!
+                e0_mean.cell_b_canonical: 1.00,  # SC=mean (AB=a0, EA=e0)
+                e0_none.cell_b_canonical: 1.00,  # G=none
+                g00_can: 1.00,
+            }
+            out: list[lgr_read.SeedOutcome] = []
+            for s in seeds:
+                for reg in lgr.REGIMES:
+                    fh, hh = f"f_gv_{reg}_{s}", f"h_gv_{reg}_{s}"
+                    for can, mm in cell_mses.items():
+                        mv = mm if reg == "moderate" else 1.01
+                        out.append(
+                            lgr_read.SeedOutcome(
+                                can, "screened", reg, s, fh, "ok", mse=mv, ratio=mv,
+                                share=None if reg == "noise" else 0.40, heldout_sha256=hh,
+                            )
+                        )
+            return out
+
+        disc_out = _build_ea_only_outcomes(lgr_read.CONFIRM_SEEDS)
+        verdicts = lgr_read.evaluate_exploratory_verdicts(
+            disc_out,
+            cell_generators={
+                e1_mean.cell_a_canonical: ("screened",),
+                e0_mean.cell_a_canonical: ("screened",),
+            },
+            control_for_generator={"screened": g00_can},
+        )
+        ev = lgr_read.evaluate_frozen_effects((e1_mean, e1_none, e0_mean, e0_none), disc_out)
+        leads = lgr_read.select_discovery_leads(verdicts, effect_results=ev)
+        eff_lead_ids = {ld.lead_id for ld in leads if ld.kind == "effect"}
+        self.assertEqual(eff_lead_ids, {e1_mean.effect_id, e1_none.effect_id})
+
+        # Scorer-specific support MUST be False in discovery!
+        self.assertFalse(lgr_read.gatv2_supported(leads, "A11", "screened", "c"))
+        disc_jc = {d.spec.criterion_id: d for d in lgr_read.evaluate_joint_criteria_discovery(leads)}
+        joint_e1 = disc_jc["gatv2_joint(SC+EA):A11:screened:c:pr.a0.e1"]
+        self.assertTrue(joint_e1.supported)
+        self.assertFalse(joint_e1.spec.scorer_specific)
+        self.assertEqual(joint_e1.spec.changed_settings, ("SC", "EA"))
+
+        # Same in replication!
+        rep_out = _build_ea_only_outcomes(lgr_read.REPLICATION_SEEDS)
+        with tempfile.TemporaryDirectory() as tmp:
+            sdir = Path(tmp) / "gv2_ea_only"
+            sealed = lgr_read.seal_lead_list(
+                sdir,
+                tuple(ld for ld in leads if ld.kind == "effect"),
+                effects_sha256=lgr_read.effects_sha256(lgr_read.build_a4_effect_list()),
+                discovery_bundle_digests={"PkgH": "a" * 64, "PkgJ": "b" * 64},
+            )
+            rep = lgr_read.evaluate_replication(
+                sdir,
+                expected_sha256=sealed.lead_list_sha256,
+                evidence=lgr_read.ReplicationEvidence(effect_outcomes=rep_out),
+            )
+            self.assertEqual(rep.n_effects_replicated, 2)
+            self.assertFalse(lgr_read.gatv2_supported(rep, "A11", "screened", "c"))
+            rep_jc = {d.spec.criterion_id: d for d in rep.joint_criteria}
+            self.assertTrue(rep_jc["gatv2_joint(SC+EA):A11:screened:c:pr.a0.e1"].supported)
+            self.assertFalse(rep_jc["gatv2_supported:A11:screened:c:pr.a0.e0"].supported)
 
 
 if __name__ == "__main__":
