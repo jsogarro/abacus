@@ -2,24 +2,28 @@
 
 Allows publish, audit, and worker resume on a fixed post-fit revision to accept checkpoints
 produced at a single pinned fit revision only when backed by a passing bit-identical
-refit-check receipt covering >= 50 stratified committed keys on the same work directory.
+refit-check receipt covering >= 50 stratified committed keys over the pinned checkpoint set.
 
 Top-level imports are strictly stdlib + NumPy so ``lg_audit`` can import verification helpers
 without pulling in ``lg_experiment`` or PyTorch.
 """
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+import functools
 import hashlib
 import json
+import multiprocessing
 import os
-from pathlib import Path
 import random
 import re
+import sys
 import tempfile
-from typing import TYPE_CHECKING, Any, cast
 import uuid
+from collections.abc import Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 
@@ -37,6 +41,7 @@ __all__ = (
     "SampledCheckpoint",
     "VerifiedFitPin",
     "build_fit_revision_manifest",
+    "live_lg_registry_sha256",
     "load_fit_revision_manifest",
     "resolve_fit_pin_for_audit",
     "resolve_fit_pin_for_publish",
@@ -54,10 +59,17 @@ MIN_REFIT_CHECK_KEYS = 50
 
 _HEX2_RE = re.compile(r"^[0-9a-f]{2}$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_VARIABLE_ROW_FIELDS = frozenset({"seconds", "peak_rss_bytes"})
 
 
 class FitPinError(RuntimeError):
     """Raised when fit-revision manifest or refit-check receipt validation fails."""
+
+
+def live_lg_registry_sha256() -> str:
+    """Return the SHA-256 digest of ``scripts/diagnostics/lg_registry.py``."""
+    reg_path = Path(__file__).resolve().parent / "lg_registry.py"
+    return hashlib.sha256(reg_path.read_bytes()).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -71,6 +83,7 @@ class FitRevisionManifest:
     a4_registry_sha256: str | None
     checkpoint_count: int
     tiers_present: tuple[str, ...]
+    checkpoint_meta_sha256: Mapping[str, str]
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -83,7 +96,23 @@ class FitRevisionManifest:
             },
             "checkpoint_count": self.checkpoint_count,
             "tiers_present": list(self.tiers_present),
+            "checkpoint_meta_sha256": dict(sorted(self.checkpoint_meta_sha256.items())),
         }
+
+    def matches_checkpoint_provenance(self, meta: Mapping[str, object]) -> bool:
+        if not isinstance(meta.get("script_hashes"), Mapping):
+            return False
+        if dict(cast(Mapping[str, object], meta["script_hashes"])) != dict(self.script_hashes):
+            return False
+        exec_id = meta.get("execution_id")
+        if not isinstance(exec_id, Mapping):
+            return False
+        fit_key = exec_id.get("fit_key")
+        if not isinstance(fit_key, Mapping):
+            return False
+        is_a4 = bool(fit_key.get("registry_fit_key"))
+        expected_reg = self.a4_registry_sha256 if is_a4 else self.t1_registry_sha256
+        return expected_reg is not None and meta.get("registry_sha256") == expected_reg
 
 
 @dataclass(frozen=True)
@@ -92,6 +121,7 @@ class SampledCheckpoint:
 
     key_digest: str
     tier: str
+    kind: str
     checkpoint_dir: Path
 
 
@@ -103,22 +133,16 @@ class VerifiedFitPin:
     manifest_sha256: str
     receipt_sha256: str
     work_root: Path
+    live_script_hashes: Mapping[str, str]
+    live_t1_reg_sha: str | None = None
+    live_a4_reg_sha: str | None = None
+    live_lg_registry_sha256: str = ""
 
     def matches_script_hashes(self, candidate: object) -> bool:
         return isinstance(candidate, Mapping) and dict(candidate) == dict(self.manifest.script_hashes)
 
     def matches_checkpoint_provenance(self, meta: Mapping[str, object]) -> bool:
-        if not self.matches_script_hashes(meta.get("script_hashes")):
-            return False
-        exec_id = meta.get("execution_id")
-        if not isinstance(exec_id, Mapping):
-            return False
-        fit_key = exec_id.get("fit_key")
-        if not isinstance(fit_key, Mapping):
-            return False
-        is_a4 = bool(fit_key.get("registry_fit_key"))
-        expected_reg = self.manifest.a4_registry_sha256 if is_a4 else self.manifest.t1_registry_sha256
-        return expected_reg is not None and meta.get("registry_sha256") == expected_reg
+        return self.manifest.matches_checkpoint_provenance(meta)
 
     def manifest_record(self) -> dict[str, object]:
         return {
@@ -131,6 +155,7 @@ class VerifiedFitPin:
                 "t1": self.manifest.t1_registry_sha256,
                 "a4": self.manifest.a4_registry_sha256,
             },
+            "checkpoint_count": self.manifest.checkpoint_count,
             "tiers_present": list(self.manifest.tiers_present),
         }
 
@@ -147,6 +172,21 @@ def _validate_script_hashes_map(raw: object, context: str) -> dict[str, str]:
         if not isinstance(k, str) or not k or not _is_hex64(v):
             raise FitPinError(f"{context}: invalid script_hashes entry {k!r}: {v!r}")
         out[k] = v
+    return out
+
+
+def _validate_checkpoint_meta_map(raw: object, expected_count: int, context: str) -> dict[str, str]:
+    if not isinstance(raw, Mapping) or not raw:
+        raise FitPinError(f"{context}: checkpoint_meta_sha256 must be a non-empty mapping")
+    out: dict[str, str] = {}
+    for kd, msha in raw.items():
+        if not _is_hex64(kd) or not _is_hex64(msha):
+            raise FitPinError(f"{context}: invalid checkpoint_meta_sha256 entry {kd!r}: {msha!r}")
+        out[kd] = msha
+    if len(out) != expected_count:
+        raise FitPinError(
+            f"{context}: checkpoint_meta_sha256 count ({len(out)}) != checkpoint_count ({expected_count})"
+        )
     return out
 
 
@@ -178,25 +218,97 @@ def _iter_committed_checkpoint_dirs(work_root: Path) -> list[Path]:
     return dirs
 
 
-def _read_checkpoint_meta(cdir: Path) -> dict[str, object]:
+def _recompute_execution_digest(exec_id: Mapping[str, object], mc_id: str) -> str:
+    return hashlib.sha256(
+        json.dumps(
+            {"execution_id": exec_id, "machine_class_id": mc_id},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+
+
+def _read_checkpoint_meta(cdir: Path) -> tuple[dict[str, object], str]:
     for fname in ("meta.json", "row.json", "arrays.npz"):
         if not (cdir / fname).is_file():
             raise FitPinError(f"incomplete checkpoint {cdir}: missing {fname}")
     try:
-        meta = json.loads((cdir / "meta.json").read_text(encoding="utf-8"))
+        meta_bytes = (cdir / "meta.json").read_bytes()
+        meta = json.loads(meta_bytes.decode("utf-8"))
     except (OSError, ValueError) as exc:
         raise FitPinError(f"corrupt meta.json in {cdir}: {exc}") from exc
     if not isinstance(meta, dict):
         raise FitPinError(f"malformed meta.json in {cdir}")
     if meta.get("key_digest") != cdir.name:
         raise FitPinError(f"meta key_digest mismatch in {cdir}")
-    return meta
+    mc_id = meta.get("machine_class_id")
+    exec_id = meta.get("execution_id")
+    if not _is_hex64(mc_id) or not isinstance(exec_id, Mapping):
+        raise FitPinError(f"invalid machine_class_id or execution_id in {cdir / 'meta.json'}")
+    if _recompute_execution_digest(exec_id, cast(str, mc_id)) != cdir.name:
+        raise FitPinError(f"execution_id digest mismatch in {cdir / 'meta.json'}")
+    return meta, hashlib.sha256(meta_bytes).hexdigest()
+
+
+@functools.lru_cache(maxsize=1)
+def _tier_key_owners() -> Mapping[object, str]:
+    """Pure-registry first-tier owner map (stdlib only, no PyTorch import)."""
+    this_dir = str(Path(__file__).resolve().parent)
+    if this_dir not in sys.path:
+        sys.path.insert(0, this_dir)
+    import lg_registry as lgr
+
+    owners: dict[object, str] = {}
+    for _, entry in lgr.iter_tier("T1"):
+        if entry.kind == "reference_r1":
+            continue
+        for gen in entry.generators:
+            exp = lgr.expand_cell_keys(entry, generators=(gen,), include_controls=False)
+            for fk in (*exp.own, *exp.required):
+                if fk.repeat == 0:
+                    owners.setdefault(fk.base_key(), "T1")
+    for gen in lgr.T1_GENERATORS:
+        for reg in lgr.REGIMES:
+            owners.setdefault(lgr.FitKey(109, gen, reg, "head", "jnt", "-", 0, -1, 0), "T1")
+
+    for tier in lgr.EXECUTABLE_TIERS:
+        if tier == "T1":
+            continue
+        bsize = 109
+        for _, cell in lgr.iter_tier(tier):
+            bsize = cell.sample_size
+            exp = lgr.expand_cell_keys(cell, include_controls=True)
+            for fk in (*exp.own, *exp.required, *exp.controls):
+                owners.setdefault(fk.base_key(), tier)
+            if cell.levels["G"] != "zero":
+                t_lv = lgr.canonicalize({**cell.levels, "G": "zero"})
+                for gen in cell.generators:
+                    for reg in lgr.REGIMES:
+                        tp = lgr.cell_fit_keys(t_lv, gen, reg, sample_size=cell.sample_size)
+                        if tp is not None:
+                            for fk in (*tp[0], *tp[1]):
+                                owners.setdefault(fk.base_key(), tier)
+        for sz in (218, 436) if tier == "PkgH-B" else (bsize,):
+            for gen in lgr.A3_GENERATORS:
+                prim_lv = lgr.make_levels(G="m") if gen in ("known1hop", "falseedge") else lgr.V1
+                for reg in lgr.REGIMES:
+                    for clv in (prim_lv, lgr.P11):
+                        cp = lgr.cell_fit_keys(clv, gen, reg, sample_size=sz)
+                        if cp is not None:
+                            for fk in (*cp[0], *cp[1]):
+                                owners.setdefault(fk.base_key(), tier)
+                    owners.setdefault(lgr.FitKey(sz, gen, reg, "head", "jnt", "-", 0, -1, 0), tier)
+                    if tier in ("PkgH", "PkgH-B"):
+                        owners.setdefault(lgr.FitKey(sz, gen, reg, "head", "rjt", "-", 0, -1, 0), tier)
+    return owners
 
 
 def _infer_checkpoint_tier(fit_key: Mapping[str, object], repeat: int) -> str:
     raw_rfk = fit_key.get("registry_fit_key")
     if isinstance(raw_rfk, str) and raw_rfk:
-        import lg_experiment as lge
+        this_dir = str(Path(__file__).resolve().parent)
+        if this_dir not in sys.path:
+            sys.path.insert(0, this_dir)
         import lg_registry as lgr
 
         parts = json.loads(raw_rfk)
@@ -211,31 +323,38 @@ def _infer_checkpoint_tier(fit_key: Mapping[str, object], repeat: int) -> str:
             int(parts[7]),
             repeat=repeat,
         )
-        try:
-            return lge.tier_key_owner(fk)
-        except ValueError:
-            return "registry"
+        return _tier_key_owners().get(fk.base_key(), "registry")
     tier = str(fit_key.get("tier", "")).strip()
     if not tier:
         raise FitPinError("checkpoint execution_id.fit_key missing tier and registry_fit_key")
     return tier
 
 
-def _scan_work_checkpoints(work_root: Path) -> list[tuple[Path, dict[str, object], str, bool]]:
+def _infer_checkpoint_kind(fit_key: Mapping[str, object]) -> str:
+    kind = str(fit_key.get("kind", "")).strip()
+    if not kind:
+        raise FitPinError("checkpoint execution_id.fit_key missing kind")
+    return kind
+
+
+def _scan_work_checkpoints(
+    work_root: Path,
+) -> list[tuple[Path, dict[str, object], str, str, str, bool]]:
     cdirs = _iter_committed_checkpoint_dirs(work_root)
     if not cdirs:
         raise FitPinError(f"no committed checkpoints found in {work_root}")
-    entries: list[tuple[Path, dict[str, object], str, bool]] = []
+    entries: list[tuple[Path, dict[str, object], str, str, str, bool]] = []
     for cdir in cdirs:
-        meta = _read_checkpoint_meta(cdir)
-        exec_id = meta.get("execution_id")
-        if not isinstance(exec_id, Mapping) or not isinstance(exec_id.get("fit_key"), Mapping):
-            raise FitPinError(f"invalid execution_id in {cdir / 'meta.json'}")
-        fit_key = cast(Mapping[str, object], exec_id["fit_key"])
+        meta, meta_sha = _read_checkpoint_meta(cdir)
+        exec_id = cast(Mapping[str, object], meta["execution_id"])
+        fit_key = exec_id.get("fit_key")
+        if not isinstance(fit_key, Mapping):
+            raise FitPinError(f"invalid execution_id.fit_key in {cdir / 'meta.json'}")
         repeat = int(cast(int, exec_id.get("repeat", 0)))
         is_a4 = bool(fit_key.get("registry_fit_key"))
         tier = _infer_checkpoint_tier(fit_key, repeat)
-        entries.append((cdir, meta, tier, is_a4))
+        kind = _infer_checkpoint_kind(fit_key)
+        entries.append((cdir, meta, meta_sha, tier, kind, is_a4))
     return entries
 
 
@@ -255,12 +374,11 @@ def build_fit_revision_manifest(
     seen_t1_reg: set[str] = set()
     seen_a4_reg: set[str] = set()
     tiers: set[str] = set()
+    meta_digests: dict[str, str] = {}
 
-    for cdir, meta, tier, is_a4 in entries:
-        mc_val = meta.get("machine_class_id")
-        if not _is_hex64(mc_val):
-            raise FitPinError(f"invalid machine_class_id in {cdir / 'meta.json'}")
-        seen_mc.add(cast(str, mc_val))
+    for cdir, meta, meta_sha, tier, _, is_a4 in entries:
+        mc_val = cast(str, meta["machine_class_id"])
+        seen_mc.add(mc_val)
 
         s_hashes = _validate_script_hashes_map(meta.get("script_hashes"), str(cdir / "meta.json"))
         if ref_scripts is None:
@@ -276,6 +394,7 @@ def build_fit_revision_manifest(
         else:
             seen_t1_reg.add(cast(str, reg_val))
         tiers.add(tier)
+        meta_digests[cdir.name] = meta_sha
 
     if len(seen_mc) != 1:
         raise FitPinError(f"mixed machine_class_id in {work_root}: {sorted(seen_mc)}")
@@ -292,6 +411,7 @@ def build_fit_revision_manifest(
         a4_registry_sha256=next(iter(seen_a4_reg)) if seen_a4_reg else None,
         checkpoint_count=len(entries),
         tiers_present=tuple(sorted(tiers)),
+        checkpoint_meta_sha256=dict(sorted(meta_digests.items())),
     )
     payload = manifest.to_dict()
     if out_path is not None:
@@ -337,6 +457,9 @@ def load_fit_revision_manifest(path: Path) -> tuple[FitRevisionManifest, str]:
     raw_tiers = data.get("tiers_present")
     if not isinstance(raw_tiers, list) or not raw_tiers or not all(isinstance(t, str) and t for t in raw_tiers):
         raise FitPinError(f"invalid tiers_present in {mpath}")
+    ckpt_meta = _validate_checkpoint_meta_map(
+        data.get("checkpoint_meta_sha256"), ckpt_count, str(mpath)
+    )
     manifest = FitRevisionManifest(
         schema_version=FIT_REVISION_PIN_SCHEMA,
         machine_class_id=cast(str, mc_id),
@@ -345,45 +468,46 @@ def load_fit_revision_manifest(path: Path) -> tuple[FitRevisionManifest, str]:
         a4_registry_sha256=cast(str | None, a4_reg),
         checkpoint_count=ckpt_count,
         tiers_present=tuple(sorted(set(raw_tiers))),
+        checkpoint_meta_sha256=dict(sorted(ckpt_meta.items())),
     )
     return manifest, msha
 
 
-def _allocate_stratified_counts(
-    tier_sizes: Mapping[str, int], sample_size: int
-) -> dict[str, int]:
-    tiers = sorted(tier_sizes)
-    if sample_size < len(tiers):
+def _allocate_stratified_counts[StratumT](
+    stratum_sizes: Mapping[StratumT, int], sample_size: int
+) -> dict[StratumT, int]:
+    strata = sorted(stratum_sizes)  # type: ignore[type-var]
+    if sample_size < len(strata):
         raise ValueError(
-            f"sample_size ({sample_size}) must be at least the number of tiers present ({len(tiers)})"
+            f"sample_size ({sample_size}) must be at least the number of strata present ({len(strata)})"
         )
-    total = sum(tier_sizes.values())
+    total = sum(stratum_sizes.values())
     if sample_size > total:
         raise FitPinError(
-            f"cannot sample {sample_size} keys from work dir with only {total} committed checkpoints"
+            f"cannot sample {sample_size} keys from work dir with only {total} eligible checkpoints"
         )
-    alloc = {t: 1 for t in tiers}
-    remaining = sample_size - len(tiers)
+    alloc = {s: 1 for s in strata}
+    remaining = sample_size - len(strata)
     if remaining == 0:
         return alloc
-    caps = {t: tier_sizes[t] - 1 for t in tiers}
+    caps = {s: stratum_sizes[s] - 1 for s in strata}
     total_cap = sum(caps.values())
-    exact = {t: (remaining * caps[t]) / total_cap for t in tiers}
-    for t in tiers:
-        add = min(caps[t], int(exact[t]))
-        alloc[t] += add
+    exact = {s: (remaining * caps[s]) / total_cap for s in strata}
+    for s in strata:
+        add = min(caps[s], int(exact[s]))
+        alloc[s] += add
         remaining -= add
     remainders = sorted(
-        tiers,
-        key=lambda t: (-(exact[t] - int(exact[t])), t),
+        strata,
+        key=lambda s: (-(exact[s] - int(exact[s])), s),  # type: ignore[arg-type,return-value]
     )
     while remaining > 0:
         progressed = False
-        for t in remainders:
+        for s in remainders:
             if remaining == 0:
                 break
-            if alloc[t] < tier_sizes[t]:
-                alloc[t] += 1
+            if alloc[s] < stratum_sizes[s]:
+                alloc[s] += 1
                 remaining -= 1
                 progressed = True
         if not progressed:
@@ -391,34 +515,54 @@ def _allocate_stratified_counts(
     return alloc
 
 
+def _sample_stratified_items(
+    items: Sequence[SampledCheckpoint],
+    *,
+    sample_size: int = MIN_REFIT_CHECK_KEYS,
+    rng_seed: int = 0,
+) -> tuple[SampledCheckpoint, ...]:
+    if type(sample_size) is not int or sample_size < MIN_REFIT_CHECK_KEYS:
+        raise ValueError(
+            f"sample_size must be an integer >= {MIN_REFIT_CHECK_KEYS}, got {sample_size!r}"
+        )
+    if not items:
+        raise FitPinError("cannot sample from empty checkpoint set")
+    by_stratum: dict[tuple[str, str], list[SampledCheckpoint]] = {}
+    for item in items:
+        by_stratum.setdefault((item.tier, item.kind), []).append(item)
+    for stratum_items in by_stratum.values():
+        stratum_items.sort(key=lambda it: it.key_digest)
+
+    alloc = _allocate_stratified_counts({k: len(v) for k, v in by_stratum.items()}, sample_size)
+    rng = random.Random(rng_seed)
+    picked: list[SampledCheckpoint] = []
+    for stratum in sorted(by_stratum):
+        chosen = rng.sample(by_stratum[stratum], alloc[stratum])
+        chosen.sort(key=lambda it: it.key_digest)
+        picked.extend(chosen)
+    return tuple(picked)
+
+
 def sample_stratified_keys(
     work_root: Path,
     *,
     sample_size: int = MIN_REFIT_CHECK_KEYS,
     rng_seed: int = 0,
+    manifest: FitRevisionManifest | None = None,
 ) -> tuple[SampledCheckpoint, ...]:
-    """Deterministically sample ``sample_size >= 50`` committed checkpoints stratified across every tier."""
+    """Deterministically sample ``sample_size >= 50`` committed checkpoints stratified by ``(tier, kind)``."""
     if type(sample_size) is not int or sample_size < MIN_REFIT_CHECK_KEYS:
         raise ValueError(
             f"sample_size must be an integer >= {MIN_REFIT_CHECK_KEYS}, got {sample_size!r}"
         )
     entries = _scan_work_checkpoints(Path(work_root))
-    by_tier: dict[str, list[SampledCheckpoint]] = {}
-    for cdir, meta, tier, _ in entries:
-        by_tier.setdefault(tier, []).append(
-            SampledCheckpoint(key_digest=str(meta["key_digest"]), tier=tier, checkpoint_dir=cdir)
-        )
-    for tier in by_tier:
-        by_tier[tier].sort(key=lambda item: item.key_digest)
-
-    alloc = _allocate_stratified_counts({t: len(v) for t, v in by_tier.items()}, sample_size)
-    rng = random.Random(rng_seed)
-    picked: list[SampledCheckpoint] = []
-    for tier in sorted(by_tier):
-        chosen = rng.sample(by_tier[tier], alloc[tier])
-        chosen.sort(key=lambda item: item.key_digest)
-        picked.extend(chosen)
-    return tuple(picked)
+    allowed = None if manifest is None else set(manifest.checkpoint_meta_sha256)
+    items = [
+        SampledCheckpoint(key_digest=str(meta["key_digest"]), tier=tier, kind=kind, checkpoint_dir=cdir)
+        for cdir, meta, _, tier, kind, _ in entries
+        if allowed is None or cdir.name in allowed
+    ]
+    return _sample_stratified_items(items, sample_size=sample_size, rng_seed=rng_seed)
 
 
 def _reconstruct_work_unit(
@@ -561,11 +705,20 @@ def _prereq_units_for_derived(
     return [base_full, *inners, base_cut, full_gated]
 
 
+def _scalar_equal(a: object, b: object) -> bool:
+    if isinstance(a, bool) != isinstance(b, bool):
+        return False
+    return a == b
+
+
 def _compare_refit_result(
     stored_meta: Mapping[str, object],
     stored_row: Mapping[str, object],
     stored_arrays: Mapping[str, np.ndarray],
     live_result: lge.CellResult,
+    *,
+    stored_readings: Mapping[str, object] | None = None,
+    live_readings: Mapping[str, object] | None = None,
 ) -> tuple[bool, str | None, list[str]]:
     import lg_experiment as lge
 
@@ -584,13 +737,23 @@ def _compare_refit_result(
             mismatched_arrays.append(name)
 
     meta_mismatches: list[str] = []
-    if stored_meta.get("status") != live_result.status or stored_row.get("status") != live_result.status:
-        meta_mismatches.append("status")
-    for field in ("init_sha", "trained_sha", "fold_sha256", "y_test_sha256", "error_type", "epoch_failed"):
-        if stored_row.get(field) != live_row.get(field):
-            meta_mismatches.append(field)
+    if stored_meta.get("status") != live_result.status:
+        meta_mismatches.append("meta.status")
     if stored_meta.get("fold_sha256") != live_result.fold_sha256:
         meta_mismatches.append("meta.fold_sha256")
+
+    all_row_fields = sorted((set(stored_row) | set(live_row)) - _VARIABLE_ROW_FIELDS)
+    for field in all_row_fields:
+        if field not in stored_row or field not in live_row or not _scalar_equal(stored_row[field], live_row[field]):
+            meta_mismatches.append(field)
+
+    if stored_readings is not None:
+        if not live_readings:
+            meta_mismatches.append("readings.json")
+        else:
+            norm_live = json.loads(json.dumps(dict(live_readings), sort_keys=True))
+            if dict(stored_readings) != norm_live:
+                meta_mismatches.append("readings.json")
 
     if not mismatched_arrays and not meta_mismatches:
         return True, None, []
@@ -619,10 +782,15 @@ def _refit_and_check_one(
     stored_meta = cast(dict[str, object], json.loads(meta_bytes.decode("utf-8")))
     stored_row = cast(dict[str, object], json.loads(row_bytes.decode("utf-8")))
 
+    readings_path = cdir / "readings.json"
+    stored_readings_sha: str | None = None
+    stored_readings: dict[str, object] | None = None
+
     def _fail(reason: str, *, live_res: lge.CellResult | None = None, bad_arrs: list[str] | None = None) -> dict[str, object]:
-        return {
+        out: dict[str, object] = {
             "key_digest": item.key_digest,
             "tier": item.tier,
+            "kind": item.kind,
             "passed": False,
             "reason": reason,
             "stored_meta_sha256": meta_sha,
@@ -637,12 +805,31 @@ def _refit_and_check_one(
             "arrays_checked": [],
             "mismatched_arrays": [] if bad_arrs is None else bad_arrs,
         }
+        if stored_readings_sha is not None:
+            out["stored_readings_sha256"] = stored_readings_sha
+        return out
 
-    # Verify stored checkpoint internal integrity and pinned provenance before refitting.
     if stored_meta.get("row_sha256") != row_sha:
         return _fail("stored checkpoint row_sha256 mismatch")
     if stored_meta.get("arrays_sha256") != arr_sha:
         return _fail("stored checkpoint arrays_sha256 mismatch")
+    if "readings_sha256" in stored_meta:
+        if not readings_path.is_file():
+            return _fail("stored checkpoint missing readings.json")
+        r_bytes = readings_path.read_bytes()
+        stored_readings_sha = hashlib.sha256(r_bytes).hexdigest()
+        if stored_readings_sha != stored_meta.get("readings_sha256"):
+            return _fail("stored checkpoint readings_sha256 mismatch")
+        try:
+            parsed_r = json.loads(r_bytes.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            return _fail(f"corrupt readings.json: {exc}")
+        if not isinstance(parsed_r, dict):
+            return _fail("malformed readings.json")
+        stored_readings = parsed_r
+    elif readings_path.is_file():
+        return _fail("unexpected readings.json without readings_sha256 in meta.json")
+
     if stored_meta.get("script_hashes") != dict(manifest.script_hashes):
         return _fail("stored checkpoint script_hashes does not match manifest")
     exec_id = cast(Mapping[str, object], stored_meta["execution_id"])
@@ -669,10 +856,18 @@ def _refit_and_check_one(
     with np.load(cdir / "arrays.npz", allow_pickle=False) as npz:
         stored_arrays = {k: npz[k].copy() for k in npz.files}
 
-    passed, reason, bad_arrs = _compare_refit_result(stored_meta, stored_row, stored_arrays, live_res)
-    return {
+    passed, reason, bad_arrs = _compare_refit_result(
+        stored_meta,
+        stored_row,
+        stored_arrays,
+        live_res,
+        stored_readings=stored_readings,
+        live_readings=readings_out if readings_out else None,
+    )
+    rec: dict[str, object] = {
         "key_digest": item.key_digest,
         "tier": item.tier,
+        "kind": item.kind,
         "passed": passed,
         "reason": reason,
         "stored_meta_sha256": meta_sha,
@@ -687,6 +882,126 @@ def _refit_and_check_one(
         "arrays_checked": sorted(stored_arrays),
         "mismatched_arrays": bad_arrs,
     }
+    if stored_readings_sha is not None:
+        rec["stored_readings_sha256"] = stored_readings_sha
+    return rec
+
+
+def _refit_worker_chunk(
+    items: Sequence[SampledCheckpoint],
+    manifest: FitRevisionManifest,
+    mc_dict: Mapping[str, object],
+    mc_id: str,
+    reg_names: tuple[str, ...],
+    provenance: tuple[str, str, str, Mapping[str, str]],
+) -> list[dict[str, object]]:
+    this_dir = str(Path(__file__).resolve().parent)
+    if this_dir not in sys.path:
+        sys.path.insert(0, this_dir)
+    import d066_synthetic as syn
+    import lg_experiment as lge
+    import lg_models as lgm
+
+    syn.configure_cpu()
+    mc = lge.MachineClass(**cast(dict[str, Any], dict(mc_dict)))
+    spec_map = {s.name: s for s in lgm.REGISTRY}
+    reg_tuple = tuple(spec_map[name] for name in reg_names)
+    reg_sha, app_sha, a4_reg_sha, live_scripts = provenance
+
+    out: list[dict[str, object]] = []
+    with tempfile.TemporaryDirectory(prefix="abacus-refit-worker-") as scratch_td:
+        scratch_env = lge._ExecEnv(
+            work_root=Path(scratch_td),
+            mc=mc,
+            mc_id=mc_id,
+            registry=reg_tuple,
+            spec_by_name={s.name: s for s in reg_tuple},
+            reg_sha=reg_sha,
+            app_sha=app_sha,
+            script_hashes=dict(live_scripts),
+            fold_cache={},
+            inner_fold_cache={},
+            after_stage_hook=None,
+            a4_reg_sha=a4_reg_sha,
+            readings_hook=lge.default_model_readings_hook,
+        )
+        for item in items:
+            out.append(_refit_and_check_one(item, manifest, scratch_env))
+    return out
+
+
+def _matches_live_checkpoint(
+    meta: Mapping[str, object],
+    live_scripts: Mapping[str, str],
+    live_t1_reg_sha: str | None,
+    live_a4_reg_sha: str | None,
+) -> bool:
+    if meta.get("script_hashes") != dict(live_scripts):
+        return False
+    exec_id = meta.get("execution_id")
+    if not isinstance(exec_id, Mapping) or not isinstance(exec_id.get("fit_key"), Mapping):
+        return False
+    is_a4 = bool(cast(Mapping[str, object], exec_id["fit_key"]).get("registry_fit_key"))
+    live_reg = live_a4_reg_sha if is_a4 else live_t1_reg_sha
+    return live_reg is not None and meta.get("registry_sha256") == live_reg
+
+
+def _collect_verified_pinned_items(
+    work_root: Path,
+    manifest: FitRevisionManifest,
+    live_script_hashes: Mapping[str, str],
+    live_t1_reg_sha: str | None,
+    live_a4_reg_sha: str | None,
+) -> list[SampledCheckpoint]:
+    """Verify every manifested checkpoint's meta_sha256 on disk and allow only live extras."""
+    wpath = Path(work_root)
+    live_scripts = dict(live_script_hashes)
+    disk_dirs = {cdir.name: cdir for cdir in _iter_committed_checkpoint_dirs(wpath)}
+
+    pinned_items: list[SampledCheckpoint] = []
+    seen_tiers: set[str] = set()
+    for kd, expected_meta_sha in sorted(manifest.checkpoint_meta_sha256.items()):
+        cdir = disk_dirs.get(kd)
+        if cdir is None:
+            raise FitPinError(f"pinned checkpoint {kd} from manifest is missing in {wpath}")
+        meta, actual_meta_sha = _read_checkpoint_meta(cdir)
+        if actual_meta_sha != expected_meta_sha:
+            raise FitPinError(
+                f"pinned checkpoint {kd} meta.json changed after fit-revision manifest was written"
+            )
+        if meta.get("machine_class_id") != manifest.machine_class_id:
+            raise FitPinError(f"pinned checkpoint {kd} machine_class_id disagrees with manifest")
+        if not manifest.matches_checkpoint_provenance(meta):
+            raise FitPinError(f"pinned checkpoint {kd} provenance disagrees with manifest")
+        exec_id = cast(Mapping[str, object], meta["execution_id"])
+        fit_key = exec_id.get("fit_key")
+        if not isinstance(fit_key, Mapping):
+            raise FitPinError(f"invalid execution_id.fit_key in {cdir / 'meta.json'}")
+        repeat = int(cast(int, exec_id.get("repeat", 0)))
+        tier = _infer_checkpoint_tier(fit_key, repeat)
+        kind = _infer_checkpoint_kind(fit_key)
+        seen_tiers.add(tier)
+        pinned_items.append(SampledCheckpoint(key_digest=kd, tier=tier, kind=kind, checkpoint_dir=cdir))
+
+    if tuple(sorted(seen_tiers)) != manifest.tiers_present:
+        raise FitPinError(
+            f"manifest tiers_present {list(manifest.tiers_present)} disagrees with pinned checkpoints {sorted(seen_tiers)}"
+        )
+
+    manifest_keys = set(manifest.checkpoint_meta_sha256)
+    for kd, cdir in sorted(disk_dirs.items()):
+        if kd in manifest_keys:
+            continue
+        meta, _ = _read_checkpoint_meta(cdir)
+        if manifest.matches_checkpoint_provenance(meta):
+            raise FitPinError(
+                f"unmanifested pinned checkpoint {kd} present in {wpath} outside fit-revision manifest"
+            )
+        if not _matches_live_checkpoint(meta, live_scripts, live_t1_reg_sha, live_a4_reg_sha):
+            raise FitPinError(
+                f"checkpoint {kd} in {wpath} matches neither pinned fit revision nor live code"
+            )
+    return pinned_items
 
 
 def run_refit_check(
@@ -696,11 +1011,12 @@ def run_refit_check(
     manifest_path: Path | None = None,
     sample_size: int = MIN_REFIT_CHECK_KEYS,
     rng_seed: int = 0,
+    workers: int = 1,
     registry: Sequence[lgm.CellSpec] | None = None,
     machine_class: lge.MachineClass | None = None,
     fold_cache: Mapping[lge.FoldCacheKey, lgs.GraphFold] | None = None,
 ) -> tuple[dict[str, object], str]:
-    """Sample >= 50 committed keys across every tier, refit with live code, and write a receipt."""
+    """Sample >= 50 committed keys across every (tier, kind), refit with live code, and write a receipt."""
     import lg_experiment as lge
     import lg_models as lgm
 
@@ -708,6 +1024,8 @@ def run_refit_check(
         raise ValueError(
             f"sample_size must be an integer >= {MIN_REFIT_CHECK_KEYS}, got {sample_size!r}"
         )
+    if type(workers) is not int or workers < 1:
+        raise ValueError(f"workers must be a positive integer, got {workers!r}")
 
     work_path = Path(work_root).resolve()
     out_path = Path(out_dir)
@@ -716,59 +1034,77 @@ def run_refit_check(
     mc_id = lge.machine_class_id(mc)
     reg_tuple = tuple(lgm.REGISTRY if registry is None else registry)
 
-    # Always validate single-revision consistency of the work directory.
-    scanned_manifest, _ = build_fit_revision_manifest(work_path)
+    reg_sha = lgm.registry_sha256(reg_tuple)
+    app_sha = lge.applicability_sha256(lge.build_applicability(reg_tuple))
+    a4_reg_sha = lge._a4_registry_sha256(reg_sha, app_sha)
+    live_scripts = lge.script_source_hashes()
+    live_lg_reg_sha = live_lg_registry_sha256()
+
     if manifest_path is None:
         manifest, manifest_sha = build_fit_revision_manifest(
             work_path, out_path=out_path / "fit_revision_manifest.json"
         )
     else:
         manifest, manifest_sha = load_fit_revision_manifest(manifest_path)
-        if (
-            manifest.machine_class_id != scanned_manifest.machine_class_id
-            or dict(manifest.script_hashes) != dict(scanned_manifest.script_hashes)
-            or manifest.t1_registry_sha256 != scanned_manifest.t1_registry_sha256
-            or manifest.a4_registry_sha256 != scanned_manifest.a4_registry_sha256
-        ):
-            raise FitPinError(
-                f"work_root {work_path} checkpoints do not match fit-revision manifest {manifest_path}"
-            )
 
     if manifest.machine_class_id != mc_id:
         raise FitPinError(
             f"fit-revision manifest machine_class_id {manifest.machine_class_id!r} != host {mc_id!r}"
         )
 
-    sampled = sample_stratified_keys(work_path, sample_size=sample_size, rng_seed=rng_seed)
-    reg_sha = lgm.registry_sha256(reg_tuple)
-    app_sha = lge.applicability_sha256(lge.build_applicability(reg_tuple))
-    a4_reg_sha = lge._a4_registry_sha256(reg_sha, app_sha)
-    live_scripts = lge.script_source_hashes()
+    pinned_items = _collect_verified_pinned_items(
+        work_path, manifest, live_scripts, reg_sha, a4_reg_sha
+    )
+    sampled = _sample_stratified_items(pinned_items, sample_size=sample_size, rng_seed=rng_seed)
+    strata_present = sorted({(it.tier, it.kind) for it in pinned_items})
 
     results: list[dict[str, object]] = []
-    with tempfile.TemporaryDirectory(prefix="abacus-refit-check-") as scratch_td:
-        scratch_env = lge._ExecEnv(
-            work_root=Path(scratch_td),
-            mc=mc,
-            mc_id=mc_id,
-            registry=reg_tuple,
-            spec_by_name={s.name: s for s in reg_tuple},
-            reg_sha=reg_sha,
-            app_sha=app_sha,
-            script_hashes=live_scripts,
-            fold_cache={} if fold_cache is None else dict(fold_cache),
-            inner_fold_cache={},
-            after_stage_hook=None,
-            a4_reg_sha=a4_reg_sha,
-            readings_hook=None,
-        )
-        for item in sampled:
-            results.append(_refit_and_check_one(item, manifest, scratch_env))
+    if workers == 1 or len(sampled) <= 1:
+        with tempfile.TemporaryDirectory(prefix="abacus-refit-check-") as scratch_td:
+            scratch_env = lge._ExecEnv(
+                work_root=Path(scratch_td),
+                mc=mc,
+                mc_id=mc_id,
+                registry=reg_tuple,
+                spec_by_name={s.name: s for s in reg_tuple},
+                reg_sha=reg_sha,
+                app_sha=app_sha,
+                script_hashes=live_scripts,
+                fold_cache={} if fold_cache is None else dict(fold_cache),
+                inner_fold_cache={},
+                after_stage_hook=None,
+                a4_reg_sha=a4_reg_sha,
+                readings_hook=lge.default_model_readings_hook,
+            )
+            for item in sampled:
+                results.append(_refit_and_check_one(item, manifest, scratch_env))
+    else:
+        n_workers = min(workers, len(sampled))
+        chunks: list[list[SampledCheckpoint]] = [[] for _ in range(n_workers)]
+        for idx, item in enumerate(sampled):
+            chunks[idx % n_workers].append(item)
+        mc_dict = asdict(mc)
+        reg_names = tuple(s.name for s in reg_tuple)
+        prov = (reg_sha, app_sha, a4_reg_sha, live_scripts)
+        ctx = multiprocessing.get_context("spawn")
+        by_key: dict[str, dict[str, object]] = {}
+        with ProcessPoolExecutor(max_workers=n_workers, mp_context=ctx) as pool:
+            futures = [
+                pool.submit(_refit_worker_chunk, chunk, manifest, mc_dict, mc_id, reg_names, prov)
+                for chunk in chunks
+                if chunk
+            ]
+            for fut in futures:
+                for rec in fut.result():
+                    by_key[str(rec["key_digest"])] = rec
+        results = [by_key[item.key_digest] for item in sampled]
 
     tiers_sampled = sorted({str(r["tier"]) for r in results})
+    strata_sampled = sorted({(str(r["tier"]), str(r["kind"])) for r in results})
     passed = (
         len(results) >= MIN_REFIT_CHECK_KEYS
         and set(manifest.tiers_present).issubset(set(tiers_sampled))
+        and set(strata_present).issubset(set(strata_sampled))
         and all(bool(r["passed"]) for r in results)
     )
     receipt: dict[str, object] = {
@@ -780,7 +1116,10 @@ def run_refit_check(
         "sample_size": len(results),
         "tiers_present": list(manifest.tiers_present),
         "tiers_sampled": tiers_sampled,
+        "strata_present": [[t, k] for t, k in strata_present],
+        "strata_sampled": [[t, k] for t, k in strata_sampled],
         "live_script_hashes": dict(sorted(live_scripts.items())),
+        "live_lg_registry_sha256": live_lg_reg_sha,
         "live_registry_sha256": {
             "t1": reg_sha,
             "a4": a4_reg_sha,
@@ -793,31 +1132,6 @@ def run_refit_check(
     return receipt, hashlib.sha256(raw_bytes).hexdigest()
 
 
-def _verify_work_dir_revision_purity(
-    work_root: Path,
-    pin: VerifiedFitPin,
-    live_script_hashes: Mapping[str, str],
-    live_t1_reg_sha: str | None,
-    live_a4_reg_sha: str | None,
-) -> None:
-    live_scripts = dict(live_script_hashes)
-    for cdir in _iter_committed_checkpoint_dirs(work_root):
-        meta = _read_checkpoint_meta(cdir)
-        if pin.matches_checkpoint_provenance(meta):
-            continue
-        exec_id = meta.get("execution_id")
-        if not isinstance(exec_id, Mapping) or not isinstance(exec_id.get("fit_key"), Mapping):
-            raise FitPinError(f"malformed execution_id in {cdir / 'meta.json'}")
-        is_a4 = bool(cast(Mapping[str, object], exec_id["fit_key"]).get("registry_fit_key"))
-        live_reg = live_a4_reg_sha if is_a4 else live_t1_reg_sha
-        reg_ok = live_reg is None or meta.get("registry_sha256") == live_reg
-        if meta.get("script_hashes") == live_scripts and reg_ok:
-            continue
-        raise FitPinError(
-            f"checkpoint {cdir.name} in {work_root} matches neither pinned fit revision nor live code"
-        )
-
-
 def verify_refit_check_receipt(
     manifest_path: Path,
     receipt_path: Path,
@@ -827,8 +1141,9 @@ def verify_refit_check_receipt(
     live_script_hashes: Mapping[str, str],
     live_t1_reg_sha: str | None = None,
     live_a4_reg_sha: str | None = None,
+    live_lg_registry_sha: str | None = None,
 ) -> VerifiedFitPin:
-    """Verify a passing refit-check receipt against its manifest, work_root, and live code."""
+    """Verify a passing refit-check receipt against its manifest, work_root contents, and live code."""
     manifest, manifest_sha = load_fit_revision_manifest(manifest_path)
     rpath = Path(receipt_path)
     if not rpath.is_file():
@@ -850,12 +1165,6 @@ def verify_refit_check_receipt(
             f"refit-check receipt {rpath} is bound to manifest {data.get('fit_revision_manifest_sha256')!r}, "
             f"not {manifest_sha!r}"
         )
-    resolved_work = Path(work_root).resolve()
-    raw_work = data.get("work_root")
-    if not isinstance(raw_work, str) or not raw_work or Path(raw_work).resolve() != resolved_work:
-        raise FitPinError(
-            f"refit-check receipt {rpath} is bound to work_root {raw_work!r}, not {str(resolved_work)!r}"
-        )
     if manifest.machine_class_id != machine_class_id or data.get("machine_class_id") != machine_class_id:
         raise FitPinError(
             f"fit-revision pin/receipt machine_class_id mismatch against {machine_class_id!r}"
@@ -863,29 +1172,67 @@ def verify_refit_check_receipt(
     if data.get("live_script_hashes") != dict(live_script_hashes):
         raise FitPinError("refit-check receipt live_script_hashes do not match live code")
 
+    expected_lg_reg = live_lg_registry_sha256() if live_lg_registry_sha is None else live_lg_registry_sha
+    receipt_lg_reg = data.get("live_lg_registry_sha256")
+    if not _is_hex64(receipt_lg_reg) or receipt_lg_reg != expected_lg_reg:
+        raise FitPinError(
+            "refit-check receipt live_lg_registry_sha256 is missing or does not match live lg_registry.py"
+        )
+
     live_regs = data.get("live_registry_sha256")
-    if isinstance(live_regs, Mapping):
-        if live_t1_reg_sha is not None and manifest.t1_registry_sha256 is not None:
-            if live_regs.get("t1") != live_t1_reg_sha:
-                raise FitPinError("refit-check receipt live T1 registry_sha256 does not match live registry")
-        if live_a4_reg_sha is not None and manifest.a4_registry_sha256 is not None:
-            if live_regs.get("a4") != live_a4_reg_sha:
-                raise FitPinError("refit-check receipt live A4 registry_sha256 does not match live registry")
+    if not isinstance(live_regs, Mapping):
+        raise FitPinError(f"refit-check receipt {rpath} missing required live_registry_sha256 mapping")
+    rec_t1_reg = live_regs.get("t1")
+    rec_a4_reg = live_regs.get("a4")
+    if manifest.t1_registry_sha256 is not None and not _is_hex64(rec_t1_reg):
+        raise FitPinError(f"refit-check receipt {rpath} missing valid live_registry_sha256.t1")
+    if manifest.a4_registry_sha256 is not None and not _is_hex64(rec_a4_reg):
+        raise FitPinError(f"refit-check receipt {rpath} missing valid live_registry_sha256.a4")
+    if live_t1_reg_sha is not None and rec_t1_reg != live_t1_reg_sha:
+        raise FitPinError("refit-check receipt live T1 registry_sha256 does not match live registry")
+    if live_a4_reg_sha is not None and rec_a4_reg != live_a4_reg_sha:
+        raise FitPinError("refit-check receipt live A4 registry_sha256 does not match live registry")
+
+    rng_seed = data.get("rng_seed")
+    sample_size = data.get("sample_size")
+    if type(rng_seed) is not int:
+        raise FitPinError(f"refit-check receipt {rpath} missing integer rng_seed")
+    if type(sample_size) is not int or sample_size < MIN_REFIT_CHECK_KEYS:
+        raise FitPinError(
+            f"refit-check receipt {rpath} must record integer sample_size >= {MIN_REFIT_CHECK_KEYS}"
+        )
 
     sampled_keys = data.get("sampled_key_digests")
     results = data.get("results")
     if (
         not isinstance(sampled_keys, list)
         or not isinstance(results, list)
-        or len(sampled_keys) < MIN_REFIT_CHECK_KEYS
-        or len(results) != len(sampled_keys)
-        or data.get("sample_size") != len(sampled_keys)
+        or len(sampled_keys) != sample_size
+        or len(results) != sample_size
     ):
         raise FitPinError(
             f"refit-check receipt {rpath} must record at least {MIN_REFIT_CHECK_KEYS} passing sampled keys"
         )
     if len(set(sampled_keys)) != len(sampled_keys) or not all(_is_hex64(k) for k in sampled_keys):
         raise FitPinError(f"refit-check receipt {rpath} has duplicate or invalid sampled_key_digests")
+
+    resolved_work = Path(work_root).resolve()
+    eff_live_t1 = live_t1_reg_sha if live_t1_reg_sha is not None else (
+        cast(str, rec_t1_reg) if _is_hex64(rec_t1_reg) else None
+    )
+    eff_live_a4 = live_a4_reg_sha if live_a4_reg_sha is not None else (
+        cast(str, rec_a4_reg) if _is_hex64(rec_a4_reg) else None
+    )
+    pinned_items = _collect_verified_pinned_items(
+        resolved_work, manifest, live_script_hashes, eff_live_t1, eff_live_a4
+    )
+    expected_sample = _sample_stratified_items(
+        pinned_items, sample_size=sample_size, rng_seed=rng_seed
+    )
+    if [it.key_digest for it in expected_sample] != sampled_keys:
+        raise FitPinError(
+            f"refit-check receipt {rpath} sampled_key_digests disagrees with deterministic sample for rng_seed={rng_seed}"
+        )
 
     seen_tiers: set[str] = set()
     result_keys: list[str] = []
@@ -912,22 +1259,76 @@ def verify_refit_check_receipt(
                 raise FitPinError(
                     f"sampled checkpoint {kd} {fname} changed after refit-check receipt was written"
                 )
+        meta_obj = cast(Mapping[str, object], json.loads((cdir / "meta.json").read_text(encoding="utf-8")))
+        if "readings_sha256" in meta_obj or "stored_readings_sha256" in entry:
+            r_fpath = cdir / "readings.json"
+            if not r_fpath.is_file():
+                raise FitPinError(f"sampled checkpoint {kd} missing readings.json in {resolved_work}")
+            actual_r_sha = hashlib.sha256(r_fpath.read_bytes()).hexdigest()
+            exp_r_sha = entry.get("stored_readings_sha256", meta_obj.get("readings_sha256"))
+            if actual_r_sha != exp_r_sha or actual_r_sha != meta_obj.get("readings_sha256"):
+                raise FitPinError(
+                    f"sampled checkpoint {kd} readings.json changed after refit-check receipt was written"
+                )
     if result_keys != sampled_keys:
         raise FitPinError(f"refit-check receipt {rpath} results do not match sampled_key_digests")
     if not set(manifest.tiers_present).issubset(seen_tiers):
         missing_tiers = sorted(set(manifest.tiers_present) - seen_tiers)
         raise FitPinError(f"refit-check receipt {rpath} missing required tiers: {missing_tiers}")
 
-    pin = VerifiedFitPin(
+    return VerifiedFitPin(
         manifest=manifest,
         manifest_sha256=manifest_sha,
         receipt_sha256=receipt_sha,
         work_root=resolved_work,
+        live_script_hashes=dict(sorted(live_script_hashes.items())),
+        live_t1_reg_sha=eff_live_t1,
+        live_a4_reg_sha=eff_live_a4,
+        live_lg_registry_sha256=cast(str, receipt_lg_reg),
     )
-    _verify_work_dir_revision_purity(
-        resolved_work, pin, live_script_hashes, live_t1_reg_sha, live_a4_reg_sha
-    )
-    return pin
+
+
+def _validate_preverified_pin(
+    preverified: VerifiedFitPin,
+    *,
+    work_root: Path,
+    machine_class_id: str,
+    live_script_hashes: Mapping[str, str],
+    live_t1_reg_sha: str | None,
+    live_a4_reg_sha: str | None,
+    manifest_path: Path | None,
+    receipt_path: Path | None,
+) -> VerifiedFitPin:
+    if not isinstance(preverified, VerifiedFitPin):
+        raise FitPinError("preverified fit pin must be a VerifiedFitPin instance")
+    resolved_work = Path(work_root).resolve()
+    if preverified.work_root.resolve() != resolved_work:
+        raise FitPinError(
+            f"preverified fit pin is bound to work_root {str(preverified.work_root)!r}, "
+            f"not {str(resolved_work)!r}"
+        )
+    if preverified.manifest.machine_class_id != machine_class_id:
+        raise FitPinError(
+            f"preverified fit pin machine_class_id {preverified.manifest.machine_class_id!r} "
+            f"!= {machine_class_id!r}"
+        )
+    if dict(preverified.live_script_hashes) != dict(live_script_hashes):
+        raise FitPinError("preverified fit pin live_script_hashes do not match live code")
+    if preverified.live_lg_registry_sha256 != live_lg_registry_sha256():
+        raise FitPinError("preverified fit pin live_lg_registry_sha256 does not match live lg_registry.py")
+    if live_t1_reg_sha is not None and preverified.live_t1_reg_sha != live_t1_reg_sha:
+        raise FitPinError("preverified fit pin live T1 registry_sha256 does not match live registry")
+    if live_a4_reg_sha is not None and preverified.live_a4_reg_sha != live_a4_reg_sha:
+        raise FitPinError("preverified fit pin live A4 registry_sha256 does not match live registry")
+    if manifest_path is not None:
+        mpath = Path(manifest_path)
+        if not mpath.is_file() or hashlib.sha256(mpath.read_bytes()).hexdigest() != preverified.manifest_sha256:
+            raise FitPinError("preverified fit pin does not match supplied fit_revision_manifest")
+    if receipt_path is not None:
+        rpath = Path(receipt_path)
+        if not rpath.is_file() or hashlib.sha256(rpath.read_bytes()).hexdigest() != preverified.receipt_sha256:
+            raise FitPinError("preverified fit pin does not match supplied refit_check_receipt")
+    return preverified
 
 
 def resolve_fit_pin_for_publish(
@@ -943,7 +1344,16 @@ def resolve_fit_pin_for_publish(
 ) -> VerifiedFitPin | None:
     """Resolve optional fit-revision pin for publish/inspection; require both manifest and passing receipt."""
     if preverified is not None:
-        return preverified
+        return _validate_preverified_pin(
+            preverified,
+            work_root=work_root,
+            machine_class_id=machine_class_id,
+            live_script_hashes=live_script_hashes,
+            live_t1_reg_sha=live_t1_reg_sha,
+            live_a4_reg_sha=live_a4_reg_sha,
+            manifest_path=manifest_path,
+            receipt_path=receipt_path,
+        )
     if manifest_path is None and receipt_path is None:
         return None
     if manifest_path is None or receipt_path is None:
@@ -1072,12 +1482,17 @@ def resolve_fit_pin_for_audit(
         raise FitPinError("fit_revision_manifest/refit_check_receipt supplied for bundle without fit_revision_pin")
     if work_root is None:
         raise FitPinError("verifying refit_check_receipt during audit requires work_root")
+    is_pkg = bundle_manifest.get("schema_version") == "lg-package-bundle-v1"
+    raw_reg = bundle_manifest.get("registry_sha256")
+    reg_str = cast(str, raw_reg) if _is_hex64(raw_reg) else None
     pin = verify_refit_check_receipt(
         manifest_path,
         receipt_path,
         work_root=work_root,
         machine_class_id=str(bundle_manifest["machine_class_id"]),
         live_script_hashes=cast(Mapping[str, str], bundle_manifest["script_hashes"]),
+        live_t1_reg_sha=None if is_pkg else reg_str,
+        live_a4_reg_sha=reg_str if is_pkg else None,
     )
     rec = cast(Mapping[str, object], bundle_manifest["fit_revision_pin"])
     if pin.manifest_sha256 != rec.get("manifest_sha256"):

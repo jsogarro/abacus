@@ -4651,6 +4651,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             manifest_path=args.fit_revision_manifest,
             sample_size=args.sample_size,
             rng_seed=args.rng_seed,
+            workers=args.workers,
             machine_class=mc,
         )
         return 0 if receipt["passed"] else 1
