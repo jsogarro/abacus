@@ -1491,6 +1491,147 @@ class PackageAuditTests(unittest.TestCase):
             _tamper_readings_and_audit(pkgj_out, "L_rand", _mut_lrand, priors={"PkgH": pkgh_out})
             _tamper_readings_and_audit(pkgj_out, "L_par", _mut_lpar, priors={"PkgH": pkgh_out})
 
+    def test_closed_form_pred_ols_start_tolerance_and_exact_reference_rules(self) -> None:
+        """closed_form pred_ols_start allows float64-vs-float32 drift (<=1e-6); rejects 1e-3 on closed_form & 1-ulp on normal/oracle."""
+        import lg_registry as lgr
+
+        from tests.tooling.test_lg_experiment import (
+            _N_TEST_TINY,
+            _seed_package_fixture,
+            _write_minimal_t1_bundle_manifest,
+        )
+
+        frz_cell = next(c for _, c in lgr.iter_tier("PkgH") if c.levels["AN"] == "frz")
+        seeds = lgs.DEV_SEEDS
+
+        def _rewrite_bundle(
+            src_dir: Path,
+            dst_dir: Path,
+            *,
+            cf_first: bool = False,
+            cf_ols_delta: float = 3e-8,
+            normal_ols_ulp: bool = False,
+            cf_oracle_ulp: bool = False,
+        ) -> None:
+            shutil.copytree(src_dir, dst_dir)
+            with (dst_dir / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+                reader = csv.DictReader(fh)
+                fieldnames = list(reader.fieldnames or ())
+                rows = list(reader)
+            with np.load(dst_dir / "arrays.npz", allow_pickle=False) as npz:
+                arrs = {k: npz[k].copy() for k in npz.files}
+
+            target_fid = (rows[0]["generator"], rows[0]["regime"], int(rows[0]["seed"]), int(rows[0]["sample_size"]))
+            seen_normal_on_target = 0
+            for row in rows:
+                ols_k = lga._pkg_array_key(row, "pred_ols_start")
+                ora_k = lga._pkg_array_key(row, "pred_oracle")
+                raw_k = lga._pkg_array_key(row, "pred_raw")
+                cal_k = lga._pkg_array_key(row, "pred_calibrated")
+                y_arr = np.asarray(arrs[lga._pkg_array_key(row, "y_test")], dtype=np.float64)
+                fid = (row["generator"], row["regime"], int(row["seed"]), int(row["sample_size"]))
+                if row["owner_tier"] == "closed_form":
+                    base_f32 = arrs[ols_k].astype(np.float32)
+                    new_ols = base_f32.astype(np.float64)
+                    if fid == target_fid and cf_ols_delta != 0.0:
+                        new_ols = new_ols.copy()
+                        new_ols[0] += cf_ols_delta
+                    arrs[ols_k] = new_ols
+                    arrs[raw_k] = new_ols.copy()
+                    arrs[cal_k] = new_ols.copy()
+                    if fid == target_fid and cf_oracle_ulp:
+                        new_ora = arrs[ora_k].astype(np.float64).copy()
+                        new_ora[0] = np.nextafter(new_ora[0], np.inf)
+                        arrs[ora_k] = new_ora
+                else:
+                    new_ols = arrs[ols_k].astype(np.float32).copy()
+                    if fid == target_fid:
+                        seen_normal_on_target += 1
+                        if normal_ols_ulp and seen_normal_on_target == 2:
+                            new_ols[0] = np.nextafter(new_ols[0], np.float32(np.inf))
+                    arrs[ols_k] = new_ols
+                sc = lge._score_metrics(
+                    lge._ScoreInputs(
+                        row["regime"], y_arr, arrs[ols_k], arrs[ora_k], arrs[raw_k], arrs[cal_k]
+                    )
+                )
+                for col in (
+                    "mse_raw",
+                    "mse_calibrated",
+                    "mse_ols_start",
+                    "mse_oracle",
+                    "ratio",
+                    "ratio_calibrated",
+                    "share",
+                    "share_calibrated",
+                ):
+                    v = getattr(sc, col)
+                    row[col] = "" if v is None else repr(float(v))
+
+            if cf_first:
+                rows.sort(key=lambda r: (0 if r["owner_tier"] == "closed_form" else 1))
+
+            with (dst_dir / "rows.csv").open("w", encoding="utf-8", newline="") as fh:
+                writer = csv.DictWriter(fh, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+            (dst_dir / "arrays.npz").write_bytes(lge._arrays_to_npz_bytes(arrs))
+            man = json.loads((dst_dir / "manifest.json").read_text(encoding="utf-8"))
+            for fname in ("rows.csv", "arrays.npz"):
+                man["file_sha256"][fname] = hashlib.sha256((dst_dir / fname).read_bytes()).hexdigest()
+            (dst_dir / "manifest.json").write_text(json.dumps(man, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            t1_dir = root / "t1_bundle"
+            a3_dir = root / "t1_a3"
+            _, _, folds, mc = _seed_package_fixture(work, seeds=seeds, pkgh_cells=(frz_cell,), pkgj_cells=())
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, seeds)
+            lge.seal_t1_a3_manifest(t1_dir, a3_dir, work_root=work, seeds=seeds, n_test=_N_TEST_TINY)
+            a3_mpath = a3_dir / "t1_a3_manifest.json"
+            base_out = root / "pkgh_base"
+            lge.publish_package(
+                "PkgH",
+                work,
+                base_out,
+                seeds=seeds,
+                cells=(frz_cell,),
+                t1_a3_manifest=a3_mpath,
+                machine_class=mc,
+                n_test=_N_TEST_TINY,
+                fold_cache=folds,
+                readings_hook=None,
+            )
+
+            # (a) closed_form float64 pred_ols_start differing by 3e-8 from float32 normal rows passes.
+            b_ok = root / "b_cf_drift_ok"
+            _rewrite_bundle(base_out, b_ok, cf_first=False, cf_ols_delta=3e-8)
+            lga.audit_package_bundle(b_ok, t1_a3_manifest_path=a3_mpath)
+
+            # (b) Same when closed_form row appears FIRST in rows.csv (must not become the exact reference).
+            b_cf_first = root / "b_cf_first_ok"
+            _rewrite_bundle(base_out, b_cf_first, cf_first=True, cf_ols_delta=3e-8)
+            lga.audit_package_bundle(b_cf_first, t1_a3_manifest_path=a3_mpath)
+
+            # (c) 1e-3 change on closed_form pred_ols_start is rejected.
+            b_cf_bad = root / "b_cf_1e3_bad"
+            _rewrite_bundle(base_out, b_cf_bad, cf_first=True, cf_ols_delta=1e-3)
+            with self.assertRaisesRegex(lga.AuditError, "pred_ols_start/pred_oracle differs"):
+                lga.audit_package_bundle(b_cf_bad, t1_a3_manifest_path=a3_mpath)
+
+            # (d) 1-ulp change on a normal row's pred_ols_start is rejected even when closed_form appeared first.
+            b_norm_ulp = root / "b_norm_ulp_bad"
+            _rewrite_bundle(base_out, b_norm_ulp, cf_first=True, cf_ols_delta=3e-8, normal_ols_ulp=True)
+            with self.assertRaisesRegex(lga.AuditError, "pred_ols_start/pred_oracle differs"):
+                lga.audit_package_bundle(b_norm_ulp, t1_a3_manifest_path=a3_mpath)
+
+            # (e) 1-ulp change on closed_form pred_oracle is still rejected (pred_oracle stays exact).
+            b_ora_ulp = root / "b_cf_ora_ulp_bad"
+            _rewrite_bundle(base_out, b_ora_ulp, cf_first=True, cf_ols_delta=3e-8, cf_oracle_ulp=True)
+            with self.assertRaisesRegex(lga.AuditError, "pred_ols_start/pred_oracle differs"):
+                lga.audit_package_bundle(b_ora_ulp, t1_a3_manifest_path=a3_mpath)
+
 
 if __name__ == "__main__":
     unittest.main()

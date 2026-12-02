@@ -1960,6 +1960,7 @@ def _verify_pkg_rows_and_arrays(
     with (bundle_dir / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh))
     fold_refs: dict[tuple[str, str, int, int], tuple[np.ndarray, np.ndarray]] = {}
+    closed_form_refs: list[tuple[tuple[str, str, int, int], np.ndarray, np.ndarray]] = []
     seen_keys: set[tuple[str, str, str, str, int, int, int, str]] = set()
     present_roles: set[tuple[str, str, str, str, int, int]] = set()
     with np.load(bundle_dir / "arrays.npz", allow_pickle=False) as npz:
@@ -1981,13 +1982,26 @@ def _verify_pkg_rows_and_arrays(
             if fid not in folds_by_id:
                 raise AuditError(f"package row references unknown fold {fid}")
             ols_arr, ora_arr = _verify_pkg_one_row(row, npz, arr_names, folds_by_id[fid])
-            if fid in fold_refs:
+            if row["owner_tier"] == "closed_form":
+                closed_form_refs.append((fid, ols_arr.copy(), ora_arr.copy()))
+            elif fid in fold_refs:
                 ref_ols, ref_ora = fold_refs[fid]
                 if not np.array_equal(ols_arr, ref_ols) or not np.array_equal(ora_arr, ref_ora):
                     raise AuditError(f"pred_ols_start/pred_oracle differs across cells on fold {fid}")
             else:
                 fold_refs[fid] = (ols_arr.copy(), ora_arr.copy())
             present_roles.add((row["role"], row["cell"], row["generator"], row["regime"], int(row["seed"]), int(row["sample_size"])))
+    for fid, ols_arr, ora_arr in closed_form_refs:
+        if fid in fold_refs:
+            ref_ols, ref_ora = fold_refs[fid]
+            if (
+                ols_arr.shape != ref_ols.shape
+                or not np.allclose(ols_arr, ref_ols, rtol=0.0, atol=1e-6)
+                or not np.array_equal(ora_arr, ref_ora)
+            ):
+                raise AuditError(f"pred_ols_start/pred_oracle differs across cells on fold {fid}")
+        else:
+            fold_refs[fid] = (ols_arr, ora_arr)
     _check_pkg_required_roles(manifest, present_roles, pkgh_sealed_seeds=pkgh_sealed_seeds)
     return rows
 
