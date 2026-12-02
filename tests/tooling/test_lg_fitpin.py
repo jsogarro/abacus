@@ -1518,6 +1518,230 @@ class FitRevisionPinTests(unittest.TestCase):
                     live_a4_reg_sha=a4_reg_sha,
                 )
 
+    def test_h1_end_to_end_pinned_publish_audit_leads_seal_dispatch_and_evidence(self) -> None:
+        """Opus H1 / Sol HIGH 3: pinned T1+PkgH+PkgH-B+PkgJ -> audit+CLI -> leads -> seal -> dispatch -> evidence."""
+        from tests.tooling.test_lg_experiment import (
+            _seed_package_fixture,
+            _write_minimal_t1_bundle_manifest,
+        )
+
+        h_named = lgr.package_h_named_cells()
+        j_named = lgr.package_j_named_cells()
+        h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+        hb_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH-B")}
+        j_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgJ")}
+        hstar_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H*"]))
+        xs_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H24.xs"]))
+        v1t_cstr = lgr.canonical_string(lgr.canonicalize(h_named["v1+G=t"]))
+        hstar_218 = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR), sample_size=218)
+        a11c_cstr = lgr.canonical_string(lgr.canonicalize(j_named["A11.G=c"]))
+        a11t_cstr = lgr.canonical_string(lgr.canonicalize(j_named["A11.G=t"]))
+        pkgh_sel = (h_by_cstr[hstar_cstr], h_by_cstr[xs_cstr], h_by_cstr[v1t_cstr], hb_by_cstr[hstar_218])
+        pkgj_sel = (j_by_cstr[a11c_cstr], j_by_cstr[a11t_cstr])
+        seeds = lgs.CONFIRM_SEEDS
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work_pinned"
+            pkgh_cells, pkgj_cells, folds, mc = _seed_package_fixture(
+                work, seeds=seeds, pkgh_cells=pkgh_sel, pkgj_cells=pkgj_sel,
+            )
+            t1_dir = root / "t1_bundle"
+            a3_dir = root / "t1_a3"
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, seeds)
+            lge.seal_t1_a3_manifest(t1_dir, a3_dir, work_root=work, seeds=seeds, n_test=_N_TEST_TINY)
+            a3_mpath = a3_dir / "t1_a3_manifest.json"
+
+            # Retag entire T1 + PkgH + PkgH-B + PkgJ work directory to pinned revision.
+            _retag_work_dir_to_pinned(work)
+            mpath = root / "fit_revision_manifest.json"
+            manifest_obj, manifest_sha = lgfp.build_fit_revision_manifest(work, out_path=mpath)
+            self.assertTrue({"T1", "PkgH", "PkgH-B"}.issubset(set(manifest_obj.tiers_present)))
+
+            # Build matching passing receipt (fixture uses synthetic arrays, so verify manifest/sample/hash binding).
+            sampled = lgfp.sample_stratified_keys(work, sample_size=50, rng_seed=19)
+            results = []
+            for item in sampled:
+                cdir = item.checkpoint_dir
+                row_obj = json.loads((cdir / "row.json").read_text(encoding="utf-8"))
+                meta_obj = json.loads((cdir / "meta.json").read_text(encoding="utf-8"))
+                entry: dict[str, object] = {
+                    "key_digest": item.key_digest,
+                    "tier": item.tier,
+                    "kind": item.kind,
+                    "passed": True,
+                    "reason": None,
+                    "stored_meta_sha256": hashlib.sha256((cdir / "meta.json").read_bytes()).hexdigest(),
+                    "stored_row_sha256": hashlib.sha256((cdir / "row.json").read_bytes()).hexdigest(),
+                    "stored_arrays_sha256": hashlib.sha256((cdir / "arrays.npz").read_bytes()).hexdigest(),
+                    "stored_status": row_obj["status"],
+                    "live_status": row_obj["status"],
+                    "stored_init_sha": row_obj["init_sha"],
+                    "live_init_sha": row_obj["init_sha"],
+                    "stored_trained_sha": row_obj["trained_sha"],
+                    "live_trained_sha": row_obj["trained_sha"],
+                    "arrays_checked": ["y_test"],
+                    "mismatched_arrays": [],
+                }
+                if "readings_sha256" in meta_obj:
+                    entry["stored_readings_sha256"] = hashlib.sha256((cdir / "readings.json").read_bytes()).hexdigest()
+                results.append(entry)
+            reg_sha = lgm.registry_sha256(lgm.REGISTRY)
+            app_sha = lge.applicability_sha256(lge.build_applicability(lgm.REGISTRY))
+            rpayload = {
+                "schema_version": lgfp.REFIT_CHECK_RECEIPT_SCHEMA,
+                "fit_revision_manifest_sha256": manifest_sha,
+                "work_root": str(work.resolve()),
+                "machine_class_id": lge.machine_class_id(mc),
+                "rng_seed": 19,
+                "sample_size": len(sampled),
+                "tiers_present": list(manifest_obj.tiers_present),
+                "tiers_sampled": sorted({str(r["tier"]) for r in results}),
+                "live_script_hashes": lge.script_source_hashes(),
+                "live_lg_registry_sha256": lgfp.live_lg_registry_sha256(),
+                "live_registry_sha256": {
+                    "t1": reg_sha,
+                    "a4": lge._a4_registry_sha256(reg_sha, app_sha),
+                },
+                "sampled_key_digests": [item.key_digest for item in sampled],
+                "results": results,
+                "passed": True,
+            }
+            rpath = root / "refit_check_receipt.json"
+            rpath.write_text(json.dumps(rpayload, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+            # 1. Pinned publish PkgH & PkgJ (with shrunk H24.xs + PkgH-B).
+            pkgh_out = root / "pkgh"
+            pkgj_out = root / "pkgj"
+            lge.publish_package(
+                "PkgH", work, pkgh_out, seeds=seeds, cells=pkgh_cells,
+                t1_a3_manifest=a3_mpath, machine_class=mc, n_test=_N_TEST_TINY,
+                fold_cache=folds, fit_revision_manifest=mpath, refit_check_receipt=rpath,
+                readings_hook=None,
+            )
+            lge.publish_package(
+                "PkgJ", work, pkgj_out, seeds=seeds, cells=pkgj_cells,
+                t1_a3_manifest=a3_mpath, prior_manifests={"PkgH": pkgh_out / "manifest.json"},
+                machine_class=mc, n_test=_N_TEST_TINY, fold_cache=folds,
+                fit_revision_manifest=mpath, refit_check_receipt=rpath,
+                readings_hook=None,
+            )
+
+            # 2. Audit both bundles via API and via lg_audit CLI (must fail without pin, pass with pin).
+            self.assertEqual(
+                lga.main([
+                    str(pkgh_out), "--t1-a3-manifest", str(a3_mpath), "--work-root", str(work),
+                    "--fit-revision-manifest", str(mpath), "--refit-check-receipt", str(rpath),
+                ]),
+                0,
+            )
+            self.assertEqual(
+                lga.main([
+                    str(pkgj_out), "--t1-a3-manifest", str(a3_mpath), "--work-root", str(work),
+                    "--prior-bundle", f"PkgH={pkgh_out}",
+                    "--fit-revision-manifest", str(mpath), "--refit-check-receipt", str(rpath),
+                ]),
+                0,
+            )
+            self.assertEqual(
+                lga.main([str(pkgh_out), "--t1-a3-manifest", str(a3_mpath), "--work-root", str(work)]),
+                1,
+            )
+
+            # 3. Lead derivation refuses pinned bundles without pin/receipt, succeeds with pin/receipt.
+            lead_dir = root / "leads"
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.build_lead_list(
+                    pkgh_out, pkgj_out, root / "leads_nopin",
+                    t1_a3_manifest_path=a3_mpath, work_root=work,
+                )
+            sealed = lge.build_lead_list(
+                pkgh_out, pkgj_out, lead_dir,
+                t1_a3_manifest_path=a3_mpath, work_root=work,
+                fit_revision_manifest=mpath, refit_check_receipt=rpath,
+            )
+            self.assertGreater(len(sealed.leads), 0)  # type: ignore[attr-defined]
+
+            # 4. Seal run manifest refuses without pin/receipt, succeeds with pin/receipt.
+            rm_path = root / "run_manifest.json"
+            approval_sha = "7" * 64
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.seal_run_manifest(
+                    root / "rm_nopin.json",
+                    approved=True,
+                    approval_digest=approval_sha,
+                    lead_list_dir=lead_dir,
+                    discovery_manifests={"PkgH": pkgh_out / "manifest.json", "PkgJ": pkgj_out / "manifest.json"},
+                    t1_a3_manifest_path=a3_mpath,
+                    work_root=work,
+                )
+            lge.seal_run_manifest(
+                rm_path,
+                approved=True,
+                approval_digest=approval_sha,
+                lead_list_dir=lead_dir,
+                discovery_manifests={"PkgH": pkgh_out / "manifest.json", "PkgJ": pkgj_out / "manifest.json"},
+                t1_a3_manifest_path=a3_mpath,
+                work_root=work,
+                fit_revision_manifest=mpath,
+                refit_check_receipt=rpath,
+            )
+
+            # 5. Dispatch authorization refuses without pin/receipt, succeeds with pin/receipt.
+            auth_nopin = lge.ReplicationAuth(
+                rm_path,
+                pkgh_out / "manifest.json",
+                pkgj_out / "manifest.json",
+                t1_a3_manifest_path=a3_mpath,
+                work_root=work,
+            )
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.verify_replication_auth(auth_nopin)
+
+            auth_ok = lge.ReplicationAuth(
+                rm_path,
+                pkgh_out / "manifest.json",
+                pkgj_out / "manifest.json",
+                t1_a3_manifest_path=a3_mpath,
+                work_root=work,
+                fit_revision_manifest=mpath,
+                refit_check_receipt=rpath,
+            )
+            state = lge.verify_replication_auth(auth_ok)
+            self.assertIsNotNone(state.a4_approval)
+
+            # Authorize an actual replication seed 21 unit from an elected lead; reject an unelected unit.
+            import lg_readings as lgread
+
+            first_lead = sealed.leads[0]  # type: ignore[attr-defined]
+            lead_gen = first_lead.generator.split(",")[0]
+            lead_reg = first_lead.regime if first_lead.kind == "effect" else "moderate"
+            lead_lv = lgread._levels_from_canonical(first_lead.cell.split("@", 1)[0])
+            lead_pair = lgr.cell_fit_keys(lead_lv, lead_gen, lead_reg, sample_size=first_lead.sample_size_a)
+            assert lead_pair is not None
+            rep_fk = lead_pair[0][0] if lead_pair[0] else lead_pair[1][0]
+            auth_unit = lge.work_unit_for_fit_key(rep_fk, 21, tier="A4-Rep")
+            lge._authorize_replication_unit(auth_unit, auth_ok, state)
+
+            unauth_pair = lgr.cell_fit_keys(j_named["A11.G=none"], "screened", "moderate", sample_size=syn.B)
+            assert unauth_pair is not None
+            unauth_unit = lge.work_unit_for_fit_key(unauth_pair[0][0], 21, tier="A4-Rep")
+            with self.assertRaises(lge.ReplicationGateError):
+                lge._authorize_replication_unit(unauth_unit, auth_ok, state)
+
+            # 6. build_replication_evidence accepts fit_revision_manifest + refit_check_receipt.
+            ev = lge.build_replication_evidence(
+                lead_dir,
+                work,
+                expected_sha256=sealed.lead_list_sha256,  # type: ignore[attr-defined]
+                machine_class=mc,
+                n_test=_N_TEST_TINY,
+                fold_cache=folds,
+                fit_revision_manifest=mpath,
+                refit_check_receipt=rpath,
+            )
+            self.assertIsNotNone(ev)
+
 
 if __name__ == "__main__":
     unittest.main()

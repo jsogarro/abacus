@@ -3059,6 +3059,13 @@ class ReplicationAuth:
     fleet_lead_list_dir: Path | None = None
     t1_a3_manifest_path: Path | None = None
     work_root: Path | None = None
+    allow_incomplete: bool | None = None
+    fit_revision_manifest: Path | None = None
+    refit_check_receipt: Path | None = None
+    pkgh_fit_revision_manifest: Path | None = None
+    pkgh_refit_check_receipt: Path | None = None
+    pkgj_fit_revision_manifest: Path | None = None
+    pkgj_refit_check_receipt: Path | None = None
 
 
 class SealRunManifestKwargs(TypedDict, total=False):
@@ -3069,6 +3076,13 @@ class SealRunManifestKwargs(TypedDict, total=False):
     a4_imports_path: Path | None
     t1_a3_manifest_path: Path | None
     work_root: Path | None
+    allow_incomplete: bool
+    fit_revision_manifest: Path | None
+    refit_check_receipt: Path | None
+    pkgh_fit_revision_manifest: Path | None
+    pkgh_refit_check_receipt: Path | None
+    pkgj_fit_revision_manifest: Path | None
+    pkgj_refit_check_receipt: Path | None
 
 
 _SEAL_RUN_MANIFEST_KWARGS = frozenset(
@@ -3080,6 +3094,13 @@ _SEAL_RUN_MANIFEST_KWARGS = frozenset(
         "a4_imports_path",
         "t1_a3_manifest_path",
         "work_root",
+        "allow_incomplete",
+        "fit_revision_manifest",
+        "refit_check_receipt",
+        "pkgh_fit_revision_manifest",
+        "pkgh_refit_check_receipt",
+        "pkgj_fit_revision_manifest",
+        "pkgj_refit_check_receipt",
     }
 )
 
@@ -3286,11 +3307,19 @@ def seal_run_manifest(
         raise ReplicationGateError(f"invalid approval_digest: {approval_digest!r}")
     if "PkgH" not in discovery_manifests or "PkgJ" not in discovery_manifests:
         raise ReplicationGateError("discovery_manifests must include both 'PkgH' and 'PkgJ'")
+    allow_incomplete = bool(kwargs.get("allow_incomplete", False))
     derived_leads, bundle_digests = _derive_discovery_leads(
         discovery_manifests["PkgH"],
         discovery_manifests["PkgJ"],
         t1_a3_manifest_path=kwargs.get("t1_a3_manifest_path"),
         work_root=kwargs.get("work_root"),
+        allow_incomplete=allow_incomplete,
+        fit_revision_manifest=kwargs.get("fit_revision_manifest"),
+        refit_check_receipt=kwargs.get("refit_check_receipt"),
+        pkgh_fit_revision_manifest=kwargs.get("pkgh_fit_revision_manifest"),
+        pkgh_refit_check_receipt=kwargs.get("pkgh_refit_check_receipt"),
+        pkgj_fit_revision_manifest=kwargs.get("pkgj_fit_revision_manifest"),
+        pkgj_refit_check_receipt=kwargs.get("pkgj_refit_check_receipt"),
     )
     frozen_eff_sha = _a4_effects_sha256()
     req_eff_sha = kwargs.get("effects_sha256")
@@ -3310,6 +3339,7 @@ def seal_run_manifest(
         "schema_version": _RUN_MANIFEST_SCHEMA_VERSION,
         "approved": bool(approved),
         "approval_digest": approval_digest,
+        "allow_incomplete_discovery": allow_incomplete,
         "lead_list_dir": str(ldir.resolve()),
         "lead_list_sha256": lead_sha,
         "effects_sha256": sealed_eff_sha,
@@ -3485,11 +3515,27 @@ def _verify_one_lead_approval(
 def verify_replication_auth(auth: ReplicationAuth) -> _VerifiedReplicationState:
     """Authenticate committed run manifest, both discovery bundles, and sealed lead list(s)."""
     rm = _load_run_manifest_file(auth.run_manifest_path)
+    rm_allow_inc = bool(rm.get("allow_incomplete_discovery", False))
+    if auth.allow_incomplete is True and not rm_allow_inc:
+        raise ReplicationGateError(
+            "ReplicationAuth allow_incomplete=True is not authorized by run manifest allow_incomplete_discovery"
+        )
+    if auth.allow_incomplete is False and rm_allow_inc:
+        raise ReplicationGateError(
+            "run manifest authorizes incomplete discovery, but ReplicationAuth set allow_incomplete=False"
+        )
     derived_leads, actual_bundles = _derive_discovery_leads(
         auth.pkgh_manifest_path,
         auth.pkgj_manifest_path,
         t1_a3_manifest_path=auth.t1_a3_manifest_path,
         work_root=auth.work_root,
+        allow_incomplete=rm_allow_inc,
+        fit_revision_manifest=auth.fit_revision_manifest,
+        refit_check_receipt=auth.refit_check_receipt,
+        pkgh_fit_revision_manifest=auth.pkgh_fit_revision_manifest,
+        pkgh_refit_check_receipt=auth.pkgh_refit_check_receipt,
+        pkgj_fit_revision_manifest=auth.pkgj_fit_revision_manifest,
+        pkgj_refit_check_receipt=auth.pkgj_refit_check_receipt,
     )
     recorded_bundles = cast(Mapping[str, str], rm.get("discovery_bundle_digests", {}))
     if dict(recorded_bundles) != actual_bundles:
@@ -8967,6 +9013,37 @@ class BuildLeadListKwargs(TypedDict, total=False):
     work_root: Path | None
     seed_blocks: tuple[tuple[int, ...], tuple[int, ...]] | None
     allow_incomplete: bool
+    fit_revision_manifest: Path | None
+    refit_check_receipt: Path | None
+    pkgh_fit_revision_manifest: Path | None
+    pkgh_refit_check_receipt: Path | None
+    pkgj_fit_revision_manifest: Path | None
+    pkgj_refit_check_receipt: Path | None
+
+
+def _resolve_discovery_bundle_pins(
+    h_man: Mapping[str, object],
+    j_man: Mapping[str, object],
+    *,
+    shared: tuple[Path | None, Path | None],
+    pkgh: tuple[Path | None, Path | None],
+    pkgj: tuple[Path | None, Path | None],
+) -> tuple[tuple[Path | None, Path | None], tuple[Path | None, Path | None]]:
+    h_pinned = "fit_revision_pin" in h_man
+    j_pinned = "fit_revision_pin" in j_man
+    shared_m, shared_r = shared
+    has_shared = shared_m is not None or shared_r is not None
+    h_out = (
+        pkgh
+        if (pkgh[0] is not None or pkgh[1] is not None)
+        else (shared if (has_shared and (h_pinned or not j_pinned)) else (None, None))
+    )
+    j_out = (
+        pkgj
+        if (pkgj[0] is not None or pkgj[1] is not None)
+        else (shared if (has_shared and (j_pinned or not h_pinned)) else (None, None))
+    )
+    return h_out, j_out
 
 
 def _derive_discovery_leads(
@@ -8976,6 +9053,12 @@ def _derive_discovery_leads(
     t1_a3_manifest_path: Path | None = None,
     work_root: Path | None = None,
     allow_incomplete: bool = False,
+    fit_revision_manifest: Path | None = None,
+    refit_check_receipt: Path | None = None,
+    pkgh_fit_revision_manifest: Path | None = None,
+    pkgh_refit_check_receipt: Path | None = None,
+    pkgj_fit_revision_manifest: Path | None = None,
+    pkgj_refit_check_receipt: Path | None = None,
 ) -> tuple[tuple[object, ...], dict[str, str]]:
     """Audit both sealed discovery bundles and derive the exact pre-registered lead list."""
     import lg_audit as lga
@@ -8986,12 +9069,23 @@ def _derive_discovery_leads(
     h_sha = _hash_discovery_manifest(h_mpath, "PkgH")
     j_sha = _hash_discovery_manifest(j_mpath, "PkgJ")
     h_dir, j_dir = h_mpath.parent, j_mpath.parent
+    h_man = cast(Mapping[str, object], json.loads(h_mpath.read_text(encoding="utf-8")))
+    j_man = cast(Mapping[str, object], json.loads(j_mpath.read_text(encoding="utf-8")))
+    (h_pin_m, h_pin_r), (j_pin_m, j_pin_r) = _resolve_discovery_bundle_pins(
+        h_man,
+        j_man,
+        shared=(fit_revision_manifest, refit_check_receipt),
+        pkgh=(pkgh_fit_revision_manifest, pkgh_refit_check_receipt),
+        pkgj=(pkgj_fit_revision_manifest, pkgj_refit_check_receipt),
+    )
     try:
         lga.audit_package_bundle(
             h_dir,
             t1_a3_manifest_path=t1_a3_manifest_path,
             work_root=work_root,
             allow_incomplete=allow_incomplete,
+            fit_revision_manifest=h_pin_m,
+            refit_check_receipt=h_pin_r,
         )
         lga.audit_package_bundle(
             j_dir,
@@ -8999,12 +9093,12 @@ def _derive_discovery_leads(
             prior_bundle_dirs={"PkgH": h_dir},
             work_root=work_root,
             allow_incomplete=allow_incomplete,
+            fit_revision_manifest=j_pin_m,
+            refit_check_receipt=j_pin_r,
         )
     except lga.AuditError as exc:
         raise ReplicationGateError(f"discovery bundle audit failed: {exc}") from exc
 
-    h_man = cast(Mapping[str, object], json.loads(h_mpath.read_text(encoding="utf-8")))
-    j_man = cast(Mapping[str, object], json.loads(j_mpath.read_text(encoding="utf-8")))
     mc_id = str(h_man["machine_class_id"])
     try:
         _, h_bundle = _load_authenticated_prior_bundle("PkgH", h_mpath, mc_id)
@@ -9074,6 +9168,12 @@ def build_lead_list(
         t1_a3_manifest_path=kwargs.get("t1_a3_manifest_path"),
         work_root=kwargs.get("work_root"),
         allow_incomplete=bool(kwargs.get("allow_incomplete", False)),
+        fit_revision_manifest=kwargs.get("fit_revision_manifest"),
+        refit_check_receipt=kwargs.get("refit_check_receipt"),
+        pkgh_fit_revision_manifest=kwargs.get("pkgh_fit_revision_manifest"),
+        pkgh_refit_check_receipt=kwargs.get("pkgh_refit_check_receipt"),
+        pkgj_fit_revision_manifest=kwargs.get("pkgj_fit_revision_manifest"),
+        pkgj_refit_check_receipt=kwargs.get("pkgj_refit_check_receipt"),
     )
     seed_blocks = kwargs.get("seed_blocks")
     seal_kw: dict[str, object] = {
@@ -9105,12 +9205,13 @@ def _load_rep_outcomes_for_endpoint(
         dict[FoldCacheKey, lgs.GraphFold],
         dict[tuple[FoldCacheKey, int, int], lgs.GraphFold],
         tuple[str, str, Mapping[str, str]],
+        lgfp.VerifiedFitPin | None,
     ],
 ) -> list[object]:
     import lg_readings as lgread
 
     gen, reg, bsize = gen_reg_b
-    mc, cfg, n_test, fold_cache, inner_cache, prov = ctx
+    mc, cfg, n_test, fold_cache, inner_cache, prov, fit_pin = ctx
     base_cstr = cstr.split("@", 1)[0]
     lv = lgread._levels_from_canonical(base_cstr)
     reqs = _requests_for_levels(("cell", base_cstr), lv, gen, reg, bsize)
@@ -9135,6 +9236,7 @@ def _load_rep_outcomes_for_endpoint(
                     fold_cache=fold_cache,
                     inner_cache=inner_cache,
                     _provenance=prov,
+                    _fit_pin=fit_pin,
                 )
                 res = load_checkpoint_result(cdir)
                 if req.inner_fit_keys:
@@ -9151,6 +9253,7 @@ def _load_rep_outcomes_for_endpoint(
                             fold_cache=fold_cache,
                             inner_cache=inner_cache,
                             _provenance=prov,
+                            _fit_pin=fit_pin,
                         )
                         inners.append(load_checkpoint_result(idir))
                     res = _assemble_pkg_shrunk_result(fold, res, inners, req.s_level, base_cstr)
@@ -9185,6 +9288,8 @@ def build_replication_evidence(
     cfg: syn.FitConfig = syn.DEFAULT_FIT_CONFIG,
     n_test: int = syn.N_TEST,
     fold_cache: dict[FoldCacheKey, lgs.GraphFold] | None = None,
+    fit_revision_manifest: Path | None = None,
+    refit_check_receipt: Path | None = None,
 ) -> object:
     """Build ``lg_readings.ReplicationEvidence`` directly from committed replication checkpoints."""
     import lg_readings as lgread
@@ -9193,10 +9298,21 @@ def build_replication_evidence(
     mc = machine_class or detect_machine_class()
     reg_sha = lgm.registry_sha256(lgm.REGISTRY)
     app_sha = applicability_sha256(build_applicability(lgm.REGISTRY))
-    prov = (reg_sha, _a4_registry_sha256(reg_sha, app_sha), script_source_hashes())
-    fcache: dict[FoldCacheKey, lgs.GraphFold] = {} if fold_cache is None else fold_cache
-    ctx = (mc, cfg, n_test, fcache, {}, prov)
+    a4_reg_sha = _a4_registry_sha256(reg_sha, app_sha)
+    s_hashes = script_source_hashes()
     wpath = Path(work_root)
+    fit_pin = lgfp.resolve_fit_pin_for_publish(
+        work_root=wpath,
+        machine_class_id=machine_class_id(mc),
+        live_script_hashes=s_hashes,
+        live_t1_reg_sha=reg_sha,
+        live_a4_reg_sha=a4_reg_sha,
+        manifest_path=fit_revision_manifest,
+        receipt_path=refit_check_receipt,
+    )
+    prov = (reg_sha, a4_reg_sha, s_hashes)
+    fcache: dict[FoldCacheKey, lgs.GraphFold] = {} if fold_cache is None else fold_cache
+    ctx = (mc, cfg, n_test, fcache, {}, prov, fit_pin)
 
     eff_specs: set[tuple[str, str, str, int]] = set()
     for ld in sealed.leads:

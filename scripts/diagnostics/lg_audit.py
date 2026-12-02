@@ -1176,14 +1176,56 @@ def audit_bundle(bundle_dir: Path, *, allow_incomplete: bool = False) -> AuditRe
     )
 
 
+def _parse_prior_bundles(items: Sequence[str]) -> dict[str, Path] | None:
+    if not items:
+        return None
+    priors: dict[str, Path] = {}
+    for raw in items:
+        if "=" not in raw:
+            raise AuditError(f"--prior-bundle must be TIER=PATH, got {raw!r}")
+        tier_name, path_str = raw.split("=", 1)
+        if not tier_name.strip() or not path_str.strip():
+            raise AuditError(f"--prior-bundle must be TIER=PATH, got {raw!r}")
+        priors[tier_name.strip()] = Path(path_str.strip())
+    return priors
+
+
+def _is_package_bundle_dir(bundle_dir: Path) -> bool:
+    mpath = Path(bundle_dir) / "manifest.json"
+    if not mpath.is_file():
+        return False
+    try:
+        man = json.loads(mpath.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(man, Mapping) and man.get("schema_version") == _PACKAGE_SCHEMA_VERSION
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """CLI entry point: ``python -B scripts/diagnostics/lg_audit.py DIR [--allow-incomplete]``."""
+    """CLI entry point: ``python -B scripts/diagnostics/lg_audit.py DIR [options]``."""
     parser = argparse.ArgumentParser(description="Independent light-graph bundle auditor")
     parser.add_argument("bundle_dir", type=Path)
     parser.add_argument("--allow-incomplete", action="store_true")
+    parser.add_argument("--package", action="store_true")
+    parser.add_argument("--t1-a3-manifest", type=Path, default=None)
+    parser.add_argument("--prior-bundle", action="append", default=[])
+    parser.add_argument("--work-root", type=Path, default=None)
+    parser.add_argument("--fit-revision-manifest", type=Path, default=None)
+    parser.add_argument("--refit-check-receipt", type=Path, default=None)
     args = parser.parse_args(argv)
     try:
-        audit_bundle(args.bundle_dir, allow_incomplete=args.allow_incomplete)
+        if args.package or _is_package_bundle_dir(args.bundle_dir):
+            audit_package_bundle(
+                args.bundle_dir,
+                t1_a3_manifest_path=args.t1_a3_manifest,
+                prior_bundle_dirs=_parse_prior_bundles(args.prior_bundle),
+                work_root=args.work_root,
+                allow_incomplete=args.allow_incomplete,
+                fit_revision_manifest=args.fit_revision_manifest,
+                refit_check_receipt=args.refit_check_receipt,
+            )
+        else:
+            audit_bundle(args.bundle_dir, allow_incomplete=args.allow_incomplete)
     except AuditError as exc:
         sys.stderr.write(f"AUDIT FAILED: {exc}\n")
         return 1

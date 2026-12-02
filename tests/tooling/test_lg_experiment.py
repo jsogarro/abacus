@@ -5758,6 +5758,76 @@ class PackagePublishTests(unittest.TestCase):
             self.assertNotIn("PkgJ:size:H*@b218_vs_b109:screened:moderate", eff_lead_ids)
             self.assertNotIn("PkgJ:graph:A11.G=none_vs_c:screened:moderate", eff_lead_ids)
 
+            # Sol HIGH 6 / Opus M2: sealing without allow_incomplete refuses incomplete PkgH,
+            # while allow_incomplete=True seals and authorizes the independent PkgJ lead for dispatch
+            # and keeps excluded PkgH-dependent leads unauthorized!
+            approval_sha = "6" * 64
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.seal_run_manifest(
+                    root / "rm_inc_default.json",
+                    approved=True,
+                    approval_digest=approval_sha,
+                    lead_list_dir=lead_dir,
+                    discovery_manifests={
+                        "PkgH": pkgh_inc / "manifest.json",
+                        "PkgJ": pkgj_inc / "manifest.json",
+                    },
+                    t1_a3_manifest_path=a3_mpath,
+                    work_root=work,
+                )
+            rm_inc = root / "rm_inc_ok.json"
+            rm_payload = lge.seal_run_manifest(
+                rm_inc,
+                approved=True,
+                approval_digest=approval_sha,
+                lead_list_dir=lead_dir,
+                discovery_manifests={
+                    "PkgH": pkgh_inc / "manifest.json",
+                    "PkgJ": pkgj_inc / "manifest.json",
+                },
+                t1_a3_manifest_path=a3_mpath,
+                work_root=work,
+                allow_incomplete=True,
+            )
+            self.assertTrue(rm_payload.get("allow_incomplete_discovery"))
+            auth_inc = lge.ReplicationAuth(
+                rm_inc,
+                pkgh_inc / "manifest.json",
+                pkgj_inc / "manifest.json",
+                t1_a3_manifest_path=a3_mpath,
+                work_root=work,
+                allow_incomplete=True,
+            )
+            rep_state = lge.verify_replication_auth(auth_inc)
+            self.assertIsNotNone(rep_state.a4_approval)
+
+            # Independent PkgJ effect endpoint (A11.G=t on screened/moderate) is authorized on seed 21.
+            j_named = lgr.package_j_named_cells()
+            indep_pair = lgr.cell_fit_keys(j_named["A11.G=t"], "screened", "moderate", sample_size=syn.B)
+            assert indep_pair is not None
+            indep_unit = lge.work_unit_for_fit_key(indep_pair[0][0], 21, tier="A4-Rep")
+            lge._authorize_replication_unit(indep_unit, auth_inc, rep_state)
+
+            # Excluded PkgH-dependent effect endpoint (A11.G=none on screened/moderate) stays unauthorized.
+            dep_pair = lgr.cell_fit_keys(j_named["A11.G=none"], "screened", "moderate", sample_size=syn.B)
+            assert dep_pair is not None
+            dep_unit = lge.work_unit_for_fit_key(dep_pair[0][0], 21, tier="A4-Rep")
+            with self.assertRaises(lge.ReplicationGateError):
+                lge._authorize_replication_unit(dep_unit, auth_inc, rep_state)
+
+            # Explicitly disallowing incomplete on ReplicationAuth refuses the incomplete run manifest.
+            with self.assertRaises(lge.ReplicationGateError):
+                lge.verify_replication_auth(
+                    lge.ReplicationAuth(
+                        rm_inc,
+                        pkgh_inc / "manifest.json",
+                        pkgj_inc / "manifest.json",
+                        t1_a3_manifest_path=a3_mpath,
+                        work_root=work,
+                        allow_incomplete=False,
+                    )
+                )
+
 
 class PackageCliTests(unittest.TestCase):
     """Piece 4: CLI --experiment run/publish --tier wiring and refusal gates."""
