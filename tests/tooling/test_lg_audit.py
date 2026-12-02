@@ -1361,6 +1361,136 @@ class PackageAuditTests(unittest.TestCase):
             with self.assertRaisesRegex(lga.AuditError, "provenance|receipt"):
                 lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work_bad_inner)
 
+    def test_m5_audit_recomputes_cf_xr_attn_perm_and_linear_readings(self) -> None:
+        """Opus M5: tampering cf.ridge, diag_attn_perm, H24.xr, R1, L.par, L.rand, or L.all fails audit."""
+        import lg_registry as lgr
+
+        h_named = lgr.package_h_named_cells()
+        j_named = lgr.package_j_named_cells()
+        h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+        j_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgJ")}
+        pkgh_sel = tuple(
+            h_by_cstr[lgr.canonical_string(lgr.canonicalize(h_named[n]))]
+            for n in ("H*", "H24.xs", "v1+G=t")
+        )
+        pkgj_sel = tuple(
+            j_by_cstr[lgr.canonical_string(lgr.canonicalize(j_named[n]))]
+            for n in ("A11.G=c", "A11.G=t")
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            pkgh_cells, pkgj_cells, folds, mc = _seed_package_fixture(
+                work, seeds=lgs.DEV_SEEDS, pkgh_cells=pkgh_sel, pkgj_cells=pkgj_sel
+            )
+            hstar_pair = lgr.cell_fit_keys(h_named["H*"], "screened", "moderate", sample_size=syn.B)
+            assert hstar_pair is not None
+            hstar_u = lge._bind_unit(
+                lge.work_unit_for_fit_key(hstar_pair[0][0], lgs.DEV_SEEDS[0]),
+                syn.DEFAULT_FIT_CONFIG,
+                _N_TEST_TINY,
+            )
+            hstar_cdir = lge.checkpoint_dir(work, lge.key_digest(hstar_u, lge.machine_class_id(mc)))
+            r_bytes = (
+                json.dumps(
+                    {
+                        "cf": {"cf.loo": {"selected_alpha": 1.0, "mse": 0.5, "ratio_vs_ols": 0.9}},
+                        "diag_attn_perm": {
+                            "status": "ok",
+                            "mse_change": 0.01,
+                            "n_eligible_groups": 2,
+                            "n_eligible_edges": 4,
+                        },
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            ).encode("utf-8")
+            (hstar_cdir / "readings.json").write_bytes(r_bytes)
+            m_obj = json.loads((hstar_cdir / "meta.json").read_text(encoding="utf-8"))
+            m_obj["readings_sha256"] = hashlib.sha256(r_bytes).hexdigest()
+            (hstar_cdir / "meta.json").write_text(json.dumps(m_obj, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+            t1_dir = root / "t1_bundle"
+            a3_dir = root / "t1_a3"
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, lgs.DEV_SEEDS)
+            lge.seal_t1_a3_manifest(t1_dir, a3_dir, work_root=work, seeds=lgs.DEV_SEEDS, n_test=_N_TEST_TINY)
+            a3_mpath = a3_dir / "t1_a3_manifest.json"
+
+            pkgh_out = root / "pkgh"
+            lge.publish_package(
+                "PkgH", work, pkgh_out, seeds=lgs.DEV_SEEDS, cells=pkgh_cells,
+                t1_a3_manifest=a3_mpath, machine_class=mc, n_test=_N_TEST_TINY, fold_cache=folds,
+            )
+            pkgj_out = root / "pkgj"
+            lge.publish_package(
+                "PkgJ", work, pkgj_out, seeds=lgs.DEV_SEEDS, cells=pkgj_cells,
+                t1_a3_manifest=a3_mpath, prior_manifests={"PkgH": pkgh_out / "manifest.json"},
+                machine_class=mc, n_test=_N_TEST_TINY, fold_cache=folds,
+            )
+            lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work)
+            lga.audit_package_bundle(
+                pkgj_out, t1_a3_manifest_path=a3_mpath, prior_bundle_dirs={"PkgH": pkgh_out}, work_root=work
+            )
+
+            def _tamper_readings_and_audit(
+                src_dir: Path,
+                name: str,
+                mutator: object,
+                *,
+                priors: dict[str, Path] | None = None,
+            ) -> None:
+                dst = root / f"tamper_{name}"
+                shutil.copytree(src_dir, dst)
+                rs = json.loads((dst / "readings.json").read_text(encoding="utf-8"))
+                mutator(rs)  # type: ignore[operator]
+                (dst / "readings.json").write_text(json.dumps(rs, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+                man = json.loads((dst / "manifest.json").read_text(encoding="utf-8"))
+                man["readings_summary"] = rs
+                man["file_sha256"]["readings.json"] = hashlib.sha256((dst / "readings.json").read_bytes()).hexdigest()
+                (dst / "manifest.json").write_text(json.dumps(man, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(lga.AuditError, msg=f"audit accepted tampered {name}"):
+                    lga.audit_package_bundle(
+                        dst, t1_a3_manifest_path=a3_mpath, prior_bundle_dirs=priors, work_root=work
+                    )
+
+            def _mut_attn(rs: dict[str, object]) -> None:
+                k = next(iter(rs["diag_attn_perm"]))  # type: ignore[arg-type]
+                rs["diag_attn_perm"][k]["mse_change"] += 0.5  # type: ignore[index]
+
+            def _mut_cf(rs: dict[str, object]) -> None:
+                k = next(iter(rs["cf.ridge"]))  # type: ignore[arg-type]
+                rs["cf.ridge"][k]["cf"]["cf.loo"]["mse"] += 0.5  # type: ignore[index]
+
+            def _mut_xr(rs: dict[str, object]) -> None:
+                k = next(iter(rs["H24.xr"]))  # type: ignore[arg-type]
+                rs["H24.xr"][k]["mse_raw"] += 0.5  # type: ignore[index]
+
+            def _mut_r1(rs: dict[str, object]) -> None:
+                k = next(iter(rs["R1"]))  # type: ignore[arg-type]
+                rs["R1"][k]["mse_raw"] += 0.5  # type: ignore[index]
+
+            def _mut_lall(rs: dict[str, object]) -> None:
+                k = next(iter(rs["L.all"]))  # type: ignore[arg-type]
+                rs["L.all"][k]["mse"] += 0.5  # type: ignore[index]
+
+            def _mut_lrand(rs: dict[str, object]) -> None:
+                k = next(iter(rs["L.rand"]))  # type: ignore[arg-type]
+                rs["L.rand"][k]["mse"] += 0.5  # type: ignore[index]
+
+            def _mut_lpar(rs: dict[str, object]) -> None:
+                fk = next(iter(rs["L.par"]))  # type: ignore[arg-type]
+                gv = next(iter(rs["L.par"][fk]))  # type: ignore[index, arg-type]
+                rs["L.par"][fk][gv]["mse"] += 0.5  # type: ignore[index]
+
+            _tamper_readings_and_audit(pkgh_out, "diag_attn_perm", _mut_attn)
+            _tamper_readings_and_audit(pkgh_out, "cf_ridge", _mut_cf)
+            _tamper_readings_and_audit(pkgh_out, "H24_xr", _mut_xr)
+            _tamper_readings_and_audit(pkgj_out, "R1", _mut_r1, priors={"PkgH": pkgh_out})
+            _tamper_readings_and_audit(pkgj_out, "L_all", _mut_lall, priors={"PkgH": pkgh_out})
+            _tamper_readings_and_audit(pkgj_out, "L_rand", _mut_lrand, priors={"PkgH": pkgh_out})
+            _tamper_readings_and_audit(pkgj_out, "L_par", _mut_lpar, priors={"PkgH": pkgh_out})
+
 
 if __name__ == "__main__":
     unittest.main()

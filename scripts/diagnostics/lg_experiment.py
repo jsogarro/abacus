@@ -9722,6 +9722,8 @@ def _collect_pkg_linear_readings(
     fold_keys: Sequence[tuple[str, str, int, int]] | set[tuple[str, str, int, int]] | None,
     folds: Mapping[FoldCacheKey, lgs.GraphFold] | None,
     n_test: int,
+    *,
+    arrays_out: dict[str, np.ndarray] | None = None,
 ) -> dict[str, dict[str, object]]:
     if not fold_keys:
         return {}
@@ -9734,6 +9736,7 @@ def _collect_pkg_linear_readings(
     lpar_out: dict[str, dict[str, object]] = {}
     lrand_out: dict[str, dict[str, object]] = {}
     lall_out: dict[str, dict[str, object]] = {}
+    lin_inputs: dict[str, dict[str, object]] = {}
     for gen, reg, seed, bsize in b109_keys:
         fk_fold: FoldCacheKey = (seed, gen, reg, bsize, n_test)
         fold = folds.get(fk_fold) if folds is not None else None
@@ -9751,6 +9754,12 @@ def _collect_pkg_linear_readings(
             regime=reg,
         )
         fkey = f"{gen}__{reg}__seed{seed}__b{bsize}"
+        if arrays_out is not None:
+            arrays_out[f"fold_lin__{fkey}__x_train"] = np.asarray(fold.x_train, dtype=np.float32)
+            arrays_out[f"fold_lin__{fkey}__x_test"] = np.asarray(fold.x_test, dtype=np.float32)
+            arrays_out[f"fold_lin__{fkey}__f_train"] = np.asarray(fold.f_train, dtype=np.float32)
+            arrays_out[f"fold_lin__{fkey}__f_test"] = np.asarray(fold.f_test, dtype=np.float32)
+            arrays_out[f"fold_lin__{fkey}__y_train"] = np.asarray(fold.y_train, dtype=np.float64)
         r1 = fit_ridge_reference(fold, seed)
         r1_out[fkey] = {
             "status": r1.status,
@@ -9778,10 +9787,13 @@ def _collect_pkg_linear_readings(
         }
         inners = [make_xfit_inner_fold(fold, k, XFIT_FOLDS) for k in range(XFIT_FOLDS)]
         per_g: dict[str, dict[str, object]] = {}
+        lpar_nbrs: dict[str, list[int]] = {}
+        lpar_in_nbrs: dict[str, list[list[int]]] = {}
         for g_val in ("c", "q", "m", "true", "k2", "k3"):
             if lgr.edge_token(gen, reg, g_val, b2=False) is None:
                 continue
             nbrs = _cpi_neighbors_from_edges(lgs.edges_for_a3(fold, g_val, seed=seed, draw=0))
+            lpar_nbrs[g_val] = list(nbrs)
             if g_val == "true":
                 prow = lgread.fit_linear_par_row(lfa, nbrs, row_name="L.par.true")
             else:
@@ -9789,6 +9801,7 @@ def _collect_pkg_linear_readings(
                     _cpi_neighbors_from_edges(lgs.edges_for_a3(inf, g_val, seed=seed, draw=0))
                     for inf in inners
                 ]
+                lpar_in_nbrs[g_val] = [list(ns) for ns in in_nbrs]
                 prow = lgread.fit_linear_par_row(
                     lfa, nbrs, row_name=f"L.par.{g_val}", inner_neighbors=in_nbrs
                 )
@@ -9799,7 +9812,20 @@ def _collect_pkg_linear_readings(
                 "c": prow.c,
             }
         lpar_out[fkey] = per_g
-    return {"R1": r1_out, "L.par": lpar_out, "L.rand": lrand_out, "L.all": lall_out}
+        lin_inputs[fkey] = {
+            "r1_neighbors": list(_cpi_in_neighbors(fold)),
+            "r1_inner_neighbors": [list(_cpi_in_neighbors(inf)) for inf in inners],
+            "lrand_draw_sets": [list(ds) for ds in draw_sets],
+            "lpar_neighbors": lpar_nbrs,
+            "lpar_inner_neighbors": lpar_in_nbrs,
+        }
+    return {
+        "R1": r1_out,
+        "L.par": lpar_out,
+        "L.rand": lrand_out,
+        "L.all": lall_out,
+        "linear_audit_inputs": lin_inputs,
+    }
 
 
 def default_package_readings_hook(ctx: Mapping[str, object]) -> dict[str, object]:
@@ -9858,7 +9884,8 @@ def default_package_readings_hook(ctx: Mapping[str, object]) -> dict[str, object
     if xr_rows:
         out["H24.xr"] = xr_rows
     if tier == "PkgJ":
-        lin_rows = _collect_pkg_linear_readings(fold_keys, folds, n_test)
+        arr_dict = arrays if isinstance(arrays, dict) else None
+        lin_rows = _collect_pkg_linear_readings(fold_keys, folds, n_test, arrays_out=arr_dict)
         for lk, lv in lin_rows.items():
             if lv:
                 out[lk] = lv

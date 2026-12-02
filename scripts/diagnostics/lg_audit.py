@@ -2228,12 +2228,12 @@ def _checkpoint_is_valid_on_disk(work_root: Path, digest: str) -> bool:
     return True
 
 
-def _recompute_shrunk_pred_raw(
+def _recompute_shrunk_pred_with_c(
     work_root: Path,
     base_digest: str,
     inner_digests: Sequence[str],
     s_level: str,
-) -> np.ndarray | None:
+) -> tuple[float, float, np.ndarray] | None:
     _, base_row, base_arr = _load_verified_checkpoint(work_root, base_digest)
     if base_row.get("status") != "ok":
         return None
@@ -2261,7 +2261,18 @@ def _recompute_shrunk_pred_raw(
     g_te = np.asarray(base_arr["g_test"], dtype=np.float32)
     lin_te = np.asarray(base_arr["linear_terms"], dtype=np.float32)
     g_test_s = np.zeros_like(g_te) if c_val == 0.0 else (np.float32(c_val) * g_te).astype(np.float32, copy=False)
-    return ((mean_f32 + scale_f32 * g_test_s) + lin_te).astype(np.float32, copy=False)
+    pred = ((mean_f32 + scale_f32 * g_test_s) + lin_te).astype(np.float32, copy=False)
+    return c_raw, c_val, pred
+
+
+def _recompute_shrunk_pred_raw(
+    work_root: Path,
+    base_digest: str,
+    inner_digests: Sequence[str],
+    s_level: str,
+) -> np.ndarray | None:
+    res = _recompute_shrunk_pred_with_c(work_root, base_digest, inner_digests, s_level)
+    return None if res is None else res[2]
 
 
 def _expected_fit_keys_for_row(
@@ -2723,7 +2734,12 @@ def _audit_pair_readings_for_cell_fold(
 
 
 def _assert_reading_dict_close(
-    actual: Mapping[str, object], expected: Mapping[str, object], label: str
+    actual: Mapping[str, object],
+    expected: Mapping[str, object],
+    label: str,
+    *,
+    rel_tol: float = 1e-12,
+    abs_tol: float = 1e-12,
 ) -> None:
     if set(actual) != set(expected):
         raise AuditError(f"readings_summary keys mismatch at {label}: {sorted(actual)} != {sorted(expected)}")
@@ -2732,13 +2748,17 @@ def _assert_reading_dict_close(
         if isinstance(exp_v, Mapping):
             if not isinstance(act_v, Mapping):
                 raise AuditError(f"readings_summary type mismatch at {label}.{k}")
-            _assert_reading_dict_close(act_v, exp_v, f"{label}.{k}")
+            _assert_reading_dict_close(act_v, exp_v, f"{label}.{k}", rel_tol=rel_tol, abs_tol=abs_tol)
+        elif isinstance(exp_v, list):
+            if act_v != exp_v:
+                raise AuditError(f"readings_summary list mismatch at {label}.{k}: {act_v!r} != {exp_v!r}")
         elif isinstance(exp_v, bool) or exp_v is None or isinstance(exp_v, str):
             if act_v != exp_v:
                 raise AuditError(f"readings_summary mismatch at {label}.{k}: {act_v!r} != {exp_v!r}")
         elif isinstance(exp_v, (int, float)) and (
-            not isinstance(act_v, (int, float))
-            or not math.isclose(float(act_v), float(exp_v), rel_tol=1e-12, abs_tol=1e-12)
+            isinstance(act_v, bool)
+            or not isinstance(act_v, (int, float))
+            or not math.isclose(float(act_v), float(exp_v), rel_tol=rel_tol, abs_tol=abs_tol)
         ):
             raise AuditError(f"readings_summary numeric mismatch at {label}.{k}: {act_v!r} != {exp_v!r}")
 
@@ -2781,10 +2801,264 @@ def _verify_one_cell_pair_readings(
                 _assert_reading_dict_close(saved_rec, expected_rec, f"{cstr}.{gen}.{reg}.{s}")
 
 
+def _verify_pkg_work_readings(
+    manifest: Mapping[str, object],
+    rows: Sequence[Mapping[str, str]],
+    summary: Mapping[str, object],
+    npz: Mapping[str, np.ndarray],
+    work_root: Path,
+) -> None:
+    deps = cast(Mapping[str, object], manifest.get("dependencies", {}))
+    shrunk_base: dict[str, str] = {}
+    xs_recs: list[Mapping[str, object]] = []
+    for bname in ("own_keys", "twin_keys"):
+        for rec in cast(Sequence[Mapping[str, object]], deps.get(bname, ())):
+            if rec.get("s_level") in {"xs", "xr"} and rec.get("base_key_digest"):
+                shrunk_base[str(rec["key_digest"])] = str(rec["base_key_digest"])
+            if rec.get("s_level") == "xs":
+                xs_recs.append(rec)
+
+    expected_attn: dict[str, dict[str, object]] = {}
+    expected_cf: dict[str, dict[str, object]] = {}
+    for r in rows:
+        if r["role"] != "cell":
+            continue
+        d_attn = r["key_digest"]
+        if d_attn not in expected_attn:
+            rpath = work_root / "checkpoints" / d_attn[:2] / d_attn / "readings.json"
+            if rpath.is_file():
+                rec = cast(Mapping[str, object], json.loads(rpath.read_text(encoding="utf-8")))
+                ap = rec.get("diag_attn_perm")
+                if isinstance(ap, Mapping):
+                    expected_attn[d_attn] = {
+                        "cell": r["cell"],
+                        "generator": r["generator"],
+                        "regime": r["regime"],
+                        "seed": int(r["seed"]),
+                        "status": ap.get("status"),
+                        "mse_change": ap.get("mse_change"),
+                        "n_eligible_groups": ap.get("n_eligible_groups"),
+                        "n_eligible_edges": ap.get("n_eligible_edges"),
+                    }
+        d_cf = shrunk_base.get(r["key_digest"], r["key_digest"])
+        if d_cf not in expected_cf:
+            rpath = work_root / "checkpoints" / d_cf[:2] / d_cf / "readings.json"
+            if rpath.is_file():
+                rec = cast(Mapping[str, object], json.loads(rpath.read_text(encoding="utf-8")))
+                cf_map = rec.get("cf")
+                if isinstance(cf_map, Mapping) and cf_map:
+                    expected_cf[d_cf] = {
+                        "cell": r["cell"],
+                        "generator": r["generator"],
+                        "regime": r["regime"],
+                        "seed": int(r["seed"]),
+                        "cf": dict(cf_map),
+                    }
+
+    if expected_attn or "diag_attn_perm" in summary:
+        actual_attn = summary.get("diag_attn_perm")
+        if not isinstance(actual_attn, Mapping):
+            raise AuditError("readings_summary missing or malformed diag_attn_perm")
+        _assert_reading_dict_close(actual_attn, expected_attn, "diag_attn_perm")
+
+    if expected_cf or "cf.ridge" in summary:
+        actual_cf = summary.get("cf.ridge")
+        if not isinstance(actual_cf, Mapping):
+            raise AuditError("readings_summary missing or malformed cf.ridge")
+        _assert_reading_dict_close(actual_cf, expected_cf, "cf.ridge")
+
+    row_by_digest = {r["key_digest"]: r for r in rows}
+    expected_xr: dict[str, dict[str, object]] = {}
+    for rec in xs_recs:
+        digest = str(rec["key_digest"])
+        base_d = str(rec.get("base_key_digest", ""))
+        inners = tuple(str(d) for d in cast(Sequence[str], rec.get("inner_key_digests", ())))
+        r = row_by_digest.get(digest)
+        if r is None or not base_d or len(inners) != _XFIT_FOLDS:
+            continue
+        xr_comp = _recompute_shrunk_pred_with_c(work_root, base_d, inners, "xr")
+        if xr_comp is None:
+            _, base_row, _ = _load_verified_checkpoint(work_root, base_d)
+            st = str(base_row.get("status", "failed_error"))
+            expected_xr[digest] = {
+                "cell": r["cell"],
+                "role": r["role"],
+                "generator": r["generator"],
+                "regime": r["regime"],
+                "seed": int(r["seed"]),
+                "sample_size": int(r["sample_size"]),
+                "status": st,
+                "diag_c_raw": None,
+                "diag_c": None,
+                "mse_raw": None,
+                "ratio": None,
+                "share": None,
+                "base_key_digest": base_d,
+                "inner_key_digests": list(inners),
+            }
+            continue
+        c_raw, c_val, pred_xr = xr_comp
+        y_arr = np.asarray(npz[_pkg_array_key(r, "y_test")], dtype=np.float64)
+        ols_arr = np.asarray(npz[_pkg_array_key(r, "pred_ols_start")], dtype=np.float64)
+        ora_arr = np.asarray(npz[_pkg_array_key(r, "pred_oracle")], dtype=np.float64)
+        mse_raw = _mse(pred_xr, y_arr)
+        mse_ols = _mse(ols_arr, y_arr)
+        mse_ora = _mse(ora_arr, y_arr)
+        share = None if r["regime"] == "noise" else _recoverable_share(mse_ols, mse_raw, mse_ora)
+        expected_xr[digest] = {
+            "cell": r["cell"],
+            "role": r["role"],
+            "generator": r["generator"],
+            "regime": r["regime"],
+            "seed": int(r["seed"]),
+            "sample_size": int(r["sample_size"]),
+            "status": "ok",
+            "diag_c_raw": c_raw,
+            "diag_c": c_val,
+            "mse_raw": mse_raw,
+            "ratio": mse_raw / mse_ols,
+            "share": share,
+            "base_key_digest": base_d,
+            "inner_key_digests": list(inners),
+        }
+
+    if expected_xr or "H24.xr" in summary:
+        actual_xr = summary.get("H24.xr")
+        if not isinstance(actual_xr, Mapping):
+            raise AuditError("readings_summary missing or malformed H24.xr")
+        _assert_reading_dict_close(actual_xr, expected_xr, "H24.xr", rel_tol=1e-5, abs_tol=1e-5)
+
+
+def _verify_pkg_linear_readings(
+    rows: Sequence[Mapping[str, str]],
+    folds_by_id: Mapping[tuple[str, str, int, int], dict[str, str]],
+    summary: Mapping[str, object],
+    npz: Mapping[str, np.ndarray],
+) -> None:
+    lin_keys = ("R1", "L.par", "L.rand", "L.all")
+    if not any(k in summary for k in lin_keys):
+        return
+    import lg_readings as lgread
+    import lg_registry as lgr
+
+    lin_inputs = summary.get("linear_audit_inputs")
+    if not isinstance(lin_inputs, Mapping):
+        raise AuditError("readings_summary with R1/L.* missing required linear_audit_inputs")
+    row_by_fid: dict[tuple[str, str, int, int], Mapping[str, str]] = {}
+    for r in rows:
+        fid = (r["generator"], r["regime"], int(r["seed"]), int(r["sample_size"]))
+        row_by_fid.setdefault(fid, r)
+
+    b109_fids = sorted(fid for fid in folds_by_id if fid[3] == _PROD_N_TRAIN)
+    exp_r1: dict[str, dict[str, object]] = {}
+    exp_lall: dict[str, dict[str, object]] = {}
+    exp_lrand: dict[str, dict[str, object]] = {}
+    exp_lpar: dict[str, dict[str, object]] = {}
+    arr_names = set(npz.files) if hasattr(npz, "files") else set(npz)
+
+    for gen, reg, seed, bsize in b109_fids:
+        fkey = f"{gen}__{reg}__seed{seed}__b{bsize}"
+        req_arrs = tuple(f"fold_lin__{fkey}__{s}" for s in ("x_train", "x_test", "f_train", "f_test", "y_train"))
+        if not all(k in arr_names for k in req_arrs):
+            raise AuditError(f"linear readings audit missing fold_lin arrays for {fkey}")
+        sample_row = row_by_fid.get((gen, reg, seed, bsize))
+        if sample_row is None:
+            raise AuditError(f"linear readings audit missing bundle row for fold {fkey}")
+        x_tr = np.asarray(npz[req_arrs[0]], dtype=np.float32)
+        x_te = np.asarray(npz[req_arrs[1]], dtype=np.float32)
+        f_tr = np.asarray(npz[req_arrs[2]], dtype=np.float32)
+        f_te = np.asarray(npz[req_arrs[3]], dtype=np.float32)
+        y_tr = np.asarray(npz[req_arrs[4]], dtype=np.float64)
+        y_te = np.asarray(npz[_pkg_array_key(sample_row, "y_test")], dtype=np.float64)
+        ols_te = np.asarray(npz[_pkg_array_key(sample_row, "pred_ols_start")], dtype=np.float64)
+        ora_te = np.asarray(npz[_pkg_array_key(sample_row, "pred_oracle")], dtype=np.float64)
+
+        fold_meta = folds_by_id[(gen, reg, seed, bsize)]
+        if lgread.heldout_digest(x_te, y_te) != fold_meta["heldout_sha256"]:
+            raise AuditError(f"fold_lin x_test/y_test disagrees with heldout_sha256 on {fkey}")
+        mu = float(np.mean(y_tr, dtype=np.float64))
+        aug_tr = np.column_stack([np.asarray(f_tr, dtype=np.float64), np.ones(len(y_tr), dtype=np.float64)])
+        coef = np.linalg.lstsq(aug_tr, y_tr - mu, rcond=None)[0]
+        ols_check = mu + np.asarray(f_te, dtype=np.float64) @ coef[:-1] + coef[-1]
+        if not np.allclose(ols_check, ols_te, atol=1e-4, rtol=1e-4):
+            raise AuditError(f"fold_lin f_train/y_train/f_test disagrees with pred_ols_start on {fkey}")
+
+        inp = lin_inputs.get(fkey)
+        if not isinstance(inp, Mapping):
+            raise AuditError(f"linear_audit_inputs missing entry for {fkey}")
+        lfa = lgread.LinearFoldArrays(
+            x_train=x_tr,
+            x_test=x_te,
+            f_train=f_tr,
+            f_test=f_te,
+            y_train=y_tr,
+            y_test=y_te,
+            pred_oracle=ora_te,
+            regime=reg,
+        )
+        r1_nbrs = [int(n) for n in cast(Sequence[int], inp["r1_neighbors"])]
+        r1_in_nbrs = [[int(n) for n in ns] for ns in cast(Sequence[Sequence[int]], inp["r1_inner_neighbors"])]
+        r1_row = lgread.fit_linear_par_row(lfa, r1_nbrs, row_name="R1", inner_neighbors=r1_in_nbrs)
+        exp_r1[fkey] = {
+            "status": "ok",
+            "mse_raw": r1_row.mse,
+            "ratio": r1_row.ratio_vs_ols,
+            "share": r1_row.share,
+            "diag_c": r1_row.c,
+        }
+        all_row = lgread.fit_linear_all_row(lfa)
+        exp_lall[fkey] = {
+            "mse": all_row.mse,
+            "ratio_vs_ols": all_row.ratio_vs_ols,
+            "share": all_row.share,
+            "c": all_row.c,
+        }
+        draw_sets = [[int(n) for n in ds] for ds in cast(Sequence[Sequence[int]], inp["lrand_draw_sets"])]
+        rand_row = lgread.fit_linear_rand_row(lfa, draw_sets, row_name="L.rand")
+        exp_lrand[fkey] = {
+            "mse": rand_row.mse,
+            "ratio_vs_ols": rand_row.ratio_vs_ols,
+            "share": rand_row.share,
+        }
+        lpar_nbrs = cast(Mapping[str, Sequence[int]], inp["lpar_neighbors"])
+        lpar_in_nbrs = cast(Mapping[str, Sequence[Sequence[int]]], inp["lpar_inner_neighbors"])
+        per_g: dict[str, dict[str, object]] = {}
+        for g_val in ("c", "q", "m", "true", "k2", "k3"):
+            if lgr.edge_token(gen, reg, g_val, b2=False) is None:
+                continue
+            nbrs = [int(n) for n in lpar_nbrs[g_val]]
+            if g_val == "true":
+                prow = lgread.fit_linear_par_row(lfa, nbrs, row_name="L.par.true")
+            else:
+                in_ns = [[int(n) for n in ns] for ns in lpar_in_nbrs[g_val]]
+                prow = lgread.fit_linear_par_row(lfa, nbrs, row_name=f"L.par.{g_val}", inner_neighbors=in_ns)
+            per_g[g_val] = {
+                "mse": prow.mse,
+                "ratio_vs_ols": prow.ratio_vs_ols,
+                "share": prow.share,
+                "c": prow.c,
+            }
+        exp_lpar[fkey] = per_g
+
+    for name, expected_map, tol in (
+        ("R1", exp_r1, 1e-4),
+        ("L.all", exp_lall, 1e-6),
+        ("L.rand", exp_lrand, 1e-6),
+        ("L.par", exp_lpar, 1e-6),
+    ):
+        actual_map = summary.get(name)
+        if not isinstance(actual_map, Mapping):
+            raise AuditError(f"readings_summary missing or malformed {name}")
+        _assert_reading_dict_close(actual_map, expected_map, name, rel_tol=tol, abs_tol=tol)
+
+
 def _verify_pkg_pair_readings(
     bundle_dir: Path,
     manifest: Mapping[str, object],
     rows: Sequence[Mapping[str, str]],
+    *,
+    folds_by_id: Mapping[tuple[str, str, int, int], dict[str, str]] | None = None,
+    work_root: Path | None = None,
 ) -> None:
     has_readings = "readings_summary" in manifest or (bundle_dir / "readings.json").is_file()
     if not has_readings:
@@ -2807,6 +3081,10 @@ def _verify_pkg_pair_readings(
     with np.load(bundle_dir / "arrays.npz", allow_pickle=False) as npz:
         for cspec in cast(Sequence[Mapping[str, object]], manifest["cells"]):
             _verify_one_cell_pair_readings(cspec, pub_seeds, by_key, saved_pr, npz)
+        if work_root is not None:
+            _verify_pkg_work_readings(manifest, rows, summary, npz, Path(work_root))
+        if folds_by_id is not None:
+            _verify_pkg_linear_readings(rows, folds_by_id, summary, npz)
 
 
 def _merge_pkgj_sealed_pkgh_rows(
@@ -3106,7 +3384,7 @@ def audit_package_bundle(
         t1_a3_manifest_path=t1_a3_manifest_path,
         fit_pin=fit_pin,
     )
-    _verify_pkg_pair_readings(root, manifest, rows)
+    _verify_pkg_pair_readings(root, manifest, rows, folds_by_id=folds_by_id, work_root=work_root)
     _verify_pkg_effects(root, manifest, rows, prior_bundle_dirs)
     verdicts = _recompute_pkg_verdicts(manifest, rows)
     saved_verdicts = cast(dict[str, dict[str, object]], json.loads((root / "verdicts.json").read_text(encoding="utf-8")))
