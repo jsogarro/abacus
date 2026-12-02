@@ -1681,30 +1681,166 @@ def _verify_pkg_one_row(
     return ols_arr, ora_arr
 
 
+@functools.lru_cache(maxsize=1)
+def _audit_tier_key_owners() -> Mapping[object, str]:
+    """Pure-registry first-tier owner map matching ``lg_experiment.tier_key_owner``."""
+    _import_lg_readings()
+    import lg_registry as lgr
+
+    owners: dict[object, str] = {}
+    for _, entry in lgr.iter_tier("T1"):
+        if entry.kind == "reference_r1":
+            continue
+        for gen in entry.generators:
+            exp = lgr.expand_cell_keys(entry, generators=(gen,), include_controls=False)
+            for fk in (*exp.own, *exp.required):
+                if fk.repeat == 0:
+                    owners.setdefault(fk.base_key(), "T1")
+    for gen in lgr.T1_GENERATORS:
+        for reg in lgr.REGIMES:
+            owners.setdefault(lgr.FitKey(109, gen, reg, "head", "jnt", "-", 0, -1, 0), "T1")
+
+    for tier in lgr.EXECUTABLE_TIERS:
+        if tier == "T1":
+            continue
+        bsize = 109
+        for _, cell in lgr.iter_tier(tier):
+            bsize = cell.sample_size
+            exp = lgr.expand_cell_keys(cell, include_controls=True)
+            for fk in (*exp.own, *exp.required, *exp.controls):
+                owners.setdefault(fk.base_key(), tier)
+            if cell.levels["G"] != "zero":
+                t_lv = lgr.canonicalize({**cell.levels, "G": "zero"})
+                for gen in cell.generators:
+                    for reg in lgr.REGIMES:
+                        tp = lgr.cell_fit_keys(t_lv, gen, reg, sample_size=cell.sample_size)
+                        if tp is not None:
+                            for fk in (*tp[0], *tp[1]):
+                                owners.setdefault(fk.base_key(), tier)
+        for sz in (218, 436) if tier == "PkgH-B" else (bsize,):
+            for gen in lgr.A3_GENERATORS:
+                prim_lv = lgr.make_levels(G="m") if gen in ("known1hop", "falseedge") else lgr.V1
+                for reg in lgr.REGIMES:
+                    for clv in (prim_lv, lgr.P11):
+                        cp = lgr.cell_fit_keys(clv, gen, reg, sample_size=sz)
+                        if cp is not None:
+                            for fk in (*cp[0], *cp[1]):
+                                owners.setdefault(fk.base_key(), tier)
+                    owners.setdefault(lgr.FitKey(sz, gen, reg, "head", "jnt", "-", 0, -1, 0), tier)
+                    if tier in ("PkgH", "PkgH-B"):
+                        owners.setdefault(lgr.FitKey(sz, gen, reg, "head", "rjt", "-", 0, -1, 0), tier)
+    return owners
+
+
+def _audit_role_uses_pkgh(
+    role: str, cname: str, gen: str, reg: str, bsize: int
+) -> bool:
+    _import_lg_readings()
+    import lg_readings as lgread
+    import lg_registry as lgr
+
+    owners = _audit_tier_key_owners()
+    if role == "head_only":
+        if cname in ("head_only_frz", "head_only_rfz"):
+            return False
+        head_cfg = "rjt" if cname == "head_only_rjt" else "jnt"
+        fk = lgr.FitKey(bsize, gen, reg, "head", head_cfg, "-", 0, -1, 0)
+        return owners.get(fk.base_key()) in {"PkgH", "PkgH-B"}
+    lv = lgread._levels_from_canonical(cname)
+    pair = lgr.cell_fit_keys(lv, gen, reg, sample_size=bsize)
+    if pair is None:
+        return False
+    return any(owners.get(fk.base_key()) in {"PkgH", "PkgH-B"} for fk in (*pair[0], *pair[1]))
+
+
+def _audit_effect_depends_on_pkgh(eff: object) -> bool:
+    _import_lg_readings()
+    import lg_readings as lgread
+    import lg_registry as lgr
+
+    spec = cast(lgread.EffectSpec, eff)
+    owners = _audit_tier_key_owners()
+    for cstr, bsize in (
+        (spec.cell_a_canonical, spec.cell_a_sample_size),
+        (spec.cell_b_canonical, spec.cell_b_sample_size),
+    ):
+        lv = lgread._levels_from_canonical(cstr)
+        prim_lv = lgr.make_levels(G="m") if spec.generator in ("known1hop", "falseedge") else lgr.V1
+        support_levels = [lv, prim_lv, lgr.matched_v1(lv), dict(lgr.P11)]
+        if lv["G"] != "zero":
+            support_levels.append(lgr.canonicalize({**lv, "G": "zero"}))
+        for slv in support_levels:
+            pair = lgr.cell_fit_keys(slv, spec.generator, spec.regime, sample_size=bsize)
+            if pair is not None:
+                for fk in (*pair[0], *pair[1]):
+                    if owners.get(fk.base_key()) in {"PkgH", "PkgH-B"}:
+                        return True
+        an_level = lv["AN"]
+        if an_level not in ("frz", "rfz"):
+            hk = lgr.FitKey(bsize, spec.generator, spec.regime, "head", an_level, "-", 0, -1, 0)
+            if owners.get(hk.base_key()) in {"PkgH", "PkgH-B"}:
+                return True
+    return False
+
+
+def _load_pkgh_sealed_seeds(
+    manifest: Mapping[str, object],
+    prior_bundle_dirs: Mapping[str, Path] | None,
+) -> frozenset[int] | None:
+    if manifest.get("tier") != "PkgJ" or not prior_bundle_dirs or "PkgH" not in prior_bundle_dirs:
+        return None
+    h_man = cast(
+        Mapping[str, object],
+        json.loads((Path(prior_bundle_dirs["PkgH"]) / "manifest.json").read_text(encoding="utf-8")),
+    )
+    return frozenset(int(s) for s in cast(Sequence[int], h_man.get("published_seeds", ())))
+
+
 def _check_pkg_required_roles(
     manifest: Mapping[str, object],
     present_roles: set[tuple[str, str, str, str, int, int]],
+    *,
+    pkgh_sealed_seeds: frozenset[int] | None = None,
 ) -> None:
+    _import_lg_readings()
+    import lg_registry as lgr
+
     pub_seeds = tuple(int(s) for s in cast(Sequence[int], manifest["published_seeds"]))
     pending_shrunk = cast(Mapping[str, object], manifest.get("pending_shrunk_cells", {}))
     for cspec in cast(Sequence[Mapping[str, object]], manifest["cells"]):
+        cstr = str(cspec["canonical_str"])
         bsize = int(cast(int, cspec["sample_size"]))
         prim_map = cast(Mapping[str, str], cspec["primary_control_by_gen"])
         mv_cstr = str(cspec["matched_v1_canonical_str"])
+        p11_cstr = lgr.canonical_string(dict(lgr.P11), sample_size=bsize)
         head_c = str(cspec["head_only_cell"])
         twin_c = cast(str | None, cspec["twin_canonical_str"])
         for gen in cast(Sequence[str], cspec["applicable_generators"]):
-            checks = [
+            checks: list[tuple[str, str]] = [
                 ("primary_control", prim_map[gen]),
                 ("matched_v1", mv_cstr),
+                ("p11", p11_cstr),
                 ("head_only", head_c),
             ]
+            if cstr not in pending_shrunk:
+                checks.append(("cell", cstr))
             if twin_c is not None and twin_c not in pending_shrunk:
                 checks.append(("twin", twin_c))
             for reg in _REGIMES:
                 for s in pub_seeds:
                     for role, cname in checks:
-                        if (role, cname, str(gen), reg, s, bsize) not in present_roles:
+                        unsealed_h = (
+                            pkgh_sealed_seeds is not None
+                            and s not in pkgh_sealed_seeds
+                            and _audit_role_uses_pkgh(role, cname, str(gen), reg, bsize)
+                        )
+                        is_present = (role, cname, str(gen), reg, s, bsize) in present_roles
+                        if unsealed_h:
+                            if is_present:
+                                raise AuditError(
+                                    f"unsealed PkgH {role} row {cname} leaked into PkgJ on {(gen, reg, s, bsize)}"
+                                )
+                        elif not is_present:
                             raise AuditError(f"missing required {role} row {cname} on {(gen, reg, s, bsize)}")
 
 
@@ -1712,6 +1848,8 @@ def _verify_pkg_rows_and_arrays(
     bundle_dir: Path,
     manifest: Mapping[str, object],
     folds_by_id: Mapping[tuple[str, str, int, int], dict[str, str]],
+    *,
+    pkgh_sealed_seeds: frozenset[int] | None = None,
 ) -> list[dict[str, str]]:
     with (bundle_dir / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh))
@@ -1739,7 +1877,7 @@ def _verify_pkg_rows_and_arrays(
             else:
                 fold_refs[fid] = (ols_arr.copy(), ora_arr.copy())
             present_roles.add((row["role"], row["cell"], row["generator"], row["regime"], int(row["seed"]), int(row["sample_size"])))
-    _check_pkg_required_roles(manifest, present_roles)
+    _check_pkg_required_roles(manifest, present_roles, pkgh_sealed_seeds=pkgh_sealed_seeds)
     return rows
 
 
@@ -1844,6 +1982,26 @@ def _recompute_pkg_verdicts(
             }
             continue
 
+        _import_lg_readings()
+        import lg_registry as lgr
+
+        mv_cstr = str(cspec["matched_v1_canonical_str"])
+        head_c = str(cspec["head_only_cell"])
+        twin_c = cast(str | None, cspec["twin_canonical_str"])
+        p11_cstr = lgr.canonical_string(dict(lgr.P11), sample_size=bsize)
+
+        def _has_complete_support(gen: str, reg: str, seed: int) -> bool:
+            req_roles = [
+                ("cell", cstr),
+                ("primary_control", prim_by_gen[gen]),
+                ("matched_v1", mv_cstr),
+                ("p11", p11_cstr),
+                ("head_only", head_c),
+            ]
+            if twin_c is not None and twin_c not in pending_shrunk:
+                req_roles.append(("twin", twin_c))
+            return all((role, cname, gen, reg, seed, bsize) in by_key for role, cname in req_roles)
+
         per_gen: dict[str, dict[str, object]] = {}
         xm_l: list[str] = []
         xs_l: list[str] = []
@@ -1851,17 +2009,32 @@ def _recompute_pkg_verdicts(
         for g in app_gens:
             kc = prim_by_gen[g]
             xm = _audit_pkg_share_gate(
-                [_agg_pkg_draws(by_key.get(("cell", cstr, g, "moderate", s, bsize), ())) for s in pub_seeds],
+                [
+                    _agg_pkg_draws(by_key.get(("cell", cstr, g, "moderate", s, bsize), ()))
+                    if _has_complete_support(g, "moderate", s)
+                    else ("missing", None, None)
+                    for s in pub_seeds
+                ],
                 [_agg_pkg_draws(by_key.get(("primary_control", kc, g, "moderate", s, bsize), ())) for s in pub_seeds],
                 is_lift=True,
             )
             xs = _audit_pkg_share_gate(
-                [_agg_pkg_draws(by_key.get(("cell", cstr, g, "strong", s, bsize), ())) for s in pub_seeds],
+                [
+                    _agg_pkg_draws(by_key.get(("cell", cstr, g, "strong", s, bsize), ()))
+                    if _has_complete_support(g, "strong", s)
+                    else ("missing", None, None)
+                    for s in pub_seeds
+                ],
                 [_agg_pkg_draws(by_key.get(("primary_control", kc, g, "strong", s, bsize), ())) for s in pub_seeds],
                 is_lift=False,
             )
             xn, n102 = _audit_pkg_noise_gate(
-                [_agg_pkg_draws(by_key.get(("cell", cstr, g, "noise", s, bsize), ())) for s in pub_seeds],
+                [
+                    _agg_pkg_draws(by_key.get(("cell", cstr, g, "noise", s, bsize), ()))
+                    if _has_complete_support(g, "noise", s)
+                    else ("missing", None, None)
+                    for s in pub_seeds
+                ],
                 [_agg_pkg_draws(by_key.get(("primary_control", kc, g, "noise", s, bsize), ())) for s in pub_seeds],
             )
             per_gen[g] = {"X-M": xm, "X-S": xs, "X-N": xn, "noise_102_pass": n102}
@@ -2440,10 +2613,12 @@ def _verify_one_cell_pair_readings(
             for s in pub_seeds:
                 c_rows = by_key.get(("cell", cstr, gen, reg, s, bsize), ())
                 k_rows = by_key.get(("primary_control", ctrl_cstr, gen, reg, s, bsize), ())
-                if not k_rows:
-                    raise AuditError(
-                        f"missing primary_control row {ctrl_cstr} for pair_readings at {(cstr, gen, reg, s, bsize)}"
-                    )
+                if not (c_rows and k_rows):
+                    if str(s) in saved_pr.get(cstr, {}).get(gen, {}).get(reg, {}):
+                        raise AuditError(
+                            f"unexpected pair_readings entry at {cstr}.{gen}.{reg}.{s} without cell+control rows"
+                        )
+                    continue
                 t_rows = (
                     by_key.get(("twin", twin_cstr, gen, reg, s, bsize), ())
                     if twin_cstr is not None
@@ -2635,7 +2810,7 @@ def _verify_pkg_effects(
     eff_path = bundle_dir / "effects.json"
     if not eff_path.is_file():
         raise AuditError(f"missing effects.json in {bundle_dir}")
-    frozen_effects = lgread.build_a4_effect_list()
+    frozen_effects = cast(Sequence[lgread.EffectSpec], _frozen_a4_effects())
     expected_eff_sha = lgread.effects_sha256(frozen_effects)
     if (
         manifest.get("effects_sha256") != expected_eff_sha
@@ -2662,13 +2837,19 @@ def _verify_pkg_effects(
             f"effects_summary evaluated IDs disagree with applicable {tier} effects "
             f"(missing={len(expected_ids - set(evaluated))}, extra={len(set(evaluated) - expected_ids)})"
         )
+    pub_seeds = {int(s) for s in cast(Sequence[int], manifest["published_seeds"])}
+    h_sealed = _load_pkgh_sealed_seeds(manifest, prior_bundle_dirs)
+    use_mask = h_sealed is not None and not pub_seeds.issubset(h_sealed)
+    all_outcomes = cast(Sequence[lgread.SeedOutcome], outcomes)
+    masked_outcomes = [o for o in all_outcomes if h_sealed is not None and o.seed in h_sealed] if use_mask else all_outcomes
     by_id = {e.effect_id: e for e in pkg_effects}
     for eid, rec in evaluated.items():
         try:
             pub_res = _reconstruct_published_effect_result(by_id[eid], rec)
+            eff_outcomes = masked_outcomes if (use_mask and _audit_effect_depends_on_pkgh(by_id[eid])) else all_outcomes
             lgread.audit_effect_result(
                 cast(lgread.EffectResult, pub_res),
-                cast(Sequence[lgread.SeedOutcome], outcomes),
+                eff_outcomes,
                 forecasts=cast(lgread.EffectForecasts, forecasts),
                 frozen_effects=frozen_effects,
             )
@@ -2749,7 +2930,10 @@ def audit_package_bundle(
     )
     folds_by_id = _load_and_verify_pkg_folds(root, manifest)
     _verify_pkg_twin_specs(cast(Sequence[Mapping[str, object]], manifest["cells"]))
-    rows = _verify_pkg_rows_and_arrays(root, manifest, folds_by_id)
+    h_sealed_seeds = _load_pkgh_sealed_seeds(manifest, prior_bundle_dirs)
+    rows = _verify_pkg_rows_and_arrays(
+        root, manifest, folds_by_id, pkgh_sealed_seeds=h_sealed_seeds
+    )
     _audit_verify_pkg_dependencies(manifest, rows)
     _verify_pkg_shrunk_and_checkpoints(
         root, manifest, rows, work_root, t1_a3_manifest_path=t1_a3_manifest_path

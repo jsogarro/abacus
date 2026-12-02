@@ -7346,18 +7346,59 @@ def _evaluate_package_verdicts(
             }
             continue
 
+        mv_cstr = str(cspec["matched_v1_canonical_str"])
+        head_c = str(cspec["head_only_cell"])
+        twin_c = cast(str | None, cspec["twin_canonical_str"])
+        p11_cstr = lgr.canonical_string(dict(lgr.P11), sample_size=bsize)
+
+        def _has_complete_cell_support(gen: str, reg: str, seed: int) -> bool:
+            req_roles = [
+                ("cell", cstr),
+                ("primary_control", prim_by_gen[gen]),
+                ("matched_v1", mv_cstr),
+                ("p11", p11_cstr),
+                ("head_only", head_c),
+            ]
+            if twin_c is not None and twin_c not in pending_map:
+                req_roles.append(("twin", twin_c))
+            return all((role, cname, gen, reg, seed, bsize) in by_key for role, cname in req_roles)
+
         per_gen: dict[str, dict[str, object]] = {}
         xm_list: list[str] = []
         xs_list: list[str] = []
         xn_list: list[str] = []
         for g in app_gens:
             ctrl_cstr = prim_by_gen[g]
-            c_mod = [_aggregate_pkg_seed_draws(by_key.get(("cell", cstr, g, "moderate", s, bsize), ())) for s in pub_seeds]
-            k_mod = [_aggregate_pkg_seed_draws(by_key.get(("primary_control", ctrl_cstr, g, "moderate", s, bsize), ())) for s in pub_seeds]
-            c_str = [_aggregate_pkg_seed_draws(by_key.get(("cell", cstr, g, "strong", s, bsize), ())) for s in pub_seeds]
-            k_str = [_aggregate_pkg_seed_draws(by_key.get(("primary_control", ctrl_cstr, g, "strong", s, bsize), ())) for s in pub_seeds]
-            c_noi = [_aggregate_pkg_seed_draws(by_key.get(("cell", cstr, g, "noise", s, bsize), ())) for s in pub_seeds]
-            k_noi = [_aggregate_pkg_seed_draws(by_key.get(("primary_control", ctrl_cstr, g, "noise", s, bsize), ())) for s in pub_seeds]
+            c_mod = [
+                _aggregate_pkg_seed_draws(by_key.get(("cell", cstr, g, "moderate", s, bsize), ()))
+                if _has_complete_cell_support(g, "moderate", s)
+                else ("missing", None, None)
+                for s in pub_seeds
+            ]
+            k_mod = [
+                _aggregate_pkg_seed_draws(by_key.get(("primary_control", ctrl_cstr, g, "moderate", s, bsize), ()))
+                for s in pub_seeds
+            ]
+            c_str = [
+                _aggregate_pkg_seed_draws(by_key.get(("cell", cstr, g, "strong", s, bsize), ()))
+                if _has_complete_cell_support(g, "strong", s)
+                else ("missing", None, None)
+                for s in pub_seeds
+            ]
+            k_str = [
+                _aggregate_pkg_seed_draws(by_key.get(("primary_control", ctrl_cstr, g, "strong", s, bsize), ()))
+                for s in pub_seeds
+            ]
+            c_noi = [
+                _aggregate_pkg_seed_draws(by_key.get(("cell", cstr, g, "noise", s, bsize), ()))
+                if _has_complete_cell_support(g, "noise", s)
+                else ("missing", None, None)
+                for s in pub_seeds
+            ]
+            k_noi = [
+                _aggregate_pkg_seed_draws(by_key.get(("primary_control", ctrl_cstr, g, "noise", s, bsize), ()))
+                for s in pub_seeds
+            ]
             xm = _eval_pkg_share_gate(c_mod, k_mod, is_lift=True)
             xs = _eval_pkg_share_gate(c_str, k_str, is_lift=False)
             xn, n102 = _eval_pkg_noise_gate(c_noi, k_noi)
@@ -7729,6 +7770,14 @@ def _resolve_one_pkg_request(
     return res, digest, owner, dep_records
 
 
+def _request_uses_pkgh(req: _PkgSpecRequest) -> bool:
+    if req.closed_form_head is not None:
+        return False
+    if tier_key_owner(req.fit_key) in {"PkgH", "PkgH-B"}:
+        return True
+    return any(tier_key_owner(ifk) in {"PkgH", "PkgH-B"} for ifk in req.inner_fit_keys)
+
+
 def _collect_one_pkg_seed(
     work_path: Path,
     requests: Sequence[_PkgSpecRequest],
@@ -7744,6 +7793,8 @@ def _collect_one_pkg_seed(
         tuple[str, str, dict[str, str]],
     ],
     pending_shrunk: dict[str, set[str]],
+    *,
+    pkgh_sealed_seeds: frozenset[int] | None = None,
 ) -> tuple[
     list[dict[str, str]],
     dict[str, np.ndarray],
@@ -7764,6 +7815,13 @@ def _collect_one_pkg_seed(
         if rkey in seen_seed:
             continue
         seen_seed.add(rkey)
+        if (
+            pkgh_sealed_seeds is not None
+            and seed not in pkgh_sealed_seeds
+            and _request_uses_pkgh(req)
+        ):
+            # Never load unsealed PkgH/PkgH-B checkpoints (whether absent or restored on disk).
+            continue
         try:
             res, digest, owner, dep_recs = _resolve_one_pkg_request(work_path, req, seed, req_ctx)
         except _MissingInnerCheckpointError as miss:
@@ -7823,6 +7881,7 @@ def _resolve_pkg_seed_data(
     ],
     *,
     allow_incomplete: bool = False,
+    pkgh_sealed_seeds: frozenset[int] | None = None,
 ) -> _PkgCollectedData:
     mc, cfg, n_test, fold_cache, inner_cache, t1_a3, tier = ctx
     mc_id = machine_class_id(mc)
@@ -7850,7 +7909,12 @@ def _resolve_pkg_seed_data(
     for seed in pub_seeds:
         try:
             seed_rows, seed_arrays, seed_fks, seed_deps = _collect_one_pkg_seed(
-                work_path, requests, seed, req_ctx, pending_shrunk
+                work_path,
+                requests,
+                seed,
+                req_ctx,
+                pending_shrunk,
+                pkgh_sealed_seeds=pkgh_sealed_seeds,
             )
         except FileNotFoundError:
             if not allow_incomplete:
@@ -8001,6 +8065,85 @@ def _serialize_joint_criteria(decisions: Sequence[object]) -> list[dict[str, obj
     return out
 
 
+def _effect_depends_on_pkgh(eff: object) -> bool:
+    """True iff any FitKey in endpoint A or B's complete support is owned by PkgH or PkgH-B."""
+    import lg_readings as lgread
+
+    spec = cast(lgread.EffectSpec, eff)
+    for cstr, bsize in (
+        (spec.cell_a_canonical, spec.cell_a_sample_size),
+        (spec.cell_b_canonical, spec.cell_b_sample_size),
+    ):
+        lv = lgread._levels_from_canonical(cstr)
+        support_levels = [
+            lv,
+            _primary_control_levels(spec.generator),
+            lgr.matched_v1(lv),
+            dict(lgr.P11),
+        ]
+        if lv["G"] != "zero":
+            support_levels.append(lgr.canonicalize({**lv, "G": "zero"}))
+        for slv in support_levels:
+            pair = lgr.cell_fit_keys(slv, spec.generator, spec.regime, sample_size=bsize)
+            if pair is not None:
+                for fk in (*pair[0], *pair[1]):
+                    if tier_key_owner(fk) in {"PkgH", "PkgH-B"}:
+                        return True
+        an_level = lv["AN"]
+        if an_level not in ("frz", "rfz"):
+            hk = lgr.FitKey(bsize, spec.generator, spec.regime, "head", an_level, "-", 0, -1, 0)
+            if tier_key_owner(hk) in {"PkgH", "PkgH-B"}:
+                return True
+    return False
+
+
+def _eval_effects_with_pkgh_mask(
+    applicable: Sequence[object],
+    outcomes: Sequence[object],
+    y_by_fold: Mapping[tuple[str, str, int, int], np.ndarray],
+    pred_map: Mapping[tuple[str, str, str, int, int], np.ndarray],
+    pred_by_draw: Mapping[tuple[str, str, str, int, int, int], np.ndarray],
+    pkgh_sealed_seeds: frozenset[int] | None,
+) -> tuple[object, ...]:
+    import lg_readings as lgread
+
+    if not applicable:
+        return ()
+    if pkgh_sealed_seeds is None:
+        return lgread.evaluate_frozen_effects(
+            cast(Sequence[lgread.EffectSpec], applicable),
+            cast(Sequence[lgread.SeedOutcome], outcomes),
+            y_test_by_fold=y_by_fold,
+            pred_by_outcome=pred_map,
+            pred_by_draw=pred_by_draw,
+        )
+    dep_effs = [e for e in applicable if _effect_depends_on_pkgh(e)]
+    indep_effs = [e for e in applicable if not _effect_depends_on_pkgh(e)]
+    by_id: dict[str, lgread.EffectResult] = {}
+    if indep_effs:
+        for res in lgread.evaluate_frozen_effects(
+            cast(Sequence[lgread.EffectSpec], indep_effs),
+            cast(Sequence[lgread.SeedOutcome], outcomes),
+            y_test_by_fold=y_by_fold,
+            pred_by_outcome=pred_map,
+            pred_by_draw=pred_by_draw,
+        ):
+            by_id[res.spec.effect_id] = res
+    if dep_effs:
+        masked_outcomes = [
+            o for o in cast(Sequence[lgread.SeedOutcome], outcomes) if o.seed in pkgh_sealed_seeds
+        ]
+        for res in lgread.evaluate_frozen_effects(
+            cast(Sequence[lgread.EffectSpec], dep_effs),
+            masked_outcomes,
+            y_test_by_fold=y_by_fold,
+            pred_by_outcome=pred_map,
+            pred_by_draw=pred_by_draw,
+        ):
+            by_id[res.spec.effect_id] = res
+    return tuple(by_id[cast(lgread.EffectSpec, e).effect_id] for e in applicable)
+
+
 def _evaluate_pkg_frozen_effects(
     tier: str,
     rows: Sequence[Mapping[str, str]],
@@ -8008,6 +8151,7 @@ def _evaluate_pkg_frozen_effects(
     pub_seeds: tuple[int, ...],
     *,
     full_and_verdicts: tuple[bool, Mapping[str, Mapping[str, object]] | None] = (False, None),
+    pkgh_sealed_seeds: frozenset[int] | None = None,
 ) -> tuple[bytes, str, dict[str, object]]:
     import lg_readings as lgread
 
@@ -8032,16 +8176,16 @@ def _evaluate_pkg_frozen_effects(
             or (e.cell_b_canonical, e.cell_b_sample_size) not in present
         )
         raise PublishError(f"full {tier} bundle missing endpoint(s) for frozen effect {missing!r}")
-    evals = (
-        lgread.evaluate_frozen_effects(
-            applicable,
-            cast(Sequence[lgread.SeedOutcome], outcomes),
-            y_test_by_fold=y_by_fold,
-            pred_by_outcome=pred_map,
-            pred_by_draw=pred_by_draw,
-        )
-        if applicable
-        else ()
+    eff_mask = (
+        pkgh_sealed_seeds
+        if (tier == "PkgJ" and pkgh_sealed_seeds is not None and not set(pub_seeds).issubset(pkgh_sealed_seeds))
+        else None
+    )
+    evals = cast(
+        tuple[lgread.EffectResult, ...],
+        _eval_effects_with_pkgh_mask(
+            applicable, outcomes, y_by_fold, pred_map, pred_by_draw, eff_mask
+        ),
     )
     disc_leads: tuple[lgread.LeadSpec, ...] = ()
     if verdicts is not None and pub_seeds == lgs.CONFIRM_SEEDS:
@@ -8196,6 +8340,26 @@ def _merge_prior_tier_digests(
         prior_map["PkgH-B"] = sorted(set(prior_map.get("PkgH-B", ())) | bblock_digests)
 
 
+@functools.lru_cache(maxsize=1)
+def _pkgj_effect_dependency_targets() -> frozenset[tuple[str, int]]:
+    """Return every ``(canonical_or_head_label, sample_size)`` in the complete support of PkgJ effects."""
+    import lg_readings as lgread
+
+    endpoints, _ = _pkgj_effect_endpoint_specs()
+    targets: set[tuple[str, int]] = set()
+    for ep_cstr, ep_bsize in endpoints:
+        targets.add((ep_cstr, ep_bsize))
+        lv = lgread._levels_from_canonical(ep_cstr)
+        targets.add((lgr.canonical_string(lgr.matched_v1(lv)), ep_bsize))
+        targets.add((lgr.canonical_string(dict(lgr.P11)), ep_bsize))
+        for gen in lgr.A3_GENERATORS:
+            targets.add((lgr.canonical_string(_primary_control_levels(gen)), ep_bsize))
+        if lv["G"] != "zero":
+            targets.add((lgr.canonical_string(lgr.canonicalize({**lv, "G": "zero"})), ep_bsize))
+        targets.add((_head_only_label_for_an(lv["AN"]), ep_bsize))
+    return frozenset(targets)
+
+
 def _collect_pkgj_sealed_pkgh_refs(
     pkgh_bundle: _AuthenticatedPriorBundle,
     collected: _PkgCollectedData,
@@ -8203,6 +8367,7 @@ def _collect_pkgj_sealed_pkgh_refs(
 ) -> tuple[list[dict[str, str]], list[dict[str, str]], dict[str, np.ndarray], dict[str, dict[str, object]]]:
     eval_local_rows = _verify_local_pkgh_rows_match_sealed(collected, pkgh_bundle)
     endpoints, size_pairs = _pkgj_effect_endpoint_specs()
+    dep_targets = _pkgj_effect_dependency_targets()
     allowed_seeds = set(pub_seeds) & set(pkgh_bundle.published_seeds)
     ref_rows: list[dict[str, str]] = []
     ref_arrays: dict[str, np.ndarray] = {}
@@ -8216,13 +8381,18 @@ def _collect_pkgj_sealed_pkgh_refs(
             continue
         bsize = int(sr["sample_size"])
         cstr = sr["canonical_str"].split("@", 1)[0]
-        is_bblock, is_ref_ep = bsize > syn.B, (cstr, bsize) in endpoints
+        is_bblock = bsize > syn.B
+        is_ref_ep = (cstr, bsize) in endpoints
+        is_ref_dep = (cstr, bsize) in dep_targets or (
+            sr["role"] == "head_only" and (sr["cell"], bsize) in dep_targets
+        )
         rk = (sr["role"], sr["cell"], sr["generator"], sr["regime"], sr["seed"], sr["sample_size"], sr["key_digest"])
-        if not (is_bblock or is_ref_ep) or rk in seen_ref:
+        if not (is_bblock or is_ref_dep) or rk in seen_ref:
             continue
         seen_ref.add(rk)
         if is_bblock:
-            bblock_digests.add(sr["key_digest"])
+            if sr["owner_tier"] != "closed_form":
+                bblock_digests.add(sr["key_digest"])
             if sr["role"] == "cell":
                 b_rows_by_cell_size.setdefault((cstr, bsize), []).append(sr)
         elif sr["owner_tier"] == "PkgH":
@@ -8426,6 +8596,11 @@ def publish_package(
     cfg, n_test = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG), kwargs.get("n_test", syn.N_TEST)
     fold_cache: dict[FoldCacheKey, lgs.GraphFold] = dict(kwargs.get("fold_cache") or {})
     requests = [req for cell in cells for req in _requests_for_package_cell(cell)]
+    pkgh_sealed_seeds: frozenset[int] | None = (
+        frozenset(prior_bundles["PkgH"].published_seeds)
+        if tier == "PkgJ" and "PkgH" in prior_bundles
+        else None
+    )
     try:
         collected = _resolve_pkg_seed_data(
             work_path,
@@ -8433,6 +8608,7 @@ def publish_package(
             expected_seeds,
             (mc, cfg, n_test, fold_cache, {}, t1_a3, tier),
             allow_incomplete=allow_incomplete,
+            pkgh_sealed_seeds=pkgh_sealed_seeds,
         )
     except (FileNotFoundError, CorruptCheckpointError) as exc:
         raise PublishError(str(exc)) from exc
@@ -8464,6 +8640,7 @@ def publish_package(
         eval_arrays,
         pub_seeds,
         full_and_verdicts=(is_full_pkg and not allow_incomplete, verdicts),
+        pkgh_sealed_seeds=pkgh_sealed_seeds,
     )
     readings_hook = kwargs.get("readings_hook", default_package_readings_hook)
     reg_sha = lgm.registry_sha256(lgm.REGISTRY)
@@ -8656,16 +8833,14 @@ def _derive_discovery_leads(
         raise ReplicationGateError(
             f"COMPLETE discovery bundles missing endpoint(s) for frozen effect {missing!r}"
         )
-    effect_results = (
-        lgread.evaluate_frozen_effects(
-            applicable,
-            cast(Sequence[lgread.SeedOutcome], outcomes),
-            y_test_by_fold=y_by_fold,
-            pred_by_outcome=pred_map,
-            pred_by_draw=pred_by_draw,
-        )
-        if applicable
-        else ()
+    h_sealed_set = frozenset(h_bundle.published_seeds)
+    j_sealed_set = frozenset(j_bundle.published_seeds)
+    eff_mask = h_sealed_set if not j_sealed_set.issubset(h_sealed_set) else None
+    effect_results = cast(
+        tuple[lgread.EffectResult, ...],
+        _eval_effects_with_pkgh_mask(
+            applicable, outcomes, y_by_fold, pred_map, pred_by_draw, eff_mask
+        ),
     )
     leads = lgread.select_discovery_leads(
         cast(Mapping[str, lgread.ExploratoryCellVerdict], verdicts),
@@ -9456,7 +9631,7 @@ def default_package_readings_hook(ctx: Mapping[str, object]) -> dict[str, object
                         if twin_cstr is not None
                         else ()
                     )
-                    if k_rows:
+                    if c_rows and k_rows:
                         seed_out[str(s)] = _pair_reading_for_cell_fold(
                             cspec, c_rows, k_rows[0], t_rows[0] if t_rows else None, arrays
                         )

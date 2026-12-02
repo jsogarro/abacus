@@ -5407,6 +5407,15 @@ class PackagePublishTests(unittest.TestCase):
             self.assertEqual(j_ok["size_effects"][a11t_b109]["status"], "ok")
             self.assertTrue(len(j_ok["dependencies"]["prior_tier_keys_read"]["PkgH"]) > 0)
             self.assertTrue(len(j_ok["dependencies"]["prior_tier_keys_read"]["PkgH-B"]) > 0)
+            # Astra HIGH 1: PkgJ's prior_tier_keys_read['PkgH'] must include H*'s B=109 Arm 5 twin
+            # and H*'s B=109 matched_v1 control (not only the H* cell endpoint itself).
+            hstar_twin_lv = lgr.canonicalize({**lgr.HSTAR, "G": "zero"})
+            hstar_twin_fk = lgr.cell_fit_keys(hstar_twin_lv, "screened", "strong", sample_size=syn.B)[0][0]
+            hstar_twin_d = lge.key_digest(
+                lge._bind_unit(lge.work_unit_for_fit_key(hstar_twin_fk, seeds[0], levels=hstar_twin_lv), None, _N_TEST_TINY),
+                mc_id,
+            )
+            self.assertIn(hstar_twin_d, j_ok["dependencies"]["prior_tier_keys_read"]["PkgH"])
             evald = j_ok["effects_summary"]["evaluated"]
             self.assertEqual(j_ok["effects_summary"]["package"], "PkgJ")
             self.assertTrue(all(eid.startswith("PkgJ:") for eid in evald))
@@ -5424,10 +5433,12 @@ class PackagePublishTests(unittest.TestCase):
             self.assertEqual(evald[k1h_sz_id]["pairing"], lgread.EFFECT_PAIRING_DIFFERENT)
             self.assertEqual(evald[j_only_id]["n_seeds"], 3)
 
-            # 2. A4 rev 5 sec 5: delete one B=109 H* key and one B=436 A11t key on seed 11 BEFORE PkgH seals.
+            # 2. A4 rev 5 sec 5 + Sol HIGH 6: delete one B=109 H* key, one B=436 A11t key, AND a shared
+            # PkgH-owned nonlin control key on seed 11 BEFORE PkgH seals, and keep them ABSENT when PkgJ publishes!
             h109_pair = lgr.cell_fit_keys(lgr.HSTAR, "screened", "strong", sample_size=syn.B)
             a436_pair = lgr.cell_fit_keys(lgr.A11T, "screened", "strong", sample_size=436)
-            assert h109_pair is not None and a436_pair is not None
+            nl_ctrl_pair = lgr.cell_fit_keys(lgr.V1, "nonlin", "moderate", sample_size=syn.B)
+            assert h109_pair is not None and a436_pair is not None and nl_ctrl_pair is not None
             u_h109 = lge._bind_unit(
                 lge.work_unit_for_fit_key(h109_pair[0][0], seeds[0], levels=lgr.HSTAR),
                 None,
@@ -5438,13 +5449,17 @@ class PackagePublishTests(unittest.TestCase):
                 None,
                 _N_TEST_TINY,
             )
+            u_nl_ctrl = lge._bind_unit(
+                lge.work_unit_for_fit_key(nl_ctrl_pair[0][0], seeds[0], levels=lgr.V1),
+                None,
+                _N_TEST_TINY,
+            )
             cdir_h109 = lge.checkpoint_dir(work, lge.key_digest(u_h109, mc_id))
             cdir_a436 = lge.checkpoint_dir(work, lge.key_digest(u_a436, mc_id))
-            bkp_h109, bkp_a436 = root / "bkp_h109", root / "bkp_a436"
-            shutil.copytree(cdir_h109, bkp_h109)
-            shutil.copytree(cdir_a436, bkp_a436)
+            cdir_nl_ctrl = lge.checkpoint_dir(work, lge.key_digest(u_nl_ctrl, mc_id))
             shutil.rmtree(cdir_h109)
             shutil.rmtree(cdir_a436)
+            shutil.rmtree(cdir_nl_ctrl)
 
             pkgh_inc = root / "pkgh_inc"
             h_inc = lge.publish_package(
@@ -5473,9 +5488,8 @@ class PackagePublishTests(unittest.TestCase):
             lga.audit_package_bundle(
                 pkgh_inc, t1_a3_manifest_path=a3_mpath, work_root=work, allow_incomplete=True
             )
-            # Restore surviving live checkpoints on seed 11; PkgJ must still read ONLY PkgH's sealed 2 seeds.
-            shutil.copytree(bkp_h109, cdir_h109)
-            shutil.copytree(bkp_a436, cdir_a436)
+            # Keep ALL deleted shared PkgH files ABSENT on disk; default PkgJ publish must succeed
+            # without aborting and without dropping seed 11 for independent PkgJ effects!
             pkgj_inc = root / "pkgj_from_inc_pkgh"
             j_inc = lge.publish_package(
                 "PkgJ",
@@ -5502,10 +5516,12 @@ class PackagePublishTests(unittest.TestCase):
                 [seeds[0]],
             )
             evald_inc = j_inc["effects_summary"]["evaluated"]
-            # PkgJ effects reading a PkgH key publish with 2 seeds (< 3, not lead-eligible).
+            # PkgJ effects reading a PkgH key (endpoints OR controls, e.g. nonlin) publish with 2 seeds.
             self.assertEqual(evald_inc[h_sz_id]["n_seeds"], 2)
             self.assertEqual(evald_inc[a_sz_id]["n_seeds"], 2)
-            # PkgJ effect reading NO PkgH key publishes with all 3 seeds and stays eligible.
+            j_nonlin_id = "PkgJ:graph:A11.G=t_vs_c:nonlin:moderate"
+            self.assertEqual(evald_inc[j_nonlin_id]["n_seeds"], 2)
+            # PkgJ effect reading NO PkgH key in its complete support publishes with all 3 seeds.
             self.assertEqual(evald_inc[j_only_id]["n_seeds"], 3)
 
             # 3. Post-seal corruption of sealed PkgH arrays fails audit and PkgJ publication.
@@ -5555,6 +5571,192 @@ class PackagePublishTests(unittest.TestCase):
             ev_bad = lgread.evaluate_frozen_effects((eff_spec,), bad_outcomes)[0]
             self.assertEqual(ev_bad.pairing_label, lgread.STATUS_HELDOUT_MISMATCH)
             self.assertEqual(ev_bad.summary.status, lgread.STATUS_HELDOUT_MISMATCH)
+
+    def test_pkgj_dependency_manifest_matches_full_registry_enumeration(self) -> None:
+        """Astra HIGH 1: PkgJ publication dependency union matches exact lg_registry counts (18350/6270/12080)."""
+        dep_targets = lge._pkgj_effect_dependency_targets()
+        j_fks: set[lgr.FitKey] = set()
+        for _, cell in lgr.iter_tier("PkgJ"):
+            for rq in lge._requests_for_package_cell(cell):
+                if rq.closed_form_head is None:
+                    j_fks.add(rq.fit_key.base_key())
+                    for ifk in rq.inner_fit_keys:
+                        j_fks.add(ifk.base_key())
+        h_refs: set[lgr.FitKey] = set()
+        for tier in ("PkgH", "PkgH-B"):
+            for _, cell in lgr.iter_tier(tier):
+                for rq in lge._requests_for_package_cell(cell):
+                    if rq.closed_form_head is not None:
+                        continue
+                    bsize = rq.fit_key.sample_size
+                    cstr = rq.canonical_str.split("@", 1)[0]
+                    is_b = bsize > syn.B
+                    is_dep = (cstr, bsize) in dep_targets or (
+                        rq.role == "head_only" and (rq.cell_label, bsize) in dep_targets
+                    )
+                    if is_b or is_dep:
+                        h_refs.add(rq.fit_key.base_key())
+        pub_fks = j_fks | h_refs
+        counts = lgr.count_a4_packages()
+        pub_exp = counts["PkgJ_publication"]
+        dep_exp = counts["PkgJ_dependencies"]
+        owners = {fk: lge.tier_key_owner(fk) for fk in pub_fks}
+        self.assertEqual(10 * len(pub_fks), pub_exp["unique"])  # type: ignore[index]
+        self.assertEqual(
+            10 * sum(1 for ow in owners.values() if ow == "PkgJ"),
+            pub_exp["incremental"],  # type: ignore[index]
+        )
+        self.assertEqual(
+            10 * sum(1 for ow in owners.values() if ow != "PkgJ"),
+            pub_exp["reused"],  # type: ignore[index]
+        )
+        self.assertEqual(
+            10 * sum(1 for ow in owners.values() if ow == "PkgH"),
+            dep_exp["from_PkgH_B109"],  # type: ignore[index]
+        )
+        self.assertEqual(
+            10 * sum(1 for ow in owners.values() if ow == "PkgH-B"),
+            dep_exp["from_B_block"],  # type: ignore[index]
+        )
+        # Removing one H* B=109 twin key breaks exact parity!
+        hstar_twin_lv = lgr.canonicalize({**lgr.HSTAR, "G": "zero"})
+        hstar_twin_fk = lgr.cell_fit_keys(hstar_twin_lv, "screened", "strong", sample_size=syn.B)[0][0].base_key()
+        self.assertIn(hstar_twin_fk, pub_fks)
+        self.assertNotEqual(10 * len(pub_fks - {hstar_twin_fk}), pub_exp["unique"])  # type: ignore[index]
+
+    def test_pkgj_ten_block_lead_eligibility_and_restored_row_isolation(self) -> None:
+        """Astra HIGH 2 & 4: 10-block PkgJ lead eligibility + restored 10th PkgH row cannot flip cell gate."""
+        import lg_audit as lga
+        import lg_readings as lgread
+
+        h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+        hb_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH-B")}
+        j_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgJ")}
+        hstar_cstr = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR))
+        v1_g_cstr = lgr.canonical_string(lgr.canonicalize(lgr.package_h_named_cells()["v1+G"]))
+        hstar_none_cstr = lgr.canonical_string(lgr.canonicalize(lgr.package_h_named_cells()["H*.G=none"]))
+        hstar_b218 = lgr.canonical_string(lgr.canonicalize(lgr.HSTAR), sample_size=218)
+        a11t_b109 = lgr.canonical_string(lgr.canonicalize(lgr.A11T))
+        a11t_b436 = lgr.canonical_string(lgr.canonicalize(lgr.A11T), sample_size=436)
+        a11_gc_cstr = lgr.canonical_string(lgr.canonicalize(lgr.package_j_named_cells()["A11.G=c"]))
+        a11_none_cstr = lgr.canonical_string(lgr.canonicalize(lgr.package_j_named_cells()["A11.G=none"]))
+
+        pkgh_cells = (
+            h_by_cstr[hstar_cstr],
+            h_by_cstr[v1_g_cstr],
+            h_by_cstr[hstar_none_cstr],
+            hb_by_cstr[hstar_b218],
+            hb_by_cstr[a11t_b436],
+        )
+        # Include A11.G=t, A11.G=c (independent on screened), and A11.G=none (depends on PkgH matched_v1).
+        pkgj_cells = (
+            j_by_cstr[a11t_b109],
+            j_by_cstr[a11_gc_cstr],
+            j_by_cstr[a11_none_cstr],
+        )
+        seeds = lgs.CONFIRM_SEEDS
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            t1_dir = root / "t1_bundle"
+            a3_meta = root / "t1_a3"
+            orig_synth = _synthetic_pkg_cell_result
+
+            # Give A11.G=t distinctly lower moderate MSE than A11.G=c so PkgJ:graph:A11.G=t_vs_c qualifies!
+            def _distinct_a11t(
+                u: lge.WorkUnit, fold: lgs.GraphFold, *, fail_nonlin_cstr: str | None
+            ) -> lge.CellResult:
+                res = orig_synth(u, fold, fail_nonlin_cstr=fail_nonlin_cstr)
+                if u.cell == a11t_b109 and u.regime == "moderate" and res.pred_raw is not None:
+                    ora = res.pred_oracle
+                    ols = res.pred_ols_start
+                    better = fold.y_test.astype(np.float64)
+                    m = lge._score_metrics(
+                        lge._ScoreInputs(u.regime, fold.y_test.astype(np.float64), ols, ora, better, better)
+                    )
+                    return replace(
+                        res,
+                        pred_raw=better,
+                        pred_calibrated=better.copy(),
+                        mse_raw=m.mse_raw,
+                        mse_calibrated=m.mse_calibrated,
+                        ratio=m.ratio,
+                        ratio_calibrated=m.ratio_calibrated,
+                        share=m.share,
+                        share_calibrated=m.share_calibrated,
+                    )
+                return res
+
+            with mock.patch(f"{__name__}._synthetic_pkg_cell_result", side_effect=_distinct_a11t):
+                _, _, folds, mc = _seed_package_fixture(
+                    work, seeds=seeds, pkgh_cells=pkgh_cells, pkgj_cells=pkgj_cells
+                )
+            mc_id = lge.machine_class_id(mc)
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, seeds)
+            lge.seal_t1_a3_manifest(t1_dir, a3_meta, work_root=work, seeds=seeds, n_test=_N_TEST_TINY)
+            a3_mpath = a3_meta / "t1_a3_manifest.json"
+
+            # Delete one PkgH checkpoint on seed 11 BEFORE PkgH seals -> PkgH publishes INCOMPLETE 9/10.
+            h109_pair = lgr.cell_fit_keys(lgr.HSTAR, "screened", "strong", sample_size=syn.B)
+            assert h109_pair is not None
+            u_h109 = lge._bind_unit(
+                lge.work_unit_for_fit_key(h109_pair[0][0], seeds[0], levels=lgr.HSTAR),
+                None,
+                _N_TEST_TINY,
+            )
+            cdir_h109 = lge.checkpoint_dir(work, lge.key_digest(u_h109, mc_id))
+            bkp_h109 = root / "bkp_h109"
+            shutil.copytree(cdir_h109, bkp_h109)
+            shutil.rmtree(cdir_h109)
+
+            pkgh_inc = root / "pkgh_inc10"
+            h_inc = lge.publish_package(
+                "PkgH", work, pkgh_inc, seeds=seeds, cells=pkgh_cells,
+                t1_a3_manifest=a3_mpath, machine_class=mc, n_test=_N_TEST_TINY,
+                fold_cache=folds, allow_incomplete=True, readings_hook=None,
+            )
+            self.assertEqual(h_inc["publication_status"], "FIXTURE_INCOMPLETE 9/10")
+
+            # Restore the deleted 10th-block checkpoint on disk (and v1.G=none on seed 11 is also on disk!).
+            # PkgJ must NOT use restored unsealed PkgH rows to pass A11.G=none's cell gate!
+            shutil.copytree(bkp_h109, cdir_h109)
+            pkgj_inc = root / "pkgj_inc10"
+            j_inc = lge.publish_package(
+                "PkgJ", work, pkgj_inc, seeds=seeds, cells=pkgj_cells,
+                t1_a3_manifest=a3_mpath, prior_manifests={"PkgH": pkgh_inc / "manifest.json"},
+                machine_class=mc, n_test=_N_TEST_TINY, fold_cache=folds, readings_hook=None,
+            )
+            lga.audit_package_bundle(
+                pkgj_inc, t1_a3_manifest_path=a3_mpath, prior_bundle_dirs={"PkgH": pkgh_inc}, work_root=work
+            )
+
+            # Astra HIGH 2: A11.G=none (depends on PkgH v1.G=none matched_v1) CANNOT pass screened gates
+            # even with the 10th row restored on disk; A11.G=t (zero PkgH deps on screened) STILL passes!
+            v_none_scr = j_inc["verdicts"][a11_none_cstr]["per_generator"]["screened"]
+            self.assertEqual(v_none_scr["X-M"], "incomplete")
+            self.assertEqual(v_none_scr["X-S"], "incomplete")
+            self.assertEqual(v_none_scr["X-N"], "incomplete")
+            self.assertFalse(j_inc["verdicts"][a11_none_cstr]["exploratory_supported"])
+
+            v_a11t_scr = j_inc["verdicts"][a11t_b109]["per_generator"]["screened"]
+            self.assertEqual(v_a11t_scr["X-M"], lge.VERDICT_PASS)
+            self.assertEqual(v_a11t_scr["X-S"], lge.VERDICT_PASS)
+            self.assertEqual(v_a11t_scr["X-N"], lge.VERDICT_PASS)
+
+            # Astra HIGH 4: build_lead_list on 10 synthetic blocks selects the independent 10-block
+            # PkgJ effect into the sealed lead list while excluding 9-block PkgH-dependent effects!
+            lead_dir = root / "leads_10block"
+            sealed = lge.build_lead_list(
+                pkgh_inc, pkgj_inc, lead_dir,
+                t1_a3_manifest_path=a3_mpath, work_root=work, allow_incomplete=True,
+            )
+            eff_lead_ids = {ld.lead_id for ld in sealed.leads if ld.kind == "effect"}  # type: ignore[attr-defined]
+            self.assertIn("PkgJ:graph:A11.G=t_vs_c:screened:moderate", eff_lead_ids)
+            self.assertNotIn("PkgJ:graph:A11.G=t_vs_c:nonlin:moderate", eff_lead_ids)
+            self.assertNotIn("PkgJ:size:A11t@b436_vs_b109:screened:moderate", eff_lead_ids)
+            self.assertNotIn("PkgJ:size:H*@b218_vs_b109:screened:moderate", eff_lead_ids)
+            self.assertNotIn("PkgJ:graph:A11.G=none_vs_c:screened:moderate", eff_lead_ids)
 
 
 class PackageCliTests(unittest.TestCase):
