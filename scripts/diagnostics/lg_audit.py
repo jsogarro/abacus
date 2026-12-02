@@ -2381,18 +2381,13 @@ def _verify_pkg_effects(
     if eff_summary.get("package") != tier:
         raise AuditError(f"effects_summary package {eff_summary.get('package')!r} != {tier!r}")
     outcomes, present, forecasts = _build_audit_effect_inputs(bundle_dir, manifest, rows, prior_bundle_dirs)
-    pub_seeds = tuple(int(s) for s in cast(Sequence[int], manifest["published_seeds"]))
     pkg_effects = [e for e in frozen_effects if e.package == tier]
-    expected_ids = (
-        {
-            e.effect_id
-            for e in pkg_effects
-            if (e.cell_a_canonical, e.cell_a_sample_size) in present
-            and (e.cell_b_canonical, e.cell_b_sample_size) in present
-        }
-        if len(pub_seeds) >= lgread.MIN_INTERVAL_SEEDS
-        else set()
-    )
+    expected_ids = {
+        e.effect_id
+        for e in pkg_effects
+        if (e.cell_a_canonical, e.cell_a_sample_size) in present
+        and (e.cell_b_canonical, e.cell_b_sample_size) in present
+    }
     evaluated = cast(Mapping[str, Mapping[str, object]], eff_summary.get("evaluated", {}))
     if set(evaluated) != expected_ids:
         raise AuditError(
@@ -2445,7 +2440,7 @@ def audit_package_coverage(pkgh_bundle_dir: Path, pkgj_bundle_dir: Path) -> None
         cell_sample_rows.extend(
             {opt_field: True}
             for opt_field in ("cf.ridge", "H24.xr", "R1", "L.par", "L.rand", "L.all")
-            if rs.get(opt_field) is not None
+            if rs.get(opt_field)
         )
         eff_sum = cast(Mapping[str, object], man.get("effects_summary", {}))
         eff_sample_rows.extend(

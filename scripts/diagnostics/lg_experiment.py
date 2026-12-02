@@ -8013,7 +8013,7 @@ def _evaluate_pkg_frozen_effects(
             pred_by_outcome=pred_map,
             pred_by_draw=pred_by_draw,
         )
-        if applicable and len(pub_seeds) >= lgread.MIN_INTERVAL_SEEDS
+        if applicable
         else ()
     )
     disc_leads: tuple[lgread.LeadSpec, ...] = ()
@@ -8500,6 +8500,10 @@ def publish_package(
                 "arrays": collected.arrays,
                 "seeds": pub_seeds,
                 "work_root": work_path,
+                "deps": collected.deps,
+                "folds": fold_cache,
+                "fold_keys": collected.fold_keys,
+                "n_test": n_test,
             })
         )
     return _stage_and_commit_pkg_bundle(
@@ -9159,13 +9163,197 @@ def _collect_pkg_attn_perm_readings(
     return out
 
 
+def _collect_pkg_cf_readings(
+    rows: Sequence[Mapping[str, str]],
+    deps: Mapping[str, object] | None,
+    work_root: Path | None,
+) -> dict[str, dict[str, object]]:
+    if work_root is None:
+        return {}
+    wpath = Path(work_root)
+    shrunk_base: dict[str, str] = {}
+    if deps is not None:
+        for bname in ("own_keys", "twin_keys"):
+            for rec in cast(Sequence[Mapping[str, object]], deps.get(bname, ())):
+                if rec.get("s_level") in {"xs", "xr"} and rec.get("base_key_digest"):
+                    shrunk_base[str(rec["key_digest"])] = str(rec["base_key_digest"])
+    out: dict[str, dict[str, object]] = {}
+    for r in rows:
+        if r["role"] != "cell":
+            continue
+        digest = shrunk_base.get(r["key_digest"], r["key_digest"])
+        if digest in out:
+            continue
+        rpath = checkpoint_dir(wpath, digest) / "readings.json"
+        if not rpath.is_file():
+            continue
+        rec = cast(Mapping[str, object], json.loads(rpath.read_text(encoding="utf-8")))
+        cf_map = rec.get("cf")
+        if isinstance(cf_map, Mapping) and cf_map:
+            out[digest] = {
+                "cell": r["cell"],
+                "generator": r["generator"],
+                "regime": r["regime"],
+                "seed": int(r["seed"]),
+                "cf": dict(cf_map),
+            }
+    return out
+
+
+def _collect_pkg_xr_readings(
+    rows: Sequence[Mapping[str, str]],
+    deps: Mapping[str, object] | None,
+    work_root: Path | None,
+    folds: Mapping[FoldCacheKey, lgs.GraphFold] | None,
+    n_test: int,
+) -> dict[str, dict[str, object]]:
+    if work_root is None or deps is None:
+        return {}
+    wpath = Path(work_root)
+    row_by_digest = {r["key_digest"]: r for r in rows}
+    out: dict[str, dict[str, object]] = {}
+    for bname in ("own_keys", "twin_keys"):
+        for rec in cast(Sequence[Mapping[str, object]], deps.get(bname, ())):
+            if rec.get("s_level") != "xs":
+                continue
+            digest = str(rec["key_digest"])
+            base_d = str(rec.get("base_key_digest", ""))
+            inners = tuple(str(d) for d in cast(Sequence[str], rec.get("inner_key_digests", ())))
+            r = row_by_digest.get(digest)
+            if r is None or not base_d or len(inners) != XFIT_FOLDS:
+                continue
+            fk_fold: FoldCacheKey = (
+                int(r["seed"]), r["generator"], r["regime"], int(r["sample_size"]), n_test
+            )
+            fold = folds.get(fk_fold) if folds is not None else None
+            if fold is None:
+                fold = make_fold_for(
+                    r["generator"], r["regime"], int(r["seed"]),
+                    n_train=int(r["sample_size"]), n_test=n_test,
+                )
+            base_res = load_checkpoint_result(checkpoint_dir(wpath, base_d))
+            inner_res = [load_checkpoint_result(checkpoint_dir(wpath, d)) for d in inners]
+            xr_res = _assemble_pkg_shrunk_result(fold, base_res, inner_res, "xr", r["cell"])
+            out[digest] = {
+                "cell": r["cell"],
+                "role": r["role"],
+                "generator": r["generator"],
+                "regime": r["regime"],
+                "seed": int(r["seed"]),
+                "sample_size": int(r["sample_size"]),
+                "status": xr_res.status,
+                "diag_c_raw": xr_res.diag_c_raw,
+                "diag_c": xr_res.diag_c,
+                "mse_raw": xr_res.mse_raw,
+                "ratio": xr_res.ratio,
+                "share": xr_res.share,
+                "base_key_digest": base_d,
+                "inner_key_digests": list(inners),
+            }
+    return out
+
+
+def _cpi_neighbors_from_edges(edges: lgs.GraphEdges) -> tuple[int, ...]:
+    ei = edges.edge_index.detach().cpu().numpy()
+    return tuple(sorted({int(u) for u, v in zip(ei[0], ei[1], strict=True) if int(v) == 0 and int(u) != 0}))
+
+
+def _collect_pkg_linear_readings(
+    fold_keys: Sequence[tuple[str, str, int, int]] | set[tuple[str, str, int, int]] | None,
+    folds: Mapping[FoldCacheKey, lgs.GraphFold] | None,
+    n_test: int,
+) -> dict[str, dict[str, object]]:
+    if not fold_keys:
+        return {}
+    import lg_readings as lgread
+
+    b109_keys = sorted(fk for fk in fold_keys if fk[3] == syn.B)
+    if not b109_keys:
+        return {}
+    r1_out: dict[str, dict[str, object]] = {}
+    lpar_out: dict[str, dict[str, object]] = {}
+    lrand_out: dict[str, dict[str, object]] = {}
+    lall_out: dict[str, dict[str, object]] = {}
+    for gen, reg, seed, bsize in b109_keys:
+        fk_fold: FoldCacheKey = (seed, gen, reg, bsize, n_test)
+        fold = folds.get(fk_fold) if folds is not None else None
+        if fold is None:
+            fold = make_fold_for(gen, reg, seed, n_train=bsize, n_test=n_test)
+        ora = lgs.oracle_predict(fold)
+        lfa = lgread.LinearFoldArrays(
+            x_train=fold.x_train,
+            x_test=fold.x_test,
+            f_train=fold.f_train,
+            f_test=fold.f_test,
+            y_train=fold.y_train,
+            y_test=fold.y_test,
+            pred_oracle=ora,
+            regime=reg,
+        )
+        fkey = f"{gen}__{reg}__seed{seed}__b{bsize}"
+        r1 = fit_ridge_reference(fold, seed)
+        r1_out[fkey] = {
+            "status": r1.status,
+            "mse_raw": r1.mse_raw,
+            "ratio": r1.ratio,
+            "share": r1.share,
+            "diag_c": r1.diag_c,
+        }
+        all_row = lgread.fit_linear_all_row(lfa)
+        lall_out[fkey] = {
+            "mse": all_row.mse,
+            "ratio_vs_ols": all_row.ratio_vs_ols,
+            "share": all_row.share,
+            "c": all_row.c,
+        }
+        draw_sets = [
+            _cpi_neighbors_from_edges(lgs.edges_for_a3(fold, "rand", seed=seed, draw=d))
+            for d in range(lgr.DRAWS)
+        ]
+        rand_row = lgread.fit_linear_rand_row(lfa, draw_sets, row_name="L.rand")
+        lrand_out[fkey] = {
+            "mse": rand_row.mse,
+            "ratio_vs_ols": rand_row.ratio_vs_ols,
+            "share": rand_row.share,
+        }
+        inners = [make_xfit_inner_fold(fold, k, XFIT_FOLDS) for k in range(XFIT_FOLDS)]
+        per_g: dict[str, dict[str, object]] = {}
+        for g_val in ("c", "q", "m", "true", "k2", "k3"):
+            if lgr.edge_token(gen, reg, g_val, b2=False) is None:
+                continue
+            nbrs = _cpi_neighbors_from_edges(lgs.edges_for_a3(fold, g_val, seed=seed, draw=0))
+            if g_val == "true":
+                prow = lgread.fit_linear_par_row(lfa, nbrs, row_name="L.par.true")
+            else:
+                in_nbrs = [
+                    _cpi_neighbors_from_edges(lgs.edges_for_a3(inf, g_val, seed=seed, draw=0))
+                    for inf in inners
+                ]
+                prow = lgread.fit_linear_par_row(
+                    lfa, nbrs, row_name=f"L.par.{g_val}", inner_neighbors=in_nbrs
+                )
+            per_g[g_val] = {
+                "mse": prow.mse,
+                "ratio_vs_ols": prow.ratio_vs_ols,
+                "share": prow.share,
+                "c": prow.c,
+            }
+        lpar_out[fkey] = per_g
+    return {"R1": r1_out, "L.par": lpar_out, "L.rand": lrand_out, "L.all": lall_out}
+
+
 def default_package_readings_hook(ctx: Mapping[str, object]) -> dict[str, object]:
-    """Compute A3/A4 pair readings (``tie``, ``comb50``, ``comb50.arm5``, ``enc``) and ``diag_attn_perm``."""
+    """Compute A3/A4 pair readings (``tie``, ``comb50``, ``comb50.arm5``, ``enc``), model readings, and linear rows."""
     cells_meta = cast(Sequence[Mapping[str, object]], ctx["cells"])
     rows = cast(Sequence[Mapping[str, str]], ctx["rows"])
     arrays = cast(Mapping[str, np.ndarray], ctx["arrays"])
     seeds = tuple(int(s) for s in cast(Sequence[int], ctx["seeds"]))
     work_root = cast(Path | None, ctx.get("work_root"))
+    deps = cast(Mapping[str, object] | None, ctx.get("deps"))
+    folds = cast(Mapping[FoldCacheKey, lgs.GraphFold] | None, ctx.get("folds"))
+    fold_keys = cast(set[tuple[str, str, int, int]] | None, ctx.get("fold_keys"))
+    n_test = int(cast(int, ctx.get("n_test", syn.N_TEST)))
+    tier = str(ctx.get("tier", ""))
 
     by_key: dict[tuple[str, str, str, str, int, int], list[Mapping[str, str]]] = {}
     for r in rows:
@@ -9203,6 +9391,17 @@ def default_package_readings_hook(ctx: Mapping[str, object]) -> dict[str, object
     attn_perm = _collect_pkg_attn_perm_readings(rows, work_root)
     if attn_perm:
         out["diag_attn_perm"] = attn_perm
+    cf_ridge = _collect_pkg_cf_readings(rows, deps, work_root)
+    if cf_ridge:
+        out["cf.ridge"] = cf_ridge
+    xr_rows = _collect_pkg_xr_readings(rows, deps, work_root, folds, n_test)
+    if xr_rows:
+        out["H24.xr"] = xr_rows
+    if tier == "PkgJ":
+        lin_rows = _collect_pkg_linear_readings(fold_keys, folds, n_test)
+        for lk, lv in lin_rows.items():
+            if lv:
+                out[lk] = lv
     return out
 
 

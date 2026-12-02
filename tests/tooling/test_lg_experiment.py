@@ -4845,6 +4845,150 @@ class PackagePublishTests(unittest.TestCase):
                 mock_fit.assert_not_called()
                 mock_probe.assert_not_called()
 
+    def test_dev_pilot_emits_effects_and_required_coverage_readings(self) -> None:
+        # Sol HIGH 3: clean two-seed DEV_SEEDS pilot publishes frozen effects (with intervals
+        # suppressed for k < 3 and tie_status emitted) plus cf.ridge, H24.xr, R1, L.par, L.rand,
+        # L.all from default_package_readings_hook so combined package coverage passes for DEV_COMPLETE.
+        import lg_audit as lga
+        import lg_readings as lgread
+
+        h_named = lgr.package_h_named_cells()
+        j_named = lgr.package_j_named_cells()
+        h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+        j_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgJ")}
+        pkgh_sel = tuple(
+            h_by_cstr[lgr.canonical_string(lgr.canonicalize(h_named[n]))]
+            for n in ("H*", "H24.xs", "v1+G=t")
+        )
+        pkgj_sel = tuple(
+            j_by_cstr[lgr.canonical_string(lgr.canonicalize(j_named[n]))]
+            for n in ("A11.G=c", "A11.G=t")
+        )
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            pkgh_cells, pkgj_cells, folds, mc = _seed_package_fixture(
+                work, seeds=lgs.DEV_SEEDS, pkgh_cells=pkgh_sel, pkgj_cells=pkgj_sel
+            )
+            # Attach realistic model readings.json (cf + diag_attn_perm) to one H* checkpoint,
+            # matching what default_model_readings_hook writes during a real fit.
+            hstar_pair = lgr.cell_fit_keys(h_named["H*"], "screened", "moderate", sample_size=syn.B)
+            assert hstar_pair is not None
+            hstar_u = lge._bind_unit(
+                lge.work_unit_for_fit_key(hstar_pair[0][0], lgs.DEV_SEEDS[0]),
+                syn.DEFAULT_FIT_CONFIG,
+                _N_TEST_TINY,
+            )
+            hstar_cdir = lge.checkpoint_dir(work, lge.key_digest(hstar_u, lge.machine_class_id(mc)))
+            r_bytes = (
+                json.dumps(
+                    {
+                        "cf": {"cf.loo": {"selected_alpha": 1.0, "mse": 0.5, "ratio_vs_ols": 0.9}},
+                        "diag_attn_perm": {
+                            "status": "ok",
+                            "mse_change": 0.01,
+                            "n_eligible_groups": 2,
+                            "n_eligible_edges": 4,
+                        },
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            ).encode("utf-8")
+            (hstar_cdir / "readings.json").write_bytes(r_bytes)
+            m_obj = json.loads((hstar_cdir / "meta.json").read_text(encoding="utf-8"))
+            m_obj["readings_sha256"] = hashlib.sha256(r_bytes).hexdigest()
+            (hstar_cdir / "meta.json").write_text(json.dumps(m_obj, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+            t1_dir = root / "t1_bundle"
+            a3_dir = root / "t1_a3"
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, lgs.DEV_SEEDS)
+            lge.seal_t1_a3_manifest(
+                t1_dir, a3_dir, work_root=work, seeds=lgs.DEV_SEEDS, n_test=_N_TEST_TINY
+            )
+            a3_mpath = a3_dir / "t1_a3_manifest.json"
+
+            pkgh_out = root / "pkgh"
+            m_h = lge.publish_package(
+                "PkgH", work, pkgh_out,
+                seeds=lgs.DEV_SEEDS, cells=pkgh_cells,
+                t1_a3_manifest=a3_mpath, machine_class=mc, n_test=_N_TEST_TINY, fold_cache=folds,
+            )
+            pkgj_out = root / "pkgj"
+            m_j = lge.publish_package(
+                "PkgJ", work, pkgj_out,
+                seeds=lgs.DEV_SEEDS, cells=pkgj_cells,
+                t1_a3_manifest=a3_mpath, prior_manifests={"PkgH": pkgh_out / "manifest.json"},
+                machine_class=mc, n_test=_N_TEST_TINY, fold_cache=folds,
+            )
+            # 1. Effects evaluated on DEV_SEEDS with k=2, intervals suppressed, tie_status emitted.
+            for tier_m in (m_h, m_j):
+                es = tier_m["effects_summary"]
+                self.assertGreater(es["n_evaluated"], 0)  # type: ignore[index]
+                obs_two = [
+                    rec for rec in es["evaluated"].values() if rec["n_seeds"] == 2  # type: ignore[index, union-attr]
+                ]
+                self.assertGreater(len(obs_two), 0)
+                for rec in es["evaluated"].values():  # type: ignore[index, union-attr]
+                    if rec["status"] == lgread.STATUS_IDENTITY_ZERO:
+                        self.assertEqual(rec["mean"], 0.0)
+                    else:
+                        self.assertEqual(rec["status"], lgread.STATUS_NOT_EVALUABLE)
+                        self.assertIsNone(rec["ci_low"])
+                        self.assertIsNone(rec["ci_high"])
+                    self.assertIn(
+                        rec["tie_status"],
+                        ("ok", "not_evaluable_all_tied", "not_evaluable", "not_applicable", "pending"),
+                    )
+                self.assertTrue(
+                    all(rec["tie_status"] in ("ok", "not_evaluable_all_tied") for rec in obs_two)
+                )
+
+            # 2. Required publication readings emitted by default_package_readings_hook.
+            rs_h = m_h["readings_summary"]
+            rs_j = m_j["readings_summary"]
+            self.assertTrue(rs_h.get("cf.ridge"))  # type: ignore[union-attr]
+            self.assertTrue(rs_h.get("H24.xr"))  # type: ignore[union-attr]
+            self.assertTrue(rs_h.get("diag_attn_perm"))  # type: ignore[union-attr]
+            for lin_key in ("R1", "L.par", "L.rand", "L.all"):
+                self.assertTrue(rs_j.get(lin_key), f"missing {lin_key} in PkgJ readings_summary")  # type: ignore[union-attr]
+
+            # 3. Both 2-seed dev bundles pass full package audit.
+            lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work)
+            lga.audit_package_bundle(
+                pkgj_out, t1_a3_manifest_path=a3_mpath, prior_bundle_dirs={"PkgH": pkgh_out}, work_root=work
+            )
+
+            # 4. Combined coverage passes using full registry cells + the exact dev readings/effects produced.
+            cov_h, cov_j = root / "cov_h", root / "cov_j"
+            cov_h.mkdir()
+            cov_j.mkdir()
+            shutil.copy2(pkgh_out / "effects.json", cov_h / "effects.json")
+            shutil.copy2(pkgj_out / "effects.json", cov_j / "effects.json")
+            h_full_cells = [lge._pkg_cell_spec_dict(c) for t in ("PkgH", "PkgH-B") for _, c in lgr.iter_tier(t)]
+            j_full_cells = [lge._pkg_cell_spec_dict(c) for _, c in lgr.iter_tier("PkgJ")]
+            (cov_h / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "cells": h_full_cells,
+                        "readings_summary": rs_h,
+                        "effects_summary": m_h["effects_summary"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (cov_j / "manifest.json").write_text(
+                json.dumps(
+                    {
+                        "cells": j_full_cells,
+                        "readings_summary": rs_j,
+                        "effects_summary": m_j["effects_summary"],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            lga.audit_package_coverage(cov_h, cov_j)
+
     def test_head_only_by_anchor(self) -> None:
         h_named = lgr.package_h_named_cells()
         h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
