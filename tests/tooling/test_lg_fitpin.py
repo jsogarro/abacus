@@ -1,6 +1,7 @@
 """TDD tests for fit-revision pin manifest, refit-check receipt, publish/audit acceptance, and worker protection."""
 from __future__ import annotations
 
+import csv
 import hashlib
 import json
 from pathlib import Path
@@ -1866,6 +1867,222 @@ class FitRevisionPinTests(unittest.TestCase):
                     live_t1_reg_sha=reg_sha,
                     live_a4_reg_sha=a4_reg_sha,
                 )
+
+    def test_failed_error_cell_publish_audit_and_refit_check(self) -> None:
+        """Real failed_error cell (H*.E=dir on screened/nonlin): publish, audit, tamper check, and refit-check."""
+        from tests.tooling.test_lg_experiment import (
+            _N_TEST_TINY,
+            _seed_package_fixture,
+            _write_minimal_t1_bundle_manifest,
+        )
+        exp_n_test = _N_TEST_TINY
+
+        target_cstr = "X.dir.lin.s0.t.x.a1.gat.d16.h1.b2.e1.u0.rjt.n0.z.t0.p0.r0"
+        h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+        h_named = lgr.package_h_named_cells()
+        fail_cell = h_by_cstr[target_cstr]
+        h_star = h_by_cstr[lgr.canonical_string(lgr.canonicalize(h_named["H*"]))]
+        seeds = lgs.CONFIRM_SEEDS
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            t1_dir = root / "t1_bundle"
+            a3_dir = root / "t1_a3"
+            _, _, folds, mc = _seed_package_fixture(
+                work, seeds=seeds, pkgh_cells=(fail_cell, h_star), pkgj_cells=()
+            )
+            mc_id = lge.machine_class_id(mc)
+
+            # Fit H*.E=dir with the real fitter on screened & nonlin across all 10 CONFIRM_SEEDS.
+            real_failed_units: list[lge.WorkUnit] = []
+            for gen in ("screened", "nonlin"):
+                for reg in lgr.REGIMES:
+                    pair = lgr.cell_fit_keys(fail_cell.levels, gen, reg, sample_size=syn.B)
+                    assert pair is not None
+                    fk = pair[0][0]
+                    for s in seeds:
+                        u = lge._bind_unit(
+                            lge.work_unit_for_fit_key(fk, s, levels=fail_cell.levels), None, exp_n_test
+                        )
+                        cdir = lge.checkpoint_dir(work, lge.key_digest(u, mc_id))
+                        if cdir.exists():
+                            shutil.rmtree(cdir)
+                        real_failed_units.append(u)
+            lge.run_work_units(
+                real_failed_units, work, cfg=None, n_test=exp_n_test, machine_class=mc, fold_cache=folds
+            )
+
+            # Confirm all 60 real fits failed with ValueError at epoch 1 and capture real pred_ols_start per fold.
+            real_ols_by_fold: dict[tuple[str, str, int, int], np.ndarray] = {}
+            failed_digests: list[str] = []
+            for u in real_failed_units:
+                d = lge.key_digest(u, mc_id)
+                failed_digests.append(d)
+                cdir = lge.checkpoint_dir(work, d)
+                r_obj = json.loads((cdir / "row.json").read_text(encoding="utf-8"))
+                self.assertEqual(r_obj["status"], "failed_error")
+                self.assertEqual(r_obj["error_type"], "ValueError")
+                self.assertEqual(r_obj["epoch_failed"], 1)
+                self.assertIsNone(r_obj["trained_sha"])
+                self.assertFalse((cdir / "readings.json").exists())
+                with np.load(cdir / "arrays.npz", allow_pickle=False) as npz:
+                    real_ols_by_fold[(u.generator, u.regime, u.seed, u.n_train)] = npz["pred_ols_start"].copy()
+
+            # Align synthetic sibling checkpoints on screened/nonlin folds to the real float32 pred_ols_start.
+            for mfile in (work / "checkpoints").rglob("meta.json"):
+                cdir = mfile.parent
+                row_obj = json.loads((cdir / "row.json").read_text(encoding="utf-8"))
+                if row_obj["status"] != "ok":
+                    continue
+                meta_obj = json.loads(mfile.read_text(encoding="utf-8"))
+                fid = (row_obj["generator"], row_obj["regime"], int(row_obj["seed"]), int(meta_obj["n_train"]))
+                if fid not in real_ols_by_fold:
+                    continue
+                with np.load(cdir / "arrays.npz", allow_pickle=False) as npz:
+                    arrs = {k: npz[k].copy() for k in npz.files}
+                arrs["pred_ols_start"] = real_ols_by_fold[fid]
+                sc = lge._score_metrics(
+                    lge._ScoreInputs(
+                        row_obj["regime"],
+                        arrs["y_test"],
+                        arrs["pred_ols_start"],
+                        arrs["pred_oracle"],
+                        arrs["pred_raw"],
+                        arrs["pred_calibrated"],
+                    )
+                )
+                for field in (
+                    "mse_raw",
+                    "mse_calibrated",
+                    "mse_ols_start",
+                    "mse_oracle",
+                    "ratio",
+                    "ratio_calibrated",
+                    "share",
+                    "share_calibrated",
+                ):
+                    row_obj[field] = getattr(sc, field)
+                rb = (json.dumps(row_obj, sort_keys=True, indent=2) + "\n").encode("utf-8")
+                ab = lge._arrays_to_npz_bytes(arrs)
+                (cdir / "row.json").write_bytes(rb)
+                (cdir / "arrays.npz").write_bytes(ab)
+                meta_obj["row_sha256"] = hashlib.sha256(rb).hexdigest()
+                meta_obj["arrays_sha256"] = hashlib.sha256(ab).hexdigest()
+                mfile.write_text(json.dumps(meta_obj, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, seeds)
+            lge.seal_t1_a3_manifest(t1_dir, a3_dir, work_root=work, seeds=seeds, n_test=exp_n_test)
+            a3_mpath = a3_dir / "t1_a3_manifest.json"
+
+            # 1. Publish PkgH with H*.E=dir failed on all 10 seeds on screened & nonlin.
+            pkgh_out = root / "pkgh_out"
+            man = lge.publish_package(
+                "PkgH",
+                work,
+                pkgh_out,
+                seeds=seeds,
+                cells=(fail_cell, h_star),
+                t1_a3_manifest=a3_mpath,
+                machine_class=mc,
+                n_test=exp_n_test,
+                fold_cache=folds,
+            )
+            self.assertEqual(man["verdicts"][target_cstr]["gates"], {"X-M": "failed_fit", "X-S": "failed_fit", "X-N": "failed_fit"})
+            self.assertFalse(man["verdicts"][target_cstr]["exploratory_supported"])
+            for gen in ("screened", "nonlin"):
+                self.assertEqual(man["verdicts"][target_cstr]["per_generator"][gen]["X-M"], "failed_fit")
+                for reg in lgr.REGIMES:
+                    eid = f"PkgH:h_variant:H*.E=dir_vs_H*:{gen}:{reg}"
+                    eff_rec = man["effects_summary"]["evaluated"][eid]
+                    self.assertEqual(eff_rec["status"], "failed_fit")
+                    self.assertEqual(eff_rec["n_failed_seeds"], len(seeds))
+                    self.assertEqual(eff_rec["n_seeds"], 0)
+            with (pkgh_out / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+                failed_csv_rows = [r for r in csv.DictReader(fh) if r["status"] == "failed_error"]
+            self.assertEqual(len(failed_csv_rows), 60)
+            self.assertTrue(all(r["error_type"] == "ValueError" and r["epoch_failed"] == "1" for r in failed_csv_rows))
+            readings = json.loads((pkgh_out / "readings.json").read_text(encoding="utf-8"))
+            self.assertEqual(
+                readings["pair_readings"][target_cstr]["screened"]["moderate"][str(seeds[0])],
+                {"status": "failed_fit"},
+            )
+
+            # 2. Audit passes on the genuine bundle + work_root.
+            lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            # 3. Post-seal tampering of failed_error status/error_type/epoch_failed on disk fails audit.
+            sample_fd = failed_digests[0]
+            for field, new_val, update_meta_status in (
+                ("status", "failed_nonfinite", True),
+                ("error_type", "RuntimeError", False),
+                ("epoch_failed", 2, False),
+            ):
+                bad_work = root / f"bad_work_{field}"
+                shutil.copytree(work, bad_work)
+                cdir = lge.checkpoint_dir(bad_work, sample_fd)
+                r_obj = json.loads((cdir / "row.json").read_text(encoding="utf-8"))
+                r_obj[field] = new_val
+                rb = (json.dumps(r_obj, sort_keys=True, indent=2) + "\n").encode("utf-8")
+                (cdir / "row.json").write_bytes(rb)
+                m_obj = json.loads((cdir / "meta.json").read_text(encoding="utf-8"))
+                if update_meta_status:
+                    m_obj["status"] = new_val
+                m_obj["row_sha256"] = hashlib.sha256(rb).hexdigest()
+                (cdir / "meta.json").write_text(json.dumps(m_obj, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+                with self.assertRaises(lga.AuditError):
+                    lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=bad_work)
+
+            # 4. refit-check sampling real failed_error checkpoints reproduces the exact same failure.
+            work_rf = root / "work_rf"
+            lge.run_work_units(
+                real_failed_units, work_rf, cfg=None, n_test=exp_n_test, machine_class=mc, fold_cache=folds
+            )
+            _retag_work_dir_to_pinned(work_rf)
+            rf_out = root / "refit_out"
+            receipt, _ = lgfp.run_refit_check(
+                work_rf,
+                rf_out,
+                sample_size=50,
+                rng_seed=3,
+                workers=2,
+                machine_class=mc,
+                fold_cache=folds,
+            )
+            self.assertTrue(receipt["passed"])
+            failed_entries = [e for e in receipt["results"] if e["stored_status"] == "failed_error"]
+            self.assertEqual(len(failed_entries), 50)
+            self.assertTrue(all(e["live_status"] == "failed_error" and e["passed"] is True for e in failed_entries))
+            pin = lgfp.verify_refit_check_receipt(
+                rf_out / "fit_revision_manifest.json",
+                rf_out / "refit_check_receipt.json",
+                work_root=work_rf,
+                machine_class_id=mc_id,
+                live_script_hashes=lge.script_source_hashes(),
+            )
+            self.assertEqual(pin.manifest.checkpoint_count, 60)
+
+            # Tampering stored error_type on a sampled failed_error checkpoint fails refit-check.
+            work_rf_bad = root / "work_rf_bad"
+            shutil.copytree(work_rf, work_rf_bad)
+            tamper_kd = str(receipt["sampled_key_digests"][0])
+            tcdir = lge.checkpoint_dir(work_rf_bad, tamper_kd)
+            tr_obj = json.loads((tcdir / "row.json").read_text(encoding="utf-8"))
+            tr_obj["error_type"] = "RuntimeError"
+            trb = (json.dumps(tr_obj, sort_keys=True, indent=2) + "\n").encode("utf-8")
+            (tcdir / "row.json").write_bytes(trb)
+            tm_obj = json.loads((tcdir / "meta.json").read_text(encoding="utf-8"))
+            tm_obj["row_sha256"] = hashlib.sha256(trb).hexdigest()
+            (tcdir / "meta.json").write_text(json.dumps(tm_obj, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            bad_rec, _ = lgfp.run_refit_check(
+                work_rf_bad,
+                root / "refit_out_bad",
+                sample_size=50,
+                rng_seed=3,
+                machine_class=mc,
+                fold_cache=folds,
+            )
+            self.assertFalse(bad_rec["passed"])
 
 
 if __name__ == "__main__":

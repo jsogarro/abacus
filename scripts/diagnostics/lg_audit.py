@@ -2576,7 +2576,7 @@ def _verify_one_work_checkpoint_row(
         if r["owner_tier"] == tier:
             raise AuditError(f"post-seal checkpoint corruption for key {d}: checkpoint directory missing")
         return
-    meta, _, ckpt_arr = (
+    meta, ckpt_row, ckpt_arr = (
         ckpt_loader(d) if callable(ckpt_loader) else _load_verified_checkpoint(wpath, d)
     )
     _check_audit_ckpt_provenance(manifest, meta, fit_pin)
@@ -2593,12 +2593,23 @@ def _verify_one_work_checkpoint_row(
     )
     if meta.get("fold_sha256") != r["fold_sha256"]:
         raise AuditError(f"post-seal checkpoint corruption for key {d}: fold_sha256 mismatch")
+    if meta.get("status") != r["status"] or ckpt_row.get("status") != r["status"]:
+        raise AuditError(
+            f"post-seal checkpoint corruption for key {d}: checkpoint status disagrees with sealed bundle"
+        )
     if r["status"] == "ok":
         pub_pred = np.asarray(npz[_pkg_array_key(r, "pred_raw")])
         ckpt_pred = ckpt_arr.get("pred_raw")
         if ckpt_pred is None or not np.array_equal(pub_pred, ckpt_pred):
             raise AuditError(
                 f"post-seal checkpoint corruption for key {d}: checkpoint pred_raw disagrees with sealed bundle"
+            )
+    else:
+        exp_err = "" if ckpt_row.get("error_type") is None else str(ckpt_row.get("error_type"))
+        exp_ep = "" if ckpt_row.get("epoch_failed") is None else str(ckpt_row.get("epoch_failed"))
+        if r.get("error_type", "") != exp_err or r.get("epoch_failed", "") != exp_ep:
+            raise AuditError(
+                f"post-seal checkpoint corruption for key {d}: failure metadata disagrees with sealed bundle"
             )
 
 
