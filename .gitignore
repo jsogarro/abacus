@@ -29,6 +29,7 @@
 !/scripts/diagnostics/lg_fleet.py
 !/scripts/diagnostics/lg_readings.py
 !/scripts/diagnostics/lg_experiment.py
+!/scripts/diagnostics/lg_fitpin.py
 !/scripts/diagnostics/lg_models.py
 !/scripts/diagnostics/lg_synthetic.py
 !/scripts/pre_push_check.py

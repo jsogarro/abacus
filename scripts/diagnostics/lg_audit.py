@@ -361,6 +361,18 @@ def _check_manifest_digests_and_files(bundle_dir: Path, manifest: Mapping[str, o
             raise AuditError(f"file_sha256 mismatch for {fname}")
 
 
+def _verify_bundle_fit_pin(manifest: Mapping[str, object]) -> None:
+    this_dir = str(Path(__file__).resolve().parent)
+    if this_dir not in sys.path:
+        sys.path.insert(0, this_dir)
+    import lg_fitpin as lgfp
+
+    try:
+        lgfp.verify_manifest_fit_pin_record(manifest)
+    except lgfp.FitPinError as exc:
+        raise AuditError(str(exc)) from exc
+
+
 def _check_manifest_and_markers(
     bundle_dir: Path, *, allow_incomplete: bool
 ) -> dict[str, object]:
@@ -370,6 +382,7 @@ def _check_manifest_and_markers(
     manifest = cast(dict[str, object], json.loads(mpath.read_text(encoding="utf-8")))
     _check_manifest_markers(bundle_dir, manifest, allow_incomplete=allow_incomplete)
     _check_manifest_digests_and_files(bundle_dir, manifest)
+    _verify_bundle_fit_pin(manifest)
     return manifest
 
 
@@ -1324,6 +1337,7 @@ def _check_pkg_manifest_and_files(
     if not str(manifest.get("t1_a3_manifest_sha256", "")).strip():
         raise AuditError("package manifest missing t1_a3_manifest_sha256")
     _check_pkg_files_and_priors(bundle_dir, manifest, tier)
+    _verify_bundle_fit_pin(manifest)
     return manifest
 
 
@@ -2378,6 +2392,8 @@ def _verify_one_work_checkpoint_row(
     mc_id: str,
     t1_key_map: Mapping[str, Mapping[str, object]] | None,
     ckpt_loader: object | None = None,
+    manifest: Mapping[str, object] | None = None,
+    fit_pin: object | None = None,
 ) -> None:
     d = r["key_digest"]
     row_s, expected_fk, _ = _expected_fit_keys_for_row(r)
@@ -2393,6 +2409,18 @@ def _verify_one_work_checkpoint_row(
     meta, _, ckpt_arr = (
         ckpt_loader(d) if callable(ckpt_loader) else _load_verified_checkpoint(wpath, d)
     )
+    if manifest is not None:
+        this_dir = str(Path(__file__).resolve().parent)
+        if this_dir not in sys.path:
+            sys.path.insert(0, this_dir)
+        import lg_fitpin as lgfp
+
+        try:
+            lgfp.verify_audit_checkpoint_provenance(
+                manifest, meta, cast(lgfp.VerifiedFitPin | None, fit_pin)
+            )
+        except lgfp.FitPinError as exc:
+            raise AuditError(str(exc)) from exc
     y_len = int(np.asarray(npz[_pkg_array_key(r, "y_test")]).size)
     _authenticate_checkpoint_identity(
         meta,
@@ -2422,6 +2450,7 @@ def _verify_pkg_shrunk_and_checkpoints(
     work_root: Path | None,
     *,
     t1_a3_manifest_path: Path | None = None,
+    fit_pin: object | None = None,
 ) -> None:
     deps = cast(Mapping[str, object], manifest.get("dependencies", {}))
     shrunk_deps = [
@@ -2494,7 +2523,15 @@ def _verify_pkg_shrunk_and_checkpoints(
                 continue
             checked_rows.add(r_id)
             _verify_one_work_checkpoint_row(
-                wpath, r, tier, npz, mc_id=mc_id, t1_key_map=t1_key_map, ckpt_loader=_get_ckpt
+                wpath,
+                r,
+                tier,
+                npz,
+                mc_id=mc_id,
+                t1_key_map=t1_key_map,
+                ckpt_loader=_get_ckpt,
+                manifest=manifest,
+                fit_pin=fit_pin,
             )
 
 
@@ -2918,10 +2955,26 @@ def audit_package_bundle(
     prior_bundle_dirs: Mapping[str, Path] | None = None,
     work_root: Path | None = None,
     allow_incomplete: bool = False,
+    fit_revision_manifest: Path | None = None,
+    refit_check_receipt: Path | None = None,
 ) -> AuditReport:
     """Independently verify a published A4 exploratory package bundle."""
     root = Path(bundle_dir)
     manifest = _check_pkg_manifest_and_files(root, allow_incomplete=allow_incomplete)
+    this_dir = str(Path(__file__).resolve().parent)
+    if this_dir not in sys.path:
+        sys.path.insert(0, this_dir)
+    import lg_fitpin as lgfp
+
+    try:
+        fit_pin = lgfp.resolve_fit_pin_for_audit(
+            manifest,
+            work_root=work_root,
+            manifest_path=fit_revision_manifest,
+            receipt_path=refit_check_receipt,
+        )
+    except lgfp.FitPinError as exc:
+        raise AuditError(str(exc)) from exc
     _verify_pkg_external_citations(
         manifest,
         t1_a3_manifest_path=t1_a3_manifest_path,
@@ -2936,7 +2989,12 @@ def audit_package_bundle(
     )
     _audit_verify_pkg_dependencies(manifest, rows)
     _verify_pkg_shrunk_and_checkpoints(
-        root, manifest, rows, work_root, t1_a3_manifest_path=t1_a3_manifest_path
+        root,
+        manifest,
+        rows,
+        work_root,
+        t1_a3_manifest_path=t1_a3_manifest_path,
+        fit_pin=fit_pin,
     )
     _verify_pkg_pair_readings(root, manifest, rows)
     _verify_pkg_effects(root, manifest, rows, prior_bundle_dirs)

@@ -49,6 +49,7 @@ from abacus_core.model.tensors import OBSERVED  # noqa: E402
 import d066_leakdown as leak  # noqa: E402
 import d066_paired as paired  # noqa: E402
 import d066_synthetic as syn  # noqa: E402
+import lg_fitpin as lgfp  # noqa: E402
 import lg_models as lgm  # noqa: E402
 import lg_readings as lgread  # noqa: E402
 import lg_registry as lgr  # noqa: E402
@@ -2643,6 +2644,7 @@ class _ExpectedCheckpoint:
     fit_config: Mapping[str, object]
     n_train: int
     n_test: int
+    fit_pin: lgfp.VerifiedFitPin | None = None
 
 
 def _check_meta_integrity(
@@ -2676,11 +2678,16 @@ def _check_meta_integrity(
 def _check_meta_provenance(
     meta: Mapping[str, object], expected: _ExpectedCheckpoint
 ) -> tuple[str, str | None]:
+    if (
+        meta.get("registry_sha256") == expected.registry_sha
+        and meta.get("script_hashes") == dict(expected.script_hashes)
+    ):
+        return "valid", None
+    if expected.fit_pin is not None and expected.fit_pin.matches_checkpoint_provenance(meta):
+        return "valid", None
     if meta.get("registry_sha256") != expected.registry_sha:
         return "stale_registry", "registry_sha256 mismatch"
-    if meta.get("script_hashes") != dict(expected.script_hashes):
-        return "stale_registry", "script_hashes mismatch"
-    return "valid", None
+    return "stale_registry", "script_hashes mismatch"
 
 
 def _read_and_check_dir(cdir: Path, expected: _ExpectedCheckpoint) -> tuple[str, str | None]:
@@ -2912,9 +2919,21 @@ class InspectCheckpointsKwargs(TypedDict, total=False):
     cfg: syn.FitConfig | None
     n_test: int | None
     fold_cache: Mapping[FoldCacheKey, lgs.GraphFold] | None
+    fit_revision_manifest: Path | None
+    refit_check_receipt: Path | None
+    _fit_pin: lgfp.VerifiedFitPin | None
 
 
-_INSPECT_KWARGS = frozenset({"registry", "machine_class", "cfg", "n_test", "fold_cache"})
+_INSPECT_KWARGS = frozenset({
+    "registry",
+    "machine_class",
+    "cfg",
+    "n_test",
+    "fold_cache",
+    "fit_revision_manifest",
+    "refit_check_receipt",
+    "_fit_pin",
+})
 
 
 def inspect_checkpoints(
@@ -2937,6 +2956,16 @@ def inspect_checkpoints(
     app_sha = applicability_sha256(build_applicability(registry))
     a4_reg_sha = _a4_registry_sha256(reg_sha, app_sha)
     s_hashes = script_source_hashes()
+    fit_pin = lgfp.resolve_fit_pin_for_publish(
+        work_root=Path(work_root),
+        machine_class_id=mc_id,
+        live_script_hashes=s_hashes,
+        live_t1_reg_sha=reg_sha,
+        live_a4_reg_sha=a4_reg_sha,
+        manifest_path=kwargs.get("fit_revision_manifest"),
+        receipt_path=kwargs.get("refit_check_receipt"),
+        preverified=kwargs.get("_fit_pin"),
+    )
     spec_by_name = {s.name: s for s in registry}
     ok_count = 0
     failed_count = 0
@@ -2961,6 +2990,7 @@ def inspect_checkpoints(
                 asdict(unit.fit_config),
                 unit.n_train,
                 unit.n_test,
+                fit_pin=fit_pin,
             )
             state, reason = _read_and_check_dir(cdir, expected)
             if state != "valid":
@@ -3677,6 +3707,7 @@ class _ExecEnv:
     dispatch_tier: str | None = None
     assignment_table: object | None = None
     box_id: str | None = None
+    fit_pin: lgfp.VerifiedFitPin | None = None
 
 
 def _fold_cache_key(unit: WorkUnit, n_test: int | None = None) -> FoldCacheKey:
@@ -3696,6 +3727,8 @@ def _write_prefit_fold_record(
     seed: int,
     dims: tuple[int, int],
     script_hashes: Mapping[str, str] | None = None,
+    *,
+    fit_pin: lgfp.VerifiedFitPin | None = None,
 ) -> None:
     target = _fold_record_path(work_root, fold.generator, fold.kind, seed, dims)
     hashes = script_source_hashes() if script_hashes is None else dict(script_hashes)
@@ -3705,7 +3738,10 @@ def _write_prefit_fold_record(
             existing = json.loads(target.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             existing = None
-        if isinstance(existing, Mapping) and existing.get("script_hashes") == hashes:
+        if isinstance(existing, Mapping) and (
+            existing.get("script_hashes") == hashes
+            or (fit_pin is not None and fit_pin.matches_script_hashes(existing.get("script_hashes")))
+        ):
             if existing.get("row") == row:
                 return
             raise CorruptCheckpointError(
@@ -3731,7 +3767,7 @@ def _get_fold(env: _ExecEnv, unit: WorkUnit) -> lgs.GraphFold:
         )
         env.fold_cache[fk] = fold
     _write_prefit_fold_record(
-        env.work_root, fold, unit.seed, (unit.n_train, unit.n_test), env.script_hashes
+        env.work_root, fold, unit.seed, (unit.n_train, unit.n_test), env.script_hashes, fit_pin=env.fit_pin
     )
     return fold
 
@@ -3767,6 +3803,7 @@ def _expected_for_unit(env: _ExecEnv, eff_unit: WorkUnit, fold_sha: str) -> _Exp
         fit_config=asdict(eff_unit.fit_config),
         n_train=eff_unit.n_train,
         n_test=eff_unit.n_test,
+        fit_pin=env.fit_pin,
     )
 
 
@@ -3978,7 +4015,7 @@ def _probe_existing_checkpoint(
     state, reason = _read_and_check_dir(cdir, expected)
     if state == "valid":
         return "skipped_committed", None
-    if state == "corrupt":
+    if state == "corrupt" or (expected.fit_pin is not None and state == "stale_registry"):
         return "corrupt", f"{expected.digest}:{reason}"
     return None
 
@@ -4052,6 +4089,9 @@ class RunWorkUnitsKwargs(TypedDict, total=False):
     dispatch_tier: str | None
     assignment_table: object | None
     box_id: str | None
+    fit_revision_manifest: Path | None
+    refit_check_receipt: Path | None
+    _fit_pin: lgfp.VerifiedFitPin | None
 
 
 _RUN_WORK_KWARGS = frozenset({
@@ -4066,6 +4106,9 @@ _RUN_WORK_KWARGS = frozenset({
     "dispatch_tier",
     "assignment_table",
     "box_id",
+    "fit_revision_manifest",
+    "refit_check_receipt",
+    "_fit_pin",
 })
 
 
@@ -4135,6 +4178,17 @@ def run_work_units(
     reg_sha = lgm.registry_sha256(registry)
     app_sha = applicability_sha256(app)
     a4_reg_sha = _a4_registry_sha256(reg_sha, app_sha)
+    s_hashes = script_source_hashes()
+    fit_pin = lgfp.resolve_fit_pin_for_worker(
+        work_root=Path(work_root),
+        machine_class_id=mc_id,
+        live_script_hashes=s_hashes,
+        live_t1_reg_sha=reg_sha,
+        live_a4_reg_sha=a4_reg_sha,
+        manifest_path=kwargs.get("fit_revision_manifest"),
+        receipt_path=kwargs.get("refit_check_receipt"),
+        preverified=kwargs.get("_fit_pin"),
+    )
     env = _ExecEnv(
         work_root=Path(work_root),
         mc=mc,
@@ -4143,7 +4197,7 @@ def run_work_units(
         spec_by_name={s.name: s for s in registry},
         reg_sha=reg_sha,
         app_sha=app_sha,
-        script_hashes=script_source_hashes(),
+        script_hashes=s_hashes,
         fold_cache={} if fold_cache is None else fold_cache,
         inner_fold_cache={},
         after_stage_hook=after_stage_hook,
@@ -4154,6 +4208,7 @@ def run_work_units(
         dispatch_tier=dispatch_tier,
         assignment_table=assignment_table,
         box_id=box_id,
+        fit_pin=fit_pin,
     )
 
     executed = skipped_committed = skipped_held = 0
@@ -4195,11 +4250,12 @@ type _WorkerPayload = tuple[
     str | None,
     object | None,
     str | None,
+    lgfp.VerifiedFitPin | None,
 ]
 
 
 def _worker_proc(summary_path: Path, payload: _WorkerPayload) -> None:
-    units, work_root, registry, cfg, n_test, mc, rep_auth, dispatch_tier, assign_tbl, box_id = payload
+    units, work_root, registry, cfg, n_test, mc, rep_auth, dispatch_tier, assign_tbl, box_id, fit_pin = payload
     syn.configure_cpu()
     summary = run_work_units(
         units,
@@ -4212,6 +4268,7 @@ def _worker_proc(summary_path: Path, payload: _WorkerPayload) -> None:
         dispatch_tier=dispatch_tier,
         assignment_table=assign_tbl,
         box_id=box_id,
+        _fit_pin=fit_pin,
     )
     tmp_path = summary_path.with_suffix(f".tmp-{os.getpid()}")
     tmp_path.write_text(
@@ -4275,6 +4332,8 @@ class RunWorkersKwargs(TypedDict, total=False):
     dispatch_tier: str | None
     assignment_table: object | None
     box_id: str | None
+    fit_revision_manifest: Path | None
+    refit_check_receipt: Path | None
 
 
 _RUN_WORKERS_KWARGS = frozenset({
@@ -4287,6 +4346,8 @@ _RUN_WORKERS_KWARGS = frozenset({
     "dispatch_tier",
     "assignment_table",
     "box_id",
+    "fit_revision_manifest",
+    "refit_check_receipt",
 })
 
 
@@ -4323,6 +4384,17 @@ def run_workers(
 
     wpath = Path(work_root)
     mc_id = machine_class_id(mc)
+    reg_sha = lgm.registry_sha256(registry)
+    app_sha = applicability_sha256(build_applicability(registry))
+    fit_pin = lgfp.resolve_fit_pin_for_worker(
+        work_root=wpath,
+        machine_class_id=mc_id,
+        live_script_hashes=script_source_hashes(),
+        live_t1_reg_sha=reg_sha,
+        live_a4_reg_sha=_a4_registry_sha256(reg_sha, app_sha),
+        manifest_path=kwargs.get("fit_revision_manifest"),
+        receipt_path=kwargs.get("refit_check_receipt"),
+    )
     unit_tuple = tuple(_bind_unit(u, cfg, n_test) for u in units)
     _authorize_work_batch(
         unit_tuple,
@@ -4343,12 +4415,25 @@ def run_workers(
                 dispatch_tier=dispatch_tier,
                 assignment_table=assign_tbl,
                 box_id=box_id,
+                _fit_pin=fit_pin,
             )
         ]
     else:
         summaries = _spawn_workers(
             workers,
-            (unit_tuple, wpath, registry, cfg, n_test, mc, rep_auth, dispatch_tier, assign_tbl, box_id),
+            (
+                unit_tuple,
+                wpath,
+                registry,
+                cfg,
+                n_test,
+                mc,
+                rep_auth,
+                dispatch_tier,
+                assign_tbl,
+                box_id,
+                fit_pin,
+            ),
         )
 
     executed = sum(s.executed for s in summaries)
@@ -4357,7 +4442,7 @@ def run_workers(
     corrupt_items: list[tuple[str, str]] = [item for s in summaries for item in s.corrupt]
 
     inspection = inspect_checkpoints(
-        unit_tuple, wpath, registry=registry, machine_class=mc, cfg=cfg, n_test=n_test
+        unit_tuple, wpath, registry=registry, machine_class=mc, cfg=cfg, n_test=n_test, _fit_pin=fit_pin
     )
     while inspection.missing_keys:
         missing_set = set(inspection.missing_keys)
@@ -4373,13 +4458,14 @@ def run_workers(
             dispatch_tier=dispatch_tier,
             assignment_table=assign_tbl,
             box_id=box_id,
+            _fit_pin=fit_pin,
         )
         executed += retry_summary.executed
         skipped_committed += retry_summary.skipped_committed
         skipped_held += retry_summary.skipped_held
         corrupt_items.extend(retry_summary.corrupt)
         inspection = inspect_checkpoints(
-            unit_tuple, wpath, registry=registry, machine_class=mc, cfg=cfg, n_test=n_test
+            unit_tuple, wpath, registry=registry, machine_class=mc, cfg=cfg, n_test=n_test, _fit_pin=fit_pin
         )
         if retry_summary.executed == 0 and retry_summary.skipped_committed == 0:
             break
@@ -4409,7 +4495,9 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         description="Light-graph synthetic experiment runner (T1 and A4 package execution, parity and publish)",
         allow_abbrev=False,
     )
-    parser.add_argument("--experiment", choices=("parity", "matrix", "run", "publish"), required=True)
+    parser.add_argument(
+        "--experiment", choices=("parity", "matrix", "run", "publish", "refit-check"), required=True
+    )
     parser.add_argument("--tier", type=str, default="T1")
     parser.add_argument("--batch", choices=("primary", "secondary", "all"), default="all")
     parser.add_argument("--seeds", choices=("dev", "confirm"), default="dev")
@@ -4425,6 +4513,10 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--incremental-only", action="store_true")
     parser.add_argument("--box-id", type=str, default=None)
     parser.add_argument("--assignment-table", type=Path, default=None)
+    parser.add_argument("--fit-revision-manifest", type=Path, default=None)
+    parser.add_argument("--refit-check-receipt", type=Path, default=None)
+    parser.add_argument("--sample-size", type=int, default=lgfp.MIN_REFIT_CHECK_KEYS)
+    parser.add_argument("--rng-seed", type=int, default=0)
     return parser
 
 
@@ -4467,6 +4559,8 @@ def _run_publish_cli(args: argparse.Namespace, mc: MachineClass) -> int:
             seeds=pub_seeds,
             machine_class=mc,
             allow_incomplete=args.allow_incomplete,
+            fit_revision_manifest=args.fit_revision_manifest,
+            refit_check_receipt=args.refit_check_receipt,
         )
         return 0
     if args.t1_a3_manifest is None:
@@ -4481,6 +4575,8 @@ def _run_publish_cli(args: argparse.Namespace, mc: MachineClass) -> int:
         prior_manifests=prior_map,
         machine_class=mc,
         allow_incomplete=args.allow_incomplete,
+        fit_revision_manifest=args.fit_revision_manifest,
+        refit_check_receipt=args.refit_check_receipt,
     )
     return 0
 
@@ -4546,6 +4642,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.experiment == "publish":
         return _run_publish_cli(args, mc)
 
+    if args.experiment == "refit-check":
+        if args.work is None:
+            raise ValueError("refit-check requires --work DIR")
+        receipt, _ = lgfp.run_refit_check(
+            args.work,
+            args.out,
+            manifest_path=args.fit_revision_manifest,
+            sample_size=args.sample_size,
+            rng_seed=args.rng_seed,
+            machine_class=mc,
+        )
+        return 0 if receipt["passed"] else 1
+
     if args.seeds == "confirm":
         approved_path = _require_approved_images_path(args.approved_images)
         validate_approved_image(mc, approved_images=approved_path)
@@ -4565,6 +4674,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         dispatch_tier=args.tier,
         assignment_table=assign_tbl,
         box_id=box_id,
+        fit_revision_manifest=args.fit_revision_manifest,
+        refit_check_receipt=args.refit_check_receipt,
     )
     if summary.corrupt:
         sys.stderr.write(f"corrupt keys ({len(summary.corrupt)}): {summary.corrupt}\n")
@@ -5557,6 +5668,7 @@ class _ScanContext:
     reg_sha: str
     s_hashes: Mapping[str, str]
     fold_cache: Mapping[FoldCacheKey, lgs.GraphFold] | None
+    fit_pin: lgfp.VerifiedFitPin | None = None
 
 
 def _scan_seed_blocks(ctx: _ScanContext, seeds: tuple[int, ...]) -> _SeedBlockScan:
@@ -5601,6 +5713,7 @@ def _scan_seed_blocks(ctx: _ScanContext, seeds: tuple[int, ...]) -> _SeedBlockSc
                     asdict(ctx.cfg),
                     ctx.n_train,
                     ctx.n_test,
+                    fit_pin=ctx.fit_pin,
                 )
                 state, reason = _read_and_check_dir(cdir, expected)
                 if state != "valid":
@@ -5937,6 +6050,8 @@ class PublishKwargs(TypedDict, total=False):
     n_test: int
     cfg: syn.FitConfig
     allow_incomplete: bool
+    fit_revision_manifest: Path | None
+    refit_check_receipt: Path | None
 
 
 _PUBLISH_KWARGS = frozenset({
@@ -5948,6 +6063,8 @@ _PUBLISH_KWARGS = frozenset({
     "n_test",
     "cfg",
     "allow_incomplete",
+    "fit_revision_manifest",
+    "refit_check_receipt",
 })
 
 
@@ -5990,10 +6107,11 @@ class _ManifestInputs:
     fold_rows: Sequence[dict[str, str]]
     file_hashes: Mapping[str, str]
     verdicts: Mapping[str, GateVerdict]
+    fit_pin: lgfp.VerifiedFitPin | None = None
 
 
 def _build_manifest_dict(mi: _ManifestInputs) -> dict[str, object]:
-    return {
+    out: dict[str, object] = {
         "schema_version": _CHECKPOINT_SCHEMA_VERSION,
         "tier": "T1",
         "publication_status": mi.pub_status,
@@ -6045,12 +6163,18 @@ def _build_manifest_dict(mi: _ManifestInputs) -> dict[str, object]:
             for k, v in mi.verdicts.items()
         },
     }
+    if mi.fit_pin is not None:
+        out["fit_revision_pin"] = mi.fit_pin.manifest_record()
+        out["refit_check_receipt_sha256"] = mi.fit_pin.receipt_sha256
+    return out
 
 
 def _verify_prefit_fold_record(
     rec_path: Path,
     computed: Mapping[str, str],
     expected_hashes: Mapping[str, str],
+    *,
+    fit_pin: lgfp.VerifiedFitPin | None = None,
 ) -> dict[str, str]:
     if not rec_path.is_file():
         raise PublishError(f"missing pre-fit fold record {rec_path}")
@@ -6060,7 +6184,10 @@ def _verify_prefit_fold_record(
         raise PublishError(f"corrupt pre-fit fold record {rec_path}: {exc}") from exc
     if not isinstance(recorded, Mapping):
         raise PublishError(f"malformed pre-fit fold record {rec_path}")
-    if recorded.get("script_hashes") != dict(expected_hashes):
+    rec_hashes = recorded.get("script_hashes")
+    if rec_hashes != dict(expected_hashes) and not (
+        fit_pin is not None and fit_pin.matches_script_hashes(rec_hashes)
+    ):
         raise PublishError(f"stale pre-fit fold record {rec_path}: script_hashes mismatch")
     rec_row = recorded.get("row")
     if rec_row != computed:
@@ -6076,6 +6203,8 @@ def _collect_fold_rows(
     fold_meta_by_id: Mapping[tuple[str, str, int], dict[str, str]],
     dims_and_hashes: tuple[tuple[int, int], Mapping[str, str]],
     fold_cache: Mapping[FoldCacheKey, lgs.GraphFold] | None = None,
+    *,
+    fit_pin: lgfp.VerifiedFitPin | None = None,
 ) -> tuple[list[dict[str, str]], dict[tuple[str, str, int], dict[str, str]]]:
     dims, expected_hashes = dims_and_hashes
     n_train, n_test = dims
@@ -6094,7 +6223,7 @@ def _collect_fold_rows(
                     )
                     computed = fold_metadata_row(fold, seed)
                 rec_path = _fold_record_path(work_root, gen, reg, seed, dims)
-                f_row = _verify_prefit_fold_record(rec_path, computed, expected_hashes)
+                f_row = _verify_prefit_fold_record(rec_path, computed, expected_hashes, fit_pin=fit_pin)
                 fold_rows.append(f_row)
                 fold_by_id[fid] = f_row
     return fold_rows, fold_by_id
@@ -6153,10 +6282,25 @@ def publish(
     reg_sha = lgm.registry_sha256(registry)
     app = build_applicability(registry)
     app_sha, s_hashes = applicability_sha256(app), script_source_hashes()
+    a4_reg_sha = _a4_registry_sha256(reg_sha, app_sha)
+    try:
+        fit_pin = lgfp.resolve_fit_pin_for_publish(
+            work_root=work_path,
+            machine_class_id=mc_id,
+            live_script_hashes=s_hashes,
+            live_t1_reg_sha=reg_sha,
+            live_a4_reg_sha=a4_reg_sha,
+            manifest_path=kwargs.get("fit_revision_manifest"),
+            receipt_path=kwargs.get("refit_check_receipt"),
+        )
+    except lgfp.FitPinError as exc:
+        raise PublishError(str(exc)) from exc
     is_official = _is_official_t1_config(registry, n_train, n_test, cfg)
 
     scan = _scan_seed_blocks(
-        _ScanContext(work_path, registry, mc_id, n_train, n_test, cfg, reg_sha, s_hashes, fold_cache),
+        _ScanContext(
+            work_path, registry, mc_id, n_train, n_test, cfg, reg_sha, s_hashes, fold_cache, fit_pin=fit_pin
+        ),
         expected_seeds,
     )
     pub_status, pub_seeds, is_incomplete = _resolve_publication_status(
@@ -6178,7 +6322,7 @@ def publish(
         ),
     )
     fold_rows, fold_by_id = _collect_fold_rows(
-        work_path, pub_seeds, scan.fold_meta_by_id, ((n_train, n_test), s_hashes), fold_cache
+        work_path, pub_seeds, scan.fold_meta_by_id, ((n_train, n_test), s_hashes), fold_cache, fit_pin=fit_pin
     )
     spec_by_name = {spec.name: spec for spec in registry}
 
@@ -6225,6 +6369,7 @@ def publish(
                 fold_rows,
                 file_hashes,
                 verdicts,
+                fit_pin=fit_pin,
             ),
             is_incomplete=is_incomplete,
             is_official=is_official,
@@ -6544,6 +6689,9 @@ class ResolveCheckpointKwargs(TypedDict, total=False):
     inner_cache: dict[tuple[FoldCacheKey, int, int], lgs.GraphFold] | None
     t1_a3_manifest: Mapping[str, object] | None
     _provenance: tuple[str, str, Mapping[str, str]] | None
+    fit_revision_manifest: Path | None
+    refit_check_receipt: Path | None
+    _fit_pin: lgfp.VerifiedFitPin | None
 
 
 _RESOLVE_CKPT_KWARGS = frozenset({
@@ -6555,6 +6703,9 @@ _RESOLVE_CKPT_KWARGS = frozenset({
     "inner_cache",
     "t1_a3_manifest",
     "_provenance",
+    "fit_revision_manifest",
+    "refit_check_receipt",
+    "_fit_pin",
 })
 
 
@@ -6645,6 +6796,16 @@ def resolve_checkpoint_for_fit_key(
         s_hashes: Mapping[str, str] = script_source_hashes()
     else:
         reg_sha, a4_reg_sha, s_hashes = prov
+    fit_pin = lgfp.resolve_fit_pin_for_publish(
+        work_root=Path(work_root),
+        machine_class_id=mc_id,
+        live_script_hashes=s_hashes,
+        live_t1_reg_sha=reg_sha,
+        live_a4_reg_sha=a4_reg_sha,
+        manifest_path=kwargs.get("fit_revision_manifest"),
+        receipt_path=kwargs.get("refit_check_receipt"),
+        preverified=kwargs.get("_fit_pin"),
+    )
     expected_reg_sha = a4_reg_sha if eff_unit.registry_fit_key else reg_sha
     expected = _ExpectedCheckpoint(
         digest,
@@ -6655,6 +6816,7 @@ def resolve_checkpoint_for_fit_key(
         asdict(eff_unit.fit_config),
         eff_unit.n_train,
         eff_unit.n_test,
+        fit_pin=fit_pin,
     )
     state, reason = _read_and_check_dir(cdir, expected)
     if state != "valid":
@@ -7443,6 +7605,8 @@ class PublishPackageKwargs(TypedDict, total=False):
     readings_hook: Callable[[Mapping[str, object]], Mapping[str, object]] | None
     effects_path: Path | None
     include_b_block: bool
+    fit_revision_manifest: Path | None
+    refit_check_receipt: Path | None
 
 
 _PUBLISH_PKG_KWARGS = frozenset({
@@ -7459,6 +7623,8 @@ _PUBLISH_PKG_KWARGS = frozenset({
     "readings_hook",
     "effects_path",
     "include_b_block",
+    "fit_revision_manifest",
+    "refit_check_receipt",
 })
 
 
@@ -7668,6 +7834,8 @@ def _resolve_one_pkg_request(
         Mapping[str, object],
         tuple[str, str, Mapping[str, str]],
     ],
+    *,
+    fit_pin: lgfp.VerifiedFitPin | None = None,
 ) -> tuple[CellResult, str, str, list[tuple[str, dict[str, object], str]]]:
     mc, mc_id, cfg, n_test, fold_cache, inner_cache, t1_a3, prov = ctx
     if req.closed_form_head is not None:
@@ -7691,7 +7859,7 @@ def _resolve_one_pkg_request(
         work_path, req.fit_key, seed, mc,
         levels=req.levels, cfg=cfg, n_test=n_test,
         fold_cache=fold_cache, inner_cache=inner_cache, t1_a3_manifest=t1_a3,
-        _provenance=prov,
+        _provenance=prov, _fit_pin=fit_pin,
     )
     digest = key_digest(eff_unit, mc_id)
     owner = tier_key_owner(req.fit_key)
@@ -7722,7 +7890,7 @@ def _resolve_one_pkg_request(
                     work_path, ifk, seed, mc,
                     levels=req.levels, cfg=cfg, n_test=n_test,
                     fold_cache=fold_cache, inner_cache=inner_cache, t1_a3_manifest=t1_a3,
-                    _provenance=prov,
+                    _provenance=prov, _fit_pin=fit_pin,
                 )
             except FileNotFoundError as exc:
                 raise _MissingInnerCheckpointError(req.cell_label, idigest_pre) from exc
@@ -7795,6 +7963,7 @@ def _collect_one_pkg_seed(
     pending_shrunk: dict[str, set[str]],
     *,
     pkgh_sealed_seeds: frozenset[int] | None = None,
+    fit_pin: lgfp.VerifiedFitPin | None = None,
 ) -> tuple[
     list[dict[str, str]],
     dict[str, np.ndarray],
@@ -7823,7 +7992,9 @@ def _collect_one_pkg_seed(
             # Never load unsealed PkgH/PkgH-B checkpoints (whether absent or restored on disk).
             continue
         try:
-            res, digest, owner, dep_recs = _resolve_one_pkg_request(work_path, req, seed, req_ctx)
+            res, digest, owner, dep_recs = _resolve_one_pkg_request(
+                work_path, req, seed, req_ctx, fit_pin=fit_pin
+            )
         except _MissingInnerCheckpointError as miss:
             # A4 rev 4 4.2: missing xs/xr inner checkpoint -> pending, never fall back to s0.
             pending_shrunk.setdefault(miss.cell_label, set()).add(miss.digest)
@@ -7882,6 +8053,7 @@ def _resolve_pkg_seed_data(
     *,
     allow_incomplete: bool = False,
     pkgh_sealed_seeds: frozenset[int] | None = None,
+    fit_pin: lgfp.VerifiedFitPin | None = None,
 ) -> _PkgCollectedData:
     mc, cfg, n_test, fold_cache, inner_cache, t1_a3, tier = ctx
     mc_id = machine_class_id(mc)
@@ -7915,6 +8087,7 @@ def _resolve_pkg_seed_data(
                 req_ctx,
                 pending_shrunk,
                 pkgh_sealed_seeds=pkgh_sealed_seeds,
+                fit_pin=fit_pin,
             )
         except FileNotFoundError:
             if not allow_incomplete:
@@ -8595,6 +8768,23 @@ def publish_package(
     allow_incomplete = bool(kwargs.get("allow_incomplete", False))
     cfg, n_test = kwargs.get("cfg", syn.DEFAULT_FIT_CONFIG), kwargs.get("n_test", syn.N_TEST)
     fold_cache: dict[FoldCacheKey, lgs.GraphFold] = dict(kwargs.get("fold_cache") or {})
+    reg_sha = lgm.registry_sha256(lgm.REGISTRY)
+    app_sha = applicability_sha256(build_applicability(lgm.REGISTRY))
+    a4_reg_sha = _a4_registry_sha256(reg_sha, app_sha)
+    s_hashes = script_source_hashes()
+    try:
+        fit_pin = lgfp.resolve_fit_pin_for_publish(
+            work_root=work_path,
+            machine_class_id=mc_id,
+            live_script_hashes=s_hashes,
+            live_t1_reg_sha=reg_sha,
+            live_a4_reg_sha=a4_reg_sha,
+            manifest_path=kwargs.get("fit_revision_manifest"),
+            receipt_path=kwargs.get("refit_check_receipt"),
+        )
+    except lgfp.FitPinError as exc:
+        raise PublishError(str(exc)) from exc
+
     requests = [req for cell in cells for req in _requests_for_package_cell(cell)]
     pkgh_sealed_seeds: frozenset[int] | None = (
         frozenset(prior_bundles["PkgH"].published_seeds)
@@ -8609,8 +8799,9 @@ def publish_package(
             (mc, cfg, n_test, fold_cache, {}, t1_a3, tier),
             allow_incomplete=allow_incomplete,
             pkgh_sealed_seeds=pkgh_sealed_seeds,
+            fit_pin=fit_pin,
         )
-    except (FileNotFoundError, CorruptCheckpointError) as exc:
+    except (FileNotFoundError, CorruptCheckpointError, lgfp.FitPinError) as exc:
         raise PublishError(str(exc)) from exc
 
     pub_seeds = collected.published_seeds
@@ -8643,8 +8834,6 @@ def publish_package(
         pkgh_sealed_seeds=pkgh_sealed_seeds,
     )
     readings_hook = kwargs.get("readings_hook", default_package_readings_hook)
-    reg_sha = lgm.registry_sha256(lgm.REGISTRY)
-    app_sha = applicability_sha256(build_applicability(lgm.REGISTRY))
     manifest_base: dict[str, object] = {
         "schema_version": _PACKAGE_BUNDLE_SCHEMA_VERSION,
         "tier": tier,
@@ -8661,13 +8850,21 @@ def publish_package(
             if collected.pending_shrunk_cells
             else {}
         ),
-        "registry_sha256": _a4_registry_sha256(reg_sha, app_sha),
+        "registry_sha256": a4_reg_sha,
         "effects_sha256": effects_sha,
         "effects_summary": effects_summary,
         "machine_class": asdict(mc),
         "machine_class_id": mc_id,
         "image_id": mc.image_id,
-        "script_hashes": script_source_hashes(),
+        "script_hashes": s_hashes,
+        **(
+            {
+                "fit_revision_pin": fit_pin.manifest_record(),
+                "refit_check_receipt_sha256": fit_pin.receipt_sha256,
+            }
+            if fit_pin is not None
+            else {}
+        ),
         "t1_a3_manifest_sha256": t1_a3_sha,
         "prior_bundle_manifests": prior_verified,
         "cells": cells_meta,
