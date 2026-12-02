@@ -4800,6 +4800,51 @@ class PackagePublishTests(unittest.TestCase):
                     work, a00_fk, 5, mc, n_test=_N_TEST_TINY, fold_cache=folds, t1_a3_manifest=missing_man
                 )
 
+    def test_prefit_rejects_uncollapsed_effective_level_discrepancy(self) -> None:
+        h_named = lgr.package_h_named_cells()
+        k1_pair = lgr.cell_fit_keys(h_named["H*"], "known1hop", "moderate", sample_size=syn.B)
+        assert k1_pair is not None
+        good_k1 = lge.work_unit_for_fit_key(k1_pair[0][0], 5)
+        self.assertEqual(lge._unit_actual_fit_key(good_k1), k1_pair[0][0].base_key())
+
+        # Sol CRITICAL-FIT 2: flipping EA=e0 -> EA=e1 on known1hop collapses to the same FitKey
+        # under fit_unit_config, but would build a model spec with edge_dim=2 if not rejected pre-fit.
+        ea_lv = json.loads(good_k1.levels_json)
+        self.assertEqual(ea_lv["EA"], "e0")
+        ea_lv["EA"] = "e1"
+        tampered_ea = replace(good_k1, levels_json=json.dumps(ea_lv, sort_keys=True))
+        with self.assertRaisesRegex(lge.ReplicationGateError, "effective"):
+            lge._unit_actual_fit_key(tampered_ea)
+
+        # Uncollapsed S=xs on a full s0 unit must also be rejected pre-fit.
+        xs_lv = json.loads(good_k1.levels_json)
+        xs_lv["S"] = "xs"
+        tampered_xs = replace(good_k1, levels_json=json.dumps(xs_lv, sort_keys=True))
+        with self.assertRaisesRegex(lge.ReplicationGateError, "effective"):
+            lge._unit_actual_fit_key(tampered_xs)
+
+        # Non-canonical levels_json (G=zero with AB=a1) must be rejected before reading/writing checkpoints.
+        zero_lv = lgr.canonicalize({**h_named["H*"], "G": "zero"})
+        z_pair = lgr.cell_fit_keys(zero_lv, "screened", "moderate", sample_size=syn.B)
+        assert z_pair is not None
+        good_z = lge.work_unit_for_fit_key(z_pair[0][0], 5)
+        bad_z_lv = json.loads(good_z.levels_json)
+        bad_z_lv["AB"] = "a1"
+        tampered_z = replace(good_z, levels_json=json.dumps(bad_z_lv, sort_keys=True))
+        with self.assertRaisesRegex(lge.ReplicationGateError, "canonical"):
+            lge._unit_actual_fit_key(tampered_z)
+
+        mc = lge.detect_machine_class(image_id=lge.PINNED_ARM64_IMAGE_ID)
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td) / "work"
+            with mock.patch.object(lge, "fit_cell") as mock_fit, mock.patch.object(
+                lge, "_probe_existing_checkpoint"
+            ) as mock_probe:
+                with self.assertRaises(lge.ReplicationGateError):
+                    lge.run_work_units((tampered_ea,), work, machine_class=mc, n_test=_N_TEST_TINY)
+                mock_fit.assert_not_called()
+                mock_probe.assert_not_called()
+
     def test_head_only_by_anchor(self) -> None:
         h_named = lgr.package_h_named_cells()
         h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}

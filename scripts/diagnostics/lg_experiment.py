@@ -3280,9 +3280,17 @@ def _unit_actual_fit_key(unit: WorkUnit) -> lgr.FitKey | None:
     """Recompute the executable FitKey from ``unit``'s real execution fields, rejecting label drift."""
     if unit.levels_json:
         try:
-            lv = lgr.canonicalize(cast(Mapping[str, str], json.loads(unit.levels_json)))
+            raw_obj = json.loads(unit.levels_json)
+            if not isinstance(raw_obj, Mapping):
+                raise TypeError("levels_json must be a JSON object")
+            raw_lv = {str(k): str(v) for k, v in raw_obj.items()}
+            lv = lgr.canonicalize(raw_lv)
         except (TypeError, ValueError) as exc:
             raise ReplicationGateError(f"invalid levels_json on unit {unit.cell!r}: {exc}") from exc
+        if set(raw_lv) != set(lgr.FACTOR_ORDER) or raw_lv != lv:
+            raise ReplicationGateError(
+                f"unit levels_json on {unit.cell!r} is not canonical"
+            )
         cut_arg = None if unit.cut == "full" else unit.cut
         tok = lgr.edge_token(unit.generator, unit.regime, lv["G"], b2=lv["B"] == "b2", cut=cut_arg)
         if tok is None or (unit.edge_token and tok != unit.edge_token):
@@ -3290,6 +3298,15 @@ def _unit_actual_fit_key(unit: WorkUnit) -> lgr.FitKey | None:
                 f"unit edge_token {unit.edge_token!r} disagrees with executable token {tok!r}"
             )
         eff_u = lgm.fit_unit_config(lv, unit.generator, tok, i3_at_b2=lgr.A3_I3_B2)
+        non_g_diffs = {
+            k: (raw_lv[k], eff_u[k])
+            for k in lgr.FACTOR_ORDER
+            if k != "G" and raw_lv[k] != eff_u[k]
+        }
+        if non_g_diffs or raw_lv["G"] != _decode_g_from_edge_token(tok, unit.generator):
+            raise ReplicationGateError(
+                f"unit levels_json on {unit.cell!r} disagrees with effective fit config: {non_g_diffs}"
+            )
         mcfg = ".".join(eff_u[k] for k in lgr.FACTOR_ORDER if k != "G")
         fk_kind = "full" if unit.kind == "cut" else unit.kind
         actual = lgr.FitKey(
@@ -3577,7 +3594,7 @@ def _authorize_replication_unit(
     *,
     dispatch_tier: str | None = None,
 ) -> None:
-    if unit.registry_fit_key:
+    if unit.registry_fit_key or unit.levels_json:
         actual_fk = _unit_actual_fit_key(unit)
         if actual_fk is None:
             raise ReplicationGateError(
