@@ -969,6 +969,199 @@ class PackageAuditTests(unittest.TestCase):
             with self.assertRaisesRegex(lga.AuditError, "coverage"):
                 lga.audit_package_coverage(cov_h, cov_j)
 
+    def test_audit_authenticates_row_twin_shrunk_and_head_fit_keys(self) -> None:
+        """Sol HIGH 5 + Opus M1/M2/M3: bind row/twin/shrunk-base/inner digests and head_only_cell."""
+        import lg_registry as lgr
+        from tests.tooling.test_lg_experiment import (
+            _N_TEST_TINY,
+            _seed_package_fixture,
+            _write_minimal_t1_bundle_manifest,
+        )
+
+        h_named = lgr.package_h_named_cells()
+        h_by_cstr = {c.canonical_str: c for _, c in lgr.iter_tier("PkgH")}
+        hstar_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H*"]))
+        jnt_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H*-AN"]))
+        xs_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H24.xs"]))
+        frz_cstr = lgr.canonical_string(lgr.canonicalize(h_named["H*.AN=frz"]))
+        cells = (h_by_cstr[hstar_cstr], h_by_cstr[jnt_cstr], h_by_cstr[xs_cstr], h_by_cstr[frz_cstr])
+        seeds = (11, 12)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            work = root / "work"
+            t1_dir = root / "t1_bundle"
+            a3_meta = root / "t1_a3"
+            _, _, folds, mc = _seed_package_fixture(work, seeds=seeds, pkgh_cells=cells, pkgj_cells=())
+            _write_minimal_t1_bundle_manifest(t1_dir, mc, seeds)
+            lge.seal_t1_a3_manifest(t1_dir, a3_meta, work_root=work, seeds=seeds, n_test=_N_TEST_TINY)
+            a3_mpath = a3_meta / "t1_a3_manifest.json"
+            pkgh_out = root / "pkgh"
+            lge.publish_package(
+                "PkgH", work, pkgh_out, seeds=seeds, cells=cells,
+                t1_a3_manifest=a3_mpath, machine_class=mc, n_test=_N_TEST_TINY, fold_cache=folds,
+            )
+            lga.audit_package_bundle(pkgh_out, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            def _rewrite_bundle_consistent(bdir: Path, rows: list[dict[str, str]], arrs: dict[str, np.ndarray], man: dict[str, object]) -> None:
+                with (bdir / "rows.csv").open("w", encoding="utf-8", newline="") as fh:
+                    w = csv.DictWriter(fh, fieldnames=list(rows[0].keys()), lineterminator="\n")
+                    w.writeheader()
+                    w.writerows(rows)
+                (bdir / "arrays.npz").write_bytes(lge._arrays_to_npz_bytes(arrs))
+                new_rs = lge.default_package_readings_hook({
+                    "tier": man["tier"],
+                    "cells": man["cells"],
+                    "rows": rows,
+                    "arrays": arrs,
+                    "seeds": man["published_seeds"],
+                    "work_root": work,
+                    "deps": man["dependencies"],
+                    "folds": folds,
+                    "n_test": _N_TEST_TINY,
+                })
+                man["readings_summary"] = new_rs
+                (bdir / "readings.json").write_text(
+                    json.dumps(new_rs, sort_keys=True, indent=2) + "\n", encoding="utf-8"
+                )
+                _, _, new_es = lge._evaluate_pkg_frozen_effects(
+                    str(man["tier"]),
+                    rows,
+                    arrs,
+                    tuple(int(s) for s in man["published_seeds"]),  # type: ignore[arg-type]
+                )
+                man["effects_summary"] = new_es
+                for fname in ("rows.csv", "arrays.npz", "readings.json"):
+                    man["file_sha256"][fname] = hashlib.sha256((bdir / fname).read_bytes()).hexdigest()  # type: ignore[index]
+                (bdir / "manifest.json").write_text(json.dumps(man, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+
+            # Attack 1 (Sol HIGH 5 / Opus M1): relabel same-fold AN=jnt twin checkpoint as AN=rjt (H*) twin.
+            b_twin = root / "tamper_twin_id"
+            shutil.copytree(pkgh_out, b_twin)
+            with (b_twin / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+                rows_t = list(csv.DictReader(fh))
+            with np.load(b_twin / "arrays.npz", allow_pickle=False) as npz:
+                arrs_t = {k: np.asarray(npz[k]).copy() for k in npz.files}
+            man_t = json.loads((b_twin / "manifest.json").read_text(encoding="utf-8"))
+            hstar_twin_cstr = lgr.canonical_string(lgr.canonicalize({**h_named["H*"], "G": "zero"}))
+            jnt_twin_cstr = lgr.canonical_string(lgr.canonicalize({**h_named["H*-AN"], "G": "zero"}))
+            dst_r = next(
+                r for r in rows_t
+                if r["role"] == "twin" and r["cell"] == hstar_twin_cstr
+                and r["generator"] == "screened" and r["regime"] == "moderate" and r["seed"] == "11"
+            )
+            src_r = next(
+                r for r in rows_t
+                if r["role"] == "twin" and r["cell"] == jnt_twin_cstr
+                and r["generator"] == "screened" and r["regime"] == "moderate" and r["seed"] == "11"
+            )
+            old_d, new_d = dst_r["key_digest"], src_r["key_digest"]
+            self.assertNotEqual(old_d, new_d)
+            for aname in ("y_test", "pred_ols_start", "pred_oracle", "pred_raw", "pred_calibrated"):
+                old_k = lga._pkg_array_key(dst_r, aname)
+                src_k = lga._pkg_array_key(src_r, aname)
+                dst_r_tmp = {**dst_r, "key_digest": new_d}
+                arrs_t[lga._pkg_array_key(dst_r_tmp, aname)] = arrs_t[src_k].copy()
+                if old_k in arrs_t and old_k != lga._pkg_array_key(dst_r_tmp, aname):
+                    del arrs_t[old_k]
+            dst_r["key_digest"] = new_d
+            for col in ("mse_raw", "mse_calibrated", "ratio", "ratio_calibrated", "share", "share_calibrated"):
+                dst_r[col] = src_r[col]
+            man_t["dependencies"]["twin_keys"] = [
+                rec for rec in man_t["dependencies"]["twin_keys"] if rec["key_digest"] != old_d
+            ]
+            _rewrite_bundle_consistent(b_twin, rows_t, arrs_t, man_t)
+            with self.assertRaisesRegex(lga.AuditError, "execution|FitKey|key_digest|digest"):
+                lga.audit_package_bundle(b_twin, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            # Attack 2 (Sol HIGH 5): shrunk dep substitutes inner split 0 for inner split 1 consistently.
+            b_in = root / "tamper_shrunk_inner"
+            shutil.copytree(pkgh_out, b_in)
+            with (b_in / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+                rows_in = list(csv.DictReader(fh))
+            with np.load(b_in / "arrays.npz", allow_pickle=False) as npz:
+                arrs_in = {k: np.asarray(npz[k]).copy() for k in npz.files}
+            man_in = json.loads((b_in / "manifest.json").read_text(encoding="utf-8"))
+            s_rec = next(
+                rec for rec in man_in["dependencies"]["own_keys"] if rec.get("s_level") == "xs"
+            )
+            old_sd = s_rec["key_digest"]
+            bad_inners = list(s_rec["inner_key_digests"])
+            bad_inners[1] = bad_inners[0]
+            new_sd = hashlib.sha256(
+                json.dumps(["shrunk_derived", "xs", s_rec["base_key_digest"], bad_inners], separators=(",", ":")).encode()
+            ).hexdigest()
+            recomp_bad = lga._recompute_shrunk_pred_raw(work, s_rec["base_key_digest"], bad_inners, "xs")
+            assert recomp_bad is not None
+            s_rec["inner_key_digests"] = bad_inners
+            s_rec["key_digest"] = new_sd
+            xs_r = next(r for r in rows_in if r["key_digest"] == old_sd)
+            old_keys = {an: lga._pkg_array_key(xs_r, an) for an in ("y_test", "pred_ols_start", "pred_oracle", "pred_raw", "pred_calibrated")}
+            xs_r["key_digest"] = new_sd
+            for an, ok in old_keys.items():
+                arrs_in[lga._pkg_array_key(xs_r, an)] = arrs_in.pop(ok)
+            arrs_in[lga._pkg_array_key(xs_r, "pred_raw")] = recomp_bad
+            y_v = arrs_in[lga._pkg_array_key(xs_r, "y_test")].astype(np.float64)
+            ols_v = arrs_in[lga._pkg_array_key(xs_r, "pred_ols_start")].astype(np.float64)
+            ora_v = arrs_in[lga._pkg_array_key(xs_r, "pred_oracle")].astype(np.float64)
+            mse_r = lga._mse(recomp_bad, y_v)
+            mse_o = lga._mse(ols_v, y_v)
+            xs_r["mse_raw"] = lga._fmt_float(mse_r)
+            xs_r["ratio"] = lga._fmt_float(mse_r / mse_o)
+            xs_r["share"] = "" if xs_r["regime"] == "noise" else lga._fmt_float(
+                lga._recoverable_share(mse_o, mse_r, lga._mse(ora_v, y_v))
+            )
+            _rewrite_bundle_consistent(b_in, rows_in, arrs_in, man_in)
+            with self.assertRaisesRegex(lga.AuditError, "inner|shrunk|execution|digest"):
+                lga.audit_package_bundle(b_in, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            # Attack 3 (Opus M2): publish plain s0 base checkpoint as H24.xs with shrunk dep stripped.
+            b_s0 = root / "tamper_xs_as_s0"
+            shutil.copytree(pkgh_out, b_s0)
+            with (b_s0 / "rows.csv").open("r", encoding="utf-8", newline="") as fh:
+                rows_s0 = list(csv.DictReader(fh))
+            with np.load(b_s0 / "arrays.npz", allow_pickle=False) as npz:
+                arrs_s0 = {k: np.asarray(npz[k]).copy() for k in npz.files}
+            man_s0 = json.loads((b_s0 / "manifest.json").read_text(encoding="utf-8"))
+            s0_rec = next(rec for rec in man_s0["dependencies"]["own_keys"] if rec.get("s_level") == "xs")
+            old_xs_d = s0_rec["key_digest"]
+            base_s0_d = s0_rec["base_key_digest"]
+            _, _, base_arr = lga._load_verified_checkpoint(work, base_s0_d)
+            xs_r0 = next(r for r in rows_s0 if r["key_digest"] == old_xs_d)
+            old_k0 = {an: lga._pkg_array_key(xs_r0, an) for an in ("y_test", "pred_ols_start", "pred_oracle", "pred_raw", "pred_calibrated")}
+            xs_r0["key_digest"] = base_s0_d
+            for an, ok in old_k0.items():
+                arrs_s0[lga._pkg_array_key(xs_r0, an)] = arrs_s0.pop(ok)
+            arrs_s0[lga._pkg_array_key(xs_r0, "pred_raw")] = base_arr["pred_raw"].copy()
+            arrs_s0[lga._pkg_array_key(xs_r0, "pred_calibrated")] = base_arr["pred_calibrated"].copy()
+            y_0 = arrs_s0[lga._pkg_array_key(xs_r0, "y_test")].astype(np.float64)
+            ols_0 = arrs_s0[lga._pkg_array_key(xs_r0, "pred_ols_start")].astype(np.float64)
+            ora_0 = arrs_s0[lga._pkg_array_key(xs_r0, "pred_oracle")].astype(np.float64)
+            m_r0, m_c0, m_o0, m_or0 = lga._mse(base_arr["pred_raw"], y_0), lga._mse(base_arr["pred_calibrated"], y_0), lga._mse(ols_0, y_0), lga._mse(ora_0, y_0)
+            xs_r0["mse_raw"] = lga._fmt_float(m_r0)
+            xs_r0["mse_calibrated"] = lga._fmt_float(m_c0)
+            xs_r0["ratio"] = lga._fmt_float(m_r0 / m_o0)
+            xs_r0["ratio_calibrated"] = lga._fmt_float(m_c0 / m_o0)
+            xs_r0["share"] = "" if xs_r0["regime"] == "noise" else lga._fmt_float(lga._recoverable_share(m_o0, m_r0, m_or0))
+            xs_r0["share_calibrated"] = "" if xs_r0["regime"] == "noise" else lga._fmt_float(lga._recoverable_share(m_o0, m_c0, m_or0))
+            man_s0["dependencies"]["own_keys"] = [
+                rec for rec in man_s0["dependencies"]["own_keys"] if rec["key_digest"] != old_xs_d
+            ]
+            _rewrite_bundle_consistent(b_s0, rows_s0, arrs_s0, man_s0)
+            with self.assertRaisesRegex(lga.AuditError, "shrunk"):
+                lga.audit_package_bundle(b_s0, t1_a3_manifest_path=a3_mpath, work_root=work)
+
+            # Attack 4 (Opus M3): map AN=frz cell's head_only_cell to trained 'head_only' in manifest.
+            b_hd = root / "tamper_head_map"
+            shutil.copytree(pkgh_out, b_hd)
+            man_hd = json.loads((b_hd / "manifest.json").read_text(encoding="utf-8"))
+            for cspec in man_hd["cells"]:
+                if cspec["canonical_str"] == frz_cstr:
+                    cspec["head_only_cell"] = "head_only"
+            (b_hd / "manifest.json").write_text(json.dumps(man_hd, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(lga.AuditError, "head_only_cell"):
+                lga.audit_package_bundle(b_hd, t1_a3_manifest_path=a3_mpath, work_root=work)
+
 
 if __name__ == "__main__":
     unittest.main()

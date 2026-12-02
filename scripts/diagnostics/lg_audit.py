@@ -1459,28 +1459,28 @@ def _load_and_verify_pkg_folds(
     return folds_by_id
 
 
+_HEAD_CONTROL_RULE_TO_LABEL: Mapping[str, str] = {
+    "t1_head_fit": "head_only",
+    "rjt_head_fit": "head_only_rjt",
+    "closed_form_ols": "head_only_frz",
+    "closed_form_ridge": "head_only_rfz",
+}
+
+
 def _expected_twin_canonical(levels: Mapping[str, str], sample_size: int) -> str | None:
     if levels.get("G") == "zero":
         return None
-    twin = dict(levels)
-    twin.update({
-        "G": "zero",
-        "N": "pr",
-        "AB": "a0",
-        "SC": "gat",
-        "H": "h1",
-        "B": "b0",
-        "EA": "e0",
-        "EW": "u0",
-        "TC": "t0",
-    })
-    if twin.get("R") == "gam":
-        twin["I"] = "z"
-    base = "X." + ".".join(str(twin[k]) for k in _A3_FACTOR_ORDER)
-    return base if sample_size == 109 else f"{base}@b{sample_size}"
+    _import_lg_readings()
+    import lg_registry as lgr
+
+    twin = lgr.canonicalize({**levels, "G": "zero"})
+    return lgr.canonical_string(twin, sample_size=sample_size)
 
 
 def _verify_pkg_twin_specs(cells_meta: Sequence[Mapping[str, object]]) -> None:
+    _import_lg_readings()
+    import lg_registry as lgr
+
     for cspec in cells_meta:
         levels = cast(Mapping[str, str], cspec["levels"])
         bsize = int(cast(int, cspec["sample_size"]))
@@ -1489,6 +1489,17 @@ def _verify_pkg_twin_specs(cells_meta: Sequence[Mapping[str, object]]) -> None:
             raise AuditError(
                 f"twin identity mismatch for {cspec['canonical_str']}: "
                 f"got {cspec.get('twin_canonical_str')!r}, expected {expected!r}"
+            )
+        an_level = str(levels.get("AN", ""))
+        try:
+            rule = lgr.head_only_control(an_level)
+        except ValueError as exc:
+            raise AuditError(f"invalid AN level {an_level!r} for {cspec['canonical_str']}") from exc
+        expected_head = _HEAD_CONTROL_RULE_TO_LABEL.get(rule)
+        if cspec.get("head_only_cell") != expected_head:
+            raise AuditError(
+                f"head_only_cell mismatch for {cspec['canonical_str']} (AN={an_level}): "
+                f"got {cspec.get('head_only_cell')!r}, expected {expected_head!r}"
             )
 
 
@@ -1964,11 +1975,149 @@ def _recompute_shrunk_pred_raw(
     return ((mean_f32 + scale_f32 * g_test_s) + lin_te).astype(np.float32, copy=False)
 
 
+def _expected_fit_keys_for_row(
+    r: Mapping[str, str],
+) -> tuple[str | None, object, tuple[object, ...]]:
+    """Derive expected registry FitKey(s) for a published package row: ``(s_level, primary_fk, inner_fks)``."""
+    _import_lg_readings()
+    import lg_readings as lgread
+    import lg_registry as lgr
+
+    role = r["role"]
+    gen = r["generator"]
+    reg = r["regime"]
+    bsize = int(r["sample_size"])
+    draw = int(r["draw"])
+    if role == "head_only":
+        if r["cell"] not in ("head_only", "head_only_rjt"):
+            raise AuditError(f"unexpected non-closed-form head_only cell {r['cell']!r}")
+        head_cfg = "rjt" if r["cell"] == "head_only_rjt" else "jnt"
+        return None, lgr.FitKey(bsize, gen, reg, "head", head_cfg, "-", 0, -1, 0), ()
+    try:
+        lv = lgread._levels_from_canonical(r["canonical_str"])
+    except ValueError as exc:
+        raise AuditError(f"malformed canonical_str {r['canonical_str']!r} on row: {exc}") from exc
+    pair = lgr.cell_fit_keys(lv, gen, reg, sample_size=bsize)
+    if pair is None:
+        raise AuditError(
+            f"row {r['canonical_str']!r} is not applicable on ({gen}, {reg}, B={bsize})"
+        )
+    own, req = pair
+    s_level = lv["S"]
+    if s_level in ("xs", "xr"):
+        base_matches = [fk for fk in req if fk.kind == "full" and fk.draw == draw]
+        inners = tuple(
+            sorted(
+                (fk for fk in own if fk.kind == "inner" and fk.draw == draw),
+                key=lambda x: x.inner_split,
+            )
+        )
+        if len(base_matches) != 1 or len(inners) != _XFIT_FOLDS:
+            raise AuditError(
+                f"expected 1 base + {_XFIT_FOLDS} inner FitKeys for shrunk row {r['canonical_str']!r}"
+            )
+        return s_level, base_matches[0], inners
+    full_matches = [fk for fk in own if fk.kind == "full" and fk.draw == draw]
+    if len(full_matches) != 1:
+        raise AuditError(
+            f"expected 1 full FitKey for {r['canonical_str']!r} on ({gen}, {reg}, B={bsize}, draw={draw})"
+        )
+    return None, full_matches[0], ()
+
+
+def _authenticate_checkpoint_identity(
+    meta: Mapping[str, object],
+    digest: str,
+    expected_fk: object,
+    seed: int,
+    mc_id: str,
+    *,
+    owner_tier: str | None = None,
+    t1_key_map: Mapping[str, Mapping[str, object]] | None = None,
+    expected_n_test: int | None = None,
+) -> None:
+    """Bind checkpoint ``meta.json`` and ``digest`` cryptographically to ``expected_fk`` and ``mc_id``."""
+    _import_lg_readings()
+    import lg_registry as lgr
+
+    fk = cast(lgr.FitKey, expected_fk)
+    if meta.get("machine_class_id") != mc_id:
+        raise AuditError(f"checkpoint {digest} machine_class_id {meta.get('machine_class_id')!r} != {mc_id!r}")
+    if meta.get("key_digest") != digest:
+        raise AuditError(f"checkpoint {digest} meta key_digest mismatch: {meta.get('key_digest')!r}")
+    exec_id = meta.get("execution_id")
+    if not isinstance(exec_id, Mapping):
+        raise AuditError(f"checkpoint {digest} missing execution_id mapping")
+    recomp_self = hashlib.sha256(
+        json.dumps(
+            {"execution_id": exec_id, "machine_class_id": mc_id},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    ).hexdigest()
+    if recomp_self != digest:
+        raise AuditError(f"checkpoint {digest} execution_id digest mismatch ({recomp_self})")
+    if expected_n_test is not None and int(cast(int, meta.get("n_test", -1))) != expected_n_test:
+        raise AuditError(
+            f"checkpoint {digest} n_test {meta.get('n_test')!r} != expected {expected_n_test}"
+        )
+    fk_str = lgr.fit_key_canonical_str(fk.base_key())
+    t1_mkey = f"{fk_str}@s{seed}" if fk.repeat == 0 else f"{fk_str}|r{fk.repeat}@s{seed}"
+    if t1_key_map is not None and (owner_tier == "T1" or t1_mkey in t1_key_map):
+        entry = t1_key_map.get(t1_mkey)
+        if entry is None:
+            raise AuditError(f"T1 key {t1_mkey} absent from sealed t1_a3_manifest t1_key_map")
+        if entry.get("key_digest") != digest:
+            raise AuditError(
+                f"T1 checkpoint {digest} disagrees with sealed t1_key_map {entry.get('key_digest')!r} for {t1_mkey}"
+            )
+    fk_payload = exec_id.get("fit_key")
+    if not isinstance(fk_payload, Mapping):
+        raise AuditError(f"checkpoint {digest} execution_id missing fit_key mapping")
+    if "registry_fit_key" in fk_payload:
+        kind = "cut" if "|" in fk.edge_token else fk.kind
+        expected_exec = {
+            "fit_key": {
+                "registry_fit_key": fk_str,
+                "n_train": fk.sample_size,
+                "n_test": int(cast(int, meta["n_test"])),
+                "fit_config": meta["fit_config"],
+                "seed": seed,
+                "generator": fk.generator,
+                "regime": fk.regime,
+                "kind": kind,
+                "draw": fk.draw,
+                "edge_token": fk.edge_token,
+                "inner_split": fk.inner_split,
+            },
+            "repeat": fk.repeat,
+        }
+        expected_digest = hashlib.sha256(
+            json.dumps(
+                {"execution_id": expected_exec, "machine_class_id": mc_id},
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
+        if dict(exec_id) != expected_exec or digest != expected_digest:
+            raise AuditError(
+                f"checkpoint {digest} execution_id disagrees with expected FitKey {fk_str} "
+                f"(expected digest {expected_digest})"
+            )
+    elif owner_tier != "T1" and (t1_key_map is None or t1_mkey not in t1_key_map):
+        raise AuditError(
+            f"non-T1 checkpoint {digest} missing registry_fit_key binding for {fk_str}"
+        )
+
+
 def _verify_one_shrunk_dep(
     work_root: Path,
     rec: Mapping[str, object],
     rows_by_digest: Mapping[str, Sequence[Mapping[str, str]]],
     npz: Mapping[str, np.ndarray],
+    *,
+    mc_id: str,
+    t1_key_map: Mapping[str, Mapping[str, object]] | None,
 ) -> None:
     digest = str(rec["key_digest"])
     s_level = str(rec["s_level"])
@@ -1976,8 +2125,35 @@ def _verify_one_shrunk_dep(
     inners = tuple(str(d) for d in cast(Sequence[str], rec.get("inner_key_digests", ())))
     if not _is_hex64(base_d) or len(inners) != _XFIT_FOLDS:
         raise AuditError(f"shrunk dep {digest} ({s_level}) missing base_key_digest or 5 inner_key_digests")
+    expected_shrunk_d = hashlib.sha256(
+        json.dumps(["shrunk_derived", s_level, base_d, list(inners)], separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    if digest != expected_shrunk_d:
+        raise AuditError(
+            f"shrunk dep digest {digest} disagrees with expected shrunk_derived digest {expected_shrunk_d}"
+        )
+    matched_rows = rows_by_digest.get(digest, ())
+    base_meta, _, _ = _load_verified_checkpoint(work_root, base_d)
+    inner_metas = [_load_verified_checkpoint(work_root, d)[0] for d in inners]
+    for r in matched_rows:
+        row_s, base_fk, inner_fks = _expected_fit_keys_for_row(r)
+        if row_s != s_level:
+            raise AuditError(
+                f"shrunk dep {digest} s_level {s_level!r} disagrees with row {r['canonical_str']!r} ({row_s!r})"
+            )
+        seed = int(r["seed"])
+        y_len = int(np.asarray(npz[_pkg_array_key(r, "y_test")]).size)
+        _authenticate_checkpoint_identity(
+            base_meta, base_d, base_fk, seed, mc_id, t1_key_map=t1_key_map, expected_n_test=y_len
+        )
+        if base_meta.get("fold_sha256") != r["fold_sha256"]:
+            raise AuditError(f"shrunk base checkpoint {base_d} fold_sha256 mismatch on {digest}")
+        for k, (imeta, idig, ifk) in enumerate(zip(inner_metas, inners, inner_fks, strict=True)):
+            _authenticate_checkpoint_identity(
+                imeta, idig, ifk, seed, mc_id, t1_key_map=t1_key_map
+            )
     recomp = _recompute_shrunk_pred_raw(work_root, base_d, inners, s_level)
-    for r in rows_by_digest.get(digest, ()):
+    for r in matched_rows:
         if r["status"] != "ok":
             if recomp is not None:
                 raise AuditError(f"shrunk row {digest} marked failed but base+inners are ok")
@@ -1996,14 +2172,33 @@ def _verify_one_work_checkpoint_row(
     r: Mapping[str, str],
     tier: str,
     npz: Mapping[str, np.ndarray],
+    *,
+    mc_id: str,
+    t1_key_map: Mapping[str, Mapping[str, object]] | None,
 ) -> None:
     d = r["key_digest"]
+    row_s, expected_fk, _ = _expected_fit_keys_for_row(r)
+    if row_s in ("xs", "xr"):
+        raise AuditError(
+            f"shrunk ({row_s}) row {r['canonical_str']!r} (key {d}) missing required shrunk dependency record"
+        )
     cdir = wpath / "checkpoints" / d[:2] / d
     if not cdir.exists():
         if r["owner_tier"] == tier:
             raise AuditError(f"post-seal checkpoint corruption for key {d}: checkpoint directory missing")
         return
     meta, _, ckpt_arr = _load_verified_checkpoint(wpath, d)
+    y_len = int(np.asarray(npz[_pkg_array_key(r, "y_test")]).size)
+    _authenticate_checkpoint_identity(
+        meta,
+        d,
+        expected_fk,
+        int(r["seed"]),
+        mc_id,
+        owner_tier=r["owner_tier"],
+        t1_key_map=t1_key_map,
+        expected_n_test=y_len,
+    )
     if meta.get("fold_sha256") != r["fold_sha256"]:
         raise AuditError(f"post-seal checkpoint corruption for key {d}: fold_sha256 mismatch")
     if r["status"] == "ok":
@@ -2020,6 +2215,8 @@ def _verify_pkg_shrunk_and_checkpoints(
     manifest: Mapping[str, object],
     rows: Sequence[Mapping[str, str]],
     work_root: Path | None,
+    *,
+    t1_a3_manifest_path: Path | None = None,
 ) -> None:
     deps = cast(Mapping[str, object], manifest.get("dependencies", {}))
     shrunk_deps = [
@@ -2028,12 +2225,34 @@ def _verify_pkg_shrunk_and_checkpoints(
         for rec in cast(Sequence[Mapping[str, object]], deps.get(bname, ()))
         if rec.get("s_level") in {"xs", "xr"}
     ]
+    shrunk_by_digest = {str(rec["key_digest"]): rec for rec in shrunk_deps}
+    # Opus M2: every xs/xr row must carry a shrunk dependency record even if work_root is omitted.
+    has_shrunk_rows = False
+    for r in rows:
+        if r["owner_tier"] == "closed_form" or r["role"] == "head_only":
+            continue
+        row_s, _, _ = _expected_fit_keys_for_row(r)
+        if row_s in ("xs", "xr"):
+            has_shrunk_rows = True
+            rec = shrunk_by_digest.get(r["key_digest"])
+            if rec is None or rec.get("s_level") != row_s:
+                raise AuditError(
+                    f"shrunk ({row_s}) row {r['canonical_str']!r} (key {r['key_digest']}) "
+                    "missing required shrunk dependency record"
+                )
     pending = cast(Mapping[str, Sequence[str]], manifest.get("pending_shrunk_cells", {}))
-    if (shrunk_deps or pending) and work_root is None:
+    if (shrunk_deps or has_shrunk_rows or pending) and work_root is None:
         raise AuditError("auditing a package bundle with shrunk (xs/xr) or pending cells requires work_root")
+    t1_key_map: Mapping[str, Mapping[str, object]] | None = None
+    if t1_a3_manifest_path is not None and Path(t1_a3_manifest_path).is_file():
+        t1_a3 = cast(Mapping[str, object], json.loads(Path(t1_a3_manifest_path).read_text(encoding="utf-8")))
+        raw_km = t1_a3.get("t1_key_map")
+        if isinstance(raw_km, Mapping):
+            t1_key_map = cast(Mapping[str, Mapping[str, object]], raw_km)
     if work_root is None:
         return
     wpath = Path(work_root)
+    mc_id = str(manifest["machine_class_id"])
     for cell_lbl, digests in pending.items():
         for d in digests:
             if _checkpoint_is_valid_on_disk(wpath, str(d)):
@@ -2043,18 +2262,28 @@ def _verify_pkg_shrunk_and_checkpoints(
     rows_by_digest: dict[str, list[Mapping[str, str]]] = {}
     for r in rows:
         rows_by_digest.setdefault(r["key_digest"], []).append(r)
-    shrunk_digests = {str(rec["key_digest"]) for rec in shrunk_deps}
+    shrunk_digests = set(shrunk_by_digest)
     tier = str(manifest["tier"])
-    checked_ckpts: set[str] = set()
+    checked_rows: set[tuple[str, str, str, str, str, str, str, str]] = set()
     with np.load(bundle_dir / "arrays.npz", allow_pickle=False) as npz:
         for rec in shrunk_deps:
-            _verify_one_shrunk_dep(wpath, rec, rows_by_digest, npz)
+            _verify_one_shrunk_dep(
+                wpath, rec, rows_by_digest, npz, mc_id=mc_id, t1_key_map=t1_key_map
+            )
         for r in rows:
             d = r["key_digest"]
-            if r["owner_tier"] == "closed_form" or d in shrunk_digests or d in checked_ckpts:
+            if r["owner_tier"] == "closed_form" or d in shrunk_digests:
                 continue
-            checked_ckpts.add(d)
-            _verify_one_work_checkpoint_row(wpath, r, tier, npz)
+            r_id = (
+                d, r["role"], r["canonical_str"], r["generator"],
+                r["regime"], r["seed"], r["sample_size"], r["draw"],
+            )
+            if r_id in checked_rows:
+                continue
+            checked_rows.add(r_id)
+            _verify_one_work_checkpoint_row(
+                wpath, r, tier, npz, mc_id=mc_id, t1_key_map=t1_key_map
+            )
 
 
 def _import_lg_readings() -> object:
@@ -2483,7 +2712,9 @@ def audit_package_bundle(
     _verify_pkg_twin_specs(cast(Sequence[Mapping[str, object]], manifest["cells"]))
     rows = _verify_pkg_rows_and_arrays(root, manifest, folds_by_id)
     _audit_verify_pkg_dependencies(manifest, rows)
-    _verify_pkg_shrunk_and_checkpoints(root, manifest, rows, work_root)
+    _verify_pkg_shrunk_and_checkpoints(
+        root, manifest, rows, work_root, t1_a3_manifest_path=t1_a3_manifest_path
+    )
     _verify_pkg_pair_readings(root, manifest, rows)
     _verify_pkg_effects(root, manifest, rows, prior_bundle_dirs)
     verdicts = _recompute_pkg_verdicts(manifest, rows)
