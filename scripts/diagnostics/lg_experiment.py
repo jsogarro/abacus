@@ -68,6 +68,8 @@ __all__ = (
     "PACKAGE_TIERS",
     "PARITY_ATOL",
     "PARITY_EXPECTED_KEYS",
+    "PARITY_MODE_TOLERANCE_HARD",
+    "PARITY_MODE_X86_REPORT_ONLY",
     "PARITY_RTOL",
     "PINNED_ARM64_IMAGE_ID",
     "PINNED_PAIRED_CSV_SHA256",
@@ -4534,9 +4536,19 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 PARITY_RTOL = 1e-6
 PARITY_ATOL = 1e-7
+PARITY_MODE_TOLERANCE_HARD = "tolerance_hard"
+PARITY_MODE_X86_REPORT_ONLY = "x86_cross_arch_report_only"
 PARITY_EXPECTED_KEYS: tuple[tuple[str, int], ...] = tuple(
     (kind, seed) for kind in paired.PAIRED_KINDS for seed in lgs.PARITY_SEEDS
 )
+
+
+def _parity_mode_for_arch(cpu_arch: str) -> str:
+    if cpu_arch == "x86_64":
+        return PARITY_MODE_X86_REPORT_ONLY
+    if cpu_arch in {"aarch64", "arm64"}:
+        return PARITY_MODE_TOLERANCE_HARD
+    raise ValueError(f"unsupported cpu_arch for parity mode: {cpu_arch!r}")
 
 
 class ParityError(RuntimeError):
@@ -4554,6 +4566,8 @@ class ParityKeyCheck:
     repeat_bit_exact: bool
     max_abs_err: float
     max_rel_err: float
+    within_tolerance: bool = True
+    init_sha_matches_fixture: bool = True
 
 
 @dataclass(frozen=True)
@@ -4561,6 +4575,8 @@ class ParityReceipt:
     """Provenance receipt emitted by ``run_parity`` and checked before confirm runs."""
 
     passed: bool
+    parity_mode: str
+    all_within_tolerance: bool
     all_bit_exact: bool
     same_box_repeat_bit_exact: bool
     rtol: float
@@ -4587,12 +4603,14 @@ def _bytes_equal_canonical(actual: np.ndarray, expected: np.ndarray) -> bool:
     return act_c.shape == exp_c.shape and act_c.tobytes() == exp_c.tobytes()
 
 
-def _compare_array_parity(
+def _measure_array_parity(
     label: str,
     actual: np.ndarray,
     expected: np.ndarray,
     tols: tuple[float, float],
-) -> tuple[bool, float, float]:
+    *,
+    enforce_tolerance: bool = True,
+) -> tuple[bool, float, float, bool]:
     rtol, atol = tols
     a = np.asarray(actual, dtype=np.float64)
     b = np.asarray(expected, dtype=np.float64)
@@ -4602,7 +4620,8 @@ def _compare_array_parity(
         raise ParityError(f"{label}: non-finite values detected")
     diff = np.abs(a - b)
     bound = atol + rtol * np.abs(b)
-    if bool(np.any(diff > bound)):
+    exceeded = bool(np.any(diff > bound))
+    if exceeded and enforce_tolerance:
         worst = int(np.argmax(diff - bound))
         raise ParityError(
             f"{label}: exceeded tolerance at index {worst}: "
@@ -4612,6 +4631,18 @@ def _compare_array_parity(
     max_abs = float(diff.max()) if diff.size else 0.0
     nonzero = np.abs(b) > 0.0
     max_rel = float((diff[nonzero] / np.abs(b[nonzero])).max()) if bool(nonzero.any()) else 0.0
+    return bit_exact, max_abs, max_rel, not exceeded
+
+
+def _compare_array_parity(
+    label: str,
+    actual: np.ndarray,
+    expected: np.ndarray,
+    tols: tuple[float, float],
+) -> tuple[bool, float, float]:
+    bit_exact, max_abs, max_rel, _within = _measure_array_parity(
+        label, actual, expected, tols, enforce_tolerance=True
+    )
     return bit_exact, max_abs, max_rel
 
 
@@ -4636,6 +4667,8 @@ def _verify_one_parity_key(
     row: Mapping[str, str],
     npz_arrays: Mapping[str, np.ndarray],
     cfg_dims: tuple[syn.FitConfig, int, int],
+    *,
+    enforce_tolerance: bool = True,
 ) -> ParityKeyCheck:
     cfg, n_train, n_test = cfg_dims
     kind = row["fold"]
@@ -4654,7 +4687,11 @@ def _verify_one_parity_key(
     head_res = fit_cell(gfold, seed, a00, cfg=cfg, decoder_zero=True, rng="reference")
     if full_res.status != _STATUS_OK or head_res.status != _STATUS_OK:
         raise ParityError(f"{kind}_seed{seed}: parity fit failed ({full_res.status}, {head_res.status})")
-    if full_res.init_sha != row["init_state_sha256"] or head_res.init_sha != row["init_state_sha256"]:
+    init_sha_matches = (
+        full_res.init_sha == row["init_state_sha256"]
+        and head_res.init_sha == row["init_state_sha256"]
+    )
+    if enforce_tolerance and not init_sha_matches:
         raise ParityError(f"{kind}_seed{seed}: init_state_sha256 mismatch")
 
     prefix = f"{kind}_seed{seed}"
@@ -4671,18 +4708,32 @@ def _verify_one_parity_key(
         ("pred_oracle", full_res.pred_oracle, npz_arrays[f"{prefix}_pred_oracle"]),
     )
     all_exact = True
+    all_within = True
     max_abs = 0.0
     max_rel = 0.0
     for name, act, exp in comparisons:
-        exact, a_err, r_err = _compare_array_parity(f"{prefix}.{name}", act, exp, tols)
+        exact, a_err, r_err, within = _measure_array_parity(
+            f"{prefix}.{name}", act, exp, tols, enforce_tolerance=enforce_tolerance
+        )
         all_exact = all_exact and exact
+        all_within = all_within and within
         max_abs = max(max_abs, a_err)
         max_rel = max(max_rel, r_err)
 
     full_rep = fit_cell(gfold, seed, a00, cfg=cfg, decoder_zero=False, rng="reference")
     head_rep = fit_cell(gfold, seed, a00, cfg=cfg, decoder_zero=True, rng="reference")
     _assert_same_box_repeat(prefix, (full_res, head_res), (full_rep, head_rep))
-    return ParityKeyCheck(kind, seed, True, all_exact, True, max_abs, max_rel)
+    return ParityKeyCheck(
+        fold=kind,
+        seed=seed,
+        passed=True,
+        bit_exact=all_exact,
+        repeat_bit_exact=True,
+        max_abs_err=max_abs,
+        max_rel_err=max_rel,
+        within_tolerance=all_within,
+        init_sha_matches_fixture=init_sha_matches,
+    )
 
 
 def _resolve_base_commit(explicit: str | None) -> str:
@@ -4737,6 +4788,8 @@ def _write_receipt_atomic(out_dir: Path, receipt: ParityReceipt) -> None:
     tmp_path = out_dir / f".tmp-receipt-{os.getpid()}-{uuid.uuid4().hex[:8]}.json"
     payload = {
         "passed": receipt.passed,
+        "parity_mode": receipt.parity_mode,
+        "all_within_tolerance": receipt.all_within_tolerance,
         "all_bit_exact": receipt.all_bit_exact,
         "same_box_repeat_bit_exact": receipt.same_box_repeat_bit_exact,
         "rtol": receipt.rtol,
@@ -4791,11 +4844,18 @@ def run_parity(out_dir: Path, **kwargs: Unpack[RunParityKwargs]) -> ParityReceip
     with np.load(io.BytesIO(npz_bytes), allow_pickle=False) as npz:
         npz_arrays = {k: npz[k].copy() for k in npz.files}
 
+    parity_mode = _parity_mode_for_arch(mc.cpu_arch)
+    enforce_tolerance = parity_mode == PARITY_MODE_TOLERANCE_HARD
     checks = tuple(
-        _verify_one_parity_key(row, npz_arrays, (cfg, n_train, n_test)) for row in rows
+        _verify_one_parity_key(
+            row, npz_arrays, (cfg, n_train, n_test), enforce_tolerance=enforce_tolerance
+        )
+        for row in rows
     )
     receipt = ParityReceipt(
         passed=True,
+        parity_mode=parity_mode,
+        all_within_tolerance=all(c.within_tolerance for c in checks),
         all_bit_exact=all(c.bit_exact for c in checks),
         same_box_repeat_bit_exact=all(c.repeat_bit_exact for c in checks),
         rtol=PARITY_RTOL,
@@ -4864,22 +4924,38 @@ def _check_receipt_provenance(
     return rec_mc
 
 
-def _parse_and_check_receipt_keys(data: Mapping[str, object]) -> tuple[ParityKeyCheck, ...]:
+def _parse_and_check_receipt_keys(
+    data: Mapping[str, object],
+    *,
+    parity_mode: str,
+) -> tuple[ParityKeyCheck, ...]:
     raw_keys = data.get("keys")
     if not isinstance(raw_keys, list):
         raise TypeError("parity receipt missing keys list")
-    keys = tuple(
-        ParityKeyCheck(
-            fold=str(k["fold"]),
-            seed=int(k["seed"]),
-            passed=k.get("passed") is True,
-            bit_exact=bool(k["bit_exact"]),
-            repeat_bit_exact=k.get("repeat_bit_exact") is True,
-            max_abs_err=float(k["max_abs_err"]),
-            max_rel_err=float(k["max_rel_err"]),
+    parsed: list[ParityKeyCheck] = []
+    for k in raw_keys:
+        if not isinstance(k, Mapping):
+            raise TypeError("parity receipt key entry must be a mapping")
+        within_tol = k.get("within_tolerance")
+        if not isinstance(within_tol, bool):
+            raise ValueError("parity receipt key missing boolean within_tolerance")
+        init_matches = k.get("init_sha_matches_fixture")
+        if not isinstance(init_matches, bool):
+            raise ValueError("parity receipt key missing boolean init_sha_matches_fixture")
+        parsed.append(
+            ParityKeyCheck(
+                fold=str(k["fold"]),
+                seed=int(k["seed"]),
+                passed=k.get("passed") is True,
+                bit_exact=bool(k["bit_exact"]),
+                repeat_bit_exact=k.get("repeat_bit_exact") is True,
+                max_abs_err=float(k["max_abs_err"]),
+                max_rel_err=float(k["max_rel_err"]),
+                within_tolerance=within_tol,
+                init_sha_matches_fixture=init_matches,
+            )
         )
-        for k in raw_keys
-    )
+    keys = tuple(parsed)
     actual_order = tuple((k.fold, k.seed) for k in keys)
     if actual_order != PARITY_EXPECTED_KEYS:
         raise ValueError(
@@ -4889,6 +4965,13 @@ def _parse_and_check_receipt_keys(data: Mapping[str, object]) -> tuple[ParityKey
         raise ValueError("parity receipt contains a non-passing key")
     if not all(k.repeat_bit_exact for k in keys):
         raise ValueError("parity receipt contains a key without bit-exact same-box repeat")
+    if parity_mode == PARITY_MODE_TOLERANCE_HARD:
+        if not all(k.within_tolerance for k in keys):
+            raise ValueError("tolerance_hard parity receipt contains a key outside tolerance")
+        if not all(k.init_sha_matches_fixture for k in keys):
+            raise ValueError(
+                "tolerance_hard parity receipt contains a key with init_state_sha256 mismatch"
+            )
     return keys
 
 
@@ -4912,15 +4995,31 @@ def verify_parity_receipt(
     data = json.loads(path.read_text(encoding="utf-8"))
     if data.get("passed") is not True:
         raise ValueError(f"parity receipt is not passing: {path}")
+    expected_mode = _parity_mode_for_arch(mc.cpu_arch)
+    receipt_mode = data.get("parity_mode")
+    if not isinstance(receipt_mode, str) or receipt_mode != expected_mode:
+        raise ValueError(
+            f"parity receipt parity_mode {receipt_mode!r} does not match "
+            f"expected mode {expected_mode!r} for cpu_arch {mc.cpu_arch!r}"
+        )
+    all_within = data.get("all_within_tolerance")
+    if not isinstance(all_within, bool):
+        raise ValueError("parity receipt missing boolean all_within_tolerance")
     if data.get("same_box_repeat_bit_exact") is not True:
         raise ValueError("parity receipt missing passing A3 same-box bit-exact repeat")
     if data.get("rtol") != PARITY_RTOL or data.get("atol") != PARITY_ATOL:
         raise ValueError("parity receipt tolerance does not match frozen PARITY_RTOL/PARITY_ATOL")
 
     rec_mc = _check_receipt_provenance(data, mc, expected_box_id, approved_images)
-    keys = _parse_and_check_receipt_keys(data)
+    keys = _parse_and_check_receipt_keys(data, parity_mode=receipt_mode)
+    if all_within != all(k.within_tolerance for k in keys):
+        raise ValueError("parity receipt all_within_tolerance disagrees with per-key within_tolerance")
+    if receipt_mode == PARITY_MODE_TOLERANCE_HARD and not all_within:
+        raise ValueError("tolerance_hard parity receipt requires all_within_tolerance=True")
     return ParityReceipt(
         passed=True,
+        parity_mode=receipt_mode,
+        all_within_tolerance=all_within,
         all_bit_exact=bool(data["all_bit_exact"]),
         same_box_repeat_bit_exact=True,
         rtol=float(data["rtol"]),

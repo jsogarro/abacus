@@ -2230,6 +2230,8 @@ class ParityTests(unittest.TestCase):
             # Build a complete production-identity receipt and verify it passes, then mutate each required field.
             prod_payload = {
                 "passed": True,
+                "parity_mode": "tolerance_hard",
+                "all_within_tolerance": True,
                 "all_bit_exact": True,
                 "same_box_repeat_bit_exact": True,
                 "rtol": lge.PARITY_RTOL,
@@ -2255,6 +2257,8 @@ class ParityTests(unittest.TestCase):
                         "repeat_bit_exact": True,
                         "max_abs_err": 0.0,
                         "max_rel_err": 0.0,
+                        "within_tolerance": True,
+                        "init_sha_matches_fixture": True,
                     }
                     for kind, seed in lge.PARITY_EXPECTED_KEYS
                 ],
@@ -2264,8 +2268,12 @@ class ParityTests(unittest.TestCase):
             verified = lge.verify_parity_receipt(prod_path, machine_class=pinned_mc)
             self.assertEqual(len(verified.keys), 15)
             self.assertEqual(verified.box_id, lge.detect_box_id())
+            self.assertEqual(verified.parity_mode, "tolerance_hard")
+            self.assertTrue(verified.all_within_tolerance)
 
             mutations: list[tuple[str, dict[str, object]]] = [
+                ("missing_parity_mode", {k: v for k, v in prod_payload.items() if k != "parity_mode"}),
+                ("missing_all_within_tolerance", {k: v for k, v in prod_payload.items() if k != "all_within_tolerance"}),
                 ("reordered_keys", {**prod_payload, "keys": list(reversed(prod_payload["keys"]))}),
                 (
                     "failed_single_key",
@@ -2456,6 +2464,426 @@ class ParityTests(unittest.TestCase):
         self.assertFalse(bit_exact)
         self.assertEqual(max_abs, 0.0)
         self.assertEqual(max_rel, 0.0)
+
+    def test_x86_parity_report_only_passes_beyond_tolerance_and_records_errors(self) -> None:
+        keys = (("noise", 5), ("strong", 5))
+        x86_digest = "sha256:" + "c" * 64
+        x86_mc = replace(self.pinned_mc, cpu_arch="x86_64", image_id=x86_digest)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            approved = {"x86_64": frozenset({x86_digest})}
+            csv_path, npz_path = _write_tiny_parity_fixture(root / "fix", keys)
+
+            # Perturb strong_seed5 beyond tolerance and mismatch its init_state_sha256.
+            with np.load(npz_path, allow_pickle=False) as npz:
+                arrs = {k: npz[k].copy() for k in npz.files}
+            arrs["strong_seed5_pred_full"][0] = float(arrs["strong_seed5_pred_full"][0]) + 0.05
+            shifted_npz = root / "shifted.npz"
+            np.savez(shifted_npz, **arrs)  # type: ignore[arg-type]
+
+            with csv_path.open("r", newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            rows[1]["init_state_sha256"] = "0" * 64
+            shifted_csv = root / "shifted.csv"
+            with shifted_csv.open("w", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(rows)
+
+            out_dir = root / "x86_out"
+            receipt = lge.run_parity(
+                out_dir,
+                paired_csv=shifted_csv,
+                paired_npz=shifted_npz,
+                expected_keys=keys,
+                cfg=_TINY_CFG,
+                n_train=_B_TINY,
+                n_test=_N_TEST_TINY,
+                machine_class=x86_mc,
+                approved_images=approved,
+            )
+            self.assertTrue(receipt.passed)
+            self.assertEqual(receipt.parity_mode, "x86_cross_arch_report_only")
+            self.assertFalse(receipt.all_within_tolerance)
+            self.assertFalse(receipt.all_bit_exact)
+            self.assertTrue(receipt.same_box_repeat_bit_exact)
+
+            k_noise, k_strong = receipt.keys
+            self.assertTrue(k_noise.passed)
+            self.assertTrue(k_noise.within_tolerance)
+            self.assertTrue(k_noise.bit_exact)
+            self.assertTrue(k_noise.init_sha_matches_fixture)
+            self.assertEqual(k_noise.max_abs_err, 0.0)
+
+            self.assertTrue(k_strong.passed)
+            self.assertFalse(k_strong.within_tolerance)
+            self.assertFalse(k_strong.bit_exact)
+            self.assertFalse(k_strong.init_sha_matches_fixture)
+            self.assertGreaterEqual(k_strong.max_abs_err, 0.049)
+            self.assertGreater(k_strong.max_rel_err, 0.0)
+
+            raw = json.loads((out_dir / "receipt.json").read_text(encoding="utf-8"))
+            self.assertEqual(raw["parity_mode"], "x86_cross_arch_report_only")
+            self.assertIs(raw["all_within_tolerance"], False)
+            self.assertIs(raw["keys"][0]["within_tolerance"], True)
+            self.assertIs(raw["keys"][0]["init_sha_matches_fixture"], True)
+            self.assertIs(raw["keys"][1]["within_tolerance"], False)
+            self.assertIs(raw["keys"][1]["init_sha_matches_fixture"], False)
+
+    def test_x86_parity_hard_stops_on_repeat_fold_digest_shape_nonfinite_and_status(self) -> None:
+        keys = (("noise", 5),)
+        x86_digest = "sha256:" + "d" * 64
+        x86_mc = replace(self.pinned_mc, cpu_arch="x86_64", image_id=x86_digest)
+        approved = {"x86_64": frozenset({x86_digest})}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, npz_path = _write_tiny_parity_fixture(root / "fix", keys)
+
+            # 1. Same-box repeat not bit-exact -> ParityError.
+            orig_fit = lge.fit_cell
+            calls = 0
+
+            def _drifting_repeat(*args: object, **kwargs: object) -> lge.CellResult:
+                nonlocal calls
+                calls += 1
+                res = orig_fit(*args, **kwargs)  # type: ignore[arg-type]
+                if calls == 3 and res.pred_raw is not None:
+                    perturbed = res.pred_raw.copy()
+                    perturbed[0] = np.float32(float(perturbed[0]) + 1e-7)
+                    return replace(res, pred_raw=perturbed)
+                return res
+
+            with (
+                mock.patch.object(lge, "fit_cell", side_effect=_drifting_repeat),
+                self.assertRaises(lge.ParityError),
+            ):
+                lge.run_parity(
+                    root / "x86_drift",
+                    paired_csv=csv_path,
+                    paired_npz=npz_path,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                    machine_class=x86_mc,
+                    approved_images=approved,
+                )
+
+            # 2. fold_combined_sha256 mismatch -> ParityError.
+            with csv_path.open("r", newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            rows[0]["fold_combined_sha256"] = "f" * 64
+            bad_fold_csv = root / "bad_fold.csv"
+            with bad_fold_csv.open("w", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(rows)
+            with self.assertRaises(lge.ParityError):
+                lge.run_parity(
+                    root / "x86_bad_fold",
+                    paired_csv=bad_fold_csv,
+                    paired_npz=npz_path,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                    machine_class=x86_mc,
+                    approved_images=approved,
+                )
+
+            # 3. Shape mismatch -> ParityError.
+            with np.load(npz_path, allow_pickle=False) as npz:
+                bad_shape_arrs = {k: npz[k].copy() for k in npz.files}
+            bad_shape_arrs["noise_seed5_pred_full"] = bad_shape_arrs["noise_seed5_pred_full"][:-1]
+            bad_shape_npz = root / "bad_shape.npz"
+            np.savez(bad_shape_npz, **bad_shape_arrs)  # type: ignore[arg-type]
+            with self.assertRaises(lge.ParityError):
+                lge.run_parity(
+                    root / "x86_bad_shape",
+                    paired_csv=csv_path,
+                    paired_npz=bad_shape_npz,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                    machine_class=x86_mc,
+                    approved_images=approved,
+                )
+
+            # 4. Non-finite output -> ParityError.
+            with np.load(npz_path, allow_pickle=False) as npz:
+                nan_arrs = {k: npz[k].copy() for k in npz.files}
+            nan_arrs["noise_seed5_pred_full"][0] = np.nan
+            nan_npz = root / "nan.npz"
+            np.savez(nan_npz, **nan_arrs)  # type: ignore[arg-type]
+            with self.assertRaises(lge.ParityError):
+                lge.run_parity(
+                    root / "x86_nan",
+                    paired_csv=csv_path,
+                    paired_npz=nan_npz,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                    machine_class=x86_mc,
+                    approved_images=approved,
+                )
+
+            # 5. Non-ok fit status -> ParityError.
+            def _failed_fit(*args: object, **kwargs: object) -> lge.CellResult:
+                res = orig_fit(*args, **kwargs)  # type: ignore[arg-type]
+                return replace(res, status="failed")
+
+            with (
+                mock.patch.object(lge, "fit_cell", side_effect=_failed_fit),
+                self.assertRaises(lge.ParityError),
+            ):
+                lge.run_parity(
+                    root / "x86_failed_status",
+                    paired_csv=csv_path,
+                    paired_npz=npz_path,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                    machine_class=x86_mc,
+                    approved_images=approved,
+                )
+
+    def test_aarch64_parity_hard_stops_one_ulp_beyond_and_init_sha_mismatch(self) -> None:
+        keys = (("strong", 5),)
+        arm_mc = replace(
+            self.pinned_mc,
+            cpu_arch="aarch64",
+            image_id=lge.PINNED_ARM64_IMAGE_ID,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            csv_path, npz_path = _write_tiny_parity_fixture(root / "fix", keys)
+            receipt_ok = lge.run_parity(
+                root / "arm_ok",
+                paired_csv=csv_path,
+                paired_npz=npz_path,
+                expected_keys=keys,
+                cfg=_TINY_CFG,
+                n_train=_B_TINY,
+                n_test=_N_TEST_TINY,
+                machine_class=arm_mc,
+            )
+            self.assertEqual(receipt_ok.parity_mode, "tolerance_hard")
+            self.assertTrue(receipt_ok.all_within_tolerance)
+            self.assertTrue(receipt_ok.keys[0].within_tolerance)
+            self.assertTrue(receipt_ok.keys[0].init_sha_matches_fixture)
+
+            with np.load(npz_path, allow_pickle=False) as npz:
+                base_arrs = {k: npz[k].copy() for k in npz.files}
+            actual_val = float(base_arrs["strong_seed5_pred_full"][0])
+            _at_bound, beyond = _boundary_and_beyond(actual_val, lge.PARITY_RTOL, lge.PARITY_ATOL)
+            while abs(actual_val - beyond) <= lge.PARITY_ATOL + lge.PARITY_RTOL * abs(beyond):
+                beyond = math.nextafter(beyond, math.inf if beyond >= actual_val else -math.inf)
+            base_arrs["strong_seed5_pred_full"][0] = beyond
+            beyond_npz = root / "beyond.npz"
+            np.savez(beyond_npz, **base_arrs)  # type: ignore[arg-type]
+            with self.assertRaises(lge.ParityError):
+                lge.run_parity(
+                    root / "arm_beyond",
+                    paired_csv=csv_path,
+                    paired_npz=beyond_npz,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                    machine_class=arm_mc,
+                )
+
+            with csv_path.open("r", newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            rows[0]["init_state_sha256"] = "0" * 64
+            bad_init_csv = root / "bad_init.csv"
+            with bad_init_csv.open("w", newline="", encoding="utf-8") as fh:
+                writer = csv.DictWriter(fh, fieldnames=list(rows[0].keys()))
+                writer.writeheader()
+                writer.writerows(rows)
+            with self.assertRaises(lge.ParityError):
+                lge.run_parity(
+                    root / "arm_bad_init",
+                    paired_csv=bad_init_csv,
+                    paired_npz=npz_path,
+                    expected_keys=keys,
+                    cfg=_TINY_CFG,
+                    n_train=_B_TINY,
+                    n_test=_N_TEST_TINY,
+                    machine_class=arm_mc,
+                )
+
+    def test_verify_parity_receipt_enforces_parity_mode_and_accepts_x86_report_only(self) -> None:
+        x86_digest = "sha256:" + "e" * 64
+        x86_mc = replace(self.pinned_mc, cpu_arch="x86_64", image_id=x86_digest)
+        arm_mc = replace(
+            self.pinned_mc,
+            cpu_arch="aarch64",
+            image_id=lge.PINNED_ARM64_IMAGE_ID,
+        )
+        approved = {
+            "x86_64": frozenset({x86_digest}),
+            "aarch64": frozenset({lge.PINNED_ARM64_IMAGE_ID}),
+        }
+
+        def _make_receipt_payload(
+            mc: lge.MachineClass,
+            *,
+            parity_mode: str,
+            all_within: bool,
+            init_matches: bool,
+        ) -> dict[str, object]:
+            return {
+                "passed": True,
+                "parity_mode": parity_mode,
+                "all_within_tolerance": all_within,
+                "all_bit_exact": all_within,
+                "same_box_repeat_bit_exact": True,
+                "rtol": lge.PARITY_RTOL,
+                "atol": lge.PARITY_ATOL,
+                "base_commit": "460acc84",
+                "image_id": mc.image_id,
+                "box_id": lge.detect_box_id(),
+                "machine_class": asdict(mc),
+                "machine_class_id": lge.machine_class_id(mc),
+                "script_hashes": lge.script_source_hashes(),
+                "registry_sha256": lgm.registry_sha256(),
+                "paired_csv_sha256": lge.PINNED_PAIRED_CSV_SHA256,
+                "paired_npz_sha256": lge.PINNED_PAIRED_NPZ_SHA256,
+                "fit_config": asdict(syn.DEFAULT_FIT_CONFIG),
+                "n_train": syn.B,
+                "n_test": syn.N_TEST,
+                "keys": [
+                    {
+                        "fold": kind,
+                        "seed": seed,
+                        "passed": True,
+                        "bit_exact": all_within,
+                        "repeat_bit_exact": True,
+                        "max_abs_err": 0.0 if all_within else 0.03,
+                        "max_rel_err": 0.0 if all_within else 0.12,
+                        "within_tolerance": all_within,
+                        "init_sha_matches_fixture": init_matches,
+                    }
+                    for kind, seed in lge.PARITY_EXPECTED_KEYS
+                ],
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Valid x86 report-only receipt with out-of-tolerance errors passes on x86_64.
+            x86_payload = _make_receipt_payload(
+                x86_mc,
+                parity_mode="x86_cross_arch_report_only",
+                all_within=False,
+                init_matches=False,
+            )
+            x86_path = root / "x86_receipt.json"
+            x86_path.write_text(json.dumps(x86_payload), encoding="utf-8")
+            verified_x86 = lge.verify_parity_receipt(
+                x86_path, machine_class=x86_mc, approved_images=approved
+            )
+            self.assertEqual(verified_x86.parity_mode, "x86_cross_arch_report_only")
+            self.assertFalse(verified_x86.all_within_tolerance)
+            self.assertTrue(verified_x86.same_box_repeat_bit_exact)
+
+            # Same x86 report-only receipt verified on aarch64 -> refused.
+            with self.assertRaises(ValueError):
+                lge.verify_parity_receipt(
+                    x86_path, machine_class=arm_mc, approved_images=approved
+                )
+
+            # Receipt matching aarch64 provenance but carrying x86_cross_arch_report_only -> refused.
+            arm_wrong_mode = _make_receipt_payload(
+                arm_mc,
+                parity_mode="x86_cross_arch_report_only",
+                all_within=False,
+                init_matches=False,
+            )
+            arm_wrong_path = root / "arm_wrong_mode.json"
+            arm_wrong_path.write_text(json.dumps(arm_wrong_mode), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                lge.verify_parity_receipt(
+                    arm_wrong_path, machine_class=arm_mc, approved_images=approved
+                )
+
+            # Receipt matching x86_64 provenance but carrying tolerance_hard -> refused.
+            x86_wrong_mode = _make_receipt_payload(
+                x86_mc,
+                parity_mode="tolerance_hard",
+                all_within=True,
+                init_matches=True,
+            )
+            x86_wrong_path = root / "x86_wrong_mode.json"
+            x86_wrong_path.write_text(json.dumps(x86_wrong_mode), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                lge.verify_parity_receipt(
+                    x86_wrong_path, machine_class=x86_mc, approved_images=approved
+                )
+
+            # Missing parity_mode on both x86_64 and aarch64 -> refused.
+            for tag, target_mc, base_p in (
+                ("x86", x86_mc, x86_payload),
+                (
+                    "arm",
+                    arm_mc,
+                    _make_receipt_payload(
+                        arm_mc, parity_mode="tolerance_hard", all_within=True, init_matches=True
+                    ),
+                ),
+            ):
+                missing_mode = {k: v for k, v in base_p.items() if k != "parity_mode"}
+                mpath = root / f"missing_mode_{tag}.json"
+                mpath.write_text(json.dumps(missing_mode), encoding="utf-8")
+                with self.subTest(missing_mode=tag), self.assertRaises(ValueError):
+                    lge.verify_parity_receipt(
+                        mpath, machine_class=target_mc, approved_images=approved
+                    )
+
+            # x86 report-only receipt still rejects failed same-box repeat and altered rtol/atol.
+            for label, mutated in (
+                ("x86_no_repeat", {**x86_payload, "same_box_repeat_bit_exact": False}),
+                ("x86_bad_rtol", {**x86_payload, "rtol": 1e-3}),
+                ("x86_bad_atol", {**x86_payload, "atol": 1e-3}),
+            ):
+                mpath = root / f"{label}.json"
+                mpath.write_text(json.dumps(mutated), encoding="utf-8")
+                with self.subTest(mutation=label), self.assertRaises(ValueError):
+                    lge.verify_parity_receipt(
+                        mpath, machine_class=x86_mc, approved_images=approved
+                    )
+
+            # aarch64 tolerance_hard receipt refuses out-of-tolerance or init_sha mismatch claims.
+            arm_base = _make_receipt_payload(
+                arm_mc, parity_mode="tolerance_hard", all_within=True, init_matches=True
+            )
+            for label, mutated in (
+                (
+                    "arm_outside_tol",
+                    _make_receipt_payload(
+                        arm_mc, parity_mode="tolerance_hard", all_within=False, init_matches=True
+                    ),
+                ),
+                (
+                    "arm_init_mismatch",
+                    _make_receipt_payload(
+                        arm_mc, parity_mode="tolerance_hard", all_within=True, init_matches=False
+                    ),
+                ),
+                (
+                    "arm_inconsistent_all_within",
+                    {**arm_base, "all_within_tolerance": False},
+                ),
+            ):
+                mpath = root / f"{label}.json"
+                mpath.write_text(json.dumps(mutated), encoding="utf-8")
+                with self.subTest(mutation=label), self.assertRaises(ValueError):
+                    lge.verify_parity_receipt(
+                        mpath, machine_class=arm_mc, approved_images=approved
+                    )
 
 
 def _synthetic_diag_kwargs(
