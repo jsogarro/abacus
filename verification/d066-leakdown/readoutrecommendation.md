@@ -1,16 +1,17 @@
-# Light ST-GNN Synthetic Run — Interim v2 Lock
+# Light ST-GNN Synthetic Run — v2 Lock after Part 2
 
-> **Status:** interim lock, not a registration. `L1_lin3_rgat1` is the working
-> v2 architecture. Part 2 (a lagged-synthetic gate, then a training-budget
-> gate) has not been run and can amend this lock. Nothing here is merged or
-> registered.
+> **Status:** architecture lock after the Part 2 gates, not a registration.
+> `L1_lin3_rgat1` remains the v2 architecture. The lag gate left `L0` dropped
+> and left the lags grid unchanged. The budget gate left the ranking unchanged
+> and moved `epochs` and `lr` onto the validation surface. Nothing here is
+> merged or registered.
 >
 > **Scope:** the 420-fit screen was produced locally on Windows / Anaconda
 > Python 3.12.11. This copy is the published record on `diag/d066-leakdown`.
 > The CSVs, summary, and run manifest are in this directory. The code is
 > `scripts/diagnostics/d066_light_stgnn.py` and
 > `scripts/diagnostics/d066_light_synthetic.py`. The tests are
-> `tests/tooling/test_d066_light_stgnn.py` (fourteen tests: the variant
+> `tests/tooling/test_d066_light_stgnn.py` (sixteen tests: the variant
 > contract plus the published-artifact checks). `src/abacus_core/` is unchanged.
 > No run log was committed.
 
@@ -30,17 +31,16 @@ then frozen, then tested once:
 | `lags` | `{3, 6, 12}` — maximum delays **2, 5, and 11**. `lags=L` is a causal kernel over delays `0 … L−1` |
 | `hidden` | `{6, 8, 16}` |
 | dropout | `{0.1, 0.0}` |
-| `lr` | the registered learning-rate sweep |
+| `epochs` | `{20, 100, 200}` |
+| `lr` | `{3e-3, 1e-2, 3e-2}` |
 
 **Pinned, and not reopened in validation:** one R-GAT layer, linear decoder,
-`head_wd = 0.01`, `epochs = 20`. The pin is the paired trade-off in §1.3.
-The budget gate in §9 can still hold the whole promotion. It is not a second
-architecture sweep.
+`head_wd = 0.01`. The pin is the paired trade-off in §1.3. §9 did not hold
+the promotion and did not reopen depth or the decoder.
 
-**`L0_raw_rgat1`:** provisionally dropped. No validation slot. Its zero
-temporal context is inconsistent with a lag-based Granger graph and is
-untested on real data. That is not a proof that `L0` is wrong. The lag gate
-in §9 tests it.
+**`L0_raw_rgat1`:** dropped. No validation slot. The lag gate in §9 measured
+the blind spot on lagged iid signal. `L0` loses to `L1` at `k=1` and `k=2`
+on 0/5 seeds.
 
 **Dropped outright:** `L1_mlp`, `L2_lin3_rgat2`, `L1_nograph`, `V1_H8`.
 
@@ -101,15 +101,14 @@ At matched `wd`, 15 of the 16 graph-bearing light cells (`L0`, `L1`, `L2`,
 
 ### 1.4 What this screen does not show
 
-The TCN underperforms `L1` under the frozen 20-step budget (`lr=3e-3`,
-zero-initialised decoder). That is a package comparison, not a demonstration
-that the TCN destroyed information. The budget gate in §9 confirms or
-overturns it.
+The TCN underperforms `L1` under the 20-step screen and under both budget-gate
+settings in §9. The ranking is the architecture. The recovery level moves
+with the budget.
 
 `g_test_abs` in `light-results.csv` is the mean of `|g|` over all 30 nodes.
 Only CPI is predicted, so that mean is not the CPI decoder output. The
-no-graph check in §4.4 uses this all-node figure. CPI-only `|g|` is not in
-the published files. Part 2 logs it as `g_cpi_abs`.
+no-graph check in §4.4 uses this all-node figure. CPI-only `|g|` is
+`g_cpi_abs` in the Part 2 CSVs.
 
 ---
 
@@ -207,7 +206,7 @@ Absolute noise ratio `≤ 1.02`:
 `L0@wd=1` (mid 0.3351, noise 1.0320) and `L0@wd=3` (mid 0.2914, noise 1.0246)
 beat `V1` on mid and sit under the 1.0338 diagnostic. They do not clear
 `≤ 1.02`. These cells are evidence about the dial. They are not candidates.
-`L0` has no validation slot unless the lag gate adds one.
+The lag gate did not add a validation slot for `L0`.
 
 ### 4.3 `L1_nograph` matches OLS
 
@@ -249,8 +248,10 @@ nodes' history. `L0` cannot widen that window: identity fixes `lags=1` and
    graph with no 2-hop path. One layer is the pin. `L2` is out.
 4. The graph channel carries the planted signal (`L1` minus `L1_nograph`,
    5/5 on mid and strong).
-5. Under the frozen 20-step budget, `L1` beats `V1` on mid and strong in 5/5.
-   The TCN sentence stops there until the budget gate.
+5. `L1` beats `V1` on mid and strong in 5/5 at the 20-step budget, and on
+   signal and strong in 5/5 at both §9 budget settings. The ranking holds.
+   The recovery level is budget-dependent, so `epochs` and `lr` are validation
+   knobs.
 6. `wd` moves signal and noise together inside a variant. It is a validation
    knob, not a cell the screen pre-commits.
 
@@ -272,78 +273,99 @@ the screened width. `6` and `16` were not screened on `L1`.
 | `lags` | `{3, 6, 12}` (max delays 2, 5, 11) | no |
 | `hidden` | `{6, 8, 16}` | no |
 | dropout | `{0.1, 0.0}` | no |
-| `lr` | registered sweep | no |
+| `epochs` | `{20, 100, 200}` | no |
+| `lr` | `{3e-3, 1e-2, 3e-2}` | no |
 | R-GAT layers | 1 | yes |
 | decoder | linear | yes |
 | `head_wd` | 0.01 | yes |
-| `epochs` | 20 | yes, unless §9 holds the promotion |
 
-Selection uses the registered validation metric. Freeze, then test once.
+Selection uses the registered validation metric. The budget sweep runs first,
+`epochs × lr` (9 cells) at `wd=0.1`, `lags=3`, `hidden=8`, dropout `0.0`,
+which is the cell the budget gate scored. The registered metric picks that
+budget. Then sweep `wd × lags × hidden × dropout` at the chosen budget.
+Freeze, then test once.
 
 `L1_nograph` is the Arm 5 control, not an architecture candidate. `V1_H8`
 was the capacity control on this screen and is not carried forward.
 
 ---
 
-## 8. What promotion will cost, after Part 2
+## 8. What promotion will cost
 
-Not in this amendment. When the lock survives Part 2, promotion is a
+Not in this amendment. The architecture survived Part 2. Promotion is a
 `src/abacus_core/model` change: move `LagLinearEncoder`, `LinearDecoder`,
 `LightRGATStack`, and the factory; regenerate `data/derived-v5` into a fresh
 output root; register a new freeze and a D/DU row; document every public name.
 
 ---
 
-## 9. Part 2 — not run
+## 9. Part 2 — run
 
-These gates run after this interim lock. Either one can amend §1. Rule 3
-dominates rule 1: if `L1` fails inside its window, the gate stops, including
-when `L0` only ties it at zero.
+Both gates ran through `uv` on the project environment (Python 3.12.11
+Anaconda, torch 2.8.0+cpu). Nothing diverged. `k` is the lag at which the
+synthetic neighbour signal sits: the outcome uses `nbr[t−k]`, the oracle
+points at the same lag, and `x[:, :, NBR, 0]` stays the raw series. `k=0`
+is the original contemporaneous screen.
+
+| Gate | Fits | Wall | Files |
+|---|---:|---:|---|
+| Lag | 270 | 1586.6 s | `part2-lag-results.csv`, `part2-lag-manifest.json` |
+| Budget | 60 | 2196.5 s | `part2-budget-results.csv`, `part2-budget-curves.csv`, `part2-budget-manifest.json` |
+
+The runner is `scripts/diagnostics/d066_light_part2.py`. It does not rewrite
+the 420-fit CSVs or `light-manifest.json`.
 
 ### 9.1 Lagged neighbour
 
-Change only the outcome term, to `coef * nbr[t−k]`, and point the oracle
-neighbour column at the same lag. Leave `x[:, :, NBR, 0]` as the raw series.
-`k=0` stays the current generator, so existing folds are unchanged in the
-environment that built them. `k ∈ {1, 2, 6}`: delays 1 and 2 are inside
-`L1`'s kernel, delay 6 is outside it.
+Cells `L0`, `L1`, `V1`. `wd ∈ {0.1, 1.0}`. Kinds `noise`, `signal`, `strong`.
+Seeds 0–4. `k ∈ {1, 2, 6}`. Delays 1 and 2 are inside the `lags=3` kernel.
+Delay 6 is outside it. The signal kind decides. Strong is AR(1) with ρ = 0.9,
+so a blind `L0` still correlates at `0.9^k`. Noise has coefficient 0 and is
+identical across `k`.
 
-Cells: `L0`, `L1`, `V1`. `wd ∈ {0.1, 1.0}`. Kinds: `noise`, `signal`,
-`strong`. Seeds 0–4. 270 fits. Log `g_cpi_abs = mean(|g[:, CPI]|)`.
+Signal and strong recovery below are `wd=0.1` means. The parenthetical is how
+many of five seeds have positive recovery.
 
-The **signal** kind decides. Its neighbour is iid, so a blind model cannot
-ride `nbr[t]` onto `nbr[t−k]`. The strong kind is AR(1) with ρ = 0.9, and a
-blind `L0` still correlates with the lagged neighbour at `0.9^k`. The noise
-kind has coefficient 0 and decides nothing.
+| k | Variant | signal rec | strong rec | noise ratio |
+|---:|---|---:|---:|---:|
+| 1 | `L0` | −0.055 (0/5) | +0.245 | 1.036 |
+| 1 | `L1` | +0.236 (5/5) | +0.372 | 1.060 |
+| 1 | `V1` | −0.008 (2/5) | +0.156 | 1.034 |
+| 2 | `L0` | −0.044 (0/5) | +0.219 | 1.036 |
+| 2 | `L1` | +0.155 (5/5) | +0.361 | 1.060 |
+| 2 | `V1` | +0.022 (3/5) | +0.205 | 1.034 |
+| 6 | `L0` | −0.038 (2/5) | +0.117 | 1.036 |
+| 6 | `L1` | −0.102 (0/5) | +0.190 | 1.060 |
+| 6 | `V1` | +0.046 (4/5) | +0.295 | 1.034 |
 
-On the signal kind, per seed, recoverable share:
+At `wd=1` the signal pattern is the same and slightly smaller. Noise ratios
+there are `L0` 1.032, `L1` 1.049, `V1` 1.021, identical across `k`.
 
-1. Add `L0` to validation only if it beats or ties `L1` at both `k=1` and
-   `k=2`, in a majority of the five seeds at each. Its surface would be `wd`,
-   dropout, and `lr`, with no `lags` or `hidden` knob.
-2. Any other `L0` pattern, including a split across `k=1` and `k=2`, leaves
-   `L0` dropped.
-3. If `L1` loses its recovery at `k=1` or `k=2`, stop. The encoder failed
-   inside its own window. Do not add `L0` on a tie, including a 0=0 tie.
-4. `L1` recovering at `k=1` and `k=2` and failing at `k=6` is the window
-   working. The lags grid does not change.
-5. `L1` recovering at `k=6` on the signal kind stops the gate. Treat that as
-   leakage or a bug.
+`L0` loses to `L1` on signal at `k=1` and `k=2` on 0/5 seeds, at both weight
+decays. At `k=6` its mean is still negative. `L1` recovers inside the window
+and fails outside it, on 0/5 seeds. Rule 3 does not fire. Rule 5 does not
+fire. `L0` stays dropped. The lags grid stays `{3, 6, 12}`.
 
 ### 9.2 Budget
 
-`V1@0.1` and `L1@0.1`, seeds 0–4, all three kinds. Four runs: each model at
-200 epochs with `lr=3e-3`, and each model at 20 epochs with `lr=3e-2`. 120
-fits. Score the last epoch, and keep the epoch curve.
+`V1` and `L1` at `wd=0.1`, seeds 0–4, all three kinds. Two settings: 200
+epochs at `lr=3e-3`, and 20 epochs at `lr=3e-2`. 60 fits. The decision is the
+last epoch. Curves are in `part2-budget-curves.csv`. No run diverged.
 
-Screen baselines at 20 epochs and `lr=3e-3`: mid recovery 0.2145 versus
-−0.0119, strong 0.3614 versus 0.0971.
+| Setting | Model | signal rec | strong rec | noise ratio |
+|---|---|---:|---:|---:|
+| 200 epochs | `V1` | −0.346 | +0.308 | 1.528 |
+| 200 epochs | `L1` | +0.891 | +0.936 | 1.161 |
+| `lr=3e-2` | `V1` | −0.227 | +0.193 | 1.402 |
+| `lr=3e-2` | `L1` | +0.858 | +0.872 | 1.153 |
 
-Hold the light direction only if, on final weights, `V1` matches or beats
-`L1` on mid or on strong in a majority of the five seeds. A smaller `L1`
-lead confirms §1. A diverged `lr=3e-2` run is uninformative, not a hold. A
-peak mid-curve that is gone by the last epoch is not a hold. The last-epoch
-rule is the decision. The curve is the record of it.
+`V1` is behind `L1` on 0/5 seeds for signal and for strong, at both settings.
+The hold condition is not met. Screen `L1` signal recovery was 0.21 and its
+noise ratio was 1.06. At 200 epochs those are 0.89 and 1.16. `L1`'s own noise
+ratio rose. It is quieter than `V1` because `V1` rose from 1.03 to 1.53.
+`epochs` and `lr` join the validation surface. The registered validation
+metric picks the operating point. The 200-epoch level is synthetic ranking
+evidence.
 
 ---
 
@@ -354,13 +376,13 @@ rule is the decision. The curve is the record of it.
 - `light-manifest.json` keeps the hashes of the scripts and the summary as
   the run wrote them. The committed files differ. CSV byte hashes still match
   that manifest. See the README.
-- `g_test_abs` is all-node. `g_cpi_abs` waits on Part 2.
-- The budget comment is open until §9.2.
+- `g_test_abs` in the 420-fit file is all-node. `g_cpi_abs` is logged on the Part 2 refits.
+- The budget gate has been run. See §9.2.
 
 ---
 
 ## 11. One-line answer
 
-Interim v2 architecture: **`L1_lin3_rgat1`**, one R-GAT layer, linear
-decoder, `wd` and the lag window chosen in validation. `L0` stays out unless
-the lag gate adds it. The budget gate can still hold this promotion.
+v2 architecture: **`L1_lin3_rgat1`**, one R-GAT layer, linear decoder.
+`wd`, the lag window, `epochs`, and `lr` are chosen in validation. `L0` stays
+out.

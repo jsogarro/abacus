@@ -157,9 +157,19 @@ def _fingerprint_status() -> str:
     )
 
 
-def fit_one(variant: str, wd: float, kind: str, seed: int) -> dict[str, object]:
+def fit_one(
+    variant: str,
+    wd: float,
+    kind: str,
+    seed: int,
+    *,
+    lag: int = 0,
+    epochs: int | None = None,
+    lr: float = 3e-3,
+) -> dict[str, object]:
     torch.manual_seed(seed)
-    fold = make_fold(seed, kind)
+    fold = make_fold(seed, kind, lag=lag)
+    n_epochs = training.EPOCHS if epochs is None else epochs
     head = build_head(fold)
     y = torch.tensor(fold.y_train, dtype=torch.float32)[:, None]
     scale = fit_target_scale(y[:, 0], list(range(len(y))))
@@ -178,8 +188,15 @@ def fit_one(variant: str, wd: float, kind: str, seed: int) -> dict[str, object]:
         out = model(fold.x_train, edge_index, edge_type, head(ftr))
         return supervised_loss(out.pred, y, mask, scale, lam=0.0, n_aux=0)
 
-    opt = training.make_optimizer(model, linear_heads=[head], lr=3e-3, weight_decay=wd)
-    training.fit_fixed_epochs([model, head], step, opt, training.EPOCHS)
+    opt = training.make_optimizer(model, linear_heads=[head], lr=lr, weight_decay=wd)
+    losses: list[float] = []
+    diverged = False
+    for _ in range(n_epochs):
+        try:
+            losses.extend(training.fit_fixed_epochs([model, head], step, opt, 1))
+        except FloatingPointError:
+            diverged = True
+            break
     model.eval()
     head.eval()
     with torch.no_grad():
@@ -202,6 +219,13 @@ def fit_one(variant: str, wd: float, kind: str, seed: int) -> dict[str, object]:
         "ratio_vs_ols": mse_model / mse_ols,
         "recoverable_share": share,
         "g_test_abs": float(out.g.abs().mean()),
+        "g_cpi_abs": float(out.g[:, CPI].abs().mean()),
+        "lag": lag,
+        "lr": lr,
+        "epochs": n_epochs,
+        "epochs_completed": len(losses),
+        "diverged": diverged,
+        "loss_curve": losses,
         "param_count": n_params,
         "params_per_row": n_params / B,
         "fold_combined_sha256": fold_fingerprint(fold)["combined"],

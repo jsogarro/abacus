@@ -149,7 +149,7 @@ python3.12 scripts/diagnostics/d066_e_launch.py --dry-run --plan-file <plan-path
 
 ## Light architecture screen
 
-A separate local screen of seven encoders and decoders on the same three folds and seeds 0–4 (`scripts/diagnostics/d066_light_stgnn.py`, `scripts/diagnostics/d066_light_synthetic.py`). It does not change `src/abacus_core/`. 420 fits, 2055.7 s, torch 2.8.0+cpu, Windows / Anaconda Python 3.12.11. In-harness V1 at `wd = 0.1` reproduces the Wave A′ V1 row within 0.0008 (strong 0.0971 vs 0.0978, mid −0.0119 vs −0.0125, noise 1.0338 vs 1.0334). The interim lock, which Part 2 can still amend, is `readoutrecommendation.md`: `L1_lin3_rgat1`, `wd` not pinned, `L0` provisional.
+A separate local screen of seven encoders and decoders on the same three folds and seeds 0–4 (`scripts/diagnostics/d066_light_stgnn.py`, `scripts/diagnostics/d066_light_synthetic.py`). It does not change `src/abacus_core/`. 420 fits, 2055.7 s, torch 2.8.0+cpu, Windows / Anaconda Python 3.12.11. In-harness V1 at `wd = 0.1` reproduces the Wave A′ V1 row within 0.0008 (strong 0.0971 vs 0.0978, mid −0.0119 vs −0.0125, noise 1.0338 vs 1.0334). The lock after the Part 2 gates is `readoutrecommendation.md`: `L1_lin3_rgat1`, `wd` not pinned, `L0` dropped, `epochs` and `lr` on the validation surface.
 
 The screen's `make_fold(0, "noise")` fingerprint is `4bb4efdf915c141ca147e352c60bb28f8226f6399df540bb8ba0deb617f555c9`. `paired-manifest.json` records the pinned-image fingerprint `4dc9982eede9f6680ced950e48f2e51a5695ca44a9e458b2e8839082001d6712` at `fold_fingerprints.noise_seed0.combined`. Those two hashes are different environments. This amendment does not make them match.
 
@@ -161,6 +161,13 @@ The screen's `make_fold(0, "noise")` fingerprint is `4bb4efdf915c141ca147e352c60
 | `light-mse.csv` | 84 per-cell rows, bytes as committed (CRLF) | `2980de564d8a1f82b2978cefc81e65db834993826e9ab2ba5d7b8f395f77f2bb` |
 | `light-manifest.json` | run provenance, LF | `f2c3e535f7b9a99a4043c02972afdb577ff9ec4f5e410225165b6a85ee3adcaf` |
 | `light-summary.md` | ranked table, amended, LF | `2cd0b1705e15b696596a60e0b0748429c917fc22af0148e0900d0a2ee18de306` |
-| `readoutrecommendation.md` | interim lock, LF | `1db3909ba51071a9e49e7fda6e84e003d45a075941bcf972056a352671345867` |
-| `scripts/diagnostics/d066_light_synthetic.py` | committed script, LF | `7e2eda0c3ce332aab01ab9c2413ed353df7116311e284d98c8307505432f9cc4` |
+| `readoutrecommendation.md` | lock after Part 2, LF | `a2a82d8625e050599f8b68671f30096719544021aac3538bce877c45e3d7a55f` |
+| `scripts/diagnostics/d066_light_synthetic.py` | committed script, LF | `4e65866eb7d666714b6dbcc4353ceb2a8428c4824ee746c00026c102d9f11e7b` |
 | `scripts/diagnostics/d066_light_stgnn.py` | committed model, LF | `8aa26051829788b4c98b86b08d9127e65f7a70ad3ffc3a4207df5915aa7d0951` |
+| `scripts/diagnostics/d066_synthetic.py` | generator with optional lag, LF | `f4948cc090554bc54adf1fae5bf676550aa3de2e38b191f9e175d23316c4444c` |
+| `scripts/diagnostics/d066_light_part2.py` | Part 2 runner, LF | `77a813b790c75418a8cda8e4f69fddf28d98455a1c1fd4c4e2e687b6ab8c127a` |
+| `part2-lag-results.csv` | 270 lag-gate rows, LF | `ef8877faf9d3009ac1349dd1e53809532ba78e092b4878bde9879232f526036b` |
+| `part2-lag-manifest.json` | lag-gate provenance, LF | `b21aaaeefbc5a781e21f5e3ebff8e510093dc3415c334aae90a0b59fa936b4d9` |
+| `part2-budget-results.csv` | 60 budget-gate rows, LF | `ba40b3ecc60aca2fbe3fbc0e2fee79f21bddfd9a267ee06eebc67471c5088c3a` |
+| `part2-budget-curves.csv` | 6,600 training-loss rows, LF | `c7ea036f878bd866ac511074b9d47bf95d023374176f30210ad2641545a4e129` |
+| `part2-budget-manifest.json` | budget-gate provenance, LF | `a1cfc524e0518b9b125c9a79fa5cb50b0c397ba7fb1142a5cac6c4f1a1628e8a` |

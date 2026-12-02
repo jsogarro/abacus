@@ -79,10 +79,25 @@ def _ar1(rng: np.random.Generator, n: int, steps: int, rho: float) -> np.ndarray
     return out
 
 
-def make_fold(seed: int, kind: str, *, n_train: int = B, n_test: int = N_TEST, n_nodes: int = N) -> Fold:
-    """Pure and seeded: the same arguments give the same bytes."""
+def make_fold(
+    seed: int,
+    kind: str,
+    *,
+    n_train: int = B,
+    n_test: int = N_TEST,
+    n_nodes: int = N,
+    lag: int = 0,
+) -> Fold:
+    """Pure and seeded: the same arguments give the same bytes.
+
+    ``lag=0`` is the original generator. A positive ``lag`` changes only the outcome
+    term and the oracle neighbour column, to ``nbr[t-lag]``. The node series in ``x``
+    stays the raw path, so a delay-0 reader does not receive the lagged value.
+    """
     if kind not in COEF:
         raise ValueError(f"unknown fold kind {kind!r}")
+    if type(lag) is not int or not 0 <= lag < T:
+        raise ValueError(f"lag must be an int in 0..{T - 1}, got {lag!r}")
     rng = np.random.default_rng(seed)
     n = n_train + n_test
     x = rng.standard_normal((n, T, n_nodes, FEATURES))
@@ -96,12 +111,17 @@ def make_fold(seed: int, kind: str, *, n_train: int = B, n_test: int = N_TEST, n
     for ch, v in zip(range(2, 6), (sin1, cos1, sin2, cos2), strict=True):
         x[:, :, CPI, ch] = v[:, None]
     x[:, :, :, 1] = np.where(np.arange(n_nodes) < 2, 1.0, x[:, :, :, 1])   # present flags of the two real nodes
-    y = 0.7 * s[:, -1] + 0.5 * sin1 + 0.3 * cos1 + COEF[kind] * nbr[:, -1] + np.sqrt(NOISE_VAR) * rng.standard_normal(n)
+    if lag == 0:
+        y = 0.7 * s[:, -1] + 0.5 * sin1 + 0.3 * cos1 + COEF[kind] * nbr[:, -1] + np.sqrt(NOISE_VAR) * rng.standard_normal(n)
+        nbr_at_lag = nbr[:, -1]
+    else:
+        y = 0.7 * s[:, -1] + 0.5 * sin1 + 0.3 * cos1 + COEF[kind] * nbr[:, -1 - lag] + np.sqrt(NOISE_VAR) * rng.standard_normal(n)
+        nbr_at_lag = nbr[:, -1 - lag]
     feats = np.column_stack([s[:, -1], s[:, -2], s[:, -3], s[:, -7], s[:, -13], s[:, -12:].std(1),
                              sin1, cos1, sin2, cos2])
     tr, te = slice(0, n_train), slice(n_train, n)
     xt = torch.tensor(x, dtype=torch.float32)
-    return Fold(xt[tr], xt[te], feats[tr], feats[te], y[tr], y[te], nbr[tr, -1], nbr[te, -1], kind)
+    return Fold(xt[tr], xt[te], feats[tr], feats[te], y[tr], y[te], nbr_at_lag[tr], nbr_at_lag[te], kind)
 
 
 def _mse(pred: np.ndarray, y: np.ndarray) -> float:
