@@ -248,7 +248,7 @@ class DeterminationTests(unittest.TestCase):
         self.assertEqual(self.long_memory["reason"], "ok")
         self.assertGreater(float(self.long_memory["natural_d"]), 0.0)
         self.assertLess(float(self.long_memory["natural_d"]), 1.0)
-        # DU-020's L_max=92 rejects d=0.65 (l*=125) and binds this fixture to 0.95.
+        # DU-017's L_max=92 rejects d=0.65 (l*=125) and binds this fixture to 0.95.
         self.assertEqual(self.long_memory["natural_d"], 0.65)
         self.assertGreater(int(self.long_memory["natural_l"]), L_MAX)
         self.assertTrue(self.long_memory["cap_binding"])
@@ -352,7 +352,7 @@ class DeterminationTests(unittest.TestCase):
         rule = self.document["rule"]
         assert isinstance(rule, str)
         self.assertIn("A-6.3", rule)
-        self.assertIn("DU-020", rule)
+        self.assertIn("DU-017", rule)
         self.assertTrue(rule.endswith("."))
 
     def test_natural_determination_records_every_testable_d(self) -> None:

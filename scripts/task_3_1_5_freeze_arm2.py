@@ -274,7 +274,7 @@ def main() -> int:
     print(f"below_one {headline['below_one']}")
     print(f"cpi_reason {cpi['reason']}")
     print(f"l_max {document['l_max']:.1f}")
-    assert float(document["l_max"]) == 92.0, f"l_max {document['l_max']} is not DU-020's 92"
+    assert float(document["l_max"]) == 92.0, f"l_max {document['l_max']} is not DU-017's 92"
     print(f"cap_rejected_every_d {headline['cap_rejected_every_d']}")
     print(f"a5_test_folds {mask['test_folds']} affected {mask['affected_folds']}")
     print(f"a5_per_horizon {mask['per_horizon']}")
