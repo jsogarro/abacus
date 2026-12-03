@@ -13,6 +13,7 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+from pathlib import Path
 from typing import Final
 
 import numpy as np
@@ -33,6 +34,7 @@ from .v2_registry import (
     V2_HELD_LAGS,
     V2Pass2Setting,
     V2Registry,
+    decode_pass1_id,
     decode_pass2_id,
     pass1_lock,
     profile_from_pass2,
@@ -40,13 +42,22 @@ from .v2_registry import (
 
 __all__ = (
     "V2_DEFAULT_WORKERS",
+    "V2_PASS1_FITS",
+    "V2_PASS2_NEW_SETTINGS",
     "V2HorizonLock",
     "V2Selection",
     "run_v2_validation",
     "run_v2_test",
     "report_pass1_budget",
+    "report_pass2_budget",
+    "write_v2_selection",
     "selection_fingerprint",
 )
+
+#: 96 settings × 40 folds × 3 seeds, each trained to 200 epochs.
+V2_PASS1_FITS: Final = 96 * 40 * 3
+#: 576 Pass 2 rows minus the 8 held CPI rows that reuse a Pass 1 checkpoint.
+V2_PASS2_NEW_SETTINGS: Final = 568
 
 V2_DEFAULT_WORKERS: Final = 4
 
@@ -72,11 +83,91 @@ class V2Selection:
     winners: Mapping[tuple[int, str], str]
 
 
-def report_pass1_budget(*, seconds_per_fit: float, workers: int = V2_DEFAULT_WORKERS) -> dict[str, float]:
-    """Pass 1 is 96 settings × 40 folds × 3 seeds = 11,520 fits at 200 epochs."""
-    n_fits = 96 * 40 * 3
-    hours = budget_hours(n_fits, seconds_per_fit)
-    return {"fits": float(n_fits), "hours": hours, "workers": float(workers)}
+def _seconds(seconds_per_fit: float | None) -> float | None:
+    if seconds_per_fit is None:
+        return None
+    if type(seconds_per_fit) is not float or not math.isfinite(seconds_per_fit) or seconds_per_fit < 0:
+        raise ContractViolation("seconds_per_fit must be a nonnegative finite float")
+    return seconds_per_fit
+
+
+def _workers(workers: int) -> int:
+    if type(workers) is not int or workers < 1:
+        raise ContractViolation("workers must be a positive integer")
+    return workers
+
+
+def report_pass1_budget(
+    *,
+    seconds_per_fit: float | None = None,
+    workers: int = V2_DEFAULT_WORKERS,
+    n_fits: int = V2_PASS1_FITS,
+    epochs: int = V2_MAX_EPOCHS,
+) -> dict[str, float | None]:
+    """Pass 1 fit count and wall-clock hours.
+
+    The default count is 96 settings × 40 folds × 3 seeds = 11,520 fits at 200
+    epochs. ``seconds_per_fit`` is one fit of ``epochs`` epochs, from a pilot of
+    one fit per depth; hours divide by ``workers``. Hours are omitted when no
+    pilot time is supplied.
+    """
+    _workers(workers)
+    measured = _seconds(seconds_per_fit)
+    if type(n_fits) is not int or n_fits < 1 or type(epochs) is not int or epochs < 1:
+        raise ContractViolation("n_fits and epochs must be positive integers")
+    hours = None if measured is None else budget_hours(n_fits, measured) / workers
+    return {"fits": float(n_fits), "epochs": float(epochs), "hours": hours, "workers": float(workers)}
+
+
+def report_pass2_budget(
+    registry: V2Registry,
+    locks: Mapping[int, V2HorizonLock],
+    fold_ids: Mapping[int, Sequence[int]],
+    *,
+    seconds_per_fit: float | None = None,
+    workers: int = V2_DEFAULT_WORKERS,
+    epoch_basis: int = V2_MAX_EPOCHS,
+) -> dict[str, float | None]:
+    """Pass 2 fit count after the Pass 1 lock, excluding reused checkpoints.
+
+    On the production registry with 40 folds and both depths locked at 200
+    epochs this is 568 settings × 120 fits. ``seconds_per_fit`` is one fit of
+    ``epoch_basis`` epochs; a shorter locked count scales the hours. Refuses
+    an empty lock.
+    """
+    _workers(workers)
+    measured = _seconds(seconds_per_fit)
+    if type(epoch_basis) is not int or epoch_basis < 1:
+        raise ContractViolation("epoch_basis must be a positive integer")
+    if not locks:
+        raise ContractViolation("Pass 2 budget is reported only after a Pass 1 lock exists")
+    fits = 0
+    settings_new = 0
+    weighted = 0.0
+    for (horizon, case), settings in sorted(registry.pass2_by_cell.items()):
+        try:
+            lock = locks[horizon]
+        except KeyError as exc:
+            raise ContractViolation(
+                f"Pass 2 for horizon {horizon} queued before its Pass 1 lock"
+            ) from exc
+        per_setting = len(VALIDATION_SEEDS) * len(tuple(fold_ids[horizon]))
+        for row in settings:
+            triple = lock.by_depth.get(row.rgat_layers)
+            if triple is None:
+                continue
+            if case == "cpi_only" and _is_held_pass2(row):
+                continue
+            settings_new += 1
+            fits += per_setting
+            weighted += per_setting * (triple[2] / epoch_basis)
+    hours = None if measured is None else measured * weighted / 3600.0 / workers
+    return {
+        "fits": float(fits),
+        "settings": float(settings_new),
+        "hours": hours,
+        "workers": float(workers),
+    }
 
 
 def _cpi_cell(horizon: int) -> Cell:
@@ -233,21 +324,48 @@ def run_v2_validation(
     registry: V2Registry,
     *,
     workers: int = V2_DEFAULT_WORKERS,
-    device: str = "cpu",
+    device: str = "cuda",
     plan_digest: str = "",
     registry_digest: str = "",
     pass1_epochs: int = V2_MAX_EPOCHS,
     checkpoints: tuple[int, ...] = V2_EPOCH_CHECKPOINTS,
+    seconds_per_fit: float | None = None,
+    selection_path: str | None = None,
+    bundle_content_digest: str | None = None,
+    started_at_utc: str | None = None,
 ) -> V2Selection:
     """Run Pass 1 then Pass 2 on ``provider``. Serial when ``workers=1``.
 
-    CUDA workers are spawned (D-083). Tests use ``workers=1`` on CPU. This
-    function never writes a freeze file. Pass 2 jobs for a horizon are queued
-    only after that horizon's Pass 1 lock exists.
+    The registered run is CUDA (DU-008); pass ``device="cpu"`` only for a
+    smoke test. CUDA workers are spawned (D-083). ``seconds_per_fit`` is the
+    measured time of one ``pass1_epochs`` fit from a one-fit-per-depth pilot;
+    the launcher reports fit counts before Pass 1 and the Pass 2 count only
+    after the lock, and hours when that time is supplied. It does not time
+    the pilot itself. Pass 2 jobs for a horizon are queued only after that
+    horizon's Pass 1 lock exists. When ``selection_path`` is set, the sealed
+    selection and its receipt are written there. This function never writes
+    a freeze file.
     """
-    if type(workers) is not int or workers < 1:
-        raise ContractViolation("workers must be a positive integer")
+    _workers(workers)
+    _seconds(seconds_per_fit)
     runner = ProviderStagedRunner(provider=provider, device=device)
+    pass1_fits = 0
+    for horizon, rows in registry.pass1_by_horizon.items():
+        pass1_fits += len({row.base_id for row in rows}) * len(VALIDATION_SEEDS) * len(
+            tuple(provider.fold_ids(horizon))
+        )
+    pass1_report = report_pass1_budget(
+        seconds_per_fit=seconds_per_fit, workers=workers, n_fits=pass1_fits, epochs=pass1_epochs,
+    )
+    pass1_fits_reported = pass1_report["fits"]
+    pass1_epochs_reported = pass1_report["epochs"]
+    pass1_hours = pass1_report["hours"]
+    assert pass1_fits_reported is not None and pass1_epochs_reported is not None
+    print(
+        f"Pass 1: {int(pass1_fits_reported)} fits at {int(pass1_epochs_reported)} epochs, "
+        f"workers={workers}"
+        + ("" if pass1_hours is None else f", budget_hours={pass1_hours:.4f}")
+    )
     pass1_records: dict[int, list[ResultRecord]] = {}
     locks: dict[int, V2HorizonLock] = {}
 
@@ -284,6 +402,21 @@ def run_v2_validation(
         if not by_depth:
             raise ContractViolation(f"horizon {horizon} has no complete Pass 1 depth")
         locks[horizon] = V2HorizonLock(horizon=horizon, by_depth=by_depth)
+
+    locked_fold_ids = {horizon: tuple(provider.fold_ids(horizon)) for horizon in locks}
+    pass2_report = report_pass2_budget(
+        registry, locks, locked_fold_ids,
+        seconds_per_fit=seconds_per_fit, workers=workers, epoch_basis=pass1_epochs,
+    )
+    pass2_settings = pass2_report["settings"]
+    pass2_fits_reported = pass2_report["fits"]
+    pass2_hours = pass2_report["hours"]
+    assert pass2_settings is not None and pass2_fits_reported is not None
+    print(
+        f"Pass 2: {int(pass2_settings)} new settings, {int(pass2_fits_reported)} fits "
+        f"after the Pass 1 lock, workers={workers}"
+        + ("" if pass2_hours is None else f", budget_hours={pass2_hours:.4f}")
+    )
 
     pass2_records: dict[tuple[int, str], list[ResultRecord]] = {}
     winners: dict[tuple[int, str], str] = {}
@@ -325,7 +458,7 @@ def run_v2_validation(
         evaluations = _records_to_evaluations(collected_sorted, fold_windows, cell)
         winners[(horizon, case)] = select_min_mse(evaluations)
 
-    return V2Selection(
+    selection = V2Selection(
         plan_digest=plan_digest,
         registry_digest=registry_digest,
         device=device,
@@ -334,6 +467,16 @@ def run_v2_validation(
         pass2={key: tuple(rows) for key, rows in pass2_records.items()},
         winners=winners,
     )
+    if selection_path is not None:
+        if bundle_content_digest is None or started_at_utc is None:
+            raise ContractViolation(
+                "selection_path needs bundle_content_digest and started_at_utc"
+            )
+        write_v2_selection(
+            selection, selection_path, registry=registry,
+            bundle_content_digest=bundle_content_digest, started_at_utc=started_at_utc,
+        )
+    return selection
 
 
 def run_v2_test(
@@ -350,7 +493,7 @@ def run_v2_test(
 ) -> tuple[WalkFit, ...]:
     """Load a v2 freeze, require it, and run ``run_frozen_matrix``. CUDA-only."""
     from .cli import expected_context
-    from .freeze import load_frozen, require_frozen
+    from .freeze import load_frozen, require_frozen, require_test_graph_access
     from .oos import frozen_specs, run_frozen_matrix
     from .v2_registry import NETWORK_POLICY
 
@@ -361,6 +504,7 @@ def run_v2_test(
         v1_freeze_path=v1_freeze_path,
     )
     require_frozen(record, expected)
+    require_test_graph_access(record, expected)
     specs = frozen_specs(record, fold_ids, cases=cases, arms=arms)
     return run_frozen_matrix(
         specs, inputs_for, record, expected, workers=workers, device=device,
@@ -390,3 +534,83 @@ def evaluations_from_records(
 
 def decode_winner_lambda(candidate_id: str) -> float:
     return decode_pass2_id(candidate_id)[4]
+
+
+def _depth_lock_document(selection: V2Selection, horizon: int) -> dict[str, object]:
+    """Per-depth Pass 1 ``SelectionTrace`` documents for one horizon."""
+    from .freeze import SelectionTrace
+
+    cell = _cpi_cell(horizon)
+    evaluations = evaluations_from_records(selection.pass1[horizon], {}, cell)
+    lock = selection.locks[horizon]
+    document: dict[str, object] = {}
+    for depth, (_lr, _wd, _epochs, winner) in sorted(lock.by_depth.items()):
+        rows = tuple(
+            item for item in evaluations if decode_pass1_id(item.candidate_id)[0] == depth
+        )
+        document[str(depth)] = SelectionTrace(evaluations=rows, winner=winner).to_dict()
+    return document
+
+
+def write_v2_selection(
+    selection: V2Selection,
+    path: str | Path,
+    *,
+    registry: V2Registry,
+    bundle_content_digest: str,
+    started_at_utc: str,
+) -> str:
+    """Write the sealed selection file and its receipt. Does not write a freeze.
+
+    The document is what ``build_freeze`` reads: plan and registry digests, the
+    device, the bundle content digest, a Pass 1 block per horizon, and one cell
+    entry per Pass 2 block carrying that horizon's lock and the Pass 2 trace.
+    Returns the file SHA-256.
+    """
+    from .freeze_build import SELECTION_SEAL_FIELD, selection_seal, write_selection_receipt
+
+    if not isinstance(bundle_content_digest, str) or not bundle_content_digest.strip():
+        raise ContractViolation("bundle_content_digest must be a nonempty string")
+    pass1: dict[str, object] = {}
+    for horizon in sorted(selection.pass1):
+        cell = _cpi_cell(horizon)
+        rows = evaluations_from_records(selection.pass1[horizon], {}, cell)
+        pass1[str(horizon)] = {"rows": _trace_rows(rows), "lock": _depth_lock_document(selection, horizon)}
+    cells: list[dict[str, object]] = []
+    for (horizon, case) in sorted(selection.pass2):
+        try:
+            head, floor = registry.cell_settings[(horizon, case)]
+        except KeyError as exc:
+            raise ContractViolation(f"no v2 cell settings for {(horizon, case)}") from exc
+        winner = selection.winners[(horizon, case)]
+        named_floor = decode_pass2_id(winner)[5]
+        lam = decode_winner_lambda(winner)
+        if named_floor != floor:
+            raise ContractViolation(f"{winner} names floor {named_floor}, registry has {floor}")
+        cell = Cell(horizon=horizon, supervision=case)  # type: ignore[arg-type]
+        cells.append({
+            "cell_id": cell.cell_id,
+            "horizon": horizon,
+            "supervision": case,
+            "candidate_id": winner,
+            "head_id": head.candidate_id,
+            "neural_id": winner,
+            "lambda_weight": lam,
+            "df_floor": floor,
+            "lock": _depth_lock_document(selection, horizon),
+            "trace": _trace_rows(evaluations_from_records(selection.pass2[(horizon, case)], {}, cell)),
+        })
+    document: dict[str, object] = {
+        "plan_digest": selection.plan_digest,
+        "registry_digest": selection.registry_digest,
+        "device": selection.device,
+        "registered_device": selection.device == "cuda",
+        "started_at_utc": started_at_utc,
+        "bundle": {"content_digest": bundle_content_digest},
+        "pass1": pass1,
+        "selections": cells,
+    }
+    document[SELECTION_SEAL_FIELD] = selection_seal(document)
+    target = Path(path)
+    target.write_bytes((json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    return write_selection_receipt(target, started_at_utc)

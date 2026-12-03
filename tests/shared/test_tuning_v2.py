@@ -7,12 +7,16 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from abacus_core.model.decoder import ZERO_GRAPH_ARM, build_stgnn
 from abacus_core.model.fold_fit import NeuralSpec
 from abacus_core.model.loss import TargetScale
+from abacus_core.model.run_specs import budget_hours
+from abacus_core.experiment_contracts import ContractViolation
 from abacus_core.tuning.freeze import (
     ExpectedContext,
+    FreezeViolation,
     check_freeze,
     load_frozen,
     write_freeze,
@@ -25,7 +29,14 @@ from abacus_core.tuning.registry import BASELINE_HEAD_ID, HEAD_PROFILES, INITIAL
 from abacus_core.tuning.selection import Evaluation, select_min_mse
 from abacus_core.tuning.v2_launch import (
     V2_DEFAULT_WORKERS,
+    V2_PASS1_FITS,
+    V2_PASS2_NEW_SETTINGS,
+    V2HorizonLock,
+    report_pass1_budget,
+    report_pass2_budget,
+    run_v2_test,
     run_v2_validation,
+    write_v2_selection,
 )
 from abacus_core.tuning.v2_registry import (
     NETWORK_POLICY,
@@ -275,15 +286,77 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(out["serial"], out["spawned"])
         self.assertEqual(out["depths"], [1])
 
-    def test_pass2_is_not_queued_before_the_lock(self) -> None:
-        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
-        result = run_v2_validation(
-            provider, _tiny_registry(), workers=1, device="cpu",
-            pass1_epochs=20, checkpoints=(20,),
+    def test_pass1_budget_divides_11520_fits_by_workers(self) -> None:
+        report = report_pass1_budget(seconds_per_fit=200.0, workers=4)
+        self.assertEqual(report["fits"], float(V2_PASS1_FITS))
+        self.assertEqual(report["epochs"], 200.0)
+        self.assertEqual(report["hours"], budget_hours(V2_PASS1_FITS, 200.0) / 4)
+
+    def test_pass2_budget_is_568_settings_only_after_the_lock(self) -> None:
+        registry = build_v2_registry(_settings())
+        with self.assertRaises(ContractViolation):
+            report_pass2_budget(registry, {}, {h: tuple(range(40)) for h in HORIZONS})
+        locks = {
+            horizon: V2HorizonLock(horizon, {
+                1: (0.003, 0.1, 200, "V2A-D1-R003-W01-E200"),
+                2: (0.003, 0.1, 200, "V2A-D2-R003-W01-E200"),
+            })
+            for horizon in HORIZONS
+        }
+        fold_ids = {horizon: tuple(range(40)) for horizon in HORIZONS}
+        report = report_pass2_budget(
+            registry, locks, fold_ids, seconds_per_fit=200.0, workers=4,
         )
-        self.assertIn(1, result.locks)
-        self.assertTrue(result.locks[1].by_depth)
-        self.assertIn((1, "cpi_only"), result.pass2)
+        self.assertEqual(report["settings"], float(V2_PASS2_NEW_SETTINGS))
+        self.assertEqual(report["fits"], float(V2_PASS2_NEW_SETTINGS * 120))
+        self.assertEqual(report["hours"], budget_hours(V2_PASS2_NEW_SETTINGS * 120, 200.0) / 4)
+        half = report_pass2_budget(
+            registry,
+            {horizon: V2HorizonLock(horizon, {1: (0.003, 0.1, 100, "a"), 2: (0.003, 0.1, 100, "b")}) for horizon in HORIZONS},
+            fold_ids, seconds_per_fit=200.0, workers=4,
+        )
+        self.assertEqual(half["hours"], budget_hours(V2_PASS2_NEW_SETTINGS * 120, 200.0) / 4 / 2)
+
+    def test_pass2_is_not_queued_before_the_lock(self) -> None:
+        tiny = _tiny_registry()
+        registry = V2Registry(
+            cell_settings=tiny.cell_settings,
+            pass1_by_horizon=tiny.pass1_by_horizon,
+            pass2_by_cell={(3, "cpi_only"): tiny.pass2_by_cell[(1, "cpi_only")]},
+        )
+        provider = SyntheticProvider(horizons=(1, 3), folds_per_horizon=1)
+        with self.assertRaises(ContractViolation) as caught:
+            run_v2_validation(
+                provider, registry, workers=1, device="cpu",
+                pass1_epochs=20, checkpoints=(20,),
+            )
+        self.assertIn("before its Pass 1 lock", str(caught.exception))
+
+    def test_write_v2_selection_seals_the_file_and_keeps_the_lock(self) -> None:
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
+        registry = _tiny_registry()
+        selection = run_v2_validation(
+            provider, registry, workers=1, device="cpu",
+            pass1_epochs=20, checkpoints=(20,), seconds_per_fit=1.0,
+            plan_digest="a" * 64, registry_digest="b" * 64,
+        )
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        path = Path(temporary.name) / "selection.json"
+        digest = write_v2_selection(
+            selection, path, registry=registry,
+            bundle_content_digest="c" * 64, started_at_utc=STARTED,
+        )
+        document = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(document[SELECTION_SEAL_FIELD], selection_seal(document))
+        receipt = Path(str(path) + ".sha256").read_text(encoding="ascii")
+        self.assertTrue(receipt.startswith(digest))
+        self.assertIn("1", document["pass1"])
+        self.assertIn("lock", document["pass1"]["1"])
+        cell = document["selections"][0]
+        self.assertEqual(cell["candidate_id"], selection.winners[(1, "cpi_only")])
+        self.assertIn("1", cell["lock"])
+        self.assertEqual(cell["lock"]["1"]["winner"], selection.locks[1].by_depth[1][3])
 
 
 class V2FreezeRoundTripTests(unittest.TestCase):
@@ -410,6 +483,39 @@ class V2FreezeRoundTripTests(unittest.TestCase):
             target_nodes=(0, 1), scale=scale, arm=ZERO_GRAPH_ARM, lags=3, rgat_layers=1,
         )
         self.assertTrue(model.zero_graph)
+
+    def test_run_v2_test_asks_for_the_final_graph_before_any_fit(self) -> None:
+        selection = self._selection()
+        path = self.root / "selection.json"
+        path.write_bytes((json.dumps(selection, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        write_selection_receipt(path, STARTED)
+        record = build_freeze(
+            self.bundle, selection, self.expected,
+            freeze_id=FREEZE_ID, mase_reference=MASE,
+            allow_unregistered_device=True, selection_path=path,
+        )
+        freeze_path = self.root / "freeze.json"
+        write_freeze(record, freeze_path)
+
+        def inputs_for(key: object) -> object:
+            raise AssertionError(f"fitted before the gate: {key}")
+
+        with (
+            patch(
+                "abacus_core.tuning.freeze.require_frozen",
+                side_effect=lambda record, expected: record,
+            ),
+            patch(
+                "abacus_core.tuning.freeze.require_test_graph_access",
+                side_effect=FreezeViolation("no final graph publication"),
+            ) as gate,
+        ):
+            with self.assertRaisesRegex(FreezeViolation, "final graph"):
+                run_v2_test(
+                    str(freeze_path), str(self._expect()), {1: (40,)}, inputs_for,
+                    cases=("cpi_only",),
+                )
+        self.assertEqual(gate.call_count, 1)
 
     def test_missing_pass1_block_is_refused(self) -> None:
         selection = self._selection()

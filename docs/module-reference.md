@@ -5200,13 +5200,23 @@ takes, for each `(horizon, case)`, the AR head and df floor as arguments.
 Validation and test launchers, wired and not run on real folds. Default
 `workers=4` spawned CUDA (D-083). `workers=1` is in-process serial.
 
-- `V2_DEFAULT_WORKERS = 4`
+- `V2_DEFAULT_WORKERS = 4`, `V2_PASS1_FITS = 11520`, `V2_PASS2_NEW_SETTINGS = 568`
 - `class V2HorizonLock(horizon, by_depth)`, `class V2Selection(plan_digest,
   registry_digest, device, pass1, locks, pass2, winners)`
-- `report_pass1_budget(*, seconds_per_fit, workers=4)`: 11,520 Pass 1 fits
-- `run_v2_validation(provider, registry, *, workers=4, device="cpu") -> V2Selection`
-- `run_v2_test(freeze_path, expect_path, fold_ids, inputs_for, *, cases, arms=("arm1",), workers=4, device="cuda")`
+- `report_pass1_budget(*, seconds_per_fit=None, workers=4, n_fits=11520, epochs=200)`:
+  fit count and, when a pilot time is supplied, wall-clock hours divided by `workers`
+- `report_pass2_budget(registry, locks, fold_ids, *, seconds_per_fit=None, workers=4, epoch_basis=200)`:
+  new Pass 2 fits after the lock, excluding the held CPI rows. Empty locks are refused.
+  On the production grid with 40 folds and both depths at 200 epochs this is 568 × 120
+- `run_v2_validation(provider, registry, *, workers=4, device="cuda", seconds_per_fit=None, selection_path=None, ...) -> V2Selection`.
+  Reports the Pass 1 count before fitting and the Pass 2 count only after the lock.
+  `selection_path` writes the sealed selection and its receipt. It does not write a freeze
+- `write_v2_selection(selection, path, *, registry, bundle_content_digest, started_at_utc) -> str`:
+  the sealed document `build_freeze` reads, plus the receipt. Returns the file SHA-256
+- `run_v2_test(...)`: `load_frozen`, `require_frozen`, `require_test_graph_access`,
+  `frozen_specs`, `run_frozen_matrix`. CUDA-only
 - `selection_fingerprint(selection)`: worker-count-independent hash of the scored records
+- `evaluations_from_records`, `decode_winner_lambda`
 - Pass 2 jobs for a horizon are queued only after that horizon's Pass 1 lock exists.
 
 ### tuning/cli.py — Tasks 6a.1.1–6a.1.3, 6a.EXE-PREGATE2
