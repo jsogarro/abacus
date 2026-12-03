@@ -224,8 +224,10 @@ candidate tables and their canonical digest so a bounded search is a row
 lookup rather than a sampler, and `freeze.py` turns a selection into an
 immutable record that a later run must match. `graph.py` and `benchmarks.py`
 are adapters over code that already exists (the notebook-owned Arm 1 graph and
-`abacus_core.benchmarks`), and `providers.py` is the typed seam between
-whatever supplies the data and the fold fit.
+`abacus_core.benchmarks`), `power_screen.py` is the DU-015 screen beside that
+graph (a spec that does not ask for it still builds today's graph), and
+`providers.py` is the typed seam between whatever supplies the data and the
+fold fit.
 
 What it runs is the search DU-007 records — the only search that will run —
 and the fixed controls that row names. The scientific statement behind it is

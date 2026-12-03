@@ -2321,6 +2321,53 @@ print("fixedb_keys", sorted((int(n), int(L)) for n, L in FIXEDB_REF))
 print("t312_real_ok")
 
 
+# ### Step 1 · DU-015 — the power screen, off unless requested
+# 
+# The original Granger screen above stays the default (`p = 6`, fixed-b at `h > 1`,
+# one BH threshold). This cell imports the DU-015 power screen (`p = 3`, two BH
+# thresholds, the 240-month test fold, the dependent wild bootstrap at `h > 1`,
+# the feasibility gate) and does not run it. Set `ABACUS_SCREEN=power` only when
+# a later run launches v1.1 or v2.1; this PR wires the path and launches neither.
+# 
+
+# In[ ]:
+
+
+# Step 1 power screen (DU-015). Off unless ABACUS_SCREEN=power; this PR does not launch it.
+import os
+from abacus_core.model.wild_bootstrap import (
+    bartlett_hac_wald,
+    dependent_wild_hac_pvalue,
+    dependent_wild_seed,
+    hac_bandwidth,
+    wild_hc3_pvalue,
+)
+from abacus_core.tuning.controls import (
+    POWER_REWIRE_NAMESPACE_RELATION_1,
+    combine_typed_edge_index,
+)
+from abacus_core.tuning.power_screen import (
+    FeasibilityReport,
+    PowerGraphRecord,
+    TypedEdge,
+    build_power_graph,
+    build_power_raw_pairs,
+    feasibility_gate,
+    feasibility_mde,
+    power_namespace,
+    power_reference,
+    power_screen_fold,
+    run_power_family,
+    select_power_family,
+)
+
+t_power_requested = os.environ.get("ABACUS_SCREEN") == "power"
+if t_power_requested:
+    raise RuntimeError(
+        "the power screen is wired and not launched in this PR; unset ABACUS_SCREEN"
+    )
+
+
 # ## Phase 3 · Step 3.1 · Task 3.1.3 — Benjamini–Hochberg FDR control and Arm 1 EdgeSets
 # 
 # BH at q = 0.05 on the primary p-value. BY is a diagnostic count. Empty survivor sets stay empty.

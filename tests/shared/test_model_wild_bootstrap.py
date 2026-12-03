@@ -100,5 +100,85 @@ class WildBootstrapTests(unittest.TestCase):
         self.assertFalse(wb.by_floor_limited(0, 0.05))        # nothing tested
 
 
+def hac_pair(seed: int, beta: float, n: int = 80, k: int = 11) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    X = np.column_stack([np.ones(n), rng.normal(size=(n, k - 1))])
+    y = beta * X[:, 4] + rng.normal(size=n)
+    return y, X
+
+
+class DependentWildHacTests(unittest.TestCase):
+    CAUSE = (4, 5, 6)
+    HORIZON = 6
+
+    def test_statistic_and_bandwidth_match_pinned_hac_wald_numpy(self) -> None:
+        from abacus_core.tuning.graph import load_graph_definitions
+        from abacus_core.tuning.power_screen import POWER_CAUSE_COLS, power_namespace
+
+        y, X = hac_pair(0, 0.0)
+        bandwidth = wb.hac_bandwidth(self.HORIZON)
+        stat, wald = wb.bartlett_hac_wald(y, X, self.CAUSE, bandwidth)
+        namespace = power_namespace(load_graph_definitions(), 30)
+        pinned = namespace["hac_wald_numpy"](y, X, POWER_CAUSE_COLS, namespace["nw_bandwidth"](self.HORIZON))
+        self.assertEqual(bandwidth, namespace["nw_bandwidth"](self.HORIZON))
+        self.assertAlmostEqual(stat, float(pinned["stat"]), places=10)
+        self.assertAlmostEqual(wald, float(pinned["wald"]), places=10)
+        self.assertAlmostEqual(wald, 3.0 * stat, places=10)
+        self.assertEqual(int(pinned["df_resid"]), X.shape[0] - X.shape[1])
+
+    def test_same_key_same_p_and_p_in_unit_interval(self) -> None:
+        y, X = hac_pair(3, 0.0)
+        first = wb.dependent_wild_hac_pvalue(
+            y, X, self.CAUSE, "0|6|a|b", horizon=self.HORIZON, draws=199, extend=False,
+        )
+        self.assertEqual(
+            first,
+            wb.dependent_wild_hac_pvalue(
+                y, X, self.CAUSE, "0|6|a|b", horizon=self.HORIZON, draws=199, extend=False,
+            ),
+        )
+        self.assertNotEqual(
+            first[1],
+            wb.dependent_wild_hac_pvalue(
+                y, X, self.CAUSE, "0|6|b|a", horizon=self.HORIZON, draws=199, extend=False,
+            )[1],
+        )
+        self.assertGreater(first[1], 0.0)
+        self.assertLessEqual(first[1], 1.0)
+
+    def test_null_does_not_extend_and_planted_cause_is_small(self) -> None:
+        y_null, X_null = hac_pair(1, 0.0)
+        _stat, p_null = wb.dependent_wild_hac_pvalue(
+            y_null, X_null, self.CAUSE, "null", horizon=self.HORIZON,
+        )
+        self.assertGreaterEqual(p_null, wb.WILD_EXTEND_BELOW)
+        self.assertAlmostEqual(p_null * (wb.WILD_B + 1), round(p_null * (wb.WILD_B + 1)), places=6)
+
+        y_alt, X_alt = hac_pair(2, 2.0)
+        _stat, p_alt = wb.dependent_wild_hac_pvalue(
+            y_alt, X_alt, self.CAUSE, "alt", horizon=self.HORIZON,
+        )
+        self.assertLess(p_alt, 0.01)
+        self.assertAlmostEqual(p_alt * (wb.WILD_B_EXTENDED + 1), round(p_alt * (wb.WILD_B_EXTENDED + 1)), places=6)
+
+    def test_multipliers_match_the_bartlett_kernel(self) -> None:
+        horizon = 6
+        n = 400
+        rng = np.random.default_rng(0)
+        draws = np.stack([wb.dependent_multipliers(n, horizon, rng) for _ in range(4000)])
+        centred = draws - draws.mean(axis=1, keepdims=True)
+        for lag, expected in ((0, 1.0), (2, 1.0 - 2 / horizon), (horizon, 0.0)):
+            if lag == 0:
+                sample = (centred ** 2).mean()
+            else:
+                sample = (centred[:, lag:] * centred[:, :-lag]).mean()
+            self.assertAlmostEqual(sample, expected, delta=0.05, msg=lag)
+
+    def test_seed_uses_its_own_base_constant(self) -> None:
+        expected = int.from_bytes(hashlib.sha256(b"20261203|0|6|a|b").digest()[:8], "little")
+        self.assertEqual(wb.dependent_wild_seed("0|6|a|b"), expected)
+        self.assertNotEqual(wb.dependent_wild_seed("0|6|a|b"), wb.wild_seed("0|6|a|b"))
+
+
 if __name__ == "__main__":
     unittest.main()

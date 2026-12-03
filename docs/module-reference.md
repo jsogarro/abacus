@@ -2143,7 +2143,9 @@ The Phase 4 model subpackage. It is a subpackage on purpose (D-036):
 `materialize._source_digest` hashes the top-level `abacus_core/*.py` files
 only, so nothing here can stale the `data/derived-v5` manifests. Every module
 imports `torch` and none imports `torch_geometric`, which ships no type
-information and would fail the package's strict mypy gate.
+information and would fail the package's strict mypy gate. `wild_bootstrap.py`
+also exposes `dependent_wild_hac_pvalue`, `bartlett_hac_wald`, `hac_bandwidth`,
+`dependent_multipliers` and `dependent_wild_seed` for the DU-015 h > 1 screen.
 
 ### model/tensors.py — Task 4.1.2
 
@@ -2987,6 +2989,25 @@ reads no file and holds no state.
   `alpha / (m * H_m)`, is below the 1/20,000 p-value floor; false for `m` < 1.
   The notebook prints how many h = 1 families it holds for (`t313_by_floor_limited`),
   since their BY count reflects the draw count (DU-003).
+- `DEPENDENT_WILD_SEED_BASE = 20261203`: the seed namespace for the h > 1
+  dependent wild bootstrap (DU-015). Distinct from `WILD_SEED_BASE`.
+- `dependent_wild_seed(key) -> int`: SHA-256 of `f"{DEPENDENT_WILD_SEED_BASE}|{key}"`,
+  first 8 bytes little-endian.
+- `hac_bandwidth(horizon) -> int`: `max(h − 1, 4)`, the pinned `nw_bandwidth` rule.
+- `bartlett_hac_wald(y, design, cause_cols, bandwidth) -> tuple[float, float]`:
+  the Bartlett HAC Wald of the cause block matching the pinned `hac_wald_numpy`
+  (`n / (n − k)` meat correction). Returns `(stat, wald)` with `stat` the Wald
+  divided by the restriction count. Written here because `wild_bootstrap.py`
+  cannot import the notebook helper.
+- `dependent_multipliers(n, horizon, rng) -> ndarray`: Shao (2010) Gaussian
+  multipliers `W_t = h^{-1/2} · Σ_{j=0}^{h-1} ε_{t+j}`, so
+  `Cov(W_t, W_s) = max(0, 1 − |t − s| / h)`.
+- `dependent_wild_hac_pvalue(y, design, cause_cols, key, *, horizon, draws=None,
+  extend=True) -> tuple[float, float]`: the h > 1 power-screen primary p-value.
+  Restricted residuals, dependent multipliers of bandwidth `h`, B = 1,999
+  extended on the same stream to 19,999 when p < 0.05. `draws` and `extend` are
+  test-only. The function is written from the DU-015 specification; it is not
+  #224's uncommitted script. `wild_hc3_pvalue` is unchanged.
 
 ### model/artefacts.py — Task 6a.2.5
 
@@ -4421,7 +4442,12 @@ the human gate of specification Section 12, not a second code path — and both
 de-escalation records are inactive and refused. Nothing in this subpackage
 fits the real data yet: the canonical quarterly fold path, the as-of
 histories and the Arm-1 representation are notebook-owned (PR #201), so the
-readiness functions refuse by name instead of returning a stand-in.
+readiness functions refuse by name instead of returning a stand-in. The DU-015
+power screen is `power_screen.py` (`TypedEdge`, `PowerGraphRecord`,
+`FeasibilityReport`, `power_reference`, `power_namespace`, `power_screen_fold`,
+`run_power_family`, `build_power_raw_pairs`, `select_power_family`,
+`build_power_graph`, `feasibility_mde`, `feasibility_gate`). Arm 4's
+per-relation merge is `combine_typed_edge_index`.
 
 ### tuning/\_\_init\_\_.py and tuning/\_\_main\_\_.py
 
@@ -4837,6 +4863,52 @@ here tries to make that monotonic.
   `require_canonical_inputs(inputs)`: refuse with `GraphReadinessError` until
   the canonical inputs exist, rather than returning a stand-in graph.
 
+### tuning/power\_screen.py — DU-015 Step 1
+
+The power screen beside the original Arm 1 graph. The original screen stays
+the default (`p = 6`, fixed-b at `h > 1`, one BH threshold, relation 0 only).
+This module reuses `tuning.graph`'s definition loader with `GRANGER_P = 3`
+overridden in a private namespace, builds the width-11 design itself (it does
+not call `pair_design`, `primary_reference` or the fixed-b functions), types
+surviving edges as relation 0 (`q = 0.05`) or relation 1 (`q = 0.10` only),
+and falls back to the pinned Spearman `fallback_edgeset` only when both sets
+are empty. It does not rename `RELATION_MACRO_TO_CORPORATE`, does not emit
+slot 2, and does not grow `NUM_RELATIONS`. A spec that does not ask for this
+screen still builds today's graph.
+
+- `POWER_LAG_COUNT = 3`, `POWER_CAUSE_COLS = (4, 5, 6)`, `POWER_DESIGN_WIDTH
+  = 11`, `POWER_SCREEN_MONTHS = 240`, `POWER_BH_Q = 0.05`, `POWER_BH_Q_RELAXED
+  = 0.10`, `POWER_REFERENCE_H1 = "wild_bootstrap_hc3"`, `POWER_REFERENCE_LONG
+  = "dependent_wild_bootstrap_hac"`, `POWER_MDE_ALPHA = 0.05`, `POWER_MDE_POWER
+  = 0.80`, `POWER_MDE_CEILING = 0.10`, `POWER_FAMILY_SIZE = 860`,
+  `POWER_SCREEN_POLICY`, `HAC_NUMPY_BLOCK`.
+- `power_reference(horizon) -> str` and `power_namespace(definitions, floor)`:
+  the private namespace with `GRANGER_P = 3` so `hac_wald_statsmodels`,
+  `hac_wald_numpy` and `ols_f_test` accept cause columns 4–6 and report the
+  Wald as `3 · stat`.
+- `power_screen_fold(model_fold) -> FoldWindow`: the test-screen fold. Training
+  positions run from 240 months before `test_start` through the model
+  `train_end`; purge, embargo, test, month grid and `fold_id` are the model's.
+  `policy_identity` is a new SHA-256. `rolling_window_years` stays 10.
+- `run_power_family(inputs, definitions, *, floor) -> DataFrame`: the same
+  columns as `run_granger_family`. `h = 1` calls `wild_hc3_pvalue`; `h > 1`
+  calls `dependent_wild_hac_pvalue`.
+- `build_power_raw_pairs`, `select_power_family`, `build_power_graph`: cache at
+  the permissive floor, BH at 0.05 and 0.10 on the same family, type edges,
+  fall back only when both sets are empty. Relation-1 edges alone do not fall
+  back. `class TypedEdge(source, target, relation)` and `class
+  PowerGraphRecord`: candidate, raw and final digests are `digest_of_graph`
+  over the typed edge index.
+- `feasibility_mde(n_obs, *, alpha=0.05, power=0.80, restrictions=3,
+  design_width=11) -> float` and `feasibility_gate(n_obs_by_fold, *,
+  mde_ceiling=0.10, family_size=860, relaxed_q=0.10) -> FeasibilityReport`:
+  the DU-015 pre-pvalue gate. Noncentrality is `f² · n_obs` with `f² = R² /
+  (1 − R²)`. A horizon runs only when its median-fold MDE is below 0.10; the
+  MDE at `q/m` is reported and does not gate. `class FeasibilityReport`.
+
+Tests: `tests/shared/test_tuning_power_screen.py` and the `DependentWildHacTests`
+class in `tests/shared/test_model_wild_bootstrap.py`.
+
 ### tuning/benchmarks.py — Task 6a.1.2
 
 The six benchmark identities and their adapters. Three are fixed rules with
@@ -5234,6 +5306,11 @@ data.
 - `REWIRE_NAMESPACE = "abacus-arm4-rewire-v1"`: the versioned seed namespace;
   changing the algorithm must bump it, so a re-run never silently reproduces
   a different draw under the same name.
+- `POWER_REWIRE_NAMESPACE_RELATION_1 = "abacus-arm4-rewire-v1-relation1"`: Arm 4
+  rewire of DU-015 relation-1 edges. Relation 0 keeps `REWIRE_NAMESPACE`.
+- `combine_typed_edge_index(edges_by_relation, template, node_ids) -> EdgeIndex`:
+  builds each relation with `build_edge_index`, concatenates, and re-sorts by
+  `(source position, target position)`. A repeated `(source, target)` raises.
 - `ATTEMPTS_PER_EDGE = 100`, `MIN_ATTEMPTS = 1_000` and
   `CHOSEN_ATTEMPT_BUDGET = (100, 1_000)`: the hard-coded mixing budget — this
   many attempts per source edge, with this floor — chosen by STOP-2b's
@@ -5318,13 +5395,17 @@ data.
   per-key provenance report.
 - `control_graph(arm, *, node_ids, horizon, fold_id, floor, source=None,
   source_edge_index=None, source_fallback=False, admissible=(),
-  attempt_budget=None) -> ControlGraph`: Arm 4 rewires the supplied Arm 1
-  source; Arm 5 returns the canonical empty graph. The report records
-  `source_estimator`, `source_fallback`, `source_lag_order`,
+  attempt_budget=None, relation_sources=None) -> ControlGraph`: Arm 4 rewires
+  the supplied Arm 1 source; Arm 5 returns the canonical empty graph. The
+  report records `source_estimator`, `source_fallback`, `source_lag_order`,
   `source_excluded_pairs`, `source_graph_digest`, `rewired_graph_digest`,
   `seed`, `attempt_budget`, `attempts`, `accepted`, `changed_edges`,
   `changed_fraction`, `degenerate`, `low_change` and `empty_graph`. Arm 1 is
-  refused because it is not a control.
+  refused because it is not a control. `relation_sources` is the power-screen
+  path: one `EdgeSet` per relation. When it is omitted or relation 1 is empty
+  the original-screen path and report keys are unchanged. A power entry adds a
+  per-relation `relations` block and reports `changed_fraction` and
+  `low_change` over all edges.
 - `write_rewire_report(path, entries, *, freeze_digest, period, arms,
   node_ids) -> Path`: writes `REWIRE_REPORT_SCHEMA`, the freeze digest, the
   period, the control arms, the node order and the sorted per-key reports

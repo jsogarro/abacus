@@ -68,6 +68,9 @@ READ_ONLY_CORE = (
     # attribution over panels the caller has already read. `tuning` itself is
     # listed because the notebook imports the `controls` submodule from it.
     "abacus_core.tuning", "abacus_core.tuning.controls", "abacus_core.tuning.handoff",
+    # Step 1 / DU-015 power screen: the screen, the gate and the bootstrap. Off
+    # unless ABACUS_SCREEN=power; importing the module does no I/O.
+    "abacus_core.tuning.power_screen",
     "abacus_core.attribution",
 )
 CORE_SOURCE = ROOT / "src"
