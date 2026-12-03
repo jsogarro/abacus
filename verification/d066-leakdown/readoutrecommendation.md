@@ -3,7 +3,8 @@
 > **Status:** architecture lock after the Part 2 gates, not a registration.
 > `L1_lin3_rgat1` remains the v2 architecture. The lag gate left `L0` dropped
 > and left the lags grid unchanged. The budget gate left the ranking unchanged
-> and moved `epochs` and `lr` onto the validation surface. Nothing here is
+> and put early stopping, with a 300-epoch cap, and an `lr` sweep on the
+> validation surface. Nothing here is
 > merged or registered.
 >
 > **Scope:** the 420-fit screen was produced locally on Windows / Anaconda
@@ -31,8 +32,8 @@ then frozen, then tested once:
 | `lags` | `{3, 6, 12}` — maximum delays **2, 5, and 11**. `lags=L` is a causal kernel over delays `0 … L−1` |
 | `hidden` | `{6, 8, 16}` |
 | dropout | `{0.1, 0.0}` |
-| `epochs` | `{20, 100, 200}` |
-| `lr` | `{3e-3, 1e-2, 3e-2}` |
+| `epochs` | early stopping, 300 maximum |
+| `lr` | `{3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2}` |
 
 **Pinned, and not reopened in validation:** one R-GAT layer, linear decoder,
 `head_wd = 0.01`. The pin is the paired trade-off in §1.3. §9 did not hold
@@ -250,8 +251,8 @@ nodes' history. `L0` cannot widen that window: identity fixes `lags=1` and
    5/5 on mid and strong).
 5. `L1` beats `V1` on mid and strong in 5/5 at the 20-step budget, and on
    signal and strong in 5/5 at both §9 budget settings. The ranking holds.
-   The recovery level is budget-dependent, so `epochs` and `lr` are validation
-   knobs.
+   The recovery level is budget-dependent. Validation trains with early
+   stopping and a 300-epoch cap, and sweeps `lr`.
 6. `wd` moves signal and noise together inside a variant. It is a validation
    knob, not a cell the screen pre-commits.
 
@@ -273,17 +274,18 @@ the screened width. `6` and `16` were not screened on `L1`.
 | `lags` | `{3, 6, 12}` (max delays 2, 5, 11) | no |
 | `hidden` | `{6, 8, 16}` | no |
 | dropout | `{0.1, 0.0}` | no |
-| `epochs` | `{20, 100, 200}` | no |
-| `lr` | `{3e-3, 1e-2, 3e-2}` | no |
+| `epochs` | early stopping, 300 maximum | procedure fixed |
+| `lr` | `{3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2}` | no |
 | R-GAT layers | 1 | yes |
 | decoder | linear | yes |
 | `head_wd` | 0.01 | yes |
 
-Selection uses the registered validation metric. The budget sweep runs first,
-`epochs × lr` (9 cells) at `wd=0.1`, `lags=3`, `hidden=8`, dropout `0.0`,
-which is the cell the budget gate scored. The registered metric picks that
-budget. Then sweep `wd × lags × hidden × dropout` at the chosen budget.
-Freeze, then test once.
+Selection uses the registered validation metric. The budget sweep runs first:
+the seven learning rates, each with early stopping and a 300-epoch cap, at
+`wd=0.1`, `lags=3`, `hidden=8`, dropout `0.0`, which is the cell the budget
+gate scored. The registered metric picks the learning rate. Then sweep
+`wd × lags × hidden × dropout` at that learning rate, with the same early
+stopping. Freeze, then test once.
 
 `L1_nograph` is the Arm 5 control, not an architecture candidate. `V1_H8`
 was the capacity control on this screen and is not carried forward.
@@ -363,8 +365,10 @@ last epoch. Curves are in `part2-budget-curves.csv`. No run diverged.
 The hold condition is not met. Screen `L1` signal recovery was 0.21 and its
 noise ratio was 1.06. At 200 epochs those are 0.89 and 1.16. `L1`'s own noise
 ratio rose. It is quieter than `V1` because `V1` rose from 1.03 to 1.53.
-`epochs` and `lr` join the validation surface. The registered validation
-metric picks the operating point. The 200-epoch level is synthetic ranking
+Validation does not sweep `{20, 100, 200}`. It trains with early stopping and
+a 300-epoch cap, and sweeps
+`lr ∈ {3e-5, 1e-4, 3e-4, 1e-3, 3e-3, 1e-2, 3e-2}`. The registered validation
+metric picks the learning rate. The 200-epoch level is synthetic ranking
 evidence.
 
 ---
@@ -384,5 +388,5 @@ evidence.
 ## 11. One-line answer
 
 v2 architecture: **`L1_lin3_rgat1`**, one R-GAT layer, linear decoder.
-`wd`, the lag window, `epochs`, and `lr` are chosen in validation. `L0` stays
-out.
+`wd`, the lag window, and `lr` are chosen in validation. Training uses early
+stopping with a 300-epoch cap. `L0` stays out.
