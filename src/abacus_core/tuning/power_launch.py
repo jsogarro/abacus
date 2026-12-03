@@ -2,20 +2,40 @@
 
 v1.1 runs the existing ``ProviderStagedRunner`` → ``fit_one_fold`` path on the
 composite ``C-<head>-<profile>-Gdd`` ids. v2.1 calls ``run_v2_validation`` at
-floor 30, then crosses floors {15, 20} at the one Pass 2 winner. Both write a
-sealed selection, a receipt, and a freeze through ``build_freeze`` when a
-caller asks; this PR ships the functions and does not call them on real folds.
+floor 30, then crosses floors {15, 20} at the one Pass 2 winner. Both write the
+power bundle, the sealed selection, its receipt, and the freeze. The test
+launchers run the feasibility gate, build the 240-month graphs, and write the
+graph manifest before any out-of-sample fit. This PR ships the functions and
+does not call them on real folds.
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import math
+from pathlib import Path
 from typing import Final
 
 from ..experiment_contracts import ContractViolation
+from ..timing import FoldWindow
 from ..model.run_specs import budget_hours
 from ..model.walkforward import FitResult as WalkFit, FoldInputs, RunKey
-from .freeze import load_frozen, require_frozen, require_test_graph_access
+from .bundle import LoadedBundle, load_bundle, write_bundle
+from .candidate_ids import profile_lambda
+from .freeze import (
+    BenchmarkFreeze,
+    ExpectedContext,
+    FreezeRecord,
+    MaseReference,
+    load_frozen,
+    require_frozen,
+    require_test_graph_access,
+    write_freeze,
+)
+from .freeze_build import SELECTION_SEAL_FIELD, build_freeze, selection_seal, write_selection_receipt
+from .graph import GraphRecord
 from .power_registry import (
     POWER_SCREEN,
     SCREEN_POLICY,
@@ -28,10 +48,11 @@ from .power_screen import (
     POWER_BH_Q_RELAXED,
     POWER_FAMILY_SIZE,
     PowerGraphRecord,
+    feasibility_gate,
     feasibility_mde,
 )
-from .protocol import VALIDATION_SEEDS, Cell
-from .providers import DataProvider
+from .protocol import HORIZONS, VALIDATION_SEEDS, Cell
+from .providers import CanonicalInputs, DataProvider
 from .runner import ProviderStagedRunner
 from .search import ResultRecord, _retain_baseline_plus_best
 from .selection import Evaluation, select_min_mse
@@ -41,7 +62,7 @@ from .v2_launch import (
     evaluations_from_records,
     run_v2_validation,
 )
-from .v2_registry import V2Registry, decode_pass2_id, profile_from_pass2
+from .v2_registry import V2Registry, decode_pass1_id, decode_pass2_id, profile_from_pass2
 
 __all__ = (
     "V11Selection",
@@ -125,6 +146,90 @@ def v21_union_winner(
     return select_min_mse(tuple(pass2) + tuple(floor_cross))
 
 
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _prepare_power_bundle(
+    bundle: LoadedBundle | None,
+    *,
+    bundle_out: str | Path | None,
+    bundle_inputs: CanonicalInputs | None,
+    bundle_records: Sequence[GraphRecord | PowerGraphRecord] | None,
+    code_commit: str | None,
+    project_root: str | Path | None,
+) -> LoadedBundle:
+    """Write the power bundle when the caller supplies its inputs, and return the loaded bundle."""
+    if bundle_out is not None:
+        if bundle_inputs is None or bundle_records is None or code_commit is None or project_root is None:
+            raise ContractViolation(
+                "writing the power bundle needs bundle_inputs, bundle_records, code_commit and project_root"
+            )
+        write_bundle(
+            bundle_inputs, bundle_records, bundle_out,
+            code_commit=code_commit, project_root=project_root, screen=POWER_SCREEN,
+        )
+        return load_bundle(bundle_out)
+    if bundle is None:
+        raise ContractViolation("the launcher needs a power bundle, or the inputs to write one")
+    return bundle
+
+
+def _trace_rows(evaluations: Sequence[Evaluation]) -> list[dict[str, object]]:
+    return [
+        {
+            "candidate_id": item.candidate_id,
+            "loss": None if not math.isfinite(item.loss) else float(item.loss),
+            "complete": bool(item.complete),
+            "eligible": bool(item.complete),
+        }
+        for item in sorted(evaluations, key=lambda item: item.candidate_id)
+    ]
+
+
+def _v11_profile(candidate_id: str, head_id: str) -> tuple[str, int]:
+    prefix = f"C-{head_id}-"
+    if not candidate_id.startswith(prefix) or "-G" not in candidate_id:
+        raise ContractViolation(f"{candidate_id!r} is not a C-{head_id}-<profile>-Gdd id")
+    body, floor_text = candidate_id.rsplit("-G", 1)
+    if not floor_text.isdigit():
+        raise ContractViolation(f"{candidate_id!r} is not a C-{head_id}-<profile>-Gdd id")
+    return body[len(prefix):], int(floor_text)
+
+
+def _commit_recorded_selection(
+    document: dict[str, object],
+    *,
+    selection_path: str | Path,
+    freeze_path: str | Path,
+    freeze_id: str,
+    bundle: LoadedBundle,
+    expected: ExpectedContext,
+    mase_reference: MaseReference,
+    benchmarks: Sequence[BenchmarkFreeze],
+    allow_unregistered_device: bool,
+) -> FreezeRecord:
+    """Seal the selection, write its receipt, then ``build_freeze`` and ``write_freeze``."""
+    document[SELECTION_SEAL_FIELD] = selection_seal(document)
+    path = Path(selection_path)
+    payload = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    path.write_bytes(payload)
+    started = document.get("started_at_utc")
+    if not isinstance(started, str):
+        raise ContractViolation("the selection document needs started_at_utc")
+    write_selection_receipt(path, started)
+    recorded = json.loads(payload)
+    if not isinstance(recorded, dict):
+        raise ContractViolation("the selection file is not a JSON object")
+    record = build_freeze(
+        bundle, recorded, expected,
+        freeze_id=freeze_id, mase_reference=mase_reference, benchmarks=benchmarks,
+        allow_unregistered_device=allow_unregistered_device, selection_path=path,
+    )
+    write_freeze(record, freeze_path)
+    return record
+
+
 def _sorted_records(records: Sequence[ResultRecord]) -> tuple[ResultRecord, ...]:
     return tuple(sorted(
         records,
@@ -145,6 +250,51 @@ def _dispatch_v11(
     return [runner.run(cell, config_id, seed, (fold_id,)) for cell, config_id, seed, fold_id in jobs]
 
 
+def _v11_document(
+    selection: V11Selection,
+    registry: V11Registry,
+    provider: DataProvider,
+    bundle: LoadedBundle,
+    expected: ExpectedContext,
+    *,
+    device: str,
+    started_at_utc: str,
+) -> dict[str, object]:
+    """Neural stage union the four new cross rows, each id once. Pass 1 does not exist on v1.1."""
+    runner = ProviderStagedRunner(provider=provider, device=device)
+    cells: list[dict[str, object]] = []
+    for item in registry.cells:
+        cell = item.cell
+        key = (item.horizon, item.supervision)
+        fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(item.horizon)}
+        evaluations = evaluations_from_records(
+            tuple(selection.neural_stage[key]) + tuple(selection.cross_new[key]),
+            fold_windows,
+            cell,
+        )
+        winner = selection.winners[key]
+        profile, floor = _v11_profile(winner, item.head.candidate_id)
+        cells.append({
+            "cell_id": cell.cell_id,
+            "horizon": item.horizon,
+            "supervision": item.supervision,
+            "candidate_id": winner,
+            "head_id": item.head.candidate_id,
+            "neural_id": profile,
+            "lambda_weight": profile_lambda(profile, cell.supervision),
+            "df_floor": floor,
+            "trace": _trace_rows(evaluations),
+        })
+    return {
+        "plan_digest": expected.plan_digest,
+        "registry_digest": expected.registry_digest,
+        "device": device,
+        "started_at_utc": started_at_utc,
+        "bundle": {"content_digest": bundle.manifest.content_digest},
+        "selections": cells,
+    }
+
+
 def run_v11_validation(
     provider: DataProvider,
     registry: V11Registry,
@@ -153,14 +303,41 @@ def run_v11_validation(
     device: str = "cpu",
     plan_digest: str = "",
     registry_digest: str = "",
+    seconds_per_fit: float,
+    selection_path: str | Path,
+    freeze_path: str | Path,
+    freeze_id: str,
+    expected: ExpectedContext,
+    mase_reference: MaseReference,
+    bundle: LoadedBundle | None = None,
+    bundle_out: str | Path | None = None,
+    bundle_inputs: CanonicalInputs | None = None,
+    bundle_records: Sequence[GraphRecord | PowerGraphRecord] | None = None,
+    code_commit: str | None = None,
+    project_root: str | Path | None = None,
+    benchmarks: Sequence[BenchmarkFreeze] = (),
+    allow_unregistered_device: bool = False,
+    started_at_utc: str | None = None,
 ) -> V11Selection:
     """Neural stage at floor 30, retain baseline plus best other, then four new cross rows.
 
-    ``workers`` is accepted for the same CUDA spawn seam as v2; this function runs
-    serially through ``ProviderStagedRunner.run``. CUDA-only for a registered run
-    is the caller's rule (DU-008). This function never writes a freeze.
+    Writes the power bundle when ``bundle_out`` is set, prints the fit count and
+    hours before fitting, then writes the sealed selection, its receipt, and the
+    freeze. ``workers`` is accepted for the same CUDA spawn seam as v2; this
+    function runs serially through ``ProviderStagedRunner.run``.
     """
-    del workers
+    loaded = _prepare_power_bundle(
+        bundle, bundle_out=bundle_out, bundle_inputs=bundle_inputs, bundle_records=bundle_records,
+        code_commit=code_commit, project_root=project_root,
+    )
+    n_fits = 0
+    for item in registry.cells:
+        n_fits += (len(item.neural_stage_ids) + 4) * len(VALIDATION_SEEDS) * len(provider.fold_ids(item.horizon))
+    budget = report_v11_budget(seconds_per_fit=seconds_per_fit, n_fits=n_fits, workers=workers)
+    print(
+        "v1.1 budget before fitting: "
+        f"fits={int(budget['fits'])} hours={budget['hours']:.6g} workers={int(budget['workers'])}"
+    )
     if device not in ("cpu", "cuda"):
         raise ContractViolation(f"device must be cpu or cuda, not {device!r}")
     runner = ProviderStagedRunner(provider=provider, device=device)
@@ -200,14 +377,151 @@ def run_v11_validation(
         by_id = {row.candidate_id: row for row in stage_eval}
         by_id.update({row.candidate_id: row for row in new_eval})
         winners[key] = select_min_mse(tuple(by_id.values()))
-    return V11Selection(
-        plan_digest=plan_digest,
-        registry_digest=registry_digest,
+    selection = V11Selection(
+        plan_digest=plan_digest or expected.plan_digest,
+        registry_digest=registry_digest or expected.registry_digest,
         device=device,
         neural_stage=neural_stage,
         cross_new=cross_new,
         winners=winners,
     )
+    started = started_at_utc or _utc_now()
+    _commit_recorded_selection(
+        _v11_document(selection, registry, provider, loaded, expected, device=device, started_at_utc=started),
+        selection_path=selection_path, freeze_path=freeze_path, freeze_id=freeze_id,
+        bundle=loaded, expected=expected, mase_reference=mase_reference, benchmarks=benchmarks,
+        allow_unregistered_device=allow_unregistered_device,
+    )
+    return selection
+
+
+def _lock_document(
+    records: Sequence[ResultRecord],
+    fold_windows: Mapping[int, FoldWindow],
+    horizon: int,
+) -> dict[str, object]:
+    """Per-depth Pass 1 traces. The winner of each depth is that depth's minimum."""
+    cell = Cell(horizon=horizon, supervision="cpi_only")
+    evaluations = evaluations_from_records(records, fold_windows, cell)
+    by_depth: dict[int, list[Evaluation]] = {}
+    for item in evaluations:
+        layers, _lr, _wd, _epochs = decode_pass1_id(item.candidate_id)
+        by_depth.setdefault(layers, []).append(item)
+    document: dict[str, object] = {}
+    for depth, rows in sorted(by_depth.items()):
+        if not any(item.complete for item in rows):
+            continue
+        document[str(depth)] = {
+            "evaluations": [
+                {
+                    "candidate_id": item.candidate_id,
+                    "loss": None if not math.isfinite(item.loss) else float(item.loss),
+                    "complete": item.complete,
+                }
+                for item in rows
+            ],
+            "winner": select_min_mse(rows),
+        }
+    return document
+
+
+def _v21_document(
+    selection: V21Selection,
+    registry: V2Registry,
+    provider: DataProvider,
+    bundle: LoadedBundle,
+    expected: ExpectedContext,
+    *,
+    device: str,
+    started_at_utc: str,
+) -> dict[str, object]:
+    """Pass 1 lock, Pass 2 at floor 30, and the floor cross. The cell trace omits Pass 1."""
+    runner = ProviderStagedRunner(provider=provider, device=device)
+    pass1: dict[str, object] = {}
+    cells: list[dict[str, object]] = []
+    for (horizon, case), winner in sorted(selection.winners.items()):
+        cell = Cell(horizon=horizon, supervision=case)  # type: ignore[arg-type]
+        fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(horizon)}
+        if str(horizon) not in pass1:
+            pass1[str(horizon)] = _lock_document(selection.v2.pass1[horizon], fold_windows, horizon)
+        evaluations = evaluations_from_records(
+            tuple(selection.v2.pass2[(horizon, case)]) + tuple(selection.floor_cross[(horizon, case)]),
+            fold_windows,
+            cell,
+        )
+        _layers, _lags, _hidden, _dropout, lam, floor = decode_pass2_id(winner)
+        head, _floor30 = registry.cell_settings[(horizon, case)]
+        cells.append({
+            "cell_id": cell.cell_id,
+            "horizon": horizon,
+            "supervision": case,
+            "candidate_id": winner,
+            "head_id": head.candidate_id,
+            "neural_id": winner,
+            "lambda_weight": lam,
+            "df_floor": floor,
+            "lock": pass1[str(horizon)],
+            "trace": _trace_rows(evaluations),
+        })
+    return {
+        "plan_digest": expected.plan_digest,
+        "registry_digest": expected.registry_digest,
+        "device": device,
+        "started_at_utc": started_at_utc,
+        "bundle": {"content_digest": bundle.manifest.content_digest},
+        "pass1": pass1,
+        "selections": cells,
+    }
+
+
+def _write_power_test_manifest(
+    record: FreezeRecord,
+    fold_ids: Mapping[int, Sequence[int]],
+    screen_n_obs: Mapping[tuple[int, int], int],
+    build_test_graph: Callable[[int, int, int], PowerGraphRecord],
+    output_root: str | Path,
+    *,
+    cases: Sequence[str],
+) -> Path:
+    """Gate on ``n_obs`` before any p-value, then build the 240-month graphs and write the manifest."""
+    missing = [
+        (horizon, fold_id)
+        for horizon, folds in fold_ids.items()
+        for fold_id in folds
+        if (horizon, fold_id) not in screen_n_obs
+    ]
+    if missing:
+        raise ContractViolation(f"screen n_obs is missing for {missing[:5]}")
+    for horizon, folds in sorted(fold_ids.items()):
+        report = feasibility_gate(tuple(screen_n_obs[(horizon, fold_id)] for fold_id in folds))
+        if not report.runs:
+            raise ContractViolation(
+                f"horizon {horizon} median MDE {report.median_mde:.4f} is not below {report.mde_ceiling}"
+            )
+    rows: list[dict[str, object]] = []
+    for horizon, folds in sorted(fold_ids.items()):
+        floors = sorted({
+            item.selected.df_floor
+            for item in record.cells
+            if item.cell.horizon == horizon and item.cell.supervision in cases
+        })
+        if not floors:
+            raise ContractViolation(f"horizon {horizon} has no frozen cell for {list(cases)}")
+        gate = feasibility_gate(tuple(screen_n_obs[(horizon, fold_id)] for fold_id in folds))
+        by_fold = dict(zip(tuple(folds), gate.mde, strict=True))
+        for fold_id in folds:
+            for floor in floors:
+                graph = build_test_graph(horizon, fold_id, floor)
+                rows.append(power_test_graph_manifest_row(
+                    graph, n_obs=screen_n_obs[(horizon, fold_id)], mde=by_fold[fold_id],
+                ))
+    root = Path(output_root)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / "power-test-graph-manifest.json"
+    if path.exists():
+        raise ContractViolation(f"{path} already exists")
+    path.write_text(json.dumps(rows, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return path
 
 
 def _power_test(
@@ -222,6 +536,9 @@ def _power_test(
     device: str,
     v1_freeze_path: str | None,
     variant: Mapping[str, object],
+    output_root: str | Path,
+    screen_n_obs: Mapping[tuple[int, int], int],
+    build_test_graph: Callable[[int, int, int], PowerGraphRecord],
 ) -> tuple[WalkFit, ...]:
     from .cli import expected_context
     from .oos import frozen_specs, run_frozen_matrix
@@ -230,6 +547,9 @@ def _power_test(
     expected = expected_context(expect_path, variant=variant, v1_freeze_path=v1_freeze_path)
     require_frozen(record, expected)
     require_test_graph_access(record, expected)
+    _write_power_test_manifest(
+        record, fold_ids, screen_n_obs, build_test_graph, output_root, cases=cases,
+    )
     specs = frozen_specs(record, fold_ids, cases=cases, arms=arms)
     return run_frozen_matrix(
         specs, inputs_for, record, expected, workers=workers, device=device,
@@ -247,12 +567,16 @@ def run_v11_test(
     workers: int = V2_DEFAULT_WORKERS,
     device: str = "cuda",
     v1_freeze_path: str | None = None,
+    output_root: str | Path,
+    screen_n_obs: Mapping[tuple[int, int], int],
+    build_test_graph: Callable[[int, int, int], PowerGraphRecord],
 ) -> tuple[WalkFit, ...]:
-    """Load a v1.1 freeze, require it, and run ``run_frozen_matrix``. CUDA-only."""
+    """Require the freeze, gate, build the 240-month graphs, write the manifest, then fit."""
     return _power_test(
         freeze_path, expect_path, fold_ids, inputs_for,
         cases=cases, arms=arms, workers=workers, device=device,
         v1_freeze_path=v1_freeze_path, variant=_POWER_VARIANT_V1,
+        output_root=output_root, screen_n_obs=screen_n_obs, build_test_graph=build_test_graph,
     )
 
 
@@ -264,11 +588,48 @@ def run_v21_validation(
     device: str = "cpu",
     plan_digest: str = "",
     registry_digest: str = "",
+    seconds_per_fit: float,
+    selection_path: str | Path,
+    freeze_path: str | Path,
+    freeze_id: str,
+    expected: ExpectedContext,
+    mase_reference: MaseReference,
+    bundle: LoadedBundle | None = None,
+    bundle_out: str | Path | None = None,
+    bundle_inputs: CanonicalInputs | None = None,
+    bundle_records: Sequence[GraphRecord | PowerGraphRecord] | None = None,
+    code_commit: str | None = None,
+    project_root: str | Path | None = None,
+    benchmarks: Sequence[BenchmarkFreeze] = (),
+    allow_unregistered_device: bool = False,
+    started_at_utc: str | None = None,
 ) -> V21Selection:
     """Pass 1 + Pass 2 at floor 30, then two new floor rows at the Pass 2 winner.
 
-    Pass 1 is never in the final argmin. Floor-30 scores are reused, not refit.
+    Prints the fit budget before fitting. Pass 1 is never in the final argmin.
+    Floor-30 scores are reused, not refit. Writes the sealed selection, its
+    receipt, and the freeze.
     """
+    loaded = _prepare_power_bundle(
+        bundle, bundle_out=bundle_out, bundle_inputs=bundle_inputs, bundle_records=bundle_records,
+        code_commit=code_commit, project_root=project_root,
+    )
+    n_folds = {horizon: len(provider.fold_ids(horizon)) for horizon in HORIZONS}
+    n_pass2 = sum(
+        len(settings) * len(VALIDATION_SEEDS) * n_folds[horizon]
+        for (horizon, _case), settings in registry.pass2_by_cell.items()
+    )
+    n_cross = sum(
+        2 * len(VALIDATION_SEEDS) * n_folds[horizon]
+        for horizon in HORIZONS
+        for _case in ("cpi_only", "forecast_all")
+    )
+    pass1_budget = report_v21_budget(seconds_per_fit=seconds_per_fit, workers=workers)
+    print(
+        "v2.1 budget before fitting: "
+        f"pass1_fits={int(pass1_budget['fits'])} pass2_fits={n_pass2} floor_cross_fits={n_cross} "
+        f"pass1_hours={pass1_budget['hours']:.6g} workers={int(pass1_budget['workers'])}"
+    )
     v2 = run_v2_validation(
         provider, registry, workers=workers, device=device,
         plan_digest=plan_digest, registry_digest=registry_digest,
@@ -302,7 +663,17 @@ def run_v21_validation(
         pass2_eval = evaluations_from_records(v2.pass2[(horizon, case)], fold_windows, cell)
         cross_eval = evaluations_from_records(records, fold_windows, cell)
         winners[(horizon, case)] = v21_union_winner(pass2_eval, cross_eval)
-    return V21Selection(v2=v2, floor_cross=floor_cross, winners=winners)
+    selection = V21Selection(v2=v2, floor_cross=floor_cross, winners=winners)
+    started = started_at_utc or _utc_now()
+    _commit_recorded_selection(
+        _v21_document(
+            selection, registry, provider, loaded, expected, device=device, started_at_utc=started,
+        ),
+        selection_path=selection_path, freeze_path=freeze_path, freeze_id=freeze_id,
+        bundle=loaded, expected=expected, mase_reference=mase_reference, benchmarks=benchmarks,
+        allow_unregistered_device=allow_unregistered_device,
+    )
+    return selection
 
 
 def run_v21_test(
@@ -316,8 +687,11 @@ def run_v21_test(
     workers: int = V2_DEFAULT_WORKERS,
     device: str = "cuda",
     v1_freeze_path: str | None = None,
+    output_root: str | Path,
+    screen_n_obs: Mapping[tuple[int, int], int],
+    build_test_graph: Callable[[int, int, int], PowerGraphRecord],
 ) -> tuple[WalkFit, ...]:
-    """Load a v2.1 freeze, require it, and run ``run_frozen_matrix``. CUDA-only."""
+    """Require the freeze, gate, build the 240-month graphs, write the manifest, then fit."""
     from .v2_registry import NETWORK_POLICY
 
     variant = {
@@ -330,6 +704,7 @@ def run_v21_test(
         freeze_path, expect_path, fold_ids, inputs_for,
         cases=cases, arms=arms, workers=workers, device=device,
         v1_freeze_path=v1_freeze_path, variant=variant,
+        output_root=output_root, screen_n_obs=screen_n_obs, build_test_graph=build_test_graph,
     )
 
 

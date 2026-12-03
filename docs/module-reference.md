@@ -5329,23 +5329,28 @@ a freeze.
 
 ### tuning/power_launch.py — DU-021
 
-Validation and test launchers for v1.1 and v2.1. Wired; this PR does not run
-them on real folds and does not write a freeze.
+Validation and test launchers for v1.1 and v2.1. Wired; this PR does not call
+them on real folds.
 
 - `class V11Selection(plan_digest, registry_digest, device, neural_stage,
   cross_new, winners)`, `class V21Selection(v2, floor_cross, winners)`
 - `report_v11_budget(*, seconds_per_fit, n_fits, workers=4)`,
   `report_v21_budget(*, seconds_per_fit, workers=4)`
-- `run_v11_validation(provider, registry, *, workers=1, device="cpu") -> V11Selection`
-- `run_v21_validation(provider, registry, *, workers=4, device="cpu",
-  v1_freeze_path=None) -> V21Selection`: floor-30 v2 search, then two new
-  floor-cross rows at the Pass 2 winner. Pass 1 cannot win the union.
-- `run_v11_test` / `run_v21_test`: load the freeze, require it, run
-  `run_frozen_matrix`. CUDA-only for a registered run (DU-008).
+- `run_v11_validation(...)` and `run_v21_validation(...)`: print the fit budget
+  before fitting, write the power bundle when `bundle_out` is set, run the
+  search, then write the sealed selection, `write_selection_receipt`,
+  `build_freeze` with the power variant, and `write_freeze`. v2.1 is the
+  floor-30 v2 search plus two new floor-cross rows. Pass 1 cannot win that union.
+- `run_v11_test` / `run_v21_test`: `load_frozen`, `require_frozen`,
+  `require_test_graph_access`, then `feasibility_gate` on each horizon's
+  `screen_n_obs`. A horizon above the ceiling is refused before any test graph
+  is built. Otherwise `build_test_graph` builds the 240-month graph at the
+  frozen floor, the manifest is written under `output_root`, and only then
+  `frozen_specs` and `run_frozen_matrix` run. CUDA-only for a registered run (DU-008).
 - `v21_union_winner(pass2, floor_cross)`: `select_min_mse` over Pass 2 union
   the two floor rows. Pass 1 is not in that list.
 - `power_test_graph_manifest_row(record, *, n_obs, mde)`: one `(h, fold, floor)`
-  row the launcher writes before any OOS fit.
+  row of that manifest.
 
 **Tests:** `tests/shared/test_tuning_power_part_b.py`.
 

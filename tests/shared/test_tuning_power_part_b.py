@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest import mock
 
 import torch
 
@@ -522,6 +523,289 @@ class V21FreezeRoundTripTests(unittest.TestCase):
         self.assertEqual({spec.screen for spec in specs}, {"power"})
         self.assertEqual({spec.network for spec in specs}, {"v2"})
         self.assertEqual({spec.df_floor for spec in specs}, {15})
+
+
+class LauncherWriteTests(unittest.TestCase):
+    def test_v11_validation_writes_bundle_selection_receipt_and_freeze(self) -> None:
+        import numpy as np
+
+        from abacus_core.tuning.power_launch import run_v11_validation
+        from abacus_core.tuning.runner import ProviderStagedRunner
+        from abacus_core.tuning.search import ResultRecord
+
+        synthetic = SyntheticProvider(periods=120, train_months=36, horizons=HORIZONS)
+        records = records_for(synthetic.canonical_inputs)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        expect = root / "expect.json"
+        expect.write_text(json.dumps({
+            "manifests": {
+                "code_digest": code_digest(PROJECT_ROOT),
+                "data_digest": "1" * 64,
+                "backend_digest": "2" * 64,
+                "stationarity_digest": "3" * 64,
+                "overlap_pairs_digest": "4" * 64,
+            }
+        }), encoding="utf-8")
+        registry = build_v11_registry({key: head for key, (head, _floor) in _settings().items()})
+        expected = ExpectedContext.approved(
+            variant={"network": "v1", "screen": "power", "screen_policy": dict(SCREEN_POLICY)},
+            cell_settings=_settings(),
+            manifests=expected_context(str(expect)).manifests,
+        )
+
+        def fake_run(
+            self: ProviderStagedRunner, cell: Cell, config_id: str, seed: int, folds: tuple[int, ...],
+        ) -> ResultRecord:
+            level = 0.0 if config_id == v11_baseline_id(HEAD) else 1.0
+            values = np.full(2, level, dtype=np.float64)
+            return ResultRecord(
+                cell=cell, config_id=config_id, seed=seed, folds=folds,
+                predictions=values, labels=np.zeros(2, dtype=np.float64), mask=np.ones(2, dtype=bool),
+            )
+
+        with mock.patch.object(ProviderStagedRunner, "run", fake_run):
+            run_v11_validation(
+                synthetic, registry, seconds_per_fit=1.0, device="cpu",
+                selection_path=root / "selection.json", freeze_path=root / "freeze.json",
+                freeze_id=FREEZE_ID, expected=expected, mase_reference=MASE,
+                allow_unregistered_device=True, started_at_utc=STARTED,
+                bundle_out=root / "bundle", bundle_inputs=synthetic.canonical_inputs,
+                bundle_records=records, code_commit=COMMIT, project_root=PROJECT_ROOT,
+            )
+        self.assertTrue((root / "bundle").is_dir())
+        self.assertTrue((root / "selection.json.sha256").is_file())
+        loaded = load_frozen(root / "freeze.json")
+        self.assertEqual(loaded.variant.screen, "power")  # type: ignore[union-attr]
+        self.assertTrue(check_freeze(loaded, expected).ok)
+        selection = json.loads((root / "selection.json").read_text(encoding="utf-8"))
+        self.assertNotIn("pass1", selection)
+        self.assertEqual(selection["device"], "cpu")
+
+    def test_v11_test_gates_before_building_graphs_and_writes_the_manifest_first(self) -> None:
+        import numpy as np
+
+        from abacus_core.experiment_contracts import ContractViolation
+        from abacus_core.tuning.freeze import OriginGeometry
+        from abacus_core.tuning.power_launch import run_v11_test, run_v11_validation
+        from abacus_core.tuning.runner import ProviderStagedRunner
+        from abacus_core.tuning.search import ResultRecord
+        from abacus_core.tuning.v2_registry import cell_settings_from_v1_cells
+
+        synthetic = SyntheticProvider(periods=120, train_months=36, horizons=HORIZONS)
+        records = records_for(synthetic.canonical_inputs)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        manifests = {
+            "code_digest": code_digest(PROJECT_ROOT),
+            "data_digest": "1" * 64,
+            "backend_digest": "2" * 64,
+            "stationarity_digest": "3" * 64,
+            "overlap_pairs_digest": "4" * 64,
+        }
+        expect = root / "expect.json"
+        expect.write_text(json.dumps({"manifests": manifests}), encoding="utf-8")
+        settings = cell_settings_from_v1_cells(load_frozen(V1_FREEZE).cells)
+        registry = build_v11_registry({key: head for key, (head, _floor) in settings.items()})
+        expected = ExpectedContext.approved(
+            variant={"network": "v1", "screen": "power", "screen_policy": dict(SCREEN_POLICY)},
+            v1_freeze_path=V1_FREEZE,
+            manifests=expected_context(str(expect)).manifests,
+        )
+
+        def fake_run(
+            self: ProviderStagedRunner, cell: Cell, config_id: str, seed: int, folds: tuple[int, ...],
+        ) -> ResultRecord:
+            level = 0.0 if config_id.endswith(f"-{BASELINE_NEURAL_ID}-G{INITIAL_DF_FLOOR}") else 1.0
+            values = np.full(2, level, dtype=np.float64)
+            return ResultRecord(
+                cell=cell, config_id=config_id, seed=seed, folds=folds,
+                predictions=values, labels=np.zeros(2, dtype=np.float64), mask=np.ones(2, dtype=bool),
+            )
+
+        with mock.patch.object(ProviderStagedRunner, "run", fake_run):
+            run_v11_validation(
+                synthetic, registry, seconds_per_fit=1.0, device="cuda",
+                selection_path=root / "selection.json", freeze_path=root / "freeze.json",
+                freeze_id=FREEZE_ID, expected=expected, mase_reference=MASE,
+                started_at_utc=STARTED,
+                bundle_out=root / "bundle", bundle_inputs=synthetic.canonical_inputs,
+                bundle_records=records, code_commit=COMMIT, project_root=PROJECT_ROOT,
+            )
+        frozen = load_frozen(root / "freeze.json")
+        self.assertFalse(frozen.test_only)
+        geometry = {
+            item.cell.cell_id: {
+                "folds": list(item.folds),
+                "origins_per_fold": len(item.origins.evaluated) // len(item.folds),
+            }
+            for item in frozen.cells
+        }
+        masks = {item.cell.cell_id: item.origins.mask_digest for item in frozen.cells}
+        expect.write_text(json.dumps({
+            "manifests": manifests, "geometry": geometry, "masks": masks,
+        }), encoding="utf-8")
+        checked = expected_context(
+            str(expect), variant={"network": "v1", "screen": "power", "screen_policy": dict(SCREEN_POLICY)},
+        )
+        self.assertIsInstance(next(iter(checked.geometry.values())), OriginGeometry)  # type: ignore[union-attr]
+
+        calls: list[tuple[int, int, int]] = []
+
+        def build_test_graph(horizon: int, fold_id: int, floor: int) -> PowerGraphRecord:
+            calls.append((horizon, fold_id, floor))
+            nodes = ("a", "b", "c")
+            dummy = EdgeIndex(
+                key=EdgeKey(arm="arm1", horizon=horizon, fold_id=fold_id, n_nodes=3),
+                node_ids=nodes,
+                edge_index=torch.zeros(2, 0, dtype=torch.int64),
+                edge_type=torch.zeros(0, dtype=torch.int64),
+                edge_weight=torch.zeros(0, dtype=torch.float32),
+            )
+            return PowerGraphRecord(
+                floor=floor, fold_id=fold_id, horizon=horizon, reference="synthetic", row_count=240,
+                node_set=nodes, tested=(("a", "b"),), family_size=1,
+                relation_0=(("a", "b"),), relation_1=(), fallback=False,
+                estimator="ols", lag_order=3, n_obs=(240,), edge_index=dummy,
+                candidate_digest="a" * 64, raw_digest="b" * 64, final_digest="c" * 64,
+            )
+
+        with self.assertRaises(ContractViolation) as refused:
+            run_v11_test(
+                str(root / "freeze.json"), str(expect), {1: (40,)}, lambda key: key,
+                cases=("cpi_only",), output_root=root / "refused",
+                screen_n_obs={(1, 40): 40}, build_test_graph=build_test_graph,
+            )
+        self.assertIn("median MDE", str(refused.exception))
+        self.assertEqual(calls, [])
+        self.assertFalse((root / "refused" / "power-test-graph-manifest.json").exists())
+
+        seen: list[bool] = []
+
+        def matrix(*_args: object, **_kwargs: object) -> tuple[()]:
+            seen.append((root / "oos" / "power-test-graph-manifest.json").is_file())
+            return ()
+
+        with mock.patch("abacus_core.tuning.oos.run_frozen_matrix", matrix):
+            run_v11_test(
+                str(root / "freeze.json"), str(expect), {1: (40,)}, lambda key: key,
+                cases=("cpi_only",), output_root=root / "oos",
+                screen_n_obs={(1, 40): 240}, build_test_graph=build_test_graph,
+            )
+        self.assertEqual(seen, [True])
+        self.assertEqual(calls, [(1, 40, INITIAL_DF_FLOOR)])
+        manifest = json.loads((root / "oos" / "power-test-graph-manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest[0]["n_obs"], 240)
+        self.assertEqual(manifest[0]["floor"], INITIAL_DF_FLOOR)
+        self.assertIn("mde", manifest[0])
+
+    def test_v21_validation_writes_the_three_block_selection_and_freeze(self) -> None:
+        import numpy as np
+
+        from abacus_core.tuning.power_launch import run_v21_validation
+        from abacus_core.tuning.search import ResultRecord
+        from abacus_core.tuning.v2_launch import V2HorizonLock, V2Selection, evaluations_from_records
+        from abacus_core.tuning.v2_registry import cell_settings_from_v1_cells, pass1_lock
+
+        synthetic = SyntheticProvider(periods=120, train_months=36, horizons=HORIZONS)
+        records = records_for(synthetic.canonical_inputs)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        expect = root / "expect.json"
+        expect.write_text(json.dumps({
+            "manifests": {
+                "code_digest": code_digest(PROJECT_ROOT),
+                "data_digest": "1" * 64,
+                "backend_digest": "2" * 64,
+                "stationarity_digest": "3" * 64,
+                "overlap_pairs_digest": "4" * 64,
+            }
+        }), encoding="utf-8")
+        settings = cell_settings_from_v1_cells(load_frozen(V1_FREEZE).cells)
+        registry = build_v21_registry(settings)
+        expected = ExpectedContext.approved(
+            variant={
+                "network": "v2",
+                "network_policy": NETWORK_POLICY,
+                "screen": "power",
+                "screen_policy": dict(SCREEN_POLICY),
+            },
+            v1_freeze_path=V1_FREEZE,
+            manifests=expected_context(str(expect)).manifests,
+        )
+        lock_1 = pass1_id(rgat_layers=1, learning_rate=0.003, weight_decay=0.1, epochs=20)
+        lock_2 = pass1_id(rgat_layers=2, learning_rate=0.003, weight_decay=0.1, epochs=40)
+        other_1 = pass1_id(rgat_layers=1, learning_rate=0.03, weight_decay=3.0, epochs=200)
+
+        def one(cell: Cell, config_id: str, level: float) -> tuple[ResultRecord, ...]:
+            values = np.full(2, level, dtype=np.float64)
+            return tuple(
+                ResultRecord(
+                    cell=cell, config_id=config_id, seed=seed, folds=(0,),
+                    predictions=values, labels=np.zeros(2, dtype=np.float64), mask=np.ones(2, dtype=bool),
+                )
+                for seed in (0, 1, 2)
+            )
+
+        pass1: dict[int, tuple[ResultRecord, ...]] = {}
+        locks: dict[int, V2HorizonLock] = {}
+        pass2: dict[tuple[int, str], tuple[ResultRecord, ...]] = {}
+        winners: dict[tuple[int, str], str] = {}
+        for horizon in HORIZONS:
+            cpi = Cell(horizon=horizon, supervision="cpi_only")
+            rows = one(cpi, lock_1, 0.1) + one(cpi, other_1, 0.9) + one(cpi, lock_2, 0.1)
+            pass1[horizon] = rows
+            locks[horizon] = V2HorizonLock(
+                horizon=horizon, by_depth=pass1_lock(evaluations_from_records(rows, {}, cpi)),
+            )
+            for case, lam in (("cpi_only", 0.0), ("forecast_all", 0.2)):
+                cell = Cell(horizon=horizon, supervision=case)
+                g30 = pass2_id(
+                    rgat_layers=1, lags=3, hidden=8, dropout=0.0, lam=lam, df_floor=INITIAL_DF_FLOOR,
+                )
+                pass2[(horizon, case)] = one(cell, g30, 0.5)
+                winners[(horizon, case)] = g30
+        prepared = V2Selection(
+            plan_digest=expected.plan_digest, registry_digest=expected.registry_digest,
+            device="cpu", pass1=pass1, locks=locks, pass2=pass2, winners=winners,
+        )
+
+        def fake_dispatch(jobs: list[tuple[object, ...]], *, workers: int) -> list[ResultRecord]:
+            del workers
+            out: list[ResultRecord] = []
+            for job in jobs:
+                config_id = str(job[4])
+                cell = job[3]
+                seed = int(job[5])  # type: ignore[arg-type]
+                fold_id = int(job[6])  # type: ignore[arg-type]
+                level = 0.1 if config_id.endswith("-G15") else 0.9
+                values = np.full(2, level, dtype=np.float64)
+                out.append(ResultRecord(
+                    cell=cell, config_id=config_id, seed=seed, folds=(fold_id,),  # type: ignore[arg-type]
+                    predictions=values, labels=np.zeros(2, dtype=np.float64), mask=np.ones(2, dtype=bool),
+                ))
+            return out
+
+        with mock.patch("abacus_core.tuning.power_launch.run_v2_validation", return_value=prepared), \
+                mock.patch("abacus_core.tuning.v2_launch._dispatch", fake_dispatch):
+            run_v21_validation(
+                synthetic, registry, seconds_per_fit=1.0, workers=1, device="cpu",
+                selection_path=root / "selection.json", freeze_path=root / "freeze.json",
+                freeze_id="registered-validation-2026-12-v2.1", expected=expected, mase_reference=MASE,
+                allow_unregistered_device=True, started_at_utc=STARTED,
+                bundle_out=root / "bundle", bundle_inputs=synthetic.canonical_inputs,
+                bundle_records=records, code_commit=COMMIT, project_root=PROJECT_ROOT,
+            )
+        loaded = load_frozen(root / "freeze.json")
+        self.assertEqual(loaded.variant.network, "v2")  # type: ignore[union-attr]
+        self.assertEqual(loaded.variant.screen, "power")  # type: ignore[union-attr]
+        self.assertTrue(all(item.selected.df_floor == 15 for item in loaded.cells))
+        document = json.loads((root / "selection.json").read_text(encoding="utf-8"))
+        self.assertIn("pass1", document)
+        self.assertTrue((root / "selection.json.sha256").is_file())
 
 
 class RecordedFreezeStillLoadsTests(unittest.TestCase):
