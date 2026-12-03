@@ -325,12 +325,17 @@ class SearchPlan:
         payload["digest"] = self.digest
         return payload
 
-    def validate(self) -> SearchPlan:
-        """Refuse any record that is not one of the three approved ladders."""
-        if self.digest not in APPROVED_DIGESTS:
+    def validate(self, extra_digests: Sequence[str] = ()) -> SearchPlan:
+        """Refuse any record that is not one of the three approved ladders.
+
+        ``extra_digests`` admits a named additional record (the Arm 1 v2 light
+        plan) without adding it to ``APPROVED_DIGESTS``.
+        """
+        allowed = APPROVED_DIGESTS + tuple(extra_digests)
+        if self.digest not in allowed:
             raise ContractViolation(
                 f"search plan {self.name!r} has digest {self.digest}, which is not one of the "
-                f"approved records {APPROVED_DIGESTS}"
+                f"approved records {allowed}"
             )
         return self
 
@@ -360,6 +365,20 @@ class SearchPlan:
             finalists_per_cell=None,
             inheritance_map=(),
             cross_block=_FULL_CROSS_BLOCK,
+        )
+
+    @classmethod
+    def v2_light(cls) -> SearchPlan:
+        """Baseline shape under a distinct name, so the v2 plan digest differs."""
+        base = cls.baseline()
+        return cls(
+            name="arm1-v2-light",
+            active=True,
+            cells=base.cells,
+            rounds=base.rounds,
+            finalists_per_cell=base.finalists_per_cell,
+            inheritance_map=base.inheritance_map,
+            cross_block=base.cross_block,
         )
 
     @classmethod

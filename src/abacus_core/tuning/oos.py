@@ -23,6 +23,7 @@ from .cli import expected_context
 from .freeze import (
     OOS_ARMS, ExpectedContext, FreezeRecord, FreezeViolation, SelectedConfig, load_frozen, require_frozen,
 )
+from .v2_registry import V2NeuralProfile
 
 __all__ = ("frozen_specs", "load_authority", "run_frozen_matrix")
 
@@ -50,7 +51,7 @@ def _cell(cells: Mapping[tuple[int, str], SelectedConfig], horizon: int, case: s
     return config
 
 
-class _Settings(TypedDict):
+class _Settings(TypedDict, total=False):
     lr: float
     hidden: int
     dropout: float
@@ -59,13 +60,28 @@ class _Settings(TypedDict):
     short_lag_count: int
     volatility_window: int
     df_floor: int
+    network: str
+    lags: int
+    weight_decay: float
+    rgat_layers: int
 
 
 def _frozen_settings(config: SelectedConfig) -> _Settings:
-    return {"lr": config.neural.learning_rate, "hidden": config.neural.width,
-            "dropout": config.neural.shared_dropout, "epochs": config.neural.epochs, "lam": config.lambda_weight,
-            "short_lag_count": config.head.short_lag_count, "volatility_window": config.head.volatility_window,
-            "df_floor": config.df_floor}
+    payload: _Settings = {
+        "lr": config.neural.learning_rate, "hidden": config.neural.width,
+        "dropout": config.neural.shared_dropout, "epochs": config.neural.epochs,
+        "lam": config.lambda_weight,
+        "short_lag_count": config.head.short_lag_count,
+        "volatility_window": config.head.volatility_window,
+        "df_floor": config.df_floor,
+    }
+    neural = config.neural
+    if isinstance(neural, V2NeuralProfile):
+        payload["network"] = "v2"
+        payload["lags"] = neural.lags
+        payload["weight_decay"] = neural.weight_decay
+        payload["rgat_layers"] = neural.rgat_layers
+    return payload
 
 
 def frozen_specs(
@@ -121,7 +137,12 @@ def run_frozen_matrix(
         if spec.seed not in record.policy.oos_seeds:
             raise FreezeViolation(f"seed {spec.seed} is not one of the frozen OOS seeds {list(record.policy.oos_seeds)}")
         frozen: Mapping[str, object] = _frozen_settings(config)
-        differs = {k: (v, frozen[k]) for k, v in spec.hyperparameters.items() if v != frozen[k]}
+        hyper = spec.hyperparameters
+        differs = {
+            key: (hyper.get(key), frozen.get(key))
+            for key in set(hyper) | set(frozen)
+            if hyper.get(key) != frozen.get(key)
+        }
         if differs:
             raise FreezeViolation(f"{spec} differs from the frozen h = {spec.horizon}, {spec.case} cell: {differs}")
     return run_matrix(specs, inputs_for, on_result=on_result, workers=workers, device=device,

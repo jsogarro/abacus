@@ -130,8 +130,10 @@ class FixedEpochTests(unittest.TestCase):
 
     def test_no_validation_input(self):                                # PR-3.8: no early stopping possible
         parameters = inspect.signature(fit_fixed_epochs).parameters
-        self.assertEqual(set(parameters), {"modules", "step", "optimizer", "epochs"})
+        self.assertEqual(set(parameters), {"modules", "step", "optimizer", "epochs", "checkpoints", "on_checkpoint"})
         self.assertEqual(parameters["epochs"].default, EPOCHS)
+        self.assertEqual(parameters["checkpoints"].default, ())
+        self.assertIsNone(parameters["on_checkpoint"].default)
 
     def test_training_mode_set(self):
         m, head, step = setup()

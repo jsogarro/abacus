@@ -22,7 +22,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 import sys
 from typing import TYPE_CHECKING
@@ -30,7 +30,7 @@ from typing import TYPE_CHECKING
 from .protocol import SearchPlan, compute_fit_count, plan_readiness
 
 if TYPE_CHECKING:
-    from .freeze import ExpectedContext
+    from .freeze import ExpectedContext, FreezeVariant
 
 __all__: tuple[str, ...] = ("main", "build_parser")
 
@@ -258,7 +258,12 @@ def _run_registry_command() -> int:
     return 0
 
 
-def expected_context(expect_path: str | None) -> ExpectedContext:
+def expected_context(
+    expect_path: str | None,
+    *,
+    variant: Mapping[str, object] | FreezeVariant | None = None,
+    v1_freeze_path: str | None = None,
+) -> ExpectedContext:
     """Build the verification context from the approved sources and an optional file.
 
     The policy, registry digest and plan always come from the approved modules —
@@ -274,7 +279,7 @@ def expected_context(expect_path: str | None) -> ExpectedContext:
     )
 
     if expect_path is None:
-        return ExpectedContext.approved()
+        return ExpectedContext.approved(variant=variant, v1_freeze_path=v1_freeze_path)
     raw = Path(expect_path).read_bytes()
     try:
         document: object = decode_json(raw)
@@ -312,7 +317,13 @@ def expected_context(expect_path: str | None) -> ExpectedContext:
                 raise FreezeViolation(f"expect.masks[{cell_id}] must be a string digest")
             masks[str(cell_id)] = value
 
-    return ExpectedContext.approved(manifests=manifests, geometry=geometry, masks=masks)
+    return ExpectedContext.approved(
+        manifests=manifests,
+        geometry=geometry,
+        masks=masks,
+        variant=variant,
+        v1_freeze_path=v1_freeze_path,
+    )
 
 
 def _run_check_freeze_command(

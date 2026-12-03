@@ -48,10 +48,28 @@ import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 
+from abacus_core.attribution import ARM_MODEL_IDS
 from abacus_core.benchmarks.tuning import FrozenConfig
 from abacus_core.experiment_contracts import ExperimentRun
 from abacus_core.model.walkforward import EnsembleForecast, FitResult, RunSpec
 from abacus_core.run_manifest import config_digest, read_manifest, write_manifest
+
+_V2_PANEL_IDS = {"arm1": "stgnn-v2", "arm4": "stgnn-v2-arm4", "arm5": "stgnn-v2-arm5"}
+
+
+def panel_model_id(network: str, arm: str) -> str:
+    """The panel ``model_id`` for ``(network, arm)``. v1 matches ``ARM_MODEL_IDS``."""
+    if network == "v1":
+        try:
+            return ARM_MODEL_IDS[arm]
+        except KeyError as exc:
+            raise ValueError(f"unknown arm {arm!r}") from exc
+    if network == "v2":
+        try:
+            return _V2_PANEL_IDS[arm]
+        except KeyError as exc:
+            raise ValueError(f"unknown arm {arm!r}") from exc
+    raise ValueError(f"network must be 'v1' or 'v2', got {network!r}")
 
 MANIFEST = "manifest.json"
 FORECASTS = "forecasts.json"

@@ -83,6 +83,7 @@ from .registry import (
     registry_digest,
 )
 from .selection import Evaluation, select_min_mse
+from .v2_registry import V2NeuralProfile, decode_pass2_id
 
 __all__: tuple[str, ...] = (
     "FREEZE_SCHEMA",
@@ -106,6 +107,7 @@ __all__: tuple[str, ...] = (
     "BenchmarkStatus",
     "BenchmarkFreeze",
     "PlanIdentity",
+    "FreezeVariant",
     "FreezeRecord",
     "write_freeze",
     "load_frozen",
@@ -901,15 +903,15 @@ class SelectedConfig:
     """
 
     head: HeadProfile
-    neural: NeuralProfile
+    neural: NeuralProfile | V2NeuralProfile
     lambda_weight: float
     df_floor: int
 
     def __post_init__(self) -> None:
         if not isinstance(self.head, HeadProfile):
             raise FreezeViolation("selected head must be a registry HeadProfile row")
-        if not isinstance(self.neural, NeuralProfile):
-            raise FreezeViolation("selected neural must be a registry NeuralProfile row")
+        if not isinstance(self.neural, (NeuralProfile, V2NeuralProfile)):
+            raise FreezeViolation("selected neural must be a registry NeuralProfile or V2NeuralProfile row")
         if _require_finite_float("selected lambda", self.lambda_weight) not in APPROVED_LAMBDAS:
             raise FreezeViolation(
                 f"selected lambda {self.lambda_weight!r} is not one of {sorted(APPROVED_LAMBDAS)}"
@@ -919,10 +921,12 @@ class SelectedConfig:
 
     @property
     def composite_id(self) -> str:
-        """The registered cross-block id for this exact combination."""
+        """The registered id for this exact combination."""
+        if isinstance(self.neural, V2NeuralProfile):
+            return self.neural.candidate_id
         return f"C-{self.head.candidate_id}-{self.neural.candidate_id}-G{self.df_floor:02d}"
 
-    def settings(self) -> tuple[HeadProfile, NeuralProfile, float, int]:
+    def settings(self) -> tuple[HeadProfile, NeuralProfile | V2NeuralProfile, float, int]:
         """The four tuned settings, in the form a candidate id decodes into."""
         return (self.head, self.neural, self.lambda_weight, self.df_floor)
 
@@ -935,28 +939,69 @@ class SelectedConfig:
         }
 
     @classmethod
-    def from_dict(cls, document: JSONValue, where: str = "selected") -> SelectedConfig:
+    def from_dict(
+        cls,
+        document: JSONValue,
+        where: str = "selected",
+        *,
+        variant: FreezeVariant | None = None,
+    ) -> SelectedConfig:
         table = _object(document, where)
         _keys(table, ("head", "neural", "lambda", "df_floor"), where)
         head_table = _object(table["head"], f"{where}.head")
         _keys(head_table, ("candidate_id", "short_lag_count", "volatility_window"), f"{where}.head")
         neural_table = _object(table["neural"], f"{where}.neural")
-        _keys(
-            neural_table,
-            ("candidate_id", "learning_rate", "width", "shared_dropout", "epochs"),
-            f"{where}.neural",
-        )
-        return cls(
-            head=HeadProfile(
-                candidate_id=_string(head_table["candidate_id"], f"{where}.head.candidate_id"),
-                short_lag_count=_integer(
-                    head_table["short_lag_count"], f"{where}.head.short_lag_count"
-                ),
-                volatility_window=_integer(
-                    head_table["volatility_window"], f"{where}.head.volatility_window"
-                ),
+        head = HeadProfile(
+            candidate_id=_string(head_table["candidate_id"], f"{where}.head.candidate_id"),
+            short_lag_count=_integer(
+                head_table["short_lag_count"], f"{where}.head.short_lag_count"
             ),
-            neural=NeuralProfile(
+            volatility_window=_integer(
+                head_table["volatility_window"], f"{where}.head.volatility_window"
+            ),
+        )
+        if variant is not None and variant.network == "v2":
+            _keys(
+                neural_table,
+                (
+                    "candidate_id",
+                    "learning_rate",
+                    "weight_decay",
+                    "epochs",
+                    "rgat_layers",
+                    "lags",
+                    "width",
+                    "shared_dropout",
+                ),
+                f"{where}.neural",
+            )
+            neural: NeuralProfile | V2NeuralProfile = V2NeuralProfile(
+                candidate_id=_string(
+                    neural_table["candidate_id"], f"{where}.neural.candidate_id"
+                ),
+                learning_rate=_number(
+                    neural_table["learning_rate"], f"{where}.neural.learning_rate"
+                ),
+                weight_decay=_number(
+                    neural_table["weight_decay"], f"{where}.neural.weight_decay"
+                ),
+                epochs=_integer(neural_table["epochs"], f"{where}.neural.epochs"),
+                rgat_layers=_integer(
+                    neural_table["rgat_layers"], f"{where}.neural.rgat_layers"
+                ),
+                lags=_integer(neural_table["lags"], f"{where}.neural.lags"),
+                width=_integer(neural_table["width"], f"{where}.neural.width"),
+                shared_dropout=_number(
+                    neural_table["shared_dropout"], f"{where}.neural.shared_dropout"
+                ),
+            )
+        else:
+            _keys(
+                neural_table,
+                ("candidate_id", "learning_rate", "width", "shared_dropout", "epochs"),
+                f"{where}.neural",
+            )
+            neural = NeuralProfile(
                 candidate_id=_string(
                     neural_table["candidate_id"], f"{where}.neural.candidate_id"
                 ),
@@ -968,7 +1013,10 @@ class SelectedConfig:
                     neural_table["shared_dropout"], f"{where}.neural.shared_dropout"
                 ),
                 epochs=_integer(neural_table["epochs"], f"{where}.neural.epochs"),
-            ),
+            )
+        return cls(
+            head=head,
+            neural=neural,
             lambda_weight=_number(table["lambda"], f"{where}.lambda"),
             df_floor=_integer(table["df_floor"], f"{where}.df_floor"),
         )
@@ -1171,6 +1219,7 @@ class CellFreeze:
     graph: GraphProvenance
     results_digest: str
     evidence_digest: str
+    lock: Mapping[int, SelectionTrace] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.cell, Cell):
@@ -1218,9 +1267,17 @@ class CellFreeze:
             )
         _require_digest("cell results_digest", self.results_digest)
         _require_digest("cell evidence_digest", self.evidence_digest)
+        if self.lock is not None:
+            if not self.lock:
+                raise FreezeViolation("a v2 cell lock must name at least one depth")
+            for depth, trace in self.lock.items():
+                if type(depth) is not int or depth < 1:
+                    raise FreezeViolation(f"lock depth {depth!r} must be a positive integer")
+                if not isinstance(trace, SelectionTrace):
+                    raise FreezeViolation("lock entries must be SelectionTrace records")
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        payload: dict[str, object] = {
             "cell": self.cell.to_dict(),
             "selected_candidate_id": self.selected_candidate_id,
             "selected": self.selected.to_dict(),
@@ -1234,34 +1291,56 @@ class CellFreeze:
             "results_digest": self.results_digest,
             "evidence_digest": self.evidence_digest,
         }
+        if self.lock is not None:
+            payload["lock"] = {
+                str(depth): trace.to_dict() for depth, trace in sorted(self.lock.items())
+            }
+        return payload
 
     @classmethod
-    def from_dict(cls, document: JSONValue, where: str = "cell") -> CellFreeze:
+    def from_dict(
+        cls,
+        document: JSONValue,
+        where: str = "cell",
+        *,
+        variant: FreezeVariant | None = None,
+    ) -> CellFreeze:
         table = _object(document, where)
-        _keys(
-            table,
-            (
-                "cell",
-                "selected_candidate_id",
-                "selected",
-                "candidate_ids",
-                "selection",
-                "folds",
-                "seeds",
-                "origins",
-                "mase_reference",
-                "graph",
-                "results_digest",
-                "evidence_digest",
-            ),
-            where,
+        expected: tuple[str, ...] = (
+            "cell",
+            "selected_candidate_id",
+            "selected",
+            "candidate_ids",
+            "selection",
+            "folds",
+            "seeds",
+            "origins",
+            "mase_reference",
+            "graph",
+            "results_digest",
+            "evidence_digest",
         )
+        if variant is not None and variant.network == "v2":
+            expected = expected + ("lock",)
+        _keys(table, expected, where)
+        lock: Mapping[int, SelectionTrace] | None = None
+        if variant is not None and variant.network == "v2":
+            lock_table = _object(table["lock"], f"{where}.lock")
+            parsed: dict[int, SelectionTrace] = {}
+            for key, value in lock_table.items():
+                depth = int(key) if isinstance(key, str) and key.isdigit() else key
+                if type(depth) is not int:
+                    raise FreezeViolation(f"{where}.lock keys must be integer depths")
+                parsed[depth] = SelectionTrace.from_dict(value, f"{where}.lock[{depth}]")
+            lock = parsed
         return cls(
             cell=_cell_from_document(table["cell"], f"{where}.cell"),
             selected_candidate_id=_string(
                 table["selected_candidate_id"], f"{where}.selected_candidate_id"
             ),
-            selected=SelectedConfig.from_dict(table["selected"], f"{where}.selected"),
+            selected=SelectedConfig.from_dict(
+                table["selected"], f"{where}.selected", variant=variant
+            ),
             candidate_ids=_text_tuple(table["candidate_ids"], f"{where}.candidate_ids"),
             selection=SelectionTrace.from_dict(table["selection"], f"{where}.selection"),
             folds=_int_tuple(table["folds"], f"{where}.folds"),
@@ -1273,6 +1352,7 @@ class CellFreeze:
             graph=GraphProvenance.from_dict(table["graph"], f"{where}.graph"),
             results_digest=_string(table["results_digest"], f"{where}.results_digest"),
             evidence_digest=_string(table["evidence_digest"], f"{where}.evidence_digest"),
+            lock=lock,
         )
 
 
@@ -1379,6 +1459,33 @@ class PlanIdentity:
 
 
 @dataclass(frozen=True, slots=True)
+class FreezeVariant:
+    """Optional top-level freeze key. Absent means v1; present is parsed exactly."""
+
+    network: str
+    network_policy: Mapping[str, object]
+
+    def __post_init__(self) -> None:
+        if self.network != "v2":
+            raise FreezeViolation(f"freeze variant network must be 'v2'; got {self.network!r}")
+        if not isinstance(self.network_policy, Mapping) or not self.network_policy:
+            raise FreezeViolation("freeze variant needs a network_policy object")
+
+    def to_dict(self) -> dict[str, object]:
+        return {"network": self.network, "network_policy": dict(self.network_policy)}
+
+    @classmethod
+    def from_dict(cls, document: JSONValue, where: str = "variant") -> FreezeVariant:
+        table = _object(document, where)
+        _keys(table, ("network", "network_policy"), where)
+        policy = _object(table["network_policy"], f"{where}.network_policy")
+        return cls(
+            network=_string(table["network"], f"{where}.network"),
+            network_policy=dict(policy),
+        )
+
+
+@dataclass(frozen=True, slots=True)
 class FreezeRecord:
     """One immutable freeze: every selected cell, benchmark row and manifest.
 
@@ -1400,6 +1507,7 @@ class FreezeRecord:
     test_only: bool
     selection_sha256: str
     selection_started_at_utc: str
+    variant: FreezeVariant | None = None
     schema: str = FREEZE_SCHEMA
     freeze_digest: str = field(init=False, default="", repr=False, compare=False)
 
@@ -1437,6 +1545,14 @@ class FreezeRecord:
         _require_bool("freeze test_only", self.test_only)
         _require_digest("selection_sha256", self.selection_sha256)
         _require_text("selection_started_at_utc", self.selection_started_at_utc)
+        if self.variant is not None and not isinstance(self.variant, FreezeVariant):
+            raise FreezeViolation("freeze variant must be a FreezeVariant")
+        if self.variant is not None:
+            for item in self.cells:
+                if item.lock is None:
+                    raise FreezeViolation(
+                        f"v2 cell {item.cell.cell_id} must carry a Pass 1 lock"
+                    )
         object.__setattr__(self, "freeze_digest", _digest(self._payload()))
 
     @property
@@ -1461,7 +1577,7 @@ class FreezeRecord:
         They are that file's own identity, not this freeze's clock, so two hosts
         freezing the same file still agree.
         """
-        return {
+        payload: dict[str, object] = {
             "schema": self.schema,
             "freeze_id": self.freeze_id,
             "plan": self.plan.to_dict(),
@@ -1475,6 +1591,9 @@ class FreezeRecord:
             "selection_sha256": self.selection_sha256,
             "selection_started_at_utc": self.selection_started_at_utc,
         }
+        if self.variant is not None:
+            payload["variant"] = self.variant.to_dict()
+        return payload
 
     def to_dict(self) -> dict[str, object]:
         payload = self._payload()
@@ -1533,25 +1652,26 @@ def load_frozen(path: str | Path) -> FreezeRecord:
 def record_from_document(document: JSONValue) -> FreezeRecord:
     """Build a :class:`FreezeRecord` from a parsed JSON document, strictly."""
     table = _object(document, "freeze")
-    _keys(
-        table,
-        (
-            "schema",
-            "freeze_id",
-            "plan",
-            "registry_digest",
-            "policy",
-            "cells",
-            "benchmarks",
-            "manifests",
-            "complete",
-            "test_only",
-            "selection_sha256",
-            "selection_started_at_utc",
-            "freeze_digest",
-        ),
-        "freeze",
+    expected: tuple[str, ...] = (
+        "schema",
+        "freeze_id",
+        "plan",
+        "registry_digest",
+        "policy",
+        "cells",
+        "benchmarks",
+        "manifests",
+        "complete",
+        "test_only",
+        "selection_sha256",
+        "selection_started_at_utc",
+        "freeze_digest",
     )
+    variant: FreezeVariant | None = None
+    if "variant" in table:
+        expected = expected + ("variant",)
+        variant = FreezeVariant.from_dict(table["variant"], "freeze.variant")
+    _keys(table, expected, "freeze")
     record = FreezeRecord(
         schema=_string(table["schema"], "freeze.schema"),
         freeze_id=_string(table["freeze_id"], "freeze.freeze_id"),
@@ -1559,7 +1679,7 @@ def record_from_document(document: JSONValue) -> FreezeRecord:
         registry_digest=_string(table["registry_digest"], "freeze.registry_digest"),
         policy=FixedPolicy.from_dict(table["policy"], "freeze.policy"),
         cells=tuple(
-            CellFreeze.from_dict(item, f"freeze.cells[{index}]")
+            CellFreeze.from_dict(item, f"freeze.cells[{index}]", variant=variant)
             for index, item in enumerate(_array(table["cells"], "freeze.cells"))
         ),
         benchmarks=tuple(
@@ -1573,6 +1693,7 @@ def record_from_document(document: JSONValue) -> FreezeRecord:
         selection_started_at_utc=_string(
             table["selection_started_at_utc"], "freeze.selection_started_at_utc"
         ),
+        variant=variant,
     )
     recorded = _string(table["freeze_digest"], "freeze.freeze_digest")
     if recorded != record.freeze_digest:
@@ -1634,6 +1755,8 @@ class ExpectedContext:
     manifests: FreezeManifests | None = None
     geometry: Mapping[str, OriginGeometry] | None = None
     masks: Mapping[str, str] | None = None
+    variant: FreezeVariant | None = None
+    v2_pass2_ids: Mapping[tuple[int, str], tuple[str, ...]] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.policy, FixedPolicy):
@@ -1659,13 +1782,69 @@ class ExpectedContext:
         geometry: Mapping[str, OriginGeometry] | None = None,
         masks: Mapping[str, str] | None = None,
         plan: SearchPlan | None = None,
+        variant: Mapping[str, object] | FreezeVariant | None = None,
+        v1_freeze: FreezeRecord | None = None,
+        v1_freeze_path: str | Path | None = None,
+        cell_settings: Mapping[tuple[int, str], tuple[HeadProfile, int]] | None = None,
     ) -> ExpectedContext:
-        """The approved registry, policy and plan, plus whatever the caller has."""
-        active = SearchPlan.baseline() if plan is None else plan
+        """The approved registry, policy and plan, plus whatever the caller has.
+
+        With no ``variant`` this is today's v1 context. ``variant`` builds the
+        v2 context from the v2 registry (heads and floors from the v1 freeze,
+        never from the record under check).
+        """
+        if variant is None:
+            active = SearchPlan.baseline() if plan is None else plan
+            return cls(
+                policy=FixedPolicy.approved(),
+                registry_digest=registry_digest(),
+                plan_digest=active.digest,
+                cells=all_cells(),
+                heads={row.candidate_id: row for row in HEAD_PROFILES},
+                neural={row.candidate_id: row for row in NEURAL_PROFILES},
+                df_floors=DF_FLOORS,
+                folds=VALIDATION_FOLD_IDS,
+                manifests=manifests,
+                geometry=geometry,
+                masks=masks,
+            )
+        from .v2_registry import (
+            NETWORK_POLICY,
+            build_v2_registry,
+            cell_settings_from_v1_cells,
+            v2_registry_digest,
+            v2_search_plan,
+        )
+
+        if isinstance(variant, FreezeVariant):
+            parsed = variant
+        else:
+            policy_raw = variant.get("network_policy", NETWORK_POLICY)
+            if not isinstance(policy_raw, Mapping):
+                raise FreezeViolation("network_policy must be a mapping")
+            parsed = FreezeVariant(
+                network=str(variant["network"]),
+                network_policy=dict(policy_raw),
+            )
+        if cell_settings is None:
+            record = v1_freeze
+            if record is None:
+                path = Path(v1_freeze_path or "verification/6a-freeze/freeze.json")
+                record = load_frozen(path)
+            v1_check = check_freeze(record, cls.approved())
+            if not v1_check.ok:
+                raise FreezeViolation(
+                    "the v1 freeze does not match the approved context: "
+                    + "; ".join(v1_check.reasons)
+                )
+            cell_settings = cell_settings_from_v1_cells(record.cells)
+        registry = build_v2_registry(cell_settings)
+        v2_plan = v2_search_plan()
+        v2_plan.validate(extra_digests=(v2_plan.digest,))
         return cls(
             policy=FixedPolicy.approved(),
-            registry_digest=registry_digest(),
-            plan_digest=active.digest,
+            registry_digest=v2_registry_digest(registry),
+            plan_digest=v2_plan.digest,
             cells=all_cells(),
             heads={row.candidate_id: row for row in HEAD_PROFILES},
             neural={row.candidate_id: row for row in NEURAL_PROFILES},
@@ -1674,6 +1853,11 @@ class ExpectedContext:
             manifests=manifests,
             geometry=geometry,
             masks=masks,
+            variant=parsed,
+            v2_pass2_ids={
+                key: tuple(row.candidate_id for row in registry.pass2_by_cell[key])
+                for key in registry.pass2_by_cell
+            },
         )
 
 
@@ -1700,6 +1884,71 @@ class FreezeCheck:
         return "FAIL: " + "; ".join(self.reasons)
 
 
+def _check_v2_cell(
+    item: CellFreeze,
+    expected: ExpectedContext,
+    reasons: list[str],
+) -> None:
+    """Verify a v2 cell: Pass 2 winner, Pass 1 lock, and locked (lr, wd, epochs)."""
+    cell_id = item.cell.cell_id
+    if item.lock is None:
+        reasons.append(f"{cell_id}: v2 cell is missing its Pass 1 lock")
+        return
+    if not isinstance(item.selected.neural, V2NeuralProfile):
+        reasons.append(f"{cell_id}: v2 selected neural is not a V2NeuralProfile")
+        return
+    try:
+        layers, lags, hidden, dropout, lam, floor = decode_pass2_id(item.selected_candidate_id)
+    except ContractViolation as error:
+        reasons.append(f"{cell_id}: {error}")
+        return
+    neural = item.selected.neural
+    if (
+        neural.rgat_layers != layers
+        or neural.lags != lags
+        or neural.width != hidden
+        or neural.shared_dropout != dropout
+        or item.selected.lambda_weight != lam
+        or item.selected.df_floor != floor
+    ):
+        reasons.append(
+            f"{cell_id}: selected settings do not match Pass 2 id {item.selected_candidate_id!r}"
+        )
+    lock_trace = item.lock.get(layers)
+    if lock_trace is None:
+        reasons.append(f"{cell_id}: Pass 1 lock has no depth {layers}")
+    else:
+        reproduced = select_min_mse(lock_trace.evaluations)
+        if reproduced != lock_trace.winner:
+            reasons.append(
+                f"{cell_id}: lock depth {layers} records {lock_trace.winner!r} but the "
+                f"minimum is {reproduced!r}"
+            )
+        from .v2_registry import decode_pass1_id
+
+        try:
+            lock_layers, lr, wd, epochs = decode_pass1_id(lock_trace.winner)
+        except ContractViolation as error:
+            reasons.append(f"{cell_id}: {error}")
+        else:
+            if lock_layers != layers:
+                reasons.append(f"{cell_id}: lock winner depth {lock_layers} is not {layers}")
+            if (
+                neural.learning_rate != lr
+                or neural.weight_decay != wd
+                or neural.epochs != epochs
+            ):
+                reasons.append(
+                    f"{cell_id}: Pass 2 (lr, wd, epochs) disagree with the Pass 1 lock"
+                )
+    if expected.v2_pass2_ids is not None:
+        allowed = expected.v2_pass2_ids.get((item.cell.horizon, item.cell.supervision))
+        if allowed is None or item.selected_candidate_id not in allowed:
+            reasons.append(
+                f"{cell_id}: {item.selected_candidate_id!r} is not in the v2 Pass 2 table"
+            )
+
+
 def _check_cell(
     item: CellFreeze,
     expected: ExpectedContext,
@@ -1707,6 +1956,8 @@ def _check_cell(
 ) -> None:
     """Verify one cell's selected configuration, seeds, origins and evidence."""
     cell_id = item.cell.cell_id
+    if expected.variant is not None:
+        _check_v2_cell(item, expected, reasons)
 
     head = expected.heads.get(item.selected.head.candidate_id)
     if head is None:
@@ -1717,16 +1968,17 @@ def _check_cell(
             f"{item.selected.head.to_dict()} but the approved row is {head.to_dict()}"
         )
 
-    neural = expected.neural.get(item.selected.neural.candidate_id)
-    if neural is None:
-        reasons.append(
-            f"{cell_id}: neural id {item.selected.neural.candidate_id!r} is not approved"
-        )
-    elif neural != item.selected.neural:
-        reasons.append(
-            f"{cell_id}: neural {item.selected.neural.candidate_id!r} records "
-            f"{item.selected.neural.to_dict()} but the approved row is {neural.to_dict()}"
-        )
+    if expected.variant is None:
+        neural = expected.neural.get(item.selected.neural.candidate_id)
+        if neural is None:
+            reasons.append(
+                f"{cell_id}: neural id {item.selected.neural.candidate_id!r} is not approved"
+            )
+        elif neural != item.selected.neural:
+            reasons.append(
+                f"{cell_id}: neural {item.selected.neural.candidate_id!r} records "
+                f"{item.selected.neural.to_dict()} but the approved row is {neural.to_dict()}"
+            )
 
     if item.selected.df_floor not in expected.df_floors:
         reasons.append(
@@ -1801,6 +2053,8 @@ def _check_cell(
             f"eligible pooled MSE, which is {reproduced!r}"
         )
 
+    if expected.variant is not None:
+        return
     # The winner's id must name the configuration the freeze locks, compared by
     # decoded settings: an initial-profile id and a composite id that name the
     # same head, neural row, lambda and floor are the same configuration, so an
@@ -1854,6 +2108,19 @@ def check_freeze(record: FreezeRecord, expected: ExpectedContext) -> FreezeCheck
             f"plan digest {record.plan.digest} is not the approved {expected.plan_digest}"
         )
     reasons.extend(_policy_differences(record.policy, expected.policy))
+    if expected.variant is not None:
+        if record.variant is None:
+            reasons.append("the freeze carries no variant")
+        else:
+            if record.variant.network != expected.variant.network:
+                reasons.append(
+                    f"variant network {record.variant.network!r} is not "
+                    f"{expected.variant.network!r}"
+                )
+            if dict(record.variant.network_policy) != dict(expected.variant.network_policy):
+                reasons.append("network_policy does not match the expected context")
+    elif record.variant is not None:
+        reasons.append("the freeze carries a variant the expected context does not")
 
     expected_ids = {cell.cell_id for cell in expected.cells}
     recorded_ids = set(record.cell_ids)
