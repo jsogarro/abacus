@@ -426,11 +426,12 @@ def build_freeze(
             f"the selection ran on {device!r}, but the registered validation run is CUDA-only "
             "(DU-008); pass allow_unregistered_device for a development freeze"
         )
-    # The record below carries the running tree's plan and registry digests, so a selection
-    # searched under another tree's would be frozen under identifiers it never ran with.
+    # The record carries the expected context's plan and registry digests, so a
+    # selection searched under another tree's would be frozen under identifiers
+    # it never ran with. v2 uses the v2 context; v1 stays the baseline.
     for field, current in (
-        ("plan_digest", SearchPlan.baseline().digest),
-        ("registry_digest", registry_digest()),
+        ("plan_digest", expected.plan_digest),
+        ("registry_digest", expected.registry_digest),
     ):
         if selection.get(field) != current:
             raise FreezeBuildError(
@@ -452,6 +453,9 @@ def build_freeze(
             "selected on, so pass --expect with its manifests block"
         )
 
+    if expected.variant is not None and selection.get("pass1") is None:
+        raise FreezeBuildError("a v2 selection with no Pass 1 block is refused")
+
     cells: list[CellFreeze] = []
     for entry in _selection_cells(selection):
         cell = _cell_of(entry)
@@ -468,30 +472,34 @@ def build_freeze(
             raise FreezeBuildError(f"cell {cell.cell_id}: the settings carry no lambda")
         if type(floor) is not int:
             raise FreezeBuildError(f"cell {cell.cell_id}: the settings carry no lambda or df floor")
-        # ``F13``-``F18`` are the forecast-all additions: an ``N`` row evaluated at its
-        # own lambda.  The search selects them by their ``F`` id, so the freeze must
-        # resolve that id to the base row and check the lambda it implies.
-        try:
-            head = next(row for row in HEAD_PROFILES if row.candidate_id == head_id)
-            neural = next(
-                row for row in NEURAL_PROFILES if row.candidate_id == base_neural_id(neural_id)
+        lock_map = None
+        if expected.variant is not None:
+            selected, lock_map = _v2_selected(entry, cell, head_id, winner, float(lambda_weight), floor)
+        else:
+            # ``F13``-``F18`` are the forecast-all additions: an ``N`` row evaluated at its
+            # own lambda.  The search selects them by their ``F`` id, so the freeze must
+            # resolve that id to the base row and check the lambda it implies.
+            try:
+                head = next(row for row in HEAD_PROFILES if row.candidate_id == head_id)
+                neural = next(
+                    row for row in NEURAL_PROFILES if row.candidate_id == base_neural_id(neural_id)
+                )
+            except StopIteration:
+                raise FreezeBuildError(
+                    f"cell {cell.cell_id}: head {head_id!r} or neural row {neural_id!r} is not approved"
+                ) from None
+            try:
+                implied_lambda = profile_lambda(neural_id, cell.supervision)
+            except ContractViolation as error:
+                raise FreezeBuildError(f"cell {cell.cell_id}: {error}") from None
+            if float(lambda_weight) != implied_lambda:
+                raise FreezeBuildError(
+                    f"cell {cell.cell_id}: neural row {neural_id!r} is evaluated at lambda "
+                    f"{implied_lambda}, but the selection records {float(lambda_weight)}"
+                )
+            selected = SelectedConfig(
+                head=head, neural=neural, lambda_weight=float(lambda_weight), df_floor=floor
             )
-        except StopIteration:
-            raise FreezeBuildError(
-                f"cell {cell.cell_id}: head {head_id!r} or neural row {neural_id!r} is not approved"
-            ) from None
-        try:
-            implied_lambda = profile_lambda(neural_id, cell.supervision)
-        except ContractViolation as error:
-            raise FreezeBuildError(f"cell {cell.cell_id}: {error}") from None
-        if float(lambda_weight) != implied_lambda:
-            raise FreezeBuildError(
-                f"cell {cell.cell_id}: neural row {neural_id!r} is evaluated at lambda "
-                f"{implied_lambda}, but the selection records {float(lambda_weight)}"
-            )
-        selected = SelectedConfig(
-            head=head, neural=neural, lambda_weight=float(lambda_weight), df_floor=floor
-        )
         evaluations = _evaluations(entry)
         try:
             reproduced = select_min_mse(evaluations)
@@ -537,10 +545,16 @@ def build_freeze(
                         ] for item in evaluations),
                     ]
                 ),
+                lock=lock_map,
             )
         )
 
-    plan = SearchPlan.baseline()
+    if expected.variant is not None:
+        from .v2_registry import v2_search_plan
+
+        plan = v2_search_plan()
+    else:
+        plan = SearchPlan.baseline()
     manifests = expected.manifests
     if manifests.code_digest != bundle.manifest.code_digest:
         raise FreezeBuildError(
@@ -551,7 +565,7 @@ def build_freeze(
     record = FreezeRecord(
         freeze_id=freeze_id,
         plan=PlanIdentity(name=plan.name, digest=plan.digest),
-        registry_digest=registry_digest(),
+        registry_digest=expected.registry_digest,
         policy=FixedPolicy.approved(),
         cells=tuple(cells),
         benchmarks=tuple(benchmarks),
@@ -565,11 +579,74 @@ def build_freeze(
         test_only=allow_unregistered_device,
         selection_sha256=file_sha,
         selection_started_at_utc=started_at,
+        variant=expected.variant,
     )
     check = check_freeze(record, expected)
     if not check.ok:
         raise FreezeBuildError("check_freeze rejects the record: " + "; ".join(check.reasons))
     return record
+
+
+def _v2_selected(
+    entry: Mapping[str, object],
+    cell: Cell,
+    head_id: str,
+    winner: str,
+    lambda_weight: float,
+    floor: int,
+) -> tuple[SelectedConfig, dict[int, SelectionTrace]]:
+    """Decode a v2 Pass 2 winner plus the per-depth Pass 1 lock."""
+    from .v2_registry import V2NeuralProfile, decode_pass1_id, decode_pass2_id, profile_from_pass2
+
+    lock_raw = entry.get("lock")
+    if not isinstance(lock_raw, dict) or not lock_raw:
+        raise FreezeBuildError(f"cell {cell.cell_id}: a v2 selection needs a Pass 1 lock")
+    lock_map: dict[int, SelectionTrace] = {}
+    lock_triples: dict[int, tuple[float, float, int, str]] = {}
+    for key, value in lock_raw.items():
+        depth = int(key) if isinstance(key, str) and str(key).isdigit() else key
+        if type(depth) is not int:
+            raise FreezeBuildError(f"cell {cell.cell_id}: lock keys must be integer depths")
+        if not isinstance(value, dict):
+            raise FreezeBuildError(f"cell {cell.cell_id}: lock[{depth}] is not an object")
+        try:
+            trace = SelectionTrace.from_dict(value, f"{cell.cell_id}.lock[{depth}]")
+        except Exception as error:
+            raise FreezeBuildError(f"cell {cell.cell_id}: lock[{depth}]: {error}") from error
+        lock_map[depth] = trace
+        try:
+            layers, lr, wd, epochs = decode_pass1_id(trace.winner)
+        except ContractViolation as error:
+            raise FreezeBuildError(f"cell {cell.cell_id}: {error}") from error
+        if layers != depth:
+            raise FreezeBuildError(
+                f"cell {cell.cell_id}: lock depth {depth} winner is {trace.winner!r}"
+            )
+        lock_triples[depth] = (lr, wd, epochs, trace.winner)
+    try:
+        head = next(row for row in HEAD_PROFILES if row.candidate_id == head_id)
+    except StopIteration:
+        raise FreezeBuildError(f"cell {cell.cell_id}: head {head_id!r} is not approved") from None
+    try:
+        layers, lags, hidden, dropout, lam, named_floor = decode_pass2_id(winner)
+        profile = profile_from_pass2(winner, lock_triples)
+    except ContractViolation as error:
+        raise FreezeBuildError(f"cell {cell.cell_id}: {error}") from error
+    if named_floor != floor:
+        raise FreezeBuildError(
+            f"cell {cell.cell_id}: Pass 2 id names floor {named_floor}, selection has {floor}"
+        )
+    if float(lambda_weight) != lam:
+        raise FreezeBuildError(
+            f"cell {cell.cell_id}: Pass 2 id names lambda {lam}, selection has {lambda_weight}"
+        )
+    del lags, hidden, dropout, layers
+    if not isinstance(profile, V2NeuralProfile):
+        raise FreezeBuildError(f"cell {cell.cell_id}: Pass 2 decode did not yield a V2NeuralProfile")
+    selected = SelectedConfig(
+        head=head, neural=profile, lambda_weight=float(lambda_weight), df_floor=floor
+    )
+    return selected, lock_map
 
 
 def _require_digest(value: str, *, label: str) -> str:

@@ -1,0 +1,426 @@
+"""Arm 1 v2 registry, launchers and variant-aware freeze (DU-020)."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from abacus_core.model.decoder import ZERO_GRAPH_ARM, build_stgnn
+from abacus_core.model.fold_fit import NeuralSpec
+from abacus_core.model.loss import TargetScale
+from abacus_core.tuning.freeze import (
+    ExpectedContext,
+    check_freeze,
+    load_frozen,
+    write_freeze,
+)
+from abacus_core.tuning.freeze_build import SELECTION_SEAL_FIELD, build_freeze, selection_seal, write_selection_receipt
+from abacus_core.tuning.oos import frozen_specs
+from abacus_core.tuning.protocol import HORIZONS, Cell, SearchPlan, all_cells
+from abacus_core.tuning.providers import CanonicalInputs, SyntheticProvider
+from abacus_core.tuning.registry import BASELINE_HEAD_ID, HEAD_PROFILES, INITIAL_DF_FLOOR, registry_digest
+from abacus_core.tuning.selection import Evaluation, select_min_mse
+from abacus_core.tuning.v2_launch import (
+    V2_DEFAULT_WORKERS,
+    run_v2_validation,
+)
+from abacus_core.tuning.v2_registry import (
+    NETWORK_POLICY,
+    V2Pass1Setting,
+    V2Pass2Setting,
+    V2Registry,
+    build_v2_registry,
+    decode_pass1_id,
+    pass1_id,
+    pass1_lock,
+    pass2_id,
+    v2_registry_digest,
+    v2_search_plan,
+)
+from abacus_core.tuning.v2_registry import V2_HELD_DROPOUT, V2_HELD_HIDDEN, V2_HELD_LAGS
+
+from abacus_core.tuning.bundle import code_digest, load_bundle, write_bundle
+from abacus_core.tuning.graph import GraphRecord
+from abacus_core.tuning.cli import expected_context
+from abacus_core.tuning.freeze import MaseReference
+from abacus_core.model.fold_fit import FoldGraph
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+COMMIT = "0123456789abcdef0123456789abcdef01234567"
+FREEZE_ID = "registered-validation-2026-11"
+STARTED = "2026-01-01T00:00:00Z"
+MASE = MaseReference(
+    reference_id="matched_random_walk_in_sample",
+    scale_rule="mean_absolute_error_matched_horizon_random_walk_training_window",
+    sample_start="2000-01",
+    sample_end="2009-12",
+    digest="5" * 64,
+)
+
+
+def _pairs_of(graph: FoldGraph, nodes: tuple[str, ...]) -> tuple[tuple[str, str], ...]:
+    return tuple((nodes[source], nodes[target]) for source, target in graph.edge_index.t().tolist())
+
+
+def records_for(inputs: CanonicalInputs) -> tuple[GraphRecord, ...]:
+    nodes = tuple(inputs.node_ids)
+    return tuple(
+        GraphRecord(
+            floor=floor, fold_id=fold_id, horizon=horizon, reference="synthetic", row_count=12,
+            node_set=nodes, candidates=edges, tested=edges, excluded=(), family_size=len(edges),
+            p_raw={pair: 0.01 for pair in edges}, q_bh={pair: 0.05 for pair in edges},
+            raw_survivors=edges, n_by=len(edges), n_bh_F=len(edges), fallback=False,
+            fallback_edges=(), final_edges=edges, estimator="ols", lag_order=1,
+            cpi_in_degree=sum(1 for _s, t in edges if t == nodes[0]), isolated_nodes=(),
+        )
+        for horizon, fold_id, floor in sorted(inputs.graphs)
+        for edges in (_pairs_of(inputs.graphs[(horizon, fold_id, floor)], nodes),)
+    )
+
+V1_FREEZE = Path(__file__).resolve().parents[2] / "verification" / "6a-freeze" / "freeze.json"
+V1_FREEZE_DIGEST = "edfda81aac6793ba1289bdf401672a81b6ecde40fd1dea8b4705cd3193f6b0f3"
+HEAD = next(row for row in HEAD_PROFILES if row.candidate_id == BASELINE_HEAD_ID)
+
+
+def _settings() -> dict[tuple[int, str], tuple[object, int]]:
+    return {(cell.horizon, cell.supervision): (HEAD, INITIAL_DF_FLOOR) for cell in all_cells()}
+
+
+class RegistryCountTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.registry = build_v2_registry(_settings())
+
+    def test_pass1_is_24_fits_and_216_ids_per_horizon(self) -> None:
+        for horizon in HORIZONS:
+            rows = self.registry.pass1_by_horizon[horizon]
+            self.assertEqual(len(rows), 216)
+            self.assertEqual(len({row.base_id for row in rows}), 24)
+
+    def test_pass2_counts_and_lambda_split(self) -> None:
+        cpi = self.registry.pass2_by_cell[(1, "cpi_only")]
+        forecast = self.registry.pass2_by_cell[(1, "forecast_all")]
+        self.assertEqual(len(cpi), 36)
+        self.assertEqual(len(forecast), 108)
+        self.assertTrue(all(row.lam == 0.0 for row in cpi))
+        self.assertEqual({row.lam for row in forecast}, {0.1, 0.2, 0.5})
+
+    def test_eight_cells_no_arm_controls(self) -> None:
+        self.assertEqual(len(self.registry.cell_settings), 8)
+        self.assertEqual(set(self.registry.cell_settings), {(c.horizon, c.supervision) for c in all_cells()})
+
+    def test_head_and_floor_are_the_builder_arguments(self) -> None:
+        for key, (head, floor) in self.registry.cell_settings.items():
+            self.assertEqual(head.candidate_id, BASELINE_HEAD_ID)
+            self.assertEqual(floor, INITIAL_DF_FLOOR)
+            del key
+
+    def test_every_v2_row_passes_the_v2_validator_and_fails_v1(self) -> None:
+        row = self.registry.pass1_by_horizon[1][0]
+        v2 = NeuralSpec(
+            row.learning_rate, V2_HELD_HIDDEN, V2_HELD_DROPOUT, row.epochs,
+            network="v2", lags=V2_HELD_LAGS, weight_decay=row.weight_decay,
+            rgat_layers=row.rgat_layers,
+        )
+        self.assertEqual(v2.network, "v2")
+        with self.assertRaises(Exception):
+            NeuralSpec(row.learning_rate, V2_HELD_HIDDEN, V2_HELD_DROPOUT, row.epochs)
+
+    def test_tie_at_the_same_lr_wd_prefers_the_shorter_checkpoint(self) -> None:
+        a = pass1_id(rgat_layers=1, learning_rate=0.003, weight_decay=0.1, epochs=20)
+        b = pass1_id(rgat_layers=1, learning_rate=0.003, weight_decay=0.1, epochs=40)
+        winner = select_min_mse((
+            Evaluation(candidate_id=a, loss=0.5, complete=True),
+            Evaluation(candidate_id=b, loss=0.5, complete=True),
+        ))
+        self.assertEqual(winner, a)
+        self.assertLess(a, b)
+
+    def test_pass1_lock_is_per_depth(self) -> None:
+        rows = (
+            Evaluation(candidate_id=pass1_id(rgat_layers=1, learning_rate=0.001, weight_decay=0.1, epochs=20), loss=0.9),
+            Evaluation(candidate_id=pass1_id(rgat_layers=1, learning_rate=0.003, weight_decay=0.1, epochs=40), loss=0.2),
+            Evaluation(candidate_id=pass1_id(rgat_layers=2, learning_rate=0.01, weight_decay=1.0, epochs=80), loss=0.3),
+        )
+        lock = pass1_lock(rows)
+        self.assertEqual(lock[1][0], 0.003)
+        self.assertEqual(lock[1][2], 40)
+        self.assertEqual(lock[2][0], 0.01)
+        self.assertEqual(lock[2][2], 80)
+
+    def test_v2_plan_digest_differs_from_baseline(self) -> None:
+        plan = v2_search_plan()
+        self.assertEqual(plan.name, "arm1-v2-light")
+        self.assertNotEqual(plan.digest, SearchPlan.baseline().digest)
+        with self.assertRaises(Exception):
+            plan.validate()
+        plan.validate(extra_digests=(plan.digest,))
+
+    def test_v1_registry_digest_is_unchanged(self) -> None:
+        self.assertEqual(
+            registry_digest(),
+            "7f39ad8bfe56601a5f84491f894251d47d90358c95b9b7dea4b6cbcf3ca08ecb",
+        )
+        self.assertNotEqual(v2_registry_digest(self.registry), registry_digest())
+
+    def test_workers_default_is_four(self) -> None:
+        self.assertEqual(V2_DEFAULT_WORKERS, 4)
+
+
+class RecordedV1FreezeTests(unittest.TestCase):
+    def test_recorded_v1_freeze_still_loads(self) -> None:
+        record = load_frozen(V1_FREEZE)
+        self.assertEqual(record.freeze_digest, V1_FREEZE_DIGEST)
+        self.assertIsNone(record.variant)
+        expected = ExpectedContext.approved()
+        self.assertEqual(expected.registry_digest, registry_digest())
+        self.assertEqual(expected.plan_digest, SearchPlan.baseline().digest)
+
+    def test_frozen_specs_on_the_v1_freeze_stay_v1(self) -> None:
+        record = load_frozen(V1_FREEZE)
+        specs = frozen_specs(record, {1: (40,)}, cases=("cpi_only",), arms=("arm1", "arm4", "arm5"))
+        self.assertEqual({spec.network for spec in specs}, {"v1"})
+        self.assertEqual({spec.arm for spec in specs}, {"arm1", "arm4", "arm5"})
+        self.assertTrue(all(spec.lags is None for spec in specs))
+
+
+def _tiny_registry() -> V2Registry:
+    cell = (1, "cpi_only")
+    settings = {cell: (HEAD, INITIAL_DF_FLOOR)}
+    pass1 = (
+        V2Pass1Setting(
+            candidate_id=pass1_id(rgat_layers=1, learning_rate=0.003, weight_decay=0.1, epochs=20),
+            base_id="V2A-D1-R003-W01",
+            rgat_layers=1, learning_rate=0.003, weight_decay=0.1, epochs=20,
+        ),
+        V2Pass1Setting(
+            candidate_id=pass1_id(rgat_layers=1, learning_rate=0.01, weight_decay=0.1, epochs=20),
+            base_id="V2A-D1-R010-W01",
+            rgat_layers=1, learning_rate=0.01, weight_decay=0.1, epochs=20,
+        ),
+    )
+    pass2 = (
+        V2Pass2Setting(
+            candidate_id=pass2_id(rgat_layers=1, lags=3, hidden=8, dropout=0.0, lam=0.0, df_floor=30),
+            rgat_layers=1, lags=3, hidden=8, dropout=0.0, lam=0.0, df_floor=30,
+        ),
+        V2Pass2Setting(
+            candidate_id=pass2_id(rgat_layers=1, lags=6, hidden=8, dropout=0.0, lam=0.0, df_floor=30),
+            rgat_layers=1, lags=6, hidden=8, dropout=0.0, lam=0.0, df_floor=30,
+        ),
+    )
+    return V2Registry(
+        cell_settings=settings,
+        pass1_by_horizon={1: pass1},
+        pass2_by_cell={cell: pass2},
+    )
+
+
+_WORKER_SCRIPT = r"""
+import json, sys
+sys.path[:0] = json.loads(sys.argv[1])
+from abacus_core.tuning.providers import SyntheticProvider
+from abacus_core.tuning.registry import BASELINE_HEAD_ID, HEAD_PROFILES, INITIAL_DF_FLOOR
+from abacus_core.tuning.v2_launch import run_v2_validation, selection_fingerprint
+from abacus_core.tuning.v2_registry import V2Pass1Setting, V2Pass2Setting, V2Registry, pass1_id, pass2_id
+HEAD = next(row for row in HEAD_PROFILES if row.candidate_id == BASELINE_HEAD_ID)
+cell = (1, "cpi_only")
+registry = V2Registry(
+    cell_settings={cell: (HEAD, INITIAL_DF_FLOOR)},
+    pass1_by_horizon={1: (
+        V2Pass1Setting(
+            candidate_id=pass1_id(rgat_layers=1, learning_rate=0.003, weight_decay=0.1, epochs=20),
+            base_id="V2A-D1-R003-W01", rgat_layers=1, learning_rate=0.003, weight_decay=0.1, epochs=20,
+        ),
+        V2Pass1Setting(
+            candidate_id=pass1_id(rgat_layers=1, learning_rate=0.01, weight_decay=0.1, epochs=20),
+            base_id="V2A-D1-R010-W01", rgat_layers=1, learning_rate=0.01, weight_decay=0.1, epochs=20,
+        ),
+    )},
+    pass2_by_cell={cell: (
+        V2Pass2Setting(
+            candidate_id=pass2_id(rgat_layers=1, lags=3, hidden=8, dropout=0.0, lam=0.0, df_floor=30),
+            rgat_layers=1, lags=3, hidden=8, dropout=0.0, lam=0.0, df_floor=30,
+        ),
+        V2Pass2Setting(
+            candidate_id=pass2_id(rgat_layers=1, lags=6, hidden=8, dropout=0.0, lam=0.0, df_floor=30),
+            rgat_layers=1, lags=6, hidden=8, dropout=0.0, lam=0.0, df_floor=30,
+        ),
+    )},
+)
+provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
+kwargs = dict(provider=provider, registry=registry, device="cpu", pass1_epochs=20, checkpoints=(20,))
+serial = run_v2_validation(**kwargs, workers=1)
+spawned = run_v2_validation(**kwargs, workers=2)
+print(json.dumps({
+    "serial": selection_fingerprint(serial),
+    "spawned": selection_fingerprint(spawned),
+    "depths": sorted(serial.locks[1].by_depth),
+}))
+"""
+
+
+class LauncherTests(unittest.TestCase):
+    def test_workers_one_and_two_agree(self) -> None:
+        # Spawn refuses a `python file.py` __main__ (the required-suite runner).
+        # Drive both worker counts from `python -c`, as test_model_device does.
+        done = subprocess.run(
+            [sys.executable, "-c", _WORKER_SCRIPT, json.dumps(sys.path)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr[-3000:])
+        out = json.loads(done.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["serial"], out["spawned"])
+        self.assertEqual(out["depths"], [1])
+
+    def test_pass2_is_not_queued_before_the_lock(self) -> None:
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
+        result = run_v2_validation(
+            provider, _tiny_registry(), workers=1, device="cpu",
+            pass1_epochs=20, checkpoints=(20,),
+        )
+        self.assertIn(1, result.locks)
+        self.assertTrue(result.locks[1].by_depth)
+        self.assertIn((1, "cpi_only"), result.pass2)
+
+
+class V2FreezeRoundTripTests(unittest.TestCase):
+    def setUp(self) -> None:
+        synthetic = SyntheticProvider(periods=120, train_months=36, horizons=HORIZONS)
+        self.inputs = synthetic.canonical_inputs
+        self.records = records_for(self.inputs)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.bundle_path = self.root / "bundle"
+        write_bundle(
+            self.inputs, self.records, self.bundle_path,
+            code_commit=COMMIT, project_root=PROJECT_ROOT,
+        )
+        self.bundle = load_bundle(self.bundle_path)
+        self.cell_settings = _settings()
+        self.registry = build_v2_registry(self.cell_settings)
+        self.expected = ExpectedContext.approved(
+            variant={"network": "v2", "network_policy": NETWORK_POLICY},
+            cell_settings=self.cell_settings,
+            manifests=expected_context(str(self._expect())).manifests,
+        )
+
+    def _expect(self) -> Path:
+        path = self.root / "expect.json"
+        path.write_text(
+            json.dumps({
+                "manifests": {
+                    "code_digest": code_digest(PROJECT_ROOT),
+                    "data_digest": "1" * 64,
+                    "backend_digest": "2" * 64,
+                    "stationarity_digest": "3" * 64,
+                    "overlap_pairs_digest": "4" * 64,
+                }
+            }),
+            encoding="utf-8",
+        )
+        return path
+
+    def _lock_trace(self, winner: str) -> dict[str, object]:
+        other = pass1_id(rgat_layers=decode_pass1_id(winner)[0], learning_rate=0.03, weight_decay=3.0, epochs=200)
+        return {
+            "evaluations": [
+                {"candidate_id": winner, "loss": 0.2, "complete": True},
+                {"candidate_id": other, "loss": 0.9, "complete": True},
+            ],
+            "winner": winner,
+        }
+
+    def _selection(self) -> dict[str, object]:
+        lock_winner_1 = pass1_id(rgat_layers=1, learning_rate=0.003, weight_decay=0.1, epochs=20)
+        lock_winner_2 = pass1_id(rgat_layers=2, learning_rate=0.003, weight_decay=0.1, epochs=40)
+        lock = {
+            "1": self._lock_trace(lock_winner_1),
+            "2": self._lock_trace(lock_winner_2),
+        }
+        cells = []
+        for horizon in HORIZONS:
+            for case, lam in (("cpi_only", 0.0), ("forecast_all", 0.2)):
+                winner = pass2_id(
+                    rgat_layers=1, lags=3, hidden=8, dropout=0.0, lam=lam, df_floor=INITIAL_DF_FLOOR,
+                )
+                other = pass2_id(
+                    rgat_layers=1, lags=6, hidden=8, dropout=0.0, lam=lam, df_floor=INITIAL_DF_FLOOR,
+                )
+                cells.append({
+                    "cell_id": Cell(horizon=horizon, supervision=case).cell_id,
+                    "horizon": horizon,
+                    "supervision": case,
+                    "candidate_id": winner,
+                    "head_id": BASELINE_HEAD_ID,
+                    "neural_id": winner,
+                    "lambda_weight": lam,
+                    "df_floor": INITIAL_DF_FLOOR,
+                    "lock": lock,
+                    "trace": [
+                        {"candidate_id": winner, "loss": 0.4, "complete": True, "eligible": True},
+                        {"candidate_id": other, "loss": 0.8, "complete": True, "eligible": True},
+                    ],
+                })
+        document: dict[str, object] = {
+            "plan_digest": v2_search_plan().digest,
+            "registry_digest": v2_registry_digest(self.registry),
+            "device": "cpu",
+            "started_at_utc": STARTED,
+            "bundle": {"content_digest": self.bundle.manifest.content_digest},
+            "pass1": {str(h): {"trace": lock["1"]["evaluations"], "lock": {"1": lock_winner_1, "2": lock_winner_2}} for h in HORIZONS},
+            "selections": cells,
+        }
+        document[SELECTION_SEAL_FIELD] = selection_seal(document)
+        return document
+
+    def test_round_trip_through_build_freeze(self) -> None:
+        selection = self._selection()
+        path = self.root / "selection.json"
+        path.write_bytes((json.dumps(selection, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        write_selection_receipt(path, STARTED)
+        record = build_freeze(
+            self.bundle, selection, self.expected,
+            freeze_id=FREEZE_ID, mase_reference=MASE,
+            allow_unregistered_device=True, selection_path=path,
+        )
+        self.assertTrue(record.test_only)
+        self.assertIsNotNone(record.variant)
+        out = self.root / "freeze.json"
+        write_freeze(record, out)
+        loaded = load_frozen(out)
+        self.assertEqual(loaded.freeze_digest, record.freeze_digest)
+        check = check_freeze(loaded, self.expected)
+        self.assertTrue(check.ok, check.reasons)
+        specs = frozen_specs(loaded, {1: (40,)}, cases=("cpi_only", "forecast_all"), arms=("arm1", "arm4", "arm5"))
+        self.assertEqual({spec.network for spec in specs}, {"v2"})
+        self.assertTrue(all(spec.lags == 3 for spec in specs))
+        self.assertTrue(all(spec.rgat_layers == 1 for spec in specs))
+        self.assertTrue(all(spec.weight_decay == 0.1 for spec in specs))
+        self.assertEqual({spec.arm for spec in specs}, {"arm1", "arm4", "arm5"})
+        arm1 = next(spec for spec in specs if spec.arm == "arm1" and spec.horizon == 1 and spec.case == "cpi_only")
+        arm5 = next(spec for spec in specs if spec.arm == "arm5" and spec.horizon == 1 and spec.case == "cpi_only")
+        self.assertEqual(arm1.hyperparameters, {**arm5.hyperparameters})
+        scale = TargetScale(__import__("torch").zeros(2), __import__("torch").ones(2))
+        model = build_stgnn(
+            network="v2", in_features=6, horizon=1, hidden=8, dropout=0.0,
+            target_nodes=(0, 1), scale=scale, arm=ZERO_GRAPH_ARM, lags=3, rgat_layers=1,
+        )
+        self.assertTrue(model.zero_graph)
+
+    def test_missing_pass1_block_is_refused(self) -> None:
+        selection = self._selection()
+        del selection["pass1"]
+        selection[SELECTION_SEAL_FIELD] = selection_seal(selection)
+        path = self.root / "selection.json"
+        path.write_bytes((json.dumps(selection, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        write_selection_receipt(path, STARTED)
+        with self.assertRaisesRegex(Exception, "Pass 1"):
+            build_freeze(
+                self.bundle, selection, self.expected,
+                freeze_id=FREEZE_ID, mase_reference=MASE,
+                allow_unregistered_device=True, selection_path=path,
+            )

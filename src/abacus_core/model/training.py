@@ -18,6 +18,18 @@ from collections.abc import Callable, Sequence
 import torch
 from torch import Tensor, nn
 
+
+class TrainingDivergence(FloatingPointError):
+    """A non-finite loss or gradient at a specific epoch; the last step is not applied."""
+
+    epoch: int
+    losses: tuple[float, ...]
+
+    def __init__(self, message: str, epoch: int, losses: Sequence[float] = ()) -> None:
+        super().__init__(message)
+        self.epoch = epoch
+        self.losses = tuple(losses)
+
 DROPOUT = 0.1
 LEARNING_RATE = 3e-3
 LINEAR_HEAD_LR_RATIO = 0.1          # frozen as a ratio so a tuned lr cannot invert PR-10.2's ordering
@@ -100,26 +112,48 @@ def fit_fixed_epochs(
     step: Callable[[], Tensor],
     optimizer: torch.optim.Optimizer,
     epochs: int = EPOCHS,
+    *,
+    checkpoints: tuple[int, ...] = (),
+    on_checkpoint: Callable[[int], None] | None = None,
 ) -> list[float]:
     """Run exactly ``epochs`` full-batch updates and return the training loss of each.
 
     Modules are left in training mode; call ``eval()`` before predicting. A non-finite
     loss or gradient raises before the optimizer steps, so the weights are never corrupted.
+
+    ``checkpoints`` is a strictly ascending tuple whose last value equals ``epochs``.
+    After the step that completes epoch ``k`` for each ``k`` in that tuple, the loop
+    calls ``on_checkpoint(k)`` and then puts every module back in train mode. An empty
+    tuple is today's loop: no callback.
     """
     if type(epochs) is not int or epochs < 1:
         raise ValueError("epochs must be a positive integer")
+    if checkpoints:
+        if any(type(k) is not int for k in checkpoints):
+            raise ValueError("checkpoints must be integers")
+        if checkpoints != tuple(sorted(checkpoints)) or len(set(checkpoints)) != len(checkpoints):
+            raise ValueError("checkpoints must be strictly ascending")
+        if checkpoints[0] < 1:
+            raise ValueError("checkpoints must be positive")
+        if checkpoints[-1] != epochs:
+            raise ValueError("the last checkpoint must equal epochs")
+    marked = set(checkpoints)
     for module in modules:
         module.train()
     losses: list[float] = []
-    for _ in range(epochs):
+    for completed in range(1, epochs + 1):
         optimizer.zero_grad(set_to_none=True)
         loss = step()
         if not bool(torch.isfinite(loss)):
-            raise FloatingPointError("non-finite training loss")
+            raise TrainingDivergence("non-finite training loss", completed, losses)
         torch.autograd.backward(loss)          # typed call; loss.backward() is untyped under mypy strict
         grads = [p.grad for group in optimizer.param_groups for p in group["params"] if p.grad is not None]
         if not all(bool(torch.isfinite(grad).all()) for grad in grads):
-            raise FloatingPointError("non-finite training gradient")
+            raise TrainingDivergence("non-finite training gradient", completed, losses)
         optimizer.step()
         losses.append(float(loss.detach()))
+        if completed in marked and on_checkpoint is not None:
+            on_checkpoint(completed)
+            for module in modules:
+                module.train()
     return losses

@@ -53,6 +53,8 @@ READ_ONLY_CORE = (
     # filters frames it is handed and labels the result. Reads no file.
     "abacus_core.reporting.stratified",
     "abacus_core.tuning.oos",
+    "abacus_core.tuning.v2_registry",
+    "abacus_core.tuning.v2_launch",
     # Task 6a.EXE-PREGATE2's bundle cell: the bundle writer and loader, the graph
     # builder that produces all three floors, the provider's input record and the
     # floor registry. None reads a file it was not handed, and none can materialize.

@@ -6284,6 +6284,24 @@ else:
 # In[ ]:
 
 
+# Arm 1 v2 light network (DU-020). Off unless ABACUS_6A_NETWORK=v2.
+# The notebook calls the factory, the v2 registry builder and the two launchers; it defines none of them.
+import os
+
+from abacus_core.model.artefacts import panel_model_id
+from abacus_core.model.decoder import build_stgnn
+from abacus_core.tuning.v2_launch import run_v2_test, run_v2_validation
+from abacus_core.tuning.v2_registry import build_v2_registry
+
+if os.environ.get("ABACUS_6A_NETWORK") == "v2":
+    raise RuntimeError(
+        "the v2 validation and test launchers are wired; this PR does not run them on real folds"
+    )
+
+
+# In[ ]:
+
+
 # 6a.PREFLIGHT-run: the standalone, offline Arm 1 source-graph preflight (#78, plan 2.2); off unless
 # ABACUS_6A_PREFLIGHT=1. It reads Arm 1's saved fits under ABACUS_6A_ARM1_ROOTS, writes the small source-graph
 # digest file to ABACUS_6A_ARM1_DIGEST_OUT and reports every (h, fold, floor) key's rewire outcome. It fits

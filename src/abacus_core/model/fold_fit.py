@@ -86,12 +86,12 @@ from .decomposition import (
     fit_fold_heads,
     linear_terms,
 )
-from .decoder import MLPDecoder, ModelOutput, STGNN
+from .decoder import ModelOutput, build_stgnn
 from .loss import TargetScale, label_mask, supervised_loss
-from .rgat import RGATStack
-from .tcn import KERNEL_SIZE, CausalTCN, dilations_for_horizon, receptive_field
+from .rgat import RGAT_LAYERS
+from .tcn import KERNEL_SIZE, dilations_for_horizon, receptive_field
 from .tensors import OBSERVED, PanelTensor
-from .training import fit_fixed_epochs, make_optimizer
+from .training import WEIGHT_DECAY, TrainingDivergence, fit_fixed_epochs, make_optimizer
 
 __all__ = (
     "APPROVED_DROPOUTS",
@@ -101,6 +101,15 @@ __all__ = (
     "APPROVED_LAMBDAS",
     "APPROVED_LEARNING_RATES",
     "APPROVED_WIDTHS",
+    "V2_APPROVED_DROPOUTS",
+    "V2_APPROVED_EPOCHS",
+    "V2_APPROVED_LAGS",
+    "V2_APPROVED_LEARNING_RATES",
+    "V2_APPROVED_RGAT_LAYERS",
+    "V2_APPROVED_WEIGHT_DECAYS",
+    "V2_APPROVED_WIDTHS",
+    "V2_EPOCH_CHECKPOINTS",
+    "V2_MAX_EPOCHS",
     "FoldFitError",
     "FoldGraph",
     "FoldInputs",
@@ -129,6 +138,16 @@ APPROVED_EPOCHS: Final[frozenset[int]] = frozenset({20, 40})
 APPROVED_LAMBDAS: Final[frozenset[float]] = frozenset({0.0, 0.1, 0.2, 0.5})
 #: Spec A.3: the only graph tuning axis, the residual-df floor.
 APPROVED_DF_FLOORS: Final[frozenset[int]] = frozenset({15, 20, 30})
+#: DU-020 v2 grid. Not added to the v1 sets above.
+V2_MAX_EPOCHS: Final = 200
+V2_EPOCH_CHECKPOINTS: Final[tuple[int, ...]] = (20, 40, 60, 80, 120, 140, 160, 180, 200)
+V2_APPROVED_EPOCHS: Final[frozenset[int]] = frozenset(V2_EPOCH_CHECKPOINTS)
+V2_APPROVED_WIDTHS: Final[frozenset[int]] = frozenset({6, 8, 16})
+V2_APPROVED_DROPOUTS: Final[frozenset[float]] = frozenset({0.0, 0.1})
+V2_APPROVED_LEARNING_RATES: Final[frozenset[float]] = frozenset({0.001, 0.003, 0.01, 0.03})
+V2_APPROVED_WEIGHT_DECAYS: Final[frozenset[float]] = frozenset({0.1, 1.0, 3.0})
+V2_APPROVED_LAGS: Final[frozenset[int]] = frozenset({3, 6, 12})
+V2_APPROVED_RGAT_LAYERS: Final[frozenset[int]] = frozenset({1, 2})
 #: A ``GraphRecord``'s canonical digest, as ``tuning.graph`` computes it.
 _RECORD_DIGEST: Final = re.compile(r"[0-9a-f]{64}")
 
@@ -166,28 +185,70 @@ class NeuralSpec:
     width: int
     shared_dropout: float
     epochs: int
+    network: str = "v1"
+    lags: int | None = None
+    weight_decay: float = WEIGHT_DECAY
+    rgat_layers: int = RGAT_LAYERS
 
     def __post_init__(self) -> None:
-        if type(self.learning_rate) is not float or self.learning_rate not in APPROVED_LEARNING_RATES:
+        if self.network == "v1":
+            if type(self.learning_rate) is not float or self.learning_rate not in APPROVED_LEARNING_RATES:
+                raise FoldFitError(
+                    f"learning rate {self.learning_rate!r} is not one of the approved values"
+                )
+            if type(self.width) is not int or self.width not in APPROVED_WIDTHS:
+                raise FoldFitError(f"width {self.width!r} is not one of {sorted(APPROVED_WIDTHS)}")
+            if type(self.shared_dropout) is not float or self.shared_dropout not in APPROVED_DROPOUTS:
+                raise FoldFitError(
+                    f"shared dropout {self.shared_dropout!r} is not one of the approved values"
+                )
+            if type(self.epochs) is not int or self.epochs not in APPROVED_EPOCHS:
+                raise FoldFitError(f"epochs {self.epochs!r} is not one of {sorted(APPROVED_EPOCHS)}")
+            if self.lags is not None:
+                raise FoldFitError("v1 lags must be None")
+            if type(self.weight_decay) is not float or self.weight_decay != WEIGHT_DECAY:
+                raise FoldFitError("v1 weight_decay must be 0.1")
+            if type(self.rgat_layers) is not int or self.rgat_layers != RGAT_LAYERS:
+                raise FoldFitError("v1 rgat_layers must be 2")
+            return
+        if self.network != "v2":
+            raise FoldFitError("network must be 'v1' or 'v2'")
+        if type(self.learning_rate) is not float or self.learning_rate not in V2_APPROVED_LEARNING_RATES:
             raise FoldFitError(
-                f"learning rate {self.learning_rate!r} is not one of the approved values"
+                f"v2 learning rate {self.learning_rate!r} is not one of the approved values"
             )
-        if type(self.width) is not int or self.width not in APPROVED_WIDTHS:
-            raise FoldFitError(f"width {self.width!r} is not one of {sorted(APPROVED_WIDTHS)}")
-        if type(self.shared_dropout) is not float or self.shared_dropout not in APPROVED_DROPOUTS:
+        if type(self.width) is not int or self.width not in V2_APPROVED_WIDTHS:
+            raise FoldFitError(f"v2 width {self.width!r} is not one of {sorted(V2_APPROVED_WIDTHS)}")
+        if type(self.shared_dropout) is not float or self.shared_dropout not in V2_APPROVED_DROPOUTS:
             raise FoldFitError(
-                f"shared dropout {self.shared_dropout!r} is not one of the approved values"
+                f"v2 shared dropout {self.shared_dropout!r} is not one of the approved values"
             )
-        if type(self.epochs) is not int or self.epochs not in APPROVED_EPOCHS:
-            raise FoldFitError(f"epochs {self.epochs!r} is not one of {sorted(APPROVED_EPOCHS)}")
+        if type(self.epochs) is not int or self.epochs not in V2_APPROVED_EPOCHS:
+            raise FoldFitError(f"v2 epochs {self.epochs!r} is not one of {sorted(V2_APPROVED_EPOCHS)}")
+        if type(self.lags) is not int or self.lags not in V2_APPROVED_LAGS:
+            raise FoldFitError(f"v2 lags {self.lags!r} is not one of {sorted(V2_APPROVED_LAGS)}")
+        if type(self.weight_decay) is not float or self.weight_decay not in V2_APPROVED_WEIGHT_DECAYS:
+            raise FoldFitError(
+                f"v2 weight_decay {self.weight_decay!r} is not one of the approved values"
+            )
+        if type(self.rgat_layers) is not int or self.rgat_layers not in V2_APPROVED_RGAT_LAYERS:
+            raise FoldFitError(
+                f"v2 rgat_layers {self.rgat_layers!r} is not one of {sorted(V2_APPROVED_RGAT_LAYERS)}"
+            )
 
-    def to_dict(self) -> dict[str, float | int]:
-        return {
+    def to_dict(self) -> dict[str, float | int | str | None]:
+        payload: dict[str, float | int | str | None] = {
             "learning_rate": self.learning_rate,
             "width": self.width,
             "shared_dropout": self.shared_dropout,
             "epochs": self.epochs,
         }
+        if self.network != "v1":
+            payload["network"] = self.network
+            payload["lags"] = self.lags
+            payload["weight_decay"] = self.weight_decay
+            payload["rgat_layers"] = self.rgat_layers
+        return payload
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,6 +442,8 @@ class FitResult:
     spread_exclusions: Mapping[str, int]
     rank: int
     rank_deficient: bool
+    checkpoint_predictions: Mapping[int, NDArray[np.float64]] = MappingProxyType({})
+    diverged_at_epoch: int | None = None
 
     @property
     def epochs(self) -> int:
@@ -485,6 +548,7 @@ def fit_one_fold(
     lam: float,
     seed: int,
     device: str = "cpu",
+    checkpoints: tuple[int, ...] = (),
 ) -> FitResult:
     """Fit one fold for one approved configuration and one seed.
 
@@ -562,18 +626,25 @@ def fit_one_fold(
     x_ar_test = torch.from_numpy(test_rows.ar_matrix).to(torch.float32)
     x_spread_test = torch.from_numpy(test_rows.spread_matrix).to(torch.float32)
 
-    model = STGNN(
-        CausalTCN(int(x.shape[3]), horizon=horizon, hidden=neural.width),
-        RGATStack(neural.width, dropout=neural.shared_dropout),
-        MLPDecoder(neural.width, dropout=neural.shared_dropout),
-        inputs.target_nodes,
-        scale,
+    model = build_stgnn(
+        network=neural.network,
+        in_features=int(x.shape[3]),
+        horizon=horizon,
+        hidden=neural.width,
+        dropout=neural.shared_dropout,
+        target_nodes=inputs.target_nodes,
+        scale=scale,
+        arm="arm1",
+        lags=neural.lags,
+        rgat_layers=neural.rgat_layers,
     )
     heads = (ar_head, decomp_head)
     for module in (model, *heads):
         module.to(target)
     device_path.require_on_gpu(device, (model, *heads))
-    optimizer = make_optimizer(model, linear_heads=heads, lr=neural.learning_rate)
+    optimizer = make_optimizer(
+        model, linear_heads=heads, lr=neural.learning_rate, weight_decay=neural.weight_decay,
+    )
 
     edge_index, edge_type = inputs.graph.edge_index.to(target), inputs.graph.edge_type.to(target)
     device_scale = TargetScale(scale.mean.to(target), scale.scale.to(target))
@@ -611,14 +682,41 @@ def fit_one_fold(
             n_aux=len(inputs.target_nodes) - 1,
         )
 
-    losses = fit_fixed_epochs([model, *heads], step, optimizer, epochs=neural.epochs)
+    stored: dict[int, NDArray[np.float64]] = {}
+    diverged_at: int | None = None
+
+    def on_checkpoint(k: int) -> None:
+        model.eval()
+        ar_head.eval()
+        decomp_head.eval()
+        with torch.no_grad():
+            stored[k] = snapshot(x_test, x_ar_test, x_spread_test)
+
+    try:
+        losses = fit_fixed_epochs(
+            [model, *heads], step, optimizer, epochs=neural.epochs,
+            checkpoints=checkpoints, on_checkpoint=on_checkpoint if checkpoints else None,
+        )
+    except TrainingDivergence as err:
+        if not checkpoints:
+            raise
+        diverged_at = err.epoch
+        losses = list(err.losses)
 
     model.eval()
     ar_head.eval()
     decomp_head.eval()
     with torch.no_grad():
         train_fitted = snapshot(x, x_ar, x_spread)
-        test_fitted = snapshot(x_test, x_ar_test, x_spread_test)
+        if checkpoints:
+            if neural.epochs in stored:
+                test_fitted = stored[neural.epochs]
+            elif stored:
+                test_fitted = stored[max(stored)]
+            else:
+                test_fitted = snapshot(x_test, x_ar_test, x_spread_test)
+        else:
+            test_fitted = snapshot(x_test, x_ar_test, x_spread_test)
 
     device_path.finish_fit(device, (model, *heads))
 
@@ -657,6 +755,8 @@ def fit_one_fold(
         spread_exclusions=MappingProxyType(design.exclusion_reasons()),
         rank=report.rank,
         rank_deficient=report.rank_deficient,
+        checkpoint_predictions=MappingProxyType(dict(stored)),
+        diverged_at_epoch=diverged_at,
     )
 
 

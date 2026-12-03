@@ -50,25 +50,23 @@ from abacus_core.model import device as device_path   # fit_one reaches start_fi
 from abacus_core.model.device import (  # noqa: F401  re-exported: the notebook and tests import them from here
     CUBLAS_CONFIGS, DEVICES, check_device, cuda_determinism, device_class, require_cuda_ready,
 )
-from abacus_core.model.decoder import STGNN, MLPDecoder
+from abacus_core.model.decoder import ZERO_GRAPH_ARM as ZERO_GRAPH_ARM, STGNN, build_stgnn
 from abacus_core.model.ar_skip import N_SHORT_LAGS, SD_WINDOW, ArHead, build_ar_design
 from abacus_core.model.decomposition import (
     DecompHead, JointDesign, JointFitReport, JointTestRows, SpreadExclusion, build_joint_design, build_joint_test_rows,
     fit_fold_heads, linear_terms as joint_linear_terms,
 )
 from abacus_core.model.loss import TargetScale, fit_target_scale, label_mask, supervised_loss
-from abacus_core.model.rgat import RGATStack
 from abacus_core.model.run_specs import (
     ARMS as ARMS, CASES as CASES, DF_FLOOR, DF_FLOORS, LAMBDA as LAMBDA, RunSpec as RunSpec,
     budget_hours as budget_hours, enumerate_runs as enumerate_runs, forecasts_test_period,
 )
-from abacus_core.model.tcn import DILATIONS_BY_HORIZON, KERNEL_SIZE, CausalTCN, receptive_field
+from abacus_core.model.tcn import DILATIONS_BY_HORIZON, KERNEL_SIZE, receptive_field
 from abacus_core.model.tensors import FEATURE_NAMES, PanelTensor
 from abacus_core.model.training import fit_fixed_epochs, make_optimizer
 from abacus_core.seeding import SEEDS, SeedRecord, seed_everything
 from abacus_core.timing import FoldWindow
 
-ZERO_GRAPH_ARM = "arm5"             # A-2: Arm 5 zeroes h² for every node
 MODEL_ID = "stgnn"
 def _cuda_probe(_: int) -> float:
     return float(torch.ones(2, device="cuda").sum())
@@ -419,13 +417,17 @@ def inputs_digest(inputs: FoldInputs, *, initial_head_state: Mapping[str, Tensor
 
 def build_model(spec: RunSpec, inputs: FoldInputs) -> STGNN:
     """A fresh ST-GNN for ``spec``; seed torch first for a reproducible start."""
-    return STGNN(
-        CausalTCN(len(FEATURE_NAMES), spec.horizon, hidden=spec.hidden),
-        RGATStack(spec.hidden, dropout=spec.dropout),
-        MLPDecoder(spec.hidden, dropout=spec.dropout),
-        inputs.target_nodes,
-        inputs.scale,
-        zero_graph=spec.arm == ZERO_GRAPH_ARM,
+    return build_stgnn(
+        network=spec.network,
+        in_features=len(FEATURE_NAMES),
+        horizon=spec.horizon,
+        hidden=spec.hidden,
+        dropout=spec.dropout,
+        target_nodes=inputs.target_nodes,
+        scale=inputs.scale,
+        arm=spec.arm,
+        lags=spec.lags,
+        rgat_layers=spec.rgat_layers,
     )
 
 
@@ -524,7 +526,7 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu", freeze_di
         out = model(train.x, edge_index, edge_type, linear_terms(head_train))
         return supervised_loss(out.pred, train.y, mask, scale, lam=spec.lam, n_aux=n_aux)
 
-    optimizer = make_optimizer(model, linear_heads=heads, lr=spec.lr)
+    optimizer = make_optimizer(model, linear_heads=heads, lr=spec.lr, weight_decay=spec.weight_decay)
     losses = fit_fixed_epochs([model, *heads], step, optimizer, spec.epochs)
     for module in (model, *heads):
         module.eval()
@@ -535,7 +537,8 @@ def fit_one(spec: RunSpec, inputs: FoldInputs, *, device: str = "cpu", freeze_di
         raise RuntimeError("the model returned a different number of predictions than test samples")
     forecasts = tuple(
         Forecast(fold=inputs.fold, origin=origin, horizon=spec.horizon,
-                 target_date=origin + pd.offsets.MonthEnd(spec.horizon), model_id=MODEL_ID, arm=spec.arm,
+                 target_date=origin + pd.offsets.MonthEnd(spec.horizon),
+                 model_id="stgnn-v2" if spec.network == "v2" else MODEL_ID, arm=spec.arm,
                  seed=spec.seed, value=float(value), target_object=Forecast.FROZEN_TARGET_OBJECT)
         for origin, value in ((inputs.fold.month_ends[p], v) for p, v in zip(positions, out.pred[:, 0].tolist()))
     )
@@ -856,6 +859,8 @@ def run_matrix(
     check_device(device)
     if type(workers) is not int or workers < 1:
         raise ValueError("workers must be a positive integer")
+    if len({spec.network for spec in specs}) > 1:
+        raise ValueError("run_matrix refuses a mix of networks")
     groups = [list(group) for _, group in itertools.groupby(specs, key=_run_key)]
     spawn = workers > 1 and (_start_method == "spawn" or device == "cuda")
 
@@ -941,7 +946,7 @@ def ensemble(results: Sequence[FitResult], *, seeds: Sequence[int] = SEEDS) -> t
     hyperparameters, so a tuned head or floor is never averaged with another.
     """
     groups: dict[tuple[str, str, int, int, pd.Timestamp], dict[int, Forecast]] = defaultdict(dict)
-    configs: dict[tuple[str, str, int, int, pd.Timestamp], dict[str, float | int]] = {}
+    configs: dict[tuple[str, str, int, int, pd.Timestamp], dict[str, float | int | str]] = {}
     for result in results:
         for forecast in result.forecasts:
             key = (result.spec.case, forecast.arm, forecast.horizon, forecast.fold_id, pd.Timestamp(forecast.origin))
