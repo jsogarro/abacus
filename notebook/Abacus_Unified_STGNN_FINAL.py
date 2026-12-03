@@ -2360,6 +2360,23 @@ from abacus_core.tuning.power_screen import (
     run_power_family,
     select_power_family,
 )
+from abacus_core.tuning.power_registry import (
+    SCREEN_POLICY,
+    build_v11_registry,
+    build_v21_registry,
+    floor_cross_ids,
+    v11_registry_digest,
+    v21_registry_digest,
+)
+from abacus_core.tuning.power_launch import (
+    power_test_graph_manifest_row,
+    report_v11_budget,
+    report_v21_budget,
+    run_v11_test,
+    run_v11_validation,
+    run_v21_test,
+    run_v21_validation,
+)
 
 t_power_requested = os.environ.get("ABACUS_SCREEN") == "power"
 if t_power_requested:

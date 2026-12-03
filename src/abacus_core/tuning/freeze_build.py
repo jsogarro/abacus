@@ -453,7 +453,11 @@ def build_freeze(
             "selected on, so pass --expect with its manifests block"
         )
 
-    if expected.variant is not None and selection.get("pass1") is None:
+    if (
+        expected.variant is not None
+        and expected.variant.network == "v2"
+        and selection.get("pass1") is None
+    ):
         raise FreezeBuildError("a v2 selection with no Pass 1 block is refused")
 
     cells: list[CellFreeze] = []
@@ -473,7 +477,7 @@ def build_freeze(
         if type(floor) is not int:
             raise FreezeBuildError(f"cell {cell.cell_id}: the settings carry no lambda or df floor")
         lock_map = None
-        if expected.variant is not None:
+        if expected.variant is not None and expected.variant.network == "v2":
             selected, lock_map = _v2_selected(entry, cell, head_id, winner, float(lambda_weight), floor)
         else:
             # ``F13``-``F18`` are the forecast-all additions: an ``N`` row evaluated at its
@@ -549,7 +553,7 @@ def build_freeze(
             )
         )
 
-    if expected.variant is not None:
+    if expected.variant is not None and expected.variant.network == "v2":
         from .v2_registry import v2_search_plan
 
         plan = v2_search_plan()

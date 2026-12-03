@@ -16,6 +16,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 import hashlib
+import json
 from typing import Final, Protocol, cast
 
 import numpy as np
@@ -427,6 +428,26 @@ class PowerGraphRecord:
             for source, target in self.relation_1
         )
         return typed
+
+    @property
+    def final_edges_digest(self) -> str:
+        return self.final_digest
+
+    @property
+    def record_digest(self) -> str:
+        payload = {
+            "floor": self.floor,
+            "fold_id": self.fold_id,
+            "horizon": self.horizon,
+            "relation_0": [list(edge) for edge in self.relation_0],
+            "relation_1": [list(edge) for edge in self.relation_1],
+            "fallback": self.fallback,
+            "candidate_digest": self.candidate_digest,
+            "raw_digest": self.raw_digest,
+            "final_digest": self.final_digest,
+        }
+        encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+        return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
 
 
 def _edgeset_template(

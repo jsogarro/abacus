@@ -50,6 +50,7 @@ from ..model.fold_fit import FoldGraph
 from ..timing import VALIDATION_LABEL_BOUND, FoldWindow
 from .freeze import FreezeRecord
 from .graph import GraphRecord
+from .power_screen import PowerGraphRecord
 from .providers import CanonicalInputs
 
 __all__: tuple[str, ...] = (
@@ -231,14 +232,25 @@ def fold_set_digest(inputs: CanonicalInputs) -> str:
     return _sha256(_canonical_json(blocks))
 
 
-def fold_graph_from_record(record: GraphRecord, nodes: Sequence[str]) -> FoldGraph:
+def _typed_edge(edge: object) -> tuple[str, str, int]:
+    relation = getattr(edge, "relation", None)
+    source = getattr(edge, "source", None)
+    target = getattr(edge, "target", None)
+    if source is not None and target is not None:
+        return str(source), str(target), 0 if relation is None else int(relation)
+    if isinstance(edge, (tuple, list)) and len(edge) >= 2:
+        rel = int(edge[2]) if len(edge) > 2 else 0
+        return str(edge[0]), str(edge[1]), rel
+    raise BundleError(f"graph record edge {edge!r} is not a pair")
+
+
+def fold_graph_from_record(record: GraphRecord | PowerGraphRecord, nodes: Sequence[str]) -> FoldGraph:
     """The engine's unweighted fold graph for one record, in ``build_edge_index`` order.
 
-    ``FoldGraph`` carries ``edge_index``, ``edge_type`` and ``df_floor`` and no weights,
-    so this reproduces exactly what ``model.edges.build_edge_index`` produces for a
-    macro-to-macro ``EdgeSet``: edges sorted by ``(source position, target position)``,
-    one ``RELATION_MACRO_TO_MACRO`` entry per edge, positions taken from the bundle's
-    frozen node order.
+    ``FoldGraph`` carries ``edge_index``, ``edge_type`` and ``df_floor`` and no weights.
+    An original-screen ``GraphRecord`` stamps every edge relation 0. A
+    ``PowerGraphRecord`` carries relation 0 and relation 1 from the two BH
+    thresholds. Columns stay sorted by ``(source position, target position)``.
     """
     order = tuple(str(node) for node in nodes)
     if len(set(order)) != len(order):
@@ -249,15 +261,19 @@ def fold_graph_from_record(record: GraphRecord, nodes: Sequence[str]) -> FoldGra
             "node set is not the bundle's node order"
         )
     position = {node: index for index, node in enumerate(order)}
-    rows: list[tuple[int, int]] = []
-    for source, target in record.final_edges:
+    rows: list[tuple[int, int, int]] = []
+    pairs: list[tuple[int, int]] = []
+    for edge in record.final_edges:
+        source, target, relation = _typed_edge(edge)
         if source not in position or target not in position:
             raise BundleError(
                 f"h={record.horizon} fold {record.fold_id} floor {record.floor}: edge "
                 f"{source}->{target} names a node outside the bundle's node order"
             )
-        rows.append((position[source], position[target]))
-    if len(set(rows)) != len(rows):
+        src, tgt = position[source], position[target]
+        rows.append((src, tgt, relation))
+        pairs.append((src, tgt))
+    if len(set(pairs)) != len(pairs):
         raise BundleError(
             f"h={record.horizon} fold {record.fold_id} floor {record.floor}: a duplicate edge"
         )
@@ -265,11 +281,12 @@ def fold_graph_from_record(record: GraphRecord, nodes: Sequence[str]) -> FoldGra
     index = torch.tensor(
         [[row[0] for row in rows], [row[1] for row in rows]], dtype=torch.int64
     ).reshape(2, len(rows))
+    edge_type = torch.tensor([row[2] for row in rows], dtype=torch.int64)
     return FoldGraph(
         edge_index=index,
-        edge_type=torch.zeros(len(rows), dtype=torch.int64),
+        edge_type=edge_type,
         df_floor=int(record.floor),
-        record_digest=_require_digest(record.record_digest, "GraphRecord.record_digest"),
+        record_digest=_require_digest(record.record_digest, "record.record_digest"),
     )
 
 
@@ -326,7 +343,15 @@ def _pairs_digest(pairs: Sequence[tuple[str, str]]) -> str:
     return _sha256(_canonical_json(sorted([str(a), str(b)] for a, b in pairs)))
 
 
-def _graph_digests(record: GraphRecord) -> BundleDigests:
+def _graph_digests(record: GraphRecord | PowerGraphRecord) -> BundleDigests:
+    if isinstance(record, PowerGraphRecord):
+        return BundleDigests(
+            candidate_digest=_require_digest(record.candidate_digest, "PowerGraphRecord.candidate_digest"),
+            raw_digest=_require_digest(record.raw_digest, "PowerGraphRecord.raw_digest"),
+            final_digest=_require_digest(record.final_digest, "PowerGraphRecord.final_digest"),
+            record_digest=_require_digest(record.record_digest, "PowerGraphRecord.record_digest"),
+            fallback=bool(record.fallback),
+        )
     return BundleDigests(
         candidate_digest=_pairs_digest(record.candidates),
         raw_digest=_pairs_digest(record.raw_survivors),
@@ -382,13 +407,14 @@ def _write_npz(path: Path, arrays: Mapping[str, Array]) -> None:
 
 def write_bundle(
     inputs: CanonicalInputs,
-    records: Sequence[GraphRecord],
+    records: Sequence[GraphRecord | PowerGraphRecord],
     out: str | Path,
     *,
     code_commit: str,
     project_root: str | Path,
     generated_at_utc: str | None = None,
     environment: Mapping[str, object] | None = None,
+    screen: str = "original",
 ) -> str:
     """Write ``inputs`` plus its graph records as a verified bundle; return its content digest.
 
@@ -411,7 +437,9 @@ def write_bundle(
     for position, frame in inputs.asof_frames.items():
         _in_node_order(frame, nodes, f"asof_frames[{position}]")
 
-    by_key: dict[tuple[int, int, int], GraphRecord] = {}
+    if screen not in ("original", "power"):
+        raise BundleError(f"screen must be 'original' or 'power', got {screen!r}")
+    by_key: dict[tuple[int, int, int], GraphRecord | PowerGraphRecord] = {}
     for record in records:
         key = (int(record.horizon), int(record.fold_id), int(record.floor))
         if key in by_key:
@@ -474,6 +502,7 @@ def write_bundle(
         "asof_positions": sorted(int(position) for position in inputs.asof_frames),
         "cpi_positions": sorted(int(position) for position in inputs.cpi_histories),
         "component_positions": sorted(int(position) for position in inputs.component_histories),
+        **({"screen": screen} if screen != "original" else {}),
         "graphs": [
             {
                 "horizon": int(horizon),
