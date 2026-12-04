@@ -149,9 +149,22 @@ jobs:
           load: true
           cache-from: type=gha
       - name: Heavy suite, one file
-        run: >-
-          docker run --rm -v "$PWD":/work -w /work abacus
-          python scripts/run_required_suite.py --pattern "${{ matrix.file }}" tests/heavy
+        env:
+          MATRIX_FILE: ${{ matrix.file }}
+          RECORDED_BENCH_ROOT: /work/verification/6a-arm1-oos/root
+        run: |
+          if [ "$MATRIX_FILE" = "test_notebook_full_run.py" ]; then
+            docker run --rm \
+              -e "ABACUS_BENCH_ROOT=$RECORDED_BENCH_ROOT" \
+              -e "ABACUS_PHASE3_BUNDLE=/tmp/abacus-phase3-store" \
+              -v "$PWD":/work -w /work abacus bash -euo pipefail -c '
+                python -m abacus_core.phase3_build build --project-root /work --out "$ABACUS_PHASE3_BUNDLE" --workers 2
+                python scripts/run_required_suite.py --pattern test_notebook_full_run.py tests/heavy
+              '
+          else
+            docker run --rm -v "$PWD":/work -w /work abacus \
+              python scripts/run_required_suite.py --pattern "$MATRIX_FILE" tests/heavy
+          fi
 
   shared-tests:
     # Keep this name stable: main's ruleset requires this check by name. It runs
