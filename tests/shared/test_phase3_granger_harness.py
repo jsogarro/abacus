@@ -14,22 +14,29 @@ import pandas as pd
 
 import _synthetic_validation as sv
 from _mocks import SyntheticEconomy
+from abacus_core import arm1_graph, asof_history
 
 ROOT = Path(__file__).resolve().parents[2]
 FROZEN_CONFIG = ROOT / "config" / "frozen_series_config_v1.json"
 NOTEBOOK = ROOT / "notebook" / "Abacus_Unified_STGNN_FINAL.ipynb"
-DEFS_MARKERS = (
-    "# 1.3.0-defs monthly aggregation",
-    "# 3.1.1-1 frozen flags and the Arm 1 applicator",
-    "# 3.1.2-defs rolling folds and Granger HAC-Wald",
-    "# 3.1.3-defs BH, BY, raw EdgeSets and the Arm 1 estimator",
-)
+# The notebook keeps the t312_* helpers, which close over notebook globals; everything else lives in the modules.
+DEFS_MARKERS = ("# 3.1.2-defs rolling folds and Granger HAC-Wald",)
+MODULES = (asof_history, arm1_graph)
 GATED_SEEDS = range(1000)
+
+
+def _exec_modules(namespace: dict) -> None:
+    # Executed into the caller's namespace, not imported, so tests that rebind a constant or stub a
+    # function in the namespace change what the definitions see, as they did when the notebook defined them.
+    for module in MODULES:
+        path = Path(str(module.__file__))
+        exec(compile(path.read_text(encoding="utf-8"), str(path), "exec"), namespace)
 
 
 def load_notebook_defs(extra_markers: tuple[str, ...] = ()) -> dict:
     document = json.loads(NOTEBOOK.read_text(encoding="utf-8"))
     namespace = {"pd": pd, "np": np, "json": json, "hashlib": hashlib, "Path": Path}
+    _exec_modules(namespace)
     for marker in (*DEFS_MARKERS, *extra_markers):
         matches = []
         for cell in document["cells"]:
@@ -41,6 +48,8 @@ def load_notebook_defs(extra_markers: tuple[str, ...] = ()) -> dict:
         if len(matches) != 1:
             raise AssertionError(f"{marker} matched {len(matches)} cells")
         exec(compile(matches[0], marker, "exec"), namespace)
+    # Run the modules last, into this namespace, so a test that rebinds a constant here changes what they see.
+    _exec_modules(namespace)
     return namespace
 
 

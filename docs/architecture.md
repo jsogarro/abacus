@@ -135,11 +135,20 @@ and matches) the pair; with `--check` it only reads and re-verifies an existing
 publication, writing nothing. `scripts/verify-local.sh` runs the `--check` form,
 then both `unittest` suites, then executes the notebook's Python export and the
 notebook itself in a fresh kernel, then runs `ci/check_csv_quality.py` in a
-separate hash-locked virtual environment. The CI workflow `csv-quality.yml` runs
-the same gate script directly on the runner (`ci/check_csv_quality.py`); the
-workflow `shared-tests.yml` builds the Docker image and runs both `unittest`
-suites inside it. Neither CI workflow currently executes the notebook itself or
-its Python export; that step exists only in `scripts/verify-local.sh`.
+separate hash-locked virtual environment. The CI workflow `csv-quality.yml` runs the same gate script directly on the
+runner (`ci/check_csv_quality.py`). The workflow `shared-tests.yml` runs
+`tests/tooling_git` on the host, builds the Docker image, and runs the fast
+`unittest` suites (`tests/shared`, `notebook/tests`, `tests/tooling`) plus mypy
+inside it. On nightly runs, manual dispatches, and pull requests carrying the
+`run-heavy` label, `shared-tests.yml` also runs the three `tests/heavy` matrix
+legs, including `test_notebook_full_run.py`, which executes the notebook's
+Python export (`notebook/Abacus_Unified_STGNN_FINAL.py`) in recorded-replay
+mode (building a temporary Phase 3 bundle at `--workers 2` and reading
+`verification/6a-arm1-oos/root` via `ABACUS_BENCH_ROOT`). Fresh benchmark
+fitting on the Python export (`scripts/verify-local.sh` step 3, or `python
+tests/heavy/test_notebook_full_run.py --fresh-benchmarks`) and full `.ipynb`
+execution via `nbconvert --execute` (`scripts/verify-local.sh` step 4) run
+outside CI.
 
 ## The notebook layer is a thin, verified consumer
 
@@ -214,6 +223,88 @@ quality gate reads `config/edgar_sources.json` or calls into `edgar.py`. The
 module is implemented and tested (`tests/shared/test_edgar.py`) ahead of being
 wired in, not a placeholder stub.
 
+## Phase 3 bundle and recorded benchmarks
+
+Four top-level `src/abacus_core/` modules carry Phase 3 graph construction and
+recorded benchmark reuse so the notebook, the standalone Phase 3 CLI, and the
+tuning graph adapter read one shared implementation (and because they are
+top-level `src/abacus_core/*.py` modules, `materialize._source_digest` covers
+them):
+
+- `asof_history.py` implements as-of monthly history reconstruction and the
+  frozen Arm 1 transformation (Tasks 1.3.0 and 3.1.1).
+- `arm1_graph.py` implements rolling folds, Granger HAC-Wald hypothesis
+  families, Benjamini–Hochberg edge selection, the lag-1 Spearman fallback,
+  fold diagnostics, and the D-033 edge cache (Tasks 3.1.2, 3.1.3, 3.4.1, and
+  3.4.2). `tuning/graph.py` extracts its blocks from `arm1_graph.py`'s source
+  by exact marker line so it can evaluate alternate `MIN_DF_RESID` floors in
+  isolated namespaces without modifying the module.
+- `phase3_build.py` computes the same Phase 3 objects from frozen inputs,
+  publishes them atomically as C-contiguous `.npy` arrays and canonical JSON
+  under a SHA-256 `manifest.json` (`python -m abacus_core.phase3_build build`,
+  storing `fixedb/` only when all `fixedb_keys` are present and within
+  `FIXEDB_STORE_LIMIT_BYTES`, else recording `"mode": "regenerate"`), verifies
+  a stored bundle by rebuilding and comparing file and content digests
+  (`check`), loads a verified bundle in the notebook when
+  `ABACUS_PHASE3_BUNDLE` is set (refusing any absent, stale, or altered store
+  with no fallback), and exposes the shared per-fold CPI audit
+  (`audit_phase3_fold`, called by both the inline notebook path and loaded-fold
+  replay) and loaded-bundle fold adapter (`load_phase3_fold`, bound in the
+  notebook via `functools.partial` when `ABACUS_PHASE3_BUNDLE` is set to verify
+  cross-horizon and bundle `asof` alignment and run `audit_phase3_fold`).
+- `recorded_benchmarks.py` verifies `panels/benchmarks-<period>/` panels once
+  per period through `model/artefacts.py:read_panel` against period, freeze
+  digest, and optional target digest, retains each period's verified
+  `mase_reference` table on `RecordedBenchmarks.mase_references`, cross-checks
+  `benchmarks/freeze.json` against a verified tuning freeze's benchmark
+  selections (`check_benchmark_freeze_matches_tuning`, with an optional `panel`
+  argument that requires every scored tuned benchmark/horizon row in a verified
+  test panel to have `status == "selected"` in the freeze; run automatically
+  when `tuning_freeze` is passed to `load_recorded_benchmarks` and directly in
+  `6b.2.1`), audits inline cheap benchmarks against recorded rows
+  (`check_against_inline`), and audits active local MASE denominators against
+  recorded `mase_reference.csv` scales (`check_mase_denominators`). When
+  `ABACUS_BENCH_ROOT` is set, the notebook reads recorded `bridge_regression`,
+  `sarima_univariate`, and `xgboost_full_pool` forecasts from that root instead
+  of refitting them, enforces the recorded `scored` masks and active MASE
+  scales, checks `benchmarks/freeze.json` and scored tuned test rows against
+  the verified tuning freeze during test-period replay and `6b.2.1` inference,
+  normalizes persisted harness benchmark IDs (`matched_rw`,
+  `bridge_regression`, `sarima_univariate`, `xgboost_full_pool`) to canonical
+  catalogue IDs (`matched_random_walk`, `bridge`, `sarima`, `xgboost`) on a
+  copy before `6b.2.1` calls `inference.compare_panels` (rejecting unexpected
+  IDs or alias collisions without mutating the verified `StoredPanel`), and
+  raises on any verification failure with no fallback.
+
+In CI (`shared-tests.yml`), the `test_notebook_full_run.py` heavy leg exercises
+both switches together (building a temporary store via
+`python -m abacus_core.phase3_build build --workers 2` into
+`ABACUS_PHASE3_BUNDLE` and setting
+`ABACUS_BENCH_ROOT=/work/verification/6a-arm1-oos/root` with a no-benchmark-fit
+runtime guard), while `test_phase3_granger_sweeps.py` verifies a full 104-fold
+build, store round-trip, and serial `check_phase3` parity.
+
+```mermaid
+flowchart LR
+    notebook["notebook"] --> abacus_core_asof_history["asof_history"]
+    notebook --> abacus_core_arm1_graph["arm1_graph"]
+    notebook --> abacus_core_phase3_build["phase3_build"]
+    notebook --> abacus_core_recorded_benchmarks["recorded_benchmarks"]
+    abacus_core_phase3_build --> abacus_core_asof_history
+    abacus_core_phase3_build --> abacus_core_arm1_graph
+    abacus_core_phase3_build --> abacus_core_experiment_contracts["experiment_contracts"]
+    abacus_core_phase3_build --> abacus_core_model_graph_parallel["model.graph_parallel"]
+    abacus_core_phase3_build --> abacus_core_model_invariants["model.invariants"]
+    abacus_core_phase3_build --> abacus_core_tuning_bundle["tuning.bundle"]
+    abacus_core_arm1_graph --> abacus_core_experiment_contracts
+    abacus_core_arm1_graph --> abacus_core_model_wild_bootstrap["model.wild_bootstrap"]
+    abacus_core_arm1_graph --> abacus_core_timing["timing"]
+    abacus_core_recorded_benchmarks --> abacus_core_model_artefacts["model.artefacts"]
+    abacus_core_recorded_benchmarks --> abacus_core_tuning_freeze["tuning.freeze"]
+    abacus_core_recorded_benchmarks --> abacus_core_tuning_freeze_build["tuning.freeze_build"]
+    abacus_core_tuning_graph["tuning.graph"] -.->|"marker slice"| abacus_core_arm1_graph
+```
+
 ## The tuning subpackage orchestrates the approved search
 
 `src/abacus_core/tuning/` is the Tasks 6a.1 validation harness. It has three
@@ -223,7 +314,7 @@ and the deterministic minimum-MSE selection), `registry.py` holds the literal
 candidate tables and their canonical digest so a bounded search is a row
 lookup rather than a sampler, and `freeze.py` turns a selection into an
 immutable record that a later run must match. `graph.py` and `benchmarks.py`
-are adapters over code that already exists (the notebook-owned Arm 1 graph and
+are adapters over code that already exists (`abacus_core.arm1_graph` and
 `abacus_core.benchmarks`), `power_screen.py` is the DU-015 screen beside that
 graph (a spec that does not ask for it still builds today's graph), and
 `providers.py` is the typed seam between whatever supplies the data and the
@@ -235,9 +326,12 @@ and the fixed controls that row names. The scientific statement behind it is
 registry and plan digests, is the DU-007 row in
 [docs/DECISIONS.md](DECISIONS.md). Two properties keep the harness honest: it
 is a subpackage, so nothing here can stale a `data/derived-v5` manifest
-(D-036), and every entry point refuses by name while the canonical PR #201
-fold path, as-of histories and Arm-1 representation are still notebook-owned,
-rather than running on a stand-in. The notebook imports only `tuning/oos.py`,
+(D-036), and although the canonical quarterly fold path, as-of histories, and
+Arm-1 representation live in `asof_history.py`, `arm1_graph.py`, and
+`phase3_build.py`, `tuning/` never acquires data itself — every readiness entry
+point refuses by name when `CanonicalInputs` is not supplied (real validation
+runs pass a verified bundle through `tuning/bundle.py`), rather than running on
+a stand-in. The notebook imports only `tuning/oos.py`,
 whose `run_frozen_matrix` is the 6a.EXE test period's one door from a freeze to
 the out-of-sample fits, and its
 three tuning seeds are deliberately not its five OOS seeds.

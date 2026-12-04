@@ -54,6 +54,19 @@ ignore_missing_imports = true
 module = "scipy.*"
 ignore_missing_imports = true
 
+# The Phase 3 definitions moved out of the notebook byte for byte, and a parity test pins
+# them to the notebook text until the notebook imports them instead of defining its own
+# copies. Annotating them would break that identity (and the exact marker lines
+# tuning/graph.py extracts by), so type errors are ignored for these two modules only.
+[[tool.mypy.overrides]]
+module = ["abacus_core.asof_history", "abacus_core.arm1_graph"]
+ignore_errors = true
+
+# phase3_build is fully annotated; it only calls those two unannotated modules.
+[[tool.mypy.overrides]]
+module = "abacus_core.phase3_build"
+disallow_untyped_calls = false
+
 [tool.pydantic-mypy]
 init_typed = true
 init_forbid_extra = true

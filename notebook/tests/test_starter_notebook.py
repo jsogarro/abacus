@@ -74,6 +74,12 @@ READ_ONLY_CORE = (
     # unless ABACUS_SCREEN=power; importing the module does no I/O.
     "abacus_core.tuning.power_screen",
     "abacus_core.attribution",
+    # Phase 3 as a one-time build (D-120): the as-of histories and Arm 1 graph the notebook used to
+    # define inline, and the reader of their stored build. The reader opens only the store and the
+    # frozen inputs it was handed, and writes nothing.
+    "abacus_core.asof_history", "abacus_core.arm1_graph", "abacus_core.phase3_build",
+    # A recorded run's benchmark panels, read back through read_panel and audited; the reader writes nothing.
+    "abacus_core.recorded_benchmarks",
 )
 CORE_SOURCE = ROOT / "src"
 
@@ -173,7 +179,44 @@ class StarterNotebookTest(unittest.TestCase):
         exported, _ = PythonExporter().from_notebook_node(
             nbformat.read(NOTEBOOK, as_version=4)
         )
-        self.assertEqual(script.read_text(), exported)
+        self.assertEqual(script.read_bytes(), exported.encode("utf-8"))
+
+    def test_every_nonempty_code_cell_ends_with_newline(self):
+        # nbconvert's IPython filter appends a trailing newline when IPython is
+        # importable and leaves the cell untouched when it is not (the CSV gate's
+        # isolated venv), so a missing newline breaks notebook/export parity there.
+        cells = json.loads(NOTEBOOK.read_text())["cells"]
+        missing = [
+            cell.get("id")
+            for cell in cells
+            if cell["cell_type"] == "code"
+            and (source := "".join(cell["source"]))
+            and not source.endswith("\n")
+        ]
+        self.assertEqual(missing, [])
+
+    def test_python_export_matches_without_ipython(self):
+        from unittest import mock
+        import warnings
+
+        import nbformat
+        from nbconvert import PythonExporter
+
+        script = NOTEBOOK.with_suffix(".py")
+        node = nbformat.read(NOTEBOOK, as_version=4)
+        blocked = {
+            "IPython": None,
+            "IPython.core": None,
+            "IPython.core.inputtransformer2": None,
+        }
+        with mock.patch.dict(sys.modules, blocked), warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", UserWarning)
+            exported, _ = PythonExporter().from_notebook_node(node)
+        self.assertTrue(
+            any("IPython is needed" in str(warning.message) for warning in caught),
+            "expected nbconvert to fall back to the IPython-absent export path",
+        )
+        self.assertEqual(script.read_bytes(), exported.encode("utf-8"))
 
     def test_loading_cells_run_as_script_outside_checkout(self):
         script = NOTEBOOK.with_suffix(".py")
@@ -1646,6 +1689,7 @@ class BenchmarkPersistenceCellsTest(unittest.TestCase):
             )}
 
         return {"pd": pd, "T6A_ROOT": root, "T6A_COMMIT": "c" * 40, "HORIZONS": (6,), "T6A_TEST_PERIOD": test_period,
+                "T5_RECORDED": None,
                 "BRIDGE_SELECTIONS": selections("bridge", "C1"),
                 "SARIMA_SELECTIONS": selections("sarima", "C1"),
                 "XGBOOST_SELECTIONS": selections("xgboost", "C1"),

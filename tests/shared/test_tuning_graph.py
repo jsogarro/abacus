@@ -4,8 +4,8 @@ Two layers, deliberately kept apart:
 
 * **Loader** — synthetic export text proves the adapter executes only the block
   its markers name, and refuses a marker that is missing or ambiguous.
-* **Semantics** — the *real* notebook definitions, loaded read-only from
-  ``notebook/Abacus_Unified_STGNN_FINAL.py``, driven with synthetic pair-test
+* **Semantics** — the *real* graph definitions, loaded read-only from
+  ``src/abacus_core/arm1_graph.py``, driven with synthetic pair-test
   inputs: hand-built family tables for the BH and fallback rules, and
   hand-built monthly panels for df eligibility, rank exclusion and the
   30-observation fallback minimum.
