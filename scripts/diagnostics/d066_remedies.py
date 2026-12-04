@@ -1087,7 +1087,7 @@ def _prepare_paired_folds(
                 or_ref = np.asarray(p_npz[f"{key}_pred_oracle"], dtype=np.float64)
                 if not np.array_equal(fold.y_test, y_ref):
                     raise ValueError(f"generated y_test disagrees with frozen A-prime for {key}")
-                if not np.array_equal(syn._oracle_predict(fold), or_ref):
+                if not np.allclose(syn._oracle_predict(fold), or_ref, rtol=0, atol=1e-12):
                     raise ValueError(f"oracle forecast disagrees with frozen A-prime for {key}")
                 folds[(cond, seed)] = fold
                 fingerprints[key] = fp

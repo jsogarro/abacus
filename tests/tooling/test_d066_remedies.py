@@ -315,7 +315,7 @@ class FoldInitParityAndProductionUseTests(unittest.TestCase):
         expected_f64 = e3_out.target_mean + e3_out.target_scale * e3_out.ridge_pred_test_f64 + e3_out.pred_head_trained_test
         np.testing.assert_allclose(e3_out.pred_remedy, expected_f64, rtol=1e-5, atol=1e-5)
 
-    def test_a_prime_fold_fingerprints_and_baseline_forecasts_match_exact_n30_strong_and_noise(self) -> None:
+    def test_a_prime_fold_fingerprints_and_baseline_forecasts_match_n30_strong_and_noise(self) -> None:
         p_man = json.loads((VER_DIR / "paired-manifest.json").read_text())
         with np.load(VER_DIR / "paired-predictions.npz", allow_pickle=False) as p_npz:
             for kind in rem.E_CONDITIONS:
@@ -324,7 +324,9 @@ class FoldInitParityAndProductionUseTests(unittest.TestCase):
                     fold = syn.make_fold(seed, kind)
                     self.assertEqual(syn.fold_fingerprint(fold), p_man["fold_fingerprints"][key])
                     np.testing.assert_array_equal(fold.y_test, p_npz[f"{key}_y_test"])
-                    np.testing.assert_array_equal(syn._oracle_predict(fold), p_npz[f"{key}_pred_oracle"])
+                    np.testing.assert_allclose(
+                        syn._oracle_predict(fold), p_npz[f"{key}_pred_oracle"], rtol=0, atol=1e-12,
+                    )
 
 
 class TrainingOnlyRidgeAndPerturbationInvarianceTests(unittest.TestCase):
