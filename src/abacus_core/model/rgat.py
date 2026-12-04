@@ -136,7 +136,11 @@ class RGATOutput(NamedTuple):
 
 
 class RGATStack(nn.Module):
-    """Two R-GAT layers on the encoder output: ELU between them, none after (D-051)."""
+    """R-GAT layers on the encoder output: ELU between them, none after (D-051).
+
+    ``layers`` defaults to :data:`RGAT_LAYERS` (2). One layer is that argument
+    set to 1. ``layers < 1`` raises.
+    """
 
     def __init__(
         self,
@@ -144,11 +148,14 @@ class RGATStack(nn.Module):
         *,
         dropout: float = 0.0,
         num_relations: int = NUM_RELATIONS,
+        layers: int = RGAT_LAYERS,
     ) -> None:
         super().__init__()
+        if type(layers) is not int or layers < 1:
+            raise ValueError("layers must be a positive integer")
         self.layers = nn.ModuleList(
             RelationalGraphAttention(hidden, hidden, num_relations=num_relations, dropout=dropout)
-            for _ in range(RGAT_LAYERS)
+            for _ in range(layers)
         )
         self.dropout = nn.Dropout(dropout)
 

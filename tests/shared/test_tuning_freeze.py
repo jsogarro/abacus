@@ -37,6 +37,7 @@ from abacus_core.tuning.freeze import (
     PlanIdentity,
     SelectedConfig,
     SelectionTrace,
+    _digest,
     check_freeze,
     decode_candidate_id,
     load_frozen,
@@ -832,6 +833,11 @@ class GuardTest(unittest.TestCase):
         self.assertIn("test-only", str(caught.exception))
         real = replace(record, test_only=False)
         self.assertIs(require_test_graph_access(real, full_context(real)), real)
+        object.__setattr__(real.cells[0].graph, "final_digest", "")
+        object.__setattr__(real, "freeze_digest", _digest(real._payload()))
+        with self.assertRaises(FreezeViolation) as missing:
+            require_test_graph_access(real, full_context(real))
+        self.assertIn("final graph", str(missing.exception))
 
     def test_post_freeze_retuning_is_refused(self) -> None:
         record = replace(synthetic_test_freeze(), test_only=False)

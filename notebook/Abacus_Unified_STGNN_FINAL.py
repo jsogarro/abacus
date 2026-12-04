@@ -5120,8 +5120,17 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
     if T6A_PERIOD == "test":                                          # PR-3.12: no test fit without a verified freeze
         if "ABACUS_6A_FREEZE" not in os.environ or "ABACUS_6A_EXPECT" not in os.environ:
             raise RuntimeError("the test period needs a verified freeze: set ABACUS_6A_FREEZE and ABACUS_6A_EXPECT")
-        t6a_freeze, t6a_expected = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
-        t6a_full_specs = frozen_specs(t6a_freeze, t6a_test_ids, cases=T6A_CASES, arms=T6A_ARMS)
+        if os.environ.get("ABACUS_6A_NETWORK") == "v2":
+            if "ABACUS_6A_V1_FREEZE" not in os.environ:
+                raise RuntimeError("a v2 test needs the v1 freeze: set ABACUS_6A_V1_FREEZE")
+            from abacus_core.tuning.v2_launch import authorize_v2_test
+            t6a_freeze, t6a_expected, t6a_full_specs = authorize_v2_test(
+                os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"], t6a_test_ids,
+                cases=T6A_CASES, arms=T6A_ARMS, v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+            )
+        else:
+            t6a_freeze, t6a_expected = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
+            t6a_full_specs = frozen_specs(t6a_freeze, t6a_test_ids, cases=T6A_CASES, arms=T6A_ARMS)
     elif T6A_PERIOD == "validation":
         if t6a_validation_matrix is None:
             raise RuntimeError("validation folds are unavailable until #201 provides the quarterly geometry")
@@ -5332,23 +5341,32 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
 
     try:
         with cuda_determinism(T6A_DEVICE):                            # cuBLAS, TF32 and cuDNN settings, set before the workers start
-            t6a_by_spec = {}
-            for t6a_batch in batches_for_shared_inputs(t6a_full_specs):
-                t6a_floor = t6a_batch[0].df_floor
-                t6a_head = (t6a_batch[0].short_lag_count, t6a_batch[0].volatility_window)
+            if os.environ.get("ABACUS_6A_NETWORK") == "v2" and T6A_PERIOD == "test":
+                from abacus_core.tuning.v2_launch import run_v2_test
+                t6a_full = run_v2_test(
+                    os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"], t6a_test_ids,
+                    t6a_inputs_for, cases=T6A_CASES, arms=T6A_ARMS, workers=T6A_WORKERS,
+                    device=T6A_DEVICE, v1_freeze_path=os.environ["ABACUS_6A_V1_FREEZE"],
+                    on_result=t6a_progress,
+                )
+            else:
+                t6a_by_spec = {}
+                for t6a_batch in batches_for_shared_inputs(t6a_full_specs):
+                    t6a_floor = t6a_batch[0].df_floor
+                    t6a_head = (t6a_batch[0].short_lag_count, t6a_batch[0].volatility_window)
 
-                def t6a_batch_inputs(key, floor=t6a_floor, head=t6a_head):
-                    return t6a_inputs_for(key, floor, head)
+                    def t6a_batch_inputs(key, floor=t6a_floor, head=t6a_head):
+                        return t6a_inputs_for(key, floor, head)
 
-                if T6A_PERIOD == "test":
-                    t6a_piece = run_frozen_matrix(t6a_batch, t6a_batch_inputs, t6a_freeze, t6a_expected,
-                                                 on_result=t6a_progress, workers=T6A_WORKERS, device=T6A_DEVICE)
-                else:
-                    t6a_piece = run_matrix(t6a_batch, t6a_batch_inputs, on_result=t6a_progress, workers=T6A_WORKERS,
-                                          device=T6A_DEVICE)
-                for t6a_result in t6a_piece:
-                    t6a_by_spec[t6a_result.spec] = t6a_result
-            t6a_full = tuple(t6a_by_spec[t6a_spec] for t6a_spec in t6a_full_specs)
+                    if T6A_PERIOD == "test":
+                        t6a_piece = run_frozen_matrix(t6a_batch, t6a_batch_inputs, t6a_freeze, t6a_expected,
+                                                     on_result=t6a_progress, workers=T6A_WORKERS, device=T6A_DEVICE)
+                    else:
+                        t6a_piece = run_matrix(t6a_batch, t6a_batch_inputs, on_result=t6a_progress, workers=T6A_WORKERS,
+                                              device=T6A_DEVICE)
+                    for t6a_result in t6a_piece:
+                        t6a_by_spec[t6a_result.spec] = t6a_result
+                t6a_full = tuple(t6a_by_spec[t6a_spec] for t6a_spec in t6a_full_specs)
     finally:                                                          # a failed run must not leave the kernel pinned
         torch.use_deterministic_algorithms(t6a_deterministic)
         torch.set_num_threads(t6a_threads)
@@ -5389,8 +5407,12 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         (t6a_out / "timing.json").write_text(json.dumps(t6a_timing, indent=2) + "\n")
         pd.DataFrame([vars(e) for e in t6a_full_ensemble]).to_csv(t6a_out / "ensemble.csv", index=False)
         t6a_panel_dirs = {}
-        for t6a_arm in T6A_ARMS:                                      # one panel per arm; Arm 1 keeps the name `stgnn`
-            t6a_panel_name = "stgnn" if t6a_arm == "arm1" else f"stgnn-{t6a_arm}"
+        for t6a_arm in T6A_ARMS:                                      # one panel per arm
+            if os.environ.get("ABACUS_6A_NETWORK") == "v2" and T6A_PERIOD == "test":
+                from abacus_core.model.artefacts import panel_model_id
+                t6a_panel_name = panel_model_id("v2", t6a_arm)
+            else:
+                t6a_panel_name = "stgnn" if t6a_arm == "arm1" else f"stgnn-{t6a_arm}"
             t6a_panel = pd.concat([panel_from_ensemble(
                 [e for e in t6a_full_ensemble if (e.horizon, e.case) == t6a_key and e.arm == t6a_arm],
                 cpi_pi_target_frames, model_id=t6a_panel_name, config_id=t6a_config_id)
@@ -5408,6 +5430,30 @@ if os.environ.get("ABACUS_6A_FULL") == "1":
         read_fit(artefact_dir(t6a_out, t6a_full[0].spec), freeze_digest=t6a_freeze_digest)   # one fit round-trips
 else:
     print("6a.EXE: skipped; set ABACUS_6A_FULL=1 to run the full matrix")
+
+
+# In[ ]:
+
+
+# Arm 1 v2 validation only (DU-020). This cell does not call run_v2_test or write_v2_panels.
+# The test period is 6a.EXE: ABACUS_6A_NETWORK=v2 calls run_v2_test, and the panels use
+# panel_model_id (stgnn-v2, stgnn-v2-arm4, stgnn-v2-arm5). Headless validation is
+# `python -m abacus_core.tuning run-v2-validation`. A test execute sets ABACUS_6A_FULL=1,
+# so this cell stays off and does not start the search. Supply the setup-cell globals first.
+import os
+
+from abacus_core.tuning.v2_launch import run_v2_validation
+from abacus_core.tuning.v2_registry import build_v2_registry
+
+if os.environ.get("ABACUS_6A_NETWORK") == "v2" and os.environ.get("ABACUS_6A_FULL") != "1":
+    if "v2_cell_settings" not in globals() or "v2_validation_options" not in globals():
+        raise RuntimeError(
+            "Set v2_cell_settings and v2_validation_options in a setup cell before enabling v2; "
+            "see docs/module-reference.md for the explicit bundle, context and output inputs"
+        )
+    t6a_v2_selection = run_v2_validation(
+        build_v2_registry(globals()["v2_cell_settings"]), **globals()["v2_validation_options"],
+    )
 
 
 # In[ ]:

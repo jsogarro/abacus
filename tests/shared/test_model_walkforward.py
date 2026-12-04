@@ -858,6 +858,38 @@ class JointAdapterTests(unittest.TestCase):
                     forecasts = np.array([f.value for f in ours.forecasts], dtype=np.float32)
                     self.assertEqual(forecasts.tobytes(), theirs.test_predictions[:, 0].astype(np.float32).tobytes())
 
+    def test_v2_fit_one_matches_fold_fit_bit_for_bit(self):
+        case = self.joint()
+        data, parts = self.from_histories(case), case.parts
+        months = len(parts.fold.month_ends)
+        targets = torch.tensor(parts.labels)[:, None]
+        lookback = fold_fit.receptive_field(fold_fit.KERNEL_SIZE, fold_fit.dilations_for_horizon(parts.horizon))
+        features = case.panels[0].features
+        present = torch.stack([features[max(p - lookback + 1, 0): p + 1, :, OBSERVED].bool().any(0)
+                               for p in range(months)])
+        labels = tuple(float(v) for v in parts.labels)
+        fin = fold_fit.FoldInputs(
+            fold=parts.fold, horizon=parts.horizon, lag_months=1, panels=case.panels,
+            cpi_histories=parts.cpi_histories, component_histories=parts.component_histories,
+            labels=labels, scoring_labels=labels, label_known_at=(pd.Timestamp("1989-01-01"),) * months,
+            targets=targets, fit_mask=torch.isfinite(targets), node_present=present, target_nodes=(0,),
+            graph=fold_fit.FoldGraph(*EDGES, run_specs.DF_FLOOR))
+        run = spec(
+            "cpi_only", seed=0, h=parts.horizon, network="v2", lags=3, hidden=8,
+            dropout=0.1, epochs=20, weight_decay=0.1, rgat_layers=1,
+        )
+        ours = walkforward.fit_one(run, data)
+        theirs = fold_fit.fit_one_fold(
+            fin, head=fold_fit.HeadSpec(run.short_lag_count, run.volatility_window),
+            neural=fold_fit.NeuralSpec(
+                run.lr, run.hidden, run.dropout, run.epochs,
+                network="v2", lags=run.lags, weight_decay=run.weight_decay, rgat_layers=run.rgat_layers,
+            ),
+            lam=run.lam, seed=0)
+        self.assertEqual(ours.losses, theirs.losses)
+        forecasts = np.array([f.value for f in ours.forecasts], dtype=np.float32)
+        self.assertEqual(forecasts.tobytes(), theirs.test_predictions[:, 0].astype(np.float32).tobytes())
+
     def test_joint_head_feeds_each_head_contiguous_columns(self):
         # Some x86 runners round nn.Linear differently on a strided column slice, which broke the parity
         # test above on CI only: each head must see the contiguous matrix fold_fit gives it.

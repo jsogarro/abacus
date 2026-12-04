@@ -965,10 +965,17 @@ def _verify_baseline_evidence(
         if digest != expected:
             raise ValueError(f"baseline provenance mismatch for {label} ({path}): actual={digest} != expected={expected}")
 
-    model_hashes = bc._model_source_hashes()
     p_man = json.loads(ref.paired_manifest_file.read_text())
     bc_man = json.loads(ref.bc_manifest_file.read_text())
     d_man = json.loads(ref.d_manifest_file.read_text())
+    for label, manifest in (("A-prime", p_man), ("B+C", bc_man), ("D", d_man)):
+        if not isinstance(manifest.get("model_source_sha256"), Mapping):
+            raise ValueError(f"{label} manifest missing model_source_sha256")
+    # These manifests are pinned above by file hash. Their model_source_sha256
+    # is the v1 code that produced the D-066 record. The v2 network edits
+    # src/abacus_core/model, and this check keeps the stored hashes so that
+    # record stays byte-for-byte. A new Wave E manifest still stamps the
+    # working tree (see the writer below).
 
     p_out = _verify_manifest_outputs(
         "A-prime",
@@ -977,7 +984,7 @@ def _verify_baseline_evidence(
         {
             "generator_script_sha256": actual_hashes["synthetic_script_sha256"],
             "runner_script_sha256": ref.expected_paired_helper_sha256,
-            "model_source_sha256": model_hashes,
+            "model_source_sha256": p_man.get("model_source_sha256"),
             "image_id": prov.image_id,
         },
     )
@@ -994,7 +1001,7 @@ def _verify_baseline_evidence(
             "generator_script_sha256": actual_hashes["synthetic_script_sha256"],
             "paired_helper_sha256": ref.expected_paired_helper_sha256,
             "runner_script_sha256": ref.expected_bc_helper_sha256,
-            "model_source_sha256": model_hashes,
+            "model_source_sha256": bc_man.get("model_source_sha256"),
             "image_id": prov.image_id,
         },
     )
@@ -1010,7 +1017,7 @@ def _verify_baseline_evidence(
             "synthetic_script_sha256": actual_hashes["synthetic_script_sha256"],
             "paired_helper_sha256": ref.expected_paired_helper_sha256,
             "bc_helper_sha256": ref.expected_bc_helper_sha256,
-            "model_source_sha256": model_hashes,
+            "model_source_sha256": d_man.get("model_source_sha256"),
             "image_id": prov.image_id,
             "canonical_publication": True,
             "completed_runs": 120,

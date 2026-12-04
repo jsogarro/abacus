@@ -325,12 +325,21 @@ class SearchPlan:
         payload["digest"] = self.digest
         return payload
 
-    def validate(self) -> SearchPlan:
-        """Refuse any record that is not one of the three approved ladders."""
-        if self.digest not in APPROVED_DIGESTS:
+    def validate(self, extra_digests: Sequence[str] = ()) -> SearchPlan:
+        """Refuse any record that is not an approved ladder.
+
+        ``APPROVED_DIGESTS`` stays the v1 ladder. The only extra digest that
+        counts is ``SearchPlan.v2_light().digest``, and only when the caller
+        passes that exact digest. A caller-supplied hash of any other plan is
+        ignored, so a plan cannot admit itself.
+        """
+        v2_digest = type(self).v2_light().digest
+        admitted = tuple(digest for digest in extra_digests if digest == v2_digest)
+        allowed = APPROVED_DIGESTS + admitted
+        if self.digest not in allowed:
             raise ContractViolation(
                 f"search plan {self.name!r} has digest {self.digest}, which is not one of the "
-                f"approved records {APPROVED_DIGESTS}"
+                f"approved records {allowed}"
             )
         return self
 
@@ -360,6 +369,20 @@ class SearchPlan:
             finalists_per_cell=None,
             inheritance_map=(),
             cross_block=_FULL_CROSS_BLOCK,
+        )
+
+    @classmethod
+    def v2_light(cls) -> SearchPlan:
+        """Baseline shape under a distinct name, so the v2 plan digest differs."""
+        base = cls.baseline()
+        return cls(
+            name="arm1-v2-light",
+            active=True,
+            cells=base.cells,
+            rounds=base.rounds,
+            finalists_per_cell=base.finalists_per_cell,
+            inheritance_map=base.inheritance_map,
+            cross_block=base.cross_block,
         )
 
     @classmethod

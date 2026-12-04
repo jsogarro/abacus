@@ -376,6 +376,13 @@ class StackTests(unittest.TestCase):
         # The signal may route through either layer; whichever carries it must suppress edge 1 to 3.
         self.assertGreater(max(a[..., 0].mean().item() for a in attention), 0.8)
 
+    def test_layers_defaults_to_two_and_rejects_below_one(self):
+        self.assertEqual(len(RGATStack(hidden=8).layers), RGAT_LAYERS)
+        self.assertEqual(len(RGATStack(hidden=8, layers=1).layers), 1)
+        for bad in (0, -1, 1.0, True):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                RGATStack(hidden=8, layers=bad)
+
 
 if __name__ == "__main__":
     unittest.main()

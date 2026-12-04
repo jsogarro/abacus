@@ -22,9 +22,11 @@ from torch.nn import functional
 
 from abacus_core.model.ar_skip import skip_concat
 from abacus_core.model.loss import TargetScale, check_target_scale
-from abacus_core.model.rgat import RGATOutput, RGATStack, node_present_by_step
-from abacus_core.model.tcn import CausalTCN
+from abacus_core.model.rgat import RGAT_LAYERS, RGATOutput, RGATStack, node_present_by_step
+from abacus_core.model.tcn import CausalTCN, LagLinearEncoder
 from abacus_core.model.tensors import OBSERVED
+
+ZERO_GRAPH_ARM = "arm5"             # A-2: Arm 5 zeroes h² for every node; walkforward keeps this name as an alias.
 
 
 class MLPDecoder(nn.Module):
@@ -47,6 +49,23 @@ class MLPDecoder(nn.Module):
         return out.squeeze(-1)
 
 
+class LinearDecoder(nn.Module):
+    """g(·): ``[B, N, 2H]`` to ``[B, N]`` as one linear map, zero at initialisation (D-061)."""
+
+    def __init__(self, hidden: int) -> None:
+        super().__init__()
+        self.width = 2 * hidden
+        self.out = nn.Linear(2 * hidden, 1)
+        nn.init.zeros_(self.out.weight)
+        nn.init.zeros_(self.out.bias)
+
+    def forward(self, z: Tensor) -> Tensor:
+        if z.shape[-1] != self.width:
+            raise ValueError(f"expected decoder input width {self.width}")
+        out: Tensor = self.out(z)
+        return out.squeeze(-1)
+
+
 class ModelOutput(NamedTuple):
     pred: Tensor                     # [B, K] raw units; target 0 is the CPI forecast incl. linear_terms
     g: Tensor                        # [B, N] decoder output, standardised units
@@ -64,9 +83,9 @@ class STGNN(nn.Module):
 
     def __init__(
         self,
-        encoder: CausalTCN,
+        encoder: nn.Module,
         rgat: RGATStack,
-        decoder: MLPDecoder,
+        decoder: nn.Module,
         target_nodes: Sequence[int],
         scale: TargetScale,
         *,
@@ -118,3 +137,40 @@ class STGNN(nn.Module):
         if graph is None:
             return ModelOutput(pred, g, h0, (), ())
         return ModelOutput(pred, g, h0, graph.attention, graph.embeddings)
+
+
+def build_stgnn(
+    *,
+    network: str,
+    in_features: int,
+    horizon: int,
+    hidden: int,
+    dropout: float,
+    target_nodes: Sequence[int],
+    scale: TargetScale,
+    arm: str,
+    lags: int | None = None,
+    rgat_layers: int = RGAT_LAYERS,
+) -> STGNN:
+    """The only production constructor: encoder, then R-GAT, then decoder, in that order.
+
+    ``network="v1"`` is today's triple. ``network="v2"`` is the lag-linear encoder,
+    an R-GAT of ``rgat_layers`` layers, and the linear decoder. The factory never
+    sets ``decoder_zero``. Arm 5 (``arm == ZERO_GRAPH_ARM``) sets ``zero_graph``.
+    """
+    if network == "v1":
+        encoder: nn.Module = CausalTCN(in_features, horizon, hidden=hidden)
+        rgat = RGATStack(hidden, dropout=dropout, layers=rgat_layers)
+        decoder: nn.Module = MLPDecoder(hidden, dropout=dropout)
+    elif network == "v2":
+        if type(lags) is not int:
+            raise ValueError("v2 requires an integer lags")
+        encoder = LagLinearEncoder(in_features, hidden, lags)
+        rgat = RGATStack(hidden, dropout=dropout, layers=rgat_layers)
+        decoder = LinearDecoder(hidden)
+    else:
+        raise ValueError(f"network must be 'v1' or 'v2', got {network!r}")
+    return STGNN(
+        encoder, rgat, decoder, target_nodes, scale,
+        zero_graph=arm == ZERO_GRAPH_ARM,
+    )

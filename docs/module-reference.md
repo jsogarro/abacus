@@ -2603,6 +2603,11 @@ feature tensor the encoder reads.
   convolution pads on the left only, by `(kernel - 1) * dilation`. The
   constructor refuses a horizon off the ladder or a receptive field outside
   its band.
+- `class LagLinearEncoder(nn.Module)`: v2's encoder (DU-020). One causal
+  `Conv1d(in_features, hidden, kernel_size=lags)` with left padding `lags − 1`
+  and no activation. Same permute as `CausalTCN`. Returns every time step;
+  the origin step reads the last `lags` months of the TCN receptive-field
+  window. No identity mode.
 
 ### model/edges.py — Task 4.1.3
 
@@ -2703,14 +2708,26 @@ neither.
   node embeddings after both layers), `attention` (one `[batch, time, E]`
   per layer) and `embeddings` (every layer's node embeddings: h¹ after the
   ELU, then h², which is `h`). Both are retrievable per PR-10.6.
-- `class RGATStack(nn.Module)`: two layers, ELU between them, dropout on
-  each layer's input. Its one `dropout` value also sets each layer's
-  attention dropout, so it acts twice per layer (D-051). `forward(h0, edge_index, edge_type, node_present=None)
-  -> RGATOutput`. It mixes nodes, never time steps, so the encoder-then-R-GAT
-  stack passes Invariant 2 (D-052).
+- `class RGATStack(nn.Module)`: `layers: int = RGAT_LAYERS` (default 2). ELU
+  between layers, not after the last. `layers < 1` raises. Dropout on
+  each layer's input also sets each layer's attention dropout (D-051).
+  `forward(h0, edge_index, edge_type, node_present=None) -> RGATOutput`.
+  It mixes nodes, never time steps, so the encoder-then-R-GAT stack passes
+  Invariant 2 (D-052).
 
 ### model/decoder.py — Tasks 4.2.5, 4.2.6
 
+- `ZERO_GRAPH_ARM = "arm5"` and `build_stgnn(*, network, in_features, horizon,
+  hidden, dropout, target_nodes, scale, arm, lags=None, rgat_layers=RGAT_LAYERS)`:
+  the only production constructor. `network="v1"` is CausalTCN, two-layer
+  RGAT, MLPDecoder. `network="v2"` is LagLinearEncoder, RGAT at
+  `rgat_layers`, LinearDecoder. Encoder then R-GAT then decoder, so v1
+  draws match today's inline construction. `arm == ZERO_GRAPH_ARM` sets
+  `zero_graph`; the factory never sets `decoder_zero`.
+- `class LinearDecoder(nn.Module)`: one `Linear(2H, 1)`, weight and bias
+  zero at init (D-061), no dropout. Same skip concat as `MLPDecoder`.
+- `class LagLinearEncoder` lives in `model/tcn.py`: one causal Conv1d,
+  kernel = lags, left pad lags−1, CausalTCN permute, every time step.
 - `class MLPDecoder(nn.Module)`: g(·). `MLPDecoder(hidden, *, dropout=0.0)`
   maps `[batch, nodes, 2·hidden]` to `[batch, nodes]` through
   `2H → H → 1` with ELU and dropout on the hidden layer. It is shared across
@@ -2797,13 +2814,21 @@ neither.
 - `make_optimizer(model, *, linear_heads=(), lr, linear_head_lr=None, ...)
   -> torch.optim.AdamW`: AdamW (decoupled weight decay, not an L2 term in
   the loss) over `param_groups`, with the same arguments and checks.
-- `fit_fixed_epochs(modules, step, optimizer, epochs=EPOCHS) -> list[float]`:
+- `class TrainingDivergence(FloatingPointError)`: a non-finite loss or
+  gradient at a named `epoch`; `losses` are the finite epoch losses before
+  that step. The last step is not applied.
+- `fit_fixed_epochs(modules, step, optimizer, epochs=EPOCHS, *,
+  checkpoints=(), on_checkpoint=None) -> list[float]`:
   puts `modules` in training mode, leaves them there, and runs exactly
   `epochs` full-batch updates of the loss `step()` returns, returning each
   epoch's training loss. It takes no validation data, so it cannot stop
-  early (PR-3.8). It raises `ValueError` for an epoch count that is not a
-  positive int, and `FloatingPointError` for a non-finite loss or gradient,
-  before the optimizer steps.
+  early (PR-3.8). `checkpoints` must be strictly ascending and, when given,
+  end at `epochs`. After epoch `k` in that tuple the loop calls
+  `on_checkpoint(k)` then puts every module back in train mode. Empty
+  `checkpoints` is today's loop. It raises `ValueError` for an epoch count
+  that is not a positive int, and `TrainingDivergence` (a
+  `FloatingPointError`) for a non-finite loss or gradient, before the
+  optimizer steps.
 
 ### model/run_specs.py — Task 6a.0.1
 
@@ -2829,7 +2854,9 @@ machine. It imports `tcn`, `training`, `ar_skip`, `seeding`, `timing` and
   `fold_id`, `arm`, `case`, `seed`, `lam` and the defaulted `lr`, `hidden`,
   `dropout`, `epochs` (from `training` and `tcn`), then the AR head
   `short_lag_count`, `volatility_window` (from `ar_skip`, DU-005) and
-  `df_floor` (`DF_FLOOR`). Instances order by horizon,
+  `df_floor` (`DF_FLOOR`), then `network="v1"`, `lags=None`,
+  `weight_decay=WEIGHT_DECAY`, `rgat_layers=RGAT_LAYERS` at the end so a v1
+  spec's field order and defaults match today's. Instances order by horizon,
   fold, then arm, so each (horizon, fold, arm) input is built once per pass.
   Construction raises `ValueError` for an unknown case or arm, a horizon off
   the 1, 3, 6, 12 ladder, a `fold_id` that is not a non-negative int, a seed
@@ -2840,7 +2867,9 @@ machine. It imports `tcn`, `training`, `ar_skip`, `seeding`, `timing` and
   `(short_lag_count, volatility_window)` pair outside `APPROVED_HEADS`,
   a short-lag count or volatility window outside `ar_skip`'s DU-005 bounds, or
   a `df_floor` not in `DF_FLOORS`. `hyperparameters` returns `{"lr", "hidden",
-  "dropout", "lam", "epochs", "short_lag_count", "volatility_window", "df_floor"}`.
+  "dropout", "lam", "epochs", "short_lag_count", "volatility_window", "df_floor"}`
+  for v1; v2 adds `network`, `lags`, `weight_decay` and `rgat_layers`. `run_matrix`
+  refuses a mix of networks.
 - `enumerate_runs(*, horizons, fold_ids, arms=("arm1",), seeds=SEEDS,
   cases=CASES, lam=LAMBDA, lr=..., hidden=..., dropout=..., epochs=...,
   short_lag_count=..., volatility_window=..., df_floor=DF_FLOOR) ->
@@ -3404,6 +3433,11 @@ manifest, and the manifest goes last: a directory without one is an
 unfinished fit and is rewritten, a directory with one is never overwritten. Nothing is written
 outside the caller's root.
 
+- `panel_model_id(network, arm) -> str`: the panel `model_id` for the
+  `(network, arm)` pair (DU-020). v1 returns `ARM_MODEL_IDS[arm]` (`stgnn`,
+  `stgnn-arm4`, `stgnn-arm5`). v2 returns `stgnn-v2`, `stgnn-v2-arm4`,
+  `stgnn-v2-arm5`. Anything else raises. `ARM_MODEL_IDS` is not edited.
+
 - `MANIFEST = "manifest.json"`, `FORECASTS = "forecasts.json"`,
   `OUTPUTS = "outputs.npz"`: the three files in a fit's directory.
 - `artefact_dir(root, spec) -> Path`:
@@ -3628,10 +3662,18 @@ from another (spec 2.5).
   `APPROVED_DROPOUTS`, `APPROVED_EPOCHS`, `APPROVED_LAMBDAS` and
   `APPROVED_DF_FLOORS`: the approved candidate values as frozensets, checked
   on every `HeadSpec`, `NeuralSpec`, `FoldGraph` and `lam`, so a fit cannot
-  run a row the registry does not carry.
+  run a row the registry does not carry. v1's sets are unchanged.
+- `V2_APPROVED_WIDTHS`, `V2_APPROVED_DROPOUTS`, `V2_APPROVED_LEARNING_RATES`,
+  `V2_APPROVED_WEIGHT_DECAYS`, `V2_APPROVED_LAGS`, `V2_APPROVED_RGAT_LAYERS`,
+  `V2_APPROVED_EPOCHS`, `V2_EPOCH_CHECKPOINTS` and `V2_MAX_EPOCHS = 200`:
+  the Arm 1 v2 grid (DU-020). They sit beside v1's sets and are never inserted
+  into them.
 - `class HeadSpec(short_lag_count, volatility_window)` and
-  `class NeuralSpec(learning_rate, width, shared_dropout, epochs)`: the two
-  candidate axes a fit reads; a value outside the approved sets raises.
+  `class NeuralSpec(learning_rate, width, shared_dropout, epochs, *,
+  network="v1", lags=None, weight_decay=WEIGHT_DECAY, rgat_layers=RGAT_LAYERS)`:
+  the two candidate axes a fit reads; a value outside the approved sets
+  raises. v1 `to_dict()` is unchanged; v2 adds `network`, `lags`,
+  `weight_decay` and `rgat_layers`.
 - `class FoldGraph(edge_index, edge_type, df_floor, record_digest="")`: the graph
   the fit reads, with the floor that produced it. `df_floor` is a label: on its own
   it cannot tell one fold's floor-15 graph from another's, so `record_digest` names
@@ -3660,7 +3702,8 @@ from another (spec 2.5).
 - `lookback_windows(panels, positions, lookback) -> Tensor`: the causal
   window tensor for the given grid positions, left-padded and never reaching
   past an origin.
-- `fit_one_fold(inputs, *, head, neural, lam, seed, device="cpu") -> FitResult`: the joint
+- `fit_one_fold(inputs, *, head, neural, lam, seed, device="cpu",
+  checkpoints=()) -> FitResult`: the joint
   OLS start, both heads, the encoder, the R-GAT and the decoder, then
   `fit_fixed_epochs`. The torch RNG is seeded **after** `fit_fold_heads` and
   immediately before the model is built, so the encoder is constructed from the
@@ -3676,7 +3719,13 @@ from another (spec 2.5).
   step-zero arrays are the state before the first optimiser step that the tests
   compare with an independently computed least squares. It also carries
   `target_scale`, `losses`, `ar_rows`, `joint_rows`, the two exclusion maps,
-  `rank` and `rank_deficient`.
+  `rank` and `rank_deficient`. Empty `checkpoints` trains `neural.epochs` and
+  raises on divergence, as today. With `checkpoints`, it fills
+  `checkpoint_predictions` (validation-quarter arrays keyed by epoch); a
+  `TrainingDivergence` at epoch `j` keeps checkpoints before `j` and sets
+  `diverged_at_epoch`. Lookback stays the TCN receptive field; lags do not
+  shrink `T`. Validation always uses `arm="arm1"`; Arm 4/5 go through
+  `walkforward.fit_one`.
 - `class HeadScreen(head, positions, predictions, labels, mask)`: one head
   profile's deterministic screen, origin-aligned like `FitResult`'s held-out
   arrays.
@@ -3700,7 +3749,7 @@ from another (spec 2.5).
 `test_model_ar_skip.py` (81), `test_model_decomposition.py` (108),
 `test_model_aux_labels.py` (34), `test_model_fold_fit.py` (22), `test_model_walkforward.py` (81),
 `test_model_device.py` (67), `test_model_graph_parallel.py` (52),
-`test_model_artefacts.py` (55) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
+`test_model_artefacts.py` (55), `test_model_v2_light.py` (17) and `test_tcn_causality.py` (16), plus `test_invariants_9_11.py` (24), which covers the
 Invariant 9 and 11 assertions and the `inv911-run` cell wiring. `test_tcn_causality.py` is the
 Invariant 2 standing check: it sits in `tests/shared`, so the required
 `abacus-shared-tests` job runs it on every pull request to `main`. Its
@@ -5049,12 +5098,15 @@ budget is data rather than control flow: no module may hardcode 24,000, 40,
   `finalists_per_cell`, `inheritance_map`, `cross_block` and a `digest`
   computed in `__post_init__` from the canonical JSON payload, so a changed
   field is a new digest. Rounds must nest (each keeps every earlier seed and
-  cannot drop folds). `validate()` refuses any digest outside
-  `APPROVED_DIGESTS`, `require_active()` additionally refuses an inactive
+  cannot drop folds). `validate(extra_digests=())` refuses any digest outside
+  `APPROVED_DIGESTS`. The only extra digest that counts is
+  `SearchPlan.v2_light().digest`, and only when the caller passes that digest;
+  a plan cannot admit itself by handing in its own hash. `require_active()` additionally refuses an inactive
   record, and `to_dict()` emits the payload plus the digest.
   `SearchPlan.baseline()` is the active record (one round, 40 folds, seeds
   0–2, 200 configurations, digest `dcea3099…6f81`, 24,000 fits);
-  `SearchPlan.scenario_1()` (`324c8b43…5aa5`, 11,760 fits) and
+  `SearchPlan.v2_light()` is the same shape under the name `arm1-v2-light`, so
+  its digest differs; `SearchPlan.scenario_1()` (`324c8b43…5aa5`, 11,760 fits) and
   `SearchPlan.scenario_2()` (`08de3267…ff27`, 5,880 fits, four h = 3/h = 6
   cells with h = 1 and h = 12 inheriting) are the inactive de-escalation
   records.
@@ -5360,6 +5412,12 @@ decision in the provider — and it adds only three things.
     served graph's own `df_floor` so a provider that ignored the argument cannot
     fit one floor while recording another. A provider failure propagates rather
     than becoming a score.
+  - `run_checkpoints(cell, base_id, seed, folds, *, head, neural, lam, floor,
+    checkpoints=V2_EPOCH_CHECKPOINTS)`: one 200-epoch `fit_one_fold` with
+    checkpoints, returning one `ResultRecord` per checkpoint. Ids are
+    `{base_id}-E{k:03d}`. A checkpoint the fit reached is complete; one after
+    a `TrainingDivergence` is empty and incomplete, the way `run` marks a
+    diverged v1 candidate. `run` is unchanged.
   - `run_head_screen(horizon, head_id)` screens one A.7.1 head profile across
     every fold at the horizon through `screen_head` and returns a
     `HeadScreenRecord`. It refuses an unapproved head id.
@@ -5529,8 +5587,10 @@ is claimed. That is why verification takes an external context.
   supervision)`, `class SelectionTrace(evaluations, winner)` and
   `class CellFreeze(cell, selected_candidate_id, selected, candidate_ids,
   selection, folds, seeds, origins, mase_reference, graph, results_digest,
-  evidence_digest)`: one selected cell, with the evaluated candidate union it
-  was chosen from. `SelectionTrace.to_dict` writes an unavailable loss as
+  evidence_digest, lock=None)`: one selected cell, with the evaluated candidate union it
+  was chosen from. `lock` is v2-only: one `SelectionTrace` per R-GAT depth
+  over that horizon's Pass 1 rows; both cells of a horizon carry the same
+  lock. Absent on v1. `SelectionTrace.to_dict` writes an unavailable loss as
   `null` and `from_dict` reads it back as `inf`, because the record's own
   canonical encoder refuses `Infinity`: an incomplete candidate is kept as
   evidence, and a complete one with no finite loss cannot be selected. The decoder
@@ -5559,9 +5619,14 @@ is claimed. That is why verification takes an external context.
   `record_from_document(document)`: round-trip and re-verification of the
   stored digest.
 - `class OriginGeometry(folds, origins_per_fold)` and
-  `class ExpectedContext(policy, registry_digest, plan_digest, cells, heads,
-  neural, df_floors, folds, manifests=None, geometry=None, masks=None)` with
-  `ExpectedContext.approved(...)`: the approved sources the caller supplies.
+  `class FreezeVariant(network, network_policy)`: optional top-level freeze key;
+  absent means v1 and is omitted from the digest. `class ExpectedContext(...,
+  variant=None, v1_graphs=None, v1_benchmarks=None, cell_heads=None)` with `approved()` and
+  `approved(variant=...)` for the v2 context: the approved sources the caller
+  supplies. A v2 context built from the verified v1 freeze keeps that freeze's
+  graph block per cell and its benchmark rows. Each v2 context keeps the
+  approved head for every cell. A caller that passes `cell_settings` supplies
+  neither v1 graph blocks nor benchmark rows.
   Verification never trusts a copy of the approved policy, registry or
   manifest digests stored inside the document being checked.
 - `class FreezeCheck(ok, reasons, unverified, test_only, complete,
@@ -5708,14 +5773,107 @@ digests of the record's own content — `evidence_digest` over the frozen cell's
 definition applied to the cell's fold set. They are a content seal, not an independent
 attestation, and the module says so rather than implying more.
 
+### tuning/v2_registry.py — DU-020
+
+The Arm 1 v2 candidate tables. DU-007's registry is unchanged. The builder
+takes, for each `(horizon, case)`, the AR head and df floor as arguments.
+
+- `V2_REGISTRY_SCHEMA`, `V2_HELD_LAGS = 3`, `V2_HELD_HIDDEN = 8`, `V2_HELD_DROPOUT = 0.0`:
+  the schema tag and Pass 1 held body.
+- `NETWORK_POLICY`: JSON-stable dict (`encoder=lag_linear`, `decoder=linear`,
+  `head_weight_decay=0.01`, the fixed-epoch training rule, the two
+  `FixedPolicy` fields v2 supersedes). Lists, not tuples, so freeze round-trip
+  comparison holds.
+- `class V2NeuralProfile(candidate_id, learning_rate, weight_decay, epochs,
+  rgat_layers, lags, width, shared_dropout)`: the freeze-cell neural row.
+  Hyphenated `V2A-` / `V2B-` ids are legal; it does not use the v1 candidate-id
+  regex.
+- `class V2Pass1Setting`, `class V2Pass2Setting`, `class V2Registry`
+- `pass1_id` / `pass1_base_id` / `pass2_id` / `decode_pass1_id` / `decode_pass2_id`
+- `build_v2_registry(cell_settings) -> V2Registry`, `v2_registry_digest`,
+  `v2_search_plan` (`SearchPlan.v2_light()`, name `arm1-v2-light`),
+  `cell_settings_from_v1_cells`, `profile_from_pass2`
+- `pass1_lock(evaluations)`: one `(lr, wd, epochs, winner_id)` per depth
+- Pass 1: 24 fitted settings and 216 ids per horizon. Pass 2: 36 CPI-only, 108 forecast-all. No arm4/arm5 cells.
+
+### tuning/v2_launch.py — DU-020
+
+Validation and test launchers. `run-v2-validation` calls the validation
+launcher. The notebook's 6a.EXE cell calls the test launcher when
+`ABACUS_6A_NETWORK=v2`. Default `workers=4` spawned CUDA (D-083). `workers=1`
+is in-process serial.
+
+- `V2_DEFAULT_WORKERS = 4`, `V2_PASS1_FITS = 11520`, `V2_PASS2_NEW_SETTINGS = 568`
+- `class V2HorizonLock(horizon, by_depth)`, `class V2Selection(plan_digest,
+  registry_digest, device, pass1, pass1_evaluations, locks, pass2, pass2_evaluations, winners, development_run=False)`
+- `report_pass1_budget(*, seconds_per_fit=None, workers=4, n_fits=11520, epochs=200)`:
+  fit count and, when a pilot time is supplied, wall-clock hours divided by `workers`
+- `report_pass2_budget(registry, locks, fold_ids, *, seconds_per_fit=None, workers=4, epoch_basis=200)`:
+  new Pass 2 fits after the lock, excluding the held CPI rows. Empty locks are refused.
+  On the production grid with 40 folds and both depths at 200 epochs this is 568 × 120
+- `run_v2_validation(registry, *, selection_path, freeze_path, freeze_id, bundle, expected, mase_reference, workers=4, device="cuda", seconds_per_fit=None, ...) -> V2Selection`.
+  The provider is built from the verified bundle before fitting; the registered run requires all 40 validation fold IDs.
+  When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
+- `write_v2_selection(selection, path, *, registry, bundle_content_digest, started_at_utc) -> str`:
+  the sealed document `build_freeze` reads, plus the receipt. Returns the file SHA-256.
+  Selection, receipt and freeze paths must be fresh; existing evidence is not overwritten
+- `authorize_v2_test(freeze_path, expect_path, fold_ids, *, cases, arms=("arm1",), v1_freeze_path=None)`:
+  `load_frozen`, `require_frozen`, `require_test_graph_access`, `frozen_specs`. Fits nothing.
+  The notebook calls it before building Arm 4 and Arm 5 graphs
+- `run_v2_test(freeze_path, expect_path, fold_ids, inputs_for, *, cases, arms=("arm1",), workers=4, device="cuda", v1_freeze_path=None, on_result=None, panel_root=None, ...)`:
+  calls `authorize_v2_test`, then one `run_frozen_matrix` per `(df_floor, short_lag_count, volatility_window)`
+  batch. `inputs_for(key, df_floor, head)` receives that batch's floor and
+  `(short_lag_count, volatility_window)`. When `panel_root` is set, `write_v2_panels`
+  writes one panel per arm under one `config_id`. CUDA-only
+- `write_v2_panels(forecasts, target_frames, mase_reference, root, *, code_commit, freeze_digest, period, config_id)`:
+  `panel_from_ensemble(model_id=panel_model_id("v2", arm))` and
+  `write_panel(name=panel_model_id("v2", arm))`. It does not fit a fold
+- `selection_fingerprint(selection)`: worker-count-independent hash of the scored records
+- `evaluations_from_records`, `decode_winner_lambda`
+- Pass 2 jobs for a horizon are queued only after that horizon's Pass 1 lock exists.
+
+CUDA pilots and search fits run in spawned workers, even with `workers=1`.
+The parent sets `cuda_determinism` before spawning so workers inherit the
+cuBLAS environment and torch flags. CPU development runs may run serially.
+`allow_unregistered_device=True` is sealed as `development_run`; rebuilding
+that selection with default options still produces a `test_only` freeze.
+V2 freezes require all expected Pass 1 checkpoint rows and Pass 2 setting
+rows, including diverged rows with `complete=False` and a null loss. The
+Pass 1 summary and per-cell locks must agree.
+
+The notebook's `t6a-v2-run` cell calls validation when
+`ABACUS_6A_NETWORK=v2` and `ABACUS_6A_FULL` is not `1`. It does not call
+`run_v2_test` or `write_v2_panels`. A test execute sets `ABACUS_6A_FULL=1`, so
+the cell stays off. Before enabling validation, supply `v2_cell_settings` (the
+verified v1 head and df floor for each cell) and `v2_validation_options` in
+a setup cell. The options are the keyword arguments to `run_v2_validation`:
+`bundle` (a loaded bundle), `expected` (a v2 `ExpectedContext`),
+`mase_reference`, `selection_path`, `freeze_path`, and `freeze_id`, plus any
+explicit timing or worker options. No input or output path is inferred.
+Construct the expected context with an explicit `v1_freeze` record or
+`v1_freeze_path`; the v2 context no longer reads a default v1 metadata path.
+Headless validation is `python -m abacus_core.tuning run-v2-validation`.
+
+The test period is the `t6a-exe-run` cell. With `ABACUS_6A_NETWORK=v2`,
+`ABACUS_6A_PERIOD=test` and `ABACUS_6A_V1_FREEZE` set, it calls
+`authorize_v2_test` to build the specs, builds the test-period inputs and the
+Arm 4 and Arm 5 graphs, then calls `run_v2_test`. `ABACUS_6A_ARMS=arm1` is the
+Arm 1 test. `ABACUS_6A_ARMS=arm4,arm5` is the Arm 4 and Arm 5 test from the same
+freeze. Panel names are `panel_model_id("v2", arm)`: `stgnn-v2`,
+`stgnn-v2-arm4`, `stgnn-v2-arm5`. The cell keeps one config id per horizon and
+case. `write_v2_panels` stamps one config id on every row, so the cell does not
+call it. The validation bundle cannot serve this run: it holds validation folds
+only, and it has no Arm 4 or Arm 5 graphs.
+
 ### tuning/cli.py — Tasks 6a.1.1–6a.1.3, 6a.EXE-PREGATE2
 
 The explicit command modes, and the only place a command's output is decided.
-No command in this stage fits a model, acquires data or reads a stored
-outcome; a command that cannot run refuses rather than printing a stand-in
-result. Importing the module has no side effects — nothing is read, printed or
-fitted until `main` is called — and the registry and freeze modules are
-imported inside their commands so `plan` keeps the lighter import surface.
+`run-v2-validation` fits the Arm 1 v2 search. The other commands do not fit a
+model, acquire data or read a stored outcome. A command that cannot run
+refuses rather than printing a stand-in result. Importing the module has no
+side effects — nothing is read, printed or fitted until `main` is called — and
+the registry and freeze modules are imported inside their commands so `plan`
+keeps the lighter import surface. The v2 test period is not a command here.
 
 - `build_parser() -> argparse.ArgumentParser`: `plan`, `registry`,
   `check-freeze PATH [--expect FILE] [--require-real]`,
@@ -5723,7 +5881,10 @@ imported inside their commands so `plan` keeps the lighter import surface.
   `write-freeze-inputs` (the three freeze-CLI input files; missing manifest
   digests are omitted, never invented), and
   `freeze --inputs PATH --selection PATH --expect PATH --mase-reference PATH
-  --benchmark-status PATH --out PATH --freeze-id ID [--allow-cpu-selection]`, and
+  --benchmark-status PATH --out PATH --freeze-id ID [--allow-cpu-selection]`,
+  `run-v2-validation --inputs PATH --v1-freeze PATH --expect PATH
+  --mase-reference PATH --selection PATH --freeze-out PATH --freeze-id ID
+  --device {cpu,cuda} [--workers N] [--allow-unregistered-device]`, and
   `check-freeze` gains `--inputs PATH`, which runs `verify_freeze_graphs` against a
   bundle. `run-validation` compares the bundle's recorded `code_digest` with the
   running tree, records the pre-registration hash and start time in its selection,
@@ -5746,9 +5907,12 @@ imported inside their commands so `plan` keeps the lighter import surface.
   and runs no out-of-sample pass; `freeze` is the command that turns a selection
   into the record PR-3.12 needs, and it verifies the record with `check_freeze`
   before writing it.
-- `expected_context(expect_path: str | None) -> ExpectedContext`: the approved
+- `expected_context(expect_path: str | None, *, variant=None,
+  v1_freeze_path=None) -> ExpectedContext`: the approved
   context, plus the manifests, geometry and masks of the `--expect` file when
-  one is named; unknown fields raise `FreezeViolation`. `check-freeze` and
+  one is named; unknown fields raise `FreezeViolation`. `variant` builds the
+  v2 context (DU-020); `v1_freeze_path` supplies the inherited heads and floors
+  when the caller is not passing `cell_settings`. `check-freeze` and
   `oos.load_authority` both read an expectation through it.
 
 ### tuning/oos.py — Task 6a.2.1
@@ -5943,6 +6107,7 @@ data.
 `test_tuning_registry.py` (47), `test_tuning_graph.py` (32),
 `test_tuning_providers.py` (20), `test_tuning_benchmarks.py` (48) and
 `test_tuning_freeze.py` (81), `test_tuning_oos.py` (13),
+`test_tuning_v2.py` (16),
 `test_tuning_handoff.py` (33) and `test_tuning_controls.py` (75) — 450 tests.
 The search suite runs the baseline and both de-escalation records through the
 same `run_plan` and requires the fit counts the record implies rather than a
