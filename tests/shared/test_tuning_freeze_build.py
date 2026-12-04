@@ -209,7 +209,8 @@ class FreezeBuildTest(unittest.TestCase):
         )
 
     def stored_selection(self, document: dict[str, object], name: str = "selection.json") -> Path:
-        path = self.root / name
+        # Each validation run needs a fresh receipt without replacing earlier evidence.
+        path = Path(tempfile.mkdtemp(dir=self.root)) / name
         path.write_bytes((json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8"))
         write_selection_receipt(path, str(document["started_at_utc"]))
         return path
