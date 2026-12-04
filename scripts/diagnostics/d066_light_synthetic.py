@@ -11,6 +11,7 @@ import json
 import sys
 import time
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[2]
@@ -39,7 +40,7 @@ from d066_synthetic import (  # noqa: E402
     T,
     build_head,
     fold_fingerprint,
-    make_fold,
+    make_fold as base_make_fold,
     oracle_mse,
 )
 from d066_light_stgnn import VARIANTS, build_light_stgnn, param_count  # noqa: E402
@@ -65,6 +66,33 @@ SEEDS = (0, 1, 2, 3, 4)
 BODY_WDS = (0.1, 1.0, 3.0, 10.0)
 KINDS = ("noise", "signal", "strong")
 ABS_BAR = 1.02
+
+
+def make_fold(seed: int, kind: str, *, lag: int = 0) -> d066_synthetic.Fold:
+    """Keep the recorded generator unchanged; shift only the later lag screen's target."""
+    if type(lag) is not int or not 0 <= lag < T:
+        raise ValueError(f"lag must be an int in 0..{T - 1}, got {lag!r}")
+    base = base_make_fold(seed, kind)
+    if lag == 0:
+        return base
+    rng = np.random.default_rng(seed)
+    n = B + N_TEST
+    rng.standard_normal((n, T, N, FEATURES))
+    s = d066_synthetic._ar1(rng, n, T, 0.8)
+    nbr = d066_synthetic._ar1(rng, n, T, d066_synthetic.NBR_RHO[kind])
+    month = rng.integers(0, 12, n)
+    ang = 2 * np.pi * month / 12
+    sin1, cos1 = np.sin(ang), np.cos(ang)
+    y = (
+        0.7 * s[:, -1] + 0.5 * sin1 + 0.3 * cos1
+        + COEF[kind] * nbr[:, -1 - lag]
+        + np.sqrt(d066_synthetic.NOISE_VAR) * rng.standard_normal(n)
+    )
+    return replace(
+        base,
+        y_train=y[:B], y_test=y[B:],
+        nbr_train=nbr[:B, -1 - lag], nbr_test=nbr[B:, -1 - lag],
+    )
 RESULT_FIELDS = (
     "variant",
     "wd",

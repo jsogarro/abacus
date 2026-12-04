@@ -238,7 +238,7 @@ class LightStgnnTests(unittest.TestCase):
 
     def test_13_lag_zero_matches_the_default_fold(self) -> None:
         base = d066_synthetic.make_fold(0, "noise")
-        same = d066_synthetic.make_fold(0, "noise", lag=0)
+        same = d066_light_synthetic.make_fold(0, "noise", lag=0)
         self.assertEqual(
             d066_synthetic.fold_fingerprint(base)["combined"],
             d066_synthetic.fold_fingerprint(same)["combined"],
@@ -246,16 +246,25 @@ class LightStgnnTests(unittest.TestCase):
 
     def test_14_positive_lag_shifts_the_outcome_only(self) -> None:
         base = d066_synthetic.make_fold(1, "signal")
-        lagged = d066_synthetic.make_fold(1, "signal", lag=2)
+        lagged = d066_light_synthetic.make_fold(1, "signal", lag=2)
         self.assertTrue(torch.equal(base.x_train, lagged.x_train))
         self.assertTrue(torch.equal(base.x_test, lagged.x_test))
         self.assertFalse(np.array_equal(base.y_test, lagged.y_test))
+        for split in ("train", "test"):
+            np.testing.assert_allclose(
+                getattr(lagged, f"y_{split}") - getattr(base, f"y_{split}"),
+                d066_synthetic.COEF["signal"] * (
+                    getattr(lagged, f"nbr_{split}") - getattr(base, f"nbr_{split}")
+                ),
+                rtol=0,
+                atol=1e-12,
+            )
         self.assertTrue(
             np.allclose(lagged.nbr_test, lagged.x_test[:, -3, NBR, 0].numpy(), atol=1e-6)
         )
         self.assertTrue(np.allclose(base.nbr_test, base.x_test[:, -1, NBR, 0].numpy(), atol=1e-6))
         with self.assertRaises(ValueError):
-            d066_synthetic.make_fold(0, "noise", lag=-1)
+            d066_light_synthetic.make_fold(0, "noise", lag=-1)
 
 
 def _sha256(path: Path) -> str:
