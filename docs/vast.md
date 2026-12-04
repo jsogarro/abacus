@@ -197,22 +197,21 @@ no, and tell teammates before stopping a shared box. The caps are checks made
 before an action, not an automatic shutdown, so look at `session.sh costs`
 during a long run.
 
-## Worked example: the v2 validation and test runs
+## Worked example: the validation and test runs
 
-This walks through a full day of runs as you would do it, with the skill or by
-hand. The box-handling commands are the real ones. The commands that start a
-v2 fit come from the v2 launcher, which is not on `main` yet. Where you see
-`<v2 launch command>`, copy the exact command from the launcher's own
-documentation once it has merged. Do not guess it.
+This walks through a day of runs on one box, with the commands that exist on
+`main` today. It is written for the v2 runs, and two pieces of that are not
+ready yet; they are listed in [Known gaps](#known-gaps) so you do not trip on
+them.
 
-**The order of the runs.** Validation comes before test, always. The test period
+**The order.** Validation comes before test, always, and the test period
 refuses to start without a verified freeze.
 
-1. Arm 1 on v2: validation search, freeze, then the test run.
-2. Arms 4 and 5 on v2.
+1. Arm 1: bundle, validation search, freeze, test run.
+2. Arms 4 and 5: they take their settings from the Arm 1 freeze.
 3. Compare v1 and v2. The better one carries on.
-4. The same again for the power-options version of the better model (1.1 or
-   2.1), if the plan keeps it.
+4. The same again for the power-options version of the better model, if the
+   plan keeps it.
 5. Arms 2 and 3 on the best model, if the plan keeps them.
 
 How many of these we run is decided after step 1, once the real run time is
@@ -221,57 +220,90 @@ known.
 **Time and cost.** The current estimate for the v2 validation search is about
 5 hours with 4 workers on one RTX 5090, anywhere from 3 to 13 hours depending
 on how many epochs win. At the $1 per hour ceiling that is $3 to $13, and the
-test run costs about 1.3 times what v1 did. These are estimates. The v2 launcher is built to time a pilot fit before it
-starts the search; trust that measurement over this page.
+test run costs about 1.3 times what v1 did. These are estimates. The v2
+launcher is built to time a pilot fit before it starts the search; trust that
+measurement over this page.
 
 ### Before you start the box
 
 1. Finish [Set up your Vast account](#set-up-your-vast-account-one-time).
-2. Pick `source_sha`: the full commit on `main` that contains the v2 launcher
-   and the setup scripts. The box runs that commit and nothing else.
+2. Pick `source_sha`: the full commit on `main` that has the code you will run
+   and the Vast scripts. The box runs that commit and nothing else.
 3. Edit your ignored `infra/vast/instance.json`. The example allows a
    six-hour session, which is too short for a 13-hour search. Raise
    `max_runtime_hours` to cover the longest case you accept, and check that
    `max_hourly_usd` times that many hours stays under `max_total_usd`. The
    tool refuses a config above its $100 ceiling.
-4. Decide a run name for each run, for example `v2-arm1-validation`. A name
-   cannot be used twice.
+4. Pick a run name for each run, for example `arm1-bundle`. A name cannot be
+   used twice.
 
 ### On the day
 
 1. **Rent the box.** `bash scripts/vast/session.sh up`. Read the offer, price
    and caps it prints, then answer the question. With the skill, the agent
-   shows you the same figures and waits for your yes.
-2. **Check the GPU.** `up` ends with the preflight. If it fails, stop and fix it
-   before any real run.
-3. **Start the validation search.** Run `<v2 launch command>` on the box with
-   `ABACUS_6A_DEVICE=cuda` and `ABACUS_6A_WORKERS=4`; more than 4 CUDA workers
-   adds nothing on one GPU. For anything over an hour, start it through
-   `scripts/vast/watch_run.py` ([Watch a run unattended](development.md#watch-a-run-unattended))
-   so a dropped connection or a worker failure does not end it. It prints a
+   shows you the same figures and waits for your yes. `up` ends with the GPU
+   preflight; if it fails, stop and fix it before any real run.
+2. **Build the validation bundle.** This is a headless notebook run. Set
+   `ABACUS_6A_BUNDLE` to a path the container can write (under
+   `/outputs/<run>/`), `ABACUS_6A_COMMIT` to `source_sha`, and
+   `ABACUS_6A_WORKERS=4`, then on the box:
+   `python3 scripts/vast/serve_notebook.py --root "$HOME/abacus" --execute <run>`.
+   The 2026-11-23 bundle took about 51 minutes
+   (`verification/6a-validation-run/README.md`). For anything over an hour,
+   start it through `scripts/vast/watch_run.py`
+   ([Watch a run unattended](development.md#watch-a-run-unattended)) so a
+   dropped connection or a worker failure does not end it. It prints a
    spending ceiling first; show that figure to whoever is paying and get a yes.
-4. **Watch it.** From your computer, `bash scripts/vast/session.sh costs` shows
-   spend against your caps. On the box, `tail -f ~/abacus/outputs/<run>/notebook.log`
-   shows the cell in progress and `nvidia-smi` shows the GPU. The run is done
-   when `timing.json` exists; check its exit code is 0 and that `gpu_util_mean`
-   is not near zero.
-5. **Copy it back and keep the box up.**
-   `bash scripts/vast/session.sh fetch --run <run>`. This copies the outputs to
-   `vast-outputs/<run>/` and checks the file count and size.
-6. **Check the freeze.** On your computer:
+3. **Run the validation search.** Inside the pinned runtime image, with the
+   bundle as input:
+   `python -m abacus_core.tuning run-validation --inputs <bundle> --device cuda --output <selection.json>`.
+   `--device` has no default on purpose. The same search took about 3 hours on
+   one RTX 5090 in the 2026-11-23 run. Nothing in `scripts/vast/` runs this
+   step for you yet (see Known gaps).
+4. **Freeze.** Write the freeze from the bundle and the selection:
+   `python -m abacus_core.tuning freeze --inputs <bundle> --selection <selection.json> --expect <expect.json> --mase-reference <mase.json> --benchmark-status <benchmarks.json> --freeze-id <id> --out <freeze.json>`.
+   Then check it, on your computer or the box:
    `python -m abacus_core.tuning check-freeze <freeze.json> --expect <expect.json> --require-real`.
    It must exit 0. A freeze that does not pass is not used for a test run.
-7. **Start the test run.** Same box. Set `ABACUS_6A_PERIOD=test`,
-   `ABACUS_6A_FREEZE` and `ABACUS_6A_EXPECT` to the verified freeze and its
-   expected context, as paths the container can read, and run
-   `<v2 launch command>`. Repeat step 4 and step 5 for it.
-8. **Arms 4 and 5.** Reuse the same box. Their settings come from the Arm 1
-   freeze. Use a new run name for each, and repeat steps 4 and 5.
+5. **Copy back and keep the box up.**
+   `bash scripts/vast/session.sh fetch --run <run>` copies the outputs to
+   `vast-outputs/<run>/` and checks the file count and size. Do this after
+   every run.
+6. **Run the test.** Same box. Set `ABACUS_6A_FULL=1`, `ABACUS_6A_PERIOD=test`,
+   `ABACUS_6A_DEVICE=cuda`, `ABACUS_6A_WORKERS=4` (more than 4 CUDA workers adds
+   nothing on one GPU), and `ABACUS_6A_FREEZE` and `ABACUS_6A_EXPECT` to the
+   verified freeze and its expected context, as paths the container can read.
+   Start it the same way as step 2 with a new run name. Repeat step 5.
+7. **Watch it.** From your computer, `bash scripts/vast/session.sh costs` shows
+   spend against your caps. On the box,
+   `tail -f ~/abacus/outputs/<run>/notebook.log` shows the cell in progress and
+   `nvidia-smi` shows the GPU. The run is done when `timing.json` exists; check
+   its exit code is 0 and that `gpu_util_mean` is not near zero.
+8. **Arms 4 and 5.** Reuse the same box and a new run name for each. Their
+   settings come from the Arm 1 freeze.
 9. **Between runs, leave the box up.** Stopping hands the GPU to other renters,
    and getting it back can take hours or never happen.
 10. **End of the day.** Make sure every run is copied back and checked, then
     `bash scripts/vast/session.sh down --run <last-run> --destroy`. Run
     `session.sh costs` once more and write down the total.
+
+### Known gaps
+
+These are the pieces the steps above cannot do yet. Check whether they are
+closed before you rely on this page for the v2 runs.
+
+- **No script runs the tuning commands on the box.** `serve_notebook.py
+  --execute` runs the notebook only, with no network, so steps 3 and 4 need a
+  `docker run` of the pinned runtime image by hand, with the staged source
+  mounted read-only and an output directory mounted writable, the way
+  `serve_notebook.py` mounts them. A small helper that reuses
+  `serve_notebook.py`'s container settings would close this.
+- **The v2 launcher has no command-line entry point.** In the v2 pull request
+  it is a Python function (`run_v2_validation` in `v2_launch.py`), and the
+  notebook cell that should call it does not run yet. Until the v2 change
+  adds an entry point and merges, there is no v2 command to put in step 3;
+  steps 3 and 4 above are the v1 commands. Take the v2 command from that
+  change's documentation once it merges, and update this page.
 
 ### Afterwards
 
