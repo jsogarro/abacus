@@ -5970,6 +5970,12 @@ a freeze.
 Validation and test launchers for v1.1 and v2.1. Wired; this PR does not call
 them on real folds.
 
+The notebook import guard lists `power_registry` and `power_launch` by exact
+module name, as it does `v2_registry` and `v2_launch`. Importing them does no
+I/O or fitting; explicit launcher calls can write the artifacts described
+below. This does not admit other `tuning` modules. Synthetic import cases in
+`notebook/tests/test_starter_notebook.py` check both static and runtime guards.
+
 - `class V11Selection(plan_digest, registry_digest, device, neural_stage,
   cross_new, winners)`, `class V21Selection(v2, floor_cross, winners)`
 - `report_v11_budget(*, seconds_per_fit, n_fits, workers=4)`,
