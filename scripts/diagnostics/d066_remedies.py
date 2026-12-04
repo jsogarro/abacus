@@ -14,7 +14,7 @@ from __future__ import annotations
 import argparse
 from collections.abc import Callable, Mapping, Sequence
 import csv
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 import hashlib
 import json
@@ -1968,9 +1968,14 @@ def _fit_one_remedy_cell(
             raise RuntimeError(f"E3 trained full baseline drifted from frozen A-prime for {fold.kind}_seed{seed}")
     else:
         raise ValueError(f"unsupported remedy {remedy!r}")
-    if not np.array_equal(fit.pred_ols_start, bundle.pred_ols_start[pair]):
+    frozen_ols = bundle.pred_ols_start[pair]
+    # Float32 head evaluation varies by CPU kernel (observed max drift: 4.77e-7).
+    # Keep the published denominator exact after checking numerical parity.
+    if fit.pred_ols_start.shape != frozen_ols.shape or not np.allclose(
+        fit.pred_ols_start, frozen_ols, rtol=0, atol=1e-6, equal_nan=False,
+    ):
         raise RuntimeError(f"{remedy} OLS-start prediction drifted from frozen A-prime for {fold.kind}_seed{seed}")
-    return fit
+    return replace(fit, pred_ols_start=frozen_ols.copy())
 
 
 def _run_e_cells(

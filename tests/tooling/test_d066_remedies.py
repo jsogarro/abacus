@@ -329,6 +329,45 @@ class FoldInitParityAndProductionUseTests(unittest.TestCase):
                     )
 
 
+class FrozenOlsParityTests(unittest.TestCase):
+    def test_roundoff_uses_frozen_denominator_but_material_drift_is_rejected(self) -> None:
+        syn.configure_cpu()
+        with tempfile.TemporaryDirectory() as td:
+            spec = rem.ERunSpec(
+                provenance=_make_provenance(Path(td)),
+                conditions=("noise",), seeds=(0,), cfg=syn.FitConfig(epochs=2),
+            )
+            fold = syn.make_fold(0, "noise", n_train=24, n_test=16)
+            fit = rem.fit_e1(fold, 0, spec.cfg)
+            frozen = fit.pred_ols_start.copy()
+            pair = ("noise", 0)
+            bundle = rem._FoldBaselineBundle(
+                folds={pair: fold}, fingerprints={"noise_seed0": syn.fold_fingerprint(fold)},
+                y_test={pair: fold.y_test}, pred_ols_start={pair: frozen},
+                pred_full_baseline={pair: frozen.copy()}, pred_oracle={pair: fit.pred_oracle},
+            )
+            for remedy, fitter in (("E1", "fit_e1"), ("E3", "fit_e3")):
+                with self.subTest(remedy=remedy):
+                    rounded = dataclasses.replace(fit, remedy=remedy, pred_ols_start=frozen + 5e-7)
+                    with mock.patch.object(rem, fitter, return_value=rounded):
+                        checked = rem._fit_one_remedy_cell(remedy, fold, 0, spec, bundle)
+                    np.testing.assert_array_equal(checked.pred_ols_start, frozen)
+                    self.assertFalse(np.shares_memory(checked.pred_ols_start, frozen))
+                    self.assertIs(checked.pred_remedy, rounded.pred_remedy)
+                    cell = rem._build_cell_result(checked, fold, bundle.pred_full_baseline[("noise", 0)], 0.0)
+                    self.assertEqual(cell.mse_ols_start, bc._mse(frozen, fold.y_test))
+
+                    for bad in (frozen + 2e-6, frozen[:1], frozen[:, None],
+                                np.full_like(frozen, np.nan), np.full_like(frozen, np.inf)):
+                        with self.subTest(shape=bad.shape, first=bad.flat[0]):
+                            drifted = dataclasses.replace(rounded, pred_ols_start=bad)
+                            with (
+                                mock.patch.object(rem, fitter, return_value=drifted),
+                                self.assertRaisesRegex(RuntimeError, "OLS-start prediction drifted"),
+                            ):
+                                rem._fit_one_remedy_cell(remedy, fold, 0, spec, bundle)
+
+
 class TrainingOnlyRidgeAndPerturbationInvarianceTests(unittest.TestCase):
     def test_e3_ridge_receives_training_rows_only(self) -> None:
         syn.configure_cpu()
