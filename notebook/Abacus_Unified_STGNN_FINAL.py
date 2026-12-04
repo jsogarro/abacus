@@ -7457,9 +7457,9 @@ print(t6b25_status)
 
 # 6b.ATTRIBUTION-run: the read-only PR-8.3 attribution of Arm 1 against the Arm 4 and Arm 5 graph controls
 # (#87, plan 3); off unless ABACUS_6B_ATTRIBUTION=1. It reads the three saved test panels -- Arm 1's under
-# ABACUS_6A_ARM1_ROOTS and the controls' under the control root (ABACUS_6B_ROOT, default ABACUS_6A_ROOT) -- and the rewire report the
-# control run wrote there. It fits nothing, needs no GPU, runs no Phase 3 Granger and writes one JSON artifact
-# under the control root.
+# ABACUS_6A_ARM1_ROOTS and the controls' under ABACUS_6B_ROOT (default ABACUS_6A_ROOT) -- and the rewire
+# report the control run wrote there. Set ABACUS_6B_ATTRIBUTION_OUT to a new JSON file outside the input
+# roots, in an existing directory. The cell fits nothing, needs no GPU and runs no Phase 3 Granger.
 import dataclasses
 import json
 import os
@@ -7475,15 +7475,26 @@ from abacus_core.tuning.oos import load_authority
 
 if os.environ.get("ABACUS_6B_ATTRIBUTION") != "1":
     print("6b.ATTRIBUTION: skipped; set ABACUS_6B_ATTRIBUTION=1 with ABACUS_6A_ARM1_ROOTS, ABACUS_6B_ROOT or ABACUS_6A_ROOT, "
-          "ABACUS_6A_FREEZE and ABACUS_6A_EXPECT after the control run has written rewire_report.json")
+          "ABACUS_6A_FREEZE, ABACUS_6A_EXPECT and ABACUS_6B_ATTRIBUTION_OUT after the control run has written rewire_report.json")
 else:
     t6b_root_name = "ABACUS_6B_ROOT" if os.environ.get("ABACUS_6B_ROOT") else "ABACUS_6A_ROOT"   # a recorded control run, as in 6b.2.1
-    t6b_attribution_missing = [name for name in (t6b_root_name, "ABACUS_6A_FREEZE", "ABACUS_6A_EXPECT")
+    t6b_attribution_missing = [name for name in (t6b_root_name, "ABACUS_6A_FREEZE", "ABACUS_6A_EXPECT", "ABACUS_6B_ATTRIBUTION_OUT")
                                if not os.environ.get(name)]
     if t6b_attribution_missing:
         raise RuntimeError(f"STOP-6B-ATTRIBUTION: set {t6b_attribution_missing}")
     t6b_handoff = resolve_arm1_handoff(require_roots=True)             # ABACUS_6A_ARM1_ROOTS has no default
     t6b_control_root = Path(os.environ[t6b_root_name])
+    t6b_attribution_path = Path(os.environ["ABACUS_6B_ATTRIBUTION_OUT"])
+    t6b_attribution_dir = t6b_attribution_path.parent.resolve(strict=True)
+    t6b_attribution_dir_stat = t6b_attribution_dir.stat()
+    t6b_attribution_ancestors = (t6b_attribution_dir_stat, *(parent.stat() for parent in t6b_attribution_dir.parents))
+    for t6b_input_root in (t6b_control_root, *t6b_handoff.roots):
+        try:
+            t6b_input_stat = t6b_input_root.stat()
+        except FileNotFoundError:
+            continue
+        if any(os.path.samestat(t6b_input_stat, ancestor) for ancestor in t6b_attribution_ancestors):
+            raise RuntimeError("STOP-6B-ATTRIBUTION: ABACUS_6B_ATTRIBUTION_OUT must be outside the input roots")
     t6b_freeze, _ = load_authority(os.environ["ABACUS_6A_FREEZE"], os.environ["ABACUS_6A_EXPECT"])
     t6b_rewire_path = t6b_control_root / "rewire_report.json"
     if not t6b_rewire_path.is_file():
@@ -7545,8 +7556,17 @@ else:
                 for pair in t6b_case.pairs)
             t6b_gate = "" if t6b_case.gate is None else f" gate={t6b_case.gate}"
             print(f"6b.ATTRIBUTION {t6b_variant.label}: {t6b_case.case} h={t6b_case.horizon}{t6b_gate} [{t6b_pairs}]")
-    t6b_attribution_path = t6b_control_root / "attribution.json"
-    t6b_attribution_path.write_text(json.dumps(dataclasses.asdict(t6b_report), indent=2, sort_keys=True) + "\n")
+    t6b_attribution_json = json.dumps(dataclasses.asdict(t6b_report), indent=2, sort_keys=True) + "\n"
+    # Evaluation may outlast the destination pathname. Create the report in the directory we validated.
+    t6b_dir_fd = os.open(t6b_attribution_dir, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        if not os.path.samestat(t6b_attribution_dir_stat, os.fstat(t6b_dir_fd)):
+            raise RuntimeError("STOP-6B-ATTRIBUTION: the attribution output directory changed")
+        t6b_file_fd = os.open(t6b_attribution_path.name, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666, dir_fd=t6b_dir_fd)
+        with os.fdopen(t6b_file_fd, "w", encoding="utf-8") as t6b_attribution_file:
+            t6b_attribution_file.write(t6b_attribution_json)
+    finally:
+        os.close(t6b_dir_fd)
     print("6b.ATTRIBUTION: wrote", t6b_attribution_path, "with", len(t6b_degenerate_keys), "degenerate and",
           len(t6b_report.low_change_keys), "low-change keys")
 
