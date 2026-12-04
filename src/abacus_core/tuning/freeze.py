@@ -1968,6 +1968,39 @@ class FreezeCheck:
         return "FAIL: " + "; ".join(self.reasons)
 
 
+def _is_pass2_winner_floor_cross(
+    item: CellFreeze,
+    allowed: tuple[str, ...],
+    cid: str,
+    *,
+    layers: int,
+    lags: int,
+    hidden: int,
+    dropout: float,
+    lam: float,
+) -> bool:
+    """A power-screen floor row is only the Pass 2 winner's ``-G15`` or ``-G20``."""
+    from .power_registry import floor_cross_ids
+    from .v2_registry import pass2_id as _pass2_id
+
+    try:
+        g30 = _pass2_id(
+            rgat_layers=layers, lags=lags, hidden=hidden, dropout=dropout,
+            lam=lam, df_floor=INITIAL_DF_FLOOR,
+        )
+        crossed = floor_cross_ids(g30)
+    except ContractViolation:
+        return False
+    pass2_rows = tuple(row for row in item.selection.evaluations if row.candidate_id in allowed)
+    if not pass2_rows:
+        return False
+    try:
+        pass2_winner = select_min_mse(pass2_rows)
+    except ContractViolation:
+        return False
+    return g30 == pass2_winner and cid in crossed
+
+
 def _check_v2_cell(
     item: CellFreeze,
     expected: ExpectedContext,
@@ -2029,20 +2062,18 @@ def _check_v2_cell(
         allowed = expected.v2_pass2_ids.get((item.cell.horizon, item.cell.supervision))
         cid = item.selected_candidate_id
         in_table = allowed is not None and cid in allowed
-        if not in_table and expected.variant is not None and expected.variant.screen == "power" and allowed is not None:
-            from .v2_registry import pass2_id as _pass2_id
-
-            try:
-                g30 = _pass2_id(
-                    rgat_layers=layers, lags=lags, hidden=hidden, dropout=dropout, lam=lam, df_floor=30,
+        power = expected.variant is not None and expected.variant.screen == "power"
+        if not in_table and power and allowed is not None:
+            if _is_pass2_winner_floor_cross(
+                item, allowed, cid,
+                layers=layers, lags=lags, hidden=hidden, dropout=dropout, lam=lam,
+            ):
+                in_table = True
+            else:
+                reasons.append(
+                    f"{cell_id}: {cid!r} is not the -G15 or -G20 row of the Pass 2 winner"
                 )
-            except ContractViolation:
-                g30 = None
-            in_table = (
-                g30 is not None
-                and g30 in allowed
-                and g30 in item.selection.candidate_ids
-            )
+                in_table = True
         if not in_table:
             reasons.append(
                 f"{cell_id}: {cid!r} is not in the v2 Pass 2 table"

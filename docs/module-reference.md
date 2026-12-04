@@ -2469,7 +2469,7 @@ machine. It imports `tcn`, `training`, `ar_skip`, `seeding`, `timing` and
   for v1; v2 adds `network`, `lags`, `weight_decay` and `rgat_layers`;
   `screen="power"` adds `"screen": "power"` and `"original"` stays out of the
   dict so v1/v2 `config_id`s are unchanged. `run_matrix` refuses a mix of
-  networks and a mix of screens.
+  screens. Mixed networks on one screen stay allowed.
 - `enumerate_runs(*, horizons, fold_ids, arms=("arm1",), seeds=SEEDS,
   cases=CASES, lam=LAMBDA, lr=..., hidden=..., dropout=..., epochs=...,
   short_lag_count=..., volatility_window=..., df_floor=DF_FLOOR) ->

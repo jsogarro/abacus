@@ -176,15 +176,22 @@ class SpecTests(unittest.TestCase):
         self.assertTrue(all(r.network == "v1" and r.lags is None for r in runs))
         self.assertEqual(len(runs), 10)
 
-    def test_run_matrix_refuses_a_mix_of_networks(self):
+    def test_run_matrix_allows_a_mix_of_networks(self):
         v1 = RunSpec(case="cpi_only", arm="arm1", horizon=1, fold_id=0, seed=0, lam=0.0)
         v2 = RunSpec(
             case="cpi_only", arm="arm1", horizon=1, fold_id=0, seed=0, lam=0.0,
             network="v2", hidden=8, lr=0.003, dropout=0.0, epochs=20,
             lags=3, weight_decay=0.1, rgat_layers=1,
         )
-        with self.assertRaisesRegex(ValueError, "mix of networks"):
-            run_matrix((v1, v2), lambda key: None)  # type: ignore[arg-type, return-value]
+
+        class Sentinel(Exception):
+            pass
+
+        def inputs_for(_key: object) -> object:
+            raise Sentinel
+
+        with self.assertRaises(Sentinel):
+            run_matrix((v1, v2), inputs_for)  # type: ignore[arg-type]
 
 
 class CheckpointTests(unittest.TestCase):

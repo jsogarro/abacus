@@ -524,8 +524,37 @@ class V21FreezeRoundTripTests(unittest.TestCase):
         self.assertEqual({spec.network for spec in specs}, {"v2"})
         self.assertEqual({spec.df_floor for spec in specs}, {15})
 
+    def test_floor_cross_of_a_non_winner_is_refused(self) -> None:
+        from abacus_core.tuning.freeze_build import FreezeBuildError
 
-class LauncherWriteTests(unittest.TestCase):
+        selection = self._selection()
+        cells = selection["selections"]
+        assert isinstance(cells, list)
+        for entry in cells:
+            assert isinstance(entry, dict)
+            lam = float(entry["lambda_weight"])  # type: ignore[arg-type]
+            other = pass2_id(
+                rgat_layers=1, lags=6, hidden=8, dropout=0.0, lam=lam, df_floor=INITIAL_DF_FLOOR,
+            )
+            other_g15, _other_g20 = floor_cross_ids(other)
+            trace = entry["trace"]
+            assert isinstance(trace, list)
+            trace.append({"candidate_id": other_g15, "loss": 0.1, "complete": True, "eligible": True})
+            entry["candidate_id"] = other_g15
+            entry["neural_id"] = other_g15
+            entry["df_floor"] = 15
+        selection.pop(SELECTION_SEAL_FIELD, None)
+        selection[SELECTION_SEAL_FIELD] = selection_seal(selection)
+        path = self.root / "selection-nonwinner.json"
+        path.write_bytes((json.dumps(selection, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        write_selection_receipt(path, STARTED)
+        with self.assertRaises(FreezeBuildError) as refused:
+            build_freeze(
+                self.bundle, selection, self.expected,
+                freeze_id="registered-validation-2026-12-v2.1", mase_reference=MASE,
+                allow_unregistered_device=True, selection_path=path,
+            )
+        self.assertIn("not the -G15 or -G20 row of the Pass 2 winner", str(refused.exception))
     def test_v21_budget_hours_cover_pass2_and_the_floor_cross(self) -> None:
         import inspect
 
