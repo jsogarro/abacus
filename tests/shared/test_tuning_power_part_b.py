@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -93,16 +95,21 @@ def _pairs_of(graph: FoldGraph, nodes: tuple[str, ...]) -> tuple[tuple[str, str]
     return tuple((nodes[source], nodes[target]) for source, target in graph.edge_index.t().tolist())
 
 
-def records_for(inputs: CanonicalInputs) -> tuple[GraphRecord, ...]:
+def records_for(inputs: CanonicalInputs) -> tuple[PowerGraphRecord, ...]:
     nodes = tuple(inputs.node_ids)
     return tuple(
-        GraphRecord(
+        PowerGraphRecord(
             floor=floor, fold_id=fold_id, horizon=horizon, reference="synthetic", row_count=12,
-            node_set=nodes, candidates=edges, tested=edges, excluded=(), family_size=len(edges),
-            p_raw={pair: 0.01 for pair in edges}, q_bh={pair: 0.05 for pair in edges},
-            raw_survivors=edges, n_by=len(edges), n_bh_F=len(edges), fallback=False,
-            fallback_edges=(), final_edges=edges, estimator="ols", lag_order=1,
-            cpi_in_degree=sum(1 for _s, t in edges if t == nodes[0]), isolated_nodes=(),
+            node_set=nodes, tested=edges, family_size=len(edges),
+            relation_0=edges, relation_1=(), fallback=False, estimator="ols", lag_order=1,
+            n_obs=(240,) * len(edges),
+            edge_index=EdgeIndex(
+                key=EdgeKey(arm="arm1", horizon=horizon, fold_id=fold_id, n_nodes=len(nodes)),
+                node_ids=nodes, edge_index=inputs.graphs[(horizon, fold_id, floor)].edge_index,
+                edge_type=inputs.graphs[(horizon, fold_id, floor)].edge_type,
+                edge_weight=torch.ones(len(edges)),
+            ),
+            candidate_digest="a" * 64, raw_digest="b" * 64, final_digest="c" * 64,
         )
         for horizon, fold_id, floor in sorted(inputs.graphs)
         for edges in (_pairs_of(inputs.graphs[(horizon, fold_id, floor)], nodes),)
@@ -293,6 +300,159 @@ class FoldGraphRelationTests(unittest.TestCase):
         )
         zeros = fold_graph_from_record(original, nodes)
         self.assertEqual(zeros.edge_type.tolist(), [0])
+
+
+class PowerLauncherBoundaryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.inputs = SyntheticProvider(periods=120, train_months=36, horizons=(1,)).canonical_inputs
+        self.records = records_for(self.inputs)
+        self.graph = self.records[0]
+
+    def test_bundle_screen_roundtrip_and_record_type_rejection(self) -> None:
+        from abacus_core.tuning.bundle import BundleError, load_bundle
+        from abacus_core.tuning.power_launch import _prepare_power_bundle
+        from abacus_core.experiment_contracts import ContractViolation
+
+        path = self.root / "power"
+        write_bundle(self.inputs, self.records, path, code_commit=COMMIT,
+                     project_root=PROJECT_ROOT, screen="power")
+        bundle = load_bundle(path)
+        self.assertEqual(bundle.screen, "power")
+        arguments = {
+            "bundle_out": None, "bundle_inputs": None, "bundle_records": None,
+            "code_commit": None, "project_root": None,
+        }
+        self.assertIs(_prepare_power_bundle(bundle, **arguments), bundle)
+        with self.assertRaisesRegex(ContractViolation, "power-screen bundle"):
+            _prepare_power_bundle(replace(bundle, screen="original"), **arguments)
+        with self.assertRaisesRegex(BundleError, "record type"):
+            write_bundle(self.inputs, self.records, self.root / "original",
+                         code_commit=COMMIT, project_root=PROJECT_ROOT)
+        original = GraphRecord(
+            floor=self.graph.floor, fold_id=self.graph.fold_id, horizon=1,
+            reference="synthetic", row_count=12, node_set=self.graph.node_set,
+            candidates=(), tested=(), excluded=(), family_size=0, p_raw={}, q_bh={},
+            raw_survivors=(), n_by=0, n_bh_F=0, fallback=False,
+            fallback_edges=(), final_edges=(), estimator="ols", lag_order=1,
+            cpi_in_degree=0, isolated_nodes=self.graph.node_set,
+        )
+        with self.assertRaisesRegex(BundleError, "record type"):
+            write_bundle(self.inputs, (original,), self.root / "mislabeled",
+                         code_commit=COMMIT, project_root=PROJECT_ROOT, screen="power")
+        self.assertFalse((self.root / "mislabeled").exists())
+
+    def test_retry_preserves_selection_receipt_and_freeze(self) -> None:
+        from abacus_core.experiment_contracts import ContractViolation
+        from abacus_core.tuning.power_launch import _commit_recorded_selection
+
+        destinations = tuple(self.root / name for name in ("selection.json", "selection.json.sha256", "freeze.json"))
+        for existing in destinations:
+            with self.subTest(existing=existing.name):
+                existing.write_bytes(b"original evidence")
+                with self.assertRaisesRegex(ContractViolation, "already exists"), mock.patch(
+                    "abacus_core.tuning.power_launch.build_freeze",
+                ) as build:
+                    _commit_recorded_selection(
+                        {}, selection_path=destinations[0], freeze_path=destinations[2],
+                        freeze_id=FREEZE_ID, bundle=None, expected=None, mase_reference=MASE,
+                        benchmarks=(), allow_unregistered_device=True,
+                    )
+                build.assert_not_called()
+                self.assertEqual(existing.read_bytes(), b"original evidence")
+                self.assertTrue(all(not path.exists() for path in destinations if path != existing))
+                existing.unlink()
+
+    def _launch(self, *, mutate=None, graph_mutate=None, distinct=False):
+        from abacus_core.tuning.power_launch import run_v11_test
+
+        graph = self.graph
+        specs = tuple(
+            RunSpec(case=case, arm="arm1", horizon=1, fold_id=graph.fold_id, seed=101,
+                    lam=0.0 if case == "cpi_only" else 0.5,
+                    df_floor=floor, short_lag_count=lag, screen="power")
+            for case, floor, lag in (
+                ("cpi_only", 15, 3), ("forecast_all", 20 if distinct else 15, 6 if distinct else 3),
+            )
+        )
+        frozen = SimpleNamespace(cells=tuple(
+            SimpleNamespace(cell=SimpleNamespace(horizon=1, supervision=spec.case),
+                            selected=SimpleNamespace(df_floor=spec.df_floor)) for spec in specs
+        ))
+        seen = []
+
+        def build(horizon, fold_id, floor):
+            result = replace(graph, horizon=horizon, fold_id=fold_id, floor=floor,
+                             n_obs=(240,) * len(graph.tested))
+            return result if graph_mutate is None else graph_mutate(result)
+
+        def inputs(spec):
+            edges = fold_graph_from_record(build(1, graph.fold_id, spec.df_floor), graph.node_set)
+            result = SimpleNamespace(
+                horizon=1, fold=SimpleNamespace(fold_id=graph.fold_id), arm="arm1",
+                df_floor=spec.df_floor, node_ids=graph.node_set,
+                edge_index=edges.edge_index, edge_type=edges.edge_type,
+                head_lags=spec.short_lag_count,
+            )
+            return result if mutate is None else mutate(result)
+
+        def matrix(batch, callback, *_args, **_kwargs):
+            self.assertTrue((self.root / "oos" / "power-test-graph-manifest.json").exists())
+            for spec in batch:
+                fitted = callback((spec.horizon, spec.fold_id, spec.arm))
+                self.assertEqual(fitted.df_floor, spec.df_floor)
+                self.assertEqual(fitted.head_lags, spec.short_lag_count)
+                seen.append(spec.case)
+            return tuple(spec.case for spec in batch)
+
+        with mock.patch("abacus_core.tuning.power_launch.load_frozen", return_value=frozen), \
+                mock.patch("abacus_core.tuning.cli.expected_context"), \
+                mock.patch("abacus_core.tuning.power_launch.require_frozen"), \
+                mock.patch("abacus_core.tuning.power_launch.require_test_graph_access"), \
+                mock.patch("abacus_core.tuning.oos.frozen_specs", return_value=specs), \
+                mock.patch("abacus_core.tuning.oos.run_frozen_matrix", side_effect=matrix) as run:
+            results = run_v11_test(
+                "synthetic-freeze", "synthetic-expect", {1: (graph.fold_id,)},
+                mock.Mock(side_effect=AssertionError("legacy callback must not run")),
+                cases=("cpi_only", "forecast_all"), output_root=self.root / "oos",
+                screen_n_obs={(1, graph.fold_id): 240}, build_test_graph=build,
+                inputs_for_spec=inputs,
+            )
+        self.assertEqual(results, ("cpi_only", "forecast_all"))
+        self.assertEqual(seen, ["cpi_only", "forecast_all"])
+        self.assertEqual(run.call_count, 2 if distinct else 1)
+
+    def test_two_cases_with_distinct_floors_and_heads_run_in_separate_batches(self) -> None:
+        self._launch(distinct=True)
+
+    def test_matching_graph_is_used_by_both_cases(self) -> None:
+        self._launch()
+
+    def test_fitted_graph_divergence_is_rejected(self) -> None:
+        from abacus_core.experiment_contracts import ContractViolation
+
+        for field, value in (
+            ("edge_index", torch.zeros((2, 0), dtype=torch.int64)),
+            ("edge_type", torch.full_like(self.inputs.graphs[(1, self.graph.fold_id, self.graph.floor)].edge_type, 1)),
+            ("df_floor", 30), ("horizon", 6), ("arm", "arm2"),
+        ):
+            with self.subTest(field=field):
+                def mutate(inputs, field=field, value=value):
+                    setattr(inputs, field, value)
+                    return inputs
+
+                with self.assertRaisesRegex(ContractViolation, "do not match"):
+                    self._launch(mutate=mutate)
+                (self.root / "oos" / "power-test-graph-manifest.json").unlink()
+
+    def test_manifest_graph_with_wrong_fold_is_rejected(self) -> None:
+        from abacus_core.experiment_contracts import ContractViolation
+
+        with self.assertRaisesRegex(ContractViolation, "test graph identity"):
+            self._launch(graph_mutate=lambda graph: replace(graph, fold_id=graph.fold_id + 1))
+        self.assertFalse((self.root / "oos" / "power-test-graph-manifest.json").exists())
 
 
 class V11FreezeRoundTripTests(unittest.TestCase):

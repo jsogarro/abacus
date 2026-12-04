@@ -6,6 +6,7 @@ and the per-key seeding against D-082 (a pair's p-value must not depend on worke
 """
 import hashlib
 import unittest
+from unittest import mock
 
 import numpy as np
 import statsmodels.api as sm
@@ -155,9 +156,15 @@ class DependentWildHacTests(unittest.TestCase):
         self.assertAlmostEqual(p_null * (wb.WILD_B + 1), round(p_null * (wb.WILD_B + 1)), places=6)
 
         y_alt, X_alt = hac_pair(2, 2.0)
-        _stat, p_alt = wb.dependent_wild_hac_pvalue(
-            y_alt, X_alt, self.CAUSE, "alt", horizon=self.HORIZON,
-        )
+        with mock.patch.object(
+            wb, "_dependent_multipliers_batch", wraps=wb._dependent_multipliers_batch,
+        ) as multipliers:
+            _stat, p_alt = wb.dependent_wild_hac_pvalue(
+                y_alt, X_alt, self.CAUSE, "alt", horizon=self.HORIZON,
+            )
+        self.assertEqual(sum(call.args[3] for call in multipliers.call_args_list), wb.WILD_B_EXTENDED)
+        self.assertTrue(all(call.args[2] is multipliers.call_args_list[0].args[2]
+                            for call in multipliers.call_args_list))
         self.assertLess(p_alt, 0.01)
         self.assertAlmostEqual(p_alt * (wb.WILD_B_EXTENDED + 1), round(p_alt * (wb.WILD_B_EXTENDED + 1)), places=6)
 

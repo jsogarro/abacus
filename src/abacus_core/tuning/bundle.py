@@ -141,6 +141,7 @@ class LoadedBundle:
     inputs: CanonicalInputs
     manifest: BundleManifest
     graph_digests: Mapping[tuple[int, int, int], BundleDigests]
+    screen: str = "original"
 
 
 def _canonical_json(value: object) -> bytes:
@@ -441,6 +442,8 @@ def write_bundle(
         raise BundleError(f"screen must be 'original' or 'power', got {screen!r}")
     by_key: dict[tuple[int, int, int], GraphRecord | PowerGraphRecord] = {}
     for record in records:
+        if isinstance(record, PowerGraphRecord) != (screen == "power"):
+            raise BundleError(f"graph record type does not match screen {screen!r}")
         key = (int(record.horizon), int(record.fold_id), int(record.floor))
         if key in by_key:
             raise BundleError(f"two graph records for {key}")
@@ -671,6 +674,9 @@ def load_bundle(path: str | Path) -> LoadedBundle:
         raise BundleError(f"the bundle holds files its manifest does not name: {unlisted}")
 
     index = json.loads((target / INDEX).read_bytes())
+    screen = index.get("screen", "original")
+    if screen not in ("original", "power"):
+        raise BundleError(f"unknown bundle screen {screen!r}")
     grid = pd.PeriodIndex([str(period) for period in index["grid"]], freq="M")
     nodes = tuple(str(name) for name in index["node_ids"])
 
@@ -777,7 +783,7 @@ def load_bundle(path: str | Path) -> LoadedBundle:
             f"the bundle's label bound is {inputs.label_bound}, not the approved "
             f"{VALIDATION_LABEL_BOUND}"
         )
-    return LoadedBundle(inputs=inputs, manifest=manifest, graph_digests=digests)
+    return LoadedBundle(inputs=inputs, manifest=manifest, graph_digests=digests, screen=screen)
 
 
 def graph_digest_for(bundle: LoadedBundle, horizon: int, floor: int, kind: str) -> str:

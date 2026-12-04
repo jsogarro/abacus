@@ -20,9 +20,9 @@ from typing import Final
 
 from ..experiment_contracts import ContractViolation
 from ..timing import FoldWindow
-from ..model.run_specs import budget_hours
-from ..model.walkforward import FitResult as WalkFit, FoldInputs, RunKey
-from .bundle import LoadedBundle, load_bundle, write_bundle
+from ..model.run_specs import RunSpec, budget_hours
+from ..model.walkforward import FitResult as WalkFit, FoldInputs, RunKey, batches_for_shared_inputs
+from .bundle import LoadedBundle, fold_graph_from_record, load_bundle, write_bundle
 from .candidate_ids import profile_lambda
 from .freeze import (
     BenchmarkFreeze,
@@ -34,7 +34,9 @@ from .freeze import (
     require_test_graph_access,
     write_freeze,
 )
-from .freeze_build import SELECTION_SEAL_FIELD, build_freeze, selection_seal, write_selection_receipt
+from .freeze_build import (
+    SELECTION_SEAL_FIELD, build_freeze, selection_receipt_path, selection_seal, write_selection_receipt,
+)
 from .graph import GraphRecord
 from .power_registry import (
     POWER_SCREEN,
@@ -205,6 +207,8 @@ def _prepare_power_bundle(
         return load_bundle(bundle_out)
     if bundle is None:
         raise ContractViolation("the launcher needs a power bundle, or the inputs to write one")
+    if bundle.screen != POWER_SCREEN:
+        raise ContractViolation("the launcher requires a power-screen bundle")
     return bundle
 
 
@@ -243,8 +247,11 @@ def _commit_recorded_selection(
     allow_unregistered_device: bool,
 ) -> FreezeRecord:
     """Seal the selection, write its receipt, then ``build_freeze`` and ``write_freeze``."""
-    document[SELECTION_SEAL_FIELD] = selection_seal(document)
     path = Path(selection_path)
+    for destination in (path, selection_receipt_path(path), Path(freeze_path)):
+        if destination.exists() or destination.is_symlink():
+            raise ContractViolation(f"{destination} already exists; use fresh selection and freeze paths")
+    document[SELECTION_SEAL_FIELD] = selection_seal(document)
     payload = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
     path.write_bytes(payload)
     started = document.get("started_at_utc")
@@ -530,7 +537,7 @@ def _write_power_test_manifest(
     output_root: str | Path,
     *,
     cases: Sequence[str],
-) -> Path:
+) -> dict[tuple[int, int, int], PowerGraphRecord]:
     """Gate on ``n_obs`` before any p-value, then build the 240-month graphs and write the manifest."""
     missing = [
         (horizon, fold_id)
@@ -547,6 +554,7 @@ def _write_power_test_manifest(
                 f"horizon {horizon} median MDE {report.median_mde:.4f} is not below {report.mde_ceiling}"
             )
     rows: list[dict[str, object]] = []
+    graphs: dict[tuple[int, int, int], PowerGraphRecord] = {}
     for horizon, folds in sorted(fold_ids.items()):
         floors = sorted({
             item.selected.df_floor
@@ -560,6 +568,11 @@ def _write_power_test_manifest(
         for fold_id in folds:
             for floor in floors:
                 graph = build_test_graph(horizon, fold_id, floor)
+                if not isinstance(graph, PowerGraphRecord) or (
+                    graph.horizon, graph.fold_id, graph.floor
+                ) != (horizon, fold_id, floor):
+                    raise ContractViolation("test graph identity does not match the requested horizon, fold and floor")
+                graphs[(horizon, fold_id, floor)] = graph
                 gated = int(screen_n_obs[(horizon, fold_id)])
                 tested = tuple(int(value) for value in graph.n_obs)
                 if set(tested) != {gated}:
@@ -576,7 +589,7 @@ def _write_power_test_manifest(
     if path.exists():
         raise ContractViolation(f"{path} already exists")
     path.write_text(json.dumps(rows, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    return path
+    return graphs
 
 
 def _power_test(
@@ -594,6 +607,7 @@ def _power_test(
     output_root: str | Path,
     screen_n_obs: Mapping[tuple[int, int], int],
     build_test_graph: Callable[[int, int, int], PowerGraphRecord],
+    inputs_for_spec: Callable[[RunSpec], FoldInputs] | None = None,
 ) -> tuple[WalkFit, ...]:
     from .cli import expected_context
     from .oos import frozen_specs, run_frozen_matrix
@@ -602,13 +616,42 @@ def _power_test(
     expected = expected_context(expect_path, variant=variant, v1_freeze_path=v1_freeze_path)
     require_frozen(record, expected)
     require_test_graph_access(record, expected)
-    _write_power_test_manifest(
+    specs = frozen_specs(record, fold_ids, cases=cases, arms=arms)
+    batches = batches_for_shared_inputs(specs)
+    if len(batches) > 1 and inputs_for_spec is None:
+        raise ContractViolation("different frozen floors or heads require inputs_for_spec")
+    graphs = _write_power_test_manifest(
         record, fold_ids, screen_n_obs, build_test_graph, output_root, cases=cases,
     )
-    specs = frozen_specs(record, fold_ids, cases=cases, arms=arms)
-    return run_frozen_matrix(
-        specs, inputs_for, record, expected, workers=workers, device=device,
-    )
+
+    def checked_inputs(spec: RunSpec) -> FoldInputs:
+        key = (spec.horizon, spec.fold_id, spec.arm)
+        inputs = inputs_for(key) if inputs_for_spec is None else inputs_for_spec(spec)
+        horizon, fold_id, arm = key
+        graph = graphs[(horizon, fold_id, spec.df_floor)]
+        expected_graph = fold_graph_from_record(graph, inputs.node_ids)
+        if (inputs.horizon, inputs.fold.fold_id, inputs.arm, inputs.df_floor) != (
+            horizon, fold_id, arm, graph.floor
+        ) or inputs.edge_index.tolist() != expected_graph.edge_index.tolist() or (
+            inputs.edge_type.tolist() != expected_graph.edge_type.tolist()
+        ):
+            raise ContractViolation("fitted inputs do not match the power test graph manifest")
+        return inputs
+
+    results: list[WalkFit] = []
+    for batch in batches:
+        representatives = {(spec.horizon, spec.fold_id, spec.arm): spec for spec in batch}
+
+        def shared_inputs(
+            key: RunKey, lookup: Mapping[RunKey, RunSpec] = representatives,
+        ) -> FoldInputs:
+            return checked_inputs(lookup[key])
+
+        results.extend(run_frozen_matrix(
+            batch, shared_inputs, record, expected,
+            workers=workers, device=device,
+        ))
+    return tuple(results)
 
 
 def run_v11_test(
@@ -625,13 +668,20 @@ def run_v11_test(
     output_root: str | Path,
     screen_n_obs: Mapping[tuple[int, int], int],
     build_test_graph: Callable[[int, int, int], PowerGraphRecord],
+    inputs_for_spec: Callable[[RunSpec], FoldInputs] | None = None,
 ) -> tuple[WalkFit, ...]:
-    """Require the freeze, gate, build the 240-month graphs, write the manifest, then fit."""
+    """Gate and manifest graphs before fitting.
+
+    Supply ``inputs_for_spec`` when cases freeze different floors or heads. It
+    replaces ``inputs_for`` and receives one representative frozen spec per
+    (horizon, fold, arm) in each batch sharing the same floor and head settings.
+    """
     return _power_test(
         freeze_path, expect_path, fold_ids, inputs_for,
         cases=cases, arms=arms, workers=workers, device=device,
         v1_freeze_path=v1_freeze_path, variant=_POWER_VARIANT_V1,
         output_root=output_root, screen_n_obs=screen_n_obs, build_test_graph=build_test_graph,
+        inputs_for_spec=inputs_for_spec,
     )
 
 
@@ -745,8 +795,9 @@ def run_v21_test(
     output_root: str | Path,
     screen_n_obs: Mapping[tuple[int, int], int],
     build_test_graph: Callable[[int, int, int], PowerGraphRecord],
+    inputs_for_spec: Callable[[RunSpec], FoldInputs] | None = None,
 ) -> tuple[WalkFit, ...]:
-    """Require the freeze, gate, build the 240-month graphs, write the manifest, then fit."""
+    """Gate and manifest graphs, then fit using the callback contract of ``run_v11_test``."""
     from .v2_registry import NETWORK_POLICY
 
     variant = {
@@ -760,6 +811,7 @@ def run_v21_test(
         cases=cases, arms=arms, workers=workers, device=device,
         v1_freeze_path=v1_freeze_path, variant=variant,
         output_root=output_root, screen_n_obs=screen_n_obs, build_test_graph=build_test_graph,
+        inputs_for_spec=inputs_for_spec,
     )
 
 

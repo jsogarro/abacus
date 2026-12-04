@@ -5354,8 +5354,10 @@ them on real folds.
   is built. Otherwise `build_test_graph` builds the graph at the frozen floor.
   Every tested pair's `n_obs` must equal the gated value for that fold, so a
   family of several pairs at that count is accepted. The manifest is written
-  under `output_root`, and only then `frozen_specs` and
-  `run_frozen_matrix` run. CUDA-only for a registered run (DU-008).
+  under `output_root`; fitted inputs must carry that graph's edges and identity.
+  Frozen specs with different floors or AR heads run in separate batches.
+  Supply `inputs_for_spec` for those mixed-case runs so each batch receives
+  inputs built for its frozen settings. CUDA-only for a registered run (DU-008).
 - `v21_union_winner(pass2, floor_cross)`: `select_min_mse` over Pass 2 union
   the two floor rows. Pass 1 is not in that list.
 - `power_test_graph_manifest_row(record, *, n_obs, mde)`: one `(h, fold, floor)`
