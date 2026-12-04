@@ -43,6 +43,7 @@ from abacus_core.tuning.v2_launch import (
     report_pass2_budget,
     run_v2_test,
     run_v2_validation,
+    write_v2_panels,
     write_v2_selection,
 )
 from abacus_core.tuning.v2_registry import (
@@ -227,9 +228,21 @@ class RegistryCountTests(unittest.TestCase):
         plan = v2_search_plan()
         self.assertEqual(plan.name, "arm1-v2-light")
         self.assertNotEqual(plan.digest, SearchPlan.baseline().digest)
-        with self.assertRaises(Exception):
+        with self.assertRaises(ContractViolation):
             plan.validate()
         plan.validate(extra_digests=(plan.digest,))
+        base = SearchPlan.baseline()
+        other = SearchPlan(
+            name="not-a-ladder",
+            active=True,
+            cells=base.cells,
+            rounds=base.rounds,
+            finalists_per_cell=base.finalists_per_cell,
+            inheritance_map=base.inheritance_map,
+            cross_block=base.cross_block,
+        )
+        with self.assertRaises(ContractViolation):
+            other.validate(extra_digests=(other.digest,))
 
     def test_v1_registry_digest_is_unchanged(self) -> None:
         self.assertEqual(
@@ -471,6 +484,30 @@ class LauncherTests(unittest.TestCase):
         text = " ".join(str(call.args[0]) for call in printed.call_args_list)
         self.assertIn("budget_hours=", text)
 
+    def test_panel_write_uses_panel_model_id(self) -> None:
+        import pandas as pd
+
+        from abacus_core.model.walkforward import EnsembleForecast
+
+        origin = pd.Timestamp("2010-01-31")
+        forecast = EnsembleForecast(
+            case="cpi_only", arm="arm4", horizon=1, fold_id=0, origin=origin,
+            target_date=origin + pd.offsets.MonthEnd(1), seeds=(0,),
+            per_seed=(1.0,), mean=1.0, sd=0.0, spread=0.0,
+        )
+        targets = {1: pd.DataFrame({"origin": [origin], "target_value": [2.0]})}
+        mase = pd.DataFrame({"fold_id": [0], "h": [1], "scale": [1.0]})
+        with patch("abacus_core.model.artefacts.write_panel", return_value=Path("panels")) as writer:
+            written = write_v2_panels(
+                (forecast,), targets, mase, Path("."),
+                code_commit="a" * 40, freeze_digest="b" * 64, period="test",
+                config_id="b" * 64,
+            )
+        self.assertEqual(written, {"arm4": Path("panels")})
+        self.assertEqual(writer.call_args.kwargs["name"], "stgnn-v2-arm4")
+        panel = writer.call_args.args[0]
+        self.assertEqual(set(panel["model_id"]), {"stgnn-v2-arm4"})
+
 
 class V2FreezeRoundTripTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -645,6 +682,40 @@ class V2FreezeRoundTripTests(unittest.TestCase):
         arm1 = next(spec for spec in specs if spec.arm == "arm1" and spec.horizon == 1 and spec.case == "cpi_only")
         arm5 = next(spec for spec in specs if spec.arm == "arm5" and spec.horizon == 1 and spec.case == "cpi_only")
         self.assertEqual(arm1.hyperparameters, {**arm5.hyperparameters})
+
+    def test_a_horizon_whose_locks_differ_is_refused(self) -> None:
+        from dataclasses import replace
+
+        from abacus_core.tuning.freeze import SelectionTrace
+
+        selection = self._selection()
+        path = self.root / "selection.json"
+        path.write_bytes((json.dumps(selection, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        write_selection_receipt(path, STARTED)
+        record = build_freeze(
+            self.bundle, selection, self.expected,
+            freeze_id=FREEZE_ID, mase_reference=MASE,
+            allow_unregistered_device=True, selection_path=path,
+        )
+        forecast = next(
+            item for item in record.cells
+            if item.cell.horizon == 1 and item.cell.supervision == "forecast_all"
+        )
+        assert forecast.lock is not None
+        current = forecast.lock[2]
+        other = pass1_id(rgat_layers=2, learning_rate=0.01, weight_decay=1.0, epochs=80)
+        alt = SelectionTrace(
+            evaluations=(
+                Evaluation(candidate_id=other, loss=0.1, complete=True),
+                Evaluation(candidate_id=current.winner, loss=0.9, complete=True),
+            ),
+            winner=other,
+        )
+        changed = replace(forecast, lock={**forecast.lock, 2: alt})
+        cells = tuple(changed if item.cell == forecast.cell else item for item in record.cells)
+        check = check_freeze(replace(record, cells=cells), self.expected)
+        self.assertFalse(check.ok)
+        self.assertTrue(any("locks differ" in reason for reason in check.reasons), check.reasons)
         scale = TargetScale(__import__("torch").zeros(2), __import__("torch").ones(2))
         model = build_stgnn(
             network="v2", in_features=6, horizon=1, hidden=8, dropout=0.0,

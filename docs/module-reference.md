@@ -4505,8 +4505,9 @@ budget is data rather than control flow: no module may hardcode 24,000, 40,
   computed in `__post_init__` from the canonical JSON payload, so a changed
   field is a new digest. Rounds must nest (each keeps every earlier seed and
   cannot drop folds). `validate(extra_digests=())` refuses any digest outside
-  `APPROVED_DIGESTS` plus the named extras, so the v2 plan is admitted without
-  mutating the v1 set. `require_active()` additionally refuses an inactive
+  `APPROVED_DIGESTS`. The only extra digest that counts is
+  `SearchPlan.v2_light().digest`, and only when the caller passes that digest;
+  a plan cannot admit itself by handing in its own hash. `require_active()` additionally refuses an inactive
   record, and `to_dict()` emits the payload plus the digest.
   `SearchPlan.baseline()` is the active record (one round, 40 folds, seeds
   0–2, 200 configurations, digest `dcea3099…6f81`, 24,000 fits);
@@ -5216,7 +5217,11 @@ Validation and test launchers, wired and not run on real folds. Default
 - `write_v2_selection(selection, path, *, registry, bundle_content_digest, started_at_utc) -> str`:
   the sealed document `build_freeze` reads, plus the receipt. Returns the file SHA-256
 - `run_v2_test(...)`: `load_frozen`, `require_frozen`, `require_test_graph_access`,
-  `frozen_specs`, `run_frozen_matrix`. CUDA-only
+  `frozen_specs`, `run_frozen_matrix`. When `panel_root` is set, `write_v2_panels`
+  then writes one panel per arm. CUDA-only
+- `write_v2_panels(forecasts, target_frames, mase_reference, root, *, code_commit, freeze_digest, period, config_id)`:
+  `panel_from_ensemble(model_id=panel_model_id("v2", arm))` and
+  `write_panel(name=panel_model_id("v2", arm))`. It does not fit a fold
 - `selection_fingerprint(selection)`: worker-count-independent hash of the scored records
 - `evaluations_from_records`, `decode_winner_lambda`
 - Pass 2 jobs for a horizon are queued only after that horizon's Pass 1 lock exists.

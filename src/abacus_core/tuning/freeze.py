@@ -1906,6 +1906,24 @@ class FreezeCheck:
         return "FAIL: " + "; ".join(self.reasons)
 
 
+def _check_v2_horizon_locks(record: FreezeRecord, reasons: list[str]) -> None:
+    """Both cells of a horizon carry the same Pass 1 lock (DU-020)."""
+    by_horizon: dict[int, dict[str, Mapping[int, SelectionTrace]]] = {}
+    for item in record.cells:
+        if item.lock is None:
+            continue
+        by_horizon.setdefault(item.cell.horizon, {})[item.cell.supervision] = item.lock
+    for horizon, locks in sorted(by_horizon.items()):
+        cpi = locks.get("cpi_only")
+        forecast = locks.get("forecast_all")
+        if cpi is None or forecast is None:
+            continue
+        if dict(cpi) != dict(forecast):
+            reasons.append(
+                f"horizon {horizon}: CPI-only and forecast-all Pass 1 locks differ"
+            )
+
+
 def _check_v2_cell(
     item: CellFreeze,
     expected: ExpectedContext,
@@ -1936,33 +1954,42 @@ def _check_v2_cell(
         reasons.append(
             f"{cell_id}: selected settings do not match Pass 2 id {item.selected_candidate_id!r}"
         )
-    lock_trace = item.lock.get(layers)
-    if lock_trace is None:
+    from .v2_registry import decode_pass1_id
+
+    if layers not in item.lock:
         reasons.append(f"{cell_id}: Pass 1 lock has no depth {layers}")
-    else:
+    for depth, lock_trace in sorted(item.lock.items()):
         reproduced = select_min_mse(lock_trace.evaluations)
         if reproduced != lock_trace.winner:
             reasons.append(
-                f"{cell_id}: lock depth {layers} records {lock_trace.winner!r} but the "
+                f"{cell_id}: lock depth {depth} records {lock_trace.winner!r} but the "
                 f"minimum is {reproduced!r}"
             )
-        from .v2_registry import decode_pass1_id
-
         try:
             lock_layers, lr, wd, epochs = decode_pass1_id(lock_trace.winner)
         except ContractViolation as error:
             reasons.append(f"{cell_id}: {error}")
-        else:
-            if lock_layers != layers:
-                reasons.append(f"{cell_id}: lock winner depth {lock_layers} is not {layers}")
-            if (
-                neural.learning_rate != lr
-                or neural.weight_decay != wd
-                or neural.epochs != epochs
-            ):
-                reasons.append(
-                    f"{cell_id}: Pass 2 (lr, wd, epochs) disagree with the Pass 1 lock"
-                )
+            continue
+        if lock_layers != depth:
+            reasons.append(f"{cell_id}: lock winner depth {lock_layers} is not {depth}")
+        if depth == layers and (
+            neural.learning_rate != lr
+            or neural.weight_decay != wd
+            or neural.epochs != epochs
+        ):
+            reasons.append(
+                f"{cell_id}: Pass 2 (lr, wd, epochs) disagree with the Pass 1 lock"
+            )
+    for evaluation in item.selection.evaluations:
+        try:
+            row_layers = decode_pass2_id(evaluation.candidate_id)[0]
+        except ContractViolation as error:
+            reasons.append(f"{cell_id}: {error}")
+            continue
+        if row_layers not in item.lock:
+            reasons.append(
+                f"{cell_id}: Pass 2 row {evaluation.candidate_id!r} has no Pass 1 lock"
+            )
     if expected.v2_pass2_ids is not None:
         allowed = expected.v2_pass2_ids.get((item.cell.horizon, item.cell.supervision))
         if allowed is None or item.selected_candidate_id not in allowed:
@@ -2155,6 +2182,8 @@ def check_freeze(record: FreezeRecord, expected: ExpectedContext) -> FreezeCheck
 
     for item in record.cells:
         _check_cell(item, expected, reasons)
+    if record.variant is not None:
+        _check_v2_horizon_locks(record, reasons)
 
     if not record.complete:
         reasons.append("the freeze records an incomplete result set")

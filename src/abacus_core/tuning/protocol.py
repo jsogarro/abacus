@@ -326,12 +326,16 @@ class SearchPlan:
         return payload
 
     def validate(self, extra_digests: Sequence[str] = ()) -> SearchPlan:
-        """Refuse any record that is not one of the three approved ladders.
+        """Refuse any record that is not an approved ladder.
 
-        ``extra_digests`` admits a named additional record (the Arm 1 v2 light
-        plan) without adding it to ``APPROVED_DIGESTS``.
+        ``APPROVED_DIGESTS`` stays the v1 ladder. The only extra digest that
+        counts is ``SearchPlan.v2_light().digest``, and only when the caller
+        passes that exact digest. A caller-supplied hash of any other plan is
+        ignored, so a plan cannot admit itself.
         """
-        allowed = APPROVED_DIGESTS + tuple(extra_digests)
+        v2_digest = type(self).v2_light().digest
+        admitted = tuple(digest for digest in extra_digests if digest == v2_digest)
+        allowed = APPROVED_DIGESTS + admitted
         if self.digest not in allowed:
             raise ContractViolation(
                 f"search plan {self.name!r} has digest {self.digest}, which is not one of the "

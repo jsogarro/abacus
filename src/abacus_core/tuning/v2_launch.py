@@ -20,11 +20,12 @@ import time
 from typing import Final
 
 import numpy as np
+import pandas as pd
 
 from ..experiment_contracts import ContractViolation
 from ..model.fold_fit import V2_EPOCH_CHECKPOINTS, V2_MAX_EPOCHS, HeadSpec, NeuralSpec
 from ..model.run_specs import budget_hours
-from ..model.walkforward import FitResult as WalkFit, FoldInputs, RunKey
+from ..model.walkforward import EnsembleForecast, FitResult as WalkFit, FoldInputs, RunKey
 from ..timing import FoldWindow
 from .protocol import VALIDATION_SEEDS, Cell
 from .providers import DataProvider
@@ -54,6 +55,7 @@ __all__ = (
     "report_pass1_budget",
     "report_pass2_budget",
     "write_v2_selection",
+    "write_v2_panels",
     "selection_fingerprint",
 )
 
@@ -584,8 +586,18 @@ def run_v2_test(
     workers: int = V2_DEFAULT_WORKERS,
     device: str = "cuda",
     v1_freeze_path: str | None = None,
+    panel_root: str | Path | None = None,
+    panel_targets: Mapping[int, pd.DataFrame] | None = None,
+    panel_mase: pd.DataFrame | None = None,
+    panel_code_commit: str | None = None,
+    panel_period: str = "test",
 ) -> tuple[WalkFit, ...]:
-    """Load a v2 freeze, require it, and run ``run_frozen_matrix``. CUDA-only."""
+    """Load a v2 freeze, require it, and run ``run_frozen_matrix``. CUDA-only.
+
+    When ``panel_root`` is set, each arm's panel is written under
+    ``panel_model_id("v2", arm)`` after the matrix. This PR does not call the
+    launcher on real folds.
+    """
     from .cli import expected_context
     from .freeze import load_frozen, require_frozen, require_test_graph_access
     from .oos import frozen_specs, run_frozen_matrix
@@ -600,9 +612,60 @@ def run_v2_test(
     require_frozen(record, expected)
     require_test_graph_access(record, expected)
     specs = frozen_specs(record, fold_ids, cases=cases, arms=arms)
-    return run_frozen_matrix(
+    fits = run_frozen_matrix(
         specs, inputs_for, record, expected, workers=workers, device=device,
     )
+    if panel_root is not None:
+        from ..model.walkforward import ensemble
+
+        if panel_targets is None or panel_mase is None or panel_code_commit is None:
+            raise ContractViolation(
+                "panel_root needs panel_targets, panel_mase and panel_code_commit"
+            )
+        write_v2_panels(
+            ensemble(fits, seeds=record.policy.oos_seeds),
+            panel_targets,
+            panel_mase,
+            Path(panel_root),
+            code_commit=panel_code_commit,
+            freeze_digest=record.freeze_digest,
+            period=panel_period,
+            config_id=record.freeze_digest,
+        )
+    return fits
+
+
+def write_v2_panels(
+    forecasts: Sequence[EnsembleForecast],
+    target_frames: Mapping[int, pd.DataFrame],
+    mase_reference: pd.DataFrame,
+    root: str | Path,
+    *,
+    code_commit: str,
+    freeze_digest: str | None,
+    period: str,
+    config_id: str,
+) -> dict[str, Path]:
+    """Write one panel per arm. The name and the ``model_id`` are ``panel_model_id``.
+
+    ``forecasts`` are seed-ensemble rows. The caller supplies the target frames
+    and the MASE reference. This does not fit a fold.
+    """
+    from ..model.artefacts import panel_from_ensemble, panel_model_id, write_panel
+
+    arms = sorted({item.arm for item in forecasts})
+    if not arms:
+        raise ContractViolation("a v2 panel write needs at least one forecast")
+    written: dict[str, Path] = {}
+    for arm in arms:
+        name = panel_model_id("v2", arm)
+        rows = tuple(item for item in forecasts if item.arm == arm)
+        panel = panel_from_ensemble(rows, target_frames, model_id=name, config_id=config_id)
+        written[arm] = write_panel(
+            panel, mase_reference, Path(root),
+            name=name, period=period, code_commit=code_commit, freeze_digest=freeze_digest,
+        )
+    return written
 
 
 def _trace_rows(evaluations: Sequence[Evaluation]) -> list[dict[str, object]]:
