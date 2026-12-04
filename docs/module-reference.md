@@ -5309,7 +5309,8 @@ Validation and test launchers, wired and not run on real folds. Default
   The provider is built from the verified bundle before fitting; the registered run requires all 40 validation fold IDs.
   When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
 - `write_v2_selection(selection, path, *, registry, bundle_content_digest, started_at_utc) -> str`:
-  the sealed document `build_freeze` reads, plus the receipt. Returns the file SHA-256
+  the sealed document `build_freeze` reads, plus the receipt. Returns the file SHA-256.
+  Selection, receipt and freeze paths must be fresh; existing evidence is not overwritten
 - `run_v2_test(...)`: `load_frozen`, `require_frozen`, `require_test_graph_access`,
   `frozen_specs`, `run_frozen_matrix`. When `panel_root` is set, `write_v2_panels`
   then writes one panel per arm. CUDA-only
