@@ -110,12 +110,32 @@ def report_v11_budget(*, seconds_per_fit: float, n_fits: int, workers: int = V2_
     return {"fits": float(n_fits), "hours": budget_hours(n_fits, seconds_per_fit), "workers": float(workers)}
 
 
-def report_v21_budget(*, seconds_per_fit: float, workers: int = V2_DEFAULT_WORKERS) -> dict[str, float]:
-    """Pass 1 + Pass 2 at floor 30, plus two floor-cross fits per cell after the winner is known."""
+def report_v21_budget(
+    *,
+    seconds_per_fit: float,
+    n_pass2: int,
+    n_floor_cross: int,
+    workers: int = V2_DEFAULT_WORKERS,
+) -> dict[str, float]:
+    """Pass 1, Pass 2 at floor 30, and the two floor-cross fits per cell.
+
+    ``seconds_per_fit`` applies to every fit. ``hours`` is that sum.
+    ``workers`` is recorded beside the serial total.
+    """
     from .v2_launch import report_pass1_budget
 
+    if type(n_pass2) is not int or n_pass2 < 0 or type(n_floor_cross) is not int or n_floor_cross < 0:
+        raise ContractViolation("Pass 2 and floor-cross fit counts must be non-negative integers")
     pass1 = report_pass1_budget(seconds_per_fit=seconds_per_fit, workers=workers)
-    return pass1
+    fits = int(pass1["fits"]) + n_pass2 + n_floor_cross
+    return {
+        "fits": float(fits),
+        "pass1_fits": float(pass1["fits"]),
+        "pass2_fits": float(n_pass2),
+        "floor_cross_fits": float(n_floor_cross),
+        "hours": budget_hours(fits, seconds_per_fit),
+        "workers": float(workers),
+    }
 
 
 def power_test_graph_manifest_row(
@@ -243,11 +263,26 @@ def _sorted_records(records: Sequence[ResultRecord]) -> tuple[ResultRecord, ...]
     ))
 
 
+def _run_v11_job(job: tuple[object, ...]) -> ResultRecord:
+    """Top-level spawn target: one v1.1 composite-id fit."""
+    provider, device, cell, config_id, seed, fold_id = job
+    runner = ProviderStagedRunner(provider=provider, device=device)  # type: ignore[arg-type]
+    return runner.run(cell, config_id, seed, (fold_id,))  # type: ignore[arg-type]
+
+
 def _dispatch_v11(
-    runner: ProviderStagedRunner,
-    jobs: Sequence[tuple[Cell, str, int, int]],
+    jobs: Sequence[tuple[object, ...]],
+    *,
+    workers: int,
 ) -> list[ResultRecord]:
-    return [runner.run(cell, config_id, seed, (fold_id,)) for cell, config_id, seed, fold_id in jobs]
+    """One worker runs in process. More than one uses the spawned CUDA path."""
+    if type(workers) is not int or workers < 1:
+        raise ContractViolation(f"workers must be a positive integer, not {workers!r}")
+    if workers == 1:
+        return [_run_v11_job(job) for job in jobs]
+    from ..model.walkforward import _map_spawned
+
+    return list(_map_spawned(_run_v11_job, list(jobs), workers))
 
 
 def _v11_document(
@@ -299,8 +334,8 @@ def run_v11_validation(
     provider: DataProvider,
     registry: V11Registry,
     *,
-    workers: int = 1,
-    device: str = "cpu",
+    workers: int = V2_DEFAULT_WORKERS,
+    device: str = "cuda",
     plan_digest: str = "",
     registry_digest: str = "",
     seconds_per_fit: float,
@@ -323,8 +358,8 @@ def run_v11_validation(
 
     Writes the power bundle when ``bundle_out`` is set, prints the fit count and
     hours before fitting, then writes the sealed selection, its receipt, and the
-    freeze. ``workers`` is accepted for the same CUDA spawn seam as v2; this
-    function runs serially through ``ProviderStagedRunner.run``.
+    freeze. ``workers`` above 1 spawns processes, the same path v2 uses. The
+    registered device is CUDA.
     """
     loaded = _prepare_power_bundle(
         bundle, bundle_out=bundle_out, bundle_inputs=bundle_inputs, bundle_records=bundle_records,
@@ -350,12 +385,12 @@ def run_v11_validation(
         key = (item.horizon, item.supervision)
         fold_ids = provider.fold_ids(item.horizon)
         jobs = [
-            (cell, config_id, seed, fold_id)
+            (provider, device, cell, config_id, seed, fold_id)
             for config_id in item.neural_stage_ids
             for seed in VALIDATION_SEEDS
             for fold_id in fold_ids
         ]
-        stage_records = tuple(_sorted_records(_dispatch_v11(runner, jobs)))
+        stage_records = tuple(_sorted_records(_dispatch_v11(jobs, workers=workers)))
         neural_stage[key] = stage_records
         fold_windows = {fold.fold_id: fold for fold in runner.fold_windows(item.horizon)}
         stage_eval = evaluations_from_records(stage_records, fold_windows, cell)
@@ -366,12 +401,12 @@ def run_v11_validation(
         )
         new_ids = cross_new_ids(item.head, retained)
         new_jobs = [
-            (cell, config_id, seed, fold_id)
+            (provider, device, cell, config_id, seed, fold_id)
             for config_id in new_ids
             for seed in VALIDATION_SEEDS
             for fold_id in fold_ids
         ]
-        new_records = tuple(_sorted_records(_dispatch_v11(runner, new_jobs)))
+        new_records = tuple(_sorted_records(_dispatch_v11(new_jobs, workers=workers)))
         cross_new[key] = new_records
         new_eval = evaluations_from_records(new_records, fold_windows, cell)
         by_id = {row.candidate_id: row for row in stage_eval}
@@ -512,8 +547,15 @@ def _write_power_test_manifest(
         for fold_id in folds:
             for floor in floors:
                 graph = build_test_graph(horizon, fold_id, floor)
+                gated = int(screen_n_obs[(horizon, fold_id)])
+                tested = tuple(int(value) for value in graph.n_obs)
+                if tested != (gated,):
+                    raise ContractViolation(
+                        f"horizon {horizon} fold {fold_id} graph n_obs {tested} "
+                        f"does not match the gated n_obs {gated}"
+                    )
                 rows.append(power_test_graph_manifest_row(
-                    graph, n_obs=screen_n_obs[(horizon, fold_id)], mde=by_fold[fold_id],
+                    graph, n_obs=gated, mde=by_fold[fold_id],
                 ))
     root = Path(output_root)
     root.mkdir(parents=True, exist_ok=True)
@@ -585,7 +627,7 @@ def run_v21_validation(
     registry: V2Registry,
     *,
     workers: int = V2_DEFAULT_WORKERS,
-    device: str = "cpu",
+    device: str = "cuda",
     plan_digest: str = "",
     registry_digest: str = "",
     seconds_per_fit: float,
@@ -624,11 +666,14 @@ def run_v21_validation(
         for horizon in HORIZONS
         for _case in ("cpi_only", "forecast_all")
     )
-    pass1_budget = report_v21_budget(seconds_per_fit=seconds_per_fit, workers=workers)
+    budget = report_v21_budget(
+        seconds_per_fit=seconds_per_fit, n_pass2=n_pass2, n_floor_cross=n_cross, workers=workers,
+    )
     print(
         "v2.1 budget before fitting: "
-        f"pass1_fits={int(pass1_budget['fits'])} pass2_fits={n_pass2} floor_cross_fits={n_cross} "
-        f"pass1_hours={pass1_budget['hours']:.6g} workers={int(pass1_budget['workers'])}"
+        f"fits={int(budget['fits'])} pass1_fits={int(budget['pass1_fits'])} "
+        f"pass2_fits={int(budget['pass2_fits'])} floor_cross_fits={int(budget['floor_cross_fits'])} "
+        f"hours={budget['hours']:.6g} workers={int(budget['workers'])}"
     )
     v2 = run_v2_validation(
         provider, registry, workers=workers, device=device,

@@ -4960,8 +4960,10 @@ screen still builds today's graph.
   Wald as `3 · stat`.
 - `power_screen_fold(model_fold) -> FoldWindow`: the test-screen fold. Training
   positions run from 240 months before `test_start` through the model
-  `train_end`; purge, embargo, test, month grid and `fold_id` are the model's.
-  `policy_identity` is a new SHA-256. `rolling_window_years` stays 10.
+  `train_end`. Purge and embargo sit in the gap and are not training rows, so
+  the block is shorter than 240 by that gap. Test positions, the month grid
+  and `fold_id` are the model's. `policy_identity` is a new SHA-256.
+  `rolling_window_years` stays 10.
 - `run_power_family(inputs, definitions, *, floor) -> DataFrame`: the same
   columns as `run_granger_family`. `h = 1` calls `wild_hc3_pvalue`; `h > 1`
   calls `dependent_wild_hac_pvalue`.
@@ -5335,18 +5337,23 @@ them on real folds.
 - `class V11Selection(plan_digest, registry_digest, device, neural_stage,
   cross_new, winners)`, `class V21Selection(v2, floor_cross, winners)`
 - `report_v11_budget(*, seconds_per_fit, n_fits, workers=4)`,
-  `report_v21_budget(*, seconds_per_fit, workers=4)`
-- `run_v11_validation(...)` and `run_v21_validation(...)`: print the fit budget
-  before fitting, write the power bundle when `bundle_out` is set, run the
-  search, then write the sealed selection, `write_selection_receipt`,
-  `build_freeze` with the power variant, and `write_freeze`. v2.1 is the
-  floor-30 v2 search plus two new floor-cross rows. Pass 1 cannot win that union.
+  `report_v21_budget(*, seconds_per_fit, n_pass2, n_floor_cross, workers=4)`:
+  v2.1 hours are Pass 1 plus Pass 2 plus the floor-cross fits at
+  `seconds_per_fit`.
+- `run_v11_validation(..., workers=4, device="cuda")` and
+  `run_v21_validation(..., device="cuda")`: print the fit budget before
+  fitting, write the power bundle when `bundle_out` is set, run the search,
+  then write the sealed selection, `write_selection_receipt`, `build_freeze`
+  with the power variant, and `write_freeze`. v1.1 spawns when `workers` is
+  above 1. v2.1 is the floor-30 v2 search plus two new floor-cross rows.
+  Pass 1 cannot win that union. Both validation defaults are CUDA.
 - `run_v11_test` / `run_v21_test`: `load_frozen`, `require_frozen`,
   `require_test_graph_access`, then `feasibility_gate` on each horizon's
   `screen_n_obs`. A horizon above the ceiling is refused before any test graph
-  is built. Otherwise `build_test_graph` builds the 240-month graph at the
-  frozen floor, the manifest is written under `output_root`, and only then
-  `frozen_specs` and `run_frozen_matrix` run. CUDA-only for a registered run (DU-008).
+  is built. Otherwise `build_test_graph` builds the graph at the frozen floor.
+  Each graph's tested `n_obs` must equal the gated value for that fold. The
+  manifest is written under `output_root`, and only then `frozen_specs` and
+  `run_frozen_matrix` run. CUDA-only for a registered run (DU-008).
 - `v21_union_winner(pass2, floor_cross)`: `select_min_mse` over Pass 2 union
   the two floor rows. Pass 1 is not in that list.
 - `power_test_graph_manifest_row(record, *, n_obs, mde)`: one `(h, fold, floor)`

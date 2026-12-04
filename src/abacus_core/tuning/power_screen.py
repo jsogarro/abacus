@@ -7,8 +7,10 @@ not call ``pair_design``, ``primary_reference`` or the fixed-b functions), and
 types surviving edges as relation 0 (q = 0.05) or relation 1 (q = 0.10 only).
 
 Validation passes the model fold, so the rows are that fold's ``granger_rows``.
-The test launcher passes a screen fold whose training block is the 240 months
-strictly before ``test_start``, cut at the same last label-eligible origin.
+The test launcher passes a screen fold whose training block starts 240 months
+before ``test_start`` and stops at the model ``train_end``. Purge and embargo
+sit in that gap and are not training rows, so the block is shorter than 240.
+Rows then stop at the same last label-eligible origin.
 ``rolling_window_years`` stays 10; 20 is still refused by ``TimingPolicy``.
 """
 from __future__ import annotations
@@ -147,12 +149,14 @@ def _function(namespace: Mapping[str, object], name: str) -> _LoadedCallable:
 
 
 def power_screen_fold(model_fold: FoldWindow) -> FoldWindow:
-    """The test-screen fold: 240 months before ``test_start`` through ``train_end``.
+    """The test-screen fold: from 240 months before ``test_start`` through ``train_end``.
 
-    Purge, embargo, test positions, month grid and ``fold_id`` are the model
-    fold's. ``policy_identity`` is a new SHA-256, so the screen fold is not the
-    model fold. Training still stops at the model ``train_end``; ``EdgeSet``
-    then checks the estimation window against this fold, not the 10-year one.
+    Purge and embargo sit between ``train_end`` and ``test_start`` and are not
+    training rows, so the training block is shorter than 240 by that gap.
+    Those positions, the test positions, the month grid and ``fold_id`` stay
+    the model fold's. ``policy_identity`` is a new SHA-256, so the screen fold
+    is not the model fold. ``EdgeSet`` then checks the estimation window
+    against this fold, not the 10-year one.
     """
     if not isinstance(model_fold, FoldWindow):
         raise ContractViolation("model_fold must be a FoldWindow")

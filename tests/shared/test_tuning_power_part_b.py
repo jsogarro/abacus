@@ -526,6 +526,33 @@ class V21FreezeRoundTripTests(unittest.TestCase):
 
 
 class LauncherWriteTests(unittest.TestCase):
+    def test_v21_budget_hours_cover_pass2_and_the_floor_cross(self) -> None:
+        import inspect
+
+        from abacus_core.model.run_specs import budget_hours
+        from abacus_core.tuning.power_launch import (
+            report_v21_budget,
+            run_v11_validation,
+            run_v21_validation,
+        )
+        from abacus_core.tuning.v2_launch import V2_DEFAULT_WORKERS
+
+        budget = report_v21_budget(seconds_per_fit=1.0, n_pass2=10, n_floor_cross=4, workers=4)
+        self.assertEqual(budget["pass1_fits"], 96 * 40 * 3)
+        self.assertEqual(budget["pass2_fits"], 10)
+        self.assertEqual(budget["floor_cross_fits"], 4)
+        self.assertEqual(budget["fits"], 96 * 40 * 3 + 14)
+        self.assertAlmostEqual(budget["hours"], budget_hours(96 * 40 * 3 + 14, 1.0))
+        self.assertEqual(
+            inspect.signature(run_v11_validation).parameters["device"].default, "cuda",
+        )
+        self.assertEqual(
+            inspect.signature(run_v21_validation).parameters["device"].default, "cuda",
+        )
+        self.assertEqual(
+            inspect.signature(run_v11_validation).parameters["workers"].default, V2_DEFAULT_WORKERS,
+        )
+
     def test_v11_validation_writes_bundle_selection_receipt_and_freeze(self) -> None:
         import numpy as np
 
@@ -567,7 +594,7 @@ class LauncherWriteTests(unittest.TestCase):
 
         with mock.patch.object(ProviderStagedRunner, "run", fake_run):
             run_v11_validation(
-                synthetic, registry, seconds_per_fit=1.0, device="cpu",
+                synthetic, registry, seconds_per_fit=1.0, workers=1, device="cpu",
                 selection_path=root / "selection.json", freeze_path=root / "freeze.json",
                 freeze_id=FREEZE_ID, expected=expected, mase_reference=MASE,
                 allow_unregistered_device=True, started_at_utc=STARTED,
@@ -582,6 +609,25 @@ class LauncherWriteTests(unittest.TestCase):
         selection = json.loads((root / "selection.json").read_text(encoding="utf-8"))
         self.assertNotIn("pass1", selection)
         self.assertEqual(selection["device"], "cpu")
+
+        spawned: list[int] = []
+
+        def fake_map(fn, jobs, workers):  # type: ignore[no-untyped-def]
+            spawned.append(int(workers))
+            return [fn(job) for job in jobs]
+
+        with mock.patch.object(ProviderStagedRunner, "run", fake_run), \
+                mock.patch("abacus_core.model.walkforward._map_spawned", fake_map):
+            run_v11_validation(
+                synthetic, registry, seconds_per_fit=1.0, workers=2, device="cpu",
+                selection_path=root / "selection-spawn.json", freeze_path=root / "freeze-spawn.json",
+                freeze_id=FREEZE_ID, expected=expected, mase_reference=MASE,
+                allow_unregistered_device=True, started_at_utc=STARTED,
+                bundle_out=root / "bundle-spawn", bundle_inputs=synthetic.canonical_inputs,
+                bundle_records=records, code_commit=COMMIT, project_root=PROJECT_ROOT,
+            )
+        self.assertGreater(len(spawned), 0)
+        self.assertTrue(all(count == 2 for count in spawned))
 
     def test_v11_test_gates_before_building_graphs_and_writes_the_manifest_first(self) -> None:
         import numpy as np
@@ -627,7 +673,7 @@ class LauncherWriteTests(unittest.TestCase):
 
         with mock.patch.object(ProviderStagedRunner, "run", fake_run):
             run_v11_validation(
-                synthetic, registry, seconds_per_fit=1.0, device="cuda",
+                synthetic, registry, seconds_per_fit=1.0, workers=1, device="cuda",
                 selection_path=root / "selection.json", freeze_path=root / "freeze.json",
                 freeze_id=FREEZE_ID, expected=expected, mase_reference=MASE,
                 started_at_utc=STARTED,
@@ -700,6 +746,20 @@ class LauncherWriteTests(unittest.TestCase):
         self.assertEqual(manifest[0]["n_obs"], 240)
         self.assertEqual(manifest[0]["floor"], INITIAL_DF_FLOOR)
         self.assertIn("mde", manifest[0])
+
+        from dataclasses import replace
+
+        def mismatched(horizon: int, fold_id: int, floor: int) -> PowerGraphRecord:
+            return replace(build_test_graph(horizon, fold_id, floor), n_obs=(100,))
+
+        with self.assertRaises(ContractViolation) as mismatched_gate:
+            run_v11_test(
+                str(root / "freeze.json"), str(expect), {1: (40,)}, lambda key: key,
+                cases=("cpi_only",), output_root=root / "mismatch",
+                screen_n_obs={(1, 40): 240}, build_test_graph=mismatched,
+            )
+        self.assertIn("does not match", str(mismatched_gate.exception))
+        self.assertFalse((root / "mismatch" / "power-test-graph-manifest.json").exists())
 
     def test_v21_validation_writes_the_three_block_selection_and_freeze(self) -> None:
         import numpy as np
