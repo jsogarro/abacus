@@ -1995,14 +1995,13 @@ class ArmControlCellsTest(unittest.TestCase):
         ), mock.patch(
             "abacus_core.tuning.oos.load_authority",
             return_value=(SimpleNamespace(freeze_digest="f" * 64), None),
-        ):
-            with self.assertRaisesRegex(RuntimeError, "no rewire report at recorded-root"):
-                run_standalone_cell(ATTRIBUTION_CELL_ID, {
-                    "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6B_ROOT": "recorded-root", "ABACUS_6A_ROOT": "control-root",
-                    "ABACUS_6A_ARM1_ROOTS": "arm1-root",
-                    "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
-                    "ABACUS_6B_ATTRIBUTION_OUT": "attribution.json",
-                })
+        ), self.assertRaisesRegex(RuntimeError, "no rewire report at recorded-root"):
+            run_standalone_cell(ATTRIBUTION_CELL_ID, {
+                "ABACUS_6B_ATTRIBUTION": "1", "ABACUS_6B_ROOT": "recorded-root", "ABACUS_6A_ROOT": "control-root",
+                "ABACUS_6A_ARM1_ROOTS": "arm1-root",
+                "ABACUS_6A_FREEZE": "freeze.json", "ABACUS_6A_EXPECT": "expect.json",
+                "ABACUS_6B_ATTRIBUTION_OUT": "attribution.json",
+            })
 
 
 if __name__ == "__main__":
