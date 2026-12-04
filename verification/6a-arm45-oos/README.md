@@ -9,6 +9,7 @@ differs.
 | Field | Value |
 |---|---|
 | Source | `d762891` (`main`, after #234) |
+| Code digest | `5c79930d3be07cc6144c0a53ec1856cd53ef4a98e7078f7fbd8ec8388ba8daae` |
 | Freeze | `abacus-6a-registered-20261125`, digest `edfda81a…b6f0f3`, the one Arm 1 ran under |
 | Hardware | one RTX 5090 on a different Vast host from the Arm 1 run (61 CPUs), driver 580.95.05, pinned image `abacus-gpu:d762891109fd-886bd720a318` |
 | Wall time | 7,323 s, exit 0, not timed out, GPU peak 95% |
@@ -19,7 +20,8 @@ differs.
 
 1. Preflight, on the box: `ABACUS_6A_PREFLIGHT=1` over the Arm 1 root wrote `preflight/arm1-digest.json`
    (SHA-256 `df41ea58…4589cd`). Its cell printed "384 graph keys over 2560 Arm 1 fits in 1 root(s): 12 degenerate,
-   91 low-change". It fits nothing. Its own log was not kept: the box was destroyed after the control run.
+   91 low-change". The 91 low-change keys include all 12 degenerate keys. It fits nothing. Its own log was not
+   kept: the box was destroyed after the control run.
 2. Control run, on the box:
 
    ```
@@ -32,14 +34,14 @@ differs.
 
    All 15,393 output files were copied back and their SHA-256 sums matched the box before it was destroyed.
 3. Attribution, locally in the project image, offline: `ABACUS_6B_ATTRIBUTION=1`, `ABACUS_6A_ARM1_ROOTS` = the
-   Arm 1 root, `ABACUS_6B_ROOT` = a copy of this control root, with the same FREEZE and EXPECT. It ran from
-   `fix/6b-read-recorded-root` (`818fdbd`), because on `main` the attribution cell can only read a root the same
-   run claims. The 6b fix PR carries that change.
+   Arm 1 root, `ABACUS_6B_ROOT` = a copy of this control root, with the same FREEZE and EXPECT. Attribution used
+   commit `818fdbd1324e8dc71f69abc0db0537458eb3970b`, now published on the PR #242 branch
+   `fix/6b-read-recorded-root`. On `main` the attribution cell can only read a root the same run claims.
 
 ## Rewiring
 
-From `root/rewire_report.json`: Arm 4 rewired 384 graph keys, 12 of them degenerate and 91 low-change, with 2
-estimator fallbacks. Arm 5 has 384 keys, all empty graphs, as designed.
+From `root/rewire_report.json`: Arm 4 rewired 384 graph keys, with 91 low-change keys including all 12 degenerate
+keys, and 2 estimator fallbacks. Arm 5 has 384 keys, all empty graphs, as designed.
 
 ## Attribution at h = 6
 
