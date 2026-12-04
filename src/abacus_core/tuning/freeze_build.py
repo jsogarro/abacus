@@ -183,7 +183,11 @@ def write_selection_receipt(selection_path: str | Path, started_at_utc: str) -> 
         raise FreezeBuildError(f"the selection file is unreadable: {error}") from error
     digest = hashlib.sha256(raw).hexdigest()
     receipt = selection_receipt_path(path)
-    receipt.write_bytes(f"{digest}  {started_at_utc}\n".encode("ascii"))
+    try:
+        with receipt.open("xb") as stream:
+            stream.write(f"{digest}  {started_at_utc}\n".encode("ascii"))
+    except FileExistsError as error:
+        raise FreezeBuildError(f"selection receipt {receipt} already exists") from error
     return digest
 
 

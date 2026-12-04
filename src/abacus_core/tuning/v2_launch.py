@@ -468,6 +468,11 @@ def run_v2_validation(
             raise ContractViolation("the v2 registry differs from the approved search table")
         if expected.plan_digest != v2_search_plan().digest:
             raise ContractViolation("the v2 search plan differs from the approved plan")
+    from .freeze_build import selection_receipt_path
+
+    for destination in (Path(selection_path), selection_receipt_path(selection_path), Path(freeze_path)):
+        if destination.exists() or destination.is_symlink():
+            raise ContractViolation(f"{destination} already exists; use fresh selection and freeze paths")
     _workers(workers)
     supplied = _seconds(seconds_per_fit)
     started = started_at_utc if started_at_utc is not None else _utc_now()
@@ -824,5 +829,10 @@ def write_v2_selection(
     }
     document[SELECTION_SEAL_FIELD] = selection_seal(document)
     target = Path(path)
-    target.write_bytes((json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+    payload = (json.dumps(document, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        with target.open("xb") as stream:
+            stream.write(payload)
+    except FileExistsError as error:
+        raise ContractViolation(f"selection {target} already exists") from error
     return write_selection_receipt(target, started_at_utc)

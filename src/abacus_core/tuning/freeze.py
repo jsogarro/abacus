@@ -1622,7 +1622,11 @@ def write_freeze(record: FreezeRecord, path: str | Path) -> str:
         indent=2,
         allow_nan=False,
     )
-    target.write_text(text + "\n", encoding="utf-8", newline="\n")
+    try:
+        with target.open("x", encoding="utf-8", newline="\n") as stream:
+            stream.write(text + "\n")
+    except FileExistsError as error:
+        raise FreezeViolation(f"refusing to overwrite the existing freeze {target.name!r}") from error
     return record.freeze_digest
 
 
@@ -1760,6 +1764,7 @@ class ExpectedContext:
     v2_pass1_ids: Mapping[int, tuple[str, ...]] | None = None
     v1_graphs: Mapping[tuple[int, str], GraphProvenance] | None = None
     v1_benchmarks: tuple[BenchmarkFreeze, ...] | None = None
+    cell_heads: Mapping[tuple[int, str], HeadProfile] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.policy, FixedPolicy):
@@ -1788,6 +1793,14 @@ class ExpectedContext:
             for item in self.v1_benchmarks:
                 if not isinstance(item, BenchmarkFreeze):
                     raise FreezeViolation("v1_benchmarks must be BenchmarkFreeze records")
+        if self.variant is not None and self.cell_heads is None:
+            raise FreezeViolation("a variant context must bind each frozen v1 cell head")
+        if self.cell_heads is not None:
+            wanted = {(cell.horizon, cell.supervision) for cell in self.cells}
+            if set(self.cell_heads) != wanted or any(
+                not isinstance(head, HeadProfile) for head in self.cell_heads.values()
+            ):
+                raise FreezeViolation("cell_heads must name one HeadProfile for every approved cell")
 
     @classmethod
     def approved(
@@ -1885,6 +1898,7 @@ class ExpectedContext:
             v2_pass1_ids={h: tuple(row.candidate_id for row in rows)
                           for h, rows in registry.pass1_by_horizon.items()},
             v1_benchmarks=v1_benchmarks,
+            cell_heads={key: head for key, (head, _floor) in cell_settings.items()},
         )
 
 
@@ -2032,6 +2046,10 @@ def _check_cell(
             f"{cell_id}: head {item.selected.head.candidate_id!r} records "
             f"{item.selected.head.to_dict()} but the approved row is {head.to_dict()}"
         )
+    if expected.cell_heads is not None:
+        cell_head = expected.cell_heads[(item.cell.horizon, item.cell.supervision)]
+        if item.selected.head != cell_head:
+            reasons.append(f"{cell_id}: head differs from the frozen v1 cell head")
 
     if expected.variant is None:
         neural = expected.neural.get(item.selected.neural.candidate_id)

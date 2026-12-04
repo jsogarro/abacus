@@ -150,6 +150,7 @@ def _launch_binding(root: Path, provider: SyntheticProvider, registry: V2Registr
         folds=VALIDATION_FOLD_IDS,
         manifests=expected_context(str(expect)).manifests,
         variant=FreezeVariant(network="v2", network_policy=dict(NETWORK_POLICY)),
+        cell_heads={key: head for key, (head, _floor) in registry.cell_settings.items()},
         v2_pass2_ids={
             key: tuple(row.candidate_id for row in registry.pass2_by_cell[key])
             for key in registry.pass2_by_cell
@@ -401,6 +402,29 @@ class V2ScoringTests(unittest.TestCase):
 
 
 class LauncherTests(unittest.TestCase):
+    def test_retry_preserves_selection_receipt_and_freeze_before_fitting(self) -> None:
+        from abacus_core.experiment_contracts import ContractViolation
+
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
+        registry = _tiny_registry()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        binding = _launch_binding(root, provider, registry)
+        paths = (root / "selection.json", root / "selection.json.sha256", root / "freeze.json")
+        for existing in paths:
+            existing.write_bytes(b"original evidence")
+            with patch("abacus_core.tuning.v2_launch._dispatch") as dispatch:
+                with self.assertRaisesRegex(ContractViolation, "already exists"):
+                    run_v2_validation(
+                        registry, workers=1, device="cpu", pass1_epochs=20,
+                        checkpoints=(20,), **binding,
+                    )
+                dispatch.assert_not_called()
+            self.assertEqual(existing.read_bytes(), b"original evidence")
+            self.assertTrue(all(not path.exists() for path in paths if path != existing))
+            existing.unlink()
+
     def test_cuda_pilot_and_fits_spawn_even_with_one_worker(self) -> None:
         from contextlib import contextmanager
         from abacus_core.tuning.v2_launch import _dispatch
@@ -718,7 +742,9 @@ class V2FreezeRoundTripTests(unittest.TestCase):
 
     def _build_document(self, selection):
         selection[SELECTION_SEAL_FIELD] = selection_seal(selection)
-        path = self.root / "selection.json"
+        next_index = getattr(self, "_selection_count", 0) + 1
+        self._selection_count = next_index
+        path = self.root / f"selection-{next_index}.json"
         path.write_text(json.dumps(selection) + "\n")
         write_selection_receipt(path, STARTED)
         return build_freeze(
@@ -927,6 +953,18 @@ class V2FreezeRoundTripTests(unittest.TestCase):
         arm1 = next(spec for spec in specs if spec.arm == "arm1" and spec.horizon == 1 and spec.case == "cpi_only")
         arm5 = next(spec for spec in specs if spec.arm == "arm5" and spec.horizon == 1 and spec.case == "cpi_only")
         self.assertEqual(arm1.hyperparameters, {**arm5.hyperparameters})
+
+    def test_a_valid_head_from_another_cell_is_refused(self) -> None:
+        selection = self._selection()
+        selection["device"] = "cuda"
+        record = self._build_document(selection)
+        cell = record.cells[0].cell
+        different = next(head for head in HEAD_PROFILES if head != record.cells[0].selected.head)
+        heads = dict(self.expected.cell_heads or {})
+        heads[(cell.horizon, cell.supervision)] = different
+        checked = check_freeze(record, replace(self.expected, cell_heads=heads))
+        self.assertFalse(checked.ok)
+        self.assertTrue(any("head differs from the frozen v1 cell head" in reason for reason in checked.reasons))
 
     def test_a_horizon_whose_locks_differ_is_refused(self) -> None:
         from dataclasses import replace
