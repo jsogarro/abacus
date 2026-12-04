@@ -1,7 +1,9 @@
 """Arm 1 v2 registry, launchers and variant-aware freeze (DU-020)."""
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 from dataclasses import replace
+import io
 import json
 from pathlib import Path
 import subprocess
@@ -463,12 +465,22 @@ class LauncherTests(unittest.TestCase):
             with patch.dict(os.environ, {"ABACUS_6A_NETWORK": "v1"}):
                 exec(source, {})
             launch.assert_not_called()
-            with patch.dict(os.environ, {"ABACUS_6A_NETWORK": "v2"}):
+            with patch.dict(os.environ, {"ABACUS_6A_NETWORK": "v2", "ABACUS_6A_FULL": "1"}):
+                exec(source, {})
+            launch.assert_not_called()
+            enabled = os.environ.copy()
+            enabled["ABACUS_6A_NETWORK"] = "v2"
+            enabled.pop("ABACUS_6A_FULL", None)
+            with patch.dict(os.environ, enabled, clear=True):
                 with self.assertRaisesRegex(RuntimeError, "setup cell"):
                     exec(source, {})
                 exec(source, {"v2_cell_settings": {}, "v2_validation_options": options})
             registry.assert_called_once_with({})
             launch.assert_called_once_with("registry", **options)
+        exe = next("".join(cell["source"]) for cell in notebook["cells"] if cell.get("id") == "t6a-exe-run")
+        self.assertIn("authorize_v2_test", exe)
+        self.assertIn("run_v2_test", exe)
+        self.assertIn('panel_model_id("v2", t6a_arm)', exe)
 
     def test_v2_context_requires_explicit_metadata_without_loading_a_default(self) -> None:
         with patch("abacus_core.tuning.freeze.load_frozen") as load, \
@@ -1039,6 +1051,69 @@ class V2FreezeRoundTripTests(unittest.TestCase):
                     cases=("cpi_only",),
                 )
         self.assertEqual(gate.call_count, 1)
+
+    def test_run_v2_test_fits_each_floor_batch_with_its_head(self) -> None:
+        from abacus_core.model.run_specs import RunSpec
+
+        def spec(floor: int) -> RunSpec:
+            return RunSpec(
+                horizon=1, fold_id=40, arm="arm1", case="cpi_only", seed=0, lam=0.0,
+                df_floor=floor,
+            )
+
+        specs = (spec(15), spec(30))
+        seen: list[tuple[object, int, tuple[int, int]]] = []
+
+        def inputs_for(key: object, floor: int, head: tuple[int, int]) -> object:
+            seen.append((key, floor, head))
+            return object()
+
+        def matrix(batch, batch_inputs, record, expected, **kwargs):
+            batch_inputs((batch[0].horizon, batch[0].fold_id, batch[0].arm))
+            return tuple(type("Fit", (), {"spec": item})() for item in batch)
+
+        with patch(
+            "abacus_core.tuning.v2_launch.authorize_v2_test",
+            return_value=(type("Record", (), {"policy": type("P", (), {"oos_seeds": (0,)})()})(), object(), specs),
+        ), patch("abacus_core.tuning.oos.run_frozen_matrix", side_effect=matrix):
+            fits = run_v2_test(
+                "freeze.json", "expect.json", {1: (40,)}, inputs_for, cases=("cpi_only",),
+            )
+        self.assertEqual([fit.spec.df_floor for fit in fits], [15, 30])
+        head = (specs[0].short_lag_count, specs[0].volatility_window)
+        self.assertEqual(seen, [
+            ((1, 40, "arm1"), 15, head),
+            ((1, 40, "arm1"), 30, head),
+        ])
+
+    def test_run_v2_validation_command_requires_its_files_and_fits_nothing(self) -> None:
+        from abacus_core.tuning import cli
+
+        for argv in (
+            ["run-v2-validation"],
+            ["run-v2-validation", "--inputs", "bundle", "--device", "cuda"],
+        ):
+            with self.subTest(argv=argv):
+                with patch("sys.stderr", io.StringIO()):
+                    with self.assertRaises(SystemExit) as raised:
+                        cli.main(argv)
+                self.assertEqual(raised.exception.code, 2)
+        buffer = io.StringIO()
+        with patch("abacus_core.tuning.v2_launch.run_v2_validation", side_effect=AssertionError("fitted")):
+            with redirect_stdout(buffer):
+                exit_code = cli.main([
+                    "run-v2-validation",
+                    "--inputs", str(Path(tempfile.gettempdir()) / "no-such-v2-bundle"),
+                    "--v1-freeze", "v1.json",
+                    "--expect", "expect.json",
+                    "--mase-reference", "mase.json",
+                    "--selection", "selection.json",
+                    "--freeze-out", "freeze.json",
+                    "--freeze-id", "v2",
+                    "--device", "cuda",
+                ])
+        self.assertEqual(exit_code, 1)
+        self.assertIn("the input bundle is unusable", buffer.getvalue())
 
     def test_missing_pass1_block_is_refused(self) -> None:
         selection = self._selection()
