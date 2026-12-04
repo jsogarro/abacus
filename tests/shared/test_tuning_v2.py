@@ -1,6 +1,7 @@
 """Arm 1 v2 registry, launchers and variant-aware freeze (DU-020)."""
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -15,17 +16,23 @@ from abacus_core.model.loss import TargetScale
 from abacus_core.model.run_specs import budget_hours
 from abacus_core.experiment_contracts import ContractViolation
 from abacus_core.tuning.freeze import (
+    BenchmarkFreeze,
     ExpectedContext,
+    FixedPolicy,
+    FreezeVariant,
     FreezeViolation,
     check_freeze,
     load_frozen,
     write_freeze,
 )
+from abacus_core.tuning.freeze_build import FreezeBuildError
 from abacus_core.tuning.freeze_build import SELECTION_SEAL_FIELD, build_freeze, selection_seal, write_selection_receipt
 from abacus_core.tuning.oos import frozen_specs
-from abacus_core.tuning.protocol import HORIZONS, Cell, SearchPlan, all_cells
+from abacus_core.tuning.protocol import HORIZONS, VALIDATION_FOLD_IDS, Cell, SearchPlan, all_cells
 from abacus_core.tuning.providers import CanonicalInputs, SyntheticProvider
-from abacus_core.tuning.registry import BASELINE_HEAD_ID, HEAD_PROFILES, INITIAL_DF_FLOOR, registry_digest
+from abacus_core.tuning.registry import (
+    BASELINE_HEAD_ID, DF_FLOORS, HEAD_PROFILES, INITIAL_DF_FLOOR, NEURAL_PROFILES, registry_digest,
+)
 from abacus_core.tuning.selection import Evaluation, select_min_mse
 from abacus_core.tuning.v2_launch import (
     V2_DEFAULT_WORKERS,
@@ -98,6 +105,61 @@ HEAD = next(row for row in HEAD_PROFILES if row.candidate_id == BASELINE_HEAD_ID
 
 def _settings() -> dict[tuple[int, str], tuple[object, int]]:
     return {(cell.horizon, cell.supervision): (HEAD, INITIAL_DF_FLOOR) for cell in all_cells()}
+
+
+def _launch_binding(root: Path, provider: SyntheticProvider, registry: V2Registry) -> dict[str, object]:
+    """Bundle, v2 context and output paths for one synthetic launcher call."""
+    bundle_path = root / "bundle"
+    write_bundle(
+        provider.canonical_inputs, records_for(provider.canonical_inputs), bundle_path,
+        code_commit=COMMIT, project_root=PROJECT_ROOT,
+    )
+    expect = root / "expect.json"
+    expect.write_text(
+        json.dumps({"manifests": {
+            "code_digest": code_digest(PROJECT_ROOT),
+            "data_digest": "1" * 64,
+            "backend_digest": "2" * 64,
+            "stationarity_digest": "3" * 64,
+            "overlap_pairs_digest": "4" * 64,
+        }}),
+        encoding="utf-8",
+    )
+    cells = tuple(
+        Cell(horizon=horizon, supervision=case)  # type: ignore[arg-type]
+        for horizon, case in sorted(registry.cell_settings)
+    )
+    try:
+        digest = v2_registry_digest(registry)
+    except KeyError:
+        digest = "ab" * 32
+    expected = ExpectedContext(
+        policy=FixedPolicy.approved(),
+        registry_digest=digest,
+        plan_digest=v2_search_plan().digest,
+        cells=cells,
+        heads={row.candidate_id: row for row in HEAD_PROFILES},
+        neural={row.candidate_id: row for row in NEURAL_PROFILES},
+        df_floors=DF_FLOORS,
+        folds=VALIDATION_FOLD_IDS,
+        manifests=expected_context(str(expect)).manifests,
+        variant=FreezeVariant(network="v2", network_policy=dict(NETWORK_POLICY)),
+        v2_pass2_ids={
+            key: tuple(row.candidate_id for row in registry.pass2_by_cell[key])
+            for key in registry.pass2_by_cell
+        },
+    )
+    return {
+        "bundle": load_bundle(bundle_path),
+        "expected": expected,
+        "mase_reference": MASE,
+        "selection_path": root / "selection.json",
+        "freeze_path": root / "freeze.json",
+        "freeze_id": FREEZE_ID,
+        "started_at_utc": STARTED,
+        "allow_unregistered_device": True,
+        "seconds_per_fit": 1.0,
+    }
 
 
 class RegistryCountTests(unittest.TestCase):
@@ -196,6 +258,19 @@ class RecordedV1FreezeTests(unittest.TestCase):
         self.assertEqual({spec.arm for spec in specs}, {"arm1", "arm4", "arm5"})
         self.assertTrue(all(spec.lags is None for spec in specs))
 
+    def test_v2_context_keeps_the_verified_v1_graphs_and_benchmarks(self) -> None:
+        record = load_frozen(V1_FREEZE)
+        expected = ExpectedContext.approved(
+            variant={"network": "v2", "network_policy": dict(NETWORK_POLICY)},
+            v1_freeze_path=V1_FREEZE,
+        )
+        assert expected.v1_graphs is not None and expected.v1_benchmarks is not None
+        self.assertEqual(
+            expected.v1_graphs,
+            {(item.cell.horizon, item.cell.supervision): item.graph for item in record.cells},
+        )
+        self.assertEqual(expected.v1_benchmarks, record.benchmarks)
+
 
 def _tiny_registry() -> V2Registry:
     cell = (1, "cpi_only")
@@ -230,8 +305,12 @@ def _tiny_registry() -> V2Registry:
 
 
 _WORKER_SCRIPT = r"""
-import json, sys
+import importlib.util, json, sys, tempfile
+from pathlib import Path
 sys.path[:0] = json.loads(sys.argv[1])
+spec = importlib.util.spec_from_file_location("v2_launch_tests", sys.argv[2])
+harness = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(harness)
 from abacus_core.tuning.providers import SyntheticProvider
 from abacus_core.tuning.registry import BASELINE_HEAD_ID, HEAD_PROFILES, INITIAL_DF_FLOOR
 from abacus_core.tuning.v2_launch import run_v2_validation, selection_fingerprint
@@ -262,9 +341,13 @@ registry = V2Registry(
     )},
 )
 provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
-kwargs = dict(provider=provider, registry=registry, device="cpu", pass1_epochs=20, checkpoints=(20,))
-serial = run_v2_validation(**kwargs, workers=1)
-spawned = run_v2_validation(**kwargs, workers=2)
+common = dict(provider=provider, registry=registry, device="cpu", pass1_epochs=20, checkpoints=(20,))
+serial_kwargs = dict(common, workers=1)
+serial_kwargs.update(harness._launch_binding(Path(tempfile.mkdtemp()), provider, registry))
+spawned_kwargs = dict(common, workers=2)
+spawned_kwargs.update(harness._launch_binding(Path(tempfile.mkdtemp()), provider, registry))
+serial = run_v2_validation(**serial_kwargs)
+spawned = run_v2_validation(**spawned_kwargs)
 print(json.dumps({
     "serial": selection_fingerprint(serial),
     "spawned": selection_fingerprint(spawned),
@@ -278,7 +361,7 @@ class LauncherTests(unittest.TestCase):
         # Spawn refuses a `python file.py` __main__ (the required-suite runner).
         # Drive both worker counts from `python -c`, as test_model_device does.
         done = subprocess.run(
-            [sys.executable, "-c", _WORKER_SCRIPT, json.dumps(sys.path)],
+            [sys.executable, "-c", _WORKER_SCRIPT, json.dumps(sys.path), str(Path(__file__))],
             capture_output=True, text=True, check=False,
         )
         self.assertEqual(done.returncode, 0, done.stderr[-3000:])
@@ -325,38 +408,68 @@ class LauncherTests(unittest.TestCase):
             pass2_by_cell={(3, "cpi_only"): tiny.pass2_by_cell[(1, "cpi_only")]},
         )
         provider = SyntheticProvider(horizons=(1, 3), folds_per_horizon=1)
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
         with self.assertRaises(ContractViolation) as caught:
             run_v2_validation(
                 provider, registry, workers=1, device="cpu",
                 pass1_epochs=20, checkpoints=(20,),
+                **_launch_binding(Path(temporary.name), provider, registry),
             )
         self.assertIn("before its Pass 1 lock", str(caught.exception))
 
-    def test_write_v2_selection_seals_the_file_and_keeps_the_lock(self) -> None:
+    def test_validation_writes_the_sealed_selection_and_the_freeze(self) -> None:
         provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
         registry = _tiny_registry()
-        selection = run_v2_validation(
-            provider, registry, workers=1, device="cpu",
-            pass1_epochs=20, checkpoints=(20,), seconds_per_fit=1.0,
-            plan_digest="a" * 64, registry_digest="b" * 64,
-        )
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        path = Path(temporary.name) / "selection.json"
-        digest = write_v2_selection(
-            selection, path, registry=registry,
-            bundle_content_digest="c" * 64, started_at_utc=STARTED,
+        root = Path(temporary.name)
+        binding = _launch_binding(root, provider, registry)
+        copied = BenchmarkFreeze(
+            benchmark_id="bridge", horizon=1, status="not_evaluated",
+            candidate_id=None, detail="copied from the v1 freeze", results_digest=None,
         )
+        expected = replace(binding["expected"], v1_benchmarks=(copied,))  # type: ignore[type-arg]
+        with patch("abacus_core.tuning.v2_launch._pilot_seconds") as pilot:
+            selection = run_v2_validation(
+                provider, registry, workers=1, device="cpu",
+                pass1_epochs=20, checkpoints=(20,),
+                **{**binding, "expected": expected},
+            )
+        pilot.assert_not_called()
+        path = root / "selection.json"
         document = json.loads(path.read_text(encoding="utf-8"))
         self.assertEqual(document[SELECTION_SEAL_FIELD], selection_seal(document))
-        receipt = Path(str(path) + ".sha256").read_text(encoding="ascii")
-        self.assertTrue(receipt.startswith(digest))
+        self.assertEqual(document["plan_digest"], expected.plan_digest)
+        self.assertEqual(document["registry_digest"], expected.registry_digest)
+        receipt = (root / "selection.json.sha256").read_text(encoding="ascii")
+        self.assertEqual(len(receipt.split()[0]), 64)
         self.assertIn("1", document["pass1"])
-        self.assertIn("lock", document["pass1"]["1"])
         cell = document["selections"][0]
         self.assertEqual(cell["candidate_id"], selection.winners[(1, "cpi_only")])
-        self.assertIn("1", cell["lock"])
         self.assertEqual(cell["lock"]["1"]["winner"], selection.locks[1].by_depth[1][3])
+        loaded = load_frozen(root / "freeze.json")
+        self.assertEqual(loaded.benchmarks, (copied,))
+        self.assertIsNotNone(loaded.variant)
+        check = check_freeze(loaded, expected)
+        self.assertTrue(check.ok, check.reasons)
+
+    def test_pilot_is_timed_when_the_caller_supplies_no_seconds(self) -> None:
+        provider = SyntheticProvider(horizons=(1,), folds_per_horizon=1)
+        registry = _tiny_registry()
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        binding = _launch_binding(Path(temporary.name), provider, registry)
+        with patch("abacus_core.tuning.v2_launch._pilot_seconds", return_value=4.0) as pilot:
+            with patch("abacus_core.tuning.v2_launch.print") as printed:
+                run_v2_validation(
+                    provider, registry, workers=1, device="cpu",
+                    pass1_epochs=20, checkpoints=(20,),
+                    **{**binding, "seconds_per_fit": None},
+                )
+        pilot.assert_called_once()
+        text = " ".join(str(call.args[0]) for call in printed.call_args_list)
+        self.assertIn("budget_hours=", text)
 
 
 class V2FreezeRoundTripTests(unittest.TestCase):
@@ -449,6 +562,61 @@ class V2FreezeRoundTripTests(unittest.TestCase):
         }
         document[SELECTION_SEAL_FIELD] = selection_seal(document)
         return document
+
+    def _written_selection(self) -> Path:
+        selection = self._selection()
+        path = self.root / "selection.json"
+        path.write_bytes((json.dumps(selection, indent=2, sort_keys=True) + "\n").encode("utf-8"))
+        write_selection_receipt(path, STARTED)
+        return path
+
+    def test_graph_provenance_is_the_v1_cell_when_the_digests_match(self) -> None:
+        path = self._written_selection()
+        built = build_freeze(
+            self.bundle, self._selection(), self.expected,
+            freeze_id=FREEZE_ID, mase_reference=MASE,
+            allow_unregistered_device=True, selection_path=path,
+        )
+        copied = {
+            (item.cell.horizon, item.cell.supervision): item.graph
+            for item in built.cells
+        }
+        expected = replace(self.expected, v1_graphs=copied)
+        again = self.root / "selection-again.json"
+        again.write_bytes(path.read_bytes())
+        write_selection_receipt(again, STARTED)
+        recorded = build_freeze(
+            self.bundle, self._selection(), expected,
+            freeze_id=FREEZE_ID, mase_reference=MASE,
+            allow_unregistered_device=True, selection_path=again,
+        )
+        for item in recorded.cells:
+            self.assertIs(item.graph, copied[(item.cell.horizon, item.cell.supervision)])
+
+    def test_graph_provenance_refuses_a_bundle_that_is_not_the_v1_cell(self) -> None:
+        path = self._written_selection()
+        built = build_freeze(
+            self.bundle, self._selection(), self.expected,
+            freeze_id=FREEZE_ID, mase_reference=MASE,
+            allow_unregistered_device=True, selection_path=path,
+        )
+        copied = {
+            (item.cell.horizon, item.cell.supervision): replace(
+                item.graph, final_digest="ab" * 32,
+            )
+            for item in built.cells
+        }
+        expected = replace(self.expected, v1_graphs=copied)
+        blocked = self.root / "selection-blocked.json"
+        blocked.write_bytes(path.read_bytes())
+        write_selection_receipt(blocked, STARTED)
+        with self.assertRaises(FreezeBuildError) as caught:
+            build_freeze(
+                self.bundle, self._selection(), expected,
+                freeze_id=FREEZE_ID, mase_reference=MASE,
+                allow_unregistered_device=True, selection_path=blocked,
+            )
+        self.assertIn("not the v1 cell's graph", str(caught.exception))
 
     def test_round_trip_through_build_freeze(self) -> None:
         selection = self._selection()

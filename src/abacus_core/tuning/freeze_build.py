@@ -324,6 +324,41 @@ def _origins(scope: ScoredOrigins) -> OriginSet:
     )
 
 
+def _graph_for_cell(
+    bundle: LoadedBundle,
+    cell: Cell,
+    floor: int,
+    expected: ExpectedContext,
+) -> GraphProvenance:
+    """Bundle provenance, or the matching v1 cell's when that freeze was verified.
+
+    A v2 context built from the verified v1 freeze keeps that cell's graph
+    block. The bundle must carry the same floor and the same three digests;
+    the freeze then records the v1 block rather than one rebuilt from the bundle.
+    A context with no v1 graphs, including today's v1 freeze, keeps ``_graph``.
+    """
+    observed = _graph(bundle, cell, floor)
+    sources = expected.v1_graphs
+    if sources is None:
+        return observed
+    source = sources.get((cell.horizon, cell.supervision))
+    if source is None:
+        raise FreezeBuildError(
+            f"cell {cell.cell_id}: the verified v1 freeze has no graph for this cell"
+        )
+    if (
+        observed.df_floor != source.df_floor
+        or observed.candidate_digest != source.candidate_digest
+        or observed.raw_digest != source.raw_digest
+        or observed.final_digest != source.final_digest
+        or observed.fallback_used != source.fallback_used
+    ):
+        raise FreezeBuildError(
+            f"cell {cell.cell_id}: the bundle graph at floor {floor} is not the v1 cell's graph"
+        )
+    return source
+
+
 def _graph(bundle: LoadedBundle, cell: Cell, floor: int) -> GraphProvenance:
     """The cell's graph provenance, aggregated the way D-092 registers."""
     try:
@@ -522,7 +557,7 @@ def build_freeze(
                 seeds=VALIDATION_SEEDS,
                 origins=_origins(scope),
                 mase_reference=mase,
-                graph=_graph(bundle, cell, floor),
+                graph=_graph_for_cell(bundle, cell, floor, expected),
                 results_digest=_digest(
                     [
                         bundle.manifest.content_digest,

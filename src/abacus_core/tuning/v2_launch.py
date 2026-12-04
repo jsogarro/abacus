@@ -1,19 +1,22 @@
 """Arm 1 v2 validation and test launchers. They wire the search; they do not run it here.
 
 The validation launcher builds the v2 registry and runs it through
-``ProviderStagedRunner`` on CUDA with spawned workers (default 4). The test
-launcher reads a v2 freeze through ``load_frozen`` / ``require_frozen`` /
-``frozen_specs`` / ``run_frozen_matrix``. This PR ships both and does not call
-either on real folds.
+``ProviderStagedRunner`` on CUDA with spawned workers (default 4). It times
+one fit per depth, writes the sealed selection and its receipt, then
+``build_freeze`` / ``write_freeze``. The test launcher reads that freeze
+through ``load_frozen`` / ``require_frozen`` / ``frozen_specs`` /
+``run_frozen_matrix``. This PR ships both and does not call either on real folds.
 """
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import math
 from pathlib import Path
+import time
 from typing import Final
 
 import numpy as np
@@ -311,6 +314,56 @@ def _run_v2_job(job: tuple[object, ...]) -> object:
     )
 
 
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _pilot_seconds(
+    provider: DataProvider,
+    registry: V2Registry,
+    *,
+    device: str,
+    pass1_epochs: int,
+) -> float:
+    """Mean wall-clock seconds of one ``pass1_epochs`` fit at each Pass 1 depth.
+
+    The fits are discarded. They exist so the budget can be reported before the
+    search. ``fit_one_fold`` reseeds each fit, so the discarded fits do not
+    change the draws of the search that follows.
+    """
+    if type(pass1_epochs) is not int or pass1_epochs < 1:
+        raise ContractViolation("pass1_epochs must be a positive integer")
+    runner = ProviderStagedRunner(provider=provider, device=device)
+    seen: set[int] = set()
+    samples: list[float] = []
+    for horizon, rows in sorted(registry.pass1_by_horizon.items()):
+        fold_ids = tuple(provider.fold_ids(horizon))
+        if not fold_ids:
+            continue
+        head, floor = _head_spec(registry, horizon, "cpi_only")
+        cell = _cpi_cell(horizon)
+        for row in rows:
+            if row.rgat_layers in seen:
+                continue
+            seen.add(row.rgat_layers)
+            neural = _pass1_neural(
+                layers=row.rgat_layers,
+                learning_rate=row.learning_rate,
+                weight_decay=row.weight_decay,
+                epochs=pass1_epochs,
+            )
+            started = time.perf_counter()
+            runner.run_checkpoints(
+                cell, row.base_id, VALIDATION_SEEDS[0], (fold_ids[0],),
+                head=head, neural=neural, lam=0.0, floor=floor,
+                checkpoints=(pass1_epochs,),
+            )
+            samples.append(time.perf_counter() - started)
+    if not samples:
+        raise ContractViolation("the pilot needs one Pass 1 row")
+    return sum(samples) / len(samples)
+
+
 def _dispatch(jobs: Sequence[tuple[object, ...]], *, workers: int) -> list[object]:
     if workers == 1:
         return [_run_v2_job(job) for job in jobs]
@@ -323,39 +376,65 @@ def run_v2_validation(
     provider: DataProvider,
     registry: V2Registry,
     *,
+    selection_path: str | Path,
+    freeze_path: str | Path,
+    freeze_id: str,
+    bundle: object,
+    expected: object,
+    mase_reference: object,
     workers: int = V2_DEFAULT_WORKERS,
     device: str = "cuda",
-    plan_digest: str = "",
-    registry_digest: str = "",
     pass1_epochs: int = V2_MAX_EPOCHS,
     checkpoints: tuple[int, ...] = V2_EPOCH_CHECKPOINTS,
     seconds_per_fit: float | None = None,
-    selection_path: str | None = None,
-    bundle_content_digest: str | None = None,
+    benchmarks: Sequence[object] = (),
+    allow_unregistered_device: bool = False,
     started_at_utc: str | None = None,
 ) -> V2Selection:
-    """Run Pass 1 then Pass 2 on ``provider``. Serial when ``workers=1``.
+    """Run Pass 1 then Pass 2, then write the sealed selection and the freeze.
 
-    The registered run is CUDA (DU-008); pass ``device="cpu"`` only for a
-    smoke test. CUDA workers are spawned (D-083). ``seconds_per_fit`` is the
-    measured time of one ``pass1_epochs`` fit from a one-fit-per-depth pilot;
-    the launcher reports fit counts before Pass 1 and the Pass 2 count only
-    after the lock, and hours when that time is supplied. It does not time
-    the pilot itself. Pass 2 jobs for a horizon are queued only after that
-    horizon's Pass 1 lock exists. When ``selection_path`` is set, the sealed
-    selection and its receipt are written there. This function never writes
-    a freeze file.
+    The registered run is CUDA (DU-008); pass ``device="cpu"`` only with
+    ``allow_unregistered_device`` for a synthetic freeze. CUDA workers are
+    spawned (D-083). When ``seconds_per_fit`` is omitted, one fit of
+    ``pass1_epochs`` epochs is timed at each Pass 1 depth and the mean is the
+    budget. An explicit time is that pilot result and skips the timed fits.
+    Fit counts and hours are printed before Pass 1, and the Pass 2 count only
+    after the lock. Pass 2 jobs for a horizon are queued only after that
+    horizon's Pass 1 lock exists.
+
+    The selection file, its receipt, and the freeze are always written. The
+    plan and registry digests on the selection are ``expected``'s. Benchmark
+    rows are ``benchmarks`` when that sequence is non-empty, otherwise the
+    verified v1 freeze's rows kept on ``expected``. This function is not called
+    on real folds by this PR.
     """
+    from .bundle import LoadedBundle
+    from .freeze import BenchmarkFreeze, ExpectedContext, MaseReference, write_freeze
+    from .freeze_build import build_freeze
+
+    if not isinstance(bundle, LoadedBundle):
+        raise ContractViolation("bundle must be a LoadedBundle")
+    if not isinstance(expected, ExpectedContext):
+        raise ContractViolation("expected must be an ExpectedContext")
+    if not isinstance(mase_reference, MaseReference):
+        raise ContractViolation("mase_reference must be a MaseReference")
+    if not isinstance(freeze_id, str) or not freeze_id.strip():
+        raise ContractViolation("freeze_id must be a nonempty string")
+    if expected.variant is None:
+        raise ContractViolation("a v2 validation needs a v2 expected context")
     _workers(workers)
-    _seconds(seconds_per_fit)
+    supplied = _seconds(seconds_per_fit)
     runner = ProviderStagedRunner(provider=provider, device=device)
+    measured = supplied if supplied is not None else _pilot_seconds(
+        provider, registry, device=device, pass1_epochs=pass1_epochs,
+    )
     pass1_fits = 0
     for horizon, rows in registry.pass1_by_horizon.items():
         pass1_fits += len({row.base_id for row in rows}) * len(VALIDATION_SEEDS) * len(
             tuple(provider.fold_ids(horizon))
         )
     pass1_report = report_pass1_budget(
-        seconds_per_fit=seconds_per_fit, workers=workers, n_fits=pass1_fits, epochs=pass1_epochs,
+        seconds_per_fit=measured, workers=workers, n_fits=pass1_fits, epochs=pass1_epochs,
     )
     pass1_fits_reported = pass1_report["fits"]
     pass1_epochs_reported = pass1_report["epochs"]
@@ -406,7 +485,7 @@ def run_v2_validation(
     locked_fold_ids = {horizon: tuple(provider.fold_ids(horizon)) for horizon in locks}
     pass2_report = report_pass2_budget(
         registry, locks, locked_fold_ids,
-        seconds_per_fit=seconds_per_fit, workers=workers, epoch_basis=pass1_epochs,
+        seconds_per_fit=measured, workers=workers, epoch_basis=pass1_epochs,
     )
     pass2_settings = pass2_report["settings"]
     pass2_fits_reported = pass2_report["fits"]
@@ -459,23 +538,38 @@ def run_v2_validation(
         winners[(horizon, case)] = select_min_mse(evaluations)
 
     selection = V2Selection(
-        plan_digest=plan_digest,
-        registry_digest=registry_digest,
+        plan_digest=expected.plan_digest,
+        registry_digest=expected.registry_digest,
         device=device,
         pass1={horizon: tuple(rows) for horizon, rows in pass1_records.items()},
         locks=locks,
         pass2={key: tuple(rows) for key, rows in pass2_records.items()},
         winners=winners,
     )
-    if selection_path is not None:
-        if bundle_content_digest is None or started_at_utc is None:
-            raise ContractViolation(
-                "selection_path needs bundle_content_digest and started_at_utc"
-            )
-        write_v2_selection(
-            selection, selection_path, registry=registry,
-            bundle_content_digest=bundle_content_digest, started_at_utc=started_at_utc,
-        )
+    started = started_at_utc if started_at_utc is not None else _utc_now()
+    selection_file = Path(selection_path)
+    selection_file.parent.mkdir(parents=True, exist_ok=True)
+    write_v2_selection(
+        selection, selection_file, registry=registry,
+        bundle_content_digest=bundle.manifest.content_digest, started_at_utc=started,
+    )
+    payload = json.loads(selection_file.read_text(encoding="utf-8"))
+    supplied_rows = tuple(benchmarks) if benchmarks else (
+        tuple(expected.v1_benchmarks) if expected.v1_benchmarks is not None else ()
+    )
+    copied: list[BenchmarkFreeze] = []
+    for item in supplied_rows:
+        if not isinstance(item, BenchmarkFreeze):
+            raise ContractViolation("benchmarks must be BenchmarkFreeze records")
+        copied.append(item)
+    record = build_freeze(
+        bundle, payload, expected,
+        freeze_id=freeze_id, mase_reference=mase_reference, benchmarks=tuple(copied),
+        allow_unregistered_device=allow_unregistered_device, selection_path=selection_file,
+    )
+    freeze_file = Path(freeze_path)
+    freeze_file.parent.mkdir(parents=True, exist_ok=True)
+    write_freeze(record, freeze_file)
     return selection
 
 

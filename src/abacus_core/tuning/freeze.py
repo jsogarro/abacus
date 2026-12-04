@@ -1757,6 +1757,8 @@ class ExpectedContext:
     masks: Mapping[str, str] | None = None
     variant: FreezeVariant | None = None
     v2_pass2_ids: Mapping[tuple[int, str], tuple[str, ...]] | None = None
+    v1_graphs: Mapping[tuple[int, str], GraphProvenance] | None = None
+    v1_benchmarks: tuple[BenchmarkFreeze, ...] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.policy, FixedPolicy):
@@ -1773,6 +1775,18 @@ class ExpectedContext:
         _require_int_tuple("expected folds", self.folds)
         if self.manifests is not None and not isinstance(self.manifests, FreezeManifests):
             raise FreezeViolation("expected manifests must be FreezeManifests")
+        if self.v1_graphs is not None:
+            if not isinstance(self.v1_graphs, Mapping) or not self.v1_graphs:
+                raise FreezeViolation("v1_graphs must be a nonempty mapping")
+            for graph in self.v1_graphs.values():
+                if not isinstance(graph, GraphProvenance):
+                    raise FreezeViolation("v1_graphs values must be GraphProvenance")
+        if self.v1_benchmarks is not None:
+            if not isinstance(self.v1_benchmarks, tuple):
+                raise FreezeViolation("v1_benchmarks must be a tuple")
+            for item in self.v1_benchmarks:
+                if not isinstance(item, BenchmarkFreeze):
+                    raise FreezeViolation("v1_benchmarks must be BenchmarkFreeze records")
 
     @classmethod
     def approved(
@@ -1826,6 +1840,8 @@ class ExpectedContext:
                 network=str(variant["network"]),
                 network_policy=dict(policy_raw),
             )
+        v1_graphs: dict[tuple[int, str], GraphProvenance] | None = None
+        v1_benchmarks = None
         if cell_settings is None:
             record = v1_freeze
             if record is None:
@@ -1838,6 +1854,10 @@ class ExpectedContext:
                     + "; ".join(v1_check.reasons)
                 )
             cell_settings = cell_settings_from_v1_cells(record.cells)
+            v1_graphs = {}
+            for item in record.cells:
+                v1_graphs[(item.cell.horizon, item.cell.supervision)] = item.graph
+            v1_benchmarks = tuple(record.benchmarks)
         registry = build_v2_registry(cell_settings)
         v2_plan = v2_search_plan()
         v2_plan.validate(extra_digests=(v2_plan.digest,))
@@ -1858,6 +1878,8 @@ class ExpectedContext:
                 key: tuple(row.candidate_id for row in registry.pass2_by_cell[key])
                 for key in registry.pass2_by_cell
             },
+            v1_graphs=v1_graphs,
+            v1_benchmarks=v1_benchmarks,
         )
 
 

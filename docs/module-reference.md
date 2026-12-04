@@ -5024,8 +5024,11 @@ is claimed. That is why verification takes an external context.
 - `class OriginGeometry(folds, origins_per_fold)` and
   `class FreezeVariant(network, network_policy)`: optional top-level freeze key;
   absent means v1 and is omitted from the digest. `class ExpectedContext(...,
-  variant=None)` with `approved()` and `approved(variant=...)` for the v2
-  context: the approved sources the caller supplies.
+  variant=None, v1_graphs=None, v1_benchmarks=None)` with `approved()` and
+  `approved(variant=...)` for the v2 context: the approved sources the caller
+  supplies. A v2 context built from the verified v1 freeze keeps that freeze's
+  graph block per cell and its benchmark rows. A caller that passes
+  `cell_settings` supplies neither.
   Verification never trusts a copy of the approved policy, registry or
   manifest digests stored inside the document being checked.
 - `class FreezeCheck(ok, reasons, unverified, test_only, complete,
@@ -5208,9 +5211,8 @@ Validation and test launchers, wired and not run on real folds. Default
 - `report_pass2_budget(registry, locks, fold_ids, *, seconds_per_fit=None, workers=4, epoch_basis=200)`:
   new Pass 2 fits after the lock, excluding the held CPI rows. Empty locks are refused.
   On the production grid with 40 folds and both depths at 200 epochs this is 568 × 120
-- `run_v2_validation(provider, registry, *, workers=4, device="cuda", seconds_per_fit=None, selection_path=None, ...) -> V2Selection`.
-  Reports the Pass 1 count before fitting and the Pass 2 count only after the lock.
-  `selection_path` writes the sealed selection and its receipt. It does not write a freeze
+- `run_v2_validation(provider, registry, *, selection_path, freeze_path, freeze_id, bundle, expected, mase_reference, workers=4, device="cuda", seconds_per_fit=None, ...) -> V2Selection`.
+  When `seconds_per_fit` is omitted, times one `pass1_epochs` fit per Pass 1 depth and uses the mean. Reports that budget before Pass 1 and the Pass 2 count only after the lock. Always writes the sealed selection, its receipt, then `build_freeze` / `write_freeze`. Benchmarks are the caller's when passed, otherwise `expected.v1_benchmarks`
 - `write_v2_selection(selection, path, *, registry, bundle_content_digest, started_at_utc) -> str`:
   the sealed document `build_freeze` reads, plus the receipt. Returns the file SHA-256
 - `run_v2_test(...)`: `load_frozen`, `require_frozen`, `require_test_graph_access`,
