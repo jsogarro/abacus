@@ -707,7 +707,7 @@ class NotebookCellTests(unittest.TestCase):
 
     def test_the_pins_are_checked_again_after_the_build_and_the_assembly_cannot_truncate(self):
         cell = cell_source("# 3.1.2-exec")
-        self.assertEqual(cell.count("assert_fixedb_pins(FIXEDB_REF)"), 2)
+        self.assertEqual(cell.count("assert_fixedb_pins(FIXEDB_REF)"), 3)   # the demo's, the build's, the loaded build's
         self.assertIn("zip(t312_family_order, parallel_map(t312_family, t312_family_order, GRAPH_WORKERS), strict=True)", cell)
         self.assertIn("verify=FIXEDB_PINNED_QUANTILES", cell)
 

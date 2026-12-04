@@ -85,6 +85,48 @@ class NightlyAlert(unittest.TestCase):
         self.assertIn("--pattern", runs(job))
         self.assertIn("needs.scope.outputs.heavy == 'true'", job["if"])
 
+    def test_heavy_notebook_job_provisions_phase3_and_recorded_benchmark_root_only(self):
+        job = workflow()["jobs"]["heavy"]
+        heavy_step = next(step for step in job["steps"] if "--pattern" in step.get("run", ""))
+        step_env = heavy_step.get("env", {})
+        self.assertEqual(step_env.get("RECORDED_BENCH_ROOT"), "/work/verification/6a-arm1-oos/root")
+        self.assertIn("ABACUS_BENCH_ROOT", heavy_step["run"])
+        self.assertIn("ABACUS_PHASE3_BUNDLE", heavy_step["run"])
+        self.assertIn("abacus_core.phase3_build build", heavy_step["run"])
+
+        # Dry-run the step's shell logic with a stub docker binary to verify each matrix file's exact flags.
+        with tempfile.TemporaryDirectory() as tmp:
+            stub_dir = Path(tmp)
+            calls = stub_dir / "docker.calls"
+            docker = stub_dir / "docker"
+            docker.write_text(textwrap.dedent(f"""\
+                #!/usr/bin/env bash
+                printf '%s\\n' "$*" >> {calls}
+                """))
+            docker.chmod(0o755)
+            for matrix_file in job["strategy"]["matrix"]["file"]:
+                calls.write_text("")
+                env = {
+                    **os.environ,
+                    "PATH": f"{stub_dir}:{os.environ['PATH']}",
+                    "MATRIX_FILE": matrix_file,
+                    "RECORDED_BENCH_ROOT": step_env["RECORDED_BENCH_ROOT"],
+                }
+                result = subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", heavy_step["run"]],
+                    check=False, cwd=PROJECT, env=env, capture_output=True, text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                invoked = calls.read_text().strip()
+                self.assertIn(f"--pattern {matrix_file} tests/heavy", invoked)
+                if matrix_file == "test_notebook_full_run.py":
+                    self.assertIn("-e ABACUS_BENCH_ROOT=/work/verification/6a-arm1-oos/root", invoked)
+                    self.assertIn("-e ABACUS_PHASE3_BUNDLE=/tmp/abacus-phase3-store", invoked)
+                    self.assertIn("python -m abacus_core.phase3_build build --project-root /work", invoked)
+                else:
+                    self.assertNotIn("ABACUS_BENCH_ROOT", invoked)
+                    self.assertNotIn("ABACUS_PHASE3_BUNDLE", invoked)
+
 
 class NightlyBlock(unittest.TestCase):
     def block(self, *, open_issue: str = "", labels: str = "", gh_fails: bool = False) -> subprocess.CompletedProcess[str]:

@@ -1,22 +1,22 @@
-"""Task 6a.1.2: the df-only graph adapter over the notebook-owned Arm 1 graph.
+"""Task 6a.1.2: the df-only graph adapter over the Arm 1 graph in ``abacus_core.arm1_graph``.
 
 Why this module is an adapter and not an estimator
 --------------------------------------------------
-The canonical Granger/BH/fallback logic is notebook-owned.  ``GRANGER_P``,
-``MIN_DF_RESID``, ``bh_select``, ``run_granger_family``, ``fallback_edgeset`` and
-``final_arm1_graph`` live in ``notebook/Abacus_Unified_STGNN_FINAL.py`` and no
-package module owns them.  Build plan 4.2 therefore asks for "a small read-only
+The canonical Granger/BH/fallback logic lives in ``abacus_core/arm1_graph.py``:
+``GRANGER_P``, ``MIN_DF_RESID``, ``bh_select``, ``run_granger_family``,
+``fallback_edgeset`` and ``final_arm1_graph`` are defined there, unannotated, and
+the notebook uses the same text.  Build plan 4.2 therefore asks for "a small read-only
 definition-loader/adapter with exact unique markers/allowlists, isolated
 per-call configuration and explicit dependencies", and forbids "a wholesale
 independent rewrite of all graph logic".  So this module:
 
-* extracts *only* the named definitions it needs from the export, by exact
+* extracts *only* the named definitions it needs from that module's source, by exact
   unique marker line, and ``exec``s *only* those extracted blocks into a
   namespace this module owns;
-* never executes a notebook cell, never reads a data file and never touches the
-  notebook's own runtime globals;
+* never imports the module, never reads a data file and never touches any
+  runtime globals;
 * injects the one tunable quantity — the residual-df floor — by overriding
-  ``MIN_DF_RESID`` in that private namespace, so the notebook source itself is
+  ``MIN_DF_RESID`` in that private namespace, so the module source itself is
   unchanged and two floors can be evaluated side by side;
 * recomputes Benjamini-Hochberg on each resulting family instead of reusing
   adjusted values computed under another floor.
@@ -78,6 +78,7 @@ from .registry import (
 __all__: tuple[str, ...] = (
     "GRAPH_RECORD_SCHEMA",
     "GRAPH_BLOCK_MARKERS",
+    "GRAPH_MODULE_RELATIVE",
     "NOTEBOOK_EXPORT_RELATIVE",
     "SPEARMAN_FALLBACK_LAG",
     "CANONICAL_PREREQUISITES",
@@ -109,8 +110,11 @@ __all__: tuple[str, ...] = (
 #: Identifies what a record digest covers, so a later shape change is visible.
 GRAPH_RECORD_SCHEMA: Final = "abacus-tuning-graph-record-v1"
 
-#: Repo-relative path of the committed notebook export this adapter reads.
-NOTEBOOK_EXPORT_RELATIVE: Final = Path("notebook") / "Abacus_Unified_STGNN_FINAL.py"
+#: Repo-relative path of the module whose source this adapter reads.
+GRAPH_MODULE_RELATIVE: Final = Path("src") / "abacus_core" / "arm1_graph.py"
+
+#: The name this constant had while the notebook export owned the definitions.
+NOTEBOOK_EXPORT_RELATIVE: Final = GRAPH_MODULE_RELATIVE
 
 #: Spec A.3: the fallback uses one lag-1 Spearman in-neighbour per effect.
 SPEARMAN_FALLBACK_LAG: Final = 1
@@ -131,11 +135,11 @@ _MEASUREMENT_COLUMNS: Final[tuple[str, ...]] = (
 
 
 class NotebookDefinitionError(RuntimeError):
-    """The targeted notebook definition block is missing, ambiguous or unusable."""
+    """The targeted definition block is missing, ambiguous or unusable."""
 
 
 class _LoadedCallable(Protocol):
-    """A definition lifted from the export; its signature lives in the notebook."""
+    """A definition lifted from the module source; its signature lives there."""
 
     def __call__(self, *args: object) -> object: ...
 
@@ -154,7 +158,7 @@ CANONICAL_PREREQUISITES: Final[tuple[str, ...]] = (
 
 @dataclass(frozen=True, slots=True)
 class DefinitionBlock:
-    """One named definition to lift out of the notebook export.
+    """One named definition to lift out of the graph module source.
 
     ``marker`` is matched against a whole source line (constants) or against the
     start of one (functions).  It must match exactly once; the loader refuses
@@ -299,7 +303,7 @@ def extract_definition_source(
     source: str,
     blocks: Sequence[DefinitionBlock] = GRAPH_BLOCK_MARKERS,
     *,
-    filename: str = "<notebook-export>",
+    filename: str = "<arm1-graph-module>",
 ) -> tuple[DefinitionBlockSource, ...]:
     """Slice the named definitions out of ``source`` without executing anything.
 
@@ -341,7 +345,7 @@ def extract_definition_source(
 
 
 def _default_dependencies() -> dict[str, object]:
-    """The notebook's own third-party imports, resolved at load time.
+    """The graph module's own imports, resolved at load time.
 
     ``statsmodels`` and ``scipy`` are resolved through ``importlib`` so that
     importing this module needs only numpy and pandas, exactly like the rest of
@@ -382,11 +386,11 @@ def build_namespace(
 def _default_export_path() -> Path:
     for start in (Path(__file__).resolve().parent, Path.cwd().resolve()):
         for candidate in (start, *start.parents):
-            export = candidate / NOTEBOOK_EXPORT_RELATIVE
+            export = candidate / GRAPH_MODULE_RELATIVE
             if export.is_file():
                 return export
     raise NotebookDefinitionError(
-        f"notebook export {NOTEBOOK_EXPORT_RELATIVE} was not found above {Path(__file__).resolve().parent}"
+        f"graph module {GRAPH_MODULE_RELATIVE} was not found above {Path(__file__).resolve().parent}"
     )
 
 
@@ -400,7 +404,7 @@ def _require_floor(floor: int) -> None:
 def _require_notebook_constant(name: str, actual: object, expected: object) -> None:
     if actual != expected:
         raise NotebookDefinitionError(
-            f"notebook constant {name} is {actual!r} but the approved registry says {expected!r}"
+            f"graph constant {name} is {actual!r} but the approved registry says {expected!r}"
         )
 
 
@@ -410,7 +414,7 @@ class GraphDefinitions:
 
     Construct through :func:`load_graph_definitions`.  The object is immutable
     from the caller's side: each binding is a private namespace, and the
-    notebook file is only ever read.  Identity equality is deliberate — the
+    source file is only ever read.  Identity equality is deliberate — the
     per-floor bindings are a cache, not part of the value.
     """
 
@@ -518,17 +522,17 @@ class GraphDefinitions:
 
 
 def load_graph_definitions(export_path: Path | None = None) -> GraphDefinitions:
-    """Read the export and load the graph definitions, or refuse.
+    """Read the graph module source and load the definitions, or refuse.
 
     Refuses when the file is missing, when any required marker is missing or
-    non-unique, and when the notebook's fixed constants disagree with the
+    non-unique, and when the module's fixed constants disagree with the
     approved registry — a drift that would silently change the science.
     """
     path = _default_export_path() if export_path is None else Path(export_path)
     try:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError as error:
-        raise NotebookDefinitionError(f"notebook export {path} does not exist") from error
+        raise NotebookDefinitionError(f"graph module {path} does not exist") from error
     sources = extract_definition_source(text, filename=str(path))
     base = build_namespace(sources, floor=INITIAL_DF_FLOOR)
     constants: dict[str, object] = {

@@ -1,7 +1,8 @@
 # Module reference
 
-Per-module reference for all 22 Python modules in `src/abacus_core/` (the
-directory also holds a `py.typed` marker, not documented here) and all ten
+Per-module reference for the Python modules in `src/abacus_core/` (29 top-level
+modules plus the `model/`, `benchmarks/`, `reporting/`, and `tuning/`
+subpackages; `py.typed` is a marker file, not documented here) and all ten
 `notebook/abacus_*.py` modules (nine compatibility shims plus
 `abacus_baselines.py`, which has independent logic) along with the two
 notebook exports and the evidence-snapshot helper. For how these modules fit
@@ -2137,6 +2138,410 @@ this module stays data-only.
 `tests/shared/test_diagnostics.py` (12 test functions) is the only test file
 that imports `abacus_core.diagnostics`.
 
+---
+
+## src/abacus_core/asof_history.py
+
+Policy-driven as-of monthly history reconstruction and the frozen Arm 1
+transformation (Tasks 1.3.0 and 3.1.1). Both `notebook/Abacus_Unified_STGNN_FINAL.ipynb`
+and `abacus_core.phase3_build` import this module so inline notebook runs and
+stored Phase 3 builds execute identical functions. It does not acquire data,
+fill missing calendar months, or write files. Function bodies are intentionally
+unannotated.
+
+### Public API
+
+- `t311_FROZEN_CONFIG_SHA256 = "3bfeabbeb23d637527c2b30300892ad25a0426ada9382f93d64e2176097f76bf"`:
+  expected SHA-256 of canonicalized `config/frozen_series_config_v1.json`.
+- `load_events_by_series(path, series_ids)`: reads `master_events.csv` for
+  `series_ids`, normalizes `known_at` to timezone-naive UTC timestamps, and
+  returns one `DataFrame` per series. Keeps missing and withdrawn rows so later
+  tombstones supersede earlier finite versions during as-of selection.
+- `select_versions_asof(ev_s, asof, first_vintage, fallback=True)`: selects one
+  version per `(period_start, period_end)` interval as known at `asof`,
+  dropping non-finite and NaN rows after deduplication. Under DU-001
+  (`asof < first_vintage` and `fallback=True`), retains only the oldest vintage
+  (`known_at == min known_at`) and sets `vintage_proxy=True` with
+  `proxy_vintage=first_vintage`.
+- `monthly_aggregate(snap, policy)`: reduces one series's as-of snapshot into
+  completed monthly observations under `policy` (`native_cadence` in
+  `{"M", "D", "W"}`, `mode`, `period_policy`, `cross_month_week`); leaves
+  unobserved months absent.
+- `forward_fill_quarterly(snap, month_index)`: Task 1.3.0(a) carry-forward for
+  quarterly releases; each release enters at `month(known_at)` with no
+  backdating and tracks `staleness_m`, `new_info`, and `entry_month`.
+- `truncate_to_lag(monthly, asof, L_s)`: retains only rows with
+  `ref_month <= month(asof) - int(L_s)`.
+- `positive_or_raise(values, series, mode)`: raises `ValueError` if
+  `mode == "log"` and any non-null value is `<= 0`.
+- `level_representation(values, arm1_class, log_or_arcsinh)`: returns float
+  values unchanged for `arm1_class == "diff"`, else `np.log` when
+  `log_or_arcsinh == "log"` and `np.arcsinh` otherwise.
+- `represent_series(values, policy)`: guards non-diff `"log"` series via
+  `positive_or_raise` before calling `level_representation`.
+- `represent_levels(history, policies)`: applies `represent_series` to every
+  column of `history`, preserving its index.
+- `monthly_history_asof(events_by_series, asof, policies, first_vintages, fallback=True)`:
+  builds the wide monthly level frame (continuous `PeriodIndex` named
+  `ref_month`, missing months left `NaN`) and per-series provenance `flags`
+  frame as known at `asof`.
+- `t311_canonical_config(obj)`: serializes `obj` as canonical ASCII JSON
+  (`sort_keys=True, separators=(",", ":"), ensure_ascii=True`).
+- `load_frozen_config(path, expected_sha256=t311_FROZEN_CONFIG_SHA256)`: reads
+  JSON from `path` and asserts its canonical SHA-256 equals `expected_sha256`.
+- `arm1_flags(t311_frozen)`: extracts `{series: decision}` from
+  `t311_frozen["arm1_stationarity"]["series"]`.
+- `flags_digest(t311_flags)`: SHA-256 hex digest of
+  `t311_canonical_config(t311_flags)`.
+- `apply_arm1(levels_rep, t311_flags)`: applies `"levels"` (identity) or
+  `"diff"` (`.diff(1)`) per column on a continuous monthly `PeriodIndex` so
+  gaps remain `NaN`.
+- `assert_invariant_10(records)`: asserts every `(fold_id, horizon)` record
+  carries one identical `(frozen_config_sha256, flags_digest)` pair.
+- `one_month_change(rep)`: returns `rep.diff(1)`.
+
+### Invariants
+
+- Missing and withdrawn event rows remain in `load_events_by_series` output so
+  a later tombstone supersedes an earlier finite value before
+  `select_versions_asof` filters to `state == "finite"` and non-null `value`
+  (`src/abacus_core/asof_history.py:27-43`, `src/abacus_core/asof_history.py:66-68`).
+- Version ties resolve in `["period_end", "period_start", "known_at", "version"]`
+  order (`keep="last"`), and DU-001 proxying activates only when
+  `bool(fallback) and asof < first_vintage`
+  (`src/abacus_core/asof_history.py:55-66`).
+- Monthly `"passthrough"` aggregation raises `ValueError` if more than one
+  event maps to the same reference month
+  (`src/abacus_core/asof_history.py:81-84`).
+- `monthly_history_asof` filters `period_end <= asof` before monthly
+  aggregation and then applies `truncate_to_lag` with each series's frozen
+  `L_s` (`src/abacus_core/asof_history.py:182-186`,
+  `src/abacus_core/asof_history.py:253-255`).
+- `load_frozen_config` raises `AssertionError` on any canonical hash mismatch
+  (`src/abacus_core/asof_history.py:283-288`).
+- `apply_arm1` rejects any non-`PeriodIndex`, non-monthly (`freqstr` outside
+  `{"M", "ME"}`), non-monotonic, duplicated, or gappy index, and any decision
+  outside `{"levels", "diff"}` (`src/abacus_core/asof_history.py:300-322`).
+
+### Tests
+
+Direct imports: `tests/shared/test_phase3_modules.py` (golden digest parity and
+Invariant 9 publication-lag checks), `tests/shared/test_phase3_granger_harness.py`,
+`tests/shared/test_phase3_build.py`,
+`notebook/tests/test_notebook_aggregation_parity.py`, and
+`notebook/tests/test_phase3_bundle_cells.py`. Also named in the notebook import
+allowlist in `notebook/tests/test_starter_notebook.py`.
+
+---
+
+## src/abacus_core/arm1_graph.py
+
+Rolling folds, Granger HAC-Wald hypothesis families, Benjamini–Hochberg edge
+selection, lag-1 Spearman fallback graphs, fold diagnostics, and the D-033 edge
+cache (Tasks 3.1.2, 3.1.3, 3.4.1, and 3.4.2). Both the notebook and
+`abacus_core.phase3_build` import it directly; `abacus_core.tuning.graph`
+reads its source file by exact single-line markers (`GRAPH_BLOCK_MARKERS`) to
+bind alternate `MIN_DF_RESID` floors in isolated namespaces. Because of that
+marker extractor, each constant sits on its own line and function signatures
+remain unannotated and unwrapped. It does not perform file I/O or fit models.
+
+### Public API
+
+- Constants: `GRANGER_P = 6`, `FOURIER_K = 2`, `BH_Q = 0.05`,
+  `HORIZONS = (1, 3, 6, 12)`, `MIN_DF_RESID = 30`, `ROLLING_SPAN_MONTHS = 120`,
+  `TEST_MONTHS = 3`, `ORIGIN_STEP_MONTHS = 1`, `FIXEDB_DRAWS = 200_000`,
+  `FIXEDB_CHUNK = 10_000`, `FIXEDB_SEED_BASE = 2026`,
+  `FIXEDB_PINNED_QUANTILES` (pinned 95%, 99%, and 99.9% quantiles for
+  `(114, 4)`, `(109, 5)`, and `(97, 11)`), `SPEARMAN_LAG = 1`,
+  `MIN_CORR_OBS = 30`, and `SA_EXCEPTION_SERIES = ("MEDCPIM158SFRBCLE",
+  "TRMMEANCPIM158SFRBCLE", "CORESTICKM159SFRBATL")`.
+- `nw_bandwidth(h)`: Newey–West Bartlett bandwidth `max(h - 1, 4)`.
+- `primary_reference(h)`: returns `"wild_hc3"` for `h <= ORIGIN_STEP_MONTHS`,
+  else `"fixedb"`.
+- `fixedb_reference(n, L)`: draws and sorts `FIXEDB_DRAWS` fixed-b Wald
+  reference statistics from `np.random.default_rng(FIXEDB_SEED_BASE + 1000 * L + n)`.
+- `fixedb_pvalue(W, n, L, ref_cache)`: upper-tail empirical p-value of Wald
+  statistic `W` against `ref_cache[(n, L)]`, computing and caching the
+  reference on a miss.
+- `phase3_policy(h)`: returns the `TimingPolicy` for Task 3.1.2 rolling folds
+  at horizon `h` (10-year span, `test_months=3`, `purge_months=h`,
+  `embargo_months=max(3, h - 1)`).
+- `rolling_folds_for_horizon(month_ends, h)`: enumerates `FoldWindow` tuples
+  stepping by `TEST_MONTHS` over `month_ends`.
+- `fourier2(periods)`: returns the `(len(periods), 4)` seasonal sine/cosine
+  harmonics (`FOURIER_K = 2`) for monthly `periods`.
+- `horizon_dependent(d_y, h, scale=1.0)`: forward `h`-month mean of `d_y`
+  (`skipna=False`) multiplied by `scale`.
+- `candidate_pairs(nodes, overlap_pairs)`: returns `(admissible, excluded)`
+  sorted ordered pairs `(cause, effect)` with `cause != effect`, excluding any
+  undirected pair in `overlap_pairs`.
+- `pair_design(d_y, z_x, h, rows, scale)`: builds `(y, design, kept_index)`
+  with intercept, `GRANGER_P` own lags, `GRANGER_P` cause lags (columns 7..12),
+  and `fourier2`, dropping non-finite rows.
+- `hac_wald_statsmodels(y, X, cause_cols, L)`: Newey–West Bartlett HAC Wald
+  F-test via `statsmodels.OLS`; returns `stat`, `wald`, `p_F`, `df_resid`,
+  `n_obs`.
+- `hac_wald_numpy(y, X, cause_cols, L)`: independent NumPy implementation of
+  the same HAC Wald F-test for parity verification.
+- `ols_f_test(y, X, cause_cols)`: classical OLS joint F-test on `cause_cols`;
+  returns `stat_ols`, `p_ols`, `df_resid`, `n_obs`.
+- `granger_rows(fold, h)`: monthly `PeriodIndex` of training origins at or
+  before `last_label_eligible_origin(fold, h)`.
+- `run_granger_family(d, z, fold, h, nodes, overlap_pairs, ref_cache, cpi_id="CPIAUCNS")`:
+  evaluates every ordered pair for one `(fold, h)` family, scaling `cpi_id`
+  effects by `1200.0`, marking excluded/short/rank-deficient pairs, and
+  returning a `DataFrame` sorted by `["cause", "effect"]`.
+- `assert_fixedb_pins(refs)`: verifies the pinned 95%, 99%, and 99.9%
+  quantiles in `FIXEDB_PINNED_QUANTILES` within `1e-9`.
+- `bh_select(p, q=BH_Q)`: Benjamini–Hochberg selection returning
+  `(reject, adjusted)`.
+- `by_select(p, q=BH_Q)`: Benjamini–Yekutieli selection returning `reject`.
+- `raw_arm1_edgeset(results, fold, h, nodes, overlap_pairs)`: applies BH (plus
+  BY and asymptotic-F BH diagnostic counts) to `"tested"` rows and returns
+  `(EdgeSet, record)` with `-log10(q_bh)` edge weights.
+- `class GrangerArm1Estimator`: estimator wrapper with class attributes
+  `name = "granger-bh-arm1"` and `arm = "arm1"`,
+  `__init__(self, horizon, ref_cache=None, overlap_pairs=())`, and
+  `estimate(self, fold, series_ids, data)` returning the raw `EdgeSet` with
+  `cpi_id=None`.
+- `lead_lag_spearman(z_x, z_y, rows, lag=SPEARMAN_LAG)`: lag-`lag` Spearman
+  correlation `(rho, p_value, n_obs)` over finite paired rows; returns NaNs
+  when `n_obs < MIN_CORR_OBS` or either series is constant.
+- `fallback_edgeset(z, fold, h, nodes, overlap_pairs)`: builds the correlation
+  fallback `(EdgeSet, record)` picking at most one strongest finite `|rho|`
+  admissible in-neighbour per effect node.
+- `final_arm1_graph(raw, raw_record, z, fold, h, nodes, overlap_pairs)`:
+  returns `(raw, raw_record)` when `raw` has at least one edge, else runs
+  `fallback_edgeset` while retaining the raw family's counts and metadata.
+- `edge_jaccard(a, b)`: Jaccard similarity of two edge sets (1.0 when both are
+  empty).
+- `fold_diagnostics(results, final_es, final_record, prev_final_es, nodes, proxy_series)`:
+  per-fold diagnostic summary dict (degrees, isolate fraction, Jaccard vs
+  previous fold, fallback, SA-exception edge count, proxy count).
+- `diagnostics_table(rows)`: converts diagnostic dicts into a 15-column
+  `DataFrame`.
+- `expectation_findings(table)`: per-horizon summary of fallback rate (< 10%
+  check) and folds outside the 30–60% isolate-fraction band.
+- `edges_canonical(final_edges)`: canonical JSON of sorted `(fold_id, h)`
+  records with sorted `(cause, effect)` edges and fallback flag.
+- `edges_digest(final_edges)`: SHA-256 hex digest of `edges_canonical`.
+- `build_edge_cache(folds_by_h, final_edges, granger_results, overlap_pairs, nodes)`:
+  builds the D-033 cache dict keyed by `(fold_id, h)`.
+- `edge_cache_get(cache, fold_id, h)`: returns the cache entry for
+  `(fold_id, h)`.
+- `edge_cache_family(cache, fold_id, h)`: returns the admissible pair list from
+  the cache entry for `(fold_id, h)`.
+- `edge_cache_coverage(cache)`: returns a `DataFrame` of `(fold_id, h, N, arm)`
+  rows sorted by `(fold_id, h)`.
+
+### Invariants
+
+- Marker stability for `tuning/graph.py`: every constant sits on its own line
+  and extracted functions remain unannotated so `GRAPH_BLOCK_MARKERS` matches
+  exactly one line per block (`src/abacus_core/arm1_graph.py:4-6`,
+  `src/abacus_core/arm1_graph.py:22-37`).
+- Design width is fixed at 17 columns (`1 + 2 * GRANGER_P + 2 * FOURIER_K`)
+  with cause columns at `7..12`, asserted on every call to `pair_design`
+  (`src/abacus_core/arm1_graph.py:158-162`).
+- Label eligibility: `run_granger_family` restricts origins through
+  `granger_rows` and asserts `rows[-1] <= last_label_eligible_origin(fold, h)`
+  (`src/abacus_core/arm1_graph.py:234-241`,
+  `src/abacus_core/arm1_graph.py:265-267`).
+- Only `"tested"` pairs (passing overlap exclusion, `df_resid >= MIN_DF_RESID`,
+  and full column rank) enter BH selection
+  (`src/abacus_core/arm1_graph.py:279-290`,
+  `src/abacus_core/arm1_graph.py:377-383`).
+- `bh_select` and `by_select` reject non-1D arrays and NaN p-values with
+  `ValueError` (`src/abacus_core/arm1_graph.py:328-360`).
+- `assert_fixedb_pins` enforces the three pinned fixed-b quantile triples
+  within `1e-9` (`src/abacus_core/arm1_graph.py:319-325`).
+- `fallback_edgeset` excludes undirected `overlap_pairs` and requires at least
+  `MIN_CORR_OBS = 30` finite paired observations with non-constant series
+  (`src/abacus_core/arm1_graph.py:483-506`).
+
+### Tests
+
+Direct imports: `tests/shared/test_phase3_modules.py` (golden digest parity and
+`GRAPH_BLOCK_MARKERS` single-line checks),
+`tests/shared/test_phase3_granger_harness.py`,
+`tests/shared/test_phase3_build.py`,
+`notebook/tests/test_phase3_bundle_cells.py`,
+`tests/heavy/test_phase3_granger_sweeps.py`, and
+`tests/heavy/test_notebook_full_run.py` (verifies optional
+`ABACUS_PHASE3_BUNDLE` provenance via `edges_digest`). Its source file is also
+read directly by `abacus_core.tuning.graph` under
+`tests/shared/test_tuning_graph.py`, and the module is named in the notebook
+import allowlist in `notebook/tests/test_starter_notebook.py`.
+
+---
+
+## src/abacus_core/phase3_build.py
+
+One-time, manifest-checked builder, publisher, loader, and verifier for Phase 3
+artifacts (Tasks 1.3.0, 3.1.1, 3.1.2, 3.1.3, 3.4.2, and the D-033 edge cache),
+together with the per-fold CPI audit (`audit_phase3_fold`) and loaded-bundle
+fold adapter (`load_phase3_fold`) called by the notebook. Computes as-of
+histories, Arm 1 transforms, Granger HAC-Wald tables, and raw and final edge
+sets from frozen inputs using `asof_history` and `arm1_graph`, serializing
+arrays as C-contiguous `.npy` files and metadata/edges as canonical JSON (never
+`.npz`, gzip, or text floats). Exposes a CLI
+(`python -m abacus_core.phase3_build build|check`). An absent, malformed,
+stale, or altered store raises `Phase3BundleError`; nothing falls back to
+recomputing.
+
+### Public API
+
+Exports declared in `__all__`:
+
+- `FULL_SPEC: Final = Phase3Spec()`: default specification for the 104
+  quarterly folds (`0..103`), four horizons `(1, 3, 6, 12)`, and
+  `asof_history.t311_FROZEN_CONFIG_SHA256`.
+- `class Phase3BundleError(ValueError)`: raised when a store is absent,
+  malformed, stale, already exists at write time, or differs from a rebuild.
+- `class Phase3Spec` (frozen dataclass): `fold_ids: tuple[int, ...] = tuple(range(FULL_FOLDS))`,
+  `horizons: tuple[int, ...] = arm1_graph.HORIZONS`,
+  `frozen_sha256: str = asof_history.t311_FROZEN_CONFIG_SHA256`. Methods:
+  `to_json(self) -> Json`, `classmethod from_json(cls, value: object) -> Phase3Spec`.
+- `class Phase3Build` (dataclass): in-memory container holding `spec`,
+  `project_root`, `nodes`, `overlap_pairs`, `month_ends`, `asof`, `hist`, `z`,
+  `d`, `proxy`, `tables`, `raw_json`, `final_json`, `family`, `fixedb`,
+  `fixedb_keys`, `fixedb_digest`, `tables_digest`, `edges_digest`,
+  `code_digest`, `input_digests`, `environment`, and `stage_seconds`. Methods:
+  - `folds(self) -> dict[int, tuple[object, ...]]`: rolling `FoldWindow` tuples
+    per horizon from `month_ends`.
+  - `raw_edges(self) -> dict[Key, EdgePair]`: re-derives raw BH `(EdgeSet, record)`
+    pairs from `tables` and verifies canonical JSON equality with `raw_json`.
+  - `final_edges(self) -> dict[Key, EdgePair]`: re-derives final `(EdgeSet, record)`
+    pairs (with fallback) from `tables` and `z` and verifies canonical JSON
+    equality with `final_json`.
+  - `edge_cache(self) -> dict[Key, dict[str, object]]`: builds the D-033 edge
+    cache from verified `final_edges()`.
+  - `regenerate_fixedb(self, workers: int) -> dict[Key, Ref]`: rebuilds fixed-b
+    reference arrays from `fixedb_keys` when the store holds only keys, raising
+    `Phase3BundleError` if `fixedb_digest` disagrees.
+- `build_phase3(project_root: str | Path, *, workers: int, spec: Phase3Spec = FULL_SPEC) -> Phase3Build`:
+  computes Phase 3 from frozen inputs under single-threaded BLAS/OpenMP pools
+  (`threadpool_limits(1)`).
+- `write_phase3(build: Phase3Build, out_dir: str | Path, *, code_commit: str | None = None) -> Path`:
+  stages files beside `out_dir` and publishes atomically via `os.replace`,
+  refusing an existing path or symlink.
+- `load_phase3(out_dir: str | Path, project_root: str | Path, *, verify: bool = True) -> Phase3Build`:
+  reads a published store and, when `verify=True`, checks manifest schema,
+  manifest file-entry paths, every file's SHA-256, absence of unlisted files,
+  `content_digest`, `code_digest`, all five frozen input digests, and the
+  recomputed `tables_digest`, `edges_digest`, and (when stored)
+  `fixedb_digest`.
+- `audit_phase3_fold(fold_id: int, hist: pd.DataFrame, d: pd.DataFrame, *, target_frames: Mapping[int, pd.DataFrame], first_disclosed_level: pd.Series[float]) -> tuple[list[str], dict[int, int]]`:
+  verifies one fold's as-of `CPIAUCNS` dependent series
+  (`arm1_graph.horizon_dependent(d["CPIAUCNS"], h, 1200.0)`) against the
+  annualized log-ratio formula on `hist["CPIAUCNS"]` within `1e-9` and compares
+  overlapping origins against `target_frames[h]["target_value"]`, allowing only
+  exact matches (`<= 1e-9`) or revision gaps explained within `1e-9` by
+  differences between `hist["CPIAUCNS"]` and `first_disclosed_level` over
+  `[origin, origin + h]`. Raises `AssertionError` (`STOP-312-CPI as-of formula`
+  or `STOP-312-CPI unexplained`) on drift and returns `(lines, compared_by_h)`.
+  Called by the notebook's inline `t312_fold_inputs` and by `load_phase3_fold`.
+- `load_phase3_fold(fold_id: int, *, build: Phase3Build, folds: Mapping[int, Sequence[_FoldWithTestStart]], target_frames: Mapping[int, pd.DataFrame], first_disclosed_level: pd.Series[float]) -> tuple[pd.DataFrame, pd.DataFrame, set[str], list[str], dict[int, int]]`:
+  rejects empty `target_frames` with `ValueError`, asserts that every horizon in
+  `target_frames` agrees on `folds[h][fold_id].test_start` (where
+  `_FoldWithTestStart` is the private `Protocol` exposing
+  `test_start: pd.Timestamp`) and matches `build.asof[fold_id]`, runs
+  `audit_phase3_fold` on `build.hist[fold_id]` and `build.d[fold_id]`, and
+  returns `(z, d, set(proxy), lines, compared_by_h)`. Used by the notebook's
+  `t312-asof` segment via `functools.partial` when `ABACUS_PHASE3_BUNDLE` is
+  set.
+- `check_phase3(out_dir: str | Path, project_root: str | Path, *, workers: int) -> Json`:
+  validates the stored bundle's files and content digests, rebuilds the
+  store's spec into a temporary directory, compares every file digest plus
+  `content_digest`, `tables_digest`, `edges_digest`, and `fixedb_digest`
+  against the rebuild, and raises `Phase3BundleError` on any difference.
+
+Additional module constants and CLI helpers (not in `__all__`): `SCHEMA`
+(`"abacus-phase3-bundle-v1"`), `MANIFEST` (`"manifest.json"`), `LAYOUT`
+(`"layout.json"`), `FIXEDB_STORE_LIMIT_BYTES` (`256 * 10**6`), `INPUT_FILES`
+(the five frozen input paths: `EVENTS_CSV`, `FEATURES_CSV`, `FROZEN_CONFIG`,
+`REGISTRY_CONFIG`, `METADATA_CONFIG`), `FRAME_KINDS = ("hist", "z", "d")`,
+`FULL_FOLDS = 104`, `input_digests(project_root: Path) -> dict[str, str]`, and
+`main(argv: Sequence[str] | None = None) -> int`.
+
+### Invariants
+
+- Single-thread guard per worker: `build_phase3` runs inside
+  `threadpool_limits(1)` and calls `assert_single_thread()` so worker count
+  never changes output bytes (`src/abacus_core/phase3_build.py:356-357`).
+- Full-run shape checks: for `spec == FULL_SPEC`, `_assert_full` requires 30
+  nodes with `CPIAUCNS` first, exact equality with `CONSTRUCTION_OVERLAP_PAIRS`,
+  432 month-ends, 104 quarterly as-of dates per horizon, and 416 Granger tables
+  (`src/abacus_core/phase3_build.py:329-336`,
+  `src/abacus_core/phase3_build.py:393-394`,
+  `src/abacus_core/phase3_build.py:408-424`).
+- Fixed-b storage threshold and regenerate mode: reference arrays are written
+  under `fixedb/` only when `build.fixedb` contains every key in
+  `build.fixedb_keys` and their combined size is at most
+  `FIXEDB_STORE_LIMIT_BYTES` (256 MB); when any key is absent (such as
+  re-writing a build loaded from a regenerate-mode store) or the total exceeds
+  the limit, `layout.json` records `"mode": "regenerate"` and
+  `Phase3Build.regenerate_fixedb` verifies the regenerated digest
+  (`src/abacus_core/phase3_build.py:168-173`,
+  `src/abacus_core/phase3_build.py:497-499`,
+  `src/abacus_core/phase3_build.py:510`,
+  `src/abacus_core/phase3_build.py:525-527`).
+- Atomic, no-overwrite publication: `write_phase3` rejects any pre-existing
+  `out_dir` or symlink and stages into a sibling directory removed on error
+  before calling `os.replace` (`src/abacus_core/phase3_build.py:520-556`).
+- Strict load and check verification: `_manifest_files` rejects malformed,
+  absolute, parent-traversing (`..`), or duplicate paths
+  (`src/abacus_core/phase3_build.py:578-592`); `_verify_store` requires
+  `layout.json` in the manifest, verifies every file SHA-256, rejects unlisted
+  files, and checks `content_digest` (`src/abacus_core/phase3_build.py:595-609`);
+  `_verify_content_digests` recomputes and verifies `tables_digest`,
+  `edges_digest`, and stored `fixedb_digest`
+  (`src/abacus_core/phase3_build.py:628-643`); `_verify_inputs` checks
+  `code_digest` and all five frozen input SHA-256 digests
+  (`src/abacus_core/phase3_build.py:646-655`). `load_phase3` runs all four
+  when `verify=True` and never invokes `build_phase3`
+  (`src/abacus_core/phase3_build.py:736-746`); `check_phase3` validates the
+  store and content digests before rebuilding and compares every file and
+  content digest against the rebuild (`src/abacus_core/phase3_build.py:891-913`).
+- Edge re-derivation check: `raw_edges()` and `final_edges()` always re-derive
+  from the stored tables and `z` frames and compare canonical JSON against the
+  stored `edges/*.json`, catching tampered edge files even when loaded with
+  `verify=False` (`src/abacus_core/phase3_build.py:149-159`,
+  `src/abacus_core/phase3_build.py:299-304`).
+- Per-fold CPI audit and loaded-fold alignment: `_audit_fold_horizon` and
+  `audit_phase3_fold` check every non-null `horizon_dependent(d["CPIAUCNS"], h,
+  1200.0)` entry against `(1200.0 / h) * (log(end) - log(start))` on
+  `hist["CPIAUCNS"]` within `1e-9` (`STOP-312-CPI as-of formula`) and require
+  every difference from `target_frames[h]` to be either `<= 1e-9` or explained
+  within `1e-9` by a level revision over `[origin, origin + h]`
+  (`STOP-312-CPI unexplained`) (`src/abacus_core/phase3_build.py:768-857`);
+  `load_phase3_fold` rejects empty `target_frames` (`ValueError`), asserts
+  cross-horizon and bundle `asof` equality, and delegates to `audit_phase3_fold`
+  before returning the fold payload (`src/abacus_core/phase3_build.py:860-885`).
+
+### Tests
+
+Direct imports: `tests/shared/test_phase3_build.py` (fixture build shape, exact
+store round-trip, fixed-b key regeneration and regenerate-mode re-write
+preservation, byte determinism and worker-count independence,
+tamper/stale/absent refusal, leakage perturbation checks, manifest digest
+checks, `check_phase3`, `audit_phase3_fold` exact-match, explained-revision,
+unexplained-drift, and formula-mismatch checks, and `load_phase3_fold`
+verified-fold return, cross-horizon/bundle `asof` mismatch, and audit-failure
+propagation), `notebook/tests/test_phase3_bundle_cells.py` (notebook
+`ABACUS_PHASE3_BUNDLE` switch behavior, no-fallback refusal, and static AST
+verification that `t312_fold_audit`, `t312_fold_loaded`, `audit_phase3_fold`,
+and `load_phase3_fold` are not defined in the notebook and that the notebook
+imports and calls `audit_phase3_fold` and `load_phase3_fold` from
+`abacus_core.phase3_build`),
+`tests/heavy/test_phase3_granger_sweeps.py` (`FullBuildTests`: full 104-fold
+build, store round-trip with recomputed `tables_digest`/`fixedb_digest` against
+the pinned `EDGES_DIGEST`, and serial `check_phase3(..., workers=1)`
+byte-for-byte parity against the `workers=2` store), and
+`tests/heavy/test_notebook_full_run.py` (verifies optional
+`ABACUS_PHASE3_BUNDLE` provenance via `load_phase3`). Also named in the
+notebook import allowlist in `notebook/tests/test_starter_notebook.py`.
+
 ## src/abacus_core/model/
 
 The Phase 4 model subpackage. It is a subpackage on purpose (D-036):
@@ -2997,10 +3402,11 @@ serial loop over a plain dict.
 
 ### model/wild_bootstrap.py — Task 3.1.2 (N2, DU-003)
 
-The Arm 1 Granger primary p-value at h = 1. The notebook's `run_granger_family`
-and `synthetic_pair_pvalues` call it when `primary_reference(h)` is `"wild_hc3"`,
-and `tuning.graph` passes it into the namespace it builds from those cells. It
-reads no file and holds no state.
+The Arm 1 Granger primary p-value at h = 1. `abacus_core.arm1_graph.run_granger_family`
+(imported by the notebook and `abacus_core.phase3_build`) and the notebook's
+`synthetic_pair_pvalues` call it when `primary_reference(h)` is `"wild_hc3"`,
+and `tuning.graph` passes it into the namespace it builds from `arm1_graph.py`.
+It reads no file and holds no state.
 
 - `wild_hc3_pvalue(y, design, cause_cols, key) -> tuple[float, float]`: the HC3
   Wald statistic on the `cause_cols` block divided by its length, and a restricted
@@ -3009,8 +3415,9 @@ reads no file and holds no state.
   over `WILD_B` = 1,999 draws, extended on the same stream to `WILD_B_EXTENDED` =
   19,999 when it is below `WILD_EXTEND_BELOW` = 0.05.
 - `wild_seed(key) -> int`: the first 8 bytes, little-endian, of the SHA-256 of
-  `f"{WILD_SEED_BASE}|{key}"` (`WILD_SEED_BASE` = 20261120). The notebook keys a
-  real pair as `fold|h|cause|effect` and a synthetic pair by a hash of its data,
+  `f"{WILD_SEED_BASE}|{key}"` (`WILD_SEED_BASE` = 20261120). `arm1_graph.run_granger_family`
+  keys a real pair as `fold|h|cause|effect` and the notebook's
+  `synthetic_pair_pvalues` keys a synthetic pair by a hash of its data,
   so a pair's p-value does not depend on worker order (D-082).
 - `by_floor_limited(m, alpha) -> bool`: true when BY's first step over `m` tests,
   `alpha / (m * H_m)`, is below the 1/20,000 p-value floor; false for `m` < 1.
@@ -3771,6 +4178,189 @@ under the same candidate id.
 
 ---
 
+## src/abacus_core/recorded_benchmarks.py
+
+Verified reader for recorded benchmark panels (`panels/benchmarks-<period>/`)
+so notebook runs can reuse recorded SARIMA, full-pool XGBoost, and gasoline-oil
+bridge forecasts instead of refitting them. Each period panel is verified once
+through `abacus_core.model.artefacts.read_panel` and checked against its
+declared period, freeze digest, and optional target digest, retaining its
+verified `mase_reference` table for active-scale auditing. When given a
+verified tuning freeze, it also verifies that the recorded root's
+`benchmarks/freeze.json` matches the tuning freeze's benchmark selections
+before reading any panel, and for `"test"` panels requires every scored tuned
+benchmark/horizon row to have `status == "selected"` in the verified freeze. It
+performs no fitting and writes no files; any missing, altered, or mismatched
+freeze, panel, selected-winner status, or scale raises `RecordedBenchmarkError`
+with no fallback to fitting.
+
+### Public API
+
+- `class RecordedBenchmarkError(ValueError)`: raised when a recorded panel or
+  benchmark freeze is absent, altered, missing a requested `model_id`,
+  disagrees with an inline audit frame, active MASE denominators, or a verified
+  tuning freeze, scores a tuned test row without a `"selected"` winner, or does
+  not match the expected freeze, period, or target
+  (`src/abacus_core/recorded_benchmarks.py:38-39`).
+- `class RecordedBenchmarks(NamedTuple)`: fields `panel: pd.DataFrame`,
+  `digests: dict[str, dict[str, str | None]]` (per-period `panel_digest`,
+  `mask_digest`, `target_digest`, `mase_reference_digest`, `freeze_digest`, and
+  `code_commit`), and `mase_references: Mapping[str, pd.DataFrame] =
+  MappingProxyType({})` (per-period verified `mase_reference` DataFrames kept
+  from the same single `read_panel` pass,
+  `src/abacus_core/recorded_benchmarks.py:145-148`,
+  `src/abacus_core/recorded_benchmarks.py:407`). Methods:
+  - `frame(self, model_id: str) -> pd.DataFrame`: returns `model_id`'s rows in
+    the harness's `["fold_id", "h", "origin", "target_value", "forecast"]`
+    column shape, in requested period order
+    (`src/abacus_core/recorded_benchmarks.py:156-158`).
+  - `scored(self, model_id: str) -> pd.Series[bool]`: boolean mask recording
+    whether each row of `frame(model_id)` was scored when the panel was
+    recorded (`src/abacus_core/recorded_benchmarks.py:160-162`).
+  - `check_against_inline(self, frames: Mapping[str, pd.DataFrame], *, atol: float = 1e-12) -> None`:
+    requires each inline benchmark frame to match the recorded rows for its
+    `model_id` on `["fold_id", "h", "origin"]` keys (order-independent) and on
+    `target_value` and `forecast` within `atol` (`rtol=0.0`, `equal_nan=True`)
+    (`src/abacus_core/recorded_benchmarks.py:164-180`).
+  - `check_mase_denominators(self, period: str, period_frames: Mapping[str, pd.DataFrame], required: Iterable[tuple[int, int, object]], mase_denominators: pd.DataFrame, *, atol: float = 1e-12) -> None`:
+    requires the active `(fold_id, h)` scales from `mase_denominators` (union
+    of keys present in `period_frames` and `required`, ignoring inactive keys)
+    to match the verified recorded `mase_references[period]` scales in key set,
+    positivity/finiteness, and value within `atol` (`rtol=0.0`)
+    (`src/abacus_core/recorded_benchmarks.py:42-93`,
+    `src/abacus_core/recorded_benchmarks.py:182-240`).
+- `check_benchmark_freeze_matches_tuning(configs: Mapping[tuple[str, int], object], tuning_freeze: _TuningFreeze, *, panel: pd.DataFrame | None = None) -> None`:
+  normalizes `configs` (from `read_benchmark_freeze(root).configs`) through
+  `abacus_core.tuning.freeze_build.benchmark_status_from_harness` and verifies
+  that every `(benchmark_id, horizon)` key and its `(status, candidate_id,
+  results_digest)` tuple match `tuning_freeze.benchmarks` exactly (where
+  `_TuningFreeze` is the private `Protocol` requiring a `.benchmarks`
+  `Sequence[BenchmarkFreeze]`). When `panel` is supplied (a verified
+  test-period benchmark panel), also requires every scored tuned
+  benchmark/horizon row in `panel` to have `status == "selected"` in the
+  verified freeze (`src/abacus_core/recorded_benchmarks.py:23-30`,
+  `src/abacus_core/recorded_benchmarks.py:33-35`,
+  `src/abacus_core/recorded_benchmarks.py:96-142`,
+  `src/abacus_core/recorded_benchmarks.py:243-274`,
+  `src/abacus_core/recorded_benchmarks.py:277-308`).
+- `load_recorded_benchmarks(root: Path, *, freeze_digest: str, periods: tuple[str, ...] = ("validation", "test"), target_digest: str | None = None, tuning_freeze: _TuningFreeze | None = None) -> RecordedBenchmarks`:
+  verifies and concatenates `root/panels/benchmarks-<period>` for each period
+  in `periods`, returning `RecordedBenchmarks(panel, digests,
+  mase_references)`. When `tuning_freeze` is supplied, verifies
+  `root/benchmarks/freeze.json` against `freeze_digest` and
+  `tuning_freeze.benchmarks` before reading any panel, and re-checks each
+  verified `"test"` panel with `panel=stored.panel` so scored tuned test rows
+  must have a `"selected"` winner
+  (`src/abacus_core/recorded_benchmarks.py:355-409`).
+
+### Invariants
+
+- `load_recorded_benchmarks` rejects an empty `periods` tuple
+  (`src/abacus_core/recorded_benchmarks.py:371-372`).
+- When `tuning_freeze` is supplied, `load_recorded_benchmarks` reads
+  `root/benchmarks/freeze.json` through `read_benchmark_freeze`, checks
+  `stored_freeze.digest == freeze_digest`, and calls
+  `check_benchmark_freeze_matches_tuning(stored_freeze.configs, tuning_freeze)`
+  before calling `read_panel` on any period directory
+  (`src/abacus_core/recorded_benchmarks.py:373-383`). After verifying a
+  `"test"` period panel, it calls
+  `check_benchmark_freeze_matches_tuning(stored_freeze.configs, tuning_freeze, panel=stored.panel)`
+  so test-period replay enforces the selected-winner rule without blocking
+  `"validation"` panels (`src/abacus_core/recorded_benchmarks.py:403-404`).
+- `check_benchmark_freeze_matches_tuning` translates harness-schema errors
+  (`FreezeBuildError`, `FreezeViolation`, `ValueError`, `TypeError`,
+  `AttributeError`) into `RecordedBenchmarkError` and rejects unexpected
+  `(family, h)` entries in `configs`
+  (`src/abacus_core/recorded_benchmarks.py:96-122`), requires
+  `tuning_freeze.benchmarks` to be a non-empty sequence (not `str`/`bytes`) of
+  `BenchmarkFreeze` rows without duplicate `(benchmark_id, horizon)` keys
+  (`src/abacus_core/recorded_benchmarks.py:125-142`), and rejects any
+  missing/extra key or differing `(status, candidate_id, results_digest)` tuple
+  (`src/abacus_core/recorded_benchmarks.py:288-306`).
+- Test-period selected-winner guard: when `panel` is passed to
+  `check_benchmark_freeze_matches_tuning`,
+  `_check_scored_tuned_benchmarks_selected` requires `panel` to be a DataFrame
+  with columns `{"model_id", "h", "scored"}`, a non-null boolean `scored`
+  column, and non-null integer `h` values on scored rows
+  (`src/abacus_core/recorded_benchmarks.py:243-256`,
+  `src/abacus_core/recorded_benchmarks.py:307-308`). For every deduplicated
+  `(model_id, h)` with `scored == True`, it maps tuned benchmark names — both
+  persisted harness IDs (`bridge_regression`, `sarima_univariate`,
+  `xgboost_full_pool`) and canonical catalogue IDs (`bridge`, `sarima`,
+  `xgboost`) — via `_TUNED_MODEL_FAMILIES`
+  (`src/abacus_core/recorded_benchmarks.py:23-30`) and raises
+  `RecordedBenchmarkError` if `(family, h)` is absent from the verified freeze
+  or its status is not `"selected"` (for example `"not_evaluated"`). Fixed
+  models and unscored (`scored == False`) rows are permitted
+  (`src/abacus_core/recorded_benchmarks.py:252-274`).
+- Each period directory is read once via `read_panel`, its manifest is
+  re-validated for `period`, `freeze_digest`, optional `target_digest`, and
+  `str | None` digest fields, its verified `mase_reference` DataFrame is stored
+  in `mase_references[period]`, and any `OSError`, `ValueError`, or `KeyError`
+  converts to `RecordedBenchmarkError`
+  (`src/abacus_core/recorded_benchmarks.py:311-352`,
+  `src/abacus_core/recorded_benchmarks.py:388-407`).
+- Freeze-digest policy: a `"validation"` panel may have `freeze_digest: None`
+  (recorded before a freeze exists), but any non-null `freeze_digest` on
+  `"validation"` and every `"test"` panel's `freeze_digest` must equal
+  `freeze_digest` (`src/abacus_core/recorded_benchmarks.py:318-330`,
+  `src/abacus_core/recorded_benchmarks.py:344-348`).
+- When `target_digest` is supplied, it pins `"test"` if `"test"` is in
+  `periods`, otherwise the last requested period
+  (`src/abacus_core/recorded_benchmarks.py:349-352`,
+  `src/abacus_core/recorded_benchmarks.py:384`,
+  `src/abacus_core/recorded_benchmarks.py:397`).
+- `frame()` and `scored()` raise `RecordedBenchmarkError` if `model_id` has no
+  rows in `panel` (`src/abacus_core/recorded_benchmarks.py:150-162`).
+- `check_against_inline` checks exact key alignment after sorting on
+  `["fold_id", "h", "origin"]` and absolute tolerance `atol` (`rtol=0.0`,
+  `equal_nan=True`) so NaNs match only positionally
+  (`src/abacus_core/recorded_benchmarks.py:164-180`).
+- `check_mase_denominators` requires a verified `mase_references[period]`
+  DataFrame with exact columns `{"fold_id", "h", "scale"}` and unique
+  `(fold_id, h)` keys (`src/abacus_core/recorded_benchmarks.py:42-57`,
+  `src/abacus_core/recorded_benchmarks.py:192`), builds the active
+  `(fold_id, h)` key set as the deduplicated union of `period_frames` and
+  `required` (`src/abacus_core/recorded_benchmarks.py:60-76`,
+  `src/abacus_core/recorded_benchmarks.py:193`), requires `mase_denominators`
+  to supply `{"fold_id", "horizon_m", "mase_denominator"}` without duplicate
+  `(fold_id, h)` rows while ignoring inactive keys
+  (`src/abacus_core/recorded_benchmarks.py:79-93`,
+  `src/abacus_core/recorded_benchmarks.py:194-200`), rejects missing active
+  local scales or key-set mismatch against the recorded reference
+  (`src/abacus_core/recorded_benchmarks.py:201-217`), requires all active local
+  and recorded scales to be finite and strictly positive
+  (`src/abacus_core/recorded_benchmarks.py:218-226`), and rejects any drift
+  beyond `atol` with `rtol=0.0`
+  (`src/abacus_core/recorded_benchmarks.py:227-240`).
+
+### Tests
+
+Direct imports: `tests/shared/test_recorded_benchmarks.py` (multi-period and
+single-period loads, scored masks, digest reporting, single-read
+`mase_references`, manifest revalidation, freeze/period/target/byte rejection,
+`check_benchmark_freeze_matches_tuning` and `tuning_freeze` winner/digest/edge-case
+refusal before panel reads, test-period selected-winner enforcement across both
+harness and catalogue `model_id` names while allowing unscored test rows and
+validation rows, `check_mase_denominators` active-key/tolerance/
+malformed/non-positive checks, harness scoring parity, `check_against_inline`
+row-order/tolerance/NaN checks, and verification against
+`verification/6a-arm1-oos/root` and `verification/6a-freeze/freeze.json`),
+`notebook/tests/test_recorded_benchmark_cells.py` (notebook `ABACUS_BENCH_ROOT`
+switch behavior, expensive fit functions unreached when set, inline
+cheap-benchmark audit, recorded `scored` mask enforcement,
+`check_mase_denominators` audit before scoring, `tuning_freeze` and
+`check_benchmark_freeze_matches_tuning` with test-period selected-winner checks
+in `t5bench-load` and `6b.2.1`, persisted-to-catalogue `model_id` alias
+normalization and collision/extra-ID rejection in `6b.2.1`, and no-fallback
+refusal), and `tests/heavy/test_notebook_full_run.py` (verifies the committed
+validation panel under `verification/6a-arm1-oos/root` against independent
+SHA-256 provenance pins before executing the notebook export in recorded-replay
+mode). Also named in the notebook import allowlist in
+`notebook/tests/test_starter_notebook.py`.
+
+---
+
 ## src/abacus_core/evaluation.py
 
 Tasks 6b.1.1, 6b.1.2. A-14's generic scorer: MASE with seed dispersion
@@ -4468,9 +5058,13 @@ approved source is the owner-approved versionFINAL search specification. The
 three plan records are data, so a de-escalation would be a record swap behind
 the human gate of specification Section 12, not a second code path — and both
 de-escalation records are inactive and refused. Nothing in this subpackage
-fits the real data yet: the canonical quarterly fold path, the as-of
-histories and the Arm-1 representation are notebook-owned (PR #201), so the
-readiness functions refuse by name instead of returning a stand-in.
+acquires provider data or builds canonical inputs on its own: the canonical
+quarterly fold path, as-of histories, and Arm-1 representation live in
+`asof_history.py`, `arm1_graph.py`, and `phase3_build.py`, and the readiness
+functions refuse by name when no `CanonicalInputs` (or `PairFamilyInputs`) is
+supplied rather than returning a stand-in (real validation runs pass a verified
+bundle written by `6a.PREGATE2` via `tuning/bundle.py` and `run-validation
+--inputs`).
 
 ### tuning/\_\_init\_\_.py and tuning/\_\_main\_\_.py
 
@@ -4838,16 +5432,16 @@ deliberately non-zero decoder, and `screen_head` bitwise equal to a fit's own
 
 ### tuning/graph.py — Task 6a.1.2
 
-The df-only graph adapter over the notebook-owned Arm 1 graph. `GRANGER_P`,
-`MIN_DF_RESID`, `bh_select`, `run_granger_family`, `fallback_edgeset` and
-`final_arm1_graph` live in `notebook/Abacus_Unified_STGNN_FINAL.py`; a
-wholesale rewrite is forbidden, so this module lifts *only* the named
-definitions it needs out of the export by exact unique marker and `exec`s
-*only* those blocks into a namespace it owns. It never executes a notebook
-cell, never reads a data file and never touches the notebook's runtime
-globals. It injects the one tunable quantity — the residual-df floor — by
-overriding `MIN_DF_RESID` in that private namespace, so the notebook source is
-unchanged and two floors can be evaluated side by side, and it recomputes
+The df-only graph adapter over the Arm 1 graph in `src/abacus_core/arm1_graph.py`.
+`GRANGER_P`, `MIN_DF_RESID`, `bh_select`, `run_granger_family`,
+`fallback_edgeset` and `final_arm1_graph` live in `src/abacus_core/arm1_graph.py`;
+a wholesale rewrite is forbidden, so this module lifts *only* the named
+definitions it needs out of that module's source by exact unique marker and
+`exec`s *only* those blocks into a namespace it owns. It never imports the
+module, never reads a data file and never touches any runtime globals. It
+injects the one tunable quantity — the residual-df floor — by overriding
+`MIN_DF_RESID` in that private namespace, so the module source is unchanged
+and two floors can be evaluated side by side, and it recomputes
 Benjamini-Hochberg on each resulting family rather than reusing adjusted
 values computed under another floor.
 
@@ -4857,11 +5451,13 @@ enlarge the family enough to sink a previously surviving edge, and nothing
 here tries to make that monotonic.
 
 - `GRAPH_RECORD_SCHEMA = "abacus-tuning-graph-record-v1"`,
-  `NOTEBOOK_EXPORT_RELATIVE`, `SPEARMAN_FALLBACK_LAG = 1`,
+  `GRAPH_MODULE_RELATIVE = Path("src") / "abacus_core" / "arm1_graph.py"`,
+  `NOTEBOOK_EXPORT_RELATIVE` (alias for `GRAPH_MODULE_RELATIVE`),
+  `SPEARMAN_FALLBACK_LAG = 1`,
   `GRAPH_BLOCK_MARKERS` (the exact definition blocks to lift) and
   `CANONICAL_PREREQUISITES`.
 - `class DefinitionBlock(kind, name, marker)`, `class DefinitionBlockSource`,
-  `extract_definition_source(source, blocks=GRAPH_BLOCK_MARKERS, *, filename)`
+  `extract_definition_source(source, blocks=GRAPH_BLOCK_MARKERS, *, filename="<arm1-graph-module>")`
   and `build_namespace(sources, *, floor, seed=None)`: the extraction and the
   isolated per-call namespace.
 - `class GraphDefinitions` and `load_graph_definitions(export_path=None)`:

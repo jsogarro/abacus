@@ -287,7 +287,7 @@ class FallbackRecordingTests(unittest.TestCase):
 
         namespace = {
             "pd": pd, "np": np, "HORIZONS": horizons, "month_ends": month_ends, "T6A_ROOT": None,
-            "T6A_TEST_PERIOD": test_period,
+            "T6A_TEST_PERIOD": test_period, "T5_RECORDED": None,
             "FOLD_ASOF": [None] * len(folds[1]), "t312_folds": folds,
             "t312_trim": {h: scoreable_validation_origins(f, h) for h, f in folds.items()},
             "t312_fd_level": pd.Series(1.0, index=pd.PeriodIndex(month_ends, freq="M")),
