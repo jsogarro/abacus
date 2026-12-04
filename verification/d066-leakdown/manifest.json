@@ -1,0 +1,48 @@
+{
+  "status": "A2 reproduction gate FAILED at noise_e20; B-E not run",
+  "generated_utc": "2026-11-29T00:05:29Z",
+  "branch": "diag/d066-leakdown",
+  "base_commit": "e8aa03c2",
+  "code_commit": "uncommitted working tree on e8aa03c2",
+  "executed_script_sha256": "f037d0944d253c81077d91eee1e9eccc26c882caae8020b59fbe293b7b5344bc",
+  "executed_test_sha256": "c2ef8f5479ec69f877c92710d150bc9b15d01d751b11d2c5654b830d48fbdd91",
+  "script_sha256_now": "dc5428bc9caa2eed3c0375369b74b98a1333aad023abd5ace04f093ac8ba0c18",
+  "script_note": "the working-tree script was edited after the run: Condition NamedTuple replaced _row positional args, a head_weight field was added to FitResult, and ASSUMPTIONS text was corrected. The generator, model setup and seeds are unchanged; executed snapshot kept privately.",
+  "image": "abacus-v5-contract-check",
+  "image_id": "sha256:16066c728bff70057b7b046db7695e9fb72ef8d2d549ffa8442a0b5311f8b0f9",
+  "torch": "2.8.0+cpu",
+  "numpy": "2.0.2",
+  "pandas": "2.3.3",
+  "python": "3.12.8",
+  "device": "cpu",
+  "threads": 1,
+  "deterministic_algorithms": true,
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "fold": "noise",
+  "epochs": 20,
+  "elapsed_seconds_condition": 64.1,
+  "elapsed_seconds_container": 101.7,
+  "registration": {
+    "pr": 245,
+    "branch": "docs/design-reassessment-registration",
+    "row": "DU-014",
+    "sequencing": "A1-A3 run on the posted, unmerged PR (panel 2 to 1); B-E held",
+    "pr_245_head_sha_note": "verified locally against origin/docs/design-reassessment-registration after the run (retrospective); the head at run time is assumed equal, not recorded",
+    "pr_245_head_sha": "88e3147dd3c859f49df1d360376ddc5d5cbe82ee"
+  },
+  "interrupted_attempt": {
+    "script_sha256": "46fd6b1c67a2534b40a60ee20d2aab8d41aeeeed71580bcc438aea3d46bc1ec7",
+    "seconds": 426,
+    "output": "none",
+    "finished_utc": "2026-11-28T23:57:37Z (killed by operator)"
+  },
+  "real_data_read": false,
+  "generated_utc_note": "time this manifest was last written; the exact finish time of the A2 run was not recorded",
+  "test_sha256_now": "a56ac537b0ae05ad1ef81eba4f9f66f3a38f9c6ddf03be5dda7336824a683184"
+}

@@ -1,0 +1,69 @@
+{
+  "imported_from_d066_synthetic": [
+    "make_fold",
+    "build_head",
+    "fold_fingerprint",
+    "FitConfig",
+    "COEF",
+    "B",
+    "T",
+    "N",
+    "N_TEST",
+    "FEATURES",
+    "CPI",
+    "NBR",
+    "HORIZON",
+    "oracle_mse"
+  ],
+  "script_sha256": "9dd9e499037bd69f94482af219926f7507e42480b06a394bd99840a62203d8ed",
+  "light_stgnn_sha256": "b9c83f48186c93e2c72f743fbf7c58206a9f1d6f835914308d8aa004d868604f",
+  "light-results.csv": "5dfbc7a80281351b78b8191ed9e428c56097c8e74c168fd431d8fd7636e5ec31",
+  "light-mse.csv": "2980de564d8a1f82b2978cefc81e65db834993826e9ab2ba5d7b8f395f77f2bb",
+  "light-summary.md": "ace4f44c4ec22d90aae9c1d5e9e5d3cd08c365ea6f7286789f48a75b8a638561",
+  "seeds": [
+    0,
+    1,
+    2,
+    3,
+    4
+  ],
+  "python": "3.12.11 | packaged by Anaconda, Inc. | (main, Jun  5 2025, 12:58:53) [MSC v.1929 64 bit (AMD64)]",
+  "torch": "2.8.0+cpu",
+  "numpy": "2.0.2",
+  "grid": {
+    "variants": [
+      "L0_raw_rgat1",
+      "L1_lin3_rgat1",
+      "L2_lin3_rgat2",
+      "L1_mlp",
+      "L1_nograph",
+      "V1",
+      "V1_H8"
+    ],
+    "body_wd": [
+      0.1,
+      1.0,
+      3.0,
+      10.0
+    ],
+    "kinds": [
+      "noise",
+      "signal",
+      "strong"
+    ],
+    "epochs": 20,
+    "lr": 0.003,
+    "head_wd": 0.01
+  },
+  "wall_seconds": 2055.7,
+  "v1_wd01_noise_ratio_bar": 1.0337560799667447,
+  "fold_fingerprint_status": "skipped: paired-manifest.json has no fold_combined_sha256; fingerprint parity not checked. Nested fold_fingerprints.noise_seed0.combined is recorded 4dc9982eede9f6680ced950e48f2e51a5695ca44a9e458b2e8839082001d6712; current make_fold produces 4bb4efdf915c141ca147e352c60bb28f8226f6399df540bb8ba0deb617f555c9 \u2014 not byte-identical to the recorded PR #246 run.",
+  "FitConfig_default_dropout": 0.1,
+  "n_fits": 420,
+  "B": 109,
+  "T": 31,
+  "N": 30,
+  "N_TEST": 500,
+  "FEATURES": 6,
+  "HORIZON": 6
+}
