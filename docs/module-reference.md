@@ -5339,7 +5339,8 @@ them on real folds.
 - `report_v11_budget(*, seconds_per_fit, n_fits, workers=4)`,
   `report_v21_budget(*, seconds_per_fit, n_pass2, n_floor_cross, workers=4)`:
   v2.1 hours are Pass 1 plus Pass 2 plus the floor-cross fits at
-  `seconds_per_fit`.
+  `seconds_per_fit`. Pass 2 omits the held CPI settings (lags 3, hidden 8,
+  dropout 0), which reuse a Pass 1 checkpoint. Hours stay the serial total.
 - `run_v11_validation(..., workers=4, device="cuda")` and
   `run_v21_validation(..., device="cuda")`: print the fit budget before
   fitting, write the power bundle when `bundle_out` is set, run the search,
@@ -5351,8 +5352,9 @@ them on real folds.
   `require_test_graph_access`, then `feasibility_gate` on each horizon's
   `screen_n_obs`. A horizon above the ceiling is refused before any test graph
   is built. Otherwise `build_test_graph` builds the graph at the frozen floor.
-  Each graph's tested `n_obs` must equal the gated value for that fold. The
-  manifest is written under `output_root`, and only then `frozen_specs` and
+  Every tested pair's `n_obs` must equal the gated value for that fold, so a
+  family of several pairs at that count is accepted. The manifest is written
+  under `output_root`, and only then `frozen_specs` and
   `run_frozen_matrix` run. CUDA-only for a registered run (DU-008).
 - `v21_union_winner(pass2, floor_cross)`: `select_min_mse` over Pass 2 union
   the two floor rows. Pass 1 is not in that list.

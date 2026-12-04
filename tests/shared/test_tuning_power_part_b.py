@@ -553,6 +553,27 @@ class LauncherWriteTests(unittest.TestCase):
             inspect.signature(run_v11_validation).parameters["workers"].default, V2_DEFAULT_WORKERS,
         )
 
+    def test_v21_pass2_count_skips_the_eight_held_cpi_settings(self) -> None:
+        from abacus_core.tuning.power_launch import _pass2_new_fits
+        from abacus_core.tuning.protocol import HORIZONS, VALIDATION_SEEDS
+        from abacus_core.tuning.v2_launch import _is_held_pass2
+        from abacus_core.tuning.v2_registry import cell_settings_from_v1_cells
+
+        settings = cell_settings_from_v1_cells(load_frozen(V1_FREEZE).cells)
+        registry = build_v21_registry(settings)
+        held = sum(
+            1
+            for (_horizon, case), rows in registry.pass2_by_cell.items()
+            for row in rows
+            if case == "cpi_only" and _is_held_pass2(row)
+        )
+        self.assertEqual(held, 8)
+        total = sum(len(rows) for rows in registry.pass2_by_cell.values())
+        per_setting = len(VALIDATION_SEEDS) * 40
+        counted = _pass2_new_fits(registry, {horizon: 40 for horizon in HORIZONS})
+        self.assertEqual(counted, (total - held) * per_setting)
+        self.assertLess(counted, total * per_setting)
+
     def test_v11_validation_writes_bundle_selection_receipt_and_freeze(self) -> None:
         import numpy as np
 
@@ -712,9 +733,9 @@ class LauncherWriteTests(unittest.TestCase):
             )
             return PowerGraphRecord(
                 floor=floor, fold_id=fold_id, horizon=horizon, reference="synthetic", row_count=240,
-                node_set=nodes, tested=(("a", "b"),), family_size=1,
-                relation_0=(("a", "b"),), relation_1=(), fallback=False,
-                estimator="ols", lag_order=3, n_obs=(240,), edge_index=dummy,
+                node_set=nodes, tested=(("a", "b"), ("a", "c")), family_size=2,
+                relation_0=(("a", "b"), ("a", "c")), relation_1=(), fallback=False,
+                estimator="ols", lag_order=3, n_obs=(240, 240), edge_index=dummy,
                 candidate_digest="a" * 64, raw_digest="b" * 64, final_digest="c" * 64,
             )
 
@@ -760,6 +781,18 @@ class LauncherWriteTests(unittest.TestCase):
             )
         self.assertIn("does not match", str(mismatched_gate.exception))
         self.assertFalse((root / "mismatch" / "power-test-graph-manifest.json").exists())
+
+        def mixed(horizon: int, fold_id: int, floor: int) -> PowerGraphRecord:
+            return replace(build_test_graph(horizon, fold_id, floor), n_obs=(240, 100))
+
+        with self.assertRaises(ContractViolation) as mixed_gate:
+            run_v11_test(
+                str(root / "freeze.json"), str(expect), {1: (40,)}, lambda key: key,
+                cases=("cpi_only",), output_root=root / "mixed",
+                screen_n_obs={(1, 40): 240}, build_test_graph=mixed,
+            )
+        self.assertIn("does not match", str(mixed_gate.exception))
+        self.assertFalse((root / "mixed" / "power-test-graph-manifest.json").exists())
 
     def test_v21_validation_writes_the_three_block_selection_and_freeze(self) -> None:
         import numpy as np

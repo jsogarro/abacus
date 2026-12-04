@@ -59,6 +59,7 @@ from .selection import Evaluation, select_min_mse
 from .v2_launch import (
     V2_DEFAULT_WORKERS,
     V2Selection,
+    _is_held_pass2,
     evaluations_from_records,
     run_v2_validation,
 )
@@ -108,6 +109,18 @@ class V21Selection:
 def report_v11_budget(*, seconds_per_fit: float, n_fits: int, workers: int = V2_DEFAULT_WORKERS) -> dict[str, float]:
     """Hours for ``n_fits`` at ``seconds_per_fit``. The launcher prints this before fitting."""
     return {"fits": float(n_fits), "hours": budget_hours(n_fits, seconds_per_fit), "workers": float(workers)}
+
+
+def _pass2_new_fits(registry: V2Registry, n_folds: Mapping[int, int]) -> int:
+    """Pass 2 fits that train. Held CPI rows reuse a Pass 1 checkpoint."""
+    fits = 0
+    for (horizon, case), settings in registry.pass2_by_cell.items():
+        per_setting = len(VALIDATION_SEEDS) * int(n_folds[horizon])
+        for row in settings:
+            if case == "cpi_only" and _is_held_pass2(row):
+                continue
+            fits += per_setting
+    return fits
 
 
 def report_v21_budget(
@@ -549,7 +562,7 @@ def _write_power_test_manifest(
                 graph = build_test_graph(horizon, fold_id, floor)
                 gated = int(screen_n_obs[(horizon, fold_id)])
                 tested = tuple(int(value) for value in graph.n_obs)
-                if tested != (gated,):
+                if set(tested) != {gated}:
                     raise ContractViolation(
                         f"horizon {horizon} fold {fold_id} graph n_obs {tested} "
                         f"does not match the gated n_obs {gated}"
@@ -657,10 +670,7 @@ def run_v21_validation(
         code_commit=code_commit, project_root=project_root,
     )
     n_folds = {horizon: len(provider.fold_ids(horizon)) for horizon in HORIZONS}
-    n_pass2 = sum(
-        len(settings) * len(VALIDATION_SEEDS) * n_folds[horizon]
-        for (horizon, _case), settings in registry.pass2_by_cell.items()
-    )
+    n_pass2 = _pass2_new_fits(registry, n_folds)
     n_cross = sum(
         2 * len(VALIDATION_SEEDS) * n_folds[horizon]
         for horizon in HORIZONS
